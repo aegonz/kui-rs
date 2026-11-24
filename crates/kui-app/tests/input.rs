@@ -6,7 +6,7 @@
 //! typed-key frames.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use kui_app::testing::{Env, Harness};
@@ -28,8 +28,8 @@ use kui_counters::alloc::Counting;
 use kui_frame::timings::FrameTimings;
 use kui_frame::{ControlFlow, FrameInfo, FrameKind, LatchPoint, Produce, SlotIndex};
 use kui_host::app::event_clock::EventClock;
-use kui_host::app::host_calls::{HostCallCell, ImeMode};
-use kui_host::app::ime_slot::{ImeSlotTx, ime_slot};
+use kui_host::app::host_calls::{HostCallCell, HostCallSink, ImeMode};
+use kui_host::app::ime_slot::{ImeSlot, ImeSlotTx, ime_slot};
 use kui_host::app::translate::InputTranslator;
 use kui_host::app::wake::WakeSlot;
 use kui_host::app::window_loop::{FrameContext, UiCore};
@@ -1371,6 +1371,78 @@ fn the_text_clients_slot_follows_the_frames_and_the_cover() {
         (true, true),
         "uncovered: stored with measured rects"
     );
+}
+
+/// The host's side of the IME mode: on each wake it takes the window's
+/// calls, as the host does, and when they carry the mode it reads the text
+/// client's slot at once, as the text view then may.
+struct MainSide {
+    cell: OnceLock<Weak<HostCallCell>>,
+    slot: Mutex<ImeSlot>,
+    /// Each mode taken, with the owner the slot named then.
+    seen: Mutex<Vec<(ImeMode, u64)>>,
+}
+
+impl HostCallSink for MainSide {
+    fn queue(&self, _id: WindowId) {
+        let cell = self
+            .cell
+            .get()
+            .and_then(Weak::upgrade)
+            .expect("the cell outlives its writes");
+        if let Some(mode) = cell.take().ime {
+            let owner = self.slot.lock().unwrap().load().owner;
+            self.seen.lock().unwrap().push((mode, owner));
+        }
+    }
+}
+
+/// The IME mode reaches the host only once the text client's slot holds
+/// the answer that goes with it: a host the mode wakes, reading the slot at
+/// once, reads the new owner when the focus starts taking text and none
+/// when it stops. Uncovered, the frame stores the slot, then the mode
+/// goes; at a wake with a frame waiting, the mode waits for that frame.
+#[test]
+fn the_ime_mode_wakes_the_host_after_the_slot_is_stored() {
+    let (slot, tx) = ime_slot(ImeSnapshot::NONE);
+    let main = Arc::new(MainSide {
+        cell: OnceLock::new(),
+        slot: Mutex::new(slot),
+        seen: Mutex::default(),
+    });
+    let sink = Arc::clone(&main) as Arc<dyn HostCallSink>;
+    let calls = Arc::new(HostCallCell::new(WindowId::next(), sink));
+    main.cell.set(Arc::downgrade(&calls)).unwrap();
+    let mut core = Core::with_calls(None, Some(calls)).with_ime_slot(tx);
+    let seen = || std::mem::take(&mut *main.seen.lock().unwrap());
+    let root = core.core.root();
+    let text_flags = POINTER_KEYS | NodeFlags::FOCUSABLE | NodeFlags::TEXT_INPUT;
+    {
+        let mut lease = core.core.lease();
+        lease.set_flags(root, text_flags).unwrap();
+        lease.focus(Some(root));
+    }
+    core.event(&moved(1.0, 1.0, core.now));
+    core.build();
+    let owner = main.slot.lock().unwrap().load().owner;
+    assert_ne!(owner, 0, "the focus takes text");
+    assert_eq!(seen(), [(ImeMode::Text, owner)], "stored before the mode");
+    core.core
+        .lease()
+        .set_flags(root, POINTER_KEYS | NodeFlags::FOCUSABLE)
+        .unwrap();
+    core.event(&moved(2.0, 2.0, core.now));
+    core.build();
+    assert_eq!(seen(), [(ImeMode::Disabled, 0)], "the flag cleared");
+    {
+        let mut lease = core.core.lease();
+        lease.set_flags(root, text_flags).unwrap();
+        lease.dirty(root, LaneBits::from_bits(1 << PAINT));
+    }
+    assert!(matches!(core.next_wake(), ControlFlow::Continue));
+    assert!(seen().is_empty(), "a frame waits: the mode waits for its store");
+    core.build();
+    assert_eq!(seen(), [(ImeMode::Text, owner)]);
 }
 
 /// The host's text input reaches a focused board that takes text, as text

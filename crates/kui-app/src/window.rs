@@ -1040,9 +1040,11 @@ impl CoreWindow {
 
     /// This window, sending its cursor and its IME mode (whether the focus
     /// takes text) to the host through `calls`, once each time one
-    /// changes: after a dispatch and after a hover re-test. A runner passes
-    /// its window's cell; without one both stay with the phases
-    /// ([`Phases::take_cursor`], [`Phases::take_text_focus`]).
+    /// changes: the cursor after a dispatch and after a hover re-test, the
+    /// mode once the text client's slot holds the answer that goes with it
+    /// (after the frame's store, or at once when no frame follows). A
+    /// runner passes its window's cell; without one both stay with the
+    /// phases ([`Phases::take_cursor`], [`Phases::take_text_focus`]).
     #[must_use]
     pub fn with_host_calls(mut self, calls: Arc<HostCallCell>) -> Self {
         self.host_calls = Some(calls);
@@ -1398,12 +1400,13 @@ impl CoreWindow {
             self.text_dropped = dropped;
         }
         // Covered, no frame follows to store the slot: it is stored here,
-        // before the host calls, so a host the IME mode's change wakes
-        // reads it. Uncovered, the frame stores it, after them.
+        // before the IME mode, so a host the mode's change wakes reads it.
+        // Uncovered, the frame stores it, and the mode goes after that
+        // store; the cursor goes now.
         if self.occluded {
             self.publish_ime();
         }
-        self.send_host_calls();
+        self.send_host_calls(self.occluded);
     }
 
     /// What the host's text client answers from, into its slot when it
@@ -1427,10 +1430,11 @@ impl CoreWindow {
     /// With one waiting, that frame stores it.
     fn rehover(&mut self, now: Instant) {
         self.phases.rehover(now);
-        if self.occluded || !(self.resync || self.phases.wants_frame()) {
+        let store = self.occluded || !(self.resync || self.phases.wants_frame());
+        if store {
             self.publish_ime();
         }
-        self.send_host_calls();
+        self.send_host_calls(store);
     }
 
     /// The first present at or after `at` on the last frame's refresh grid
@@ -1474,18 +1478,24 @@ impl CoreWindow {
         self.target
     }
 
-    /// The cursor and the IME mode to the host, when either changed: a
-    /// lock and a wake only then.
-    fn send_host_calls(&mut self) {
+    /// The cursor, and with `ime` the IME mode, to the host, when either
+    /// changed: a lock and a wake only then. The mode goes only once the
+    /// slot holds the answer that goes with it (stored before, or nothing
+    /// new to store), so a host the mode wakes never reads the old owner's;
+    /// until then the phases keep the change.
+    fn send_host_calls(&mut self, ime: bool) {
         let calls = HostCalls {
             cursor: self.phases.take_cursor().map(cursor),
-            ime: self.phases.take_text_focus().map(|text| {
-                if text {
-                    ImeMode::Text
-                } else {
-                    ImeMode::Disabled
-                }
-            }),
+            ime: ime
+                .then(|| self.phases.take_text_focus())
+                .flatten()
+                .map(|text| {
+                    if text {
+                        ImeMode::Text
+                    } else {
+                        ImeMode::Disabled
+                    }
+                }),
             ..HostCalls::default()
         };
         if let Some(cell) = &self.host_calls {
@@ -1823,7 +1833,8 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
     /// The waiting input is dispatched at the frame's clock sample, then
     /// the frame runs at its planned present time, never `now`: the pacer's
     /// target when paced, else the scheduler slot's, never earlier than the
-    /// last frame's. A handler's writes show in it.
+    /// last frame's. A handler's writes show in it. Then the text client's
+    /// slot is stored, and after it the IME mode goes out.
     fn build(&mut self, frame: &FrameContext) -> BuildOutcome {
         self.now = frame.produce.info.now;
         let target = frame.produce.info.target.max(self.target);
@@ -1852,6 +1863,7 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
         self.dispatch(self.now);
         let built = self.frame(target, target_ns);
         self.publish_ime();
+        self.send_host_calls(true);
         #[cfg(feature = "metrics")]
         if let Some(mut p) = probe {
             let visits = self.phases.visits();
