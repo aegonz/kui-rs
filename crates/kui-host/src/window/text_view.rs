@@ -100,11 +100,12 @@
 //! field answered yet, the marked range is the marked text as AppKit set
 //! it, and the rest is empty. The view takes a newer snapshot
 //! ([`TextView::sync`]) at each main-loop turn, when the UI thread wakes
-//! it ([`TextView::ime_wake`]), and before a key-down, a mouse down it
-//! offers the input context, and Cmd-period, never inside a text callback
-//! or while the text system has a key: a snapshot whose barrier ended the
-//! view's composition discards the marked text, and any newer one
-//! invalidates the characters' rects.
+//! it ([`TextView::ime_wake`]), before a key-down, a mouse down it offers
+//! the input context, and Cmd-period, and after the input context hands
+//! back an event, never inside a text callback or while the input context
+//! has an event: a snapshot whose barrier ended the view's composition
+//! discards the marked text, and any newer one invalidates the
+//! characters' rects.
 //!
 //! **Stamps.** A text input raised inside the view's own `keyDown:` gets
 //! the key's OS time; one raised outside (the Character Viewer,
@@ -379,6 +380,9 @@ pub struct TextViewIvars {
     reclaiming: Cell<bool>,
     /// An accessibility query is being forwarded (guards re-entry).
     asking: Cell<bool>,
+    /// The input context has an event ([`TextView::handle`]): a wake then
+    /// waits for its return.
+    handling: Cell<bool>,
 }
 
 const _: () = assert!(
@@ -532,9 +536,8 @@ define_class!(
                 return;
             };
             let fresh = KeyRun::new(code, modifiers_of(event));
-            self.ivars().run.set(Some(fresh));
-            let taken = context.handleEvent(event);
-            let run = self.ivars().run.take().unwrap_or(fresh);
+            let (taken, run) = self.handle(&context, event, Some(fresh));
+            let run = run.unwrap_or(fresh);
             match run.route(taken) {
                 Route::Noted(note) => {
                     self.ivars().notes.push(note);
@@ -777,7 +780,9 @@ define_class!(
                     set_actual(actual, covered);
                     ns_rect(rect)
                 }
-                None => NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(0.0, 0.0)),
+                // No field answered: a zero rect at the screen's origin,
+                // and `actual` left as AppKit passed it.
+                None => return NSRect::ZERO,
             };
             self.window().map_or(rect, |window| {
                 window.convertRectToScreen(self.convertRect_toView(rect, None))
@@ -835,6 +840,7 @@ impl TextView {
             taken: Cell::new(0),
             reclaiming: Cell::new(false),
             asking: Cell::new(false),
+            handling: Cell::new(false),
         });
         // SAFETY: NSView's initializer on a fresh allocation.
         let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: winit.bounds()] };
@@ -990,12 +996,33 @@ impl TextView {
         }
     }
 
-    /// The UI thread's wake: take its snapshot now, unless the text system
-    /// has a key, whose own turn takes it after.
+    /// The UI thread's wake: take its snapshot now, unless the input
+    /// context has an event; [`TextView::handle`] takes it on the return.
     fn woken(&self) {
-        if self.ivars().run.get().is_none() {
+        if !self.ivars().handling.get() {
             self.sync();
         }
+    }
+
+    /// Hand `event` to the input context, with `run` as the key the text
+    /// system has meanwhile; whether it took the event, and the run as it
+    /// came back. A wake that comes while it has the event (the input
+    /// method's round trip can run the run loop) waits, and the snapshot is
+    /// taken on the return, once the run is over, outside the text
+    /// callbacks.
+    fn handle(
+        &self,
+        context: &NSTextInputContext,
+        event: &NSEvent,
+        run: Option<KeyRun>,
+    ) -> (bool, Option<KeyRun>) {
+        self.ivars().run.set(run);
+        self.ivars().handling.set(true);
+        let took = context.handleEvent(event);
+        self.ivars().handling.set(false);
+        let run = self.ivars().run.take();
+        self.sync();
+        (took, run)
     }
 
     /// Take the UI thread's latest snapshot: a composition its barrier
@@ -1037,7 +1064,7 @@ impl TextView {
         let Some(context) = self.text_context().cloned() else {
             return false;
         };
-        let took = context.handleEvent(event);
+        let (took, _) = self.handle(&context, event, None);
         if took {
             let bit = button_bit(event.buttonNumber());
             self.ivars().taken.set(self.ivars().taken.get() | bit);

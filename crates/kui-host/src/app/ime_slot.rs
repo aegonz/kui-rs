@@ -43,13 +43,13 @@ use loom::{
     cell::UnsafeCell,
     sync::{
         Arc,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
 };
 #[cfg(not(all(test, loom)))]
 use std::sync::{
     Arc,
-    atomic::{AtomicU8, Ordering},
+    atomic::{AtomicBool, AtomicU8, Ordering},
 };
 
 #[cfg(not(all(test, loom)))]
@@ -103,6 +103,30 @@ pub struct ImeSlot<T = ImeSnapshot> {
 pub trait ImeWake: Send + Sync {
     /// Wake the reader's thread.
     fn wake(&self);
+}
+
+/// A wake's latch: armed by a wake, cleared by the reader's woken turn
+/// before it takes the slot. A wake that finds it armed has nothing to do:
+/// the pending turn takes that store too.
+///
+/// Both are `AcqRel` swaps. A wake arms after its store, and the turn
+/// clears before its take, so a store whose wake found the latch armed is
+/// seen by the take after the clear that disarmed it, and a store after
+/// that clear arms it again.
+#[derive(Debug, Default)]
+pub struct WakeLatch(AtomicBool);
+
+impl WakeLatch {
+    /// Arm it; whether it was clear, so the caller signals the reader.
+    pub fn arm(&self) -> bool {
+        !self.0.swap(true, Ordering::AcqRel)
+    }
+
+    /// The reader's woken turn: clear it, then `take` the slot.
+    pub fn woken<R>(&self, take: impl FnOnce() -> R) -> R {
+        self.0.swap(false, Ordering::AcqRel);
+        take()
+    }
 }
 
 /// The UI thread's side: stores the latest value.
@@ -221,7 +245,22 @@ mod plain {
 mod tests {
     use std::sync::atomic::Ordering;
 
-    use super::{FRESH, INDEX, ime_slot};
+    use super::{FRESH, INDEX, WakeLatch, ime_slot};
+
+    /// Wakes before the reader's turn coalesce: only the first signals,
+    /// and the turn's clear lets the next one through.
+    #[test]
+    fn the_latch_coalesces_wakes_until_the_turn_clears_it() {
+        let latch = WakeLatch::default();
+        assert!(latch.arm(), "the first signals");
+        assert!(!latch.arm(), "a second waits on the first");
+        assert!(
+            latch.woken(|| latch.arm()),
+            "cleared before the take: a wake during it signals again"
+        );
+        latch.woken(|| ());
+        assert!(latch.arm(), "after the turn, one signals again");
+    }
 
     /// A load copies the latest store, the first value before any.
     #[test]

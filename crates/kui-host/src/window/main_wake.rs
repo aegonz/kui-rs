@@ -12,16 +12,16 @@
 //! a signal allocates nothing, and one that finds the latch set costs one
 //! atomic swap.
 //!
-//! **Order.** The signal sets the latch (`AcqRel`) after the store it
-//! announces; the callback clears it (`AcqRel`) before it reads, so a
-//! store made after the read signals again, and one made before is seen.
+//! **Order.** The signal arms the latch ([`WakeLatch`]) after the store it
+//! announces; the callback clears it before it reads, so a store made
+//! after the read signals again, and one made before is seen.
 #![allow(unsafe_code)]
 
 use std::ffi::c_void;
+use std::ptr::NonNull;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::app::ime_slot::ImeWake;
+use crate::app::ime_slot::{ImeWake, WakeLatch};
 
 #[repr(C)]
 struct CFRunLoopSourceContext {
@@ -58,23 +58,6 @@ unsafe extern "C" {
         source: *mut c_void,
         mode: *const c_void,
     ) -> u8;
-}
-
-/// The latch: set by a signal, cleared by the callback; a signal that
-/// finds it set has nothing to do.
-#[derive(Debug, Default)]
-pub struct WakeLatch(AtomicBool);
-
-impl WakeLatch {
-    /// Set it; whether it was clear, so the caller signals the source.
-    pub fn arm(&self) -> bool {
-        !self.0.swap(true, Ordering::AcqRel)
-    }
-
-    /// Clear it, before the callback reads what the signals announced.
-    pub fn clear(&self) {
-        self.0.swap(false, Ordering::AcqRel);
-    }
 }
 
 /// The signalling side: shared with any thread.
@@ -131,7 +114,10 @@ struct Callout {
 /// The main thread's side: owns the callback. Dropping it takes the source
 /// off the run loop; a signal after that does nothing.
 pub struct MainWakeSource {
-    callout: Box<Callout>,
+    /// The callout the source's `info` points at: made by `Box::leak`, read
+    /// through this pointer alone, and freed after the source is
+    /// invalidated.
+    callout: NonNull<Callout>,
 }
 
 impl std::fmt::Debug for MainWakeSource {
@@ -147,17 +133,17 @@ impl MainWakeSource {
         // SAFETY: CFRunLoopGetMain has no preconditions; the main run loop
         // lives for the process.
         let run_loop = unsafe { CFRunLoopGetMain() };
-        let mut callout = Box::new(Callout {
+        let mut callout = NonNull::from(Box::leak(Box::new(Callout {
             wake: Arc::new(MainWake {
                 latch: WakeLatch::default(),
                 source: std::ptr::null_mut(),
                 run_loop,
             }),
             run: Box::new(run),
-        });
+        })));
         let mut context = CFRunLoopSourceContext {
             version: 0,
-            info: std::ptr::from_mut::<Callout>(&mut callout).cast(),
+            info: callout.as_ptr().cast(),
             retain: None,
             release: None,
             copy_description: None,
@@ -168,39 +154,52 @@ impl MainWakeSource {
             perform: Some(perform),
         };
         // SAFETY: `context` is valid for the call (CF copies it), and
-        // `info` points at the boxed callout, which outlives the source's
+        // `info` points at the leaked callout, which outlives the source's
         // place on the run loop (`Drop` invalidates it first).
         let source = unsafe { CFRunLoopSourceCreate(std::ptr::null(), 0, &raw mut context) };
         assert!(!source.is_null(), "CFRunLoopSourceCreate failed");
-        // SAFETY: a valid run loop and source, and a valid mode.
-        unsafe { CFRunLoopAddSource(run_loop, source, kCFRunLoopCommonModes) };
-        Arc::get_mut(&mut callout.wake)
+        // SAFETY: the callout was just made and nothing reads it yet: the
+        // source is on no run loop, so `perform` cannot run.
+        let wake = &mut unsafe { callout.as_mut() }.wake;
+        Arc::get_mut(wake)
             .expect("the wake is not shared yet")
             .source = source;
+        // SAFETY: a valid run loop and source, and a valid mode.
+        unsafe { CFRunLoopAddSource(run_loop, source, kCFRunLoopCommonModes) };
         Self { callout }
     }
 
     /// The signalling side, for another thread.
     pub fn wake(&self) -> Arc<MainWake> {
-        Arc::clone(&self.callout.wake)
+        // SAFETY: the callout lives until this drops, and is only read.
+        Arc::clone(&unsafe { self.callout.as_ref() }.wake)
     }
 }
 
 impl Drop for MainWakeSource {
     fn drop(&mut self) {
-        // SAFETY: a retained source; invalidating it takes it off every
-        // run loop, so `perform` never runs with the callout freed.
-        unsafe { CFRunLoopSourceInvalidate(self.callout.wake.source) };
+        // SAFETY: invalidating the retained source takes it off every run
+        // loop, so `perform` never runs again; then the callout, leaked
+        // from its box in `new`, is freed once.
+        unsafe {
+            CFRunLoopSourceInvalidate(self.callout.as_ref().wake.source);
+            drop(Box::from_raw(self.callout.as_ptr()));
+        }
     }
 }
 
 unsafe extern "C" fn perform(info: *mut c_void) {
-    // SAFETY: `info` is the boxed callout `MainWakeSource::new` installed,
-    // alive while the source is on the run loop.
+    // SAFETY: `info` is the callout `MainWakeSource::new` installed, alive
+    // while the source is on the run loop, and only read.
     let callout = unsafe { &*info.cast::<Callout>() };
-    callout.wake.latch.clear();
+    let run = std::panic::AssertUnwindSafe(|| (callout.run)());
     // A panic must not unwind into CoreFoundation.
-    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (callout.run)())).is_err() {
+    if callout
+        .wake
+        .latch
+        .woken(|| std::panic::catch_unwind(run))
+        .is_err()
+    {
         std::process::abort();
     }
 }
@@ -208,20 +207,8 @@ unsafe extern "C" fn perform(info: *mut c_void) {
 #[cfg(test)]
 mod tests {
     use super::{
-        CFRunLoopContainsSource, CFRunLoopGetMain, ImeWake, MainWakeSource, WakeLatch,
-        kCFRunLoopCommonModes,
+        CFRunLoopContainsSource, CFRunLoopGetMain, ImeWake, MainWakeSource, kCFRunLoopCommonModes,
     };
-
-    /// Signals before the callback runs coalesce: only the first signals
-    /// the source, and the callback's clear lets the next one through.
-    #[test]
-    fn the_latch_coalesces_signals_until_the_callback_clears_it() {
-        let latch = WakeLatch::default();
-        assert!(latch.arm(), "the first signals");
-        assert!(!latch.arm(), "a second waits on the first");
-        latch.clear();
-        assert!(latch.arm(), "after the callback, one signals again");
-    }
 
     /// The source sits on the main run loop in its common modes, and
     /// dropping its owner takes it off. Nothing runs the main run loop in a
