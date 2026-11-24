@@ -192,7 +192,13 @@ impl AtlasState {
 
     /// Whether a raster worker serves the queues and is not stopping.
     pub(crate) const fn has_worker(&self) -> bool {
-        self.worker && !self.stop
+        self.worker.is_some() && !self.stop
+    }
+
+    /// How many windows are inside their first-use wait.
+    #[cfg(feature = "testing")]
+    pub(super) fn windows_waiting(&self) -> usize {
+        self.windows.iter().filter(|window| window.waiting).count()
     }
 
     /// End every window's first-use wait: the worker is stopping or gone.

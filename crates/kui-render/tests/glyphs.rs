@@ -1654,8 +1654,11 @@ fn an_unsnapped_glyph_at_a_tie_sits_where_its_key_was_binned() {
 
 #[test]
 fn an_unsnapped_glyph_at_a_nan_origin_draws_nothing() {
-    // A NaN coordinate has no whole pixel: the glyph draws nothing (pixel 0
-    // would put it at its bearing, top left). The glyph at (30, 30) draws.
+    // A NaN coordinate has no whole pixel: the glyph draws nothing. WGSL
+    // leaves a NaN's conversion to i32 unspecified, and a backend that
+    // gives 0 would put the glyph at its bearing, top left; Metal's does
+    // not, so this guards other backends and the oracle (whose
+    // `whole_pixel` test covers it directly). The glyph at (30, 30) draws.
     for scale in [1.0, 2.0] {
         let mut scene = GlyphScene::new(48, 40, scale, common::root_row(scale, 0.0, 0.0));
         let mut glyphs = Vec::new();
