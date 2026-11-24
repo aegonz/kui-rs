@@ -79,15 +79,17 @@ impl WidthKey {
 /// not in it: they do not change a shape.
 ///
 /// The key is hashed once, when it is made: the content's hash and every
-/// field but the width go into `base_hash`, and hashing the key writes one
-/// word, that hash mixed with the width lane. So a lookup, and a second
-/// lookup in another lane, hash no field again; the owned engine's cache
-/// passes the word through as the hash.
+/// field but the width go into `base_hash`, and the key's hash
+/// ([`Self::lane_hash`]) is that hash mixed with the width lane, one word.
+/// So a lookup, and a second lookup in another lane, hash no field again:
+/// the owned engine's cache takes the word as its table's hash, and
+/// hashing the key ([`Hash`]) writes it.
 ///
 /// The fields are held packed, as the words they were hashed as: equality
 /// compares five words and the width, whatever the fields are, so a shape
 /// attribute added to the key costs a hit nothing to compare (a hit
-/// compares keys twice: [`crate::TextEngine`]'s cache finds, then marks).
+/// compares a key once per lane it reads: [`crate::TextEngine`]'s cache
+/// finds the entry, and marking it used follows its index).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct TextKey {
     /// The content's hash, then every word below but `width`, hashed when
@@ -114,7 +116,8 @@ impl Hash for TextKey {
 }
 
 /// murmur3's 64-bit finalizer: every input bit reaches every output bit,
-/// so a pass-through hasher's table sees well-spread hashes.
+/// so a table that takes [`TextKey::lane_hash`] as the hash sees
+/// well-spread hashes.
 #[inline]
 const fn mix64(mut hash: u64) -> u64 {
     hash ^= hash >> 33;
@@ -123,33 +126,6 @@ const fn mix64(mut hash: u64) -> u64 {
     hash = hash.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
     hash ^ (hash >> 33)
 }
-
-/// The hasher of the owned engine's shape cache: a [`TextKey`] writes its
-/// one finished word, which this returns as the hash. Other writes, which
-/// no key makes, are folded in so the hasher stays a hasher.
-#[derive(Default)]
-pub(crate) struct KeyHasher(u64);
-
-impl Hasher for KeyHasher {
-    #[inline]
-    fn write_u64(&mut self, word: u64) {
-        self.0 = word;
-    }
-
-    fn write(&mut self, bytes: &[u8]) {
-        for byte in bytes {
-            self.0 = mix64(self.0 ^ u64::from(*byte));
-        }
-    }
-
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.0
-    }
-}
-
-/// Builds [`KeyHasher`]s.
-pub(crate) type KeyHashBuilder = std::hash::BuildHasherDefault<KeyHasher>;
 
 /// [`ShapeAttrs`] as a key's fields, letter spacing at the shaping scale,
 /// before the key packs them ([`Self::words`]). The family is its id, 0
@@ -274,9 +250,10 @@ impl TextKey {
     }
 
     /// The word this key hashes as: the fields' hash, made once, mixed
-    /// with the width lane.
+    /// with the width lane. The engine's shape cache takes it as its
+    /// table's hash.
     #[inline]
-    const fn lane_hash(&self) -> u64 {
+    pub(crate) const fn lane_hash(&self) -> u64 {
         let lane = match self.width {
             WidthKey::Unbounded => 0,
             WidthKey::Px(px) => (1 << 32) | px as u64,
