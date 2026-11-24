@@ -1101,7 +1101,7 @@ impl PlaceCx<'_> {
                 entry.moved = self.frame;
                 self.moved.push(child);
                 if entry.paints {
-                    self.paint_moved.push(child);
+                    list_paint_move(self.paint_moved, child);
                 }
             }
         }
@@ -1115,6 +1115,14 @@ impl PlaceCx<'_> {
             self.node
         );
     }
+}
+
+/// List a move of a node that paints, or holds one, for Paint. Out of
+/// line: [`PlaceCx::place`] stays small enough to inline into a layout's
+/// loop over its children (`Grid` did not, with this push in it).
+#[inline(never)]
+fn list_paint_move(list: &mut Vec<NodeId>, child: NodeId) {
+    list.push(child);
 }
 
 /// Paint's writer: the frame's records, and queued writes (cells only
