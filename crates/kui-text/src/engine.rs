@@ -21,13 +21,14 @@
 //! then, so their first shape in a frame pays none.
 
 use std::cell::Cell;
+use std::hash::BuildHasher;
 use std::marker::PhantomData;
-use std::num::NonZeroUsize;
+use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use cosmic_text::fallback::FontFallbackIter;
 use cosmic_text::{Buffer, CacheKeyFlags, FontSystem as CosmicFontSystem};
-use lru::LruCache;
+use hashbrown::HashTable;
 
 use crate::face_table::FaceTable;
 use crate::family::FontFamily;
@@ -48,7 +49,7 @@ use crate::text_key::{KeyHashBuilder, WidthKey};
 use crate::{PositionedGlyph, ShapedText, TextBuffer, TextKey};
 
 /// Entries a shape cache holds, until the cache is bounded by bytes.
-const SHAPE_CACHE_CAPACITY: usize = 10_000;
+const SHAPE_CACHE_CAPACITY: NonZeroU32 = NonZeroU32::new(10_000).expect("a nonzero capacity");
 
 /// Lines a scratch buffer may hold and still be kept for the next shape
 /// ([`TextEngine::keep_scratch`]): a buffer with room for more is dropped,
@@ -123,85 +124,223 @@ struct FamilyState {
     reports: u32,
 }
 
+/// No entry: the end of the cache's recency list.
+const NO_SLOT: u32 = u32::MAX;
+
+/// Where a [`ShapeCache`] holds a shape: its entry's index. It stays good
+/// until the cache next changes, so a lookup's slot is read right away.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Slot(u32);
+
 struct CacheEntry {
+    key: TextKey,
     /// The shaped string: the key holds only its hash, so every hit
     /// compares it.
     content: Box<str>,
     shaped: Arc<ShapedText>,
+    /// The entry used next after this one, [`NO_SLOT`] for the newest.
+    newer: u32,
+    /// The entry used last before this one, [`NO_SLOT`] for the oldest.
+    older: u32,
 }
 
-/// The engine's shaped-text cache, under [`TextKey`]s, with no lock and no
-/// atomic, since only its engine reaches it. A key is hashed once, when it
-/// is made, and the map takes that hash as it is ([`KeyHashBuilder`]), so
-/// a hit's two lookups (find the slot, then mark it used) hash nothing.
+/// The engine's shaped-text cache, under [`TextKey`]s, least recently used
+/// out first, with no lock and no atomic, since only its engine reaches it.
+///
+/// The entries sit in one `Vec`, linked newest to oldest by index, and a
+/// hash table maps each key to its entry's index. A lookup returns that
+/// index ([`Slot`]) and marking the entry used follows it, so a hit probes
+/// the table once per lane it reads: once with no width, twice at most
+/// with one (the `Unbounded` lane, then the key's own). A key is hashed
+/// once, when it is made, and the table takes that word as the hash
+/// ([`KeyHashBuilder`]), so a probe hashes nothing. A full cache
+/// overwrites its oldest entry in place: an insert allocates nothing but
+/// the entry's text, and the table is sized for the capacity when the
+/// cache is made.
 struct ShapeCache {
-    map: LruCache<TextKey, CacheEntry, KeyHashBuilder>,
-    /// Shapes the map dropped, least recently used, to make room
+    /// Each held key's entry index, hashed by the key.
+    table: HashTable<u32>,
+    entries: Vec<CacheEntry>,
+    /// Entries held at most: `entries` never grows past it.
+    capacity: usize,
+    /// The most recently used entry, [`NO_SLOT`] while the cache is empty.
+    newest: u32,
+    /// The least recently used entry, the next one out.
+    oldest: u32,
+    /// Shapes the cache dropped, least recently used, to make room
     /// ([`TextEngine::evictions`]).
     evictions: u64,
 }
 
+/// The word `key` hashes as ([`KeyHashBuilder`] passes it through).
+fn hash_of(key: &TextKey) -> u64 {
+    KeyHashBuilder::default().hash_one(key)
+}
+
 impl ShapeCache {
-    fn new(capacity: NonZeroUsize) -> Self {
+    /// A `u32` capacity keeps every index below [`NO_SLOT`].
+    fn new(capacity: NonZeroU32) -> Self {
+        let capacity = capacity.get() as usize;
         Self {
-            map: LruCache::with_hasher(capacity, KeyHashBuilder::default()),
+            table: HashTable::with_capacity(capacity),
+            entries: Vec::new(),
+            capacity,
+            newest: NO_SLOT,
+            oldest: NO_SLOT,
             evictions: 0,
         }
+    }
+
+    /// The entry under `key`, by key alone.
+    fn slot_of(&self, key: TextKey) -> Option<u32> {
+        let entries = &self.entries;
+        self.table
+            .find(hash_of(&key), |&slot| entries[slot as usize].key == key)
+            .copied()
     }
 
     /// Where the shape for `key` is held, if it is: first the `Unbounded`
     /// entry, when it is exactly the shape `key`'s width would produce
     /// ([`ShapedText::fits`]), then `key` itself.
-    fn find(&self, key: TextKey, content: &str, style: &TextStyle) -> Option<TextKey> {
+    fn find(&self, key: TextKey, content: &str, style: &TextStyle) -> Option<Slot> {
         let width = key.width();
-        if width != WidthKey::Unbounded {
-            let unbounded = key.with_width(WidthKey::Unbounded);
-            let shared = self.map.peek(&unbounded).is_some_and(|entry| {
-                &*entry.content == content && entry.shaped.fits(style, width.shaping_width())
-            });
-            if shared {
-                return Some(unbounded);
+        if width != WidthKey::Unbounded
+            && let Some(slot) = self.slot_of(key.with_width(WidthKey::Unbounded))
+        {
+            let entry = &self.entries[slot as usize];
+            if &*entry.content == content && entry.shaped.fits(style, width.shaping_width()) {
+                return Some(Slot(slot));
             }
         }
-        self.map
-            .peek(&key)
-            .is_some_and(|entry| &*entry.content == content)
-            .then_some(key)
+        let slot = self.slot_of(key)?;
+        (&*self.entries[slot as usize].content == content).then_some(Slot(slot))
     }
 
-    /// The shape under `slot`, marked most recently used.
-    fn get(&mut self, slot: TextKey) -> Option<&Arc<ShapedText>> {
-        self.map.get(&slot).map(|entry| &entry.shaped)
+    /// The shape in `slot`, marked most recently used.
+    fn get(&mut self, slot: Slot) -> &Arc<ShapedText> {
+        self.touch(slot.0);
+        &self.entries[slot.0 as usize].shaped
     }
 
     /// Store `shaped`, made for `key`'s request in `style` (the shaping
     /// style): under `Unbounded` when it is the unbounded shape, else under
-    /// `key`. Returns the slot it went under.
+    /// `key`. Returns the slot it went into.
     fn insert(
         &mut self,
         key: TextKey,
         content: &str,
         style: &TextStyle,
         shaped: Arc<ShapedText>,
-    ) -> TextKey {
+    ) -> Slot {
         let target = match key.width().shaping_width() {
             Some(width) if shaped.equals_unbounded_shape(style, Some(width)) => {
                 key.with_width(WidthKey::Unbounded)
             }
             _ => key,
         };
-        let entry = CacheEntry {
-            content: Box::from(content),
-            shaped,
-        };
-        // `push` hands back what left: the entry it replaced under
-        // `target`, or the least recently used one, evicted.
-        if let Some((left, _)) = self.map.push(target, entry)
-            && left != target
-        {
-            self.evictions += 1;
+        let content = Box::from(content);
+        // A held key (another text whose key hashed the same) is replaced
+        // in place: nothing left to make room, so nothing is counted.
+        if let Some(slot) = self.slot_of(target) {
+            let entry = &mut self.entries[slot as usize];
+            entry.content = content;
+            entry.shaped = shaped;
+            self.touch(slot);
+            return Slot(slot);
         }
-        target
+        let slot = if self.entries.len() < self.capacity {
+            if self.entries.len() == self.entries.capacity() {
+                // Doubling, but never past the capacity.
+                let room = self.capacity - self.entries.len();
+                self.entries
+                    .reserve_exact(self.entries.len().max(16).min(room));
+            }
+            let slot = self.entries.len() as u32;
+            self.entries.push(CacheEntry {
+                key: target,
+                content,
+                shaped,
+                newer: NO_SLOT,
+                older: NO_SLOT,
+            });
+            slot
+        } else {
+            let slot = self.oldest;
+            let left = self.entries[slot as usize].key;
+            self.table
+                .find_entry(hash_of(&left), |&held| held == slot)
+                .expect("every entry is in the table")
+                .remove();
+            self.unlink(slot);
+            let entry = &mut self.entries[slot as usize];
+            entry.key = target;
+            entry.content = content;
+            entry.shaped = shaped;
+            self.evictions += 1;
+            slot
+        };
+        self.link_newest(slot);
+        let entries = &self.entries;
+        self.table.insert_unique(hash_of(&target), slot, |&held| {
+            hash_of(&entries[held as usize].key)
+        });
+        Slot(slot)
+    }
+
+    /// Move `slot` to the newest end of the recency list.
+    fn touch(&mut self, slot: u32) {
+        if slot != self.newest {
+            self.unlink(slot);
+            self.link_newest(slot);
+        }
+    }
+
+    /// Take `slot` out of the recency list.
+    fn unlink(&mut self, slot: u32) {
+        let entry = &self.entries[slot as usize];
+        let (newer, older) = (entry.newer, entry.older);
+        if newer == NO_SLOT {
+            self.newest = older;
+        } else {
+            self.entries[newer as usize].older = older;
+        }
+        if older == NO_SLOT {
+            self.oldest = newer;
+        } else {
+            self.entries[older as usize].newer = newer;
+        }
+    }
+
+    /// Put `slot`, out of the list, at its newest end.
+    fn link_newest(&mut self, slot: u32) {
+        let entry = &mut self.entries[slot as usize];
+        entry.newer = NO_SLOT;
+        entry.older = self.newest;
+        if self.newest == NO_SLOT {
+            self.oldest = slot;
+        } else {
+            self.entries[self.newest as usize].newer = slot;
+        }
+        self.newest = slot;
+    }
+
+    /// The keys held, newest first, read along the recency list, after
+    /// checking the list against itself and the table.
+    #[cfg(test)]
+    fn keys(&self) -> Vec<TextKey> {
+        let mut keys = Vec::new();
+        let (mut slot, mut newer) = (self.newest, NO_SLOT);
+        while slot != NO_SLOT {
+            let entry = &self.entries[slot as usize];
+            assert_eq!(entry.newer, newer, "the list links both ways");
+            assert_eq!(self.slot_of(entry.key), Some(slot), "the table finds it");
+            keys.push(entry.key);
+            (slot, newer) = (entry.older, slot);
+        }
+        assert_eq!(self.oldest, newer, "the list ends at the oldest");
+        assert_eq!(keys.len(), self.table.len());
+        assert_eq!(keys.len(), self.entries.len());
+        keys
     }
 }
 
@@ -307,9 +446,7 @@ impl TextEngine {
             fonts: library.font_system(),
             styles: Vec::new(),
             families: Vec::new(),
-            cache: ShapeCache::new(
-                NonZeroUsize::new(SHAPE_CACHE_CAPACITY).expect("a nonzero capacity"),
-            ),
+            cache: ShapeCache::new(SHAPE_CACHE_CAPACITY),
             ledger: FontMatchLedger::default(),
             shape_invocations: 0,
             scratch: Buffer::new_empty(PLACEHOLDER_METRICS),
@@ -465,9 +602,7 @@ impl TextEngine {
             Some(slot) => slot,
             None => self.shape_miss(key, text, style, scale),
         };
-        self.cache
-            .get(slot)
-            .expect("the slot was just found or filled")
+        self.cache.get(slot)
     }
 
     /// One line of the style registered as `id` with no text in it, at
@@ -554,7 +689,7 @@ impl TextEngine {
     }
 
     #[cold]
-    fn shape_miss(&mut self, key: TextKey, text: &str, style: &TextStyle, scale: f32) -> TextKey {
+    fn shape_miss(&mut self, key: TextKey, text: &str, style: &TextStyle, scale: f32) -> Slot {
         let scaled = self.scaled(style, scale);
         let max_width = key.width().shaping_width();
         let hinting = crate::raster::hinting(scale, scaled.font_size);
@@ -1006,13 +1141,12 @@ mod tests {
     }
 
     /// The cache counts the shapes it drops to make room, and a dropped
-    /// shape is made again. A shape put under a key the map holds already
-    /// (a hash collision of two texts, which a test cannot stage) replaces
-    /// it and is not counted; that branch is untested.
+    /// shape is made again. A shape put under a key the cache holds already
+    /// replaces it and is not counted ([`a_hit_compares_content`]).
     #[test]
     fn evicted_shapes_are_counted_and_shaped_again() {
         let mut engine = TextEngine::new(&tuffy());
-        engine.cache = ShapeCache::new(NonZeroUsize::new(2).expect("nonzero"));
+        engine.cache = ShapeCache::new(NonZeroU32::new(2).expect("nonzero"));
         let style = engine.style(&TextStyle::default());
         for text in ["one", "two", "three"] {
             engine.shape(text, style, None, 1.0).expect("a known style");
@@ -1168,7 +1302,7 @@ mod tests {
             assert!(Arc::ptr_eq(served, &first));
         }
         assert_eq!(shapes(&engine), 1);
-        assert_eq!(engine.cache.map.len(), 1);
+        assert_eq!(engine.cache.table.len(), 1);
         // A hit compares the text, not only its hash.
         let other = engine.shape_style("label 8", &style, Some(400), 1.0);
         assert!(!Arc::ptr_eq(other, &first));
@@ -1178,24 +1312,103 @@ mod tests {
     /// A hit compares the text, not only its key: the same key with other
     /// text stands for a hash collision, which no two real texts can be
     /// made to stage. The key's own slot and the `Unbounded` slot a
-    /// fitting bounded request is served from both compare it.
+    /// fitting bounded request is served from both compare it. A shape
+    /// stored under a held key replaces that entry in place: no second
+    /// entry, and no eviction counted.
     #[test]
     fn a_hit_compares_content() {
         let library = tuffy();
-        let mut cache = ShapeCache::new(NonZeroUsize::new(4).expect("nonzero"));
+        let mut cache = ShapeCache::new(NonZeroU32::new(4).expect("nonzero"));
         let style = TextStyle::default();
         let unbounded = TextKey::scaled_px("alpha", &style, None, 1.0);
         let bounded = TextKey::scaled_px("alpha", &style, Some(400), 1.0);
         let shaped = Arc::new(fresh(&library, "alpha", &style, 1.0, None));
-        assert_eq!(cache.insert(unbounded, "alpha", &style, shaped), unbounded);
-        assert_eq!(cache.find(unbounded, "alpha", &style), Some(unbounded));
+        let slot = cache.insert(unbounded, "alpha", &style, shaped);
+        assert_eq!(cache.keys(), [unbounded]);
+        assert_eq!(cache.find(unbounded, "alpha", &style), Some(slot));
         assert_eq!(
             cache.find(bounded, "alpha", &style),
-            Some(unbounded),
+            Some(slot),
             "anchor: alpha fits at 400, so the unbounded slot serves it"
         );
         assert_eq!(cache.find(unbounded, "omega", &style), None);
         assert_eq!(cache.find(bounded, "omega", &style), None);
+
+        let omega = Arc::new(fresh(&library, "omega", &style, 1.0, None));
+        assert_eq!(
+            cache.insert(unbounded, "omega", &style, Arc::clone(&omega)),
+            slot
+        );
+        assert_eq!(
+            (cache.keys(), cache.evictions),
+            (vec![unbounded], 0),
+            "replaced in place"
+        );
+        assert_eq!(cache.find(unbounded, "alpha", &style), None);
+        assert_eq!(cache.find(unbounded, "omega", &style), Some(slot));
+        assert!(Arc::ptr_eq(cache.get(slot), &omega));
+    }
+
+    /// A hit marks its shape used, so the next one out is the least
+    /// recently used, not the oldest made.
+    #[test]
+    fn a_hit_keeps_its_shape_in_the_cache() {
+        let mut engine = TextEngine::new(&tuffy());
+        engine.cache = ShapeCache::new(NonZeroU32::new(2).expect("nonzero"));
+        let style = engine.style(&TextStyle::default());
+        let mut made = Vec::new();
+        for text in ["one", "two", "one", "three", "one", "two"] {
+            engine.shape(text, style, None, 1.0).expect("a known style");
+            made.push(shapes(&engine));
+        }
+        let first = made[0];
+        assert_eq!(
+            made,
+            [first, first + 1, first + 1, first + 2, first + 2, first + 3],
+            "\"one\" stays through \"three\", and \"two\" left for it"
+        );
+        assert_eq!(engine.evictions(), 2);
+    }
+
+    /// The cache against a plain list, newest first, over a long mix of
+    /// hits and misses with room for three: the same shapes held in the
+    /// same order, and the same count of evictions.
+    #[test]
+    fn the_cache_drops_the_least_recently_used() {
+        const ROOM: usize = 3;
+        let library = tuffy();
+        let style = TextStyle::default();
+        let shaped = Arc::new(fresh(&library, "any", &style, 1.0, None));
+        let texts = ["a", "b", "c", "d", "e", "f"];
+        let key = |text: &str| TextKey::scaled_px(text, &style, None, 1.0);
+        let mut cache = ShapeCache::new(NonZeroU32::new(ROOM as u32).expect("nonzero"));
+        let mut list: std::collections::VecDeque<&str> = std::collections::VecDeque::new();
+        let (mut evictions, mut hits) = (0_u64, 0_u32);
+        let mut seed = 0x2545_f491_u32;
+        for _ in 0..600 {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let text = texts[(seed >> 24) as usize % texts.len()];
+            if let Some(slot) = cache.find(key(text), text, &style) {
+                let _ = cache.get(slot);
+                hits += 1;
+            } else {
+                cache.insert(key(text), text, &style, Arc::clone(&shaped));
+            }
+            if let Some(at) = list.iter().position(|held| *held == text) {
+                list.remove(at);
+            } else if list.len() == ROOM {
+                list.pop_back();
+                evictions += 1;
+            }
+            list.push_front(text);
+            let expected: Vec<TextKey> = list.iter().map(|text| key(text)).collect();
+            assert_eq!(cache.keys(), expected);
+            assert_eq!(cache.evictions, evictions);
+        }
+        assert!(
+            hits > 100 && evictions > 100,
+            "anchor: both paths ran often ({hits} hits, {evictions} evictions)"
+        );
     }
 
     /// Every line of these fits the width and none wraps, so only the
@@ -1724,15 +1937,15 @@ mod tests {
                     .then_some((limit, shaped))
             })
             .expect("anchor: a width it wraps narrower than");
-        let entries = engine.cache.map.len();
+        let entries = engine.cache.table.len();
         let _ = engine.shape_style(text, &style, Some(limit), 1.0);
-        assert_eq!(engine.cache.map.len(), entries, "a hit");
+        assert_eq!(engine.cache.table.len(), entries, "a hit");
         let laid_out = wrapped.size.width as u32;
-        assert!(
-            !engine
+        assert_eq!(
+            engine
                 .cache
-                .map
-                .contains(&TextKey::scaled_px(text, &style, Some(laid_out), 1.0)),
+                .slot_of(TextKey::scaled_px(text, &style, Some(laid_out), 1.0)),
+            None,
             "no laid-out alias"
         );
         let before = shapes(&engine);

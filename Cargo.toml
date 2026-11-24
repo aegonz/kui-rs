@@ -47,7 +47,9 @@ uuid = { version = "1", features = ["v7"] }
 parking_lot = "0.12"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-lru = "0.18"
+# The owned text engine's shape cache (`ShapeCache`): a table of entry
+# indices. The version lru pulled in before, so resolution stays offline.
+hashbrown = { version = "0.17", default-features = false, features = ["inline-more"] }
 resvg = { version = "0.47", default-features = false }
 thiserror = "2"
 # KUI v2 V1: the display link and OS reads (kui-frame, kui-host). This

@@ -111,9 +111,9 @@ const LEAF_DIRECT: &[(&str, &[&str])] = &[
         &[
             "cosmic-text",
             "fontdb",
+            "hashbrown",
             "kui-types",
             "libc",
-            "lru",
             "parking_lot",
             "read-fonts",
             "rustc-hash",
