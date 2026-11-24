@@ -54,7 +54,7 @@ use super::super::metal::LegacySplit;
 #[cfg(feature = "wgpu-frame-end")]
 use super::PASSES;
 use super::stand_in::{
-    CONTROL_EARLY, Mtl, SyncDraw, WAIT, encode_frame, shared_word, target, times, vouched,
+    CONTROL_EARLY, Mtl, SyncDraw, encode_frame, shared_word, target, times, vouched,
     wait_completed, write_word,
 };
 use super::{GpuCompletion, GpuEndSource, IN_FLIGHT, METAL_DEVICE, metal_device};
@@ -174,11 +174,7 @@ impl Rig {
 
     /// Wait until every buffer the ring holds in flight has finished.
     fn settle(&self) {
-        let deadline = Instant::now() + WAIT;
-        while !self.ring.settled() {
-            assert!(Instant::now() < deadline, "the ring's buffers complete");
-            std::thread::yield_now();
-        }
+        crate::graphics::gpu_wait::until("the ring's buffers complete", || self.ring.settled());
     }
 
     /// The newest in-flight buffer's GPU start and end, once settled.
@@ -192,12 +188,7 @@ impl Rig {
     }
 
     fn finish(&self) {
-        self.device
-            .poll(wgpu::PollType::Wait {
-                submission_index: None,
-                timeout: Some(WAIT),
-            })
-            .expect("the frames complete");
+        crate::graphics::gpu_wait::device_idle(&self.device, "the frames complete");
     }
 }
 
@@ -1489,11 +1480,7 @@ fn a_pre_encoded_ring_holds_one_unenqueued_sentinel_and_keeps_it_when_full() {
     assert_eq!(ring.held_status(), None, "another source drops it");
     ring.set_source(GpuEndSource::PreEncodedSentinel);
     drop(hold);
-    let deadline = Instant::now() + WAIT;
-    while !ring.settled() {
-        assert!(Instant::now() < deadline, "the sentinels complete");
-        std::thread::yield_now();
-    }
+    crate::graphics::gpu_wait::until("the sentinels complete", || ring.settled());
     ring.commit_after_submit(Some(99), GpuCompletion::submit_returned());
     assert_eq!(ring.held_status(), None, "the held sentinel is committed");
     assert_eq!(ring.in_flight(), 1, "the full ring was read first");

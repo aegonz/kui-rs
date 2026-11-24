@@ -1255,7 +1255,6 @@ mod tests {
     fn a_sync_word_sentinel_copies_what_the_frame_last_wrote() {
         const TEST: &str = "a_sync_word_sentinel_copies_what_the_frame_last_wrote";
         const FRAMES: u32 = 8;
-        const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
         let _device_lock = METAL_DEVICE
             .lock()
@@ -1291,20 +1290,10 @@ mod tests {
                     draw.encode(target);
                 })
                 .expect("a present on the bare layer");
-            device
-                .poll(wgpu::PollType::Wait {
-                    submission_index: None,
-                    timeout: Some(WAIT),
-                })
-                .expect("the frame completes");
-            let deadline = std::time::Instant::now() + WAIT;
-            while !window.gpu_completion.settled() {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "the sentinel completes"
-                );
-                std::thread::yield_now();
-            }
+            crate::graphics::gpu_wait::device_idle(&device, "the frame completes");
+            crate::graphics::gpu_wait::until("the sentinel completes", || {
+                window.gpu_completion.settled()
+            });
             copied.push(window.gpu_completion.copied_word());
             window.gpu_completion.clear_copied_word();
         }
@@ -1408,7 +1397,6 @@ mod tests {
     #[cfg(target_os = "macos")]
     fn the_word_after_the_drawable_copy(source: GpuEndSource, test: &str) {
         const FRAMES: u32 = 8;
-        const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
         let Some(bare) = bare_surface(wgpu::TextureUsages::COPY_DST, test) else {
             return;
@@ -1460,20 +1448,10 @@ mod tests {
             let mut frame_buffers = Vec::new();
             #[cfg(feature = "wgpu-frame-end")]
             wgpu::wgc::kui::take_frame_ends(&mut frame_buffers);
-            device
-                .poll(wgpu::PollType::Wait {
-                    submission_index: None,
-                    timeout: Some(WAIT),
-                })
-                .expect("the frame completes");
-            let deadline = std::time::Instant::now() + WAIT;
-            while !window.gpu_completion.settled() {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "the sentinel completes"
-                );
-                std::thread::yield_now();
-            }
+            crate::graphics::gpu_wait::device_idle(&device, "the frame completes");
+            crate::graphics::gpu_wait::until("the sentinel completes", || {
+                window.gpu_completion.settled()
+            });
             copied.push(window.gpu_completion.copied_word());
             #[cfg(feature = "wgpu-frame-end")]
             {
@@ -1575,7 +1553,6 @@ mod tests {
     fn a_frame_end_through_a_drawable_is_the_frames_own_buffer() {
         const TEST: &str = "a_frame_end_through_a_drawable_is_the_frames_own_buffer";
         const FRAMES: u32 = 8;
-        const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
         let _device_lock = METAL_DEVICE
             .lock()
@@ -1617,17 +1594,10 @@ mod tests {
                     .collect::<Vec<_>>(),
             );
             costs.push(presentation.gpu_cost);
-            device
-                .poll(wgpu::PollType::Wait {
-                    submission_index: None,
-                    timeout: Some(WAIT),
-                })
-                .expect("the frame completes");
-            let deadline = std::time::Instant::now() + WAIT;
-            while !window.gpu_completion.settled() {
-                assert!(std::time::Instant::now() < deadline, "the frame completes");
-                std::thread::yield_now();
-            }
+            crate::graphics::gpu_wait::device_idle(&device, "the frame completes");
+            crate::graphics::gpu_wait::until("the frame completes", || {
+                window.gpu_completion.settled()
+            });
         }
         for (index, labels) in labels.iter().enumerate() {
             let count = |name: &str| labels.iter().filter(|label| *label == name).count();
