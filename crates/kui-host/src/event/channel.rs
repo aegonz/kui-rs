@@ -13,10 +13,11 @@
 //! runaway producer until memory runs out. The queue is small and bounded,
 //! and every send is immediate:
 //!
-//! - **Never blocks**: a send that finds the queue full evicts an older
-//!   replaceable event (a pointer move, a resize, a redraw, a frame
-//!   interval, a background) when that keeps discrete input in order, and
-//!   is refused otherwise.
+//! - **Never blocks**: a send that finds the queue full replaces the
+//!   oldest queued event of its kind when it coalesces (a pointer move, a
+//!   size, a redraw request, a frame interval), or the oldest queued
+//!   pointer move when it is discrete, so discrete events keep their order
+//!   and nothing but a move is lost; it is refused otherwise.
 //! - **Wakes once per admitted send**: the receiver polls with `try_recv`
 //!   on its own thread, woken through its [`QueueWaker`] (the window's
 //!   `WakeSlot`), also when the last sender drops.
@@ -45,7 +46,9 @@ pub enum TryRecvError {
 /// Why a send was refused; the event comes back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrySendError<T> {
-    /// The queue is full and holds no replaceable event to evict.
+    /// The queue is full and holds nothing the event may replace: no
+    /// pointer move for a discrete event, none of its own kind for one that
+    /// coalesces.
     Full(T),
     /// The receiver dropped.
     Closed(T),
@@ -769,6 +772,84 @@ mod tests {
             })
         ));
         assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+    }
+
+    /// What a receiver holds, oldest first, by kind.
+    fn drained(rx: &mut BoundedEventReceiver<WindowEvent>) -> Vec<String> {
+        let mut kinds = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            kinds.push(match event {
+                WindowEvent::Resized { geometry } => {
+                    format!("size {}", geometry.logical_size.width)
+                }
+                WindowEvent::ScaleFactorChanged { geometry } => {
+                    format!("scale {}", geometry.scale_factor)
+                }
+                WindowEvent::Input(InputEvent::MouseMoved { x, .. }) => format!("move {x}"),
+                WindowEvent::Input(InputEvent::Keyboard {
+                    event: KeyboardEvent::Pressed { key, .. },
+                    ..
+                }) => format!("key {key:?}"),
+                _ => "other".to_owned(),
+            });
+        }
+        kinds
+    }
+
+    fn size(width: u32, scale: f64) -> WindowEvent {
+        WindowEvent::Resized {
+            geometry: WindowGeometry::from_logical_pixels(width, 600, scale),
+        }
+    }
+
+    /// A discrete event takes the place of a pointer move queued behind a
+    /// size, and the size stays.
+    #[test]
+    fn a_discrete_event_takes_a_pointer_moves_place_behind_a_size() {
+        let (tx, mut rx) = bounded_event_channel(3, window_event_coalesce_key);
+        tx.send(size(800, 2.0)).expect("a size should queue");
+        tx.send(mouse_move(1.0)).expect("a move should queue");
+        tx.send(key_press('a')).expect("a key should queue");
+        tx.send(key_press('b'))
+            .expect("a key should take the move's place");
+        assert_eq!(
+            drained(&mut rx),
+            ["size 800", "key Character('a')", "key Character('b')"]
+        );
+    }
+
+    /// In a full queue a size replaces the oldest queued size, a scale
+    /// change included (both carry the whole geometry).
+    #[test]
+    fn a_size_replaces_the_oldest_size_when_full() {
+        let (tx, mut rx) = bounded_event_channel(2, window_event_coalesce_key);
+        tx.send(size(800, 2.0)).expect("a size should queue");
+        tx.send(key_press('a')).expect("a key should queue");
+        tx.send(WindowEvent::ScaleFactorChanged {
+            geometry: WindowGeometry::from_logical_pixels(800, 600, 1.0),
+        })
+        .expect("a scale change should replace the size");
+        assert_eq!(drained(&mut rx), ["key Character('a')", "scale 1"]);
+
+        tx.send(size(800, 2.0)).expect("a size should queue");
+        tx.send(key_press('a')).expect("a key should queue");
+        tx.send(size(1024, 2.0))
+            .expect("a size should replace the size");
+        assert_eq!(drained(&mut rx), ["key Character('a')", "size 1024"]);
+    }
+
+    /// An event that coalesces, with none of its kind queued, is refused
+    /// rather than take a pointer move's place.
+    #[test]
+    fn an_event_that_coalesces_takes_no_other_kinds_place() {
+        let (tx, mut rx) = bounded_event_channel(2, window_event_coalesce_key);
+        tx.send(mouse_move(1.0)).expect("a move should queue");
+        tx.send(key_press('a')).expect("a key should queue");
+        assert!(matches!(
+            tx.send(size(800, 2.0)),
+            Err(TrySendError::Full(WindowEvent::Resized { .. }))
+        ));
+        assert_eq!(drained(&mut rx), ["move 1", "key Character('a')"]);
     }
 
     /// A discrete event never takes the place of a queued size, frame

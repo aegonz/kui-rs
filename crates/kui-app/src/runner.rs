@@ -596,6 +596,9 @@ struct Outbox {
     /// The channel refused the last event sent: the warning for this run of
     /// refusals is logged.
     refusing: Cell<bool>,
+    /// More than [`OUTBOX_MAX`] events waited since the outbox was last
+    /// empty: the warning for it is logged.
+    over: Cell<bool>,
 }
 
 impl Outbox {
@@ -604,6 +607,7 @@ impl Outbox {
             events,
             waiting: RefCell::new(VecDeque::new()),
             refusing: Cell::new(false),
+            over: Cell::new(false),
         }
     }
 
@@ -615,6 +619,12 @@ impl Outbox {
         let mut waiting = self.waiting.borrow_mut();
         if !waiting.is_empty() {
             if kept || waiting.len() < OUTBOX_MAX {
+                if waiting.len() >= OUTBOX_MAX && !self.over.replace(true) {
+                    tracing::warn!(
+                        "the window's outbox holds {OUTBOX_MAX} events: it keeps every event \
+                         but a pointer move until the UI thread drains the channel"
+                    );
+                }
                 waiting.push_back(event);
                 return true;
             }
@@ -638,7 +648,8 @@ impl Outbox {
     }
 
     /// Send the events waiting, oldest first, until the channel refuses
-    /// one. Returns whether any still waits.
+    /// one. Returns whether any still waits. An outbox it empties gives
+    /// back the room a long stall grew past [`OUTBOX_MAX`].
     fn flush(&self) -> bool {
         let mut waiting = self.waiting.borrow_mut();
         while let Some(event) = waiting.pop_front() {
@@ -651,6 +662,10 @@ impl Outbox {
                 Err(TrySendError::Closed(_)) => waiting.clear(),
             }
         }
+        if waiting.capacity() > OUTBOX_MAX {
+            waiting.shrink_to(OUTBOX_MAX);
+        }
+        self.over.set(false);
         false
     }
 
@@ -1138,10 +1153,10 @@ impl Open {
     }
 
     /// Send `event` to the loop ([`Outbox::send`]); whether it reaches the
-    /// loop, sent or waiting. A full channel refuses only a discrete event
-    /// behind a full queue of them (the loop drains 64 per iteration), which
-    /// a UI thread that stopped draining leaves. A text input the translator
-    /// made is numbered here.
+    /// loop, sent or waiting. A full channel (the loop drains 64 per
+    /// iteration, so one a UI thread stopped draining) refuses an event that
+    /// finds no pointer move to replace, or, for one that coalesces, none of
+    /// its kind. A text input the translator made is numbered here.
     fn send(&self, mut event: HostEvent) -> bool {
         if let HostEvent::Input(InputEvent::Text { entry, .. }) = &mut event
             && *entry == TextEntry::UNNUMBERED
@@ -1579,9 +1594,9 @@ mod tests {
 
     /// With nothing waiting, a pointer move the full channel refuses is
     /// dropped; any other event waits, and every event sent after it,
-    /// pointer moves included, queues behind it in order. (In the channel,
-    /// a refused event other than a move may still take a queued move's
-    /// place.)
+    /// pointer moves included, queues behind it in order. In the full
+    /// channel, the occlusion sent after the move takes its place: the only
+    /// loss.
     #[test]
     fn only_a_pointer_move_is_dropped_and_nothing_overtakes_a_waiting_event() {
         let (events, mut rx, room) = full_channel();
@@ -1597,13 +1612,16 @@ mod tests {
         outbox.send(text(2));
         let waiting: Vec<_> = outbox.waiting.borrow().iter().map(kind).collect();
         assert_eq!(waiting, ["text 1", "move 2", "occluded true", "text 2"]);
-        let mut got = received(&outbox, &mut rx, room);
-        got.retain(|kind| !kind.starts_with("move"));
-        assert_eq!(got, ["text 1", "occluded true", "text 2"]);
+        assert_eq!(
+            received(&outbox, &mut rx, room),
+            ["text 1", "occluded true", "text 2"],
+            "the occlusion took the move's place in the channel"
+        );
     }
 
     /// Past its cap the outbox drops pointer moves and keeps every other
-    /// event, and a closed channel empties it.
+    /// event, and a closed channel empties it and gives back the room it
+    /// grew.
     #[test]
     fn a_full_outbox_drops_only_pointer_moves_and_a_closed_channel_empties_it() {
         let (events, rx, _) = full_channel();
@@ -1629,10 +1647,18 @@ mod tests {
             ["release Character('a')", "text 2"],
             "the move dropped"
         );
+        let grown = waiting.capacity();
+        assert!(grown > OUTBOX_MAX, "grown past the cap");
+        assert!(outbox.over.get(), "past the cap, warned");
         drop(waiting);
         drop(rx);
         assert!(!outbox.flush(), "a closed channel");
         assert!(!outbox.waits(), "emptied");
+        assert!(
+            outbox.waiting.borrow().capacity() < grown,
+            "the room given back"
+        );
+        assert!(!outbox.over.get(), "the warning rearmed");
     }
 
     /// D4: a UI thread that ended in time has dropped its reference, so

@@ -5,12 +5,12 @@
 //! runner: a text input or a key the full channel refuses waits, and every
 //! event after it queues behind it; the runner drops only pointer moves,
 //! which the model does not send, and the outbox's cap is not modelled);
-//! the UI thread applies each by the fate rule and stores a snapshot after each step in the slot
-//! (`src/app/ime_slot.rs`, included by path against loom's atomics). The
-//! UI side here is a model of kui-core's: it applies the same rules with
-//! the same shared code ([`TextEntry::ended_by`], [`ImePrediction::apply`],
-//! [`kui_types::ImeReplace::honoured`]), on fields that are a prediction
-//! each.
+//! the UI thread applies each by the fate rule and stores a snapshot after
+//! each step in the slot (`src/app/ime_slot.rs`, included by path against
+//! loom's atomics). The UI side here is a model of kui-core's: it applies
+//! the same rules with the same shared code ([`TextEntry::ended_by`],
+//! [`ImePrediction::apply`], [`kui_types::ImeReplace::honoured`]), on
+//! fields that are a prediction each.
 //!
 //! Each scenario runs under every interleaving up to loom's preemption
 //! bound, then both sides finish, and the run is checked:
