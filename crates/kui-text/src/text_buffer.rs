@@ -1242,6 +1242,48 @@ mod tests {
         );
     }
 
+    /// The hinting flag moves no glyph: a cut label's probe measures the
+    /// cut as wide with the flag as without it, the search finds the same
+    /// cut either way, and the shape drawn, made with the flags its probes
+    /// carried, is as wide as a probe measured it. Over sizes on both
+    /// sides of the hinted range and widths that cut.
+    #[test]
+    fn a_cut_label_measures_as_its_shape_with_either_hinting() {
+        let mut fonts = tuffy().font_system();
+        let text = "AAPL 187.42 +1.3%";
+        let hintings = [CacheKeyFlags::empty(), CacheKeyFlags::DISABLE_HINTING];
+        let mut cuts = 0;
+        for size in [9.0, 14.0, 23.0, 31.0] {
+            let label = TextStyle::default().font_size(size).single_line();
+            let clip = label.overflow(TextOverflow::Clip);
+            let whole = TextBuffer::new(&mut fonts, text, &clip, None).width();
+            for eighths in 1..8_u8 {
+                let width = (whole * f32::from(eighths) / 8.0).floor();
+                let at = format!("{size} px at {width} px");
+                let drawn = hintings.map(|flags| {
+                    let shape =
+                        TextBuffer::with_flags(&mut fonts, text, &label, Some(width), flags);
+                    assert!(shape.truncated(), "anchor: {at} cuts");
+                    let cut = shape.buffer().lines[0].text().to_owned();
+                    // The cut as a probe of either hinting measures it.
+                    let probed = hintings.map(|probe_flags| {
+                        let mut probe = Buffer::new_empty(PLACEHOLDER_METRICS);
+                        measure_single_line_width(&mut probe, &mut fonts, &cut, &label, probe_flags)
+                    });
+                    assert_eq!(
+                        probed,
+                        [shape.width(); 2],
+                        "{at} with {flags:?}: {cut:?} is drawn as wide as a probe measures it"
+                    );
+                    (cut, shape.size())
+                });
+                assert_eq!(drawn[0], drawn[1], "{at}: the same cut either way");
+                cuts += usize::from(drawn[0].0.len() > ELLIPSIS.len());
+            }
+        }
+        assert!(cuts >= 24, "anchor: the cuts keep text ({cuts} of 28)");
+    }
+
     /// KNOWN LIMITATION (audit F1, deliberate): letter spacing is applied
     /// POST-shape, so cosmic-text's wrap decisions are made with the
     /// UNTRACKED advances. Wrap-enabled tracked text therefore breaks
