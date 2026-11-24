@@ -1159,9 +1159,51 @@ impl SegmentRecorder<'_> {
         });
     }
 
+    /// [`SegmentRecorder::push`] of an array, for a caller that always
+    /// pushes the same count: the length is known where it is called, so
+    /// two or more records are copied and split into runs there, for that
+    /// length, with no call. A push whose length varies keeps the one
+    /// out-of-line body ([`SegmentRecorder::push`]).
+    ///
+    /// ```
+    /// # use kui_records::*;
+    /// let row = RowIndex::new(2).unwrap();
+    /// let mut delta = FrameDelta::new();
+    /// let mut segment = delta.begin_segment(SegmentHeader {
+    ///     id: SegmentId::new(0, 0).unwrap(),
+    ///     layer: Layer::Base,
+    ///     root_row: row,
+    ///     order_key: 0,
+    ///     clip_group: 0,
+    /// });
+    /// let line = LineRec::new([0.0; 2], [4.0, 0.0], 1.0, Paint::slot(1), row);
+    /// segment.push_array(&[line; 4]);
+    /// segment.finish();
+    /// // Four records of one kind and row: one run.
+    /// assert_eq!(delta.runs().len(), 1);
+    /// assert_eq!(delta.runs()[0].count, 4);
+    /// ```
+    #[inline]
+    pub fn push_array<R: Footprint, const N: usize>(&mut self, records: &[R; N]) {
+        match records.as_slice() {
+            [] => {}
+            [record] => self.push_one(record),
+            records => self.push_runs(records),
+        }
+    }
+
     /// [`SegmentRecorder::push`] of two or more records.
     #[inline(never)]
     fn push_many<R: Footprint>(&mut self, records: &[R]) {
+        self.push_runs(records);
+    }
+
+    /// Copy two or more records and split them into runs: the body of
+    /// [`SegmentRecorder::push_many`], and of
+    /// [`SegmentRecorder::push_array`] where it is called.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn push_runs<R: Footprint>(&mut self, records: &[R]) {
         let offset = self.delta.bytes.push(records);
         let mut start = 0;
         while start < records.len() {
@@ -1383,6 +1425,39 @@ mod tests {
             });
         }
         assert!(delta.run_records::<LineRec>(&runs[0]).is_none());
+    }
+
+    /// An array push records what a slice push of it records: the same
+    /// bytes and the same runs, split where the row changes, for none, one
+    /// and several records.
+    #[test]
+    fn an_array_push_records_what_a_slice_push_records() {
+        let record = |array: bool| {
+            let mut delta = FrameDelta::new();
+            let mut segment = delta.begin_segment(header(0, 0, 1));
+            let wide = QuadRec::new([0.0, 0.0, 9.0, 3.0], Paint::slot(2), RowIndex::test(1));
+            let many = [quad(1), wide, quad(2), quad(2)];
+            if array {
+                segment.push_array::<QuadRec, 0>(&[]);
+                segment.push_array(&[quad(3)]);
+                segment.push_array(&many);
+            } else {
+                segment.push::<QuadRec>(&[]);
+                segment.push(&[quad(3)]);
+                segment.push(&many);
+            }
+            segment.finish();
+            let write = delta.segments()[0];
+            let runs: Vec<_> = delta.runs_of(&write).to_vec();
+            let bytes: Vec<u8> = runs
+                .iter()
+                .flat_map(|run| delta.run_bytes(run).to_vec())
+                .collect();
+            (runs, bytes)
+        };
+        let (runs, bytes) = record(true);
+        assert_eq!(runs.len(), 3, "row 3, then rows 1 and 2");
+        assert_eq!((runs, bytes), record(false));
     }
 
     #[test]
