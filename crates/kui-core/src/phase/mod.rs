@@ -1986,6 +1986,10 @@ impl Phases {
             self.number = 1;
         }
         self.layout.frame = self.number;
+        if let Some(text) = &mut self.text {
+            // The shape cache keeps this frame's texts over older ones.
+            text.begin_frame();
+        }
         self.layout.deferred_measure = false;
         self.layout.touched.clear();
         self.layout.resized.clear();

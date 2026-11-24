@@ -573,7 +573,7 @@ fn full_cache_hit_costs() {
 }
 
 /// What a miss costs with the engine's cache full, so each miss also
-/// drops a shape the clock hand finds unused: the median, 99th and 99.9th
+/// drops a shape the frame clock finds unused this frame: the median, 99th and 99.9th
 /// percentile and the largest of 300,000 misses one by one, and the
 /// misses over 20 and 50 µs. A miss is the shaping, the entry's text and
 /// the table's insert. The engine's table never rehashes:

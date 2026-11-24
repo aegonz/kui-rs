@@ -103,6 +103,12 @@ impl WindowText {
         &mut self.engine
     }
 
+    /// Start a frame for the engine's shape cache
+    /// ([`TextEngine::begin_frame`]).
+    pub(super) fn begin_frame(&mut self) {
+        self.engine.begin_frame();
+    }
+
     /// Measured raster ink envelope `[left, top, right, bottom]` relative to a
     /// glyph's `(gx, gy)` across every accepted character of `table` and all
     /// four x subpixel bins at `(device_size, scale)`.

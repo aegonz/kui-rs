@@ -1,6 +1,7 @@
 //! The engine's shaped-text cache ([`ShapeCache`]): its entries in one
-//! `Vec`, its own hash table over them ([`ShapeTable`]), and a clock hand
-//! that picks the entry a full cache drops.
+//! `Vec`, its own hash table over them ([`ShapeTable`]), and a frame clock
+//! that picks the entry a full cache drops: the next one, from a hand, no
+//! lookup has used this frame.
 
 use std::num::NonZeroU16;
 use std::sync::Arc;
@@ -306,8 +307,7 @@ impl ShapeTable {
 /// Buckets per entry of capacity, at least ([`ShapeCache::new`]). Three
 /// held the full cache's two-probe hits (a width the text wraps at) 12 %
 /// slower than F-354's hashbrown table; four (512 KB of buckets and 64 KB
-/// of control bytes at the engine's capacity) and the early own-home load
-/// in [`ShapeCache::find`] brought them level (F-353).
+/// of control bytes at the engine's capacity) brought them level (F-353).
 const TABLE_ROOM: usize = 4;
 
 /// The engine's shaped-text cache, under [`TextKey`]s, with no lock and no
@@ -324,15 +324,33 @@ const TABLE_ROOM: usize = 4;
 /// the buckets whose control byte holds the half's top seven bits, and
 /// only the entries whose bucket holds the same half.
 ///
-/// A full cache drops an entry by the clock (CLOCK, or second chance):
-/// each entry has a bit, which a hit sets, writing only if it was clear,
-/// so a hit on an entry already marked writes nothing. To make room, a
-/// hand walks the entries from where it last stopped, clearing the bits
-/// it passes, and drops the first entry whose bit is clear; the new entry
-/// takes its slot with its bit clear. The hand reads 64 bits at a time and
-/// goes round at most once, since one turn clears every bit. An insert
-/// allocates nothing but the entry's text, and an entry keeps its slot
-/// for as long as it is held.
+/// A full cache drops an entry the current frame has not used, by a clock
+/// over frames: each entry keeps the frame it was last used in, a byte,
+/// which a hit writes only when it is not the current frame's, so a
+/// second hit in a frame writes nothing. To make room, a hand walks the
+/// entries from where it last stopped and drops the first one not used
+/// this frame; the new entry takes its slot as not used this frame
+/// either, so a shape made once and never asked again goes first. The
+/// engine's owner moves the frame on ([`Self::begin_frame`]), which
+/// turns every entry back into one not used this frame without touching
+/// any. The byte counts 255 frames, 0 to 254; the frame after 254 is 0
+/// again and resets every entry's byte to 255, which no frame is, so a
+/// byte stamped 255 frames or more ago never reads as this frame's: one
+/// fill of the bytes (10 KB at the engine's capacity) every 255 frames.
+///
+/// So a frame never drops a shape it has used while one it has not used
+/// is held: the cache keeps a frame's texts as least-recently-used order
+/// does, and as F-354's list did (`the_cache_against_least_recently_used`).
+/// A clock whose hand cleared the marks it passed (the cache's first
+/// F-353 form) dropped texts the frame was still using once nearly every
+/// entry was marked: 80 times the shapes a frame at 99.9 % of capacity.
+///
+/// When a frame has used every entry, its texts outnumber the cache: the
+/// hand went round once in vain, so for the rest of that frame it drops
+/// the entry under it without looking (the frame is crowded, counted in
+/// [`Self::crowded_frames`]). The hand reads eight entries' frames a word.
+/// An insert allocates nothing but the entry's text, and an entry keeps
+/// its slot for as long as it is held.
 ///
 /// The table is made at its full size and never rehashes (`ShapeTable`).
 pub(crate) struct ShapeCache {
@@ -340,16 +358,31 @@ pub(crate) struct ShapeCache {
     entries: Vec<CacheEntry>,
     /// Entries held at most: `entries` never grows past it.
     capacity: usize,
-    /// A bit per slot, set when a hit reads its entry and cleared when the
-    /// hand passes it.
-    visited: Box<[u64]>,
+    /// Per slot, the frame its entry was last used in (a byte of
+    /// [`Self::frame`]) or [`Self::OLD`]; a new entry's is the frame
+    /// before. Whole words of eight, so the hand reads a word at a time; a
+    /// slot past the capacity is never read.
+    used: Box<[u8]>,
+    /// The current frame, 0 to [`Self::LAST_FRAME`] ([`Self::begin_frame`]).
+    frame: u8,
+    /// Whether the hand went round once this frame and found every entry
+    /// used: it then drops the entry under it until the frame ends.
+    crowded: bool,
     /// The next slot the hand looks at.
     hand: u32,
     /// Shapes the cache dropped to make room ([`crate::TextEngine::evictions`]).
     evictions: u64,
+    /// Frames whose texts outnumbered the cache ([`Self::crowded_frames`]).
+    crowded_frames: u64,
 }
 
 impl ShapeCache {
+    /// The last frame before the frame byte starts again at 0.
+    const LAST_FRAME: u8 = 254;
+    /// An entry's frame byte when it was last used before the current run
+    /// of frames, or never: no frame is 255, so this frame has not used it.
+    const OLD: u8 = u8::MAX;
+
     /// A cache of at most `capacity` entries, with its table of four
     /// buckets or more per entry, a power of two: 65,536 buckets (512 KB,
     /// and 64 KB of control bytes) for 10,000 entries.
@@ -365,15 +398,38 @@ impl ShapeCache {
             table: ShapeTable::new((capacity * TABLE_ROOM).next_power_of_two()),
             entries: Vec::new(),
             capacity,
-            visited: vec![0; capacity.div_ceil(64)].into_boxed_slice(),
+            used: vec![Self::OLD; capacity.div_ceil(8) * 8].into_boxed_slice(),
+            frame: 0,
+            crowded: false,
             hand: 0,
             evictions: 0,
+            crowded_frames: 0,
         }
     }
 
     /// Shapes the cache dropped to make room.
     pub(crate) const fn evictions(&self) -> u64 {
         self.evictions
+    }
+
+    /// Frames that used every entry and still asked for another shape:
+    /// their texts outnumbered the cache, which then dropped shapes the
+    /// frame was using.
+    pub(crate) const fn crowded_frames(&self) -> u64 {
+        self.crowded_frames
+    }
+
+    /// Start the next frame: every entry is one the frame has not used
+    /// yet. Writes two fields and reads no entry, but after frame 254,
+    /// every 255th frame, fills every entry's frame byte with [`Self::OLD`].
+    pub(crate) fn begin_frame(&mut self) {
+        self.crowded = false;
+        if self.frame == Self::LAST_FRAME {
+            self.frame = 0;
+            self.used.fill(Self::OLD);
+        } else {
+            self.frame += 1;
+        }
     }
 
     /// The entry under `key`, by key alone. Kept out of line: inlined
@@ -429,25 +485,24 @@ impl ShapeCache {
         (&*self.entries[slot as usize].content == content).then_some(Slot(slot))
     }
 
-    /// The shape in `slot`, its entry marked used.
+    /// The shape in `slot`, its entry marked used this frame.
     pub(crate) fn get(&mut self, slot: Slot) -> &Arc<ShapedText> {
         self.visit(slot.0);
         self.shaped(slot)
     }
 
-    /// The shape in `slot`, its entry's mark left as it is: an insert's
-    /// entry starts unmarked.
+    /// The shape in `slot`, its entry's frame left as it is: an insert's
+    /// entry starts as not used this frame.
     pub(crate) fn shaped(&self, slot: Slot) -> &Arc<ShapedText> {
         &self.entries[slot.0 as usize].shaped
     }
 
-    /// Set `slot`'s bit, writing only when it is clear.
+    /// Mark `slot` used this frame, writing only when it was not.
     #[inline]
     fn visit(&mut self, slot: u32) {
-        let word = &mut self.visited[slot as usize / 64];
-        let bit = 1 << (slot % 64);
-        if *word & bit == 0 {
-            *word |= bit;
+        let used = &mut self.used[slot as usize];
+        if *used != self.frame {
+            *used = self.frame;
         }
     }
 
@@ -508,46 +563,68 @@ impl ShapeCache {
             self.evictions += 1;
             slot
         };
+        self.used[slot as usize] = self.frame.wrapping_sub(1);
         let bucket = Bucket::new(slot, target, &self.entries[slot as usize].shaped, style);
         self.table.insert(bucket);
         Slot(slot)
     }
 
-    /// The slot a full cache drops: the hand's first slot on whose bit is
-    /// clear, the set bits it passes on the way cleared. It moves on past
-    /// the slot, whose new entry starts with its bit clear. Read a word at
-    /// a time: in the hand's word, the bits from the hand up (the last
-    /// word's only up to the capacity), then each next word whole, round
-    /// to the first word; at most once round, since that clears them all.
+    /// The slot a full cache drops: the first from the hand whose entry
+    /// this frame has not used, round past the last slot to the first. In
+    /// a crowded frame, where a turn found every entry used, the hand's own
+    /// slot. The hand moves on past the slot.
     fn victim(&mut self) -> u32 {
-        let capacity = self.capacity as u32;
-        let last = self.visited.len() - 1;
-        let mut hand = self.hand;
-        loop {
-            let word = hand as usize / 64;
-            let ahead = u64::MAX << (hand % 64);
-            let held = if word == last && !capacity.is_multiple_of(64) {
-                !(u64::MAX << (capacity % 64))
-            } else {
-                u64::MAX
-            };
-            let bits = self.visited[word];
-            let unmarked = !bits & ahead & held;
-            if unmarked != 0 {
-                let at = unmarked.trailing_zeros();
-                // The passed bits, from the hand up to the slot, all set.
-                self.visited[word] = bits & !(ahead & !(u64::MAX << at));
-                let slot = word as u32 * 64 + at;
-                self.hand = if slot + 1 == capacity { 0 } else { slot + 1 };
-                return slot;
+        let slot = if self.crowded {
+            self.hand
+        } else if let Some(slot) = self.unused_from(self.hand) {
+            slot
+        } else {
+            self.crowded = true;
+            self.crowded_frames += 1;
+            self.hand
+        };
+        self.hand = if slot as usize + 1 == self.capacity {
+            0
+        } else {
+            slot + 1
+        };
+        slot
+    }
+
+    /// The first slot from `from` on whose entry this frame has not used,
+    /// round to the slots before it; `None` when it has used every one.
+    /// Eight slots a word: in `from`'s word the slots from it on, then each
+    /// next word whole (the last only up to the capacity), round to
+    /// `from`'s word whole.
+    fn unused_from(&self, from: u32) -> Option<u32> {
+        const LOW: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+        const HIGH: u64 = 0x8080_8080_8080_8080;
+        let now = u64::from(self.frame) * 0x0101_0101_0101_0101;
+        let words = self.used.len() / 8;
+        let held = if self.capacity.is_multiple_of(8) {
+            u64::MAX
+        } else {
+            !(u64::MAX << (self.capacity % 8 * 8))
+        };
+        let first = from as usize / 8;
+        for turn in 0..=words {
+            let word = (first + turn) % words;
+            let at = word * 8;
+            let bytes: [u8; 8] = self.used[at..at + 8].try_into().expect("a word");
+            let other = u64::from_le_bytes(bytes) ^ now;
+            // A byte's high bit, where its frame is another than this one.
+            let mut unused = (((other & LOW) + LOW) | other) & HIGH;
+            if turn == 0 {
+                unused &= u64::MAX << (from % 8 * 8);
             }
-            self.visited[word] = bits & !ahead;
-            hand = if word == last {
-                0
-            } else {
-                (word as u32 + 1) * 64
-            };
+            if word == words - 1 {
+                unused &= held;
+            }
+            if unused != 0 {
+                return Some((at + unused.trailing_zeros() as usize / 8) as u32);
+            }
         }
+        None
     }
 
     /// The entries held.
@@ -565,10 +642,10 @@ impl ShapeCache {
         })
     }
 
-    /// Whether `slot`'s entry is marked used.
+    /// Whether this frame has used `slot`'s entry.
     #[cfg(test)]
     fn visited(&self, slot: u32) -> bool {
-        self.visited[slot as usize / 64] & (1 << (slot % 64)) != 0
+        self.used[slot as usize] == self.frame
     }
 
     /// The keys held, in slot order, after checking the table against
@@ -584,9 +661,10 @@ impl ShapeCache {
         for (slot, key) in keys.iter().enumerate() {
             assert_eq!(self.slot_of(*key), Some(slot as u32), "the table finds it");
         }
-        for slot in self.entries.len()..self.visited.len() * 64 {
-            assert!(!self.visited(slot as u32), "no mark past the entries");
-        }
+        assert!(
+            self.used.len().is_multiple_of(8) && self.used.len() - self.capacity < 8,
+            "whole words, the last holding the last slot"
+        );
         assert!(
             (self.hand as usize) < self.capacity,
             "the hand is on a slot"
@@ -807,38 +885,67 @@ mod tests {
         );
     }
 
-    /// The cache against a plain clock over long mixes of hits and misses:
-    /// a slot per entry, a flag per slot, and a hand that clears the flags
-    /// it passes one slot at a time. The same keys in the same slots, the
-    /// same flags, the same hand and the same evictions after every lookup.
-    /// Room for one entry, then sizes about a 64-slot word of flags, and
-    /// 130, whose last word is part full. Half the lookups go to a few
-    /// texts, so many entries are marked and the hand passes many, across
-    /// words and past the end.
+    /// The cache against a plain model of its clock over frames, over long
+    /// mixes of hits and misses: a slot per entry, a frame per slot, the
+    /// frame now, and a hand that drops the first slot this frame has not
+    /// used, or, in a crowded frame, the slot under it. The same keys in
+    /// the same slots, the same frames, the same hand, the same evictions
+    /// and the same crowded frames after every lookup. Room for one entry,
+    /// then sizes about a word of eight frames, and 130, whose last word is
+    /// part full. Three frames of a few lookups at random, then one that
+    /// uses every entry and asks for four texts more, so the hand finds
+    /// unused entries across words and past the end, and frames crowd; past
+    /// 255 frames, so the frame byte starts again at 0 and every slot's
+    /// frame resets.
     #[test]
-    fn the_cache_drops_what_a_clock_drops() {
+    fn the_cache_drops_what_a_frame_clock_drops() {
         let library = tuffy();
         let style = TextStyle::default();
         let shaped = Arc::new(fresh(&library, "any", &style, 1.0, None));
         let key = |text: &str| TextKey::scaled_px(text, &style, None, 1.0);
-        for room in [1_usize, 3, 63, 64, 65, 130] {
+        for room in [1_usize, 3, 7, 8, 9, 130] {
             let texts: Vec<String> = (0..room * 3).map(|index| format!("t{index}")).collect();
             let capacity = NonZeroU16::new(room as u16).expect("nonzero");
             let mut cache = ShapeCache::new(capacity);
             let mut slots: Vec<&str> = Vec::new();
-            let mut marks: Vec<bool> = Vec::new();
-            let mut hand = 0;
-            let (mut evictions, mut hits, mut crossed) = (0_u64, 0_usize, 0_usize);
-            let lookups = room * 60 + 200;
+            let mut used: Vec<u8> = Vec::new();
+            let (mut frame, mut crowded, mut hand) = (0_u8, false, 0);
+            let (mut evictions, mut crowded_frames) = (0_u64, 0_u64);
+            let (mut hits, mut crossed, mut resets) = (0_usize, 0_usize, 0_usize);
+            let (mut frames, mut asked) = (0_usize, 0_usize);
+            // About 320 frames: past 255, so the frame byte starts again.
+            let lookups = (room * 3 + 16) * 80;
             let mut seed = 0x2545_f491_u32;
             for _ in 0..lookups {
                 seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                 let pick = (seed >> 16) as usize;
-                let text = if pick & 1 == 0 {
-                    texts[(pick >> 1) % room.div_ceil(2)].as_str()
+                // Three frames of about 4 lookups at random, then one that
+                // asks the first `room` texts three times round, so it uses
+                // every entry, then 4 others: it crowds.
+                let long = frames % 4 == 3;
+                if (long && asked == 3 * room + 4) || (!long && pick.is_multiple_of(4)) {
+                    cache.begin_frame();
+                    if frame == 254 {
+                        frame = 0;
+                        used.fill(u8::MAX);
+                        resets += 1;
+                    } else {
+                        frame += 1;
+                    }
+                    crowded = false;
+                    frames += 1;
+                    asked = 0;
+                }
+                let text = if frames % 4 == 3 && asked < 3 * room {
+                    texts[asked % room].as_str()
+                } else if frames % 4 == 3 {
+                    texts[room + (pick >> 2) % (2 * room)].as_str()
+                } else if pick & 2 == 0 {
+                    texts[(pick >> 2) % room.div_ceil(2)].as_str()
                 } else {
-                    texts[(pick >> 1) % texts.len()].as_str()
+                    texts[(pick >> 2) % texts.len()].as_str()
                 };
+                asked += 1;
                 if let Some(slot) = cache.find(key(text), text, &style) {
                     let _ = cache.get(slot);
                     hits += 1;
@@ -846,38 +953,59 @@ mod tests {
                     cache.insert(key(text), text, &style, Arc::clone(&shaped));
                 }
                 if let Some(at) = slots.iter().position(|held| *held == text) {
-                    marks[at] = true;
+                    used[at] = frame;
                 } else if slots.len() < room {
                     slots.push(text);
-                    marks.push(false);
+                    used.push(frame.wrapping_sub(1));
                 } else {
-                    let mut across = false;
-                    while marks[hand] {
-                        marks[hand] = false;
-                        across |= (hand + 1) % 64 == 0 || hand + 1 == room;
-                        hand = (hand + 1) % room;
-                    }
-                    crossed += usize::from(across);
-                    slots[hand] = text;
-                    hand = (hand + 1) % room;
+                    let unused = (0..room)
+                        .map(|step| (hand + step) % room)
+                        .find(|&slot| used[slot] != frame);
+                    let slot = match unused {
+                        Some(slot) if !crowded => slot,
+                        _ => {
+                            if !crowded {
+                                crowded = true;
+                                crowded_frames += 1;
+                            }
+                            hand
+                        }
+                    };
+                    crossed += usize::from(slot / 8 != hand / 8 || slot < hand);
+                    slots[slot] = text;
+                    used[slot] = frame.wrapping_sub(1);
+                    hand = (slot + 1) % room;
                     evictions += 1;
                 }
                 let expected: Vec<TextKey> = slots.iter().map(|text| key(text)).collect();
                 assert_eq!(cache.keys(), expected, "room {room}");
-                let flags: Vec<bool> = (0..slots.len())
-                    .map(|slot| cache.visited(slot as u32))
-                    .collect();
-                assert_eq!(flags, marks, "room {room}");
+                assert_eq!(&cache.used[..slots.len()], used, "room {room}");
                 assert_eq!(
-                    (cache.hand as usize, cache.evictions),
-                    (hand, evictions),
+                    (
+                        cache.hand as usize,
+                        cache.evictions,
+                        cache.crowded,
+                        cache.crowded_frames
+                    ),
+                    (hand, evictions, crowded, crowded_frames),
                     "room {room}"
                 );
             }
+            println!(
+                "room {room}: {hits} hits, {evictions} evictions, {crossed} crossed, \
+                 {crowded_frames} crowded, {frames} frames, {resets} resets"
+            );
             assert!(
-                hits * 10 > lookups && evictions as usize * 10 > lookups && crossed > 10,
-                "anchor: room {room}: both paths ran often, and the hand passed marks \
-                 across a word or the end ({hits} hits, {evictions} evictions, {crossed} crossed)"
+                hits * 10 > lookups
+                    && evictions as usize * 10 > lookups
+                    && (crossed > 10 || room == 1)
+                    && crowded_frames > 10
+                    && resets > 0,
+                "anchor: room {room}: both paths ran often, the hand found unused entries \
+                 across a word or the end (room 1 has one slot), frames crowded, and the frame \
+                 byte started again ({hits} \
+                 hits, {evictions} evictions, {crossed} crossed, {crowded_frames} crowded, \
+                 {frames} frames, {resets} resets)"
             );
         }
     }
@@ -885,9 +1013,11 @@ mod tests {
     /// The capacity's limit, 65,535 entries: slots 0 to 65,534, every one
     /// below an empty bucket's, in 262,144 buckets. Such a cache fills,
     /// finds every key at its slot, and drops entries as any other: slot 0
-    /// first; with every entry marked, the hand goes once round, clearing
-    /// every mark (the last word holds 63), and drops the next slot; and
-    /// past the last slot the hand starts again at the first.
+    /// first; with every entry used this frame, the hand goes once round
+    /// (the last word holds seven slots) and drops the slot under it, and
+    /// the rest of the crowded frame drops in the hand's order, past the
+    /// last slot to the first; and the next frame drops an entry it has not
+    /// used, from the hand on.
     #[test]
     fn a_cache_at_the_capacity_limit_drops_as_any_other() {
         let library = tuffy();
@@ -899,12 +1029,8 @@ mod tests {
         };
         let mut cache = ShapeCache::new(NonZeroU16::MAX);
         assert_eq!(
-            (
-                cache.capacity,
-                cache.table.buckets.len(),
-                cache.visited.len()
-            ),
-            (65_535, 262_144, 1_024)
+            (cache.capacity, cache.table.buckets.len(), cache.used.len()),
+            (65_535, 262_144, 65_536)
         );
         for index in 0..65_535 {
             let (key, text) = key(index);
@@ -925,19 +1051,65 @@ mod tests {
         }
         let (two, text) = key(65_536);
         let slot = cache.insert(two, &text, &style, Arc::clone(&shaped));
-        assert_eq!((slot, cache.evictions, cache.hand), (Slot(1), 2, 2));
-        assert!(
-            (0..65_535).all(|slot| !cache.visited(slot)),
-            "one turn cleared every mark"
+        assert_eq!(
+            (slot, cache.evictions, cache.hand, cache.crowded_frames),
+            (Slot(1), 2, 2, 1),
+            "every entry used: the hand's slot, and the frame is crowded"
         );
-
         cache.hand = 65_534;
         let (three, text) = key(65_537);
         let slot = cache.insert(three, &text, &style, Arc::clone(&shaped));
-        assert_eq!((slot, cache.hand), (Slot(65_534), 0), "the hand wraps");
+        assert_eq!(
+            (slot, cache.hand, cache.crowded_frames),
+            (Slot(65_534), 0, 1),
+            "the hand wraps, with no second turn"
+        );
         let keys = cache.keys();
         assert_eq!((keys[0], keys[1], keys[65_534]), (one, two, three));
         assert_eq!(keys[2..65_534], held[2..65_534]);
+
+        // The next frame has used none: the hand's slot, 0, goes.
+        cache.begin_frame();
+        let _ = cache.get(Slot(0));
+        let (four, text) = key(65_538);
+        let slot = cache.insert(four, &text, &style, Arc::clone(&shaped));
+        assert_eq!((slot, cache.hand), (Slot(1), 2), "slot 0, used, stays");
+        assert_eq!(cache.keys()[0], one);
+    }
+
+    /// A frame byte stamped any number of frames ago never reads as this
+    /// frame's: the byte counts 255 frames and then resets every slot's.
+    /// So a frame that used every entry, 255 or 510 frames back, leaves no
+    /// entry looking used, and a miss then drops one without crowding the
+    /// frame.
+    #[test]
+    fn an_old_frame_never_reads_as_this_one() {
+        let library = tuffy();
+        let style = TextStyle::default();
+        let shaped = Arc::new(fresh(&library, "any", &style, 1.0, None));
+        let mut cache = ShapeCache::new(NonZeroU16::new(9).expect("nonzero"));
+        for index in 0..9 {
+            let text = format!("t{index}");
+            let key = TextKey::scaled_px(&text, &style, None, 1.0);
+            cache.insert(key, &text, &style, Arc::clone(&shaped));
+        }
+        for slot in 0..9 {
+            let _ = cache.get(Slot(slot));
+        }
+        for frames in 1..=600 {
+            cache.begin_frame();
+            assert!(
+                (0..9).all(|slot| !cache.visited(slot)),
+                "{frames} frames on, no entry is used"
+            );
+        }
+        let key = TextKey::scaled_px("new", &style, None, 1.0);
+        cache.insert(key, "new", &style, Arc::clone(&shaped));
+        assert_eq!(
+            (cache.evictions, cache.crowded_frames),
+            (1, 0),
+            "a miss drops an unused entry"
+        );
     }
 
     /// A hit compares the text, not only its key: the same key with other
@@ -1337,27 +1509,75 @@ mod tests {
         );
     }
 
-    /// The clock against the least-recently-used order the cache kept
-    /// before (F-354's), on the same lookups at the engine's capacity: each
-    /// frame asks for `hot` texts, then for the new texts of this frame and
-    /// of the frames before that are still alive, `new` a frame living
-    /// `lives` frames. The shapes made per frame once warm (100 frames to
-    /// warm, 200 counted), where the floor is `new`. The order is a model
-    /// beside the cache: a stamp per held text, the oldest stamp dropped.
-    /// Long, so ignored: run it in release with `--ignored --nocapture`.
-    #[test]
-    #[ignore = "long: run in release with --ignored --nocapture"]
-    fn the_clock_against_least_recently_used() {
+    /// Shapes per frame, once warm, of the cache and of least-recently-used
+    /// order (F-354's) on the same lookups, at `capacity`: each frame asks
+    /// for `hot` texts, then for the new texts of this frame and of the
+    /// frames before that are still alive, `new` a frame living `lives`
+    /// frames; `warm` frames to warm, `counted` counted. The order is a
+    /// model beside the cache: a stamp per held text, the oldest dropped.
+    fn against_least_recently_used(
+        capacity: NonZeroU16,
+        (hot, new, lives): (usize, usize, usize),
+        warm: usize,
+        counted: usize,
+    ) -> (usize, usize) {
         use std::collections::{BTreeMap, HashMap};
 
-        const WARM: usize = 100;
-        const COUNTED: usize = 200;
         let library = tuffy();
         let style = TextStyle::default();
         let shaped = Arc::new(fresh(&library, "any", &style, 1.0, None));
-        let capacity = usize::from(SHAPE_CACHE_CAPACITY.get());
         let key = |text: &str| TextKey::scaled_px(text, &style, None, 1.0);
-        for (hot, new, lives) in [
+        let mut cache = ShapeCache::new(capacity);
+        let (mut stamps, mut order) = (HashMap::new(), BTreeMap::new());
+        let hot: Vec<(TextKey, String)> = (0..hot)
+            .map(|index| format!("h{index}"))
+            .map(|text| (key(&text), text))
+            .collect();
+        let (mut made, mut least) = (0_usize, 0_usize);
+        let mut stamp = 0_u64;
+        for frame in 0..warm + counted {
+            cache.begin_frame();
+            let counts = frame >= warm;
+            let born = frame.saturating_sub(lives - 1)..=frame;
+            let young = born.flat_map(|birth| (0..new).map(move |index| (birth, index)));
+            let young: Vec<(TextKey, String)> = young
+                .map(|(birth, index)| format!("n{birth}.{index}"))
+                .map(|text| (key(&text), text))
+                .collect();
+            for (asked, text) in hot.iter().chain(&young) {
+                if let Some(slot) = cache.find(*asked, text, &style) {
+                    let _ = cache.get(slot);
+                } else {
+                    cache.insert(*asked, text, &style, Arc::clone(&shaped));
+                    made += usize::from(counts);
+                }
+                stamp += 1;
+                if let Some(old) = stamps.insert(text.clone(), stamp) {
+                    order.remove(&old);
+                } else {
+                    least += usize::from(counts);
+                    if stamps.len() > usize::from(capacity.get()) {
+                        let (_, out) = order.pop_first().expect("a held text");
+                        stamps.remove(&out);
+                    }
+                }
+                order.insert(stamp, text.clone());
+            }
+        }
+        (made, least)
+    }
+
+    /// Gate (e) of F-353: at the engine's capacity, on every row the cache
+    /// makes no more shapes a frame than least-recently-used order, which
+    /// F-354's cache followed exactly on these rows (a probe through the
+    /// engine). The rows: far under the capacity; live texts at 93, 98,
+    /// 99 and 99.9 % of it, turning over; at it; and past it, where both
+    /// remake every text. 100 frames to warm, 200 counted. Long, so
+    /// ignored: run it in release with `--ignored --nocapture`.
+    #[test]
+    #[ignore = "long: run in release with --ignored --nocapture"]
+    fn the_cache_against_least_recently_used() {
+        for row in [
             (990, 10, 1),
             (9_000, 100, 3),
             (9_500, 100, 3),
@@ -1367,54 +1587,44 @@ mod tests {
             (9_990, 10, 1),
             (10_500, 10, 1),
         ] {
-            let mut cache = ShapeCache::new(SHAPE_CACHE_CAPACITY);
-            let (mut stamps, mut order) = (HashMap::new(), BTreeMap::new());
-            let hot: Vec<(TextKey, String)> = (0..hot)
-                .map(|index| format!("h{index}"))
-                .map(|text| (key(&text), text))
-                .collect();
-            let (mut clock, mut least) = (0_usize, 0_usize);
-            let mut stamp = 0_u64;
-            for frame in 0..WARM + COUNTED {
-                let born = frame.saturating_sub(lives - 1)..=frame;
-                let young = born.flat_map(|birth| (0..new).map(move |index| (birth, index)));
-                let young: Vec<(TextKey, String)> = young
-                    .map(|(birth, index)| format!("n{birth}.{index}"))
-                    .map(|text| (key(&text), text))
-                    .collect();
-                for (asked, text) in hot.iter().chain(&young) {
-                    let counted = frame >= WARM;
-                    if let Some(slot) = cache.find(*asked, text, &style) {
-                        let _ = cache.get(slot);
-                    } else {
-                        cache.insert(*asked, text, &style, Arc::clone(&shaped));
-                        clock += usize::from(counted);
-                    }
-                    stamp += 1;
-                    if let Some(old) = stamps.insert(text.clone(), stamp) {
-                        order.remove(&old);
-                    } else {
-                        least += usize::from(counted);
-                        if stamps.len() > capacity {
-                            let (_, out) = order.pop_first().expect("a held text");
-                            stamps.remove(&out);
-                        }
-                    }
-                    order.insert(stamp, text.clone());
-                }
-            }
+            let (made, least) = against_least_recently_used(SHAPE_CACHE_CAPACITY, row, 100, 200);
+            let (hot, new, lives) = row;
             println!(
-                "{} hot, {new} new a frame living {lives}: clock {:.1}, least recently \
-                 used {:.1} shapes a frame (floor {new})",
-                hot.len(),
-                clock as f64 / COUNTED as f64,
-                least as f64 / COUNTED as f64,
+                "{hot} hot, {new} new a frame living {lives}: cache {:.1}, least recently used \
+                 {:.1} shapes a frame (floor {new})",
+                made as f64 / 200.0,
+                least as f64 / 200.0,
             );
-            if hot.len() + new * lives <= capacity / 2 {
+            assert!(made <= least, "{row:?}: {made} shapes against {least}");
+        }
+    }
+
+    /// The same rows scaled to a cache of 100 entries: no more shapes than
+    /// least-recently-used order on any, and the floor, the new texts
+    /// alone, wherever the live texts fit; past the capacity, that order
+    /// remakes every text.
+    #[test]
+    fn a_frame_keeps_the_texts_it_uses() {
+        let capacity = NonZeroU16::new(100).expect("nonzero");
+        for (row, floor) in [
+            ((9, 1, 1), true),
+            ((90, 1, 3), true),
+            ((95, 1, 3), true),
+            ((95, 1, 5), true),
+            ((89, 1, 10), true),
+            ((99, 1, 1), true),
+            ((105, 1, 1), false),
+        ] {
+            let (made, least) = against_least_recently_used(capacity, row, 30, 60);
+            assert!(made <= least, "{row:?}: {made} shapes against {least}");
+            let (hot, new, _) = row;
+            if floor {
+                assert_eq!((made, least), (new * 60, new * 60), "{row:?}");
+            } else {
                 assert_eq!(
-                    (clock, least),
-                    (new * COUNTED, new * COUNTED),
-                    "anchor: far under the capacity, both make only the new texts"
+                    least,
+                    (hot + new) * 60,
+                    "anchor: {row:?} remakes every text"
                 );
             }
         }
@@ -1553,15 +1763,16 @@ mod tests {
         );
     }
 
-    /// What a miss's insert costs when every entry is marked, so the hand
-    /// sweeps a whole turn, clearing every mark, before it drops one: the
-    /// clock's worst insert, at the engine's capacity (157 words of marks)
-    /// and at the limit (1,024). The fastest, median and slowest of 101 such
-    /// inserts, each after a hit on every entry. Timing, so ignored: run it
-    /// in release with `--ignored --nocapture`.
+    /// What a miss's insert costs in a crowded frame: every entry used this
+    /// frame, so the hand goes a whole turn before it drops the slot under
+    /// it, the cache's worst insert, at the engine's capacity (1,250 words
+    /// of frames) and at the limit (8,192); and the next insert of that
+    /// frame, which drops the hand's slot with no turn. The fastest, median
+    /// and slowest of 101 of each, each frame after a hit on every entry.
+    /// Timing, so ignored: run it in release with `--ignored --nocapture`.
     #[test]
     #[ignore = "timing: run in release with --ignored --nocapture"]
-    fn an_insert_past_every_mark() {
+    fn an_insert_in_a_crowded_frame() {
         use std::time::Instant;
 
         let library = tuffy();
@@ -1575,27 +1786,33 @@ mod tests {
                 let key = next_key(&mut tick, &mut text, &style);
                 cache.insert(key, &text, &style, Arc::clone(&shaped));
             }
-            let mut times = Vec::with_capacity(101);
-            for _ in 0..101 {
+            let (mut turns, mut next) = (Vec::with_capacity(101), Vec::with_capacity(101));
+            for frame in 0..101 {
+                cache.begin_frame();
                 for slot in 0..held {
                     let _ = cache.get(Slot(slot));
                 }
-                let key = next_key(&mut tick, &mut text, &style);
-                let shape = Arc::clone(&shaped);
-                let started = Instant::now();
-                cache.insert(key, &text, &style, shape);
-                times.push(u32::try_from(started.elapsed().as_nanos()).unwrap_or(u32::MAX));
-                assert!(
-                    (0..held).all(|slot| !cache.visited(slot)),
-                    "anchor: the hand went a whole turn, clearing every mark"
+                for times in [&mut turns, &mut next] {
+                    let key = next_key(&mut tick, &mut text, &style);
+                    let shape = Arc::clone(&shaped);
+                    let started = Instant::now();
+                    cache.insert(key, &text, &style, shape);
+                    times.push(u32::try_from(started.elapsed().as_nanos()).unwrap_or(u32::MAX));
+                }
+                assert_eq!(
+                    cache.crowded_frames,
+                    frame + 1,
+                    "anchor: the hand went a whole turn and found every entry used"
                 );
             }
-            times.sort_unstable();
-            println!(
-                "an insert past every mark, {held} entries: fastest {} ns, median {} ns, \
-                 slowest {} ns (101 inserts)",
-                times[0], times[50], times[100],
-            );
+            for (what, times) in [("the turn", &mut turns), ("the next", &mut next)] {
+                times.sort_unstable();
+                println!(
+                    "an insert in a crowded frame, {what}, {held} entries: fastest {} ns, \
+                     median {} ns, slowest {} ns (101 inserts)",
+                    times[0], times[50], times[100],
+                );
+            }
         }
     }
 
