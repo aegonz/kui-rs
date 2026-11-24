@@ -1648,15 +1648,18 @@ impl Phases {
         self.lay_out(full, delta);
         // The Place→Paint boundary: every placement is made, so `moved()`
         // names this frame's moves, each once, for Paint's records.
-        self.lanes(PAINT..=PROPS, full, delta);
+        let ran = self.lanes(PAINT..=PROPS, full, delta);
         let Tree {
             table,
             rects,
             paint,
             ..
         } = &mut self.tree;
-        paint.publish(delta, full, table, rects, self.layout.scale);
-        let shown = full || !delta.is_empty();
+        let published = paint.publish(delta, full, table, rects, self.layout.scale);
+        // Props and publish are the frame's only writers into the delta,
+        // which comes in empty (the window resets it each frame): when
+        // neither ran, it changes nothing, and it is not asked.
+        let shown = full || ((ran || published) && !delta.is_empty());
         if self.tree.semantics {
             self.pass(SEMANTICS, full, delta);
             self.boundary(SEMANTICS);
@@ -1675,8 +1678,15 @@ impl Phases {
         }
     }
 
-    /// `lanes`' passes in order, each with its boundary.
-    fn lanes(&mut self, lanes: std::ops::RangeInclusive<u8>, full: bool, delta: &mut FrameDelta) {
+    /// `lanes`' passes in order, each with its boundary; returns whether
+    /// Paint or Props ran.
+    fn lanes(
+        &mut self,
+        lanes: std::ops::RangeInclusive<u8>,
+        full: bool,
+        delta: &mut FrameDelta,
+    ) -> bool {
+        let mut ran = false;
         for lane in lanes {
             if lane == PAINT {
                 // Paint is the first reader of draw-order labels; every
@@ -1685,11 +1695,15 @@ impl Phases {
                 // before any segment is written.
                 let Tree { table, paint, .. } = &mut self.tree;
                 table.label_pending(|id, label, change| paint.relabel(id, label, change));
-                self.paint_moves();
+                if !self.layout.paint_moved.is_empty() {
+                    self.paint_moves();
+                }
             }
-            self.pass(lane, full, delta);
+            let pass = self.pass(lane, full, delta);
+            ran |= lane >= PAINT && pass;
             self.boundary(lane);
         }
+        ran
     }
 
     /// The Place→Paint boundary's moves: a moved segment root's origin row
@@ -1699,7 +1713,9 @@ impl Phases {
     /// that paints, and a moved non-root under another one that moved
     /// walks nothing: the walk above covers it. Only moves of nodes that
     /// paint or hold one are listed ([`Entry::paints`]), so a frame that
-    /// moves only plain nodes walks nothing.
+    /// moves only plain nodes walks nothing. Out of line: the frame asks
+    /// whether the list is empty first.
+    #[inline(never)]
     fn paint_moves(&mut self) {
         let Self {
             tree, layout, walk, ..
@@ -2228,8 +2244,7 @@ impl Phases {
         match lane {
             PAINT => {
                 let rd = Rd::new(rows, states, memos, prev, log, node);
-                paint_call(tree, &rd, queue, node, body, layout.scale, false);
-                tree.paint.finish(node);
+                paint_node(tree, &rd, queue, node, body, layout.scale);
             }
             PROPS => {
                 let (own, origin) = tree
@@ -2490,6 +2505,22 @@ impl Phases {
             }
         }
     }
+}
+
+/// A frame's Paint of `node`: its call, then its records cut off against
+/// the store. Out of line: the pass that runs it runs every lane's
+/// nodes, and the painter's work would crowd Measure's and Place's there.
+#[inline(never)]
+fn paint_node(
+    tree: &mut Tree,
+    rd: &Rd<'_, lane::Paint>,
+    queue: &mut Queue,
+    node: NodeId,
+    body: &mut dyn Body,
+    scale: f32,
+) {
+    paint_call(tree, rd, queue, node, body, scale, false);
+    tree.paint.finish(node);
 }
 
 /// One Paint call of `node`'s `body`, recorded into the painter's

@@ -721,7 +721,9 @@ impl Painter {
     }
 
     /// Write what waits into `delta` (see the module doc); with `full`,
-    /// everything the painter holds, and the delta is marked FULL.
+    /// everything the painter holds, and the delta is marked FULL. Returns
+    /// whether it looked: false when nothing waited, so it wrote nothing.
+    #[inline]
     pub(crate) fn publish(
         &mut self,
         delta: &mut FrameDelta,
@@ -729,11 +731,26 @@ impl Painter {
         table: &NodeTable,
         rects: &[[f32; 4]],
         scale: f32,
-    ) {
+    ) -> bool {
         if !full && scale == self.scale && !self.has_pending() {
             // Most frames: nothing waits.
-            return;
+            return false;
         }
+        self.publish_waiting(delta, full, table, rects, scale);
+        true
+    }
+
+    /// [`Self::publish`] when something waits: out of line, so the frame
+    /// that inlines the check keeps none of this.
+    #[inline(never)]
+    fn publish_waiting(
+        &mut self,
+        delta: &mut FrameDelta,
+        full: bool,
+        table: &NodeTable,
+        rects: &[[f32; 4]],
+        scale: f32,
+    ) {
         if scale != self.scale {
             self.scale = scale;
             // Every segment root's translation is rounded at the scale, a
