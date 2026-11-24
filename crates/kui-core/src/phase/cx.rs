@@ -1200,6 +1200,11 @@ impl PaintCx<'_> {
 
     /// Fill `rect` (x0, y0, x1, y1 in the node's local points) with
     /// `paint`, its edges snapped to device pixels.
+    // Always inline: the hottest verb. With `Scratch::push` inlined into
+    // it, a plain hint left it out of line, a call per rect (+17
+    // instructions).
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     pub fn fill_rect(&mut self, rect: [f32; 4], paint: Paint) {
         let quad = QuadRec::new(self.at(rect), paint, self.row).with_common_flags(flags::SNAP);
         self.scratch.push(&quad);
