@@ -463,15 +463,23 @@ impl Kids<'_> {
         self.name(key, move || spec, props, make, &mut named)
     }
 
-    /// [`Self::child_with`], also saying how the child was named: mounted
-    /// with `spec`, kept with equal props, or rebound to unequal ones. A
-    /// builder whose children's flags and reserve follow their props
-    /// applies them only on a rebind: a mount took them from its spec, and
-    /// an equal child's are as they were.
+    /// [`Self::child_with`], also giving the child `data` for this
+    /// reconcile's parent's layout, and saying how the child was named:
+    /// mounted with `spec`, kept with equal props, or rebound to unequal
+    /// ones. A builder whose children's flags and reserve follow their
+    /// props applies them only on a rebind: a mount took them from its
+    /// spec, and an equal child's are as they were.
+    ///
+    /// The data follows [`Self::set_parent_data`]'s rule (data that
+    /// differs runs the parent's Measure and Place; equal data runs
+    /// nothing), whether the child was mounted, kept or rebound. It is
+    /// written here, where the child is in hand, so a builder's child pays
+    /// no second lookup of its node for it (F-369).
     ///
     /// # Errors
     ///
-    /// As [`crate::node::NodeTable::mount`], when it mounts.
+    /// As [`crate::node::NodeTable::mount`], when it mounts; the data is
+    /// not written then.
     ///
     /// # Panics
     ///
@@ -481,10 +489,12 @@ impl Kids<'_> {
         key: u64,
         spec: MountSpec,
         props: P,
+        data: ParentData,
         make: impl FnOnce() -> B,
     ) -> Result<(NodeId, Named), NodeError> {
         let mut named = Named::Kept;
         let node = self.name(key, move || spec, props, make, &mut named)?;
+        self.tree.give_data(node, Some(self.parent), data);
         Ok((node, named))
     }
 

@@ -1711,9 +1711,9 @@ impl Body for Names {
             let mut newest = None;
             for &(key, props, does) in list {
                 let named = if does & Does::OTHER != 0 {
-                    kids.child_named(key, spec, props, || Other)
+                    kids.child_named(key, spec, props, ParentData::NONE, || Other)
                 } else {
-                    kids.child_named(key, spec, props, || Item::new(st, does))
+                    kids.child_named(key, spec, props, ParentData::NONE, || Item::new(st, does))
                 };
                 let (id, named) = named.expect("a mount");
                 newest = Some(id);
@@ -1721,7 +1721,9 @@ impl Body for Names {
             }
             if let Some(newest) = newest {
                 let mut inner = kids.nest(newest);
-                let (_, named) = inner.child_named(0, spec, (), || Other).expect("a mount");
+                let (_, named) = inner
+                    .child_named(0, spec, (), ParentData::NONE, || Other)
+                    .expect("a mount");
                 nested.push(named);
             }
         });
@@ -1747,6 +1749,91 @@ fn named_says_how_each_child_was_named() {
     assert_eq!(names(&w), (vec![Kept, Rebound], vec![Kept]));
     w.set_list(vec![(1, 1, Does::OTHER), (2, 7, 1 << PAINT)]);
     assert_eq!(names(&w), (vec![Mounted, Kept], vec![Kept]));
+}
+
+/// A root that names an [`Item`] and, nested in it, a child through
+/// [`Kids::child_named`] with the root's parent data and props, and keeps
+/// each answer.
+struct NamedData {
+    st: Option<StateId<Items>>,
+    data: ParentData,
+    props: u64,
+    /// The item and its child.
+    ids: Option<(NodeId, NodeId)>,
+    named: Vec<Named>,
+}
+
+impl Root for NamedData {
+    fn attach(&mut self, st: StateId<Items>) {
+        self.st = Some(st);
+    }
+}
+
+impl Body for NamedData {
+    fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+        let st = self.st.expect("attached");
+        rd.local(&rd.state(st).tick);
+        let (data, props) = (self.data, self.props);
+        let spec = MountSpec::new(NodeKind::new(0));
+        let named = &mut self.named;
+        self.ids = cx.children(|kids| {
+            let item = kids.child(0, 0_u64, || Item::new(st, 0)).expect("a mount");
+            let mut nested = kids.nest(item);
+            let (child, how) = nested
+                .child_named(0, spec, props, data, || Other)
+                .expect("a mount");
+            named.push(how);
+            Some((item, child))
+        });
+    }
+}
+
+/// `Kids::child_named` gives the child its parent data in the naming call
+/// (F-369), by `set_parent_data`'s rule whether the child was mounted,
+/// kept or rebound: data that differs runs the parent's Measure and Place
+/// and is no restructure; equal data runs nothing.
+#[test]
+fn named_gives_the_parent_data_in_the_naming_call() {
+    use Named::{Kept, Mounted, Rebound};
+    let mut w = Window::rooted(
+        NamedData {
+            st: None,
+            data: ParentData::flex(1),
+            props: 0,
+            ids: None,
+            named: Vec::new(),
+        },
+        Vec::new(),
+    );
+    let (item, child) = w.root::<NamedData>().ids.expect("named");
+    let data = |w: &Window| w.phases.tree.entries[child.index() as usize].data;
+    let last = |w: &Window| *w.root::<NamedData>().named.last().expect("named");
+    assert_eq!((data(&w), last(&w)), (ParentData::flex(1), Mounted));
+    // Kept, with new data.
+    let runs = w.item(item).runs();
+    let restructures = w.phases.tree.restructures;
+    w.rebuild(|named: &mut NamedData| named.data = ParentData::flex(2));
+    assert_eq!((data(&w), last(&w)), (ParentData::flex(2), Kept));
+    assert_eq!(ran(w.item(item).runs(), runs), [MEASURE, PLACE]);
+    assert_eq!(w.phases.tree.restructures, restructures, "no restructure");
+    // Kept, with equal data.
+    let runs = w.item(item).runs();
+    w.tick();
+    assert_eq!(last(&w), Kept);
+    assert_eq!(w.item(item).runs(), runs, "equal data runs nothing");
+    // Rebound, with new data.
+    w.rebuild(|named: &mut NamedData| {
+        named.data = ParentData::flex(3);
+        named.props = 1;
+    });
+    assert_eq!((data(&w), last(&w)), (ParentData::flex(3), Rebound));
+    assert_eq!(ran(w.item(item).runs(), runs), [MEASURE, PLACE]);
+    // Rebound, with equal data.
+    let runs = w.item(item).runs();
+    w.rebuild(|named: &mut NamedData| named.props = 2);
+    assert_eq!(last(&w), Rebound);
+    assert_eq!(w.item(item).runs(), runs, "equal data runs nothing");
+    w.phases.check_edges().unwrap();
 }
 
 /// The narrower skip: a re-run of a Build that names a subtree nested

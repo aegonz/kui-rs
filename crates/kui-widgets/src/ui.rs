@@ -304,16 +304,13 @@ impl<'k> Ui<'k> {
         data: ParentData,
     ) -> Option<NodeId> {
         self.last = (key, Some(at));
-        let (node, named) = match self.kids.child_named(key, spec, props, make) {
+        let (node, named) = match self.kids.child_named(key, spec, props, data, make) {
             Ok(named) => named,
             Err(error) => {
                 refused(at, error);
                 return None;
             }
         };
-        self.kids
-            .set_parent_data(node, data)
-            .expect("a node just named is mounted");
         if named == Named::Rebound {
             self.kids
                 .set_reserve(node, spec.reserve)
