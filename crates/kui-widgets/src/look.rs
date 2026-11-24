@@ -20,7 +20,7 @@ use kui_records::Paint;
 use kui_types::Color;
 
 use crate::feel::{FINISHES, Feel, Finish, Layout, PARTS, Part, Recipe};
-use crate::theme::{self, Block, Palette, Scheme, Token};
+use crate::theme::{self, AccentBlock, ChromeBlock, Palette, Scheme, Token};
 use crate::themes::Themes;
 
 /// A recipe in a scope's cell: compared by address, since a cell write
@@ -101,20 +101,20 @@ impl Scope {
     /// Hold `feel`: write only the cells whose recipe or layout is another
     /// (by address), each write marking its readers in the lanes they read
     /// it in, so Paint re-runs on the readers of a changed recipe and
-    /// Measure on those of a changed layout alone. Returns the cells
-    /// written.
-    pub(crate) fn hold(&mut self, marks: &mut Marks, feel: &'static Feel) -> u32 {
-        let mut written = 0;
+    /// Measure on those of a changed layout alone. The feel it holds
+    /// already writes nothing and compares nothing.
+    pub(crate) fn hold(&mut self, marks: &mut Marks, feel: &'static Feel) {
+        if std::ptr::eq(*self.feel.get_mut(), feel) {
+            return;
+        }
         for (i, cell) in self.paint.iter_mut().enumerate() {
             let recipe = feel.recipe(Part::ALL[i / FINISHES], Finish::ALL[i % FINISHES]);
-            written += u32::from(cell.set(marks, RecipeRef(recipe)));
+            cell.set(marks, RecipeRef(recipe));
         }
         for (cell, &part) in self.layout.iter_mut().zip(&Part::ALL) {
-            let layout = feel.recipe(part, Finish::Neutral).layout;
-            written += u32::from(cell.set(marks, LayoutRef(layout)));
+            cell.set(marks, LayoutRef(feel.recipe(part, Finish::Neutral).layout));
         }
         *self.feel.get_mut() = feel;
-        written
     }
 }
 
@@ -126,8 +126,8 @@ impl Scope {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Look {
     scope: Option<StateId<Scope>>,
-    chrome: Block,
-    accent: Block,
+    chrome: ChromeBlock,
+    accent: AccentBlock,
 }
 
 impl Look {
@@ -135,8 +135,8 @@ impl Look {
     /// it, and a themed widget stops, naming the missing install.
     pub const BARE: Self = Self {
         scope: None,
-        chrome: Block::CHROME,
-        accent: Block::ACCENT,
+        chrome: ChromeBlock::AMBIENT,
+        accent: AccentBlock::AMBIENT,
     };
 
     /// Its scope's state.
@@ -161,8 +161,8 @@ impl Look {
     pub(crate) const fn of(scope: StateId<Scope>) -> Self {
         Self {
             scope: Some(scope),
-            chrome: Block::CHROME,
-            accent: Block::ACCENT,
+            chrome: ChromeBlock::AMBIENT,
+            accent: AccentBlock::AMBIENT,
         }
     }
 
@@ -172,17 +172,17 @@ impl Look {
     }
 
     /// This look with its chrome tokens resolved in `chrome` (a fixed
-    /// block from [`Themes::fixed_chrome`], or [`Block::CHROME`]).
+    /// block from [`Themes::fixed_chrome`], or [`ChromeBlock::AMBIENT`]).
     #[must_use]
-    pub const fn with_chrome(mut self, chrome: Block) -> Self {
+    pub const fn with_chrome(mut self, chrome: ChromeBlock) -> Self {
         self.chrome = chrome;
         self
     }
 
     /// This look with its accent tokens resolved in `accent` (a fixed
-    /// block from [`Themes::fixed_accent`], or [`Block::ACCENT`]).
+    /// block from [`Themes::fixed_accent`], or [`AccentBlock::AMBIENT`]).
     #[must_use]
-    pub const fn with_accent(mut self, accent: Block) -> Self {
+    pub const fn with_accent(mut self, accent: AccentBlock) -> Self {
         self.accent = accent;
         self
     }
@@ -196,12 +196,12 @@ impl Look {
     }
 
     /// The block its chrome tokens resolve in.
-    pub const fn chrome(self) -> Block {
+    pub const fn chrome(self) -> ChromeBlock {
         self.chrome
     }
 
     /// The block its accent tokens resolve in.
-    pub const fn accent(self) -> Block {
+    pub const fn accent(self) -> AccentBlock {
         self.accent
     }
 
@@ -296,11 +296,13 @@ impl Theme {
         self.scheme.layer_background()
     }
 
-    /// Install it in a window: write the chrome and accent blocks into
-    /// the palette, insert the root scope, and register the scheme,
+    /// Install it in a window, once: write the chrome and accent blocks
+    /// into the palette, insert the root scope, and register the scheme,
     /// palette and feel as the window's first ([`Themes`]). The root's
     /// look is [`Themes::look`], which [`crate::Root::set_look`] gives the
-    /// window's root; the handle registers more and switches them.
+    /// window's root; the handle registers more and switches them. A
+    /// second install would make a second registry over the same ambient
+    /// blocks.
     ///
     /// # Panics
     ///

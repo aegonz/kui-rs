@@ -6,18 +6,21 @@
 
 mod common;
 
-use common::{Contents, Model, Spec, Window};
+use std::panic::{AssertUnwindSafe, UnwindSafe, catch_unwind};
+use std::sync::Mutex;
+
+use common::{Contents, DELTA, Model, Spec, Window};
 use kui_core::layout::{EdgeInsets, Size};
 use kui_core::node::NodeId;
 use kui_core::paint::CornerRadii;
-use kui_core::phase::{BUILD, Lease, MEASURE, PAINT, StateId};
+use kui_core::phase::{BUILD, Config, Lease, MEASURE, PAINT, Phases, Rd, StateId, lane};
 use kui_core::visits::Visits;
-use kui_records::{PaletteEntry, QuadRec};
+use kui_records::{FrameDelta, PaletteEntry, QuadRec};
 use kui_widgets::feel::{Fill, Layer, Layout, STATES, StateLook};
-use kui_widgets::theme::{ACCENT_TOKENS, APP_SLOTS, CHROME_TOKENS, Srgb};
+use kui_widgets::theme::{ACCENT_TOKENS, ALL, APP_SLOTS, CHROME_TOKENS, Srgb};
 use kui_widgets::{
-    Block, Feel, FeelId, Finish, Look, Palette, PaletteId, Part, Recipe, Scheme, SchemeId, State,
-    Theme, Themes, Token,
+    AccentBlock, ChromeBlock, Component, Feel, FeelId, Finish, Look, Palette, PaletteId, Part,
+    Recipe, Root, Scheme, SchemeId, State, Theme, Themes, Token, Ui,
 };
 
 const THEME: Theme = Theme::new(Scheme::DARK_TITANIUM, Palette::PERSIMMON, Feel::RUBBER);
@@ -135,6 +138,26 @@ fn foreign_palette() -> PaletteId {
     themes.add_palette(&mut other.phases.lease(), TEAL)
 }
 
+/// A feel id a window that registered SQUARE alone has not: the third
+/// another window registered.
+fn foreign_feel() -> FeelId {
+    let mut other = Window::new(&THEME, &[], &[], 1.0);
+    let themes = other.themes();
+    let mut lease = other.phases.lease();
+    themes.add_feel(&mut lease, &SQUARE);
+    themes.add_feel(&mut lease, &ROUND)
+}
+
+/// What `f`'s panic said.
+fn refusal(f: impl FnOnce() + UnwindSafe) -> String {
+    let payload = catch_unwind(f).expect_err("refused");
+    payload
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_owned())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_default()
+}
+
 /// A feel switch writes only the cells whose recipe changed, so Paint
 /// re-runs at the keys that read them and nothing else runs: SQUARE
 /// changes the neutral key alone, so the three neutral keys repaint and
@@ -227,6 +250,19 @@ fn a_scope_holds_its_own_feel_or_the_windows() {
     );
     assert_eq!(corners(&w), (13.0, 8.0, 8.0));
     assert_eq!(quads(&w, &k[5..]), inner, "back to the records they had");
+    {
+        let lease = w.phases.lease();
+        let held = lease.state(scope.scope()).expect("the scope").feel(&lease);
+        let round: &Feel = &ROUND;
+        assert!(std::ptr::eq(held, round), "the scope holds ROUND");
+    }
+    assert!(themes.set_feel(&mut w.phases.lease(), square));
+    assert_eq!(
+        lanes(&w.frame()),
+        [0, 0, 3],
+        "its own feel again: the window's keys alone"
+    );
+    assert_eq!(corners(&w), (4.0, 8.0, 8.0));
 }
 
 /// A look binds the nodes named inside `Ui::look` alone: a key named after
@@ -258,7 +294,9 @@ fn scheme_and_palette_switches_write_the_palette_alone() {
         let slate = themes.add_scheme(&mut lease, SLATE);
         (slate, themes.add_palette(&mut lease, TEAL))
     };
+    assert!(!w.phases.wants_frame());
     assert!(themes.set_scheme(&mut w.phases.lease(), slate));
+    assert!(w.phases.wants_frame(), "the palette write asks for a frame");
     let (visits, writes) = w.frame_palette();
     assert_eq!(visits.nodes_visited(), 0, "no lane runs");
     assert_eq!(writes.len(), 1, "one range");
@@ -267,11 +305,11 @@ fn scheme_and_palette_switches_write_the_palette_alone() {
         (1, CHROME_TOKENS + ACCENT_TOKENS)
     );
     assert_eq!(
-        slots(&writes[0], Block::CHROME.base(), CHROME_TOKENS),
+        slots(&writes[0], ChromeBlock::AMBIENT.base(), CHROME_TOKENS),
         SLATE.entries()
     );
     assert_eq!(
-        slots(&writes[0], Block::ACCENT.base(), ACCENT_TOKENS),
+        slots(&writes[0], AccentBlock::AMBIENT.base(), ACCENT_TOKENS),
         Palette::PERSIMMON.entries(&SLATE)
     );
     assert_ne!(SLATE.layer_background(), THEME.layer_background());
@@ -284,7 +322,7 @@ fn scheme_and_palette_switches_write_the_palette_alone() {
     let (visits, writes) = w.frame_palette();
     assert_eq!(visits.nodes_visited(), 0);
     assert_eq!(writes.len(), 1);
-    assert_eq!(writes[0].0, u32::from(Block::ACCENT.base()));
+    assert_eq!(writes[0].0, u32::from(AccentBlock::AMBIENT.base()));
     assert_eq!(
         writes[0].1,
         TEAL.entries(&SLATE),
@@ -294,6 +332,14 @@ fn scheme_and_palette_switches_write_the_palette_alone() {
     assert!(!themes.set_palette(&mut w.phases.lease(), teal), "held");
     let (visits, writes) = w.frame_palette();
     assert_eq!((visits.nodes_visited(), writes.len()), (0, 0), "nothing");
+    assert!(themes.set_scheme(&mut w.phases.lease(), SchemeId::INSTALLED));
+    let (_, writes) = w.frame_palette();
+    assert_ne!(TEAL.entries(&Scheme::DARK_TITANIUM), TEAL.entries(&SLATE));
+    assert_eq!(
+        slots(&writes[0], AccentBlock::AMBIENT.base(), ACCENT_TOKENS),
+        TEAL.entries(&Scheme::DARK_TITANIUM),
+        "a scheme switch solves the palette held, not the installed one"
+    );
     assert_eq!(quads(&w, &k), before, "no record changed");
 }
 
@@ -310,13 +356,14 @@ fn fixed_blocks_keep_their_colours() {
         let slate = themes.add_scheme(&mut lease, SLATE);
         let teal = themes.add_palette(&mut lease, TEAL);
         let chrome = themes.fixed_chrome(&mut lease, SchemeId::INSTALLED);
-        let accent = themes.fixed_accent(&mut lease, teal);
+        let accent = themes.fixed_accent(&mut lease, Some(teal), None);
         (slate, teal, chrome.expect("room"), accent.expect("room"))
     };
-    let base = Block::ACCENT.base() + ACCENT_TOKENS as u16;
+    let base = AccentBlock::AMBIENT.base() + ACCENT_TOKENS as u16;
     assert_eq!(chrome.base(), base, "after the ambient blocks");
     assert_eq!(accent.base(), base + CHROME_TOKENS as u16);
     let look = themes.look().with_chrome(chrome).with_accent(accent);
+    assert_eq!((look.chrome(), look.accent()), (chrome, accent));
     w.set_scoped(Some(look), &[Spec::new(10).finish(Finish::Primary)]);
     let k = w.keys();
     let dome = w.quads(k[5]);
@@ -356,29 +403,145 @@ fn fixed_blocks_keep_their_colours() {
     assert_eq!(writes.len(), 1);
     assert_eq!(
         (writes[0].0, writes[0].1.len()),
-        (u32::from(Block::ACCENT.base()), ACCENT_TOKENS),
+        (u32::from(AccentBlock::AMBIENT.base()), ACCENT_TOKENS),
         "the fixed blocks are left"
     );
 }
 
-/// Fixed blocks fit below the app's slots: four chrome blocks, then
-/// none; an id not registered gives none.
+/// An always-dark strip: a fixed chrome block, and the window's palette
+/// solved under the strip's scheme. A switch of the window's scheme
+/// writes neither (the strip's accent is solved against the chrome it
+/// draws on, not the window's); a switch of the window's palette writes
+/// the strip's accent in the new palette, still under the strip's
+/// scheme. A pinned pair follows neither.
+#[test]
+fn an_accent_under_a_fixed_chrome_is_solved_against_it() {
+    let mut w = Window::new(&THEME, &keys(), &[], 1.0);
+    let themes = w.themes();
+    let (slate, teal, chrome, ink, pinned) = {
+        let mut lease = w.phases.lease();
+        let slate = themes.add_scheme(&mut lease, SLATE);
+        let teal = themes.add_palette(&mut lease, TEAL);
+        let dark = SchemeId::INSTALLED;
+        let chrome = themes.fixed_chrome(&mut lease, dark).expect("room");
+        let ink = themes.fixed_accent(&mut lease, None, Some(dark));
+        let pinned = themes.fixed_accent(&mut lease, Some(PaletteId::INSTALLED), Some(dark));
+        (
+            slate,
+            teal,
+            chrome,
+            ink.expect("room"),
+            pinned.expect("room"),
+        )
+    };
+    w.frame_palette();
+    assert!(themes.set_scheme(&mut w.phases.lease(), slate));
+    let (_, writes) = w.frame_palette();
+    assert_eq!(writes.len(), 1);
+    assert_eq!(
+        (writes[0].0, writes[0].1.len()),
+        (1, CHROME_TOKENS + ACCENT_TOKENS),
+        "the ambient blocks alone: the strip's chrome and accent are left"
+    );
+    assert!(themes.set_palette(&mut w.phases.lease(), teal));
+    let (_, writes) = w.frame_palette();
+    assert_eq!(writes.len(), 1);
+    let end = writes[0].0 as usize + writes[0].1.len();
+    assert_eq!(
+        (writes[0].0, end),
+        (
+            u32::from(AccentBlock::AMBIENT.base()),
+            usize::from(ink.base()) + ACCENT_TOKENS
+        ),
+        "the ambient accent to the strip's accent: the pinned pair is left"
+    );
+    assert!(chrome.base() < ink.base() && ink.base() < pinned.base());
+    assert_ne!(TEAL.entries(&SLATE), TEAL.entries(&Scheme::DARK_TITANIUM));
+    assert_eq!(
+        slots(&writes[0], AccentBlock::AMBIENT.base(), ACCENT_TOKENS),
+        TEAL.entries(&SLATE),
+        "the window's accent, under the window's scheme"
+    );
+    assert_eq!(
+        slots(&writes[0], ink.base(), ACCENT_TOKENS),
+        TEAL.entries(&Scheme::DARK_TITANIUM),
+        "the strip's accent, under the strip's scheme"
+    );
+}
+
+/// Fixed blocks fit below the app's slots: four chrome blocks of four
+/// schemes, then none, then three accent blocks; the same scheme or the
+/// same accent pair again gives its block and takes no slot; both axes
+/// following the window's is the ambient block; an id not registered
+/// gives none.
 #[test]
 fn fixed_blocks_stop_below_the_apps_slots() {
     let foreign = foreign_palette();
     let mut w = Window::new(&THEME, &[], &[], 1.0);
     let themes = w.themes();
     let mut lease = w.phases.lease();
-    let mut last = None;
-    for _ in 0..4 {
-        last = themes.fixed_chrome(&mut lease, SchemeId::INSTALLED);
+    let schemes: Vec<SchemeId> = [0x30_30_30, 0x40_40_40, 0x50_50_50, 0x60_60_60]
+        .into_iter()
+        .map(|bg| {
+            let scheme = Scheme::DARK_TITANIUM
+                .derive("fixed")
+                .with(Token::Bg, Srgb::hex(bg));
+            themes.add_scheme(&mut lease, scheme)
+        })
+        .collect();
+    let first = themes.fixed_chrome(&mut lease, SchemeId::INSTALLED);
+    assert_eq!(
+        themes.fixed_chrome(&mut lease, SchemeId::INSTALLED),
+        first,
+        "the same scheme, the same block"
+    );
+    let mut last = first;
+    for &scheme in &schemes[..3] {
+        last = themes.fixed_chrome(&mut lease, scheme);
         assert!(last.is_some());
     }
     let end = usize::from(last.expect("room").base()) + CHROME_TOKENS;
     assert!(end <= usize::from(APP_SLOTS));
     assert!(end + CHROME_TOKENS > usize::from(APP_SLOTS));
-    assert_eq!(themes.fixed_chrome(&mut lease, SchemeId::INSTALLED), None);
-    assert_eq!(themes.fixed_accent(&mut lease, foreign), None);
+    assert_eq!(themes.fixed_chrome(&mut lease, schemes[3]), None, "full");
+    assert_eq!(
+        themes.fixed_chrome(&mut lease, SchemeId::INSTALLED),
+        first,
+        "full, the same scheme still gives its block"
+    );
+    assert_eq!(
+        themes.fixed_accent(&mut lease, None, None),
+        Some(AccentBlock::AMBIENT)
+    );
+    assert_eq!(themes.fixed_accent(&mut lease, Some(foreign), None), None);
+    let accents: Vec<_> = schemes
+        .iter()
+        .map(|&scheme| themes.fixed_accent(&mut lease, None, Some(scheme)))
+        .collect();
+    assert!(
+        accents[..3].iter().all(Option::is_some),
+        "three accent blocks fit after the chrome ones"
+    );
+    assert_eq!(accents[3], None, "full");
+    let mut other = Window::new(&THEME, &[], &[], 1.0);
+    let themes = other.themes();
+    let mut lease = other.phases.lease();
+    let ink = themes.fixed_accent(&mut lease, None, Some(SchemeId::INSTALLED));
+    assert!(ink.is_some());
+    assert_eq!(
+        themes.fixed_accent(&mut lease, None, Some(SchemeId::INSTALLED)),
+        ink,
+        "the same pair, the same block"
+    );
+    assert_ne!(
+        themes.fixed_accent(
+            &mut lease,
+            Some(PaletteId::INSTALLED),
+            Some(SchemeId::INSTALLED)
+        ),
+        ink,
+        "another pair, another block"
+    );
 }
 
 /// Registering the same static feel, or an equal scheme or palette, again
@@ -424,21 +587,191 @@ fn a_feel_that_does_not_fit_is_refused() {
 }
 
 /// A removed scope is no longer one of the themes'; the root's is never
-/// removed.
+/// removed, and its feel is the window's: a scope feel for it is
+/// refused. A feel not registered is refused too.
 #[test]
 fn a_scope_is_removed_but_the_roots() {
+    let foreign = foreign_feel();
     let mut w = Window::new(&THEME, &[], &[], 1.0);
     let themes = w.themes();
     let mut lease = w.phases.lease();
+    let square = themes.add_feel(&mut lease, &SQUARE);
     let scope = themes.add_scope(&mut lease, None);
     assert!(
         !themes.remove_scope(&mut lease, themes.look()),
         "the root's"
     );
+    assert!(
+        !themes.set_scope_feel(&mut lease, themes.look(), Some(square)),
+        "the root's scope holds the window's feel"
+    );
+    assert_eq!(themes.feel(&lease), FeelId::INSTALLED);
+    assert!(
+        !themes.set_scope_feel(&mut lease, scope, Some(foreign)),
+        "not registered"
+    );
+    assert!(themes.set_scope_feel(&mut lease, scope, Some(square)));
     assert!(themes.set_scope_feel(&mut lease, scope, None));
     assert!(themes.remove_scope(&mut lease, scope));
     assert!(!themes.remove_scope(&mut lease, scope), "removed already");
     assert!(!themes.set_scope_feel(&mut lease, scope, None));
+}
+
+/// A scope of a feel not registered stops.
+#[test]
+#[should_panic(expected = "a registered feel")]
+fn a_scope_of_a_feel_not_registered_is_refused() {
+    let foreign = foreign_feel();
+    let mut w = Window::new(&THEME, &[], &[], 1.0);
+    let themes = w.themes();
+    let mut lease = w.phases.lease();
+    themes.add_feel(&mut lease, &SQUARE);
+    themes.add_scope(&mut lease, Some(foreign));
+}
+
+/// A window with two keys under a scope holding ROUND, and that scope.
+fn scoped_window() -> (Window, Themes, Look, FeelId) {
+    let mut w = Window::new(&THEME, &keys(), &[], 1.0);
+    let themes = w.themes();
+    let round = themes.add_feel(&mut w.phases.lease(), &ROUND);
+    let scope = themes.add_scope(&mut w.phases.lease(), Some(round));
+    w.set_scoped(Some(scope), &[Spec::new(10), Spec::new(11)]);
+    assert_eq!(w.keys().len(), 7);
+    (w, themes, scope, round)
+}
+
+/// After a removal: a new scope, which may take the removed one's cell
+/// ids, written (it follows the window's feel, another than its own),
+/// and a frame.
+fn after_removal(w: &mut Window, themes: Themes, round: FeelId) -> Visits {
+    let mut lease = w.phases.lease();
+    let again = themes.add_scope(&mut lease, Some(round));
+    assert!(themes.set_scope_feel(&mut lease, again, None));
+    w.frame()
+}
+
+/// The supported order: the model change that unmounts a scope's readers
+/// and `remove_scope` in one lease. The next frame's Build unmounts them
+/// before a lane reads the scope; a new scope written after runs nothing
+/// of theirs, and the window's feel switch reaches the window's keys
+/// alone.
+#[test]
+fn a_scope_removed_with_its_readers_stops_nothing() {
+    let (mut w, themes, scope, round) = scoped_window();
+    let st = w.st;
+    {
+        let mut lease = w.phases.lease();
+        lease.update(st, |model, marks| {
+            model.scoped.set(marks, (None, Vec::new()));
+        });
+        assert!(themes.remove_scope(&mut lease, scope));
+    }
+    w.frame();
+    assert_eq!(w.keys().len(), 5, "the scope's keys unmounted");
+    assert_eq!(after_removal(&mut w, themes, round).lane(PAINT), 0);
+    let square = themes.add_feel(&mut w.phases.lease(), &SQUARE);
+    assert!(themes.set_feel(&mut w.phases.lease(), square));
+    assert_eq!(lanes(&w.frame()), [0, 0, 3]);
+}
+
+/// The control: removed while its keys still read it, the scope's
+/// readers keep their records until they next run, and then stop: here a
+/// key's new finish runs its Paint.
+#[test]
+#[should_panic(expected = "which was removed")]
+fn a_scope_removed_under_its_readers_stops_them() {
+    let (mut w, themes, scope, round) = scoped_window();
+    assert!(themes.remove_scope(&mut w.phases.lease(), scope));
+    w.frame();
+    after_removal(&mut w, themes, round);
+    w.set_scoped(
+        Some(scope),
+        &[Spec::new(10).finish(Finish::Primary), Spec::new(11)],
+    );
+}
+
+/// A variant changes the token it names and no other given one: each
+/// checked against its literal value. A token of the wrong family, or a
+/// value of the wrong opacity class, is refused.
+#[test]
+fn a_variant_changes_the_token_it_names() {
+    let given = |token: Token| token as usize <= Token::AccentInk as usize;
+    for token in ALL.into_iter().filter(|&token| given(token)) {
+        let i = token as usize;
+        if token.is_accent() {
+            let want = match token {
+                Token::Accent => Srgb::hex(0x00_99_88),
+                Token::AccentHi => Srgb::hex(0x22_bb_aa),
+                _ => Palette::PERSIMMON.block(&SLATE)[i - CHROME_TOKENS],
+            };
+            assert_eq!(TEAL.block(&SLATE)[i - CHROME_TOKENS], want, "{token:?}");
+        } else {
+            let want = match token {
+                Token::Bg => Some(Srgb::hex(0x20_24_2a)),
+                Token::PressLo => Some(Srgb::hex(0x10_12_18)),
+                _ => Scheme::DARK_TITANIUM.value(token),
+            };
+            assert_eq!(SLATE.value(token), want, "{token:?}");
+        }
+    }
+    let half = Srgb::rgba(0, 0, 0, 0.5);
+    let scheme = |token, value| {
+        move || {
+            let _ = Scheme::DARK_TITANIUM.with(token, value);
+        }
+    };
+    let palette = |token, value| {
+        move || {
+            let _ = Palette::PERSIMMON.with(token, value);
+        }
+    };
+    let black = Srgb::hex(0);
+    assert!(refusal(scheme(Token::Accent, black)).contains("chrome tokens only"));
+    assert!(refusal(scheme(Token::Bg, half)).contains("opacity class"));
+    assert!(refusal(palette(Token::Bg, black)).contains("accent family's own tokens"));
+    assert!(refusal(palette(Token::AccentPressLo, black)).contains("accent family's own tokens"));
+    assert!(refusal(palette(Token::Accent, half)).contains("opacity class"));
+}
+
+/// What [`Unwinds`]'s view saw: the look outside, and the look after a
+/// look's closure unwound.
+static UNWOUND: Mutex<Option<(Look, Look)>> = Mutex::new(None);
+
+/// A view whose `Ui::look` closure panics, caught inside the view.
+#[derive(PartialEq)]
+struct Unwinds;
+
+impl Component for Unwinds {
+    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        let outer = ui.current_look();
+        let unwound = catch_unwind(AssertUnwindSafe(|| {
+            ui.look::<()>(Look::BARE, |_| panic!("inside a look"));
+        }));
+        assert!(unwound.is_err());
+        *UNWOUND.lock().expect("one test") = Some((outer, ui.current_look()));
+    }
+}
+
+/// `Ui::look` gives the outer look back when its closure unwinds.
+#[test]
+fn a_look_is_given_back_on_an_unwind() {
+    let mut phases = Phases::new(Config::default(), || {}, Root::new(Unwinds));
+    phases.set_viewport(64, 64, 1.0);
+    let themes = {
+        let mut lease = phases.lease();
+        let themes = THEME.install(&mut lease);
+        assert!(Root::<Unwinds>::set_look(&mut lease, themes.look()));
+        themes
+    };
+    phases.frame(false, &mut FrameDelta::with_capacity(DELTA));
+    let (outer, after) = UNWOUND
+        .lock()
+        .expect("one test")
+        .take()
+        .expect("the view ran");
+    assert_eq!(outer, themes.look());
+    assert_ne!(outer, Look::BARE, "the control: the inner look differs");
+    assert_eq!(after, outer, "given back");
 }
 
 /// The switches as actions, fired the way a button's click fires its
@@ -461,7 +794,7 @@ fn a_reducer_switches_each_axis() {
     assert_eq!(writes[0].1.len(), CHROME_TOKENS + ACCENT_TOKENS);
     w.phases.lease().fire(&themes.palette_action(teal), ());
     let (_, writes) = w.frame_palette();
-    assert_eq!(writes[0].0, u32::from(Block::ACCENT.base()));
+    assert_eq!(writes[0].0, u32::from(AccentBlock::AMBIENT.base()));
     let lease = w.phases.lease();
     assert_eq!(
         (

@@ -13,22 +13,25 @@
 //! **Where from.** Each switch takes a [`ThemeWrite`]: the app's lease, a
 //! handler's (`cx.lease()`), or a reducer's [`ActionCx`], so a button's
 //! click switches a theme through an [`Action`] ([`Themes::feel_action`]
-//! and its siblings). None allocates: the registry's vectors grow only
-//! when something is registered.
+//! and its siblings). A switch allocates nothing once the window is warm
+//! (`tests/allocations.rs`): the registry's vectors grow only when
+//! something is registered.
 //!
 //! **Scopes.** [`Themes::add_scope`] makes another scope, holding its own
 //! feel or following the window's; a view names a subtree under its look
 //! with [`crate::Ui::look`]. Fixed blocks ([`Themes::fixed_chrome`],
 //! [`Themes::fixed_accent`]) keep a subtree's colours apart from the
 //! window's scheme or palette, through [`Look::with_chrome`] and
-//! [`Look::with_accent`].
+//! [`Look::with_accent`]. An accent block is keyed by its palette and the
+//! scheme it is solved under, since its ink and its translucent tokens
+//! follow the scheme: either may be the window's.
 //!
 //! **The layer background.** It is the scheme's [`Token::Bg`]
 //! ([`Themes::layer_background`]), which the app passes as kui-app's
 //! `WindowOptions::background` at startup. A scheme switch writes the
-//! palette; the window's clear colour follows the scheme once the
-//! renderer takes it from the `Bg` slot (F-350, before the light
-//! scheme lands).
+//! palette. The window's clear colour follows the scheme once the
+//! renderer takes it from the `Bg` slot, which it does before the light
+//! scheme lands.
 
 use kui_core::phase::{Action, ActionCx, Lease, Marks, StateId, Untracked};
 use kui_records::{PaletteEntry, PaletteRangeError};
@@ -36,11 +39,24 @@ use kui_types::Color;
 
 use crate::feel::Feel;
 use crate::look::{Look, Scope, Theme};
-use crate::theme::{ACCENT_TOKENS, APP_SLOTS, Block, CHROME_TOKENS, Palette, Scheme};
+use crate::theme::{
+    ACCENT_TOKENS, APP_SLOTS, AccentBlock, CHROME_TOKENS, ChromeBlock, FIXED_SLOTS, Palette, Scheme,
+};
+
+mod sealed {
+    /// Seals [`super::ThemeWrite`]: the switches may need more of a
+    /// writer later (a cross-fade's writes between frames), which an app's
+    /// own implementation would not have.
+    pub trait Sealed {}
+
+    impl Sealed for kui_core::phase::Lease<'_> {}
+    impl Sealed for kui_core::phase::ActionCx<'_> {}
+}
 
 /// What a theme switch writes through: a lease (the app's, or a handler's
-/// `cx.lease()`) or a reducer's [`ActionCx`].
-pub trait ThemeWrite {
+/// `cx.lease()`) or a reducer's [`ActionCx`]. Sealed: those two are the
+/// writers.
+pub trait ThemeWrite: sealed::Sealed {
     /// Write state `id`, as [`Lease::update`] does.
     fn update<S: Send + 'static, R>(
         &mut self,
@@ -48,12 +64,12 @@ pub trait ThemeWrite {
         write: impl FnOnce(&mut S, &mut Marks) -> R,
     ) -> Option<R>;
 
-    /// Set palette slots from `first`, as [`Lease::set_palette`] does.
+    /// Write palette slots from `first`, as [`Lease::set_palette`] does.
     ///
     /// # Errors
     ///
     /// When the slots run past the palette's 2^16.
-    fn set_palette(
+    fn write_palette(
         &mut self,
         first: u16,
         entries: &[PaletteEntry],
@@ -69,7 +85,7 @@ impl ThemeWrite for Lease<'_> {
         Lease::update(self, id, write)
     }
 
-    fn set_palette(
+    fn write_palette(
         &mut self,
         first: u16,
         entries: &[PaletteEntry],
@@ -87,7 +103,7 @@ impl ThemeWrite for ActionCx<'_> {
         ActionCx::update(self, id, write)
     }
 
-    fn set_palette(
+    fn write_palette(
         &mut self,
         first: u16,
         entries: &[PaletteEntry],
@@ -157,18 +173,66 @@ struct Scoped {
     feel: Option<FeelId>,
 }
 
-/// A fixed block and what it holds.
+/// A fixed block and what it holds, its key: no two blocks hold the same.
 #[derive(Clone, Copy)]
 enum Fixed {
     /// A scheme's chrome, for good.
-    Chrome,
-    /// A palette's accent, under the window's scheme.
-    Accent(Block, PaletteId),
+    Chrome {
+        block: ChromeBlock,
+        scheme: SchemeId,
+    },
+    /// A palette's accent solved under a scheme; `None` on either axis
+    /// follows the window's.
+    Accent {
+        block: AccentBlock,
+        palette: Option<PaletteId>,
+        scheme: Option<SchemeId>,
+    },
+}
+
+/// The axis of the window's theme a switch changes.
+#[derive(Clone, Copy)]
+enum Axis {
+    Scheme,
+    Palette,
 }
 
 impl Registry {
     fn scheme(&self) -> &Scheme {
         &self.schemes[usize::from(self.scheme.0)]
+    }
+
+    /// The accent entries of `palette` solved under `scheme`, each
+    /// `None` naming the window's.
+    fn accent_entries(
+        &self,
+        palette: Option<PaletteId>,
+        scheme: Option<SchemeId>,
+    ) -> [PaletteEntry; ACCENT_TOKENS] {
+        let palette = &self.palettes[usize::from(palette.unwrap_or(self.palette).0)];
+        palette.entries(&self.schemes[usize::from(scheme.unwrap_or(self.scheme).0)])
+    }
+
+    /// Fixed block `i`'s block and entries, when it is an accent block
+    /// that follows the window's `axis`.
+    fn following(
+        &self,
+        i: usize,
+        axis: Axis,
+    ) -> Option<(AccentBlock, [PaletteEntry; ACCENT_TOKENS])> {
+        let Fixed::Accent {
+            block,
+            palette,
+            scheme,
+        } = self.fixed[i]
+        else {
+            return None;
+        };
+        let follows = match axis {
+            Axis::Scheme => scheme.is_none(),
+            Axis::Palette => palette.is_none(),
+        };
+        follows.then(|| (block, self.accent_entries(palette, scheme)))
     }
 }
 
@@ -206,8 +270,12 @@ impl Themes {
     pub(crate) fn install(theme: &Theme, lease: &mut Lease<'_>) -> Self {
         assert_fits(theme.feel);
         let scheme = theme.scheme;
-        write(lease, Block::CHROME, &scheme.entries());
-        write(lease, Block::ACCENT, &theme.palette.entries(&scheme));
+        write(lease, ChromeBlock::AMBIENT.base(), &scheme.entries());
+        write(
+            lease,
+            AccentBlock::AMBIENT.base(),
+            &theme.palette.entries(&scheme),
+        );
         let feel = theme.feel;
         let root = lease.insert_state(|cx| Scope::new(cx, feel));
         let reg = Registry {
@@ -222,7 +290,7 @@ impl Themes {
                 feel: None,
             }],
             fixed: Vec::new(),
-            next: Block::FIXED,
+            next: FIXED_SLOTS,
         };
         let state = lease.insert_state(|_| ThemeState {
             reg: Untracked::new(reg),
@@ -302,49 +370,54 @@ impl Themes {
     }
 
     /// Hold scheme `scheme`: write the ambient chrome and accent blocks
-    /// and each fixed accent block again. No record is written again and
-    /// no lane runs; the window's clear colour follows once the renderer
-    /// takes it from the `Bg` slot (F-350). Returns whether it changed
-    /// anything: false for the scheme held, or an id not registered.
+    /// and each fixed accent block solved under the window's scheme
+    /// again. No record is written again and no lane runs; the window's
+    /// clear colour follows once the renderer takes it from the `Bg`
+    /// slot. Returns whether it changed anything: false for the scheme
+    /// held, or an id not registered.
     pub fn set_scheme(self, w: &mut impl ThemeWrite, scheme: SchemeId) -> bool {
         let Some((chrome, accent)) = self.with(w, |reg| {
-            let held = *reg.schemes.get(usize::from(scheme.0))?;
-            if reg.scheme == scheme {
+            if usize::from(scheme.0) >= reg.schemes.len() || reg.scheme == scheme {
                 return None;
             }
             reg.scheme = scheme;
-            Some((held, reg.palettes[usize::from(reg.palette.0)]))
+            Some((reg.scheme().entries(), reg.accent_entries(None, None)))
         }) else {
             return false;
         };
-        write(w, Block::CHROME, &chrome.entries());
-        write(w, Block::ACCENT, &accent.entries(&chrome));
-        let mut i = 0;
-        while let Some(fixed) = self.with(w, |reg| reg.fixed.get(i).copied()) {
-            if let Fixed::Accent(block, palette) = fixed {
-                let palette = self.with(w, |reg| reg.palettes[usize::from(palette.0)]);
-                write(w, block, &palette.entries(&chrome));
-            }
-            i += 1;
-        }
+        write(w, ChromeBlock::AMBIENT.base(), &chrome);
+        write(w, AccentBlock::AMBIENT.base(), &accent);
+        self.rewrite_following(w, Axis::Scheme);
         true
     }
 
-    /// Hold palette `palette`: write the ambient accent block again, as
+    /// Hold palette `palette`: write the ambient accent block and each
+    /// fixed accent block in the window's palette again, as
     /// [`Self::set_scheme`] writes. Returns whether it changed anything.
     pub fn set_palette(self, w: &mut impl ThemeWrite, palette: PaletteId) -> bool {
-        let Some((scheme, held)) = self.with(w, |reg| {
-            let held = *reg.palettes.get(usize::from(palette.0))?;
-            if reg.palette == palette {
+        let Some(accent) = self.with(w, |reg| {
+            if usize::from(palette.0) >= reg.palettes.len() || reg.palette == palette {
                 return None;
             }
             reg.palette = palette;
-            Some((*reg.scheme(), held))
+            Some(reg.accent_entries(None, None))
         }) else {
             return false;
         };
-        write(w, Block::ACCENT, &held.entries(&scheme));
+        write(w, AccentBlock::AMBIENT.base(), &accent);
+        self.rewrite_following(w, Axis::Palette);
         true
+    }
+
+    /// Write each fixed accent block that follows the window's `axis`
+    /// again: one registry read and one palette write a block.
+    fn rewrite_following(self, w: &mut impl ThemeWrite, axis: Axis) {
+        let blocks = self.with(w, |reg| reg.fixed.len());
+        for i in 0..blocks {
+            if let Some((block, entries)) = self.with(w, |reg| reg.following(i, axis)) {
+                write(w, block.base(), &entries);
+            }
+        }
     }
 
     /// Hold feel `feel` in every scope that follows the window's: each
@@ -393,14 +466,16 @@ impl Themes {
 
     /// Give `scope`'s scope `feel` (`None`: follow the window's feel),
     /// writing only its cells whose recipe or layout is another. Returns
-    /// whether `scope` is a scope of these themes and `feel` registered.
+    /// whether `scope` is a scope of these themes and `feel` registered;
+    /// the root's scope is the window's feel's ([`Self::set_feel`]), so
+    /// false for it.
     pub fn set_scope_feel(
         self,
         w: &mut impl ThemeWrite,
         scope: Look,
         feel: Option<FeelId>,
     ) -> bool {
-        let Some(id) = scope.scope_id() else {
+        let Some(id) = scope.scope_id().filter(|&id| id != self.root) else {
             return false;
         };
         let Some(held) = self.with(w, |reg| {
@@ -416,9 +491,14 @@ impl Themes {
         true
     }
 
-    /// Remove `scope`'s scope, after the nodes that read it unmount (a
-    /// read of a removed scope stops). Returns whether it was one of
-    /// these themes' scopes; the root's is never removed.
+    /// Remove `scope`'s scope. Remove it in the same lease as the model
+    /// change that unmounts the nodes reading it, or later: the next
+    /// frame's Build unmounts them before a Measure or Paint reads the
+    /// scope. A reader left mounted keeps its records and stops the next
+    /// time it runs, which can be far from the removal: a props change, a
+    /// hover, or a write to a later state that took the scope's cell ids,
+    /// which its edges still name. Returns whether it was one of these
+    /// themes' scopes; the root's is never removed.
     pub fn remove_scope(self, lease: &mut Lease<'_>, scope: Look) -> bool {
         let Some(id) = scope.scope_id().filter(|&id| id != self.root) else {
             return false;
@@ -434,32 +514,80 @@ impl Themes {
     /// A chrome block holding scheme `scheme`'s values for good: a
     /// switch of the window's scheme leaves it, so a subtree whose look
     /// takes it ([`Look::with_chrome`]) keeps its colours (an always-dark
-    /// strip). `None` for an id not registered, or when no room is left
-    /// below [`APP_SLOTS`].
-    pub fn fixed_chrome(self, w: &mut impl ThemeWrite, scheme: SchemeId) -> Option<Block> {
-        let (block, held) = self.with(w, |reg| {
-            let held = *reg.schemes.get(usize::from(scheme.0))?;
-            let block = take_block(reg, CHROME_TOKENS)?;
-            reg.fixed.push(Fixed::Chrome);
-            Some((block, held))
+    /// strip). The same scheme again gives the same block. `None` for an
+    /// id not registered, or when no room is left below [`APP_SLOTS`].
+    pub fn fixed_chrome(self, w: &mut impl ThemeWrite, scheme: SchemeId) -> Option<ChromeBlock> {
+        let (block, entries) = self.with(w, |reg| {
+            let held = reg.schemes.get(usize::from(scheme.0))?.entries();
+            let found = reg.fixed.iter().find_map(|fixed| match *fixed {
+                Fixed::Chrome { block, scheme: s } if s == scheme => Some(block),
+                _ => None,
+            });
+            if let Some(block) = found {
+                return Some((block, None));
+            }
+            let block = ChromeBlock::at(take_block(reg, CHROME_TOKENS)?);
+            reg.fixed.push(Fixed::Chrome { block, scheme });
+            Some((block, Some(held)))
         })?;
-        write(w, block, &held.entries());
+        if let Some(entries) = entries {
+            write(w, block.base(), &entries);
+        }
         Some(block)
     }
 
-    /// An accent block holding palette `palette` under the window's
-    /// scheme: a palette switch leaves it, a scheme switch writes it again
-    /// (the ink flips with the scheme). A subtree takes it with
-    /// [`Look::with_accent`]. `None` for an id not registered, or when no
-    /// room is left below [`APP_SLOTS`].
-    pub fn fixed_accent(self, w: &mut impl ThemeWrite, palette: PaletteId) -> Option<Block> {
-        let (block, held, scheme) = self.with(w, |reg| {
-            let held = *reg.palettes.get(usize::from(palette.0))?;
-            let block = take_block(reg, ACCENT_TOKENS)?;
-            reg.fixed.push(Fixed::Accent(block, palette));
-            Some((block, held, *reg.scheme()))
+    /// An accent block holding `palette` solved under scheme `under`,
+    /// each `None` following the window's: a switch of an axis it holds
+    /// leaves it, a switch of one it follows writes it again. A subtree
+    /// takes it with [`Look::with_accent`], beside its chrome:
+    ///
+    /// - under a [`Self::fixed_chrome`] block of scheme `s`, give `under`
+    ///   `Some(s)`, so the accent's ink and translucent tokens are solved
+    ///   against the chrome they draw on (an always-dark strip in the
+    ///   window's palette: `palette` `None`);
+    /// - a pinned palette under the window's chrome: `under` `None`, so
+    ///   its ink flips with the window's scheme.
+    ///
+    /// Both `None` is the ambient block. The same pair again gives the
+    /// same block. `None` for an id not registered, or when no room is
+    /// left below [`APP_SLOTS`].
+    pub fn fixed_accent(
+        self,
+        w: &mut impl ThemeWrite,
+        palette: Option<PaletteId>,
+        under: Option<SchemeId>,
+    ) -> Option<AccentBlock> {
+        if palette.is_none() && under.is_none() {
+            return Some(AccentBlock::AMBIENT);
+        }
+        let (block, entries) = self.with(w, |reg| {
+            let known = palette.is_none_or(|p| usize::from(p.0) < reg.palettes.len())
+                && under.is_none_or(|s| usize::from(s.0) < reg.schemes.len());
+            if !known {
+                return None;
+            }
+            let found = reg.fixed.iter().find_map(|fixed| match *fixed {
+                Fixed::Accent {
+                    block,
+                    palette: p,
+                    scheme: s,
+                } if p == palette && s == under => Some(block),
+                _ => None,
+            });
+            if let Some(block) = found {
+                return Some((block, None));
+            }
+            let block = AccentBlock::at(take_block(reg, ACCENT_TOKENS)?);
+            reg.fixed.push(Fixed::Accent {
+                block,
+                palette,
+                scheme: under,
+            });
+            Some((block, Some(reg.accent_entries(palette, under))))
         })?;
-        write(w, block, &held.entries(&scheme));
+        if let Some(entries) = entries {
+            write(w, block.base(), &entries);
+        }
         Some(block)
     }
 
@@ -535,9 +663,9 @@ fn assert_fits(feel: &Feel) {
     );
 }
 
-/// Write `entries` into `block`'s slots.
-fn write(w: &mut impl ThemeWrite, block: Block, entries: &[PaletteEntry]) {
-    w.set_palette(block.base(), entries)
+/// Write `entries` into the slots from `base`.
+fn write(w: &mut impl ThemeWrite, base: u16, entries: &[PaletteEntry]) {
+    w.write_palette(base, entries)
         .expect("a theme block fits below the app's slots");
 }
 
@@ -546,16 +674,16 @@ fn hold(w: &mut impl ThemeWrite, id: StateId<Scope>, feel: &'static Feel) {
     w.update(id, |scope, marks| scope.hold(marks, feel));
 }
 
-/// The next `len` slots for a fixed block, if they fit below
+/// The first of the next `len` slots for a fixed block, if they fit below
 /// [`APP_SLOTS`].
-fn take_block(reg: &mut Registry, len: usize) -> Option<Block> {
+fn take_block(reg: &mut Registry, len: usize) -> Option<u16> {
     let base = reg.next;
     let end = usize::from(base) + len;
     if end > usize::from(APP_SLOTS) {
         return None;
     }
     reg.next = u16::try_from(end).ok()?;
-    Some(Block::at(base))
+    Some(base)
 }
 
 /// `value`'s index in `list`, pushed if no equal one is there.
