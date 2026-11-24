@@ -523,7 +523,9 @@ impl TextHost for MainText {
     }
 
     fn send(&self, input: TextInputEvent, in_key: bool) {
-        // The borrow ends before the send, and nothing here calls AppKit.
+        // The borrow ends before the send. The stamp reads the current
+        // event, a property read that cannot call back into the view or
+        // winit.
         let timestamp = {
             let mut clock = self.clock.borrow_mut();
             if in_key {

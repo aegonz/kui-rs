@@ -665,9 +665,9 @@ fn the_fallback_after_esc_keeps_a_keyboard_focus_visible() {
 }
 
 /// With no focus to move from, a program's move shows the ring when the
-/// last input that tells was a key press: none before any input, one after
-/// a key, none after a click; a key's release and a modifier pressed alone
-/// tell nothing.
+/// last input that tells was a key press or typed text: none before any
+/// input, one after a key, none after a click, one after a composition; a
+/// key's release, a modifier pressed alone and an unmark tell nothing.
 #[test]
 fn with_no_focus_a_programs_move_follows_the_last_key_or_click() {
     let mut w = Win::new();
@@ -723,8 +723,18 @@ fn with_no_focus_a_programs_move_follows_the_last_key_or_click() {
     w.send(&[text(TextInput::Unmark)]);
     assert_eq!(
         moved(&mut w),
+        ["a gained Program hidden @0 0"],
+        "an unmark tells nothing"
+    );
+    let composed = w.pending.text("k");
+    w.send(&[text(TextInput::Mark {
+        text: composed,
+        selected: Utf16Range::new(1, 1),
+    })]);
+    assert_eq!(
+        moved(&mut w),
         ["a gained Program visible @0 0"],
-        "a text input"
+        "a composition"
     );
 }
 

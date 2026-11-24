@@ -1320,7 +1320,9 @@ fn text_input_and_the_ime_mode_go_through_the_window() {
 
 /// A frame of inserted text to the focused board allocates nothing: the
 /// host's text rides inline, or shared when it is long, into the core's
-/// arena, as a key's does.
+/// arena, as a key's does. The test keeps its texts, so it does not see
+/// the free of a long text whose last reference the frame drops (a text
+/// past 23 bytes, made on the main thread).
 #[test]
 fn a_text_input_frame_allocates_nothing() {
     let mut harness = Harness::new(Env::PANEL, Board::new());

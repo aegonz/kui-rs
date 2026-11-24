@@ -46,8 +46,8 @@ pub enum TextInputEvent {
 /// commands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeyNote {
-    /// The key's scancode (on macOS its virtual key code), as winit's
-    /// `PhysicalKeyExtScancode::to_scancode` gives it.
+    /// The key's virtual key code (macOS `keyCode`), from which winit makes
+    /// the key's physical key.
     pub code: u32,
     /// The commands it maps to, in order, at most [`KeyNote::COMMANDS`]:
     /// the first rides on the key's own event, and the rest follow it as
@@ -90,8 +90,9 @@ impl KeyNote {
 /// The translator takes a key's note when the key's winit event arrives:
 /// inside the view's forward, or later when winit queued the event because
 /// its handler was already running (a re-entrant dispatch). Keys arrive in
-/// the order the view forwarded them, so the oldest note is the next noted
-/// key's; a key forwarded whole has none, and leaves the oldest in place.
+/// the order the view forwarded them, so a key takes the oldest note that
+/// is its own, and any older note goes: its key would have come first. A
+/// key forwarded whole has none, and leaves the notes in place.
 #[derive(Clone, Debug)]
 pub struct KeyNotes(Rc<RefCell<VecDeque<KeyNote>>>);
 
@@ -122,15 +123,14 @@ impl KeyNotes {
         notes.push_back(note);
     }
 
-    /// The note for the pressed key with scancode `code`: the oldest note,
-    /// when it is that key's.
-    pub fn take(&self, code: u32) -> Option<KeyNote> {
+    /// The note for a pressed key: the oldest note whose code `is_key`.
+    /// The notes before it go, as notes whose keys never came (a key winit
+    /// reported under another code).
+    pub fn take(&self, is_key: impl Fn(u32) -> bool) -> Option<KeyNote> {
         let mut notes = self.0.borrow_mut();
-        if notes.front()?.code == code {
-            notes.pop_front()
-        } else {
-            None
-        }
+        let at = notes.iter().position(|note| is_key(note.code))?;
+        notes.drain(..at);
+        notes.pop_front()
     }
 
     /// How many notes wait.
@@ -177,21 +177,27 @@ mod tests {
         );
     }
 
-    /// The translator takes the oldest note only for its own key: a key
-    /// forwarded whole in between leaves it, and the notes go in order.
+    /// A key takes its own note, in order: a key forwarded whole in between
+    /// leaves the notes, and a note whose key never came goes when a later
+    /// noted key takes its own.
     #[test]
-    fn the_oldest_note_waits_for_its_key() {
+    fn a_key_takes_its_own_note_and_older_ones_go() {
         let notes = KeyNotes::new();
         let shared = notes.clone();
-        assert_eq!(notes.take(1), None, "no note");
+        let is = |code: u32| move |note: u32| note == code;
+        assert_eq!(notes.take(is(1)), None, "no note");
         shared.push(KeyNote::new(1));
         shared.push(KeyNote::new(2));
-        assert_eq!(notes.take(9), None, "a key forwarded whole has none");
-        assert_eq!(notes.take(2), None, "the oldest is another key's");
-        assert_eq!(notes.len(), 2);
-        assert_eq!(notes.take(1), Some(KeyNote::new(1)));
-        assert_eq!(notes.take(2), Some(KeyNote::new(2)));
-        assert!(notes.is_empty());
+        shared.push(KeyNote::new(3));
+        assert_eq!(notes.take(is(9)), None, "a key forwarded whole has none");
+        assert_eq!(notes.len(), 3, "and leaves them");
+        assert_eq!(notes.take(is(1)), Some(KeyNote::new(1)));
+        assert_eq!(
+            notes.take(is(3)),
+            Some(KeyNote::new(3)),
+            "2's key never came"
+        );
+        assert!(notes.is_empty(), "2's note went with it");
     }
 
     /// Past the notes held, the oldest goes, and the allocation made at
@@ -205,8 +211,8 @@ mod tests {
             notes.push(KeyNote::new(code));
         }
         assert_eq!(notes.len(), KeyNotes::HELD);
-        assert_eq!(notes.take(0), None, "the oldest went");
-        assert_eq!(notes.take(1), Some(KeyNote::new(1)));
+        assert_eq!(notes.take(|code| code == 0), None, "the oldest went");
+        assert_eq!(notes.take(|code| code == 1), Some(KeyNote::new(1)));
         assert_eq!(notes.0.borrow().capacity(), capacity, "no growth");
     }
 }
