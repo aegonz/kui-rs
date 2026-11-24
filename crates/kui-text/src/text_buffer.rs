@@ -15,11 +15,12 @@ use kui_types::Size;
 
 const ELLIPSIS: &str = "...";
 
-/// What the ellipsis search gives [`TextBuffer::with_flags`] to shape.
+/// What the ellipsis search gives [`TextBuffer::new_in`] to shape.
 enum Ellipsized {
-    /// The whole text, and its shape when a probe made it at the width,
-    /// style and flags [`TextBuffer::with_flags`] shapes at.
-    Whole(Option<Buffer>),
+    /// The whole text; `shaped` when the search's first probe left its
+    /// shape in the buffer, made at the width, style and flags
+    /// [`TextBuffer::new_in`] shapes at.
+    Whole { shaped: bool },
     /// A prefix ending in the ellipsis, or nothing when not even the
     /// ellipsis fits: never the text itself.
     Cut(String),
@@ -74,27 +75,50 @@ impl TextBuffer {
         max_width: Option<f32>,
         flags: CacheKeyFlags,
     ) -> Self {
+        Self::new_in(
+            Buffer::new_empty(metrics_of(style)),
+            font_system,
+            text,
+            style,
+            max_width,
+            flags,
+        )
+    }
+
+    /// [`Self::with_flags`], shaped in `buffer`: one an earlier shape gave
+    /// back ([`Self::into_buffer`]), whose lines' text, attribute and
+    /// layout allocations this shape reuses. Nothing else of it carries
+    /// over: every setting a shape reads is set again, and the text
+    /// replaces all of its lines.
+    pub(crate) fn new_in(
+        mut buffer: Buffer,
+        font_system: &mut CosmicFontSystem,
+        text: &str,
+        style: &TextStyle,
+        max_width: Option<f32>,
+        flags: CacheKeyFlags,
+    ) -> Self {
         #[cfg(test)]
         crate::note_shape();
         let ellipsized = match max_width.filter(|width| width.is_finite()) {
             Some(width)
                 if style.shape.overflow == TextOverflow::Ellipsis && style.shape.max_lines == 1 =>
             {
-                ellipsize_single_line(font_system, text, style, width, flags)
+                ellipsize_single_line(&mut buffer, font_system, text, style, width, flags)
             }
             Some(width)
                 if style.shape.overflow == TextOverflow::Ellipsis && style.shape.max_lines > 1 =>
             {
-                ellipsize_to_max_lines(font_system, text, style, width, flags)
+                ellipsize_to_max_lines(&mut buffer, font_system, text, style, width, flags)
             }
             // With no width only line endings make lines: text with more
             // than `max_lines` of them keeps that many, the last ending in
             // the ellipsis, so the shape draws the lines it is measured at.
             None if style.shape.overflow == TextOverflow::Ellipsis && style.shape.max_lines > 1 => {
                 ellipsize_unbounded(text, style.shape.max_lines)
-                    .map_or(Ellipsized::Whole(None), Ellipsized::Cut)
+                    .map_or(Ellipsized::Whole { shaped: false }, Ellipsized::Cut)
             }
-            _ => Ellipsized::Whole(None),
+            _ => Ellipsized::Whole { shaped: false },
         };
 
         // Single-line text should not wrap while it is being shaped. Clipping
@@ -110,12 +134,18 @@ impl TextBuffer {
         } else {
             max_width.filter(|width| width.is_finite())
         };
-        let (buffer, truncated) = match ellipsized {
+        let truncated = match ellipsized {
             // The search's first probe shaped the whole text at this same
             // width, style and flags: it is the shape.
-            Ellipsized::Whole(Some(probe)) => (probe, false),
-            Ellipsized::Whole(None) => (shape_buffer(font_system, text, style, width, flags), false),
-            Ellipsized::Cut(cut) => (shape_buffer(font_system, &cut, style, width, flags), true),
+            Ellipsized::Whole { shaped: true } => false,
+            Ellipsized::Whole { shaped: false } => {
+                shape_into(&mut buffer, font_system, text, style, width, flags);
+                false
+            }
+            Ellipsized::Cut(cut) => {
+                shape_into(&mut buffer, font_system, &cut, style, width, flags);
+                true
+            }
         };
 
         // Calculate the actual size
@@ -133,6 +163,12 @@ impl TextBuffer {
     /// Get the size of the shaped text.
     pub fn size(&self) -> Size {
         self.size
+    }
+
+    /// The cosmic-text buffer, for the next shape to reuse
+    /// ([`Self::new_in`]).
+    pub(crate) fn into_buffer(self) -> Buffer {
+        self.buffer
     }
 
     /// Get the width of the shaped text.
@@ -220,8 +256,10 @@ impl TextBuffer {
     }
 }
 
-/// Shape `text` wrapped at `width` pixels, or unbounded when `width` is
-/// `None`.
+/// Shape `text` in `buffer`, wrapped at `width` pixels, or unbounded when
+/// `width` is `None`. The text replaces every line `buffer` held, and the
+/// metrics and width are set again; kui sets no other buffer setting, so
+/// the shape is the one a fresh buffer makes.
 ///
 /// F4: unconstrained shaping MUST pass `None` — cosmic-text uses the wrap
 /// width as the RTL line anchor (`start_x = line_width`), so a finite
@@ -233,25 +271,20 @@ impl TextBuffer {
 /// mapped first (see `crate::separators`); this is the only `set_text` on
 /// the production shaping path, so every shape kui makes is guarded.
 ///
-/// Its glyphs carry `flags` as cache-key flags. A shape made only to be
-/// measured (an ellipsis probe) passes none: the flags move no glyph. The
-/// search's first probe passes the shape's flags, since it is kept as the
-/// shape when the whole text fits.
-fn shape_buffer(
+/// Its glyphs carry `flags` as cache-key flags. They move no glyph, so an
+/// ellipsis search's probes carry the flags of the shape they search for:
+/// the first probe is kept as the shape when the whole text fits.
+fn shape_into(
+    buffer: &mut Buffer,
     font_system: &mut CosmicFontSystem,
     text: &str,
     style: &TextStyle,
     width: Option<f32>,
     flags: CacheKeyFlags,
-) -> Buffer {
-    let metrics = Metrics::new(style.font_size, style.font_size * style.shape.line_height);
-    // `Buffer::new` would first shape an empty line in `Attrs::new()`: a
-    // wasted shape, its allocations and a sans-serif font-match lookup on
-    // every miss.
-    // `set_text` below gives the buffer its only line.
+) {
     #[cfg(test)]
-    crate::note_buffer_shaped();
-    let mut buffer = Buffer::new_empty(metrics);
+    crate::note_text_shaped();
+    buffer.set_metrics(metrics_of(style));
     buffer.set_size(width, None);
 
     let attrs = text_style_to_attrs(style).cache_key_flags(flags);
@@ -264,7 +297,11 @@ fn shape_buffer(
     let text = crate::separators::guard_paragraph_separators(text, style.shape.max_lines == 1);
     buffer.set_text(&text, &attrs, shaping, None);
     buffer.shape_until_scroll(font_system, false);
-    buffer
+}
+
+/// The cosmic-text metrics of `style`: its size and line height.
+fn metrics_of(style: &TextStyle) -> Metrics {
+    Metrics::new(style.font_size, style.font_size * style.shape.line_height)
 }
 
 /// Fit `text` on one line of `max_width` pixels: whole, with the probe's
@@ -272,6 +309,7 @@ fn shape_buffer(
 /// with the ellipsis after it (a binary search over the prefixes), or
 /// nothing when not even the ellipsis fits.
 fn ellipsize_single_line(
+    buffer: &mut Buffer,
     font_system: &mut CosmicFontSystem,
     text: &str,
     style: &TextStyle,
@@ -279,20 +317,18 @@ fn ellipsize_single_line(
     flags: CacheKeyFlags,
 ) -> Ellipsized {
     if text.is_empty() {
-        return Ellipsized::Whole(None);
+        return Ellipsized::Whole { shaped: false };
     }
     if max_width <= 0.0 {
         return Ellipsized::Cut(String::new());
     }
 
-    // Shaped as `TextBuffer::with_flags` shapes a single line: unbounded,
-    // with its flags.
-    let whole = shape_buffer(font_system, text, style, None, flags);
-    if measure_buffer(&whole, 1, style.shape.letter_spacing).width <= max_width {
-        return Ellipsized::Whole(Some(whole));
+    // Shaped as `TextBuffer::new_in` shapes a single line: unbounded.
+    if measure_single_line_width(buffer, font_system, text, style, flags) <= max_width {
+        return Ellipsized::Whole { shaped: true };
     }
 
-    if measure_single_line_width(font_system, ELLIPSIS, style) > max_width {
+    if measure_single_line_width(buffer, font_system, ELLIPSIS, style, flags) > max_width {
         return Ellipsized::Cut(String::new());
     }
 
@@ -303,7 +339,7 @@ fn ellipsize_single_line(
     while low < high {
         let mid = (low + high).div_ceil(2);
         let candidate = format!("{}{}", graphemes[..mid].concat(), ELLIPSIS);
-        if measure_single_line_width(font_system, &candidate, style) <= max_width {
+        if measure_single_line_width(buffer, font_system, &candidate, style, flags) <= max_width {
             low = mid;
         } else {
             high = mid - 1;
@@ -313,17 +349,17 @@ fn ellipsize_single_line(
     Ellipsized::Cut(format!("{}{}", graphemes[..low].concat(), ELLIPSIS))
 }
 
+/// The width of `text` shaped on one line in `buffer`, which keeps the
+/// shape.
 fn measure_single_line_width(
+    buffer: &mut Buffer,
     font_system: &mut CosmicFontSystem,
     text: &str,
     style: &TextStyle,
+    flags: CacheKeyFlags,
 ) -> f32 {
-    measure_buffer(
-        &shape_buffer(font_system, text, style, None, CacheKeyFlags::empty()),
-        1,
-        style.shape.letter_spacing,
-    )
-    .width
+    shape_into(buffer, font_system, text, style, None, flags);
+    measure_buffer(buffer, 1, style.shape.letter_spacing).width
 }
 
 /// Count the VISUAL lines in a shaped buffer: one per layout run.
@@ -343,6 +379,7 @@ fn visual_line_count(buffer: &Buffer) -> u32 {
 /// shape, when it already fits, and an empty cut when not even the
 /// ellipsis fits on one line.
 fn ellipsize_to_max_lines(
+    buffer: &mut Buffer,
     font_system: &mut CosmicFontSystem,
     text: &str,
     style: &TextStyle,
@@ -350,31 +387,31 @@ fn ellipsize_to_max_lines(
     flags: CacheKeyFlags,
 ) -> Ellipsized {
     if text.is_empty() {
-        return Ellipsized::Whole(None);
+        return Ellipsized::Whole { shaped: false };
     }
     if max_width <= 0.0 {
         return Ellipsized::Cut(String::new());
     }
 
     let line_budget = style.shape.max_lines;
-    let fits = |font_system: &mut CosmicFontSystem, candidate: &str| {
-        visual_line_count(&shape_buffer(
+    let fits = |buffer: &mut Buffer, font_system: &mut CosmicFontSystem, candidate: &str| {
+        shape_into(
+            buffer,
             font_system,
             candidate,
             style,
             Some(max_width),
-            CacheKeyFlags::empty(),
-        )) <= line_budget
+            flags,
+        );
+        visual_line_count(buffer) <= line_budget
     };
 
-    // Shaped as `TextBuffer::with_flags` shapes wrapping text: at the
-    // width, with its flags.
-    let whole = shape_buffer(font_system, text, style, Some(max_width), flags);
-    if visual_line_count(&whole) <= line_budget {
-        return Ellipsized::Whole(Some(whole));
+    // Shaped as `TextBuffer::new_in` shapes wrapping text: at the width.
+    if fits(buffer, font_system, text) {
+        return Ellipsized::Whole { shaped: true };
     }
 
-    if measure_single_line_width(font_system, ELLIPSIS, style) > max_width {
+    if measure_single_line_width(buffer, font_system, ELLIPSIS, style, flags) > max_width {
         return Ellipsized::Cut(String::new());
     }
 
@@ -385,7 +422,7 @@ fn ellipsize_to_max_lines(
     while low < high {
         let mid = (low + high).div_ceil(2);
         let candidate = format!("{}{}", graphemes[..mid].concat(), ELLIPSIS);
-        if fits(font_system, &candidate) {
+        if fits(buffer, font_system, &candidate) {
             low = mid;
         } else {
             high = mid - 1;
@@ -396,7 +433,7 @@ fn ellipsize_to_max_lines(
 }
 
 /// `text` with no width and more lines than `max_lines` (split as
-/// cosmic-text splits them, after the separator guard [`shape_buffer`]
+/// cosmic-text splits them, after the separator guard [`shape_into`]
 /// applies): its first `max_lines` lines, the last ending in the ellipsis;
 /// `None` when it has no more lines than that. With no width only line
 /// endings make lines, and each is a grapheme boundary, so this is the
@@ -645,7 +682,34 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+    use crate::ShapedText;
     use crate::library::tests::tuffy;
+
+    /// Each glyph's id, source bytes, place, size and cache-key flags, and
+    /// its line's place, width and direction, as bits.
+    fn laid_out(buffer: &TextBuffer) -> Vec<String> {
+        buffer
+            .buffer()
+            .layout_runs()
+            .flat_map(|run| {
+                run.glyphs.iter().map(move |glyph| {
+                    format!(
+                        "{} {}..{} x{:x} w{:x} y{:x} flags {:x} line y{:x} w{:x} rtl {}",
+                        glyph.glyph_id,
+                        glyph.start,
+                        glyph.end,
+                        glyph.x.to_bits(),
+                        glyph.w.to_bits(),
+                        glyph.y.to_bits(),
+                        glyph.cache_key_flags.bits(),
+                        run.line_y.to_bits(),
+                        run.line_w.to_bits(),
+                        run.rtl,
+                    )
+                })
+            })
+            .collect()
+    }
 
     #[test]
     fn test_text_buffer_creation() {
@@ -896,23 +960,6 @@ mod tests {
     #[test]
     fn a_fitting_ellipsis_label_keeps_its_probe() {
         use crate::TextCounters;
-        // Each glyph's id, place and line, as bits.
-        let laid_out = |buffer: &TextBuffer| -> Vec<(u16, u32, u32, u32)> {
-            buffer
-                .buffer()
-                .layout_runs()
-                .flat_map(|run| {
-                    run.glyphs.iter().map(move |glyph| {
-                        (
-                            glyph.glyph_id,
-                            glyph.x.to_bits(),
-                            glyph.w.to_bits(),
-                            run.line_y.to_bits(),
-                        )
-                    })
-                })
-                .collect()
-        };
         let mut fonts = tuffy().font_system();
         let text = "AAPL 187.42 +1.3%";
         let wrapping = TextStyle::default()
@@ -926,7 +973,7 @@ mod tests {
             let buffer = TextBuffer::new(&mut fonts, text, &style, Some(width));
             let work = TextCounters::this_thread().since(before);
             assert!(!buffer.truncated(), "{style:?}: it fits");
-            assert_eq!(work.buffers_shaped, 1, "{style:?}: shaped once");
+            assert_eq!(work.texts_shaped, 1, "{style:?}: shaped once");
             let plain = TextStyle {
                 shape: crate::ShapeAttrs {
                     overflow: TextOverflow::Clip,
@@ -948,7 +995,88 @@ mod tests {
         let cut = TextBuffer::new(&mut fonts, text, &style, Some(60.0));
         let work = TextCounters::this_thread().since(before);
         assert!(cut.truncated(), "anchor: it is cut");
-        assert!(work.buffers_shaped > 3, "the search probes: {work:?}");
+        assert!(work.texts_shaped > 3, "the search probes: {work:?}");
+    }
+
+    /// A shape made in a buffer an earlier shape handed back is the shape a
+    /// fresh buffer makes, whatever the buffer held: more lines, another
+    /// size and spacing, a width, right-to-left text, a cut, no text, other
+    /// flags. A shape's glyphs carry its flags, the kept probe's too.
+    #[test]
+    fn a_reused_buffer_shapes_as_a_fresh_one() {
+        let mut fonts = tuffy().font_system();
+        let plain = TextStyle::default();
+        let label = TextStyle::default().single_line();
+        let wrapping = TextStyle::default()
+            .max_lines(2)
+            .overflow(TextOverflow::Ellipsis);
+        let large = TextStyle::default().font_size(31.0).letter_spacing(1.5);
+        let requests = [
+            ("first line\nsecond line\nthird line", plain, None),
+            ("one", plain, None),
+            ("a label that wraps at sixty pixels", plain, Some(60.0)),
+            ("AAPL 187.42 +1.3%", label, Some(60.0)),
+            ("AAPL 187.42 +1.3%", label, Some(400.0)),
+            ("\u{5e9}\u{5dc}\u{5d5}\u{5dd} 42", plain, Some(80.0)),
+            ("tracked", large, None),
+            (
+                "AAPL 187.42 +1.3% and a few more words",
+                wrapping,
+                Some(120.0),
+            ),
+            ("", plain, None),
+            ("short\nand two lines", wrapping, None),
+            ("last", plain, Some(400.0)),
+        ];
+        let unhinted = CacheKeyFlags::DISABLE_HINTING;
+        let mut carried = Buffer::new_empty(Metrics::new(1.0, 1.0));
+        let mut cut = 0;
+        let mut flagged = 0;
+        for (at_request, (text, style, width)) in requests.into_iter().enumerate() {
+            // Every other shape unhinted, so the buffer a shape is made in
+            // last held the other flags; the fitting label at 400 px, whose
+            // probe is kept, is one of them.
+            let flags = if at_request % 2 == 0 {
+                unhinted
+            } else {
+                CacheKeyFlags::empty()
+            };
+            let reused = TextBuffer::new_in(carried, &mut fonts, text, &style, width, flags);
+            let fresh = TextBuffer::with_flags(&mut fonts, text, &style, width, flags);
+            let at = format!("{text:?} at {width:?} with {flags:?}");
+            let glyph_flags = reused
+                .buffer()
+                .layout_runs()
+                .flat_map(|run| run.glyphs.iter().map(|glyph| glyph.cache_key_flags))
+                .collect::<Vec<_>>();
+            assert!(
+                glyph_flags.iter().all(|&glyph| glyph == flags),
+                "{at}: its glyphs carry its flags: {glyph_flags:?}"
+            );
+            flagged += usize::from(flags == unhinted && !glyph_flags.is_empty());
+            assert_eq!(reused.size(), fresh.size(), "{at}: size");
+            assert_eq!(reused.truncated(), fresh.truncated(), "{at}: cut");
+            assert_eq!(laid_out(&reused), laid_out(&fresh), "{at}: glyphs");
+            assert_eq!(
+                reused.buffer().lines.len(),
+                fresh.buffer().lines.len(),
+                "{at}: lines"
+            );
+            assert_eq!(
+                (reused.first_baseline(), reused.last_baseline()),
+                (fresh.first_baseline(), fresh.last_baseline()),
+                "{at}: baselines"
+            );
+            assert_eq!(
+                ShapedText::from_buffer(&reused).fit,
+                ShapedText::from_buffer(&fresh).fit,
+                "{at}: fit facts"
+            );
+            cut += usize::from(fresh.truncated());
+            carried = reused.into_buffer();
+        }
+        assert_eq!(cut, 2, "anchor: the two cuts are cut");
+        assert_eq!(flagged, 5, "anchor: the unhinted shapes with glyphs");
     }
 
     #[test]

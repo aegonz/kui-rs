@@ -25,8 +25,8 @@ use std::marker::PhantomData;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use cosmic_text::FontSystem as CosmicFontSystem;
 use cosmic_text::fallback::FontFallbackIter;
+use cosmic_text::{Buffer, CacheKeyFlags, FontSystem as CosmicFontSystem, Metrics};
 use lru::LruCache;
 
 use crate::face_table::FaceTable;
@@ -47,6 +47,11 @@ use crate::{PositionedGlyph, ShapedText, TextBuffer, TextKey};
 
 /// Entries a shape cache holds, until the cache is bounded by bytes.
 const SHAPE_CACHE_CAPACITY: usize = 10_000;
+
+/// The metrics an engine's scratch buffer starts with, and a taken one is
+/// left with: every shape sets its own ([`TextBuffer::new_in`]), and an
+/// empty buffer allocates nothing.
+const SCRATCH_METRICS: Metrics = Metrics::new(1.0, 1.0);
 
 /// A style registered with one engine ([`TextEngine::style`]): a dense
 /// index into that engine's style table.
@@ -243,6 +248,12 @@ pub struct TextEngine {
     /// Shapes made ([`Self::shape_invocations`]): a plain count, which
     /// only this engine's thread writes.
     shape_invocations: u64,
+    /// The cosmic-text buffer every shape here is made in
+    /// ([`TextBuffer::new_in`]), handed back after each: the next shape
+    /// reuses its lines' text, attribute and layout allocations. It holds
+    /// the last text shaped until then, so its size follows the largest
+    /// text shaped since the engine was made.
+    scratch: Buffer,
     /// The library's face table and its tag, which a shape's glyphs name
     /// their faces by.
     table: Arc<FaceTable>,
@@ -293,6 +304,7 @@ impl TextEngine {
             ),
             ledger: FontMatchLedger::default(),
             shape_invocations: 0,
+            scratch: Buffer::new_empty(SCRATCH_METRICS),
             faces: Vec::new(),
             primaries: Vec::new(),
             prewarmed: false,
@@ -475,15 +487,29 @@ impl TextEngine {
     fn line_box_miss(&mut self, id: StyleId, scale: f32) -> LineBox {
         let style = self.styles[id.index()].style;
         let scaled = self.scaled(&style, scale);
-        let buffer = TextBuffer::new(&mut self.fonts, PREWARM_SAMPLE, &scaled, None);
+        let buffer = TextBuffer::new_in(
+            self.take_scratch(),
+            &mut self.fonts,
+            PREWARM_SAMPLE,
+            &scaled,
+            None,
+            CacheKeyFlags::empty(),
+        );
         self.shape_invocations += 1;
         let height = buffer.size().height;
         let line = LineBox {
             height,
             baseline: buffer.first_baseline().unwrap_or(height),
         };
+        self.scratch = buffer.into_buffer();
         self.styles[id.index()].line_box = Some((scale.to_bits(), line));
         line
+    }
+
+    /// The scratch buffer, for a shape to make in and hand back; an empty
+    /// one stays in its place until then.
+    fn take_scratch(&mut self) -> Buffer {
+        std::mem::replace(&mut self.scratch, Buffer::new_empty(SCRATCH_METRICS))
     }
 
     /// `style` at `scale` (font size and letter spacing multiplied by it),
@@ -511,9 +537,17 @@ impl TextEngine {
         let scaled = self.scaled(style, scale);
         let max_width = key.width().shaping_width();
         let hinting = crate::raster::hinting(scale, scaled.font_size);
-        let buffer = TextBuffer::with_flags(&mut self.fonts, text, &scaled, max_width, hinting);
+        let buffer = TextBuffer::new_in(
+            self.take_scratch(),
+            &mut self.fonts,
+            text,
+            &scaled,
+            max_width,
+            hinting,
+        );
         self.shape_invocations += 1;
         let mut shaped = ShapedText::from_buffer(&buffer);
+        self.scratch = buffer.into_buffer();
         self.note_faces(&mut shaped);
         shaped.ink = self.bounds.ink_of(&shaped, &self.faces);
         if let Some(family) = scaled.shape.family {
@@ -565,7 +599,14 @@ impl TextEngine {
             }
         }
         lap();
-        let buffer = TextBuffer::new(&mut self.fonts, PREWARM_SAMPLE, &style, None);
+        let buffer = TextBuffer::new_in(
+            self.take_scratch(),
+            &mut self.fonts,
+            PREWARM_SAMPLE,
+            &style,
+            None,
+            CacheKeyFlags::empty(),
+        );
         lap();
         self.shape_invocations += 1;
         let face_first_seen = face.is_some_and(|face| {
@@ -576,6 +617,7 @@ impl TextEngine {
             })
         });
         let mut shaped = ShapedText::from_buffer(&buffer);
+        self.scratch = buffer.into_buffer();
         self.note_faces(&mut shaped);
         if let Some(face) = face
             && !self.primaries.iter().any(|(known, ..)| known == spec)
