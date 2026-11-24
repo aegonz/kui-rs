@@ -12,7 +12,9 @@ use kui_host::app::wake::WakeReason;
 use kui_host::event::WindowEvent;
 use kui_host::input::{EventTimestamp, InputEvent, Modifiers, MouseButton};
 use kui_records::FrameDelta;
+use kui_text::FontLibrary;
 
+use crate::glyphs::{self, GlyphWorker};
 use crate::window::Tap;
 use crate::{CoreWindow, Drawing, Viewport};
 
@@ -99,6 +101,9 @@ impl Step {
 pub struct Harness {
     driver: HeadlessLoop<CoreWindow>,
     env: Env,
+    /// The device's raster worker, once started ([`Self::start_glyphs`]):
+    /// stopped after the window drops.
+    glyphs: Option<GlyphWorker>,
     #[cfg(feature = "metrics")]
     timings: std::sync::Arc<kui_host::metrics::window_timings::WindowTimings>,
 }
@@ -146,6 +151,10 @@ impl Harness {
             Drawing::new(&super::device(), renderer, env.viewport)
         });
         let driver = HeadlessLoop::with_core(env.period, |wake| {
+            let mut drawing = drawing;
+            if let Some(drawing) = &mut drawing {
+                glyphs::wire(drawing, wake, env.viewport.scale);
+            }
             let mut core = CoreWindow::new(env.viewport, wake, config, root, drawing);
             if let Some(tap) = tap {
                 core.tap(tap);
@@ -164,11 +173,25 @@ impl Harness {
         let mut harness = Self {
             driver,
             env,
+            glyphs: None,
             #[cfg(feature = "metrics")]
             timings,
         };
         harness.settle();
         harness
+    }
+
+    /// Start the device's raster worker over `fonts`, as a window with
+    /// text does as it opens: glyph rasters its slots wait for land from
+    /// then on, each wait past a frame with a Paint wake. Until then the
+    /// window waits for no raster and its slots stay pending, so a test
+    /// sees a frame before the landing and one after. False when another
+    /// holds the device's worker (the device is the process's).
+    pub fn start_glyphs(&mut self, fonts: &FontLibrary) -> bool {
+        if self.glyphs.is_none() {
+            self.glyphs = GlyphWorker::start(&super::device(), fonts);
+        }
+        self.glyphs.is_some()
     }
 
     /// The window it runs.
