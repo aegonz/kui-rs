@@ -202,7 +202,6 @@ pub struct CompositeOnly {
     target: RetainedTarget,
     drawable: wgpu::Texture,
     last: Option<wgpu::SubmissionIndex>,
-    completed: u64,
 }
 
 impl CompositeOnly {
@@ -227,7 +226,6 @@ impl CompositeOnly {
             target,
             drawable,
             last: None,
-            completed: 0,
         }
     }
 
@@ -255,12 +253,15 @@ impl CompositeOnly {
     /// that did not sleep. [`DeviceShared::wait`] sleeps 50 µs between its
     /// polls (F-333). The polls, and what wgpu frees in them, count in the
     /// wgpu region, as a window's completion check counts its own
-    /// (kui-render's `gpu::poll`). Each frame it sees done counts in
-    /// [`Self::completed`].
+    /// (kui-render's `gpu::poll`).
     ///
     /// # Panics
     ///
-    /// When the frame is not done in 10 s, or the device is lost.
+    /// When the frame is not done in 10 s, or the device is lost: a frame
+    /// submitted on a lost device gets an index past the last one done
+    /// (wgpu hands it back and reports the loss elsewhere), and the poll
+    /// fails on it (a wrong submission index). This, not a check after the
+    /// run, keeps a run on a lost device from reading as an improvement.
     pub fn wait(&mut self) {
         let _wgpu = Region::Wgpu.enter();
         let Some(index) = self.last.take() else {
@@ -280,13 +281,6 @@ impl CompositeOnly {
                 Err(error) => panic!("a composite frame did not complete: {error}"),
             }
         }
-        self.completed += 1;
-    }
-
-    /// The frames [`Self::wait`] saw done: a run's check that every frame
-    /// it timed was submitted and completed, not dropped on a lost device.
-    pub const fn completed(&self) -> u64 {
-        self.completed
     }
 }
 
