@@ -34,8 +34,11 @@
 //! each live reader's forward list closes up over the entry it names, and
 //! the summary is cleared, so an id given again starts with no reader and
 //! no stale lane. A reader still mounted keeps its other reads, and runs
-//! no more on the old source's account. A `CellId` is freed by its last
-//! handle's drop, on any thread, so its reverse list stays: its old
+//! no more on the old source's account; a memo reader's inputs lose the
+//! removed memos too (`Memos::drop_dead_inputs`). A list closed up may
+//! hold an immediate repeat (A, B, A loses B), harmless until the reader's
+//! next commit, which logs the repeat once. A `CellId` is freed by its
+//! last handle's drop, on any thread, so its reverse list stays: its old
 //! readers re-run once on the new cell's first change (a spurious run).
 //!
 //! **Memos** (see `memo`) are a reader kind: a memo's reads are one
@@ -644,9 +647,16 @@ impl Edges {
     /// after the state's memos were removed): remove its reverse entries
     /// and the forward entries of the live readers they name, and clear
     /// its summary, so the id given again starts with no reader (F-370).
-    /// Counts each entry removed. It runs at a state's removal, in a lease,
-    /// never in a frame.
-    pub(crate) fn free_source(&mut self, table: &NodeTable, src: u32, visits: &mut Visits) {
+    /// Each live memo reader closed up is handed to `memo_reader`, whose
+    /// inputs name memos. Counts each entry removed. It runs at a state's
+    /// removal, in a lease, never in a frame.
+    pub(crate) fn free_source(
+        &mut self,
+        table: &NodeTable,
+        src: u32,
+        visits: &mut Visits,
+        mut memo_reader: impl FnMut(MemoKey),
+    ) {
         let Some(&span) = self.revs.get(src as usize) else {
             return;
         };
@@ -654,8 +664,8 @@ impl Edges {
             // Read afresh: closing a reader's list up rewrites the back
             // pointers of its later entries, which may be this list's.
             let rev = self.rev.slice(span)[at as usize];
-            if self.live(table, rev) {
-                self.remove_fwd(rev, src);
+            if self.live(table, rev) && self.remove_fwd(rev, src) && rev.lane == MEMO {
+                memo_reader(rev.node.cast());
             }
             visits.edge_write();
         }
@@ -666,18 +676,19 @@ impl Edges {
     /// Remove the forward entry that reverse entry `rev` (of source `src`)
     /// names from its live reader's span, closing the gap: each later
     /// entry moves down one, and the reverse entry naming it follows.
-    /// Every rewrite checks that its back pointer is in bounds and names
-    /// this reader, as a removal does.
-    fn remove_fwd(&mut self, rev: Rev, src: u32) {
+    /// Returns whether it removed one: the entry at `rev.back` must be in
+    /// bounds and read `src`. Each back pointer it rewrites must be in
+    /// bounds and name this reader, lane and position.
+    fn remove_fwd(&mut self, rev: Rev, src: u32) -> bool {
         let (owner, lane) = if rev.lane == MEMO {
             match self.memo_span(rev.node.cast()) {
                 Some(at) => (at, None),
-                None => return,
+                None => return false,
             }
         } else {
             match self.head(rev.node) {
                 Some(head) => (head, Some(rev.lane as usize)),
-                None => return,
+                None => return false,
             }
         };
         let span = match lane {
@@ -685,7 +696,7 @@ impl Edges {
             Some(lane) => self.heads[owner][lane],
         };
         if rev.back >= span.len || self.fwd.slice(span)[rev.back as usize].src != src {
-            return;
+            return false;
         }
         for n in rev.back + 1..span.len {
             let moved = *self.fwd.at(span, n);
@@ -705,6 +716,7 @@ impl Edges {
             Some(lane) => &mut self.heads[owner][lane],
         };
         span.len -= 1;
+        true
     }
 
     /// `node` was unmounted: remove its reverse entries through its

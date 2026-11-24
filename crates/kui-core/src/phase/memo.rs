@@ -425,6 +425,23 @@ impl Memos {
         }
     }
 
+    /// Memo `key` read a memo since removed, and its read list was closed
+    /// up over it (`Edges::free_source`): drop the removed memos from its
+    /// inputs. Its next recompute may log the closed-up list again, which
+    /// commits nothing and so leaves its inputs as they are; a removed key
+    /// left there would make every Check of it recompute instead of
+    /// validating its other inputs (F-370).
+    pub(crate) fn drop_dead_inputs(&mut self, key: MemoKey) {
+        let Some(slot) = self.slots.get_mut(key) else {
+            return;
+        };
+        let mut inputs = std::mem::take(&mut slot.inputs);
+        inputs.retain(|&input| self.slots.contains(input));
+        if let Some(slot) = self.slots.get_mut(key) {
+            slot.inputs = inputs;
+        }
+    }
+
     /// Source `src`'s memo, if it is one.
     pub(crate) fn of(&self, src: u32) -> Option<MemoKey> {
         self.by_src.get(src as usize).copied().flatten()

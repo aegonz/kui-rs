@@ -733,6 +733,64 @@ fn a_reader_left_on_a_removed_memo_is_not_woken_by_its_reused_id() {
     w.phases.check_edges().unwrap();
 }
 
+/// Memo 2 (another state's, held here) while local 0 is 0, plus memo 1.
+fn held_then_own(rd: &Rd<'_, lane::Memo>, st: StateId<Inputs>) -> u64 {
+    let inputs = rd.state(st);
+    let held = if *rd.local(&inputs.locals[0]) == 0 {
+        *rd.memo(&inputs.memos[2])
+    } else {
+        0
+    };
+    held + *rd.memo(&inputs.memos[1])
+}
+
+/// A live memo that read a removed state's memo loses it from its inputs
+/// as well as its read list (F-370): after the removal it recomputes once
+/// to the closed-up list, which commits nothing, and from then on a Check
+/// validates its own memo input instead of recomputing on the removed one.
+/// Here the inner memo's recomputes stay equal, so the outer one never
+/// runs again.
+#[test]
+fn a_memo_that_read_a_removed_memo_validates_its_other_inputs() {
+    let mut w = Window::new(config(), 0, 0, &[]);
+    let other = w.phases.lease().insert_state(|cx| Inputs {
+        locals: Box::new([cx.local(1)]),
+        latest: Box::new([]),
+        memos: Box::new([cx.memo(local_over::<0, 1>)]),
+    });
+    let held = w.phases.lease().state(other).unwrap().memos[0];
+    let changes = w.phases.changes().clone();
+    let (cell, mut tx) = Latest::new(&changes, 0_u64);
+    let live = w.phases.lease().insert_state(|cx| Inputs {
+        locals: Box::new([cx.local(0)]),
+        latest: Box::new([cell]),
+        memos: Box::new([cx.memo(held_then_own), cx.memo(cell_over::<0, 10>), held]),
+    });
+    let outer = w.phases.lease().state(live).unwrap().memos[0];
+    let st = w.st;
+    let reader = w.reader(Reader::new(st).reading(PAINT, &[Src::H(outer)]));
+    assert_eq!(w.saw(reader, PAINT), [1]);
+    assert_eq!(w.phases.memo_reads(&outer).count(), 3);
+    let mut lease = w.phases.lease();
+    lease.update(live, |inputs, marks| inputs.locals[0].set(marks, 1));
+    assert!(lease.remove_state(other));
+    assert_eq!(w.phases.memo_reads(&outer).count(), 2, "closed up");
+    w.frame();
+    assert_eq!(w.saw(reader, PAINT), [0]);
+    w.phases.check_edges().unwrap();
+    let runs = w.memo_runs();
+    for value in 1..10 {
+        tx.store(value);
+        w.frame();
+    }
+    assert_eq!(w.memo_runs() - runs, 9, "the inner memo alone");
+    tx.store(15);
+    w.frame();
+    assert_eq!(w.memo_runs() - runs, 11, "both, once the inner one changed");
+    assert_eq!(w.saw(reader, PAINT), [1]);
+    w.phases.check_edges().unwrap();
+}
+
 #[test]
 #[should_panic(expected = "a memo was read after its state was removed")]
 fn a_memo_of_a_removed_state_panics_when_read() {
