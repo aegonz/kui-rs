@@ -426,7 +426,11 @@ impl ListScene {
         // Four lines at once, while the line grid's tick pushes one at a
         // time: should the recorder's one-record path ever share code with
         // longer pushes again, `render/lines_tick` gets about 3 % dearer.
-        segment.push(&lines);
+        // Always four: the recorder's array path copies and splits them
+        // here, for that length, as an app's fixed-count push does (the
+        // painter's replay of stored runs of any length takes the
+        // out-of-line one).
+        segment.push_array(&lines);
         segment.push(&[border]);
         segment.finish();
     }
@@ -459,7 +463,7 @@ impl ListScene {
             .with_border(Paint::slot(5), 2.0);
         let mut segment = delta.begin_segment(header(self.size.rows() + index));
         segment.push(&[panel]);
-        segment.push(&lines);
+        segment.push_array(&lines);
         segment.push(&[border]);
         segment.finish();
     }
