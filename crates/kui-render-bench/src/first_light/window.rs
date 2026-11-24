@@ -105,7 +105,7 @@ use kui_frame::link_thread::{LinkControl, LinkHandle, LinkThread};
 use kui_frame::timings::{FrameStage, FrameTimings, stamp_ns, timing_epoch};
 use kui_frame::{
     ControlFlow, Landing, LinkSink, LinkTick, PaceDisplay, PacePlan, PaceReading, PaceStart, Pacer,
-    ReserveCounts, ReserveEntry, ReserveReport, SlotOutcome, TickArrival,
+    ReserveCounts, ReserveEntry, ReserveKey, ReserveReport, SlotOutcome, TickArrival,
 };
 use kui_host::app::event_clock::{EventClock, OsInputKind};
 use kui_host::app::ui_thread::{
@@ -1321,9 +1321,9 @@ struct FirstLight {
     unjoined: u64,
     /// The pacer's newest note.
     pace: Option<PaceNote>,
-    /// The reserve's counts on the pacer's key, read once at the loop's
-    /// end (F-378): `None` before it, or without a key.
-    reserve: Option<ReserveCounts>,
+    /// The reserve's counts on the key the pacer ended on, read once at
+    /// the loop's end (F-378): `None` before it, or without a key.
+    reserve: Option<ReserveEnd>,
     /// The frame thread's CPU time at the first frame's start, and at the
     /// newest present call with its instant (ns).
     cpu_first: Option<Duration>,
@@ -1987,7 +1987,7 @@ impl UiCore<SurfaceFrame> for FirstLight {
         let note = PaceNote::of(pacer, reading);
         self.pace = Some(note);
         if frame_id.is_none() {
-            self.reserve = current_entry(&pacer.reserve().report()).map(|entry| entry.counts());
+            self.reserve = ReserveEnd::of(&pacer.reserve().report());
         }
         let window = self.frames.len().saturating_sub(super::record::JOIN_WINDOW);
         if let Some(record) = frame_id.and_then(|id| {
@@ -2334,26 +2334,74 @@ fn current_entry(report: &ReserveReport) -> Option<ReserveEntry> {
         .copied()
 }
 
-/// The reserve's counts on the pacer's key at the run's end (F-378): its
-/// steps, its misses by kind, and the proven and thin misses (F-303) the
-/// window's ratchet bar reads beside `rise_checks_proven`. `null` without
-/// a key, or for a run that did not end paced.
-fn reserve_json(counts: Option<ReserveCounts>) -> serde_json::Value {
-    let Some(counts) = counts else {
+/// The reserve at the run's end (F-378): the key the pacer ended on, its
+/// counts, and how many keys the run took. The counts are that key's alone
+/// (since the reserve first took it as a paced key), where the pacer's
+/// counts beside them are the whole run's: they cover the same frames only
+/// when the run took one key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReserveEnd {
+    key: ReserveKey,
+    /// The keys with an entry: the run's keys, up to the reserve's
+    /// [`kui_frame::RESERVE_KEYS`] (an older key's entry is then reused).
+    keys: usize,
+    counts: ReserveCounts,
+}
+
+impl ReserveEnd {
+    /// The reserve at `report`'s end; `None` without a key.
+    fn of(report: &ReserveReport) -> Option<Self> {
+        current_entry(report).map(|entry| Self {
+            key: entry.key(),
+            keys: report.entries.iter().flatten().count(),
+            counts: entry.counts(),
+        })
+    }
+}
+
+/// The reserve at the run's end (F-378, [`ReserveEnd`]): the key the pacer
+/// ended on and the run's key count, then that key's steps, its misses by
+/// kind, and the proven and thin misses (F-303) the window's ratchet bar
+/// reads beside the pacer's `rise_checks_proven`. `null` (not readable,
+/// never zero) without a key, or for a run that did not end paced.
+fn reserve_json(end: Option<ReserveEnd>) -> serde_json::Value {
+    let Some(ReserveEnd { key, keys, counts }) = end else {
         return serde_json::Value::Null;
     };
+    // Every field by name, with no `..`: a new count is a compile error
+    // here, not a field the record drops.
+    let ReserveCounts {
+        steps_up,
+        steps_down,
+        reserve_misses,
+        young_misses,
+        cost_misses,
+        oscillations,
+        stretch_frames,
+        compositor_misses,
+        gpu_misses,
+        proven_misses,
+        thin_misses,
+    } = counts;
     json!({
-        "steps_up": counts.steps_up,
-        "steps_down": counts.steps_down,
-        "reserve_misses": counts.reserve_misses,
-        "young_misses": counts.young_misses,
-        "cost_misses": counts.cost_misses,
-        "oscillations": counts.oscillations,
-        "stretch_frames": counts.stretch_frames,
-        "compositor_misses": counts.compositor_misses,
-        "gpu_misses": counts.gpu_misses,
-        "proven_misses": counts.proven_misses,
-        "thin_misses": counts.thin_misses,
+        "key": {
+            "display": key.display,
+            "frame_latency": key.frame_latency,
+            "full_screen": key.path.full_screen,
+            "work": key.path.work,
+        },
+        "keys": keys,
+        "steps_up": steps_up,
+        "steps_down": steps_down,
+        "reserve_misses": reserve_misses,
+        "young_misses": young_misses,
+        "cost_misses": cost_misses,
+        "oscillations": oscillations,
+        "stretch_frames": stretch_frames,
+        "compositor_misses": compositor_misses,
+        "gpu_misses": gpu_misses,
+        "proven_misses": proven_misses,
+        "thin_misses": thin_misses,
     })
 }
 
@@ -2860,7 +2908,12 @@ mod tests {
         assert_eq!(json["gpu_cost_ns"], 1_234_000);
         // The loop's end: the reserve's counts on the pacer's key (F-378).
         core.paced(None, &pacer, None);
-        assert_eq!(core.reserve, Some(ReserveCounts::default()), "a new key's");
+        let end = core.reserve.expect("the end read");
+        assert_eq!(
+            (end.key.display, end.keys, end.counts),
+            (1, 1, ReserveCounts::default()),
+            "a new key's"
+        );
         assert_eq!(core.pacer_json()["reserve"]["proven_misses"], 0);
     }
 
@@ -3164,38 +3217,64 @@ mod tests {
         }
     }
 
-    /// The pacer's end record carries the reserve's counts on its key, the
-    /// proven and thin misses among them, and `null` without a key.
+    /// The pacer's end record carries the key the run ended on, its key
+    /// count and that key's counts, each under its own name (every value
+    /// distinct, so a swap of any two shows), and `null` without a key.
     #[test]
     fn the_pacer_record_carries_the_reserves_counts() {
         assert_eq!(reserve_json(None), serde_json::Value::Null);
-        let counts = ReserveCounts {
-            steps_up: 5,
-            reserve_misses: 4,
-            proven_misses: 3,
-            thin_misses: 2,
-            ..ReserveCounts::default()
+        let end = ReserveEnd {
+            key: ReserveKey {
+                display: 7,
+                frame_latency: 3,
+                path: PacePath {
+                    full_screen: true,
+                    work: 2,
+                },
+            },
+            keys: 4,
+            counts: ReserveCounts {
+                steps_up: 11,
+                steps_down: 12,
+                reserve_misses: 13,
+                young_misses: 14,
+                cost_misses: 15,
+                oscillations: 16,
+                stretch_frames: 17,
+                compositor_misses: 18,
+                gpu_misses: 19,
+                proven_misses: 20,
+                thin_misses: 21,
+            },
         };
-        let json = reserve_json(Some(counts));
-        let read = |field: &str| json[field].as_u64();
         assert_eq!(
-            [
-                read("steps_up"),
-                read("reserve_misses"),
-                read("proven_misses"),
-                read("thin_misses")
-            ],
-            [Some(5), Some(4), Some(3), Some(2)]
+            reserve_json(Some(end)),
+            json!({
+                "key": {"display": 7, "frame_latency": 3, "full_screen": true, "work": 2},
+                "keys": 4,
+                "steps_up": 11,
+                "steps_down": 12,
+                "reserve_misses": 13,
+                "young_misses": 14,
+                "cost_misses": 15,
+                "oscillations": 16,
+                "stretch_frames": 17,
+                "compositor_misses": 18,
+                "gpu_misses": 19,
+                "proven_misses": 20,
+                "thin_misses": 21,
+            })
         );
-        assert_eq!(read("gpu_misses"), Some(0));
     }
 
     /// The end record reads the reserve's current key: none before a key,
-    /// then the key the reserve is on, not the first it took.
+    /// then the key the reserve is on, not the first it took, and counts
+    /// the keys the run took.
     #[test]
     fn the_end_record_reads_the_reserves_current_key() {
         let mut reserve = ReserveController::new();
         assert_eq!(current_entry(&reserve.report()), None);
+        assert_eq!(ReserveEnd::of(&reserve.report()), None);
         let key = |display| ReserveKey {
             display,
             frame_latency: 2,
@@ -3207,5 +3286,7 @@ mod tests {
         assert_eq!(on(&reserve), Some(key(2)));
         reserve.follow_paced(key(1), PERIOD);
         assert_eq!(on(&reserve), Some(key(1)));
+        let end = ReserveEnd::of(&reserve.report()).expect("a key");
+        assert_eq!((end.key, end.keys), (key(1), 2));
     }
 }
