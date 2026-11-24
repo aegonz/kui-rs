@@ -303,12 +303,15 @@ fn miss_costs() {
 /// fits keeps its search's first shape: the label's misses allocate what
 /// the same texts with no ellipsis do, and a plain miss stays under what a
 /// new buffer per miss cost (31 allocations a miss on these texts; 15 with
-/// the buffer reused).
+/// the buffer reused). A label that is cut reads its cut from the whole
+/// text's shape and stays under what searching for every cut costs (93
+/// allocations a miss on these texts; 52 with the cut read).
 #[test]
 fn a_miss_reuses_the_engines_buffer() {
     use kui_text::TextOverflow;
 
     const MISSES: u64 = 50;
+    const CUT_BOUND: u64 = 60;
     let library = FontLibrary::builder()
         .system_fonts(SystemFonts::None)
         .font_data(TUFFY)
@@ -347,5 +350,11 @@ fn a_miss_reuses_the_engines_buffer() {
         plain <= 20 * MISSES,
         "{:.1} allocations per plain miss",
         plain as f64 / MISSES as f64
+    );
+    let cut = misses(&label, Some(60));
+    assert!(
+        cut <= CUT_BOUND * MISSES,
+        "{:.1} allocations per cut label miss",
+        cut as f64 / MISSES as f64
     );
 }
