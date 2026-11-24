@@ -57,11 +57,18 @@ pub struct ImeSnapshotLocal {
     /// The x of each boundary in the window, the one after its last unit
     /// included: `window_len + 1` of them.
     pub advances: [f32; Self::WINDOW + 1],
+    /// The field hides its text (a password): the host takes its keys in
+    /// [`ImeMode::Password`], and the core replaces the window's units
+    /// with bullets before the answer leaves the UI thread ([`Self::hide`]).
+    pub secure: bool,
 }
 
 impl ImeSnapshotLocal {
     /// The most units the window holds.
     pub const WINDOW: usize = 64;
+
+    /// What a secure answer's window holds in place of each unit.
+    pub const BULLET: u16 = 0x2022;
 
     /// An empty field with its caret at `caret`.
     pub const fn empty(caret: Rect) -> Self {
@@ -81,6 +88,7 @@ impl ImeSnapshotLocal {
             window_len: 0,
             window: [0; Self::WINDOW],
             advances,
+            secure: false,
         }
     }
 
@@ -92,6 +100,18 @@ impl ImeSnapshotLocal {
     /// The boundaries' x in the window.
     pub fn advances(&self) -> &[f32] {
         &self.advances[..(usize::from(self.window_len) + 1).min(Self::WINDOW + 1)]
+    }
+
+    /// A secure answer's window with each unit a bullet (U+2022), its
+    /// length and boundaries kept; any other answer as it is. The core
+    /// hides the answer as it gets it, so a password's text never reaches
+    /// the host.
+    #[must_use]
+    pub fn hide(mut self) -> Self {
+        if self.secure {
+            self.window = [Self::BULLET; Self::WINDOW];
+        }
+        self
     }
 
     /// The same answer with every rect and boundary moved by `x` and `y`.
@@ -299,6 +319,25 @@ impl ImePrediction {
     }
 }
 
+/// How the host routes the window's keys: whether the focused node takes
+/// text, and how ([`ImeSnapshot::mode`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ImeMode {
+    /// The focus takes no text: each key goes to the window whole, with
+    /// its text, and the text system is off, so the Character Viewer and
+    /// dictation do not target the window.
+    #[default]
+    Disabled,
+    /// The focus edits text: each key goes through the text system first,
+    /// which turns it into text, a composition, or an editing command.
+    Text,
+    /// The focus edits a password ([`ImeSnapshotLocal::secure`]): as
+    /// `Text`, with other processes kept from reading the keys (macOS's
+    /// secure event input), input sources limited to the Roman ones, and
+    /// no text answered.
+    Password,
+}
+
 /// What the UI thread publishes for the main thread's text client.
 ///
 /// The text inputs the main thread sends are numbered. `seq` says which
@@ -331,6 +370,21 @@ pub struct ImeSnapshot {
 }
 
 impl ImeSnapshot {
+    /// How the host routes keys while this snapshot is the latest: by the
+    /// owner, and for a password by its answer. The mode rides in the
+    /// snapshot it belongs to, so the host never routes by one owner while
+    /// it answers from another's.
+    #[must_use]
+    pub fn mode(&self) -> ImeMode {
+        if self.owner == 0 {
+            ImeMode::Disabled
+        } else if self.text.is_some_and(|text| text.secure) {
+            ImeMode::Password
+        } else {
+            ImeMode::Text
+        }
+    }
+
     /// No text focus and no input yet.
     pub const NONE: Self = Self {
         text: None,
@@ -350,7 +404,7 @@ impl Default for ImeSnapshot {
 
 #[cfg(test)]
 mod tests {
-    use super::{ImeEdit, ImePrediction, ImeSnapshot, ImeSnapshotLocal, TextEntry};
+    use super::{ImeEdit, ImeMode, ImePrediction, ImeSnapshot, ImeSnapshotLocal, TextEntry};
     use crate::{Point, Rect, Size, Utf16Range};
 
     /// An insert replaces the mark, else the selection, else the range
@@ -447,5 +501,55 @@ mod tests {
             size_of::<ImeSnapshot>()
         );
         assert_eq!(ImeSnapshot::default(), ImeSnapshot::NONE);
+    }
+    /// The mode follows the snapshot: no owner routes nothing through the
+    /// text system, an owner does, with or without an answer, and an owner
+    /// whose answer is secure takes a password.
+    #[test]
+    fn the_mode_rides_in_its_snapshot() {
+        let field = ImeSnapshotLocal::empty(Rect::new(Point::new(0.0, 0.0), Size::new(1.0, 10.0)));
+        let mut snapshot = ImeSnapshot::NONE;
+        assert_eq!(snapshot.mode(), ImeMode::Disabled);
+        snapshot.owner = 7;
+        assert_eq!(snapshot.mode(), ImeMode::Text, "an owner with no answer");
+        snapshot.text = Some(field);
+        assert_eq!(snapshot.mode(), ImeMode::Text);
+        snapshot.text = Some(ImeSnapshotLocal {
+            secure: true,
+            ..field
+        });
+        assert_eq!(snapshot.mode(), ImeMode::Password);
+        snapshot.owner = 0;
+        assert_eq!(
+            snapshot.mode(),
+            ImeMode::Disabled,
+            "no owner, whatever the text"
+        );
+    }
+
+    /// A secure answer hides every unit of its window behind a bullet and
+    /// keeps its length and boundaries; any other answer is kept whole.
+    #[test]
+    fn a_secure_answer_hides_its_text() {
+        let mut field =
+            ImeSnapshotLocal::empty(Rect::new(Point::new(0.0, 0.0), Size::new(1.0, 10.0)));
+        field.window[..3].copy_from_slice(&[u16::from(b'p'), u16::from(b'w'), 0xd83d]);
+        field.window_len = 3;
+        field.utf16_len = 3;
+        field.advances[..4].copy_from_slice(&[0.0, 5.0, 10.0, 15.0]);
+        assert_eq!(field.hide(), field, "not secure");
+        let hidden = ImeSnapshotLocal {
+            secure: true,
+            ..field
+        }
+        .hide();
+        assert_eq!(hidden.window(), [ImeSnapshotLocal::BULLET; 3]);
+        assert!(
+            hidden
+                .window
+                .iter()
+                .all(|&unit| unit == ImeSnapshotLocal::BULLET)
+        );
+        assert_eq!((hidden.utf16_len, hidden.advances()), (3, field.advances()));
     }
 }

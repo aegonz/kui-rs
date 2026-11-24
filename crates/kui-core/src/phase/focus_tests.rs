@@ -5,6 +5,8 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use kui_types::ImeMode;
+
 use super::dispatch_tests::{As, HANDLES, PLAIN, Pad, TAKES, Win, down, mv, stamp, up};
 use super::*;
 use crate::input::{
@@ -1155,27 +1157,29 @@ fn text_input_without_a_text_focus_is_dropped_and_counted() {
     assert_eq!(w.phases.text_dropped(), 3);
 }
 
-/// The host hears whether the focus takes text when it changes: a focus
-/// move, a flag change on the focused node, and an unmount (before the
-/// fallback moves the focus) each show once.
+/// The host hears whether the focus takes text from the text client's
+/// snapshot, whose owner the flag decides: a focus move, a flag change on
+/// the focused node, and an unmount (before the fallback moves the focus)
+/// each publish a snapshot with its mode once.
 #[test]
-fn the_text_focus_is_taken_when_it_changes() {
+fn the_text_focus_rides_in_the_snapshot() {
     let mut w = Win::new();
-    assert_eq!(w.phases.take_text_focus(), None, "no focus takes no text");
+    let mode = |w: &mut Win| w.phases.take_ime().map(|snapshot| snapshot.mode());
+    assert_eq!(mode(&mut w), None, "no focus takes no text");
     let flags = field().flags | NodeFlags::TEXT_INPUT;
     let field = text_field(&mut w, flags);
-    assert_eq!(w.phases.take_text_focus(), Some(true));
-    assert_eq!(w.phases.take_text_focus(), None, "taken once");
+    assert_eq!(mode(&mut w), Some(ImeMode::Text));
+    assert_eq!(mode(&mut w), None, "taken once");
     w.phases.lease().set_flags(field, field_flags()).unwrap();
-    assert_eq!(w.phases.take_text_focus(), Some(false), "the flag cleared");
+    assert_eq!(mode(&mut w), Some(ImeMode::Disabled), "the flag cleared");
     w.phases.lease().set_flags(field, flags).unwrap();
-    assert_eq!(w.phases.take_text_focus(), Some(true), "the flag set");
+    assert_eq!(mode(&mut w), Some(ImeMode::Text), "the flag set");
     w.phases.lease().unmount(field).unwrap();
-    assert_eq!(w.phases.take_text_focus(), Some(false), "unmounted");
+    assert_eq!(mode(&mut w), Some(ImeMode::Disabled), "unmounted");
     w.frame();
     w.send(&[mv(5.0, 5.0)]);
     assert_eq!(w.phases.focused(), None, "the fallback found no field");
-    assert_eq!(w.phases.take_text_focus(), None);
+    assert_eq!(mode(&mut w), None);
 }
 
 fn field_flags() -> NodeFlags {

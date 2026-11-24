@@ -22,12 +22,13 @@
 //!   window's [`CoreWindow`] dispatches the waiting input at each frame's
 //!   produce point, runs the phases and draws into its retained target,
 //!   and the encode composites that target onto the drawable.
-//! - **Host calls.** The window writes a changed cursor, and whether its
-//!   focus takes text (the IME mode), into its [`HostCallCell`], which
-//!   wakes the main thread through the event loop's proxy without waiting
-//!   for it. The main thread makes the owed calls on its window at the
-//!   start of each turn, before each window event, at the wake, and before
-//!   each key-down the text view routes.
+//! - **Host calls.** The window writes a changed cursor into its
+//!   [`HostCallCell`], which wakes the main thread without waiting for it:
+//!   through the text view's wake source, which allocates nothing, or the
+//!   event loop's proxy for a window with no text view. The main thread
+//!   makes the owed calls on its window at the start of each turn, before
+//!   each window event, and at the wake. Whether the focus takes text (the
+//!   IME mode) is no host call: it rides in the text client's snapshot.
 //! - **Text** (macOS). kui-host's [`TextView`] covers winit's view and,
 //!   while the focus takes text, routes each key through AppKit's text
 //!   system. The text, compositions and commands it produces go down the
@@ -66,8 +67,8 @@
 //! - per main-thread wake while the window is full screen, and per resize,
 //!   one read of winit's full-screen state;
 //! - per turn and per window event, one atomic load for the host calls,
-//!   and per changed cursor or IME mode, a lock and the call itself; with
-//!   events waiting in the outbox, a send each;
+//!   and per changed cursor a lock and the call itself; with events
+//!   waiting in the outbox, a send each;
 //! - the text view's costs (kui-host's `window::text_view`): per pointer
 //!   event one forward, and per key with the focus on text one
 //!   `handleEvent:` and a send per text callback.
@@ -75,16 +76,16 @@
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use kui_core::phase::{Body, Config};
 use kui_frame::link_thread::LinkThread;
 use kui_host::app::event_clock::{EventClock, OsInputKind};
 use kui_host::app::host_calls::{
-    HostCallCell, HostCallSink, HostCallTarget, ImeMode, WindowCalls, make_owed_host_calls,
+    HostCallCell, HostCallSink, HostCallTarget, WindowCalls, make_owed_host_calls,
 };
-use kui_host::app::ime_slot::ime_slot;
+use kui_host::app::ime_slot::{ImeWake, ime_slot};
 use kui_host::app::quit::QuitRequests;
 use kui_host::app::translate::InputTranslator;
 use kui_host::app::ui_thread::{UI_THREAD_EXIT_TIMEOUT, UiThread, UiThreadExit, UiThreadHandle};
@@ -511,14 +512,48 @@ enum Notice {
     Quit,
 }
 
-/// Wakes the main thread, through the event loop's proxy, to make a
-/// window's host calls.
-struct CallsSink(EventLoopProxy<Notice>);
+/// Wakes the main thread to make a window's host calls: through its text
+/// view's wake source once the view is installed (an atomic latch and a
+/// run-loop source signal, with no allocation), else through the event
+/// loop's proxy (whose channel send allocates a block every few dozen
+/// sends).
+struct CallsSink {
+    view: OnceLock<Arc<dyn ImeWake>>,
+    proxy: EventLoopProxy<Notice>,
+}
+
+impl CallsSink {
+    /// A window's host-call cell, waking the main thread through the
+    /// returned sink: by `proxy` until [`Self::through`] names a view.
+    fn cell(proxy: EventLoopProxy<Notice>) -> (Arc<Self>, Arc<HostCallCell>) {
+        let sink = Arc::new(Self {
+            view: OnceLock::new(),
+            proxy,
+        });
+        let cell = HostCallCell::new(
+            HostWindowId::next(),
+            Arc::clone(&sink) as Arc<dyn HostCallSink>,
+        );
+        (sink, Arc::new(cell))
+    }
+
+    /// Wake through the text view's `wake` from now on; returns it, for
+    /// the view's slot.
+    fn through(&self, wake: Arc<dyn ImeWake>) -> Arc<dyn ImeWake> {
+        let _ = self.view.set(Arc::clone(&wake));
+        wake
+    }
+}
 
 impl HostCallSink for CallsSink {
     fn queue(&self, _id: HostWindowId) {
-        // An event loop that has exited ignores it.
-        let _ = self.0.send_event(Notice::Calls);
+        match self.view.get() {
+            Some(wake) => wake.wake(),
+            // An event loop that has exited ignores it.
+            None => {
+                let _ = self.proxy.send_event(Notice::Calls);
+            }
+        }
     }
 }
 
@@ -573,7 +608,7 @@ struct Open {
     /// The close asked the loop to end: the main thread gives up waiting
     /// for the UI thread at this instant.
     closing: Option<Instant>,
-    /// The host calls the window writes (its cursor and IME mode).
+    /// The host calls the window writes (its cursor).
     calls: Arc<HostCallCell>,
     /// The device's raster worker, for a window with text: stopped as the
     /// window closes, after its UI thread.
@@ -759,12 +794,9 @@ struct MainText {
 }
 
 impl TextHost for MainText {
-    fn make_calls(&self, view: &TextView) {
+    fn make_calls(&self) {
         if let Some(window) = self.window.upgrade() {
-            let target = WindowCalls {
-                window: &window,
-                text: Some(view),
-            };
+            let target = WindowCalls { window: &window };
             make_owed_host_calls([(&*self.calls, &target)]);
         }
         self.outbox.flush();
@@ -948,10 +980,7 @@ impl App {
         let wake = WakeSlot::new();
         let (events, events_rx) = create_window_channel(Arc::clone(&wake) as Arc<dyn QueueWaker>);
         let outbox = Rc::new(Outbox::new(events));
-        let calls = Arc::new(HostCallCell::new(
-            HostWindowId::next(),
-            Arc::new(CallsSink(self.proxy.clone())),
-        ));
+        let (sink, calls) = CallsSink::cell(self.proxy.clone());
         let translator = InputTranslator::new(scale);
         let numbers = Rc::new(TextNumbers::default());
         let (ime, ime_tx) = ime_slot(ImeSnapshot::NONE);
@@ -969,8 +998,11 @@ impl App {
             }),
             ime,
         );
+        // The view's wake serves both: its callback makes the owed host
+        // calls, then takes the latest snapshot. Set before the UI thread
+        // starts, so no write goes through the proxy.
         let ime_tx = match &text {
-            Some(text) => ime_tx.with_wake(text.ime_wake()),
+            Some(text) => ime_tx.with_wake(sink.through(text.ime_wake())),
             None => ime_tx,
         };
         // The renderer submits and polls through the device's maintain
@@ -1022,10 +1054,7 @@ impl App {
         // the window shows, so it never shows its options' colour first.
         if let Some(color) = core.take_setup_background() {
             let _ = surface.set_background(color);
-            let target = WindowCalls {
-                window: &window,
-                text: text.as_deref(),
-            };
+            let target = WindowCalls { window: &window };
             HostCallTarget::set_background(&target, color);
         }
         if let Some(report) = core.phases().prewarm_report() {
@@ -1107,7 +1136,7 @@ impl App {
             if let Some(text) = &open.text {
                 // The input context goes inactive before its view can go:
                 // it does not keep its view alive.
-                text.set_mode(ImeMode::Disabled);
+                text.shut();
             }
             let Open { window, thread, .. } = open;
             let exit = end(thread, window, wait, |window: &Window| {
@@ -1223,7 +1252,6 @@ impl Open {
     fn make_calls(&self) {
         let target = WindowCalls {
             window: &self.window,
-            text: self.text.as_deref(),
         };
         make_owed_host_calls([(&*self.calls, &target)]);
         if let Some(text) = &self.text {

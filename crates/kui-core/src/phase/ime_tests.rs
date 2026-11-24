@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use kui_text::edit::{Edit, EditBuffer, PlainLine};
-use kui_types::{ImeSnapshot, Rect};
+use kui_types::{ImeMode, ImeSnapshot, Rect};
 
 use super::dispatch_tests::{As, PLAIN, Pad, Win, down, mv, stamp, up, wheel};
 use super::*;
@@ -33,6 +33,9 @@ struct Field {
     doubles: bool,
     /// Its edit count ([`ImeSnapshotLocal::revision`]).
     revision: u32,
+    /// It edits a password: its answer is secure and carries its text in
+    /// the window, for the core to hide.
+    secure: bool,
     log: super::dispatch_tests::Log,
 }
 
@@ -114,13 +117,21 @@ impl Body for Field {
     fn text_input(&self, cx: &TextInputCx<'_>) -> Option<ImeSnapshotLocal> {
         let buffer = &self.buffer;
         let caret = Rect::new(Point::new(0.0, 0.0), Size::new(1.0, cx.size().height));
-        Some(ImeSnapshotLocal {
+        let mut answer = ImeSnapshotLocal {
             utf16_len: u32::try_from(buffer.utf16_len()).unwrap(),
             selected: buffer.utf16_range(buffer.selection().range()),
             marked: buffer.marked().map(|marked| buffer.utf16_range(marked)),
             revision: self.revision,
+            secure: self.secure,
             ..ImeSnapshotLocal::empty(caret)
-        })
+        };
+        if self.secure {
+            for (unit, slot) in buffer.text().encode_utf16().zip(&mut answer.window) {
+                *slot = unit;
+                answer.window_len += 1;
+            }
+        }
+        Some(answer)
     }
 }
 
@@ -243,6 +254,7 @@ fn field_in(
         buffer: EditBuffer::new(true),
         doubles,
         revision: 0,
+        secure: false,
         log: Arc::clone(&w.log),
     };
     let mut lease = w.phases.lease();
@@ -866,6 +878,7 @@ fn scrolling_the_owners_parent_publishes_its_new_rects() {
             buffer: EditBuffer::new(true),
             doubles: false,
             revision: 0,
+            secure: false,
             log: Arc::clone(&t.w.log),
         };
         let spec = MountSpec {
@@ -1014,6 +1027,7 @@ impl Body for Replacer {
             buffer: EditBuffer::new(true),
             doubles: false,
             revision: 0,
+            secure: false,
             log: Arc::clone(&self.log),
         };
         let spec = MountSpec {
@@ -1196,4 +1210,36 @@ fn the_boxed_text_state_keeps_its_size() {
         size_of::<Box<super::dispatch::ImeState>>(),
         size_of::<usize>()
     );
+}
+
+/// A password field publishes the `Password` mode, and its text never
+/// leaves the UI thread: the core hides the window's units behind bullets
+/// as it gets the answer, keeping its length; the field itself keeps the
+/// text it was sent.
+#[test]
+fn a_password_fields_text_stays_on_the_ui_thread() {
+    let mut t = Ime::new();
+    assert_eq!(t.first.mode(), ImeMode::Text, "a plain field");
+    t.w.phases.lease().body_mut::<Field>(t.b).unwrap().secure = true;
+    t.w.send(&[down(20.0, 70.0), up(20.0, 70.0)]);
+    let typed = [t.typed("p"), t.typed("w")];
+    t.w.send(&typed);
+    assert_eq!(t.text(t.b), "pw", "the field has its text");
+    let published = t.publish().expect("the owner changed");
+    assert_eq!(published.mode(), ImeMode::Password);
+    let answer = published.text.expect("answered");
+    assert_eq!(
+        (answer.utf16_len, answer.window()),
+        (2, &[ImeSnapshotLocal::BULLET; 2][..])
+    );
+    assert!(
+        answer
+            .window
+            .iter()
+            .all(|&unit| unit == ImeSnapshotLocal::BULLET),
+        "nothing past it either"
+    );
+    t.w.send(&[down(20.0, 20.0), up(20.0, 20.0)]);
+    let back = t.publish().expect("the owner changed");
+    assert_eq!(back.mode(), ImeMode::Text, "back to the plain field");
 }

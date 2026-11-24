@@ -426,9 +426,11 @@ impl Phases {
         );
         self.input.ime.asks += 1;
         let index = owner.index() as usize;
+        // A password's text is hidden here, before it is kept or
+        // published: it never leaves the owner.
         let answer = self.tree.bodies[index].as_ref().and_then(|body| {
             let cx = TextInputCx::new(rect_size(&self.tree.rects[index]));
-            body.text_input(&cx)
+            body.text_input(&cx).map(ImeSnapshotLocal::hide)
         });
         let ime = &mut self.input.ime;
         let got = answer.as_ref().map(ImePrediction::of);

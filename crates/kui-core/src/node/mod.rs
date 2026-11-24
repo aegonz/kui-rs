@@ -233,7 +233,8 @@ impl NodeFlags {
     /// system produces come to it as [`crate::input::Event::Text`]. A
     /// focused node without it gets keys only, and no text event. Setting
     /// or clearing it on the focused node tells the host at the next
-    /// dispatch or frame ([`crate::phase::Phases::take_text_focus`]).
+    /// publish of the text client's snapshot, whose owner it changes
+    /// ([`kui_types::ImeSnapshot::mode`]).
     pub const TEXT_INPUT: Self = Self(1 << 10);
 
     /// The bits `bits`.

@@ -6,7 +6,7 @@
 //! typed-key frames.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use kui_app::testing::{Env, Harness};
@@ -28,8 +28,8 @@ use kui_counters::alloc::Counting;
 use kui_frame::timings::FrameTimings;
 use kui_frame::{ControlFlow, FrameInfo, FrameKind, LatchPoint, Produce, SlotIndex, SlotOutcome};
 use kui_host::app::event_clock::EventClock;
-use kui_host::app::host_calls::{HostCallCell, HostCallSink, ImeMode};
-use kui_host::app::ime_slot::{ImeSlot, ImeSlotTx, ImeWake, ime_slot};
+use kui_host::app::host_calls::HostCallCell;
+use kui_host::app::ime_slot::{ImeSlotTx, ImeWake, ime_slot};
 use kui_host::app::translate::InputTranslator;
 use kui_host::app::wake::WakeSlot;
 use kui_host::app::window_loop::{FrameContext, UiCore};
@@ -44,7 +44,7 @@ use kui_host::input::{
 };
 use kui_host::window::WindowId;
 use kui_records::Paint as Fill;
-use kui_types::Rect;
+use kui_types::{ImeMode, Rect};
 use winit::dpi::PhysicalPosition;
 use winit::event::{DeviceId, MouseScrollDelta, TouchPhase, WindowEvent as WinitEvent};
 use winit::window::CursorIcon as Icon;
@@ -1233,6 +1233,66 @@ fn a_steady_move_frame_allocates_nothing() {
     );
 }
 
+/// A cursor change wakes the main thread with no allocation: the window's
+/// cell signals the text view's wake source (an atomic latch and a run-loop
+/// source), as the runner's sink does once the view is installed. winit's
+/// proxy, which it replaces, sends on a channel that allocates a block
+/// every few dozen sends: the control below counts those.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_cursor_change_wakes_the_main_thread_without_allocating() {
+    use kui_counters::alloc::Snapshot;
+    use kui_host::app::host_calls::{HostCallSink, HostCalls};
+    use kui_host::window::main_wake::MainWakeSource;
+
+    /// The runner's sink once its view is installed.
+    struct ViewSink(Arc<dyn ImeWake>);
+    impl HostCallSink for ViewSink {
+        fn queue(&self, _id: WindowId) {
+            self.0.wake();
+        }
+    }
+    let source = MainWakeSource::new(|| {});
+    let cell = HostCallCell::new(WindowId::next(), Arc::new(ViewSink(source.wake())));
+    let icons = [Icon::Text, Icon::Pointer];
+    let write = |i: usize| {
+        cell.write(HostCalls {
+            cursor: Some(icons[i % 2]),
+            ..HostCalls::default()
+        });
+        // The main thread's take, which re-arms the wake.
+        cell.take()
+    };
+    write(0);
+    let before = Snapshot::now();
+    drop(std::hint::black_box(Box::new(0_u64)));
+    assert_eq!(
+        Snapshot::now().since(before).allocs(),
+        1,
+        "the counter counts"
+    );
+    let before = Snapshot::now();
+    for i in 0..1_000 {
+        std::hint::black_box(write(i));
+    }
+    assert_eq!(
+        Snapshot::now().since(before).allocs(),
+        0,
+        "a thousand wakes"
+    );
+    // The control: the proxy's channel send, a thousand times.
+    let (tx, rx) = std::sync::mpsc::channel::<u8>();
+    let before = Snapshot::now();
+    for _ in 0..1_000 {
+        tx.send(0).unwrap();
+    }
+    assert!(
+        Snapshot::now().since(before).allocs() > 0,
+        "the channel allocates its blocks"
+    );
+    drop(rx);
+}
+
 /// Each frame's click, drag, key to the focused board and scroll allocate
 /// nothing either: the focus and gesture paths, the long press's arming,
 /// the wheel's hit test and the cursor query reuse what they hold.
@@ -1438,22 +1498,13 @@ fn the_text_clients_slot_follows_the_frames_and_the_cover() {
 /// A covered window does no work, so the text client catches up at the
 /// uncover: a text input dispatched while covered is stored at its
 /// dispatch with no measured rects, and a lease's focus change while
-/// covered waits; the first frame after the uncover stores both, measured,
-/// and the IME mode goes after that store.
+/// covered waits, its IME mode with it; the first frame after the uncover
+/// stores both, measured, with the new mode in that store.
 #[test]
 fn the_text_client_catches_up_on_the_first_frame_after_an_uncover() {
     let (slot, tx) = ime_slot(ImeSnapshot::NONE);
-    let main = Arc::new(MainSide {
-        cell: OnceLock::new(),
-        slot: Mutex::new(slot),
-        seen: Mutex::default(),
-    });
-    let sink = Arc::clone(&main) as Arc<dyn HostCallSink>;
-    let calls = Arc::new(HostCallCell::new(WindowId::next(), sink));
-    main.cell.set(Arc::downgrade(&calls)).unwrap();
-    let mut core = Core::with_calls(None, Some(calls)).with_ime_slot(tx);
-    let seen = || std::mem::take(&mut *main.seen.lock().unwrap());
-    let load = || main.slot.lock().unwrap().load();
+    let mut core = Core::new(None).with_ime_slot(tx);
+    let load = || slot.load();
     let root = core.core.root();
     {
         let mut lease = core.core.lease();
@@ -1465,7 +1516,7 @@ fn the_text_client_catches_up_on_the_first_frame_after_an_uncover() {
     core.build();
     let owner = load().owner;
     assert_ne!(owner, 0, "the focus takes text");
-    assert_eq!(seen(), [(ImeMode::Text, owner)]);
+    assert_eq!(load().mode(), ImeMode::Text);
     core.event(&WindowEvent::Occluded { occluded: true });
     let typed = text_input(
         TextInputEvent::Insert {
@@ -1483,18 +1534,20 @@ fn the_text_client_catches_up_on_the_first_frame_after_an_uncover() {
     );
     core.core.lease().focus(None);
     assert!(matches!(core.next_wake(), ControlFlow::Break));
-    assert_eq!(load().owner, owner, "covered: the focus change waits");
-    assert!(seen().is_empty(), "covered: no mode for it");
+    assert_eq!(
+        (load().owner, load().mode()),
+        (owner, ImeMode::Text),
+        "covered: the focus change waits, and its mode with it"
+    );
     core.event(&WindowEvent::Occluded { occluded: false });
     core.next_wake();
     core.build();
     let read = load();
     assert_eq!(
-        (read.owner, read.barrier, read.geometry_ok),
-        (0, seq_of(&typed), true),
-        "the first frame after the uncover stores both, measured"
+        (read.owner, read.barrier, read.geometry_ok, read.mode()),
+        (0, seq_of(&typed), true, ImeMode::Disabled),
+        "the first frame after the uncover stores both, measured, with the mode"
     );
-    assert_eq!(seen(), [(ImeMode::Disabled, 0)], "the mode after the store");
 }
 
 /// Counts the wakes the UI side sends the text client.
@@ -1614,48 +1667,19 @@ fn the_text_client_is_woken_for_a_store_it_acts_on() {
     assert_eq!(wakes.take(), 1, "the text focus ended");
 }
 
-/// The host's side of the IME mode: on each wake it takes the window's
-/// calls, as the host does, and when they carry the mode it reads the text
-/// client's slot at once, as the text view then may.
-struct MainSide {
-    cell: OnceLock<Weak<HostCallCell>>,
-    slot: Mutex<ImeSlot>,
-    /// Each mode taken, with the owner the slot named then.
-    seen: Mutex<Vec<(ImeMode, u64)>>,
-}
-
-impl HostCallSink for MainSide {
-    fn queue(&self, _id: WindowId) {
-        let cell = self
-            .cell
-            .get()
-            .and_then(Weak::upgrade)
-            .expect("the cell outlives its writes");
-        if let Some(mode) = cell.take().ime {
-            let owner = self.slot.lock().unwrap().load().owner;
-            self.seen.lock().unwrap().push((mode, owner));
-        }
-    }
-}
-
-/// The IME mode reaches the host only once the text client's slot holds
-/// the answer that goes with it: a host the mode wakes, reading the slot at
-/// once, reads the new owner when the focus starts taking text and none
-/// when it stops. Uncovered, the frame stores the slot, then the mode
-/// goes; at a wake with a frame waiting, the mode waits for that frame.
+/// The IME mode reaches the host inside the text client's store it goes
+/// with: the new owner's answer with `Text` when the focus starts taking
+/// text, none with `Disabled` when it stops, so a host never routes by one
+/// owner while it answers from another's. Uncovered, the frame stores it;
+/// at a wake with a frame waiting, it waits for that frame.
 #[test]
-fn the_ime_mode_wakes_the_host_after_the_slot_is_stored() {
+fn the_ime_mode_rides_in_the_store_it_goes_with() {
     let (slot, tx) = ime_slot(ImeSnapshot::NONE);
-    let main = Arc::new(MainSide {
-        cell: OnceLock::new(),
-        slot: Mutex::new(slot),
-        seen: Mutex::default(),
-    });
-    let sink = Arc::clone(&main) as Arc<dyn HostCallSink>;
-    let calls = Arc::new(HostCallCell::new(WindowId::next(), sink));
-    main.cell.set(Arc::downgrade(&calls)).unwrap();
-    let mut core = Core::with_calls(None, Some(calls)).with_ime_slot(tx);
-    let seen = || std::mem::take(&mut *main.seen.lock().unwrap());
+    let mut core = Core::new(None).with_ime_slot(tx);
+    let taken = || {
+        slot.take()
+            .map(|snapshot| (snapshot.mode(), snapshot.owner))
+    };
     let root = core.core.root();
     let text_flags = POINTER_KEYS | NodeFlags::FOCUSABLE | NodeFlags::TEXT_INPUT;
     {
@@ -1665,38 +1689,36 @@ fn the_ime_mode_wakes_the_host_after_the_slot_is_stored() {
     }
     core.event(&moved(1.0, 1.0, core.now));
     core.build();
-    let owner = main.slot.lock().unwrap().load().owner;
+    let (mode, owner) = taken().expect("the owner changed");
+    assert_eq!(mode, ImeMode::Text);
     assert_ne!(owner, 0, "the focus takes text");
-    assert_eq!(seen(), [(ImeMode::Text, owner)], "stored before the mode");
     core.core
         .lease()
         .set_flags(root, POINTER_KEYS | NodeFlags::FOCUSABLE)
         .unwrap();
     core.event(&moved(2.0, 2.0, core.now));
     core.build();
-    assert_eq!(seen(), [(ImeMode::Disabled, 0)], "the flag cleared");
+    assert_eq!(taken(), Some((ImeMode::Disabled, 0)), "the flag cleared");
     {
         let mut lease = core.core.lease();
         lease.set_flags(root, text_flags).unwrap();
         lease.dirty(root, LaneBits::from_bits(1 << PAINT));
     }
     assert!(matches!(core.next_wake(), ControlFlow::Continue));
-    assert!(
-        seen().is_empty(),
-        "a frame waits: the mode waits for its store"
-    );
+    assert_eq!(taken(), None, "a frame waits: the store waits for it");
     core.build();
-    assert_eq!(seen(), [(ImeMode::Text, owner)]);
+    assert_eq!(taken(), Some((ImeMode::Text, owner)));
 }
 
 /// The host's text input reaches a focused board that takes text, as text
 /// events with their text, and a key's command rides on its key; the host
-/// hears the IME mode once per change of whether the focus takes text.
+/// reads the IME mode in each store of the text client's slot.
 #[test]
 fn text_input_and_the_ime_mode_go_through_the_window() {
     let log: Log = Arc::default();
-    let (calls, sink) = HostCallCell::counting(WindowId::next());
-    let mut core = Core::with_calls(Some(&log), Some(Arc::clone(&calls)));
+    let (slot, tx) = ime_slot(ImeSnapshot::NONE);
+    let mut core = Core::new(Some(&log)).with_ime_slot(tx);
+    let mode = || slot.take().map(|snapshot| snapshot.mode());
     let root = core.core.root();
     let text_flags = POINTER_KEYS | NodeFlags::FOCUSABLE | NodeFlags::TEXT_INPUT;
     {
@@ -1706,7 +1728,7 @@ fn text_input_and_the_ime_mode_go_through_the_window() {
     }
     core.event(&moved(1.0, 1.0, core.now));
     core.build();
-    assert_eq!((sink.wakes(), calls.take().ime), (1, Some(ImeMode::Text)));
+    assert_eq!(mode(), Some(ImeMode::Text));
     log.lock().unwrap().clear();
     let selected = Utf16Range::new(1, 1);
     for input in [
@@ -1753,7 +1775,11 @@ fn text_input_and_the_ime_mode_go_through_the_window() {
             "board key Named(Home) \"\" SelectAll".to_owned(),
         ]
     );
-    assert_eq!(sink.wakes(), 1, "no change, no call");
+    assert_eq!(
+        mode(),
+        Some(ImeMode::Text),
+        "the inputs read, the mode kept"
+    );
     core.core
         .lease()
         .set_flags(root, POINTER_KEYS | NodeFlags::FOCUSABLE)
@@ -1761,8 +1787,8 @@ fn text_input_and_the_ime_mode_go_through_the_window() {
     core.event(&moved(2.0, 2.0, core.now));
     core.build();
     assert_eq!(
-        (sink.wakes(), calls.take().ime),
-        (2, Some(ImeMode::Disabled)),
+        mode(),
+        Some(ImeMode::Disabled),
         "the flag cleared on the focus"
     );
     // A key the host routed as text before it heard the mode change
@@ -1797,8 +1823,8 @@ fn text_input_and_the_ime_mode_go_through_the_window() {
     core.core.lease().set_flags(root, text_flags).unwrap();
     core.next_wake();
     assert_eq!(
-        (sink.wakes(), calls.take().ime),
-        (3, Some(ImeMode::Text)),
+        mode(),
+        Some(ImeMode::Text),
         "a flag set with no input, at the loop's next wake (its hover re-test)"
     );
 }

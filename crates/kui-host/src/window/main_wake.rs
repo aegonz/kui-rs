@@ -8,10 +8,12 @@
 //! included).
 //!
 //! The UI thread signals the text view's wake after it stores a snapshot
-//! the view must act on. It replaces winit's `EventLoopProxy`
-//! for this, whose `mpsc` send allocates a block every few dozen messages:
-//! a signal allocates nothing, and one that finds the latch set costs one
-//! atomic swap.
+//! the view must act on, and after it writes a cursor change into the
+//! window's host-call cell (the view's callback makes the owed calls, then
+//! takes the snapshot). It replaces winit's `EventLoopProxy` for both,
+//! whose `mpsc` send allocates a block every few dozen messages: a signal
+//! allocates nothing, and one that finds the latch set costs one atomic
+//! swap.
 //!
 //! **Order.** The signal arms the latch after the store it announces; the
 //! callback clears it before it reads, so a store made after the read
@@ -253,5 +255,39 @@ mod tests {
         turn();
         assert!(slot.borrow().is_none(), "dropped by the callback");
         assert!(gone.get(), "and freed after it");
+    }
+    /// What a wake costs the thread that signals it, against winit's
+    /// proxy, which it replaces: a channel send, then the same signal and
+    /// run-loop wake. Run by hand (`--ignored --nocapture`); it prints the
+    /// nanoseconds per wake and checks the latch is not the dearer.
+    /// Each latch wake is cleared again, as the main thread's turn does.
+    #[test]
+    #[ignore = "a timing, run by hand"]
+    fn a_wake_costs_no_more_than_the_proxys_send() {
+        use std::time::Instant;
+        const N: u32 = 20_000;
+        let source = MainWakeSource::new(|| {});
+        let wake = source.wake();
+        let (tx, rx) = std::sync::mpsc::channel::<u8>();
+        let mut best = (f64::MAX, f64::MAX);
+        for _ in 0..5 {
+            let start = Instant::now();
+            for _ in 0..N {
+                wake.wake();
+                wake.latch.woken(|| ());
+            }
+            let latch = start.elapsed().as_nanos() as f64 / f64::from(N);
+            let start = Instant::now();
+            for _ in 0..N {
+                tx.send(0).unwrap();
+                wake.source.signal();
+                wake.run_loop.wake_up();
+            }
+            let proxy = start.elapsed().as_nanos() as f64 / f64::from(N);
+            while rx.try_recv().is_ok() {}
+            best = (best.0.min(latch), best.1.min(proxy));
+        }
+        println!("ns per wake: latch {:.1}, proxy {:.1}", best.0, best.1);
+        assert!(best.0 <= best.1 * 1.1, "latch {best:?}");
     }
 }

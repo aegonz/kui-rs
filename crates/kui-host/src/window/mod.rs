@@ -12,6 +12,8 @@ pub mod id;
 pub mod main_wake;
 pub mod presentation;
 #[cfg(target_os = "macos")]
+pub mod secure_input;
+#[cfg(target_os = "macos")]
 pub mod text_view;
 
 /// The text view is macOS's: elsewhere a window has none, and its keys
@@ -20,7 +22,6 @@ pub mod text_view;
 pub mod text_view {
     use std::sync::Arc;
 
-    use crate::app::host_calls::ImeMode;
     use crate::app::ime_slot::{ImeSlot, ImeWake};
     use crate::input::{KeyNotes, TextEntry, TextFrom, TextInputEvent};
 
@@ -33,7 +34,7 @@ pub mod text_view {
     /// What a text view needs from the app that owns its window.
     pub trait TextHost {
         /// Make the window's owed host calls.
-        fn make_calls(&self, view: &TextView);
+        fn make_calls(&self);
         /// Number `input`, send it down the window's channel, and return
         /// its number.
         fn send(&self, input: TextInputEvent, from: TextFrom) -> TextEntry;
@@ -66,7 +67,7 @@ pub mod text_view {
         }
 
         /// Unreachable: no text view exists.
-        pub fn set_mode(&self, _mode: ImeMode) {
+        pub fn shut(&self) {
             match *self {}
         }
 
