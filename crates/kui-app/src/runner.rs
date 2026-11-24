@@ -34,6 +34,10 @@
 //!   channel from its callbacks, stamped by the same clock as the
 //!   translator's input; a key it turned into commands reaches the
 //!   translator through winit with the view's note.
+//! - **A full channel.** A text input is never dropped: one the channel
+//!   refuses waits in the window's [`Outbox`], every later event queues
+//!   behind it so none overtakes it, and the main thread sends them on at
+//!   each turn, waking again after [`OUTBOX_RETRY`] until none is left.
 //! - **Close.** The close button asks the loop to end and hides the
 //!   window. The main thread waits for the UI thread to end, for at most
 //!   [`UI_THREAD_EXIT_TIMEOUT`] after the close, then drops the window and
@@ -55,12 +59,14 @@
 //! - per main-thread wake while the window is full screen, and per resize,
 //!   one read of winit's full-screen state;
 //! - per turn and per window event, one atomic load for the host calls,
-//!   and per changed cursor or IME mode, a lock and the call itself;
+//!   and per changed cursor or IME mode, a lock and the call itself; with
+//!   events waiting in the outbox, a send each;
 //! - the text view's costs (kui-host's `window::text_view`): per pointer
 //!   event one forward, and per key with the focus on text one
 //!   `handleEvent:` and a send per text callback.
 
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -482,7 +488,8 @@ struct Open {
     /// Kept on the main thread until the UI thread has ended, so the last
     /// reference drops here (D4); kept for good after a detach ([`end`]).
     window: Arc<Window>,
-    events: WindowEventTx,
+    /// The window's channel, shared with the text view's host.
+    outbox: Rc<Outbox>,
     /// Joined or detached by [`App::close`], which takes the `Open`.
     thread: UiThreadHandle,
     translator: InputTranslator,
@@ -502,9 +509,6 @@ struct Open {
     /// The close asked the loop to end: the main thread gives up waiting
     /// for the UI thread at this instant.
     closing: Option<Instant>,
-    /// The channel refused the last event sent: the warning for this run of
-    /// refusals is logged.
-    refusing: bool,
     /// The host calls the window writes (its cursor and IME mode).
     calls: Arc<HostCallCell>,
     /// The device's raster worker, for a window with text: stopped as the
@@ -566,17 +570,112 @@ impl TextNumbers {
     }
 }
 
+/// How soon the main thread tries the channel again while its outbox
+/// holds events.
+const OUTBOX_RETRY: Duration = Duration::from_millis(2);
+
+/// The most events other than text inputs the outbox holds; past it, they
+/// are dropped (a UI thread that stopped draining), and text inputs are
+/// still kept.
+const OUTBOX_MAX: usize = 1024;
+
+/// A window's events on their way to its UI thread: the channel, and the
+/// events waiting for room in it. A text input the channel refuses waits
+/// here, since a dropped one would leave the text system's composition and
+/// the field apart; while any waits, every event sent queues behind it, so
+/// none overtakes it. Another event the channel refuses, with nothing
+/// waiting, is dropped, as a bounded channel drops it.
+struct Outbox {
+    events: WindowEventTx,
+    /// The events waiting, oldest first; the first is a text input.
+    waiting: RefCell<VecDeque<HostEvent>>,
+    /// The channel refused the last event sent: the warning for this run of
+    /// refusals is logged.
+    refusing: Cell<bool>,
+}
+
+impl Outbox {
+    fn new(events: WindowEventTx) -> Self {
+        Self {
+            events,
+            waiting: RefCell::new(VecDeque::new()),
+            refusing: Cell::new(false),
+        }
+    }
+
+    /// Send `event` down the channel, or behind the events waiting;
+    /// whether it reaches the loop, sent or waiting (a refusal with nothing
+    /// waiting drops it). A closed channel means the loop has ended.
+    fn send(&self, event: HostEvent) -> bool {
+        let text = matches!(event, HostEvent::Input(InputEvent::Text { .. }));
+        let mut waiting = self.waiting.borrow_mut();
+        if !waiting.is_empty() {
+            if text || waiting.len() < OUTBOX_MAX {
+                waiting.push_back(event);
+                return true;
+            }
+            self.refused();
+            return false;
+        }
+        match self.events.send(event) {
+            Ok(()) => {
+                self.refusing.set(false);
+                true
+            }
+            Err(TrySendError::Full(event)) => {
+                self.refused();
+                if text {
+                    waiting.push_back(event);
+                }
+                text
+            }
+            Err(TrySendError::Closed(_)) => false,
+        }
+    }
+
+    /// Send the events waiting, oldest first, until the channel refuses
+    /// one. Returns whether any still waits.
+    fn flush(&self) -> bool {
+        let mut waiting = self.waiting.borrow_mut();
+        while let Some(event) = waiting.pop_front() {
+            match self.events.send(event) {
+                Ok(()) => {}
+                Err(TrySendError::Full(event)) => {
+                    waiting.push_front(event);
+                    return true;
+                }
+                Err(TrySendError::Closed(_)) => waiting.clear(),
+            }
+        }
+        false
+    }
+
+    /// Whether any event waits.
+    fn waits(&self) -> bool {
+        !self.waiting.borrow().is_empty()
+    }
+
+    /// The first refusal of a run is logged: a refused button or key up
+    /// leaves a press held.
+    fn refused(&self) {
+        if !self.refusing.replace(true) {
+            tracing::warn!(
+                "the window's event channel is full: text input waits, and other events are \
+                 dropped, until the UI thread drains it"
+            );
+        }
+    }
+}
+
 /// The app's side of the text view: the window's host calls, its channel
 /// and the host's clock.
 struct MainText {
     /// The window, which the view does not keep alive.
     window: Weak<Window>,
     calls: Arc<HostCallCell>,
-    events: WindowEventTx,
+    outbox: Rc<Outbox>,
     clock: Rc<RefCell<EventClock>>,
     numbers: Rc<TextNumbers>,
-    /// The channel refused the last text input sent.
-    refusing: Cell<bool>,
 }
 
 impl TextHost for MainText {
@@ -588,6 +687,7 @@ impl TextHost for MainText {
             };
             make_owed_host_calls([(&*self.calls, &target)]);
         }
+        self.outbox.flush();
     }
 
     fn send(&self, input: TextInputEvent, from: TextFrom) -> TextEntry {
@@ -603,23 +703,12 @@ impl TextHost for MainText {
             }
         };
         let entry = self.numbers.entry(&input, from.continues);
-        match self.events.send(HostEvent::Input(InputEvent::Text {
+        self.outbox.send(HostEvent::Input(InputEvent::Text {
             input,
             entry,
             typed: from.key,
             timestamp,
-        })) {
-            Ok(()) => self.refusing.set(false),
-            Err(TrySendError::Full(_)) => {
-                if !self.refusing.replace(true) {
-                    tracing::warn!(
-                        "the window's event channel is full: text input is dropped until the \
-                         UI thread drains it"
-                    );
-                }
-            }
-            Err(TrySendError::Closed(_)) => {}
-        }
+        }));
         entry
     }
 }
@@ -725,6 +814,7 @@ impl App {
         let appearance = SystemAppearance::for_window(&window);
         let wake = WakeSlot::new();
         let (events, events_rx) = create_window_channel(Arc::clone(&wake) as Arc<dyn QueueWaker>);
+        let outbox = Rc::new(Outbox::new(events));
         let calls = Arc::new(HostCallCell::new(
             HostWindowId::next(),
             Arc::new(CallsSink(self.proxy.clone())),
@@ -740,10 +830,9 @@ impl App {
             Box::new(MainText {
                 window: Arc::downgrade(&window),
                 calls: Arc::clone(&calls),
-                events: events.clone(),
+                outbox: Rc::clone(&outbox),
                 clock: Rc::clone(&self.clock),
                 numbers: Rc::clone(&numbers),
-                refusing: Cell::new(false),
             }),
             ime,
         );
@@ -857,7 +946,7 @@ impl App {
         let mut open = Open {
             translator,
             window,
-            events,
+            outbox,
             thread,
             display: display_target,
             presentation: WindowPresentation::Windowed,
@@ -866,7 +955,6 @@ impl App {
             _preferences: preferences,
             scale,
             closing: None,
-            refusing: false,
             calls,
             _glyphs: glyphs,
             text,
@@ -963,7 +1051,8 @@ fn host_event(
 
 impl Open {
     /// Make the host calls the window owes, if any, then let the text view
-    /// take the UI thread's latest snapshot (one atomic load with none new).
+    /// take the UI thread's latest snapshot (one atomic load with none new),
+    /// and send on the events the outbox holds.
     fn make_calls(&self) {
         let target = WindowCalls {
             window: &self.window,
@@ -973,6 +1062,7 @@ impl Open {
         if let Some(text) = &self.text {
             text.sync();
         }
+        self.outbox.flush();
     }
 
     /// Send the host events a winit event that is not input stands for.
@@ -1044,34 +1134,18 @@ impl Open {
         }
     }
 
-    /// Send `event` to the loop; whether the channel took it. A full
-    /// channel refuses only a discrete event behind a full queue of them
-    /// (the loop drains 64 per iteration), which a UI thread that stopped
-    /// draining leaves: a refused button or key up leaves a press held, so
-    /// the first refusal of a run is logged. A closed channel means the
-    /// loop has ended. A text input the translator made is numbered here.
-    fn send(&mut self, mut event: HostEvent) -> bool {
+    /// Send `event` to the loop ([`Outbox::send`]); whether it reaches the
+    /// loop, sent or waiting. A full channel refuses only a discrete event
+    /// behind a full queue of them (the loop drains 64 per iteration), which
+    /// a UI thread that stopped draining leaves. A text input the translator
+    /// made is numbered here.
+    fn send(&self, mut event: HostEvent) -> bool {
         if let HostEvent::Input(InputEvent::Text { entry, .. }) = &mut event
             && *entry == TextEntry::UNNUMBERED
         {
             *entry = self.numbers.next_alone();
         }
-        match self.events.send(event) {
-            Ok(()) => {
-                self.refusing = false;
-                true
-            }
-            Err(TrySendError::Full(_)) => {
-                if !std::mem::replace(&mut self.refusing, true) {
-                    tracing::warn!(
-                        "the window's event channel is full: events are dropped until the UI \
-                         thread drains it"
-                    );
-                }
-                false
-            }
-            Err(TrySendError::Closed(_)) => false,
-        }
+        self.outbox.send(event)
     }
 }
 
@@ -1157,10 +1231,15 @@ impl ApplicationHandler<Notice> for App {
         if open.presentation == WindowPresentation::Fullscreen {
             open.follow_presentation();
         }
+        let now = Instant::now();
+        // Events waiting in the outbox are sent at the next turn.
+        let retry = open.outbox.waits().then(|| now + OUTBOX_RETRY);
         match open.closing {
-            Some(at) if Instant::now() >= at => self.close(event_loop, Duration::ZERO),
-            Some(at) => event_loop.set_control_flow(WinitFlow::WaitUntil(at)),
-            None => event_loop.set_control_flow(WinitFlow::Wait),
+            Some(at) if now >= at => self.close(event_loop, Duration::ZERO),
+            closing => match closing.into_iter().chain(retry).min() {
+                Some(at) => event_loop.set_control_flow(WinitFlow::WaitUntil(at)),
+                None => event_loop.set_control_flow(WinitFlow::Wait),
+            },
         }
     }
 
@@ -1232,6 +1311,7 @@ mod tests {
     use std::sync::mpsc;
     use std::thread::{self, ThreadId};
 
+    use kui_host::input::EventTimestamp;
     use kui_types::TextCommand;
 
     use super::*;
@@ -1364,6 +1444,67 @@ mod tests {
             entry(9, 6),
             "the composition goes on"
         );
+    }
+
+    /// A text input the full channel refuses waits in the outbox, and
+    /// every event sent after it queues behind it; each flush sends them on
+    /// in order as room comes. With nothing waiting, another event the full
+    /// channel refuses is dropped.
+    #[test]
+    fn a_refused_text_input_waits_and_nothing_overtakes_it() {
+        let (events, mut rx) = create_window_channel(WakeSlot::new() as Arc<dyn QueueWaker>);
+        let mut room = 0;
+        while events.send(HostEvent::Occluded { occluded: false }).is_ok() {
+            room += 1;
+        }
+        let outbox = Outbox::new(events);
+        let text = |seq| {
+            let at = Instant::now();
+            HostEvent::Input(InputEvent::Text {
+                input: TextInputEvent::Insert {
+                    text: "a".into(),
+                    replace: None,
+                },
+                entry: TextEntry {
+                    seq,
+                    comp_start: seq,
+                },
+                typed: None,
+                timestamp: EventTimestamp::new(at, at, 0),
+            })
+        };
+        assert!(
+            !outbox.send(HostEvent::Occluded { occluded: true }),
+            "a refusal with nothing waiting does not reach the loop"
+        );
+        assert!(!outbox.waits(), "dropped");
+        assert!(outbox.send(text(1)), "a refused text input waits");
+        assert!(
+            outbox.send(HostEvent::Occluded { occluded: true }),
+            "an event behind it waits too"
+        );
+        assert!(outbox.send(text(2)));
+        assert!(outbox.flush(), "still full");
+        rx.try_recv().expect("a filler");
+        assert!(outbox.flush(), "room for the first alone");
+        let mut got = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            got.push(event);
+        }
+        assert!(!outbox.flush(), "all sent");
+        while let Ok(event) = rx.try_recv() {
+            got.push(event);
+        }
+        let kinds: Vec<_> = got
+            .iter()
+            .map(|event| match event {
+                HostEvent::Input(InputEvent::Text { entry, .. }) => format!("text {}", entry.seq),
+                HostEvent::Occluded { occluded } => format!("occluded {occluded}"),
+                _ => "other".to_owned(),
+            })
+            .collect();
+        assert_eq!(kinds.len(), room + 2, "the fillers left, and three");
+        assert_eq!(kinds[room - 1..], ["text 1", "occluded true", "text 2"]);
     }
 
     /// D4: a UI thread that ended in time has dropped its reference, so
