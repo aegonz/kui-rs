@@ -11,7 +11,7 @@ use super::super::*;
 use super::AlwaysRebuild;
 use crate::cells::Local;
 use crate::input::{Button, Input, Key, Modifiers, NamedKey, Pending, Point, Stamp, Text};
-use crate::node::RecordReserve;
+use crate::node::{RecordReserve, SegmentSpec};
 
 /// A child of the list: key, props, and what it does ([`Does`]).
 type Entry = (u64, u64, u16);
@@ -88,7 +88,8 @@ impl Body for Item {
         self.run(rd);
         if self.does & Does::GRAND != 0 {
             let st = self.st;
-            self.grand = cx.children(|kids| kids.child(0, (), || Item::new(st, 0)).ok());
+            self.grand =
+                cx.children(|kids| kids.child_with(0, painted(), (), || Item::new(st, 0)).ok());
         }
     }
     fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
@@ -154,9 +155,9 @@ impl Body for List {
             |kids| {
                 for &(key, props, does) in list {
                     let id = if does & Does::OTHER != 0 {
-                        kids.child(key, props, || Other)
+                        kids.child_with(key, painted(), props, || Other)
                     } else {
-                        kids.child(key, props, || Item::new(st, does))
+                        kids.child_with(key, painted(), props, || Item::new(st, does))
                     };
                     ids.push(id.expect("a mount"));
                 }
@@ -262,6 +263,13 @@ impl Window {
         let children = self.phases.nodes().children(root).expect("the root");
         children.iter().collect()
     }
+}
+
+/// A reconciled child's spec when it paints: [`Kids::child`]'s plain
+/// node with a segment, since Paint runs only on a node with one. The
+/// bodies here read their props in Paint.
+fn painted() -> MountSpec {
+    MountSpec::new(NodeKind::new(0)).segment(SegmentSpec::default())
 }
 
 /// Entries keyed `keys`, props equal to the key, reading in Paint.
@@ -620,10 +628,16 @@ impl Body for Binds {
         let always = self.always;
         self.child = cx.children(|kids| {
             if always {
-                kids.child(0, AlwaysRebuild(7_u64), Counts::<AlwaysRebuild<u64>>::new)
-                    .ok()
+                kids.child_with(
+                    0,
+                    painted(),
+                    AlwaysRebuild(7_u64),
+                    Counts::<AlwaysRebuild<u64>>::new,
+                )
+                .ok()
             } else {
-                kids.child(0, 7_u64, Counts::<u64>::new).ok()
+                kids.child_with(0, painted(), 7_u64, Counts::<u64>::new)
+                    .ok()
             }
         });
     }
@@ -691,7 +705,7 @@ fn an_action_in_props_compares() {
             let st = self.st.expect("attached");
             let by = *rd.local(&rd.state(st).tick) / 2;
             let click = Action::new(st, by, add);
-            self.child = cx.children(|kids| kids.child(0, click, || Pressed).ok());
+            self.child = cx.children(|kids| kids.child_with(0, painted(), click, || Pressed).ok());
         }
     }
     struct Pressed;
@@ -736,7 +750,7 @@ fn props_of_another_type_panic() {
     impl Body for Wrong {
         fn build(&mut self, _rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
             cx.children(|kids| {
-                kids.child(0, 3_u64, || Reads32).ok();
+                kids.child_with(0, painted(), 3_u64, || Reads32).ok();
             });
         }
     }
@@ -1094,7 +1108,7 @@ fn name_nested(kids: &mut Kids<'_>, st: StateId<Items>, specs: &[Spec], ids: &mu
     for spec in specs {
         let does = spec.does;
         let id = kids
-            .child(spec.key, spec.props, || Item::new(st, does))
+            .child_with(spec.key, painted(), spec.props, || Item::new(st, does))
             .expect("a mount");
         ids.push(id);
         if does & Does::GRAND == 0 {
@@ -1837,9 +1851,10 @@ impl Body for Taps {
         let list = rd.local(&rd.state(st).list);
         let ids = &mut self.ids;
         ids.clear();
+        // A segment: a tap may read its props in Paint.
         let spec = MountSpec {
             flags: NodeFlags::POINTER | NodeFlags::FOCUSABLE,
-            ..MountSpec::new(NodeKind::new(1))
+            ..MountSpec::new(NodeKind::new(1)).segment(SegmentSpec::default())
         };
         cx.children(|kids| {
             for &(key, props, does) in list {

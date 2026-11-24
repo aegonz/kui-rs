@@ -748,33 +748,143 @@ fn runs_past_the_reserve_are_counted() {
     assert_eq!(after.over_reserve - before.over_reserve, 1, "{after:?}");
 }
 
-/// Paint on a node with no segment stops a debug build and names the fix.
-#[cfg(debug_assertions)]
+/// Paint runs only on a node that declared a segment: one with none draws
+/// nothing, so Paint has nothing to do there. Two such nodes around a
+/// painting leaf are never painted, not at mount and not on a Paint mark,
+/// which asks for no frame; the leaf between them draws its one quad.
 #[test]
-#[should_panic(expected = "mount it with `MountSpec::segment`")]
-fn paint_without_a_segment_stops_a_debug_build() {
+fn a_node_without_a_segment_is_never_painted() {
     let mut w = Window::new();
     let root = w.root();
-    w.mount(root, container(), Tile::new(&[[0.0, 0.0, 1.0, 1.0]], 1));
+    let a = w.mount(root, container(), Tile::new(&[[0.0, 0.0, 1.0, 1.0]], 1));
+    let leaf = w.mount(root, leaf(), Tile::new(&[[0.0, 0.0, 2.0, 2.0]], 1));
+    let b = w.mount(root, container(), Tile::new(&[[0.0, 0.0, 3.0, 3.0]], 1));
+    assert!(w.frame().shown);
+    assert_eq!(w.written(), [leaf.index()], "only the leaf has a segment");
+    assert_eq!(w.quads(leaf).len(), 1);
+    w.edit(a, PAINT_LANE, |_| ());
+    w.edit(b, PAINT_LANE, |_| ());
+    assert!(!w.phases.wants_frame(), "their Paint marks are dropped");
+    assert!(!w.frame().shown);
+    assert_eq!([a, leaf, b].map(|node| w.tile(node).paints), [0, 1, 0]);
+    // The control: the window's root declares a segment, so its mark runs
+    // its Paint.
+    let root_paints = w.tile(root).paints;
+    w.edit(root, PAINT_LANE, |_| ());
+    assert!(w.phases.wants_frame());
     w.frame();
+    assert_eq!(w.tile(root).paints, root_paints + 1);
 }
 
-/// A release build drops the records of a Paint on a node with no
-/// segment and counts it, and the next node's Paint starts empty: a
-/// painting leaf between two such nodes draws its one quad, whichever
-/// order the three paint in.
-#[cfg(not(debug_assertions))]
-#[test]
-fn paint_without_a_segment_is_dropped_and_counted() {
+/// What a window draws, as a replay sends it to the drawing side: each
+/// segment's layer, root row and records, in draw order.
+fn drawn(phases: &Phases) -> Vec<(Layer, RowIndex, Vec<u8>)> {
+    let mut replay = FrameDelta::with_capacity(CAP);
+    phases.replay(&mut replay);
+    let (mut segments, _, _) = contents(&replay);
+    segments.sort_by_key(|segment| segment.1);
+    segments
+        .into_iter()
+        .map(|(_, _, layer, row, bytes)| (layer, row, bytes))
+        .collect()
+}
+
+/// A fresh window with `tiles` mounted under its root in order, one frame
+/// run: what it draws.
+fn fresh(tiles: Vec<(MountSpec, Tile)>) -> Vec<(Layer, RowIndex, Vec<u8>)> {
     let mut w = Window::new();
     let root = w.root();
-    let before = w.stats();
-    w.mount(root, container(), Tile::new(&[[0.0, 0.0, 1.0, 1.0]], 1));
-    let leaf = w.mount(root, leaf(), Tile::new(&[[0.0, 0.0, 2.0, 2.0]], 1));
-    w.mount(root, container(), Tile::new(&[[0.0, 0.0, 3.0, 3.0]], 1));
+    for (spec, tile) in tiles {
+        w.mount(root, spec, tile);
+    }
     w.frame();
-    assert_eq!(w.stats().undeclared - before.undeclared, 2);
-    assert_eq!(w.quads(leaf).len(), 1, "the leaf's Paint started empty");
+    drawn(&w.phases)
+}
+
+/// Replace `old` by a new node of `spec` drawing `rects`, at its place.
+fn remount(w: &mut Window, old: NodeId, spec: MountSpec, rects: &[[f32; 4]]) -> NodeId {
+    let root = w.root();
+    let at = w
+        .phases
+        .nodes()
+        .node(old)
+        .and_then(|node| node.prev_sibling())
+        .map_or(At::Start, At::After);
+    let mut lease = w.phases.lease();
+    lease.unmount(old).expect("an unmount");
+    lease
+        .mount(Some(root), at, spec, Tile::new(rects, 2))
+        .expect("a mount")
+}
+
+/// A segment is declared at mount and fixed there, so a node first
+/// declares one after N frames only as a new node in its place (a
+/// reconcile's remount at the same key does the same): the frame that
+/// mounts it paints it and writes its segment, and the window then draws
+/// what a fresh window built with it draws.
+#[test]
+fn a_node_that_first_declares_a_segment_after_frames_is_painted_that_frame() {
+    let one = [[0.0, 0.0, 1.0, 1.0]];
+    let two = [[0.0, 0.0, 2.0, 2.0]];
+    let mut w = Window::new();
+    let root = w.root();
+    w.mount(root, leaf(), Tile::new(&one, 1));
+    let plain = w.mount(root, container(), Tile::new(&two, 2));
+    for _ in 0..3 {
+        w.frame();
+    }
+    assert_eq!(w.tile(plain).paints, 0, "no segment, never painted");
+    let painting = remount(&mut w, plain, leaf(), &two);
+    assert!(w.frame().shown);
+    assert_eq!(w.tile(painting).paints, 1, "painted the frame it declared");
+    assert_eq!(w.written(), [painting.index()]);
+    assert_eq!(w.quads(painting).len(), 1);
+    assert!(
+        w.delta.removed().is_empty(),
+        "the plain node held no segment"
+    );
+    assert_eq!(
+        drawn(&w.phases),
+        fresh(vec![
+            (leaf(), Tile::new(&one, 1)),
+            (leaf(), Tile::new(&two, 2)),
+        ])
+    );
+}
+
+/// A node stops painting only as a new node with no segment in its place:
+/// the frame that mounts it removes the old segment's records, never
+/// paints the new node, and the window then draws what a fresh window
+/// built with it draws.
+#[test]
+fn a_node_that_drops_its_segment_has_its_records_removed_that_frame() {
+    let one = [[0.0, 0.0, 1.0, 1.0]];
+    let two = [[0.0, 0.0, 2.0, 2.0]];
+    let mut w = Window::new();
+    let root = w.root();
+    w.mount(root, leaf(), Tile::new(&one, 1));
+    let painting = w.mount(root, leaf(), Tile::new(&two, 2));
+    for _ in 0..3 {
+        w.frame();
+    }
+    let plain = remount(&mut w, painting, container(), &two);
+    assert!(w.frame().shown);
+    let removed: Vec<_> = w
+        .delta
+        .removed()
+        .iter()
+        .map(|id| (id.index(), id.generation()))
+        .collect();
+    assert_eq!(removed, [(painting.index(), painting.generation())]);
+    assert!(w.delta.segments().is_empty(), "nothing else is written");
+    assert_eq!(w.tile(plain).paints, 0, "no segment, never painted");
+    assert_eq!(
+        drawn(&w.phases),
+        fresh(vec![
+            (leaf(), Tile::new(&one, 1)),
+            (container(), Tile::new(&two, 2)),
+        ])
+    );
 }
 
 /// Offsets add in whole device pixels: at scale 1.75 three offsets of 31

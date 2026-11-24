@@ -7,7 +7,7 @@ use kui_core::ab::{self, Desk};
 use kui_core::cells::{Latest, LatestTx, Local};
 use kui_core::inbox::{Inbox, Never};
 use kui_core::layout::{Constraints, Flex, ParentData, Size};
-use kui_core::node::{LaneBits, MountSpec, NodeId, NodeKind};
+use kui_core::node::{LaneBits, MountSpec, NodeId, NodeKind, SegmentSpec};
 use kui_core::phase::lane::{self, Paint};
 use kui_core::phase::{
     Body, BuildCx, Config, LayoutMutant, MEASURE, Marks, MeasureCx, Memo, MemoMutant, PAINT,
@@ -67,6 +67,12 @@ impl Body for Reader {
     }
 }
 
+/// A Paint reader's spec, `kind` with a segment: Paint runs only on a node
+/// that declared one.
+fn painting(kind: u16) -> MountSpec {
+    MountSpec::new(NodeKind::new(kind)).segment(SegmentSpec::default())
+}
+
 /// A settled harness whose root holds `nodes` children, the first
 /// `readers` of them `Reader`s of one counter, after their first frame;
 /// with the counter and its writer.
@@ -89,11 +95,10 @@ fn ticker_with(
     let root = harness.root();
     harness.edit(|lease| {
         for node in 0..nodes {
-            let spec = MountSpec::new(NodeKind::new(1));
             let mounted = if node < readers {
-                lease.mount(Some(root), At::End, spec, Reader::new(count.clone()))
+                lease.mount(Some(root), At::End, painting(1), Reader::new(count.clone()))
             } else {
-                lease.mount(Some(root), At::End, spec, ())
+                lease.mount(Some(root), At::End, MountSpec::new(NodeKind::new(1)), ())
             };
             mounted.expect("a mount");
         }
@@ -107,12 +112,7 @@ fn mount(harness: &mut Harness, reader: Reader) {
     let root = harness.root();
     harness.edit(|lease| {
         lease
-            .mount(
-                Some(root),
-                At::End,
-                MountSpec::new(NodeKind::new(1)),
-                reader,
-            )
+            .mount(Some(root), At::End, painting(1), reader)
             .expect("a mount")
     });
 }
@@ -351,7 +351,7 @@ fn wide() -> (Harness, Latest<u64>, impl FnMut(&mut Harness)) {
                 seen: Cell::new(0),
             };
             lease
-                .mount(Some(root), At::End, MountSpec::new(NodeKind::new(2)), scene)
+                .mount(Some(root), At::End, painting(2), scene)
                 .expect("a mount");
         }
     });
@@ -598,9 +598,8 @@ fn memo_ticker(readers: usize, f: MemoFn) -> (Harness, Vec<NodeId>, LatestTx<u64
         (0..readers)
             .map(|_| {
                 let reader = MemoReader { st, seen: u64::MAX };
-                let spec = MountSpec::new(NodeKind::new(1));
                 lease
-                    .mount(Some(root), At::End, spec, reader)
+                    .mount(Some(root), At::End, painting(1), reader)
                     .expect("a mount")
             })
             .collect()

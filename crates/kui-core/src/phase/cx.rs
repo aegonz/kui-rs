@@ -1126,7 +1126,7 @@ fn list_paint_move(list: &mut Vec<NodeId>, child: NodeId) {
 }
 
 /// Paint's writer: the frame's records, and queued writes (cells only
-/// Props reads).
+/// Props reads). Only a node that declared a segment is painted.
 pub struct PaintCx<'a> {
     pub(crate) node: NodeId,
     pub(crate) queue: &'a mut Queue,

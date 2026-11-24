@@ -9,6 +9,7 @@ use kui_records::DeltaCapacity;
 use super::lane::Lane;
 use super::*;
 use crate::cells::{Latest, LatestTx, Local};
+use crate::node::SegmentSpec;
 
 crate::state! {
     /// The memo tests' cells, and memos over them (fixed at insert).
@@ -222,8 +223,11 @@ impl Window {
         node
     }
 
+    /// Mount `reader` under the root with a segment: it runs every lane,
+    /// Paint included, and only a node with a segment is painted.
     fn reader(&mut self, reader: Reader) -> NodeId {
-        self.mount_under(None, MountSpec::new(NodeKind::new(1)), reader)
+        let spec = MountSpec::new(NodeKind::new(1)).segment(SegmentSpec::default());
+        self.mount_under(None, spec, reader)
     }
 
     fn body(&self, node: NodeId) -> &Reader {
@@ -514,7 +518,7 @@ fn a_cleared_overlay_flag_keeps_a_memos_sources_class() {
     let st = w.st;
     let overlay = MountSpec {
         flags: NodeFlags::OVERLAY,
-        ..MountSpec::new(NodeKind::new(2))
+        ..MountSpec::new(NodeKind::new(2)).segment(SegmentSpec::default())
     };
     let node = w.mount_under(None, overlay, Reader::new(st).reading(PAINT, &[Src::M(0)]));
     w.tx[0].store(1);

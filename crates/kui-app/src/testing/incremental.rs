@@ -89,11 +89,13 @@
 //!   live leaf measures it through the window's engine
 //!   (`MeasureCx::text_args`), the model through an engine of its own
 //!   (`ModelText`), at the node's max width in whole device pixels, so the
-//!   `Layout` check holds every text leaf's rect, and the width its last
-//!   Paint would draw at (`PaintCx::text_width_px`); the sidebar's A5
-//!   widths run with wrapping labels beside them;
+//!   `Layout` check holds every text leaf's rect, and a painting one's
+//!   width its last Paint drew at (`PaintCx::text_width_px`); the
+//!   sidebar's A5 widths run with wrapping labels beside them;
 //! - paint: a leaf mounted with a segment draws rects and a line from its
-//!   Paint reads' sum and its size (`strokes`), now and then nothing;
+//!   Paint reads' sum and its size (`strokes`), now and then nothing; a
+//!   leaf with none is never painted, so its Paint reads and writes never
+//!   happen;
 //!   [`Op::Palette`] sets palette slots through a lease, and [`Op::Full`]
 //!   makes the next frame FULL, as a renderer's resync does. The window's
 //!   deltas are applied to a drawing-side model (`drawn`), as kui-render
@@ -1452,6 +1454,13 @@ impl Node {
     }
 }
 
+/// Whether `node` runs `lane`: every lane but Paint, and Paint only when
+/// it declared a segment, as kui-core runs it (a node with none draws
+/// nothing, so a mark of its Paint is dropped).
+const fn paints_lane(node: &Node, lane: u8) -> bool {
+    lane != PAINT || node.spec.flags.contains(NodeFlags::PAINTS)
+}
+
 /// What the layout lays out: a model node, or item `.1` of virtual list
 /// `.0`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -1959,16 +1968,23 @@ impl Reference {
         &self.node(key).reads[lane as usize]
     }
 
+    /// Whether `key` runs `lane` ([`paints_lane`]).
+    fn runs_lane(&self, key: Key, lane: u8) -> bool {
+        paints_lane(self.node(key), lane)
+    }
+
     /// `key`'s read list in `lane` as its runs record it, if the model
-    /// has `key`: an unmeasured node's Measure list is empty, since its
-    /// Measure never runs.
+    /// has `key`: an unmeasured node's Measure list, and the Paint list of
+    /// a node with no segment, are empty, since those never run.
     fn reads_at(&self, key: Key, lane: u8) -> Option<&[Src]> {
         let node = self.nodes.get(key as usize)?.as_ref()?;
-        Some(if node.hidden && lane == MEASURE {
-            &[]
-        } else {
-            &node.reads[lane as usize]
-        })
+        Some(
+            if (node.hidden && lane == MEASURE) || !paints_lane(node, lane) {
+                &[]
+            } else {
+                &node.reads[lane as usize]
+            },
+        )
     }
 
     /// Whether `op`, applied now, wakes the window: every op does but a
@@ -2009,6 +2025,9 @@ impl Reference {
             bits |= 1 << MEASURE;
         }
         let mut add = |(key, lane): (Key, u8)| {
+            if !self.runs_lane(key, lane) {
+                return;
+            }
             let overlay = self.node(key).spec.flags.contains(NodeFlags::OVERLAY);
             bits |= match (overlay, lane) {
                 (true, PAINT) => 1 << 6,
@@ -2177,6 +2196,9 @@ impl Reference {
         for &key in &self.live {
             let node = self.node(key);
             for (lane, reads) in node.reads.iter().enumerate() {
+                if !self.runs_lane(key, lane as u8) {
+                    continue;
+                }
                 let reads = if lane != MEASURE as usize {
                     reads.contains(&src)
                 } else if self.charges(key) {
@@ -2487,6 +2509,9 @@ impl Reference {
     ) {
         let mut writes = Vec::new();
         for &key in keys {
+            if !self.runs_lane(key, lane) {
+                continue;
+            }
             ran.insert((key, lane));
             if lane == BUILD {
                 let node = self.node_mut(key);
@@ -2589,6 +2614,7 @@ impl Reference {
                 if let Id::Node(key) = id
                     && now.is_some()
                     && runner.repaint.contains(&key)
+                    && self.runs_lane(key, PAINT)
                     && due.insert((key, PAINT))
                 {
                     self.text_repaints += 1;
@@ -3718,7 +3744,7 @@ struct Leaf {
     turn: std::cell::Cell<bool>,
     /// A virtual list's items, first among its children.
     items: Vec<NodeId>,
-    /// A text leaf's text width at its last Paint.
+    /// A painting text leaf's text width at its last Paint.
     painted: Painted,
 }
 
@@ -3897,10 +3923,12 @@ impl Body for Leaf {
         }
     }
 
-    /// Its strokes, when it has a segment; a text leaf also keeps the
-    /// width it would draw its text at. A recheck draws the same and keeps
-    /// and writes nothing.
+    /// Its strokes (only a leaf with a segment paints); a text leaf also
+    /// keeps the width it draws its text at, which checks that a new width
+    /// runs its Paint. A recheck draws the same and keeps and writes
+    /// nothing.
     fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+        debug_assert!(self.paints, "a leaf with no segment is never painted");
         let sum = if cx.is_recheck() {
             self.sum(rd)
         } else {
@@ -3912,9 +3940,6 @@ impl Body for Leaf {
         };
         if !cx.is_recheck() && !self.root && rules::text(self.kind).is_some() {
             self.painted = Painted::At(cx.text_width_px());
-        }
-        if !self.paints {
-            return;
         }
         for stroke in strokes(sum, cx.size()) {
             match stroke {
