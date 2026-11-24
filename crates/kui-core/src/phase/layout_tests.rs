@@ -307,6 +307,26 @@ fn a_size_change_climbs_to_the_root() {
     assert_eq!((step.layout_hits(), step.placements()), (0, 0));
 }
 
+/// A scale change is taken by the Measure pass of the frame it was made
+/// in, though a window with no root lists no Measure: it does not wait for
+/// a later frame's pass. The control: a frame with no Measure listed and
+/// no scale change leaves the flags clear.
+#[test]
+fn a_scale_change_is_taken_in_its_frame_with_no_measure_listed() {
+    let mut lay = Lay::new(800, 600, 1.0);
+    let window = lay.phases.root();
+    lay.phases.lease().unmount(window).expect("an unmount");
+    lay.frame();
+    lay.frame();
+    assert!(!lay.phases.layout.rescale && !lay.phases.layout.rescaled);
+    lay.phases.set_viewport(800, 600, 2.0);
+    assert!(lay.phases.tree.work.is_empty(MEASURE), "no root is listed");
+    assert!(lay.phases.layout.rescale);
+    lay.frame();
+    assert!(!lay.phases.layout.rescale, "taken in its frame");
+    assert!(!lay.phases.layout.all_miss && !lay.phases.layout.rescaled);
+}
+
 /// A subtree mounted in one lease is committed through both new levels in
 /// its first frame: each runs once, nested, and runs Place and Paint.
 #[test]
