@@ -847,15 +847,12 @@ fn the_cursor_is_seen_through() {
     assert_eq!(bound.mask.get(), 0, "the read joins no lane");
 }
 
-/// Props read as another type in the cursor query panic, naming it.
-#[test]
-#[should_panic(expected = "as u32, which they are not")]
-fn cursor_props_of_another_type_panic() {
+/// A cursor query that reads its props as a `u32`, bound to a `u64`.
+fn reads_u32_of_u64() -> Option<CursorIcon> {
     struct Reads32;
     impl Body for Reads32 {
         fn cursor(&self, cx: &CursorCx<'_>) -> Option<CursorIcon> {
-            let _ = cx.props::<u32>();
-            None
+            cx.props::<u32>().map(|_| CursorIcon::Pointer)
         }
     }
     let bound = super::Bound {
@@ -863,7 +860,24 @@ fn cursor_props_of_another_type_panic() {
         props: 3_u64,
         mask: Cell::new(0),
     };
-    bound.cursor(&CursorCx::new(Size::new(1.0, 1.0), Point::new(0.0, 0.0)));
+    bound.cursor(&CursorCx::new(Size::new(1.0, 1.0), Point::new(0.0, 0.0)))
+}
+
+/// Props read as another type in the cursor query stop a debug build,
+/// naming the type.
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "as u32, which they are not")]
+fn cursor_props_of_another_type_panic() {
+    reads_u32_of_u64();
+}
+
+/// A release build reads props of another type as `None`: the query
+/// answers as for a node with no props, and the input goes on.
+#[cfg(not(debug_assertions))]
+#[test]
+fn cursor_props_of_another_type_are_none_in_release() {
+    assert_eq!(reads_u32_of_u64(), None);
 }
 
 /// A key named twice mounts a new child the second time, before an index
