@@ -772,7 +772,7 @@ fn numerics_take_the_normal_path_until_the_table_lands() {
     assert!(!engine.drain_numeric());
     assert!(engine.numeric(early).is_none());
     assert!(engine.numeric(late).is_none());
-    let before = engine.counters().shape_invocations;
+    let before = engine.shape_invocations();
     assert!(
         engine
             .shape("187.42", early, None, 1.0)
@@ -780,7 +780,7 @@ fn numerics_take_the_normal_path_until_the_table_lands() {
             .width()
             > 0.0
     );
-    assert_eq!(engine.counters().shape_invocations, before + 1);
+    assert_eq!(engine.shape_invocations(), before + 1);
     barrier.wait();
     library.numeric_store().hold(None);
     let table = wait_for_table(&mut engine, early);

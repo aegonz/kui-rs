@@ -757,7 +757,7 @@ impl TextLoad {
     /// Never: the window has text.
     pub fn shapes(&mut self) -> (u64, u64) {
         let engine = self.phases.text_mut().expect("a window with text");
-        (engine.counters().shape_invocations, engine.evictions())
+        (engine.shape_invocations(), engine.evictions())
     }
 }
 

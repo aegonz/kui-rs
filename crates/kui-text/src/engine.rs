@@ -43,7 +43,7 @@ use crate::separators::guard_paragraph_separators;
 use crate::style::{TextShaping, TextStyle};
 use crate::text_buffer::{caret_x_in_line, push_caret_stops, text_style_to_attrs};
 use crate::text_key::{KeyHashBuilder, WidthKey};
-use crate::{PositionedGlyph, ShapedText, TextBuffer, TextCounters, TextKey};
+use crate::{PositionedGlyph, ShapedText, TextBuffer, TextKey};
 
 /// Entries a shape cache holds, until the cache is bounded by bytes.
 const SHAPE_CACHE_CAPACITY: usize = 10_000;
@@ -240,8 +240,9 @@ pub struct TextEngine {
     cache: ShapeCache,
     /// The styles `fonts` has matched: how font-match scans are counted.
     ledger: FontMatchLedger,
-    /// Plain counts: only this engine's thread writes them.
-    counters: TextCounters,
+    /// Shapes made ([`Self::shape_invocations`]): a plain count, which
+    /// only this engine's thread writes.
+    shape_invocations: u64,
     /// The library's face table and its tag, which a shape's glyphs name
     /// their faces by.
     table: Arc<FaceTable>,
@@ -291,7 +292,7 @@ impl TextEngine {
                 NonZeroUsize::new(SHAPE_CACHE_CAPACITY).expect("a nonzero capacity"),
             ),
             ledger: FontMatchLedger::default(),
-            counters: TextCounters::default(),
+            shape_invocations: 0,
             faces: Vec::new(),
             primaries: Vec::new(),
             prewarmed: false,
@@ -475,7 +476,7 @@ impl TextEngine {
         let style = self.styles[id.index()].style;
         let scaled = self.scaled(&style, scale);
         let buffer = TextBuffer::new(&mut self.fonts, PREWARM_SAMPLE, &scaled, None);
-        self.counters.shape_invocations += 1;
+        self.shape_invocations += 1;
         let height = buffer.size().height;
         let line = LineBox {
             height,
@@ -511,7 +512,7 @@ impl TextEngine {
         let max_width = key.width().shaping_width();
         let hinting = crate::raster::hinting(scale, scaled.font_size);
         let buffer = TextBuffer::with_flags(&mut self.fonts, text, &scaled, max_width, hinting);
-        self.counters.shape_invocations += 1;
+        self.shape_invocations += 1;
         let mut shaped = ShapedText::from_buffer(&buffer);
         self.note_faces(&mut shaped);
         shaped.ink = self.bounds.ink_of(&shaped, &self.faces);
@@ -566,7 +567,7 @@ impl TextEngine {
         lap();
         let buffer = TextBuffer::new(&mut self.fonts, PREWARM_SAMPLE, &style, None);
         lap();
-        self.counters.shape_invocations += 1;
+        self.shape_invocations += 1;
         let face_first_seen = face.is_some_and(|face| {
             self.table.index_of(face.id).is_none_or(|index| {
                 self.faces
@@ -674,10 +675,11 @@ impl TextEngine {
             .and_then(|state| state.fallback.as_deref())
     }
 
-    /// Shapes made: one per miss, and an ellipsis search is one.
+    /// Shapes made: one per shape-cache or line-box miss and one per
+    /// style prewarmed, and an ellipsis search is one.
     #[must_use]
-    pub const fn counters(&self) -> TextCounters {
-        self.counters
+    pub const fn shape_invocations(&self) -> u64 {
+        self.shape_invocations
     }
 
     /// Shapes the cache evicted to make room for others: a label whose
@@ -879,13 +881,14 @@ impl TextEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::TextCounters;
     use crate::buffer_cache::PhysicalPositionedGlyph;
     use crate::library::tests::{PLEX, PLEX_ITALIC, TUFFY, bundled, tuffy};
     use crate::style::TextOverflow;
     use kui_types::Color;
 
     fn shapes(engine: &TextEngine) -> u64 {
-        engine.counters().shape_invocations
+        engine.shape_invocations()
     }
 
     /// A fresh shape of `text` in `style` at `scale` and `width` device

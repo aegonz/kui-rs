@@ -682,7 +682,7 @@ mod tests {
         let faces = engine.held_faces().len();
         let _ui = FramePath::Ui.enter();
         let before = FontMatchScans::this_thread();
-        let shapes = engine.counters().shape_invocations;
+        let shapes = engine.shape_invocations();
         for style in [TextStyle::default(), TextStyle::default().bold()] {
             for size in [11.0, 13.0, 17.0, 24.0] {
                 for (scale, width) in [(1.0, None), (2.0, Some(180))] {
@@ -696,7 +696,7 @@ mod tests {
             }
         }
         assert_eq!(
-            engine.counters().shape_invocations - shapes,
+            engine.shape_invocations() - shapes,
             16,
             "every label shaped"
         );
@@ -778,7 +778,7 @@ mod tests {
         // The decision `prewarm` warns on; the warning itself is not
         // observed (no test subscriber).
         assert!(report.past_plan_cache());
-        let shapes = engine.counters().shape_invocations;
+        let shapes = engine.shape_invocations();
         assert_eq!(shapes, 16, "one sample shape per declared style");
     }
 

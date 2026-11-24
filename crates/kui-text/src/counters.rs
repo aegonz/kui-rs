@@ -1,29 +1,27 @@
-//! Text counters: shape requests.
+//! Shape requests counted per thread, in tests only.
 //!
-//! An engine counts its own shapes ([`crate::TextEngine::counters`]). Tests
-//! also count them per thread (`TextCounters::this_thread`), so a test's
-//! reading holds only its own work while other tests shape on other runner
-//! threads: a process-wide counter would mix them. The thread's count is
-//! built only in tests, so no shape outside them pays its write.
+//! An engine counts its own shapes
+//! ([`crate::TextEngine::shape_invocations`]). Tests also count every
+//! `TextBuffer` built on their thread, so a test's reading holds only its
+//! own work while other tests shape on other runner threads: a
+//! process-wide counter would mix them. Built only in tests, so no shape
+//! outside them pays the write.
 
-#[cfg(test)]
 use std::cell::Cell;
 
-#[cfg(test)]
 thread_local! {
     static SHAPE_INVOCATIONS: Cell<u64> = const { Cell::new(0) };
 }
 
-/// Text work done by one engine ([`crate::TextEngine::counters`]).
+/// Text work done by one thread ([`Self::this_thread`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct TextCounters {
+pub(crate) struct TextCounters {
     /// Shape requests: one per `TextBuffer` built. An engine shapes on a
     /// cache miss and when it prewarms. The ellipsis search runs several
     /// cosmic-text passes inside one request.
-    pub shape_invocations: u64,
+    pub(crate) shape_invocations: u64,
 }
 
-#[cfg(test)]
 impl TextCounters {
     /// The calling thread's totals since the thread started.
     #[must_use]
@@ -44,10 +42,8 @@ impl TextCounters {
     }
 }
 
-/// Count one shape request on the calling thread, in tests.
-/// `TextBuffer::with_flags` calls it (and `TextBuffer::new` through it);
-/// nothing else shapes.
-#[cfg(test)]
+/// Count one shape request on the calling thread. `TextBuffer::with_flags`
+/// calls it (and `TextBuffer::new` through it); nothing else shapes.
 pub(crate) fn note_shape() {
     SHAPE_INVOCATIONS.with(|count| count.set(count.get() + 1));
 }
@@ -115,7 +111,7 @@ mod tests {
                     None,
                     1.0,
                 );
-                assert_eq!(engine.counters().shape_invocations, 1, "anchor: it shaped");
+                assert_eq!(engine.shape_invocations(), 1, "anchor: it shaped");
             })
             .join()
             .expect("the other thread shapes");
