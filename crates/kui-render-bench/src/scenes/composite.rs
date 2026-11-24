@@ -25,7 +25,7 @@
 //! timing check's `render/composite_only` and its allocation rows.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use kui_render::{DeviceOptions, DeviceShared, RetainedTarget, WindowRenderer};
 
@@ -202,6 +202,7 @@ pub struct CompositeOnly {
     target: RetainedTarget,
     drawable: wgpu::Texture,
     last: Option<wgpu::SubmissionIndex>,
+    completed: u64,
 }
 
 impl CompositeOnly {
@@ -226,6 +227,7 @@ impl CompositeOnly {
             target,
             drawable,
             last: None,
+            completed: 0,
         }
     }
 
@@ -246,21 +248,47 @@ impl CompositeOnly {
         self.last = Some(self.shared.submit(commands));
     }
 
-    /// Blocks until the last frame is done ([`DeviceShared::wait`], up to
-    /// 10 s), so the next frame starts on an idle queue, as the timing
-    /// check's scene workloads start theirs. The polls, and what wgpu frees
-    /// in them, count in the wgpu region, as a window's completion check
-    /// counts its own (kui-render's `gpu::poll`).
+    /// Blocks until the last frame is done, so the next frame starts on an
+    /// idle queue, as the timing check's scene workloads start theirs. It
+    /// spins as theirs does (`SceneRun::wait`): zero-timeout polls with a
+    /// yield between them, up to 10 s, so each frame starts on a thread
+    /// that did not sleep. [`DeviceShared::wait`] sleeps 50 µs between its
+    /// polls (F-333). The polls, and what wgpu frees in them, count in the
+    /// wgpu region, as a window's completion check counts its own
+    /// (kui-render's `gpu::poll`). Each frame it sees done counts in
+    /// [`Self::completed`].
     ///
     /// # Panics
     ///
     /// When the frame is not done in 10 s, or the device is lost.
     pub fn wait(&mut self) {
         let _wgpu = Region::Wgpu.enter();
-        if let Some(index) = self.last.take() {
-            self.shared
-                .wait(&index, Duration::from_secs(10))
-                .unwrap_or_else(|error| panic!("a composite frame did not complete: {error}"));
+        let Some(index) = self.last.take() else {
+            return;
+        };
+        let start = Instant::now();
+        loop {
+            let poll = wgpu::PollType::Wait {
+                submission_index: Some(index.clone()),
+                timeout: Some(Duration::ZERO),
+            };
+            match self.shared.poll(poll) {
+                Ok(_) => break,
+                Err(wgpu::PollError::Timeout) if start.elapsed() < WAIT_BOUND => {
+                    std::thread::yield_now();
+                }
+                Err(error) => panic!("a composite frame did not complete: {error}"),
+            }
         }
+        self.completed += 1;
+    }
+
+    /// The frames [`Self::wait`] saw done: a run's check that every frame
+    /// it timed was submitted and completed, not dropped on a lost device.
+    pub const fn completed(&self) -> u64 {
+        self.completed
     }
 }
+
+/// How long [`CompositeOnly::wait`] waits for a frame.
+const WAIT_BOUND: Duration = Duration::from_secs(10);

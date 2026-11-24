@@ -11,7 +11,7 @@ use std::ops::Range;
 use std::time::Duration;
 
 use crate::device::{DeviceShared, LockWaits};
-use crate::regions::AllocRegion;
+use crate::regions::{AllocRegion, RegionGuard};
 
 /// `device.poll`, under the device's maintain lock, its wait counted.
 pub(crate) fn poll(
@@ -42,10 +42,38 @@ pub(crate) fn encoder(device: &wgpu::Device) -> wgpu::CommandEncoder {
     })
 }
 
-/// A default view of `texture`: a drawable's, each frame.
-pub(crate) fn view(texture: &wgpu::Texture) -> wgpu::TextureView {
+/// A default view of `texture`: a drawable's, each frame. Its drop is
+/// counted as wgpu's too ([`View`]).
+pub(crate) fn view(texture: &wgpu::Texture) -> View {
     let _wgpu = AllocRegion::Wgpu.enter();
-    texture.create_view(&wgpu::TextureViewDescriptor::default())
+    View {
+        view: texture.create_view(&wgpu::TextureViewDescriptor::default()),
+        region: None,
+    }
+}
+
+/// A [`view`]'s view, whose drop is counted as wgpu's (F-333): its handle
+/// is wgpu's (wgpu 30.0.2 frees an `Arc` of 32 B when it drops; wgpu-core's
+/// own view is freed later, in a poll). It drops where it lies, never
+/// moved: [`Drop::drop`] enters wgpu's region, then the fields drop in
+/// their order, the view first and the region's guard last.
+pub(crate) struct View {
+    view: wgpu::TextureView,
+    region: Option<RegionGuard>,
+}
+
+impl std::ops::Deref for View {
+    type Target = wgpu::TextureView;
+
+    fn deref(&self) -> &wgpu::TextureView {
+        &self.view
+    }
+}
+
+impl Drop for View {
+    fn drop(&mut self) {
+        self.region = Some(AllocRegion::Wgpu.enter());
+    }
 }
 
 /// One buffer-to-buffer copy.

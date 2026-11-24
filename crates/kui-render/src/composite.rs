@@ -168,6 +168,9 @@ pub(crate) fn encode(
         pass.scissor(covered(layer.size, size));
         pass.triangle();
     }
+    // The pass, made after the view, ends first; then the view, its free
+    // in wgpu's region (`gpu::View`), not in the caller's (F-333). Both drop
+    // where they lie: a move of either would copy it (the pass is 1 KB).
 }
 
 /// A layer's bind group over its texture's `view`: made with the texture
