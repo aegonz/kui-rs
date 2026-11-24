@@ -8,6 +8,8 @@
 //! - [`glyph_read`]: a glyph scene's per-frame glyph work and its summary
 //!   (the first-use waits, misses by class, the echo), headless.
 //! - [`scene`]: the bars and the crosshair, and when the bars change.
+//! - `glyph_scene` (feature `metrics`): the glyph read's scenes, the scroll
+//!   and the echo, on the product's keys.
 //! - [`placement`]: where the window goes, and whether a run stayed on the
 //!   display it named (a run that did not is refused).
 //! - [`threads`]: the per-thread CPU table (the process's threads' CPU
@@ -22,6 +24,8 @@
 
 pub mod args;
 pub mod glyph_read;
+#[cfg(feature = "metrics")]
+pub mod glyph_scene;
 pub mod placement;
 pub mod record;
 pub mod scene;
