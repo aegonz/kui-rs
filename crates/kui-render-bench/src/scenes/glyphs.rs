@@ -5,12 +5,14 @@
 //! one label per segment; the quads are the quad kind's equivalent, which
 //! the glyph kind's GPU time is read against.
 //!
-//! There is no raster worker yet, so the glyphs are synthetic: 64
-//! coverage rasters of glyph-like sizes (10 to 14 by 16 to 22 device
-//! pixels, about half their texels ink), put in the device's glyph heap
-//! through kui-render's test-only fill path ([`SceneGrid::prepare`]), one
-//! slot each. The labels are 25 across and 80 down, eight glyphs 7 points
-//! apart from a fractional origin, coloured from the palette.
+//! The glyphs are synthetic: 64 coverage rasters of glyph-like sizes (10
+//! to 14 by 16 to 22 device pixels, about half their texels ink), put in
+//! the device's glyph heap through kui-render's test-only fill path
+//! ([`SceneGrid::prepare`]) with the empty border the raster worker gives
+//! every raster (12 to 16 by 18 to 24 texels drawn), one slot each.
+//! [`GlyphLabels::source`] gives the same rasters to a raster worker. The
+//! labels are 25 across and 80 down, eight glyphs 7 points apart from a
+//! fractional origin, coloured from the palette.
 //!
 //! - **static**: an empty delta every frame.
 //! - **tick**: 200 labels (10 %) rewritten a frame, each with new glyphs
@@ -19,8 +21,8 @@
 //! The styles ([`GlyphStyle`]): the glyphs on the root row (the normal
 //! path, origins snapped), the glyphs on a row under the root turned 3
 //! degrees about the target's centre (the transformed path's four-tap
-//! filter), and each glyph's raster box as one flat quad on either row
-//! (snapped on the root row).
+//! filter), and each glyph's ink box (its raster before the border) as
+//! one flat quad on either row (snapped on the root row).
 //!
 //! [`MixedLabels`], outside the acceptance run, stacks the two kinds: the
 //! same labels on the root row, each glyph over a quad that also covers
@@ -35,7 +37,7 @@ use kui_records::{
     AA_PAD_PX, DeltaFlags, FrameDelta, GlyphKeyBits, GlyphRec, Layer, Paint, PaletteEntry, PropId,
     QuadRec, RowIndex, RowKind, RowLocal, SegmentHeader, SegmentId, SlotRef, flags,
 };
-use kui_render::{DeviceShared, GlyphRaster, WindowConfig};
+use kui_render::{DeviceShared, GlyphRaster, RasterOut, RasterSource, WindowConfig, pad_raster};
 
 use super::SceneGrid;
 use super::quads::{self, Phase, SCALE, TARGET};
@@ -65,7 +67,8 @@ pub enum GlyphStyle {
     Glyphs,
     /// Glyphs on the turned row: the transformed path.
     TurnedGlyphs,
-    /// Each glyph's raster box as a flat quad on the root row, snapped.
+    /// Each glyph's ink box (its raster before the worker's border) as a
+    /// flat quad on the root row, snapped.
     Quads,
     /// The same quads on the turned row.
     TurnedQuads,
@@ -131,6 +134,25 @@ impl Raster {
         }
     }
 
+    /// It as the raster worker puts it in the heap: with an empty border.
+    fn placed(&self) -> Self {
+        let mut padded = Vec::new();
+        let raster = pad_raster(&self.as_glyph(), &mut padded).expect("a glyph-sized raster");
+        Self {
+            size: raster.size,
+            bearing: raster.bearing,
+            coverage: raster.coverage.to_vec(),
+        }
+    }
+
+    fn as_glyph(&self) -> GlyphRaster<'_> {
+        GlyphRaster {
+            size: self.size,
+            bearing: self.bearing,
+            coverage: &self.coverage,
+        }
+    }
+
     /// Its box about a glyph's origin, in points.
     fn rect(&self, origin: [f32; 2]) -> [f32; 4] {
         let [bx, by] = self.bearing.map(f32::from);
@@ -158,11 +180,38 @@ fn slot(n: usize) -> SlotRef {
     SlotRef::new(n as u32, 1).expect("a small index")
 }
 
+/// The scene's rasters as a raster source, by key.
+///
+/// It gives them before the worker's border, so a raster worker run on it
+/// puts in the heap what [`SceneGrid::prepare`] puts there. A key the
+/// scene did not make is an unknown face.
+#[derive(Debug, Clone)]
+pub struct LabelRasters(Vec<Raster>);
+
+impl RasterSource for LabelRasters {
+    fn rasterize(&mut self, key: GlyphKeyBits, out: &mut RasterOut) -> kui_render::Raster {
+        let [tag, n, ..] = key.words();
+        match self.0.get(n as usize) {
+            Some(raster) if tag == KEY_TAG => {
+                out.coverage.extend_from_slice(&raster.coverage);
+                kui_render::Raster::Coverage {
+                    size: raster.size,
+                    bearing: raster.bearing,
+                }
+            }
+            _ => kui_render::Raster::UnknownFace,
+        }
+    }
+}
+
 /// The app side of the glyph labels: each label's rasters as they stand.
 #[derive(Debug, Clone)]
 pub struct GlyphLabels {
     style: GlyphStyle,
+    /// The rasters as a source gives them: the quads' boxes.
     rasters: Vec<Raster>,
+    /// The same, as the heap holds them: what the glyphs draw.
+    placed: Vec<Raster>,
     /// Each label's glyphs, by raster.
     labels: Vec<[u8; GLYPHS]>,
     palette: Vec<PaletteEntry>,
@@ -179,13 +228,20 @@ impl GlyphLabels {
         let palette = (0..PALETTE as u64)
             .map(|i| PaletteEntry::from_color(quads::color(i * 7919 + 3)))
             .collect();
+        let rasters: Vec<Raster> = (0..RASTERS).map(Raster::new).collect();
         Self {
             style,
-            rasters: (0..RASTERS).map(Raster::new).collect(),
+            placed: rasters.iter().map(Raster::placed).collect(),
+            rasters,
             labels,
             palette,
             rng,
         }
+    }
+
+    /// The scene's rasters for a raster worker ([`LabelRasters`]).
+    pub fn source(&self) -> LabelRasters {
+        LabelRasters(self.rasters.clone())
     }
 
     /// Assign every raster slot `n` the raster `shift` places on (modulo
@@ -235,7 +291,7 @@ impl GlyphLabels {
             let mut bounds = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
             let glyphs: [GlyphRec; GLYPHS] = std::array::from_fn(|k| {
                 let (n, origin) = (usize::from(self.labels[index][k]), Self::origin(index, k));
-                let b = self.rasters[n].rect(origin);
+                let b = self.placed[n].rect(origin);
                 bounds = [
                     bounds[0].min(b[0]),
                     bounds[1].min(b[1]),
@@ -338,20 +394,15 @@ impl SceneGrid for GlyphLabels {
         &[Phase::Static, Phase::Tick]
     }
 
-    /// Put the rasters in the device's heap (a key already there is left
-    /// as it is).
+    /// Put the rasters in the device's heap as the raster worker would,
+    /// border included (a key already there is left as it is).
     fn prepare(&self, shared: &DeviceShared) {
         if !self.style.glyphs() {
             return;
         }
-        for (n, raster) in self.rasters.iter().enumerate() {
-            let raster = GlyphRaster {
-                size: raster.size,
-                bearing: raster.bearing,
-                coverage: &raster.coverage,
-            };
+        for (n, raster) in self.placed.iter().enumerate() {
             shared
-                .fill_glyph(key(n), &raster)
+                .fill_glyph(key(n), &raster.as_glyph())
                 .expect("the glyph heap holds the scene's rasters");
         }
     }
