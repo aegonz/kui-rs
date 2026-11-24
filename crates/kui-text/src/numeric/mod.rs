@@ -152,7 +152,8 @@ pub enum FailClosed {
 ///
 /// In cosmic-text's `LayoutGlyph` units: `x` and `w` in pixels at the size
 /// placed, the offsets in ems, as cosmic-text stores them. The face,
-/// weight and cache-key flags are the [`NumericFace`]'s.
+/// weight and cache-key flags are the [`NumericFace`]'s, with the hinting
+/// flag [`NumericFace::locate`] adds.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct GlyphPlace {
     /// The glyph id.
@@ -272,7 +273,9 @@ impl NumericFace {
     }
 
     /// The glyph cache-key flags every glyph of this table carries
-    /// (synthesized italic, for an italic style in an upright face).
+    /// (synthesized italic, for an italic style in an upright face). A key
+    /// also carries the hinting flag of its scale and size
+    /// ([`Self::locate`]).
     #[must_use]
     pub const fn flags(&self) -> CacheKeyFlags {
         self.flags
@@ -353,28 +356,39 @@ impl NumericFace {
 
     /// The key and whole-pixel position (x, then the baseline y) of
     /// `glyph`, placed at `size` ([`Self::place`]) in a line whose baseline
-    /// is `line_y` ([`Self::baseline`]): what the engine's shape gives the
-    /// same glyph (`PositionedGlyph::locate`).
+    /// is `line_y` ([`Self::baseline`]): what the engine's shape at `scale`
+    /// gives the same glyph (`PositionedGlyph::locate`). `size` is in
+    /// device pixels, the style's size times `scale`; with it, `scale`
+    /// picks the key's hinting flag as the shape's (F-305: none at 1x up to
+    /// 24 px, unhinted at 1.5x and above or past 24 px).
     ///
     /// cosmic-text's arithmetic, repeated (`cosmic-text-0.19.0/src/layout.rs`,
     /// `LayoutGlyph::physical`) at scale 1 and origin `(0, line_y)`, for a
     /// glyph whose `y` is 0, as a placed line's are.
     #[inline]
     #[must_use]
-    pub fn locate(&self, glyph: &GlyphPlace, size: f32, line_y: f32) -> (GlyphKey, [i32; 2]) {
-        let scale = 1.0_f32;
+    pub fn locate(
+        &self,
+        glyph: &GlyphPlace,
+        size: f32,
+        scale: f32,
+        line_y: f32,
+    ) -> (GlyphKey, [i32; 2]) {
+        // The shape is made at the device size, so cosmic-text places it at
+        // scale 1.
+        let physical = 1.0_f32;
         let x_offset = size * glyph.x_offset;
         let y_offset = size * glyph.y_offset;
         let (key, x, y) = CacheKey::new(
             self.face.id,
             glyph.glyph,
-            size * scale,
+            size * physical,
             (
-                (glyph.x + x_offset).mul_add(scale, 0.0),
-                (0.0 - y_offset).mul_add(scale, line_y).trunc(),
+                (glyph.x + x_offset).mul_add(physical, 0.0),
+                (0.0 - y_offset).mul_add(physical, line_y).trunc(),
             ),
             self.face.weight,
-            self.flags,
+            self.flags | crate::raster::hinting(scale, size),
         );
         (GlyphKey::of(self.tag, self.index, &key), [x, y])
     }

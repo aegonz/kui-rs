@@ -518,7 +518,8 @@ impl TextEngine {
     fn shape_miss(&mut self, key: TextKey, text: &str, style: &TextStyle, scale: f32) -> TextKey {
         let scaled = self.scaled(style, scale);
         let max_width = key.width().shaping_width();
-        let buffer = TextBuffer::new(&mut self.fonts, text, &scaled, max_width);
+        let hinting = crate::raster::hinting(scale, scaled.font_size);
+        let buffer = TextBuffer::with_flags(&mut self.fonts, text, &scaled, max_width, hinting);
         self.counters.shape_invocations += 1;
         let mut shaped = ShapedText::from_buffer(&buffer);
         self.note_faces(&mut shaped);
@@ -734,10 +735,11 @@ impl TextEngine {
     /// What `style`'s ASCII template keys share at `scale`
     /// ([`Self::prewarm_glyphs`]): the face its prewarm resolved, the
     /// weight it asked for, the size a shape at `scale` gives (the same
-    /// product [`Self::scaled`] takes) and cosmic-text's synthesized
-    /// italic rule. `None` when prewarm resolved no face for it, or the
-    /// size is not a positive finite number (no key has it:
-    /// [`crate::GlyphKey::from_bits`]).
+    /// product [`Self::scaled`] takes), cosmic-text's synthesized italic
+    /// rule and the hinting flag of the scale and that size
+    /// ([`crate::raster::hinting`]). `None` when prewarm resolved no face
+    /// for it, or the size is not a positive finite number (no key has
+    /// it: [`crate::GlyphKey::from_bits`]).
     pub(crate) fn template_key(&self, style: &TextStyle, scale: f32) -> Option<TemplateKey> {
         let size = style.font_size * scale;
         if !(size.is_finite() && size > 0.0) {
@@ -751,7 +753,8 @@ impl TextEngine {
             id: face.id,
             weight: face.weight,
             size_bits: size.to_bits(),
-            flags: NumericKey::of(&self.fonts, face, spec.style).flags,
+            flags: NumericKey::of(&self.fonts, face, spec.style).flags
+                | crate::raster::hinting(scale, size),
         })
     }
 
@@ -902,15 +905,32 @@ mod tests {
         engine.counters().shape_invocations
     }
 
-    /// A fresh shape of `text` in `style` at `width`, bypassing every cache.
+    /// A fresh shape of `text` in `style` at `scale` and `width` device
+    /// pixels, bypassing every cache.
     fn fresh(
         library: &FontLibrary,
         text: &str,
         style: &TextStyle,
+        scale: f32,
         width: Option<f32>,
     ) -> ShapedText {
-        let mut fonts = library.font_system();
-        ShapedText::from_buffer(&TextBuffer::new(&mut fonts, text, style, width))
+        fresh_in(&mut library.font_system(), text, style, scale, width)
+    }
+
+    /// [`fresh`] in `fonts`, shaped as the engine shapes it: its glyphs
+    /// carry the hinting flag of the scale and the size (F-305).
+    fn fresh_in(
+        fonts: &mut cosmic_text::FontSystem,
+        text: &str,
+        style: &TextStyle,
+        scale: f32,
+        width: Option<f32>,
+    ) -> ShapedText {
+        let scaled = at_scale(style, scale);
+        let hinting = crate::raster::hinting(scale, scaled.font_size);
+        ShapedText::from_buffer(&TextBuffer::with_flags(
+            fonts, text, &scaled, width, hinting,
+        ))
     }
 
     fn physical_glyphs(shaped: &ShapedText) -> Vec<PhysicalPositionedGlyph> {
@@ -1059,10 +1079,7 @@ mod tests {
                 for scale in [1.0, 2.0] {
                     let px = (width * scale) as u32;
                     let served = Arc::clone(engine.shape_style(text, &style, Some(px), scale));
-                    let mut scaled = style;
-                    scaled.font_size *= scale;
-                    scaled.shape.letter_spacing *= scale;
-                    let reference = fresh(&library, text, &scaled, Some(px as f32));
+                    let reference = fresh(&library, text, &style, scale, Some(px as f32));
                     assert_same_layout(&served, &reference, &format!("{style:?} {width} x{scale}"));
                 }
             }
@@ -1098,7 +1115,7 @@ mod tests {
         let style = TextStyle::default();
         let unbounded = TextKey::scaled_px("alpha", &style, None, 1.0);
         let bounded = TextKey::scaled_px("alpha", &style, Some(400), 1.0);
-        let shaped = Arc::new(fresh(&library, "alpha", &style, None));
+        let shaped = Arc::new(fresh(&library, "alpha", &style, 1.0, None));
         assert_eq!(cache.insert(unbounded, "alpha", &style, shaped), unbounded);
         assert_eq!(cache.find(unbounded, "alpha", &style), Some(unbounded));
         assert_eq!(
@@ -1133,7 +1150,7 @@ mod tests {
                 "anchor: {text:?} fits {width} unwrapped: {:?}",
                 unbounded.fit
             );
-            let reference = fresh(&library, text, &style, Some(width as f32));
+            let reference = fresh(&library, text, &style, 1.0, Some(width as f32));
             assert!(
                 reference.fit.truncated,
                 "anchor: the search cuts {text:?} at {width}"
@@ -1162,7 +1179,7 @@ mod tests {
         );
         let served = Arc::clone(engine.shape_style(HEBREW, &style, Some(300), 1.0));
         assert_eq!(shapes(&engine), 2, "shaped again at 300");
-        let reference = fresh(&library, HEBREW, &style, Some(300.0));
+        let reference = fresh(&library, HEBREW, &style, 1.0, Some(300.0));
         assert_same_layout(&served, &reference, "rtl at 300");
         // The glyphs are placed from the width: the shape at 400 is not
         // the shape at 300.
@@ -1285,7 +1302,7 @@ mod tests {
         for index in 0..10 {
             let text = format!("AAPL {index}.45");
             let served = Arc::clone(engine.shape(&text, id, None, 1.0).expect("registered"));
-            let reference = fresh(&library, &text, &TextStyle::default(), None);
+            let reference = fresh(&library, &text, &TextStyle::default(), 1.0, None);
             assert_same_layout(&served, &reference, "the shape is the fallback's");
         }
         let _ = engine.shape("AAPL 1", installed, None, 1.0);
@@ -1448,6 +1465,40 @@ mod tests {
         scaled
     }
 
+    /// A shape's keys carry the hinting flag of its scale and size
+    /// (F-305): hinted at 1x up to 24 px, unhinted from 1.5x or past 24 px.
+    /// One size in device pixels at two scales is two shapes: 10 px at 2x
+    /// is unhinted where 20 px at 1x, shaped first, is hinted.
+    #[test]
+    fn a_shape_s_keys_carry_the_hinting_of_its_scale_and_size() {
+        let library = plex();
+        let mut engine = TextEngine::new(&library);
+        let text = "Ag 187.42";
+        for (size, scale, unhinted) in [
+            (13.0, 1.0, false),
+            (13.0, 2.0, true),
+            (32.0, 1.0, true),
+            (20.0, 1.0, false),
+            (10.0, 2.0, true),
+        ] {
+            let style = TextStyle::default().font_size(size);
+            let shaped = engine.shape_style(text, &style, None, scale);
+            let mut keys = 0;
+            for run in shaped.displayed_runs() {
+                for (key, _) in run.located() {
+                    assert_eq!(
+                        key.flags()
+                            .contains(cosmic_text::CacheKeyFlags::DISABLE_HINTING),
+                        unhinted,
+                        "{size} px at {scale}x: {key:?}"
+                    );
+                    keys += 1;
+                }
+            }
+            assert_eq!(keys, text.len(), "{size} px at {scale}x: a glyph a byte");
+        }
+    }
+
     #[test]
     fn a_wrapping_shape_keeps_its_lines_at_its_own_width() {
         let library = plex();
@@ -1456,8 +1507,7 @@ mod tests {
         // shapes to be compared with.
         let mut fonts = library.font_system();
         let mut fresh_at = |text: &str, style: &TextStyle, scale: f32, width: f32| {
-            let scaled = at_scale(style, scale);
-            ShapedText::from_buffer(&TextBuffer::new(&mut fonts, text, &scaled, Some(width)))
+            fresh_in(&mut fonts, text, style, scale, Some(width))
         };
         for (text, size, scale) in PAST_THE_EDGE {
             let case = format!("{text:?} at {size} px x{scale}");
@@ -1634,7 +1684,7 @@ mod tests {
             let shaped = Arc::clone(engine.shape_style(text, &two, None, 1.0));
             assert!(shaped.fit.truncated, "{text:?}");
             let what = format!("{text:?} keeps {kept:?}");
-            assert_same_layout(&shaped, &fresh(&library, kept, &two, None), &what);
+            assert_same_layout(&shaped, &fresh(&library, kept, &two, 1.0, None), &what);
             // A cut shape is never shared across widths: a width shapes it
             // again, to the same lines.
             let wide = engine.shape_style(text, &two, Some(400), 1.0);
@@ -1769,7 +1819,7 @@ mod tests {
                 !Arc::ptr_eq(zero, &unbounded),
                 "{style:?}: nothing fits 0 px"
             );
-            assert_same_layout(zero, &fresh(&library, text, &style, Some(0.0)), "0 px");
+            assert_same_layout(zero, &fresh(&library, text, &style, 1.0, Some(0.0)), "0 px");
         }
     }
 }

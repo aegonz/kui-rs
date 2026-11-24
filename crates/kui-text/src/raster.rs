@@ -166,6 +166,36 @@ fn render(scaler: &mut Scaler<'_>, key: &CacheKey, out: &mut RasterImage) -> boo
     .render_into(scaler, key.glyph_id, &mut out.0)
 }
 
+/// The scale from which glyphs are drawn unhinted, whatever their size
+/// (F-305).
+pub(crate) const UNHINTED_FROM_SCALE: f32 = 1.5;
+
+/// The size in device pixels up to which glyphs below
+/// [`UNHINTED_FROM_SCALE`] are hinted (F-305).
+pub(crate) const HINTED_UP_TO_PX: f32 = 24.0;
+
+/// The hinting flag of a glyph `size` device pixels tall in text shaped
+/// at `scale` (F-305): [`CacheKeyFlags::DISABLE_HINTING`] at a scale of
+/// [`UNHINTED_FROM_SCALE`] or more, or above [`HINTED_UP_TO_PX`]; none
+/// otherwise, so swash's hinting snaps small text at 1x (F-261). swash
+/// 0.2.10 hints vertically only (its `Smooth` mode, linear metrics). The
+/// flag changes only the raster: shaping ignores it, so a glyph's advance
+/// and position are the same either way.
+///
+/// Every path that makes a key carries it: a shape (its attrs), a numeric
+/// table's placement ([`crate::NumericFace::locate`]) and a style's
+/// template keys. An unhinted key also skips swash's hinting instance
+/// for its face and size when it is rastered or measured.
+#[inline]
+#[must_use]
+pub(crate) fn hinting(scale: f32, size: f32) -> CacheKeyFlags {
+    if scale >= UNHINTED_FROM_SCALE || size > HINTED_UP_TO_PX {
+        CacheKeyFlags::DISABLE_HINTING
+    } else {
+        CacheKeyFlags::empty()
+    }
+}
+
 /// The scaler `key` rasters with: its size, its hinting and, for a
 /// variable face, its weight, as cosmic-text sets them. A face with no
 /// weight axis is given no coordinates, where cosmic-text leaves those
@@ -357,6 +387,26 @@ mod tests {
         send_sync::<RasterFont>();
         send::<GlyphRasterizer>();
         send::<crate::RasterFaces>();
+    }
+
+    /// F-305's rule at its cases and on both edges: hinted at 1x up to
+    /// 24 px, unhinted from 1.5x at any size and past 24 px at any scale.
+    #[test]
+    fn hinting_follows_the_scale_and_the_device_size() {
+        let (hinted, unhinted) = (CacheKeyFlags::empty(), CacheKeyFlags::DISABLE_HINTING);
+        for (scale, size, flags) in [
+            (1.0, 13.0, hinted),
+            (2.0, 26.0, unhinted),
+            (1.0, 32.0, unhinted),
+            (1.0, 24.0, hinted),
+            (1.0, 24.0_f32.next_up(), unhinted),
+            (2.0, 16.0, unhinted),
+            (1.25, 16.25, hinted),
+            (1.5_f32.next_down(), 15.0, hinted),
+            (1.5, 15.0, unhinted),
+        ] {
+            assert_eq!(hinting(scale, size), flags, "{size} px at {scale}x");
+        }
     }
 
     /// Glyph cache keys from real shapes: three faces, sizes from 9 to 31

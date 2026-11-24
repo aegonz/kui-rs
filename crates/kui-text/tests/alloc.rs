@@ -169,7 +169,7 @@ fn place_allocates_nothing() {
                 .expect("every byte accepted");
             let line_y = table.baseline(13.0, 16.0);
             for glyph in &out[..price.len()] {
-                black_box(table.locate(glyph, 13.0, line_y));
+                black_box(table.locate(glyph, 13.0, 1.0, line_y));
             }
         }
         width

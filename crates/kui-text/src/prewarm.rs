@@ -1017,7 +1017,13 @@ mod tests {
                     for (key, _) in run.located() {
                         assert!(template.contains(&key), "{key:?} at {scale}");
                         // Plex has a real italic: nothing synthesized.
-                        assert!(index != 2 || key.flags().is_empty(), "{key:?} at {scale}");
+                        assert!(
+                            index != 2
+                                || !key
+                                    .flags()
+                                    .contains(cosmic_text::CacheKeyFlags::FAKE_ITALIC),
+                            "{key:?} at {scale}"
+                        );
                         shaped_keys += 1;
                         binned[key.x_bin() as usize] += 1;
                     }
