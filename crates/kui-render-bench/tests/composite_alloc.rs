@@ -11,7 +11,8 @@ static ALLOC: Counting = counters::counting();
 /// Composites of one target onto a drawable larger than it, after a few
 /// of warm-up: none allocates or frees in the renderer's own region (the
 /// drawable's view, made and dropped in wgpu's: F-333), and wgpu's region
-/// sees each frame (the counter reads the composite).
+/// sees at least one allocation and one free a frame (the counter reads
+/// the composite).
 #[test]
 fn a_composite_allocates_nothing_of_its_own() {
     // A device of its own, so no other test's resources reach its pools.
@@ -68,6 +69,6 @@ fn a_composite_allocates_nothing_of_its_own() {
     let wgpu = counted.region(Region::Wgpu);
     assert!(
         wgpu.allocs >= frames && wgpu.deallocs >= frames,
-        "wgpu's region saw every composite, the view's free included: {wgpu:?}"
+        "wgpu's region saw at least one allocation and one free a composite: {wgpu:?}"
     );
 }
