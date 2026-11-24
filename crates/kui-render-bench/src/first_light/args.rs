@@ -378,8 +378,9 @@ impl Args {
             reach_ms: 0.0,
             size: self.load_size,
             load_display: None,
-            // The load always draws the bars.
+            // The load always draws the bars, so it posts no key presses.
             scene: Scene::Bars,
+            echo_arm: EchoArm::Scripted,
             // The measured run's, named one by one: a new field fails to
             // build here until its load policy is chosen.
             seconds: self.seconds,
@@ -388,7 +389,6 @@ impl Args {
             allow_locked: self.allow_locked,
             load_size: self.load_size,
             first_use_wait_us: self.first_use_wait_us,
-            echo_arm: self.echo_arm,
             glyph_heap_mb: self.glyph_heap_mb,
         })
     }

@@ -871,7 +871,11 @@ fn the_glyph_scenes_parse_in_the_glyph_build_only() {
         assert_eq!((echo.glyph_heap_mb, echo.jitter_seed), (64, Some(7)));
         assert_eq!(echo.echo_jitter_seed(), 7);
         let load = echo.load().expect("a load window");
-        assert_eq!(load.scene, Scene::Bars, "the load always draws the bars");
+        assert_eq!(
+            (load.scene, load.echo_arm),
+            (Scene::Bars, EchoArm::Scripted),
+            "the load always draws the bars and posts no key presses"
+        );
         assert!(parse(&["--scene", "glyphs-scroll", "--first-use-wait-us", "100000"]).is_ok());
     } else {
         let error = echo.unwrap_err();
