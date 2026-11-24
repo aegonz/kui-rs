@@ -551,15 +551,16 @@ impl Palette {
     }
 }
 
-/// A palette block: the first slot a block's tokens resolve from.
+/// A chrome block: the first of the [`CHROME_TOKENS`] palette slots a
+/// look's chrome tokens resolve from. A type of its own, so an accent
+/// block cannot stand in for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Block(u16);
+pub struct ChromeBlock(u16);
 
-impl Block {
-    /// The ambient chrome block: slot 1 on, after slot 0 (clear).
-    pub const CHROME: Self = Self(1);
-    /// The ambient accent block, after the chrome block.
-    pub const ACCENT: Self = Self(1 + CHROME_TOKENS as u16);
+impl ChromeBlock {
+    /// The ambient chrome block, which follows the window's scheme: slot
+    /// 1 on, after slot 0 (clear).
+    pub const AMBIENT: Self = Self(1);
 
     /// Its first slot.
     pub const fn base(self) -> u16 {
@@ -570,10 +571,31 @@ impl Block {
     pub(crate) const fn at(base: u16) -> Self {
         Self(base)
     }
-
-    /// The first slot after the ambient blocks: where fixed blocks go.
-    pub(crate) const FIXED: u16 = Self::ACCENT.0 + ACCENT_TOKENS as u16;
 }
+
+/// An accent block: the first of the [`ACCENT_TOKENS`] palette slots a
+/// look's accent tokens resolve from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AccentBlock(u16);
+
+impl AccentBlock {
+    /// The ambient accent block, which follows the window's palette and
+    /// scheme: after the ambient chrome block.
+    pub const AMBIENT: Self = Self(ChromeBlock::AMBIENT.0 + CHROME_TOKENS as u16);
+
+    /// Its first slot.
+    pub const fn base(self) -> u16 {
+        self.0
+    }
+
+    /// The block from slot `base`.
+    pub(crate) const fn at(base: u16) -> Self {
+        Self(base)
+    }
+}
+
+/// The first slot after the ambient blocks: where fixed blocks go.
+pub(crate) const FIXED_SLOTS: u16 = AccentBlock::AMBIENT.0 + ACCENT_TOKENS as u16;
 
 /// An accent token's index in its block.
 const fn acc(token: Token) -> usize {
@@ -592,7 +614,7 @@ const fn black(alpha: f32) -> Srgb {
 
 /// The palette slot of `token` with these blocks, at full alpha;
 /// [`Paint::CLEAR`] for [`Token::Clear`].
-pub(crate) const fn paint(token: Token, chrome: Block, accent: Block) -> Paint {
+pub(crate) const fn paint(token: Token, chrome: ChromeBlock, accent: AccentBlock) -> Paint {
     match token {
         Token::Clear => Paint::CLEAR,
         _ if token.is_accent() => Paint::slot(accent.0 + (token as u16 - CHROME_TOKENS as u16)),
@@ -979,7 +1001,7 @@ mod tests {
 
     #[test]
     fn tokens_resolve_into_their_blocks() {
-        let (c, a) = (Block::CHROME, Block::ACCENT);
+        let (c, a) = (ChromeBlock::AMBIENT, AccentBlock::AMBIENT);
         assert_eq!(paint(Token::Bg, c, a), Paint::slot(1));
         assert_eq!(
             paint(Token::Accent, c, a),

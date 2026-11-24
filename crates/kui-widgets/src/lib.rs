@@ -107,7 +107,7 @@ pub use feel::{Feel, Finish, Part, PartDraw, Recipe, State, paint_part};
 #[doc(hidden)]
 pub use key::key_at;
 pub use look::{LayoutRef, Look, RecipeRef, Scope, Theme, Themed, WidgetInput, WidgetProps};
-pub use theme::{Block, Palette, Scheme, Token};
+pub use theme::{AccentBlock, ChromeBlock, Palette, Scheme, Token};
 pub use themes::{FeelId, PaletteId, SchemeId, ThemeState, ThemeWrite, Themes};
 pub use ui::{Next, Ui};
 pub use widget::{Component, Root, View, Widget};

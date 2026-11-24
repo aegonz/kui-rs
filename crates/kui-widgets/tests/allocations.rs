@@ -9,14 +9,25 @@
 //! The controls: a planted allocation is counted, the first frame, which
 //! mounts everything, allocates, and so does the first reorder, which
 //! builds the index cold.
+//!
+//! A warm theme switch allocates nothing either: each axis's switch and
+//! back, and a scope's own feel and back, with the frame after each.
 
+mod common;
+
+use common::{Spec, Window};
 use kui_core::cells::Local;
 use kui_core::layout::{EdgeInsets, Flex, Size};
-use kui_core::phase::{BUILD, Body, Config, MeasureCx, Phases, Rd, StateId, lane};
+use kui_core::phase::{BUILD, Body, Config, MeasureCx, PAINT, Phases, Rd, StateId, lane};
 use kui_core::visits::Visits;
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_records::{DeltaCapacity, FrameDelta};
-use kui_widgets::{Component, Root, Ui, Widget};
+use kui_widgets::feel::Recipe;
+use kui_widgets::theme::Srgb;
+use kui_widgets::{
+    Component, Feel, FeelId, Finish, Look, Palette, PaletteId, Part, Root, Scheme, SchemeId, Theme,
+    Themes, Token, Ui, Widget,
+};
 
 #[global_allocator]
 static ALLOC: Counting = Counting::untagged();
@@ -168,4 +179,88 @@ fn a_warm_build_allocates_nothing() {
     assert_eq!(phases.index_builds(), builds + 1, "the reorder looked up");
     assert_eq!(visits.lane(BUILD), 1, "the screen's Build ran");
     assert!(visits.compares() >= 64, "the list compared: {visits:?}");
+}
+
+/// Soft Rubber's neutral key with squarer corners.
+static SQUARE_KEY: Recipe = Recipe {
+    radius: kui_core::paint::CornerRadii::all(4.0),
+    ..*Feel::RUBBER.recipe(Part::Key, Finish::Neutral)
+};
+/// Soft Rubber but its neutral key.
+static SQUARE: Feel = Feel::RUBBER
+    .derive("square")
+    .with(Part::Key, Finish::Neutral, &SQUARE_KEY);
+
+/// What [`switches`] switches between.
+#[derive(Clone, Copy)]
+struct Registered {
+    themes: Themes,
+    square: FeelId,
+    slate: SchemeId,
+    teal: PaletteId,
+    scope: Look,
+}
+
+/// Each switch and back, each with the frame after it; the Paint visits
+/// and the palette slots written over the whole.
+fn switches(w: &mut Window, r: Registered) -> u64 {
+    let Registered {
+        themes,
+        square,
+        slate,
+        teal,
+        scope,
+    } = r;
+    let mut painted = 0;
+    let mut step = |w: &mut Window, switch: &dyn Fn(&mut kui_core::phase::Lease<'_>) -> bool| {
+        assert!(switch(&mut w.phases.lease()), "each step switches");
+        painted += w.frame().lane(PAINT);
+    };
+    step(w, &|lease| themes.set_feel(lease, square));
+    step(w, &|lease| themes.set_feel(lease, FeelId::INSTALLED));
+    step(w, &|lease| themes.set_scheme(lease, slate));
+    step(w, &|lease| themes.set_scheme(lease, SchemeId::INSTALLED));
+    step(w, &|lease| themes.set_palette(lease, teal));
+    step(w, &|lease| themes.set_palette(lease, PaletteId::INSTALLED));
+    step(w, &|lease| {
+        themes.set_scope_feel(lease, scope, Some(square))
+    });
+    step(w, &|lease| themes.set_scope_feel(lease, scope, None));
+    painted
+}
+
+#[test]
+fn a_warm_theme_switch_allocates_nothing() {
+    let theme = Theme::new(Scheme::DARK_TITANIUM, Palette::PERSIMMON, Feel::RUBBER);
+    let keys: Vec<Spec> = (0..5).map(Spec::new).collect();
+    let mut w = Window::new(&theme, &keys, &[], 1.0);
+    let themes = w.themes();
+    let r = {
+        let mut lease = w.phases.lease();
+        let slate = Scheme::DARK_TITANIUM
+            .derive("slate")
+            .with(Token::Bg, Srgb::hex(0x20_24_2a));
+        let teal = Palette::PERSIMMON
+            .derive("teal")
+            .with(Token::Accent, Srgb::hex(0x00_99_88));
+        let ink = themes.fixed_accent(&mut lease, None, Some(SchemeId::INSTALLED));
+        assert!(ink.is_some(), "a fixed block the palette switch writes");
+        Registered {
+            themes,
+            square: themes.add_feel(&mut lease, &SQUARE),
+            slate: themes.add_scheme(&mut lease, slate),
+            teal: themes.add_palette(&mut lease, teal),
+            scope: themes.add_scope(&mut lease, None),
+        }
+    };
+    w.set_scoped(Some(r.scope), &[Spec::new(10)]);
+    switches(&mut w, r);
+    let (allocs, painted) = allocations(|| switches(&mut w, r));
+    assert_eq!(allocs, 0, "warm switches and their frames");
+    assert_eq!(
+        painted,
+        6 + 6 + 1 + 1,
+        "the window's feel and back (five loose keys and the scope's, each way), the scope's \
+         own (its key, each way)"
+    );
 }

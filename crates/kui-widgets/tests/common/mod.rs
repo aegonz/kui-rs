@@ -184,7 +184,7 @@ impl Component for Screen {
     }
 }
 
-const DELTA: DeltaCapacity = DeltaCapacity {
+pub const DELTA: DeltaCapacity = DeltaCapacity {
     arena_bytes: 64 << 10,
     segments: 64,
     runs: 256,
