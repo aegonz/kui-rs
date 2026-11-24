@@ -18,7 +18,9 @@ use kui_app::{CoreWindow, Viewport};
 use kui_core::cells::{Latest, Local};
 use kui_core::inbox::{Inbox, InboxTx, Tail, TryPushError};
 use kui_core::latest_map::{LatestMap, LatestMapTx};
-use kui_core::node::{LaneBits, MountSpec, NodeFlags, NodeId, NodeKind};
+use kui_core::node::{
+    LaneBits, MountSpec, NodeFlags, NodeId, NodeKind, RecordReserve, SegmentSpec,
+};
 use kui_core::phase::lane::Paint;
 use kui_core::phase::{Body, Config, PAINT, PaintCx, Rd, StateId};
 use kui_core::slots::At;
@@ -27,6 +29,8 @@ use kui_host::app::wake::{WakeReason, WakeSlot};
 use kui_host::event::WindowEvent;
 #[cfg(feature = "metrics")]
 use kui_host::input::{EventTimestamp, InputEvent};
+use kui_records::KindId;
+use kui_types::Color;
 
 const S: Duration = Duration::from_secs(1);
 const MS: Duration = Duration::from_millis(1);
@@ -84,6 +88,27 @@ struct Charts {
 }
 
 impl Charts {
+    /// A colour that follows what the charts hold, which the view draws:
+    /// a frame that changes them writes records, and is presented.
+    fn color(&self) -> Color {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut mix = |value: u64| hash = (hash ^ value).wrapping_mul(0x0100_0000_01b3);
+        for bars in &self.bars {
+            mix(bars.len() as u64);
+            for bar in bars {
+                mix(u64::from(bar.close));
+                mix(bar.volume);
+                mix(bar.trades);
+            }
+        }
+        for snapshot in &self.snapshots {
+            mix(u64::from(snapshot.seq));
+            mix(u64::from(snapshot.price));
+        }
+        let [r, g, b, ..] = hash.to_le_bytes();
+        Color::rgb(r, g, b)
+    }
+
     fn trade(&mut self, trade: &Trade) {
         let bars = &mut self.bars[usize::from(trade.chart)];
         let at = trade.bar as usize;
@@ -111,9 +136,10 @@ struct View {
 }
 
 impl Body for View {
-    fn paint(&mut self, rd: &Rd<'_, Paint>, _cx: &mut PaintCx<'_>) {
+    fn paint(&mut self, rd: &Rd<'_, Paint>, cx: &mut PaintCx<'_>) {
         self.paints += 1;
         self.seen = rd.local(&rd.state(self.st).charts).clone();
+        cx.fill_rect(SQUARE, kui_records::Paint::Literal(self.seen.color()));
     }
 }
 
@@ -221,6 +247,19 @@ fn feed_script(length: Duration, seed: u64) -> Vec<(Duration, Event)> {
     out
 }
 
+/// What a view draws: one square, in a colour that follows what it shows.
+const SQUARE: [f32; 4] = [0.0, 0.0, 10.0, 10.0];
+
+/// A node of `kind` that declares a segment, with room for its square:
+/// the views here count their Paints and draw what they show, and Paint
+/// runs only on a node that declared one.
+fn painting(kind: u16) -> MountSpec {
+    MountSpec {
+        reserve: RecordReserve::NONE.records(KindId::Quad, 1),
+        ..MountSpec::new(NodeKind::new(kind)).segment(SegmentSpec::default())
+    }
+}
+
 /// A window whose state owns the trade inbox and the snapshot map, and a
 /// view of it, settled; its feed's producer ends.
 struct Window {
@@ -255,7 +294,7 @@ impl Window {
                 seen: Charts::default(),
             };
             let view = lease
-                .mount(Some(root), At::End, MountSpec::new(NodeKind::new(1)), view)
+                .mount(Some(root), At::End, painting(1), view)
                 .expect("a mount");
             (st, view)
         });
@@ -550,8 +589,10 @@ struct Clock {
 }
 
 impl Body for Clock {
-    fn paint(&mut self, rd: &Rd<'_, Paint>, _cx: &mut PaintCx<'_>) {
+    fn paint(&mut self, rd: &Rd<'_, Paint>, cx: &mut PaintCx<'_>) {
         self.shown = rd.latest(&self.time);
+        let [r, g, b, ..] = self.shown.to_le_bytes();
+        cx.fill_rect(SQUARE, kui_records::Paint::Literal(Color::rgb(r, g, b)));
     }
 }
 
@@ -568,12 +609,7 @@ fn a_covered_window_with_a_cell_timer_never_wakes_and_shows_its_last_write() {
     let root = harness.root();
     let clock = harness.edit(|lease| {
         lease
-            .mount(
-                Some(root),
-                At::End,
-                MountSpec::new(NodeKind::new(2)),
-                Clock { time, shown: 0 },
-            )
+            .mount(Some(root), At::End, painting(2), Clock { time, shown: 0 })
             .expect("a mount")
     });
     harness.steps(16);
