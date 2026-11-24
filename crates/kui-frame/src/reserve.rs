@@ -1482,19 +1482,34 @@ impl ReserveController {
     }
 
     /// Read one presented outcome on the current key, with the window's
-    /// display depth `depth`.
+    /// display depth `depth`. It reads the refreshes after the target from
+    /// the outcome's own period; [`Self::observe_refreshes`] takes them
+    /// read.
     pub fn observe(&mut self, outcome: &PresentedOutcome, depth: Option<i64>) -> Landing {
+        match refreshes_after_target(outcome.presented_ns, outcome.target_ns, outcome.period_ns) {
+            Some(refreshes) => self.observe_refreshes(outcome, depth, refreshes),
+            None => Landing::Off,
+        }
+    }
+
+    /// [`Self::observe`] with the outcome's refreshes after its target
+    /// already read ([`refreshes_after_target`]), so a caller that reads
+    /// them for itself divides once per reading (F-340). The pacer hands
+    /// its own lateness, read on its learned grid period, with the floor
+    /// read from the same latenesses as `depth`: the reserve's lateness,
+    /// `refreshes - depth`, is then the pacer's `late - floor`.
+    pub fn observe_refreshes(
+        &mut self,
+        outcome: &PresentedOutcome,
+        depth: Option<i64>,
+        refreshes: i64,
+    ) -> Landing {
         let (Some(index), Some(depth)) = (self.current, depth) else {
             return Landing::Off;
         };
         if !outcome.exact || outcome.deadline_ns == 0 || outcome.present_returned_ns == 0 {
             return Landing::Off;
         }
-        let Some(refreshes) =
-            refreshes_after_target(outcome.presented_ns, outcome.target_ns, outcome.period_ns)
-        else {
-            return Landing::Off;
-        };
         let floor_ns = self.floor_ns;
         let descent_held = self.descent_held;
         let Some(entry) = self.entries[index].as_mut() else {
@@ -1850,6 +1865,27 @@ mod tests {
             Landing::ReserveMiss
         );
         assert_eq!(deep.reserve(), Some(us(2_500)));
+    }
+
+    /// The refreshes a caller hands in are the ones read (F-340): the pacer
+    /// hands its own lateness, read on its grid's period. An outcome its
+    /// own period reads as on time is a reserve miss when handed one
+    /// refresh late, and a late one handed as on time is clean.
+    #[test]
+    fn observe_refreshes_reads_the_refreshes_it_is_handed() {
+        let on_time = frame(T120, 0, 2 * MS, 2 * MS + 100 * US, 0);
+        let mut own = panel_from(2 * MS);
+        assert_eq!(own.observe(&on_time, Some(0)), Landing::Clean);
+        let mut handed = panel_from(2 * MS);
+        assert_eq!(
+            handed.observe_refreshes(&on_time, Some(0), 1),
+            Landing::ReserveMiss
+        );
+        assert_eq!(handed.reserve(), Some(us(2_500)));
+        let late = frame(T120, 0, 2 * MS, 2 * MS + 100 * US, 1);
+        let mut back = panel_from(2 * MS);
+        assert_eq!(back.observe_refreshes(&late, Some(0), 0), Landing::Clean);
+        assert_eq!(back.reserve(), Some(ms(2)));
     }
 
     /// A frame that was in flight when m stepped up was scheduled with the

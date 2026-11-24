@@ -1622,7 +1622,10 @@ impl Pacer {
                     .gpu_ns
                     .map(|gpu| (frame.submitted_ns.saturating_add(gpu), gpu)),
             };
-            self.reserve.observe(
+            // The reserve reads this frame's lateness as read above, on the
+            // grid's period, against the floor read from the same
+            // latenesses: one division per reading (F-340).
+            self.reserve.observe_refreshes(
                 &PresentedOutcome {
                     presented_ns: presented,
                     exact: true,
@@ -1633,6 +1636,7 @@ impl Pacer {
                     gpu_end: Some(gpu_end),
                 },
                 Some(floor),
+                late,
             )
         };
         if late > floor {

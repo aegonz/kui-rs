@@ -91,15 +91,29 @@ const DEPTH_SPAN: usize = (MAX_DEPTH as i16 - MIN_DEPTH as i16 + 1) as usize;
 /// How many refreshes after the one it aimed at a frame reached the glass.
 ///
 /// `round((presented - target) / period)`, halves away from zero. `None`
-/// when any of the three is 0 (no reading, no target or no period).
+/// when any of the three is 0 (no reading, no target or no period), or
+/// when the count does not fit an `i64`.
+///
+/// One `u64` division on the distance's magnitude: its quotient, plus one
+/// when the remainder is half the period or more (`r >= period - r`, which
+/// cannot overflow), then the sign. Exact for every input; the paced path
+/// reads it once per presented reading (F-340).
 pub fn refreshes_after_target(presented_ns: u64, target_ns: u64, period_ns: u64) -> Option<i64> {
     if presented_ns == 0 || target_ns == 0 || period_ns == 0 {
         return None;
     }
-    let after = i128::from(presented_ns) - i128::from(target_ns);
-    let period = i128::from(period_ns);
-    let rounded = (2 * after + after.signum() * period) / (2 * period);
-    i64::try_from(rounded).ok()
+    let (distance, early) = if presented_ns >= target_ns {
+        (presented_ns - target_ns, false)
+    } else {
+        (target_ns - presented_ns, true)
+    };
+    let (whole, rest) = (distance / period_ns, distance % period_ns);
+    let rounded = whole + u64::from(rest >= period_ns - rest);
+    if early {
+        0_i64.checked_sub_unsigned(rounded)
+    } else {
+        i64::try_from(rounded).ok()
+    }
 }
 
 /// The most common [`refreshes_after_target`] over the last
@@ -272,6 +286,74 @@ mod tests {
         assert_eq!(refreshes_after_target(target, 0, T), None, "no target");
         assert_eq!(refreshes_after_target(target, target, 0), None, "no period");
         assert_eq!(refreshes_after_target(0, target, T), None, "no time");
+    }
+
+    /// The `u64` reading against the `i128` formula it replaced (F-340),
+    /// on the half-period edges, the extremes and a spread of values.
+    #[test]
+    fn refreshes_after_target_matches_the_wide_formula() {
+        fn wide(presented_ns: u64, target_ns: u64, period_ns: u64) -> Option<i64> {
+            if presented_ns == 0 || target_ns == 0 || period_ns == 0 {
+                return None;
+            }
+            let after = i128::from(presented_ns) - i128::from(target_ns);
+            let period = i128::from(period_ns);
+            i64::try_from((2 * after + after.signum() * period) / (2 * period)).ok()
+        }
+        let mut cases = Vec::new();
+        for period in [
+            1,
+            2,
+            3,
+            T,
+            T + 1,
+            6_060_606,
+            13_333_333,
+            u64::MAX / 3,
+            u64::MAX,
+        ] {
+            let half = period / 2;
+            for target in [1, 1_000_000_000, u64::MAX / 2, u64::MAX] {
+                for distance in [
+                    0,
+                    1,
+                    half,
+                    half + 1,
+                    half.saturating_sub(1),
+                    period,
+                    period - 1,
+                    period.saturating_mul(3) / 2,
+                ] {
+                    cases.push((target.saturating_add(distance), target, period));
+                    cases.push((target.saturating_sub(distance), target, period));
+                }
+                cases.push((u64::MAX, target, period));
+                cases.push((1, target, period));
+            }
+        }
+        // A fixed linear congruential spread, so a failure reproduces.
+        let mut x: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut next = || {
+            x = x
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            x
+        };
+        for _ in 0..20_000 {
+            let target = next() >> (next() % 64);
+            let presented = next() >> (next() % 64);
+            let period = (next() >> (next() % 64)).max(1);
+            cases.push((presented, target, period));
+            cases.push((target.saturating_add(period / 2), target, period));
+            cases.push((target.saturating_sub(period / 2), target, period));
+        }
+        for (presented, target, period) in cases {
+            assert_eq!(
+                refreshes_after_target(presented, target, period),
+                wide(presented, target, period),
+                "presented {presented}, target {target}, period {period}"
+            );
+        }
     }
 
     #[test]
