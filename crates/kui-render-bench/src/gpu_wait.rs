@@ -29,8 +29,10 @@ use kui_render::DeviceShared;
 ///
 /// Set to `strict`, a GPU test fails where it would otherwise pass with a
 /// line on stderr: a run no control vouched for (`tests/harness_gpu.rs`),
-/// or a wait past [`WAIT`]. Unset or empty, the tests are lenient; any
-/// other value fails them. kui-host's GPU tests read the same variable.
+/// or a wait past [`WAIT`]. Unset or empty, the tests are lenient, except
+/// that `tests/harness_gpu.rs` fails a run no control vouched for on a quiet
+/// machine too (F-357); any other value fails them. kui-host's GPU tests
+/// read the same variable.
 pub const CONTROLS_ENV: &str = "KUI_GPU_CONTROLS";
 
 /// The longest a test's GPU wait takes on a quiet machine, with room to
