@@ -1690,8 +1690,8 @@ impl FirstLight {
         drop(out);
         let check = self.display_check(summary.presented_per_s);
         // The display check's refusal first, then the glyph read's.
-        let backing = (self.backing(&check))
-            .and_then(|()| glyphs.refused.clone().map_or(Ok(()), Err));
+        let backing =
+            (self.backing(&check)).and_then(|()| glyphs.refused.clone().map_or(Ok(()), Err));
         let Some(dir) = &self.args.frames_out else {
             return backing;
         };
@@ -3472,5 +3472,146 @@ mod tests {
         assert_eq!(on(&reserve), Some(key(1)));
         let end = ReserveEnd::of(&reserve.report()).expect("a key");
         assert_eq!((end.key, end.keys), (key(1), 2));
+    }
+
+    /// A glyph scene's core on a device of its own (one raster worker a
+    /// device), the product's worker serving it, its window counting its
+    /// glyph records.
+    #[cfg(feature = "first-light-glyphs")]
+    fn glyph_core(
+        shared: &Arc<DeviceShared>,
+        device: &glyph_core::GlyphDevice,
+        flags: &[&str],
+    ) -> FirstLight {
+        let bridge = Arc::new(Bridge::default());
+        let keys = device.keys(shared, 2.0).expect("the prewarm lands");
+        let mut core = core_with(shared, &bridge, flags).with_glyphs(keys, &WakeSlot::new());
+        core.window.set_count_glyphs(true);
+        core
+    }
+
+    /// The glyph read's scroll through the product's raster worker,
+    /// headless: every run is drawn texel for pixel (none transformed),
+    /// the slow scroll's control rows assign only resident keys and never
+    /// wait, its new rows and the fling's are first uses, and the frames'
+    /// waits, differenced per frame, are the renderer's own timing of them.
+    #[cfg(feature = "first-light-glyphs")]
+    #[test]
+    fn the_glyph_scroll_draws_through_the_product_worker() {
+        use super::super::glyph_scene::{FLING, FLING_ROWS, ROW, SLOW, SLOW_EVERY};
+        let options = DeviceOptions {
+            glyph_heap_bytes: 128 << 20,
+            ..DeviceOptions::default()
+        };
+        let shared = DeviceShared::new(&options)
+            .unwrap_or_else(|error| panic!("{error}: the GPU tests need a Metal adapter"));
+        let device = glyph_core::GlyphDevice::start(&shared).expect("the device's worker");
+        let mut core = glyph_core(&shared, &device, &["--scene", "glyphs-scroll"]);
+        let t0 = Instant::now();
+        for id in 1..=u64::from(FLING + SLOW) {
+            assert!(core.build(&frame(id, t0 + PERIOD * id as u32)));
+        }
+        let glyphs = core.window.counters().glyphs;
+        assert_eq!(
+            (glyphs.transformed_runs, glyphs.stale, glyphs.out_of_range),
+            (0, 0, 0),
+            "{glyphs:?}"
+        );
+        assert_eq!(glyphs.unplaced, 0, "{glyphs:?}");
+        let frame_of = |at: usize| core.frames[at].glyph.expect("a glyph frame");
+        for at in 0..FLING as usize {
+            let g = frame_of(at);
+            assert_eq!(
+                g.requested,
+                u64::from(FLING_ROWS * ROW),
+                "frame {at}: {g:?}"
+            );
+            assert_eq!(g.wait_taken, g.waited, "frame {at}: {g:?}");
+        }
+        let mut control = 0;
+        for taken in 0..SLOW {
+            let at = (FLING + taken) as usize;
+            let g = frame_of(at);
+            if taken.is_multiple_of(SLOW_EVERY) {
+                assert_eq!(g.requested, u64::from(ROW), "frame {at}: {g:?}");
+            } else {
+                control += 1;
+                assert_eq!(
+                    (g.assigned, g.resident, g.requested, g.waited),
+                    (u64::from(ROW), u64::from(ROW), 0, 0),
+                    "control frame {at}"
+                );
+            }
+        }
+        assert_eq!(control, SLOW - SLOW / SLOW_EVERY);
+        let read = core.glyphs.as_ref().expect("a glyph read");
+        let (summary, files) = read.files(&core.frames, &core.window, &core.shared);
+        assert!(summary.waited > 0, "{summary:?}");
+        assert!(
+            !(summary.refused.iter()).any(|r| r.starts_with("frame ") || r.contains("renderer's")),
+            "{:?}",
+            summary.refused
+        );
+        assert_eq!(files["atlas"]["qos_failures"], 0);
+    }
+
+    /// The echo through the product's raster worker, from injected key
+    /// presses: an ASCII edit assigns one resident key and never waits; a
+    /// fresh one makes a first use and waits for it.
+    #[cfg(feature = "first-light-glyphs")]
+    #[test]
+    fn the_glyph_echo_answers_key_presses_through_the_product_worker() {
+        use super::super::glyph_read::EchoKind;
+        use kui_host::input::{Key, KeyboardEvent, Modifiers, PhysicalKey};
+        let options = DeviceOptions {
+            glyph_heap_bytes: 128 << 20,
+            ..DeviceOptions::default()
+        };
+        let shared = DeviceShared::new(&options)
+            .unwrap_or_else(|error| panic!("{error}: the GPU tests need a Metal adapter"));
+        let device = glyph_core::GlyphDevice::start(&shared).expect("the device's worker");
+        let flags = ["--scene", "glyphs-echo", "--echo-arm", "input"];
+        let mut core = glyph_core(&shared, &device, &flags);
+        let t0 = Instant::now();
+        // The first frame is FULL: no echo.
+        assert!(core.build(&frame(1, t0)));
+        assert_eq!(core.next_wake(t0), ControlFlow::Break, "no key, no frame");
+        for id in 2..=9 {
+            let at = t0 + PERIOD * id;
+            let press = HostEvent::Input(InputEvent::Keyboard {
+                event: KeyboardEvent::Pressed {
+                    key: Key::Character('e'),
+                    physical_key: PhysicalKey::Unidentified,
+                    modifiers: Modifiers::default(),
+                    repeat: false,
+                    text: None,
+                },
+                timestamp: EventTimestamp::new(at, at, 0),
+            });
+            assert!(core.event(&press, at), "the echo takes the press");
+            assert!(core.build(&frame(u64::from(id), at)));
+            let g = core
+                .frames
+                .last()
+                .and_then(|f| f.glyph)
+                .expect("a glyph frame");
+            let echo = g.echo.expect("an echo");
+            assert_eq!(echo.stamp_ns, stamp_ns(at));
+            if id % 2 == 0 {
+                assert_eq!(echo.kind, EchoKind::Ascii);
+                assert_eq!(
+                    (g.assigned, g.resident, g.waited),
+                    (1, 1, 0),
+                    "frame {id}: {g:?}"
+                );
+            } else {
+                assert_eq!(echo.kind, EchoKind::Fresh);
+                assert_eq!((g.assigned, g.requested), (1, 1), "frame {id}: {g:?}");
+                // It waits, unless the worker rastered it before the apply
+                // looked: then it landed there.
+                assert_eq!(g.wait_taken, g.waited, "frame {id}: {g:?}");
+                assert!(g.waited == 1 || g.landed == 1, "frame {id}: {g:?}");
+            }
+        }
     }
 }

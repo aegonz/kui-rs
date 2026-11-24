@@ -8,7 +8,9 @@
 //!   worker is kept until the process ends, after every file is written.
 //! - **Frame thread** ([`GlyphCore`]): the scene's frames (no bars, no
 //!   crosshair), the window's glyph counters read once after each apply
-//!   and differenced into the frame's record, and the landing frames: the
+//!   and differenced into the frame's record (the window does not count
+//!   its glyph records, a scan of every delta: the headless scene test
+//!   checks that no run is transformed), and the landing frames: the
 //!   renderer's glyph waker signals the frame thread's wake slot with a
 //!   Paint wake, as kui-app's window does, and the core asks for a frame
 //!   while a landing waits.
@@ -316,7 +318,6 @@ impl GlyphCore {
                 as kui-app's window does",
             "atlas": atlas_json,
             "wait_times_buckets": wait_buckets,
-            "transformed_runs": now.transformed_runs - first.transformed_runs,
             "costs": GLYPH_COSTS,
             "summary": &summary,
         });
