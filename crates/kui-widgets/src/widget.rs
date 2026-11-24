@@ -161,9 +161,10 @@ impl<C: Component> Root<C> {
         self.look
     }
 
-    /// Give the window's root, a `Root<C>`, the look `look` (from
-    /// [`crate::Theme::install`]): [`Self::set_look_of`] the window's
-    /// root.
+    /// Give the window's root, a `Root<C>`, the look `look` (the root
+    /// scope's, [`crate::Themes::look`], from the handle
+    /// [`crate::Theme::install`] returns): [`Self::set_look_of`] the
+    /// window's root.
     pub fn set_look(lease: &mut Lease<'_>, look: Look) -> bool {
         let root = lease.root();
         Self::set_look_of(lease, root, look)

@@ -155,7 +155,7 @@ mod tests {
 
     use super::*;
     use crate::cells::Local;
-    use crate::phase::Config;
+    use crate::phase::{Config, DemandClass, Untracked};
 
     crate::state! {
         struct Count {
@@ -166,6 +166,14 @@ mod tests {
     crate::state! {
         struct Log {
             last: Local<u64>,
+        }
+    }
+
+    crate::state! {
+        /// The palette writes a reducer made, untracked: counting them
+        /// marks nothing, so the write alone asks for the frame.
+        struct Writes {
+            made: Untracked<u64>,
         }
     }
 
@@ -189,12 +197,12 @@ mod tests {
     /// `first` (the argument), and counts the writes made.
     fn paint_slots(
         cx: &mut ActionCx<'_>,
-        st: StateId<Count>,
+        st: StateId<Writes>,
         entries: [PaletteEntry; 2],
         first: u16,
     ) {
         if cx.set_palette(first, &entries).is_ok() {
-            cx.update(st, |count, marks| count.n.edit(marks, |n| *n += 1));
+            cx.update(st, |writes, _| *writes.made.get_mut() += 1);
         }
     }
 
@@ -203,7 +211,9 @@ mod tests {
         let mut phases = Phases::new(Config::default(), || {}, ());
         let mut delta = FrameDelta::new();
         phases.frame(false, &mut delta);
-        let st = phases.lease().insert_state(|cx| Count { n: cx.local(0) });
+        let st = phases.lease().insert_state(|_| Writes {
+            made: Untracked::new(0),
+        });
         phases.frame(false, &mut delta);
         delta.reset();
         assert!(!phases.wants_frame(), "the control: nothing waits");
@@ -216,7 +226,18 @@ mod tests {
         let action = Action::new(st, [entry, other], paint_slots);
         phases.lease().fire(&action, 3);
         assert!(phases.wants_frame(), "a palette write asks for a frame");
+        assert_eq!(
+            phases.pending_class(),
+            DemandClass::Paint,
+            "of Paint's class"
+        );
+        let visited = phases.visits().nodes_visited();
         phases.frame(false, &mut delta);
+        assert_eq!(
+            phases.visits().nodes_visited(),
+            visited,
+            "it visits no node"
+        );
         let writes = delta.palette_writes();
         assert_eq!(writes.len(), 1);
         assert_eq!((writes[0].first, writes[0].count), (3, 2));
@@ -225,7 +246,11 @@ mod tests {
         // Past the last slot: refused, nothing written or asked for.
         let mut lease = phases.lease();
         lease.fire(&action, u16::MAX);
-        assert_eq!(*lease.state(st).unwrap().n.get(&lease), 1, "one write made");
+        assert_eq!(
+            *lease.state(st).unwrap().made.get(&lease),
+            1,
+            "one write made"
+        );
         assert!(!phases.wants_frame(), "a refused write asks for nothing");
     }
 

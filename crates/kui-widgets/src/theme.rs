@@ -438,8 +438,8 @@ impl Scheme {
     /// # Panics
     ///
     /// When `token` is not a chrome token, or `value` breaks its opacity
-    /// class ([`Token::is_opaque`]): a `const` or `static` scheme does
-    /// not build.
+    /// class ([`Token::is_opaque`]) or has an alpha outside 0-1: a
+    /// `const` or `static` scheme does not build.
     #[must_use]
     pub const fn with(mut self, token: Token, value: Srgb) -> Self {
         assert!(
@@ -447,7 +447,7 @@ impl Scheme {
             "a scheme gives the chrome tokens only"
         );
         assert!(
-            value.alpha >= 0.0 && token.is_opaque() == value.is_opaque(),
+            value.alpha >= 0.0 && value.alpha <= 1.0 && token.is_opaque() == value.is_opaque(),
             "a value breaks its token's opacity class"
         );
         self.chrome[token as usize] = value;
@@ -493,7 +493,8 @@ impl Palette {
     /// # Panics
     ///
     /// When `token` is not one a palette gives, or `value` breaks its
-    /// opacity class: a `const` or `static` palette does not build.
+    /// opacity class or has an alpha outside 0-1: a `const` or `static`
+    /// palette does not build.
     #[must_use]
     pub const fn with(mut self, token: Token, value: Srgb) -> Self {
         assert!(
@@ -501,7 +502,7 @@ impl Palette {
             "a palette gives the accent family's own tokens only"
         );
         assert!(
-            value.alpha >= 0.0 && token.is_opaque() == value.is_opaque(),
+            value.alpha >= 0.0 && value.alpha <= 1.0 && token.is_opaque() == value.is_opaque(),
             "a value breaks its token's opacity class"
         );
         self.dark[acc(token)] = value;

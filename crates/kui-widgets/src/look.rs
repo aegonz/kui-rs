@@ -35,13 +35,17 @@ impl PartialEq for RecipeRef {
     }
 }
 
-/// A layout in a scope's cell, compared by address as [`RecipeRef`].
+/// A layout in a scope's cell, compared by address, then by value.
+///
+/// A feel whose part has another static of the same room (as
+/// [`Feel::fits`] compares a part's finishes) measures nothing. Six
+/// compares a part, on a feel switch alone.
 #[derive(Debug, Clone, Copy)]
 pub struct LayoutRef(pub &'static Layout);
 
 impl PartialEq for LayoutRef {
     fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self.0, other.0)
+        std::ptr::eq(self.0, other.0) || *self.0 == *other.0
     }
 }
 
@@ -99,10 +103,10 @@ impl Scope {
     }
 
     /// Hold `feel`: write only the cells whose recipe or layout is another
-    /// (by address), each write marking its readers in the lanes they read
-    /// it in, so Paint re-runs on the readers of a changed recipe and
-    /// Measure on those of a changed layout alone. The feel it holds
-    /// already writes nothing and compares nothing.
+    /// ([`RecipeRef`], [`LayoutRef`]), each write marking its readers in
+    /// the lanes they read it in, so Paint re-runs on the readers of a
+    /// changed recipe and Measure on those of a changed layout alone. The
+    /// feel it holds already writes nothing and compares nothing.
     pub(crate) fn hold(&mut self, marks: &mut Marks, feel: &'static Feel) {
         if std::ptr::eq(*self.feel.get_mut(), feel) {
             return;

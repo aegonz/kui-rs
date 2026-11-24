@@ -1,37 +1,6 @@
 //! [`Themes`]: a window's registered schemes, palettes and feels, its
-//! scopes, and the switches between them (ADR-055).
-//!
-//! **Switches.** A scheme or palette switch is a palette write: every
-//! ambient block, and each fixed accent block on a scheme switch, is
-//! written again, so it re-records nothing and runs no lane; the next
-//! frame publishes the range and the renderer repaints whole. A feel
-//! switch writes the cells of each scope that follows the window's feel,
-//! and only the cells whose recipe or layout is another, by address
-//! ([`crate::Scope`]): Paint re-runs on the readers of a changed recipe,
-//! Measure on the readers of a changed layout, and nothing else runs.
-//!
-//! **Where from.** Each switch takes a [`ThemeWrite`]: the app's lease, a
-//! handler's (`cx.lease()`), or a reducer's [`ActionCx`], so a button's
-//! click switches a theme through an [`Action`] ([`Themes::feel_action`]
-//! and its siblings). A switch allocates nothing once the window is warm
-//! (`tests/allocations.rs`): the registry's vectors grow only when
-//! something is registered.
-//!
-//! **Scopes.** [`Themes::add_scope`] makes another scope, holding its own
-//! feel or following the window's; a view names a subtree under its look
-//! with [`crate::Ui::look`]. Fixed blocks ([`Themes::fixed_chrome`],
-//! [`Themes::fixed_accent`]) keep a subtree's colours apart from the
-//! window's scheme or palette, through [`Look::with_chrome`] and
-//! [`Look::with_accent`]. An accent block is keyed by its palette and the
-//! scheme it is solved under, since its ink and its translucent tokens
-//! follow the scheme: either may be the window's.
-//!
-//! **The layer background.** It is the scheme's [`Token::Bg`]
-//! ([`Themes::layer_background`]), which the app passes as kui-app's
-//! `WindowOptions::background` at startup. A scheme switch writes the
-//! palette. The window's clear colour follows the scheme once the
-//! renderer takes it from the `Bg` slot, which it does before the light
-//! scheme lands.
+//! scopes, and the switches between them (ADR-055). The overview is on
+//! [`Themes`], which the crate exports.
 
 use kui_core::phase::{Action, ActionCx, Lease, Marks, StateId, Untracked};
 use kui_records::{PaletteEntry, PaletteRangeError};
@@ -238,7 +207,42 @@ impl Registry {
 
 /// A window's themes, installed by [`Theme::install`]: a `Copy` handle
 /// that registers schemes, palettes and feels, makes scopes and fixed
-/// blocks, and switches what the window holds.
+/// blocks, and switches what the window holds (ADR-055).
+///
+/// **Switches.** A scheme or palette switch is a palette write: every
+/// ambient block, and each fixed accent block on a scheme switch, is
+/// written again, so it re-records nothing and runs no lane; the next
+/// frame publishes the range and the renderer repaints whole. A feel
+/// switch writes the cells of each scope that follows the window's feel,
+/// and only the cells whose recipe or layout is another (a recipe by
+/// address, a layout by value; [`crate::Scope`]): Paint re-runs on the
+/// readers of a changed recipe, Measure on the readers of a changed
+/// layout, and nothing else runs.
+///
+/// **Where from.** Each switch takes a [`ThemeWrite`]: the app's lease, a
+/// handler's (`cx.lease()`), or a reducer's [`ActionCx`], so a button's
+/// click switches a theme through an [`Action`] ([`Self::feel_action`]
+/// and its siblings). A switch allocates nothing once the window is warm
+/// (`tests/allocations.rs`): the registry's vectors grow only when
+/// something is registered.
+///
+/// **Scopes.** [`Self::add_scope`] makes another scope, holding its own
+/// feel or following the window's; a view names a subtree under its look
+/// with [`crate::Ui::look`]. Fixed blocks ([`Self::fixed_chrome`],
+/// [`Self::fixed_accent`]) keep a subtree's colours apart from the
+/// window's scheme or palette, through [`Look::with_chrome`] and
+/// [`Look::with_accent`]. An accent block is keyed by its palette and the
+/// scheme it is solved under, since its ink and its translucent tokens
+/// follow the scheme: either may be the window's.
+///
+/// **The layer background.** It is the scheme's [`Token::Bg`]
+/// ([`Self::layer_background`]), which the app passes as kui-app's
+/// `WindowOptions::background` at startup. A scheme switch writes the
+/// palette. The window's clear colour follows the scheme once the
+/// renderer takes it from the `Bg` slot, which it does before the light
+/// scheme lands.
+///
+/// [`Token::Bg`]: crate::Token::Bg
 ///
 /// ```
 /// use kui_core::phase::{Config, Phases};
@@ -347,22 +351,39 @@ impl Themes {
     }
 
     /// The scheme the window holds.
+    ///
+    /// # Panics
+    ///
+    /// When the window's themes were removed.
     pub fn scheme(self, lease: &Lease<'_>) -> SchemeId {
         self.read(lease).scheme
     }
 
     /// The palette the window holds.
+    ///
+    /// # Panics
+    ///
+    /// When the window's themes were removed.
     pub fn palette(self, lease: &Lease<'_>) -> PaletteId {
         self.read(lease).palette
     }
 
     /// The feel the window holds (scopes with a feel of their own aside).
+    ///
+    /// # Panics
+    ///
+    /// When the window's themes were removed.
     pub fn feel(self, lease: &Lease<'_>) -> FeelId {
         self.read(lease).feel
     }
 
     /// The window's layer background: the held scheme's [`Token::Bg`]
     /// ([`Scheme::layer_background`]).
+    ///
+    ///
+    /// # Panics
+    ///
+    /// When the window's themes were removed.
     ///
     /// [`Token::Bg`]: crate::Token::Bg
     pub fn layer_background(self, lease: &Lease<'_>) -> Color {
@@ -374,9 +395,10 @@ impl Themes {
     /// again. No record is written again and no lane runs; the window's
     /// clear colour follows once the renderer takes it from the `Bg`
     /// slot. Returns whether it changed anything: false for the scheme
-    /// held, or an id not registered.
+    /// held, an id not registered, or when the window's themes were
+    /// removed (as for each switch).
     pub fn set_scheme(self, w: &mut impl ThemeWrite, scheme: SchemeId) -> bool {
-        let Some((chrome, accent)) = self.with(w, |reg| {
+        let Some((chrome, accent)) = self.try_with(w, |reg| {
             if usize::from(scheme.0) >= reg.schemes.len() || reg.scheme == scheme {
                 return None;
             }
@@ -395,7 +417,7 @@ impl Themes {
     /// fixed accent block in the window's palette again, as
     /// [`Self::set_scheme`] writes. Returns whether it changed anything.
     pub fn set_palette(self, w: &mut impl ThemeWrite, palette: PaletteId) -> bool {
-        let Some(accent) = self.with(w, |reg| {
+        let Some(accent) = self.try_with(w, |reg| {
             if usize::from(palette.0) >= reg.palettes.len() || reg.palette == palette {
                 return None;
             }
@@ -425,7 +447,7 @@ impl Themes {
     /// whether the window's feel changed: false for the feel held, or an
     /// id not registered.
     pub fn set_feel(self, w: &mut impl ThemeWrite, feel: FeelId) -> bool {
-        let Some(held) = self.with(w, |reg| {
+        let Some(held) = self.try_with(w, |reg| {
             let held = *reg.feels.get(usize::from(feel.0))?;
             if reg.feel == feel {
                 return None;
@@ -478,7 +500,7 @@ impl Themes {
         let Some(id) = scope.scope_id().filter(|&id| id != self.root) else {
             return false;
         };
-        let Some(held) = self.with(w, |reg| {
+        let Some(held) = self.try_with(w, |reg| {
             let target = feel.unwrap_or(reg.feel);
             let held = *reg.feels.get(usize::from(target.0))?;
             let scoped = reg.scopes.iter_mut().find(|scoped| scoped.id == id)?;
@@ -503,7 +525,7 @@ impl Themes {
         let Some(id) = scope.scope_id().filter(|&id| id != self.root) else {
             return false;
         };
-        let found = self.with(lease, |reg| {
+        let found = self.try_with(lease, |reg| {
             let at = reg.scopes.iter().position(|scoped| scoped.id == id)?;
             reg.scopes.remove(at);
             Some(())
@@ -517,7 +539,7 @@ impl Themes {
     /// strip). The same scheme again gives the same block. `None` for an
     /// id not registered, or when no room is left below [`APP_SLOTS`].
     pub fn fixed_chrome(self, w: &mut impl ThemeWrite, scheme: SchemeId) -> Option<ChromeBlock> {
-        let (block, entries) = self.with(w, |reg| {
+        let (block, entries) = self.try_with(w, |reg| {
             let held = reg.schemes.get(usize::from(scheme.0))?.entries();
             let found = reg.fixed.iter().find_map(|fixed| match *fixed {
                 Fixed::Chrome { block, scheme: s } if s == scheme => Some(block),
@@ -560,7 +582,7 @@ impl Themes {
         if palette.is_none() && under.is_none() {
             return Some(AccentBlock::AMBIENT);
         }
-        let (block, entries) = self.with(w, |reg| {
+        let (block, entries) = self.try_with(w, |reg| {
             let known = palette.is_none_or(|p| usize::from(p.0) < reg.palettes.len())
                 && under.is_none_or(|s| usize::from(s.0) < reg.schemes.len());
             if !known {
@@ -615,6 +637,17 @@ impl Themes {
     fn with<R>(self, w: &mut impl ThemeWrite, f: impl FnOnce(&mut Registry) -> R) -> R {
         w.update(self.state, |state, _| f(state.reg.get_mut()))
             .expect("the window's themes")
+    }
+
+    /// Run `f` on the registry; `None` when the window's themes were
+    /// removed, as a reducer's [`Self::of`] finds them gone.
+    fn try_with<R>(
+        self,
+        w: &mut impl ThemeWrite,
+        f: impl FnOnce(&mut Registry) -> Option<R>,
+    ) -> Option<R> {
+        w.update(self.state, |state, _| f(state.reg.get_mut()))
+            .flatten()
     }
 
     /// The registry, read with a lease.
