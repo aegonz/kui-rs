@@ -999,6 +999,14 @@ impl TextEngine {
         self.shape_invocations
     }
 
+    /// Shape plans this engine's font system built: one each time a shape
+    /// used a face, script and features whose plan it did not hold. After
+    /// [`Self::prewarm`], a declared style builds none.
+    #[cfg(test)]
+    pub(crate) const fn shape_plans_built(&self) -> u64 {
+        self.fonts.shape_plans_built()
+    }
+
     /// Shapes the cache evicted to make room for others: a label whose
     /// shape was evicted shapes again on its next measure or paint, in a
     /// frame that may change no text (a resize drag's new widths).
@@ -2571,6 +2579,166 @@ mod tests {
                 "{style:?}: nothing fits 0 px"
             );
             assert_same_layout(zero, &fresh(&library, text, &style, 1.0, Some(0.0)), "0 px");
+        }
+    }
+
+    /// F-321's scene: a terminal's four faces (here Tuffy, Tuffy with
+    /// numeric shaping, Plex and Plex italic), each drawing letters and
+    /// figures, need eight shape plans.
+    fn four_faces() -> (FontLibrary, [FontSpec; 4]) {
+        use crate::style::{FontStyle, FontWeight};
+        let library = bundled()
+            .font_data(TUFFY)
+            .font_data(PLEX)
+            .font_data(PLEX_ITALIC)
+            .default_family("Tuffy")
+            .build();
+        let plex = Some(FontFamily::intern("IBM Plex Sans"));
+        let tuffy = FontSpec::new(None, FontWeight::Normal);
+        let specs = [
+            tuffy,
+            FontSpec {
+                shaping: TextShaping::Numeric,
+                ..tuffy
+            },
+            FontSpec::new(plex, FontWeight::Normal),
+            FontSpec {
+                style: FontStyle::Italic,
+                ..FontSpec::new(plex, FontWeight::Normal)
+            },
+        ];
+        (library, specs)
+    }
+
+    /// One frame of a scene: a new line in each style, so each shape misses
+    /// the shape cache. Returns the plans the frame built.
+    fn scene_frame(engine: &mut TextEngine, specs: &[FontSpec], frame: usize) -> u64 {
+        let before = engine.shape_plans_built();
+        for (index, spec) in specs.iter().enumerate() {
+            let line = format!("AAPL {}.{index:02} +1.{}%", 180 + frame, frame % 10);
+            let _ = engine.shape_style(&line, &spec.text_style(), None, 2.0);
+        }
+        engine.shape_plans_built() - before
+    }
+
+    /// After its prewarm, an engine builds no shape plan inside a frame of
+    /// four faces. A font system keeping cosmic-text's 6 plans rebuilds
+    /// them every frame: the eight plans cycle through six slots first in,
+    /// first out, so each is gone by its next use.
+    #[test]
+    fn a_four_face_frame_builds_no_shape_plan() {
+        let (library, specs) = four_faces();
+        let mut engine = TextEngine::new(&library);
+        let report = engine.prewarm(&specs);
+        assert_eq!(report.shape_plans(), 8, "four faces, letters and figures");
+        let built: Vec<u64> = (0..4)
+            .map(|frame| scene_frame(&mut engine, &specs, frame))
+            .collect();
+        assert_eq!(built, [0; 4], "an engine keeps all eight plans");
+        assert_eq!(shapes(&engine), 4 + 16, "every line missed the cache");
+
+        let mut six = TextEngine::new(&library);
+        six.fonts.set_shape_plan_limit(6);
+        let _ = six.prewarm(&specs);
+        let built: Vec<u64> = (0..4)
+            .map(|frame| scene_frame(&mut six, &specs, frame))
+            .collect();
+        assert_eq!(built, [8; 4], "six plans: each frame rebuilds all eight");
+    }
+
+    /// Scenes in host fonts: the default family (a variable `.SF NS` on the
+    /// owner's Mac, whose weights shared their plans when measured) and
+    /// Menlo, each at normal and bold, which fit cosmic-text's 6 plans;
+    /// then the same with the default family's tabular figures (numeric
+    /// shaping) added, which need 8.
+    #[cfg(target_os = "macos")]
+    fn host_scenes() -> [(&'static str, FontLibrary, Vec<FontSpec>); 2] {
+        use crate::style::FontWeight;
+        let menlo = Some(FontFamily::intern("Menlo"));
+        let four = vec![
+            FontSpec::new(None, FontWeight::Normal),
+            FontSpec::new(None, FontWeight::Bold),
+            FontSpec::new(menlo, FontWeight::Normal),
+            FontSpec::new(menlo, FontWeight::Bold),
+        ];
+        let mut five = four.clone();
+        five.push(FontSpec {
+            shaping: TextShaping::Numeric,
+            ..FontSpec::new(None, FontWeight::Normal)
+        });
+        [
+            ("host, 4 styles", FontLibrary::builder().build(), four),
+            ("host, 5 styles", FontLibrary::builder().build(), five),
+        ]
+    }
+
+    /// The scenes' text cost per frame, with an engine's plan limit and
+    /// with cosmic-text's 6, in alternating rounds: the fewest instructions
+    /// the frame loop's thread retired (macOS) and the fastest wall time of
+    /// any round. Timing, so ignored: run it in release with
+    /// `--ignored --nocapture`.
+    #[test]
+    #[ignore = "timing: run in release with --ignored --nocapture"]
+    fn scene_frame_costs() {
+        let (library, specs) = four_faces();
+        scene_frame_costs_of("bundled, 4 styles", &library, &specs);
+        #[cfg(target_os = "macos")]
+        for (name, library, specs) in host_scenes() {
+            scene_frame_costs_of(name, &library, &specs);
+        }
+    }
+
+    /// The calling thread's instructions retired so far (macOS; 0
+    /// elsewhere).
+    fn thread_instructions() -> u64 {
+        #[cfg(target_os = "macos")]
+        {
+            kui_counters::cpu::CpuReading::end().thread_instructions
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            0
+        }
+    }
+
+    fn scene_frame_costs_of(name: &str, library: &FontLibrary, specs: &[FontSpec]) {
+        use std::time::{Duration, Instant};
+        const FRAMES: usize = 2_000;
+        const ROUNDS: usize = 7;
+        let limits = [6, crate::SHAPE_PLAN_CACHE_LIMIT];
+        let mut fastest = [Duration::MAX; 2];
+        let mut fewest = [u64::MAX; 2];
+        let mut built = [0; 2];
+        let mut kept = 0;
+        for _ in 0..ROUNDS {
+            for (index, limit) in limits.into_iter().enumerate() {
+                let mut engine = TextEngine::new(library);
+                engine.fonts.set_shape_plan_limit(limit);
+                let _ = engine.prewarm(specs);
+                let before = engine.shape_plans_built();
+                let counted = thread_instructions();
+                let started = Instant::now();
+                for frame in 0..FRAMES {
+                    let _ = scene_frame(&mut engine, specs, frame);
+                }
+                let elapsed = started.elapsed();
+                let instructions = thread_instructions() - counted;
+                fewest[index] = fewest[index].min(instructions / FRAMES as u64);
+                fastest[index] = fastest[index].min(elapsed / FRAMES as u32);
+                built[index] = engine.shape_plans_built() - before;
+                if limit == crate::SHAPE_PLAN_CACHE_LIMIT {
+                    kept = engine.shape_plans_built();
+                }
+            }
+        }
+        for (index, limit) in limits.into_iter().enumerate() {
+            println!(
+                "{name} ({kept} plans), limit {limit:>2}: {:.1} plans built, {} instructions, \
+                 {:?} per frame",
+                built[index] as f64 / FRAMES as f64,
+                fewest[index],
+                fastest[index],
+            );
         }
     }
 }
