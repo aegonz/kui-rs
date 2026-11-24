@@ -427,9 +427,9 @@ impl TextEngine {
     /// width.
     ///
     /// The width is whole so a measure and a paint that hand it the same
-    /// pixels share one key ([`WidthKey::Px`]) and one shape: logical
-    /// widths multiplied by a fractional scale come back an ulp off, and
-    /// an ellipsis label that fits would be cut.
+    /// pixels share one key and one shape: logical widths multiplied by a
+    /// fractional scale come back an ulp off, and an ellipsis label that
+    /// fits would be cut.
     ///
     /// A hit hashes the text once, takes no lock, allocates nothing and
     /// shapes nothing. A miss shapes once.

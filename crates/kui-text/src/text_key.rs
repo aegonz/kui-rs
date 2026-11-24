@@ -32,7 +32,7 @@ pub(crate) fn ellipsis_truncates(style: &TextStyle) -> bool {
 
 /// The width lane of a [`TextKey`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum WidthKey {
+pub(crate) enum WidthKey {
     /// Shaped without a width: unbounded requests, single-line text that
     /// does not truncate, and every width a fitting label serves.
     Unbounded,
@@ -43,8 +43,8 @@ pub enum WidthKey {
     Px(u32),
 }
 
-/// The widest width, in device pixels, the [`WidthKey::Px`] lane keeps:
-/// past it `px as f32` is no longer exact, and a request is unbounded.
+/// The widest width, in device pixels, a shape is keyed on: past it
+/// `px as f32` is no longer exact, and a request is unbounded.
 pub const MAX_EXACT_PX: u32 = 1 << 24;
 
 impl WidthKey {
@@ -89,7 +89,7 @@ impl WidthKey {
 /// attribute added to the key costs a hit nothing to compare (a hit
 /// compares keys twice: [`crate::TextEngine`]'s cache finds, then marks).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TextKey {
+pub(crate) struct TextKey {
     /// The content's hash, then every word below but `width`, hashed when
     /// the key was made. It stands in for the content's hash in equality:
     /// with the other words equal, it is a one-to-one function of that hash
@@ -213,7 +213,7 @@ impl TextKey {
     /// shaping input can be left out of the key by accident. The family is
     /// an interned id, so the content is the only string hashed.
     #[must_use]
-    pub fn scaled_px(
+    pub(crate) fn scaled_px(
         content: &str,
         style: &TextStyle,
         max_width_px: Option<u32>,
@@ -286,13 +286,13 @@ impl TextKey {
 
     /// This key's width lane.
     #[must_use]
-    pub const fn width(&self) -> WidthKey {
+    pub(crate) const fn width(&self) -> WidthKey {
         self.width
     }
 
     /// This key in another width lane.
     #[must_use]
-    pub const fn with_width(mut self, width: WidthKey) -> Self {
+    pub(crate) const fn with_width(mut self, width: WidthKey) -> Self {
         self.width = width;
         self
     }

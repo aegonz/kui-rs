@@ -1,17 +1,20 @@
-//! Per-thread text counters: shape requests.
+//! Text counters: shape requests.
 //!
-//! Always on, with no feature gate. Counted per thread, so a test's
-//! reading holds only its own work while other tests shape on other
-//! runner threads: a process-wide counter would mix them.
+//! An engine counts its own shapes ([`crate::TextEngine::counters`]). Tests
+//! also count them per thread (`TextCounters::this_thread`), so a test's
+//! reading holds only its own work while other tests shape on other runner
+//! threads: a process-wide counter would mix them. The thread's count is
+//! built only in tests, so no shape outside them pays its write.
 
+#[cfg(test)]
 use std::cell::Cell;
 
+#[cfg(test)]
 thread_local! {
     static SHAPE_INVOCATIONS: Cell<u64> = const { Cell::new(0) };
 }
 
-/// Text work done by one thread ([`Self::this_thread`]) or by one engine
-/// ([`crate::TextEngine::counters`]).
+/// Text work done by one engine ([`crate::TextEngine::counters`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TextCounters {
     /// Shape requests: one per `TextBuffer` built. An engine shapes on a
@@ -20,10 +23,11 @@ pub struct TextCounters {
     pub shape_invocations: u64,
 }
 
+#[cfg(test)]
 impl TextCounters {
     /// The calling thread's totals since the thread started.
     #[must_use]
-    pub fn this_thread() -> Self {
+    pub(crate) fn this_thread() -> Self {
         Self {
             shape_invocations: SHAPE_INVOCATIONS.with(Cell::get),
         }
@@ -31,7 +35,7 @@ impl TextCounters {
 
     /// The work done between `earlier` and `self`, saturating at zero.
     #[must_use]
-    pub const fn since(self, earlier: Self) -> Self {
+    pub(crate) const fn since(self, earlier: Self) -> Self {
         Self {
             shape_invocations: self
                 .shape_invocations
@@ -40,8 +44,10 @@ impl TextCounters {
     }
 }
 
-/// Count one shape request on the calling thread. `TextBuffer::with_flags`
-/// calls it (and `TextBuffer::new` through it); nothing else shapes.
+/// Count one shape request on the calling thread, in tests.
+/// `TextBuffer::with_flags` calls it (and `TextBuffer::new` through it);
+/// nothing else shapes.
+#[cfg(test)]
 pub(crate) fn note_shape() {
     SHAPE_INVOCATIONS.with(|count| count.set(count.get() + 1));
 }
