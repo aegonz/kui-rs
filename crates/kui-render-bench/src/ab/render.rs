@@ -15,7 +15,10 @@
 //! every frame is drawn in its damaged rects (the grid ticks' mostly are
 //! not: their 100 scattered rewrites cover most of the target); then the
 //! 2,000 glyph labels ticking (200 labels rewritten a frame), on the root
-//! row and on a turned one.
+//! row and on a turned one; then the two floors (F-320): an empty scene
+//! drawn whole, a frame's fixed cost, and the composite alone onto a
+//! drawable, nothing drawn into the target. Both are mostly wgpu's, so a
+//! wgpu or vendored-patch bump shows its cost on their rows.
 //!
 //! The grid workloads moved here from kui-ab with their names, frame counts
 //! and readings, so they outlive the old core. The host's and the state
@@ -30,6 +33,8 @@ use super::measure::{Mark, Tally};
 use super::{Tool, cells, host, plant};
 use crate::acceptance::{Drawn, SceneRun};
 use crate::scenes::MakeGrid;
+use crate::scenes::composite::CompositeOnly;
+use crate::scenes::empty::EmptyScene;
 use crate::scenes::glyphs::{GlyphLabels, GlyphStyle};
 use crate::scenes::lines::LineGrid;
 use crate::scenes::list::{ListScene, ListSize, ListStyle};
@@ -42,7 +47,7 @@ const FRAMES: u64 = 240;
 
 /// The workloads: a name, its scene, the phase each frame runs, and how
 /// its frames are drawn (`render_full`, or `render`).
-const RUNS: [(&str, MakeGrid, Phase, Drawn); 13] = [
+const RUNS: [(&str, MakeGrid, Phase, Drawn); 14] = [
     (
         "render/rrect_tick",
         || Box::new(QuadGrid::with_style(GridSize::K145, QuadStyle::Rounded)),
@@ -121,7 +126,16 @@ const RUNS: [(&str, MakeGrid, Phase, Drawn); 13] = [
         Phase::Tick,
         Drawn::Whole,
     ),
+    (
+        "render/empty_full",
+        || Box::new(EmptyScene::new()),
+        Phase::Static,
+        Drawn::Whole,
+    ),
 ];
+
+/// The composite alone ([`CompositeOnly`]), after [`RUNS`].
+const COMPOSITE_ONLY: &str = "render/composite_only";
 
 /// `kui-render-bench ab`.
 pub const TOOL: Tool = Tool {
@@ -141,6 +155,7 @@ fn names() -> Vec<String> {
         .into_iter()
         .chain(cells::NAMES)
         .chain(RUNS.iter().map(|(name, _, _, _)| *name))
+        .chain([COMPOSITE_ONLY])
         .map(str::to_owned)
         .collect()
 }
@@ -164,7 +179,10 @@ fn run(selectors: &[String]) -> Vec<WorkloadRun> {
         .into_iter()
         .filter(|(name, _, _, _)| selects(selectors, name))
         .map(|(name, grid, phase, drawn)| run_one(name, grid, phase, drawn));
-    host.chain(cells).chain(render).collect()
+    let composite = std::iter::once(COMPOSITE_ONLY)
+        .filter(|name| selects(selectors, name))
+        .map(run_composite);
+    host.chain(cells).chain(render).chain(composite).collect()
 }
 
 /// Run one workload: a window of kui-render on its own device drawing
@@ -237,6 +255,34 @@ fn run_one(name: &str, grid: MakeGrid, phase: Phase, drawn: Drawn) -> WorkloadRu
     tally.into_run(name.to_owned(), TOOL.is_advisory(name))
 }
 
+/// Run [`COMPOSITE_ONLY`] as [`run_one`] runs a scene: [`WARMUP`] and
+/// [`FRAMES`] frames, each started once the last has completed (that wait
+/// outside the measured interval), each the encoder, the composite,
+/// `finish` and the submit on this thread.
+///
+/// # Panics
+///
+/// Without a GPU adapter, or when a frame does not complete.
+fn run_composite(name: &str) -> WorkloadRun {
+    let shared = DeviceShared::new(&DeviceOptions::from_env())
+        .unwrap_or_else(|error| panic!("{error}: {name} needs a GPU adapter"));
+    let mut run = CompositeOnly::new(&shared);
+    for _ in 0..WARMUP {
+        run.wait();
+        run.frame();
+    }
+    let mut tally = Tally::default();
+    for _ in 0..FRAMES {
+        run.wait();
+        let before = Mark::start();
+        run.frame();
+        let after = Mark::end();
+        tally.add(before, after, 1, 1);
+    }
+    run.wait();
+    tally.into_run(name.to_owned(), TOOL.is_advisory(name))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -286,7 +332,9 @@ mod tests {
                 "render/lines_damaged_tick",
                 "render/list_2k_damaged_row",
                 "render/glyphs_tick",
-                "render/glyphs_turned_tick"
+                "render/glyphs_turned_tick",
+                "render/empty_full",
+                "render/composite_only"
             ]
         );
         // The shaping resize alone is advisory, and it is a workload.
