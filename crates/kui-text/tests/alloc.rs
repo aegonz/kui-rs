@@ -464,3 +464,172 @@ fn hit_costs() {
         println!("hit, {lane}: {best:.1} ns");
     }
 }
+
+/// Percentiles of `times` (sorted here): the median, the 99th, the 99.9th
+/// and the largest, in nanoseconds.
+fn spread(times: &mut [u32]) -> [u32; 4] {
+    times.sort_unstable();
+    let at = |permille: usize| times[(times.len() - 1) * permille / 1_000];
+    [at(500), at(990), at(999), times[times.len() - 1]]
+}
+
+/// What a hit costs with the engine's cache full: 10,000 entries, read in
+/// an order that strides across them, so each hit finds its entry, its
+/// text and its shape out of the nearest caches, as a full frame's texts
+/// do. Lanes: no width, one entry per text; a width the texts fit,
+/// served from their unbounded entries; widths the texts wrap at and the
+/// label is cut at, each text with its unbounded entry and its own (5,000
+/// texts). Every timed lookup hits, moves its entry to the newest end and
+/// allocates nothing. Timing, so ignored: run it in release with
+/// `--ignored --nocapture`.
+#[test]
+#[ignore = "timing: run in release with --ignored --nocapture"]
+fn full_cache_hit_costs() {
+    use std::time::Instant;
+
+    const REPEATS: usize = 7;
+    const ROUNDS: usize = 20;
+    let library = FontLibrary::builder()
+        .system_fonts(SystemFonts::None)
+        .font_data(TUFFY)
+        .default_family("Tuffy")
+        .build();
+    let plain = TextStyle::default();
+    let label = TextStyle::default().single_line();
+    // Name, style, width, texts, whether the texts' unbounded entries are
+    // made first, and whether the unbounded entry serves the width.
+    for (lane, style, width, count, unbounded_first, shared) in [
+        ("no width", plain, None, 10_000, false, false),
+        ("fits (1,000 px)", plain, Some(1_000), 10_000, false, true),
+        ("wraps (30 px)", plain, Some(30), 5_000, true, false),
+        ("label cut (40 px)", label, Some(40), 5_000, true, false),
+    ] {
+        let texts: Vec<String> = (0..count)
+            .map(|index| format!("PX {:.2}", 100.0 + index as f64 * 0.37))
+            .collect();
+        // A stride prime to the count: each text once a round, its
+        // neighbours far apart.
+        let order: Vec<&String> = (0..count)
+            .map(|index| &texts[(index * 7_919) % count])
+            .collect();
+        let mut engine = TextEngine::new(&library);
+        let warm = allocations();
+        if unbounded_first {
+            for text in &texts {
+                black_box(engine.shape_style(text, &style, None, 1.0));
+            }
+        }
+        for text in &texts {
+            black_box(engine.shape_style(text, &style, width, 1.0));
+        }
+        assert!(
+            allocations() > warm,
+            "anchor: {lane}: the counter sees the misses allocate"
+        );
+        assert_eq!(
+            engine.evictions(),
+            0,
+            "anchor: {lane}: the cache holds them all"
+        );
+        let made = engine.shape_invocations();
+        let expected = count * (1 + usize::from(unbounded_first));
+        assert_eq!(made, expected as u64, "anchor: {lane}: one shape per entry");
+        let before = allocations();
+        let mut best = f64::MAX;
+        for _ in 0..REPEATS {
+            let started = Instant::now();
+            for _ in 0..ROUNDS {
+                for text in &order {
+                    black_box(
+                        engine
+                            .shape_style(black_box(text), &style, width, 1.0)
+                            .width(),
+                    );
+                }
+            }
+            let per_hit = started.elapsed().as_nanos() as f64 / (ROUNDS * count) as f64;
+            best = best.min(per_hit);
+        }
+        assert_eq!(
+            engine.shape_invocations(),
+            made,
+            "{lane}: every lookup hits"
+        );
+        assert_eq!(allocations() - before, 0, "{lane}: a hit allocates nothing");
+        if shared {
+            for text in &texts {
+                black_box(engine.shape_style(text, &style, None, 1.0));
+            }
+            assert_eq!(
+                engine.shape_invocations(),
+                made,
+                "anchor: {lane}: the width was served from the unbounded entries"
+            );
+        }
+        black_box(engine.shape_style("one more text", &style, width, 1.0));
+        assert_eq!(engine.evictions(), 1, "anchor: {lane}: the cache was full");
+        println!("full-cache hit, {lane}: {best:.1} ns ({count} texts)");
+    }
+}
+
+/// What a miss costs with the engine's cache full, so each miss also
+/// evicts the least recently used shape: the median, 99th and 99.9th
+/// percentile and the largest of 300,000 misses one by one, and the
+/// misses over 20 and 50 µs. A miss is the shaping, the entry's text and
+/// the table's insert. The engine's table does not rehash within these
+/// misses: `engine::tests::a_full_cache_rehashes_rarely` counts and times
+/// its rehashes. A table crowded toward room for only its capacity would,
+/// about every 218,000 misses. Timing, so ignored: run it in release with `--ignored
+/// --nocapture`.
+#[test]
+#[ignore = "timing: run in release with --ignored --nocapture"]
+fn full_cache_miss_costs() {
+    use std::fmt::Write as _;
+    use std::time::Instant;
+
+    const MISSES: usize = 300_000;
+    let library = FontLibrary::builder()
+        .system_fonts(SystemFonts::None)
+        .font_data(TUFFY)
+        .default_family("Tuffy")
+        .build();
+    let plain = TextStyle::default();
+    let mut engine = TextEngine::new(&library);
+    let mut text = String::new();
+    let mut tick = 0_u64;
+    let mut next = |text: &mut String| {
+        tick += 1;
+        text.clear();
+        write!(text, "AAPL {}.{:02} +1.3%", 100 + tick / 100, tick % 100).expect("a String");
+    };
+    // Fill the cache: misses until the first eviction.
+    while engine.evictions() == 0 {
+        next(&mut text);
+        black_box(engine.shape_style(&text, &plain, None, 1.0));
+    }
+    let shapes = engine.shape_invocations();
+    let mut times = Vec::with_capacity(MISSES);
+    for _ in 0..MISSES {
+        next(&mut text);
+        let started = Instant::now();
+        black_box(engine.shape_style(black_box(&text), &plain, None, 1.0));
+        times.push(u32::try_from(started.elapsed().as_nanos()).unwrap_or(u32::MAX));
+    }
+    assert_eq!(
+        engine.shape_invocations() - shapes,
+        MISSES as u64,
+        "anchor: every request misses"
+    );
+    assert_eq!(
+        engine.evictions(),
+        MISSES as u64 + 1,
+        "anchor: every miss evicts"
+    );
+    let over = |ns: u32| times.iter().filter(|&&time| time > ns).count();
+    let (over_20, over_50) = (over(20_000), over(50_000));
+    let [median, p99, p999, max] = spread(&mut times);
+    println!(
+        "full-cache miss, no width: median {median} ns, p99 {p99} ns, p99.9 {p999} ns, \
+         max {max} ns; {over_20} over 20 us, {over_50} over 50 us ({MISSES} misses)"
+    );
+}
