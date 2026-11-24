@@ -68,6 +68,11 @@ struct TargetIvars {
     rate: Arc<RateFollower>,
 }
 
+const _: () = assert!(
+    align_of::<TargetIvars>() <= 8,
+    "objc2 0.6 registers no ivars aligned past 8 bytes"
+);
+
 define_class!(
     // SAFETY: NSObject has no subclassing requirements, and LinkTarget does
     // not implement Drop.
@@ -407,6 +412,16 @@ mod tests {
     fn near(actual: Duration, expected: Duration) {
         let gap = actual.abs_diff(expected);
         assert!(gap < Duration::from_micros(1), "{actual:?} vs {expected:?}");
+    }
+
+    /// The link target's class registers: objc2 checks its ivars' layout
+    /// there, and an ivar aligned past 8 bytes panics at a link's first
+    /// install.
+    #[test]
+    fn the_link_target_class_registers_with_its_ivars() {
+        use objc2_06::ClassType;
+        let class = super::LinkTarget::class();
+        assert!(class.instance_size() >= size_of::<super::TargetIvars>());
     }
 
     #[test]
