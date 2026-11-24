@@ -83,19 +83,26 @@ impl WidthKey {
 /// word, that hash mixed with the width lane. So a lookup, and a second
 /// lookup in another lane, hash no field again; the owned engine's cache
 /// passes the word through as the hash.
+///
+/// The fields are held packed, as the words they were hashed as: equality
+/// compares five words and the width, whatever the fields are, so a shape
+/// attribute added to the key costs a hit nothing to compare (a hit
+/// compares keys twice: [`crate::TextEngine`]'s cache finds, then marks).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TextKey {
-    /// The content's hash, then every field below but `width` packed into
-    /// four words, hashed when the key was made. It stands in for the
-    /// content's hash in equality: with the other fields equal, it is a
-    /// one-to-one function of that hash on a 64-bit target (the content's
-    /// hash is the first word, each FxHasher step adds a word and
-    /// multiplies by an odd constant, and its finish rotates), so two keys
-    /// are equal exactly when their content hashes and fields are.
+    /// The content's hash, then every word below but `width`, hashed when
+    /// the key was made. It stands in for the content's hash in equality:
+    /// with the other words equal, it is a one-to-one function of that hash
+    /// on a 64-bit target (the content's hash is the first word, each
+    /// FxHasher step adds a word and multiplies by an odd constant, and its
+    /// finish rotates), so two keys are equal exactly when their content
+    /// hashes and fields are.
     base_hash: u64,
-    content_len: u32,
-    font_size_bits: u32,
-    shape: ShapeAttrsKey,
+    /// The content's length in bytes, and the font size at the shaping
+    /// scale's bits above it.
+    sized: u64,
+    /// The shape attributes, packed ([`ShapeAttrsKey::words`]).
+    shape: [u64; 3],
     width: WidthKey,
 }
 
@@ -144,15 +151,16 @@ impl Hasher for KeyHasher {
 /// Builds [`KeyHasher`]s.
 pub(crate) type KeyHashBuilder = std::hash::BuildHasherDefault<KeyHasher>;
 
-/// [`ShapeAttrs`] as key fields, letter spacing at the shaping scale. The
-/// family is its id, 0 for none, so it packs into 32 bits of a hashed word
-/// ([`Self::words`]) rather than an `Option` discriminant and the id.
+/// [`ShapeAttrs`] as a key's fields, letter spacing at the shaping scale,
+/// before the key packs them ([`Self::words`]). The family is its id, 0
+/// for none, so it packs into 32 bits of a word rather than an `Option`
+/// discriminant and the id.
 ///
 /// `unhinted` is the hinting flag the engine's shape gives its glyphs
 /// ([`crate::raster::hinting`]): it follows the scale, not only the size
 /// the key holds, so 10 px at 2x and 20 px at 1x, one size in device
 /// pixels, are two shapes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 struct ShapeAttrsKey {
     family: u32,
     letter_spacing_bits: u32,
@@ -167,8 +175,10 @@ struct ShapeAttrsKey {
 
 impl ShapeAttrsKey {
     /// The fields packed into three words, no two fields sharing a bit:
-    /// three hasher steps where one per field took eight. Destructured
-    /// without `..`, so a field added and not packed does not compile.
+    /// three hasher steps where one per field took eight, and three
+    /// compares where one per field took nine ([`TextKey`] holds the
+    /// words). Destructured without `..`, so a field added and not packed
+    /// does not compile.
     fn words(self) -> [u64; 3] {
         let Self {
             family,
@@ -236,6 +246,7 @@ impl TextKey {
         let content_hash = content_hasher.finish();
         let content_len = u32::try_from(content.len()).unwrap_or(u32::MAX);
         let font_size_bits = (font_size * scale).to_bits();
+        let sized = u64::from(content_len) | (u64::from(font_size_bits) << 32);
         let shape = ShapeAttrsKey {
             family: family.map_or(0, FontFamily::id),
             letter_spacing_bits: (letter_spacing * scale).to_bits(),
@@ -246,17 +257,17 @@ impl TextKey {
             shaping: shaping as u8,
             overflow: overflow as u8,
             unhinted: !crate::raster::hinting(scale, font_size * scale).is_empty(),
-        };
+        }
+        .words();
         let mut base_hasher = FxHasher::default();
         base_hasher.write_u64(content_hash);
-        base_hasher.write_u64(u64::from(content_len) | (u64::from(font_size_bits) << 32));
-        for word in shape.words() {
+        base_hasher.write_u64(sized);
+        for word in shape {
             base_hasher.write_u64(word);
         }
         Self {
             base_hash: base_hasher.finish(),
-            content_len,
-            font_size_bits,
+            sized,
             shape,
             width: WidthKey::Unbounded,
         }
