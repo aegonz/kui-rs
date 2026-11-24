@@ -935,6 +935,19 @@ impl Tree {
     /// parent's Measure and Place. Returns the old data.
     fn set_parent_data(&mut self, node: NodeId, data: ParentData) -> Result<ParentData, NodeError> {
         let parent = self.table.node(node).ok_or(NodeError::Stale)?.parent();
+        Ok(self.give_data(node, parent, data))
+    }
+
+    /// [`Self::set_parent_data`] for a mounted `node` whose parent the
+    /// caller knows: a reconcile's naming call, which holds the child it
+    /// named, so the write looks nothing up (F-369). Returns the old data.
+    #[inline]
+    fn give_data(&mut self, node: NodeId, parent: Option<NodeId>, data: ParentData) -> ParentData {
+        debug_assert_eq!(
+            self.table.node(node).map(NodeRef::parent),
+            Some(parent),
+            "the data's node is mounted under the parent given"
+        );
         let old = std::mem::replace(&mut self.entries[node.index() as usize].data, data);
         if old != data
             && !self.planted_no_data_mark()
@@ -945,7 +958,7 @@ impl Tree {
             dirty(&mut self.table, &mut self.work, parent, MEASURE);
             dirty(&mut self.table, &mut self.work, parent, PLACE);
         }
-        Ok(old)
+        old
     }
 
     /// Replace `node`'s flags but the ones fixed at mount
