@@ -13,12 +13,15 @@
 use std::ops::Deref;
 
 use kui_core::cells::Local;
-use kui_core::phase::{CursorCx, EventCx, Lease, Rd, StateId, Untracked, lane::Lane};
+use kui_core::phase::{
+    CursorCx, EventCx, Lease, Marks, Rd, StateCx, StateId, Untracked, lane::Lane,
+};
 use kui_records::Paint;
 use kui_types::Color;
 
 use crate::feel::{FINISHES, Feel, Finish, Layout, PARTS, Part, Recipe};
 use crate::theme::{self, Block, Palette, Scheme, Token};
+use crate::themes::Themes;
 
 /// A recipe in a scope's cell: compared by address, since a cell write
 /// compares by `PartialEq` and recipes are `'static` and interned, so one
@@ -76,6 +79,43 @@ impl Scope {
     pub fn feel(&self, lease: &Lease<'_>) -> &'static Feel {
         self.feel.get(lease)
     }
+
+    /// A scope's cells holding `feel`'s recipes and layouts.
+    pub(crate) fn new(cx: &mut StateCx<'_, Self>, feel: &'static Feel) -> Self {
+        Self {
+            paint: (0..PARTS * FINISHES)
+                .map(|i| {
+                    cx.local(RecipeRef(
+                        feel.recipe(Part::ALL[i / FINISHES], Finish::ALL[i % FINISHES]),
+                    ))
+                })
+                .collect(),
+            layout: Part::ALL
+                .iter()
+                .map(|&part| cx.local(LayoutRef(feel.recipe(part, Finish::Neutral).layout)))
+                .collect(),
+            feel: Untracked::new(feel),
+        }
+    }
+
+    /// Hold `feel`: write only the cells whose recipe or layout is another
+    /// (by address), each write marking its readers in the lanes they read
+    /// it in, so Paint re-runs on the readers of a changed recipe and
+    /// Measure on those of a changed layout alone. Returns the cells
+    /// written.
+    pub(crate) fn hold(&mut self, marks: &mut Marks, feel: &'static Feel) -> u32 {
+        let mut written = 0;
+        for (i, cell) in self.paint.iter_mut().enumerate() {
+            let recipe = feel.recipe(Part::ALL[i / FINISHES], Finish::ALL[i % FINISHES]);
+            written += u32::from(cell.set(marks, RecipeRef(recipe)));
+        }
+        for (cell, &part) in self.layout.iter_mut().zip(&Part::ALL) {
+            let layout = feel.recipe(part, Finish::Neutral).layout;
+            written += u32::from(cell.set(marks, LayoutRef(layout)));
+        }
+        *self.feel.get_mut() = feel;
+        written
+    }
 }
 
 /// A widget's look: the scope whose feel it draws, and its palette blocks.
@@ -115,6 +155,54 @@ impl Look {
     /// Its scope, read in `rd`: no edge, its cells' reads record theirs.
     pub fn read<'f, L: Lane>(self, rd: &Rd<'f, L>) -> &'f Scope {
         rd.state(self.scope())
+    }
+
+    /// The look of scope `scope` with the ambient blocks.
+    pub(crate) const fn of(scope: StateId<Scope>) -> Self {
+        Self {
+            scope: Some(scope),
+            chrome: Block::CHROME,
+            accent: Block::ACCENT,
+        }
+    }
+
+    /// Its scope's state, if it has one.
+    pub(crate) const fn scope_id(self) -> Option<StateId<Scope>> {
+        self.scope
+    }
+
+    /// This look with its chrome tokens resolved in `chrome` (a fixed
+    /// block from [`Themes::fixed_chrome`], or [`Block::CHROME`]).
+    #[must_use]
+    pub const fn with_chrome(mut self, chrome: Block) -> Self {
+        self.chrome = chrome;
+        self
+    }
+
+    /// This look with its accent tokens resolved in `accent` (a fixed
+    /// block from [`Themes::fixed_accent`], or [`Block::ACCENT`]).
+    #[must_use]
+    pub const fn with_accent(mut self, accent: Block) -> Self {
+        self.accent = accent;
+        self
+    }
+
+    /// This look with the scope of `scope` (another look, from
+    /// [`Themes::add_scope`]), keeping its own blocks.
+    #[must_use]
+    pub const fn with_scope_of(mut self, scope: Self) -> Self {
+        self.scope = scope.scope;
+        self
+    }
+
+    /// The block its chrome tokens resolve in.
+    pub const fn chrome(self) -> Block {
+        self.chrome
+    }
+
+    /// The block its accent tokens resolve in.
+    pub const fn accent(self) -> Block {
+        self.accent
     }
 
     /// The palette slot `token` resolves to in this look's blocks.
@@ -209,45 +297,17 @@ impl Theme {
     }
 
     /// Install it in a window: write the chrome and accent blocks into
-    /// the palette and insert the root scope. Returns the root's look,
-    /// which [`crate::Root::set_look`] gives the window's root.
+    /// the palette, insert the root scope, and register the scheme,
+    /// palette and feel as the window's first ([`Themes`]). The root's
+    /// look is [`Themes::look`], which [`crate::Root::set_look`] gives the
+    /// window's root; the handle registers more and switches them.
     ///
     /// # Panics
     ///
     /// When the feel does not fit ([`Feel::fits`]): a part over its cap
     /// would draw past its widgets' reserves on the frame path. Never for
     /// the built-in blocks, which fit below [`theme::APP_SLOTS`].
-    pub fn install(&self, lease: &mut Lease<'_>) -> Look {
-        assert!(
-            self.feel.fits(),
-            "the feel {:?} draws past a part's cap, splits a part's layout across its finishes, \
-             or gives a focus ring a layer that is not a ring",
-            self.feel.name
-        );
-        lease
-            .set_palette(Block::CHROME.base(), &self.scheme.entries())
-            .expect("the chrome block fits the palette");
-        lease
-            .set_palette(Block::ACCENT.base(), &self.palette.entries(&self.scheme))
-            .expect("the accent block fits the palette");
-        let feel = self.feel;
-        let scope = lease.insert_state(|cx| Scope {
-            paint: (0..PARTS * FINISHES)
-                .map(|i| {
-                    let recipe = feel.recipe(Part::ALL[i / FINISHES], Finish::ALL[i % FINISHES]);
-                    cx.local(RecipeRef(recipe))
-                })
-                .collect(),
-            layout: Part::ALL
-                .iter()
-                .map(|&part| cx.local(LayoutRef(feel.recipe(part, Finish::Neutral).layout)))
-                .collect(),
-            feel: Untracked::new(feel),
-        });
-        Look {
-            scope: Some(scope),
-            chrome: Block::CHROME,
-            accent: Block::ACCENT,
-        }
+    pub fn install(&self, lease: &mut Lease<'_>) -> Themes {
+        Themes::install(self, lease)
     }
 }

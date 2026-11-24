@@ -228,7 +228,7 @@ pub mod prelude {
     pub use kui_core::phase::{Rd, lane};
     pub use kui_widgets::{Component, Root, Ui};
     // The theme a window installs and the key button (kui-widgets).
-    pub use kui_widgets::{Button, Feel, Finish, Palette, Scheme, Theme};
+    pub use kui_widgets::{Button, Feel, Finish, Palette, Scheme, Theme, Themes};
     // The containers a view lays its nodes out in, how they align and fit
     // their children, and a child's place in its parent's layout
     // (kui-core).

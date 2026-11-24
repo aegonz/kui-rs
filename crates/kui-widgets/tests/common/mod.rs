@@ -13,6 +13,7 @@ use kui_core::input::{
 };
 use kui_core::layout::{EdgeInsets, Flex, Size, SizedBox};
 use kui_core::node::{MountSpec, NodeFlags, NodeId, NodeKind, RecordReserve, SegmentSpec};
+use kui_core::phase::Lease;
 use kui_core::phase::{Action, ActionCx, Body, Config, PaintCx, Phases, Rd, StateId, lane};
 use kui_core::visits::Visits;
 use kui_oracle::{Item, OracleFrame, Scene};
@@ -20,8 +21,8 @@ use kui_records::{
     DashEntry, DeltaCapacity, FrameDelta, KindId, PaletteEntry, QuadRec, RowLocal, RowResolved,
 };
 use kui_widgets::{
-    Button, ButtonBody, Component, Finish, Interaction, Part, PartDraw, Root, State, Theme, Ui,
-    Widget, WidgetProps, paint_part,
+    Button, ButtonBody, Component, Finish, Interaction, Look, Part, PartDraw, Root, State, Theme,
+    Themes, Ui, Widget, WidgetProps, paint_part,
 };
 
 /// The keys' action: a click appends the key's id.
@@ -119,6 +120,9 @@ kui_core::state! {
         /// layout.
         pub free: Local<Vec<Spec>>,
         pub swatches: Local<Vec<Swatch>>,
+        /// Keys named in the column under another look, when there is
+        /// one, before the loose keys, which take the column's look.
+        pub scoped: Local<(Option<Look>, Vec<Spec>)>,
         /// The ids clicked, in order.
         pub clicks: Local<Vec<u32>>,
     }
@@ -157,6 +161,18 @@ impl Component for Screen {
                         ui.add(swatch);
                     });
                 }
+                if let (Some(look), keys) = rd.local(&model.scoped) {
+                    ui.look(*look, |ui| {
+                        for key in keys {
+                            ui.key(u64::from(key.id)).sized(fixed, |ui| {
+                                let button = Button::new(Action::new(st, key.id, clicked))
+                                    .finish(key.finish)
+                                    .enabled(key.enabled);
+                                ui.add(button);
+                            });
+                        }
+                    });
+                }
                 for key in rd.local(&model.free) {
                     let button = Button::new(Action::new(st, key.id, clicked))
                         .finish(key.finish)
@@ -190,6 +206,8 @@ pub struct Window {
     pending: Pending,
     pub st: StateId<Model>,
     pub theme: Theme,
+    /// The installed themes (`None` for a bare window).
+    pub themes: Option<Themes>,
     pub scale: f32,
     rows: usize,
 }
@@ -198,16 +216,34 @@ impl Window {
     /// A window of `keys` and `swatches` under `theme`, at `scale`, its
     /// first frame run.
     pub fn new(theme: &Theme, keys: &[Spec], swatches: &[Swatch], scale: f32) -> Self {
-        Self::make(theme, true, keys, swatches, scale)
+        Self::make(theme, true, keys, swatches, scale, |_, _, _| {})
     }
 
     /// A window of `keys` whose root keeps the bare look: no theme
     /// installed, its first frame run.
     pub fn bare(theme: &Theme, keys: &[Spec]) -> Self {
-        Self::make(theme, false, keys, &[], 1.0)
+        Self::make(theme, false, keys, &[], 1.0, |_, _, _| {})
     }
 
-    fn make(theme: &Theme, install: bool, keys: &[Spec], swatches: &[Swatch], scale: f32) -> Self {
+    /// A window of `keys` under `theme`, with `setup` run on its lease,
+    /// its themes and its model after the install and before its first
+    /// frame (registrations, switches, scoped keys).
+    pub fn with_setup(
+        theme: &Theme,
+        keys: &[Spec],
+        setup: impl FnOnce(&mut Lease<'_>, Themes, StateId<Model>),
+    ) -> Self {
+        Self::make(theme, true, keys, &[], 1.0, setup)
+    }
+
+    fn make(
+        theme: &Theme,
+        install: bool,
+        keys: &[Spec],
+        swatches: &[Swatch],
+        scale: f32,
+        setup: impl FnOnce(&mut Lease<'_>, Themes, StateId<Model>),
+    ) -> Self {
         let config = Config {
             nodes: 256,
             rows: 64,
@@ -226,6 +262,7 @@ impl Window {
             keys: cx.local(keys.to_vec()),
             free: cx.local(Vec::new()),
             swatches: cx.local(swatches.to_vec()),
+            scoped: cx.local((None, Vec::new())),
             // Room for every test's clicks: a click allocates nothing.
             clicks: cx.local(Vec::with_capacity(1024)),
         });
@@ -235,16 +272,22 @@ impl Window {
             .expect("the root")
             .component
             .0 = Some(st);
-        if install {
-            let look = theme.install(&mut lease);
-            assert!(Root::<Screen>::set_look(&mut lease, look), "a Root<Screen>");
-        }
+        let themes = install.then(|| {
+            let themes = theme.install(&mut lease);
+            assert!(
+                Root::<Screen>::set_look(&mut lease, themes.look()),
+                "a Root<Screen>"
+            );
+            setup(&mut lease, themes, st);
+            themes
+        });
         let mut window = Self {
             phases,
             delta: FrameDelta::with_capacity(DELTA),
             pending: Pending::new(),
             st,
             theme: *theme,
+            themes,
             scale,
             rows,
         };
@@ -267,6 +310,36 @@ impl Window {
         self.phases
             .lease()
             .update(self.st, |model, marks| model.free.set(marks, free));
+        self.frame()
+    }
+
+    /// One frame; its visits and the palette writes it published, each
+    /// as its first slot and entries.
+    pub fn frame_palette(&mut self) -> (Visits, Vec<(u32, Vec<PaletteEntry>)>) {
+        let before = self.phases.visits();
+        self.phases.frame(false, &mut self.delta);
+        let writes = self
+            .delta
+            .palette_writes()
+            .iter()
+            .map(|write| (write.first, self.delta.palette_entries(write).to_vec()))
+            .collect();
+        self.delta.reset();
+        self.phases.rehover(Instant::now());
+        (self.phases.visits().since(before), writes)
+    }
+
+    /// The installed themes.
+    pub fn themes(&self) -> Themes {
+        self.themes.expect("a themed window")
+    }
+
+    /// Name `keys` under `look` (`None`: none), then a frame.
+    pub fn set_scoped(&mut self, look: Option<Look>, keys: &[Spec]) -> Visits {
+        let keys = keys.to_vec();
+        self.phases.lease().update(self.st, |model, marks| {
+            model.scoped.set(marks, (look, keys))
+        });
         self.frame()
     }
 

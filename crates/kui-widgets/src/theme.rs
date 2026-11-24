@@ -174,9 +174,12 @@ pub const ACCENT_TOKENS: usize = Token::Clear as usize - CHROME_TOKENS;
 /// from them and the scheme.
 const PALETTE_TOKENS: usize = Token::AccentPressLo as usize - CHROME_TOKENS;
 
-/// The first palette slot an app's own colours may use: the theme's two
-/// ambient blocks and slot 0 fit below it.
-pub const APP_SLOTS: u16 = 256;
+/// The first palette slot an app's own colours may use.
+///
+/// Slot 0, the theme's two ambient blocks and its fixed blocks
+/// ([`crate::Themes::fixed_chrome`]) fit below it: room for four fixed
+/// chrome blocks or many more accent ones.
+pub const APP_SLOTS: u16 = 512;
 
 const _: () = assert!(1 + CHROME_TOKENS + ACCENT_TOKENS <= APP_SLOTS as usize);
 
@@ -421,6 +424,35 @@ impl Scheme {
     pub fn entries(&self) -> [PaletteEntry; CHROME_TOKENS] {
         std::array::from_fn(|i| entry(self.chrome[i], self.chrome[token_at(i).backdrop() as usize]))
     }
+
+    /// A scheme named `name` with this one's values, to change with
+    /// [`Self::with`]: an app's variant, registered with
+    /// [`crate::Themes::add_scheme`].
+    pub const fn derive(&self, name: &'static str) -> Self {
+        Self { name, ..*self }
+    }
+
+    /// This scheme with `value` for chrome token `token`. The tokens a
+    /// built-in scheme mixes from this one keep their values.
+    ///
+    /// # Panics
+    ///
+    /// When `token` is not a chrome token, or `value` breaks its opacity
+    /// class ([`Token::is_opaque`]): a `const` or `static` scheme does
+    /// not build.
+    #[must_use]
+    pub const fn with(mut self, token: Token, value: Srgb) -> Self {
+        assert!(
+            !token.is_accent() && !matches!(token, Token::Clear),
+            "a scheme gives the chrome tokens only"
+        );
+        assert!(
+            value.alpha >= 0.0 && token.is_opaque() == value.is_opaque(),
+            "a value breaks its token's opacity class"
+        );
+        self.chrome[token as usize] = value;
+        self
+    }
 }
 
 /// A palette: the accent family. It holds the dark row; a light row comes
@@ -446,6 +478,35 @@ impl Palette {
             Srgb::hex(0x12_08_04),
         ],
     };
+
+    /// A palette named `name` with this one's values, to change with
+    /// [`Self::with`]: an app's variant, registered with
+    /// [`crate::Themes::add_palette`].
+    pub const fn derive(&self, name: &'static str) -> Self {
+        Self { name, ..*self }
+    }
+
+    /// This palette with `value` for `token`, one of the accent tokens a
+    /// palette gives ([`Token::Accent`] to [`Token::AccentInk`]); the
+    /// rest of its block is derived from them.
+    ///
+    /// # Panics
+    ///
+    /// When `token` is not one a palette gives, or `value` breaks its
+    /// opacity class: a `const` or `static` palette does not build.
+    #[must_use]
+    pub const fn with(mut self, token: Token, value: Srgb) -> Self {
+        assert!(
+            token.is_accent() && acc(token) < PALETTE_TOKENS,
+            "a palette gives the accent family's own tokens only"
+        );
+        assert!(
+            value.alpha >= 0.0 && token.is_opaque() == value.is_opaque(),
+            "a value breaks its token's opacity class"
+        );
+        self.dark[acc(token)] = value;
+        self
+    }
 
     /// The accent block's values with `scheme`: the palette's own and
     /// those derived from them and the scheme.
@@ -504,6 +565,14 @@ impl Block {
     pub const fn base(self) -> u16 {
         self.0
     }
+
+    /// The block from slot `base`.
+    pub(crate) const fn at(base: u16) -> Self {
+        Self(base)
+    }
+
+    /// The first slot after the ambient blocks: where fixed blocks go.
+    pub(crate) const FIXED: u16 = Self::ACCENT.0 + ACCENT_TOKENS as u16;
 }
 
 /// An accent token's index in its block.

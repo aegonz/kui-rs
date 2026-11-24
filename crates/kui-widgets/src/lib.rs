@@ -80,8 +80,8 @@
 //! let theme = Theme::new(Scheme::DARK_TITANIUM, Palette::PERSIMMON, Feel::RUBBER);
 //! let mut phases = Phases::new(Config::default(), || {}, Root::new(Form));
 //! let mut lease = phases.lease();
-//! let look = theme.install(&mut lease);
-//! assert!(Root::<Form>::set_look(&mut lease, look));
+//! let themes = theme.install(&mut lease);
+//! assert!(Root::<Form>::set_look(&mut lease, themes.look()));
 //! ```
 
 #![forbid(unsafe_code)]
@@ -94,6 +94,7 @@ mod look;
 #[cfg(feature = "metrics")]
 pub mod metrics;
 pub mod theme;
+mod themes;
 mod ui;
 mod widget;
 
@@ -107,5 +108,6 @@ pub use feel::{Feel, Finish, Part, PartDraw, Recipe, State, paint_part};
 pub use key::key_at;
 pub use look::{LayoutRef, Look, RecipeRef, Scope, Theme, Themed, WidgetInput, WidgetProps};
 pub use theme::{Block, Palette, Scheme, Token};
+pub use themes::{FeelId, PaletteId, SchemeId, ThemeState, ThemeWrite, Themes};
 pub use ui::{Next, Ui};
 pub use widget::{Component, Root, View, Widget};
