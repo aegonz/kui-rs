@@ -547,9 +547,19 @@ pub enum Event<'a> {
     Enter,
     /// The pointer left the node, or the window.
     Leave,
-    /// The capture this node holds, or else the press it handled, is over
-    /// without its up: the OS took the pointer, the window lost key focus,
-    /// or the press's target unmounted. The up that follows is swallowed.
+    /// A press this node holds is over without its release: the node lets
+    /// go, with no activation, and hears nothing more of that press.
+    /// - The pointer's press, when the node holds its capture, or else
+    ///   handled it: the OS took the pointer, the window lost key focus, or
+    ///   the press's target unmounted (once another node took the capture,
+    ///   that node), and the up that follows is swallowed.
+    /// - The pointer's capture this node holds, when another node takes
+    ///   it: the up goes to that node.
+    /// - A key's first down the node handled, when the window lost key focus:
+    ///   the key's repeats and release are swallowed until it is pressed
+    ///   afresh.
+    ///
+    /// A node holding both when the window loses key focus hears it once.
     Cancel,
     /// The node took key focus: keys come to it first. `by` is what moved
     /// it there:

@@ -57,7 +57,16 @@
 //! that handled the press: when the OS takes the pointer
 //! ([`Input::Cancel`]), when the window loses key focus with a button down
 //! ([`Input::Blur`]), and when the press's target unmounts. It ends the
-//! capture, and the ups of the buttons held then are swallowed.
+//! capture, and the ups of the buttons held then are swallowed. A captor
+//! that another node takes the pointer from (at a drag's start or a long
+//! press) hears it then, since its up goes to the new captor; from then on
+//! the press is the new captor's: a later cancel passes the old one over,
+//! a drag that follows starts at the new captor, and only the new captor's
+//! unmount cancels the press. When the window loses key focus, each node that handled
+//! a key's first down whose release has not come hears it too, once (a
+//! node the pointer's cancel reached included), and the rest of that
+//! press, its repeats and its release, is swallowed until the key is
+//! pressed afresh.
 //!
 //! **Focus.** A down focuses the deepest [`NodeFlags::FOCUSABLE`] node
 //! among its target's ancestors (the target first, `POINTER` or not),
@@ -189,10 +198,11 @@
 //! frame that rebound any `CURSOR` node to unequal props, hovered or not
 //! (a rebind costs a flags read until one sets the flag); with no captor
 //! and no `CURSOR` node on the chain, none. A key or button press stores
-//! one flag for the ring's advice. Nothing here allocates once the chain,
-//! the scan's path, the focus and gesture paths and the index's stack have
-//! held as many entries as they hold now; the chain and the paths hold 64
-//! from the start, and the stack 256.
+//! one flag for the ring's advice, and a key's press or release scans the
+//! keys held, at most 8. Nothing here allocates once the chain, the scan's
+//! path, the focus and gesture paths and the index's stack have held as
+//! many entries as they hold now; the chain and the paths hold 64 from the
+//! start, the stack 256, and the keys held their 8 for good.
 
 use std::any::Any;
 use std::time::{Duration, Instant};
@@ -215,6 +225,8 @@ use crate::visits::Visits;
 
 /// Nodes the hover chain and the scan's path hold before they allocate.
 const DEPTH: usize = 64;
+/// Keys held at once: the list never grows past them ([`Phases::hold`]).
+const KEYS_HELD: usize = 8;
 
 /// How far a press moves, in points, before it is a drag.
 const SLOP: f32 = 4.0;
@@ -378,7 +390,8 @@ pub(super) struct InputState {
     buttons: u8,
     /// The buttons whose next up is swallowed: held through a cancel.
     swallow: u8,
-    /// The first down's target, while a button is held.
+    /// The first down's target, while a button is held; the captor that
+    /// takes the pointer from another, from then on.
     press: Option<NodeId>,
     /// The node that handled that down.
     pressed_by: Option<NodeId>,
@@ -412,6 +425,11 @@ pub(super) struct InputState {
     /// cancel reaches them too.
     long_by: Option<NodeId>,
     drag_by: Option<NodeId>,
+    /// Each key whose press a node handled and whose release has not come,
+    /// with that node; or with none, a key held when the window lost key
+    /// focus, whose repeats and release are swallowed until it is pressed
+    /// afresh. One entry per key, the oldest first.
+    keys: Vec<(Key, Option<NodeId>)>,
     /// A gesture's target and its ancestors, each at its origin.
     path: Vec<Hop>,
     latch: Latch,
@@ -467,6 +485,7 @@ impl InputState {
             last_click: None,
             long_by: None,
             drag_by: None,
+            keys: Vec::with_capacity(KEYS_HELD),
             path: Vec::with_capacity(DEPTH),
             latch: Latch::Open,
             wheel_at: Point::ZERO,
@@ -636,6 +655,9 @@ impl<'a> EventCx<'a> {
     /// the rest of that sequence reaches no node. A captor that captures
     /// again ends nothing. If the cancel's handlers unmount this node, it
     /// takes nothing.
+    ///
+    /// Taking it from another captor sends that one [`Event::Cancel`],
+    /// since its up comes here now.
     pub const fn capture(&mut self) {
         if self.down {
             self.ask = Ask::Capture;
@@ -1061,9 +1083,6 @@ impl Phases {
             self.fire_due(stamp.os, now);
         }
         match *input {
-            Input::Key {
-                key, pressed: true, ..
-            } if !is_modifier(key) => self.input.key_modality = true,
             // Typed text, a composition and a command are keyboard use;
             // an unmark comes as often with a blur or a click.
             Input::Text { input, .. } if !matches!(input, TextInput::Unmark) => {
@@ -1200,9 +1219,12 @@ impl Phases {
                 self.end_latch(stamp, now);
             }
             Input::Blur { .. } => {
-                if self.input.buttons != 0 || self.input.captor.is_some() {
-                    self.cancel(stamp, now);
-                }
+                let reached = if self.input.buttons != 0 || self.input.captor.is_some() {
+                    self.cancel(stamp, now)
+                } else {
+                    [None; 3]
+                };
+                self.cancel_keys(reached, stamp, now);
                 self.unmark_owner(stamp, now);
             }
             Input::Key {
@@ -1213,6 +1235,9 @@ impl Phases {
                 command,
                 ..
             } => {
+                if self.swallowed(key, pressed, repeat) {
+                    return;
+                }
                 let event = Event::Key {
                     key,
                     pressed,
@@ -1221,9 +1246,10 @@ impl Phases {
                     text,
                     command,
                 };
-                let handled = self.key(&event, stamp, now);
+                let by = self.key(&event, stamp, now);
+                self.hold(key, pressed, repeat, by);
                 let back = modifiers == Modifiers::SHIFT;
-                if handled == Handled::No
+                if by.is_none()
                     && pressed
                     && key == Key::Named(NamedKey::Tab)
                     && (back || modifiers.is_empty())
@@ -1301,8 +1327,38 @@ impl Phases {
                 // The cancel's handlers may have unmounted the node.
                 live = self.tree.table.contains(node);
             }
-            if live {
-                self.input.captor = Some(node);
+            if live && let Some(old) = self.input.captor.replace(node).filter(|&old| old != node) {
+                // Its up goes to the new captor: the press is over for it,
+                // a later cancel of the press passes it over, and the press
+                // is the new captor's (its gestures go on from there, a drag
+                // after a long press starts there, and the old target's
+                // unmount no longer cancels it).
+                let input = &mut self.input;
+                for by in [
+                    &mut input.pressed_by,
+                    &mut input.long_by,
+                    &mut input.drag_by,
+                ] {
+                    if *by == Some(old) {
+                        *by = None;
+                    }
+                }
+                if input.press.is_some() {
+                    input.press = Some(node);
+                }
+                if let Some(gesture) = &mut input.gesture {
+                    gesture.target = node;
+                }
+                let hop = Hop {
+                    node: old,
+                    origin: self.origin_of(old),
+                };
+                self.deliver(hop, &Event::Cancel, stamp, now, false);
+                // The cancel's handlers may have unmounted the new captor,
+                // whose press is then over: the rest of it is swallowed.
+                if !self.tree.table.contains(node) {
+                    self.cancel(stamp, now);
+                }
             }
         }
         if out.release {
@@ -1313,8 +1369,9 @@ impl Phases {
     /// The press in progress ends without its up: [`Event::Cancel`] to the
     /// captor, or else to the node that handled the press, and to the nodes
     /// that handled its long press and its drag's start; its gestures end,
-    /// and the held buttons' ups are swallowed.
-    fn cancel(&mut self, stamp: Stamp, now: Instant) {
+    /// and the held buttons' ups are swallowed. Returns the nodes it sent
+    /// the cancel to.
+    fn cancel(&mut self, stamp: Stamp, now: Instant) -> [Option<NodeId>; 3] {
         // A captor that unmounted hears nothing: the node that handled the
         // press does.
         let table = &self.tree.table;
@@ -1340,6 +1397,67 @@ impl Phases {
         self.input.press = None;
         self.input.pressed_by = None;
         self.end_capture(stamp, now);
+        [to, long, drag]
+    }
+
+    /// The window lost key focus: [`Event::Cancel`] to each node holding a
+    /// key's press, once, unless the pointer's cancel `reached` it; the
+    /// rest of each press is swallowed.
+    fn cancel_keys(&mut self, reached: [Option<NodeId>; 3], stamp: Stamp, now: Instant) {
+        for i in 0..self.input.keys.len() {
+            let by = self.input.keys[i].1;
+            if let Some(node) = by
+                && !reached.contains(&by)
+                && !self.input.keys[..i].iter().any(|&(_, other)| other == by)
+            {
+                let hop = Hop {
+                    node,
+                    origin: self.origin_of(node),
+                };
+                self.deliver(hop, &Event::Cancel, stamp, now, false);
+            }
+        }
+        for (_, by) in &mut self.input.keys {
+            *by = None;
+        }
+    }
+
+    /// Whether a key input is the rest of a press the window's blur
+    /// cancelled: its repeats and its release are, and its release ends
+    /// that; a fresh press is not.
+    fn swallowed(&mut self, key: Key, pressed: bool, repeat: bool) -> bool {
+        let keys = &mut self.input.keys;
+        let Some(i) = keys.iter().position(|&(k, by)| k == key && by.is_none()) else {
+            return false;
+        };
+        if pressed && repeat {
+            return true;
+        }
+        keys.remove(i);
+        !pressed
+    }
+
+    /// Keep the node that handled `key`'s fresh press (`by`) until its
+    /// release. A repeat leaves the press with the node that handled its
+    /// first down; a fresh press or a release ends any earlier hold of the
+    /// key, and a fresh press a node handled is kept as the newest. The
+    /// list keeps the oldest first and never grows past [`KEYS_HELD`]: when
+    /// it is full, the oldest entry goes. A blur turns every hold into a
+    /// key held across it, so those are always the oldest, and go first.
+    fn hold(&mut self, key: Key, pressed: bool, repeat: bool, by: Option<NodeId>) {
+        if pressed && repeat {
+            return;
+        }
+        let keys = &mut self.input.keys;
+        if let Some(i) = keys.iter().position(|&(k, _)| k == key) {
+            keys.remove(i);
+        }
+        if pressed && by.is_some() {
+            if keys.len() == KEYS_HELD {
+                keys.remove(0);
+            }
+            keys.push((key, by));
+        }
     }
 
     /// End the capture, if any, and re-test the hover chain.
@@ -1876,28 +1994,36 @@ impl Phases {
 
     /// A key: to the focused node, then up its ancestors with `KEYS` until
     /// one handles it; with no focus, to the last root with `KEYS`.
-    fn key(&mut self, event: &Event<'_>, stamp: Stamp, now: Instant) -> Handled {
-        let Some(focus) = self.input.focus else {
-            let Some(node) = self.key_root() else {
-                return Handled::No;
-            };
+    /// Returns the node that handled it. A press other than a modifier's
+    /// is keyboard use.
+    fn key(&mut self, event: &Event<'_>, stamp: Stamp, now: Instant) -> Option<NodeId> {
+        if let Event::Key {
+            key, pressed: true, ..
+        } = *event
+            && !is_modifier(key)
+        {
+            self.input.key_modality = true;
+        }
+        if let Some(focus) = self.input.focus {
+            self.fill_focus_path(focus);
+            self.input.path.clone_from(&self.input.focus_path);
+            self.along(NodeFlags::KEYS, event, stamp, now, false).by
+        } else if let Some(node) = self.key_root() {
             let hop = Hop {
                 node,
                 origin: Point::ZERO,
             };
-            return self.deliver(hop, event, stamp, now, false).0;
-        };
-        self.fill_focus_path(focus);
-        self.input.path.clone_from(&self.input.focus_path);
-        if self
-            .along(NodeFlags::KEYS, event, stamp, now, false)
-            .by
-            .is_some()
-        {
-            Handled::Yes
+            let (handled, _) = self.deliver(hop, event, stamp, now, false);
+            (handled == Handled::Yes).then_some(node)
         } else {
-            Handled::No
+            None
         }
+    }
+
+    /// How many keys are held, and the room their list has.
+    #[cfg(test)]
+    pub(in crate::phase) fn keys_held(&self) -> (usize, usize) {
+        (self.input.keys.len(), self.input.keys.capacity())
     }
 
     /// The last root with `KEYS`.

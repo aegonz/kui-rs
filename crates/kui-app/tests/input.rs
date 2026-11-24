@@ -931,8 +931,9 @@ fn the_host_events_reach_the_board() {
             "board cancel",
             r#"board key Named(Enter) "x""#,
             "board leave",
+            "board cancel",
         ],
-        "the up after the cancel is swallowed"
+        "the up after the cancel is swallowed, and the focus loss cancels the key the board holds"
     );
     assert_eq!(step.visits.dispatches(), 7);
     assert_eq!(
