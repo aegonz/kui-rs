@@ -222,6 +222,27 @@ impl<'k> Ui<'k> {
         self.look
     }
 
+    /// Run `scope` with the nodes it names bound to `look`: another scope
+    /// ([`crate::Themes::add_scope`]) or other palette blocks
+    /// ([`Look::with_chrome`]). A builder call, not a node, so it adds no
+    /// box and moves no key; the look is in each node's props, so a
+    /// subtree whose look changes is rebound and re-reads.
+    #[inline]
+    pub fn look<R>(&mut self, look: Look, scope: impl FnOnce(&mut Self) -> R) -> R {
+        /// The builder under a look, and the look it had outside.
+        struct Looked<'u, 'k>(&'u mut Ui<'k>, Look);
+
+        impl Drop for Looked<'_, '_> {
+            fn drop(&mut self) {
+                self.0.look = self.1;
+            }
+        }
+
+        let outer = std::mem::replace(&mut self.look, look);
+        let looked = Looked(self, outer);
+        scope(&mut *looked.0)
+    }
+
     #[inline]
     const fn next(&mut self) -> Next<'_, 'k> {
         self.data(ParentData::NONE)

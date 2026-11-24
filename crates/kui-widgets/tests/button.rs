@@ -472,7 +472,7 @@ fn setting_the_roots_look_rebuilds_only_on_a_change() {
     assert_eq!(w.frame().lane(BUILD), 0, "the same look");
     let again = {
         let mut lease = w.phases.lease();
-        let again = THEME.install(&mut lease);
+        let again = THEME.install(&mut lease).look();
         assert!(Root::<common::Screen>::set_look(&mut lease, again));
         again
     };
@@ -520,7 +520,7 @@ fn an_overlay_root_takes_a_look() {
         before
     ));
     assert_eq!(w.frame().lane(BUILD), 0, "the same look");
-    let again = THEME.install(&mut w.phases.lease());
+    let again = THEME.install(&mut w.phases.lease()).look();
     assert!(Root::<Menu>::set_look_of(
         &mut w.phases.lease(),
         overlay,
