@@ -40,7 +40,7 @@ const WEIGHT_SHIFT: u32 = 16;
 /// | 3 | the x subpixel bin (bits 0-1), the y bin (bits 2-3), the raster flags (bits 4-11: synthesized italic, no hinting, pixel font), the variant (bits 12-15, 0 = coverage) and the weight (bits 16-31) |
 ///
 /// Equal keys raster to equal pixels. A key names its face by an index
-/// into its library's face table, which only grows, under a tag no other
+/// into its library's face table, which never changes, under a tag no other
 /// library has, so two libraries on one device never alias and a key is
 /// plain data: compare and hash it, or send its words.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

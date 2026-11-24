@@ -34,8 +34,8 @@ pub(crate) const GLYPH_BOUNDS_CAPACITY: usize = 7_168;
 
 /// An engine's raster boxes by glyph key ([`GlyphRasterizer::ink_box`]).
 ///
-/// It lives as long as its engine: an engine is rebuilt when its font
-/// library changes, so a key never outlives the face it names. It holds at
+/// It lives as long as its engine, which keeps one font library that never
+/// changes, so a key never outlives the face it names. It holds at
 /// most its capacity of keys: the miss that would pass it clears the map
 /// first, and later shapes measure their keys again. A shape keeps the ink
 /// box it was given, so a clear changes no shape already made.
