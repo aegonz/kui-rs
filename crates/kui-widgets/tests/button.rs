@@ -17,14 +17,15 @@ use kui_core::input::{
     Button as Pointer, CursorIcon, Event, Handled, Input, Key, Modifiers, NamedKey, Point, Stamp,
 };
 use kui_core::layout::Size;
-use kui_core::node::{NodeFlags, RecordReserve};
+use kui_core::node::{MountSpec, NodeFlags, NodeKind, RecordReserve};
 use kui_core::phase::{BUILD, MEASURE, PAINT, Rd, lane};
+use kui_core::slots::At;
 use kui_records::{KindId, Paint, QuadRec, QuadVariant, RowIndex, flags as rec};
 use kui_types::Color;
 use kui_widgets::theme::{CHROME_TOKENS, Srgb};
 use kui_widgets::{
-    Component, Feel, Finish, Interaction, Look, Palette, Part, Root, Scheme, State, Theme, Token,
-    Ui,
+    Button, Component, Feel, Finish, Interaction, Look, Palette, Part, Root, Scheme, State, Theme,
+    Token, Ui,
 };
 
 const THEME: Theme = Theme::new(Scheme::DARK_TITANIUM, Palette::PERSIMMON, Feel::RUBBER);
@@ -481,6 +482,78 @@ fn setting_the_roots_look_rebuilds_only_on_a_change() {
         "the control: a new look rebuilds"
     );
     assert_eq!(look(&w), again);
+}
+
+/// An overlay's root, another table root, takes the window's look with
+/// `Root::with_look`, and `set_look_of` gives it a new one (rebuilding
+/// its view only on a change); a node that is not a `Root<C>` takes none.
+#[test]
+fn an_overlay_root_takes_a_look() {
+    let mut w = Window::new(&THEME, &[Spec::new(0)], &[], 1.0);
+    let before = look(&w);
+    let overlay = {
+        let mut lease = w.phases.lease();
+        let spec = MountSpec {
+            flags: NodeFlags::OVERLAY,
+            ..MountSpec::new(NodeKind::new(0))
+        };
+        lease
+            .mount(None, At::End, spec, Root::with_look(Menu, before))
+            .expect("a table root")
+    };
+    w.frame();
+    let menu_key = w
+        .phases
+        .nodes()
+        .children(overlay)
+        .expect("mounted")
+        .iter()
+        .next();
+    let menu_key = menu_key.expect("the menu's key");
+    assert_eq!(
+        w.quads(menu_key).len(),
+        flat_count(Finish::Neutral, State::Idle)
+    );
+    assert!(Root::<Menu>::set_look_of(
+        &mut w.phases.lease(),
+        overlay,
+        before
+    ));
+    assert_eq!(w.frame().lane(BUILD), 0, "the same look");
+    let again = THEME.install(&mut w.phases.lease());
+    assert!(Root::<Menu>::set_look_of(
+        &mut w.phases.lease(),
+        overlay,
+        again
+    ));
+    assert_eq!(
+        w.frame().lane(BUILD),
+        1,
+        "the control: a new look rebuilds the menu alone"
+    );
+    let body = w.phases.body::<Root<Menu>>(overlay).expect("the menu");
+    assert_eq!(body.look(), again);
+    assert!(!Root::<Menu>::set_look_of(
+        &mut w.phases.lease(),
+        menu_key,
+        again
+    ));
+    let root = w.phases.root();
+    assert!(!Root::<Menu>::set_look_of(
+        &mut w.phases.lease(),
+        root,
+        again
+    ));
+}
+
+/// An overlay's view: one key.
+#[derive(PartialEq)]
+struct Menu;
+
+impl Component for Menu {
+    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        ui.add(Button::new(()));
+    }
 }
 
 /// The ring shows for keyboard focus only: a click focuses without it, a

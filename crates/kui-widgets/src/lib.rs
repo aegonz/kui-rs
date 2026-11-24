@@ -102,7 +102,7 @@ mod tests;
 
 pub use button::{Button, ButtonBody, Click, Interaction, Response};
 pub use container::Container;
-pub use feel::{Feel, Finish, Part, Recipe, State, paint_part};
+pub use feel::{Feel, Finish, Part, PartDraw, Recipe, State, paint_part};
 #[doc(hidden)]
 pub use key::key_at;
 pub use look::{LayoutRef, Look, RecipeRef, Scope, Theme, Themed, WidgetInput, WidgetProps};

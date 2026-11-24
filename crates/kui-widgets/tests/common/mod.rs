@@ -20,8 +20,8 @@ use kui_records::{
     DashEntry, DeltaCapacity, FrameDelta, KindId, PaletteEntry, QuadRec, RowLocal, RowResolved,
 };
 use kui_widgets::{
-    Button, ButtonBody, Component, Finish, Interaction, Part, Root, State, Theme, Ui, Widget,
-    WidgetProps, paint_part,
+    Button, ButtonBody, Component, Finish, Interaction, Part, PartDraw, Root, State, Theme, Ui,
+    Widget, WidgetProps, paint_part,
 };
 
 /// The keys' action: a click appends the key's id.
@@ -88,14 +88,8 @@ impl Body for SwatchBody {
             .ring
             .then(|| scope.recipe(rd, Part::FocusRing, swatch.finish));
         let size = cx.size();
-        let _ink = paint_part(
-            cx,
-            swatch.look,
-            recipe,
-            swatch.state,
-            [0.0, 0.0, size.width, size.height],
-            ring,
-        );
+        let part = PartDraw::new(recipe, swatch.state, [0.0, 0.0, size.width, size.height]);
+        let _ink = paint_part(cx, swatch.look, part.ring(ring));
     }
 }
 

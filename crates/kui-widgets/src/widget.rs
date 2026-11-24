@@ -3,7 +3,7 @@
 use std::marker::PhantomData;
 
 use kui_core::layout::Size;
-use kui_core::node::{LaneBits, MountSpec, NodeKind};
+use kui_core::node::{LaneBits, MountSpec, NodeId, NodeKind};
 use kui_core::phase::{BUILD, Body, BuildCx, Lease, MeasureCx, Rd, lane};
 
 use crate::Ui;
@@ -146,10 +146,14 @@ impl<C: Component> Root<C> {
     /// A root that shows `component`, with no theme yet
     /// ([`Look::BARE`]).
     pub const fn new(component: C) -> Self {
-        Self {
-            component,
-            look: Look::BARE,
-        }
+        Self::with_look(component, Look::BARE)
+    }
+
+    /// A root that shows `component` with the look `look`: an overlay's
+    /// root (a menu, a modal), mounted as another table root once the
+    /// window's theme is installed.
+    pub const fn with_look(component: C, look: Look) -> Self {
+        Self { component, look }
     }
 
     /// The look its view starts from.
@@ -158,16 +162,23 @@ impl<C: Component> Root<C> {
     }
 
     /// Give the window's root, a `Root<C>`, the look `look` (from
-    /// [`crate::Theme::install`]): its view is built again next frame.
-    /// Returns whether the root is a `Root<C>`.
+    /// [`crate::Theme::install`]): [`Self::set_look_of`] the window's
+    /// root.
     pub fn set_look(lease: &mut Lease<'_>, look: Look) -> bool {
         let root = lease.root();
-        let Some(body) = lease.body_mut::<Self>(root) else {
+        Self::set_look_of(lease, root, look)
+    }
+
+    /// Give `node`, a `Root<C>` (the window's root or an overlay's), the
+    /// look `look`: its view is built again next frame when the look
+    /// differs. Returns whether `node` is a mounted `Root<C>`.
+    pub fn set_look_of(lease: &mut Lease<'_>, node: NodeId, look: Look) -> bool {
+        let Some(body) = lease.body_mut::<Self>(node) else {
             return false;
         };
         if body.look != look {
             body.look = look;
-            lease.dirty(root, LaneBits::from_bits(1 << BUILD));
+            lease.dirty(node, LaneBits::from_bits(1 << BUILD));
         }
         true
     }

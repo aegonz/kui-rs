@@ -140,6 +140,26 @@ static RING_LAYOUT: Layout = Layout {
     min: Size::ZERO,
 };
 
+/// A feel named `name` whose key and focus ring recipes are `key` and
+/// `ring`, by finish.
+const fn table(
+    name: &'static str,
+    key: [&'static Recipe; FINISHES],
+    ring: [&'static Recipe; FINISHES],
+) -> Feel {
+    let mut feel = Feel::RUBBER.derive(name);
+    let mut f = 0;
+    while f < FINISHES {
+        feel = feel.with(Part::Key, Finish::ALL[f], key[f]).with(
+            Part::FocusRing,
+            Finish::ALL[f],
+            ring[f],
+        );
+        f += 1;
+    }
+    feel
+}
+
 macro_rules! probe {
     ($feel:ident, $base:expr, $seeds:expr, $clear:expr, $layout:expr, $grow:expr, $width:expr) => {
         mod $feel {
@@ -162,10 +182,11 @@ macro_rules! probe {
             static G1: Recipe = super::ring_recipe(&R1, $seeds[1], $base + 1);
             static G2: Recipe = super::ring_recipe(&R2, $seeds[2], $base + 2);
             static G3: Recipe = super::ring_recipe(&R3, $seeds[3], $base + 3);
-            pub static FEEL: Feel = Feel {
-                name: stringify!($feel),
-                recipes: [[&K0, &K1, &K2, &K3], [&G0, &G1, &G2, &G3]],
-            };
+            pub static FEEL: Feel = super::table(
+                stringify!($feel),
+                [&K0, &K1, &K2, &K3],
+                [&G0, &G1, &G2, &G3],
+            );
             const _: () = assert!(FEEL.fits());
         }
     };
@@ -594,26 +615,47 @@ static R2: Recipe = with_layers(&RING_TWO, &RING_LAYOUT);
 /// A face in a ring's layout: within the ring's cap and layout, so only
 /// its layer kind is wrong.
 static FACE: Recipe = with_layers(&ONE, &RING_LAYOUT);
-static FIT: Feel = Feel {
-    name: "fit",
-    recipes: [[&A; FINISHES], [&R1; FINISHES]],
-};
-static KEY_OVER: Feel = Feel {
-    name: "key over",
-    recipes: [[&A, &A, &OVER, &A], [&R1; FINISHES]],
-};
-static RING_OVER: Feel = Feel {
-    name: "ring over",
-    recipes: [[&A; FINISHES], [&R1, &R2, &R1, &R1]],
-};
-static SPLIT: Feel = Feel {
-    name: "split",
-    recipes: [[&A, &B, &A, &A], [&R1; FINISHES]],
-};
-static FACE_RING: Feel = Feel {
-    name: "face ring",
-    recipes: [[&A; FINISHES], [&R1, &R1, &R1, &FACE]],
-};
+static FIT: Feel = table("fit", [&A; FINISHES], [&R1; FINISHES]);
+static KEY_OVER: Feel = table("key over", [&A, &A, &OVER, &A], [&R1; FINISHES]);
+static RING_OVER: Feel = table("ring over", [&A; FINISHES], [&R1, &R2, &R1, &R1]);
+static SPLIT: Feel = table("split", [&A, &B, &A, &A], [&R1; FINISHES]);
+static FACE_RING: Feel = table("face ring", [&A; FINISHES], [&R1, &R1, &R1, &FACE]);
+
+/// A derived feel keeps its base's recipes, each at the same address,
+/// but the ones it names: `with` one finish of a part, `part` every
+/// finish; and its own name.
+#[test]
+fn a_derived_feel_keeps_its_base_but_what_it_names() {
+    static ONE_KEY: Feel = Feel::RUBBER
+        .derive("one key")
+        .with(Part::Key, Finish::Primary, &A);
+    static RINGS: Feel = Feel::RUBBER.derive("rings").part(Part::FocusRing, &R1);
+    let (base, a, r1): (&Feel, &Recipe, &Recipe) = (Feel::RUBBER, &A, &R1);
+    assert_eq!((ONE_KEY.name, RINGS.name), ("one key", "rings"));
+    for part in Part::ALL {
+        for finish in Finish::ALL {
+            let (b, k, r) = (
+                base.recipe(part, finish),
+                ONE_KEY.recipe(part, finish),
+                RINGS.recipe(part, finish),
+            );
+            let named = (part, finish) == (Part::Key, Finish::Primary);
+            assert!(
+                std::ptr::eq(k, if named { a } else { b }),
+                "{part:?} {finish:?}"
+            );
+            let ring = part == Part::FocusRing;
+            assert!(
+                std::ptr::eq(r, if ring { r1 } else { b }),
+                "{part:?} {finish:?}"
+            );
+        }
+    }
+    assert!(
+        !std::ptr::eq(base.recipe(Part::Key, Finish::Primary), a),
+        "the control: the base's own differs"
+    );
+}
 
 /// The built-in feel fits; a feel with a key or a ring over its part's
 /// cap, a part whose finishes differ in layout, or a ring recipe that
@@ -652,10 +694,7 @@ static SQUARE: Recipe = Recipe {
     },
     ..with_layers(&ONE, &probe_a::LAYOUT)
 };
-static SQUARE_FEEL: Feel = Feel {
-    name: "square",
-    recipes: [[&SQUARE; FINISHES], [&R1; FINISHES]],
-};
+static SQUARE_FEEL: Feel = table("square", [&SQUARE; FINISHES], [&R1; FINISHES]);
 
 /// A ring grows a part's rounded corners and keeps its square ones
 /// square, as CSS's outline and the quad shader's spread do.

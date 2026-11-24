@@ -267,5 +267,5 @@ pub mod body {
     // What a themed widget draws with: its look, the part, finish and
     // state a recipe is read for, the colour roles, and the interpreter
     // that draws a recipe (kui-widgets).
-    pub use kui_widgets::{Finish, Look, Part, State, Token, paint_part};
+    pub use kui_widgets::{Finish, Look, Part, PartDraw, State, Token, paint_part};
 }

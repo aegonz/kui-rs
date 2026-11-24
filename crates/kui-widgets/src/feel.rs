@@ -363,18 +363,58 @@ impl Recipe {
 }
 
 /// A feel: a recipe for each part and finish.
+///
+/// An app makes its own from a built-in one, in a `static` so each recipe
+/// and the feel keep one address (scopes compare them by pointer):
+///
+/// ```
+/// use kui_widgets::feel::{Finish, Part, Recipe};
+/// use kui_widgets::Feel;
+///
+/// static SQUARE_KEY: Recipe = Recipe {
+///     radius: kui_core::paint::CornerRadii::ZERO,
+///     ..*Feel::RUBBER.recipe(Part::Key, Finish::Neutral)
+/// };
+/// static SQUARE: Feel = Feel::RUBBER.derive("Square").with(Part::Key, Finish::Neutral, &SQUARE_KEY);
+/// assert!(SQUARE.fits());
+/// ```
+///
+/// Its table is private, so a part added later takes the base feel's
+/// recipes and no app's feel stops building.
 #[derive(Debug)]
 pub struct Feel {
     /// Its name.
     pub name: &'static str,
-    /// Its recipes, by [`Part`] then [`Finish`].
-    pub recipes: [[&'static Recipe; FINISHES]; PARTS],
+    recipes: [[&'static Recipe; FINISHES]; PARTS],
 }
 
 impl Feel {
     /// Part `part`'s recipe in finish `finish`.
     pub const fn recipe(&self, part: Part, finish: Finish) -> &'static Recipe {
         self.recipes[part as usize][finish as usize]
+    }
+
+    /// A feel named `name` with this one's recipes, to change with
+    /// [`Self::with`] and [`Self::part`].
+    pub const fn derive(&self, name: &'static str) -> Self {
+        Self {
+            name,
+            recipes: self.recipes,
+        }
+    }
+
+    /// This feel with `recipe` for part `part` in finish `finish`.
+    #[must_use]
+    pub const fn with(mut self, part: Part, finish: Finish, recipe: &'static Recipe) -> Self {
+        self.recipes[part as usize][finish as usize] = recipe;
+        self
+    }
+
+    /// This feel with `recipe` for part `part` in every finish.
+    #[must_use]
+    pub const fn part(mut self, part: Part, recipe: &'static Recipe) -> Self {
+        self.recipes[part as usize] = [recipe; FINISHES];
+        self
     }
 
     /// Whether every recipe stays within its part's cap
@@ -432,23 +472,54 @@ const fn same_layout(a: &Layout, b: &Layout) -> bool {
         && a.min.height == b.min.height
 }
 
-/// Draw `recipe` in `state` over `rect`, with the focus ring `ring`.
+/// What [`paint_part`] draws: a part's recipe in a state over a box, and
+/// the focus ring around it if any.
 ///
-/// `rect` is the part's box in the node's local points; tokens resolve
-/// through `look`. Returns the state's ink, for the part's label.
+/// Its fields are private, so what a draw may name later (a motion's
+/// progress, a ring's placement in a group) comes as a setter, not as a
+/// change to every widget's call.
+#[derive(Debug, Clone, Copy)]
+#[must_use = "it draws nothing until `paint_part` draws it"]
+pub struct PartDraw<'r> {
+    recipe: &'r Recipe,
+    state: State,
+    rect: [f32; 4],
+    ring: Option<&'r Recipe>,
+}
+
+impl<'r> PartDraw<'r> {
+    /// `recipe` in `state` over `rect`, the part's box in the node's local
+    /// points, with no focus ring.
+    pub const fn new(recipe: &'r Recipe, state: State, rect: [f32; 4]) -> Self {
+        Self {
+            recipe,
+            state,
+            rect,
+            ring: None,
+        }
+    }
+
+    /// With the focus ring recipe `ring` around it (`None`: no ring).
+    pub const fn ring(mut self, ring: Option<&'r Recipe>) -> Self {
+        self.ring = ring;
+        self
+    }
+}
+
+/// Draw `part`, its tokens resolved through `look`. Returns the state's
+/// ink, for the part's label.
 ///
 /// Layers are drawn in the recipe's order. A ring that lies wholly
 /// outside the part is drawn just before the face, so the face covers
 /// where a snapped ring and face meet; one that reaches into the part is
 /// drawn after every layer, so the face does not hide it.
-pub fn paint_part(
-    cx: &mut PaintCx<'_>,
-    look: Look,
-    recipe: &Recipe,
-    state: State,
-    rect: [f32; 4],
-    ring: Option<&Recipe>,
-) -> Token {
+pub fn paint_part(cx: &mut PaintCx<'_>, look: Look, part: PartDraw<'_>) -> Token {
+    let PartDraw {
+        recipe,
+        state,
+        rect,
+        ring,
+    } = part;
     let st = recipe.look(state);
     let radii = recipe.radius;
     let (mut under, over) = match ring {
