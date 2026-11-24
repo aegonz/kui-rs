@@ -1,4 +1,4 @@
-//! The shape cache's key (PERF-23, G11).
+//! The shape cache's key.
 //!
 //! [`TextKey`] holds every input that changes a shape: the content's hash,
 //! the exact font size at the shaping scale, every [`ShapeAttrs`] field
@@ -9,11 +9,10 @@
 //! Width canonicalization: a shape that does not depend on the width is
 //! stored once, under [`WidthKey::Unbounded`]. A bounded request takes
 //! that entry only when it is exactly the shape the request's width would
-//! produce (`ShapedText::fits`), and a miss whose
-//! shape equals the unbounded shape is stored there
-//! (`ShapedText::equals_unbounded_shape`). So a 1 px resize reshapes no
-//! label that fits, while wrapping, right-to-left and truncated text keep
-//! one entry per width.
+//! produce (`ShapedText::fits`), and a miss whose shape equals the
+//! unbounded shape is stored there (`ShapedText::equals_unbounded_shape`).
+//! So a 1 px resize reshapes no label that fits, while wrapping,
+//! right-to-left and truncated text keep one entry per width.
 
 use std::hash::{Hash, Hasher};
 
@@ -28,23 +27,6 @@ use crate::style::{FontStyle, ShapeAttrs, TextOverflow, TextStyle};
 /// `max_lines == 0` never truncates.
 pub(crate) fn ellipsis_truncates(style: &TextStyle) -> bool {
     style.shape.overflow == TextOverflow::Ellipsis && style.shape.max_lines > 0
-}
-
-/// The width cosmic-text wraps at for a caller's `max_width` (F2): whole
-/// pixels for wrapping text, exact for ellipsis text, `None` for unbounded
-/// (never `Some(f32::MAX)`, F4). An engine's widths are whole device
-/// pixels already ([`WidthKey::Px`]).
-pub(crate) fn shaping_max_width(style: &TextStyle, max_width: Option<f32>) -> Option<f32> {
-    match max_width {
-        Some(width) if width.is_finite() => {
-            if ellipsis_truncates(style) {
-                Some(width)
-            } else {
-                Some(width.round())
-            }
-        }
-        _ => None,
-    }
 }
 
 /// The width lane of a [`TextKey`].

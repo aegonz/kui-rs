@@ -1155,10 +1155,22 @@ mod tests {
         let style = TextStyle::default();
         let wide = Arc::clone(engine.shape_style(HEBREW, &style, Some(400), 1.0));
         assert!(wide.fit.rtl, "anchor: the text is right-to-left");
+        assert!(
+            wide.fit.untracked_width <= 300.0,
+            "anchor: it fits 300 too: {:?}",
+            wide.fit
+        );
         let served = Arc::clone(engine.shape_style(HEBREW, &style, Some(300), 1.0));
         assert_eq!(shapes(&engine), 2, "shaped again at 300");
         let reference = fresh(&library, HEBREW, &style, Some(300.0));
         assert_same_layout(&served, &reference, "rtl at 300");
+        // The glyphs are placed from the width: the shape at 400 is not
+        // the shape at 300.
+        assert!(
+            !physical_glyphs(&served).is_empty(),
+            "anchor: it has glyphs"
+        );
+        assert_ne!(physical_glyphs(&wide), physical_glyphs(&served));
     }
 
     #[test]

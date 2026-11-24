@@ -46,7 +46,9 @@ fn the_engine_api_names_no_lock() {
     );
 }
 
-/// The owned engine's own files: none may hold a lock, an atomic or a
+/// The owned engine's own files, and the files its hits and misses run
+/// (the key, the fit rule, the buffer, the ledger, the shape counter, the
+/// separator guard, the glyph keys): none may hold a lock, an atomic or a
 /// clock read anywhere outside its tests. The scan is per file: a lock
 /// reached through a call into another module is not seen.
 ///
@@ -57,11 +59,18 @@ fn the_engine_api_names_no_lock() {
 /// board and may start the proof's thread. A raster thread's faces
 /// (`raster_faces.rs`) are held to the same words.
 const ENGINE_FILES: &[&str] = &[
+    "buffer_cache.rs",
+    "counters.rs",
     "engine.rs",
     "glyph_bounds.rs",
+    "glyph_key.rs",
     "library.rs",
+    "match_ledger.rs",
     "raster.rs",
     "raster_faces.rs",
+    "separators.rs",
+    "text_buffer.rs",
+    "text_key.rs",
 ];
 
 /// Lock, atomic and clock spellings.
@@ -286,9 +295,6 @@ use std::sync::Mutex as Lock;
 use std::sync::{Arc, Mutex};
 use parking_lot::{Once, RwLock as Shared};
 pub struct Tuple(pub Arc<Mutex<u8>>);
-pub mod internals {
-    pub fn seam(system: &Mutex<u8>) {}
-}
 pub mod internal {
     pub fn seam(system: &Mutex<u8>) {}
 }
@@ -324,7 +330,6 @@ mod tests {
             "use std::sync::Mutex as Lock",
             "use parking_lot::{Once, RwLock as Shared}",
             "Tuple",
-            "seam",
             "seam",
         ]
     );
@@ -402,8 +407,8 @@ fn items_naming_a_lock(source: &str) -> Vec<(String, String)> {
     hits
 }
 
-/// `source` without comments and `#[cfg(test)]` modules. Top-level modules end at a line holding only `}`, as rustfmt
-/// writes them.
+/// `source` without comments and `#[cfg(test)]` modules. Top-level
+/// modules end at a line holding only `}`, as rustfmt writes them.
 fn public_code(source: &str) -> String {
     let mut code = String::new();
     let mut skipping = false;

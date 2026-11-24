@@ -34,8 +34,9 @@
 //! fill cosmic's cache before this ledger fills, or match a sans-serif
 //! style this ledger later counts as a scan. A cosmic-text fork that counts
 //! inside `get_font_matches` replaces this file. No font is loaded into an
-//! engine's font system: a library load moves the library's generation,
-//! and the engine is rebuilt with a new font system and a new ledger.
+//! engine's font system: an engine keeps the one it was built with, over
+//! a copy of the library's database, so a library load
+//! (`FontLibrary::load_font`) reaches neither it nor this ledger.
 
 use std::hash::BuildHasher;
 

@@ -253,9 +253,8 @@ impl ShapedText {
     /// Build shaped text from a [`TextBuffer`], applying the buffer's
     /// letter spacing as post-shape per-CLUSTER x advances (audit F1).
     ///
-    /// This is the single construction point for every render-side
-    /// consumer (`tessellate_text` and the atlas glyph collector), so
-    /// painted glyph positions always match the tracking that
+    /// This is the only way a shape is made (an engine's miss), so its
+    /// glyph positions always match the tracking that
     /// `measure_buffer` folded into the buffer's measured size: each
     /// cluster shifts right by `letter_spacing x visual_index`, where
     /// the VISUAL index counts clusters from the line's visual LEFT

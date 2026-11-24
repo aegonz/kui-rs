@@ -2,8 +2,7 @@
 //!
 //! Always on, with no feature gate. Counted per thread, so a test's
 //! reading holds only its own work while other tests shape on other
-//! runner threads (a process-wide counter made `reactive_text.rs` flaky
-//! until `4ec01eca`).
+//! runner threads: a process-wide counter would mix them.
 
 use std::cell::Cell;
 
@@ -17,7 +16,7 @@ thread_local! {
 pub struct TextCounters {
     /// Shape requests: one per `TextBuffer` built. An engine shapes on a
     /// cache miss and when it prewarms. The ellipsis search runs several
-    /// cosmic-text passes inside one request (PERF-24, V7).
+    /// cosmic-text passes inside one request.
     pub shape_invocations: u64,
 }
 
