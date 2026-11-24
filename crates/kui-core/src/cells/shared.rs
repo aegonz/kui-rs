@@ -20,6 +20,17 @@
 //! read happened before the write). Readers claim only the current slot, so
 //! a retired slot's counter can only fall.
 //!
+//! The claim and the swap are both `AcqRel`. A reader releases its old
+//! claim before it takes a new one, so the swap that retires the slot the
+//! new claim named reads that claim, and with it every release before it:
+//! the scan that follows sees the freed slot's counter at zero. Only a
+//! window's latest release, the one before its claim on the current slot,
+//! can still read stale: at most one slot per window, which the
+//! `windows + 2` slots allow for. With an `Acquire` claim and a `Release`
+//! swap, the scan may read a counter from before a release that already
+//! happened and wait for no reason (the loom models assert that no store
+//! waits).
+//!
 //! **Slots.** Each window's `Rows` holds one claim per cell, on
 //! the publication its last drain captured, and moves it at the next
 //! drain: it releases the old slot, then claims the new one. The table
@@ -90,7 +101,7 @@ unsafe impl<T: Send + Sync> Sync for Inner<T> {}
 impl<T> Inner<T> {
     /// Claim the current slot; the claim must be [`Self::release`]d.
     pub(crate) fn claim(&self) -> usize {
-        (self.state.fetch_add(CLAIM, Ordering::Acquire) & SLOT_MASK) as usize
+        (self.state.fetch_add(CLAIM, Ordering::AcqRel) & SLOT_MASK) as usize
     }
 
     pub(crate) fn release(&self, slot: usize) {
@@ -420,8 +431,12 @@ impl<T: Send + Sync> SharedTx<T> {
 
     /// Publish the filled `slot`, retire the current one, and mark.
     fn swap_in(&mut self, slot: usize) {
-        let retired = self.inner.state.swap(slot as u64, Ordering::Release);
+        let retired = self.inner.state.swap(slot as u64, Ordering::AcqRel);
         let retired_slot = (retired & SLOT_MASK) as usize;
+        // Moved even when it is zero. Skipping a zero move saved 0.6 ns a
+        // publish when no window ever claimed the slot and cost 1.5 ns when
+        // claimed and unclaimed slots mix (a mispredicted branch; M4 Pro,
+        // writer thread), and publishes are rare.
         self.inner.slots[retired_slot]
             .claims
             .fetch_add(retired >> SLOT_BITS, Ordering::Relaxed);
@@ -429,14 +444,12 @@ impl<T: Send + Sync> SharedTx<T> {
         self.inner.marks.set();
     }
 
-    /// A slot that is not current and has no claim outstanding.
+    /// A slot that is not current and has no claim outstanding, waiting
+    /// for one if none is.
     fn free_slot(&self) -> usize {
         let mut waited = false;
         loop {
-            let free = (0..self.inner.slots.len()).find(|&slot| {
-                slot != self.current && self.inner.slots[slot].claims.load(Ordering::Acquire) == 0
-            });
-            if let Some(slot) = free {
+            if let Some(slot) = self.free() {
                 return slot;
             }
             if !std::mem::replace(&mut waited, true) {
@@ -444,6 +457,17 @@ impl<T: Send + Sync> SharedTx<T> {
             }
             yield_now();
         }
+    }
+}
+
+impl<T> SharedTx<T> {
+    /// A slot that is not current and has no claim outstanding, if one is
+    /// (`pub(crate)` for the loom models, which check that every store
+    /// finds one).
+    pub(crate) fn free(&self) -> Option<usize> {
+        (0..self.inner.slots.len()).find(|&slot| {
+            slot != self.current && self.inner.slots[slot].claims.load(Ordering::Acquire) == 0
+        })
     }
 }
 

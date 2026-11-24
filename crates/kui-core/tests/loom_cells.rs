@@ -123,8 +123,10 @@ fn latest_reads_are_whole_and_the_bit_brings_the_value() {
 fn shared_model(writer_first: bool) {
     loom::model(move || {
         let (changes, _) = counted_changes();
-        // Two windows' worth of slots: four.
-        let (shared, mut tx) = Shared::with_windows(&changes, 2, [0_u64; 2]);
+        // One window's slots: three, so the writer recycles each slot and
+        // every store finds a free one only if it sees the reader's release
+        // before its last claim.
+        let (shared, mut tx) = Shared::new(&changes, [0_u64; 2]);
         let read = {
             let shared = shared.clone();
             move || {
@@ -139,6 +141,7 @@ fn shared_model(writer_first: bool) {
         };
         let mut write = move || {
             for k in 1..=3 {
+                assert!(tx.free().is_some(), "store {k} would wait");
                 tx.store_with(|_| [k; 2]);
             }
         };
@@ -294,12 +297,12 @@ impl Window {
 /// slot a reader holds: loom fails the model if the writer writes the slot
 /// the row holds while it is read. A capture never goes back, and once the
 /// writer is done, one more drain leaves the rows on the last stores: a bit
-/// the UI took always brought its store with it.
-///
-/// The model does not assert that the writer never waited: loom lets the
-/// writer's scan read a slot's claim count from before a release that has
-/// already happened, so it can wait in a model with either order. The
-/// stress test in `tests/writer_waits.rs` checks that on hardware.
+/// the UI took always brought its store with it. Every store finds a free
+/// slot: a claim and a swap are `AcqRel`, so the swap that retires the slot
+/// the window claimed next has read that claim, and with it the release
+/// before it (with an `Acquire` claim and a `Release` swap the scan may
+/// read the count from before the release, and this model fails "store 3
+/// would wait").
 fn capture_model(writer_first: bool) {
     loom::model(move || {
         let (changes, _) = counted_changes();
@@ -308,6 +311,7 @@ fn capture_model(writer_first: bool) {
         let mut write = move || {
             for k in 1..=3 {
                 tick.store(k);
+                assert!(publish.free().is_some(), "store {k} would wait");
                 publish.store(k);
             }
         };
