@@ -248,7 +248,7 @@ fn an_equal_re_record_shows_nothing_and_a_change_writes_one_segment() {
         "{:?}",
         w.delta.segments()
     );
-    assert_eq!(w.stats().equal, before.equal + 1);
+    assert_eq!(w.stats().writes, before.writes, "cut off: no write");
     w.edit(a, PAINT_LANE, |tile| tile.slot = 3);
     assert!(w.frame().shown);
     assert_eq!(w.written(), [a.index()], "only the changed segment");
@@ -840,7 +840,7 @@ fn runs_past_the_reserve_are_counted() {
         .expect("a mount");
     w.frame();
     let after = w.stats();
-    assert_eq!(after.paints - before.paints, 2);
+    assert_eq!(after.writes - before.writes, 2, "both painted");
     assert_eq!(after.over_reserve - before.over_reserve, 1, "{after:?}");
 }
 
@@ -1231,10 +1231,11 @@ fn a_new_reserve_keeps_the_stored_records() {
         let reserve = RecordReserve::NONE.records(KindId::Quad, quads);
         w.edit(root, BUILD_LANE, |tile| tile.reserve = Some((a, reserve)));
         w.frame();
-        let before = w.stats();
+        let (before, paints) = (w.stats(), w.tile(a).paints);
         w.edit(a, PAINT_LANE, |_| ());
         assert!(!w.frame().shown, "{quads} quads: the records moved with it");
-        assert_eq!(w.stats().equal, before.equal + 1);
+        assert_eq!(w.tile(a).paints, paints + 1, "Paint ran");
+        assert_eq!(w.stats().writes, before.writes, "cut off: no write");
     }
 }
 
@@ -1304,10 +1305,13 @@ fn a_nested_reserve_grows_the_chunk_before_the_paint() {
             "grow {grow}: {stats:?}"
         );
         // An equal re-record is still cut off.
+        let paints = |phases: &Phases| phases.body::<Tile>(leaf).expect("a tile").paints;
+        let before = paints(&phases);
         phases.lease().dirty(leaf, PAINT_LANE);
         delta.reset();
         assert!(!phases.frame(false, &mut delta).shown, "grow {grow}");
-        assert_eq!(phases.paint_stats().equal, stats.equal + 1, "grow {grow}");
+        assert_eq!(paints(&phases), before + 1, "grow {grow}: Paint ran");
+        assert_eq!(phases.paint_stats().writes, stats.writes, "grow {grow}");
     }
 }
 

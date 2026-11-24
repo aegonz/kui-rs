@@ -12,8 +12,8 @@
 //!   re-sized when it draws past it. A chunk holds kind runs in recording
 //!   order: a 16-byte header (kind, count), then the run's records.
 //! - **The cutoff.** After a node's Paint, the scratch is compared with
-//!   its chunk, length and bytes. Equal, nothing is queued
-//!   ([`PaintStats::equal`]); otherwise the scratch is copied into the
+//!   its chunk, length and bytes. Equal, nothing is queued; otherwise
+//!   the scratch is copied into the
 //!   chunk and the segment is queued. Only FULL writes an unchanged one.
 //! - **Coordinates.** Records are in their root's units: a node's offset
 //!   from the nearest segment root above it, the offsets of it and the
@@ -95,10 +95,15 @@ pub struct StoredSegment {
 /// What the painter did since the window was made.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PaintStats {
-    /// Paint calls of painting nodes.
+    /// Paint calls of painting nodes. Counted only in this crate's
+    /// tests: nothing else reads it, so the frame path does not pay for
+    /// it.
+    #[cfg(test)]
     pub paints: u64,
     /// Paints whose records equalled the stored ones, so nothing was
-    /// queued (the cutoff).
+    /// queued (the cutoff). Counted only in this crate's tests, as
+    /// `paints` is.
+    #[cfg(test)]
     pub equal: u64,
     /// Segment writes published.
     pub writes: u64,
@@ -670,30 +675,40 @@ impl Painter {
 
     /// `id`'s Paint returned: cut its records off against the store, and
     /// queue its segment when they differ. Only a node that declared a
-    /// segment is painted, so `id` has an entry that paints; a build
-    /// without debug assertions drops the records if it ever has not.
+    /// segment is painted, and only a live one (its Paint pass looked it
+    /// up in the table), so its entry is read by index, with no second
+    /// generation check: a debug build checks. A build without debug
+    /// assertions drops the records if the entry ever does not paint.
     pub(crate) fn finish(&mut self, id: NodeId) {
-        let Some(&dir) = self.entry(id) else {
+        let index = id.index() as usize;
+        let Some(dir) = self.dir.get(index).filter(|dir| dir.paints) else {
             self.scratch.clear();
             return;
         };
-        if !dir.paints {
-            self.scratch.clear();
-            return;
+        debug_assert_eq!(
+            dir.generation,
+            id.generation(),
+            "{id:?} is finished on another node's entry"
+        );
+        let (stored, stored_len, reserve) = (dir.chunk, dir.len, dir.reserve_blocks);
+        #[cfg(test)]
+        {
+            self.stats.paints += 1;
         }
-        self.stats.paints += 1;
         let len = self.scratch.blocks.len() as u32;
-        if len > dir.reserve_blocks {
+        if len > reserve {
             self.stats.over_reserve += 1;
         }
         if !planted!(self, CutoffNeverFires)
-            && self.store.get(dir.chunk, dir.len) == self.scratch.blocks.as_slice()
+            && self.store.get(stored, stored_len) == self.scratch.blocks.as_slice()
         {
-            self.stats.equal += 1;
+            #[cfg(test)]
+            {
+                self.stats.equal += 1;
+            }
             self.scratch.clear();
             return;
         }
-        let index = id.index() as usize;
         if len == 0 {
             let keep = planted!(self, EmptyKeepsSegment);
             let dir = &mut self.dir[index];
@@ -704,7 +719,7 @@ impl Painter {
             }
             return;
         }
-        let mut chunk = dir.chunk;
+        let mut chunk = stored;
         if len > chunk.blocks() {
             if chunk.is_some() {
                 self.stats.chunk_moves += 1;
