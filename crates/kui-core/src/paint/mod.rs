@@ -292,7 +292,7 @@ impl Scratch {
             self.open = Some(Open {
                 at,
                 kind: R::KIND,
-                row: None,
+                row: 0,
             });
             at
         });
@@ -315,7 +315,7 @@ impl Scratch {
             Some(Open {
                 at,
                 kind,
-                row: Some(open),
+                row: open,
             }) if kind == R::KIND && open == row => Some(at),
             _ => None,
         };
@@ -337,7 +337,7 @@ impl Scratch {
             self.open = Some(Open {
                 at,
                 kind: R::KIND,
-                row: Some(row),
+                row,
             });
         }
         self.blocks.extend_from_slice(records);
@@ -351,11 +351,17 @@ impl Scratch {
 
 /// The scratch's open run: its header's index, its kind, and for a kind
 /// whose extent paint gives, its row.
+///
+/// The row is a bare `u32`, 0 for a kind that carries its extent: no kind
+/// is pushed both ways, so the kind tells which runs have a row. An
+/// `Option` there would take over `Option<Open>`'s niche from the kind,
+/// and every [`Scratch::push`] would test it before the kind (3
+/// instructions a record).
 #[derive(Debug, Clone, Copy)]
 struct Open {
     at: usize,
     kind: KindId,
-    row: Option<u32>,
+    row: u32,
 }
 
 /// The smallest box holding `a` and `b`.
