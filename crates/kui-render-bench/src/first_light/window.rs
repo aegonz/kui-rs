@@ -150,7 +150,7 @@ use super::record::{
     join_presented,
 };
 use super::scene::{BACKGROUND, BarSchedule, DemoScene};
-use super::threads::{self, Census, CpuTable};
+use super::threads::{self, Census, CpuTable, Priority};
 use super::trail::TrailingPass;
 use crate::counters::{Region, Snapshot};
 use crate::noadapter::{EXIT_NO_ADAPTER, EXIT_PREFLIGHT_REFUSED};
@@ -1555,6 +1555,7 @@ impl FirstLight {
         let cpu = self.cpu_json(self.cpu_first, self.cpu_last.map(|(cpu, _)| cpu));
         let process_cpu = self.cpu_json(self.process_first, self.process_last);
         let thread_cpu = self.thread_cpu();
+        let priority = self.priority();
         let device_lock = self.lock_json();
         // One block under one lock of stdout: the other window's frame
         // thread writes its own at the same time.
@@ -1581,6 +1582,13 @@ impl FirstLight {
             thread_cpu
                 .as_ref()
                 .map_or_else(|| "none".to_owned(), CpuTable::line)
+        );
+        let _ = writeln!(
+            out,
+            "priority: {}",
+            priority
+                .as_ref()
+                .map_or_else(|| "none".to_owned(), Priority::line)
         );
         let _ = writeln!(
             out,
@@ -1613,6 +1621,7 @@ impl FirstLight {
                 "frame_thread_cpu": cpu,
                 "process_cpu": process_cpu,
                 "thread_cpu": thread_cpu,
+                "priority": priority,
                 "device_lock": device_lock,
                 "refused": check.refused,
                 "display_check": check,
@@ -1642,6 +1651,7 @@ impl FirstLight {
                 "frame_thread_cpu": cpu,
                 "process_cpu": process_cpu,
                 "thread_cpu": thread_cpu,
+                "priority": priority,
                 "device_lock": device_lock,
                 "gpu_util_after_pct": preflight::gpu_util(),
                 "windowserver_cpu_after_pct": windowserver_cpu_now(),
@@ -1752,6 +1762,19 @@ impl FirstLight {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         CpuTable::of(first, last.as_ref()?)
+    }
+
+    /// The run's priority (F-375), from the census after the first present
+    /// call and the main thread's at the run's end; `None` without the
+    /// first.
+    fn priority(&self) -> Option<Priority> {
+        let first = self.threads_first.as_ref()?;
+        let last = self
+            .bridge
+            .threads_last
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Some(Priority::of(first, last.as_ref()))
     }
 
     /// A CPU time (the frame thread's or the process's) from the first
