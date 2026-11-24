@@ -92,7 +92,8 @@ const JOIN_WAIT: Duration = Duration::from_millis(100);
 /// The device's running raster worker: dropped, it asks the worker to
 /// return once its chunk is done and waits for its thread, for
 /// [`JOIN_WAIT`] at most (a raster that hangs is left to end on its own).
-/// Then the device has no worker: another may start.
+/// Then the device has no worker, and another may start, unless the
+/// thread was left to end on its own.
 pub(crate) struct GlyphWorker {
     stop: RasterStop,
     thread: Option<JoinHandle<()>>,
@@ -114,8 +115,11 @@ impl GlyphWorker {
                 if kui_frame::qos::set_current_thread_user_interactive().is_err() {
                     worker.count_qos_failure();
                 }
+                let start = Instant::now();
                 let source = TextSource::new(&fonts);
                 drop(fonts);
+                let us = start.elapsed().as_micros();
+                tracing::info!(us, "raster source built");
                 worker.run(source);
             });
         match thread {

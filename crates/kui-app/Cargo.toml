@@ -16,8 +16,8 @@ workspace = true
 [features]
 # The headless harness (`kui_app::testing`): a window stepped one refresh at
 # a time through kui-host's window loop on a scripted clock, its floors, the
-# incremental oracle and the bundled font.
-testing = ["kui-host/testing", "dep:kui-counters", "kui-text/testing", "dep:bytemuck"]
+# incremental oracle, the bundled font and a drawing window's glyph counts.
+testing = ["kui-host/testing", "dep:kui-counters", "kui-text/testing", "kui-render/testing", "dep:bytemuck"]
 # Frame-timing records in the harness's own timings hub (kui-host's
 # `metrics`), and a window's counts for other threads (`WindowCounts`: its
 # loop's wakes, frames and ingest steps).

@@ -169,6 +169,13 @@ fn glyphs_that_land_after_their_frame_draw_in_one_more_then_the_window_idles() {
     );
     let landed = harness.pixels();
     assert!(inked(&landed) > 100, "the word is drawn");
+    let drawing = harness.core().drawing().expect("the window draws");
+    let glyphs = drawing.renderer().counters().glyphs;
+    assert_eq!(
+        (glyphs.transformed_runs, glyphs.stale, glyphs.landed),
+        (0, 0, WORD.len() as u64),
+        "texel for pixel at the window's scale: {glyphs:?}"
+    );
     // A fresh window finds the word's rasters resident: its first frame
     // draws them, and it must draw what the landing drew.
     let fresh = window(&fonts);
