@@ -48,9 +48,10 @@ fn the_engine_api_names_no_lock() {
 
 /// The owned engine's own files, and the files its hits and misses run
 /// (the shape cache, the key, the fit rule, the buffer, the ledger, the
-/// shape counter, the separator guard, the glyph keys): none may hold a lock, an atomic or a
-/// clock read anywhere outside its tests. The scan is per file: a lock
-/// reached through a call into another module is not seen.
+/// shape counter, the separator guard, the glyph keys): none may hold a
+/// lock, an atomic or a clock read anywhere outside its tests. The scan is
+/// per file: a lock reached through a call into another module is not
+/// seen.
 ///
 /// One module is reached on purpose: `numeric/table.rs`, where the
 /// numeric tables are published. At frame start the engine makes one

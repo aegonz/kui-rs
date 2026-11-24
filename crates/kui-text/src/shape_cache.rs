@@ -75,6 +75,7 @@ impl Bucket {
         }
     }
 
+    #[cfg(test)]
     const fn is_empty(self) -> bool {
         self.slot == Self::EMPTY_SLOT
     }
@@ -103,11 +104,30 @@ const fn tag_of(key: &TextKey) -> u32 {
     key.lane_hash() as u32
 }
 
+/// A full bucket's control byte ([`ShapeTable`]): the top seven bits of
+/// its tag, with the high bit set, so it is never [`ShapeTable::EMPTY`].
+/// A home takes the tag's low bits, at most 18 of them (262,144 buckets at
+/// the 65,535 cap), so two tags in one run share these bits only by chance,
+/// once in 128.
+#[inline]
+const fn control_of(tag: u32) -> u8 {
+    0x80 | (tag >> 25) as u8
+}
+
 /// The cache's hash table: [`Bucket`]s in one array, a power of two long,
-/// made at its full size and never grown. A key's run starts at its home
-/// bucket, the tag's low bits, and goes on bucket by bucket (linear
-/// probing, past the end to the front) to the first empty one, which ends
-/// every probe.
+/// made at its full size and never grown, and a control byte per bucket in
+/// a second array ([`control_of`] the bucket's tag, or [`Self::EMPTY`]). A
+/// key's run starts at its home bucket, the tag's low bits, and goes on
+/// bucket by bucket (linear probing, past the end to the front) to the
+/// first empty one, which ends every probe.
+///
+/// A probe walks the control bytes and reads a bucket only where the
+/// byte is its tag's. So a miss usually reads one byte of the control
+/// array, 64 KB at the engine's capacity, and not the 512 KB bucket
+/// array: in a full cache whose every request misses, the bucket array's
+/// line is out of the nearest caches and cost each miss about 55 ns more
+/// than F-354's hashbrown table, which ends a miss in its control bytes
+/// the same way (F-353).
 ///
 /// A removal moves the later buckets of the run back over the hole
 /// (backward-shift deletion), each one that may sit there, so a run
@@ -118,14 +138,21 @@ const fn tag_of(key: &TextKey) -> u32 {
 /// per entry it holds, so a quarter of them at most are full and its runs
 /// stay short.
 struct ShapeTable {
+    /// Per bucket, [`Self::EMPTY`] or [`control_of`] its tag.
+    controls: Box<[u8]>,
+    /// Kept in step with `controls`: an empty bucket is [`Bucket::EMPTY`].
     buckets: Box<[Bucket]>,
 }
 
 impl ShapeTable {
+    /// An empty bucket's control byte.
+    const EMPTY: u8 = 0;
+
     /// An empty table of `buckets` buckets, a power of two.
     fn new(buckets: usize) -> Self {
         assert!(buckets.is_power_of_two(), "{buckets} buckets");
         Self {
+            controls: vec![Self::EMPTY; buckets].into_boxed_slice(),
             buckets: vec![Bucket::EMPTY; buckets].into_boxed_slice(),
         }
     }
@@ -141,34 +168,27 @@ impl ShapeTable {
         self.position(tag, is).map(|at| self.buckets[at])
     }
 
-    /// Where [`Self::find`]'s bucket is. The table always has an empty
-    /// bucket ([`ShapeCache::new`]), so every probe ends.
+    /// Where [`Self::find`]'s bucket is: the run's control bytes from
+    /// `tag`'s home, reading the bucket only under a byte that is the
+    /// tag's. The table always has an empty bucket ([`ShapeCache::new`]),
+    /// so every probe ends.
     #[inline]
-    fn position(&self, tag: u32, is: impl FnMut(Bucket) -> bool) -> Option<usize> {
-        let at = tag as usize & self.mask();
-        self.position_from(tag, at, self.buckets[at], is)
-    }
-
-    /// [`Self::position`] from `at`, `tag`'s home, whose bucket, `bucket`,
-    /// the caller has read already.
-    #[inline]
-    fn position_from(
-        &self,
-        tag: u32,
-        mut at: usize,
-        mut bucket: Bucket,
-        mut is: impl FnMut(Bucket) -> bool,
-    ) -> Option<usize> {
+    fn position(&self, tag: u32, mut is: impl FnMut(Bucket) -> bool) -> Option<usize> {
         let mask = self.mask();
+        let control = control_of(tag);
+        let mut at = tag as usize & mask;
         loop {
-            if bucket.is_empty() {
+            let byte = self.controls[at];
+            if byte == Self::EMPTY {
                 return None;
             }
-            if bucket.tag == tag && is(bucket) {
-                return Some(at);
+            if byte == control {
+                let bucket = self.buckets[at];
+                if bucket.tag == tag && is(bucket) {
+                    return Some(at);
+                }
             }
             at = (at + 1) & mask;
-            bucket = self.buckets[at];
         }
     }
 
@@ -176,9 +196,10 @@ impl ShapeTable {
     fn insert(&mut self, bucket: Bucket) {
         let mask = self.mask();
         let mut at = bucket.tag as usize & mask;
-        while !self.buckets[at].is_empty() {
+        while self.controls[at] != Self::EMPTY {
             at = (at + 1) & mask;
         }
+        self.controls[at] = control_of(bucket.tag);
         self.buckets[at] = bucket;
     }
 
@@ -189,36 +210,80 @@ impl ShapeTable {
     /// an empty bucket, which the hole becomes last.
     fn remove(&mut self, tag: u32, slot: u16) {
         let mask = self.mask();
-        let mut hole = self
-            .position(tag, |bucket| bucket.slot == slot)
-            .expect("every entry is in the table");
+        let mut hole = self.place_of(tag, slot);
         let mut at = hole;
         loop {
             at = (at + 1) & mask;
-            let bucket = self.buckets[at];
-            if bucket.is_empty() {
+            let control = self.controls[at];
+            if control == Self::EMPTY {
                 break;
             }
+            let bucket = self.buckets[at];
             let start = bucket.tag as usize & mask;
             // Its distance from its home, against the hole's distance back.
             if at.wrapping_sub(start) & mask >= at.wrapping_sub(hole) & mask {
+                self.controls[hole] = control;
                 self.buckets[hole] = bucket;
                 hole = at;
             }
         }
+        self.controls[hole] = Self::EMPTY;
         self.buckets[hole] = Bucket::EMPTY;
     }
 
+    /// Where entry `slot`'s bucket, whose tag is `tag`, sits. Its run holds
+    /// it, so when one control byte in the run is the tag's, that byte is
+    /// its bucket's, and no bucket is read: a full cache's eviction then
+    /// reads only the control bytes unless a later bucket of the run has to
+    /// move back. Otherwise the buckets under the tag's byte are read for
+    /// the slot.
+    fn place_of(&self, tag: u32, slot: u16) -> usize {
+        let mask = self.mask();
+        let control = control_of(tag);
+        let (mut at, mut first, mut matches) = (tag as usize & mask, 0, 0_u32);
+        loop {
+            let byte = self.controls[at];
+            if byte == Self::EMPTY {
+                break;
+            }
+            if byte == control {
+                if matches == 0 {
+                    first = at;
+                }
+                matches += 1;
+            }
+            at = (at + 1) & mask;
+        }
+        if matches == 1 {
+            debug_assert_eq!(self.buckets[first].slot, slot, "the run's only byte");
+            return first;
+        }
+        self.position(tag, |bucket| bucket.slot == slot)
+            .expect("every entry is in the table")
+    }
+
     /// The full buckets, after checking every run: from its home to where
-    /// it sits, no bucket is empty, so a probe from its home finds it.
+    /// it sits, no bucket is empty, so a probe from its home finds it; and
+    /// each control byte against its bucket.
     #[cfg(test)]
     fn check(&self) -> usize {
         let mask = self.mask();
         let mut full = 0;
-        for (at, bucket) in self.buckets.iter().enumerate() {
+        assert_eq!(self.controls.len(), self.buckets.len(), "a byte a bucket");
+        for (at, (&control, bucket)) in self.controls.iter().zip(&*self.buckets).enumerate() {
+            assert_eq!(
+                control == Self::EMPTY,
+                bucket.is_empty(),
+                "bucket {at}'s control byte and bucket agree on empty"
+            );
             if bucket.is_empty() {
                 continue;
             }
+            assert_eq!(
+                control,
+                control_of(bucket.tag),
+                "bucket {at}'s control byte"
+            );
             full += 1;
             let mut on = bucket.tag as usize & mask;
             while on != at {
@@ -240,9 +305,9 @@ impl ShapeTable {
 
 /// Buckets per entry of capacity, at least ([`ShapeCache::new`]). Three
 /// held the full cache's two-probe hits (a width the text wraps at) 12 %
-/// slower than F-354's hashbrown table; four (512 KB at the engine's
-/// capacity) and the early own-home load in [`ShapeCache::find`] brought
-/// them level (F-353).
+/// slower than F-354's hashbrown table; four (512 KB of buckets and 64 KB
+/// of control bytes at the engine's capacity) and the early own-home load
+/// in [`ShapeCache::find`] brought them level (F-353).
 const TABLE_ROOM: usize = 4;
 
 /// The engine's shaped-text cache, under [`TextKey`]s, with no lock and no
@@ -255,8 +320,9 @@ const TABLE_ROOM: usize = 4;
 /// key's own). The `Unbounded` probe passes by an entry whose shape does
 /// not fit the request's width on the bucket's fit alone. A key is hashed
 /// once, when it is made, and a bucket keeps the hash's low half
-/// ([`TextKey::lane_hash`]), so a probe reads no field of the key and only
-/// the entries whose bucket holds the same half.
+/// ([`TextKey::lane_hash`]), so a probe reads no field of the key, only
+/// the buckets whose control byte holds the half's top seven bits, and
+/// only the entries whose bucket holds the same half.
 ///
 /// A full cache drops an entry by the clock (CLOCK, or second chance):
 /// each entry has a bit, which a hit sets, writing only if it was clear,
@@ -285,14 +351,14 @@ pub(crate) struct ShapeCache {
 
 impl ShapeCache {
     /// A cache of at most `capacity` entries, with its table of four
-    /// buckets or more per entry, a power of two: 65,536 buckets (512 KB)
-    /// for 10,000 entries.
+    /// buckets or more per entry, a power of two: 65,536 buckets (512 KB,
+    /// and 64 KB of control bytes) for 10,000 entries.
     ///
     /// The capacity is a `u16`, so at most 65,535 entries: their slots
     /// run 0 to 65,534, all below an empty bucket's ([`Bucket::EMPTY_SLOT`]),
     /// and a cache at that capacity fills and drops entries as any other,
-    /// with a table of 262,144 buckets (2 MB). More would need a wider
-    /// bucket.
+    /// with a table of 262,144 buckets (2 MB, and 256 KB of control
+    /// bytes). More would need a wider bucket.
     pub(crate) fn new(capacity: NonZeroU16) -> Self {
         let capacity = usize::from(capacity.get());
         Self {
@@ -324,18 +390,6 @@ impl ShapeCache {
             .map(|bucket| u32::from(bucket.slot))
     }
 
-    /// [`Self::slot_of`] from `at`, `key`'s home, whose bucket, `first`,
-    /// [`Self::find`] read before the `Unbounded` probe.
-    #[inline(never)]
-    fn slot_from(&self, key: TextKey, tag: u32, at: usize, first: Bucket) -> Option<u32> {
-        let entries = &self.entries;
-        self.table
-            .position_from(tag, at, first, |bucket| {
-                entries[usize::from(bucket.slot)].key == key
-            })
-            .map(|at| u32::from(self.table.buckets[at].slot))
-    }
-
     /// Where the shape for `key` is held, if it is: first the `Unbounded`
     /// entry, when it is exactly the shape `key`'s width would produce
     /// ([`ShapedText::fits`]), then `key` itself.
@@ -345,34 +399,25 @@ impl ShapeCache {
     /// fit reads the entry's lane in the next probe. Only a shape too wide
     /// for the bucket to hold its fit is asked at each request.
     ///
-    /// With a width, the key's own home bucket is loaded first, through
-    /// [`std::hint::black_box`] so the compiler cannot sink the load into
-    /// the second probe: its cache miss then overlaps the `Unbounded`
-    /// probe's instead of waiting for that probe's run to end. A plain load
-    /// was sunk and gained nothing. Measured against the same table without
-    /// it (F-353, 8 rotated rounds): in a full cache, wraps 26.7 to 24.4 ns
-    /// and label cut 26.1 to 25.0 ns a hit; on 256 warm texts, wraps 13.1
-    /// to 12.2 and label cut 12.9 to 11.9, while a request the `Unbounded`
-    /// entry serves pays the unused load and the own key's tag, fits 9.4 to
-    /// 10.3 and label fits 9.2 to 10.2. `black_box` only orders the load:
-    /// what `find` returns does not depend on it.
+    /// The own key's home bucket is not loaded ahead of the `Unbounded`
+    /// probe. Before the control bytes, loading it early (through
+    /// `black_box`, so it was not sunk) brought the full cache's wraps hit
+    /// from 27.1 to 26.0 ns and its label cut from 27.9 to 26.4 ns, but a
+    /// request the `Unbounded` entry serves paid the unused load, fits 21.0
+    /// to 22.1 ns (F-353, 8 rotated rounds). With the control bytes, the
+    /// table without it held wraps at 25.3 and label cut at 25.1 ns against
+    /// F-354's 26.4 and 26.6, the same as with it (25.4 and 25.1; 10
+    /// rotated rounds under load).
     pub(crate) fn find(&self, key: TextKey, content: &str, style: &TextStyle) -> Option<Slot> {
         let WidthKey::Px(px) = key.width() else {
             let slot = self.slot_of(key)?;
             return (&*self.entries[slot as usize].content == content).then_some(Slot(slot));
         };
         let unbounded = key.with_width(WidthKey::Unbounded);
-        let (own_tag, tag) = (tag_of(&key), tag_of(&unbounded));
-        let mask = self.table.mask();
-        let (own_at, at) = (own_tag as usize & mask, tag as usize & mask);
-        // Loaded now, for its miss to overlap the `Unbounded` probe's.
-        let own = std::hint::black_box(self.table.buckets[own_at]);
-        let first = self.table.buckets[at];
         let entries = &self.entries;
-        if let Some(at) = self.table.position_from(tag, at, first, |bucket| {
+        if let Some(bucket) = self.table.find(tag_of(&unbounded), |bucket| {
             bucket.may_serve(px) && entries[usize::from(bucket.slot)].key == unbounded
         }) {
-            let bucket = self.table.buckets[at];
             let entry = &entries[usize::from(bucket.slot)];
             if (bucket.fit != Bucket::FIT_ASK || entry.shaped.fits(style, Some(px as f32)))
                 && &*entry.content == content
@@ -380,7 +425,7 @@ impl ShapeCache {
                 return Some(Slot(u32::from(bucket.slot)));
             }
         }
-        let slot = self.slot_from(key, own_tag, own_at, own)?;
+        let slot = self.slot_of(key)?;
         (&*self.entries[slot as usize].content == content).then_some(Slot(slot))
     }
 
@@ -660,6 +705,65 @@ mod tests {
         for held in [held[0], held[1], held[3]] {
             assert_eq!(found(&table, held), Some(held.1));
         }
+    }
+
+    /// Tags in one run: two whose control bytes differ, two that share a
+    /// control byte and differ below it, and one whose top bits are clear.
+    /// Each is found, a tag that is held by none is not (whether its byte
+    /// is a held one's or not), and a removal moves the control bytes with
+    /// their buckets: of a bucket whose byte is its run's only one, and of
+    /// one whose byte another bucket of the run shares.
+    #[test]
+    fn a_run_tells_tags_apart_by_control_byte_and_tag() {
+        // Home 2 of 8, with `top` as the tag's top seven bits.
+        let tag = |top: u32, middle: u32| (top << 25) | (middle << 3) | 2;
+        let held = [
+            (tag(1, 0), 0),
+            (tag(2, 0), 1),
+            (tag(1, 1), 2),
+            (tag(0, 0), 3),
+        ];
+        let mut table = ShapeTable::new(8);
+        for (tag, slot) in held {
+            table.insert(bucket(tag, slot));
+        }
+        assert_eq!(
+            places(&table, &[0, 1, 2, 3]),
+            [Some(2), Some(3), Some(4), Some(5)],
+            "anchor: one run"
+        );
+        assert_eq!(
+            [2, 3, 4, 5].map(|at| table.controls[at]),
+            [0x81, 0x82, 0x81, 0x80],
+            "anchor: the first and third share a byte"
+        );
+        assert_eq!(table.check(), 4);
+        for held in held {
+            assert_eq!(found(&table, held), Some(held.1));
+            assert_eq!(
+                table.find(held.0, |_| true).map(|bucket| bucket.slot),
+                Some(held.1),
+                "its tag alone finds it"
+            );
+        }
+        for stranger in [tag(3, 0), tag(1, 2), tag(2, 1)] {
+            assert_eq!(table.find(stranger, |_| true), None, "{stranger:#x}");
+        }
+        table.remove(held[1].0, 1);
+        assert_eq!(places(&table, &[0, 2, 3]), [Some(2), Some(3), Some(4)]);
+        assert_eq!(table.check(), 3);
+        for held in [held[0], held[2], held[3]] {
+            assert_eq!(found(&table, held), Some(held.1));
+        }
+        assert_eq!(found(&table, held[1]), None);
+        // The third shares its run's byte with the first: the slot tells
+        // them apart. The last is its run's only 0x80.
+        table.remove(held[2].0, 2);
+        assert_eq!(places(&table, &[0, 2, 3]), [Some(2), None, Some(3)]);
+        table.remove(held[3].0, 3);
+        assert_eq!(places(&table, &[0, 2, 3]), [Some(2), None, None]);
+        assert_eq!(table.check(), 1);
+        assert_eq!(found(&table, held[0]), Some(0));
     }
 
     /// The table against a plain list over a long random mix of inserts and
@@ -1086,17 +1190,11 @@ mod tests {
         assert_eq!(cache.find(at(wide_fit), text, &style), Some(slot));
     }
 
-    /// Two keys whose hashes share their low 32 bits, a bucket's whole tag,
-    /// found by searching about 80,000 texts: the table cannot tell them
-    /// apart, so the cache compares the whole key. Each is found at its own
-    /// slot, the second one past the first in the same run; and with the
-    /// first dropped, the second is still found and the first is not.
-    #[test]
-    fn keys_that_share_a_tag_are_told_apart() {
-        let library = tuffy();
-        let style = TextStyle::default();
-        let shaped = Arc::new(fresh(&library, "any", &style, 1.0, None));
-        let key = |text: &str| TextKey::scaled_px(text, &style, None, 1.0);
+    /// Two texts whose keys in `width`'s lane share the low 32 bits of
+    /// their hashes, a bucket's whole tag, found by searching about 80,000
+    /// texts.
+    fn texts_sharing_a_tag(style: &TextStyle, width: Option<u32>) -> (String, String) {
+        let key = |text: &str| TextKey::scaled_px(text, style, width, 1.0);
         let mut seen = std::collections::HashMap::new();
         let (first, second) = (0..1_000_000_u32)
             .map(|index| format!("c{index}"))
@@ -1111,16 +1209,39 @@ mod tests {
             tag_of(&key(&second)),
             "anchor: one tag"
         );
+        (first, second)
+    }
+
+    /// Two keys that share a tag: the table cannot tell them apart, so the
+    /// cache compares the whole key, in each of its probes (a key's own,
+    /// the `Unbounded` one, and an insert's look for a held key). With no
+    /// width, each is found at its own slot, the second one past the first
+    /// in the same run, and a width the shape fits is served from the
+    /// second's `Unbounded` entry, not the first's; with the first dropped,
+    /// the second is still found and the first is not. Two bounded keys
+    /// that share a tag in their own lane are each found at their own slot.
+    #[test]
+    fn keys_that_share_a_tag_are_told_apart() {
+        let library = tuffy();
+        let style = TextStyle::default();
+        let shaped = Arc::new(fresh(&library, "any", &style, 1.0, None));
+        let key = |text: &str, width| TextKey::scaled_px(text, &style, width, 1.0);
+        let (first, second) = texts_sharing_a_tag(&style, None);
 
         let mut cache = ShapeCache::new(NonZeroU16::new(2).expect("nonzero"));
-        let one = cache.insert(key(&first), &first, &style, Arc::clone(&shaped));
-        let two = cache.insert(key(&second), &second, &style, Arc::clone(&shaped));
+        let one = cache.insert(key(&first, None), &first, &style, Arc::clone(&shaped));
+        let two = cache.insert(key(&second, None), &second, &style, Arc::clone(&shaped));
         assert_ne!(one, two);
-        assert_eq!(cache.keys(), [key(&first), key(&second)]);
-        assert_eq!(cache.find(key(&first), &first, &style), Some(one));
-        assert_eq!(cache.find(key(&second), &second, &style), Some(two));
+        assert_eq!(cache.keys(), [key(&first, None), key(&second, None)]);
+        assert_eq!(cache.find(key(&first, None), &first, &style), Some(one));
+        assert_eq!(cache.find(key(&second, None), &second, &style), Some(two));
+        assert_eq!(
+            cache.find(key(&second, Some(10_000)), &second, &style),
+            Some(two),
+            "the `Unbounded` probe passes the first's entry by"
+        );
         let mask = cache.table.mask();
-        let home = tag_of(&key(&first)) as usize & mask;
+        let home = tag_of(&key(&first, None)) as usize & mask;
         assert_eq!(
             cache.table.buckets[(home + 1) & mask].slot,
             two.0 as u16,
@@ -1128,11 +1249,33 @@ mod tests {
         );
 
         // The first is dropped to make room; the second stays found.
-        let third = key("third");
+        let third = key("third", None);
         cache.insert(third, "third", &style, Arc::clone(&shaped));
-        assert_eq!(cache.find(key(&first), &first, &style), None);
-        assert_eq!(cache.find(key(&second), &second, &style), Some(two));
-        assert_eq!(cache.keys(), [third, key(&second)]);
+        assert_eq!(cache.find(key(&first, None), &first, &style), None);
+        assert_eq!(cache.find(key(&second, None), &second, &style), Some(two));
+        assert_eq!(cache.keys(), [third, key(&second, None)]);
+
+        // Bounded keys, through the own key's probe.
+        let wrapped = Arc::new(fresh(&library, "alpha beta", &style, 1.0, Some(30.0)));
+        let (first, second) = texts_sharing_a_tag(&style, Some(30));
+        let mut cache = ShapeCache::new(NonZeroU16::new(2).expect("nonzero"));
+        let one = cache.insert(key(&first, Some(30)), &first, &style, Arc::clone(&wrapped));
+        let two = cache.insert(
+            key(&second, Some(30)),
+            &second,
+            &style,
+            Arc::clone(&wrapped),
+        );
+        assert_eq!(
+            cache.keys(),
+            [key(&first, Some(30)), key(&second, Some(30))],
+            "anchor: held under their own widths"
+        );
+        assert_eq!(cache.find(key(&first, Some(30)), &first, &style), Some(one));
+        assert_eq!(
+            cache.find(key(&second, Some(30)), &second, &style),
+            Some(two)
+        );
     }
 
     /// A full small cache of bounded entries beside their texts' unbounded
@@ -1322,7 +1465,11 @@ mod tests {
     /// a miss slow in one run only was the machine's. Its control
     /// ([`the_control_rehashes`]) is the table the cache had before, whose
     /// rehashes are slow in both. Timing, so ignored: run it in release
-    /// with `--ignored --nocapture`.
+    /// with `--ignored --nocapture`, on a quiet machine. On a loaded one,
+    /// two runs with `n1` and `n2` slow misses share one by chance about
+    /// `n1 * n2 / 6,000,000` times (a few runs in a hundred at a few hundred
+    /// slow misses a run): run it again before reading a shared miss as the
+    /// table's.
     #[test]
     #[ignore = "timing: run in release with --ignored --nocapture"]
     fn a_full_cache_never_rehashes() {
@@ -1342,7 +1489,7 @@ mod tests {
                 let key = next_key(&mut tick, &mut text, &style);
                 cache.insert(key, &text, &style, Arc::clone(&shaped));
             }
-            let buckets = cache.table.buckets.as_ptr();
+            let table = (cache.table.controls.as_ptr(), cache.table.buckets.as_ptr());
             let mut times = Vec::with_capacity(MISSES);
             let mut slow: Vec<(usize, u32)> = Vec::new();
             for miss in 0..MISSES {
@@ -1362,8 +1509,8 @@ mod tests {
                 "anchor: every miss evicts"
             );
             assert_eq!(
-                cache.table.buckets.as_ptr(),
-                buckets,
+                (cache.table.controls.as_ptr(), cache.table.buckets.as_ptr()),
+                table,
                 "the table is the one it was made with"
             );
             let [median, p99, p999, max] = spread(&mut times);
@@ -1372,7 +1519,7 @@ mod tests {
                  {median} ns, p99 {p99} ns, p99.9 {p999} ns, max {max} ns; table {} bytes \
                  (run {run})",
                 slow.len(),
-                size_of_val(&*cache.table.buckets),
+                size_of_val(&*cache.table.controls) + size_of_val(&*cache.table.buckets),
             );
             runs.push(slow);
             last = Some((cache, tick));
@@ -1458,8 +1605,9 @@ mod tests {
     /// that cache did under misses alone, in two runs of the same keys. It
     /// rehashes about every 218,000 misses, each rehash an insert over
     /// 20 µs at the same miss in every run: the timing must see one, and
-    /// [`slow_in_both`], the cache's check, must find some. Timing, so
-    /// ignored: run it in release with `--ignored --nocapture`.
+    /// [`slow_in_both`], the cache's check, must find a rehash among the
+    /// misses slow in both runs. Timing, so ignored: run it in release with
+    /// `--ignored --nocapture`.
     #[test]
     #[ignore = "timing: run in release with --ignored --nocapture"]
     fn the_control_rehashes() {
@@ -1489,6 +1637,7 @@ mod tests {
         let style = TextStyle::default();
         let entries = usize::from(SHAPE_CACHE_CAPACITY.get());
         let mut runs: Vec<Vec<(usize, u32)>> = Vec::new();
+        let mut rehash_misses: Vec<usize> = Vec::new();
         let mut text = String::new();
         for run in 1..=2 {
             // Filled as the cache is, its last fill insert the first to drop
@@ -1550,12 +1699,13 @@ mod tests {
                 rehashes.iter().map(|&(_, time)| time).collect::<Vec<_>>(),
             );
             runs.push(slow);
+            rehash_misses = rehashes.iter().map(|&(miss, _)| miss).collect();
         }
         let again = slow_in_both(&runs[0], &runs[1]);
         assert!(
-            !again.is_empty(),
+            again.iter().any(|miss| rehash_misses.contains(miss)),
             "anchor: the check that passes the cache sees the control's rehashes, slow at \
-             the same misses in both runs"
+             the same misses in both runs: {again:?} slow in both, rehashes at {rehash_misses:?}"
         );
         println!("control: slow at the same miss in both runs: {again:?}");
     }
