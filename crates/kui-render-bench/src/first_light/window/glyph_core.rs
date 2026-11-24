@@ -78,6 +78,7 @@ impl GlyphDevice {
     ) -> Result<(GlyphKeys, serde_json::Value), String> {
         let start = Instant::now();
         let keys = GlyphKeys::shape(&self.fonts, scale);
+        key_sets(&keys, scale)?;
         let rastered = shared.glyph_atlas_stats().rastered;
         let queued = shared.prewarm_glyphs(keys.prewarm());
         loop {
@@ -106,6 +107,29 @@ impl GlyphDevice {
     }
 }
 
+/// Whether each of `keys`' sets has a key: the scenes index them by
+/// remainder, so an empty one is refused when the window opens, not met
+/// on the frame thread.
+pub(super) fn key_sets(keys: &GlyphKeys, scale: f32) -> Result<(), String> {
+    if keys.scroll.is_empty() || keys.echo_ascii.is_empty() || keys.echo_pool.is_empty() {
+        return Err(format!(
+            "a glyph scene's key set is empty at scale {scale}: scroll {}, ASCII {}, pool {}",
+            keys.scroll.len(),
+            keys.echo_ascii.len(),
+            keys.echo_pool.len()
+        ));
+    }
+    Ok(())
+}
+
+/// The echo's due times, in both arms: an edit every [`ECHO_MS`], each
+/// idle jittered by 0 to one refresh period (`period_ns`) with the echo's
+/// seed ([`Args::echo_jitter_seed`]), so the edits fall at every phase of
+/// the display's refresh, not at one.
+pub(super) fn echo_schedule(args: &Args, period_ns: u64) -> BarSchedule {
+    BarSchedule::new(0, Some(ECHO_MS), 1).with_jitter(Some(args.echo_jitter_seed()), period_ns)
+}
+
 /// The scene's frames.
 enum Work {
     Scroll(Scroll),
@@ -123,6 +147,8 @@ pub(super) struct GlyphCore {
     /// The scripted echo's due times, and the frame thread's first sight
     /// of the next one due (its wake).
     schedule: BarSchedule,
+    /// The echo's jitter seed (both arms).
+    seed: u64,
     wake_ns: Option<u64>,
     /// The newest injected key press no frame has answered, its stamp.
     pending: Option<u64>,
@@ -131,6 +157,9 @@ pub(super) struct GlyphCore {
     prev: GlyphStats,
     first: Option<GlyphStats>,
     atlas_first: Option<AtlasStats>,
+    /// The window's resync requests and row errors at the core's start:
+    /// one in the run means a frame drew less than the scene.
+    errors_first: (u64, u64),
     rescaled: bool,
 }
 
@@ -158,13 +187,14 @@ impl GlyphCore {
             arm: args.echo_arm,
             scale,
             wait: args.first_use_wait(),
-            schedule: BarSchedule::new(0, Some(ECHO_MS), 1)
-                .with_jitter(args.jitter_seed, period_ns),
+            schedule: echo_schedule(args, period_ns),
+            seed: args.echo_jitter_seed(),
             wake_ns: None,
             pending: None,
             prev: window.counters().glyphs,
             first: None,
             atlas_first: None,
+            errors_first: errors(window),
             rescaled: false,
         }
     }
@@ -287,6 +317,17 @@ impl GlyphCore {
                 .refused
                 .push("the window's scale changed: the keys are the opening scale's".to_owned());
         }
+        let (resyncs, row_errors) = errors(window);
+        let (resyncs, row_errors) = (
+            resyncs - self.errors_first.0,
+            row_errors - self.errors_first.1,
+        );
+        if resyncs + row_errors > 0 {
+            summary.refused.push(format!(
+                "the renderer asked for {resyncs} resyncs and met {row_errors} row errors: frames \
+                 drew less than the scene"
+            ));
+        }
         let atlas_json = json!({
             "rastered": atlas.rastered - before.rastered,
             "raster_ns": atlas.raster_ns - before.raster_ns,
@@ -314,6 +355,9 @@ impl GlyphCore {
             "first_use_wait_us": self.wait.as_micros() as u64,
             "scale": self.scale,
             "echo_arm": format!("{:?}", self.arm),
+            "echo_jitter_seed": self.seed,
+            "resync_requests": resyncs,
+            "row_errors": row_errors,
             "waker": "the renderer's glyph waker signals the frame thread's wake slot (Paint), \
                 as kui-app's window does",
             "atlas": atlas_json,
@@ -325,22 +369,22 @@ impl GlyphCore {
     }
 }
 
-/// Post a key press through `events` at each of the echo's due times
-/// (every [`ECHO_MS`], jittered by up to `period_ns` with `seed`), from
-/// the window's show until its run ends, each stamped at its post.
-pub(super) fn post_keys(
-    events: WindowEventTx,
-    bridge: Arc<Bridge>,
-    seed: Option<u64>,
-    period_ns: u64,
-) {
+/// The window's resync requests and row errors so far.
+fn errors(window: &WindowRenderer) -> (u64, u64) {
+    let counters = window.counters();
+    (counters.resync_requests, counters.row_errors)
+}
+
+/// Post a key press through `events` at each of `schedule`'s due times
+/// ([`echo_schedule`]), from the window's show until its run ends, each
+/// stamped at its post.
+pub(super) fn post_keys(events: WindowEventTx, bridge: Arc<Bridge>, mut schedule: BarSchedule) {
     while bridge.shown_ns.load(Ordering::Acquire) == 0 {
         if bridge.abort.load(Ordering::Acquire) {
             return;
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    let mut schedule = BarSchedule::new(0, Some(ECHO_MS), 1).with_jitter(seed, period_ns);
     schedule.start(stamp_ns(Instant::now()));
     loop {
         let due = schedule.next_due_ns().unwrap_or(0);

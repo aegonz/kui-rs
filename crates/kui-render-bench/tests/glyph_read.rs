@@ -381,6 +381,35 @@ fn the_echo_ends_at_the_frame_its_glyph_shows_on() {
         })
     };
     let mut frames = opening();
+    // Echoes on the opening (two ASCII ones: the second is not the first
+    // of its kind), the first fresh one, and one on a FULL frame (it draws
+    // with everything) are left out of the spans.
+    for at in [0, 1] {
+        frames[at].glyph = Some(GlyphFrame {
+            echo: echo(EchoKind::Ascii, 0),
+            ..resident_only()
+        });
+    }
+    frames.push(frame(
+        6,
+        Some(0),
+        GlyphFrame {
+            assigned: 1,
+            requested: 1,
+            landed: 1,
+            echo: echo(EchoKind::Fresh, 2),
+            ..GlyphFrame::default()
+        },
+    ));
+    frames.push(frame(
+        7,
+        Some(0),
+        GlyphFrame {
+            full: true,
+            echo: echo(EchoKind::Ascii, 3),
+            ..resident_only()
+        },
+    ));
     // An ASCII echo, stamped 3.5 ms before its frame's presented time.
     frames.push(frame(
         10,
@@ -473,6 +502,7 @@ fn the_echo_ends_at_the_frame_its_glyph_shows_on() {
     // nearest rank.
     assert_eq!(read.fresh_ms.p50, Some(3.5));
     assert_eq!((read.fresh_landed_late, read.no_glass), (2, 2));
+    assert_eq!(read.left_out, 4);
 }
 
 #[test]

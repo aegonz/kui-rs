@@ -33,7 +33,10 @@
 //!   when its raster landed in that apply; when it overflowed, the first
 //!   later frame that landed late rasters, up to the next echo's frame (one
 //!   echo is in flight at a time). A raster never placed shows nothing: a
-//!   run with one is void (it drew less than it asked for).
+//!   run with one is void (it drew less than it asked for). Echoes on the
+//!   opening's or a FULL frame, and the first of each kind (the glyph
+//!   path's first draw, the worker's first raster for a frame), are left
+//!   out of the spans; their checks still hold.
 
 use kui_render::{GlyphStats, LockWaits};
 use serde::Serialize;
@@ -211,6 +214,9 @@ pub struct EchoRead {
     /// whose frame made no first use (each must).
     pub ascii_not_resident: u64,
     pub fresh_without_first_use: u64,
+    /// Echoes left out of the spans: on the opening's or a FULL frame, or
+    /// the first of their kind.
+    pub left_out: u64,
 }
 
 /// A glyph run's summary.
@@ -369,6 +375,13 @@ impl GlyphSummary {
     fn echo(frames: &[FrameRecord], glyph: &[(usize, &FrameRecord, GlyphFrame)]) -> EchoRead {
         let mut read = EchoRead::default();
         let (mut ascii, mut fresh) = (Vec::new(), Vec::new());
+        let opening: Vec<usize> = (frames.iter().enumerate())
+            .filter(|(_, f)| f.presented())
+            .take(OPENING_FRAMES)
+            .map(|(at, _)| at)
+            .collect();
+        // Whether an echo of each kind came before: the first is left out.
+        let (mut ascii_seen, mut fresh_seen) = (false, false);
         for (at, f, g) in glyph {
             let Some(echo) = g.echo else { continue };
             let glass = match echo.kind {
@@ -389,6 +402,14 @@ impl GlyphSummary {
                     }
                 }
             };
+            let seen = match echo.kind {
+                EchoKind::Ascii => std::mem::replace(&mut ascii_seen, true),
+                EchoKind::Fresh => std::mem::replace(&mut fresh_seen, true),
+            };
+            if !seen || g.full || opening.contains(at) {
+                read.left_out += 1;
+                continue;
+            }
             let Some(glass) = glass else {
                 read.no_glass += 1;
                 continue;

@@ -123,6 +123,7 @@ impl GlyphKeys {
             let mut bits: Vec<GlyphKeyBits> = (keys.into_iter())
                 .map(|key| GlyphKeyBits::from_words(key.to_bits()))
                 .collect();
+            bits.sort_unstable_by_key(|key| key.words());
             bits.dedup();
             bits
         };
