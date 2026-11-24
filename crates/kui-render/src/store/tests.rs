@@ -1,7 +1,8 @@
 //! The store without a GPU: placement, retirement and the table's bounds.
 
 use kui_records::{
-    DeltaFlags, FrameDelta, Layer, LineRec, Paint, QuadRec, RowIndex, SegmentHeader, SegmentId,
+    DeltaFlags, FrameDelta, GlyphRec, Layer, LineRec, Paint, QuadRec, RowIndex, SegmentHeader,
+    SegmentId, SlotRef,
 };
 use kui_types::Color;
 
@@ -258,6 +259,227 @@ fn a_kind_swap_with_equal_counts_reads_its_addresses_again() {
     let changes = store.refresh();
     assert!(changes.addresses && changes.structure, "{changes:?}");
     assert_eq!(slots(&store), [before[1], before[0]]);
+}
+
+/// A segment that holds or writes one kind takes the single-kind path; a
+/// mixed write, or one that changes the segment's kind, the path over every
+/// kind. Either way the mask ends as the parts that hold a place.
+#[test]
+fn writes_of_one_kind_take_the_single_kind_path() {
+    let mut store = Store::new(config(1024, u64::MAX));
+    let mut delta = FrameDelta::new();
+    let mut frame = 0;
+    let mut step = |store: &mut Store, edit: &dyn Fn(&mut FrameDelta)| {
+        delta.reset();
+        edit(&mut delta);
+        let before = store.paths;
+        apply(store, &delta, idle(frame));
+        frame += 1;
+        (store.paths.0 - before.0, store.paths.1 - before.1)
+    };
+    let lines = |delta: &mut FrameDelta| {
+        let line = LineRec::new([0.0, 0.0], [1.0, 1.0], 1.0, Paint::slot(1), RowIndex::ZERO);
+        let mut segment = delta.begin_segment(SegmentHeader {
+            id: SegmentId::new(0, 0).expect("small id"),
+            layer: Layer::Base,
+            root_row: RowIndex::ZERO,
+            order_key: 0,
+            clip_group: 0,
+        });
+        segment.push(&[line; 3]);
+        segment.finish();
+    };
+    assert_eq!(
+        step(&mut store, &|d| write(d, 0, 0, 2)),
+        (1, 0),
+        "new, quads only"
+    );
+    assert_eq!(
+        step(&mut store, &|d| write(d, 0, 0, 5)),
+        (1, 0),
+        "quads to more quads"
+    );
+    assert_eq!(
+        step(&mut store, &|d| write_mixed(d, 0, false)),
+        (0, 1),
+        "quads to mixed"
+    );
+    assert_eq!(
+        step(&mut store, &|d| write_mixed(d, 0, true)),
+        (0, 1),
+        "mixed to mixed"
+    );
+    assert_eq!(step(&mut store, &lines), (0, 1), "mixed to lines");
+    assert_eq!(step(&mut store, &lines), (1, 0), "lines to lines");
+    assert_eq!(
+        step(&mut store, &|d| write(d, 0, 0, 1)),
+        (0, 1),
+        "lines to quads"
+    );
+    let segment = store.table.rows()[0];
+    assert_eq!(segment.kinds, 0b001);
+    assert_eq!(segment.parts[0].used, 1);
+    assert_eq!(
+        [segment.parts[1].place, segment.parts[2].place],
+        [Place::None; 2]
+    );
+    assert_eq!(
+        step(&mut store, &|d| d.remove_segment(id(0))),
+        (0, 0),
+        "removed"
+    );
+    assert_eq!(store.table.rows()[0].kinds, 0, "a removal holds no kind");
+    let glyphs = |delta: &mut FrameDelta| {
+        let slot = SlotRef::new(0, 1).expect("small index");
+        let glyph = GlyphRec::new([4.0, 12.0], slot, Paint::slot(1), RowIndex::ZERO);
+        let mut segment = delta.begin_segment(SegmentHeader {
+            id: SegmentId::new(0, 1).expect("small id"),
+            layer: Layer::Base,
+            root_row: RowIndex::ZERO,
+            order_key: 0,
+            clip_group: 0,
+        });
+        for _ in 0..2 {
+            segment
+                .push_with_bounds(&[glyph], [0.0, 0.0, 8.0, 12.0], 0.0)
+                .expect("one row");
+        }
+        segment.finish();
+    };
+    assert_eq!(step(&mut store, &glyphs), (1, 0), "re-mounted as glyphs");
+    let segment = store.table.rows()[0];
+    assert_eq!((segment.kinds, segment.parts[2].used), (0b100, 2));
+    let empty = |delta: &mut FrameDelta| {
+        let segment = delta.begin_segment(SegmentHeader {
+            id: SegmentId::new(0, 1).expect("small id"),
+            layer: Layer::Base,
+            root_row: RowIndex::ZERO,
+            order_key: 0,
+            clip_group: 0,
+        });
+        segment.finish();
+    };
+    assert_eq!(
+        step(&mut store, &empty),
+        (1, 0),
+        "glyphs to nothing frees them"
+    );
+    let segment = store.table.rows()[0];
+    assert_eq!((segment.kinds, segment.parts[2].place), (0, Place::None));
+    assert_eq!(step(&mut store, &empty), (0, 0), "nothing to nothing");
+    assert_eq!(
+        step(&mut store, &|d| write(d, 0, 1, 1)),
+        (1, 0),
+        "nothing to quads"
+    );
+}
+
+/// Lines and glyphs on segment 0 of generation `generation`, `count` of
+/// each kind given.
+fn write_lines_glyphs(delta: &mut FrameDelta, generation: u32, lines: usize, glyphs: usize) {
+    let line = LineRec::new([0.0, 0.0], [1.0, 1.0], 1.0, Paint::slot(1), RowIndex::ZERO);
+    let slot = SlotRef::new(0, 1).expect("small index");
+    let glyph = GlyphRec::new([4.0, 12.0], slot, Paint::slot(1), RowIndex::ZERO);
+    let mut segment = delta.begin_segment(SegmentHeader {
+        id: SegmentId::new(0, generation).expect("small id"),
+        layer: Layer::Base,
+        root_row: RowIndex::ZERO,
+        order_key: 0,
+        clip_group: 0,
+    });
+    if lines > 0 {
+        segment.push(&vec![line; lines]);
+    }
+    for _ in 0..glyphs {
+        segment
+            .push_with_bounds(&[glyph], [0.0, 0.0, 8.0, 12.0], 0.0)
+            .expect("one row");
+    }
+    segment.finish();
+}
+
+/// Either path places each kind's part for its count and counts what it
+/// placed as the loops over every kind did: every retained record, and the
+/// stale ones (in blocks an earlier frame handed out).
+#[test]
+fn each_kind_is_placed_and_counted() {
+    let mut store = Store::new(config(1024, u64::MAX));
+    let mut delta = FrameDelta::new();
+    let mut frame = 0;
+    let mut step = |store: &mut Store, edit: &dyn Fn(&mut FrameDelta)| {
+        delta.reset();
+        edit(&mut delta);
+        let at = idle(frame);
+        frame += 1;
+        store.retire(at.fence);
+        let placed = store.apply_structure(&delta, at);
+        let used = store.table.rows()[0].parts.map(|part| part.used);
+        (placed.records, placed.stale, used)
+    };
+    let none = [0; DRAWN.len()];
+    let quads = |n| move |d: &mut FrameDelta| write(d, 0, 0, n);
+    let lines = |n| move |d: &mut FrameDelta| write_lines_glyphs(d, 0, n, 0);
+    let glyphs = |n| move |d: &mut FrameDelta| write_lines_glyphs(d, 0, 0, n);
+    assert_eq!(
+        step(&mut store, &quads(2)),
+        ([2, 0, 0], none, [2, 0, 0]),
+        "fresh quads"
+    );
+    assert_eq!(
+        step(&mut store, &quads(2)),
+        ([2, 0, 0], [2, 0, 0], [2, 0, 0]),
+        "in place"
+    );
+    assert_eq!(
+        step(&mut store, &lines(3)),
+        ([0, 3, 0], none, [0, 3, 0]),
+        "to lines"
+    );
+    assert_eq!(
+        step(&mut store, &lines(3)),
+        ([0, 3, 0], [0, 3, 0], [0, 3, 0]),
+        "in place"
+    );
+    assert_eq!(step(&mut store, &lines(9)).2, [0, 9, 0], "more lines");
+    assert_eq!(
+        step(&mut store, &glyphs(2)),
+        ([0, 0, 2], none, [0, 0, 2]),
+        "to glyphs"
+    );
+    assert_eq!(step(&mut store, &glyphs(9)).2, [0, 0, 9], "more glyphs");
+    let both = |d: &mut FrameDelta| write_lines_glyphs(d, 0, 3, 2);
+    assert_eq!(
+        step(&mut store, &both),
+        ([0, 3, 2], none, [0, 3, 2]),
+        "lines and glyphs"
+    );
+    assert_eq!(
+        step(&mut store, &both),
+        ([0, 3, 2], [0, 3, 2], [0, 3, 2]),
+        "in place"
+    );
+}
+
+/// A part that could not be placed (past the transient region's limit)
+/// holds no place, so the segment holds no kind until a write fits.
+#[test]
+fn a_part_not_drawn_holds_no_kind() {
+    let mut store = Store::new(StoreConfig {
+        max_records: [200; DRAWN.len()],
+        ..config(64, 0)
+    });
+    let mut delta = FrameDelta::new();
+    write(&mut delta, 0, 0, 300);
+    apply(&mut store, &delta, idle(0));
+    assert_eq!(store.stats().not_drawn, 1);
+    let segment = store.table.rows()[0];
+    assert_eq!((segment.kinds, segment.parts[0].place), (0, Place::None));
+    delta.reset();
+    write(&mut delta, 0, 0, 1);
+    apply(&mut store, &delta, idle(1));
+    let segment = store.table.rows()[0];
+    assert_eq!(segment.kinds, 0b001);
+    assert!(matches!(segment.parts[0].place, Place::Transient { .. }));
 }
 
 #[test]

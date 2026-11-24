@@ -61,6 +61,17 @@ use crate::upload::{Fence, Sink};
 /// `fetch_index` (shaders/common.wgsl) will mask it off.
 pub(crate) const MAX_RECORDS: u32 = 1 << 24;
 
+// `Segment::kinds` holds a bit per drawn kind, and `Store::place` has a
+// single-kind arm for each: a new kind adds its arm there.
+const _: () = assert!(
+    DRAWN.len() == 3,
+    "give the new kind its arm in Store::place"
+);
+const _: () = assert!(
+    DRAWN.len() <= u8::BITS as usize,
+    "Segment::kinds holds a bit per kind"
+);
+
 /// Each drawn kind's record size in bytes.
 const SIZES: [usize; DRAWN.len()] = {
     let mut sizes = [0; DRAWN.len()];
@@ -434,6 +445,10 @@ pub(crate) struct Store {
     /// kinds or counts, or whose blocks or spans, changed: their entries'
     /// addresses may have. Reserved, and past it `addresses_all`.
     touched: Vec<u32>,
+    /// Writes placed by the one-kind path and by the several-kinds one; a
+    /// write of no kinds onto a segment of none takes neither.
+    #[cfg(test)]
+    paths: (u32, u32),
     /// Footprints that runs no longer have, as (container, footprint) from
     /// their caches: removed, replaced or moved in order. Reserved; past
     /// it the layering starts over.
@@ -497,6 +512,8 @@ impl Store {
             painter_dirty: false,
             addresses_all: false,
             touched: Vec::with_capacity(segments),
+            #[cfg(test)]
+            paths: (0, 0),
             vacated: Vec::with_capacity(runs),
             vacated_overflow: false,
             reshaped: Vec::with_capacity(changes_capacity(runs)),
@@ -669,6 +686,7 @@ impl Store {
                 continue;
             }
             let parts = std::mem::take(&mut segment.parts);
+            segment.kinds = 0;
             for (slot, part) in parts.into_iter().enumerate() {
                 Self::release(&mut self.allocs, &mut self.transient, slot, part, frame);
             }
@@ -695,6 +713,7 @@ impl Store {
         for write in delta.segments() {
             let runs = delta.runs_of(write);
             let mut totals = [0u32; DRAWN.len()];
+            let mut kinds = 0u8;
             let mut kept_runs = 0;
             for run in runs {
                 if slot(run.kind).is_none() {
@@ -706,6 +725,7 @@ impl Store {
                     kept_runs += 1;
                     if let Kept::Draw(slot) = kind {
                         totals[slot] += run.count;
+                        kinds |= 1 << slot;
                     }
                 }
             }
@@ -727,20 +747,27 @@ impl Store {
             // A rewrite in place with the same kinds and counts keeps its
             // entries' addresses: the encode reads nothing again for it.
             let mut readdress = self.place_runs(index, runs, kept_runs, moved && was_live);
-            for (slot, &need) in totals.iter().enumerate() {
-                readdress |= self.place_part(index, slot, need, frame);
-            }
-            // The parts as placed, read once: copying transient records
-            // moves no part.
-            let parts = self.table.rows()[index].parts;
-            for (slot, part) in parts.iter().enumerate() {
-                if let Place::Retained(_) = part.place {
-                    placed.records[slot] += totals[slot];
-                    if part.fresh_for != frame.fence.open() {
-                        placed.stale[slot] += totals[slot];
-                    }
-                }
-            }
+            // The kinds the segment holds before or after the write. One
+            // kind (a segment of quads, or of glyphs) is placed with a
+            // constant slot, so the write's cost does not grow with the
+            // drawn kinds; a kind it neither holds nor writes has nothing to
+            // place, count or copy.
+            let kinds = self.table.rows()[index].kinds | kinds;
+            readdress |= match kinds {
+                0 => false,
+                0b001 => self.place_one::<0>(delta, runs, index, totals[0], frame, &mut placed),
+                0b010 => self.place_one::<1>(delta, runs, index, totals[1], frame, &mut placed),
+                0b100 => self.place_one::<2>(delta, runs, index, totals[2], frame, &mut placed),
+                _ => self.place_all(delta, runs, index, &totals, frame, &mut placed),
+            };
+            debug_assert_eq!(
+                self.table.rows()[index].kinds,
+                (0..DRAWN.len()).fold(0, |kinds, slot| {
+                    let held = self.table.rows()[index].parts[slot].place != Place::None;
+                    kinds | u8::from(held) << slot
+                }),
+                "a segment's kinds are the parts that hold a place"
+            );
             if readdress {
                 if self.touched.len() < self.touched.capacity() {
                     self.touched.push(index as u32);
@@ -748,13 +775,79 @@ impl Store {
                     self.addresses_all = true;
                 }
             }
-            for (slot, part) in parts.iter().enumerate() {
-                if let Place::Transient { first } = part.place {
-                    self.copy_transient(delta, runs, slot, first, totals[slot]);
+        }
+        placed
+    }
+
+    /// [`Self::place`]'s parts for a segment that holds or writes only the
+    /// kind in `S`: its part placed, counted and, when transient, filled.
+    /// Whether the part's place changed.
+    #[inline]
+    fn place_one<const S: usize>(
+        &mut self,
+        delta: &FrameDelta,
+        runs: &[Run],
+        index: usize,
+        need: u32,
+        frame: Frame,
+        placed: &mut Placed,
+    ) -> bool {
+        #[cfg(test)]
+        {
+            self.paths.0 += 1;
+        }
+        let readdress = self.place_part(index, S, need, frame);
+        let part = self.table.rows()[index].parts[S];
+        match part.place {
+            Place::Retained(_) => {
+                placed.records[S] += need;
+                if part.fresh_for != frame.fence.open() {
+                    placed.stale[S] += need;
+                }
+            }
+            Place::Transient { first } => self.copy_transient(delta, runs, S, first, need),
+            Place::None => {}
+        }
+        readdress
+    }
+
+    /// [`Self::place`]'s parts for a segment of several kinds, before or
+    /// after the write: each kind's part placed, then counted, then the
+    /// transient ones filled. Whether any part's place changed.
+    fn place_all(
+        &mut self,
+        delta: &FrameDelta,
+        runs: &[Run],
+        index: usize,
+        totals: &[u32; DRAWN.len()],
+        frame: Frame,
+        placed: &mut Placed,
+    ) -> bool {
+        #[cfg(test)]
+        {
+            self.paths.1 += 1;
+        }
+        let mut readdress = false;
+        for (slot, &need) in totals.iter().enumerate() {
+            readdress |= self.place_part(index, slot, need, frame);
+        }
+        // The parts as placed, read once: copying transient records
+        // moves no part.
+        let parts = self.table.rows()[index].parts;
+        for (slot, part) in parts.iter().enumerate() {
+            if let Place::Retained(_) = part.place {
+                placed.records[slot] += totals[slot];
+                if part.fresh_for != frame.fence.open() {
+                    placed.stale[slot] += totals[slot];
                 }
             }
         }
-        placed
+        for (slot, part) in parts.iter().enumerate() {
+            if let Place::Transient { first } = part.place {
+                self.copy_transient(delta, runs, slot, first, totals[slot]);
+            }
+        }
+        readdress
     }
 
     /// Store a write's kept runs. A run that keeps its slot and its shape
@@ -892,7 +985,13 @@ impl Store {
                 None => self.place_transient(slot, need),
             };
         }
-        self.table.rows_mut()[index].parts[slot] = placed;
+        let segment = &mut self.table.rows_mut()[index];
+        segment.parts[slot] = placed;
+        if placed.place == Place::None {
+            segment.kinds &= !(1 << slot);
+        } else {
+            segment.kinds |= 1 << slot;
+        }
         placed.place != part.place
     }
 
