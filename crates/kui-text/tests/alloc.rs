@@ -360,12 +360,17 @@ fn a_miss_reuses_the_engines_buffer() {
 }
 
 /// What a shape hit costs, per width lane, through an engine: the fastest
-/// of 7 repeats of 400 rounds over 256 texts, in nanoseconds per hit.
-/// Lanes: no width; a width the text fits, served from the unbounded
-/// entry; a width it wraps at, its own entry after a look at the unbounded
-/// one; an ellipsis label that fits; one the ellipsis cuts. Every lookup
-/// hits and allocates nothing. Timing, so ignored: run it in release with
-/// `--ignored --nocapture`.
+/// of 7 repeats of 400 rounds over 256 texts, in nanoseconds per hit. Each
+/// lane runs in a fresh engine whose first entry is another text, so no
+/// timed hit moves the least recently used entry, and that holds the
+/// texts' unbounded entries only where the lane says. Lanes: no width; a
+/// width the text fits, served from the unbounded entry; a width it wraps
+/// at, its own entry after a look at the unbounded one, and with no
+/// unbounded entry to look at; an ellipsis label that fits, served from
+/// the unbounded entry; one the ellipsis cuts, its own entry after a look
+/// at the label's unbounded one. Every timed lookup hits and allocates
+/// nothing. Timing, so ignored: run it in release with `--ignored
+/// --nocapture`.
 #[test]
 #[ignore = "timing: run in release with --ignored --nocapture"]
 fn hit_costs() {
@@ -378,22 +383,56 @@ fn hit_costs() {
         .font_data(TUFFY)
         .default_family("Tuffy")
         .build();
-    let mut engine = TextEngine::new(&library);
     let plain = TextStyle::default();
     let label = TextStyle::default().single_line();
     let texts: Vec<String> = (0..256)
         .map(|index| format!("PX {:.2}", 100.0 + f64::from(index) * 0.37))
         .collect();
-    for (lane, style, width) in [
-        ("no width", plain, None),
-        ("fits (1,000 px)", plain, Some(1_000)),
-        ("wraps (30 px)", plain, Some(30)),
-        ("label fits (400 px)", label, Some(400)),
-        ("label cut (40 px)", label, Some(40)),
+    // Anchors: at 30 px the texts wrap, at 40 px the label is cut, at
+    // 1,000 and 400 px both fit.
+    let mut probe = TextEngine::new(&library);
+    for text in &texts {
+        let line = probe.shape_style(text, &plain, None, 1.0).size();
+        let label_line = probe.shape_style(text, &label, None, 1.0).size();
+        assert!(probe.shape_style(text, &plain, Some(30), 1.0).size().height > line.height);
+        assert!(probe.shape_style(text, &label, Some(40), 1.0).size().width < label_line.width);
+        assert_eq!(
+            probe.shape_style(text, &plain, Some(1_000), 1.0).size(),
+            line
+        );
+        assert_eq!(
+            probe.shape_style(text, &label, Some(400), 1.0).size(),
+            label_line
+        );
+    }
+    // Name, style, width, whether the texts' unbounded entries are made
+    // first, and whether the unbounded entry serves the width.
+    for (lane, style, width, unbounded_first, shared) in [
+        ("no width", plain, None, false, false),
+        ("fits (1,000 px)", plain, Some(1_000), false, true),
+        ("wraps (30 px)", plain, Some(30), true, false),
+        ("wraps, no unbounded entry", plain, Some(30), false, false),
+        ("label fits (400 px)", label, Some(400), false, true),
+        ("label cut (40 px)", label, Some(40), true, false),
     ] {
+        let mut engine = TextEngine::new(&library);
+        black_box(engine.shape_style("another text", &style, None, 1.0));
+        let warm = allocations();
+        if unbounded_first {
+            for text in &texts {
+                black_box(engine.shape_style(text, &style, None, 1.0));
+            }
+        }
+        let shapes = engine.shape_invocations();
         for text in &texts {
             black_box(engine.shape_style(text, &style, width, 1.0));
         }
+        assert!(allocations() > warm, "anchor: the counter sees the misses");
+        assert_eq!(
+            engine.shape_invocations() - shapes,
+            texts.len() as u64,
+            "anchor: {lane}: each text missed once"
+        );
         let shapes = engine.shape_invocations();
         let before = allocations();
         let mut best = f64::MAX;
@@ -417,6 +456,11 @@ fn hit_costs() {
             "{lane}: every lookup hits"
         );
         assert_eq!(allocations() - before, 0, "{lane}: a hit allocates nothing");
+        if shared {
+            // Served from the unbounded entry: a request with no width hits.
+            black_box(engine.shape_style(&texts[0], &style, None, 1.0));
+            assert_eq!(engine.shape_invocations(), shapes, "anchor: {lane}: shared");
+        }
         println!("hit, {lane}: {best:.1} ns");
     }
 }

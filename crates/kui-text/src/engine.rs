@@ -154,9 +154,16 @@ struct CacheEntry {
 /// with one (the `Unbounded` lane, then the key's own). A key is hashed
 /// once, when it is made, and the table takes that word as the hash
 /// ([`KeyHashBuilder`]), so a probe hashes nothing. A full cache
-/// overwrites its oldest entry in place: an insert allocates nothing but
-/// the entry's text, and the table is sized for the capacity when the
-/// cache is made.
+/// overwrites its oldest entry in place, so an insert allocates nothing
+/// but the entry's text.
+///
+/// The table is made with room for four keys per entry, about 330 KB at
+/// 10,000 entries. An eviction in a crowded table leaves a tombstone, and
+/// once tombstones use up the table's room an insert rehashes it, about
+/// 140 µs at 10,000 entries: a frame hitch on a miss. On a model of this
+/// table under steady misses, a table made with room for the capacity
+/// grew once (164 KB) and then rehashed every 220,000 misses or so; with
+/// room for four times the capacity it rehashed once in 5,000,000.
 struct ShapeCache {
     /// Each held key's entry index, hashed by the key.
     table: HashTable<u32>,
@@ -177,12 +184,21 @@ fn hash_of(key: &TextKey) -> u64 {
     KeyHashBuilder::default().hash_one(key)
 }
 
+/// The table's room, in keys per entry of capacity ([`ShapeCache`]).
+const TABLE_ROOM: usize = 4;
+
 impl ShapeCache {
     /// A `u32` capacity keeps every index below [`NO_SLOT`].
     fn new(capacity: NonZeroU32) -> Self {
+        Self::with_table(capacity, capacity.get() as usize * TABLE_ROOM)
+    }
+
+    /// A cache of `capacity` entries whose table starts with room for
+    /// `table` keys. Tests start it small, so it grows and rehashes.
+    fn with_table(capacity: NonZeroU32, table: usize) -> Self {
         let capacity = capacity.get() as usize;
         Self {
-            table: HashTable::with_capacity(capacity),
+            table: HashTable::with_capacity(table),
             entries: Vec::new(),
             capacity,
             newest: NO_SLOT,
@@ -219,6 +235,12 @@ impl ShapeCache {
     /// The shape in `slot`, marked most recently used.
     fn get(&mut self, slot: Slot) -> &Arc<ShapedText> {
         self.touch(slot.0);
+        self.shaped(slot)
+    }
+
+    /// The shape in `slot`, left where it is in the recency list: an
+    /// insert's slot is the newest already.
+    fn shaped(&self, slot: Slot) -> &Arc<ShapedText> {
         &self.entries[slot.0 as usize].shaped
     }
 
@@ -287,12 +309,27 @@ impl ShapeCache {
         Slot(slot)
     }
 
-    /// Move `slot` to the newest end of the recency list.
+    /// Move `slot` to the newest end of the recency list. Unless it is the
+    /// newest already, it has a newer entry and the list is not empty, so
+    /// only its older side can be the list's end.
     fn touch(&mut self, slot: u32) {
-        if slot != self.newest {
-            self.unlink(slot);
-            self.link_newest(slot);
+        let newest = self.newest;
+        if slot == newest {
+            return;
         }
+        let entry = &self.entries[slot as usize];
+        let (newer, older) = (entry.newer, entry.older);
+        self.entries[newer as usize].older = older;
+        if older == NO_SLOT {
+            self.oldest = newer;
+        } else {
+            self.entries[older as usize].newer = newer;
+        }
+        self.entries[newest as usize].newer = slot;
+        let entry = &mut self.entries[slot as usize];
+        entry.newer = NO_SLOT;
+        entry.older = newest;
+        self.newest = slot;
     }
 
     /// Take `slot` out of the recency list.
@@ -340,6 +377,10 @@ impl ShapeCache {
         assert_eq!(self.oldest, newer, "the list ends at the oldest");
         assert_eq!(keys.len(), self.table.len());
         assert_eq!(keys.len(), self.entries.len());
+        assert!(
+            self.entries.capacity() <= self.capacity,
+            "the entries never grow past the capacity"
+        );
         keys
     }
 }
@@ -598,11 +639,11 @@ impl TextEngine {
     ) -> &Arc<ShapedText> {
         self.owner.check();
         let key = TextKey::scaled_px(text, style, max_width_px, scale);
-        let slot = match self.cache.find(key, text, style) {
-            Some(slot) => slot,
-            None => self.shape_miss(key, text, style, scale),
-        };
-        self.cache.get(slot)
+        if let Some(slot) = self.cache.find(key, text, style) {
+            return self.cache.get(slot);
+        }
+        let slot = self.shape_miss(key, text, style, scale);
+        self.cache.shaped(slot)
     }
 
     /// One line of the style registered as `id` with no text in it, at
@@ -1313,12 +1354,13 @@ mod tests {
     /// text stands for a hash collision, which no two real texts can be
     /// made to stage. The key's own slot and the `Unbounded` slot a
     /// fitting bounded request is served from both compare it. A shape
-    /// stored under a held key replaces that entry in place: no second
-    /// entry, and no eviction counted.
+    /// stored under a held key replaces that entry in place, even in a full
+    /// cache: no second entry, no eviction counted, and the entry is the
+    /// newest.
     #[test]
     fn a_hit_compares_content() {
         let library = tuffy();
-        let mut cache = ShapeCache::new(NonZeroU32::new(4).expect("nonzero"));
+        let mut cache = ShapeCache::new(NonZeroU32::new(2).expect("nonzero"));
         let style = TextStyle::default();
         let unbounded = TextKey::scaled_px("alpha", &style, None, 1.0);
         let bounded = TextKey::scaled_px("alpha", &style, Some(400), 1.0);
@@ -1334,6 +1376,14 @@ mod tests {
         assert_eq!(cache.find(unbounded, "omega", &style), None);
         assert_eq!(cache.find(bounded, "omega", &style), None);
 
+        let beta = TextKey::scaled_px("beta", &style, None, 1.0);
+        let shaped = Arc::new(fresh(&library, "beta", &style, 1.0, None));
+        cache.insert(beta, "beta", &style, shaped);
+        assert_eq!(
+            cache.keys(),
+            [beta, unbounded],
+            "anchor: full, alpha oldest"
+        );
         let omega = Arc::new(fresh(&library, "omega", &style, 1.0, None));
         assert_eq!(
             cache.insert(unbounded, "omega", &style, Arc::clone(&omega)),
@@ -1341,8 +1391,8 @@ mod tests {
         );
         assert_eq!(
             (cache.keys(), cache.evictions),
-            (vec![unbounded], 0),
-            "replaced in place"
+            (vec![unbounded, beta], 0),
+            "replaced in place, and the newest"
         );
         assert_eq!(cache.find(unbounded, "alpha", &style), None);
         assert_eq!(cache.find(unbounded, "omega", &style), Some(slot));
@@ -1370,45 +1420,54 @@ mod tests {
         assert_eq!(engine.evictions(), 2);
     }
 
-    /// The cache against a plain list, newest first, over a long mix of
-    /// hits and misses with room for three: the same shapes held in the
-    /// same order, and the same count of evictions.
+    /// The cache against a plain list, newest first, over long mixes of
+    /// hits and misses: the same shapes held in the same order, and the
+    /// same count of evictions. Room for one entry, then three, then 100 in
+    /// a table that starts with room for none, so it grows and, crowded
+    /// with tombstones, rehashes: its hasher runs.
     #[test]
     fn the_cache_drops_the_least_recently_used() {
-        const ROOM: usize = 3;
         let library = tuffy();
         let style = TextStyle::default();
         let shaped = Arc::new(fresh(&library, "any", &style, 1.0, None));
-        let texts = ["a", "b", "c", "d", "e", "f"];
         let key = |text: &str| TextKey::scaled_px(text, &style, None, 1.0);
-        let mut cache = ShapeCache::new(NonZeroU32::new(ROOM as u32).expect("nonzero"));
-        let mut list: std::collections::VecDeque<&str> = std::collections::VecDeque::new();
-        let (mut evictions, mut hits) = (0_u64, 0_u32);
-        let mut seed = 0x2545_f491_u32;
-        for _ in 0..600 {
-            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            let text = texts[(seed >> 24) as usize % texts.len()];
-            if let Some(slot) = cache.find(key(text), text, &style) {
-                let _ = cache.get(slot);
-                hits += 1;
-            } else {
-                cache.insert(key(text), text, &style, Arc::clone(&shaped));
+        // Room, the table's starting room, texts and lookups.
+        for (room, table, count, lookups) in [
+            (1, TABLE_ROOM, 3, 200),
+            (3, 3 * TABLE_ROOM, 6, 600),
+            (100, 0, 300, 6_000),
+        ] {
+            let texts: Vec<String> = (0..count).map(|index| format!("t{index}")).collect();
+            let capacity = NonZeroU32::new(room as u32).expect("nonzero");
+            let mut cache = ShapeCache::with_table(capacity, table);
+            let mut list: std::collections::VecDeque<&str> = std::collections::VecDeque::new();
+            let (mut evictions, mut hits) = (0_u64, 0_u32);
+            let mut seed = 0x2545_f491_u32;
+            for _ in 0..lookups {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let text = texts[(seed >> 16) as usize % texts.len()].as_str();
+                if let Some(slot) = cache.find(key(text), text, &style) {
+                    let _ = cache.get(slot);
+                    hits += 1;
+                } else {
+                    cache.insert(key(text), text, &style, Arc::clone(&shaped));
+                }
+                if let Some(at) = list.iter().position(|held| *held == text) {
+                    list.remove(at);
+                } else if list.len() == room {
+                    list.pop_back();
+                    evictions += 1;
+                }
+                list.push_front(text);
+                let expected: Vec<TextKey> = list.iter().map(|text| key(text)).collect();
+                assert_eq!(cache.keys(), expected, "room {room}");
+                assert_eq!(cache.evictions, evictions, "room {room}");
             }
-            if let Some(at) = list.iter().position(|held| *held == text) {
-                list.remove(at);
-            } else if list.len() == ROOM {
-                list.pop_back();
-                evictions += 1;
-            }
-            list.push_front(text);
-            let expected: Vec<TextKey> = list.iter().map(|text| key(text)).collect();
-            assert_eq!(cache.keys(), expected);
-            assert_eq!(cache.evictions, evictions);
+            assert!(
+                u64::from(hits) * 10 > lookups && evictions * 10 > lookups,
+                "anchor: room {room}: both paths ran often ({hits} hits, {evictions} evictions)"
+            );
         }
-        assert!(
-            hits > 100 && evictions > 100,
-            "anchor: both paths ran often ({hits} hits, {evictions} evictions)"
-        );
     }
 
     /// Every line of these fits the width and none wraps, so only the
