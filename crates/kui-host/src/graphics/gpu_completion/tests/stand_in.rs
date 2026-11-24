@@ -51,7 +51,7 @@
 
 use std::io::Write as _;
 use std::ptr::NonNull;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use kui_frame::vsync::macos::host_time::secs_to_host_ns;
 use objc2_06::Message;
@@ -67,6 +67,7 @@ use objc2_metal_03::{
 };
 
 use super::{GpuCompletion, GpuEndSource, METAL_DEVICE, PASSES, metal_device, skip_without_metal};
+use crate::graphics::gpu_wait::{self, CONTROLS_ENV, strict_controls};
 
 /// Frames per arm.
 const FRAMES: usize = 40;
@@ -80,15 +81,6 @@ pub(super) const CONTROL_EARLY: usize = FRAMES / 4 + 1;
 /// work in another process can take the overlap away for a while; the
 /// arm's own assertions hold on every run, kept or not.
 const ATTEMPTS: usize = 5;
-
-/// Set to `strict`, a test none of whose runs a control vouched for fails
-/// instead of passing as inconclusive. Quiet slots and A/A batteries set
-/// it, so that on a quiet machine every control must show its overlap.
-/// Unset or empty, the tests are lenient; any other value fails them.
-const CONTROLS_ENV: &str = "KUI_GPU_CONTROLS";
-
-/// The longest any one buffer may take.
-pub(super) const WAIT: Duration = Duration::from_secs(5);
 
 /// The least median GPU span of the stand-in frame, ns: shorter, and the
 /// controls' overlap and the sentinel's order prove little. The frame's
@@ -293,16 +285,11 @@ pub(super) fn times(buffer: &ProtocolObject<dyn MTLCommandBuffer>) -> (u64, u64)
 }
 
 pub(super) fn wait_completed(buffer: &ProtocolObject<dyn MTLCommandBuffer>) {
-    let deadline = Instant::now() + WAIT;
-    while buffer.status() != MTLCommandBufferStatus::Completed {
-        assert_ne!(
-            buffer.status(),
-            MTLCommandBufferStatus::Error,
-            "the buffer errored"
-        );
-        assert!(Instant::now() < deadline, "the buffer completes");
-        std::thread::yield_now();
-    }
+    gpu_wait::until("the buffer completes", || {
+        let status = buffer.status();
+        assert_ne!(status, MTLCommandBufferStatus::Error, "the buffer errored");
+        status == MTLCommandBufferStatus::Completed
+    });
 }
 
 /// The frame's target: 2048 x 2048 Bgra8, 16 MiB.
@@ -409,11 +396,7 @@ fn run(arm: Arm) -> Option<Vec<Reading>> {
             wait_completed(buffer);
             times(buffer)
         } else {
-            let deadline = Instant::now() + WAIT;
-            while !ring.settled() {
-                assert!(Instant::now() < deadline, "the sentinel completes");
-                std::thread::yield_now();
-            }
+            gpu_wait::until("the sentinel completes", || ring.settled());
             // This frame's poll popped the last frame's sentinel: one left.
             ring.times_in_flight()[0].expect("the ring's sentinel completed")
         };
@@ -426,12 +409,7 @@ fn run(arm: Arm) -> Option<Vec<Reading>> {
             commit_ns,
         });
     }
-    device
-        .poll(wgpu::PollType::Wait {
-            submission_index: None,
-            timeout: Some(WAIT),
-        })
-        .expect("the frames complete");
+    gpu_wait::device_idle(&device, "the frames complete");
     assert_times(arm, &readings);
     Some(readings)
 }
@@ -497,18 +475,6 @@ fn control_shortfall(control: Arm, readings: &[Reading]) -> Option<String> {
             )
         })
     })
-}
-
-/// Whether [`CONTROLS_ENV`] asks for strict controls. A value other than
-/// `strict` or empty is a mistake (a typo would quietly be lenient), and
-/// fails the test.
-fn strict_controls() -> bool {
-    match std::env::var(CONTROLS_ENV) {
-        Ok(value) if value == "strict" => true,
-        Ok(value) if value.is_empty() => false,
-        Err(std::env::VarError::NotPresent) => false,
-        other => panic!("{CONTROLS_ENV}={other:?}: only `strict` is known"),
-    }
 }
 
 /// Run `attempt` until a run's control vouches for it, at most

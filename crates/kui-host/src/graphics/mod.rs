@@ -4,6 +4,8 @@
 
 #[doc(hidden)]
 pub mod gpu_completion;
+#[cfg(test)]
+mod gpu_wait;
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
 pub mod metal_layer;

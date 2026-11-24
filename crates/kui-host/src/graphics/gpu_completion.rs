@@ -1493,7 +1493,6 @@ mod tests {
     /// domain: load only delays host readings).
     #[cfg(target_os = "macos")]
     fn sentinel_run() -> Option<SentinelRun> {
-        const WAIT: Duration = Duration::from_secs(5);
         let _device_lock = METAL_DEVICE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1519,24 +1518,12 @@ mod tests {
                 1,
                 "frame {frame}: the last frame's sentinel was read and this frame's committed"
             );
-            device
-                .poll(wgpu::PollType::Wait {
-                    submission_index: None,
-                    timeout: Some(WAIT),
-                })
-                .expect("the frame completes");
+            crate::graphics::gpu_wait::device_idle(&device, "the frame completes");
             fence.push(Duration::from_nanos(
                 host_now_ns().saturating_sub(submitted),
             ));
             // The sentinel is not wgpu's, so the poll does not wait for it.
-            let deadline = std::time::Instant::now() + WAIT;
-            while !ring.settled() {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "the sentinel completes"
-                );
-                std::thread::yield_now();
-            }
+            crate::graphics::gpu_wait::until("the sentinel completes", || ring.settled());
             settled.push(Duration::from_nanos(
                 host_now_ns().saturating_sub(submitted),
             ));
@@ -1833,7 +1820,6 @@ mod tests {
     #[test]
     fn a_ring_ahead_of_the_gpu_keeps_its_cap_and_reports_the_newest_sentinel() {
         const FRAMES: usize = 2 * IN_FLIGHT;
-        const WAIT: Duration = Duration::from_secs(5);
         // Between polls, so that the sentinels, which the hold releases
         // together, measure costs a millisecond apart.
         const FRAME_GAP: Duration = Duration::from_millis(1);
@@ -1874,14 +1860,7 @@ mod tests {
         }
 
         drop(hold);
-        let deadline = std::time::Instant::now() + WAIT;
-        while !ring.settled() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the sentinels complete"
-            );
-            std::thread::yield_now();
-        }
+        crate::graphics::gpu_wait::until("the sentinels complete", || ring.settled());
         let costs = ring.costs_in_flight();
         assert_eq!(costs.len(), IN_FLIGHT);
         let oldest = costs[0].expect("the oldest sentinel completed");
