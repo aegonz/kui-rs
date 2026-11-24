@@ -313,10 +313,11 @@ pub struct ImeSnapshot {
     /// The last text input the UI thread dispatched.
     pub seq: u64,
     /// `seq` at the last focus change or unmark the UI side made: a
-    /// composition that started at or before it is over. The host does not
-    /// yet end its own composition at a rise, so a key typed after one in
-    /// the middle of a composition (a dead key, Tab, then a letter) still
-    /// continues the composition and is dropped as dead (a known gap).
+    /// composition that started at or before it is over, and the host
+    /// discards its marked text when it takes the snapshot. A key the host
+    /// takes before that snapshot (a dead key, Tab, then a letter typed
+    /// faster than the UI thread stores it) still continues the
+    /// composition and is dropped as dead.
     pub barrier: u64,
     /// How many changes to the focused text the main thread did not send
     /// as they were applied: commands, clicks, a program's edits, an input

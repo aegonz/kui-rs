@@ -747,6 +747,10 @@ impl App {
             }),
             ime,
         );
+        let ime_tx = match &text {
+            Some(text) => ime_tx.with_wake(text.ime_wake()),
+            None => ime_tx,
+        };
         // The renderer submits and polls through the device's maintain
         // lock, so the composite onto the drawable is submitted the same
         // way, and every configure runs under it: another window's submit
@@ -982,6 +986,15 @@ impl Open {
             | WindowEvent::Occluded(false)
             | WindowEvent::ScaleFactorChanged { .. } => self.follow_display(),
             _ => {}
+        }
+        // The characters' screen rects move with the window, under a
+        // snapshot that has not changed.
+        if matches!(
+            event,
+            WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. }
+        ) && let Some(text) = &self.text
+        {
+            text.window_moved();
         }
         let window = &self.window;
         // Both reads are the window's own, taken together.

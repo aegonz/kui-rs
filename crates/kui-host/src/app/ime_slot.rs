@@ -26,6 +26,10 @@
 //! **One reader.** [`ImeSlot`] is neither `Sync` nor `Clone`: the buffer it
 //! owns is read on one thread only.
 //!
+//! **Wake.** The reader takes a store at its thread's next turn. A store it
+//! must act on sooner, with no event to bring that turn, the writer follows
+//! with [`ImeSlotTx::wake`], which signals the reader's [`ImeWake`].
+//!
 //! loom models the protocol (`tests/loom_ime_slot.rs`), with this source
 //! included by path; under `cfg(all(test, loom))` it takes loom's atomics,
 //! `Arc` and `UnsafeCell`.
@@ -94,11 +98,20 @@ pub struct ImeSlot<T = ImeSnapshot> {
     own: Cell<u8>,
 }
 
+/// Wakes the reader's thread to take the latest store: the main thread's
+/// text view's, on macOS. A wake with one already pending does nothing more.
+pub trait ImeWake: Send + Sync {
+    /// Wake the reader's thread.
+    fn wake(&self);
+}
+
 /// The UI thread's side: stores the latest value.
 pub struct ImeSlotTx<T = ImeSnapshot> {
     inner: Arc<Inner<T>>,
     /// The buffer the writer owns.
     own: u8,
+    /// The reader's wake, when it has one.
+    wake: Option<std::sync::Arc<dyn ImeWake>>,
 }
 
 /// A slot holding `first`: its reader and its writer.
@@ -110,6 +123,7 @@ pub fn ime_slot<T: Copy + Send>(first: T) -> (ImeSlot<T>, ImeSlotTx<T>) {
     let tx = ImeSlotTx {
         inner: Arc::clone(&inner),
         own: 0,
+        wake: None,
     };
     let rx = ImeSlot {
         inner,
@@ -151,6 +165,21 @@ impl<T: Copy + Send> ImeSlotTx<T> {
         let back = self.inner.back.swap(self.own | FRESH, Ordering::AcqRel);
         self.own = back & INDEX;
     }
+
+    /// Wake the reader with `wake` ([`Self::wake`]).
+    #[must_use]
+    pub fn with_wake(mut self, wake: std::sync::Arc<dyn ImeWake>) -> Self {
+        self.wake = Some(wake);
+        self
+    }
+
+    /// Wake the reader to take the last store now, after one it must act
+    /// on; nothing with no wake.
+    pub fn wake(&self) {
+        if let Some(wake) = &self.wake {
+            wake.wake();
+        }
+    }
 }
 
 impl<T> std::fmt::Debug for ImeSlot<T> {
@@ -161,7 +190,10 @@ impl<T> std::fmt::Debug for ImeSlot<T> {
 
 impl<T> std::fmt::Debug for ImeSlotTx<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ImeSlotTx").field("own", &self.own).finish()
+        f.debug_struct("ImeSlotTx")
+            .field("own", &self.own)
+            .field("wakes", &self.wake.is_some())
+            .finish()
     }
 }
 

@@ -1,11 +1,15 @@
-//! Window identity, its display, its presentation, the system's chrome over
-//! a full-screen window, the OS color scheme, and (macOS) the text view
-//! that routes the window's keys through the text system.
+//! Window identity, its display, its presentation and the OS color scheme.
+//!
+//! Also the system's chrome over a full-screen window and (macOS) the text
+//! view that routes the window's keys through the text system, with the
+//! wake the UI thread reaches it by.
 
 pub mod color_scheme;
 pub mod display_info;
 pub mod full_screen_chrome;
 pub mod id;
+#[cfg(target_os = "macos")]
+pub mod main_wake;
 pub mod presentation;
 #[cfg(target_os = "macos")]
 pub mod text_view;
@@ -14,8 +18,10 @@ pub mod text_view;
 /// take winit's own path.
 #[cfg(not(target_os = "macos"))]
 pub mod text_view {
+    use std::sync::Arc;
+
     use crate::app::host_calls::ImeMode;
-    use crate::app::ime_slot::ImeSlot;
+    use crate::app::ime_slot::{ImeSlot, ImeWake};
     use crate::input::{KeyNotes, TextEntry, TextFrom, TextInputEvent};
 
     /// No text view: none can be made.
@@ -46,6 +52,16 @@ pub mod text_view {
 
         /// Unreachable: no text view exists.
         pub fn sync(&self) {
+            match *self {}
+        }
+
+        /// Unreachable: no text view exists.
+        pub fn ime_wake(&self) -> Arc<dyn ImeWake> {
+            match *self {}
+        }
+
+        /// Unreachable: no text view exists.
+        pub fn window_moved(&self) {
             match *self {}
         }
 

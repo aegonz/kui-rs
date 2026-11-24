@@ -176,6 +176,9 @@ pub struct CoreWindow {
     /// The last store was made covered, with no measured rects: the
     /// uncover owes one with them.
     ime_unmeasured: bool,
+    /// Whether the last store had a text focus, and its barrier: what the
+    /// next store's wake is judged by.
+    ime_was: (bool, u64),
     /// Present calls made (`metrics`).
     #[cfg(feature = "metrics")]
     presents: u64,
@@ -970,6 +973,7 @@ impl CoreWindow {
             text_dropped: 0,
             ime: None,
             ime_unmeasured: false,
+            ime_was: (false, 0),
             #[cfg(feature = "metrics")]
             presents: 0,
             #[cfg(feature = "metrics")]
@@ -1417,12 +1421,21 @@ impl CoreWindow {
 
     /// What the host's text client answers from, into its slot when it
     /// changed: after a frame, and after a dispatch while covered, whose
-    /// rects nothing measured.
+    /// rects nothing measured. The host acts on a store with a text focus
+    /// (rects the input method shows its windows by) and on one that ends
+    /// a text focus or raises the barrier (a composition to discard), so
+    /// those wake it; a store with neither waits for its next turn.
     fn publish_ime(&mut self) {
         if let Some(mut snapshot) = self.phases.take_ime() {
             snapshot.geometry_ok = !self.occluded;
             if let Some(slot) = &mut self.ime {
+                let text = snapshot.owner != 0;
+                let was = std::mem::replace(&mut self.ime_was, (text, snapshot.barrier));
+                let wake = text || was.0 || snapshot.barrier != was.1;
                 slot.store(snapshot);
+                if wake {
+                    slot.wake();
+                }
                 self.ime_unmeasured = self.occluded;
             }
         }
