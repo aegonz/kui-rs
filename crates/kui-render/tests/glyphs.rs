@@ -13,12 +13,14 @@ mod common;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use common::{Rng, differing, read_image, to_rgba};
+use common::{
+    CLIPS, Clip, Rng, assert_cut, clip_rows, clip_targets, differing, read_image, to_rgba,
+};
 use kui_oracle::{GlyphSlot, Glyphs, Item, OracleTolerance, Scene};
 use kui_records::{
     DashEntry, DeltaFlags, EffectRec, FrameDelta, GLYPH_SLOTS, GlyphKeyBits, GlyphRec, Layer,
-    Paint, PaletteEntry, PropId, QuadRec, RowIndex, RowKind, RowLocal, RowResolved, SegmentHeader,
-    SegmentId, SlotRef, flags,
+    Paint, PaletteEntry, PropId, QuadRec, RowIndex, RowKind, RowLocal, SegmentHeader, SegmentId,
+    SlotRef, flags,
 };
 use kui_render::{
     DeviceOptions, DeviceShared, EncodeMode, GlyphRaster, GlyphUnplaced, Outcome, RetainedTarget,
@@ -233,21 +235,9 @@ impl GlyphScene {
         }
     }
 
-    /// The oracle's frame: every row here is a root.
+    /// The oracle's frame, its rows resolved by [`common::resolve_rows`].
     fn oracle(&self) -> kui_oracle::OracleFrame {
-        let rows: Vec<RowResolved> = self
-            .rows
-            .iter()
-            .map(|row| {
-                assert!(row.parent().is_none(), "the oracle scenes use root rows");
-                RowResolved::new(
-                    row.affine,
-                    row.opacity,
-                    RowLocal::NO_CLIP,
-                    RowResolved::UNCLIPPED_BOX,
-                )
-            })
-            .collect();
+        let rows = common::resolve_rows(&self.rows);
         let slots: Vec<GlyphSlot<'_>> = self
             .slots
             .iter()
@@ -745,6 +735,191 @@ fn a_clipped_glyph_draws_only_its_inside_half_with_no_texel_moved() {
             "{name}: the open glyph reaches past the cut"
         );
     }
+}
+
+/// The glyphs a clip case draws at `scale`, its rows open (see
+/// [`common::clip_rows`]), row 4 zoomed 1.5x under row 2.
+///
+/// The spread: rasters on the viewport's own row (the normal path, but
+/// under [`Clip::Turned`]), on the zoomed row (the transformed path, its
+/// strip clamped to the box) and on the turned row (the strip not clamped,
+/// the clip share alone cutting it), across each edge, at a corner, wholly
+/// inside and wholly outside.
+///
+/// The slivers: solid 2 x 2 texel rasters on the viewport's row at each
+/// edge of the case's device box. Two snapped ones cross the edge by a
+/// fraction of a pixel, one ending just past it and one starting on the
+/// pixel edge just outside it; one unsnapped one sits on the pixel the
+/// edge crosses, where only the vertex stage's drop or inside margin
+/// decides whether that pixel is cut. A strip the stage drops, or does not
+/// cut, there shows.
+fn clip_matrix(scale: f32, clip: Clip, slivers: bool) -> GlyphScene {
+    let mut scene = GlyphScene::new(
+        (100.0 * scale) as u32,
+        (64.0 * scale) as u32,
+        scale,
+        common::root_row(scale, 0.0, 0.0),
+    );
+    scene.rows.extend(clip_rows(clip, false));
+    let zoomed = row(scene.rows.len() as u32);
+    scene
+        .rows
+        .push(RowLocal::new(Some(row(2)), RowKind::Affine).with_affine([
+            [1.5, 0.0],
+            [0.0, 1.5],
+            [78.0, 46.0],
+        ]));
+    let [plain, turned] = clip_targets(clip);
+    let snap = |glyph: GlyphRec| glyph.with_common_flags(flags::SNAP);
+    if slivers {
+        let mut cut = scene.rows.clone();
+        cut.splice(1..4, clip_rows(clip, true));
+        let resolved = common::resolve_rows(&cut)[plain.get() as usize];
+        let [[s, _], _, [tx, ty]] = resolved.affine;
+        let [x0, y0, x1, y1] = resolved.clip_box;
+        let slot = scene.add(Raster::solid(2, 2, [0, -2], 255), 9);
+        // A raster whose top-left corner is at device (x, y).
+        let free = |x: f32, y: f32| {
+            let origin = [(x - tx) / s, (y + 2.0 - ty) / s];
+            GlyphRec::new(origin, slot, Paint::slot(1), plain)
+        };
+        let at = |x: f32, y: f32| snap(free(x, y));
+        let (low_x, low_y) = (x0.floor(), y0.floor());
+        let (high_x, high_y) = (x1.ceil(), y1.ceil());
+        let across = |t: f32| (x0 + (x1 - x0) * t).floor();
+        let down = |t: f32| (y0 + (y1 - y0) * t).floor();
+        // Unsnapped, along one axis: the start of a raster on the pixel
+        // `edge` crosses, halfway between the edge and that pixel's centre.
+        // The normal path shows a texel where a pixel's centre lies on the
+        // raster, so the pixel shows it exactly when the raster reaches its
+        // centre. Where the edge is past the centre the raster ends there,
+        // and the drop margin alone keeps it; where the edge is before the
+        // centre the raster starts there, and the inside margin alone cuts
+        // it.
+        let near = |edge: f32| {
+            let middle = (edge + edge.floor() + 0.5) * 0.5;
+            if edge.fract() > 0.5 {
+                middle - 2.0
+            } else {
+                middle
+            }
+        };
+        scene.segments.push(Run::Glyphs(vec![
+            at(low_x - 1.0, down(0.3)),
+            at(low_x, down(0.6)),
+            at(high_x - 1.0, down(0.3)),
+            at(high_x - 2.0, down(0.6)),
+            at(across(0.3), low_y - 1.0),
+            at(across(0.6), low_y),
+            at(across(0.3), high_y - 1.0),
+            at(across(0.6), high_y - 2.0),
+            free(near(x0), down(0.45)),
+            free(near(x1), down(0.45)),
+            free(across(0.45), near(y0)),
+            free(across(0.45), near(y1)),
+        ]));
+        return scene;
+    }
+    let mut rng = Rng(0xc11d);
+    // A `w` x `h` point raster at the scale whose origin is its
+    // bottom-left corner, at `origin` on `on`.
+    let mut glyph = |w: f32, h: f32, origin: [f32; 2], paint: Paint, on: RowIndex| {
+        let (w, h) = ((w * scale) as u16, (h * scale) as u16);
+        let slot = scene.add(Raster::random(&mut rng, w, h, [0, -(h as i16)]), 7);
+        GlyphRec::new(origin, slot, paint, on)
+    };
+    let literal = |r, g, b, a| Paint::Literal(Color::rgba(r, g, b, a));
+    // Top-left corners in points: (4, 20) and (20, 18) across the left
+    // edges, (40, 0) the top, (30, 44) the bottom, (50, 30) inside the
+    // wider boxes and across the nested one's right and bottom, and
+    // (2.25, 46.5), unsnapped, at a corner.
+    let plain_run = vec![
+        snap(glyph(14.0, 16.0, [4.0, 36.0], Paint::slot(1), plain)),
+        snap(glyph(14.0, 16.0, [20.0, 34.0], Paint::slot(3), plain)),
+        snap(glyph(
+            14.0,
+            16.0,
+            [40.0, 16.0],
+            literal(250, 120, 40, 230),
+            plain,
+        )),
+        snap(glyph(14.0, 16.0, [30.0, 60.0], Paint::slot(2), plain)),
+        snap(glyph(
+            14.0,
+            16.0,
+            [50.0, 46.0],
+            literal(90, 220, 140, 255),
+            plain,
+        )),
+        glyph(14.0, 16.0, [2.25, 62.5], Paint::slot(1), plain),
+    ];
+    let turned_run = vec![snap(glyph(
+        20.0,
+        16.0,
+        [-10.0, 8.0],
+        Paint::slot(1),
+        turned,
+    ))];
+    // 12 x 12 points across the wider boxes' bottoms (and the fractional
+    // one's right), and across the nested one's right.
+    let zoomed_run = vec![
+        snap(glyph(8.0, 8.0, [0.0, 8.0], Paint::slot(2), zoomed)),
+        snap(glyph(
+            8.0,
+            8.0,
+            [-14.0, -16.0],
+            literal(40, 60, 250, 200),
+            zoomed,
+        )),
+    ];
+    for run in [plain_run, turned_run, zoomed_run] {
+        scene.segments.push(Run::Glyphs(run));
+    }
+    scene
+}
+
+/// Glyphs cut by a viewport's device box, at 1x and 2x, in each clip case
+/// of [`common::clip_rows`]: [`clip_matrix`]'s spread, and its slivers
+/// where the box is on the frame and the rows are not turned. Each frame
+/// matches the oracle's
+/// exactly, and each texel is the open frame's times the pixel's share of
+/// the box.
+#[test]
+fn glyphs_are_cut_to_their_rows_clip_as_the_oracle_cuts_them() {
+    let shared = common::shared();
+    let mut all = kui_oracle::OracleReport {
+        passed: true,
+        ..kui_oracle::OracleReport::default()
+    };
+    for scale in [1.0f32, 2.0] {
+        for clip in CLIPS {
+            for slivers in [false, true] {
+                // The slivers are placed on an unturned row inside the frame.
+                if slivers && (!clip.draws() || clip == Clip::Turned) {
+                    continue;
+                }
+                let set = if slivers { "slivers" } else { "spread" };
+                let name = format!("clipped glyphs ({set}), {clip:?} at {scale}x");
+                let mut scene = clip_matrix(scale, clip, slivers);
+                let open = scene.render_on(&shared);
+                scene.rows.splice(1..4, clip_rows(clip, true));
+                let cut = scene.render_on(&shared);
+                let oracle = scene.oracle();
+                let report = oracle.compare(&cut, OracleTolerance::EXACT);
+                println!("{name}: {report}");
+                all.merge(&report);
+                assert_eq!(
+                    oracle.image().pixels().any(|p| p.0[3] > 0),
+                    clip.draws(),
+                    "{name}: the oracle's frame"
+                );
+                let clip_box = common::resolve_rows(&scene.rows)[4].clip_box;
+                assert_cut(&name, &open, &cut, clip_box, clip.draws());
+            }
+        }
+    }
+    println!("clipped glyphs, every case: {all}");
+    assert!(all.passed, "clipped glyphs: {all}");
 }
 
 #[test]

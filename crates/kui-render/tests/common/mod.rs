@@ -6,7 +6,9 @@
 use std::sync::{Arc, OnceLock};
 
 use image::RgbaImage;
-use kui_oracle::{Item, OracleFrame, OracleReport, OracleTolerance, Scene};
+use kui_oracle::{
+    Item, OracleFrame, OracleReport, OracleTolerance, Scene, clip_share, decode, encode, unorm,
+};
 use kui_records::{
     AA_PAD_PX, DashEntry, DeltaFlags, FrameDelta, Layer, LineRec, PaletteEntry, PropId, QuadRec,
     RowIndex, RowKind, RowLocal, RowResolved, SegmentHeader, SegmentId,
@@ -125,6 +127,208 @@ pub fn quarter_turn_row(turns: u32, scale: f32, dx: f32, dy: f32) -> RowLocal {
         _ => ([0.0, -scale], [scale, 0.0]),
     };
     RowLocal::new(None, RowKind::Affine).with_affine([ex, ey, [dx, dy]])
+}
+
+/// `rows` resolved as the renderer's row table documents it, worked out
+/// here on its own for the oracle: each row's affine and opacity composed
+/// down from its root, and its device clip box the device box of every
+/// Scroll row's viewport at or above it (`params` x0, y0, x1, y1 with
+/// x0 < x1 and y0 < y1, in its parent's units), intersected. A row under
+/// no viewport keeps [`RowResolved::UNCLIPPED_BOX`]; viewports that share
+/// no point leave the box inverted, which [`clip_share`] reads as empty. A
+/// parent must come before its children.
+///
+/// Affines compose here from the root down, where the store composes them
+/// from the row up: under scales that are not powers of two the two can
+/// differ in the last bit.
+pub fn resolve_rows(rows: &[RowLocal]) -> Vec<RowResolved> {
+    let mut resolved: Vec<RowResolved> = Vec::with_capacity(rows.len());
+    for row in rows {
+        let parent = match row.parent() {
+            Some(parent) => {
+                let at = parent.get() as usize;
+                assert!(at < resolved.len(), "a parent comes before its rows");
+                resolved[at]
+            }
+            None => RowResolved::IDENTITY,
+        };
+        // The parent's linear part maps a vector; `place` maps a point.
+        let [axis_x, axis_y, offset] = parent.affine;
+        let map = |[x, y]: [f32; 2]| [axis_x[0] * x + axis_y[0] * y, axis_x[1] * x + axis_y[1] * y];
+        let place = |point: [f32; 2]| {
+            let [x, y] = map(point);
+            [x + offset[0], y + offset[1]]
+        };
+        let [col_x, col_y, origin] = row.affine;
+        let affine = [map(col_x), map(col_y), place(origin)];
+        let mut clip_box = parent.clip_box;
+        let [x0, y0, x1, y1] = row.params;
+        if row.row_kind() == Some(RowKind::Scroll) && x0 < x1 && y0 < y1 {
+            let corners = [[x0, y0], [x1, y0], [x0, y1], [x1, y1]].map(place);
+            let (xs, ys) = (corners.map(|p| p[0]), corners.map(|p| p[1]));
+            let low = |v: [f32; 4]| v.into_iter().fold(f32::INFINITY, f32::min);
+            let high = |v: [f32; 4]| v.into_iter().fold(f32::NEG_INFINITY, f32::max);
+            clip_box = [
+                clip_box[0].max(low(xs)),
+                clip_box[1].max(low(ys)),
+                clip_box[2].min(high(xs)),
+                clip_box[3].min(high(ys)),
+            ];
+        }
+        resolved.push(RowResolved::new(
+            affine,
+            parent.opacity * row.opacity,
+            RowLocal::NO_CLIP,
+            clip_box,
+        ));
+    }
+    resolved
+}
+
+/// Where [`clip_rows`] puts the clipped records' rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Clip {
+    /// A viewport whose edges fall a fraction into pixels, its turned row
+    /// under a row of opacity 0.75.
+    Fractional,
+    /// A viewport scrolled by a fraction of a pixel: its content moves, its
+    /// box does not.
+    Scrolled,
+    /// A viewport inside another: the boxes intersected.
+    Nested,
+    /// A viewport under a row turned 10 degrees: its box is the device
+    /// box of the turned viewport, all four corners.
+    Turned,
+    /// Two nested viewports that share no point: nothing draws.
+    Disjoint,
+    /// A viewport no record reaches: nothing draws.
+    Away,
+}
+
+impl Clip {
+    /// Whether anything shows through the case's box.
+    pub const fn draws(self) -> bool {
+        !matches!(self, Self::Disjoint | Self::Away)
+    }
+}
+
+pub const CLIPS: [Clip; 6] = [
+    Clip::Fractional,
+    Clip::Scrolled,
+    Clip::Nested,
+    Clip::Turned,
+    Clip::Disjoint,
+    Clip::Away,
+];
+
+/// Rows 1 to 3 of a clip case, under a root row of point units (100 x 64
+/// points): row 1 a viewport under the root (a row turned about the
+/// frame's centre for [`Clip::Turned`]), row 2 under it (the case's second
+/// viewport when it has one), row 3 turned 20 degrees under row 2 about
+/// (80, 30). With `cut` false every viewport is open (its box empty, so it
+/// clips nothing) and the rows keep their affines: the same scene unclipped.
+pub fn clip_rows(clip: Clip, cut: bool) -> [RowLocal; 3] {
+    let row = |index| RowIndex::new(index).expect("a small index");
+    let view = |params: [f32; 4]| if cut { params } else { [0.0; 4] };
+    let mut viewport = RowLocal::new(Some(row(0)), RowKind::Scroll);
+    let mut second = RowLocal::new(Some(row(1)), RowKind::Opacity);
+    match clip {
+        Clip::Fractional => {
+            viewport.params = view([12.3, 9.45, 87.7, 52.6]);
+            second.opacity = 0.75;
+        }
+        Clip::Scrolled => {
+            viewport.params = view([10.0, 8.5, 90.25, 50.3]);
+            viewport.affine = [[1.0, 0.0], [0.0, 1.0], [-6.6, 3.3]];
+        }
+        Clip::Nested => {
+            viewport.params = view([5.0, 5.0, 60.0, 55.0]);
+            second = RowLocal::new(Some(row(1)), RowKind::Scroll);
+            second.params = view([24.7, 0.0, 95.0, 40.45]);
+        }
+        Clip::Turned => {
+            let (sin, cos) = 10f32.to_radians().sin_cos();
+            let centre = [50.0, 32.0];
+            viewport = RowLocal::new(Some(row(0)), RowKind::Affine).with_affine([
+                [cos, sin],
+                [-sin, cos],
+                [
+                    centre[0] - (cos * centre[0] - sin * centre[1]),
+                    centre[1] - (sin * centre[0] + cos * centre[1]),
+                ],
+            ]);
+            second = RowLocal::new(Some(row(1)), RowKind::Scroll);
+            second.params = view([14.0, 10.0, 86.0, 54.0]);
+        }
+        Clip::Disjoint => {
+            viewport.params = view([0.0, 0.0, 15.0, 32.0]);
+            second = RowLocal::new(Some(row(1)), RowKind::Scroll);
+            second.params = view([19.0, 36.0, 95.0, 60.0]);
+        }
+        Clip::Away => viewport.params = view([200.0, 200.0, 210.0, 210.0]),
+    }
+    let (sin, cos) = 20f32.to_radians().sin_cos();
+    let turned = RowLocal::new(Some(row(2)), RowKind::Affine).with_affine([
+        [cos, sin],
+        [-sin, cos],
+        [80.0, 30.0],
+    ]);
+    [viewport, second, turned]
+}
+
+/// The rows a clip case's records sit on: the innermost viewport's (its
+/// content and box both, scrolled for [`Clip::Scrolled`]) and the turned
+/// row's.
+pub fn clip_targets(clip: Clip) -> [RowIndex; 2] {
+    let row = |index| RowIndex::new(index).expect("a small index");
+    let inner = matches!(clip, Clip::Nested | Clip::Turned | Clip::Disjoint);
+    let plain = if inner { row(2) } else { row(1) };
+    [plain, row(3)]
+}
+
+/// Each texel of `cut` is `open`'s times the pixel's share of `clip`:
+/// exactly `open`'s for a pixel wholly inside, clear for one wholly
+/// outside, and to the byte between. The box's edge crosses (a share
+/// between 0 and 1) a pixel `open` draws exactly when `drawn`.
+pub fn assert_cut(name: &str, open: &RgbaImage, cut: &RgbaImage, clip: [f32; 4], drawn: bool) {
+    assert!(
+        open.pixels().any(|p| p.0[3] > 0),
+        "{name}: the open frame draws"
+    );
+    let mut crossed = 0;
+    for (x, y, texel) in cut.enumerate_pixels() {
+        let share = clip_share(x as i32, y as i32, clip);
+        let [r, g, b, a] = open.get_pixel(x, y).0;
+        let want = [
+            encode(decode(r) * share),
+            encode(decode(g) * share),
+            encode(decode(b) * share),
+            unorm(f32::from(a) / 255.0 * share),
+        ];
+        let near = if share == 0.0 {
+            texel.0 == [0; 4]
+        } else if share == 1.0 {
+            texel.0 == [r, g, b, a]
+        } else {
+            texel
+                .0
+                .into_iter()
+                .zip(want)
+                .all(|(got, want)| got.abs_diff(want) <= 1)
+        };
+        assert!(
+            near,
+            "{name}: ({x}, {y}) with share {share} is {:?}, not the open {:?} cut to {want:?}",
+            texel.0,
+            [r, g, b, a]
+        );
+        crossed += u32::from(share > 0.0 && share < 1.0 && a > 0);
+    }
+    assert_eq!(
+        crossed > 0,
+        drawn,
+        "{name}: the box's edge crosses {crossed} drawn pixels"
+    );
 }
 
 /// A full-screen pass whose fragments spin `iterations` times, to keep the
@@ -350,20 +554,9 @@ impl OracleScene {
         delta
     }
 
-    /// The rows as the renderer resolves them: every row here is a root.
+    /// The rows as the renderer resolves them ([`resolve_rows`]).
     pub fn resolved_rows(&self) -> Vec<RowResolved> {
-        self.rows
-            .iter()
-            .map(|row| {
-                assert!(row.parent().is_none(), "the oracle scenes use root rows");
-                RowResolved::new(
-                    row.affine,
-                    row.opacity,
-                    RowLocal::NO_CLIP,
-                    RowResolved::UNCLIPPED_BOX,
-                )
-            })
-            .collect()
+        resolve_rows(&self.rows)
     }
 
     /// The oracle's frame.

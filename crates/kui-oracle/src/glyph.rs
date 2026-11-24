@@ -10,8 +10,8 @@
 //! `whole_pixel`; with SNAP the nearest pixel edge) plus the bearing.
 //! Under any other row the raster maps through the part over the scale,
 //! and each pixel whose centre maps back inside the raster's box reads four
-//! texels bilinearly, those past the raster reading 0. Row clips are not
-//! applied.
+//! texels bilinearly, those past the raster reading 0. The row's clip is
+//! applied by the caller, as for every kind.
 
 use kui_records::{GlyphRec, Record, RowResolved, flags};
 
