@@ -358,3 +358,65 @@ fn a_miss_reuses_the_engines_buffer() {
         cut as f64 / MISSES as f64
     );
 }
+
+/// What a shape hit costs, per width lane, through an engine: the fastest
+/// of 7 repeats of 400 rounds over 256 texts, in nanoseconds per hit.
+/// Lanes: no width; a width the text fits, served from the unbounded
+/// entry; a width it wraps at, its own entry after a look at the unbounded
+/// one; an ellipsis label that fits; one the ellipsis cuts. Every lookup
+/// hits and allocates nothing. Timing, so ignored: run it in release with
+/// `--ignored --nocapture`.
+#[test]
+#[ignore = "timing: run in release with --ignored --nocapture"]
+fn hit_costs() {
+    use std::time::Instant;
+
+    const ROUNDS: usize = 400;
+    const REPEATS: usize = 7;
+    let library = FontLibrary::builder()
+        .system_fonts(SystemFonts::None)
+        .font_data(TUFFY)
+        .default_family("Tuffy")
+        .build();
+    let mut engine = TextEngine::new(&library);
+    let plain = TextStyle::default();
+    let label = TextStyle::default().single_line();
+    let texts: Vec<String> = (0..256)
+        .map(|index| format!("PX {:.2}", 100.0 + f64::from(index) * 0.37))
+        .collect();
+    for (lane, style, width) in [
+        ("no width", plain, None),
+        ("fits (1,000 px)", plain, Some(1_000)),
+        ("wraps (30 px)", plain, Some(30)),
+        ("label fits (400 px)", label, Some(400)),
+        ("label cut (40 px)", label, Some(40)),
+    ] {
+        for text in &texts {
+            black_box(engine.shape_style(text, &style, width, 1.0));
+        }
+        let shapes = engine.shape_invocations();
+        let before = allocations();
+        let mut best = f64::MAX;
+        for _ in 0..REPEATS {
+            let started = Instant::now();
+            for _ in 0..ROUNDS {
+                for text in &texts {
+                    black_box(
+                        engine
+                            .shape_style(black_box(text), &style, width, 1.0)
+                            .width(),
+                    );
+                }
+            }
+            let per_hit = started.elapsed().as_nanos() as f64 / (ROUNDS * texts.len()) as f64;
+            best = best.min(per_hit);
+        }
+        assert_eq!(
+            engine.shape_invocations(),
+            shapes,
+            "{lane}: every lookup hits"
+        );
+        assert_eq!(allocations() - before, 0, "{lane}: a hit allocates nothing");
+        println!("hit, {lane}: {best:.1} ns");
+    }
+}
