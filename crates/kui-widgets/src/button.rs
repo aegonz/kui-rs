@@ -52,7 +52,10 @@ pub struct Response {
 ///   focused (the core does not refocus it);
 /// - a primary down captures the pointer and presses; an up inside while
 ///   pressed activates; a move outside (drag-out) and `Cancel` release
-///   the press without activating; another button does nothing;
+///   the press without activating; another button does nothing. Its
+///   primary click, a drag's start and a long press are the control's
+///   too, enabled or not, so a clickable ancestor never acts on the
+///   control's click (activation is the up's, not the click's);
 /// - Enter with no modifier activates on its down (not on a repeat);
 ///   Space with no modifier presses on its down and activates on its up.
 ///   A key with a modifier held is left to the app's shortcuts, and a
@@ -61,9 +64,10 @@ pub struct Response {
 ///   never activates: the press is let go when it draws disabled
 ///   ([`Self::release`]) and by every event it takes while disabled, so
 ///   a press that began enabled cannot fire after a disable. It still
-///   takes its primary press (the down, the up, the click, a drag's start
-///   and a long press), so a clickable ancestor gets none of it, as a
-///   browser's disabled button keeps its clicks;
+///   takes its primary down and the up that ends it, so a clickable
+///   ancestor gets no part of its press, as a browser's disabled button
+///   keeps its clicks (the core may still move the focus to a focusable
+///   ancestor). An up whose down it did not take goes on up;
 /// - the focus ring follows `FocusGained`'s `visible` (the core's
 ///   `:focus-visible` advice), never the cause.
 ///
@@ -74,6 +78,8 @@ pub struct Interaction {
     pressed: bool,
     space: bool,
     ring: bool,
+    /// Disabled, it took a primary down: it takes the up that ends it.
+    taken: bool,
 }
 
 impl Interaction {
@@ -112,7 +118,12 @@ impl Interaction {
         }
         match *event {
             Event::Enter => self.over = true,
-            Event::Leave => self.over = false,
+            Event::Leave => {
+                // The pointer is gone and nothing captured it: the up of a
+                // press it took will not come here.
+                self.over = false;
+                self.taken = false;
+            }
             Event::Move { at } => {
                 let inside = inside(at, size);
                 self.over = inside;
@@ -126,6 +137,7 @@ impl Interaction {
                 self.over = inside(at, size);
                 if button == PointerButton::Primary {
                     out.handled = Handled::Yes;
+                    self.taken = !enabled;
                     if enabled {
                         self.pressed = true;
                         out.capture = true;
@@ -133,23 +145,27 @@ impl Interaction {
                 }
             }
             Event::Up { button, at, .. } => {
-                if button == PointerButton::Primary && (self.pressed || !enabled) {
+                if button == PointerButton::Primary && (self.pressed || self.taken) {
                     out.activate = self.pressed && enabled && inside(at, size);
                     self.pressed = false;
+                    self.taken = false;
                     out.handled = Handled::Yes;
                 }
                 self.over = inside(at, size);
             }
-            // A disabled control keeps its primary press's gestures from a
-            // clickable ancestor too.
+            // Its primary press's gestures are its own, enabled or not:
+            // a clickable ancestor never acts on the control's click.
             Event::Click { button, .. }
             | Event::DragStart { button, .. }
             | Event::LongPress { button, .. }
-                if !enabled && button == PointerButton::Primary =>
+                if button == PointerButton::Primary =>
             {
                 out.handled = Handled::Yes;
             }
-            Event::Cancel => self.release(),
+            Event::Cancel => {
+                self.release();
+                self.taken = false;
+            }
             Event::FocusGained { visible, .. } => self.ring = visible,
             Event::FocusLost => {
                 self.ring = false;
@@ -214,8 +230,9 @@ const RESERVE: RecordReserve =
 ///
 /// It draws only its chassis until labels exist. A disabled key leaves
 /// the Tab order and shows `not-allowed`; it still takes the pointer, so
-/// it can say so, and its primary press, so a clickable ancestor gets
-/// none of it.
+/// it can say so. Enabled or not, it takes its primary press, so a
+/// clickable ancestor gets no down, up, click, drag start or long press
+/// from it (a focusable one may still take the focus).
 ///
 /// ```
 /// use kui_widgets::{Button, Finish};
