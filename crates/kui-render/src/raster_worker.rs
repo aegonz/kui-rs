@@ -14,7 +14,9 @@
 //! - **Two queues.** First uses (a window's slot assigned to a key with
 //!   no raster) come before prewarm ([`DeviceShared::prewarm_glyphs`]).
 //!   The worker takes up to [`CHUNK`] first uses a time, or, with none
-//!   queued, a few prewarm keys, so a first use waits for few rasters.
+//!   queued, a few prewarm keys, so a first use waits for few rasters. A
+//!   first use no slot wants any more by the time the worker reaches it
+//!   goes behind prewarm, and no window waits on it.
 //! - **A raster** goes from the source into the worker's own scratch,
 //!   gains one empty texel on every side (so a turned or zoomed glyph's
 //!   filtered edge falls to 0 inside its box), then into a fresh heap

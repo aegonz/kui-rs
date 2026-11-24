@@ -10,7 +10,9 @@
 //! - **Outstanding.** A window counts the entries it waits on that are not
 //!   done: one more when it first waits on an entry, one less when the
 //!   entry is done. An entry a window stopped waiting on (its slot was
-//!   reassigned or reset first) still counts until it is done.
+//!   reassigned or reset first) still counts until it is done, or until
+//!   the worker reaches it in the first-use queue with no slot wanting it
+//!   ([`AtlasState::forget`]).
 //! - **Done.** A writer that makes an entry resident or unplaced tells its
 //!   waiters, under the atlas lock: each one's landed flag is set; one
 //!   inside its first-use wait is woken (and leaves it) once its count
@@ -186,6 +188,30 @@ impl AtlasState {
                     window.registered = false;
                     window.owed = true;
                 }
+            }
+        }
+    }
+
+    /// The windows `waiters` stop waiting on an entry that is not done
+    /// and that no slot wants any more: each one counts one entry less,
+    /// and one inside its first-use wait is woken once its count reaches 0.
+    /// Nothing landed, so no landed flag is set and no waker call is owed.
+    /// Windows at the shared bit count nothing, and any landing wakes them.
+    pub(super) fn forget(&mut self, waiters: u64) {
+        let mut bits = waiters & !bit(SHARED);
+        while bits != 0 {
+            let at = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let Some(window) = self.windows.get_mut(at) else {
+                continue;
+            };
+            let Some(waiter) = &window.waiter else {
+                continue;
+            };
+            window.outstanding = window.outstanding.saturating_sub(1);
+            if window.waiting && window.outstanding == 0 {
+                window.waiting = false;
+                waiter.condvar.notify_one();
             }
         }
     }

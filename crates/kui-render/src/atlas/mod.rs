@@ -171,6 +171,9 @@ pub struct AtlasStats {
     pub first_use: u64,
     /// Entries prewarm made.
     pub prewarmed: u64,
+    /// First uses no slot wanted any more when the worker reached them:
+    /// queued behind prewarm instead, and waited on by no window.
+    pub abandoned: u64,
     /// Rasters the worker asked its source for, empty and failed ones
     /// included.
     pub rastered: u64,
@@ -584,16 +587,28 @@ impl AtlasState {
     /// [`PREWARM_CHUNK`] prewarm keys. A chunk of first uses is not filled
     /// up with prewarm (its windows' wakers come after the chunk), and a
     /// first use queued during a prewarm chunk waits for a few rasters at
-    /// most.
+    /// most. A first use no slot wants any more (its slots were reassigned
+    /// or reset first) goes behind prewarm instead, and no window waits on
+    /// it from then on ([`Self::forget`]): the worker rasters the glyphs
+    /// windows still wait for first.
     fn next_chunk(&mut self, out: &mut Vec<GlyphKeyBits>, most: usize) {
         while out.len() < most {
             let Some(id) = self.first_use.pop_front() else {
                 break;
             };
-            let entry = &self.entries[id as usize];
-            if entry.state == State::Queued && !out.contains(&entry.key) {
-                out.push(entry.key);
+            let entry = &mut self.entries[id as usize];
+            if entry.state != State::Queued || out.contains(&entry.key) {
+                continue;
             }
+            if entry.refs == 0 {
+                entry.urgent = false;
+                let waiters = std::mem::take(&mut entry.waiters);
+                self.prewarm.push_back(id);
+                self.stats.abandoned += 1;
+                self.forget(waiters);
+                continue;
+            }
+            out.push(entry.key);
         }
         if !out.is_empty() {
             return;
@@ -971,6 +986,16 @@ mod tests {
         AtlasState::new(HeapAlloc::new(bytes), 0)
     }
 
+    /// `key` requested by a slot of the window at `window`, which keeps
+    /// it while pending (as a slot table does).
+    fn want(state: &mut AtlasState, key: GlyphKeyBits, window: u32) -> (Lookup, bool) {
+        let (lookup, queued) = state.request(key, window);
+        if let Lookup::Pending { id } = lookup {
+            state.retain(id);
+        }
+        (lookup, queued)
+    }
+
     /// What a slot assigned to `key` would show, without asking for it:
     /// `None` for a key with no entry.
     pub(super) fn look(state: &AtlasState, key: GlyphKeyBits) -> Option<Lookup> {
@@ -1213,12 +1238,12 @@ mod tests {
         let [a, b, c] = [20, 21, 22].map(|n| key([n, 0, 0, 0]));
         assert!(state.prewarm(a) && state.prewarm(b));
         assert!(!state.prewarm(a), "a key with an entry is not queued again");
-        let (lookup, queued) = state.request(c, window);
+        let (lookup, queued) = want(&mut state, c, window);
         assert!(matches!(lookup, Lookup::Pending { .. }) && queued);
-        let (_, again) = state.request(c, window);
+        let (_, again) = want(&mut state, c, window);
         assert!(!again, "queued once");
         // A prewarmed key a window waits on joins the first-use queue.
-        let (_, promoted) = state.request(b, window);
+        let (_, promoted) = want(&mut state, b, window);
         assert!(promoted);
         assert_eq!(
             (
@@ -1253,7 +1278,7 @@ mod tests {
             assert!(state.prewarm(key));
         }
         let first = key([50, 0, 0, 0]);
-        state.request(first, window);
+        want(&mut state, first, window);
         let mut chunk = Vec::new();
         state.next_chunk(&mut chunk, crate::RASTER_CHUNK);
         assert_eq!(chunk, [first], "the first use alone: its waker comes first");
@@ -1307,7 +1332,7 @@ mod tests {
         state.worker = Some(0);
         let keys = [40, 41, 42].map(|n| key([n, 0, 0, 0]));
         for k in keys {
-            state.request(k, window);
+            want(&mut state, k, window);
         }
         let mut chunk = Vec::new();
         state.next_chunk(&mut chunk, crate::RASTER_CHUNK);
@@ -1333,5 +1358,52 @@ mod tests {
         chunk.clear();
         state.next_chunk(&mut chunk, crate::RASTER_CHUNK);
         assert_eq!(chunk, keys[1..], "the next worker rasters the rest");
+    }
+
+    #[test]
+    fn a_first_use_no_slot_wants_goes_behind_prewarm_and_no_window_waits_on_it() {
+        let mut state = state(1024);
+        let window = state.join(Arc::new(GlyphWaiter::new()));
+        let [gone, wanted, warm] = [50, 51, 52].map(|n| key([n, 0, 0, 0]));
+        // `gone`'s slot was reassigned before the worker reached it.
+        state.request(gone, window);
+        let (Lookup::Pending { id }, _) = state.request(wanted, window) else {
+            panic!("a first use");
+        };
+        state.retain(id);
+        state.prewarm(warm);
+        state.set_waiting(window, true);
+        let mut chunk = Vec::new();
+        state.next_chunk(&mut chunk, crate::RASTER_CHUNK);
+        assert_eq!(chunk, [wanted], "the wanted first use alone");
+        assert_eq!(state.stats.abandoned, 1);
+        assert_eq!(state.windows[window as usize].outstanding, 1);
+        assert!(state.is_waiting(window), "it still waits on `wanted`");
+        // Asked for again, it is a first use again, ahead of prewarm.
+        let (Lookup::Pending { id }, queued) = state.request(gone, window) else {
+            panic!("still queued");
+        };
+        state.retain(id);
+        assert!(queued);
+        assert_eq!(state.windows[window as usize].outstanding, 2);
+        chunk.clear();
+        state.next_chunk(&mut chunk, crate::RASTER_CHUNK);
+        assert_eq!(chunk, [gone]);
+    }
+
+    #[test]
+    fn a_window_waiting_only_on_first_uses_no_slot_wants_is_woken() {
+        let mut state = state(1024);
+        let waiter = Arc::new(GlyphWaiter::new());
+        let window = state.join(Arc::clone(&waiter));
+        let gone = key([60, 0, 0, 0]);
+        state.request(gone, window);
+        state.set_waiting(window, true);
+        let mut chunk = Vec::new();
+        state.next_chunk(&mut chunk, crate::RASTER_CHUNK);
+        assert_eq!(chunk, [gone], "with nothing else queued, prewarm takes it");
+        assert!(!state.is_waiting(window), "woken");
+        assert_eq!(state.windows[window as usize].outstanding, 0);
+        assert!(!waiter.landed(), "nothing landed");
     }
 }
