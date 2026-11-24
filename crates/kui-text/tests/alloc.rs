@@ -192,3 +192,86 @@ fn place_allocates_nothing() {
     );
     assert_eq!(engine.shape_invocations(), shapes, "and no shape");
 }
+
+/// What a shape miss costs by kind, through an engine: allocations per
+/// miss and the fastest round's wall time per miss. Each round shapes
+/// texts no earlier round shaped, in a fresh engine, so every request
+/// misses. Timing, so ignored: run it in release with
+/// `--ignored --nocapture`.
+#[test]
+#[ignore = "timing: run in release with --ignored --nocapture"]
+fn miss_costs() {
+    use kui_text::TextOverflow;
+    use std::time::{Duration, Instant};
+
+    const MISSES: usize = 200;
+    const ROUNDS: usize = 9;
+    let library = FontLibrary::builder()
+        .system_fonts(SystemFonts::None)
+        .font_data(TUFFY)
+        .default_family("Tuffy")
+        .build();
+    let plain = TextStyle::default();
+    let label = TextStyle::default().single_line();
+    let wrapping = TextStyle::default()
+        .max_lines(2)
+        .overflow(TextOverflow::Ellipsis);
+    let kinds = [
+        ("plain, no width", plain, None, false),
+        ("label that fits (400 px)", label, Some(400), false),
+        (
+            "2-line label that fits (120 px)",
+            wrapping,
+            Some(120),
+            false,
+        ),
+        ("label cut (60 px)", label, Some(60), true),
+    ];
+    let mut tick = 0_u32;
+    for (name, style, width, cut) in kinds {
+        let mut fastest = Duration::MAX;
+        let mut per_miss = Vec::new();
+        for _ in 0..ROUNDS {
+            let texts: Vec<String> = (0..MISSES)
+                .map(|_| {
+                    tick += 1;
+                    format!("AAPL {}.{:02} +1.3%", 100 + tick / 100, tick % 100)
+                })
+                .collect();
+            let mut engine = TextEngine::new(&library);
+            let id = engine.style(&style);
+            // Builds the shape plans and the style's match outside the
+            // rounds.
+            black_box(engine.shape("AAPL 99.99 +1.3%", id, width, 1.0));
+            let shapes = engine.shape_invocations();
+            let before = allocations();
+            let started = Instant::now();
+            for text in &texts {
+                black_box(engine.shape(text, id, width, 1.0).expect("a known id"));
+            }
+            let elapsed = started.elapsed();
+            per_miss.push((allocations() - before) / MISSES as u64);
+            fastest = fastest.min(elapsed);
+            assert_eq!(
+                engine.shape_invocations() - shapes,
+                MISSES as u64,
+                "{name}: every request misses"
+            );
+            // Anchor: a cut label's size is not the uncut shape's.
+            let size = engine
+                .shape(&texts[0], id, width, 1.0)
+                .expect("a known id")
+                .size();
+            let uncut = style.overflow(TextOverflow::Clip);
+            let whole = engine.shape_style(&texts[0], &uncut, width, 1.0).size();
+            assert_eq!(size != whole, cut, "{name}: cut as the kind says");
+        }
+        per_miss.sort_unstable();
+        println!(
+            "{name}: {:.2} us per miss (fastest of {ROUNDS} rounds of {MISSES}), \
+             {} allocations per miss (median)",
+            fastest.as_secs_f64() * 1e6 / MISSES as f64,
+            per_miss[ROUNDS / 2],
+        );
+    }
+}
