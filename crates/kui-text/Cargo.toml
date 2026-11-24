@@ -49,6 +49,7 @@ libc = "0.2.186"
 unicode-script = "0.5.8"
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
-# Instructions retired per frame, for the shape-plan cost test
-# (`scene_frame_costs`, F-321).
+# Instructions retired per frame for the shape-plan cost test
+# (`scene_frame_costs`), and the counting allocator for the plan memory test
+# (`tests/shape_plan_memory.rs`), F-321.
 kui-counters.workspace = true

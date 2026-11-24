@@ -56,8 +56,13 @@ built, matched and evicted (first in, first out) exactly as before, and the
 lookup still scans the plans held, which are only the ones built. kui-text
 sets the limit to `SHAPE_PLAN_CACHE_LIMIT` (64) on every font system it shapes
 with (`FontLibrary::font_system`), one per text engine. A kept plan holds
-about 0.8-1 KB (kui-text's `tests/shape_plan_memory.rs`), so 64 cost about
-50-60 KiB per engine.
+about 0.9-1.3 KB, its slot in the list included (kui-text's
+`tests/shape_plan_memory.rs`), so 64 cost about 55-80 KiB per engine.
+A lookup still scans the plans held from the earliest: each plan ahead costs
+about 50 instructions in another face and 285 in the same face. With the cache
+full and the bundled four-style frame's 8 plans behind 56 others in the same
+faces, that frame costs 9 % more (371,341 instructions against 341,514;
+`scene_frame_costs`), where rebuilding at 6 plans costs it 51 % more (514,812).
 
 The plain copy and the patch are separate commits, so `git show` of the
 second one is exactly KUI's change. To check the tree against the registry:
