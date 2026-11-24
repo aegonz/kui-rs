@@ -1519,6 +1519,141 @@ fn a_fractional_row_offset_keeps_glyphs_on_the_device_grid() {
     }
 }
 
+/// Text on a Scroll row moved by `offset` points under a root of `scale`,
+/// its viewport `view` (empty: none): a quad on whole points on a row
+/// under the Scroll row, then 8 random rasters 7 x 9 points at the scale
+/// on the Scroll row itself, along a line whose pen advances 11.3 points,
+/// every other one unsnapped.
+fn scrolled_text(scale: f32, offset: [f32; 2], view: [f32; 4]) -> GlyphScene {
+    let mut scene = GlyphScene::new(
+        (120.0 * scale) as u32,
+        (64.0 * scale) as u32,
+        scale,
+        common::root_row(scale, 0.0, 0.0),
+    );
+    let mut scroll =
+        RowLocal::new(Some(row(0)), RowKind::Scroll).with_translation(offset[0], offset[1]);
+    scroll.params = view;
+    scene.rows.push(scroll);
+    scene
+        .rows
+        .push(RowLocal::new(Some(row(1)), RowKind::Opacity));
+    scene.segments.push(Run::Quads(vec![QuadRec::new(
+        [4.0, 35.0, 28.0, 45.0],
+        Paint::slot(2),
+        row(2),
+    )]));
+    let mut rng = Rng(0xf310);
+    let (w, h) = ((7.0 * scale) as u16, (9.0 * scale) as u16);
+    let glyphs = (0..8)
+        .map(|k| {
+            let slot = scene.add(Raster::random(&mut rng, w, h, [0, -(h as i16)]), 3);
+            let origin = [10.0 + k as f32 * 11.3, 30.0 + (k % 3) as f32 * 1.7];
+            let glyph = GlyphRec::new(origin, slot, Paint::slot(1), row(1));
+            if k % 2 == 0 {
+                glyph.with_common_flags(flags::SNAP)
+            } else {
+                glyph
+            }
+        })
+        .collect();
+    scene.segments.push(Run::Glyphs(glyphs));
+    scene
+}
+
+#[test]
+fn scrolled_text_moves_by_whole_pixels_and_keeps_its_spacing() {
+    // At offsets a quarter, a half and three quarters past whole points,
+    // at 1x and 2x, the frame is the unscrolled frame moved by the offset
+    // rounded to whole device pixels: no glyph moves on its own, snapped
+    // or not, and the quad's edges stay on whole pixels. And it matches
+    // the oracle exactly. The glyphs catch a missing rounding on their
+    // own: their boxes lie above the quad and the scan runs by rows, so a
+    // glyph moved by its own rounding fails first (unrounded, glyph 3 at
+    // 1x and [0.25, -0.25] goes up a row at (45, 20)). The last roots are
+    // 2x with y a last bit off, as a stretch composed with its inverse
+    // lands (1.7 times 1/1.7 is 0.99999994 in f32), and with x and y 0.8e-5
+    // off on opposite sides (each within the glyph shader's tolerance of
+    // the window's scale; the two 1.6e-5 of 2 apart, past 1e-5 absolute):
+    // the glyph shader places glyphs one by one there, so the offset is
+    // rounded there too (a quarter point is 0.49999997 pixels under the
+    // first: it rounds to 0, not 1).
+    let shared = common::shared();
+    let squash = 1.7f32 * (1.0 / 1.7);
+    assert_ne!(squash, 1.0, "a last bit off");
+    let roots = [
+        (1.0f32, [1.0f32, 1.0]),
+        (2.0, [1.0, 1.0]),
+        (2.0, [1.0, squash]),
+        (2.0, [1.0 + 0.8e-5, 1.0 - 0.8e-5]),
+    ];
+    for (scale, [stretch, squash]) in roots {
+        let text = |offset: [f32; 2]| {
+            let mut scene = scrolled_text(scale, offset, [0.0; 4]);
+            scene.rows[0].affine[0][0] *= stretch;
+            scene.rows[0].affine[1][1] *= squash;
+            scene
+        };
+        let still = text([0.0, 0.0]).render_on(&shared);
+        for part in [0.25f32, 0.5, 0.75] {
+            for offset in [[part, -part], [-(1.0 + part), 1.0 + part]] {
+                let name = format!("{offset:?} at {scale}x by {stretch}, {squash}");
+                let scene = text(offset);
+                let frame = scene.render_on(&shared);
+                // The offset in device pixels as the root maps it, rounded.
+                let [dx, dy] = [scale * stretch * offset[0], scale * squash * offset[1]]
+                    .map(|v| v.round() as i64);
+                for (x, y, texel) in frame.enumerate_pixels() {
+                    let (from_x, from_y) = (i64::from(x) - dx, i64::from(y) - dy);
+                    let inside = (0..i64::from(still.width())).contains(&from_x)
+                        && (0..i64::from(still.height())).contains(&from_y);
+                    let want = if inside {
+                        still.get_pixel(from_x as u32, from_y as u32).0
+                    } else {
+                        [0; 4]
+                    };
+                    assert_eq!(
+                        texel.0, want,
+                        "{name}: ({x}, {y}) is not the still frame moved by ({dx}, {dy})"
+                    );
+                }
+                let report = scene.oracle().compare(&frame, OracleTolerance::EXACT);
+                println!("{name}: {report}");
+                assert!(report.passed, "{name}: {report}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_viewport_cuts_scrolled_text_mid_glyph_as_the_oracle_does() {
+    // A viewport whose edges fall a fraction into pixels and cross glyphs
+    // part way, over text scrolled a quarter, a half and three quarters
+    // past whole points, at 1x and 2x: exactly the oracle's frame, and the
+    // open frame (no viewport) cut by each pixel's share of the box.
+    let shared = common::shared();
+    let view = [14.3, 24.35, 70.45, 31.2];
+    for scale in [1.0f32, 2.0] {
+        for part in [0.25f32, 0.5, 0.75] {
+            let offset = [part, -part];
+            let name = format!("{offset:?} at {scale}x");
+            let cut = scrolled_text(scale, offset, view);
+            let frame = cut.render_on(&shared);
+            let open = scrolled_text(scale, offset, [0.0; 4]).render_on(&shared);
+            let clip_box = common::resolve_rows(&cut.rows)[1].clip_box;
+            assert_eq!(
+                clip_box,
+                view.map(|v| v * scale),
+                "{name}: the box does not scroll"
+            );
+            let report = cut.oracle().compare(&frame, OracleTolerance::EXACT);
+            println!("{name}: {report}");
+            assert!(report.passed, "{name}: {report}");
+            assert_cut(&name, &open, &frame, clip_box, true);
+        }
+    }
+}
+
 #[test]
 fn an_idle_frame_draws_nothing_and_takes_no_atlas_lock() {
     let shared = common::shared();

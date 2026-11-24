@@ -136,7 +136,11 @@ pub fn quarter_turn_row(turns: u32, scale: f32, dx: f32, dy: f32) -> RowLocal {
 /// x0 < x1 and y0 < y1, in its parent's units), intersected. A row under
 /// no viewport keeps [`RowResolved::UNCLIPPED_BOX`]; viewports that share
 /// no point leave the box inverted, which [`clip_share`] reads as empty. A
-/// parent must come before its children.
+/// Scroll row under a parent whose world's linear part is a positive scale
+/// times the identity (its off-diagonals within 1.02e-5 of its larger
+/// diagonal, its diagonals within twice that of each other) moves its
+/// content by its offset mapped by that part and rounded to whole device
+/// pixels (halves away from zero). A parent must come before its children.
 ///
 /// Affines compose here from the root down, where the store composes them
 /// from the row up: under scales that are not powers of two the two can
@@ -160,7 +164,18 @@ pub fn resolve_rows(rows: &[RowLocal]) -> Vec<RowResolved> {
             [x + offset[0], y + offset[1]]
         };
         let [col_x, col_y, origin] = row.affine;
-        let affine = [map(col_x), map(col_y), place(origin)];
+        let mut affine = [map(col_x), map(col_y), place(origin)];
+        let scale = axis_x[0];
+        let near = 1.02e-5 * scale.max(axis_y[1]);
+        let is_scale = scale > 0.0
+            && axis_y[1] > 0.0
+            && axis_x[1].abs() <= near
+            && axis_y[0].abs() <= near
+            && (axis_y[1] - scale).abs() <= 2.0 * near;
+        if row.row_kind() == Some(RowKind::Scroll) && is_scale {
+            let [x, y] = map(origin);
+            affine[2] = [offset[0] + x.round(), offset[1] + y.round()];
+        }
         let mut clip_box = parent.clip_box;
         let [x0, y0, x1, y1] = row.params;
         if row.row_kind() == Some(RowKind::Scroll) && x0 < x1 && y0 < y1 {
@@ -191,8 +206,8 @@ pub enum Clip {
     /// A viewport whose edges fall a fraction into pixels, its turned row
     /// under a row of opacity 0.75.
     Fractional,
-    /// A viewport scrolled by a fraction of a pixel: its content moves, its
-    /// box does not.
+    /// A viewport scrolled by a fraction of a pixel: its content moves (by
+    /// whole device pixels, as the resolver rounds it), its box does not.
     Scrolled,
     /// A viewport inside another: the boxes intersected.
     Nested,
