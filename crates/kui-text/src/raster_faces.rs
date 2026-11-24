@@ -11,9 +11,8 @@ use crate::{GlyphKey, GlyphRasterizer, RasterFont, RasterImage};
 /// Why [`RasterFaces`] rasters no pixels for a key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RasterError {
-    /// The key is another library's table, or a newer one's: its
-    /// [`GlyphKey::library_tag`] is neither [`RasterFaces::library_tag`]
-    /// nor the tag of a table this one grew from.
+    /// The key is another library's: its [`GlyphKey::library_tag`] is not
+    /// [`RasterFaces::library_tag`].
     OtherLibrary,
     /// The key's face index is past its table.
     UnknownFace,
@@ -50,11 +49,7 @@ enum Face {
 /// one raster thread owns it.
 ///
 /// Host faces are font files, which only a font system can open, so a
-/// raster thread needs one of its own rather than an engine's faces. A key
-/// of a newer table (after a font load) needs a newer `RasterFaces`, which
-/// also rasters the keys of the tables its table grew from (their faces
-/// keep their indices), so a worker may swap to it before every engine is
-/// rebuilt; one built before stays valid for the keys of its own tag.
+/// raster thread needs one of its own rather than an engine's faces.
 pub struct RasterFaces {
     fonts: CosmicFontSystem,
     table: Arc<FaceTable>,
@@ -74,8 +69,8 @@ impl RasterFaces {
         }
     }
 
-    /// The tag of the table these faces are. They raster the keys of this
-    /// tag and of the tables it grew from ([`Self::font`]).
+    /// The tag of the table these faces are: they raster the keys of this
+    /// tag only ([`Self::font`]).
     #[must_use]
     pub const fn library_tag(&self) -> u32 {
         self.tag
@@ -88,16 +83,10 @@ impl RasterFaces {
     /// When the key is another table's, its index is past its table, or
     /// its face does not open.
     pub fn font(&mut self, key: GlyphKey) -> Result<&RasterFont, RasterError> {
-        let index = key.face_index();
         if key.library_tag() != self.tag {
-            let held = self
-                .table
-                .grew_from(key.library_tag())
-                .ok_or(RasterError::OtherLibrary)?;
-            if usize::from(index) >= held {
-                return Err(RasterError::UnknownFace);
-            }
+            return Err(RasterError::OtherLibrary);
         }
+        let index = key.face_index();
         let (Some(slot), Some(id)) = (
             self.faces.get_mut(usize::from(index)),
             self.table.id_of(index),
@@ -151,7 +140,7 @@ impl std::fmt::Debug for RasterFaces {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::library::tests::{PLEX, PLEX_ITALIC, tuffy};
+    use crate::library::tests::tuffy;
     use crate::{TextEngine, TextStyle};
 
     /// The first key of a shape of "A" in `library`'s default family.
@@ -162,17 +151,16 @@ mod tests {
         run.located().next().expect("a glyph").0
     }
 
-    /// A key of another table is refused, as is an index past the table;
-    /// a load leaves the faces built before rastering the keys of their
-    /// own tag, and a newer table's faces both its own and the older
-    /// table's, at the same index.
+    /// A key of another library's table is refused, as is an index past
+    /// the table.
     #[test]
-    fn raster_faces_raster_the_keys_of_their_table_and_its_ancestors_only() {
-        let mut library = tuffy();
+    fn raster_faces_raster_the_keys_of_their_own_table_only() {
+        let library = tuffy();
         let key = key_of(&library);
         assert_eq!(key.library_tag(), library.library_tag());
         let (mut rasterizer, mut image) = (GlyphRasterizer::new(), RasterImage::new());
         let mut faces = library.raster_faces();
+        assert_eq!(faces.library_tag(), library.library_tag());
         assert_eq!(faces.rasterize(key, &mut rasterizer, &mut image), Ok(true));
         let other = tuffy();
         assert_eq!(
@@ -185,40 +173,6 @@ mod tests {
         words[1] |= 0x00ff_0000;
         let past = GlyphKey::from_bits(words).expect("well-formed words");
         assert_eq!(faces.font(past).err(), Some(RasterError::UnknownFace));
-
-        assert_eq!(library.load_font(PLEX), 1);
-        let renewed = key_of(&library);
-        assert_ne!(renewed.library_tag(), key.library_tag(), "a new table");
-        assert_eq!(renewed.face_index(), key.face_index(), "the same index");
-        assert_eq!(renewed.to_bits()[1..], key.to_bits()[1..], "the same glyph");
-        assert_eq!(faces.rasterize(key, &mut rasterizer, &mut image), Ok(true));
-        assert_eq!(
-            faces.rasterize(renewed, &mut rasterizer, &mut image),
-            Err(RasterError::OtherLibrary)
-        );
-        let mut newer = library.raster_faces();
-        assert_eq!(newer.library_tag(), renewed.library_tag());
-        assert_eq!(
-            newer.rasterize(renewed, &mut rasterizer, &mut image),
-            Ok(true)
-        );
-        assert_eq!(
-            newer.rasterize(key, &mut rasterizer, &mut image),
-            Ok(true),
-            "a key of the table it grew from"
-        );
-        // Index 1 is the loaded face: past the older table, though not
-        // past this one.
-        let loaded = |key: GlyphKey| {
-            let mut words = key.to_bits();
-            words[1] = 1 << 16 | words[1] & 0xffff;
-            GlyphKey::from_bits(words).expect("well-formed words")
-        };
-        assert!(newer.font(loaded(renewed)).is_ok());
-        assert_eq!(
-            newer.font(loaded(key)).err(),
-            Some(RasterError::UnknownFace)
-        );
     }
 
     /// A face in the table whose font does not open is refused, each time.
@@ -312,57 +266,5 @@ mod tests {
                 .all(|(regular, bold)| regular != bold),
             "anchor: bold draws other pixels"
         );
-    }
-
-    /// Two clones that each load a different font take different tags, at
-    /// whose index 1 are different faces (under one font-database id, as
-    /// each clone's database hands out the same next id): each one's faces
-    /// raster the keys of the table they shared, and refuse the other's
-    /// new keys, at index 0 and at the loaded index 1.
-    #[test]
-    fn clones_that_load_apart_refuse_each_other_s_keys() {
-        let mut first = tuffy();
-        let shared = key_of(&first);
-        let mut second = first.clone();
-        assert_eq!(first.load_font(PLEX), 1);
-        assert_eq!(second.load_font(PLEX_ITALIC), 1);
-        let (first_table, first_tag) = first.face_table();
-        let (second_table, second_tag) = second.face_table();
-        assert_ne!(first_tag, second_tag);
-        let name = |library: &crate::FontLibrary, table: &FaceTable| {
-            let id = table.id_of(1).expect("the loaded face");
-            library
-                .db
-                .face(id)
-                .map(|face| face.post_script_name.clone())
-        };
-        assert_ne!(name(&first, first_table), name(&second, second_table));
-        let (first_key, second_key) = (key_of(&first), key_of(&second));
-        assert_eq!(first_key.to_bits()[1..], second_key.to_bits()[1..]);
-        let loaded = |key: GlyphKey| {
-            let mut words = key.to_bits();
-            words[1] = 1 << 16 | words[1] & 0xffff;
-            GlyphKey::from_bits(words).expect("well-formed words")
-        };
-        let (mut rasterizer, mut image) = (GlyphRasterizer::new(), RasterImage::new());
-        for (mut faces, own, others) in [
-            (first.raster_faces(), first_key, second_key),
-            (second.raster_faces(), second_key, first_key),
-        ] {
-            assert_eq!(faces.rasterize(own, &mut rasterizer, &mut image), Ok(true));
-            assert_eq!(
-                faces.rasterize(shared, &mut rasterizer, &mut image),
-                Ok(true)
-            );
-            assert_eq!(
-                faces.rasterize(others, &mut rasterizer, &mut image),
-                Err(RasterError::OtherLibrary)
-            );
-            assert!(faces.font(loaded(own)).is_ok());
-            assert_eq!(
-                faces.font(loaded(others)).err(),
-                Some(RasterError::OtherLibrary)
-            );
-        }
     }
 }

@@ -13,11 +13,13 @@
 //! A clone shares its source's table and tag. A raster thread turns a key
 //! back into pixels with a [`RasterFaces`] of the library.
 //!
-//! A font loaded at run time goes into the library ([`FontLibrary::load_font`]),
-//! which then has a new generation, and the engines are rebuilt from it.
-//! Its new table keeps the old faces at their indices, after which come the
-//! loaded ones, under a new tag. Loading into one engine would make its
-//! ids diverge from the others', so an engine has no font load of its own.
+//! A built library takes no more fonts: they go in through its builder
+//! ([`FontLibraryBuilder::font_data`]), so every engine built from one
+//! library holds the same faces at the same indices, and no frame checks
+//! whether its library changed. An engine has no font load of its own
+//! either: one would make its ids diverge from the others'. Adding a font
+//! at run time, if an app ever needs it, is a new library and new engines,
+//! built off the frame path.
 //!
 //! The library is built by a [`FontLibraryBuilder`], on a thread of its own
 //! when the host starts ([`FontLibraryBuilder::spawn`]).
@@ -30,7 +32,7 @@ use cosmic_text::FontSystem as CosmicFontSystem;
 
 use crate::RasterFaces;
 use crate::builder::{FontLibraryBuilder, LibraryBuild};
-use crate::face_table::{FaceTable, MAX_FACES, next_tag};
+use crate::face_table::{FaceTable, next_tag};
 use crate::family::FontFamily;
 use crate::numeric::table::NumericStore;
 
@@ -45,6 +47,26 @@ pub enum FamilyStatus {
 
 /// The fonts every [`TextEngine`](crate::TextEngine) is built from:
 /// immutable, `Send + Sync`.
+///
+/// A built library loads no font; its builder does. The second example
+/// is the first with a load added, and does not compile:
+///
+/// ```
+/// let library = kui_text::FontLibrary::builder()
+///     .system_fonts(kui_text::SystemFonts::None)
+///     .font_data(include_bytes!("../fonts/Tuffy.ttf").as_slice())
+///     .build();
+/// assert_eq!(library.face_count(), 1);
+/// ```
+///
+/// ```compile_fail,E0599
+/// let mut library = kui_text::FontLibrary::builder()
+///     .system_fonts(kui_text::SystemFonts::None)
+///     .font_data(include_bytes!("../fonts/Tuffy.ttf").as_slice())
+///     .build();
+/// library.load_font(include_bytes!("../fonts/Tuffy.ttf").as_slice());
+/// # let _ = library;
+/// ```
 #[derive(Clone, Debug)]
 pub struct FontLibrary {
     pub(crate) db: fontdb::Database,
@@ -52,7 +74,6 @@ pub struct FontLibrary {
     faces: Arc<FaceTable>,
     tag: u32,
     locale: String,
-    generation: u64,
     build: LibraryBuild,
     /// The numeric tables proved for this library's faces, which every
     /// engine built from it shares.
@@ -60,8 +81,8 @@ pub struct FontLibrary {
 }
 
 impl FontLibrary {
-    /// A built library: `db` and `locale` as built, at generation 0, its
-    /// faces indexed in the database's order.
+    /// A built library: `db` and `locale` as built, its faces indexed in
+    /// the database's order.
     ///
     /// # Panics
     ///
@@ -72,7 +93,6 @@ impl FontLibrary {
             tag: next_tag(),
             db,
             locale,
-            generation: 0,
             build,
             numeric: NumericStore::new(),
         }
@@ -94,45 +114,6 @@ impl FontLibrary {
         family_status(&self.db, family)
     }
 
-    /// Load the faces in `data` at run time. Returns how many it found; when
-    /// any, the generation moves and the engines built before are stale.
-    /// The faces take the face table's next indices, under a new
-    /// [`Self::library_tag`]. A load that would take the library past
-    /// 65,535 faces loads nothing and returns 0.
-    pub fn load_font(&mut self, data: impl AsRef<[u8]> + Send + Sync + 'static) -> usize {
-        let ids = self
-            .db
-            .load_font_source(fontdb::Source::Binary(Arc::new(data)));
-        if ids.is_empty() {
-            return 0;
-        }
-        let Some(faces) = self.faces.with(self.tag, &ids) else {
-            tracing::warn!(
-                loaded = ids.len(),
-                held = self.faces.len(),
-                "a font library holds at most {MAX_FACES} faces: the font is not loaded"
-            );
-            for id in ids {
-                self.db.remove_face(id);
-            }
-            return 0;
-        };
-        self.faces = Arc::new(faces);
-        self.tag = next_tag();
-        self.generation += 1;
-        // The proofs run on a worker over the database as it was: the
-        // rebuilt engines share a store over the new one.
-        self.numeric = NumericStore::new();
-        ids.len()
-    }
-
-    /// Moves on every font load that found a face. An engine built at an
-    /// older generation is rebuilt (`TextEngine::library_generation`).
-    #[must_use]
-    pub const fn generation(&self) -> u64 {
-        self.generation
-    }
-
     /// The faces held.
     #[must_use]
     pub fn face_count(&self) -> usize {
@@ -140,7 +121,7 @@ impl FontLibrary {
     }
 
     /// How the library was built: which host fonts, how long, on which
-    /// thread. A later [`Self::load_font`] does not change it.
+    /// thread.
     #[must_use]
     pub const fn build_info(&self) -> &LibraryBuild {
         &self.build
@@ -158,9 +139,8 @@ impl FontLibrary {
     }
 
     /// The tag of this library's face table, which every glyph key of its
-    /// engines carries ([`crate::GlyphKey::library_tag`]): never 0, shared
-    /// with a clone, and new after a [`Self::load_font`] that found a
-    /// face.
+    /// engines carries ([`crate::GlyphKey::library_tag`]): never 0, and
+    /// shared with a clone.
     #[must_use]
     pub const fn library_tag(&self) -> u32 {
         self.tag
@@ -178,11 +158,6 @@ impl FontLibrary {
     /// It clones the database and builds a font system, which takes
     /// milliseconds for a full host library: build it on the thread that
     /// rasters, never on a frame thread.
-    ///
-    /// Faces built after a [`Self::load_font`] also raster the keys of
-    /// the tags before it, whose faces keep their indices, so a raster
-    /// thread may swap to them before every engine is rebuilt; faces built
-    /// before raster their own tag's keys only.
     #[must_use]
     pub fn raster_faces(&self) -> RasterFaces {
         RasterFaces::new(self.font_system(), Arc::clone(&self.faces), self.tag)
@@ -251,75 +226,16 @@ pub(crate) mod tests {
         );
     }
 
-    #[test]
-    fn a_load_that_finds_a_face_moves_the_generation() {
-        let mut library = tuffy();
-        assert_eq!(library.generation(), 0);
-        assert_eq!(library.load_font(b"not a font".as_slice()), 0);
-        assert_eq!(library.generation(), 0, "no face, no new generation");
-        assert_eq!(library.load_font(PLEX), 1);
-        assert_eq!(library.generation(), 1);
-        assert_eq!(
-            library.status("IBM Plex Sans".into()),
-            FamilyStatus::Installed
-        );
-    }
-
-    /// A tag names one table: a clone shares its source's, a load that
-    /// finds a face takes a new one and keeps every face at its index, and
-    /// two libraries of the same fonts never share one.
+    /// A tag names one table: a clone shares its source's, and two
+    /// libraries of the same fonts never share one.
     #[test]
     fn a_library_s_tag_names_one_face_table() {
-        let mut library = tuffy();
+        let library = tuffy();
         let other = tuffy();
         assert_ne!(library.library_tag(), 0);
         assert_ne!(library.library_tag(), other.library_tag(), "two libraries");
         let clone = library.clone();
         assert_eq!(clone.library_tag(), library.library_tag());
         assert!(Arc::ptr_eq(clone.face_table().0, library.face_table().0));
-        let before = Arc::clone(library.face_table().0);
-        assert_eq!(library.load_font(b"not a font".as_slice()), 0);
-        assert_eq!(
-            library.library_tag(),
-            clone.library_tag(),
-            "no face, no tag"
-        );
-        assert_eq!(library.load_font(PLEX), 1);
-        let (after, tag) = library.face_table();
-        assert_ne!(tag, clone.library_tag(), "a load takes a new tag");
-        assert_eq!(after.len(), before.len() + 1);
-        for index in 0..u16::try_from(before.len()).expect("a few faces") {
-            assert_eq!(after.id_of(index), before.id_of(index), "kept at {index}");
-        }
-        let plex = after.id_of(1).expect("the loaded face");
-        assert!(library.db.face(plex).is_some_and(|face| {
-            face.families
-                .iter()
-                .any(|(name, _)| name == "IBM Plex Sans")
-        }));
-        assert_eq!(
-            clone.face_table().0.len(),
-            before.len(),
-            "the clone keeps its own"
-        );
-    }
-
-    /// A load that would pass the table's bound loads nothing: its faces
-    /// leave the database, and the tag, table and generation stay.
-    #[test]
-    fn a_load_past_the_face_bound_is_rolled_back() {
-        let mut library = tuffy();
-        let tuffy = library.face_table().0.id_of(0).expect("Tuffy");
-        library.faces = Arc::new(FaceTable::of(std::iter::repeat_n(tuffy, MAX_FACES)));
-        let (table, tag) = (Arc::clone(&library.faces), library.library_tag());
-        let held = library.db.len();
-        assert_eq!(library.load_font(PLEX), 0);
-        assert_eq!(library.db.len(), held, "the loaded face is removed");
-        assert_eq!(
-            library.status("IBM Plex Sans".into()),
-            FamilyStatus::Missing
-        );
-        assert!(Arc::ptr_eq(library.face_table().0, &table));
-        assert_eq!((library.library_tag(), library.generation()), (tag, 0));
     }
 }

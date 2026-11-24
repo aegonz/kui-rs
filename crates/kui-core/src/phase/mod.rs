@@ -1345,7 +1345,7 @@ impl Phases {
     /// root's Measure runs and misses every commit below it, and every node
     /// measured is resized, so its Place and Paint run. For a change to
     /// every text's shape at an unchanged scale: the text engine rebuilt
-    /// after a font load.
+    /// over a new font library.
     pub fn relayout_all(&mut self) {
         self.layout.rescale = true;
         self.mark_roots();
