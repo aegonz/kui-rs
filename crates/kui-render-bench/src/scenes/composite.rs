@@ -257,11 +257,12 @@ impl CompositeOnly {
     ///
     /// # Panics
     ///
-    /// When the frame is not done in 10 s, or the device is lost: a frame
-    /// submitted on a lost device gets an index past the last one done
-    /// (wgpu hands it back and reports the loss elsewhere), and the poll
-    /// fails on it (a wrong submission index). This, not a check after the
-    /// run, keeps a run on a lost device from reading as an improvement.
+    /// When the frame is not done in 10 s, or the device is lost, so a run
+    /// on a lost device never reads as an improvement:
+    /// - lost before the submit: wgpu hands back an index past the last
+    ///   one done, and the poll fails on it (a wrong submission index);
+    /// - lost after it: the poll retires the frame and reports success,
+    ///   and the device-lost flag, set by then, panics.
     pub fn wait(&mut self) {
         let _wgpu = Region::Wgpu.enter();
         let Some(index) = self.last.take() else {
@@ -281,6 +282,10 @@ impl CompositeOnly {
                 Err(error) => panic!("a composite frame did not complete: {error}"),
             }
         }
+        assert!(
+            !self.shared.is_lost(),
+            "a composite frame completed on a lost device"
+        );
     }
 }
 
