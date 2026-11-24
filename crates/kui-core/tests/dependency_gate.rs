@@ -151,7 +151,7 @@ const RENDERERS: &[(&str, &[&str])] = &[
             "kui-app",
             // The `widgets/` workloads' frames and the feel switch's render
             // scene (ADR-055, theme-design.md §5): the bench measures the
-            // widgets, which no renderer crate depends on.
+            // widgets, which kui-render does not reach.
             "kui-widgets",
         ],
     ),

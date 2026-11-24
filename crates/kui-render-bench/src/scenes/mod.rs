@@ -20,6 +20,7 @@ pub mod quads;
 pub mod quads_timed;
 pub mod rows;
 pub mod synthetic;
+pub mod widgets;
 
 /// Makes a grid scene, so a list of scenes builds each only when it runs.
 pub type MakeGrid = fn() -> Box<dyn SceneGrid>;
@@ -28,9 +29,10 @@ pub type MakeGrid = fn() -> Box<dyn SceneGrid>;
 /// they stand, the window it needs and each frame's delta.
 pub trait SceneGrid {
     /// The scene's family in reports and bench IDs: `quads`, `rrect`,
-    /// `lines`, `glyphs` or `ui/list`.
+    /// `lines`, `glyphs`, `ui/list` or `widgets`.
     fn family(&self) -> &'static str;
-    /// Its size in reports: `1k`, `145k`, `50k`, `2k` or `200`.
+    /// Its size in reports: `1k`, `145k`, `50k`, `2k` or `200` (`1k` for
+    /// the 1,000 keys of `widgets`).
     fn size_name(&self) -> &'static str;
     /// Records (one per segment).
     fn records(&self) -> usize;

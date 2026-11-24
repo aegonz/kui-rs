@@ -86,6 +86,9 @@
 
 #![forbid(unsafe_code)]
 
+// The timing check's `widgets/` frames (kui-render-bench). Not API.
+#[doc(hidden)]
+pub mod ab;
 mod button;
 mod container;
 pub mod feel;

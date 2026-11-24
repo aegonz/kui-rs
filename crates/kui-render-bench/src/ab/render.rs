@@ -17,22 +17,25 @@
 //! 2,000 glyph labels ticking (200 labels rewritten a frame), on the root
 //! row and on a turned one, and the same labels with a quad under each
 //! glyph, the kinds stacked in turn (a pass that switches between them);
-//! then the two floors (F-320): an empty scene drawn whole, a frame's
-//! fixed cost, and the composite alone onto a drawable, nothing drawn
-//! into the target. Both are mostly wgpu's, so a wgpu or vendored-patch
-//! bump shows its cost on their rows.
+//! then 1,000 keys switching feel each frame (`render/feel_switch_1k`: the
+//! window's phases record about 3,000 quads in 1,000 segments, which the
+//! renderer applies and draws); then the two floors (F-320): an empty
+//! scene drawn whole, a frame's fixed cost, and the composite alone onto
+//! a drawable, nothing drawn into the target. Both are mostly wgpu's, so
+//! a wgpu or vendored-patch bump shows its cost on their rows.
 //!
 //! The grid workloads moved here from kui-ab with their names, frame counts
 //! and readings, so they outlive the old core. The host's and the state
-//! model's workloads ([`cells`]) run first, in a process that has not
-//! opened the GPU yet, so no Metal thread runs beside them.
+//! model's workloads ([`cells`]) and the widgets' ([`widgets`]) run first,
+//! in a process that has not opened the GPU yet, so no Metal thread runs
+//! beside them.
 
 use kui_counters::cpu::CpuReading;
 use kui_render::{DeviceOptions, DeviceShared};
 
 use super::compare::WorkloadRun;
 use super::measure::{Mark, Tally};
-use super::{Tool, cells, host, plant};
+use super::{Tool, cells, host, plant, widgets};
 use crate::acceptance::{Drawn, SceneRun};
 use crate::scenes::MakeGrid;
 use crate::scenes::composite::CompositeOnly;
@@ -42,6 +45,7 @@ use crate::scenes::lines::LineGrid;
 use crate::scenes::list::{ListScene, ListSize, ListStyle};
 use crate::scenes::quads::{GridSize, Phase, QuadGrid, QuadStyle};
 use crate::scenes::rows::{RowsScene, RowsSize};
+use crate::scenes::widgets::FeelSwitch;
 
 /// Unmeasured frames before the measured ones.
 const WARMUP: u64 = 60;
@@ -50,7 +54,7 @@ const FRAMES: u64 = 240;
 
 /// The workloads: a name, its scene, the phase each frame runs, and how
 /// its frames are drawn (`render_full`, or `render`).
-const RUNS: [(&str, MakeGrid, Phase, Drawn); 23] = [
+const RUNS: [(&str, MakeGrid, Phase, Drawn); 24] = [
     (
         "render/rrect_tick",
         || Box::new(QuadGrid::with_style(GridSize::K145, QuadStyle::Rounded)),
@@ -136,6 +140,12 @@ const RUNS: [(&str, MakeGrid, Phase, Drawn); 23] = [
         Drawn::Whole,
     ),
     (
+        "render/feel_switch_1k",
+        || Box::new(FeelSwitch::new()),
+        Phase::Tick,
+        Drawn::Whole,
+    ),
+    (
         "render/empty_full",
         || Box::new(EmptyScene::new()),
         Phase::Static,
@@ -211,6 +221,7 @@ fn names() -> Vec<String> {
     host::NAMES
         .into_iter()
         .chain(cells::NAMES)
+        .chain(widgets::NAMES)
         .chain(RUNS.iter().map(|(name, _, _, _)| *name))
         .chain([COMPOSITE_ONLY])
         .map(str::to_owned)
@@ -232,6 +243,10 @@ fn run(selectors: &[String]) -> Vec<WorkloadRun> {
         .into_iter()
         .filter(|name| selects(selectors, name))
         .map(|name| cells::run_one(name, TOOL.is_advisory(name)));
+    let widgets = widgets::NAMES
+        .into_iter()
+        .filter(|name| selects(selectors, name))
+        .map(|name| widgets::run_one(name, TOOL.is_advisory(name)));
     let render = RUNS
         .into_iter()
         .filter(|(name, _, _, _)| selects(selectors, name))
@@ -239,7 +254,11 @@ fn run(selectors: &[String]) -> Vec<WorkloadRun> {
     let composite = std::iter::once(COMPOSITE_ONLY)
         .filter(|name| selects(selectors, name))
         .map(run_composite);
-    host.chain(cells).chain(render).chain(composite).collect()
+    host.chain(cells)
+        .chain(widgets)
+        .chain(render)
+        .chain(composite)
+        .collect()
 }
 
 /// Run one workload: a window of kui-render on its own device drawing
@@ -415,6 +434,10 @@ mod tests {
                 "core/paint_tick",
                 "core/paint_equal",
                 "core/paint_full",
+                "widgets/feel_switch_1k",
+                "widgets/feel_override_1k",
+                "widgets/scheme_switch_1k",
+                "widgets/reconcile_10k_equal",
                 "render/rrect_tick",
                 "render/lines_tick",
                 "render/quads_145k_churn",
@@ -429,6 +452,7 @@ mod tests {
                 "render/glyphs_tick",
                 "render/glyphs_turned_tick",
                 "render/mixed_quads_glyphs_tick",
+                "render/feel_switch_1k",
                 "render/empty_full",
                 "render/rows_1k_scroll_1",
                 "render/rows_1k_scroll_subpx",
