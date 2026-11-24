@@ -1,10 +1,12 @@
 //! What a kept shape plan costs in memory (F-321): a font system keeps up to
 //! `SHAPE_PLAN_CACHE_LIMIT` of them, one font system per text engine.
 //!
-//! Read with KUI's counting allocator. Two font systems shape the same lines,
-//! one keeping a single plan and one keeping them all; every other cache
-//! (faces, font matches, scratch buffers) fills the same in both, so the
-//! difference in bytes still held is the extra plans' own.
+//! Read with KUI's counting allocator. Two font systems shape the same lines
+//! needing 8 plans, one keeping 4 and one keeping all 8. Every other cache
+//! (faces, font matches, scratch buffers) fills the same in both, and the
+//! plan list's capacity is its length in both (4 and 8: a `VecDeque` grows
+//! from 4 by doubling), so the difference in bytes still held is 4 whole kept
+//! plans: their own bytes and their slots in the list.
 #![cfg(target_os = "macos")]
 
 use cosmic_text::{
@@ -85,38 +87,42 @@ fn scene(db: &cosmic_text::fontdb::Database, styles: &[Attrs], limit: usize) -> 
     fonts
 }
 
-/// The bytes a font system over `db` holds per kept plan of `styles`, and
-/// the plans they need.
-fn per_plan(db: &cosmic_text::fontdb::Database, styles: &[Attrs], name: &str) -> (i64, u64) {
+/// The bytes a font system over `db` holds per kept plan of `styles`, which
+/// need 8 plans.
+fn per_plan(db: &cosmic_text::fontdb::Database, styles: &[Attrs], name: &str) -> i64 {
     // Once first, so lazily made statics (the fallback lists) fall outside
     // both readings.
     drop(scene(db, styles, SHAPE_PLAN_CACHE_LIMIT));
-    let (one, one_held) = held(|| scene(db, styles, 1));
+    let (half, half_held) = held(|| scene(db, styles, 4));
     let (all, all_held) = held(|| scene(db, styles, SHAPE_PLAN_CACHE_LIMIT));
-    let built = all.shape_plans_built();
+    assert_eq!(
+        all.shape_plans_built(),
+        8,
+        "{name}: the scene's eight plans"
+    );
     // It builds at least as many: one style can reuse another's plan only
     // while it is still held (SF's weights share theirs).
     assert!(
-        one.shape_plans_built() >= built,
-        "a one-plan cache builds them too"
+        half.shape_plans_built() >= 8,
+        "{name}: a four-plan cache builds them too"
     );
-    let per_plan = (all_held - one_held) / (built as i64 - 1);
+    let per_plan = (all_held - half_held) / 4;
     println!(
-        "{name}: a font system keeping 1 plan holds {one_held} B, keeping all {built} holds \
+        "{name}: a font system keeping 4 of 8 plans holds {half_held} B, keeping all 8 holds \
          {all_held} B: {per_plan} B per kept plan, {} KiB at the limit of {SHAPE_PLAN_CACHE_LIMIT}",
         per_plan * SHAPE_PLAN_CACHE_LIMIT as i64 / 1024
     );
-    (per_plan, built)
+    per_plan
 }
 
 #[test]
-fn a_kept_plan_holds_a_few_kilobytes() {
-    let (per_plan, built) = per_plan(&bundled(), &bundled_styles(), "bundled");
-    assert_eq!(built, 8, "the scene's eight plans");
+fn a_kept_plan_holds_about_a_kilobyte() {
+    let per_plan = per_plan(&bundled(), &bundled_styles(), "bundled");
     assert!(per_plan > 0, "keeping plans holds memory: {per_plan}");
     assert!(
-        per_plan * (SHAPE_PLAN_CACHE_LIMIT as i64) < 4 << 20,
-        "{SHAPE_PLAN_CACHE_LIMIT} plans of {per_plan} B pass 4 MiB per engine"
+        per_plan < 4 << 10,
+        "a kept plan holds {per_plan} B, past 4 KiB ({} KiB per engine at the limit)",
+        per_plan * SHAPE_PLAN_CACHE_LIMIT as i64 / 1024
     );
 }
 
@@ -125,7 +131,7 @@ fn a_kept_plan_holds_a_few_kilobytes() {
 /// `--ignored --nocapture`.
 #[test]
 #[ignore = "loads every system face: run with --ignored --nocapture"]
-fn a_kept_host_plan_holds_a_few_kilobytes() {
+fn a_kept_host_plan_holds_about_a_kilobyte() {
     let mut db = cosmic_text::fontdb::Database::new();
     db.load_system_fonts();
     let sf = Attrs::new().family(Family::Name(".SF NS"));
@@ -137,6 +143,6 @@ fn a_kept_host_plan_holds_a_few_kilobytes() {
         menlo.weight(cosmic_text::Weight::BOLD),
         sf.font_features(numeric()),
     ];
-    let (per_plan, _) = per_plan(&db, &styles, "host");
+    let per_plan = per_plan(&db, &styles, "host");
     assert!(per_plan > 0, "keeping plans holds memory: {per_plan}");
 }

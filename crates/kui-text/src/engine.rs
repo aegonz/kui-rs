@@ -2624,7 +2624,8 @@ mod tests {
     /// After its prewarm, an engine builds no shape plan inside a frame of
     /// four faces. A font system keeping cosmic-text's 6 plans rebuilds
     /// them every frame: the eight plans cycle through six slots first in,
-    /// first out, so each is gone by its next use.
+    /// first out, so each is gone by its next use. A cache shrunk to 6 drops
+    /// its earliest plans.
     #[test]
     fn a_four_face_frame_builds_no_shape_plan() {
         let (library, specs) = four_faces();
@@ -2636,6 +2637,15 @@ mod tests {
             .collect();
         assert_eq!(built, [0; 4], "an engine keeps all eight plans");
         assert_eq!(shapes(&engine), 4 + 16, "every line missed the cache");
+        // Shrunk to 6, the cache drops its two earliest plans (the first
+        // style's), so the next frame rebuilds those and then the rotation
+        // rebuilds the rest: 8. Dropping the two latest would rebuild 2.
+        engine.fonts.set_shape_plan_limit(6);
+        assert_eq!(
+            scene_frame(&mut engine, &specs, 4),
+            8,
+            "shrunk from the front"
+        );
 
         let mut six = TextEngine::new(&library);
         six.fonts.set_shape_plan_limit(6);
@@ -2672,19 +2682,26 @@ mod tests {
         ]
     }
 
-    /// The scenes' text cost per frame, with an engine's plan limit and
-    /// with cosmic-text's 6, in alternating rounds: the fewest instructions
-    /// the frame loop's thread retired (macOS) and the fastest wall time of
-    /// any round. Timing, so ignored: run it in release with
-    /// `--ignored --nocapture`.
+    /// The scenes' text cost per frame, in alternating rounds: the fewest
+    /// instructions the frame loop's thread retired (macOS) and the fastest
+    /// wall time of any round. Each scene runs with cosmic-text's 6 plans
+    /// and with an engine's limit; the bundled one also with the cache full,
+    /// its own plans behind 56 others, so each lookup scans them first.
+    /// Timing, so ignored: run it in release with `--ignored --nocapture`.
     #[test]
     #[ignore = "timing: run in release with --ignored --nocapture"]
     fn scene_frame_costs() {
+        const LIMIT: usize = crate::SHAPE_PLAN_CACHE_LIMIT;
         let (library, specs) = four_faces();
-        scene_frame_costs_of("bundled, 4 styles", &library, &specs);
+        scene_frame_costs_of(
+            "bundled, 4 styles",
+            &library,
+            &specs,
+            &[(6, 0), (LIMIT, 0), (LIMIT, LIMIT - 8)],
+        );
         #[cfg(target_os = "macos")]
         for (name, library, specs) in host_scenes() {
-            scene_frame_costs_of(name, &library, &specs);
+            scene_frame_costs_of(name, &library, &specs, &[(6, 0), (LIMIT, 0)]);
         }
     }
 
@@ -2701,20 +2718,65 @@ mod tests {
         }
     }
 
-    fn scene_frame_costs_of(name: &str, library: &FontLibrary, specs: &[FontSpec]) {
+    /// Build `count` (even) shape plans no scene uses in `engine`: a line of
+    /// letters and figures in Tuffy and Plex by turns, each with its own
+    /// feature tag, so each line takes two plans of its own. They share
+    /// faces with the scenes' styles, so a lookup past them compares keys.
+    fn fill_plans(engine: &mut TextEngine, count: usize) {
+        use cosmic_text::{
+            Attrs, Buffer, Family, Feature, FeatureTag, FontFeatures, Metrics, Shaping,
+        };
+        let before = engine.shape_plans_built();
+        for index in 0..count / 2 {
+            let tag = format!("s{index:03}");
+            let tag: [u8; 4] = tag.as_bytes().try_into().expect("a four-letter tag");
+            let features = FontFeatures {
+                features: vec![Feature {
+                    tag: FeatureTag::new(&tag),
+                    value: 1,
+                }],
+            };
+            let family = if index % 2 == 0 {
+                "Tuffy"
+            } else {
+                "IBM Plex Sans"
+            };
+            let attrs = Attrs::new()
+                .family(Family::Name(family))
+                .font_features(features);
+            let mut buffer = Buffer::new_empty(Metrics::new(26.0, 32.0));
+            buffer.set_text("AAPL 187.42", &attrs, Shaping::Advanced, None);
+            buffer.shape_until_scroll(&mut engine.fonts, false);
+        }
+        assert_eq!(
+            engine.shape_plans_built() - before,
+            count as u64,
+            "two plans a line"
+        );
+    }
+
+    /// `scene_frame_costs` for one scene: each arm is a plan limit and how
+    /// many plans no scene uses are built before the prewarm.
+    fn scene_frame_costs_of(
+        name: &str,
+        library: &FontLibrary,
+        specs: &[FontSpec],
+        arms: &[(usize, usize)],
+    ) {
         use std::time::{Duration, Instant};
         const FRAMES: usize = 2_000;
         const ROUNDS: usize = 7;
-        let limits = [6, crate::SHAPE_PLAN_CACHE_LIMIT];
-        let mut fastest = [Duration::MAX; 2];
-        let mut fewest = [u64::MAX; 2];
-        let mut built = [0; 2];
-        let mut kept = 0;
+        let mut fastest = vec![Duration::MAX; arms.len()];
+        let mut fewest = vec![u64::MAX; arms.len()];
+        let mut built = vec![0; arms.len()];
+        let mut planned = vec![0; arms.len()];
         for _ in 0..ROUNDS {
-            for (index, limit) in limits.into_iter().enumerate() {
+            for (index, &(limit, fill)) in arms.iter().enumerate() {
                 let mut engine = TextEngine::new(library);
                 engine.fonts.set_shape_plan_limit(limit);
+                fill_plans(&mut engine, fill);
                 let _ = engine.prewarm(specs);
+                planned[index] = engine.shape_plans_built() - fill as u64;
                 let before = engine.shape_plans_built();
                 let counted = thread_instructions();
                 let started = Instant::now();
@@ -2726,15 +2788,13 @@ mod tests {
                 fewest[index] = fewest[index].min(instructions / FRAMES as u64);
                 fastest[index] = fastest[index].min(elapsed / FRAMES as u32);
                 built[index] = engine.shape_plans_built() - before;
-                if limit == crate::SHAPE_PLAN_CACHE_LIMIT {
-                    kept = engine.shape_plans_built();
-                }
             }
         }
-        for (index, limit) in limits.into_iter().enumerate() {
+        for (index, &(limit, fill)) in arms.iter().enumerate() {
             println!(
-                "{name} ({kept} plans), limit {limit:>2}: {:.1} plans built, {} instructions, \
-                 {:?} per frame",
+                "{name} ({} plans), limit {limit:>2}, {fill:>2} other plans ahead: {:.1} plans \
+                 built, {} instructions, {:?} per frame",
+                planned[index],
                 built[index] as f64 / FRAMES as f64,
                 fewest[index],
                 fastest[index],

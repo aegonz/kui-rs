@@ -40,14 +40,26 @@ use crate::style::{FontStyle, FontWeight, TextShaping, TextStyle};
 /// The shape plans one engine keeps, first in, first out (F-321).
 ///
 /// cosmic-text keeps 6 (`NUM_SHAPE_PLANS`,
-/// `cosmic-text-0.19.0/src/shape.rs:84`), which four faces with letters
+/// `vendor/cosmic-text/src/shape.rs:84`), which four faces with letters
 /// and figures each overflow, so each frame that shaped in all four
-/// rebuilt plans. The cache holds only the plans built, so the limit
-/// bounds memory; a lookup scans the plans held, comparing face ids
-/// first. The scenes measured need 6 to 8; each fallback face (emoji,
-/// CJK, symbols) and right-to-left text add one or two more. A kept plan
-/// holds about 1 KB (`tests/shape_plan_memory.rs`), so 64 cost about
-/// 60 KiB per engine, where 16 would leave room for only a few fallbacks.
+/// rebuilt plans, at about 22,000 instructions a plan. The scenes measured
+/// need 6 to 8; each fallback face (emoji, CJK, symbols) and right-to-left
+/// text add one or two more, so 16 would leave room for only a few
+/// fallbacks.
+///
+/// The cache holds only the plans built. Memory: a kept plan holds about
+/// 0.9-1.3 KB, its slot in the list included (888 B in the bundled faces,
+/// 1,256 B in SF and Menlo; `tests/shape_plan_memory.rs`), so 64 cost
+/// about 55-80 KiB per engine.
+///
+/// Lookups: a shaping miss scans the plans held from the earliest, first
+/// in, first out, so the declared styles' plans, built first by the
+/// prewarm, are found early until the cache fills and drops them. Each
+/// plan ahead costs a lookup about 50 instructions in another face and 285
+/// in the same face. With the cache full and the bundled four-style
+/// frame's 8 plans behind 56 others in the same faces, the frame costs 9 %
+/// more (371,341 instructions against 341,514; `scene_frame_costs`), where
+/// rebuilding at 6 plans costs it 51 % more (514,812).
 pub const SHAPE_PLAN_CACHE_LIMIT: usize = 64;
 
 /// The text prewarm shapes per declared style to build its shape plans:
@@ -452,9 +464,10 @@ impl TextEngine {
     /// one clock read. A declared style's first shape in a frame then pays
     /// none of them. Prewarming a style again costs only its sample shape.
     /// Warns once when `specs` need more shape plans than an engine keeps
-    /// ([`PrewarmReport::shape_plans`], [`SHAPE_PLAN_CACHE_LIMIT`]). The declaration is the caller's:
-    /// an empty `specs` warms nothing, so the host passes
-    /// [`FontSpec::DEFAULT_DECLARATION`] when the app declares nothing.
+    /// ([`PrewarmReport::shape_plans`], [`SHAPE_PLAN_CACHE_LIMIT`]). The
+    /// declaration is the caller's: an empty `specs` warms nothing, so the
+    /// host passes [`FontSpec::DEFAULT_DECLARATION`] when the app declares
+    /// nothing.
     ///
     /// The contract the host's start-up follows: each window's engine is
     /// prewarmed before its first frame and **on a thread not marked as the

@@ -1,6 +1,6 @@
 # Shape-plan cache: let the FontSystem's owner set its size
 
-Target: cosmic-text (seen on 0.19.0 and on main as of 2026-11-23). Status: filed as https://github.com/pop-os/cosmic-text/issues/556 on 2026-11-23, after a search of the tracker found no request about the plan cache's size. The body as filed follows. KUI carries the patch in `vendor/cosmic-text` (`KUI-PATCH.md`) until upstream ships an equivalent.
+Target: cosmic-text (seen on 0.19.0 and on main as of 2026-11-23). Status: filed as https://github.com/pop-os/cosmic-text/issues/556 on 2026-11-23, after a search of the tracker found no request about the plan cache's size. The body as filed follows, as edited on 2026-11-24 (the memory line corrected, the lookup-cost line added). KUI carries the patch in `vendor/cosmic-text` (`KUI-PATCH.md`) until upstream ships an equivalent.
 
 ## Summary
 
@@ -37,8 +37,11 @@ Each frame shapes one new line of letters and figures (`AAPL 180.00 +1.0%`) per 
 
 - **Cost of a rebuild:** a rebuilt plan costs about 22,000-24,000 instructions. A frame that cycles eight plans through six slots pays 170,000-190,000 more, a third of the first scene's text work.
 - **Variable weights:** the weights of one variable face shared their plans in these runs.
-- **Memory:** a kept plan holds about 0.8-1 KB (809 B in the bundled faces above, 969 B in SF and Menlo, measured with a counting allocator). 64 plans are about 50-60 KiB per font system.
+- **Memory:** a kept plan holds about 0.9-1.3 KB, its slot in the list included (888 B in the bundled faces above, 1,256 B in SF and Menlo, measured with a counting allocator). 64 plans are about 55-80 KiB per font system.
+- **Lookup cost:** a lookup scans the plans held in order, so a bigger cache costs a little on each lookup: about 50 instructions per plan ahead in another face, about 285 in the same face (the key compare). With 64 plans held and the first scene's 8 behind 56 others in the same faces, that scene costs 371,341 instructions a frame against 341,514 with only its own 8 held (9 % more, in a later run than the table), where rebuilding at 6 plans costs it 51 % more.
 
 ## Patch
 
 We carry a patch of about 40 lines that does this. It adds the two fields and two accessors on `ShapeBuffer`, plus the two `FontSystem` methods above, and makes `shape_fallback` count each plan it builds and evict against the field instead of the constant. Happy to open it as a PR if that suits you better.
+
+_Edited 2026-11-24: the memory figures now include each plan's slot in the list (the first count left part of it out), and the lookup cost of a bigger cache is added._
