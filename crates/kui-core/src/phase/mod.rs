@@ -2139,6 +2139,8 @@ impl Phases {
             if self.tree.table.contains(node) {
                 self.commit(node, lane);
                 self.tree.bodies[index] = Some(body);
+            } else {
+                drop_unmounted(body);
             }
             if computed {
                 self.memo_upgrades();
@@ -2505,6 +2507,16 @@ impl Phases {
             }
         }
     }
+}
+
+/// Drop the body of a node that its own run unmounted. Out of line and
+/// cold: inlined, the free let the compiler start every pass, an empty
+/// one included, with the allocator's set-up (in the timing tool's
+/// counting allocator, two thread-local lookups a pass).
+#[cold]
+#[inline(never)]
+fn drop_unmounted(body: Box<dyn Body>) {
+    drop(body);
 }
 
 /// A frame's Paint of `node`: its call, then its records cut off against
