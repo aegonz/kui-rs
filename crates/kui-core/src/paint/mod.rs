@@ -113,8 +113,12 @@ pub struct PaintStats {
     /// Painting nodes re-painted because they or a non-root above them
     /// moved.
     pub move_rerecords: u64,
+    /// Moves Paint looked at: moved nodes that paint or hold a node that
+    /// does. A move of a plain subtree is not listed.
+    pub moves_listed: u64,
     /// Nodes the move walks visited: each moved non-root's subtree down to
-    /// the segment roots below it, and once a frame.
+    /// the segment roots below it, past subtrees in which nothing paints,
+    /// and once a frame.
     pub move_walked: u64,
     /// Paints that drew past their node's reserve: more record bytes, or
     /// more runs, than it declared.
@@ -540,6 +544,11 @@ impl Painter {
     /// A painting node was marked to re-paint for a move.
     pub(crate) const fn count_move_rerecord(&mut self) {
         self.stats.move_rerecords += 1;
+    }
+
+    /// Paint looked at a move.
+    pub(crate) const fn count_move_listed(&mut self) {
+        self.stats.moves_listed += 1;
     }
 
     /// A move walk visited `nodes` nodes.
