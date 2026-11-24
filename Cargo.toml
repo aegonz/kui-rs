@@ -142,12 +142,17 @@ anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
 criterion = "0.8"
 
-# wgpu-core 30.0.2 with upstream's Device::maintain poll-race fix (gfx-rs/wgpu
-# PR 9958), which no 30.0.x release carries, and KUI's frame-end capture
-# (F-249, kui-host's `wgpu-frame-end`). vendor/wgpu-core/KUI-PATCH.md says
-# what changed and when to delete this entry and the copy.
+# Third-party packages patched for KUI. Each copy's KUI-PATCH.md says what
+# changed and when to delete its entry and the copy.
+# - wgpu-core 30.0.2 with upstream's Device::maintain poll-race fix
+#   (gfx-rs/wgpu PR 9958), which no 30.0.x release carries, and KUI's
+#   frame-end capture (F-249, kui-host's `wgpu-frame-end`).
+# - cosmic-text 0.19.0 with a shape-plan limit its owner sets and a count of
+#   the plans it builds (F-321): kui-text keeps every plan its styles need,
+#   where cosmic-text keeps 6.
 [patch.crates-io]
 wgpu-core = { path = "vendor/wgpu-core" }
+cosmic-text = { path = "vendor/cosmic-text" }
 
 [workspace.lints.rust]
 warnings = "deny"

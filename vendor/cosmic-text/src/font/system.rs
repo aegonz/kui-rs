@@ -293,6 +293,19 @@ impl FontSystem {
         &mut self.db
     }
 
+    /// KUI patch (`vendor/cosmic-text/KUI-PATCH.md`): keep up to `limit` shape plans (at least
+    /// one) instead of the 6 cosmic-text keeps. Past the limit the earliest plan is dropped and
+    /// rebuilt on its next use.
+    pub fn set_shape_plan_limit(&mut self, limit: usize) {
+        self.shape_buffer.set_shape_plan_limit(limit);
+    }
+
+    /// KUI patch (`vendor/cosmic-text/KUI-PATCH.md`): the shape plans this font system has
+    /// built, one per plan-cache miss.
+    pub const fn shape_plans_built(&self) -> u64 {
+        self.shape_buffer.shape_plans_built
+    }
+
     /// Consume this [`FontSystem`] and return the locale and database.
     pub fn into_locale_and_db(self) -> (String, fontdb::Database) {
         (self.locale, self.db)
