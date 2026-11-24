@@ -17,13 +17,20 @@
 //!
 //! The wake slot, the event channel and its coalescing drain, the frame
 //! scheduler, the stage-cost join, the presented-time join, the display
-//! depth and the learned latch reserve are the window's own code. Only the
-//! surface and the link are fakes:
+//! depth and the learned latch reserve are the window's own code, and on a
+//! paced loop ([`HeadlessLoop::paced`]) the pacer too. Only the surface and
+//! the link are fakes:
 //! - The surface acquires at once and presents nothing. It numbers its
 //!   drawables, and each drawable's exact presented reading arrives at the
 //!   first vsync after its present call: a window that makes every
-//!   refresh. It reports no GPU time. It acquires only to present, so
-//!   [`HeadlessLoop::presents`] (its drawables so far) counts both.
+//!   refresh. It acquires only to present, so [`HeadlessLoop::presents`]
+//!   (its drawables so far) counts both. A paced frame's present call is
+//!   held to the pacer's instant: the clock moves to it, as the surface's
+//!   pace wait sleeps until it. On a paced loop each frame's GPU work ends
+//!   a fixed GPU time after its submit, and each present, after its call,
+//!   finds every frame whose end has come, itself included, as the
+//!   surface's GPU-end ring reads its frames' ends after the present call;
+//!   elsewhere the surface reports no GPU time.
 //! - The link records what the loop asked of it. A tick comes every refresh,
 //!   also after the loop stopped the link: [`LinkControl::stop`] allows a
 //!   stray tick. The wake slot stores and counts it but wakes no one
@@ -51,15 +58,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use kui_frame::link_thread::LinkControl;
-use kui_frame::{Clock, LinkSink, LinkTick, ManualClock, SlotOutcome};
+use kui_frame::{Clock, LinkSink, LinkTick, ManualClock, PaceDisplay, RefreshKind, SlotOutcome};
 use parking_lot::Mutex;
 
 use super::stub_core::StubCore;
 use super::wake::{WakeReason, WakeSlot};
 use super::window_loop::{Iteration, Present, UiCore, WindowLoop, WindowLoopParts};
 use crate::event::{QueueWaker, WindowEvent, WindowEventTx, create_window_channel};
-use crate::graphics::GpuCostSample;
 use crate::graphics::surface::{DrawablePresented, Presentation};
+use crate::graphics::{FrameGpuCost, GpuCostSample};
 use crate::input::{EventTimestamp, InputEvent};
 
 /// Iterations one wake may take before the loop parks. A loop takes two
@@ -88,6 +95,9 @@ where
     period: Duration,
     /// The vsync the clock moved to last.
     vsync: Instant,
+    /// Whether the loop is paced, so a present call can hold the clock
+    /// past a vsync.
+    paced: bool,
 }
 
 impl HeadlessLoop<StubCore> {
@@ -96,6 +106,16 @@ impl HeadlessLoop<StubCore> {
     /// not run.
     pub fn new(period: Duration) -> Self {
         Self::with_core(period, |_| StubCore::new())
+    }
+
+    /// A visible window on an adaptive-rate display refreshing every
+    /// `period` (the built-in panel's kind), so every frame is paced, whose
+    /// frames each take `gpu` on the GPU, on a stub that, as the product's
+    /// core, keeps no note of the pacer's readings
+    /// ([`StubCore::without_pace_notes`]). The clock stands at its first
+    /// vsync; the loop has not run.
+    pub fn paced(period: Duration, gpu: Duration) -> Self {
+        Self::paced_with_core(period, gpu, |_| StubCore::new().without_pace_notes())
     }
 
     /// [`Self::refresh`], counting the frames the stub saw presented.
@@ -125,6 +145,33 @@ where
     /// window signals it). The clock stands at its first vsync; the loop
     /// has not run.
     pub fn with_core(period: Duration, make: impl FnOnce(&Arc<WakeSlot>) -> U) -> Self {
+        Self::build(period, None, make)
+    }
+
+    /// [`HeadlessLoop::paced`] on the core `make` returns.
+    pub fn paced_with_core(
+        period: Duration,
+        gpu: Duration,
+        make: impl FnOnce(&Arc<WakeSlot>) -> U,
+    ) -> Self {
+        let display = PaceDisplay {
+            id: 1,
+            period_ns: u64::try_from(period.as_nanos()).unwrap_or(u64::MAX),
+            kind: RefreshKind::Adaptive,
+        };
+        Self::build(period, Some((display, gpu)), make)
+    }
+
+    /// A loop paced on `paced`'s display, its frames taking its GPU time,
+    /// or on the scheduler's slots with no GPU time.
+    fn build(
+        period: Duration,
+        paced: Option<(PaceDisplay, Duration)>,
+        make: impl FnOnce(&Arc<WakeSlot>) -> U,
+    ) -> Self {
+        // The pacer's stamps count from the timing epoch: take it before
+        // the clock's origin, which comes after it.
+        kui_frame::timings::timing_epoch();
         let origin = whole_second_after(Instant::now());
         let clock = Arc::new(ManualClock::new(origin));
         let link = Arc::new(Mutex::new(LinkLog::default()));
@@ -140,14 +187,15 @@ where
                     period,
                     next_drawable: 1,
                     readings: [None; READINGS],
+                    gpu: paced.map(|(_, gpu)| Box::new(GpuEnds::new(gpu))),
                 },
                 wake,
                 events: events_rx,
                 link: Box::new(HeadlessLink(Arc::clone(&link))),
                 period,
                 occluded: false,
-                // The headless workloads keep the scheduler's slots.
-                display: None,
+                // Paced on the display; unpaced, the scheduler's slots.
+                display: paced.map(|(display, _)| display),
             },
             Box::new(SharedClock(Arc::clone(&clock))),
         );
@@ -158,6 +206,7 @@ where
             window_loop,
             period,
             vsync: origin,
+            paced: paced.is_some(),
         }
     }
 
@@ -213,10 +262,18 @@ where
         self.link.lock().armed
     }
 
-    /// Move the clock to the next vsync.
+    /// Move the clock to the next vsync (a paced present held past it
+    /// keeps the clock where it is).
     pub fn next_refresh(&mut self) {
         self.vsync += self.period;
-        self.clock.set(self.vsync);
+        // Only a paced present holds the clock past a vsync: the unpaced
+        // loop does not read it.
+        let at = if self.paced {
+            self.vsync.max(self.clock.now())
+        } else {
+            self.vsync
+        };
+        self.clock.set(at);
     }
 
     /// Send the window a pointer move to (`x`, `y`), stamped with the
@@ -429,6 +486,99 @@ struct HeadlessSurface {
     next_drawable: u64,
     /// Readings not yet reported; a reading with no free place is lost.
     readings: [Option<DrawablePresented>; READINGS],
+    /// On a paced loop, its frames' GPU ends: boxed, their work out of
+    /// line. The GPU cost a present returns is thus a run-time value on
+    /// the unpaced surface too, as the real surface's is, and the window
+    /// loop's handling of it runs on every frame; while the surface always
+    /// returned none, it folded away (about 80 instructions of the unpaced
+    /// pointer frame, F-339).
+    gpu: Option<Box<GpuEnds>>,
+}
+
+/// A paced surface's frames on the GPU, each taking a fixed time.
+struct GpuEnds {
+    /// Each frame's GPU time.
+    cost: Duration,
+    /// Frames presented whose GPU end no present has found yet, with their
+    /// GPU ends; a frame with no free place is never found.
+    pending: [Option<(u64, Instant)>; READINGS],
+    /// What the last present found done, oldest first: `done[..done_len]`.
+    done: [FrameGpuCost; READINGS],
+    done_len: usize,
+    /// Whether any present found a frame done: from then on each present's
+    /// sample is fresh (its frames end on time).
+    measured: bool,
+}
+
+impl GpuEnds {
+    const fn new(cost: Duration) -> Self {
+        Self {
+            cost,
+            pending: [None; READINGS],
+            done: [FrameGpuCost {
+                frame_id: 0,
+                cost: Duration::ZERO,
+            }; READINGS],
+            done_len: 0,
+            measured: false,
+        }
+    }
+
+    /// Frame `frame_id`, submitted at `submitted`, has its present call
+    /// held to `call_at` on `clock` (when that is still to come), then
+    /// finds every frame whose GPU end has come, oldest first, itself
+    /// included. Returns the call's instant, the sample and the newest
+    /// frame found. Out of line: the unpaced surface's present adds one
+    /// branch.
+    #[inline(never)]
+    fn present(
+        &mut self,
+        clock: &ManualClock,
+        frame_id: Option<u64>,
+        call_at: Option<Instant>,
+        submitted: Instant,
+    ) -> (Instant, GpuCostSample, Option<FrameGpuCost>) {
+        let now = match call_at {
+            Some(call) if call > submitted => {
+                clock.set(call);
+                call
+            }
+            _ => submitted,
+        };
+        self.done_len = 0;
+        if let (Some(frame_id), Some(slot)) = (
+            frame_id,
+            self.pending.iter_mut().find(|slot| slot.is_none()),
+        ) {
+            *slot = Some((frame_id, submitted + self.cost));
+        }
+        // Frame ids rise, so the oldest pending frame ends first.
+        while let Some(slot) = self
+            .pending
+            .iter_mut()
+            .filter(|slot| slot.is_some_and(|(_, end)| end <= now))
+            .min_by_key(|slot| slot.map(|(frame_id, _)| frame_id))
+        {
+            let (frame_id, _) = slot.take().expect("a pending frame");
+            self.done[self.done_len] = FrameGpuCost {
+                frame_id,
+                cost: self.cost,
+            };
+            self.done_len += 1;
+        }
+        self.measured |= self.done_len > 0;
+        let newest = self.done().last().copied();
+        let sample = if self.measured {
+            GpuCostSample::Fresh(self.cost)
+        } else {
+            GpuCostSample::Unmeasured
+        };
+        (now, sample, newest)
+    }
+
+    fn done(&self) -> &[FrameGpuCost] {
+        &self.done[..self.done_len]
+    }
 }
 
 impl HeadlessSurface {
@@ -439,6 +589,23 @@ impl HeadlessSurface {
         let period = nanos(self.period).max(1);
         let refreshes = nanos(at.saturating_duration_since(self.origin)) / period + 1;
         self.origin + Duration::from_nanos(refreshes.saturating_mul(period))
+    }
+
+    /// Number the next drawable, its present called at `called`, and keep
+    /// its reading. Returns its number.
+    #[inline]
+    fn drawable(&mut self, called: Instant) -> u64 {
+        let drawable_id = self.next_drawable;
+        self.next_drawable += 1;
+        let reading = DrawablePresented {
+            drawable_id,
+            at: Some(self.vsync_after(called)),
+            discarded: false,
+        };
+        if let Some(slot) = self.readings.iter_mut().find(|slot| slot.is_none()) {
+            *slot = Some(reading);
+        }
+        drawable_id
     }
 }
 
@@ -451,30 +618,25 @@ impl Present for HeadlessSurface {
 
     fn present(
         &mut self,
-        _frame_id: Option<u64>,
-        _call_at: Option<Instant>,
+        frame_id: Option<u64>,
+        call_at: Option<Instant>,
         encode: impl FnOnce(&mut ()),
     ) -> Result<Presentation, SlotOutcome> {
         encode(&mut ());
-        let at = self.clock.now();
-        let drawable_id = self.next_drawable;
-        self.next_drawable += 1;
-        let reading = DrawablePresented {
-            drawable_id,
-            at: Some(self.vsync_after(at)),
-            discarded: false,
+        let submitted = self.clock.now();
+        let (at, gpu_cost, gpu_newest) = match self.gpu.as_deref_mut() {
+            None => (submitted, GpuCostSample::Unmeasured, None),
+            Some(gpu) => gpu.present(&self.clock, frame_id, call_at, submitted),
         };
-        if let Some(slot) = self.readings.iter_mut().find(|slot| slot.is_none()) {
-            *slot = Some(reading);
-        }
+        let drawable_id = self.drawable(at);
         Ok(Presentation {
-            encoded: at,
-            submitted: at,
-            ready: at,
+            encoded: submitted,
+            submitted,
+            ready: submitted,
             present_called: at,
             drawable_id: Some(drawable_id),
-            gpu_cost: GpuCostSample::Unmeasured,
-            gpu_newest: None,
+            gpu_cost,
+            gpu_newest,
         })
     }
 
@@ -486,8 +648,8 @@ impl Present for HeadlessSurface {
         1
     }
 
-    fn gpu_done(&self) -> &[crate::graphics::FrameGpuCost] {
-        &[]
+    fn gpu_done(&self) -> &[FrameGpuCost] {
+        self.gpu.as_deref().map_or(&[], GpuEnds::done)
     }
 
     fn drain_presented(&mut self, mut each: impl FnMut(DrawablePresented)) {
@@ -503,7 +665,7 @@ impl Present for HeadlessSurface {
 
 #[cfg(test)]
 mod tests {
-    use kui_frame::ControlFlow;
+    use kui_frame::{ControlFlow, Landing};
 
     use super::*;
 
@@ -573,6 +735,174 @@ mod tests {
             headless.core().last_presented(),
             Some((newest, Some(vsync)))
         );
+    }
+
+    /// Each frame's GPU time on the paced loops below.
+    const GPU: Duration = Duration::from_millis(1);
+
+    /// A paced loop on a stub that keeps the pacer's notes, warmed up: its
+    /// first frame presented, its link stopped.
+    fn paced_loop() -> HeadlessLoop {
+        let mut headless = HeadlessLoop::paced_with_core(PERIOD, GPU, |_| StubCore::new());
+        for _ in 0..8 {
+            headless.next_refresh();
+            headless.run_refresh();
+        }
+        headless
+    }
+
+    /// Paced, one pointer move a refresh is one frame a refresh once the
+    /// pacer has started, but for a refresh its periodic probe holds (the
+    /// move goes out with the next frame). The pacer reads each frame on
+    /// time; each present finds the frame before it done on the GPU, since
+    /// a frame's call comes less than its GPU time after its submit, so the
+    /// pacer learns a frame's G-time after its reading, as on a display
+    /// whose frames' GPU work outlasts the call's lead.
+    #[test]
+    fn a_paced_pointer_move_a_refresh_is_a_paced_frame_a_refresh() {
+        let mut headless = paced_loop();
+        for x in 0..32_u16 {
+            headless.next_refresh();
+            headless.pointer_move(f32::from(x), 0.0);
+            headless.run_refresh();
+        }
+        let probe_count = |headless: &HeadlessLoop| {
+            headless
+                .core()
+                .last_note()
+                .map_or(0, |(_, note)| note.counts.probes)
+        };
+        let (frames, probes_before) = (headless.core().presented_calls(), probe_count(&headless));
+        for x in 0..64_u16 {
+            headless.next_refresh();
+            headless.pointer_move(f32::from(x), 0.0);
+            let presented = headless.run_refresh();
+            let (_, note) = headless.core().last_note().expect("the pacer read a frame");
+            let reading = note
+                .reading
+                .expect("a reading of the newest presented frame");
+            assert_eq!(
+                (reading.late, reading.landing),
+                (0, Landing::Clean),
+                "move {x} on time: {note:?}"
+            );
+            assert!(presented <= 1, "move {x}");
+            if presented == 1 {
+                let (read, _) = headless.core().last_presented().expect("a frame read");
+                let done = FrameGpuCost {
+                    frame_id: read,
+                    cost: GPU,
+                };
+                assert_eq!(
+                    headless.window_loop.presenter().gpu_done(),
+                    [done],
+                    "move {x}"
+                );
+            }
+        }
+        let probed = probe_count(&headless) - probes_before;
+        assert!((1..=2).contains(&probed), "{probed} probes in 64 refreshes");
+        assert_eq!(headless.core().presented_calls(), frames + 64 - probed);
+        assert_eq!(headless.core().skipped(), 0);
+    }
+
+    /// Paced, a loop with nothing to draw presents nothing and arms
+    /// nothing: the pacer times frames, and there is none.
+    #[test]
+    fn a_paced_idle_refresh_presents_nothing() {
+        let mut headless = paced_loop();
+        let frames = headless.core().presented_calls();
+        for _ in 0..16 {
+            headless.next_refresh();
+            assert_eq!(headless.run_refresh(), 0);
+        }
+        assert_eq!(headless.core().presented_calls(), frames);
+        assert_eq!(headless.armed(), None, "an idle paced loop arms nothing");
+    }
+
+    /// The surface holds a paced present call to its instant (the clock
+    /// moves to it, never back), and each present finds the frames whose
+    /// GPU end has come by its call, oldest first.
+    #[test]
+    fn the_paced_surface_holds_the_call_and_finds_the_frames_done_by_it() {
+        let mut headless = HeadlessLoop::paced(PERIOD, GPU);
+        let mut surface = HeadlessSurface {
+            clock: Arc::clone(&headless.clock),
+            origin: headless.now(),
+            period: PERIOD,
+            next_drawable: 1,
+            readings: [None; READINGS],
+            gpu: Some(Box::new(GpuEnds::new(GPU))),
+        };
+        let start = headless.now();
+        // Held half a refresh: its own GPU end (1 ms after its submit) has
+        // come by its call.
+        let call = start + PERIOD / 2;
+        let first = surface
+            .present(Some(7), Some(call), |()| {})
+            .expect("presented");
+        assert_eq!((first.submitted, first.present_called), (start, call));
+        assert_eq!(headless.now(), call, "held to the call");
+        let seven = FrameGpuCost {
+            frame_id: 7,
+            cost: GPU,
+        };
+        assert_eq!(
+            (first.gpu_cost, first.gpu_newest),
+            (GpuCostSample::Fresh(GPU), Some(seven))
+        );
+        assert_eq!(surface.gpu_done(), [seven]);
+        // Called at once: its GPU end is still to come.
+        let early = surface
+            .present(Some(8), Some(start), |()| {})
+            .expect("presented");
+        assert_eq!(early.present_called, call, "a past call is made at once");
+        assert_eq!(early.gpu_newest, None);
+        assert!(surface.gpu_done().is_empty(), "frame 8 is still on the GPU");
+        let unpaced = surface.present(Some(9), None, |()| {}).expect("presented");
+        assert_eq!(unpaced.present_called, call);
+        assert!(
+            surface.gpu_done().is_empty(),
+            "frames 8 and 9 are on the GPU"
+        );
+        // Both end at once, by the instant: the present finds them oldest
+        // first, but not itself.
+        headless.clock.set(call + GPU);
+        let later = surface.present(Some(10), None, |()| {}).expect("presented");
+        let [eight, nine] = [8, 9].map(|frame_id| FrameGpuCost {
+            frame_id,
+            cost: GPU,
+        });
+        assert_eq!(later.gpu_newest, Some(nine));
+        assert_eq!(surface.gpu_done(), [eight, nine]);
+        let mut readings = Vec::new();
+        headless.clock.set(start + PERIOD);
+        surface.drain_presented(|reading| readings.push(reading.at));
+        assert_eq!(
+            readings,
+            [Some(start + PERIOD); 4],
+            "at the vsync after each call"
+        );
+        // A present held past the next vsync: the next refresh keeps the
+        // clock, which never moves back.
+        let held = headless.vsync + PERIOD + PERIOD / 4;
+        headless.clock.set(held);
+        headless.next_refresh();
+        assert_eq!(headless.now(), held);
+    }
+
+    /// The paced workloads' stub keeps no note of the pacer's readings, as
+    /// the product's core keeps none.
+    #[test]
+    fn the_paced_workloads_stub_keeps_no_notes() {
+        let mut headless = HeadlessLoop::paced(PERIOD, GPU);
+        for x in 0..40_u16 {
+            headless.next_refresh();
+            headless.pointer_move(f32::from(x), 0.0);
+            headless.run_refresh();
+        }
+        assert!(headless.core().presented_calls() > 30);
+        assert!(headless.core().last_note().is_none());
     }
 
     /// A deadline the loop arms inside a refresh is delivered within it: a

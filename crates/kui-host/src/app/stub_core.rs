@@ -27,6 +27,9 @@ pub struct StubCore {
     last_pace: Option<PaceStart>,
     last_link_target: Option<u64>,
     last_note: Option<(Option<u64>, PaceNote)>,
+    /// Whether [`UiCore::paced`] keeps a [`PaceNote`] (a scan of the
+    /// pacer's state the product's core does not make).
+    notes: bool,
     next_wake: ControlFlow,
     clean: bool,
     finished: bool,
@@ -53,10 +56,19 @@ impl StubCore {
             last_pace: None,
             last_link_target: None,
             last_note: None,
+            notes: true,
             next_wake: ControlFlow::Break,
             clean: false,
             finished: false,
         }
+    }
+
+    /// This core, keeping no [`PaceNote`] after a paced reading, as the
+    /// product's core keeps none (the host's paced timing workloads).
+    #[must_use]
+    pub const fn without_pace_notes(mut self) -> Self {
+        self.notes = false;
+        self
     }
 
     /// Build every frame clean (`true`): it shows nothing new, so the loop
@@ -178,7 +190,9 @@ impl<T> UiCore<T> for StubCore {
     }
 
     fn paced(&mut self, frame_id: Option<u64>, pacer: &Pacer, reading: Option<PaceReading>) {
-        self.last_note = Some((frame_id, PaceNote::of(pacer, reading)));
+        if self.notes {
+            self.last_note = Some((frame_id, PaceNote::of(pacer, reading)));
+        }
     }
 
     fn finish(&mut self) {
