@@ -8,23 +8,23 @@
 //! draw through [`paint_part`], which walks the layers over kui-core's
 //! paint verbs; no widget builds a record.
 //!
-//! **M1 fidelity.** Until R2a-n gives the renderer gradients and inner
-//! shadows, [`paint_part`] draws a face flat at its gradient's first stop
-//! and skips inner shadows (catch-lines are sigma-0 inner shadows); outer
-//! shadows, borders and the focus ring are drawn. Until S-anim, nothing
-//! moves: every change is instant, and the press's scale (which rides the
-//! chassis row's affine, never a re-record) is not drawn. Both switches
-//! live here ([`fidelity`]); no widget changes when they turn on.
+//! **Fidelity.** Until the renderer draws gradients and inner shadows,
+//! [`paint_part`] draws a face flat at its gradient's first stop and
+//! skips inner shadows (catch-lines are sigma-0 inner shadows); outer
+//! shadows, borders and the focus ring are drawn. Until motion is played,
+//! nothing moves: every change is instant, and the press's scale (which
+//! rides the chassis row's affine, never a re-record) is not drawn. Both
+//! switches live here ([`fidelity`]); no widget changes when they turn
+//! on.
 //!
 //! **Reserves.** Each part has a compile-time cap ([`Part::cap`]): the
 //! most records any state of any built-in feel draws for it. A widget
 //! reserves its parts' caps at mount, so a state, finish or feel change
 //! never grows a buffer, and [`Feel::fits`] refuses a feel over a cap.
 //!
-//! RUBBER's values are the Soft Rubber note's (`manager/
-//! 2026-11-23-soft-rubber-translation.md` r3, §2-§4) and the prototype's
-//! Primary dome (`design-prototype.html` :170-185). A shadow's
-//! sigma is half the CSS blur.
+//! RUBBER's values are the design prototype's Soft Rubber
+//! (`design-prototype.html`, its lines 1284-1560) and its
+//! Primary dome (lines 170-185). A shadow's sigma is half the CSS blur.
 
 use kui_core::layout::{EdgeInsets, Size};
 use kui_core::paint::{Border, CornerRadii, Shadow};
@@ -133,7 +133,7 @@ impl State {
 /// points, and its colour.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Shade {
-    /// Its offset right and down.
+    /// Its offset right.
     pub dx: f32,
     /// Its offset down.
     pub dy: f32,
@@ -180,7 +180,7 @@ pub enum Fill {
     Flat(Token),
     /// A linear gradient at `angle` degrees (CSS's: 180 is top to
     /// bottom), from `from` to `to`. Two stops: the end colour rides the
-    /// record's `aux` word (f262 ruling 1).
+    /// record's `aux` word.
     Gradient {
         /// Its angle, in CSS degrees.
         angle: f32,
@@ -203,8 +203,8 @@ pub enum Layer {
     /// in the padding box). A catch-line is one with sigma 0.
     Inner(Shade),
     /// A ring `width` wide whose outer edge is `grow` outside the part's
-    /// box (0: flush inside it), its radii grown by as much: a focus
-    /// ring's one layer.
+    /// box (0: flush inside it), its rounded corners grown by as much
+    /// (square ones stay square): a focus ring's one layer.
     Ring {
         /// From the part's edge to the ring's outer edge.
         grow: f32,
@@ -238,8 +238,8 @@ pub struct Layout {
     pub min: Size,
 }
 
-/// What a press does to the chassis, through its row's affine (S-anim):
-/// never a re-record.
+/// What a press does to the chassis, through its row's affine: never a
+/// re-record.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Press {
     /// Its scale about the centre.
@@ -267,8 +267,9 @@ pub enum Curve {
     Bezier([f32; 4]),
 }
 
-/// What a transition changes. None sweeps geometry (ruling 5): a fade
-/// keeps each record's footprint, and a scale rides the row's affine.
+/// What a transition changes. None sweeps geometry, so a record's
+/// footprint stays fixed: a fade keeps it, and a scale rides the row's
+/// affine.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Sweep {
     /// Nothing eases: the records flip in the change's frame.
@@ -336,7 +337,7 @@ pub struct Recipe {
     pub layout: &'static Layout,
     /// What a press does.
     pub press: Press,
-    /// Its motions, by [`Motion`]. M1 plays none.
+    /// Its motions, by [`Motion`]. None is played yet.
     pub motion: [Transition; MOTIONS],
 }
 
@@ -377,8 +378,10 @@ impl Feel {
     }
 
     /// Whether every recipe stays within its part's cap
-    /// ([`Part::cap`]), and a part's finishes share one layout. A feel
-    /// that does not is refused: a built-in one does not compile.
+    /// ([`Part::cap`]), a part's finishes share one layout, and a focus
+    /// ring's recipe draws rings only. A feel that does not is refused: a
+    /// built-in one does not compile, and [`crate::Theme::install`] stops
+    /// on an app's.
     pub const fn fits(&self) -> bool {
         let mut p = 0;
         while p < PARTS {
@@ -387,7 +390,9 @@ impl Feel {
             let mut f = 0;
             while f < FINISHES {
                 let recipe = self.recipes[p][f];
-                if recipe.most_layers() > part.cap() as usize || !same_layout(recipe.layout, first)
+                if recipe.most_layers() > part.cap() as usize
+                    || !same_layout(recipe.layout, first)
+                    || (matches!(part, Part::FocusRing) && !rings_only(recipe))
                 {
                     return false;
                 }
@@ -397,6 +402,23 @@ impl Feel {
         }
         true
     }
+}
+
+/// Whether every state of `recipe` draws rings only.
+const fn rings_only(recipe: &Recipe) -> bool {
+    let mut s = 0;
+    while s < STATES {
+        let layers = recipe.states[s].layers;
+        let mut l = 0;
+        while l < layers.len() {
+            if !matches!(layers[l], Layer::Ring { .. }) {
+                return false;
+            }
+            l += 1;
+        }
+        s += 1;
+    }
+    true
 }
 
 /// Whether `a` and `b` give the same room.
@@ -410,13 +432,15 @@ const fn same_layout(a: &Layout, b: &Layout) -> bool {
         && a.min.height == b.min.height
 }
 
-/// Draw `recipe` in `state` over `rect` (the part's box, in the node's
-/// local points), its tokens resolved through `look`, with the focus
-/// ring `ring` around it when given. Returns the state's ink, for the
-/// part's label.
+/// Draw `recipe` in `state` over `rect`, with the focus ring `ring`.
 ///
-/// Layers are drawn in the recipe's order; the ring is drawn just before
-/// the face, so the face covers where a snapped ring and face meet.
+/// `rect` is the part's box in the node's local points; tokens resolve
+/// through `look`. Returns the state's ink, for the part's label.
+///
+/// Layers are drawn in the recipe's order. A ring that lies wholly
+/// outside the part is drawn just before the face, so the face covers
+/// where a snapped ring and face meet; one that reaches into the part is
+/// drawn after every layer, so the face does not hide it.
 pub fn paint_part(
     cx: &mut PaintCx<'_>,
     look: Look,
@@ -427,12 +451,15 @@ pub fn paint_part(
 ) -> Token {
     let st = recipe.look(state);
     let radii = recipe.radius;
-    let mut ring = ring;
+    let (mut under, over) = match ring {
+        Some(ring) if outside(ring) => (Some(ring), None),
+        ring => (None, ring),
+    };
     for layer in st.layers {
         match *layer {
             Layer::Outer(shade) => cx.outer_shadow(rect, radii, shade.shadow(look)),
             Layer::Face(fill) => {
-                if let Some(ring) = ring.take() {
+                if let Some(ring) = under.take() {
                     paint_ring(cx, look, ring, rect, radii);
                 }
                 let fill = look.paint(fidelity::face(fill));
@@ -452,10 +479,19 @@ pub fn paint_part(
             }
         }
     }
-    if let Some(ring) = ring {
+    if let Some(ring) = under.or(over) {
         paint_ring(cx, look, ring, rect, radii);
     }
     st.ink
+}
+
+/// Whether every ring of the focus ring recipe `ring` lies wholly outside
+/// its part (its width within its growth).
+fn outside(ring: &Recipe) -> bool {
+    ring.look(State::Idle)
+        .layers
+        .iter()
+        .all(|layer| matches!(*layer, Layer::Ring { grow, width, .. } if width <= grow))
 }
 
 /// The focus ring recipe `ring`'s layers around a part of `rect` and
@@ -479,11 +515,14 @@ fn ring_at(
     token: Token,
 ) {
     let rect = [x0 - grow, y0 - grow, x1 + grow, y1 + grow];
+    // A rounded corner grows with the ring, as CSS's outline and the quad
+    // shader's spread grow it; a square one stays square.
+    let round = |r: f32| if r > 0.0 { (r + grow).max(0.0) } else { 0.0 };
     let radii = CornerRadii {
-        top_left: (radii.top_left + grow).max(0.0),
-        top_right: (radii.top_right + grow).max(0.0),
-        bottom_right: (radii.bottom_right + grow).max(0.0),
-        bottom_left: (radii.bottom_left + grow).max(0.0),
+        top_left: round(radii.top_left),
+        top_right: round(radii.top_right),
+        bottom_right: round(radii.bottom_right),
+        bottom_left: round(radii.bottom_left),
     };
     let border = Border {
         paint: look.paint(token),
@@ -492,8 +531,9 @@ fn ring_at(
     cx.stroke_rrect(rect, radii, border);
 }
 
-/// The renderer's fidelity: M1 until R2a-n (gradients, inner shadows).
-/// Turning it on changes these two functions and no widget.
+/// The renderer's fidelity: faces flat and no inner shadows until it
+/// draws gradients and inner shadows. Turning it on changes these two
+/// functions and no widget.
 pub mod fidelity {
     use kui_core::phase::PaintCx;
 
@@ -501,11 +541,11 @@ pub mod fidelity {
     use crate::look::Look;
     use crate::theme::Token;
 
-    /// Whether inner shadows are drawn: not in M1.
+    /// Whether inner shadows are drawn: not yet.
     pub const INNER_SHADOWS: bool = false;
 
-    /// Whether faces draw their gradients: not in M1, which draws a
-    /// gradient flat at its first stop.
+    /// Whether faces draw their gradients: not yet; a gradient is drawn
+    /// flat at its first stop.
     pub const GRADIENTS: bool = false;
 
     /// The token a face fills with.
@@ -515,8 +555,8 @@ pub mod fidelity {
         }
     }
 
-    /// An inner shadow: none in M1. R2a-n draws it in the face shrunk by
-    /// the recipe's border.
+    /// An inner shadow: none yet. Once the renderer draws them, it is
+    /// drawn in the face shrunk by the recipe's border.
     pub(crate) const fn inner(
         _cx: &mut PaintCx<'_>,
         _look: Look,
@@ -549,7 +589,7 @@ static RING_LAYOUT: Layout = Layout {
 /// Rubber's spring-back curve (:1310).
 const SPRING: Curve = Curve::Bezier([0.22, 1.0, 0.36, 1.0]);
 
-/// The rubber key's motions (Soft Rubber §4): press-in instant; release
+/// The rubber key's motions (Soft Rubber): press-in instant; release
 /// springs the scale back over 150 ms; hover flips; the ink eases 130 ms;
 /// selection is instant.
 const KEY_MOTION: [Transition; MOTIONS] = [
@@ -586,7 +626,7 @@ const DOME_MOTION: [Transition; MOTIONS] = [
     Transition::INSTANT,
 ];
 
-/// Rubber's recessed interlock (Soft Rubber §3): every control's disabled
+/// Rubber's recessed interlock (Soft Rubber): every control's disabled
 /// and blocked look.
 const INTERLOCK: &[Layer] = &[
     Layer::Face(Fill::Gradient {
@@ -598,7 +638,7 @@ const INTERLOCK: &[Layer] = &[
     Layer::Inner(Shade::new(-1.5, -1.5, 2.0, Token::ShadowInsetLight)),
 ];
 
-/// The rubber key held down (Soft Rubber §2): depth only.
+/// The rubber key held down (Soft Rubber): depth only.
 const KEY_PRESSED: &[Layer] = &[
     Layer::Face(Fill::Gradient {
         angle: 145.0,
@@ -609,7 +649,7 @@ const KEY_PRESSED: &[Layer] = &[
     Layer::Inner(Shade::new(-3.5, -3.5, 4.0, Token::ShadowInsetLight)),
 ];
 
-/// Rubber's neutral key (Soft Rubber §2, :1305-1338), radius 13, its
+/// Rubber's neutral key (prototype :1305-1338), radius 13, its
 /// 1 pt border transparent.
 static RUBBER_KEY: Recipe = Recipe {
     radius: CornerRadii::all(13.0),
@@ -679,10 +719,10 @@ const DOME_DROP: Shade = Shade::new(3.0, 5.0, 6.0, Token::ShadowDrop);
 /// Its catch-light (`inset 0 1px 1px`).
 const DOME_LIGHT: Shade = Shade::new(0.0, 1.0, 0.5, Token::PrimaryLight);
 
-/// The solid Persimmon dome (prototype :170-185, kept by ADR-026), radius
-/// 13 under rubber, two gradient stops (theme ruling 7). Hover and press
+/// The solid Persimmon dome (prototype :170-185), radius 13 under rubber,
+/// two gradient stops where the prototype has three. Hover and press
 /// bake the prototype's `brightness(1.06)` and `brightness(0.94)` into
-/// their face tokens. Disabled is the rubber interlock (Soft Rubber §3:
+/// their face tokens. Disabled is the rubber interlock (Soft Rubber:
 /// every control).
 static RUBBER_DOME: Recipe = Recipe {
     radius: CornerRadii::all(13.0),
@@ -756,7 +796,7 @@ const DOME_PRESSED: &[Layer] = &[
     Layer::Inner(Shade::new(3.0, 4.0, 5.0, Token::PrimaryInset)),
 ];
 
-/// The standalone focus ring (Soft Rubber §3): 2 pt of `Accent` from 2 to
+/// The standalone focus ring (Soft Rubber): 2 pt of `Accent` from 2 to
 /// 4 pt outside the control. No glow, no gap ring.
 const RING_LAYERS: &[Layer] = &[Layer::Ring {
     grow: 4.0,
@@ -790,9 +830,8 @@ static RUBBER: Feel = Feel {
 };
 
 impl Feel {
-    /// Soft Rubber: the owner's tactile material (ADR-026). The Smoked
-    /// finishes draw the neutral key until W1a-2b gives them their
-    /// recipes.
+    /// Soft Rubber, the tactile material. The Smoked finishes draw the
+    /// neutral key until they have recipes of their own.
     pub const RUBBER: &'static Self = &RUBBER;
 }
 

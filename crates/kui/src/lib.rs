@@ -264,4 +264,8 @@ pub mod body {
     // A node a view names with a body of its own, and how its body and
     // handlers read the props it was named with (kui-widgets).
     pub use kui_widgets::{Themed, Widget, WidgetInput, WidgetProps};
+    // What a themed widget draws with: its look, the part, finish and
+    // state a recipe is read for, the colour roles, and the interpreter
+    // that draws a recipe (kui-widgets).
+    pub use kui_widgets::{Finish, Look, Part, State, Token, paint_part};
 }

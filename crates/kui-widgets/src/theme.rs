@@ -5,24 +5,25 @@
 //! window's palette holds two blocks: the **chrome** block, every token
 //! the [`Scheme`] gives (surfaces, inks, shadows, the semantic hues), and
 //! the **accent** block, the tokens the [`Palette`] gives with the scheme
-//! (the accent family flips its ink with the scheme). A [`Look`]
-//! (`crate::feel`) carries the blocks a node's tokens resolve into, so a
-//! scheme or palette switch rewrites palette slots and re-records nothing.
+//! (the accent family flips its ink with the scheme). A
+//! [`Look`](crate::Look) carries the blocks a node's tokens resolve into,
+//! so a scheme or palette switch rewrites palette slots and re-records
+//! nothing.
 //!
 //! Values come from the design prototype
-//! (`design-prototype.html`, sha256 `f765fbe4735e0088…`), as the
-//! Soft Rubber translation note (`manager/2026-11-23-soft-rubber-translation.md`
-//! r3) reads it: the dark scheme at its lines 13-37, Persimmon at 64-67,
-//! the rubber and Smoked tokens at 1199-1259, the Primary dome at 170-185.
+//! (`design-prototype.html`, sha256 `f765fbe4735e0088…`): the
+//! dark scheme at its lines 13-37, Persimmon at 64-67, the rubber and
+//! Smoked tokens at 1199-1259, the Primary dome at 170-185.
 //!
 //! **Blend space.** KUI blends in linear light and a browser blends CSS
-//! colours in sRGB, so a translucent token's alpha is solved against its
-//! main backdrop ([`Token::Bg`]) to give the same luminance there; one
+//! colours in sRGB, so a translucent token's alpha is solved against the
+//! colour it is drawn over ([`Token::backdrop`]: the background, or the
+//! face a rim or light sits on) to give the same luminance there; one
 //! alpha cannot match every backdrop. A `color-mix` over an opaque colour
 //! is mixed in sRGB and baked opaque, which is exact.
 
 use kui_records::{Paint, PaletteEntry};
-use kui_types::Color;
+use kui_types::{Color, srgb_to_linear};
 
 /// A colour role and state: what a widget draws with, resolved through
 /// its [`crate::Look`]'s blocks to a palette slot.
@@ -33,8 +34,9 @@ use kui_types::Color;
 /// alpha 0.
 ///
 /// Each token has an opacity class ([`Token::is_opaque`]), fixed here: a
-/// scheme or palette whose value breaks it does not build, so a record
-/// marked opaque stays opaque after any switch.
+/// scheme or palette whose value breaks it does not build (a `const`
+/// check of each built-in), so a record marked opaque stays opaque after
+/// any switch.
 #[repr(u16)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[allow(missing_docs)]
@@ -134,13 +136,6 @@ pub enum Token {
     SmkCrInk,
     SmkCrInkHov,
     SmkCrSheen,
-    // The Primary dome's rims and lights (white and black in the
-    // prototype, at its lines 170-185).
-    PrimaryRim,
-    PrimaryRimHover,
-    PrimaryRimPress,
-    PrimaryLight,
-    PrimaryInset,
     // The accent block.
     Accent,
     AccentHi,
@@ -157,6 +152,14 @@ pub enum Token {
     PrimaryHovLo,
     PrimaryPrsHi,
     PrimaryPrsLo,
+    /// The Primary dome's rims and lights: white and black in the
+    /// prototype (its lines 170-185), solved against the dome's faces they
+    /// sit on, so they belong to the accent block.
+    PrimaryRim,
+    PrimaryRimHover,
+    PrimaryRimPress,
+    PrimaryLight,
+    PrimaryInset,
     /// No colour: palette slot 0 at alpha 0.
     Clear,
 }
@@ -177,8 +180,8 @@ pub const APP_SLOTS: u16 = 256;
 
 const _: () = assert!(1 + CHROME_TOKENS + ACCENT_TOKENS <= APP_SLOTS as usize);
 
-/// The chrome tokens that are translucent; every other chrome token is
-/// opaque.
+/// The tokens that are translucent, in either block; every other token
+/// is opaque.
 const TRANSLUCENT: &[Token] = &[
     Token::OledBorder,
     Token::Hairline,
@@ -243,6 +246,18 @@ impl Token {
     /// Whether it is in the accent block.
     pub const fn is_accent(self) -> bool {
         (self as usize) >= CHROME_TOKENS && !matches!(self, Self::Clear)
+    }
+
+    /// The colour a translucent token's alpha is solved against: the
+    /// Primary dome's face for its rims and lights, the background for
+    /// the rest.
+    pub const fn backdrop(self) -> Self {
+        match self {
+            Self::PrimaryRim | Self::PrimaryLight => Self::AccentHi,
+            Self::PrimaryRimHover => Self::PrimaryHovHi,
+            Self::PrimaryRimPress | Self::PrimaryInset => Self::PrimaryPrsHi,
+            _ => Self::Bg,
+        }
     }
 }
 
@@ -324,51 +339,24 @@ impl Srgb {
         self.alpha >= 1.0
     }
 
-    const fn linear(self) -> [f32; 3] {
-        [
-            srgb_to_linear(self.rgb[0]),
-            srgb_to_linear(self.rgb[1]),
-            srgb_to_linear(self.rgb[2]),
-        ]
+    /// Its channels in linear light, by kui-types' transfer (the
+    /// renderer's and the oracle's).
+    fn linear(self) -> [f32; 3] {
+        self.rgb.map(|c| srgb_to_linear(f32::from(c) / 255.0))
     }
-}
-
-/// An sRGB channel in linear light.
-const fn srgb_to_linear(c: u8) -> f32 {
-    let c = c as f32 / 255.0;
-    if c <= 0.040_45 {
-        c / 12.92
-    } else {
-        // (c + 0.055) / 1.055 raised to 2.4, by exp2(2.4 * log2(x)) on a
-        // series, since `powf` is not const: within 2e-7 of `powf`.
-        pow24((c + 0.055) / 1.055)
-    }
-}
-
-/// `x` to the power 2.4 for `x` in (0.04, 1]: x² · x^0.4, the fifth root
-/// of x² by Newton's method from x (x^0.4 lies between x and 1).
-const fn pow24(x: f32) -> f32 {
-    let x2 = x * x;
-    // y = x^0.4 solves y^5 = x^2.
-    let mut y = if x > 0.5 { x } else { 0.5 };
-    let mut i = 0;
-    while i < 40 {
-        let y4 = y * y * y * y;
-        y -= (y4 * y - x2) / (5.0 * y4);
-        i += 1;
-    }
-    x2 * y
 }
 
 /// Linear luminance.
-const fn luminance([r, g, b]: [f32; 3]) -> f32 {
+fn luminance([r, g, b]: [f32; 3]) -> f32 {
     0.2126 * r + 0.7152 * g + 0.0722 * b
 }
 
 /// The palette entry for `c` drawn over `backdrop` (opaque): opaque
 /// colours convert directly; a translucent one gets the alpha that gives,
 /// blended in linear light over the backdrop, the luminance the browser's
-/// sRGB blend gives there.
+/// sRGB blend gives there. Where no alpha in (0, 1) does (the blend's
+/// luminance is not between the two colours', as for a hue over a grey of
+/// about its luminance), it keeps its CSS alpha.
 fn entry(c: Srgb, backdrop: Srgb) -> PaletteEntry {
     let lin = c.linear();
     if c.is_opaque() {
@@ -377,15 +365,14 @@ fn entry(c: Srgb, backdrop: Srgb) -> PaletteEntry {
         };
     }
     let a = c.alpha.clamp(0.0, 1.0);
-    let back = backdrop.linear();
-    let mut css = [0.0; 3];
-    for i in 0..3 {
-        let v = (a * c.rgb[i] as f32 + (1.0 - a) * backdrop.rgb[i] as f32) / 255.0;
-        css[i] = srgb_to_linear_f(v);
-    }
-    let (yc, yb, yt) = (luminance(lin), luminance(back), luminance(css));
-    let solved = if (yc - yb).abs() > 1e-6 {
-        ((yt - yb) / (yc - yb)).clamp(0.0, 1.0)
+    let css = std::array::from_fn(|i| {
+        let v = a * f32::from(c.rgb[i]) + (1.0 - a) * f32::from(backdrop.rgb[i]);
+        srgb_to_linear(v / 255.0)
+    });
+    let (yc, yb, yt) = (luminance(lin), luminance(backdrop.linear()), luminance(css));
+    let solved = (yt - yb) / (yc - yb);
+    let solved = if solved.is_finite() && solved > 0.0 && solved < 1.0 {
+        solved
     } else {
         a
     };
@@ -394,21 +381,13 @@ fn entry(c: Srgb, backdrop: Srgb) -> PaletteEntry {
     }
 }
 
-/// [`srgb_to_linear`] of a float channel, 0-1.
-fn srgb_to_linear_f(c: f32) -> f32 {
-    if c <= 0.040_45 {
-        c / 12.92
-    } else {
-        ((c + 0.055) / 1.055).powf(2.4)
-    }
-}
-
 /// A scheme: the chrome block's values, every chrome token's.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Scheme {
     /// Its name.
     pub name: &'static str,
-    /// Whether it is dark: picks each palette's row ([`Palette`]).
+    /// Whether it is dark. A palette has a row per kind; the built-in
+    /// palettes give the dark row only, until a light scheme exists.
     pub dark: bool,
     chrome: [Srgb; CHROME_TOKENS],
 }
@@ -419,7 +398,7 @@ impl Scheme {
     pub const DARK_TITANIUM: Self = Self {
         name: "Dark Titanium",
         dark: true,
-        chrome: checked(dark_titanium()),
+        chrome: dark_titanium(),
     };
 
     /// `token`'s value; `None` for an accent token or [`Token::Clear`].
@@ -431,20 +410,21 @@ impl Scheme {
         }
     }
 
-    /// The window's background: [`Token::Bg`], for its clear colour and
-    /// layer background.
-    pub const fn background(&self) -> Color {
+    /// The window's layer background: [`Token::Bg`], for its clear colour
+    /// and the layer behind every segment.
+    pub const fn layer_background(&self) -> Color {
         self.chrome[Token::Bg as usize].color()
     }
 
-    /// The chrome block's palette entries, in token order.
+    /// The chrome block's palette entries, in token order, each
+    /// translucent one solved against its [`Token::backdrop`].
     pub fn entries(&self) -> [PaletteEntry; CHROME_TOKENS] {
-        let bg = self.chrome[Token::Bg as usize];
-        std::array::from_fn(|i| entry(self.chrome[i], bg))
+        std::array::from_fn(|i| entry(self.chrome[i], self.chrome[token_at(i).backdrop() as usize]))
     }
 }
 
-/// A palette: the accent family, a row for each scheme kind.
+/// A palette: the accent family. It holds the dark row; a light row comes
+/// with the light schemes.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Palette {
     /// Its name.
@@ -457,13 +437,13 @@ impl Palette {
     pub const PERSIMMON: Self = Self {
         name: "Persimmon",
         dark: [
-            Srgb::hex(0xff551a),
-            Srgb::hex(0xff713d),
-            Srgb::hex(0xd93e08),
+            Srgb::hex(0xff_55_1a),
+            Srgb::hex(0xff_71_3d),
+            Srgb::hex(0xd9_3e_08),
             Srgb::rgba(255, 85, 26, 0.16),
             Srgb::rgba(255, 85, 26, 0.44),
             Srgb::rgba(255, 85, 26, 0.82),
-            Srgb::hex(0x120804),
+            Srgb::hex(0x12_08_04),
         ],
     };
 
@@ -486,14 +466,27 @@ impl Palette {
         out[acc(Token::PrimaryHovLo)] = lo.brightness(1.06);
         out[acc(Token::PrimaryPrsHi)] = lo.brightness(0.94);
         out[acc(Token::PrimaryPrsLo)] = accent.brightness(0.94);
+        out[acc(Token::PrimaryRim)] = white(0.28);
+        out[acc(Token::PrimaryRimHover)] = white(0.42);
+        out[acc(Token::PrimaryRimPress)] = black(0.32);
+        out[acc(Token::PrimaryLight)] = white(0.38);
+        out[acc(Token::PrimaryInset)] = black(0.44);
         out
     }
 
-    /// The accent block's palette entries with `scheme`, in token order.
+    /// The accent block's palette entries with `scheme`, in token order,
+    /// each translucent one solved against its [`Token::backdrop`].
     pub fn entries(&self, scheme: &Scheme) -> [PaletteEntry; ACCENT_TOKENS] {
         let block = self.block(scheme);
-        let bg = scheme.chrome[Token::Bg as usize];
-        std::array::from_fn(|i| entry(block[i], bg))
+        std::array::from_fn(|i| {
+            let backdrop = token_at(CHROME_TOKENS + i).backdrop();
+            let under = if backdrop.is_accent() {
+                block[acc(backdrop)]
+            } else {
+                scheme.chrome[backdrop as usize]
+            };
+            entry(block[i], under)
+        })
     }
 }
 
@@ -539,8 +532,7 @@ pub(crate) const fn paint(token: Token, chrome: Block, accent: Block) -> Paint {
 }
 
 /// A label's type: the size and weight its text takes from the theme, so
-/// no label names a size. Labels (W1a-3) draw with it; a switchable type
-/// scale is a later axis.
+/// no label names a size. A switchable type scale is a later axis.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum TextStyle {
     /// Running text: 13 pt, regular.
@@ -573,144 +565,142 @@ impl TextStyle {
     }
 }
 
-/// `chrome` with every token set and each value in its token's opacity
-/// class; otherwise the build stops.
-const fn checked(chrome: [Srgb; CHROME_TOKENS]) -> [Srgb; CHROME_TOKENS] {
+/// Stops the build unless every value of a block, whose first token is
+/// at index `first`, is set and in its token's opacity class.
+const fn check_block(values: &[Srgb], first: usize) {
     let mut i = 0;
-    while i < CHROME_TOKENS {
-        let v = chrome[i];
-        assert!(v.alpha >= 0.0, "a chrome token has no value");
-        let token = token_at(i);
+    while i < values.len() {
+        let v = values[i];
+        assert!(v.alpha >= 0.0, "a token has no value");
         assert!(
-            token.is_opaque() == v.is_opaque(),
-            "a chrome value breaks its token's opacity class"
+            token_at(first + i).is_opaque() == v.is_opaque(),
+            "a value breaks its token's opacity class"
         );
         i += 1;
     }
-    chrome
 }
 
-/// The token at index `i` of the enum (below [`Token::Clear`]).
+const _: () = check_block(&Scheme::DARK_TITANIUM.chrome, 0);
+const _: () = check_block(
+    &Palette::PERSIMMON.block(&Scheme::DARK_TITANIUM),
+    CHROME_TOKENS,
+);
+
+/// The token at index `i` of the enum (below [`Token::Clear`]): `ALL`
+/// is in token order, checked below.
 const fn token_at(i: usize) -> Token {
-    let mut t = 0;
-    while t < ALL.len() {
-        if ALL[t] as usize == i {
-            return ALL[t];
-        }
-        t += 1;
-    }
-    panic!("no token at that index")
+    ALL[i]
 }
 
 /// Every token but [`Token::Clear`], in order.
 pub const ALL: [Token; CHROME_TOKENS + ACCENT_TOKENS] = {
-    use Token::*;
+    use Token as T;
     [
-        Bg,
-        BgEdge,
-        Bay,
-        Slate,
-        Oled,
-        OledBorder,
-        Hairline,
-        Seam,
-        BezelBg,
-        BezelRim,
-        RaiseHi,
-        RaiseLo,
-        RaiseHoverHi,
-        RaiseHoverLo,
-        RaiseRim,
-        RaiseRimHover,
-        ShadowDrop,
-        ShadowLift,
-        PressHi,
-        PressLo,
-        PressRim,
-        ShadowInsetDark,
-        ShadowInsetLight,
-        FloatHi,
-        FloatLo,
-        FloatRim,
-        FloatShadowDeep,
-        FloatShadowTight,
-        Backdrop,
-        TextStrong,
-        Text,
-        Muted,
-        MutedDim,
-        SuccessHi,
-        Success,
-        SuccessLo,
-        SuccessInk,
-        SuccessGlow,
-        SuccessSoft,
-        Warning,
-        WarningGlow,
-        WarningSoft,
-        DangerHi,
-        Danger,
-        DangerLo,
-        DangerGlow,
-        DangerSoft,
-        ScrollTrack,
-        ScrollThumb,
-        ScrollThumbHover,
-        ChartGrid,
-        ChartText,
-        ChartVwap,
-        RowBg,
-        RowAlt,
-        RowItm,
-        RowHover,
-        StickyBg,
-        PinShadow,
-        HeadShadow,
-        RubFaceHi,
-        RubFaceLo,
-        RubLift,
-        RubShade,
-        RubShadeGroup,
-        RubShadeStrip,
-        RubSeam,
-        RubLiftSeam,
-        RubLiftStrip,
-        SmkShade,
-        SmkEmHi,
-        SmkEmLo,
-        SmkEmHovHi,
-        SmkEmHovLo,
-        SmkEmPrsHi,
-        SmkEmPrsLo,
-        SmkEmInk,
-        SmkEmInkHov,
-        SmkEmSheen,
-        SmkCrHi,
-        SmkCrLo,
-        SmkCrHovHi,
-        SmkCrHovLo,
-        SmkCrPrsHi,
-        SmkCrPrsLo,
-        SmkCrInk,
-        SmkCrInkHov,
-        SmkCrSheen,
-        PrimaryRim,
-        PrimaryRimHover,
-        PrimaryRimPress,
-        PrimaryLight,
-        PrimaryInset,
-        Accent,
-        AccentHi,
-        AccentLo,
-        AccentSoft,
-        AccentGlow,
-        AccentRing,
-        AccentInk,
-        AccentPressLo,
-        PrimaryHovHi,
-        PrimaryHovLo,
-        PrimaryPrsHi,
-        PrimaryPrsLo,
+        T::Bg,
+        T::BgEdge,
+        T::Bay,
+        T::Slate,
+        T::Oled,
+        T::OledBorder,
+        T::Hairline,
+        T::Seam,
+        T::BezelBg,
+        T::BezelRim,
+        T::RaiseHi,
+        T::RaiseLo,
+        T::RaiseHoverHi,
+        T::RaiseHoverLo,
+        T::RaiseRim,
+        T::RaiseRimHover,
+        T::ShadowDrop,
+        T::ShadowLift,
+        T::PressHi,
+        T::PressLo,
+        T::PressRim,
+        T::ShadowInsetDark,
+        T::ShadowInsetLight,
+        T::FloatHi,
+        T::FloatLo,
+        T::FloatRim,
+        T::FloatShadowDeep,
+        T::FloatShadowTight,
+        T::Backdrop,
+        T::TextStrong,
+        T::Text,
+        T::Muted,
+        T::MutedDim,
+        T::SuccessHi,
+        T::Success,
+        T::SuccessLo,
+        T::SuccessInk,
+        T::SuccessGlow,
+        T::SuccessSoft,
+        T::Warning,
+        T::WarningGlow,
+        T::WarningSoft,
+        T::DangerHi,
+        T::Danger,
+        T::DangerLo,
+        T::DangerGlow,
+        T::DangerSoft,
+        T::ScrollTrack,
+        T::ScrollThumb,
+        T::ScrollThumbHover,
+        T::ChartGrid,
+        T::ChartText,
+        T::ChartVwap,
+        T::RowBg,
+        T::RowAlt,
+        T::RowItm,
+        T::RowHover,
+        T::StickyBg,
+        T::PinShadow,
+        T::HeadShadow,
+        T::RubFaceHi,
+        T::RubFaceLo,
+        T::RubLift,
+        T::RubShade,
+        T::RubShadeGroup,
+        T::RubShadeStrip,
+        T::RubSeam,
+        T::RubLiftSeam,
+        T::RubLiftStrip,
+        T::SmkShade,
+        T::SmkEmHi,
+        T::SmkEmLo,
+        T::SmkEmHovHi,
+        T::SmkEmHovLo,
+        T::SmkEmPrsHi,
+        T::SmkEmPrsLo,
+        T::SmkEmInk,
+        T::SmkEmInkHov,
+        T::SmkEmSheen,
+        T::SmkCrHi,
+        T::SmkCrLo,
+        T::SmkCrHovHi,
+        T::SmkCrHovLo,
+        T::SmkCrPrsHi,
+        T::SmkCrPrsLo,
+        T::SmkCrInk,
+        T::SmkCrInkHov,
+        T::SmkCrSheen,
+        T::Accent,
+        T::AccentHi,
+        T::AccentLo,
+        T::AccentSoft,
+        T::AccentGlow,
+        T::AccentRing,
+        T::AccentInk,
+        T::AccentPressLo,
+        T::PrimaryHovHi,
+        T::PrimaryHovLo,
+        T::PrimaryPrsHi,
+        T::PrimaryPrsLo,
+        T::PrimaryRim,
+        T::PrimaryRimHover,
+        T::PrimaryRimPress,
+        T::PrimaryLight,
+        T::PrimaryInset,
     ]
 };
 
@@ -726,72 +716,72 @@ const _: () = {
 const fn dark_titanium() -> [Srgb; CHROME_TOKENS] {
     use Token as T;
     let mut c = [Srgb::UNSET; CHROME_TOKENS];
-    c[T::Bg as usize] = Srgb::hex(0x14161a);
-    c[T::BgEdge as usize] = Srgb::hex(0x0f1115);
-    c[T::Bay as usize] = Srgb::hex(0x0c0e11);
-    c[T::Slate as usize] = Srgb::hex(0x111318);
-    c[T::Oled as usize] = Srgb::hex(0x090b0e);
+    c[T::Bg as usize] = Srgb::hex(0x14_16_1a);
+    c[T::BgEdge as usize] = Srgb::hex(0x0f_11_15);
+    c[T::Bay as usize] = Srgb::hex(0x0c_0e_11);
+    c[T::Slate as usize] = Srgb::hex(0x11_13_18);
+    c[T::Oled as usize] = Srgb::hex(0x09_0b_0e);
     c[T::OledBorder as usize] = white(0.06);
     c[T::Hairline as usize] = white(0.07);
-    c[T::Seam as usize] = Srgb::hex(0x07080b);
-    c[T::BezelBg as usize] = Srgb::hex(0x0b0d10);
+    c[T::Seam as usize] = Srgb::hex(0x07_08_0b);
+    c[T::BezelBg as usize] = Srgb::hex(0x0b_0d_10);
     c[T::BezelRim as usize] = white(0.07);
-    c[T::RaiseHi as usize] = Srgb::hex(0x1f222a);
-    c[T::RaiseLo as usize] = Srgb::hex(0x15171c);
-    c[T::RaiseHoverHi as usize] = Srgb::hex(0x262a34);
-    c[T::RaiseHoverLo as usize] = Srgb::hex(0x181b21);
+    c[T::RaiseHi as usize] = Srgb::hex(0x1f_22_2a);
+    c[T::RaiseLo as usize] = Srgb::hex(0x15_17_1c);
+    c[T::RaiseHoverHi as usize] = Srgb::hex(0x26_2a_34);
+    c[T::RaiseHoverLo as usize] = Srgb::hex(0x18_1b_21);
     c[T::RaiseRim as usize] = white(0.085);
     c[T::RaiseRimHover as usize] = white(0.16);
     c[T::ShadowDrop as usize] = black(0.64);
     c[T::ShadowLift as usize] = white(0.045);
-    c[T::PressHi as usize] = Srgb::hex(0x0d0f13);
-    c[T::PressLo as usize] = Srgb::hex(0x15181e);
+    c[T::PressHi as usize] = Srgb::hex(0x0d_0f_13);
+    c[T::PressLo as usize] = Srgb::hex(0x15_18_1e);
     c[T::PressRim as usize] = white(0.055);
     c[T::ShadowInsetDark as usize] = black(0.82);
     c[T::ShadowInsetLight as usize] = white(0.045);
-    c[T::FloatHi as usize] = Srgb::hex(0x1c1f26);
-    c[T::FloatLo as usize] = Srgb::hex(0x13151a);
+    c[T::FloatHi as usize] = Srgb::hex(0x1c_1f_26);
+    c[T::FloatLo as usize] = Srgb::hex(0x13_15_1a);
     c[T::FloatRim as usize] = white(0.11);
     // The float shadow's two layers (line 24); their geometry is the
-    // feel's Float part, the same in both schemes (f262 ruling 7).
+    // feel's Float part, the same in both schemes.
     c[T::FloatShadowDeep as usize] = black(0.82);
     c[T::FloatShadowTight as usize] = black(0.55);
     c[T::Backdrop as usize] = Srgb::rgba(6, 7, 10, 0.72);
-    c[T::TextStrong as usize] = Srgb::hex(0xf2f4f8);
-    c[T::Text as usize] = Srgb::hex(0xd4d9e2);
-    c[T::Muted as usize] = Srgb::hex(0x8b94a4);
-    c[T::MutedDim as usize] = Srgb::hex(0x58606e);
-    let success = Srgb::hex(0x22c55e);
-    let danger = Srgb::hex(0xff4d5a);
-    c[T::SuccessHi as usize] = Srgb::hex(0x3be07c);
+    c[T::TextStrong as usize] = Srgb::hex(0xf2_f4_f8);
+    c[T::Text as usize] = Srgb::hex(0xd4_d9_e2);
+    c[T::Muted as usize] = Srgb::hex(0x8b_94_a4);
+    c[T::MutedDim as usize] = Srgb::hex(0x58_60_6e);
+    let success = Srgb::hex(0x22_c5_5e);
+    let danger = Srgb::hex(0xff_4d_5a);
+    c[T::SuccessHi as usize] = Srgb::hex(0x3b_e0_7c);
     c[T::Success as usize] = success;
-    c[T::SuccessLo as usize] = Srgb::hex(0x15803d);
-    c[T::SuccessInk as usize] = Srgb::hex(0x04180b);
+    c[T::SuccessLo as usize] = Srgb::hex(0x15_80_3d);
+    c[T::SuccessInk as usize] = Srgb::hex(0x04_18_0b);
     c[T::SuccessGlow as usize] = success.fade(0.42);
     c[T::SuccessSoft as usize] = success.fade(0.12);
-    let warning = Srgb::hex(0xe1b454);
+    let warning = Srgb::hex(0xe1_b4_54);
     c[T::Warning as usize] = warning;
     c[T::WarningGlow as usize] = warning.fade(0.36);
     c[T::WarningSoft as usize] = warning.fade(0.12);
-    c[T::DangerHi as usize] = Srgb::hex(0xff6b76);
+    c[T::DangerHi as usize] = Srgb::hex(0xff_6b_76);
     c[T::Danger as usize] = danger;
-    c[T::DangerLo as usize] = Srgb::hex(0xc81e3a);
+    c[T::DangerLo as usize] = Srgb::hex(0xc8_1e_3a);
     c[T::DangerGlow as usize] = danger.fade(0.38);
     c[T::DangerSoft as usize] = danger.fade(0.12);
-    c[T::ScrollTrack as usize] = Srgb::hex(0x0a0c0f);
-    c[T::ScrollThumb as usize] = Srgb::hex(0x272c36);
-    c[T::ScrollThumbHover as usize] = Srgb::hex(0x363e4d);
+    c[T::ScrollTrack as usize] = Srgb::hex(0x0a_0c_0f);
+    c[T::ScrollThumb as usize] = Srgb::hex(0x27_2c_36);
+    c[T::ScrollThumbHover as usize] = Srgb::hex(0x36_3e_4d);
     c[T::ChartGrid as usize] = white(0.05);
-    c[T::ChartText as usize] = Srgb::hex(0x8b94a4);
-    c[T::ChartVwap as usize] = Srgb::hex(0x38bdf8);
-    c[T::RowBg as usize] = Srgb::hex(0x0c0e11);
-    c[T::RowAlt as usize] = Srgb::hex(0x101318);
-    c[T::RowItm as usize] = Srgb::hex(0x12161e);
-    c[T::RowHover as usize] = Srgb::hex(0x191d26);
-    c[T::StickyBg as usize] = Srgb::hex(0x111419);
+    c[T::ChartText as usize] = Srgb::hex(0x8b_94_a4);
+    c[T::ChartVwap as usize] = Srgb::hex(0x38_bd_f8);
+    c[T::RowBg as usize] = Srgb::hex(0x0c_0e_11);
+    c[T::RowAlt as usize] = Srgb::hex(0x10_13_18);
+    c[T::RowItm as usize] = Srgb::hex(0x12_16_1e);
+    c[T::RowHover as usize] = Srgb::hex(0x19_1d_26);
+    c[T::StickyBg as usize] = Srgb::hex(0x11_14_19);
     c[T::PinShadow as usize] = black(0.68);
     c[T::HeadShadow as usize] = black(0.72);
-    // Soft Rubber (translation note §1).
+    // Soft Rubber.
     let bg = c[T::Bg as usize];
     c[T::RubFaceHi as usize] = c[T::RaiseHi as usize].mix(0.82, bg);
     c[T::RubFaceLo as usize] = c[T::RaiseLo as usize].mix(0.90, bg);
@@ -805,7 +795,7 @@ const fn dark_titanium() -> [Srgb; CHROME_TOKENS] {
     c[T::RubLiftStrip as usize] = lift.fade(0.70);
     c[T::SmkShade as usize] = black(0.18);
     // Smoked emerald and crimson: rest / hover / press mixes over the
-    // raise, hover and press faces (translation note §1).
+    // raise, hover and press faces.
     let (raise_hi, raise_lo) = (c[T::RaiseHi as usize], c[T::RaiseLo as usize]);
     let (hover_hi, hover_lo) = (c[T::RaiseHoverHi as usize], c[T::RaiseHoverLo as usize]);
     let (press_hi, press_lo) = (c[T::PressHi as usize], c[T::PressLo as usize]);
@@ -815,8 +805,8 @@ const fn dark_titanium() -> [Srgb; CHROME_TOKENS] {
     c[T::SmkEmHovLo as usize] = success.mix(0.09, hover_lo);
     c[T::SmkEmPrsHi as usize] = success.mix(0.12, press_hi);
     c[T::SmkEmPrsLo as usize] = success.mix(0.05, press_lo);
-    c[T::SmkEmInk as usize] = Srgb::hex(0x86efac);
-    c[T::SmkEmInkHov as usize] = Srgb::hex(0xdcfce7);
+    c[T::SmkEmInk as usize] = Srgb::hex(0x86_ef_ac);
+    c[T::SmkEmInkHov as usize] = Srgb::hex(0xdc_fc_e7);
     c[T::SmkEmSheen as usize] = Srgb::rgba(74, 222, 128, 0.16);
     c[T::SmkCrHi as usize] = danger.mix(0.13, raise_hi);
     c[T::SmkCrLo as usize] = danger.mix(0.04, raise_lo);
@@ -824,30 +814,15 @@ const fn dark_titanium() -> [Srgb; CHROME_TOKENS] {
     c[T::SmkCrHovLo as usize] = danger.mix(0.08, hover_lo);
     c[T::SmkCrPrsHi as usize] = danger.mix(0.10, press_hi);
     c[T::SmkCrPrsLo as usize] = danger.mix(0.04, press_lo);
-    c[T::SmkCrInk as usize] = Srgb::hex(0xfda4af);
-    c[T::SmkCrInkHov as usize] = Srgb::hex(0xffe4e6);
+    c[T::SmkCrInk as usize] = Srgb::hex(0xfd_a4_af);
+    c[T::SmkCrInkHov as usize] = Srgb::hex(0xff_e4_e6);
     c[T::SmkCrSheen as usize] = Srgb::rgba(255, 107, 118, 0.16);
-    // The Primary dome (lines 170-185).
-    c[T::PrimaryRim as usize] = white(0.28);
-    c[T::PrimaryRimHover as usize] = white(0.42);
-    c[T::PrimaryRimPress as usize] = black(0.32);
-    c[T::PrimaryLight as usize] = white(0.38);
-    c[T::PrimaryInset as usize] = black(0.44);
     c
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_const_power_matches_powf() {
-        for i in 11..=255u8 {
-            let c = (i as f32 / 255.0 + 0.055) / 1.055;
-            let exact = c.powf(2.4);
-            assert!((pow24(c) - exact).abs() < 2e-6, "{i}: {} {exact}", pow24(c));
-        }
-    }
 
     #[test]
     fn opaque_tokens_are_opaque_entries() {
@@ -876,10 +851,42 @@ mod tests {
     fn a_translucent_white_over_the_dark_bg_solves_below_its_css_alpha() {
         // White 8 % over #14161a: the browser's sRGB blend is lighter in
         // linear light than 8 % white, so the solved alpha is about 1.3 %.
-        let e = entry(Srgb::rgba(255, 255, 255, 0.08), Srgb::hex(0x14161a));
+        let e = entry(Srgb::rgba(255, 255, 255, 0.08), Srgb::hex(0x14_16_1a));
         assert!((0.010..0.016).contains(&e.rgba[3]), "{e:?}");
-        let e = entry(Srgb::rgba(0, 0, 0, 0.64), Srgb::hex(0x14161a));
+        let e = entry(Srgb::rgba(0, 0, 0, 0.64), Srgb::hex(0x14_16_1a));
         assert!((0.60..0.75).contains(&e.rgba[3]), "{e:?}");
+    }
+
+    #[test]
+    fn a_rim_is_solved_against_the_face_it_sits_on() {
+        // White 28 % over Persimmon's #ff713d: the browser shows about
+        // (255, 153, 115); solved against the face, the alpha is about
+        // 0.18, twice what the background would give.
+        let s = Scheme::DARK_TITANIUM;
+        let accent = Palette::PERSIMMON.entries(&s);
+        let rim = accent[Token::PrimaryRim as usize - CHROME_TOKENS].rgba[3];
+        assert!((0.16..0.20).contains(&rim), "{rim}");
+        let over_bg = entry(white(0.28), Srgb::hex(0x14_16_1a)).rgba[3];
+        assert!(over_bg < 0.1, "the control: {over_bg}");
+        // The light rim over the lighter hover face, and the dark rim
+        // over the darker pressed face, solve higher still.
+        let hover = accent[Token::PrimaryRimHover as usize - CHROME_TOKENS].rgba[3];
+        let press = accent[Token::PrimaryRimPress as usize - CHROME_TOKENS].rgba[3];
+        assert!((0.27..0.33).contains(&hover), "{hover}");
+        assert!((0.52..0.60).contains(&press), "{press}");
+    }
+
+    #[test]
+    fn a_blend_no_alpha_can_match_keeps_its_css_alpha() {
+        // A green at 50 % over magenta: the channels cross, so the sRGB
+        // blend (luminance 0.152) is darker than both (0.413 and 0.285),
+        // and no alpha in (0, 1) matches it.
+        let e = entry(Srgb::rgba(0, 200, 0, 0.5), Srgb::hex(0xff_00_ff));
+        assert!((e.rgba[3] - 0.5).abs() < 1e-6, "{e:?}");
+        // The control: a yellow at 20 % over a light grey has an answer,
+        // and it is not the CSS alpha.
+        let solved = entry(Srgb::rgba(255, 220, 0, 0.2), Srgb::hex(0xe0_e0_e0));
+        assert!((solved.rgba[3] - 0.2).abs() > 0.1, "{solved:?}");
     }
 
     #[test]
@@ -902,7 +909,8 @@ mod tests {
             Paint::slot(1 + CHROME_TOKENS as u16)
         );
         assert_eq!(paint(Token::Clear, c, a), Paint::CLEAR);
-        assert!(Token::Accent.is_accent() && !Token::PrimaryInset.is_accent());
+        assert!(Token::Accent.is_accent() && Token::PrimaryInset.is_accent());
+        assert!(!Token::RubLift.is_accent() && Token::RubLift.backdrop() == Token::Bg);
         assert!(!Token::Clear.is_opaque() && !Token::Clear.is_accent());
     }
 }

@@ -46,18 +46,24 @@ pub struct Response {
 }
 
 /// A control's transient interaction state, and the rules each control
-/// would otherwise get wrong (w-design §4):
+/// would otherwise get wrong:
 ///
 /// - a pointer down clears focus-visible, even on the node already
 ///   focused (the core does not refocus it);
 /// - a primary down captures the pointer and presses; an up inside while
 ///   pressed activates; a move outside (drag-out) and `Cancel` release
-///   the press without activating;
-/// - Enter activates on its down (not on a repeat), Space presses on its
-///   down and activates on its up;
+///   the press without activating; another button does nothing;
+/// - Enter with no modifier activates on its down (not on a repeat);
+///   Space with no modifier presses on its down and activates on its up.
+///   A key with a modifier held is left to the app's shortcuts, and a
+///   repeat arms nothing;
 /// - a disabled control is never pressed, never hovered as it draws, and
-///   never activates: every event it takes while disabled clears the
-///   press, so a press that began enabled cannot fire after a disable;
+///   never activates: the press is let go when it draws disabled
+///   ([`Self::release`]) and by every event it takes while disabled, so
+///   a press that began enabled cannot fire after a disable. It still
+///   takes its primary press (the down, the up, the click, a drag's start
+///   and a long press), so a clickable ancestor gets none of it, as a
+///   browser's disabled button keeps its clicks;
 /// - the focus ring follows `FocusGained`'s `visible` (the core's
 ///   `:focus-visible` advice), never the cause.
 ///
@@ -67,7 +73,6 @@ pub struct Interaction {
     over: bool,
     pressed: bool,
     space: bool,
-    focused: bool,
     ring: bool,
 }
 
@@ -87,7 +92,15 @@ impl Interaction {
 
     /// Whether the focus ring shows: focused by the keyboard, and enabled.
     pub const fn ring(&self, enabled: bool) -> bool {
-        enabled && self.focused && self.ring
+        enabled && self.ring
+    }
+
+    /// Let go of a press, by the pointer or Space, without activating: a
+    /// control that draws disabled calls it, so a disable and an enable
+    /// between two inputs cannot leave a press that fires.
+    pub const fn release(&mut self) {
+        self.pressed = false;
+        self.space = false;
     }
 
     /// Take `event` for a control of `size`, `enabled` from its props.
@@ -95,8 +108,7 @@ impl Interaction {
         let before = *self;
         let mut out = Response::default();
         if !enabled {
-            self.pressed = false;
-            self.space = false;
+            self.release();
         }
         match *event {
             Event::Enter => self.over = true,
@@ -112,30 +124,34 @@ impl Interaction {
             Event::Down { button, at, .. } => {
                 self.ring = false;
                 self.over = inside(at, size);
-                if enabled && button == PointerButton::Primary {
-                    self.pressed = true;
-                    out.capture = true;
+                if button == PointerButton::Primary {
                     out.handled = Handled::Yes;
+                    if enabled {
+                        self.pressed = true;
+                        out.capture = true;
+                    }
                 }
             }
             Event::Up { button, at, .. } => {
-                if button == PointerButton::Primary && self.pressed {
+                if button == PointerButton::Primary && (self.pressed || !enabled) {
+                    out.activate = self.pressed && enabled && inside(at, size);
                     self.pressed = false;
-                    out.activate = enabled && inside(at, size);
                     out.handled = Handled::Yes;
                 }
                 self.over = inside(at, size);
             }
-            Event::Cancel => {
-                self.pressed = false;
-                self.space = false;
+            // A disabled control keeps its primary press's gestures from a
+            // clickable ancestor too.
+            Event::Click { button, .. }
+            | Event::DragStart { button, .. }
+            | Event::LongPress { button, .. }
+                if !enabled && button == PointerButton::Primary =>
+            {
+                out.handled = Handled::Yes;
             }
-            Event::FocusGained { visible, .. } => {
-                self.focused = true;
-                self.ring = visible;
-            }
+            Event::Cancel => self.release(),
+            Event::FocusGained { visible, .. } => self.ring = visible,
             Event::FocusLost => {
-                self.focused = false;
                 self.ring = false;
                 self.space = false;
             }
@@ -143,23 +159,32 @@ impl Interaction {
                 key: Key::Named(key),
                 pressed,
                 repeat,
+                modifiers,
                 ..
-            } if enabled => match (key, pressed) {
-                (NamedKey::Enter, true) => {
-                    out.activate = !repeat;
-                    out.handled = Handled::Yes;
+            } if enabled => {
+                let bare = modifiers.is_empty();
+                match (key, pressed) {
+                    (NamedKey::Enter, true) if bare => {
+                        out.activate = !repeat;
+                        out.handled = Handled::Yes;
+                    }
+                    // A repeat while held is still this control's; a
+                    // repeat that finds it unarmed (the press went with a
+                    // cancel or a focus move) arms nothing.
+                    (NamedKey::Space, true) if self.space || (bare && !repeat) => {
+                        self.space = true;
+                        out.handled = Handled::Yes;
+                    }
+                    // Its up activates whatever is held by then: its down
+                    // was bare.
+                    (NamedKey::Space, false) if self.space => {
+                        self.space = false;
+                        out.activate = true;
+                        out.handled = Handled::Yes;
+                    }
+                    _ => {}
                 }
-                (NamedKey::Space, true) => {
-                    self.space = true;
-                    out.handled = Handled::Yes;
-                }
-                (NamedKey::Space, false) if self.space => {
-                    self.space = false;
-                    out.activate = true;
-                    out.handled = Handled::Yes;
-                }
-                _ => {}
-            },
+            }
             _ => {}
         }
         out.changed = self.state(enabled) != before.state(enabled)
@@ -180,16 +205,17 @@ const PAINT_LANE: LaneBits = LaneBits::from_bits(1 << PAINT);
 const KIND: NodeKind = NodeKind::new(1);
 
 /// What a key reserves: its part's cap and the focus ring's, as quads.
-/// The label's glyph run joins it with W1a-3's labels.
+/// The label's glyph run joins it when the key draws a label.
 const RESERVE: RecordReserve =
     RecordReserve::NONE.records(KindId::Quad, Part::Key.cap() + Part::FocusRing.cap());
 
 /// The key button: a [`Part::Key`] in its finish, which runs `on_click`
 /// when activated (a click, Enter, Space).
 ///
-/// It draws only its chassis until W1a-3 gives it a label. A disabled
-/// key leaves the Tab order and shows `not-allowed`; it still takes the
-/// pointer, so it can say so.
+/// It draws only its chassis until labels exist. A disabled key leaves
+/// the Tab order and shows `not-allowed`; it still takes the pointer, so
+/// it can say so, and its primary press, so a clickable ancestor gets
+/// none of it.
 ///
 /// ```
 /// use kui_widgets::{Button, Finish};
@@ -243,10 +269,11 @@ impl<C: Click> Widget for Button<C> {
     type Body = ButtonBody<C>;
 
     fn spec(&self) -> MountSpec {
-        let mut flags = NodeFlags::POINTER | NodeFlags::CURSOR;
-        if self.enabled {
-            flags = flags | NodeFlags::FOCUSABLE;
-        }
+        let flags = if self.enabled {
+            NodeFlags::POINTER | NodeFlags::CURSOR | NodeFlags::FOCUSABLE
+        } else {
+            NodeFlags::POINTER | NodeFlags::CURSOR
+        };
         MountSpec {
             flags,
             reserve: RESERVE,
@@ -299,6 +326,9 @@ impl<C: Click> Body for ButtonBody<C> {
             .interaction
             .ring(button.enabled)
             .then(|| scope.recipe(rd, Part::FocusRing, button.finish));
+        if !button.enabled && !cx.is_recheck() {
+            self.interaction.release();
+        }
         let size = cx.size();
         let state = self.interaction.state(button.enabled);
         let _ink = paint_part(
