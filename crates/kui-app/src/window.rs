@@ -15,7 +15,7 @@ use kui_core::visits::Visits;
 use kui_frame::PaceStart;
 use kui_frame::timings::{FrameTimings, FullRenderReason, RenderOutcome, timing_epoch};
 use kui_frame::{ControlFlow, SlotOutcome};
-use kui_host::app::host_calls::{HostCallCell, HostCalls, ImeMode};
+use kui_host::app::host_calls::{HostCallCell, HostCalls};
 use kui_host::app::ime_slot::ImeSlotTx;
 use kui_host::app::wake::{WakeReason, WakeSlot};
 use kui_host::app::window_loop::{BuildOutcome, FrameContext, UiCore};
@@ -144,8 +144,8 @@ pub struct CoreWindow {
     /// applied.
     ingests: u64,
     ingested: u64,
-    /// Where the cursor, the IME mode and the runtime background go to the
-    /// host, when it has one.
+    /// Where the cursor and the runtime background go to the host, when
+    /// it has one.
     host_calls: Option<Arc<HostCallCell>>,
     /// The OS appearance and motion and power preferences, as the host last
     /// reported them (`F-219`).
@@ -1053,13 +1053,13 @@ impl CoreWindow {
         self.probe = Some(probe);
     }
 
-    /// This window, sending its cursor and its IME mode (whether the focus
-    /// takes text) to the host through `calls`, once each time one
-    /// changes: the cursor after a dispatch and after a hover re-test, the
-    /// mode once the text client's slot holds the answer that goes with it
-    /// (after the frame's store, or at once when no frame follows). A
-    /// runner passes its window's cell; without one both stay with the
-    /// phases ([`Phases::take_cursor`], [`Phases::take_text_focus`]).
+    /// This window, sending its cursor to the host through `calls` each
+    /// time it changes (after a dispatch, a frame and a hover re-test), and
+    /// its background colour after the frame's present call. A runner
+    /// passes its window's cell; without one the cursor stays with the
+    /// phases ([`Phases::take_cursor`]). The IME mode (whether the focus
+    /// takes text) is no host call: it rides in the text client's
+    /// snapshot ([`Self::with_ime_slot`]).
     #[must_use]
     pub fn with_host_calls(mut self, calls: Arc<HostCallCell>) -> Self {
         self.host_calls = Some(calls);
@@ -1414,15 +1414,13 @@ impl CoreWindow {
             );
             self.text_dropped = dropped;
         }
-        // Covered, no frame follows to store the slot: it is stored here,
-        // before the IME mode, so a host the mode's change wakes reads it.
-        // Uncovered, the frame stores it, and the mode goes after that
-        // store; the cursor goes now.
+        // Covered, no frame follows to store the slot: it is stored here.
+        // Uncovered, the frame stores it.
         if self.occluded {
             self.publish_ime();
             self.wake_ime();
         }
-        self.send_host_calls(self.occluded);
+        self.send_cursor();
     }
 
     /// What the host's text client answers from, into its slot when it
@@ -1459,12 +1457,12 @@ impl CoreWindow {
 
     /// Keep the hover chain against the last frame, at `now`. Its focus
     /// fallback, or a lease's focus or flags, may change the text owner
-    /// with no frame to follow: then the slot is stored here, before the
-    /// IME mode reaches the host. With no frame waiting, the last frame's
-    /// layout is current, so its rects are measured (at an uncover too).
-    /// With one waiting, that frame stores it. A covered window never gets
-    /// here ([`Self::next_wake`] stops first): a change while covered waits
-    /// for the uncover.
+    /// with no frame to follow: then the slot is stored here, and with it
+    /// the IME mode. With no frame waiting, the last frame's layout is
+    /// current, so its rects are measured (at an uncover too). With one
+    /// waiting, that frame stores it. A covered window never gets here
+    /// ([`Self::next_wake`] stops first): a change while covered waits for
+    /// the uncover.
     fn rehover(&mut self, now: Instant) {
         self.phases.rehover(now);
         let store = !(self.resync || self.phases.wants_frame());
@@ -1472,7 +1470,7 @@ impl CoreWindow {
             self.publish_ime();
         }
         self.wake_ime();
-        self.send_host_calls(store);
+        self.send_cursor();
     }
 
     /// The first present at or after `at` on the last frame's refresh grid
@@ -1516,24 +1514,11 @@ impl CoreWindow {
         self.target
     }
 
-    /// The cursor, and with `ime` the IME mode, to the host, when either
-    /// changed: a lock and a wake only then. The mode goes only once the
-    /// slot holds the answer that goes with it (stored before, or nothing
-    /// new to store), so a host the mode wakes never reads the old owner's;
-    /// until then the phases keep the change.
-    fn send_host_calls(&mut self, ime: bool) {
+    /// The cursor to the host, when it changed: a lock and a wake only
+    /// then.
+    fn send_cursor(&mut self) {
         let calls = HostCalls {
             cursor: self.phases.take_cursor().map(cursor),
-            ime: ime
-                .then(|| self.phases.take_text_focus())
-                .flatten()
-                .map(|text| {
-                    if text {
-                        ImeMode::Text
-                    } else {
-                        ImeMode::Disabled
-                    }
-                }),
             ..HostCalls::default()
         };
         if let Some(cell) = &self.host_calls {
@@ -1872,7 +1857,7 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
     /// the frame runs at its planned present time, never `now`: the pacer's
     /// target when paced, else the scheduler slot's, never earlier than the
     /// last frame's. A handler's writes show in it. Then the text client's
-    /// slot is stored, and after it the IME mode goes out.
+    /// slot is stored, with its IME mode, and the cursor goes out.
     fn build(&mut self, frame: &FrameContext) -> BuildOutcome {
         self.now = frame.produce.info.now;
         let target = frame.produce.info.target.max(self.target);
@@ -1901,7 +1886,7 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
         self.dispatch(self.now);
         let built = self.frame(target, target_ns);
         self.publish_ime();
-        self.send_host_calls(true);
+        self.send_cursor();
         if !built.present {
             self.wake_ime();
         }

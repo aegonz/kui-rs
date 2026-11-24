@@ -324,6 +324,69 @@ impl ImeOverlay {
         self.answered = self.snapshot.foreign;
         Some(index)
     }
+
+    /// The union of the visible selection, in window coordinates; the
+    /// caret's while inputs are in flight or nothing is measured, as
+    /// [`Self::first_rect`]. `None` with no text focus.
+    pub fn selection_union(&self) -> Option<Rect> {
+        let text = self.snapshot.text.as_ref()?;
+        let measured = self.held.is_empty() && self.snapshot.geometry_ok;
+        Some(if measured {
+            text.selection_union
+        } else {
+            text.caret
+        })
+    }
+
+    /// The part of the field that shows text, in window coordinates.
+    /// `None` with no text focus.
+    pub fn visible(&self) -> Option<Rect> {
+        self.snapshot.text.as_ref().map(|text| text.visible)
+    }
+
+    /// Where the system puts its accessory at the caret (the input
+    /// source's indicator, dictation's glyph): [`Accessory::Caret`] while
+    /// the field shows the caret, or with no text focus; else the edge of
+    /// the field's visible part on the caret's side.
+    pub fn accessory(&self) -> Accessory {
+        self.snapshot
+            .text
+            .as_ref()
+            .map_or(Accessory::Caret, |text| accessory(text.caret, text.visible))
+    }
+}
+
+/// Where the system's accessory at the caret goes ([`ImeOverlay::accessory`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Accessory {
+    /// At the caret, where the system places it.
+    Caret,
+    /// At the visible part's left edge: the caret is scrolled out to the
+    /// left.
+    Left,
+    /// At its top edge.
+    Top,
+    /// At its right edge.
+    Right,
+    /// At its bottom edge.
+    Bottom,
+}
+
+/// Where the accessory goes for `caret` in a field showing `visible`: by
+/// the caret's centre, across first (a single-line field scrolls across).
+fn accessory(caret: Rect, visible: Rect) -> Accessory {
+    let at = caret.center();
+    if at.x < visible.origin.x {
+        Accessory::Left
+    } else if at.x > visible.max_x() {
+        Accessory::Right
+    } else if at.y < visible.origin.y {
+        Accessory::Top
+    } else if at.y > visible.max_y() {
+        Accessory::Bottom
+    } else {
+        Accessory::Caret
+    }
 }
 
 /// Whether `range` misses the window `start..end`: an empty range may sit
@@ -345,7 +408,7 @@ fn len_u32(units: &[u16]) -> u32 {
 mod tests {
     use kui_types::{ImeSnapshotLocal, Point, Rect, Size, TextEntry, Utf16Range};
 
-    use super::{ImeOverlay, ImeSnapshot, Took};
+    use super::{Accessory, ImeOverlay, ImeSnapshot, Took};
     use crate::input::{ImeReplace, KeyText, TextInputEvent};
 
     /// A field showing `text` whole, each unit 7 points wide, its caret at
@@ -665,5 +728,54 @@ mod tests {
         let (rect, covered) = overlay.first_rect(Utf16Range::new(0, 2)).unwrap();
         assert_eq!((rect.origin.x, covered), (7.0, Utf16Range::new(0, 2)));
         assert_eq!(overlay.character_index(Point::new(8.0, 5.0)), None);
+    }
+    /// The selection's union is the snapshot's while it is measured and
+    /// nothing is in flight, else the caret's; with no text focus there is
+    /// none, and the accessory sits at the caret.
+    #[test]
+    fn the_selection_union_is_the_carets_until_measured() {
+        let mut overlay = ImeOverlay::new();
+        assert_eq!(overlay.selection_union(), None);
+        assert_eq!(overlay.visible(), None);
+        assert_eq!(overlay.accessory(), Accessory::Caret);
+        let mut snapshot = field("abc", 1, 0);
+        let union = Rect::new(Point::new(7.0, 0.0), Size::new(14.0, 10.0));
+        snapshot.text.as_mut().unwrap().selection_union = union;
+        overlay.take(snapshot);
+        assert_eq!(overlay.selection_union(), Some(union));
+        assert_eq!(
+            overlay.visible(),
+            Some(Rect::new(Point::new(0.0, 0.0), Size::new(200.0, 10.0)))
+        );
+        overlay.sent(TextEntry::fresh(1), &insert("d"));
+        let caret = snapshot.text.unwrap().caret;
+        assert_eq!(overlay.selection_union(), Some(caret), "an input in flight");
+        snapshot.seq = 1;
+        snapshot.geometry_ok = false;
+        overlay.take(snapshot);
+        assert_eq!(overlay.selection_union(), Some(caret), "nothing measured");
+    }
+
+    /// The accessory sits at the caret while the field shows it, and at
+    /// the edge on the caret's side once it is scrolled out, across first.
+    #[test]
+    fn a_caret_scrolled_out_puts_the_accessory_at_the_edge() {
+        let visible = Rect::new(Point::new(10.0, 10.0), Size::new(100.0, 20.0));
+        let at = |x: f32, y: f32| {
+            let mut snapshot = field("", 0, 0);
+            let text = snapshot.text.as_mut().unwrap();
+            (text.caret, text.visible) =
+                (Rect::new(Point::new(x, y), Size::new(1.0, 10.0)), visible);
+            let mut overlay = ImeOverlay::new();
+            overlay.take(snapshot);
+            overlay.accessory()
+        };
+        assert_eq!(at(50.0, 15.0), Accessory::Caret);
+        assert_eq!(at(10.0, 15.0), Accessory::Caret, "at the left edge");
+        assert_eq!(at(2.0, 15.0), Accessory::Left);
+        assert_eq!(at(120.0, 15.0), Accessory::Right);
+        assert_eq!(at(50.0, -20.0), Accessory::Top);
+        assert_eq!(at(50.0, 40.0), Accessory::Bottom);
+        assert_eq!(at(2.0, 40.0), Accessory::Left, "across first");
     }
 }

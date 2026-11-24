@@ -516,8 +516,6 @@ pub(super) struct InputState {
     /// [`Phases::dispatch`] or [`Phases::note_user_input`], kept inline so
     /// dispatch never touches `Box<AnimTable>` when no ambient loops exist.
     pub(super) last_user_activity: Option<Instant>,
-    /// Whether the focus took text at the last [`Phases::take_text_focus`].
-    text_focus: bool,
     /// Text inputs dropped at a focus that takes no text.
     text_dropped: u64,
     /// The focused node when it takes text, as last seen: inline, since
@@ -562,7 +560,6 @@ impl InputState {
             cursor_owed: false,
             key_modality: false,
             last_user_activity: None,
-            text_focus: false,
             text_dropped: 0,
             ime_owner: None,
             ime: Box::new(ImeState::new()),
@@ -1026,22 +1023,6 @@ impl Phases {
         } else {
             None
         }
-    }
-
-    /// Whether the focused node takes text (it has `TEXT_INPUT`), when
-    /// that changed since the last take: the host routes keys through its
-    /// text system only while it does. A focus move, an unmount and a flag
-    /// change on the focused node all show at the next take. One flag
-    /// lookup.
-    pub fn take_text_focus(&mut self) -> Option<bool> {
-        let now = self
-            .input
-            .focus
-            .is_some_and(|node| has(&self.tree.table, node, NodeFlags::TEXT_INPUT));
-        (now != self.input.text_focus).then(|| {
-            self.input.text_focus = now;
-            now
-        })
     }
 
     /// How many text inputs reached a focus that takes no text and were

@@ -21,7 +21,7 @@
 //! rotate and pressure. Entered, exited and the cursor rect go to winit's
 //! view directly, as the owner of its tracking area and cursor rect.
 //! While text is marked, a mouse down goes to the input context first,
-//! after the owed host calls (the focus may have left the text): a press
+//! after the latest snapshot (the focus may have left the text): a press
 //! it takes (a click on a clause) is consumed with its drags and its
 //! release.
 //!
@@ -47,9 +47,9 @@
 //! focus takes it back.
 //!
 //! **A key-down.**
-//! 1. The window's owed host calls are made first ([`TextHost::make_calls`],
-//!    one atomic load when none is owed), so the view routes by the latest
-//!    [`ImeMode`].
+//! 1. The view takes the UI thread's latest snapshot first
+//!    ([`TextView::sync`], one atomic load when none is new), so it routes
+//!    by the latest [`ImeMode`], which rides in the snapshot.
 //! 2. With the mode `Disabled` (no text focus), the key goes to winit's
 //!    `keyDown:` whole, with its text: the path a key takes without the view.
 //! 3. Otherwise the view hands it to the input context (`handleEvent:`),
@@ -77,7 +77,7 @@
 //! `flagsChanged:` always goes to winit.
 //!
 //! **Cmd-period** (`cancelOperation:`, which AppKit sends to the first
-//! responder) is routed after the owed host calls. It cancels a
+//! responder) is routed after the latest snapshot. It cancels a
 //! composition: the view discards the marked text, sends an empty
 //! composition (discarding calls nothing back), and drops the key's
 //! key-up. With no composition it goes to winit, which reports the key,
@@ -85,17 +85,41 @@
 //! key-down current (by a menu item or an accessibility action), it does
 //! nothing: winit's own handler reads a key code.
 //!
+//! **The mode** is the latest snapshot's ([`kui_types::ImeSnapshot::mode`]),
+//! applied as the view takes it ([`TextView::sync`]), so it changes only
+//! where a snapshot is taken: never inside a text callback, nor while the
+//! input context has an event (a run-loop turn the input method's round
+//! trip runs takes nothing). The view routes by the owner it answers for.
+//!
 //! **The input context** is the view's one `NSTextInputContext`, answered
-//! from `inputContext` only while the mode is `Text`, so the Character
-//! Viewer and dictation do not target a chart or a button. The view
-//! activates it when the mode turns on in a key window, and when the mode
-//! goes `Disabled` it discards any marked text and deactivates it.
+//! from `inputContext` only while the mode is not `Disabled`, so the
+//! Character Viewer and dictation do not target a chart or a button. The
+//! view activates it when the mode turns on in a key window, and when the
+//! mode goes `Disabled`, or from `Text` to `Password` or back, it discards
+//! any marked text and deactivates it (then activates it again for the
+//! other kind of text, so the input source follows the new limits).
+//!
+//! **Passwords.** While the mode is `Password` the view holds macOS's
+//! secure event input whenever its window is key ([`SecureInput`]: taken
+//! when the field gets the focus or the window becomes key, given back when
+//! it loses either, at close, and when the view goes), limits the input
+//! context to the Roman input sources (`allowedInputSourceLocales`, as
+//! AppKit's secure field does), names its content a password
+//! (`NSTextContent`), and answers no substring. The UI thread hides the
+//! field's text before it publishes it (`kui_types::ImeSnapshotLocal::hide`).
+//!
+//! **The client properties** of macOS 14 place the system's own accessories
+//! (the input source's indicator, dictation's glyph) at KUI's caret: the
+//! union of the visible selection and the field's visible part, in screen
+//! coordinates, and the accessory's placement, at the edge of the visible
+//! part on the caret's side when the caret is scrolled out of view.
 //!
 //! **Answers** come from the UI thread's snapshot of the focused field
 //! with the inputs this view sent since applied
 //! ([`crate::app::ime_overlay`]): the selected and marked ranges, a
 //! substring of the 64 units around the selection (none outside them),
-//! carrying the field's font size, the first rect of a range (the caret's
+//! made straight from its UTF-16 units and carrying the field's font
+//! (whose attributes the view keeps per size), the first rect of a range (the caret's
 //! while inputs are in flight), and the character under a point. With no
 //! field answered yet, the marked range is the marked text as AppKit set
 //! it, and the rest is empty. The view takes a newer snapshot
@@ -104,8 +128,11 @@
 //! the input context, and Cmd-period, and after the input context hands
 //! back an event, never inside a text callback or while the input context
 //! has an event: a snapshot whose barrier ended the view's composition
-//! discards the marked text, and any newer one invalidates the
-//! characters' rects.
+//! discards the marked text, any newer one invalidates the characters'
+//! rects, and one whose mode differs applies it. The same wake makes the
+//! window's owed host calls, the cursor's ([`TextHost::make_calls`]): the
+//! UI thread reaches the main thread through it, with no allocation, for
+//! both.
 //!
 //! **Stamps.** A text input raised inside the view's own `keyDown:` gets
 //! the key's OS time; one raised outside (the Character Viewer,
@@ -114,8 +141,8 @@
 //! **Costs**, on the main thread, none on the frame path:
 //! - per pointer event: the forward, one message send, and a weak load of
 //!   winit's view;
-//! - per key with no text focus: two atomic loads (the host calls and the
-//!   snapshot), the mode check and the forward;
+//! - per key with no text focus: one atomic load (the snapshot), the mode
+//!   check and the forward;
 //! - per key with text focus: one `handleEvent:` (a round trip to the input
 //!   method's process with an input method on), and per text callback one
 //!   channel send; a forwarded key adds one note.
@@ -133,24 +160,38 @@ use std::sync::Arc;
 use objc2_06::rc::{Retained, Weak, autoreleasepool};
 use objc2_06::runtime::{AnyObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2_06::{
-    AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
+    AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel,
 };
 use objc2_app_kit_03::{
     NSAutoresizingMaskOptions, NSEvent, NSEventModifierFlags, NSEventType, NSFont,
-    NSFontAttributeName, NSResponder, NSTextInputClient, NSTextInputContext, NSView, NSWindow,
+    NSFontAttributeName, NSResponder, NSTextContent, NSTextContentType, NSTextContentTypePassword,
+    NSTextCursorAccessoryPlacement, NSTextInputClient, NSTextInputContext, NSView, NSWindow,
 };
 use objc2_foundation_03::{
     NSArray, NSAttributedString, NSAttributedStringKey, NSDictionary, NSNotFound, NSPoint, NSRange,
     NSRect, NSSize, NSString, NSUInteger,
 };
 
-use kui_types::{EditDirection, EditUnit, Point, Rect, TextCommand, TextEntry, Utf16Range};
+use kui_types::{
+    EditDirection, EditUnit, ImeMode, Point, Rect, TextCommand, TextEntry, Utf16Range,
+};
 
-use crate::app::host_calls::ImeMode;
-use crate::app::ime_overlay::ImeOverlay;
+use crate::app::ime_overlay::{Accessory, ImeOverlay};
 use crate::app::ime_slot::{ImeSlot, ImeWake};
 use crate::input::{ImeReplace, KeyNote, KeyNotes, KeyText, Modifiers, TextFrom, TextInputEvent};
 use crate::window::main_wake::MainWakeSource;
+use crate::window::secure_input::SecureInput;
+
+/// The substring's attributes: the field's font.
+type Attributes = NSDictionary<NSAttributedStringKey, AnyObject>;
+
+#[link(name = "AppKit", kind = "framework")]
+unsafe extern "C" {
+    /// AppKit's locale identifier for every Roman input source
+    /// (`NSTextView.h`), declared here to keep the bindings' `NSTextView`
+    /// feature, and its dependencies, out of the build.
+    static NSAllRomanInputSourcesLocaleIdentifier: &'static NSString;
+}
 
 /// An installed text view, held by the app that owns its window.
 pub type TextViewRef = Retained<TextView>;
@@ -158,9 +199,9 @@ pub type TextViewRef = Retained<TextView>;
 /// What the text view needs from the app that owns its window. Main thread
 /// only.
 pub trait TextHost {
-    /// Make the window's owed host calls, the view's mode among them, as
-    /// the host does at each turn.
-    fn make_calls(&self, view: &TextView);
+    /// Make the window's owed host calls (the cursor's), as the host does
+    /// at each turn, and send on the events its outbox holds.
+    fn make_calls(&self);
     /// Number `input` and send it down the window's channel: stamped with
     /// the key's OS time when it was raised inside the view's own
     /// `keyDown:` (`from.key`), else with its receipt. Returns its number.
@@ -366,8 +407,17 @@ pub struct TextViewIvars {
     /// The UI thread's wake, set at install: it takes the slot's latest
     /// snapshot ([`TextView::sync`]).
     wake: OnceCell<MainWakeSource>,
-    /// The mode the host last set.
+    /// The mode the view routes by: the latest snapshot's, `Disabled` once
+    /// shut.
     mode: Cell<ImeMode>,
+    /// The window is closing ([`TextView::shut`]): the mode stays
+    /// `Disabled`.
+    shut: Cell<bool>,
+    /// Secure event input, held while the mode is `Password` in a key
+    /// window.
+    secure: SecureInput,
+    /// The last substring's attributes, by the bits of its font size.
+    attributes: Cell<Option<(u32, Retained<Attributes>)>>,
     /// The marked text's length in UTF-16 units, as AppKit last set it; 0
     /// with none.
     marked: Cell<usize>,
@@ -526,7 +576,6 @@ define_class!(
 
         #[unsafe(method(keyDown:))]
         fn key_down(&self, event: &NSEvent) {
-            self.make_calls();
             self.sync();
             let code = event.keyCode();
             let repeat = event.isARepeat();
@@ -566,7 +615,6 @@ define_class!(
 
         #[unsafe(method(cancelOperation:))]
         fn cancel_operation(&self, sender: Option<&AnyObject>) {
-            self.make_calls();
             self.sync();
             // A menu item, a button or an accessibility action can send it
             // too, with no key event current: only a key-down has a key
@@ -790,9 +838,7 @@ define_class!(
                 // and `actual` left as AppKit passed it.
                 None => return NSRect::ZERO,
             };
-            self.window().map_or(rect, |window| {
-                window.convertRectToScreen(self.convertRect_toView(rect, None))
-            })
+            self.to_screen(rect)
         }
 
         #[unsafe(method(characterIndexForPoint:))]
@@ -806,6 +852,45 @@ define_class!(
             let index = self.ivars().overlay.borrow_mut().character_index(at);
             index.map_or(not_found(), |index| index as NSUInteger)
         }
+
+        /// The union of the visible selection, on the screen (macOS 14);
+        /// a zero rect with no field answered.
+        #[unsafe(method(unionRectInVisibleSelectedRange))]
+        fn union_rect_in_visible_selected_range(&self) -> NSRect {
+            let union = self.ivars().overlay.borrow().selection_union();
+            union.map_or(NSRect::ZERO, |rect| self.to_screen(ns_rect(rect)))
+        }
+
+        /// The field's visible part, on the screen (macOS 14); the view's
+        /// own visible rect, AppKit's default, with no field answered.
+        #[unsafe(method(documentVisibleRect))]
+        fn document_visible_rect(&self) -> NSRect {
+            let visible = self.ivars().overlay.borrow().visible();
+            self.to_screen(visible.map_or_else(|| self.visibleRect(), ns_rect))
+        }
+
+        /// Where the system's accessory at the caret goes (macOS 14).
+        #[unsafe(method(preferredTextAccessoryPlacement))]
+        fn preferred_text_accessory_placement(&self) -> NSTextCursorAccessoryPlacement {
+            placement(self.ivars().overlay.borrow().accessory())
+        }
+    }
+
+    // SAFETY: NSTextContent's methods, with their signatures; the content
+    // type is a copied string property, which a getter may return fresh.
+    unsafe impl NSTextContent for TextView {
+        /// A password while the mode is `Password`, else none.
+        #[unsafe(method_id(contentType))]
+        fn content_type(&self) -> Option<Retained<NSTextContentType>> {
+            (self.ivars().mode.get() == ImeMode::Password).then(|| {
+                // SAFETY: AppKit's constant, a static string.
+                unsafe { NSTextContentTypePassword }.retain()
+            })
+        }
+
+        /// Ignored: the mode sets the content type.
+        #[unsafe(method(setContentType:))]
+        fn set_content_type(&self, _content_type: Option<&NSTextContentType>) {}
     }
 );
 
@@ -840,6 +925,9 @@ impl TextView {
             overlay: RefCell::new(ImeOverlay::new()),
             wake: OnceCell::new(),
             mode: Cell::new(ImeMode::Disabled),
+            shut: Cell::new(false),
+            secure: SecureInput::default(),
+            attributes: Cell::new(None),
             marked: Cell::new(0),
             run: Cell::new(None),
             stopped: Cell::new(KeySet::default()),
@@ -863,6 +951,7 @@ impl TextView {
         let view = Weak::from_retained(&this);
         let _ = this.ivars().wake.set(MainWakeSource::new(move || {
             if let Some(view) = view.load() {
+                view.make_calls();
                 view.sync();
             }
         }));
@@ -876,8 +965,26 @@ impl TextView {
         Some(this)
     }
 
-    /// Route keys by `mode` ([`ImeMode`], module doc).
-    pub fn set_mode(&self, mode: ImeMode) {
+    /// Turn the text system off for good, before the window closes: the
+    /// input context goes inactive (it does not keep its view alive), and
+    /// secure event input is given back. Later snapshots keep the mode
+    /// `Disabled`.
+    pub fn shut(&self) {
+        self.ivars().shut.set(true);
+        self.apply_mode(ImeMode::Disabled);
+    }
+
+    /// Route keys by `mode`, the snapshot's just taken ([`ImeMode`], module
+    /// doc). Called from [`Self::sync`] only, so never inside a text
+    /// callback nor while the input context has an event; the overlay
+    /// already answers from the snapshot, so queries the activation makes
+    /// answer for the new owner.
+    fn apply_mode(&self, mode: ImeMode) {
+        let mode = if self.ivars().shut.get() {
+            ImeMode::Disabled
+        } else {
+            mode
+        };
         let was = self.ivars().mode.replace(mode);
         let Some(context) = self.ivars().context.get() else {
             return;
@@ -885,21 +992,28 @@ impl TextView {
         if was == mode {
             return;
         }
-        if mode == ImeMode::Disabled {
+        if was != ImeMode::Disabled {
             if self.ivars().marked.replace(0) > 0 {
                 context.discardMarkedText();
             }
             self.ivars().overlay.borrow_mut().discarded();
             context.deactivate();
-        } else if was == ImeMode::Disabled
-            && self.window().is_some_and(|window| {
-                window.isKeyWindow() && first_responder(&window) == Some(address((**self).as_ref()))
-            })
+        }
+        let password = mode == ImeMode::Password;
+        if password != (was == ImeMode::Password) {
+            // SAFETY: AppKit's constant, a static string.
+            let roman = unsafe { NSAllRomanInputSourcesLocaleIdentifier };
+            let locales = password.then(|| NSArray::from_slice(&[roman]));
+            context.setAllowedInputSourceLocales(locales.as_deref());
+        }
+        let key = self.window().is_some_and(|window| window.isKeyWindow());
+        self.ivars().secure.hold(password && key);
+        if mode != ImeMode::Disabled
+            && key
+            && self
+                .window()
+                .is_some_and(|window| first_responder(&window) == Some(address((**self).as_ref())))
         {
-            // The UI thread stored the new owner's snapshot before it set
-            // the mode: take it, so queries the activation makes answer
-            // from it.
-            self.sync();
             context.activate();
         }
     }
@@ -909,6 +1023,8 @@ impl TextView {
     /// responder back if winit's view or the window holds it, and checks
     /// that its Metal layer is still on top.
     pub fn focus_changed(&self, focused: bool) {
+        let password = self.ivars().mode.get() == ImeMode::Password;
+        self.ivars().secure.hold(password && focused);
         if focused {
             if self.reclaim() {
                 tracing::debug!("the text view takes first responder back");
@@ -1030,8 +1146,9 @@ impl TextView {
     }
 
     /// Take the UI thread's latest snapshot: a composition its barrier
-    /// ended is discarded, and a changed one asks the input method to ask
-    /// for the characters' rects again. With nothing new it costs one
+    /// ended is discarded, a changed one asks the input method to ask for
+    /// the characters' rects again, and its mode is applied. With nothing
+    /// new it costs one
     /// atomic load. While the input context has an event it takes nothing:
     /// the view's `handle` takes it on the return.
     pub fn sync(&self) {
@@ -1053,6 +1170,7 @@ impl TextView {
         {
             context.invalidateCharacterCoordinates();
         }
+        self.apply_mode(snapshot.mode());
     }
 
     /// While text is marked, offer a mouse down to the input context; true
@@ -1064,7 +1182,6 @@ impl TextView {
         // The focus may have left the text since the last key: a mode gone
         // `Disabled`, or a snapshot that ended the composition, discards
         // the marked text.
-        self.make_calls();
         self.sync();
         if self.ivars().marked.get() == 0 {
             return false;
@@ -1164,29 +1281,23 @@ impl TextView {
 
     /// The text in `range` that the snapshot's window holds, with the
     /// inputs in flight, at the field's font size; `actual` gets the range
-    /// it covers. None outside the window or with no text focus.
+    /// it covers. None outside the window, with no text focus, and for a
+    /// password.
     fn substring(
         &self,
         range: NSRange,
         actual: *mut NSRange,
     ) -> Option<Retained<NSAttributedString>> {
+        if self.ivars().mode.get() == ImeMode::Password {
+            return None;
+        }
         let mut overlay = self.ivars().overlay.borrow_mut();
-        let font_size = overlay.snapshot().text.map(|text| text.font_size)?;
+        let font_size = overlay.snapshot().text.as_ref()?.font_size;
         let (units, covered) = overlay.substring(utf16_range(range))?;
         let string = ns_string_of_units(units);
         set_actual(actual, covered);
         drop(overlay);
-        // 0 asks for the system's default size, for a field that gave none.
-        let size = if font_size.is_finite() && font_size > 0.0 {
-            f64::from(font_size)
-        } else {
-            0.0
-        };
-        let font = NSFont::systemFontOfSize(size);
-        // SAFETY: AppKit's constant, a static string.
-        let key = unsafe { NSFontAttributeName };
-        let attributes =
-            NSDictionary::<NSAttributedStringKey, AnyObject>::from_slices(&[key], &[&**font]);
+        let attributes = self.attributes(font_size);
         // SAFETY: NSAttributedString's initializer on a fresh allocation,
         // with a string and a dictionary of attributes.
         Some(unsafe {
@@ -1198,12 +1309,54 @@ impl TextView {
         })
     }
 
-    /// The owed host calls, the mode among them ([`TextHost::make_calls`]).
+    /// The owed host calls ([`TextHost::make_calls`]).
     fn make_calls(&self) {
         if let Some(host) = self.ivars().host.get() {
-            host.make_calls(self);
+            host.make_calls();
         }
     }
+
+    /// `rect`, in this view's coordinates, on the screen; as it is with no
+    /// window.
+    fn to_screen(&self, rect: NSRect) -> NSRect {
+        self.window().map_or(rect, |window| {
+            window.convertRectToScreen(self.convertRect_toView(rect, None))
+        })
+    }
+
+    /// The substring's attributes at `font_size` ([`attributes_at`]).
+    fn attributes(&self, font_size: f32) -> Retained<Attributes> {
+        attributes_at(&self.ivars().attributes, font_size)
+    }
+}
+
+/// The substring's attributes at `font_size`: the field's font, made once
+/// per size and kept in `cache` (a retain, no allocation, while the size
+/// holds).
+fn attributes_at(
+    cache: &Cell<Option<(u32, Retained<Attributes>)>>,
+    font_size: f32,
+) -> Retained<Attributes> {
+    let bits = font_size.to_bits();
+    let kept = cache.take();
+    let attributes = match kept {
+        Some((size, attributes)) if size == bits => attributes,
+        _ => {
+            // 0 asks for the system's default size, for a field that
+            // gave none.
+            let size = if font_size.is_finite() && font_size > 0.0 {
+                f64::from(font_size)
+            } else {
+                0.0
+            };
+            let font = NSFont::systemFontOfSize(size);
+            // SAFETY: AppKit's constant, a static string.
+            let key = unsafe { NSFontAttributeName };
+            Attributes::from_slices(&[key], &[&**font])
+        }
+    };
+    cache.set(Some((bits, Retained::clone(&attributes))));
+    attributes
 }
 
 /// A button number's bit, for the first 32 buttons; 0 past them, which
@@ -1304,6 +1457,17 @@ fn string_of(string: &AnyObject) -> (KeyText, usize) {
         copy(string)
     } else {
         (KeyText::default(), 0)
+    }
+}
+
+/// AppKit's placement for `accessory`.
+const fn placement(accessory: Accessory) -> NSTextCursorAccessoryPlacement {
+    match accessory {
+        Accessory::Caret => NSTextCursorAccessoryPlacement::Unspecified,
+        Accessory::Left => NSTextCursorAccessoryPlacement::OffscreenLeft,
+        Accessory::Top => NSTextCursorAccessoryPlacement::OffscreenTop,
+        Accessory::Right => NSTextCursorAccessoryPlacement::OffscreenRight,
+        Accessory::Bottom => NSTextCursorAccessoryPlacement::OffscreenBottom,
     }
 }
 
@@ -1626,5 +1790,33 @@ mod tests {
         assert_eq!(button_bit(31), 1 << 31);
         assert_eq!(button_bit(32), 0);
         assert_eq!(button_bit(-1), 0);
+    }
+    /// The substring's attributes are made once per font size: the same
+    /// size gets the same dictionary back, a new size a new one.
+    #[test]
+    fn the_attributes_are_kept_per_font_size() {
+        let cache = Cell::new(None);
+        let same = |a: &Retained<Attributes>, b: &Retained<Attributes>| {
+            std::ptr::eq(Retained::as_ptr(a), Retained::as_ptr(b))
+        };
+        let first = attributes_at(&cache, 13.0);
+        let again = attributes_at(&cache, 13.0);
+        assert!(same(&first, &again), "kept");
+        let larger = attributes_at(&cache, 20.0);
+        assert!(!same(&first, &larger), "a new size");
+        assert_eq!(larger.count(), 1, "the font");
+        assert!(same(&larger, &attributes_at(&cache, 20.0)));
+    }
+
+    /// Each accessory place is AppKit's: the caret's is the system's own
+    /// choice, an edge its off-screen arrow.
+    #[test]
+    fn each_accessory_place_maps_to_appkits() {
+        use NSTextCursorAccessoryPlacement as P;
+        assert_eq!(placement(Accessory::Caret), P::Unspecified);
+        assert_eq!(placement(Accessory::Left), P::OffscreenLeft);
+        assert_eq!(placement(Accessory::Top), P::OffscreenTop);
+        assert_eq!(placement(Accessory::Right), P::OffscreenRight);
+        assert_eq!(placement(Accessory::Bottom), P::OffscreenBottom);
     }
 }

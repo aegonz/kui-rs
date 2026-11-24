@@ -26,7 +26,9 @@ mod text_edit;
 pub use color::{Color, linear_to_srgb_u8, srgb_to_linear};
 pub use frame_path::{FramePath, FramePathScope};
 pub use geometry::{Align, Align2, CornerRadii, EdgeInsets, Point, Rect, Size};
-pub use ime::{ImeEdit, ImePrediction, ImeReplace, ImeSnapshot, ImeSnapshotLocal, TextEntry};
+pub use ime::{
+    ImeEdit, ImeMode, ImePrediction, ImeReplace, ImeSnapshot, ImeSnapshotLocal, TextEntry,
+};
 pub use menu::{
     Command, CommandId, CommandIndex, Item, Menu, MenuError, MenuRule, Modifiers, RESERVED_CHORDS,
     STANDARD_BAR, Shortcut, ShortcutKey, check_bar,

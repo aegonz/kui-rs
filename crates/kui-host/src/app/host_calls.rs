@@ -1,5 +1,8 @@
-//! Fire-and-forget host calls: cursor, cursor visibility, pointer grab, and
-//! the text view's IME mode.
+//! Fire-and-forget host calls: cursor, cursor visibility, pointer grab and
+//! the window's background colour.
+//!
+//! The text view's mode is not one: it rides in the text client's snapshot
+//! (`kui_types::ImeSnapshot::mode`), with the answer it goes with.
 //!
 //! winit 0.30 runs a window's `set_cursor`, `set_cursor_visible` and
 //! `set_cursor_grab` synchronously on the main thread when another thread calls them
@@ -7,8 +10,9 @@
 //! waits), so a UI thread that called them waited for a main thread that
 //! could be busy. A frame step instead writes the newest value of each
 //! call into its window's [`HostCallCell`]. On the cell's clean-to-dirty
-//! edge the write wakes the host once, through the [`HostCallSink`]; the
-//! host takes the calls on its next turn and makes them on its own thread,
+//! edge the write wakes the host once, through the [`HostCallSink`] (on
+//! macOS the window's main-thread wake source, which allocates nothing);
+//! the host takes the calls on its next turn and makes them on its own thread,
 //! in [`HostCalls::in_order`]'s order ([`make_host_calls`]). The calls are
 //! state: only the newest value of each matters, so the cell never fills,
 //! and a call written while the main thread is busy is made late, with the
@@ -28,7 +32,6 @@ use parking_lot::Mutex;
 use winit::window::{CursorGrabMode, CursorIcon, Window};
 
 use crate::window::WindowId;
-use crate::window::text_view::TextView;
 use kui_types::Color;
 
 /// The host calls a window has written and the host has not taken yet.
@@ -43,9 +46,6 @@ pub struct HostCalls {
     /// `Window::set_cursor_grab`. Never set on macOS, where KUI does not
     /// grab the pointer.
     pub grab: Option<CursorGrabMode>,
-    /// The text view's mode: whether the focused node takes text. Sent
-    /// when that changes.
-    pub ime: Option<ImeMode>,
     /// Native window background colour (`F-219`, `NSWindow` / content layer).
     pub background: Option<Color>,
 }
@@ -67,39 +67,21 @@ impl HostCalls {
         self.cursor = newer.cursor.or(self.cursor);
         self.cursor_visible = newer.cursor_visible.or(self.cursor_visible);
         self.grab = newer.grab.or(self.grab);
-        self.ime = newer.ime.or(self.ime);
         self.background = newer.background.or(self.background);
     }
 
     /// The calls carried, in the order the host makes them: the cursor's
-    /// three, the IME mode, then the background.
+    /// three, then the background.
     pub fn in_order(self) -> impl Iterator<Item = HostCall> {
         [
             self.cursor.map(HostCall::Cursor),
             self.cursor_visible.map(HostCall::CursorVisible),
             self.grab.map(HostCall::Grab),
-            self.ime.map(HostCall::Ime),
             self.background.map(HostCall::Background),
         ]
         .into_iter()
         .flatten()
     }
-}
-
-/// How the host routes the window's keys (macOS: the text view's mode).
-/// The window sends it when the focus starts or stops taking text
-/// (`kui_core::node::NodeFlags::TEXT_INPUT`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum ImeMode {
-    /// The focus takes no text: each key goes to the window whole, with
-    /// its text, and the text system is off, so the Character Viewer and
-    /// dictation do not target the window.
-    #[default]
-    Disabled,
-    /// The focus edits text: each key goes through the text system first,
-    /// which turns it into text, a composition, or an editing command.
-    Text,
 }
 
 /// One call the host makes on a window ([`HostCalls::in_order`]).
@@ -111,14 +93,13 @@ pub enum HostCall {
     CursorVisible(bool),
     /// `Window::set_cursor_grab`.
     Grab(CursorGrabMode),
-    /// The text view's mode.
-    Ime(ImeMode),
     /// Native window background colour (`F-219`).
     Background(Color),
 }
 
-/// Where a [`HostCallCell`] sends its wake: in production, the host's
-/// event-loop proxy, which wakes the run loop without waiting.
+/// Where a [`HostCallCell`] sends its wake: in production the window's
+/// main-thread wake source, or the host's event-loop proxy for a window
+/// with none; either wakes the run loop without waiting.
 pub trait HostCallSink: Send + Sync + 'static {
     /// Wake the host to take window `id`'s calls. Must not block; a host
     /// that has exited ignores it.
@@ -216,8 +197,8 @@ impl HostCallSink for CountingSink {
     }
 }
 
-/// The window a host makes its calls on: the winit window and its text
-/// view ([`WindowCalls`]), or a test's recorder. Main thread only.
+/// The window a host makes its calls on: the winit window
+/// ([`WindowCalls`]), or a test's recorder. Main thread only.
 pub trait HostCallTarget {
     /// `Window::set_cursor`.
     fn set_cursor(&self, icon: CursorIcon);
@@ -225,26 +206,17 @@ pub trait HostCallTarget {
     fn set_cursor_visible(&self, visible: bool);
     /// `Window::set_cursor_grab`.
     fn set_cursor_grab(&self, mode: CursorGrabMode) -> Result<(), winit::error::ExternalError>;
-    /// Route the window's keys by `mode`.
-    fn set_ime_mode(&self, mode: ImeMode);
     /// Native window background colour (`F-219`, `NSWindow` and view layer).
     fn set_background(&self, color: Color) {
         let _ = color;
     }
 }
 
-/// A window as the host calls' target.
-///
-/// The cursor calls go to the winit window, and the IME mode to its text
-/// view. A window with no text view
-/// (one that is not AppKit's) ignores the mode, and keeps winit's default
-/// key path with its IME off.
+/// A winit window as the host calls' target.
 #[derive(Clone, Copy)]
 pub struct WindowCalls<'a> {
     /// The window.
     pub window: &'a Window,
-    /// Its text view, installed over winit's view (macOS).
-    pub text: Option<&'a TextView>,
 }
 
 impl HostCallTarget for WindowCalls<'_> {
@@ -258,12 +230,6 @@ impl HostCallTarget for WindowCalls<'_> {
 
     fn set_cursor_grab(&self, mode: CursorGrabMode) -> Result<(), winit::error::ExternalError> {
         self.window.set_cursor_grab(mode)
-    }
-
-    fn set_ime_mode(&self, mode: ImeMode) {
-        if let Some(text) = self.text {
-            text.set_mode(mode);
-        }
     }
 
     fn set_background(&self, color: Color) {
@@ -294,7 +260,6 @@ pub fn make_host_calls(calls: HostCalls, target: &impl HostCallTarget, id: Windo
                     );
                 }
             }
-            HostCall::Ime(mode) => target.set_ime_mode(mode),
             HostCall::Background(color) => target.set_background(color),
         }
     }
@@ -367,10 +332,6 @@ mod tests {
             Err(winit::error::ExternalError::Ignored)
         }
 
-        fn set_ime_mode(&self, mode: ImeMode) {
-            self.0.lock().push(HostCall::Ime(mode));
-        }
-
         fn set_background(&self, color: Color) {
             self.0.lock().push(HostCall::Background(color));
         }
@@ -414,7 +375,7 @@ mod tests {
         let (cell, sink) = HostCallCell::counting(WindowId::next());
         cell.write(HostCalls {
             cursor: Some(CursorIcon::Pointer),
-            ime: Some(ImeMode::Text),
+            cursor_visible: Some(false),
             ..HostCalls::default()
         });
         cell.write(cursor(CursorIcon::Text));
@@ -426,7 +387,7 @@ mod tests {
             *recorder.0.lock(),
             [
                 HostCall::Cursor(CursorIcon::Grab),
-                HostCall::Ime(ImeMode::Text)
+                HostCall::CursorVisible(false)
             ],
             "the newest cursor is made once, and a call no newer write \
              carries stays"
@@ -448,7 +409,6 @@ mod tests {
             cursor: Some(CursorIcon::Text),
             cursor_visible: Some(true),
             grab: Some(CursorGrabMode::Confined),
-            ime: Some(ImeMode::Text),
             background: Some(bg),
         };
         let recorder = Recorder::default();
@@ -459,19 +419,18 @@ mod tests {
                 HostCall::Cursor(CursorIcon::Text),
                 HostCall::CursorVisible(true),
                 HostCall::Grab(CursorGrabMode::Confined),
-                HostCall::Ime(ImeMode::Text),
                 HostCall::Background(bg),
             ],
-            "background follows the IME mode, and a failed grab stops \
+            "background follows the cursor's calls, and a failed grab stops \
              nothing after it"
         );
-        let only_mode = HostCalls {
-            ime: Some(ImeMode::Disabled),
+        let only_visible = HostCalls {
+            cursor_visible: Some(false),
             ..HostCalls::default()
         };
         assert_eq!(
-            only_mode.in_order().collect::<Vec<_>>(),
-            [HostCall::Ime(ImeMode::Disabled)],
+            only_visible.in_order().collect::<Vec<_>>(),
+            [HostCall::CursorVisible(false)],
             "only the calls carried are made"
         );
     }
@@ -503,15 +462,14 @@ mod tests {
         assert!(cell.take().is_empty());
     }
 
-    /// The mode switched off and on again within one drain (focus moved
-    /// from one field to another through a button): the newest mode is
-    /// made, once.
+    /// The cursor hidden and shown again within one drain: the newest
+    /// visibility is made, once.
     #[test]
-    fn the_newest_mode_wins_within_one_drain() {
+    fn the_newest_visibility_wins_within_one_drain() {
         let (cell, _sink) = HostCallCell::counting(WindowId::next());
-        for mode in [ImeMode::Text, ImeMode::Disabled] {
+        for visible in [false, true] {
             cell.write(HostCalls {
-                ime: Some(mode),
+                cursor_visible: Some(visible),
                 ..HostCalls::default()
             });
         }
@@ -520,9 +478,9 @@ mod tests {
             cell.take().in_order().collect::<Vec<_>>(),
             [
                 HostCall::Cursor(CursorIcon::Pointer),
-                HostCall::Ime(ImeMode::Disabled)
+                HostCall::CursorVisible(true)
             ],
-            "a newer write that carries no mode keeps it"
+            "a newer write that carries no visibility keeps it"
         );
     }
 
@@ -552,13 +510,10 @@ mod tests {
     fn a_take_before_an_event_leaves_the_wake_nothing() {
         let (cell, sink) = HostCallCell::counting(WindowId::next());
         assert_eq!(cell.take_if_queued(), None, "a clean cell owes nothing");
-        cell.write(HostCalls {
-            ime: Some(ImeMode::Text),
-            ..HostCalls::default()
-        });
+        cell.write(cursor(CursorIcon::Pointer));
         assert_eq!(
-            cell.take_if_queued().and_then(|calls| calls.ime),
-            Some(ImeMode::Text)
+            cell.take_if_queued().and_then(|calls| calls.cursor),
+            Some(CursorIcon::Pointer)
         );
         assert!(cell.take().is_empty(), "the wake finds the cell empty");
         cell.write(cursor(CursorIcon::Text));
@@ -572,10 +527,7 @@ mod tests {
         let (owing, owing_sink) = HostCallCell::counting(WindowId::next());
         let (clean, _clean_sink) = HostCallCell::counting(WindowId::next());
         let (answered, _answered_sink) = HostCallCell::counting(WindowId::next());
-        owing.write(HostCalls {
-            ime: Some(ImeMode::Text),
-            ..HostCalls::default()
-        });
+        owing.write(cursor(CursorIcon::Pointer));
         answered.write(cursor(CursorIcon::Text));
         let _ = answered.take();
         let targets = [
@@ -588,7 +540,10 @@ mod tests {
             (&*clean, &targets[1]),
             (&*answered, &targets[2]),
         ]);
-        assert_eq!(*targets[0].0.lock(), [HostCall::Ime(ImeMode::Text)]);
+        assert_eq!(
+            *targets[0].0.lock(),
+            [HostCall::Cursor(CursorIcon::Pointer)]
+        );
         assert!(
             targets[1].0.lock().is_empty(),
             "a clean window gets nothing"
