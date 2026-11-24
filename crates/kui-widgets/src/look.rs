@@ -78,10 +78,11 @@ impl Scope {
     }
 }
 
-/// A widget's look: the scope whose feel it draws and the palette blocks
-/// its tokens resolve into. About 16 bytes, carried in its props
-/// ([`Themed`]), so a moved widget that changes scope is rebound and
-/// re-reads.
+/// A widget's look: the scope whose feel it draws, and its palette blocks.
+///
+/// The blocks are where its tokens resolve. It is about 16 bytes, carried
+/// in the widget's props ([`Themed`]), so a moved widget that changes
+/// scope is rebound and re-reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Look {
     scope: Option<StateId<Scope>>,
@@ -199,10 +200,12 @@ impl Theme {
         }
     }
 
-    /// The window's background: its clear colour and the layer behind
-    /// every segment (kui-app's `WindowOptions::background`).
-    pub const fn background(&self) -> Color {
-        self.scheme.background()
+    /// The window's layer background, the scheme's [`Token::Bg`]: its
+    /// clear colour and the layer behind every segment. The app passes it
+    /// as kui-app's `WindowOptions::background` at startup, so the window
+    /// and the theme cannot drift apart.
+    pub const fn layer_background(&self) -> Color {
+        self.scheme.layer_background()
     }
 
     /// Install it in a window: write the chrome and accent blocks into
@@ -211,9 +214,16 @@ impl Theme {
     ///
     /// # Panics
     ///
-    /// Never for the built-in blocks, which fit below
-    /// [`theme::APP_SLOTS`].
+    /// When the feel does not fit ([`Feel::fits`]): a part over its cap
+    /// would draw past its widgets' reserves on the frame path. Never for
+    /// the built-in blocks, which fit below [`theme::APP_SLOTS`].
     pub fn install(&self, lease: &mut Lease<'_>) -> Look {
+        assert!(
+            self.feel.fits(),
+            "the feel {:?} draws past a part's cap, splits a part's layout across its finishes, \
+             or gives a focus ring a layer that is not a ring",
+            self.feel.name
+        );
         lease
             .set_palette(Block::CHROME.base(), &self.scheme.entries())
             .expect("the chrome block fits the palette");

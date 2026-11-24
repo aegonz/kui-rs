@@ -1,26 +1,37 @@
 //! The key button on a themed window, headless: what activates it (two
-//! clicks in one batch, Enter, Space; not a drag-out, a cancel or a
-//! disabled key), the focus ring's rule, the cursor, the lanes a hover
-//! and a press re-run, its reserve, its records under Soft Rubber at M1
-//! fidelity, its pixels rasterized by kui-oracle at three scales, and
-//! incremental equals fresh for the root look in every state.
+//! clicks in one batch, Enter, Space; not a drag-out, a cancel, another
+//! button, a key with a modifier, a repeat, a press held across a
+//! disable, a focus move or a disabled key), the focus ring's rule, the
+//! cursor, the lanes a hover and a press re-run, the root's look, its
+//! reserve, its records under Soft Rubber as drawn today (flat faces, no
+//! inner shadows), its pixels rasterized by kui-oracle at three scales,
+//! and incremental equals fresh for the root look in every state.
 
 mod common;
 
-use common::{Spec, Window, click, down, flags, key, leave, move_to, tab, take_cursor, up};
-use kui_core::input::{CursorIcon, Input, NamedKey, Point, Stamp};
+use common::{
+    Contents, Spec, Window, click, down, down_with, flags, key, key_with, leave, move_to, tab,
+    take_cursor, up, up_with,
+};
+use kui_core::input::{
+    Button as Pointer, CursorIcon, Event, Handled, Input, Key, Modifiers, NamedKey, Point, Stamp,
+};
+use kui_core::layout::Size;
 use kui_core::node::{NodeFlags, RecordReserve};
-use kui_core::phase::{BUILD, MEASURE, PAINT};
+use kui_core::phase::{BUILD, MEASURE, PAINT, Rd, lane};
 use kui_records::{KindId, Paint, QuadRec, QuadVariant, RowIndex, flags as rec};
 use kui_types::Color;
 use kui_widgets::theme::{CHROME_TOKENS, Srgb};
-use kui_widgets::{Feel, Finish, Look, Palette, Part, Root, Scheme, State, Theme, Token};
+use kui_widgets::{
+    Component, Feel, Finish, Interaction, Look, Palette, Part, Root, Scheme, State, Theme, Token,
+    Ui,
+};
 
 const THEME: Theme = Theme::new(Scheme::DARK_TITANIUM, Palette::PERSIMMON, Feel::RUBBER);
 
-/// A key's records at M1 fidelity, by state: outer shadows and the face
+/// A key's records as drawn today, by state: outer shadows and the face
 /// (inner shadows are skipped), plus the ring when it shows.
-fn m1_count(finish: Finish, state: State) -> usize {
+fn flat_count(finish: Finish, state: State) -> usize {
     match (finish, state) {
         (_, State::Disabled | State::Blocked) => 1,
         (Finish::Primary, State::Pressed | State::Selected) => 2,
@@ -57,7 +68,7 @@ fn literal(quad: &QuadRec) -> bool {
 
 #[test]
 fn two_clicks_in_one_batch_fire_twice() {
-    let mut w = Window::new(THEME, &[Spec::new(7)], &[], 2.0);
+    let mut w = Window::new(&THEME, &[Spec::new(7)], &[], 2.0);
     let key = w.keys()[0];
     let at = w.at(key, 0.5, 0.5);
     let [d, u] = click(at);
@@ -70,7 +81,7 @@ fn two_clicks_in_one_batch_fire_twice() {
 /// nor one after a cancel.
 #[test]
 fn a_drag_out_or_a_cancel_lets_the_press_go() {
-    let mut w = Window::new(THEME, &[Spec::new(0)], &[], 2.0);
+    let mut w = Window::new(&THEME, &[Spec::new(0)], &[], 2.0);
     let k = w.keys()[0];
     let (inside, outside) = (w.at(k, 0.5, 0.5), w.at(k, 0.5, 1.5));
     w.send(&[move_to(inside), down(inside)]);
@@ -104,7 +115,7 @@ fn a_drag_out_or_a_cancel_lets_the_press_go() {
 #[test]
 fn enter_and_space_activate_the_focused_key() {
     let keys = [Spec::new(0), Spec::new(1).enabled(false), Spec::new(2)];
-    let mut w = Window::new(THEME, &keys, &[], 2.0);
+    let mut w = Window::new(&THEME, &keys, &[], 2.0);
     let k = w.keys();
     assert!(!flags(&w, k[1]).contains(NodeFlags::FOCUSABLE));
     w.send(&tab());
@@ -129,6 +140,246 @@ fn enter_and_space_activate_the_focused_key() {
     assert_eq!(w.state(k[2], true), State::Idle);
 }
 
+/// A key with a modifier held is the app's shortcut, not the button's:
+/// Cmd+Enter, Shift+Enter and Ctrl+Space neither fire nor press. A
+/// modifier pressed while Space is held still lets its up fire (its down
+/// was bare). The control: a bare Enter fires.
+#[test]
+fn a_key_with_a_modifier_is_left_to_the_app() {
+    let mut w = Window::new(&THEME, &[Spec::new(0)], &[], 2.0);
+    let k = w.keys()[0];
+    w.send(&tab());
+    assert_eq!(w.phases.focused(), Some(k));
+    for modifiers in [Modifiers::SUPER, Modifiers::SHIFT] {
+        w.send(&[
+            key_with(NamedKey::Enter, true, false, modifiers),
+            key_with(NamedKey::Enter, false, false, modifiers),
+        ]);
+    }
+    w.send(&[key_with(NamedKey::Space, true, false, Modifiers::CONTROL)]);
+    assert_eq!(w.state(k, true), State::Idle, "Ctrl+Space presses nothing");
+    w.send(&[key_with(NamedKey::Space, false, false, Modifiers::CONTROL)]);
+    assert_eq!(w.clicks(), Vec::<u32>::new());
+    w.send(&[key(NamedKey::Space, true, false)]);
+    assert_eq!(w.state(k, true), State::Pressed);
+    w.send(&[key_with(NamedKey::Space, false, false, Modifiers::SHIFT)]);
+    assert_eq!(w.clicks(), [0], "held bare, it fires with Shift down");
+    w.send(&[key(NamedKey::Enter, true, false)]);
+    assert_eq!(w.clicks(), [0, 0], "the control: a bare Enter fires");
+}
+
+/// A Space repeat that finds the key unarmed arms nothing, so its up does
+/// not fire; a repeat while held keeps the press.
+#[test]
+fn a_space_repeat_arms_nothing() {
+    let mut w = Window::new(&THEME, &[Spec::new(0)], &[], 2.0);
+    let k = w.keys()[0];
+    w.send(&tab());
+    w.send(&[key(NamedKey::Space, true, true)]);
+    assert_eq!(w.state(k, true), State::Idle, "a repeat alone");
+    w.send(&[key(NamedKey::Space, false, false)]);
+    assert_eq!(w.clicks(), Vec::<u32>::new());
+    w.send(&[key(NamedKey::Space, true, false)]);
+    w.send(&[key(NamedKey::Space, true, true)]);
+    assert_eq!(w.state(k, true), State::Pressed, "held, then repeated");
+    w.send(&[key(NamedKey::Space, false, false)]);
+    assert_eq!(w.clicks(), [0], "the control: held, it fires");
+}
+
+/// Space held while Tab moves the focus lets the press go: neither key
+/// fires on its up.
+#[test]
+fn space_held_while_the_focus_moves_fires_nothing() {
+    let mut w = Window::new(&THEME, &[Spec::new(0), Spec::new(1)], &[], 2.0);
+    let k = w.keys();
+    w.send(&tab());
+    w.send(&[key(NamedKey::Space, true, false)]);
+    assert_eq!(w.state(k[0], true), State::Pressed);
+    w.send(&tab());
+    assert_eq!(w.phases.focused(), Some(k[1]));
+    assert_eq!(w.state(k[0], true), State::Idle, "the focus took the press");
+    w.send(&[key(NamedKey::Space, false, false)]);
+    assert_eq!(w.state(k[1], true), State::Idle);
+    assert_eq!(w.clicks(), Vec::<u32>::new());
+    w.send(&[key(NamedKey::Space, true, false)]);
+    w.send(&[key(NamedKey::Space, false, false)]);
+    assert_eq!(w.clicks(), [1], "the control: a whole Space fires");
+}
+
+/// The interaction rules alone, event by event: a cancel and a focus loss
+/// let a held Space go, each saying the look changed, and the up after
+/// either activates nothing.
+#[test]
+fn a_cancel_or_a_focus_loss_lets_space_go() {
+    let size = Size::new(10.0, 10.0);
+    let space = |pressed| Event::Key {
+        key: Key::Named(NamedKey::Space),
+        pressed,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+        text: "",
+        command: None,
+    };
+    for letting_go in [Event::Cancel, Event::FocusLost] {
+        let mut i = Interaction::default();
+        assert!(i.event(&space(true), true, size).changed);
+        assert_eq!(i.state(true), State::Pressed);
+        let out = i.event(&letting_go, true, size);
+        assert!(out.changed, "{letting_go:?}");
+        assert_eq!(i.state(true), State::Idle, "{letting_go:?}");
+        assert!(
+            !i.event(&space(false), true, size).activate,
+            "{letting_go:?}"
+        );
+    }
+    let mut i = Interaction::default();
+    let _ = i.event(&space(true), true, size);
+    assert!(
+        i.event(&space(false), true, size).activate,
+        "the control: Space down and up activates"
+    );
+}
+
+/// A disabled key takes its primary press, so a clickable ancestor gets
+/// none of it: the down, a drag's start, a long press, the up and the
+/// click, each handled with no press, capture or activation. Another
+/// button's down still goes on up. The control: an enabled key's click
+/// goes on up.
+#[test]
+fn a_disabled_key_keeps_its_press_from_its_ancestors() {
+    let size = Size::new(10.0, 10.0);
+    let at = Point::new(5.0, 5.0);
+    let (primary, modifiers) = (Pointer::Primary, Modifiers::NONE);
+    let click = Event::Click {
+        button: primary,
+        at,
+        count: 1,
+        modifiers,
+    };
+    let press = [
+        Event::Down {
+            button: primary,
+            at,
+            modifiers,
+        },
+        Event::DragStart {
+            button: primary,
+            from: at,
+            at,
+        },
+        Event::LongPress {
+            button: primary,
+            at,
+        },
+        Event::Up {
+            button: primary,
+            at,
+            modifiers,
+        },
+        click,
+    ];
+    let mut i = Interaction::default();
+    for event in &press {
+        let out = i.event(event, false, size);
+        assert_eq!(out.handled, Handled::Yes, "{event:?}");
+        assert!(!out.capture && !out.activate, "{event:?}");
+        assert_eq!(i.state(false), State::Disabled, "{event:?}");
+    }
+    let secondary = Event::Down {
+        button: Pointer::Secondary,
+        at,
+        modifiers,
+    };
+    assert_eq!(i.event(&secondary, false, size).handled, Handled::No);
+    assert_eq!(
+        Interaction::default().event(&click, true, size).handled,
+        Handled::No,
+        "the control: an enabled key's click goes on up"
+    );
+}
+
+/// Another button neither presses nor fires; the control: the primary
+/// does.
+#[test]
+fn another_button_neither_presses_nor_fires() {
+    let mut w = Window::new(&THEME, &[Spec::new(0)], &[], 2.0);
+    let k = w.keys()[0];
+    let at = w.at(k, 0.5, 0.5);
+    w.send(&[move_to(at)]);
+    for button in [Pointer::Secondary, Pointer::Middle] {
+        w.send(&[down_with(at, button)]);
+        assert_eq!(w.state(k, true), State::Hover, "{button:?}");
+        w.send(&[up_with(at, button)]);
+    }
+    assert_eq!(w.clicks(), Vec::<u32>::new());
+    w.send(&click(at));
+    assert_eq!(w.clicks(), [0], "the control");
+}
+
+/// A press held across a disable and an enable, a frame each, is let go:
+/// the key shows its hover, and the up activates nothing. The control: a
+/// press that stays enabled fires.
+#[test]
+fn a_press_held_across_a_disable_does_not_fire() {
+    let mut w = Window::new(&THEME, &[Spec::new(0)], &[], 2.0);
+    let k = w.keys()[0];
+    let at = w.at(k, 0.5, 0.5);
+    w.send(&[move_to(at), down(at)]);
+    assert_eq!(w.state(k, true), State::Pressed);
+    w.set_keys(&[Spec::new(0).enabled(false)]);
+    w.set_keys(&[Spec::new(0)]);
+    assert_eq!(w.state(k, true), State::Hover, "let go while disabled");
+    w.send(&[up(at)]);
+    assert_eq!(w.clicks(), Vec::<u32>::new());
+    w.send(&[down(at)]);
+    w.set_keys(&[Spec::new(0)]);
+    w.send(&[up(at)]);
+    assert_eq!(w.clicks(), [0], "the control: no disable between");
+}
+
+/// A key under a root that was given no look stops at its first Paint,
+/// saying how to give one.
+#[test]
+#[should_panic(expected = "install one with `Theme::install`")]
+fn a_key_with_no_theme_says_how_to_install_one() {
+    let _ = Window::bare(&THEME, &[Spec::new(0)]);
+}
+
+/// A component the window's root does not show.
+#[derive(PartialEq)]
+struct Elsewhere;
+
+impl Component for Elsewhere {
+    fn view(&self, _rd: &Rd<'_, lane::Build>, _ui: &mut Ui<'_>) {}
+}
+
+/// `Root::set_look` names the root's component: another type is refused.
+/// The same look again rebuilds nothing; a new one rebuilds the root's
+/// view.
+#[test]
+fn setting_the_roots_look_rebuilds_only_on_a_change() {
+    let mut w = Window::new(&THEME, &[Spec::new(0)], &[], 2.0);
+    let before = look(&w);
+    assert!(!Root::<Elsewhere>::set_look(&mut w.phases.lease(), before));
+    assert!(Root::<common::Screen>::set_look(
+        &mut w.phases.lease(),
+        before
+    ));
+    assert_eq!(w.frame().lane(BUILD), 0, "the same look");
+    let again = {
+        let mut lease = w.phases.lease();
+        let again = THEME.install(&mut lease);
+        assert!(Root::<common::Screen>::set_look(&mut lease, again));
+        again
+    };
+    assert_ne!(again, before, "a second install is a new scope");
+    assert!(
+        w.frame().lane(BUILD) >= 1,
+        "the control: a new look rebuilds"
+    );
+    assert_eq!(look(&w), again);
+}
+
 /// The ring shows for keyboard focus only: a click focuses without it, a
 /// Tab shows it, and a pointer down on the focused key clears it. The
 /// program's focus follows the core's advice (`visible`), never the
@@ -136,26 +387,29 @@ fn enter_and_space_activate_the_focused_key() {
 #[test]
 fn the_ring_follows_keyboard_focus() {
     let keys = [Spec::new(0), Spec::new(1)];
-    let mut w = Window::new(THEME, &keys, &[], 2.0);
+    let mut w = Window::new(&THEME, &keys, &[], 2.0);
     let k = w.keys();
     let (a, b) = (w.at(k[0], 0.5, 0.5), w.at(k[1], 0.5, 0.5));
     w.send(&click(a));
     assert_eq!(w.phases.focused(), Some(k[0]), "a click focuses");
     assert!(!w.interaction(k[0]).ring(true), "with no ring");
-    assert_eq!(w.quads(k[0]).len(), m1_count(Finish::Neutral, State::Hover));
+    assert_eq!(
+        w.quads(k[0]).len(),
+        flat_count(Finish::Neutral, State::Hover)
+    );
     w.send(&tab());
     assert_eq!(w.phases.focused(), Some(k[1]));
     assert!(w.interaction(k[1]).ring(true));
     assert_eq!(
         w.quads(k[1]).len(),
-        m1_count(Finish::Neutral, State::Idle) + 1,
+        flat_count(Finish::Neutral, State::Idle) + 1,
         "the ring"
     );
     w.send(&[move_to(b), down(b)]);
     assert!(!w.interaction(k[1]).ring(true), "a pointer down clears it");
     assert_eq!(
         w.quads(k[1]).len(),
-        m1_count(Finish::Neutral, State::Pressed)
+        flat_count(Finish::Neutral, State::Pressed)
     );
     w.send(&[up(b)]);
     assert_eq!(w.clicks(), [0, 1]);
@@ -178,7 +432,7 @@ fn the_ring_follows_keyboard_focus() {
     w.frame();
     assert_eq!(
         w.quads(k[1]).len(),
-        m1_count(Finish::Neutral, State::Hover) + 1,
+        flat_count(Finish::Neutral, State::Hover) + 1,
         "drawn"
     );
 }
@@ -187,12 +441,15 @@ fn the_ring_follows_keyboard_focus() {
 /// disabling a held key lets its press go, so its up does not fire.
 #[test]
 fn a_disabled_key_never_fires() {
-    let mut w = Window::new(THEME, &[Spec::new(0).enabled(false)], &[], 2.0);
+    let mut w = Window::new(&THEME, &[Spec::new(0).enabled(false)], &[], 2.0);
     let k = w.keys()[0];
     let at = w.at(k, 0.5, 0.5);
     w.send(&[move_to(at), down(at)]);
     assert_eq!(w.state(k, false), State::Disabled);
-    assert_eq!(w.quads(k).len(), m1_count(Finish::Neutral, State::Disabled));
+    assert_eq!(
+        w.quads(k).len(),
+        flat_count(Finish::Neutral, State::Disabled)
+    );
     w.send(&[up(at), key(NamedKey::Enter, true, false)]);
     assert_eq!(w.clicks(), Vec::<u32>::new());
     w.set_keys(&[Spec::new(0)]);
@@ -211,7 +468,7 @@ fn a_disabled_key_never_fires() {
 /// finish change rebuilds the screen and repaints the key.
 #[test]
 fn hover_and_press_repaint_the_key_alone() {
-    let mut w = Window::new(THEME, &[Spec::new(0), Spec::new(1)], &[], 2.0);
+    let mut w = Window::new(&THEME, &[Spec::new(0), Spec::new(1)], &[], 2.0);
     let k = w.keys()[0];
     let at = w.at(k, 0.5, 0.5);
     let lanes = |v: kui_core::visits::Visits| [v.lane(BUILD), v.lane(MEASURE), v.lane(PAINT)];
@@ -230,7 +487,7 @@ fn hover_and_press_repaint_the_key_alone() {
 #[test]
 fn the_cursor_says_whether_a_key_takes_the_click() {
     let keys = [Spec::new(0), Spec::new(1).enabled(false)];
-    let mut w = Window::new(THEME, &keys, &[], 2.0);
+    let mut w = Window::new(&THEME, &keys, &[], 2.0);
     let k = w.keys();
     let _ = take_cursor(&mut w);
     w.send(&[move_to(w.at(k[0], 0.5, 0.5))]);
@@ -251,18 +508,22 @@ fn the_cursor_says_whether_a_key_takes_the_click() {
 
 /// Every key reserves its part's cap and the ring's, whatever its finish
 /// or state, and draws within it: a state or finish change never grows a
-/// buffer (A26).
+/// buffer.
 #[test]
 fn the_reserve_is_the_largest_list_not_a_sum() {
     let reserve =
         RecordReserve::NONE.records(KindId::Quad, Part::Key.cap() + Part::FocusRing.cap());
-    assert_eq!(Part::Key.cap() + Part::FocusRing.cap(), 6, "Soft Rubber §3");
+    assert_eq!(
+        Part::Key.cap() + Part::FocusRing.cap(),
+        6,
+        "five layers and the ring"
+    );
     let keys = [
         Spec::new(0),
         Spec::new(1).finish(Finish::Primary),
         Spec::new(2).enabled(false),
     ];
-    let mut w = Window::new(THEME, &keys, &[], 2.0);
+    let mut w = Window::new(&THEME, &keys, &[], 2.0);
     let k = w.keys();
     let reserves = |w: &Window| -> Vec<RecordReserve> {
         k.iter()
@@ -283,16 +544,20 @@ fn the_reserve_is_the_largest_list_not_a_sum() {
         assert!(w.kinds(n).iter().all(|&kind| kind == KindId::Quad));
         assert!(w.quads(n).len() <= 6);
     }
+    let stats = w.phases.paint_stats();
+    assert_eq!(stats.over_reserve, 0, "a Paint drew past its reserve");
+    assert_eq!(stats.chunk_moves, 0, "a key's chunk moved");
+    assert!(stats.paints > 0, "the control: the keys painted");
 }
 
-/// Soft Rubber at M1: each state's records are its outer shadows and its
-/// face, flat at the gradient's first stop, in palette slots of the
-/// root's look; the Primary dome's face is bordered with its rim. No
+/// Soft Rubber as drawn today: each state's records are its outer shadows
+/// and its face, flat at the gradient's first stop, in palette slots of
+/// the root's look; the Primary dome's face is bordered with its rim. No
 /// record names a literal colour.
 #[test]
-fn rubber_draws_its_recipes_at_m1() {
+fn rubber_draws_its_recipes_flat() {
     let keys = [Spec::new(0), Spec::new(1).finish(Finish::Primary)];
-    let mut w = Window::new(THEME, &keys, &[], 2.0);
+    let mut w = Window::new(&THEME, &keys, &[], 2.0);
     let look = look(&w);
     let k = w.keys();
     let face = |quads: &[QuadRec]| *quads.last().expect("a face");
@@ -349,7 +614,7 @@ fn rubber_draws_its_recipes_at_m1() {
 }
 
 /// The pixels kui-oracle rasterizes from the records, at 1x, 2x and 1.5x:
-/// each state's face is its token's colour (flat at M1), the ring is
+/// each state's face is its token's colour (flat, for now), the ring is
 /// `Accent` between 2 and 4 points outside the key focused by Tab and
 /// absent elsewhere, an idle key casts its drop below and right, and a
 /// held one casts none.
@@ -362,7 +627,7 @@ fn the_keys_pixels_at_three_scales() {
             Spec::new(1).finish(Finish::Primary),
             Spec::new(2).enabled(false),
         ];
-        let mut w = Window::new(THEME, &keys, &[], scale);
+        let mut w = Window::new(&THEME, &keys, &[], scale);
         let k = w.keys();
         let centre = |w: &Window, n| w.at(n, 0.5, 0.5);
         let ring_at = |w: &Window, n| {
@@ -456,69 +721,72 @@ fn the_keys_pixels_at_three_scales() {
 /// Incremental equals fresh for the root look, key button in every state:
 /// after each step, a fresh window from the same keys, given the input
 /// that brings it to the same interaction, holds the same records, rows
-/// and palette.
+/// and palette. Each step changes what the window holds, so no step is
+/// compared with the same contents as the one before.
 #[test]
 fn incremental_equals_fresh_for_the_root_look() {
+    /// Check `live` against a fresh window after `step`, and that the step
+    /// changed its contents from `last`'s.
+    fn check(live: &Window, keys: &[Spec], inputs: &[Input], step: &str, last: &mut Contents) {
+        let mut fresh = Window::new(&THEME, keys, &[], 2.0);
+        if !inputs.is_empty() {
+            fresh.send(inputs);
+        }
+        let now = live.contents();
+        assert!(now == fresh.contents(), "step {step}: the windows differ");
+        assert!(now != *last, "step {step}: nothing changed");
+        *last = now;
+    }
     let mut keys = vec![
         Spec::new(0),
         Spec::new(1).finish(Finish::Primary),
         Spec::new(2).finish(Finish::SmokedEmerald),
         Spec::new(3).enabled(false),
     ];
-    let mut live = Window::new(THEME, &keys, &[], 2.0);
+    let mut live = Window::new(&THEME, &keys, &[], 2.0);
     let k = live.keys();
-    let c0 = live.at(k[0], 0.5, 0.5);
-    let check = |live: &Window, keys: &[Spec], inputs: &[Input], step: &str| {
-        let mut fresh = Window::new(THEME, keys, &[], 2.0);
-        if !inputs.is_empty() {
-            fresh.send(inputs);
-        }
-        assert!(
-            live.contents() == fresh.contents(),
-            "step {step}: the windows differ"
-        );
-    };
+    let (c0, c1) = (live.at(k[0], 0.5, 0.5), live.at(k[1], 0.5, 0.5));
     let [tab_down, tab_up] = tab();
-    check(&live, &keys, &[], "idle");
+    let mut last = (Vec::new(), Vec::new(), Vec::new());
+    check(&live, &keys, &[], "idle", &mut last);
     live.send(&[move_to(c0)]);
-    check(&live, &keys, &[move_to(c0)], "hover");
+    check(&live, &keys, &[move_to(c0)], "hover", &mut last);
     live.send(&[down(c0)]);
-    check(&live, &keys, &[move_to(c0), down(c0)], "pressed");
+    check(&live, &keys, &[move_to(c0), down(c0)], "pressed", &mut last);
     live.send(&[up(c0)]);
-    check(&live, &keys, &[move_to(c0)], "released");
+    check(&live, &keys, &[move_to(c0)], "released", &mut last);
     live.send(&tab());
     let to_k1 = [move_to(c0), tab_down, tab_up, tab_down, tab_up];
-    check(&live, &keys, &to_k1, "the ring on the dome");
+    check(&live, &keys, &to_k1, "the ring on the dome", &mut last);
     live.send(&[key(NamedKey::Space, true, false)]);
     let mut held = to_k1.to_vec();
     held.push(key(NamedKey::Space, true, false));
-    check(&live, &keys, &held, "the dome held by Space");
+    check(&live, &keys, &held, "the dome held by Space", &mut last);
     live.send(&[key(NamedKey::Space, false, false)]);
-    check(&live, &keys, &to_k1, "Space let go");
+    check(&live, &keys, &to_k1, "Space let go", &mut last);
     keys[0] = keys[0].enabled(false);
     live.set_keys(&keys);
-    check(
-        &live,
-        &keys,
-        &[move_to(c0), tab_down, tab_up],
-        "hovered, then disabled",
-    );
+    let hovered = [move_to(c0), tab_down, tab_up];
+    check(&live, &keys, &hovered, "hovered, then disabled", &mut last);
     keys[1] = keys[1].finish(Finish::SmokedCrimson);
     live.set_keys(&keys);
-    check(
-        &live,
-        &keys,
-        &[move_to(c0), tab_down, tab_up],
-        "a finish change",
-    );
+    check(&live, &keys, &hovered, "a finish change", &mut last);
     live.send(&[leave()]);
     keys[0] = keys[0].enabled(true);
     live.set_keys(&keys);
-    check(
-        &live,
-        &keys,
-        &[tab_down, tab_up, tab_down, tab_up],
-        "enabled again",
-    );
+    let two_tabs = [tab_down, tab_up, tab_down, tab_up];
+    check(&live, &keys, &two_tabs, "enabled again", &mut last);
+    keys[1] = keys[1].finish(Finish::Primary);
+    live.set_keys(&keys);
+    check(&live, &keys, &two_tabs, "the dome again, ringed", &mut last);
+    // A lease's ask from outside a handler lands at the next dispatch.
+    live.phases.lease().focus(None);
+    live.send(&[]);
+    check(&live, &keys, &[], "no focus", &mut last);
+    live.send(&[move_to(c1)]);
+    check(&live, &keys, &[move_to(c1)], "the dome hovered", &mut last);
+    keys[1] = keys[1].enabled(false);
+    live.set_keys(&keys);
+    check(&live, &keys, &[move_to(c1)], "the dome disabled", &mut last);
     assert_eq!(live.clicks(), [0, 1]);
 }

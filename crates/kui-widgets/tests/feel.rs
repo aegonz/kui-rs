@@ -1,22 +1,26 @@
-//! No literal geometry: two probe feels, each with its own value in every
-//! field the M1 interpreter draws (each corner's radius, the border's
+//! No literal geometry: probe feels, each with its own value in every
+//! field the interpreter draws today (each corner's radius, the border's
 //! width and colour, every shadow's offset, blur, spread and colour, the
-//! face's colour, the ring's growth, width and colour, the layout's
-//! insets and least size), and a recipe per finish.
+//! face's colour, flat or a gradient's first stop, the ring's growth,
+//! width and colour, the layout's insets and least size), a recipe per
+//! finish and a ring per finish.
 //!
 //! Every part, finish and state, with and without the ring, is drawn
-//! through a swatch under both: its records must be exactly the active
+//! through a swatch under each: its records must be exactly the active
 //! probe's (built here from the recipe as the paint verbs document them),
-//! and each must differ between the probes in every field the recipe
-//! gives, so a field a widget ignores or overrides shows. The layout is
-//! read through a key measured loose. Inner shadows draw nothing at M1;
-//! the press and the motions are not drawn before S-anim, and the ink not
-//! before W1a-3's labels: those fields stay untested here.
+//! and each must differ between two probes in every field the recipe
+//! gives, so a field the interpreter ignores or overrides shows. The key
+//! button is driven through its states under each probe and its records
+//! checked the same way, so a field the widget changes shows too; its
+//! layout is read through a key measured loose. Inner shadows, the press,
+//! the motions and the ink are not drawn yet: those fields stay untested
+//! here.
 
 mod common;
 
-use common::{H, Spec, Swatch, W, Window};
+use common::{H, Spec, Swatch, W, Window, down, leave, move_to, tab, up};
 use kui_core::layout::{EdgeInsets, Size};
+use kui_core::node::NodeId;
 use kui_core::paint::CornerRadii;
 use kui_records::{Paint, QuadRec, QuadVariant, Record, RowIndex, flags};
 use kui_widgets::feel::{
@@ -51,10 +55,14 @@ const fn look(s: f32, base: usize, state: usize) -> [Layer; 5] {
     [
         Layer::Outer(shade(s, k, token(b, 0))),
         Layer::Outer(shade(-s, k + 1.0, token(b, 1))),
-        Layer::Face(Fill::Gradient {
-            angle: 10.0 * s + k,
-            from: token(b, 2),
-            to: token(b, 3),
+        Layer::Face(if state % 2 == 1 {
+            Fill::Flat(token(b, 2))
+        } else {
+            Fill::Gradient {
+                angle: 10.0 * s + k,
+                from: token(b, 2),
+                to: token(b, 3),
+            }
         }),
         Layer::Inner(shade(s, -k, token(b, 4))),
         Layer::Inner(shade(-s, -k, token(b, 5))),
@@ -146,30 +154,49 @@ macro_rules! probe {
             static K1: Recipe = recipe($seeds[1], $base + 20, &L1, &LAYOUT, $clear);
             static K2: Recipe = recipe($seeds[2], $base + 40, &L2, &LAYOUT, $clear);
             static K3: Recipe = recipe($seeds[3], $base + 60, &L3, &LAYOUT, $clear);
-            static RING_LAYERS: [Layer; 1] = [Layer::Ring {
-                grow: $grow,
-                width: $width,
-                token: token($base + 9, 0),
-            }];
-            static RING: Recipe = super::ring_recipe(&RING_LAYERS, $base);
+            static R0: [Layer; 1] = super::ring($grow, $width, $base + 9, 0);
+            static R1: [Layer; 1] = super::ring($grow, $width, $base + 9, 1);
+            static R2: [Layer; 1] = super::ring($grow, $width, $base + 9, 2);
+            static R3: [Layer; 1] = super::ring($grow, $width, $base + 9, 3);
+            static G0: Recipe = super::ring_recipe(&R0, $seeds[0], $base);
+            static G1: Recipe = super::ring_recipe(&R1, $seeds[1], $base + 1);
+            static G2: Recipe = super::ring_recipe(&R2, $seeds[2], $base + 2);
+            static G3: Recipe = super::ring_recipe(&R3, $seeds[3], $base + 3);
             pub static FEEL: Feel = Feel {
                 name: stringify!($feel),
-                recipes: [[&K0, &K1, &K2, &K3], [&RING; FINISHES]],
+                recipes: [[&K0, &K1, &K2, &K3], [&G0, &G1, &G2, &G3]],
             };
             const _: () = assert!(FEEL.fits());
         }
     };
 }
 
-/// A probe's focus ring recipe over `layers`.
-const fn ring_recipe(layers: &'static [Layer], base: usize) -> Recipe {
+/// A probe's ring for finish `f`: its growth, width and colour moved by
+/// the finish.
+const fn ring(grow: f32, width: f32, base: usize, f: usize) -> [Layer; 1] {
+    let f32_f = f as f32;
+    [Layer::Ring {
+        grow: grow + 0.25 * f32_f,
+        width: width + 0.25 * f32_f,
+        token: token(base, 3 * f),
+    }]
+}
+
+/// A probe's focus ring recipe over `layers`, its own corners moved by
+/// `s` (drawn when the ring is drawn as a part of its own).
+const fn ring_recipe(layers: &'static [Layer], s: f32, base: usize) -> Recipe {
     let state = StateLook {
         border: Token::Clear,
         ink: token(base, 0),
         layers,
     };
     Recipe {
-        radius: CornerRadii::ZERO,
+        radius: CornerRadii {
+            top_left: 1.0 + s,
+            top_right: 1.5 + s,
+            bottom_right: 2.0 + s,
+            bottom_left: 2.5 + s,
+        },
         border_w: 0.0,
         states: [state; STATES],
         layout: &RING_LAYOUT,
@@ -214,12 +241,32 @@ probe!(
     2.5
 );
 
+// Probe C: rings that reach into the part (wider than they grow), drawn
+// after the part's layers so the face does not hide them.
+probe!(
+    probe_c,
+    60,
+    [2.0, 2.25, 2.5, 2.75],
+    0b01_0101,
+    Layout {
+        insets: EdgeInsets {
+            top: 5.0,
+            right: 6.0,
+            bottom: 7.0,
+            left: 8.0,
+        },
+        min: Size::new(20.0, 20.0),
+    },
+    0.5,
+    2.0
+);
+
 fn theme(feel: &'static Feel) -> Theme {
     Theme::new(Scheme::DARK_TITANIUM, Palette::PERSIMMON, feel)
 }
 
-/// Every swatch: each part's recipe in each finish and state, with the
-/// ring and without.
+/// Every swatch: the key's recipe in each finish and state, with the
+/// ring and without, and each finish's ring drawn as a part of its own.
 fn swatches() -> Vec<Swatch> {
     let mut out = Vec::new();
     for finish in Finish::ALL {
@@ -233,15 +280,50 @@ fn swatches() -> Vec<Swatch> {
                 });
             }
         }
+        out.push(Swatch {
+            part: Part::FocusRing,
+            finish,
+            state: State::Idle,
+            ring: false,
+        });
     }
     out
+}
+
+/// The ring quad `width` wide whose outer edge is `grow` outside `rect`,
+/// its rounded corners grown and its square ones kept.
+fn ring_quad(
+    look: Look,
+    rect: [f32; 4],
+    radii: CornerRadii,
+    (grow, width, token): (f32, f32, Token),
+    row: RowIndex,
+) -> QuadRec {
+    let round = |r: f32| if r > 0.0 { r + grow } else { 0.0 };
+    let r = CornerRadii {
+        top_left: round(radii.top_left),
+        top_right: round(radii.top_right),
+        bottom_right: round(radii.bottom_right),
+        bottom_left: round(radii.bottom_left),
+    };
+    let grown = [
+        rect[0] - grow,
+        rect[1] - grow,
+        rect[2] + grow,
+        rect[3] + grow,
+    ];
+    QuadRec::new(grown, Paint::CLEAR, row)
+        .with_corner_radii(r)
+        .with_common_flags(flags::SNAP)
+        .with_border(look.paint(token), width)
 }
 
 /// What `recipe` draws in `state` over a box at `origin`, `ring` around
 /// it, as the paint verbs document their records: the outer shadows
 /// unsnapped, the ring a snapped clear quad bordered inward and recorded
-/// before the face, the face snapped and bordered unless its border is
-/// `Clear`; the inner shadows nothing at M1.
+/// before the face when it lies outside the box (else after every layer),
+/// the face snapped, flat at its first stop and bordered unless its
+/// border is `Clear`; the inner shadows nothing yet.
 fn expected(
     look: Look,
     recipe: &Recipe,
@@ -254,30 +336,22 @@ fn expected(
     let radii = recipe.radius;
     let st = recipe.look(state);
     let mut out = Vec::new();
-    let mut ring = ring;
     let ring_quads = |ring: &Recipe, out: &mut Vec<QuadRec>| {
         for layer in ring.look(State::Idle).layers {
             if let Layer::Ring { grow, width, token } = *layer {
-                let r = CornerRadii {
-                    top_left: radii.top_left + grow,
-                    top_right: radii.top_right + grow,
-                    bottom_right: radii.bottom_right + grow,
-                    bottom_left: radii.bottom_left + grow,
-                };
-                let grown = [
-                    rect[0] - grow,
-                    rect[1] - grow,
-                    rect[2] + grow,
-                    rect[3] + grow,
-                ];
-                out.push(
-                    QuadRec::new(grown, Paint::CLEAR, row)
-                        .with_corner_radii(r)
-                        .with_common_flags(flags::SNAP)
-                        .with_border(look.paint(token), width),
-                );
+                out.push(ring_quad(look, rect, radii, (grow, width, token), row));
             }
         }
+    };
+    let outside = |ring: &Recipe| {
+        ring.look(State::Idle)
+            .layers
+            .iter()
+            .all(|l| matches!(*l, Layer::Ring { grow, width, .. } if width <= grow))
+    };
+    let (mut under, over) = match ring {
+        Some(r) if outside(r) => (Some(r), None),
+        r => (None, r),
     };
     for layer in st.layers {
         match *layer {
@@ -294,12 +368,10 @@ fn expected(
                 );
             }
             Layer::Face(fill) => {
-                if let Some(r) = ring.take() {
+                if let Some(r) = under.take() {
                     ring_quads(r, &mut out);
                 }
-                let Fill::Gradient { from, .. } = fill else {
-                    panic!("the probes' faces are gradients")
-                };
+                let (Fill::Flat(from) | Fill::Gradient { from, .. }) = fill;
                 let face = QuadRec::new(rect, look.paint(from), row)
                     .with_corner_radii(radii)
                     .with_common_flags(flags::SNAP);
@@ -310,8 +382,14 @@ fn expected(
                 });
             }
             Layer::Inner(_) => {}
+            Layer::Ring { grow, width, token } => {
+                out.push(ring_quad(look, rect, radii, (grow, width, token), row));
+            }
             _ => panic!("the probes draw no other layer"),
         }
+    }
+    if let Some(r) = under.or(over) {
+        ring_quads(r, &mut out);
     }
     out
 }
@@ -319,7 +397,7 @@ fn expected(
 /// Each swatch's records under `feel`, with what the probe says they are.
 fn drawn(feel: &'static Feel) -> Vec<(Swatch, Vec<QuadRec>, Vec<QuadRec>)> {
     let list = swatches();
-    let w = Window::new(theme(feel), &[], &list, 1.0);
+    let w = Window::new(&theme(feel), &[], &list, 1.0);
     let look = w
         .phases
         .body::<Root<common::Screen>>(w.phases.root())
@@ -346,11 +424,90 @@ fn drawn(feel: &'static Feel) -> Vec<(Swatch, Vec<QuadRec>, Vec<QuadRec>)> {
 /// Every record is the active probe's, under both probes.
 #[test]
 fn every_record_is_the_probes() {
-    for feel in [&probe_a::FEEL, &probe_b::FEEL] {
+    for feel in [&probe_a::FEEL, &probe_b::FEEL, &probe_c::FEEL] {
         for (swatch, got, want) in drawn(feel) {
             assert_eq!(got, want, "{}: {swatch:?}", feel.name);
-            let m1 = 2 + 1 + usize::from(swatch.ring);
-            assert_eq!(got.len(), m1, "M1: two outer shadows, the face, the ring");
+            let drawn_now = match swatch.part {
+                Part::Key => 2 + 1 + usize::from(swatch.ring),
+                Part::FocusRing => 1,
+            };
+            assert_eq!(
+                got.len(),
+                drawn_now,
+                "two outer shadows, the face, the ring"
+            );
+        }
+    }
+}
+
+/// Each finish's key button, driven through its states under `feel`:
+/// what it is, its records, and what the probe says they are.
+fn keys_drawn(feel: &'static Feel) -> Vec<(String, Vec<QuadRec>, Vec<QuadRec>)> {
+    // An enabled and a disabled key per finish.
+    let specs: Vec<Spec> = (0..FINISHES)
+        .flat_map(|f| {
+            let finish = Finish::ALL[f];
+            [
+                Spec::new(2 * f as u32).finish(finish),
+                Spec::new(2 * f as u32 + 1).finish(finish).enabled(false),
+            ]
+        })
+        .collect();
+    let mut w = Window::new(&theme(feel), &specs, &[], 1.0);
+    let keys = w.keys();
+    let mut out = Vec::new();
+    let mut check = |w: &Window, key: NodeId, f: usize, state: State, ring: bool| {
+        let finish = Finish::ALL[f];
+        let got = w.quads(key);
+        let row = RowIndex::new(got.first().map_or(0, Record::row)).expect("a row");
+        let [x0, y0, _, _] = w.bounds(key);
+        let look = w
+            .phases
+            .body::<Root<common::Screen>>(w.phases.root())
+            .expect("the root")
+            .look();
+        let recipe = feel.recipe(Part::Key, finish);
+        let ring = ring.then(|| feel.recipe(Part::FocusRing, finish));
+        let want = expected(look, recipe, state, ring, [x0, y0], row);
+        let what = format!("{} {finish:?} {state:?} ring {}", feel.name, ring.is_some());
+        out.push((what, got, want));
+    };
+    for f in 0..FINISHES {
+        check(&w, keys[2 * f], f, State::Idle, false);
+        check(&w, keys[2 * f + 1], f, State::Disabled, false);
+    }
+    for f in 0..FINISHES {
+        let key = keys[2 * f];
+        let at = w.at(key, 0.5, 0.5);
+        w.send(&[move_to(at)]);
+        check(&w, key, f, State::Hover, false);
+        w.send(&[down(at)]);
+        check(&w, key, f, State::Pressed, false);
+        w.send(&[up(at)]);
+    }
+    w.send(&[leave()]);
+    w.phases.lease().focus(None);
+    w.frame();
+    for f in 0..FINISHES {
+        w.send(&tab());
+        let key = keys[2 * f];
+        assert_eq!(w.phases.focused(), Some(key), "Tab skips the disabled keys");
+        check(&w, key, f, State::Idle, true);
+    }
+    out
+}
+
+/// The key button draws exactly the active probe's records in every
+/// finish and in each state it reaches (idle, hover, pressed, disabled,
+/// the ring): a field the widget changes, or a ring of another finish,
+/// shows here.
+#[test]
+fn every_key_record_is_the_probes() {
+    for feel in [&probe_a::FEEL, &probe_b::FEEL, &probe_c::FEEL] {
+        let drawn = keys_drawn(feel);
+        assert_eq!(drawn.len(), 5 * FINISHES);
+        for (what, got, want) in drawn {
+            assert_eq!(got, want, "{what}");
         }
     }
 }
@@ -388,6 +545,11 @@ fn every_field_moves_the_records() {
                 }
                 Some(QuadVariant::Rect) => {
                     assert_ne!(qa.fill(), qb.fill(), "{what}: face colour");
+                    if qa.border_w > 0.0 && qb.border_w > 0.0 {
+                        // Both bordered: the colour and the width move.
+                        assert_ne!(qa.border(), qb.border(), "{what}: border colour");
+                        assert_ne!(qa.border_w, qb.border_w, "{what}: border width");
+                    }
                     assert!(
                         qa.border() != qb.border() || qa.border_w != qb.border_w,
                         "{what}: border"
@@ -407,7 +569,7 @@ fn the_layout_is_the_probes() {
         (&probe_a::FEEL, [50.0, 33.0]),
         (&probe_b::FEEL, [14.0 + 12.0, 11.0 + 13.0]),
     ] {
-        let mut w = Window::new(theme(feel), &[], &[], 1.0);
+        let mut w = Window::new(&theme(feel), &[], &[], 1.0);
         w.set_free(&[Spec::new(9), Spec::new(10).finish(Finish::Primary)]);
         for key in w.keys() {
             let [_, _, width, height] = w.phases.rect(key).expect("laid out");
@@ -416,31 +578,109 @@ fn the_layout_is_the_probes() {
     }
 }
 
-/// The built-in feel fits its parts' caps; a feel over a cap, or whose
-/// finishes differ in layout, does not.
+static ONE: [Layer; 1] = [Layer::Face(Fill::Flat(Token::Bg))];
+static SIX: [Layer; 6] = [Layer::Face(Fill::Flat(Token::Bg)); 6];
+static RING_ONE: [Layer; 1] = [Layer::Ring {
+    grow: 2.0,
+    width: 1.0,
+    token: Token::Accent,
+}];
+static RING_TWO: [Layer; 2] = [RING_ONE[0]; 2];
+static A: Recipe = with_layers(&ONE, &probe_a::LAYOUT);
+static B: Recipe = with_layers(&ONE, &probe_b::LAYOUT);
+static OVER: Recipe = with_layers(&SIX, &probe_a::LAYOUT);
+static R1: Recipe = with_layers(&RING_ONE, &RING_LAYOUT);
+static R2: Recipe = with_layers(&RING_TWO, &RING_LAYOUT);
+/// A face in a ring's layout: within the ring's cap and layout, so only
+/// its layer kind is wrong.
+static FACE: Recipe = with_layers(&ONE, &RING_LAYOUT);
+static FIT: Feel = Feel {
+    name: "fit",
+    recipes: [[&A; FINISHES], [&R1; FINISHES]],
+};
+static KEY_OVER: Feel = Feel {
+    name: "key over",
+    recipes: [[&A, &A, &OVER, &A], [&R1; FINISHES]],
+};
+static RING_OVER: Feel = Feel {
+    name: "ring over",
+    recipes: [[&A; FINISHES], [&R1, &R2, &R1, &R1]],
+};
+static SPLIT: Feel = Feel {
+    name: "split",
+    recipes: [[&A, &B, &A, &A], [&R1; FINISHES]],
+};
+static FACE_RING: Feel = Feel {
+    name: "face ring",
+    recipes: [[&A; FINISHES], [&R1, &R1, &R1, &FACE]],
+};
+
+/// The built-in feel fits; a feel with a key or a ring over its part's
+/// cap, a part whose finishes differ in layout, or a ring recipe that
+/// draws something other than a ring does not.
 #[test]
-fn a_feel_over_a_cap_or_split_in_layout_is_refused() {
+fn a_feel_over_a_cap_split_in_layout_or_with_a_face_for_a_ring_is_refused() {
     assert!(Feel::RUBBER.fits());
-    static SIX: [Layer; 6] = [Layer::Face(Fill::Flat(Token::Bg)); 6];
-    static OVER: Recipe = with_layers(&SIX, &probe_a::LAYOUT);
-    static OVER_FEEL: Feel = Feel {
-        name: "over",
-        recipes: [[&OVER; FINISHES], [&OVER; FINISHES]],
-    };
-    assert!(!OVER_FEEL.fits(), "six layers on a key");
-    static ONE: [Layer; 1] = [Layer::Face(Fill::Flat(Token::Bg))];
-    static A: Recipe = with_layers(&ONE, &probe_a::LAYOUT);
-    static B: Recipe = with_layers(&ONE, &probe_b::LAYOUT);
-    static SPLIT: Feel = Feel {
-        name: "split",
-        recipes: [[&A, &B, &A, &A], [&A; FINISHES]],
-    };
-    assert!(!SPLIT.fits(), "finishes split in layout");
-    static FIT: Feel = Feel {
-        name: "fit",
-        recipes: [[&A; FINISHES], [&A; FINISHES]],
-    };
     assert!(FIT.fits(), "the control");
+    assert!(!KEY_OVER.fits(), "six layers on a key");
+    assert!(!RING_OVER.fits(), "two rings on a focus ring");
+    assert!(!SPLIT.fits(), "finishes split in layout");
+    assert!(!FACE_RING.fits(), "a face on a focus ring");
+}
+
+/// Installing a feel that does not fit stops: its widgets would draw past
+/// their reserves on the frame path.
+#[test]
+#[should_panic(expected = "draws past a part's cap")]
+fn installing_a_feel_that_does_not_fit_stops() {
+    let _ = Window::new(&theme(&KEY_OVER), &[Spec::new(0)], &[], 1.0);
+}
+
+/// The control: the fitting feel installs and draws.
+#[test]
+fn installing_a_feel_that_fits_draws() {
+    let w = Window::new(&theme(&FIT), &[Spec::new(0)], &[], 1.0);
+    assert_eq!(w.quads(w.keys()[0]).len(), 1);
+}
+
+static SQUARE: Recipe = Recipe {
+    radius: CornerRadii {
+        top_left: 0.0,
+        top_right: 4.0,
+        bottom_right: 0.0,
+        bottom_left: 6.0,
+    },
+    ..with_layers(&ONE, &probe_a::LAYOUT)
+};
+static SQUARE_FEEL: Feel = Feel {
+    name: "square",
+    recipes: [[&SQUARE; FINISHES], [&R1; FINISHES]],
+};
+
+/// A ring grows a part's rounded corners and keeps its square ones
+/// square, as CSS's outline and the quad shader's spread do.
+#[test]
+fn a_ring_keeps_square_corners_square() {
+    let swatch = Swatch {
+        part: Part::Key,
+        finish: Finish::Neutral,
+        state: State::Idle,
+        ring: true,
+    };
+    let w = Window::new(&theme(&SQUARE_FEEL), &[], &[swatch], 1.0);
+    let node = w.swatches()[0];
+    let got = w.quads(node);
+    assert_eq!(got.len(), 2, "the ring, then the face");
+    let ring = got[0].radii_f32();
+    assert_eq!(
+        [ring[0], ring[2]],
+        [0.0, 0.0],
+        "the square corners: {ring:?}"
+    );
+    assert!(
+        ring[1] > 4.0 && ring[3] > 6.0,
+        "the rounded ones grew: {ring:?}"
+    );
 }
 
 const fn with_layers(layers: &'static [Layer], layout: &'static Layout) -> Recipe {

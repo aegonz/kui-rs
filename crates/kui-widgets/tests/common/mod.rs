@@ -203,7 +203,17 @@ pub struct Window {
 impl Window {
     /// A window of `keys` and `swatches` under `theme`, at `scale`, its
     /// first frame run.
-    pub fn new(theme: Theme, keys: &[Spec], swatches: &[Swatch], scale: f32) -> Self {
+    pub fn new(theme: &Theme, keys: &[Spec], swatches: &[Swatch], scale: f32) -> Self {
+        Self::make(theme, true, keys, swatches, scale)
+    }
+
+    /// A window of `keys` whose root keeps the bare look: no theme
+    /// installed, its first frame run.
+    pub fn bare(theme: &Theme, keys: &[Spec]) -> Self {
+        Self::make(theme, false, keys, &[], 1.0)
+    }
+
+    fn make(theme: &Theme, install: bool, keys: &[Spec], swatches: &[Swatch], scale: f32) -> Self {
         let config = Config {
             nodes: 256,
             rows: 64,
@@ -231,14 +241,16 @@ impl Window {
             .expect("the root")
             .component
             .0 = Some(st);
-        let look = theme.install(&mut lease);
-        assert!(Root::<Screen>::set_look(&mut lease, look), "a Root<Screen>");
+        if install {
+            let look = theme.install(&mut lease);
+            assert!(Root::<Screen>::set_look(&mut lease, look), "a Root<Screen>");
+        }
         let mut window = Self {
             phases,
             delta: FrameDelta::with_capacity(DELTA),
             pending: Pending::new(),
             st,
-            theme,
+            theme: *theme,
             scale,
             rows,
         };
@@ -266,11 +278,15 @@ impl Window {
 
     /// Set the keys, then a frame.
     pub fn set_keys(&mut self, keys: &[Spec]) -> Visits {
-        let keys = keys.to_vec();
+        self.stage_keys(keys.to_vec());
+        self.frame()
+    }
+
+    /// Set the keys to `keys`, for the next frame.
+    pub fn stage_keys(&mut self, keys: Vec<Spec>) {
         self.phases
             .lease()
             .update(self.st, |model, marks| model.keys.set(marks, keys));
-        self.frame()
     }
 
     /// Dispatch `inputs` in one batch, then a frame; the frame's visits.
@@ -443,7 +459,7 @@ impl Window {
             &Scene {
                 width: (WIDTH * self.scale).ceil() as u32,
                 height: (height * self.scale).ceil() as u32,
-                clear: PaletteEntry::from_color(self.theme.background()).rgba,
+                clear: PaletteEntry::from_color(self.theme.layer_background()).rgba,
                 palette: &palette,
                 rows: &rows,
                 dashes: &DashEntry::default_table(),
@@ -528,18 +544,28 @@ pub fn move_to(at: Point) -> Input {
 
 /// A primary down at `at`.
 pub fn down(at: Point) -> Input {
+    down_with(at, Pointer::Primary)
+}
+
+/// A primary up at `at`.
+pub fn up(at: Point) -> Input {
+    up_with(at, Pointer::Primary)
+}
+
+/// A down of `button` at `at`.
+pub fn down_with(at: Point, button: Pointer) -> Input {
     Input::Down {
-        button: Pointer::Primary,
+        button,
         at,
         modifiers: Modifiers::NONE,
         stamp: Stamp::at(Instant::now()),
     }
 }
 
-/// A primary up at `at`.
-pub fn up(at: Point) -> Input {
+/// An up of `button` at `at`.
+pub fn up_with(at: Point, button: Pointer) -> Input {
     Input::Up {
-        button: Pointer::Primary,
+        button,
         at,
         modifiers: Modifiers::NONE,
         stamp: Stamp::at(Instant::now()),
@@ -553,11 +579,16 @@ pub fn click(at: Point) -> [Input; 2] {
 
 /// Named key `key` going down (`pressed`) or up, a repeat or not.
 pub fn key(key: NamedKey, pressed: bool, repeat: bool) -> Input {
+    key_with(key, pressed, repeat, Modifiers::NONE)
+}
+
+/// Named key `key` going down (`pressed`) or up with `modifiers` held.
+pub fn key_with(key: NamedKey, pressed: bool, repeat: bool, modifiers: Modifiers) -> Input {
     Input::Key {
         key: Key::Named(key),
         pressed,
         repeat,
-        modifiers: Modifiers::NONE,
+        modifiers,
         text: Text::EMPTY,
         stamp: Stamp::at(Instant::now()),
     }
