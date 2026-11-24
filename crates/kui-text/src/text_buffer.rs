@@ -15,6 +15,16 @@ use kui_types::Size;
 
 const ELLIPSIS: &str = "...";
 
+/// What the ellipsis search gives [`TextBuffer::with_flags`] to shape.
+enum Ellipsized {
+    /// The whole text, and its shape when a probe made it at the width,
+    /// style and flags [`TextBuffer::with_flags`] shapes at.
+    Whole(Option<Buffer>),
+    /// A prefix ending in the ellipsis, or nothing when not even the
+    /// ellipsis fits: never the text itself.
+    Cut(String),
+}
+
 /// A shaped text buffer ready for rendering.
 ///
 /// Contains the shaped glyphs and layout information for a piece of text.
@@ -66,26 +76,26 @@ impl TextBuffer {
     ) -> Self {
         #[cfg(test)]
         crate::note_shape();
-        let display_text = match max_width.filter(|width| width.is_finite()) {
+        let ellipsized = match max_width.filter(|width| width.is_finite()) {
             Some(width)
                 if style.shape.overflow == TextOverflow::Ellipsis && style.shape.max_lines == 1 =>
             {
-                ellipsize_single_line(font_system, text, style, width)
+                ellipsize_single_line(font_system, text, style, width, flags)
             }
             Some(width)
                 if style.shape.overflow == TextOverflow::Ellipsis && style.shape.max_lines > 1 =>
             {
-                ellipsize_to_max_lines(font_system, text, style, width)
+                ellipsize_to_max_lines(font_system, text, style, width, flags)
             }
             // With no width only line endings make lines: text with more
             // than `max_lines` of them keeps that many, the last ending in
             // the ellipsis, so the shape draws the lines it is measured at.
             None if style.shape.overflow == TextOverflow::Ellipsis && style.shape.max_lines > 1 => {
-                ellipsize_unbounded(text, style.shape.max_lines).unwrap_or_else(|| text.to_string())
+                ellipsize_unbounded(text, style.shape.max_lines)
+                    .map_or(Ellipsized::Whole(None), Ellipsized::Cut)
             }
-            _ => text.to_string(),
+            _ => Ellipsized::Whole(None),
         };
-        let truncated = display_text != text;
 
         // Single-line text should not wrap while it is being shaped. Clipping
         // and ellipsis are handled by the style's overflow policy instead.
@@ -100,7 +110,13 @@ impl TextBuffer {
         } else {
             max_width.filter(|width| width.is_finite())
         };
-        let buffer = shape_buffer(font_system, &display_text, style, width, flags);
+        let (buffer, truncated) = match ellipsized {
+            // The search's first probe shaped the whole text at this same
+            // width, style and flags: it is the shape.
+            Ellipsized::Whole(Some(probe)) => (probe, false),
+            Ellipsized::Whole(None) => (shape_buffer(font_system, text, style, width, flags), false),
+            Ellipsized::Cut(cut) => (shape_buffer(font_system, &cut, style, width, flags), true),
+        };
 
         // Calculate the actual size
         let size = measure_buffer(&buffer, style.shape.max_lines, style.shape.letter_spacing);
@@ -218,7 +234,9 @@ impl TextBuffer {
 /// the production shaping path, so every shape kui makes is guarded.
 ///
 /// Its glyphs carry `flags` as cache-key flags. A shape made only to be
-/// measured (an ellipsis probe) passes none: the flags move no glyph.
+/// measured (an ellipsis probe) passes none: the flags move no glyph. The
+/// search's first probe passes the shape's flags, since it is kept as the
+/// shape when the whole text fits.
 fn shape_buffer(
     font_system: &mut CosmicFontSystem,
     text: &str,
@@ -231,6 +249,8 @@ fn shape_buffer(
     // wasted shape, its allocations and a sans-serif font-match lookup on
     // every miss.
     // `set_text` below gives the buffer its only line.
+    #[cfg(test)]
+    crate::note_buffer_shaped();
     let mut buffer = Buffer::new_empty(metrics);
     buffer.set_size(width, None);
 
@@ -247,22 +267,33 @@ fn shape_buffer(
     buffer
 }
 
+/// Fit `text` on one line of `max_width` pixels: whole, with the probe's
+/// shape, when it fits; otherwise the longest grapheme prefix that fits
+/// with the ellipsis after it (a binary search over the prefixes), or
+/// nothing when not even the ellipsis fits.
 fn ellipsize_single_line(
     font_system: &mut CosmicFontSystem,
     text: &str,
     style: &TextStyle,
     max_width: f32,
-) -> String {
-    if max_width <= 0.0 || text.is_empty() {
-        return String::new();
+    flags: CacheKeyFlags,
+) -> Ellipsized {
+    if text.is_empty() {
+        return Ellipsized::Whole(None);
+    }
+    if max_width <= 0.0 {
+        return Ellipsized::Cut(String::new());
     }
 
-    if measure_single_line_width(font_system, text, style) <= max_width {
-        return text.to_string();
+    // Shaped as `TextBuffer::with_flags` shapes a single line: unbounded,
+    // with its flags.
+    let whole = shape_buffer(font_system, text, style, None, flags);
+    if measure_buffer(&whole, 1, style.shape.letter_spacing).width <= max_width {
+        return Ellipsized::Whole(Some(whole));
     }
 
     if measure_single_line_width(font_system, ELLIPSIS, style) > max_width {
-        return String::new();
+        return Ellipsized::Cut(String::new());
     }
 
     let graphemes = UnicodeSegmentation::graphemes(text, true).collect::<Vec<_>>();
@@ -279,7 +310,7 @@ fn ellipsize_single_line(
         }
     }
 
-    format!("{}{}", graphemes[..low].concat(), ELLIPSIS)
+    Ellipsized::Cut(format!("{}{}", graphemes[..low].concat(), ELLIPSIS))
 }
 
 fn measure_single_line_width(
@@ -308,16 +339,21 @@ fn visual_line_count(buffer: &Buffer) -> u32 {
 /// Multi-line sibling of [`ellipsize_single_line`]: the same grapheme-prefix
 /// binary search, but with a *line-count* predicate — wrapping at
 /// `max_width` already guarantees each line fits the width, so only the
-/// line budget needs checking. Returns the text unchanged when it already
-/// fits, and an empty string when not even the ellipsis fits on one line.
+/// line budget needs checking. Returns the text whole, with the probe's
+/// shape, when it already fits, and an empty cut when not even the
+/// ellipsis fits on one line.
 fn ellipsize_to_max_lines(
     font_system: &mut CosmicFontSystem,
     text: &str,
     style: &TextStyle,
     max_width: f32,
-) -> String {
-    if max_width <= 0.0 || text.is_empty() {
-        return String::new();
+    flags: CacheKeyFlags,
+) -> Ellipsized {
+    if text.is_empty() {
+        return Ellipsized::Whole(None);
+    }
+    if max_width <= 0.0 {
+        return Ellipsized::Cut(String::new());
     }
 
     let line_budget = style.shape.max_lines;
@@ -331,12 +367,15 @@ fn ellipsize_to_max_lines(
         )) <= line_budget
     };
 
-    if fits(font_system, text) {
-        return text.to_string();
+    // Shaped as `TextBuffer::with_flags` shapes wrapping text: at the
+    // width, with its flags.
+    let whole = shape_buffer(font_system, text, style, Some(max_width), flags);
+    if visual_line_count(&whole) <= line_budget {
+        return Ellipsized::Whole(Some(whole));
     }
 
     if measure_single_line_width(font_system, ELLIPSIS, style) > max_width {
-        return String::new();
+        return Ellipsized::Cut(String::new());
     }
 
     let graphemes = UnicodeSegmentation::graphemes(text, true).collect::<Vec<_>>();
@@ -353,7 +392,7 @@ fn ellipsize_to_max_lines(
         }
     }
 
-    format!("{}{}", graphemes[..low].concat(), ELLIPSIS)
+    Ellipsized::Cut(format!("{}{}", graphemes[..low].concat(), ELLIPSIS))
 }
 
 /// `text` with no width and more lines than `max_lines` (split as
@@ -848,6 +887,68 @@ mod tests {
         assert!(constrained.width() <= 72.0);
         assert_eq!(constrained.height(), natural.height());
         assert_eq!(constrained.max_lines(), 1);
+    }
+
+    /// A label that fits shapes once: the search's first probe is its
+    /// shape, the one a style without the ellipsis makes. One cut keeps no
+    /// probe: it shapes the whole text, the ellipsis, the search's probes
+    /// and then the cut.
+    #[test]
+    fn a_fitting_ellipsis_label_keeps_its_probe() {
+        use crate::TextCounters;
+        // Each glyph's id, place and line, as bits.
+        let laid_out = |buffer: &TextBuffer| -> Vec<(u16, u32, u32, u32)> {
+            buffer
+                .buffer()
+                .layout_runs()
+                .flat_map(|run| {
+                    run.glyphs.iter().map(move |glyph| {
+                        (
+                            glyph.glyph_id,
+                            glyph.x.to_bits(),
+                            glyph.w.to_bits(),
+                            run.line_y.to_bits(),
+                        )
+                    })
+                })
+                .collect()
+        };
+        let mut fonts = tuffy().font_system();
+        let text = "AAPL 187.42 +1.3%";
+        let wrapping = TextStyle::default()
+            .max_lines(2)
+            .overflow(TextOverflow::Ellipsis);
+        for (style, width) in [
+            (TextStyle::default().single_line(), 400.0),
+            (wrapping, 120.0),
+        ] {
+            let before = TextCounters::this_thread();
+            let buffer = TextBuffer::new(&mut fonts, text, &style, Some(width));
+            let work = TextCounters::this_thread().since(before);
+            assert!(!buffer.truncated(), "{style:?}: it fits");
+            assert_eq!(work.buffers_shaped, 1, "{style:?}: shaped once");
+            let plain = TextStyle {
+                shape: crate::ShapeAttrs {
+                    overflow: TextOverflow::Clip,
+                    ..style.shape
+                },
+                ..style
+            };
+            let fresh = TextBuffer::new(&mut fonts, text, &plain, Some(width));
+            assert_eq!(buffer.size(), fresh.size(), "{style:?}: size");
+            assert!(!laid_out(&buffer).is_empty(), "anchor: glyphs");
+            assert_eq!(
+                laid_out(&buffer),
+                laid_out(&fresh),
+                "{style:?}: the shape a style without the ellipsis makes"
+            );
+        }
+        let style = TextStyle::default().single_line();
+        let before = TextCounters::this_thread();
+        let cut = TextBuffer::new(&mut fonts, text, &style, Some(60.0));
+        let work = TextCounters::this_thread().since(before);
+        assert!(cut.truncated(), "anchor: it is cut");
+        assert!(work.buffers_shaped > 3, "the search probes: {work:?}");
     }
 
     #[test]
