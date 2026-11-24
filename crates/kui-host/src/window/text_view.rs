@@ -28,11 +28,11 @@
 //! **First responder.** The view takes it at install, and is made the
 //! window's initial first responder in place of winit's view, so a click
 //! never moves it. winit still gives it to its own view (after every
-//! style-mask change, a full-screen exit by the green button among them), and a style-mask change can leave it with the
-//! window. The view takes it back on the next main-loop turn in the
-//! default run-loop mode (so after a live resize or a full-screen animation
-//! ends), never inside the change, whenever it finds winit's view or the
-//! window holding it:
+//! style-mask change, a full-screen exit by the green button among them),
+//! and a style-mask change can leave it with the window. The view takes it
+//! back on the next main-loop turn in the default run-loop mode (so after a
+//! live resize or a full-screen animation ends), never inside the change,
+//! whenever it finds winit's view or the window holding it:
 //! - after its own `resignFirstResponder`, which AppKit sends whenever
 //!   `makeFirstResponder:` moves first responder off it, to winit's view,
 //!   to another view, or to nil (the window);
@@ -718,8 +718,10 @@ define_class!(
 impl TextView {
     /// Install a text view over `window`'s view, of its size and resizing
     /// with it, and make it first responder (module doc). Install it before
-    /// the window's surface, whose Metal layer must stay on top. None when
-    /// the window is not an AppKit window or this is not the main thread.
+    /// the window's surface, whose Metal layer must stay on top, and turn
+    /// its mode `Disabled` before the window closes: its input context does
+    /// not keep it alive. None when the window is not an AppKit window or
+    /// this is not the main thread.
     pub fn install(
         window: &winit::window::Window,
         notes: KeyNotes,
@@ -995,8 +997,10 @@ fn utf16_range(range: NSRange) -> Utf16Range {
 }
 
 /// The text AppKit gave, an NSString or an NSAttributedString, and its
-/// length in UTF-16 units. Copied straight from the string's UTF-8: no
-/// allocation up to 23 bytes, one past them.
+/// length in UTF-16 units. Copied straight from the string's UTF-8: no Rust
+/// allocation up to 23 bytes, one past them. Foundation may make a
+/// temporary buffer for a string it does not store as ASCII or UTF-8 (a
+/// CJK composition).
 fn string_of(string: &AnyObject) -> (KeyText, usize) {
     let copy = |string: &NSString| {
         let text = autoreleasepool(|pool| {
