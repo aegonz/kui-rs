@@ -41,8 +41,9 @@ pub(crate) struct TextBuffer {
 impl TextBuffer {
     /// Shape `text` in `style` at `max_width` device pixels, or unbounded
     /// when it is `None`, its glyphs hinted at every size. An engine hands
-    /// a whole width ([`WidthKey::shaping_width`](crate::WidthKey)); a
-    /// non-finite one is taken as unbounded.
+    /// a whole width
+    /// ([`WidthKey::shaping_width`](crate::text_key::WidthKey::shaping_width));
+    /// a non-finite one is taken as unbounded.
     pub fn new(
         font_system: &mut CosmicFontSystem,
         text: &str,
@@ -63,6 +64,7 @@ impl TextBuffer {
         max_width: Option<f32>,
         flags: CacheKeyFlags,
     ) -> Self {
+        #[cfg(test)]
         crate::note_shape();
         let display_text = match max_width.filter(|width| width.is_finite()) {
             Some(width)

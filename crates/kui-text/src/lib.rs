@@ -2,13 +2,14 @@
 //!
 //! An owned [`TextEngine`] per thread, built from one [`FontLibrary`],
 //! shapes with no lock in its API: font matching, shaping and line layout
-//! through cosmic-text, a shape cache keyed by [`TextKey`], caret stops and
-//! each shape's ink box. Its glyph keys are plain words ([`GlyphKey`]), and
-//! a raster thread rasterizes them with a [`RasterFaces`] of the library
-//! and a [`GlyphRasterizer`] of its own. The `engine_api_gate` test fails
-//! when a public item names a lock. The library is built on its own thread
-//! ([`FontLibraryBuilder::spawn`]), and each engine prewarms the styles the
-//! app declares ([`TextEngine::prewarm`]) before its first frame.
+//! through cosmic-text, a shape cache keyed by content, style and width,
+//! caret stops and each shape's ink box. Its glyph keys are plain words
+//! ([`GlyphKey`]), and a raster thread rasterizes them with a
+//! [`RasterFaces`] of the library and a [`GlyphRasterizer`] of its own. The
+//! `engine_api_gate` test fails when a public item names a lock. The
+//! library is built on its own thread ([`FontLibraryBuilder::spawn`]), and
+//! each engine prewarms the styles the app declares
+//! ([`TextEngine::prewarm`]) before its first frame.
 //!
 //! It must never depend on a KUI crate but `kui-types` (not the core,
 //! kui-frame or the renderer), wgpu, winit or a window. The GPU side of
@@ -51,6 +52,7 @@ pub use builder::{
     LibraryBuild, PendingLibrary, SystemFonts,
 };
 pub use counters::TextCounters;
+#[cfg(test)]
 pub(crate) use counters::note_shape;
 pub use engine::{LineBox, StyleId, TextEngine};
 pub use family::FontFamily;
@@ -69,4 +71,5 @@ pub use style::{
     FontStyle, FontWeight, ShapeAttrs, TextDecoration, TextOverflow, TextShaping, TextStyle,
 };
 pub(crate) use text_buffer::TextBuffer;
-pub use text_key::{MAX_EXACT_PX, TextKey, WidthKey};
+pub use text_key::MAX_EXACT_PX;
+pub(crate) use text_key::TextKey;
