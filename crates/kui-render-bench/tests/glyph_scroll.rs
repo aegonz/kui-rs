@@ -9,11 +9,14 @@
 //! the worker's [`BUDGET`] a frame, so rows leave the screen before their
 //! rasters land; then a slow scroll brings one row every [`SLOW_EVERY`]
 //! frames for [`SLOW`] frames, well within the budget; then the scroll
-//! rests for [`REST`] frames. Frames are paced at 120 Hz; each one's
-//! first-use wait is the window's default. Each phase prints its window
-//! counters, the worker's rasters, the first uses it put behind prewarm
-//! (no slot wanted them any more), and the frame thread's waits for the
-//! atlas lock (how many, and the longest so far).
+//! rests for [`REST`] frames; then a flood replaces every shown row each
+//! frame for [`FLOOD`] frames, so the worker finds more first uses no slot
+//! wants than it looks at under one take of the atlas lock. Frames are
+//! paced at 120 Hz; each one's first-use wait is the window's default.
+//! Each phase prints its window counters, the worker's rasters, the first
+//! uses it put behind prewarm (no slot wanted them any more), and the
+//! frame thread's waits for the atlas lock: how many, the longest so far,
+//! and the bound of the phase's longest (its histogram bucket).
 
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -41,6 +44,8 @@ const SLOW: u32 = 120;
 const SLOW_EVERY: u32 = 4;
 /// Frames at rest.
 const REST: u32 = 60;
+/// The flood: frames, each replacing every shown row.
+const FLOOD: u32 = 30;
 /// Runs of the whole scroll, each on a device of its own.
 const RUNS: usize = 5;
 /// The first slot the scroll uses: the scene's own rasters hold those below.
@@ -110,7 +115,7 @@ fn line(
     format!(
         "{phase:<5} requested {:>4} waited {:>3} timed_out {:>3} overflow {:>4} landed {:>4} \
          late(1,2,3-4,5-8,9-16,17+) {late:?} pending_at_end {:>4} rastered {:>4} abandoned {:>4} \
-         lock_waits {:>3} lock_max_us {:>6.1}",
+         lock_waits {:>3} lock_max_us {:>6.1} phase_max_below_us {:>5}",
         after.requested - before.requested,
         after.waited - before.waited,
         after.timed_out - before.timed_out,
@@ -121,6 +126,10 @@ fn line(
         now.abandoned - atlas.abandoned,
         after.lock.waited - before.lock.waited,
         after.lock.max_ns as f64 / 1_000.0,
+        (0..after.lock.buckets.len())
+            .rev()
+            .find(|&b| after.lock.buckets[b] > before.lock.buckets[b])
+            .map_or(0, |b| 1_u64 << b),
     )
 }
 
@@ -145,7 +154,13 @@ fn run_once() -> Vec<String> {
     let mut lines = Vec::new();
     let mut row = 0;
     let mut next = Instant::now();
-    for (phase, frames) in [("fling", FLING), ("slow", SLOW), ("rest", REST)] {
+    let phases = [
+        ("fling", FLING),
+        ("slow", SLOW),
+        ("rest", REST),
+        ("flood", FLOOD),
+    ];
+    for (phase, frames) in phases {
         let before = (window.counters().glyphs, shared.glyph_atlas_stats());
         for frame in 0..frames {
             budget.set(BUDGET);
@@ -153,6 +168,7 @@ fn run_once() -> Vec<String> {
             let rows = match phase {
                 "fling" => FLING_ROWS,
                 "slow" => u32::from(frame % SLOW_EVERY == 0),
+                "flood" => SHOWN,
                 _ => 0,
             };
             for _ in 0..rows {
@@ -179,7 +195,7 @@ fn fast_scroll_through_new_text() {
     eprintln!(
         "rows of {ROW} new glyphs, {SHOWN} rows shown; budget {BUDGET} rasters a frame; \
          fling {FLING} frames x {FLING_ROWS} rows, slow {SLOW} frames (a row every {SLOW_EVERY}), \
-         rest {REST} frames"
+         rest {REST} frames, flood {FLOOD} frames x {SHOWN} rows"
     );
     for run in 0..RUNS {
         for line in run_once() {

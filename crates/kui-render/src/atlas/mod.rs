@@ -93,9 +93,10 @@ const PREWARM_BATCH: usize = 256;
 const PREWARM_CHUNK: usize = 4;
 
 /// The most queued ids the worker looks at under one take of the atlas
-/// lock, those it skips or puts behind prewarm included: a frame's
-/// assignments wait for no more (a fling can leave thousands of first
-/// uses no slot wants).
+/// lock, those it skips or puts behind prewarm included (a fling can
+/// leave thousands of first uses no slot wants). This bounds each take,
+/// not a frame's wait: the worker takes the lock again at once, and std's
+/// mutex does not hand it to a waiting thread.
 const SWEEP: usize = 256;
 
 /// Entries the key map holds room for when the device is made for a heap
@@ -334,7 +335,7 @@ impl AtlasState {
             },
             alloc,
             first_use: VecDeque::with_capacity(ROOM),
-            prewarm: VecDeque::new(),
+            prewarm: VecDeque::with_capacity(ROOM),
             windows: Vec::new(),
             worker: None,
             next_worker: 0,
@@ -673,8 +674,9 @@ impl AtlasState {
         self.map.reserve(ROOM);
         self.entries.reserve(ROOM);
         self.first_use.reserve(ROOM);
-        // What one sweep puts behind prewarm.
-        self.prewarm.reserve(SWEEP);
+        // Every id a sweep puts behind prewarm comes from the first-use
+        // queue.
+        self.prewarm.reserve(self.first_use.capacity());
     }
 }
 
@@ -930,9 +932,8 @@ impl GlyphAtlas {
                 return true;
             }
             if more {
-                // A frame waiting for the lock takes it first.
+                // The next sweep, under a take of its own.
                 drop(state);
-                std::thread::yield_now();
                 state = self.lock(&mut LockWaits::default());
                 continue;
             }
