@@ -15,6 +15,11 @@ use kui_types::Size;
 
 const ELLIPSIS: &str = "...";
 
+/// The metrics an empty buffer is made with when a shape will set its own
+/// ([`TextBuffer::new_in`] does): any nonzero line height. An empty buffer
+/// allocates nothing.
+pub(crate) const PLACEHOLDER_METRICS: Metrics = Metrics::new(1.0, 1.0);
+
 /// What the ellipsis search gives [`TextBuffer::new_in`] to shape.
 enum Ellipsized {
     /// The whole text; `shaped` when the search's first probe left its
@@ -632,9 +637,10 @@ pub(crate) fn caret_x_in_line<'a>(
 /// line's owned attrs, and, for every word shaped and every fallback font
 /// tried, two more: the attrs copy `AttrsList::get_span` returns and the
 /// harfrust feature list. So a numeric miss costs at least four `Vec`s more
-/// than an `Advanced` one. An ellipsized single-line miss shapes one buffer
-/// per width probe (the full text, the ellipsis, then a binary search over
-/// the graphemes, about log2 of their count), and pays that per probe.
+/// than an `Advanced` one. An ellipsized miss that cuts shapes once per
+/// probe of its search (the full text, the ellipsis, then a binary search
+/// over the graphemes, about log2 of their count), and pays that per probe;
+/// one that fits shapes once.
 pub(crate) fn text_style_to_attrs(style: &TextStyle) -> Attrs<'static> {
     let family = match style.shape.family {
         Some(family) => Family::Name(family.name()),
@@ -685,29 +691,13 @@ mod tests {
     use crate::ShapedText;
     use crate::library::tests::tuffy;
 
-    /// Each glyph's id, source bytes, place, size and cache-key flags, and
-    /// its line's place, width and direction, as bits.
+    /// Every layout run cosmic-text gives for the buffer, whole: each
+    /// glyph's every field and each line's place, size and direction.
     fn laid_out(buffer: &TextBuffer) -> Vec<String> {
         buffer
             .buffer()
             .layout_runs()
-            .flat_map(|run| {
-                run.glyphs.iter().map(move |glyph| {
-                    format!(
-                        "{} {}..{} x{:x} w{:x} y{:x} flags {:x} line y{:x} w{:x} rtl {}",
-                        glyph.glyph_id,
-                        glyph.start,
-                        glyph.end,
-                        glyph.x.to_bits(),
-                        glyph.w.to_bits(),
-                        glyph.y.to_bits(),
-                        glyph.cache_key_flags.bits(),
-                        run.line_y.to_bits(),
-                        run.line_w.to_bits(),
-                        run.rtl,
-                    )
-                })
-            })
+            .map(|run| format!("{run:?}"))
             .collect()
     }
 
@@ -965,14 +955,20 @@ mod tests {
         let wrapping = TextStyle::default()
             .max_lines(2)
             .overflow(TextOverflow::Ellipsis);
-        for (style, width) in [
-            (TextStyle::default().single_line(), 400.0),
-            (wrapping, 120.0),
+        // 117 px wide in one line: two lines at 80.
+        for (style, width, lines) in [
+            (TextStyle::default().single_line(), 400.0, 1),
+            (wrapping, 80.0, 2),
         ] {
             let before = TextCounters::this_thread();
             let buffer = TextBuffer::new(&mut fonts, text, &style, Some(width));
             let work = TextCounters::this_thread().since(before);
             assert!(!buffer.truncated(), "{style:?}: it fits");
+            assert_eq!(
+                buffer.buffer().layout_runs().count(),
+                lines,
+                "anchor: {style:?} lays out in {lines} lines"
+            );
             assert_eq!(work.texts_shaped, 1, "{style:?}: shaped once");
             let plain = TextStyle {
                 shape: crate::ShapeAttrs {
@@ -1011,6 +1007,9 @@ mod tests {
             .max_lines(2)
             .overflow(TextOverflow::Ellipsis);
         let large = TextStyle::default().font_size(31.0).letter_spacing(1.5);
+        let numeric = TextStyle::default().numeric();
+        let unligated = TextStyle::default().disable_ligatures();
+        let spaced = TextStyle::default().line_height(2.0);
         let requests = [
             ("first line\nsecond line\nthird line", plain, None),
             ("one", plain, None),
@@ -1026,10 +1025,14 @@ mod tests {
             ),
             ("", plain, None),
             ("short\nand two lines", wrapping, None),
+            ("a\r\nb\r\n", plain, None),
+            ("1,234.50", numeric, None),
+            ("tab\there", unligated, Some(400.0)),
+            ("two lines\nspaced", spaced, None),
             ("last", plain, Some(400.0)),
         ];
         let unhinted = CacheKeyFlags::DISABLE_HINTING;
-        let mut carried = Buffer::new_empty(Metrics::new(1.0, 1.0));
+        let mut carried = Buffer::new_empty(PLACEHOLDER_METRICS);
         let mut cut = 0;
         let mut flagged = 0;
         for (at_request, (text, style, width)) in requests.into_iter().enumerate() {
@@ -1068,15 +1071,15 @@ mod tests {
                 "{at}: baselines"
             );
             assert_eq!(
-                ShapedText::from_buffer(&reused).fit,
-                ShapedText::from_buffer(&fresh).fit,
-                "{at}: fit facts"
+                format!("{:?}", ShapedText::from_buffer(&reused)),
+                format!("{:?}", ShapedText::from_buffer(&fresh)),
+                "{at}: the shape an engine keeps"
             );
             cut += usize::from(fresh.truncated());
             carried = reused.into_buffer();
         }
         assert_eq!(cut, 2, "anchor: the two cuts are cut");
-        assert_eq!(flagged, 5, "anchor: the unhinted shapes with glyphs");
+        assert_eq!(flagged, 7, "anchor: the unhinted shapes with glyphs");
     }
 
     #[test]

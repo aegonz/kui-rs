@@ -26,7 +26,7 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use cosmic_text::fallback::FontFallbackIter;
-use cosmic_text::{Buffer, CacheKeyFlags, FontSystem as CosmicFontSystem, Metrics};
+use cosmic_text::{Buffer, CacheKeyFlags, FontSystem as CosmicFontSystem};
 use lru::LruCache;
 
 use crate::face_table::FaceTable;
@@ -41,17 +41,24 @@ use crate::prewarm::{FontSpec, PREWARM_SAMPLE, TemplateKey, template_glyphs_of};
 use crate::raster::{FaceKey, RasterFont};
 use crate::separators::guard_paragraph_separators;
 use crate::style::{TextShaping, TextStyle};
-use crate::text_buffer::{caret_x_in_line, push_caret_stops, text_style_to_attrs};
+use crate::text_buffer::{
+    PLACEHOLDER_METRICS, caret_x_in_line, push_caret_stops, text_style_to_attrs,
+};
 use crate::text_key::{KeyHashBuilder, WidthKey};
 use crate::{PositionedGlyph, ShapedText, TextBuffer, TextKey};
 
 /// Entries a shape cache holds, until the cache is bounded by bytes.
 const SHAPE_CACHE_CAPACITY: usize = 10_000;
 
-/// The metrics an engine's scratch buffer starts with, and a taken one is
-/// left with: every shape sets its own ([`TextBuffer::new_in`]), and an
-/// empty buffer allocates nothing.
-const SCRATCH_METRICS: Metrics = Metrics::new(1.0, 1.0);
+/// Lines a scratch buffer may hold and still be kept for the next shape
+/// ([`TextEngine::keep_scratch`]): a buffer with room for more is dropped,
+/// so one large text does not keep its memory for the engine's life.
+const SCRATCH_MAX_LINES: usize = 8;
+
+/// Bytes of text a scratch buffer may hold and still be kept, the same
+/// way: about 512 glyphs, whose shape and layout a kept buffer holds
+/// (roughly 180 bytes a glyph).
+const SCRATCH_MAX_TEXT: usize = 512;
 
 /// A style registered with one engine ([`TextEngine::style`]): a dense
 /// index into that engine's style table.
@@ -251,8 +258,9 @@ pub struct TextEngine {
     /// The cosmic-text buffer every shape here is made in
     /// ([`TextBuffer::new_in`]), handed back after each: the next shape
     /// reuses its lines' text, attribute and layout allocations. It holds
-    /// the last text shaped until then, so its size follows the largest
-    /// text shaped since the engine was made.
+    /// the last text shaped, its shape and its layout until the next
+    /// shape, and only while that text is label-sized
+    /// ([`Self::keep_scratch`]); empty, it holds nothing.
     scratch: Buffer,
     /// The library's face table and its tag, which a shape's glyphs name
     /// their faces by.
@@ -304,7 +312,7 @@ impl TextEngine {
             ),
             ledger: FontMatchLedger::default(),
             shape_invocations: 0,
-            scratch: Buffer::new_empty(SCRATCH_METRICS),
+            scratch: Buffer::new_empty(PLACEHOLDER_METRICS),
             faces: Vec::new(),
             primaries: Vec::new(),
             prewarmed: false,
@@ -501,15 +509,28 @@ impl TextEngine {
             height,
             baseline: buffer.first_baseline().unwrap_or(height),
         };
-        self.scratch = buffer.into_buffer();
+        self.keep_scratch(buffer.into_buffer());
         self.styles[id.index()].line_box = Some((scale.to_bits(), line));
         line
     }
 
-    /// The scratch buffer, for a shape to make in and hand back; an empty
-    /// one stays in its place until then.
+    /// The scratch buffer, for a shape to make in and hand back
+    /// ([`Self::keep_scratch`]); an empty placeholder takes its place until
+    /// then.
     fn take_scratch(&mut self) -> Buffer {
-        std::mem::replace(&mut self.scratch, Buffer::new_empty(SCRATCH_METRICS))
+        std::mem::replace(&mut self.scratch, Buffer::new_empty(PLACEHOLDER_METRICS))
+    }
+
+    /// Keep `buffer` for the next shape when it is label-sized: room for
+    /// at most [`SCRATCH_MAX_LINES`] lines and at most
+    /// [`SCRATCH_MAX_TEXT`] bytes of text. A larger one is dropped, as
+    /// every shape's buffer was before buffers were reused, and the next
+    /// shape starts from the empty placeholder.
+    fn keep_scratch(&mut self, buffer: Buffer) {
+        let text: usize = buffer.lines.iter().map(|line| line.text().len()).sum();
+        if buffer.lines.capacity() <= SCRATCH_MAX_LINES && text <= SCRATCH_MAX_TEXT {
+            self.scratch = buffer;
+        }
     }
 
     /// `style` at `scale` (font size and letter spacing multiplied by it),
@@ -547,7 +568,7 @@ impl TextEngine {
         );
         self.shape_invocations += 1;
         let mut shaped = ShapedText::from_buffer(&buffer);
-        self.scratch = buffer.into_buffer();
+        self.keep_scratch(buffer.into_buffer());
         self.note_faces(&mut shaped);
         shaped.ink = self.bounds.ink_of(&shaped, &self.faces);
         if let Some(family) = scaled.shape.family {
@@ -617,7 +638,7 @@ impl TextEngine {
             })
         });
         let mut shaped = ShapedText::from_buffer(&buffer);
-        self.scratch = buffer.into_buffer();
+        self.keep_scratch(buffer.into_buffer());
         self.note_faces(&mut shaped);
         if let Some(face) = face
             && !self.primaries.iter().any(|(known, ..)| known == spec)
@@ -1023,6 +1044,28 @@ mod tests {
         impl<T: ?Sized> AmbiguousIfSync<()> for T {}
         impl<T: ?Sized + Sync> AmbiguousIfSync<u8> for T {}
         <TextEngine as AmbiguousIfSync<_>>::some_item();
+    }
+
+    /// A label-sized shape's buffer is kept for the next shape; a large
+    /// text's is dropped, so its memory does not stay with the engine.
+    #[test]
+    fn a_large_text_does_not_stay_in_the_scratch_buffer() {
+        let mut engine = TextEngine::new(&tuffy());
+        let style = TextStyle::default();
+        let kept = |engine: &TextEngine| engine.scratch.lines.capacity() > 0;
+        engine.shape_style("a label", &style, None, 1.0);
+        assert!(kept(&engine), "anchor: a label's buffer is kept");
+        let lines = "line\n".repeat(100);
+        engine.shape_style(&lines, &style, None, 1.0);
+        assert!(!kept(&engine), "a 100-line text's buffer is dropped");
+        engine.shape_style("a second label", &style, None, 1.0);
+        assert!(kept(&engine), "anchor: kept again");
+        let long = "x".repeat(SCRATCH_MAX_TEXT + 1);
+        engine.shape_style(&long, &style, None, 1.0);
+        assert!(!kept(&engine), "a long line's buffer is dropped");
+        let at_bound = "y".repeat(SCRATCH_MAX_TEXT);
+        engine.shape_style(&at_bound, &style, None, 1.0);
+        assert!(kept(&engine), "a line at the bound is kept");
     }
 
     #[cfg(debug_assertions)]
