@@ -74,10 +74,7 @@ mod proof {
     use kui_core::latest_map::{LatestMap, LatestMapTx};
     use kui_core::phase::{Body, PaintCx, Rd, StateId, lane};
     use kui_frame::COVERED_INGEST_PERIOD;
-    use kui_records::{
-        DeltaFlags, FrameDelta, Layer, Paint, PropId, QuadRec, RowIndex, RowKind, RowLocal,
-        SegmentHeader, SegmentId,
-    };
+    use kui_records::Paint;
     use kui_types::{Color, Size};
     use objc2_06::MainThreadMarker;
     use objc2_app_kit_03::{NSApplication, NSWindow};
@@ -207,49 +204,21 @@ mod proof {
     /// The root body: both charts' last bars, chart 0 above chart 1, each
     /// bar as high as its volume.
     struct View {
-        scale: f32,
         st: Option<StateId<Feed>>,
-        quads: Vec<QuadRec>,
         shown: Arc<Shown>,
     }
 
     const BAR_COLORS: [Color; 2] = [Color::rgb(90, 200, 120), Color::rgb(230, 150, 70)];
 
-    impl View {
-        fn segment(delta: &mut FrameDelta, index: u32, quads: &[QuadRec]) {
-            let mut segment = delta.begin_segment(SegmentHeader {
-                id: SegmentId::new(index, 0).expect("a small segment"),
-                layer: Layer::Base,
-                root_row: RowIndex::ZERO,
-                order_key: u64::from(index),
-                clip_group: 0,
-            });
-            segment.push(quads);
-            segment.finish();
-        }
-    }
-
     impl Body for View {
-        /// A full frame writes the root row; every paint rewrites the
-        /// bars and the snapshot lines, and tells the driver what it
-        /// shows.
+        /// The bars and the snapshot lines, in points (the window's root
+        /// row scales them to device pixels); then it tells the driver
+        /// what it shows.
         fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
             let Some(st) = self.st else {
                 return;
             };
             let charts = rd.local(&rd.state(st).charts);
-            let full = cx.full();
-            let delta = cx.delta();
-            if full {
-                delta.flags.insert(DeltaFlags::FULL);
-                let row = RowLocal::new(None, RowKind::Affine).with_affine([
-                    [self.scale, 0.0],
-                    [0.0, self.scale],
-                    [0.0, 0.0],
-                ]);
-                delta.write_row(PropId::new(0, 0).expect("row 0"), row);
-            }
-            self.quads.clear();
             for (chart, bars) in charts.bars.iter().enumerate() {
                 let base = 260.0 + 260.0 * chart as f32;
                 let color = Paint::Literal(BAR_COLORS[chart]);
@@ -257,23 +226,14 @@ mod proof {
                 for (slot, bar) in bars[first..].iter().enumerate() {
                     let height = (bar.volume as f32 / 40.0).min(200.0);
                     let left = 20.0 + 18.0 * slot as f32;
-                    self.quads.push(QuadRec::new(
-                        [left, base - height, left + 14.0, base],
-                        color,
-                        RowIndex::ZERO,
-                    ));
+                    cx.fill_rect([left, base - height, left + 14.0, base], color);
                 }
                 // The latest snapshot: a line whose length follows its
                 // price.
                 let price = charts.snapshots[chart].price % 560;
                 let top = base - 230.0;
-                self.quads.push(QuadRec::new(
-                    [20.0, top, 40.0 + price as f32, top + 4.0],
-                    color,
-                    RowIndex::ZERO,
-                ));
+                cx.fill_rect([20.0, top, 40.0 + price as f32, top + 4.0], color);
             }
-            View::segment(delta, 0, &self.quads);
             self.shown.trades.store(charts.trades(), Ordering::Relaxed);
             self.shown
                 .seqs
@@ -810,10 +770,8 @@ mod proof {
         let driver_status = Arc::clone(&status);
         let opened = run(
             options,
-            move |viewport| View {
-                scale: viewport.scale,
+            move |_viewport| View {
                 st: None,
-                quads: Vec::with_capacity(2 * (DRAWN + 1)),
                 shown: view_shown,
             },
             move |window: &mut CoreWindow| {
