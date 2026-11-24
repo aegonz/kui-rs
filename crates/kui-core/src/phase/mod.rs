@@ -1554,7 +1554,10 @@ impl Phases {
     /// The one exception is a memo never computed, which has no value to
     /// read: it is computed, and its reader is reported. So a recheck that
     /// reports nothing changed nothing. For tests: a node that should have
-    /// re-painted and did not shows here.
+    /// re-painted and did not shows here. Every painting non-root's kept
+    /// base (its last Paint's, at this scale) is also compared with a
+    /// fresh climb, a node waiting for its Paint included: a node whose
+    /// kept base differs is returned too.
     pub fn recheck_paint(&mut self) -> Vec<NodeId> {
         let pending = LaneBits::from_bits(1 << PAINT);
         let mut differ = Vec::new();
@@ -1567,10 +1570,20 @@ impl Phases {
             let Some(entry) = self.tree.table.node(node) else {
                 continue;
             };
-            if !entry.flags().contains(NodeFlags::PAINTS)
-                || entry.lanes().contains(pending)
-                || self.deferred.contains(&(node, PAINT))
-            {
+            if !entry.flags().contains(NodeFlags::PAINTS) {
+                continue;
+            }
+            let Tree {
+                table,
+                rects,
+                paint,
+                ..
+            } = &self.tree;
+            let stale = paint.kept_base_differs(node, table, rects, self.layout.scale);
+            if entry.lanes().contains(pending) || self.deferred.contains(&(node, PAINT)) {
+                if stale {
+                    differ.push(node);
+                }
                 continue;
             }
             let Some(mut body) = self.tree.bodies[index as usize].take() else {
@@ -1597,7 +1610,7 @@ impl Phases {
             );
             let unclean = memos.unclean_reads();
             paint_call(tree, &rd, &mut queue, node, &mut *body, layout.scale, true);
-            if !tree.paint.recheck(node) || memos.unclean_reads() != unclean {
+            if !tree.paint.recheck(node) || memos.unclean_reads() != unclean || stale {
                 differ.push(node);
             }
             self.tree.bodies[index as usize] = Some(body);
@@ -1786,6 +1799,8 @@ impl Phases {
                 if flags.contains(NodeFlags::ORIGIN) {
                     tree.paint.queue_moved_origin(id);
                 } else if flags.contains(NodeFlags::PAINTS) {
+                    // Its base moved with it: the Paint climbs again.
+                    tree.paint.forget_base(id);
                     // A Paint listed only to check its memos runs only if
                     // one changed: the move makes it definite.
                     let paint = LaneBits::from_bits(1 << PAINT);
@@ -2608,7 +2623,7 @@ fn paint_call(
         entries,
         ..
     } = tree;
-    let spot = paint.spot(node, table, rects, scale);
+    let spot = paint.spot(node, table, rects, scale, recheck);
     let index = node.index() as usize;
     let rect = rects[index];
     body.paint(
