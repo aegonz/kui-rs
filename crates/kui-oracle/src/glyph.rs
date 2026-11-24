@@ -52,24 +52,18 @@ const SCALE_EPSILON: f32 = 1.0e-5;
 const FINITE: f32 = 1.0e18;
 
 /// The whole pixel a coordinate's subpixel bin was taken from: kui-types'
-/// `subpixel_split` (cosmic-text's `SubpixelBin::new`) and the shader's
-/// `glyph_whole`, step for step. `v` rounds to the nearest quarter, ties
-/// away from zero (a fraction of 7/8 and above carries into the next
+/// `subpixel_split` (cosmic-text's `SubpixelBin::new`), which the shader's
+/// `glyph_whole` copies step for step. `v` rounds to the nearest quarter,
+/// ties away from zero (a fraction of 7/8 and above carries into the next
 /// pixel; -0.125 is bin 3 of pixel -1), and the quarters floor by four.
-/// Every step is exact. From 2^23 up every float is whole, and NaN and the
-/// infinities stay as they are (a NaN origin draws nothing), as the shader
-/// reads them from the exponent's bits.
+/// From 2^23 up every float is whole, and NaN and the infinities stay as
+/// they are (a NaN origin draws nothing), as the shader reads them from
+/// the exponent's bits.
 fn whole_pixel(v: f32) -> f32 {
     if (v.to_bits() >> 23) & 0xff >= 150 {
         return v;
     }
-    let quarters = v.abs() * 4.0;
-    let floor = quarters.floor();
-    let mut q = floor as i32 + i32::from(quarters - floor >= 0.5);
-    if v < 0.0 {
-        q = -q;
-    }
-    (q >> 2) as f32
+    kui_types::subpixel_split(v).0 as f32
 }
 
 /// A slot's raster, read texel by texel.

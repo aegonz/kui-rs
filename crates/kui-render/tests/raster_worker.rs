@@ -5,8 +5,9 @@
 //! uses; terminal failures draw nothing and are counted by reason, and the
 //! worker outlives a source that panics; every raster gains an empty texel
 //! on each side; a stop ends a window's wait, a stopped worker returns and
-//! no window waits for it, nor for a worker dropped unstopped. Needs the
-//! Metal adapter; never skipped.
+//! no window waits for it, nor for a worker dropped unstopped, and a
+//! worker's stopper stops no later worker. Needs the Metal adapter; never
+//! skipped.
 
 mod common;
 
@@ -314,12 +315,10 @@ fn a_stop_ends_a_window_s_wait_and_no_window_waits_after_it() {
     // does not wait for the stopping worker.
     let mut rig = Rig::new(&DeviceOptions::default(), false);
     let mut window = rig.window(Duration::from_secs(5));
-    let gate = Arc::clone(&rig.gate);
+    let shared = Arc::clone(&rig.shared);
     let stop = rig.stop.clone();
     let stopper = std::thread::spawn(move || {
-        eventually("the worker holds the first key", || gate.held() == 1);
-        // The apply reaches its wait meanwhile.
-        std::thread::sleep(Duration::from_millis(200));
+        eventually("the window waits", || shared.glyph_windows_waiting() == 1);
         stop.stop();
     });
     let start = Instant::now();
@@ -348,10 +347,9 @@ fn a_waiting_window_is_woken_when_its_last_raster_lands() {
     let rig = Rig::new(&DeviceOptions::default(), false);
     let mut window = rig.window(Duration::from_secs(5));
     let gate = Arc::clone(&rig.gate);
+    let shared = Arc::clone(&rig.shared);
     let opener = std::thread::spawn(move || {
-        eventually("the worker holds the first key", || gate.held() == 1);
-        // The apply reaches its wait meanwhile.
-        std::thread::sleep(Duration::from_millis(200));
+        eventually("the window waits", || shared.glyph_windows_waiting() == 1);
         gate.set(true);
     });
     let start = Instant::now();
@@ -543,12 +541,11 @@ fn terminal_failures_draw_nothing_and_are_counted_by_reason() {
 }
 
 #[test]
-fn a_worker_dropped_without_a_stop_detaches() {
+fn a_worker_dropped_unstopped_detaches_and_its_stopper_stops_no_later_one() {
     let shared = common::device(&DeviceOptions::default());
-    let worker = shared.raster_worker().expect("the device's first worker");
+    let first = shared.raster_worker().expect("the device's first worker");
     assert!(shared.raster_worker().is_none(), "one worker a device");
-    // Its thread never ran it, as when the spawn fails.
-    drop(worker);
+    let stale = first.stopper();
     let mut window = WindowRenderer::new(
         &shared,
         WindowConfig {
@@ -556,13 +553,44 @@ fn a_worker_dropped_without_a_stop_detaches() {
             ..common::small_config()
         },
     );
+    // Its thread never runs it, as when the spawn fails: it is dropped
+    // while the window waits for it, which ends the wait.
+    let probe = Arc::clone(&shared);
+    let dropper = std::thread::spawn(move || {
+        eventually("the window waits", || probe.glyph_windows_waiting() == 1);
+        drop(first);
+    });
     let start = Instant::now();
     window.apply(&draw(&[(0, key(COVERAGE, 0), [10.0, 20.0])], true));
-    assert!(start.elapsed() < Duration::from_secs(1), "no wait");
-    let glyphs = window.counters().glyphs;
-    assert_eq!((glyphs.waited, glyphs.pending), (0, 1), "{glyphs:?}");
+    dropper.join().expect("the worker is dropped");
     assert!(
-        shared.raster_worker().is_some(),
-        "another worker can attach"
+        start.elapsed() < Duration::from_secs(2),
+        "the drop ended the wait"
     );
+    let glyphs = window.counters().glyphs;
+    assert_eq!(
+        (glyphs.waited, glyphs.timed_out, glyphs.pending),
+        (1, 0, 1),
+        "{glyphs:?}"
+    );
+    // With no worker no window waits.
+    window.apply(&draw(&[(1, key(COVERAGE, 1), [30.0, 20.0])], false));
+    assert_eq!(window.counters().glyphs.waited, 1);
+    // Another worker attaches, and the first one's stopper leaves it: it
+    // rasters the queued keys and a new one within the next apply's wait.
+    let second = shared.raster_worker().expect("another worker can attach");
+    let stop = second.stopper();
+    let gate = Arc::new(Gate::default());
+    gate.set(true);
+    let source = Fake {
+        gate,
+        log: Arc::new(Mutex::new(Vec::new())),
+    };
+    let thread = std::thread::spawn(move || second.run(source));
+    stale.stop();
+    let applied = window.apply(&draw(&[(2, key(COVERAGE, 2), [10.0, 30.0])], false));
+    stop.stop();
+    thread.join().expect("the worker returns");
+    assert_eq!(applied.slot_bytes, 48, "all three landed in that apply");
+    assert_eq!(window.counters().glyphs.pending, 0);
 }

@@ -544,4 +544,11 @@ impl DeviceShared {
         self.atlas.wake_owed(&mut Vec::new());
         placed
     }
+
+    /// How many of the device's windows are inside their first-use wait
+    /// for the raster worker, now. Takes the atlas lock: for tests.
+    #[cfg(feature = "testing")]
+    pub fn glyph_windows_waiting(&self) -> usize {
+        self.atlas.windows_waiting()
+    }
 }

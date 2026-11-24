@@ -93,6 +93,9 @@ pub trait RasterSource: Send {
 #[derive(Debug)]
 pub struct RasterWorker {
     shared: Arc<DeviceShared>,
+    /// Its attachment: what its stopper and its drop act on, so neither
+    /// acts on a worker attached after it.
+    id: u64,
     /// [`Self::run`] returned on a stop, which detached it already.
     stopped: bool,
 }
@@ -100,7 +103,7 @@ pub struct RasterWorker {
 impl Drop for RasterWorker {
     fn drop(&mut self) {
         if !self.stopped {
-            self.shared.atlas.detach_worker();
+            self.shared.atlas.detach_worker(self.id);
         }
     }
 }
@@ -109,14 +112,15 @@ impl Drop for RasterWorker {
 #[derive(Debug, Clone)]
 pub struct RasterStop {
     shared: Arc<DeviceShared>,
+    id: u64,
 }
 
 impl RasterStop {
     /// The worker returns from [`RasterWorker::run`] once its chunk is
     /// done; windows stop waiting for first uses. Queued keys stay queued
-    /// for a worker attached later.
+    /// for a worker attached later, which this does not stop.
     pub fn stop(&self) {
-        self.shared.atlas.stop_worker();
+        self.shared.atlas.stop_worker(self.id);
     }
 }
 
@@ -125,8 +129,9 @@ impl DeviceShared {
     /// when the device has one already. From now on a window waits, once
     /// per first use, for the rasters its new glyphs need.
     pub fn raster_worker(self: &Arc<Self>) -> Option<RasterWorker> {
-        self.atlas.attach_worker().then(|| RasterWorker {
+        self.atlas.attach_worker().map(|id| RasterWorker {
             shared: Arc::clone(self),
+            id,
             stopped: false,
         })
     }
@@ -147,6 +152,7 @@ impl RasterWorker {
     pub fn stopper(&self) -> RasterStop {
         RasterStop {
             shared: Arc::clone(&self.shared),
+            id: self.id,
         }
     }
 

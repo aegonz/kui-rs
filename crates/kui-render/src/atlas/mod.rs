@@ -300,9 +300,11 @@ pub(crate) struct AtlasState {
     prewarm: VecDeque<u32>,
     /// The windows that wait on rasters, by wait index (`wait`).
     windows: Vec<WindowWait>,
-    /// A raster worker serves the queues: a window waits for its first
-    /// uses only then.
-    worker: bool,
+    /// The id of the raster worker that serves the queues, when one is
+    /// attached: a window waits for its first uses only then.
+    worker: Option<u64>,
+    /// The id the next worker attached gets.
+    next_worker: u64,
     /// The worker is asked to return.
     stop: bool,
 }
@@ -324,7 +326,8 @@ impl AtlasState {
             first_use: VecDeque::with_capacity(ROOM),
             prewarm: VecDeque::new(),
             windows: Vec::new(),
-            worker: false,
+            worker: None,
+            next_worker: 0,
             stop: false,
         }
     }
@@ -837,16 +840,18 @@ impl GlyphAtlas {
         call_wakers(scratch);
     }
 
-    /// Attach the device's raster worker: false when one is attached
-    /// already. From then on a window waits for its first uses.
-    pub(crate) fn attach_worker(&self) -> bool {
+    /// Attach the device's raster worker: its id, or `None` when one is
+    /// attached already. From then on a window waits for its first uses.
+    pub(crate) fn attach_worker(&self) -> Option<u64> {
         let mut state = self.lock(&mut LockWaits::default());
-        if state.worker {
-            return false;
+        if state.worker.is_some() {
+            return None;
         }
-        state.worker = true;
+        let id = state.next_worker;
+        state.next_worker += 1;
+        state.worker = Some(id);
         state.stop = false;
-        true
+        Some(id)
     }
 
     /// The worker's next keys, up to `most` into `out` (first uses first):
@@ -857,7 +862,7 @@ impl GlyphAtlas {
         loop {
             if state.stop {
                 state.stop = false;
-                state.worker = false;
+                state.worker = None;
                 return false;
             }
             state.next_chunk(out, most);
@@ -885,25 +890,35 @@ impl GlyphAtlas {
         call_wakers(scratch);
     }
 
-    /// The worker went without a stop (it never ran, or its run unwound):
-    /// windows stop waiting for first uses, and another worker can attach.
-    pub(crate) fn detach_worker(&self) {
+    /// Worker `id` went without a stop (it never ran, or its run
+    /// unwound): windows stop waiting for first uses, and another worker
+    /// can attach. A worker attached since is left as it is.
+    pub(crate) fn detach_worker(&self, id: u64) {
         let mut state = self.lock(&mut LockWaits::default());
-        state.worker = false;
-        state.stop = false;
-        state.wake_waiting();
+        if state.worker == Some(id) {
+            state.worker = None;
+            state.stop = false;
+            state.wake_waiting();
+        }
     }
 
-    /// Ask the worker to return once its chunk is done: from now on no
-    /// window waits for first uses, and those waiting stop.
-    pub(crate) fn stop_worker(&self) {
+    /// Ask worker `id` to return once its chunk is done: from now on no
+    /// window waits for first uses, and those waiting stop. A worker
+    /// attached since is left as it is.
+    pub(crate) fn stop_worker(&self, id: u64) {
         let mut state = self.lock(&mut LockWaits::default());
-        if state.worker {
+        if state.worker == Some(id) {
             state.stop = true;
             state.wake_waiting();
         }
         drop(state);
         self.work.notify_all();
+    }
+
+    /// How many windows are inside their first-use wait. For tests.
+    #[cfg(feature = "testing")]
+    pub(crate) fn windows_waiting(&self) -> usize {
+        self.lock(&mut LockWaits::default()).windows_waiting()
     }
 
     /// The worker's thread did not get its QoS class.
