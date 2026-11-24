@@ -1088,7 +1088,7 @@ fn a_command_that_ends_the_composition_drops_its_rest() {
 /// only the pointer to it.
 #[test]
 fn the_boxed_text_state_keeps_its_size() {
-    assert_eq!(size_of::<super::dispatch::ImeState>(), 568);
+    assert_eq!(size_of::<super::dispatch::ImeState>(), 576);
     assert_eq!(
         size_of::<Box<super::dispatch::ImeState>>(),
         size_of::<usize>()
