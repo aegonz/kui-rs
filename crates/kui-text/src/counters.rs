@@ -11,7 +11,7 @@ use std::cell::Cell;
 
 thread_local! {
     static SHAPE_INVOCATIONS: Cell<u64> = const { Cell::new(0) };
-    static BUFFERS_SHAPED: Cell<u64> = const { Cell::new(0) };
+    static TEXTS_SHAPED: Cell<u64> = const { Cell::new(0) };
 }
 
 /// Text work done by one thread ([`Self::this_thread`]).
@@ -21,9 +21,9 @@ pub(crate) struct TextCounters {
     /// cache miss and when it prewarms. The ellipsis search runs several
     /// cosmic-text passes inside one request.
     pub(crate) shape_invocations: u64,
-    /// cosmic-text buffers shaped: one per shape request, plus one per
-    /// probe of its ellipsis search the shape did not keep.
-    pub(crate) buffers_shaped: u64,
+    /// Texts handed to cosmic-text to shape: one per shape request, plus
+    /// one per probe of its ellipsis search the shape did not keep.
+    pub(crate) texts_shaped: u64,
 }
 
 impl TextCounters {
@@ -32,7 +32,7 @@ impl TextCounters {
     pub(crate) fn this_thread() -> Self {
         Self {
             shape_invocations: SHAPE_INVOCATIONS.with(Cell::get),
-            buffers_shaped: BUFFERS_SHAPED.with(Cell::get),
+            texts_shaped: TEXTS_SHAPED.with(Cell::get),
         }
     }
 
@@ -43,21 +43,22 @@ impl TextCounters {
             shape_invocations: self
                 .shape_invocations
                 .saturating_sub(earlier.shape_invocations),
-            buffers_shaped: self.buffers_shaped.saturating_sub(earlier.buffers_shaped),
+            texts_shaped: self.texts_shaped.saturating_sub(earlier.texts_shaped),
         }
     }
 }
 
-/// Count one shape request on the calling thread. `TextBuffer::with_flags`
-/// calls it (and `TextBuffer::new` through it); nothing else shapes.
+/// Count one shape request on the calling thread. `TextBuffer::new_in`
+/// calls it (and `TextBuffer::new` and `with_flags` through it); nothing
+/// else shapes.
 pub(crate) fn note_shape() {
     SHAPE_INVOCATIONS.with(|count| count.set(count.get() + 1));
 }
 
-/// Count one cosmic-text buffer shaped on the calling thread.
-/// `shape_buffer` calls it; nothing else shapes a buffer.
-pub(crate) fn note_buffer_shaped() {
-    BUFFERS_SHAPED.with(|count| count.set(count.get() + 1));
+/// Count one text handed to cosmic-text to shape on the calling thread.
+/// `shape_into` calls it; nothing else shapes a buffer.
+pub(crate) fn note_text_shaped() {
+    TEXTS_SHAPED.with(|count| count.set(count.get() + 1));
 }
 
 #[cfg(test)]
@@ -135,11 +136,11 @@ mod tests {
     fn since_saturates() {
         let later = TextCounters {
             shape_invocations: 1,
-            buffers_shaped: 2,
+            texts_shaped: 2,
         };
         let earlier = TextCounters {
             shape_invocations: 3,
-            buffers_shaped: 4,
+            texts_shaped: 4,
         };
         assert_eq!(later.since(earlier), TextCounters::default());
     }

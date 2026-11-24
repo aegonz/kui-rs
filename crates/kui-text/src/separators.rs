@@ -7,7 +7,7 @@
 //! inside one cosmic line split it into paragraphs, and mixed directions
 //! trip the assertion. Release builds abort on it (`panic = "abort"`).
 //!
-//! [`guard_paragraph_separators`] runs in `shape_buffer`, the one function
+//! [`guard_paragraph_separators`] runs in `shape_into`, the one function
 //! that hands text to cosmic-text, so every shape (layout, damage, atlas
 //! preparation, tessellation, the ellipsis search) is covered. Each
 //! separator becomes `\n` in a multi-line style, so it still ends its

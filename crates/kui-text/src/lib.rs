@@ -53,7 +53,7 @@ pub use builder::{
     LibraryBuild, PendingLibrary, SystemFonts,
 };
 #[cfg(test)]
-pub(crate) use counters::{TextCounters, note_buffer_shaped, note_shape};
+pub(crate) use counters::{TextCounters, note_shape, note_text_shaped};
 pub use engine::{LineBox, StyleId, TextEngine};
 pub use family::FontFamily;
 pub use font_match_scans::FontMatchScans;
