@@ -249,7 +249,7 @@ impl KeyId {
 /// focus, whose repeats and release are swallowed until it is pressed
 /// afresh. One entry per key, the oldest first, at most [`KEYS_HELD`],
 /// inline.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 struct HeldKeys {
     entries: [(KeyId, Option<NodeId>); KEYS_HELD],
     len: u8,
@@ -284,6 +284,7 @@ impl HeldKeys {
     /// Remove the entry at `i`, keeping the others' order.
     fn remove(&mut self, i: usize) {
         let len = usize::from(self.len);
+        debug_assert!(i < len, "removing entry {i} of {len}");
         self.entries.copy_within(i + 1..len, i);
         self.len -= 1;
     }
@@ -1533,11 +1534,11 @@ impl Phases {
     /// key's press, once, unless the pointer's cancel `reached` it; the
     /// rest of each press is swallowed.
     fn cancel_keys(&mut self, reached: [Option<NodeId>; 3], stamp: Stamp, now: Instant) {
+        // Delivering a Cancel never touches the list (only `swallowed` and
+        // `hold` do), so it is read afresh by index around each delivery.
         for i in 0..self.input.keys.as_slice().len() {
             let held = self.input.keys.as_slice();
-            let Some(&(_, by)) = held.get(i) else {
-                break;
-            };
+            let by = held[i].1;
             let first = !held[..i].iter().any(|&(_, other)| other == by);
             if let Some(node) = by
                 && first

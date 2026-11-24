@@ -158,7 +158,9 @@ pub enum Key {
 /// On macOS it is the virtual key code. A key's press, repeats and release
 /// carry the same one whatever the layout or the modifiers held, while its
 /// logical [`Key`] can differ between them: Shift+A goes down as `'A'` and,
-/// with Shift let go first, comes up as `'a'`.
+/// with Shift let go first, comes up as `'a'`. The host may give two keys
+/// one code (kui-host on macOS gives the ISO section key the grave key's),
+/// and those two then pair as one key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ScanCode(pub u32);
 
