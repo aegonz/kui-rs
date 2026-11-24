@@ -328,6 +328,9 @@ pub(crate) struct Spot {
     pub(crate) base: [f32; 2],
     pub(crate) row: RowIndex,
     pub(crate) root: bool,
+    /// It declared a segment: its records are kept ([`Painter::finish`]),
+    /// or dropped ([`Painter::undeclared`]).
+    pub(crate) paints: bool,
 }
 
 /// The sum, in whole device pixels, of the offsets of `from` and its
@@ -604,6 +607,7 @@ impl Painter {
             base,
             row: dir.root_row,
             root,
+            paints: dir.paints,
         }
     }
 
@@ -616,16 +620,7 @@ impl Painter {
             return;
         };
         if !dir.paints {
-            let drew = !self.scratch.is_empty();
-            self.scratch.clear();
-            if drew {
-                self.stats.undeclared += 1;
-                debug_assert!(
-                    false,
-                    "{id:?} painted but declared no segment: mount it with \
-                     `MountSpec::segment`"
-                );
-            }
+            self.undeclared(id);
             return;
         }
         self.stats.paints += 1;
@@ -667,6 +662,21 @@ impl Painter {
         if !dir.queued {
             dir.queued = true;
             self.queue.push(id);
+        }
+    }
+
+    /// `id`, which declared no segment, returned from its Paint: its
+    /// records are dropped, and counted when there were any.
+    pub(crate) fn undeclared(&mut self, id: NodeId) {
+        let drew = !self.scratch.is_empty();
+        self.scratch.clear();
+        if drew {
+            self.stats.undeclared += 1;
+            debug_assert!(
+                false,
+                "{id:?} painted but declared no segment: mount it with \
+                 `MountSpec::segment`"
+            );
         }
     }
 

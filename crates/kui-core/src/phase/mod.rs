@@ -2519,12 +2519,17 @@ fn paint_node(
     body: &mut dyn Body,
     scale: f32,
 ) {
-    paint_call(tree, rd, queue, node, body, scale, false);
-    tree.paint.finish(node);
+    if paint_call(tree, rd, queue, node, body, scale, false) {
+        tree.paint.finish(node);
+    } else {
+        tree.paint.undeclared(node);
+    }
 }
 
 /// One Paint call of `node`'s `body`, recorded into the painter's
-/// scratch at the node's spot; `recheck`: a test's re-check.
+/// scratch at the node's spot; `recheck`: a test's re-check. Returns
+/// whether the node declared a segment, which keeps its records.
+#[inline(always)]
 fn paint_call(
     tree: &mut Tree,
     rd: &Rd<'_, lane::Paint>,
@@ -2533,7 +2538,7 @@ fn paint_call(
     body: &mut dyn Body,
     scale: f32,
     recheck: bool,
-) {
+) -> bool {
     let Tree {
         table,
         rects,
@@ -2554,12 +2559,13 @@ fn paint_call(
             base: spot.base,
             row: spot.row,
             root: spot.root,
-            own: table.node(node).map(NodeRef::rows).unwrap_or_default(),
+            table,
             recheck,
             committed: &entries[index].committed,
             scale,
         },
     );
+    spot.paints
 }
 
 impl std::fmt::Debug for Phases {

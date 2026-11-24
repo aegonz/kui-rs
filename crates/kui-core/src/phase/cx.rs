@@ -1130,8 +1130,9 @@ pub struct PaintCx<'a> {
     pub(crate) row: RowIndex,
     /// The node is a segment root.
     pub(crate) root: bool,
-    /// The node's own rows.
-    pub(crate) own: NodeRows,
+    /// The table, for the node's own rows: looked up only when the node
+    /// asks for one (most Paints never do).
+    pub(crate) table: &'a NodeTable,
     /// The call re-checks the store (`Phases::recheck_paint`).
     pub(crate) recheck: bool,
     /// The node's committed constraints (`None`: unmeasured), read only
@@ -1159,7 +1160,15 @@ impl PaintCx<'_> {
     /// The node's row `k`, when it has that many: a segment root draws a
     /// group with it ([`Self::group`]).
     pub fn row(&self, k: usize) -> Option<PropId> {
-        self.own.get(k)
+        self.own().get(k)
+    }
+
+    /// The node's own rows.
+    fn own(&self) -> NodeRows {
+        self.table
+            .node(self.node)
+            .map(NodeRef::rows)
+            .unwrap_or_default()
     }
 
     fn at(&self, [x0, y0, x1, y1]: [f32; 4]) -> [f32; 4] {
@@ -1212,12 +1221,13 @@ impl PaintCx<'_> {
              `SegmentSpec {{ root: true, .. }}`",
             self.node
         );
+        let mine = self.own().iter().any(|own| own == row);
         debug_assert!(
-            self.own.iter().any(|own| own == row),
+            mine,
             "{:?} draws a group with {row:?}, which is not one of its rows",
             self.node
         );
-        if !(self.root && self.own.iter().any(|own| own == row)) {
+        if !(self.root && mine) {
             if !self.recheck {
                 self.scratch.bad_groups += 1;
             }
