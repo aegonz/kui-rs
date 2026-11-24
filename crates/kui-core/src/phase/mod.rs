@@ -607,7 +607,10 @@ struct Built {
 /// the work lists, and the painter.
 pub(crate) struct Tree {
     table: NodeTable,
-    paint: Painter,
+    /// Boxed: inline, its ~640 bytes (the store's free lists, the stats)
+    /// push what follows `Phases` in its owner past 4 KiB, where each
+    /// address takes two instructions instead of one.
+    paint: Box<Painter>,
     bodies: Vec<Option<Box<dyn Body>>>,
     /// Each node's offset from its parent's origin and committed size.
     rects: Vec<[f32; 4]>,
@@ -1223,7 +1226,7 @@ impl Phases {
         let cells = u32::try_from(capacity).expect("Config::cells fits a u32");
         let mut tree = Tree {
             table: NodeTable::with_capacity(config.nodes, config.rows),
-            paint: Painter::new(config.nodes),
+            paint: Box::new(Painter::new(config.nodes)),
             bodies: Vec::with_capacity(config.nodes),
             rects: Vec::with_capacity(config.nodes),
             built: Vec::with_capacity(config.nodes),
