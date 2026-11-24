@@ -14,7 +14,7 @@ pub(crate) const MAX_FACES: usize = NO_FACE as usize;
 
 /// The faces of one font library in index order, never changed once
 /// made.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub(crate) struct FaceTable {
     ids: Vec<fontdb::ID>,
     index: FxHashMap<fontdb::ID, u16>,
@@ -93,6 +93,17 @@ mod tests {
         assert_eq!(both.index_of(ids[1]), Some(1));
         assert_eq!(both.id_of(1), Some(ids[1]));
         assert_eq!(both.id_of(2), None);
+    }
+
+    #[test]
+    fn a_table_holds_its_bound() {
+        let mut db = fontdb::Database::new();
+        db.load_font_data(crate::library::tests::TUFFY.to_vec());
+        let id = db.faces().next().expect("Tuffy").id;
+        assert_eq!(
+            FaceTable::of(std::iter::repeat_n(id, MAX_FACES)).len(),
+            MAX_FACES
+        );
     }
 
     #[test]

@@ -111,7 +111,7 @@ fn the_engine_holds_no_lock_atomic_or_clock() {
 /// [`ENGINE_FORBIDDEN`] it may use outside its tests: they read the clock
 /// to time start-up, the library build hands its result over through a
 /// once-cell, and a library's face-table tag comes from a process-wide
-/// counter, taken when a library is built or loads a font. None takes a
+/// counter, taken once, when a library is built. None takes a
 /// lock. `prewarm.rs` may read the clock anywhere in the file, so it
 /// holds start-up methods only: a frame-path method belongs in
 /// `engine.rs`.
@@ -167,6 +167,49 @@ fn only_the_engine_and_prewarm_implement_the_engine() {
     let mut expected: Vec<_> = ENGINE_IMPL_FILES.iter().map(ToString::to_string).collect();
     expected.sort();
     assert_eq!(found, expected, "files holding `impl TextEngine`");
+}
+
+/// A built font library is frozen (F-329): `library.rs`, outside its
+/// tests, has no method taking `&mut self`, so nothing loads a font into a
+/// library or changes it after it is built. The library's `compile_fail`
+/// example refuses `load_font` by name; this refuses any name.
+#[test]
+fn a_built_font_library_has_no_mut_method() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/library.rs");
+    let body = fs::read_to_string(&path).unwrap_or_else(|error| panic!("library.rs: {error}"));
+    let hits = mut_self_lines(&body);
+    assert!(
+        hits.is_empty(),
+        "a font library changes after it is built:\n{}",
+        hits.join("\n")
+    );
+}
+
+/// The lines of `source`, outside comments and `#[cfg(test)]` modules, that
+/// take `self` mutably.
+fn mut_self_lines(source: &str) -> Vec<String> {
+    public_code(source)
+        .lines()
+        .filter(|line| line.contains("&mut self") || line.contains("&mut Self"))
+        .map(|line| line.trim().to_owned())
+        .collect()
+}
+
+#[test]
+fn a_mut_method_is_found() {
+    let source = "\
+impl FontLibrary {
+    pub fn add_face(&mut self, data: &[u8]) -> usize { 0 }
+    pub(crate) fn grow(self: &mut Self) {}
+    pub fn face_count(&self) -> usize { 0 }
+    // pub fn commented(&mut self) {}
+}
+#[cfg(test)]
+mod tests {
+    fn helper(library: &mut FontLibrary) { library.touch(&mut self); }
+}
+";
+    assert_eq!(mut_self_lines(source).len(), 2);
 }
 
 #[test]

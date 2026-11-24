@@ -18,8 +18,9 @@
 //! library holds the same faces at the same indices, and no frame checks
 //! whether its library changed. An engine has no font load of its own
 //! either: one would make its ids diverge from the others'. Adding a font
-//! at run time, if an app ever needs it, is a new library and new engines,
-//! built off the frame path.
+//! at run time, if an app ever needs it, is a new library, new engines and
+//! new [`RasterFaces`], built off the frame path; glyphs cached under the
+//! old library's tag are then dropped.
 //!
 //! The library is built by a [`FontLibraryBuilder`], on a thread of its own
 //! when the host starts ([`FontLibraryBuilder::spawn`]).
