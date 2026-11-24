@@ -251,8 +251,9 @@ impl TextKey {
     }
 
     /// The word this key hashes as: the fields' hash, made once, mixed
-    /// with the width lane (two multiplies; no field is read again). The
-    /// engine's shape cache takes its low half as a bucket's tag.
+    /// with the width lane (two multiplies, four in a bounded lane; no
+    /// field is read again). The engine's shape cache takes its low half as
+    /// a bucket's tag.
     #[inline]
     pub(crate) const fn lane_hash(&self) -> u64 {
         let lane = match self.width {

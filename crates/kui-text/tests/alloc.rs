@@ -361,8 +361,9 @@ fn a_miss_reuses_the_engines_buffer() {
 
 /// What a shape hit costs, per width lane, through an engine: the fastest
 /// of 7 repeats of 400 rounds over 256 texts, in nanoseconds per hit. Each
-/// lane runs in a fresh engine whose first entry is another text, and that
-/// holds the texts' unbounded entries only where the lane says. Lanes: no
+/// lane runs in a fresh engine whose first entry is another text (as in
+/// F-354's rows, so the numbers compare), and that holds the texts'
+/// unbounded entries only where the lane says. Lanes: no
 /// width; a width the text fits, served from the unbounded entry; a width
 /// it wraps at, its own entry after a look at the unbounded one, and with
 /// no unbounded entry to look at; an ellipsis label that fits, served from
