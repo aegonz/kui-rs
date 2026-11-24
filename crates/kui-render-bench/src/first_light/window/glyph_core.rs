@@ -147,8 +147,10 @@ pub(super) struct GlyphCore {
     /// The scripted echo's due times, and the frame thread's first sight
     /// of the next one due (its wake).
     schedule: BarSchedule,
-    /// The echo's jitter seed (both arms).
+    /// The echo's jitter seed (both arms), and its span: one refresh
+    /// period (0, no jitter, when no display period is known).
     seed: u64,
+    span_ns: u64,
     wake_ns: Option<u64>,
     /// The newest injected key press no frame has answered, its stamp.
     pending: Option<u64>,
@@ -189,6 +191,7 @@ impl GlyphCore {
             wait: args.first_use_wait(),
             schedule: echo_schedule(args, period_ns),
             seed: args.echo_jitter_seed(),
+            span_ns: period_ns,
             wake_ns: None,
             pending: None,
             prev: window.counters().glyphs,
@@ -356,6 +359,7 @@ impl GlyphCore {
             "scale": self.scale,
             "echo_arm": format!("{:?}", self.arm),
             "echo_jitter_seed": self.seed,
+            "echo_jitter_span_ns": self.span_ns,
             "resync_requests": resyncs,
             "row_errors": row_errors,
             "waker": "the renderer's glyph waker signals the frame thread's wake slot (Paint), \

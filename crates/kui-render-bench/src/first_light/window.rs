@@ -3600,6 +3600,28 @@ mod tests {
             files["row_errors"].as_u64(),
         );
         assert_eq!(errors, (Some(0), Some(0)));
+        // A row past the row table: the renderer draws without it, and the
+        // read is void.
+        let mut past = super::super::glyph_scene::delta();
+        let row = kui_records::PropId::new(4_000, 0).expect("a row id");
+        past.write_row(
+            row,
+            kui_records::RowLocal::new(None, kui_records::RowKind::Affine),
+        );
+        core.window.apply(&past);
+        let read = core.glyphs.as_ref().expect("a glyph read");
+        let (summary, files) = read.files(&core.frames, &core.window, &core.shared);
+        let errors = (
+            files["resync_requests"].as_u64(),
+            files["row_errors"].as_u64(),
+        );
+        assert_eq!(errors, (Some(0), Some(1)));
+        let renderer = "the renderer asked for 0 resyncs and met 1 row errors";
+        assert!(
+            summary.refused.iter().any(|r| r.starts_with(renderer)),
+            "{:?}",
+            summary.refused
+        );
     }
 
     /// The echo through the product's raster worker, from injected key
@@ -3698,8 +3720,10 @@ mod tests {
         };
         let voids = |refused: &[String]| {
             let scale = refused.iter().any(|r| r.contains("scale changed"));
-            let resync = refused.iter().any(|r| r.contains("1 resyncs"));
-            (scale, resync)
+            let renderer = refused
+                .iter()
+                .any(|r| r.contains("1 resyncs and met 0 row errors"));
+            (scale, renderer)
         };
         let (refused, errors) = read(&core);
         assert_eq!(
