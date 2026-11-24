@@ -26,6 +26,9 @@
 //!   window takes for its assignments ([`AtlasState::request`]). Prewarm
 //!   queues entries behind every first use; a prewarmed entry a window
 //!   waits on before the worker reached it joins the first-use queue too.
+//!   The worker takes the first uses that came since its last take first,
+//!   then those earlier takes left (the latest take's first), so a
+//!   backlog does not hold up what windows ask for now.
 //! - **Writers.** The raster worker, and the test fill
 //!   ([`crate::DeviceShared::fill_glyph`], `testing`). A writer holds the
 //!   writer lock from taking the block to marking it resident (the state
@@ -240,7 +243,8 @@ struct Entry {
     refs: u32,
     /// The windows waiting for it, one bit each (`wait`).
     waiters: u64,
-    /// It is in the first-use queue (or was, and was taken).
+    /// It is in the first-use queue or the backlog (or was, and was
+    /// taken).
     urgent: bool,
 }
 
@@ -304,9 +308,16 @@ pub(crate) struct AtlasState {
     entries: Vec<Entry>,
     alloc: HeapAlloc,
     stats: AtlasStats,
-    /// Entries a window waits on, oldest first, for the worker; each is
-    /// pushed once ([`Entry::urgent`]).
+    /// Entries a window waits on that came since the worker's last take,
+    /// oldest first; each is pushed once ([`Entry::urgent`]). The worker
+    /// serves them before [`Self::backlog`].
     first_use: VecDeque<u32>,
+    /// First uses earlier takes left (more came than a chunk holds): the
+    /// latest take's leftovers first, each take's in their own order. A
+    /// backlog does not hold up what windows ask for after it, so the
+    /// glyphs that stay on screen longest land first in a fast scroll.
+    /// Only the worker's thread touches it (and a detach).
+    backlog: VecDeque<u32>,
     /// Entries prewarm queued, for the worker after every first use.
     prewarm: VecDeque<u32>,
     /// The windows that wait on rasters, by wait index (`wait`).
@@ -335,6 +346,7 @@ impl AtlasState {
             },
             alloc,
             first_use: VecDeque::with_capacity(ROOM),
+            backlog: VecDeque::with_capacity(ROOM),
             prewarm: VecDeque::with_capacity(ROOM),
             windows: Vec::new(),
             worker: None,
@@ -591,38 +603,24 @@ impl AtlasState {
 
     /// Keys for the worker into `out`, each once, skipping entries no
     /// longer queued: up to `most` first uses, or, with none queued, up to
-    /// [`PREWARM_CHUNK`] prewarm keys. A chunk of first uses is not filled
-    /// up with prewarm (its windows' wakers come after the chunk), and a
-    /// first use queued during a prewarm chunk waits for a few rasters at
-    /// most. A first use no slot wants any more (its slots were reassigned
-    /// or reset first) goes behind prewarm instead, and no window waits on
-    /// it from then on ([`Self::forget`]): the worker rasters the glyphs
-    /// windows still wait for first. It looks at [`SWEEP`] ids at most:
-    /// true when it stopped there with nothing taken (the caller takes the
-    /// lock again to go on, rather than waiting for work).
+    /// [`PREWARM_CHUNK`] prewarm keys. The first uses that came since the
+    /// last take go first, then the backlog; those this take leaves go to
+    /// the backlog's front ([`Self::defer_first_uses`]). A chunk of first
+    /// uses is not filled up with prewarm (its windows' wakers come after
+    /// the chunk), and a first use queued during a prewarm chunk waits for
+    /// a few rasters at most. A first use no slot wants any more (its
+    /// slots were reassigned or reset first) goes behind prewarm instead,
+    /// and no window waits on it from then on ([`Self::forget`]): the
+    /// worker rasters the glyphs windows still wait for first. It looks at
+    /// [`SWEEP`] ids at most: true when it stopped there with nothing
+    /// taken (the caller takes the lock again to go on, rather than
+    /// waiting for work).
     fn next_chunk(&mut self, out: &mut Vec<GlyphKeyBits>, most: usize) -> bool {
         let mut looked = 0;
-        while out.len() < most {
-            if looked == SWEEP {
-                return out.is_empty();
-            }
-            let Some(id) = self.first_use.pop_front() else {
-                break;
-            };
-            looked += 1;
-            let entry = &mut self.entries[id as usize];
-            if entry.state != State::Queued || out.contains(&entry.key) {
-                continue;
-            }
-            if entry.refs == 0 {
-                entry.urgent = false;
-                let waiters = std::mem::take(&mut entry.waiters);
-                self.prewarm.push_back(id);
-                self.stats.abandoned += 1;
-                self.forget(waiters);
-                continue;
-            }
-            out.push(entry.key);
+        let swept = self.next_first_uses(out, most, &mut looked);
+        self.defer_first_uses();
+        if swept {
+            return out.is_empty();
         }
         if !out.is_empty() {
             return false;
@@ -643,12 +641,63 @@ impl AtlasState {
         false
     }
 
+    /// [`Self::next_chunk`]'s first uses, up to `most` into `out`: those
+    /// that came since the last take first, then the backlog. Each id
+    /// looked at counts in `looked`; true when it stopped at [`SWEEP`].
+    fn next_first_uses(
+        &mut self,
+        out: &mut Vec<GlyphKeyBits>,
+        most: usize,
+        looked: &mut usize,
+    ) -> bool {
+        while out.len() < most {
+            if *looked == SWEEP {
+                return true;
+            }
+            let Some(id) = self
+                .first_use
+                .pop_front()
+                .or_else(|| self.backlog.pop_front())
+            else {
+                break;
+            };
+            *looked += 1;
+            let entry = &mut self.entries[id as usize];
+            if entry.state != State::Queued || out.contains(&entry.key) {
+                continue;
+            }
+            if entry.refs == 0 {
+                entry.urgent = false;
+                let waiters = std::mem::take(&mut entry.waiters);
+                self.prewarm.push_back(id);
+                self.stats.abandoned += 1;
+                self.forget(waiters);
+                continue;
+            }
+            out.push(entry.key);
+        }
+        false
+    }
+
+    /// What a take left of the first uses that came since the last one
+    /// goes to the backlog's front, in its order: the first uses that come
+    /// next go ahead of it in turn. Two copies of at most the ids it moves
+    /// (appended, then rotated to the front: std's rotation copies the
+    /// shorter side), and an id moves once; [`Self::keep_room`] keeps the
+    /// room for the moves, so they allocate only after a frame grew the
+    /// first-use queue.
+    fn defer_first_uses(&mut self) {
+        let left = self.first_use.len();
+        self.backlog.append(&mut self.first_use);
+        self.backlog.rotate_right(left);
+    }
+
     /// Worker `id` went without a stop: it is detached, and windows stop
     /// waiting for first uses. The first uses it took and did not place go
-    /// back on the first-use queue (in id order) for the next worker, and
-    /// an entry it left being written is lost: the caller holds the writer
-    /// lock, so no writer is writing it. A worker attached since is left
-    /// as it is.
+    /// back on the first-use queue with the backlog (in id order) for the
+    /// next worker, and an entry it left being written is lost: the caller
+    /// holds the writer lock, so no writer is writing it. A worker
+    /// attached since is left as it is.
     fn detach(&mut self, id: u64) {
         if self.worker != Some(id) {
             return;
@@ -656,6 +705,7 @@ impl AtlasState {
         self.worker = None;
         self.stop = false;
         self.first_use.clear();
+        self.backlog.clear();
         for at in 0..self.entries.len() as u32 {
             let entry = self.entries[at as usize];
             match entry.state {
@@ -667,16 +717,21 @@ impl AtlasState {
         self.wake_waiting();
     }
 
-    /// Restore the room a frame's new keys take ([`ROOM`]): on the
-    /// worker's thread, after a chunk. It allocates only when a frame used
-    /// the room up.
+    /// Restore the room a frame's new keys take ([`ROOM`]), and the room
+    /// the worker's takes move ids into: on the worker's thread, after a
+    /// chunk. It allocates only when a frame used the room up.
     fn keep_room(&mut self) {
         self.map.reserve(ROOM);
         self.entries.reserve(ROOM);
         self.first_use.reserve(ROOM);
+        // Until the next chunk, the ids a take leaves to the backlog come
+        // from the first-use queue: at most its capacity, unless a frame
+        // grows it (counted in `frame_grows`).
+        self.backlog.reserve(self.first_use.capacity());
         // Every id a sweep puts behind prewarm comes from the first-use
-        // queue.
-        self.prewarm.reserve(self.first_use.capacity());
+        // queue or the backlog.
+        self.prewarm
+            .reserve(self.first_use.capacity() + self.backlog.len());
     }
 }
 
@@ -1496,5 +1551,121 @@ mod tests {
         assert!(!state.is_waiting(window), "woken");
         assert_eq!(state.windows[window as usize].outstanding, 0);
         assert!(!waiter.landed(), "nothing landed");
+    }
+
+    /// Entry `key`'s id.
+    fn id(state: &AtlasState, key: GlyphKeyBits) -> u32 {
+        state.map[&MapKey(key)]
+    }
+
+    #[test]
+    fn first_uses_that_come_after_a_backlog_go_ahead_of_it_each_take_in_order() {
+        let mut state = state(1024);
+        let window = state.join(Arc::new(GlyphWaiter::new()));
+        // Two frames' first uses: `a*` from the first, `b*` from the next.
+        let [a0, a1, a2, a3, b0, b1, b2] = [0, 1, 2, 3, 4, 5, 6].map(|n| key([90, n, 0, 0]));
+        // The first frame asks for four; the worker's chunk holds one.
+        for k in [a0, a1, a2, a3] {
+            want(&mut state, k, window);
+        }
+        let mut chunk = Vec::new();
+        state.next_chunk(&mut chunk, 1);
+        assert_eq!(chunk, [a0]);
+        // The next frame asks for three, and `a2`'s slot is reassigned.
+        for k in [b0, b1, b2] {
+            want(&mut state, k, window);
+        }
+        state.release(id(&state, a2));
+        chunk.clear();
+        state.next_chunk(&mut chunk, 2);
+        assert_eq!(chunk, [b0, b1], "the newest first uses first, in order");
+        chunk.clear();
+        state.next_chunk(&mut chunk, 8);
+        assert_eq!(
+            chunk,
+            [b2, a1, a3],
+            "then what the take before left; `a2` goes behind prewarm"
+        );
+        assert_eq!(state.stats.abandoned, 1);
+        assert!(state.first_use.is_empty() && state.backlog.is_empty());
+    }
+
+    #[test]
+    fn a_worker_gone_without_a_stop_leaves_its_backlog_to_the_next_once() {
+        let mut state = state(1024);
+        let window = state.join(Arc::new(GlyphWaiter::new()));
+        state.worker = Some(0);
+        let keys = [43, 44, 45].map(|n| key([n, 0, 0, 0]));
+        for k in keys {
+            want(&mut state, k, window);
+        }
+        let mut chunk = Vec::new();
+        state.next_chunk(&mut chunk, 1);
+        assert_eq!(chunk, [keys[0]]);
+        assert_eq!(state.backlog.len(), 2);
+        state.detach(0);
+        // The next worker: every first use once, in id order (the first
+        // was taken, not placed).
+        let mut taken = Vec::new();
+        for _ in 0..8 {
+            chunk.clear();
+            state.next_chunk(&mut chunk, 1);
+            taken.extend_from_slice(&chunk);
+        }
+        assert_eq!(taken, keys);
+    }
+
+    #[test]
+    fn a_take_moves_ids_into_the_room_kept_for_it() {
+        let mut state = state(1 << 20);
+        let window = state.join(Arc::new(GlyphWaiter::new()));
+        let room = |state: &AtlasState| {
+            (
+                state.first_use.capacity(),
+                state.backlog.capacity(),
+                state.prewarm.capacity(),
+            )
+        };
+        // A frame asks for a room's worth; the worker takes a chunk and
+        // leaves the rest to the backlog.
+        let ids: Vec<u32> = (0..ROOM as u32)
+            .map(|n| {
+                let (Lookup::Pending { id }, _) = want(&mut state, key([91, n, 0, 0]), window)
+                else {
+                    panic!("a first use");
+                };
+                id
+            })
+            .collect();
+        let kept = room(&state);
+        let mut chunk = Vec::new();
+        state.next_chunk(&mut chunk, crate::RASTER_CHUNK);
+        assert_eq!(room(&state), kept, "the room made with the map");
+        assert_eq!(state.backlog.len(), ROOM - crate::RASTER_CHUNK);
+        state.keep_room();
+        // Their slots are reassigned before the worker gets to them, and
+        // the next frame asks for a room's worth no slot keeps: the worker
+        // sweeps both behind prewarm, take after take, with no chunk (and
+        // no `keep_room`) between them.
+        for id in ids {
+            state.release(id);
+        }
+        for n in 0..ROOM as u32 {
+            state.request(key([92, n, 0, 0]), window);
+        }
+        let kept = room(&state);
+        let swept = 2 * ROOM - crate::RASTER_CHUNK;
+        let mut takes = 0;
+        while !(state.first_use.is_empty() && state.backlog.is_empty()) {
+            chunk.clear();
+            state.next_chunk(&mut chunk, crate::RASTER_CHUNK);
+            takes += 1;
+            assert_eq!(room(&state), kept, "take {takes}");
+        }
+        assert_eq!(takes, swept.div_ceil(SWEEP), "a sweep a take");
+        assert_eq!(state.stats.abandoned, swept as u64);
+        // The last take swept fewer than SWEEP, then took prewarm's turn.
+        assert_eq!(chunk.len(), PREWARM_CHUNK);
+        assert_eq!(state.prewarm.len() + PREWARM_CHUNK, swept);
     }
 }
