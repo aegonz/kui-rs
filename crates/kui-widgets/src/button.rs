@@ -10,7 +10,7 @@ use kui_core::phase::{
 };
 use kui_records::KindId;
 
-use crate::feel::{Finish, Part, State, paint_part};
+use crate::feel::{Finish, Part, PartDraw, State, paint_part};
 use crate::look::{WidgetInput, WidgetProps};
 use crate::widget::Widget;
 
@@ -348,14 +348,8 @@ impl<C: Click> Body for ButtonBody<C> {
         }
         let size = cx.size();
         let state = self.interaction.state(button.enabled);
-        let _ink = paint_part(
-            cx,
-            look,
-            recipe,
-            state,
-            [0.0, 0.0, size.width, size.height],
-            ring,
-        );
+        let part = PartDraw::new(recipe, state, [0.0, 0.0, size.width, size.height]).ring(ring);
+        let _ink = paint_part(cx, look, part);
     }
 
     fn event(&mut self, cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {

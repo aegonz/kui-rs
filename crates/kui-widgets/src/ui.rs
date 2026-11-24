@@ -218,7 +218,7 @@ impl<'k> Ui<'k> {
 
     /// The look the widgets it names are bound to.
     #[inline]
-    pub const fn look(&self) -> Look {
+    pub const fn current_look(&self) -> Look {
         self.look
     }
 

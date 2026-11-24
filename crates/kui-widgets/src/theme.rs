@@ -531,10 +531,11 @@ pub(crate) const fn paint(token: Token, chrome: Block, accent: Block) -> Paint {
     }
 }
 
-/// A label's type: the size and weight its text takes from the theme, so
-/// no label names a size. A switchable type scale is a later axis.
+/// A label's role: the size and weight its text takes from the theme, so
+/// no label names a size (kui-text's `TextStyle` is what a role resolves
+/// to). A switchable type scale is a later axis.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum TextStyle {
+pub enum TextRole {
     /// Running text: 13 pt, regular.
     #[default]
     Body,
@@ -548,7 +549,7 @@ pub enum TextStyle {
     Heading,
 }
 
-impl TextStyle {
+impl TextRole {
     /// Its size in points.
     pub const fn size(self) -> f32 {
         match self {
