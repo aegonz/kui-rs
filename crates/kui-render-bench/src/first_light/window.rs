@@ -1356,6 +1356,13 @@ struct GlyphRead {
     files: Option<serde_json::Value>,
 }
 
+impl GlyphRead {
+    /// The run's exit verdict on the glyph read: its refusal, if any.
+    fn verdict(&self) -> Result<(), String> {
+        (self.refused.as_ref()).map_or(Ok(()), |r| Err(format!("refused: {r}")))
+    }
+}
+
 /// The files' top-level `refused`: the display check's refusal, then the
 /// glyph read's, so a reader that keys on it takes neither void run as
 /// good.
@@ -1701,12 +1708,7 @@ impl FirstLight {
         drop(out);
         let check = self.display_check(summary.presented_per_s);
         let refused = run_refused(check.refused.as_deref(), glyphs.refused.as_deref());
-        let backing = (self.backing(&check)).and_then(|()| {
-            glyphs
-                .refused
-                .as_ref()
-                .map_or(Ok(()), |r| Err(format!("refused: {r}")))
-        });
+        let backing = self.backing(&check).and(glyphs.verdict());
         let Some(dir) = &self.args.frames_out else {
             return backing;
         };
