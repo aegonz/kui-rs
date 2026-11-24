@@ -103,11 +103,9 @@ const ATTEMPTS: usize = 3;
 /// Run `attempt` until its control vouches for it, at most [`ATTEMPTS`]
 /// times. Each attempt checks the arms' own assertions (a failed one fails
 /// the test, whatever the control showed) and returns `Err(why)` when its
-/// control could not vouch. When no run vouched, the test passes with one
-/// line on the process's stderr, written past the test harness's capture
-/// so that the floor's log records it:
-/// `INCONCLUSIVE: <test> (kui-render-bench harness_gpu): no run of <n> could vouch: <why>`;
-/// with [`CONTROLS_ENV`] set to `strict` it fails instead.
+/// control could not vouch. When no run vouched, [`inconclusive`] passes
+/// or fails the test, with the line
+/// `<test> (kui-render-bench harness_gpu): no run of <n> could vouch: <why>`.
 fn vouched(test: &str, mut attempt: impl FnMut() -> Result<(), String>) {
     let strict = strict_controls();
     let mut reason = String::new();
@@ -180,6 +178,16 @@ fn an_inconclusive_control_fails_on_a_quiet_machine_or_strict() {
     }
 }
 
+/// `inconclusive` acts on the verdict: strict fails, whatever the load.
+#[test]
+#[should_panic(expected = "KUI_GPU_CONTROLS=strict")]
+fn an_inconclusive_test_fails_when_strict() {
+    inconclusive(
+        true,
+        "an_inconclusive_test_fails_when_strict (kui-render-bench harness_gpu)",
+    );
+}
+
 /// A resolve after the frame completed reads every frame's passes, fresh,
 /// in both modes. The control, run after the arms on each attempt: a
 /// resolve in the frame's own submission (the measured failure) reads a
@@ -224,10 +232,11 @@ fn resolve_after_completion_is_valid() {
 }
 
 /// The 1-minute load above which `pacing_detects_overrun` skips its light
-/// control: this machine's performance cores (an M4 Pro, 8 of 12). At loads
-/// of 17 to 30 the light scene's wakes missed 120 Hz slots, failing one run
-/// in six at 17-22 and every run at 26-30 (F-104). An unreadable load runs
-/// the control.
+/// control (an unreadable load runs it), and above which
+/// [`inconclusive_verdict`] lets a control that could not vouch pass: this
+/// machine's performance cores (an M4 Pro, 8 of 12). At loads of 17 to 30
+/// the light scene's wakes missed 120 Hz slots, failing one run in six at
+/// 17-22 and every run at 26-30 (F-104).
 const CONTROL_MAX_LOAD: f64 = 8.0;
 
 #[test]
@@ -318,8 +327,8 @@ fn clock_label_flips_with_load_mode() {
     // on this machine the probe after a fast back-to-back run has read the
     // slow clock (23 us against a 13.9 us reference), so a back-to-back
     // `low` is a reading, not a bug. An inverted pair on sane probes is a
-    // bug. On a probe a loaded CPU preempted it is no reading, and passes
-    // as inconclusive unless KUI_GPU_CONTROLS=strict (F-376). The label
+    // bug. On a probe a loaded CPU preempted it is no reading, and goes to
+    // `inconclusive` (F-376), which passes or fails it. The label
     // rule itself is held by the clock module's unit tests.
     match inversion(paced, b2b) {
         Inversion::NotInverted => {}
