@@ -1317,11 +1317,11 @@ fn text_input_and_the_ime_mode_go_through_the_window() {
         "the flag cleared on the focus"
     );
     core.core.lease().set_flags(root, text_flags).unwrap();
-    core.build();
+    core.next_wake();
     assert_eq!(
         (sink.wakes(), calls.take().ime),
         (3, Some(ImeMode::Text)),
-        "a flag set with no input, at the build's hover re-test"
+        "a flag set with no input, at the loop's next wake (its hover re-test)"
     );
 }
 
