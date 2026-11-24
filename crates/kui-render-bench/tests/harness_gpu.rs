@@ -3,9 +3,11 @@
 //! The tests share the GPU, so each takes [`GPU`] first. Without an adapter
 //! they fail, unless `KUI_RENDER_NO_GPU_OK=1` says the machine has none.
 //! A control that needs the GPU still busy, which a loaded CPU can take
-//! away, makes its test inconclusive rather than failed, unless
-//! `KUI_GPU_CONTROLS=strict` ([`vouched`], F-356). So does a clock probe
-//! that a loaded CPU preempted ([`inversion`], F-376).
+//! away, makes its test inconclusive rather than failed ([`vouched`],
+//! F-356). So does a clock probe that a loaded CPU preempted
+//! ([`inversion`], F-376). Both fail instead with `KUI_GPU_CONTROLS=strict`,
+//! or on a quiet machine, where only a broken control fails to show
+//! ([`inconclusive`], F-357).
 
 use std::hint::black_box;
 use std::io::Write;
@@ -126,12 +128,56 @@ fn vouched(test: &str, mut attempt: impl FnMut() -> Result<(), String>) {
     );
 }
 
-/// Pass as inconclusive with `INCONCLUSIVE: <line>` on the process's
-/// stderr, or fail with `line` when `strict` ([`CONTROLS_ENV`]).
+/// Pass as inconclusive with `INCONCLUSIVE: <line>; 1-minute load <n>` on
+/// the process's stderr, or fail with that line ([`inconclusive_verdict`]).
+/// Every inconclusive test of this file goes through here, so the line has
+/// one form and one rule.
 fn inconclusive(strict: bool, line: &str) {
-    assert!(!strict, "{line} ({CONTROLS_ENV}=strict)");
+    let load = harness::load_average();
+    let line = format!("{line}; 1-minute load {load:.1}");
+    if let Some(why) = inconclusive_verdict(strict, load) {
+        panic!("{line}: {why}");
+    }
     // Past the capture: libtest captures `eprintln!`, not the handle.
     let _ = writeln!(std::io::stderr().lock(), "INCONCLUSIVE: {line}");
+}
+
+/// Why a test whose control could not vouch fails instead of passing as
+/// inconclusive, or `None` to pass. It fails with `strict`
+/// ([`CONTROLS_ENV`]), and on a quiet machine: at a 1-minute load at most
+/// [`CONTROL_MAX_LOAD`], or one that cannot be read, nothing takes the GPU
+/// or the CPU away from the control, so a control that does not show is a
+/// control that stopped working (F-357; F-356's review saw a blinded
+/// detector pass for good as "inconclusive").
+fn inconclusive_verdict(strict: bool, load: f64) -> Option<String> {
+    if strict {
+        Some(format!("{CONTROLS_ENV}=strict"))
+    } else if load > CONTROL_MAX_LOAD {
+        None
+    } else {
+        Some(format!(
+            "the machine is quiet (1-minute load at most {CONTROL_MAX_LOAD}, or unreadable), so \
+             the control must show"
+        ))
+    }
+}
+
+/// A loaded machine passes as inconclusive; a quiet one, or strict, fails
+/// (F-357).
+#[test]
+fn an_inconclusive_control_fails_on_a_quiet_machine_or_strict() {
+    assert_eq!(inconclusive_verdict(false, 26.4), None);
+    assert_eq!(inconclusive_verdict(false, 8.01), None);
+    for load in [8.0, 2.5, 0.0, f64::NAN] {
+        let why = inconclusive_verdict(false, load).expect("quiet fails");
+        assert!(why.contains("quiet"), "{load}: {why}");
+    }
+    for load in [26.4, 2.5, f64::NAN] {
+        assert_eq!(
+            inconclusive_verdict(true, load).as_deref(),
+            Some("KUI_GPU_CONTROLS=strict")
+        );
+    }
 }
 
 /// A resolve after the frame completed reads every frame's passes, fresh,
@@ -169,9 +215,9 @@ fn resolve_after_completion_is_valid() {
         } else {
             Err(format!(
                 "a same-submit resolve read stale ends on only {bad} of {rendered} frames (it \
-                 must on most; {timed} were timed): likely the GPU was done before the resolve \
-                 ran; 1-minute load {:.1}",
-                harness::load_average()
+                 must on most; {timed} were timed, {} refused): likely the GPU was done before \
+                 the resolve ran",
+                rendered.saturating_sub(timed)
             ))
         }
     });
@@ -284,8 +330,7 @@ fn clock_label_flips_with_load_mode() {
             strict,
             &format!(
                 "clock_label_flips_with_load_mode (kui-render-bench harness_gpu): inverted (paced \
-                 high, back to back low) on a preempted probe, {probes}, at a 1-minute load of {:.1}",
-                harness::load_average()
+                 high, back to back low) on a preempted probe, {probes}"
             ),
         ),
     }
