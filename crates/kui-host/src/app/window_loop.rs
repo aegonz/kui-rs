@@ -1465,9 +1465,10 @@ impl PresentedTimes {
             return Some(pending.frame_id);
         }
         let presented_ns = stamp_ns(at);
-        if let Some(refreshes) =
-            kui_frame::refreshes_after_target(presented_ns, pending.target_ns, pending.period_ns)
-        {
+        // Read once, for the depth and the reserve (F-340).
+        let refreshes =
+            kui_frame::refreshes_after_target(presented_ns, pending.target_ns, pending.period_ns);
+        if let Some(refreshes) = refreshes {
             self.depth.sample(refreshes);
         }
         if !self.reserve_armed && pending.period_ns > 0 {
@@ -1475,8 +1476,10 @@ impl PresentedTimes {
             self.reserve
                 .follow(self.key, Duration::from_nanos(pending.period_ns), None);
         }
-        if self.reserve_armed {
-            self.reserve.observe(
+        if self.reserve_armed
+            && let Some(refreshes) = refreshes
+        {
+            self.reserve.observe_refreshes(
                 &kui_frame::PresentedOutcome {
                     presented_ns,
                     exact: true,
@@ -1487,6 +1490,7 @@ impl PresentedTimes {
                     gpu_end: None,
                 },
                 self.depth_estimate,
+                refreshes,
             );
         }
         Some(pending.frame_id)
