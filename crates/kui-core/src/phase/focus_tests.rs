@@ -5,7 +5,10 @@
 
 use super::dispatch_tests::{As, HANDLES, PLAIN, Pad, TAKES, Win, down, mv, stamp, up};
 use super::*;
-use crate::input::{Input, Key, Modifiers, NamedKey, Point, Text, WheelPhase};
+use crate::input::{
+    EditDirection, EditUnit, Input, Key, Modifiers, NamedKey, Point, Text, TextCommand, TextInput,
+    Utf16Range, WheelPhase,
+};
 
 const FOCUSABLE: NodeFlags = NodeFlags::FOCUSABLE;
 const KEYS: NodeFlags = NodeFlags::KEYS;
@@ -37,6 +40,7 @@ fn press(w: &mut Win, key: Key, modifiers: Modifiers) -> Vec<String> {
         repeat: false,
         modifiers,
         text,
+        command: None,
         stamp: stamp(),
     }])
 }
@@ -690,6 +694,7 @@ fn with_no_focus_a_programs_move_follows_the_last_key_or_click() {
         repeat: false,
         modifiers: Modifiers::NONE,
         text: Text::EMPTY,
+        command: None,
         stamp: stamp(),
     }]);
     assert_eq!(
@@ -713,4 +718,154 @@ fn with_no_focus_a_programs_move_follows_the_last_key_or_click() {
         ["a gained Program visible @0 0"],
         "a move tells nothing"
     );
+    click(&mut w, 510.0, 510.0);
+    w.phases.allow_text_dropped();
+    w.send(&[text(TextInput::Unmark)]);
+    assert_eq!(
+        moved(&mut w),
+        ["a gained Program visible @0 0"],
+        "a text input"
+    );
+}
+
+/// `input` from the host's text system.
+fn text(input: TextInput) -> Input {
+    Input::Text {
+        input,
+        stamp: stamp(),
+    }
+}
+
+/// A text field in a panel with `KEYS`, focused by a click: its text
+/// events, and its keys.
+fn text_field(w: &mut Win, flags: NodeFlags) -> NodeId {
+    let root = w.root();
+    let panel = w.add(root, "panel", [100.0, 100.0, 400.0, 200.0], how(KEYS, true));
+    let field = w.add(panel, "field", [10.0, 20.0, 200.0, 30.0], how(flags, false));
+    w.frame();
+    click(w, 120.0, 130.0);
+    assert_eq!(w.phases.focused(), Some(field));
+    field
+}
+
+/// Text input goes to the focused node when it has `TEXT_INPUT`, at its
+/// origin, with its text from the arena, and goes no further: the panel
+/// with `KEYS` around it, which handles everything, hears none of it.
+#[test]
+fn text_input_goes_to_a_focused_text_node_only() {
+    let mut w = Win::new();
+    text_field(&mut w, field().flags | NodeFlags::TEXT_INPUT);
+    let insert = w.pending.text("é");
+    let marked = w.pending.text("かな");
+    let selected = Utf16Range::new(2, 2);
+    let log = w.send(&[
+        text(TextInput::Insert { text: insert }),
+        text(TextInput::Mark {
+            text: marked,
+            selected,
+        }),
+        text(TextInput::Unmark),
+        text(TextInput::Command(TextCommand::SelectAll)),
+    ]);
+    assert_eq!(
+        log,
+        [
+            "field text Insert(\"é\") @110 120".to_owned(),
+            format!("field text Mark {{ text: \"かな\", selected: {selected:?} }} @110 120"),
+            "field text Unmark @110 120".to_owned(),
+            "field text Command(SelectAll) @110 120".to_owned(),
+        ]
+    );
+    assert_eq!(w.phases.text_dropped(), 0);
+}
+
+/// A key carries the command the host's text system picked for it, and
+/// still bubbles as a key does.
+#[test]
+fn a_key_carries_its_command() {
+    let mut w = Win::new();
+    text_field(&mut w, field().flags | NodeFlags::TEXT_INPUT);
+    let command = TextCommand::Move {
+        dir: EditDirection::Left,
+        unit: EditUnit::Word,
+        extend: true,
+    };
+    let log = w.send(&[Input::Key {
+        key: Key::Named(NamedKey::ArrowLeft),
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::ALT | Modifiers::SHIFT,
+        text: Text::EMPTY,
+        command: Some(command),
+        stamp: stamp(),
+    }]);
+    assert_eq!(
+        log,
+        [
+            format!("field key Named(ArrowLeft) \"\" {command:?} @110 120"),
+            format!("panel key Named(ArrowLeft) \"\" {command:?} @100 100"),
+        ]
+    );
+}
+
+/// Text input at a focus without `TEXT_INPUT`, or with no focus, is
+/// dropped and counted: nothing hears it.
+#[test]
+fn text_input_without_a_text_focus_is_dropped_and_counted() {
+    let mut w = Win::new();
+    text_field(&mut w, field().flags);
+    assert!(w.send(&[text(TextInput::Unmark)]).is_empty());
+    assert_eq!(w.phases.text_dropped(), 1);
+    w.phases.lease().focus(None);
+    w.send(&[]);
+    assert_eq!(w.phases.focused(), None);
+    let log = w.send(&[text(TextInput::Command(TextCommand::SelectAll))]);
+    assert!(log.is_empty(), "{log:?}");
+    assert_eq!(w.phases.text_dropped(), 2);
+    w.phases.allow_text_dropped();
+    let insert = w.pending.text("a");
+    assert!(
+        w.send(&[text(TextInput::Insert { text: insert })])
+            .is_empty()
+    );
+    assert_eq!(w.phases.text_dropped(), 3);
+}
+
+/// Until the input barrier turns it into the key it was, a debug build
+/// stops at a dropped insert, which loses typed text.
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "text typed at a focus that takes no text")]
+fn a_debug_build_stops_at_a_dropped_insert() {
+    let mut w = Win::new();
+    text_field(&mut w, field().flags);
+    let insert = w.pending.text("a");
+    w.send(&[text(TextInput::Insert { text: insert })]);
+}
+
+/// The host hears whether the focus takes text when it changes: a focus
+/// move, a flag change on the focused node, and an unmount (before the
+/// fallback moves the focus) each show once.
+#[test]
+fn the_text_focus_is_taken_when_it_changes() {
+    let mut w = Win::new();
+    assert_eq!(w.phases.take_text_focus(), None, "no focus takes no text");
+    let flags = field().flags | NodeFlags::TEXT_INPUT;
+    let field = text_field(&mut w, flags);
+    assert_eq!(w.phases.take_text_focus(), Some(true));
+    assert_eq!(w.phases.take_text_focus(), None, "taken once");
+    w.phases.lease().set_flags(field, field_flags()).unwrap();
+    assert_eq!(w.phases.take_text_focus(), Some(false), "the flag cleared");
+    w.phases.lease().set_flags(field, flags).unwrap();
+    assert_eq!(w.phases.take_text_focus(), Some(true), "the flag set");
+    w.phases.lease().unmount(field).unwrap();
+    assert_eq!(w.phases.take_text_focus(), Some(false), "unmounted");
+    w.frame();
+    w.send(&[mv(5.0, 5.0)]);
+    assert_eq!(w.phases.focused(), None, "the fallback found no field");
+    assert_eq!(w.phases.take_text_focus(), None);
+}
+
+fn field_flags() -> NodeFlags {
+    field().flags
 }

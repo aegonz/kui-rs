@@ -76,6 +76,10 @@ objc2-foundation-03 = { package = "objc2-foundation", version = "0.3.2", default
     "NSGeometry",
     "NSKeyValueObserving",
     "NSValue",
+    # The text view's NSTextInputClient (kui-host `window/text_view.rs`).
+    "NSArray",
+    "NSAttributedString",
+    "NSRange",
     "objc2-core-foundation",
 ] }
 objc2-app-kit-03 = { package = "objc2-app-kit", version = "0.3.2", default-features = false, features = [
@@ -89,6 +93,9 @@ objc2-app-kit-03 = { package = "objc2-app-kit", version = "0.3.2", default-featu
     "NSView",
     "NSWindow",
     "NSWorkspace",
+    # The text view: kui-host `window/text_view.rs`.
+    "NSTextInputClient",
+    "NSTextInputContext",
 ] }
 objc2-quartz-core-03 = { package = "objc2-quartz-core", version = "0.3.2", default-features = false, features = [
     "std",

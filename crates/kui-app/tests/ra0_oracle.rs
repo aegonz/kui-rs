@@ -575,6 +575,7 @@ fn verify_full_scene_at_scale(scale: f32) {
             repeat: false,
             modifiers: Modifiers::NONE,
             text: kui_core::input::Text::EMPTY,
+            command: None,
             stamp,
         });
     }

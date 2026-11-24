@@ -144,6 +144,7 @@ fn key(named: NamedKey, modifiers: Modifiers, pressed: bool) -> Input {
         repeat: false,
         modifiers,
         text: InputText::EMPTY,
+        command: None,
         stamp: Stamp::at(Instant::now()),
     }
 }
@@ -258,6 +259,7 @@ impl Rig {
             repeat: false,
             modifiers: Modifiers::NONE,
             text: t,
+            command: None,
             stamp: Stamp::at(Instant::now()),
         };
         let inp_u = Input::Key {
@@ -266,6 +268,7 @@ impl Rig {
             repeat: false,
             modifiers: Modifiers::NONE,
             text: InputText::EMPTY,
+            command: None,
             stamp: Stamp::at(Instant::now()),
         };
         self.send(&[inp_d, inp_u])
@@ -326,6 +329,7 @@ fn the_counter_counts_a_planted_allocation() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines, reason = "one table of warm interactions")]
 fn warm_field_caret_selection_scroll_focus_and_cached_typing_allocate_nothing() {
     let mut rig = Rig::new();
     let (cold, _) = allocations(|| rig.frame(true));
@@ -388,6 +392,7 @@ fn warm_field_caret_selection_scroll_focus_and_cached_typing_allocate_nothing() 
                     repeat: false,
                     modifiers: Modifiers::SUPER,
                     text: InputText::EMPTY,
+                    command: None,
                     stamp: Stamp::at(Instant::now()),
                 },
                 Input::Key {
@@ -396,6 +401,7 @@ fn warm_field_caret_selection_scroll_focus_and_cached_typing_allocate_nothing() 
                     repeat: false,
                     modifiers: Modifiers::SUPER,
                     text: InputText::EMPTY,
+                    command: None,
                     stamp: Stamp::at(Instant::now()),
                 },
             ],

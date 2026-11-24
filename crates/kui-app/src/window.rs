@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use kui_core::anim::MotionMode;
 use kui_core::cells::{Changes, Feed};
-use kui_core::input::{self, Input, Pending, Point, Stamp, Text, WheelPhase};
+use kui_core::input::{self, Input, Pending, Point, Stamp, Text, TextInput, WheelPhase};
 use kui_core::node::{NodeId, NodeTable};
 use kui_core::phase::{Body, Config, Lease, Phases};
 use kui_core::visits::Visits;
@@ -15,13 +15,13 @@ use kui_core::visits::Visits;
 use kui_frame::PaceStart;
 use kui_frame::timings::{FrameTimings, FullRenderReason, RenderOutcome, timing_epoch};
 use kui_frame::{ControlFlow, SlotOutcome};
-use kui_host::app::host_calls::{HostCallCell, HostCalls};
+use kui_host::app::host_calls::{HostCallCell, HostCalls, ImeMode};
 use kui_host::app::wake::{WakeReason, WakeSlot};
 use kui_host::app::window_loop::{BuildOutcome, FrameContext, UiCore};
 use kui_host::event::{PointerMomentumPhase, WheelSequenceId, WheelSequenceKind, WindowEvent};
 use kui_host::input::{
     EventTimestamp, InputEvent, KeyboardEvent, MouseButton, NamedKey, PointerGestureEvent,
-    PointerSignalEvent, ScrollDelta,
+    PointerSignalEvent, ScrollDelta, TextInputEvent,
 };
 use kui_host::window::{SystemAppearance, SystemColorScheme};
 use kui_records::{DeltaCapacity, FrameDelta, PresentTime};
@@ -143,8 +143,8 @@ pub struct CoreWindow {
     /// applied.
     ingests: u64,
     ingested: u64,
-    /// Where the cursor and the runtime background go to the host, when it
-    /// has one.
+    /// Where the cursor, the IME mode and the runtime background go to the
+    /// host, when it has one.
     host_calls: Option<Arc<HostCallCell>>,
     /// The OS appearance and motion and power preferences, as the host last
     /// reported them (`F-219`).
@@ -166,6 +166,9 @@ pub struct CoreWindow {
     /// The background setup chose ([`SetupCx::set_background`]), until the
     /// runner takes it ([`Self::take_setup_background`]).
     setup_background: Option<Color>,
+    /// The text inputs the core had dropped at the last dispatch
+    /// ([`Phases::text_dropped`]).
+    text_dropped: u64,
     /// Present calls made (`metrics`).
     #[cfg(feature = "metrics")]
     presents: u64,
@@ -494,12 +497,28 @@ fn translate(event: &InputEvent, pending: &mut Pending) -> bool {
         InputEvent::WindowFocusLost { timestamp } => Input::Blur {
             stamp: stamp(timestamp),
         },
+        InputEvent::Text { input, timestamp } => Input::Text {
+            input: match input {
+                TextInputEvent::Insert(text) => TextInput::Insert {
+                    text: pending.text(text),
+                },
+                TextInputEvent::Mark { text, selected } => TextInput::Mark {
+                    text: pending.text(text),
+                    selected: *selected,
+                },
+                TextInputEvent::Unmark => TextInput::Unmark,
+                TextInputEvent::Command(command) => TextInput::Command(*command),
+                _ => return false,
+            },
+            stamp: stamp(timestamp),
+        },
         InputEvent::Keyboard { event, timestamp } => match event {
             KeyboardEvent::Pressed {
                 key: which,
                 modifiers: held,
                 repeat,
                 text,
+                command,
                 ..
             } => Input::Key {
                 key: key(which),
@@ -507,6 +526,7 @@ fn translate(event: &InputEvent, pending: &mut Pending) -> bool {
                 repeat: *repeat,
                 modifiers: modifiers(*held),
                 text: pending.text(text.as_deref().unwrap_or_default()),
+                command: *command,
                 stamp: stamp(timestamp),
             },
             KeyboardEvent::Released {
@@ -519,6 +539,7 @@ fn translate(event: &InputEvent, pending: &mut Pending) -> bool {
                 repeat: false,
                 modifiers: modifiers(*held),
                 text: Text::EMPTY,
+                command: None,
                 stamp: stamp(timestamp),
             },
             KeyboardEvent::ModifiersChanged { modifiers: held } => Input::Modifiers {
@@ -923,6 +944,7 @@ impl CoreWindow {
             pending_surface_background: None,
             clear_background: None,
             setup_background,
+            text_dropped: 0,
             #[cfg(feature = "metrics")]
             presents: 0,
             #[cfg(feature = "metrics")]
@@ -1334,13 +1356,24 @@ impl CoreWindow {
     fn dispatch(&mut self, now: Instant) {
         self.phases.rehover(now);
         self.phases.dispatch(&mut self.pending, now);
-        self.send_cursor();
+        let dropped = self.phases.text_dropped();
+        if dropped != self.text_dropped {
+            // Text the host routed while the focus moved to a node that
+            // takes none is lost (`Event::Text`), until the input barrier
+            // turns such an insert into the key it was (F-213).
+            tracing::warn!(
+                dropped = dropped - self.text_dropped,
+                "text input reached a focus that takes no text and was dropped"
+            );
+            self.text_dropped = dropped;
+        }
+        self.send_host_calls();
     }
 
     /// Keep the hover chain against the last frame, at `now`.
     fn rehover(&mut self, now: Instant) {
         self.phases.rehover(now);
-        self.send_cursor();
+        self.send_host_calls();
     }
 
     /// The first present at or after `at` on the last frame's refresh grid
@@ -1384,16 +1417,22 @@ impl CoreWindow {
         self.target
     }
 
-    /// The cursor to the host, when it changed: a lock and a wake only
-    /// then.
-    fn send_cursor(&mut self) {
-        if let Some(icon) = self.phases.take_cursor()
-            && let Some(calls) = &self.host_calls
-        {
-            calls.write(HostCalls {
-                cursor: Some(cursor(icon)),
-                ..HostCalls::default()
-            });
+    /// The cursor and the IME mode to the host, when either changed: a
+    /// lock and a wake only then.
+    fn send_host_calls(&mut self) {
+        let calls = HostCalls {
+            cursor: self.phases.take_cursor().map(cursor),
+            ime: self.phases.take_text_focus().map(|text| {
+                if text {
+                    ImeMode::Text
+                } else {
+                    ImeMode::Disabled
+                }
+            }),
+            ..HostCalls::default()
+        };
+        if let Some(cell) = &self.host_calls {
+            cell.write(calls);
         }
     }
 

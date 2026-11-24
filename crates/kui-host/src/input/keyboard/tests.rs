@@ -338,6 +338,7 @@ fn keyboard_event_pressed() {
         modifiers: Modifiers::empty(),
         repeat: false,
         text: Some("a".into()),
+        command: None,
     };
 
     match event {
@@ -347,6 +348,7 @@ fn keyboard_event_pressed() {
             modifiers,
             repeat,
             text,
+            command: _,
         } => {
             assert_eq!(key, Key::Character('a'));
             assert_eq!(physical_key, PhysicalKey::Unidentified);
@@ -371,6 +373,7 @@ fn keyboard_event_pressed_with_modifiers() {
         modifiers: mods,
         repeat: false,
         text: None,
+        command: None,
     };
 
     match event {
@@ -390,6 +393,7 @@ fn keyboard_event_pressed_repeat() {
         modifiers: Modifiers::empty(),
         repeat: true,
         text: Some("a".into()),
+        command: None,
     };
 
     match event {
@@ -497,6 +501,7 @@ fn keyboard_event_equality() {
         modifiers: Modifiers::empty(),
         repeat: false,
         text: Some("a".into()),
+        command: None,
     };
     let event2 = KeyboardEvent::Pressed {
         key: Key::Character('a'),
@@ -504,6 +509,7 @@ fn keyboard_event_equality() {
         modifiers: Modifiers::empty(),
         repeat: false,
         text: Some("a".into()),
+        command: None,
     };
     let event3 = KeyboardEvent::Pressed {
         key: Key::Character('b'),
@@ -511,6 +517,7 @@ fn keyboard_event_equality() {
         modifiers: Modifiers::empty(),
         repeat: false,
         text: Some("b".into()),
+        command: None,
     };
 
     assert_eq!(event1, event2);
@@ -544,6 +551,7 @@ fn keyboard_event_clone() {
         modifiers: Modifiers::empty(),
         repeat: false,
         text: Some("a".into()),
+        command: None,
     };
     let cloned = event.clone();
     assert_eq!(event, cloned);

@@ -11,7 +11,10 @@ use std::time::{Duration, Instant};
 use kui_app::testing::{Env, Harness};
 use kui_app::{CoreWindow, Viewport};
 use kui_core::cells::Local;
-use kui_core::input::{CursorIcon, Event, Handled, Input, PendingMutant, Point, Stamp, WheelPhase};
+use kui_core::input::{
+    CursorIcon, Event, Handled, Input, PendingMutant, Point, Stamp, TextCommand, TextEvent,
+    Utf16Range, WheelPhase,
+};
 use kui_core::layout::Size;
 use kui_core::node::{LaneBits, MountSpec, NodeFlags, NodeKind};
 use kui_core::phase::lane::{self, Paint};
@@ -23,7 +26,7 @@ use kui_counters::alloc::Counting;
 use kui_frame::timings::FrameTimings;
 use kui_frame::{ControlFlow, FrameInfo, FrameKind, LatchPoint, Produce, SlotIndex};
 use kui_host::app::event_clock::EventClock;
-use kui_host::app::host_calls::HostCallCell;
+use kui_host::app::host_calls::{HostCallCell, ImeMode};
 use kui_host::app::translate::InputTranslator;
 use kui_host::app::wake::WakeSlot;
 use kui_host::app::window_loop::{FrameContext, UiCore};
@@ -33,7 +36,7 @@ use kui_host::event::{
 };
 use kui_host::input::{
     EventTimestamp, InputEvent, Key, KeyText, KeyboardEvent, Modifiers, MouseButton, NamedKey,
-    PhysicalKey, PointerGestureEvent, PointerSignalEvent, ScrollDelta,
+    PhysicalKey, PointerGestureEvent, PointerSignalEvent, ScrollDelta, TextInputEvent,
 };
 use kui_host::window::WindowId;
 use kui_records::Paint as Fill;
@@ -109,7 +112,19 @@ fn short(event: &Event<'_>) -> String {
             )
         }
         Event::FocusLost => "lost".to_owned(),
-        Event::Key { key, text, .. } => format!("key {key:?} {text:?}"),
+        Event::Key {
+            key,
+            text,
+            command: None,
+            ..
+        } => format!("key {key:?} {text:?}"),
+        Event::Key {
+            key,
+            text,
+            command: Some(command),
+            ..
+        } => format!("key {key:?} {text:?} {command:?}"),
+        Event::Text(text) => format!("text {text:?}"),
     }
 }
 
@@ -147,7 +162,9 @@ impl Body for Board {
                 });
             }
             Event::Down { .. } if self.captures => cx.capture(),
-            Event::Key { text, .. } => self.typed += text.len(),
+            Event::Key { text, .. } | Event::Text(TextEvent::Insert(text)) => {
+                self.typed += text.len();
+            }
             _ => {}
         }
         Handled::Yes
@@ -232,6 +249,7 @@ fn key(text: &str, at: Instant) -> WindowEvent {
             modifiers: Modifiers::default(),
             repeat: false,
             text: Some(text.into()),
+            command: None,
         },
         timestamp: timestamp(at),
     })
@@ -1162,6 +1180,7 @@ fn a_steady_gesture_and_key_frame_allocates_nothing() {
                 modifiers: Modifiers::default(),
                 repeat: false,
                 text: None,
+                command: None,
             },
             timestamp: timestamp(now),
         }));
@@ -1204,6 +1223,7 @@ fn a_typed_key_frame_allocates_nothing() {
                     modifiers: Modifiers::default(),
                     repeat: false,
                     text: Some(KeyText::clone(text)),
+                    command: None,
                 },
                 timestamp: timestamp(now),
             }));
@@ -1214,6 +1234,126 @@ fn a_typed_key_frame_allocates_nothing() {
     assert!(
         typed >= 64 * 34,
         "every frame's keys reached the board: {typed}"
+    );
+}
+
+fn text_input(input: TextInputEvent, at: Instant) -> WindowEvent {
+    WindowEvent::Input(InputEvent::Text {
+        input,
+        timestamp: timestamp(at),
+    })
+}
+
+/// The host's text input reaches a focused board that takes text, as text
+/// events with their text, and a key's command rides on its key; the host
+/// hears the IME mode once per change of whether the focus takes text.
+#[test]
+fn text_input_and_the_ime_mode_go_through_the_window() {
+    let log: Log = Arc::default();
+    let (calls, sink) = HostCallCell::counting(WindowId::next());
+    let mut core = Core::with_calls(Some(&log), Some(Arc::clone(&calls)));
+    let root = core.core.root();
+    let text_flags = POINTER_KEYS | NodeFlags::FOCUSABLE | NodeFlags::TEXT_INPUT;
+    {
+        let mut lease = core.core.lease();
+        lease.set_flags(root, text_flags).unwrap();
+        lease.focus(Some(root));
+    }
+    core.event(&moved(1.0, 1.0, core.now));
+    core.build();
+    assert_eq!((sink.wakes(), calls.take().ime), (1, Some(ImeMode::Text)));
+    log.lock().unwrap().clear();
+    let selected = Utf16Range::new(1, 1);
+    for input in [
+        TextInputEvent::Insert("é".into()),
+        TextInputEvent::Mark {
+            text: "か".into(),
+            selected,
+        },
+        TextInputEvent::Unmark,
+        TextInputEvent::Command(TextCommand::SelectAll),
+    ] {
+        core.event(&text_input(input, core.now));
+    }
+    core.event(&WindowEvent::Input(InputEvent::Keyboard {
+        event: KeyboardEvent::Pressed {
+            key: Key::Named(NamedKey::Home),
+            physical_key: PhysicalKey::Unidentified,
+            modifiers: Modifiers::default(),
+            repeat: false,
+            text: None,
+            command: Some(TextCommand::SelectAll),
+        },
+        timestamp: timestamp(core.now),
+    }));
+    core.build();
+    let texts: Vec<String> = log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|line| line.contains("text") || line.contains("key"))
+        .cloned()
+        .collect();
+    assert_eq!(
+        texts,
+        [
+            "board text Insert(\"é\")".to_owned(),
+            format!("board text Mark {{ text: \"か\", selected: {selected:?} }}"),
+            "board text Unmark".to_owned(),
+            "board text Command(SelectAll)".to_owned(),
+            "board key Named(Home) \"\" SelectAll".to_owned(),
+        ]
+    );
+    assert_eq!(sink.wakes(), 1, "no change, no call");
+    core.core
+        .lease()
+        .set_flags(root, POINTER_KEYS | NodeFlags::FOCUSABLE)
+        .unwrap();
+    core.event(&moved(2.0, 2.0, core.now));
+    core.build();
+    assert_eq!(
+        (sink.wakes(), calls.take().ime),
+        (2, Some(ImeMode::Disabled)),
+        "the flag cleared on the focus"
+    );
+}
+
+/// A frame of inserted text to the focused board allocates nothing: the
+/// host's text rides inline, or shared when it is long, into the core's
+/// arena, as a key's does.
+#[test]
+fn a_text_input_frame_allocates_nothing() {
+    let mut harness = Harness::new(Env::PANEL, Board::new());
+    harness.edit(|lease| {
+        setup(lease, None);
+        let root = lease.root();
+        let flags = NodeFlags::FOCUSABLE | NodeFlags::TEXT_INPUT;
+        lease.set_flags(root, POINTER_KEYS | flags).unwrap();
+        lease.focus(Some(root));
+    });
+    harness.steps(4);
+    let texts = [
+        KeyText::new("é"),
+        KeyText::new("an inserted text longer than 23 bytes"),
+    ];
+    assert!(!texts[0].is_heap_allocated() && texts[1].is_heap_allocated());
+    let mut x = 0.0;
+    harness.assert_no_allocs(64, |harness| {
+        x += 1.0;
+        let now = harness.now();
+        harness.pointer_move(x, 7.0);
+        for text in &texts {
+            harness.send(text_input(
+                TextInputEvent::Insert(KeyText::clone(text)),
+                now,
+            ));
+        }
+    });
+    let typed = harness.body::<Board>(harness.root()).unwrap().typed;
+    let per_tick = texts.iter().map(|text| text.len()).sum::<usize>();
+    assert!(
+        typed >= 64 * per_tick && typed.is_multiple_of(per_tick),
+        "every frame's text reached the board: {typed}"
     );
 }
 

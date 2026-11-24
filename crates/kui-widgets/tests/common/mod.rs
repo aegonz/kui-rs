@@ -693,6 +693,7 @@ pub fn key_with(key: NamedKey, pressed: bool, repeat: bool, modifiers: Modifiers
         repeat,
         modifiers,
         text: Text::EMPTY,
+        command: None,
         stamp: Stamp::at(Instant::now()),
     }
 }

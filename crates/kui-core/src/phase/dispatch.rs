@@ -196,7 +196,7 @@ use super::measure::rect_size;
 use super::{Lease, Marks, Phases, StateId, Tree};
 use crate::input::{
     Button, CursorIcon, Event, FocusCause, Handled, Input, Key, Modifiers, NamedKey, Pending,
-    Point, Stamp, WheelPhase,
+    Point, Stamp, TextEvent, TextInput, WheelPhase,
 };
 use crate::layout::Size;
 use crate::node::{NodeFlags, NodeId, NodeTable};
@@ -418,6 +418,12 @@ pub(super) struct InputState {
     /// [`Phases::dispatch`] or [`Phases::note_user_input`], kept inline so
     /// dispatch never touches `Box<AnimTable>` when no ambient loops exist.
     pub(super) last_user_activity: Option<Instant>,
+    /// Whether the focus took text at the last [`Phases::take_text_focus`].
+    text_focus: bool,
+    /// Text inputs dropped at a focus that takes no text.
+    text_dropped: u64,
+    /// A debug build does not stop at such a drop (tests of it).
+    text_dropped_allowed: bool,
 }
 
 impl InputState {
@@ -453,6 +459,9 @@ impl InputState {
             cursor_owed: false,
             key_modality: false,
             last_user_activity: None,
+            text_focus: false,
+            text_dropped: 0,
+            text_dropped_allowed: false,
         }
     }
 }
@@ -912,6 +921,35 @@ impl Phases {
         }
     }
 
+    /// Whether the focused node takes text (it has `TEXT_INPUT`), when
+    /// that changed since the last take: the host routes keys through its
+    /// text system only while it does. A focus move, an unmount and a flag
+    /// change on the focused node all show at the next take. One flag
+    /// lookup.
+    pub fn take_text_focus(&mut self) -> Option<bool> {
+        let now = self
+            .input
+            .focus
+            .is_some_and(|node| has(&self.tree.table, node, NodeFlags::TEXT_INPUT));
+        (now != self.input.text_focus).then(|| {
+            self.input.text_focus = now;
+            now
+        })
+    }
+
+    /// How many text inputs reached a focus that takes no text and were
+    /// dropped (see [`Event::Text`]).
+    pub const fn text_dropped(&self) -> u64 {
+        self.input.text_dropped
+    }
+
+    /// Let a debug build drop text at a focus that takes no text without
+    /// stopping: for tests of that path.
+    #[cfg(test)]
+    pub(super) const fn allow_text_dropped(&mut self) {
+        self.input.text_dropped_allowed = true;
+    }
+
     /// When the input needs a dispatch of its own: an armed long press's
     /// deadline. A frame whose `now` reaches it fires it.
     pub fn next_deadline(&self) -> Option<Instant> {
@@ -1015,6 +1053,7 @@ impl Phases {
             Input::Key {
                 key, pressed: true, ..
             } if !is_modifier(key) => self.input.key_modality = true,
+            Input::Text { .. } => self.input.key_modality = true,
             Input::Down { .. } => self.input.key_modality = false,
             _ => {}
         }
@@ -1155,6 +1194,7 @@ impl Phases {
                 pressed,
                 repeat,
                 modifiers,
+                command,
                 ..
             } => {
                 let event = Event::Key {
@@ -1163,7 +1203,7 @@ impl Phases {
                     repeat,
                     modifiers,
                     text,
-                    command: None,
+                    command,
                 };
                 let handled = self.key(&event, stamp, now);
                 let back = modifiers == Modifiers::SHIFT;
@@ -1175,7 +1215,44 @@ impl Phases {
                     self.tab(back, stamp, now);
                 }
             }
+            Input::Text { input, .. } => {
+                let event = match input {
+                    TextInput::Insert { .. } => TextEvent::Insert(text),
+                    TextInput::Mark { selected, .. } => TextEvent::Mark { text, selected },
+                    TextInput::Unmark => TextEvent::Unmark,
+                    TextInput::Command(command) => TextEvent::Command(command),
+                };
+                self.text_event(&Event::Text(event), stamp, now);
+            }
             Input::Modifiers { .. } => {}
+        }
+    }
+
+    /// Text or an editing command: to the focused node when it has
+    /// `TEXT_INPUT`, and no further. Anywhere else it is dropped and
+    /// counted ([`Phases::text_dropped`]): the host routes text only while
+    /// it was told the focus takes text, so a drop means the focus moved
+    /// after the host last heard. A dropped insert loses typed text: until
+    /// the input barrier turns it into the key it was (F-213), a debug
+    /// build stops there. A composition, an unmark or a command loses
+    /// nothing typed.
+    fn text_event(&mut self, event: &Event<'_>, stamp: Stamp, now: Instant) {
+        let takes = self
+            .input
+            .focus
+            .filter(|&node| has(&self.tree.table, node, NodeFlags::TEXT_INPUT));
+        let Some(focus) = takes else {
+            self.input.text_dropped += 1;
+            debug_assert!(
+                self.input.text_dropped_allowed
+                    || !matches!(event, Event::Text(TextEvent::Insert(_))),
+                "text typed at a focus that takes no text: {event:?}"
+            );
+            return;
+        };
+        self.fill_focus_path(focus);
+        if let Some(&hop) = self.input.focus_path.first() {
+            self.deliver(hop, event, stamp, now, false);
         }
     }
 

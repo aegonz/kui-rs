@@ -404,6 +404,7 @@ pub(super) fn post_keys(events: WindowEventTx, bridge: Arc<Bridge>, mut schedule
             modifiers: Modifiers::default(),
             repeat: false,
             text: None,
+            command: None,
         };
         let event = HostEvent::Input(InputEvent::Keyboard {
             event: press,

@@ -671,6 +671,7 @@ impl Harness {
                 modifiers: host_mods,
                 repeat: false,
                 text,
+                command: None,
             },
             timestamp,
         }));
@@ -705,6 +706,7 @@ impl Harness {
                 modifiers: host_mods,
                 repeat: false,
                 text: None,
+                command: None,
             },
             timestamp,
         }));

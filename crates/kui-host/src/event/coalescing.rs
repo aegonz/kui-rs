@@ -144,6 +144,7 @@ mod tests {
                 modifiers: Modifiers::empty(),
                 repeat: false,
                 text: None,
+                command: None,
             },
             timestamp: EventTimestamp::now(),
         })

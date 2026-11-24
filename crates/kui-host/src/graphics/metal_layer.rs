@@ -38,7 +38,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use block2_06::RcBlock;
 use kui_frame::{PRESENTED_RING_CAPACITY, PresentedEntry, PresentedRing};
 use objc2_06::rc::{Retained, Weak};
-use objc2_06::runtime::{AnyClass, AnyObject, NSObject, ProtocolObject};
+use objc2_06::runtime::{AnyClass, AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2_06::{AnyThread, ClassType, DefinedClass, define_class, msg_send};
 use objc2_core_graphics_03::CGColor;
 use objc2_foundation_03::{
@@ -324,6 +324,16 @@ impl WindowLayer {
         }
         CATransaction::commit();
     }
+}
+
+/// Whether the last sublayer of `root`, a view's layer, is a window's Metal
+/// layer: nothing composites over it. Main thread.
+pub(crate) fn window_layer_on_top(root: &CALayer) -> bool {
+    // SAFETY: `sublayers` is a plain property read.
+    let sublayers = unsafe { root.sublayers() };
+    sublayers
+        .and_then(|sublayers| sublayers.lastObject())
+        .is_some_and(|last| last.isKindOfClass(WindowLayer::class()))
 }
 
 /// A surface on the window's own layer, made and added under the view's

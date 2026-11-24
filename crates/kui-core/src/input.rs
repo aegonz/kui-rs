@@ -13,8 +13,9 @@
 //!
 //! **Coalescing.** Between two barriers [`Pending`] keeps one move, the
 //! newest, and one wheel sum, wherever they fall among each other. A
-//! barrier is any other input (a button, a key, a modifier change, a
-//! leave, a cancel, a focus loss), or a wheel of another phase than the
+//! barrier is any other input (a button, a key, a text input, a modifier
+//! change, a leave, a cancel, a focus loss), or a wheel of another phase
+//! than the
 //! sum's. When a barrier closes the span, the move goes first and the
 //! wheel sum second, both at the barrier's place, so the wheel is
 //! hit-tested at the newest position. A frame therefore dispatches at most
@@ -36,7 +37,7 @@ pub use kui_types::Point;
 
 /// Text editing's vocabulary: what an editing key asks of a text field
 /// ([`Event::Key`]'s `command`).
-pub use kui_types::{EditDirection, EditUnit, TextCommand};
+pub use kui_types::{EditDirection, EditUnit, TextCommand, Utf16Range};
 
 pub use command::text_command;
 
@@ -313,6 +314,17 @@ pub enum Input {
         modifiers: Modifiers,
         /// What it typed ([`Pending::text`]).
         text: Text,
+        /// The editing command the host's text system picked for it
+        /// ([`Event::Key`]'s `command`).
+        command: Option<TextCommand>,
+        /// Its stamps.
+        stamp: Stamp,
+    },
+    /// The host's text system produced text or an editing command for the
+    /// focused node ([`Event::Text`]).
+    Text {
+        /// What it produced.
+        input: TextInput,
         /// Its stamps.
         stamp: Stamp,
     },
@@ -338,27 +350,85 @@ impl Input {
             | Self::Cancel { stamp }
             | Self::Blur { stamp }
             | Self::Key { stamp, .. }
+            | Self::Text { stamp, .. }
             | Self::Modifiers { stamp, .. } => stamp,
         }
     }
 
     /// Whether this input represents active non-synthetic user interaction
-    /// (pointer move/press/release/wheel, key press/release, or modifier
-    /// change — excluding passive/synthetic `Leave`, `Cancel`, and `Blur`).
+    /// (pointer move/press/release/wheel, key press/release, the text system's
+    /// text, composition or command for a key the focus's text took, or
+    /// modifier change — excluding passive/synthetic `Leave`, `Cancel`,
+    /// `Blur`, and the text system's unmark, which a blur or a click
+    /// elsewhere ends a composition with).
     ///
     /// Used by `Phases::dispatch` to reset the ambient idle timeout.
     #[must_use]
     pub const fn is_user_activity(&self) -> bool {
-        matches!(
-            *self,
-            Self::Move { .. }
-                | Self::Down { .. }
-                | Self::Up { .. }
-                | Self::Wheel { .. }
-                | Self::Key { .. }
-                | Self::Modifiers { .. }
-        )
+        match *self {
+            Self::Text { input, .. } => !matches!(input, TextInput::Unmark),
+            _ => matches!(
+                *self,
+                Self::Move { .. }
+                    | Self::Down { .. }
+                    | Self::Up { .. }
+                    | Self::Wheel { .. }
+                    | Self::Key { .. }
+                    | Self::Modifiers { .. }
+            ),
+        }
     }
+}
+
+/// What the host's text system produced, as it arrived ([`Input::Text`]);
+/// its text is in a [`Pending`]'s arena. [`TextEvent`] is what a body
+/// receives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextInput {
+    /// Insert `text`: committed text, which ends any composition.
+    Insert {
+        /// The text ([`Pending::text`]).
+        text: Text,
+    },
+    /// The composition's text is now `text`, with `selected` selected in
+    /// it; empty text cancels the composition.
+    Mark {
+        /// The text ([`Pending::text`]).
+        text: Text,
+        /// The selection within `text`, in UTF-16 units, as the host gave
+        /// it (unclamped).
+        selected: Utf16Range,
+    },
+    /// Keep the composition's text as typed and end the composition.
+    Unmark,
+    /// An editing command the text system raised with no key of its own
+    /// to carry it.
+    Command(TextCommand),
+}
+
+/// The text or editing command the host's text system produced for the
+/// focused node, which has [`crate::node::NodeFlags::TEXT_INPUT`]
+/// ([`Event::Text`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextEvent<'a> {
+    /// Insert the text, replacing the composition if there is one, else
+    /// the selection. It ends any composition.
+    Insert(&'a str),
+    /// Replace the composition, or else the selection, with `text`, marked
+    /// as the composition, with `selected` selected in it; empty text
+    /// cancels the composition.
+    Mark {
+        /// The composition's text.
+        text: &'a str,
+        /// The selection within `text`, in UTF-16 units, as the host gave
+        /// it: clamp it to `text`.
+        selected: Utf16Range,
+    },
+    /// Keep the composition's text as typed and end the composition.
+    Unmark,
+    /// Apply the editing command. A command that came with a key rides on
+    /// that key's [`Event::Key`] instead.
+    Command(TextCommand),
 }
 
 /// What a body receives: positions are in its own coordinates.
@@ -523,6 +593,10 @@ pub enum Event<'a> {
         /// back to [`text_command`]'s table when it is None.
         command: Option<TextCommand>,
     },
+    /// The host's text system produced text or an editing command. It goes
+    /// to the focused node only, and only when that node has
+    /// [`crate::node::NodeFlags::TEXT_INPUT`]; it does not bubble.
+    Text(TextEvent<'a>),
 }
 
 impl Event<'_> {
@@ -598,7 +672,7 @@ impl Event<'_> {
     /// ([`crate::phase::EventCx::focus`]).
     pub(crate) const fn cause(&self) -> FocusCause {
         match self {
-            Self::Key { .. } => FocusCause::Keyboard,
+            Self::Key { .. } | Self::Text(_) => FocusCause::Keyboard,
             Self::Move { .. }
             | Self::Down { .. }
             | Self::Up { .. }
@@ -861,7 +935,11 @@ impl Pending {
         self.close();
         for input in &self.entries {
             let text = match *input {
-                Input::Key { text, .. } => {
+                Input::Key { text, .. }
+                | Input::Text {
+                    input: TextInput::Insert { text } | TextInput::Mark { text, .. },
+                    ..
+                } => {
                     let start = text.start as usize;
                     &self.text[start..start + text.len as usize]
                 }

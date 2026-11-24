@@ -1256,6 +1256,7 @@ mod tests {
                 repeat: false,
                 modifiers: Modifiers::NONE,
                 text,
+                command: None,
                 stamp,
             });
         }

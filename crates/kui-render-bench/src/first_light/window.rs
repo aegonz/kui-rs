@@ -3664,6 +3664,7 @@ mod tests {
                     modifiers: Modifiers::default(),
                     repeat,
                     text: None,
+                    command: None,
                 },
                 timestamp: EventTimestamp::new(at, at, 0),
             })

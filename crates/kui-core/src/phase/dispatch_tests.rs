@@ -100,7 +100,19 @@ fn short(event: &Event<'_>) -> String {
             )
         }
         Event::FocusLost => "lost".to_owned(),
-        Event::Key { key, text, .. } => format!("key {key:?} {text:?}"),
+        Event::Key {
+            key,
+            text,
+            command: None,
+            ..
+        } => format!("key {key:?} {text:?}"),
+        Event::Key {
+            key,
+            text,
+            command: Some(command),
+            ..
+        } => format!("key {key:?} {text:?} {command:?}"),
+        Event::Text(text) => format!("text {text:?}"),
     }
 }
 
@@ -130,7 +142,7 @@ impl Body for Pad {
 
     fn event(&mut self, cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
         let line = match event {
-            Event::Key { .. } | Event::FocusGained { .. } | Event::FocusLost => {
+            Event::Key { .. } | Event::Text(_) | Event::FocusGained { .. } | Event::FocusLost => {
                 let at = cx.origin();
                 format!("{} {} @{} {}", self.name, short(event), at.x, at.y)
             }
@@ -883,6 +895,7 @@ fn a_key_goes_to_the_last_root_with_keys() {
             repeat: false,
             modifiers: Modifiers::NONE,
             text,
+            command: None,
             stamp: stamp(),
         });
     };
