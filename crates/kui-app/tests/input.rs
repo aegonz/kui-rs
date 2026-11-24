@@ -1402,8 +1402,9 @@ impl Wakes {
 }
 
 /// The text client is woken after a store it acts on: one with a text
-/// focus, and the one that ends it. A store with no text focus before or
-/// after it, and the same barrier, wakes nothing.
+/// focus, and the one that ends it; after a frame that presents, once its
+/// present call returned. A store with no text focus before or after it,
+/// and the same barrier, wakes nothing.
 #[test]
 fn the_text_client_is_woken_for_a_store_it_acts_on() {
     let (slot, tx) = ime_slot(ImeSnapshot::NONE);
@@ -1446,9 +1447,31 @@ fn the_text_client_is_woken_for_a_store_it_acts_on() {
         core.now,
     );
     core.event(&typed);
-    core.build();
+    assert!(!core.build(), "nothing to draw");
     assert_eq!(slot.take().expect("typed").seq, seq_of(&typed));
-    assert_eq!(wakes.take(), 1, "an input applied");
+    assert_eq!(
+        wakes.take(),
+        1,
+        "an input applied, with no present to wait for"
+    );
+    let typed = text_input(
+        TextInputEvent::Insert {
+            text: "b".into(),
+            replace: None,
+        },
+        core.now,
+    );
+    core.event(&typed);
+    {
+        let mut lease = core.core.lease();
+        lease.body_mut::<Board>(root).unwrap().kid = [10.0, 10.0];
+        lease.dirty(root, LaneBits::from_bits(1 << PLACE | 1 << PAINT));
+    }
+    assert!(core.build(), "the frame presents");
+    assert_eq!(slot.take().expect("typed").seq, seq_of(&typed));
+    assert_eq!(wakes.take(), 0, "the wake waits for the present call");
+    UiCore::<()>::presented_call(&mut core.core, &FrameTimings::new(core.frames));
+    assert_eq!(wakes.take(), 1, "then goes");
     core.core
         .lease()
         .set_flags(root, POINTER_KEYS | NodeFlags::FOCUSABLE)
