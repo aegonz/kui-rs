@@ -37,7 +37,8 @@
 //!   marked resident under the lock. A frame thread that finds the entry
 //!   resident takes the same lock after that, so the bytes are written
 //!   before it names them in its slot table, and before its submission
-//!   reads them. No frame thread writes the heap or takes the writer lock.
+//!   reads them. No frame thread writes the heap or takes the writer lock,
+//!   unless it drops a raster worker that never ran (which detaches it).
 //! - **Waits** (`wait`). Each window that waits on rasters holds one bit
 //!   of an entry's waiters. When an entry is done (resident, or never
 //!   placed) its waiting windows are told under the lock: each one's
@@ -88,7 +89,7 @@ const PREWARM_BATCH: usize = 256;
 
 /// The most prewarm keys the worker rasters between two looks at the
 /// first-use queue: a first use queued meanwhile waits for these at most
-/// (tens of microseconds, well inside a window's first-use wait).
+/// (a few rasters, well inside a window's first-use wait).
 const PREWARM_CHUNK: usize = 4;
 
 /// Entries the key map holds room for when the device is made for a heap
@@ -608,6 +609,30 @@ impl AtlasState {
         }
     }
 
+    /// Worker `id` went without a stop: it is detached, and windows stop
+    /// waiting for first uses. The first uses it took and did not place go
+    /// back on the first-use queue (in id order) for the next worker, and
+    /// an entry it left being written is lost: the caller holds the writer
+    /// lock, so no writer is writing it. A worker attached since is left
+    /// as it is.
+    fn detach(&mut self, id: u64) {
+        if self.worker != Some(id) {
+            return;
+        }
+        self.worker = None;
+        self.stop = false;
+        self.first_use.clear();
+        for at in 0..self.entries.len() as u32 {
+            let entry = self.entries[at as usize];
+            match entry.state {
+                State::Queued if entry.urgent => self.first_use.push_back(at),
+                State::Writing => self.unplace(at, GlyphUnplaced::Lost),
+                _ => {}
+            }
+        }
+        self.wake_waiting();
+    }
+
     /// Restore the room a frame's new keys take ([`ROOM`]): on the
     /// worker's thread, after a chunk. It allocates only when a frame used
     /// the room up.
@@ -891,15 +916,13 @@ impl GlyphAtlas {
     }
 
     /// Worker `id` went without a stop (it never ran, or its run
-    /// unwound): windows stop waiting for first uses, and another worker
-    /// can attach. A worker attached since is left as it is.
+    /// unwound): windows stop waiting for first uses, the first uses it
+    /// took and did not place are queued again, and another worker can
+    /// attach. A worker attached since is left as it is.
     pub(crate) fn detach_worker(&self, id: u64) {
-        let mut state = self.lock(&mut LockWaits::default());
-        if state.worker == Some(id) {
-            state.worker = None;
-            state.stop = false;
-            state.wake_waiting();
-        }
+        let mut waits = LockWaits::default();
+        let _writer = lock_counted(&self.writer, &mut waits);
+        self.lock(&mut waits).detach(id);
     }
 
     /// Ask worker `id` to return once its chunk is done: from now on no
@@ -1275,5 +1298,40 @@ mod tests {
             "each once; a second failure changes nothing"
         );
         assert_eq!(state.windows[window as usize].outstanding, 0);
+    }
+
+    #[test]
+    fn a_worker_gone_without_a_stop_leaves_its_taken_first_uses_to_the_next() {
+        let mut state = state(1024);
+        let window = state.join(Arc::new(GlyphWaiter::new()));
+        state.worker = Some(0);
+        let keys = [40, 41, 42].map(|n| key([n, 0, 0, 0]));
+        for k in keys {
+            state.request(k, window);
+        }
+        let mut chunk = Vec::new();
+        state.next_chunk(&mut chunk, crate::RASTER_CHUNK);
+        assert_eq!(chunk, keys);
+        // It took all three, began writing the first, and unwound.
+        assert!(
+            state
+                .begin(keys[0], &raster([2, 2]), false)
+                .unwrap()
+                .is_some()
+        );
+        state.detach(1);
+        assert_eq!(
+            state.worker,
+            Some(0),
+            "another worker's id detaches nothing"
+        );
+        state.detach(0);
+        assert_eq!(state.worker, None);
+        assert_eq!(look(&state, keys[0]), Some(Lookup::Unplaced));
+        assert_eq!(state.stats.lost, 1);
+        assert_eq!(state.windows[window as usize].outstanding, 2);
+        chunk.clear();
+        state.next_chunk(&mut chunk, crate::RASTER_CHUNK);
+        assert_eq!(chunk, keys[1..], "the next worker rasters the rest");
     }
 }

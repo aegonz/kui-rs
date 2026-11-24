@@ -21,8 +21,9 @@
 //!   raster the window waits on is not done and a worker serves the atlas,
 //!   the window waits once, for at most its first-use wait, on its own
 //!   condvar, which the worker signals when nothing the window waits on is
-//!   left. What landed is written in that apply; the window registers for
-//!   the rest.
+//!   left (std's timed wait reads the clock two or three times; only such a
+//!   frame pays them). What landed is written in that apply; the window
+//!   registers for the rest.
 //! - **Overflow, one frame late.** A registered window's waker is called
 //!   once, after the worker's next chunk with one of its rasters. The next
 //!   apply (a landing frame may carry an empty delta) collects whatever
@@ -30,8 +31,9 @@
 //!   wait at once and draws nothing.
 //! - **Damage** ([`SlotTable::take_whole`]): a write damages the whole
 //!   picture when it changes pixels outside the segments its delta
-//!   rewrites: an overwrite or a reset of a slot that showed a raster, and
-//!   a landing of a slot assigned in an earlier apply. A slot assigned in
+//!   rewrites: an overwrite of a slot that showed a raster, a reset of any
+//!   assigned slot (it forgets the generation earlier records hold), and a
+//!   landing of a slot assigned in an earlier apply. A slot assigned in
 //!   this apply that shows its raster by the end of it changes only the
 //!   records of this delta (a new slot and generation is given only to a
 //!   segment being recorded), whose damage covers them.
@@ -317,8 +319,10 @@ impl SlotTable {
                     listed: slot.listed,
                     ..Shadow::EMPTY
                 };
+                // The reset forgets the slot's generation, which earlier
+                // records hold and a later assignment may give it again.
+                self.whole |= slot.shown != Shown::Empty;
                 if slot.gpu != SlotEntry::EMPTY {
-                    self.whole = true;
                     self.mark(index);
                 }
             }
@@ -399,7 +403,7 @@ impl SlotTable {
                 dirty: old.dirty,
                 listed: old.listed || waits,
                 fresh: if retry { old.fresh } else { waits },
-                held: waits && (held || (retry && old.held)),
+                held: waits && held,
                 since: if retry { old.since } else { self.applies },
             };
             if gpu != old.gpu {
@@ -940,6 +944,19 @@ mod tests {
         fill(&atlas, 11);
         assert_eq!(table.collect(&atlas, Duration::ZERO), 1);
         assert!(!table.take_whole());
+        // A reset forgets a waiting slot's generation; assigned it again in
+        // the reset's delta, to a resident key, the earlier records start
+        // drawing that raster.
+        let mut table = SlotTable::new(&atlas);
+        step(
+            &mut table,
+            &delta(&[(7, 1, 13)], DeltaFlags::default()),
+            &atlas,
+        );
+        assert!(!table.take_whole());
+        fill(&atlas, 14);
+        table.apply(&delta(&[(7, 1, 14)], DeltaFlags::SLOTS_RESET), &atlas);
+        assert!(table.take_whole(), "a reset of a waiting slot");
     }
 
     #[test]

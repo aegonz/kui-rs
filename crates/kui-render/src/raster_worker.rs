@@ -8,7 +8,8 @@
 //! its QoS class (user-interactive: a frame thread may wait on it) and runs
 //! [`RasterWorker::run`] on it. A worker dropped before it is stopped (it
 //! never ran, or `run` unwound) detaches: windows stop waiting for first
-//! uses, and another worker can be attached.
+//! uses, the first uses it took and did not place are queued again, and
+//! another worker can be attached.
 //!
 //! - **Two queues.** First uses (a window's slot assigned to a key with
 //!   no raster) come before prewarm ([`DeviceShared::prewarm_glyphs`]).
