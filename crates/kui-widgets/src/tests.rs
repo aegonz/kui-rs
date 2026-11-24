@@ -898,6 +898,18 @@ fn the_containers_lay_out_as_named() {
     assert_eq!(w.phases.nodes().len(), count, "nothing mounted");
 }
 
+/// A rebind whose props give another flag fixed at mount (the leaf,
+/// mounted without `OVERLAY`, asks for it) stops a debug build: the node
+/// would keep the flag it was mounted with. A widget keys itself by it.
+#[test]
+#[cfg(debug_assertions)]
+#[should_panic(expected = "key the widget to remount")]
+fn a_rebind_changing_a_flag_fixed_at_mount_stops_a_debug_build() {
+    let mut w = Window::new(Shape::Mounted, Vec::new());
+    w.edit(|model, marks| model.banner.set(marks, true));
+    w.edit(|model, marks| model.leaf.set(marks, OVERLAID));
+}
+
 /// A rebind whose new flags the node table refuses (the leaf, mounted as
 /// a nested overlay below a plain root, asks for `POINTER` in it) stops a
 /// debug build.

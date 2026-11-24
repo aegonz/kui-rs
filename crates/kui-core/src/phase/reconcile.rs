@@ -594,6 +594,13 @@ impl Kids<'_> {
         }
     }
 
+    /// The flags fixed at mount ([`NodeFlags::AT_MOUNT`]) a child named
+    /// here with `spec` takes. A rebind keeps the ones its node was
+    /// mounted with, so a builder checks that new props still give them.
+    pub fn fixed_at_mount(&self, spec: MountSpec) -> NodeFlags {
+        self.tree.table.fixed_flags(self.parent, spec)
+    }
+
     /// Replace `node`'s flags, as [`BuildCx::set_flags`] does: for a child
     /// just named whose flags follow its props.
     ///

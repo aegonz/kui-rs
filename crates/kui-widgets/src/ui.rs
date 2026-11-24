@@ -300,7 +300,12 @@ impl<'k> Ui<'k> {
             // Refused, the node keeps its old flags until its props next
             // change; it is named all the same, with its new props, reserve
             // and parent data.
-            if let Err(error) = self.kids.set_flags(node, spec.flags) {
+            let flags = self.kids.set_flags(node, spec.flags);
+            #[cfg(debug_assertions)]
+            if let Ok(mounted) = flags {
+                fixed_kept::<P>(&self.kids, at, spec, mounted);
+            }
+            if let Err(error) = flags {
                 refused(at, error);
             }
         }
@@ -327,6 +332,29 @@ fn refused(at: &Location<'_>, error: NodeError) {
     debug_assert!(
         false,
         "the node table refused the node named at {at}: {error:?}"
+    );
+}
+
+/// Stops a debug build when a rebind's spec gives other flags fixed at
+/// mount ([`kui_core::node::NodeFlags::AT_MOUNT`]: `OVERLAY`, and the
+/// segment's `ORIGIN` and `PAINTS`) than the node's: the node keeps its
+/// own, so the new props would be ignored without a word. A widget keys
+/// itself by what decides them, so a change remounts it. A release build
+/// does not check.
+#[cfg(debug_assertions)]
+fn fixed_kept<P>(
+    kids: &Kids<'_>,
+    at: &Location<'_>,
+    spec: MountSpec,
+    mounted: kui_core::node::NodeFlags,
+) {
+    let fixed = kui_core::node::NodeFlags::AT_MOUNT.bits();
+    let (was, now) = (mounted.bits() & fixed, kids.fixed_at_mount(spec).bits());
+    assert!(
+        was == now,
+        "{} named at {at}: its new props give other flags fixed at mount ({now:#x}; mounted with \
+         {was:#x}), which the node keeps: key the widget to remount",
+        std::any::type_name::<P>()
     );
 }
 
