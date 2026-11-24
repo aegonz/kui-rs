@@ -684,7 +684,22 @@ const fn hit_flags_changed(old: NodeFlags, new: NodeFlags) -> bool {
 /// retired id marks nothing and walks nothing: its slot's bit belongs to
 /// the node mounted there since.
 fn dirty(table: &mut NodeTable, work: &mut Work, node: NodeId, lane: u8) {
-    if mark(table, work, node, lane)
+    dirty_as::<false>(table, work, node, lane);
+}
+
+/// [`dirty`] of a read edge's reader, whose edge's lane it marks (a write
+/// it read, or a deferred one). Only a node that runs Paint records a
+/// Paint edge, and [`NodeFlags::PAINTS`] is fixed at mount, so its mark
+/// needs no filter ([`paints_lane`]): every cell write's mark of a
+/// painting reader skips a flags load (F-335).
+fn dirty_read(table: &mut NodeTable, work: &mut Work, node: NodeId, lane: u8) {
+    dirty_as::<true>(table, work, node, lane);
+}
+
+#[allow(clippy::inline_always)]
+#[inline(always)]
+fn dirty_as<const READ: bool>(table: &mut NodeTable, work: &mut Work, node: NodeId, lane: u8) {
+    if mark::<READ>(table, work, node, lane)
         && lane == MEASURE
         && work.dry_used.get(node.index() as usize) == Some(&true)
         && !walks_no_further(work)
@@ -702,7 +717,7 @@ fn walk_dry(table: &mut NodeTable, work: &mut Work, node: NodeId) {
         && std::mem::take(used)
         && let Some(parent) = table.node(at).and_then(NodeRef::parent)
     {
-        mark(table, work, parent, MEASURE);
+        mark::<false>(table, work, parent, MEASURE);
         at = parent;
     }
 }
@@ -710,15 +725,29 @@ fn walk_dry(table: &mut NodeTable, work: &mut Work, node: NodeId) {
 /// Set `lane`'s bit on `node` and list it, unless it is set, and make the
 /// lane definite (its check flag cleared); returns whether `node` is
 /// mounted. A Paint mark of a node that declared no segment sets nothing
-/// ([`paints_lane`]). Always inline: a mark makes no call it did not make
-/// before the rule 2 walk.
+/// ([`paints_lane`]); `READ`: a read edge's mark, whose reader runs its
+/// lane ([`dirty_read`]), so only a debug build checks it. Always inline:
+/// a mark makes no call it did not make before the rule 2 walk.
 #[allow(clippy::inline_always)]
 #[inline(always)]
-fn mark(table: &mut NodeTable, work: &mut Work, node: NodeId, lane: u8) -> bool {
+fn mark<const READ: bool>(table: &mut NodeTable, work: &mut Work, node: NodeId, lane: u8) -> bool {
     let Some(node_ref) = table.node(node) else {
         return false;
     };
-    if !paints_lane(node_ref.flags(), lane) {
+    if READ {
+        // A planted table's stale id (`Mutant::GenerationStays`) can name
+        // the plain node now in its slot: its mark is dropped, as a
+        // filtered one is.
+        #[cfg(feature = "mutants")]
+        if table.planted() && !paints_lane(node_ref.flags(), lane) {
+            return true;
+        }
+        debug_assert!(
+            paints_lane(node_ref.flags(), lane),
+            "{node:?} has a Paint read edge but declared no segment"
+        );
+    } else if lane == PAINT && !node_ref.flags().contains(NodeFlags::PAINTS) {
+        // The flags are loaded for a Paint mark only.
         return true;
     }
     let depth = node_ref.depth();
@@ -2025,7 +2054,7 @@ impl Phases {
                         layout.deferred_measure |= lane == MEASURE;
                         deferred.push((node, lane));
                     }
-                    _ => dirty(table, work, node, lane),
+                    _ => dirty_read(table, work, node, lane),
                 },
                 Reader::Memo(memo) => memos.flag(memo, STALE),
             });
