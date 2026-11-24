@@ -1282,7 +1282,13 @@ impl Phases {
             queue: Queue::default(),
             marks: Marks::new(),
             levels: vec![Log::new()],
-            layout: Layout::new(),
+            // Painting moves, like the walk they start, are bounded by the
+            // nodes: reserved, so the first frames that move them do not
+            // grow it.
+            layout: Layout {
+                paint_moved: Vec::with_capacity(config.nodes),
+                ..Layout::new()
+            },
             prev: Vec::new(),
             gone: Vec::new(),
             walk: Vec::with_capacity(config.nodes),
@@ -1688,8 +1694,10 @@ impl Phases {
 
     /// One frame. See the module doc. `full`: a FULL delta, which
     /// replays every recorded segment and origin row and the palette, and
-    /// in which every node writes its props.
+    /// in which every node writes its props. `delta` must come in empty
+    /// (reset it each frame): whether the frame was shown is read from it.
     pub fn frame(&mut self, full: bool, delta: &mut FrameDelta) -> Frame {
+        debug_assert!(delta.is_empty(), "frame: the delta must come in empty");
         // The last frame's hit upkeep, if its present never came: its lists
         // clear next.
         self.keep_hits();
@@ -1728,7 +1736,7 @@ impl Phases {
     }
 
     /// `lanes`' passes in order, each with its boundary; returns whether
-    /// Paint or Props ran.
+    /// Props ran (Paint writes the painter's scratch, never the delta).
     fn lanes(
         &mut self,
         lanes: std::ops::RangeInclusive<u8>,
@@ -1749,7 +1757,7 @@ impl Phases {
                 }
             }
             let pass = self.pass(lane, full, delta);
-            ran |= lane >= PAINT && pass;
+            ran |= lane == PROPS && pass;
             self.boundary(lane);
         }
         ran
@@ -2600,10 +2608,21 @@ fn paint_node(
     body: &mut dyn Body,
     scale: f32,
 ) {
-    debug_assert!(
+    let paints = |tree: &Tree| {
         tree.table
             .node(node)
-            .is_some_and(|node| node.flags().contains(NodeFlags::PAINTS)),
+            .is_some_and(|node| node.flags().contains(NodeFlags::PAINTS))
+    };
+    // Only a planted table lists a node with no segment: a slot that keeps
+    // its generation (`Mutant::GenerationStays`) passes a stale id on to
+    // the plain node now in it. Its Paint is skipped, so the oracle's
+    // checks report the stale id.
+    #[cfg(feature = "mutants")]
+    if tree.table.planted() && !paints(tree) {
+        return;
+    }
+    debug_assert!(
+        paints(tree),
         "{node:?} is listed for Paint but declared no segment"
     );
     paint_call(tree, rd, queue, node, body, scale, false);
