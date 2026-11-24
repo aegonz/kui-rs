@@ -66,7 +66,8 @@ pub struct ImeOverlay {
     /// The main thread's last mark, while it has marked text: its
     /// `comp_start` is the composition's first input.
     composition: Option<TextEntry>,
-    /// The `foreign` of the snapshot the last range answer came from.
+    /// The `foreign` of the snapshot the last range or index answer came
+    /// from.
     answered: u32,
     /// The window's units with the held inputs applied, for a substring.
     window: Vec<u16>,
@@ -186,8 +187,8 @@ impl ImeOverlay {
         self.held.len()
     }
 
-    /// The `foreign` the last range answer came from: what an input sent
-    /// now carries with its replacement range.
+    /// The `foreign` the last range or index answer came from: what an
+    /// input sent now carries with its replacement range.
     pub const fn answered(&self) -> u32 {
         self.answered
     }
@@ -269,7 +270,7 @@ impl ImeOverlay {
             prediction.apply(edit);
         }
         let end = start.saturating_add(len_u32(&self.window));
-        if range.end < start || range.start > end {
+        if misses(range, start, end) {
             return None;
         }
         let (from, to) = (range.start.max(start), range.end.min(end));
@@ -289,34 +290,47 @@ impl ImeOverlay {
             return Some((text.caret, clamped));
         }
         let start = text.window_start;
-        let end = start.saturating_add(u32::from(text.window_len));
-        if range.end < start || range.start > end {
+        let end = start.saturating_add(len_u32(text.window()));
+        if misses(range, start, end) {
             return Some((text.selection_start, Utf16Range::empty(text.selected.start)));
         }
         let from = range.start.max(start);
         let to = range.end.min(end).max(from);
         let advances = text.advances();
         let x = |at: u32| advances[((at - start) as usize).min(advances.len() - 1)];
+        // Right to left, the boundaries' x falls as the index rises.
+        let (a, b) = (x(from), x(to));
         let rect = Rect::new(
-            Point::new(x(from), text.caret.origin.y),
-            Size::new(x(to) - x(from), text.caret.size.height),
+            Point::new(a.min(b), text.caret.origin.y),
+            Size::new((b - a).abs(), text.caret.size.height),
         );
         Some((rect, Utf16Range::new(from, to)))
     }
 
     /// The index of the character under `at`, in window coordinates: one
     /// in the window's shaped text, inside the field's visible part; `None`
-    /// elsewhere, and while inputs are in flight.
-    pub fn character_index(&self, at: Point) -> Option<u32> {
+    /// elsewhere, and while inputs are in flight (an index answer).
+    pub fn character_index(&mut self, at: Point) -> Option<u32> {
         let text = self.snapshot.text.as_ref()?;
+        self.answered = self.snapshot.foreign;
         if !self.held.is_empty() || !self.snapshot.geometry_ok || !text.visible.contains(at) {
             return None;
         }
         let advances = text.advances();
         let i = advances
             .windows(2)
-            .position(|pair| pair[0] <= at.x && at.x < pair[1])?;
+            .position(|pair| pair[0].min(pair[1]) <= at.x && at.x < pair[0].max(pair[1]))?;
         Some(text.window_start.saturating_add(u32::try_from(i).ok()?))
+    }
+}
+
+/// Whether `range` misses the window `start..end`: an empty range may sit
+/// at either end, and a non-empty one must share a unit with it.
+const fn misses(range: Utf16Range, start: u32, end: u32) -> bool {
+    if range.is_empty() {
+        range.end < start || range.start > end
+    } else {
+        range.end <= start || range.start >= end
     }
 }
 
@@ -584,5 +598,65 @@ mod tests {
             ("ab".to_owned(), Utf16Range::new(5, 7)),
             "into an empty window"
         );
+    }
+
+    /// A non-empty range beside the window misses it: no substring, and
+    /// the first rect falls back to the selection's start. An empty range
+    /// at either end meets it.
+    #[test]
+    fn a_range_beside_the_window_misses_it() {
+        let mut overlay = ImeOverlay::new();
+        let mut snapshot = field("cdef", 0, 0);
+        let text = snapshot.text.as_mut().unwrap();
+        (text.utf16_len, text.window_start, text.selected) = (12, 4, Utf16Range::empty(6));
+        text.selection_start = Rect::new(Point::new(14.0, 0.0), Size::new(0.0, 10.0));
+        overlay.take(snapshot);
+        for (range, at) in [
+            (Utf16Range::new(8, 10), "after"),
+            (Utf16Range::new(2, 4), "before"),
+        ] {
+            assert_eq!(overlay.substring(range), None, "{at}");
+            let (rect, covered) = overlay.first_rect(range).unwrap();
+            assert_eq!(
+                (rect.origin.x, covered),
+                (14.0, Utf16Range::empty(6)),
+                "{at}"
+            );
+        }
+        for at in [4, 8] {
+            let (units, covered) = overlay.substring(Utf16Range::empty(at)).unwrap();
+            assert_eq!((units.len(), covered), (0, Utf16Range::empty(at)));
+        }
+    }
+
+    /// Right to left, a range's rect has a positive width, and the
+    /// character under a point is found between falling boundaries; that
+    /// answer is one a replacement range is read against. With the text
+    /// unmeasured, the caret answers.
+    #[test]
+    fn right_to_left_text_measures_and_unmeasured_text_answers_the_caret() {
+        let mut overlay = ImeOverlay::new();
+        let mut snapshot = field("abc", 0, 0);
+        snapshot.foreign = 3;
+        let text = snapshot.text.as_mut().unwrap();
+        for i in 0..=3_u16 {
+            text.advances[usize::from(i)] = 21.0 - 7.0 * f32::from(i);
+        }
+        overlay.take(snapshot);
+        assert_eq!(overlay.answered(), 0, "nothing answered yet");
+        let (rect, covered) = overlay.first_rect(Utf16Range::new(0, 1)).unwrap();
+        assert_eq!(
+            (rect.origin.x, rect.size.width, covered),
+            (14.0, 7.0, Utf16Range::new(0, 1))
+        );
+        assert_eq!(overlay.character_index(Point::new(15.0, 5.0)), Some(0));
+        assert_eq!(overlay.answered(), 3, "an index answer");
+        assert_eq!(overlay.character_index(Point::new(1.0, 5.0)), Some(2));
+        let mut unmeasured = field("abc", 1, 0);
+        (unmeasured.foreign, unmeasured.geometry_ok) = (3, false);
+        overlay.take(unmeasured);
+        let (rect, covered) = overlay.first_rect(Utf16Range::new(0, 2)).unwrap();
+        assert_eq!((rect.origin.x, covered), (7.0, Utf16Range::new(0, 2)));
+        assert_eq!(overlay.character_index(Point::new(8.0, 5.0)), None);
     }
 }

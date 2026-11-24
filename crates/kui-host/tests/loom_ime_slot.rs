@@ -99,11 +99,14 @@ fn a_load_after_the_wake_sees_the_store() {
     });
 }
 
-/// No store is left untaken by a coalesced wake. The UI thread stores 1
-/// and 2, each followed by a wake through the latch, which signals only
+/// No store is left untaken by a coalesced wake. The UI thread stores 1,
+/// 2 and 3, each followed by a wake through the latch, which signals only
 /// when the latch was clear; the main thread runs its woken turn (clear,
 /// then take) for each signal, twice while the UI thread runs and once
-/// after. Once both are quiet, the last take is 2.
+/// after. Once both are quiet, the last take is 3. Three stores reach the
+/// case the latch's orderings exist for: a turn takes 2 while 2's signal
+/// is pending, 3's wake finds the latch armed, and the next turn's take
+/// must see 3 through the clear alone.
 #[test]
 fn a_coalesced_wake_leaves_no_store_untaken() {
     loom::model(|| {
@@ -114,7 +117,7 @@ fn a_coalesced_wake_leaves_no_store_untaken() {
         let signalled = Arc::new(Mutex::new(false));
         let (arm, signal) = (Arc::clone(&latch), Arc::clone(&signalled));
         let writer = thread::spawn(move || {
-            for k in 1..=2 {
+            for k in 1..=3 {
                 tx.store(k);
                 if arm.arm() {
                     *signal.lock().unwrap() = true;
@@ -132,6 +135,6 @@ fn a_coalesced_wake_leaves_no_store_untaken() {
         turn();
         writer.join().expect("writer");
         turn();
-        assert_eq!(last, 2, "the last store was not taken");
+        assert_eq!(last, 3, "the last store was not taken");
     });
 }

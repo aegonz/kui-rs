@@ -299,9 +299,11 @@ impl Main {
             Step::Query => {
                 // While every field takes text, the answer follows the
                 // text system's own marks at once.
-                if let Some(marked) = self.overlay.marked_range() {
-                    assert_eq!(marked.len(), self.marked, "the marked range");
-                }
+                assert_eq!(
+                    self.overlay.marked_range().map(Utf16Range::len),
+                    (self.marked > 0).then_some(self.marked),
+                    "the marked range"
+                );
             }
         }
     }

@@ -1231,9 +1231,14 @@ impl ApplicationHandler<Notice> for App {
         if open.presentation == WindowPresentation::Fullscreen {
             open.follow_presentation();
         }
-        let now = Instant::now();
         // Events waiting in the outbox are sent at the next turn.
-        let retry = open.outbox.waits().then(|| now + OUTBOX_RETRY);
+        let waits = open.outbox.waits();
+        if open.closing.is_none() && !waits {
+            event_loop.set_control_flow(WinitFlow::Wait);
+            return;
+        }
+        let now = Instant::now();
+        let retry = waits.then(|| now + OUTBOX_RETRY);
         match open.closing {
             Some(at) if now >= at => self.close(event_loop, Duration::ZERO),
             closing => match closing.into_iter().chain(retry).min() {
@@ -1458,21 +1463,6 @@ mod tests {
             room += 1;
         }
         let outbox = Outbox::new(events);
-        let text = |seq| {
-            let at = Instant::now();
-            HostEvent::Input(InputEvent::Text {
-                input: TextInputEvent::Insert {
-                    text: "a".into(),
-                    replace: None,
-                },
-                entry: TextEntry {
-                    seq,
-                    comp_start: seq,
-                },
-                typed: None,
-                timestamp: EventTimestamp::new(at, at, 0),
-            })
-        };
         assert!(
             !outbox.send(HostEvent::Occluded { occluded: true }),
             "a refusal with nothing waiting does not reach the loop"
@@ -1505,6 +1495,56 @@ mod tests {
             .collect();
         assert_eq!(kinds.len(), room + 2, "the fillers left, and three");
         assert_eq!(kinds[room - 1..], ["text 1", "occluded true", "text 2"]);
+    }
+
+    /// A fresh insert of "a", numbered `seq`.
+    fn text(seq: u64) -> HostEvent {
+        let at = Instant::now();
+        HostEvent::Input(InputEvent::Text {
+            input: TextInputEvent::Insert {
+                text: "a".into(),
+                replace: None,
+            },
+            entry: TextEntry {
+                seq,
+                comp_start: seq,
+            },
+            typed: None,
+            timestamp: EventTimestamp::new(at, at, 0),
+        })
+    }
+
+    /// Past its cap the outbox keeps only text inputs, and a closed
+    /// channel empties it.
+    #[test]
+    fn a_full_outbox_keeps_only_text_and_a_closed_channel_empties_it() {
+        let (events, rx) = create_window_channel(WakeSlot::new() as Arc<dyn QueueWaker>);
+        while events.send(HostEvent::Occluded { occluded: false }).is_ok() {}
+        let outbox = Outbox::new(events);
+        assert!(outbox.send(text(1)), "a refused text input waits");
+        for _ in 1..OUTBOX_MAX {
+            assert!(outbox.send(HostEvent::Occluded { occluded: true }));
+        }
+        assert_eq!(outbox.waiting.borrow().len(), OUTBOX_MAX);
+        assert!(
+            !outbox.send(HostEvent::Occluded { occluded: true }),
+            "past the cap, a discrete event is dropped"
+        );
+        assert!(outbox.send(text(2)), "past the cap, a text input waits");
+        let waiting = outbox.waiting.borrow();
+        assert_eq!(
+            waiting.len(),
+            OUTBOX_MAX + 1,
+            "past the cap, the text input alone"
+        );
+        assert!(matches!(
+            waiting.back(),
+            Some(HostEvent::Input(InputEvent::Text { entry, .. })) if entry.seq == 2
+        ));
+        drop(waiting);
+        drop(rx);
+        assert!(!outbox.flush(), "a closed channel");
+        assert!(!outbox.waits(), "emptied");
     }
 
     /// D4: a UI thread that ended in time has dropped its reference, so
