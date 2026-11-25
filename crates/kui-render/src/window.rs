@@ -1210,6 +1210,14 @@ impl WindowRenderer {
         self.uploader.time_out();
     }
 
+    /// Total `Containers::update` `geom()` evaluations performed so far. For
+    /// tests verifying `O(|dirty subtree|)` updates and zero calls on
+    /// unchanged sub-pixel scrolls.
+    #[cfg(feature = "testing")]
+    pub fn row_geom_calls(&self) -> u64 {
+        self.encoder.geom_calls()
+    }
+
     /// The submission the order ring's current region is tagged with (no
     /// later write may go into it in place before that one is done), and
     /// the window's last submission. For tests.
@@ -1456,6 +1464,9 @@ impl WindowRenderer {
         #[cfg(feature = "metrics")]
         let start = std::time::Instant::now();
         let (prepared, ring) = prepare_lists(shared, uploader, groups, lists, store, rows);
+        if lists.layered() {
+            rows.clear_geom_touched();
+        }
         report.lists_built = prepared.rebuilt;
         report.lists_patched = prepared.patched;
         report.footprint_writes = prepared.layers.footprints;

@@ -395,6 +395,12 @@ impl Encoder {
         }
     }
 
+    /// Total `Containers::update` `geom()` evaluations performed so far.
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) const fn geom_calls(&self) -> u64 {
+        self.layering.geom_calls()
+    }
+
     /// The submission the current ring region is tagged with. For tests.
     #[cfg(feature = "testing")]
     pub(crate) fn ring_current_tag(&self) -> u64 {
