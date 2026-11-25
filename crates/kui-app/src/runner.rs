@@ -479,7 +479,9 @@ impl App {
         core.phases_mut().release_text();
         let proxy = self.proxy.clone();
         let died = self.proxy.clone();
-        let thread = WindowLoop::new(WindowLoopParts {
+        #[cfg(feature = "metrics")]
+        let timings = core.take_timings();
+        let window_loop = WindowLoop::new(WindowLoopParts {
             core,
             presenter: surface,
             wake,
@@ -489,17 +491,23 @@ impl App {
             occluded,
             display,
             max_drawable_px,
-        })
-        .spawn(UiThread {
-            name: format!("kui-ui-{}", u64::from(window.id())),
-            on_exit: Some(Box::new(move || {
-                let _ = proxy.send_event(Notice::Ended);
-            })),
-            on_death: Some(Box::new(move || {
-                let _ = died.send_event(Notice::Died);
-            })),
-        })
-        .map_err(|error| format!("no UI thread: {error}"))?;
+        });
+        #[cfg(feature = "metrics")]
+        let window_loop = match timings {
+            Some(timings) => window_loop.with_timings(timings),
+            None => window_loop,
+        };
+        let thread = window_loop
+            .spawn(UiThread {
+                name: format!("kui-ui-{}", u64::from(window.id())),
+                on_exit: Some(Box::new(move || {
+                    let _ = proxy.send_event(Notice::Ended);
+                })),
+                on_death: Some(Box::new(move || {
+                    let _ = died.send_event(Notice::Died);
+                })),
+            })
+            .map_err(|error| format!("no UI thread: {error}"))?;
         window.set_visible(true);
         window.focus_window();
         Ok(Open {
