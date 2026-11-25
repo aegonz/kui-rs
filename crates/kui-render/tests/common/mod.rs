@@ -166,7 +166,7 @@ pub fn resolve_rows(rows: &[RowLocal]) -> Vec<RowResolved> {
         let [col_x, col_y, origin] = row.affine;
         let mut affine = [map(col_x), map(col_y), place(origin)];
         let scale = axis_x[0];
-        let near = 1.02e-5 * scale.max(axis_y[1]);
+        let near = 1.02 * 1.0e-5 * scale.max(axis_y[1]);
         let is_scale = scale > 0.0
             && axis_y[1] > 0.0
             && axis_x[1].abs() <= near

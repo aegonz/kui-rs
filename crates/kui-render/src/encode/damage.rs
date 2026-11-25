@@ -25,11 +25,12 @@
 //!     and the new row. A row is skipped when viewport boxes hold its old
 //!     and its new clip box, or a hulled container above it carried it as
 //!     it was: no row between them (the container aside) had its local row
-//!     written and no container between them zoomed in (a hull holds a
-//!     nested container's footprints, padded at that container's pixel),
-//!     so the hull, in the container's units, holds its runs both then and
-//!     now. A row that moved into or within the container, or under a
-//!     container that zoomed in, has its runs damaged one by one.
+//!     written or its drawn scroll offset rounded anew, and no container
+//!     between them zoomed in (a hull holds a nested container's
+//!     footprints, padded at that container's pixel), so the hull, in the
+//!     container's units, holds its runs both then and now. A row that
+//!     moved into or within the container, or under a container that
+//!     zoomed in, has its runs damaged one by one.
 //!
 //! **To device.** A box is mapped, grown by its pad and a 64th of a pixel,
 //! cut to its row's clip box grown by a pixel and a 64th (the shaders reach
@@ -602,10 +603,10 @@ impl Encoder {
     /// Whether moved row `row`'s runs are held by boxes already taken: a
     /// hulled container at or above it that carried it as it was (every
     /// row from it up to the container's, the container's own aside, kept
-    /// its local row since the last drawn frame, and no container between
-    /// them zoomed in, so the hull, in the container's units, holds its
-    /// runs then and now), or viewport boxes holding its old and its new
-    /// clip box.
+    /// its local row and its drawn scroll offset since the last drawn
+    /// frame ([`Rows::rewritten`]), and no container between them zoomed
+    /// in, so the hull, in the container's units, holds its runs then and
+    /// now), or viewport boxes holding its old and its new clip box.
     fn held(damage: &Damage, rows: &Rows, row: u32) -> bool {
         let mut at = row;
         for _ in 0..MAX_DEPTH {
