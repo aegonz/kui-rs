@@ -1872,57 +1872,62 @@ fn a_stale_paint_read_edge_on_a_planted_table_drops_its_mark() {
     assert!(work.is_empty(PAINT));
 }
 
+/// Measures only its first child under a fixed width, leaving its second
+/// child unmeasured.
+struct MeasureFirst {
+    width: f32,
+}
+
+impl Body for MeasureFirst {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        if let Some(first) = cx.first_child() {
+            cx.measure(
+                first,
+                Constraints {
+                    min: Size::ZERO,
+                    max: Size::new(self.width, 40.0),
+                },
+            );
+        }
+        Size::new(self.width, 40.0)
+    }
+}
+
+/// Records what `PaintCx::measured`, `text_width_px`, and `is_recheck`
+/// returned on its last Paint.
+#[derive(Default)]
+struct CommittedSeen {
+    st: Option<StateId<Cells>>,
+    measured: bool,
+    width: Option<u32>,
+    recheck: bool,
+    paints: u32,
+}
+
+impl Body for CommittedSeen {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, _cx: &mut MeasureCx<'_>) -> Size {
+        Size::new(40.0, 16.0)
+    }
+
+    fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+        let st = self.st.unwrap();
+        let v = *rd.local(&rd.state(st).locals[0]);
+        self.measured = cx.measured();
+        self.width = cx.text_width_px();
+        self.recheck = cx.is_recheck();
+        if !cx.is_recheck() {
+            self.paints += 1;
+        }
+        cx.fill_rect([0.0, 0.0, 4.0, 4.0 + v as f32], kui_records::Paint::slot(1));
+    }
+}
+
 /// `PaintCx::measured` and `PaintCx::text_width_px` look up `entries`
 /// lazily (F-335) and agree across the kept fast path (`paint_kept`), the
 /// climbed fallback path (`paint_climbed`), and `recheck_paint`, for both
 /// measured and unmeasured nodes.
 #[test]
 fn paint_cx_committed_matches_on_kept_climbed_and_recheck_paths() {
-    /// Measures only its first child under a fixed width, leaving its
-    /// second child unmeasured.
-    struct MeasureFirst {
-        width: f32,
-    }
-    impl Body for MeasureFirst {
-        fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
-            if let Some(first) = cx.first_child() {
-                cx.measure(
-                    first,
-                    Constraints {
-                        min: Size::ZERO,
-                        max: Size::new(self.width, 40.0),
-                    },
-                );
-            }
-            Size::new(self.width, 40.0)
-        }
-    }
-
-    #[derive(Default)]
-    struct Seen {
-        st: Option<StateId<Cells>>,
-        measured: bool,
-        width: Option<u32>,
-        recheck: bool,
-        paints: u32,
-    }
-    impl Body for Seen {
-        fn measure(&self, _rd: &Rd<'_, lane::Measure>, _cx: &mut MeasureCx<'_>) -> Size {
-            Size::new(40.0, 16.0)
-        }
-        fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
-            let st = self.st.unwrap();
-            let v = *rd.local(&rd.state(st).locals[0]);
-            self.measured = cx.measured();
-            self.width = cx.text_width_px();
-            self.recheck = cx.is_recheck();
-            if !cx.is_recheck() {
-                self.paints += 1;
-            }
-            cx.fill_rect([0.0, 0.0, 4.0, 4.0 + v as f32], kui_records::Paint::slot(1));
-        }
-    }
-
     let mut w = Window::new(config(), 1, 0);
     w.phases.set_viewport(600, 400, 1.5);
     let st = w.st;
@@ -1949,9 +1954,9 @@ fn paint_cx_committed_matches_on_kept_climbed_and_recheck_paths() {
             Some(parent),
             At::End,
             leaf_spec,
-            Seen {
+            CommittedSeen {
                 st: Some(st),
-                ..Seen::default()
+                ..CommittedSeen::default()
             },
         )
         .unwrap();
@@ -1962,15 +1967,15 @@ fn paint_cx_committed_matches_on_kept_climbed_and_recheck_paths() {
             Some(parent),
             At::End,
             leaf_spec,
-            Seen {
+            CommittedSeen {
                 st: Some(st),
-                ..Seen::default()
+                ..CommittedSeen::default()
             },
         )
         .unwrap();
 
     let snapshot = |w: &Window, node: NodeId| {
-        let body = w.phases.body::<Seen>(node).unwrap();
+        let body = w.phases.body::<CommittedSeen>(node).unwrap();
         (body.measured, body.width, body.recheck, body.paints)
     };
     let expected_px = crate::layout::text_px(120.0, 1.5);
@@ -1978,36 +1983,16 @@ fn paint_cx_committed_matches_on_kept_climbed_and_recheck_paths() {
 
     // Frame 1: initial Paint climbs.
     w.frame();
-    assert_eq!(
-        snapshot(&w, measured_node),
-        (true, expected_px, false, 1),
-        "initial climbed Paint on measured node"
-    );
-    assert_eq!(
-        snapshot(&w, unmeasured_node),
-        (false, None, false, 1),
-        "initial climbed Paint on unmeasured node"
-    );
+    assert_eq!(snapshot(&w, measured_node), (true, expected_px, false, 1));
+    assert_eq!(snapshot(&w, unmeasured_node), (false, None, false, 1));
 
     // Frame 2: steady Paint takes the kept fast path (`paint_kept`).
     let kept_before = w.phases.paint_stats().kept;
     w.set(0, 1);
     w.frame();
-    assert_eq!(
-        w.phases.paint_stats().kept,
-        kept_before + 2,
-        "both leaves took the kept fast path"
-    );
-    assert_eq!(
-        snapshot(&w, measured_node),
-        (true, expected_px, false, 2),
-        "kept Paint on measured node"
-    );
-    assert_eq!(
-        snapshot(&w, unmeasured_node),
-        (false, None, false, 2),
-        "kept Paint on unmeasured node"
-    );
+    assert_eq!(w.phases.paint_stats().kept, kept_before + 2);
+    assert_eq!(snapshot(&w, measured_node), (true, expected_px, false, 2));
+    assert_eq!(snapshot(&w, unmeasured_node), (false, None, false, 2));
 
     // Frame 3: forgotten bases take `paint_climbed` -> `paint_call`.
     w.phases.tree.paint.forget_base(measured_node);
@@ -2015,33 +2000,13 @@ fn paint_cx_committed_matches_on_kept_climbed_and_recheck_paths() {
     let kept_before = w.phases.paint_stats().kept;
     w.set(0, 2);
     w.frame();
-    assert_eq!(
-        w.phases.paint_stats().kept,
-        kept_before,
-        "both leaves climbed"
-    );
-    assert_eq!(
-        snapshot(&w, measured_node),
-        (true, expected_px, false, 3),
-        "climbed Paint on measured node"
-    );
-    assert_eq!(
-        snapshot(&w, unmeasured_node),
-        (false, None, false, 3),
-        "climbed Paint on unmeasured node"
-    );
+    assert_eq!(w.phases.paint_stats().kept, kept_before);
+    assert_eq!(snapshot(&w, measured_node), (true, expected_px, false, 3));
+    assert_eq!(snapshot(&w, unmeasured_node), (false, None, false, 3));
 
     // Recheck path (`paint_call(..., true)`): matches stored records and
     // observes the same committed constraints.
     assert_eq!(w.phases.recheck_paint(), []);
-    assert_eq!(
-        snapshot(&w, measured_node),
-        (true, expected_px, true, 3),
-        "recheck on measured node"
-    );
-    assert_eq!(
-        snapshot(&w, unmeasured_node),
-        (false, None, true, 3),
-        "recheck on unmeasured node"
-    );
+    assert_eq!(snapshot(&w, measured_node), (true, expected_px, true, 3));
+    assert_eq!(snapshot(&w, unmeasured_node), (false, None, true, 3));
 }
