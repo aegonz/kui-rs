@@ -1782,3 +1782,266 @@ fn a_segment_relabelled_twice_in_a_frame_sends_one_key_edit() {
         (2, 1)
     );
 }
+
+/// A read edge marks its reader without re-checking `NodeFlags::PAINTS`
+/// (`dirty_read`, F-335), while an explicit Paint mark (`dirty`) still
+/// filters out a node with no segment; an empty painting node hits the
+/// empty-equal cutoff without publishing a segment write.
+#[test]
+fn read_edges_mark_without_filtering_and_explicit_paint_marks_filter_plain_nodes() {
+    let mut w = Window::new(config(), 1, 0);
+    let st = w.st;
+    let plain = w.mount(
+        MountSpec::new(NodeKind::new(1)),
+        Probe::reading(st, MEASURE, &[Src::L(0)]),
+    );
+    let painted = w.mount(painting(1), Probe::reading(st, PAINT, &[Src::L(0)]));
+    assert_eq!(w.runs(plain)[MEASURE as usize], 1);
+    assert_eq!(w.runs(plain)[PAINT as usize], 0);
+    assert_eq!(w.runs(painted)[PAINT as usize], 1);
+
+    let before = w.phases.paint_stats();
+    // Cell write propagates through `dirty_read`: marks Measure on the plain
+    // node and Paint on the painting node.
+    w.set(0, 1);
+    w.frame();
+    assert_eq!(w.runs(plain)[MEASURE as usize], 2);
+    assert_eq!(w.runs(plain)[PAINT as usize], 0);
+    assert_eq!(w.runs(painted)[PAINT as usize], 2);
+    let after = w.phases.paint_stats();
+    assert_eq!(after.paints, before.paints + 1);
+    assert_eq!(after.equal, before.equal + 1, "empty Paint hits cutoff");
+    assert_eq!(after.writes, before.writes, "empty Paint publishes nothing");
+    assert_eq!(w.phases.recheck_paint(), []);
+
+    // Explicit `dirty` filters Paint on a plain node and keeps it on a
+    // painting node.
+    let paint_bit = LaneBits::from_bits(1 << PAINT);
+    w.phases.lease().dirty(plain, paint_bit);
+    assert!(
+        !w.phases
+            .nodes()
+            .node(plain)
+            .unwrap()
+            .lanes()
+            .contains(paint_bit),
+        "explicit Paint mark on a plain node is dropped"
+    );
+    w.frame();
+    assert_eq!(w.runs(plain)[PAINT as usize], 0);
+
+    let before_explicit = w.runs(painted)[PAINT as usize];
+    w.phases.lease().dirty(painted, paint_bit);
+    assert!(
+        w.phases
+            .nodes()
+            .node(painted)
+            .unwrap()
+            .lanes()
+            .contains(paint_bit),
+        "explicit Paint mark on a painting node is listed"
+    );
+    w.frame();
+    assert_eq!(w.runs(painted)[PAINT as usize], before_explicit + 1);
+    assert_eq!(w.phases.recheck_paint(), []);
+}
+
+/// On a planted table (`Mutant::GenerationStays`), a stale Paint read edge
+/// whose slot was reused by a plain node drops its mark in `dirty_read`
+/// rather than listing the plain node or panicking (F-335).
+#[cfg(feature = "mutants")]
+#[test]
+fn a_stale_paint_read_edge_on_a_planted_table_drops_its_mark() {
+    let mut table = NodeTable::with_capacity(16, 0);
+    let root = table.mount(None, At::End, painting(1)).unwrap();
+    let stale = table.mount(Some(root), At::End, painting(1)).unwrap();
+    table.plant(crate::node::Mutant::GenerationStays);
+    table.unmount(stale, |_| {}).unwrap();
+    let plain = table
+        .mount(Some(root), At::End, MountSpec::new(NodeKind::new(1)))
+        .unwrap();
+    assert_eq!(stale, plain, "GenerationStays reuses the stale id");
+
+    let mut work = Work::default();
+    dirty_read(&mut table, &mut work, stale, PAINT);
+    let paint_bit = LaneBits::from_bits(1 << PAINT);
+    assert!(
+        !table.node(plain).unwrap().lanes().contains(paint_bit),
+        "stale Paint read edge on a plain node is dropped"
+    );
+    assert!(work.is_empty(PAINT));
+}
+
+/// `PaintCx::measured` and `PaintCx::text_width_px` look up `entries`
+/// lazily (F-335) and agree across the kept fast path (`paint_kept`), the
+/// climbed fallback path (`paint_climbed`), and `recheck_paint`, for both
+/// measured and unmeasured nodes.
+#[test]
+fn paint_cx_committed_matches_on_kept_climbed_and_recheck_paths() {
+    /// Measures only its first child under a fixed width, leaving its
+    /// second child unmeasured.
+    struct MeasureFirst {
+        width: f32,
+    }
+    impl Body for MeasureFirst {
+        fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+            if let Some(first) = cx.first_child() {
+                cx.measure(
+                    first,
+                    Constraints {
+                        min: Size::ZERO,
+                        max: Size::new(self.width, 40.0),
+                    },
+                );
+            }
+            Size::new(self.width, 40.0)
+        }
+    }
+
+    #[derive(Default)]
+    struct Seen {
+        st: Option<StateId<Cells>>,
+        measured: bool,
+        width: Option<u32>,
+        recheck: bool,
+        paints: u32,
+    }
+    impl Body for Seen {
+        fn measure(&self, _rd: &Rd<'_, lane::Measure>, _cx: &mut MeasureCx<'_>) -> Size {
+            Size::new(40.0, 16.0)
+        }
+        fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+            let st = self.st.unwrap();
+            let v = *rd.local(&rd.state(st).locals[0]);
+            self.measured = cx.measured();
+            self.width = cx.text_width_px();
+            self.recheck = cx.is_recheck();
+            if !cx.is_recheck() {
+                self.paints += 1;
+            }
+            cx.fill_rect([0.0, 0.0, 4.0, 4.0 + v as f32], kui_records::Paint::slot(1));
+        }
+    }
+
+    let mut w = Window::new(config(), 1, 0);
+    w.phases.set_viewport(600, 400, 1.5);
+    let st = w.st;
+    let root = w.phases.root();
+    let parent = w
+        .phases
+        .lease()
+        .mount(
+            Some(root),
+            At::End,
+            MountSpec::new(NodeKind::new(1)),
+            MeasureFirst { width: 120.0 },
+        )
+        .unwrap();
+    let quad = RecordReserve::NONE.records(kui_records::KindId::Quad, 1);
+    let leaf_spec = MountSpec {
+        reserve: quad,
+        ..painting(1)
+    };
+    let measured_node = w
+        .phases
+        .lease()
+        .mount(
+            Some(parent),
+            At::End,
+            leaf_spec,
+            Seen {
+                st: Some(st),
+                ..Seen::default()
+            },
+        )
+        .unwrap();
+    let unmeasured_node = w
+        .phases
+        .lease()
+        .mount(
+            Some(parent),
+            At::End,
+            leaf_spec,
+            Seen {
+                st: Some(st),
+                ..Seen::default()
+            },
+        )
+        .unwrap();
+
+    let snapshot = |w: &Window, node: NodeId| {
+        let body = w.phases.body::<Seen>(node).unwrap();
+        (body.measured, body.width, body.recheck, body.paints)
+    };
+    let expected_px = crate::layout::text_px(120.0, 1.5);
+    assert_eq!(expected_px, Some(180));
+
+    // Frame 1: initial Paint climbs.
+    w.frame();
+    assert_eq!(
+        snapshot(&w, measured_node),
+        (true, expected_px, false, 1),
+        "initial climbed Paint on measured node"
+    );
+    assert_eq!(
+        snapshot(&w, unmeasured_node),
+        (false, None, false, 1),
+        "initial climbed Paint on unmeasured node"
+    );
+
+    // Frame 2: steady Paint takes the kept fast path (`paint_kept`).
+    let kept_before = w.phases.paint_stats().kept;
+    w.set(0, 1);
+    w.frame();
+    assert_eq!(
+        w.phases.paint_stats().kept,
+        kept_before + 2,
+        "both leaves took the kept fast path"
+    );
+    assert_eq!(
+        snapshot(&w, measured_node),
+        (true, expected_px, false, 2),
+        "kept Paint on measured node"
+    );
+    assert_eq!(
+        snapshot(&w, unmeasured_node),
+        (false, None, false, 2),
+        "kept Paint on unmeasured node"
+    );
+
+    // Frame 3: forgotten bases take `paint_climbed` -> `paint_call`.
+    w.phases.tree.paint.forget_base(measured_node);
+    w.phases.tree.paint.forget_base(unmeasured_node);
+    let kept_before = w.phases.paint_stats().kept;
+    w.set(0, 2);
+    w.frame();
+    assert_eq!(
+        w.phases.paint_stats().kept,
+        kept_before,
+        "both leaves climbed"
+    );
+    assert_eq!(
+        snapshot(&w, measured_node),
+        (true, expected_px, false, 3),
+        "climbed Paint on measured node"
+    );
+    assert_eq!(
+        snapshot(&w, unmeasured_node),
+        (false, None, false, 3),
+        "climbed Paint on unmeasured node"
+    );
+
+    // Recheck path (`paint_call(..., true)`): matches stored records and
+    // observes the same committed constraints.
+    assert_eq!(w.phases.recheck_paint(), []);
+    assert_eq!(
+        snapshot(&w, measured_node),
+        (true, expected_px, true, 3),
+        "recheck on measured node"
+    );
+    assert_eq!(
+        snapshot(&w, unmeasured_node),
+        (false, None, true, 3),
+        "recheck on unmeasured node"
+    );
+}

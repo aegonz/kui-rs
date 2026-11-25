@@ -1157,9 +1157,11 @@ pub struct PaintCx<'a> {
     pub(crate) table: &'a NodeTable,
     /// The call re-checks the store (`Phases::recheck_paint`).
     pub(crate) recheck: bool,
-    /// The node's committed constraints (`None`: unmeasured), read only
-    /// when its text asks.
-    pub(crate) committed: &'a Option<Constraints>,
+    /// Every node's layout entry, for the node's committed constraints
+    /// (`None`: unmeasured): looked up only when its text asks
+    /// ([`Self::measured`], [`Self::text_width_px`]), so a Paint that
+    /// draws no text pays nothing for it (F-335).
+    pub(crate) entries: &'a [Entry],
     pub(crate) scale: f32,
 }
 
@@ -1430,7 +1432,7 @@ impl PaintCx<'_> {
     /// Whether the node is measured. An unmeasured node's size is 0, and
     /// it draws no text.
     pub const fn measured(&self) -> bool {
-        self.committed.is_some()
+        self.committed().is_some()
     }
 
     /// The width, in whole device pixels, the node's text was measured at
@@ -1443,8 +1445,18 @@ impl PaintCx<'_> {
     /// body that draws text it did not measure has no Paint mark when its
     /// width changes at an unchanged size.
     pub fn text_width_px(&self) -> Option<u32> {
-        self.committed
+        self.committed()
             .and_then(|c| text_px(c.max.width, self.scale))
+    }
+
+    /// The node's committed constraints; `None` when it is unmeasured.
+    const fn committed(&self) -> Option<Constraints> {
+        let index = self.node.index() as usize;
+        if index < self.entries.len() {
+            self.entries[index].committed
+        } else {
+            None
+        }
     }
 }
 

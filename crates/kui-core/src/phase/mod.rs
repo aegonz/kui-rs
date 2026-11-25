@@ -688,10 +688,10 @@ fn dirty(table: &mut NodeTable, work: &mut Work, node: NodeId, lane: u8) {
 }
 
 /// [`dirty`] of a read edge's reader, whose edge's lane it marks (a write
-/// it read, or a deferred one). Only a node that runs Paint records a
-/// Paint edge, and [`NodeFlags::PAINTS`] is fixed at mount, so its mark
-/// needs no filter ([`paints_lane`]): every cell write's mark of a
-/// painting reader skips a flags load (F-335).
+/// it read). Only a node that runs Paint records a Paint edge, and
+/// [`NodeFlags::PAINTS`] is fixed at mount, so its mark needs no filter
+/// ([`paints_lane`]): every cell write's mark of a painting reader skips a
+/// flags load (F-335).
 fn dirty_read(table: &mut NodeTable, work: &mut Work, node: NodeId, lane: u8) {
     dirty_as::<true>(table, work, node, lane);
 }
@@ -779,6 +779,7 @@ const fn walks_no_further(_work: &Work) -> bool {
 /// ([`NodeFlags::PAINTS`]). A node with no segment draws nothing, so its
 /// Paint has nothing to do, and Paint has no other effect: a mark of it is
 /// dropped, and the node never paints.
+#[cfg(any(debug_assertions, feature = "mutants"))]
 #[allow(clippy::inline_always)]
 #[inline(always)]
 const fn paints_lane(flags: NodeFlags, lane: u8) -> bool {
@@ -2677,7 +2678,7 @@ fn paint_node(
                 root: spot.root,
                 table,
                 recheck: false,
-                committed: &entries[index].committed,
+                entries,
                 scale,
             },
         );
@@ -2745,7 +2746,7 @@ fn paint_call(
             root: spot.root,
             table,
             recheck,
-            committed: &entries[index].committed,
+            entries,
             scale,
         },
     );
