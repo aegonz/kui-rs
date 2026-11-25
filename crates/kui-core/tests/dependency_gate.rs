@@ -19,7 +19,9 @@
 //! - **The widgets** (w-design §2): `kui-widgets`' closure reaches no
 //!   crate the core must not, and among KUI crates only the core and what
 //!   the core may reach ([`WIDGETS_ALLOWED`]). Neither the core nor the
-//!   host reaches it.
+//!   host reaches it; `kui-app` names it only as a dev-dependency (for the
+//!   `theme_switch` window proof example, F-397), never as a normal or
+//!   build dependency.
 //! - **The leaf crates** (ADR-049 decision 1): `kui-types`, `kui-records`
 //!   and `kui-text` are shared by the core, the renderer and the host, so
 //!   none reaches a GPU, window or objc2 crate ([`gpu_or_window`]), and each
@@ -403,6 +405,39 @@ fn the_app_reaches_the_core_and_the_host() {
     assert!(
         names.contains("kui-core") && names.contains("kui-host"),
         "{names:?}"
+    );
+}
+
+/// `kui-app` may name `kui-widgets` only as a dev-dependency (for the
+/// `theme_switch` window proof example, ADR-055 / F-397), never in its
+/// normal or build closure. The control: `kui-app`'s manifest does carry
+/// that dev-dependency, so a reading that found nothing fails here.
+#[test]
+fn the_app_reaches_widgets_as_a_dev_dependency_only() {
+    let graph = graph();
+    let normal = reached(graph, "kui-app");
+    assert!(
+        !normal.contains("kui-widgets"),
+        "kui-app reaches kui-widgets over normal edges: {normal:?}"
+    );
+    let app_id = id_of(graph, "kui-app");
+    let app = metadata()["packages"]
+        .as_array()
+        .expect("packages")
+        .iter()
+        .find(|p| p["id"].as_str() == Some(app_id))
+        .expect("kui-app package");
+    let kinds: BTreeSet<&str> = app["dependencies"]
+        .as_array()
+        .expect("dependencies")
+        .iter()
+        .filter(|d| d["name"].as_str() == Some("kui-widgets"))
+        .map(|d| d["kind"].as_str().unwrap_or("normal"))
+        .collect();
+    assert_eq!(
+        kinds,
+        BTreeSet::from(["dev"]),
+        "kui-app's kui-widgets dependency must be dev-only (F-397): {kinds:?}"
     );
 }
 
