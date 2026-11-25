@@ -1380,6 +1380,7 @@ dependencies = [
  "kui-counters",
  "kui-oracle",
  "kui-records",
+ "kui-text",
  "kui-types",
 ]
 

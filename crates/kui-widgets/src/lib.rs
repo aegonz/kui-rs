@@ -94,11 +94,13 @@ mod container;
 mod divider;
 pub mod feel;
 mod key;
+mod label;
 mod look;
 #[cfg(feature = "metrics")]
 pub mod metrics;
 mod spacer;
 mod surface;
+mod text;
 pub mod theme;
 mod themes;
 mod ui;
@@ -113,9 +115,13 @@ pub use divider::{Divider, DividerBody};
 pub use feel::{Feel, Finish, Part, PartDraw, Recipe, State, paint_part};
 #[doc(hidden)]
 pub use key::key_at;
+pub use label::{
+    CellSource, DEFAULT_DYNAMIC_RESERVE, Label, LabelBody, LabelCell, LabelSource, LabelValue,
+};
 pub use look::{LayoutRef, Look, RecipeRef, Scope, Theme, Themed, WidgetInput, WidgetProps};
 pub use spacer::{Spacer, SpacerBody};
 pub use surface::{Elevation, Surface, SurfaceBody};
+pub use text::{InlineText, InlineTextFull, Text};
 pub use theme::{AccentBlock, ChromeBlock, Palette, Scheme, Token};
 pub use themes::{FeelId, PaletteId, SchemeId, ThemeState, ThemeWrite, Themes};
 pub use ui::{Next, Ui};
