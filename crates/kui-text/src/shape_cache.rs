@@ -1,7 +1,8 @@
 //! The engine's shaped-text cache ([`ShapeCache`]): its entries in one
-//! `Vec`, its own hash table over them ([`ShapeTable`]), and a frame clock
-//! that picks the entry a full cache drops: the next one, from a hand, no
-//! lookup has used this frame.
+//! `Vec`, its own hash table over them ([`ShapeTable`]), and a two-frame
+//! clock that picks the entry a full cache drops: an entry neither this
+//! frame nor the previous active frame used, then one only inserted last
+//! frame, then one hit last frame, and in a crowded frame an O(1) drop.
 
 use std::num::NonZeroU16;
 use std::sync::Arc;
@@ -24,18 +25,14 @@ struct CacheEntry {
     shaped: Arc<ShapedText>,
 }
 
-/// A [`ShapeTable`] bucket: the low half of a held key's hash, its entry's
-/// index, and for an `Unbounded` entry the narrowest whole width its shape
-/// fits ([`ShapedText::min_fit_px`]), so a request at a width the shape
-/// does not fit passes the entry by without reading it. Eight bytes.
+/// A [`ShapeTable`] bucket: its entry's index, and for an `Unbounded` entry
+/// the narrowest whole width its shape fits ([`ShapedText::min_fit_px`]), so
+/// a request at a width the shape does not fit passes the entry by without
+/// reading it. Four bytes; emptiness lives in the parallel control byte.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Bucket {
-    /// The low 32 bits of the key's hash ([`tag_of`]). The bucket's home
-    /// is the tag's low bits, so moving a bucket reads no entry, and a
-    /// probe reads only the entries whose tag is the one it looks for.
-    tag: u32,
-    /// The entry's index, [`Self::EMPTY_SLOT`] in an empty bucket: the
-    /// capacity is a `u16`, so every index fits below it.
+    /// The entry's index: the capacity is a `u16` (at most 65,535 entries,
+    /// slots `0..=65_534`).
     slot: u16,
     /// The narrowest whole width, in device pixels, the entry's shape
     /// serves; [`Self::FIT_NONE`] for a keyed width's entry or a shape
@@ -49,36 +46,25 @@ impl Bucket {
     /// Fits from 65,534 px or wider, past what a bucket holds exactly:
     /// a request from 65,534 px asks the shape ([`ShapedText::fits`]).
     const FIT_ASK: u16 = u16::MAX - 1;
-    /// No entry: at most 65,535 entries ([`ShapeCache::new`]) have the
-    /// slots 0 to 65,534, so no entry's slot is this.
-    const EMPTY_SLOT: u16 = u16::MAX;
-    /// An empty bucket.
-    const EMPTY: Self = Self {
-        tag: 0,
-        slot: Self::EMPTY_SLOT,
-        fit: Self::FIT_NONE,
-    };
+    /// Zero-initialized placeholder for an empty slot (never read while the
+    /// slot's control byte is [`ShapeTable::EMPTY`], so allocating the
+    /// table uses zeroed pages).
+    const ZERO: Self = Self { slot: 0, fit: 0 };
 
     /// The bucket for `shaped`, stored under `key` (in its shaping style:
     /// the fit reads only `max_lines` and `overflow`, which the scale
     /// leaves alone, so a request in the unscaled style reads the same).
     fn new(slot: u32, key: TextKey, shaped: &ShapedText, style: &TextStyle) -> Self {
-        debug_assert!(slot < u32::from(Self::EMPTY_SLOT), "the capacity is a u16");
+        debug_assert!(slot < u32::from(u16::MAX), "the capacity is a u16");
         let fit = if key.width() == WidthKey::Unbounded {
             Self::fit_of(shaped.min_fit_px(style))
         } else {
             Self::FIT_NONE
         };
         Self {
-            tag: tag_of(&key),
             slot: slot as u16,
             fit,
         }
-    }
-
-    #[cfg(test)]
-    const fn is_empty(self) -> bool {
-        self.slot == Self::EMPTY_SLOT
     }
 
     /// The fit a bucket holds for a shape that fits from `min_fit_px`.
@@ -90,12 +76,13 @@ impl Bucket {
     /// fit below [`Self::FIT_ASK`]; the shape decides from `FIT_ASK` on;
     /// [`Self::FIT_NONE`] serves none. One compare per bucket, since
     /// `px.min(FIT_ASK)` is the same for every bucket a probe reads.
+    #[inline]
     fn may_serve(self, px: u32) -> bool {
         u32::from(self.fit) <= px.min(u32::from(Self::FIT_ASK))
     }
 }
 
-const _: () = assert!(size_of::<Bucket>() == 8, "a bucket is two u32s");
+const _: () = assert!(size_of::<Bucket>() == 4, "a bucket is one u32");
 
 /// The low half of `key`'s hash ([`TextKey::lane_hash`]): its bucket's
 /// tag. The key's fields were hashed once, when it was made: this only
@@ -105,43 +92,85 @@ const fn tag_of(key: &TextKey) -> u32 {
     key.lane_hash() as u32
 }
 
-/// A full bucket's control byte ([`ShapeTable`]): the top seven bits of
-/// its tag, with the high bit set, so it is never [`ShapeTable::EMPTY`].
-/// A home takes the tag's low bits, at most 18 of them (262,144 buckets at
-/// the 65,535 cap), so two tags in one run share these bits only by chance,
-/// once in 128.
+/// Mask for the four tag bits carried in a [`ShapeTable`] control byte.
+const TAG4_MASK: u8 = 0x0f;
+/// Three-bit fit tier stored for [`Bucket::FIT_NONE`] (bounded keys and
+/// shapes that fit no width).
+const TIER_FIT_NONE: u8 = 7;
+
+/// Coarse 16-px tier (`0..=7`) for a bucket's `fit`, packed into bits
+/// `4..=6` of its control byte:
+/// - `0..=5`: `fit >> 4` (`0..15, 16..31, 32..47, 48..63, 64..79, 80..95 px`)
+/// - `6`: `>= 96 px` (including [`Bucket::FIT_ASK`])
+/// - `7`: [`Bucket::FIT_NONE`] (serves no width)
+///
+/// Monotonic with `fit`, so any request `px` whose [`px_tier_of`] is below
+/// this tier cannot be served by the bucket and skips reading `buckets`.
 #[inline]
-const fn control_of(tag: u32) -> u8 {
-    0x80 | (tag >> 25) as u8
+const fn fit_tier_of(fit: u16) -> u8 {
+    if fit == Bucket::FIT_NONE {
+        TIER_FIT_NONE
+    } else {
+        let tier = fit >> 4;
+        if tier > 6 { 6 } else { tier as u8 }
+    }
 }
 
-/// The cache's hash table: [`Bucket`]s in one array, a power of two long,
-/// made at its full size and never grown, and a control byte per bucket in
-/// a second array ([`control_of`] the bucket's tag, or [`Self::EMPTY`]). A
-/// key's run starts at its home bucket, the tag's low bits, and goes on
-/// bucket by bucket (linear probing, past the end to the front) to the
-/// first empty one, which ends every probe.
+/// Coarse 16-px tier (`0..=6`) for a requested width `px`: whenever
+/// `bucket.may_serve(px)` holds, `fit_tier_of(bucket.fit) <= px_tier_of(px)`.
+/// Branchless (folds with `<< 4 | 0x8f` into a single `orr` + `csel`).
+#[inline]
+const fn px_tier_of(px: u32) -> u8 {
+    let tier = px >> 4;
+    if tier > 6 { 6 } else { tier as u8 }
+}
+
+/// The top four bits of `tag` (`tag >> 28`): disjoint from the home bits
+/// (at most 18 low bits at the 65,535 capacity limit).
+#[inline]
+const fn tag4_of(tag: u32) -> u8 {
+    (tag >> 28) as u8
+}
+
+/// A full bucket's control byte ([`ShapeTable`]): bit 7 set (never
+/// [`ShapeTable::EMPTY`]), bits `4..=6` holding [`fit_tier_of`], and bits
+/// `0..=3` holding [`tag4_of`].
+#[inline]
+const fn control_of(tag: u32, fit: u16) -> u8 {
+    0x80 | (fit_tier_of(fit) << 4) | tag4_of(tag)
+}
+
+/// The cache's hash table: 4-byte [`Bucket`]s in one power-of-two array
+/// (256 KB at 10,000 entries), made at its full size and never grown, and a
+/// 1-byte control per bucket in a parallel array (64 KB at 10,000 entries:
+/// [`Self::EMPTY`] or [`control_of`]). Total memory is 320 KB, matching
+/// F-354's hashbrown table.
 ///
-/// A probe walks the control bytes and reads a bucket only where the
-/// byte is its tag's. So a miss usually reads one byte of the control
-/// array, 64 KB at the engine's capacity, and not the 512 KB bucket
-/// array: in a full cache whose every request misses, the bucket array's
-/// line is out of the nearest caches and cost each miss about 55 ns more
-/// than F-354's hashbrown table, which ends a miss in its control bytes
-/// the same way (F-353).
+/// A key's run starts at its home bucket (the tag's low bits) and walks
+/// linearly (wrapping past the end to the front) to the first
+/// [`Self::EMPTY`] byte, which ends every probe.
 ///
-/// A removal moves the later buckets of the run back over the hole
-/// (backward-shift deletion), each one that may sit there, so a run
-/// never has a gap and the table holds no tombstone. So nothing fills
-/// the table but its keys, and it never rehashes: an insert walks its
-/// run to the first empty bucket and writes it, and a removal moves the
-/// rest of one run. [`ShapeCache`] makes it with four buckets or more
-/// per entry it holds, so a quarter of them at most are full and its runs
-/// stay short.
+/// - A miss ends on the 64 KB control array without reading `buckets` (~99 %
+///   of misses at `<= 16 %` load).
+/// - A bounded request probing the `Unbounded` lane (`find_serving`) checks
+///   the control byte's 3-bit `fit_tier` against the request's width tier,
+///   rejecting wrapping and truncated labels without reading `buckets`.
+/// - A bounded request probing its own lane (`find_bounded`) compares the
+///   whole control byte (`0xf0 | tag4`), since every bounded entry has
+///   `FIT_NONE` (`tier == 7`).
+/// - A removal closes its hole by backward-shift deletion (tombstone-free,
+///   so the table never rehashes). When the slot right after `home` is
+///   empty (~85 % of evictions), `remove` clears `controls[home]` directly
+///   with one byte read and one byte write, touching no bucket and no entry.
+///   Otherwise `place_of` locates the victim from `controls` alone when one
+///   byte matches its tag, and `remove` shifts later buckets back (leaving
+///   the final hole's bucket payload untouched — `controls[hole] == EMPTY`
+///   is the sole emptiness marker).
 struct ShapeTable {
-    /// Per bucket, [`Self::EMPTY`] or [`control_of`] its tag.
+    /// Per bucket, [`Self::EMPTY`] or [`control_of`] its tag and fit.
     controls: Box<[u8]>,
-    /// Kept in step with `controls`: an empty bucket is [`Bucket::EMPTY`].
+    /// Parallel 4-byte buckets; slots whose control is [`Self::EMPTY`] are
+    /// never read.
     buckets: Box<[Bucket]>,
 }
 
@@ -154,63 +183,168 @@ impl ShapeTable {
         assert!(buckets.is_power_of_two(), "{buckets} buckets");
         Self {
             controls: vec![Self::EMPTY; buckets].into_boxed_slice(),
-            buckets: vec![Bucket::EMPTY; buckets].into_boxed_slice(),
+            buckets: vec![Bucket::ZERO; buckets].into_boxed_slice(),
         }
     }
 
     #[inline]
     fn mask(&self) -> usize {
-        self.buckets.len() - 1
+        self.controls.len() - 1
     }
 
-    /// The first bucket in `tag`'s run with that tag that `is` accepts.
     #[inline]
-    fn find(&self, tag: u32, is: impl FnMut(Bucket) -> bool) -> Option<Bucket> {
-        self.position(tag, is).map(|at| self.buckets[at])
+    fn is_empty_at(&self, at: usize) -> bool {
+        self.controls[at] == Self::EMPTY
     }
 
-    /// Where [`Self::find`]'s bucket is: the run's control bytes from
-    /// `tag`'s home, reading the bucket only under a byte that is the
-    /// tag's. The table always has an empty bucket ([`ShapeCache::new`]),
-    /// so every probe ends.
     #[inline]
-    fn position(&self, tag: u32, mut is: impl FnMut(Bucket) -> bool) -> Option<usize> {
+    fn write_empty_at(&mut self, at: usize, tag: u32, bucket: Bucket) {
+        debug_assert_eq!(self.controls[at], Self::EMPTY);
+        self.controls[at] = control_of(tag, bucket.fit);
+        self.buckets[at] = bucket;
+    }
+
+    /// The first bucket in `tag`'s run whose control byte carries `tag4`
+    /// and that `is` accepts.
+    #[inline]
+    fn find(&self, tag: u32, mut is: impl FnMut(Bucket) -> bool) -> Option<Bucket> {
+        if self.controls.len() != self.buckets.len() {
+            unreachable!();
+        }
         let mask = self.mask();
-        let control = control_of(tag);
+        let tag4 = tag4_of(tag);
         let mut at = tag as usize & mask;
         loop {
             let byte = self.controls[at];
             if byte == Self::EMPTY {
                 return None;
             }
-            if byte == control {
+            if (byte & TAG4_MASK) == tag4 {
                 let bucket = self.buckets[at];
-                if bucket.tag == tag && is(bucket) {
-                    return Some(at);
+                if is(bucket) {
+                    return Some(bucket);
                 }
             }
             at = (at + 1) & mask;
         }
     }
 
-    /// Put `bucket` at the end of its run. Its key is not held already.
-    fn insert(&mut self, bucket: Bucket) {
+    /// Bounded own-key probe: every bounded entry holds `Bucket::FIT_NONE`
+    /// (`TIER_FIT_NONE`), so an exact byte compare rejects all `Unbounded`
+    /// fitting entries without masking or reading `buckets`.
+    #[inline]
+    fn find_bounded(&self, tag: u32, mut is: impl FnMut(Bucket) -> bool) -> Option<Bucket> {
+        if self.controls.len() != self.buckets.len() {
+            unreachable!();
+        }
         let mask = self.mask();
-        let mut at = bucket.tag as usize & mask;
+        let exact = 0x80 | (TIER_FIT_NONE << 4) | tag4_of(tag);
+        let mut at = tag as usize & mask;
+        loop {
+            let byte = self.controls[at];
+            if byte == Self::EMPTY {
+                return None;
+            }
+            if byte == exact {
+                let bucket = self.buckets[at];
+                if is(bucket) {
+                    return Some(bucket);
+                }
+            }
+            at = (at + 1) & mask;
+        }
+    }
+
+    /// Bounded probe on the `Unbounded` lane: skips reading `buckets[at]`
+    /// whenever the control byte's `fit_tier` exceeds `px_tier_of(px)`.
+    #[inline]
+    fn find_serving(
+        &self,
+        tag: u32,
+        px: u32,
+        mut is: impl FnMut(Bucket) -> bool,
+    ) -> Option<Bucket> {
+        if self.controls.len() != self.buckets.len() {
+            unreachable!();
+        }
+        let mask = self.mask();
+        let tag4 = tag4_of(tag);
+        // Any occupied byte `0x80 | (tier << 4) | t4` with `t4 == tag4`
+        // satisfies `byte <= max_ctrl` iff `tier <= px_tier_of(px)`.
+        let max_ctrl = 0x80 | (px_tier_of(px) << 4) | TAG4_MASK;
+        let mut at = tag as usize & mask;
+        loop {
+            let byte = self.controls[at];
+            if byte == Self::EMPTY {
+                return None;
+            }
+            if (byte & TAG4_MASK) == tag4 && byte <= max_ctrl {
+                let bucket = self.buckets[at];
+                if is(bucket) {
+                    return Some(bucket);
+                }
+            }
+            at = (at + 1) & mask;
+        }
+    }
+
+    /// Index of the first bucket in `tag`'s run whose control byte carries
+    /// `tag4` and that `is` accepts.
+    #[inline]
+    fn position(&self, tag: u32, mut is: impl FnMut(Bucket) -> bool) -> Option<usize> {
+        if self.controls.len() != self.buckets.len() {
+            unreachable!();
+        }
+        let mask = self.mask();
+        let tag4 = tag4_of(tag);
+        let mut at = tag as usize & mask;
+        loop {
+            let byte = self.controls[at];
+            if byte == Self::EMPTY {
+                return None;
+            }
+            if (byte & TAG4_MASK) == tag4 && is(self.buckets[at]) {
+                return Some(at);
+            }
+            at = (at + 1) & mask;
+        }
+    }
+
+    #[inline]
+    fn replace_bucket_at(&mut self, at: usize, tag: u32, bucket: Bucket) {
+        self.controls[at] = control_of(tag, bucket.fit);
+        self.buckets[at] = bucket;
+    }
+
+    /// Put `bucket` (with hash tag `tag`) at the end of its run. Its key is
+    /// not held already.
+    fn insert(&mut self, tag: u32, bucket: Bucket) {
+        let mask = self.mask();
+        let mut at = tag as usize & mask;
         while self.controls[at] != Self::EMPTY {
             at = (at + 1) & mask;
         }
-        self.controls[at] = control_of(bucket.tag);
+        self.controls[at] = control_of(tag, bucket.fit);
         self.buckets[at] = bucket;
     }
 
     /// Take out entry `slot`'s bucket, whose tag is `tag`, and close the
-    /// hole: each later bucket of the run whose own run passes the hole
-    /// (it sits past its home and the hole lies between the two) moves
-    /// back into it, and the hole moves to where it was. The run ends at
-    /// an empty bucket, which the hole becomes last.
-    fn remove(&mut self, tag: u32, slot: u16) {
+    /// hole by backward shift. Leaves the final hole's bucket payload
+    /// untouched (`controls[hole] = EMPTY` is the emptiness sentinel).
+    fn remove(&mut self, tag: u32, slot: u16, mut home_of: impl FnMut(u16) -> usize) {
         let mask = self.mask();
+        let base = tag as usize & mask;
+        // Fast path (~85 % of evictions): if the slot right after `base` is
+        // empty, the run has length 1, so `slot` sits at `base` and nothing
+        // follows it to shift back — zero bucket or entry reads/writes.
+        if self.controls[(base + 1) & mask] == Self::EMPTY {
+            debug_assert!(
+                self.controls[base] != Self::EMPTY && self.buckets[base].slot == slot,
+                "singleton run holds the evicted slot at its home"
+            );
+            self.controls[base] = Self::EMPTY;
+            return;
+        }
         let mut hole = self.place_of(tag, slot);
         let mut at = hole;
         loop {
@@ -220,7 +354,7 @@ impl ShapeTable {
                 break;
             }
             let bucket = self.buckets[at];
-            let start = bucket.tag as usize & mask;
+            let start = home_of(bucket.slot);
             // Its distance from its home, against the hole's distance back.
             if at.wrapping_sub(start) & mask >= at.wrapping_sub(hole) & mask {
                 self.controls[hole] = control;
@@ -229,25 +363,22 @@ impl ShapeTable {
             }
         }
         self.controls[hole] = Self::EMPTY;
-        self.buckets[hole] = Bucket::EMPTY;
     }
 
     /// Where entry `slot`'s bucket, whose tag is `tag`, sits. Its run holds
-    /// it, so when one control byte in the run is the tag's, that byte is
-    /// its bucket's, and no bucket is read: a full cache's eviction then
-    /// reads only the control bytes unless a later bucket of the run has to
-    /// move back. Otherwise the buckets under the tag's byte are read for
-    /// the slot.
+    /// it, so when one control byte in the run carries `tag4`, that byte
+    /// marks its bucket and no bucket is read; otherwise matching buckets
+    /// are checked for `slot`.
     fn place_of(&self, tag: u32, slot: u16) -> usize {
         let mask = self.mask();
-        let control = control_of(tag);
+        let tag4 = tag4_of(tag);
         let (mut at, mut first, mut matches) = (tag as usize & mask, 0, 0_u32);
         loop {
             let byte = self.controls[at];
             if byte == Self::EMPTY {
                 break;
             }
-            if byte == control {
+            if (byte & TAG4_MASK) == tag4 {
                 if matches == 0 {
                     first = at;
                 }
@@ -256,7 +387,7 @@ impl ShapeTable {
             at = (at + 1) & mask;
         }
         if matches == 1 {
-            debug_assert_eq!(self.buckets[first].slot, slot, "the run's only byte");
+            debug_assert_eq!(self.buckets[first].slot, slot, "the run's only tag4 byte");
             return first;
         }
         self.position(tag, |bucket| bucket.slot == slot)
@@ -265,33 +396,30 @@ impl ShapeTable {
 
     /// The full buckets, after checking every run: from its home to where
     /// it sits, no bucket is empty, so a probe from its home finds it; and
-    /// each control byte against its bucket.
+    /// each control byte agrees with `control_of(tag, bucket.fit)`.
     #[cfg(test)]
-    fn check(&self) -> usize {
+    fn check(&self, tag_of_slot: impl Fn(u16) -> u32) -> usize {
         let mask = self.mask();
         let mut full = 0;
         assert_eq!(self.controls.len(), self.buckets.len(), "a byte a bucket");
-        for (at, (&control, bucket)) in self.controls.iter().zip(&*self.buckets).enumerate() {
-            assert_eq!(
-                control == Self::EMPTY,
-                bucket.is_empty(),
-                "bucket {at}'s control byte and bucket agree on empty"
-            );
-            if bucket.is_empty() {
+        for (at, (&control, &bucket)) in self.controls.iter().zip(&*self.buckets).enumerate() {
+            if control == Self::EMPTY {
                 continue;
             }
+            let tag = tag_of_slot(bucket.slot);
             assert_eq!(
                 control,
-                control_of(bucket.tag),
+                control_of(tag, bucket.fit),
                 "bucket {at}'s control byte"
             );
             full += 1;
-            let mut on = bucket.tag as usize & mask;
+            let mut on = tag as usize & mask;
             while on != at {
-                assert!(
-                    !self.buckets[on].is_empty(),
+                assert_ne!(
+                    self.controls[on],
+                    Self::EMPTY,
                     "bucket {at} (home {}) is past a gap at {on}",
-                    bucket.tag as usize & mask
+                    tag as usize & mask
                 );
                 on = (on + 1) & mask;
             }
@@ -304,10 +432,10 @@ impl ShapeTable {
     }
 }
 
-/// Buckets per entry of capacity, at least ([`ShapeCache::new`]). Three
-/// held the full cache's two-probe hits (a width the text wraps at) 12 %
-/// slower than F-354's hashbrown table; four (512 KB of buckets and 64 KB
-/// of control bytes at the engine's capacity) brought them level (F-353).
+/// Buckets per entry of capacity, at least ([`ShapeCache::new`]): 65,536
+/// buckets (256 KB of 4-byte buckets + 64 KB of control bytes = 320 KB) at
+/// the engine's 10,000-entry capacity, and 262,144 buckets (1.25 MB) at the
+/// 65,535 limit.
 const TABLE_ROOM: usize = 4;
 
 /// The engine's shaped-text cache, under [`TextKey`]s, with no lock and no
@@ -317,59 +445,65 @@ const TABLE_ROOM: usize = 4;
 /// to its entry's index ([`ShapeTable`]). A lookup returns that index
 /// ([`Slot`]), so a hit probes the table once per lane it reads: once
 /// with no width, twice at most with one (the `Unbounded` lane, then the
-/// key's own). The `Unbounded` probe passes by an entry whose shape does
-/// not fit the request's width on the bucket's fit alone. A key is hashed
-/// once, when it is made, and a bucket keeps the hash's low half
-/// ([`TextKey::lane_hash`]), so a probe reads no field of the key, only
-/// the buckets whose control byte holds the half's top seven bits, and
-/// only the entries whose bucket holds the same half.
+/// key's own). The `Unbounded` probe rejects non-fitting entries directly
+/// from the control byte's fit tier or the bucket's exact fit before
+/// reading the entry.
 ///
-/// A full cache drops an entry the current frame has not used, by a clock
-/// over frames: each entry keeps the frame it was last used in, a byte,
-/// which a hit writes only when it is not the current frame's, so a
-/// second hit in a frame writes nothing. To make room, a hand walks the
-/// entries from where it last stopped and drops the first one not used
-/// this frame; the new entry takes its slot as not used this frame
-/// either, so a shape made once and never asked again goes first. The
-/// engine's owner moves the frame on ([`Self::begin_frame`]), which
-/// turns every entry back into one not used this frame without touching
-/// any. The byte counts 255 frames, 0 to 254; the frame after 254 is 0
-/// again and resets every entry's byte to 255, which no frame is, so a
-/// byte stamped 255 frames or more ago never reads as this frame's: one
-/// fill of the bytes (10 KB at the engine's capacity) every 255 frames.
+/// A full cache drops entries by a two-frame clock: each entry keeps a byte
+/// stamping the frame it was last touched in, with bit 0 distinguishing a
+/// cache hit (odd, `frame | 1`) from an insert (even, `frame`). A second
+/// hit in the same frame sees `*used == frame | 1` and writes nothing.
+/// [`Self::begin_frame`] advances the frame lazily (only when the prior
+/// frame touched the cache, so non-text frames neither lose retained
+/// recency nor run a wrap remap). On wrap past [`Self::LAST_FRAME`] (every
+/// 126 active frames), live entries from the ending frame remap to `0`/`1`
+/// and older entries remap to [`Self::OLD`], so an old stamp never aliases
+/// the current or previous frame.
 ///
-/// So a frame never drops a shape it has used while one it has not used
-/// is held: the cache keeps a frame's texts as least-recently-used order
-/// does, and as F-354's list did (`the_cache_against_least_recently_used`).
-/// A clock whose hand cleared the marks it passed (the cache's first
-/// F-353 form) dropped texts the frame was still using once nearly every
-/// entry was marked: 80 times the shapes a frame at 99.9 % of capacity.
-///
-/// When a frame has used every entry, its texts outnumber the cache: the
-/// hand went round once in vain, so for the rest of that frame it drops
-/// the entry under it without looking (the frame is crowded, counted in
-/// [`Self::crowded_frames`]). The hand reads eight entries' frames a word.
-/// An insert allocates nothing but the entry's text, and an entry keeps
-/// its slot for as long as it is held.
+/// To make room, exact counters pick the lowest non-empty eviction tier:
+/// 1. Stale: used in neither this frame nor the previous active frame.
+/// 2. Previous-frame insert-only (`prev_frame`, never hit since): keeps
+///    hot labels alive even when misses run before hot texts in a frame.
+/// 3. Previous-frame hit (`prev_frame | 1`, not yet used this frame).
+/// 4. Crowded: every slot was hit or inserted this frame (`crowded_frames`
+///    increments once per frame). Evicts in O(1) without scanning,
+///    preferring an insert-only slot (`hand` or `last_inserted`) over a
+///    hit slot before falling back to `hand`.
 ///
 /// The table is made at its full size and never rehashes (`ShapeTable`).
+/// An insert allocates nothing but the entry's text, and an entry keeps
+/// its slot for as long as it is held.
 pub(crate) struct ShapeCache {
     table: ShapeTable,
     entries: Vec<CacheEntry>,
     /// Entries held at most: `entries` never grows past it.
     capacity: usize,
-    /// Per slot, the frame its entry was last used in (a byte of
-    /// [`Self::frame`]) or [`Self::OLD`]; a new entry's is the frame
-    /// before. Whole words of eight, so the hand reads a word at a time; a
-    /// slot past the capacity is never read.
+    /// Per slot, the frame stamp (`frame` = inserted, `frame | 1` = hit, or
+    /// [`Self::OLD`]). Padded to whole 8-byte words so the hand scans eight
+    /// slots per word; slots past `capacity` are masked off.
     used: Box<[u8]>,
-    /// The current frame, 0 to [`Self::LAST_FRAME`] ([`Self::begin_frame`]).
+    /// The current frame (even, `0..=LAST_FRAME`).
     frame: u8,
-    /// Whether the hand went round once this frame and found every entry
-    /// used: it then drops the entry under it until the frame ends.
+    /// The previous active frame (even, `0..=LAST_FRAME`, or
+    /// [`Self::NO_PREV`] before the first active frame ends).
+    prev_frame: u8,
+    /// Whether this frame has recorded any hit or insert since the last
+    /// [`Self::begin_frame`]: idle frames skip advancing `frame`.
+    touched: bool,
+    /// Whether this frame already filled every slot (`this_ins + this_hit
+    /// == capacity`) and counted itself in [`Self::crowded_frames`].
     crowded: bool,
     /// The next slot the hand looks at.
     hand: u32,
+    /// The slot most recently populated by `insert` (or `NO_SLOT`), checked
+    /// in O(1) when crowded so repeat misses do not evict hit entries.
+    last_inserted: u32,
+    /// Exact counts of slots in `0..entries.len()` holding each active stamp
+    /// (pairwise disjoint, sum `<= entries.len()`).
+    this_ins: u32,
+    this_hit: u32,
+    prev_ins: u32,
+    prev_hit: u32,
     /// Shapes the cache dropped to make room ([`crate::TextEngine::evictions`]).
     evictions: u64,
     /// Frames whose texts outnumbered the cache ([`Self::crowded_frames`]).
@@ -377,21 +511,25 @@ pub(crate) struct ShapeCache {
 }
 
 impl ShapeCache {
-    /// The last frame before the frame byte starts again at 0.
-    const LAST_FRAME: u8 = 254;
-    /// An entry's frame byte when it was last used before the current run
-    /// of frames, or never: no frame is 255, so this frame has not used it.
-    const OLD: u8 = u8::MAX;
+    /// Last valid even frame before wrapping (126 active frames per cycle:
+    /// `0, 2, ..., 250`).
+    const LAST_FRAME: u8 = 250;
+    /// `prev_frame` before the first active frame ends: even, distinct from
+    /// every valid frame and from [`Self::OLD`], never stored in `used`.
+    const NO_PREV: u8 = 252;
+    /// Stale entry stamp: even, distinct from every valid frame (`0..=250`)
+    /// and from [`Self::NO_PREV`] (`252`).
+    const OLD: u8 = 254;
+    /// Sentinel for [`Self::last_inserted`] when no entry has been inserted.
+    const NO_SLOT: u32 = u32::MAX;
 
     /// A cache of at most `capacity` entries, with its table of four
-    /// buckets or more per entry, a power of two: 65,536 buckets (512 KB,
-    /// and 64 KB of control bytes) for 10,000 entries.
+    /// buckets or more per entry, a power of two: 65,536 buckets (256 KB
+    /// of buckets and 64 KB of control bytes = 320 KB) for 10,000 entries.
     ///
-    /// The capacity is a `u16`, so at most 65,535 entries: their slots
-    /// run 0 to 65,534, all below an empty bucket's ([`Bucket::EMPTY_SLOT`]),
-    /// and a cache at that capacity fills and drops entries as any other,
-    /// with a table of 262,144 buckets (2 MB, and 256 KB of control
-    /// bytes). More would need a wider bucket.
+    /// The capacity is a `u16`, so at most 65,535 entries: slots run `0` to
+    /// `65,534`, and a cache at that limit fills and drops entries as any
+    /// other, with 262,144 buckets (1.25 MB). More would need a wider bucket.
     pub(crate) fn new(capacity: NonZeroU16) -> Self {
         let capacity = usize::from(capacity.get());
         Self {
@@ -400,8 +538,15 @@ impl ShapeCache {
             capacity,
             used: vec![Self::OLD; capacity.div_ceil(8) * 8].into_boxed_slice(),
             frame: 0,
+            prev_frame: Self::NO_PREV,
+            touched: false,
             crowded: false,
             hand: 0,
+            last_inserted: Self::NO_SLOT,
+            this_ins: 0,
+            this_hit: 0,
+            prev_ins: 0,
+            prev_hit: 0,
             evictions: 0,
             crowded_frames: 0,
         }
@@ -412,32 +557,78 @@ impl ShapeCache {
         self.evictions
     }
 
-    /// Frames that used every entry and still asked for another shape:
-    /// their texts outnumbered the cache, which then dropped shapes the
-    /// frame was using.
+    /// Frames whose texts outnumbered the cache: every slot was already hit
+    /// or inserted during the frame when another miss arrived.
     pub(crate) const fn crowded_frames(&self) -> u64 {
         self.crowded_frames
     }
 
-    /// Start the next frame: every entry is one the frame has not used
-    /// yet. Writes two fields and reads no entry, but after frame 254,
-    /// every 255th frame, fills every entry's frame byte with [`Self::OLD`].
+    /// Start the next frame. Frames that performed no lookup or insert leave
+    /// the frame clock untouched so retained widgets keep their recency and
+    /// non-text frames pay zero array work. On wrap past
+    /// [`Self::LAST_FRAME`] (every 126 active frames), live entries from the
+    /// ending frame remap to `0`/`1` and older entries remap to [`Self::OLD`].
     pub(crate) fn begin_frame(&mut self) {
         self.crowded = false;
+        if !self.touched {
+            return;
+        }
+        self.touched = false;
+        self.prev_ins = self.this_ins;
+        self.prev_hit = self.this_hit;
+        self.this_ins = 0;
+        self.this_hit = 0;
         if self.frame == Self::LAST_FRAME {
-            self.frame = 0;
-            self.used.fill(Self::OLD);
+            let last_ins = Self::LAST_FRAME;
+            let last_hit = Self::LAST_FRAME | 1;
+            for byte in &mut self.used[..self.entries.len()] {
+                let b = *byte;
+                *byte = if b == last_ins {
+                    0
+                } else if b == last_hit {
+                    1
+                } else {
+                    Self::OLD
+                };
+            }
+            self.prev_frame = 0;
+            self.frame = 2;
         } else {
-            self.frame += 1;
+            self.prev_frame = self.frame;
+            self.frame += 2;
         }
     }
 
-    /// The entry under `key`, by key alone. Kept out of line: inlined
-    /// into [`crate::TextEngine::shape_style`] beside the `Unbounded`
-    /// probe, the hash table's probe grew the hit path's frame and a hit
-    /// with no width measured 1.3 ns slower (F-354).
+    /// Exact fit check for shapes >= 65,534 px wide (`Bucket::FIT_ASK`).
+    /// Kept cold and out of line so `style` fields do not stay live across
+    /// the hot `Unbounded` probe loop.
+    #[cold]
     #[inline(never)]
-    pub(crate) fn slot_of(&self, key: TextKey) -> Option<u32> {
+    fn check_fit_ask(shaped: &ShapedText, style: &TextStyle, px: u32) -> bool {
+        shaped.fits(style, Some(px as f32))
+    }
+
+    /// Cold fallback for the rare case where the `Unbounded` probe matched
+    /// `key` (either a `FIT_ASK` shape that did not fit `px` or a 64-bit
+    /// text-hash collision) and needs to try `key`'s own bounded lane.
+    /// Keeping this out of line ensures table pointers stay dead before
+    /// `content` comparison on the hot `fits` path.
+    #[cold]
+    #[inline(never)]
+    fn find_bounded_cold(&self, key: TextKey, content: &str) -> Option<Slot> {
+        let entries = &self.entries;
+        let bucket = self.table.find_bounded(tag_of(&key), |bucket| {
+            entries[usize::from(bucket.slot)].key == key
+        })?;
+        let slot = usize::from(bucket.slot);
+        (&*entries[slot].content == content).then_some(Slot(slot as u32))
+    }
+
+    /// The entry under an `Unbounded` `key`, by key alone. Kept out of line
+    /// as a leaf function so the `no width` hit path keeps a small register
+    /// frame.
+    #[inline(never)]
+    fn slot_of_unbounded(&self, key: TextKey) -> Option<u32> {
         let entries = &self.entries;
         self.table
             .find(tag_of(&key), |bucket| {
@@ -446,64 +637,117 @@ impl ShapeCache {
             .map(|bucket| u32::from(bucket.slot))
     }
 
+    /// The entry under `key`, by key alone.
+    #[cfg(test)]
+    pub(crate) fn slot_of(&self, key: TextKey) -> Option<u32> {
+        let entries = &self.entries;
+        let bucket = match key.width() {
+            WidthKey::Px(_) => self.table.find_bounded(tag_of(&key), |bucket| {
+                entries[usize::from(bucket.slot)].key == key
+            }),
+            WidthKey::Unbounded => self.table.find(tag_of(&key), |bucket| {
+                entries[usize::from(bucket.slot)].key == key
+            }),
+        };
+        bucket.map(|bucket| u32::from(bucket.slot))
+    }
+
     /// Where the shape for `key` is held, if it is: first the `Unbounded`
     /// entry, when it is exactly the shape `key`'s width would produce
     /// ([`ShapedText::fits`]), then `key` itself.
     ///
-    /// The fit is checked in the table, on the bucket's width, before the
-    /// entry is read: a request whose width the unbounded shape does not
-    /// fit reads the entry's lane in the next probe. Only a shape too wide
-    /// for the bucket to hold its fit is asked at each request.
-    ///
-    /// The own key's home bucket is not loaded ahead of the `Unbounded`
-    /// probe. Before the control bytes, loading it early (through
-    /// `black_box`, so it was not sunk) brought the full cache's wraps hit
-    /// from 27.1 to 26.0 ns and its label cut from 27.9 to 26.4 ns, but a
-    /// request the `Unbounded` entry serves paid the unused load, fits 21.0
-    /// to 22.1 ns (F-353, 8 rotated rounds). With the control bytes, the
-    /// table without it held wraps at 25.3 and label cut at 25.1 ns against
-    /// F-354's 26.4 and 26.6, the same as with it (25.4 and 25.1; 10
-    /// rotated rounds under load).
+    /// The fit is checked in the control byte's coarse 16-px fit tier first,
+    /// then on the bucket's exact fit before the entry is read: a request
+    /// whose width the unbounded shape does not fit skips reading the bucket
+    /// array on the `Unbounded` probe whenever its tier is below the shape's,
+    /// and falls straight into `find_bounded` with the same table pointers.
     pub(crate) fn find(&self, key: TextKey, content: &str, style: &TextStyle) -> Option<Slot> {
         let WidthKey::Px(px) = key.width() else {
-            let slot = self.slot_of(key)?;
+            let slot = self.slot_of_unbounded(key)?;
             return (&*self.entries[slot as usize].content == content).then_some(Slot(slot));
         };
         let unbounded = key.with_width(WidthKey::Unbounded);
         let entries = &self.entries;
-        if let Some(bucket) = self.table.find(tag_of(&unbounded), |bucket| {
+        if let Some(bucket) = self.table.find_serving(tag_of(&unbounded), px, |bucket| {
             bucket.may_serve(px) && entries[usize::from(bucket.slot)].key == unbounded
         }) {
-            let entry = &entries[usize::from(bucket.slot)];
-            if (bucket.fit != Bucket::FIT_ASK || entry.shaped.fits(style, Some(px as f32)))
+            let slot = u32::from(bucket.slot);
+            let entry = &entries[slot as usize];
+            if (bucket.fit != Bucket::FIT_ASK || Self::check_fit_ask(&entry.shaped, style, px))
                 && &*entry.content == content
             {
-                return Some(Slot(u32::from(bucket.slot)));
+                return Some(Slot(slot));
             }
+            return self.find_bounded_cold(key, content);
         }
-        let slot = self.slot_of(key)?;
-        (&*self.entries[slot as usize].content == content).then_some(Slot(slot))
+        let slot = u32::from(
+            self.table
+                .find_bounded(tag_of(&key), |bucket| {
+                    entries[usize::from(bucket.slot)].key == key
+                })?
+                .slot,
+        );
+        (&*entries[slot as usize].content == content).then_some(Slot(slot))
     }
 
-    /// The shape in `slot`, its entry marked used this frame.
+    /// The shape in `slot`, its entry marked hit this frame.
     pub(crate) fn get(&mut self, slot: Slot) -> &Arc<ShapedText> {
         self.visit(slot.0);
         self.shaped(slot)
     }
 
-    /// The shape in `slot`, its entry's frame left as it is: an insert's
-    /// entry starts as not used this frame.
+    /// The shape in `slot`, its entry's frame stamp left as it is: an
+    /// insert's entry starts stamped as inserted (not hit) this frame.
     pub(crate) fn shaped(&self, slot: Slot) -> &Arc<ShapedText> {
         &self.entries[slot.0 as usize].shaped
     }
 
-    /// Mark `slot` used this frame, writing only when it was not.
+    /// Mark `slot` hit this frame, writing nothing when it already was.
     #[inline]
     fn visit(&mut self, slot: u32) {
-        let used = &mut self.used[slot as usize];
-        if *used != self.frame {
-            *used = self.frame;
+        let hit = self.frame | 1;
+        if self.used[slot as usize] != hit {
+            self.mark_hit(slot);
         }
+    }
+
+    /// Update `slot`'s frame stamp and active counters on its first hit in
+    /// the current frame. Kept out of line so the repeat-hit path stays
+    /// three instructions with no extra register pressure in `shape_style`.
+    #[inline(never)]
+    fn mark_hit(&mut self, slot: u32) {
+        let prev = self.used[slot as usize];
+        self.used[slot as usize] = self.frame | 1;
+        if prev == self.frame {
+            self.this_ins -= 1;
+        } else if prev == self.prev_frame {
+            self.prev_ins -= 1;
+        } else if prev == self.prev_frame | 1 {
+            self.prev_hit -= 1;
+        }
+        self.this_hit += 1;
+        self.touched = true;
+    }
+
+    /// Stamp `slot` as inserted this frame, adjusting the active counters
+    /// for whatever stamp it previously held (or [`Self::OLD`] for a fresh
+    /// slot).
+    #[inline]
+    fn mark_inserted(&mut self, slot: u32) {
+        let prev = self.used[slot as usize];
+        self.used[slot as usize] = self.frame;
+        if prev != self.frame {
+            if prev == self.frame | 1 {
+                self.this_hit -= 1;
+            } else if prev == self.prev_frame {
+                self.prev_ins -= 1;
+            } else if prev == self.prev_frame | 1 {
+                self.prev_hit -= 1;
+            }
+            self.this_ins += 1;
+        }
+        self.last_inserted = slot;
+        self.touched = true;
     }
 
     /// Store `shaped`, made for `key`'s request in `style` (the shaping
@@ -522,22 +766,34 @@ impl ShapeCache {
             }
             _ => key,
         };
+        let target_tag = tag_of(&target);
         let content = Box::from(content);
-        // A held key (another text whose key hashed the same, or a shape
-        // asked for again that no width serves) is replaced in place, its
-        // fit with it, and marked used: nothing left to make room, so
-        // nothing is counted.
-        let entries = &self.entries;
-        if let Some(at) = self.table.position(tag_of(&target), |bucket| {
-            entries[usize::from(bucket.slot)].key == target
-        }) {
-            let slot = u32::from(self.table.buckets[at].slot);
-            self.table.buckets[at] = Bucket::new(slot, target, &shaped, style);
-            let entry = &mut self.entries[slot as usize];
-            entry.content = content;
-            entry.shaped = shaped;
-            self.visit(slot);
-            return Slot(slot);
+        // Fast check (~85 % of misses): if `target`'s home bucket is empty,
+        // `target` cannot already be held, and since `remove` never fills an
+        // empty bucket, `target_home` stays empty for the direct write below.
+        let target_home = target_tag as usize & self.table.mask();
+        let home_empty = self.table.is_empty_at(target_home);
+        if !home_empty {
+            // A held key (another text whose key hashed the same, or a shape
+            // asked for again that no width serves) is replaced in place, its
+            // fit and control byte with it, and marked hit: nothing left to
+            // make room, so nothing is counted.
+            let entries = &self.entries;
+            if let Some(at) = self.table.position(target_tag, |bucket| {
+                entries[usize::from(bucket.slot)].key == target
+            }) {
+                let slot = u32::from(self.table.buckets[at].slot);
+                self.table.replace_bucket_at(
+                    at,
+                    target_tag,
+                    Bucket::new(slot, target, &shaped, style),
+                );
+                let entry = &mut self.entries[slot as usize];
+                entry.content = content;
+                entry.shaped = shaped;
+                self.visit(slot);
+                return Slot(slot);
+            }
         }
         let slot = if self.entries.len() < self.capacity {
             if self.entries.len() == self.entries.capacity() {
@@ -555,76 +811,164 @@ impl ShapeCache {
             slot
         } else {
             let slot = self.victim();
+            let old_tag = tag_of(&self.entries[slot as usize].key);
+            let mask = self.table.mask();
+            let entries = &self.entries;
+            self.table.remove(old_tag, slot as u16, |moved| {
+                tag_of(&entries[usize::from(moved)].key) as usize & mask
+            });
             let entry = &mut self.entries[slot as usize];
-            self.table.remove(tag_of(&entry.key), slot as u16);
             entry.key = target;
             entry.content = content;
             entry.shaped = shaped;
             self.evictions += 1;
             slot
         };
-        self.used[slot as usize] = self.frame.wrapping_sub(1);
+        self.mark_inserted(slot);
         let bucket = Bucket::new(slot, target, &self.entries[slot as usize].shaped, style);
-        self.table.insert(bucket);
+        if home_empty {
+            self.table.write_empty_at(target_home, target_tag, bucket);
+        } else {
+            self.table.insert(target_tag, bucket);
+        }
         Slot(slot)
     }
 
-    /// The slot a full cache drops: the first from the hand whose entry
-    /// this frame has not used, round past the last slot to the first. In
-    /// a crowded frame, where a turn found every entry used, the hand's own
-    /// slot. The hand moves on past the slot.
-    fn victim(&mut self) -> u32 {
-        let slot = if self.crowded {
-            self.hand
-        } else if let Some(slot) = self.unused_from(self.hand) {
-            slot
-        } else {
-            self.crowded = true;
-            self.crowded_frames += 1;
-            self.hand
-        };
+    #[inline]
+    fn advance_hand(&mut self, slot: u32) {
         self.hand = if slot as usize + 1 == self.capacity {
             0
         } else {
             slot + 1
         };
+    }
+
+    /// The slot a full cache drops:
+    /// 1. Stale (used in neither this frame nor `prev_frame`), if any exist.
+    /// 2. Inserted (not hit) in `prev_frame`, if any exist.
+    /// 3. Hit in `prev_frame` (not yet used this frame), if any exist.
+    /// 4. Crowded (every slot was hit or inserted this frame): counts the
+    ///    crowded frame once, then drops in O(1) without scanning — taking
+    ///    `hand` if not hit, else `last_inserted` if not hit, else `hand`.
+    fn victim(&mut self) -> u32 {
+        let cap = self.capacity as u32;
+        let this_frame = self.this_ins + self.this_hit;
+        if this_frame + self.prev_ins + self.prev_hit < cap {
+            let slot = self
+                .find_stale_from(self.hand)
+                .expect("stale count > 0 guarantees a stale slot");
+            self.advance_hand(slot);
+            return slot;
+        }
+        if self.prev_ins > 0 {
+            let slot = self
+                .find_stamp_from(self.hand, self.prev_frame)
+                .expect("prev_ins > 0 guarantees a prev_frame insert slot");
+            self.advance_hand(slot);
+            return slot;
+        }
+        if self.prev_hit > 0 {
+            let slot = self
+                .find_stamp_from(self.hand, self.prev_frame | 1)
+                .expect("prev_hit > 0 guarantees a prev_frame hit slot");
+            self.advance_hand(slot);
+            return slot;
+        }
+        if !self.crowded {
+            self.crowded = true;
+            self.crowded_frames += 1;
+        }
+        let hit = self.frame | 1;
+        if self.used[self.hand as usize] != hit {
+            let slot = self.hand;
+            self.advance_hand(slot);
+            return slot;
+        }
+        if self.last_inserted < cap && self.used[self.last_inserted as usize] != hit {
+            return self.last_inserted;
+        }
+        let slot = self.hand;
+        self.advance_hand(slot);
         slot
     }
 
-    /// The first slot from `from` on whose entry this frame has not used,
-    /// round to the slots before it; `None` when it has used every one.
-    /// Eight slots a word: in `from`'s word the slots from it on, then each
-    /// next word whole (the last only up to the capacity), round to
-    /// `from`'s word whole.
-    fn unused_from(&self, from: u32) -> Option<u32> {
-        const LOW: u64 = 0x7f7f_7f7f_7f7f_7f7f;
-        const HIGH: u64 = 0x8080_8080_8080_8080;
-        let now = u64::from(self.frame) * 0x0101_0101_0101_0101;
-        let words = self.used.len() / 8;
-        let held = if self.capacity.is_multiple_of(8) {
+    /// Mask keeping only the slots `< self.capacity` in the last 8-byte word
+    /// of `self.used`.
+    #[inline]
+    fn last_word_mask(&self) -> u64 {
+        if self.capacity.is_multiple_of(8) {
             u64::MAX
         } else {
             !(u64::MAX << (self.capacity % 8 * 8))
-        };
+        }
+    }
+
+    /// Scan `self.used` eight slots per word in two linear passes
+    /// (`first..words`, then `0..=first`, no modulo division), returning the
+    /// first slot where `match_word(word)` sets the byte's high bit (`0x80`).
+    #[inline]
+    fn scan_words_from(&self, from: u32, mut match_word: impl FnMut(u64) -> u64) -> Option<u32> {
+        let words = self.used.len() / 8;
+        let held = self.last_word_mask();
         let first = from as usize / 8;
-        for turn in 0..=words {
-            let word = (first + turn) % words;
+        let first_mask = u64::MAX << (from % 8 * 8);
+        for word in first..words {
             let at = word * 8;
             let bytes: [u8; 8] = self.used[at..at + 8].try_into().expect("a word");
-            let other = u64::from_le_bytes(bytes) ^ now;
-            // A byte's high bit, where its frame is another than this one.
-            let mut unused = (((other & LOW) + LOW) | other) & HIGH;
-            if turn == 0 {
-                unused &= u64::MAX << (from % 8 * 8);
+            let mut hits = match_word(u64::from_le_bytes(bytes));
+            if word == first {
+                hits &= first_mask;
             }
             if word == words - 1 {
-                unused &= held;
+                hits &= held;
             }
-            if unused != 0 {
-                return Some((at + unused.trailing_zeros() as usize / 8) as u32);
+            if hits != 0 {
+                return Some((at + hits.trailing_zeros() as usize / 8) as u32);
+            }
+        }
+        for word in 0..=first {
+            let at = word * 8;
+            let bytes: [u8; 8] = self.used[at..at + 8].try_into().expect("a word");
+            let mut hits = match_word(u64::from_le_bytes(bytes));
+            if word == words - 1 {
+                hits &= held;
+            }
+            if hits != 0 {
+                return Some((at + hits.trailing_zeros() as usize / 8) as u32);
             }
         }
         None
+    }
+
+    /// First slot from `from` on whose stamp belongs to neither `self.frame`
+    /// nor `self.prev_frame` (i.e. `(byte & !1)` equals neither).
+    fn find_stale_from(&self, from: u32) -> Option<u32> {
+        const EVEN: u64 = 0xfefe_fefe_fefe_fefe;
+        const LOW: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+        const HIGH: u64 = 0x8080_8080_8080_8080;
+        let now = u64::from(self.frame) * 0x0101_0101_0101_0101;
+        let prev = u64::from(self.prev_frame) * 0x0101_0101_0101_0101;
+        self.scan_words_from(from, |word| {
+            let even = word & EVEN;
+            let d_now = even ^ now;
+            let d_prev = even ^ prev;
+            let not_now = (((d_now & LOW) + LOW) | d_now) & HIGH;
+            let not_prev = (((d_prev & LOW) + LOW) | d_prev) & HIGH;
+            not_now & not_prev
+        })
+    }
+
+    /// First slot from `from` on whose stamp equals `target` exactly.
+    /// Uses zero-carry SWAR equality (`!(((d & LOW) + LOW) | d) & HIGH`) so
+    /// masked-off lower lanes in `first` can never borrow into higher lanes.
+    fn find_stamp_from(&self, from: u32, target: u8) -> Option<u32> {
+        const LOW: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+        const HIGH: u64 = 0x8080_8080_8080_8080;
+        let want = u64::from(target) * 0x0101_0101_0101_0101;
+        self.scan_words_from(from, |word| {
+            let diff = word ^ want;
+            !(((diff & LOW) + LOW) | diff) & HIGH
+        })
     }
 
     /// The entries held.
@@ -642,18 +986,20 @@ impl ShapeCache {
         })
     }
 
-    /// Whether this frame has used `slot`'s entry.
+    /// Whether this frame has hit `slot`'s entry.
     #[cfg(test)]
     fn visited(&self, slot: u32) -> bool {
-        self.used[slot as usize] == self.frame
+        self.used[slot as usize] == self.frame | 1
     }
 
     /// The keys held, in slot order, after checking the table against
-    /// itself and the entries, and the marks against the slots.
+    /// itself and the entries, the marks against the slots, and the four
+    /// active-frame counters against `used`.
     #[cfg(test)]
     fn keys(&self) -> Vec<TextKey> {
         assert_eq!(
-            self.table.check(),
+            self.table
+                .check(|slot| tag_of(&self.entries[usize::from(slot)].key)),
             self.entries.len(),
             "one bucket an entry"
         );
@@ -673,6 +1019,20 @@ impl ShapeCache {
             self.entries.capacity() <= self.capacity,
             "the entries never grow past the capacity"
         );
+        let held_used = &self.used[..self.entries.len()];
+        let count = |stamp: u8| {
+            held_used
+                .iter()
+                .fold(0_u32, |acc, &b| acc + u32::from(b == stamp))
+        };
+        assert_eq!(self.this_ins, count(self.frame), "this_ins counter");
+        assert_eq!(self.this_hit, count(self.frame | 1), "this_hit counter");
+        assert_eq!(self.prev_ins, count(self.prev_frame), "prev_ins counter");
+        assert_eq!(
+            self.prev_hit,
+            count(self.prev_frame | 1),
+            "prev_hit counter"
+        );
         keys
     }
 }
@@ -680,13 +1040,13 @@ impl ShapeCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::TextEngine;
     use crate::engine::SHAPE_CACHE_CAPACITY;
     use crate::engine::tests::fresh;
     use crate::library::tests::tuffy;
 
-    fn bucket(tag: u32, slot: u16) -> Bucket {
+    fn bucket(slot: u16) -> Bucket {
         Bucket {
-            tag,
             slot,
             fit: Bucket::FIT_NONE,
         }
@@ -698,9 +1058,10 @@ mod tests {
             .iter()
             .map(|&slot| {
                 table
-                    .buckets
+                    .controls
                     .iter()
-                    .position(|bucket| !bucket.is_empty() && bucket.slot == slot)
+                    .zip(&*table.buckets)
+                    .position(|(&ctrl, b)| ctrl != ShapeTable::EMPTY && b.slot == slot)
             })
             .collect()
     }
@@ -710,6 +1071,85 @@ mod tests {
         table
             .find(tag, |bucket| bucket.slot == slot)
             .map(|bucket| bucket.slot)
+    }
+
+    /// Exhaustive soundness proof for the control byte's 3-bit `fit_tier`:
+    /// for every `fit: u16` (0..=65,535) and boundary widths `px`, whenever
+    /// `bucket.may_serve(px)` holds, `control_of(tag, fit) <= max_ctrl(px)`
+    /// holds too, and `FIT_NONE` is always rejected by `max_ctrl(px)`.
+    #[test]
+    fn control_fit_tier_never_rejects_a_serving_bucket() {
+        let widths = [
+            0_u32,
+            1,
+            30,
+            31,
+            32,
+            40,
+            47,
+            48,
+            55,
+            63,
+            64,
+            127,
+            128,
+            255,
+            256,
+            511,
+            512,
+            1_023,
+            1_024,
+            65_533,
+            65_534,
+            65_535,
+            100_000,
+            u32::MAX,
+        ];
+        let mut rejected_in_control = 0_usize;
+        for fit in 0..=u16::MAX {
+            let b = Bucket { slot: 0, fit };
+            for top4 in [0_u32, 7, 15] {
+                let tag = top4 << 28;
+                let ctrl = control_of(tag, fit);
+                assert_ne!(ctrl, ShapeTable::EMPTY);
+                assert_eq!(ctrl & TAG4_MASK, top4 as u8);
+                for &px in &widths {
+                    let max_ctrl = 0x80 | (px_tier_of(px) << 4) | TAG4_MASK;
+                    let control_allows = ctrl <= max_ctrl;
+                    if b.may_serve(px) {
+                        assert!(
+                            control_allows,
+                            "fit={fit} px={px} top4={top4}: ctrl {ctrl:#x} > max {max_ctrl:#x}"
+                        );
+                    } else if !control_allows {
+                        rejected_in_control += 1;
+                    }
+                }
+            }
+        }
+        // Positive anchor: FIT_NONE and narrow-vs-wide mismatches are rejected
+        // by the control byte alone (including 30/40 px vs 72 px).
+        assert!(rejected_in_control > 100_000);
+        for px in [30_u32, 40] {
+            let max_ctrl = 0x80 | (px_tier_of(px) << 4) | TAG4_MASK;
+            assert!(
+                control_of(0, 56) > max_ctrl,
+                "56 px shape rejected at {px} px in control byte alone"
+            );
+            assert!(
+                control_of(0, Bucket::FIT_NONE) > max_ctrl,
+                "FIT_NONE rejected at {px} px in control byte alone"
+            );
+        }
+        let max_1000 = 0x80 | (px_tier_of(1_000) << 4) | TAG4_MASK;
+        assert!(
+            control_of(0, 72) <= max_1000,
+            "72 px shape allowed at 1000 px"
+        );
+        assert!(
+            control_of(0, Bucket::FIT_NONE) > max_1000,
+            "FIT_NONE rejected even at 1000 px"
+        );
     }
 
     /// A run that wraps past the table's end, and removals that close the
@@ -728,33 +1168,35 @@ mod tests {
             (tag(7, 3), 2),
             (tag(6, 4), 3),
         ];
-        for (tag, slot) in held {
-            table.insert(bucket(tag, slot));
+        let tag_for = |slot: u16| held.iter().find(|&&(_, s)| s == slot).expect("held").0;
+        for (t, slot) in held {
+            table.insert(t, bucket(slot));
         }
         assert_eq!(
             places(&table, &[0, 1, 2, 3]),
             [Some(6), Some(7), Some(0), Some(1)],
             "anchor: the run wraps past the end"
         );
-        assert_eq!(table.check(), 4);
-        for held in held {
-            assert_eq!(found(&table, held), Some(held.1));
+        assert_eq!(table.check(tag_for), 4);
+        for item in held {
+            assert_eq!(found(&table, item), Some(item.1));
         }
+        let mask = table.mask();
         // From the run's start: each later bucket moves back one.
-        table.remove(held[0].0, 0);
+        table.remove(held[0].0, 0, |s| tag_for(s) as usize & mask);
         assert_eq!(
             places(&table, &[0, 1, 2, 3]),
             [None, Some(6), Some(7), Some(0)]
         );
         // From its middle: slot 3 (home 6) moves back past the end.
-        table.remove(held[2].0, 2);
+        table.remove(held[2].0, 2, |s| tag_for(s) as usize & mask);
         assert_eq!(places(&table, &[1, 2, 3]), [Some(6), None, Some(7)]);
-        assert_eq!(table.check(), 2);
-        for held in [held[1], held[3]] {
-            assert_eq!(found(&table, held), Some(held.1));
+        assert_eq!(table.check(tag_for), 2);
+        for item in [held[1], held[3]] {
+            assert_eq!(found(&table, item), Some(item.1));
         }
-        for held in [held[0], held[2]] {
-            assert_eq!(found(&table, held), None);
+        for item in [held[0], held[2]] {
+            assert_eq!(found(&table, item), None);
         }
 
         // Slot 4 sits at its home, 0, between the hole at 7 and slot 2
@@ -766,44 +1208,52 @@ mod tests {
             (tag(6, 2), 1),
             (tag(6, 3), 2),
         ];
-        for (tag, slot) in held {
-            table.insert(bucket(tag, slot));
+        let tag_for = |slot: u16| held.iter().find(|&&(_, s)| s == slot).expect("held").0;
+        for (t, slot) in held {
+            table.insert(t, bucket(slot));
         }
         assert_eq!(
             places(&table, &[0, 4, 1, 2]),
             [Some(6), Some(0), Some(7), Some(1)],
             "anchor"
         );
-        table.remove(held[2].0, 1);
+        table.remove(held[2].0, 1, |s| tag_for(s) as usize & mask);
         assert_eq!(
             places(&table, &[0, 4, 1, 2]),
             [Some(6), Some(0), None, Some(7)]
         );
-        assert_eq!(table.check(), 3);
-        for held in [held[0], held[1], held[3]] {
-            assert_eq!(found(&table, held), Some(held.1));
+        assert_eq!(table.check(tag_for), 3);
+        for item in [held[0], held[1], held[3]] {
+            assert_eq!(found(&table, item), Some(item.1));
         }
+
+        // Singleton-run fast path: removing slot 4 (home 0, next slot 1 empty).
+        table.remove(held[1].0, 4, |s| tag_for(s) as usize & mask);
+        assert_eq!(
+            places(&table, &[0, 4, 1, 2]),
+            [Some(6), None, None, Some(7)]
+        );
+        assert_eq!(table.check(tag_for), 2);
     }
 
-    /// Tags in one run: two whose control bytes differ, two that share a
-    /// control byte and differ below it, and one whose top bits are clear.
-    /// Each is found, a tag that is held by none is not (whether its byte
-    /// is a held one's or not), and a removal moves the control bytes with
-    /// their buckets: of a bucket whose byte is its run's only one, and of
-    /// one whose byte another bucket of the run shares.
+    /// Tags in one run: two whose 4-bit control tags differ, two that share
+    /// a tag4 and differ below it, and one whose top bits are clear. Each
+    /// is found, a stranger with a different tag4 misses without reading a
+    /// bucket, and removals keep control bytes and buckets in lockstep.
     #[test]
     fn a_run_tells_tags_apart_by_control_byte_and_tag() {
-        // Home 2 of 8, with `top` as the tag's top seven bits.
-        let tag = |top: u32, middle: u32| (top << 25) | (middle << 3) | 2;
+        // Home 2 of 8, with `top` as the tag's top four bits.
+        let tag = |top: u32, middle: u32| (top << 28) | (middle << 3) | 2;
         let held = [
             (tag(1, 0), 0),
             (tag(2, 0), 1),
             (tag(1, 1), 2),
             (tag(0, 0), 3),
         ];
+        let tag_for = |slot: u16| held.iter().find(|&&(_, s)| s == slot).expect("held").0;
         let mut table = ShapeTable::new(8);
-        for (tag, slot) in held {
-            table.insert(bucket(tag, slot));
+        for (t, slot) in held {
+            table.insert(t, bucket(slot));
         }
         assert_eq!(
             places(&table, &[0, 1, 2, 3]),
@@ -812,91 +1262,213 @@ mod tests {
         );
         assert_eq!(
             [2, 3, 4, 5].map(|at| table.controls[at]),
-            [0x81, 0x82, 0x81, 0x80],
-            "anchor: the first and third share a byte"
+            [0xf1, 0xf2, 0xf1, 0xf0],
+            "anchor: the first and third share a control byte"
         );
-        assert_eq!(table.check(), 4);
-        for held in held {
-            assert_eq!(found(&table, held), Some(held.1));
+        assert_eq!(table.check(tag_for), 4);
+        for item in held {
+            assert_eq!(found(&table, item), Some(item.1));
             assert_eq!(
-                table.find(held.0, |_| true).map(|bucket| bucket.slot),
-                Some(held.1),
-                "its tag alone finds it"
+                table
+                    .find_bounded(item.0, |b| b.slot == item.1)
+                    .map(|b| b.slot),
+                Some(item.1)
             );
         }
-        for stranger in [tag(3, 0), tag(1, 2), tag(2, 1)] {
-            assert_eq!(table.find(stranger, |_| true), None, "{stranger:#x}");
-        }
-        table.remove(held[1].0, 1);
+        // A stranger with a different tag4 misses without reading a bucket.
+        assert_eq!(table.find(tag(3, 0), |_| true), None);
+        assert_eq!(table.find_bounded(tag(3, 0), |_| true), None);
+        let mask = table.mask();
+        table.remove(held[1].0, 1, |s| tag_for(s) as usize & mask);
         assert_eq!(places(&table, &[0, 2, 3]), [Some(2), Some(3), Some(4)]);
-        assert_eq!(table.check(), 3);
-        for held in [held[0], held[2], held[3]] {
-            assert_eq!(found(&table, held), Some(held.1));
+        assert_eq!(table.check(tag_for), 3);
+        for item in [held[0], held[2], held[3]] {
+            assert_eq!(found(&table, item), Some(item.1));
         }
         assert_eq!(found(&table, held[1]), None);
         // The third shares its run's byte with the first: the slot tells
-        // them apart. The last is its run's only 0x80.
-        table.remove(held[2].0, 2);
+        // them apart. The last is its run's only 0xf0.
+        table.remove(held[2].0, 2, |s| tag_for(s) as usize & mask);
         assert_eq!(places(&table, &[0, 2, 3]), [Some(2), None, Some(3)]);
-        table.remove(held[3].0, 3);
+        table.remove(held[3].0, 3, |s| tag_for(s) as usize & mask);
         assert_eq!(places(&table, &[0, 2, 3]), [Some(2), None, None]);
-        assert_eq!(table.check(), 1);
+        assert_eq!(table.check(tag_for), 1);
         assert_eq!(found(&table, held[0]), Some(0));
     }
 
     /// The table against a plain list over a long random mix of inserts and
     /// removals, its tags crowded into the last four homes of 16 buckets
-    /// and three tags a home, so runs are long, wrap past the end and hold
-    /// equal tags, and a removal moves buckets across the end. At most five
-    /// held, the cache's load: every held bucket found, no other, and no
-    /// run with a gap, after each change.
+    /// with distinct and colliding top 4-bit control tags AND varying fit
+    /// tiers, exercising both singleton fast-path and multi-bucket removal.
     #[test]
     fn the_table_holds_what_a_list_holds() {
         const SLOTS: u16 = 5;
         let mut table = ShapeTable::new(16);
-        let mut held: Vec<(u32, u16)> = Vec::new();
-        let (mut inserts, mut removals, mut wrapped) = (0, 0, 0);
+        let mut held: Vec<(u32, u16, u16)> = Vec::new();
+        let (mut inserts, mut removals, mut wrapped, mut distinct_ctrl) = (0, 0, 0, 0_u32);
+        let fits = [16_u16, 48, 96, 300, Bucket::FIT_ASK, Bucket::FIT_NONE];
         let mut seed = 0x9e37_79b9_u32;
         for _ in 0..20_000 {
             seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             let pick = seed >> 8;
             if held.len() < usize::from(SLOTS) && (held.is_empty() || pick & 1 == 0) {
                 let slot = (0..SLOTS)
-                    .find(|slot| held.iter().all(|&(_, held)| held != *slot))
+                    .find(|slot| held.iter().all(|&(_, h, _)| h != *slot))
                     .expect("a free slot");
-                let tag = (((pick >> 1) % 3) << 4) | (12 + (pick >> 3) % 4);
-                table.insert(bucket(tag, slot));
-                held.push((tag, slot));
+                let top = (pick >> 5) % 4;
+                let home = 12 + ((pick >> 3) % 4);
+                let mid = (pick >> 1) % 3;
+                let fit = fits[(pick >> 7) as usize % fits.len()];
+                let tag = (top << 28) | (mid << 4) | home;
+                distinct_ctrl |= 1 << top;
+                table.insert(tag, Bucket { slot, fit });
+                held.push((tag, slot, fit));
                 inserts += 1;
             } else {
-                let (tag, slot) = held.swap_remove((pick >> 1) as usize % held.len());
-                table.remove(tag, slot);
+                let (tag, slot, _) = held.swap_remove((pick >> 1) as usize % held.len());
+                let mask = table.mask();
+                table.remove(tag, slot, |moved| {
+                    held.iter()
+                        .find(|&&(_, s, _)| s == moved)
+                        .expect("moved slot is held")
+                        .0 as usize
+                        & mask
+                });
                 removals += 1;
             }
-            assert_eq!(table.check(), held.len());
-            for &held in &held {
-                assert_eq!(found(&table, held), Some(held.1));
+            assert_eq!(
+                table.check(|slot| {
+                    held.iter()
+                        .find(|&&(_, s, _)| s == slot)
+                        .expect("slot is held")
+                        .0
+                }),
+                held.len()
+            );
+            for &(tag, slot, fit) in &held {
+                assert_eq!(found(&table, (tag, slot)), Some(slot));
+                if fit == Bucket::FIT_NONE {
+                    assert_eq!(
+                        table.find_bounded(tag, |b| b.slot == slot).map(|b| b.slot),
+                        Some(slot)
+                    );
+                } else {
+                    let px = u32::from(fit);
+                    assert_eq!(
+                        table
+                            .find_serving(tag, px, |b| b.slot == slot && b.may_serve(px))
+                            .map(|b| b.slot),
+                        Some(slot)
+                    );
+                }
             }
-            wrapped += usize::from(table.buckets[..4].iter().any(|bucket| !bucket.is_empty()));
+            wrapped += usize::from(table.controls[..4].iter().any(|&c| c != ShapeTable::EMPTY));
         }
         assert!(
-            inserts > 5_000 && removals > 5_000 && wrapped > 1_000,
-            "anchor: {inserts} inserts, {removals} removals, {wrapped} wrapped"
+            inserts > 5_000 && removals > 5_000 && wrapped > 1_000 && distinct_ctrl == 0b1111,
+            "anchor: {inserts} inserts, {removals} removals, {wrapped} wrapped, ctrl {distinct_ctrl:#b}"
         );
     }
 
-    /// The cache against a plain model of its clock over frames, over long
-    /// mixes of hits and misses: a slot per entry, a frame per slot, the
-    /// frame now, and a hand that drops the first slot this frame has not
-    /// used, or, in a crowded frame, the slot under it. The same keys in
-    /// the same slots, the same frames, the same hand, the same evictions
-    /// and the same crowded frames after every lookup. Room for one entry,
-    /// then sizes about a word of eight frames, and 130, whose last word is
-    /// part full. Three frames of a few lookups at random, then one that
-    /// uses every entry and asks for four texts more, so the hand finds
-    /// unused entries across words and past the end, and frames crowd; past
-    /// 255 frames, so the frame byte starts again at 0 and every slot's
-    /// frame resets.
+    /// Advance the plain slot-by-slot reference model by one frame.
+    fn advance_model_frame(
+        used: &mut [u8],
+        frame: &mut u8,
+        prev_frame: &mut u8,
+        touched: &mut bool,
+        crowded: &mut bool,
+        resets: &mut usize,
+    ) -> bool {
+        *crowded = false;
+        if !*touched {
+            return false;
+        }
+        *touched = false;
+        if *frame == ShapeCache::LAST_FRAME {
+            for b in used {
+                *b = if *b == ShapeCache::LAST_FRAME {
+                    0
+                } else if *b == ShapeCache::LAST_FRAME | 1 {
+                    1
+                } else {
+                    ShapeCache::OLD
+                };
+            }
+            *prev_frame = 0;
+            *frame = 2;
+            *resets += 1;
+        } else {
+            *prev_frame = *frame;
+            *frame += 2;
+        }
+        true
+    }
+
+    /// Reference victim selection for the two-frame clock model: returns
+    /// `(slot, advance_hand, tier_index)` where `tier_index` is `0` stale,
+    /// `1` prev_ins, `2` prev_hit, `3` crowded.
+    fn pick_model_victim(
+        used: &[u8],
+        hand: usize,
+        last_inserted: usize,
+        frame: u8,
+        prev_frame: u8,
+    ) -> (usize, bool, usize) {
+        let room = used.len();
+        if let Some(s) = (0..room)
+            .map(|step| (hand + step) % room)
+            .find(|&s| (used[s] & !1) != frame && (used[s] & !1) != prev_frame)
+        {
+            return (s, true, 0);
+        }
+        if let Some(s) = (0..room)
+            .map(|step| (hand + step) % room)
+            .find(|&s| used[s] == prev_frame)
+        {
+            return (s, true, 1);
+        }
+        if let Some(s) = (0..room)
+            .map(|step| (hand + step) % room)
+            .find(|&s| used[s] == prev_frame | 1)
+        {
+            return (s, true, 2);
+        }
+        if used[hand] != frame | 1 {
+            (hand, true, 3)
+        } else if last_inserted < room && used[last_inserted] != frame | 1 {
+            (last_inserted, false, 3)
+        } else {
+            (hand, true, 3)
+        }
+    }
+
+    /// Pick the next text for the reference-model stress loop, alternating
+    /// crowded bursts, fresh-miss bursts, hot-subset hits, and full-pool mixes.
+    fn pick_model_text(
+        texts: &[String],
+        room: usize,
+        frames: usize,
+        asked: usize,
+        pick: usize,
+    ) -> &str {
+        if frames % 5 == 4 && asked < 3 * room {
+            texts[asked % room].as_str()
+        } else if frames % 5 == 4 {
+            texts[room + (pick >> 2) % (2 * room)].as_str()
+        } else if frames % 5 == 2 && asked < room {
+            texts[room + (pick >> 2) % room].as_str()
+        } else if pick & 2 == 0 {
+            texts[(pick >> 2) % room.div_ceil(2)].as_str()
+        } else {
+            texts[(pick >> 2) % texts.len()].as_str()
+        }
+    }
+
+    /// The cache against a plain slot-by-slot model of its two-frame clock,
+    /// over long mixes of hits, misses, idle frames (no lookups), crowded
+    /// frames, and frame wraps past `LAST_FRAME` (250). Every key, slot,
+    /// frame byte, hand, counter, eviction count and crowded frame count
+    /// must match after every single operation across rooms `1, 3, 7, 8, 9, 130`.
     #[test]
     fn the_cache_drops_what_a_frame_clock_drops() {
         let library = tuffy();
@@ -907,44 +1479,36 @@ mod tests {
             let texts: Vec<String> = (0..room * 3).map(|index| format!("t{index}")).collect();
             let capacity = NonZeroU16::new(room as u16).expect("nonzero");
             let mut cache = ShapeCache::new(capacity);
-            let mut slots: Vec<&str> = Vec::new();
-            let mut used: Vec<u8> = Vec::new();
-            let (mut frame, mut crowded, mut hand) = (0_u8, false, 0);
+            let (mut slots, mut used): (Vec<&str>, Vec<u8>) = (Vec::new(), Vec::new());
+            let (mut frame, mut prev_frame) = (0_u8, ShapeCache::NO_PREV);
+            let (mut touched, mut crowded) = (false, false);
+            let (mut hand, mut last_inserted) = (0_usize, usize::MAX);
             let (mut evictions, mut crowded_frames) = (0_u64, 0_u64);
-            let (mut hits, mut crossed, mut resets) = (0_usize, 0_usize, 0_usize);
-            let (mut frames, mut asked) = (0_usize, 0_usize);
-            // About 320 frames: past 255, so the frame byte starts again.
-            let lookups = (room * 3 + 16) * 80;
+            let (mut hits, mut crossed, mut resets, mut idle_frames) = (0, 0, 0, 0);
+            let (mut frames, mut asked, mut tiers) = (0_usize, 0_usize, [0_usize; 4]);
+            let lookups = (room * 3 + 16) * 140;
             let mut seed = 0x2545_f491_u32;
             for _ in 0..lookups {
                 seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                 let pick = (seed >> 16) as usize;
-                // Three frames of about 4 lookups at random, then one that
-                // asks the first `room` texts three times round, so it uses
-                // every entry, then 4 others: it crowds.
-                let long = frames % 4 == 3;
+                let long = frames % 5 == 4;
                 if (long && asked == 3 * room + 4) || (!long && pick.is_multiple_of(4)) {
-                    cache.begin_frame();
-                    if frame == 254 {
-                        frame = 0;
-                        used.fill(u8::MAX);
-                        resets += 1;
-                    } else {
-                        frame += 1;
+                    for step in 0..=usize::from(frames.is_multiple_of(11)) {
+                        cache.begin_frame();
+                        let advanced = advance_model_frame(
+                            &mut used,
+                            &mut frame,
+                            &mut prev_frame,
+                            &mut touched,
+                            &mut crowded,
+                            &mut resets,
+                        );
+                        idle_frames += usize::from(!advanced && step > 0);
                     }
-                    crowded = false;
                     frames += 1;
                     asked = 0;
                 }
-                let text = if frames % 4 == 3 && asked < 3 * room {
-                    texts[asked % room].as_str()
-                } else if frames % 4 == 3 {
-                    texts[room + (pick >> 2) % (2 * room)].as_str()
-                } else if pick & 2 == 0 {
-                    texts[(pick >> 2) % room.div_ceil(2)].as_str()
-                } else {
-                    texts[(pick >> 2) % texts.len()].as_str()
-                };
+                let text = pick_model_text(&texts, room, frames, asked, pick);
                 asked += 1;
                 if let Some(slot) = cache.find(key(text), text, &style) {
                     let _ = cache.get(slot);
@@ -953,28 +1517,31 @@ mod tests {
                     cache.insert(key(text), text, &style, Arc::clone(&shaped));
                 }
                 if let Some(at) = slots.iter().position(|held| *held == text) {
-                    used[at] = frame;
+                    if used[at] != frame | 1 {
+                        used[at] = frame | 1;
+                        touched = true;
+                    }
                 } else if slots.len() < room {
+                    last_inserted = slots.len();
                     slots.push(text);
-                    used.push(frame.wrapping_sub(1));
+                    used.push(frame);
+                    touched = true;
                 } else {
-                    let unused = (0..room)
-                        .map(|step| (hand + step) % room)
-                        .find(|&slot| used[slot] != frame);
-                    let slot = match unused {
-                        Some(slot) if !crowded => slot,
-                        _ => {
-                            if !crowded {
-                                crowded = true;
-                                crowded_frames += 1;
-                            }
-                            hand
-                        }
-                    };
+                    let (slot, advance, tier) =
+                        pick_model_victim(&used, hand, last_inserted, frame, prev_frame);
+                    tiers[tier] += 1;
+                    if tier == 3 && !crowded {
+                        crowded = true;
+                        crowded_frames += 1;
+                    }
                     crossed += usize::from(slot / 8 != hand / 8 || slot < hand);
                     slots[slot] = text;
-                    used[slot] = frame.wrapping_sub(1);
-                    hand = (slot + 1) % room;
+                    used[slot] = frame;
+                    last_inserted = slot;
+                    touched = true;
+                    if advance {
+                        hand = (slot + 1) % room;
+                    }
                     evictions += 1;
                 }
                 let expected: Vec<TextKey> = slots.iter().map(|text| key(text)).collect();
@@ -982,42 +1549,47 @@ mod tests {
                 assert_eq!(&cache.used[..slots.len()], used, "room {room}");
                 assert_eq!(
                     (
-                        cache.hand as usize,
-                        cache.evictions,
-                        cache.crowded,
-                        cache.crowded_frames
+                        cache.frame,
+                        cache.prev_frame,
+                        cache.touched,
+                        cache.hand as usize
                     ),
-                    (hand, evictions, crowded, crowded_frames),
+                    (frame, prev_frame, touched, hand),
+                    "room {room}"
+                );
+                assert_eq!(
+                    (cache.evictions, cache.crowded, cache.crowded_frames),
+                    (evictions, crowded, crowded_frames),
                     "room {room}"
                 );
             }
             println!(
-                "room {room}: {hits} hits, {evictions} evictions, {crossed} crossed, \
-                 {crowded_frames} crowded, {frames} frames, {resets} resets"
+                "room {room}: {hits} hits, {evictions} evictions (stale {}, \
+                 prev_ins {}, prev_hit {}, crowded {}), {crossed} crossed, \
+                 {crowded_frames} crowded frames, {frames} frames, \
+                 {idle_frames} idle, {resets} resets",
+                tiers[0], tiers[1], tiers[2], tiers[3]
             );
             assert!(
                 hits * 10 > lookups
                     && evictions as usize * 10 > lookups
                     && (crossed > 10 || room == 1)
                     && crowded_frames > 10
-                    && resets > 0,
-                "anchor: room {room}: both paths ran often, the hand found unused entries \
-                 across a word or the end (room 1 has one slot), frames crowded, and the frame \
-                 byte started again ({hits} \
-                 hits, {evictions} evictions, {crossed} crossed, {crowded_frames} crowded, \
-                 {frames} frames, {resets} resets)"
+                    && resets > 0
+                    && idle_frames > 0
+                    && (tiers[0] > 0 || room == 1)
+                    && tiers[1] > 0
+                    && tiers[2] > 0
+                    && tiers[3] > 0,
+                "anchor: room {room}: every path exercised"
             );
         }
     }
 
-    /// The capacity's limit, 65,535 entries: slots 0 to 65,534, every one
-    /// below an empty bucket's, in 262,144 buckets. Such a cache fills,
-    /// finds every key at its slot, and drops entries as any other: slot 0
-    /// first; with every entry used this frame, the hand goes once round
-    /// (the last word holds seven slots) and drops the slot under it, and
-    /// the rest of the crowded frame drops in the hand's order, past the
-    /// last slot to the first; and the next frame drops an entry it has not
-    /// used, from the hand on.
+    /// The capacity's limit, 65,535 entries: slots 0 to 65,534 in 262,144
+    /// buckets (1.25 MB). Such a cache fills, finds every key at its slot,
+    /// drops in O(1) when crowded, wraps the hand past slot 65,534 back to
+    /// 0, and on the next frame keeps slot 0, which it used.
     #[test]
     fn a_cache_at_the_capacity_limit_drops_as_any_other() {
         let library = tuffy();
@@ -1039,11 +1611,14 @@ mod tests {
         }
         let held = cache.keys();
         assert_eq!((held.len(), cache.evictions), (65_535, 0), "full");
-        assert_eq!(u32::from(Bucket::EMPTY_SLOT), 65_535, "past the last slot");
 
+        cache.begin_frame();
         let (one, text) = key(65_535);
         let slot = cache.insert(one, &text, &style, Arc::clone(&shaped));
-        assert_eq!((slot, cache.evictions, cache.hand), (Slot(0), 1, 1));
+        assert_eq!(
+            (slot, cache.evictions, cache.hand, cache.crowded_frames),
+            (Slot(0), 1, 1, 0)
+        );
         assert_eq!(cache.slot_of(held[0]), None, "slot 0's key is out");
 
         for slot in 0..65_535 {
@@ -1054,34 +1629,37 @@ mod tests {
         assert_eq!(
             (slot, cache.evictions, cache.hand, cache.crowded_frames),
             (Slot(1), 2, 2, 1),
-            "every entry used: the hand's slot, and the frame is crowded"
+            "every entry hit: the hand's slot, and the frame is crowded"
         );
+        let _ = cache.get(Slot(1));
         cache.hand = 65_534;
         let (three, text) = key(65_537);
         let slot = cache.insert(three, &text, &style, Arc::clone(&shaped));
         assert_eq!(
             (slot, cache.hand, cache.crowded_frames),
             (Slot(65_534), 0, 1),
-            "the hand wraps, with no second turn"
+            "the hand wraps, with no second crowded count"
         );
         let keys = cache.keys();
         assert_eq!((keys[0], keys[1], keys[65_534]), (one, two, three));
         assert_eq!(keys[2..65_534], held[2..65_534]);
 
-        // The next frame has used none: the hand's slot, 0, goes.
         cache.begin_frame();
         let _ = cache.get(Slot(0));
         let (four, text) = key(65_538);
         let slot = cache.insert(four, &text, &style, Arc::clone(&shaped));
-        assert_eq!((slot, cache.hand), (Slot(1), 2), "slot 0, used, stays");
+        assert_eq!(
+            (slot, cache.hand),
+            (Slot(65_534), 0),
+            "prev_ins (65,534) goes before any prev_hit or this_hit slot"
+        );
         assert_eq!(cache.keys()[0], one);
     }
 
-    /// A frame byte stamped any number of frames ago never reads as this
-    /// frame's: the byte counts 255 frames and then resets every slot's.
-    /// So a frame that used every entry, 255 or 510 frames back, leaves no
-    /// entry looking used, and a miss then drops one without crowding the
-    /// frame.
+    /// A frame byte stamped any number of active or idle frames ago never
+    /// aliases this frame or `prev_frame`: idle frames skip advancing so
+    /// recency is preserved, and active frames remap cleanly every 126
+    /// frames past `LAST_FRAME`.
     #[test]
     fn an_old_frame_never_reads_as_this_one() {
         let library = tuffy();
@@ -1100,16 +1678,86 @@ mod tests {
             cache.begin_frame();
             assert!(
                 (0..9).all(|slot| !cache.visited(slot)),
-                "{frames} frames on, no entry is used"
+                "{frames} idle frames on, no entry is used this frame"
             );
         }
+        assert_eq!(cache.prev_hit, 9, "idle frames preserved retained recency");
+        for active in 1..=600 {
+            let _ = cache.get(Slot(0));
+            cache.begin_frame();
+            assert!(
+                (0..9).all(|slot| !cache.visited(slot)),
+                "{active} active frames on, no entry reads as used this frame"
+            );
+            if active >= 2 {
+                assert_eq!(
+                    (
+                        cache.this_ins,
+                        cache.this_hit,
+                        cache.prev_ins,
+                        cache.prev_hit
+                    ),
+                    (0, 0, 0, 1),
+                    "frame {active}: only slot 0 belongs to prev_frame; slots 1..9 never alias"
+                );
+            }
+        }
         let key = TextKey::scaled_px("new", &style, None, 1.0);
-        cache.insert(key, "new", &style, Arc::clone(&shaped));
+        let evicted = cache.insert(key, "new", &style, Arc::clone(&shaped));
+        assert_ne!(evicted, Slot(0), "slot 0 (used last frame) stays");
         assert_eq!(
             (cache.evictions, cache.crowded_frames),
             (1, 0),
-            "a miss drops an unused entry"
+            "a miss drops a stale entry without crowding"
         );
+    }
+
+    /// A stale slot whose stamp differs from `self.frame` ONLY in bit 7
+    /// (`d_now == 0x80`, e.g. stamp `0` at `frame == 128` or `OLD == 254` at
+    /// `frame == 126`) must still be detected by `find_stale_from`'s SWAR
+    /// non-zero test (`(((d & LOW) + LOW) | d) & HIGH`).
+    #[test]
+    fn stale_slot_differing_only_in_high_bit_is_found() {
+        let library = tuffy();
+        let style = TextStyle::default();
+        let shaped = Arc::new(fresh(&library, "any", &style, 1.0, None));
+        let mut cache = ShapeCache::new(NonZeroU16::new(9).expect("nonzero"));
+        for index in 0..9 {
+            let text = format!("h{index}");
+            let key = TextKey::scaled_px(&text, &style, None, 1.0);
+            cache.insert(key, &text, &style, Arc::clone(&shaped));
+        }
+        // Advance 64 active frames hitting slots 1..9 so slot 0 keeps stamp 0
+        // while `frame` reaches 128 (`0 ^ 128 == 0x80`).
+        for _ in 0..64 {
+            for slot in 1..9 {
+                let _ = cache.get(Slot(slot));
+            }
+            cache.begin_frame();
+        }
+        assert_eq!((cache.frame, cache.used[0]), (128, 0));
+        let key = TextKey::scaled_px("replace0", &style, None, 1.0);
+        let evicted = cache.insert(key, "replace0", &style, Arc::clone(&shaped));
+        assert_eq!(evicted, Slot(0), "stale slot 0 (0 ^ 128 == 0x80) is found");
+        assert_eq!(cache.keys().len(), 9);
+
+        // Advance through one wrap past LAST_FRAME (250) and up to frame 126,
+        // keeping slots 1..9 hot so slot 0 becomes `OLD` (254, `254 ^ 126 == 0x80`).
+        for _ in 0..124 {
+            for slot in 1..9 {
+                let _ = cache.get(Slot(slot));
+            }
+            cache.begin_frame();
+        }
+        assert_eq!((cache.frame, cache.used[0]), (126, ShapeCache::OLD));
+        let key2 = TextKey::scaled_px("replace0_old", &style, None, 1.0);
+        let evicted2 = cache.insert(key2, "replace0_old", &style, Arc::clone(&shaped));
+        assert_eq!(
+            evicted2,
+            Slot(0),
+            "stale OLD slot 0 (254 ^ 126 == 0x80) is found"
+        );
+        assert_eq!(cache.keys().len(), 9);
     }
 
     /// A hit compares the text, not only its key: the same key with other
@@ -1118,7 +1766,7 @@ mod tests {
     /// fitting bounded request is served from both compare it. A shape
     /// stored under a held key replaces that entry in place, even in a full
     /// cache: no second entry, no eviction counted, and the entry is marked
-    /// used.
+    /// hit.
     #[test]
     fn a_hit_compares_content() {
         let library = tuffy();
@@ -1142,7 +1790,7 @@ mod tests {
         let shaped = Arc::new(fresh(&library, "beta", &style, 1.0, None));
         cache.insert(beta, "beta", &style, shaped);
         assert_eq!(cache.keys(), [unbounded, beta], "anchor: full");
-        assert!(!cache.visited(slot.0), "anchor: alpha is not marked used");
+        assert!(!cache.visited(slot.0), "anchor: alpha is not marked hit");
         let omega = Arc::new(fresh(&library, "omega", &style, 1.0, None));
         assert_eq!(
             cache.insert(unbounded, "omega", &style, Arc::clone(&omega)),
@@ -1153,7 +1801,7 @@ mod tests {
             (vec![unbounded, beta], 0),
             "replaced in place"
         );
-        assert!(cache.visited(slot.0), "and marked used");
+        assert!(cache.visited(slot.0), "and marked hit");
         assert_eq!(cache.find(unbounded, "alpha", &style), None);
         assert_eq!(cache.find(unbounded, "omega", &style), Some(slot));
         assert!(Arc::ptr_eq(cache.get(slot), &omega));
@@ -1305,11 +1953,7 @@ mod tests {
         for (min_fit_px, fit) in cases {
             assert_eq!(Bucket::fit_of(min_fit_px), fit, "{min_fit_px:?}");
         }
-        let bucket = |fit| Bucket {
-            tag: 0,
-            slot: 0,
-            fit,
-        };
+        let bucket = |fit| Bucket { slot: 0, fit };
         assert!(!bucket(65_533).may_serve(65_532));
         assert!(bucket(65_533).may_serve(65_533));
         assert!(!bucket(Bucket::FIT_ASK).may_serve(65_533));
@@ -1333,8 +1977,10 @@ mod tests {
         }
     }
 
-    /// A shape stored under a held key takes over the bucket's fit too: a
-    /// wider shape is not served at the narrower shape's width.
+    /// A shape stored under a held key takes over the bucket's fit and
+    /// control byte's fit tier too: a wider shape is not served at the
+    /// narrower shape's width, and a narrower shape replaces a wider one's
+    /// tier so it IS served at its narrower width.
     #[test]
     fn a_replaced_entry_takes_its_shapes_fit() {
         let library = tuffy();
@@ -1345,13 +1991,13 @@ mod tests {
         let narrow = fresh(&library, "alpha", &style, 1.0, None);
         let narrow_fit = narrow.min_fit_px(&style).expect("it fits");
         let slot = cache.insert(unbounded, "alpha", &style, Arc::new(narrow));
-        // Other text under alpha's key stands for a hash collision.
         let text = "alpha beta gamma delta";
         let wide = fresh(&library, text, &style, 1.0, None);
         let wide_fit = wide.min_fit_px(&style).expect("it fits");
         assert!(
-            wide_fit > narrow_fit + 10,
-            "anchor: {wide_fit} vs {narrow_fit} px"
+            wide_fit > narrow_fit + 10
+                && fit_tier_of(wide_fit as u16) > fit_tier_of(narrow_fit as u16),
+            "anchor: {wide_fit} vs {narrow_fit} px span distinct fit tiers"
         );
         assert_eq!(cache.insert(unbounded, text, &style, Arc::new(wide)), slot);
         assert_eq!(
@@ -1360,11 +2006,23 @@ mod tests {
             "the wider shape does not fit at the narrower one's width"
         );
         assert_eq!(cache.find(at(wide_fit), text, &style), Some(slot));
+        // Now replace back with the narrower shape: the control byte's fit
+        // tier must lower so `narrow_fit` is served again (catches stale ctrl).
+        let narrow_again = fresh(&library, "alpha", &style, 1.0, None);
+        assert_eq!(
+            cache.insert(unbounded, "alpha", &style, Arc::new(narrow_again)),
+            slot
+        );
+        assert_eq!(
+            cache.find(at(narrow_fit), "alpha", &style),
+            Some(slot),
+            "control byte's fit tier updated to allow the narrower shape"
+        );
+        assert_eq!(cache.keys(), [unbounded]);
     }
 
     /// Two texts whose keys in `width`'s lane share the low 32 bits of
-    /// their hashes, a bucket's whole tag, found by searching about 80,000
-    /// texts.
+    /// their hashes, found by searching about 80,000 texts.
     fn texts_sharing_a_tag(style: &TextStyle, width: Option<u32>) -> (String, String) {
         let key = |text: &str| TextKey::scaled_px(text, style, width, 1.0);
         let mut seen = std::collections::HashMap::new();
@@ -1386,12 +2044,7 @@ mod tests {
 
     /// Two keys that share a tag: the table cannot tell them apart, so the
     /// cache compares the whole key, in each of its probes (a key's own,
-    /// the `Unbounded` one, and an insert's look for a held key). With no
-    /// width, each is found at its own slot, the second one past the first
-    /// in the same run, and a width the shape fits is served from the
-    /// second's `Unbounded` entry, not the first's; with the first dropped,
-    /// the second is still found and the first is not. Two bounded keys
-    /// that share a tag in their own lane are each found at their own slot.
+    /// the `Unbounded` one, and an insert's look for a held key).
     #[test]
     fn keys_that_share_a_tag_are_told_apart() {
         let library = tuffy();
@@ -1420,14 +2073,12 @@ mod tests {
             "anchor: the second sits past the first, in the same run"
         );
 
-        // The first is dropped to make room; the second stays found.
         let third = key("third", None);
         cache.insert(third, "third", &style, Arc::clone(&shaped));
         assert_eq!(cache.find(key(&first, None), &first, &style), None);
         assert_eq!(cache.find(key(&second, None), &second, &style), Some(two));
         assert_eq!(cache.keys(), [third, key(&second, None)]);
 
-        // Bounded keys, through the own key's probe.
         let wrapped = Arc::new(fresh(&library, "alpha beta", &style, 1.0, Some(30.0)));
         let (first, second) = texts_sharing_a_tag(&style, Some(30));
         let mut cache = ShapeCache::new(NonZeroU16::new(2).expect("nonzero"));
@@ -1453,8 +2104,7 @@ mod tests {
     /// A full small cache of bounded entries beside their texts' unbounded
     /// ones, its runs crowded, so some of each kind sit past their home
     /// bucket: a bounded request finds its own entry whether or not it was
-    /// displaced (the early load of its home and the probe that goes on
-    /// from it), a wide one is served from the unbounded entry, and a
+    /// displaced, a wide one is served from the unbounded entry, and a
     /// request with no width finds that entry too.
     #[test]
     fn displaced_entries_are_found_in_every_lane() {
@@ -1466,7 +2116,6 @@ mod tests {
         let fit = whole.min_fit_px(&style).expect("it fits from its width");
         assert!(fit > 30, "anchor: the whole shape does not fit at 30 px");
         let key = |text: &str, px| TextKey::scaled_px(text, &style, px, 1.0);
-        // 256 entries, the capacity: a table of 1,024 buckets.
         let mut cache = ShapeCache::new(NonZeroU16::new(256).expect("nonzero"));
         let texts: Vec<String> = (0..128).map(|index| format!("d{index}")).collect();
         let mut slots = Vec::new();
@@ -1509,18 +2158,22 @@ mod tests {
         );
     }
 
+    /// Lookup order within a frame for [`against_least_recently_used`].
+    #[derive(Clone, Copy, Debug)]
+    enum Order {
+        HotFirst,
+        YoungFirst,
+    }
+
     /// Shapes per frame, once warm, of the cache and of least-recently-used
-    /// order (F-354's) on the same lookups, at `capacity`: each frame asks
-    /// for `hot` texts, then for the new texts of this frame and of the
-    /// frames before that are still alive, `new` a frame living `lives`
-    /// frames; `warm` frames to warm, `counted` counted. The order is a
-    /// model beside the cache: a stamp per held text, the oldest dropped.
+    /// order (F-354's) on the same lookups, plus `crowded_frames`.
     fn against_least_recently_used(
         capacity: NonZeroU16,
         (hot, new, lives): (usize, usize, usize),
+        order_kind: Order,
         warm: usize,
         counted: usize,
-    ) -> (usize, usize) {
+    ) -> (usize, usize, u64) {
         use std::collections::{BTreeMap, HashMap};
 
         let library = tuffy();
@@ -1539,12 +2192,12 @@ mod tests {
             cache.begin_frame();
             let counts = frame >= warm;
             let born = frame.saturating_sub(lives - 1)..=frame;
-            let young = born.flat_map(|birth| (0..new).map(move |index| (birth, index)));
-            let young: Vec<(TextKey, String)> = young
+            let young: Vec<(TextKey, String)> = born
+                .flat_map(|birth| (0..new).map(move |index| (birth, index)))
                 .map(|(birth, index)| format!("n{birth}.{index}"))
                 .map(|text| (key(&text), text))
                 .collect();
-            for (asked, text) in hot.iter().chain(&young) {
+            let mut step = |(asked, text): &(TextKey, String)| {
                 if let Some(slot) = cache.find(*asked, text, &style) {
                     let _ = cache.get(slot);
                 } else {
@@ -1562,64 +2215,94 @@ mod tests {
                     }
                 }
                 order.insert(stamp, text.clone());
+            };
+            match order_kind {
+                Order::HotFirst => {
+                    for pair in &hot {
+                        step(pair);
+                    }
+                    for pair in &young {
+                        step(pair);
+                    }
+                }
+                Order::YoungFirst => {
+                    for pair in &young {
+                        step(pair);
+                    }
+                    for pair in &hot {
+                        step(pair);
+                    }
+                }
             }
         }
-        (made, least)
+        (made, least, cache.crowded_frames)
     }
 
-    /// Gate (e) of F-353: at the engine's capacity, on every row the cache
-    /// makes no more shapes a frame than least-recently-used order, which
-    /// F-354's cache followed exactly on these rows (a probe through the
-    /// engine). The rows: far under the capacity; live texts at 93, 98,
-    /// 99 and 99.9 % of it, turning over; at it; and past it, where both
-    /// remake every text. 100 frames to warm, 200 counted. Long, so
-    /// ignored: run it in release with `--ignored --nocapture`.
+    /// Gate (e) of F-353: at the engine's capacity, on every row (including
+    /// young-before-hot rows where single-frame amnesia cascaded) the cache
+    /// makes no more shapes a frame than least-recently-used order, and the
+    /// over-capacity row triggers `crowded_frames`. Long, so ignored: run in
+    /// release with `--ignored --nocapture`.
     #[test]
     #[ignore = "long: run in release with --ignored --nocapture"]
     fn the_cache_against_least_recently_used() {
-        for row in [
-            (990, 10, 1),
-            (9_000, 100, 3),
-            (9_500, 100, 3),
-            (9_500, 50, 8),
-            (9_890, 10, 10),
-            (9_900, 100, 1),
-            (9_990, 10, 1),
-            (10_500, 10, 1),
+        for (row, order, expects_crowded) in [
+            ((990, 10, 1), Order::HotFirst, false),
+            ((9_000, 100, 3), Order::HotFirst, false),
+            ((9_500, 100, 3), Order::HotFirst, false),
+            ((9_500, 50, 8), Order::HotFirst, false),
+            ((9_890, 10, 10), Order::HotFirst, false),
+            ((9_900, 100, 1), Order::HotFirst, false),
+            ((9_990, 10, 1), Order::HotFirst, false),
+            ((10_500, 10, 1), Order::HotFirst, true),
+            ((9_990, 10, 1), Order::YoungFirst, false),
+            ((9_999, 1, 1), Order::YoungFirst, false),
         ] {
-            let (made, least) = against_least_recently_used(SHAPE_CACHE_CAPACITY, row, 100, 200);
+            let (made, least, crowded) =
+                against_least_recently_used(SHAPE_CACHE_CAPACITY, row, order, 100, 200);
             let (hot, new, lives) = row;
             println!(
-                "{hot} hot, {new} new a frame living {lives}: cache {:.1}, least recently used \
-                 {:.1} shapes a frame (floor {new})",
+                "{hot} hot, {new} new a frame living {lives} ({order:?}): cache {:.1}, least \
+                 recently used {:.1} shapes a frame (floor {new}, crowded {crowded})",
                 made as f64 / 200.0,
                 least as f64 / 200.0,
             );
-            assert!(made <= least, "{row:?}: {made} shapes against {least}");
+            assert!(
+                made <= least,
+                "{row:?} ({order:?}): {made} shapes against {least}"
+            );
+            assert_eq!(
+                crowded > 0,
+                expects_crowded,
+                "{row:?} ({order:?}): crowded_frames {crowded}"
+            );
         }
     }
 
-    /// The same rows scaled to a cache of 100 entries: no more shapes than
-    /// least-recently-used order on any, and the floor, the new texts
-    /// alone, wherever the live texts fit; past the capacity, that order
-    /// remakes every text.
+    /// Scaled rows at capacity 100: hot-first, young-before-hot, two-frame
+    /// alternating hot sets, nearly-full crowded burst, and over-capacity.
     #[test]
     fn a_frame_keeps_the_texts_it_uses() {
         let capacity = NonZeroU16::new(100).expect("nonzero");
-        for (row, floor) in [
-            ((9, 1, 1), true),
-            ((90, 1, 3), true),
-            ((95, 1, 3), true),
-            ((95, 1, 5), true),
-            ((89, 1, 10), true),
-            ((99, 1, 1), true),
-            ((105, 1, 1), false),
+        for (row, order, floor, expects_crowded) in [
+            ((9, 1, 1), Order::HotFirst, true, false),
+            ((90, 1, 3), Order::HotFirst, true, false),
+            ((95, 1, 3), Order::HotFirst, true, false),
+            ((95, 1, 5), Order::HotFirst, true, false),
+            ((89, 1, 10), Order::HotFirst, true, false),
+            ((99, 1, 1), Order::HotFirst, true, false),
+            ((105, 1, 1), Order::HotFirst, false, true),
+            ((99, 1, 1), Order::YoungFirst, true, false),
+            ((90, 10, 1), Order::YoungFirst, true, false),
         ] {
-            let (made, least) = against_least_recently_used(capacity, row, 30, 60);
-            assert!(made <= least, "{row:?}: {made} shapes against {least}");
+            let (made, least, crowded) = against_least_recently_used(capacity, row, order, 30, 60);
+            assert!(
+                made <= least,
+                "{row:?} ({order:?}): {made} shapes against {least}"
+            );
             let (hot, new, _) = row;
             if floor {
-                assert_eq!((made, least), (new * 60, new * 60), "{row:?}");
+                assert_eq!((made, least), (new * 60, new * 60), "{row:?} ({order:?})");
             } else {
                 assert_eq!(
                     least,
@@ -1627,6 +2310,127 @@ mod tests {
                     "anchor: {row:?} remakes every text"
                 );
             }
+            assert_eq!(
+                crowded > 0,
+                expects_crowded,
+                "{row:?} ({order:?}): crowded_frames {crowded}"
+            );
+        }
+
+        // Two-frame alternating hot set: 45 even + 45 odd + 1 new/frame = 91 < 100.
+        let library = tuffy();
+        let style = TextStyle::default();
+        let shaped = Arc::new(fresh(&library, "any", &style, 1.0, None));
+        let key = |text: &str| TextKey::scaled_px(text, &style, None, 1.0);
+        let mut cache = ShapeCache::new(capacity);
+        let even: Vec<(TextKey, String)> = (0..45)
+            .map(|i| format!("e{i}"))
+            .map(|t| (key(&t), t))
+            .collect();
+        let odd: Vec<(TextKey, String)> = (0..45)
+            .map(|i| format!("o{i}"))
+            .map(|t| (key(&t), t))
+            .collect();
+        let mut warm_shapes = 0_usize;
+        for frame in 0..90_usize {
+            cache.begin_frame();
+            let new_text = format!("x{frame}");
+            let new_key = key(&new_text);
+            if let Some(slot) = cache.find(new_key, &new_text, &style) {
+                let _ = cache.get(slot);
+            } else {
+                cache.insert(new_key, &new_text, &style, Arc::clone(&shaped));
+                warm_shapes += usize::from(frame >= 30);
+            }
+            let active = if frame % 2 == 0 { &even } else { &odd };
+            for (k, text) in active {
+                if let Some(slot) = cache.find(*k, text, &style) {
+                    let _ = cache.get(slot);
+                } else {
+                    cache.insert(*k, text, &style, Arc::clone(&shaped));
+                    warm_shapes += usize::from(frame >= 30);
+                }
+            }
+        }
+        assert_eq!(
+            warm_shapes, 60,
+            "two-frame alternating hot set shapes only the 1 new text per frame"
+        );
+        assert_eq!(cache.crowded_frames, 0);
+
+        // 99 hits + 20 misses in one frame: crowds once and preserves all 99
+        // hit entries by reusing `last_inserted` in O(1).
+        let mut cache = ShapeCache::new(capacity);
+        let hot: Vec<(TextKey, String)> = (0..99)
+            .map(|i| format!("k{i}"))
+            .map(|t| (key(&t), t))
+            .collect();
+        for (k, text) in &hot {
+            cache.insert(*k, text, &style, Arc::clone(&shaped));
+        }
+        cache.insert(key("fill"), "fill", &style, Arc::clone(&shaped));
+        cache.begin_frame();
+        for (k, text) in &hot {
+            let slot = cache.find(*k, text, &style).expect("hot entry held");
+            let _ = cache.get(slot);
+        }
+        for i in 0..20 {
+            let text = format!("burst{i}");
+            cache.insert(key(&text), &text, &style, Arc::clone(&shaped));
+        }
+        assert_eq!(cache.crowded_frames, 1, "counted crowded once");
+        for (k, text) in &hot {
+            assert!(
+                cache.find(*k, text, &style).is_some(),
+                "burst misses never evicted hit entry {text}"
+            );
+        }
+    }
+
+    /// Public `TextEngine::begin_frame` and `TextEngine::crowded_frames`
+    /// wiring plus `ShapeCache`'s per-frame crowding transitions.
+    #[test]
+    fn engine_begin_frame_and_crowded_frames_work() {
+        let library = tuffy();
+        let style = TextStyle::default();
+        let shaped = Arc::new(fresh(&library, "any", &style, 1.0, None));
+        let key = |text: &str| TextKey::scaled_px(text, &style, None, 1.0);
+        let mut cache = ShapeCache::new(NonZeroU16::new(3).expect("nonzero"));
+        assert_eq!(cache.crowded_frames(), 0);
+        for text in ["a", "b", "c"] {
+            cache.insert(key(text), text, &style, Arc::clone(&shaped));
+        }
+        assert_eq!(cache.crowded_frames(), 0, "full, not yet crowded");
+        cache.insert(key("d"), "d", &style, Arc::clone(&shaped));
+        assert_eq!(cache.crowded_frames(), 1);
+        cache.insert(key("e"), "e", &style, Arc::clone(&shaped));
+        assert_eq!(cache.crowded_frames(), 1);
+        cache.begin_frame();
+        for text in ["a", "b", "c", "f"] {
+            if let Some(slot) = cache.find(key(text), text, &style) {
+                let _ = cache.get(slot);
+            } else {
+                cache.insert(key(text), text, &style, Arc::clone(&shaped));
+            }
+        }
+        assert_eq!(cache.crowded_frames(), 2);
+
+        let mut engine = TextEngine::new(&library);
+        assert_eq!(engine.crowded_frames(), 0);
+        let _ = engine.shape_style("a", &style, None, 1.0);
+        engine.begin_frame();
+        assert_eq!(engine.crowded_frames(), 0);
+
+        #[cfg(debug_assertions)]
+        {
+            let res = std::thread::spawn(move || {
+                engine.begin_frame();
+            })
+            .join();
+            assert!(
+                res.is_err(),
+                "begin_frame from another thread trips the debug owner check"
+            );
         }
     }
 
@@ -1667,19 +2471,10 @@ mod tests {
             .collect()
     }
 
-    /// The cache at the engine's capacity under steady misses, each one
-    /// dropping an entry: what an insert costs, one by one and in batches
-    /// of 1,024, and the inserts over 20 µs with the miss each fell at, in
-    /// two runs of the same keys. The cache's table is made at its size and
-    /// never rehashes, so no miss is slow in both runs ([`slow_in_both`]):
-    /// a miss slow in one run only was the machine's. Its control
-    /// ([`the_control_rehashes`]) is the table the cache had before, whose
-    /// rehashes are slow in both. Timing, so ignored: run it in release
-    /// with `--ignored --nocapture`, on a quiet machine. On a loaded one,
-    /// two runs with `n1` and `n2` slow misses share one by chance about
-    /// `n1 * n2 / 6,000,000` times (a few runs in a hundred at a few hundred
-    /// slow misses a run): run it again before reading a shared miss as the
-    /// table's.
+    /// Gate (a) of F-353: 6,000,000 evicting inserts in two runs of the
+    /// same keys. Never rehashes, so no insert over 20 µs recurs at the
+    /// same miss across both runs. Timing, so ignored: run it in release
+    /// with `--ignored --nocapture`, on a quiet machine.
     #[test]
     #[ignore = "timing: run in release with --ignored --nocapture"]
     fn a_full_cache_never_rehashes() {
@@ -1741,9 +2536,6 @@ mod tests {
         );
         let (mut cache, mut tick) = last.expect("two runs");
 
-        // A clock read per insert costs about a timer tick (42 ns) on its
-        // own, as much as the insert: time inserts in batches, the keys
-        // made before each batch, for what an insert costs.
         let mut per_insert = Vec::with_capacity(1_000);
         for _ in 0..1_000 {
             let batch: Vec<(TextKey, String)> = (0..BATCH)
@@ -1763,13 +2555,10 @@ mod tests {
         );
     }
 
-    /// What a miss's insert costs in a crowded frame: every entry used this
-    /// frame, so the hand goes a whole turn before it drops the slot under
-    /// it, the cache's worst insert, at the engine's capacity (1,250 words
-    /// of frames) and at the limit (8,192); and the next insert of that
-    /// frame, which drops the hand's slot with no turn. The fastest, median
-    /// and slowest of 101 of each, each frame after a hit on every entry.
-    /// Timing, so ignored: run it in release with `--ignored --nocapture`.
+    /// What a miss's insert costs in a crowded frame: every entry hit this
+    /// frame, so the counters enter crowded mode in O(1) without scanning,
+    /// at the engine's capacity (10,000) and at the limit (65,535). Timing,
+    /// so ignored: run it in release with `--ignored --nocapture`.
     #[test]
     #[ignore = "timing: run in release with --ignored --nocapture"]
     fn an_insert_in_a_crowded_frame() {
@@ -1786,6 +2575,7 @@ mod tests {
                 let key = next_key(&mut tick, &mut text, &style);
                 cache.insert(key, &text, &style, Arc::clone(&shaped));
             }
+            cache.crowded_frames = 0;
             let (mut turns, mut next) = (Vec::with_capacity(101), Vec::with_capacity(101));
             for frame in 0..101 {
                 cache.begin_frame();
@@ -1802,7 +2592,7 @@ mod tests {
                 assert_eq!(
                     cache.crowded_frames,
                     frame + 1,
-                    "anchor: the hand went a whole turn and found every entry used"
+                    "anchor: the frame counted as crowded"
                 );
             }
             for (what, times) in [("the turn", &mut turns), ("the next", &mut next)] {
@@ -1816,14 +2606,9 @@ mod tests {
         }
     }
 
-    /// The control for [`a_full_cache_never_rehashes`]: the table the
-    /// cache had before (F-354's), a hashbrown table made here with room
-    /// for the capacity, given the same keys and dropping the oldest, as
-    /// that cache did under misses alone, in two runs of the same keys. It
-    /// rehashes about every 218,000 misses, each rehash an insert over
-    /// 20 µs at the same miss in every run: the timing must see one, and
-    /// [`slow_in_both`], the cache's check, must find a rehash among the
-    /// misses slow in both runs. Timing, so ignored: run it in release with
+    /// The control for [`a_full_cache_never_rehashes`]: F-354's hashbrown
+    /// table (room for 1x), which rehashes every ~218,000 misses at the
+    /// same misses in both runs. Timing, so ignored: run it in release with
     /// `--ignored --nocapture`.
     #[test]
     #[ignore = "timing: run in release with --ignored --nocapture"]
@@ -1832,7 +2617,6 @@ mod tests {
 
         use hashbrown::HashTable;
 
-        /// The oldest key out, `key` in its slot.
         fn replace(
             table: &mut HashTable<u32>,
             keys: &mut [TextKey],
@@ -1857,8 +2641,6 @@ mod tests {
         let mut rehash_misses: Vec<usize> = Vec::new();
         let mut text = String::new();
         for run in 1..=2 {
-            // Filled as the cache is, its last fill insert the first to drop
-            // a key.
             let mut tick = 0;
             let mut table: HashTable<u32> = HashTable::with_capacity(entries);
             let mut keys: Vec<TextKey> = Vec::with_capacity(entries);
@@ -1878,9 +2660,6 @@ mod tests {
             let mut rehashes: Vec<(usize, u32)> = Vec::new();
             for miss in 0..MISSES {
                 let key = next_key(&mut tick, &mut text, &style);
-                // The table's room (its keys plus the inserts it has room
-                // for) moves by one at most across an insert that does not
-                // rehash; a rehash gives it thousands back.
                 let room = table.capacity();
                 let started = Instant::now();
                 replace(&mut table, &mut keys, &mut oldest, key);
@@ -1906,9 +2685,9 @@ mod tests {
             let [median, p99, p999, max] = spread(&mut times);
             println!(
                 "control (hashbrown, room for 1x): {} rehashes (first at miss {:?}, every {gap} \
-             after), {} over 20 us (at misses {slow:?}); insert median {median} ns, p99 {p99} \
-             ns, p99.9 {p999} ns, max {max} ns; table {start_bytes} -> {} bytes; rehashing \
-             inserts (ns): {:?} (run {run})",
+                 after), {} over 20 us (at misses {slow:?}); insert median {median} ns, p99 {p99} \
+                 ns, p99.9 {p999} ns, max {max} ns; table {start_bytes} -> {} bytes; rehashing \
+                 inserts (ns): {:?} (run {run})",
                 rehashes.len(),
                 rehashes.first().map(|&(miss, _)| miss),
                 slow.len(),
