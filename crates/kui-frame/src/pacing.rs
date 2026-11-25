@@ -757,14 +757,37 @@ struct Suspect {
 /// landing late again; as many on time clear it (rule 4).
 const SUSPECT_READINGS: u8 = 3;
 
-/// Recent readings' lateness, for the floor: a fixed ring.
+/// Recent readings' lateness, for the floor: a fixed ring of the last
+/// [`FLOOR_SLOTS`] puts, and over it a monotone queue of the ring slots that
+/// can still be the floor (F-340). The queue holds, oldest first, readings
+/// whose lateness rises strictly: a reading with a newer one at or below it
+/// can never be the floor again, since the newer one leaves the span and the
+/// ring no sooner. Its front is then the floor, read in O(1) where the ring
+/// was scanned whole three or four times a reading.
+///
+/// That holds while the ring's times never go back. A put earlier than the
+/// newest (no display reading does it; a test can) is kept exact by reading
+/// the floor from the ring, as before, until that put's predecessor has left
+/// the ring; the queue is then rebuilt from it.
 #[derive(Clone, Debug)]
 struct FloorWindow {
     at: [u64; FLOOR_SLOTS],
     late: [i8; FLOOR_SLOTS],
     len: usize,
     next: usize,
+    /// The queue's ring slots, a ring itself from `head`, `held` long.
+    queue: [u8; FLOOR_SLOTS],
+    head: usize,
+    held: usize,
+    /// Puts left before the ring's times run forward again; while above 0,
+    /// the floor is read from the ring.
+    scan_puts: usize,
 }
+
+const _: () = assert!(
+    FLOOR_SLOTS <= 1 << u8::BITS,
+    "a queue entry is a ring slot in a u8"
+);
 
 impl FloorWindow {
     const fn new() -> Self {
@@ -773,12 +796,19 @@ impl FloorWindow {
             late: [0; FLOOR_SLOTS],
             len: 0,
             next: 0,
+            queue: [0; FLOOR_SLOTS],
+            head: 0,
+            held: 0,
+            scan_puts: 0,
         }
     }
 
     const fn clear(&mut self) {
         self.len = 0;
         self.next = 0;
+        self.head = 0;
+        self.held = 0;
+        self.scan_puts = 0;
     }
 
     /// A reading `late` at `at`. A reading more than [`FLOOR_SPAN`] after
@@ -798,10 +828,64 @@ impl FloorWindow {
     }
 
     fn put(&mut self, at: u64, late: i64) {
-        self.at[self.next] = at;
-        self.late[self.next] = late.clamp(i64::from(i8::MIN), i64::from(i8::MAX)) as i8;
+        let back_in_time = self.len > 0 && at < self.newest();
+        let slot = self.next;
+        // The slot about to be overwritten is the ring's oldest; in the
+        // queue it can only be the front.
+        if self.len == FLOOR_SLOTS && self.held > 0 && usize::from(self.queue[self.head]) == slot {
+            self.pop_front();
+        }
+        self.at[slot] = at;
+        self.late[slot] = late.clamp(i64::from(i8::MIN), i64::from(i8::MAX)) as i8;
         self.next = (self.next + 1) % FLOOR_SLOTS;
         self.len = (self.len + 1).min(FLOOR_SLOTS);
+        if back_in_time {
+            // Its predecessor leaves the ring within FLOOR_SLOTS puts.
+            self.scan_puts = FLOOR_SLOTS;
+            return;
+        }
+        if self.scan_puts > 0 {
+            self.scan_puts -= 1;
+            if self.scan_puts == 0 {
+                self.rebuild();
+            }
+            return;
+        }
+        self.enqueue(slot);
+    }
+
+    /// Add the newest put's `slot` at the back, then drop the front readings
+    /// it ages out of the span.
+    fn enqueue(&mut self, slot: usize) {
+        let late = self.late[slot];
+        while self.held > 0 && self.late[self.back()] >= late {
+            self.held -= 1;
+        }
+        self.queue[(self.head + self.held) % FLOOR_SLOTS] = slot as u8;
+        self.held += 1;
+        let newest = self.at[slot];
+        while self.at[usize::from(self.queue[self.head])].saturating_add(FLOOR_SPAN_NS) < newest {
+            self.pop_front();
+        }
+    }
+
+    /// The queue anew from the ring, oldest first (the ring's times run
+    /// forward again).
+    fn rebuild(&mut self) {
+        self.head = 0;
+        self.held = 0;
+        for i in 0..self.len {
+            self.enqueue((self.next + FLOOR_SLOTS - self.len + i) % FLOOR_SLOTS);
+        }
+    }
+
+    const fn back(&self) -> usize {
+        self.queue[(self.head + self.held - 1) % FLOOR_SLOTS] as usize
+    }
+
+    const fn pop_front(&mut self) {
+        self.head = (self.head + 1) % FLOOR_SLOTS;
+        self.held -= 1;
     }
 
     /// The newest reading's time; meaningless while the window is empty.
@@ -813,6 +897,9 @@ impl FloorWindow {
     fn floor(&self) -> Option<i64> {
         if self.len == 0 {
             return None;
+        }
+        if self.scan_puts == 0 {
+            return Some(i64::from(self.late[usize::from(self.queue[self.head])]));
         }
         let newest = self.newest();
         let mut lowest = i8::MAX;
@@ -4174,6 +4261,216 @@ mod tests {
         assert_eq!(gaps.iter().filter(|&&gap| gap == 2).count(), 1, "{gaps:?}");
         sim.run(400);
         assert_eq!(sim.pacer.counts().probes, 4, "once applied, it is done");
+    }
+
+    /// The window as it was before its queue (F-340): every floor a scan
+    /// of the ring.
+    struct ScanWindow {
+        at: [u64; FLOOR_SLOTS],
+        late: [i8; FLOOR_SLOTS],
+        len: usize,
+        next: usize,
+    }
+
+    impl ScanWindow {
+        fn push(&mut self, at: u64, late: i64) {
+            if self.len > 0
+                && self.at[(self.next + FLOOR_SLOTS - 1) % FLOOR_SLOTS]
+                    .saturating_add(FLOOR_SPAN_NS)
+                    < at
+                && let Some(floor) = self.floor()
+            {
+                self.put(at, floor);
+            }
+            self.put(at, late);
+        }
+
+        fn put(&mut self, at: u64, late: i64) {
+            self.at[self.next] = at;
+            self.late[self.next] = late.clamp(i64::from(i8::MIN), i64::from(i8::MAX)) as i8;
+            self.next = (self.next + 1) % FLOOR_SLOTS;
+            self.len = (self.len + 1).min(FLOOR_SLOTS);
+        }
+
+        fn floor(&self) -> Option<i64> {
+            if self.len == 0 {
+                return None;
+            }
+            let newest = self.at[(self.next + FLOOR_SLOTS - 1) % FLOOR_SLOTS];
+            let mut lowest = i8::MAX;
+            for slot in 0..self.len {
+                if self.at[slot].saturating_add(FLOOR_SPAN_NS) >= newest {
+                    lowest = lowest.min(self.late[slot]);
+                }
+            }
+            Some(i64::from(lowest))
+        }
+    }
+
+    /// The queue's floor is the scan's after every reading (F-340): bursts
+    /// denser than the ring (its count, not the span, ages readings out),
+    /// rests longer than the span (the kept floor), readings back in time
+    /// (read from the ring until the ring runs forward again), clears, and
+    /// latenesses past an i8.
+    #[test]
+    fn the_floor_queue_reads_as_the_ring_scan() {
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = move |bound: u64| {
+            x = x
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (x >> 33) % bound
+        };
+        let gaps = [
+            0,
+            1,
+            MS,
+            3 * MS,
+            4 * MS,
+            8 * MS,
+            FLOOR_SPAN_NS - 1,
+            FLOOR_SPAN_NS,
+            FLOOR_SPAN_NS + 1,
+            3 * FLOOR_SPAN_NS,
+        ];
+        let (mut back_in_time, mut kept, mut cleared) = (0, 0, 0);
+        for run in 0..60 {
+            let mut window = FloorWindow::new();
+            let mut scan = ScanWindow {
+                at: [0; FLOOR_SLOTS],
+                late: [0; FLOOR_SLOTS],
+                len: 0,
+                next: 0,
+            };
+            let mut at = BASE;
+            for reading in 0..1_500 {
+                // Mostly dense: runs of short gaps fill the ring inside the span.
+                let gap = if next(4) == 0 {
+                    gaps[next(gaps.len() as u64) as usize]
+                } else {
+                    gaps[next(4) as usize]
+                };
+                at = at.saturating_add(gap);
+                if run % 3 == 0 && next(200) == 0 {
+                    at = at.saturating_sub(next(2 * FLOOR_SPAN_NS));
+                    back_in_time += 1;
+                }
+                if scan.len > 0
+                    && scan.at[(scan.next + FLOOR_SLOTS - 1) % FLOOR_SLOTS]
+                        .saturating_add(FLOOR_SPAN_NS)
+                        < at
+                {
+                    kept += 1;
+                }
+                if next(500) == 0 {
+                    window.clear();
+                    scan.len = 0;
+                    scan.next = 0;
+                    cleared += 1;
+                }
+                let late = match next(40) {
+                    0 => 300,
+                    1 => -300,
+                    _ => next(7) as i64 - 2,
+                };
+                window.push(at, late);
+                scan.push(at, late);
+                assert_eq!(
+                    window.floor(),
+                    scan.floor(),
+                    "run {run}, reading {reading}, at {at}, late {late}"
+                );
+                assert_eq!(window.len, scan.len);
+            }
+        }
+        assert!(
+            back_in_time > 10 && kept > 10 && cleared > 10,
+            "{back_in_time} {kept} {cleared}"
+        );
+    }
+
+    /// Ring overwrites drop the queue's front when it sits at the overwritten
+    /// slot, even when the queue is full of strictly rising readings, and a
+    /// back-in-time scan rebuilds the queue once the ring runs forward again
+    /// (F-340).
+    #[test]
+    fn the_floor_queue_drops_overwritten_front_and_rebuilds_after_scan() {
+        // Case A: slot 0 holds the minimum (-5) for a full ring inside
+        // FLOOR_SPAN_NS; slot 1 holds 0; the overwrite of slot 0 with 3 must
+        // drop slot 0 from the queue front so the floor rises to 0, not 3.
+        let mut window = FloorWindow::new();
+        let mut scan = ScanWindow {
+            at: [0; FLOOR_SLOTS],
+            late: [0; FLOOR_SLOTS],
+            len: 0,
+            next: 0,
+        };
+        window.push(BASE, -5);
+        scan.push(BASE, -5);
+        window.push(BASE + MS, 0);
+        scan.push(BASE + MS, 0);
+        for i in 2..FLOOR_SLOTS {
+            let at = BASE + (i as u64) * MS;
+            window.push(at, 3);
+            scan.push(at, 3);
+            assert_eq!(window.floor(), Some(-5));
+            assert_eq!(window.floor(), scan.floor());
+        }
+        let overwrite_at = BASE + (FLOOR_SLOTS as u64) * MS;
+        window.push(overwrite_at, 3);
+        scan.push(overwrite_at, 3);
+        assert_eq!(scan.floor(), Some(0));
+        assert_eq!(window.floor(), Some(0));
+
+        // Case B: a full queue of strictly rising latenesses (-128..=127)
+        // inside FLOOR_SPAN_NS drops slot 0 cleanly on the next overwrite.
+        window.clear();
+        scan.len = 0;
+        scan.next = 0;
+        for i in 0..FLOOR_SLOTS {
+            let at = BASE + (i as u64) * MS;
+            let late = (i as i64) - 128;
+            window.push(at, late);
+            scan.push(at, late);
+            assert_eq!(window.floor(), scan.floor());
+        }
+        assert_eq!(window.held, FLOOR_SLOTS);
+        window.push(BASE + (FLOOR_SLOTS as u64) * MS, 127);
+        scan.push(BASE + (FLOOR_SLOTS as u64) * MS, 127);
+        assert_eq!(scan.floor(), Some(-127));
+        assert_eq!(window.floor(), Some(-127));
+
+        // Case C: after a back-in-time put, scan_puts counts down to 0 and
+        // rebuilds the queue so the O(1) path reads the ring's current floor.
+        window.clear();
+        scan.len = 0;
+        scan.next = 0;
+        for &(at, late) in &[
+            (BASE + 100 * MS, 2),
+            (BASE + 200 * MS, 5),
+            (BASE + 150 * MS, 1),
+        ] {
+            window.push(at, late);
+            scan.push(at, late);
+            assert_eq!(window.floor(), scan.floor());
+        }
+        assert_eq!(window.scan_puts, FLOOR_SLOTS);
+        for i in 0..FLOOR_SLOTS {
+            let at = BASE + (151 + i as u64) * MS;
+            let late = if i == 10 { 0 } else { 4 };
+            window.push(at, late);
+            scan.push(at, late);
+            assert_eq!(window.floor(), scan.floor());
+        }
+        assert_eq!(window.scan_puts, 0);
+        assert_eq!(scan.floor(), Some(0));
+        assert_eq!(window.floor(), Some(0));
+        // Aging out the `0` entry on the rebuilt queue leaves `4`.
+        let aged = BASE + (151 + 10) * MS + FLOOR_SPAN_NS + 1;
+        window.push(aged, 4);
+        scan.push(aged, 4);
+        assert_eq!(scan.floor(), Some(4));
+        assert_eq!(window.floor(), Some(4));
     }
 
     /// A reading more than [`FLOOR_SPAN`] after the newest keeps the floor
