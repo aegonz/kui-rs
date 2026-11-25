@@ -243,4 +243,100 @@ impl Drawn {
             empty: delta.is_empty(),
         }
     }
+
+    /// Compare two drawing-side states for semantic equivalence, normalizing
+    /// glyph slot indices through each side's `slots` table so an incremental
+    /// window (whose slot table saw earlier historical strings) matches a fresh
+    /// window displaying the exact same scene.
+    ///
+    /// # Errors
+    ///
+    /// Returns a diagnostic describing the first mismatch in palette, rows,
+    /// segments, or records.
+    pub fn check_equivalent(&self, other: &Self) -> Result<(), String> {
+        if self.palette != other.palette {
+            return Err(format!(
+                "palette differs: {} vs {} entries",
+                self.palette.len(),
+                other.palette.len()
+            ));
+        }
+        if self.rows != other.rows {
+            return Err(format!(
+                "rows differ: {} vs {} rows",
+                self.rows.len(),
+                other.rows.len()
+            ));
+        }
+        if self.segments.len() != other.segments.len() {
+            return Err(format!(
+                "segment count differs: {} vs {}",
+                self.segments.len(),
+                other.segments.len()
+            ));
+        }
+        for ((&idx_a, seg_a), (&idx_b, seg_b)) in self.segments.iter().zip(other.segments.iter()) {
+            if idx_a != idx_b {
+                return Err(format!("segment index differs: {idx_a} vs {idx_b}"));
+            }
+            if seg_a.layer != seg_b.layer
+                || seg_a.root_row != seg_b.root_row
+                || seg_a.key != seg_b.key
+                || seg_a.bounds != seg_b.bounds
+            {
+                return Err(format!("segment {idx_a} header/bounds differ"));
+            }
+            if seg_a.records.len() != seg_b.records.len() {
+                return Err(format!(
+                    "segment {idx_a} record count differs: {} vs {}",
+                    seg_a.records.len(),
+                    seg_b.records.len()
+                ));
+            }
+            for (r, ((kind_a, bytes_a), (kind_b, bytes_b))) in
+                seg_a.records.iter().zip(seg_b.records.iter()).enumerate()
+            {
+                if kind_a != kind_b {
+                    return Err(format!(
+                        "segment {idx_a} rec {r} kind differs: {kind_a:?} vs {kind_b:?}"
+                    ));
+                }
+                if *kind_a == KindId::Glyph {
+                    let ga: &GlyphRec = bytemuck::from_bytes(bytes_a);
+                    let gb: &GlyphRec = bytemuck::from_bytes(bytes_b);
+                    let key_a = self.resolve_glyph_slot(ga.slot)?;
+                    let key_b = other.resolve_glyph_slot(gb.slot)?;
+                    if ga.origin != gb.origin
+                        || ga.color() != gb.color()
+                        || ga.row() != gb.row()
+                        || ga.flags() != gb.flags()
+                        || key_a != key_b
+                    {
+                        return Err(format!(
+                            "segment {idx_a} glyph {r} differs: ({:?}, {:?}) vs ({:?}, {:?})",
+                            ga.origin, key_a, gb.origin, key_b
+                        ));
+                    }
+                } else if bytes_a != bytes_b {
+                    return Err(format!("segment {idx_a} rec {r} ({kind_a:?}) bytes differ"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn resolve_glyph_slot(&self, slot: kui_records::SlotRef) -> Result<GlyphKeyBits, String> {
+        let Some(&(generation, key)) = self.slots.get(&slot.index()) else {
+            return Err(format!("unassigned glyph slot index {}", slot.index()));
+        };
+        if generation != slot.generation() {
+            return Err(format!(
+                "stale glyph slot {}: rec gen {} != table gen {}",
+                slot.index(),
+                slot.generation(),
+                generation
+            ));
+        }
+        Ok(key)
+    }
 }

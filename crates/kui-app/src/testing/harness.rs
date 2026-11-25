@@ -4,17 +4,24 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use kui_core::cells::{Latest, LatestTx, Shared, SharedTx, Words};
+use kui_core::input::{Modifiers as CoreModifiers, NamedKey as CoreNamedKey};
 use kui_core::node::{LaneBits, NodeId};
 use kui_core::phase::{Body, Config, Lease};
 use kui_core::visits::Visits;
 use kui_counters::alloc::Snapshot;
 use kui_host::app::headless::HeadlessLoop;
 use kui_host::app::wake::WakeReason;
-use kui_host::event::WindowEvent;
-use kui_host::input::{EventTimestamp, InputEvent, Modifiers, MouseButton};
+use kui_host::event::{
+    PointerMomentumEvent, PointerMomentumPhase, WheelSequenceEvent, WheelSequenceId,
+    WheelSequenceKind, WindowEvent, WindowGeometry,
+};
+use kui_host::input::{
+    EventTimestamp, InputEvent, Key, KeyText, KeyboardEvent, Modifiers, MouseButton, NamedKey,
+    PhysicalKey, PointerGestureEvent, PointerSignalEvent, ScrollDelta,
+};
 use kui_records::FrameDelta;
 use kui_text::FontLibrary;
-use kui_types::Color;
+use kui_types::{Color, Size};
 
 use crate::drawing::clear_colour;
 use crate::glyphs::{self, GlyphWorker};
@@ -28,6 +35,9 @@ const SETTLE: u32 = 16;
 /// Frame records the harness's own timings hub keeps (`metrics`).
 #[cfg(feature = "metrics")]
 const TIMINGS_RING: usize = 256;
+
+/// One-shot window setup callback run before the harness settles frame 1.
+type Setup<'a> = Box<dyn FnOnce(&mut CoreWindow) + 'a>;
 
 /// The window a harness runs: its size, its display's refresh, its screen's
 /// maximum drawable size, and whether it draws.
@@ -155,7 +165,22 @@ impl Harness {
     ///
     /// As [`Self::new`].
     pub fn with_config(env: Env, config: Config, root: impl Body) -> Self {
-        Self::make(env, config, root, None)
+        Self::make(env, config, root, None, None)
+    }
+
+    /// [`Self::with_config`], running `setup` once on the window before its
+    /// first frame settles (as [`crate::run`] runs its setup callback).
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::new`].
+    pub fn with_setup(
+        env: Env,
+        config: Config,
+        root: impl Body,
+        setup: impl FnOnce(&mut CoreWindow),
+    ) -> Self {
+        Self::make(env, config, root, Some(Box::new(setup)), None)
     }
 
     /// [`Self::with_config`], with `tap` called with every frame's delta
@@ -170,10 +195,38 @@ impl Harness {
         root: impl Body,
         tap: impl FnMut(&FrameDelta) + Send + 'static,
     ) -> Self {
-        Self::make(env, config, root, Some(Box::new(tap)))
+        Self::make(env, config, root, None, Some(Box::new(tap)))
     }
 
-    fn make(env: Env, config: Config, root: impl Body, tap: Option<Box<Tap>>) -> Self {
+    /// [`Self::tapped`], running `setup` once on the window before its first
+    /// frame settles (and before `tap` sees frame 1's delta).
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::new`].
+    pub fn tapped_with_setup(
+        env: Env,
+        config: Config,
+        root: impl Body,
+        setup: impl FnOnce(&mut CoreWindow),
+        tap: impl FnMut(&FrameDelta) + Send + 'static,
+    ) -> Self {
+        Self::make(
+            env,
+            config,
+            root,
+            Some(Box::new(setup)),
+            Some(Box::new(tap)),
+        )
+    }
+
+    fn make(
+        env: Env,
+        config: Config,
+        root: impl Body,
+        setup: Option<Setup<'_>>,
+        tap: Option<Box<Tap>>,
+    ) -> Self {
         let drawing = env.pixels.then(|| {
             let mut renderer = crate::renderer_config(&config, super::window_config());
             if let Some(bg) = env.background {
@@ -196,6 +249,9 @@ impl Harness {
             }
             let mut core = CoreWindow::new(env.viewport, wake, config, root, drawing)
                 .with_max_drawable_px(env.max_drawable_px);
+            if let Some(setup) = setup {
+                setup(&mut core);
+            }
             if let Some(tap) = tap {
                 core.tap(tap);
             }
@@ -355,6 +411,237 @@ impl Harness {
         }));
     }
 
+    /// Move to (`x`, `y`) points and click (press + release) the primary
+    /// mouse button; the next step delivers the click.
+    pub fn pointer_click(&self, x: f32, y: f32) {
+        self.pointer_move(x, y);
+        self.pointer_button(true, x, y);
+        self.pointer_button(false, x, y);
+    }
+
+    /// Send a discrete line-stepped wheel scroll (`ScrollDelta::Lines`) at
+    /// (`x`, `y`) points.
+    pub fn wheel_lines(&self, x: f32, y: f32, dx: f32, dy: f32) {
+        let now = self.now();
+        self.send(WindowEvent::PointerSignal(PointerSignalEvent::Scroll {
+            delta: ScrollDelta::Lines { x: dx, y: dy },
+            x,
+            y,
+            timestamp: EventTimestamp::new(now, now, 0),
+        }));
+    }
+
+    /// Send a discrete pixel-stepped wheel scroll (`ScrollDelta::Pixels`) at
+    /// (`x`, `y`) points.
+    pub fn wheel_pixels(&self, x: f32, y: f32, dx: f64, dy: f64) {
+        let now = self.now();
+        self.send(WindowEvent::PointerSignal(PointerSignalEvent::Scroll {
+            delta: ScrollDelta::Pixels { x: dx, y: dy },
+            x,
+            y,
+            timestamp: EventTimestamp::new(now, now, 0),
+        }));
+    }
+
+    /// Send a trackpad pan (`direct` pan-delta steps in logical points)
+    /// followed by optional `momentum` steps (`ScrollDelta::Pixels`) as one
+    /// [`WheelSequenceEvent`] stream (`id`) at (`x`, `y`) points.
+    pub fn wheel_sequence(
+        &self,
+        id: u64,
+        x: f32,
+        y: f32,
+        direct: &[(f32, f32)],
+        momentum: &[(f64, f64)],
+    ) {
+        let now = self.now();
+        let timestamp = EventTimestamp::new(now, now, 0);
+        let seq = WheelSequenceId(id);
+        self.send(WindowEvent::WheelSequence(WheelSequenceEvent {
+            id: seq,
+            kind: WheelSequenceKind::Direct(PointerGestureEvent::PanZoomStart { x, y, timestamp }),
+        }));
+        for &pan_delta in direct {
+            self.send(WindowEvent::WheelSequence(WheelSequenceEvent {
+                id: seq,
+                kind: WheelSequenceKind::Direct(PointerGestureEvent::PanZoomUpdate {
+                    pan_delta,
+                    scale_delta: 0.0,
+                    x,
+                    y,
+                    timestamp,
+                }),
+            }));
+        }
+        self.send(WindowEvent::WheelSequence(WheelSequenceEvent {
+            id: seq,
+            kind: WheelSequenceKind::Direct(PointerGestureEvent::PanZoomEnd { x, y, timestamp }),
+        }));
+        if let Some((&(first_dx, first_dy), rest)) = momentum.split_first() {
+            self.send(WindowEvent::WheelSequence(WheelSequenceEvent {
+                id: seq,
+                kind: WheelSequenceKind::Momentum(PointerMomentumEvent {
+                    signal: PointerSignalEvent::Scroll {
+                        delta: ScrollDelta::Pixels {
+                            x: first_dx,
+                            y: first_dy,
+                        },
+                        x,
+                        y,
+                        timestamp,
+                    },
+                    phase: PointerMomentumPhase::Start,
+                }),
+            }));
+            for &(mx, my) in rest {
+                self.send(WindowEvent::WheelSequence(WheelSequenceEvent {
+                    id: seq,
+                    kind: WheelSequenceKind::Momentum(PointerMomentumEvent {
+                        signal: PointerSignalEvent::Scroll {
+                            delta: ScrollDelta::Pixels { x: mx, y: my },
+                            x,
+                            y,
+                            timestamp,
+                        },
+                        phase: PointerMomentumPhase::Update,
+                    }),
+                }));
+            }
+            self.send(WindowEvent::WheelSequence(WheelSequenceEvent {
+                id: seq,
+                kind: WheelSequenceKind::Momentum(PointerMomentumEvent {
+                    signal: PointerSignalEvent::Scroll {
+                        delta: ScrollDelta::Pixels { x: 0.0, y: 0.0 },
+                        x,
+                        y,
+                        timestamp,
+                    },
+                    phase: PointerMomentumPhase::End,
+                }),
+            }));
+        }
+    }
+
+    /// Send a character key press and release with `modifiers` (e.g. printable
+    /// Latin input or `Cmd+A`). Uses an inline stack buffer for UTF-8 encoding
+    /// so steady typing allocates nothing on the heap.
+    pub fn key_char(&self, ch: char, modifiers: CoreModifiers) {
+        let now = self.now();
+        let timestamp = EventTimestamp::new(now, now, 0);
+        let host_mods = host_modifiers(modifiers);
+        let mut utf8 = [0_u8; 4];
+        let text = (!modifiers.contains(CoreModifiers::SUPER)
+            && !modifiers.contains(CoreModifiers::CONTROL))
+        .then(|| KeyText::new(ch.encode_utf8(&mut utf8)));
+        self.send(WindowEvent::Input(InputEvent::Keyboard {
+            event: KeyboardEvent::Pressed {
+                key: Key::Character(ch),
+                physical_key: PhysicalKey::Unidentified,
+                modifiers: host_mods,
+                repeat: false,
+                text,
+            },
+            timestamp,
+        }));
+        self.send(WindowEvent::Input(InputEvent::Keyboard {
+            event: KeyboardEvent::Released {
+                key: Key::Character(ch),
+                physical_key: PhysicalKey::Unidentified,
+                modifiers: host_mods,
+            },
+            timestamp,
+        }));
+    }
+
+    /// Send each character of `text` as an unmodified key press + release.
+    pub fn key_text(&self, text: &str) {
+        for ch in text.chars() {
+            self.key_char(ch, CoreModifiers::NONE);
+        }
+    }
+
+    /// Send a named key press and release with `modifiers` (Tab, Enter, arrows,
+    /// Backspace, Delete, Home, End, Escape, etc.).
+    pub fn key_named(&self, key: CoreNamedKey, modifiers: CoreModifiers) {
+        let now = self.now();
+        let timestamp = EventTimestamp::new(now, now, 0);
+        let host_key = Key::Named(host_named_key(key));
+        let host_mods = host_modifiers(modifiers);
+        self.send(WindowEvent::Input(InputEvent::Keyboard {
+            event: KeyboardEvent::Pressed {
+                key: host_key.clone(),
+                physical_key: PhysicalKey::Unidentified,
+                modifiers: host_mods,
+                repeat: false,
+                text: None,
+            },
+            timestamp,
+        }));
+        self.send(WindowEvent::Input(InputEvent::Keyboard {
+            event: KeyboardEvent::Released {
+                key: host_key,
+                physical_key: PhysicalKey::Unidentified,
+                modifiers: host_mods,
+            },
+            timestamp,
+        }));
+    }
+
+    /// Resize the window to `(width_px, height_px)` device pixels at the
+    /// window's current scale factor.
+    pub fn resize(&self, width_px: u32, height_px: u32) {
+        let scale = self.core().viewport().scale;
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "window pixel dimensions are well below 2^24"
+        )]
+        self.resize_logical(width_px as f32 / scale, height_px as f32 / scale, scale);
+    }
+
+    /// Resize the window to `(width_pt, height_pt)` logical points at `scale`.
+    pub fn resize_logical(&self, width_pt: f32, height_pt: f32, scale: f32) {
+        self.send(WindowEvent::Resized {
+            geometry: WindowGeometry::new(Size::new(width_pt, height_pt), f64::from(scale)),
+        });
+    }
+
+    /// Step until every pending glyph raster on this drawing window has landed
+    /// and the window has settled, waiting up to `timeout`. Returns `true` when
+    /// no glyph slots remain pending (or when the window does not draw).
+    pub fn wait_for_glyphs(&mut self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let pending = self
+                .core()
+                .drawing()
+                .map_or(0, |d| d.renderer().counters().glyphs.pending);
+            let wants = self
+                .core()
+                .drawing()
+                .is_some_and(|d| d.renderer().wants_glyph_landing());
+            if pending == 0 && !wants && !self.link_running() && self.armed().is_none() {
+                return true;
+            }
+            self.step();
+            let pending_after = self
+                .core()
+                .drawing()
+                .map_or(0, |d| d.renderer().counters().glyphs.pending);
+            let wants_after = self
+                .core()
+                .drawing()
+                .is_some_and(|d| d.renderer().wants_glyph_landing());
+            if pending_after == 0 && !wants_after && !self.link_running() && self.armed().is_none()
+            {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
     /// Send the window `event`; the next step delivers it.
     pub fn send(&self, event: WindowEvent) {
         self.driver.send(event);
@@ -474,5 +761,56 @@ impl std::fmt::Debug for Harness {
             .field("core", self.core())
             .field("presents", &self.driver.presents())
             .finish()
+    }
+}
+
+fn host_modifiers(mods: CoreModifiers) -> Modifiers {
+    Modifiers {
+        shift: mods.contains(CoreModifiers::SHIFT),
+        control: mods.contains(CoreModifiers::CONTROL),
+        alt: mods.contains(CoreModifiers::ALT),
+        super_key: mods.contains(CoreModifiers::SUPER),
+    }
+}
+
+const fn host_named_key(key: CoreNamedKey) -> NamedKey {
+    match key {
+        CoreNamedKey::Alt => NamedKey::Alt,
+        CoreNamedKey::CapsLock => NamedKey::CapsLock,
+        CoreNamedKey::Control => NamedKey::Control,
+        CoreNamedKey::Shift => NamedKey::Shift,
+        CoreNamedKey::Super => NamedKey::Super,
+        CoreNamedKey::Enter => NamedKey::Enter,
+        CoreNamedKey::Tab => NamedKey::Tab,
+        CoreNamedKey::Space => NamedKey::Space,
+        CoreNamedKey::ArrowUp => NamedKey::ArrowUp,
+        CoreNamedKey::ArrowDown => NamedKey::ArrowDown,
+        CoreNamedKey::ArrowLeft => NamedKey::ArrowLeft,
+        CoreNamedKey::ArrowRight => NamedKey::ArrowRight,
+        CoreNamedKey::Home => NamedKey::Home,
+        CoreNamedKey::End => NamedKey::End,
+        CoreNamedKey::PageUp => NamedKey::PageUp,
+        CoreNamedKey::PageDown => NamedKey::PageDown,
+        CoreNamedKey::Backspace => NamedKey::Backspace,
+        CoreNamedKey::Delete => NamedKey::Delete,
+        CoreNamedKey::Insert => NamedKey::Insert,
+        CoreNamedKey::Escape => NamedKey::Escape,
+        CoreNamedKey::F1 => NamedKey::F1,
+        CoreNamedKey::F2 => NamedKey::F2,
+        CoreNamedKey::F3 => NamedKey::F3,
+        CoreNamedKey::F4 => NamedKey::F4,
+        CoreNamedKey::F5 => NamedKey::F5,
+        CoreNamedKey::F6 => NamedKey::F6,
+        CoreNamedKey::F7 => NamedKey::F7,
+        CoreNamedKey::F8 => NamedKey::F8,
+        CoreNamedKey::F9 => NamedKey::F9,
+        CoreNamedKey::F10 => NamedKey::F10,
+        CoreNamedKey::F11 => NamedKey::F11,
+        CoreNamedKey::F12 => NamedKey::F12,
+        CoreNamedKey::NumLock => NamedKey::NumLock,
+        CoreNamedKey::ScrollLock => NamedKey::ScrollLock,
+        CoreNamedKey::PrintScreen => NamedKey::PrintScreen,
+        CoreNamedKey::Pause => NamedKey::Pause,
+        CoreNamedKey::ContextMenu => NamedKey::ContextMenu,
     }
 }
