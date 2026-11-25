@@ -19,7 +19,7 @@ use kui_counters::alloc::{Counting, Snapshot};
 use kui_render::regions::AllocRegion;
 use kui_widgets::feel::Recipe;
 use kui_widgets::{
-    Button, Component, Feel, FeelId, Finish, Palette, Part, Root, Scheme, Theme, Ui,
+    Button, Component, Feel, FeelId, Finish, Look, Palette, Part, Root, Scheme, Theme, Ui,
 };
 
 #[global_allocator]
@@ -52,6 +52,11 @@ struct Board;
 
 impl Component for Board {
     fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        // `Harness::with_config` settles its initial frame before `harness.edit`
+        // can install the theme and call `Root::set_look`.
+        if ui.current_look() == Look::BARE {
+            return;
+        }
         ui.column(Flex::column().gap(4.0), |ui| {
             for row in 0..KEYS / ROW {
                 ui.key(row as u64).row(Flex::row().gap(4.0), |ui| {
