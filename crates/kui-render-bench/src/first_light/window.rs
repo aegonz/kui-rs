@@ -3686,9 +3686,13 @@ mod tests {
                 assert_eq!(echo.kind, EchoKind::Fresh);
                 assert_eq!((g.assigned, g.requested), (1, 1), "frame {id}: {g:?}");
                 // It waits, unless the worker rastered it before the apply
-                // looked: then it landed there.
+                // looked: then this frame's glyph landed in-frame (an
+                // earlier frame's timed-out glyph may also land late here).
                 assert_eq!(g.wait_taken, g.waited, "frame {id}: {g:?}");
-                assert!(g.waited == 1 || g.landed == 1, "frame {id}: {g:?}");
+                assert!(
+                    g.waited == 1 || g.landed - g.late_landed == 1,
+                    "frame {id}: {g:?}"
+                );
             }
         }
         // A key's release and its repeats are not the echo's presses: the
