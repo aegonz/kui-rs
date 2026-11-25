@@ -1,0 +1,501 @@
+//! Zero-allocation steady-frame tests for `W3a` (`TextField`), counted by
+//! `kui-counters`' global allocator on this thread.
+//!
+//! Positive controls:
+//! - a planted `Box::new(7_u64)` is counted as 1 allocation;
+//! - the cold first frame allocates `> 0`.
+//!
+//! Steady-frame floor:
+//! - `0` allocations on warm caret moves, selection changes, Cmd-A, pointer
+//!   click/drag selection, Tab focus moves, horizontal auto-scroll on long
+//!   text, typing/Backspace into pre-reserved `FieldState::with_capacity` on
+//!   already-shaped strings, and warm scheme/palette/feel switches;
+//! - typing a brand-new unseen string stays within single shape-miss budget
+//!   with `Pending::growths() == 0`, `over_reserve == 0`, `chunk_moves == 0`.
+
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
+
+use kui_core::input::{
+    Button as Pointer, Input, Key, Modifiers, NamedKey, Pending, Point, Stamp, Text as InputText,
+};
+use kui_core::layout::{EdgeInsets, Flex};
+use kui_core::node::NodeId;
+use kui_core::phase::{
+    BUILD, Body, Config, MEASURE, PAINT, PLACE, Phases, Rd, StateId, TextConfig, lane,
+};
+use kui_core::visits::Visits;
+use kui_counters::alloc::{Counting, Snapshot};
+use kui_records::{DeltaCapacity, FrameDelta};
+use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextStyle};
+use kui_widgets::feel::Recipe;
+use kui_widgets::theme::Srgb;
+use kui_widgets::{
+    Component, Feel, FeelId, FieldLens, FieldState, Finish, Palette, PaletteId, Part, Root, Scheme,
+    SchemeId, TextField, TextFieldBody, Theme, Themes, Token, Ui,
+};
+
+#[global_allocator]
+static ALLOC: Counting = Counting::untagged();
+
+const THEME: Theme = Theme::new(Scheme::DARK_TITANIUM, Palette::PERSIMMON, Feel::RUBBER);
+
+const SLATE: Scheme = Scheme::DARK_TITANIUM
+    .derive("field alloc slate")
+    .with(Token::TextStrong, Srgb::hex(0xf0_f4_f8));
+
+const TEAL: Palette = Palette::PERSIMMON
+    .derive("field alloc teal")
+    .with(Token::Accent, Srgb::hex(0x00_aa_99));
+
+static ALT_BAY: Recipe = Recipe {
+    radius: kui_core::paint::CornerRadii::all(4.0),
+    ..*Feel::RUBBER.recipe(Part::Bay, Finish::Neutral)
+};
+
+static ALT_FEEL: Feel = Feel::RUBBER
+    .derive("field alloc alt")
+    .part(Part::Bay, &ALT_BAY);
+
+const CAP: DeltaCapacity = DeltaCapacity {
+    arena_bytes: 256 << 10,
+    segments: 64,
+    runs: 256,
+    edits: 64,
+    ids: 128,
+};
+
+fn library() -> Arc<FontLibrary> {
+    static LIB: OnceLock<Arc<FontLibrary>> = OnceLock::new();
+    Arc::clone(LIB.get_or_init(|| Arc::new(kui_text::testing::plex_sans())))
+}
+
+fn allocations<R>(f: impl FnOnce() -> R) -> (u64, R) {
+    let before = Snapshot::now();
+    let out = f();
+    (Snapshot::now().since(before).allocs(), out)
+}
+
+kui_core::state! {
+    struct FormAllocState {
+        a: FieldState,
+        b: FieldState,
+    }
+}
+
+#[derive(PartialEq)]
+struct AllocScreen {
+    st: Option<StateId<FormAllocState>>,
+    style: StyleId,
+}
+
+impl Component for AllocScreen {
+    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        let st = self.st.expect("attached");
+        ui.padding(EdgeInsets::all(12.0), |ui| {
+            ui.column(Flex::column().gap(10.0), |ui| {
+                ui.add(
+                    TextField::of(st, |s| &s.a, |s| &mut s.a, self.style)
+                        .placeholder("Field A")
+                        .width(140.0),
+                );
+                ui.add(
+                    TextField::of(st, |s| &s.b, |s| &mut s.b, self.style)
+                        .placeholder("Field B")
+                        .width(140.0),
+                );
+            });
+        });
+    }
+}
+
+fn move_to(at: Point) -> Input {
+    Input::Move {
+        at,
+        stamp: Stamp::at(Instant::now()),
+    }
+}
+
+fn down(at: Point) -> Input {
+    Input::Down {
+        button: Pointer::Primary,
+        at,
+        modifiers: Modifiers::NONE,
+        stamp: Stamp::at(Instant::now()),
+    }
+}
+
+fn up(at: Point) -> Input {
+    Input::Up {
+        button: Pointer::Primary,
+        at,
+        modifiers: Modifiers::NONE,
+        stamp: Stamp::at(Instant::now()),
+    }
+}
+
+fn key(named: NamedKey, modifiers: Modifiers, pressed: bool) -> Input {
+    Input::Key {
+        key: Key::Named(named),
+        pressed,
+        repeat: false,
+        modifiers,
+        text: InputText::EMPTY,
+        stamp: Stamp::at(Instant::now()),
+    }
+}
+
+fn bounds_of(phases: &Phases, node: NodeId) -> [f32; 4] {
+    let nodes = phases.nodes();
+    let [_, _, width, height] = phases.rect(node).expect("rect");
+    let (mut x, mut y) = (0.0, 0.0);
+    let mut at = Some(node);
+    while let Some(id) = at {
+        let rect = phases.rect(id).expect("rect");
+        x += rect[0];
+        y += rect[1];
+        at = nodes.node(id).and_then(|n| n.parent());
+    }
+    [x, y, x + width, y + height]
+}
+
+fn nodes_of<B: Body>(phases: &Phases) -> Vec<NodeId> {
+    let nodes = phases.nodes();
+    let mut out = Vec::new();
+    let mut stack = vec![phases.root()];
+    while let Some(node) = stack.pop() {
+        if phases.body::<B>(node).is_some() {
+            out.push(node);
+        }
+        let kids: Vec<NodeId> = nodes.children(node).expect("mounted").iter().collect();
+        stack.extend(kids.into_iter().rev());
+    }
+    out
+}
+
+struct Rig {
+    phases: Phases,
+    delta: FrameDelta,
+    pending: Pending,
+    st: StateId<FormAllocState>,
+    themes: Themes,
+    slate: SchemeId,
+    teal: PaletteId,
+    alt: FeelId,
+}
+
+impl Rig {
+    fn new() -> Self {
+        let mut declared = DeclaredStyles::new();
+        let style = declared.declare(&TextStyle::default().font_size(14.0).max_lines(1));
+        let cfg = Config {
+            nodes: 128,
+            rows: 32,
+            ..Config::default()
+        }
+        .with_text(TextConfig::new(library(), declared));
+        let mut phases = Phases::new(cfg, || {}, Root::new(AllocScreen { st: None, style }));
+        phases.set_viewport(320, 180, 2.0);
+        let (st, themes, slate, teal, alt) = {
+            let mut lease = phases.lease();
+            let themes = THEME.install(&mut lease);
+            assert!(Root::<AllocScreen>::set_look(&mut lease, themes.look()));
+            let slate = themes.add_scheme(&mut lease, SLATE);
+            let teal = themes.add_palette(&mut lease, TEAL);
+            let alt = themes.add_feel(&mut lease, &ALT_FEEL);
+            let st = lease.insert_state(|cx| FormAllocState {
+                a: FieldState::with_capacity(cx, 128),
+                b: FieldState::with_capacity(cx, 128),
+            });
+            lease.update(st, |m, marks| {
+                let _ =
+                    m.a.set_text(marks, "Order-0123456789-ABCDEFGHIJKLMN-OPQRSTUVWXYZ");
+            });
+            let root = lease.root();
+            lease
+                .body_mut::<Root<AllocScreen>>(root)
+                .unwrap()
+                .component
+                .st = Some(st);
+            (st, themes, slate, teal, alt)
+        };
+        Self {
+            phases,
+            delta: FrameDelta::with_capacity(CAP),
+            pending: Pending::new(),
+            st,
+            themes,
+            slate,
+            teal,
+            alt,
+        }
+    }
+
+    fn frame(&mut self, full: bool) -> Visits {
+        self.delta.reset();
+        let before = self.phases.visits();
+        self.phases.frame(full, &mut self.delta);
+        self.phases.rehover(Instant::now());
+        self.phases.visits().since(before)
+    }
+
+    fn send(&mut self, inputs: &[Input]) -> Visits {
+        for &inp in inputs {
+            self.pending.push(inp);
+        }
+        self.phases.dispatch(&mut self.pending, Instant::now());
+        self.frame(false)
+    }
+
+    fn type_char(&mut self, ch: char) -> Visits {
+        let mut buf = [0u8; 4];
+        let s = ch.encode_utf8(&mut buf);
+        let t = self.pending.text(s);
+        let inp_d = Input::Key {
+            key: Key::Character(ch),
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+            text: t,
+            stamp: Stamp::at(Instant::now()),
+        };
+        let inp_u = Input::Key {
+            key: Key::Character(ch),
+            pressed: false,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+            text: InputText::EMPTY,
+            stamp: Stamp::at(Instant::now()),
+        };
+        self.send(&[inp_d, inp_u])
+    }
+    fn warm_up(&mut self, left_a: Point, right_a: Point, mid_b: Point, away: Point) {
+        for _ in 0..2 {
+            self.send(&[move_to(left_a), down(left_a), move_to(right_a), up(right_a)]);
+            self.send(&[
+                key(NamedKey::End, Modifiers::NONE, true),
+                key(NamedKey::End, Modifiers::NONE, false),
+            ]);
+            self.send(&[
+                key(NamedKey::Backspace, Modifiers::NONE, true),
+                key(NamedKey::Backspace, Modifiers::NONE, false),
+            ]);
+            self.type_char('Z');
+            self.send(&[
+                key(NamedKey::Home, Modifiers::NONE, true),
+                key(NamedKey::Home, Modifiers::NONE, false),
+            ]);
+            self.send(&[
+                key(NamedKey::ArrowRight, Modifiers::SHIFT, true),
+                key(NamedKey::ArrowRight, Modifiers::SHIFT, false),
+            ]);
+            self.send(&[
+                key(NamedKey::Tab, Modifiers::NONE, true),
+                key(NamedKey::Tab, Modifiers::NONE, false),
+            ]);
+            self.send(&[move_to(mid_b), down(mid_b), up(mid_b), move_to(away)]);
+            self.send(&[move_to(left_a), down(left_a), up(left_a)]);
+            self.themes.set_scheme(&mut self.phases.lease(), self.slate);
+            self.frame(false);
+            self.themes
+                .set_scheme(&mut self.phases.lease(), SchemeId::INSTALLED);
+            self.frame(false);
+            self.themes.set_palette(&mut self.phases.lease(), self.teal);
+            self.frame(false);
+            self.themes
+                .set_palette(&mut self.phases.lease(), PaletteId::INSTALLED);
+            self.frame(false);
+            self.themes.set_feel(&mut self.phases.lease(), self.alt);
+            self.frame(false);
+            self.themes
+                .set_feel(&mut self.phases.lease(), FeelId::INSTALLED);
+            self.frame(false);
+        }
+    }
+}
+
+#[test]
+fn the_counter_counts_a_planted_allocation() {
+    let (planted, ()) = allocations(|| drop(std::hint::black_box(Box::new(7_u64))));
+    assert_eq!(planted, 1);
+}
+
+#[test]
+fn warm_field_caret_selection_scroll_focus_and_cached_typing_allocate_nothing() {
+    let mut rig = Rig::new();
+    let (cold, _) = allocations(|| rig.frame(true));
+    assert!(cold > 0, "positive control: cold first frame must allocate");
+
+    let fields = nodes_of::<TextFieldBody<FieldLens<FormAllocState>>>(&rig.phases);
+    assert_eq!(fields.len(), 2);
+    let b_a = bounds_of(&rig.phases, fields[0]);
+    let b_b = bounds_of(&rig.phases, fields[1]);
+    let left_a = Point::new(b_a[0] + 18.0, 0.5 * (b_a[1] + b_a[3]));
+    let right_a = Point::new(b_a[2] - 12.0, 0.5 * (b_a[1] + b_a[3]));
+    let mid_b = Point::new(0.5 * (b_b[0] + b_b[2]), 0.5 * (b_b[1] + b_b[3]));
+    let away = Point::new(300.0, 170.0);
+
+    rig.warm_up(left_a, right_a, mid_b, away);
+
+    // Measure every warm steady interaction: strictly 0 allocations!
+    for (name, inputs) in [
+        ("hover field", vec![move_to(left_a)]),
+        ("click place caret", vec![down(left_a), up(left_a)]),
+        (
+            "drag select",
+            vec![down(left_a), move_to(right_a), up(right_a)],
+        ),
+        (
+            "end horizontal scroll right",
+            vec![
+                key(NamedKey::End, Modifiers::NONE, true),
+                key(NamedKey::End, Modifiers::NONE, false),
+            ],
+        ),
+        (
+            "home horizontal scroll left",
+            vec![
+                key(NamedKey::Home, Modifiers::NONE, true),
+                key(NamedKey::Home, Modifiers::NONE, false),
+            ],
+        ),
+        (
+            "word select extend",
+            vec![
+                key(
+                    NamedKey::ArrowRight,
+                    Modifiers::ALT | Modifiers::SHIFT,
+                    true,
+                ),
+                key(
+                    NamedKey::ArrowRight,
+                    Modifiers::ALT | Modifiers::SHIFT,
+                    false,
+                ),
+            ],
+        ),
+        (
+            "select all Cmd-A",
+            vec![
+                Input::Key {
+                    key: Key::Character('a'),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::SUPER,
+                    text: InputText::EMPTY,
+                    stamp: Stamp::at(Instant::now()),
+                },
+                Input::Key {
+                    key: Key::Character('a'),
+                    pressed: false,
+                    repeat: false,
+                    modifiers: Modifiers::SUPER,
+                    text: InputText::EMPTY,
+                    stamp: Stamp::at(Instant::now()),
+                },
+            ],
+        ),
+        (
+            "tab focus to field B",
+            vec![
+                key(NamedKey::Tab, Modifiers::NONE, true),
+                key(NamedKey::Tab, Modifiers::NONE, false),
+            ],
+        ),
+        (
+            "shift-tab focus back to field A",
+            vec![
+                key(NamedKey::Tab, Modifiers::SHIFT, true),
+                key(NamedKey::Tab, Modifiers::SHIFT, false),
+            ],
+        ),
+        (
+            "end before cached edit",
+            vec![
+                key(NamedKey::End, Modifiers::NONE, true),
+                key(NamedKey::End, Modifiers::NONE, false),
+            ],
+        ),
+        (
+            "backspace into cached string",
+            vec![
+                key(NamedKey::Backspace, Modifiers::NONE, true),
+                key(NamedKey::Backspace, Modifiers::NONE, false),
+            ],
+        ),
+    ] {
+        let (allocs, v) = allocations(|| rig.send(&inputs));
+        assert_eq!(allocs, 0, "{name} allocated {allocs}");
+        assert_eq!(v.lane(BUILD), 0, "{name} ran Build");
+        assert_eq!(v.lane(MEASURE), 0, "{name} ran Measure");
+        assert_eq!(v.lane(PLACE), 0, "{name} ran Place");
+    }
+
+    // Typing 'Z' back into pre-reserved capacity on already-shaped string: 0 allocations!
+    let (allocs_type_cached, v_type) = allocations(|| rig.type_char('Z'));
+    assert_eq!(
+        allocs_type_cached, 0,
+        "typing into pre-reserved capacity on cached shape must allocate 0"
+    );
+    assert_eq!(
+        [
+            v_type.lane(BUILD),
+            v_type.lane(MEASURE),
+            v_type.lane(PLACE),
+            v_type.lane(PAINT)
+        ],
+        [0, 0, 0, 1]
+    );
+
+    assert_switches_and_unseen_string(&mut rig);
+}
+
+fn assert_switches_and_unseen_string(rig: &mut Rig) {
+    // Warm scheme, palette, and feel switches: 0 allocations!
+    let (allocs, v) = allocations(|| {
+        rig.themes.set_scheme(&mut rig.phases.lease(), rig.slate);
+        rig.frame(false)
+    });
+    assert_eq!(allocs, 0, "warm scheme switch allocated");
+    assert_eq!(
+        [v.lane(BUILD), v.lane(MEASURE), v.lane(PLACE), v.lane(PAINT)],
+        [0, 0, 0, 0]
+    );
+
+    let (allocs, v) = allocations(|| {
+        rig.themes.set_palette(&mut rig.phases.lease(), rig.teal);
+        rig.frame(false)
+    });
+    assert_eq!(allocs, 0, "warm palette switch allocated");
+    assert_eq!(
+        [v.lane(BUILD), v.lane(MEASURE), v.lane(PLACE), v.lane(PAINT)],
+        [0, 0, 0, 0]
+    );
+
+    let (allocs, v) = allocations(|| {
+        rig.themes.set_feel(&mut rig.phases.lease(), rig.alt);
+        rig.frame(false)
+    });
+    assert_eq!(allocs, 0, "warm feel switch allocated");
+    assert!(v.lane(PAINT) >= 2);
+
+    // Brand-new unseen string: shapes exactly once (single shape-miss budget),
+    // 0 Pending growths, 0 over_reserve, 0 chunk_moves!
+    let shapes_before = rig.phases.text().unwrap().shape_invocations();
+    let (_, v_new) = allocations(|| rig.type_char('!'));
+    let shapes_after = rig.phases.text().unwrap().shape_invocations();
+    assert_eq!(
+        shapes_after - shapes_before,
+        1,
+        "typing a brand-new unseen string must invoke at most 1 shape miss"
+    );
+    assert_eq!(v_new.lane(MEASURE), 0);
+    assert_eq!(v_new.lane(PLACE), 0);
+    assert_eq!(rig.pending.growths(), 0);
+    assert_eq!(rig.phases.paint_stats().over_reserve, 0);
+    assert_eq!(rig.phases.paint_stats().chunk_moves, 0);
+    {
+        let lease = rig.phases.lease();
+        assert!(lease.state(rig.st).unwrap().a.text(&lease).ends_with("Z!"));
+    }
+}

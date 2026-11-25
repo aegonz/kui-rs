@@ -94,6 +94,7 @@ mod container;
 mod control;
 mod divider;
 pub mod feel;
+mod field;
 mod key;
 mod label;
 mod look;
@@ -139,6 +140,10 @@ pub use button::{Button, ButtonBody, Click, Interaction, Response};
 pub use container::{Container, GridLayout, Tracks};
 pub use divider::{Divider, DividerBody};
 pub use feel::{Feel, Finish, Part, PartDraw, Recipe, State, paint_part};
+pub use field::{
+    DEFAULT_FIELD_RESERVE, DEFAULT_FIELD_WIDTH, FieldAction, FieldLens, FieldSource, FieldState,
+    FieldValue, MIN_FIELD_HEIGHT, TextField, TextFieldBody,
+};
 #[doc(hidden)]
 pub use key::key_at;
 pub use label::{CellSource, DEFAULT_DYNAMIC_RESERVE, Label, LabelBody, LabelValue};
