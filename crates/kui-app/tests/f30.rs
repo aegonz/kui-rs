@@ -104,11 +104,12 @@ fn a_captured_frame_is_presented_in_the_harness_hub_and_read_by_no_report() {
         assert!(gap.abs_diff(period_ns) <= 1, "{gap} ns between presents");
     }
 
-    // End-to-end Ask 2 & Ask 6 on a drawing window (Metal adapter +
-    // CoreWindow + WindowLoop + WindowTimings):
-    // - opening max_drawable_px and DisplayChanged update at the same rate;
-    // - opening Full(FullDelta), incremental Damaged(rects), resize
-    //   Full(TargetChanged), and owed-repaint Identical all reach FrameTimings.
+    assert_drawn_render_outcomes_and_display_max_size(period_ns);
+}
+
+/// End-to-end Ask 2 & Ask 6 on a drawing window (Metal adapter + CoreWindow +
+/// WindowLoop + WindowTimings).
+fn assert_drawn_render_outcomes_and_display_max_size(period_ns: u64) {
     let small = kui_app::Viewport {
         width: 200,
         height: 120,
