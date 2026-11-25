@@ -1,6 +1,6 @@
 //! Draw-order layers, cached between frames.
 //!
-//! **Containers.** Every Affine or Scroll row is a container; a row's
+//! **Containers.** Every Affine, Scroll or Clip row is a container; a row's
 //! container is the nearest such row at or above it, or the root ([`ROOT`]:
 //! device pixels). A run's **footprint** is its bounds mapped into its
 //! container's units, grown by its device-pixel pad (in the container's
@@ -75,7 +75,7 @@ use crate::kinds::DRAWN;
 use crate::store::{BARRIER, PRun, PainterChanges, Rows, RunInfo, compose, map_box, viewport};
 
 const S: usize = DRAWN.len();
-/// The container of rows under no Affine or Scroll row: device pixels.
+/// The container of rows under no Affine, Scroll or Clip row: device pixels.
 pub(crate) const ROOT: u32 = u32::MAX;
 /// No group: a root group's parent.
 const NO_GROUP: u32 = u32::MAX;
@@ -221,7 +221,10 @@ fn apart(a: &Bounds, b: &Bounds) -> bool {
 }
 
 fn is_container(row: &RowLocal) -> bool {
-    matches!(row.row_kind(), Some(RowKind::Affine | RowKind::Scroll))
+    matches!(
+        row.row_kind(),
+        Some(RowKind::Affine | RowKind::Scroll | RowKind::Clip)
+    )
 }
 
 /// The smallest scale of an affine's linear part: its smallest singular
