@@ -22,9 +22,16 @@ fn check(runs: &[WorkloadRun], names: &[&str]) {
     for run in runs {
         assert_eq!((run.frames, run.published), (240, 240), "{run:?}");
         assert!(!run.advisory, "{run:?}");
-        // wgpu allocates on every frame (38 times today): a count of zero
-        // would mean the process counter is not counting.
-        assert!(run.thread_instructions > 0 && run.allocs > 0, "{run:?}");
+        // wgpu allocates on every frame that submits (38 times today): a count
+        // of zero would mean the process counter is not counting. Sub-pixel
+        // scroll workloads stay on the same whole device pixel and return
+        // `IdenticalComposite` without submitting, so they allocate nothing.
+        assert!(run.thread_instructions > 0, "{run:?}");
+        if run.workload.ends_with("_scroll_subpx") {
+            assert_eq!((run.allocs, run.alloc_bytes), (0, 0), "{run:?}");
+        } else {
+            assert!(run.allocs > 0, "{run:?}");
+        }
         // F-192 Part C: a render run carries its span, which holds every
         // measured frame (and the waits between them) on the frame thread,
         // and the process's other threads besides (the host and core runs,
@@ -62,6 +69,14 @@ fn a_render_run_reports_what_the_names_list() {
             "render/glyphs_turned_tick",
             "render/mixed_quads_glyphs_tick",
             "render/empty_full",
+            "render/rows_1k_scroll_1",
+            "render/rows_1k_scroll_subpx",
+            "render/rows_1k_pan_pane",
+            "render/rows_1k_whole",
+            "render/rows_4k_scroll_1",
+            "render/rows_4k_scroll_subpx",
+            "render/rows_4k_pan_pane",
+            "render/rows_4k_whole",
             "render/composite_only",
         ],
     );
@@ -92,7 +107,10 @@ fn the_binary_lists_and_measures_the_render_workloads() {
          render/list_flush_2k_resize\nrender/rrect_damaged_tick\nrender/lines_damaged_tick\n\
          render/list_2k_damaged_row\nrender/glyphs_tick\nrender/glyphs_turned_tick\n\
          render/mixed_quads_glyphs_tick\n\
-         render/empty_full\nrender/composite_only\n"
+         render/empty_full\n\
+         render/rows_1k_scroll_1\nrender/rows_1k_scroll_subpx\nrender/rows_1k_pan_pane\n\
+         render/rows_1k_whole\nrender/rows_4k_scroll_1\nrender/rows_4k_scroll_subpx\n\
+         render/rows_4k_pan_pane\nrender/rows_4k_whole\nrender/composite_only\n"
     );
     let _gpu = GPU
         .lock()

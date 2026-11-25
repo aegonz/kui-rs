@@ -18,6 +18,7 @@ pub mod lines;
 pub mod list;
 pub mod quads;
 pub mod quads_timed;
+pub mod rows;
 pub mod synthetic;
 
 /// Makes a grid scene, so a list of scenes builds each only when it runs.

@@ -118,6 +118,15 @@ pub enum Phase {
     TickRow,
     /// [`super::list::TICK_ROWS`] list rows on screen recoloured.
     TickRows,
+    /// Row-tree scene (`super::rows`): scroll pane 0 by 1.5 pt (3 px at 2×).
+    RowScroll1,
+    /// Row-tree scene (`super::rows`): sub-pixel scroll of pane 0 staying on
+    /// the same whole device pixel (`IdenticalComposite`).
+    RowScrollSubpx,
+    /// Row-tree scene (`super::rows`): pan pane 0's container by 1 pt (2 px).
+    RowPanPane,
+    /// Row-tree scene (`super::rows`): translate root row 0 by 1 pt (2 px).
+    RowWhole,
 }
 
 impl Phase {
@@ -137,6 +146,10 @@ impl Phase {
             Self::Reshape => "reshape",
             Self::TickRow => "tick_row",
             Self::TickRows => "tick_rows",
+            Self::RowScroll1 => "row_scroll_1",
+            Self::RowScrollSubpx => "row_scroll_subpx",
+            Self::RowPanPane => "row_pan_pane",
+            Self::RowWhole => "row_whole",
         }
     }
 }
@@ -296,7 +309,11 @@ impl QuadGrid {
             | Phase::MoveFlat
             | Phase::Reshape
             | Phase::TickRow
-            | Phase::TickRows => {}
+            | Phase::TickRows
+            | Phase::RowScroll1
+            | Phase::RowScrollSubpx
+            | Phase::RowPanPane
+            | Phase::RowWhole => {}
             Phase::Tick => {
                 for _ in 0..TICK_REWRITES {
                     let index = (self.step() % self.len() as u64) as usize;
