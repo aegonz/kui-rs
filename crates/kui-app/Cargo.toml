@@ -58,6 +58,8 @@ kui-oracle.workspace = true
 # The renderer's test-only reads: a frame that submits nothing leaves the
 # fence alone.
 kui-render = { workspace = true, features = ["testing"] }
+# End-to-end M1 widget tests (W2a scroll container pixel-exact proof).
+kui-widgets.workspace = true
 image.workspace = true
 
 # The covered-window proof minimizes and restores its own window through
