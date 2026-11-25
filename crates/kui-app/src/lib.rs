@@ -23,8 +23,8 @@
 //!
 //! With the `metrics` feature, `WindowCounts` reads a window's loop wakes,
 //! frames and ingest steps from another thread while it runs on screen
-//! (the `covered_feed` example), and [`CoreWindow::attach_timings`] plus
-//! [`CoreWindow::set_frame_probe`] expose per-frame [`WindowTimings`] and
+//! (the `covered_feed` example), and `CoreWindow::attach_timings` plus
+//! `CoreWindow::set_frame_probe` expose per-frame `WindowTimings` and
 //! UI-thread build hooks (the `theme_switch` example).
 //!
 //! kui-core and kui-host name no part of this crate
