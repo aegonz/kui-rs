@@ -127,6 +127,12 @@ pub struct CoreWindow {
     /// The counts other threads read (`metrics`).
     #[cfg(feature = "metrics")]
     counts: Arc<WindowCounts>,
+    /// Per-frame timings hub handed to `WindowLoop::with_timings` (`metrics`).
+    #[cfg(feature = "metrics")]
+    timings: Option<Arc<kui_host::metrics::window_timings::WindowTimings>>,
+    /// UI-thread hooks around [`UiCore::build`] (`metrics`).
+    #[cfg(feature = "metrics")]
+    probe: Option<FrameProbe>,
     /// Frames whose delta is marked overflowed after publish, as a fold
     /// past its budget marks it (a test plants them).
     #[cfg(feature = "testing")]
@@ -175,6 +181,31 @@ impl WindowCounts {
     pub fn ingests(&self) -> u64 {
         self.ingests.load(Ordering::Relaxed)
     }
+}
+
+/// Callback run on the UI thread at the start of each frame build (`metrics`).
+#[cfg(feature = "metrics")]
+pub type BeforeBuildFn = Box<dyn FnMut(&mut Lease<'_>, u64, Visits) + Send>;
+
+/// Callback run on the UI thread right after each frame build finishes (`metrics`).
+#[cfg(feature = "metrics")]
+pub type AfterBuildFn = Box<dyn FnMut(u64, Visits, bool) + Send>;
+
+/// UI-thread callbacks invoked around [`CoreWindow`]'s frame build (`metrics`).
+///
+/// Installed before the UI thread starts ([`CoreWindow::set_frame_probe`]), so
+/// an on-screen measurement example can run a lease action and read per-thread
+/// counters on the UI thread itself without affecting non-`metrics` builds.
+#[cfg(feature = "metrics")]
+pub struct FrameProbe {
+    /// Runs on the UI thread at the start of each build, before input dispatch
+    /// and `Phases::frame`, with a lease on the window, the frame id and the
+    /// cumulative visits before the build.
+    pub before: BeforeBuildFn,
+    /// Runs on the UI thread right after `CoreWindow::frame` finishes (phases,
+    /// renderer apply and render, and delta reset), with the frame id, the
+    /// cumulative visits after the build and whether the frame will present.
+    pub after: AfterBuildFn,
 }
 
 /// kui-core's cursor in winit's names.
@@ -511,6 +542,10 @@ impl CoreWindow {
                 frames: std::sync::atomic::AtomicU64::new(0),
                 ingests: std::sync::atomic::AtomicU64::new(0),
             }),
+            #[cfg(feature = "metrics")]
+            timings: None,
+            #[cfg(feature = "metrics")]
+            probe: None,
             #[cfg(feature = "testing")]
             overflows: 0,
             #[cfg(feature = "testing")]
@@ -522,6 +557,41 @@ impl CoreWindow {
     #[cfg(feature = "metrics")]
     pub fn counts(&self) -> Arc<WindowCounts> {
         Arc::clone(&self.counts)
+    }
+
+    /// Create and attach a frame-timings hub of `capacity` records for this
+    /// window (`metrics`). [`crate::run`] hands it to the window loop before
+    /// spawning the UI thread; recording never allocates after construction.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `capacity` is zero.
+    #[cfg(feature = "metrics")]
+    pub fn attach_timings(
+        &mut self,
+        capacity: usize,
+    ) -> Arc<kui_host::metrics::window_timings::WindowTimings> {
+        let timings = Arc::new(kui_host::metrics::window_timings::WindowTimings::new(
+            kui_host::window::WindowId::next(),
+            std::time::Duration::ZERO,
+            capacity,
+        ));
+        self.timings = Some(Arc::clone(&timings));
+        timings
+    }
+
+    /// Take the attached timings hub for [`crate::run`] (`metrics`).
+    #[cfg(feature = "metrics")]
+    pub(crate) fn take_timings(
+        &mut self,
+    ) -> Option<Arc<kui_host::metrics::window_timings::WindowTimings>> {
+        self.timings.take()
+    }
+
+    /// Install UI-thread callbacks around each frame build (`metrics`).
+    #[cfg(feature = "metrics")]
+    pub fn set_frame_probe(&mut self, probe: FrameProbe) {
+        self.probe = Some(probe);
     }
 
     /// This window, sending its cursor to the host through `calls`, once
@@ -973,8 +1043,23 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
     /// the frame runs: a handler's writes show in it.
     fn build(&mut self, frame: &FrameContext) -> BuildOutcome {
         self.now = frame.produce.info.now;
+        #[cfg(feature = "metrics")]
+        let mut probe = self.probe.take();
+        #[cfg(feature = "metrics")]
+        if let Some(p) = &mut probe {
+            let visits = self.phases.visits();
+            let mut lease = self.phases.lease();
+            (p.before)(&mut lease, frame.frame_id, visits);
+        }
         self.dispatch(self.now);
-        self.frame()
+        let present = self.frame();
+        #[cfg(feature = "metrics")]
+        if let Some(mut p) = probe {
+            let visits = self.phases.visits();
+            (p.after)(frame.frame_id, visits, present);
+            self.probe = Some(p);
+        }
+        present
     }
 
     /// Covered: every owned inbox and latest map is drained whole into its
