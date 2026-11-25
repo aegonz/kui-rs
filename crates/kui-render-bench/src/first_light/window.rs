@@ -1694,7 +1694,7 @@ impl FirstLight {
             "note": "[base, current] (thread_extended_info's pth_priority, pth_curpri) of the \
                 frame thread (the first census's taker) and of each kui-raster thread. A process \
                 launched under some hosts (Claude.app) runs at 31 whatever its QoS asks, the \
-                owner's launch at 47 (F-337): a read at 31 is pessimistic",
+                owner's launch at 47 (F-337; see `priority`, F-375): a read at 31 is pessimistic",
         })
     }
 

@@ -25,8 +25,10 @@
 //!   (threads that ended between the two, such as workers the pool
 //!   retired).
 //!
-//! Each census also reads every thread's base priority and the process's
-//! Darwin role, so a run says which priority it had ([`Priority`], F-375).
+//! Each census also reads every thread's base and current priority and the
+//! process's Darwin role, so a run says which priority it had ([`Priority`],
+//! F-375); [`Priorities`] pairs the frame thread's and each `kui-raster`
+//! thread's `[base, current]` for the glyph read.
 //! A process the agents launch has the default role and every thread at 31.
 //! The orchestrator's `at-owner-priority.sh` gives a process the UI-focal
 //! role: a census on a user-interactive thread (as kui-host's frame thread
@@ -71,7 +73,8 @@ pub struct ThreadTimes {
 ///
 /// A process launched under some hosts (Claude.app) runs its threads at
 /// base 31 whatever their QoS class asks for, where the owner's launch
-/// gives 47; a run at 31 reads late wakes the owner never sees (F-337).
+/// gives 47; a run at 31 reads late wakes the owner never sees (F-337;
+/// see [`Priority`] / `priority`, F-375).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Priorities {
     /// `[base, current]` of the thread with the frame thread's id.
