@@ -3546,14 +3546,14 @@ mod tests {
         let device = glyph_core::GlyphDevice::start(&shared).expect("the device's worker");
         let mut core = glyph_core(&shared, &device, &["--scene", "glyphs-scroll"]);
         let t0 = Instant::now();
-        let mut build = |id: u64| assert!(core.build(&frame(id, t0 + PERIOD * id as u32)));
+        let mut build = |id: u64| assert!(core.build(&frame(id, t0 + PERIOD * id as u32)).present);
         let rest = u64::from(FLING + SLOW) + 1;
         (1..=rest).for_each(&mut build);
         // The rest asks for no frame (one then only lands rasters) until
         // its end, which starts the flood; then the fling again.
         let ended = Instant::now() + REST + MS;
         assert_eq!(core.next_wake(ended), ControlFlow::Continue);
-        let mut build = |id: u64| assert!(core.build(&frame(id, t0 + PERIOD * id as u32)));
+        let mut build = |id: u64| assert!(core.build(&frame(id, t0 + PERIOD * id as u32)).present);
         (rest + 1..=rest + u64::from(FLOOD) + 1).for_each(&mut build);
         let glyphs = core.window.counters().glyphs;
         assert_eq!(
@@ -3673,7 +3673,7 @@ mod tests {
             })
         };
         // The first frame is FULL: no echo.
-        assert!(core.build(&frame(1, t0)));
+        assert!(core.build(&frame(1, t0)).present);
         assert_eq!(core.next_wake(t0), ControlFlow::Break, "no key, no frame");
         for id in 2..=9 {
             let at = t0 + PERIOD * id;
@@ -3681,7 +3681,7 @@ mod tests {
                 core.event(&press(at, false), at),
                 "the echo takes the press"
             );
-            assert!(core.build(&frame(u64::from(id), at)));
+            assert!(core.build(&frame(u64::from(id), at)).present);
             let g = core
                 .frames
                 .last()
@@ -3722,7 +3722,7 @@ mod tests {
         });
         assert!(!core.event(&release, at), "a release is no press");
         assert!(!core.event(&press(at, true), at), "a repeat is no press");
-        assert!(core.build(&frame(10, at)));
+        assert!(core.build(&frame(10, at)).present);
         let g = core
             .frames
             .last()
