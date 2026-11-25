@@ -1490,6 +1490,9 @@ impl Phases {
     /// over a new font library.
     pub fn relayout_all(&mut self) {
         self.layout.rescale = true;
+        if let Some(text) = self.text.as_deref_mut() {
+            text.slots.mark_reset();
+        }
         self.mark_roots();
     }
 
@@ -1581,7 +1584,8 @@ impl Phases {
             paint,
             ..
         } = &self.tree;
-        paint.replay(delta, table, rects, self.layout.scale);
+        let slots = self.text.as_deref().map(|text| &text.slots);
+        paint.replay(delta, table, rects, self.layout.scale, slots);
     }
 
     /// Re-run the Paint of every painting node that waits for none
@@ -1638,6 +1642,7 @@ impl Phases {
                 levels,
                 layout,
                 tree,
+                text,
                 ..
             } = self;
             let rd = Rd::new(
@@ -1649,7 +1654,16 @@ impl Phases {
                 node,
             );
             let unclean = memos.unclean_reads();
-            paint_call(tree, &rd, &mut queue, node, &mut *body, layout.scale, true);
+            paint_call(
+                tree,
+                &rd,
+                &mut queue,
+                node,
+                &mut *body,
+                layout.scale,
+                text.as_deref_mut(),
+                true,
+            );
             if !tree.paint.recheck(node) || memos.unclean_reads() != unclean || stale {
                 differ.push(node);
             }
@@ -1673,10 +1687,15 @@ impl Phases {
             || self.publish_waits()
     }
 
-    /// Whether the painter or the labels hold work for publish that no
-    /// lane bit names: Paint-class work.
+    /// Whether the painter, labels or glyph slot cache hold work for publish
+    /// (or recovery) that no lane bit names: Paint-class work.
     fn publish_waits(&self) -> bool {
-        self.tree.paint.has_pending() || self.tree.table.labels_pending()
+        self.tree.paint.has_pending()
+            || self.tree.table.labels_pending()
+            || self
+                .text
+                .as_deref()
+                .is_some_and(|text| text.slots.has_pending() || text.slots.needs_recovery())
     }
 
     /// The class of the work waiting: the pending sources' summaries, the
@@ -1741,7 +1760,8 @@ impl Phases {
             paint,
             ..
         } = &mut self.tree;
-        let published = paint.publish(delta, full, table, rects, self.layout.scale);
+        let slots = self.text.as_deref_mut().map(|text| &mut text.slots);
+        let published = paint.publish(delta, full, table, rects, self.layout.scale, slots);
         // Props and publish are the frame's only writers into the delta,
         // which comes in empty (the window resets it each frame): when
         // neither ran, it changes nothing, and it is not asked.
@@ -1779,8 +1799,15 @@ impl Phases {
                 // mount and move of the frame (a lease's, each Build's) is
                 // labelled by now. A published segment's new label is sent
                 // before any segment is written.
-                let Tree { table, paint, .. } = &mut self.tree;
+                let Tree {
+                    table, paint, work, ..
+                } = &mut self.tree;
                 table.label_pending(|id, label, change| paint.relabel(id, label, change));
+                if let Some(text) = self.text.as_deref_mut()
+                    && text.slots.begin_paint(self.layout.scale)
+                {
+                    paint.for_each_glyph_node(table, |table, id| dirty(table, work, id, PAINT));
+                }
                 if !self.layout.paint_moved.is_empty() {
                     self.paint_moves();
                 }
@@ -2304,6 +2331,7 @@ impl Phases {
             queue,
             visits,
             gone,
+            text,
             ..
         } = self;
         let log = &levels[0];
@@ -2352,7 +2380,15 @@ impl Phases {
         match lane {
             PAINT => {
                 let rd = Rd::new(rows, states, memos, prev, log, node);
-                paint_node(tree, &rd, queue, node, body, layout.scale);
+                paint_node(
+                    tree,
+                    &rd,
+                    queue,
+                    node,
+                    body,
+                    layout.scale,
+                    text.as_deref_mut(),
+                );
             }
             PROPS => {
                 let (own, origin) = tree
@@ -2642,6 +2678,7 @@ fn paint_node(
     node: NodeId,
     body: &mut dyn Body,
     scale: f32,
+    mut text: Option<&mut text::WindowText>,
 ) {
     // Only a planted table lists a node with no segment: a slot that keeps
     // its generation (`Mutant::GenerationStays`) passes a stale id on to
@@ -2679,11 +2716,12 @@ fn paint_node(
                 recheck: false,
                 entries,
                 scale,
+                text: text.as_deref_mut(),
             },
         );
     });
     if !kept {
-        paint_climbed(tree, rd, queue, node, body, scale);
+        paint_climbed(tree, rd, queue, node, body, scale, text);
     }
 }
 
@@ -2705,8 +2743,9 @@ fn paint_climbed(
     node: NodeId,
     body: &mut dyn Body,
     scale: f32,
+    text: Option<&mut text::WindowText>,
 ) {
-    paint_call(tree, rd, queue, node, body, scale, false);
+    paint_call(tree, rd, queue, node, body, scale, text, false);
     tree.paint.finish(node);
 }
 
@@ -2714,6 +2753,7 @@ fn paint_climbed(
 /// scratch at the node's spot; `recheck`: a test's re-check.
 #[allow(clippy::inline_always)]
 #[inline(always)]
+#[allow(clippy::too_many_arguments)]
 fn paint_call(
     tree: &mut Tree,
     rd: &Rd<'_, lane::Paint>,
@@ -2721,6 +2761,7 @@ fn paint_call(
     node: NodeId,
     body: &mut dyn Body,
     scale: f32,
+    text: Option<&mut text::WindowText>,
     recheck: bool,
 ) {
     let Tree {
@@ -2747,6 +2788,7 @@ fn paint_call(
             recheck,
             entries,
             scale,
+            text,
         },
     );
 }

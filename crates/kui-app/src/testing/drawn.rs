@@ -15,8 +15,8 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use kui_records::{
-    DeltaFlags, FrameDelta, KindId, Layer, LineRec, PaletteEntry, QuadRec, Record, RowIndex,
-    RowLocal, SegmentId,
+    DeltaFlags, FrameDelta, GlyphKeyBits, GlyphRec, KindId, Layer, LineRec, PaletteEntry, QuadRec,
+    Record, RowIndex, RowLocal, SegmentId,
 };
 
 /// One record, as its kind and bytes.
@@ -35,6 +35,9 @@ pub struct Seg {
     pub key: u64,
     /// Its records, in recording order.
     pub records: Vec<Rec>,
+    /// The bounds and pad of each given-bounds run (glyphs, series draws), in
+    /// recording order, as the delta carries them.
+    pub bounds: Vec<([f32; 4], f32)>,
 }
 
 /// What the last delta carried.
@@ -52,11 +55,16 @@ pub struct Last {
     pub rows: usize,
     /// Its palette writes.
     pub palette: usize,
+    /// Its glyph slot assignments.
+    pub slot_assigns: usize,
+    /// Whether `SLOTS_RESET` was set.
+    pub slot_reset: bool,
     /// It carried nothing.
     pub empty: bool,
 }
 
-/// The drawing side: segments by index, rows by index, the palette.
+/// The drawing side: segments by index, rows by index, the palette, and the
+/// window's glyph slot table.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Drawn {
     /// Live segments, by index.
@@ -65,6 +73,8 @@ pub struct Drawn {
     pub rows: BTreeMap<u32, RowLocal>,
     /// The palette's slots written.
     pub palette: Vec<PaletteEntry>,
+    /// Live glyph slot assignments, by slot index: `(generation, key)`.
+    pub slots: BTreeMap<u32, (u8, GlyphKeyBits)>,
     /// Deltas applied.
     pub deltas: u64,
 }
@@ -111,11 +121,30 @@ pub fn records_of(delta: &FrameDelta, write: &kui_records::SegmentWrite) -> Vec<
                     .iter()
                     .map(|line| (KindId::Line, bytemuck::bytes_of(line).to_vec())),
             );
+        } else if let Some(glyphs) = delta.run_records::<GlyphRec>(run) {
+            records.extend(
+                glyphs
+                    .iter()
+                    .map(|glyph| (KindId::Glyph, bytemuck::bytes_of(glyph).to_vec())),
+            );
         } else {
-            panic!("the oracle draws quads and lines, not {:?}", run.kind);
+            panic!(
+                "the oracle draws quads, lines and glyphs, not {:?}",
+                run.kind
+            );
         }
     }
     records
+}
+
+/// The bounds and pad of each given-bounds run of `write`, in recording order.
+pub fn bounds_of(delta: &FrameDelta, write: &kui_records::SegmentWrite) -> Vec<([f32; 4], f32)> {
+    delta
+        .runs_of(write)
+        .iter()
+        .filter(|run| matches!(run.kind, KindId::Glyph | KindId::SeriesDraw))
+        .map(|run| (run.bounds, run.pad))
+        .collect()
 }
 
 /// A record's bytes.
@@ -128,10 +157,18 @@ impl Drawn {
     pub fn apply(&mut self, delta: &FrameDelta) -> Last {
         self.deltas += 1;
         let full = delta.flags.contains(DeltaFlags::FULL);
+        let slot_reset = delta.flags.contains(DeltaFlags::SLOTS_RESET);
         if full {
             self.segments.clear();
             self.rows.clear();
             self.palette.clear();
+            self.slots.clear();
+        } else if slot_reset {
+            self.slots.clear();
+        }
+        for assign in delta.slot_assignments() {
+            self.slots
+                .insert(assign.slot.index(), (assign.slot.generation(), assign.key));
         }
         for &id in delta.removed() {
             if self
@@ -158,6 +195,7 @@ impl Drawn {
                     root_row: write.root_row,
                     key: write.order_key,
                     records: records_of(delta, write),
+                    bounds: bounds_of(delta, write),
                 },
             );
         }
@@ -178,6 +216,8 @@ impl Drawn {
             key_edits: delta.order_edits().len() + delta.rekeys().len(),
             rows: delta.rows().len(),
             palette: delta.palette_writes().len(),
+            slot_assigns: delta.slot_assignments().len(),
+            slot_reset,
             empty: delta.is_empty(),
         }
     }

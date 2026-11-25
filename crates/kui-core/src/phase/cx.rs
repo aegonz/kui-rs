@@ -6,16 +6,19 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::marker::PhantomData;
 
-use kui_records::{FrameDelta, GivenBounds, LineRec, Paint, PropId, QuadRec, RowIndex, flags};
+use kui_records::{
+    AA_PAD_PX, FrameDelta, GivenBounds, GlyphRec, LineRec, Paint, PropId, QuadRec, RowIndex,
+    SNAP_PAD_PX, flags,
+};
 use kui_text::StyleId;
-use kui_types::CornerRadii;
+use kui_types::{Align, Align2, CornerRadii};
 
 use super::edges::Fwd;
 use super::lane::{self, Lane};
 use super::measure::{self, Charge, Entry, Nest};
 use super::memo::{Env, Memo, Memos};
 use super::state::{State, States};
-use super::text::{self, TextSize};
+use super::text::{self, TextSize, WindowText};
 use super::{Body, MEASURE, PAINT, PROPS, StateId, Tree};
 use crate::cells::{Latest, Local, Rows, Shared, Words};
 use crate::layout::{Constraints, ParentData, Size, snap, text_px};
@@ -1163,6 +1166,9 @@ pub struct PaintCx<'a> {
     /// draws no text pays nothing for it (F-335).
     pub(crate) entries: &'a [Entry],
     pub(crate) scale: f32,
+    /// The window's text engine, glyph slot cache and format scratch, bundled
+    /// behind one pointer so non-text Paints pay nothing for it.
+    pub(crate) text: Option<&'a mut WindowText>,
 }
 
 impl PaintCx<'_> {
@@ -1427,6 +1433,164 @@ impl PaintCx<'_> {
         f(self);
         self.base = base;
         self.row = outer;
+    }
+
+    /// Draw `args` formatted in `style`, anchored at `at` (local points) by
+    /// `align` and tinted with `paint`.
+    ///
+    /// Formats into the window's reusable scratch buffer (zero allocations on
+    /// steady frames when the text is cached), shapes at the node's committed
+    /// max width in whole device pixels ([`Self::text_width_px`]) so it hits
+    /// Measure's shape, assigns each displayed glyph a window slot, and pushes
+    /// one snapped glyph run with [`ShapedText::ink`](kui_text::ShapedText::ink)
+    /// bounds padded by [`AA_PAD_PX`] + [`SNAP_PAD_PX`].
+    ///
+    /// Unmeasured nodes, empty strings, and blank text with no inked glyphs
+    /// draw nothing. `TextStyle::color`, `decoration`, and `align` are ignored:
+    /// tint comes from `paint`, anchor alignment from `align`, and decorations
+    /// are drawn by the body. An unknown style or a window with no text engine
+    /// draws nothing and counts
+    /// ([`TextEngine::unknown_styles`](kui_text::TextEngine::unknown_styles),
+    /// [`Phases::textless_paints`](super::Phases::textless_paints)); a debug
+    /// build stops at it.
+    ///
+    /// # Panics
+    ///
+    /// When a `Display` implementation returns an error (as `format!` does), or
+    /// in a debug build when `at` is non-finite, the window has no text engine,
+    /// or `style` is unknown.
+    pub fn text(
+        &mut self,
+        at: [f32; 2],
+        args: fmt::Arguments<'_>,
+        style: StyleId,
+        align: Align2,
+        paint: Paint,
+    ) {
+        if !self.measured() {
+            return;
+        }
+        if let Some(s) = args.as_str() {
+            self.text_str(at, s, style, align, paint);
+            return;
+        }
+        let Some(wt) = self.text.as_deref_mut() else {
+            self.note_textless();
+            return;
+        };
+        let mut scratch = std::mem::take(&mut wt.scratch);
+        scratch.clear();
+        fmt::Write::write_fmt(&mut scratch, args)
+            .expect("a Display implementation returned an error");
+        self.text_str(at, &scratch, style, align, paint);
+        if let Some(wt) = self.text.as_deref_mut() {
+            if scratch.capacity() > 4096 {
+                scratch = String::with_capacity(256);
+            }
+            wt.scratch = scratch;
+        }
+    }
+
+    /// [`Self::text`] for a string slice (no formatting).
+    ///
+    /// # Panics
+    ///
+    /// In a debug build when `at` is non-finite, the window has no text engine,
+    /// or `style` is unknown.
+    pub fn text_str(
+        &mut self,
+        at: [f32; 2],
+        text: &str,
+        style: StyleId,
+        align: Align2,
+        paint: Paint,
+    ) {
+        if !self.measured() || text.is_empty() {
+            return;
+        }
+        debug_assert!(
+            at[0].is_finite() && at[1].is_finite(),
+            "{:?} drew text at {at:?}: coordinates must be finite",
+            self.node
+        );
+        let max_px = self.text_width_px();
+        let scale = self.scale;
+        let base = self.base;
+        let row = self.row;
+        let recheck = self.recheck;
+        let node = self.node;
+        let Some(wt) = self.text.as_deref_mut() else {
+            self.note_textless();
+            return;
+        };
+        let WindowText { engine, slots, .. } = wt;
+        let Some(shaped) = engine.shape(text, style, max_px, scale) else {
+            debug_assert!(
+                false,
+                "{node:?} drew text in {style:?}, which the window's engine does not know"
+            );
+            return;
+        };
+        let Some([left, top, right, bottom]) = shaped.ink() else {
+            return;
+        };
+        let size = shaped.size();
+        let align_px = |coord: f32, extent_px: f32, axis: Align| -> i32 {
+            let p = if coord.is_finite() {
+                coord * scale
+            } else {
+                0.0
+            };
+            let shift = match axis {
+                Align::Min => 0.0,
+                Align::Center => extent_px * 0.5,
+                Align::Max => extent_px,
+            };
+            (p - shift + 0.5).floor() as i32
+        };
+        let base_x = (base[0] * scale).round() as i32;
+        let base_y = (base[1] * scale).round() as i32;
+        let origin_px = [
+            base_x + align_px(at[0], size.width, align.horizontal),
+            base_y + align_px(at[1], size.height, align.vertical),
+        ];
+        let bounds = [
+            (origin_px[0] + left) as f32 / scale,
+            (origin_px[1] + top) as f32 / scale,
+            (origin_px[0] + right) as f32 / scale,
+            (origin_px[1] + bottom) as f32 / scale,
+        ];
+        let displayed = shaped.displayed_runs();
+        let count: usize = displayed.iter().map(|run| run.located().len()).sum();
+        let glyphs = displayed
+            .iter()
+            .flat_map(|run| run.located())
+            .map(|(key, [gx, gy])| {
+                let slot = if recheck {
+                    slots.lookup_readonly(key)
+                } else {
+                    slots.slot(key)
+                };
+                let origin = [
+                    (origin_px[0] + gx) as f32 / scale,
+                    (origin_px[1] + gy) as f32 / scale,
+                ];
+                GlyphRec::new(origin, slot, paint, row).with_common_flags(flags::SNAP)
+            });
+        self.scratch
+            .push_glyph_run(row, bounds, AA_PAD_PX + SNAP_PAD_PX, count, glyphs);
+    }
+
+    #[cold]
+    fn note_textless(&mut self) {
+        debug_assert!(
+            false,
+            "{:?} drew text in a window with no text engine (Config::text)",
+            self.node
+        );
+        if !self.recheck {
+            self.scratch.textless += 1;
+        }
     }
 
     /// Whether the node is measured. An unmeasured node's size is 0, and

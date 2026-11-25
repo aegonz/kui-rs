@@ -2010,3 +2010,138 @@ fn paint_cx_committed_matches_on_kept_climbed_and_recheck_paths() {
     assert_eq!(snapshot(&w, measured_node), (true, expected_px, true, 3));
     assert_eq!(snapshot(&w, unmeasured_node), (false, None, true, 3));
 }
+
+struct SmallSlotLabel {
+    text: String,
+    style: kui_text::StyleId,
+}
+
+impl Body for SmallSlotLabel {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        cx.text(&self.text, self.style).size
+    }
+
+    fn paint(&mut self, _rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+        cx.text_str(
+            [0.0, 0.0],
+            &self.text,
+            self.style,
+            kui_types::Align2::LEFT_TOP,
+            kui_records::Paint::slot(1),
+        );
+    }
+}
+
+/// Full `LocalSlots` returns `SlotRef::NULL`, increments `SlotStats::full`,
+/// requests a recovery frame via `wants_frame()` / `DemandClass::Paint`, resets
+/// and reclaims dead glyphs on the next frame (`SLOTS_RESET`, generation 2),
+/// and never infinite-loops when one live frame genuinely exceeds capacity.
+#[test]
+fn full_glyph_slots_recover_once_and_never_loop() {
+    use kui_records::{DeltaFlags, FrameDelta, GlyphRec, SlotRef};
+    use kui_text::{DeclaredStyles, TextStyle};
+
+    let mut styles = DeclaredStyles::new();
+    let style = styles.declare(&TextStyle::default().font_size(14.0));
+    let fonts = std::sync::Arc::new(kui_text::testing::plex_sans());
+    let cfg = Config {
+        nodes: 16,
+        ..Config::default()
+    }
+    .with_text(TextConfig::new(fonts, styles));
+    let mut phases = Phases::new(cfg, || {}, ());
+    phases.set_glyph_slot_capacity(6);
+    phases.set_viewport(400, 200, 1.0);
+    let root = phases.root();
+    let leaf = phases
+        .lease()
+        .mount(
+            Some(root),
+            At::End,
+            painting(1),
+            SmallSlotLabel {
+                text: "ABCD".to_owned(),
+                style,
+            },
+        )
+        .unwrap();
+
+    let mut delta = FrameDelta::new();
+    // Frame 1: 4 distinct glyphs fit (slots 0..4, gen 1).
+    phases.frame(true, &mut delta);
+    assert_eq!(delta.slot_assignments().len(), 4);
+    assert_eq!(phases.slot_stats().unwrap().full, 0);
+    assert!(!phases.wants_frame());
+
+    // Frame 2: replace text with 4 new glyphs ("EFGH") — 2 fit (slots 4..6),
+    // 2 overflow -> SlotRef::NULL, recovery owed!
+    {
+        let mut lease = phases.lease();
+        lease.body_mut::<SmallSlotLabel>(leaf).unwrap().text = "EFGH".to_owned();
+        lease.dirty(leaf, LaneBits::from_bits(1 << MEASURE | 1 << PAINT));
+    }
+    delta.reset();
+    phases.frame(false, &mut delta);
+    let stats = phases.slot_stats().unwrap();
+    assert_eq!(stats.full, 2, "2 glyphs overflowed 6-slot table");
+    let seg = delta
+        .segments()
+        .iter()
+        .find(|s| s.id.index() == leaf.index())
+        .unwrap();
+    let glyphs = delta
+        .run_records::<GlyphRec>(&delta.runs_of(seg)[0])
+        .unwrap();
+    assert_eq!(glyphs.len(), 4);
+    assert!(glyphs[2..4].iter().all(|g| g.slot == SlotRef::NULL));
+    assert!(phases.wants_frame(), "recovery frame must be requested");
+    assert_eq!(phases.pending_class(), DemandClass::Paint);
+
+    // Frame 3: automatic recovery resets table (SLOTS_RESET, gen 2) and
+    // repaints leaf so all 4 live glyphs ("EFGH") fit cleanly with non-null slots!
+    delta.reset();
+    let frame = phases.frame(false, &mut delta);
+    assert!(frame.shown);
+    assert!(delta.flags.contains(DeltaFlags::SLOTS_RESET));
+    assert_eq!(delta.slot_assignments().len(), 4);
+    assert!(
+        delta
+            .slot_assignments()
+            .iter()
+            .all(|a| a.slot.generation() == 2)
+    );
+    let seg = delta
+        .segments()
+        .iter()
+        .find(|s| s.id.index() == leaf.index())
+        .unwrap();
+    let glyphs = delta
+        .run_records::<GlyphRec>(&delta.runs_of(seg)[0])
+        .unwrap();
+    assert!(glyphs.iter().all(|g| g.slot.generation() == 2));
+    assert!(
+        !phases.wants_frame(),
+        "settled after reclaiming dead glyphs"
+    );
+    assert_eq!(phases.recheck_paint(), []);
+
+    // Frame 4 + 5: screen genuinely has 8 distinct glyphs > capacity 6.
+    // Frame 4 overflows and owes one recovery; Frame 5 resets, still overflows,
+    // and MUST NOT arm another recovery (no infinite loop).
+    {
+        let mut lease = phases.lease();
+        lease.body_mut::<SmallSlotLabel>(leaf).unwrap().text = "ABCDEFGH".to_owned();
+        lease.dirty(leaf, LaneBits::from_bits(1 << MEASURE | 1 << PAINT));
+    }
+    delta.reset();
+    phases.frame(false, &mut delta);
+    assert!(phases.wants_frame(), "first overflow asks for one recovery");
+    delta.reset();
+    phases.frame(false, &mut delta);
+    assert!(delta.flags.contains(DeltaFlags::SLOTS_RESET));
+    assert!(
+        !phases.wants_frame(),
+        "must not infinite-loop past live capacity"
+    );
+    assert_eq!(phases.recheck_paint(), []);
+}
