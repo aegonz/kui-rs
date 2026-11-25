@@ -8,9 +8,9 @@ use std::marker::PhantomData;
 
 use kui_records::{
     AA_PAD_PX, FrameDelta, GivenBounds, GlyphRec, LineRec, Paint, PropId, QuadRec, RowIndex,
-    SNAP_PAD_PX, flags,
+    SNAP_PAD_PX, SlotRef, flags,
 };
-use kui_text::StyleId;
+use kui_text::{GlyphPlace, StyleId};
 use kui_types::{Align, Align2, CornerRadii};
 
 use super::edges::Fwd;
@@ -26,6 +26,7 @@ use crate::node::{
     LaneBits, MountSpec, NodeError, NodeFlags, NodeId, NodeRef, NodeRows, NodeTable, RecordReserve,
     Unmounted,
 };
+use crate::numeric::{MAX_NUM_BYTES, Num};
 use crate::paint::{Border, Scratch, Shadow};
 use crate::slots::At;
 use crate::visits::Visits;
@@ -983,6 +984,40 @@ impl MeasureCx<'_> {
         size
     }
 
+    /// Measure `v` formatted as a numeric value in `style` at the window's
+    /// scale: uses TL4's [`NumericFace`](kui_text::NumericFace) table (0
+    /// shapes, 0 allocations, 0 atomics once landed, with 1x integer digit
+    /// pitch when `scale < 1.5 && font_size * scale <= 24`) and falls back to
+    /// unbounded shaping (`max_width = None`) before the table lands, for a
+    /// non-numeric/wrapping style, or for a rejected byte — matching
+    /// [`PaintCx::numeric`].
+    ///
+    /// An unknown style, or a window with no text engine, measures
+    /// [`TextSize::NONE`] and is counted
+    /// ([`TextEngine::unknown_styles`](kui_text::TextEngine::unknown_styles),
+    /// [`Phases::textless_measures`](super::Phases::textless_measures)); a
+    /// debug build stops at it.
+    pub fn numeric(&mut self, v: Num, style: StyleId) -> TextSize {
+        let scale = self.nest.layout.scale;
+        debug_assert!(
+            self.nest.text.is_some(),
+            "{:?} measured numeric text in a window with no text engine (Config::text)",
+            self.node
+        );
+        let Some(engine) = self.nest.text.as_deref_mut() else {
+            self.nest.layout.textless += 1;
+            return TextSize::NONE;
+        };
+        let buf = v.format();
+        let size = text::measure_numeric(engine, buf.as_str(), style, scale);
+        debug_assert!(
+            size.is_some(),
+            "{:?} measured numeric text in {style:?}, which the window's engine does not know",
+            self.node
+        );
+        size.unwrap_or(TextSize::NONE)
+    }
+
     /// The stack rule, every body's default measure: each child is
     /// measured under the loosened constraints, and the size is the
     /// largest child's on each side, constrained (`min` with no child).
@@ -1514,6 +1549,132 @@ impl PaintCx<'_> {
             self.node
         );
         let max_px = self.text_width_px();
+        self.text_str_with_width(at, text, style, max_px, align, paint);
+    }
+
+    /// Draw `v` formatted in `style`, anchored at `at` (local points) by
+    /// `align` and tinted with `paint`.
+    ///
+    /// Formats into a fixed-capacity stack buffer (zero heap allocations) and,
+    /// once `style`'s TL4 [`NumericFace`](kui_text::NumericFace) table has
+    /// landed, places glyphs directly from the table with zero shapes, zero
+    /// allocations, zero locks, zero clocks, and zero atomics per changed
+    /// value. At `scale < 1.5 && font_size * scale <= 24`, glyph advances snap
+    /// to whole device pixels for uniform 1x digit pitch and a single raster
+    /// per digit; at `1.5x` and above (or above 24 px), placement matches
+    /// unbounded [`Self::text_str`] bit-for-bit.
+    ///
+    /// Run bounds use the measured raster ink envelope across the numeric
+    /// face's accepted alphabet so equal-width digit ticks keep identical
+    /// bounds (`same_shape`). Before the table lands, for non-numeric or
+    /// wrapping styles, or for a rejected byte, falls back to unbounded
+    /// shaping (`max_width = None`), matching [`MeasureCx::numeric`].
+    ///
+    /// # Panics
+    ///
+    /// In a debug build when `at` is non-finite, the window has no text engine,
+    /// or `style` is unknown.
+    #[inline(never)]
+    pub fn numeric(&mut self, at: [f32; 2], v: Num, style: StyleId, align: Align2, paint: Paint) {
+        if !self.measured() {
+            return;
+        }
+        debug_assert!(
+            at[0].is_finite() && at[1].is_finite(),
+            "{:?} drew numeric text at {at:?}: coordinates must be finite",
+            self.node
+        );
+        let buf = v.format();
+        let bytes = buf.as_bytes();
+        if bytes.is_empty() {
+            return;
+        }
+        let scale = self.scale;
+        let base = self.base;
+        let row = self.row;
+        let recheck = self.recheck;
+        let node = self.node;
+        let Some(wt) = self.text.as_deref_mut() else {
+            self.note_textless();
+            return;
+        };
+        let Some((text_style, table)) = text::resolve_numeric(&mut wt.engine, style) else {
+            debug_assert!(
+                false,
+                "{node:?} drew numeric text in {style:?}, which the window's engine does not know"
+            );
+            return;
+        };
+        if let Some(table) = table
+            && table.accepted != 0
+        {
+            let mut placed = [GlyphPlace::default(); MAX_NUM_BYTES];
+            if let Some(info) = text::place_numeric(&table, bytes, &text_style, scale, &mut placed)
+            {
+                if bytes.iter().all(|&b| b == b' ') {
+                    return;
+                }
+                let Some(envelope) =
+                    wt.numeric_ink_envelope(style, &table, info.device_size, scale)
+                else {
+                    return;
+                };
+                let origin_px =
+                    anchor_origin_px(base, at, [info.width_px, info.height_px], align, scale);
+                let mut positions = [[0_i32; 2]; MAX_NUM_BYTES];
+                let mut assigned = [SlotRef::NULL; MAX_NUM_BYTES];
+                let mut span = [i32::MAX, i32::MAX, i32::MIN, i32::MIN];
+                let slots = &mut wt.slots;
+                for ((place, pos_out), slot_out) in placed[..info.len]
+                    .iter()
+                    .zip(&mut positions[..info.len])
+                    .zip(&mut assigned[..info.len])
+                {
+                    let (key, [gx, gy]) = table.locate(place, info.device_size, scale, info.line_y);
+                    *slot_out = if recheck {
+                        slots.lookup_readonly(key)
+                    } else {
+                        slots.slot(key)
+                    };
+                    *pos_out = [gx, gy];
+                    span[0] = span[0].min(gx);
+                    span[1] = span[1].min(gy);
+                    span[2] = span[2].max(gx);
+                    span[3] = span[3].max(gy);
+                }
+                let bounds = [
+                    (origin_px[0] + span[0] + envelope[0]) as f32 / scale,
+                    (origin_px[1] + span[1] + envelope[1]) as f32 / scale,
+                    (origin_px[0] + span[2] + envelope[2]) as f32 / scale,
+                    (origin_px[1] + span[3] + envelope[3]) as f32 / scale,
+                ];
+                let glyphs = positions[..info.len].iter().zip(&assigned[..info.len]).map(
+                    |(&[gx, gy], &slot)| {
+                        let origin = [
+                            (origin_px[0] + gx) as f32 / scale,
+                            (origin_px[1] + gy) as f32 / scale,
+                        ];
+                        GlyphRec::new(origin, slot, paint, row).with_common_flags(flags::SNAP)
+                    },
+                );
+                self.scratch
+                    .push_glyph_run(row, bounds, AA_PAD_PX + SNAP_PAD_PX, info.len, glyphs);
+                return;
+            }
+        }
+        // Fallback: unbounded shape (`max_px = None`), matching `MeasureCx::numeric`.
+        self.text_str_with_width(at, buf.as_str(), style, None, align, paint);
+    }
+
+    fn text_str_with_width(
+        &mut self,
+        at: [f32; 2],
+        text: &str,
+        style: StyleId,
+        max_px: Option<u32>,
+        align: Align2,
+        paint: Paint,
+    ) {
         let scale = self.scale;
         let base = self.base;
         let row = self.row;
@@ -1535,25 +1696,7 @@ impl PaintCx<'_> {
             return;
         };
         let size = shaped.size();
-        let align_px = |coord: f32, extent_px: f32, axis: Align| -> i32 {
-            let p = if coord.is_finite() {
-                coord * scale
-            } else {
-                0.0
-            };
-            let shift = match axis {
-                Align::Min => 0.0,
-                Align::Center => extent_px * 0.5,
-                Align::Max => extent_px,
-            };
-            (p - shift + 0.5).floor() as i32
-        };
-        let base_x = (base[0] * scale).round() as i32;
-        let base_y = (base[1] * scale).round() as i32;
-        let origin_px = [
-            base_x + align_px(at[0], size.width, align.horizontal),
-            base_y + align_px(at[1], size.height, align.vertical),
-        ];
+        let origin_px = anchor_origin_px(base, at, [size.width, size.height], align, scale);
         let bounds = [
             (origin_px[0] + left) as f32 / scale,
             (origin_px[1] + top) as f32 / scale,
@@ -1672,4 +1815,35 @@ impl SemanticsCx {
     pub const fn node(&self) -> NodeId {
         self.node
     }
+}
+
+/// Whole-device-pixel run origin for `at` (local points) anchored by `align`
+/// against `extent_px` (device pixels), offset by `base` (segment-root points).
+#[inline]
+fn anchor_origin_px(
+    base: [f32; 2],
+    at: [f32; 2],
+    extent_px: [f32; 2],
+    align: Align2,
+    scale: f32,
+) -> [i32; 2] {
+    let align_axis = |coord: f32, extent: f32, axis: Align| -> i32 {
+        let p = if coord.is_finite() {
+            coord * scale
+        } else {
+            0.0
+        };
+        let shift = match axis {
+            Align::Min => 0.0,
+            Align::Center => extent * 0.5,
+            Align::Max => extent,
+        };
+        (p - shift + 0.5).floor() as i32
+    };
+    let base_x = (base[0] * scale).round() as i32;
+    let base_y = (base[1] * scale).round() as i32;
+    [
+        base_x + align_axis(at[0], extent_px[0], align.horizontal),
+        base_y + align_axis(at[1], extent_px[1], align.vertical),
+    ]
 }
