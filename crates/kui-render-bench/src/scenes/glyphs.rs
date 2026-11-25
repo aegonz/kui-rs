@@ -208,9 +208,13 @@ impl RasterSource for LabelRasters {
 #[derive(Debug, Clone)]
 pub struct GlyphLabels {
     style: GlyphStyle,
-    /// The rasters as a source gives them: the quads' boxes.
+    /// The rasters as a source gives them: the quads' boxes and the glyph
+    /// runs' ink bounds (the worker's 1-texel empty border draws no ink,
+    /// and its 0.5-texel transformed filter reach stays inside `AA_PAD_PX`,
+    /// keeping the 80 rows' footprints disjoint).
     rasters: Vec<Raster>,
-    /// The same, as the heap holds them: what the glyphs draw.
+    /// The same, as the heap holds them (padded with a 1-texel empty
+    /// border): what the GPU shades.
     placed: Vec<Raster>,
     /// Each label's glyphs, by raster.
     labels: Vec<[u8; GLYPHS]>,
@@ -291,7 +295,7 @@ impl GlyphLabels {
             let mut bounds = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
             let glyphs: [GlyphRec; GLYPHS] = std::array::from_fn(|k| {
                 let (n, origin) = (usize::from(self.labels[index][k]), Self::origin(index, k));
-                let b = self.placed[n].rect(origin);
+                let b = self.rasters[n].rect(origin);
                 bounds = [
                     bounds[0].min(b[0]),
                     bounds[1].min(b[1]),
