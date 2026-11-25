@@ -312,7 +312,7 @@ impl Core {
             },
             pace: None,
         };
-        UiCore::<()>::build(&mut self.core, &frame)
+        UiCore::<()>::build(&mut self.core, &frame).present
     }
 
     fn dispatches(&self) -> u64 {

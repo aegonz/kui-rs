@@ -7,10 +7,10 @@
 
 use std::time::Instant;
 
-use kui_frame::timings::FrameTimings;
+use kui_frame::timings::{FrameTimings, RenderOutcome};
 use kui_frame::{ControlFlow, PaceReading, PaceStart, Pacer, SlotOutcome};
 
-use super::window_loop::{FrameContext, PaceNote, UiCore};
+use super::window_loop::{BuildOutcome, FrameContext, PaceNote, UiCore};
 use crate::event::WindowEvent;
 
 /// A core that draws nothing and counts what the loop asked of it.
@@ -32,6 +32,7 @@ pub struct StubCore {
     notes: bool,
     next_wake: ControlFlow,
     clean: bool,
+    render_outcome: Option<RenderOutcome>,
     finished: bool,
 }
 
@@ -59,6 +60,7 @@ impl StubCore {
             notes: true,
             next_wake: ControlFlow::Break,
             clean: false,
+            render_outcome: None,
             finished: false,
         }
     }
@@ -75,6 +77,11 @@ impl StubCore {
     /// presents nothing.
     pub const fn set_clean(&mut self, clean: bool) {
         self.clean = clean;
+    }
+
+    /// Report `outcome` from [`UiCore::build`] into [`FrameTimings::render_outcome`].
+    pub const fn set_render_outcome(&mut self, outcome: Option<RenderOutcome>) {
+        self.render_outcome = outcome;
     }
 
     /// Ask for frames of the core's own accord: `Continue` for one every
@@ -157,10 +164,10 @@ impl<T> UiCore<T> for StubCore {
         self.next_wake
     }
 
-    fn build(&mut self, frame: &FrameContext) -> bool {
+    fn build(&mut self, frame: &FrameContext) -> BuildOutcome {
         self.built += 1;
         self.last_pace = frame.pace;
-        !self.clean
+        BuildOutcome::new(!self.clean, self.render_outcome)
     }
 
     fn ingest(&mut self, _now: Instant) {

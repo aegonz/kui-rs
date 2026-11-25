@@ -90,6 +90,7 @@ use std::time::{Duration, Instant};
 
 use kui_frame::link_thread::LinkControl;
 use kui_frame::timings::{FrameOutcome, FrameStage, FrameTimings, instant_from_stamp_ns, stamp_ns};
+pub use kui_frame::timings::{FullRenderReason, RenderOutcome};
 use kui_frame::{
     ActivityState, Clock, ControlFlow, Decision, FrameDemand, FrameScheduler, GpuTerm, JoinedCosts,
     LATCH_RESERVE, Lane, MIN_STAGE_COST_SAMPLES, PaceCounts, PaceDecision, PaceDisplay, PacePath,
@@ -123,9 +124,12 @@ pub trait UiCore<T = SurfaceFrame>: Send + 'static {
         ControlFlow::Break
     }
 
-    /// Build the frame the scheduler asked for. Returns `false` when it
-    /// shows nothing new: the loop then presents nothing.
-    fn build(&mut self, frame: &FrameContext) -> bool;
+    /// Build the frame the scheduler asked for. Returns whether the loop
+    /// should acquire and present it, together with what the core's renderer
+    /// drew into its retained target ([`BuildOutcome`], stored in
+    /// [`FrameTimings::render_outcome`]). When `present` is `false`, the loop
+    /// presents nothing and abandons any paced target.
+    fn build(&mut self, frame: &FrameContext) -> BuildOutcome;
 
     /// The window is covered and builds no frame: take what the core's
     /// producers sent into its state at the loop's clock sample `now`,
@@ -176,6 +180,61 @@ pub trait UiCore<T = SurfaceFrame>: Send + 'static {
 
     /// The loop ends: the window closed or the host shut it down.
     fn finish(&mut self) {}
+}
+
+/// What [`UiCore::build`] did for a frame and whether the loop should acquire
+/// and present it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BuildOutcome {
+    /// `true` when the loop should acquire a drawable, call [`UiCore::encode`]
+    /// and present; `false` when nothing new needs to reach the glass.
+    pub present: bool,
+    /// What the core's renderer drew into its retained target, stored in
+    /// [`FrameTimings::render_outcome`], or `None` when the core does not
+    /// classify render outcomes.
+    pub render_outcome: Option<RenderOutcome>,
+}
+
+impl BuildOutcome {
+    /// Nothing to present, with no classified render outcome.
+    pub const SKIP: Self = Self {
+        present: false,
+        render_outcome: None,
+    };
+
+    /// Present the frame, with no classified render outcome.
+    pub const PRESENT: Self = Self {
+        present: true,
+        render_outcome: None,
+    };
+
+    /// Build outcome from `present` and `render_outcome`.
+    #[must_use]
+    pub const fn new(present: bool, render_outcome: Option<RenderOutcome>) -> Self {
+        Self {
+            present,
+            render_outcome,
+        }
+    }
+
+    /// Acquire and present this frame, recording `render_outcome` on
+    /// [`FrameTimings`].
+    #[must_use]
+    pub const fn present(render_outcome: Option<RenderOutcome>) -> Self {
+        Self {
+            present: true,
+            render_outcome,
+        }
+    }
+
+    /// Skip acquiring and presenting this frame, noting `render_outcome`.
+    #[must_use]
+    pub const fn skip(render_outcome: Option<RenderOutcome>) -> Self {
+        Self {
+            present: false,
+            render_outcome,
+        }
+    }
 }
 
 /// The frame the scheduler asked a core to build.
@@ -339,6 +398,9 @@ pub struct WindowLoopParts<U, P> {
     /// The window's display: `Some` paces every frame (module doc), `None`
     /// keeps the scheduler's slots until a [`WindowEvent::DisplayChanged`].
     pub display: Option<PaceDisplay>,
+    /// The screen's maximum drawable size in device pixels at window open,
+    /// when known; updated by [`WindowEvent::DisplayChanged`].
+    pub max_drawable_px: Option<(u32, u32)>,
 }
 
 /// The pacer's work estimate until frames are measured.
@@ -397,6 +459,7 @@ where
     /// The pacer's work estimate: each paced frame's start to its
     /// readiness for the present call.
     work: WorkEstimate,
+    max_drawable_px: Option<(u32, u32)>,
     #[cfg(feature = "metrics")]
     timings: Option<Arc<crate::metrics::window_timings::WindowTimings>>,
 }
@@ -449,6 +512,7 @@ where
             pacer: Pacer::new(),
             rest: RestDrawables::new(),
             work: WorkEstimate::new(PACED_WORK_SEED),
+            max_drawable_px: parts.max_drawable_px,
             #[cfg(feature = "metrics")]
             timings: None,
         };
@@ -456,6 +520,19 @@ where
             this.follow(display);
         }
         this
+    }
+
+    /// Set the screen's opening maximum drawable size in device pixels.
+    #[must_use]
+    pub const fn with_max_drawable_px(mut self, max_drawable_px: Option<(u32, u32)>) -> Self {
+        self.max_drawable_px = max_drawable_px;
+        self
+    }
+
+    /// The screen's maximum drawable size in device pixels as reported at open
+    /// or by the most recent [`WindowEvent::DisplayChanged`].
+    pub const fn max_drawable_px(&self) -> Option<(u32, u32)> {
+        self.max_drawable_px
     }
 
     /// Record the loop's frames in `timings` (`metrics`).
@@ -799,7 +876,13 @@ where
                     }
                 }
             }
-            WindowEvent::DisplayChanged { display } => self.follow(*display),
+            WindowEvent::DisplayChanged {
+                display,
+                max_drawable_px,
+            } => {
+                self.max_drawable_px = *max_drawable_px;
+                self.follow(*display);
+            }
             WindowEvent::PresentationChanged { presentation } => {
                 let full_screen = *presentation == WindowPresentation::Fullscreen;
                 if let Some(drawables) = self.rest.set_full_screen(full_screen) {
@@ -924,7 +1007,9 @@ where
             produce: *produce,
             pace,
         };
-        if !self.core.build(&context) {
+        let built = self.core.build(&context);
+        record.render_outcome = built.render_outcome;
+        if !built.present {
             // The pacer's target goes unused, and is not planned again.
             self.pacer.abandon();
             // A clean frame reports no `Completed`: the scheduler counts it
@@ -1845,6 +1930,7 @@ mod tests {
                     period: PERIOD,
                     occluded,
                     display,
+                    max_drawable_px: None,
                 },
                 Box::new(SharedClock(Arc::clone(&clock))),
             );
@@ -2132,7 +2218,10 @@ mod tests {
         rig.paced_frame(1.0);
         assert!(rig.window_loop.pacer.grid().anchor_ns().is_some());
         rig.events
-            .send(WindowEvent::DisplayChanged { display: LG })
+            .send(WindowEvent::DisplayChanged {
+                display: LG,
+                max_drawable_px: Some((3840, 2160)),
+            })
             .expect("queued");
         rig.settle();
         assert_eq!(rig.window_loop.presenter.drawables, [3, 2]);
@@ -2150,6 +2239,7 @@ mod tests {
                     period_ns: LG.period_ns + 5,
                     ..LG
                 },
+                max_drawable_px: Some((3840, 2160)),
             })
             .expect("queued");
         rig.settle();
@@ -2373,7 +2463,10 @@ mod tests {
         assert_eq!(control.window_loop.pacer.reserve().judge_rank(), 6);
         control
             .events
-            .send(WindowEvent::DisplayChanged { display: LG })
+            .send(WindowEvent::DisplayChanged {
+                display: LG,
+                max_drawable_px: None,
+            })
             .expect("queued");
         control.settle();
         assert_eq!(control.window_loop.pacer.display(), Some(LG));
@@ -2397,7 +2490,10 @@ mod tests {
         assert_eq!(ranked.window_loop.pacer.reserve().judge_rank(), 1);
         ranked
             .events
-            .send(WindowEvent::DisplayChanged { display: LG })
+            .send(WindowEvent::DisplayChanged {
+                display: LG,
+                max_drawable_px: None,
+            })
             .expect("queued");
         ranked
             .events
@@ -2594,7 +2690,10 @@ mod tests {
         rig.settle();
         assert_eq!(rig.window_loop.presenter.calls, [None]);
         rig.events
-            .send(WindowEvent::DisplayChanged { display: DELL })
+            .send(WindowEvent::DisplayChanged {
+                display: DELL,
+                max_drawable_px: None,
+            })
             .expect("queued");
         rig.settle();
         assert_eq!(rig.window_loop.presenter.drawables, [3]);
@@ -2986,7 +3085,10 @@ mod tests {
         );
 
         rig.events
-            .send(WindowEvent::DisplayChanged { display: DELL })
+            .send(WindowEvent::DisplayChanged {
+                display: DELL,
+                max_drawable_px: None,
+            })
             .expect("queued");
         rig.settle();
         let presented = &rig.window_loop.presented;
@@ -3227,5 +3329,304 @@ mod tests {
         assert_eq!(backoff.fail_first_frame(now, period), now, "owed once");
         assert!(backoff.take_due(now));
         assert_eq!(backoff.fail_first_frame(now, period), now + period);
+    }
+
+    /// A `DisplayChanged` event whose display id, kind and rate stay the same
+    /// while `max_drawable_px` changes updates the loop's and core's screen
+    /// size without resetting the pacer's learned grid or reconfiguring
+    /// drawables (R4 ask 2).
+    #[test]
+    fn display_changed_at_same_rate_updates_max_drawable_px_without_resetting_pacer() {
+        struct RecordingCore {
+            inner: StubCore,
+            seen_max: Vec<Option<(u32, u32)>>,
+            seen_outcomes: Vec<(u64, Option<RenderOutcome>)>,
+            scripted: Vec<BuildOutcome>,
+        }
+
+        impl UiCore<()> for RecordingCore {
+            fn event(&mut self, event: &WindowEvent, now: Instant) -> bool {
+                if let WindowEvent::DisplayChanged {
+                    max_drawable_px, ..
+                } = event
+                {
+                    self.seen_max.push(*max_drawable_px);
+                }
+                UiCore::<()>::event(&mut self.inner, event, now)
+            }
+
+            fn next_wake(&mut self, now: Instant) -> ControlFlow {
+                UiCore::<()>::next_wake(&mut self.inner, now)
+            }
+
+            fn build(&mut self, frame: &FrameContext) -> BuildOutcome {
+                let default = UiCore::<()>::build(&mut self.inner, frame);
+                if self.scripted.is_empty() {
+                    default
+                } else {
+                    self.scripted.remove(0)
+                }
+            }
+
+            fn encode(&mut self, target: &mut ()) {
+                UiCore::<()>::encode(&mut self.inner, target);
+            }
+
+            fn presented_call(&mut self, record: &FrameTimings) {
+                self.seen_outcomes
+                    .push((record.frame_id, record.render_outcome));
+                UiCore::<()>::presented_call(&mut self.inner, record);
+            }
+        }
+
+        kui_frame::timings::timing_epoch();
+        let clock = Arc::new(ManualClock::new(Instant::now()));
+        let link = Arc::new(Mutex::new(LinkLog::default()));
+        let wake = WakeSlot::new();
+        let (events, events_rx) =
+            create_window_channel(Arc::clone(&wake) as Arc<dyn crate::event::QueueWaker>);
+        let mut window_loop = WindowLoop::with_clock(
+            WindowLoopParts {
+                core: RecordingCore {
+                    inner: StubCore::new(),
+                    seen_max: Vec::new(),
+                    seen_outcomes: Vec::new(),
+                    scripted: Vec::new(),
+                },
+                presenter: FakePresenter {
+                    clock: Arc::clone(&clock),
+                    next_drawable: 1,
+                    fail: Vec::new(),
+                    slow_acquires: 0,
+                    sentinel: Duration::ZERO,
+                    configure: Duration::ZERO,
+                    configured: Vec::new(),
+                    leads: Vec::new(),
+                    presented: Vec::new(),
+                    readings: Vec::new(),
+                    calls: Vec::new(),
+                    drawables: Vec::new(),
+                    gpu_done: GpuDone::EMPTY,
+                    gpu_done_now: GpuDone::EMPTY,
+                    submits: Vec::new(),
+                },
+                wake: Arc::clone(&wake),
+                events: events_rx,
+                link: Box::new(FakeLink(Arc::clone(&link))),
+                period: PERIOD,
+                occluded: false,
+                display: Some(DELL),
+                max_drawable_px: Some((3840, 2160)),
+            },
+            Box::new(SharedClock(Arc::clone(&clock))),
+        );
+        assert_eq!(window_loop.max_drawable_px(), Some((3840, 2160)));
+        // Present one frame and anchor the pacer grid on DELL.
+        while window_loop.iterate() == Iteration::Again {}
+        let first = window_loop.core().inner.last_pace().expect("a paced frame");
+        window_loop.presenter.readings.push(DrawablePresented {
+            drawable_id: 1,
+            at: Some(at(first.target_ns)),
+            discarded: false,
+        });
+        while window_loop.iterate() == Iteration::Again {}
+        let anchor_before = window_loop.pacer.grid().anchor_ns();
+        assert!(anchor_before.is_some(), "pacer grid anchored");
+        assert_eq!(window_loop.presenter.drawables, [3]);
+
+        // Resolution/mode change at the same DELL rate: updates max_drawable_px
+        // on the loop and core without resetting the pacer grid or drawables.
+        events
+            .send(WindowEvent::DisplayChanged {
+                display: DELL,
+                max_drawable_px: Some((5120, 2880)),
+            })
+            .expect("queued");
+        while window_loop.iterate() == Iteration::Again {}
+        assert_eq!(window_loop.max_drawable_px(), Some((5120, 2880)));
+        assert_eq!(window_loop.core().seen_max, [Some((5120, 2880))]);
+        assert_eq!(
+            window_loop.pacer.grid().anchor_ns(),
+            anchor_before,
+            "same-rate mode change keeps the pacer grid"
+        );
+        assert_eq!(window_loop.presenter.drawables, [3], "no reconfigure");
+
+        // Moving to LG updates max_drawable_px and resets the pacer.
+        events
+            .send(WindowEvent::DisplayChanged {
+                display: LG,
+                max_drawable_px: Some((2560, 1440)),
+            })
+            .expect("queued");
+        while window_loop.iterate() == Iteration::Again {}
+        assert_eq!(window_loop.max_drawable_px(), Some((2560, 1440)));
+        assert_eq!(
+            window_loop.core().seen_max,
+            [Some((5120, 2880)), Some((2560, 1440))]
+        );
+        assert_eq!(window_loop.pacer.grid().anchor_ns(), None, "new display");
+        assert_eq!(window_loop.presenter.drawables, [3, 2]);
+    }
+
+    /// `UiCore::build`'s `RenderOutcome` is stored on `FrameTimings` and
+    /// reaches both `UiCore::presented_call` and (with `metrics`) the
+    /// `WindowTimings` ring, including skipped acquires, while `present: false`
+    /// presents and commits nothing (R4 ask 6).
+    #[test]
+    fn build_render_outcome_reaches_frame_timings_records() {
+        struct OutcomeCore {
+            scripted: Vec<BuildOutcome>,
+            seen: Vec<(u64, Option<RenderOutcome>)>,
+        }
+
+        impl UiCore<()> for OutcomeCore {
+            fn event(&mut self, _event: &WindowEvent, _now: Instant) -> bool {
+                true
+            }
+
+            fn build(&mut self, _frame: &FrameContext) -> BuildOutcome {
+                self.scripted.remove(0)
+            }
+
+            fn encode(&mut self, _target: &mut ()) {}
+
+            fn presented_call(&mut self, record: &FrameTimings) {
+                self.seen.push((record.frame_id, record.render_outcome));
+            }
+        }
+
+        kui_frame::timings::timing_epoch();
+        let clock = Arc::new(ManualClock::new(Instant::now()));
+        let link = Arc::new(Mutex::new(LinkLog::default()));
+        let wake = WakeSlot::new();
+        let (events, events_rx) =
+            create_window_channel(Arc::clone(&wake) as Arc<dyn crate::event::QueueWaker>);
+        let scripted = vec![
+            BuildOutcome::present(Some(RenderOutcome::Full(FullRenderReason::TargetChanged))),
+            BuildOutcome::present(Some(RenderOutcome::Damaged(3))),
+            BuildOutcome::present(Some(RenderOutcome::Identical)),
+            BuildOutcome::skip(Some(RenderOutcome::Identical)),
+            BuildOutcome::present(Some(RenderOutcome::Full(FullRenderReason::DamageOverflow))),
+        ];
+        #[cfg(feature = "metrics")]
+        let timings = Arc::new(crate::metrics::window_timings::WindowTimings::new(
+            crate::window::WindowId::next(),
+            PERIOD,
+            16,
+        ));
+        let window_loop = WindowLoop::with_clock(
+            WindowLoopParts {
+                core: OutcomeCore {
+                    scripted,
+                    seen: Vec::new(),
+                },
+                presenter: FakePresenter {
+                    clock: Arc::clone(&clock),
+                    next_drawable: 1,
+                    // Frame 5's acquire fails transiently; frames 1..3 succeed.
+                    fail: Vec::new(),
+                    slow_acquires: 0,
+                    sentinel: Duration::ZERO,
+                    configure: Duration::ZERO,
+                    configured: Vec::new(),
+                    leads: Vec::new(),
+                    presented: Vec::new(),
+                    readings: Vec::new(),
+                    calls: Vec::new(),
+                    drawables: Vec::new(),
+                    gpu_done: GpuDone::EMPTY,
+                    gpu_done_now: GpuDone::EMPTY,
+                    submits: Vec::new(),
+                },
+                wake: Arc::clone(&wake),
+                events: events_rx,
+                link: Box::new(FakeLink(Arc::clone(&link))),
+                period: PERIOD,
+                occluded: false,
+                display: None,
+                max_drawable_px: None,
+            },
+            Box::new(SharedClock(Arc::clone(&clock))),
+        );
+        #[cfg(feature = "metrics")]
+        let mut window_loop = window_loop.with_timings(Arc::clone(&timings));
+        #[cfg(not(feature = "metrics"))]
+        let mut window_loop = window_loop;
+
+        let step_pointer = |clock: &ManualClock,
+                            events: &WindowEventTx,
+                            wake: &WakeSlot,
+                            window_loop: &mut WindowLoop<OutcomeCore, FakePresenter>,
+                            x: f32| {
+            clock.advance(PERIOD);
+            let now = clock.now();
+            events
+                .send(WindowEvent::Input(InputEvent::MouseMoved {
+                    x,
+                    y: 0.0,
+                    timestamp: crate::input::EventTimestamp::new(now, now, 0),
+                }))
+                .expect("queued");
+            wake.tick(kui_frame::LinkTick {
+                timestamp: now,
+                target: now + PERIOD,
+                period: PERIOD,
+                native_period: PERIOD,
+            });
+            while window_loop.iterate() == Iteration::Again {}
+        };
+
+        // Frame 1: opening Full(TargetChanged).
+        while window_loop.iterate() == Iteration::Again {}
+        // Frame 2: Damaged(3).
+        step_pointer(&clock, &events, &wake, &mut window_loop, 1.0);
+        // Frame 3: Identical with present=true (composite-only owed repaint).
+        step_pointer(&clock, &events, &wake, &mut window_loop, 2.0);
+        // Frame 4: Identical with present=false (skipped build, no present).
+        step_pointer(&clock, &events, &wake, &mut window_loop, 3.0);
+        // Frame 5: Full(DamageOverflow) whose acquire fails transiently.
+        window_loop.presenter.fail = vec![SlotOutcome::AcquireTimeout];
+        step_pointer(&clock, &events, &wake, &mut window_loop, 4.0);
+
+        assert_eq!(
+            window_loop.core().seen,
+            [
+                (
+                    1,
+                    Some(RenderOutcome::Full(FullRenderReason::TargetChanged))
+                ),
+                (2, Some(RenderOutcome::Damaged(3))),
+                (3, Some(RenderOutcome::Identical)),
+            ],
+            "presented_call sees each presented frame's render_outcome"
+        );
+        #[cfg(feature = "metrics")]
+        {
+            let mut records = Vec::new();
+            timings.ring().latest(8, &mut records);
+            let summary: Vec<(u64, FrameOutcome, Option<RenderOutcome>)> = records
+                .iter()
+                .map(|r| (r.frame_id, r.outcome, r.render_outcome))
+                .collect();
+            assert_eq!(
+                summary,
+                [
+                    (
+                        1,
+                        FrameOutcome::Submitted,
+                        Some(RenderOutcome::Full(FullRenderReason::TargetChanged)),
+                    ),
+                    (2, FrameOutcome::Submitted, Some(RenderOutcome::Damaged(3))),
+                    (3, FrameOutcome::Submitted, Some(RenderOutcome::Identical)),
+                    (
+                        5,
+                        FrameOutcome::SkippedTransient,
+                        Some(RenderOutcome::Full(FullRenderReason::DamageOverflow)),
+                    ),
+                ],
+                "metrics ring keeps render_outcome for submitted and skipped frames, omitting frame 4"
+            );
+        }
     }
 }

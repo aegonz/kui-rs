@@ -40,6 +40,11 @@ pub struct DisplayInfo {
     /// Whether the display is built in, such as a laptop's panel
     /// (`CGDisplayIsBuiltin`). `false` off macOS.
     pub built_in: bool,
+    /// The screen's maximum drawable size in device pixels
+    /// (`NSScreen.frame.size * NSScreen.backingScaleFactor` on macOS, or
+    /// `MonitorHandle::size` off macOS). `None` when the platform reports no
+    /// positive finite size.
+    pub max_drawable_px: Option<(u32, u32)>,
 }
 
 impl DisplayInfo {
@@ -86,14 +91,15 @@ impl fmt::Display for DisplayInfo {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "DisplayInfo(name={:?} current={:?}mHz max={:?}mHz min_interval={:?} max_interval={:?} built_in={} high_refresh={})",
+            "DisplayInfo(name={:?} current={:?}mHz max={:?}mHz min_interval={:?} max_interval={:?} built_in={} high_refresh={} max_drawable_px={:?})",
             self.monitor_name,
             self.current_refresh_millihertz,
             self.max_refresh_millihertz,
             self.min_refresh_interval,
             self.max_refresh_interval,
             self.built_in,
-            self.is_high_refresh_capable()
+            self.is_high_refresh_capable(),
+            self.max_drawable_px,
         )
     }
 }
@@ -174,6 +180,14 @@ impl DisplayInfo {
         // The monitor's `native_id` is its `CGDirectDisplayID`; the binding
         // is safe and needs no thread.
         let built_in = objc2_core_graphics_03::CGDisplayIsBuiltin(monitor.native_id());
+        // On the main thread (`_mtm` above): the screen's logical frame times
+        // its backing scale factor (`NSScreen.backingScaleFactor`, read through
+        // winit's monitor handle) gives the largest Metal drawable a window on
+        // this screen can occupy, even under scaled display modes.
+        let frame = screen.frame();
+        let backing_scale = monitor.scale_factor();
+        let max_drawable_px =
+            screen_drawable_px(frame.size.width, frame.size.height, backing_scale);
 
         Some(Self {
             monitor_name,
@@ -182,8 +196,37 @@ impl DisplayInfo {
             min_refresh_interval: refresh_interval(shortest_s),
             max_refresh_interval: refresh_interval(longest_s),
             built_in,
+            max_drawable_px,
         })
     }
+}
+
+/// Convert a screen's frame size in points and its backing scale factor into
+/// maximum drawable pixels `(width, height)`, or `None` when any input is
+/// non-finite, non-positive, or overflows `u32`.
+#[cfg(any(test, target_os = "macos"))]
+fn screen_drawable_px(width_pt: f64, height_pt: f64, backing_scale: f64) -> Option<(u32, u32)> {
+    if !width_pt.is_finite()
+        || !height_pt.is_finite()
+        || !backing_scale.is_finite()
+        || width_pt <= 0.0
+        || height_pt <= 0.0
+        || backing_scale <= 0.0
+    {
+        return None;
+    }
+    let width = (width_pt * backing_scale).round();
+    let height = (height_pt * backing_scale).round();
+    if !width.is_finite()
+        || !height.is_finite()
+        || width < 1.0
+        || height < 1.0
+        || width > f64::from(u32::MAX)
+        || height > f64::from(u32::MAX)
+    {
+        return None;
+    }
+    Some((width as u32, height as u32))
 }
 
 /// An NSScreen refresh interval in seconds, when it is a duration a display
@@ -210,6 +253,9 @@ impl DisplayInfo {
             .video_modes()
             .map(|m| m.refresh_rate_millihertz())
             .max();
+        let size = monitor.size();
+        let max_drawable_px =
+            (size.width > 0 && size.height > 0).then_some((size.width, size.height));
         Some(Self {
             monitor_name,
             current_refresh_millihertz,
@@ -217,6 +263,7 @@ impl DisplayInfo {
             min_refresh_interval: None,
             max_refresh_interval: None,
             built_in: false,
+            max_drawable_px,
         })
     }
 }
@@ -270,6 +317,55 @@ impl WindowDisplay {
             kind,
         })
     }
+
+    /// The screen's maximum drawable size in device pixels, when known.
+    #[must_use]
+    pub const fn max_drawable_px(&self) -> Option<(u32, u32)> {
+        self.info.max_drawable_px
+    }
+
+    /// The pacer display paired with its maximum drawable size in device
+    /// pixels ([`DisplayTarget`]). `None` when the refresh period is unknown.
+    #[must_use]
+    pub fn display_target(&self) -> Option<DisplayTarget> {
+        Some(DisplayTarget {
+            display: self.pace_display()?,
+            max_drawable_px: self.info.max_drawable_px,
+        })
+    }
+}
+
+/// The display state a host tracks to decide whether to emit
+/// [`crate::event::WindowEvent::DisplayChanged`]: both the pacer's display
+/// identity/rate/kind and the screen's maximum drawable pixel size, so a
+/// resolution or scale change at the same refresh rate still fires the event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DisplayTarget {
+    /// The display as the pacer reads it.
+    pub display: kui_frame::PaceDisplay,
+    /// The screen's maximum drawable size in device pixels, when known.
+    pub max_drawable_px: Option<(u32, u32)>,
+}
+
+impl DisplayTarget {
+    /// Compare `current` against `last`; when `current` is `Some` and differs
+    /// in display id, refresh rate/kind, or `max_drawable_px`, update `last`
+    /// and return the [`crate::event::WindowEvent::DisplayChanged`] to send.
+    /// A `None` reading leaves `last` unchanged and returns `None`.
+    pub fn update(
+        last: &mut Option<Self>,
+        current: Option<Self>,
+    ) -> Option<crate::event::WindowEvent> {
+        let next = current?;
+        if *last == Some(next) {
+            return None;
+        }
+        *last = Some(next);
+        Some(crate::event::WindowEvent::DisplayChanged {
+            display: next.display,
+            max_drawable_px: next.max_drawable_px,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -286,6 +382,7 @@ mod tests {
             min_refresh_interval: Some(Duration::from_secs(1) / max_hz),
             max_refresh_interval: Some(Duration::from_secs(1) / min_hz),
             built_in,
+            max_drawable_px: Some((3024, 1964)),
         }
     }
 
@@ -299,6 +396,7 @@ mod tests {
             min_refresh_interval: None,
             max_refresh_interval: None,
             built_in: false,
+            max_drawable_px: None,
         }
     }
 
@@ -383,5 +481,85 @@ mod tests {
             Some((1, RefreshKind::Adaptive, 2))
         );
         assert_eq!(on(4, rate_only(None)).pace_display(), None);
+    }
+
+    /// Screen drawable size multiplies the screen frame in points by the
+    /// backing scale factor (handling scaled Retina modes) and rejects zero,
+    /// negative, non-finite, or overflowing values.
+    #[test]
+    fn screen_drawable_px_multiplies_frame_by_backing_scale_and_rejects_invalid_values() {
+        // Built-in 14" Retina panel: 1512x982 pt at 2x -> 3024x1964 px.
+        assert_eq!(screen_drawable_px(1512.0, 982.0, 2.0), Some((3024, 1964)));
+        // Scaled external ("Looks like 2560x1440" at 2x -> 5120x2880 backing).
+        assert_eq!(screen_drawable_px(2560.0, 1440.0, 2.0), Some((5120, 2880)));
+        // 1x native 4K and fractional 1.5x scaling.
+        assert_eq!(screen_drawable_px(3840.0, 2160.0, 1.0), Some((3840, 2160)));
+        assert_eq!(screen_drawable_px(1280.0, 720.0, 1.5), Some((1920, 1080)));
+        // Reject zero, negative, NaN, infinity, and u32 overflow.
+        assert_eq!(screen_drawable_px(0.0, 982.0, 2.0), None);
+        assert_eq!(screen_drawable_px(1512.0, 0.0, 2.0), None);
+        assert_eq!(screen_drawable_px(1512.0, 982.0, 0.0), None);
+        assert_eq!(screen_drawable_px(-1512.0, 982.0, 2.0), None);
+        assert_eq!(screen_drawable_px(1512.0, 982.0, -2.0), None);
+        assert_eq!(screen_drawable_px(f64::NAN, 982.0, 2.0), None);
+        assert_eq!(screen_drawable_px(f64::INFINITY, 982.0, 2.0), None);
+        assert_eq!(screen_drawable_px(1512.0, 982.0, f64::INFINITY), None);
+        assert_eq!(
+            screen_drawable_px(f64::from(u32::MAX), 100.0, 2.0),
+            None,
+            "overflow past u32::MAX"
+        );
+    }
+
+    /// `DisplayTarget::update` emits `WindowEvent::DisplayChanged` when the
+    /// screen's max drawable size changes at the same refresh rate, and stays
+    /// quiet when both display and size are unchanged or the monitor is absent.
+    #[test]
+    fn display_target_fires_on_size_or_mode_change_at_the_same_rate() {
+        use crate::event::WindowEvent;
+
+        let panel_2x = WindowDisplay {
+            id: 1,
+            info: DisplayInfo {
+                max_drawable_px: Some((3024, 1964)),
+                ..display(120, 10, true)
+            },
+        };
+        let panel_scaled = WindowDisplay {
+            id: 1,
+            info: DisplayInfo {
+                max_drawable_px: Some((3600, 2338)),
+                ..display(120, 10, true)
+            },
+        };
+        assert_eq!(
+            panel_2x.pace_display(),
+            panel_scaled.pace_display(),
+            "same display id, kind, and refresh rate"
+        );
+
+        let mut last = panel_2x.display_target();
+        assert_eq!(
+            last.and_then(|t| t.max_drawable_px),
+            Some((3024, 1964)),
+            "opening target carries max drawable size"
+        );
+        // Same display and same size: no event.
+        assert!(DisplayTarget::update(&mut last, panel_2x.display_target()).is_none());
+        // Temporarily off-screen (None): keeps last and emits nothing.
+        assert!(DisplayTarget::update(&mut last, None).is_none());
+        assert_eq!(last, panel_2x.display_target());
+        // Mode/size change at the same rate: emits DisplayChanged with new size.
+        let event = DisplayTarget::update(&mut last, panel_scaled.display_target());
+        assert!(matches!(
+            event,
+            Some(WindowEvent::DisplayChanged {
+                display,
+                max_drawable_px: Some((3600, 2338)),
+            }) if display == panel_scaled.pace_display().unwrap()
+        ));
+        assert_eq!(last, panel_scaled.display_target());
+        // Repeating the new mode emits nothing.
+        assert!(DisplayTarget::update(&mut last, panel_scaled.display_target()).is_none());
     }
 }
