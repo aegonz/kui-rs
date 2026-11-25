@@ -562,7 +562,13 @@ impl ListScene {
                     self.write_list_row(delta, index);
                 }
             }
-            Phase::Static | Phase::Churn | Phase::ChurnMixed => {}
+            Phase::Static
+            | Phase::Churn
+            | Phase::ChurnMixed
+            | Phase::RowScroll1
+            | Phase::RowScrollSubpx
+            | Phase::RowPanPane
+            | Phase::RowWhole => {}
         }
     }
 

@@ -41,6 +41,7 @@ use crate::scenes::glyphs::{GlyphLabels, GlyphStyle, MixedLabels};
 use crate::scenes::lines::LineGrid;
 use crate::scenes::list::{ListScene, ListSize, ListStyle};
 use crate::scenes::quads::{GridSize, Phase, QuadGrid, QuadStyle};
+use crate::scenes::rows::{RowsScene, RowsSize};
 
 /// Unmeasured frames before the measured ones.
 const WARMUP: u64 = 60;
@@ -49,7 +50,7 @@ const FRAMES: u64 = 240;
 
 /// The workloads: a name, its scene, the phase each frame runs, and how
 /// its frames are drawn (`render_full`, or `render`).
-const RUNS: [(&str, MakeGrid, Phase, Drawn); 15] = [
+const RUNS: [(&str, MakeGrid, Phase, Drawn); 23] = [
     (
         "render/rrect_tick",
         || Box::new(QuadGrid::with_style(GridSize::K145, QuadStyle::Rounded)),
@@ -138,6 +139,54 @@ const RUNS: [(&str, MakeGrid, Phase, Drawn); 15] = [
         "render/empty_full",
         || Box::new(EmptyScene::new()),
         Phase::Static,
+        Drawn::Whole,
+    ),
+    (
+        "render/rows_1k_scroll_1",
+        || Box::new(RowsScene::new(RowsSize::K1)),
+        Phase::RowScroll1,
+        Drawn::InRects,
+    ),
+    (
+        "render/rows_1k_scroll_subpx",
+        || Box::new(RowsScene::new(RowsSize::K1)),
+        Phase::RowScrollSubpx,
+        Drawn::Identical,
+    ),
+    (
+        "render/rows_1k_pan_pane",
+        || Box::new(RowsScene::new(RowsSize::K1)),
+        Phase::RowPanPane,
+        Drawn::InRects,
+    ),
+    (
+        "render/rows_1k_whole",
+        || Box::new(RowsScene::new(RowsSize::K1)),
+        Phase::RowWhole,
+        Drawn::Whole,
+    ),
+    (
+        "render/rows_4k_scroll_1",
+        || Box::new(RowsScene::new(RowsSize::K4)),
+        Phase::RowScroll1,
+        Drawn::InRects,
+    ),
+    (
+        "render/rows_4k_scroll_subpx",
+        || Box::new(RowsScene::new(RowsSize::K4)),
+        Phase::RowScrollSubpx,
+        Drawn::Identical,
+    ),
+    (
+        "render/rows_4k_pan_pane",
+        || Box::new(RowsScene::new(RowsSize::K4)),
+        Phase::RowPanPane,
+        Drawn::InRects,
+    ),
+    (
+        "render/rows_4k_whole",
+        || Box::new(RowsScene::new(RowsSize::K4)),
+        Phase::RowWhole,
         Drawn::Whole,
     ),
 ];
@@ -229,6 +278,7 @@ fn run_one(name: &str, grid: MakeGrid, phase: Phase, drawn: Drawn) -> WorkloadRu
         warmup.add(mark);
     }
     let partial = run.partial_frames();
+    let identical = run.identical_frames();
     let mut tally = Tally::default();
     // The warm-up's last frame completes before the span opens, and before
     // the plant measures its hand-off (the frame's completion work would read
@@ -258,6 +308,12 @@ fn run_one(name: &str, grid: MakeGrid, phase: Phase, drawn: Drawn) -> WorkloadRu
             run.partial_frames() - partial,
             FRAMES,
             "{name}: every measured frame is drawn in its damaged rects"
+        );
+    } else if drawn == Drawn::Identical {
+        assert_eq!(
+            run.identical_frames() - identical,
+            FRAMES,
+            "{name}: every measured frame is IdenticalComposite"
         );
     }
     tally.into_run(name.to_owned(), TOOL.is_advisory(name))
@@ -374,6 +430,14 @@ mod tests {
                 "render/glyphs_turned_tick",
                 "render/mixed_quads_glyphs_tick",
                 "render/empty_full",
+                "render/rows_1k_scroll_1",
+                "render/rows_1k_scroll_subpx",
+                "render/rows_1k_pan_pane",
+                "render/rows_1k_whole",
+                "render/rows_4k_scroll_1",
+                "render/rows_4k_scroll_subpx",
+                "render/rows_4k_pan_pane",
+                "render/rows_4k_whole",
                 "render/composite_only"
             ]
         );

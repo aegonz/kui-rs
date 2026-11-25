@@ -342,6 +342,10 @@ pub enum Drawn {
     /// measures a frame drawn in rects checks, after its measured frames,
     /// that it still does ([`SceneRun::partial_frames`]).
     InRects,
+    /// With `render`, and every frame identical (nothing submitted): a
+    /// workload that measures a sub-pixel no-op checks, after its measured
+    /// frames, that it still does ([`SceneRun::identical_frames`]).
+    Identical,
 }
 
 /// One window drawing one grid scene.
@@ -444,6 +448,11 @@ impl SceneRun {
     /// The frames `render` has drawn in their damaged rects only.
     pub fn partial_frames(&self) -> u64 {
         self.window.counters().damage.partial_frames
+    }
+
+    /// The frames `render` returned `IdenticalComposite` for (nothing submitted).
+    pub fn identical_frames(&self) -> u64 {
+        self.window.counters().damage.identical_frames
     }
 
     /// Keep at most `cap` damage rects a frame from the next frame on. A
