@@ -940,9 +940,17 @@ mod tests {
 
     #[test]
     fn a_missed_refresh_or_over_period_switch_fails() {
+        // Missed the CVDisplayLink target without exceeding one period from request to glass.
         let mut missed = passing_outcome();
-        missed.samples[5].presented_ns = missed.samples[5].link_target + PERIOD_120HZ;
+        let target = missed.samples[5].link_target;
+        missed.samples[5].req_ns = target - PERIOD_120HZ / 8;
+        missed.samples[5].presented_ns = target + (PERIOD_120HZ * 3) / 4;
         assert_eq!(judge(&missed), FAIL);
+
+        // Request-to-glass over one period even if aligned to the target refresh.
+        let mut slow_glass = passing_outcome();
+        slow_glass.samples[6].req_ns = slow_glass.samples[6].link_target - PERIOD_120HZ - 1;
+        assert_eq!(judge(&slow_glass), FAIL);
 
         let mut slow_ui = passing_outcome();
         slow_ui.samples[3].ui_ns = PERIOD_120HZ + 1;
