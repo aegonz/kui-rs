@@ -211,6 +211,7 @@ mod tests {
         let mut phases = Phases::new(Config::default(), || {}, ());
         let mut delta = FrameDelta::new();
         phases.frame(false, &mut delta);
+        delta.reset();
         let st = phases.lease().insert_state(|_| Writes {
             made: Untracked::new(0),
         });
