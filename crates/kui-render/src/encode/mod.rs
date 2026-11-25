@@ -41,7 +41,7 @@ mod lists;
 mod timer;
 
 pub use damage::DamageStats;
-pub(crate) use damage::{DAMAGE_AREAS, DAMAGE_SLOTS, Gathered};
+pub(crate) use damage::{DAMAGE_AREAS, DAMAGE_SLOTS, Full, Gathered};
 
 pub(crate) use timer::GpuTimer;
 
@@ -541,12 +541,17 @@ impl Encoder {
     }
 
     /// Encode the frame's passes into `view` for the submission `open`:
-    /// the current region is tagged with it.
+    /// the current region is tagged with it. When `extent` is smaller than
+    /// `texture_size` (a screen-sized backing texture), pass 0 loads the
+    /// attachment and fills `extent` under a scissor rather than clearing the
+    /// whole backing texture.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn record(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
         view: &wgpu::TextureView,
+        extent: (u32, u32),
+        texture_size: (u32, u32),
         clear: wgpu::Color,
         kinds: &Kinds,
         groups: &Groups,
@@ -560,6 +565,7 @@ impl Encoder {
         let base = self.ring.current as u32 * self.ring.region_instances;
         let items = &self.lists.items;
         let passes = items.iter().filter(|item| item.slot == BARRIER).count() + 1;
+        let oversized = extent != texture_size;
         let mut recorded = Recorded {
             barriers: passes as u32 - 1,
             ..Recorded::default()
@@ -580,7 +586,7 @@ impl Encoder {
                         None
                     },
                 });
-            let load = if index == 0 {
+            let load = if index == 0 && !oversized {
                 wgpu::LoadOp::Clear(clear)
             } else {
                 wgpu::LoadOp::Load
@@ -605,6 +611,20 @@ impl Encoder {
                 },
             );
             let mut bound = Bound::default();
+            if oversized {
+                pass.viewport(extent);
+                pass.scissor([0, 0, extent.0, extent.1]);
+                if index == 0 {
+                    pass.bind(&kinds.fill, &groups.main);
+                    pass.triangle();
+                    recorded.draws += 1;
+                    bound.pipeline = Some(FILL_KEY);
+                    #[cfg(any(test, feature = "testing"))]
+                    {
+                        bound.groups = kinds.groups_of(&kinds.fill);
+                    }
+                }
+            }
             draw_items(
                 &mut pass,
                 chunk,

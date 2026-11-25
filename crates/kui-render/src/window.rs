@@ -37,8 +37,8 @@ use crate::atlas::{GlyphStats, SlotTable};
 use crate::composite;
 use crate::device::{DeviceShared, LockWaits};
 use crate::encode::{
-    DAMAGE_AREAS, DAMAGE_SLOTS, DamageStats, EncodeStats, Encoder, Gathered, GpuTimer, Prepared,
-    RING_REGIONS, RING_START, RingWrite,
+    DAMAGE_AREAS, DAMAGE_SLOTS, DamageStats, EncodeStats, Encoder, Full, Gathered, GpuTimer,
+    Prepared, RING_REGIONS, RING_START, RingWrite,
 };
 use crate::gpu;
 use crate::kinds::{DRAWN, Groups, KindSet, Kinds, SLOTTED, TARGET_FORMAT};
@@ -158,6 +158,12 @@ impl Default for WindowConfig {
 static NEXT_TARGET: AtomicU64 = AtomicU64::new(1);
 
 /// The retained target a window draws into: sRGB storage, linear blending.
+///
+/// Its allocated backing texture (`texture_size`) may be larger than its
+/// current drawn `extent` (`size`), such as the display's maximum drawable
+/// size so live-resize steps within screen bounds allocate nothing. Whole
+/// redraws, globals, half-target damage checks, blur-sampling clamps
+/// (`[0, extent - 1]`), and the composite all use `extent`.
 #[derive(Debug)]
 pub struct RetainedTarget {
     texture: wgpu::Texture,
@@ -167,14 +173,49 @@ pub struct RetainedTarget {
     composite: wgpu::BindGroup,
     /// Its identity: a window damages only the picture it drew into it.
     id: u64,
+    /// Current drawn extent `(width, height)` in device pixels
+    /// (`1..=texture.width()`, `1..=texture.height()`).
+    extent: (u32, u32),
+    /// Backing texture reallocations performed when growing past capacity.
+    reallocations: u64,
 }
 
 impl RetainedTarget {
     /// The target's format.
     pub const FORMAT: wgpu::TextureFormat = TARGET_FORMAT;
 
-    /// A `width` × `height` target that can be copied out.
+    /// A `width` × `height` target that can be copied out (backing texture
+    /// sized to match its initial extent).
     pub fn new(shared: &DeviceShared, width: u32, height: u32) -> Self {
+        Self::with_capacity(shared, (width, height), (width, height))
+    }
+
+    /// A target with drawn extent `extent` backed by a texture sized to at
+    /// least `capacity` (typically the screen's maximum drawable size, clamped
+    /// to the device's 2D texture limit) so resizes within `capacity` allocate
+    /// nothing.
+    pub fn with_capacity(shared: &DeviceShared, extent: (u32, u32), capacity: (u32, u32)) -> Self {
+        let limit = shared.device().limits().max_texture_dimension_2d.max(1);
+        let ew = extent.0.clamp(1, limit);
+        let eh = extent.1.clamp(1, limit);
+        let cw = capacity.0.clamp(1, limit).max(ew);
+        let ch = capacity.1.clamp(1, limit).max(eh);
+        let (texture, view, composite) = Self::allocate(shared, cw, ch);
+        Self {
+            texture,
+            view,
+            composite,
+            id: NEXT_TARGET.fetch_add(1, Ordering::Relaxed),
+            extent: (ew, eh),
+            reallocations: 0,
+        }
+    }
+
+    fn allocate(
+        shared: &DeviceShared,
+        width: u32,
+        height: u32,
+    ) -> (wgpu::Texture, wgpu::TextureView, wgpu::BindGroup) {
         let texture = shared.device().create_texture(&wgpu::TextureDescriptor {
             label: Some("kui retained target"),
             size: wgpu::Extent3d {
@@ -193,12 +234,7 @@ impl RetainedTarget {
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let composite = composite::group(shared.device(), &shared.composite, &view);
-        Self {
-            texture,
-            view,
-            composite,
-            id: NEXT_TARGET.fetch_add(1, Ordering::Relaxed),
-        }
+        (texture, view, composite)
     }
 
     /// A `width` × `height` target holding `pixels` (B, G, R, A:
@@ -250,6 +286,8 @@ impl RetainedTarget {
             view,
             composite,
             id: NEXT_TARGET.fetch_add(1, Ordering::Relaxed),
+            extent: (width, height),
+            reallocations: 0,
         }
     }
 
@@ -258,16 +296,105 @@ impl RetainedTarget {
         &self.texture
     }
 
-    /// Width and height in device pixels.
-    pub fn size(&self) -> (u32, u32) {
+    /// Current drawn extent `(width, height)` in device pixels.
+    pub const fn size(&self) -> (u32, u32) {
+        self.extent
+    }
+
+    /// Current drawn extent `(width, height)` in device pixels (alias of
+    /// [`Self::size`]).
+    pub const fn extent(&self) -> (u32, u32) {
+        self.extent
+    }
+
+    /// Allocated backing texture `(width, height)` in device pixels
+    /// (`>= self.extent()` on each axis).
+    pub fn texture_size(&self) -> (u32, u32) {
         (self.texture.width(), self.texture.height())
     }
 
-    /// Submit a copy of the target as it will be once every submission so
-    /// far has run. Measurement only.
+    /// Inclusive maximum texel coordinates `[extent.0 - 1, extent.1 - 1]` for
+    /// effect/blur sampling clamps (`r4-design.md:94`): texels past `extent`
+    /// may be unwritten or stale after a shrink.
+    pub const fn blur_clamp_max(&self) -> [u32; 2] {
+        [
+            self.extent.0.saturating_sub(1),
+            self.extent.1.saturating_sub(1),
+        ]
+    }
+
+    /// Number of times this target reallocated its backing texture to grow
+    /// past its allocated capacity.
+    pub const fn reallocations(&self) -> u64 {
+        self.reallocations
+    }
+
+    /// Update the drawn extent to `(width, height)` in device pixels.
+    ///
+    /// Returns `true` if the extent changed. When the new extent fits inside
+    /// [`Self::texture_size`], only the extent metadata changes (0 allocations
+    /// and 0 GPU calls). When it exceeds the backing texture on either axis,
+    /// the backing texture reallocates to the max of old and new dimensions on
+    /// each axis and [`Self::reallocations`] increments.
+    pub fn set_extent(&mut self, shared: &DeviceShared, width: u32, height: u32) -> bool {
+        let limit = shared.device().limits().max_texture_dimension_2d.max(1);
+        let w = width.clamp(1, limit);
+        let h = height.clamp(1, limit);
+        if self.extent == (w, h) {
+            return false;
+        }
+        let (tw, th) = self.texture_size();
+        if w > tw || h > th {
+            let nw = tw.max(w);
+            let nh = th.max(h);
+            let (texture, view, composite) = Self::allocate(shared, nw, nh);
+            self.texture = texture;
+            self.view = view;
+            self.composite = composite;
+            self.id = NEXT_TARGET.fetch_add(1, Ordering::Relaxed);
+            self.reallocations += 1;
+        }
+        self.extent = (w, h);
+        true
+    }
+
+    /// Ensure the backing texture is at least `(min_width, min_height)` (for
+    /// example after moving to a larger display on `DisplayChanged`), keeping
+    /// the current [`Self::extent`]. Returns `true` when the backing texture
+    /// was reallocated (its contents must then be redrawn).
+    pub fn ensure_capacity(
+        &mut self,
+        shared: &DeviceShared,
+        min_width: u32,
+        min_height: u32,
+    ) -> bool {
+        let limit = shared.device().limits().max_texture_dimension_2d.max(1);
+        let need_w = min_width.clamp(1, limit);
+        let need_h = min_height.clamp(1, limit);
+        let (tw, th) = self.texture_size();
+        if need_w <= tw && need_h <= th {
+            return false;
+        }
+        let nw = tw.max(need_w);
+        let nh = th.max(need_h);
+        let (texture, view, composite) = Self::allocate(shared, nw, nh);
+        self.texture = texture;
+        self.view = view;
+        self.composite = composite;
+        self.id = NEXT_TARGET.fetch_add(1, Ordering::Relaxed);
+        self.reallocations += 1;
+        true
+    }
+
+    /// Submit a copy of the target's drawn [`Self::extent`] as it will be once
+    /// every submission so far has run. Measurement only.
     pub fn copy_out(&self, shared: &DeviceShared) -> Readback {
-        let _measure = AllocRegion::Measure.enter();
         let (width, height) = self.size();
+        self.copy_region(shared, width, height)
+    }
+
+    fn copy_region(&self, shared: &DeviceShared, width: u32, height: u32) -> Readback {
+        let _measure = AllocRegion::Measure.enter();
         let row_bytes = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
         let buffer = shared.device().create_buffer(&wgpu::BufferDescriptor {
             label: Some("kui target readback"),
@@ -288,7 +415,11 @@ impl RetainedTarget {
                     rows_per_image: Some(height),
                 },
             },
-            self.texture.size(),
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
         );
         let index = shared.submit(encoder.finish());
         Readback {
@@ -300,11 +431,19 @@ impl RetainedTarget {
         }
     }
 
-    /// The target's pixels in its byte order (B, G, R, A: sRGB-encoded,
-    /// rows packed), after every submission so far. Measurement only: it
-    /// allocates and blocks.
+    /// The target's drawn-extent pixels in its byte order (B, G, R, A:
+    /// sRGB-encoded, rows packed), after every submission so far. Measurement
+    /// only: it allocates and blocks.
     pub fn read_pixels(&self, shared: &DeviceShared) -> Vec<u8> {
         self.copy_out(shared).read(shared)
+    }
+
+    /// Read back the entire backing texture (`self.texture_size()`), including
+    /// texels past `self.extent()`: for tests verifying scissor isolation.
+    #[cfg(feature = "testing")]
+    pub fn read_texture_pixels(&self, shared: &DeviceShared) -> Vec<u8> {
+        let (width, height) = self.texture_size();
+        self.copy_region(shared, width, height).read(shared)
     }
 }
 
@@ -387,6 +526,29 @@ pub enum Outcome {
     IdenticalComposite,
 }
 
+/// Why a frame redrew its retained target whole rather than in damaged rects
+/// ([`Outcome::Full`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FullReason {
+    /// First frame on the target (without a FULL delta), or the target, drawn
+    /// extent, scale, clear colour or dash table changed.
+    TargetChanged,
+    /// A FULL delta, resync rebuild after content loss, or palette/glyph/
+    /// texture update that invalidated the whole target.
+    FullDelta,
+    /// A whole-table row update invalidated incremental damage.
+    RowsWhole,
+    /// Damaged rects exceeded half the target's drawn extent.
+    DamageLarge,
+    /// A damage buffer or reservation overflowed.
+    DamageOverflow,
+    /// A damaged box had non-finite bounds.
+    DamageUnbounded,
+    /// Caller explicitly requested [`WindowRenderer::render_full`] or layered
+    /// damage was unavailable.
+    Forced,
+}
+
 /// What one [`WindowRenderer::render`] or [`WindowRenderer::render_full`]
 /// did.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -396,6 +558,10 @@ pub struct FrameReport {
     pub frame: u64,
     /// What the frame did to its target.
     pub outcome: Outcome,
+    /// Why the frame redrew whole when [`Self::outcome`] is [`Outcome::Full`]
+    /// (and the frame was actually drawn: `None` on `Damaged`,
+    /// `IdenticalComposite`, `device_lost`, or `awaiting_resync`).
+    pub full_reason: Option<FullReason>,
     /// Pixels the damaged rects cover (a damaged frame only).
     pub damage_pixels: u64,
     /// Draw calls (a damaged frame's fills included).
@@ -615,18 +781,25 @@ fn damage_outcome(
     let full = match lists.gather(store, rows, size) {
         Gathered::Rects if lists.damage_rects().is_empty() => {
             report.outcome = Outcome::IdenticalComposite;
+            report.full_reason = None;
             return;
         }
         Gathered::Rects => match lists.damage_lists(store.painter(), rows) {
             Ok(()) => {
                 report.outcome = Outcome::Damaged(lists.damage_rects().len() as u32);
                 report.damage_pixels = lists.damage_pixels();
+                report.full_reason = None;
                 return;
             }
             Err(full) => full,
         },
         Gathered::Full(full) => full,
     };
+    report.full_reason = Some(match full {
+        Full::Large => FullReason::DamageLarge,
+        Full::Overflow => FullReason::DamageOverflow,
+        Full::Unbounded => FullReason::DamageUnbounded,
+    });
     lists.count_full(Some(full));
 }
 
@@ -913,6 +1086,16 @@ impl WindowRenderer {
         self.uploader.poll_completion(&self.shared)
     }
 
+    /// Record a resync request for an overflowed or post-loss delta without
+    /// modifying retained slabs, resetting `frame_begun` so the next frame
+    /// still checks device loss even if the caller skips `render`.
+    fn apply_resync_only(&mut self, mut report: ApplyReport) -> ApplyReport {
+        report.resync_requested = self.store.resync.request();
+        self.whole_next = true;
+        self.frame_begun = false;
+        report
+    }
+
     /// Apply `delta`: its slot reset and assignments (resolved against the
     /// device's glyph atlas, under its lock), rekeys that keep the order,
     /// removals, segment writes, order edits, local rows, palette writes,
@@ -930,9 +1113,7 @@ impl WindowRenderer {
         };
         let full = delta.flags.contains(DeltaFlags::FULL);
         if delta.flags.contains(DeltaFlags::OVERFLOWED) || (self.store.resync.is_lost() && !full) {
-            report.resync_requested = self.store.resync.request();
-            self.whole_next = true;
-            return report;
+            return self.apply_resync_only(report);
         }
         let (rebuild, slot_writes) = self.apply_slots(delta, full);
         // Each waiting slot may land at the apply's end; a slot is written
@@ -1386,6 +1567,8 @@ impl WindowRenderer {
             lists.record_damage(
                 &mut encoder,
                 &target.view,
+                target.extent(),
+                target.texture_size(),
                 &shared.kinds,
                 groups,
                 writes,
@@ -1395,6 +1578,8 @@ impl WindowRenderer {
             lists.record(
                 &mut encoder,
                 &target.view,
+                target.extent(),
+                target.texture_size(),
                 config.clear,
                 &shared.kinds,
                 groups,
@@ -1435,64 +1620,106 @@ impl WindowRenderer {
         (report, Some(index))
     }
 
+    /// Decide whether a frame can draw incrementally from the last `picture`
+    /// or must redraw whole, recording `report.outcome` and `report.full_reason`.
+    fn choose_outcome(
+        &mut self,
+        picture: (u64, (u32, u32)),
+        how: Draw,
+        wanted: FrameGlobals,
+        report: &mut FrameReport,
+    ) {
+        if how != Draw::Damaged {
+            report.full_reason = Some(FullReason::Forced);
+            return;
+        }
+        // Damage is drawn over the last picture only while all that
+        // picture was drawn from is still current.
+        if !self.whole_next
+            && self.picture == Some(picture)
+            && !self.rows.whole_since()
+            && self.encoder.layered()
+            && self.dashes_written
+            && self.globals == Some(wanted)
+        {
+            damage_outcome(
+                &mut self.encoder,
+                &self.store,
+                &self.rows,
+                picture.1,
+                report,
+            );
+            return;
+        }
+        report.full_reason = Some(if self.picture.is_some() && self.picture != Some(picture) {
+            FullReason::TargetChanged
+        } else if self.whole_next {
+            FullReason::FullDelta
+        } else if self.picture != Some(picture)
+            || !self.dashes_written
+            || self.globals != Some(wanted)
+        {
+            FullReason::TargetChanged
+        } else if self.rows.whole_since() {
+            FullReason::RowsWhole
+        } else {
+            FullReason::Forced
+        });
+        self.encoder.count_full(None);
+    }
+
     /// A frame's lists, what it draws over `picture` (`how`: everything,
     /// or for [`Draw::Damaged`] the damaged rects, or nothing when nothing
     /// changed), and the writes those take, into the upload ring. Fills
     /// the report's list, outcome and upload fields and, with `metrics`,
     /// its encode time so far.
     fn prepare_frame(&mut self, picture: (u64, (u32, u32)), how: Draw, report: &mut FrameReport) {
-        let Self {
-            shared,
-            config,
-            uploader,
-            store,
-            rows,
-            encoder: lists,
-            groups,
-            globals,
-            dashes_written,
-            ..
-        } = self;
         let (width, height) = picture.1;
-        let clear = config.clear;
+        let clear = self.config.clear;
         let wanted = FrameGlobals::for_target(width, height)
-            .with_scale(config.scale)
+            .with_scale(self.config.scale)
             .with_clear([clear.r, clear.g, clear.b, clear.a].map(|c| c as f32));
         // A window drawn before any apply still needs its identity rows;
         // resolved first, as the layering reads them.
-        let row_bytes = if rows.is_pending() { rows.resolve() } else { 0 };
+        let row_bytes = if self.rows.is_pending() {
+            self.rows.resolve()
+        } else {
+            0
+        };
         #[cfg(feature = "metrics")]
         let start = std::time::Instant::now();
-        let (prepared, ring) = prepare_lists(shared, uploader, groups, lists, store, rows);
-        if lists.layered() {
-            rows.clear_geom_touched();
+        let (prepared, ring) = prepare_lists(
+            &self.shared,
+            &mut self.uploader,
+            &mut self.groups,
+            &mut self.encoder,
+            &mut self.store,
+            &self.rows,
+        );
+        if self.encoder.layered() {
+            self.rows.clear_geom_touched();
         }
         report.lists_built = prepared.rebuilt;
         report.lists_patched = prepared.patched;
         report.footprint_writes = prepared.layers.footprints;
         report.layer_writes = prepared.layers.layers;
         report.entries_walked = prepared.layers.walked;
-        report.ordered_instances = lists.ordered_instances();
-        report.spare_slots = lists.spare_slots();
-        if how == Draw::Damaged {
-            // Damage is drawn over the last picture only while all that
-            // picture was drawn from is still current.
-            if !self.whole_next
-                && self.picture == Some(picture)
-                && !rows.whole_since()
-                && lists.layered()
-                && *dashes_written
-                && *globals == Some(wanted)
-            {
-                damage_outcome(lists, store, rows, picture.1, report);
-            } else {
-                lists.count_full(None);
-            }
-        }
+        report.ordered_instances = self.encoder.ordered_instances();
+        report.spare_slots = self.encoder.spare_slots();
+        self.choose_outcome(picture, how, wanted, report);
         #[cfg(feature = "metrics")]
         {
             report.draw_list_ns = start.elapsed().as_nanos() as u64;
         }
+        let Self {
+            shared,
+            uploader,
+            rows,
+            encoder: lists,
+            globals,
+            dashes_written,
+            ..
+        } = self;
         let damage_write = match report.outcome {
             Outcome::Damaged(_) => lists.damage_write(uploader.fence()),
             _ => None,
@@ -1674,5 +1901,41 @@ fn valid_scale(scale: f32) -> f32 {
         scale
     } else {
         1.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::device::DeviceOptions;
+
+    #[test]
+    fn rows_whole_sets_full_reason_rows_whole() {
+        let shared =
+            DeviceShared::new(&DeviceOptions::default()).expect("test requires a Metal adapter");
+        let mut window = WindowRenderer::new(
+            &shared,
+            WindowConfig {
+                max_quads: 64,
+                max_lines: 64,
+                max_rows: 16,
+                max_segments: 16,
+                staging_region_bytes: 64 << 10,
+                ..WindowConfig::default()
+            },
+        );
+        let target = RetainedTarget::new(&shared, 64, 64);
+        let mut full = FrameDelta::new();
+        full.flags.insert(DeltaFlags::FULL);
+        window.apply(&full);
+        let first = window.render(&target);
+        assert_eq!(first.full_reason, Some(FullReason::FullDelta));
+
+        // Simulate a whole-table row invalidation on a live picture without a
+        // FULL delta or target change: `prepare_frame` must report RowsWhole.
+        window.rows.lose();
+        let next = window.render(&target);
+        assert_eq!(next.outcome, Outcome::Full);
+        assert_eq!(next.full_reason, Some(FullReason::RowsWhole));
     }
 }

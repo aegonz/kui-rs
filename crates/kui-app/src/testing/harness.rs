@@ -14,7 +14,9 @@ use kui_host::event::WindowEvent;
 use kui_host::input::{EventTimestamp, InputEvent, Modifiers, MouseButton};
 use kui_records::FrameDelta;
 use kui_text::FontLibrary;
+use kui_types::Color;
 
+use crate::drawing::clear_colour;
 use crate::glyphs::{self, GlyphWorker};
 use crate::window::Tap;
 use crate::{CoreWindow, Drawing, Viewport};
@@ -37,6 +39,9 @@ pub struct Env {
     pub period: Duration,
     /// The screen's maximum drawable size in device pixels (R4 ask 2).
     pub max_drawable_px: Option<(u32, u32)>,
+    /// Optional window background colour, converted to `WindowConfig::clear`
+    /// through the same path as [`crate::WindowOptions::background`].
+    pub background: Option<Color>,
     /// Whether the window draws with kui-render ([`Harness::pixels`]).
     pub pixels: bool,
 }
@@ -52,6 +57,7 @@ impl Env {
         },
         period: Duration::from_nanos(8_333_333),
         max_drawable_px: Some((3024, 1964)),
+        background: None,
         pixels: false,
     };
 
@@ -75,6 +81,15 @@ impl Env {
     pub const fn with_max_drawable_px(self, max_drawable_px: Option<(u32, u32)>) -> Self {
         Self {
             max_drawable_px,
+            ..self
+        }
+    }
+
+    /// This window with `background` as its clear and composite edge colour.
+    #[must_use]
+    pub const fn with_background(self, background: Color) -> Self {
+        Self {
+            background: Some(background),
             ..self
         }
     }
@@ -160,8 +175,16 @@ impl Harness {
 
     fn make(env: Env, config: Config, root: impl Body, tap: Option<Box<Tap>>) -> Self {
         let drawing = env.pixels.then(|| {
-            let renderer = crate::renderer_config(&config, super::window_config());
-            Drawing::new(&super::device(), renderer, env.viewport)
+            let mut renderer = crate::renderer_config(&config, super::window_config());
+            if let Some(bg) = env.background {
+                renderer.clear = clear_colour(bg);
+            }
+            Drawing::with_max_size(
+                &super::device(),
+                renderer,
+                env.viewport,
+                env.max_drawable_px,
+            )
         });
         let driver = HeadlessLoop::with_core(env.period, |wake| {
             let mut drawing = drawing;

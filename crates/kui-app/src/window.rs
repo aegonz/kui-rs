@@ -23,7 +23,7 @@ use kui_records::{DeltaCapacity, FrameDelta};
 use kui_render::WindowConfig;
 use winit::window::CursorIcon;
 
-use crate::drawing::{Drawable, Drawing, Present};
+use crate::drawing::{Drawable, Drawing, Drawn, Present};
 
 /// Frames in a row a window asks for while its renderer asks for FULL.
 ///
@@ -111,6 +111,10 @@ pub struct CoreWindow {
     now: Instant,
     builds: u64,
     clean: u64,
+    /// Composite-only presents emitted for an overflowed delta that carried a
+    /// resize (`r4-design.md:62`): the last drawn extent stayed at the top left
+    /// and the new edge strips were filled with the window's background.
+    overflow_resize_presents: u64,
     /// Ingest-only steps while covered, and the events and keys they
     /// applied.
     ingests: u64,
@@ -494,6 +498,7 @@ impl CoreWindow {
             now: Instant::now(),
             builds: 0,
             clean: 0,
+            overflow_resize_presents: 0,
             ingests: 0,
             ingested: 0,
             host_calls: None,
@@ -530,10 +535,14 @@ impl CoreWindow {
     }
 
     /// This window, with its opening screen's maximum drawable size in device
-    /// pixels (R4 ask 2).
+    /// pixels (R4 ask 2). Ensures the retained target's backing texture holds
+    /// at least that size when a [`Drawing`] is attached.
     #[must_use]
-    pub const fn with_max_drawable_px(mut self, max_drawable_px: Option<(u32, u32)>) -> Self {
+    pub fn with_max_drawable_px(mut self, max_drawable_px: Option<(u32, u32)>) -> Self {
         self.max_drawable_px = max_drawable_px;
+        if let (Some((mw, mh)), Some(drawing)) = (max_drawable_px, &mut self.drawing) {
+            drawing.ensure_capacity(mw, mh);
+        }
         self
     }
 
@@ -675,6 +684,14 @@ impl CoreWindow {
         self.clean
     }
 
+    /// Composite-only presents emitted for an overflowed delta that carried a
+    /// resize: the last drawn extent stayed at the top left and the exposed
+    /// edges were filled with the window's background until the next FULL
+    /// resync frame drew the new layout.
+    pub const fn overflow_resize_presents(&self) -> u64 {
+        self.overflow_resize_presents
+    }
+
     /// Ingest-only steps the loop ran while the window was covered.
     pub const fn ingests(&self) -> u64 {
         self.ingests
@@ -751,7 +768,6 @@ impl CoreWindow {
     /// the renderer, so the frame is drawn whole and presents; the resize's
     /// event owed that repaint too.
     fn frame(&mut self) -> BuildOutcome {
-        let was_full = self.full;
         let shown = self.phases.frame(self.full, &mut self.delta).shown;
         #[cfg(feature = "testing")]
         if let Some(tap) = &mut self.tap {
@@ -762,11 +778,16 @@ impl CoreWindow {
             self.overflows -= 1;
             self.delta.flags.insert(kui_records::DeltaFlags::OVERFLOWED);
         }
+        let overflowed = self
+            .delta
+            .flags
+            .contains(kui_records::DeltaFlags::OVERFLOWED);
         let mut resync = false;
         let mut rendered = None;
-        let mut refit = false;
+        let mut resized = false;
         if let Some(drawing) = &mut self.drawing {
-            refit = drawing.fit(self.viewport);
+            let want = (self.viewport.width.max(1), self.viewport.height.max(1));
+            resized = drawing.target.size() != want;
             // Rasters this window's slots wait for have landed: its empty
             // delta is applied so they show.
             let landing = drawing.renderer.wants_glyph_landing();
@@ -777,10 +798,17 @@ impl CoreWindow {
             if shown || landing {
                 resync = drawing.renderer.apply(&self.delta).resync_requested;
             }
-            if shown || landing || refit {
-                let drawn = drawing.renderer.render(&drawing.target);
-                resync |= drawn.awaiting_resync;
-                rendered = Some(drawn);
+            // An overflowed delta skips `fit` and `render`: the retained target
+            // stays at its last drawn extent so the composite scissors to valid
+            // texels and fills any exposed edge with the window's background,
+            // while the next FULL resync frame draws the new layout.
+            if !overflowed {
+                let refit = drawing.fit(self.viewport) | drawing.take_reallocated();
+                if shown || landing || refit {
+                    let drawn = drawing.renderer.render(&drawing.target);
+                    resync |= drawn.awaiting_resync;
+                    rendered = Some(drawn);
+                }
             }
         }
         // A shown frame answers the FULL duty, unless the renderer asked
@@ -798,9 +826,16 @@ impl CoreWindow {
         // An owed repaint presents the target as it is; a new frame pays it
         // too. A lost device presents nothing, and the repaint stays owed.
         let lost = self.drawing.as_ref().is_some_and(Drawing::lost);
-        let present = Present::decide(shown, rendered.as_ref(), self.repaint_owed, lost);
-        let outcome =
-            classify_render_outcome(self.drawing.is_some(), rendered.as_ref(), refit, was_full);
+        let drawn = match (&self.drawing, rendered.as_ref()) {
+            (None, _) => Drawn::NoRenderer,
+            (Some(_), None) => Drawn::Skipped,
+            (Some(_), Some(report)) => Drawn::Rendered(report),
+        };
+        let present = Present::decide(shown, drawn, self.repaint_owed, lost);
+        if overflowed && resized && present == Present::Composite {
+            self.overflow_resize_presents += 1;
+        }
+        let outcome = classify_render_outcome(drawn);
         if present != Present::Nothing {
             self.repaint_owed = false;
         }
@@ -815,18 +850,11 @@ impl CoreWindow {
 
 /// Classify what the renderer drew into the retained target for
 /// [`FrameTimings::render_outcome`] (R4 ask 6).
-const fn classify_render_outcome(
-    has_drawing: bool,
-    rendered: Option<&kui_render::FrameReport>,
-    refit: bool,
-    was_full: bool,
-) -> Option<RenderOutcome> {
-    let Some(report) = rendered else {
-        return if has_drawing {
-            Some(RenderOutcome::Identical)
-        } else {
-            None
-        };
+const fn classify_render_outcome(drawn: Drawn<'_>) -> Option<RenderOutcome> {
+    let report = match drawn {
+        Drawn::NoRenderer => return None,
+        Drawn::Skipped => return Some(RenderOutcome::Identical),
+        Drawn::Rendered(report) => report,
     };
     if report.device_lost || report.awaiting_resync {
         return None;
@@ -835,12 +863,15 @@ const fn classify_render_outcome(
         kui_render::Outcome::IdenticalComposite => RenderOutcome::Identical,
         kui_render::Outcome::Damaged(rects) => RenderOutcome::Damaged(rects),
         kui_render::Outcome::Full => {
-            let reason = if refit {
-                FullRenderReason::TargetChanged
-            } else if was_full {
-                FullRenderReason::FullDelta
-            } else {
-                FullRenderReason::Unspecified
+            let reason = match report.full_reason {
+                Some(kui_render::FullReason::TargetChanged) => FullRenderReason::TargetChanged,
+                Some(kui_render::FullReason::FullDelta) => FullRenderReason::FullDelta,
+                Some(kui_render::FullReason::RowsWhole) => FullRenderReason::RowsWhole,
+                Some(kui_render::FullReason::DamageLarge) => FullRenderReason::DamageLarge,
+                Some(kui_render::FullReason::DamageOverflow) => FullRenderReason::DamageOverflow,
+                Some(kui_render::FullReason::DamageUnbounded) => FullRenderReason::DamageUnbounded,
+                Some(kui_render::FullReason::Forced) => FullRenderReason::Forced,
+                None => FullRenderReason::Unspecified,
             };
             RenderOutcome::Full(reason)
         }
@@ -906,6 +937,11 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
                 max_drawable_px, ..
             } => {
                 self.max_drawable_px = *max_drawable_px;
+                if let (Some((mw, mh)), Some(drawing)) = (*max_drawable_px, &mut self.drawing)
+                    && drawing.ensure_capacity(mw, mh)
+                {
+                    self.repaint_owed = true;
+                }
             }
             _ => {}
         }
@@ -923,7 +959,8 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
     /// to leave what moved away.
     fn next_wake(&mut self, now: Instant) -> ControlFlow {
         self.rehover(now);
-        if self.resync || self.phases.wants_frame() {
+        let needs_redraw = self.drawing.as_ref().is_some_and(Drawing::needs_redraw);
+        if self.resync || needs_redraw || self.phases.wants_frame() {
             ControlFlow::Continue
         } else if let Some(at) = self.phases.next_deadline() {
             ControlFlow::WaitUntil(at)
@@ -992,14 +1029,20 @@ impl std::fmt::Debug for CoreWindow {
 
 #[cfg(test)]
 mod tests {
-    use kui_render::{FrameReport, Outcome};
+    use kui_render::{FrameReport, FullReason, Outcome};
 
     use super::*;
 
-    fn report(outcome: Outcome, device_lost: bool, awaiting_resync: bool) -> FrameReport {
+    fn report(
+        outcome: Outcome,
+        full_reason: Option<FullReason>,
+        device_lost: bool,
+        awaiting_resync: bool,
+    ) -> FrameReport {
         FrameReport {
             frame: 1,
             outcome,
+            full_reason,
             device_lost,
             awaiting_resync,
             ..FrameReport::default()
@@ -1008,48 +1051,52 @@ mod tests {
 
     #[test]
     fn classify_render_outcome_covers_every_renderer_and_headless_case() {
-        let full = report(Outcome::Full, false, false);
-        let damaged = report(Outcome::Damaged(5), false, false);
-        let identical = report(Outcome::IdenticalComposite, false, false);
-        let lost = report(Outcome::Full, true, false);
-        let resync = report(Outcome::Full, false, true);
+        let damaged = report(Outcome::Damaged(5), None, false, false);
+        let identical = report(Outcome::IdenticalComposite, None, false, false);
+        let lost = report(Outcome::Full, Some(FullReason::FullDelta), true, false);
+        let resync = report(Outcome::Full, Some(FullReason::FullDelta), false, true);
 
-        assert_eq!(classify_render_outcome(false, None, false, false), None);
+        assert_eq!(classify_render_outcome(Drawn::NoRenderer), None);
         assert_eq!(
-            classify_render_outcome(true, None, false, false),
+            classify_render_outcome(Drawn::Skipped),
+            Some(RenderOutcome::Identical)
+        );
+        assert_eq!(classify_render_outcome(Drawn::Rendered(&lost)), None);
+        assert_eq!(classify_render_outcome(Drawn::Rendered(&resync)), None);
+        assert_eq!(
+            classify_render_outcome(Drawn::Rendered(&identical)),
             Some(RenderOutcome::Identical)
         );
         assert_eq!(
-            classify_render_outcome(true, Some(&lost), false, true),
-            None
-        );
-        assert_eq!(
-            classify_render_outcome(true, Some(&resync), true, true),
-            None
-        );
-        assert_eq!(
-            classify_render_outcome(true, Some(&identical), false, false),
-            Some(RenderOutcome::Identical)
-        );
-        assert_eq!(
-            classify_render_outcome(true, Some(&damaged), false, false),
+            classify_render_outcome(Drawn::Rendered(&damaged)),
             Some(RenderOutcome::Damaged(5))
         );
-        assert_eq!(
-            classify_render_outcome(true, Some(&full), true, false),
-            Some(RenderOutcome::Full(FullRenderReason::TargetChanged))
-        );
-        assert_eq!(
-            classify_render_outcome(true, Some(&full), true, true),
-            Some(RenderOutcome::Full(FullRenderReason::TargetChanged))
-        );
-        assert_eq!(
-            classify_render_outcome(true, Some(&full), false, true),
-            Some(RenderOutcome::Full(FullRenderReason::FullDelta))
-        );
-        assert_eq!(
-            classify_render_outcome(true, Some(&full), false, false),
-            Some(RenderOutcome::Full(FullRenderReason::Unspecified))
-        );
+        let full_cases = [
+            (
+                Some(FullReason::TargetChanged),
+                FullRenderReason::TargetChanged,
+            ),
+            (Some(FullReason::FullDelta), FullRenderReason::FullDelta),
+            (Some(FullReason::RowsWhole), FullRenderReason::RowsWhole),
+            (Some(FullReason::DamageLarge), FullRenderReason::DamageLarge),
+            (
+                Some(FullReason::DamageOverflow),
+                FullRenderReason::DamageOverflow,
+            ),
+            (
+                Some(FullReason::DamageUnbounded),
+                FullRenderReason::DamageUnbounded,
+            ),
+            (Some(FullReason::Forced), FullRenderReason::Forced),
+            (None, FullRenderReason::Unspecified),
+        ];
+        for (reason, expected) in full_cases {
+            let full = report(Outcome::Full, reason, false, false);
+            assert_eq!(
+                classify_render_outcome(Drawn::Rendered(&full)),
+                Some(RenderOutcome::Full(expected)),
+                "full_reason {reason:?}"
+            );
+        }
     }
 }
