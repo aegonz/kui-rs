@@ -572,6 +572,82 @@ fn full_cache_hit_costs() {
     }
 }
 
+/// Same lanes as [`full_cache_hit_costs`], calling `engine.begin_frame()`
+/// every round (1 lookup per text per frame, dirtying every entry's frame
+/// stamp) and every 2 rounds (Measure + Paint: dirtying on the first hit,
+/// read-only on the second), plus periodic wrap remaps. Reports honest
+/// per-frame hit cost alongside the apples-to-apples F-354 comparison.
+/// Timing, so ignored: run it in release with `--ignored --nocapture`.
+#[test]
+#[ignore = "timing: run in release with --ignored --nocapture"]
+fn full_cache_hit_costs_per_frame() {
+    use std::time::Instant;
+
+    const REPEATS: usize = 7;
+    const ROUNDS: usize = 20;
+    let library = FontLibrary::builder()
+        .system_fonts(SystemFonts::None)
+        .font_data(TUFFY)
+        .default_family("Tuffy")
+        .build();
+    let plain = TextStyle::default();
+    let label = TextStyle::default().single_line();
+    for (mode, stride) in [
+        ("every-round begin_frame", 1_usize),
+        ("measure+paint begin_frame", 2),
+    ] {
+        for (lane, style, width, count, unbounded_first) in [
+            ("no width", plain, None, 10_000, false),
+            ("fits (1,000 px)", plain, Some(1_000), 10_000, false),
+            ("wraps (30 px)", plain, Some(30), 5_000, true),
+            ("label cut (40 px)", label, Some(40), 5_000, true),
+        ] {
+            let texts: Vec<String> = (0..count)
+                .map(|index| format!("PX {:.2}", 100.0 + index as f64 * 0.37))
+                .collect();
+            let order: Vec<&String> = (0..count)
+                .map(|index| &texts[(index * 7_919) % count])
+                .collect();
+            let mut engine = TextEngine::new(&library);
+            if unbounded_first {
+                for text in &texts {
+                    black_box(engine.shape_style(text, &style, None, 1.0));
+                }
+            }
+            for text in &texts {
+                black_box(engine.shape_style(text, &style, width, 1.0));
+            }
+            let made = engine.shape_invocations();
+            let before = allocations();
+            let mut best = f64::MAX;
+            for _ in 0..REPEATS {
+                let started = Instant::now();
+                for round in 0..ROUNDS {
+                    if round.is_multiple_of(stride) {
+                        engine.begin_frame();
+                    }
+                    for text in &order {
+                        black_box(
+                            engine
+                                .shape_style(black_box(text), &style, width, 1.0)
+                                .width(),
+                        );
+                    }
+                }
+                let per_hit = started.elapsed().as_nanos() as f64 / (ROUNDS * count) as f64;
+                best = best.min(per_hit);
+            }
+            assert_eq!(
+                engine.shape_invocations(),
+                made,
+                "{lane}: every lookup hits"
+            );
+            assert_eq!(allocations() - before, 0, "{lane}: a hit allocates nothing");
+            println!("full-cache hit ({mode}), {lane}: {best:.1} ns ({count} texts)");
+        }
+    }
+}
+
 /// What a miss costs with the engine's cache full, so each miss also
 /// drops a shape the frame clock finds unused this frame: the median, 99th and 99.9th
 /// percentile and the largest of 300,000 misses one by one, and the
