@@ -344,7 +344,8 @@ struct SegmentSlot {
 #[derive(Debug, Clone, Copy)]
 struct PropSlot {
     epoch: u32,
-    row: u32,
+    write: u32,
+    remove: u32,
 }
 
 /// Stamped with epoch 0, which a live index never has.
@@ -358,7 +359,8 @@ const STALE_SEGMENT: SegmentSlot = SegmentSlot {
 
 const STALE_PROP: PropSlot = PropSlot {
     epoch: 0,
-    row: NONE,
+    write: NONE,
+    remove: NONE,
 };
 
 impl Index {
@@ -395,23 +397,27 @@ impl Index {
         slot
     }
 
-    fn prop_row(&self, index: u32) -> u32 {
+    fn prop(&self, index: u32) -> PropSlot {
         match self.props.get(index as usize) {
-            Some(slot) if slot.epoch == self.epoch => slot.row,
-            _ => NONE,
+            Some(slot) if slot.epoch == self.epoch => *slot,
+            _ => STALE_PROP,
         }
     }
 
-    fn set_prop_row(&mut self, index: u32, row: u32) {
+    fn prop_mut(&mut self, index: u32) -> &mut PropSlot {
         let i = index as usize;
         self.prop_bound = self.prop_bound.max(i + 1);
         if i >= self.props.len() {
             self.props.resize(i + 1, STALE_PROP);
         }
-        self.props[i] = PropSlot {
-            epoch: self.epoch,
-            row,
-        };
+        let slot = &mut self.props[i];
+        if slot.epoch != self.epoch {
+            *slot = PropSlot {
+                epoch: self.epoch,
+                ..STALE_PROP
+            };
+        }
+        slot
     }
 
     /// Whether entering every index `other` entered needs no growth.
@@ -518,7 +524,10 @@ impl SlotIndex {
 /// 3. segment writes: a write replaces whatever is live at its index;
 /// 4. order edits: each applies only if the live generation equals its
 ///    own;
-/// 5. local rows;
+/// 5. row removals (each removes whatever is live at its index with a
+///    generation not newer than its own), then local row writes (each
+///    applies unless a newer generation or a removal of the same generation
+///    is already at that index);
 /// 6. palette writes, in list order;
 /// 7. slot assignments: if [`DeltaFlags::SLOTS_RESET`] is set, the whole
 ///    slot table is dropped first; then each assignment sets its slot
@@ -552,6 +561,7 @@ pub struct FrameDelta {
     pub(crate) order: Vec<OrderEdit>,
     pub(crate) rekeys: Vec<OrderEdit>,
     pub(crate) rows: Vec<RowWrite>,
+    pub(crate) removed_rows: Vec<PropId>,
     pub(crate) palette: Vec<PaletteWrite>,
     ranges: Vec<RangeWrite>,
     pub(crate) slots: Vec<SlotAssign>,
@@ -622,6 +632,7 @@ impl FrameDelta {
             order: Vec::new(),
             rekeys: Vec::new(),
             rows: Vec::new(),
+            removed_rows: Vec::new(),
             palette: Vec::new(),
             ranges: Vec::new(),
             slots: Vec::new(),
@@ -641,6 +652,7 @@ impl FrameDelta {
             order: Vec::with_capacity(capacity.edits),
             rekeys: Vec::with_capacity(capacity.ids),
             rows: Vec::with_capacity(capacity.edits),
+            removed_rows: Vec::with_capacity(capacity.edits),
             palette: Vec::with_capacity(capacity.edits),
             slots: Vec::with_capacity(GLYPH_SLOTS as usize),
             index: Index::new(capacity.ids),
@@ -669,6 +681,7 @@ impl FrameDelta {
         self.order.clear();
         self.rekeys.clear();
         self.rows.clear();
+        self.removed_rows.clear();
         self.ranges.clear();
         self.index.reset();
         self.clear_slots();
@@ -834,16 +847,54 @@ impl FrameDelta {
         }
     }
 
-    /// Write a local property row, replacing an earlier write of the same
-    /// index in this delta.
+    /// Write a local property row. Replaces an earlier write of the same
+    /// index in this delta unless that write carries a newer generation, and
+    /// drops an earlier removal of a strictly older generation. A stale write
+    /// (generation older than this delta's write, or not newer than this
+    /// delta's removal) is ignored.
     pub fn write_row(&mut self, id: PropId, row: RowLocal) {
-        let at = self.index.prop_row(id.index());
-        if at != NONE {
-            self.rows[at as usize] = RowWrite { id, row };
+        let slot = self.index.prop(id.index());
+        if slot.write != NONE && self.rows[slot.write as usize].id.generation() > id.generation() {
+            return;
+        }
+        if slot.remove != NONE {
+            if self.removed_rows[slot.remove as usize].generation() >= id.generation() {
+                return;
+            }
+            self.drop_row_remove(slot.remove);
+        }
+        if slot.write != NONE {
+            self.rows[slot.write as usize] = RowWrite { id, row };
         } else {
             let at = self.rows.len() as u32;
             self.rows.push(RowWrite { id, row });
-            self.index.set_prop_row(id.index(), at);
+            self.index.prop_mut(id.index()).write = at;
+        }
+    }
+
+    /// Remove whatever is live at `id`'s row index with a generation not newer
+    /// than `id`'s. Drops this delta's write of the index when its generation
+    /// is not newer either; an index keeps at most one removal, of the newest
+    /// generation asked for, and never carries both a write and a removal.
+    pub fn remove_row(&mut self, id: PropId) {
+        let slot = self.index.prop(id.index());
+        if slot.remove != NONE
+            && self.removed_rows[slot.remove as usize].generation() >= id.generation()
+        {
+            return;
+        }
+        if slot.write != NONE {
+            if self.rows[slot.write as usize].id.generation() > id.generation() {
+                return;
+            }
+            self.drop_row_write(slot.write);
+        }
+        if slot.remove != NONE {
+            self.removed_rows[slot.remove as usize] = id;
+        } else {
+            let at = self.removed_rows.len() as u32;
+            self.removed_rows.push(id);
+            self.index.prop_mut(id.index()).remove = at;
         }
     }
 
@@ -957,9 +1008,16 @@ impl FrameDelta {
         &self.rekeys
     }
 
-    /// The local row writes (each index at most once).
+    /// The local row writes (each index at most once, never beside a removal
+    /// of the same index).
     pub fn rows(&self) -> &[RowWrite] {
         &self.rows
+    }
+
+    /// The row removals (each index at most once, never beside a write of the
+    /// same index).
+    pub fn removed_rows(&self) -> &[PropId] {
+        &self.removed_rows
     }
 
     /// The palette writes, applied in this order.
@@ -1001,6 +1059,7 @@ impl FrameDelta {
             && self.order.is_empty()
             && self.rekeys.is_empty()
             && self.rows.is_empty()
+            && self.removed_rows.is_empty()
             && self.palette.is_empty()
             && self.slots.is_empty()
             && self.flags == DeltaFlags::EMPTY
@@ -1089,6 +1148,24 @@ impl FrameDelta {
         if let Some(moved) = self.rekeys.get(at as usize) {
             let index = moved.id.index();
             self.index.segment_mut(index).rekey = at;
+        }
+    }
+
+    fn drop_row_write(&mut self, at: u32) {
+        let dropped = self.rows.swap_remove(at as usize);
+        self.index.prop_mut(dropped.id.index()).write = NONE;
+        if let Some(moved) = self.rows.get(at as usize) {
+            let index = moved.id.index();
+            self.index.prop_mut(index).write = at;
+        }
+    }
+
+    fn drop_row_remove(&mut self, at: u32) {
+        let dropped = self.removed_rows.swap_remove(at as usize);
+        self.index.prop_mut(dropped.index()).remove = NONE;
+        if let Some(moved) = self.removed_rows.get(at as usize) {
+            let index = moved.index();
+            self.index.prop_mut(index).remove = at;
         }
     }
 }

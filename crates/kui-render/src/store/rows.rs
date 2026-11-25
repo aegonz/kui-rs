@@ -48,11 +48,30 @@ use crate::upload::Sink;
 const MAX_DEPTH: u32 = 64;
 const ROW_SIZE: u64 = size_of::<RowResolved>() as u64;
 
+/// Life-cycle state of a row slot at its current [`Rows::generation`].
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SlotState {
+    /// Never written or removed since creation / `FULL` reset.
+    Empty = 0,
+    /// Currently holds a live `RowLocal` at `generation[i]`.
+    Live = 1,
+    /// Explicitly removed at `generation[i]`; only a strictly newer
+    /// generation (`> generation[i]`) may occupy this slot again.
+    Removed = 2,
+}
+
 /// Local rows and the resolved mirror of the GPU's row table.
 pub(crate) struct Rows {
     local: Vec<Option<RowLocal>>,
     resolved: Vec<RowResolved>,
-    /// Rows below this may differ from the identity.
+    /// Highest `PropId` generation accepted at each slot (reset to 0 on
+    /// `FULL`); writes/removals with strictly older generations are ignored.
+    generation: Vec<u32>,
+    /// Occupancy / removal state of each slot at `generation[i]`.
+    slot_state: Vec<SlotState>,
+    /// Rows below this may differ from the identity or hold non-default
+    /// generation state.
     high: u32,
     /// The whole GPU table must be written (a new window: the slab starts
     /// zeroed, which is not the identity).
@@ -69,10 +88,11 @@ pub(crate) struct Rows {
     before: Vec<RowResolved>,
     noted: Vec<bool>,
     whole_since: bool,
-    /// Since the last drawn frame: the rows whose local row was written,
-    /// or whose drawn scroll offset changed without a write (an ancestor's
-    /// new map rounds it anew), each once, so damage knows which rows a
-    /// moved container carried as they were. Reserved at the table's size.
+    /// Since the last drawn frame: the rows whose local row was written or
+    /// removed, or whose drawn scroll offset changed without a write (an
+    /// ancestor's new map rounds it anew), each once, so damage knows which
+    /// rows a moved container carried as they were. Reserved at the table's
+    /// size.
     rewritten: Vec<u32>,
     rewritten_at: Vec<bool>,
     /// Each Scroll row's translation as the last resolve drew it, in its
@@ -86,15 +106,18 @@ pub(crate) struct Rows {
     noting: bool,
     pub(crate) out_of_range: u64,
     pub(crate) depth_exceeded: u64,
+    pub(crate) stale_writes: u64,
     /// Bumped whenever a local row is written or dropped: the layering's
     /// containers are read again when it moves.
     pub(crate) version: u64,
 }
 
-/// A Scroll row's viewport, in its parent's units, if it has one.
+/// A Scroll or Clip row's axis-aligned viewport/clip rect, in its parent's
+/// units, if it has one (`x0 < x1` and `y0 < y1`).
 pub(crate) fn viewport(row: &RowLocal) -> Option<[f32; 4]> {
     let [x0, y0, x1, y1] = row.params;
-    (row.row_kind() == Some(RowKind::Scroll) && x0 < x1 && y0 < y1).then_some(row.params)
+    (matches!(row.row_kind(), Some(RowKind::Scroll | RowKind::Clip)) && x0 < x1 && y0 < y1)
+        .then_some(row.params)
 }
 
 /// The device box of `rect` under `affine`.
@@ -120,6 +143,8 @@ impl Rows {
         Self {
             local: vec![None; rows],
             resolved: vec![RowResolved::IDENTITY; rows],
+            generation: vec![0; rows],
+            slot_state: vec![SlotState::Empty; rows],
             high: 0,
             whole: true,
             pending: true,
@@ -134,6 +159,7 @@ impl Rows {
             noting: false,
             out_of_range: 0,
             depth_exceeded: 0,
+            stale_writes: 0,
             version: 0,
         }
     }
@@ -163,11 +189,15 @@ impl Rows {
         }
     }
 
-    /// Forget every local row: a FULL delta.
+    /// Forget every local row and reset generation tracking: a FULL delta.
     pub(crate) fn reset(&mut self) {
-        for row in &mut self.local[..self.high as usize] {
+        let end = self.high as usize;
+        for row in &mut self.local[..end] {
             *row = None;
         }
+        self.generation[..end].fill(0);
+        self.slot_state[..end].fill(SlotState::Empty);
+        self.scroll_drawn[..end].fill([0.0; 2]);
         self.pending = true;
         self.version += 1;
     }
@@ -178,26 +208,63 @@ impl Rows {
         self.pending = true;
     }
 
-    /// Take a delta's local rows.
+    /// Take a delta's row removals (first) and local row writes, validating
+    /// `PropId` generations.
     pub(crate) fn apply(&mut self, delta: &FrameDelta) {
+        for &id in delta.removed_rows() {
+            let index = id.index();
+            let at = index as usize;
+            if at >= self.local.len() {
+                self.out_of_range += 1;
+                continue;
+            }
+            if id.generation() < self.generation[at] {
+                self.stale_writes += 1;
+                continue;
+            }
+            self.generation[at] = id.generation();
+            self.slot_state[at] = SlotState::Removed;
+            self.high = self.high.max(index + 1);
+            if self.local[at].take().is_some() {
+                self.scroll_drawn[at] = [0.0; 2];
+                if self.noting && !self.rewritten_at[at] {
+                    self.rewritten_at[at] = true;
+                    self.rewritten.push(index);
+                }
+                self.pending = true;
+                self.version += 1;
+            }
+        }
         for write in delta.rows() {
             let index = write.id.index();
-            match self.local.get_mut(index as usize) {
-                Some(slot) => {
-                    *slot = Some(write.row);
-                    let at = index as usize;
-                    if self.noting && !self.rewritten_at[at] {
-                        // Once per row between drawn frames: within the
-                        // reservation.
-                        self.rewritten_at[at] = true;
-                        self.rewritten.push(index);
-                    }
-                    self.high = self.high.max(index + 1);
-                    self.pending = true;
-                    self.version += 1;
-                }
-                None => self.out_of_range += 1,
+            let at = index as usize;
+            if at >= self.local.len() {
+                self.out_of_range += 1;
+                continue;
             }
+            let cur_gen = self.generation[at];
+            let next_gen = write.id.generation();
+            if next_gen < cur_gen
+                || (next_gen == cur_gen && self.slot_state[at] == SlotState::Removed)
+            {
+                self.stale_writes += 1;
+                continue;
+            }
+            let replaced = self.slot_state[at] != SlotState::Live || next_gen > cur_gen;
+            self.generation[at] = next_gen;
+            self.slot_state[at] = SlotState::Live;
+            self.local[at] = Some(write.row);
+            if replaced {
+                self.scroll_drawn[at] = write.row.affine[2];
+            }
+            if self.noting && !self.rewritten_at[at] {
+                // Once per row between drawn frames: within the reservation.
+                self.rewritten_at[at] = true;
+                self.rewritten.push(index);
+            }
+            self.high = self.high.max(index + 1);
+            self.pending = true;
+            self.version += 1;
         }
     }
 
@@ -210,7 +277,11 @@ impl Rows {
         for write in delta.rows() {
             high = high.max(write.id.index() + 1);
         }
-        let changes = self.pending || full || !delta.rows().is_empty();
+        for &id in delta.removed_rows() {
+            high = high.max(id.index() + 1);
+        }
+        let changes =
+            self.pending || full || !delta.rows().is_empty() || !delta.removed_rows().is_empty();
         if changes {
             u64::from(high.min(self.local.len() as u32)) * ROW_SIZE
         } else {
@@ -832,5 +903,180 @@ mod tests {
         delta.write_row(id(1), scroll.with_translation(0.0, -10.2));
         rows.apply(&delta);
         assert_eq!(rows.resolve(), 0, "-10 and -10.2 both draw at -15 pixels");
+    }
+
+    fn prop(index: u32, generation: u32) -> kui_records::PropId {
+        kui_records::PropId::new(index, generation).expect("small")
+    }
+
+    #[test]
+    fn stale_generation_writes_and_removals_are_ignored_and_counted() {
+        let mut rows = Rows::new(4);
+        let mut delta = FrameDelta::new();
+        delta.write_row(
+            prop(1, 2),
+            RowLocal::new(None, RowKind::Affine).with_translation(10.0, 20.0),
+        );
+        rows.apply(&delta);
+        rows.resolve();
+        assert_eq!(rows.stale_writes, 0);
+        assert_eq!(rows.resolved[1].affine[2], [10.0, 20.0]);
+
+        // Stale write (gen 1 < 2) and stale remove (gen 0 < 2) are dropped.
+        let mut stale = FrameDelta::new();
+        stale.write_row(
+            prop(1, 1),
+            RowLocal::new(None, RowKind::Affine).with_translation(99.0, 99.0),
+        );
+        rows.apply(&stale);
+        assert_eq!(rows.stale_writes, 1);
+        assert_eq!(rows.local(1).unwrap().affine[2], [10.0, 20.0]);
+
+        let mut stale_rm = FrameDelta::new();
+        stale_rm.remove_row(prop(1, 0));
+        rows.apply(&stale_rm);
+        assert_eq!(rows.stale_writes, 2);
+        assert!(rows.local(1).is_some());
+
+        // Same generation write (gen 2) succeeds while Live.
+        let mut live = FrameDelta::new();
+        live.write_row(
+            prop(1, 2),
+            RowLocal::new(None, RowKind::Affine).with_translation(30.0, 40.0),
+        );
+        rows.apply(&live);
+        rows.resolve();
+        assert_eq!(rows.stale_writes, 2);
+        assert_eq!(rows.resolved[1].affine[2], [30.0, 40.0]);
+
+        // Remove at gen 2 clears the slot; a subsequent write at gen 2 is stale.
+        let mut rm = FrameDelta::new();
+        rm.remove_row(prop(1, 2));
+        rows.apply(&rm);
+        rows.resolve();
+        assert!(rows.local(1).is_none());
+        assert_eq!(rows.resolved[1], RowResolved::IDENTITY);
+
+        let mut after_rm = FrameDelta::new();
+        after_rm.write_row(
+            prop(1, 2),
+            RowLocal::new(None, RowKind::Affine).with_translation(55.0, 66.0),
+        );
+        rows.apply(&after_rm);
+        assert_eq!(rows.stale_writes, 3);
+        assert!(rows.local(1).is_none());
+
+        // Strictly newer generation (gen 3) re-occupies the slot.
+        let mut next = FrameDelta::new();
+        next.write_row(
+            prop(1, 3),
+            RowLocal::new(None, RowKind::Affine).with_translation(7.0, 8.0),
+        );
+        rows.apply(&next);
+        rows.resolve();
+        assert_eq!(rows.stale_writes, 3);
+        assert_eq!(rows.resolved[1].affine[2], [7.0, 8.0]);
+
+        // FULL reset clears generation tracking so gen 0 is accepted again.
+        rows.reset();
+        let mut fresh = FrameDelta::new();
+        fresh.write_row(
+            prop(1, 0),
+            RowLocal::new(None, RowKind::Affine).with_translation(1.0, 2.0),
+        );
+        rows.apply(&fresh);
+        rows.resolve();
+        assert_eq!(rows.stale_writes, 3);
+        assert_eq!(rows.resolved[1].affine[2], [1.0, 2.0]);
+    }
+
+    #[test]
+    fn occupant_replacement_resets_scroll_drawn_and_marks_rewritten() {
+        let mut rows = Rows::new(4);
+        rows.set_noting(true);
+        let mut delta = FrameDelta::new();
+        delta.write_row(
+            prop(0, 1),
+            RowLocal::new(None, RowKind::Affine).with_affine([[1.0, 0.0], [0.0, 1.0], [0.0; 2]]),
+        );
+        delta.write_row(
+            prop(1, 1),
+            RowLocal::new(Some(at(0)), RowKind::Scroll).with_translation(0.0, -10.25),
+        );
+        rows.apply(&delta);
+        rows.resolve();
+        rows.drawn();
+        assert_eq!(rows.scroll_drawn[1], [0.0, -10.0]);
+
+        // New occupant (gen 2) at the same index takes a Scroll with a whole
+        // offset at a turned parent (no scroll rounding) -> scroll_drawn is
+        // reset to the new occupant's translation and row is marked rewritten.
+        let mut replace = FrameDelta::new();
+        replace.write_row(
+            prop(1, 2),
+            RowLocal::new(Some(at(0)), RowKind::Affine).with_translation(5.0, 6.0),
+        );
+        rows.apply(&replace);
+        rows.resolve();
+        assert_eq!(rows.scroll_drawn[1], [5.0, 6.0]);
+        assert!(rows.rewritten(1));
+        assert_eq!(rows.resolved[1].affine[2], [5.0, 6.0]);
+    }
+
+    #[test]
+    fn remove_row_resets_row_and_orphaned_descendants_and_writes_bound() {
+        let mut rows = Rows::new(4);
+        rows.set_noting(true);
+        let mut setup = FrameDelta::new();
+        let mut clip = RowLocal::new(None, RowKind::Scroll).with_translation(10.0, 20.0);
+        clip.params = [0.0, 0.0, 50.0, 40.0];
+        setup.write_row(prop(1, 1), clip);
+        setup.write_row(
+            prop(2, 1),
+            RowLocal::new(Some(at(1)), RowKind::Affine).with_translation(3.0, 4.0),
+        );
+        rows.apply(&setup);
+        rows.resolve();
+        rows.drawn();
+        assert_eq!(rows.resolved[2].affine[2], [13.0, 24.0]);
+        assert_eq!(rows.resolved[2].clip_box, [0.0, 0.0, 50.0, 40.0]);
+
+        let mut rm = FrameDelta::new();
+        rm.remove_row(prop(1, 1));
+        assert!(
+            rows.write_bound(&rm, false) >= 3 * ROW_SIZE,
+            "remove-only delta must reserve row upload bytes"
+        );
+        rows.apply(&rm);
+        let written = rows.resolve();
+        assert_eq!(written, 2 * ROW_SIZE, "removed row and child both changed");
+        assert_eq!(rows.resolved[1], RowResolved::IDENTITY);
+        assert_eq!(rows.resolved[2].affine[2], [3.0, 4.0]);
+        assert_eq!(rows.resolved[2].clip_box, RowResolved::UNCLIPPED_BOX);
+        assert!(rows.rewritten(1));
+    }
+
+    #[test]
+    fn clip_row_clips_descendants_without_scroll_rounding() {
+        let mut rows = Rows::new(4);
+        let mut delta = FrameDelta::new();
+        let root =
+            RowLocal::new(None, RowKind::Affine).with_affine([[2.0, 0.0], [0.0, 2.0], [10.0, 0.0]]);
+        let mut clip = RowLocal::new(Some(at(0)), RowKind::Clip).with_translation(0.25, -10.3);
+        clip.params = [5.0, 20.0, 105.0, 70.0];
+        let child = RowLocal::new(Some(at(1)), RowKind::Opacity);
+        delta.write_row(id(0), root);
+        delta.write_row(id(1), clip);
+        delta.write_row(id(2), child);
+        rows.apply(&delta);
+        rows.resolve();
+
+        let expected_box = [20.0, 40.0, 220.0, 140.0];
+        assert_eq!(rows.resolved[0].clip_box, RowResolved::UNCLIPPED_BOX);
+        assert_eq!(rows.resolved[1].clip_box, expected_box);
+        assert_eq!(rows.resolved[2].clip_box, expected_box);
+        // Unlike RowKind::Scroll, RowKind::Clip keeps its fractional translation exact.
+        assert_eq!(rows.resolved[1].affine[2], [10.5, -20.6]);
+        assert_eq!(rows.resolved[2].affine[2], [10.5, -20.6]);
     }
 }

@@ -285,3 +285,99 @@ fn shadows_under_moved_clip_edges_draw_as_a_fresh_frame() {
 fn lines_under_moved_clip_edges_draw_as_a_fresh_frame() {
     incremental("lines", &lines);
 }
+
+/// A `RowKind::Clip` row clips quads and lines identically to an axis-aligned
+/// viewport (matching `kui-oracle` and `assert_cut`), keeps fractional
+/// translations unrounded (unlike `RowKind::Scroll`), and damages cleanly when
+/// its edges move or when the clip row is removed via `FrameDelta::remove_row`.
+#[test]
+fn clip_kind_matches_oracle_and_damages_on_move_and_remove() {
+    let shared = common::shared();
+    for scale in SCALES {
+        let width = (120.0 * scale) as u32;
+        let height = (80.0 * scale) as u32;
+        let mut scene = OracleScene::new(width, height, root_row(scale, 0.0, 0.0), palette());
+        let mut clip =
+            RowLocal::new(Some(RowIndex::ZERO), RowKind::Clip).with_translation(0.35, -0.65);
+        clip.params = [14.3, 10.4, 96.7, 64.6];
+        let child = RowLocal::new(Some(RowIndex::new(1).expect("row 1")), RowKind::Opacity);
+        scene.rows.extend([clip, child]);
+        let r1 = RowIndex::new(1).expect("row 1");
+        let r2 = RowIndex::new(2).expect("row 2");
+        scene.push(vec![
+            Item::Quad(QuadRec::new([4.0, 12.0, 42.0, 36.0], Paint::slot(1), r1)),
+            Item::Quad(
+                QuadRec::new([56.0, 40.0, 108.0, 74.0], Paint::slot(2), r2).with_radii([3.0; 4]),
+            ),
+            Item::Line(LineRec::new(
+                [52.0, 4.0],
+                [88.0, 30.0],
+                2.0,
+                Paint::slot(3),
+                r2,
+            )),
+        ]);
+
+        let cut = scene.render();
+        let oracle = scene.oracle();
+        let report = oracle.compare(&cut, OracleTolerance::LINE_ENDS);
+        assert!(report.passed, "RowKind::Clip at {scale}x: {report}");
+
+        let mut open_scene = OracleScene::new(width, height, root_row(scale, 0.0, 0.0), palette());
+        let open_clip =
+            RowLocal::new(Some(RowIndex::ZERO), RowKind::Clip).with_translation(0.35, -0.65);
+        open_scene.rows.extend([open_clip, child]);
+        open_scene.segments = scene.segments.clone();
+        let open = open_scene.render();
+        let clip_box = resolve_rows(&scene.rows)[2].clip_box;
+        assert_cut("RowKind::Clip", &open, &cut, clip_box, true);
+
+        // Incremental move + stale write ignored + remove_row restores unclipped scene.
+        let (mut window, target) = common::window(&shared, width, height);
+        let mut init = scene.full();
+        // Rewrite row 1 and row 2 at generation 2 so stale gen 1 writes are tested.
+        init.write_row(kui_records::PropId::new(1, 2).expect("p1"), clip);
+        init.write_row(kui_records::PropId::new(2, 2).expect("p2"), child);
+        window.apply(&init);
+        assert_eq!(window.render(&target).outcome, Outcome::Full);
+
+        // Stale write at gen 1 is dropped, counted, and leaves IdenticalComposite.
+        let mut stale = FrameDelta::new();
+        stale.write_row(
+            kui_records::PropId::new(1, 1).expect("p1"),
+            RowLocal::new(Some(RowIndex::ZERO), RowKind::Clip).with_translation(50.0, 50.0),
+        );
+        window.apply(&stale);
+        assert_eq!(window.counters().stale_row_writes, 1);
+        assert_eq!(
+            window.render(&target).outcome,
+            Outcome::IdenticalComposite,
+            "stale write must not change the picture"
+        );
+
+        // Removing row 1 at gen 2 unclips row 1 and row 2 and resets row 1's translation.
+        let mut rm = FrameDelta::new();
+        rm.remove_row(kui_records::PropId::new(1, 2).expect("p1"));
+        window.apply(&rm);
+        let outcome = window.render(&target).outcome;
+        assert!(
+            matches!(outcome, Outcome::Damaged(_) | Outcome::Full),
+            "remove_row must redraw: {outcome:?}"
+        );
+        let after_rm = read_image(&shared, &target);
+
+        let mut fresh_after_rm =
+            OracleScene::new(width, height, root_row(scale, 0.0, 0.0), palette());
+        // Row 1 is IDENTITY (unwritten), row 2 has parent row 1 (also IDENTITY).
+        fresh_after_rm
+            .rows
+            .extend([RowLocal::new(None, RowKind::Affine), child]);
+        fresh_after_rm.segments = scene.segments.clone();
+        let expected_after_rm = fresh_after_rm.render();
+        assert_eq!(
+            differing(after_rm.as_raw(), expected_after_rm.as_raw()),
+            0,
+            "remove_row at {scale}x must match a fresh window with row 1 removed"
+        );
+    }
+}

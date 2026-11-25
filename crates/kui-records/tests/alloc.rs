@@ -93,6 +93,9 @@ fn fill(
             RowLocal::new(Some(RowIndex::ZERO), RowKind::Scroll).with_translation(0.0, i as f32),
         );
     }
+    for i in 0..10 {
+        delta.remove_row(PropId::new(2000 + first_index + i, 1).expect("24-bit index"));
+    }
     delta
         .write_palette(0, &[PaletteEntry { rgba: [0.5; 4] }; 8])
         .expect("in range");
@@ -450,6 +453,24 @@ fn respreads_past_the_rekey_lists_capacity_fold_by_index() {
     let allocations = allocations_during(|| report = accumulated.absorb_newer(&frame));
     assert_eq!(allocations, 0, "the overflow allocated");
     assert!(report.overflowed, "5,000 rekeys pass the 4,096-entry list");
+}
+
+#[test]
+fn row_removals_past_edit_capacity_overflow_without_allocating() {
+    let mut accumulated = FrameDelta::with_capacity(DeltaCapacity::STARTING);
+    let mut newer = FrameDelta::with_capacity(DeltaCapacity::STARTING);
+    for i in 0..600 {
+        accumulated.remove_row(PropId::new(i, 1).expect("id"));
+    }
+    for i in 600..1200 {
+        newer.remove_row(PropId::new(i, 1).expect("id"));
+    }
+    let mut report = FoldReport::default();
+    let allocations = allocations_during(|| report = accumulated.absorb_newer(&newer));
+    assert_eq!(allocations, 0, "overflowing removed_rows must not allocate");
+    assert!(report.overflowed, "1,200 removals pass the 1,024 edit cap");
+    assert!(accumulated.flags.contains(DeltaFlags::OVERFLOWED));
+    assert!(accumulated.removed_rows().is_empty());
 }
 
 #[test]

@@ -41,8 +41,10 @@ type Case<'a> = (
 struct Model {
     /// Segment index to (generation, order key, runs as (kind, bytes)).
     segments: BTreeMap<u32, ModelSegment>,
-    /// Row index to (generation, parent).
+    /// Row index to (generation, parent) for live rows.
     rows: BTreeMap<u32, (u32, u32)>,
+    /// Highest generation seen at each row index and whether it was removed.
+    row_state: BTreeMap<u32, (u32, bool)>,
     palette: BTreeMap<u32, [f32; 4]>,
     /// The slot table: slot index to (generation, key words).
     slots: BTreeMap<u32, (u8, [u32; 4])>,
@@ -57,6 +59,7 @@ fn apply(model: &mut Model, delta: &FrameDelta) {
         // A full delta writes the whole palette, so nothing older is kept.
         model.segments.clear();
         model.rows.clear();
+        model.row_state.clear();
         model.palette.clear();
         model.slots.clear();
     }
@@ -94,10 +97,31 @@ fn apply(model: &mut Model, delta: &FrameDelta) {
             segment.1 = edit.key;
         }
     }
+    for id in delta.removed_rows() {
+        let (cur_gen, _) = model
+            .row_state
+            .get(&id.index())
+            .copied()
+            .unwrap_or((0, false));
+        if id.generation() >= cur_gen {
+            model.row_state.insert(id.index(), (id.generation(), true));
+            model.rows.remove(&id.index());
+        }
+    }
     for row in delta.rows() {
-        model
-            .rows
-            .insert(row.id.index(), (row.id.generation(), parent_of(&row.row)));
+        let (cur_gen, removed) = model
+            .row_state
+            .get(&row.id.index())
+            .copied()
+            .unwrap_or((0, false));
+        if row.id.generation() > cur_gen || (row.id.generation() == cur_gen && !removed) {
+            model
+                .row_state
+                .insert(row.id.index(), (row.id.generation(), false));
+            model
+                .rows
+                .insert(row.id.index(), (row.id.generation(), parent_of(&row.row)));
+        }
     }
     for write in delta.palette_writes() {
         for (i, entry) in delta.palette_entries(write).iter().enumerate() {
@@ -126,6 +150,8 @@ enum Op {
     Rekey(u32, u32, u64),
     /// Row (index, generation) with a parent.
     Row(u32, u32, u32),
+    /// Remove row (index, generation).
+    RemoveRow(u32, u32),
     /// Palette from a slot, a count and a value.
     Palette(u16, u16, f32),
     /// Assign glyph slot (index, generation) to the key with this first
@@ -183,6 +209,9 @@ fn build_into(delta: &mut FrameDelta, flags: DeltaFlags, ops: &[Op]) {
                     PropId::new(index, generation).expect("24-bit index"),
                     RowLocal::new(Some(row(parent)), RowKind::Affine),
                 );
+            }
+            Op::RemoveRow(index, generation) => {
+                delta.remove_row(PropId::new(index, generation).expect("24-bit index"));
             }
             Op::Palette(first, count, value) => {
                 let entries = vec![PaletteEntry { rgba: [value; 4] }; count.into()];
@@ -253,6 +282,26 @@ fn rekeyed(delta: &FrameDelta) -> Vec<(u32, u32, u64)> {
         .rekeys()
         .iter()
         .map(|r| (r.id.index(), r.id.generation(), r.key))
+        .collect();
+    out.sort_unstable();
+    out
+}
+
+fn written_rows(delta: &FrameDelta) -> Vec<(u32, u32, u32)> {
+    let mut out: Vec<_> = delta
+        .rows()
+        .iter()
+        .map(|r| (r.id.index(), r.id.generation(), parent_of(&r.row)))
+        .collect();
+    out.sort_unstable();
+    out
+}
+
+fn removed_rows(delta: &FrameDelta) -> Vec<(u32, u32)> {
+    let mut out: Vec<_> = delta
+        .removed_rows()
+        .iter()
+        .map(|id| (id.index(), id.generation()))
         .collect();
     out.sort_unstable();
     out
@@ -506,13 +555,67 @@ fn fold_rules() {
             (none, &[Row(3, 0, 1), Row(4, 0, 2)]),
             (none, &[Row(3, 0, 8)]),
             |d| {
-                let mut rows: Vec<_> = d
-                    .rows()
-                    .iter()
-                    .map(|r| (r.id.index(), parent_of(&r.row)))
-                    .collect();
-                rows.sort_unstable();
-                assert_eq!(rows, [(3, 8), (4, 2)]);
+                assert_eq!(written_rows(d), [(3, 0, 8), (4, 0, 2)]);
+            },
+        ),
+        (
+            "a stale row write does not replace a newer generation",
+            &[Row(3, 1, 1)],
+            (none, &[Row(3, 2, 7)]),
+            (none, &[Row(3, 1, 9)]),
+            |d| {
+                assert_eq!(written_rows(d), [(3, 2, 7)]);
+                assert!(removed_rows(d).is_empty());
+            },
+        ),
+        (
+            "a row remove drops an older or same-generation write",
+            &[Row(3, 1, 1)],
+            (none, &[Row(3, 1, 7)]),
+            (none, &[RemoveRow(3, 1)]),
+            |d| {
+                assert!(written_rows(d).is_empty());
+                assert_eq!(removed_rows(d), [(3, 1)]);
+            },
+        ),
+        (
+            "a stale row remove does not drop a newer generation write",
+            &[Row(3, 1, 1)],
+            (none, &[Row(3, 2, 7)]),
+            (none, &[RemoveRow(3, 1)]),
+            |d| {
+                assert_eq!(written_rows(d), [(3, 2, 7)]);
+                assert!(removed_rows(d).is_empty());
+            },
+        ),
+        (
+            "a same-generation row write after a remove is ignored",
+            &[Row(3, 1, 1)],
+            (none, &[RemoveRow(3, 1)]),
+            (none, &[Row(3, 1, 9)]),
+            |d| {
+                assert!(written_rows(d).is_empty());
+                assert_eq!(removed_rows(d), [(3, 1)]);
+            },
+        ),
+        (
+            "a strictly newer row write after a remove drops the old remove",
+            &[Row(3, 1, 1)],
+            (none, &[RemoveRow(3, 1)]),
+            (none, &[Row(3, 2, 9)]),
+            |d| {
+                assert_eq!(written_rows(d), [(3, 2, 9)]);
+                assert!(removed_rows(d).is_empty());
+            },
+        ),
+        (
+            "a full newer delta clears row removals too",
+            &[Row(3, 1, 1)],
+            (none, &[RemoveRow(3, 1)]),
+            (full, &[Row(4, 1, 0)]),
+            |d| {
+                assert_eq!(written_rows(d), [(4, 1, 0)]);
+                assert!(removed_rows(d).is_empty());
             },
         ),
         (
@@ -764,6 +867,8 @@ struct App {
     /// Ids unmounted at some point, for stale edits.
     dead: Vec<(u32, u32)>,
     rows: BTreeMap<u32, (u32, u32)>,
+    next_row_generation: BTreeMap<u32, u32>,
+    dead_rows: Vec<(u32, u32)>,
     /// Slot to value of every palette entry written.
     palette: BTreeMap<u16, f32>,
     /// Glyph slot index to (generation, key word) of every live assignment.
@@ -801,6 +906,56 @@ impl App {
         ops
     }
 
+    fn row_op(&mut self, rng: &mut Rng) -> Option<Op> {
+        let row_index = rng.below(6);
+        match rng.below(5) {
+            0 | 1 => {
+                // Update live row or mount a new generation.
+                let generation = match self.rows.get(&row_index) {
+                    Some(&(g, _)) => g,
+                    None => {
+                        let g = *self.next_row_generation.entry(row_index).or_insert(1);
+                        self.next_row_generation.insert(row_index, g + 1);
+                        g
+                    }
+                };
+                let parent = rng.below(50);
+                self.rows.insert(row_index, (generation, parent));
+                Some(Op::Row(row_index, generation, parent))
+            }
+            2 => {
+                // Remove live row (if any), retiring its generation.
+                let (generation, _) = self.rows.remove(&row_index)?;
+                self.dead_rows.push((row_index, generation));
+                Some(Op::RemoveRow(row_index, generation))
+            }
+            3 => {
+                // Remount over live occupant with a strictly newer generation.
+                if let Some((old_g, _)) = self.rows.get(&row_index).copied() {
+                    self.dead_rows.push((row_index, old_g));
+                }
+                let generation = *self.next_row_generation.entry(row_index).or_insert(1);
+                self.next_row_generation.insert(row_index, generation + 1);
+                let parent = rng.below(50);
+                self.rows.insert(row_index, (generation, parent));
+                Some(Op::Row(row_index, generation, parent))
+            }
+            _ => {
+                // Stale write or stale remove of a retired row generation.
+                if self.dead_rows.is_empty() {
+                    return None;
+                }
+                let (dead_i, dead_g) =
+                    self.dead_rows[rng.below(self.dead_rows.len() as u32) as usize];
+                if rng.below(2) == 0 {
+                    Some(Op::Row(dead_i, dead_g, rng.below(50)))
+                } else {
+                    Some(Op::RemoveRow(dead_i, dead_g))
+                }
+            }
+        }
+    }
+
     fn frame(&mut self, rng: &mut Rng) -> Vec<Op> {
         let mut ops = Vec::new();
         for _ in 0..rng.below(12) {
@@ -834,11 +989,10 @@ impl App {
                     }
                     Op::Order(index, generation, u64::from(rng.below(100)))
                 }
-                (5, _) => {
-                    let row = (rng.below(6), rng.below(2), rng.below(50));
-                    self.rows.insert(row.0, (row.1, row.2));
-                    Op::Row(row.0, row.1, row.2)
-                }
+                (5, _) => match self.row_op(rng) {
+                    Some(op) => op,
+                    None => continue,
+                },
                 (6, _) => {
                     let (first, count) = (rng.below(8) as u16, 1 + rng.below(3) as u16);
                     let value = rng.below(4) as f32;

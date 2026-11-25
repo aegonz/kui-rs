@@ -14,7 +14,7 @@ use crate::delta::{ARENA_BUDGET_BYTES, DeltaFlags, FrameDelta, Run, SegmentWrite
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct FoldReport {
     /// The newer delta's entries replayed: rekeys, removals, segment
-    /// writes, runs, order edits, rows, palette writes and slot
+    /// writes, runs, order edits, row removals, rows, palette writes and slot
     /// assignments.
     pub entries: usize,
     /// Bytes copied into the accumulated arena.
@@ -177,6 +177,9 @@ impl FrameDelta {
         for edit in &newer.order {
             self.set_order_key(edit.id, edit.key);
         }
+        for &id in &newer.removed_rows {
+            self.remove_row(id);
+        }
         for row in &newer.rows {
             self.write_row(row.id, row.row);
         }
@@ -192,6 +195,7 @@ impl FrameDelta {
             + newer.removed.len()
             + newer.segments.len()
             + newer.order.len()
+            + newer.removed_rows.len()
             + newer.rows.len()
             + newer.palette.len()
             + newer.slots.len();
@@ -221,6 +225,11 @@ impl FrameDelta {
             && fits(self.order.len(), newer.order.len(), self.order.capacity())
             && self.rekeys_fit(newer)
             && fits(self.rows.len(), newer.rows.len(), self.rows.capacity())
+            && fits(
+                self.removed_rows.len(),
+                newer.removed_rows.len(),
+                self.removed_rows.capacity(),
+            )
             && fits(
                 self.palette.len(),
                 newer.palette.len(),

@@ -486,6 +486,9 @@ pub struct Counters {
     /// Local rows past the row table, and parent chains cut at the depth
     /// limit.
     pub row_errors: u64,
+    /// Row writes or removals dropped because their `PropId` generation was
+    /// older than (or removed at) the slot's current generation.
+    pub stale_row_writes: u64,
     /// Frames [`WindowRenderer::read_gpu_times`] read that gave no
     /// reading: a timestamp of 0, or an end not after its begin.
     pub invalid_gpu_times: u64,
@@ -1610,6 +1613,7 @@ impl WindowRenderer {
             damage: self.encoder.damage_stats(),
             resync_requests: self.store.resync.requests,
             row_errors: self.rows.out_of_range + self.rows.depth_exceeded,
+            stale_row_writes: self.rows.stale_writes,
             invalid_gpu_times: self.timer.as_ref().map_or(0, GpuTimer::invalid),
             lock: self.uploader.lock_waits(),
             glyphs: self.slots.stats(),

@@ -178,7 +178,7 @@ pub fn resolve_rows(rows: &[RowLocal]) -> Vec<RowResolved> {
         }
         let mut clip_box = parent.clip_box;
         let [x0, y0, x1, y1] = row.params;
-        if row.row_kind() == Some(RowKind::Scroll) && x0 < x1 && y0 < y1 {
+        if matches!(row.row_kind(), Some(RowKind::Scroll | RowKind::Clip)) && x0 < x1 && y0 < y1 {
             let corners = [[x0, y0], [x1, y0], [x0, y1], [x1, y1]].map(place);
             let (xs, ys) = (corners.map(|p| p[0]), corners.map(|p| p[1]));
             let low = |v: [f32; 4]| v.into_iter().fold(f32::INFINITY, f32::min);
