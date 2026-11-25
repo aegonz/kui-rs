@@ -1,21 +1,23 @@
 //! The floors, each with a planted-failure control.
 
 use std::cell::Cell;
+use std::sync::Arc;
 
 use kui_app::testing::{ALLOC_WARM_UP, Env, Harness};
 use kui_core::ab::{self, Desk};
 use kui_core::cells::{Latest, LatestTx, Local};
 use kui_core::inbox::{Inbox, Never};
-use kui_core::layout::{Constraints, Flex, ParentData, Size};
-use kui_core::node::{LaneBits, MountSpec, NodeId, NodeKind, SegmentSpec};
+use kui_core::layout::{Align2, Constraints, Flex, ParentData, Size};
+use kui_core::node::{LaneBits, MountSpec, NodeId, NodeKind, RecordReserve, SegmentSpec};
 use kui_core::phase::lane::{self, Paint};
 use kui_core::phase::{
     Body, BuildCx, Config, LayoutMutant, MEASURE, Marks, MeasureCx, Memo, MemoMutant, PAINT,
-    PaintCx, PlaceCx, Rd, StateId,
+    PaintCx, PlaceCx, Rd, StateId, TextConfig,
 };
 use kui_core::slots::At;
 use kui_counters::alloc::Counting;
 use kui_records::KindId;
+use kui_text::{DeclaredStyles, StyleId, TextStyle};
 
 #[global_allocator]
 static ALLOC: Counting = Counting::untagged();
@@ -1256,4 +1258,140 @@ fn virtual_lists(plant: bool) {
 #[should_panic(expected = "virtual list floor: the rows at 1012")]
 fn virtual_list_floor_control() {
     virtual_lists(true);
+}
+
+/// One of the text paint allocation floor's 300 warm labels: reads `tick` in
+/// Paint so every frame re-records its text via `PaintCx::text`; when `miss`
+/// is set, formats the ticking value itself so every frame misses the shape
+/// cache and allocates (positive control).
+struct TextFloorLabel {
+    index: u32,
+    style: StyleId,
+    tick: Latest<u64>,
+    miss: bool,
+}
+
+impl Body for TextFloorLabel {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        cx.text_args(format_args!("Label {:03}", self.index), self.style)
+            .size
+    }
+
+    fn paint(&mut self, rd: &Rd<'_, Paint>, cx: &mut PaintCx<'_>) {
+        let tick = rd.latest(&self.tick);
+        let paint = kui_records::Paint::slot(1);
+        if self.miss {
+            cx.text(
+                [0.0, 0.0],
+                format_args!("Tick {tick}"),
+                self.style,
+                Align2::LEFT_TOP,
+                paint,
+            );
+        } else {
+            cx.text(
+                [0.0, 0.0],
+                format_args!("Label {:03}", self.index),
+                self.style,
+                Align2::LEFT_TOP,
+                paint,
+            );
+        }
+    }
+}
+
+fn text_paint_harness(miss_last: bool) -> (Harness, impl FnMut(&mut Harness)) {
+    const LABELS: usize = 300;
+    let mut styles = DeclaredStyles::new();
+    let style = styles.declare(&TextStyle::default().font_size(13.0).max_lines(1));
+    let fonts = Arc::new(kui_text::testing::plex_sans());
+    let config = Config {
+        nodes: LABELS + 2,
+        ..Config::default()
+    }
+    .with_text(TextConfig::new(fonts, styles));
+    let mut harness = Harness::with_config(Env::PANEL, config, ());
+    let (tick, tx) = harness.latest(0_u64);
+    let root = harness.root();
+    harness.edit(|lease| {
+        let col = lease
+            .mount(
+                Some(root),
+                At::End,
+                MountSpec::new(NodeKind::new(1)),
+                Flex::column(),
+            )
+            .expect("column mount");
+        let spec = MountSpec {
+            reserve: RecordReserve::NONE.glyph_run(16),
+            ..painting(1)
+        };
+        for index in 0..LABELS {
+            lease
+                .mount(
+                    Some(col),
+                    At::End,
+                    spec,
+                    TextFloorLabel {
+                        index: index as u32,
+                        style,
+                        tick: tick.clone(),
+                        miss: miss_last && index + 1 == LABELS,
+                    },
+                )
+                .expect("label mount");
+        }
+    });
+    harness.step();
+    (harness, ticks(tx))
+}
+
+/// 300 warm equal text labels re-recording via `PaintCx::text` every frame:
+/// zero heap allocations, zero new shapes, zero new glyph slots, and every
+/// equal label cut off.
+#[test]
+fn paint_text_floor() {
+    let (mut harness, mut tick) = text_paint_harness(false);
+    let paint_before = harness.core().phases().paint_stats();
+    let slots_before = harness.core().phases().slot_stats().unwrap();
+    let shapes_before = harness
+        .core_mut()
+        .phases_mut()
+        .text_mut()
+        .unwrap()
+        .shape_invocations();
+
+    harness.assert_no_allocs(120, &mut tick);
+
+    let paint_after = harness.core().phases().paint_stats();
+    let slots_after = harness.core().phases().slot_stats().unwrap();
+    let shapes_after = harness
+        .core_mut()
+        .phases_mut()
+        .text_mut()
+        .unwrap()
+        .shape_invocations();
+    assert_eq!(
+        paint_after.writes, paint_before.writes,
+        "equal text cut off"
+    );
+    assert_eq!(
+        (slots_after.assigned, slots_after.resets, slots_after.full),
+        (slots_before.assigned, 0, 0),
+        "no new slots on steady frames"
+    );
+    assert_eq!(shapes_after, shapes_before, "no shapes on warm frames");
+    // Anchor: verify a tick actually runs Paint on all 300 labels.
+    tick(&mut harness);
+    let step = harness.step();
+    assert_eq!(step.visits.lane(PAINT), 300, "{step:?}");
+}
+
+/// Planted control: one label formats an ever-increasing tick, missing the
+/// shape cache and allocating, which the allocation floor catches.
+#[test]
+#[should_panic(expected = "allocation floor")]
+fn paint_text_floor_control() {
+    let (mut harness, tick) = text_paint_harness(true);
+    harness.assert_no_allocs(120, tick);
 }

@@ -727,6 +727,19 @@ fn a_full_replay_without_the_palette_is_caught() {
     hunt_paint(PaintMutant::FullSkipsPalette, &[Check::Replay]);
 }
 
+#[test]
+fn dropped_glyph_slot_assignments_are_caught() {
+    hunt_paint(PaintMutant::DropSlotAssign, &[Check::Records]);
+}
+
+#[test]
+fn dropped_given_bounds_are_caught() {
+    hunt_paint(
+        PaintMutant::DropGivenBounds,
+        &[Check::Records, Check::Store],
+    );
+}
+
 /// Every check but the recheck off: a dropped Paint edge leaves a painting
 /// node that should have re-painted with its old records, and re-running
 /// its Paint shows it. (The edge is a Paint one so layout stays right: a

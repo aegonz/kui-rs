@@ -26,6 +26,8 @@ use kui_text::{DeclaredStyles, FontLibrary, GlyphKey, PrewarmReport, StyleId, Te
 
 use super::{Config, Phases};
 use crate::layout::Size;
+use crate::paint::SlotStats;
+use crate::paint::slots::LocalSlots;
 
 /// The text a window shapes ([`Config::text`]): the fonts, and the styles
 /// the app declares.
@@ -48,9 +50,12 @@ impl TextConfig {
     }
 }
 
-/// A window's engine and what preparing it cost.
-pub(super) struct WindowText {
-    engine: TextEngine,
+/// A window's text engine, its per-window glyph slot cache, reusable format
+/// scratch, and what preparing the engine cost.
+pub(crate) struct WindowText {
+    pub(crate) engine: TextEngine,
+    pub(crate) slots: LocalSlots,
+    pub(crate) scratch: String,
     prewarm: PrewarmReport,
 }
 
@@ -58,7 +63,12 @@ impl WindowText {
     /// The engine `config` describes, prepared on the calling thread.
     pub(super) fn new(config: &TextConfig) -> Self {
         let (engine, prewarm) = TextEngine::prepared(&config.fonts, &config.styles);
-        Self { engine, prewarm }
+        Self {
+            engine,
+            slots: LocalSlots::new(),
+            scratch: String::with_capacity(256),
+            prewarm,
+        }
     }
 
     /// The engine, for Measure's text verbs.
@@ -158,6 +168,28 @@ impl Phases {
     /// ([`TextEngine::unknown_styles`]).
     pub const fn textless_measures(&self) -> u64 {
         self.layout.textless
+    }
+
+    /// Text verb calls in Paint that drew nothing because the window has no
+    /// text engine ([`Config::text`]); a debug build stops at the first.
+    /// Unknown styles are the engine's count
+    /// ([`TextEngine::unknown_styles`]).
+    pub fn textless_paints(&self) -> u64 {
+        self.tree.paint.textless_paints()
+    }
+
+    /// What the window's glyph slot cache did since the window was made, when
+    /// [`Config::text`] is set.
+    pub fn slot_stats(&self) -> Option<SlotStats> {
+        self.text.as_deref().map(|text| text.slots.stats())
+    }
+
+    /// Replace the glyph slot cache with a smaller table for full-table tests.
+    #[cfg(test)]
+    pub(crate) fn set_glyph_slot_capacity(&mut self, capacity: usize) {
+        if let Some(text) = &mut self.text {
+            text.slots = LocalSlots::with_capacity(capacity);
+        }
     }
 
     /// The window's text engine, when its [`Config::text`] is set.

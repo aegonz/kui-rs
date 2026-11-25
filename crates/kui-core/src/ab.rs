@@ -20,9 +20,9 @@ use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextStyle};
 use crate::cells::{Changes, Latest, LatestTx, Local, Rows, Shared, SharedTx};
 use crate::inbox::{Budget, Inbox, InboxTx, Never};
 use crate::input::{Input, Pending, Point, Stamp};
-use crate::layout::{Constraints, Flex, Grid, ParentData, Size, Track};
+use crate::layout::{Align2, Constraints, Flex, Grid, ParentData, Size, Track};
 use crate::node::{MountSpec, NodeError, NodeFlags, NodeId, NodeKind, RecordReserve, SegmentSpec};
-use crate::paint::PaintStats;
+use crate::paint::{PaintStats, SlotStats};
 use crate::phase::{
     Body, BuildCx, Config, Lease, Marks, MeasureCx, PaintCx, Phases, PlaceCx, Rd, StateId,
     TextConfig, lane,
@@ -1589,6 +1589,175 @@ impl PaintLoad {
     }
 }
 
+/// `core/paint_text`'s labels (300 labels, 10% changing each frame).
+const PAINT_TEXT_LABELS: usize = 300;
+/// Every tenth label cycles through [`PRICES`] warm strings.
+const PAINT_TEXT_CHANGE_EVERY: usize = 10;
+
+/// One label of `core/paint_text`: measures and paints its text through
+/// `PaintCx::text`.
+struct PaintTextLabel {
+    index: u32,
+    style: StyleId,
+    tick: Option<StateId<Tick>>,
+}
+
+impl Body for PaintTextLabel {
+    fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        let size = match self.tick {
+            Some(tick) => {
+                let cents = *rd.local(&rd.state(tick).cents) + u64::from(self.index);
+                cx.text_args(
+                    format_args!("{}.{:02}", cents / 100, cents % 100),
+                    self.style,
+                )
+            }
+            None => cx.text_args(format_args!("SYM {:03}", self.index), self.style),
+        };
+        size.size
+    }
+
+    fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+        let paint = Fill::slot(1);
+        match self.tick {
+            Some(tick) => {
+                let cents = *rd.local(&rd.state(tick).cents) + u64::from(self.index);
+                cx.text(
+                    [0.0, 0.0],
+                    format_args!("{}.{:02}", cents / 100, cents % 100),
+                    self.style,
+                    Align2::LEFT_TOP,
+                    paint,
+                );
+            }
+            None => {
+                cx.text(
+                    [0.0, 0.0],
+                    format_args!("SYM {:03}", self.index),
+                    self.style,
+                    Align2::LEFT_TOP,
+                    paint,
+                );
+            }
+        }
+    }
+}
+
+/// `core/paint_text`'s window and frame (S7b3).
+///
+/// 300 labels under a column, 10% (30 labels) cycling through warm
+/// tabular-digit strings every frame so steady frames exercise `PaintCx::text`,
+/// `LocalSlots` hits, glyph-run recording, and delta publication with zero
+/// shapes and zero allocations.
+pub struct PaintTextLoad {
+    phases: Phases,
+    delta: FrameDelta,
+    tick: StateId<Tick>,
+}
+
+impl PaintTextLoad {
+    /// The window, with text in `fonts`, after its first FULL frame.
+    ///
+    /// # Panics
+    ///
+    /// Never: the table holds its nodes.
+    #[must_use]
+    pub fn new(fonts: Arc<FontLibrary>) -> Self {
+        let mut styles = DeclaredStyles::new();
+        let style = styles.declare(
+            &TextStyle::default()
+                .font_size(13.0)
+                .max_lines(1)
+                .shaping(kui_text::TextShaping::Numeric),
+        );
+        let config = Config {
+            nodes: 2 + PAINT_TEXT_LABELS,
+            ..Config::default()
+        }
+        .with_text(TextConfig::new(fonts, styles));
+        let mut phases = Phases::new(config, || {}, ());
+        phases.set_viewport(800, 600, 1.0);
+        let col_spec = MountSpec::new(NodeKind::new(1));
+        let label_spec = MountSpec {
+            reserve: RecordReserve::NONE.glyph_run(16),
+            ..col_spec.segment(SegmentSpec::default())
+        };
+        let tick = {
+            let mut lease = phases.lease();
+            let tick = lease.insert_state(|cx| Tick {
+                cents: cx.local(10_000),
+            });
+            let root = lease.root();
+            let column = lease
+                .mount(Some(root), At::End, col_spec, Flex::column())
+                .expect("a mount");
+            for index in 0..PAINT_TEXT_LABELS {
+                let label = PaintTextLabel {
+                    index: index as u32,
+                    style,
+                    tick: index
+                        .is_multiple_of(PAINT_TEXT_CHANGE_EVERY)
+                        .then_some(tick),
+                };
+                lease
+                    .mount(Some(column), At::End, label_spec, label)
+                    .expect("a mount");
+            }
+            tick
+        };
+        let mut delta = FrameDelta::with_capacity(DeltaCapacity {
+            arena_bytes: 256 << 10,
+            segments: 512,
+            runs: 512,
+            edits: 64,
+            ids: 512,
+        });
+        phases.frame(true, &mut delta);
+        delta.reset();
+        Self {
+            phases,
+            delta,
+            tick,
+        }
+    }
+
+    /// Frame `k`; returns the segments it wrote, plus one when it showed
+    /// something.
+    #[inline]
+    pub fn frame(&mut self, k: u64) -> u64 {
+        let cents = 10_000 + k % PRICES;
+        self.phases
+            .lease()
+            .update(self.tick, |state, marks| state.cents.set(marks, cents));
+        let frame = self.phases.frame(false, &mut self.delta);
+        let written = self.delta.segments().len() as u64 + u64::from(frame.shown);
+        self.delta.reset();
+        written
+    }
+
+    /// The window (tests).
+    #[must_use]
+    pub const fn phases(&self) -> &Phases {
+        &self.phases
+    }
+
+    /// Cumulative glyph slot stats.
+    #[must_use]
+    pub fn slot_stats(&self) -> Option<SlotStats> {
+        self.phases.slot_stats()
+    }
+
+    /// The shapes the window's engine has made, and its evictions.
+    ///
+    /// # Panics
+    ///
+    /// Never: the window has text.
+    pub fn shapes(&mut self) -> (u64, u64) {
+        let engine = self.phases.text_mut().expect("a window with text");
+        (engine.shape_invocations(), engine.evictions())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, OnceLock};
@@ -1597,8 +1766,9 @@ mod tests {
 
     use super::{
         BURST, CHARTS, CHUNKS, CellStore, CellStoreEqual, EQUAL, GRID_COLUMNS, GRID_ROWS, GridLoad,
-        HitLoad, LABELS, LayoutLoad, LayoutStep, NOTE_EVERY, PRICES, PaintKind, PaintLoad,
-        ReconcileLoad, RowsLoad, TICK_EVERY, TextLoad, TextStep, grid_lines, strip_quads,
+        HitLoad, LABELS, LayoutLoad, LayoutStep, NOTE_EVERY, PAINT_TEXT_CHANGE_EVERY,
+        PAINT_TEXT_LABELS, PRICES, PaintKind, PaintLoad, PaintTextLoad, ReconcileLoad, RowsLoad,
+        TICK_EVERY, TextLoad, TextStep, grid_lines, strip_quads,
     };
     use crate::phase::{MEASURE, PAINT, PLACE};
 
@@ -1758,6 +1928,37 @@ mod tests {
         let mut full = PaintLoad::new(PaintKind::Full);
         let segments = CHARTS * (1 + CHUNKS) + 3;
         assert_eq!(full.frame(0), u64::from(segments) + 1);
+    }
+
+    /// Warm `PaintTextLoad` frames repaint and publish the 30 cycling labels
+    /// (10% of 300) with zero new shapes and zero new glyph slot assignments.
+    #[test]
+    fn paint_text_load_warm_frames_shape_and_assign_nothing() {
+        let mut load = PaintTextLoad::new(fonts());
+        for k in 1..=PRICES {
+            load.frame(k);
+        }
+        let changed = (PAINT_TEXT_LABELS / PAINT_TEXT_CHANGE_EVERY) as u64;
+        let (shapes, evicted) = load.shapes();
+        let slots_before = load.slot_stats().unwrap();
+        for k in 1..=6 {
+            let visits_before = load.phases().visits();
+            assert_eq!(load.frame(k), changed + 1, "frame {k}");
+            let visits = load.phases().visits().since(visits_before);
+            assert_eq!(
+                (visits.lane(MEASURE), visits.lane(PLACE), visits.lane(PAINT)),
+                (changed, 0, changed),
+                "frame {k}: {visits:?}"
+            );
+        }
+        assert_eq!(load.shapes(), (shapes, evicted), "warm: zero shapes");
+        assert_eq!(evicted, 0);
+        let slots_after = load.slot_stats().unwrap();
+        assert_eq!(
+            (slots_after.assigned, slots_after.resets, slots_after.full),
+            (slots_before.assigned, 0, 0),
+            "warm: zero new glyph slot assignments"
+        );
     }
 
     /// Each frame reads `k` from each of the three value cells, takes the

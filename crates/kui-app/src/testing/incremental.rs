@@ -230,7 +230,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use kui_core::cells::{CellId, Changes, Latest, LatestTx, Local, Shared, SharedTx};
 use kui_core::inbox::{Budget, Inbox, InboxTx, Never};
 use kui_core::input::Point;
-use kui_core::layout::{Constraints, Cross, Fit, Main, Size, fit, snap, snap_size};
+use kui_core::layout::{Align2, Constraints, Cross, Fit, Main, Size, fit, snap, snap_size};
 use kui_core::node::{
     LaneBits, MountSpec, NodeFlags, NodeId, NodeKind, NodeTable, RecordReserve, ReserveTotals,
     SegmentSpec, Unmounted,
@@ -244,8 +244,9 @@ use kui_core::phase::{
 use kui_core::slots::At;
 use kui_core::visits::Visits;
 use kui_records::{
-    FrameDelta, KindId, Layer, LineRec, Paint, PaletteEntry, PropId, QuadRec, RowIndex, RowKind,
-    RowLocal, SegmentId, flags,
+    AA_PAD_PX, FrameDelta, GlyphKeyBits, GlyphRec, KindId, Layer, LineRec, Paint, Paint32,
+    PaletteEntry, PropId, QuadRec, Record, RowIndex, RowKind, RowLocal, SNAP_PAD_PX, SegmentId,
+    flags,
 };
 use kui_text::{DeclaredStyles, StyleId, TextEngine, TextStyle};
 
@@ -508,6 +509,56 @@ impl ModelText {
     fn wraps(&self, text: &str, style: usize, c: Constraints, scale: f32) -> bool {
         let free = Constraints::loose(Size::new(f32::INFINITY, f32::INFINITY));
         self.size(text, style, c, scale).height > self.size(text, style, free, scale).height
+    }
+
+    /// Expected glyph records (by semantic [`GlyphKeyBits`], independent of raw
+    /// slot indices) and run `(bounds, pad)` for `text` drawn at `[0.0, 0.0]`
+    /// with `Align2::LEFT_TOP` at `base` (in root units) with `row` and `paint`.
+    #[allow(clippy::too_many_arguments)]
+    fn glyphs(
+        &self,
+        text: &str,
+        style: usize,
+        c: Constraints,
+        scale: f32,
+        base: [f32; 2],
+        row: RowIndex,
+        paint: Paint,
+    ) -> (Vec<WantRec>, Option<([f32; 4], f32)>) {
+        if text.is_empty() {
+            return (Vec::new(), None);
+        }
+        let id = oracle_text().1[style];
+        let px = Self::px(c.max.width, scale);
+        let mut engine = self.0.borrow_mut();
+        let shape = engine.shape(text, id, px, scale).expect("a declared style");
+        let Some([left, top, right, bottom]) = shape.ink() else {
+            return (Vec::new(), None);
+        };
+        let base_x = (base[0] * scale).round() as i32;
+        let base_y = (base[1] * scale).round() as i32;
+        let bounds = [
+            (base_x + left) as f32 / scale,
+            (base_y + top) as f32 / scale,
+            (base_x + right) as f32 / scale,
+            (base_y + bottom) as f32 / scale,
+        ];
+        let color = paint.word();
+        let glyph_flags = paint.apply_flag(0, 0) | flags::SNAP;
+        let row_u32 = row.get();
+        let records = shape
+            .displayed_runs()
+            .iter()
+            .flat_map(|run| run.located())
+            .map(|(key, [gx, gy])| WantRec::Glyph {
+                origin: [(base_x + gx) as f32 / scale, (base_y + gy) as f32 / scale],
+                key: GlyphKeyBits::from_words(key.to_bits()),
+                color,
+                row: row_u32,
+                flags: glyph_flags,
+            })
+            .collect();
+        (records, Some((bounds, AA_PAD_PX + SNAP_PAD_PX)))
     }
 }
 
@@ -1925,6 +1976,8 @@ struct Expect {
     base: [f32; 2],
     /// What it draws: [`strokes`] of its last Paint's sum and its size.
     strokes: Vec<Stroke>,
+    /// Text drawn by a measured text leaf: `(style_idx, text, committed, paint)`.
+    text: Option<(usize, String, Constraints, Paint)>,
     /// It is in the overlay band.
     overlay: bool,
 }
@@ -3171,12 +3224,22 @@ impl Reference {
                 [sum[0] / scale, sum[1] / scale]
             };
             let rect = self.rect(key);
+            let text = node.text().and_then(|style| {
+                let laid = self.layout.get(&key)?;
+                let words = Words {
+                    kind: node.spec.kind.get(),
+                    sum,
+                };
+                let paint = Paint::slot(((sum >> 3) & 0xff) as u16);
+                Some((style, words.to_string(), laid.c, paint))
+            });
             expected.insert(
                 key,
                 Expect {
                     root,
                     base,
                     strokes: strokes(sum, Size::new(rect[2], rect[3])).collect(),
+                    text,
                     overlay: node.spec.flags.contains(NodeFlags::OVERLAY),
                 },
             );
@@ -3950,6 +4013,23 @@ impl Body for Leaf {
                 Stroke::Rect(rect, paint) => cx.fill_rect(rect, paint),
                 Stroke::Line(a, b, width, paint) => cx.draw_line(a, b, width, paint),
             }
+        }
+        if !self.root
+            && let Some(style) = rules::text(self.kind)
+        {
+            let style = oracle_text().1[style];
+            let words = Words {
+                kind: self.kind,
+                sum,
+            };
+            let paint = Paint::slot(((sum >> 3) & 0xff) as u16);
+            cx.text(
+                [0.0, 0.0],
+                format_args!("{words}"),
+                style,
+                Align2::LEFT_TOP,
+                paint,
+            );
         }
     }
 
@@ -5394,7 +5474,8 @@ fn check_planted(run: &Run, plant: impl FnOnce(&mut Live)) -> Result<Summary, Fa
             &mut failures,
         );
         count_step(&reference, &mut summary);
-        let want_drawn = wanted(&reference.expected(), &live);
+        let expected = reference.expected();
+        let want_drawn = wanted(&reference, &expected, &live);
         check_frames(
             &mut reference,
             &seen.step,
@@ -5879,13 +5960,28 @@ fn check_fresh(reference: &Reference, live: &Live, failures: &mut Vec<(Check, St
     }
 }
 
+/// One expected record: raw bytes for quads/lines, or a semantic glyph keyed by
+/// [`GlyphKeyBits`] (verified up to the live slot-to-key bijection).
+#[derive(Debug, Clone, PartialEq)]
+enum WantRec {
+    Raw(Rec),
+    Glyph {
+        origin: [f32; 2],
+        key: GlyphKeyBits,
+        color: Paint32,
+        row: u32,
+        flags: u32,
+    },
+}
+
 /// A painting node's segment as the model says the drawing side holds it.
 #[derive(Debug, Clone, PartialEq)]
 struct Want {
     id: SegmentId,
     layer: Layer,
     root_row: RowIndex,
-    records: Vec<Rec>,
+    records: Vec<WantRec>,
+    bounds: Vec<([f32; 4], f32)>,
 }
 
 /// The segment id a node's segment takes.
@@ -5896,10 +5992,14 @@ fn segment_of(id: NodeId) -> SegmentId {
 /// The model's segments after a frame, by key: each painting node that
 /// records something, with its live id and drawn with its root's live
 /// origin row (a node the live side lacks is the structure check's).
-fn wanted(expected: &BTreeMap<Key, Expect>, live: &Live) -> BTreeMap<Key, Want> {
+fn wanted(
+    reference: &Reference,
+    expected: &BTreeMap<Key, Expect>,
+    live: &Live,
+) -> BTreeMap<Key, Want> {
+    let scale = reference.screen.scale();
     expected
         .iter()
-        .filter(|(_, expect)| !expect.strokes.is_empty())
         .filter_map(|(&key, expect)| {
             let id = live.id_of(key)?;
             let root_row = live.origin_of(expect.root)?;
@@ -5908,14 +6008,30 @@ fn wanted(expected: &BTreeMap<Key, Expect>, live: &Live) -> BTreeMap<Key, Want> 
             } else {
                 Layer::Base
             };
-            let records = records(&expect.strokes, expect.base, root_row);
+            let mut recs: Vec<WantRec> = records(&expect.strokes, expect.base, root_row)
+                .into_iter()
+                .map(WantRec::Raw)
+                .collect();
+            let mut bounds = Vec::new();
+            if let Some((style, text, c, paint)) = &expect.text {
+                let (glyphs, run_bounds) =
+                    reference
+                        .text
+                        .glyphs(text, *style, *c, scale, expect.base, root_row, *paint);
+                recs.extend(glyphs);
+                bounds.extend(run_bounds);
+            }
+            if recs.is_empty() {
+                return None;
+            }
             Some((
                 key,
                 Want {
                     id: segment_of(id),
                     layer,
                     root_row,
-                    records,
+                    records: recs,
+                    bounds,
                 },
             ))
         })
@@ -5975,8 +6091,43 @@ fn check_origin_rows(
     }
 }
 
+/// Whether a drawn record matches the model's `want` record, resolving glyph
+/// slots through `slots`.
+fn record_matches(
+    drawn_rec: &Rec,
+    want_rec: &WantRec,
+    slots: &BTreeMap<u32, (u8, GlyphKeyBits)>,
+) -> bool {
+    match want_rec {
+        WantRec::Raw(raw) => drawn_rec == raw,
+        WantRec::Glyph {
+            origin,
+            key,
+            color,
+            row,
+            flags,
+        } => {
+            if drawn_rec.0 != KindId::Glyph || drawn_rec.1.len() != GlyphRec::SIZE {
+                return false;
+            }
+            let glyph: GlyphRec = *bytemuck::from_bytes(&drawn_rec.1);
+            let Some(&(generation, mapped)) = slots.get(&glyph.slot.index()) else {
+                return false;
+            };
+            generation != 0
+                && generation == glyph.slot.generation()
+                && mapped == *key
+                && glyph.origin == *origin
+                && glyph.color() == *color
+                && glyph.row() == *row
+                && glyph.flags() == *flags
+        }
+    }
+}
+
 /// The records check: the drawing side holds the model's segments and no
-/// other, its origin rows, its order along the tree and its palette.
+/// other, its origin rows, its order along the tree, its palette, and a
+/// 1-to-1 live glyph slot table matching every glyph record's key.
 fn check_records(
     reference: &Reference,
     live: &Live,
@@ -5984,6 +6135,19 @@ fn check_records(
     drawn: &Drawn,
     failures: &mut Vec<(Check, String)>,
 ) {
+    // Bijection check: every live slot index maps to a distinct GlyphKeyBits.
+    let mut seen_keys = HashSet::with_capacity(drawn.slots.len());
+    for (&index, &(generation, key)) in &drawn.slots {
+        if generation == 0 || !seen_keys.insert(key) {
+            failures.push((
+                Check::Records,
+                format!(
+                    "slot table bijection broken at slot {index} (gen {generation}, key {key:?})"
+                ),
+            ));
+            break;
+        }
+    }
     for (key, want) in want {
         match drawn.segments.get(&want.id.index()) {
             Some(seg) if seg.id == want.id => {
@@ -5997,12 +6161,27 @@ fn check_records(
                         ),
                     ));
                 }
-                if seg.records != want.records {
+                if seg.bounds != want.bounds {
+                    failures.push((
+                        Check::Records,
+                        format!(
+                            "node {key}'s run bounds {:?}; the model's {:?}",
+                            seg.bounds, want.bounds
+                        ),
+                    ));
+                }
+                if seg.records.len() != want.records.len()
+                    || seg
+                        .records
+                        .iter()
+                        .zip(&want.records)
+                        .any(|(d, w)| !record_matches(d, w, &drawn.slots))
+                {
                     let at = seg
                         .records
                         .iter()
                         .zip(&want.records)
-                        .position(|(drawn, want)| drawn != want);
+                        .position(|(d, w)| !record_matches(d, w, &drawn.slots));
                     failures.push((
                         Check::Records,
                         format!(
@@ -6133,6 +6312,15 @@ fn check_store(live: &Live, drawn: &Drawn, failures: &mut Vec<(Check, String)>) 
                             "node {key} draws {} records, the store holds {}, or others",
                             seg.records.len(),
                             stored.records.len()
+                        ),
+                    ));
+                }
+                if seg.bounds != stored.bounds {
+                    failures.push((
+                        Check::Store,
+                        format!(
+                            "node {key} draws bounds {:?}, the store holds {:?}",
+                            seg.bounds, stored.bounds
                         ),
                     ));
                 }
@@ -6271,6 +6459,16 @@ fn check_replay(live: &Live, drawn: &Drawn, failures: &mut Vec<(Check, String)>)
                 "the replayed palette ({} slots) is not the drawn one ({} slots)",
                 fresh.palette.len(),
                 drawn.palette.len()
+            ),
+        ));
+    }
+    if fresh.slots != drawn.slots {
+        failures.push((
+            Check::Replay,
+            format!(
+                "the replayed glyph slots ({} entries) differ from the drawn ones ({} entries)",
+                fresh.slots.len(),
+                drawn.slots.len()
             ),
         ));
     }

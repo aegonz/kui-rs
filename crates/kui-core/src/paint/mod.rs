@@ -37,6 +37,7 @@
 
 #![forbid(unsafe_code)]
 
+pub(crate) mod slots;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -50,6 +51,8 @@ use kui_records::{
 
 use crate::node::{LabelChange, NodeFlags, NodeId, NodeTable, RecordReserve};
 pub use kui_types::CornerRadii;
+use slots::LocalSlots;
+pub use slots::SlotStats;
 use store::{Block, Chunk, Store};
 pub use verbs::{Border, Shadow};
 
@@ -70,6 +73,10 @@ pub enum PaintMutant {
     MoveSkipsOriginRow,
     /// A FULL replay leaves the palette out.
     FullSkipsPalette,
+    /// Publish and replay leave glyph slot assignments out.
+    DropSlotAssign,
+    /// Publish and replay replace a given-bounds run's bounds with zeros.
+    DropGivenBounds,
 }
 
 /// Whether `$mutant` is planted on `$painter`: never, in a build without
@@ -205,6 +212,9 @@ struct Dir {
     /// `base_scale`; a mount, a remount included, starts with none. A node
     /// keeps its parent for life, so nothing else changes it.
     base: [f32; 2],
+    /// Its chunk holds at least one glyph run: marked for Paint when the
+    /// window's glyph slot table resets so no segment keeps stale slots.
+    has_glyphs: bool,
     /// The scale `base` was climbed at; 0, never a scale, when there is
     /// none.
     base_scale: f32,
@@ -239,6 +249,7 @@ impl Dir {
         key: 0,
         key_edit: KeyEdit::None,
         base: [0.0; 2],
+        has_glyphs: false,
         base_scale: 0.0,
     };
 }
@@ -252,10 +263,14 @@ pub(crate) struct Scratch {
     blocks: Vec<Block>,
     /// The open run: the last record's.
     open: Option<Open>,
+    /// Whether the current recording pushed at least one glyph record.
+    has_glyphs: bool,
     /// Times it grew past what it held.
     grows: u64,
     /// Groups a Paint drew off a root or with another's row.
     pub(crate) bad_groups: u64,
+    /// Text verb calls in Paint when the window has no text engine.
+    pub(crate) textless: u64,
 }
 
 impl Scratch {
@@ -263,14 +278,17 @@ impl Scratch {
         Self {
             blocks: Vec::new(),
             open: None,
+            has_glyphs: false,
             grows: 0,
             bad_groups: 0,
+            textless: 0,
         }
     }
 
     fn clear(&mut self) {
         self.blocks.clear();
         self.open = None;
+        self.has_glyphs = false;
     }
 
     /// Room for `blocks` blocks, counted when that grows it.
@@ -350,6 +368,73 @@ impl Scratch {
             });
         }
         self.blocks.extend_from_slice(records);
+        if R::KIND == KindId::Glyph {
+            self.has_glyphs = true;
+        }
+    }
+
+    /// Append a batch of `count` glyph records in `row` with run `bounds` and
+    /// `pad` (floored at [`AA_PAD_PX`]), updating the run header and bounds
+    /// once for the whole call instead of once per glyph.
+    pub(crate) fn push_glyph_run(
+        &mut self,
+        row: RowIndex,
+        bounds: [f32; 4],
+        pad: f32,
+        count: usize,
+        glyphs: impl Iterator<Item = GlyphRec>,
+    ) {
+        const { assert!(GlyphRec::SIZE == 32 && align_of::<GlyphRec>() == 16) };
+        if count == 0 {
+            return;
+        }
+        let pad = pad.max(AA_PAD_PX);
+        let row = row.get();
+        let open = match self.open {
+            Some(Open {
+                at,
+                kind: KindId::Glyph,
+                row: open,
+            }) if open == row => Some(at),
+            _ => None,
+        };
+        let need = count * (GlyphRec::SIZE / 16) + if open.is_none() { 2 } else { 0 };
+        if self.blocks.len() + need > self.blocks.capacity() {
+            self.grows += 1;
+            self.blocks.reserve(need);
+        }
+        if let Some(at) = open {
+            let header = &mut self.blocks[at].0;
+            header[1] += count as u32;
+            header[2] = f32::from_bits(header[2]).max(pad).to_bits();
+            let held = &mut self.blocks[at + 1].0;
+            *held = union(held.map(f32::from_bits), bounds).map(f32::to_bits);
+        } else {
+            let at = self.blocks.len();
+            self.blocks.push(Block([
+                KindId::Glyph as u32,
+                count as u32,
+                pad.to_bits(),
+                0,
+            ]));
+            self.blocks.push(Block(bounds.map(f32::to_bits)));
+            self.open = Some(Open {
+                at,
+                kind: KindId::Glyph,
+                row,
+            });
+        }
+        let before = self.blocks.len();
+        for glyph in glyphs {
+            let blocks: &[Block] = bytemuck::cast_slice(std::slice::from_ref(&glyph));
+            self.blocks.extend_from_slice(blocks);
+        }
+        debug_assert_eq!(
+            self.blocks.len() - before,
+            count * (GlyphRec::SIZE / 16),
+            "push_glyph_run iterator length must match count"
+        );
+        self.has_glyphs = true;
     }
 
     /// Whether nothing is recorded.
@@ -905,7 +990,7 @@ impl Painter {
             {
                 self.stats.equal += 1;
             }
-            debug_assert!(self.scratch.open.is_none());
+            debug_assert!(self.scratch.open.is_none() && !self.scratch.has_glyphs);
             return;
         }
         if len > reserve {
@@ -927,6 +1012,7 @@ impl Painter {
             let keep = planted!(self, EmptyKeepsSegment);
             let dir = &mut self.dir[index];
             dir.len = 0;
+            dir.has_glyphs = false;
             dir.queued = false;
             if std::mem::take(&mut dir.published) && !keep {
                 self.removed.push(segment(id));
@@ -941,11 +1027,13 @@ impl Painter {
             self.store.free(chunk);
             chunk = self.alloc(len);
         }
+        let has_glyphs = self.scratch.has_glyphs;
         self.store.get_mut(chunk)[..len as usize].copy_from_slice(&self.scratch.blocks);
         self.scratch.clear();
         let dir = &mut self.dir[index];
         dir.chunk = chunk;
         dir.len = len;
+        dir.has_glyphs = has_glyphs;
         if !dir.queued {
             dir.queued = true;
             self.queue.push(id);
@@ -1002,6 +1090,29 @@ impl Painter {
         self.entry(id).is_some_and(|dir| dir.len > 0)
     }
 
+    /// Call `f` for every live node whose stored segment holds glyph records:
+    /// used when the window's glyph slot table resets.
+    pub(crate) fn for_each_glyph_node(
+        &self,
+        table: &mut NodeTable,
+        mut f: impl FnMut(&mut NodeTable, NodeId),
+    ) {
+        for (index, dir) in self.dir.iter().enumerate() {
+            if dir.generation != 0
+                && dir.has_glyphs
+                && let Some(id) = table.id_at(index as u32)
+                && id.generation() == dir.generation
+            {
+                f(table, id);
+            }
+        }
+    }
+
+    /// Text verb calls in Paint when the window has no text engine.
+    pub(crate) const fn textless_paints(&self) -> u64 {
+        self.scratch.textless
+    }
+
     /// Write what waits into `delta` (see the module doc); with `full`,
     /// everything the painter holds, and the delta is marked FULL. Returns
     /// whether it looked: false when nothing waited, so it wrote nothing.
@@ -1013,12 +1124,14 @@ impl Painter {
         table: &NodeTable,
         rects: &[[f32; 4]],
         scale: f32,
+        slots: Option<&mut LocalSlots>,
     ) -> bool {
-        if !full && scale == self.scale && !self.has_pending() {
+        let slots_pending = slots.as_deref().is_some_and(LocalSlots::has_pending);
+        if !full && scale == self.scale && !self.has_pending() && !slots_pending {
             // Most frames: nothing waits.
             return false;
         }
-        self.publish_waiting(delta, full, table, rects, scale);
+        self.publish_waiting(delta, full, table, rects, scale, slots);
         true
     }
 
@@ -1032,6 +1145,7 @@ impl Painter {
         table: &NodeTable,
         rects: &[[f32; 4]],
         scale: f32,
+        slots: Option<&mut LocalSlots>,
     ) {
         if scale != self.scale {
             self.scale = scale;
@@ -1048,8 +1162,11 @@ impl Painter {
             }
         }
         if full {
-            self.publish_full(delta, table, rects, scale);
+            self.publish_full(delta, table, rects, scale, slots);
             return;
+        }
+        if let Some(slots) = slots {
+            slots.publish(delta, false, planted!(self, DropSlotAssign));
         }
         for id in self.removed.drain(..) {
             delta.remove_segment(id);
@@ -1116,6 +1233,7 @@ impl Painter {
         table: &NodeTable,
         rects: &[[f32; 4]],
         scale: f32,
+        mut slots: Option<&mut LocalSlots>,
     ) {
         self.stats.fulls += 1;
         self.removed.clear();
@@ -1123,7 +1241,10 @@ impl Painter {
         self.queue.clear();
         self.origins.clear();
         self.palette_dirty = None;
-        self.replay(delta, table, rects, scale);
+        if let Some(slots) = slots.as_deref_mut() {
+            slots.clear_pending();
+        }
+        self.replay(delta, table, rects, scale, slots.as_deref());
         for index in 0..self.dir.len() {
             if self.dir[index].generation == 0 {
                 continue;
@@ -1146,17 +1267,21 @@ impl Painter {
         }
     }
 
-    /// Everything the painter holds, as a FULL delta: every recorded
-    /// segment, every origin row from the layout now and the whole
-    /// palette. It changes nothing.
+    /// Everything the painter holds, as a FULL delta: every live glyph slot
+    /// assignment, every recorded segment, every origin row from the layout
+    /// now and the whole palette. It changes nothing.
     pub(crate) fn replay(
         &self,
         delta: &mut FrameDelta,
         table: &NodeTable,
         rects: &[[f32; 4]],
         scale: f32,
+        slots: Option<&LocalSlots>,
     ) {
         delta.flags.insert(DeltaFlags::FULL);
+        if let Some(slots) = slots {
+            slots.replay(delta, planted!(self, DropSlotAssign));
+        }
         for (index, dir) in self.dir.iter().enumerate() {
             if dir.generation == 0 {
                 continue;
@@ -1180,6 +1305,7 @@ impl Painter {
 
     /// Replay `id`'s chunk as a segment write.
     fn write(&self, delta: &mut FrameDelta, id: NodeId, dir: &Dir) {
+        let drop_bounds = planted!(self, DropGivenBounds);
         let mut recorder = delta.begin_segment(SegmentHeader {
             id: segment(id),
             layer: dir.layer,
@@ -1187,7 +1313,10 @@ impl Painter {
             order_key: dir.key,
             clip_group: 0,
         });
-        for run in runs(self.store.get(dir.chunk, dir.len)) {
+        for mut run in runs(self.store.get(dir.chunk, dir.len)) {
+            if drop_bounds && let Some((_, pad)) = run.given {
+                run.given = Some(([0.0; 4], pad));
+            }
             run.push_into(&mut recorder);
         }
         recorder.finish();
