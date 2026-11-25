@@ -91,11 +91,14 @@
 pub mod ab;
 mod button;
 mod container;
+mod divider;
 pub mod feel;
 mod key;
 mod look;
 #[cfg(feature = "metrics")]
 pub mod metrics;
+mod spacer;
+mod surface;
 pub mod theme;
 mod themes;
 mod ui;
@@ -105,11 +108,14 @@ mod widget;
 mod tests;
 
 pub use button::{Button, ButtonBody, Click, Interaction, Response};
-pub use container::Container;
+pub use container::{Container, GridLayout, Tracks};
+pub use divider::{Divider, DividerBody};
 pub use feel::{Feel, Finish, Part, PartDraw, Recipe, State, paint_part};
 #[doc(hidden)]
 pub use key::key_at;
 pub use look::{LayoutRef, Look, RecipeRef, Scope, Theme, Themed, WidgetInput, WidgetProps};
+pub use spacer::{Spacer, SpacerBody};
+pub use surface::{Elevation, Surface, SurfaceBody};
 pub use theme::{AccentBlock, ChromeBlock, Palette, Scheme, Token};
 pub use themes::{FeelId, PaletteId, SchemeId, ThemeState, ThemeWrite, Themes};
 pub use ui::{Next, Ui};

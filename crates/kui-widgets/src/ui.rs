@@ -8,9 +8,10 @@ use kui_core::layout::{
 use kui_core::node::{MountSpec, NodeError, NodeId, NodeKind};
 use kui_core::phase::{Body, Kids, Named};
 
-use crate::container::{Container, Laid};
+use crate::container::{Container, GridLayout, Laid, LaidGrid};
 use crate::key;
 use crate::look::{Look, Themed};
+use crate::surface::{Surface, SurfaceBody};
 use crate::widget::Widget;
 
 /// The builder a view names its nodes with.
@@ -144,6 +145,28 @@ impl<'k> Ui<'k> {
     #[track_caller]
     pub fn align(&mut self, align: Align2, children: impl FnOnce(&mut Ui<'_>)) -> Option<NodeId> {
         self.next().align(align, children)
+    }
+
+    /// A [`kui_core::layout::Grid`] of the children `children` names,
+    /// configured by `grid` ([`GridLayout`]).
+    #[inline(always)]
+    #[track_caller]
+    pub fn grid(&mut self, grid: GridLayout, children: impl FnOnce(&mut Ui<'_>)) -> Option<NodeId> {
+        self.next().grid(grid, children)
+    }
+
+    /// A themed [`Surface`] panel (`Deck`, `Bay`, `Raised` or `Float`)
+    /// wrapping the children `children` names. Its chassis paints behind its
+    /// children from the active look's feel recipes, and its children inherit
+    /// the builder's look.
+    #[inline(always)]
+    #[track_caller]
+    pub fn surface(
+        &mut self,
+        surface: Surface,
+        children: impl FnOnce(&mut Ui<'_>),
+    ) -> Option<NodeId> {
+        self.next().surface(surface, children)
     }
 
     /// The next node with explicit key `key` (mixed with the call's site,
@@ -496,6 +519,45 @@ impl Next<'_, '_> {
     #[track_caller]
     pub fn align(self, align: Align2, children: impl FnOnce(&mut Ui<'_>)) -> Option<NodeId> {
         self.container(AlignBox { align }, children)
+    }
+
+    /// [`Ui::grid`].
+    #[inline(always)]
+    #[track_caller]
+    pub fn grid(self, grid: GridLayout, children: impl FnOnce(&mut Ui<'_>)) -> Option<NodeId> {
+        let at = Location::caller();
+        let key = self.key_at(at);
+        let spec = MountSpec::new(NodeKind::new(0));
+        let ui = self.ui;
+        let node = ui.bind(key, at, spec, grid, LaidGrid::new, self.data)?;
+        let mut nested = Ui::new(ui.kids.nest(node), ui.look);
+        children(&mut nested);
+        Some(node)
+    }
+
+    /// [`Ui::surface`].
+    #[inline(always)]
+    #[track_caller]
+    pub fn surface(self, surface: Surface, children: impl FnOnce(&mut Ui<'_>)) -> Option<NodeId> {
+        let at = Location::caller();
+        let key = self.key_at(at);
+        let spec = surface.spec();
+        let ui = self.ui;
+        let look = ui.look;
+        let node = ui.bind(
+            key,
+            at,
+            spec,
+            Themed {
+                widget: surface,
+                look,
+            },
+            SurfaceBody::new,
+            self.data,
+        )?;
+        let mut nested = Ui::new(ui.kids.nest(node), look);
+        children(&mut nested);
+        Some(node)
     }
 
     /// The key of the call at `at`; a debug build stops when the builder

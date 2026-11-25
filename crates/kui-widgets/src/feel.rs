@@ -33,7 +33,7 @@ use kui_core::phase::PaintCx;
 use crate::look::Look;
 use crate::theme::Token;
 
-/// A piece of a control a feel gives a recipe for.
+/// A piece of a control or surface a feel gives a recipe for.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Part {
@@ -43,14 +43,29 @@ pub enum Part {
     /// `outline: 2px; outline-offset: 2px`, :1859): drawn when the control
     /// has focus by the keyboard.
     FocusRing,
+    /// Depth-0 deck surface (`Token::Bg`, no shadows).
+    Deck,
+    /// Depth-−2 recessed bay surface (`Token::Bay`, `PressRim`, inner shadows).
+    Bay,
+    /// Depth-+1 raised slab surface (outer drop/lift, `RaiseHi`→`RaiseLo`, `RaiseRim`).
+    Raised,
+    /// Depth-+2 floating panel surface (deep/tight drop, `FloatHi`→`FloatLo`, `FloatRim`).
+    Float,
 }
 
 /// How many parts there are.
-pub const PARTS: usize = 2;
+pub const PARTS: usize = 6;
 
 impl Part {
     /// Every part, in order.
-    pub const ALL: [Self; PARTS] = [Self::Key, Self::FocusRing];
+    pub const ALL: [Self; PARTS] = [
+        Self::Key,
+        Self::FocusRing,
+        Self::Deck,
+        Self::Bay,
+        Self::Raised,
+        Self::Float,
+    ];
 
     /// The most records a recipe of this part may draw in one state: the
     /// largest list any state of any built-in feel draws. A widget
@@ -59,7 +74,11 @@ impl Part {
         match self {
             // Rubber's idle key: drop, lift, face, two inner shadows.
             Self::Key => 5,
-            Self::FocusRing => 1,
+            Self::FocusRing | Self::Deck => 1,
+            // Bay: face + two inner shadows.
+            Self::Bay => 3,
+            // Raised slab and Float: two outer shadows, face, inner catchlight.
+            Self::Raised | Self::Float => 4,
         }
     }
 }
@@ -890,6 +909,120 @@ static FOCUS_RING: Recipe = Recipe {
     motion: [Transition::INSTANT; MOTIONS],
 };
 
+/// Deck takes no default padding or minimum size.
+static DECK_LAYOUT: Layout = Layout {
+    insets: EdgeInsets::ZERO,
+    min: Size::ZERO,
+};
+
+/// A recessed bay's default room: 8 pt insets.
+static BAY_LAYOUT: Layout = Layout {
+    insets: EdgeInsets::all(8.0),
+    min: Size::ZERO,
+};
+
+/// A raised slab's default room: 12 pt insets.
+static RAISED_LAYOUT: Layout = Layout {
+    insets: EdgeInsets::all(12.0),
+    min: Size::ZERO,
+};
+
+/// A floating panel's default room: 12 pt insets.
+static FLOAT_LAYOUT: Layout = Layout {
+    insets: EdgeInsets::all(12.0),
+    min: Size::ZERO,
+};
+
+const DECK_LOOK: StateLook = StateLook {
+    border: Token::Clear,
+    ink: Token::Text,
+    layers: &[Layer::Face(Fill::Flat(Token::Bg))],
+};
+
+/// Depth-0 deck panel: flat `Bg`, square corners, no border or shadow.
+static RUBBER_DECK: Recipe = Recipe {
+    radius: CornerRadii::ZERO,
+    border_w: 0.0,
+    states: [DECK_LOOK; STATES],
+    layout: &DECK_LAYOUT,
+    press: Press::NONE,
+    motion: [Transition::INSTANT; MOTIONS],
+};
+
+const BAY_LOOK: StateLook = StateLook {
+    border: Token::PressRim,
+    ink: Token::Text,
+    layers: &[
+        Layer::Face(Fill::Flat(Token::Bay)),
+        Layer::Inner(Shade::new(3.0, 4.0, 5.0, Token::ShadowInsetDark)),
+        Layer::Inner(Shade::new(-1.0, -1.0, 1.5, Token::ShadowInsetLight)),
+    ],
+};
+
+/// Depth-−2 recessed bay (w-design §6, Soft Rubber wells): `Bay` face with
+/// 1 pt `PressRim` border and two inner shadows.
+static RUBBER_BAY: Recipe = Recipe {
+    radius: CornerRadii::all(10.0),
+    border_w: 1.0,
+    states: [BAY_LOOK; STATES],
+    layout: &BAY_LAYOUT,
+    press: Press::NONE,
+    motion: [Transition::INSTANT; MOTIONS],
+};
+
+const RAISED_LOOK: StateLook = StateLook {
+    border: Token::RaiseRim,
+    ink: Token::Text,
+    layers: &[
+        Layer::Outer(Shade::new(5.0, 7.0, 8.0, Token::ShadowDrop)),
+        Layer::Outer(Shade::new(-1.5, -1.5, 2.5, Token::ShadowLift)),
+        Layer::Face(Fill::Gradient {
+            angle: 145.0,
+            from: Token::RaiseHi,
+            to: Token::RaiseLo,
+        }),
+        Layer::Inner(Shade::new(0.0, 1.0, 0.0, Token::RaiseRim)),
+    ],
+};
+
+/// Depth-+1 raised slab (w-design §6, Soft Rubber §2): drop/lift shadows,
+/// 145° `RaiseHi`→`RaiseLo` face with 1 pt `RaiseRim` border and catchlight.
+static RUBBER_RAISED: Recipe = Recipe {
+    radius: CornerRadii::all(12.0),
+    border_w: 1.0,
+    states: [RAISED_LOOK; STATES],
+    layout: &RAISED_LAYOUT,
+    press: Press::NONE,
+    motion: [Transition::INSTANT; MOTIONS],
+};
+
+const FLOAT_LOOK: StateLook = StateLook {
+    border: Token::FloatRim,
+    ink: Token::Text,
+    layers: &[
+        Layer::Outer(Shade::new(0.0, 24.0, 25.0, Token::FloatShadowDeep).spread(-10.0)),
+        Layer::Outer(Shade::new(0.0, 4.0, 6.0, Token::FloatShadowTight)),
+        Layer::Face(Fill::Gradient {
+            angle: 155.0,
+            from: Token::FloatHi,
+            to: Token::FloatLo,
+        }),
+        Layer::Inner(Shade::new(0.0, 1.0, 0.0, Token::FloatRim)),
+    ],
+};
+
+/// Depth-+2 float surface (w-design §6, Soft Rubber §1 float ruling): deep drop
+/// `(0, 24, σ25, −10)`, tight drop `(0, 4, σ6)`, 155° `FloatHi`→`FloatLo` face
+/// with 1 pt `FloatRim` border and catchlight.
+static RUBBER_FLOAT: Recipe = Recipe {
+    radius: CornerRadii::all(14.0),
+    border_w: 1.0,
+    states: [FLOAT_LOOK; STATES],
+    layout: &FLOAT_LAYOUT,
+    press: Press::NONE,
+    motion: [Transition::INSTANT; MOTIONS],
+};
+
 /// Soft Rubber's recipes. A static, as each recipe is, so a recipe has one
 /// address: scopes compare recipes by pointer.
 static RUBBER: Feel = Feel {
@@ -897,6 +1030,10 @@ static RUBBER: Feel = Feel {
     recipes: [
         [&RUBBER_KEY, &RUBBER_DOME, &RUBBER_KEY, &RUBBER_KEY],
         [&FOCUS_RING; FINISHES],
+        [&RUBBER_DECK; FINISHES],
+        [&RUBBER_BAY; FINISHES],
+        [&RUBBER_RAISED; FINISHES],
+        [&RUBBER_FLOAT; FINISHES],
     ],
 };
 
