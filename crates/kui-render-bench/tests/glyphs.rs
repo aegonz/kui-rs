@@ -316,3 +316,45 @@ fn the_scene_draws_what_a_raster_worker_puts_in_the_heap() {
     stop.stop();
     thread.join().expect("the worker returns");
 }
+
+#[test]
+fn padded_glyph_labels_keep_disjoint_footprints_and_match_fresh_when_damaged() {
+    let shared = shared();
+    for style in [GlyphStyle::Glyphs, GlyphStyle::TurnedGlyphs] {
+        let mut grid = GlyphLabels::new(style);
+        grid.prepare(&shared);
+        let mut window = WindowRenderer::new(&shared, grid.config());
+        let damaged = RetainedTarget::new(&shared, TARGET.0, TARGET.1);
+        let fresh = RetainedTarget::new(&shared, TARGET.0, TARGET.1);
+        window.apply(&grid.full());
+        window.render_full(&damaged);
+        let mut delta = FrameDelta::new();
+        let mut footprints = 0u64;
+        let mut layers = 0u64;
+        for _ in 0..20 {
+            grid.next(Phase::Tick, &mut delta);
+            window.apply(&delta);
+            let report = window.render(&damaged);
+            assert_eq!(
+                report.layer_writes, report.footprint_writes,
+                "{style:?}: padded rasters' empty borders must not overlap neighbouring rows"
+            );
+            footprints += u64::from(report.footprint_writes);
+            layers += u64::from(report.layer_writes);
+        }
+        assert!(footprints > 0, "{style:?}: ticks reshaped glyph labels");
+        assert_eq!(layers, footprints, "{style:?}: no extra entries relayered");
+        window.render_full(&fresh);
+        let damaged_pixels = damaged.read_pixels(&shared);
+        let fresh_pixels = fresh.read_pixels(&shared);
+        let differ = damaged_pixels
+            .iter()
+            .zip(&fresh_pixels)
+            .filter(|(a, b)| a != b)
+            .count();
+        assert_eq!(
+            differ, 0,
+            "{style:?}: ink bounds + AA_PAD_PX cover every non-zero pixel of the padded rasters"
+        );
+    }
+}
