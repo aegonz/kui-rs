@@ -592,6 +592,9 @@ impl Encoder {
                 let Some(entry) = painter.get(p as usize) else {
                     continue;
                 };
+                if entry.slot == BARRIER {
+                    continue;
+                }
                 let run = &runs[entry.run as usize];
                 damage.run(&run.bounds, run.pad, rows.before(row))?;
                 damage.run(&run.bounds, run.pad, rows.now(row))?;

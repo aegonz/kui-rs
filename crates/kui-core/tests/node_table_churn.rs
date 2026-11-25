@@ -301,6 +301,7 @@ fn random_spec(rng: &mut Rng) -> MountSpec {
         reserve,
         rows,
         segment,
+        child_row: None,
     }
 }
 

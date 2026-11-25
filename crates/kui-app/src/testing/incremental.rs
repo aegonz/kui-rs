@@ -1920,8 +1920,11 @@ pub struct Reference {
     /// Each live segment root's origin row as last written: its
     /// translation's bits, or the scale's twice for a table root.
     origin_rows: BTreeMap<Key, [u32; 2]>,
-    /// The last frame wrote an origin row with a new value.
+    /// The last frame wrote an origin row with a new value, or removed a row.
     rows_written: bool,
+    /// An unmount since the last frame freed a written origin row or owned
+    /// property rows, queuing `delta.remove_row` at publish.
+    rows_removed: bool,
     /// Every measured node's layout after the last frame, and before it.
     layout: BTreeMap<Key, Laid>,
     before: BTreeMap<Key, Laid>,
@@ -2406,7 +2409,8 @@ impl Reference {
             let runs = take_lane(&mut due, lane);
             self.runs(lane, &runs, &mut due, &mut ran);
         }
-        self.rows_written = self.write_origin_rows() || rescaled;
+        let rows_removed = std::mem::take(&mut self.rows_removed);
+        self.rows_written = self.write_origin_rows() || rescaled || rows_removed;
         ran
     }
 
@@ -3404,6 +3408,9 @@ impl Verbs for Reference {
             );
         }
         for &gone in &removed[start..] {
+            if self.origin_rows.remove(&gone).is_some() || self.node(gone).spec.rows > 0 {
+                self.rows_removed = true;
+            }
             let items = self.node(gone).items;
             self.items_unmounted += usize::from(items);
             for at in 0..items {
@@ -6878,6 +6885,7 @@ fn spec(rng: &mut Rng) -> MountSpec {
         reserve: reserve(rng),
         rows: rows(rng),
         segment: segment(rng),
+        child_row: None,
     }
 }
 
