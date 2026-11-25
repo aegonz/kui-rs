@@ -4,6 +4,7 @@ use std::cell::Cell;
 use std::sync::Arc;
 
 use kui_app::testing::{ALLOC_WARM_UP, Env, Harness};
+use kui_core::Num;
 use kui_core::ab::{self, Desk};
 use kui_core::cells::{Latest, LatestTx, Local};
 use kui_core::inbox::{Inbox, Never};
@@ -17,7 +18,7 @@ use kui_core::phase::{
 use kui_core::slots::At;
 use kui_counters::alloc::Counting;
 use kui_records::KindId;
-use kui_text::{DeclaredStyles, StyleId, TextStyle};
+use kui_text::{DeclaredStyles, StyleId, TextShaping, TextStyle};
 
 #[global_allocator]
 static ALLOC: Counting = Counting::untagged();
@@ -1393,5 +1394,174 @@ fn paint_text_floor() {
 #[should_panic(expected = "allocation floor")]
 fn paint_text_floor_control() {
     let (mut harness, tick) = text_paint_harness(true);
+    harness.assert_no_allocs(120, tick);
+}
+
+/// One of the numeric changed-price floor's 300 ticking labels: every frame
+/// draws a brand-new never-before-seen price via `PaintCx::numeric` (0 shapes,
+/// 0 heap allocations, 0 new glyph slots once digits are warm).
+struct NumericFloorLabel {
+    index: u32,
+    style: StyleId,
+    tick: Latest<u64>,
+}
+
+impl Body for NumericFloorLabel {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, _cx: &mut MeasureCx<'_>) -> Size {
+        Size::new(64.0, 20.0)
+    }
+
+    fn paint(&mut self, rd: &Rd<'_, Paint>, cx: &mut PaintCx<'_>) {
+        let tick = rd.latest(&self.tick);
+        // Brand-new 6-char price (`100.00`..`975.00`) every frame across all
+        // 300 labels (36,000+ unique strings over 120 frames, never hitting the
+        // shape cache; `2.91` stride covers all digits 0..=9 in every column
+        // during warmup).
+        let price = 100.0 + f64::from(self.index) * 2.91 + (tick as f64) * 0.01;
+        cx.numeric(
+            [64.0, 10.0],
+            Num::fixed(price, 2),
+            self.style,
+            Align2::RIGHT_CENTER,
+            kui_records::Paint::slot(1),
+        );
+    }
+}
+
+fn numeric_paint_harness(fallback_last: bool) -> (Harness, impl FnMut(&mut Harness)) {
+    const LABELS: usize = 300;
+    let mut styles = DeclaredStyles::new();
+    let numeric_style = styles.declare(
+        &TextStyle::default()
+            .font_size(13.0)
+            .max_lines(1)
+            .shaping(TextShaping::Numeric),
+    );
+    let fallback_style = styles.declare(
+        &TextStyle::default()
+            .font_size(13.0)
+            .max_lines(1)
+            .shaping(TextShaping::Advanced),
+    );
+    let fonts = Arc::new(kui_text::testing::plex_sans());
+    let config = Config {
+        nodes: LABELS + 2,
+        ..Config::default()
+    }
+    .with_text(TextConfig::new(fonts, styles));
+    let mut harness = Harness::with_config(Env::PANEL, config, ());
+    // Wait for TL4's background numeric worker to land the table before the
+    // measured steady phase begins.
+    let started = std::time::Instant::now();
+    {
+        let engine = harness
+            .core_mut()
+            .phases_mut()
+            .text_mut()
+            .expect("window has text");
+        while engine.numeric(numeric_style).is_none() {
+            engine.drain_numeric();
+            assert!(
+                started.elapsed().as_secs() < 120,
+                "numeric table did not land for numeric_paint_harness"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+    let (tick, tx) = harness.latest(0_u64);
+    let root = harness.root();
+    harness.edit(|lease| {
+        let col = lease
+            .mount(
+                Some(root),
+                At::End,
+                MountSpec::new(NodeKind::new(1)),
+                Flex::column(),
+            )
+            .expect("column mount");
+        let spec = MountSpec {
+            reserve: RecordReserve::NONE.glyph_run(16),
+            ..painting(1)
+        };
+        for index in 0..LABELS {
+            let style = if fallback_last && index + 1 == LABELS {
+                fallback_style
+            } else {
+                numeric_style
+            };
+            lease
+                .mount(
+                    Some(col),
+                    At::End,
+                    spec,
+                    NumericFloorLabel {
+                        index: index as u32,
+                        style,
+                        tick: tick.clone(),
+                    },
+                )
+                .expect("label mount");
+        }
+    });
+    // Warm up every digit/subpixel-bin slot across 10 initial ticks.
+    let mut step_tick = ticks(tx);
+    harness.step();
+    for _ in 0..10 {
+        step_tick(&mut harness);
+        harness.step();
+    }
+    (harness, step_tick)
+}
+
+/// 300 numeric labels ticking to brand-new never-before-seen prices every frame
+/// for 120 frames (36,000 unique prices): zero heap allocations, zero shapes,
+/// zero new glyph slot assignments, and all 300 segments genuinely rewritten
+/// each tick.
+#[test]
+fn paint_numeric_changed_price_floor() {
+    let (mut harness, mut tick) = numeric_paint_harness(false);
+    let paint_before = harness.core().phases().paint_stats();
+    let slots_before = harness.core().phases().slot_stats().unwrap();
+    let shapes_before = harness
+        .core_mut()
+        .phases_mut()
+        .text_mut()
+        .unwrap()
+        .shape_invocations();
+
+    harness.assert_no_allocs(120, &mut tick);
+
+    let paint_after = harness.core().phases().paint_stats();
+    let slots_after = harness.core().phases().slot_stats().unwrap();
+    let shapes_after = harness
+        .core_mut()
+        .phases_mut()
+        .text_mut()
+        .unwrap()
+        .shape_invocations();
+    assert_eq!(shapes_after, shapes_before, "changed prices shape nothing");
+    assert_eq!(
+        (slots_after.assigned, slots_after.resets, slots_after.full),
+        (slots_before.assigned, 0, 0),
+        "changed prices assign no new glyph slots once warm"
+    );
+    assert!(
+        paint_after.writes >= paint_before.writes + 300 * 120,
+        "every ticking numeric label must actually repaint and write each frame"
+    );
+    // Anchor: verify one tick runs Paint on all 300 labels and 0 Measure.
+    tick(&mut harness);
+    let step = harness.step();
+    assert_eq!(step.visits.lane(MEASURE), 0, "{step:?}");
+    assert_eq!(step.visits.lane(PAINT), 300, "{step:?}");
+}
+
+/// Planted control: one ticking numeric label uses a non-numeric style
+/// (`TextShaping::Advanced`), falling back to `TextEngine::shape` on every
+/// brand-new price and allocating, which the allocation floor catches.
+#[test]
+#[should_panic(expected = "allocation floor")]
+fn paint_numeric_changed_price_floor_control() {
+    let (mut harness, tick) = numeric_paint_harness(true);
     harness.assert_no_allocs(120, tick);
 }

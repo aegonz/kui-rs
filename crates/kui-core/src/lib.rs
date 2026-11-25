@@ -33,8 +33,13 @@ pub mod latest_map;
 pub mod layout;
 pub mod node;
 #[cfg(not(all(test, loom)))]
+pub mod numeric;
+#[cfg(not(all(test, loom)))]
 pub mod paint;
 #[cfg(not(all(test, loom)))]
 pub mod phase;
 pub mod slots;
 pub mod visits;
+
+#[cfg(not(all(test, loom)))]
+pub use numeric::{Num, NumBuf};

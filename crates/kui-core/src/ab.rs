@@ -22,9 +22,10 @@ use crate::inbox::{Budget, Inbox, InboxTx, Never};
 use crate::input::{Input, Pending, Point, Stamp};
 use crate::layout::{Align2, Constraints, Flex, Grid, ParentData, Size, Track};
 use crate::node::{MountSpec, NodeError, NodeFlags, NodeId, NodeKind, RecordReserve, SegmentSpec};
+use crate::numeric::{Num, NumBuf};
 use crate::paint::{PaintStats, SlotStats};
 use crate::phase::{
-    Body, BuildCx, Config, Lease, Marks, MeasureCx, PaintCx, Phases, PlaceCx, Rd, StateId,
+    Body, BuildCx, Config, Lease, Marks, MeasureCx, Memo, PaintCx, Phases, PlaceCx, Rd, StateId,
     TextConfig, lane,
 };
 use crate::slots::At;
@@ -1758,6 +1759,207 @@ impl PaintTextLoad {
     }
 }
 
+/// Option-chain cells in `core/chain_tick` (1,000 fixed-column numeric cells,
+/// ~6,000 glyphs total).
+const CHAIN_CELLS: usize = 1_000;
+
+/// Which arm of `core/chain_tick` runs each frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChainTickArm {
+    /// 10% (100 cells) tick to brand-new prices each frame.
+    Pct10,
+    /// 100% (1,000 cells) tick to brand-new prices each frame.
+    Pct100,
+    /// Underlying prices tick within sub-cent noise so `Memo<NumBuf>` backdates
+    /// and neither Measure nor Paint runs.
+    SubPrecision,
+}
+
+crate::state! {
+    /// One option-chain cell's state: raw `f64` price and its `Memo<NumBuf>`
+    /// rounded to two decimal places.
+    struct ChainCellState {
+        price: Local<f64>,
+        shown: Memo<NumBuf>,
+    }
+}
+
+fn format_chain_price(rd: &Rd<'_, lane::Memo>, st: StateId<ChainCellState>) -> NumBuf {
+    Num::fixed(*rd.local(&rd.state(st).price), 2).format()
+}
+
+/// Fixed-column numeric cell painting through `PaintCx::numeric`.
+struct ChainCell {
+    state: StateId<ChainCellState>,
+    style: StyleId,
+}
+
+impl Body for ChainCell {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, _cx: &mut MeasureCx<'_>) -> Size {
+        Size::new(64.0, 20.0)
+    }
+
+    fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+        let shown = *rd.memo(&rd.state(self.state).shown);
+        cx.numeric(
+            [64.0, 10.0],
+            Num::from_buf(shown),
+            self.style,
+            Align2::RIGHT_CENTER,
+            Fill::slot(1),
+        );
+    }
+}
+
+/// `core/chain_tick`'s window and frame (S7b4).
+///
+/// 1,000 fixed-column numeric cells (~6,000 glyphs) painted via
+/// `PaintCx::numeric` on TL4's `NumericFace` table with `Memo<NumBuf>`
+/// backdating for sub-precision ticks.
+pub struct ChainTickLoad {
+    phases: Phases,
+    delta: FrameDelta,
+    arm: ChainTickArm,
+    cells: Vec<StateId<ChainCellState>>,
+}
+
+impl ChainTickLoad {
+    /// Build the 1,000-cell option chain with `fonts`, wait for the numeric
+    /// table to land, warm all digit slots, and run its initial FULL frame.
+    ///
+    /// # Panics
+    ///
+    /// Never: the table holds its nodes and the bundled font's numeric proof
+    /// lands cleanly.
+    #[must_use]
+    pub fn new(arm: ChainTickArm, fonts: Arc<FontLibrary>) -> Self {
+        let mut styles = DeclaredStyles::new();
+        let style = styles.declare(
+            &TextStyle::default()
+                .font_size(13.0)
+                .max_lines(1)
+                .shaping(kui_text::TextShaping::Numeric),
+        );
+        let config = Config {
+            nodes: 2 + CHAIN_CELLS,
+            cells: 4 + CHAIN_CELLS * 2,
+            ..Config::default()
+        }
+        .with_text(TextConfig::new(fonts, styles));
+        let mut phases = Phases::new(config, || {}, ());
+        phases.set_viewport(800, 600, 2.0);
+        // Wait for TL4's background worker to publish `style`'s NumericFace so
+        // steady frames measure the table fast path (0 shapes, 0 allocs).
+        let started = Instant::now();
+        {
+            let engine = phases.text_mut().expect("window has text");
+            while engine.numeric(style).is_none() {
+                engine.drain_numeric();
+                assert!(
+                    started.elapsed().as_secs() < 120,
+                    "numeric table did not land for ChainTickLoad"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        let col_spec = MountSpec::new(NodeKind::new(1));
+        let cell_spec = MountSpec {
+            reserve: RecordReserve::NONE.glyph_run(16),
+            ..col_spec.segment(SegmentSpec::default())
+        };
+        let mut cells = Vec::with_capacity(CHAIN_CELLS);
+        {
+            let mut lease = phases.lease();
+            let root = lease.root();
+            let column = lease
+                .mount(Some(root), At::End, col_spec, Flex::column())
+                .expect("column mount");
+            for index in 0..CHAIN_CELLS {
+                // Seed initial values across all ten digits so glyph slots are
+                // warm before measured frames start.
+                let base = 100.0 + (index as f64) * 0.11;
+                let state = lease.insert_state(|cx| ChainCellState {
+                    price: cx.local(base),
+                    shown: cx.memo(format_chain_price),
+                });
+                cells.push(state);
+                lease
+                    .mount(Some(column), At::End, cell_spec, ChainCell { state, style })
+                    .expect("cell mount");
+            }
+        }
+        let mut delta = FrameDelta::with_capacity(DeltaCapacity {
+            arena_bytes: 512 << 10,
+            segments: 2048,
+            runs: 2048,
+            edits: 64,
+            ids: 2048,
+        });
+        phases.frame(true, &mut delta);
+        delta.reset();
+        Self {
+            phases,
+            delta,
+            arm,
+            cells,
+        }
+    }
+
+    /// Run frame `k`; returns segments written plus one when the frame showed.
+    #[inline]
+    pub fn frame(&mut self, k: u64) -> u64 {
+        let step = match self.arm {
+            ChainTickArm::Pct10 => 10,
+            ChainTickArm::Pct100 | ChainTickArm::SubPrecision => 1,
+        };
+        {
+            let mut lease = self.phases.lease();
+            for (index, &cell) in self.cells.iter().enumerate().step_by(step) {
+                let value = match self.arm {
+                    ChainTickArm::SubPrecision => {
+                        let base = 100.0 + (index as f64) * 0.11;
+                        // Stay strictly inside the same cent so `Memo<NumBuf>`
+                        // backdates every cell.
+                        base + ((k % 4) as f64) * 0.0005
+                    }
+                    ChainTickArm::Pct10 | ChainTickArm::Pct100 => {
+                        // Brand-new cent value every tick, keeping 6-char
+                        // width (`100.00`..`999.99`).
+                        100.0 + ((index as u64 * 17 + k + 1) % 89_900) as f64 * 0.01
+                    }
+                };
+                lease.update(cell, |state, marks| state.price.set(marks, value));
+            }
+        }
+        let frame = self.phases.frame(false, &mut self.delta);
+        let written = self.delta.segments().len() as u64 + u64::from(frame.shown);
+        self.delta.reset();
+        written
+    }
+
+    /// The window (tests).
+    #[must_use]
+    pub const fn phases(&self) -> &Phases {
+        &self.phases
+    }
+
+    /// Cumulative glyph slot stats.
+    #[must_use]
+    pub fn slot_stats(&self) -> Option<SlotStats> {
+        self.phases.slot_stats()
+    }
+
+    /// Cumulative shapes and cache evictions.
+    ///
+    /// # Panics
+    ///
+    /// Never: the window has text.
+    pub fn shapes(&mut self) -> (u64, u64) {
+        let engine = self.phases.text_mut().expect("window has text");
+        (engine.shape_invocations(), engine.evictions())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, OnceLock};
@@ -1765,10 +1967,11 @@ mod tests {
     use kui_text::FontLibrary;
 
     use super::{
-        BURST, CHARTS, CHUNKS, CellStore, CellStoreEqual, EQUAL, GRID_COLUMNS, GRID_ROWS, GridLoad,
-        HitLoad, LABELS, LayoutLoad, LayoutStep, NOTE_EVERY, PAINT_TEXT_CHANGE_EVERY,
-        PAINT_TEXT_LABELS, PRICES, PaintKind, PaintLoad, PaintTextLoad, ReconcileLoad, RowsLoad,
-        TICK_EVERY, TextLoad, TextStep, grid_lines, strip_quads,
+        BURST, CHAIN_CELLS, CHARTS, CHUNKS, CellStore, CellStoreEqual, ChainTickArm, ChainTickLoad,
+        EQUAL, GRID_COLUMNS, GRID_ROWS, GridLoad, HitLoad, LABELS, LayoutLoad, LayoutStep,
+        NOTE_EVERY, PAINT_TEXT_CHANGE_EVERY, PAINT_TEXT_LABELS, PRICES, PaintKind, PaintLoad,
+        PaintTextLoad, ReconcileLoad, RowsLoad, TICK_EVERY, TextLoad, TextStep, grid_lines,
+        strip_quads,
     };
     use crate::phase::{MEASURE, PAINT, PLACE};
 
@@ -1959,6 +2162,54 @@ mod tests {
             (slots_before.assigned, 0, 0),
             "warm: zero new glyph slot assignments"
         );
+    }
+
+    /// `ChainTickLoad` ticks 10% and 100% of 1,000 fixed-column numeric cells
+    /// with zero shapes, zero Measure/Place runs, and zero new glyph slot
+    /// assignments once digit slots are warm; sub-precision ticks backdate via
+    /// `Memo<NumBuf>` and run zero Paint calls.
+    #[test]
+    fn chain_tick_load_shapes_nothing_and_backdates_sub_precision() {
+        for (arm, expected_paints) in [
+            (ChainTickArm::Pct10, (CHAIN_CELLS / 10) as u64),
+            (ChainTickArm::Pct100, CHAIN_CELLS as u64),
+            (ChainTickArm::SubPrecision, 0),
+        ] {
+            let mut load = ChainTickLoad::new(arm, fonts());
+            // Warm all digit + subpixel-bin slots over a few ticks.
+            for k in 0..8 {
+                load.frame(k);
+            }
+            let (shapes_before, evicted_before) = load.shapes();
+            let slots_before = load.slot_stats().unwrap();
+            for k in 8..14 {
+                let visits_before = load.phases().visits();
+                let written = load.frame(k);
+                let visits = load.phases().visits().since(visits_before);
+                let expected_written = if expected_paints == 0 {
+                    0
+                } else {
+                    expected_paints + 1
+                };
+                assert_eq!(written, expected_written, "{arm:?} frame {k}");
+                assert_eq!(
+                    (visits.lane(MEASURE), visits.lane(PLACE), visits.lane(PAINT)),
+                    (0, 0, expected_paints),
+                    "{arm:?} frame {k}: {visits:?}"
+                );
+            }
+            assert_eq!(
+                load.shapes(),
+                (shapes_before, evicted_before),
+                "{arm:?}: zero shapes on changed prices"
+            );
+            let slots_after = load.slot_stats().unwrap();
+            assert_eq!(
+                (slots_after.assigned, slots_after.resets, slots_after.full),
+                (slots_before.assigned, 0, 0),
+                "{arm:?}: zero new glyph slot assignments once warm"
+            );
+        }
     }
 
     /// Each frame reads `k` from each of the three value cells, takes the

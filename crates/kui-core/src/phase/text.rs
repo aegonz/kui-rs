@@ -22,10 +22,14 @@
 
 use std::sync::Arc;
 
-use kui_text::{DeclaredStyles, FontLibrary, GlyphKey, PrewarmReport, StyleId, TextEngine};
+use kui_text::{
+    ALPHABET, DeclaredStyles, FontLibrary, GlyphKey, GlyphPlace, GlyphRasterizer, NumericFace,
+    PrewarmReport, RasterImage, StyleId, TextEngine, TextShaping, TextStyle,
+};
 
 use super::{Config, Phases};
 use crate::layout::Size;
+use crate::numeric::MAX_NUM_BYTES;
 use crate::paint::SlotStats;
 use crate::paint::slots::LocalSlots;
 
@@ -50,12 +54,33 @@ impl TextConfig {
     }
 }
 
+/// Cached measured raster ink envelope for one numeric `(StyleId, scale)` pair.
+#[derive(Clone, Copy)]
+struct NumericInkEntry {
+    style: StyleId,
+    scale_bits: u32,
+    envelope: Option<[i32; 4]>,
+}
+
+/// Cap on cached `(StyleId, scale)` numeric ink envelopes per window so
+/// repeated scale transitions never grow unboundedly.
+const MAX_NUMERIC_INK_ENTRIES: usize = 64;
+
+/// Scale threshold below which numeric glyphs snap to whole-pixel pitch
+/// (matching F-305's hinting cutoff: hinted 1x/1.25x up to 24 device px).
+const SNAP_PITCH_BELOW_SCALE: f32 = 1.5;
+
+/// Device-pixel font-size ceiling for 1x integer digit pitch (matching F-305).
+const SNAP_PITCH_MAX_PX: f32 = 24.0;
+
 /// A window's text engine, its per-window glyph slot cache, reusable format
-/// scratch, and what preparing the engine cost.
+/// scratch, cached numeric ink envelopes, and what preparing the engine cost.
 pub(crate) struct WindowText {
     pub(crate) engine: TextEngine,
     pub(crate) slots: LocalSlots,
     pub(crate) scratch: String,
+    fonts: Arc<FontLibrary>,
+    numeric_ink: Vec<NumericInkEntry>,
     prewarm: PrewarmReport,
 }
 
@@ -67,6 +92,8 @@ impl WindowText {
             engine,
             slots: LocalSlots::new(),
             scratch: String::with_capacity(256),
+            fonts: Arc::clone(&config.fonts),
+            numeric_ink: Vec::new(),
             prewarm,
         }
     }
@@ -75,6 +102,188 @@ impl WindowText {
     pub(super) const fn engine_mut(&mut self) -> &mut TextEngine {
         &mut self.engine
     }
+
+    /// Measured raster ink envelope `[left, top, right, bottom]` relative to a
+    /// glyph's `(gx, gy)` across every accepted character of `table` and all
+    /// four x subpixel bins at `(device_size, scale)`.
+    ///
+    /// Cached per `(style, scale)`: warm frames scan a tiny slice (0 allocs,
+    /// 0 locks, 0 atomics, 0 hashes) and keep `bounds` invariant across
+    /// equal-width digit changes (`same_shape`).
+    #[inline]
+    pub(super) fn numeric_ink_envelope(
+        &mut self,
+        style: StyleId,
+        table: &NumericFace,
+        device_size: f32,
+        scale: f32,
+    ) -> Option<[i32; 4]> {
+        let scale_bits = scale.to_bits();
+        if let Some(entry) = self
+            .numeric_ink
+            .iter()
+            .find(|entry| entry.style == style && entry.scale_bits == scale_bits)
+        {
+            return entry.envelope;
+        }
+        self.measure_and_cache_numeric_ink(style, table, device_size, scale)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn measure_and_cache_numeric_ink(
+        &mut self,
+        style: StyleId,
+        table: &NumericFace,
+        device_size: f32,
+        scale: f32,
+    ) -> Option<[i32; 4]> {
+        let envelope = measure_numeric_ink_envelope(&self.fonts, table, device_size, scale);
+        if self.numeric_ink.len() >= MAX_NUMERIC_INK_ENTRIES {
+            self.numeric_ink.clear();
+        }
+        self.numeric_ink.push(NumericInkEntry {
+            style,
+            scale_bits: scale.to_bits(),
+            envelope,
+        });
+        envelope
+    }
+}
+
+/// Measure the exact rasterized ink envelope `[left, top, right, bottom]`
+/// across every accepted character of `table` and all four x subpixel bins.
+fn measure_numeric_ink_envelope(
+    fonts: &FontLibrary,
+    table: &NumericFace,
+    device_size: f32,
+    scale: f32,
+) -> Option<[i32; 4]> {
+    let mut faces = fonts.raster_faces();
+    let mut raster = GlyphRasterizer::new();
+    let mut img = RasterImage::new();
+    let mut placed = [GlyphPlace::default(); 1];
+    let mut envelope: Option<[i32; 4]> = None;
+    for byte in ALPHABET {
+        if !table.accepts(byte) {
+            continue;
+        }
+        if table.place(&[byte], device_size, &mut placed).is_none() {
+            continue;
+        }
+        for bin in 0..4_u8 {
+            let mut shifted = placed[0];
+            shifted.x = f32::from(bin) * 0.25;
+            let (key, _) = table.locate(&shifted, device_size, scale, 0.0);
+            let Ok(true) = faces.rasterize(key, &mut raster, &mut img) else {
+                continue;
+            };
+            let [w, h] = img.size();
+            if w == 0 || h == 0 {
+                continue;
+            }
+            let [off_x, off_y] = img.offset();
+            let box_px = [
+                off_x,
+                off_y,
+                off_x.saturating_add(i32::try_from(w).unwrap_or(i32::MAX)),
+                off_y.saturating_add(i32::try_from(h).unwrap_or(i32::MAX)),
+            ];
+            envelope = Some(match envelope {
+                None => box_px,
+                Some(cur) => [
+                    cur[0].min(box_px[0]),
+                    cur[1].min(box_px[1]),
+                    cur[2].max(box_px[2]),
+                    cur[3].max(box_px[3]),
+                ],
+            });
+        }
+    }
+    envelope
+}
+
+/// Whether numeric placement snaps advances to whole device pixels at
+/// `(scale, device_size)` (1x/1.25x hinted regime up to 24 px, matching F-305).
+#[inline]
+pub(super) fn snaps_digit_pitch(scale: f32, device_size: f32) -> bool {
+    scale < SNAP_PITCH_BELOW_SCALE && device_size <= SNAP_PITCH_MAX_PX
+}
+
+/// Metrics produced by [`place_numeric`].
+#[derive(Clone, Copy)]
+pub(super) struct PlacedNumeric {
+    pub(super) len: usize,
+    pub(super) width_px: f32,
+    pub(super) height_px: f32,
+    pub(super) line_y: f32,
+    pub(super) device_size: f32,
+}
+
+/// Place `bytes` on `table` for `style` at `scale` into `out`, applying 1x
+/// integer digit pitch when [`snaps_digit_pitch`] holds.
+#[inline]
+pub(super) fn place_numeric(
+    table: &NumericFace,
+    bytes: &[u8],
+    style: &TextStyle,
+    scale: f32,
+    out: &mut [GlyphPlace; MAX_NUM_BYTES],
+) -> Option<PlacedNumeric> {
+    let device_size = style.font_size * scale;
+    let right = table.place(bytes, device_size, out)?;
+    let len = bytes.len();
+    let right_px = if snaps_digit_pitch(scale, device_size) {
+        let mut x = 0.0_f32;
+        let mut max_right = 0.0_f32;
+        for glyph in &mut out[..len] {
+            let w = if glyph.w > 0.0 {
+                glyph.w.round().max(1.0)
+            } else {
+                0.0
+            };
+            glyph.x = x;
+            glyph.w = w;
+            max_right = max_right.max(x + w);
+            x += w;
+        }
+        max_right
+    } else {
+        right
+    };
+    let line_height_px = device_size * style.shape.line_height;
+    let line_y = table.baseline(device_size, line_height_px);
+    Some(PlacedNumeric {
+        len,
+        width_px: right_px.ceil(),
+        height_px: line_height_px.ceil(),
+        line_y,
+        device_size,
+    })
+}
+
+/// Look up `id`'s style and its landed numeric table (when eligible).
+///
+/// Returns `None` when `id` is past the engine's style table (already counted
+/// in `TextEngine::unknown_styles`). Once an eligible style's table has
+/// landed, `engine.numeric(id)` hits directly with zero atomic loads.
+#[inline]
+pub(super) fn resolve_numeric(
+    engine: &mut TextEngine,
+    id: StyleId,
+) -> Option<(TextStyle, Option<NumericFace>)> {
+    let style = *engine.text_style(id)?;
+    let eligible = style.shape.shaping == TextShaping::Numeric
+        && style.shape.max_lines == 1
+        && style.shape.letter_spacing == 0.0;
+    if !eligible {
+        return Some((style, None));
+    }
+    if let Some(&table) = engine.numeric(id) {
+        return Some((style, Some(table)));
+    }
+    engine.drain_numeric();
+    Some((style, engine.numeric(id).copied()))
 }
 
 /// A text's size and baselines as Measure's text verbs report them
@@ -159,6 +368,48 @@ pub(super) fn measure(
         first_baseline: first.map(row),
         last_baseline: last.map(row),
     })
+}
+
+/// Measure `text` as a numeric value in `style` at `scale`: uses TL4's
+/// [`NumericFace`] (0 shapes, 0 allocations, 0 atomics once landed, with 1x
+/// integer digit pitch when [`snaps_digit_pitch`] holds) and falls back to
+/// unbounded [`measure`] (`max_px = None`) before the table lands, for a
+/// non-numeric style, or for a rejected byte.
+///
+/// Kept out of line so `[GlyphPlace; MAX_NUM_BYTES]` never bloats recursive
+/// `Measure` stack frames.
+#[inline(never)]
+pub(super) fn measure_numeric(
+    engine: &mut TextEngine,
+    text: &str,
+    style: StyleId,
+    scale: f32,
+) -> Option<TextSize> {
+    let (text_style, table) = resolve_numeric(engine, style)?;
+    if text.is_empty() {
+        let line = engine.line_box(style, scale)?;
+        let row = line.baseline.trunc() / scale;
+        return Some(TextSize {
+            size: Size::new(0.0, line.height / scale),
+            first_baseline: Some(row),
+            last_baseline: Some(row),
+        });
+    }
+    if let Some(table) = table
+        && table.accepted != 0
+    {
+        let mut placed = [GlyphPlace::default(); MAX_NUM_BYTES];
+        if let Some(info) = place_numeric(&table, text.as_bytes(), &text_style, scale, &mut placed)
+        {
+            let row = info.line_y.trunc() / scale;
+            return Some(TextSize {
+                size: Size::new(info.width_px / scale, info.height_px / scale),
+                first_baseline: Some(row),
+                last_baseline: Some(row),
+            });
+        }
+    }
+    measure(engine, text, style, None, scale)
 }
 
 impl Phases {
