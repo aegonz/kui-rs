@@ -1003,3 +1003,80 @@ fn a_scrolled_list_respreads_routinely_and_reports_kept_places() {
     assert!(per_frame < 40.0, "{per_frame:.1} a frame");
     assert!(most <= 242, "at most the live nodes: {most}");
 }
+
+#[test]
+fn child_row_validates_root_and_range_and_fixes_rows() {
+    let mut t = NodeTable::new();
+    // Table root with 1 row and child_row = Some(0) is valid (table roots have ORIGIN).
+    let root_spec = MountSpec { rows: 1, ..spec() }.child_row(0);
+    let root = t.mount(None, At::End, root_spec).expect("table root");
+    let root_ref = t.node(root).expect("mounted");
+    assert_eq!(root_ref.child_row(), root_ref.rows().get(0));
+
+    // Non-root with child_row is refused and leaves table unchanged.
+    let before = (t.len(), t.live_rows());
+    let non_root = MountSpec { rows: 1, ..spec() }.child_row(0);
+    assert_eq!(
+        t.mount(Some(root), At::End, non_root),
+        Err(NodeError::InvalidChildRow)
+    );
+    assert_eq!((t.len(), t.live_rows()), before);
+
+    // Segment root with child_row out of range (0 rows or index == rows) is refused.
+    let seg_root = spec().segment(SegmentSpec {
+        overlay: false,
+        root: true,
+    });
+    assert_eq!(
+        t.mount(Some(root), At::End, seg_root.child_row(0)),
+        Err(NodeError::InvalidChildRow)
+    );
+    assert_eq!(
+        t.mount(
+            Some(root),
+            At::End,
+            MountSpec {
+                rows: 2,
+                ..seg_root
+            }
+            .child_row(2)
+        ),
+        Err(NodeError::InvalidChildRow)
+    );
+    assert_eq!((t.len(), t.live_rows()), before);
+
+    // Valid segment root with 2 rows and child_row = Some(1).
+    let scroll = t
+        .mount(
+            Some(root),
+            At::End,
+            MountSpec {
+                rows: 2,
+                ..seg_root
+            }
+            .child_row(1),
+        )
+        .expect("scroll container");
+    let scroll_ref = t.node(scroll).expect("mounted");
+    let expected_child_row = scroll_ref.rows().get(1).expect("row 1");
+    assert_eq!(scroll_ref.child_row(), Some(expected_child_row));
+
+    // set_rows on a node with child_row is refused and preserves existing rows.
+    assert_eq!(t.set_rows(scroll, 2), Err(NodeError::InvalidChildRow));
+    assert_eq!(t.set_rows(scroll, 0), Err(NodeError::InvalidChildRow));
+    assert_eq!(
+        t.node(scroll).unwrap().child_row(),
+        Some(expected_child_row)
+    );
+
+    // Unmount clears child_row so slot reuse starts clean.
+    let mut unmounted = Vec::new();
+    t.unmount(scroll, |gone| unmounted.push(gone)).unwrap();
+    assert_eq!(unmounted.len(), 1);
+    assert!(unmounted[0].origin.is_some());
+    assert_eq!(unmounted[0].rows.len(), 2);
+
+    let reused = t.mount(Some(root), At::End, seg_root).expect("reused slot");
+    assert_eq!(reused.index(), scroll.index());
+    assert_eq!(t.node(reused).unwrap().child_row(), None);
+}

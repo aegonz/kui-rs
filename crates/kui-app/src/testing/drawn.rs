@@ -71,6 +71,9 @@ pub struct Drawn {
     pub segments: BTreeMap<u32, Seg>,
     /// Local rows written, by index.
     pub rows: BTreeMap<u32, RowLocal>,
+    /// Live generation of each occupied row index, matching `kui-render`'s
+    /// generation validation on `remove_row` / `write_row`.
+    row_gens: BTreeMap<u32, u32>,
     /// The palette's slots written.
     pub palette: Vec<PaletteEntry>,
     /// Live glyph slot assignments, by slot index: `(generation, key)`.
@@ -161,6 +164,7 @@ impl Drawn {
         if full {
             self.segments.clear();
             self.rows.clear();
+            self.row_gens.clear();
             self.palette.clear();
             self.slots.clear();
         } else if slot_reset {
@@ -199,8 +203,26 @@ impl Drawn {
                 },
             );
         }
+        for &id in delta.removed_rows() {
+            if self
+                .row_gens
+                .get(&id.index())
+                .is_some_and(|&generation| generation <= id.generation())
+            {
+                self.rows.remove(&id.index());
+                self.row_gens.remove(&id.index());
+            }
+        }
         for write in delta.rows() {
-            self.rows.insert(write.id.index(), write.row);
+            let index = write.id.index();
+            if self
+                .row_gens
+                .get(&index)
+                .is_none_or(|&generation| write.id.generation() >= generation)
+            {
+                self.rows.insert(index, write.row);
+                self.row_gens.insert(index, write.id.generation());
+            }
         }
         for write in delta.palette_writes() {
             let end = (write.first + write.count) as usize;

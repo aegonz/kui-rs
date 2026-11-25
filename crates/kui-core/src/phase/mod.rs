@@ -996,7 +996,7 @@ impl Tree {
         let Self { table, paint, .. } = self;
         let count = table.unmount(node, |node| {
             gone.push(node.id);
-            paint.unmount(node.id);
+            paint.unmount(&node);
             removed(node);
         })?;
         for &node in gone.iter() {
@@ -1572,11 +1572,17 @@ impl Phases {
         self.tree.paint.stored(node)
     }
 
-    /// Write into `delta` what a FULL frame would publish now: every
-    /// recorded segment, every origin row from the last layout and the
-    /// whole palette, the delta marked FULL. It changes nothing, so a test
-    /// can apply it to an empty drawing side and compare that with the
-    /// one the frames built.
+    /// Write into `delta` what the painter holds: every recorded segment,
+    /// every origin row from the last layout, live glyph slot assignments
+    /// and the whole palette, the delta marked FULL. It changes nothing, so
+    /// a test can apply it to an empty drawing side and compare that with
+    /// the one the frames built.
+    ///
+    /// Node-owned property rows ([`NodeRef::rows`], such as a scroll
+    /// container's `RowKind::Scroll` row) have no CPU copy in the painter;
+    /// on a real FULL / RESYNC frame they are re-emitted by
+    /// [`Self::frame`]'s `Props` pass, which marks `PROPS` on every live
+    /// node and runs it with [`PropsCx::full`] set.
     pub fn replay(&self, delta: &mut FrameDelta) {
         let Tree {
             table,

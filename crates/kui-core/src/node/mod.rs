@@ -299,6 +299,11 @@ pub struct MountSpec {
     pub rows: u8,
     /// Its segment, if it paints.
     pub segment: Option<SegmentSpec>,
+    /// One of this node's owned rows (`0..rows`) that its descendants hang
+    /// from instead of its origin row (for example, a scroll container's
+    /// `RowKind::Scroll` row). Only valid on a root ([`NodeFlags::ORIGIN`])
+    /// with `row < rows`; fixed at mount.
+    pub child_row: Option<u8>,
 }
 
 impl MountSpec {
@@ -311,6 +316,7 @@ impl MountSpec {
             reserve: RecordReserve::NONE,
             rows: 0,
             segment: None,
+            child_row: None,
         }
     }
 
@@ -318,6 +324,14 @@ impl MountSpec {
     #[must_use]
     pub const fn segment(mut self, spec: SegmentSpec) -> Self {
         self.segment = Some(spec);
+        self
+    }
+
+    /// This spec with `row` as the owned row its descendants hang from
+    /// ([`Self::child_row`]).
+    #[must_use]
+    pub const fn child_row(mut self, row: u8) -> Self {
+        self.child_row = Some(row);
         self
     }
 }
@@ -366,6 +380,10 @@ pub enum NodeError {
     /// A [`NodeFlags::POINTER`] node in a nested overlay, under a plain
     /// root: it would be hit in sibling order, not draw order.
     PointerInNestedOverlay,
+    /// [`MountSpec::child_row`] names a row out of `0..rows` or a node
+    /// without [`NodeFlags::ORIGIN`], or [`NodeTable::set_rows`] was called
+    /// on a node whose child row was fixed at mount.
+    InvalidChildRow,
 }
 
 impl fmt::Display for NodeError {
@@ -389,6 +407,10 @@ impl fmt::Display for NodeError {
             Self::PointerInNestedOverlay => f.write_str(
                 "a node in a nested overlay cannot take pointer input: it would be hit in \
                  sibling order, not draw order",
+            ),
+            Self::InvalidChildRow => f.write_str(
+                "child_row requires a root node with an owned row in 0..rows, and its row \
+                 block is fixed at mount",
             ),
         }
     }
@@ -415,6 +437,10 @@ pub enum Mutant {
     MoveKeepsLabels,
 }
 
+/// Sentinel for [`NodeTable::child_row`]: no owned row designated for
+/// descendants (valid owned row indices are `0..MAX_NODE_ROWS`).
+const NO_CHILD_ROW: u8 = u8::MAX;
+
 /// The node table: dense header columns by node index.
 pub struct NodeTable {
     ids: Ids<Node>,
@@ -427,6 +453,8 @@ pub struct NodeTable {
     rows: Vec<RowSpan>,
     /// Each segment root's origin row: a one-row block, kept for life.
     origin: Vec<RowSpan>,
+    /// Owned row index (`0..rows`) descendants hang from, or [`NO_CHILD_ROW`].
+    child_row: Vec<u8>,
     pub(crate) links: Links,
     /// Each node's draw-order label (`order`), 0 until it is labelled.
     label: Vec<u64>,
@@ -478,6 +506,7 @@ impl NodeTable {
             reserve: Vec::new(),
             rows: Vec::new(),
             origin: Vec::new(),
+            child_row: Vec::new(),
             links: Links::new(),
             label: Vec::new(),
             pending: Vec::new(),
@@ -514,6 +543,7 @@ impl NodeTable {
             reserve: Vec::with_capacity(nodes),
             rows: Vec::with_capacity(nodes),
             origin: Vec::with_capacity(nodes),
+            child_row: Vec::with_capacity(nodes),
             links: Links::with_capacity(nodes),
             label: Vec::with_capacity(nodes),
             pending: Vec::with_capacity(nodes),
@@ -555,6 +585,11 @@ impl NodeTable {
         if self.pointer_in_nested_overlay(parent, flags) {
             return Err(NodeError::PointerInNestedOverlay);
         }
+        let child_row = match spec.child_row {
+            None => NO_CHILD_ROW,
+            Some(slot) if flags.contains(NodeFlags::ORIGIN) && slot < spec.rows => slot,
+            Some(_) => return Err(NodeError::InvalidChildRow),
+        };
         if !self.ids.can_lease_below(self.max_slots) {
             return Err(NodeError::Full);
         }
@@ -588,6 +623,7 @@ impl NodeTable {
             self.reserve.push(spec.reserve);
             self.rows.push(rows);
             self.origin.push(origin);
+            self.child_row.push(child_row);
             self.label.push(order::UNLABELLED);
         } else {
             self.kind[i] = spec.kind;
@@ -598,6 +634,7 @@ impl NodeTable {
             self.reserve[i] = spec.reserve;
             self.rows[i] = rows;
             self.origin[i] = origin;
+            self.child_row[i] = child_row;
             self.label[i] = order::UNLABELLED;
         }
         self.links.reset(index);
@@ -821,6 +858,9 @@ impl NodeTable {
     /// by the rows live in total.
     pub fn set_rows(&mut self, id: NodeId, count: u8) -> Result<NodeRows, NodeError> {
         let index = self.index_of(id).ok_or(NodeError::Stale)? as usize;
+        if self.child_row[index] != NO_CHILD_ROW {
+            return Err(NodeError::InvalidChildRow);
+        }
         let span = self.row_alloc.alloc(count)?;
         #[cfg(feature = "mutants")]
         self.planted_rows(span);
@@ -975,6 +1015,7 @@ impl NodeTable {
         self.row_alloc.free(origin);
         self.rows[i] = RowSpan::default();
         self.origin[i] = RowSpan::default();
+        self.child_row[i] = NO_CHILD_ROW;
         self.totals.sub(gone.reserve);
         self.ids.release(id);
         gone
@@ -1170,6 +1211,17 @@ impl<'a> NodeRef<'a> {
             .row_alloc
             .rows(self.table.origin[self.index as usize])
             .get(0)
+    }
+
+    /// The owned row its descendants hang from, when declared at mount
+    /// ([`MountSpec::child_row`]).
+    pub fn child_row(self) -> Option<PropId> {
+        let slot = self.table.child_row[self.index as usize];
+        (slot != NO_CHILD_ROW).then(|| {
+            self.rows()
+                .get(usize::from(slot))
+                .expect("a mounted child_row is within the node's rows")
+        })
     }
 
     /// Its children, in order.

@@ -2459,3 +2459,128 @@ fn a_palette_write_past_its_range_errs_and_an_empty_one_sets_nothing() {
     let write = w.delta.palette_writes()[0];
     assert_eq!((write.first, write.count), (u32::from(u16::MAX), 1));
 }
+
+/// R5-3: a segment root with `child_row: Some(k)` keeps its own `Paint` on its
+/// `origin_row`, while both non-root painting descendants (direct or nested)
+/// and child segment roots' `origin` rows hang from `child_row`.
+#[test]
+fn child_row_parents_non_root_and_root_descendants_while_keeping_own_paint_on_origin() {
+    let mut w = Window::new();
+    let root = w.root();
+    let scroll_spec = MountSpec {
+        rows: 1,
+        ..root_leaf()
+    }
+    .child_row(0);
+    let scroll = w.mount(root, scroll_spec, Tile::new(&[[0.0, 0.0, 100.0, 80.0]], 1));
+    let direct_leaf = w.mount(scroll, leaf(), Tile::new(&[[4.0, 5.0, 20.0, 15.0]], 2));
+    let plain_box = w.mount(scroll, container(), Tile::new(&[], 0));
+    let nested_leaf = w.mount(plain_box, leaf(), Tile::new(&[[6.0, 7.0, 30.0, 25.0]], 3));
+    let child_root = w.mount(scroll, root_leaf(), Tile::new(&[[1.0, 2.0, 10.0, 10.0]], 4));
+
+    assert!(w.frame().shown);
+
+    let scroll_node = w.phases.nodes().node(scroll).unwrap();
+    let scroll_origin = scroll_node.origin_row().unwrap();
+    let scroll_child = scroll_node.child_row().unwrap();
+    let scroll_origin_idx = RowIndex::new(scroll_origin.index()).unwrap();
+    let scroll_child_idx = RowIndex::new(scroll_child.index()).unwrap();
+    assert_ne!(scroll_origin_idx, scroll_child_idx);
+
+    let child_root_origin = w
+        .phases
+        .nodes()
+        .node(child_root)
+        .unwrap()
+        .origin_row()
+        .unwrap();
+    let child_root_origin_idx = RowIndex::new(child_root_origin.index()).unwrap();
+
+    // Scroll's own segment paints on scroll.origin_row (outside scroll/clip).
+    let scroll_seg = w.phases.stored_segment(scroll).unwrap();
+    assert_eq!(scroll_seg.root_row, scroll_origin_idx);
+    assert_eq!(w.quads(scroll)[0].row(), scroll_origin_idx.get());
+
+    // Direct and nested non-root descendants paint on scroll.child_row.
+    for desc in [direct_leaf, nested_leaf] {
+        let seg = w.phases.stored_segment(desc).unwrap();
+        assert_eq!(seg.root_row, scroll_child_idx, "segment root_row");
+        assert_eq!(
+            w.quads(desc)[0].row(),
+            scroll_child_idx.get(),
+            "record row_index"
+        );
+    }
+
+    // Segment-root child paints on its own origin row, whose parent is scroll.child_row.
+    let child_root_seg = w.phases.stored_segment(child_root).unwrap();
+    assert_eq!(child_root_seg.root_row, child_root_origin_idx);
+    let child_root_write = w
+        .delta
+        .rows()
+        .iter()
+        .find(|write| write.id == child_root_origin)
+        .expect("child root origin written");
+    assert_eq!(
+        child_root_write.row.parent(),
+        Some(scroll_child_idx),
+        "child segment root origin must parent to ancestor's child_row"
+    );
+
+    assert!(w.phases.recheck_paint().is_empty());
+}
+
+/// R5-3: unmounting a node queues `delta.remove_row` for its freed origin row
+/// and all owned rows, and a `FULL` frame runs `Props` with `cx.full() == true`
+/// so live nodes re-emit their owned rows.
+#[test]
+fn unmount_queues_remove_row_and_full_reemits_owned_rows() {
+    let mut w = Window::new();
+    let root = w.root();
+    let spec = MountSpec {
+        rows: 1,
+        ..root_leaf()
+    }
+    .child_row(0);
+    let scroll = w
+        .phases
+        .lease()
+        .mount(Some(root), At::End, spec, Grouped::default())
+        .expect("mount scroll");
+    let origin = w.phases.nodes().node(scroll).unwrap().origin_row().unwrap();
+    let child_row = w.phases.nodes().node(scroll).unwrap().child_row().unwrap();
+
+    // Frame 1 publishes origin + owned row.
+    assert!(w.frame().shown);
+    assert!(w.delta.rows().iter().any(|r| r.id == origin));
+    assert!(w.delta.rows().iter().any(|r| r.id == child_row));
+    assert!(w.delta.removed_rows().is_empty());
+
+    // FULL frame runs Props with `cx.full() == true` and re-emits owned row + origin.
+    w.delta.reset();
+    let full = w.phases.frame(true, &mut w.delta);
+    assert!(full.shown);
+    assert!(w.delta.flags.contains(DeltaFlags::FULL));
+    assert!(
+        w.delta.rows().iter().any(|r| r.id == child_row),
+        "FULL must re-emit owned row via Props"
+    );
+    assert!(
+        w.delta.rows().iter().any(|r| r.id == origin),
+        "FULL must replay origin row"
+    );
+
+    // Unmount queues both `origin` and `child_row` in `delta.removed_rows()`.
+    w.phases.lease().unmount(scroll).unwrap();
+    assert!(w.phases.wants_frame());
+    assert!(w.frame().shown);
+    let removed = w.delta.removed_rows();
+    assert!(
+        removed.contains(&origin),
+        "unmount must remove origin row {origin:?}: {removed:?}"
+    );
+    assert!(
+        removed.contains(&child_row),
+        "unmount must remove owned child_row {child_row:?}: {removed:?}"
+    );
+}

@@ -49,7 +49,7 @@ use kui_records::{
     SegmentHeader, SegmentId, SegmentRecorder, SeriesDrawRec,
 };
 
-use crate::node::{LabelChange, NodeFlags, NodeId, NodeTable, RecordReserve};
+use crate::node::{LabelChange, NodeFlags, NodeId, NodeTable, RecordReserve, Unmounted};
 pub use kui_types::CornerRadii;
 use slots::LocalSlots;
 pub use slots::SlotStats;
@@ -189,8 +189,11 @@ struct Dir {
     queued: bool,
     layer: Layer,
     /// The origin row its records are drawn with: its own when it is a
-    /// segment root, else its root's.
+    /// segment root, else its nearest ancestor root's `descendant_row`.
     root_row: RowIndex,
+    /// The row its descendants hang from: its [`NodeRef::child_row`] when
+    /// declared at mount, else `root_row`.
+    descendant_row: RowIndex,
     /// Its own origin row, when it is a segment root.
     origin: Option<PropId>,
     /// The origin row waits for publish.
@@ -242,6 +245,7 @@ impl Dir {
         queued: false,
         layer: Layer::Base,
         root_row: RowIndex::ZERO,
+        descendant_row: RowIndex::ZERO,
         origin: None,
         origin_queued: false,
         origin_written: false,
@@ -629,6 +633,8 @@ pub(crate) struct Painter {
     queue: Vec<NodeId>,
     /// Published segments to remove.
     removed: Vec<SegmentId>,
+    /// Property and origin rows freed on unmount, to remove on the drawing side.
+    removed_rows: Vec<PropId>,
     /// Published segments whose key changed, each once a frame (its
     /// entry's `key_edit` says how), so it holds at most the live
     /// painting nodes.
@@ -656,6 +662,7 @@ impl Painter {
             scratch: Scratch::new(),
             queue: Vec::with_capacity(nodes),
             removed: Vec::with_capacity(nodes),
+            removed_rows: Vec::with_capacity(nodes),
             keys: Vec::with_capacity(nodes),
             origins: Vec::with_capacity(nodes),
             palette: Vec::new(),
@@ -710,9 +717,10 @@ impl Painter {
         let origin = node.origin_row();
         let root_row = match (origin, node.parent()) {
             (Some(row), _) => row_index(row),
-            (None, Some(parent)) => self.dir[parent.index() as usize].root_row,
+            (None, Some(parent)) => self.dir[parent.index() as usize].descendant_row,
             (None, None) => unreachable!("a table root is a segment root"),
         };
+        let descendant_row = node.child_row().map_or(root_row, row_index);
         let paints = flags.contains(NodeFlags::PAINTS);
         let reserve = node.reserve();
         let chunk = match reserve_blocks(reserve) {
@@ -731,6 +739,7 @@ impl Painter {
                 Layer::Base
             },
             root_row,
+            descendant_row,
             origin,
             ..Dir::EMPTY
         };
@@ -741,16 +750,22 @@ impl Painter {
             .reserve(reserve_blocks(table.largest_reserve()) as usize);
     }
 
-    /// `id` was unmounted: its published segment is removed at publish and
-    /// its chunk is free.
-    pub(crate) fn unmount(&mut self, id: NodeId) {
-        let Some(dir) = self.entry_mut(id) else {
+    /// `gone` was unmounted: its published segment and freed rows are
+    /// removed at publish, and its chunk is free.
+    pub(crate) fn unmount(&mut self, gone: &Unmounted) {
+        let Some(dir) = self.entry_mut(gone.id) else {
             return;
         };
-        let (published, chunk) = (dir.published, dir.chunk);
+        let (published, origin_written, chunk) = (dir.published, dir.origin_written, dir.chunk);
         *dir = Dir::EMPTY;
         if published && !planted!(self, UnmountKeepsSegment) {
-            self.removed.push(segment(id));
+            self.removed.push(segment(gone.id));
+        }
+        if origin_written && let Some(origin) = gone.origin {
+            self.removed_rows.push(origin);
+        }
+        for row in gone.rows.iter() {
+            self.removed_rows.push(row);
         }
         self.store.free(chunk);
     }
@@ -1074,6 +1089,7 @@ impl Painter {
     pub(crate) fn has_pending(&self) -> bool {
         self.palette_dirty.is_some()
             || !self.removed.is_empty()
+            || !self.removed_rows.is_empty()
             || !self.queue.is_empty()
             || !self.keys.is_empty()
             || !self.origins.is_empty()
@@ -1172,6 +1188,9 @@ impl Painter {
             delta.remove_segment(id);
             self.stats.removals += 1;
         }
+        for id in self.removed_rows.drain(..) {
+            delta.remove_row(id);
+        }
         let mut keys = std::mem::take(&mut self.keys);
         for &id in &keys {
             let Some(dir) = self.entry_mut(id) else {
@@ -1237,6 +1256,7 @@ impl Painter {
     ) {
         self.stats.fulls += 1;
         self.removed.clear();
+        self.removed_rows.clear();
         self.keys.clear();
         self.queue.clear();
         self.origins.clear();
@@ -1350,8 +1370,8 @@ impl Painter {
                 let above = self
                     .dir
                     .get(root.index() as usize)
-                    .and_then(|dir| dir.origin)
-                    .map(row_index);
+                    .filter(|dir| dir.origin.is_some())
+                    .map(|dir| dir.descendant_row);
                 (
                     RowLocal::new(above, RowKind::Affine).with_translation(dx, dy),
                     [dx.to_bits(), dy.to_bits()],

@@ -680,6 +680,10 @@ pub(crate) struct Layering {
     stack: Vec<u32>,
     chain: Vec<u32>,
     vacated: Vec<(u32, Bounds)>,
+    /// Painter indices of effect barriers (`entry.slot == BARRIER`), filled
+    /// on structural frames so non-incremental updates refresh their cached
+    /// footprints without scanning the whole painter list.
+    barriers: Vec<u32>,
     /// Per painter index: its absolute layer (barriers: 0).
     pub(crate) layer: Vec<u32>,
     /// Per epoch: its highest absolute layer.
@@ -822,6 +826,9 @@ impl Layering {
                 for g in (0..self.groups.len()).rev() {
                     self.layer_group(g, painter, runs, full, structure, &mut report);
                 }
+                for &p in &self.barriers {
+                    self.barrier_footprint(p as usize, painter, runs, false, &mut report);
+                }
                 report.walked += painter.len() as u32;
                 report.changed = self.absolute(painter) || structure;
             }
@@ -869,6 +876,33 @@ impl Layering {
         report.changed = self.absolute_incremental(report);
     }
 
+    /// Compute and cache the footprint of effect-barrier entry `p` in its
+    /// container's units without inserting it into any drawn-kind group.
+    fn barrier_footprint(
+        &self,
+        p: usize,
+        painter: &[PRun],
+        runs: &mut [RunInfo],
+        force: bool,
+        report: &mut LayerReport,
+    ) {
+        let entry = painter[p];
+        let info = &mut runs[entry.run as usize];
+        let geom = self.containers.at(info.row);
+        if force
+            || info.stale
+            || info.container != geom.container
+            || self.containers.row_dirty(info.row)
+        {
+            let px = self.containers.px(geom.container);
+            info.foot = footprint(info, &geom.to_container, px);
+            info.exact = exact_run(info, geom);
+            info.container = geom.container;
+            info.stale = false;
+            report.footprints += 1;
+        }
+    }
+
     /// The run at painter entry `p`: its footprint computed again, and a
     /// seed (its tree leaf set) when it moved or the run is stale.
     fn seed_run(
@@ -880,6 +914,7 @@ impl Layering {
     ) {
         let entry = painter[p];
         if entry.slot == BARRIER {
+            self.barrier_footprint(p, painter, runs, true, report);
             return;
         }
         let e = self.pos_of[p] as usize;
@@ -1122,6 +1157,7 @@ impl Layering {
         self.roots.clear();
         self.pairs.clear();
         self.stack.clear();
+        self.barriers.clear();
         self.group_of.clear();
         self.group_of.resize(painter.len(), NO_GROUP);
         self.pos_of.clear();
@@ -1134,6 +1170,7 @@ impl Layering {
                 seg_first = p;
             }
             if entry.slot == BARRIER {
+                self.barriers.push(p as u32);
                 self.stack.clear();
                 epoch += 1;
                 continue;
@@ -1242,12 +1279,14 @@ impl Layering {
         self.index_rows(painter, runs, max_rows);
     }
 
-    /// The painter entries by row: a stable counting sort.
+    /// The painter entries by row: a stable counting sort, keeping
+    /// `BARRIER` entries so moving an effect's row reaches its barrier in
+    /// O(1) without scanning the painter list.
     fn index_rows(&mut self, painter: &[PRun], runs: &[RunInfo], max_rows: usize) {
         self.row_first.clear();
         self.row_first.resize(max_rows + 1, 0);
         let row_of = |entry: &PRun| runs[entry.run as usize].row as usize;
-        for entry in painter.iter().filter(|entry| entry.slot != BARRIER) {
+        for entry in painter {
             if let Some(count) = self.row_first.get_mut(row_of(entry) + 1) {
                 *count += 1;
             }
@@ -1262,9 +1301,6 @@ impl Layering {
         self.stack.clear();
         self.stack.extend_from_slice(&self.row_first[..max_rows]);
         for (p, entry) in painter.iter().enumerate() {
-            if entry.slot == BARRIER {
-                continue;
-            }
             if let Some(cursor) = self.stack.get_mut(row_of(entry)) {
                 self.row_entries[*cursor as usize] = p as u32;
                 *cursor += 1;
@@ -2205,5 +2241,125 @@ mod tests {
                 "step {step}: dirty_entries mismatch"
             );
         }
+    }
+
+    /// R5-3 (`r5-design.md:8`, F-264 ruling 6): effect-barrier entries stay
+    /// indexed in `row_entries(row)` and have their cached `RunInfo.foot`
+    /// computed on structural builds and refreshed on incremental row moves,
+    /// without entering drawn-kind groups or altering drawn layers.
+    #[test]
+    fn barrier_is_indexed_by_row_and_refreshes_footprint_on_row_move() {
+        use kui_records::{FrameDelta, KindId, PropId, RowKind, RowLocal};
+
+        const N: usize = 8;
+        let make_run = |kind, row, bounds, pad| RunInfo {
+            kind,
+            row,
+            bounds,
+            pad,
+            flags: 0,
+            count: 1,
+            foot: EMPTY,
+            layer: 0,
+            group: 0,
+            container: u32::MAX,
+            stale: true,
+            exact: false,
+        };
+        let painter_entry = |seg, run, slot, first| PRun {
+            seg,
+            run,
+            slot,
+            first,
+            count: 1,
+        };
+        let mut rows = Rows::new(N as u32);
+        let mut delta = FrameDelta::new();
+        delta.write_row(
+            PropId::new(0, 0).expect("row 0"),
+            RowLocal::new(None, RowKind::Affine),
+        );
+        delta.write_row(
+            PropId::new(1, 0).expect("row 1"),
+            RowLocal::new(Some(RowIndex::ZERO), RowKind::Opacity).with_translation(10.0, 20.0),
+        );
+        rows.apply(&delta);
+        rows.resolve();
+
+        let painter = [
+            painter_entry(0, 0, 0, 0),
+            painter_entry(1, 1, BARRIER, 0),
+            painter_entry(2, 2, 0, 1),
+        ];
+        let mut runs = [
+            make_run(KindId::Quad, 0, [0.0, 0.0, 20.0, 20.0], 1.0),
+            make_run(KindId::Effect, 1, [5.0, 6.0, 25.0, 36.0], 2.0),
+            make_run(KindId::Quad, 0, [0.0, 0.0, 20.0, 20.0], 1.0),
+        ];
+
+        let mut layering = Layering::default();
+        let initial = layering.update(
+            LayerInput {
+                changes: PainterChanges {
+                    structure: true,
+                    addresses: false,
+                    reset: true,
+                },
+                geometry: true,
+                painter: &painter,
+                runs: &mut runs,
+                vacated: None,
+                reshaped: None,
+            },
+            &rows,
+            N,
+        );
+        rows.clear_geom_touched();
+
+        assert_eq!(layering.epochs(), 2, "barrier splits epochs");
+        assert_eq!(layering.row_entries(1), &[1], "barrier in row_entries(1)");
+        assert!(!runs[1].stale, "barrier footprint computed structurally");
+        let pad = 2.0 + 1.0 / 64.0;
+        assert_eq!(
+            runs[1].foot,
+            [15.0 - pad, 26.0 - pad, 35.0 + pad, 56.0 + pad]
+        );
+        assert_eq!(layering.layer[1], 0);
+        assert!(initial.footprints >= 3);
+
+        delta.reset();
+        delta.write_row(
+            PropId::new(1, 0).expect("row 1"),
+            RowLocal::new(Some(RowIndex::ZERO), RowKind::Opacity).with_translation(40.0, 60.0),
+        );
+        rows.apply(&delta);
+        rows.resolve();
+
+        let moved = layering.update(
+            LayerInput {
+                changes: PainterChanges {
+                    structure: false,
+                    addresses: false,
+                    reset: false,
+                },
+                geometry: false,
+                painter: &painter,
+                runs: &mut runs,
+                vacated: Some(&[]),
+                reshaped: Some(&[]),
+            },
+            &rows,
+            N,
+        );
+        rows.clear_geom_touched();
+
+        assert_eq!(
+            runs[1].foot,
+            [45.0 - pad, 66.0 - pad, 65.0 + pad, 96.0 + pad]
+        );
+        assert!(!runs[1].stale);
+        assert_eq!(moved.footprints, 1);
+        assert!(!moved.changed);
+        assert_eq!(layering.layer[1], 0);
     }
 }
