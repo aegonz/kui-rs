@@ -70,7 +70,6 @@ use kui_host::graphics::{DeviceAccess, SurfaceOptions, WindowSurface};
 use kui_host::window::WindowId as HostWindowId;
 use kui_host::window::WindowPresentation;
 use kui_host::window::display_info::{DisplayInfo, DisplayTarget, WindowDisplay};
-use kui_records::PaletteEntry;
 use kui_render::{
     DeviceOptions, DeviceShared, NoAdapter, RetainedTarget, UploadRoute, WindowConfig,
 };
@@ -81,7 +80,7 @@ use winit::event::{StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow as WinitFlow, EventLoop, EventLoopProxy};
 use winit::window::{Window, WindowId};
 
-use crate::drawing::Drawing;
+use crate::drawing::{Drawing, clear_colour};
 use crate::glyphs::{self, GlyphWorker};
 use crate::window::{CoreWindow, Viewport, renderer_config};
 
@@ -322,17 +321,6 @@ fn viewport(size: PhysicalSize<u32>, scale: f64) -> Viewport {
     }
 }
 
-/// The renderer's clear colour for a window of `background`: the colour
-/// as the palette holds one (linear, premultiplied), so the retained
-/// target's clear, a damaged rect's fill and the composite's clear all
-/// store the layer's colour. Only an opaque background looks the same on
-/// the layer and the drawable: the layer shows a translucent one with its
-/// alpha, the opaque drawable shows the premultiplied colour.
-fn clear_colour(background: Color) -> wgpu::Color {
-    let [r, g, b, a] = PaletteEntry::from_color(background).rgba.map(f64::from);
-    wgpu::Color { r, g, b, a }
-}
-
 /// The surface's options and the renderer's config for a window of
 /// `options` ([`renderer`]). The composite is a render pass, so the drawable asks no
 /// usage but `RENDER_ATTACHMENT` and the layer keeps `framebufferOnly`;
@@ -454,7 +442,7 @@ impl App {
             window_vsync_source(&window, period, Arc::clone(&wake) as _, true);
         let link = LinkThread::global().register(source, Arc::clone(&wake) as _);
         let first = viewport(window.inner_size(), scale);
-        let mut drawing = Drawing::new(&self.shared, renderer, first);
+        let mut drawing = Drawing::with_max_size(&self.shared, renderer, first, max_drawable_px);
         glyphs::wire(&mut drawing, &wake);
         let glyphs = (options.config.text.as_ref())
             .and_then(|text| GlyphWorker::start(&self.shared, &text.fonts));

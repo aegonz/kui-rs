@@ -394,6 +394,24 @@ impl Damage {
         self.views.iter().any(|view| holds(view, &clip))
     }
 
+    /// Take a device-pixel box grown by an effect's source reach (`reach >= 0`,
+    /// R2b blur seam: `r4-design.md:95`), clamped to the drawn extent `self.size`.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "R2b blur-reach damage seam (r4-design.md:95)")
+    )]
+    pub(crate) fn take_with_reach(&mut self, box_px: &Bounds, reach: f32) -> Result<(), Full> {
+        if !reach.is_finite() || reach < 0.0 {
+            return Err(Full::Unbounded);
+        }
+        if reach == 0.0 {
+            self.take(box_px)
+        } else {
+            let expanded = grown(box_px, reach);
+            self.take(&expanded)
+        }
+    }
+
     /// The rects cover more than half the target.
     fn large(&self) -> bool {
         2 * self.rects.area() > u64::from(self.size.0) * u64::from(self.size.1)
@@ -807,11 +825,14 @@ impl Encoder {
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
         view: &wgpu::TextureView,
+        extent: (u32, u32),
+        texture_size: (u32, u32),
         kinds: &crate::kinds::Kinds,
         groups: &crate::kinds::Groups,
         timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
         open: u64,
     ) -> super::Recorded {
+        let oversized = extent != texture_size;
         // The frame reads no full-list region, but a staged write into the
         // current one goes out with it.
         self.ring_carried(open);
@@ -877,6 +898,9 @@ impl Encoder {
                     multiview_mask: None,
                 },
             );
+            if oversized {
+                pass.viewport(extent);
+            }
             let mut bound = super::Bound::default();
             if index == 0 {
                 for (at, rect) in damage.rects.rects.iter().enumerate() {
@@ -994,5 +1018,44 @@ mod tests {
         rects.add([10, 0, 20, 10]);
         assert_eq!(rects.rects.len(), 2, "sharing an edge shares no pixel");
         assert_eq!(rects.area(), 200);
+    }
+
+    #[test]
+    fn take_with_reach_grows_damage_clamped_to_extent() {
+        let mut damage = Damage::new(4);
+        damage.begin((200, 120));
+        // Zero reach takes the box itself.
+        damage
+            .take_with_reach(&[20.0, 30.0, 40.0, 50.0], 0.0)
+            .expect("zero reach");
+        assert_eq!(damage.rects.rects, [[20, 30, 40, 50]]);
+
+        // Positive reach grows on every side and clamps to [0, extent].
+        damage.begin((200, 120));
+        damage
+            .take_with_reach(&[6.0, 5.0, 18.0, 22.0], 12.0)
+            .expect("clamped at origin");
+        assert_eq!(damage.rects.rects, [[0, 0, 30, 34]]);
+
+        damage.begin((200, 120));
+        damage
+            .take_with_reach(&[192.0, 114.0, 198.0, 119.0], 12.0)
+            .expect("clamped at drawn extent");
+        assert_eq!(damage.rects.rects, [[180, 102, 200, 120]]);
+
+        // Non-finite or negative reach rejects as unbounded.
+        damage.begin((200, 120));
+        assert_eq!(
+            damage.take_with_reach(&[10.0, 10.0, 20.0, 20.0], -1.0),
+            Err(Full::Unbounded)
+        );
+        assert_eq!(
+            damage.take_with_reach(&[10.0, 10.0, 20.0, 20.0], f32::NAN),
+            Err(Full::Unbounded)
+        );
+        assert_eq!(
+            damage.take_with_reach(&[10.0, 10.0, 20.0, 20.0], f32::INFINITY),
+            Err(Full::Unbounded)
+        );
     }
 }

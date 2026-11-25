@@ -63,6 +63,6 @@ pub use raster_worker::{
 pub use store::StoreStats;
 pub use upload::{TextureWrite, UploadRoute, UploadStats};
 pub use window::{
-    ApplyReport, Counters, FrameReport, Outcome, Readback, RetainedTarget, WindowConfig,
-    WindowRenderer,
+    ApplyReport, Counters, FrameReport, FullReason, Outcome, Readback, RetainedTarget,
+    WindowConfig, WindowRenderer,
 };

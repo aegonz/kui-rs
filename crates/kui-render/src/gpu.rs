@@ -191,6 +191,14 @@ impl<'e> Pass<'e> {
         self.pass().draw(0..4, instances);
     }
 
+    /// Restrict clip-space mapping to the target's drawn extent
+    /// `(0, 0, width, height)` inside a larger backing texture.
+    pub(crate) fn viewport(&mut self, (width, height): (u32, u32)) {
+        let _wgpu = AllocRegion::Wgpu.enter();
+        self.pass()
+            .set_viewport(0.0, 0.0, width as f32, height as f32, 0.0, 1.0);
+    }
+
     /// Keep the draws that follow to the device-pixel rect `x0, y0, x1, y1`
     /// (half open).
     pub(crate) fn scissor(&mut self, [x0, y0, x1, y1]: [u32; 4]) {
