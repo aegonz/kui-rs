@@ -833,7 +833,7 @@ fn closes_up(around: (usize, usize)) {
         reads_gone: true,
         paints: 0,
     };
-    let reader = w.mount(MountSpec::new(NodeKind::new(1)), body);
+    let reader = w.mount(painting(1), body);
     assert_eq!(w.phases.reads(reader, PAINT).count(), 3);
     let kept_src = w.phases.lease().state(kept).unwrap().locals[0].src();
     let mut lease = w.phases.lease();
