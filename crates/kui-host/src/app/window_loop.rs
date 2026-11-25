@@ -124,11 +124,13 @@ pub trait UiCore<T = SurfaceFrame>: Send + 'static {
         ControlFlow::Break
     }
 
-    /// Build the frame the scheduler asked for. Returns whether the loop
-    /// should acquire and present it, together with what the core's renderer
-    /// drew into its retained target ([`BuildOutcome`], stored in
-    /// [`FrameTimings::render_outcome`]). When `present` is `false`, the loop
-    /// presents nothing and abandons any paced target.
+    /// Build the frame the scheduler asked for.
+    ///
+    /// Returns whether the loop should acquire and present it, together with
+    /// what the core's renderer drew into its retained target
+    /// ([`BuildOutcome`], stored in [`FrameTimings::render_outcome`]). When
+    /// `present` is `false`, the loop presents nothing and abandons any paced
+    /// target.
     fn build(&mut self, frame: &FrameContext) -> BuildOutcome;
 
     /// The window is covered and builds no frame: take what the core's
@@ -3331,6 +3333,51 @@ mod tests {
         assert_eq!(backoff.fail_first_frame(now, period), now + period);
     }
 
+    fn fake_presenter(clock: Arc<ManualClock>) -> FakePresenter {
+        FakePresenter {
+            clock,
+            next_drawable: 1,
+            fail: Vec::new(),
+            slow_acquires: 0,
+            sentinel: Duration::ZERO,
+            configure: Duration::ZERO,
+            configured: Vec::new(),
+            leads: Vec::new(),
+            presented: Vec::new(),
+            readings: Vec::new(),
+            calls: Vec::new(),
+            drawables: Vec::new(),
+            gpu_done: GpuDone::EMPTY,
+            gpu_done_now: GpuDone::EMPTY,
+            submits: Vec::new(),
+        }
+    }
+
+    fn step_pointer_on<U: UiCore<()>>(
+        clock: &ManualClock,
+        events: &WindowEventTx,
+        wake: &WakeSlot,
+        window_loop: &mut WindowLoop<U, FakePresenter>,
+        x: f32,
+    ) {
+        clock.advance(PERIOD);
+        let now = clock.now();
+        events
+            .send(WindowEvent::Input(InputEvent::MouseMoved {
+                x,
+                y: 0.0,
+                timestamp: crate::input::EventTimestamp::new(now, now, 0),
+            }))
+            .expect("queued");
+        wake.tick(kui_frame::LinkTick {
+            timestamp: now,
+            target: now + PERIOD,
+            period: PERIOD,
+            native_period: PERIOD,
+        });
+        while window_loop.iterate() == Iteration::Again {}
+    }
+
     /// A `DisplayChanged` event whose display id, kind and rate stay the same
     /// while `max_drawable_px` changes updates the loop's and core's screen
     /// size without resetting the pacer's learned grid or reconfiguring
@@ -3340,8 +3387,6 @@ mod tests {
         struct RecordingCore {
             inner: StubCore,
             seen_max: Vec<Option<(u32, u32)>>,
-            seen_outcomes: Vec<(u64, Option<RenderOutcome>)>,
-            scripted: Vec<BuildOutcome>,
         }
 
         impl UiCore<()> for RecordingCore {
@@ -3360,12 +3405,7 @@ mod tests {
             }
 
             fn build(&mut self, frame: &FrameContext) -> BuildOutcome {
-                let default = UiCore::<()>::build(&mut self.inner, frame);
-                if self.scripted.is_empty() {
-                    default
-                } else {
-                    self.scripted.remove(0)
-                }
+                UiCore::<()>::build(&mut self.inner, frame)
             }
 
             fn encode(&mut self, target: &mut ()) {
@@ -3373,8 +3413,6 @@ mod tests {
             }
 
             fn presented_call(&mut self, record: &FrameTimings) {
-                self.seen_outcomes
-                    .push((record.frame_id, record.render_outcome));
                 UiCore::<()>::presented_call(&mut self.inner, record);
             }
         }
@@ -3390,26 +3428,8 @@ mod tests {
                 core: RecordingCore {
                     inner: StubCore::new(),
                     seen_max: Vec::new(),
-                    seen_outcomes: Vec::new(),
-                    scripted: Vec::new(),
                 },
-                presenter: FakePresenter {
-                    clock: Arc::clone(&clock),
-                    next_drawable: 1,
-                    fail: Vec::new(),
-                    slow_acquires: 0,
-                    sentinel: Duration::ZERO,
-                    configure: Duration::ZERO,
-                    configured: Vec::new(),
-                    leads: Vec::new(),
-                    presented: Vec::new(),
-                    readings: Vec::new(),
-                    calls: Vec::new(),
-                    drawables: Vec::new(),
-                    gpu_done: GpuDone::EMPTY,
-                    gpu_done_now: GpuDone::EMPTY,
-                    submits: Vec::new(),
-                },
+                presenter: fake_presenter(Arc::clone(&clock)),
                 wake: Arc::clone(&wake),
                 events: events_rx,
                 link: Box::new(FakeLink(Arc::clone(&link))),
@@ -3421,7 +3441,6 @@ mod tests {
             Box::new(SharedClock(Arc::clone(&clock))),
         );
         assert_eq!(window_loop.max_drawable_px(), Some((3840, 2160)));
-        // Present one frame and anchor the pacer grid on DELL.
         while window_loop.iterate() == Iteration::Again {}
         let first = window_loop.core().inner.last_pace().expect("a paced frame");
         window_loop.presenter.readings.push(DrawablePresented {
@@ -3521,24 +3540,7 @@ mod tests {
                     scripted,
                     seen: Vec::new(),
                 },
-                presenter: FakePresenter {
-                    clock: Arc::clone(&clock),
-                    next_drawable: 1,
-                    // Frame 5's acquire fails transiently; frames 1..3 succeed.
-                    fail: Vec::new(),
-                    slow_acquires: 0,
-                    sentinel: Duration::ZERO,
-                    configure: Duration::ZERO,
-                    configured: Vec::new(),
-                    leads: Vec::new(),
-                    presented: Vec::new(),
-                    readings: Vec::new(),
-                    calls: Vec::new(),
-                    drawables: Vec::new(),
-                    gpu_done: GpuDone::EMPTY,
-                    gpu_done_now: GpuDone::EMPTY,
-                    submits: Vec::new(),
-                },
+                presenter: fake_presenter(Arc::clone(&clock)),
                 wake: Arc::clone(&wake),
                 events: events_rx,
                 link: Box::new(FakeLink(Arc::clone(&link))),
@@ -3554,40 +3556,17 @@ mod tests {
         #[cfg(not(feature = "metrics"))]
         let mut window_loop = window_loop;
 
-        let step_pointer = |clock: &ManualClock,
-                            events: &WindowEventTx,
-                            wake: &WakeSlot,
-                            window_loop: &mut WindowLoop<OutcomeCore, FakePresenter>,
-                            x: f32| {
-            clock.advance(PERIOD);
-            let now = clock.now();
-            events
-                .send(WindowEvent::Input(InputEvent::MouseMoved {
-                    x,
-                    y: 0.0,
-                    timestamp: crate::input::EventTimestamp::new(now, now, 0),
-                }))
-                .expect("queued");
-            wake.tick(kui_frame::LinkTick {
-                timestamp: now,
-                target: now + PERIOD,
-                period: PERIOD,
-                native_period: PERIOD,
-            });
-            while window_loop.iterate() == Iteration::Again {}
-        };
-
         // Frame 1: opening Full(TargetChanged).
         while window_loop.iterate() == Iteration::Again {}
         // Frame 2: Damaged(3).
-        step_pointer(&clock, &events, &wake, &mut window_loop, 1.0);
+        step_pointer_on(&clock, &events, &wake, &mut window_loop, 1.0);
         // Frame 3: Identical with present=true (composite-only owed repaint).
-        step_pointer(&clock, &events, &wake, &mut window_loop, 2.0);
+        step_pointer_on(&clock, &events, &wake, &mut window_loop, 2.0);
         // Frame 4: Identical with present=false (skipped build, no present).
-        step_pointer(&clock, &events, &wake, &mut window_loop, 3.0);
+        step_pointer_on(&clock, &events, &wake, &mut window_loop, 3.0);
         // Frame 5: Full(DamageOverflow) whose acquire fails transiently.
         window_loop.presenter.fail = vec![SlotOutcome::AcquireTimeout];
-        step_pointer(&clock, &events, &wake, &mut window_loop, 4.0);
+        step_pointer_on(&clock, &events, &wake, &mut window_loop, 4.0);
 
         assert_eq!(
             window_loop.core().seen,

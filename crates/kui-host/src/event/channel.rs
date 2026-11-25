@@ -535,13 +535,15 @@ pub enum WindowEvent {
         interval: std::time::Duration,
     },
 
-    /// The window is on another display, or its display changed rate, kind,
-    /// or maximum drawable pixel size. The window loop's pacer follows it
-    /// (`kui_frame::Pacer::follow`, resetting its presented grid, floor and
-    /// skip state only when the display id, kind or rate changed), and the
-    /// loop and core receive the screen's new maximum drawable pixel size
-    /// (`max_drawable_px`). Not coalesced: a move or mode change is rare,
-    /// and the newest one is applied last.
+    /// The window moved to another display, or its display changed rate, kind,
+    /// or maximum drawable pixel size.
+    ///
+    /// The window loop's pacer follows `display` (`kui_frame::Pacer::follow`,
+    /// resetting its presented grid, floor and skip state only when the
+    /// display id, kind or rate changed), and the loop and core receive the
+    /// screen's new maximum drawable pixel size (`max_drawable_px`). Not
+    /// coalesced: a move or mode change is rare, and the newest one is applied
+    /// last.
     DisplayChanged {
         /// The display, as the pacer reads it.
         display: kui_frame::PaceDisplay,

@@ -335,10 +335,11 @@ impl WindowDisplay {
     }
 }
 
-/// The display state a host tracks to decide whether to emit
-/// [`crate::event::WindowEvent::DisplayChanged`]: both the pacer's display
-/// identity/rate/kind and the screen's maximum drawable pixel size, so a
-/// resolution or scale change at the same refresh rate still fires the event.
+/// The display state a host tracks for [`crate::event::WindowEvent::DisplayChanged`].
+///
+/// Tracks both the pacer's display identity/rate/kind and the screen's maximum
+/// drawable pixel size, so a resolution or scale change at the same refresh
+/// rate still fires `DisplayChanged`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DisplayTarget {
     /// The display as the pacer reads it.
