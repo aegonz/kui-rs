@@ -28,7 +28,10 @@ use kui_widgets::feel::{
     Transition,
 };
 use kui_widgets::theme::ALL;
-use kui_widgets::{Feel, Finish, Look, Palette, Part, Recipe, Root, Scheme, State, Theme, Token};
+use kui_widgets::{
+    Component, Elevation, Feel, Finish, Look, Palette, Part, Recipe, Root, Scheme, State, Surface,
+    Theme, Token, Ui,
+};
 
 /// A probe's shadow: every field moved by `s` (quarter points, so f16
 /// holds each exactly), its blur above 0.
@@ -135,13 +138,145 @@ const fn recipe(
     }
 }
 
+/// A probe's layers for a 1-layer Deck part (face only).
+const fn deck_look(s: f32, base: usize, state: usize) -> [Layer; 1] {
+    let b = base + 7 * state;
+    [Layer::Face(if state % 2 == 1 {
+        Fill::Flat(token(b, 0))
+    } else {
+        Fill::Gradient {
+            angle: 15.0 * s + state as f32,
+            from: token(b, 0),
+            to: token(b, 1),
+        }
+    })]
+}
+
+const fn deck_looks(s: f32, base: usize) -> [[Layer; 1]; STATES] {
+    [
+        deck_look(s, base, 0),
+        deck_look(s, base, 1),
+        deck_look(s, base, 2),
+        deck_look(s, base, 3),
+        deck_look(s, base, 4),
+        deck_look(s, base, 5),
+    ]
+}
+
+/// A probe's layers for a 3-layer Bay part (face + 2 inner shadows).
+const fn bay_look(s: f32, base: usize, state: usize) -> [Layer; 3] {
+    let k = state as f32;
+    let b = base + 7 * state;
+    [
+        Layer::Face(if state % 2 == 1 {
+            Fill::Flat(token(b, 0))
+        } else {
+            Fill::Gradient {
+                angle: 12.0 * s + k,
+                from: token(b, 0),
+                to: token(b, 1),
+            }
+        }),
+        Layer::Inner(shade(s, k, token(b, 2))),
+        Layer::Inner(shade(-s, -k, token(b, 3))),
+    ]
+}
+
+const fn bay_looks(s: f32, base: usize) -> [[Layer; 3]; STATES] {
+    [
+        bay_look(s, base, 0),
+        bay_look(s, base, 1),
+        bay_look(s, base, 2),
+        bay_look(s, base, 3),
+        bay_look(s, base, 4),
+        bay_look(s, base, 5),
+    ]
+}
+
+/// A probe's layers for a 4-layer Raised or Float part (2 outer + face + inner).
+const fn slab_look(s: f32, base: usize, state: usize) -> [Layer; 4] {
+    let k = state as f32;
+    let b = base + 7 * state;
+    [
+        Layer::Outer(shade(s, k, token(b, 0))),
+        Layer::Outer(shade(-s, k + 1.0, token(b, 1))),
+        Layer::Face(if state % 2 == 1 {
+            Fill::Flat(token(b, 2))
+        } else {
+            Fill::Gradient {
+                angle: 10.0 * s + k,
+                from: token(b, 2),
+                to: token(b, 3),
+            }
+        }),
+        Layer::Inner(shade(s, -k, token(b, 4))),
+    ]
+}
+
+const fn slab_looks(s: f32, base: usize) -> [[Layer; 4]; STATES] {
+    [
+        slab_look(s, base, 0),
+        slab_look(s, base, 1),
+        slab_look(s, base, 2),
+        slab_look(s, base, 3),
+        slab_look(s, base, 4),
+        slab_look(s, base, 5),
+    ]
+}
+
+/// A probe's recipe over `layers` of any per-state length `N`.
+const fn recipe_n<const N: usize>(
+    s: f32,
+    base: usize,
+    layers: &'static [[Layer; N]; STATES],
+    layout: &'static Layout,
+    clear: u8,
+) -> Recipe {
+    const fn state_look_n<const N: usize>(
+        base: usize,
+        layers: &'static [[Layer; N]; STATES],
+        clear: u8,
+        i: usize,
+    ) -> StateLook {
+        StateLook {
+            border: if clear & (1 << i) != 0 {
+                Token::Clear
+            } else {
+                token(base + 3, 11 * i)
+            },
+            ink: token(base + 5, i),
+            layers: &layers[i],
+        }
+    }
+    Recipe {
+        radius: CornerRadii {
+            top_left: 2.0 + s,
+            top_right: 3.0 + s,
+            bottom_right: 4.0 + s,
+            bottom_left: 5.0 + s,
+        },
+        border_w: 0.5 + s,
+        states: [
+            state_look_n(base, layers, clear, 0),
+            state_look_n(base, layers, clear, 1),
+            state_look_n(base, layers, clear, 2),
+            state_look_n(base, layers, clear, 3),
+            state_look_n(base, layers, clear, 4),
+            state_look_n(base, layers, clear, 5),
+        ],
+        layout,
+        press: Press { scale: 0.9, dy: s },
+        motion: MOTION,
+    }
+}
+
 static RING_LAYOUT: Layout = Layout {
     insets: EdgeInsets::ZERO,
     min: Size::ZERO,
 };
 
 /// A feel named `name` whose key and focus ring recipes are `key` and
-/// `ring`, by finish.
+/// `ring`, by finish (surface parts kept from `Feel::RUBBER`).
 const fn table(
     name: &'static str,
     key: [&'static Recipe; FINISHES],
@@ -158,6 +293,20 @@ const fn table(
         f += 1;
     }
     feel
+}
+
+/// A feel with probe recipes for every part (key, ring, and all four surfaces).
+const fn full_table(
+    name: &'static str,
+    key: [&'static Recipe; FINISHES],
+    ring: [&'static Recipe; FINISHES],
+    surfaces: [&'static Recipe; 4],
+) -> Feel {
+    table(name, key, ring)
+        .part(Part::Deck, surfaces[0])
+        .part(Part::Bay, surfaces[1])
+        .part(Part::Raised, surfaces[2])
+        .part(Part::Float, surfaces[3])
 }
 
 macro_rules! probe {
@@ -182,10 +331,22 @@ macro_rules! probe {
             static G1: Recipe = super::ring_recipe(&R1, $seeds[1], $base + 1);
             static G2: Recipe = super::ring_recipe(&R2, $seeds[2], $base + 2);
             static G3: Recipe = super::ring_recipe(&R3, $seeds[3], $base + 3);
-            pub static FEEL: Feel = super::table(
+            static DL: [[Layer; 1]; STATES] = super::deck_looks($seeds[0] + 0.5, $base + 11);
+            static BL: [[Layer; 3]; STATES] = super::bay_looks($seeds[1] + 0.5, $base + 23);
+            static SL: [[Layer; 4]; STATES] = super::slab_looks($seeds[2] + 0.5, $base + 37);
+            static FL: [[Layer; 4]; STATES] = super::slab_looks($seeds[3] + 0.5, $base + 51);
+            static DECK: Recipe =
+                super::recipe_n($seeds[0] + 0.5, $base + 11, &DL, &LAYOUT, $clear);
+            static BAY: Recipe = super::recipe_n($seeds[1] + 0.5, $base + 23, &BL, &LAYOUT, $clear);
+            static RAISED: Recipe =
+                super::recipe_n($seeds[2] + 0.5, $base + 37, &SL, &LAYOUT, $clear);
+            static FLOAT: Recipe =
+                super::recipe_n($seeds[3] + 0.5, $base + 51, &FL, &LAYOUT, $clear);
+            pub static FEEL: Feel = super::full_table(
                 stringify!($feel),
                 [&K0, &K1, &K2, &K3],
                 [&G0, &G1, &G2, &G3],
+                [&DECK, &BAY, &RAISED, &FLOAT],
             );
             const _: () = assert!(FEEL.fits());
         }
@@ -287,7 +448,8 @@ fn theme(feel: &'static Feel) -> Theme {
 }
 
 /// Every swatch: the key's recipe in each finish and state, with the
-/// ring and without, and each finish's ring drawn as a part of its own.
+/// ring and without, each finish's ring drawn as a part of its own, and
+/// each surface elevation part at Idle.
 fn swatches() -> Vec<Swatch> {
     let mut out = Vec::new();
     for finish in Finish::ALL {
@@ -304,6 +466,14 @@ fn swatches() -> Vec<Swatch> {
         out.push(Swatch {
             part: Part::FocusRing,
             finish,
+            state: State::Idle,
+            ring: false,
+        });
+    }
+    for part in [Part::Deck, Part::Bay, Part::Raised, Part::Float] {
+        out.push(Swatch {
+            part,
+            finish: Finish::Neutral,
             state: State::Idle,
             ring: false,
         });
@@ -450,7 +620,8 @@ fn every_record_is_the_probes() {
             assert_eq!(got, want, "{}: {swatch:?}", feel.name);
             let drawn_now = match swatch.part {
                 Part::Key => 2 + 1 + usize::from(swatch.ring),
-                Part::FocusRing => 1,
+                Part::FocusRing | Part::Deck | Part::Bay => 1,
+                Part::Raised | Part::Float => 3,
             };
             assert_eq!(
                 got.len(),
@@ -657,17 +828,169 @@ fn a_derived_feel_keeps_its_base_but_what_it_names() {
     );
 }
 
-/// The built-in feel fits; a feel with a key or a ring over its part's
+/// The built-in feel fits; a feel with a key, ring or surface over its part's
 /// cap, a part whose finishes differ in layout, or a ring recipe that
 /// draws something other than a ring does not.
 #[test]
 fn a_feel_over_a_cap_split_in_layout_or_with_a_face_for_a_ring_is_refused() {
+    static TWO: [Layer; 2] = [Layer::Face(Fill::Flat(Token::Bg)); 2];
+    static FOUR: [Layer; 4] = [Layer::Face(Fill::Flat(Token::Bg)); 4];
+    static FIVE: [Layer; 5] = [Layer::Face(Fill::Flat(Token::Bg)); 5];
+    static DECK_OVER_R: Recipe = with_layers(&TWO, &probe_a::LAYOUT);
+    static BAY_OVER_R: Recipe = with_layers(&FOUR, &probe_a::LAYOUT);
+    static SLAB_OVER_R: Recipe = with_layers(&FIVE, &probe_a::LAYOUT);
+    static DECK_OVER: Feel = Feel::RUBBER
+        .derive("deck over")
+        .part(Part::Deck, &DECK_OVER_R);
+    static BAY_OVER: Feel = Feel::RUBBER.derive("bay over").part(Part::Bay, &BAY_OVER_R);
+    static RAISED_OVER: Feel = Feel::RUBBER
+        .derive("raised over")
+        .part(Part::Raised, &SLAB_OVER_R);
+    static FLOAT_OVER: Feel = Feel::RUBBER
+        .derive("float over")
+        .part(Part::Float, &SLAB_OVER_R);
     assert!(Feel::RUBBER.fits());
     assert!(FIT.fits(), "the control");
     assert!(!KEY_OVER.fits(), "six layers on a key");
     assert!(!RING_OVER.fits(), "two rings on a focus ring");
+    assert!(!DECK_OVER.fits(), "two layers on a deck");
+    assert!(!BAY_OVER.fits(), "four layers on a bay");
+    assert!(!RAISED_OVER.fits(), "five layers on a raised slab");
+    assert!(!FLOAT_OVER.fits(), "five layers on a float");
     assert!(!SPLIT.fits(), "finishes split in layout");
     assert!(!FACE_RING.fits(), "a face on a focus ring");
+}
+
+/// Every [`Surface`] elevation draws exactly the active probe's records and
+/// measures/places using the active probe's layout (`insets` and `min`): a
+/// literal radius, shadow, border, inset or minimum size shows here.
+#[test]
+fn every_surface_record_and_layout_is_the_probes() {
+    use kui_core::layout::{Flex, SizedBox};
+    use kui_core::phase::{Config, Phases, Rd, lane};
+    use kui_records::FrameDelta;
+    use kui_widgets::{Spacer, SurfaceBody};
+
+    #[derive(PartialEq)]
+    struct Surfaces;
+
+    impl Component for Surfaces {
+        fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+            let fixed = SizedBox::fixed(Size::new(W, H));
+            ui.column(Flex::column().gap(40.0), |ui| {
+                for (i, elevation) in Elevation::ALL.into_iter().enumerate() {
+                    ui.key(i as u64).sized(fixed, |ui| {
+                        ui.surface(Surface::new(elevation), |_| {});
+                    });
+                }
+                for (i, elevation) in Elevation::ALL.into_iter().enumerate() {
+                    ui.key(100 + i as u64)
+                        .surface(Surface::new(elevation), |ui| {
+                            ui.add(Spacer::new());
+                        });
+                }
+            });
+        }
+    }
+
+    let run = |feel: &'static Feel| {
+        let mut phases = Phases::new(
+            Config {
+                nodes: 128,
+                rows: 32,
+                ..Config::default()
+            },
+            || {},
+            Root::new(Surfaces),
+        );
+        phases.set_viewport(400, 1200, 1.0);
+        let look = {
+            let mut lease = phases.lease();
+            let themes = theme(feel).install(&mut lease);
+            assert!(Root::<Surfaces>::set_look(&mut lease, themes.look()));
+            themes.look()
+        };
+        let mut delta = FrameDelta::new();
+        phases.frame(false, &mut delta);
+        delta.reset();
+        phases.replay(&mut delta);
+
+        let nodes = phases.nodes();
+        let mut surfaces = Vec::new();
+        let mut stack = vec![phases.root()];
+        while let Some(node) = stack.pop() {
+            if phases.body::<SurfaceBody>(node).is_some() {
+                surfaces.push(node);
+            }
+            let children: Vec<NodeId> = nodes.children(node).expect("mounted").iter().collect();
+            stack.extend(children.into_iter().rev());
+        }
+        assert_eq!(surfaces.len(), 8);
+
+        let mut records = Vec::new();
+        for (i, elevation) in Elevation::ALL.into_iter().enumerate() {
+            let node = surfaces[i];
+            let write = delta
+                .segments()
+                .iter()
+                .find(|w| w.id.index() == node.index())
+                .expect("surface segment");
+            let got: Vec<QuadRec> = delta
+                .runs_of(write)
+                .iter()
+                .filter_map(|run| delta.run_records::<QuadRec>(run))
+                .flatten()
+                .copied()
+                .collect();
+            let row = RowIndex::new(got[0].row()).expect("a row");
+            let mut x = 0.0;
+            let mut y = 0.0;
+            let mut at = Some(node);
+            while let Some(cur) = at {
+                let r = phases.rect(cur).expect("laid out");
+                x += r[0];
+                y += r[1];
+                at = nodes.node(cur).and_then(|n| n.parent());
+            }
+            let recipe = feel.recipe(elevation.part(), Finish::Neutral);
+            let want = expected(look, recipe, State::Idle, None, [x, y], row);
+            assert_eq!(got, want, "{} {elevation:?}", feel.name);
+            records.push(got);
+        }
+
+        let mut loose_sizes = Vec::new();
+        let mut child_origins = Vec::new();
+        for i in 0..4 {
+            let node = surfaces[4 + i];
+            let rect = phases.rect(node).expect("laid out");
+            loose_sizes.push([rect[2], rect[3]]);
+            let child = nodes
+                .children(node)
+                .expect("mounted")
+                .iter()
+                .next()
+                .expect("spacer child");
+            let crect = phases.rect(child).expect("child laid out");
+            child_origins.push([crect[0], crect[1]]);
+        }
+        (records, loose_sizes, child_origins)
+    };
+
+    let (rec_a, size_a, origin_a) = run(&probe_a::FEEL);
+    let (rec_b, size_b, origin_b) = run(&probe_b::FEEL);
+    let _ = run(&probe_c::FEEL);
+
+    // Loose size reflects min (probe_a: 50x33) vs insets (probe_b: 26x24).
+    assert_eq!(size_a, [[50.0, 33.0]; 4], "probe_a min dominates");
+    assert_eq!(size_b, [[26.0, 24.0]; 4], "probe_b insets dominate");
+    // Child origin inside Surface reflects feel Layout::insets (left, top).
+    assert_eq!(origin_a, [[4.0, 1.0]; 4], "probe_a (left, top)");
+    assert_eq!(origin_b, [[14.0, 11.0]; 4], "probe_b (left, top)");
+    // Every surface's records differ between probe_a and probe_b.
+    for (i, (a, b)) in rec_a.iter().zip(&rec_b).enumerate() {
+        assert_eq!(a.len(), b.len(), "elevation {i}");
+        assert_ne!(a, b, "elevation {i} moves between probes");
+    }
 }
 
 /// Installing a feel that does not fit stops: its widgets would draw past
