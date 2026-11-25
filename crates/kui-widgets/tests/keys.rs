@@ -19,12 +19,20 @@
 //! node.
 
 use std::panic::Location;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
+use kui_core::cells::{ByPtr, Local};
 use kui_core::layout::{Flex, Size};
 use kui_core::node::{LaneBits, NodeId};
-use kui_core::phase::{BUILD, Body, BuildCx, Config, MeasureCx, Phases, Rd, lane};
+use kui_core::phase::{
+    BUILD, Body, BuildCx, Config, MeasureCx, Phases, Rd, StateId, TextConfig, lane,
+};
 use kui_records::{DeltaCapacity, FrameDelta};
-use kui_widgets::{Look, Ui, Widget, key_at};
+use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextStyle};
+use kui_widgets::{
+    Button, Component, Feel, Label, Look, Palette, Root, Scheme, Theme, Toggle, Ui, Widget, key_at,
+};
 
 /// A leaf, 10 points square.
 #[derive(PartialEq)]
@@ -271,4 +279,191 @@ fn a_key_is_its_sites_text_in_every_profile() {
         seen.iter().map(|named| named.key).collect::<Vec<_>>()
     );
     assert_eq!((scoped_again, keyed_again), (scoped, keyed));
+}
+
+fn test_library() -> Arc<FontLibrary> {
+    static LIB: OnceLock<Arc<FontLibrary>> = OnceLock::new();
+    Arc::clone(LIB.get_or_init(|| Arc::new(kui_text::testing::plex_sans())))
+}
+
+kui_core::state! {
+    struct NestState {
+        outer_tick: Local<u64>,
+        order: Local<Vec<u64>>,
+    }
+}
+
+#[derive(PartialEq)]
+struct GenericChild<T: PartialEq + Send + 'static> {
+    tag: T,
+    style: StyleId,
+    builds: ByPtr<Arc<AtomicU64>>,
+}
+
+impl<T: PartialEq + Send + 'static> Component for GenericChild<T> {
+    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        self.builds.fetch_add(1, Ordering::Relaxed);
+        ui.column(Flex::column(), |ui| {
+            ui.add(Label::text("Inside", self.style));
+            ui.add(Button::labeled("Go", self.style, ()));
+            ui.add(Toggle::labeled(true, "On", self.style, ()));
+        });
+    }
+}
+
+#[derive(PartialEq)]
+struct NestOuter {
+    st: Option<StateId<NestState>>,
+    style: StyleId,
+    inner_u8: ByPtr<Arc<AtomicU64>>,
+    inner_u64: ByPtr<Arc<AtomicU64>>,
+}
+
+impl Component for NestOuter {
+    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        let st = self.st.expect("attached");
+        let _ = *rd.local(&rd.state(st).outer_tick);
+        let order = rd.local(&rd.state(st).order);
+        let render_pair = |ui: &mut Ui<'_>| {
+            ui.add(Button::labeled("Btn", self.style, ()));
+            ui.add(Toggle::labeled(false, "Chk", self.style, ()));
+        };
+        ui.column(Flex::column(), |ui| {
+            // Two monomorphizations of the same generic Component.
+            ui.add(GenericChild {
+                tag: 1_u8,
+                style: self.style,
+                builds: self.inner_u8.share(),
+            });
+            ui.add(GenericChild {
+                tag: 1_u64,
+                style: self.style,
+                builds: self.inner_u64.share(),
+            });
+            // Same closure reached via two distinct `ui.scope` calls.
+            ui.scope(render_pair);
+            ui.scope(render_pair);
+            // Reorderable `ui.keyed` list of controls.
+            for &id in order {
+                ui.keyed(id, |ui| {
+                    ui.add(Toggle::labeled(id % 2 == 0, "Row", self.style, ()));
+                });
+            }
+        });
+    }
+}
+
+fn collect_toggles(phases: &Phases) -> Vec<NodeId> {
+    let nodes = phases.nodes();
+    let mut out = Vec::new();
+    let mut stack = vec![phases.root()];
+    while let Some(node) = stack.pop() {
+        if phases.body::<kui_widgets::ToggleBody<()>>(node).is_some() {
+            out.push(node);
+        }
+        let kids: Vec<NodeId> = nodes.children(node).expect("mounted").iter().collect();
+        stack.extend(kids.into_iter().rev());
+    }
+    out
+}
+
+/// Component nesting boundary + generic/closure/scope/keyed stability across
+/// dev, fat-LTO (`--release`), and thin-LTO (`--profile bench`) profiles
+/// (`w-design.md:293, 315`).
+#[test]
+fn component_nesting_and_widget_keys_are_stable_across_generics_closures_and_scopes() {
+    let mut declared = DeclaredStyles::new();
+    let style = declared.declare(&TextStyle::default().font_size(14.0).single_line());
+    let cfg = Config {
+        nodes: 256,
+        rows: 64,
+        ..Config::default()
+    }
+    .with_text(TextConfig::new(test_library(), declared));
+    let inner_u8 = Arc::new(AtomicU64::new(0));
+    let inner_u64 = Arc::new(AtomicU64::new(0));
+    let mut phases = Phases::new(
+        cfg,
+        || {},
+        Root::new(NestOuter {
+            st: None,
+            style,
+            inner_u8: ByPtr::new(Arc::clone(&inner_u8)),
+            inner_u64: ByPtr::new(Arc::clone(&inner_u64)),
+        }),
+    );
+    phases.set_viewport(400, 400, 1.0);
+    let st = {
+        let mut lease = phases.lease();
+        let theme = Theme::new(Scheme::DARK_TITANIUM, Palette::PERSIMMON, Feel::RUBBER);
+        let themes = theme.install(&mut lease);
+        assert!(Root::<NestOuter>::set_look(&mut lease, themes.look()));
+        let st = lease.insert_state(|cx| NestState {
+            outer_tick: cx.local(0),
+            order: cx.local(vec![10, 20, 30]),
+        });
+        let root = lease.root();
+        lease
+            .body_mut::<Root<NestOuter>>(root)
+            .unwrap()
+            .component
+            .st = Some(st);
+        st
+    };
+
+    let mut delta = FrameDelta::with_capacity(DeltaCapacity {
+        arena_bytes: 64 << 10,
+        segments: 64,
+        runs: 256,
+        edits: 64,
+        ids: 128,
+    });
+    phases.frame(true, &mut delta);
+    delta.reset();
+    assert_eq!(inner_u8.load(Ordering::Relaxed), 1);
+    assert_eq!(inner_u64.load(Ordering::Relaxed), 1);
+    let toggles_before = collect_toggles(&phases);
+    assert_eq!(toggles_before.len(), 7, "2 generic + 2 scoped + 3 keyed");
+    let keyed_before = toggles_before[4..7].to_vec();
+
+    // Outer rebuild alone: equal nested generic components are skipped whole
+    // (0 inner Builds, 0 inner compares), and every scoped/keyed widget keeps
+    // its exact NodeId.
+    let before_visits = phases.visits();
+    phases
+        .lease()
+        .update(st, |m, marks| m.outer_tick.edit(marks, |t| *t += 1));
+    phases.frame(false, &mut delta);
+    delta.reset();
+    let v = phases.visits().since(before_visits);
+    assert_eq!(v.lane(BUILD), 1, "only outer rebuilt");
+    assert_eq!(
+        inner_u8.load(Ordering::Relaxed),
+        1,
+        "u8 child skipped whole"
+    );
+    assert_eq!(
+        inner_u64.load(Ordering::Relaxed),
+        1,
+        "u64 child skipped whole"
+    );
+    assert_eq!(
+        collect_toggles(&phases),
+        toggles_before,
+        "every scoped and keyed widget kept its NodeId"
+    );
+
+    // Reorder the `ui.keyed` list: each item keeps its exact NodeId in the new
+    // order without remounting!
+    phases
+        .lease()
+        .update(st, |m, marks| m.order.set(marks, vec![30, 10, 20]));
+    phases.frame(false, &mut delta);
+    let toggles_after = collect_toggles(&phases);
+    assert_eq!(toggles_after[..4], toggles_before[..4]);
+    assert_eq!(
+        toggles_after[4..7],
+        [keyed_before[2], keyed_before[0], keyed_before[1]],
+        "keyed widgets reordered without remounting"
+    );
 }

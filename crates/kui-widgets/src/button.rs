@@ -3,15 +3,18 @@
 use std::marker::PhantomData;
 
 use kui_core::input::{Button as PointerButton, CursorIcon, Event, Handled, Key, NamedKey, Point};
-use kui_core::layout::Size;
+use kui_core::layout::{Align2, Size};
 use kui_core::node::{LaneBits, MountSpec, NodeFlags, NodeKind, RecordReserve, SegmentSpec};
 use kui_core::phase::{
     Action, Body, CursorCx, EventCx, Lease, MeasureCx, PAINT, PaintCx, Rd, lane,
 };
 use kui_records::KindId;
+use kui_text::StyleId;
 
 use crate::feel::{Finish, Part, PartDraw, State, paint_part};
 use crate::look::{WidgetInput, WidgetProps};
+use crate::text::Text;
+use crate::theme::Token;
 use crate::widget::Widget;
 
 /// What a control does when it is activated: an [`Action`] (with no
@@ -221,18 +224,30 @@ const PAINT_LANE: LaneBits = LaneBits::from_bits(1 << PAINT);
 const KIND: NodeKind = NodeKind::new(1);
 
 /// What a key reserves: its part's cap and the focus ring's, as quads.
-/// The label's glyph run joins it when the key draws a label.
+/// When labeled, the label's glyph run joins it via [`RecordReserve::glyph_run`].
 const RESERVE: RecordReserve =
     RecordReserve::NONE.records(KindId::Quad, Part::Key.cap() + Part::FocusRing.cap());
 
-/// The key button: a [`Part::Key`] in its finish, which runs `on_click`
-/// when activated (a click, Enter, Space).
+/// The key button: a [`Part::Key`] in its finish, optionally drawing its own
+/// text label, which runs `on_click` when activated (a click, Enter, Space).
 ///
-/// It draws only its chassis until labels exist. A disabled key leaves
-/// the Tab order and shows `not-allowed`; it still takes the pointer, so
-/// it can say so. Enabled or not, it takes its primary press, so a
-/// clickable ancestor gets no down, up, click, drag start or long press
+/// Use [`Button::new`] for a chassis-only key or [`Button::labeled`] (or
+/// [`Self::label`]) for a text-bearing button. When labeled, Measure sizes the
+/// button to `max(text + layout.insets, layout.min)` and declares the label's
+/// first baseline; Paint draws the label centered inside the padded content box
+/// in the state ink token returned by [`paint_part`], shifted vertically by the
+/// recipe's `press.dy` while pressed.
+///
+/// A disabled key leaves the Tab order and shows `not-allowed`; it still takes
+/// the pointer, so it can say so. Enabled or not, it takes its primary press,
+/// so a clickable ancestor gets no down, up, click, drag start or long press
 /// from it (a focusable one may still take the focus).
+///
+/// **Stale props within one input batch:** `Phases::dispatch` delivers an
+/// entire input batch without running Build between inputs, so a second click
+/// in the same batch still sees the previous Build's props. One-shot reducers
+/// (submit, disable-on-click) therefore check the state they update rather than
+/// relying on `enabled` in props alone.
 ///
 /// ```
 /// use kui_widgets::{Button, Finish};
@@ -240,11 +255,14 @@ const RESERVE: RecordReserve =
 /// let submit = Button::new(()).primary();
 /// assert_eq!(submit.finish, Finish::Primary);
 /// assert!(!Button::new(()).enabled(false).enabled);
+/// assert!(submit.label.is_none());
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Button<C = ()> {
     /// What activating it does.
     pub on_click: C,
+    /// Optional text label drawn inside the key's padded content box.
+    pub label: Option<(Text, StyleId)>,
     /// Its finish.
     pub finish: Finish,
     /// Whether it takes input.
@@ -256,9 +274,29 @@ impl<C: Click> Button<C> {
     pub const fn new(on_click: C) -> Self {
         Self {
             on_click,
+            label: None,
             finish: Finish::Neutral,
             enabled: true,
         }
+    }
+
+    /// A neutral, enabled button showing `text` in `style` that runs
+    /// `on_click`.
+    #[must_use]
+    pub fn labeled(text: impl Into<Text>, style: StyleId, on_click: C) -> Self {
+        Self {
+            on_click,
+            label: Some((text.into(), style)),
+            finish: Finish::Neutral,
+            enabled: true,
+        }
+    }
+
+    /// Attach or replace the button's label (`text` in declared `style`).
+    #[must_use]
+    pub fn label(mut self, text: impl Into<Text>, style: StyleId) -> Self {
+        self.label = Some((text.into(), style));
+        self
     }
 
     /// With finish `finish`.
@@ -291,9 +329,13 @@ impl<C: Click> Widget for Button<C> {
         } else {
             NodeFlags::POINTER | NodeFlags::CURSOR
         };
+        let reserve = match &self.label {
+            None => RESERVE,
+            Some((text, _)) => RESERVE.glyph_run(u32::try_from(text.len()).unwrap_or(u32::MAX)),
+        };
         MountSpec {
             flags,
-            reserve: RESERVE,
+            reserve,
             ..MountSpec::new(KIND).segment(SegmentSpec {
                 overlay: false,
                 root: false,
@@ -327,11 +369,25 @@ impl<C: Click> Body for ButtonBody<C> {
         let button = rd.widget::<Button<C>>();
         let layout = button.look.read(rd).layout(rd, Part::Key);
         let insets = layout.insets;
-        let content = Size::new(insets.left + insets.right, insets.top + insets.bottom);
-        cx.constraints().constrain(Size::new(
-            content.width.max(layout.min.width),
-            content.height.max(layout.min.height),
-        ))
+        if let Some((ref text, style)) = button.label {
+            let measured = cx.text(text.as_str(), style);
+            let raw = Size::new(
+                (measured.size.width + insets.left + insets.right).max(layout.min.width),
+                (measured.size.height + insets.top + insets.bottom).max(layout.min.height),
+            );
+            let size = cx.constraints().constrain(raw);
+            if let Some(first_baseline) = measured.first_baseline {
+                let center_y = insets.top + 0.5 * (size.height - insets.top - insets.bottom);
+                cx.set_baseline((center_y - 0.5 * measured.size.height + first_baseline).max(0.0));
+            }
+            size
+        } else {
+            let content = Size::new(insets.left + insets.right, insets.top + insets.bottom);
+            cx.constraints().constrain(Size::new(
+                content.width.max(layout.min.width),
+                content.height.max(layout.min.height),
+            ))
+        }
     }
 
     fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
@@ -349,7 +405,26 @@ impl<C: Click> Body for ButtonBody<C> {
         let size = cx.size();
         let state = self.interaction.state(button.enabled);
         let part = PartDraw::new(recipe, state, [0.0, 0.0, size.width, size.height]).ring(ring);
-        let _ink = paint_part(cx, look, part);
+        let ink = paint_part(cx, look, part);
+        if let Some((ref text, style)) = button.label
+            && ink != Token::Clear
+        {
+            let insets = recipe.layout.insets;
+            let press_dy = if matches!(state, State::Pressed | State::Selected) {
+                recipe.press.dy
+            } else {
+                0.0
+            };
+            let center_x = insets.left + 0.5 * (size.width - insets.left - insets.right);
+            let center_y = insets.top + 0.5 * (size.height - insets.top - insets.bottom) + press_dy;
+            cx.text_str(
+                [center_x, center_y],
+                text.as_str(),
+                style,
+                Align2::CENTER_CENTER,
+                look.paint(ink),
+            );
+        }
     }
 
     fn event(&mut self, cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
