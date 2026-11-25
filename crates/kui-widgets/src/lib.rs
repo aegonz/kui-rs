@@ -103,6 +103,7 @@ mod surface;
 mod text;
 pub mod theme;
 mod themes;
+mod toggle;
 mod ui;
 mod widget;
 
@@ -124,5 +125,6 @@ pub use surface::{Elevation, Surface, SurfaceBody};
 pub use text::{InlineText, InlineTextFull, Text};
 pub use theme::{AccentBlock, ChromeBlock, Palette, Scheme, Token};
 pub use themes::{FeelId, PaletteId, SchemeId, ThemeState, ThemeWrite, Themes};
+pub use toggle::{INDICATOR_GAP, INDICATOR_SIZE, OnToggle, Toggle, ToggleBody, toggle_state};
 pub use ui::{Next, Ui};
 pub use widget::{Component, Root, View, Widget};
