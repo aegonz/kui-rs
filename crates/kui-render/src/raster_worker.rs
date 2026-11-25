@@ -166,7 +166,7 @@ impl RasterWorker {
     }
 
     /// Raster and place queued keys with `source` until stopped
-    /// ([`RasterStop::stop`]), waiting while both queues are empty.
+    /// ([`RasterStop::stop`]), waiting while its queues are empty.
     pub fn run<S: RasterSource>(mut self, mut source: S) {
         let atlas = &self.shared.atlas;
         let mut chunk = Vec::with_capacity(CHUNK);
