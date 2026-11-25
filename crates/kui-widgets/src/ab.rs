@@ -15,6 +15,7 @@
 
 use kui_core::cells::Local;
 use kui_core::layout::Flex;
+use kui_core::node::{MountSpec, NodeKind, SegmentSpec};
 use kui_core::paint::CornerRadii;
 use kui_core::phase::{Body, Config, PAINT, PaintCx, Phases, Rd, StateId, lane};
 use kui_core::visits::Visits;
@@ -140,8 +141,8 @@ impl ThemeLoad {
             bg: PaletteEntry { rgba: [0.0; 4] },
         };
         let first = run(&mut load.phases, &mut load.delta);
-        // At least every key: the rows, the column and the root run Paint
-        // too on the first frame. The measured frames' counts are exact.
+        // Every key declares a segment and paints on the first frame. The
+        // measured frames' counts are exact.
         assert!(first.lane(PAINT) >= KEYS as u64, "the board painted");
         load.delta.reset();
         load
@@ -372,6 +373,13 @@ impl Component for LeafList {
     }
 }
 
+/// A leaf's spec: plain node with a segment, matching `core/reconcile`'s
+/// sibling spec. Paint runs only on a node with a segment.
+const LEAF_SPEC: MountSpec = MountSpec::new(NodeKind::new(0)).segment(SegmentSpec {
+    overlay: false,
+    root: false,
+});
+
 /// A leaf whose Paint reads its props, as `core/reconcile`'s child does.
 #[derive(Debug, PartialEq)]
 struct Leaf(u64);
@@ -388,6 +396,10 @@ impl Body for LeafBody {
 
 impl Widget for Leaf {
     type Body = LeafBody;
+
+    fn spec(&self) -> MountSpec {
+        LEAF_SPEC
+    }
 
     fn make() -> LeafBody {
         LeafBody { seen: 0 }
