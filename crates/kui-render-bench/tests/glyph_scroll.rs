@@ -11,8 +11,11 @@
 //! frames for [`SLOW`] frames, well within the budget; then the scroll
 //! rests for [`REST`] frames; then a flood replaces every shown row each
 //! frame for [`FLOOD`] frames, so the worker finds more first uses no slot
-//! wants than it looks at under one take of the atlas lock. Frames are
-//! paced at 120 Hz; each one's first-use wait is the window's default.
+//! wants than it looks at under one take of the atlas lock. A second read
+//! flings, then turns back up through rows that left the screen before
+//! their rasters landed ([`BACK`] frames of [`FLING_ROWS`] rows), then
+//! rests. Frames are paced at 120 Hz; each one's first-use wait is the
+//! window's default.
 //! Each phase prints its window counters, the worker's rasters, the first
 //! uses it put behind prewarm (no slot wanted them any more), and the
 //! frame thread's waits for the atlas lock: how many, the longest so far,
@@ -44,6 +47,8 @@ const SLOW: u32 = 120;
 const SLOW_EVERY: u32 = 4;
 /// Frames at rest.
 const REST: u32 = 60;
+/// Frames the second read scrolls back up, [`FLING_ROWS`] rows a frame.
+const BACK: u32 = 10;
 /// The flood: frames, each replacing every shown row.
 const FLOOD: u32 = 30;
 /// Runs of the whole scroll, each on a device of its own.
@@ -133,7 +138,7 @@ fn line(
     )
 }
 
-fn run_once() -> Vec<String> {
+fn run_once(phases: &[(&str, u32)]) -> Vec<String> {
     let shared = DeviceShared::new(&DeviceOptions::default())
         .unwrap_or_else(|error| panic!("{error}: the GPU reads need a Metal adapter"));
     let grid = GlyphLabels::new(GlyphStyle::Glyphs);
@@ -154,13 +159,7 @@ fn run_once() -> Vec<String> {
     let mut lines = Vec::new();
     let mut row = 0;
     let mut next = Instant::now();
-    let phases = [
-        ("fling", FLING),
-        ("slow", SLOW),
-        ("rest", REST),
-        ("flood", FLOOD),
-    ];
-    for (phase, frames) in phases {
+    for &(phase, frames) in phases {
         let before = (window.counters().glyphs, shared.glyph_atlas_stats());
         for frame in 0..frames {
             budget.set(BUDGET);
@@ -174,6 +173,14 @@ fn run_once() -> Vec<String> {
             for _ in 0..rows {
                 scroll_in(&mut delta, row);
                 row += 1;
+            }
+            if phase == "back" {
+                // The row above the top comes back in, in the slots of the
+                // row leaving at the bottom.
+                for _ in 0..FLING_ROWS {
+                    row -= 1;
+                    scroll_in(&mut delta, row - SHOWN);
+                }
             }
             window.apply(&delta);
             window.render(&target);
@@ -197,8 +204,30 @@ fn fast_scroll_through_new_text() {
          fling {FLING} frames x {FLING_ROWS} rows, slow {SLOW} frames (a row every {SLOW_EVERY}), \
          rest {REST} frames, flood {FLOOD} frames x {SHOWN} rows"
     );
+    let phases = [
+        ("fling", FLING),
+        ("slow", SLOW),
+        ("rest", REST),
+        ("flood", FLOOD),
+    ];
     for run in 0..RUNS {
-        for line in run_once() {
+        for line in run_once(&phases) {
+            eprintln!("run {run} {line}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "a read: run with --ignored --nocapture"]
+fn fast_scroll_that_turns_back() {
+    eprintln!(
+        "rows of {ROW} new glyphs, {SHOWN} rows shown; budget {BUDGET} rasters a frame; \
+         fling {FLING} frames x {FLING_ROWS} rows, back {BACK} frames x {FLING_ROWS} rows, \
+         rest {REST} frames"
+    );
+    let phases = [("fling", FLING), ("back", BACK), ("rest", REST)];
+    for run in 0..RUNS {
+        for line in run_once(&phases) {
             eprintln!("run {run} {line}");
         }
     }
