@@ -358,7 +358,7 @@ struct Containers {
     row_dirty: Vec<bool>,
     /// Container rows whose entry (parent, map, viewport or pixel) changed.
     entry_dirty: Vec<bool>,
-    /// Container rows whose pixel changed.
+    /// Container rows whose pixel changed (always all-false between updates).
     px_dirty: Vec<bool>,
     /// The rows `row_dirty` and `entry_dirty` mark, each once: the flags
     /// are cleared through them, and the layering seeds from them.
@@ -368,11 +368,58 @@ struct Containers {
     /// must be cut again.
     regroup: bool,
     version: Option<u64>,
+    #[cfg(any(test, feature = "testing"))]
+    geom_calls: u64,
 }
 
 impl Containers {
-    /// Read the rows again if they changed (every row below the highest
-    /// written, as the row resolver does); whether any geometry did.
+    #[inline]
+    fn update_one(
+        &mut self,
+        rows: &Rows,
+        index: usize,
+        any: &mut bool,
+        regroup: &mut bool,
+        px_moved: &mut bool,
+    ) {
+        #[cfg(any(test, feature = "testing"))]
+        {
+            self.geom_calls += 1;
+        }
+        let new = geom(rows, index as u32);
+        let old = std::mem::replace(&mut self.rows[index], new);
+        // A row whose device scales change (a turn off the axes zeroes
+        // them) changes its runs' exactness, if not their footprints:
+        // an ancestor's turn moves no footprint in its container's
+        // units.
+        let row_dirty = old.container != new.container
+            || old.to_container != new.to_container
+            || old.scales != new.scales;
+        let px_dirty = old.px != new.px;
+        let entry_dirty = old.parent != new.parent
+            || old.viewport != new.viewport
+            || (new.viewport.is_none() && old.to_parent != new.to_parent)
+            || px_dirty;
+        *regroup |= old.container != new.container
+            || (new.container == index as u32 && old.parent != new.parent);
+        if row_dirty {
+            self.row_dirty[index] = true;
+            self.dirty_rows.push(index as u32);
+        }
+        if entry_dirty {
+            self.entry_dirty[index] = true;
+            self.dirty_entries.push(index as u32);
+        }
+        if px_dirty {
+            self.px_dirty[index] = true;
+            *px_moved = true;
+        }
+        *any |= row_dirty || entry_dirty;
+    }
+
+    /// Read the rows again if `rows.version` advanced (only `rows.geom_touched()`
+    /// on incremental updates, or `0..high` after creation / `FULL` / loss);
+    /// returns whether any geometry changed.
     fn update(&mut self, rows: &Rows, max_rows: usize) -> bool {
         if self.rows.len() != max_rows {
             // Once per window: the table is its row table's size.
@@ -396,50 +443,62 @@ impl Containers {
         if self.version == Some(rows.version) {
             return false;
         }
+        let full_scan = self.version.is_none() || rows.whole_geom();
         self.version = Some(rows.version);
         // Rows at or past `high` were never written: the identity, as they
         // were at the last update (`high` only grows).
         let high = (rows.high() as usize).min(max_rows);
         let (mut any, mut regroup, mut px_moved) = (false, false, false);
-        for index in 0..high {
-            let new = geom(rows, index as u32);
-            let old = std::mem::replace(&mut self.rows[index], new);
-            // A row whose device scales change (a turn off the axes zeroes
-            // them) changes its runs' exactness, if not their footprints:
-            // an ancestor's turn moves no footprint in its container's
-            // units.
-            let row_dirty = old.container != new.container
-                || old.to_container != new.to_container
-                || old.scales != new.scales;
-            let px_dirty = old.px != new.px;
-            let entry_dirty = old.parent != new.parent
-                || old.viewport != new.viewport
-                || (new.viewport.is_none() && old.to_parent != new.to_parent)
-                || px_dirty;
-            regroup |= old.container != new.container
-                || (new.container == index as u32 && old.parent != new.parent);
-            if row_dirty {
-                self.row_dirty[index] = true;
-                self.dirty_rows.push(index as u32);
-            }
-            if entry_dirty {
-                self.entry_dirty[index] = true;
-                self.dirty_entries.push(index as u32);
-            }
-            self.px_dirty[index] = px_dirty;
-            px_moved |= px_dirty;
-            any |= row_dirty || entry_dirty;
-        }
-        if px_moved {
-            // A container's pixel sizes its runs' pads.
+        if full_scan {
             for index in 0..high {
-                let geom = self.rows[index];
-                if geom.container != ROOT
-                    && self.px_dirty[geom.container as usize]
-                    && !self.row_dirty[index]
-                {
-                    self.row_dirty[index] = true;
-                    self.dirty_rows.push(index as u32);
+                self.update_one(rows, index, &mut any, &mut regroup, &mut px_moved);
+            }
+            if px_moved {
+                // A container's pixel sizes its runs' pads.
+                for index in 0..high {
+                    let geom = self.rows[index];
+                    if geom.container != ROOT
+                        && self.px_dirty[geom.container as usize]
+                        && !self.row_dirty[index]
+                    {
+                        self.row_dirty[index] = true;
+                        self.dirty_rows.push(index as u32);
+                    }
+                }
+                for index in 0..high {
+                    self.px_dirty[index] = false;
+                }
+            }
+        } else {
+            let touched = rows.geom_touched();
+            for &row in touched {
+                let index = row as usize;
+                if index < max_rows {
+                    self.update_one(rows, index, &mut any, &mut regroup, &mut px_moved);
+                }
+            }
+            if px_moved {
+                // Any container whose pixel changed was in a dirty subtree in
+                // `Rows::resolve`, so every descendant of it is also in
+                // `touched`.
+                for &row in touched {
+                    let index = row as usize;
+                    if index < max_rows {
+                        let geom = self.rows[index];
+                        if geom.container != ROOT
+                            && self.px_dirty[geom.container as usize]
+                            && !self.row_dirty[index]
+                        {
+                            self.row_dirty[index] = true;
+                            self.dirty_rows.push(index as u32);
+                        }
+                    }
+                }
+                for &row in touched {
+                    let index = row as usize;
+                    if index < max_rows {
+                        self.px_dirty[index] = false;
+                    }
                 }
             }
         }
@@ -966,6 +1025,14 @@ impl Layering {
             (Some(&from), Some(&to)) => &self.row_entries[from as usize..to as usize],
             _ => &[],
         }
+    }
+
+    /// Total `geom()` evaluations performed by `Containers::update` (for
+    /// verifying `O(|dirty subtree|)` updates and zero calls on sub-pixel
+    /// scroll no-ops).
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) const fn geom_calls(&self) -> u64 {
+        self.containers.geom_calls
     }
 
     /// Row `row`'s container: itself for a container row, else the nearest
@@ -1955,6 +2022,188 @@ mod tests {
             let geom = geom(&rows, 1);
             assert_eq!(geom.parent, 0, "{scale}x");
             assert_eq!(geom.to_parent, [[1.0, 0.0], [0.0, 1.0], drawn], "{scale}x");
+        }
+    }
+
+    /// 10,000 random tree operations (mount, write, remove, generation reuse,
+    /// reparent, scroll, sub-pixel scroll, zoom, turn, clip, cycle, FULL
+    /// reset, and batched applies) verifying incremental `Containers::update`
+    /// matches a fresh `0..high` full scan in `rows`, `dirty_rows`,
+    /// `dirty_entries`, `regroup`, and return value on every step.
+    #[test]
+    #[allow(clippy::too_many_lines, reason = "10k-op randomized oracle test")]
+    fn incremental_containers_equal_full_scan() {
+        use kui_records::{FrameDelta, PropId, RowIndex, RowKind, RowLocal};
+
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self) -> u64 {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                self.0
+            }
+            fn below(&mut self, n: u32) -> u32 {
+                (self.next() % u64::from(n)) as u32
+            }
+        }
+
+        const N: usize = 64;
+        let mut rng = Rng(0xC0FF_EE42_9E37_79B9);
+        let mut rows = Rows::new(N as u32);
+        let mut inc = Containers::default();
+        let mut full = Containers::default();
+
+        // Initial resolve + full sync on both.
+        rows.resolve();
+        assert_eq!(inc.update(&rows, N), full.update(&rows, N));
+        rows.clear_geom_touched();
+
+        let mut gen_counter = vec![1u32; N];
+        let mut live_gen: Vec<Option<u32>> = vec![None; N];
+        let mut delta = FrameDelta::new();
+
+        for step in 0..10_000u32 {
+            // 1 or 2 applies before `Containers::update` to test multi-apply accumulation.
+            let applies = if rng.below(5) == 0 { 2 } else { 1 };
+            for _ in 0..applies {
+                delta.reset();
+                if rng.below(100) == 0 {
+                    rows.reset();
+                    live_gen.fill(None);
+                    gen_counter.fill(1);
+                    rows.resolve();
+                    continue;
+                }
+                let ops = 1 + rng.below(3);
+                for _ in 0..ops {
+                    let idx = rng.below(N as u32);
+                    let u = idx as usize;
+                    match rng.below(8) {
+                        0 => {
+                            if let Some(g) = live_gen[u].take() {
+                                delta.remove_row(PropId::new(idx, g).expect("id"));
+                            }
+                        }
+                        1 => {
+                            if let (Some(g), Some(mut cur)) =
+                                (live_gen[u], rows.local(idx).copied())
+                                && cur.row_kind() == Some(RowKind::Scroll)
+                            {
+                                let frac = if rng.below(2) == 0 { -10.1 } else { -10.2 };
+                                cur.affine[2] = [0.0, frac];
+                                delta.write_row(PropId::new(idx, g).expect("id"), cur);
+                            }
+                        }
+                        _ => {
+                            let g = if rng.below(5) == 0 || live_gen[u].is_none() {
+                                let g = gen_counter[u];
+                                gen_counter[u] += 1;
+                                live_gen[u] = Some(g);
+                                g
+                            } else {
+                                live_gen[u].unwrap()
+                            };
+                            let parent = (rng.below(4) != 0)
+                                .then(|| RowIndex::new(rng.below(N as u32)).expect("row"));
+                            let kind = match rng.below(5) {
+                                0 => RowKind::Affine,
+                                1 => RowKind::Scroll,
+                                2 => RowKind::Opacity,
+                                3 => RowKind::Clip,
+                                _ => RowKind::Params,
+                            };
+                            let mut local = RowLocal::new(parent, kind);
+                            match rng.below(4) {
+                                0 => {
+                                    let s = [0.5, 1.0, 2.0, 3.0][rng.below(4) as usize];
+                                    local = local.with_affine([[s, 0.0], [0.0, s], [1.5, -2.5]]);
+                                }
+                                1 => {
+                                    let deg = (rng.below(6) as f32) * 30.0;
+                                    let (sin, cos) = deg.to_radians().sin_cos();
+                                    local =
+                                        local.with_affine([[cos, sin], [-sin, cos], [3.0, -4.0]]);
+                                }
+                                _ => {
+                                    let tx = (rng.below(16) as f32 - 8.0) * 0.25;
+                                    let ty = (rng.below(16) as f32 - 8.0) * 0.25;
+                                    local = local.with_translation(tx, ty);
+                                }
+                            }
+                            if matches!(kind, RowKind::Scroll | RowKind::Clip) && rng.below(2) == 0
+                            {
+                                local.params = [1.0, 2.0, 50.0, 40.0];
+                            }
+                            delta.write_row(PropId::new(idx, g).expect("id"), local);
+                        }
+                    }
+                }
+                rows.apply(&delta);
+                if rows.is_pending() {
+                    rows.resolve();
+                }
+            }
+
+            // Force `full` to scan `0..high` by snapshot-checking against a
+            // reference full scan that sees the same `rows.version`.
+            let inc_any = inc.update(&rows, N);
+            let full_any = {
+                // Temporarily emulate a full 0..high scan on `full` whenever
+                // `full.version != Some(rows.version)`.
+                full.regroup = false;
+                for &r in &full.dirty_rows {
+                    full.row_dirty[r as usize] = false;
+                }
+                for &r in &full.dirty_entries {
+                    full.entry_dirty[r as usize] = false;
+                }
+                full.dirty_rows.clear();
+                full.dirty_entries.clear();
+                let mut any = false;
+                let mut regroup = false;
+                let mut px_moved = false;
+                let high = (rows.high() as usize).min(N);
+                for index in 0..high {
+                    full.update_one(&rows, index, &mut any, &mut regroup, &mut px_moved);
+                }
+                if px_moved {
+                    for index in 0..high {
+                        let g = full.rows[index];
+                        if g.container != ROOT
+                            && full.px_dirty[g.container as usize]
+                            && !full.row_dirty[index]
+                        {
+                            full.row_dirty[index] = true;
+                            full.dirty_rows.push(index as u32);
+                        }
+                    }
+                    for index in 0..high {
+                        full.px_dirty[index] = false;
+                    }
+                }
+                full.regroup = regroup;
+                full.version = Some(rows.version);
+                any
+            };
+            rows.clear_geom_touched();
+
+            assert_eq!(inc_any, full_any, "step {step}: any mismatch");
+            assert_eq!(inc.regroup, full.regroup, "step {step}: regroup mismatch");
+            assert_eq!(inc.rows, full.rows, "step {step}: rows mismatch");
+            let mut inc_rows = inc.dirty_rows.clone();
+            let mut full_rows = full.dirty_rows.clone();
+            inc_rows.sort_unstable();
+            full_rows.sort_unstable();
+            assert_eq!(inc_rows, full_rows, "step {step}: dirty_rows mismatch");
+            let mut inc_entries = inc.dirty_entries.clone();
+            let mut full_entries = full.dirty_entries.clone();
+            inc_entries.sort_unstable();
+            full_entries.sort_unstable();
+            assert_eq!(
+                inc_entries, full_entries,
+                "step {step}: dirty_entries mismatch"
+            );
         }
     }
 }
