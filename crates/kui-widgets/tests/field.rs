@@ -1,0 +1,1956 @@
+//! Behavioral, layout/size-boundary, pixel-clipping (`kui-oracle` at 1x & 2x),
+//! F-398 scale invariance (`2x -> 1x -> 2x`), incremental == fresh (`recheck`),
+//! and zero-literal-colour (`LIT0`/`LIT1`/`QUAD_AUX_LITERAL`) tests for `W3a`
+//! (`TextField`).
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
+
+use kui_core::cells::Local;
+use kui_core::input::{
+    Button as Pointer, CursorIcon, Event, Handled, Input, Key, Modifiers, NamedKey, Pending, Point,
+    Stamp, Text as InputText,
+};
+use kui_core::layout::{Cross, EdgeInsets, Flex, Size, SizedBox};
+use kui_core::node::{MountSpec, NodeFlags, NodeId, NodeKind, SegmentSpec};
+use kui_core::phase::{
+    Action, ActionCx, BUILD, Body, Config, MEASURE, PLACE, PROPS, PaintCx, Phases, Rd, StateId,
+    TextConfig, lane,
+};
+use kui_core::visits::Visits;
+use kui_oracle::{GlyphSlot, Glyphs, Item, OracleFrame, OracleTolerance, Scene};
+use kui_records::{
+    DashEntry, DeltaCapacity, DeltaFlags, FrameDelta, GlyphKeyBits, GlyphRec, LineRec, Paint,
+    Paint32, PaletteEntry, QuadRec, RowKind, RowLocal, RowResolved, SlotRef, flags,
+};
+use kui_text::edit::Selection;
+use kui_text::{
+    DeclaredStyles, FontLibrary, GlyphKey, GlyphRasterizer, RasterFaces, RasterImage, StyleId,
+    TextStyle,
+};
+use kui_types::Color;
+use kui_widgets::feel::{Layout, Recipe};
+use kui_widgets::theme::{CHROME_TOKENS, Srgb};
+use kui_widgets::{
+    Button, Component, Feel, FeelId, FieldLens, FieldState, Finish, Label, Palette, PaletteId,
+    Part, Root, Scheme, SchemeId, TextField, TextFieldBody, Theme, Themes, Token, Ui, Widget,
+    WidgetProps,
+};
+
+const THEME: Theme = Theme::new(Scheme::DARK_TITANIUM, Palette::PERSIMMON, Feel::RUBBER);
+
+const SLATE: Scheme = Scheme::DARK_TITANIUM
+    .derive("field slate")
+    .with(Token::TextStrong, Srgb::hex(0xf4_f7_fb))
+    .with(Token::Bay, Srgb::hex(0x14_18_1e));
+
+const TEAL: Palette = Palette::PERSIMMON
+    .derive("field teal")
+    .with(Token::Accent, Srgb::hex(0x00_aa_99));
+
+static WIDE_BAY_LAYOUT: Layout = Layout {
+    insets: EdgeInsets {
+        top: 6.0,
+        right: 16.0,
+        bottom: 6.0,
+        left: 16.0,
+    },
+    min: Size::ZERO,
+};
+
+static WIDE_BAY: Recipe = Recipe {
+    layout: &WIDE_BAY_LAYOUT,
+    ..*Feel::RUBBER.recipe(Part::Bay, Finish::Neutral)
+};
+
+static WIDE_BAY_FEEL: Feel = Feel::RUBBER
+    .derive("field wide bay")
+    .part(Part::Bay, &WIDE_BAY);
+
+const CAP: DeltaCapacity = DeltaCapacity {
+    arena_bytes: 512 << 10,
+    segments: 128,
+    runs: 512,
+    edits: 128,
+    ids: 256,
+};
+
+fn library() -> Arc<FontLibrary> {
+    static LIB: OnceLock<Arc<FontLibrary>> = OnceLock::new();
+    Arc::clone(LIB.get_or_init(|| Arc::new(kui_text::testing::plex_sans())))
+}
+
+fn text_config() -> (Config, StyleId) {
+    let mut declared = DeclaredStyles::new();
+    let style = declared.declare(&TextStyle::default().font_size(14.0).max_lines(1));
+    let cfg = Config {
+        nodes: 256,
+        rows: 64,
+        ..Config::default()
+    }
+    .with_text(TextConfig::new(library(), declared));
+    (cfg, style)
+}
+
+fn install_theme<C: Component>(phases: &mut Phases) -> Themes {
+    let mut lease = phases.lease();
+    let themes = THEME.install(&mut lease);
+    assert!(Root::<C>::set_look(&mut lease, themes.look()));
+    themes
+}
+
+fn step_frame(phases: &mut Phases, delta: &mut FrameDelta, full: bool) -> (Visits, bool) {
+    delta.reset();
+    let before = phases.visits();
+    let frame = phases.frame(full, delta);
+    phases.rehover(Instant::now());
+    (phases.visits().since(before), frame.shown)
+}
+
+fn send_inputs(
+    phases: &mut Phases,
+    pending: &mut Pending,
+    delta: &mut FrameDelta,
+    inputs: &[Input],
+) -> (Visits, bool) {
+    for &inp in inputs {
+        pending.push(inp);
+    }
+    phases.dispatch(pending, Instant::now());
+    step_frame(phases, delta, false)
+}
+
+fn move_to(at: Point) -> Input {
+    Input::Move {
+        at,
+        stamp: Stamp::at(Instant::now()),
+    }
+}
+
+fn down_mod(at: Point, modifiers: Modifiers) -> Input {
+    Input::Down {
+        button: Pointer::Primary,
+        at,
+        modifiers,
+        stamp: Stamp::at(Instant::now()),
+    }
+}
+
+fn down(at: Point) -> Input {
+    down_mod(at, Modifiers::NONE)
+}
+
+fn up(at: Point) -> Input {
+    Input::Up {
+        button: Pointer::Primary,
+        at,
+        modifiers: Modifiers::NONE,
+        stamp: Stamp::at(Instant::now()),
+    }
+}
+
+fn click(at: Point) -> [Input; 2] {
+    [down(at), up(at)]
+}
+
+fn named_key(named: NamedKey, modifiers: Modifiers, pressed: bool, repeat: bool) -> Input {
+    Input::Key {
+        key: Key::Named(named),
+        pressed,
+        repeat,
+        modifiers,
+        text: InputText::EMPTY,
+        stamp: Stamp::at(Instant::now()),
+    }
+}
+
+fn key_tap(named: NamedKey, modifiers: Modifiers) -> [Input; 2] {
+    [
+        named_key(named, modifiers, true, false),
+        named_key(named, modifiers, false, false),
+    ]
+}
+
+fn char_key(pending: &mut Pending, ch: char, modifiers: Modifiers, text: &str) -> Input {
+    let arena = if text.is_empty() {
+        InputText::EMPTY
+    } else {
+        pending.text(text)
+    };
+    Input::Key {
+        key: Key::Character(ch),
+        pressed: true,
+        repeat: false,
+        modifiers,
+        text: arena,
+        stamp: Stamp::at(Instant::now()),
+    }
+}
+
+fn type_str(phases: &mut Phases, pending: &mut Pending, delta: &mut FrameDelta, s: &str) -> Visits {
+    for ch in s.chars() {
+        let mut buf = [0u8; 4];
+        let slice = ch.encode_utf8(&mut buf);
+        let text = pending.text(slice);
+        let key = if ch == ' ' {
+            Key::Named(NamedKey::Space)
+        } else {
+            Key::Character(ch)
+        };
+        pending.push(Input::Key {
+            key,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+            text,
+            stamp: Stamp::at(Instant::now()),
+        });
+        pending.push(Input::Key {
+            key,
+            pressed: false,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+            text: InputText::EMPTY,
+            stamp: Stamp::at(Instant::now()),
+        });
+    }
+    phases.dispatch(pending, Instant::now());
+    step_frame(phases, delta, false).0
+}
+
+fn bounds_of(phases: &Phases, node: NodeId) -> [f32; 4] {
+    let nodes = phases.nodes();
+    let [_, _, w, h] = phases.rect(node).expect("laid out");
+    let (mut x, mut y) = (0.0, 0.0);
+    let mut at = Some(node);
+    while let Some(id) = at {
+        let rect = phases.rect(id).expect("laid out");
+        x += rect[0];
+        y += rect[1];
+        at = nodes.node(id).and_then(|n| n.parent());
+    }
+    [x, y, x + w, y + h]
+}
+
+fn center_of(phases: &Phases, node: NodeId) -> Point {
+    let [x0, y0, x1, y1] = bounds_of(phases, node);
+    Point::new(0.5 * (x0 + x1), 0.5 * (y0 + y1))
+}
+
+fn nodes_of<B: Body>(phases: &Phases) -> Vec<NodeId> {
+    let nodes = phases.nodes();
+    let mut out = Vec::new();
+    let mut stack = vec![phases.root()];
+    while let Some(node) = stack.pop() {
+        if phases.body::<B>(node).is_some() {
+            out.push(node);
+        }
+        let kids: Vec<NodeId> = nodes.children(node).expect("mounted").iter().collect();
+        stack.extend(kids.into_iter().rev());
+    }
+    out
+}
+
+fn srgb_of(token: Token) -> Srgb {
+    THEME
+        .scheme
+        .value(token)
+        .unwrap_or_else(|| THEME.palette.block(&THEME.scheme)[token as usize - CHROME_TOKENS])
+}
+
+fn near(a: [u8; 4], b: [u8; 3], tol: u8) -> bool {
+    (0..3).all(|i| a[i].abs_diff(b[i]) <= tol)
+}
+
+fn assert_no_literal_records(delta: &FrameDelta) -> (usize, usize) {
+    let mut quads_checked = 0;
+    let mut glyphs_checked = 0;
+    for seg in delta.segments() {
+        for run in delta.runs_of(seg) {
+            if let Some(qs) = delta.run_records::<QuadRec>(run) {
+                for q in qs {
+                    assert_eq!(
+                        q.flags() & (flags::LIT0 | flags::LIT1 | flags::QUAD_AUX_LITERAL),
+                        0,
+                        "literal colour in QuadRec: {q:?}"
+                    );
+                    quads_checked += 1;
+                }
+            }
+            if let Some(ls) = delta.run_records::<LineRec>(run) {
+                for l in ls {
+                    assert_eq!(
+                        l.flags() & (flags::LIT0 | flags::LIT1),
+                        0,
+                        "literal colour in LineRec: {l:?}"
+                    );
+                }
+            }
+            if let Some(gs) = delta.run_records::<GlyphRec>(run) {
+                for g in gs {
+                    assert_eq!(
+                        g.flags() & (flags::LIT0 | flags::LIT1),
+                        0,
+                        "literal colour in GlyphRec: {g:?}"
+                    );
+                    glyphs_checked += 1;
+                }
+            }
+        }
+    }
+    (quads_checked, glyphs_checked)
+}
+
+struct OwnedRaster {
+    generation: u8,
+    size: [u16; 2],
+    bearing: [i16; 2],
+    coverage: Vec<u8>,
+}
+
+struct MirrorSeg {
+    id: kui_records::SegmentId,
+    layer: kui_records::Layer,
+    order_key: u64,
+    items: Vec<Item>,
+}
+
+/// Full headless oracle mirror matching `kui-render`'s `Rows::resolve` (exact
+/// `RowKind::Scroll` whole-pixel rounding and `clip_box` intersection) and
+/// `GlyphRasterizer` for `kui_oracle::render_with_glyphs`.
+struct OracleMirror {
+    faces: RasterFaces,
+    rasterizer: GlyphRasterizer,
+    image: RasterImage,
+    slots: Vec<OwnedRaster>,
+    slot_keys: BTreeMap<u32, (u8, GlyphKeyBits)>,
+    palette: Vec<PaletteEntry>,
+    segments: BTreeMap<u32, MirrorSeg>,
+    rows: BTreeMap<u32, RowLocal>,
+    row_gens: BTreeMap<u32, u32>,
+}
+
+impl OracleMirror {
+    fn new(lib: &FontLibrary) -> Self {
+        Self {
+            faces: lib.raster_faces(),
+            rasterizer: GlyphRasterizer::new(),
+            image: RasterImage::new(),
+            slots: Vec::new(),
+            slot_keys: BTreeMap::new(),
+            palette: vec![PaletteEntry { rgba: [0.0; 4] }; 1 << 10],
+            segments: BTreeMap::new(),
+            rows: BTreeMap::new(),
+            row_gens: BTreeMap::new(),
+        }
+    }
+
+    fn apply(&mut self, delta: &FrameDelta) {
+        if delta.flags.contains(DeltaFlags::FULL) {
+            self.segments.clear();
+            self.rows.clear();
+            self.row_gens.clear();
+            self.slots.clear();
+            self.slot_keys.clear();
+        } else if delta.flags.resets_slots() {
+            self.slots.clear();
+            self.slot_keys.clear();
+        }
+        for w in delta.palette_writes() {
+            let entries = delta.palette_entries(w);
+            let first = w.first as usize;
+            self.palette[first..first + entries.len()].copy_from_slice(entries);
+        }
+        for assign in delta.slot_assignments() {
+            let idx = assign.slot.index() as usize;
+            if self.slots.len() <= idx {
+                self.slots.resize_with(idx + 1, || OwnedRaster {
+                    generation: 0,
+                    size: [0, 0],
+                    bearing: [0, 0],
+                    coverage: Vec::new(),
+                });
+            }
+            self.slot_keys
+                .insert(assign.slot.index(), (assign.slot.generation(), assign.key));
+            let key = GlyphKey::from_bits(assign.key.words()).expect("valid glyph key");
+            let drawn = self
+                .faces
+                .rasterize(key, &mut self.rasterizer, &mut self.image)
+                .expect("bundled font face");
+            if drawn {
+                let [w, h] = self.image.size();
+                let [bx, by] = self.image.offset();
+                self.slots[idx] = OwnedRaster {
+                    generation: assign.slot.generation(),
+                    size: [u16::try_from(w).unwrap(), u16::try_from(h).unwrap()],
+                    bearing: [i16::try_from(bx).unwrap(), i16::try_from(by).unwrap()],
+                    coverage: self.image.pixels().to_vec(),
+                };
+            } else {
+                self.slots[idx] = OwnedRaster {
+                    generation: assign.slot.generation(),
+                    size: [0, 0],
+                    bearing: [0, 0],
+                    coverage: Vec::new(),
+                };
+            }
+        }
+        for &id in delta.removed() {
+            if self
+                .segments
+                .get(&id.index())
+                .is_some_and(|s| s.id.generation() <= id.generation())
+            {
+                self.segments.remove(&id.index());
+            }
+        }
+        for edit in delta.order_edits().iter().chain(delta.rekeys()) {
+            if let Some(seg) = self.segments.get_mut(&edit.id.index())
+                && seg.id == edit.id
+            {
+                seg.order_key = edit.key;
+            }
+        }
+        for write in delta.segments() {
+            let mut items = Vec::new();
+            for run in delta.runs_of(write) {
+                if let Some(quads) = delta.run_records::<QuadRec>(run) {
+                    items.extend(quads.iter().copied().map(Item::Quad));
+                } else if let Some(glyphs) = delta.run_records::<GlyphRec>(run) {
+                    items.extend(glyphs.iter().copied().map(Item::Glyph));
+                }
+            }
+            self.segments.insert(
+                write.id.index(),
+                MirrorSeg {
+                    id: write.id,
+                    layer: write.layer,
+                    order_key: write.order_key,
+                    items,
+                },
+            );
+        }
+        for &id in delta.removed_rows() {
+            if self
+                .row_gens
+                .get(&id.index())
+                .is_some_and(|&g| g <= id.generation())
+            {
+                self.rows.remove(&id.index());
+                self.row_gens.remove(&id.index());
+            }
+        }
+        for write in delta.rows() {
+            let idx = write.id.index();
+            if self
+                .row_gens
+                .get(&idx)
+                .is_none_or(|&g| write.id.generation() >= g)
+            {
+                self.rows.insert(idx, write.row);
+                self.row_gens.insert(idx, write.id.generation());
+            }
+        }
+    }
+
+    fn resolve_rows(&self, apply_clip: bool) -> Vec<RowResolved> {
+        let len = self
+            .rows
+            .keys()
+            .next_back()
+            .map_or(0, |&max| max as usize + 1);
+        let mut out: Vec<Option<RowResolved>> = vec![None; len];
+        fn resolve_one(
+            idx: usize,
+            rows: &BTreeMap<u32, RowLocal>,
+            out: &mut [Option<RowResolved>],
+            apply_clip: bool,
+        ) -> RowResolved {
+            if let Some(cached) = out[idx] {
+                return cached;
+            }
+            let Some(row) = rows.get(&(idx as u32)) else {
+                out[idx] = Some(RowResolved::IDENTITY);
+                return RowResolved::IDENTITY;
+            };
+            let parent = match row.parent() {
+                Some(p) if (p.get() as usize) < out.len() => {
+                    resolve_one(p.get() as usize, rows, out, apply_clip)
+                }
+                _ => RowResolved::IDENTITY,
+            };
+            let [axis_x, axis_y, offset] = parent.affine;
+            let map =
+                |[x, y]: [f32; 2]| [axis_x[0] * x + axis_y[0] * y, axis_x[1] * x + axis_y[1] * y];
+            let place = |pt: [f32; 2]| {
+                let [x, y] = map(pt);
+                [x + offset[0], y + offset[1]]
+            };
+            let [col_x, col_y, origin] = row.affine;
+            let mut affine = [map(col_x), map(col_y), place(origin)];
+            let scale = axis_x[0];
+            let near_tol = 1.02 * 1.0e-5 * scale.max(axis_y[1]);
+            let is_scale = scale > 0.0
+                && axis_y[1] > 0.0
+                && axis_x[1].abs() <= near_tol
+                && axis_y[0].abs() <= near_tol
+                && (axis_y[1] - scale).abs() <= 2.0 * near_tol;
+            if row.row_kind() == Some(RowKind::Scroll) && is_scale {
+                let [x, y] = map(origin);
+                affine[2] = [offset[0] + x.round(), offset[1] + y.round()];
+            }
+            let mut clip_box = parent.clip_box;
+            let [x0, y0, x1, y1] = row.params;
+            if apply_clip
+                && matches!(row.row_kind(), Some(RowKind::Scroll | RowKind::Clip))
+                && x0 < x1
+                && y0 < y1
+            {
+                let corners = [[x0, y0], [x1, y0], [x0, y1], [x1, y1]].map(place);
+                let (xs, ys) = (corners.map(|p| p[0]), corners.map(|p| p[1]));
+                let low = |v: [f32; 4]| v.into_iter().fold(f32::INFINITY, f32::min);
+                let high = |v: [f32; 4]| v.into_iter().fold(f32::NEG_INFINITY, f32::max);
+                clip_box = [
+                    clip_box[0].max(low(xs)),
+                    clip_box[1].max(low(ys)),
+                    clip_box[2].min(high(xs)),
+                    clip_box[3].min(high(ys)),
+                ];
+            }
+            let res = RowResolved::new(
+                affine,
+                parent.opacity * row.opacity,
+                RowLocal::NO_CLIP,
+                clip_box,
+            );
+            out[idx] = Some(res);
+            res
+        }
+        for idx in 0..len {
+            let _ = resolve_one(idx, &self.rows, &mut out, apply_clip);
+        }
+        out.into_iter()
+            .map(|r| r.unwrap_or(RowResolved::IDENTITY))
+            .collect()
+    }
+
+    fn render(&self, width: u32, height: u32, scale: f32, apply_clip: bool) -> OracleFrame {
+        let rows = self.resolve_rows(apply_clip);
+        let mut ordered: Vec<&MirrorSeg> = self.segments.values().collect();
+        ordered.sort_by_key(|s| (s.layer as u8, s.order_key));
+        let mut items = Vec::new();
+        for seg in ordered {
+            items.extend_from_slice(&seg.items);
+        }
+        let slots: Vec<GlyphSlot<'_>> = self
+            .slots
+            .iter()
+            .map(|s| GlyphSlot {
+                generation: s.generation,
+                size: s.size,
+                bearing: s.bearing,
+                coverage: &s.coverage,
+            })
+            .collect();
+        kui_oracle::render_with_glyphs(
+            &Scene {
+                width,
+                height,
+                clear: PaletteEntry::from_color(THEME.layer_background()).rgba,
+                palette: &self.palette,
+                rows: &rows,
+                dashes: &DashEntry::default_table(),
+            },
+            &Glyphs {
+                scale,
+                slots: &slots,
+            },
+            &items,
+        )
+    }
+
+    fn resolve_key(&self, slot: SlotRef) -> Option<GlyphKey> {
+        let &(generation, bits) = self.slot_keys.get(&slot.index())?;
+        (generation == slot.generation() && generation != 0)
+            .then(|| GlyphKey::from_bits(bits.words()).expect("valid glyph key"))
+    }
+}
+
+kui_core::state! {
+    struct FormState {
+        primary: FieldState,
+        secondary: FieldState,
+        enabled_a: Local<bool>,
+        changes_a: Local<u32>,
+        submits_a: Local<u32>,
+        bubbled_keys: Local<u32>,
+        field_width: Local<f32>,
+    }
+}
+
+fn on_change_a(cx: &mut ActionCx<'_>, st: StateId<FormState>, (): (), (): ()) {
+    cx.update(st, |m, marks| m.changes_a.edit(marks, |n| *n += 1));
+}
+
+fn on_submit_a(cx: &mut ActionCx<'_>, st: StateId<FormState>, (): (), (): ()) {
+    cx.update(st, |m, marks| m.submits_a.edit(marks, |n| *n += 1));
+}
+
+#[derive(PartialEq)]
+struct FormScreen {
+    st: Option<StateId<FormState>>,
+    style: StyleId,
+}
+
+impl Component for FormScreen {
+    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        let st = self.st.expect("attached");
+        let m = rd.state(st);
+        let enabled_a = *rd.local(&m.enabled_a);
+        let field_w = *rd.local(&m.field_width);
+        // Also read `primary.value` in Build to verify `Place`'s `row_sync`
+        // never triggers `strict_phase_writes` when Build depends on `value`!
+        let _has_text = !m.primary.read(rd).is_empty();
+        ui.padding(EdgeInsets::all(16.0), |ui| {
+            ui.column(Flex::column().gap(12.0), |ui| {
+                ui.row(Flex::row().cross(Cross::Baseline).gap(8.0), |ui| {
+                    ui.add(Label::text("Symbol", self.style));
+                    ui.add(
+                        TextField::of(st, |s| &s.primary, |s| &mut s.primary, self.style)
+                            .placeholder("Enter ticker")
+                            .width(field_w)
+                            .enabled(enabled_a)
+                            .on_change(Action::new(st, (), on_change_a))
+                            .on_submit(Action::new(st, (), on_submit_a)),
+                    );
+                });
+                ui.add(
+                    TextField::of(st, |s| &s.secondary, |s| &mut s.secondary, self.style)
+                        .placeholder("Notes")
+                        .width(field_w),
+                );
+                ui.add(Button::labeled("Submit", self.style, ()));
+            });
+        });
+    }
+}
+
+type PrimaryFieldBody =
+    TextFieldBody<FieldLens<FormState>, Action<FormState, (), ()>, Action<FormState, (), ()>>;
+type SecondaryFieldBody = TextFieldBody<FieldLens<FormState>, (), ()>;
+
+fn setup_form(scale: f32) -> (Phases, StateId<FormState>, Themes, StyleId, NodeId, NodeId) {
+    let (cfg, style) = text_config();
+    let mut phases = Phases::new(cfg, || {}, Root::new(FormScreen { st: None, style }));
+    phases.set_viewport((480.0 * scale) as u32, (260.0 * scale) as u32, scale);
+    let themes = install_theme::<FormScreen>(&mut phases);
+    let st = phases.lease().insert_state(|cx| FormState {
+        primary: FieldState::new(cx),
+        secondary: FieldState::new(cx),
+        enabled_a: cx.local(true),
+        changes_a: cx.local(0),
+        submits_a: cx.local(0),
+        bubbled_keys: cx.local(0),
+        field_width: cx.local(180.0),
+    });
+    let root = phases.root();
+    phases
+        .lease()
+        .body_mut::<Root<FormScreen>>(root)
+        .unwrap()
+        .component
+        .st = Some(st);
+    let mut delta = FrameDelta::with_capacity(CAP);
+    step_frame(&mut phases, &mut delta, true);
+    let f1 = nodes_of::<PrimaryFieldBody>(&phases)[0];
+    let f2 = nodes_of::<SecondaryFieldBody>(&phases)[0];
+    (phases, st, themes, style, f1, f2)
+}
+
+fn primary_text(phases: &mut Phases, st: StateId<FormState>) -> String {
+    let lease = phases.lease();
+    lease.state(st).unwrap().primary.text(&lease).to_owned()
+}
+
+fn primary_selected(phases: &mut Phases, st: StateId<FormState>) -> String {
+    let lease = phases.lease();
+    lease
+        .state(st)
+        .unwrap()
+        .primary
+        .get(&lease)
+        .selected_text()
+        .to_owned()
+}
+
+fn primary_sel(phases: &mut Phases, st: StateId<FormState>) -> Selection {
+    let lease = phases.lease();
+    lease.state(st).unwrap().primary.get(&lease).selection()
+}
+
+fn secondary_text(phases: &mut Phases, st: StateId<FormState>) -> String {
+    let lease = phases.lease();
+    lease.state(st).unwrap().secondary.text(&lease).to_owned()
+}
+
+#[test]
+fn typing_latin_editing_commands_selection_actions_and_tab_focus() {
+    let (mut phases, st, _themes, _style, f1, f2) = setup_form(2.0);
+    let mut pending = Pending::new();
+    let mut delta = FrameDelta::with_capacity(CAP);
+
+    // Tab focuses f1; focus ring & caret show.
+    send_inputs(
+        &mut phases,
+        &mut pending,
+        &mut delta,
+        &key_tap(NamedKey::Tab, Modifiers::NONE),
+    );
+    assert_eq!(phases.focused(), Some(f1));
+    assert!(phases.body::<PrimaryFieldBody>(f1).unwrap().is_focused());
+
+    // Type ASCII + multi-byte Latin (`é`, `ü`, `ß`).
+    type_str(&mut phases, &mut pending, &mut delta, "café über ß");
+    {
+        let lease = phases.lease();
+        let m = lease.state(st).unwrap();
+        assert_eq!(m.primary.text(&lease), "café über ß");
+        assert_eq!(*m.changes_a.get(&lease), 11);
+        assert_eq!(m.primary.get(&lease).selection(), Selection::caret(14));
+    }
+
+    // Backspace deletes `'ß'` (2 bytes); Fn-Delete after Left deletes `' '`.
+    send_inputs(
+        &mut phases,
+        &mut pending,
+        &mut delta,
+        &key_tap(NamedKey::Backspace, Modifiers::NONE),
+    );
+    assert_eq!(primary_text(&mut phases, st), "café über ");
+    send_inputs(
+        &mut phases,
+        &mut pending,
+        &mut delta,
+        &key_tap(NamedKey::ArrowLeft, Modifiers::NONE),
+    );
+    send_inputs(
+        &mut phases,
+        &mut pending,
+        &mut delta,
+        &key_tap(NamedKey::Delete, Modifiers::NONE),
+    );
+    assert_eq!(primary_text(&mut phases, st), "café über");
+
+    // Option-Backspace deletes word "über".
+    send_inputs(
+        &mut phases,
+        &mut pending,
+        &mut delta,
+        &key_tap(NamedKey::Backspace, Modifiers::ALT),
+    );
+    assert_eq!(primary_text(&mut phases, st), "café ");
+
+    // Type more, then Home + Shift-Option-Right selects "café" without firing on_change.
+    type_str(&mut phases, &mut pending, &mut delta, "straße");
+    let changes_before_nav = {
+        let lease = phases.lease();
+        *lease.state(st).unwrap().changes_a.get(&lease)
+    };
+    send_inputs(
+        &mut phases,
+        &mut pending,
+        &mut delta,
+        &key_tap(NamedKey::Home, Modifiers::NONE),
+    );
+    send_inputs(
+        &mut phases,
+        &mut pending,
+        &mut delta,
+        &key_tap(NamedKey::ArrowRight, Modifiers::ALT | Modifiers::SHIFT),
+    );
+    {
+        let lease = phases.lease();
+        let m = lease.state(st).unwrap();
+        assert_eq!(m.primary.get(&lease).selected_text(), "café");
+        assert_eq!(
+            *m.changes_a.get(&lease),
+            changes_before_nav,
+            "selection move must not fire on_change"
+        );
+    }
+
+    // Shift-End extends selection to end of line.
+    send_inputs(
+        &mut phases,
+        &mut pending,
+        &mut delta,
+        &key_tap(NamedKey::End, Modifiers::SHIFT),
+    );
+    assert_eq!(primary_selected(&mut phases, st), "café straße");
+
+    // Cmd-Left -> caret at 0; Cmd-Right -> caret at end; Cmd-A -> SelectAll.
+    send_inputs(
+        &mut phases,
+        &mut pending,
+        &mut delta,
+        &key_tap(NamedKey::ArrowLeft, Modifiers::SUPER),
+    );
+    assert_eq!(primary_sel(&mut phases, st), Selection::caret(0));
+    send_inputs(
+        &mut phases,
+        &mut pending,
+        &mut delta,
+        &key_tap(NamedKey::ArrowRight, Modifiers::SUPER),
+    );
+    let full_len = primary_text(&mut phases, st).len();
+    assert_eq!(primary_sel(&mut phases, st), Selection::caret(full_len));
+
+    let cmd_a = char_key(&mut pending, 'a', Modifiers::SUPER, "");
+    send_inputs(&mut phases, &mut pending, &mut delta, &[cmd_a]);
+    assert_eq!(
+        primary_sel(&mut phases, st),
+        Selection {
+            anchor: 0,
+            head: full_len
+        }
+    );
+
+    // Cmd-Backspace deletes to start of line (or deletes selection).
+    type_str(&mut phases, &mut pending, &mut delta, "alpha beta");
+    send_inputs(
+        &mut phases,
+        &mut pending,
+        &mut delta,
+        &key_tap(NamedKey::Backspace, Modifiers::SUPER),
+    );
+    assert_eq!(primary_text(&mut phases, st), "");
+
+    assert_submit_and_tab_to_second(&mut phases, st, &mut pending, &mut delta, f1, f2);
+}
+
+fn assert_submit_and_tab_to_second(
+    phases: &mut Phases,
+    st: StateId<FormState>,
+    pending: &mut Pending,
+    delta: &mut FrameDelta,
+    f1: NodeId,
+    f2: NodeId,
+) {
+    // Bare Enter fires on_submit once (ignoring repeats); modified Enter bubbles.
+    send_inputs(
+        phases,
+        pending,
+        delta,
+        &[
+            named_key(NamedKey::Enter, Modifiers::NONE, true, false),
+            named_key(NamedKey::Enter, Modifiers::NONE, true, true),
+            named_key(NamedKey::Enter, Modifiers::NONE, false, false),
+        ],
+    );
+    {
+        let lease = phases.lease();
+        assert_eq!(*lease.state(st).unwrap().submits_a.get(&lease), 1);
+    }
+
+    // Tab moves focus from f1 to f2; typing goes to f2 only; f1 loses focus!
+    send_inputs(
+        phases,
+        pending,
+        delta,
+        &key_tap(NamedKey::Tab, Modifiers::NONE),
+    );
+    assert_eq!(phases.focused(), Some(f2));
+    assert!(!phases.body::<PrimaryFieldBody>(f1).unwrap().is_focused());
+    assert!(phases.body::<SecondaryFieldBody>(f2).unwrap().is_focused());
+    type_str(phases, pending, delta, "second");
+    {
+        let lease = phases.lease();
+        let m = lease.state(st).unwrap();
+        assert_eq!(m.primary.text(&lease), "");
+        assert_eq!(m.secondary.text(&lease), "second");
+    }
+
+    // Escape, ArrowUp, ArrowDown, Ctrl-K, Cmd-B do not insert text into f2.
+    let ctrl_k = char_key(pending, 'k', Modifiers::CONTROL, "k");
+    let cmd_b = char_key(pending, 'b', Modifiers::SUPER, "b");
+    send_inputs(
+        phases,
+        pending,
+        delta,
+        &[
+            named_key(NamedKey::Escape, Modifiers::NONE, true, false),
+            named_key(NamedKey::ArrowUp, Modifiers::NONE, true, false),
+            named_key(NamedKey::ArrowDown, Modifiers::NONE, true, false),
+            ctrl_k,
+            cmd_b,
+        ],
+    );
+    assert_eq!(secondary_text(phases, st), "second");
+    assert_eq!(phases.recheck_paint(), []);
+}
+
+#[test]
+fn enter_without_on_submit_and_non_editing_keys_bubble_to_ancestor() {
+    #[derive(PartialEq)]
+    struct BubbleScreen {
+        st: Option<StateId<FormState>>,
+        style: StyleId,
+    }
+    impl Component for BubbleScreen {
+        fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+            let st = self.st.unwrap();
+            ui.add(TextField::of(
+                st,
+                |s| &s.secondary,
+                |s| &mut s.secondary,
+                self.style,
+            ));
+        }
+    }
+    struct BubblingRoot {
+        inner: Root<BubbleScreen>,
+        st: Option<StateId<FormState>>,
+    }
+    impl Body for BubblingRoot {
+        fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut kui_core::phase::BuildCx<'_>) {
+            self.inner.build(rd, cx);
+        }
+        fn measure(
+            &self,
+            rd: &Rd<'_, lane::Measure>,
+            cx: &mut kui_core::phase::MeasureCx<'_>,
+        ) -> Size {
+            self.inner.measure(rd, cx)
+        }
+        fn place(&mut self, rd: &Rd<'_, lane::Place>, cx: &mut kui_core::phase::PlaceCx<'_>) {
+            self.inner.place(rd, cx);
+        }
+        fn event(&mut self, cx: &mut kui_core::phase::EventCx<'_>, event: &Event<'_>) -> Handled {
+            if let Event::Key { pressed: true, .. } = *event
+                && let Some(st) = self.st
+            {
+                cx.update(st, |m, marks| m.bubbled_keys.edit(marks, |n| *n += 1));
+                return Handled::Yes;
+            }
+            Handled::No
+        }
+    }
+
+    let (cfg, style) = text_config();
+    let mut phases = Phases::new(
+        cfg,
+        || {},
+        BubblingRoot {
+            inner: Root::new(BubbleScreen { st: None, style }),
+            st: None,
+        },
+    );
+    phases.set_viewport(320, 120, 1.0);
+    let st = {
+        let mut lease = phases.lease();
+        let themes = THEME.install(&mut lease);
+        let root = lease.root();
+        let st = lease.insert_state(|cx| FormState {
+            primary: FieldState::new(cx),
+            secondary: FieldState::with_text(cx, "hello"),
+            enabled_a: cx.local(true),
+            changes_a: cx.local(0),
+            submits_a: cx.local(0),
+            bubbled_keys: cx.local(0),
+            field_width: cx.local(180.0),
+        });
+        let r = lease.body_mut::<BubblingRoot>(root).unwrap();
+        r.inner = Root::with_look(
+            BubbleScreen {
+                st: Some(st),
+                style,
+            },
+            themes.look(),
+        );
+        r.st = Some(st);
+        lease.set_flags(root, NodeFlags::KEYS).unwrap();
+        st
+    };
+    let mut delta = FrameDelta::with_capacity(CAP);
+    let mut pending = Pending::new();
+    step_frame(&mut phases, &mut delta, true);
+    let f = nodes_of::<SecondaryFieldBody>(&phases)[0];
+    let center = center_of(&phases, f);
+    send_inputs(&mut phases, &mut pending, &mut delta, &click(center));
+    assert_eq!(phases.focused(), Some(f));
+
+    // Bare Enter (no on_submit), Escape, ArrowUp, ArrowDown, Ctrl-K, Cmd-B all bubble!
+    let ctrl_k = char_key(&mut pending, 'k', Modifiers::CONTROL, "k");
+    let cmd_b = char_key(&mut pending, 'b', Modifiers::SUPER, "b");
+    send_inputs(
+        &mut phases,
+        &mut pending,
+        &mut delta,
+        &[
+            named_key(NamedKey::Enter, Modifiers::NONE, true, false),
+            named_key(NamedKey::Escape, Modifiers::NONE, true, false),
+            named_key(NamedKey::ArrowUp, Modifiers::NONE, true, false),
+            named_key(NamedKey::ArrowDown, Modifiers::NONE, true, false),
+            ctrl_k,
+            cmd_b,
+        ],
+    );
+    {
+        let lease = phases.lease();
+        assert_eq!(*lease.state(st).unwrap().bubbled_keys.get(&lease), 6);
+        assert_eq!(lease.state(st).unwrap().secondary.text(&lease), "hello");
+    }
+    assert_eq!(phases.recheck_paint(), []);
+}
+
+#[test]
+fn pointer_click_to_caret_shift_click_drag_select_and_auto_scroll() {
+    let (mut phases, st, _themes, style, f1, _f2) = setup_form(2.0);
+    let mut pending = Pending::new();
+    let mut delta = FrameDelta::with_capacity(CAP);
+
+    let sample = "café alpha beta gamma delta epsilon zeta eta theta iota kappa";
+    phases.lease().update(st, |m, marks| {
+        let _ = m.primary.set_text(marks, sample);
+    });
+    step_frame(&mut phases, &mut delta, false);
+
+    let rect = bounds_of(&phases, f1);
+    let insets = Feel::RUBBER
+        .recipe(Part::Bay, Finish::Neutral)
+        .layout
+        .insets;
+    let mid_y = 0.5 * (rect[1] + rect[3]);
+
+    // Compute exact caret stops at 2x to test clicking right on "café| " (byte 5).
+    let mut stops = Vec::new();
+    {
+        let engine = phases.text_mut().unwrap();
+        let shaped = engine.shape(sample, style, None, 2.0).unwrap().clone();
+        engine.caret_stops(&shaped, sample, &mut stops);
+    }
+    let x_after_cafe = stops[4] / 2.0; // 4th grapheme boundary = byte 5 ("café")
+    let click_cafe = Point::new(rect[0] + insets.left + x_after_cafe, mid_y);
+
+    // Click focuses field (focus ring shows on pointer focus too!) and places caret at byte 5.
+    send_inputs(&mut phases, &mut pending, &mut delta, &click(click_cafe));
+    assert_eq!(phases.focused(), Some(f1));
+    assert!(phases.body::<PrimaryFieldBody>(f1).unwrap().is_focused());
+    {
+        let lease = phases.lease();
+        assert_eq!(
+            lease.state(st).unwrap().primary.get(&lease).selection(),
+            Selection::caret(5)
+        );
+    }
+
+    // Shift-click at start of field extends selection backward to byte 0 ("café").
+    let click_start = Point::new(rect[0] + insets.left, mid_y);
+    send_inputs(
+        &mut phases,
+        &mut pending,
+        &mut delta,
+        &[down_mod(click_start, Modifiers::SHIFT), up(click_start)],
+    );
+    {
+        let lease = phases.lease();
+        let sel = lease.state(st).unwrap().primary.get(&lease).selection();
+        assert_eq!(sel, Selection { anchor: 5, head: 0 });
+        assert_eq!(
+            lease.state(st).unwrap().primary.get(&lease).selected_text(),
+            "café"
+        );
+    }
+
+    // Drag from near left edge past the right edge of the field: selection extends
+    // AND scroll_x auto-scrolls > 0!
+    let drag_start = Point::new(rect[0] + insets.left + 10.0, mid_y);
+    let drag_past_right = Point::new(rect[2] + 90.0, mid_y);
+    send_inputs(
+        &mut phases,
+        &mut pending,
+        &mut delta,
+        &[
+            down(drag_start),
+            move_to(drag_past_right),
+            move_to(Point::new(rect[2] + 160.0, mid_y)),
+            up(Point::new(rect[2] + 160.0, mid_y)),
+        ],
+    );
+    {
+        let lease = phases.lease();
+        let val = lease.state(st).unwrap().primary.get(&lease);
+        assert!(
+            !val.selection().is_caret(),
+            "drag created non-empty selection"
+        );
+        assert!(
+            val.scroll_x() > 0.0,
+            "drag past right edge scrolled: {}",
+            val.scroll_x()
+        );
+    }
+
+    // End scrolls all the way to the right; Home scrolls all the way back to 0.
+    send_inputs(
+        &mut phases,
+        &mut pending,
+        &mut delta,
+        &key_tap(NamedKey::End, Modifiers::NONE),
+    );
+    let scroll_at_end = {
+        let lease = phases.lease();
+        lease.state(st).unwrap().primary.get(&lease).scroll_x()
+    };
+    assert!(scroll_at_end > 80.0, "End scrolled right: {scroll_at_end}");
+
+    // Programmatic SetText to short string clamps both selection and resolved scroll_x to 0!
+    phases.lease().update(st, |m, marks| {
+        let _ = m.primary.set_text(marks, "ok");
+    });
+    step_frame(&mut phases, &mut delta, false);
+    {
+        let lease = phases.lease();
+        let val = lease.state(st).unwrap().primary.get(&lease);
+        assert_eq!(val.text(), "ok");
+        assert_eq!(val.selection(), Selection::caret(2));
+    }
+    assert_eq!(phases.body::<PrimaryFieldBody>(f1).unwrap().scroll_x(), 0.0);
+    assert_eq!(phases.recheck_paint(), []);
+}
+
+#[test]
+fn size_boundary_typing_200_chars_triggers_zero_measure_and_place_and_disabled_interlock() {
+    let (mut phases, st, themes, _style, f1, f2) = setup_form(2.0);
+    let mut pending = Pending::new();
+    let mut delta = FrameDelta::with_capacity(CAP);
+
+    let before_rect = phases.rect(f1).unwrap();
+    let at = center_of(&phases, f1);
+    send_inputs(
+        &mut phases,
+        &mut pending,
+        &mut delta,
+        &[move_to(at), down(at), up(at)],
+    );
+    assert_eq!(phases.take_cursor(), Some(CursorIcon::Text));
+
+    // Type 200 characters into f1 inside Flex column/row:
+    // MUST trigger 0 Measure and 0 Place across the ENTIRE tree, keep outer Size
+    // identical, and stay within reserve (over_reserve == 0, chunk_moves == 0)!
+    let long_200: String = "0123456789".repeat(20);
+    let visits = type_str(&mut phases, &mut pending, &mut delta, &long_200);
+    assert_eq!(
+        visits.lane(MEASURE),
+        0,
+        "typing 200 chars must trigger 0 Measure visits"
+    );
+    assert_eq!(
+        visits.lane(PLACE),
+        0,
+        "typing 200 chars must trigger 0 Place visits"
+    );
+    assert_eq!(
+        phases.rect(f1).unwrap(),
+        before_rect,
+        "outer size unchanged"
+    );
+    assert!(
+        phases.body::<PrimaryFieldBody>(f1).unwrap().scroll_x() > 500.0,
+        "scrolled far right for 200 chars"
+    );
+    assert_eq!(phases.paint_stats().over_reserve, 0);
+    assert_eq!(phases.paint_stats().chunk_moves, 0);
+
+    // Resize field width from 180 -> 110 while Build also reads `primary.value`:
+    // Place bumps private `row_sync` -> Props updates clip_rect in SAME frame with
+    // zero strict_phase_writes panic and zero deferred lanes!
+    phases.lease().update(st, |m, marks| {
+        m.field_width.set(marks, 110.0);
+    });
+    let (v_resize, shown) = step_frame(&mut phases, &mut delta, false);
+    assert!(shown);
+    assert_eq!(phases.rect(f1).unwrap()[2], 110.0);
+    assert!(
+        v_resize.lane(PROPS) >= 1,
+        "resize updated Props in same frame"
+    );
+    let inner_row_id = phases.nodes().node(f1).unwrap().rows().get(0).unwrap();
+    let row_write = delta
+        .rows()
+        .iter()
+        .find(|w| w.id == inner_row_id)
+        .expect("resize emitted updated inner_row");
+    assert_eq!(
+        row_write.row.params[2],
+        110.0 - 8.0,
+        "inner_row clip right edge matches resized width"
+    );
+
+    // Viewport-driven resize with UNCHANGED TextField props (`0` Build visits):
+    // `f2` is inside `padding(16)` -> max width shrinks `110 -> 88`; only `Place`'s
+    // `bump_row_sync` dirties `Props` so `f2`'s `inner_row` updates in the same frame!
+    phases.set_viewport((120.0 * 2.0) as u32, (260.0 * 2.0) as u32, 2.0);
+    let (v_vp, shown) = step_frame(&mut phases, &mut delta, false);
+    assert!(shown);
+    assert_eq!(v_vp.lane(BUILD), 0, "viewport resize must not run Build");
+    assert_eq!(phases.rect(f2).unwrap()[2], 88.0);
+    let inner_row_2 = phases.nodes().node(f2).unwrap().rows().get(0).unwrap();
+    let row_write_2 = delta
+        .rows()
+        .iter()
+        .find(|w| w.id == inner_row_2)
+        .expect("viewport resize emitted updated inner_row for f2 via Place row_sync");
+    assert_eq!(
+        row_write_2.row.params[2],
+        88.0 - 8.0,
+        "f2 inner_row clip right edge matches viewport-constrained width"
+    );
+    phases.set_viewport((480.0 * 2.0) as u32, (260.0 * 2.0) as u32, 2.0);
+    step_frame(&mut phases, &mut delta, false);
+
+    // Feel switch changing Part::Bay insets also updates inner_row in same frame.
+    let wide_id = themes.add_feel(&mut phases.lease(), &WIDE_BAY_FEEL);
+    themes.set_feel(&mut phases.lease(), wide_id);
+    let (_, shown) = step_frame(&mut phases, &mut delta, false);
+    assert!(shown);
+    let row_after_feel = delta
+        .rows()
+        .iter()
+        .find(|w| w.id == inner_row_id)
+        .expect("feel switch emitted updated inner_row");
+    assert_eq!(row_after_feel.row.params[0], 16.0);
+    assert_eq!(row_after_feel.row.params[2], 110.0 - 16.0);
+    themes.set_feel(&mut phases.lease(), FeelId::INSTALLED);
+    step_frame(&mut phases, &mut delta, false);
+
+    assert_disabled_interlock(&mut phases, st, &mut pending, &mut delta, f1, f2);
+}
+
+fn assert_disabled_interlock(
+    phases: &mut Phases,
+    st: StateId<FormState>,
+    pending: &mut Pending,
+    delta: &mut FrameDelta,
+    f1: NodeId,
+    f2: NodeId,
+) {
+    // Disable f1: drops FOCUSABLE, cursor returns None, clicks & keys ignored,
+    // text drawn in Token::MutedDim, no caret or focus ring!
+    phases.lease().update(st, |m, marks| {
+        m.enabled_a.set(marks, false);
+    });
+    step_frame(phases, delta, false);
+    assert!(
+        !phases
+            .nodes()
+            .node(f1)
+            .unwrap()
+            .flags()
+            .contains(NodeFlags::FOCUSABLE)
+    );
+    // Typing into an already-focused field after it becomes disabled is ignored.
+    let text_before_disabled = primary_text(phases, st);
+    type_str(phases, pending, delta, "IGNORED");
+    assert_eq!(primary_text(phases, st), text_before_disabled);
+
+    // Move focus away to f2 via Tab (f1 is out of Tab order!), then click disabled f1:
+    // clicking disabled f1 cannot re-focus it, resets OS cursor from Text -> Default, and edits nothing.
+    send_inputs(
+        phases,
+        pending,
+        delta,
+        &key_tap(NamedKey::Tab, Modifiers::NONE),
+    );
+    assert_eq!(phases.focused(), Some(f2));
+    let at_dis = center_of(phases, f1);
+    send_inputs(
+        phases,
+        pending,
+        delta,
+        &[move_to(at_dis), down(at_dis), up(at_dis)],
+    );
+    assert_eq!(
+        phases.take_cursor(),
+        Some(CursorIcon::Default),
+        "disabled field returns None from cursor(), resetting OS cursor from Text to Default"
+    );
+    assert_ne!(
+        phases.focused(),
+        Some(f1),
+        "disabled field cannot take focus on click"
+    );
+    assert_eq!(primary_text(phases, st), text_before_disabled);
+    assert_eq!(phases.recheck_paint(), []);
+}
+
+#[derive(PartialEq)]
+struct PixelFieldScreen {
+    st: Option<StateId<FieldState>>,
+    style: StyleId,
+}
+
+impl Component for PixelFieldScreen {
+    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        let st = self.st.unwrap();
+        ui.padding(EdgeInsets::all(24.0), |ui| {
+            ui.sized(SizedBox::fixed(Size::new(140.0, 34.0)), |ui| {
+                ui.add(TextField::new(st, self.style).placeholder("Placeholder"));
+            });
+        });
+    }
+}
+
+fn make_focused_pixel_field(
+    width_px: u32,
+    height_px: u32,
+    scale: f32,
+) -> (Phases, NodeId, OracleMirror, FrameDelta, Pending) {
+    let (cfg, style) = text_config();
+    let mut phases = Phases::new(cfg, || {}, Root::new(PixelFieldScreen { st: None, style }));
+    phases.set_viewport(width_px, height_px, scale);
+    install_theme::<PixelFieldScreen>(&mut phases);
+    let st = phases.lease().insert_state(FieldState::new);
+    let root = phases.root();
+    phases
+        .lease()
+        .body_mut::<Root<PixelFieldScreen>>(root)
+        .unwrap()
+        .component
+        .st = Some(st);
+    let mut delta = FrameDelta::with_capacity(CAP);
+    let mut mirror = OracleMirror::new(&library());
+    step_frame(&mut phases, &mut delta, true);
+    mirror.apply(&delta);
+    let node = nodes_of::<TextFieldBody<StateId<FieldState>>>(&phases)[0];
+    let mut pending = Pending::new();
+    send_inputs(
+        &mut phases,
+        &mut pending,
+        &mut delta,
+        &key_tap(NamedKey::Tab, Modifiers::NONE),
+    );
+    mirror.apply(&delta);
+    (phases, node, mirror, delta, pending)
+}
+
+fn assert_clipped_pixels_at_scale(scale: f32) {
+    let width_px = (220.0_f32 * scale) as u32;
+    let height_px = (90.0_f32 * scale) as u32;
+
+    let (phases_a, node_a, mirror_a, _, _) = make_focused_pixel_field(width_px, height_px, scale);
+    let img_empty = mirror_a.render(width_px, height_px, scale, true);
+
+    let (mut phases_b, node_b, mut mirror_b, mut delta_b, mut pend_b) =
+        make_focused_pixel_field(width_px, height_px, scale);
+    let long_text = "MMMMMM-MMMMMM-café-MMMMMM-MMMMMM-über-MMMMMM-MMMMMM";
+    type_str(&mut phases_b, &mut pend_b, &mut delta_b, long_text);
+    mirror_b.apply(&delta_b);
+
+    // Move back 14 chars and extend selection left by 28 chars so text + selection
+    // extend well beyond BOTH edges of the 124 pt inner clip box.
+    for _ in 0..14 {
+        send_inputs(
+            &mut phases_b,
+            &mut pend_b,
+            &mut delta_b,
+            &key_tap(NamedKey::ArrowLeft, Modifiers::NONE),
+        );
+        mirror_b.apply(&delta_b);
+    }
+    for _ in 0..28 {
+        send_inputs(
+            &mut phases_b,
+            &mut pend_b,
+            &mut delta_b,
+            &key_tap(NamedKey::ArrowLeft, Modifiers::SHIFT),
+        );
+        mirror_b.apply(&delta_b);
+    }
+    assert!(
+        phases_b
+            .body::<TextFieldBody<StateId<FieldState>>>(node_b)
+            .unwrap()
+            .scroll_x()
+            > 10.0,
+        "scale={scale}: scrolled mid-string"
+    );
+
+    let img_clipped = mirror_b.render(width_px, height_px, scale, true);
+    let img_unclipped = mirror_b.render(width_px, height_px, scale, false);
+
+    let b = bounds_of(&phases_b, node_b);
+    assert_eq!(b, bounds_of(&phases_a, node_a));
+    let insets = Feel::RUBBER
+        .recipe(Part::Bay, Finish::Neutral)
+        .layout
+        .insets;
+    let left = ((b[0] + insets.left) * scale).round() as u32;
+    let top = ((b[1] + insets.top) * scale).round() as u32;
+    let right = ((b[2] - insets.right) * scale).round() as u32;
+    let bottom = ((b[3] - insets.bottom) * scale).round() as u32;
+
+    let mut outside_diffs = 0u32;
+    let mut unclipped_bleed = 0u32;
+    for y in 0..height_px {
+        for x in 0..width_px {
+            let inside_clip = x >= left && x < right && y >= top && y < bottom;
+            if !inside_clip {
+                let pe = img_empty.image().get_pixel(x, y).0;
+                if pe != img_clipped.image().get_pixel(x, y).0 {
+                    outside_diffs += 1;
+                }
+                if pe != img_unclipped.image().get_pixel(x, y).0 {
+                    unclipped_bleed += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(outside_diffs, 0, "scale={scale}: 0 bleed outside clip");
+    assert!(
+        unclipped_bleed > 50,
+        "scale={scale}: positive control: unclipped bleeds ({unclipped_bleed} px)"
+    );
+
+    // Focus ring (`Token::Accent`) visible 1..3 pt outside the field box.
+    let rx = ((b[0] - 2.0) * scale).floor() as u32;
+    let ry = ((0.5 * (b[1] + b[3])) * scale).floor() as u32;
+    let ring_color = img_clipped.image().get_pixel(rx, ry).0;
+    assert!(
+        near(ring_color, srgb_of(Token::Accent).rgb, 4),
+        "scale={scale}: focus ring pixel at ({rx},{ry}) = {ring_color:?}"
+    );
+
+    let accent_rgb = srgb_of(Token::Accent).rgb;
+    let bay_rgb = srgb_of(Token::Bay).rgb;
+    let mut caret_pixels = 0u32;
+    let mut changed_inside = 0u32;
+    for y in top..bottom {
+        for x in left..right {
+            let p = img_clipped.image().get_pixel(x, y).0;
+            if near(p, accent_rgb, 6) {
+                caret_pixels += 1;
+            }
+            if !near(p, bay_rgb, 3) {
+                changed_inside += 1;
+            }
+        }
+    }
+    assert!(caret_pixels >= (10.0 * scale) as u32);
+    assert!(changed_inside > 100);
+
+    // End of long text: caret at far right edge stays visible inside clip!
+    send_inputs(
+        &mut phases_b,
+        &mut pend_b,
+        &mut delta_b,
+        &key_tap(NamedKey::End, Modifiers::NONE),
+    );
+    mirror_b.apply(&delta_b);
+    let img_end = mirror_b.render(width_px, height_px, scale, true);
+    let mut right_edge_caret_px = 0u32;
+    for y in top..bottom {
+        for x in (right - (4.0 * scale) as u32)..right {
+            if near(img_end.image().get_pixel(x, y).0, accent_rgb, 6) {
+                right_edge_caret_px += 1;
+            }
+        }
+    }
+    assert!(
+        right_edge_caret_px >= (10.0 * scale) as u32,
+        "scale={scale}: caret at end inside right clip ({right_edge_caret_px} px)"
+    );
+
+    // FULL / RESYNC reproduces exact clipped scrolled pixels bit-for-bit!
+    let mut full_delta = FrameDelta::with_capacity(CAP);
+    step_frame(&mut phases_b, &mut full_delta, true);
+    let mut fresh_mirror = OracleMirror::new(&library());
+    fresh_mirror.apply(&full_delta);
+    let img_resync = fresh_mirror.render(width_px, height_px, scale, true);
+    let report = img_end.compare(img_resync.image(), OracleTolerance::EXACT);
+    assert!(report.passed, "scale={scale}: RESYNC mismatch: {report}");
+    assert_eq!(phases_b.recheck_paint(), []);
+}
+
+#[test]
+fn pixel_oracle_clipping_focus_ring_selection_caret_and_resync_at_1x_and_2x() {
+    for scale in [1.0_f32, 2.0_f32] {
+        assert_clipped_pixels_at_scale(scale);
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct FieldSnap {
+    rect: [f32; 4],
+    quads: Vec<QuadRec>,
+    glyphs: Vec<([f32; 2], GlyphKey, Paint32, u32)>,
+    inner_row: RowLocal,
+}
+
+fn build_scale_field(scale: f32) -> (Phases, NodeId, OracleMirror, FrameDelta) {
+    let (cfg, style) = text_config();
+    let mut phases = Phases::new(cfg, || {}, Root::new(PixelFieldScreen { st: None, style }));
+    phases.set_viewport((220.0 * scale) as u32, (90.0 * scale) as u32, scale);
+    install_theme::<PixelFieldScreen>(&mut phases);
+    let st = phases
+        .lease()
+        .insert_state(|cx| FieldState::with_text(cx, "Order-1234567890-café-long-symbol"));
+    let root = phases.root();
+    phases
+        .lease()
+        .body_mut::<Root<PixelFieldScreen>>(root)
+        .unwrap()
+        .component
+        .st = Some(st);
+    let mut delta = FrameDelta::with_capacity(CAP);
+    let mut mirror = OracleMirror::new(&library());
+    step_frame(&mut phases, &mut delta, true);
+    mirror.apply(&delta);
+    let node = nodes_of::<TextFieldBody<StateId<FieldState>>>(&phases)[0];
+    let mut pending = Pending::new();
+    send_inputs(
+        &mut phases,
+        &mut pending,
+        &mut delta,
+        &key_tap(NamedKey::Tab, Modifiers::NONE),
+    );
+    mirror.apply(&delta);
+    // Capture a full snapshot delta so segment + inner_row are both present.
+    step_frame(&mut phases, &mut delta, true);
+    mirror.apply(&delta);
+    (phases, node, mirror, delta)
+}
+
+fn snap_field(
+    phases: &Phases,
+    delta: &FrameDelta,
+    mirror: &OracleMirror,
+    node: NodeId,
+) -> FieldSnap {
+    let seg = delta
+        .segments()
+        .iter()
+        .find(|s| s.id.index() == node.index())
+        .expect("field segment");
+    let mut quads = Vec::new();
+    let mut glyphs = Vec::new();
+    for run in delta.runs_of(seg) {
+        if let Some(qs) = delta.run_records::<QuadRec>(run) {
+            quads.extend_from_slice(qs);
+        }
+        if let Some(gs) = delta.run_records::<GlyphRec>(run) {
+            for g in gs {
+                glyphs.push((
+                    g.origin,
+                    mirror.resolve_key(g.slot).expect("slot"),
+                    g.color(),
+                    g.flags(),
+                ));
+            }
+        }
+    }
+    let inner_id = phases.nodes().node(node).unwrap().rows().get(0).unwrap();
+    let inner_row = *mirror.rows.get(&inner_id.index()).expect("inner row");
+    FieldSnap {
+        rect: phases.rect(node).unwrap(),
+        quads,
+        glyphs,
+        inner_row,
+    }
+}
+
+#[test]
+fn f398_scale_invariance_two_to_one_to_two_is_bit_exact() {
+    let (mut phases, node, mut mirror, delta_2a) = build_scale_field(2.0);
+    let snap_2a = snap_field(&phases, &delta_2a, &mirror, node);
+    assert!(
+        snap_2a
+            .glyphs
+            .iter()
+            .all(|(_, k, _, _)| k.font_size() == 28.0)
+    );
+
+    let mut delta = FrameDelta::with_capacity(CAP);
+    phases.set_viewport(220, 90, 1.0);
+    let (_, shown) = step_frame(&mut phases, &mut delta, false);
+    assert!(shown);
+    assert!(delta.flags.contains(DeltaFlags::SLOTS_RESET));
+    mirror.apply(&delta);
+    let snap_1_inc = snap_field(&phases, &delta, &mirror, node);
+
+    let (fresh_1, fresh_node, fresh_mirror, fresh_delta) = build_scale_field(1.0);
+    assert_eq!(
+        snap_1_inc,
+        snap_field(&fresh_1, &fresh_delta, &fresh_mirror, fresh_node),
+        "2x -> 1x matches fresh 1x bit-exact"
+    );
+
+    phases.set_viewport(440, 180, 2.0);
+    let (_, shown) = step_frame(&mut phases, &mut delta, false);
+    assert!(shown);
+    assert!(delta.flags.contains(DeltaFlags::SLOTS_RESET));
+    mirror.apply(&delta);
+    assert_eq!(
+        snap_field(&phases, &delta, &mirror, node),
+        snap_2a,
+        "2x -> 1x -> 2x returns bit-exact"
+    );
+    assert_eq!(phases.recheck_paint(), []);
+}
+
+#[derive(PartialEq)]
+struct ZeroLiteralFieldScreen {
+    s_empty: StateId<FieldState>,
+    s_text: StateId<FieldState>,
+    s_dis: StateId<FieldState>,
+    style: StyleId,
+}
+
+impl Component for ZeroLiteralFieldScreen {
+    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        ui.column(Flex::column().gap(8.0), |ui| {
+            ui.add(TextField::new(self.s_empty, self.style).placeholder("Hint"));
+            ui.add(TextField::new(self.s_text, self.style));
+            ui.add(TextField::new(self.s_dis, self.style).enabled(false));
+        });
+    }
+}
+
+#[derive(PartialEq)]
+struct PlantedLiteralField(StyleId);
+
+struct PlantedLiteralFieldBody;
+
+impl Body for PlantedLiteralFieldBody {
+    fn measure(
+        &self,
+        _rd: &Rd<'_, lane::Measure>,
+        _cx: &mut kui_core::phase::MeasureCx<'_>,
+    ) -> Size {
+        Size::new(100.0, 30.0)
+    }
+    fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+        let style = rd.widget::<PlantedLiteralField>().0;
+        cx.fill_rect([0.0, 0.0, 2.0, 16.0], Paint::Literal(Color::RED));
+        cx.text_str(
+            [4.0, 4.0],
+            "Lit",
+            style,
+            kui_core::layout::Align2::LEFT_TOP,
+            Paint::Literal(Color::WHITE),
+        );
+    }
+}
+
+impl Widget for PlantedLiteralField {
+    type Body = PlantedLiteralFieldBody;
+    fn spec(&self) -> MountSpec {
+        MountSpec::new(NodeKind::new(9)).segment(SegmentSpec {
+            overlay: false,
+            root: false,
+        })
+    }
+    fn make() -> Self::Body {
+        PlantedLiteralFieldBody
+    }
+}
+
+#[derive(PartialEq)]
+struct PlantedScreen(StyleId);
+
+impl Component for PlantedScreen {
+    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        ui.add(PlantedLiteralField(self.0));
+    }
+}
+
+#[test]
+fn zero_literal_colours_across_all_field_states_plus_planted_control() {
+    let (cfg, style) = text_config();
+    // Placeholder root first, attach states after creation.
+    #[derive(PartialEq)]
+    struct Holder(Option<ZeroLiteralFieldScreen>);
+    impl Component for Holder {
+        fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+            if let Some(ref s) = self.0 {
+                s.view(rd, ui);
+            }
+        }
+    }
+    let mut phases = Phases::new(cfg, || {}, Root::new(Holder(None)));
+    phases.set_viewport(320, 240, 2.0);
+    install_theme::<Holder>(&mut phases);
+    let (s_empty, s_text, s_dis) = {
+        let mut lease = phases.lease();
+        let a = lease.insert_state(FieldState::new);
+        let b = lease.insert_state(|cx| FieldState::with_text(cx, "Selected Text"));
+        let c = lease.insert_state(|cx| FieldState::with_text(cx, "Disabled Text"));
+        let root = lease.root();
+        lease.body_mut::<Root<Holder>>(root).unwrap().component.0 = Some(ZeroLiteralFieldScreen {
+            s_empty: a,
+            s_text: b,
+            s_dis: c,
+            style,
+        });
+        (a, b, c)
+    };
+    let _ = (s_empty, s_text, s_dis);
+    let mut delta = FrameDelta::with_capacity(CAP);
+    let mut pending = Pending::new();
+    step_frame(&mut phases, &mut delta, true);
+    let fields = nodes_of::<TextFieldBody<StateId<FieldState>>>(&phases);
+    assert_eq!(fields.len(), 3);
+    // Hover field 0, focus field 1 & Cmd-A select all so focus ring + selection + caret + text + placeholder + disabled are all live!
+    let at0 = center_of(&phases, fields[0]);
+    let at1 = center_of(&phases, fields[1]);
+    send_inputs(&mut phases, &mut pending, &mut delta, &[move_to(at0)]);
+    send_inputs(&mut phases, &mut pending, &mut delta, &click(at1));
+    let cmd_a = char_key(&mut pending, 'a', Modifiers::SUPER, "");
+    send_inputs(&mut phases, &mut pending, &mut delta, &[cmd_a]);
+
+    let mut full = FrameDelta::with_capacity(CAP);
+    step_frame(&mut phases, &mut full, true);
+    let (quads, glyphs) = assert_no_literal_records(&full);
+    assert!(
+        quads >= 6 && glyphs >= 25,
+        "audited {quads} quads and {glyphs} glyphs"
+    );
+
+    // Positive control: planted literal quad+glyph fails the exact same gate.
+    let (cfg2, style2) = text_config();
+    let mut bad = Phases::new(cfg2, || {}, Root::new(PlantedScreen(style2)));
+    bad.set_viewport(200, 100, 1.0);
+    install_theme::<PlantedScreen>(&mut bad);
+    step_frame(&mut bad, &mut full, true);
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        assert_no_literal_records(&full);
+    }));
+    assert!(caught.is_err(), "planted literal control must fail gate");
+}
+
+#[derive(Clone)]
+struct IncSnap {
+    text: String,
+    sel: Selection,
+    scroll_x: f32,
+    enabled: bool,
+    focused: bool,
+    width: f32,
+    slate: bool,
+    teal: bool,
+    scale: f32,
+}
+
+#[derive(PartialEq)]
+struct IncScreen {
+    st: Option<StateId<IncState>>,
+    style: StyleId,
+}
+
+kui_core::state! {
+    struct IncState {
+        field: FieldState,
+        enabled: Local<bool>,
+        width: Local<f32>,
+    }
+}
+
+impl Component for IncScreen {
+    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        let st = self.st.unwrap();
+        let m = rd.state(st);
+        let enabled = *rd.local(&m.enabled);
+        let width = *rd.local(&m.width);
+        ui.padding(EdgeInsets::all(12.0), |ui| {
+            ui.add(
+                TextField::of(st, |s| &s.field, |s| &mut s.field, self.style)
+                    .placeholder("Hint")
+                    .width(width)
+                    .enabled(enabled),
+            );
+        });
+    }
+}
+
+fn build_inc_fresh(
+    snap: &IncSnap,
+) -> (
+    Phases,
+    StateId<IncState>,
+    Themes,
+    SchemeId,
+    PaletteId,
+    NodeId,
+    OracleMirror,
+    FrameDelta,
+) {
+    let (cfg, style) = text_config();
+    let mut phases = Phases::new(cfg, || {}, Root::new(IncScreen { st: None, style }));
+    phases.set_viewport(
+        (300.0 * snap.scale) as u32,
+        (100.0 * snap.scale) as u32,
+        snap.scale,
+    );
+    let (st, themes, slate, teal) = {
+        let mut lease = phases.lease();
+        let themes = THEME.install(&mut lease);
+        assert!(Root::<IncScreen>::set_look(&mut lease, themes.look()));
+        let slate = themes.add_scheme(&mut lease, SLATE);
+        let teal = themes.add_palette(&mut lease, TEAL);
+        if snap.slate {
+            themes.set_scheme(&mut lease, slate);
+        }
+        if snap.teal {
+            themes.set_palette(&mut lease, teal);
+        }
+        let st = lease.insert_state(|cx| IncState {
+            field: FieldState::new(cx),
+            enabled: cx.local(snap.enabled),
+            width: cx.local(snap.width),
+        });
+        lease.update(st, |m, marks| {
+            m.field.edit(marks, |v| {
+                let _ = v.set_text(&snap.text);
+                let _ = v.apply(kui_text::edit::Edit::SetSelection {
+                    anchor: snap.sel.anchor,
+                    head: snap.sel.head,
+                });
+                v.set_scroll_x(snap.scroll_x);
+            });
+        });
+        let root = lease.root();
+        lease
+            .body_mut::<Root<IncScreen>>(root)
+            .unwrap()
+            .component
+            .st = Some(st);
+        (st, themes, slate, teal)
+    };
+    let mut delta = FrameDelta::with_capacity(CAP);
+    let mut mirror = OracleMirror::new(&library());
+    step_frame(&mut phases, &mut delta, true);
+    mirror.apply(&delta);
+    let node = nodes_of::<TextFieldBody<FieldLens<IncState>>>(&phases)[0];
+    if snap.focused && snap.enabled {
+        let mut pending = Pending::new();
+        send_inputs(
+            &mut phases,
+            &mut pending,
+            &mut delta,
+            &key_tap(NamedKey::Tab, Modifiers::NONE),
+        );
+        mirror.apply(&delta);
+    }
+    step_frame(&mut phases, &mut delta, true);
+    mirror.apply(&delta);
+    (phases, st, themes, slate, teal, node, mirror, delta)
+}
+
+#[test]
+fn incremental_equals_fresh_across_typing_selection_scroll_focus_disable_clear_and_theme() {
+    let mut snap = IncSnap {
+        text: String::new(),
+        sel: Selection::caret(0),
+        scroll_x: 0.0,
+        enabled: true,
+        focused: false,
+        width: 140.0,
+        slate: false,
+        teal: false,
+        scale: 2.0,
+    };
+    let (mut inc, st, themes, slate, teal, node, mut mirror, _d0) = build_inc_fresh(&snap);
+    let mut delta = FrameDelta::with_capacity(CAP);
+    let mut pending = Pending::new();
+
+    let verify = |label: &str, inc: &mut Phases, mirror: &mut OracleMirror, snap: &mut IncSnap| {
+        assert_eq!(inc.recheck_paint(), [], "{label}: recheck_paint");
+        {
+            let lease = inc.lease();
+            let val = lease.state(st).unwrap().field.get(&lease);
+            snap.text = val.text().to_owned();
+            snap.sel = val.selection();
+            snap.scroll_x = val.scroll_x();
+            snap.focused = inc.focused() == Some(node);
+        }
+        let mut full_inc = FrameDelta::with_capacity(CAP);
+        step_frame(inc, &mut full_inc, true);
+        mirror.apply(&full_inc);
+        let inc_snap = snap_field(inc, &full_inc, mirror, node);
+
+        let (fresh, _, _, _, _, f_node, f_mirror, f_delta) = build_inc_fresh(snap);
+        let fresh_snap = snap_field(&fresh, &f_delta, &f_mirror, f_node);
+        assert_eq!(inc_snap, fresh_snap, "{label}: incremental != fresh");
+    };
+
+    verify("initial placeholder", &mut inc, &mut mirror, &mut snap);
+
+    // 1. Focus via Tab
+    send_inputs(
+        &mut inc,
+        &mut pending,
+        &mut delta,
+        &key_tap(NamedKey::Tab, Modifiers::NONE),
+    );
+    mirror.apply(&delta);
+    verify("focused empty", &mut inc, &mut mirror, &mut snap);
+
+    // 2. Type long text (scrolls horizontally)
+    type_str(
+        &mut inc,
+        &mut pending,
+        &mut delta,
+        "Order-café-0123456789-ABCDEFGHIJKLMN",
+    );
+    mirror.apply(&delta);
+    verify("typed scrolled", &mut inc, &mut mirror, &mut snap);
+
+    // 3. Shift-Option-Left selection
+    send_inputs(
+        &mut inc,
+        &mut pending,
+        &mut delta,
+        &key_tap(NamedKey::ArrowLeft, Modifiers::ALT | Modifiers::SHIFT),
+    );
+    mirror.apply(&delta);
+    verify("selected", &mut inc, &mut mirror, &mut snap);
+
+    // 4. Resize width narrower
+    snap.width = 100.0;
+    inc.lease().update(st, |m, marks| {
+        m.width.set(marks, 100.0);
+    });
+    step_frame(&mut inc, &mut delta, false);
+    mirror.apply(&delta);
+    verify("resized narrow", &mut inc, &mut mirror, &mut snap);
+
+    // 5. Scheme + palette switch
+    snap.slate = true;
+    snap.teal = true;
+    themes.set_scheme(&mut inc.lease(), slate);
+    themes.set_palette(&mut inc.lease(), teal);
+    step_frame(&mut inc, &mut delta, false);
+    mirror.apply(&delta);
+    verify("theme switched", &mut inc, &mut mirror, &mut snap);
+
+    // 6. Disable
+    snap.enabled = false;
+    inc.lease().update(st, |m, marks| {
+        m.enabled.set(marks, false);
+    });
+    step_frame(&mut inc, &mut delta, false);
+    mirror.apply(&delta);
+    verify("disabled", &mut inc, &mut mirror, &mut snap);
+
+    // 7. Re-enable & Clear
+    snap.enabled = true;
+    inc.lease().update(st, |m, marks| {
+        m.enabled.set(marks, true);
+        let _ = m.field.clear(marks);
+    });
+    step_frame(&mut inc, &mut delta, false);
+    mirror.apply(&delta);
+    verify("re-enabled and cleared", &mut inc, &mut mirror, &mut snap);
+}

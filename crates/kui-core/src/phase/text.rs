@@ -27,7 +27,7 @@ use kui_text::{
     PrewarmReport, RasterImage, StyleId, TextEngine, TextShaping, TextStyle,
 };
 
-use super::{Config, Phases};
+use super::{Config, Lease, PaintCx, Phases};
 use crate::layout::Size;
 use crate::numeric::MAX_NUM_BYTES;
 use crate::paint::SlotStats;
@@ -513,6 +513,36 @@ impl Phases {
     }
 }
 
+impl Lease<'_> {
+    /// Device pixels per logical unit (the window's current scale).
+    pub const fn scale(&self) -> f32 {
+        self.phases.layout.scale
+    }
+
+    /// The window's text engine, when [`Config::text`] is set.
+    pub fn text(&self) -> Option<&TextEngine> {
+        self.phases.text()
+    }
+
+    /// The window's text engine, mutable: see [`Self::text`].
+    pub fn text_mut(&mut self) -> Option<&mut TextEngine> {
+        self.phases.text_mut()
+    }
+}
+
+impl PaintCx<'_> {
+    /// Device pixels per logical unit (the window's current scale).
+    pub const fn scale(&self) -> f32 {
+        self.scale
+    }
+
+    /// The window's text engine, when [`Config::text`] is set, for querying
+    /// cached shapes and caret stops during Paint without re-shaping.
+    pub fn text_engine_mut(&mut self) -> Option<&mut TextEngine> {
+        self.text.as_deref_mut().map(|wt| &mut wt.engine)
+    }
+}
+
 impl Config {
     /// These settings with `text`.
     #[must_use]
@@ -521,5 +551,92 @@ impl Config {
             text: Some(text),
             ..self
         }
+    }
+}
+
+#[cfg(all(test, not(loom)))]
+mod tests {
+    use std::sync::Arc;
+
+    use kui_records::FrameDelta;
+    use kui_text::{DeclaredStyles, TextStyle};
+
+    use super::*;
+    use crate::layout::Size;
+    use crate::node::{MountSpec, NodeKind, SegmentSpec};
+    use crate::phase::{Body, BuildCx, MeasureCx, PaintCx, Rd, lane};
+    use crate::slots::At;
+
+    struct PaintTextProbe {
+        style: StyleId,
+        saw_scale: f32,
+        saw_stops: usize,
+    }
+
+    impl Body for PaintTextProbe {
+        fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+            cx.text("hi", self.style).size
+        }
+
+        fn paint(&mut self, _rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+            self.saw_scale = cx.scale();
+            if let Some(engine) = cx.text_engine_mut()
+                && let Some(shaped) = engine
+                    .shape("hi", self.style, None, self.saw_scale)
+                    .cloned()
+            {
+                let mut stops = Vec::new();
+                engine.caret_stops(&shaped, "hi", &mut stops);
+                self.saw_stops = stops.len();
+            }
+        }
+    }
+
+    struct RootProbe {
+        style: StyleId,
+        child: Option<crate::node::NodeId>,
+    }
+
+    impl Body for RootProbe {
+        fn build(&mut self, _rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+            if self.child.is_none() {
+                let spec = MountSpec::new(NodeKind::new(1)).segment(SegmentSpec::default());
+                self.child = cx
+                    .mount(
+                        Some(cx.node()),
+                        At::End,
+                        spec,
+                        PaintTextProbe {
+                            style: self.style,
+                            saw_scale: 0.0,
+                            saw_stops: 0,
+                        },
+                    )
+                    .ok();
+            }
+        }
+    }
+
+    #[test]
+    fn lease_and_paint_cx_expose_scale_and_text_engine() {
+        let fonts = Arc::new(kui_text::testing::plex_sans());
+        let mut declared = DeclaredStyles::new();
+        let style = declared.declare(&TextStyle::default().font_size(14.0).single_line());
+        let cfg = Config::default().with_text(TextConfig::new(fonts, declared));
+        let mut phases = Phases::new(cfg, || {}, RootProbe { style, child: None });
+        phases.set_viewport(300, 120, 2.0);
+        {
+            let mut lease = phases.lease();
+            assert_eq!(lease.scale(), 2.0);
+            assert!(lease.text().is_some());
+            assert!(lease.text_mut().unwrap().line_box(style, 2.0).is_some());
+        }
+        let mut delta = FrameDelta::new();
+        phases.frame(true, &mut delta);
+        let root = phases.root();
+        let child = phases.body::<RootProbe>(root).unwrap().child.unwrap();
+        let probe = phases.body::<PaintTextProbe>(child).unwrap();
+        assert_eq!(probe.saw_scale, 2.0);
+        assert_eq!(probe.saw_stops, 3);
     }
 }
