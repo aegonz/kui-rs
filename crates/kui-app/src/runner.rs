@@ -54,7 +54,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use kui_core::phase::{Body, Config};
-use kui_frame::PaceDisplay;
 use kui_frame::link_thread::LinkThread;
 use kui_host::app::event_clock::EventClock;
 use kui_host::app::host_calls::{HostCallCell, HostCallSink, make_owed_host_calls};
@@ -70,7 +69,7 @@ use kui_host::event::{
 use kui_host::graphics::{DeviceAccess, SurfaceOptions, WindowSurface};
 use kui_host::window::WindowId as HostWindowId;
 use kui_host::window::WindowPresentation;
-use kui_host::window::display_info::WindowDisplay;
+use kui_host::window::display_info::{DisplayInfo, DisplayTarget, WindowDisplay};
 use kui_records::PaletteEntry;
 use kui_render::{
     DeviceOptions, DeviceShared, NoAdapter, RetainedTarget, UploadRoute, WindowConfig,
@@ -295,8 +294,8 @@ struct Open {
     /// Keeps a CoreVideo link on the window's display; the view link needs
     /// none.
     follower: Option<DisplayFollower>,
-    /// The display the loop's pacer was last given.
-    display: Option<PaceDisplay>,
+    /// The display and max drawable size the loop was last given.
+    display: Option<DisplayTarget>,
     /// The presentation the loop was last given.
     presentation: WindowPresentation,
     /// The window's scale, as winit last reported it.
@@ -374,9 +373,18 @@ fn period(window: &Window) -> Duration {
         })
 }
 
-/// The display the window's pacer follows, when kui-host can read it.
-fn pace_display(window: &Window) -> Option<PaceDisplay> {
-    WindowDisplay::for_window(window).and_then(|display| display.pace_display())
+/// The display and maximum drawable size the loop follows, when kui-host can
+/// read them.
+fn display_target(window: &Window) -> Option<DisplayTarget> {
+    WindowDisplay::for_window(window).and_then(|display| display.display_target())
+}
+
+/// The screen's maximum drawable size in device pixels at open, falling back
+/// to `DisplayInfo` when `WindowDisplay` is unavailable off macOS.
+fn screen_max_drawable_px(window: &Window, target: Option<DisplayTarget>) -> Option<(u32, u32)> {
+    target
+        .and_then(|display| display.max_drawable_px)
+        .or_else(|| DisplayInfo::for_window(window).and_then(|info| info.max_drawable_px))
 }
 
 /// The window's presentation, as winit has it: winit marks the window full
@@ -434,7 +442,9 @@ impl App {
             access,
         )
         .map_err(|error| error.to_string())?;
-        let display = pace_display(&window);
+        let display_target = display_target(&window);
+        let max_drawable_px = screen_max_drawable_px(&window, display_target);
+        let display = display_target.map(|target| target.display);
         let wake = WakeSlot::new();
         let (events, events_rx) = create_window_channel(Arc::clone(&wake) as Arc<dyn QueueWaker>);
         let period = period(&window);
@@ -460,6 +470,7 @@ impl App {
         // may use it.
         let mut core = make(first, &wake, options.config.clone(), drawing)
             .with_occluded(occluded)
+            .with_max_drawable_px(max_drawable_px)
             .with_host_calls(Arc::clone(&calls));
         if let Some(report) = core.phases().prewarm_report() {
             tracing::info!(
@@ -489,6 +500,7 @@ impl App {
             period,
             occluded,
             display,
+            max_drawable_px,
         })
         .spawn(UiThread {
             name: format!("kui-ui-{}", u64::from(window.id())),
@@ -508,7 +520,7 @@ impl App {
             events,
             thread,
             follower,
-            display,
+            display: display_target,
             presentation: WindowPresentation::Windowed,
             scale,
             closing: None,
@@ -620,15 +632,16 @@ impl Open {
         }
     }
 
-    /// Keep a CoreVideo link on the window's display, and give the loop's
-    /// pacer the display when it changed.
+    /// Keep a CoreVideo link on the window's display, and give the loop
+    /// `DisplayChanged` whenever the display, its rate/kind, or its maximum
+    /// drawable pixel size changed (R4 ask 2).
     fn follow_display(&mut self) {
         if let Some(follower) = &self.follower {
             follower.follow(&self.window);
         }
-        if let Some(display) = pace_display(&self.window).filter(|now| Some(*now) != self.display) {
-            self.display = Some(display);
-            self.send(HostEvent::DisplayChanged { display });
+        if let Some(event) = DisplayTarget::update(&mut self.display, display_target(&self.window))
+        {
+            self.send(event);
         }
     }
 

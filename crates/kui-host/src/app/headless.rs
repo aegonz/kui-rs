@@ -199,6 +199,7 @@ where
                 occluded: false,
                 // Paced on the display; unpaced, the scheduler's slots.
                 display: paced.map(|(display, _)| display),
+                max_drawable_px: None,
             },
             Box::new(SharedClock(Arc::clone(&clock))),
         );
@@ -211,6 +212,19 @@ where
             vsync: origin,
             paced: paced.is_some(),
         }
+    }
+
+    /// Set the opening screen's maximum drawable size in device pixels.
+    #[must_use]
+    pub fn with_max_drawable_px(mut self, max_drawable_px: Option<(u32, u32)>) -> Self {
+        self.window_loop = self.window_loop.with_max_drawable_px(max_drawable_px);
+        self
+    }
+
+    /// The screen's maximum drawable size in device pixels as last reported at
+    /// open or by [`WindowEvent::DisplayChanged`].
+    pub const fn max_drawable_px(&self) -> Option<(u32, u32)> {
+        self.window_loop.max_drawable_px()
     }
 
     /// Record the loop's frames and wakes in `timings` (`metrics`).
@@ -939,5 +953,26 @@ mod tests {
             .set_next_wake(ControlFlow::WaitUntil(at));
         assert_eq!(headless.run_refresh(), 1, "the frame came in this refresh");
         assert!(headless.now() >= at, "at the deadline, not at the tick");
+    }
+
+    /// The headless driver carries the screen's opening maximum drawable size
+    /// and updates it on `WindowEvent::DisplayChanged`, including when only the
+    /// screen size changes at the same refresh rate.
+    #[test]
+    fn headless_loop_carries_max_drawable_px_at_open_and_on_display_changed() {
+        let mut headless = HeadlessLoop::new(PERIOD).with_max_drawable_px(Some((3024, 1964)));
+        assert_eq!(headless.max_drawable_px(), Some((3024, 1964)));
+        let display = PaceDisplay {
+            id: 1,
+            period_ns: 8_333_333,
+            kind: RefreshKind::Adaptive,
+        };
+        headless.next_refresh();
+        headless.send(WindowEvent::DisplayChanged {
+            display,
+            max_drawable_px: Some((5120, 2880)),
+        });
+        headless.run_refresh();
+        assert_eq!(headless.max_drawable_px(), Some((5120, 2880)));
     }
 }

@@ -20,7 +20,10 @@ use kui_app::testing::{Env, Harness};
 use kui_core::node::LaneBits;
 use kui_core::phase::lane::Paint;
 use kui_core::phase::{Body, PAINT, PaintCx, Rd};
-use kui_frame::timings::{FrameOutcome, FrameStage, PresentedSource};
+use kui_frame::timings::{
+    FrameOutcome, FrameStage, FullRenderReason, PresentedSource, RenderOutcome,
+};
+use kui_host::event::{WindowEvent, WindowGeometry};
 use kui_host::metrics::window_timings::{
     WindowTimings, register_window_timings, window_timings_sessions,
 };
@@ -100,4 +103,80 @@ fn a_captured_frame_is_presented_in_the_harness_hub_and_read_by_no_report() {
         let gap = pair[1].presented_ns - pair[0].presented_ns;
         assert!(gap.abs_diff(period_ns) <= 1, "{gap} ns between presents");
     }
+
+    // End-to-end Ask 2 & Ask 6 on a drawing window (Metal adapter +
+    // CoreWindow + WindowLoop + WindowTimings):
+    // - opening max_drawable_px and DisplayChanged update at the same rate;
+    // - opening Full(FullDelta), incremental Damaged(rects), resize
+    //   Full(TargetChanged), and owed-repaint Identical all reach FrameTimings.
+    let small = kui_app::Viewport {
+        width: 200,
+        height: 120,
+        scale: 2.0,
+    };
+    let mut drawn = Harness::new(
+        Env::PANEL
+            .with_viewport(small)
+            .with_max_drawable_px(Some((3024, 1964)))
+            .with_pixels(),
+        Turning::default(),
+    );
+    assert_eq!(drawn.core().max_drawable_px(), Some((3024, 1964)));
+
+    let mut latest = Vec::new();
+    drawn.timings().ring().latest(4, &mut latest);
+    assert_eq!(latest.len(), 1);
+    assert_eq!(
+        latest[0].render_outcome,
+        Some(RenderOutcome::Full(FullRenderReason::FullDelta)),
+        "opening FULL frame"
+    );
+
+    // Partial paint change -> Damaged(rects >= 1).
+    let drawn_root = drawn.root();
+    drawn.edit_body::<Turning, _>(drawn_root, LaneBits::from_bits(1 << PAINT), |_| ());
+    assert_eq!(drawn.step().frames, 1);
+    latest.clear();
+    drawn.timings().ring().latest(1, &mut latest);
+    assert!(
+        matches!(latest[0].render_outcome, Some(RenderOutcome::Damaged(n)) if n >= 1),
+        "partial paint should record Damaged(rects): {:?}",
+        latest[0].render_outcome
+    );
+
+    // Resize -> TargetChanged.
+    drawn.send(WindowEvent::Resized {
+        geometry: WindowGeometry::from_logical_pixels(160, 100, 2.0),
+    });
+    assert_eq!(drawn.step().frames, 1);
+    latest.clear();
+    drawn.timings().ring().latest(1, &mut latest);
+    assert_eq!(
+        latest[0].render_outcome,
+        Some(RenderOutcome::Full(FullRenderReason::TargetChanged)),
+        "resize refits target"
+    );
+
+    // RedrawRequested with no scene change -> Identical composite-only frame.
+    drawn.send(WindowEvent::RedrawRequested);
+    assert_eq!(drawn.step().frames, 1);
+    latest.clear();
+    drawn.timings().ring().latest(1, &mut latest);
+    assert_eq!(
+        latest[0].render_outcome,
+        Some(RenderOutcome::Identical),
+        "owed repaint composites unchanged target"
+    );
+
+    // DisplayChanged with a new max drawable pixel size reaches CoreWindow.
+    drawn.send(WindowEvent::DisplayChanged {
+        display: kui_frame::PaceDisplay {
+            id: 1,
+            period_ns,
+            kind: kui_frame::RefreshKind::Adaptive,
+        },
+        max_drawable_px: Some((5120, 2880)),
+    });
+    drawn.step();
+    assert_eq!(drawn.core().max_drawable_px(), Some((5120, 2880)));
 }

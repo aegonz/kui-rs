@@ -27,14 +27,16 @@ const SETTLE: u32 = 16;
 #[cfg(feature = "metrics")]
 const TIMINGS_RING: usize = 256;
 
-/// The window a harness runs: its size, its display's refresh, and whether
-/// it draws.
+/// The window a harness runs: its size, its display's refresh, its screen's
+/// maximum drawable size, and whether it draws.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Env {
     /// The window's size.
     pub viewport: Viewport,
     /// The display's refresh period.
     pub period: Duration,
+    /// The screen's maximum drawable size in device pixels (R4 ask 2).
+    pub max_drawable_px: Option<(u32, u32)>,
     /// Whether the window draws with kui-render ([`Harness::pixels`]).
     pub pixels: bool,
 }
@@ -49,6 +51,7 @@ impl Env {
             scale: 2.0,
         },
         period: Duration::from_nanos(8_333_333),
+        max_drawable_px: Some((3024, 1964)),
         pixels: false,
     };
 
@@ -65,6 +68,15 @@ impl Env {
     #[must_use]
     pub const fn with_viewport(self, viewport: Viewport) -> Self {
         Self { viewport, ..self }
+    }
+
+    /// This window on a screen of `max_drawable_px` maximum drawable pixels.
+    #[must_use]
+    pub const fn with_max_drawable_px(self, max_drawable_px: Option<(u32, u32)>) -> Self {
+        Self {
+            max_drawable_px,
+            ..self
+        }
     }
 }
 
@@ -159,12 +171,14 @@ impl Harness {
                 // records, counted (`GlyphStats`).
                 drawing.renderer.set_count_glyphs(true);
             }
-            let mut core = CoreWindow::new(env.viewport, wake, config, root, drawing);
+            let mut core = CoreWindow::new(env.viewport, wake, config, root, drawing)
+                .with_max_drawable_px(env.max_drawable_px);
             if let Some(tap) = tap {
                 core.tap(tap);
             }
             core
-        });
+        })
+        .with_max_drawable_px(env.max_drawable_px);
         // The harness's own hub, never registered: no report reads it.
         #[cfg(feature = "metrics")]
         let timings = std::sync::Arc::new(kui_host::metrics::window_timings::WindowTimings::new(

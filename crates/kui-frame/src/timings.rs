@@ -310,6 +310,46 @@ pub enum FrameGroup {
     FullDamage,
 }
 
+/// Why a frame redrew its retained target whole rather than in damaged rects
+/// ([`RenderOutcome::Full`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize)]
+#[repr(u8)]
+pub enum FullRenderReason {
+    /// No narrower cause was reported (for example a renderer that has not
+    /// split its full-redraw causes yet).
+    #[default]
+    Unspecified = 0,
+    /// First frame on the target, or the target, size, scale, clear colour or
+    /// dash table changed.
+    TargetChanged = 1,
+    /// A FULL delta, resync rebuild after content loss, or palette/glyph/
+    /// texture update that invalidates the whole target.
+    FullDelta = 2,
+    /// A whole-table row update invalidated incremental damage.
+    RowsWhole = 3,
+    /// Damaged rects exceeded the half-target area bound.
+    DamageLarge = 4,
+    /// A damage buffer or reservation overflowed.
+    DamageOverflow = 5,
+    /// A damaged box had non-finite bounds.
+    DamageUnbounded = 6,
+    /// Caller explicitly requested a full redraw or disabled layered damage.
+    Forced = 7,
+}
+
+/// What a frame's build drew into the retained target, recorded on
+/// [`FrameTimings::render_outcome`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
+pub enum RenderOutcome {
+    /// The retained target was redrawn whole, with why.
+    Full(FullRenderReason),
+    /// Only this many disjoint damaged rects were filled and redrawn.
+    Damaged(u32),
+    /// Nothing changed in the retained target; presenting this frame only
+    /// composites the existing target (for example for an owed repaint).
+    Identical,
+}
+
 /// One frame's stage stamps, consumed input and outcome.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct FrameTimings {
@@ -367,6 +407,10 @@ pub struct FrameTimings {
     pub presented_source: PresentedSource,
     /// Terminal outcome.
     pub outcome: FrameOutcome,
+    /// What the UI core's build drew into its retained target (`Full` and its
+    /// reason, `Damaged` rect count, or `Identical`), or `None` when the core
+    /// did not classify a render outcome.
+    pub render_outcome: Option<RenderOutcome>,
     /// Work items this frame's rebuild and layout deferred to a later frame
     /// (FW1'). Accessibility, built after publish, is not counted here; the
     /// window's running total is `FrameStep::deferrals_total` in kui.
@@ -796,5 +840,31 @@ mod tests {
     fn a_new_record_is_pending() {
         let record = FrameTimings::new(3);
         assert_eq!(record.outcome, FrameOutcome::Pending);
+        assert_eq!(record.render_outcome, None);
+    }
+
+    #[test]
+    fn render_outcome_records_full_reason_damaged_rects_and_identical() {
+        let mut record = FrameTimings::new(9);
+        assert_eq!(record.render_outcome, None);
+        for outcome in [
+            RenderOutcome::Full(FullRenderReason::Unspecified),
+            RenderOutcome::Full(FullRenderReason::TargetChanged),
+            RenderOutcome::Full(FullRenderReason::FullDelta),
+            RenderOutcome::Full(FullRenderReason::RowsWhole),
+            RenderOutcome::Full(FullRenderReason::DamageLarge),
+            RenderOutcome::Full(FullRenderReason::DamageOverflow),
+            RenderOutcome::Full(FullRenderReason::DamageUnbounded),
+            RenderOutcome::Full(FullRenderReason::Forced),
+            RenderOutcome::Damaged(4),
+            RenderOutcome::Identical,
+        ] {
+            record.render_outcome = Some(outcome);
+            assert_eq!(record.render_outcome, Some(outcome));
+        }
+        assert!(
+            size_of::<Option<RenderOutcome>>() <= 8,
+            "Option<RenderOutcome> should stay compact on FrameTimings"
+        );
     }
 }

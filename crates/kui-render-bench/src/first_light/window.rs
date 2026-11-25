@@ -115,7 +115,8 @@ use kui_host::app::ui_thread::{
 use kui_host::app::vsync_select::{DisplayFollower, WindowVsync, window_vsync_source};
 use kui_host::app::wake::WakeSlot;
 use kui_host::app::window_loop::{
-    FrameContext, PaceNote, Present, UiCore, WindowLoop, WindowLoopParts,
+    BuildOutcome, FrameContext, FullRenderReason, PaceNote, Present, RenderOutcome, UiCore,
+    WindowLoop, WindowLoopParts,
 };
 use kui_host::event::{
     QueueWaker, WindowEvent as HostEvent, WindowEventTx, WindowGeometry, create_window_channel,
@@ -126,7 +127,7 @@ use kui_host::graphics::{
 };
 use kui_host::input::InputEvent;
 use kui_host::window::WindowPresentation;
-use kui_host::window::display_info::WindowDisplay;
+use kui_host::window::display_info::{DisplayTarget, WindowDisplay};
 use kui_render::{DeviceOptions, DeviceShared, LockWaits, RetainedTarget, WindowRenderer};
 use kui_types::Size;
 use serde_json::json;
@@ -703,8 +704,8 @@ struct Open {
     scale: f64,
     /// A CoreVideo link's display follower; the view link needs none.
     _follower: Option<DisplayFollower>,
-    /// The display the frame thread's pacer was last given.
-    display: PaceDisplay,
+    /// The display and screen max drawable size the frame thread was last given.
+    display: Option<DisplayTarget>,
     /// The presentation the frame thread's loop was last given.
     presentation: WindowPresentation,
     /// When the run ends: `--seconds` after the measured window's show.
@@ -825,12 +826,12 @@ impl App {
         (link, kind, follower)
     }
 
-    /// The display the window's pacer follows: `monitor`, which the
-    /// window was placed on, as kui-host reads it.
-    fn pace_display(window: &Window, monitor: &MonitorHandle) -> Result<PaceDisplay, String> {
+    /// The display and max drawable size the window's loop follows: `monitor`,
+    /// which the window was placed on, as kui-host reads it.
+    fn display_target(window: &Window, monitor: &MonitorHandle) -> Result<DisplayTarget, String> {
         WindowDisplay::for_window(window)
             .filter(|display| display.id == monitor.native_id())
-            .and_then(|display| display.pace_display())
+            .and_then(|display| display.display_target())
             .ok_or_else(|| {
                 format!(
                     "the window is not on display {} with a known refresh period",
@@ -913,7 +914,8 @@ impl App {
         let mut surface = self
             .surface(&window, &bridge)?
             .with_gpu_end(args.gpu_end.source());
-        let display = Self::pace_display(&window, &monitor)?;
+        let target = Self::display_target(&window, &monitor)?;
+        let display = target.display;
         // The pacer's drawables before the read-back (the loop configures
         // them again when it follows the display), or the arm's.
         surface
@@ -991,6 +993,7 @@ impl App {
             // Until the window server reports it visible.
             occluded: true,
             display: Some(display),
+            max_drawable_px: target.max_drawable_px,
         });
         let thread = with_arms(window_loop, args)
             .spawn(UiThread {
@@ -1016,7 +1019,7 @@ impl App {
             measured,
             scale,
             _follower: follower,
-            display,
+            display: Some(target),
             presentation: WindowPresentation::Windowed,
             end: None,
             stop_at: None,
@@ -1208,17 +1211,22 @@ impl ApplicationHandler<Done> for App {
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 open.scale = scale_factor;
+                if let Some(changed) = DisplayTarget::update(
+                    &mut open.display,
+                    WindowDisplay::for_window(&open.window)
+                        .and_then(|display| display.display_target()),
+                ) {
+                    let _ = open.events.send(changed);
+                }
                 Some(HostEvent::ScaleFactorChanged {
                     geometry: Self::geometry(open.window.inner_size(), scale_factor),
                 })
             }
-            WindowEvent::Moved(_) => WindowDisplay::for_window(&open.window)
-                .and_then(|display| display.pace_display())
-                .filter(|display| *display != open.display)
-                .map(|display| {
-                    open.display = display;
-                    HostEvent::DisplayChanged { display }
-                }),
+            WindowEvent::Moved(_) => DisplayTarget::update(
+                &mut open.display,
+                WindowDisplay::for_window(&open.window)
+                    .and_then(|display| display.display_target()),
+            ),
             _ => None,
         };
         if let Some(event) = event {
@@ -2061,9 +2069,9 @@ impl UiCore<SurfaceFrame> for FirstLight {
         })
     }
 
-    fn build(&mut self, frame: &FrameContext) -> bool {
+    fn build(&mut self, frame: &FrameContext) -> BuildOutcome {
         if self.ended() {
-            return false;
+            return BuildOutcome::SKIP;
         }
         self.allocs = Snapshot::now();
         let start_ns = stamp_ns(Instant::now());
@@ -2134,7 +2142,7 @@ impl UiCore<SurfaceFrame> for FirstLight {
             record.refresh_period_ns = u64::try_from(info.native_period.as_nanos()).ok();
         }
         self.frames.push(record);
-        true
+        BuildOutcome::present(Some(RenderOutcome::Full(FullRenderReason::Forced)))
     }
 
     fn encode(&mut self, frame: &mut SurfaceFrame) {
@@ -2811,7 +2819,7 @@ mod tests {
         };
         // A copy submit before the run's first frame is not the run's.
         submit_copy(&shared, &bridge.copy_waits, empty());
-        assert!(core.build(&frame(1, t0)));
+        assert!(core.build(&frame(1, t0)).present);
         let _ = encode(&mut core, &shared);
         // Two copy submits in the run, through the copy's own path, and two
         // more takes that found the lock held, the shorter one last (made
@@ -2955,7 +2963,7 @@ mod tests {
         assert_eq!(core.next_wake(t0), ControlFlow::Break);
 
         assert!(core.event(&pointer(100.0, 80.0, t0), t0));
-        assert!(core.build(&frame(1, t0)));
+        assert!(core.build(&frame(1, t0)).present);
         let pixels = encode(&mut core, &shared);
         // The crosshair, at the pointer times the scale, on the drawable.
         assert_eq!(crosshair_at(&pixels, 200, 160), (true, true));
@@ -3000,7 +3008,7 @@ mod tests {
         // The crosshair follows the next move.
         let t1 = t0 + PERIOD;
         assert!(core.event(&pointer(300.0, 200.0, t1), t1));
-        assert!(core.build(&frame(2, t1)));
+        assert!(core.build(&frame(2, t1)).present);
         let pixels = encode(&mut core, &shared);
         assert_eq!(crosshair_at(&pixels, 600, 400), (true, true));
         assert_eq!(crosshair_at(&pixels, 200, 160), (false, false));
@@ -3016,7 +3024,7 @@ mod tests {
         // The run's end: no frame of its own and none built.
         bridge.end_ns.store(stamp_ns(t1), Ordering::Release);
         assert_eq!(core.next_wake(t1), ControlFlow::Break);
-        assert!(!core.build(&frame(3, t1)));
+        assert_eq!(core.build(&frame(3, t1)), BuildOutcome::SKIP);
         assert_eq!(core.frames.len(), 2);
     }
 
@@ -3030,13 +3038,16 @@ mod tests {
         let bridge = Arc::new(Bridge::default());
         let mut core = core_with(&shared, &bridge, &["--idle-burst-ms", "1"]);
         // The first frame starts the schedule: a change 1 ms after its start.
-        assert!(core.build(&frame(1, Instant::now())));
+        assert_eq!(
+            core.build(&frame(1, Instant::now())),
+            BuildOutcome::present(Some(RenderOutcome::Full(FullRenderReason::Forced)))
+        );
         let first_start = core.frames[0].produce_start_ns;
         assert!(!core.frames[0].bars);
         std::thread::sleep(2 * MS);
         let woke = Instant::now();
         assert_eq!(core.next_wake(woke), ControlFlow::Continue);
-        assert!(core.build(&frame(2, woke)));
+        assert!(core.build(&frame(2, woke)).present);
         let record = core.frames[1];
         assert!(record.bars);
         assert_eq!(record.demand_ns, Some(first_start + 1_000_000));
@@ -3073,8 +3084,8 @@ mod tests {
             }),
             ..frame(frame_id, at + PERIOD * u32::try_from(frame_id).unwrap_or(0))
         };
-        assert!(core.build(&planned(1, Some(-200_000), false)));
-        assert!(core.build(&planned(2, None, true)));
+        assert!(core.build(&planned(1, Some(-200_000), false)).present);
+        assert!(core.build(&planned(2, None, true)).present);
         // A pacer on a display, so its reserve has a key whose counts a
         // per-frame read would take.
         let mut pacer = Pacer::new();
@@ -3143,7 +3154,7 @@ mod tests {
         for frame_id in 1..=3_u32 {
             let at = t0 + PERIOD * frame_id;
             assert!(traced.event(&pointer(100.0 + 10.0 * frame_id as f32, 80.0, at), at));
-            assert!(traced.build(&frame(u64::from(frame_id), at)));
+            assert!(traced.build(&frame(u64::from(frame_id), at)).present);
             let before = stamp_ns(Instant::now());
             let _ = encode(&mut traced, &shared);
             bounds.push((before, stamp_ns(Instant::now())));
@@ -3162,7 +3173,7 @@ mod tests {
 
         let mut plain = core(&shared, &bridge);
         assert!(plain.trail.is_none());
-        assert!(plain.build(&frame(1, t0)));
+        assert!(plain.build(&frame(1, t0)).present);
         let _ = encode(&mut plain, &shared);
         plain.read_trail();
         assert_eq!(
@@ -3195,7 +3206,7 @@ mod tests {
             for frame_id in 1..=FRAMES {
                 let at = t0 + PERIOD * frame_id;
                 assert!(traced.event(&pointer(100.0 + 10.0 * frame_id as f32, 80.0, at), at));
-                assert!(traced.build(&frame(u64::from(frame_id), at)));
+                assert!(traced.build(&frame(u64::from(frame_id), at)).present);
                 let busy = if frame_id == busy_frame { BUSY } else { 0 };
                 let frame = encode_only(&mut traced, &shared, busy);
                 let _ = shared.submit(frame.encoder.finish());
@@ -3230,7 +3241,7 @@ mod tests {
             marked.trail.is_some(),
             "the test's device has timestamp queries"
         );
-        assert!(marked.build(&frame(1, Instant::now())));
+        assert!(marked.build(&frame(1, Instant::now())).present);
         assert_eq!(
             rgba(&encode(&mut marked, &shared)),
             MARKER,
@@ -3238,7 +3249,7 @@ mod tests {
         );
 
         let mut plain = core(&shared, &bridge);
-        assert!(plain.build(&frame(1, Instant::now())));
+        assert!(plain.build(&frame(1, Instant::now())).present);
         assert_ne!(rgba(&encode(&mut plain, &shared)), MARKER);
     }
 
@@ -3358,7 +3369,10 @@ mod tests {
             // As `open` records it: the source the surface took the arm as.
             core.meta.gpu_end = gpu_end_name(core.args.gpu_end.source());
             bridge.note_gpu_end_dropped(dropped);
-            assert!(core.build(&frame(1, Instant::now())));
+            assert_eq!(
+                core.build(&frame(1, Instant::now())),
+                BuildOutcome::present(Some(RenderOutcome::Full(FullRenderReason::Forced)))
+            );
             // No window: the display check refuses the run, and the files
             // are written all the same.
             let _refused = core.write_run();
