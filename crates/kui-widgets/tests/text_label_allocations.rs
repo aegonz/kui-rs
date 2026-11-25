@@ -1,0 +1,355 @@
+//! Zero-allocation steady-frame & warm-switch tests for W1a-2b (`Text`,
+//! `InlineText`, `Label::text`, `Label::of`, and `Label::memo`), counted by
+//! `kui-counters`' global allocator on this thread.
+//!
+//! Positive controls: a planted `Box::new(7_u64)` is counted as 1 allocation,
+//! and the cold first frame allocates `> 0`.
+
+use std::sync::{Arc, OnceLock};
+
+use kui_core::cells::{ByPtr, Local};
+use kui_core::layout::{Align2, Flex, Size, SizedBox};
+use kui_core::phase::{
+    BUILD, Config, MEASURE, Memo, PAINT, PLACE, Phases, Rd, StateId, TextConfig, lane,
+};
+use kui_core::visits::Visits;
+use kui_counters::alloc::{Counting, Snapshot};
+use kui_records::{DeltaCapacity, FrameDelta};
+use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextStyle};
+use kui_widgets::feel::Recipe;
+use kui_widgets::theme::Srgb;
+use kui_widgets::{
+    Component, Feel, FeelId, Finish, InlineText, Label, Palette, PaletteId, Part, Root, Scheme,
+    SchemeId, Text, Theme, Themes, Token, Ui,
+};
+
+#[global_allocator]
+static ALLOC: Counting = Counting::untagged();
+
+const THEME: Theme = Theme::new(Scheme::DARK_TITANIUM, Palette::PERSIMMON, Feel::RUBBER);
+
+const SLATE: Scheme = Scheme::DARK_TITANIUM
+    .derive("label alloc slate")
+    .with(Token::Text, Srgb::hex(0xee_f0_f5));
+
+const TEAL: Palette = Palette::PERSIMMON
+    .derive("label alloc teal")
+    .with(Token::Accent, Srgb::hex(0x00_aa_99));
+
+static ALT_KEY: Recipe = Recipe {
+    radius: kui_core::paint::CornerRadii::all(2.0),
+    ..*Feel::RUBBER.recipe(Part::Key, Finish::Neutral)
+};
+static ALT_FEEL: Feel = Feel::RUBBER
+    .derive("label alloc alt")
+    .part(Part::Key, &ALT_KEY);
+
+const CAP: DeltaCapacity = DeltaCapacity {
+    arena_bytes: 128 << 10,
+    segments: 64,
+    runs: 256,
+    edits: 64,
+    ids: 128,
+};
+
+fn library() -> Arc<FontLibrary> {
+    static LIB: OnceLock<Arc<FontLibrary>> = OnceLock::new();
+    Arc::clone(LIB.get_or_init(|| Arc::new(kui_text::testing::plex_sans())))
+}
+
+fn allocations<R>(f: impl FnOnce() -> R) -> (u64, R) {
+    let before = Snapshot::now();
+    let out = f();
+    (Snapshot::now().since(before).allocs(), out)
+}
+
+kui_core::state! {
+    struct Model {
+        tick: Local<u64>,
+        shared: Local<ByPtr<Arc<str>>>,
+        cell_text: Local<InlineText<32>>,
+        count: Local<u64>,
+        price: Local<f64>,
+        price_memo: Memo<InlineText<32>>,
+    }
+}
+
+fn fmt_price(rd: &Rd<'_, lane::Memo>, st: StateId<Model>) -> InlineText<32> {
+    let price = *rd.local(&rd.state(st).price);
+    InlineText::format_truncating(format_args!("{price:.2}"))
+}
+
+#[derive(PartialEq)]
+struct Screen {
+    st: Option<StateId<Model>>,
+    single: StyleId,
+    numeric: StyleId,
+}
+
+impl Component for Screen {
+    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        let st = self.st.expect("attached");
+        let m = rd.state(st);
+        let _ = *rd.local(&m.tick);
+        let shared = rd.local(&m.shared).share();
+        let price_memo = m.price_memo;
+        ui.column(Flex::column().gap(4.0), |ui| {
+            ui.add(Label::text("Static Label", self.single));
+            ui.add(Label::text(shared, self.single).ink(Token::Accent));
+            ui.sized(SizedBox::fixed(Size::new(140.0, 24.0)), |ui| {
+                ui.add(Label::of(st, |s| &s.cell_text, self.numeric).align(Align2::RIGHT_CENTER));
+            });
+            ui.add(Label::of(st, |s| &s.count, self.numeric));
+            ui.add(Label::memo(price_memo, self.numeric));
+        });
+    }
+}
+
+#[test]
+fn the_counter_counts_a_planted_allocation() {
+    let (planted, ()) = allocations(|| drop(std::hint::black_box(Box::new(7_u64))));
+    assert_eq!(planted, 1);
+}
+
+#[test]
+fn inline_text_format_and_text_share_allocate_nothing() {
+    let shared = Text::from(ByPtr::new(Arc::<str>::from("AAPL")));
+    let (allocs, (formatted, cloned)) = allocations(|| {
+        let formatted: InlineText<32> =
+            InlineText::format_truncating(format_args!("{:.2}", 100.123_456));
+        let cloned = shared.share();
+        (formatted, cloned)
+    });
+    assert_eq!(allocs, 0);
+    assert_eq!(formatted.as_str(), "100.12");
+    assert_eq!(cloned, shared);
+}
+
+struct Rig {
+    phases: Phases,
+    delta: FrameDelta,
+    st: StateId<Model>,
+    themes: Themes,
+    slate: SchemeId,
+    teal: PaletteId,
+    alt: FeelId,
+    sym_a: ByPtr<Arc<str>>,
+    sym_b: ByPtr<Arc<str>>,
+}
+
+impl Rig {
+    fn new() -> Self {
+        let mut declared = DeclaredStyles::new();
+        let base = TextStyle::default().font_size(14.0);
+        let single = declared.declare(&base.single_line());
+        let numeric = declared.declare(&base.numeric().single_line());
+        let cfg = Config {
+            nodes: 128,
+            rows: 32,
+            ..Config::default()
+        }
+        .with_text(TextConfig::new(library(), declared));
+        let mut phases = Phases::new(
+            cfg,
+            || {},
+            Root::new(Screen {
+                st: None,
+                single,
+                numeric,
+            }),
+        );
+        phases.set_viewport(320, 240, 2.0);
+        let sym_a = ByPtr::new(Arc::<str>::from("AAPL"));
+        let sym_b = ByPtr::new(Arc::<str>::from("MSFT"));
+        let (st, themes, slate, teal, alt) = {
+            let mut lease = phases.lease();
+            let themes = THEME.install(&mut lease);
+            assert!(Root::<Screen>::set_look(&mut lease, themes.look()));
+            let slate = themes.add_scheme(&mut lease, SLATE);
+            let teal = themes.add_palette(&mut lease, TEAL);
+            let alt = themes.add_feel(&mut lease, &ALT_FEEL);
+            let st = lease.insert_state(|cx| Model {
+                tick: cx.local(0),
+                shared: cx.local(sym_a.share()),
+                cell_text: cx.local(InlineText::from_str_truncating("100.12")),
+                count: cx.local(10),
+                price: cx.local(200.501),
+                price_memo: cx.memo(fmt_price),
+            });
+            let root = lease.root();
+            lease
+                .body_mut::<Root<Screen>>(root)
+                .expect("root")
+                .component
+                .st = Some(st);
+            (st, themes, slate, teal, alt)
+        };
+        Self {
+            phases,
+            delta: FrameDelta::with_capacity(CAP),
+            st,
+            themes,
+            slate,
+            teal,
+            alt,
+            sym_a,
+            sym_b,
+        }
+    }
+
+    fn frame(&mut self, full: bool) -> Visits {
+        self.delta.reset();
+        let before = self.phases.visits();
+        self.phases.frame(full, &mut self.delta);
+        self.phases.visits().since(before)
+    }
+
+    fn warm_up(&mut self) {
+        // Warm both steady vocabularies into TextEngine's shape cache & LocalSlots.
+        self.phases.lease().update(self.st, |m, marks| {
+            m.shared.set(marks, self.sym_b.share());
+            m.cell_text
+                .set(marks, InlineText::from_str_truncating("100.13"));
+            m.count.set(marks, 11);
+            m.price.set(marks, 200.511);
+        });
+        self.frame(false);
+        self.phases.lease().update(self.st, |m, marks| {
+            m.shared.set(marks, self.sym_a.share());
+            m.cell_text
+                .set(marks, InlineText::from_str_truncating("100.12"));
+            m.count.set(marks, 10);
+            m.price.set(marks, 200.501);
+        });
+        self.frame(false);
+        self.themes.set_scheme(&mut self.phases.lease(), self.slate);
+        self.frame(false);
+        self.themes
+            .set_scheme(&mut self.phases.lease(), SchemeId::INSTALLED);
+        self.frame(false);
+    }
+}
+
+fn assert_zero_steady_checks(rig: &mut Rig) {
+    // 1. Warm parent Build with equal labels: 0 allocs, all labels skipped.
+    let (allocs, v) = allocations(|| {
+        rig.phases
+            .lease()
+            .update(rig.st, |m, marks| m.tick.edit(marks, |t| *t += 1));
+        rig.frame(false)
+    });
+    assert_eq!(allocs, 0, "warm parent rebuild allocated");
+    assert_eq!((v.lane(BUILD), v.lane(MEASURE), v.lane(PAINT)), (1, 0, 0));
+
+    // 2. Warm Label::of InlineText tick: 0 Build, 1 Measure, 1 Paint, 0 allocs.
+    let (allocs, v) = allocations(|| {
+        rig.phases.lease().update(rig.st, |m, marks| {
+            m.cell_text
+                .set(marks, InlineText::from_str_truncating("100.13"));
+        });
+        rig.frame(false)
+    });
+    assert_eq!(allocs, 0, "warm Label::of InlineText tick allocated");
+    assert_eq!(
+        [v.lane(BUILD), v.lane(MEASURE), v.lane(PLACE), v.lane(PAINT)],
+        [0, 1, 0, 1]
+    );
+
+    // 3. Warm Label::of u64 Display tick: 0 Build, 1 Measure, 1 Paint, 0 allocs.
+    let (allocs, v) = allocations(|| {
+        rig.phases
+            .lease()
+            .update(rig.st, |m, marks| m.count.set(marks, 11));
+        rig.frame(false)
+    });
+    assert_eq!(allocs, 0, "warm Label::of u64 tick allocated");
+    assert_eq!(
+        [v.lane(BUILD), v.lane(MEASURE), v.lane(PLACE), v.lane(PAINT)],
+        [0, 1, 0, 1]
+    );
+
+    // 4. Warm Label::memo sub-precision backdated tick (brand-new float!):
+    // 0 Build, 0 Measure, 0 Place, 0 Paint, 0 allocs!
+    let (allocs, v) = allocations(|| {
+        rig.phases
+            .lease()
+            .update(rig.st, |m, marks| m.price.set(marks, 200.504_321));
+        rig.frame(false)
+    });
+    assert_eq!(allocs, 0, "warm Label::memo backdated tick allocated");
+    assert_eq!(v.memo_runs(), 1);
+    assert_eq!(
+        [v.lane(BUILD), v.lane(MEASURE), v.lane(PLACE), v.lane(PAINT)],
+        [0, 0, 0, 0]
+    );
+
+    // 5. Warm Label::memo visible tick: 0 Build, 1 Measure, 1 Paint, 0 allocs.
+    let (allocs, v) = allocations(|| {
+        rig.phases
+            .lease()
+            .update(rig.st, |m, marks| m.price.set(marks, 200.511));
+        rig.frame(false)
+    });
+    assert_eq!(allocs, 0, "warm Label::memo visible tick allocated");
+    assert_eq!(v.memo_runs(), 1);
+    assert_eq!(
+        [v.lane(BUILD), v.lane(MEASURE), v.lane(PLACE), v.lane(PAINT)],
+        [0, 1, 0, 1]
+    );
+
+    // 6. Warm Label::text(Shared) prop switch between pre-allocated handles: 0 allocs.
+    let (allocs, _) = allocations(|| {
+        let next = rig.sym_b.share();
+        rig.phases
+            .lease()
+            .update(rig.st, |m, marks| m.shared.set(marks, next));
+        rig.frame(false)
+    });
+    assert_eq!(allocs, 0, "warm Label::text(Shared) switch allocated");
+}
+
+#[test]
+fn steady_frames_leaf_ticks_memo_backdate_and_theme_switches_allocate_nothing() {
+    let mut rig = Rig::new();
+    // Positive control: cold first frame allocates > 0.
+    let (cold, _) = allocations(|| rig.frame(true));
+    assert!(cold > 0, "positive control: cold first frame must allocate");
+
+    rig.warm_up();
+    assert_zero_steady_checks(&mut rig);
+
+    // 7-9. Warm scheme, palette, and feel switches: 0 lanes, 0 allocs.
+    let (allocs, v) = allocations(|| {
+        rig.themes.set_scheme(&mut rig.phases.lease(), rig.slate);
+        rig.frame(false)
+    });
+    assert_eq!(allocs, 0, "warm scheme switch allocated");
+    assert_eq!(
+        [v.lane(BUILD), v.lane(MEASURE), v.lane(PLACE), v.lane(PAINT)],
+        [0, 0, 0, 0]
+    );
+
+    let (allocs, v) = allocations(|| {
+        rig.themes.set_palette(&mut rig.phases.lease(), rig.teal);
+        rig.frame(false)
+    });
+    assert_eq!(allocs, 0, "warm palette switch allocated");
+    assert_eq!(
+        [v.lane(BUILD), v.lane(MEASURE), v.lane(PLACE), v.lane(PAINT)],
+        [0, 0, 0, 0]
+    );
+
+    let (allocs, v) = allocations(|| {
+        rig.themes.set_feel(&mut rig.phases.lease(), rig.alt);
+        rig.frame(false)
+    });
+    assert_eq!(allocs, 0, "warm feel switch allocated");
+    assert_eq!(
+        [v.lane(BUILD), v.lane(MEASURE), v.lane(PLACE), v.lane(PAINT)],
+        [0, 0, 0, 0]
+    );
+
+    let stats = rig.phases.paint_stats();
+    assert_eq!(stats.over_reserve, 0);
+    assert_eq!(stats.chunk_moves, 0);
+}

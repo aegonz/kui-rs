@@ -25,6 +25,8 @@ metrics = []
 kui-core.workspace = true
 # The theme's palette entries and paints, and a widget's record reserve.
 kui-records.workspace = true
+# Declared text styles (`StyleId`) for `Label` and text-bearing controls.
+kui-text.workspace = true
 # The theme's background colour.
 kui-types.workspace = true
 
@@ -33,3 +35,5 @@ kui-types.workspace = true
 kui-counters.workspace = true
 # The key button's pixels, rasterized on the CPU (`tests/button.rs`).
 kui-oracle.workspace = true
+# Bundled deterministic font (`kui_text::testing::plex_sans`) for text tests.
+kui-text = { workspace = true, features = ["testing"] }
