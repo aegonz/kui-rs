@@ -952,7 +952,13 @@ fn every_surface_record_and_layout_is_the_probes() {
                 y += r[1];
                 at = nodes.node(cur).and_then(|n| n.parent());
             }
-            let recipe = feel.recipe(elevation.part(), Finish::Neutral);
+            let part = match elevation {
+                Elevation::Deck => Part::Deck,
+                Elevation::Bay => Part::Bay,
+                Elevation::Raised => Part::Raised,
+                Elevation::Float => Part::Float,
+            };
+            let recipe = feel.recipe(part, Finish::Neutral);
             let want = expected(look, recipe, State::Idle, None, [x, y], row);
             assert_eq!(got, want, "{} {elevation:?}", feel.name);
             records.push(got);
