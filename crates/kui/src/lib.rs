@@ -56,12 +56,15 @@
 //! fn _names(
 //!     _: (Latest<u64>, LatestTx<u64>, Shared<u64>, SharedTx<u64>, ByPtr<std::sync::Arc<str>>),
 //!     _: (Memo<u32>, TextConfig, FontLibrary, FontLibraryBuilder, DeclaredStyles),
-//!     _: (StyleId, TextStyle, SystemFonts, Paint, PaletteEntry, Color, Point, Size),
-//!     _: (WindowOptions, RunError, Viewport),
+//!     _: (StyleId, TextStyle, FontWeight, SystemFonts, Paint, PaletteEntry, Color, Point, Size),
+//!     _: (WindowOptions, RunError, Viewport, Track),
+//!     _: (Divider, Elevation, FieldState, FieldValue, GridLayout, InlineText),
+//!     _: (Scroll, ScrollAxes, ScrollState, Spacer, Surface, Text, Toggle, Token, Tracks),
+//!     _: ThemeState,
 //! ) {
 //! }
-//! fn _words<T: Words>() {}
-//! let _ = run::<(), fn(Viewport), fn(&mut kui::app::CoreWindow)>;
+//! fn _traits<W: Words, T: ThemeWrite>() {}
+//! let _ = run::<(), fn(Viewport), fn(&mut CoreWindow)>;
 //! ```
 //!
 //! A view, from the prelude alone: a component names its nodes with the
@@ -204,7 +207,7 @@ pub use kui_app::testing;
 /// What an app names: `use kui::prelude::*`.
 pub mod prelude {
     // The window (kui-app).
-    pub use kui_app::{RunError, Viewport, WindowOptions, run};
+    pub use kui_app::{CoreWindow, RunError, Viewport, WindowOptions, run};
     // The cells an app's state is made of (kui-core).
     pub use kui_core::cells::{ByPtr, Latest, LatestTx, Local, Shared, SharedTx, Words};
     // The phases' settings, the window's state, its fields that are not
@@ -218,7 +221,8 @@ pub mod prelude {
     pub use kui_records::{Paint, PaletteEntry};
     // The fonts and the styles a label is shaped in (kui-text).
     pub use kui_text::{
-        DeclaredStyles, FontLibrary, FontLibraryBuilder, StyleId, SystemFonts, TextStyle,
+        DeclaredStyles, FontLibrary, FontLibraryBuilder, FontWeight, StyleId, SystemFonts,
+        TextStyle,
     };
     // Geometry and colour (kui-types), the window's size among them.
     pub use kui_types::{Color, Point, Size};
@@ -226,20 +230,23 @@ pub mod prelude {
     // window root that shows one (kui-widgets), and what its view reads
     // through (kui-core's, as `kui::body` names them).
     pub use kui_core::phase::{Rd, lane};
-    pub use kui_widgets::{Component, Root, Ui};
+    pub use kui_widgets::{Component, Next, Root, Ui};
     // The theme a window installs, its handle and the ids, looks and
-    // fixed blocks a component's props keep, and the key button
-    // (kui-widgets).
+    // fixed blocks a component's props keep, and the M1 widgets
+    // (kui-widgets). `State` stays in `kui::body` alone so the two globs
+    // never clash.
     pub use kui_widgets::{
-        AccentBlock, Button, ChromeBlock, Feel, FeelId, Finish, Look, Palette, PaletteId, Scheme,
-        SchemeId, Theme, Themes,
+        AccentBlock, Button, ChromeBlock, Divider, Elevation, Feel, FeelId, FieldLens, FieldState,
+        FieldValue, Finish, GridLayout, InlineText, Label, Look, Palette, PaletteId, Scheme,
+        SchemeId, Scroll, ScrollAxes, ScrollState, Spacer, Surface, Text, TextField, Theme,
+        ThemeState, ThemeWrite, Themes, Toggle, Token, Tracks,
     };
     // The containers a view lays its nodes out in, how they align and fit
     // their children, and a child's place in its parent's layout
     // (kui-core).
     pub use kui_core::layout::{
         Align, Align2, Cross, EdgeInsets, Flex, Main, MainSize, ParentData, SizedBox, Stack,
-        StackFit,
+        StackFit, Track,
     };
 }
 

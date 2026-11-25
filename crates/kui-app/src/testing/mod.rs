@@ -36,8 +36,19 @@ mod floors;
 mod harness;
 pub mod incremental;
 
+pub use drawn::{Drawn, Last, Rec, Seg, Tapped, tap};
 pub use floors::ALLOC_WARM_UP;
 pub use harness::{Env, Harness, Step};
+pub use kui_core::input::{Modifiers, NamedKey};
+pub use kui_counters::alloc::{Counting, Snapshot};
+pub use kui_render::regions::AllocRegion;
+
+/// Global allocator tagged with `kui-render`'s region index so
+/// [`Harness::assert_no_allocs`] separates app, renderer-own, and wgpu
+/// allocations.
+pub const fn counting_allocator() -> Counting {
+    Counting::tagged(kui_render::regions::current_index)
+}
 
 /// Start `device`'s raster worker over `fonts`, as a window of this crate
 /// starts it.
@@ -68,11 +79,21 @@ impl std::fmt::Debug for GlyphWorkerGuard {
     }
 }
 
+fn library_slot() -> &'static Arc<FontLibrary> {
+    static LIBRARY: OnceLock<Arc<FontLibrary>> = OnceLock::new();
+    LIBRARY.get_or_init(|| Arc::new(kui_text::testing::plex_sans()))
+}
+
 /// The process's font library: the bundled IBM Plex Sans alone
 /// ([`kui_text::testing::plex_sans`]), built once.
 pub fn font_library() -> &'static FontLibrary {
-    static LIBRARY: OnceLock<FontLibrary> = OnceLock::new();
-    LIBRARY.get_or_init(kui_text::testing::plex_sans)
+    library_slot()
+}
+
+/// A shared handle to the process's bundled font library ([`font_library`]),
+/// for [`kui_core::phase::TextConfig::new`] and [`Harness::start_glyphs`].
+pub fn shared_font_library() -> Arc<FontLibrary> {
+    Arc::clone(library_slot())
 }
 
 /// The process's GPU device, made once. No adapter is a failure: a test
@@ -97,7 +118,7 @@ pub fn window_config() -> WindowConfig {
         max_lines: 8192,
         max_rows: 256,
         max_segments: 1024,
-        staging_region_bytes: 256 << 10,
+        staging_region_bytes: 2 << 20,
         ..WindowConfig::default()
     }
 }
