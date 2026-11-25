@@ -900,10 +900,19 @@ impl Painter {
             self.stats.paints += 1;
         }
         let len = self.scratch.blocks.len() as u32;
+        if len == 0 && stored_len == 0 && !planted!(self, CutoffNeverFires) {
+            #[cfg(test)]
+            {
+                self.stats.equal += 1;
+            }
+            debug_assert!(self.scratch.open.is_none());
+            return;
+        }
         if len > reserve {
             self.stats.over_reserve += 1;
         }
         if !planted!(self, CutoffNeverFires)
+            && stored_len == len
             && self.store.get(stored, stored_len) == self.scratch.blocks.as_slice()
         {
             #[cfg(test)]
