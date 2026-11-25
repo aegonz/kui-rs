@@ -618,6 +618,12 @@ pub(crate) struct Tree {
     bodies: Vec<Option<Box<dyn Body>>>,
     /// Each node's offset from its parent's origin and committed size.
     rects: Vec<[f32; 4]>,
+    /// Per-node descendant hit-test translation set in `Props` (e.g.
+    /// `(-scroll_x, -scroll_y)` for a scroll container's `child_row`).
+    child_offsets: Vec<[f32; 2]>,
+    /// Bumped whenever any node's `child_offsets` entry changes so
+    /// [`Phases::rehover`] re-tests hover at a stationary pointer.
+    offset_epoch: u64,
     built: Vec<Built>,
     entries: Vec<Entry>,
     /// Each node's dry-query state (only dry queries read it).
@@ -826,6 +832,7 @@ impl Tree {
         if self.bodies.len() <= index {
             self.bodies.resize_with(index + 1, || None);
             self.rects.resize(index + 1, [0.0; 4]);
+            self.child_offsets.resize(index + 1, [0.0; 2]);
             self.built.resize(index + 1, Built::default());
             self.entries.resize(index + 1, Entry::NONE);
             self.dry.resize(index + 1, Dry::default());
@@ -833,6 +840,7 @@ impl Tree {
         }
         self.bodies[index] = Some(body);
         self.rects[index] = [0.0; 4];
+        self.child_offsets[index] = [0.0; 2];
         // A new node in a reused slot has not built, nor been measured.
         self.built[index] = Built::default();
         self.entries[index] = Entry::NONE;
@@ -1015,6 +1023,7 @@ impl Tree {
         for &node in gone.iter() {
             edges.unmount(&self.table, node, visits);
             self.bodies[node.index() as usize] = None;
+            self.child_offsets[node.index() as usize] = [0.0; 2];
             self.hits.gone(node);
         }
         self.work.unmounted();
@@ -1275,6 +1284,8 @@ impl Phases {
             paint: Box::new(Painter::new(config.nodes)),
             bodies: Vec::with_capacity(config.nodes),
             rects: Vec::with_capacity(config.nodes),
+            child_offsets: Vec::with_capacity(config.nodes),
+            offset_epoch: 0,
             built: Vec::with_capacity(config.nodes),
             entries: Vec::with_capacity(config.nodes),
             dry: Vec::with_capacity(config.nodes),
@@ -1549,6 +1560,15 @@ impl Phases {
             rect[1] += origin[1];
         }
         Some(rect)
+    }
+
+    /// `node`'s descendant hit-test offset set by [`PropsCx::set_child_offset`]
+    /// (`[0.0, 0.0]` when none or unmounted).
+    pub fn child_offset(&self, node: NodeId) -> [f32; 2] {
+        if !self.tree.table.contains(node) {
+            return [0.0, 0.0];
+        }
+        self.tree.child_offsets[node.index() as usize]
     }
 
     /// The constraints of `node`'s last commit: `None` before its first,
@@ -2415,6 +2435,8 @@ impl Phases {
                     .node(node)
                     .map(|node| (node.rows(), node.origin_row()))
                     .unwrap_or_default();
+                let idx = node.index() as usize;
+                let size = rect_size(&tree.rects[idx]);
                 body.props(
                     &Rd::new(rows, states, memos, prev, log, node),
                     &mut PropsCx {
@@ -2423,6 +2445,9 @@ impl Phases {
                         full,
                         own,
                         origin,
+                        size,
+                        child_offset: &mut tree.child_offsets[idx],
+                        offset_epoch: &mut tree.offset_epoch,
                     },
                 );
             }
@@ -2631,9 +2656,11 @@ impl Phases {
             // A later round's Build unmounted it: no list names it. Its
             // slot's flag is left to a node mounted there (a mount resets
             // the entry), which has its own place in the list.
-            let Some(parent) = table.node(node).map(NodeRef::parent) else {
+            let Some(node_ref) = table.node(node) else {
                 continue;
             };
+            let parent = node_ref.parent();
+            let has_rows = !node_ref.rows().is_empty();
             let repaint = std::mem::take(&mut entries[index].repaint);
             let end = entries[index].committed.map(|_| rect_size(&rects[index]));
             if start.size == end && !(all && end.is_some()) {
@@ -2650,8 +2677,14 @@ impl Phases {
             resized.push(node);
             dirty(table, work, node, PLACE);
             dirty(table, work, node, PAINT);
+            if has_rows {
+                dirty(table, work, node, PROPS);
+            }
             if let Some(parent) = parent {
                 dirty(table, work, parent, PLACE);
+                if table.node(parent).is_some_and(|p| !p.rows().is_empty()) {
+                    dirty(table, work, parent, PROPS);
+                }
             }
         }
         if all {

@@ -1946,6 +1946,9 @@ pub struct PropsCx<'a> {
     pub(crate) full: bool,
     pub(crate) own: NodeRows,
     pub(crate) origin: Option<PropId>,
+    pub(crate) size: Size,
+    pub(crate) child_offset: &'a mut [f32; 2],
+    pub(crate) offset_epoch: &'a mut u64,
 }
 
 impl PropsCx<'_> {
@@ -1958,6 +1961,41 @@ impl PropsCx<'_> {
     /// are parented to it.
     pub const fn origin_row(&self) -> Option<PropId> {
         self.origin
+    }
+
+    /// The node's committed logical size in points.
+    pub const fn size(&self) -> Size {
+        self.size
+    }
+
+    /// The hit-test coordinate offset currently applied to this node's
+    /// descendants (in logical points; `[0.0, 0.0]` by default).
+    pub const fn child_offset(&self) -> [f32; 2] {
+        *self.child_offset
+    }
+
+    /// Set the coordinate translation applied to this node's descendants
+    /// during hit-testing and event coordinate conversion (for example,
+    /// `(-scroll_x, -scroll_y)` matching a [`kui_records::RowKind::Scroll`]
+    /// child row).
+    ///
+    /// A change bumps the tree's offset epoch so [`super::Phases::rehover`]
+    /// re-tests the hover chain and cursor at the stationary pointer without
+    /// rebuilding layout or hit indexes.
+    pub fn set_child_offset(&mut self, dx: f32, dy: f32) {
+        debug_assert!(
+            dx.is_finite() && dy.is_finite(),
+            "{:?} set non-finite child offset ({dx}, {dy})",
+            self.node
+        );
+        let next = [
+            if dx.is_finite() { dx } else { 0.0 },
+            if dy.is_finite() { dy } else { 0.0 },
+        ];
+        if *self.child_offset != next {
+            *self.child_offset = next;
+            *self.offset_epoch += 1;
+        }
     }
 
     /// The frame's records.

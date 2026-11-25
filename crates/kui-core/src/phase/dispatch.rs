@@ -292,12 +292,14 @@ struct Hop {
     origin: Point,
 }
 
-/// A node on the scan's path, its origin in the window, and where it
-/// stands in its children (the scan's or the index's cursor).
+/// A node on the scan's path, its origin in the window, the translated origin
+/// for its children (`origin + child_offset`), and where it stands in its
+/// children (the scan's or the index's cursor).
 #[derive(Debug, Clone, Copy)]
 struct Level {
     node: NodeId,
     origin: Point,
+    children_origin: Point,
     cursor: Cursor,
 }
 
@@ -373,6 +375,8 @@ pub(super) struct InputState {
     kept: u32,
     /// The tree's restructure count at that keep.
     restructures: u64,
+    /// The tree's child-offset epoch at that keep.
+    offset_epoch: u64,
     /// The node with key focus.
     focus: Option<NodeId>,
     /// The focused node, then its ancestors up to its root, each at its
@@ -429,6 +433,7 @@ impl InputState {
             pressed_by: None,
             kept: 0,
             restructures: 0,
+            offset_epoch: 0,
             focus: None,
             focus_path: Vec::with_capacity(DEPTH),
             asked: Asked::No,
@@ -771,8 +776,15 @@ pub(super) fn inside(
         .then_some(origin)
 }
 
+/// `origin` shifted by `node`'s child hit-test translation.
+fn child_origin(offsets: &[[f32; 2]], node: NodeId, origin: Point) -> Point {
+    let [dx, dy] = offsets[node.index() as usize];
+    Point::new(origin.x + dx, origin.y + dy)
+}
+
 /// `node`, then its ancestors up to its root, each at its origin in the
-/// window (summed from the root down), into `path`.
+/// window (summed from the root down, including ancestors' child offsets),
+/// into `path`.
 fn fill_path(tree: &Tree, node: NodeId, path: &mut Vec<Hop>) {
     path.clear();
     for id in tree.table.ancestors(node) {
@@ -786,6 +798,7 @@ fn fill_path(tree: &Tree, node: NodeId, path: &mut Vec<Hop>) {
     for hop in path.iter_mut().rev() {
         origin = Point::new(origin.x + hop.origin.x, origin.y + hop.origin.y);
         hop.origin = origin;
+        origin = child_origin(&tree.child_offsets, hop.node, origin);
     }
 }
 
@@ -891,13 +904,22 @@ impl Phases {
         }
         self.keep_hits();
         let restructured = self.tree.restructures != self.input.restructures;
-        if self.input.kept == self.number && (!restructured || self.wants_frame()) {
+        let offset_changed = self.tree.offset_epoch != self.input.offset_epoch;
+        if self.input.kept == self.number
+            && (!restructured || self.wants_frame())
+            && !offset_changed
+        {
             return;
         }
         self.input.kept = self.number;
         self.input.restructures = self.tree.restructures;
+        self.input.offset_epoch = self.tree.offset_epoch;
         let rebound = std::mem::take(&mut self.tree.cursor_rebound);
-        if !restructured && self.layout.moved.is_empty() && self.layout.resized.is_empty() {
+        if !restructured
+            && !offset_changed
+            && self.layout.moved.is_empty()
+            && self.layout.resized.is_empty()
+        {
             if rebound {
                 // The chain stands: only its answers may have changed.
                 self.ask_cursor();
@@ -1873,7 +1895,11 @@ impl Phases {
             ..
         } = self;
         let Tree {
-            table, rects, hits, ..
+            table,
+            rects,
+            child_offsets,
+            hits,
+            ..
         } = &*tree;
         let InputState {
             levels,
@@ -1890,17 +1916,27 @@ impl Phases {
         let Some(entry) = table.node(root) else {
             return false;
         };
-        let cursor = hits.cursor(root, entry.children().last(), origin, at, stack);
+        let children_origin = child_origin(child_offsets, root, origin);
+        let cursor = hits.cursor(root, entry.children().last(), children_origin, at, stack);
         levels.push(Level {
             node: root,
             origin,
+            children_origin,
             cursor,
         });
         loop {
             let Some(top) = levels.last_mut() else {
                 return false;
             };
-            let found = hits.next_hit(&mut top.cursor, top.origin, at, table, rects, visits, stack);
+            let found = hits.next_hit(
+                &mut top.cursor,
+                top.children_origin,
+                at,
+                table,
+                rects,
+                visits,
+                stack,
+            );
             let Some((child, origin)) = found else {
                 // Every child passed: the node is the target, or the hit
                 // falls through to the sibling below it.
@@ -1913,10 +1949,12 @@ impl Phases {
             let entry = table.node(child).expect("a child is mounted");
             let last = entry.children().last();
             if last.is_some() || entry.flags().contains(NodeFlags::POINTER) {
-                let cursor = hits.cursor(child, last, origin, at, stack);
+                let children_origin = child_origin(child_offsets, child, origin);
+                let cursor = hits.cursor(child, last, children_origin, at, stack);
                 levels.push(Level {
                     node: child,
                     origin,
+                    children_origin,
                     cursor,
                 });
             }
@@ -1945,15 +1983,20 @@ impl Phases {
         true
     }
 
-    /// `node`'s origin in the window, in the last frame's layout: a walk
-    /// up its parents (the origin when it is not mounted).
+    /// `node`'s origin in the window, in the last frame's layout plus strict
+    /// ancestors' child offsets (the origin when it is not mounted).
     fn origin_of(&self, node: NodeId) -> Point {
         self.tree
             .table
             .ancestors(node)
-            .fold(Point::ZERO, |origin, node| {
-                let [x, y, ..] = self.tree.rects[node.index() as usize];
-                Point::new(origin.x + x, origin.y + y)
+            .fold(Point::ZERO, |origin, id| {
+                let [x, y, ..] = self.tree.rects[id.index() as usize];
+                let [dx, dy] = if id == node {
+                    [0.0, 0.0]
+                } else {
+                    self.tree.child_offsets[id.index() as usize]
+                };
+                Point::new(origin.x + x + dx, origin.y + y + dy)
             })
     }
 

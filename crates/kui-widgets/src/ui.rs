@@ -10,6 +10,7 @@ use kui_core::phase::{Body, Kids, Named};
 
 use crate::container::{Container, GridLayout, Laid, LaidGrid};
 use crate::look::{Look, Themed};
+use crate::scroll::{Scroll, ScrollBody};
 use crate::surface::{Surface, SurfaceBody};
 use crate::widget::Widget;
 use crate::{key, kinds};
@@ -167,6 +168,16 @@ impl<'k> Ui<'k> {
         children: impl FnOnce(&mut Ui<'_>),
     ) -> Option<NodeId> {
         self.next().surface(surface, children)
+    }
+
+    /// A clipped [`Scroll`] viewport wrapping the children `children` names.
+    /// Mounts as a segment root with `rows: 1` and `child_row(0)`, so
+    /// descendants scroll via a single `RowKind::Scroll` write with zero
+    /// record uploads.
+    #[inline(always)]
+    #[track_caller]
+    pub fn scroll(&mut self, scroll: Scroll, children: impl FnOnce(&mut Ui<'_>)) -> Option<NodeId> {
+        self.next().scroll(scroll, children)
     }
 
     /// The next node with explicit key `key` (mixed with the call's site,
@@ -570,6 +581,31 @@ impl Next<'_, '_> {
         let ui = self.ui;
         let node = ui.bind(key, at, spec, props, make, self.data)?;
         let mut nested = Ui::new(ui.kids.nest(node), ui.look);
+        children(&mut nested);
+        Some(node)
+    }
+
+    /// [`Ui::scroll`].
+    #[inline(always)]
+    #[track_caller]
+    pub fn scroll(self, scroll: Scroll, children: impl FnOnce(&mut Ui<'_>)) -> Option<NodeId> {
+        let at = Location::caller();
+        let key = self.key_at(at);
+        let spec = scroll.spec();
+        let ui = self.ui;
+        let look = ui.look;
+        let node = ui.bind(
+            key,
+            at,
+            spec,
+            Themed {
+                widget: scroll,
+                look,
+            },
+            ScrollBody::new,
+            self.data,
+        )?;
+        let mut nested = Ui::new(ui.kids.nest(node), look);
         children(&mut nested);
         Some(node)
     }
