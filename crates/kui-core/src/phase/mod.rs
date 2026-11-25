@@ -779,7 +779,6 @@ const fn walks_no_further(_work: &Work) -> bool {
 /// ([`NodeFlags::PAINTS`]). A node with no segment draws nothing, so its
 /// Paint has nothing to do, and Paint has no other effect: a mark of it is
 /// dropped, and the node never paints.
-#[cfg(any(debug_assertions, feature = "mutants"))]
 #[allow(clippy::inline_always)]
 #[inline(always)]
 const fn paints_lane(flags: NodeFlags, lane: u8) -> bool {
