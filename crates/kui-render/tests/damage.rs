@@ -1329,6 +1329,14 @@ fn content_under_scrolls_a_zoomed_out_hull_rounds_anew_is_cleared_where_it_was()
     // The red quad's old picture, both offsets drawn as a pixel: device x
     // 140 to 150, y 102 to 112.9.
     pair.damaged_holding(&delta, [140, 102, 150, 113], "zoomed out");
+    // On the hull path: the gap between the blue column and the red quad
+    // is damaged too (row by row, the column and the quad would be two
+    // rects with the gap between them).
+    assert!(
+        holds_every_pixel(pair.damaged.damage_rects(), [132, 70, 138, 80]),
+        "zoomed out: not drawn through the hull: {:?}",
+        pair.damaged.damage_rects()
+    );
     delta.reset();
     delta.write_row(PropId::new(1, 0).expect("small"), container(1.0));
     // At 0.999 with no offset: y 99.96 to 110.85.

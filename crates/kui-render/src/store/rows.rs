@@ -28,10 +28,11 @@
 //! by a pixel as text scrolls, and unsnapped glyphs would leave the
 //! sub-pixel position they were drawn for. The local row keeps the precise
 //! offset (the app's cell is not rounded); under a turn, a skew, a mirror
-//! or a scale that differs by axis the offset is kept as written. The rows below compose onto the rounded
-//! world, and their viewports with it. Content inside the scroll that adds
-//! the precise offset back to stay still (a pinned header) is drawn up to
-//! half a device pixel off: pin it outside the Scroll row. Positions are
+//! or a scale that differs by axis the offset is kept as written. The rows
+//! below compose onto the rounded world, and their viewports with it.
+//! Content inside the scroll that adds the precise offset back to stay
+//! still (a pinned header) is drawn up to half a device pixel off: pin it
+//! outside the Scroll row. Positions are
 //! f32: a glyph at the centre of its sub-pixel bin keeps the bin while its
 //! device origin stays under about 2^17 pixels (the f32 step there is
 //! 1/64; one nearer a bin's edge can cross sooner), so content that
@@ -234,20 +235,7 @@ impl Rows {
             self.high as usize
         };
         for index in 0..end {
-            let drawn = self.scroll_drawn[index].map(f32::to_bits);
             let row = self.resolve_one(index);
-            if self.noting
-                && !self.rewritten_at[index]
-                && self.scroll_drawn[index].map(f32::to_bits) != drawn
-            {
-                // A scroll whose offset an ancestor's new map rounds anew
-                // moved its content inside its container though its local
-                // row was kept: a hull over it no longer holds its old
-                // picture. At most once per row between drawn frames:
-                // within the reservation.
-                self.rewritten_at[index] = true;
-                self.rewritten.push(index as u32);
-            }
             if self.whole || row != self.resolved[index] {
                 if self.noting && !self.noted[index] {
                     // At most once per row between drawn frames: within the
@@ -363,9 +351,8 @@ impl Rows {
             clipped |= viewport(&up_row).is_some();
             scrolled |= is_scroll(&up_row);
         }
-        if is_scroll(&row) {
-            self.scroll_drawn[index] = row.affine[2];
-        }
+        // A Scroll row's offset as drawn: as written unless it rounds below.
+        let mut drawn = row.affine[2];
         let mut clip_box = RowResolved::UNCLIPPED_BOX;
         if clipped || scrolled {
             // Top down: each viewport in its parent's world units, and each
@@ -391,11 +378,16 @@ impl Rows {
                 world = match scroll_step(&world, &local) {
                     Some((stepped, moved)) => {
                         if at as usize == index {
-                            self.scroll_drawn[index] = moved;
+                            drawn = moved;
                         }
                         stepped
                     }
-                    None => compose(world, local.affine),
+                    None => {
+                        if at as usize == index {
+                            drawn = local.affine[2];
+                        }
+                        compose(world, local.affine)
+                    }
                 };
             }
             if scrolled {
@@ -404,6 +396,21 @@ impl Rows {
             if !(clip_box[0] <= clip_box[2] && clip_box[1] <= clip_box[3]) {
                 // Nothing shows: an empty box at the first corner.
                 clip_box = [clip_box[0], clip_box[1], clip_box[0], clip_box[1]];
+            }
+        }
+        if is_scroll(&row) {
+            let was = std::mem::replace(&mut self.scroll_drawn[index], drawn);
+            if self.noting
+                && !self.rewritten_at[index]
+                && was.map(f32::to_bits) != drawn.map(f32::to_bits)
+            {
+                // A scroll whose offset an ancestor's new map rounds anew
+                // moved its content inside its container though its local
+                // row was kept: a hull over it no longer holds its old
+                // picture. At most once per row between drawn frames:
+                // within the reservation.
+                self.rewritten_at[index] = true;
+                self.rewritten.push(index as u32);
             }
         }
         RowResolved::new(affine, opacity, RowLocal::NO_CLIP, clip_box)
@@ -459,14 +466,19 @@ fn scroll_step(world: &[[f32; 2]; 3], local: &RowLocal) -> Option<([[f32; 2]; 3]
     let drawn = if x_y == 0.0 && y_x == 0.0 {
         [whole[0] / x_x, whole[1] / y_y]
     } else {
-        let det = x_x * y_y - x_y * y_x;
+        // In f64: the determinant, a scale squared, would overflow f32
+        // past a scale near 1.8e19 and lose its digits to a subnormal
+        // below one near 1e-19.
+        let [a, b, c, d] = [x_x, x_y, y_x, y_y].map(f64::from);
+        let [wx, wy] = whole.map(f64::from);
+        let det = a * d - b * c;
         [
-            (y_y * whole[0] - y_x * whole[1]) / det,
-            (x_x * whole[1] - x_y * whole[0]) / det,
+            ((d * wx - c * wy) / det) as f32,
+            ((a * wy - b * wx) / det) as f32,
         ]
     };
-    // Past f32's range (a scale near 1e-19 or 1e19, or subnormal) the
-    // inverse overflows: the offset is drawn as written there.
+    // Under a subnormal scale the inverse overflows f32: the offset is
+    // drawn as written there.
     if !drawn.iter().all(|v| v.is_finite()) {
         return None;
     }
@@ -682,6 +694,30 @@ mod tests {
         let scroll = rows.local(1).expect("written");
         assert_eq!(rows.drawn_affine(1, scroll), scroll.affine);
         assert_eq!(rows.resolved[1].affine, compose(tiny, scroll.affine));
+        // Tilted scales whose determinant f32 would overflow (2e19) or
+        // round to a subnormal (3e-23): the drawn offset still maps back to
+        // the whole pixels it was drawn at.
+        for (root, offset) in [
+            (
+                [[2.0e19, 1.0e13], [0.0, 2.0e19], [0.0; 2]],
+                [5.0e-18, 0.3e-19],
+            ),
+            (
+                [[3.0e-23, 1.0e-29], [0.0, 3.0e-23], [0.0; 2]],
+                [3.333_333_3e24, 2.0e22],
+            ),
+        ] {
+            let rows = scrolled(root, offset, [0.0; 4]);
+            let scroll = rows.local(1).expect("written");
+            let linear = [root[0], root[1], [0.0; 2]];
+            let whole = compose(linear, scroll.affine)[2].map(f32::round);
+            assert_ne!(whole, compose(linear, scroll.affine)[2], "{root:?}: rounds");
+            let back = compose(linear, rows.drawn_affine(1, scroll))[2];
+            for axis in 0..2 {
+                let miss = (back[axis] - whole[axis]).abs();
+                assert!(miss < 1.0e-3, "{root:?}: {back:?} is not {whole:?}");
+            }
+        }
     }
 
     #[test]
@@ -727,6 +763,48 @@ mod tests {
             2 * ROW_SIZE,
             "-10.6 draws at -11: the scroll and its row"
         );
+    }
+
+    #[test]
+    fn a_scroll_rounded_anew_without_a_write_counts_as_rewritten() {
+        let mut rows = Rows::new(4);
+        rows.set_noting(true);
+        let container = |scale: f32, x: f32| {
+            RowLocal::new(None, RowKind::Affine).with_affine([[scale, 0.0], [0.0, scale], [x, 0.0]])
+        };
+        let scroll = RowLocal::new(Some(at(0)), RowKind::Scroll).with_translation(0.0, 0.5);
+        let mut delta = FrameDelta::new();
+        delta.write_row(id(0), container(1.0, 0.0));
+        delta.write_row(id(1), scroll);
+        delta.write_row(id(2), RowLocal::new(Some(at(1)), RowKind::Opacity));
+        rows.apply(&delta);
+        rows.resolve();
+        rows.drawn();
+        let flagged = |rows: &Rows| (0..3).map(|at| rows.rewritten(at)).collect::<Vec<_>>();
+        // A pan keeps the scroll's drawn offset: only the written row.
+        let mut delta = FrameDelta::new();
+        delta.write_row(id(0), container(1.0, 7.0));
+        rows.apply(&delta);
+        rows.resolve();
+        assert_eq!(flagged(&rows), [true, false, false], "a pan");
+        rows.drawn();
+        assert_eq!(flagged(&rows), [false; 3], "cleared once drawn");
+        // Zoomed out a little: half a point now rounds to none. The scroll
+        // counts as rewritten; the row under it does not.
+        let mut delta = FrameDelta::new();
+        delta.write_row(id(0), container(0.999, 7.0));
+        rows.apply(&delta);
+        rows.resolve();
+        assert_eq!(flagged(&rows), [true, true, false], "zoomed out");
+        rows.drawn();
+        // Written and rounded anew in one frame: noted once.
+        let mut delta = FrameDelta::new();
+        delta.write_row(id(0), container(1.0, 7.0));
+        delta.write_row(id(1), scroll.with_translation(0.0, 0.6));
+        rows.apply(&delta);
+        rows.resolve();
+        assert_eq!(flagged(&rows), [true, true, false], "written and rounded");
+        assert_eq!(rows.rewritten.iter().filter(|&&at| at == 1).count(), 1);
     }
 
     #[test]
