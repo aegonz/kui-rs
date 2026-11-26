@@ -22,7 +22,6 @@ use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 const EXPECTED_WGPU_CORE_PATCH: u32 = 2;
 
@@ -59,32 +58,41 @@ fn copy_dir_all(src: &Path, dst: &Path) {
     }
 }
 
-/// RAII temporary workspace directory cleaned on drop, even on panic.
-struct TempWorkspace {
-    root: PathBuf,
+/// Reset `dir` to a fresh empty directory.
+fn reset_dir(dir: &Path) {
+    if dir.exists() {
+        fs::remove_dir_all(dir).unwrap_or_else(|e| panic!("clean {}: {e}", dir.display()));
+    }
+    fs::create_dir_all(dir).unwrap_or_else(|e| panic!("mkdir {}: {e}", dir.display()));
 }
 
-impl TempWorkspace {
-    fn new(label: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let root =
-            std::env::temp_dir().join(format!("kui-f214-{label}-{}-{id}", std::process::id()));
-        if root.exists() {
-            fs::remove_dir_all(&root).expect("clean stale temp dir");
+/// Fixed scratch directories under `target/tmp/f214-outside/` (V3).
+///
+/// Using deterministic paths instead of per-PID temp directories keeps Cargo's
+/// metadata hashes for the patched and mutated path sources constant across
+/// test runs, so repeated offline runs overwrite the same units in
+/// `target/tmp/f214-outside` instead of growing `deps/` on every PID. The
+/// source subdirs are cleaned on drop while Cargo's reusable `debug/` cache
+/// stays in `target/tmp/f214-outside`.
+struct FixedScratch {
+    dirs: Vec<PathBuf>,
+}
+
+impl FixedScratch {
+    fn new(root: &Path, names: &[&str]) -> Self {
+        let dirs: Vec<PathBuf> = names.iter().map(|name| root.join(name)).collect();
+        for dir in &dirs {
+            reset_dir(dir);
         }
-        fs::create_dir_all(&root).expect("create temp workspace dir");
-        Self { root }
-    }
-
-    fn path(&self) -> &Path {
-        &self.root
+        Self { dirs }
     }
 }
 
-impl Drop for TempWorkspace {
+impl Drop for FixedScratch {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
+        for dir in &self.dirs {
+            let _ = fs::remove_dir_all(dir);
+        }
     }
 }
 
@@ -121,12 +129,11 @@ fn write_outside_crate(dir: &Path, manifest: &str, lib_rs: &str, lock: &str) {
 struct OutsideCtx<'a> {
     kui_root: &'a Path,
     kui_lock: &'a str,
-    scratch: &'a Path,
     target_dir: &'a Path,
 }
 
 fn assert_patched_outside_workspace(ctx: &OutsideCtx<'_>) {
-    let dir = ctx.scratch.join("with-patches");
+    let dir = ctx.target_dir.join("src-patched");
     let kui_crate = toml_path(&ctx.kui_root.join("crates/kui"));
     let vendor_wgpu = toml_path(&ctx.kui_root.join("vendor/wgpu-core"));
     let vendor_cosmic = toml_path(&ctx.kui_root.join("vendor/cosmic-text"));
@@ -183,13 +190,13 @@ pub fn smoke() -> (WindowOptions, Config, Color) {
 
 fn check_wgpu_negative_arm(
     ctx: &OutsideCtx<'_>,
-    crate_dir: &str,
-    vendor_dir: &str,
+    arm_dir: &str,
     pkg_name: &str,
     edit_lib: impl FnOnce(&str, &str) -> String,
 ) -> Output {
     let marker_line = format!("pub const KUI_WGPU_CORE_PATCH: u32 = {EXPECTED_WGPU_CORE_PATCH};");
-    let copied_vendor = ctx.scratch.join(vendor_dir);
+    let base = ctx.target_dir.join(arm_dir);
+    let copied_vendor = base.join("wgpu-core");
     copy_dir_all(&ctx.kui_root.join("vendor/wgpu-core"), &copied_vendor);
     let lib_path = copied_vendor.join("src/lib.rs");
     let orig = fs::read_to_string(&lib_path).expect("read copied wgpu-core lib");
@@ -201,7 +208,7 @@ fn check_wgpu_negative_arm(
     assert_ne!(edited, orig, "{pkg_name}: edit_lib must mutate src/lib.rs");
     fs::write(&lib_path, edited).expect("write mutated wgpu-core lib");
 
-    let dir = ctx.scratch.join(crate_dir);
+    let dir = base.join("crate");
     let kui_render_crate = toml_path(&ctx.kui_root.join("crates/kui-render"));
     let vendor_toml = toml_path(&copied_vendor);
     let manifest = format!(
@@ -231,8 +238,7 @@ wgpu-core = {{ path = "{vendor_toml}" }}
 fn assert_unmarked_wgpu_core_refused(ctx: &OutsideCtx<'_>) {
     let out = check_wgpu_negative_arm(
         ctx,
-        "without-wgpu-marker",
-        "wgpu-core-unmarked",
+        "src-unmarked",
         "outside-unmarked-wgpu",
         |orig, marker_line| {
             let stripped = orig
@@ -261,8 +267,7 @@ fn assert_unmarked_wgpu_core_refused(ctx: &OutsideCtx<'_>) {
 fn assert_stale_wgpu_core_refused(ctx: &OutsideCtx<'_>) {
     let out = check_wgpu_negative_arm(
         ctx,
-        "with-stale-wgpu-patch",
-        "wgpu-core-stale",
+        "src-stale",
         "outside-stale-wgpu",
         |orig, marker_line| {
             orig.replacen(marker_line, "pub const KUI_WGPU_CORE_PATCH: u32 = 1;", 1)
@@ -283,7 +288,8 @@ fn assert_stale_wgpu_core_refused(ctx: &OutsideCtx<'_>) {
 }
 
 fn assert_unpatched_cosmic_text_refused(ctx: &OutsideCtx<'_>) {
-    let copied_vendor = ctx.scratch.join("cosmic-text-unpatched");
+    let base = ctx.target_dir.join("src-cosmic");
+    let copied_vendor = base.join("cosmic-text");
     copy_dir_all(&ctx.kui_root.join("vendor/cosmic-text"), &copied_vendor);
     let system_path = copied_vendor.join("src/font/system.rs");
     let orig = fs::read_to_string(&system_path).expect("read copied cosmic-text system.rs");
@@ -299,7 +305,7 @@ fn assert_unpatched_cosmic_text_refused(ctx: &OutsideCtx<'_>) {
     );
     fs::write(&system_path, stripped).expect("write unpatched cosmic-text system.rs");
 
-    let dir = ctx.scratch.join("without-cosmic-patch");
+    let dir = base.join("crate");
     let kui_text_crate = toml_path(&ctx.kui_root.join("crates/kui-text"));
     let vendor_toml = toml_path(&copied_vendor);
     let manifest = format!(
@@ -379,16 +385,19 @@ fn outside_workspace_compiles_with_patches_and_refuses_unpatched_registry() {
         .expect("canonicalize KUI workspace root");
     let kui_lock = fs::read_to_string(kui_root.join("Cargo.lock")).expect("read KUI Cargo.lock");
 
-    // Reuse a fixed target directory inside the workspace's `target/tmp/` so
-    // repeated test runs stay incremental and workspace cleanup covers it (V3).
+    // Reuse a fixed target directory and fixed deterministic source paths
+    // inside `target/tmp/f214-outside/` so repeated runs overwrite the same
+    // metadata-hashed units instead of growing `deps/` per PID (V3).
     let target_dir = kui_root.join("target/tmp/f214-outside");
     fs::create_dir_all(&target_dir).expect("create target/tmp/f214-outside");
 
-    let scratch = TempWorkspace::new("outside");
+    let _scratch = FixedScratch::new(
+        &target_dir,
+        &["src-patched", "src-unmarked", "src-stale", "src-cosmic"],
+    );
     let ctx = OutsideCtx {
         kui_root: &kui_root,
         kui_lock: &kui_lock,
-        scratch: scratch.path(),
         target_dir: &target_dir,
     };
 

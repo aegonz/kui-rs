@@ -20,9 +20,7 @@
 //! - `tick`: the loop parked and woke for a tick. A sample is the clock
 //!   sample minus the oldest untaken tick's refresh time V(k). The tick
 //!   carries no callback time, so the sample includes the link's own
-//!   delivery: [`LinkLateness::tick_arrival`] says which kind of link it
-//!   is (a view link calls back just after V(k), a CVDisplayLink half a
-//!   period or more later).
+//!   delivery (a view link calls back just after V(k)).
 //! - `busy`: the loop was running when the tick landed, so it took the tick
 //!   when its work ended. A sample is the clock sample minus the oldest
 //!   untaken tick's V(k). It is a diagnostic: it measures the loop's work,
@@ -44,7 +42,7 @@
 
 use std::time::{Duration, Instant};
 
-use crate::vsync::{LinkTick, TickArrival};
+use crate::vsync::LinkTick;
 
 /// Buckets per histogram: 25 µs steps to 0.5 ms (20), 50 µs steps to 1 ms
 /// (10), 100 µs steps to 3 ms (20), 1 ms steps to 17 ms (14), then one
@@ -296,15 +294,14 @@ pub enum TickTaken {
     AfterSample,
 }
 
-/// A window's link lateness: the six histograms, the skip counts and the
-/// link's tick arrival kind. See the module docs.
+/// A window's link lateness: the six histograms and the skip counts. See
+/// the module docs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LinkLateness {
     histograms: [LatenessHistogram; LATENESS_SUMMARIES],
     coalesced: u64,
     undelivered: u64,
     landed_while_busy: u64,
-    tick_arrival: TickArrival,
 }
 
 impl LinkLateness {
@@ -317,14 +314,12 @@ impl LinkLateness {
         coalesced: u64,
         undelivered: u64,
         landed_while_busy: u64,
-        tick_arrival: TickArrival,
     ) -> Self {
         Self {
             histograms,
             coalesced,
             undelivered,
             landed_while_busy,
-            tick_arrival,
         }
     }
 
@@ -385,13 +380,6 @@ impl LinkLateness {
         self.landed_while_busy
     }
 
-    /// When the window's link calls back after V(k): what the `tick`
-    /// histogram includes beside the loop's wake.
-    #[must_use]
-    pub const fn tick_arrival(&self) -> TickArrival {
-        self.tick_arrival
-    }
-
     /// The samples and counts since `earlier`, a summary this one grew
     /// from ([`LatenessHistogram::since`]).
     #[must_use]
@@ -405,7 +393,6 @@ impl LinkLateness {
             landed_while_busy: self
                 .landed_while_busy
                 .saturating_sub(earlier.landed_while_busy),
-            tick_arrival: self.tick_arrival,
         }
     }
 }
@@ -434,11 +421,6 @@ impl LinkLatenessTracker {
         &self.summary
     }
 
-    /// Record the link's tick arrival kind beside the summary.
-    pub const fn set_tick_arrival(&mut self, arrival: TickArrival) {
-        self.summary.tick_arrival = arrival;
-    }
-
     /// The link (re)started: the gap to its next tick is not a skip.
     pub const fn restart(&mut self) {
         self.last = None;
@@ -460,8 +442,9 @@ impl LinkLatenessTracker {
         let period = tick.period.max(Duration::from_nanos(1));
         let mut since_last = 1;
         if let Some(last) = self.last {
-            // Two sources storing at once can store counts out of order;
-            // a count that does not grow reads as one delivery.
+            // A count that does not grow reads as one delivery: two
+            // writers (a test ticking a window by hand beside the link
+            // thread) can store counts out of order.
             since_last = delivered
                 .checked_sub(last.delivered)
                 .filter(|&n| n > 0)

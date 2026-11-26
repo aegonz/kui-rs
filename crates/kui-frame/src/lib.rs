@@ -11,12 +11,11 @@
 //! - [`ActivityPolicy`]: ambient caps and pauses (ADR-047 O1).
 //! - [`VsyncSource`] and the passive [`DeadlineGrid`] fallback, which the
 //!   process link thread ([`link_thread`]) polls; that thread also fires the
-//!   deadlines a frame loop arms. The macOS display links live in
-//!   `vsync::macos`: `ViewDisplayLink` (the primary source) and the shared
-//!   per-display `CvDisplayLink` fallback, chosen by
-//!   `vsync::select_source`. `vsync::macos`, `link_thread::cf_loop` and
-//!   [`qos`] are the only modules that may relax `unsafe_code` (denied
-//!   here, not forbidden).
+//!   deadlines a frame loop arms. The macOS display link lives in
+//!   `vsync::macos` (`ViewDisplayLink`, macOS 14 or later), chosen by
+//!   `vsync::select_source`. `vsync::macos::{host_time, view_link}`,
+//!   `link_thread::cf_loop` and [`qos`] are the only modules that may relax
+//!   `unsafe_code` (denied here, not forbidden).
 //! - [`timings`]: the FrameTimings record types and their stamp clock.
 //! - [`WakeBits`] and [`SeqWords`]: the lock-free hand-offs into a window's
 //!   UI thread, its wake word and the sequence-locked link tick and fired
@@ -41,17 +40,14 @@
 //! The crate depends only on `serde` (the timing records derive
 //! `Serialize`) and, on macOS only, `libc` (thread QoS, [`qos`]), the objc2
 //! 0.6 line (`objc2`, `objc2-foundation`, `objc2-app-kit`,
-//! `objc2-quartz-core`) and `raw-window-handle` 0.6 for the display links.
+//! `objc2-quartz-core`) and `raw-window-handle` 0.6 for the display link.
 //! Nothing that schedules reads a clock except [`SystemClock`], the grid's
-//! `start`, the link thread ([`link_thread`]) and a CVDisplayLink callback
-//! whose `inNow` stamp carries no valid host time, which reads
-//! `host_now_ns` in its place (`vsync::macos::cv_link`). Three more reads
-//! schedule nothing: [`timings::timing_epoch`] reads `Instant::now` once,
-//! for stamps only; `vsync::macos::host_time` reads `CACurrentMediaTime`
+//! `start` and the link thread ([`link_thread`]). Two more reads schedule
+//! nothing: [`timings::timing_epoch`] reads `Instant::now` once, for stamps
+//! only; and `vsync::macos::host_time` reads `CACurrentMediaTime`
 //! (`host_now_ns`) and, in `HostClock::sample`, `Instant::now`, to pair the
-//! two clocks; and each CVDisplayLink callback (`vsync::macos::cv_link`)
-//! reads `Instant::now` to see whether that pair is stale (a view-link tick
-//! compares its own timestamp with the pair's). [`WorkBudget`] reads the
+//! two clocks (a view-link tick compares its own timestamp with the pair's
+//! to see whether it is stale). [`WorkBudget`] reads the
 //! clock its owner hands it (the window loop's injected clock), and
 //! schedules nothing: it tells a step's optional work whether it still
 //! fits. The crate has no feature that changes scheduling. The `testing`
@@ -131,6 +127,6 @@ pub use scheduler::{
     COVERED_INGEST_PERIOD, Decision, FrameScheduler, InputRule, LatchPoint, PacedFrame, Presented,
     Produce, SchedulerConfig, SchedulerEvent, WaitCause,
 };
-pub use vsync::{DeadlineGrid, LinkSink, LinkTick, TickArrival, VsyncKind, VsyncSource};
+pub use vsync::{DeadlineGrid, LinkSink, LinkTick, VsyncKind, VsyncSource};
 #[cfg(feature = "testing")]
 pub use vsync::{LinkScript, ScriptedLink};

@@ -1,12 +1,12 @@
 //! Vsync sources: the BeginFrame trait, source selection ([`select_source`],
 //! [`fallback_after`]), the deadline-grid fallback, the native-rate follower
-//! ([`rate`]) and the macOS display links (`macos`).
+//! ([`rate`]) and the macOS display link (`macos`).
 //!
 //! The grid (`next += T`) serves hidden windows, tests and platforms without
 //! a display link. It is passive: whoever drives it (the process link
 //! thread, `link_thread`) calls `poll` at its `next_deadline`. The macOS
-//! display links are in `vsync::macos` (`ViewDisplayLink`, and the shared
-//! `CvDisplayLink` fallback); [`select_source`] picks one per window.
+//! display link is in `vsync::macos` (`ViewDisplayLink`); [`select_source`]
+//! picks a window's source.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -20,9 +20,8 @@ pub use scripted::{LinkScript, ScriptedLink};
 /// One BeginFrame from a vsync source.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LinkTick {
-    /// V(k): the vsync this tick reports. A callback may arrive after it:
-    /// the view link's about 0.05 ms after, a CVDisplayLink's 0.50 to 0.74
-    /// of a period after ([`TickArrival`]).
+    /// V(k): the vsync this tick reports. A callback arrives just after it:
+    /// the view link's about 0.05 ms after (p50).
     pub timestamp: Instant,
     /// V(k+1): the vsync the next frame should be visible at.
     pub target: Instant,
@@ -64,48 +63,19 @@ pub trait LinkSink: Send + Sync {
     fn deadline(&self, _at: Instant) {}
 }
 
-/// Which kind of source drives a window. Exactly the three V1 sources, as
-/// [`select_source`] and [`fallback_after`] match them; a test's
-/// `ScriptedLink` reports `DeadlineGrid`.
+/// Which kind of source drives a window.
+///
+/// Exactly the two sources, as [`select_source`] and [`fallback_after`]
+/// match them; a test's `ScriptedLink` reports `DeadlineGrid`. Both tick
+/// just after the vsync they report, so a slot whose tick has not come
+/// waits a quarter period for it (the FrameScheduler's tick grace).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VsyncKind {
-    /// `NSView.displayLink` (macOS 14+), the primary source.
+    /// `NSView.displayLink` (macOS 14+): every visible window's on macOS.
     ViewDisplayLink,
-    /// CVDisplayLink, the fallback before macOS 14 or when the view link fails.
-    CvDisplayLink,
-    /// A `next += T` deadline grid: hidden windows, tests and other platforms.
+    /// A `next += T` deadline grid: hidden windows, tests, other platforms,
+    /// and a window whose view link cannot be made.
     DeadlineGrid,
-}
-
-/// When a source's ticks reach the window, measured from the vsync each one
-/// reports (V(k)).
-///
-/// [`VsyncKind::tick_arrival`] gives each kind's, and the host passes it to
-/// the window's [`FrameScheduler`](crate::FrameScheduler)
-/// (`set_tick_arrival`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum TickArrival {
-    /// Just after V(k): the view link (p50 0.055 ms after it) and the grid.
-    /// A slot whose tick has not come waits a quarter period for it, so a
-    /// tick starts its own frame and the timer only backs it up.
-    #[default]
-    Punctual,
-    /// Well after V(k), on every tick: a CVDisplayLink callback runs 0.50 to
-    /// 0.74 of a period after the vsync it reports (macOS 27, the 120 Hz
-    /// panel). Waiting for it would only start each frame later, so a slot
-    /// starts at its extrapolated V(k), and the tick re-anchors the grid and
-    /// claims the frame already made.
-    Late,
-}
-
-impl VsyncKind {
-    /// When this kind's ticks arrive. Only CVDisplayLink's are late.
-    pub const fn tick_arrival(self) -> TickArrival {
-        match self {
-            Self::CvDisplayLink => TickArrival::Late,
-            Self::ViewDisplayLink | Self::DeadlineGrid => TickArrival::Punctual,
-        }
-    }
 }
 
 /// A BeginFrame source. The FrameScheduler asks for it through
@@ -115,26 +85,21 @@ pub trait VsyncSource: Send {
     fn start(&mut self);
     /// Stop delivering ticks. Idempotent.
     ///
-    /// The grid and the CV link deliver no tick after it returns. A source
-    /// that ticks from an OS callback on another thread may only ask that
-    /// thread to pause (the view link does): a callback already in flight
-    /// or already due there can still tick the sink after `stop` returns,
-    /// and none does once the pause applies. Every source keeps its sink
+    /// The grid delivers no tick after it returns. A source that ticks from
+    /// an OS callback on another thread may only ask that thread to pause
+    /// (the view link does): a callback already in flight or already due
+    /// there can still tick the sink after `stop` returns, and none does
+    /// once the pause applies. Every source keeps its sink
     /// alive until it is dropped, so a late tick always finds its sink.
     fn stop(&mut self);
     /// Whether ticks are being delivered.
     fn is_running(&self) -> bool;
-    /// The source's kind, fixed for its lifetime: a retarget or a period
-    /// change keeps it. [`LinkThread::register`](crate::link_thread::LinkThread::register)
-    /// reads it once, and the window's [`FrameScheduler`](crate::FrameScheduler)
-    /// paces its slots by the arrival it implies
-    /// ([`VsyncKind::tick_arrival`]), so a source that changed kind would
-    /// leave its window pacing for the wrong arrival.
+    /// The source's kind, fixed for its lifetime: a period change keeps it.
     fn kind(&self) -> VsyncKind;
 
     /// When the link thread must next call [`Self::poll`], for a source it
     /// drives by deadline (the grid). `None` for a stopped source and for
-    /// one that ticks from an OS callback (the display links).
+    /// one that ticks from an OS callback (the view link).
     fn next_deadline(&self) -> Option<Instant> {
         None
     }
@@ -285,8 +250,6 @@ pub enum LinkError {
     Unsupported,
     /// The source must be created on the main thread.
     NotMainThread,
-    /// The OS refused to create or configure the source (its status code).
-    CreateFailed(i32),
 }
 
 impl std::fmt::Display for LinkError {
@@ -294,7 +257,6 @@ impl std::fmt::Display for LinkError {
         match self {
             Self::Unsupported => f.write_str("vsync source unsupported on this platform or OS"),
             Self::NotMainThread => f.write_str("vsync source must be created on the main thread"),
-            Self::CreateFailed(status) => write!(f, "vsync source creation failed ({status})"),
         }
     }
 }
@@ -306,8 +268,6 @@ impl std::error::Error for LinkError {}
 pub struct VsyncCaps {
     /// `NSView.displayLink` exists (macOS 14 or later).
     pub view_link: bool,
-    /// CVDisplayLink exists (macOS).
-    pub cv_link: bool,
     /// The window is on screen; hidden windows use the deadline grid.
     pub visible: bool,
     /// A devtools override (`KUI_FORCE_VSYNC`), tried first.
@@ -319,7 +279,6 @@ impl VsyncCaps {
     pub fn detect(visible: bool) -> Self {
         Self {
             view_link: view_link_available(),
-            cv_link: cfg!(target_os = "macos"),
             visible,
             forced: None,
         }
@@ -338,19 +297,14 @@ const fn view_link_available() -> bool {
 
 /// The preferred source for a window.
 ///
-/// The NSView link on macOS 14+, then CVDisplayLink, then the deadline
-/// grid. A hidden window always gets the grid; a forced kind wins.
+/// The NSView link on macOS 14+, else the deadline grid. A hidden window
+/// always gets the grid; a forced kind wins.
 pub fn select_source(caps: VsyncCaps) -> VsyncKind {
     if let Some(kind) = caps.forced {
         return kind;
     }
-    if !caps.visible {
-        return VsyncKind::DeadlineGrid;
-    }
-    if caps.view_link {
+    if caps.visible && caps.view_link {
         VsyncKind::ViewDisplayLink
-    } else if caps.cv_link {
-        VsyncKind::CvDisplayLink
     } else {
         VsyncKind::DeadlineGrid
     }
@@ -361,8 +315,7 @@ pub fn select_source(caps: VsyncCaps) -> VsyncKind {
 /// `None` after the grid, which cannot fail.
 pub const fn fallback_after(kind: VsyncKind) -> Option<VsyncKind> {
     match kind {
-        VsyncKind::ViewDisplayLink => Some(VsyncKind::CvDisplayLink),
-        VsyncKind::CvDisplayLink => Some(VsyncKind::DeadlineGrid),
+        VsyncKind::ViewDisplayLink => Some(VsyncKind::DeadlineGrid),
         VsyncKind::DeadlineGrid => None,
     }
 }
@@ -538,7 +491,6 @@ mod selection_tests {
 
     const ALL: VsyncCaps = VsyncCaps {
         view_link: true,
-        cv_link: true,
         visible: true,
         forced: None,
     };
@@ -548,20 +500,11 @@ mod selection_tests {
         assert_eq!(select_source(ALL), VsyncKind::ViewDisplayLink);
     }
 
+    /// Other platforms, and an app built for a macOS below 14 running there.
     #[test]
-    fn before_macos_14_the_cv_link_is_chosen() {
+    fn without_the_view_link_a_window_gets_the_deadline_grid() {
         let caps = VsyncCaps {
             view_link: false,
-            ..ALL
-        };
-        assert_eq!(select_source(caps), VsyncKind::CvDisplayLink);
-    }
-
-    #[test]
-    fn other_platforms_use_the_deadline_grid() {
-        let caps = VsyncCaps {
-            view_link: false,
-            cv_link: false,
             ..ALL
         };
         assert_eq!(select_source(caps), VsyncKind::DeadlineGrid);
@@ -578,11 +521,6 @@ mod selection_tests {
 
     #[test]
     fn a_forced_kind_wins() {
-        let cv = VsyncCaps {
-            forced: Some(VsyncKind::CvDisplayLink),
-            ..ALL
-        };
-        assert_eq!(select_source(cv), VsyncKind::CvDisplayLink);
         let grid = VsyncCaps {
             forced: Some(VsyncKind::DeadlineGrid),
             ..ALL
@@ -602,13 +540,9 @@ mod selection_tests {
     }
 
     #[test]
-    fn failures_fall_back_view_then_cv_then_grid() {
+    fn a_failed_view_link_falls_back_to_the_grid() {
         assert_eq!(
             fallback_after(VsyncKind::ViewDisplayLink),
-            Some(VsyncKind::CvDisplayLink)
-        );
-        assert_eq!(
-            fallback_after(VsyncKind::CvDisplayLink),
             Some(VsyncKind::DeadlineGrid)
         );
         assert_eq!(
@@ -621,7 +555,6 @@ mod selection_tests {
     #[test]
     fn detection_matches_the_platform() {
         let caps = VsyncCaps::detect(true);
-        assert_eq!(caps.cv_link, cfg!(target_os = "macos"));
         assert!(caps.visible);
         assert_eq!(caps.forced, None);
         assert!(

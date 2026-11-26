@@ -59,7 +59,7 @@ use kui_host::app::event_clock::EventClock;
 use kui_host::app::host_calls::{HostCallCell, HostCallSink, make_owed_host_calls};
 use kui_host::app::translate::InputTranslator;
 use kui_host::app::ui_thread::{UI_THREAD_EXIT_TIMEOUT, UiThread, UiThreadExit, UiThreadHandle};
-use kui_host::app::vsync_select::{DisplayFollower, WindowVsync, window_vsync_source};
+use kui_host::app::vsync_select::window_vsync_source;
 use kui_host::app::wake::WakeSlot;
 use kui_host::app::window_loop::{Present, UiCore, WindowLoop, WindowLoopParts};
 use kui_host::event::{
@@ -286,9 +286,6 @@ struct Open {
     /// Joined or detached by [`App::close`], which takes the `Open`.
     thread: UiThreadHandle,
     translator: InputTranslator,
-    /// Keeps a CoreVideo link on the window's display; the view link needs
-    /// none.
-    follower: Option<DisplayFollower>,
     /// The display and max drawable size the loop was last given.
     display: Option<DisplayTarget>,
     /// The presentation the loop was last given.
@@ -434,8 +431,7 @@ impl App {
         let period = period(&window);
         // The window shows after the loop starts, before its first frame:
         // it gets the view's display link, not a hidden window's grid.
-        let WindowVsync { source, follower } =
-            window_vsync_source(&window, period, Arc::clone(&wake) as _, true);
+        let source = window_vsync_source(&window, period, Arc::clone(&wake) as _, true);
         let link = LinkThread::global().register(source, Arc::clone(&wake) as _);
         let first = viewport(window.inner_size(), scale);
         let mut drawing = Drawing::with_max_size(&self.shared, renderer, first, max_drawable_px);
@@ -504,7 +500,6 @@ impl App {
             window,
             events,
             thread,
-            follower,
             display: display_target,
             presentation: WindowPresentation::Windowed,
             scale,
@@ -617,13 +612,9 @@ impl Open {
         }
     }
 
-    /// Keep a CoreVideo link on the window's display, and give the loop
-    /// `DisplayChanged` whenever the display, its rate/kind, or its maximum
-    /// drawable pixel size changed (R4 ask 2).
+    /// Give the loop `DisplayChanged` whenever the display, its rate/kind, or
+    /// its maximum drawable pixel size changed (R4 ask 2).
     fn follow_display(&mut self) {
-        if let Some(follower) = &self.follower {
-            follower.follow(&self.window);
-        }
         if let Some(event) = DisplayTarget::update(&mut self.display, display_target(&self.window))
         {
             self.send(event);

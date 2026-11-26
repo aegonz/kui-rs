@@ -1,21 +1,19 @@
-//! macOS vsync sources (V1-D05).
+//! macOS vsync source (V1-D05): `NSView.displayLink`, macOS 14 or later.
+//! The deadline grid takes a window whose view link fails.
 //!
-//! `NSView.displayLink` is the primary source and CVDisplayLink the
-//! fallback. This module and `link_thread::cf_loop` are kui-frame's only
-//! code on the objc2 0.6 line, apart from the macOS-version check in
-//! `vsync.rs` (`view_link_available`, which uses its `available!` macro, and
-//! the test of it). None of it shares a type with winit's 0.5 line: the
+//! This module and `link_thread::cf_loop` are kui-frame's only code on the
+//! objc2 0.6 line, apart from the macOS-version check in `vsync.rs`
+//! (`view_link_available`, which uses its `available!` macro, and the test
+//! of it). None of it shares a type with winit's 0.5 line: the
 //! NSView arrives as the raw pointer inside a borrowed raw-window-handle 0.6
 //! `WindowHandle`, and is dereferenced only on the main thread.
 
-mod cv_link;
 pub mod host_time;
 mod view_link;
 
-pub use cv_link::{CvDisplayLink, CvRetarget};
 pub use view_link::{DELIVERY, Delivery, ViewDisplayLink};
 
-/// Start and stop bookkeeping shared by both links.
+/// The view link's start and stop bookkeeping.
 ///
 /// Not to be confused with the `link_thread::LinkControl` trait, which the
 /// window task drives; the link thread calls `VsyncSource::start` and

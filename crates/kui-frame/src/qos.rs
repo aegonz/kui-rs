@@ -1,13 +1,12 @@
 //! Thread QoS for KUI's frame threads (ADR-047 rule 6).
 //!
-//! The render thread (V1-D16) and the display-link threads (`kui-link`, the
-//! run loop `kui-link-rl` and the CVDisplayLink control thread `kui-cv-ctl`)
-//! run at user-interactive QoS, the class of the main thread and Core
-//! Animation, so the scheduler does not park them behind background work
-//! while a frame is due. macOS applies the class to the calling thread only,
-//! so each thread calls [`set_current_thread_user_interactive`] as its first
-//! action. A failure is counted ([`failure_count`]); `WindowTimings::qos_ok`
-//! reports it.
+//! The render thread (V1-D16) and the display-link threads (`kui-link` and
+//! the run loop `kui-link-rl`) run at user-interactive QoS, the class of
+//! the main thread and Core Animation, so the scheduler does not park them
+//! behind background work while a frame is due. macOS applies the class to
+//! the calling thread only, so each thread calls
+//! [`set_current_thread_user_interactive`] as its first action. A failure
+//! is counted ([`failure_count`]); `WindowTimings::qos_ok` reports it.
 //!
 //! Worker threads whose work a user waits on, but which never run a frame
 //! (the pipeline prewarm worker and its builder threads), run one class
