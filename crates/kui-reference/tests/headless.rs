@@ -1,10 +1,13 @@
 //! M1 exit proofs for the reference app (`RA0`), driven headless through
 //! `kui::testing`:
-//! - Exit #2a: `100_000` (`10^5`)-op deterministic scripted driver (counter
-//!   clicks, wheel + trackpad momentum over 1,000 labels, Latin typing +
-//!   Backspace/Delete/arrows/Home/End/Shift-selection/`Cmd+A`, `Tab`/`Shift+Tab`,
-//!   Enter + button submit, and live resizes) proving incremental == fresh on
-//!   both `Tapped.drawn` and rendered `Harness::pixels()`.
+//! - Exit #2a: `100_000` (`10^5`)-op deterministic scripted driver (1..=3 ops
+//!   per step, ~0.3% resizes held out for >= 16 frames before every checkpoint,
+//!   counter clicks, wheel and trackpad momentum over 1,000 labels, Latin typing
+//!   with Backspace/Delete/arrows/Home/End/Shift-selection/`Cmd+A`, `Tab`/`Shift+Tab`,
+//!   Enter and button submit, and live resizes) proving incremental == fresh on
+//!   `Tapped.drawn` every 1,000 ops and rendered `Harness::pixels()` every
+//!   25,000 ops, while asserting non-FULL deltas and partial damaged draws
+//!   dominate.
 //! - Exit #2c: idle window does no work initially and after all interactions
 //!   (`assert_idle(120)`).
 //! - Exit #2d: exact scroll viewport clipping at `1x` and `2x` (`0` exterior
@@ -12,19 +15,19 @@
 //! - ADR-027 size boundary: typing 120 characters into either `TextField` runs
 //!   `0` `Measure` and `0` `Place` visits anywhere in `RA0`.
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use kui::core::node::{NodeFlags, NodeId, NodeKind};
+use common::{ScreenWidgets, collect_window_rects, locate_widgets, snapshot, spawn_app};
+use kui::core::node::NodeId;
 use kui::core::phase::{BUILD, MEASURE, PLACE};
 use kui::prelude::*;
-use kui::testing::{Env, Harness, Modifiers, NamedKey, Tapped, shared_font_library, tap};
+use kui::testing::{Env, Harness, Modifiers, NamedKey, Tapped, shared_font_library};
 use kui::types::srgb_to_linear;
-use kui_reference::{
-    AppHandles, AppSnapshot, AppStyles, DECK, WINDOW_SIZE, options, options_with_fonts, root,
-    setup, setup_snapshot, snapshot,
-};
+use kui_reference::{AppHandles, DECK, WINDOW_SIZE, options_system};
 
 /// Serialize tests that start the shared GPU device's single glyph raster
 /// worker (`Harness::start_glyphs`).
@@ -33,129 +36,22 @@ fn glyph_lock() -> std::sync::MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-#[derive(Debug, Clone, Copy)]
-struct RectPts {
-    x0: f32,
-    y0: f32,
-    x1: f32,
-    y1: f32,
-}
-
-impl RectPts {
-    fn center(self) -> (f32, f32) {
-        (
-            f32::midpoint(self.x0, self.x1),
-            f32::midpoint(self.y0, self.y1),
-        )
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-struct ScreenWidgets {
-    inc_btn: (NodeId, RectPts),
-    symbol_field: (NodeId, RectPts),
-    note_field: (NodeId, RectPts),
-    submit_btn: (NodeId, RectPts),
-    scroll_vp: (NodeId, RectPts),
-}
-
-/// Walk the live node tree in tree order and compute each node's window-space
-/// rect `[x0, y0, x1, y1]` in logical points.
-fn collect_window_rects(harness: &Harness) -> Vec<(NodeId, NodeKind, NodeFlags, RectPts)> {
-    let phases = harness.core().phases();
-    let nodes = phases.nodes();
-    let mut out = Vec::new();
-    fn visit(
-        phases: &kui::core::phase::Phases,
-        id: NodeId,
-        parent_origin: [f32; 2],
-        out: &mut Vec<(NodeId, NodeKind, NodeFlags, RectPts)>,
-    ) {
-        let Some(node) = phases.nodes().node(id) else {
-            return;
-        };
-        let [rx, ry, rw, rh] = phases.rect(id).unwrap_or([0.0; 4]);
-        let x0 = parent_origin[0] + rx;
-        let y0 = parent_origin[1] + ry;
-        out.push((
-            id,
-            node.kind(),
-            node.flags(),
-            RectPts {
-                x0,
-                y0,
-                x1: x0 + rw,
-                y1: y0 + rh,
-            },
-        ));
-        let [ox, oy] = phases.child_offset(id);
-        let child_origin = [x0 + ox, y0 + oy];
-        if let Some(children) = phases.nodes().children(id) {
-            for c in children {
-                visit(phases, c, child_origin, out);
-            }
-        }
-    }
-    visit(phases, harness.root(), [0.0, 0.0], &mut out);
-    assert!(!nodes.is_empty());
-    out
-}
-
-fn locate_widgets(harness: &Harness) -> ScreenWidgets {
-    let all = collect_window_rects(harness);
-    let focusables: Vec<(NodeId, RectPts)> = all
-        .iter()
-        .filter(|(_, _, flags, _)| flags.contains(NodeFlags::FOCUSABLE))
-        .map(|&(id, _, _, rect)| (id, rect))
-        .collect();
-    assert_eq!(
-        focusables.len(),
-        4,
-        "RA0 has exactly 4 focusable controls (Increment, Symbol, Note, Submit)"
-    );
-    let scroll_vp = all
-        .iter()
-        .find(|(_, _, flags, _)| flags.contains(NodeFlags::SCROLLS_Y))
-        .map(|&(id, _, _, rect)| (id, rect))
-        .expect("RA0 has a vertical Scroll viewport");
-    ScreenWidgets {
-        inc_btn: focusables[0],
-        symbol_field: focusables[1],
-        note_field: focusables[2],
-        submit_btn: focusables[3],
-        scroll_vp,
-    }
-}
-
-fn spawn_app(
-    env: Env,
-    snap: Option<&AppSnapshot>,
-) -> (Harness, AppHandles, AppStyles, Arc<Mutex<Tapped>>) {
-    let fonts = shared_font_library();
-    let (opts, styles) = options_with_fonts(Arc::clone(&fonts));
-    let tapped = Arc::new(Mutex::new(Tapped::default()));
-    let mut handles: Option<AppHandles> = None;
-    let harness = Harness::tapped_with_setup(
-        env.with_background(DECK),
-        opts.config,
-        root(styles),
-        |window| {
-            handles = Some(match snap {
-                Some(s) => setup_snapshot(window, s),
-                None => setup(window),
-            });
-        },
-        tap(&tapped),
-    );
-    (harness, handles.expect("setup ran"), styles, tapped)
-}
-
 #[test]
 fn the_window_and_its_clear_are_the_deck() {
-    let opts = options();
+    let (opts, _styles) = options_system();
     assert!(opts.resizable, "M1 window must be resizable");
     assert_eq!(opts.size, WINDOW_SIZE);
     assert_eq!(opts.background, DECK);
+    assert_eq!(
+        DECK,
+        Scheme::DARK_TITANIUM.layer_background(),
+        "DECK must match Scheme::DARK_TITANIUM's Token::Bg layer background"
+    );
+    assert_eq!(
+        PaletteEntry::from_color(DECK),
+        Scheme::DARK_TITANIUM.entries()[Token::Bg as usize],
+        "DECK linear clear entry must match Scheme::DARK_TITANIUM[Token::Bg]"
+    );
     let [r, g, b, _] = DECK.to_f32();
     let deck = [r, g, b].map(|c| f64::from(srgb_to_linear(c)));
     let clear = opts.renderer.clear;
@@ -313,7 +209,6 @@ fn adr027_size_boundary_typing_relayouts_nothing() {
     let (mut harness, handles, _, _) = spawn_app(env, None);
     let w = locate_widgets(&harness);
 
-    // Focus Symbol via click and settle so initial layout is committed.
     let (sx, sy) = w.symbol_field.1.center();
     harness.pointer_click(sx, sy);
     harness.step();
@@ -400,6 +295,8 @@ struct DriverStats {
     tabs: u32,
     submits: u32,
     resizes: u32,
+    full_deltas: u64,
+    non_full_deltas: u64,
 }
 
 fn next_u64(rng: &mut u64) -> u64 {
@@ -416,6 +313,7 @@ fn assert_incremental_matches_fresh(
     handles: AppHandles,
     inc_tapped: &Arc<Mutex<Tapped>>,
     checkpoint: usize,
+    check_pixels: bool,
 ) {
     // Move pointer to neutral deck corner to clear transient hover before
     // comparing incremental against a fresh window, and place focus on a
@@ -423,10 +321,12 @@ fn assert_incremental_matches_fresh(
     harness.pointer_move(2.0, 2.0);
     harness.key_named(NamedKey::Tab, Modifiers::NONE);
     harness.step();
-    assert!(
-        harness.wait_for_glyphs(Duration::from_secs(5)),
-        "checkpoint {checkpoint}: incremental glyphs failed to land"
-    );
+    if check_pixels {
+        assert!(
+            harness.wait_for_glyphs(Duration::from_secs(5)),
+            "checkpoint {checkpoint}: incremental glyphs failed to land"
+        );
+    }
 
     let snap = snapshot(harness.core_mut(), handles);
     let viewport = harness.core().viewport();
@@ -441,10 +341,12 @@ fn assert_incremental_matches_fresh(
     .position(|&id| Some(id) == harness.core().phases().focused())
     .expect("Tab left focus on one of the 4 controls");
 
-    let fresh_env = Env::PANEL
+    let mut fresh_env = Env::PANEL
         .with_viewport(viewport)
-        .with_max_drawable_px(Some((viewport.width.max(1600), viewport.height.max(1000))))
-        .with_pixels();
+        .with_max_drawable_px(Some((viewport.width.max(1600), viewport.height.max(1000))));
+    if check_pixels {
+        fresh_env = fresh_env.with_pixels();
+    }
     let (mut fresh, _, _, fresh_tapped) = spawn_app(fresh_env, Some(&snap));
     // Replay the exact same Tab focus count on fresh and park pointer at (2, 2).
     for _ in 0..=focus_slot {
@@ -452,10 +354,12 @@ fn assert_incremental_matches_fresh(
     }
     fresh.pointer_move(2.0, 2.0);
     fresh.step();
-    assert!(
-        fresh.wait_for_glyphs(Duration::from_secs(5)),
-        "checkpoint {checkpoint}: fresh glyphs failed to land"
-    );
+    if check_pixels {
+        assert!(
+            fresh.wait_for_glyphs(Duration::from_secs(5)),
+            "checkpoint {checkpoint}: fresh glyphs failed to land"
+        );
+    }
 
     let inc_drawn = inc_tapped
         .lock()
@@ -470,62 +374,70 @@ fn assert_incremental_matches_fresh(
     if let Err(err) = inc_drawn.check_equivalent(&fresh_drawn) {
         panic!("checkpoint {checkpoint}: incremental Drawn != fresh Drawn: {err}");
     }
-    let inc_px = harness.pixels();
-    let fresh_px = fresh.pixels();
-    assert_eq!(
-        inc_px.len(),
-        fresh_px.len(),
-        "checkpoint {checkpoint}: pixel buffer size mismatch"
-    );
-    assert!(
-        inc_px == fresh_px,
-        "checkpoint {checkpoint}: incremental pixels != fresh pixels at {}x{}@{}x",
-        viewport.width,
-        viewport.height,
-        viewport.scale
-    );
+    if check_pixels {
+        let inc_px = harness.pixels();
+        let fresh_px = fresh.pixels();
+        assert_eq!(
+            inc_px.len(),
+            fresh_px.len(),
+            "checkpoint {checkpoint}: pixel buffer size mismatch"
+        );
+        assert!(
+            inc_px == fresh_px,
+            "checkpoint {checkpoint}: incremental pixels != fresh pixels at {}x{}@{}x",
+            viewport.width,
+            viewport.height,
+            viewport.scale
+        );
+    }
 }
 
+/// Dispatch one scripted op and return whether it resized the window.
 fn dispatch_random_op(
     harness: &Harness,
     w: ScreenWidgets,
     rng: &mut u64,
     seq_id: &mut u64,
+    allow_resize: bool,
     stats: &mut DriverStats,
-) -> usize {
+) -> bool {
     const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 -./";
     const SIZES: [(u32, u32); 5] = [
         (960, 640),
-        (1280, 800),
-        (1440, 900),
+        (1040, 700),
         (1080, 720),
-        (1180, 760),
+        (1120, 740),
+        (1280, 800),
     ];
 
     let (ix, iy) = w.inc_btn.1.center();
     let (bx, by) = w.submit_btn.1.center();
     let (vx, vy) = w.scroll_vp.1.center();
-    match next_u64(rng) % 100 {
-        0..=11 => {
+    let pick = next_u64(rng) % 1000;
+    if allow_resize && pick < 3 {
+        let (rw, rh) = SIZES[(next_u64(rng) as usize) % SIZES.len()];
+        harness.resize(rw, rh);
+        stats.resizes += 1;
+        return true;
+    }
+    match pick % 100 {
+        0..=14 => {
             harness.pointer_click(ix, iy);
             stats.clicks += 1;
-            3
         }
-        12..=23 => {
+        15..=22 => {
             let dy = if (next_u64(rng) & 1) == 0 { -2.0 } else { 1.5 };
             harness.pointer_move(vx, vy);
             harness.wheel_lines(vx, vy, 0.0, dy);
             stats.wheel_lines += 1;
-            2
         }
-        24..=35 => {
+        23..=30 => {
             let dy = ((next_u64(rng) % 90) as f64 - 45.0) + 0.25;
             harness.pointer_move(vx, vy);
             harness.wheel_pixels(vx, vy, 0.0, dy);
             stats.wheel_pixels += 1;
-            2
         }
-        36..=43 => {
+        31..=38 => {
             let dir = if (next_u64(rng) & 1) == 0 { -1.0 } else { 1.0 };
             harness.pointer_move(vx, vy);
             harness.wheel_sequence(
@@ -537,15 +449,13 @@ fn dispatch_random_op(
             );
             *seq_id += 1;
             stats.momentum += 1;
-            7
         }
-        44..=67 => {
+        39..=66 => {
             let ch = ALPHABET[(next_u64(rng) as usize) % ALPHABET.len()] as char;
             harness.key_char(ch, Modifiers::NONE);
             stats.typed += 1;
-            2
         }
-        68..=83 => {
+        67..=83 => {
             match next_u64(rng) % 9 {
                 0 => harness.key_named(NamedKey::Backspace, Modifiers::NONE),
                 1 => harness.key_named(NamedKey::Delete, Modifiers::NONE),
@@ -558,9 +468,8 @@ fn dispatch_random_op(
                 _ => harness.key_char('a', Modifiers::SUPER),
             }
             stats.edits += 1;
-            2
         }
-        84..=92 => {
+        84..=93 => {
             let mods = if next_u64(rng).is_multiple_of(3) {
                 Modifiers::SHIFT
             } else {
@@ -568,40 +477,34 @@ fn dispatch_random_op(
             };
             harness.key_named(NamedKey::Tab, mods);
             stats.tabs += 1;
-            2
         }
-        93..=96 => {
+        _ => {
             stats.submits += 1;
             if (next_u64(rng) & 1) == 0 {
                 harness.key_named(NamedKey::Enter, Modifiers::NONE);
-                2
             } else {
                 harness.pointer_click(bx, by);
-                3
             }
         }
-        _ => {
-            let (rw, rh) = SIZES[(next_u64(rng) as usize) % SIZES.len()];
-            harness.resize(rw, rh);
-            stats.resizes += 1;
-            1
-        }
     }
+    false
 }
 
 #[test]
 fn scripted_100k_ops_incremental_equals_fresh() {
     const TOTAL_OPS: usize = 100_000;
-    // Stay strictly under kui-host's MAX_EVENTS_PER_FRAME (64) per step so no
-    // events spill across frames and the bounded channel never fills.
-    const MAX_BATCH_EVENTS: usize = 52;
+    const DRAWN_CHECKPOINT: usize = 1_000;
+    const PIXEL_CHECKPOINT: usize = 25_000;
+    // Hold out resizes for >= 16 non-resize frames (at max 3 ops/frame => 48 ops)
+    // before every checkpoint so checkpoints validate long incremental streaks.
+    const RESIZE_HOLDOUT_OPS: usize = 48;
 
     let _guard = glyph_lock();
     let fonts = shared_font_library();
     let env = Env::PANEL
         .with_viewport(Viewport {
-            width: 1280,
-            height: 800,
+            width: 1080,
+            height: 720,
             scale: 1.0,
         })
         .with_max_drawable_px(Some((1600, 1000)))
@@ -609,37 +512,107 @@ fn scripted_100k_ops_incremental_equals_fresh() {
     let (mut harness, handles, _, inc_tapped) = spawn_app(env, None);
     assert!(harness.start_glyphs(&fonts), "start shared glyph worker");
     assert!(harness.wait_for_glyphs(Duration::from_secs(5)));
+    let _ = inc_tapped
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
 
     let mut rng: u64 = 0x51a7_c0de_f00d_2026;
     let mut seq_id: u64 = 1;
     let mut stats = DriverStats::default();
     let mut ops_done: usize = 0;
-    let mut next_checkpoint: usize = 25_000;
+    let mut next_checkpoint: usize = DRAWN_CHECKPOINT;
+    let mut widgets = locate_widgets(&harness);
+    let mut frames_since_resize: u32 = 0;
 
     while ops_done < TOTAL_OPS {
-        let w = locate_widgets(&harness);
-        let mut batch_events: usize = 0;
-
-        while ops_done < TOTAL_OPS && ops_done < next_checkpoint && batch_events < MAX_BATCH_EVENTS
-        {
-            batch_events += dispatch_random_op(&harness, w, &mut rng, &mut seq_id, &mut stats);
+        let batch_ops = 1 + (next_u64(&mut rng) % 3) as usize;
+        let remaining = next_checkpoint - ops_done;
+        let step_ops = batch_ops.min(remaining);
+        let allow_resize = remaining > RESIZE_HOLDOUT_OPS;
+        let mut resized = false;
+        for _ in 0..step_ops {
+            if dispatch_random_op(
+                &harness,
+                widgets,
+                &mut rng,
+                &mut seq_id,
+                allow_resize && !resized,
+                &mut stats,
+            ) {
+                resized = true;
+            }
             ops_done += 1;
         }
         harness.step();
+        if resized {
+            widgets = locate_widgets(&harness);
+            frames_since_resize = 0;
+        } else {
+            frames_since_resize += 1;
+        }
 
         if ops_done == next_checkpoint {
-            assert_incremental_matches_fresh(&mut harness, handles, &inc_tapped, ops_done);
-            next_checkpoint += 25_000;
+            assert!(
+                frames_since_resize >= 16,
+                "checkpoint {ops_done}: expected >= 16 non-resize frames before checkpoint, \
+                 got {frames_since_resize}"
+            );
+            let lasts = inc_tapped
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            for l in &lasts {
+                if l.full {
+                    stats.full_deltas += 1;
+                } else if !l.empty {
+                    stats.non_full_deltas += 1;
+                }
+            }
+            assert!(
+                lasts.iter().rev().take(8).all(|l| !l.full),
+                "checkpoint {ops_done}: trailing frames before checkpoint must be non-FULL"
+            );
+            let check_pixels = ops_done.is_multiple_of(PIXEL_CHECKPOINT);
+            assert_incremental_matches_fresh(
+                &mut harness,
+                handles,
+                &inc_tapped,
+                ops_done,
+                check_pixels,
+            );
+            let _ = inc_tapped
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            next_checkpoint += DRAWN_CHECKPOINT;
         }
     }
 
     assert_eq!(ops_done, TOTAL_OPS);
-    assert!(stats.clicks > 1_000 && stats.wheel_lines > 1_000 && stats.wheel_pixels > 1_000);
-    assert!(stats.momentum > 500 && stats.typed > 5_000 && stats.edits > 2_000);
-    assert!(stats.tabs > 1_000 && stats.submits > 500 && stats.resizes > 200);
+    assert!(stats.clicks > 5_000 && stats.wheel_lines > 4_000 && stats.wheel_pixels > 4_000);
+    assert!(stats.momentum > 4_000 && stats.typed > 15_000 && stats.edits > 8_000);
+    assert!(stats.tabs > 4_000 && stats.submits > 2_000 && stats.resizes >= 150);
+    assert!(
+        stats.non_full_deltas > stats.full_deltas.saturating_mul(20),
+        "non-FULL deltas must dominate: non_full={} full={}",
+        stats.non_full_deltas,
+        stats.full_deltas
+    );
+    let dmg = harness
+        .core()
+        .drawing()
+        .expect("drawing attached")
+        .renderer()
+        .counters()
+        .damage;
+    assert!(
+        dmg.partial_frames > dmg.full_frames,
+        "partial damaged draws must dominate full draws: {dmg:?}"
+    );
     let final_snap = snapshot(harness.core_mut(), handles);
-    assert!(final_snap.count > 1_000, "counter must have advanced");
-    assert!(final_snap.submissions > 100, "form must have submitted");
+    assert!(final_snap.count > 5_000, "counter must have advanced");
+    assert!(final_snap.submissions > 500, "form must have submitted");
 }
 
 fn check_scroll_clip_at_scale(scale: f32) {

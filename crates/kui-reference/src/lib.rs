@@ -19,13 +19,12 @@ use std::sync::{Arc, OnceLock};
 use kui::prelude::*;
 
 /// The deck: the window's ground, under every widget (w-design §6's
-/// elevation 0).
-///
-/// The dark `--kui-bg` of the design prototype, `#14161a`.
-pub const DECK: Color = Color::rgb(0x14, 0x16, 0x1a);
+/// elevation 0), derived directly from [`Scheme::DARK_TITANIUM`]'s
+/// [`Token::Bg`] layer background.
+pub const DECK: Color = Scheme::DARK_TITANIUM.layer_background();
 
 /// Number of keyed label rows inside the scrolling list.
-pub const LIST_COUNT: usize = 1_000;
+pub const LIST_COUNT: u32 = 1_000;
 
 /// Pre-reserved UTF-8 byte capacity per form [`TextField`] so steady typing
 /// does not reallocate.
@@ -35,7 +34,7 @@ pub const FIELD_CAPACITY: usize = 256;
 pub const WINDOW_SIZE: Size = Size::new(1280.0, 800.0);
 
 /// Initial readout shown before the form has been submitted.
-const INITIAL_SUBMITTED: &str = "No submissions yet";
+pub const INITIAL_SUBMITTED: &str = "No submissions yet";
 
 /// Declared text styles shared by [`Reference`] and its child components.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,31 +89,13 @@ state! {
     }
 }
 
-/// Window-scoped state handles installed by [`setup`] or [`setup_snapshot`].
+/// Window-scoped state handles installed by [`setup`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AppHandles {
     /// Counter and form state.
     pub app: StateId<AppState>,
     /// 1,000-label list scroll offset state.
     pub scroll: StateId<ScrollState>,
-}
-
-/// Complete plain snapshot of the M1 app's model and scroll state, used to
-/// seed a fresh window for incremental-equals-fresh checks.
-#[derive(Debug, Clone, PartialEq)]
-pub struct AppSnapshot {
-    /// Current counter value.
-    pub count: u32,
-    /// Current `Symbol` field value (text, selection, and horizontal scroll).
-    pub symbol: FieldValue,
-    /// Current `Note` field value (text, selection, and horizontal scroll).
-    pub note: FieldValue,
-    /// Number of completed submissions.
-    pub submissions: u32,
-    /// Displayed submission summary text.
-    pub last_submitted: InlineText<96>,
-    /// Current scroll offset `[x, y]` of the 1,000-label list in logical points.
-    pub scroll_offset: [f32; 2],
 }
 
 /// Format the counter readout on the stack (`0` heap allocations).
@@ -169,7 +150,7 @@ fn row_label(index: usize) -> Text {
     static LABELS: OnceLock<Box<[Text]>> = OnceLock::new();
     let table = LABELS.get_or_init(|| {
         (0..LIST_COUNT)
-            .map(|i| Text::shared(format!("Row {i:04} - Telemetry feed")))
+            .map(|i| Text::shared(Arc::<str>::from(format!("Row {i:04} - Telemetry feed"))))
             .collect::<Vec<_>>()
             .into_boxed_slice()
     });
@@ -354,13 +335,8 @@ impl Component for ListPanel {
                                     .cross(Cross::Stretch),
                                 |ui| {
                                     for i in 0..LIST_COUNT {
-                                        #[expect(
-                                            clippy::cast_possible_truncation,
-                                            reason = "LIST_COUNT is 1_000, well within u32"
-                                        )]
-                                        let index = i as u32;
-                                        ui.key(i as u64).add(ListRow {
-                                            index,
+                                        ui.key(u64::from(i)).add(ListRow {
+                                            index: i,
                                             style: styles.body,
                                         });
                                     }
@@ -400,47 +376,19 @@ pub const fn root(styles: AppStyles) -> Root<Reference> {
 ///
 /// When `window`'s root body is not [`Root<Reference>`].
 pub fn setup(window: &mut CoreWindow) -> AppHandles {
-    setup_with_state(window, None)
-}
-
-/// Install the M1 theme and populate `window` from `snap`, for building a fresh
-/// window that matches an incremental window's exact model state.
-///
-/// # Panics
-///
-/// When `window`'s root body is not [`Root<Reference>`].
-pub fn setup_snapshot(window: &mut CoreWindow, snap: &AppSnapshot) -> AppHandles {
-    setup_with_state(window, Some(snap))
-}
-
-fn setup_with_state(window: &mut CoreWindow, snap: Option<&AppSnapshot>) -> AppHandles {
     let mut lease = window.lease();
     let themes =
         Theme::new(Scheme::DARK_TITANIUM, Palette::PERSIMMON, Feel::RUBBER).install(&mut lease);
     assert!(Root::<Reference>::set_look(&mut lease, themes.look()));
     let app = lease.insert_state(|cx| AppState {
-        count: cx.local(snap.map_or(0, |s| s.count)),
-        count_text: cx.local(format_count(snap.map_or(0, |s| s.count))),
+        count: cx.local(0),
+        count_text: cx.local(format_count(0)),
         symbol: FieldState::with_capacity(cx, FIELD_CAPACITY),
         note: FieldState::with_capacity(cx, FIELD_CAPACITY),
-        submissions: cx.local(snap.map_or(0, |s| s.submissions)),
-        last_submitted: cx.local(snap.map_or_else(
-            || InlineText::from_str_truncating(INITIAL_SUBMITTED),
-            |s| s.last_submitted,
-        )),
+        submissions: cx.local(0),
+        last_submitted: cx.local(InlineText::from_str_truncating(INITIAL_SUBMITTED)),
     });
-    if let Some(s) = snap {
-        let _ = lease.update(app, |st, marks| {
-            st.symbol.edit(marks, |v| *v = s.symbol.clone());
-            st.note.edit(marks, |v| *v = s.note.clone());
-        });
-    }
-    let scroll = match snap {
-        Some(s) => {
-            lease.insert_state(|cx| ScrollState::at(cx, s.scroll_offset[0], s.scroll_offset[1]))
-        }
-        None => lease.insert_state(ScrollState::new),
-    };
+    let scroll = lease.insert_state(ScrollState::new);
     let handles = AppHandles { app, scroll };
     let root_id = lease.root();
     lease
@@ -449,25 +397,6 @@ fn setup_with_state(window: &mut CoreWindow, snap: Option<&AppSnapshot>) -> AppH
         .component
         .handles = Some(handles);
     handles
-}
-
-/// Read the complete model and scroll snapshot from `window`.
-///
-/// # Panics
-///
-/// When `handles.app` is no longer live in `window`.
-#[must_use]
-pub fn snapshot(window: &mut CoreWindow, handles: AppHandles) -> AppSnapshot {
-    let lease = window.lease();
-    let app = lease.state(handles.app).expect("AppState installed");
-    AppSnapshot {
-        count: *app.count.get(&lease),
-        symbol: app.symbol.get(&lease).clone(),
-        note: app.note.get(&lease).clone(),
-        submissions: *app.submissions.get(&lease),
-        last_submitted: *app.last_submitted.get(&lease),
-        scroll_offset: ScrollState::get_offset(&lease, handles.scroll),
-    }
 }
 
 /// Build [`WindowOptions`] and [`AppStyles`] backed by an explicit
@@ -505,12 +434,4 @@ pub fn options_system() -> (WindowOptions, AppStyles) {
         )
     });
     options_with_fonts(Arc::clone(fonts))
-}
-
-/// The window the app opens: its title, resizable 1280×800 size in points,
-/// curated system fonts, and the deck as both its layer's background and its
-/// renderer's clear.
-#[must_use]
-pub fn options() -> WindowOptions {
-    options_system().0
 }

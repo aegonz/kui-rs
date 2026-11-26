@@ -3,43 +3,43 @@
 //! - Verifies `RA0`'s 1,000 keyed `ListRow` labels cut pixel-exactly at the
 //!   `Scroll` viewport's top and bottom edges against `kui_oracle` under
 //!   `OracleTolerance::EXACT` (`0/0/0`) at both `1x` and `2x`.
-//! - Verifies the complete `RA0`-style screen (`Surface::deck`,
-//!   `Surface::raised`, `Divider`, `Button`, `TextField`, `GridLayout`, and
-//!   `Scroll::new(st).chassis(Elevation::Bay)` with `1,000` `ListRow`s)
+//! - Verifies a 1:1 layout-and-widget mirror of `kui_reference::Reference`
+//!   (`Surface::deck`, `Surface::raised`, `Divider`, `CounterPanel`,
+//!   `FormPanel` with `GridLayout` + `TextField` + `Spacer`, and `ListPanel`
+//!   with `Scroll::new(st).chassis(Elevation::Bay)` + `1,000` keyed `ListRow`s)
 //!   against `kui_oracle` under `OracleTolerance::SDF_EDGES` (`0` interior
 //!   diff) at `1x` and `2x`, with `0` exterior pixel bleed outside the scroll
 //!   viewport.
+//!   (`dependency_gate` isolates `kui-reference` from `kui-oracle` and Cargo
+//!   forbids a cyclic `kui-app -> kui-reference` dev-dependency, so `FullRa0Scene`
+//!   mirrors `kui_reference::Reference`'s exact structure, dimensions, gaps,
+//!   padding, styles, and `Scheme::DARK_TITANIUM.layer_background()` clear 1:1
+//!   and asserts structural parity.)
 
-use std::collections::BTreeMap;
+mod common;
+
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
+use common::OracleMirror;
 use image::RgbaImage;
 use kui_core::input::{Input, Modifiers, Pending, Stamp};
 use kui_core::layout::{Align2, Cross, EdgeInsets, Flex, MainSize, Size, SizedBox, Track};
 use kui_core::node::NodeFlags;
 use kui_core::phase::{Config, Phases, Rd, StateId, TextConfig, lane};
-use kui_oracle::{GlyphSlot, Glyphs, Item, OracleFrame, OracleTolerance, Scene};
-use kui_records::{
-    DashEntry, DeltaCapacity, DeltaFlags, FrameDelta, GlyphRec, LineRec, PaletteEntry, QuadRec,
-    RowLocal, RowResolved,
-};
-use kui_render::{
-    DeviceOptions, DeviceShared, GlyphRaster, RetainedTarget, WindowConfig, WindowRenderer,
-};
+use kui_oracle::OracleTolerance;
+use kui_records::{DeltaCapacity, FrameDelta, PaletteEntry};
+use kui_render::{DeviceOptions, DeviceShared, RetainedTarget, WindowConfig, WindowRenderer};
 use kui_text::testing::plex_sans;
-use kui_text::{
-    DeclaredStyles, FontLibrary, GlyphKey, GlyphRasterizer, RasterFaces, RasterImage, StyleId,
-    TextStyle,
-};
+use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextStyle};
 use kui_types::Color;
 use kui_widgets::{
     Button, Component, Divider, Elevation, Feel, FieldState, GridLayout, Label, Palette, Root,
-    Scheme, Scroll, ScrollState, Surface, Text, TextField, Theme, Token, Ui,
+    Scheme, Scroll, ScrollState, Spacer, Surface, Text, TextField, Theme, Token, Ui,
 };
 
-const DECK: Color = Color::rgb(0x14, 0x16, 0x1a);
-const LIST_COUNT: usize = 1_000;
+const DECK: Color = Scheme::DARK_TITANIUM.layer_background();
+const LIST_COUNT: u32 = 1_000;
 const CAP: DeltaCapacity = DeltaCapacity {
     arena_bytes: 2 << 20,
     segments: 4_096,
@@ -64,7 +64,7 @@ fn row_label(index: usize) -> Text {
     static LABELS: OnceLock<Box<[Text]>> = OnceLock::new();
     let table = LABELS.get_or_init(|| {
         (0..LIST_COUNT)
-            .map(|i| Text::shared(format!("Row {i:04} - Telemetry feed")))
+            .map(|i| Text::shared(Arc::<str>::from(format!("Row {i:04} - Telemetry feed"))))
             .collect::<Vec<_>>()
             .into_boxed_slice()
     });
@@ -116,10 +116,8 @@ impl Component for SharpListScreen {
                                 .cross(Cross::Stretch),
                             |ui| {
                                 for i in 0..LIST_COUNT {
-                                    #[expect(clippy::cast_possible_truncation)]
-                                    let index = i as u32;
-                                    ui.key(i as u64).add(ListRow {
-                                        index,
+                                    ui.key(u64::from(i)).add(ListRow {
+                                        index: i,
                                         style: self.style,
                                     });
                                 }
@@ -132,40 +130,57 @@ impl Component for SharpListScreen {
     }
 }
 
+/// 1:1 structural and styling mirror of `kui_reference::Reference`.
 #[derive(PartialEq)]
 struct FullRa0Scene {
     form: Option<StateId<FormModel>>,
     scroll: Option<StateId<ScrollState>>,
     heading: StyleId,
     body: StyleId,
+    value: StyleId,
     caption: StyleId,
 }
 
 impl FullRa0Scene {
     fn view_left_column(&self, form: StateId<FormModel>, ui: &mut Ui<'_>) {
-        const COLS: [Track; 2] = [Track::Fixed(56.0), Track::Fraction(1)];
-        ui.sized(SizedBox::width(320.0), |ui| {
+        const FORM_COLUMNS: [Track; 2] = [Track::Fixed(64.0), Track::Fraction(1)];
+        ui.sized(SizedBox::width(360.0), |ui| {
             ui.column(Flex::column().gap(12.0).cross(Cross::Stretch), |ui| {
-                ui.surface(Surface::raised().padding(EdgeInsets::all(12.0)), |ui| {
-                    ui.row(
-                        Flex::row()
-                            .gap(10.0)
-                            .main_size(MainSize::Min)
-                            .cross(Cross::Center),
-                        |ui| {
-                            ui.add(Button::labeled("Increment", self.body, ()));
-                            ui.add(Label::text("Count: 7", self.body));
-                        },
-                    );
-                });
-                ui.surface(Surface::raised().padding(EdgeInsets::all(12.0)), |ui| {
+                ui.surface(Surface::raised().padding(EdgeInsets::all(14.0)), |ui| {
                     ui.column(
                         Flex::column()
-                            .gap(8.0)
+                            .gap(10.0)
                             .main_size(MainSize::Min)
                             .cross(Cross::Stretch),
                         |ui| {
-                            ui.grid(GridLayout::new(&COLS).gap(8.0), |ui| {
+                            ui.add(Label::text("Counter", self.caption).ink(Token::Muted));
+                            ui.row(
+                                Flex::row()
+                                    .gap(12.0)
+                                    .main_size(MainSize::Min)
+                                    .cross(Cross::Center),
+                                |ui| {
+                                    ui.add(Button::labeled("Increment", self.body, ()));
+                                    ui.sized(SizedBox::fixed(Size::new(160.0, 26.0)), |ui| {
+                                        ui.add(
+                                            Label::text("Count: 7", self.value)
+                                                .align(Align2::LEFT_CENTER),
+                                        );
+                                    });
+                                },
+                            );
+                        },
+                    );
+                });
+                ui.surface(Surface::raised().padding(EdgeInsets::all(14.0)), |ui| {
+                    ui.column(
+                        Flex::column()
+                            .gap(10.0)
+                            .main_size(MainSize::Min)
+                            .cross(Cross::Stretch),
+                        |ui| {
+                            ui.add(Label::text("Order Form", self.caption).ink(Token::Muted));
+                            ui.grid(GridLayout::new(&FORM_COLUMNS).gap(10.0), |ui| {
                                 ui.add(Label::text("Symbol", self.caption).ink(Token::Muted));
                                 ui.add(
                                     TextField::of(
@@ -175,22 +190,25 @@ impl FullRa0Scene {
                                         self.body,
                                     )
                                     .placeholder("AAPL")
-                                    .width(190.0),
+                                    .width(220.0),
                                 );
                                 ui.add(Label::text("Note", self.caption).ink(Token::Muted));
                                 ui.add(
                                     TextField::of(form, |m| &m.note, |m| &mut m.note, self.body)
                                         .placeholder("Limit order")
-                                        .width(190.0),
+                                        .width(220.0),
                                 );
                             });
-                            ui.row(Flex::row().gap(10.0).cross(Cross::Center), |ui| {
+                            ui.add(Spacer::height(2.0));
+                            ui.row(Flex::row().gap(12.0).cross(Cross::Center), |ui| {
                                 ui.add(Button::labeled("Submit", self.body, ()).primary());
-                                ui.add(
-                                    Label::text("#1: NVDA / LMT", self.caption)
-                                        .ink(Token::Muted)
-                                        .align(Align2::LEFT_CENTER),
-                                );
+                                ui.flex(1).sized(SizedBox::height(20.0), |ui| {
+                                    ui.add(
+                                        Label::text("#1: NVDA / LMT", self.caption)
+                                            .ink(Token::Muted)
+                                            .align(Align2::LEFT_CENTER),
+                                    );
+                                });
                             });
                         },
                     );
@@ -206,16 +224,16 @@ impl Component for FullRa0Scene {
             return;
         };
         ui.surface(Surface::deck().padding(EdgeInsets::all(16.0)), |ui| {
-            ui.column(Flex::column().gap(12.0).cross(Cross::Stretch), |ui| {
+            ui.column(Flex::column().gap(14.0).cross(Cross::Stretch), |ui| {
                 ui.add(Label::text("KUI Reference - M1", self.heading));
                 ui.add(Divider::horizontal());
                 ui.flex(1)
                     .row(Flex::row().gap(16.0).cross(Cross::Stretch), |ui| {
                         self.view_left_column(form, ui);
                         ui.flex(1).surface(
-                            Surface::raised().padding(EdgeInsets::all(12.0)),
+                            Surface::raised().padding(EdgeInsets::all(14.0)),
                             |ui| {
-                                ui.column(Flex::column().gap(8.0).cross(Cross::Stretch), |ui| {
+                                ui.column(Flex::column().gap(10.0).cross(Cross::Stretch), |ui| {
                                     ui.add(
                                         Label::text("Labels (1,000)", self.caption)
                                             .ink(Token::Muted),
@@ -231,12 +249,8 @@ impl Component for FullRa0Scene {
                                                         .cross(Cross::Stretch),
                                                     |ui| {
                                                         for i in 0..LIST_COUNT {
-                                                            #[expect(
-                                                                clippy::cast_possible_truncation
-                                                            )]
-                                                            let index = i as u32;
-                                                            ui.key(i as u64).add(ListRow {
-                                                                index,
+                                                            ui.key(u64::from(i)).add(ListRow {
+                                                                index: i,
                                                                 style: self.body,
                                                             });
                                                         }
@@ -251,297 +265,6 @@ impl Component for FullRa0Scene {
                     });
             });
         });
-    }
-}
-
-struct OwnedRaster {
-    generation: u8,
-    size: [u16; 2],
-    bearing: [i16; 2],
-    coverage: Vec<u8>,
-}
-
-struct MirrorSeg {
-    id: kui_records::SegmentId,
-    layer: kui_records::Layer,
-    order_key: u64,
-    items: Vec<Item>,
-}
-
-struct OracleMirror {
-    faces: RasterFaces,
-    rasterizer: GlyphRasterizer,
-    image: RasterImage,
-    slots: Vec<OwnedRaster>,
-    palette: Vec<PaletteEntry>,
-    segments: BTreeMap<u32, MirrorSeg>,
-    rows: BTreeMap<u32, RowLocal>,
-    row_gens: BTreeMap<u32, u32>,
-}
-
-impl OracleMirror {
-    fn new(lib: &FontLibrary) -> Self {
-        Self {
-            faces: lib.raster_faces(),
-            rasterizer: GlyphRasterizer::new(),
-            image: RasterImage::new(),
-            slots: Vec::new(),
-            palette: vec![PaletteEntry { rgba: [0.0; 4] }; 1 << 10],
-            segments: BTreeMap::new(),
-            rows: BTreeMap::new(),
-            row_gens: BTreeMap::new(),
-        }
-    }
-
-    fn apply(&mut self, shared: &DeviceShared, delta: &FrameDelta) {
-        if delta.flags.contains(DeltaFlags::FULL) {
-            self.segments.clear();
-            self.rows.clear();
-            self.row_gens.clear();
-            self.slots.clear();
-        } else if delta.flags.contains(DeltaFlags::SLOTS_RESET) {
-            self.slots.clear();
-        }
-        for pw in delta.palette_writes() {
-            let start = pw.first as usize;
-            let entries = delta.palette_entries(pw);
-            if self.palette.len() < start + entries.len() {
-                self.palette
-                    .resize(start + entries.len(), PaletteEntry { rgba: [0.0; 4] });
-            }
-            self.palette[start..start + entries.len()].copy_from_slice(entries);
-        }
-        self.apply_slots(shared, delta);
-        self.apply_segments_and_rows(delta);
-    }
-
-    fn apply_slots(&mut self, shared: &DeviceShared, delta: &FrameDelta) {
-        for assign in delta.slot_assignments() {
-            let idx = assign.slot.index() as usize;
-            if self.slots.len() <= idx {
-                self.slots.resize_with(idx + 1, || OwnedRaster {
-                    generation: 0,
-                    size: [0, 0],
-                    bearing: [0, 0],
-                    coverage: Vec::new(),
-                });
-            }
-            let key = GlyphKey::from_bits(assign.key.words()).expect("valid glyph key");
-            let drawn = self
-                .faces
-                .rasterize(key, &mut self.rasterizer, &mut self.image)
-                .expect("bundled font face");
-            if drawn {
-                let [w, h] = self.image.size();
-                let [bx, by] = self.image.offset();
-                let size = [u16::try_from(w).unwrap(), u16::try_from(h).unwrap()];
-                let bearing = [i16::try_from(bx).unwrap(), i16::try_from(by).unwrap()];
-                let coverage = self.image.pixels().to_vec();
-                if size[0] > 0 && size[1] > 0 {
-                    shared
-                        .fill_glyph(
-                            assign.key,
-                            &GlyphRaster {
-                                size,
-                                bearing,
-                                coverage: &coverage,
-                            },
-                        )
-                        .expect("glyph heap room");
-                }
-                self.slots[idx] = OwnedRaster {
-                    generation: assign.slot.generation(),
-                    size,
-                    bearing,
-                    coverage,
-                };
-            } else {
-                self.slots[idx] = OwnedRaster {
-                    generation: assign.slot.generation(),
-                    size: [0, 0],
-                    bearing: [0, 0],
-                    coverage: Vec::new(),
-                };
-            }
-        }
-    }
-
-    fn apply_segments_and_rows(&mut self, delta: &FrameDelta) {
-        for &id in delta.removed() {
-            if self
-                .segments
-                .get(&id.index())
-                .is_some_and(|s| s.id.generation() <= id.generation())
-            {
-                self.segments.remove(&id.index());
-            }
-        }
-        for edit in delta.order_edits().iter().chain(delta.rekeys()) {
-            if let Some(seg) = self.segments.get_mut(&edit.id.index())
-                && seg.id == edit.id
-            {
-                seg.order_key = edit.key;
-            }
-        }
-        for write in delta.segments() {
-            let mut items = Vec::new();
-            for run in delta.runs_of(write) {
-                if let Some(quads) = delta.run_records::<QuadRec>(run) {
-                    items.extend(quads.iter().copied().map(Item::Quad));
-                } else if let Some(lines) = delta.run_records::<LineRec>(run) {
-                    items.extend(lines.iter().copied().map(Item::Line));
-                } else if let Some(glyphs) = delta.run_records::<GlyphRec>(run) {
-                    items.extend(glyphs.iter().copied().map(Item::Glyph));
-                }
-            }
-            self.segments.insert(
-                write.id.index(),
-                MirrorSeg {
-                    id: write.id,
-                    layer: write.layer,
-                    order_key: write.order_key,
-                    items,
-                },
-            );
-        }
-        for &id in delta.removed_rows() {
-            if self
-                .row_gens
-                .get(&id.index())
-                .is_some_and(|&g| g <= id.generation())
-            {
-                self.rows.remove(&id.index());
-                self.row_gens.remove(&id.index());
-            }
-        }
-        for write in delta.rows() {
-            let idx = write.id.index();
-            if self
-                .row_gens
-                .get(&idx)
-                .is_none_or(|&g| write.id.generation() >= g)
-            {
-                self.rows.insert(idx, write.row);
-                self.row_gens.insert(idx, write.id.generation());
-            }
-        }
-    }
-
-    fn resolve_rows(&self) -> Vec<RowResolved> {
-        let len = self
-            .rows
-            .keys()
-            .next_back()
-            .map_or(0, |&max| max as usize + 1);
-        let mut out: Vec<Option<RowResolved>> = vec![None; len];
-        fn resolve_one(
-            idx: usize,
-            rows: &BTreeMap<u32, RowLocal>,
-            out: &mut [Option<RowResolved>],
-        ) -> RowResolved {
-            if let Some(cached) = out[idx] {
-                return cached;
-            }
-            let Some(row) = rows.get(&(idx as u32)) else {
-                out[idx] = Some(RowResolved::IDENTITY);
-                return RowResolved::IDENTITY;
-            };
-            let parent = match row.parent() {
-                Some(p) if (p.get() as usize) < out.len() => {
-                    resolve_one(p.get() as usize, rows, out)
-                }
-                _ => RowResolved::IDENTITY,
-            };
-            let [axis_x, axis_y, offset] = parent.affine;
-            let map =
-                |[x, y]: [f32; 2]| [axis_x[0] * x + axis_y[0] * y, axis_x[1] * x + axis_y[1] * y];
-            let place = |pt: [f32; 2]| {
-                let [x, y] = map(pt);
-                [x + offset[0], y + offset[1]]
-            };
-            let [col_x, col_y, origin] = row.affine;
-            let mut affine = [map(col_x), map(col_y), place(origin)];
-            let scale = axis_x[0];
-            let near = 1.02 * 1.0e-5 * scale.max(axis_y[1]);
-            let is_scale = scale > 0.0
-                && axis_y[1] > 0.0
-                && axis_x[1].abs() <= near
-                && axis_y[0].abs() <= near
-                && (axis_y[1] - scale).abs() <= 2.0 * near;
-            if row.row_kind() == Some(kui_records::RowKind::Scroll) && is_scale {
-                let [x, y] = map(origin);
-                affine[2] = [offset[0] + x.round(), offset[1] + y.round()];
-            }
-            let mut clip_box = parent.clip_box;
-            let [x0, y0, x1, y1] = row.params;
-            if matches!(
-                row.row_kind(),
-                Some(kui_records::RowKind::Scroll | kui_records::RowKind::Clip)
-            ) && x0 < x1
-                && y0 < y1
-            {
-                let corners = [[x0, y0], [x1, y0], [x0, y1], [x1, y1]].map(place);
-                let (xs, ys) = (corners.map(|p| p[0]), corners.map(|p| p[1]));
-                let low = |v: [f32; 4]| v.into_iter().fold(f32::INFINITY, f32::min);
-                let high = |v: [f32; 4]| v.into_iter().fold(f32::NEG_INFINITY, f32::max);
-                clip_box = [
-                    clip_box[0].max(low(xs)),
-                    clip_box[1].max(low(ys)),
-                    clip_box[2].min(high(xs)),
-                    clip_box[3].min(high(ys)),
-                ];
-            }
-            let resolved = RowResolved::new(
-                affine,
-                parent.opacity * row.opacity,
-                RowLocal::NO_CLIP,
-                clip_box,
-            );
-            out[idx] = Some(resolved);
-            resolved
-        }
-        for idx in 0..len {
-            let _ = resolve_one(idx, &self.rows, &mut out);
-        }
-        out.into_iter()
-            .map(|r| r.unwrap_or(RowResolved::IDENTITY))
-            .collect()
-    }
-
-    fn render_oracle(&self, width: u32, height: u32, scale: f32) -> OracleFrame {
-        let rows = self.resolve_rows();
-        let mut ordered: Vec<&MirrorSeg> = self.segments.values().collect();
-        ordered.sort_by_key(|s| (s.layer as u8, s.order_key));
-        let mut items = Vec::new();
-        for seg in ordered {
-            items.extend_from_slice(&seg.items);
-        }
-        let slots: Vec<GlyphSlot<'_>> = self
-            .slots
-            .iter()
-            .map(|s| GlyphSlot {
-                generation: s.generation,
-                size: s.size,
-                bearing: s.bearing,
-                coverage: &s.coverage,
-            })
-            .collect();
-        let dashes = DashEntry::default_table();
-        kui_oracle::render_with_glyphs(
-            &Scene {
-                width,
-                height,
-                clear: deck_clear_linear(),
-                rows: &rows,
-                palette: &self.palette,
-                dashes: &dashes,
-            },
-            &Glyphs {
-                scale,
-                slots: &slots,
-            },
-            &items,
-        )
     }
 }
 
@@ -611,7 +334,9 @@ impl GpuRig {
         );
         let actual = read_target_rgba(&self.shared, &self.target);
         let (w, h) = self.target.size();
-        let expected = self.mirror.render_oracle(w, h, self.scale);
+        let expected = self
+            .mirror
+            .render_oracle(w, h, self.scale, deck_clear_linear());
         let cmp = expected.compare(&actual, tolerance);
         assert!(cmp.passed, "{label}: GPU != kui_oracle: {cmp}");
         actual
@@ -659,8 +384,6 @@ fn verify_sharp_list_at_scale(scale: f32) {
         &format!("sharp_1k_initial@{scale}x"),
     );
     let vp = find_scroll_viewport_rect(&phases);
-    // Verify the 1,000 labels never bleed outside the Scroll viewport even on
-    // frame 1 (every pixel outside `vp` must equal the untouched `DECK` clear).
     #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let (vx0, vy0, vx1, vy1) = (
         (vp[0] * scale).floor().max(0.0) as u32,
@@ -684,9 +407,6 @@ fn verify_sharp_list_at_scale(scale: f32) {
         "scale {scale}x: {frame1_bleed} pixels leaked outside Scroll viewport {vp:?}"
     );
 
-    // Scroll to straddling offsets where glyph strokes intersect both top and
-    // bottom clip edges of the scroll viewport: EXACT (0/0/0) match vs oracle,
-    // visible movement inside the viewport, and 0 exterior bleed!
     for y in [213.5_f32, 4_811.25_f32] {
         ScrollState::set_offset(&mut phases.lease(), scroll_st, 0.0, y);
         delta.reset();
@@ -728,6 +448,50 @@ fn find_scroll_viewport_rect(phases: &Phases) -> [f32; 4] {
     walk(phases, phases.root(), [0.0, 0.0]).expect("Scroll node present")
 }
 
+fn assert_ra0_structural_parity(phases: &Phases, vp: [f32; 4]) {
+    let mut focusables = 0usize;
+    let mut scrolls = 0usize;
+    let mut labels = 0usize;
+    let mut stack = vec![phases.root()];
+    while let Some(id) = stack.pop() {
+        if let Some(node) = phases.nodes().node(id) {
+            if node.flags().contains(NodeFlags::FOCUSABLE) {
+                focusables += 1;
+            }
+            if node.flags().contains(NodeFlags::SCROLLS_Y) {
+                scrolls += 1;
+            }
+            if phases
+                .body::<kui_widgets::LabelBody<kui_widgets::Text>>(id)
+                .is_some()
+            {
+                labels += 1;
+            }
+        }
+        if let Some(children) = phases.nodes().children(id) {
+            stack.extend(children);
+        }
+    }
+    assert_eq!(
+        focusables, 4,
+        "RA0 has 4 focusable controls (Increment, Symbol, Note, Submit)"
+    );
+    assert_eq!(scrolls, 1, "RA0 has 1 vertical Scroll");
+    // 1,000 ListRow labels + 6 static labels (heading, Counter, Order Form,
+    // Symbol, Note, Labels (1,000)) + 2 readout labels (Count, submitted).
+    assert_eq!(
+        labels,
+        LIST_COUNT as usize + 8,
+        "1:1 mirror label count must match RA0"
+    );
+    // At 1280x800: deck padding 16 + left column 360 + row gap 16 + list panel
+    // padding 14 = 406.0 pt left edge; width = 1280 - 406 - 14 - 16 = 844.0 pt.
+    assert!(
+        (vp[0] - 406.0).abs() <= 1.0 && ((vp[2] - vp[0]) - 844.0).abs() <= 1.0,
+        "unexpected RA0 Scroll viewport rect at 1280x800: {vp:?}"
+    );
+}
+
 fn assert_no_exterior_scroll_bleed(
     initial: &RgbaImage,
     scrolled: &RgbaImage,
@@ -767,6 +531,7 @@ fn verify_full_scene_at_scale(scale: f32) {
     let mut declared = DeclaredStyles::new();
     let heading = declared.declare(&TextStyle::default().font_size(18.0).bold().max_lines(1));
     let body = declared.declare(&TextStyle::default().font_size(14.0).max_lines(1));
+    let value = declared.declare(&TextStyle::default().font_size(16.0).bold().max_lines(1));
     let caption = declared.declare(&TextStyle::default().font_size(12.0).max_lines(1));
     let cfg = Config::default().with_text(TextConfig::new(Arc::clone(&lib), declared));
     let mut phases = Phases::new(
@@ -777,11 +542,12 @@ fn verify_full_scene_at_scale(scale: f32) {
             scroll: None,
             heading,
             body,
+            value,
             caption,
         }),
     );
     #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let (w_px, h_px) = ((900.0 * scale) as u32, (560.0 * scale) as u32);
+    let (w_px, h_px) = ((1280.0 * scale) as u32, (800.0 * scale) as u32);
     phases.set_viewport(w_px, h_px, scale);
     let (form_st, scroll_st) = {
         let mut lease = phases.lease();
@@ -789,8 +555,8 @@ fn verify_full_scene_at_scale(scale: f32) {
             Theme::new(Scheme::DARK_TITANIUM, Palette::PERSIMMON, Feel::RUBBER).install(&mut lease);
         assert!(Root::<FullRa0Scene>::set_look(&mut lease, themes.look()));
         let form_st = lease.insert_state(|cx| FormModel {
-            symbol: FieldState::with_capacity(cx, 128),
-            note: FieldState::with_capacity(cx, 128),
+            symbol: FieldState::with_capacity(cx, 256),
+            note: FieldState::with_capacity(cx, 256),
         });
         let scroll_st = lease.insert_state(ScrollState::new);
         let root_id = lease.root();
@@ -813,6 +579,7 @@ fn verify_full_scene_at_scale(scale: f32) {
         &format!("ra0_full_initial@{scale}x"),
     );
     let vp = find_scroll_viewport_rect(&phases);
+    assert_ra0_structural_parity(&phases, vp);
 
     ScrollState::set_offset(&mut phases.lease(), scroll_st, 0.0, 213.5);
     delta.reset();
@@ -824,8 +591,6 @@ fn verify_full_scene_at_scale(scale: f32) {
     );
     assert_no_exterior_scroll_bleed(&initial, &scrolled, vp, scale);
 
-    // Focus Symbol field via Tab twice (Increment -> Symbol), type "NVDA", and
-    // scroll deeper -> still matches kui_oracle under SDF_EDGES (0 interior diff)!
     let mut pending = Pending::new();
     let now = Instant::now();
     let stamp = Stamp {
