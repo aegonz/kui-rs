@@ -120,6 +120,7 @@ pub(crate) mod kinds {
     pub(crate) const SURFACE: NodeKind = NodeKind::new(3);
     pub(crate) const LABEL: NodeKind = NodeKind::new(4);
     pub(crate) const TOGGLE: NodeKind = NodeKind::new(5);
+    pub(crate) const SCROLL: NodeKind = NodeKind::new(6);
 }
 
 /// Finite positive length, or `0.0`.

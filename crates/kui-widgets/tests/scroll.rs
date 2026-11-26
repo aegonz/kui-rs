@@ -37,8 +37,7 @@ const THEME: Theme = Theme::new(Scheme::DARK_TITANIUM, Palette::PERSIMMON, Feel:
 
 const SLATE: Scheme = Scheme::DARK_TITANIUM
     .derive("scroll slate")
-    .with(Token::Bay, Srgb::hex(0x13_17_1e))
-    .with(Token::ScrollThumb, Srgb::hex(0x55_66_77));
+    .with(Token::Bay, Srgb::hex(0x13_17_1e));
 
 const TEAL: Palette = Palette::PERSIMMON
     .derive("scroll teal")
@@ -1532,6 +1531,11 @@ fn zero_size_viewport_hides_content_and_recovers_on_resize() {
     assert_eq!(
         ScrollState::shown_offset(&phases.lease(), scroll_st, ScrollAxes::Vertical),
         [0.0, 100.0]
+    );
+    // Positive hit-test control at the same point that returned None while collapsed.
+    assert!(
+        phases.hit(Point::new(10.0, 10.0)).is_some(),
+        "recovered (220, 140) scroll must hit at (10, 10)"
     );
 }
 

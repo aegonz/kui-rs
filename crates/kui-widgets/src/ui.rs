@@ -590,12 +590,9 @@ impl Next<'_, '_> {
     #[track_caller]
     pub fn scroll(self, scroll: Scroll, children: impl FnOnce(&mut Ui<'_>)) -> Option<NodeId> {
         let at = Location::caller();
-        let key = self.key_at(at);
         let spec = scroll.spec();
-        let ui = self.ui;
-        let look = ui.look;
-        let node = ui.bind(
-            key,
+        let look = self.ui.look;
+        self.nest(
             at,
             spec,
             Themed {
@@ -603,11 +600,8 @@ impl Next<'_, '_> {
                 look,
             },
             ScrollBody::new,
-            self.data,
-        )?;
-        let mut nested = Ui::new(ui.kids.nest(node), look);
-        children(&mut nested);
-        Some(node)
+            children,
+        )
     }
 
     /// The key of the call at `at`; a debug build stops when the builder
