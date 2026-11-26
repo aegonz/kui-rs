@@ -2029,6 +2029,15 @@ impl PaintCx<'_> {
     }
 }
 
+/// Loop-invariant per-frame animation context shared across all `Props` runs
+/// in a single `PROPS` pass.
+pub(crate) struct PropsFrame<'a> {
+    pub(crate) sample_time: Option<Instant>,
+    pub(crate) scale: f32,
+    pub(crate) motion_mode: MotionMode,
+    pub(crate) anim: Option<&'a AnimTable>,
+}
+
 /// Props' writer: the frame's records, planned animation sample time, and
 /// per-node animation sampling. No queued writes: nothing runs after Props that
 /// could read them.
@@ -2040,11 +2049,10 @@ pub struct PropsCx<'a> {
     pub(crate) origin: Option<PropId>,
     pub(crate) child_offset: &'a mut [f32; 2],
     pub(crate) offset_epoch: &'a mut u64,
-    pub(crate) sample_time: Option<Instant>,
-    pub(crate) scale: f32,
-    pub(crate) motion_mode: MotionMode,
-    pub(crate) anim: Option<&'a AnimTable>,
-    pub(crate) repaint: &'a mut bool,
+    pub(crate) frame: &'a PropsFrame<'a>,
+    /// Set by [`Self::request_paint`]: the Props pass marks the node's Paint
+    /// after the call, and the frame's post-Props Paint pass runs it.
+    pub(crate) repaint: bool,
 }
 
 impl PropsCx<'_> {
@@ -2069,20 +2077,20 @@ impl PropsCx<'_> {
     /// `Instant::now()`.
     #[must_use]
     pub const fn sample_time(&self) -> Option<Instant> {
-        self.sample_time
+        self.frame.sample_time
     }
 
     /// Device scale factor for this window (used by spring settle thresholds
     /// `1.0 / scale`).
     #[must_use]
     pub const fn scale(&self) -> f32 {
-        self.scale
+        self.frame.scale
     }
 
-    /// Current window [`MotionMode`].
+    /// Current effective window [`MotionMode`] (`min(os_cap, app_mode)`).
     #[must_use]
     pub const fn motion_mode(&self) -> MotionMode {
-        self.motion_mode
+        self.frame.motion_mode
     }
 
     /// Sample the active one-shot [`crate::anim::Track`] or
@@ -2091,8 +2099,9 @@ impl PropsCx<'_> {
     /// registered on `channel`.
     #[must_use]
     pub fn anim_value(&self, channel: u16) -> Option<f32> {
-        self.anim?
-            .sample(self.node, channel, self.scale)
+        self.frame
+            .anim?
+            .sample(self.node, channel, self.frame.scale)
             .map(|(v, _)| v)
     }
 
@@ -2101,8 +2110,9 @@ impl PropsCx<'_> {
     /// [`Self::sample_time`]. Tracks and settled springs return `0.0`.
     #[must_use]
     pub fn anim_velocity(&self, channel: u16) -> Option<f32> {
-        self.anim?
-            .sample(self.node, channel, self.scale)
+        self.frame
+            .anim?
+            .sample(self.node, channel, self.frame.scale)
             .map(|(_, vel)| vel)
     }
 
@@ -2111,18 +2121,34 @@ impl PropsCx<'_> {
     /// one-shot is registered on `channel`).
     #[must_use]
     pub fn anim_settled(&self, channel: u16) -> bool {
-        self.anim
-            .is_none_or(|anim| anim.is_settled(self.node, channel, self.scale))
+        self.frame
+            .anim
+            .is_none_or(|anim| anim.is_settled(self.node, channel, self.frame.scale))
     }
 
-    /// Elapsed duration since `phase_origin` for an active
+    /// Elapsed duration since `phase_origin` for an active looping
     /// [`crate::anim::Activity::Ambient`] animation registered on
-    /// `(self.node(), channel)`, or `None` when paused (under
-    /// [`MotionMode::Calm`]/[`MotionMode::Off`] or after the ambient idle
-    /// timeout) so the body writes its rest state.
+    /// `(self.node(), channel)`, or `None` when paused/occluded so the body
+    /// writes its rest state.
     #[must_use]
     pub fn ambient_elapsed(&self, channel: u16) -> Option<Duration> {
-        self.anim?.ambient_elapsed(self.node, channel)
+        self.frame.anim?.ambient_elapsed(self.node, channel)
+    }
+
+    /// Normalized phase in `[0.0, 1.0)` modulo `period` computed in exact
+    /// integer nanoseconds before narrowing to `f32` (zero precision loss over
+    /// long uptimes), or `None` when paused/occluded or `period` is zero.
+    pub fn ambient_phase(&self, channel: u16, period: Duration) -> Option<f32> {
+        self.frame.anim?.ambient_phase(self.node, channel, period)
+    }
+
+    /// Sample the quantized closed-form [`crate::anim::LoopSpec`] value
+    /// registered via [`super::Lease::register_loop`] on `(self.node(),
+    /// channel)`, or `None` when paused, occluded, culled, or absent.
+    pub fn loop_value(&self, channel: u16) -> Option<f32> {
+        self.frame
+            .anim?
+            .loop_value(self.node, channel, self.frame.scale)
     }
 
     /// Set the coordinate translation applied to this node's descendants
@@ -2157,7 +2183,7 @@ impl PropsCx<'_> {
     /// depend on it before `AC5` (`bind_row` `on_end: Some(PAINT)`) replaces it.
     #[doc(hidden)]
     pub fn request_paint(&mut self) {
-        *self.repaint = true;
+        self.repaint = true;
     }
 
     /// The frame's records.

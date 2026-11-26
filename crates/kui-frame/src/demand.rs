@@ -36,12 +36,12 @@ pub enum Activity {
     /// whenever the window is visible (paused only when occluded).
     Essential,
     /// Finite one-shot polish transitions (press return, hover fade, tick
-    /// flash): runs at full refresh while visible, paused/snapped when Reduce
-    /// Motion is on or the window is occluded.
+    /// flash): runs at full refresh while visible, snapped to end under Reduce
+    /// Motion and paused when occluded.
     Decorative,
-    /// Looping ambient motion (the pulse, the caret blink, drifts): capped by
-    /// `ActivityPolicy` and paused when the window is inactive, occluded, or
-    /// Reduce Motion is on.
+    /// Looping ambient motion (the pulse, the caret blink, drifts): paced by
+    /// visible change up to native refresh while visible (including non-key
+    /// background windows), and paused when occluded or Reduce Motion is on.
     Ambient,
 }
 

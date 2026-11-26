@@ -18,6 +18,7 @@ use kui_records::{PaletteEntry, PaletteRangeError};
 use crate::anim::Curve;
 
 use super::{Lease, Marks, Phases, StateId};
+use crate::anim::MotionMode;
 
 /// A reducer of state `S` with message `M`, called with an argument `A`
 /// when fired (the event's data: a pointer position, a key; `()` for none).
@@ -275,6 +276,18 @@ impl ActionCx<'_> {
         curve: Curve,
     ) -> Result<(), PaletteRangeError> {
         self.phases.fade_palette_impl(first, to, duration, curve)
+    }
+
+    /// Request an app-level [`MotionMode`], clamped against any stricter OS
+    /// cap set via [`Phases::set_motion_cap`].
+    pub fn set_motion_mode(&mut self, mode: MotionMode) {
+        self.phases.set_motion_mode(mode);
+    }
+
+    /// Current effective [`MotionMode`] (`min(os_cap, app_mode)`).
+    #[must_use]
+    pub const fn motion_mode(&self) -> MotionMode {
+        self.phases.motion_mode()
     }
 }
 
