@@ -579,6 +579,22 @@ impl Themes {
         });
     }
 
+    /// Opt in to (or disable with `None`) an ambient inactivity timeout after
+    /// which looping effects pause at rest until the next user input (`None`
+    /// by default; forwards directly to [`Lease::set_ambient_idle_timeout`]).
+    pub fn set_ambient_idle(self, lease: &mut Lease<'_>, timeout: Option<Duration>) {
+        let _ = self;
+        lease.set_ambient_idle_timeout(timeout);
+    }
+
+    /// Configured opt-in ambient inactivity timeout (`None` by default;
+    /// forwards directly to [`Lease::ambient_idle_timeout`]).
+    #[must_use]
+    pub fn ambient_idle(self, lease: &Lease<'_>) -> Option<Duration> {
+        let _ = self;
+        lease.ambient_idle_timeout()
+    }
+
     /// Hold scheme `scheme`: write (or, when [`Self::crossfade`] is non-zero,
     /// cross-fade in linear premultiplied RGBA using [`Curve::EASE`]) the
     /// ambient chrome and accent blocks, each fixed accent block solved under

@@ -1,5 +1,5 @@
-//! Closed-form overlay-band visual effects (`WFX1b`, look/motion design
-//! §3.2–§3.5, §6.4–§6.5).
+//! Closed-form overlay-band visual effects (`WFX1b` / `WFX2`, look/motion
+//! design §3.2–§3.5, §5, §6.4–§6.5).
 //!
 //! An effect is pure data attached to a theme [`Feel`] per
 //! `(Part, Finish)` or overridden per control instance via `.fx` / `.fx_also`.
@@ -8,6 +8,16 @@
 //! computes the local `[0..w, 0..h]` [`Anchor`], and hands closed-form
 //! [`EmitterRec`] records to the window's overlay-band table keyed by
 //! `(node, slot)` so auto-repeat restarts in place without stacking bursts.
+//!
+//! State-bound looping [`Ambient`] effects attach to [`EffectSet::ambient`].
+//! [`AmbientKind::Drift`] emits a closed-form `life_ms == 0` overlay-band
+//! emitter whose occlusion stop/resume, out-of-view culling, perceptual-step
+//! pacing, `MotionMode::{Calm, Off}`, and opt-in idle timeout are enforced by
+//! `kui-core`; [`AmbientKind::Pulse`] stays gated off by
+//! [`crate::feel::fidelity::AMBIENT_PULSES`] until R5 dirty-subtree row resolve
+//! (`w-design` ruling 10).
+
+use std::ops::{BitOr, BitOrAssign};
 
 use kui_core::anim::Curve;
 use kui_core::input::Point;
@@ -18,7 +28,7 @@ use kui_records::{
 };
 
 use crate::chassis::{CUES, Cue};
-use crate::feel::{Feel, Finish, Part};
+use crate::feel::{Feel, Finish, Part, STATES, State};
 use crate::look::Look;
 use crate::theme::{CHROME_TOKENS, Token};
 
@@ -33,6 +43,228 @@ pub const FX_LIFE_MS: u16 = 1_200;
 
 /// Maximum logical-point reach outside a control's bounds (§3.4).
 pub const FX_REACH: f32 = 96.0;
+
+/// Minimum allowed cycle period (ms) for an [`Ambient`] pulse or drift.
+pub const MIN_AMBIENT_PERIOD_MS: u16 = 100;
+
+/// Reserved overlay-band slot on each control for its [`AmbientKind::Drift`]
+/// emitter, disjoint from all one-shot cue slots `0..(CUES * FX_EMITTERS)`.
+pub const AMBIENT_DRIFT_SLOT: u8 = (CUES * FX_EMITTERS) as u8;
+
+/// Bitset of control visual [`State`]s (plus visible keyboard focus) in which
+/// an [`Ambient`] effect is active (§5 #3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct States(u8);
+
+impl States {
+    /// Empty state set (refused by [`Ambient::fits`]).
+    pub const EMPTY: Self = Self(0);
+    /// Resting idle state.
+    pub const IDLE: Self = Self::of(State::Idle);
+    /// Pointer hover state.
+    pub const HOVER: Self = Self::of(State::Hover);
+    /// Pressed / held state.
+    pub const PRESSED: Self = Self::of(State::Pressed);
+    /// Latched / selected state.
+    pub const SELECTED: Self = Self::of(State::Selected);
+    /// Disabled state.
+    pub const DISABLED: Self = Self::of(State::Disabled);
+    /// Blocked state.
+    pub const BLOCKED: Self = Self::of(State::Blocked);
+    /// Visible keyboard focus ring active on the control.
+    pub const FOCUS: Self = Self(1u8 << (STATES as u8));
+    /// All six visual [`State`] variants.
+    pub const ALL: Self = Self((1u8 << STATES) - 1);
+
+    /// Singleton set containing `state`.
+    #[must_use]
+    pub const fn of(state: State) -> Self {
+        Self(1u8 << (state as u8))
+    }
+
+    /// Raw bitmask.
+    #[must_use]
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    /// Whether no state bit is set.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Whether `state` is in this set.
+    #[must_use]
+    pub const fn contains(self, state: State) -> bool {
+        self.0 & (1u8 << (state as u8)) != 0
+    }
+
+    /// Whether [`Self::FOCUS`] is in this set.
+    #[must_use]
+    pub const fn contains_focus(self) -> bool {
+        self.0 & Self::FOCUS.0 != 0
+    }
+
+    /// Whether this set matches a control in visual `state` with visible
+    /// keyboard focus `focused`.
+    #[must_use]
+    pub const fn matches(self, state: State, focused: bool) -> bool {
+        self.contains(state) || (focused && self.contains_focus())
+    }
+
+    /// Union of `self` and `other`.
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Return `self` with `state` added.
+    #[must_use]
+    pub const fn with(self, state: State) -> Self {
+        Self(self.0 | (1u8 << (state as u8)))
+    }
+}
+
+impl From<State> for States {
+    fn from(state: State) -> Self {
+        Self::of(state)
+    }
+}
+
+impl BitOr for States {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self::Output {
+        self.union(rhs)
+    }
+}
+
+impl BitOr<State> for States {
+    type Output = Self;
+
+    fn bitor(self, rhs: State) -> Self::Output {
+        self.with(rhs)
+    }
+}
+
+impl BitOr for State {
+    type Output = States;
+
+    fn bitor(self, rhs: Self) -> Self::Output {
+        States::of(self).with(rhs)
+    }
+}
+
+impl BitOrAssign for States {
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
+impl BitOrAssign<State> for States {
+    fn bitor_assign(&mut self, rhs: State) {
+        self.0 |= 1u8 << (rhs as u8);
+    }
+}
+
+/// Kind of state-gated ambient loop declared in [`EffectSet::ambient`]
+/// (`WFX2`, look/motion design §5).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AmbientKind {
+    /// Periodic opacity breathing on the control's opacity row (`row(1)`).
+    ///
+    /// Validated at compile time by [`Ambient::fits`], and gated off at run
+    /// time by [`crate::feel::fidelity::AMBIENT_PULSES`] (`false`) until R5
+    /// dirty-subtree row resolve (`w-design` ruling 10).
+    Pulse {
+        /// `[min, max]` opacity bounds in `0.0..=1.0` (`min <= max`).
+        opacity: [f32; 2],
+        /// Full ping-pong cycle period in milliseconds
+        /// (`>= MIN_AMBIENT_PERIOD_MS`).
+        period_ms: u16,
+        /// Easing curve applied to each half-cycle.
+        curve: Curve,
+    },
+    /// Continuous closed-form overlay-band emitter (`life_ms == 0`), rendered
+    /// in `Layer::Overlay` with 60 s shader rebasing and zero per-frame record
+    /// writes.
+    Drift {
+        /// Closed-form GPU emitter (palette token only; [`Token::Clear`]
+        /// refused by [`Ambient::fits`]).
+        emitter: Emitter,
+        /// Cycle period in milliseconds (`>= MIN_AMBIENT_PERIOD_MS`).
+        period_ms: u16,
+        /// Anchor point within the control's local `[0..w, 0..h]` bounds.
+        anchor: Anchor,
+        /// Maximum logical-point reach outside the control (`0.0..=FX_REACH`).
+        reach: f32,
+    },
+}
+
+/// Declarative, state-bound ambient effect attached via [`EffectSet::ambient`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Ambient {
+    /// Control states (and/or visible keyboard focus) in which the ambient
+    /// effect runs (§5 #3).
+    pub when: States,
+    /// Pulse (gated off until R5) or Drift (overlay-band emitter).
+    pub kind: AmbientKind,
+}
+
+impl Ambient {
+    /// Whether this ambient declaration satisfies all compile-time `WFX2`
+    /// invariants (non-empty `when`, finite parameters, `period_ms >= 100`,
+    /// valid emitter & reach).
+    #[must_use]
+    pub const fn fits(&self) -> bool {
+        if self.when.is_empty() {
+            return false;
+        }
+        match self.kind {
+            AmbientKind::Pulse {
+                opacity,
+                period_ms,
+                curve,
+            } => {
+                period_ms >= MIN_AMBIENT_PERIOD_MS
+                    && opacity[0].is_finite()
+                    && opacity[1].is_finite()
+                    && opacity[0] >= 0.0
+                    && opacity[0] <= 1.0
+                    && opacity[1] >= 0.0
+                    && opacity[1] <= 1.0
+                    && opacity[0] <= opacity[1]
+                    && curve_is_finite(curve)
+            }
+            AmbientKind::Drift {
+                emitter,
+                period_ms,
+                reach,
+                ..
+            } => {
+                period_ms >= MIN_AMBIENT_PERIOD_MS
+                    && reach.is_finite()
+                    && reach >= 0.0
+                    && reach <= FX_REACH
+                    && emitter.fits()
+            }
+        }
+    }
+
+    /// Whether this ambient effect is a [`AmbientKind::Pulse`].
+    #[must_use]
+    pub const fn is_pulse(&self) -> bool {
+        matches!(self.kind, AmbientKind::Pulse { .. })
+    }
+
+    /// Whether this ambient effect is a [`AmbientKind::Drift`].
+    #[must_use]
+    pub const fn is_drift(&self) -> bool {
+        matches!(self.kind, AmbientKind::Drift { .. })
+    }
+}
 
 /// Reserved sound identifier for cue audio hooks (always [`SoundId::NONE`] in
 /// `WFX1`).
@@ -319,19 +551,19 @@ impl EffectRecipe {
     }
 }
 
-/// Cue-indexed table of effects attached to a `(Part, Finish)` in a
-/// [`Feel`] or overridden per control instance via `.fx` / `.fx_also`.
+/// Cue-indexed table of effects (and optional state-bound [`Ambient`] loop)
+/// attached to a `(Part, Finish)` in a [`Feel`] or overridden per control
+/// instance via `.fx` / `.fx_also`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EffectSet {
     on: [Option<&'static EffectRecipe>; CUES],
-    /// Reserved for `WFX2` ambient effects (always `None` in `WFX1`).
-    ambient: Option<()>,
-    /// Reserved audio cue table (always [`SoundId::NONE`] in `WFX1`).
+    ambient: Option<&'static Ambient>,
+    /// Reserved audio cue table (always [`SoundId::NONE`] in `WFX1`/`WFX2`).
     sound: [SoundId; CUES],
 }
 
 impl EffectSet {
-    /// An empty effect set: no effects on any cue.
+    /// An empty effect set: no cue effects and no ambient effect.
     pub const NONE: Self = Self {
         on: [None; CUES],
         ambient: None,
@@ -345,22 +577,45 @@ impl EffectSet {
         self
     }
 
+    /// Return a copy of this set with state-bound ambient effect `ambient`
+    /// attached (§5).
+    #[must_use]
+    pub const fn ambient(mut self, ambient: &'static Ambient) -> Self {
+        self.ambient = Some(ambient);
+        self
+    }
+
     /// The effect recipe bound to `cue`, if any.
     #[must_use]
     pub const fn get(&self, cue: Cue) -> Option<&'static EffectRecipe> {
         self.on[cue as usize]
     }
 
+    /// The ambient effect attached to this set, if any.
+    #[must_use]
+    pub const fn ambient_effect(&self) -> Option<&'static Ambient> {
+        self.ambient
+    }
+
+    /// Whether this set declares an [`Ambient`] effect.
+    #[must_use]
+    pub const fn has_ambient(&self) -> bool {
+        self.ambient.is_some()
+    }
+
     /// The reserved sound cue slot for `cue` (always [`SoundId::NONE`] in
-    /// `WFX1`).
+    /// `WFX1`/`WFX2`).
     #[must_use]
     pub const fn sound_for(&self, cue: Cue) -> SoundId {
         self.sound[cue as usize]
     }
 
-    /// Whether no cue in this set has an effect recipe.
+    /// Whether no cue and no ambient effect is declared in this set.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
+        if self.ambient.is_some() {
+            return false;
+        }
         let mut i = 0;
         while i < CUES {
             if self.on[i].is_some() {
@@ -371,10 +626,13 @@ impl EffectSet {
         true
     }
 
-    /// Whether every recipe in this set fits the `WFX1` compile-time budgets.
+    /// Whether every cue recipe and ambient entry in this set fits the
+    /// compile-time `WFX1`/`WFX2` budgets.
     #[must_use]
     pub const fn fits(&self) -> bool {
-        if self.ambient.is_some() {
+        if let Some(ambient) = self.ambient
+            && !ambient.fits()
+        {
             return false;
         }
         let mut i = 0;
@@ -389,7 +647,7 @@ impl EffectSet {
         true
     }
 
-    /// Whether every recipe in this set fits the `WFX1` budgets for `part`.
+    /// Whether every cue recipe and ambient entry in this set fits for `part`.
     #[must_use]
     pub const fn fits_part(&self, _part: Part) -> bool {
         self.fits()
@@ -441,6 +699,49 @@ impl FxOverride {
                 Some(recipe) => Some(recipe),
                 None => match feel {
                     Some(f) => f.effect_set(part, finish).get(cue),
+                    None => None,
+                },
+            },
+        }
+    }
+
+    /// Whether this instance installs a `.fx(...)` or `.fx_also(...)` override
+    /// (fast single-byte tag check without copying or dereferencing).
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_override(&self) -> bool {
+        !matches!(self, Self::Theme)
+    }
+
+    /// Whether this instance override carries its own ambient declaration
+    /// (independent of the theme feel).
+    #[must_use]
+    pub const fn has_own_ambient(self) -> bool {
+        match self {
+            Self::Theme => false,
+            Self::Replace(set) | Self::Overlay(set) => set.has_ambient(),
+        }
+    }
+
+    /// Resolve the active [`Ambient`] effect for `(feel, part, finish)`
+    /// respecting `.fx` replace, `.fx_also` overlay, and [`Feel::is_still`].
+    #[must_use]
+    pub const fn resolve_ambient(
+        self,
+        feel: Option<&'static Feel>,
+        part: Part,
+        finish: Finish,
+    ) -> Option<&'static Ambient> {
+        match self {
+            Self::Theme => match feel {
+                Some(f) => f.ambient(part, finish),
+                None => None,
+            },
+            Self::Replace(set) => set.ambient_effect(),
+            Self::Overlay(set) => match set.ambient_effect() {
+                Some(ambient) => Some(ambient),
+                None => match feel {
+                    Some(f) => f.ambient(part, finish),
                     None => None,
                 },
             },
@@ -574,6 +875,90 @@ pub fn build_emitter_rec(
                 life_ms: recipe.life_ms,
                 row,
             }))
+        }
+    }
+}
+
+/// Build one looping ambient [`EmitterRec`] (`life_ms == 0`) for an
+/// [`AmbientKind::Drift`]. Returns `None` for invalid/clear tokens or
+/// `period_ms < MIN_AMBIENT_PERIOD_MS`.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn build_ambient_drift_rec(
+    emitter: &Emitter,
+    period_ms: u16,
+    anchor: Anchor,
+    look: Look,
+    size: Size,
+    row: RowIndex,
+    start_ns: u64,
+    seed: u32,
+) -> Option<EmitterRec> {
+    if period_ms < MIN_AMBIENT_PERIOD_MS {
+        return None;
+    }
+    let anchor_pt = resolve_anchor(anchor, size, None);
+    let cycle_secs = f32::from(period_ms) * 0.001;
+    match *emitter {
+        Emitter::Burst {
+            count,
+            speed,
+            cone,
+            gravity,
+            drag,
+            size: p_size,
+            fade,
+            token,
+            blend,
+            shape,
+        } => {
+            let slot = palette_slot(look, token)?;
+            Some(EmitterRec::burst(BurstSpec {
+                anchor: anchor_pt,
+                count,
+                speed,
+                cone: [cone[0].to_radians(), cone[1].to_radians()],
+                gravity,
+                drag,
+                size: p_size,
+                fade: to_emitter_curve(fade),
+                seed,
+                palette_slot: slot,
+                blend: blend.to_record(),
+                shape: shape.to_record(),
+                start_ns,
+                life_ms: 0,
+                row,
+            })
+            .looping())
+        }
+        Emitter::Ring {
+            from,
+            to,
+            width,
+            ease,
+            fade,
+            token,
+            blend,
+        } => {
+            let slot = palette_slot(look, token)?;
+            Some(
+                EmitterRec::ring(RingSpec {
+                    anchor: anchor_pt,
+                    from_r: from,
+                    to_r: to,
+                    width,
+                    ease: to_emitter_curve(ease),
+                    fade: to_emitter_curve(fade),
+                    palette_slot: slot,
+                    blend: blend.to_record(),
+                    start_ns,
+                    life_ms: 0,
+                    row,
+                })
+                .looping()
+                .with_ambient_period_s(cycle_secs),
+            )
         }
     }
 }

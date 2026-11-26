@@ -1,4 +1,5 @@
-//! Overlay-band visual effect scenes (`WFX1b`, look/motion design §3.4, §7.2):
+//! Overlay-band visual effect scenes (`WFX1b` / `WFX2`, look/motion design
+//! §3.4, §5, §7.2):
 //!
 //! - `fx/burst_64`: one closed-form 64-particle [`Emitter::Burst`] in the
 //!   overlay band composited over the 2,000-row retained target, advancing
@@ -8,6 +9,9 @@
 //!   ([`MAX_WINDOW_EMITTERS`] = 64 live 64-particle bursts =
 //!   [`MAX_WINDOW_PARTICLES`] = 4,096 expanded GPU sprite instances at up to
 //!   16 pt diameter) spread across the 3024 × 1964 retained target.
+//! - `fx/ambient_drift_4`: four live `life_ms == 0` ambient drifts composited
+//!   over the 2,000-row retained target at native 120 Hz refresh with zero
+//!   retained redraws and zero intermediate `FrameDelta` writes.
 
 use std::sync::Arc;
 
@@ -20,8 +24,8 @@ use kui_records::{
 };
 use kui_render::{DeviceOptions, DeviceShared, RetainedTarget, WindowRenderer};
 use kui_widgets::fx::{
-    Anchor, Blend, EffectRecipe, Emitter, FX_LIFE_MS, FX_PARTICLES, Sprite, build_emitter_rec,
-    palette_slot,
+    Ambient, AmbientKind, Anchor, Blend, EffectRecipe, Emitter, FX_LIFE_MS, FX_PARTICLES, Sprite,
+    States, build_ambient_drift_rec, build_emitter_rec, palette_slot,
 };
 use kui_widgets::theme::{APP_SLOTS, AccentBlock, Token};
 use kui_widgets::{Look, fx};
@@ -35,9 +39,15 @@ use crate::harness::{FrameCx, OpenCx, Scene, SceneEntry};
 /// 120 Hz planned-time step in nanoseconds.
 const FRAME_STEP_NS: u64 = 8_333_333;
 
-/// Wrap period strictly below [`FX_LIFE_MS`] so every frame keeps all emitters
-/// live and mid-flight.
+/// Wrap period strictly below [`FX_LIFE_MS`] so every frame keeps all one-shot
+/// bursts live and mid-flight.
 const WRAP_NS: u64 = 1_000_000_000;
+
+/// Wrap period equal to 10 exact cycles of [`AMBIENT_DRIFT`] (24 s).
+const AMBIENT_WRAP_NS: u64 = 24_000_000_000;
+
+/// Number of simultaneous ambient drifts measured in `fx/ambient_drift_4`.
+const AMBIENT_DRIFT_COUNT: usize = 4;
 
 /// Overlay-band segment index above the 2,000-row list's segments.
 const BAND_SEG_ID: SegmentId = match SegmentId::new(8_192, 0) {
@@ -67,7 +77,30 @@ static BURST_64_RECIPE: EffectRecipe = EffectRecipe {
     reach: fx::FX_REACH,
 };
 
+/// Single ambient drift definition (`life_ms == 0`, 2.4 s cycle).
+static AMBIENT_DRIFT: Ambient = Ambient {
+    when: States::IDLE,
+    kind: AmbientKind::Drift {
+        emitter: Emitter::Burst {
+            count: 16,
+            speed: [8.0, 22.0],
+            cone: [240.0, 300.0],
+            gravity: -6.0,
+            drag: 1.2,
+            size: [10.0, 3.0],
+            fade: Curve::EaseOut,
+            token: Token::Accent,
+            blend: Blend::Add,
+            shape: Sprite::Dot,
+        },
+        period_ms: 2_400,
+        anchor: Anchor::Center,
+        reach: fx::FX_REACH,
+    },
+};
+
 const _: () = assert!(BURST_64_RECIPE.fits());
+const _: () = assert!(AMBIENT_DRIFT.fits());
 
 /// Registered overlay-band effect scenes.
 pub static SCENES: &[SceneEntry] = &[
@@ -81,12 +114,18 @@ pub static SCENES: &[SceneEntry] = &[
         about: "full per-window overlay-band budget: 64 live 64-particle bursts (4,096 sprites <= 16 pt) composited at 120 Hz",
         open: |cx| open(cx, FxKind::BudgetFull),
     },
+    SceneEntry {
+        name: "fx/ambient_drift_4",
+        about: "four live life_ms == 0 ambient drifts composited over the 2,000-row retained target at 120 Hz",
+        open: |cx| open(cx, FxKind::AmbientDrift4),
+    },
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FxKind {
     Burst64,
     BudgetFull,
+    AmbientDrift4,
 }
 
 impl FxKind {
@@ -94,6 +133,22 @@ impl FxKind {
         match self {
             Self::Burst64 => 1,
             Self::BudgetFull => MAX_WINDOW_EMITTERS,
+            Self::AmbientDrift4 => AMBIENT_DRIFT_COUNT,
+        }
+    }
+
+    const fn cols(self) -> usize {
+        match self {
+            Self::Burst64 => 1,
+            Self::BudgetFull => 8,
+            Self::AmbientDrift4 => 2,
+        }
+    }
+
+    const fn wrap_ns(self) -> u64 {
+        match self {
+            Self::Burst64 | Self::BudgetFull => WRAP_NS,
+            Self::AmbientDrift4 => AMBIENT_WRAP_NS,
         }
     }
 }
@@ -101,7 +156,7 @@ impl FxKind {
 /// Build the initial overlay-band emitter records for `kind`.
 fn build_records(kind: FxKind) -> Vec<EmitterRec> {
     let count = kind.emitter_count();
-    let cols = if count == 1 { 1 } else { 8 };
+    let cols = kind.cols();
     let rows = count.div_ceil(cols);
     let logical_w = quads::TARGET.0 as f32 / SCALE;
     let logical_h = quads::TARGET.1 as f32 / SCALE;
@@ -114,17 +169,42 @@ fn build_records(kind: FxKind) -> Vec<EmitterRec> {
         let row_i = i / cols;
         let x = logical_w * (col as f32 + 0.5) / cols as f32;
         let y = logical_h * (row_i as f32 + 0.5) / rows as f32;
-        let mut rec = build_emitter_rec(
-            &BURST_64_RECIPE.emitters[0],
-            &BURST_64_RECIPE,
-            look,
-            Size::new(x * 2.0, y * 2.0),
-            None,
-            RowIndex::ZERO,
-            0,
-            0x9e37_79b1_u32.wrapping_mul((i as u32) + 1),
-        )
-        .expect("valid burst emitter");
+        let seed = 0x9e37_79b1_u32.wrapping_mul((i as u32) + 1);
+        let mut rec = match kind {
+            FxKind::Burst64 | FxKind::BudgetFull => build_emitter_rec(
+                &BURST_64_RECIPE.emitters[0],
+                &BURST_64_RECIPE,
+                look,
+                Size::new(x * 2.0, y * 2.0),
+                None,
+                RowIndex::ZERO,
+                0,
+                seed,
+            )
+            .expect("valid burst emitter"),
+            FxKind::AmbientDrift4 => {
+                let AmbientKind::Drift {
+                    emitter,
+                    period_ms,
+                    anchor,
+                    ..
+                } = &AMBIENT_DRIFT.kind
+                else {
+                    unreachable!("AMBIENT_DRIFT is a Drift");
+                };
+                build_ambient_drift_rec(
+                    emitter,
+                    *period_ms,
+                    *anchor,
+                    look,
+                    Size::new(x * 2.0, y * 2.0),
+                    RowIndex::ZERO,
+                    0,
+                    seed,
+                )
+                .expect("valid ambient drift emitter")
+            }
+        };
         // Verify zero-literal palette slot resolution matches Look::paint(Token::Accent).
         debug_assert_eq!(rec.palette_slot(), accent_slot);
         // Repoint slot only if the caller wants APP_SLOTS; keep ambient Accent slot
@@ -176,6 +256,7 @@ struct FxScene {
     target: RetainedTarget,
     drawable: wgpu::Texture,
     step_ns: u64,
+    wrap_ns: u64,
 }
 
 fn open(cx: &OpenCx, kind: FxKind) -> Result<Box<dyn Scene>, OpenError> {
@@ -230,6 +311,7 @@ fn open(cx: &OpenCx, kind: FxKind) -> Result<Box<dyn Scene>, OpenError> {
         target,
         drawable,
         step_ns: FRAME_STEP_NS,
+        wrap_ns: kind.wrap_ns(),
     }))
 }
 
@@ -251,7 +333,7 @@ impl Scene for FxScene {
     }
 
     fn frame(&mut self, cx: &mut FrameCx<'_>) {
-        self.step_ns = (self.step_ns + FRAME_STEP_NS) % WRAP_NS;
+        self.step_ns = (self.step_ns + FRAME_STEP_NS) % self.wrap_ns;
         if self.step_ns == 0 {
             self.step_ns = FRAME_STEP_NS;
         }
@@ -292,6 +374,7 @@ mod tests {
     fn fx_scenes_registered_and_match_budgets() {
         assert!(scenes::find("fx/burst_64").is_some());
         assert!(scenes::find("fx/budget_full").is_some());
+        assert!(scenes::find("fx/ambient_drift_4").is_some());
 
         let burst_64 = build_records(FxKind::Burst64);
         assert_eq!(burst_64.len(), 1);
@@ -301,5 +384,9 @@ mod tests {
         assert_eq!(budget.len(), MAX_WINDOW_EMITTERS);
         let total_instances: u32 = budget.iter().map(EmitterRec::draw_instances).sum();
         assert_eq!(total_instances, MAX_WINDOW_PARTICLES);
+
+        let drift_4 = build_records(FxKind::AmbientDrift4);
+        assert_eq!(drift_4.len(), AMBIENT_DRIFT_COUNT);
+        assert!(drift_4.iter().all(|rec| rec.life_ms() == 0));
     }
 }

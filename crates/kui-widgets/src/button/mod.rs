@@ -716,9 +716,6 @@ impl<C, W: CueTrigger> ButtonBody<C, W> {
         ring: Option<&Recipe>,
     ) {
         let tracks_size = self.motion.tracks_size();
-        if tracks_size && !cx.is_recheck() {
-            self.motion.note_size(size);
-        }
         let chassis_row = tracks_size.then(|| self.motion.chassis_row(cx)).flatten();
         let part = PartDraw::new(recipe, state, [0.0, 0.0, size.width, size.height]).ring(ring);
         if ring.is_none() && !self.motion.has_fade() {
@@ -756,6 +753,36 @@ impl<C, W: CueTrigger> ButtonBody<C, W> {
             }
         }
     }
+
+    #[cold]
+    #[inline(never)]
+    fn props_ambient_cold(
+        &mut self,
+        rd: &Rd<'_, lane::Props>,
+        cx: &mut PropsCx<'_>,
+        button: &Button<C, W>,
+        look: Look,
+    ) {
+        let feel = look.try_feel_in_props(rd, cx);
+        let state = self.interaction.state(button.enabled);
+        let focused = self.interaction.ring(button.enabled);
+        if self.motion.sync_ambient_cold(
+            cx,
+            look,
+            feel,
+            Part::Key,
+            button.finish,
+            button.fx,
+            state,
+            focused,
+        ) {
+            let _ = look.ambient_gen(rd);
+        }
+        self.motion.write_props(cx, look, button.enabled);
+        button
+            .cue_watch
+            .poll(&mut self.cue_watch, rd, cx, look, button.finish, button.fx);
+    }
 }
 
 impl<C: Click, W: CueTrigger> Body for ButtonBody<C, W> {
@@ -788,6 +815,7 @@ impl<C: Click, W: CueTrigger> Body for ButtonBody<C, W> {
         let size = cx.size();
         if !cx.is_recheck() {
             W::note_size(&mut self.cue_watch, size);
+            self.motion.note_size(size);
         }
         let state = self.interaction.state(button.enabled);
         if ring.is_none() && !self.motion.is_active() {
@@ -805,10 +833,14 @@ impl<C: Click, W: CueTrigger> Body for ButtonBody<C, W> {
 
     fn props(&mut self, rd: &Rd<'_, lane::Props>, cx: &mut PropsCx<'_>) {
         let button = rd.widget::<Button<C, W>>();
+        if cx.full() || self.motion.needs_ambient_check() || button.fx.is_override() {
+            self.props_ambient_cold(rd.unpropped(), cx, button, button.look);
+            return;
+        }
         self.motion.write_props(cx, button.look, button.enabled);
         button.cue_watch.poll(
             &mut self.cue_watch,
-            rd,
+            rd.unpropped(),
             cx,
             button.look,
             button.finish,
