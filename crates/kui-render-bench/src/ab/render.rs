@@ -45,7 +45,7 @@ use crate::scenes::lines::LineGrid;
 use crate::scenes::list::{ListScene, ListSize, ListStyle};
 use crate::scenes::quads::{GridSize, Phase, QuadGrid, QuadStyle};
 use crate::scenes::rows::{RowsScene, RowsSize};
-use crate::scenes::widgets::FeelSwitch;
+use crate::scenes::widgets::{FeelSwitch, ScrollKeys};
 
 /// Unmeasured frames before the measured ones.
 const WARMUP: u64 = 60;
@@ -54,7 +54,7 @@ const FRAMES: u64 = 240;
 
 /// The workloads: a name, its scene, the phase each frame runs, and how
 /// its frames are drawn (`render_full`, or `render`).
-const RUNS: [(&str, MakeGrid, Phase, Drawn); 24] = [
+const RUNS: [(&str, MakeGrid, Phase, Drawn); 26] = [
     (
         "render/rrect_tick",
         || Box::new(QuadGrid::with_style(GridSize::K145, QuadStyle::Rounded)),
@@ -144,6 +144,18 @@ const RUNS: [(&str, MakeGrid, Phase, Drawn); 24] = [
         || Box::new(FeelSwitch::new()),
         Phase::Tick,
         Drawn::Whole,
+    ),
+    (
+        "render/scroll_keys_100",
+        || Box::new(ScrollKeys::new(100)),
+        Phase::Tick,
+        Drawn::Damaged,
+    ),
+    (
+        "render/scroll_keys_1k",
+        || Box::new(ScrollKeys::new(1_000)),
+        Phase::Tick,
+        Drawn::Damaged,
     ),
     (
         "render/empty_full",
@@ -438,6 +450,7 @@ mod tests {
                 "widgets/feel_override_1k",
                 "widgets/scheme_switch_1k",
                 "widgets/reconcile_10k_equal",
+                "widgets/release_ease_1k",
                 "render/rrect_tick",
                 "render/lines_tick",
                 "render/quads_145k_churn",
@@ -453,6 +466,8 @@ mod tests {
                 "render/glyphs_turned_tick",
                 "render/mixed_quads_glyphs_tick",
                 "render/feel_switch_1k",
+                "render/scroll_keys_100",
+                "render/scroll_keys_1k",
                 "render/empty_full",
                 "render/rows_1k_scroll_1",
                 "render/rows_1k_scroll_subpx",

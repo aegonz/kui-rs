@@ -354,9 +354,9 @@ impl Look {
         }
     }
 
-    /// Read the active feel untracked through `lease` (for event-time geometry
-    /// queries such as text-field hit-testing): returns `Some(feel)` directly
-    /// for sealed looks without touching any state table.
+    /// Read the active feel untracked through `lease` (for event-time queries):
+    /// returns `Some(feel)` directly for sealed looks without touching any state
+    /// table, panicking on [`Self::BARE`].
     #[inline]
     pub(crate) fn feel_untracked(self, lease: &Lease<'_>) -> Option<&'static Feel> {
         match self.source {
@@ -366,6 +366,16 @@ impl Look {
         }
     }
 
+    /// Non-panicking untracked feel lookup (returns `None` for [`Self::BARE`]
+    /// or a removed scope).
+    #[inline]
+    pub(crate) fn try_feel_untracked(self, lease: &Lease<'_>) -> Option<&'static Feel> {
+        match self.source {
+            Source::Scope { id, .. } => lease.state(id).map(|scope| scope.feel(lease)),
+            Source::Sealed { feel, .. } => Some(feel.0),
+            Source::Bare { .. } => None,
+        }
+    }
     /// Part `part`'s recipe in finish `finish`, read in `rd`'s lane: a feel
     /// switch that changes it re-runs that lane for scope looks, while a
     /// [`Self::sealed`] look resolves directly with zero cell reads and zero

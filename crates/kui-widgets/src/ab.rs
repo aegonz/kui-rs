@@ -13,20 +13,23 @@
 //! did less stops the run instead of reading as faster. The asserts are a
 //! few compares a frame on both sides.
 
-use kui_core::cells::Local;
-use kui_core::layout::Flex;
-use kui_core::node::{MountSpec, NodeKind, SegmentSpec};
-use kui_core::paint::CornerRadii;
-use kui_core::phase::{Body, Config, PAINT, PaintCx, Phases, Rd, StateId, lane};
-use kui_core::visits::Visits;
-use kui_records::{DeltaCapacity, FrameDelta, PaletteEntry};
+use std::time::{Duration, Instant};
 
-use crate::feel::{Feel, Finish, Part, Recipe};
+use kui_core::cells::Local;
+use kui_core::input::{Button as Pointer, Input, Modifiers, Pending, Point, Stamp};
+use kui_core::layout::{Flex, Size, SizedBox};
+use kui_core::node::{MountSpec, NodeId, NodeKind, SegmentSpec};
+use kui_core::paint::CornerRadii;
+use kui_core::phase::{Body, Config, PAINT, PROPS, PaintCx, Phases, Rd, StateId, lane};
+use kui_core::visits::Visits;
+use kui_records::{DeltaCapacity, FrameDelta, PaletteEntry, RowWrite};
+
+use crate::feel::{Curve, Feel, Finish, MOTION_MS, Part, Press, Recipe, Sweep, Transition};
 use crate::look::{Theme, WidgetProps};
 use crate::probe;
 use crate::theme::{ACCENT_TOKENS, CHROME_TOKENS, ChromeBlock, Scheme, Srgb, Token};
 use crate::themes::{FeelId, SchemeId, Themes};
-use crate::{Button, Component, Root, Ui, Widget};
+use crate::{Button, ButtonBody, Component, Root, Scroll, ScrollAxes, ScrollState, Ui, Widget};
 
 /// The keys on a [`ThemeLoad`]'s board.
 pub const KEYS: usize = 1_000;
@@ -100,6 +103,9 @@ pub struct ThemeLoad {
     flipped: bool,
     /// The background's entry the last scheme frame published.
     bg: PaletteEntry,
+    /// Node-owned resting chassis rows emitted by the first frame's `Props`
+    /// pass, replayed alongside `Phases::replay` in [`Self::replay`].
+    initial_rows: Vec<RowWrite>,
 }
 
 impl ThemeLoad {
@@ -138,7 +144,7 @@ impl ThemeLoad {
     ) -> Self {
         let config = Config {
             nodes: 2 * KEYS,
-            rows: 64,
+            rows: 3 * KEYS + 64,
             ..Config::default()
         };
         let mut unrooted = Phases::unrooted(config, || {}, |_| {});
@@ -160,11 +166,13 @@ impl ThemeLoad {
             scheme,
             flipped: false,
             bg: PaletteEntry { rgba: [0.0; 4] },
+            initial_rows: Vec::new(),
         };
         let first = run(&mut load.phases, &mut load.delta);
         // Every key declares a segment and paints on the first frame. The
         // measured frames' counts are exact.
         assert!(first.lane(PAINT) >= KEYS as u64, "the board painted");
+        load.initial_rows = load.delta.rows().to_vec();
         load.delta.reset();
         load
     }
@@ -187,6 +195,9 @@ impl ThemeLoad {
     /// The window's FULL replay: what the renderer's first frame draws.
     pub fn replay(&self, delta: &mut FrameDelta) {
         self.phases.replay(delta);
+        for write in &self.initial_rows {
+            delta.write_row(write.id, write.row);
+        }
     }
 
     /// One frame recorded into `delta` for a renderer, which the caller
@@ -423,4 +434,301 @@ impl Widget for Leaf {
 /// What a frame visited, folded into one word for `black_box`.
 fn fold(visits: Visits) -> u64 {
     visits.total() + (visits.compares() << 20) + (visits.skips() << 40)
+}
+
+/// Probe key recipe with a `MOTION_MS` (600 ms) scale-return ease for
+/// [`ReleaseEaseLoad`] (`widgets/release_ease_1k`, `WM1 P2`).
+static EASE_KEY: Recipe = Recipe {
+    press: Press {
+        scale: 0.96,
+        dy: 0.0,
+    },
+    motion: [
+        Transition::INSTANT,
+        Transition {
+            ms: MOTION_MS,
+            curve: Curve::EaseOut,
+            sweep: Sweep::Scale,
+        },
+        Transition::INSTANT,
+        Transition::INSTANT,
+        Transition::INSTANT,
+    ],
+    ..*probe::FEEL.recipe(Part::Key, Finish::Neutral)
+};
+
+static EASE_FEEL: Feel = probe::FEEL
+    .derive("bench release ease")
+    .part(Part::Key, &EASE_KEY);
+
+/// `widgets/release_ease_1k` (`WM1 P2`): one key easing its press-release
+/// scale among 1,000 mounted keys (`3,000+` live rows).
+///
+/// Each measured frame advances planned sample time by 100 us inside the
+/// 600 ms ease (never settling within 2,460 warmup+measured frames; re-arms
+/// only past 5,000 steps), asserting exactly `1` `Props` visit, `0` `Paint`
+/// visits, `1` `RowWrite`, and `0` segment writes per frame.
+pub struct ReleaseEaseLoad {
+    phases: Phases,
+    delta: FrameDelta,
+    pending: Pending,
+    target_pt: Point,
+    now: Instant,
+    step: u32,
+}
+
+impl ReleaseEaseLoad {
+    /// The 1,000-key board past its first frame with key #999 mid-release.
+    #[must_use]
+    pub fn new() -> Self {
+        let config = Config {
+            nodes: 2 * KEYS,
+            rows: 3 * KEYS + 64,
+            ..Config::default()
+        };
+        let mut unrooted = Phases::unrooted(config, || {}, |_| {});
+        unrooted.set_viewport(VIEW.0, VIEW.1, 1.0);
+        let theme = Theme::new(probe::SCHEME, probe::PALETTE, &EASE_FEEL);
+        let themes = theme.install(&mut unrooted.lease());
+        let mut phases = unrooted.root(themes.root(Board));
+        let mut delta = FrameDelta::with_capacity(DeltaCapacity::STARTING);
+        let t0 = Instant::now();
+        phases.frame_sampled(true, t0, &mut delta);
+        delta.reset();
+
+        // Pick the last mounted Button (highest row index among 1,000 keys).
+        let target = last_button(&phases);
+        let target_pt = center_of(&phases, target);
+        let mut load = Self {
+            phases,
+            delta,
+            pending: Pending::new(),
+            target_pt,
+            now: t0,
+            step: 0,
+        };
+        load.arm();
+        load
+    }
+
+    fn arm(&mut self) {
+        self.now += Duration::from_millis(1);
+        let t = self.now;
+        self.pending.push(Input::Move {
+            at: self.target_pt,
+            stamp: Stamp::at(t),
+        });
+        self.pending.push(Input::Down {
+            button: Pointer::Primary,
+            at: self.target_pt,
+            modifiers: Modifiers::NONE,
+            stamp: Stamp::at(t),
+        });
+        self.pending.push(Input::Up {
+            button: Pointer::Primary,
+            at: self.target_pt,
+            modifiers: Modifiers::NONE,
+            stamp: Stamp::at(t),
+        });
+        self.phases.dispatch(&mut self.pending, t);
+        self.phases.frame_sampled(false, t, &mut self.delta);
+        self.delta.reset();
+        assert_eq!(self.phases.active_animations(), 1, "release ease armed");
+        self.step = 0;
+    }
+
+    /// One mid-flight sampled ease frame.
+    ///
+    /// # Panics
+    ///
+    /// When the frame visits other than the 1 animating key's `Props` lane or
+    /// writes other than 1 row and 0 segments.
+    #[inline]
+    pub fn frame(&mut self) -> u64 {
+        if self.step >= 5_000 {
+            self.arm();
+        }
+        self.step += 1;
+        self.now += Duration::from_micros(100);
+        let before = self.phases.visits();
+        self.phases.frame_sampled(false, self.now, &mut self.delta);
+        let visits = self.phases.visits().since(before);
+        assert_eq!(visits.lane(PROPS), 1, "1 easing key runs Props");
+        assert_eq!(visits.nodes_visited(), 1, "no other lane or node runs");
+        assert_eq!(self.delta.rows().len(), 1, "1 affine row write");
+        assert!(self.delta.segments().is_empty(), "0 segment writes");
+        self.delta.reset();
+        fold(visits)
+    }
+}
+
+impl Default for ReleaseEaseLoad {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn last_button(phases: &Phases) -> NodeId {
+    let nodes = phases.nodes();
+    let mut stack = vec![phases.root()];
+    let mut last = None;
+    while let Some(id) = stack.pop() {
+        if phases.body::<ButtonBody<()>>(id).is_some() {
+            last = Some(id);
+        }
+        if let Some(children) = nodes.children(id) {
+            let kids: Vec<NodeId> = children.iter().collect();
+            stack.extend(kids.into_iter().rev());
+        }
+    }
+    last.expect("board mounts buttons")
+}
+
+fn center_of(phases: &Phases, node: NodeId) -> Point {
+    let nodes = phases.nodes();
+    let [_, _, w, h] = phases.rect(node).expect("rect");
+    let (mut ox, mut oy) = (0.0, 0.0);
+    let mut cur = Some(node);
+    while let Some(id) = cur {
+        let r = phases.rect(id).expect("rect");
+        ox += r[0];
+        oy += r[1];
+        cur = nodes.node(id).and_then(|n| n.parent());
+    }
+    Point::new(ox + 0.5 * w, oy + 0.5 * h)
+}
+
+#[derive(PartialEq)]
+struct ScrollBoard {
+    count: usize,
+    scroll: StateId<ScrollState>,
+    width: f32,
+    height: f32,
+}
+
+impl Component for ScrollBoard {
+    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        let cols = if self.count <= 200 { 2 } else { 10 };
+        let rows = self.count.div_ceil(cols);
+        ui.sized(SizedBox::fixed(Size::new(self.width, self.height)), |ui| {
+            ui.scroll(Scroll::new(self.scroll), |ui| {
+                ui.column(Flex::column().gap(4.0), |ui| {
+                    for row in 0..rows {
+                        let start = row * cols;
+                        let end = (start + cols).min(self.count);
+                        ui.key(row as u64).row(Flex::row().gap(4.0), |ui| {
+                            for i in start..end {
+                                let finish = if i % PRIMARY_EVERY == 0 {
+                                    Finish::Primary
+                                } else {
+                                    Finish::Neutral
+                                };
+                                ui.key(i as u64).add(Button::new(()).finish(finish));
+                            }
+                        });
+                    }
+                });
+            });
+        });
+    }
+}
+
+/// `render/scroll_keys_{100,1k}` (`WM1 N1`): a clipped scroll viewport holding
+/// `count` resting keys (`3 * count` key rows under the scroll row), scrolled
+/// by 1 logical point per frame.
+pub struct ScrollKeysLoad {
+    phases: Phases,
+    scroll: StateId<ScrollState>,
+    initial_rows: Vec<RowWrite>,
+    step: u32,
+}
+
+impl ScrollKeysLoad {
+    /// Mount `count` resting keys inside a clipped vertical scroll viewport
+    /// matching `(width, height, scale)` under `theme`.
+    #[must_use]
+    pub fn with_theme(count: usize, width: u32, height: u32, scale: f32, theme: Theme) -> Self {
+        let config = Config {
+            nodes: 2 * count + 128,
+            rows: 3 * count + 128,
+            ..Config::default()
+        };
+        let mut unrooted = Phases::unrooted(config, || {}, |_| {});
+        unrooted.set_viewport(width, height, scale);
+        let (themes, scroll) = {
+            let mut lease = unrooted.lease();
+            let themes = theme.install(&mut lease);
+            let scroll = lease.insert_state(ScrollState::new);
+            (themes, scroll)
+        };
+        let mut phases = unrooted.root(themes.root(ScrollBoard {
+            count,
+            scroll,
+            width: width as f32 / scale,
+            height: height as f32 / scale,
+        }));
+        let mut delta = FrameDelta::with_capacity(DeltaCapacity::STARTING);
+        let first = run(&mut phases, &mut delta);
+        assert!(
+            first.lane(PAINT) >= count as u64,
+            "all scrolled keys painted"
+        );
+        {
+            let lease = phases.lease();
+            let extent = ScrollState::extent(&lease, scroll);
+            assert!(
+                extent.content.height >= extent.viewport.height + 200.0,
+                "scroll board must overflow vertically for 1..=120 pt ping-pong (content={}, viewport={})",
+                extent.content.height,
+                extent.viewport.height,
+            );
+        }
+        let initial_rows = delta.rows().to_vec();
+        Self {
+            phases,
+            scroll,
+            initial_rows,
+            step: 0,
+        }
+    }
+
+    /// Replay the initial FULL frame including all resting chassis rows.
+    pub fn replay(&self, delta: &mut FrameDelta) {
+        self.phases.replay(delta);
+        for write in &self.initial_rows {
+            delta.write_row(write.id, write.row);
+        }
+    }
+
+    /// Advance the vertical scroll offset by 1 logical point and record into
+    /// `delta`, asserting strictly 1 `Props` visit (`ScrollPort`), 1 `RowWrite`,
+    /// and 0 `SegmentWrite`s.
+    ///
+    /// # Panics
+    ///
+    /// When the scroll frame paints any segment or writes other than 1 row.
+    pub fn frame_into(&mut self, delta: &mut FrameDelta) {
+        // Ping-pong within 1..=120 pt so every frame changes offset in bounds.
+        let phase = self.step % 238;
+        let y = if phase < 120 {
+            (phase + 1) as f32
+        } else {
+            (239 - phase) as f32
+        };
+        self.step = self.step.wrapping_add(1);
+        {
+            let mut lease = self.phases.lease();
+            ScrollState::set_offset(&mut lease, self.scroll, 0.0, y);
+            assert_eq!(
+                ScrollState::shown_offset(&lease, self.scroll, ScrollAxes::Vertical)[1],
+                y,
+                "scroll offset must not clamp to max_offset"
+            );
+        }
+        let visits = run(&mut self.phases, delta);
+        assert_eq!(visits.lane(PROPS), 1, "only ScrollPort Props runs");
+        assert_eq!(visits.nodes_visited(), 1, "no other node or lane runs");
+        assert_eq!(delta.rows().len(), 1, "exactly 1 scroll row write");
+        assert!(delta.segments().is_empty(), "0 segment writes on scroll");
+    }
 }

@@ -1616,28 +1616,63 @@ impl OracleWindow {
 
     fn replay_and_pixels(&mut self) -> (ReplayContents, Vec<u8>) {
         let mut delta = FrameDelta::with_capacity(DELTA);
-        self.phases.replay(&mut delta);
+        self.phases.frame(true, &mut delta);
+        let resolved_rows = resolve_rows(delta.rows());
         let mut segs: Vec<_> = delta
             .segments()
             .iter()
             .map(|w| {
-                let bytes = delta
-                    .runs_of(w)
-                    .iter()
-                    .flat_map(|r| delta.run_bytes(r).to_vec())
-                    .collect();
-                (w.order_key, w.layer as u8, w.root_row.get(), bytes)
+                // Canonicalize each record's opaque row handle into its resolved
+                // affine/opacity bytes so recycled row IDs after remove+insert
+                // compare equal whenever resolved geometry and paint match.
+                let mut canonical = Vec::new();
+                let push_row = |buf: &mut Vec<u8>, idx: u32| {
+                    let row = resolved_rows
+                        .get(idx as usize)
+                        .copied()
+                        .unwrap_or(RowResolved::IDENTITY);
+                    for col in row.affine {
+                        for v in col {
+                            buf.extend_from_slice(&v.to_le_bytes());
+                        }
+                    }
+                    buf.extend_from_slice(&row.opacity.to_le_bytes());
+                };
+                for r in delta.runs_of(w) {
+                    if let Some(quads) = delta.run_records::<QuadRec>(r) {
+                        for &q in quads {
+                            for v in q.rect {
+                                canonical.extend_from_slice(&v.to_le_bytes());
+                            }
+                            for v in q.radii_f32() {
+                                canonical.extend_from_slice(&v.to_le_bytes());
+                            }
+                            canonical.extend_from_slice(&q.fill().bits().to_le_bytes());
+                            canonical.extend_from_slice(&q.border().bits().to_le_bytes());
+                            canonical.extend_from_slice(&q.border_w.to_le_bytes());
+                            canonical.extend_from_slice(&q.flags().to_le_bytes());
+                            push_row(&mut canonical, kui_records::Record::row(&q));
+                        }
+                    } else if let Some(lines) = delta.run_records::<LineRec>(r) {
+                        for &l in lines {
+                            canonical.extend_from_slice(&format!("{l:?}").into_bytes());
+                            push_row(&mut canonical, kui_records::Record::row(&l));
+                        }
+                    } else {
+                        canonical.extend_from_slice(delta.run_bytes(r));
+                    }
+                }
+                (w.order_key, w.layer as u8, canonical)
             })
             .collect();
         segs.sort_by_key(|s| (s.1, s.0));
         // Normalize order keys to rank order since live node IDs/order keys can
-        // differ after remove+insert while paint order and bytes match identically.
+        // differ after remove+insert while paint order and resolved records match.
         let normalized = segs
             .into_iter()
             .enumerate()
-            .map(|(rank, (_, layer, root_row, bytes))| (rank as u32, 0u64, layer, root_row, bytes))
+            .map(|(rank, (_, layer, bytes))| (rank as u32, 0u64, layer, 0u32, bytes))
             .collect();
-        let rows = delta.rows().iter().map(|w| (w.id.index(), w.row)).collect();
         let palette = delta
             .palette_writes()
             .iter()
@@ -1645,7 +1680,10 @@ impl OracleWindow {
             .collect();
         let clear = self.themes.layer_background(&self.phases.lease());
         let img = rasterize(&delta, 360, 420, clear);
-        ((normalized, rows, palette), img.image().as_raw().clone())
+        (
+            (normalized, Vec::new(), palette),
+            img.image().as_raw().clone(),
+        )
     }
 }
 

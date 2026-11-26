@@ -29,7 +29,7 @@ use kui_core::node::{RecordReserve, SegmentSpec};
 pub use kui_core::paint::CornerRadii;
 use kui_core::paint::{Border, Shadow};
 use kui_core::phase::PaintCx;
-use kui_records::KindId;
+use kui_records::{KindId, PropId};
 
 use crate::look::Look;
 use crate::theme::Token;
@@ -89,8 +89,9 @@ impl Part {
     /// reserve, owned row count, and segment settings.
     ///
     /// Interactive parts ([`Self::Key`]) include [`Self::FocusRing`] in their
-    /// base reserve. Chassis rows stay `0` and `segment.root` stays `false`
-    /// until motion (`WM1`) turns chassis rows on.
+    /// base reserve, mount as segment roots (`segment.root = true`), and own
+    /// 2 chassis rows (`row(0)` affine for `press.scale` / release return,
+    /// `row(1)` opacity for destination-state `Fade` / `Ink` transitions).
     #[must_use]
     pub const fn chassis(self) -> ChassisSpec {
         let quads = match self {
@@ -102,13 +103,22 @@ impl Part {
             | Self::Raised
             | Self::Float => self.cap(),
         };
+        let (rows, root) = match self {
+            Self::Key => (2, true),
+            Self::FocusRing
+            | Self::FieldRing
+            | Self::Deck
+            | Self::Bay
+            | Self::Raised
+            | Self::Float => (0, false),
+        };
         ChassisSpec {
             quads,
             reserve: RecordReserve::NONE.records(KindId::Quad, quads),
-            rows: 0,
+            rows,
             segment: SegmentSpec {
                 overlay: false,
-                root: false,
+                root,
             },
         }
     }
@@ -353,15 +363,48 @@ impl Press {
     };
 }
 
-/// A transition's easing.
+/// Maximum duration (in milliseconds) allowed for any one-shot [`Transition`]
+/// in a [`Feel`]: enforced at compile time by [`Feel::fits`] so no theme can
+/// ship an unbounded loop disguised as a transition.
+pub const MOTION_MS: u16 = 600;
+
+/// A transition's easing, converted into [`kui_core::anim::Curve`] via
+/// [`Self::to_core`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Curve {
-    /// Constant speed.
+    /// Constant speed (`f(t) = t`).
     Linear,
-    /// CSS's `ease`.
+    /// CSS's `ease` (`cubic-bezier(0.25, 0.1, 0.25, 1.0)`).
     Ease,
+    /// Decelerating ease-out (`cubic-bezier(0.0, 0.0, 0.58, 1.0)`).
+    EaseOut,
+    /// Symmetric ease-in-out (`cubic-bezier(0.42, 0.0, 0.58, 1.0)`).
+    EaseInOut,
     /// A cubic Bézier, as CSS's `cubic-bezier(x1, y1, x2, y2)`.
     Bezier([f32; 4]),
+    /// Instant jump (`0.0` at `t <= 0.0`, `1.0` for `t > 0.0`).
+    Snap,
+}
+
+impl Curve {
+    /// Convert into `kui_core::anim::Curve`.
+    #[must_use]
+    pub const fn to_core(self) -> kui_core::anim::Curve {
+        match self {
+            Self::Linear => kui_core::anim::Curve::Linear,
+            Self::Ease => kui_core::anim::Curve::EASE,
+            Self::EaseOut => kui_core::anim::Curve::EaseOut,
+            Self::EaseInOut => kui_core::anim::Curve::EaseInOut,
+            Self::Bezier(pts) => kui_core::anim::Curve::CubicBezier(pts),
+            Self::Snap => kui_core::anim::Curve::Snap,
+        }
+    }
+}
+
+impl From<Curve> for kui_core::anim::Curve {
+    fn from(curve: Curve) -> Self {
+        curve.to_core()
+    }
 }
 
 /// What a transition changes. None sweeps geometry, so a record's
@@ -373,7 +416,7 @@ pub enum Sweep {
     Flip,
     /// The layers whose bits are set fade their alpha.
     Fade(u8),
-    /// The row's scale (and move) eases back from the press.
+    /// The row's scale eases back from the press.
     Scale,
     /// The ink eases.
     Ink,
@@ -599,10 +642,11 @@ impl Feel {
 
     /// Whether every recipe stays within its part's cap
     /// ([`Part::cap`]), a part's finishes share one layout, every ring part
-    /// ([`Part::FocusRing`] and [`Part::FieldRing`]) draws rings only, and
-    /// scrollbar metrics are finite and positive. A feel that does not is
-    /// refused: a `const` / `static` feel asserted with `fits()` does not
-    /// compile, and [`crate::Theme::install`] stops on an app's.
+    /// ([`Part::FocusRing`] and [`Part::FieldRing`]) draws rings only, every
+    /// transition stays within [`MOTION_MS`], press parameters are finite and
+    /// positive, and scrollbar metrics are finite and positive. A feel that
+    /// does not is refused: a `const` / `static` feel asserted with `fits()`
+    /// does not compile, and [`crate::Theme::install`] stops on an app's.
     pub const fn fits(&self) -> bool {
         if !(self.scroll.thickness.is_finite()
             && self.scroll.thickness > 0.0
@@ -623,6 +667,7 @@ impl Feel {
                 if recipe.most_layers() > part.cap() as usize
                     || !same_layout(recipe.layout, first)
                     || (matches!(part, Part::FocusRing | Part::FieldRing) && !rings_only(recipe))
+                    || !recipe_motion_fits(recipe)
                 {
                     return false;
                 }
@@ -632,6 +677,29 @@ impl Feel {
         }
         true
     }
+}
+
+/// Whether `recipe`'s transitions stay within [`MOTION_MS`] with finite Bézier
+/// coordinates and its [`Press`] parameters are finite with positive scale.
+pub const fn recipe_motion_fits(recipe: &Recipe) -> bool {
+    if !(recipe.press.scale.is_finite() && recipe.press.scale > 0.0 && recipe.press.dy.is_finite())
+    {
+        return false;
+    }
+    let mut m = 0;
+    while m < MOTIONS {
+        let tr = recipe.motion[m];
+        if tr.ms > MOTION_MS {
+            return false;
+        }
+        if let Curve::Bezier([x1, y1, x2, y2]) = tr.curve
+            && !(x1.is_finite() && y1.is_finite() && x2.is_finite() && y2.is_finite())
+        {
+            return false;
+        }
+        m += 1;
+    }
+    true
 }
 
 /// Whether every state of `recipe` draws rings only.
@@ -699,10 +767,12 @@ impl<'r> PartDraw<'r> {
 /// Draw `part`, its tokens resolved through `look`. Returns the state's
 /// ink, for the part's label.
 ///
-/// Layers are drawn in the recipe's order. A ring that lies wholly
-/// outside the part is drawn just before the face, so the face covers
-/// where a snapped ring and face meet; one that reaches into the part is
-/// drawn after every layer, so the face does not hide it.
+/// Layers are drawn in the recipe's order, strictly from the destination
+/// `state`'s layer list so `Sweep::Fade` never exceeds [`Part::cap`]. A ring
+/// that lies wholly outside the part is drawn just before the face, so the
+/// face covers where a snapped ring and face meet; one that reaches into the
+/// part is drawn after every layer, so the face does not hide it.
+#[inline]
 pub fn paint_part(cx: &mut PaintCx<'_>, look: Look, part: PartDraw<'_>) -> Token {
     let PartDraw {
         recipe,
@@ -717,33 +787,114 @@ pub fn paint_part(cx: &mut PaintCx<'_>, look: Look, part: PartDraw<'_>) -> Token
         ring => (None, ring),
     };
     for layer in st.layers {
-        match *layer {
-            Layer::Outer(shade) => cx.outer_shadow(rect, radii, shade.shadow(look)),
-            Layer::Face(fill) => {
-                if let Some(ring) = under.take() {
-                    paint_ring(cx, look, ring, rect, radii);
-                }
-                let fill = look.paint(fidelity::face(fill));
-                if st.border == Token::Clear {
-                    cx.fill_rrect(rect, radii, fill);
-                } else {
-                    let border = Border {
-                        paint: look.paint(st.border),
-                        width: recipe.border_w,
-                    };
-                    cx.fill_rrect_bordered(rect, radii, fill, border);
-                }
-            }
-            Layer::Inner(shade) => fidelity::inner(cx, look, recipe, rect, shade),
-            Layer::Ring { grow, width, token } => {
-                ring_at(cx, look, rect, radii, grow, width, token);
-            }
+        if let Some(ring) = under
+            && matches!(*layer, Layer::Face(_))
+        {
+            under = None;
+            paint_ring(cx, look, ring, rect, radii);
         }
+        paint_one_layer(cx, look, recipe, st, rect, radii, layer);
     }
     if let Some(ring) = under.or(over) {
         paint_ring(cx, look, ring, rect, radii);
     }
     st.ink
+}
+
+/// Motion-aware [`paint_part`] routing chassis layers onto `chassis_row`,
+/// destination-state faded layers (`fade_mask`) onto `fade_row`, and the focus
+/// ring onto `origin_row` (or `fade_row` when `ring_fade` is set).
+#[cold]
+#[inline(never)]
+pub(crate) fn paint_part_styled(
+    cx: &mut PaintCx<'_>,
+    look: Look,
+    part: PartDraw<'_>,
+    chassis_row: Option<PropId>,
+    fade_row: Option<PropId>,
+    fade_mask: u8,
+    ring_fade: bool,
+) -> Token {
+    let PartDraw {
+        recipe,
+        state,
+        rect,
+        ring,
+    } = part;
+    let st = recipe.look(state);
+    let radii = recipe.radius;
+    let (mut under, over) = match ring {
+        Some(ring) if outside(ring) => (Some(ring), None),
+        ring => (None, ring),
+    };
+    let ring_row = if ring_fade { fade_row } else { None };
+    for (idx, layer) in st.layers.iter().enumerate() {
+        let faded = fade_row.is_some() && idx < 8 && (fade_mask & (1u8 << idx)) != 0;
+        let target_row = if faded { fade_row } else { chassis_row };
+        if matches!(*layer, Layer::Face(_))
+            && let Some(ring) = under.take()
+        {
+            paint_ring_in(cx, ring_row, look, ring, rect, radii);
+        }
+        if let Some(row) = target_row {
+            cx.group(row, |cx| {
+                paint_one_layer(cx, look, recipe, st, rect, radii, layer);
+            });
+        } else {
+            paint_one_layer(cx, look, recipe, st, rect, radii, layer);
+        }
+    }
+    if let Some(ring) = under.or(over) {
+        paint_ring_in(cx, ring_row, look, ring, rect, radii);
+    }
+    st.ink
+}
+
+#[allow(clippy::inline_always)]
+#[inline(always)]
+fn paint_one_layer(
+    cx: &mut PaintCx<'_>,
+    look: Look,
+    recipe: &Recipe,
+    st: &StateLook,
+    rect: [f32; 4],
+    radii: CornerRadii,
+    layer: &Layer,
+) {
+    match *layer {
+        Layer::Outer(shade) => cx.outer_shadow(rect, radii, shade.shadow(look)),
+        Layer::Face(fill) => {
+            let fill = look.paint(fidelity::face(fill));
+            if st.border == Token::Clear {
+                cx.fill_rrect(rect, radii, fill);
+            } else {
+                let border = Border {
+                    paint: look.paint(st.border),
+                    width: recipe.border_w,
+                };
+                cx.fill_rrect_bordered(rect, radii, fill, border);
+            }
+        }
+        Layer::Inner(shade) => fidelity::inner(cx, look, recipe, rect, shade),
+        Layer::Ring { grow, width, token } => {
+            ring_at(cx, look, rect, radii, grow, width, token);
+        }
+    }
+}
+
+fn paint_ring_in(
+    cx: &mut PaintCx<'_>,
+    row: Option<PropId>,
+    look: Look,
+    ring: &Recipe,
+    rect: [f32; 4],
+    radii: CornerRadii,
+) {
+    if let Some(row) = row {
+        cx.group(row, |cx| paint_ring(cx, look, ring, rect, radii));
+    } else {
+        paint_ring(cx, look, ring, rect, radii);
+    }
 }
 
 /// Whether every ring of the focus ring recipe `ring` lies wholly outside
@@ -808,6 +959,9 @@ pub mod fidelity {
     /// Whether faces draw their gradients: not yet; a gradient is drawn
     /// flat at its first stop.
     pub const GRADIENTS: bool = false;
+
+    /// Whether chassis motion transitions and press scale play (`WM1`).
+    pub const MOTION: bool = true;
 
     /// The token a face fills with.
     pub(crate) const fn face(fill: Fill) -> Token {

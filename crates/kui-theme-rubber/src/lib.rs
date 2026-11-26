@@ -204,13 +204,13 @@ const SPRING: Curve = Curve::Bezier([0.22, 1.0, 0.36, 1.0]);
 const KEY_MOTION: [Transition; MOTIONS] = [
     Transition::INSTANT,
     Transition {
-        ms: 150,
+        ms: 110,
         curve: SPRING,
         sweep: Sweep::Scale,
     },
     Transition::INSTANT,
     Transition {
-        ms: 130,
+        ms: 110,
         curve: Curve::Ease,
         sweep: Sweep::Ink,
     },
@@ -227,7 +227,7 @@ const DOME_MOTION: [Transition; MOTIONS] = [
     },
     Transition::INSTANT,
     Transition {
-        ms: 120,
+        ms: 110,
         curve: Curve::Ease,
         sweep: Sweep::Ink,
     },
@@ -545,11 +545,27 @@ static RUBBER_NEGATIVE: Recipe = Recipe {
     motion: KEY_MOTION,
 };
 
-static FOCUS_RING: Recipe = Recipe::ring(&[Layer::Ring {
-    grow: 4.0,
-    width: 2.0,
-    token: Token::Accent,
-}]);
+/// Focus ring settle fade (110 ms ease on keyboard focus-in).
+const RING_MOTION: [Transition; MOTIONS] = [
+    Transition::INSTANT,
+    Transition::INSTANT,
+    Transition::INSTANT,
+    Transition::INSTANT,
+    Transition {
+        ms: 110,
+        curve: Curve::Ease,
+        sweep: Sweep::Fade(0b001),
+    },
+];
+
+static FOCUS_RING: Recipe = Recipe {
+    motion: RING_MOTION,
+    ..Recipe::ring(&[Layer::Ring {
+        grow: 4.0,
+        width: 2.0,
+        token: Token::Accent,
+    }])
+};
 
 static FIELD_RING: Recipe = Recipe::ring(&[Layer::Ring {
     grow: 3.0,

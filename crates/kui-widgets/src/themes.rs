@@ -2,6 +2,7 @@
 //! scopes, and the switches between them (ADR-055). The overview is on
 //! [`Themes`], which the crate exports.
 
+use kui_core::anim::MotionMode;
 use kui_core::phase::{Action, ActionCx, Lease, Marks, StateId, Untracked};
 use kui_records::{PaletteEntry, PaletteRangeError};
 use kui_types::Color;
@@ -478,6 +479,27 @@ impl Themes {
     /// [`Token::Bg`]: crate::Token::Bg
     pub fn layer_background(self, lease: &Lease<'_>) -> Color {
         self.read(lease).scheme().layer_background()
+    }
+
+    /// Set the window's [`MotionMode`] (forwards directly to
+    /// [`Lease::set_motion_mode`]).
+    ///
+    /// Entering [`MotionMode::Off`] snaps live one-shot transitions to their
+    /// exact end values immediately (including inside [`Look::sealed`]
+    /// subtrees); [`MotionMode::Calm`] pauses ambient loops at rest while
+    /// letting one-shot transitions play; [`MotionMode::Full`] plays all
+    /// motion.
+    pub fn set_motion(self, lease: &mut Lease<'_>, mode: MotionMode) {
+        let _ = self;
+        lease.set_motion_mode(mode);
+    }
+
+    /// The window's current [`MotionMode`] (forwards directly to
+    /// [`Lease::motion_mode`]).
+    #[must_use]
+    pub const fn motion(self, lease: &Lease<'_>) -> MotionMode {
+        let _ = self;
+        lease.motion_mode()
     }
 
     /// Hold scheme `scheme`: write the ambient chrome and accent blocks,

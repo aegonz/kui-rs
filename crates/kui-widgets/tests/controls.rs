@@ -364,8 +364,9 @@ fn resolve_rows(writes: &[kui_records::RowWrite]) -> Vec<RowResolved> {
         .collect()
 }
 
-fn rasterize_quads(phases: &Phases, width: f32, height: f32, scale: f32) -> OracleFrame {
-    let delta = replay_delta(phases);
+fn rasterize_quads(phases: &mut Phases, width: f32, height: f32, scale: f32) -> OracleFrame {
+    let mut delta = FrameDelta::with_capacity(CAP);
+    phases.frame(true, &mut delta);
     let mut palette = vec![PaletteEntry { rgba: [0.0; 4] }; 1 << 10];
     for w in delta.palette_writes() {
         let entries = delta.palette_entries(w);
@@ -838,7 +839,8 @@ fn toggle_latch_states_indicator_pip_ink_hover_outranking_and_keyboard_pointer()
     );
     let [_, py0, _, py1] = q_prim.last().unwrap().rect;
     let prim_rect = bounds_of(&phases, tp);
-    let expected_pip_cy = prim_rect[1] + 0.5 * (prim_rect[3] - prim_rect[1]) + 1.5;
+    // Toggle mounts as a segment root (`Part::Key.chassis()`), so quad rects are in local points.
+    let expected_pip_cy = 0.5 * (prim_rect[3] - prim_rect[1]) + 1.5;
     assert!(((0.5 * (py0 + py1)) - expected_pip_cy).abs() <= 0.5);
     assert_eq!(g_prim[0].color(), look.paint(Token::AccentInk).word());
 
@@ -1189,7 +1191,7 @@ fn labeled_controls_pixel_oracle_at_three_scales() {
         let mut delta = FrameDelta::with_capacity(CAP);
         step_frame(&mut phases, &mut delta, true);
 
-        let frame = rasterize_quads(&phases, 200.0, 280.0, scale);
+        let frame = rasterize_quads(&mut phases, 200.0, 280.0, scale);
         let px = |pt: Point| {
             frame
                 .image()
@@ -1214,8 +1216,9 @@ fn labeled_controls_pixel_oracle_at_three_scales() {
         // Unchecked Toggle pip -> MutedDim; Checked Toggle pip -> Accent, face -> PressHi!
         let full = replay_delta(&phases);
         let pip_center = |id: NodeId| {
+            let [bx0, by0, _, _] = bounds_of(&phases, id);
             let [x0, y0, x1, y1] = segment_records(&full, id).0.last().unwrap().rect;
-            Point::new(0.5 * (x0 + x1), 0.5 * (y0 + y1))
+            Point::new(bx0 + 0.5 * (x0 + x1), by0 + 0.5 * (y0 + y1))
         };
         let pip_off = pip_center(togs[0]);
         let pip_on = pip_center(togs[1]);

@@ -21,7 +21,11 @@
 //!    writes and propagates them. A write that marks a lane already run
 //!    is deferred to the next frame ([`Frame::deferred`]), and stops a
 //!    debug build unless [`Config::strict_phase_writes`] is off; a later
-//!    stage runs such a write in the same frame instead. A node builds
+//!    stage runs such a write in the same frame instead. Nodes that call
+//!    the interim [`PropsCx::request_paint`] during Props run one targeted
+//!    post-Props Paint pass (with `full = false`) before `paint.publish`,
+//!    so settled animated controls return cleanly to ungrouped resting
+//!    records in the same frame. A node builds
 //!    once a round: a second Build mark in a round (a `BuildCx::dirty` of
 //!    a node that built in it) is deferred the same way, so nodes that
 //!    dirty each other end the frame. **Layout rounds** (F-132): while
@@ -2092,6 +2096,10 @@ impl Phases {
         } else {
             self.lanes(PAINT..=PROPS, full, delta)
         };
+        if ran && !self.tree.work.is_empty(PAINT) {
+            self.pass(PAINT, false, delta);
+            self.boundary(PAINT);
+        }
         let Tree {
             table,
             rects,
@@ -2794,6 +2802,8 @@ impl Phases {
                 let motion_mode = tree.motion_mode();
                 let use_anim = tree.needs_anim_props();
                 let Tree {
+                    table,
+                    work,
                     child_offsets,
                     offset_epoch,
                     anim,
@@ -2804,6 +2814,7 @@ impl Phases {
                 } else {
                     (None, None)
                 };
+                let mut repaint = false;
                 body.props(
                     &Rd::new(rows, states, memos, prev, log, node),
                     &mut PropsCx {
@@ -2818,8 +2829,12 @@ impl Phases {
                         scale: layout.scale,
                         motion_mode,
                         anim: anim_ref,
+                        repaint: &mut repaint,
                     },
                 );
+                if repaint {
+                    dirty(table, work, node, PAINT);
+                }
             }
             _ => body.semantics(
                 &Rd::new(rows, states, memos, prev, log, node),

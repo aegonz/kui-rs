@@ -266,3 +266,77 @@ fn rubber_theme_installs_and_paints_buttons_in_kui_widgets() {
         }
     }
 }
+
+#[test]
+fn rubber_tactile_release_motion_eases_within_160ms_and_settles() {
+    use kui_core::input::{Button as Pointer, Input, Modifiers, Pending, Point, Stamp};
+    use kui_core::phase::PROPS;
+    use kui_widgets::feel::{Motion, Sweep};
+    use std::time::{Duration, Instant};
+
+    for finish in Finish::ALL {
+        let r = RUBBER.recipe(Part::Key, finish);
+        assert_eq!(r.motion[Motion::PressIn as usize].ms, 0);
+        let rel = r.motion[Motion::Release as usize];
+        assert!(rel.ms > 0 && rel.ms <= 160, "{finish:?}: rel.ms={}", rel.ms);
+        assert_eq!(rel.sweep, Sweep::Scale);
+    }
+
+    #[derive(PartialEq)]
+    struct OneKey;
+    impl Component for OneKey {
+        fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+            ui.add(Button::new(()));
+        }
+    }
+
+    let t0 = Instant::now();
+    let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
+    unrooted.set_viewport(200, 100, 1.0);
+    let themes = THEME.install(&mut unrooted.lease());
+    let mut phases = unrooted.root(themes.root(OneKey));
+    let mut delta = FrameDelta::new();
+    phases.frame_sampled(true, t0, &mut delta);
+    delta.reset();
+
+    let mut pending = Pending::new();
+    let pt = Point::new(20.0, 15.0);
+    pending.push(Input::Move {
+        at: pt,
+        stamp: Stamp::at(t0),
+    });
+    pending.push(Input::Down {
+        button: Pointer::Primary,
+        at: pt,
+        modifiers: Modifiers::NONE,
+        stamp: Stamp::at(t0),
+    });
+    phases.dispatch(&mut pending, t0);
+    phases.frame_sampled(false, t0, &mut delta);
+    delta.reset();
+    assert_eq!(phases.active_animations(), 0, "PressIn snaps immediately");
+
+    let t_rel = t0 + Duration::from_millis(20);
+    pending.push(Input::Up {
+        button: Pointer::Primary,
+        at: pt,
+        modifiers: Modifiers::NONE,
+        stamp: Stamp::at(t_rel),
+    });
+    phases.dispatch(&mut pending, t_rel);
+    phases.frame_sampled(false, t_rel, &mut delta);
+    delta.reset();
+    assert_eq!(phases.active_animations(), 1);
+
+    let before = phases.visits();
+    phases.frame_sampled(false, t_rel + Duration::from_millis(60), &mut delta);
+    let mid = phases.visits().since(before);
+    assert_eq!(mid.lane(PAINT), 0);
+    assert_eq!(mid.lane(PROPS), 1);
+    delta.reset();
+
+    phases.frame_sampled(false, t_rel + Duration::from_millis(160), &mut delta);
+    delta.reset();
+    assert_eq!(phases.active_animations(), 0);
+    assert!(!phases.wants_frame());
+}
