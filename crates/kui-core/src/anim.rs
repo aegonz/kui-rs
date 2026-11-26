@@ -35,6 +35,7 @@
 use std::f64::consts::TAU;
 use std::time::{Duration, Instant};
 
+use crate::band::{BandPublish, BandTable};
 use crate::node::NodeId;
 use crate::paint::Painter;
 use crate::phase::DemandClass;
@@ -2719,6 +2720,184 @@ impl AnimTable {
             } => Some(spec.sample_quantized(now.saturating_duration_since(phase_origin), scale)),
             _ => None,
         }
+    }
+
+    pub(crate) fn seed_ambient_user_input(&mut self, last_user_activity: Option<Instant>) {
+        if let Some(activity) = last_user_activity {
+            self.last_user_input = Some(match self.last_user_input {
+                Some(prev) if prev > activity => prev,
+                _ => activity,
+            });
+        }
+    }
+}
+
+/// Combined cold per-window animation and overlay-band state owned inside
+/// `Tree::anim: Box<AnimState>` (adds zero inline bytes to `Tree`/`Phases`
+/// while permitting disjoint `&AnimTable` and `&mut BandTable` borrows during
+/// `Props`).
+#[derive(Debug)]
+pub(crate) struct AnimState {
+    pub(crate) table: AnimTable,
+    pub(crate) band: BandTable,
+}
+
+impl AnimState {
+    pub(crate) fn new(nodes: usize) -> Self {
+        Self {
+            table: AnimTable::new(nodes),
+            band: BandTable::new(),
+        }
+    }
+
+    pub(crate) const fn has_ambient(&self) -> bool {
+        self.table.has_ambient() || self.band.has_ambient()
+    }
+
+    pub(crate) fn needs_frame_pass(&self) -> bool {
+        let has_idle_timeout =
+            self.table.ambient_idle_timeout().is_some() && self.table.last_user_input().is_some();
+        self.table.needs_frame_pass()
+            || self.band.needs_frame_pass(
+                self.table.is_occluded(),
+                self.table.effective_mode,
+                self.table.is_idle_timed_out(self.table.last_sample_time()),
+                has_idle_timeout,
+            )
+    }
+
+    pub(crate) const fn is_unsampled_hidden(&self) -> bool {
+        self.table.is_unsampled_hidden() || self.band.is_unsampled_hidden()
+    }
+
+    pub(crate) fn resume_from_unsampled(&mut self) {
+        self.table.resume_from_unsampled();
+        self.band.resume_from_unsampled(self.table.effective_mode);
+    }
+
+    pub(crate) fn on_scale_change(&mut self, scale: f32) {
+        self.band.on_scale_change(scale);
+    }
+
+    /// Update out-of-view culling for both `AnimTable` and `BandTable` loops
+    /// (`N6`). Returns `(anim_changed, band_changed)`.
+    pub(crate) fn update_visibility(
+        &mut self,
+        mut is_visible: impl FnMut(NodeId) -> bool,
+    ) -> (bool, bool) {
+        let a = self.table.update_visibility(&mut is_visible);
+        let b = self.band.update_visibility(&mut is_visible);
+        (a, b)
+    }
+
+    pub(crate) fn set_motion_mode(&mut self, mode: MotionMode) -> MotionMode {
+        let prev = self.table.effective_mode;
+        let next = self.table.set_motion_mode(mode);
+        if next != prev {
+            self.band.on_motion_mode(next);
+        }
+        next
+    }
+
+    pub(crate) fn set_motion_cap(&mut self, cap: MotionMode) -> MotionMode {
+        let prev = self.table.effective_mode;
+        let next = self.table.set_motion_cap(cap);
+        if next != prev {
+            self.band.on_motion_mode(next);
+        }
+        next
+    }
+
+    pub(crate) fn set_occluded(&mut self, occluded: bool) -> bool {
+        let changed = self.table.set_occluded(occluded);
+        if changed {
+            self.band.on_occluded(occluded, self.table.effective_mode);
+        }
+        changed
+    }
+
+    pub(crate) fn set_ambient_idle_timeout(&mut self, timeout: Option<Duration>) {
+        self.table.set_ambient_idle_timeout(timeout);
+        if timeout.is_none() {
+            let _ = self.band.on_ambient_wake(self.table.effective_mode);
+        }
+    }
+
+    /// Guarded input hook (`N1`/`N8`): fast no-op when `ambient_idle_timeout`
+    /// is `None`, and only wakes loops that were actually idle-hidden.
+    pub(crate) fn note_user_input(&mut self, now: Instant) -> bool {
+        if self.table.ambient_idle_timeout().is_none() {
+            return false;
+        }
+        let woke_anim = self.table.note_user_input(now);
+        let woke_band = self.band.on_ambient_wake(self.table.effective_mode);
+        woke_anim || woke_band
+    }
+
+    pub(crate) fn wants_frame(&self, at: Option<Instant>) -> bool {
+        let occluded = self.table.is_occluded();
+        let ambient_paused = self.table.is_ambient_paused(at);
+        self.table.wants_frame(at) || self.band.wants_frame(at, occluded, ambient_paused)
+    }
+
+    pub(crate) fn pending_class(&self, at: Option<Instant>) -> DemandClass {
+        let occluded = self.table.is_occluded();
+        let ambient_paused = self.table.is_ambient_paused(at);
+        self.table
+            .pending_class(at)
+            .max(self.band.pending_class(at, occluded, ambient_paused))
+    }
+
+    pub(crate) fn next_deadline(&self, now: Instant) -> Option<Instant> {
+        let occluded = self.table.is_occluded();
+        let ambient_paused = self.table.is_ambient_paused(Some(now));
+        let idle_hide_at = if self.band.has_visible_ambient() {
+            match (
+                self.table.ambient_idle_timeout(),
+                self.table.last_user_input(),
+            ) {
+                (Some(timeout), Some(last)) => Some(last.checked_add(timeout).unwrap_or(now)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let a = self.table.next_deadline(now);
+        let b = self
+            .band
+            .next_deadline(now, occluded, ambient_paused, idle_hide_at);
+        match (a, b) {
+            (Some(x), Some(y)) => Some(x.min(y)),
+            (x, y) => x.or(y),
+        }
+    }
+
+    pub(crate) fn publish_band(
+        &mut self,
+        full: bool,
+        sample_time: Option<Instant>,
+        frame_drawing: bool,
+        delta: &mut kui_records::FrameDelta,
+    ) -> bool {
+        if let Some(t) = sample_time
+            && self.band.has_ambient()
+            && self.table.ambient_idle_timeout().is_some()
+            && self.table.last_user_input().is_none()
+        {
+            self.table.last_user_input = Some(t);
+        }
+        let occluded = self.table.is_occluded();
+        let ambient_paused = self.table.is_ambient_paused(sample_time);
+        self.band.publish(
+            BandPublish {
+                full,
+                occluded,
+                ambient_paused,
+                frame_drawing,
+            },
+            sample_time,
+            delta,
+        )
     }
 }
 

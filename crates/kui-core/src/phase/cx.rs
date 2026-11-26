@@ -8,8 +8,8 @@ use std::marker::PhantomData;
 use std::time::{Duration, Instant};
 
 use kui_records::{
-    AA_PAD_PX, FrameDelta, GivenBounds, GlyphRec, LineRec, Paint, PropId, QuadRec, RowIndex,
-    SNAP_PAD_PX, SlotRef, flags,
+    AA_PAD_PX, EmitterRec, FrameDelta, GivenBounds, GlyphRec, LineRec, Paint, PropId, QuadRec,
+    RowIndex, SNAP_PAD_PX, SlotRef, flags,
 };
 use kui_text::{GlyphPlace, StyleId};
 use kui_types::{Align, Align2, CornerRadii};
@@ -22,6 +22,7 @@ use super::state::{Lens, State, States};
 use super::text::{self, TextSize, WindowText};
 use super::{Body, MEASURE, PAINT, PROPS, StateId, Tree};
 use crate::anim::{AnimTable, MotionMode};
+use crate::band::{BandPlay, BandStats, BandTable};
 use crate::cells::{Latest, Local, Rows, Shared, Words};
 use crate::layout::{Constraints, ParentData, Size, snap, text_px};
 use crate::node::{
@@ -2035,12 +2036,22 @@ pub(crate) struct PropsFrame<'a> {
     pub(crate) sample_time: Option<Instant>,
     pub(crate) scale: f32,
     pub(crate) motion_mode: MotionMode,
+    pub(crate) occluded: bool,
     pub(crate) anim: Option<&'a AnimTable>,
 }
 
-/// Props' writer: the frame's records, planned animation sample time, and
-/// per-node animation sampling. No queued writes: nothing runs after Props that
-/// could read them.
+/// Per-pass overlay-band sink allowing `Body::props` to play or retire
+/// emitters owned by the current node (e.g. ambient theme-scope updates).
+pub(crate) struct PropsBand<'a> {
+    pub(crate) table: &'a mut NodeTable,
+    pub(crate) band: &'a mut BandTable,
+    pub(crate) touched: bool,
+    pub(crate) accepted_ambient: bool,
+}
+
+/// Props' writer: the frame's records, planned animation sample time,
+/// per-node animation sampling, and overlay-band emitter controls. No queued
+/// writes: nothing runs after Props that could read them.
 pub struct PropsCx<'a> {
     pub(crate) node: NodeId,
     pub(crate) delta: &'a mut FrameDelta,
@@ -2050,6 +2061,7 @@ pub struct PropsCx<'a> {
     pub(crate) child_offset: &'a mut [f32; 2],
     pub(crate) offset_epoch: &'a mut u64,
     pub(crate) frame: &'a PropsFrame<'a>,
+    pub(crate) band: PropsBand<'a>,
     /// Set by [`Self::request_paint`]: the Props pass marks the node's Paint
     /// after the call, and the frame's post-Props Paint pass runs it.
     pub(crate) repaint: bool,
@@ -2149,6 +2161,73 @@ impl PropsCx<'_> {
         self.frame
             .anim?
             .loop_value(self.node, channel, self.frame.scale)
+    }
+
+    /// Play or restart an overlay-band emitter owned by `self.node()` at
+    /// `slot`, matching [`crate::band::Band::play`].
+    ///
+    /// Both finite one-shots (`life_ms <= MAX_ONESHOT_LIFE_MS`) and looping
+    /// emitters (`life_ms == 0`) are supported. Any caller `start_ns` on `rec`
+    /// is ignored and stamped by `kui-core` from `delta.target.host_ns` when
+    /// published in this frame.
+    pub fn play_band(&mut self, slot: u8, rec: EmitterRec) -> bool {
+        let node = self.node;
+        let PropsBand {
+            table,
+            band,
+            touched,
+            accepted_ambient,
+        } = &mut self.band;
+        if !table.contains(node) {
+            return false;
+        }
+        match band.play(
+            node,
+            slot,
+            rec,
+            self.frame.motion_mode,
+            self.frame.occluded,
+            self.frame.scale,
+            || table.reserve_band_segment(),
+        ) {
+            BandPlay::Accepted { is_ambient } => {
+                *touched = true;
+                *accepted_ambient |= is_ambient;
+                true
+            }
+            BandPlay::Refused => false,
+        }
+    }
+
+    /// Retire the overlay-band emitter on `(self.node(), slot)`.
+    pub fn retire_band(&mut self, slot: u8) -> bool {
+        let removed = self.band.band.retire(self.node, slot);
+        if removed {
+            self.band.touched = true;
+        }
+        removed
+    }
+
+    /// Retire every overlay-band emitter owned by `self.node()`.
+    pub fn retire_own_band(&mut self) -> usize {
+        let removed = self.band.band.retire_owner(self.node);
+        if removed > 0 {
+            self.band.touched = true;
+        }
+        removed
+    }
+
+    /// Whether an overlay-band emitter is currently registered on
+    /// `(self.node(), slot)`.
+    #[must_use]
+    pub fn has_band(&self, slot: u8) -> bool {
+        self.band.band.contains(self.node, slot)
+    }
+
+    /// Current window overlay-band occupancy and budget counters.
+    #[must_use]
+    pub const fn band_stats(&self) -> BandStats {
+        self.band.band.stats()
     }
 
     /// Set the coordinate translation applied to this node's descendants

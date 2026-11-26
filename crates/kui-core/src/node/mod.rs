@@ -1004,6 +1004,30 @@ impl NodeTable {
         self.parent[index as usize]
     }
 
+    /// Permanently reserve a dense, collision-free [`kui_records::SegmentId`]
+    /// for the window-owned overlay-band emitter segment.
+    ///
+    /// Uses a retired slot in `ids` so the segment index stays dense (keeping
+    /// `FrameDelta`'s segment index compact) while never colliding with any
+    /// mounted or future node segment and never appearing in `len()`,
+    /// `contains()`, `id_at()`, `roots()`, or `preorder()`.
+    #[cfg(not(all(test, loom)))]
+    pub(crate) fn reserve_band_segment(&mut self) -> Option<kui_records::SegmentId> {
+        let index = self.ids.reserve_retired(self.max_slots)?;
+        self.kind.push(NodeKind::new(0));
+        self.parent.push(NIL);
+        self.depth.push(0);
+        self.lanes.push(LaneBits::NONE);
+        self.flags.push(NodeFlags::NONE);
+        self.reserve.push(RecordReserve::NONE);
+        self.rows.push(RowSpan::default());
+        self.origin.push(RowSpan::default());
+        self.child_row.push(NO_CHILD_ROW);
+        self.label.push(order::UNLABELLED);
+        self.links.reset(index);
+        kui_records::SegmentId::new(index, 1).ok()
+    }
+
     /// `at` resolved among `parent`'s children.
     fn resolve(&self, parent: u32, at: At) -> Result<Pos, NodeError> {
         let (sibling, before) = match at {

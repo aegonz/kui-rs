@@ -31,6 +31,8 @@
 pub mod ab;
 #[cfg(not(all(test, loom)))]
 pub mod anim;
+#[cfg(not(all(test, loom)))]
+pub mod band;
 pub mod cells;
 pub mod handle;
 pub mod inbox;

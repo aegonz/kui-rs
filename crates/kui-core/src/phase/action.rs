@@ -19,6 +19,7 @@ use crate::anim::Curve;
 
 use super::{Lease, Marks, Phases, StateId};
 use crate::anim::MotionMode;
+use crate::band::Band;
 
 /// A reducer of state `S` with message `M`, called with an argument `A`
 /// when fired (the event's data: a pointer position, a key; `()` for none).
@@ -288,6 +289,12 @@ impl ActionCx<'_> {
     #[must_use]
     pub const fn motion_mode(&self) -> MotionMode {
         self.phases.motion_mode()
+    }
+
+    /// Overlay-band emitter table handle (`play`, `retire`, `retire_owner`,
+    /// `stats`), matching [`Lease::band`].
+    pub const fn band(&mut self) -> Band<'_> {
+        Band::new(self.phases)
     }
 }
 

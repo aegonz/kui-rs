@@ -123,7 +123,7 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::time::{Duration, Instant};
 
-use kui_records::{FrameDelta, PaletteEntry, PaletteRangeError};
+use kui_records::{EmitterRec, FrameDelta, PaletteEntry, PaletteRangeError, SegmentId};
 
 #[cfg(feature = "mutants")]
 pub use crate::paint::PaintMutant;
@@ -148,8 +148,9 @@ pub use state::__state;
 pub use state::{Lens, State, StateCx, StateId, Tracked, Untracked};
 pub use text::{TextConfig, TextSize};
 
-use crate::anim::{Activity, AnimTable, Curve, LoopSpec, MotionMode, Spring, SpringConfig, Track};
-use cx::PropsFrame;
+use crate::anim::{Activity, AnimState, Curve, LoopSpec, MotionMode, Spring, SpringConfig, Track};
+use crate::band::{Band, BandPlay, BandStats};
+use cx::{PropsBand, PropsFrame};
 
 use crate::cells::{CellId, Changes, Feed, Rows};
 use crate::inbox::{Budget, Inbox};
@@ -623,10 +624,11 @@ struct Built {
 }
 
 /// Packed bits in `Tree::anim_state` (1 byte inside `Tree`'s existing padding):
-/// - bit 0: `!anim.is_empty()` (`ANIM_HAS_ANY`)
+/// - bit 0: `!anim.table.is_empty()` (`ANIM_HAS_ANY`)
 /// - bit 1: `anim.has_ambient()` (`ANIM_HAS_AMBIENT`)
 /// - bit 2: currently inside `Phases::frame_sampled` (`ANIM_SAMPLED_BIT`)
 /// - bits 3..4: effective `MotionMode` (`Full=0`, `Calm=1`, `Off=2`)
+/// - bit 5: `anim.band.has_entries_or_published()` (`ANIM_HAS_BAND`)
 /// - bit 6: window occluded (`ANIM_OCCLUDED`)
 /// - bit 7: `anim.needs_frame_pass()` (`ANIM_NEEDS_FRAME`)
 const ANIM_HAS_ANY: u8 = 1 << 0;
@@ -634,6 +636,7 @@ const ANIM_HAS_AMBIENT: u8 = 1 << 1;
 const ANIM_SAMPLED_BIT: u8 = 1 << 2;
 const ANIM_MODE_SHIFT: u8 = 3;
 const ANIM_MODE_MASK: u8 = 0b11 << ANIM_MODE_SHIFT;
+const ANIM_HAS_BAND: u8 = 1 << 5;
 const ANIM_OCCLUDED: u8 = 1 << 6;
 const ANIM_NEEDS_FRAME: u8 = 1 << 7;
 
@@ -673,9 +676,9 @@ pub(crate) struct Tree {
     /// dereference `Box<AnimTable>`.
     anim_state: u8,
     work: Work,
-    /// Per-window closed-form animation & ambient registry (boxed to keep
-    /// `Tree` lean on the stack).
-    pub(crate) anim: Box<AnimTable>,
+    /// Per-window closed-form animation, looping, and overlay-band state
+    /// (boxed to keep `Tree` lean on the stack).
+    pub(crate) anim: Box<AnimState>,
     /// The hit indexes, kept from the rects and the restructures.
     hits: hit::Hits,
     /// The reconcile's keys and scratch index.
@@ -1069,7 +1072,7 @@ impl Tree {
         if let Some(text) = text {
             text.on_unmount(gone);
         }
-        if self.has_anim() {
+        if self.has_anim_or_band() {
             self.unmount_anim(gone);
         }
         self.work.unmounted();
@@ -1081,6 +1084,16 @@ impl Tree {
     #[inline]
     pub(crate) const fn has_anim(&self) -> bool {
         self.anim_state & ANIM_HAS_ANY != 0
+    }
+
+    #[inline]
+    pub(crate) const fn has_band(&self) -> bool {
+        self.anim_state & ANIM_HAS_BAND != 0
+    }
+
+    #[inline]
+    pub(crate) const fn has_anim_or_band(&self) -> bool {
+        self.anim_state & (ANIM_HAS_ANY | ANIM_HAS_BAND) != 0
     }
 
     #[inline]
@@ -1105,15 +1118,18 @@ impl Tree {
 
     #[inline]
     pub(crate) fn sync_anim_flags(&mut self) {
-        let mut bits =
-            self.anim_state & !(ANIM_HAS_ANY | ANIM_HAS_AMBIENT | ANIM_OCCLUDED | ANIM_NEEDS_FRAME);
-        if !self.anim.is_empty() {
+        let mut bits = self.anim_state
+            & !(ANIM_HAS_ANY | ANIM_HAS_AMBIENT | ANIM_HAS_BAND | ANIM_OCCLUDED | ANIM_NEEDS_FRAME);
+        if !self.anim.table.is_empty() {
             bits |= ANIM_HAS_ANY;
         }
         if self.anim.has_ambient() {
             bits |= ANIM_HAS_AMBIENT;
         }
-        if self.anim.is_occluded() {
+        if self.anim.band.has_entries_or_published() {
+            bits |= ANIM_HAS_BAND;
+        }
+        if self.anim.table.is_occluded() {
             bits |= ANIM_OCCLUDED;
         }
         if self.anim.needs_frame_pass() {
@@ -1150,12 +1166,19 @@ impl Tree {
         }
     }
 
-    /// Cold slow path: drop animation/ambient registrations for unmounted nodes.
+    /// Cold slow path: drop animation, looping, and overlay-band emitter
+    /// registrations for unmounted nodes (`O(channels)` per node + single
+    /// `O(band)` pass over live emitters).
     #[cold]
     #[inline(never)]
     fn unmount_anim(&mut self, gone: &[NodeId]) {
-        for &node in gone {
-            self.anim.unmount(node);
+        if self.has_anim() {
+            for &node in gone {
+                self.anim.table.unmount(node);
+            }
+        }
+        if self.has_band() {
+            self.anim.band.retire_unmounted(&self.table);
         }
         self.sync_anim_flags();
     }
@@ -1490,7 +1513,7 @@ impl Phases {
                 dry_used: Vec::with_capacity(config.nodes),
                 ..Work::default()
             },
-            anim: Box::new(AnimTable::new(config.nodes)),
+            anim: Box::new(AnimState::new(config.nodes)),
             hits: hit::Hits::new(config.hit_index),
             keyed: reconcile::Keyed::default(),
             semantics: false,
@@ -1699,7 +1722,10 @@ impl Phases {
         self.layout.scale = scale;
         self.layout.rescale |= rescale;
         if self.tree.has_ambient() {
-            self.tree.anim.mark_vis_dirty();
+            self.tree.anim.table.mark_vis_dirty();
+        }
+        if rescale && self.tree.has_band() {
+            self.tree.anim.on_scale_change(scale);
         }
         self.mark_roots();
     }
@@ -1825,6 +1851,15 @@ impl Phases {
         } = &self.tree;
         let slots = self.text.as_deref().map(|text| &text.slots);
         paint.replay(delta, table, rects, self.layout.scale, slots);
+        if self.tree.has_band() {
+            self.replay_band(delta);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn replay_band(&self, delta: &mut FrameDelta) {
+        self.tree.anim.band.replay(delta);
     }
 
     /// Re-run the Paint of every painting node that waits for none
@@ -1919,13 +1954,13 @@ impl Phases {
     /// mounted while it was off), or what a lease left to publish alone (a
     /// palette write, a table root's unmount or move).
     pub fn wants_frame(&self) -> bool {
-        self.wants_frame_base() || (self.tree.has_anim() && self.anim_wants_frame(None))
+        self.wants_frame_base() || (self.tree.has_anim_or_band() && self.anim_wants_frame(None))
     }
 
-    /// Like [`Self::wants_frame`], evaluating animation demand (including the
-    /// ambient idle timeout) at planned time `at`.
+    /// Like [`Self::wants_frame`], evaluating animation and overlay-band
+    /// demand at planned time `at`.
     pub fn wants_frame_at(&self, at: Instant) -> bool {
-        self.wants_frame_base() || (self.tree.has_anim() && self.anim_wants_frame(Some(at)))
+        self.wants_frame_base() || (self.tree.has_anim_or_band() && self.anim_wants_frame(Some(at)))
     }
 
     #[inline]
@@ -1940,7 +1975,7 @@ impl Phases {
     #[cold]
     #[inline(never)]
     fn anim_wants_frame(&self, at: Option<Instant>) -> bool {
-        let at = at.or_else(|| self.tree.anim.last_sample_time());
+        let at = at.or_else(|| self.tree.anim.table.last_sample_time());
         self.tree.anim.wants_frame(at)
     }
 
@@ -1960,18 +1995,18 @@ impl Phases {
     /// them; `None` at once when nothing waits.
     pub fn pending_class(&self) -> DemandClass {
         let base = self.pending_class_base();
-        if self.tree.has_anim() {
+        if self.tree.has_anim_or_band() {
             base.max(self.anim_pending_class(None))
         } else {
             base
         }
     }
 
-    /// Like [`Self::pending_class`], evaluating animation demand (including
-    /// the ambient idle timeout) at planned time `at`.
+    /// Like [`Self::pending_class`], evaluating animation and overlay-band
+    /// demand at planned time `at`.
     pub fn pending_class_at(&self, at: Instant) -> DemandClass {
         let base = self.pending_class_base();
-        if self.tree.has_anim() {
+        if self.tree.has_anim_or_band() {
             base.max(self.anim_pending_class(Some(at)))
         } else {
             base
@@ -2007,19 +2042,25 @@ impl Phases {
     #[cold]
     #[inline(never)]
     fn anim_pending_class(&self, at: Option<Instant>) -> DemandClass {
-        let at = at.or_else(|| self.tree.anim.last_sample_time());
+        let at = at.or_else(|| self.tree.anim.table.last_sample_time());
         self.tree.anim.pending_class(at)
     }
 
-    /// Next **present** instant at which an active animation requires a frame,
-    /// given current time `now`.
+    /// Next **present** instant at which an active animation or overlay-band
+    /// emitter requires a frame, given current time `now`.
     ///
-    /// Hosts scheduling a wake timer should subtract their frame-build lead
-    /// time from this present deadline. Returns `None` once all one-shots have
-    /// settled and all visible loops are paused, occluded, culled out of view,
-    /// or sub-perceptual (with no opt-in idle timeout).
+    /// - Hosts scheduling a wake timer should subtract their frame-build lead
+    ///   time from this present deadline (`N4`).
+    /// - When a looping overlay-band emitter is due, `Phases::frame_sampled`
+    ///   advances only the renderer's planned-time uniform (emitting zero
+    ///   `FrameDelta` bytes, so `Frame::shown == false`); hosts should still
+    ///   present when this deadline fires while visible band work is active
+    ///   (`N11`).
+    /// - Returns `None` once all one-shots have settled/expired and all visible
+    ///   loops are paused, occluded, culled out of view, or sub-perceptual
+    ///   (with no opt-in idle timeout).
     pub fn next_anim_deadline(&self, now: Instant) -> Option<Instant> {
-        if !self.tree.has_anim() {
+        if !self.tree.has_anim_or_band() {
             return None;
         }
         self.tree.anim.next_deadline(now)
@@ -2032,12 +2073,12 @@ impl Phases {
 
     /// Current OS-imposed [`MotionMode`] cap set via [`Self::set_motion_cap`].
     pub fn motion_cap(&self) -> MotionMode {
-        self.tree.anim.motion_cap()
+        self.tree.anim.table.motion_cap()
     }
 
     /// Current app-requested [`MotionMode`] set via [`Self::set_motion_mode`].
     pub fn app_motion_mode(&self) -> MotionMode {
-        self.tree.anim.app_motion_mode()
+        self.tree.anim.table.app_motion_mode()
     }
 
     /// Request an app-level [`MotionMode`]; the effective mode is clamped
@@ -2071,9 +2112,9 @@ impl Phases {
     /// port, review S4 item 3).
     fn apply_effective_motion_mode(&mut self, effective: MotionMode) {
         self.tree.set_motion_mode_inline(effective);
-        if effective == MotionMode::Off && self.tree.anim.has_palette_fades() {
+        if effective == MotionMode::Off && self.tree.anim.table.has_palette_fades() {
             let Tree { anim, paint, .. } = &mut self.tree;
-            anim.snap_palette_fades(paint);
+            anim.table.snap_palette_fades(paint);
         }
         self.tree.sync_anim_flags();
     }
@@ -2099,7 +2140,7 @@ impl Phases {
     /// Configured opt-in ambient idle timeout (`None` by default — disabled
     /// unless an app opts in).
     pub fn ambient_idle_timeout(&self) -> Option<Duration> {
-        self.tree.anim.ambient_idle_timeout()
+        self.tree.anim.table.ambient_idle_timeout()
     }
 
     /// Opt in to (or disable with `None`) an ambient inactivity timeout after
@@ -2129,22 +2170,76 @@ impl Phases {
     pub fn last_user_input(&self) -> Option<Instant> {
         match (
             self.input.last_user_activity,
-            self.tree.anim.last_user_input(),
+            self.tree.anim.table.last_user_input(),
         ) {
             (Some(a), Some(b)) => Some(a.max(b)),
             (a, b) => a.or(b),
         }
     }
 
-    /// Number of currently registered animation, ambient, and palette
+    /// Number of currently registered animation, looping, and palette
     /// cross-fade entries.
     #[doc(hidden)]
     pub fn active_animations(&self) -> usize {
         if self.tree.has_anim() {
-            self.tree.anim.len()
+            self.tree.anim.table.len()
         } else {
             0
         }
+    }
+
+    /// Snapshot of the window's overlay-band emitter occupancy and budget
+    /// counters (`WFX1a`).
+    #[must_use]
+    pub fn band_stats(&self) -> BandStats {
+        self.tree.anim.band.stats()
+    }
+
+    /// The window-owned overlay-band [`SegmentId`], if lazily allocated by an
+    /// accepted [`Band::play`].
+    #[must_use]
+    pub fn band_segment_id(&self) -> Option<SegmentId> {
+        self.tree.anim.band.segment_id()
+    }
+
+    pub(crate) fn band_play(&mut self, owner: NodeId, slot: u8, rec: EmitterRec) -> bool {
+        if !self.tree.table.contains(owner) {
+            return false;
+        }
+        let mode = self.tree.motion_mode();
+        let occluded = self.tree.is_occluded();
+        let scale = self.layout.scale;
+        let last_activity = self.input.last_user_activity;
+        let Tree { table, anim, .. } = &mut self.tree;
+        match anim.band.play(owner, slot, rec, mode, occluded, scale, || {
+            table.reserve_band_segment()
+        }) {
+            BandPlay::Accepted { is_ambient } => {
+                if is_ambient {
+                    anim.table.seed_ambient_user_input(last_activity);
+                    anim.table.mark_vis_dirty();
+                }
+                self.tree.sync_anim_flags();
+                true
+            }
+            BandPlay::Refused => false,
+        }
+    }
+
+    pub(crate) fn band_retire(&mut self, owner: NodeId, slot: u8) -> bool {
+        let removed = self.tree.anim.band.retire(owner, slot);
+        if removed {
+            self.tree.sync_anim_flags();
+        }
+        removed
+    }
+
+    pub(crate) fn band_retire_owner(&mut self, owner: NodeId) -> usize {
+        let removed = self.tree.anim.band.retire_owner(owner);
+        if removed > 0 {
+            self.tree.sync_anim_flags();
+        }
+        removed
     }
 
     /// A covered window's step (the module doc's **Covered**): the drain,
@@ -2169,8 +2264,9 @@ impl Phases {
     ///
     /// Calling `frame` directly (rather than [`Self::frame_sampled`]) supplies
     /// no animation sample time: every live one-shot animation is sampled at
-    /// its exact target end value and retired in this same pass so
-    /// [`Self::wants_frame`] never wedges.
+    /// its exact target end value and retired in this same pass, and every
+    /// finite overlay-band one-shot is retired when `delta.target.host_ns == 0`,
+    /// so [`Self::wants_frame`] never wedges.
     pub fn frame(&mut self, full: bool, delta: &mut FrameDelta) -> Frame {
         debug_assert!(delta.is_empty(), "frame: the delta must come in empty");
         // The last frame's hit upkeep, if its present never came: its lists
@@ -2181,19 +2277,26 @@ impl Phases {
         if self.tree.has_ambient()
             && (!self.layout.moved.is_empty()
                 || !self.layout.resized.is_empty()
-                || self.tree.anim.needs_vis_sync(self.tree.offset_epoch))
+                || self.tree.anim.table.needs_vis_sync(self.tree.offset_epoch))
         {
             self.sync_loop_visibility();
         }
         // The Place→Paint boundary: every placement is made, so `moved()`
         // names this frame's moves, each once, for Paint's records.
-        let ran = if self.tree.needs_anim_frame() {
+        // N5: always run `lanes_with_anim` on `full` frames when any band
+        // emitter exists so resyncs never omit or fail to clear the overlay band.
+        let mut ran = if self.tree.needs_anim_frame() || (full && self.tree.has_band()) {
             self.lanes_with_anim(full, delta)
         } else {
             self.lanes(PAINT..=PROPS, full, delta)
         };
-        if self.tree.has_ambient() && self.tree.anim.needs_vis_sync(self.tree.offset_epoch) {
-            self.sync_loop_visibility();
+        if self.tree.has_ambient() && self.tree.anim.table.needs_vis_sync(self.tree.offset_epoch) {
+            ran |= self.sync_loop_visibility_after_props(delta);
+        }
+        // WM1's post-Props Paint pass: nodes whose Props asked for a repaint
+        // (`PropsCx::request_paint`) paint before publish, after the loop
+        // visibility sync, so a settled control returns to its resting
+        // records in the same frame.
         if ran && !self.tree.work.is_empty(PAINT) {
             self.pass(PAINT, false, delta);
             self.boundary(PAINT);
@@ -2239,17 +2342,23 @@ impl Phases {
         sample_time: Instant,
         delta: &mut FrameDelta,
     ) -> Frame {
-        self.tree.anim.sync_frame_target_ns(sample_time, delta);
+        self.tree
+            .anim
+            .table
+            .sync_frame_target_ns(sample_time, delta);
         if self.tree.has_ambient() && self.tree.anim.is_unsampled_hidden() {
             self.tree.anim.resume_from_unsampled();
             self.tree.sync_anim_flags();
         }
-        self.tree.anim.set_last_sample_time(sample_time);
-        self.tree.anim.set_current_sample_time(Some(sample_time));
+        self.tree.anim.table.set_last_sample_time(sample_time);
+        self.tree
+            .anim
+            .table
+            .set_current_sample_time(Some(sample_time));
         self.tree.set_sampled_frame(true);
         let frame = self.frame(full, delta);
         self.tree.set_sampled_frame(false);
-        self.tree.anim.set_current_sample_time(None);
+        self.tree.anim.table.set_current_sample_time(None);
         frame
     }
 
@@ -2331,8 +2440,8 @@ impl Phases {
     }
 
     /// Cold slow path (`N6`): update out-of-view culling for looping animations
-    /// whenever layout, viewport, scroll offsets (`offset_epoch`), or loop
-    /// registrations change.
+    /// and overlay-band loops whenever layout, viewport, scroll offsets
+    /// (`offset_epoch`), or loop registrations change.
     #[cold]
     #[inline(never)]
     fn sync_loop_visibility(&mut self) {
@@ -2346,18 +2455,52 @@ impl Phases {
             ..
         } = &mut self.tree;
         let epoch = *offset_epoch;
-        anim.update_visibility(|node| {
+        let _ = anim.update_visibility(|node| {
             Self::node_in_view(table, rects, child_offsets, viewport, node)
         });
-        anim.mark_vis_synced(epoch);
+        anim.table.mark_vis_synced(epoch);
         self.tree.sync_anim_flags();
+    }
+
+    /// Cold slow path (`N6`): after `Props` bumps `offset_epoch` (e.g. a
+    /// scroll), re-check loop visibility and publish any resulting band
+    /// visibility delta in the same frame.
+    #[cold]
+    #[inline(never)]
+    fn sync_loop_visibility_after_props(&mut self, delta: &mut FrameDelta) -> bool {
+        let viewport = self.layout.root.max;
+        let Tree {
+            table,
+            rects,
+            child_offsets,
+            offset_epoch,
+            anim,
+            ..
+        } = &mut self.tree;
+        let epoch = *offset_epoch;
+        let (_, band_changed) = anim.update_visibility(|node| {
+            Self::node_in_view(table, rects, child_offsets, viewport, node)
+        });
+        anim.table.mark_vis_synced(epoch);
+        let wrote_band = if band_changed && self.tree.has_band() {
+            let sample_time = if self.tree.is_sampled_frame() {
+                self.tree.anim.table.current_sample_time()
+            } else {
+                None
+            };
+            self.tree.anim.publish_band(false, sample_time, true, delta)
+        } else {
+            false
+        };
+        self.tree.sync_anim_flags();
+        wrote_band
     }
 
     #[cold]
     #[inline(never)]
     fn lanes_with_anim(&mut self, full: bool, delta: &mut FrameDelta) -> bool {
         let sample_time = if self.tree.is_sampled_frame() {
-            self.tree.anim.current_sample_time()
+            self.tree.anim.table.current_sample_time()
         } else {
             None
         };
@@ -2369,22 +2512,41 @@ impl Phases {
             || !delta.is_empty()
             || self.publish_waits();
         let scale = self.layout.scale;
-        {
+        let run_anim = self.tree.has_anim();
+        if run_anim {
             let Tree {
                 table, work, anim, ..
             } = &mut self.tree;
-            anim.prepare_props(sample_time, scale, frame_drawing, |node| {
-                dirty(table, work, node, PROPS);
-            });
+            anim.table
+                .prepare_props(sample_time, scale, frame_drawing, |node| {
+                    dirty(table, work, node, PROPS);
+                });
         }
-        let ran = self.lanes(PROPS..=PROPS, full, delta);
-        if self.tree.anim.has_palette_fades() {
+        let ran_props = if self.tree.work.is_empty(PROPS) {
+            false
+        } else {
+            let r = self.props_pass(full, delta, false);
+            self.boundary(PROPS);
+            r
+        };
+        // WT2: palette fades step between Props and `finish_props`, outside
+        // `prepare_props`/`finish_props` (which return early with no entry).
+        if self.tree.anim.table.has_palette_fades() {
             let Tree { anim, paint, .. } = &mut self.tree;
-            anim.step_palette_fades(sample_time, paint);
+            anim.table.step_palette_fades(sample_time, paint);
         }
-        self.tree.anim.finish_props(sample_time, scale);
+        if run_anim {
+            self.tree.anim.table.finish_props(sample_time, scale);
+        }
+        let ran_band = if self.tree.has_band() {
+            self.tree
+                .anim
+                .publish_band(full, sample_time, frame_drawing || ran_props, delta)
+        } else {
+            false
+        };
         self.tree.sync_anim_flags();
-        ran
+        ran_props || ran_band
     }
 
     /// Stage an instant palette write, cancelling any overlapping active
@@ -2404,7 +2566,7 @@ impl Phases {
     #[cold]
     #[inline(never)]
     fn cancel_palette_fades_cold(&mut self, first: u16, len: usize) {
-        self.tree.anim.cancel_palette_fades(first, len);
+        self.tree.anim.table.cancel_palette_fades(first, len);
         self.tree.sync_anim_flags();
     }
 
@@ -2435,7 +2597,7 @@ impl Phases {
             return self.set_palette_impl(first, to);
         }
         let Tree { anim, paint, .. } = &mut self.tree;
-        let active = anim.fade_palette(first, to, duration, curve, paint);
+        let active = anim.table.fade_palette(first, to, duration, curve, paint);
         if !active && paint.palette_len() < end {
             paint.set_palette(first, to)?;
         }
@@ -2910,7 +3072,7 @@ impl Phases {
             return self.measure_pass();
         }
         if lane == PROPS {
-            return self.props_pass(full, delta);
+            return self.props_pass(full, delta, true);
         }
         let bit = LaneBits::from_bits(1 << lane);
         let mut ran = false;
@@ -2954,16 +3116,20 @@ impl Phases {
     }
 
     /// Dedicated `PROPS` pass hoisting loop-invariant animation/frame fields
-    /// out of the per-node loop (`S-anim R8`).
-    fn props_pass(&mut self, full: bool, delta: &mut FrameDelta) -> bool {
+    /// out of the per-node loop (`S-anim R8`) and supporting `PropsCx`
+    /// overlay-band plays/retires.
+    fn props_pass(&mut self, full: bool, delta: &mut FrameDelta, publish_band_after: bool) -> bool {
         let bit = LaneBits::from_bits(1 << PROPS);
         let mut ran = false;
+        let mut band_touched = false;
+        let mut band_accepted_ambient = false;
         let motion_mode = self.tree.motion_mode();
+        let occluded = self.tree.is_occluded();
         let sampled = self.tree.is_sampled_frame();
         let has_anim = self.tree.has_anim();
         let scale = self.layout.scale;
         let sample_time = if sampled {
-            self.tree.anim.current_sample_time()
+            self.tree.anim.table.current_sample_time()
         } else {
             None
         };
@@ -2999,16 +3165,22 @@ impl Phases {
                     .map(|n| (n.rows(), n.origin_row()))
                     .unwrap_or_default();
                 let Tree {
+                    table,
                     child_offsets,
                     offset_epoch,
                     anim,
                     ..
                 } = &mut *tree;
+                let AnimState {
+                    table: anim_table,
+                    band,
+                } = &mut **anim;
                 let props_frame = PropsFrame {
                     sample_time,
                     scale,
                     motion_mode,
-                    anim: if has_anim { Some(&**anim) } else { None },
+                    occluded,
+                    anim: if has_anim { Some(&*anim_table) } else { None },
                 };
                 let mut cx = PropsCx {
                     node,
@@ -3019,6 +3191,12 @@ impl Phases {
                     child_offset: &mut child_offsets[index],
                     offset_epoch,
                     frame: &props_frame,
+                    band: PropsBand {
+                        table,
+                        band,
+                        touched: false,
+                        accepted_ambient: false,
+                    },
                     repaint: false,
                 };
                 body.props(
@@ -3032,6 +3210,8 @@ impl Phases {
                     ),
                     &mut cx,
                 );
+                band_touched |= cx.band.touched;
+                band_accepted_ambient |= cx.band.accepted_ambient;
                 repaint = cx.repaint;
             }
             // WM1's `PropsCx::request_paint`: the node's Paint runs in the
@@ -3053,7 +3233,45 @@ impl Phases {
                 self.memo_upgrades();
             }
         }
+        if band_touched {
+            ran |= self.finish_props_band(
+                full,
+                sample_time,
+                band_accepted_ambient,
+                publish_band_after,
+                delta,
+            );
+        }
         ran
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn finish_props_band(
+        &mut self,
+        full: bool,
+        sample_time: Option<Instant>,
+        accepted_ambient: bool,
+        publish_band_after: bool,
+        delta: &mut FrameDelta,
+    ) -> bool {
+        if accepted_ambient {
+            self.tree
+                .anim
+                .table
+                .seed_ambient_user_input(self.input.last_user_activity);
+            self.tree.anim.table.mark_vis_dirty();
+            if publish_band_after {
+                self.sync_loop_visibility();
+            }
+        }
+        let wrote = if publish_band_after {
+            self.tree.anim.publish_band(full, sample_time, true, delta)
+        } else {
+            false
+        };
+        self.tree.sync_anim_flags();
+        wrote
     }
 
     /// Stamp `node`'s Build in this round; false, and the mark deferred to
@@ -3779,6 +3997,7 @@ impl Lease<'_> {
         self.phases
             .tree
             .anim
+            .table
             .register_track(node, channel, activity, track);
         self.phases.tree.sync_anim_flags();
         true
@@ -3803,7 +4022,7 @@ impl Lease<'_> {
             return false;
         }
         let scale = self.phases.layout.scale;
-        self.phases.tree.anim.retarget_track(
+        self.phases.tree.anim.table.retarget_track(
             node,
             channel,
             activity,
@@ -3833,6 +4052,7 @@ impl Lease<'_> {
         self.phases
             .tree
             .anim
+            .table
             .register_spring(node, channel, activity, spring);
         self.phases.tree.sync_anim_flags();
         true
@@ -3856,7 +4076,7 @@ impl Lease<'_> {
             return false;
         }
         let scale = self.phases.layout.scale;
-        self.phases.tree.anim.retarget_spring(
+        self.phases.tree.anim.table.retarget_spring(
             node,
             channel,
             activity,
@@ -3877,10 +4097,13 @@ impl Lease<'_> {
             return false;
         }
         let last_activity = self.phases.input.last_user_activity;
-        self.phases
-            .tree
-            .anim
-            .register_ambient(node, channel, phase_origin, None, last_activity);
+        self.phases.tree.anim.table.register_ambient(
+            node,
+            channel,
+            phase_origin,
+            None,
+            last_activity,
+        );
         self.phases.tree.sync_anim_flags();
         true
     }
@@ -3899,7 +4122,7 @@ impl Lease<'_> {
             return false;
         }
         let last_activity = self.phases.input.last_user_activity;
-        self.phases.tree.anim.register_ambient(
+        self.phases.tree.anim.table.register_ambient(
             node,
             channel,
             phase_origin,
@@ -3912,7 +4135,7 @@ impl Lease<'_> {
 
     /// Cancel a single animation registration on `(node, channel)`.
     pub fn cancel_animation(&mut self, node: NodeId, channel: u16) -> bool {
-        let removed = self.phases.tree.anim.cancel(node, channel);
+        let removed = self.phases.tree.anim.table.cancel(node, channel);
         if removed {
             self.phases.tree.sync_anim_flags();
         }
@@ -3921,7 +4144,7 @@ impl Lease<'_> {
 
     /// Cancel every animation registration owned by `node`.
     pub fn cancel_node_animations(&mut self, node: NodeId) -> usize {
-        let removed = self.phases.tree.anim.unmount(node);
+        let removed = self.phases.tree.anim.table.unmount(node);
         if removed > 0 {
             self.phases.tree.sync_anim_flags();
         }
@@ -3942,6 +4165,18 @@ impl Lease<'_> {
     /// Opt in to (or disable with `None`) an ambient inactivity timeout.
     pub fn set_ambient_idle_timeout(&mut self, timeout: Option<Duration>) {
         self.phases.set_ambient_idle_timeout(timeout);
+    }
+
+    /// Configured ambient inactivity timeout (`None` by default).
+    #[must_use]
+    pub fn ambient_idle_timeout(&self) -> Option<Duration> {
+        self.phases.ambient_idle_timeout()
+    }
+
+    /// Overlay-band emitter table handle (`play`, `retire`, `retire_owner`,
+    /// `stats`).
+    pub const fn band(&mut self) -> Band<'_> {
+        Band::new(self.phases)
     }
 
     /// Mark `lanes` of `node` to run next frame. A Paint mark of a node
