@@ -285,6 +285,13 @@ impl VsyncCaps {
     }
 }
 
+/// kui builds for macOS 14 or later (the workspace's
+/// `MACOSX_DEPLOYMENT_TARGET`, `.cargo/config.toml`), so in its own builds
+/// `available!` folds to `true` at compile time. An app that builds
+/// kui-frame for an older target gets a run-time check at window creation
+/// instead: below macOS 14 kui-frame gives its windows the deadline grid,
+/// not an unrecognized-selector exception. kui-host's display reads need
+/// macOS 12, so a kui-app app gets that grid on macOS 12 and 13 only.
 #[cfg(target_os = "macos")]
 fn view_link_available() -> bool {
     objc2_06::available!(macos = 14.0)
@@ -562,7 +569,8 @@ mod selection_tests {
             "a hidden window stays hidden"
         );
         // An independent reading of the OS version: `detect` asks objc2's
-        // `available!` (a sysctl), this asks Foundation.
+        // `available!` (settled at compile time in this workspace's macOS 14
+        // builds, a run-time check below that target), this asks Foundation.
         #[cfg(target_os = "macos")]
         {
             let major = objc2_foundation_03::NSProcessInfo::processInfo()
@@ -576,5 +584,45 @@ mod selection_tests {
         }
         #[cfg(not(target_os = "macos"))]
         assert!(!caps.view_link);
+    }
+
+    /// kui builds for macOS 14 or later, so the loader refuses its binaries
+    /// on an older macOS, which has no `NSView.displayLink`. This test
+    /// binary's `LC_BUILD_VERSION` load command carries the floor that the
+    /// workspace's `MACOSX_DEPLOYMENT_TARGET` (`.cargo/config.toml`) set.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn kui_builds_for_macos_14_or_later() {
+        use std::io::Read;
+
+        const LC_BUILD_VERSION: u32 = 0x32;
+        const PLATFORM_MACOS: u32 = 1;
+        let word = |bytes: &[u8], at: usize| {
+            u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+        };
+        let size = |word: u32| usize::try_from(word).expect("a size");
+        let exe = std::env::current_exe().expect("the test binary");
+        let mut file = std::fs::File::open(exe).expect("open it");
+        let mut header = [0; 32];
+        file.read_exact(&mut header).expect("its header");
+        assert_eq!(word(&header, 0), 0xfeed_facf, "a 64-bit Mach-O");
+        let mut commands = vec![0; size(word(&header, 20))];
+        file.read_exact(&mut commands).expect("its load commands");
+        let mut at = 0;
+        let mut minos = None;
+        for _ in 0..word(&header, 16) {
+            let command = word(&commands, at);
+            if command == LC_BUILD_VERSION && word(&commands, at + 8) == PLATFORM_MACOS {
+                minos = Some(word(&commands, at + 12));
+            }
+            at += size(word(&commands, at + 4));
+        }
+        let minos = minos.expect("a macOS LC_BUILD_VERSION");
+        assert!(
+            minos >> 16 >= 14,
+            "built for macOS {}.{}",
+            minos >> 16,
+            (minos >> 8) & 0xff
+        );
     }
 }

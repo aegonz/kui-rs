@@ -1,2 +1,23 @@
 [alias]
 perfcheck = "run --locked -p kui-perfcheck --release --"
+
+# KUI's macOS floor: NSView.displayLink, its only display link, needs macOS
+# 14. rustc and the C build scripts read this, so every binary built in this
+# workspace carries minos 14.0 and the loader refuses it on an older macOS
+# (kui-frame's `kui_builds_for_macos_14_or_later` reads it back). `force`
+# keeps an exported MACOSX_DEPLOYMENT_TARGET from moving it: nothing here
+# builds for another floor. Cargo reads this file from the directory it runs
+# in, so a build started outside this repository (another workspace, or
+# `--manifest-path` from elsewhere) sets its own target.
+[env]
+MACOSX_DEPLOYMENT_TARGET = { value = "14.0", force = true }
+
+# No strip in release where the target above holds. rustc strips release
+# builds by default with Apple's `strip`, and on a macOS 14 build (chained
+# fixups) that can leave a dylib or executable whose LINKEDIT string pool is
+# mis-aligned, which dyld refuses to load: a proc macro then reads as E0463
+# ("can't find crate"). Set here beside the target rather than in
+# Cargo.toml, so it also holds for a checkout nested under this one (the
+# timing check's base), which takes this file's target too.
+[profile.release]
+strip = false
