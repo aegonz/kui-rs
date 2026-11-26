@@ -1,0 +1,25 @@
+[package]
+name = "kui-theme-trough"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "CNC Trough feel, Ceramic Field light scheme, and multi-accent palettes theme crate for KUI"
+license.workspace = true
+repository.workspace = true
+keywords = ["gui", "theme", "kui"]
+categories = ["gui"]
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+kui-core.workspace = true
+kui-widgets.workspace = true
+
+[dev-dependencies]
+kui-counters.workspace = true
+kui-oracle.workspace = true
+kui-records.workspace = true
+kui-theme-rubber.workspace = true
+kui-types.workspace = true

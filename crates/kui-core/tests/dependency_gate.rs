@@ -81,6 +81,7 @@ const CORE_FORBIDDEN: &[&str] = &[
     "kui-proofs",
     "kui-reference",
     "kui-theme-rubber",
+    "kui-theme-trough",
     "kui-widgets",
 ];
 
@@ -97,6 +98,7 @@ const HOST_FORBIDDEN: &[&str] = &[
     "kui-proofs",
     "kui-reference",
     "kui-theme-rubber",
+    "kui-theme-trough",
     "kui-widgets",
 ];
 
@@ -497,6 +499,67 @@ fn kui_theme_rubber_reaches_only_widgets_and_core_closure() {
     }
 }
 
+/// `kui-theme-trough` (WT2, owner ruling 2026-11-25) reaches only `kui-widgets`
+/// and the core closure (`THEME_RUBBER_ALLOWED`), reaches no GPU, window, host,
+/// app, facade, or `kui-theme-rubber` over normal edges, stays
+/// `publish = false`, and `kui-widgets` never depends on it (even as a
+/// dev-dependency).
+#[test]
+fn kui_theme_trough_reaches_only_widgets_and_core_closure() {
+    let graph = graph();
+    let names = reached(graph, "kui-theme-trough");
+    assert!(
+        names.contains("kui-widgets") && names.contains("kui-core"),
+        "control: kui-theme-trough must reach kui-widgets and kui-core: {names:?}"
+    );
+    assert!(
+        !names.contains("kui-theme-rubber"),
+        "kui-theme-trough must stay independent of kui-theme-rubber in normal deps: {names:?}"
+    );
+    let gpu: Vec<String> = names.iter().filter(|n| gpu_or_window(n)).cloned().collect();
+    let forbidden: Vec<String> = CORE_FORBIDDEN
+        .iter()
+        .copied()
+        .filter(|&c| c != "kui-widgets" && c != "kui-theme-trough" && names.contains(c))
+        .map(str::to_owned)
+        .collect();
+    let outside = kui_outside(graph, &names, THEME_RUBBER_ALLOWED);
+    assert!(
+        gpu.is_empty() && forbidden.is_empty() && outside.is_empty(),
+        "kui-theme-trough reached forbidden crates: gpu={gpu:?} forbidden={forbidden:?} outside={outside:?}"
+    );
+
+    let trough_id = id_of(graph, "kui-theme-trough");
+    let widgets_id = id_of(graph, "kui-widgets");
+    let mut trough_pkg = None;
+    let mut widgets_pkg = None;
+    for package in metadata()["packages"].as_array().expect("packages") {
+        let id = package["id"].as_str().expect("id");
+        if id == trough_id {
+            trough_pkg = Some(package);
+        } else if id == widgets_id {
+            widgets_pkg = Some(package);
+        }
+    }
+    let trough_pkg = trough_pkg.expect("kui-theme-trough package in metadata");
+    assert_eq!(
+        trough_pkg["publish"].as_array().map(Vec::as_slice),
+        Some(&[][..]),
+        "kui-theme-trough must stay publish = false"
+    );
+    let widgets_pkg = widgets_pkg.expect("kui-widgets package in metadata");
+    for dep in widgets_pkg["dependencies"]
+        .as_array()
+        .expect("dependencies")
+    {
+        assert_ne!(
+            dep["name"].as_str(),
+            Some("kui-theme-trough"),
+            "kui-widgets must not depend on kui-theme-trough (not even dev): {dep}"
+        );
+    }
+}
+
 /// kui-reference's KUI dependencies by kind, read from the manifests (the
 /// graph follows normal edges only), and every other workspace crate that
 /// names `kui`. Only members are read: a registry package's manifest may
@@ -568,7 +631,9 @@ fn the_app_reaches_widgets_as_a_dev_dependency_only() {
     let graph = graph();
     let normal = reached(graph, "kui-app");
     assert!(
-        !normal.contains("kui-widgets") && !normal.contains("kui-theme-rubber"),
+        !normal.contains("kui-widgets")
+            && !normal.contains("kui-theme-rubber")
+            && !normal.contains("kui-theme-trough"),
         "kui-app reaches widgets/theme over normal edges: {normal:?}"
     );
     let app_id = id_of(graph, "kui-app");
@@ -993,10 +1058,20 @@ fn reference_and_examples_avoid_post_mount_root_patching() {
     );
 }
 
-/// Named look identifiers forbidden inside `crates/kui-widgets/src/` once the
-/// Soft Rubber look lives in its own `kui-theme-rubber` crate (owner ruling
+/// Named look identifiers forbidden inside `crates/kui-widgets/src/` once
+/// named looks live in their own `kui-theme-*` crates (owner ruling
 /// 2026-11-25).
-const FORBIDDEN_WIDGETS_LOOKS: &[&str] = &["DARK_TITANIUM", "PERSIMMON", "RUBBER"];
+const FORBIDDEN_WIDGETS_LOOKS: &[&str] = &[
+    "DARK_TITANIUM",
+    "PERSIMMON",
+    "RUBBER",
+    "CERAMIC_FIELD",
+    "TROUGH",
+    "GLACIER",
+    "PLUM",
+    "CLOUD",
+    "CYAN",
+];
 
 fn find_forbidden_widgets_looks(source: &str) -> Vec<(usize, &'static str)> {
     let mut hits = Vec::new();
@@ -1024,6 +1099,14 @@ fn kui_widgets_holds_no_named_rubber_look() {
     assert_eq!(
         find_forbidden_widgets_looks("pub static RUBBER: Feel = ...;"),
         vec![(1, "RUBBER")]
+    );
+    assert_eq!(
+        find_forbidden_widgets_looks("pub const CERAMIC_FIELD: Scheme = ...;"),
+        vec![(1, "CERAMIC_FIELD")]
+    );
+    assert_eq!(
+        find_forbidden_widgets_looks("pub static TROUGH: Feel = ...;"),
+        vec![(1, "TROUGH")]
     );
 
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");

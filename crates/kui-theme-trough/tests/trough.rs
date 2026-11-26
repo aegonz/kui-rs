@@ -1,0 +1,844 @@
+//! Verification tests for `kui-theme-trough` (WT2):
+//! - Ceramic Field & Machined Dark chrome + all 9 dark/light accent palettes
+//!   obey every [`Token::is_opaque`] opacity class and premultiplied invariants.
+//! - Prototype sRGB color-mix values and rim-over-face alpha solving.
+//! - CNC [`TROUGH`] caps (`fits()`), bordered Smoked finishes, machined radii,
+//!   and scroll metrics distinct from Soft Rubber and `probe::FEEL`.
+//! - Zero literal colours (`Paint::Literal` / `QUAD_AUX_LITERAL`) across all
+//!   parts, finishes, and states.
+//! - CPU pixel oracle renders (`kui-oracle`) at `1x`, `2x`, and `1.5x`
+//!   fractional scales across parts × states × finishes with positive controls
+//!   (`TROUGH != probe`, `TROUGH != RUBBER`, light `CERAMIC_FIELD` ground,
+//!   Smoked tint polarity).
+//! - `incremental == fresh` across scheme, palette, feel, and scoped switches.
+
+use kui_core::cells::Local;
+use kui_core::layout::{EdgeInsets, Flex, Size, SizedBox};
+use kui_core::node::{MountSpec, NodeKind, RecordReserve, SegmentSpec};
+use kui_core::phase::{BUILD, Body, Config, PAINT, PaintCx, Phases, Rd, StateId, lane};
+use kui_core::visits::Visits;
+use kui_oracle::{Item, OracleFrame, Scene};
+use kui_records::{
+    DashEntry, DeltaCapacity, FrameDelta, KindId, Paint, PaletteEntry, QuadRec, RowLocal,
+    RowResolved, RowWrite, flags,
+};
+use kui_theme_rubber::{DARK_TITANIUM, PERSIMMON, RUBBER};
+use kui_theme_trough::{
+    CERAMIC_FIELD, CLOUD, CLOUD_LIGHT, CYAN, CYAN_LIGHT, GLACIER, GLACIER_LIGHT, MACHINED_DARK,
+    PERSIMMON_LIGHT, PLUM, PLUM_LIGHT, THEME_DARK, THEME_LIGHT, TROUGH, TROUGH_SCROLL_METRICS,
+};
+use kui_widgets::feel::Press;
+use kui_widgets::theme::{ALL, CHROME_TOKENS, Srgb};
+use kui_widgets::{
+    Button, Component, Elevation, Feel, FeelId, Finish, Look, Palette, PaletteId, Part, PartDraw,
+    Scheme, SchemeId, State, Surface, Theme, Themes, Token, Ui, Widget, WidgetProps, paint_part,
+    probe,
+};
+
+const ALL_PALETTES: [Palette; 9] = [
+    PERSIMMON_LIGHT,
+    GLACIER,
+    GLACIER_LIGHT,
+    PLUM,
+    PLUM_LIGHT,
+    CLOUD,
+    CLOUD_LIGHT,
+    CYAN,
+    CYAN_LIGHT,
+];
+
+#[test]
+fn opaque_tokens_and_palettes_respect_opacity_classes() {
+    const {
+        assert!(!CERAMIC_FIELD.dark, "Ceramic Field is a light scheme");
+        assert!(MACHINED_DARK.dark, "Machined Dark is a dark scheme");
+    }
+
+    for scheme in [CERAMIC_FIELD, MACHINED_DARK, DARK_TITANIUM] {
+        let chrome = scheme.entries();
+        for palette in ALL_PALETTES {
+            let accent = palette.entries(&scheme);
+            for token in ALL {
+                let entry = if token.is_accent() {
+                    accent[token as usize - CHROME_TOKENS]
+                } else {
+                    chrome[token as usize]
+                };
+                assert_eq!(
+                    entry.rgba[3] == 1.0,
+                    token.is_opaque(),
+                    "{} + {} token {token:?}: {entry:?}",
+                    scheme.name,
+                    palette.name,
+                );
+                assert!(
+                    entry
+                        .rgba
+                        .iter()
+                        .all(|v| v.is_finite() && (0.0..=1.0).contains(v)),
+                    "{} + {} token {token:?}: non-finite/out-of-range {entry:?}",
+                    scheme.name,
+                    palette.name,
+                );
+                for c in &entry.rgba[..3] {
+                    assert!(
+                        *c <= entry.rgba[3] + 1e-6,
+                        "{} + {} token {token:?} is not premultiplied: {entry:?}",
+                        scheme.name,
+                        palette.name,
+                    );
+                }
+            }
+        }
+    }
+
+    // Ceramic Field background must be strictly brighter than dark schemes.
+    let light_bg = CERAMIC_FIELD.layer_background();
+    let dark_bg = MACHINED_DARK.layer_background();
+    let rubber_bg = DARK_TITANIUM.layer_background();
+    assert!(light_bg.r > 220 && light_bg.g > 220 && light_bg.b > 210);
+    assert!(dark_bg.r < 30 && dark_bg.g < 30 && dark_bg.b < 35);
+    assert_eq!(dark_bg, rubber_bg);
+}
+
+#[test]
+fn ceramic_field_mixes_and_light_smoked_tokens_match_prototype() {
+    // Prototype line 39: --kui-bg: #eae7e0; --kui-bay: #f7f6f2; --kui-text-strong: #14161c.
+    assert_eq!(
+        CERAMIC_FIELD.value(Token::Bg).unwrap().rgb,
+        [0xea, 0xe7, 0xe0]
+    );
+    assert_eq!(
+        CERAMIC_FIELD.value(Token::Bay).unwrap().rgb,
+        [0xf7, 0xf6, 0xf2]
+    );
+    assert_eq!(
+        CERAMIC_FIELD.value(Token::TextStrong).unwrap().rgb,
+        [0x14, 0x16, 0x1c]
+    );
+    // Prototype line 1235: color-mix(in srgb, #0b8a55 13%, #f5f3ee) = (215, 229, 218).
+    assert_eq!(
+        CERAMIC_FIELD.value(Token::SmkEmHi).unwrap().rgb,
+        [215, 229, 218]
+    );
+    // Prototype line 1247: color-mix(in srgb, #d93829 10%, #f5f3ee) = (242, 224, 218).
+    assert_eq!(
+        CERAMIC_FIELD.value(Token::SmkCrHi).unwrap().rgb,
+        [242, 224, 218]
+    );
+    // Prototype line 1243 & 1255: light Smoked inks are deep forest/crimson.
+    assert_eq!(
+        CERAMIC_FIELD.value(Token::SmkEmInk).unwrap().rgb,
+        [0x06, 0x5f, 0x3a]
+    );
+    assert_eq!(
+        CERAMIC_FIELD.value(Token::SmkCrInk).unwrap().rgb,
+        [0x99, 0x1b, 0x1b]
+    );
+    // Light palette inks flip to white (or ceramic #f7f6f2 for Cloud Light).
+    for pal in [PERSIMMON_LIGHT, GLACIER_LIGHT, PLUM_LIGHT, CYAN_LIGHT] {
+        let block = pal.block(&CERAMIC_FIELD);
+        assert_eq!(
+            block[Token::AccentInk as usize - CHROME_TOKENS].rgb,
+            [0xff, 0xff, 0xff],
+            "{} light ink",
+            pal.name
+        );
+    }
+    assert_eq!(
+        CLOUD_LIGHT.block(&CERAMIC_FIELD)[Token::AccentInk as usize - CHROME_TOKENS].rgb,
+        [0xf7, 0xf6, 0xf2]
+    );
+    // Dark palette inks remain deep dark tones over light/saturated dark accents.
+    for pal in [GLACIER, PLUM, CLOUD, CYAN] {
+        let ink = pal.block(&MACHINED_DARK)[Token::AccentInk as usize - CHROME_TOKENS].rgb;
+        assert!(
+            ink[0] < 40 && ink[1] < 40 && ink[2] < 45,
+            "{} dark ink should be dark: {ink:?}",
+            pal.name
+        );
+    }
+    // Primary rims solved cleanly against light-scheme accent faces.
+    let accent = PERSIMMON_LIGHT.entries(&CERAMIC_FIELD);
+    let rim = accent[Token::PrimaryRim as usize - CHROME_TOKENS].rgba[3];
+    let press = accent[Token::PrimaryRimPress as usize - CHROME_TOKENS].rgba[3];
+    assert!((0.12..0.40).contains(&rim), "light primary rim: {rim}");
+    assert!(
+        (0.40..0.70).contains(&press),
+        "light primary press: {press}"
+    );
+}
+
+#[test]
+fn trough_fits_exposes_machined_recipes_and_differs_from_rubber_and_probe() {
+    assert!(TROUGH.fits());
+    assert_eq!(TROUGH.scroll_metrics(), TROUGH_SCROLL_METRICS);
+    assert_ne!(
+        TROUGH.scroll_metrics(),
+        kui_theme_rubber::RUBBER_SCROLL_METRICS
+    );
+
+    assert_eq!(THEME_LIGHT.scheme(), CERAMIC_FIELD);
+    assert_eq!(THEME_LIGHT.palette(), PERSIMMON_LIGHT);
+    assert!(std::ptr::eq(THEME_LIGHT.feel(), &raw const TROUGH));
+    assert_eq!(
+        THEME_LIGHT.layer_background(),
+        CERAMIC_FIELD.layer_background()
+    );
+
+    assert_eq!(THEME_DARK.scheme(), MACHINED_DARK);
+    assert_eq!(THEME_DARK.palette(), GLACIER);
+    assert!(std::ptr::eq(THEME_DARK.feel(), &raw const TROUGH));
+    assert_eq!(
+        THEME_DARK.layer_background(),
+        MACHINED_DARK.layer_background()
+    );
+
+    // CNC Trough neutral key: 10 pt radius, hairline border, 0.5 pt vertical press.
+    let key = TROUGH.recipe(Part::Key, Finish::Neutral);
+    assert_eq!(key.radius.top_left, 10.0);
+    assert_eq!(key.border_w, 1.0);
+    assert_eq!(key.look(State::Idle).border, Token::Hairline);
+    assert_eq!(key.look(State::Hover).border, Token::RaiseRimHover);
+    assert_eq!(key.look(State::Pressed).border, Token::Hairline);
+    assert_eq!(key.look(State::Selected).border, Token::AccentRing);
+    assert_eq!(key.look(State::Selected).ink, Token::Accent);
+    assert_eq!(
+        key.press,
+        Press {
+            scale: 1.0,
+            dy: 0.5
+        }
+    );
+
+    // Trough's Smoked keys carry a 1 pt border and Smoked tokens (unlike Rubber).
+    for (finish, expected_ink) in [
+        (Finish::SmokedEmerald, Token::SmkEmInk),
+        (Finish::SmokedCrimson, Token::SmkCrInk),
+    ] {
+        let r = TROUGH.recipe(Part::Key, finish);
+        assert_eq!(r.radius.top_left, 10.0);
+        assert_eq!(r.border_w, 1.0);
+        assert_eq!(r.look(State::Idle).border, Token::Hairline);
+        assert_eq!(r.look(State::Idle).ink, expected_ink);
+        assert_ne!(r, RUBBER.recipe(Part::Key, finish));
+        assert_ne!(r, probe::FEEL.recipe(Part::Key, finish));
+    }
+
+    // Derived variants over exported consts stay valid.
+    let tinted = CERAMIC_FIELD
+        .derive("Warm Ceramic")
+        .with(Token::Bg, Srgb::hex(0xf0_ec_e3));
+    assert_ne!(tinted.layer_background(), CERAMIC_FIELD.layer_background());
+    let custom_pal = GLACIER_LIGHT
+        .derive("Deep Glacier")
+        .with(Token::Accent, Srgb::hex(0x1a_52_99));
+    assert_ne!(
+        custom_pal.block(&CERAMIC_FIELD)[0],
+        GLACIER_LIGHT.block(&CERAMIC_FIELD)[0]
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Headless swatch, oracle rasterization, and incremental-vs-fresh helpers
+// ---------------------------------------------------------------------------
+
+const PAD: f32 = 16.0;
+const BOX_W: f32 = 64.0;
+const BOX_H: f32 = 28.0;
+const WIN_W: f32 = BOX_W + 2.0 * PAD;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Swatch {
+    part: Part,
+    finish: Finish,
+    state: State,
+    ring: bool,
+}
+
+struct SwatchBody;
+
+impl Body for SwatchBody {
+    fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+        let swatch = rd.widget::<Swatch>();
+        let recipe = swatch.look.recipe(rd, swatch.part, swatch.finish);
+        let ring = swatch
+            .ring
+            .then(|| swatch.look.recipe(rd, Part::FocusRing, swatch.finish));
+        let size = cx.size();
+        let draw = PartDraw::new(recipe, swatch.state, [0.0, 0.0, size.width, size.height]);
+        let _ink = paint_part(cx, swatch.look, draw.ring(ring));
+    }
+}
+
+impl Widget for Swatch {
+    type Body = SwatchBody;
+
+    fn spec(&self) -> MountSpec {
+        MountSpec {
+            reserve: RecordReserve::NONE
+                .records(KindId::Quad, Part::Key.cap() + Part::FocusRing.cap()),
+            ..MountSpec::new(NodeKind::new(2)).segment(SegmentSpec {
+                overlay: false,
+                root: false,
+            })
+        }
+    }
+
+    fn make() -> SwatchBody {
+        SwatchBody
+    }
+}
+
+#[derive(PartialEq)]
+struct SwatchGrid {
+    swatches: Vec<Swatch>,
+}
+
+impl Component for SwatchGrid {
+    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        let fixed = SizedBox::fixed(Size::new(BOX_W, BOX_H));
+        ui.padding(EdgeInsets::all(PAD), |ui| {
+            ui.column(Flex::column().gap(PAD), |ui| {
+                for (idx, &swatch) in self.swatches.iter().enumerate() {
+                    ui.key(idx as u64).sized(fixed, |ui| {
+                        ui.add(swatch);
+                    });
+                }
+            });
+        });
+    }
+}
+
+fn compose(outer: [[f32; 2]; 3], inner: [[f32; 2]; 3]) -> [[f32; 2]; 3] {
+    let apply = |v: [f32; 2]| {
+        [
+            outer[0][0] * v[0] + outer[1][0] * v[1],
+            outer[0][1] * v[0] + outer[1][1] * v[1],
+        ]
+    };
+    let t = apply(inner[2]);
+    [
+        apply(inner[0]),
+        apply(inner[1]),
+        [t[0] + outer[2][0], t[1] + outer[2][1]],
+    ]
+}
+
+fn resolve_rows(writes: &[RowWrite]) -> Vec<RowResolved> {
+    let len = writes
+        .iter()
+        .map(|w| w.id.index() as usize + 1)
+        .max()
+        .unwrap_or(0);
+    let mut local = vec![None; len];
+    for w in writes {
+        local[w.id.index() as usize] = Some(w.row);
+    }
+    let mut out: Vec<Option<RowResolved>> = vec![None; len];
+    fn get(i: usize, local: &[Option<RowLocal>], out: &mut [Option<RowResolved>]) -> RowResolved {
+        if let Some(done) = out[i] {
+            return done;
+        }
+        let row = local[i].expect("every referenced row is written");
+        let affine = match row.parent() {
+            None => row.affine,
+            Some(parent) => compose(get(parent.get() as usize, local, out).affine, row.affine),
+        };
+        let resolved = RowResolved::new(affine, 1.0, RowLocal::NO_CLIP, RowResolved::UNCLIPPED_BOX);
+        out[i] = Some(resolved);
+        resolved
+    }
+    (0..len)
+        .map(|i| {
+            if local[i].is_some() {
+                get(i, &local, &mut out)
+            } else {
+                RowResolved::new(
+                    [[1.0, 0.0], [0.0, 1.0], [0.0, 0.0]],
+                    1.0,
+                    RowLocal::NO_CLIP,
+                    RowResolved::UNCLIPPED_BOX,
+                )
+            }
+        })
+        .collect()
+}
+
+fn replay_full(phases: &mut Phases) -> FrameDelta {
+    let mut delta = FrameDelta::with_capacity(DeltaCapacity {
+        arena_bytes: 256 << 10,
+        segments: 256,
+        runs: 512,
+        edits: 256,
+        ids: 256,
+    });
+    phases.frame(true, &mut delta);
+    delta
+}
+
+fn render_delta(
+    delta: &FrameDelta,
+    clear_scheme: &Scheme,
+    logical_w: f32,
+    logical_h: f32,
+    scale: f32,
+) -> OracleFrame {
+    let mut palette = vec![PaletteEntry { rgba: [0.0; 4] }; 1 << 10];
+    for write in delta.palette_writes() {
+        let entries = delta.palette_entries(write);
+        let first = write.first as usize;
+        palette[first..first + entries.len()].copy_from_slice(entries);
+    }
+    let rows = resolve_rows(delta.rows());
+    let mut segments: Vec<_> = delta.segments().iter().collect();
+    segments.sort_by_key(|w| (w.layer as u8, w.order_key));
+    let items: Vec<Item> = segments
+        .into_iter()
+        .flat_map(|w| delta.runs_of(w).iter())
+        .filter_map(|r| delta.run_records::<QuadRec>(r))
+        .flatten()
+        .map(|&q| q.into())
+        .collect();
+    kui_oracle::render(
+        &Scene {
+            width: (logical_w * scale).ceil() as u32,
+            height: (logical_h * scale).ceil() as u32,
+            clear: PaletteEntry::from_color(clear_scheme.layer_background()).rgba,
+            palette: &palette,
+            rows: &rows,
+            dashes: &DashEntry::default_table(),
+        },
+        &items,
+    )
+}
+
+fn render_swatches(theme: &Theme, swatches: &[Swatch], scale: f32) -> (FrameDelta, OracleFrame) {
+    let logical_h = PAD + swatches.len() as f32 * (BOX_H + PAD);
+    let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
+    unrooted.set_viewport(
+        (WIN_W * scale).ceil() as u32,
+        (logical_h * scale).ceil() as u32,
+        scale,
+    );
+    let themes = theme.install(&mut unrooted.lease());
+    let mut phases = unrooted.root(themes.root(SwatchGrid {
+        swatches: swatches.to_vec(),
+    }));
+    let delta = replay_full(&mut phases);
+    let frame = render_delta(&delta, &theme.scheme(), WIN_W, logical_h, scale);
+    (delta, frame)
+}
+
+fn assert_no_color_literals(delta: &FrameDelta) {
+    let mut total_quads = 0usize;
+    for seg in delta.segments() {
+        for run in delta.runs_of(seg) {
+            if run.kind == KindId::Quad {
+                for q in delta.run_records::<QuadRec>(run).expect("quad records") {
+                    total_quads += 1;
+                    assert!(
+                        !matches!(q.fill_paint(), Some(Paint::Literal(_)))
+                            && !matches!(q.border_paint(), Some(Paint::Literal(_)))
+                            && (q.flags() & flags::QUAD_AUX_LITERAL) == 0,
+                        "Trough record carried a literal color instead of a palette slot: {q:?}"
+                    );
+                }
+            }
+        }
+    }
+    assert!(total_quads > 0, "control: scene must emit quad records");
+}
+
+#[test]
+fn trough_records_carry_zero_color_literals() {
+    let mut swatches = Vec::new();
+    for part in Part::ALL {
+        for finish in Finish::ALL {
+            for state in State::ALL {
+                swatches.push(Swatch {
+                    part,
+                    finish,
+                    state,
+                    ring: matches!(part, Part::Key) && matches!(state, State::Idle),
+                });
+            }
+        }
+    }
+    let (delta_light, _) = render_swatches(&THEME_LIGHT, &swatches, 1.0);
+    assert_no_color_literals(&delta_light);
+
+    let (delta_dark, _) = render_swatches(&THEME_DARK, &swatches, 1.0);
+    assert_no_color_literals(&delta_dark);
+
+    // Also render real Button (all 4 finishes) and Surface (all 4 elevations).
+    #[derive(PartialEq)]
+    struct AllControls;
+    impl Component for AllControls {
+        fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+            ui.column(Flex::column().gap(8.0), |ui| {
+                for (i, finish) in Finish::ALL.into_iter().enumerate() {
+                    ui.key(i as u64).add(Button::new(()).finish(finish));
+                }
+                for (i, elev) in [
+                    Elevation::Deck,
+                    Elevation::Bay,
+                    Elevation::Raised,
+                    Elevation::Float,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    ui.key(10 + i as u64).surface(Surface::new(elev), |ui| {
+                        ui.sized(SizedBox::fixed(Size::new(40.0, 20.0)), |_| {});
+                    });
+                }
+            });
+        }
+    }
+    let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
+    unrooted.set_viewport(320, 480, 1.0);
+    let themes = THEME_LIGHT.install(&mut unrooted.lease());
+    let mut phases = unrooted.root(themes.root(AllControls));
+    let delta = replay_full(&mut phases);
+    assert_no_color_literals(&delta);
+}
+
+#[test]
+fn oracle_pixels_across_parts_states_finishes_and_scales() {
+    let mut swatches = Vec::new();
+    // Cover all parts × states (for Neutral) + all 4 key finishes × all states.
+    for part in Part::ALL {
+        for state in State::ALL {
+            swatches.push(Swatch {
+                part,
+                finish: Finish::Neutral,
+                state,
+                ring: matches!(part, Part::Key) && matches!(state, State::Selected),
+            });
+        }
+    }
+    for finish in [
+        Finish::Primary,
+        Finish::SmokedEmerald,
+        Finish::SmokedCrimson,
+    ] {
+        for state in State::ALL {
+            swatches.push(Swatch {
+                part: Part::Key,
+                finish,
+                state,
+                ring: false,
+            });
+        }
+    }
+
+    let probe_light = Theme::new(CERAMIC_FIELD, PERSIMMON_LIGHT, &probe::FEEL);
+    let rubber_light = Theme::new(CERAMIC_FIELD, PERSIMMON_LIGHT, &RUBBER);
+
+    for scale in [1.0_f32, 2.0_f32, 1.5_f32] {
+        let (_, trough_light) = render_swatches(&THEME_LIGHT, &swatches, scale);
+        let (_, trough_light_again) = render_swatches(&THEME_LIGHT, &swatches, scale);
+        let (_, trough_dark) = render_swatches(&THEME_DARK, &swatches, scale);
+        let (_, probe_img) = render_swatches(&probe_light, &swatches, scale);
+        let (_, rubber_img) = render_swatches(&rubber_light, &swatches, scale);
+
+        // Determinism: identical renders match bit-for-bit.
+        assert_eq!(
+            trough_light.image().as_raw(),
+            trough_light_again.image().as_raw(),
+            "oracle render must be deterministic at scale {scale}"
+        );
+
+        // Positive control 1: TROUGH pixels differ materially from probe::FEEL.
+        let diff_probe = trough_light
+            .image()
+            .as_raw()
+            .iter()
+            .zip(probe_img.image().as_raw())
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(
+            diff_probe > 1_000,
+            "TROUGH must visually differ from probe::FEEL at scale {scale} (diffs={diff_probe})"
+        );
+
+        // Positive control 2: TROUGH pixels differ materially from Soft Rubber.
+        let diff_rubber = trough_light
+            .image()
+            .as_raw()
+            .iter()
+            .zip(rubber_img.image().as_raw())
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(
+            diff_rubber > 1_000,
+            "TROUGH must visually differ from RUBBER at scale {scale} (diffs={diff_rubber})"
+        );
+
+        // Positive control 3: CERAMIC_FIELD renders light ceramic ground vs dark.
+        let light_corner = trough_light.image().get_pixel(2, 2).0;
+        let dark_corner = trough_dark.image().get_pixel(2, 2).0;
+        assert!(
+            light_corner[0] > 220 && light_corner[1] > 220 && light_corner[2] > 210,
+            "CERAMIC_FIELD background must be bright light ground at scale {scale}: {light_corner:?}"
+        );
+        assert!(
+            dark_corner[0] < 35 && dark_corner[1] < 35 && dark_corner[2] < 40,
+            "MACHINED_DARK background must be dark ground at scale {scale}: {dark_corner:?}"
+        );
+
+        // Positive control 4: Smoked Emerald (green-biased) vs Smoked Crimson
+        // (red-biased) centers on both light and dark grounds.
+        let em_idx = Part::ALL.len() * State::ALL.len() + State::ALL.len();
+        let cr_idx = em_idx + State::ALL.len();
+        let center_px = |frame: &OracleFrame, row_idx: usize| -> [u8; 4] {
+            let cx = ((PAD + BOX_W * 0.5) * scale).floor() as u32;
+            let cy = ((PAD + row_idx as f32 * (BOX_H + PAD) + BOX_H * 0.5) * scale).floor() as u32;
+            frame.image().get_pixel(cx, cy).0
+        };
+        for (label, frame) in [("light", &trough_light), ("dark", &trough_dark)] {
+            let em = center_px(frame, em_idx);
+            let cr = center_px(frame, cr_idx);
+            assert!(
+                em[1] > em[0],
+                "{label} SmokedEmerald at scale {scale} should favor green: {em:?}"
+            );
+            assert!(
+                cr[0] > cr[1],
+                "{label} SmokedCrimson at scale {scale} should favor red: {cr:?}"
+            );
+            assert_ne!(em, cr, "{label} Smoked finishes must differ visually");
+        }
+    }
+}
+
+type SnapshotContents = (
+    Vec<(u32, u64, u8, u32, Vec<u8>)>,
+    Vec<(u32, RowLocal)>,
+    Vec<(u32, Vec<PaletteEntry>)>,
+);
+
+fn contents_of(delta: &FrameDelta) -> SnapshotContents {
+    let segments = delta
+        .segments()
+        .iter()
+        .map(|w| {
+            let bytes = delta
+                .runs_of(w)
+                .iter()
+                .flat_map(|r| delta.run_bytes(r).to_vec())
+                .collect();
+            (
+                w.id.index(),
+                w.order_key,
+                w.layer as u8,
+                w.root_row.get(),
+                bytes,
+            )
+        })
+        .collect();
+    let rows = delta.rows().iter().map(|w| (w.id.index(), w.row)).collect();
+    let palette = delta
+        .palette_writes()
+        .iter()
+        .map(|w| (w.first, delta.palette_entries(w).to_vec()))
+        .collect();
+    (segments, rows, palette)
+}
+
+kui_core::state! {
+    struct SwitchModel {
+        scoped_look: Local<Option<Look>>,
+    }
+}
+
+#[derive(PartialEq)]
+struct SwitchScreen(StateId<SwitchModel>);
+
+impl Component for SwitchScreen {
+    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        let fixed = SizedBox::fixed(Size::new(BOX_W, BOX_H));
+        let scoped = *rd.local(&rd.state(self.0).scoped_look);
+        ui.padding(EdgeInsets::all(16.0), |ui| {
+            ui.column(Flex::column().gap(12.0), |ui| {
+                for (i, finish) in Finish::ALL.into_iter().enumerate() {
+                    ui.key(i as u64).sized(fixed, |ui| {
+                        ui.add(Button::new(()).finish(finish));
+                    });
+                }
+                ui.surface(Surface::bay(), |ui| {
+                    ui.sized(SizedBox::fixed(Size::new(80.0, 24.0)), |_| {});
+                });
+                ui.surface(Surface::raised(), |ui| {
+                    ui.sized(SizedBox::fixed(Size::new(80.0, 24.0)), |_| {});
+                });
+                if let Some(look) = scoped {
+                    ui.look(look, |ui| {
+                        ui.key(99).sized(fixed, |ui| {
+                            ui.add(Button::new(()).finish(Finish::SmokedEmerald));
+                        });
+                    });
+                }
+            });
+        });
+    }
+}
+
+fn build_switch_window(
+    theme: &Theme,
+    scoped_feel: Option<&'static Feel>,
+) -> (Phases, Themes, StateId<SwitchModel>) {
+    let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
+    unrooted.set_viewport(240, 420, 1.0);
+    let themes = theme.install(&mut unrooted.lease());
+    let scoped = scoped_feel.map(|feel| {
+        let fid = themes.add_feel(&mut unrooted.lease(), feel);
+        themes.add_scope(&mut unrooted.lease(), Some(fid))
+    });
+    let st = unrooted.lease().insert_state(|cx| SwitchModel {
+        scoped_look: cx.local(scoped),
+    });
+    let mut phases = unrooted.root(themes.root(SwitchScreen(st)));
+    let mut delta = FrameDelta::new();
+    phases.frame(true, &mut delta);
+    (phases, themes, st)
+}
+
+fn assert_matches_fresh(
+    inc: &mut Phases,
+    expected: &Theme,
+    scoped: Option<&'static Feel>,
+    msg: &str,
+) {
+    let (mut fresh, _, _) = build_switch_window(expected, scoped);
+    assert_eq!(
+        contents_of(&replay_full(inc)),
+        contents_of(&replay_full(&mut fresh)),
+        "{msg}"
+    );
+}
+
+#[test]
+fn incremental_equals_fresh_across_feel_scheme_and_palette_switches() {
+    let start = Theme::new(DARK_TITANIUM, PERSIMMON, &RUBBER);
+    let (mut inc, themes, _st) = build_switch_window(&start, Some(&TROUGH));
+
+    let ceramic_id = themes.add_scheme(&mut inc.lease(), CERAMIC_FIELD);
+    let machined_id = themes.add_scheme(&mut inc.lease(), MACHINED_DARK);
+    let trough_id = themes.add_feel(&mut inc.lease(), &TROUGH);
+    let pal_ids: Vec<(Palette, PaletteId)> = ALL_PALETTES
+        .into_iter()
+        .map(|p| (p, themes.add_palette(&mut inc.lease(), p)))
+        .collect();
+    let mut step_delta = FrameDelta::new();
+
+    // 1. Scheme switch: DARK_TITANIUM -> CERAMIC_FIELD (0 lanes, palette write only).
+    let before = inc.visits();
+    assert!(themes.set_scheme(&mut inc.lease(), ceramic_id));
+    step_delta.reset();
+    assert!(inc.frame(false, &mut step_delta).shown);
+    assert_eq!(inc.visits().since(before), Visits::default());
+    assert!(!step_delta.palette_writes().is_empty());
+    assert_matches_fresh(
+        &mut inc,
+        &Theme::new(CERAMIC_FIELD, PERSIMMON, &RUBBER),
+        Some(&TROUGH),
+        "incremental != fresh after scheme switch to CERAMIC_FIELD",
+    );
+
+    // 2. Feel switch: RUBBER -> TROUGH (Paint re-runs, Build stays 0, oracle pixels match).
+    let before = inc.visits();
+    assert!(themes.set_feel(&mut inc.lease(), trough_id));
+    step_delta.reset();
+    assert!(inc.frame(false, &mut step_delta).shown);
+    let step = inc.visits().since(before);
+    assert_eq!(step.lane(BUILD), 0, "feel switch runs 0 Build");
+    assert!(step.lane(PAINT) >= 4, "feel switch repaints readers");
+    let (mut fresh, _, _) = build_switch_window(
+        &Theme::new(CERAMIC_FIELD, PERSIMMON, &TROUGH),
+        Some(&TROUGH),
+    );
+    let inc_delta = replay_full(&mut inc);
+    let fresh_delta = replay_full(&mut fresh);
+    assert_eq!(contents_of(&inc_delta), contents_of(&fresh_delta));
+    assert_eq!(
+        render_delta(&inc_delta, &CERAMIC_FIELD, 240.0, 420.0, 1.0)
+            .image()
+            .as_raw(),
+        render_delta(&fresh_delta, &CERAMIC_FIELD, 240.0, 420.0, 1.0)
+            .image()
+            .as_raw(),
+        "incremental oracle pixels must match fresh after feel switch"
+    );
+
+    // 3. Palette switches across all 9 palettes (0 lanes each) + final parity.
+    for &(palette, pid) in &pal_ids {
+        let before = inc.visits();
+        assert!(themes.set_palette(&mut inc.lease(), pid));
+        step_delta.reset();
+        assert!(inc.frame(false, &mut step_delta).shown);
+        assert_eq!(
+            inc.visits().since(before),
+            Visits::default(),
+            "palette switch to {} runs 0 lanes",
+            palette.name
+        );
+    }
+    let last_pal = pal_ids.last().unwrap().0;
+    assert_matches_fresh(
+        &mut inc,
+        &Theme::new(CERAMIC_FIELD, last_pal, &TROUGH),
+        Some(&TROUGH),
+        "incremental != fresh after palette sweeps",
+    );
+
+    // 4. Switch to THEME_DARK (MACHINED_DARK + GLACIER + TROUGH), back to RUBBER, then THEME_LIGHT.
+    let find_pal = |target: Palette| {
+        pal_ids
+            .iter()
+            .find(|(p, _)| *p == target)
+            .expect("registered palette")
+            .1
+    };
+    let before = inc.visits();
+    assert!(themes.set_scheme(&mut inc.lease(), machined_id));
+    assert!(themes.set_palette(&mut inc.lease(), find_pal(GLACIER)));
+    step_delta.reset();
+    assert!(inc.frame(false, &mut step_delta).shown);
+    assert_eq!(inc.visits().since(before), Visits::default());
+    assert_matches_fresh(
+        &mut inc,
+        &THEME_DARK,
+        Some(&TROUGH),
+        "incremental != fresh after switching to THEME_DARK",
+    );
+
+    let before = inc.visits();
+    assert!(themes.set_feel(&mut inc.lease(), FeelId::INSTALLED));
+    step_delta.reset();
+    assert!(inc.frame(false, &mut step_delta).shown);
+    let step = inc.visits().since(before);
+    assert_eq!(step.lane(BUILD), 0);
+    assert!(step.lane(PAINT) >= 4);
+    assert_matches_fresh(
+        &mut inc,
+        &Theme::new(MACHINED_DARK, GLACIER, &RUBBER),
+        Some(&TROUGH),
+        "incremental != fresh after switching back to RUBBER",
+    );
+
+    assert!(themes.set_scheme(&mut inc.lease(), ceramic_id));
+    assert!(themes.set_palette(&mut inc.lease(), find_pal(PERSIMMON_LIGHT)));
+    assert!(themes.set_feel(&mut inc.lease(), trough_id));
+    step_delta.reset();
+    let _ = inc.frame(false, &mut step_delta);
+    assert_matches_fresh(
+        &mut inc,
+        &THEME_LIGHT,
+        Some(&TROUGH),
+        "incremental != fresh on THEME_LIGHT round-trip",
+    );
+    assert!(themes.set_scheme(&mut inc.lease(), SchemeId::INSTALLED));
+    assert!(themes.set_palette(&mut inc.lease(), PaletteId::INSTALLED));
+}

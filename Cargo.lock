@@ -1399,6 +1399,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "kui-theme-trough"
+version = "0.32.1"
+dependencies = [
+ "kui-core",
+ "kui-counters",
+ "kui-oracle",
+ "kui-records",
+ "kui-theme-rubber",
+ "kui-types",
+ "kui-widgets",
+]
+
+[[package]]
 name = "kui-types"
 version = "0.32.1"
 dependencies = [
