@@ -581,9 +581,7 @@ pub struct PaceCounts {
 pub struct PresentedGrid {
     presented_ns: Option<u64>,
     provisional_ns: Option<u64>,
-    samples: [u64; GRID_SAMPLES],
-    len: usize,
-    next: usize,
+    window: crate::latch::SortedWindow<GRID_SAMPLES>,
     period_ns: u64,
 }
 
@@ -593,9 +591,7 @@ impl PresentedGrid {
         Self {
             presented_ns: None,
             provisional_ns: None,
-            samples: [0; GRID_SAMPLES],
-            len: 0,
-            next: 0,
+            window: crate::latch::SortedWindow::new(),
             period_ns: nominal_ns,
         }
     }
@@ -611,14 +607,9 @@ impl PresentedGrid {
             if let Some(k) = (gap + period / 2).checked_div(period)
                 && (1..=GRID_MAX_GAP_PERIODS).contains(&k)
                 && gap.abs_diff(k * period) <= period / 5
+                && self.window.push((gap + k / 2) / k)
             {
-                self.samples[self.next] = (gap + k / 2) / k;
-                self.next = (self.next + 1) % GRID_SAMPLES;
-                self.len = (self.len + 1).min(GRID_SAMPLES);
-                let mut sorted = self.samples;
-                let taken = &mut sorted[..self.len];
-                taken.sort_unstable();
-                self.period_ns = taken[self.len / 2];
+                self.period_ns = self.window.nth(self.window.len() / 2);
             }
         }
         self.presented_ns = Some(presented_ns);
@@ -636,7 +627,7 @@ impl PresentedGrid {
 
     /// Samples the period stands on.
     pub const fn samples(&self) -> usize {
-        self.len
+        self.window.len()
     }
 
     /// The first refresh at or after `need`; before the first presented
@@ -5716,5 +5707,43 @@ mod tests {
         assert!(leads(0, 300).iter().all(|&lead| lead == signed_us(1_000)));
         assert!(leads(310, 400).iter().all(|&lead| lead == signed_us(1_400)));
         assert!(leads(420, 500).iter().all(|&lead| lead == signed_us(1_000)));
+    }
+
+    #[test]
+    fn presented_grid_sorted_window_median_matches_full_sort_across_unsorted_duplicates() {
+        let nominal = 8_333_333_u64;
+        let mut grid = PresentedGrid::new(nominal);
+        let mut ring = Vec::new();
+        let mut t = 1_000_000_000_u64;
+        grid.observe(t);
+
+        let mut x: u64 = 0x517c_c1b7_2722_0a95;
+        for step in 0..160_usize {
+            x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            // Vary gaps within ±8% of nominal (well inside the 20% acceptance band),
+            // including duplicate values and alternating high/low swings across > 64 samples.
+            let jitter_i = match step % 6 {
+                0 => 0_i64,
+                1 => 250_000,
+                2 => -250_000,
+                _ => ((x >> 48) as i64 % 500_000) - 250_000,
+            };
+            let gap = (nominal as i64 + jitter_i) as u64;
+            t += gap;
+            grid.observe(t);
+            if ring.len() < GRID_SAMPLES {
+                ring.push(gap);
+            } else {
+                ring[step % GRID_SAMPLES] = gap;
+            }
+            let mut sorted = ring.clone();
+            sorted.sort_unstable();
+            assert_eq!(
+                grid.period_ns(),
+                sorted[sorted.len() / 2],
+                "step {step} (len {})",
+                ring.len()
+            );
+        }
     }
 }
