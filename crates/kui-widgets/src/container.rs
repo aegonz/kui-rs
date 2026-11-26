@@ -80,25 +80,6 @@ impl Tracks {
     pub fn is_empty(&self) -> bool {
         self.as_slice().is_empty()
     }
-
-    /// Cheap handle copy for caching inside [`LaidGrid`]: copies the static
-    /// slice pointer or bumps the `Arc` refcount (no slice allocation).
-    fn share_handle(&self) -> Self {
-        match self {
-            Self::Static(slice) => Self::Static(slice),
-            Self::Shared(shared) => Self::Shared(shared.share()),
-        }
-    }
-
-    /// Fast equality check used by [`CachedGrid`] before rebuilding the
-    /// underlying [`Grid`].
-    fn matches(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Static(a), Self::Static(b)) => std::ptr::eq(*a, *b) || a == b,
-            (Self::Shared(a), Self::Shared(b)) => a == b,
-            _ => false,
-        }
-    }
 }
 
 impl From<&'static [Track]> for Tracks {
@@ -124,8 +105,11 @@ impl From<ByPtr<Arc<[Track]>>> for Tracks {
 /// [`kui_core::layout::Grid`].
 ///
 /// Changing `columns` or `gap` re-runs only this grid's Measure and Place;
-/// steady Measure/Place frames (child or viewport resizes) reuse the cached
-/// [`Grid`] and allocate nothing.
+/// updating `gap` or swapping to a column slice no longer than the cached
+/// capacity reuses the underlying [`Grid`]'s buffers in place with zero
+/// allocations. Passing an empty column slice while the grid has children is
+/// a caller error (caught by `debug_assert!` in debug builds; collapses to
+/// minimum size without placing children in release builds).
 ///
 /// ```
 /// use kui_core::layout::Track;
@@ -166,49 +150,16 @@ impl GridLayout {
     }
 }
 
-/// Cached [`Grid`] held inside [`LaidGrid`] so steady-frame Measure and Place
-/// allocate nothing.
-struct CachedGrid {
-    tracks: Option<Tracks>,
-    gap: f32,
-    grid: Option<Grid>,
-}
-
-impl CachedGrid {
-    const fn empty() -> Self {
-        Self {
-            tracks: None,
-            gap: 0.0,
-            grid: None,
-        }
-    }
-
-    fn sync(&mut self, props: &GridLayout) -> &mut Grid {
-        let same = self.grid.is_some()
-            && self.gap.to_bits() == props.gap.to_bits()
-            && self
-                .tracks
-                .as_ref()
-                .is_some_and(|cached| cached.matches(&props.columns));
-        if !same {
-            self.grid = Some(Grid::new(props.columns.as_slice().to_vec(), props.gap));
-            self.tracks = Some(props.columns.share_handle());
-            self.gap = props.gap;
-        }
-        self.grid.as_mut().expect("synced above")
-    }
-}
-
-/// Adapter body for [`crate::Ui::grid`]: caches [`kui_core::layout::Grid`]
-/// across steady frames and rebuilds only when [`GridLayout`] props change.
+/// Adapter body for [`crate::Ui::grid`]: holds a reusable
+/// [`kui_core::layout::Grid`] updated in place via [`Grid::set`].
 pub(crate) struct LaidGrid {
-    inner: RefCell<CachedGrid>,
+    grid: RefCell<Grid>,
 }
 
 impl LaidGrid {
-    pub(crate) const fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
-            inner: RefCell::new(CachedGrid::empty()),
+            grid: RefCell::new(Grid::new(Vec::new(), 0.0)),
         }
     }
 }
@@ -217,18 +168,28 @@ impl Body for LaidGrid {
     fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
         let props = rd.props::<GridLayout>();
         if props.columns.is_empty() {
+            debug_assert!(
+                cx.first_child().is_none(),
+                "GridLayout with empty columns must not have children"
+            );
             return cx.constraints().constrain(Size::ZERO);
         }
-        self.inner.borrow_mut().sync(props).measure(rd, cx)
+        let mut grid = self.grid.borrow_mut();
+        grid.set(props.columns.as_slice(), props.gap);
+        grid.measure(rd, cx)
     }
 
     fn place(&mut self, rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
         let props = rd.props::<GridLayout>();
-        // Guard empty columns before delegating: `kui_core::layout::Grid::place`
-        // loops without advancing when `n == 0` and children exist.
         if props.columns.is_empty() {
+            debug_assert!(
+                cx.first_child().is_none(),
+                "GridLayout with empty columns must not have children"
+            );
             return;
         }
-        self.inner.get_mut().sync(props).place(rd, cx);
+        let grid = self.grid.get_mut();
+        grid.set(props.columns.as_slice(), props.gap);
+        grid.place(rd, cx);
     }
 }

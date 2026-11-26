@@ -1,16 +1,14 @@
 //! [`Divider`]: a 1-pt theme-token rule drawn via [`PaintCx::draw_line`].
 
 use kui_core::layout::{Axis, Size};
-use kui_core::node::{MountSpec, NodeKind, RecordReserve, SegmentSpec};
+use kui_core::node::{MountSpec, RecordReserve, SegmentSpec};
 use kui_core::phase::{Body, MeasureCx, PaintCx, Rd, lane};
 use kui_records::KindId;
 
 use crate::look::WidgetProps;
 use crate::theme::Token;
 use crate::widget::Widget;
-
-/// The divider's node kind.
-const KIND: NodeKind = NodeKind::new(2);
+use crate::{kinds, non_negative};
 
 /// One line record, reserved at mount so Paint never grows a buffer.
 const RESERVE: RecordReserve = RecordReserve::NONE.records(KindId::Line, 1);
@@ -20,10 +18,19 @@ const RESERVE: RecordReserve = RecordReserve::NONE.records(KindId::Line, 1);
 ///
 /// Horizontal by default ([`Axis::Row`]: spans its bounded width and takes
 /// `thickness` height); [`Divider::vertical`] ([`Axis::Column`]) spans its
-/// bounded height and takes `thickness` width. Its colour always comes from a
-/// theme [`Token`] (default [`Token::Hairline`]), never a literal colour, so a
-/// scheme switch updates dividers through the palette without re-recording and
-/// a feel switch runs no lane on them.
+/// bounded height and takes `thickness` width. Positive thicknesses snap in
+/// Measure to whole device pixels with a 1-device-pixel floor
+/// (`(thickness * scale).round().max(1.0) / scale`), matching the snapped line
+/// width [`PaintCx::draw_line`] draws so thin dividers never overdraw a sibling.
+///
+/// Under an unbounded cross axis (for example, [`Divider::vertical`] inside a
+/// row under an unbounded column), its span falls back to `constraints.min`
+/// (usually `0.0`) and draws nothing: give the enclosing row a bounded height
+/// when placing a vertical divider.
+///
+/// Its colour always comes from a theme [`Token`] (default [`Token::Hairline`]),
+/// never a literal colour, so a scheme switch updates dividers through the
+/// palette without re-recording and a feel switch runs no lane on them.
 ///
 /// ```
 /// use kui_core::layout::Axis;
@@ -121,7 +128,7 @@ impl Widget for Divider {
     fn spec(&self) -> MountSpec {
         MountSpec {
             reserve: RESERVE,
-            ..MountSpec::new(KIND).segment(SegmentSpec {
+            ..MountSpec::new(kinds::DIVIDER).segment(SegmentSpec {
                 overlay: false,
                 root: false,
             })
@@ -136,24 +143,21 @@ impl Widget for Divider {
 /// [`Divider`]'s zero-sized body.
 pub struct DividerBody;
 
-/// Finite positive length, or `0.0`.
-const fn non_negative(value: f32) -> f32 {
-    if value.is_finite() && value > 0.0 {
-        value
-    } else {
-        0.0
-    }
-}
-
 impl Body for DividerBody {
     fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
         let divider = rd.widget::<Divider>();
         let thickness = non_negative(divider.thickness);
+        let drawn_thickness = if thickness > 0.0 {
+            let scale = cx.scale();
+            (thickness * scale).round().max(1.0) / scale
+        } else {
+            0.0
+        };
         let c = cx.constraints();
         let span = |min: f32, max: f32| if max.is_finite() { max } else { min };
         let raw = match divider.axis {
-            Axis::Row => Size::new(span(c.min.width, c.max.width), thickness),
-            Axis::Column => Size::new(thickness, span(c.min.height, c.max.height)),
+            Axis::Row => Size::new(span(c.min.width, c.max.width), drawn_thickness),
+            Axis::Column => Size::new(drawn_thickness, span(c.min.height, c.max.height)),
         };
         c.constrain(raw)
     }

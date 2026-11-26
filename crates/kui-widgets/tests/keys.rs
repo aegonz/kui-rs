@@ -106,10 +106,32 @@ fn explicit(ui: &mut Ui<'_>) -> Named {
     named(ui, node, line!() - 1, Some(9))
 }
 
+#[expect(
+    clippy::inline_always,
+    reason = "inlined probe verifying labeled Button & Toggle keys equal key_at across profiles"
+)]
+#[inline(always)]
+fn inlined_controls(ui: &mut Ui<'_>, style: StyleId) -> [Named; 2] {
+    let b = ui.add(Button::labeled("Go", style, ()));
+    let nb = named(ui, b, line!() - 1, None);
+    let t = ui.add(Toggle::labeled(false, "On", style, ()));
+    let nt = named(ui, t, line!() - 1, None);
+    [nb, nt]
+}
+
+#[inline(never)]
+fn outlined_controls(ui: &mut Ui<'_>, style: StyleId) -> [Named; 2] {
+    let b = ui.add(Button::labeled("Go", style, ()));
+    let nb = named(ui, b, line!() - 1, None);
+    let t = ui.add(Toggle::labeled(true, "On", style, ()));
+    let nt = named(ui, t, line!() - 1, None);
+    [nb, nt]
+}
+
 /// Two callers of the helpers, in two modules, never inlined: the
 /// inlined helper's site is copied into each.
 mod one {
-    use super::{Named, Ui};
+    use super::{Named, StyleId, Ui};
 
     #[inline(never)]
     pub fn inlined(ui: &mut Ui<'_>) -> Named {
@@ -119,11 +141,21 @@ mod one {
     #[inline(never)]
     pub fn outlined(ui: &mut Ui<'_>) -> Named {
         super::outlined(ui)
+    }
+
+    #[inline(never)]
+    pub fn inlined_controls(ui: &mut Ui<'_>, style: StyleId) -> [Named; 2] {
+        super::inlined_controls(ui, style)
+    }
+
+    #[inline(never)]
+    pub fn outlined_controls(ui: &mut Ui<'_>, style: StyleId) -> [Named; 2] {
+        super::outlined_controls(ui, style)
     }
 }
 
 mod two {
-    use super::{Named, Ui};
+    use super::{Named, StyleId, Ui};
 
     #[inline(never)]
     pub fn inlined(ui: &mut Ui<'_>) -> Named {
@@ -133,17 +165,30 @@ mod two {
     #[inline(never)]
     pub fn outlined(ui: &mut Ui<'_>) -> Named {
         super::outlined(ui)
+    }
+
+    #[inline(never)]
+    pub fn inlined_controls(ui: &mut Ui<'_>, style: StyleId) -> [Named; 2] {
+        super::inlined_controls(ui, style)
+    }
+
+    #[inline(never)]
+    pub fn outlined_controls(ui: &mut Ui<'_>, style: StyleId) -> [Named; 2] {
+        super::outlined_controls(ui, style)
     }
 }
 
 /// The probes, each in a column of its own (keyed by its index), in
 /// order: each helper from two callers, the generic helper for two
 /// types, a closure from two parents' closures, the inlined helper twice
-/// under one parent through `Ui::scope`, then an explicit key; and a
-/// keyed scope's seed.
-#[derive(Default)]
+/// under one parent through `Ui::scope`, then an explicit key; plus
+/// `Button::labeled` & `Toggle::labeled` probes (inlined & outlined from two
+/// callers); and a keyed scope's seed.
 struct Probes {
+    style: StyleId,
+    look: Look,
     seen: Vec<Named>,
+    controls: Vec<Named>,
     /// The columns the last Build named, in order.
     nodes: Vec<NodeId>,
     /// The two scopes: the seed outside them, and the line of the first
@@ -154,17 +199,35 @@ struct Probes {
     keyed: (u64, u64, u32),
 }
 
+impl Probes {
+    fn new(style: StyleId) -> Self {
+        Self {
+            style,
+            look: Look::BARE,
+            seen: Vec::new(),
+            controls: Vec::new(),
+            nodes: Vec::new(),
+            scoped: (0, 0),
+            keyed: (0, 0, 0),
+        }
+    }
+}
+
 impl Body for Probes {
     fn build(&mut self, _rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
         let Self {
+            style,
+            look,
             seen,
+            controls,
             nodes,
             scoped,
             keyed,
         } = self;
         seen.clear();
+        controls.clear();
         nodes.clear();
-        let mut ui = Ui::new(cx.kids(), Look::BARE);
+        let mut ui = Ui::new(cx.kids(), *look);
         let column = Flex::column();
         let mut node = |node: Option<NodeId>| nodes.push(node.expect("a mount"));
         node(ui.key(0).column(column, |ui| seen.push(one::inlined(ui))));
@@ -185,6 +248,18 @@ impl Body for Probes {
             seen.push(ui.scope(inlined));
         }));
         node(ui.key(8).column(column, |ui| seen.push(explicit(ui))));
+        node(ui.key(9).column(column, |ui| {
+            controls.extend(one::inlined_controls(ui, *style))
+        }));
+        node(ui.key(10).column(column, |ui| {
+            controls.extend(two::inlined_controls(ui, *style))
+        }));
+        node(ui.key(11).column(column, |ui| {
+            controls.extend(one::outlined_controls(ui, *style))
+        }));
+        node(ui.key(12).column(column, |ui| {
+            controls.extend(two::outlined_controls(ui, *style))
+        }));
         let outer = ui.seed();
         let inner = ui.keyed(5, |ui| ui.seed());
         *keyed = (outer, inner, line!() - 1);
@@ -192,16 +267,31 @@ impl Body for Probes {
 }
 
 const DELTA: DeltaCapacity = DeltaCapacity {
-    arena_bytes: 4 << 10,
-    segments: 8,
-    runs: 8,
-    edits: 8,
-    ids: 8,
+    arena_bytes: 64 << 10,
+    segments: 64,
+    runs: 256,
+    edits: 64,
+    ids: 128,
 };
 
 #[test]
 fn a_key_is_its_sites_text_in_every_profile() {
-    let mut phases = Phases::new(Config::default(), || {}, Probes::default());
+    let mut declared = DeclaredStyles::new();
+    let style = declared.declare(&TextStyle::default().font_size(14.0).single_line());
+    let cfg = Config {
+        nodes: 256,
+        rows: 64,
+        ..Config::default()
+    }
+    .with_text(TextConfig::new(test_library(), declared));
+    let mut phases = Phases::new(cfg, || {}, Probes::new(style));
+    {
+        let mut lease = phases.lease();
+        let theme = Theme::new(Scheme::DARK_TITANIUM, Palette::PERSIMMON, Feel::RUBBER);
+        let themes = theme.install(&mut lease);
+        let root = lease.root();
+        lease.body_mut::<Probes>(root).unwrap().look = themes.look();
+    }
     phases.set_viewport(400, 400, 1.0);
     let mut delta = FrameDelta::with_capacity(DELTA);
     phases.frame(false, &mut delta);
@@ -209,11 +299,17 @@ fn a_key_is_its_sites_text_in_every_profile() {
     let root = phases.root();
     let probes = |phases: &Phases| {
         let probes = phases.body::<Probes>(root).expect("the root");
-        let seen = probes.seen.clone();
-        (seen, probes.nodes.clone(), probes.scoped, probes.keyed)
+        (
+            probes.seen.clone(),
+            probes.controls.clone(),
+            probes.nodes.clone(),
+            probes.scoped,
+            probes.keyed,
+        )
     };
-    let (seen, nodes, scoped, keyed) = probes(&phases);
+    let (seen, controls, nodes, scoped, keyed) = probes(&phases);
     assert_eq!(seen.len(), 11);
+    assert_eq!(controls.len(), 8);
     // One site reached two ways gives one key: inlined into two callers,
     // called out of line from two, monomorphized for two types, a closure
     // from two parents. First, so a key that read the copy and not the
@@ -221,6 +317,17 @@ fn a_key_is_its_sites_text_in_every_profile() {
     for pair in seen[..8].chunks(2) {
         assert_eq!(pair[0].key, pair[1].key, "{pair:?}");
     }
+    // Same profile gate for `Button::labeled` and `Toggle::labeled` (inlined &
+    // outlined from two callers): one site -> one key equal to `key_at`.
+    assert_eq!(controls[0].key, controls[2].key, "inlined Button");
+    assert_eq!(controls[1].key, controls[3].key, "inlined Toggle");
+    assert_eq!(controls[4].key, controls[6].key, "outlined Button");
+    assert_eq!(controls[5].key, controls[7].key, "outlined Toggle");
+    assert_ne!(controls[0].key, controls[1].key, "Button != Toggle");
+    assert_ne!(
+        controls[0].key, controls[4].key,
+        "inlined != outlined Button"
+    );
     let sites: Vec<u64> = seen[..8].iter().step_by(2).map(|named| named.key).collect();
     for (i, a) in sites.iter().enumerate() {
         for b in &sites[i + 1..] {
@@ -230,7 +337,7 @@ fn a_key_is_its_sites_text_in_every_profile() {
     // Each key is its site's text mixed into its scope's seed (with its
     // explicit key), and each site is the line the call was written on,
     // in this file.
-    for named in &seen {
+    for named in seen.iter().chain(&controls) {
         let site = named.site;
         let expected = key_at(
             named.seed,
@@ -266,17 +373,29 @@ fn a_key_is_its_sites_text_in_every_profile() {
         !at(outer, line, Some(6), inner),
         "another key gives another seed"
     );
-    // A re-run of the Build keeps every node, the leaves included, with
-    // the same keys.
+    // A re-run of the Build keeps every node, the leaves and controls included,
+    // with the same keys.
     phases.lease().dirty(root, LaneBits::from_bits(1 << BUILD));
     phases.frame(false, &mut delta);
-    let (again, kept, scoped_again, keyed_again) = probes(&phases);
+    let (again, controls_again, kept, scoped_again, keyed_again) = probes(&phases);
     assert_eq!(kept, nodes, "every column kept");
-    let leaves = |seen: &[Named]| seen.iter().map(|named| named.node).collect::<Vec<_>>();
+    let leaves = |list: &[Named]| list.iter().map(|named| named.node).collect::<Vec<_>>();
     assert_eq!(leaves(&again), leaves(&seen), "every leaf kept");
+    assert_eq!(
+        leaves(&controls_again),
+        leaves(&controls),
+        "every control kept"
+    );
     assert_eq!(
         again.iter().map(|named| named.key).collect::<Vec<_>>(),
         seen.iter().map(|named| named.key).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        controls_again
+            .iter()
+            .map(|named| named.key)
+            .collect::<Vec<_>>(),
+        controls.iter().map(|named| named.key).collect::<Vec<_>>()
     );
     assert_eq!((scoped_again, keyed_again), (scoped, keyed));
 }
@@ -367,11 +486,10 @@ fn collect_toggles(phases: &Phases) -> Vec<NodeId> {
     out
 }
 
-/// Component nesting boundary + generic/closure/scope/keyed stability across
-/// dev, fat-LTO (`--release`), and thin-LTO (`--profile bench`) profiles
-/// (`w-design.md:293, 315`).
+/// Nested components skip Build (and inner compares) when their props are
+/// equal, and `ui.keyed` widgets keep their `NodeId`s across a reorder.
 #[test]
-fn component_nesting_and_widget_keys_are_stable_across_generics_closures_and_scopes() {
+fn nested_components_skip_on_equal_props_and_keyed_widgets_reorder_without_remounting() {
     let mut declared = DeclaredStyles::new();
     let style = declared.declare(&TextStyle::default().font_size(14.0).single_line());
     let cfg = Config {
@@ -437,6 +555,13 @@ fn component_nesting_and_widget_keys_are_stable_across_generics_closures_and_sco
     delta.reset();
     let v = phases.visits().since(before_visits);
     assert_eq!(v.lane(BUILD), 1, "only outer rebuilt");
+    // Outer column + 2 generic children + 2*2 scoped controls + 3 keyed toggles = 10 outer compares
+    // (0 inner compares inside the skipped generic children).
+    assert_eq!(
+        v.compares(),
+        10,
+        "skipped generic children paid 0 inner compares"
+    );
     assert_eq!(
         inner_u8.load(Ordering::Relaxed),
         1,

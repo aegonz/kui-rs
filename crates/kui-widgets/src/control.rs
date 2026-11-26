@@ -1,0 +1,105 @@
+//! Shared `pub(crate)` helpers for labeled interactive controls ([`crate::Button`],
+//! [`crate::Toggle`]): mount spec, content-width calculation, label measurement
+//! with centered baseline, press vertical shift, and pointer cursor.
+
+use kui_core::input::CursorIcon;
+use kui_core::layout::{EdgeInsets, Size};
+use kui_core::node::{LaneBits, MountSpec, NodeFlags, NodeKind, RecordReserve, SegmentSpec};
+use kui_core::phase::{MeasureCx, PAINT};
+use kui_text::StyleId;
+
+use crate::feel::{Layout, Recipe, State};
+use crate::text::Text;
+
+/// Paint's lane bit, marked when transient control state or focus ring changes.
+pub(crate) const PAINT_LANE: LaneBits = LaneBits::from_bits(1 << PAINT);
+
+/// Mount specification for an interactive control with optional label text.
+pub(crate) fn control_spec(
+    kind: NodeKind,
+    base_reserve: RecordReserve,
+    enabled: bool,
+    label: Option<&(Text, StyleId)>,
+) -> MountSpec {
+    let flags = if enabled {
+        NodeFlags::POINTER | NodeFlags::CURSOR | NodeFlags::FOCUSABLE
+    } else {
+        NodeFlags::POINTER | NodeFlags::CURSOR
+    };
+    let reserve = match label {
+        None => base_reserve,
+        Some((text, _)) => base_reserve.glyph_run(u32::try_from(text.len()).unwrap_or(u32::MAX)),
+    };
+    MountSpec {
+        flags,
+        reserve,
+        ..MountSpec::new(kind).segment(SegmentSpec {
+            overlay: false,
+            root: false,
+        })
+    }
+}
+
+/// Maximum logical width available for a control's text label inside `insets`
+/// and any extra horizontal chrome (`extra_w`, e.g. indicator pip + gap).
+pub(crate) fn content_max_width(max_width: f32, insets: EdgeInsets, extra_w: f32) -> f32 {
+    if max_width.is_finite() {
+        (max_width - insets.left - insets.right - extra_w).max(0.0)
+    } else {
+        f32::INFINITY
+    }
+}
+
+/// Measure a control with optional text label, shaping within the content box
+/// (`constraints.max.width - insets - extra_w`) so narrow labels wrap or
+/// ellipsize cleanly without overflowing the insets or control edge, and
+/// declaring the centered first baseline.
+pub(crate) fn measure_labeled(
+    cx: &mut MeasureCx<'_>,
+    layout: &Layout,
+    extra_w: f32,
+    extra_h: f32,
+    label: Option<&(Text, StyleId)>,
+) -> Size {
+    let insets = layout.insets;
+    if let Some((text, style)) = label {
+        let max_text_w = content_max_width(cx.constraints().max.width, insets, extra_w);
+        let measured = cx.text_within(text.as_str(), *style, max_text_w);
+        let content_w = extra_w + measured.size.width;
+        let content_h = measured.size.height.max(extra_h);
+        let raw = Size::new(
+            (content_w + insets.left + insets.right).max(layout.min.width),
+            (content_h + insets.top + insets.bottom).max(layout.min.height),
+        );
+        let size = cx.constraints().constrain(raw);
+        if let Some(first_baseline) = measured.first_baseline {
+            let center_y = insets.top + 0.5 * (size.height - insets.top - insets.bottom);
+            cx.set_baseline((center_y - 0.5 * measured.size.height + first_baseline).max(0.0));
+        }
+        size
+    } else {
+        let raw = Size::new(
+            (extra_w + insets.left + insets.right).max(layout.min.width),
+            (extra_h + insets.top + insets.bottom).max(layout.min.height),
+        );
+        cx.constraints().constrain(raw)
+    }
+}
+
+/// Vertical content shift applied while a control is pressed or latched.
+pub(crate) const fn press_dy(recipe: &Recipe, state: State) -> f32 {
+    if matches!(state, State::Pressed | State::Selected) {
+        recipe.press.dy
+    } else {
+        0.0
+    }
+}
+
+/// Pointer cursor for an enabled or disabled control.
+pub(crate) const fn control_cursor(enabled: bool) -> CursorIcon {
+    if enabled {
+        CursorIcon::Pointer
+    } else {
+        CursorIcon::NotAllowed
+    }
+}

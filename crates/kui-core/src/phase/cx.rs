@@ -936,9 +936,21 @@ impl MeasureCx<'_> {
     /// [`Phases::textless_measures`](super::Phases::textless_measures)); a
     /// debug build stops at it.
     pub fn text(&mut self, text: &str, style: StyleId) -> TextSize {
+        self.text_within(text, style, self.constraints.max.width)
+    }
+
+    /// Measure `text` in `style` within `max_width` logical points (clamped to
+    /// `self.constraints.max.width` and non-negative), for controls whose label
+    /// sits inside insets or beside chrome (such as a button or toggle).
+    ///
+    /// Pair with [`PaintCx::text_str_within`] using the same `max_width`
+    /// derived from [`PaintCx::committed_max_width`] so Paint hits Measure's
+    /// shape cache entry.
+    pub fn text_within(&mut self, text: &str, style: StyleId, max_width: f32) -> TextSize {
         self.shaped = true;
         let scale = self.nest.layout.scale;
-        let width = text_px(self.constraints.max.width, scale);
+        let bound = self.constraints.max.width.min(max_width.max(0.0));
+        let width = text_px(bound, scale);
         #[cfg(feature = "mutants")]
         let width = width.filter(|_| {
             !self
@@ -1016,6 +1028,52 @@ impl MeasureCx<'_> {
             self.node
         );
         size.unwrap_or(TextSize::NONE)
+    }
+
+    /// Try to measure `v` in `style` directly through TL4's landed
+    /// [`NumericFace`](kui_text::NumericFace) table without invoking the
+    /// general shaper (`0` shapes, `0` allocations).
+    ///
+    /// Returns `None` whenever the general shaper must handle the label
+    /// instead: non-numeric or wrapping styles, an unlanded table, a byte
+    /// outside the face's accepted alphabet, or a bounded box narrower than
+    /// the placed figure (`w-design.md:116`, Fable F7: narrow single-line
+    /// numeric labels fall back to `shape` so ellipsis fits without overflow).
+    /// Pair with [`PaintCx::try_numeric`] for the exact same decision in Paint.
+    #[inline(never)]
+    pub fn try_numeric(&mut self, v: Num, style: StyleId) -> Option<TextSize> {
+        let scale = self.nest.layout.scale;
+        let limit_px = text_px(self.constraints.max.width, scale);
+        let engine = self.nest.text.as_deref_mut()?;
+        let (text_style, Some(table)) = text::resolve_numeric(engine, style)? else {
+            return None;
+        };
+        if table.accepted == 0 {
+            return None;
+        }
+        let buf = v.format();
+        if buf.is_empty() {
+            let line = engine.line_box(style, scale)?;
+            let row = line.baseline.trunc() / scale;
+            self.shaped = true;
+            return Some(TextSize {
+                size: Size::new(0.0, line.height / scale),
+                first_baseline: Some(row),
+                last_baseline: Some(row),
+            });
+        }
+        let mut placed = [GlyphPlace::default(); MAX_NUM_BYTES];
+        let info = text::place_numeric(&table, buf.as_bytes(), &text_style, scale, &mut placed)?;
+        if limit_px.is_some_and(|limit| info.width_px > limit as f32) {
+            return None;
+        }
+        self.shaped = true;
+        let row = info.line_y.trunc() / scale;
+        Some(TextSize {
+            size: Size::new(info.width_px / scale, info.height_px / scale),
+            first_baseline: Some(row),
+            last_baseline: Some(row),
+        })
     }
 
     /// The stack rule, every body's default measure: each child is
@@ -1552,6 +1610,65 @@ impl PaintCx<'_> {
         self.text_str_with_width(at, text, style, max_px, align, paint);
     }
 
+    /// [`Self::text_str`] bounded to `max_width` logical points (clamped to
+    /// [`Self::committed_max_width`] and non-negative), matching
+    /// [`MeasureCx::text_within`] so Paint hits Measure's shape cache entry.
+    ///
+    /// # Panics
+    ///
+    /// In a debug build when `at` is non-finite, the window has no text engine,
+    /// or `style` is unknown.
+    pub fn text_str_within(
+        &mut self,
+        at: [f32; 2],
+        text: &str,
+        style: StyleId,
+        max_width: f32,
+        align: Align2,
+        paint: Paint,
+    ) {
+        if !self.measured() || text.is_empty() {
+            return;
+        }
+        debug_assert!(
+            at[0].is_finite() && at[1].is_finite(),
+            "{:?} drew text at {at:?}: coordinates must be finite",
+            self.node
+        );
+        let bound = self.committed_max_width().min(max_width.max(0.0));
+        let max_px = text_px(bound, self.scale);
+        self.text_str_with_width(at, text, style, max_px, align, paint);
+    }
+
+    /// Try to draw `v` directly through TL4's landed
+    /// [`NumericFace`](kui_text::NumericFace) table without invoking the
+    /// general shaper (`0` shapes, `0` allocations).
+    ///
+    /// Returns `false` when the caller should fall back to [`Self::text_str`]
+    /// (non-numeric/wrapping style, unlanded table, rejected byte, or figure
+    /// wider than [`Self::text_width_px`], matching [`MeasureCx::try_numeric`]).
+    #[inline(never)]
+    pub fn try_numeric(
+        &mut self,
+        at: [f32; 2],
+        v: Num,
+        style: StyleId,
+        align: Align2,
+        paint: Paint,
+    ) -> bool {
+        if !self.measured() {
+            return true;
+        }
+        debug_assert!(
+            at[0].is_finite() && at[1].is_finite(),
+            "{:?} drew numeric text at {at:?}: coordinates must be finite",
+            self.node
+        );
+        let buf = v.format();
+        let max_px = self.text_width_px();
+        self.try_emit_numeric(at, buf.as_bytes(), style, max_px, align, paint)
+    }
+
     /// Draw `v` formatted in `style`, anchored at `at` (local points) by
     /// `align` and tinted with `paint`.
     ///
@@ -1585,10 +1702,28 @@ impl PaintCx<'_> {
             self.node
         );
         let buf = v.format();
-        let bytes = buf.as_bytes();
-        if bytes.is_empty() {
+        if buf.is_empty() {
             return;
         }
+        if self.try_emit_numeric(at, buf.as_bytes(), style, None, align, paint) {
+            return;
+        }
+        // Fallback: unbounded shape (`max_px = None`), matching `MeasureCx::numeric`.
+        self.text_str_with_width(at, buf.as_str(), style, None, align, paint);
+    }
+
+    /// Emit `bytes` directly from `style`'s landed numeric table when eligible
+    /// and within `limit_px` (if `Some`); returns `true` when handled (drawn
+    /// or empty/blank) and `false` when the caller should fall back to shaping.
+    fn try_emit_numeric(
+        &mut self,
+        at: [f32; 2],
+        bytes: &[u8],
+        style: StyleId,
+        limit_px: Option<u32>,
+        align: Align2,
+        paint: Paint,
+    ) -> bool {
         let scale = self.scale;
         let base = self.base;
         let row = self.row;
@@ -1596,74 +1731,79 @@ impl PaintCx<'_> {
         let node = self.node;
         let Some(wt) = self.text.as_deref_mut() else {
             self.note_textless();
-            return;
+            return true;
         };
         let Some((text_style, table)) = text::resolve_numeric(&mut wt.engine, style) else {
             debug_assert!(
                 false,
                 "{node:?} drew numeric text in {style:?}, which the window's engine does not know"
             );
-            return;
+            return true;
         };
-        if let Some(table) = table
-            && table.accepted != 0
-        {
-            let mut placed = [GlyphPlace::default(); MAX_NUM_BYTES];
-            if let Some(info) = text::place_numeric(&table, bytes, &text_style, scale, &mut placed)
-            {
-                if bytes.iter().all(|&b| b == b' ') {
-                    return;
-                }
-                let Some(envelope) =
-                    wt.numeric_ink_envelope(style, &table, info.device_size, scale)
-                else {
-                    return;
-                };
-                let origin_px =
-                    anchor_origin_px(base, at, [info.width_px, info.height_px], align, scale);
-                let mut positions = [[0_i32; 2]; MAX_NUM_BYTES];
-                let mut assigned = [SlotRef::NULL; MAX_NUM_BYTES];
-                let mut span = [i32::MAX, i32::MAX, i32::MIN, i32::MIN];
-                let slots = &mut wt.slots;
-                for ((place, pos_out), slot_out) in placed[..info.len]
-                    .iter()
-                    .zip(&mut positions[..info.len])
-                    .zip(&mut assigned[..info.len])
-                {
-                    let (key, [gx, gy]) = table.locate(place, info.device_size, scale, info.line_y);
-                    *slot_out = if recheck {
-                        slots.lookup_readonly(key)
-                    } else {
-                        slots.slot(key)
-                    };
-                    *pos_out = [gx, gy];
-                    span[0] = span[0].min(gx);
-                    span[1] = span[1].min(gy);
-                    span[2] = span[2].max(gx);
-                    span[3] = span[3].max(gy);
-                }
-                let bounds = [
-                    (origin_px[0] + span[0] + envelope[0]) as f32 / scale,
-                    (origin_px[1] + span[1] + envelope[1]) as f32 / scale,
-                    (origin_px[0] + span[2] + envelope[2]) as f32 / scale,
-                    (origin_px[1] + span[3] + envelope[3]) as f32 / scale,
-                ];
-                let glyphs = positions[..info.len].iter().zip(&assigned[..info.len]).map(
-                    |(&[gx, gy], &slot)| {
-                        let origin = [
-                            (origin_px[0] + gx) as f32 / scale,
-                            (origin_px[1] + gy) as f32 / scale,
-                        ];
-                        GlyphRec::new(origin, slot, paint, row).with_common_flags(flags::SNAP)
-                    },
-                );
-                self.scratch
-                    .push_glyph_run(row, bounds, AA_PAD_PX + SNAP_PAD_PX, info.len, glyphs);
-                return;
-            }
+        let Some(table) = table else {
+            return false;
+        };
+        if table.accepted == 0 {
+            return false;
         }
-        // Fallback: unbounded shape (`max_px = None`), matching `MeasureCx::numeric`.
-        self.text_str_with_width(at, buf.as_str(), style, None, align, paint);
+        if bytes.is_empty() {
+            return true;
+        }
+        let mut placed = [GlyphPlace::default(); MAX_NUM_BYTES];
+        let Some(info) = text::place_numeric(&table, bytes, &text_style, scale, &mut placed) else {
+            return false;
+        };
+        if limit_px.is_some_and(|limit| info.width_px > limit as f32) {
+            return false;
+        }
+        if bytes.iter().all(|&b| b == b' ') {
+            return true;
+        }
+        let Some(envelope) = wt.numeric_ink_envelope(style, &table, info.device_size, scale) else {
+            return true;
+        };
+        let origin_px = anchor_origin_px(base, at, [info.width_px, info.height_px], align, scale);
+        let mut positions = [[0_i32; 2]; MAX_NUM_BYTES];
+        let mut assigned = [SlotRef::NULL; MAX_NUM_BYTES];
+        let mut span = [i32::MAX, i32::MAX, i32::MIN, i32::MIN];
+        let slots = &mut wt.slots;
+        for ((place, pos_out), slot_out) in placed[..info.len]
+            .iter()
+            .zip(&mut positions[..info.len])
+            .zip(&mut assigned[..info.len])
+        {
+            let (key, [gx, gy]) = table.locate(place, info.device_size, scale, info.line_y);
+            *slot_out = if recheck {
+                slots.lookup_readonly(key)
+            } else {
+                slots.slot(key)
+            };
+            *pos_out = [gx, gy];
+            span[0] = span[0].min(gx);
+            span[1] = span[1].min(gy);
+            span[2] = span[2].max(gx);
+            span[3] = span[3].max(gy);
+        }
+        let bounds = [
+            (origin_px[0] + span[0] + envelope[0]) as f32 / scale,
+            (origin_px[1] + span[1] + envelope[1]) as f32 / scale,
+            (origin_px[0] + span[2] + envelope[2]) as f32 / scale,
+            (origin_px[1] + span[3] + envelope[3]) as f32 / scale,
+        ];
+        let glyphs =
+            positions[..info.len]
+                .iter()
+                .zip(&assigned[..info.len])
+                .map(|(&[gx, gy], &slot)| {
+                    let origin = [
+                        (origin_px[0] + gx) as f32 / scale,
+                        (origin_px[1] + gy) as f32 / scale,
+                    ];
+                    GlyphRec::new(origin, slot, paint, row).with_common_flags(flags::SNAP)
+                });
+        self.scratch
+            .push_glyph_run(row, bounds, AA_PAD_PX + SNAP_PAD_PX, info.len, glyphs);
+        true
     }
 
     fn text_str_with_width(
@@ -1754,6 +1894,19 @@ impl PaintCx<'_> {
     pub fn text_width_px(&self) -> Option<u32> {
         self.committed()
             .and_then(|c| text_px(c.max.width, self.scale))
+    }
+
+    /// The committed `constraints.max.width` in logical points, or
+    /// `f32::INFINITY` when unbounded or unmeasured.
+    ///
+    /// Pass `committed_max_width() - chrome_insets` to [`Self::text_str_within`]
+    /// so Paint shapes at the exact same pixel width as
+    /// [`MeasureCx::text_within`].
+    pub const fn committed_max_width(&self) -> f32 {
+        match self.committed() {
+            Some(c) => c.max.width,
+            None => f32::INFINITY,
+        }
     }
 
     /// The node's committed constraints; `None` when it is unmeasured.
