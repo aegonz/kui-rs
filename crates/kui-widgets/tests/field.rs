@@ -257,10 +257,10 @@ fn nodes_of<B: Body>(phases: &Phases) -> Vec<NodeId> {
 }
 
 fn srgb_of(token: Token) -> Srgb {
-    THEME
-        .scheme
+    let scheme = THEME.scheme();
+    scheme
         .value(token)
-        .unwrap_or_else(|| THEME.palette.block(&THEME.scheme)[token as usize - CHROME_TOKENS])
+        .unwrap_or_else(|| THEME.palette().block(&scheme)[token as usize - CHROME_TOKENS])
 }
 
 fn near(a: [u8; 4], b: [u8; 3], tol: u8) -> bool {
@@ -614,8 +614,9 @@ impl Component for FormScreen {
         let m = rd.state(st);
         let enabled_a = *rd.local(&m.enabled_a);
         let field_w = *rd.local(&m.field_width);
-        // Also read `primary.value` in Build to verify `Place`'s `row_sync`
-        // never triggers `strict_phase_writes` when Build depends on `value`!
+        // Also read `primary.value` in Build to verify `Place`'s private
+        // `placement` cell write never triggers `strict_phase_writes` when Build
+        // depends on `value`!
         let _has_text = !m.primary.read(rd).is_empty();
         ui.padding(EdgeInsets::all(16.0), |ui| {
             ui.column(Flex::column().gap(12.0), |ui| {
@@ -1316,7 +1317,7 @@ fn size_boundary_typing_200_chars_triggers_zero_measure_and_place_and_disabled_i
         .rows()
         .iter()
         .find(|w| w.id == inner_row_2)
-        .expect("viewport resize emitted updated inner_row for f2 via Place row_sync");
+        .expect("viewport resize emitted updated inner_row for f2 via Place placement cell");
     assert_eq!(
         row_write_2.row.params[2],
         88.0 - 8.0,
@@ -2299,4 +2300,235 @@ fn rejects_ellipsized_single_line_style_in_debug_and_release() {
 #[should_panic(expected = "single-line non-ellipsized")]
 fn rejects_wrapping_style_in_debug_and_release() {
     mount_field_with_style(&TextStyle::default().font_size(14.0));
+}
+
+#[test]
+fn degenerate_zero_inner_box_emits_no_inner_records_and_recovers_to_fresh() {
+    let mut snap = IncSnap {
+        text: String::new(),
+        sel: Selection::caret(0),
+        scroll_x: 0.0,
+        enabled: true,
+        focused: false,
+        width: 140.0,
+        slate: false,
+        teal: false,
+        scale: 2.0,
+    };
+    let (mut inc, st, _themes, _slate, _teal, node, mut mirror, _d0) = build_inc_fresh(&snap);
+    let mut delta = FrameDelta::with_capacity(CAP);
+    let mut pending = Pending::new();
+
+    // Focus and type long text so horizontal scroll is strictly positive before collapse.
+    send_inputs(
+        &mut inc,
+        &mut pending,
+        &mut delta,
+        &key_tap(NamedKey::Tab, Modifiers::NONE),
+    );
+    type_str(
+        &mut inc,
+        &mut pending,
+        &mut delta,
+        "Order-0123456789-ABCDEFGHIJKLMNOPQRSTUV",
+    );
+    let scrolled_before = {
+        let lease = inc.lease();
+        lease.state(st).unwrap().field.shown_scroll(&lease)
+    };
+    assert!(
+        scrolled_before > 0.0,
+        "precondition: long scrolled text must have shown_scroll > 0 (got {scrolled_before})"
+    );
+
+    // Collapse field width to insets.left + insets.right so inner_w <= 0.
+    let bay_insets = Feel::RUBBER
+        .recipe(Part::Bay, Finish::Neutral)
+        .layout
+        .insets;
+    let collapsed_w = bay_insets.left + bay_insets.right;
+    inc.lease().update(st, |m, marks| {
+        m.width.set(marks, collapsed_w);
+    });
+    step_frame(&mut inc, &mut delta, false);
+    mirror.apply(&delta);
+    assert_eq!(inc.recheck_paint(), []);
+
+    let shown_collapsed = {
+        let lease = inc.lease();
+        lease.state(st).unwrap().field.shown_scroll(&lease)
+    };
+    assert_eq!(
+        shown_collapsed, 0.0,
+        "collapsed zero-inner-width field must clamp shown_scroll to 0.0"
+    );
+
+    let inner_row = inc.nodes().node(node).unwrap().rows().get(0).unwrap();
+    let mut replay = FrameDelta::with_capacity(CAP);
+    inc.replay(&mut replay);
+    let inner_runs = replay
+        .segments()
+        .iter()
+        .filter(|seg| seg.id.index() == node.index())
+        .flat_map(|seg| replay.runs_of(seg))
+        .filter(|run| run.row == inner_row.index())
+        .count();
+    assert_eq!(
+        inner_runs, 0,
+        "collapsed field must emit zero runs on its inner scroll row"
+    );
+
+    // Widen back to 140pt and verify incremental matches a fresh build bit-for-bit.
+    snap.width = 140.0;
+    inc.lease().update(st, |m, marks| {
+        m.width.set(marks, snap.width);
+    });
+    step_frame(&mut inc, &mut delta, false);
+    mirror.apply(&delta);
+    assert_eq!(inc.recheck_paint(), []);
+    {
+        let lease = inc.lease();
+        let st_ref = lease.state(st).unwrap();
+        let val = st_ref.field.get(&lease);
+        assert!(
+            st_ref.field.shown_scroll(&lease) > 0.0,
+            "widening back restores non-zero horizontal scroll"
+        );
+        snap.text = val.text().to_owned();
+        snap.sel = val.selection();
+        snap.scroll_x = val.scroll_x();
+        snap.focused = inc.focused() == Some(node);
+    }
+    let mut full_inc = FrameDelta::with_capacity(CAP);
+    step_frame(&mut inc, &mut full_inc, true);
+    mirror.apply(&full_inc);
+    let inc_snap = snap_field(&inc, &full_inc, &mirror, node);
+
+    let (fresh, _, _, _, _, f_node, f_mirror, f_delta) = build_inc_fresh(&snap);
+    let fresh_snap = snap_field(&fresh, &f_delta, &f_mirror, f_node);
+    assert_eq!(
+        inc_snap, fresh_snap,
+        "widening from zero inner width must match a fresh build"
+    );
+}
+
+#[test]
+fn planted_stale_body_field_control_fails_incremental_equals_fresh() {
+    // Positive control for the W3a R5 / DESIGN.md test-6 invariant: a body that
+    // carries `Place -> Props` layout size in a body field rather than a tracked
+    // cell leaves its scroll row clip stale after a width change, diverging from
+    // a fresh build at the same width.
+    struct PlantedStaleRow {
+        placed_w: f32,
+    }
+    impl Body for PlantedStaleRow {
+        fn measure(
+            &self,
+            _rd: &Rd<'_, lane::Measure>,
+            cx: &mut kui_core::phase::MeasureCx<'_>,
+        ) -> Size {
+            cx.constraints().constrain(Size::new(240.0, 28.0))
+        }
+        fn place(&mut self, _rd: &Rd<'_, lane::Place>, cx: &mut kui_core::phase::PlaceCx<'_>) {
+            // Planted bug: writes body field instead of a tracked cell, so Props
+            // is never marked when size changes without a Props dependency firing.
+            self.placed_w = cx.size().width;
+        }
+        fn props(&mut self, _rd: &Rd<'_, lane::Props>, cx: &mut kui_core::phase::PropsCx<'_>) {
+            if let Some(row_id) = cx.row(0) {
+                let mut row = RowLocal::new(None, RowKind::Scroll);
+                row.params = [0.0, 0.0, self.placed_w, 28.0];
+                cx.delta().write_row(row_id, row);
+            }
+        }
+    }
+    #[derive(PartialEq)]
+    struct PlantedWidget;
+    impl Widget for PlantedWidget {
+        type Body = PlantedStaleRow;
+        fn spec(&self) -> MountSpec {
+            MountSpec {
+                rows: 1,
+                ..MountSpec::new(NodeKind::new(201)).segment(SegmentSpec {
+                    overlay: false,
+                    root: true,
+                })
+            }
+        }
+        fn make() -> Self::Body {
+            PlantedStaleRow { placed_w: 0.0 }
+        }
+    }
+    kui_core::state! {
+        struct WidthState {
+            w: Local<f32>,
+        }
+    }
+    #[derive(PartialEq)]
+    struct PlantedHost(Option<StateId<WidthState>>);
+    impl Component for PlantedHost {
+        fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+            let w = *rd.local(&rd.state(self.0.unwrap()).w);
+            ui.sized(SizedBox::width(w), |ui| {
+                ui.add(PlantedWidget);
+            });
+        }
+    }
+
+    let build_at = |width: f32| {
+        let mut phases = Phases::new(Config::default(), || {}, Root::new(PlantedHost(None)));
+        phases.set_viewport(300, 80, 1.0);
+        let st = phases
+            .lease()
+            .insert_state(|cx| WidthState { w: cx.local(width) });
+        let root = phases.root();
+        phases
+            .lease()
+            .body_mut::<Root<PlantedHost>>(root)
+            .unwrap()
+            .component
+            .0 = Some(st);
+        let mut delta = FrameDelta::with_capacity(CAP);
+        phases.frame(true, &mut delta);
+        (phases, st, delta)
+    };
+
+    let (mut inc, st, mut delta) = build_at(140.0);
+    let node = nodes_of::<PlantedStaleRow>(&inc)[0];
+    let inner_row = inc.nodes().node(node).unwrap().rows().get(0).unwrap();
+    let mut live_row = delta
+        .rows()
+        .iter()
+        .find(|w| w.id == inner_row)
+        .expect("initial row")
+        .row;
+    assert_eq!(live_row.params[2], 140.0);
+
+    // Resize incrementally to 200pt: Place runs, Props does NOT, so the
+    // renderer's retained row receives no RowWrite and stays stale at 140pt!
+    inc.lease().update(st, |m, marks| m.w.set(marks, 200.0));
+    delta.reset();
+    let before = inc.visits();
+    inc.frame(false, &mut delta);
+    let v = inc.visits().since(before);
+    assert!(v.lane(PLACE) >= 1 && v.lane(PROPS) == 0);
+    if let Some(w) = delta.rows().iter().find(|w| w.id == inner_row) {
+        live_row = w.row;
+    }
+
+    let (fresh, _, fresh_delta) = build_at(200.0);
+    let f_node = nodes_of::<PlantedStaleRow>(&fresh)[0];
+    let f_row_id = fresh.nodes().node(f_node).unwrap().rows().get(0).unwrap();
+    let fresh_row = fresh_delta
+        .rows()
+        .iter()
+        .find(|w| w.id == f_row_id)
+        .expect("fresh row")
+        .row;
+    assert_eq!(live_row.params[2], 140.0);
+    assert_eq!(fresh_row.params[2], 200.0);
+    assert_ne!(
+        live_row.params, fresh_row.params,
+        "planted stale-body control must diverge from fresh build (140 vs 200)"
+    );
 }

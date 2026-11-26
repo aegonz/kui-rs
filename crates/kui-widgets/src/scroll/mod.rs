@@ -377,7 +377,7 @@ impl Body for ScrollBody {
         if let Some(elevation) = scroll.chassis {
             let look = scroll.look;
             let size = cx.size();
-            let recipe = look.read(rd).recipe(rd, elevation.part(), Finish::Neutral);
+            let recipe = look.recipe(rd, elevation.part(), Finish::Neutral);
             let part = PartDraw::new(recipe, State::Idle, [0.0, 0.0, size.width, size.height]);
             let _ink = paint_part(cx, look, part);
         }

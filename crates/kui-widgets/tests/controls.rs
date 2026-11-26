@@ -299,10 +299,10 @@ fn assert_no_literal_records(delta: &FrameDelta) -> (usize, usize) {
 }
 
 fn srgb_of(token: Token) -> Srgb {
-    THEME
-        .scheme
+    let scheme = THEME.scheme();
+    scheme
         .value(token)
-        .unwrap_or_else(|| THEME.palette.block(&THEME.scheme)[token as usize - CHROME_TOKENS])
+        .unwrap_or_else(|| THEME.palette().block(&scheme)[token as usize - CHROME_TOKENS])
 }
 
 fn near(a: [u8; 4], b: [u8; 3], tol: u8) -> bool {

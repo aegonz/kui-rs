@@ -163,6 +163,24 @@ impl Look {
         rd.state(self.scope())
     }
 
+    /// Part `part`'s recipe in finish `finish`, read in `rd`'s lane: a feel
+    /// switch that changes it re-runs that lane.
+    ///
+    /// Widgets read recipes through this method rather than [`Self::read`] so
+    /// sealed looks can resolve statically without widget edits.
+    #[inline]
+    pub fn recipe<L: Lane>(self, rd: &Rd<'_, L>, part: Part, finish: Finish) -> &'static Recipe {
+        self.read(rd).recipe(rd, part, finish)
+    }
+
+    /// Part `part`'s layout, read in `rd`'s lane (Measure): equal in value to
+    /// the held feel's, not always the same static, since its cell keeps an
+    /// equal layout ([`LayoutRef`]).
+    #[inline]
+    pub fn layout<L: Lane>(self, rd: &Rd<'_, L>, part: Part) -> &'static Layout {
+        self.read(rd).layout(rd, part)
+    }
+
     /// The look of scope `scope` with the ambient blocks.
     pub(crate) const fn of(scope: StateId<Scope>) -> Self {
         Self {
@@ -274,24 +292,53 @@ impl<'a> WidgetInput<'a> for CursorCx<'a> {
 }
 
 /// A window's theme: a scheme, a palette and a feel.
+///
+/// Construct with [`Theme::new`] and read through [`Theme::scheme`],
+/// [`Theme::palette`], and [`Theme::feel`]; fields stay private so future
+/// bundle additions remain backwards-compatible:
+///
+/// ```compile_fail
+/// use kui_widgets::{Feel, Palette, Scheme, Theme};
+/// let _ = Theme {
+///     scheme: Scheme::DARK_TITANIUM,
+///     palette: Palette::PERSIMMON,
+///     feel: &Feel::RUBBER,
+/// };
+/// ```
 #[derive(Debug, Clone, Copy)]
 pub struct Theme {
-    /// Its colours' scheme.
-    pub scheme: Scheme,
-    /// Its accent family.
-    pub palette: Palette,
-    /// Its feel.
-    pub feel: &'static Feel,
+    scheme: Scheme,
+    palette: Palette,
+    feel: &'static Feel,
 }
 
 impl Theme {
     /// The theme of `scheme`, `palette` and `feel`.
+    #[must_use]
     pub const fn new(scheme: Scheme, palette: Palette, feel: &'static Feel) -> Self {
         Self {
             scheme,
             palette,
             feel,
         }
+    }
+
+    /// Its colours' scheme.
+    #[must_use]
+    pub const fn scheme(&self) -> Scheme {
+        self.scheme
+    }
+
+    /// Its accent family.
+    #[must_use]
+    pub const fn palette(&self) -> Palette {
+        self.palette
+    }
+
+    /// Its feel.
+    #[must_use]
+    pub const fn feel(&self) -> &'static Feel {
+        self.feel
     }
 
     /// The window's layer background, the scheme's [`Token::Bg`]: its

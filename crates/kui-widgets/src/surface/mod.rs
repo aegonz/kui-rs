@@ -2,33 +2,21 @@
 //! `Float`) drawn from the active [`crate::Feel`].
 
 use kui_core::layout::{EdgeInsets, Padding, Size};
-use kui_core::node::{MountSpec, RecordReserve, SegmentSpec};
+use kui_core::node::{MountSpec, RecordReserve};
 use kui_core::phase::{Body, MeasureCx, PaintCx, PlaceCx, Rd, lane};
-use kui_records::KindId;
 
 use crate::feel::{Finish, Part, PartDraw, State, paint_part};
 use crate::kinds;
 use crate::look::WidgetProps;
 
-/// The largest quad cap of any [`Elevation`]'s [`Part`]. Reserving it across
-/// all elevations lets a node switch elevation in place without crossing a
-/// segment size class or remounting.
-const MAX_CAP: u32 = {
-    let mut max = Part::Deck.cap();
-    if Part::Bay.cap() > max {
-        max = Part::Bay.cap();
-    }
-    if Part::Raised.cap() > max {
-        max = Part::Raised.cap();
-    }
-    if Part::Float.cap() > max {
-        max = Part::Float.cap();
-    }
-    max
-};
-
-/// Reserve for any surface elevation.
-const RESERVE: RecordReserve = RecordReserve::NONE.records(KindId::Quad, MAX_CAP);
+/// Reserve across all four [`Elevation`] chassis specs so switching elevation
+/// in place never crosses a segment size class or remounts.
+const RESERVE: RecordReserve = Part::Deck
+    .chassis()
+    .reserve
+    .max(Part::Bay.chassis().reserve)
+    .max(Part::Raised.chassis().reserve)
+    .max(Part::Float.chassis().reserve);
 
 /// A panel's elevation in the theme's depth hierarchy (w-design §6, ADR-055).
 #[repr(u8)]
@@ -131,15 +119,15 @@ impl Surface {
         self
     }
 
-    /// Mount spec for a surface node: always a non-root segment with
-    /// [`RESERVE`], so switching elevation keeps mount flags and chunk class.
+    /// Mount spec for a surface node: reads rows and segment settings from the
+    /// elevation's [`Part::chassis`] with [`RESERVE`], so switching elevation
+    /// keeps mount flags and chunk class.
     pub(crate) const fn spec(&self) -> MountSpec {
+        let chassis = self.elevation.part().chassis();
         MountSpec {
             reserve: RESERVE,
-            ..MountSpec::new(kinds::SURFACE).segment(SegmentSpec {
-                overlay: false,
-                root: false,
-            })
+            rows: chassis.rows,
+            ..MountSpec::new(kinds::SURFACE).segment(chassis.segment)
         }
     }
 }
@@ -157,7 +145,7 @@ impl SurfaceBody {
 impl Body for SurfaceBody {
     fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
         let surface = rd.widget::<Surface>();
-        let layout = surface.look.read(rd).layout(rd, surface.elevation.part());
+        let layout = surface.look.layout(rd, surface.elevation.part());
         let insets = surface.padding.unwrap_or(layout.insets);
         let size = Padding { insets }.measure(rd, cx);
         cx.constraints().constrain(Size::new(
@@ -168,22 +156,16 @@ impl Body for SurfaceBody {
 
     fn place(&mut self, rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
         let surface = rd.widget::<Surface>();
-        let insets = surface.padding.unwrap_or_else(|| {
-            surface
-                .look
-                .read(rd)
-                .layout(rd, surface.elevation.part())
-                .insets
-        });
+        let insets = surface
+            .padding
+            .unwrap_or_else(|| surface.look.layout(rd, surface.elevation.part()).insets);
         Padding { insets }.place(rd, cx);
     }
 
     fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
         let surface = rd.widget::<Surface>();
         let look = surface.look;
-        let recipe = look
-            .read(rd)
-            .recipe(rd, surface.elevation.part(), Finish::Neutral);
+        let recipe = look.recipe(rd, surface.elevation.part(), Finish::Neutral);
         let size = cx.size();
         let part = PartDraw::new(recipe, State::Idle, [0.0, 0.0, size.width, size.height]);
         let _ink = paint_part(cx, look, part);

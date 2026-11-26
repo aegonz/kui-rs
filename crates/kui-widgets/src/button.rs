@@ -4,9 +4,8 @@ use std::marker::PhantomData;
 
 use kui_core::input::{Button as PointerButton, CursorIcon, Event, Handled, Key, NamedKey, Point};
 use kui_core::layout::{Align2, Size};
-use kui_core::node::{MountSpec, RecordReserve};
+use kui_core::node::MountSpec;
 use kui_core::phase::{Action, Body, CursorCx, EventCx, Lease, MeasureCx, PaintCx, Rd, lane};
-use kui_records::KindId;
 use kui_text::StyleId;
 
 use crate::control::{
@@ -37,8 +36,23 @@ impl<S: 'static, M: Copy + PartialEq + Send + 'static> Click for Action<S, M> {
 }
 
 /// What [`Interaction::event`] made of an event.
+///
+/// Marked `#[non_exhaustive]` so motion cues can be added without breaking
+/// downstream pattern matches or struct literals:
+///
+/// ```compile_fail
+/// use kui_core::input::Handled;
+/// use kui_widgets::Response;
+/// let _ = Response {
+///     changed: false,
+///     activate: false,
+///     capture: false,
+///     handled: Handled::No,
+/// };
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[must_use = "a changed look must mark Paint, and an activation must fire"]
+#[non_exhaustive]
 pub struct Response {
     /// The look changed: the node's Paint must run.
     pub changed: bool,
@@ -232,11 +246,6 @@ fn inside(at: Point, size: Size) -> bool {
     at.x >= 0.0 && at.y >= 0.0 && at.x < size.width && at.y < size.height
 }
 
-/// What a key reserves: its part's cap and the focus ring's, as quads.
-/// When labeled, the label's glyph run joins it via [`RecordReserve::glyph_run`].
-const RESERVE: RecordReserve =
-    RecordReserve::NONE.records(KindId::Quad, Part::Key.cap() + Part::FocusRing.cap());
-
 /// The key button: a [`Part::Key`] in its finish, optionally drawing its own
 /// text label, which runs `on_click` when activated (a click, Enter, Space).
 ///
@@ -333,7 +342,13 @@ impl<C: Click> Widget for Button<C> {
     type Body = ButtonBody<C>;
 
     fn spec(&self) -> MountSpec {
-        control_spec(kinds::BUTTON, RESERVE, self.enabled, self.label.as_ref())
+        control_spec(
+            kinds::BUTTON,
+            Part::Key.chassis(),
+            0,
+            self.enabled,
+            self.label.as_ref(),
+        )
     }
 
     fn make() -> ButtonBody<C> {
@@ -360,19 +375,18 @@ impl<C> ButtonBody<C> {
 impl<C: Click> Body for ButtonBody<C> {
     fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
         let button = rd.widget::<Button<C>>();
-        let layout = button.look.read(rd).layout(rd, Part::Key);
+        let layout = button.look.layout(rd, Part::Key);
         measure_labeled(cx, layout, 0.0, 0.0, button.label.as_ref())
     }
 
     fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
         let button = rd.widget::<Button<C>>();
         let look = button.look;
-        let scope = look.read(rd);
-        let recipe = scope.recipe(rd, Part::Key, button.finish);
+        let recipe = look.recipe(rd, Part::Key, button.finish);
         let ring = self
             .interaction
             .ring(button.enabled)
-            .then(|| scope.recipe(rd, Part::FocusRing, button.finish));
+            .then(|| look.recipe(rd, Part::FocusRing, button.finish));
         if !button.enabled && !cx.is_recheck() {
             self.interaction.release();
         }

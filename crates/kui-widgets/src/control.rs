@@ -4,20 +4,25 @@
 
 use kui_core::input::CursorIcon;
 use kui_core::layout::{EdgeInsets, Size};
-use kui_core::node::{LaneBits, MountSpec, NodeFlags, NodeKind, RecordReserve, SegmentSpec};
+use kui_core::node::{LaneBits, MountSpec, NodeFlags, NodeKind};
 use kui_core::phase::{MeasureCx, PAINT};
+use kui_records::KindId;
 use kui_text::StyleId;
 
-use crate::feel::{Layout, Recipe, State};
+use crate::feel::{ChassisSpec, Layout, Recipe, State};
 use crate::text::Text;
 
 /// Paint's lane bit, marked when transient control state or focus ring changes.
 pub(crate) const PAINT_LANE: LaneBits = LaneBits::from_bits(1 << PAINT);
 
-/// Mount specification for an interactive control with optional label text.
+/// Mount specification for an interactive control with optional label text:
+/// reads base reserve, owned rows, and segment settings from `chassis`, adds
+/// any widget-owned `extra_quads` and optional label glyph run reserve, and
+/// sets pointer/cursor/focusable flags.
 pub(crate) fn control_spec(
     kind: NodeKind,
-    base_reserve: RecordReserve,
+    chassis: ChassisSpec,
+    extra_quads: u32,
     enabled: bool,
     label: Option<&(Text, StyleId)>,
 ) -> MountSpec {
@@ -26,6 +31,7 @@ pub(crate) fn control_spec(
     } else {
         NodeFlags::POINTER | NodeFlags::CURSOR
     };
+    let base_reserve = chassis.reserve.records(KindId::Quad, extra_quads);
     let reserve = match label {
         None => base_reserve,
         Some((text, _)) => base_reserve.glyph_run(u32::try_from(text.len()).unwrap_or(u32::MAX)),
@@ -33,10 +39,8 @@ pub(crate) fn control_spec(
     MountSpec {
         flags,
         reserve,
-        ..MountSpec::new(kind).segment(SegmentSpec {
-            overlay: false,
-            root: false,
-        })
+        rows: chassis.rows,
+        ..MountSpec::new(kind).segment(chassis.segment)
     }
 }
 

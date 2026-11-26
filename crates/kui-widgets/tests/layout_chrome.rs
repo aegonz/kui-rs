@@ -233,10 +233,10 @@ fn rasterize(delta: &FrameDelta, width: u32, height: u32, clear: Color) -> Oracl
 }
 
 fn srgb(theme: &Theme, token: Token) -> [u8; 3] {
-    let c = theme
-        .scheme
+    let scheme = theme.scheme();
+    let c = scheme
         .value(token)
-        .unwrap_or_else(|| theme.palette.block(&theme.scheme)[token as usize - CHROME_TOKENS]);
+        .unwrap_or_else(|| theme.palette().block(&scheme)[token as usize - CHROME_TOKENS]);
     c.rgb
 }
 

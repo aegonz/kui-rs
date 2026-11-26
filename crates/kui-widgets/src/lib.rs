@@ -139,7 +139,7 @@ mod tests;
 pub use button::{Button, ButtonBody, Click, Interaction, Response};
 pub use container::{Container, GridLayout, Tracks};
 pub use divider::{Divider, DividerBody};
-pub use feel::{Feel, Finish, Part, PartDraw, Recipe, State, paint_part};
+pub use feel::{ChassisSpec, Feel, Finish, Part, PartDraw, Recipe, State, paint_part};
 pub use field::{
     DEFAULT_FIELD_RESERVE, DEFAULT_FIELD_WIDTH, FieldAction, FieldLens, FieldSource, FieldState,
     FieldValue, MIN_FIELD_HEIGHT, TextField, TextFieldBody,
