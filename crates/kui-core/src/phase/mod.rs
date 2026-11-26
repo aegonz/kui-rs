@@ -1249,6 +1249,53 @@ pub struct Phases {
     text: Option<Box<text::WindowText>>,
 }
 
+/// Zero-sized placeholder mounted at the root node by [`Phases::unrooted`]
+/// until [`Unrooted::root`] installs the real body.
+struct NoRoot;
+
+impl Body for NoRoot {}
+
+/// A window with no root body yet: its states, palette and root node exist,
+/// and no frame can run ([`Phases::unrooted`]).
+///
+/// ```compile_fail,E0599
+/// use kui_core::phase::{Config, Phases};
+/// use kui_records::FrameDelta;
+///
+/// let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
+/// let mut delta = FrameDelta::new();
+/// unrooted.frame(true, &mut delta);
+/// ```
+#[derive(Debug)]
+pub struct Unrooted(Phases);
+
+impl Unrooted {
+    /// Edit the window outside a frame before giving the root node its body:
+    /// insert states, set palette entries, attach inboxes and latest maps,
+    /// mount overlays, or set flags on [`Lease::root`].
+    pub const fn lease(&mut self) -> Lease<'_> {
+        self.0.lease()
+    }
+
+    /// Lay out in a viewport of `width` by `height` device pixels at `scale`
+    /// device pixels per logical unit ([`Phases::set_viewport`]).
+    ///
+    /// # Panics
+    ///
+    /// When `scale` is not finite and positive.
+    pub fn set_viewport(&mut self, width: u32, height: u32, scale: f32) {
+        self.0.set_viewport(width, height, scale);
+    }
+
+    /// Give the root node its body: the window is whole.
+    #[must_use]
+    pub fn root(mut self, body: impl Body) -> Phases {
+        let index = self.0.root.index() as usize;
+        self.0.tree.bodies[index] = Some(Box::new(body));
+        self.0
+    }
+}
+
 impl Phases {
     /// A window with `config`, whose off-thread writes call `wake`, and one
     /// root node showing `root`. The first frame runs it in Build to Props.
@@ -1274,6 +1321,20 @@ impl Phases {
         feed: impl Fn(Feed) + Send + Sync + 'static,
         root: impl Body,
     ) -> Self {
+        Self::unrooted(config, wake, feed).root(root)
+    }
+
+    /// A window whose root body is given after its states and initial viewport
+    /// are set up ([`Unrooted::root`]).
+    ///
+    /// # Panics
+    ///
+    /// If `config.cells` is 0 or past `u32::MAX`.
+    pub fn unrooted(
+        config: Config,
+        wake: impl Fn() + Send + Sync + 'static,
+        feed: impl Fn(Feed) + Send + Sync + 'static,
+    ) -> Unrooted {
         let changes = Changes::with_feed(config.cells, "Config::cells", wake, feed);
         // The set rounds its capacity up: cell ids run to it, and the
         // locals' ids start past it.
@@ -1306,7 +1367,7 @@ impl Phases {
             no_data_mark: false,
         };
         // The window's root is a segment root: it may paint the window's
-        // background.
+        // background. Mount a zero-sized placeholder until `Unrooted::root`.
         let root = tree
             .mount(
                 None,
@@ -1315,14 +1376,14 @@ impl Phases {
                     overlay: false,
                     root: true,
                 }),
-                Box::new(root),
+                Box::new(NoRoot),
             )
             .expect("an empty table mounts a root");
         let text = config
             .text
             .as_ref()
             .map(|text| Box::new(text::WindowText::new(text)));
-        Self {
+        Unrooted(Self {
             rows: Rows::new(&changes),
             tree,
             edges: Edges::new(config.nodes, capacity),
@@ -1355,7 +1416,7 @@ impl Phases {
             input: dispatch::InputState::new(),
             text,
             config,
-        }
+        })
     }
 
     /// The window's change set: its off-thread cells are made against it.

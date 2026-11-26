@@ -1,5 +1,6 @@
 //! The UI core of a kui-core window: [`CoreWindow`].
 
+use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -501,24 +502,107 @@ struct Cover {
 #[cfg(feature = "testing")]
 pub(crate) type Tap = dyn FnMut(&FrameDelta) + Send;
 
+/// What a window's setup closure works with before the first frame: its
+/// [`Lease`] (via [`Deref`] / [`DerefMut`]) and its first [`Viewport`].
+///
+/// The window's viewport is set before the closure runs, so [`Lease::scale`]
+/// and [`Lease::text_mut`] already see the window's initial scale.
+pub struct SetupCx<'w> {
+    lease: Lease<'w>,
+    viewport: Viewport,
+    #[cfg(feature = "metrics")]
+    counts: Arc<WindowCounts>,
+    #[cfg(feature = "metrics")]
+    timings: Option<Arc<kui_host::metrics::window_timings::WindowTimings>>,
+    #[cfg(feature = "metrics")]
+    probe: Option<FrameProbe>,
+}
+
+impl<'w> Deref for SetupCx<'w> {
+    type Target = Lease<'w>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.lease
+    }
+}
+
+impl DerefMut for SetupCx<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.lease
+    }
+}
+
+impl SetupCx<'_> {
+    /// The window's initial viewport in device pixels and scale factor.
+    pub const fn viewport(&self) -> Viewport {
+        self.viewport
+    }
+
+    /// The window's counts, to read from another thread (`metrics`).
+    #[cfg(feature = "metrics")]
+    pub fn counts(&self) -> Arc<WindowCounts> {
+        Arc::clone(&self.counts)
+    }
+
+    /// Create and attach a frame-timings hub of `capacity` records for this
+    /// window (`metrics`), handed to the window loop before frame 1
+    /// ([`CoreWindow::attach_timings`]).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `capacity` is zero.
+    #[cfg(feature = "metrics")]
+    pub fn attach_timings(
+        &mut self,
+        capacity: usize,
+    ) -> Arc<kui_host::metrics::window_timings::WindowTimings> {
+        let timings = Arc::new(kui_host::metrics::window_timings::WindowTimings::new(
+            kui_host::window::WindowId::next(),
+            std::time::Duration::ZERO,
+            capacity,
+        ));
+        self.timings = Some(Arc::clone(&timings));
+        timings
+    }
+
+    /// Install UI-thread callbacks around each frame build and present
+    /// (`metrics`; [`CoreWindow::set_frame_probe`]).
+    #[cfg(feature = "metrics")]
+    pub fn set_frame_probe(&mut self, probe: FrameProbe) {
+        self.probe = Some(probe);
+    }
+}
+
 impl CoreWindow {
-    /// A window of `viewport`'s size with `config`, whose root node shows
-    /// `root`, whose cell writes wake `wake` (the window loop's slot) while
-    /// it is visible, and whose feeds wake it to ingest while it is covered:
-    /// an inbox's or latest map's data waiting ([`WakeReason::WAITING`]) and
-    /// an inbox filling up ([`WakeReason::FILLING`]). It draws with
-    /// `drawing` when it has one. Its first frame writes everything.
-    pub fn new(
+    /// A window of `viewport`'s size with `config`, whose root node shows the
+    /// body returned by `root`, whose cell writes wake `wake` (the window
+    /// loop's slot) while it is visible, and whose feeds wake it to ingest
+    /// while it is covered: an inbox's or latest map's data waiting
+    /// ([`WakeReason::WAITING`]) and an inbox filling up
+    /// ([`WakeReason::FILLING`]). It draws with `drawing` when it has one. Its
+    /// first frame writes everything.
+    ///
+    /// The initial viewport is set before `root` runs, so `cx.scale()` and
+    /// `cx.text_mut()` see the real scale during setup.
+    pub fn new<B: Body>(
         viewport: Viewport,
         wake: &Arc<WakeSlot>,
         config: Config,
-        root: impl Body,
+        root: impl FnOnce(&mut SetupCx<'_>) -> B,
         drawing: Option<Drawing>,
     ) -> Self {
         let delta = FrameDelta::with_capacity(delta_capacity(&config));
         let cover = Arc::new(Cover::default());
         let (paint_wake, feed_wake) = (Arc::clone(wake), Arc::clone(wake));
         let (paint_cover, feed_cover) = (Arc::clone(&cover), Arc::clone(&cover));
+        #[cfg(feature = "metrics")]
+        let counts = Arc::new(WindowCounts {
+            wake: Arc::clone(wake),
+            builds: std::sync::atomic::AtomicU64::new(0),
+            frames: std::sync::atomic::AtomicU64::new(0),
+            ingests: std::sync::atomic::AtomicU64::new(0),
+            replans: std::sync::atomic::AtomicU64::new(0),
+        });
         // Visible, a cell write is new paint until the scheduler reads the
         // demand class (`Phases::pending_class`), and a feed's wakes add
         // nothing: the frames take it. Covered, the scheduler ingests feed
@@ -532,7 +616,7 @@ impl CoreWindow {
         // clears the flag through `Changes::uncover`, so a write that races
         // it and still sees the cover set the summary before the exposure
         // frame's drain, which takes it (`set_occluded`).
-        let mut phases = Phases::with_feed(
+        let mut unrooted = Phases::unrooted(
             config,
             move || {
                 if !paint_cover.covered.load(Ordering::Relaxed) {
@@ -552,9 +636,29 @@ impl CoreWindow {
                     Feed::Filling => feed_wake.signal(WakeReason::FILLING),
                 }
             },
-            root,
         );
-        phases.set_viewport(viewport.width, viewport.height, viewport.scale);
+        unrooted.set_viewport(viewport.width, viewport.height, viewport.scale);
+        #[cfg(feature = "metrics")]
+        let (body, timings, probe) = {
+            let mut cx = SetupCx {
+                lease: unrooted.lease(),
+                viewport,
+                counts: Arc::clone(&counts),
+                timings: None,
+                probe: None,
+            };
+            let body = root(&mut cx);
+            (body, cx.timings, cx.probe)
+        };
+        #[cfg(not(feature = "metrics"))]
+        let body = {
+            let mut cx = SetupCx {
+                lease: unrooted.lease(),
+                viewport,
+            };
+            root(&mut cx)
+        };
+        let phases = unrooted.root(body);
         Self {
             phases,
             delta,
@@ -583,17 +687,11 @@ impl CoreWindow {
             #[cfg(feature = "metrics")]
             last_replanned_frame: None,
             #[cfg(feature = "metrics")]
-            counts: Arc::new(WindowCounts {
-                wake: Arc::clone(wake),
-                builds: std::sync::atomic::AtomicU64::new(0),
-                frames: std::sync::atomic::AtomicU64::new(0),
-                ingests: std::sync::atomic::AtomicU64::new(0),
-                replans: std::sync::atomic::AtomicU64::new(0),
-            }),
+            counts,
             #[cfg(feature = "metrics")]
-            timings: None,
+            timings,
             #[cfg(feature = "metrics")]
-            probe: None,
+            probe,
             #[cfg(feature = "testing")]
             overflows: 0,
             #[cfg(feature = "testing")]
@@ -610,10 +708,11 @@ impl CoreWindow {
     /// Create and attach a frame-timings hub of `capacity` records for this
     /// window (`metrics`).
     ///
-    /// Only [`crate::run`] (and `testing::Harness::with_setup` under
-    /// `testing`) consumes the attached hub via `take_timings` before starting
-    /// the window loop; calling `attach_timings` after the loop has already
-    /// started returns a detached hub that receives no commits.
+    /// Only [`crate::run`] (and `testing::Harness::with_root` under
+    /// `testing`) consumes the hub attached via [`SetupCx::attach_timings`]
+    /// (or this method) before starting the window loop; calling
+    /// `attach_timings` after the loop has already started returns a detached
+    /// hub that receives no commits.
     ///
     /// Recording allocates nothing after construction, and takes the hub's
     /// ring and histogram `parking_lot::Mutex` locks on each frame commit (with
@@ -1281,7 +1380,7 @@ mod tests {
             },
             &wake,
             Config::default(),
-            EmptyBody,
+            |_| EmptyBody,
             None,
         );
         let counts = core.counts();

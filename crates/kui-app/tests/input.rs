@@ -261,7 +261,7 @@ impl Core {
             viewport,
             &WakeSlot::new(),
             Config::default(),
-            Board::new(),
+            |_| Board::new(),
             None,
         );
         if let Some(calls) = calls {
@@ -848,7 +848,7 @@ fn occluded_input_is_dispatched_as_it_arrives() {
         viewport,
         &WakeSlot::new(),
         Config::default(),
-        Board::new(),
+        |_| Board::new(),
         None,
     )
     .with_occluded(true);

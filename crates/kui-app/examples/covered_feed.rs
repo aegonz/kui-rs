@@ -68,7 +68,7 @@ mod proof {
     use std::time::{Duration, Instant};
 
     use block2_06::RcBlock;
-    use kui_app::{CoreWindow, WindowCounts, WindowOptions, run};
+    use kui_app::{SetupCx, WindowCounts, WindowOptions, run};
     use kui_core::cells::Local;
     use kui_core::inbox::{Inbox, InboxTx, Merge, TryPushError};
     use kui_core::latest_map::{LatestMap, LatestMapTx};
@@ -204,7 +204,7 @@ mod proof {
     /// The root body: both charts' last bars, chart 0 above chart 1, each
     /// bar as high as its volume.
     struct View {
-        st: Option<StateId<Feed>>,
+        st: StateId<Feed>,
         shown: Arc<Shown>,
     }
 
@@ -215,10 +215,7 @@ mod proof {
         /// row scales them to device pixels); then it tells the driver
         /// what it shows.
         fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
-            let Some(st) = self.st else {
-                return;
-            };
-            let charts = rd.local(&rd.state(st).charts);
+            let charts = rd.local(&rd.state(self.st).charts);
             for (chart, bars) in charts.bars.iter().enumerate() {
                 let base = 260.0 + 260.0 * chart as f32;
                 let color = Paint::Literal(BAR_COLORS[chart]);
@@ -768,52 +765,46 @@ mod proof {
         };
         let view_shown = Arc::clone(&shown);
         let driver_status = Arc::clone(&status);
-        let opened = run(
-            options,
-            move |_viewport| View {
-                st: None,
+        let opened = run(options, move |cx: &mut SetupCx<'_>| {
+            let (inbox, trades) = Inbox::new(cx.changes(), CAPACITY, SameBar);
+            let (map, snapshots) = LatestMap::new(cx.changes(), 2, Snapshot::default());
+            let counts = cx.counts();
+            let st = cx.insert_state(|cx| Feed {
+                charts: cx.local(Charts::default()),
+            });
+            cx.own_inbox(inbox, st, |feed: &mut Feed, marks, trade: &mut Trade| {
+                feed.charts.edit(marks, |charts| charts.trade(trade));
+            });
+            cx.own_latest_map(map, st, |feed: &mut Feed, marks, chart: u8, snapshot| {
+                feed.charts.edit(marks, |charts| {
+                    charts.snapshots[usize::from(chart)] = snapshot;
+                });
+            });
+            let driver = Driver {
+                counts,
+                shown,
+                status: driver_status,
+                trades,
+                snapshots,
+                rng: Rng(0x00A2_FEED | 1),
+                price: [10_000, 25_000],
+                seq: 0,
+                start: Instant::now(),
+                backlog: VecDeque::new(),
+                refused: 0,
+                sent: 0,
+                last: [Snapshot::default(); 2],
+                late: Duration::ZERO,
+            };
+            thread::Builder::new()
+                .name("covered-feed".to_owned())
+                .spawn(move || driver.run())
+                .expect("the driver thread");
+            View {
+                st,
                 shown: view_shown,
-            },
-            move |window: &mut CoreWindow| {
-                let (inbox, trades) = Inbox::new(window.changes(), CAPACITY, SameBar);
-                let (map, snapshots) = LatestMap::new(window.changes(), 2, Snapshot::default());
-                let root = window.root();
-                let counts = window.counts();
-                let mut lease = window.lease();
-                let st = lease.insert_state(|cx| Feed {
-                    charts: cx.local(Charts::default()),
-                });
-                lease.own_inbox(inbox, st, |feed: &mut Feed, marks, trade: &mut Trade| {
-                    feed.charts.edit(marks, |charts| charts.trade(trade));
-                });
-                lease.own_latest_map(map, st, |feed: &mut Feed, marks, chart: u8, snapshot| {
-                    feed.charts.edit(marks, |charts| {
-                        charts.snapshots[usize::from(chart)] = snapshot;
-                    });
-                });
-                lease.body_mut::<View>(root).expect("the view").st = Some(st);
-                let driver = Driver {
-                    counts,
-                    shown,
-                    status: driver_status,
-                    trades,
-                    snapshots,
-                    rng: Rng(0x00A2_FEED | 1),
-                    price: [10_000, 25_000],
-                    seq: 0,
-                    start: Instant::now(),
-                    backlog: VecDeque::new(),
-                    refused: 0,
-                    sent: 0,
-                    last: [Snapshot::default(); 2],
-                    late: Duration::ZERO,
-                };
-                thread::Builder::new()
-                    .name("covered-feed".to_owned())
-                    .spawn(move || driver.run())
-                    .expect("the driver thread");
-            },
-        );
+            }
+        });
         if let Err(error) = opened {
             eprintln!("covered_feed: {error}");
             return ExitCode::from(INVALID);

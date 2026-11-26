@@ -156,6 +156,11 @@ impl<C: Component> Root<C> {
         Self { component, look }
     }
 
+    /// The component this root shows.
+    pub const fn component(&self) -> &C {
+        &self.component
+    }
+
     /// The look its view starts from.
     pub const fn look(&self) -> Look {
         self.look

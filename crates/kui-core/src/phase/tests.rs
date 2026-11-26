@@ -2296,3 +2296,217 @@ fn full_glyph_slots_recover_once_and_never_loop() {
     );
     assert_eq!(phases.recheck_paint(), []);
 }
+
+fn assert_quad_deltas_equal(left: &FrameDelta, right: &FrameDelta) {
+    use kui_records::QuadRec;
+
+    assert_eq!(left.flags, right.flags);
+    assert_eq!(left.removed(), right.removed());
+    assert_eq!(left.order_edits(), right.order_edits());
+    assert_eq!(left.rekeys(), right.rekeys());
+    assert_eq!(left.rows(), right.rows());
+    assert_eq!(left.palette_writes().len(), right.palette_writes().len());
+    for (wl, wr) in left.palette_writes().iter().zip(right.palette_writes()) {
+        assert_eq!(wl.first, wr.first);
+        assert_eq!(wl.count, wr.count);
+        assert_eq!(left.palette_entries(wl), right.palette_entries(wr));
+    }
+    assert_eq!(left.segments().len(), right.segments().len());
+    for (sl, sr) in left.segments().iter().zip(right.segments()) {
+        assert_eq!(sl.id, sr.id);
+        assert_eq!(sl.layer, sr.layer);
+        assert_eq!(sl.root_row, sr.root_row);
+        assert_eq!(sl.order_key, sr.order_key);
+        let runs_l = left.runs_of(sl);
+        let runs_r = right.runs_of(sr);
+        assert_eq!(runs_l.len(), runs_r.len());
+        for (rl, rr) in runs_l.iter().zip(runs_r) {
+            assert_eq!(rl.kind, rr.kind);
+            assert_eq!(
+                left.run_records::<QuadRec>(rl),
+                right.run_records::<QuadRec>(rr)
+            );
+        }
+    }
+}
+
+/// R4 test 1: building the same scene through `Phases::unrooted` + state +
+/// `Unrooted::root` produces the exact same frame-1 delta and visit counts as
+/// `Phases::new(body_with_none)` + `body_mut` patch, and neither owes a second
+/// frame.
+#[test]
+fn unrooted_matches_new_plus_patch_on_frame_one() {
+    use kui_records::Paint;
+    use kui_types::Color;
+
+    crate::state! {
+        struct SceneState {
+            width: Local<f32>,
+        }
+    }
+
+    struct LeafBody;
+    impl Body for LeafBody {
+        fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+            cx.constraints().constrain(Size::new(20.0, 12.0))
+        }
+    }
+
+    struct SceneRoot {
+        st: Option<StateId<SceneState>>,
+        child: Option<NodeId>,
+    }
+
+    impl Body for SceneRoot {
+        fn build(&mut self, _rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+            if self.child.is_none() {
+                self.child = Some(
+                    cx.mount(
+                        Some(cx.node()),
+                        At::End,
+                        MountSpec::new(NodeKind::new(1)),
+                        LeafBody,
+                    )
+                    .expect("mount child"),
+                );
+            }
+        }
+
+        fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+            let Some(st) = self.st else {
+                return;
+            };
+            let width = *rd.local(&rd.state(st).width);
+            cx.fill_rect(
+                [0.0, 0.0, width, 24.0],
+                Paint::Literal(Color::rgb(40, 120, 200)),
+            );
+        }
+    }
+
+    let bg = PaletteEntry::from_color(Color::rgb(12, 34, 56));
+
+    // Path A: Phases::unrooted -> set_viewport -> state + flags + palette -> root(body).
+    let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
+    unrooted.set_viewport(320, 240, 2.0);
+    let direct_st = {
+        let mut lease = unrooted.lease();
+        let st = lease.insert_state(|cx| SceneState {
+            width: cx.local(80.0),
+        });
+        let root = lease.root();
+        lease
+            .set_flags(root, NodeFlags::POINTER)
+            .expect("pointer flag on unrooted root");
+        lease.set_palette(0, &[bg]).expect("palette write");
+        st
+    };
+    let mut direct_phases = unrooted.root(SceneRoot {
+        st: Some(direct_st),
+        child: None,
+    });
+
+    // Path B: Phases::new(SceneRoot { st: None }) -> set_viewport -> patch via body_mut.
+    let mut patched_phases = Phases::new(
+        Config::default(),
+        || {},
+        SceneRoot {
+            st: None,
+            child: None,
+        },
+    );
+    patched_phases.set_viewport(320, 240, 2.0);
+    let patched_st = {
+        let mut lease = patched_phases.lease();
+        let st = lease.insert_state(|cx| SceneState {
+            width: cx.local(80.0),
+        });
+        let root = lease.root();
+        lease
+            .set_flags(root, NodeFlags::POINTER)
+            .expect("pointer flag on root");
+        lease.set_palette(0, &[bg]).expect("palette write");
+        lease.body_mut::<SceneRoot>(root).expect("patched").st = Some(st);
+        st
+    };
+
+    let mut direct_delta = FrameDelta::new();
+    let mut patched_delta = FrameDelta::new();
+    let direct_first = direct_phases.frame(true, &mut direct_delta);
+    let patched_first = patched_phases.frame(true, &mut patched_delta);
+    assert!(direct_first.shown && patched_first.shown);
+    assert_eq!(direct_phases.visits(), patched_phases.visits());
+    assert!(
+        !direct_phases.wants_frame(),
+        "unrooted path owes no frame 2"
+    );
+    assert!(
+        !patched_phases.wants_frame(),
+        "patched path owes no frame 2"
+    );
+    assert!(!direct_delta.segments().is_empty(), "root body must paint");
+    assert_quad_deltas_equal(&direct_delta, &patched_delta);
+
+    // Frame 2: mutating the state cell repaints identically on both paths.
+    let _ = direct_phases
+        .lease()
+        .update(direct_st, |s, marks| s.width.set(marks, 144.0));
+    let _ = patched_phases
+        .lease()
+        .update(patched_st, |s, marks| s.width.set(marks, 144.0));
+    direct_delta.reset();
+    patched_delta.reset();
+    let direct_second = direct_phases.frame(false, &mut direct_delta);
+    let patched_second = patched_phases.frame(false, &mut patched_delta);
+    assert!(direct_second.shown && patched_second.shown);
+    assert_eq!(direct_phases.visits(), patched_phases.visits());
+    assert_quad_deltas_equal(&direct_delta, &patched_delta);
+}
+
+/// R4 test 2: inside `Unrooted::lease()`, `lease.root()` is already mounted,
+/// `set_flags(root, POINTER)` succeeds and survives `Unrooted::root(body)`,
+/// and `lease.body::<B>(root)` is `None` before and `Some` after.
+#[test]
+fn unrooted_setup_sees_mounted_root_flags_survive_and_body_swaps() {
+    struct Marker(u32);
+    impl Body for Marker {}
+
+    let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
+    let root = {
+        let mut lease = unrooted.lease();
+        let root = lease.root();
+        assert!(lease.nodes().contains(root), "root must be mounted");
+        assert!(
+            lease.body::<Marker>(root).is_none(),
+            "placeholder body must not downcast to Marker"
+        );
+        lease
+            .set_flags(root, NodeFlags::POINTER)
+            .expect("set_flags on unrooted root");
+        assert!(
+            lease
+                .nodes()
+                .node(root)
+                .expect("root node")
+                .flags()
+                .contains(NodeFlags::POINTER)
+        );
+        root
+    };
+    let phases = unrooted.root(Marker(0x5EED));
+    assert_eq!(phases.root(), root);
+    assert!(
+        phases
+            .nodes()
+            .node(root)
+            .expect("root node")
+            .flags()
+            .contains(NodeFlags::POINTER),
+        "flags set during setup must survive Unrooted::root"
+    );
+    assert_eq!(
+        phases.body::<Marker>(root).map(|m| m.0),
+        Some(0x5EED),
+        "installed root body must be readable after Unrooted::root"
+    );
+}

@@ -12,8 +12,7 @@ mod exit;
 
 use exit::{BAR_COLOR, BARS, BASE, BUTTON, Exit};
 use kui_app::testing::{Env, Harness};
-use kui_core::node::LaneBits;
-use kui_core::phase;
+use kui_core::phase::Config;
 
 /// The pixel at (`x`, `y`) points, as R, G, B, A.
 fn pixel(pixels: &[u8], env: Env, x: f32, y: f32) -> [u8; 4] {
@@ -38,15 +37,7 @@ fn drawn(harness: &Harness) -> Option<u32> {
 #[test]
 fn a_click_on_the_button_moves_every_bar_in_its_own_frame() {
     let env = Env::PANEL.with_pixels();
-    let mut harness = Harness::new(env, Exit::new());
-    let root = harness.root();
-    // The runner sets the scene up before its first frame, which paints
-    // it; the harness has drawn one already, so the paint runs again.
-    harness.edit(|lease| {
-        exit::setup(lease, root);
-        lease.dirty(root, LaneBits::from_bits(1 << phase::PAINT));
-    });
-    harness.steps(4);
+    let mut harness = Harness::with_root(env, Config::default(), |cx| Exit::new(cx));
     assert_eq!(drawn(&harness), Some(0));
     let before = harness.pixels();
     let [left, top, right, bottom] = BUTTON;

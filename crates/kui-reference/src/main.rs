@@ -3,17 +3,11 @@
 use std::process::ExitCode;
 
 use kui::prelude::*;
-use kui_reference::{options_system, root, setup};
+use kui_reference::{options_system, root};
 
 fn main() -> ExitCode {
     let (opts, styles) = options_system();
-    match run(
-        opts,
-        move |_viewport| root(styles),
-        |window| {
-            let _ = setup(window);
-        },
-    ) {
+    match run(opts, move |cx| root(cx, styles)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("kui-reference: {error}");

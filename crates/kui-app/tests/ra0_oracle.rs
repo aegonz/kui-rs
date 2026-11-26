@@ -34,8 +34,8 @@ use kui_text::testing::plex_sans;
 use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextStyle};
 use kui_types::Color;
 use kui_widgets::{
-    Button, Component, Divider, Elevation, Feel, FieldState, GridLayout, Label, Palette, Root,
-    Scheme, Scroll, ScrollState, Spacer, Surface, Text, TextField, Theme, Token, Ui,
+    Button, Component, Divider, Elevation, Feel, FieldState, GridLayout, Label, Palette, Scheme,
+    Scroll, ScrollState, Spacer, Surface, Text, TextField, Theme, Token, Ui,
 };
 
 const DECK: Color = Scheme::DARK_TITANIUM.layer_background();
@@ -96,18 +96,15 @@ kui_core::state! {
 
 #[derive(PartialEq)]
 struct SharpListScreen {
-    scroll: Option<StateId<ScrollState>>,
+    scroll: StateId<ScrollState>,
     style: StyleId,
 }
 
 impl Component for SharpListScreen {
     fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-        let Some(scroll) = self.scroll else {
-            return;
-        };
         ui.padding(EdgeInsets::all(24.0), |ui| {
             ui.sized(SizedBox::fixed(Size::new(360.0, 260.0)), |ui| {
-                ui.scroll(Scroll::new(scroll), |ui| {
+                ui.scroll(Scroll::new(self.scroll), |ui| {
                     ui.padding(EdgeInsets::symmetric(8.0, 6.0), |ui| {
                         ui.column(
                             Flex::column()
@@ -133,8 +130,8 @@ impl Component for SharpListScreen {
 /// 1:1 structural and styling mirror of `kui_reference::Reference`.
 #[derive(PartialEq)]
 struct FullRa0Scene {
-    form: Option<StateId<FormModel>>,
-    scroll: Option<StateId<ScrollState>>,
+    form: StateId<FormModel>,
+    scroll: StateId<ScrollState>,
     heading: StyleId,
     body: StyleId,
     value: StyleId,
@@ -220,9 +217,7 @@ impl FullRa0Scene {
 
 impl Component for FullRa0Scene {
     fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-        let (Some(form), Some(scroll)) = (self.form, self.scroll) else {
-            return;
-        };
+        let (form, scroll) = (self.form, self.scroll);
         ui.surface(Surface::deck().padding(EdgeInsets::all(16.0)), |ui| {
             ui.column(Flex::column().gap(14.0).cross(Cross::Stretch), |ui| {
                 ui.add(Label::text("KUI Reference - M1", self.heading));
@@ -348,31 +343,21 @@ fn verify_sharp_list_at_scale(scale: f32) {
     let mut declared = DeclaredStyles::new();
     let style = declared.declare(&TextStyle::default().font_size(14.0).max_lines(1));
     let cfg = Config::default().with_text(TextConfig::new(Arc::clone(&lib), declared));
-    let mut phases = Phases::new(
-        cfg,
-        || {},
-        Root::new(SharpListScreen {
-            scroll: None,
-            style,
-        }),
-    );
+    let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
     #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let (w_px, h_px) = ((420.0 * scale) as u32, (320.0 * scale) as u32);
-    phases.set_viewport(w_px, h_px, scale);
-    let scroll_st = {
-        let mut lease = phases.lease();
+    unrooted.set_viewport(w_px, h_px, scale);
+    let (themes, scroll_st) = {
+        let mut lease = unrooted.lease();
         let themes =
             Theme::new(Scheme::DARK_TITANIUM, Palette::PERSIMMON, Feel::RUBBER).install(&mut lease);
-        assert!(Root::<SharpListScreen>::set_look(&mut lease, themes.look()));
         let scroll_st = lease.insert_state(ScrollState::new);
-        let root_id = lease.root();
-        lease
-            .body_mut::<Root<SharpListScreen>>(root_id)
-            .unwrap()
-            .component
-            .scroll = Some(scroll_st);
-        scroll_st
+        (themes, scroll_st)
     };
+    let mut phases = unrooted.root(themes.root(SharpListScreen {
+        scroll: scroll_st,
+        style,
+    }));
 
     let mut rig = GpuRig::new(&lib, w_px, h_px, scale);
     let mut delta = FrameDelta::with_capacity(CAP);
@@ -534,40 +519,29 @@ fn verify_full_scene_at_scale(scale: f32) {
     let value = declared.declare(&TextStyle::default().font_size(16.0).bold().max_lines(1));
     let caption = declared.declare(&TextStyle::default().font_size(12.0).max_lines(1));
     let cfg = Config::default().with_text(TextConfig::new(Arc::clone(&lib), declared));
-    let mut phases = Phases::new(
-        cfg,
-        || {},
-        Root::new(FullRa0Scene {
-            form: None,
-            scroll: None,
-            heading,
-            body,
-            value,
-            caption,
-        }),
-    );
+    let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
     #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let (w_px, h_px) = ((1280.0 * scale) as u32, (800.0 * scale) as u32);
-    phases.set_viewport(w_px, h_px, scale);
-    let (form_st, scroll_st) = {
-        let mut lease = phases.lease();
+    unrooted.set_viewport(w_px, h_px, scale);
+    let (themes, form_st, scroll_st) = {
+        let mut lease = unrooted.lease();
         let themes =
             Theme::new(Scheme::DARK_TITANIUM, Palette::PERSIMMON, Feel::RUBBER).install(&mut lease);
-        assert!(Root::<FullRa0Scene>::set_look(&mut lease, themes.look()));
         let form_st = lease.insert_state(|cx| FormModel {
             symbol: FieldState::with_capacity(cx, 256),
             note: FieldState::with_capacity(cx, 256),
         });
         let scroll_st = lease.insert_state(ScrollState::new);
-        let root_id = lease.root();
-        let comp = &mut lease
-            .body_mut::<Root<FullRa0Scene>>(root_id)
-            .unwrap()
-            .component;
-        comp.form = Some(form_st);
-        comp.scroll = Some(scroll_st);
-        (form_st, scroll_st)
+        (themes, form_st, scroll_st)
     };
+    let mut phases = unrooted.root(themes.root(FullRa0Scene {
+        form: form_st,
+        scroll: scroll_st,
+        heading,
+        body,
+        value,
+        caption,
+    }));
 
     let mut rig = GpuRig::new(&lib, w_px, h_px, scale);
     let mut delta = FrameDelta::with_capacity(CAP);

@@ -411,7 +411,7 @@ mod proof {
     use std::time::{Duration, Instant};
 
     use block2_06::RcBlock;
-    use kui_app::{CoreWindow, FrameProbe, WindowCounts, WindowOptions, WindowTimings, run};
+    use kui_app::{FrameProbe, SetupCx, WindowCounts, WindowOptions, WindowTimings, run};
     use kui_core::cells::{Latest, LatestTx};
     use kui_core::phase::PAINT;
     use kui_counters::alloc::Snapshot;
@@ -420,7 +420,7 @@ mod proof {
     };
     use kui_render::regions::AllocRegion;
     use kui_types::Size;
-    use kui_widgets::{Feel, FeelId, Palette, Root, Scheme, Theme, Themes};
+    use kui_widgets::{Feel, FeelId, Palette, Scheme, Theme, Themes};
     use objc2_06::MainThreadMarker;
     use objc2_app_kit_03::{NSApplication, NSWindow};
     use objc2_foundation_03::NSOperationQueue;
@@ -1195,42 +1195,31 @@ mod proof {
         };
         let status = Arc::new(AtomicU8::new(INVALID));
         let driver_status = Arc::clone(&status);
-        let opened = run(
-            options,
-            |_viewport| Root::new(Board),
-            move |window: &mut CoreWindow| {
-                let counts = window.counts();
-                let timings = window.attach_timings(TIMINGS_RING);
-                let (wake_cell, trigger) = Latest::new(window.changes(), 0_u64);
-                let (themes, switch_feel): (Themes, FeelId) = {
-                    let mut lease = window.lease();
-                    lease.insert_state(|_| WakeCell { _seq: wake_cell });
-                    let themes = theme.install(&mut lease);
-                    assert!(
-                        Root::<Board>::set_look(&mut lease, themes.look()),
-                        "root accepts the theme look"
-                    );
-                    let switch_feel = themes.add_feel(&mut lease, &SWITCH);
-                    (themes, switch_feel)
-                };
+        let opened = run(options, move |cx: &mut SetupCx<'_>| {
+            let counts = cx.counts();
+            let timings = cx.attach_timings(TIMINGS_RING);
+            let (wake_cell, trigger) = Latest::new(cx.changes(), 0_u64);
+            cx.insert_state(|_| WakeCell { _seq: wake_cell });
+            let themes = theme.install(cx);
+            let switch_feel = themes.add_feel(&mut **cx, &SWITCH);
 
-                let shared = Arc::new(Shared::new());
-                window.set_frame_probe(make_probe(themes, switch_feel, Arc::clone(&shared)));
+            let shared = Arc::new(Shared::new());
+            cx.set_frame_probe(make_probe(themes, switch_feel, Arc::clone(&shared)));
 
-                let driver = Driver {
-                    counts,
-                    timings,
-                    shared,
-                    trigger,
-                    status: driver_status,
-                    ring_buf: Vec::with_capacity(TIMINGS_RING),
-                };
-                thread::Builder::new()
-                    .name("theme-switch-driver".to_owned())
-                    .spawn(move || driver.run())
-                    .expect("spawn theme-switch driver");
-            },
-        );
+            let driver = Driver {
+                counts,
+                timings,
+                shared,
+                trigger,
+                status: driver_status,
+                ring_buf: Vec::with_capacity(TIMINGS_RING),
+            };
+            thread::Builder::new()
+                .name("theme-switch-driver".to_owned())
+                .spawn(move || driver.run())
+                .expect("spawn theme-switch driver");
+            themes.root(Board)
+        });
         if let Err(error) = opened {
             eprintln!("theme_switch: {error}");
             return ExitCode::from(INVALID);

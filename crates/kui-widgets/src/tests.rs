@@ -1015,3 +1015,30 @@ fn a_refused_mount_names_nothing_in_release() {
     assert_eq!(crate::metrics::refusals() - before, 2, "no more");
     assert_eq!(w.children(column).len(), 2, "mounted");
 }
+
+#[test]
+fn themes_root_installs_theme_look_and_exposes_component() {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct Tag(u32);
+
+    impl Component for Tag {
+        fn view(&self, _rd: &Rd<'_, lane::Build>, _ui: &mut Ui<'_>) {}
+    }
+
+    let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
+    let themes = crate::Theme::new(
+        crate::Scheme::DARK_TITANIUM,
+        crate::Palette::PERSIMMON,
+        crate::Feel::RUBBER,
+    )
+    .install(&mut unrooted.lease());
+    let root = themes.root(Tag(42));
+    assert_eq!(root.look(), themes.look());
+    assert_ne!(root.look(), crate::Look::BARE);
+    assert_eq!(*root.component(), Tag(42));
+    let phases = unrooted.root(root);
+    assert_eq!(
+        phases.body::<Root<Tag>>(phases.root()).map(Root::component),
+        Some(&Tag(42))
+    );
+}
