@@ -28,6 +28,7 @@ pub mod bindings;
 mod color;
 mod dash;
 mod delta;
+mod emitter;
 pub mod f16;
 pub mod flags;
 mod fold;
@@ -51,6 +52,11 @@ pub use delta::{
     ARENA_BUDGET_BYTES, DeltaCapacity, DeltaFlags, FrameDelta, Layer, MixedRows, OrderEdit,
     PaletteRangeError, PaletteWrite, PresentTime, RangeWrite, Riders, RowWrite, Run, SegmentHeader,
     SegmentRecorder, SegmentWrite, SurfaceGeometry,
+};
+pub use emitter::{
+    BurstSpec, DEFAULT_AMBIENT_PERIOD_S, EMITTER_REBASE_INTERVAL_NS, EmitterBlend, EmitterCurve,
+    EmitterGlobals, EmitterKind, EmitterRec, EmitterShape, MAX_BURST_PARTICLES,
+    MIN_AMBIENT_PERIOD_S, RingSpec,
 };
 pub use fold::{FoldBudget, FoldReport};
 pub use footprint::{AA_PAD_PX, Footprint, GivenBounds, SNAP_PAD_PX};

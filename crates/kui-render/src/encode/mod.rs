@@ -51,7 +51,7 @@ use lists::{Lists, Patch};
 
 use crate::gpu::Pass;
 use crate::kinds::{Groups, Kinds, SLOTTED};
-use crate::store::{BARRIER, PRun, Rows, Store, changes_capacity};
+use crate::store::{BARRIER, EMITTER, PRun, Rows, Store, changes_capacity};
 use crate::upload::{Fence, Sink};
 
 /// The fewest records a direct unit holds by default: a segment's run of
@@ -717,16 +717,46 @@ impl Recorded {
     }
 }
 
-/// Build merged direct (`vs_direct`) draw items for overlay-band runs in
-/// painter's order. Reuses `out`'s allocation (0 steady-frame allocations).
+/// Build merged direct (`vs_direct`) and closed-form emitter draw items for
+/// overlay-band runs in painter's order at `planned_ns`. Expired, empty, or
+/// not-yet-started emitters are culled on the CPU. Reuses `out`'s allocation
+/// (0 steady-frame allocations). Returns whether any emitter item was emitted.
 ///
 /// `BARRIER` (`KindId::Effect`) runs are skipped: backdrop effects require an
 /// intermediate retained-target snapshot and are not supported in the overlay
 /// band.
-pub(crate) fn build_band_items(painter: &[PRun], out: &mut Vec<Item>) {
+pub(crate) fn build_band_items(
+    painter: &[PRun],
+    emitters: &[kui_records::EmitterRec],
+    planned_ns: u64,
+    out: &mut Vec<Item>,
+) -> bool {
     out.clear();
+    let mut has_emitters = false;
     for entry in painter {
         if entry.slot == BARRIER || entry.count == 0 {
+            continue;
+        }
+        if entry.slot == EMITTER {
+            for rec_idx in entry.first..entry.first + entry.count {
+                let Some(rec) = emitters.get(rec_idx as usize) else {
+                    continue;
+                };
+                if !rec.is_drawing_at(planned_ns) {
+                    continue;
+                }
+                let instances = rec.draw_instances();
+                if instances == 0 {
+                    continue;
+                }
+                has_emitters = true;
+                out.push(Item {
+                    slot: EMITTER,
+                    ordered: false,
+                    first: rec_idx << 6,
+                    count: instances,
+                });
+            }
             continue;
         }
         if let Some(last) = out.last_mut()
@@ -743,14 +773,56 @@ pub(crate) fn build_band_items(painter: &[PRun], out: &mut Vec<Item>) {
             count: entry.count,
         });
     }
+    has_emitters
 }
 
-/// Encode the overlay band's direct draws into an already-open render pass
-/// (right after the retained target composite triangle, in the same pass).
+/// Encode the overlay band's direct draws and closed-form emitter draws into
+/// an already-open render pass (right after the retained target composite
+/// triangle, in the same pass, preserving exact painter's order).
 #[cold]
 #[inline(never)]
 pub(crate) fn draw_band(pass: &mut Pass<'_>, items: &[Item], kinds: &Kinds, groups: &Groups) {
     let mut bound = Bound::default();
     let mut recorded = Recorded::default();
-    draw_items(pass, items, kinds, groups, 0, &mut bound, &mut recorded);
+    let emitter_key = (EMITTER, false);
+    for item in items {
+        if item.slot == EMITTER {
+            if let Some(emitter_group) = groups.emitter.as_ref() {
+                if bound.pipeline != Some(emitter_key) {
+                    pass.bind_at(
+                        &kinds.emitter,
+                        kui_records::bindings::emitter::GROUP,
+                        emitter_group,
+                    );
+                    bound.pipeline = Some(emitter_key);
+                    bound.slotted = false;
+                    #[cfg(any(test, feature = "testing"))]
+                    {
+                        bound.groups = 1;
+                    }
+                }
+                pass.draw_strips(item.first..item.first + item.count);
+                recorded.draws += 1;
+                recorded.instances += item.count;
+            }
+            continue;
+        }
+        if bound.pipeline == Some(emitter_key) {
+            // Re-entering retained-kind pipelines: group 0 held `groups.emitter`.
+            bound.pipeline = None;
+            #[cfg(any(test, feature = "testing"))]
+            {
+                bound.groups = 0;
+            }
+        }
+        draw_items(
+            pass,
+            std::slice::from_ref(item),
+            kinds,
+            groups,
+            0,
+            &mut bound,
+            &mut recorded,
+        );
+    }
 }

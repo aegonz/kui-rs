@@ -66,6 +66,27 @@ pub const SPRITE_RGBA: u32 = 1 << 8;
 /// Sprite: set for linear filtering, clear for nearest.
 pub const SPRITE_LINEAR: u32 = 1 << 9;
 
+/// Emitter: geometry kind, bits 8-9 (see [`crate::EmitterKind`]).
+pub const EMITTER_KIND_SHIFT: u32 = 8;
+/// Emitter: mask of the kind bits.
+pub const EMITTER_KIND_MASK: u32 = 0b11 << EMITTER_KIND_SHIFT;
+/// Emitter: set for additive blending (alpha-0 output), clear for source-over.
+pub const EMITTER_ADD: u32 = 1 << 10;
+/// Emitter: set for velocity-aligned sparks, clear for discs (`Burst` only).
+pub const EMITTER_SPARK: u32 = 1 << 11;
+/// Emitter: fade curve code, bits 12-13 (see [`crate::EmitterCurve`]).
+pub const EMITTER_FADE_SHIFT: u32 = 12;
+/// Emitter: mask of the fade curve bits.
+pub const EMITTER_FADE_MASK: u32 = 0b11 << EMITTER_FADE_SHIFT;
+/// Emitter: ease curve code, bits 14-15 (`Ring` radius interpolation).
+pub const EMITTER_EASE_SHIFT: u32 = 14;
+/// Emitter: mask of the ease curve bits.
+pub const EMITTER_EASE_MASK: u32 = 0b11 << EMITTER_EASE_SHIFT;
+/// Emitter: palette slot index, bits 16-31 (palette references only, no literals).
+pub const EMITTER_PALETTE_SHIFT: u32 = 16;
+/// Emitter: mask of the palette slot bits.
+pub const EMITTER_PALETTE_MASK: u32 = 0xFFFF << EMITTER_PALETTE_SHIFT;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -85,7 +106,7 @@ mod tests {
         assert_eq!(SETTABLE & (LIT0 | LIT1 | COMMON_RESERVED), 0);
         // Each kind's own fields are disjoint from each other and from the
         // common byte.
-        let kinds: [&[u32]; 3] = [
+        let kinds: [&[u32]; 4] = [
             &[
                 QUAD_VARIANT_MASK,
                 QUAD_AUX_LITERAL,
@@ -94,6 +115,14 @@ mod tests {
             ],
             &[LINE_CAP_MASK, LINE_DASH_MASK],
             &[SPRITE_RGBA, SPRITE_LINEAR],
+            &[
+                EMITTER_KIND_MASK,
+                EMITTER_ADD,
+                EMITTER_SPARK,
+                EMITTER_FADE_MASK,
+                EMITTER_EASE_MASK,
+                EMITTER_PALETTE_MASK,
+            ],
         ];
         for fields in kinds {
             let mut kind = 0;

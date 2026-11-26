@@ -34,6 +34,16 @@ const LINE_DASH_SHIFT: u32 = 16u;
 const LINE_DASH_MASK: u32 = 0xff0000u;
 const SPRITE_RGBA: u32 = 0x100u;
 const SPRITE_LINEAR: u32 = 0x200u;
+const EMITTER_KIND_SHIFT: u32 = 8u;
+const EMITTER_KIND_MASK: u32 = 0x300u;
+const EMITTER_ADD: u32 = 0x400u;
+const EMITTER_SPARK: u32 = 0x800u;
+const EMITTER_FADE_SHIFT: u32 = 12u;
+const EMITTER_FADE_MASK: u32 = 0x3000u;
+const EMITTER_EASE_SHIFT: u32 = 14u;
+const EMITTER_EASE_MASK: u32 = 0xc000u;
+const EMITTER_PALETTE_SHIFT: u32 = 16u;
+const EMITTER_PALETTE_MASK: u32 = 0xffff0000u;
 const PAINT_SLOT_MASK: u32 = 0xffffu;
 const PAINT_ALPHA_SHIFT: u32 = 16u;
 "
@@ -133,6 +143,32 @@ macro_rules! series_draw_wgsl {
     reserved: u32,
     row: u32,
     flags: u32,
+}
+"
+    };
+}
+
+macro_rules! emitter_wgsl {
+    () => {
+        "struct EmitterRec {
+    @align(16) anchor: vec2<f32>,
+    start_ns: vec2<u32>,
+    p0: vec4<f32>,
+    p1: vec4<f32>,
+    seed: u32,
+    timing: u32,
+    row: u32,
+    flags: u32,
+}
+"
+    };
+}
+
+macro_rules! emitter_globals_wgsl {
+    () => {
+        "struct EmitterGlobals {
+    @align(16) planned_ns: vec2<u32>,
+    pad: vec2<u32>,
 }
 "
     };
@@ -251,6 +287,23 @@ const BINDING_COMPOSITE_SOURCE: u32 = 0u;
     };
 }
 
+macro_rules! emitter_bindings_wgsl {
+    () => {
+        "const KUI_EMITTER_GROUP: u32 = 0u;
+const BINDING_EMITTER_GLOBALS: u32 = 0u;
+const BINDING_EMITTER_ROWS: u32 = 1u;
+const BINDING_EMITTER_PALETTE: u32 = 2u;
+const BINDING_EMITTER_RECS: u32 = 3u;
+const BINDING_EMITTER_TIME: u32 = 4u;
+@group(KUI_EMITTER_GROUP) @binding(BINDING_EMITTER_GLOBALS) var<uniform> kui_globals: FrameGlobals;
+@group(KUI_EMITTER_GROUP) @binding(BINDING_EMITTER_ROWS) var<storage, read> kui_rows: array<RowResolved>;
+@group(KUI_EMITTER_GROUP) @binding(BINDING_EMITTER_PALETTE) var<storage, read> kui_palette: array<PaletteEntry>;
+@group(KUI_EMITTER_GROUP) @binding(BINDING_EMITTER_RECS) var<storage, read> kui_emitters: array<EmitterRec>;
+@group(KUI_EMITTER_GROUP) @binding(BINDING_EMITTER_TIME) var<uniform> kui_emitter_time: EmitterGlobals;
+"
+    };
+}
+
 /// The flag bits and colour-word fields as WGSL constants.
 pub const RECORD_FLAGS_WGSL: &str = flags_wgsl!();
 /// `struct QuadRec`.
@@ -267,6 +320,10 @@ pub const IMAGE_REC_WGSL: &str = image_wgsl!();
 pub const EFFECT_REC_WGSL: &str = effect_wgsl!();
 /// `struct SeriesDrawRec`.
 pub const SERIES_DRAW_REC_WGSL: &str = series_draw_wgsl!();
+/// `struct EmitterRec`.
+pub const EMITTER_REC_WGSL: &str = emitter_wgsl!();
+/// `struct EmitterGlobals`.
+pub const EMITTER_GLOBALS_WGSL: &str = emitter_globals_wgsl!();
 /// `struct RowResolved`.
 pub const ROW_RESOLVED_WGSL: &str = row_resolved_wgsl!();
 /// `struct PaletteEntry`.
@@ -297,6 +354,10 @@ pub const BINDINGS_WGSL: &str = bindings_wgsl!();
 /// it; it needs nothing before it.
 pub const COMPOSITE_WGSL: &str = composite_wgsl!();
 
+/// The overlay-band emitter pipeline's binding numbers and typed bindings
+/// ([`crate::bindings::emitter`]). Needs [`RECORDS_WGSL`] before it.
+pub const EMITTER_BINDINGS_WGSL: &str = emitter_bindings_wgsl!();
+
 /// The flag constants and every struct, in one string.
 pub const RECORDS_WGSL: &str = concat!(
     flags_wgsl!(),
@@ -307,6 +368,8 @@ pub const RECORDS_WGSL: &str = concat!(
     image_wgsl!(),
     effect_wgsl!(),
     series_draw_wgsl!(),
+    emitter_wgsl!(),
+    emitter_globals_wgsl!(),
     row_resolved_wgsl!(),
     palette_entry_wgsl!(),
     dash_entry_wgsl!(),
@@ -314,7 +377,7 @@ pub const RECORDS_WGSL: &str = concat!(
     frame_globals_wgsl!(),
 );
 
-/// [`RECORDS_WGSL`] then [`BINDINGS_WGSL`]: what every kind's shader
+/// [`RECORDS_WGSL`] then [`BINDINGS_WGSL`]: what every retained kind's shader
 /// starts with.
 pub const PRELUDE_WGSL: &str = concat!(
     flags_wgsl!(),
@@ -325,10 +388,33 @@ pub const PRELUDE_WGSL: &str = concat!(
     image_wgsl!(),
     effect_wgsl!(),
     series_draw_wgsl!(),
+    emitter_wgsl!(),
+    emitter_globals_wgsl!(),
     row_resolved_wgsl!(),
     palette_entry_wgsl!(),
     dash_entry_wgsl!(),
     slot_entry_wgsl!(),
     frame_globals_wgsl!(),
     bindings_wgsl!(),
+);
+
+/// [`RECORDS_WGSL`] then [`EMITTER_BINDINGS_WGSL`]: what the overlay-band
+/// emitter shader starts with.
+pub const EMITTER_PRELUDE_WGSL: &str = concat!(
+    flags_wgsl!(),
+    quad_wgsl!(),
+    line_wgsl!(),
+    glyph_wgsl!(),
+    sprite_wgsl!(),
+    image_wgsl!(),
+    effect_wgsl!(),
+    series_draw_wgsl!(),
+    emitter_wgsl!(),
+    emitter_globals_wgsl!(),
+    row_resolved_wgsl!(),
+    palette_entry_wgsl!(),
+    dash_entry_wgsl!(),
+    slot_entry_wgsl!(),
+    frame_globals_wgsl!(),
+    emitter_bindings_wgsl!(),
 );

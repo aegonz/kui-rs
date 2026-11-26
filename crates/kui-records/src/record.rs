@@ -22,6 +22,8 @@ pub enum KindId {
     Effect = 5,
     /// [`crate::SeriesDrawRec`]: one draw of a series range.
     SeriesDraw = 6,
+    /// [`crate::EmitterRec`]: closed-form overlay-band burst or ring emitter.
+    Emitter = 7,
 }
 
 impl KindId {
@@ -30,7 +32,7 @@ impl KindId {
     pub const CAPACITY: usize = 16;
 
     /// Every kind defined so far, in id order.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Quad,
         Self::Line,
         Self::Glyph,
@@ -38,12 +40,15 @@ impl KindId {
         Self::Image,
         Self::Effect,
         Self::SeriesDraw,
+        Self::Emitter,
     ];
 
     /// The size in bytes of one record of this kind.
+    #[inline]
     pub const fn record_size(self) -> usize {
         match self {
             Self::Quad | Self::Image => 48,
+            Self::Emitter => 64,
             Self::Line | Self::Glyph | Self::Sprite | Self::Effect | Self::SeriesDraw => 32,
         }
     }
@@ -96,3 +101,4 @@ record_kind!(crate::SpriteRec, Sprite);
 record_kind!(crate::ImageRec, Image);
 record_kind!(crate::EffectRec, Effect);
 record_kind!(crate::SeriesDrawRec, SeriesDraw);
+record_kind!(crate::EmitterRec, Emitter);

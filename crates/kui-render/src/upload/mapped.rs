@@ -136,6 +136,7 @@ pub(crate) struct MappedWindow<'a> {
 impl MappedWindow<'_> {
     /// Copy `bytes` to `offset`; `false` (nothing written) when the range
     /// passes the slab's end.
+    #[inline]
     pub(crate) fn write(&mut self, offset: u64, bytes: &[u8]) -> bool {
         let fits = offset
             .checked_add(bytes.len() as u64)
@@ -202,6 +203,7 @@ mod elsewhere {
     pub(crate) struct MappedWindow<'a>(Infallible, PhantomData<&'a mut ()>);
 
     impl MappedWindow<'_> {
+        #[inline]
         pub(crate) fn write(&mut self, _offset: u64, _bytes: &[u8]) -> bool {
             match self.0 {}
         }

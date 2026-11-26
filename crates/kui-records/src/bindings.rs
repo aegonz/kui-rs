@@ -82,6 +82,25 @@ pub mod composite {
     pub const SOURCE: u32 = 0;
 }
 
+/// The overlay-band emitter pipeline's bind group, apart from the retained
+/// kinds' main/slotted groups so retained binding counts stay unchanged.
+///
+/// Its numbers and typed declarations live in [`crate::wgsl::EMITTER_BINDINGS_WGSL`].
+pub mod emitter {
+    /// The emitter pipeline's single bind group.
+    pub const GROUP: u32 = 0;
+    /// Frame globals uniform ([`crate::FrameGlobals`]).
+    pub const GLOBALS: u32 = 0;
+    /// Resolved property rows ([`crate::RowResolved`]).
+    pub const ROWS: u32 = 1;
+    /// Palette entries ([`crate::PaletteEntry`]).
+    pub const PALETTE: u32 = 2;
+    /// Emitter record slab ([`crate::EmitterRec`]).
+    pub const EMITTERS: u32 = 3;
+    /// Planned-time uniform ([`crate::EmitterGlobals`]).
+    pub const TIME: u32 = 4;
+}
+
 /// The vertex entry point that reads `slab[order[instance_index]]`.
 pub const VS_ORDERED: &str = "vs_ordered";
 /// The vertex entry point that reads `slab[instance_index]`, for big
