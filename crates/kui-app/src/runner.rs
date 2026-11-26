@@ -61,7 +61,7 @@ use kui_host::app::translate::InputTranslator;
 use kui_host::app::ui_thread::{UI_THREAD_EXIT_TIMEOUT, UiThread, UiThreadExit, UiThreadHandle};
 use kui_host::app::vsync_select::{DisplayFollower, WindowVsync, window_vsync_source};
 use kui_host::app::wake::WakeSlot;
-use kui_host::app::window_loop::{WindowLoop, WindowLoopParts};
+use kui_host::app::window_loop::{Present, UiCore, WindowLoop, WindowLoopParts};
 use kui_host::event::{
     QueueWaker, TrySendError, WindowEvent as HostEvent, WindowEventTx, WindowGeometry,
     create_window_channel,
@@ -479,9 +479,7 @@ impl App {
         core.phases_mut().release_text();
         let proxy = self.proxy.clone();
         let died = self.proxy.clone();
-        #[cfg(feature = "metrics")]
-        let timings = core.take_timings();
-        let window_loop = WindowLoop::new(WindowLoopParts {
+        let window_loop = make_window_loop(WindowLoopParts {
             core,
             presenter: surface,
             wake,
@@ -492,11 +490,6 @@ impl App {
             display,
             max_drawable_px,
         });
-        #[cfg(feature = "metrics")]
-        let window_loop = match timings {
-            Some(timings) => window_loop.with_timings(timings),
-            None => window_loop,
-        };
         let thread = window_loop
             .spawn(UiThread {
                 name: format!("kui-ui-{}", u64::from(window.id())),
@@ -752,6 +745,26 @@ impl ApplicationHandler<Notice> for App {
     }
 }
 
+/// Build `WindowLoop` from `parts`, handing any timings hub attached via
+/// [`CoreWindow::attach_timings`] to [`WindowLoop::with_timings`].
+fn make_window_loop<P>(parts: WindowLoopParts<CoreWindow, P>) -> WindowLoop<CoreWindow, P>
+where
+    P: Present,
+    CoreWindow: UiCore<P::Target>,
+{
+    #[cfg(feature = "metrics")]
+    let mut parts = parts;
+    #[cfg(feature = "metrics")]
+    let timings = parts.core.take_timings();
+    let window_loop = WindowLoop::new(parts);
+    #[cfg(feature = "metrics")]
+    let window_loop = match timings {
+        Some(timings) => window_loop.with_timings(timings),
+        None => window_loop,
+    };
+    window_loop
+}
+
 /// The renderer a window of `options` opens with: its capacities raised
 /// to hold its phases' nodes and rows.
 fn renderer(options: &WindowOptions) -> WindowConfig {
@@ -966,5 +979,107 @@ mod tests {
                 scale: 2.0,
             }
         );
+    }
+
+    /// R7: `make_window_loop` (used by `App::open`) forwards an attached
+    /// `CoreWindow::attach_timings` hub to `WindowLoop::with_timings` so
+    /// presented frames commit into the ring.
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn an_attached_timings_hub_receives_committed_frames_from_make_window_loop() {
+        use kui_frame::SlotOutcome;
+        use kui_frame::link_thread::LinkControl;
+        use kui_frame::timings::{FrameOutcome, timing_epoch};
+        use kui_host::app::window_loop::Iteration;
+        use kui_host::graphics::gpu_completion::{FrameGpuCost, GpuCostSample};
+        use kui_host::graphics::surface::{DrawablePresented, Presentation};
+
+        struct EmptyBody;
+        impl Body for EmptyBody {}
+
+        struct NoopLink;
+        impl LinkControl for NoopLink {
+            fn start(&self) {}
+            fn stop(&self) {}
+            fn arm_deadline(&self, _at: Instant) {}
+            fn disarm_deadline(&self) {}
+            fn set_period(&self, _period: Duration) {}
+        }
+
+        struct FakePresent;
+        impl Present for FakePresent {
+            type Target = ();
+            fn acquire(&mut self) -> Result<(), SlotOutcome> {
+                Ok(())
+            }
+            fn present(
+                &mut self,
+                _frame_id: Option<u64>,
+                _call_at: Option<Instant>,
+                encode: impl FnOnce(&mut ()),
+            ) -> Result<Presentation, SlotOutcome> {
+                encode(&mut ());
+                let now = Instant::now();
+                Ok(Presentation {
+                    encoded: now,
+                    submitted: now,
+                    ready: now,
+                    present_called: now,
+                    drawable_id: Some(1),
+                    gpu_cost: GpuCostSample::Unmeasured,
+                    gpu_newest: None,
+                })
+            }
+            fn drop_acquired(&mut self) {}
+            fn resize(&mut self, _width: u32, _height: u32) {}
+            fn frame_latency(&self) -> u32 {
+                1
+            }
+            fn gpu_done(&self) -> &[FrameGpuCost] {
+                &[]
+            }
+            fn drain_presented(&mut self, _each: impl FnMut(DrawablePresented)) {}
+        }
+
+        timing_epoch();
+        let wake = WakeSlot::new();
+        let (_events_tx, events_rx) =
+            create_window_channel(Arc::clone(&wake) as Arc<dyn QueueWaker>);
+        let mut core = CoreWindow::new(
+            Viewport {
+                width: 800,
+                height: 600,
+                scale: 1.0,
+            },
+            &wake,
+            Config::default(),
+            EmptyBody,
+            None,
+        );
+        let timings = core.attach_timings(16);
+        let mut window_loop = make_window_loop(WindowLoopParts {
+            core,
+            presenter: FakePresent,
+            wake,
+            events: events_rx,
+            link: Box::new(NoopLink),
+            period: Duration::from_millis(16),
+            occluded: false,
+            display: None,
+            max_drawable_px: None,
+        });
+
+        for _ in 0..8 {
+            if window_loop.iterate() == Iteration::Park {
+                break;
+            }
+        }
+        assert!(
+            timings.ring().total_committed() >= 1,
+            "make_window_loop must wire attached timings hub into WindowLoop::with_timings"
+        );
+        let mut records = Vec::new();
+        timings.ring().latest(4, &mut records);
+        assert_eq!(records[0].outcome, FrameOutcome::Submitted);
     }
 }

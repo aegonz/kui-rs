@@ -19,8 +19,9 @@ workspace = true
 # incremental oracle, the bundled font and a drawing window's glyph counts.
 testing = ["kui-host/testing", "dep:kui-counters", "kui-text/testing", "kui-render/testing", "dep:bytemuck"]
 # Frame-timing records in the harness's own timings hub (kui-host's
-# `metrics`), and a window's counts for other threads (`WindowCounts`: its
-# loop's wakes, frames and ingest steps).
+# `metrics`), a window's counts for other threads (`WindowCounts`: its
+# loop's wakes, builds, frames, ingests and replans), and on-screen
+# measurement hooks (`CoreWindow::attach_timings`, `CoreWindow::set_frame_probe`).
 metrics = ["kui-host/metrics"]
 
 [dependencies]
@@ -51,7 +52,10 @@ bytemuck = { workspace = true, optional = true }
 # The tests run the harness.
 kui-app = { path = ".", features = ["testing"] }
 # The theme_switch window proof example (F-397) counts steady-frame
-# allocations with `metrics` alone (no `testing` feature).
+# allocations. Because Cargo unifies `[dev-dependencies]` across all dev
+# targets (tests and examples), building `--example theme_switch --features
+# metrics` also enables `kui-app/testing`, `kui-core/mutants`,
+# `kui-render/testing`, and `kui-host/testing`.
 kui-counters.workspace = true
 # The oracle's own tests plant bugs on the table they check. Only this
 # dev-dependency may turn `mutants` on (kui-core's `tests/dependency_gate.rs`).

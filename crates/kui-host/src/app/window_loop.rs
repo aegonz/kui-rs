@@ -1117,6 +1117,10 @@ where
         self.core.presented_call(&record);
         #[cfg(feature = "metrics")]
         if let Some(timings) = &self.timings {
+            for done in self.presenter.gpu_done() {
+                let gpu_ns = u64::try_from(done.cost.as_nanos()).unwrap_or(u64::MAX);
+                timings.ring().amend_gpu(done.frame_id, gpu_ns);
+            }
             timings.commit_frame(record);
         }
         // The burst's eighth present call: the display's drawables come
@@ -3188,6 +3192,40 @@ mod tests {
         timings.ring().latest(8, &mut records);
         let ids: Vec<u64> = records.iter().map(|record| record.frame_id).collect();
         assert_eq!(ids, [1, 2, 3]);
+    }
+
+    /// With `metrics`, GPU completion timings reported by a later present
+    /// amend the earlier frame's [`FrameTimings::gpu_cost_ns`] in the hub.
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn gpu_done_amends_earlier_frame_gpu_cost_in_window_timings() {
+        use crate::metrics::window_timings::WindowTimings;
+        use crate::window::WindowId;
+
+        let timings = Arc::new(WindowTimings::new(WindowId::next(), PERIOD, 16));
+        let mut rig = Rig::with(false, Some(DELL), |window_loop| {
+            window_loop.with_timings(Arc::clone(&timings))
+        });
+        rig.settle();
+        let mut done = GpuDone::EMPTY;
+        done.push(FrameGpuCost {
+            frame_id: 1,
+            cost: Duration::from_micros(450),
+        });
+        rig.window_loop.presenter.gpu_done = done;
+        rig.paced_frame(1.0);
+        let mut records = Vec::new();
+        timings.ring().latest(8, &mut records);
+        let frame_one = records
+            .iter()
+            .find(|r| r.frame_id == 1)
+            .expect("frame 1 committed");
+        assert_eq!(frame_one.gpu_cost_ns, Some(450_000));
+        let frame_two = records
+            .iter()
+            .find(|r| r.frame_id == 2)
+            .expect("frame 2 committed");
+        assert_eq!(frame_two.gpu_cost_ns, None);
     }
 
     /// The loop ends when the window's channel closes, or on `SHUTDOWN`,

@@ -22,10 +22,11 @@
 //! incremental oracle run on it.
 //!
 //! With the `metrics` feature, `WindowCounts` reads a window's loop wakes,
-//! frames and ingest steps from another thread while it runs on screen
-//! (the `covered_feed` example), and `CoreWindow::attach_timings` plus
-//! `CoreWindow::set_frame_probe` expose per-frame `WindowTimings` and
-//! UI-thread build hooks (the `theme_switch` example).
+//! builds, frames, ingest steps and pacer replans from another thread while
+//! it runs on screen (the `covered_feed` example), and
+//! `CoreWindow::attach_timings` plus `CoreWindow::set_frame_probe` expose
+//! per-frame `WindowTimings` and UI-thread build/present hooks (the
+//! `theme_switch` example).
 //!
 //! kui-core and kui-host name no part of this crate
 //! (kui-core's `tests/dependency_gate.rs`).
@@ -40,7 +41,7 @@ pub use drawing::{Drawable, Drawing};
 pub use kui_host::metrics::window_timings::WindowTimings;
 pub use runner::{RunError, WindowOptions, run};
 #[cfg(feature = "metrics")]
-pub use window::{AfterBuildFn, BeforeBuildFn, FrameProbe, WindowCounts};
+pub use window::{AfterBuildFn, AfterPresentFn, BeforeBuildFn, FrameProbe, WindowCounts};
 pub use window::{CoreWindow, RESYNC_ASKS, Viewport, delta_capacity, renderer_config};
 
 #[cfg(feature = "testing")]

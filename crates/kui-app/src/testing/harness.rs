@@ -171,6 +171,10 @@ impl Harness {
     /// [`Self::with_config`], running `setup` once on the window before its
     /// first frame settles (as [`crate::run`] runs its setup callback).
     ///
+    /// Under `metrics`, any hub attached inside `setup` via
+    /// [`CoreWindow::attach_timings`] is handed to the headless loop instead
+    /// of creating a fresh default hub.
+    ///
     /// # Panics
     ///
     /// As [`Self::new`].
@@ -239,6 +243,8 @@ impl Harness {
                 env.max_drawable_px,
             )
         });
+        #[cfg(feature = "metrics")]
+        let mut attached_timings = None;
         let driver = HeadlessLoop::with_core(env.period, |wake| {
             let mut drawing = drawing;
             if let Some(drawing) = &mut drawing {
@@ -255,16 +261,23 @@ impl Harness {
             if let Some(tap) = tap {
                 core.tap(tap);
             }
+            #[cfg(feature = "metrics")]
+            {
+                attached_timings = core.take_timings();
+            }
             core
         })
         .with_max_drawable_px(env.max_drawable_px);
-        // The harness's own hub, never registered: no report reads it.
+        // The harness's own hub (or one attached in `setup`), never registered:
+        // no report reads it.
         #[cfg(feature = "metrics")]
-        let timings = std::sync::Arc::new(kui_host::metrics::window_timings::WindowTimings::new(
-            kui_host::window::WindowId::next(),
-            env.period,
-            TIMINGS_RING,
-        ));
+        let timings = attached_timings.unwrap_or_else(|| {
+            std::sync::Arc::new(kui_host::metrics::window_timings::WindowTimings::new(
+                kui_host::window::WindowId::next(),
+                env.period,
+                TIMINGS_RING,
+            ))
+        });
         #[cfg(feature = "metrics")]
         let driver = driver.with_timings(std::sync::Arc::clone(&timings));
         let mut harness = Self {

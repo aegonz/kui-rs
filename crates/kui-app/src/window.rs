@@ -9,6 +9,10 @@ use kui_core::input::{self, Input, Pending, Point, Stamp, Text, WheelPhase};
 use kui_core::node::{NodeId, NodeTable};
 use kui_core::phase::{Body, Config, Lease, Phases};
 use kui_core::visits::Visits;
+#[cfg(feature = "metrics")]
+use kui_frame::PaceStart;
+#[cfg(feature = "metrics")]
+use kui_frame::timings::stamp_ns;
 use kui_frame::timings::{FrameTimings, FullRenderReason, RenderOutcome};
 use kui_frame::{ControlFlow, SlotOutcome};
 use kui_host::app::host_calls::{HostCallCell, HostCalls};
@@ -124,13 +128,19 @@ pub struct CoreWindow {
     /// Present calls made (`metrics`).
     #[cfg(feature = "metrics")]
     presents: u64,
+    /// Pacer replans received (`metrics`).
+    #[cfg(feature = "metrics")]
+    replans: u64,
+    /// Most recent frame id moved by the pacer (`metrics`).
+    #[cfg(feature = "metrics")]
+    last_replanned_frame: Option<u64>,
     /// The counts other threads read (`metrics`).
     #[cfg(feature = "metrics")]
     counts: Arc<WindowCounts>,
     /// Per-frame timings hub handed to `WindowLoop::with_timings` (`metrics`).
     #[cfg(feature = "metrics")]
     timings: Option<Arc<kui_host::metrics::window_timings::WindowTimings>>,
-    /// UI-thread hooks around [`UiCore::build`] (`metrics`).
+    /// UI-thread hooks around [`UiCore::build`] and [`UiCore::presented_call`] (`metrics`).
     #[cfg(feature = "metrics")]
     probe: Option<FrameProbe>,
     /// Frames whose delta is marked overflowed after publish, as a fold
@@ -145,10 +155,10 @@ pub struct CoreWindow {
 
 /// A window's counts, read from any thread while it runs (`metrics`).
 ///
-/// Its loop's wakes, its frames and its ingest steps, for a probe or an
-/// example that watches a window on screen, with `metrics` only. The
-/// builds, frames and ingests are relaxed stores of the UI thread's own
-/// counts (it is their one writer); the wakes, a relaxed add.
+/// Its loop's wakes, builds, frames, ingest steps and pacer replans, for a
+/// probe or an example that watches a window on screen, with `metrics` only.
+/// The builds, frames, ingests and replans are relaxed stores of the UI
+/// thread's own counts (it is their one writer); the wakes, a relaxed add.
 #[cfg(feature = "metrics")]
 #[derive(Debug)]
 pub struct WindowCounts {
@@ -156,6 +166,7 @@ pub struct WindowCounts {
     builds: std::sync::atomic::AtomicU64,
     frames: std::sync::atomic::AtomicU64,
     ingests: std::sync::atomic::AtomicU64,
+    replans: std::sync::atomic::AtomicU64,
 }
 
 #[cfg(feature = "metrics")]
@@ -181,31 +192,63 @@ impl WindowCounts {
     pub fn ingests(&self) -> u64 {
         self.ingests.load(Ordering::Relaxed)
     }
+
+    /// Frames moved by the pacer to a later refresh target after build
+    /// ([`UiCore::replanned`]).
+    pub fn replans(&self) -> u64 {
+        self.replans.load(Ordering::Relaxed)
+    }
 }
 
 /// Callback run on the UI thread at the start of each frame build (`metrics`).
+///
+/// Arguments are `(lease, frame_id, initial_target_ns, visits)`: a mutable
+/// lease on the window, the frame id, the frame's initial planned target
+/// refresh stamp in nanoseconds (before any pacer replan), and the cumulative
+/// visits before the build.
+///
+/// Intended for measurement examples and harnesses only, not application logic.
 #[cfg(feature = "metrics")]
-pub type BeforeBuildFn = Box<dyn FnMut(&mut Lease<'_>, u64, Visits) + Send>;
+pub type BeforeBuildFn = Box<dyn FnMut(&mut Lease<'_>, u64, u64, Visits) + Send>;
 
 /// Callback run on the UI thread right after each frame build finishes (`metrics`).
+///
+/// Arguments are `(frame_id, visits, present)`.
 #[cfg(feature = "metrics")]
 pub type AfterBuildFn = Box<dyn FnMut(u64, Visits, bool) + Send>;
 
-/// UI-thread callbacks invoked around [`CoreWindow`]'s frame build (`metrics`).
+/// Callback run on the UI thread right after a frame's present call returns
+/// and hover re-testing finishes (`metrics`).
+///
+/// Arguments are `(frame_id, replanned)`, where `replanned` is `true` if the
+/// pacer moved this frame to a later refresh target after build.
+#[cfg(feature = "metrics")]
+pub type AfterPresentFn = Box<dyn FnMut(u64, bool) + Send>;
+
+/// UI-thread callbacks invoked around [`CoreWindow`]'s frame build and present
+/// (`metrics`).
 ///
 /// Installed before the UI thread starts ([`CoreWindow::set_frame_probe`]), so
-/// an on-screen measurement example can run a lease action and read per-thread
-/// counters on the UI thread itself without affecting non-`metrics` builds.
+/// an on-screen measurement example or harness can drive a lease action and
+/// read per-thread counters across the full UI-thread frame path without
+/// affecting non-`metrics` builds. Intended for measurement examples and
+/// harnesses only.
 #[cfg(feature = "metrics")]
 pub struct FrameProbe {
     /// Runs on the UI thread at the start of each build, before input dispatch
-    /// and `Phases::frame`, with a lease on the window, the frame id and the
-    /// cumulative visits before the build.
+    /// and `Phases::frame`, with a lease on the window (for measurement
+    /// examples and harnesses only), the frame id, the initial planned target
+    /// refresh stamp in ns, and the cumulative visits before the build.
     pub before: BeforeBuildFn,
     /// Runs on the UI thread right after `CoreWindow::frame` finishes (phases,
     /// renderer apply and render, and delta reset), with the frame id, the
     /// cumulative visits after the build and whether the frame will present.
     pub after: AfterBuildFn,
+    /// Optional callback run on the UI thread at the end of
+    /// [`UiCore::presented_call`] (after `acquire`, `encode`, `present`, and
+    /// hover re-testing finish), with the frame id and whether the pacer
+    /// replanned the frame.
+    pub presented: Option<AfterPresentFn>,
 }
 
 /// kui-core's cursor in winit's names.
@@ -536,11 +579,16 @@ impl CoreWindow {
             #[cfg(feature = "metrics")]
             presents: 0,
             #[cfg(feature = "metrics")]
+            replans: 0,
+            #[cfg(feature = "metrics")]
+            last_replanned_frame: None,
+            #[cfg(feature = "metrics")]
             counts: Arc::new(WindowCounts {
                 wake: Arc::clone(wake),
                 builds: std::sync::atomic::AtomicU64::new(0),
                 frames: std::sync::atomic::AtomicU64::new(0),
                 ingests: std::sync::atomic::AtomicU64::new(0),
+                replans: std::sync::atomic::AtomicU64::new(0),
             }),
             #[cfg(feature = "metrics")]
             timings: None,
@@ -560,8 +608,16 @@ impl CoreWindow {
     }
 
     /// Create and attach a frame-timings hub of `capacity` records for this
-    /// window (`metrics`). [`crate::run`] hands it to the window loop before
-    /// spawning the UI thread; recording never allocates after construction.
+    /// window (`metrics`).
+    ///
+    /// Only [`crate::run`] (and `testing::Harness::with_setup` under
+    /// `testing`) consumes the attached hub via `take_timings` before starting
+    /// the window loop; calling `attach_timings` after the loop has already
+    /// started returns a detached hub that receives no commits.
+    ///
+    /// Recording allocates nothing after construction, and takes the hub's
+    /// ring and histogram `parking_lot::Mutex` locks on each frame commit and
+    /// each drawable or GPU timing amendment.
     ///
     /// # Panics
     ///
@@ -580,7 +636,7 @@ impl CoreWindow {
         timings
     }
 
-    /// Take the attached timings hub for [`crate::run`] (`metrics`).
+    /// Take the attached timings hub for [`crate::run`] or the headless harness (`metrics`).
     #[cfg(feature = "metrics")]
     pub(crate) fn take_timings(
         &mut self,
@@ -588,7 +644,9 @@ impl CoreWindow {
         self.timings.take()
     }
 
-    /// Install UI-thread callbacks around each frame build (`metrics`).
+    /// Install UI-thread callbacks around each frame build and present (`metrics`).
+    ///
+    /// Intended for measurement examples and harnesses only.
     #[cfg(feature = "metrics")]
     pub fn set_frame_probe(&mut self, probe: FrameProbe) {
         self.probe = Some(probe);
@@ -1048,18 +1106,21 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
         #[cfg(feature = "metrics")]
         if let Some(p) = &mut probe {
             let visits = self.phases.visits();
+            let target_ns = frame
+                .pace
+                .map_or_else(|| stamp_ns(frame.produce.info.target), |p| p.target_ns);
             let mut lease = self.phases.lease();
-            (p.before)(&mut lease, frame.frame_id, visits);
+            (p.before)(&mut lease, frame.frame_id, target_ns, visits);
         }
         self.dispatch(self.now);
-        let present = self.frame();
+        let built = self.frame();
         #[cfg(feature = "metrics")]
         if let Some(mut p) = probe {
             let visits = self.phases.visits();
-            (p.after)(frame.frame_id, visits, present);
+            (p.after)(frame.frame_id, visits, built.present);
             self.probe = Some(p);
         }
-        present
+        built
     }
 
     /// Covered: every owned inbox and latest map is drained whole into its
@@ -1078,13 +1139,30 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
 
     /// The hover chain is kept against the frame just presented, outside
     /// the frame's work.
-    fn presented_call(&mut self, _record: &FrameTimings) {
+    fn presented_call(&mut self, record: &FrameTimings) {
         #[cfg(feature = "metrics")]
         {
             self.presents += 1;
             self.counts.frames.store(self.presents, Ordering::Relaxed);
         }
         self.rehover(self.now);
+        #[cfg(feature = "metrics")]
+        if let Some(p) = &mut self.probe
+            && let Some(presented) = &mut p.presented
+        {
+            let replanned = self.last_replanned_frame == Some(record.frame_id);
+            presented(record.frame_id, replanned);
+        }
+        #[cfg(not(feature = "metrics"))]
+        let _ = record;
+    }
+
+    /// The pacer moved this frame to a later refresh target after build.
+    #[cfg(feature = "metrics")]
+    fn replanned(&mut self, frame_id: u64, _pace: PaceStart) {
+        self.replans += 1;
+        self.last_replanned_frame = Some(frame_id);
+        self.counts.replans.store(self.replans, Ordering::Relaxed);
     }
 
     /// The frame was drawn into the retained target but never reached the

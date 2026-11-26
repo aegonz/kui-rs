@@ -2,85 +2,31 @@
 //! `kui-app`'s real window loop (`Harness`, no native window).
 //!
 //! Proves offscreen what `examples/theme_switch.rs` measures on screen:
-//! - Switching feel on the 1,000-key board repaints exactly 1,000 keys with
-//!   0 Build/Measure visits, changes the rendered pixels on the retained
-//!   target, and restores identical pixels when switched back.
+//! - Switching feel on the shared 1,000-key board repaints exactly 1,000 keys
+//!   with 0 Build/Measure/Place/Props visits, changes the rendered pixels on
+//!   the retained target, and restores identical pixels when switched back.
 //! - Between switches, the window is idle and builds/presents nothing.
 //! - Once warm, steady switches allocate 0 in app/core/widgets and in the
 //!   renderer's own work (positive control: a planted allocation is counted).
-//! - Under `metrics`, `CoreWindow::set_frame_probe` runs on the build thread
-//!   with zero allocations, and `CoreWindow::attach_timings` round-trips.
+//! - Under `metrics`, `CoreWindow::attach_timings` wired through
+//!   `Harness::with_setup` receives real committed `FrameTimings` records, and
+//!   `CoreWindow::set_frame_probe` (`before`, `after`, and `presented`) runs
+//!   on the UI thread with zero full-frame and zero inter-switch settle
+//!   allocations.
 
+#[allow(dead_code)]
+#[path = "common/theme_switch_board.rs"]
+mod board;
+
+use board::{Board, KEYS, SWITCH, board_config};
 use kui_app::testing::{Env, Harness};
-use kui_core::layout::Flex;
-use kui_core::paint::CornerRadii;
-use kui_core::phase::{Config, PAINT, Rd, lane};
+use kui_core::phase::PAINT;
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_render::regions::AllocRegion;
-use kui_widgets::feel::Recipe;
-use kui_widgets::{
-    Button, Component, Feel, FeelId, Finish, Look, Palette, Part, Root, Scheme, Theme, Ui,
-};
+use kui_widgets::{Feel, FeelId, Palette, Root, Scheme, Theme};
 
 #[global_allocator]
 static ALLOC: Counting = Counting::tagged(kui_render::regions::current_index);
-
-const KEYS: usize = 1_000;
-const ROW: usize = 40;
-const PRIMARY_EVERY: usize = 10;
-
-static SWITCH_KEY: Recipe = Recipe {
-    radius: CornerRadii::all(6.0),
-    ..*Feel::RUBBER.recipe(Part::Key, Finish::Neutral)
-};
-static SWITCH_DOME: Recipe = Recipe {
-    radius: CornerRadii::all(6.0),
-    ..*Feel::RUBBER.recipe(Part::Key, Finish::Primary)
-};
-static SWITCH_RING: Recipe = Recipe {
-    radius: CornerRadii::all(6.0),
-    ..*Feel::RUBBER.recipe(Part::FocusRing, Finish::Neutral)
-};
-static SWITCH: Feel = Feel::RUBBER
-    .derive("headless switch")
-    .part(Part::Key, &SWITCH_KEY)
-    .with(Part::Key, Finish::Primary, &SWITCH_DOME)
-    .part(Part::FocusRing, &SWITCH_RING);
-
-#[derive(PartialEq)]
-struct Board;
-
-impl Component for Board {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-        // `Harness::with_config` settles its initial frame before `harness.edit`
-        // can install the theme and call `Root::set_look`.
-        if ui.current_look() == Look::BARE {
-            return;
-        }
-        ui.column(Flex::column().gap(4.0), |ui| {
-            for row in 0..KEYS / ROW {
-                ui.key(row as u64).row(Flex::row().gap(4.0), |ui| {
-                    for i in row * ROW..(row + 1) * ROW {
-                        let finish = if i % PRIMARY_EVERY == 0 {
-                            Finish::Primary
-                        } else {
-                            Finish::Neutral
-                        };
-                        ui.key(i as u64).add(Button::new(()).finish(finish));
-                    }
-                });
-            }
-        });
-    }
-}
-
-fn board_config() -> Config {
-    Config {
-        nodes: 2 * KEYS,
-        rows: 64,
-        ..Config::default()
-    }
-}
 
 /// The 1,000-key board through `Harness` with pixels: switching feel repaints
 /// exactly 1,000 keys and changes glass pixels, switching back restores exact
@@ -157,17 +103,119 @@ fn a_1000_key_feel_switch_paints_1000_idles_quietly_and_allocates_nothing() {
 }
 
 #[cfg(feature = "metrics")]
-#[test]
-fn frame_probe_runs_around_each_build_and_attach_timings_creates_a_ring() {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicU64, Ordering};
+#[derive(Default)]
+struct ProbeCounters {
+    pending: std::sync::atomic::AtomicU64,
+    last_paint: std::sync::atomic::AtomicU64,
+    last_frame: std::sync::atomic::AtomicU64,
+    last_target: std::sync::atomic::AtomicU64,
+    last_presented_frame: std::sync::atomic::AtomicU64,
+    last_replanned: std::sync::atomic::AtomicBool,
+    last_frame_allocs: std::sync::atomic::AtomicU64,
+    last_settle_allocs: std::sync::atomic::AtomicU64,
+    start_paint: std::sync::atomic::AtomicU64,
+    start_allocs: std::sync::atomic::AtomicU64,
+    prev_present_allocs: std::sync::atomic::AtomicU64,
+    prev_present_valid: std::sync::atomic::AtomicBool,
+}
 
-    use kui_app::FrameProbe;
+#[cfg(feature = "metrics")]
+fn build_test_probe(
+    themes: kui_widgets::Themes,
+    switch_feel: FeelId,
+    counters: &std::sync::Arc<ProbeCounters>,
+) -> kui_app::FrameProbe {
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    let before_c = Arc::clone(counters);
+    let after_c = Arc::clone(counters);
+    let present_c = Arc::clone(counters);
+    let mut applied = 0_u64;
+
+    kui_app::FrameProbe {
+        before: Box::new(move |lease, _frame_id, initial_target_ns, visits| {
+            let seq = before_c.pending.load(Ordering::Acquire);
+            if seq > applied {
+                applied = seq;
+                let before = Snapshot::now();
+                let cur = before.region(AllocRegion::None as usize).allocs
+                    + before.region(AllocRegion::Own as usize).allocs;
+                if before_c.prev_present_valid.load(Ordering::Relaxed) {
+                    before_c.last_settle_allocs.store(
+                        cur.saturating_sub(before_c.prev_present_allocs.load(Ordering::Relaxed)),
+                        Ordering::Relaxed,
+                    );
+                }
+                let feel = if seq % 2 == 1 {
+                    switch_feel
+                } else {
+                    FeelId::INSTALLED
+                };
+                assert!(themes.set_feel(lease, feel));
+                before_c
+                    .last_target
+                    .store(initial_target_ns, Ordering::Relaxed);
+                before_c
+                    .start_paint
+                    .store(visits.lane(PAINT), Ordering::Relaxed);
+                before_c.start_allocs.store(cur, Ordering::Relaxed);
+            }
+        }),
+        after: Box::new(move |frame_id, visits, presented| {
+            assert!(presented, "feel switch must present");
+            after_c.last_paint.store(
+                visits
+                    .lane(PAINT)
+                    .saturating_sub(after_c.start_paint.load(Ordering::Relaxed)),
+                Ordering::Relaxed,
+            );
+            after_c.last_frame.store(frame_id, Ordering::Relaxed);
+        }),
+        presented: Some(Box::new(move |frame_id, replanned| {
+            let after = Snapshot::now();
+            let cur = after.region(AllocRegion::None as usize).allocs
+                + after.region(AllocRegion::Own as usize).allocs;
+            present_c.last_frame_allocs.store(
+                cur.saturating_sub(present_c.start_allocs.load(Ordering::Relaxed)),
+                Ordering::Relaxed,
+            );
+            present_c.prev_present_allocs.store(cur, Ordering::Relaxed);
+            present_c.prev_present_valid.store(true, Ordering::Relaxed);
+            present_c
+                .last_presented_frame
+                .store(frame_id, Ordering::Relaxed);
+            present_c.last_replanned.store(replanned, Ordering::Relaxed);
+        })),
+    }
+}
+
+#[cfg(feature = "metrics")]
+#[test]
+fn frame_probe_and_attach_timings_record_commits_and_zero_full_frame_allocs() {
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    use kui_app::WindowTimings;
     use kui_core::cells::Latest;
+    use kui_frame::timings::FrameOutcome;
 
     let env = Env::PANEL;
-    let mut harness = Harness::with_config(env, board_config(), Root::new(Board));
     let theme = Theme::new(Scheme::DARK_TITANIUM, Palette::PERSIMMON, Feel::RUBBER);
+    let mut attached: Option<Arc<WindowTimings>> = None;
+    let mut harness = Harness::with_setup(env, board_config(), Root::new(Board), |core| {
+        attached = Some(core.attach_timings(64));
+    });
+    let attached = attached.expect("setup attached a timings hub");
+    assert!(
+        Arc::ptr_eq(&attached, harness.timings()),
+        "Harness::with_setup forwards the attached hub to the loop"
+    );
+    assert!(
+        attached.ring().total_committed() >= 1,
+        "initial settled frame commits to the attached hub"
+    );
+
     let (themes, switch_feel) = harness.edit(|lease| {
         let themes = theme.install(lease);
         assert!(Root::<Board>::set_look(lease, themes.look()));
@@ -175,10 +223,6 @@ fn frame_probe_runs_around_each_build_and_attach_timings_creates_a_ring() {
         (themes, switch_feel)
     });
     harness.steps(8);
-
-    // Verify `attach_timings` produces a live ring (separate from the harness's own hub).
-    let attached = harness.core_mut().attach_timings(32);
-    assert_eq!(attached.ring().total_committed(), 0);
 
     let (wake_cell, mut trigger) = Latest::new(harness.core().changes(), 0_u64);
     kui_core::state! {
@@ -191,71 +235,61 @@ fn frame_probe_runs_around_each_build_and_attach_timings_creates_a_ring() {
     });
     harness.steps(4);
 
-    let pending = Arc::new(AtomicU64::new(0));
-    let last_paint = Arc::new(AtomicU64::new(0));
-    let last_frame = Arc::new(AtomicU64::new(0));
-    let last_allocs = Arc::new(AtomicU64::new(u64::MAX));
+    let counters = Arc::new(ProbeCounters::default());
+    counters.last_replanned.store(true, Ordering::Relaxed);
+    counters
+        .last_frame_allocs
+        .store(u64::MAX, Ordering::Relaxed);
+    counters
+        .last_settle_allocs
+        .store(u64::MAX, Ordering::Relaxed);
+    harness
+        .core_mut()
+        .set_frame_probe(build_test_probe(themes, switch_feel, &counters));
 
-    let b_pending = Arc::clone(&pending);
-    let a_paint = Arc::clone(&last_paint);
-    let a_frame = Arc::clone(&last_frame);
-    let a_allocs = Arc::clone(&last_allocs);
-    let start_paint = Arc::new(AtomicU64::new(0));
-    let start_allocs = Arc::new(AtomicU64::new(0));
-    let b_start_paint = Arc::clone(&start_paint);
-    let b_start_allocs = Arc::clone(&start_allocs);
-    let mut applied = 0_u64;
-
-    harness.core_mut().set_frame_probe(FrameProbe {
-        before: Box::new(move |lease, _frame_id, visits| {
-            let seq = b_pending.load(Ordering::Acquire);
-            if seq > applied {
-                applied = seq;
-                let before = Snapshot::now();
-                let feel = if seq % 2 == 1 {
-                    switch_feel
-                } else {
-                    FeelId::INSTALLED
-                };
-                assert!(themes.set_feel(lease, feel));
-                b_start_paint.store(visits.lane(PAINT), Ordering::Relaxed);
-                b_start_allocs.store(
-                    before.region(AllocRegion::None as usize).allocs
-                        + before.region(AllocRegion::Own as usize).allocs,
-                    Ordering::Relaxed,
-                );
-            }
-        }),
-        after: Box::new(move |frame_id, visits, presented| {
-            assert!(presented, "feel switch must present");
-            let after = Snapshot::now();
-            let used = (after.region(AllocRegion::None as usize).allocs
-                + after.region(AllocRegion::Own as usize).allocs)
-                .saturating_sub(start_allocs.load(Ordering::Relaxed));
-            a_paint.store(
-                visits
-                    .lane(PAINT)
-                    .saturating_sub(start_paint.load(Ordering::Relaxed)),
-                Ordering::Relaxed,
-            );
-            a_frame.store(frame_id, Ordering::Relaxed);
-            a_allocs.store(used, Ordering::Relaxed);
-        }),
-    });
-
-    // Warm up through the probe, then verify a steady switch allocates 0.
+    let committed_before = attached.ring().total_committed();
+    // Warm up through the probe, then verify full-frame + settle allocs are 0.
     for seq in 1..=18_u64 {
-        pending.store(seq, Ordering::Release);
+        counters.pending.store(seq, Ordering::Release);
         trigger.store(seq);
         let step = harness.step();
         assert_eq!(step.frames, 1, "switch {seq} presented");
-        assert_eq!(last_paint.load(Ordering::Relaxed), KEYS as u64);
-        assert!(last_frame.load(Ordering::Relaxed) > 0);
+        assert_eq!(counters.last_paint.load(Ordering::Relaxed), KEYS as u64);
+        let frame_id = counters.last_frame.load(Ordering::Relaxed);
+        assert!(frame_id > 0);
+        assert_eq!(
+            counters.last_presented_frame.load(Ordering::Relaxed),
+            frame_id,
+            "FrameProbe::presented ran for the same frame"
+        );
+        assert!(!counters.last_replanned.load(Ordering::Relaxed));
+        assert!(
+            counters.last_target.load(Ordering::Relaxed) > 0,
+            "initial target refresh stamp was delivered to before hook"
+        );
     }
     assert_eq!(
-        last_allocs.load(Ordering::Relaxed),
-        0,
-        "steady feel switch through FrameProbe allocates 0"
+        attached.ring().total_committed() - committed_before,
+        18,
+        "every switch frame committed to the attached WindowTimings ring"
     );
+    let mut records = Vec::new();
+    attached.ring().latest(4, &mut records);
+    let newest = records.last().expect("at least one committed record");
+    assert_eq!(newest.frame_id, counters.last_frame.load(Ordering::Relaxed));
+    assert_eq!(newest.outcome, FrameOutcome::Submitted);
+    assert!(newest.ui_ns().is_some());
+
+    assert_eq!(
+        counters.last_frame_allocs.load(Ordering::Relaxed),
+        0,
+        "steady full switch frame (before -> presented_call) allocates 0"
+    );
+    assert_eq!(
+        counters.last_settle_allocs.load(Ordering::Relaxed),
+        0,
+        "inter-switch settle (commit_frame + amend_presented + wake) allocates 0"
+    );
+    assert_eq!(harness.core().counts().replans(), 0);
     harness.assert_idle(16);
 }
