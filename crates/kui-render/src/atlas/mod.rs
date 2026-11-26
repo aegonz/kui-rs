@@ -103,6 +103,12 @@ const PREWARM_CHUNK: usize = 4;
 /// mutex does not hand it to a waiting thread.
 const SWEEP: usize = 256;
 
+/// Maximum prewarm queue depth under which abandoned first-use requests
+/// are demoted to idle prewarm (provided the heap is also below half
+/// capacity). Past this budget, abandoned first uses are dropped cleanly
+/// instead of rastered at idle so a long fling cannot fill the glyph heap.
+const ABANDONED_PREWARM_CAP: usize = 512;
+
 /// [`Entry::turn`]: not queued as a first use (never, or put behind
 /// prewarm).
 const NO_TURN: u32 = 0;
@@ -190,8 +196,14 @@ pub struct AtlasStats {
     /// Entries prewarm made.
     pub prewarmed: u64,
     /// First uses no slot wanted any more when the worker reached them:
-    /// queued behind prewarm instead, and waited on by no window.
+    /// queued behind prewarm while within budget, or dropped past it.
     pub abandoned: u64,
+    /// Abandoned first uses dropped past the fling budget instead of
+    /// queued for idle rastering.
+    pub abandoned_dropped: u64,
+    /// Resident glyphs evicted on demand (CLOCK sweep or trim) to reclaim
+    /// heap space.
+    pub evicted: u64,
     /// Rasters the worker asked its source for, empty and failed ones
     /// included.
     pub rastered: u64,
@@ -236,6 +248,12 @@ enum State {
     Resident,
     /// It has no raster, and never will, for this reason.
     Unplaced(GlyphUnplaced),
+    /// Removed from the key map (evicted or dropped while abandoned),
+    /// waiting for remaining stale queue copies (`queued_copies`) to drain
+    /// before its entry index enters `free_entries`.
+    Evicted,
+    /// Recycled entry index sitting on `free_entries`.
+    Free,
 }
 
 /// One glyph's place in the atlas.
@@ -243,6 +261,10 @@ enum State {
 struct Entry {
     key: GlyphKeyBits,
     state: State,
+    /// Outstanding copies of this entry's index sitting in `first_use`,
+    /// `backlog`, or `prewarm`. An evicted/dropped entry transitions to
+    /// [`State::Free`] only once this reaches 0, preventing index aliasing.
+    queued_copies: u16,
     /// The raster's heap byte offset.
     location: u32,
     size: [u16; 2],
@@ -256,11 +278,86 @@ struct Entry {
     /// queue in. An older turn means the id went to the backlog: asked for
     /// again, it is pushed again with the newest, and the worker skips the
     /// copy it reaches second (the entry taken or put behind prewarm by
-    /// then). In the padding of a 48-byte entry.
+    /// then).
     turn: u32,
 }
 
 const _: () = assert!(size_of::<Entry>() == 48, "an entry is 48 bytes");
+
+/// Dense bitset over entry indices (`0..entries.len()`) for O(N / 64)
+/// CLOCK sweeps using `trailing_zeros`.
+#[derive(Debug, Default)]
+struct BitSet {
+    words: Vec<u64>,
+}
+
+impl BitSet {
+    fn with_bit_capacity(bits: usize) -> Self {
+        Self {
+            words: Vec::with_capacity(bits.div_ceil(64)),
+        }
+    }
+
+    fn reserve_bits(&mut self, total_bits: usize) {
+        let need = total_bits.div_ceil(64);
+        if self.words.capacity() < need {
+            self.words.reserve(need - self.words.len());
+        }
+    }
+
+    #[inline]
+    fn ensure_len(&mut self, bits: usize) {
+        let need = bits.div_ceil(64);
+        if self.words.len() < need {
+            self.words.resize(need, 0);
+        }
+    }
+
+    #[inline]
+    fn set(&mut self, id: u32) {
+        let word = (id / 64) as usize;
+        let bit = id % 64;
+        self.words[word] |= 1u64 << bit;
+    }
+
+    #[inline]
+    fn clear(&mut self, id: u32) {
+        let word = (id / 64) as usize;
+        let bit = id % 64;
+        self.words[word] &= !(1u64 << bit);
+    }
+
+    #[inline]
+    fn get(&self, id: u32) -> bool {
+        let word = (id / 64) as usize;
+        let bit = id % 64;
+        self.words
+            .get(word)
+            .is_some_and(|w| (w & (1u64 << bit)) != 0)
+    }
+
+    #[inline]
+    const fn word_count(&self) -> usize {
+        self.words.len()
+    }
+}
+
+/// An evicted heap block whose GPU memory may still be read by submissions
+/// up to `submission`, queued for deferred [`HeapAlloc::free`].
+#[derive(Debug, Clone, Copy)]
+struct DeferredFree {
+    offset: u32,
+    bytes: u32,
+    submission: u64,
+}
+
+/// Outcome of an explicit on-demand [`AtlasState::trim`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TrimReport {
+    pub(crate) evicted: u32,
+    pub(crate) freed_bytes: u64,
+    pub(crate) deferred_bytes: u64,
+}
 
 /// What a slot assigned to a key shows, found under the atlas lock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -320,6 +417,31 @@ impl Hasher for KeyHasher {
 pub(crate) struct AtlasState {
     map: HashMap<MapKey, u32, BuildHasherDefault<KeyHasher>>,
     entries: Vec<Entry>,
+    /// Dense bitset: bit `id` is set iff entry `id` is `State::Resident`
+    /// and holds a non-empty block in [`Self::alloc`].
+    resident_bits: BitSet,
+    /// Dense bitset: bit `id` is set whenever a window assigns, lands, or
+    /// releases entry `id` (second-chance CLOCK bit).
+    referenced_bits: BitSet,
+    /// Dense bitset: bit `id` is set iff `entries[id].refs > 0`.
+    pinned_bits: BitSet,
+    /// Dense bitset: bit `id` is set once any window's GPU slot table has
+    /// referenced entry `id`, so freeing it respects `release_submission`.
+    gpu_visible_bits: BitSet,
+    /// Submission epoch at which entry `id` was last unpinned (`refs` 1 -> 0).
+    release_submission: Vec<u64>,
+    /// Recycled [`State::Free`] entry indices ready for reuse by [`Self::add`].
+    free_entries: Vec<u32>,
+    /// Evicted heap blocks waiting for in-flight GPU submissions to complete.
+    deferred_frees: VecDeque<DeferredFree>,
+    /// Total bytes currently held in [`Self::deferred_frees`].
+    deferred_free_bytes: u64,
+    /// Latest GPU submission epoch recorded on the device.
+    current_submission: u64,
+    /// Highest GPU submission epoch known complete.
+    completed_submission: u64,
+    /// Word cursor where the next CLOCK sweep resumes.
+    clock_word: usize,
     alloc: HeapAlloc,
     stats: AtlasStats,
     /// Entries a window waits on that came since the worker's last chunk,
@@ -353,11 +475,23 @@ impl AtlasState {
     /// An empty map with room for `reserved` entries and [`ROOM`] more,
     /// over `alloc`: the room is free from the start.
     fn new(alloc: HeapAlloc, reserved: usize) -> Self {
+        let cap = reserved + ROOM;
         let mut map = HashMap::default();
-        map.reserve(reserved + ROOM);
+        map.reserve(cap);
         Self {
             map,
-            entries: Vec::with_capacity(reserved + ROOM),
+            entries: Vec::with_capacity(cap),
+            resident_bits: BitSet::with_bit_capacity(cap),
+            referenced_bits: BitSet::with_bit_capacity(cap),
+            pinned_bits: BitSet::with_bit_capacity(cap),
+            gpu_visible_bits: BitSet::with_bit_capacity(cap),
+            release_submission: Vec::with_capacity(cap),
+            free_entries: Vec::new(),
+            deferred_frees: VecDeque::new(),
+            deferred_free_bytes: 0,
+            current_submission: 0,
+            completed_submission: 0,
+            clock_word: 0,
             stats: AtlasStats {
                 heap_bytes: u64::from(alloc.capacity()),
                 ..AtlasStats::default()
@@ -384,7 +518,7 @@ impl AtlasState {
         let entry = &self.entries[id as usize];
         match entry.state {
             State::Queued | State::Writing => Lookup::Pending { id },
-            State::Unplaced(_) => Lookup::Unplaced,
+            State::Unplaced(_) | State::Evicted | State::Free => Lookup::Unplaced,
             State::Resident => Lookup::Resident {
                 id,
                 location: entry.location,
@@ -412,7 +546,7 @@ impl AtlasState {
             id
         } else {
             if self.map.len() >= self.map.capacity()
-                || self.entries.len() >= self.entries.capacity()
+                || (self.free_entries.is_empty() && self.entries.len() >= self.entries.capacity())
             {
                 self.stats.frame_grows += 1;
             }
@@ -421,23 +555,30 @@ impl AtlasState {
         };
         let lookup = self.lookup(id);
         let mut queued = false;
-        if matches!(lookup, Lookup::Pending { .. }) {
-            self.wait_on(id, window);
-            let entry = &mut self.entries[id as usize];
-            // Not queued as a first use, or in the backlog: pushed with
-            // the newest. A backlog place comes after rows that scrolled
-            // in later (a scroll that turns back, another window's page),
-            // and the worker skips the copy it reaches second. Only a new
-            // first use owes the worker a notify: one with a backlog copy
-            // keeps it awake.
-            if entry.state == State::Queued && entry.turn != self.turn && entry.turn != TAKEN {
-                queued = entry.turn == NO_TURN;
-                entry.turn = self.turn;
-                if self.first_use.len() >= self.first_use.capacity() {
-                    self.stats.frame_grows += 1;
-                }
-                self.first_use.push_back(id);
+        match lookup {
+            Lookup::Resident { .. } => {
+                self.referenced_bits.set(id);
             }
+            Lookup::Pending { .. } => {
+                self.wait_on(id, window);
+                let entry = &mut self.entries[id as usize];
+                // Not queued as a first use, or in the backlog: pushed with
+                // the newest. A backlog place comes after rows that scrolled
+                // in later (a scroll that turns back, another window's page),
+                // and the worker skips the copy it reaches second. Only a new
+                // first use owes the worker a notify: one with a backlog copy
+                // keeps it awake.
+                if entry.state == State::Queued && entry.turn != self.turn && entry.turn != TAKEN {
+                    queued = entry.turn == NO_TURN;
+                    entry.turn = self.turn;
+                    entry.queued_copies = entry.queued_copies.saturating_add(1);
+                    if self.first_use.len() >= self.first_use.capacity() {
+                        self.stats.frame_grows += 1;
+                    }
+                    self.first_use.push_back(id);
+                }
+            }
+            Lookup::Unplaced => {}
         }
         (lookup, queued)
     }
@@ -449,24 +590,48 @@ impl AtlasState {
             return false;
         }
         let id = self.add(key);
+        self.entries[id as usize].queued_copies = 1;
         self.stats.prewarmed += 1;
         self.prewarm.push_back(id);
         true
     }
 
-    /// A new entry for `key`, queued: its id.
+    /// A new entry for `key`, queued: its id. Reuses a recycled
+    /// [`State::Free`] index when available so long sessions keep the
+    /// dense entry table bounded.
     fn add(&mut self, key: GlyphKeyBits) -> u32 {
-        let id = self.entries.len() as u32;
-        self.entries.push(Entry {
+        let fresh = Entry {
             key,
             state: State::Queued,
+            queued_copies: 0,
             location: 0,
             size: [0, 0],
             bearing: [0, 0],
             refs: 0,
             waiters: 0,
             turn: NO_TURN,
-        });
+        };
+        let id = if let Some(id) = self.free_entries.pop() {
+            let idx = id as usize;
+            debug_assert_eq!(self.entries[idx].state, State::Free);
+            self.entries[idx] = fresh;
+            self.release_submission[idx] = 0;
+            self.resident_bits.clear(id);
+            self.referenced_bits.clear(id);
+            self.pinned_bits.clear(id);
+            self.gpu_visible_bits.clear(id);
+            id
+        } else {
+            let id = self.entries.len() as u32;
+            self.entries.push(fresh);
+            self.release_submission.push(0);
+            let len = self.entries.len();
+            self.resident_bits.ensure_len(len);
+            self.referenced_bits.ensure_len(len);
+            self.pinned_bits.ensure_len(len);
+            self.gpu_visible_bits.ensure_len(len);
+            id
+        };
         self.map.insert(MapKey(key), id);
         self.stats.entries += 1;
         self.stats.queued += 1;
@@ -479,7 +644,16 @@ impl AtlasState {
         entry.refs += 1;
         if entry.refs == 1 {
             self.stats.referenced += 1;
+            self.pinned_bits.set(id);
         }
+        self.referenced_bits.set(id);
+    }
+
+    /// Mark entry `id` as written into a window's GPU slot table (and
+    /// recently referenced for CLOCK).
+    pub(crate) fn mark_shown(&mut self, id: u32) {
+        self.gpu_visible_bits.set(id);
+        self.referenced_bits.set(id);
     }
 
     /// A window slot that showed or waited for entry `id` no longer does.
@@ -492,6 +666,11 @@ impl AtlasState {
         entry.refs -= 1;
         if entry.refs == 0 {
             self.stats.referenced -= 1;
+            self.pinned_bits.clear(id);
+            // Recently unpinned entries keep a second chance in CLOCK and
+            // record the latest submission that may still read their block.
+            self.referenced_bits.set(id);
+            self.release_submission[id as usize] = self.current_submission;
         }
     }
 
@@ -501,16 +680,237 @@ impl AtlasState {
         self.entries[id as usize].refs
     }
 
-    /// Entry `id` is resident: its waiters are told.
-    fn make_resident(&mut self, id: u32) {
+    /// Entry `id` is resident: its waiters are told. `has_block` is true
+    /// iff it owns a non-empty allocation in [`Self::alloc`].
+    fn make_resident(&mut self, id: u32, has_block: bool) {
         let entry = &mut self.entries[id as usize];
         if entry.state == State::Queued {
             self.stats.queued -= 1;
         }
         entry.state = State::Resident;
+        if has_block {
+            self.resident_bits.set(id);
+        }
         let waiters = std::mem::take(&mut entry.waiters);
         self.stats.resident += 1;
         self.settle(waiters);
+    }
+
+    /// Free the heap block of a `State::Writing` entry whose write never
+    /// completed (device loss or panicked writer). No GPU submission has
+    /// ever observed its offset, so it can be reclaimed immediately.
+    fn free_writing_block(&mut self, id: u32) {
+        let entry = self.entries[id as usize];
+        if entry.size[0] > 0 && entry.size[1] > 0 {
+            self.alloc.free(entry.location);
+            self.stats.heap_used = u64::from(self.alloc.used());
+        }
+    }
+
+    /// Drain every deferred free whose GPU submission is now complete:
+    /// returns the bytes returned to [`Self::alloc`].
+    fn drain_deferred(&mut self) -> u64 {
+        let mut freed = 0u64;
+        while let Some(&front) = self.deferred_frees.front() {
+            if front.submission > self.completed_submission {
+                break;
+            }
+            self.deferred_frees.pop_front();
+            let got = u64::from(self.alloc.free(front.offset));
+            self.deferred_free_bytes = self
+                .deferred_free_bytes
+                .saturating_sub(u64::from(front.bytes));
+            freed += got;
+        }
+        if freed > 0 {
+            self.stats.heap_used = u64::from(self.alloc.used());
+        }
+        freed
+    }
+
+    /// Whether resident unpinned entry `id`'s heap block can be freed
+    /// immediately without colliding with any in-flight GPU submission.
+    #[inline]
+    fn is_immediately_reclaimable(&self, id: u32) -> bool {
+        !self.gpu_visible_bits.get(id)
+            || self.release_submission[id as usize] <= self.completed_submission
+    }
+
+    /// Evict unpinned resident entry `id`, freeing its heap block right
+    /// away or queuing it in [`Self::deferred_frees`] if an in-flight GPU
+    /// submission may still read it: returns `(freed_now, deferred_bytes)`.
+    fn evict_entry(&mut self, id: u32) -> (u32, u32) {
+        let idx = id as usize;
+        let entry = self.entries[idx];
+        debug_assert_eq!(entry.state, State::Resident);
+        debug_assert_eq!(entry.refs, 0);
+        debug_assert_eq!(entry.waiters, 0);
+        let key = entry.key;
+        let location = entry.location;
+        let raw_bytes = u32::from(entry.size[0]) * u32::from(entry.size[1]);
+        debug_assert!(raw_bytes > 0);
+        let block_bytes = HeapAlloc::block_bytes(raw_bytes).unwrap_or(0);
+        let release_sub = self.release_submission[idx];
+        let defer = self.gpu_visible_bits.get(id) && release_sub > self.completed_submission;
+
+        self.resident_bits.clear(id);
+        self.referenced_bits.clear(id);
+        self.gpu_visible_bits.clear(id);
+        self.release_submission[idx] = 0;
+        self.map.remove(&MapKey(key));
+        self.stats.entries -= 1;
+        self.stats.resident -= 1;
+        self.stats.evicted += 1;
+
+        let slot = &mut self.entries[idx];
+        slot.location = 0;
+        slot.size = [0, 0];
+        slot.bearing = [0, 0];
+        slot.turn = NO_TURN;
+        if slot.queued_copies == 0 {
+            slot.state = State::Free;
+            self.free_entries.push(id);
+        } else {
+            slot.state = State::Evicted;
+        }
+
+        if defer {
+            self.deferred_frees.push_back(DeferredFree {
+                offset: location,
+                bytes: block_bytes,
+                submission: release_sub,
+            });
+            self.deferred_free_bytes += u64::from(block_bytes);
+            (0, block_bytes)
+        } else {
+            let freed = self.alloc.free(location);
+            self.stats.heap_used = u64::from(self.alloc.used());
+            (freed, 0)
+        }
+    }
+
+    /// On-demand two-pass second-chance CLOCK eviction over dense bitsets
+    /// (`resident & !referenced & !pinned` scanned with `trailing_zeros`):
+    /// reclaims only until [`HeapAlloc::alloc`] succeeds for `bytes`.
+    /// Never evicts pinned (`refs > 0`) entries or overwrites blocks whose
+    /// GPU submission is still in flight.
+    fn evict_for(&mut self, bytes: u32) -> Option<u32> {
+        let words = self.resident_bits.word_count();
+        if words == 0 {
+            return None;
+        }
+        let start = self.clock_word % words;
+        for pass in 0..2 {
+            for step in 0..words {
+                let w = (start + step) % words;
+                let unpinned = self.resident_bits.words[w] & !self.pinned_bits.words[w];
+                if unpinned == 0 {
+                    continue;
+                }
+                let mut cold = unpinned & !self.referenced_bits.words[w];
+                while cold != 0 {
+                    let bit = cold.trailing_zeros();
+                    cold &= cold - 1;
+                    let id = (w as u32) * 64 + bit;
+                    if !self.is_immediately_reclaimable(id) {
+                        continue;
+                    }
+                    self.evict_entry(id);
+                    if let Some(offset) = self.alloc.alloc(bytes) {
+                        self.clock_word = if cold == 0 { (w + 1) % words } else { w };
+                        return Some(offset);
+                    }
+                }
+                if pass == 0 {
+                    let remaining_unpinned =
+                        self.resident_bits.words[w] & !self.pinned_bits.words[w];
+                    self.referenced_bits.words[w] &= !remaining_unpinned;
+                }
+            }
+        }
+        None
+    }
+
+    /// Clear `State::Unplaced(GlyphUnplaced::AtlasFull)` entries once space
+    /// has been reclaimed by an explicit trim, so later requests retry them.
+    fn clear_atlas_full_entries(&mut self) {
+        for idx in 0..self.entries.len() {
+            if self.entries[idx].state == State::Unplaced(GlyphUnplaced::AtlasFull)
+                && self.entries[idx].refs == 0
+                && self.entries[idx].waiters == 0
+            {
+                let id = idx as u32;
+                let key = self.entries[idx].key;
+                self.map.remove(&MapKey(key));
+                self.stats.entries -= 1;
+                let slot = &mut self.entries[idx];
+                slot.turn = NO_TURN;
+                if slot.queued_copies == 0 {
+                    slot.state = State::Free;
+                    self.free_entries.push(id);
+                } else {
+                    slot.state = State::Evicted;
+                }
+            }
+        }
+    }
+
+    /// Explicit on-demand trim (e.g. under memory pressure — never called
+    /// periodically or while idle). Drains completed deferred frees, evicts
+    /// unpinned unreferenced entries (`include_referenced == false`, clearing
+    /// `referenced` on surviving unpinned entries for the next trim) or all
+    /// unpinned entries (`include_referenced == true`), and clears previously
+    /// `AtlasFull` entries when any bytes were reclaimed.
+    #[cfg_attr(not(test), expect(dead_code))]
+    pub(crate) fn trim(&mut self, include_referenced: bool) -> TrimReport {
+        let mut report = TrimReport {
+            freed_bytes: self.drain_deferred(),
+            ..TrimReport::default()
+        };
+        let words = self.resident_bits.word_count();
+        for w in 0..words {
+            let unpinned = self.resident_bits.words[w] & !self.pinned_bits.words[w];
+            if unpinned == 0 {
+                continue;
+            }
+            let mut victims = if include_referenced {
+                unpinned
+            } else {
+                unpinned & !self.referenced_bits.words[w]
+            };
+            while victims != 0 {
+                let bit = victims.trailing_zeros();
+                victims &= victims - 1;
+                let id = (w as u32) * 64 + bit;
+                let (freed, deferred) = self.evict_entry(id);
+                report.evicted += 1;
+                report.freed_bytes += u64::from(freed);
+                report.deferred_bytes += u64::from(deferred);
+            }
+            if !include_referenced {
+                let remaining = self.resident_bits.words[w] & !self.pinned_bits.words[w];
+                self.referenced_bits.words[w] &= !remaining;
+            }
+        }
+        if report.freed_bytes > 0 {
+            self.clear_atlas_full_entries();
+        }
+        report
+    }
+
+    /// Record that a new GPU submission epoch `submission` was submitted
+    /// (blocks released at or before it defer reuse until it completes).
+    #[cfg_attr(not(test), expect(dead_code))]
+    pub(crate) fn record_submission(&mut self, submission: u64) {
+        self.current_submission = self.current_submission.max(submission);
+    }
+
+    /// Mark submissions up through `completed` done and drain any deferred
+    /// frees tagged with `<= completed`: returns bytes returned to the heap.
+    #[cfg_attr(not(test), expect(dead_code))]
+    pub(crate) fn retire_submission(&mut self, completed: u64) -> u64 {
+        self.completed_submission = self.completed_submission.max(completed);
+        self.drain_deferred()
     }
 
     /// Entry `id` will never be placed, for `reason` (counted once): its
@@ -570,10 +970,12 @@ impl AtlasState {
                 State::Unplaced(reason) => return Err(reason),
                 State::Resident => return Ok(None),
                 State::Writing => {
+                    self.free_writing_block(id);
                     self.unplace(id, GlyphUnplaced::Lost);
                     return Err(GlyphUnplaced::Lost);
                 }
                 State::Queued => id,
+                State::Evicted | State::Free => unreachable!("evicted entry in map"),
             },
             None => self.add(key),
         };
@@ -587,6 +989,14 @@ impl AtlasState {
         } else {
             self.alloc
                 .alloc(bytes)
+                .or_else(|| {
+                    if self.drain_deferred() > 0
+                        && let Some(off) = self.alloc.alloc(bytes)
+                    {
+                        return Some(off);
+                    }
+                    self.evict_for(bytes)
+                })
                 .map(Some)
                 .ok_or(GlyphUnplaced::AtlasFull)
         };
@@ -595,7 +1005,7 @@ impl AtlasState {
         entry.bearing = raster.bearing;
         match placed {
             Ok(None) => {
-                self.make_resident(id);
+                self.make_resident(id, false);
                 Ok(None)
             }
             Ok(Some(location)) => {
@@ -618,9 +1028,10 @@ impl AtlasState {
         if written {
             self.stats.rasters += 1;
             self.stats.raster_bytes += bytes;
-            self.make_resident(id);
+            self.make_resident(id, bytes > 0);
             Ok(())
         } else {
+            self.free_writing_block(id);
             self.unplace(id, GlyphUnplaced::Lost);
             Err(GlyphUnplaced::Lost)
         }
@@ -634,9 +1045,10 @@ impl AtlasState {
     /// uses is not filled up with prewarm (its windows' wakers come after
     /// the chunk), and a first use queued during a prewarm chunk waits for
     /// a few rasters at most. A first use no slot wants any more (its
-    /// slots were reassigned or reset first) goes behind prewarm instead,
-    /// and no window waits on it from then on ([`Self::forget`]): the
-    /// worker rasters the glyphs windows still wait for first. It looks at
+    /// slots were reassigned or reset first) goes behind prewarm while
+    /// within the fling budget, or is dropped cleanly past it, and no
+    /// window waits on it from then on ([`Self::forget`]): the worker
+    /// rasters the glyphs windows still wait for first. It looks at
     /// [`SWEEP`] ids at most: true when it stopped there with nothing
     /// taken (the caller takes the lock again to go on, rather than
     /// waiting for work).
@@ -660,7 +1072,15 @@ impl AtlasState {
                 break;
             };
             looked += 1;
-            let entry = &self.entries[id as usize];
+            let entry = &mut self.entries[id as usize];
+            entry.queued_copies = entry.queued_copies.saturating_sub(1);
+            if entry.state == State::Evicted {
+                if entry.queued_copies == 0 {
+                    entry.state = State::Free;
+                    self.free_entries.push(id);
+                }
+                continue;
+            }
             if entry.state == State::Queued && !out.contains(&entry.key) {
                 out.push(entry.key);
             }
@@ -686,6 +1106,14 @@ impl AtlasState {
             };
             *looked += 1;
             let entry = &mut self.entries[id as usize];
+            entry.queued_copies = entry.queued_copies.saturating_sub(1);
+            if entry.state == State::Evicted {
+                if entry.queued_copies == 0 {
+                    entry.state = State::Free;
+                    self.free_entries.push(id);
+                }
+                continue;
+            }
             // The copy reached second: the entry was taken (this chunk or
             // an earlier one), done, or put behind prewarm.
             if entry.state != State::Queued || entry.turn == NO_TURN || entry.turn == TAKEN {
@@ -694,8 +1122,25 @@ impl AtlasState {
             if entry.refs == 0 {
                 entry.turn = NO_TURN;
                 let waiters = std::mem::take(&mut entry.waiters);
-                self.prewarm.push_back(id);
+                let key = entry.key;
                 self.stats.abandoned += 1;
+                let within_budget = self.prewarm.len() < ABANDONED_PREWARM_CAP
+                    && self.alloc.used() < self.alloc.capacity() / 2;
+                if within_budget {
+                    entry.queued_copies = entry.queued_copies.saturating_add(1);
+                    self.prewarm.push_back(id);
+                } else {
+                    if entry.queued_copies == 0 {
+                        entry.state = State::Free;
+                        self.free_entries.push(id);
+                    } else {
+                        entry.state = State::Evicted;
+                    }
+                    self.map.remove(&MapKey(key));
+                    self.stats.queued -= 1;
+                    self.stats.entries -= 1;
+                    self.stats.abandoned_dropped += 1;
+                }
                 self.forget(waiters);
                 continue;
             }
@@ -729,9 +1174,8 @@ impl AtlasState {
     /// waiting for first uses. The first uses it took and did not place go
     /// back on the first-use queue with the backlog (in id order, once
     /// each) for the next worker, and an entry it left being written is
-    /// lost: the caller
-    /// holds the writer lock, so no writer is writing it. A worker
-    /// attached since is left as it is.
+    /// lost: the caller holds the writer lock, so no writer is writing it.
+    /// A worker attached since is left as it is.
     fn detach(&mut self, id: u64) {
         if self.worker != Some(id) {
             return;
@@ -740,14 +1184,30 @@ impl AtlasState {
         self.stop = false;
         self.first_use.clear();
         self.backlog.clear();
+        for entry in &mut self.entries {
+            entry.queued_copies = 0;
+        }
+        for &queued_id in &self.prewarm {
+            let entry = &mut self.entries[queued_id as usize];
+            entry.queued_copies = entry.queued_copies.saturating_add(1);
+        }
         for at in 0..self.entries.len() as u32 {
             let entry = self.entries[at as usize];
             match entry.state {
                 State::Queued if entry.turn != NO_TURN => {
-                    self.entries[at as usize].turn = self.turn;
+                    let slot = &mut self.entries[at as usize];
+                    slot.turn = self.turn;
+                    slot.queued_copies = slot.queued_copies.saturating_add(1);
                     self.first_use.push_back(at);
                 }
-                State::Writing => self.unplace(at, GlyphUnplaced::Lost),
+                State::Writing => {
+                    self.free_writing_block(at);
+                    self.unplace(at, GlyphUnplaced::Lost);
+                }
+                State::Evicted if entry.queued_copies == 0 => {
+                    self.entries[at as usize].state = State::Free;
+                    self.free_entries.push(at);
+                }
                 _ => {}
             }
         }
@@ -761,10 +1221,16 @@ impl AtlasState {
     fn keep_room(&mut self) {
         self.map.reserve(ROOM);
         self.entries.reserve(ROOM);
+        self.release_submission.reserve(ROOM);
+        let bits = self.entries.capacity();
+        self.resident_bits.reserve_bits(bits);
+        self.referenced_bits.reserve_bits(bits);
+        self.pinned_bits.reserve_bits(bits);
+        self.gpu_visible_bits.reserve_bits(bits);
         self.first_use.reserve(ROOM);
-        // Room for the first-use queue's ids, which a sweep may put behind
-        // prewarm.
-        self.prewarm.reserve(self.first_use.capacity());
+        // Room for abandoned first uses bounded by `ABANDONED_PREWARM_CAP`.
+        self.prewarm
+            .reserve(self.first_use.capacity().min(ABANDONED_PREWARM_CAP));
     }
 }
 
@@ -1848,5 +2314,252 @@ mod tests {
             want(&mut state, key([93, n, 0, 0]), window);
         }
         assert!(state.stats.frame_grows > 0);
+    }
+
+    /// Place `key` of `size` bytes synchronously in `state`: returns its id.
+    fn place_key(state: &mut AtlasState, k: GlyphKeyBits, size: [u16; 2]) -> u32 {
+        let bytes = u64::from(size[0]) * u64::from(size[1]);
+        let (id, _) = state
+            .begin(k, &raster(size), false)
+            .expect("room")
+            .expect("block");
+        state.finish(id, bytes, true).expect("finish");
+        id
+    }
+
+    #[test]
+    fn clock_eviction_gives_referenced_entries_a_second_chance_and_never_evicts_pinned() {
+        // Heap holds 3 blocks of 32 bytes (96 B).
+        let mut state = state(96);
+        let [k_pinned, k_warm, k_cold, k_new, k_new2] =
+            [1, 2, 3, 4, 5].map(|n| key([200, n, 0, 0]));
+        let id_pinned = place_key(&mut state, k_pinned, [4, 8]); // 32 B
+        let id_warm = place_key(&mut state, k_warm, [4, 8]); // 32 B
+        let id_cold = place_key(&mut state, k_cold, [4, 8]); // 32 B
+
+        // Pin `k_pinned` (refs = 1); mark `k_warm` referenced (unpinned, second chance);
+        // leave `k_cold` unreferenced (e.g. prewarmed / never shown).
+        state.retain(id_pinned);
+        state.retain(id_warm);
+        state.release(id_warm);
+        assert!(state.pinned_bits.get(id_pinned));
+        assert!(!state.pinned_bits.get(id_warm) && state.referenced_bits.get(id_warm));
+        assert!(!state.pinned_bits.get(id_cold) && !state.referenced_bits.get(id_cold));
+
+        // Placing `k_new` must evict `k_cold` first, sparing both `k_pinned` and `k_warm`.
+        let id_new = place_key(&mut state, k_new, [4, 8]);
+        state.retain(id_new);
+        assert_eq!(
+            look(&state, k_cold),
+            None,
+            "cold unreferenced evicted first"
+        );
+        assert!(matches!(
+            look(&state, k_warm),
+            Some(Lookup::Resident { .. })
+        ));
+        assert!(matches!(
+            look(&state, k_pinned),
+            Some(Lookup::Resident { .. })
+        ));
+        assert_eq!(state.stats.evicted, 1);
+
+        // Now `k_pinned` (pinned), `k_new` (pinned), and `k_warm` (unpinned,
+        // referenced bit cleared on pass 1 or still set -> cleared then evicted on pass 2).
+        let id_new2 = place_key(&mut state, k_new2, [4, 8]);
+        state.retain(id_new2);
+        assert_eq!(look(&state, k_warm), None, "warm evicted on second chance");
+        assert!(matches!(
+            look(&state, k_pinned),
+            Some(Lookup::Resident { .. })
+        ));
+        assert!(matches!(look(&state, k_new), Some(Lookup::Resident { .. })));
+        assert_eq!(state.stats.evicted, 2);
+
+        // All 3 blocks are now pinned: a fourth must fail with AtlasFull and
+        // evict none of the pinned entries.
+        let overflow = key([200, 6, 0, 0]);
+        assert_eq!(
+            state.begin(overflow, &raster([4, 8]), false),
+            Err(GlyphUnplaced::AtlasFull)
+        );
+        assert_eq!(state.stats.evicted, 2);
+        assert_eq!(state.stats.atlas_full, 1);
+        state.alloc.check_invariants();
+    }
+
+    #[test]
+    fn deferred_frees_hold_in_flight_blocks_until_submission_retires() {
+        let mut state = state(64);
+        state.record_submission(1);
+        let k1 = key([210, 1, 0, 0]);
+        let k2 = key([210, 2, 0, 0]);
+        let k3 = key([210, 3, 0, 0]);
+
+        let id1 = place_key(&mut state, k1, [4, 8]); // 32 B
+        state.retain(id1);
+        state.mark_shown(id1);
+        let id2 = place_key(&mut state, k2, [4, 8]); // 32 B
+        state.retain(id2);
+        state.mark_shown(id2);
+
+        // Window unpins `k1` while submission 1 is still in flight on the GPU.
+        state.release(id1);
+        assert_eq!(state.release_submission[id1 as usize], 1);
+
+        // `k3` cannot immediately overwrite `k1`'s in-flight block.
+        assert_eq!(
+            state.begin(k3, &raster([4, 8]), false),
+            Err(GlyphUnplaced::AtlasFull),
+            "in-flight block must not be overwritten before submission 1 retires"
+        );
+        assert_eq!(state.stats.evicted, 0);
+
+        // Explicit trim evicts `k1` into `deferred_frees` without freeing into HeapAlloc yet.
+        let trimmed = state.trim(true);
+        assert_eq!(
+            (trimmed.evicted, trimmed.freed_bytes, trimmed.deferred_bytes),
+            (1, 0, 32)
+        );
+        assert_eq!(state.deferred_frees.len(), 1);
+        assert_eq!(
+            state.stats.heap_used, 64,
+            "block still held until submission completes"
+        );
+
+        // Once submission 1 retires, the block returns to HeapAlloc and a new key fits.
+        assert_eq!(state.retire_submission(1), 32);
+        assert!(state.deferred_frees.is_empty());
+        assert_eq!(state.stats.heap_used, 32);
+        state.clear_atlas_full_entries();
+        let id3 = place_key(&mut state, k3, [4, 8]);
+        assert!(matches!(state.lookup(id3), Lookup::Resident { .. }));
+        state.alloc.check_invariants();
+    }
+
+    #[test]
+    fn explicit_trim_reclaims_cold_and_allows_atlas_full_retry() {
+        let mut state = state(64);
+        let k_pin = key([220, 1, 0, 0]);
+        let k_cold = key([220, 2, 0, 0]);
+        let k_warm = key([220, 3, 0, 0]);
+        let k_full = key([220, 4, 0, 0]);
+
+        let id_pin = place_key(&mut state, k_pin, [4, 4]); // 16 B
+        state.retain(id_pin);
+        let _id_cold = place_key(&mut state, k_cold, [4, 4]); // 16 B (unreferenced)
+        let id_warm = place_key(&mut state, k_warm, [4, 8]); // 32 B (warm, unpinned)
+        state.retain(id_warm);
+        state.release(id_warm);
+
+        // Trim without `include_referenced` reclaims only cold, keeping pinned + warm.
+        let r1 = state.trim(false);
+        assert_eq!((r1.evicted, r1.freed_bytes), (1, 16));
+        assert_eq!(look(&state, k_cold), None);
+        assert!(matches!(
+            look(&state, k_warm),
+            Some(Lookup::Resident { .. })
+        ));
+        assert!(matches!(look(&state, k_pin), Some(Lookup::Resident { .. })));
+
+        // Pin warm, force AtlasFull on k_full, unpin warm, then trim(true) allows retry.
+        state.retain(id_warm);
+        assert_eq!(
+            state.begin(k_full, &raster([4, 12]), false),
+            Err(GlyphUnplaced::AtlasFull),
+            "48 B needed, only 16 B free"
+        );
+        state.release(id_warm);
+        let r2 = state.trim(true);
+        assert_eq!((r2.evicted, r2.freed_bytes), (1, 32));
+        assert_eq!(
+            look(&state, k_full),
+            None,
+            "AtlasFull entry cleared by trim"
+        );
+        let id_full = place_key(&mut state, k_full, [4, 12]);
+        assert!(matches!(state.lookup(id_full), Lookup::Resident { .. }));
+        state.alloc.check_invariants();
+    }
+
+    #[test]
+    fn abandoned_fling_drops_requests_past_budget_and_recycles_entries() {
+        let mut state = state(4 << 20);
+        let window = state.join(Arc::new(GlyphWaiter::new()));
+
+        // Simulate a fling abandoning far more first uses than ABANDONED_PREWARM_CAP.
+        let total = (ABANDONED_PREWARM_CAP + 800) as u32;
+        for n in 0..total {
+            state.request(key([230, n, 0, 0]), window);
+        }
+        let mut chunk = Vec::new();
+        while state.next_chunk(&mut chunk, crate::RASTER_CHUNK) {}
+        // Prewarm queue is strictly capped at ABANDONED_PREWARM_CAP, excess dropped.
+        assert_eq!(state.stats.abandoned, u64::from(total));
+        assert_eq!(state.stats.abandoned_dropped, 800);
+        assert!(state.prewarm.len() <= ABANDONED_PREWARM_CAP);
+        assert!(!state.free_entries.is_empty(), "dropped entries recycled");
+        assert_eq!(state.stats.entries as usize, state.map.len());
+
+        // Re-requesting a dropped key queues cleanly as a fresh first use and reuses a slot.
+        let entries_before = state.entries.len();
+        let dropped_key = key([230, total - 1, 0, 0]);
+        assert_eq!(look(&state, dropped_key), None);
+        let (lookup, queued) = want(&mut state, dropped_key, window);
+        assert!(matches!(lookup, Lookup::Pending { .. }) && queued);
+        assert_eq!(
+            state.entries.len(),
+            entries_before,
+            "reused recycled entry slot without growing table"
+        );
+    }
+
+    /// `atlas/clock_sweep_8k`: scanning 8,192 dense bitset entries with
+    /// `trailing_zeros` (all 128 words scanned before finding a victim at
+    /// the tail) must stay at or under 2 us in release builds.
+    #[test]
+    fn atlas_clock_sweep_8k() {
+        const N: u32 = 8_192;
+        let mut state = state(N * 32);
+        for i in 0..N {
+            let id = place_key(&mut state, key([240, i, 0, 0]), [4, 8]); // 32 B each
+            if i + 1 < N {
+                state.retain(id);
+            } else {
+                // Only the final entry (word 127, bit 63) is unpinned & warm,
+                // forcing a full 2-pass 128-word CLOCK scan every round.
+                state.retain(id);
+                state.release(id);
+            }
+        }
+        assert_eq!(state.stats.heap_used, u64::from(N * 32));
+
+        let mut best_ns = u128::MAX;
+        let mut total_ns = 0u128;
+        const ROUNDS: u32 = 32;
+        for r in 0..ROUNDS {
+            state.clock_word = 0;
+            let victim_key = key([240, N + r, 0, 0]);
+            let start = std::time::Instant::now();
+            let off = state.evict_for(32).expect("tail entry evicted");
+            let ns = start.elapsed().as_nanos();
+            best_ns = best_ns.min(ns);
+            total_ns += ns;
+            // Re-occupy the freed 32-byte block with a warm unpinned entry at the
+            // same tail index (popped straight from `free_entries`) for the next round.
+            state.alloc.free(off);
+            let id = place_key(&mut state, victim_key, [4, 8]);
+            state.retain(id);
+            state.release(id);
+        }
+        let min_micros = best_ns as f64 / 1_000.0;
+        let avg_micros = (total_ns as f64 / f64::from(ROUNDS)) / 1_000.0;
+        eprintln!("atlas/clock_sweep_8k: best_us={min_micros:.3} mean_us={avg_micros:.3}");
+        #[cfg(not(debug_assertions))]
+        assert!(
+            min_micros <= 2.0,
+            "CLOCK sweep 8k best {min_micros:.3} us exceeded 2 us target"
+        );
+        state.alloc.check_invariants();
     }
 }

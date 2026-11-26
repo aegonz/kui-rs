@@ -485,6 +485,14 @@ fn a_full_heap_draws_nothing_for_what_did_not_fit_and_counts_it() {
     ]));
     let fill = |n: usize| shared.fill_glyph(scene.key(n), &scene.rasters[n].raster());
     assert_eq!(fill(0), Ok(()));
+    // Pin `fits` in a window's slot table so CLOCK eviction cannot evict it:
+    // a full heap of pinned glyphs refuses what does not fit with `AtlasFull`.
+    let mut holder = WindowRenderer::new(&shared, scene.config());
+    let mut pin = FrameDelta::new();
+    pin.flags.insert(DeltaFlags::FULL);
+    pin.write_row(common::root_prop(), common::root_row(1.0, 0.0, 0.0));
+    pin.assign_slot(fits, scene.key(0)).expect("slot 0");
+    holder.apply(&pin);
     assert_eq!(fill(1), Err(GlyphUnplaced::AtlasFull));
     assert_eq!(fill(2), Err(GlyphUnplaced::TooLarge));
     assert_eq!(
@@ -513,6 +521,15 @@ fn a_full_heap_draws_nothing_for_what_did_not_fit_and_counts_it() {
     );
     let glyphs = window.counters().glyphs;
     assert_eq!((glyphs.resident, glyphs.unplaced), (1, 2), "{glyphs:?}");
+    // Once every window drops its pin on `fits`, CLOCK evicts it on demand
+    // so a new glyph of the same size places cleanly.
+    drop(holder);
+    drop(window);
+    assert_eq!(
+        shared.fill_glyph(key(scene.tag, 98), &scene.rasters[0].raster()),
+        Ok(())
+    );
+    assert_eq!(shared.glyph_atlas_stats().evicted, 1);
     let malformed = GlyphRaster {
         size: [4, 4],
         bearing: [0, 0],

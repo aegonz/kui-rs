@@ -382,7 +382,6 @@ impl HeapAlloc {
     /// Free the live block at `offset`, immediately coalescing with adjacent
     /// free blocks on either side: returns the bytes freed (or `0` if `offset`
     /// is not live).
-    #[cfg_attr(not(test), expect(dead_code))]
     pub(crate) fn free(&mut self, offset: u32) -> u32 {
         let Some(mut id) = self.offset_map.remove(offset) else {
             debug_assert!(false, "free of unknown heap offset {offset}");
