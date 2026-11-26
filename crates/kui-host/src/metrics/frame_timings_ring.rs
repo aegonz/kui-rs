@@ -2,12 +2,14 @@
 //!
 //! One record per frame the window loop ends, in the order it ends them,
 //! which is `frame_id` order. Storage is allocated once in
-//! [`FrameTimingsRing::new`]; `commit`, `amend_presented`, and `amend_gpu`
-//! never allocate, and [`FrameTimingsRing::latest`] reserves its output before
-//! taking the lock.
+//! [`FrameTimingsRing::new`]; `commit`, `commit_with_gpu`, `amend_presented`,
+//! and `amend_gpu` never allocate, and [`FrameTimingsRing::latest`] reserves
+//! its output before taking the lock.
 
 use kui_frame::timings::{DrawableReading, FrameTimings};
 use parking_lot::Mutex;
+
+use crate::graphics::gpu_completion::FrameGpuCost;
 
 /// How many of the newest records [`FrameTimingsRing::amend_presented`]
 /// searches.
@@ -49,11 +51,40 @@ impl FrameTimingsRing {
 
     /// Append `record`, overwriting the oldest one when full.
     pub fn commit(&self, record: FrameTimings) {
+        self.commit_with_gpu(record, &[]);
+    }
+
+    /// Amend completed earlier frames from `gpu_done` and append `record` under
+    /// a single ring lock, overwriting the oldest record when full.
+    ///
+    /// Never allocates after construction.
+    pub fn commit_with_gpu(&self, record: FrameTimings, gpu_done: &[FrameGpuCost]) {
         let capacity = self.capacity as u64;
         let mut state = self.state.lock();
+        for done in gpu_done {
+            let gpu_ns = u64::try_from(done.cost.as_nanos()).unwrap_or(u64::MAX);
+            let _ = Self::amend_gpu_locked(&mut state, capacity, done.frame_id, gpu_ns);
+        }
         let index = (state.committed % capacity) as usize;
         state.records[index] = record;
         state.committed += 1;
+    }
+
+    fn amend_gpu_locked(
+        state: &mut RingState,
+        capacity: u64,
+        frame_id: u64,
+        gpu_cost_ns: u64,
+    ) -> Option<FrameTimings> {
+        let scan = state.committed.min(capacity).min(AMEND_SCAN as u64);
+        for back in 1..=scan {
+            let index = ((state.committed - back) % capacity) as usize;
+            if state.records[index].frame_id == frame_id {
+                state.records[index].gpu_cost_ns = Some(gpu_cost_ns);
+                return Some(state.records[index]);
+            }
+        }
+        None
     }
 
     /// Apply a drawable's presented `reading` to the newest record with
@@ -89,15 +120,7 @@ impl FrameTimingsRing {
     pub fn amend_gpu(&self, frame_id: u64, gpu_cost_ns: u64) -> Option<FrameTimings> {
         let capacity = self.capacity as u64;
         let mut state = self.state.lock();
-        let scan = state.committed.min(capacity).min(AMEND_SCAN as u64);
-        for back in 1..=scan {
-            let index = ((state.committed - back) % capacity) as usize;
-            if state.records[index].frame_id == frame_id {
-                state.records[index].gpu_cost_ns = Some(gpu_cost_ns);
-                return Some(state.records[index]);
-            }
-        }
-        None
+        Self::amend_gpu_locked(&mut state, capacity, frame_id, gpu_cost_ns)
     }
 
     /// Append the newest `max` records to `out`, oldest first. `out` is
@@ -259,14 +282,49 @@ mod tests {
     }
 
     #[test]
+    fn commit_with_gpu_amends_earlier_records_and_appends_under_one_lock() {
+        use std::time::Duration;
+
+        let ring = FrameTimingsRing::new(8);
+        ring.commit(record(1));
+        ring.commit(record(2));
+        ring.commit_with_gpu(
+            record(3),
+            &[
+                FrameGpuCost {
+                    frame_id: 1,
+                    cost: Duration::from_micros(320),
+                },
+                FrameGpuCost {
+                    frame_id: 2,
+                    cost: Duration::from_micros(410),
+                },
+            ],
+        );
+        let mut out = Vec::new();
+        ring.latest(8, &mut out);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0].gpu_cost_ns, Some(320_000));
+        assert_eq!(out[1].gpu_cost_ns, Some(410_000));
+        assert_eq!(out[2].gpu_cost_ns, None);
+    }
+
+    #[test]
     fn commit_and_amend_are_allocation_free_after_construction() {
+        use std::time::Duration;
+
         let ring = FrameTimingsRing::new(64);
+        let done = [FrameGpuCost {
+            frame_id: 9_998,
+            cost: Duration::from_micros(420),
+        }];
         let before = crate::alloc_counter::thread_snapshot();
         for frame_id in 0..10_000 {
             ring.commit(record(frame_id));
         }
+        ring.commit_with_gpu(record(10_000), &done);
         let _ = ring.amend_presented(9_998, DrawableReading::Missing);
-        let _ = ring.amend_gpu(9_998, 420_000);
+        let _ = ring.amend_gpu(9_999, 430_000);
         let delta = crate::alloc_counter::thread_snapshot().delta_since(before);
         assert!(
             delta.is_zero(),

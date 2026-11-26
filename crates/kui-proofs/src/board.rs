@@ -1,5 +1,6 @@
 //! Shared 1,000-key feel-switch board used by both the on-screen window proof
-//! (`examples/theme_switch.rs`) and its headless twin (`tests/theme_switch.rs`).
+//! (`crates/kui-proofs/src/bin/theme_switch.rs`) and its headless twin
+//! (`crates/kui-app/tests/theme_switch.rs`).
 //!
 //! Matches `kui_widgets::ab`'s 1,000-key layout (25 rows × 40 `Button`s, one in
 //! ten `Finish::Primary`, `Rubber` ↔ `SWITCH` with squarer corners in the same

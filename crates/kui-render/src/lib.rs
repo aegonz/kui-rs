@@ -66,3 +66,6 @@ pub use window::{
     ApplyReport, Counters, FrameReport, FullReason, Outcome, Readback, RetainedTarget,
     WindowConfig, WindowRenderer,
 };
+
+/// Whether `kui-render` was built with its test-only `testing` feature.
+pub const TESTING_ENABLED: bool = cfg!(feature = "testing");

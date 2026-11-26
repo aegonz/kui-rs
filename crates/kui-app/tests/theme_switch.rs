@@ -1,7 +1,7 @@
 //! Headless verification of the F-397 1,000-key feel-switch proof in
 //! `kui-app`'s real window loop (`Harness`, no native window).
 //!
-//! Proves offscreen what `examples/theme_switch.rs` measures on screen:
+//! Proves offscreen what `crates/kui-proofs/src/bin/theme_switch.rs` measures on screen:
 //! - Switching feel on the shared 1,000-key board repaints exactly 1,000 keys
 //!   with 0 Build/Measure/Place/Props visits, changes the rendered pixels on
 //!   the retained target, and restores identical pixels when switched back.
@@ -15,7 +15,7 @@
 //!   allocations.
 
 #[allow(dead_code)]
-#[path = "common/theme_switch_board.rs"]
+#[path = "../../kui-proofs/src/board.rs"]
 mod board;
 
 use board::{Board, KEYS, SWITCH, board_config};

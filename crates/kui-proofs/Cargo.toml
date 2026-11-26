@@ -1,0 +1,38 @@
+[package]
+name = "kui-proofs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Self-driving on-screen window proofs built without test-only features (`testing` or `mutants`)"
+license.workspace = true
+repository.workspace = true
+keywords = ["gui", "kui"]
+categories = ["gui"]
+publish = false
+
+[lints]
+workspace = true
+
+# Normal dependencies only — zero `[dev-dependencies]` — so `cargo run` and
+# `cargo test` on `-p kui-proofs` never activate `kui-core/mutants`,
+# `kui-app/testing`, `kui-render/testing`, or `kui-host/testing`.
+[dependencies]
+kui-app = { workspace = true, features = ["metrics"] }
+kui-core.workspace = true
+kui-counters.workspace = true
+kui-frame.workspace = true
+kui-host.workspace = true
+kui-render.workspace = true
+kui-types.workspace = true
+kui-widgets.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2-06.workspace = true
+objc2-06.workspace = true
+objc2-app-kit-03.workspace = true
+objc2-foundation-03.workspace = true
+
+[[bin]]
+name = "theme_switch"
+path = "src/bin/theme_switch.rs"
+test = true

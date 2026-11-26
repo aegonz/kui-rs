@@ -616,8 +616,9 @@ impl CoreWindow {
     /// started returns a detached hub that receives no commits.
     ///
     /// Recording allocates nothing after construction, and takes the hub's
-    /// ring and histogram `parking_lot::Mutex` locks on each frame commit and
-    /// each drawable or GPU timing amendment.
+    /// ring and histogram `parking_lot::Mutex` locks on each frame commit (with
+    /// any completed GPU timing amendments folded under that same ring lock)
+    /// and each drawable presentation amendment.
     ///
     /// # Panics
     ///
@@ -1261,5 +1262,69 @@ mod tests {
                 "full_reason {reason:?}"
             );
         }
+    }
+
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn replanned_sets_counts_and_notifies_frame_probe_for_matching_frame_only() {
+        use std::sync::atomic::{AtomicBool, AtomicU64};
+
+        struct EmptyBody;
+        impl Body for EmptyBody {}
+
+        let wake = WakeSlot::new();
+        let mut core = CoreWindow::new(
+            Viewport {
+                width: 800,
+                height: 600,
+                scale: 1.0,
+            },
+            &wake,
+            Config::default(),
+            EmptyBody,
+            None,
+        );
+        let counts = core.counts();
+        let seen_frame = Arc::new(AtomicU64::new(0));
+        let seen_replanned = Arc::new(AtomicBool::new(false));
+        let hook_frame = Arc::clone(&seen_frame);
+        let hook_replanned = Arc::clone(&seen_replanned);
+
+        core.set_frame_probe(FrameProbe {
+            before: Box::new(|_, _, _, _| {}),
+            after: Box::new(|_, _, _| {}),
+            presented: Some(Box::new(move |frame_id, replanned| {
+                hook_frame.store(frame_id, Ordering::Relaxed);
+                hook_replanned.store(replanned, Ordering::Relaxed);
+            })),
+        });
+
+        let pace = PaceStart {
+            target_ns: 16_666_666,
+            call_ns: 14_000_000,
+            reserve_ns: 2_666_666,
+            period_ns: 8_333_333,
+            margin_ns: None,
+            gpu_predicted_ns: None,
+            lead_held: false,
+        };
+        UiCore::<()>::replanned(&mut core, 7, pace);
+        assert_eq!(counts.replans(), 1);
+
+        UiCore::<()>::presented_call(&mut core, &FrameTimings::new(7));
+        assert_eq!(seen_frame.load(Ordering::Relaxed), 7);
+        assert!(
+            seen_replanned.load(Ordering::Relaxed),
+            "frame 7 was replanned and must notify the probe with true"
+        );
+        assert_eq!(counts.replans(), 1);
+
+        UiCore::<()>::presented_call(&mut core, &FrameTimings::new(8));
+        assert_eq!(seen_frame.load(Ordering::Relaxed), 8);
+        assert!(
+            !seen_replanned.load(Ordering::Relaxed),
+            "frame 8 was not replanned and must notify the probe with false"
+        );
+        assert_eq!(counts.replans(), 1);
     }
 }

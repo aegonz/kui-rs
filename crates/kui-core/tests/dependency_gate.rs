@@ -19,9 +19,15 @@
 //! - **The widgets** (w-design §2): `kui-widgets`' closure reaches no
 //!   crate the core must not, and among KUI crates only the core and what
 //!   the core may reach ([`WIDGETS_ALLOWED`]). Neither the core nor the
-//!   host reaches it; `kui-app` names it only as a dev-dependency (for the
-//!   `theme_switch` window proof example, F-397), never as a normal or
-//!   build dependency.
+//!   host reaches it; `kui-app` names it only as a dev-dependency (for
+//!   end-to-end M1 widget tests and the headless `theme_switch` proof),
+//!   never as a normal or build dependency.
+//! - **The window proofs** (`kui-proofs`, F-397): an unpublishable
+//!   workspace crate with normal dependencies only (zero dev-dependencies)
+//!   that builds on-screen window proofs (`theme_switch`) against
+//!   `kui-app/metrics` and `kui-widgets` without enabling `kui-core/mutants`
+//!   or any `testing` feature, and reaches neither `kui` nor any benchmark
+//!   or oracle crate. No other crate depends on it.
 //! - **The leaf crates** (ADR-049 decision 1): `kui-types`, `kui-records`
 //!   and `kui-text` are shared by the core, the renderer and the host, so
 //!   none reaches a GPU, window or objc2 crate ([`gpu_or_window`]), and each
@@ -72,6 +78,7 @@ const CORE_FORBIDDEN: &[&str] = &[
     "objc2-metal",
     "kui-app",
     "kui",
+    "kui-proofs",
     "kui-reference",
     "kui-widgets",
 ];
@@ -82,7 +89,14 @@ const CORE_FORBIDDEN: &[&str] = &[
 const CORE_ALLOWED: &[&str] = &["kui-records", "kui-text", "kui-types"];
 
 /// Crates the host must never reach: the core and the crates above it.
-const HOST_FORBIDDEN: &[&str] = &["kui-core", "kui-app", "kui", "kui-reference", "kui-widgets"];
+const HOST_FORBIDDEN: &[&str] = &[
+    "kui-core",
+    "kui-app",
+    "kui",
+    "kui-proofs",
+    "kui-reference",
+    "kui-widgets",
+];
 
 /// The facade's direct normal dependencies: exactly these, all KUI crates,
 /// since it only re-exports them.
@@ -439,6 +453,103 @@ fn the_app_reaches_widgets_as_a_dev_dependency_only() {
         BTreeSet::from(["dev"]),
         "kui-app's kui-widgets dependency must be dev-only (F-397): {kinds:?}"
     );
+}
+
+/// `kui-proofs` (F-397) is an unpublishable leaf proof package with normal
+/// dependencies only: it reaches `kui-app` and `kui-widgets` (not `kui`,
+/// `kui-oracle`, `kui-reference`, or `kui-render-bench`), nothing in the
+/// workspace depends on it, and its resolved feature graph activates
+/// `kui-app/metrics` without `kui-core/mutants` or any `testing` feature.
+#[test]
+fn kui_proofs_builds_without_testing_or_mutants_and_reaches_no_facade() {
+    let graph = graph();
+    let proofs_id = id_of(graph, "kui-proofs");
+    let reached_names = reached(graph, "kui-proofs");
+    assert!(
+        reached_names.contains("kui-app") && reached_names.contains("kui-widgets"),
+        "control: kui-proofs must reach kui-app and kui-widgets: {reached_names:?}"
+    );
+    for forbidden in ["kui", "kui-oracle", "kui-reference", "kui-render-bench"] {
+        assert!(
+            !reached_names.contains(forbidden),
+            "kui-proofs must not reach {forbidden}: {reached_names:?}"
+        );
+    }
+
+    let mut dependants = Vec::new();
+    let mut proofs_pkg = None;
+    for package in metadata()["packages"].as_array().expect("packages") {
+        let name = package["name"].as_str().expect("name");
+        let id = package["id"].as_str().expect("id");
+        if graph.members.get(name).map(String::as_str) != Some(id) {
+            continue;
+        }
+        if id == proofs_id {
+            proofs_pkg = Some(package);
+        } else {
+            for dep in package["dependencies"].as_array().expect("dependencies") {
+                if dep["name"].as_str() == Some("kui-proofs") {
+                    let kind = dep["kind"].as_str().unwrap_or("normal");
+                    dependants.push(format!("{name} ({kind})"));
+                }
+            }
+        }
+    }
+    assert!(
+        dependants.is_empty(),
+        "no workspace crate may depend on kui-proofs: {dependants:?}"
+    );
+    let proofs_pkg = proofs_pkg.expect("kui-proofs package in metadata");
+    assert_eq!(
+        proofs_pkg["publish"].as_array().map(Vec::as_slice),
+        Some(&[][..]),
+        "kui-proofs must stay publish = false"
+    );
+    for dep in proofs_pkg["dependencies"].as_array().expect("dependencies") {
+        assert!(
+            dep["kind"].is_null(),
+            "kui-proofs must have normal dependencies only (no dev/build deps): {dep}"
+        );
+    }
+
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.toml");
+    let output = Command::new(cargo)
+        .args([
+            "tree",
+            "--offline",
+            "--manifest-path",
+            manifest.to_str().expect("utf-8 manifest path"),
+            "-p",
+            "kui-proofs",
+            "-e",
+            "features",
+            "--prefix",
+            "none",
+        ])
+        .output()
+        .expect("run cargo tree on kui-proofs");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let tree = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        tree.contains("kui-app feature \"metrics\""),
+        "control: kui-proofs must enable kui-app/metrics:\n{tree}"
+    );
+    for forbidden in [
+        "kui-core feature \"mutants\"",
+        "kui-app feature \"testing\"",
+        "kui-render feature \"testing\"",
+        "kui-host feature \"testing\"",
+    ] {
+        assert!(
+            !tree.contains(forbidden),
+            "kui-proofs must not activate {forbidden}:\n{tree}"
+        );
+    }
 }
 
 /// Every manifest's ask for `kui-core`'s `mutants`: `(package, how)`, where
