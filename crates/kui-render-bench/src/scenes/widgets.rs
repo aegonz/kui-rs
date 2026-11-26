@@ -28,7 +28,7 @@ static SWITCH_KEY: Recipe = Recipe {
     radius: CornerRadii::all(6.0),
     ..*RUBBER.recipe(Part::Key, Finish::Neutral)
 };
-static SWITCH_DOME: Recipe = Recipe {
+pub(crate) static SWITCH_DOME: Recipe = Recipe {
     radius: CornerRadii::all(6.0),
     ..*RUBBER.recipe(Part::Key, Finish::Primary)
 };
@@ -41,10 +41,6 @@ pub(crate) static SWITCH: Feel = RUBBER
     .part(Part::Key, &SWITCH_KEY)
     .with(Part::Key, Finish::Primary, &SWITCH_DOME)
     .part(Part::FocusRing, &SWITCH_RING);
-pub(crate) static OVERRIDE: Feel =
-    RUBBER
-        .derive("bench override")
-        .with(Part::Key, Finish::Primary, &SWITCH_DOME);
 pub(crate) const NIGHT: Scheme = DARK_TITANIUM
     .derive("bench night")
     .with(Token::Bg, Srgb::hex(0x20_24_2a))

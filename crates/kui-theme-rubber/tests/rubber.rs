@@ -99,11 +99,22 @@ fn rubber_fits_and_exposes_expected_recipes_and_bundle() {
             .len(),
         5
     );
-    // Positive and Negative have dedicated borderless Soft Rubber recipes.
+    // Positive and Negative have dedicated borderless Soft Rubber recipes matching
+    // `2026-11-23-soft-rubber-translation.md` §2 (idle, hover glow, pressed sheen).
     let neutral = RUBBER.recipe(Part::Key, Finish::Neutral);
-    for (finish, expected_ink) in [
-        (Finish::Positive, Token::PositiveInk),
-        (Finish::Negative, Token::NegativeInk),
+    for (finish, expected_ink, expected_glow, expected_sheen) in [
+        (
+            Finish::Positive,
+            Token::PositiveInk,
+            Token::SuccessGlow,
+            Token::PositiveSheen,
+        ),
+        (
+            Finish::Negative,
+            Token::NegativeInk,
+            Token::DangerGlow,
+            Token::NegativeSheen,
+        ),
     ] {
         let r = RUBBER.recipe(Part::Key, finish);
         assert_ne!(r, neutral, "{finish:?} must not alias Neutral");
@@ -111,7 +122,61 @@ fn rubber_fits_and_exposes_expected_recipes_and_bundle() {
         assert_eq!(r.look(State::Idle).border, Token::Clear);
         assert_eq!(r.look(State::Idle).ink, expected_ink);
         assert_eq!(r.look(State::Idle).layers.len(), 5);
+        // Hover: 5 layers including outer glow `(0, 0, σ7, spread -5)`.
+        let hover_layers = r.look(State::Hover).layers;
+        assert_eq!(hover_layers.len(), 5);
+        assert!(
+            hover_layers.contains(&kui_widgets::feel::Layer::Outer(
+                kui_widgets::feel::Shade::new(0.0, 0.0, 7.0, expected_glow).spread(-5.0)
+            )),
+            "{finish:?} hover must include outer glow {expected_glow:?}"
+        );
+        // Pressed: inner sheen at `(-3.0, -3.0, σ4.0)`.
+        let pressed_layers = r.look(State::Pressed).layers;
+        assert!(
+            pressed_layers.contains(&kui_widgets::feel::Layer::Inner(
+                kui_widgets::feel::Shade::new(-3.0, -3.0, 4.0, expected_sheen)
+            )),
+            "{finish:?} pressed must include inner sheen (-3, -3, σ4) {expected_sheen:?}"
+        );
     }
+    // N3: custom brand palette built via public `accent_row` derives Primary
+    // hover and pressed faces from the brand hue (never Persimmon orange).
+    let teal = kui_widgets::Palette::new(
+        "Brand Teal",
+        kui_theme_rubber::accent_row(
+            Srgb::hex(0x00_99_88),
+            Srgb::hex(0x14_b8_a6),
+            Srgb::hex(0x0f_76_6e),
+            Srgb::rgba(0, 153, 136, 0.16),
+            Srgb::rgba(0, 153, 136, 0.44),
+            Srgb::rgba(0, 153, 136, 0.82),
+            Srgb::hex(0x04_1a_17),
+        ),
+        kui_theme_rubber::accent_row(
+            Srgb::hex(0x0d_94_88),
+            Srgb::hex(0x14_b8_a6),
+            Srgb::hex(0x0f_76_6e),
+            Srgb::rgba(13, 148, 136, 0.13),
+            Srgb::rgba(13, 148, 136, 0.34),
+            Srgb::rgba(13, 148, 136, 0.82),
+            Srgb::hex(0xff_ff_ff),
+        ),
+    );
+    let teal_dark = teal.block(&DARK_TITANIUM);
+    let persimmon_dark = PERSIMMON.block(&DARK_TITANIUM);
+    assert_eq!(
+        teal_dark[Token::PrimaryHovHi as usize - CHROME_TOKENS],
+        Srgb::hex(0x14_b8_a6).brightness(1.06)
+    );
+    assert_eq!(
+        teal_dark[Token::PrimaryPrsHi as usize - CHROME_TOKENS],
+        Srgb::hex(0x0f_76_6e).brightness(0.94)
+    );
+    assert_ne!(
+        teal_dark[Token::PrimaryHovHi as usize - CHROME_TOKENS],
+        persimmon_dark[Token::PrimaryHovHi as usize - CHROME_TOKENS]
+    );
     // Verify derived schemes/palettes work cleanly over the exported consts.
     let custom = DARK_TITANIUM
         .derive("Custom")

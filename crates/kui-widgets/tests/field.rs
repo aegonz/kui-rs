@@ -3019,34 +3019,54 @@ fn field_focus_ring_follows_part_field_ring_across_feel_switch() {
         .part(Part::FieldRing, &WIDE_FIELD_RING);
 
     #[derive(PartialEq)]
-    struct RingFieldScreen {
-        state: StateId<FieldState>,
+    struct TwoFieldsScreen {
+        focused: StateId<FieldState>,
+        unfocused: StateId<FieldState>,
         style: StyleId,
     }
-    impl Component for RingFieldScreen {
+    impl Component for TwoFieldsScreen {
         fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-            ui.add(TextField::new(self.state, self.style).width(180.0));
+            ui.column(Flex::column().gap(12.0), |ui| {
+                ui.add(TextField::new(self.focused, self.style).width(180.0));
+                ui.add(TextField::new(self.unfocused, self.style).width(180.0));
+            });
         }
     }
 
-    let (cfg, style) = text_config();
-    let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
-    unrooted.set_viewport(320, 120, 1.0);
-    let (themes, wide_id, state) = {
-        let mut lease = unrooted.lease();
-        let themes = THEME.install(&mut lease);
-        let wide_id = themes.add_feel(&mut lease, &WIDE_RING_FEEL);
-        let state = lease.insert_state(|cx| FieldState::with_text(cx, "hello"));
-        (themes, wide_id, state)
+    let build = |feel: &'static Feel| {
+        let (cfg, style) = text_config();
+        let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
+        unrooted.set_viewport(320, 200, 1.0);
+        let (themes, wide_id, focused, unfocused) = {
+            let mut lease = unrooted.lease();
+            let themes = kui_widgets::Theme::new(
+                kui_widgets::probe::SCHEME,
+                kui_widgets::probe::PALETTE,
+                feel,
+            )
+            .install(&mut lease);
+            let wide_id = themes.add_feel(&mut lease, &WIDE_RING_FEEL);
+            let focused = lease.insert_state(|cx| FieldState::with_text(cx, "hello"));
+            let unfocused = lease.insert_state(|cx| FieldState::with_text(cx, "idle"));
+            (themes, wide_id, focused, unfocused)
+        };
+        let mut phases = unrooted.root(themes.root(TwoFieldsScreen {
+            focused,
+            unfocused,
+            style,
+        }));
+        let mut delta = FrameDelta::with_capacity(CAP);
+        step_frame(&mut phases, &mut delta, true);
+        let nodes = nodes_of::<TextFieldBody<StateId<FieldState>>>(&phases);
+        assert_eq!(nodes.len(), 2);
+        phases.lease().focus(Some(nodes[0]));
+        let mut pending = kui_core::input::Pending::new();
+        phases.dispatch(&mut pending, std::time::Instant::now());
+        step_frame(&mut phases, &mut delta, false);
+        (phases, themes, wide_id, delta)
     };
-    let mut phases = unrooted.root(themes.root(RingFieldScreen { state, style }));
-    let mut delta = FrameDelta::with_capacity(CAP);
-    step_frame(&mut phases, &mut delta, true);
-    let field_node = nodes_of::<TextFieldBody<StateId<FieldState>>>(&phases)[0];
-    phases.lease().focus(Some(field_node));
-    let mut pending = kui_core::input::Pending::new();
-    phases.dispatch(&mut pending, std::time::Instant::now());
-    step_frame(&mut phases, &mut delta, false);
+
+    let (mut phases, themes, wide_id, mut delta) = build(&kui_widgets::probe::FEEL);
 
     let find_ring = |d: &FrameDelta| -> Option<QuadRec> {
         d.segments()
@@ -3064,8 +3084,21 @@ fn field_focus_ring_follows_part_field_ring_across_feel_switch() {
         Some(themes.look().paint(Token::Accent))
     );
 
+    // Switching only `Part::FieldRing` repaints ONLY the focused field (Paint == 1,
+    // 0 Paint on the unfocused field, 0 Build/Measure/Place).
+    let before = phases.visits();
     assert!(themes.set_feel(&mut phases.lease(), wide_id));
     step_frame(&mut phases, &mut delta, false);
+    let step = phases.visits().since(before);
+    assert_eq!(step.lane(BUILD), 0);
+    assert_eq!(step.lane(MEASURE), 0);
+    assert_eq!(step.lane(PLACE), 0);
+    assert_eq!(
+        step.lane(PAINT),
+        1,
+        "only the focused TextField reads Part::FieldRing; unfocused field must not repaint"
+    );
+
     let switched_ring = find_ring(&delta).expect("switched field focus ring quad");
     assert_eq!(switched_ring.border_w, 3.0);
     assert_eq!(
@@ -3073,4 +3106,27 @@ fn field_focus_ring_follows_part_field_ring_across_feel_switch() {
         Some(themes.look().paint(Token::Danger))
     );
     assert_ne!(initial_ring.rect, switched_ring.rect);
+
+    // Incremental segment bytes after feel switch match a fresh build on WIDE_RING_FEEL.
+    let seg_bytes = |p: &mut Phases| -> Vec<(u32, Vec<u8>)> {
+        let mut full = FrameDelta::with_capacity(CAP);
+        step_frame(p, &mut full, true);
+        full.segments()
+            .iter()
+            .map(|s| {
+                let b = full
+                    .runs_of(s)
+                    .iter()
+                    .flat_map(|r| full.run_bytes(r).to_vec())
+                    .collect();
+                (s.id.index(), b)
+            })
+            .collect()
+    };
+    let (mut fresh, _, _, _) = build(&WIDE_RING_FEEL);
+    assert_eq!(
+        seg_bytes(&mut phases),
+        seg_bytes(&mut fresh),
+        "incremental FieldRing feel switch must match fresh build byte-for-byte"
+    );
 }

@@ -1015,7 +1015,7 @@ fn reference_and_examples_avoid_post_mount_root_patching() {
 
 /// Case-insensitive named-look terms forbidden anywhere inside
 /// `crates/kui-widgets/src/` once named looks live in their own `kui-theme-*`
-/// crates (owner ruling 2026-11-25, R6).
+/// crates (owner ruling 2026-11-25, R6, Batch 20 N1).
 const FORBIDDEN_WIDGETS_LOOKS: &[&str] = &[
     "rubber",
     "smoked",
@@ -1031,10 +1031,44 @@ const FORBIDDEN_WIDGETS_LOOKS: &[&str] = &[
     "cyan",
 ];
 
+/// Strip `kui-theme-<name>` / `kui_theme_<name>` crate references from doc
+/// comments so docs can point users to external theme crates without bypassing
+/// the look ban in code or other comments (Batch 20 N1 hole 5 / N4).
+fn strip_theme_crate_names(doc_line: &str) -> String {
+    let bytes = doc_line.as_bytes();
+    let mut out = String::with_capacity(doc_line.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let rest = &doc_line[i..];
+        let matched = rest.starts_with("kui-theme-") || rest.starts_with("kui_theme_");
+        if matched {
+            i += 10;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-' || bytes[i] == b'_')
+            {
+                i += 1;
+            }
+        } else {
+            let ch = rest.chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
 fn find_forbidden_widgets_looks(source: &str) -> Vec<(usize, &'static str)> {
     let mut hits = Vec::new();
     for (idx, line) in source.lines().enumerate() {
-        let lower = line.to_ascii_lowercase();
+        let trimmed = line.trim_start();
+        let cleaned;
+        let scan = if trimmed.starts_with("///") || trimmed.starts_with("//!") {
+            cleaned = strip_theme_crate_names(line);
+            cleaned.as_str()
+        } else {
+            line
+        };
+        let lower = scan.to_ascii_lowercase();
         for &pat in FORBIDDEN_WIDGETS_LOOKS {
             if lower.contains(pat) {
                 hits.push((idx + 1, pat));
@@ -1045,21 +1079,67 @@ fn find_forbidden_widgets_looks(source: &str) -> Vec<(usize, &'static str)> {
 }
 
 /// Colour literal constructors forbidden in `crates/kui-widgets/src/` outside
-/// the `testing`-gated `probe.rs` / `ab.rs` modules, doc examples, and
-/// `#[cfg(test)]` unit tests (R6).
-const FORBIDDEN_COLOR_LITERALS: &[&str] = &["Srgb::hex(", "Srgb::rgba("];
+/// `crates/kui-widgets/src/{probe,ab}.rs`, doc comments, and `#[cfg(test)]`
+/// items (R6, Batch 20 N1 holes 1-3).
+const FORBIDDEN_COLOR_LITERALS: &[&str] = &[
+    "Srgb::hex(",
+    "Srgb::rgba(",
+    "Srgb::white(",
+    "Srgb::black(",
+    "Srgb {",
+];
+
+/// Structural check: public named theme items forbidden in `kui-widgets/src/`
+/// outside `crates/kui-widgets/src/probe.rs` (Batch 20 N1 hole 5).
+const FORBIDDEN_PUBLIC_THEME_TYPES: &[&str] = &[": Scheme", ": Palette", ": Feel", ": Theme"];
 
 fn find_forbidden_color_literals(source: &str) -> Vec<(usize, &'static str)> {
     let mut hits = Vec::new();
+    let mut pending_cfg_test = false;
+    let mut skip_braces: usize = 0;
+
     for (idx, line) in source.lines().enumerate() {
         let trimmed = line.trim_start();
+        if skip_braces > 0 {
+            for b in trimmed.bytes() {
+                if b == b'{' {
+                    skip_braces += 1;
+                } else if b == b'}' {
+                    skip_braces -= 1;
+                }
+            }
+            continue;
+        }
         if trimmed == "#[cfg(test)]" {
-            break;
+            pending_cfg_test = true;
+            continue;
+        }
+        if pending_cfg_test {
+            if trimmed.is_empty() || trimmed.starts_with("#[") || trimmed.starts_with("//") {
+                continue;
+            }
+            let opens = trimmed.bytes().filter(|&b| b == b'{').count();
+            let closes = trimmed.bytes().filter(|&b| b == b'}').count();
+            if opens > 0 {
+                skip_braces = opens.saturating_sub(closes);
+                pending_cfg_test = false;
+                continue;
+            }
+            if trimmed.ends_with(';') || trimmed.ends_with(',') {
+                pending_cfg_test = false;
+            }
+            continue;
         }
         if trimmed.starts_with("///") || trimmed.starts_with("//!") {
             continue;
         }
+        let is_type_or_impl = trimmed.starts_with("pub struct Srgb")
+            || trimmed.starts_with("struct Srgb")
+            || trimmed.starts_with("impl Srgb");
         for &pat in FORBIDDEN_COLOR_LITERALS {
+            if pat == "Srgb {" && is_type_or_impl {
+                continue;
+            }
             if trimmed.contains(pat) {
                 hits.push((idx + 1, pat));
             }
@@ -1068,9 +1148,47 @@ fn find_forbidden_color_literals(source: &str) -> Vec<(usize, &'static str)> {
     hits
 }
 
-#[test]
-fn kui_widgets_holds_no_named_rubber_look() {
-    // Positive controls: case-insensitive look terms and colour literals are caught.
+fn find_forbidden_public_theme_items(source: &str) -> Vec<(usize, &'static str)> {
+    let mut hits = Vec::new();
+    for (idx, line) in source.lines().enumerate() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("//") {
+            continue;
+        }
+        let is_const_or_static = (trimmed.starts_with("pub const ")
+            && !trimmed.starts_with("pub const fn "))
+            || trimmed.starts_with("pub static ");
+        if is_const_or_static {
+            for &ty in FORBIDDEN_PUBLIC_THEME_TYPES {
+                if trimmed.contains(ty) {
+                    hits.push((idx + 1, ty));
+                }
+            }
+        }
+    }
+    hits
+}
+
+fn verify_testing_gated_mod(lib_src: &str, mod_decl: &str) -> bool {
+    let lines: Vec<&str> = lib_src.lines().map(str::trim).collect();
+    let Some(pos) = lines.iter().position(|&l| l == mod_decl) else {
+        return false;
+    };
+    let mut i = pos;
+    while i > 0 {
+        i -= 1;
+        let line = lines[i];
+        if line == r#"#[cfg(any(test, feature = "testing"))]"# {
+            return true;
+        }
+        if !line.starts_with("#[") && !line.starts_with("//") {
+            return false;
+        }
+    }
+    false
+}
+
+fn assert_look_gate_positive_controls() {
     assert_eq!(
         find_forbidden_widgets_looks("pub const DARK_TITANIUM: Scheme = ...;"),
         vec![(1, "titanium")]
@@ -1087,13 +1205,15 @@ fn kui_widgets_holds_no_named_rubber_look() {
         find_forbidden_widgets_looks("// Soft Rubber comment"),
         vec![(1, "rubber")]
     );
-    assert_eq!(
-        find_forbidden_widgets_looks("pub const CERAMIC_FIELD: Scheme = ...;"),
-        vec![(1, "ceramic")]
+    assert!(
+        find_forbidden_widgets_looks("//! See `kui-theme-rubber` and `kui-theme-trough`.")
+            .is_empty(),
+        "doc comments may name external kui-theme-* crates"
     );
     assert_eq!(
-        find_forbidden_widgets_looks("pub static TROUGH: Feel = ...;"),
-        vec![(1, "trough")]
+        find_forbidden_widgets_looks("use kui_theme_rubber::THEME;"),
+        vec![(1, "rubber")],
+        "non-doc code still rejects kui_theme_rubber"
     );
     assert_eq!(
         find_forbidden_color_literals("let c = Srgb::hex(0xff_00_00);"),
@@ -1103,14 +1223,61 @@ fn kui_widgets_holds_no_named_rubber_look() {
         find_forbidden_color_literals("let c = Srgb::rgba(255, 255, 255, 0.28);"),
         vec![(1, "Srgb::rgba(")]
     );
-    assert!(find_forbidden_color_literals("/// Srgb::hex(0xff_00_00)").is_empty());
-    assert!(
-        find_forbidden_color_literals("#[cfg(test)]\nmod tests { let _ = Srgb::hex(0); }")
-            .is_empty()
+    assert_eq!(
+        find_forbidden_color_literals("let c = Srgb::white(0.28);"),
+        vec![(1, "Srgb::white(")]
     );
+    assert_eq!(
+        find_forbidden_color_literals("let c = Srgb::black(0.32);"),
+        vec![(1, "Srgb::black(")]
+    );
+    assert_eq!(
+        find_forbidden_color_literals("let c = Srgb { rgb: [0; 3], alpha: 1.0 };"),
+        vec![(1, "Srgb {")]
+    );
+    assert_eq!(
+        find_forbidden_color_literals(
+            "struct Cache {\n    #[cfg(test)]\n    recomputes: u64,\n}\nfn paint() {\n    let _ = Srgb::rgba(255, 85, 26, 0.8);\n}\n"
+        ),
+        vec![(6, "Srgb::rgba(")],
+        "a #[cfg(test)] struct field must not blind production code below it"
+    );
+    assert!(
+        find_forbidden_color_literals(
+            "#[cfg(test)]\nmod tests {\n    fn t() { let _ = Srgb::hex(0); }\n}\nfn after() {}\n"
+        )
+        .is_empty()
+    );
+    assert_eq!(
+        find_forbidden_public_theme_items("pub const MY_LOOK: Scheme = ...;"),
+        vec![(1, ": Scheme")]
+    );
+    assert!(verify_testing_gated_mod(
+        "#[cfg(any(test, feature = \"testing\"))]\n#[doc(hidden)]\npub mod probe;",
+        "pub mod probe;"
+    ));
+    assert!(!verify_testing_gated_mod(
+        "#[doc(hidden)]\npub mod probe;",
+        "pub mod probe;"
+    ));
+}
+
+#[test]
+fn kui_widgets_holds_no_named_rubber_look() {
+    assert_look_gate_positive_controls();
 
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let widgets_src = root.join("crates/kui-widgets/src");
+    let lib_src = std::fs::read_to_string(widgets_src.join("lib.rs")).expect("read lib.rs");
+    assert!(
+        verify_testing_gated_mod(&lib_src, "pub mod probe;"),
+        "pub mod probe; in kui-widgets/src/lib.rs must stay gated by #[cfg(any(test, feature = \"testing\"))]"
+    );
+    assert!(
+        verify_testing_gated_mod(&lib_src, "pub mod ab;"),
+        "pub mod ab; in kui-widgets/src/lib.rs must stay gated by #[cfg(any(test, feature = \"testing\"))]"
+    );
+
     let mut files = Vec::new();
     collect_rs_files(&widgets_src, &mut files);
     files.sort();
@@ -1120,6 +1287,8 @@ fn kui_widgets_holds_no_named_rubber_look() {
         files.len()
     );
 
+    let probe_rel = Path::new("crates/kui-widgets/src/probe.rs");
+    let ab_rel = Path::new("crates/kui-widgets/src/ab.rs");
     let mut offenders = Vec::new();
     for file in &files {
         let src = std::fs::read_to_string(file).expect("read widgets source file");
@@ -1127,8 +1296,7 @@ fn kui_widgets_holds_no_named_rubber_look() {
         for (line, pat) in find_forbidden_widgets_looks(&src) {
             offenders.push(format!("{}:{line}: forbidden look `{pat}`", rel.display()));
         }
-        let fname = file.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if !matches!(fname, "probe.rs" | "ab.rs") {
+        if rel != probe_rel && rel != ab_rel {
             for (line, pat) in find_forbidden_color_literals(&src) {
                 offenders.push(format!(
                     "{}:{line}: forbidden colour literal `{pat}`",
@@ -1136,10 +1304,18 @@ fn kui_widgets_holds_no_named_rubber_look() {
                 ));
             }
         }
+        if rel != probe_rel {
+            for (line, ty) in find_forbidden_public_theme_items(&src) {
+                offenders.push(format!(
+                    "{}:{line}: forbidden public theme item `{ty}`",
+                    rel.display()
+                ));
+            }
+        }
     }
     assert!(
         offenders.is_empty(),
-        "crates/kui-widgets/src/ must hold no named look or hardcoded colour literal:\n{}",
+        "crates/kui-widgets/src/ must hold no named look, hardcoded colour literal, or public theme bundle:\n{}",
         offenders.join("\n")
     );
 }

@@ -345,16 +345,6 @@ impl Look {
         matches!(self.source, Source::Sealed { .. })
     }
 
-    /// The static feel this look is sealed to, if any.
-    #[doc(hidden)]
-    #[must_use]
-    pub const fn sealed_feel(self) -> Option<&'static Feel> {
-        match self.source {
-            Source::Sealed { feel, .. } => Some(feel.0),
-            Source::Bare { .. } | Source::Scope { .. } => None,
-        }
-    }
-
     /// Assert that a theme or sealed feel is present (panicking only for
     /// [`Self::BARE`]) without subscribing to any scope cell.
     #[inline]
@@ -636,12 +626,12 @@ impl<'a> WidgetInput<'a> for CursorCx<'a> {
 /// bundle additions remain backwards-compatible:
 ///
 /// ```compile_fail
-/// use kui_widgets::probe;
+/// # use kui_widgets::probe::{FEEL, PALETTE, SCHEME};
 /// use kui_widgets::Theme;
 /// let _ = Theme {
-///     scheme: probe::SCHEME,
-///     palette: probe::PALETTE,
-///     feel: &probe::FEEL,
+///     scheme: SCHEME,
+///     palette: PALETTE,
+///     feel: &FEEL,
 /// };
 /// ```
 #[derive(Debug, Clone, Copy)]

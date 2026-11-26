@@ -10,8 +10,9 @@
 //! so a scheme or palette switch rewrites palette slots and re-records
 //! nothing.
 //!
-//! Named schemes and palettes live in their own theme crates and construct
-//! [`Scheme`] and [`Palette`] through [`Scheme::new`] and [`Palette::new`].
+//! Named schemes and palettes live in their own theme crates (such as
+//! `kui-theme-rubber` and `kui-theme-trough`) and construct [`Scheme`] and
+//! [`Palette`] through [`Scheme::new`] and [`Palette::new`].
 //!
 //! **Blend space.** KUI blends in linear light and a browser blends CSS
 //! colours in sRGB, so a translucent token's alpha is solved against the
@@ -521,6 +522,15 @@ impl Palette {
 
     /// This palette with `value` for accent token `token` on both its dark
     /// and light rows.
+    ///
+    /// Other accent tokens derived at construction time (such as
+    /// `PrimaryHov*`, `PrimaryPrs*`, and rims) keep their existing values;
+    /// only [`Token::AccentPressLo`] continues to derive from [`Token::Accent`]
+    /// and the active scheme's [`Token::PressLo`] when left [`Srgb::UNSET`].
+    /// To build a full brand palette whose Primary hover and pressed faces
+    /// derive from the new hue, assemble rows with a theme crate's
+    /// `accent_row` helper and [`Palette::new`]; use [`Self::with_dark`] or
+    /// [`Self::with_light`] to override one polarity row alone.
     ///
     /// # Panics
     ///

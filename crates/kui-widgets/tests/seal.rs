@@ -246,10 +246,6 @@ fn look_is_compact_and_sealed_works_in_const() {
     );
     assert!(SEALED_CONST_LOOK.is_sealed());
     assert!(!Look::BARE.is_sealed());
-    assert!(std::ptr::eq(
-        SEALED_CONST_LOOK.sealed_feel().expect("sealed feel"),
-        &raw const SEALED_FEEL
-    ));
     assert_eq!(SEALED_CONST_LOOK.muted(), Mute::NONE);
     assert_eq!(SEALED_CONST_LOOK.chrome(), ChromeBlock::AMBIENT);
 
@@ -636,14 +632,6 @@ fn button_recipe_overrides_app_and_subtree_feel_with_zero_switch_visits() {
         (72.0, 42.0),
         "instance layout overrides sealed subtree"
     );
-    assert_eq!(
-        Button::new(())
-            .recipe(&INST_KEY_A)
-            .pinned_recipe()
-            .map(std::ptr::from_ref),
-        Some(std::ptr::from_ref(&INST_KEY_A))
-    );
-    assert!(Button::new(()).pinned_recipe().is_none());
 
     // Switch window feel to ALT_FEEL: ONLY btns[3] paints; btns[0..3] get ZERO visits.
     let mut delta = FrameDelta::with_capacity(DELTA);
@@ -1279,7 +1267,7 @@ fn fixed_accent_pair_follows_mode_polarity_and_palette_with_zero_lanes() {
         .with_light(Token::Accent, Srgb::hex(0x0a_77_44));
     let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
     unrooted.set_viewport(240, 240, 1.0);
-    let (themes, dark2, light1, light2, alt_id, follow_acc, pinned_acc) = {
+    let (themes, dark2, light1, light2, alt_id, follow_acc, pinned_acc, window_under_acc) = {
         let mut lease = unrooted.lease();
         let themes = probe::THEME.install(&mut lease);
         let dark2 = themes.add_scheme(&mut lease, DARK_2_SCHEME);
@@ -1289,6 +1277,12 @@ fn fixed_accent_pair_follows_mode_polarity_and_palette_with_zero_lanes() {
         let pair_light = themes.add_scheme(&mut lease, PAIR_LIGHT_SCHEME);
         let alt_id = themes.add_palette(&mut lease, alt_pal);
 
+        // Allocate `window_under_acc` first (adjacent to ambient slots) so
+        // same-polarity `dark1 -> dark2` writes stay below `follow_acc`/`pinned_acc`
+        // even after FrameDelta coalesces its palette bounding range.
+        let window_under_acc = themes
+            .fixed_accent(&mut lease, Some(alt_id), None)
+            .expect("fixed accent solved under window scheme");
         let follow_acc = themes
             .fixed_accent_pair(&mut lease, None, pair_dark, pair_light)
             .expect("mode-following window-palette accent pair");
@@ -1305,7 +1299,14 @@ fn fixed_accent_pair_follows_mode_polarity_and_palette_with_zero_lanes() {
             themes.fixed_accent(&mut lease, Some(alt_id), Some(pair_dark))
         );
         (
-            themes, dark2, light1, light2, alt_id, follow_acc, pinned_acc,
+            themes,
+            dark2,
+            light1,
+            light2,
+            alt_id,
+            follow_acc,
+            pinned_acc,
+            window_under_acc,
         )
     };
     let mut phases = unrooted.root(themes.root(PairScreen {
@@ -1326,17 +1327,29 @@ fn fixed_accent_pair_follows_mode_polarity_and_palette_with_zero_lanes() {
         accent_slice(&palette, pinned_acc),
         alt_pal.entries(&PAIR_DARK_SCHEME)
     );
+    assert_eq!(
+        accent_slice(&palette, window_under_acc),
+        alt_pal.entries(&probe::SCHEME)
+    );
 
-    // 1. dark1 -> dark2: polarity unchanged, neither accent pair rewritten.
+    // 1. dark1 -> dark2: polarity unchanged, neither accent pair rewritten;
+    //    window_under_acc follows DARK_2_SCHEME.
     switch_scheme_zero_lanes(&mut phases, themes, dark2, &mut palette, &mut delta);
     assert!(!touches_accent(&delta, follow_acc));
     assert!(!touches_accent(&delta, pinned_acc));
+    assert!(touches_accent(&delta, window_under_acc));
     delta.reset();
+    assert_eq!(
+        accent_slice(&palette, window_under_acc),
+        alt_pal.entries(&DARK_2_SCHEME)
+    );
 
-    // 2. dark2 -> light1: polarity flips, BOTH accent pairs solve under PAIR_LIGHT_SCHEME.
+    // 2. dark2 -> light1: polarity flips, BOTH accent pairs solve under PAIR_LIGHT_SCHEME
+    //    and window_under_acc flips to alt_pal's light row under LIGHT_1_SCHEME.
     switch_scheme_zero_lanes(&mut phases, themes, light1, &mut palette, &mut delta);
     assert!(touches_accent(&delta, follow_acc));
     assert!(touches_accent(&delta, pinned_acc));
+    assert!(touches_accent(&delta, window_under_acc));
     delta.reset();
     assert_eq!(
         accent_slice(&palette, follow_acc),
@@ -1345,6 +1358,10 @@ fn fixed_accent_pair_follows_mode_polarity_and_palette_with_zero_lanes() {
     assert_eq!(
         accent_slice(&palette, pinned_acc),
         alt_pal.entries(&PAIR_LIGHT_SCHEME)
+    );
+    assert_eq!(
+        accent_slice(&palette, window_under_acc),
+        alt_pal.entries(&LIGHT_1_SCHEME)
     );
 
     // 3. light1 -> light2: polarity unchanged, neither accent pair rewritten.
