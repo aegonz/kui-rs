@@ -871,11 +871,13 @@ impl Phases {
     }
 
     /// Cold slow path: record user activity on `Box<AnimTable>` and wake any
-    /// idle-paused ambient animations when at least one ambient loop exists.
+    /// idle-paused ambient animations when an opt-in idle timeout is active.
     #[cold]
     #[inline(never)]
     fn wake_ambient_on_input(&mut self, now: Instant) {
-        self.tree.anim.note_user_input(now);
+        if self.tree.anim.note_user_input(now) {
+            self.tree.sync_anim_flags();
+        }
     }
 
     /// What `armed` promises: no press (so no deadline) and no focus asked

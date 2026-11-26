@@ -8,7 +8,7 @@
 //! - The demand vocabulary of S03: [`Lane`], [`Activity`], [`FrameDemand`],
 //!   [`ControlFlow`] and [`FrameInfo`], free of KUI types so `on_frame`
 //!   keeps its shape through V2's FrameStep and V3's `Widget::mount`.
-//! - [`ActivityPolicy`]: ambient caps and pauses (ADR-047 O1).
+//! - [`ActivityPolicy`]: occlusion and Reduce Motion admission gates.
 //! - [`VsyncSource`] and the passive [`DeadlineGrid`] fallback, which the
 //!   process link thread ([`link_thread`]) polls; that thread also fires the
 //!   deadlines a frame loop arms. The macOS display link lives in

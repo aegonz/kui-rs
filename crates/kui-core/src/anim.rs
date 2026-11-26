@@ -1,9 +1,11 @@
-//! Closed-form UI-sampled animations, activity classes, [`MotionMode`], and
-//! ambient idle management (`S-anim`).
+//! Closed-form UI-sampled animations, activity classes, [`MotionMode`],
+//! occlusion gating, and perceptual-step looping (`S-anim`).
 //!
-//! All animation curves ([`Curve`], [`Track`], [`Spring`]) are closed-form and
-//! sampled at the frame's planned `sample_time` — never `Instant::now()` — with
-//! zero heap allocations on steady frames.
+//! All animation curves ([`Curve`], [`Track`], [`Spring`], [`LoopSpec`]) are
+//! closed-form and sampled at the frame's planned `sample_time` — never
+//! `Instant::now()` — with zero heap allocations on steady frames (capacity
+//! grows only at registration past the current high-water mark, never on a
+//! steady frame).
 //!
 //! - **One-shot transitions** ([`Track`] and [`Spring`]) settle in finite time
 //!   (springs scale their settle threshold by `1.0 / scale`), emit one final
@@ -12,14 +14,25 @@
 //! - **Mid-flight retargeting** preserves continuity: `Track::retarget` starts
 //!   from `old.sample(sample_time)` and `Spring::retarget` preserves both
 //!   position and velocity at `sample_time`.
-//! - **Activity classes** ([`Activity::Essential`], [`Activity::Decorative`],
-//!   [`Activity::Ambient`]) combine with [`MotionMode`] (`Full`, `Calm`, `Off`)
-//!   and a configurable ambient idle timeout (default 30 s, reset on
-//!   non-synthetic user input) so an unattended window reaches zero wakes and
-//!   zero frames.
+//! - **O(channels) per-node index:** registrations are chained per `NodeId`
+//!   via an intrusive doubly-linked list inside the animation table, so lookup,
+//!   cancellation, and unmount run in `O(channels of that node)` instead of
+//!   scanning the whole table.
+//! - **Effective [`MotionMode`]:** combines an OS cap
+//!   ([`crate::phase::Phases::set_motion_cap`]) with the app's requested mode
+//!   ([`crate::phase::Phases::set_motion_mode`]); the stricter mode always
+//!   wins (`Off < Calm < Full`).
+//! - **Occlusion and perceptual-step looping:** looping animations are open to
+//!   any caller (`Lease::register_loop` / `Lease::register_ambient`), stop 100%
+//!   while occluded (`Phases::set_occluded(true)` — zero frames, zero wakes),
+//!   keep animating in visible background windows, opt in explicitly to any
+//!   no-input idle timeout (`None` by default), sample on every frame drawn for
+//!   any reason, and when alone wake only when their picture changes by at
+//!   least one perceptual step (`1 / 255` colour/opacity or `0.25` device px).
 
 #![forbid(unsafe_code)]
 
+use std::f64::consts::TAU;
 use std::time::{Duration, Instant};
 
 use crate::node::NodeId;
@@ -27,17 +40,17 @@ use crate::paint::Painter;
 use crate::phase::DemandClass;
 use kui_records::PaletteEntry;
 
-/// Default duration of user inactivity after which [`Activity::Ambient`]
-/// animations pause at their rest state (30 s).
+/// Suggested opt-in duration of user inactivity (30 s) for callers that choose
+/// to enable [`crate::phase::Phases::set_ambient_idle_timeout`]. The default
+/// idle timeout is `None` (disabled).
 pub const DEFAULT_AMBIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// Default minimum interval between [`Activity::Ambient`] samples (~30 fps,
-/// matching `kui-frame`'s O1 ambient interval).
-pub const DEFAULT_AMBIENT_CADENCE: Duration = Duration::from_nanos(33_333_333);
 
 /// Safety ceiling on analytical spring settle time so even very lightly damped
 /// springs settle in finite time and idle draws zero frames.
 const SPRING_MAX_SETTLE_SECS: f64 = 10.0;
+
+/// Sentinel for an empty intrusive per-node animation chain link.
+const NONE_LINK: u32 = u32::MAX;
 
 /// Closed-form easing curve for a timed [`Track`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -211,9 +224,16 @@ impl Track {
     }
 
     /// Whether the track has reached its exact end value at `at`.
+    ///
+    /// Uses `checked_duration_since(start) >= duration` so overflow durations
+    /// (such as `Duration::MAX`) stay unsettled in agreement with [`Self::sample`].
     #[must_use]
     pub fn is_settled(&self, at: Instant) -> bool {
-        self.duration.is_zero() || self.from == self.to || at >= self.end()
+        self.duration.is_zero()
+            || self.from == self.to
+            || at
+                .checked_duration_since(self.start)
+                .is_some_and(|elapsed| elapsed >= self.duration)
     }
 
     /// Sample the track at the planned frame time `at`.
@@ -256,11 +276,13 @@ impl Track {
 /// Physical parameters of a closed-form damped harmonic [`Spring`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SpringConfig {
-    /// Spring stiffness `k` (in `1 / s^2` per unit mass).
+    /// Spring stiffness `k` (in `1 / s^2` per unit mass; non-finite or `<= 0`
+    /// falls back to `380.0`).
     pub stiffness: f32,
-    /// Viscous damping `c` (in `1 / s` per unit mass).
+    /// Viscous damping `c` (in `1 / s` per unit mass; non-finite or `<= 0`
+    /// falls back to critical damping `2 * sqrt(k * m)`).
     pub damping: f32,
-    /// Mass `m` (positive; clamped to `>= 1e-4`).
+    /// Mass `m` (positive; non-finite or `<= 1e-4` falls back to `1.0`).
     pub mass: f32,
     /// Settle tolerance in device pixels (logical tolerance is
     /// `settle_px / scale.max(1.0)`).
@@ -268,7 +290,8 @@ pub struct SpringConfig {
 }
 
 impl SpringConfig {
-    /// Snappy, critically damped UI spring (`stiffness = 380`, `damping = 39`).
+    /// Snappy, near-critically-damped UI spring (`stiffness = 380`,
+    /// `damping = 39`, `zeta ≈ 1.0003`).
     pub const SNAPPY: Self = Self {
         stiffness: 380.0,
         damping: 39.0,
@@ -410,17 +433,15 @@ impl Spring {
         (px / s) as f32
     }
 
-    /// Analytical `(displacement, velocity)` relative to `target` at elapsed
-    /// seconds `elapsed >= 0`, plus the monotonic decay envelope bound `>= |x(t)|`.
-    fn eval_raw(&self, elapsed: f64) -> (f64, f64, f64) {
-        let (stiffness, damping, mass, _) = self.config.sanitized();
+    /// Analytical `(displacement, velocity, decay_envelope)` relative to
+    /// `target` at elapsed seconds `elapsed >= 0`.
+    fn eval_raw(&self, stiffness: f64, damping: f64, mass: f64, elapsed: f64) -> (f64, f64, f64) {
         let x0 = f64::from(self.initial_pos) - f64::from(self.target);
         let v0 = f64::from(self.initial_vel);
         let wn = (stiffness / mass).sqrt();
         let zeta = damping / (2.0 * (stiffness * mass).sqrt());
 
         if (zeta - 1.0).abs() < 1e-6 {
-            // Critically damped: x(t) = (x0 + (v0 + wn*x0)*t) * e^(-wn*t)
             let coeff_b = v0 + wn * x0;
             let exp_decay = (-wn * elapsed).exp();
             let disp = (x0 + coeff_b * elapsed) * exp_decay;
@@ -428,7 +449,6 @@ impl Spring {
             let env = (x0.abs() + coeff_b.abs() * elapsed) * exp_decay;
             (disp, vel, env)
         } else if zeta < 1.0 {
-            // Underdamped: x(t) = e^(-zeta*wn*t) * (A cos(wd*t) + B sin(wd*t))
             let wd = wn * (1.0 - zeta * zeta).sqrt();
             let coeff_a = x0;
             let coeff_b = (v0 + zeta * wn * x0) / wd;
@@ -442,10 +462,9 @@ impl Spring {
             let env = decay * amp;
             (disp, vel, env)
         } else {
-            // Overdamped: x(t) = c1*e^(r1*t) + c2*e^(r2*t)
             let root_disc = (zeta * zeta - 1.0).sqrt();
-            let r1 = -wn * (zeta - root_disc); // slower root (closer to 0)
-            let r2 = -wn * (zeta + root_disc); // faster root
+            let r1 = -wn * (zeta - root_disc);
+            let r2 = -wn * (zeta + root_disc);
             let c1 = (v0 - r2 * x0) / (r1 - r2);
             let c2 = x0 - c1;
             let e1 = (r1 * elapsed).exp();
@@ -457,6 +476,37 @@ impl Spring {
         }
     }
 
+    /// Evaluate `(position, velocity, settled)` in a single analytical pass.
+    fn eval_at(&self, at: Instant, scale: f32) -> (f32, f32, bool) {
+        let (stiffness, damping, mass, px) = self.config.sanitized();
+        let scale_f64 = if scale.is_finite() && scale > 0.0 {
+            f64::from(scale.max(1.0))
+        } else {
+            1.0
+        };
+        let eps = px / scale_f64;
+        let wn = (stiffness / mass).sqrt();
+        let vel_eps = eps * wn.max(1.0);
+        let x0 = f64::from(self.initial_pos) - f64::from(self.target);
+        let v0 = f64::from(self.initial_vel);
+        if x0.abs() <= eps && v0.abs() <= vel_eps {
+            return (self.target, 0.0, true);
+        }
+        let Some(elapsed) = at.checked_duration_since(self.start) else {
+            return (self.initial_pos, self.initial_vel, false);
+        };
+        let secs = elapsed.as_secs_f64();
+        if secs >= SPRING_MAX_SETTLE_SECS {
+            return (self.target, 0.0, true);
+        }
+        let (dx, vel, env) = self.eval_raw(stiffness, damping, mass, secs);
+        if env <= eps && vel.abs() <= vel_eps {
+            (self.target, 0.0, true)
+        } else {
+            ((f64::from(self.target) + dx) as f32, vel as f32, false)
+        }
+    }
+
     /// Whether the spring has settled within `1 / scale` logical points at `at`.
     ///
     /// Uses the analytical decay envelope so an underdamped spring passing
@@ -464,38 +514,15 @@ impl Spring {
     /// once settled it remains monotonically settled for all later instants.
     #[must_use]
     pub fn is_settled(&self, at: Instant, scale: f32) -> bool {
-        let eps = f64::from(self.settle_threshold(scale));
-        let (k, _, m, _) = self.config.sanitized();
-        let wn = (k / m).sqrt();
-        let vel_eps = eps * wn.max(1.0);
-        let x0 = f64::from(self.initial_pos) - f64::from(self.target);
-        let v0 = f64::from(self.initial_vel);
-        if x0.abs() <= eps && v0.abs() <= vel_eps {
-            return true;
-        }
-        let Some(elapsed) = at.checked_duration_since(self.start) else {
-            return false;
-        };
-        let t = elapsed.as_secs_f64();
-        if t >= SPRING_MAX_SETTLE_SECS {
-            return true;
-        }
-        let (_, v, env) = self.eval_raw(t);
-        env <= eps && v.abs() <= vel_eps
+        self.eval_at(at, scale).2
     }
 
     /// Sample `(position, velocity)` in logical points at planned time `at` and
     /// device scale `scale`. Returns exact `(target, 0.0)` once settled.
     #[must_use]
     pub fn sample(&self, at: Instant, scale: f32) -> (f32, f32) {
-        if self.is_settled(at, scale) {
-            return (self.target, 0.0);
-        }
-        let Some(elapsed) = at.checked_duration_since(self.start) else {
-            return (self.initial_pos, self.initial_vel);
-        };
-        let (dx, v, _) = self.eval_raw(elapsed.as_secs_f64());
-        ((f64::from(self.target) + dx) as f32, v as f32)
+        let (pos, vel, _) = self.eval_at(at, scale);
+        (pos, vel)
     }
 
     /// Sample logical position at planned time `at` and device scale `scale`.
@@ -521,12 +548,526 @@ impl Spring {
     }
 }
 
+/// Perceptual change threshold at which a closed-form looping animation earns
+/// a vsync wake of its own when nothing else drives frames.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PerceptualQuantum {
+    /// One 8-bit opacity or colour-channel step (`1.0 / 255.0`).
+    Color8Bit,
+    /// One quarter of a device pixel (`0.25 / scale.max(1.0)` logical points).
+    QuarterDevicePx,
+    /// Custom positive value delta in the loop's own units.
+    Custom(f32),
+}
+
+impl PerceptualQuantum {
+    /// Resolve the quantum in the loop's units at window device scale `scale`.
+    #[must_use]
+    pub fn resolved(self, scale: f32) -> f64 {
+        match self {
+            Self::Color8Bit => 1.0 / 255.0,
+            Self::QuarterDevicePx => {
+                let s = if scale.is_finite() && scale > 1.0 {
+                    f64::from(scale)
+                } else {
+                    1.0
+                };
+                0.25 / s
+            }
+            Self::Custom(q) => {
+                if q.is_finite() && q > 0.0 {
+                    f64::from(q)
+                } else {
+                    1.0 / 255.0
+                }
+            }
+        }
+    }
+}
+
+/// Closed-form periodic waveform for a looping animation registered via
+/// [`crate::phase::Lease::register_loop`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LoopWave {
+    /// Smooth cosine oscillation from `from` at phase `0` to `to` at phase
+    /// `0.5` and back to `from` at phase `1.0`.
+    Cosine {
+        /// Value at phase `0.0` (and `1.0`).
+        from: f32,
+        /// Value at phase `0.5`.
+        to: f32,
+    },
+    /// Linear ramp `from -> to` over `[0, 0.5)` and `to -> from` over
+    /// `[0.5, 1.0)`.
+    Triangle {
+        /// Value at phase `0.0`.
+        from: f32,
+        /// Value at phase `0.5`.
+        to: f32,
+    },
+    /// Linear ramp `from -> to` over `[0, 1.0)` wrapping back to `from`.
+    Sawtooth {
+        /// Value at phase `0.0`.
+        from: f32,
+        /// Limit value approaching phase `1.0`.
+        to: f32,
+    },
+    /// Discrete two-state toggle: `from` on `[0, duty)` and `to` on
+    /// `[duty, 1.0)`.
+    Blink {
+        /// First-half value.
+        from: f32,
+        /// Second-half value.
+        to: f32,
+        /// Fraction of the period spent at `from`, clamped to `[0.0, 1.0]`.
+        duty: f32,
+    },
+}
+
+/// Specification of a closed-form looping animation paced by visible change.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LoopSpec {
+    /// Periodic waveform shape and endpoints.
+    pub wave: LoopWave,
+    /// Full cycle period (must be non-zero).
+    pub period: Duration,
+    /// Smallest value change that visibly alters a pixel.
+    pub quantum: PerceptualQuantum,
+}
+
+impl LoopSpec {
+    /// Create a closed-form looping animation specification.
+    #[must_use]
+    pub const fn new(wave: LoopWave, period: Duration, quantum: PerceptualQuantum) -> Self {
+        Self {
+            wave,
+            period,
+            quantum,
+        }
+    }
+
+    /// Evaluate the unquantized loop value at `elapsed` since `phase_origin`.
+    ///
+    /// Reduces `elapsed` modulo `period` in exact `u128` nanoseconds before
+    /// narrowing to `f64`/`f32`, so long uptimes never lose phase precision.
+    #[must_use]
+    pub fn sample(&self, elapsed: Duration) -> f32 {
+        self.sample_f64(elapsed) as f32
+    }
+
+    /// Evaluate the loop value quantized to [`Self::quantum`] at window device
+    /// `scale`.
+    ///
+    /// Because [`Self::next_change_after`] solves for the exact quantization
+    /// boundary `(k ± 0.5) * q`, every skipped vsync before the next wake
+    /// produces the exact same quantized output as the last drawn frame, so
+    /// incremental and `FULL` frames match bit-for-bit.
+    #[must_use]
+    pub fn sample_quantized(&self, elapsed: Duration, scale: f32) -> f32 {
+        let q = self.quantum.resolved(scale);
+        quantize_f64(self.sample_f64(elapsed), q) as f32
+    }
+
+    fn sample_f64(&self, elapsed: Duration) -> f64 {
+        let period_ns = self.period.as_nanos();
+        if period_ns == 0 {
+            return f64::from(match self.wave {
+                LoopWave::Cosine { from, .. }
+                | LoopWave::Triangle { from, .. }
+                | LoopWave::Sawtooth { from, .. }
+                | LoopWave::Blink { from, .. } => from,
+            });
+        }
+        let rem_ns = elapsed.as_nanos() % period_ns;
+        self.sample_rem_f64(rem_ns, period_ns)
+    }
+
+    fn sample_rem_f64(&self, rem_ns: u128, period_ns: u128) -> f64 {
+        let phase = (rem_ns as f64) / (period_ns as f64);
+        match self.wave {
+            LoopWave::Cosine { from, to } => {
+                let mid = 0.5 * (f64::from(from) + f64::from(to));
+                let half = 0.5 * (f64::from(to) - f64::from(from));
+                mid - half * (TAU * phase).cos()
+            }
+            LoopWave::Triangle { from, to } => {
+                let u = if phase < 0.5 {
+                    2.0 * phase
+                } else {
+                    2.0 * (1.0 - phase)
+                };
+                f64::from(from) + (f64::from(to) - f64::from(from)) * u
+            }
+            LoopWave::Sawtooth { from, to } => {
+                f64::from(from) + (f64::from(to) - f64::from(from)) * phase
+            }
+            LoopWave::Blink { from, to, duty } => {
+                if period_ns < 2 {
+                    return f64::from(from);
+                }
+                let d = if duty.is_finite() {
+                    f64::from(duty.clamp(0.0, 1.0))
+                } else {
+                    0.5
+                };
+                if d <= 0.0 {
+                    return f64::from(to);
+                }
+                if d >= 1.0 {
+                    return f64::from(from);
+                }
+                let edge_ns = ((d * (period_ns as f64)).round() as u128).clamp(1, period_ns - 1);
+                if rem_ns < edge_ns {
+                    f64::from(from)
+                } else {
+                    f64::from(to)
+                }
+            }
+        }
+    }
+
+    /// Exact smallest positive duration `dt` after `elapsed` at which the
+    /// quantized value crosses a quantization boundary `(k ± 0.5) * q` into a
+    /// different bucket, or `None` if the waveform stays within a single
+    /// quantization bucket forever.
+    #[must_use]
+    pub fn next_change_after(&self, elapsed: Duration, scale: f32) -> Option<Duration> {
+        let period_ns = self.period.as_nanos();
+        if period_ns == 0 {
+            return None;
+        }
+        let rem_ns = elapsed.as_nanos() % period_ns;
+        let phase = (rem_ns as f64) / (period_ns as f64);
+        let quantum = self.quantum.resolved(scale);
+        let v0 = self.sample_rem_f64(rem_ns, period_ns);
+        let k0 = bucket_f64(v0, quantum);
+        if bucket_f64(
+            self.sample_rem_f64((rem_ns + 1) % period_ns, period_ns),
+            quantum,
+        ) != k0
+        {
+            return Some(Duration::from_nanos(1));
+        }
+        let edges = [(k0 as f64 - 0.5) * quantum, (k0 as f64 + 0.5) * quantum];
+
+        match self.wave {
+            LoopWave::Cosine { from, to } => {
+                self.next_cosine_crossing(from, to, phase, rem_ns, period_ns, quantum, k0, edges)
+            }
+            LoopWave::Triangle { from, to } => {
+                self.next_triangle_crossing(from, to, phase, rem_ns, period_ns, quantum, k0, edges)
+            }
+            LoopWave::Sawtooth { from, to } => {
+                self.next_sawtooth_crossing(from, to, phase, rem_ns, period_ns, quantum, k0, edges)
+            }
+            LoopWave::Blink { from, to, duty } => {
+                next_blink_crossing(from, to, duty, rem_ns, period_ns, quantum)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn next_cosine_crossing(
+        &self,
+        from: f32,
+        to: f32,
+        phase: f64,
+        rem_ns: u128,
+        period_ns: u128,
+        quantum: f64,
+        k0: i64,
+        edges: [f64; 2],
+    ) -> Option<Duration> {
+        let lo = f64::from(from);
+        let hi = f64::from(to);
+        if !lo.is_finite() || !hi.is_finite() || bucket_f64(lo, quantum) == bucket_f64(hi, quantum)
+        {
+            return None;
+        }
+        let mid = 0.5 * (lo + hi);
+        let half = 0.5 * (hi - lo);
+        if half == 0.0 {
+            return None;
+        }
+        let theta0 = TAU * phase;
+        let mut candidates = [f64::INFINITY; 8];
+        let mut count = 0usize;
+        for edge in edges {
+            let cos_target = (mid - edge) / half;
+            if (-1.0..=1.0).contains(&cos_target) {
+                let a1 = cos_target.acos();
+                let a2 = TAU - a1;
+                for th in [a1, a2, a1 + TAU, a2 + TAU] {
+                    if th > theta0 {
+                        candidates[count] = (th - theta0) / TAU;
+                        count += 1;
+                        break;
+                    }
+                }
+                for th in [a2, a1 + TAU, a2 + TAU] {
+                    if th > theta0 && count < candidates.len() {
+                        candidates[count] = (th - theta0) / TAU;
+                        count += 1;
+                        break;
+                    }
+                }
+            }
+        }
+        self.earliest_crossing_from_dphases(
+            &mut candidates[..count],
+            rem_ns,
+            period_ns,
+            quantum,
+            k0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn next_triangle_crossing(
+        &self,
+        from: f32,
+        to: f32,
+        phase: f64,
+        rem_ns: u128,
+        period_ns: u128,
+        quantum: f64,
+        k0: i64,
+        edges: [f64; 2],
+    ) -> Option<Duration> {
+        let lo = f64::from(from);
+        let hi = f64::from(to);
+        let span = hi - lo;
+        if !lo.is_finite()
+            || !hi.is_finite()
+            || span == 0.0
+            || bucket_f64(lo, quantum) == bucket_f64(hi, quantum)
+        {
+            return None;
+        }
+        let mut candidates = [f64::INFINITY; 8];
+        let mut count = 0usize;
+        for edge in edges {
+            let frac = (edge - lo) / span;
+            if (0.0..=1.0).contains(&frac) {
+                let p1 = 0.5 * frac;
+                let p2 = 1.0 - 0.5 * frac;
+                for cand in [p1, p2, p1 + 1.0, p2 + 1.0] {
+                    if cand > phase && count < candidates.len() {
+                        candidates[count] = cand - phase;
+                        count += 1;
+                    }
+                }
+            }
+        }
+        self.earliest_crossing_from_dphases(
+            &mut candidates[..count],
+            rem_ns,
+            period_ns,
+            quantum,
+            k0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn next_sawtooth_crossing(
+        &self,
+        from: f32,
+        to: f32,
+        phase: f64,
+        rem_ns: u128,
+        period_ns: u128,
+        quantum: f64,
+        k0: i64,
+        edges: [f64; 2],
+    ) -> Option<Duration> {
+        let lo = f64::from(from);
+        let hi = f64::from(to);
+        let span = hi - lo;
+        if !lo.is_finite()
+            || !hi.is_finite()
+            || span == 0.0
+            || bucket_f64(lo, quantum) == bucket_f64(hi, quantum)
+        {
+            return None;
+        }
+        let mut candidates = [f64::INFINITY; 4];
+        let mut count = 0usize;
+        for edge in edges {
+            let pos = (edge - lo) / span;
+            if pos > phase && pos < 1.0 {
+                candidates[count] = pos - phase;
+                count += 1;
+            }
+        }
+        let continuous = self.earliest_crossing_from_dphases(
+            &mut candidates[..count],
+            rem_ns,
+            period_ns,
+            quantum,
+            k0,
+        );
+        // Wrap discontinuity at phase == 1.0 jumps back to `from`.
+        let wrap = if bucket_f64(lo, quantum) != k0 {
+            let dt_ns = (period_ns - rem_ns).max(1);
+            Some(Duration::from_nanos(
+                u64::try_from(dt_ns).unwrap_or(u64::MAX),
+            ))
+        } else {
+            None
+        };
+        match (continuous, wrap) {
+            (Some(first), Some(second)) => Some(first.min(second)),
+            (first, second) => first.or(second),
+        }
+    }
+
+    fn earliest_crossing_from_dphases(
+        &self,
+        dphases: &mut [f64],
+        rem_ns: u128,
+        period_ns: u128,
+        quantum: f64,
+        k0: i64,
+    ) -> Option<Duration> {
+        dphases.sort_by(f64::total_cmp);
+        for &dphase in dphases.iter() {
+            if !dphase.is_finite() || !(0.0..=1.0 + 1e-12).contains(&dphase) {
+                continue;
+            }
+            let approx = (dphase * (period_ns as f64)).ceil().max(1.0);
+            let mut dt = if approx >= period_ns as f64 {
+                period_ns
+            } else {
+                approx as u128
+            };
+            // Back off up to 4 ns if ceil overshot the exact integer-ns crossing.
+            for _ in 0..4 {
+                if dt > 1
+                    && bucket_f64(
+                        self.sample_rem_f64((rem_ns + dt - 1) % period_ns, period_ns),
+                        quantum,
+                    ) != k0
+                {
+                    dt -= 1;
+                } else {
+                    break;
+                }
+            }
+            // Nudge forward up to 8 ns if f64 rounding landed 1 ULP before the edge.
+            let mut crossed = bucket_f64(
+                self.sample_rem_f64((rem_ns + dt) % period_ns, period_ns),
+                quantum,
+            ) != k0;
+            if !crossed {
+                for _ in 0..8 {
+                    if dt >= period_ns {
+                        break;
+                    }
+                    dt += 1;
+                    if bucket_f64(
+                        self.sample_rem_f64((rem_ns + dt) % period_ns, period_ns),
+                        quantum,
+                    ) != k0
+                    {
+                        crossed = true;
+                        break;
+                    }
+                }
+            }
+            if crossed {
+                return Some(Duration::from_nanos(
+                    u64::try_from(dt.max(1)).unwrap_or(u64::MAX),
+                ));
+            }
+        }
+        None
+    }
+}
+
+fn next_blink_crossing(
+    from: f32,
+    to: f32,
+    duty: f32,
+    rem_ns: u128,
+    period_ns: u128,
+    quantum: f64,
+) -> Option<Duration> {
+    if period_ns < 2 {
+        return None;
+    }
+    let lo = f64::from(from);
+    let hi = f64::from(to);
+    let frac = if duty.is_finite() {
+        f64::from(duty.clamp(0.0, 1.0))
+    } else {
+        0.5
+    };
+    if !lo.is_finite()
+        || !hi.is_finite()
+        || bucket_f64(lo, quantum) == bucket_f64(hi, quantum)
+        || frac <= 0.0
+        || frac >= 1.0
+    {
+        return None;
+    }
+    let edge_ns = ((frac * (period_ns as f64)).round() as u128).clamp(1, period_ns - 1);
+    let dt_ns = if rem_ns < edge_ns {
+        edge_ns - rem_ns
+    } else {
+        period_ns - rem_ns
+    };
+    Some(Duration::from_nanos(
+        u64::try_from(dt_ns.max(1)).unwrap_or(u64::MAX),
+    ))
+}
+
+fn bucket_f64(raw: f64, q: f64) -> i64 {
+    if q.is_finite() && q > 0.0 {
+        (raw / q).round() as i64
+    } else {
+        0
+    }
+}
+
+fn quantize_f64(raw: f64, q: f64) -> f64 {
+    if q.is_finite() && q > 0.0 {
+        (raw / q).round() * q
+    } else {
+        raw
+    }
+}
+
+/// Single swappable loop-pacing policy function: given a looping animation's
+/// optional closed-form [`LoopSpec`], its `phase_origin`, the planned time
+/// `last_drawn_at` it was last sampled at, and window device `scale`, returns
+/// the earliest planned `Instant` at which the loop earns a frame of its own
+/// (`None` if its picture will never perceptually change).
+///
+/// - Closed-form [`LoopSpec`] loops wake strictly on perceptual steps
+///   (`|f(t) - f(last_drawn_at)| >= quantum`).
+/// - Opaque custom loops (`spec: None`, registered via `register_ambient`) have
+///   no fixed 33 ms / 67 ms cap and earn the next display refresh.
+fn loop_next_wake_policy(
+    spec: Option<LoopSpec>,
+    phase_origin: Instant,
+    last_drawn_at: Instant,
+    scale: f32,
+) -> Option<Instant> {
+    let Some(spec) = spec else {
+        return Some(last_drawn_at);
+    };
+    let elapsed = last_drawn_at.saturating_duration_since(phase_origin);
+    let dt = spec.next_change_after(elapsed, scale)?;
+    Some(last_drawn_at.checked_add(dt).unwrap_or(last_drawn_at))
+}
+
 /// Activity class of an animation registration in `kui-core`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Activity {
-    /// Looping ambient animation (pulse, caret blink, drift): rate-capped to
-    /// [`DEFAULT_AMBIENT_CADENCE`], suppressed under [`MotionMode::Calm`] and
-    /// [`MotionMode::Off`], and paused after the ambient idle timeout.
+    /// Looping ambient animation (pulse, caret blink, drift): paced by visible
+    /// change up to native refresh while visible, suppressed under
+    /// [`MotionMode::Calm`] and [`MotionMode::Off`], stopped 100% while
+    /// occluded, and optionally paused after an opt-in idle timeout.
     Ambient,
     /// Finite one-shot polish transition: runs at full refresh under
     /// [`MotionMode::Full`] and [`MotionMode::Calm`], snapped to end under
@@ -536,16 +1077,6 @@ pub enum Activity {
     /// [`MotionMode::Full`] and [`MotionMode::Calm`]; one-shots snap under
     /// [`MotionMode::Off`].
     Essential,
-}
-
-impl Activity {
-    pub(crate) const fn demand_class(self) -> DemandClass {
-        match self {
-            Self::Ambient => DemandClass::Ambient,
-            Self::Decorative => DemandClass::Decorative,
-            Self::Essential => DemandClass::Essential,
-        }
-    }
 }
 
 /// How much motion plays in a window.
@@ -559,6 +1090,18 @@ pub enum MotionMode {
     /// Snap one-shots immediately to their exact end value and suppress
     /// Decorative and Ambient motion.
     Off,
+}
+
+impl MotionMode {
+    /// Return the stricter of two motion modes (`Off < Calm < Full`).
+    #[must_use]
+    pub const fn stricter(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Off, _) | (_, Self::Off) => Self::Off,
+            (Self::Calm, _) | (_, Self::Calm) => Self::Calm,
+            (Self::Full, Self::Full) => Self::Full,
+        }
+    }
 }
 
 /// A live one-shot animation value stored in a window's animation table.
@@ -601,24 +1144,36 @@ impl AnimValue {
             Self::Spring(spring) => spring.snap(),
         }
     }
+
+    #[must_use]
+    pub const fn start(&self) -> Instant {
+        match self {
+            Self::Track(track) => track.start,
+            Self::Spring(spring) => spring.start,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
 enum AnimKind {
     OneShot {
         value: AnimValue,
-        /// `true` once the animation's exact end value has been written by a
-        /// `Props` pass at or after settle.
-        final_written: bool,
     },
     Ambient {
         phase_origin: Instant,
+        spec: Option<LoopSpec>,
         /// `true` once the rest state has been delivered by `Props` after
         /// pausing (so paused ambient demands zero frames).
         paused_rest_written: bool,
         /// `true` for the first frame after registration or resume so the node
         /// always runs once immediately.
         needs_initial: bool,
+        /// Earliest planned `Instant` at which this loop earns a frame of its
+        /// own (`None` before initial draw or if sub-perceptual).
+        next_due: Option<Instant>,
+        /// `true` while the owning node is clipped or scrolled out of view
+        /// (Batch 11 point 3 / N6: culled loops request zero frames).
+        culled: bool,
     },
 }
 
@@ -627,6 +1182,8 @@ struct AnimEntry {
     node: NodeId,
     channel: u16,
     activity: Activity,
+    prev_for_node: u32,
+    next_for_node: u32,
     kind: AnimKind,
 }
 
@@ -847,24 +1404,50 @@ impl PaletteFades {
 
 /// Per-window animation table owned by [`crate::phase::Tree`].
 ///
-/// Pre-reserved so steady-frame registration, sampling, retargeting, and
-/// unmount cleanup allocate zero heap blocks.
+/// Capacity is pre-reserved from `Config::nodes` and grows only at registration
+/// past the high-water mark — never on steady animating frames.
 #[derive(Debug)]
 pub(crate) struct AnimTable {
     entries: Vec<AnimEntry>,
+    /// Per-node intrusive doubly-linked list head (`NONE_LINK` when empty).
+    node_heads: Vec<u32>,
     ambient_count: usize,
-    motion_mode: MotionMode,
-    ambient_idle_timeout: Duration,
-    ambient_cadence: Duration,
+    /// Number of non-culled ambient entries currently in view.
+    visible_ambient_count: usize,
+    /// Number of non-culled ambient entries that have not yet written their
+    /// paused rest state (`O(1)` check, N8).
+    unwritten_paused_rest_count: usize,
+    /// Whether any ambient entry currently has `paused_rest_written == true`.
+    any_paused_rest_written: bool,
+    /// Number of live `Activity::Essential` one-shots (`O(1)` class check, N8).
+    essential_oneshot_count: usize,
+    /// Earliest `start` instant across live one-shots (`None` when none live;
+    /// lets delayed one-shots return `start` instead of `now`, N4).
+    min_oneshot_start: Option<Instant>,
+    /// OS-imposed motion cap (e.g. Reduce Motion -> `Off`); never overridden by
+    /// app `set_motion_mode`.
+    os_cap: MotionMode,
+    /// App-requested motion mode.
+    app_mode: MotionMode,
+    /// Effective motion mode = `os_cap.stricter(app_mode)`.
+    effective_mode: MotionMode,
+    /// Window occluded (minimized, hidden, another Space, or fully covered).
+    occluded: bool,
+    /// True after an unsampled [`crate::phase::Phases::frame`] hid loops so
+    /// untimed hosts never wedge `wants_frame() == true` (N2b).
+    unsampled_hidden: bool,
+    /// Optional opt-in ambient idle timeout (`None` by default).
+    ambient_idle_timeout: Option<Duration>,
     last_user_input: Option<Instant>,
-    ambient_last_fire: Option<Instant>,
-    /// Whether ambient loops are admitted during the currently running `Props`
-    /// pass.
+    /// Earliest stored wake deadline across all visible active looping entries.
+    next_loop_due: Option<Instant>,
+    /// Whether any visible active looping entry still owes its initial draw.
+    any_loop_needs_initial: bool,
+    /// Whether looping animations are admitted during the currently running
+    /// `Props` pass.
     ambient_active_this_frame: bool,
-    /// Planned sample time of the currently running `Props` pass, if any.
+    /// Planned sample time of the currently running sampled frame, if any.
     current_sample_time: Option<Instant>,
-    /// Sample time staged by `Phases::frame_sampled` for `lanes_with_anim`.
-    pending_sample_time: Option<Instant>,
     /// Most recent planned sample time passed to [`crate::phase::Phases::frame_sampled`].
     last_sample_time: Option<Instant>,
     /// Cold lazily-allocated table of active palette-range cross-fades.
@@ -874,26 +1457,46 @@ pub(crate) struct AnimTable {
     /// deref on every animated frame cost `release_ease_1k` +31 instructions).
     /// Every path that edits `palette_fades.active` updates it.
     palette_active: bool,
+    /// Origin instant for deriving `delta.target.host_ns` when a `frame_sampled`
+    /// caller left `delta.target.host_ns == 0` (N2a).
+    sampled_clock_origin: Option<Instant>,
+    /// Set whenever viewport/layout/registrations change so loop visibility is
+    /// re-checked once before scheduling (N6).
+    vis_dirty: bool,
+    /// Last `Tree::offset_epoch` observed by visibility sync.
+    last_vis_offset_epoch: u64,
 }
 
 impl AnimTable {
     const INITIAL_CAP: usize = 64;
 
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(nodes: usize) -> Self {
         Self {
-            entries: Vec::with_capacity(Self::INITIAL_CAP),
+            entries: Vec::with_capacity(nodes.clamp(Self::INITIAL_CAP, 256)),
+            node_heads: vec![NONE_LINK; nodes],
             ambient_count: 0,
-            motion_mode: MotionMode::Full,
-            ambient_idle_timeout: DEFAULT_AMBIENT_IDLE_TIMEOUT,
-            ambient_cadence: DEFAULT_AMBIENT_CADENCE,
+            visible_ambient_count: 0,
+            unwritten_paused_rest_count: 0,
+            any_paused_rest_written: false,
+            essential_oneshot_count: 0,
+            min_oneshot_start: None,
+            os_cap: MotionMode::Full,
+            app_mode: MotionMode::Full,
+            effective_mode: MotionMode::Full,
+            occluded: false,
+            unsampled_hidden: false,
+            ambient_idle_timeout: None,
             last_user_input: None,
-            ambient_last_fire: None,
+            next_loop_due: None,
+            any_loop_needs_initial: false,
             ambient_active_this_frame: false,
             current_sample_time: None,
-            pending_sample_time: None,
             last_sample_time: None,
             palette_fades: None,
             palette_active: false,
+            sampled_clock_origin: None,
+            vis_dirty: false,
+            last_vis_offset_epoch: 0,
         }
     }
 
@@ -901,12 +1504,8 @@ impl AnimTable {
         self.current_sample_time
     }
 
-    pub(crate) const fn pending_sample_time(&self) -> Option<Instant> {
-        self.pending_sample_time
-    }
-
-    pub(crate) const fn set_pending_sample_time(&mut self, t: Option<Instant>) {
-        self.pending_sample_time = t;
+    pub(crate) const fn set_current_sample_time(&mut self, t: Option<Instant>) {
+        self.current_sample_time = t;
     }
 
     pub(crate) const fn last_sample_time(&self) -> Option<Instant> {
@@ -917,12 +1516,45 @@ impl AnimTable {
         self.last_sample_time = Some(t);
     }
 
+    /// Synchronize `delta.target.host_ns` with `sample_time` inside
+    /// `frame_sampled` when the host left `delta.target.host_ns == 0` (N2a),
+    /// ensuring S-anim and overlay-band clocks always agree.
+    pub(crate) fn sync_frame_target_ns(
+        &mut self,
+        sample_time: Instant,
+        delta: &mut kui_records::FrameDelta,
+    ) {
+        if delta.target.host_ns == 0 {
+            let origin = *self.sampled_clock_origin.get_or_insert(sample_time);
+            let elapsed_ns = sample_time.saturating_duration_since(origin).as_nanos();
+            let clamped = u64::try_from(elapsed_ns).unwrap_or(u64::MAX - 1);
+            delta.target.host_ns = 1u64.saturating_add(clamped);
+        }
+    }
+
+    pub(crate) const fn mark_vis_dirty(&mut self) {
+        self.vis_dirty = true;
+    }
+
+    pub(crate) const fn needs_vis_sync(&self, offset_epoch: u64) -> bool {
+        self.vis_dirty || offset_epoch != self.last_vis_offset_epoch
+    }
+
+    pub(crate) const fn mark_vis_synced(&mut self, offset_epoch: u64) {
+        self.vis_dirty = false;
+        self.last_vis_offset_epoch = offset_epoch;
+    }
+
     pub(crate) const fn is_empty(&self) -> bool {
         self.entries.is_empty() && !self.palette_active
     }
 
     pub(crate) const fn has_ambient(&self) -> bool {
         self.ambient_count > 0
+    }
+
+    pub(crate) const fn has_oneshots(&self) -> bool {
+        self.entries.len() > self.ambient_count
     }
 
     #[inline]
@@ -1006,127 +1638,499 @@ impl AnimTable {
         self.palette_active = !fades.active.is_empty();
     }
 
-    pub(crate) const fn ambient_idle_timeout(&self) -> Duration {
-        self.ambient_idle_timeout
+    pub(crate) const fn motion_cap(&self) -> MotionMode {
+        self.os_cap
     }
 
-    pub(crate) const fn ambient_cadence(&self) -> Duration {
-        self.ambient_cadence
+    pub(crate) const fn app_motion_mode(&self) -> MotionMode {
+        self.app_mode
+    }
+
+    pub(crate) const fn is_occluded(&self) -> bool {
+        self.occluded
+    }
+
+    pub(crate) const fn is_unsampled_hidden(&self) -> bool {
+        self.unsampled_hidden
+    }
+
+    /// Wake loops previously hidden by an unsampled `Phases::frame()` when a
+    /// timed `Phases::frame_sampled()` resumes (`N2b`).
+    pub(crate) fn resume_from_unsampled(&mut self) {
+        if !self.unsampled_hidden {
+            return;
+        }
+        self.unsampled_hidden = false;
+        if self.effective_mode == MotionMode::Full {
+            for entry in &mut self.entries {
+                if let AnimKind::Ambient {
+                    paused_rest_written,
+                    needs_initial,
+                    next_due,
+                    culled,
+                    ..
+                } = &mut entry.kind
+                {
+                    *paused_rest_written = false;
+                    *needs_initial = !*culled;
+                    *next_due = None;
+                }
+            }
+            self.recompute_caches();
+        }
+    }
+
+    pub(crate) const fn ambient_idle_timeout(&self) -> Option<Duration> {
+        self.ambient_idle_timeout
     }
 
     pub(crate) const fn last_user_input(&self) -> Option<Instant> {
         self.last_user_input
     }
 
-    pub(crate) const fn set_ambient_idle_timeout(&mut self, timeout: Duration) {
-        self.ambient_idle_timeout = timeout;
-    }
-
-    pub(crate) const fn set_ambient_cadence(&mut self, cadence: Duration) {
-        self.ambient_cadence = cadence;
-    }
-
-    /// Change the window's [`MotionMode`].
-    ///
-    /// - Entering [`MotionMode::Off`] snaps all live one-shot animations to
-    ///   their exact target end values so the next frame writes the final
-    ///   value once and settles to zero frames, and marks active ambient
-    ///   animations to write their rest state once.
-    /// - Entering [`MotionMode::Calm`] pauses ambient animations (marking them
-    ///   to write their rest state once) while letting one-shots finish.
-    /// - Entering [`MotionMode::Full`] clears paused flags on ambient entries
-    ///   so they resume cleanly on the next admitted frame.
-    pub(crate) fn set_motion_mode(&mut self, mode: MotionMode) -> bool {
-        if self.motion_mode == mode {
+    /// Whether the animation table needs `lanes_with_anim` on the next frame
+    /// (false when empty or when only occluded / culled / already-at-rest loops
+    /// exist).
+    pub(crate) fn needs_frame_pass(&self) -> bool {
+        // An active palette fade steps in `lanes_with_anim` (between `Props`
+        // and `finish_props`): without the frame pass it would never reach its
+        // end and `wants_frame` would stay true (WT2 port, review S4 item 1).
+        if self.has_oneshots() || self.palette_active {
+            return true;
+        }
+        if self.visible_ambient_count == 0 || self.occluded {
             return false;
         }
-        self.motion_mode = mode;
-        for entry in &mut self.entries {
-            match &mut entry.kind {
-                AnimKind::OneShot {
-                    value,
-                    final_written,
-                } => {
-                    if mode == MotionMode::Off {
-                        value.snap();
-                        *final_written = false;
+        if self.unsampled_hidden {
+            return self.unwritten_paused_rest_count > 0;
+        }
+        if self.effective_mode == MotionMode::Full && !self.is_idle_timed_out(self.last_sample_time)
+        {
+            return self.any_loop_needs_initial
+                || self.next_loop_due.is_some()
+                || (self.ambient_idle_timeout.is_some() && self.last_user_input.is_some());
+        }
+        self.unwritten_paused_rest_count > 0
+    }
+
+    fn recompute_caches(&mut self) {
+        let mut visible_ambient = 0usize;
+        let mut unwritten_paused = 0usize;
+        let mut any_paused_written = false;
+        let mut essential_oneshots = 0usize;
+        let mut min_oneshot_start: Option<Instant> = None;
+        let mut earliest: Option<Instant> = None;
+        let mut any_initial = false;
+        for entry in &self.entries {
+            match &entry.kind {
+                AnimKind::OneShot { value } => {
+                    if entry.activity == Activity::Essential {
+                        essential_oneshots += 1;
                     }
+                    let start = value.start();
+                    min_oneshot_start = Some(match min_oneshot_start {
+                        Some(cur) => cur.min(start),
+                        None => start,
+                    });
                 }
                 AnimKind::Ambient {
                     paused_rest_written,
                     needs_initial,
+                    next_due,
+                    culled,
                     ..
                 } => {
-                    if mode == MotionMode::Full {
-                        *paused_rest_written = false;
-                        *needs_initial = true;
-                    } else {
-                        // Needs one frame to write rest state if it wasn't already paused.
-                        *needs_initial = false;
+                    if *paused_rest_written {
+                        any_paused_written = true;
+                    }
+                    if !*culled {
+                        visible_ambient += 1;
+                        if !*paused_rest_written {
+                            unwritten_paused += 1;
+                        }
+                        any_initial |= *needs_initial;
+                        if let Some(d) = *next_due {
+                            earliest = Some(match earliest {
+                                Some(cur) => cur.min(d),
+                                None => d,
+                            });
+                        }
                     }
                 }
             }
         }
-        true
+        self.visible_ambient_count = visible_ambient;
+        self.unwritten_paused_rest_count = unwritten_paused;
+        self.any_paused_rest_written = any_paused_written;
+        self.essential_oneshot_count = essential_oneshots;
+        self.min_oneshot_start = min_oneshot_start;
+        self.next_loop_due = earliest;
+        self.any_loop_needs_initial = any_initial;
     }
 
-    /// Record non-synthetic user input at `now`, resetting the ambient idle
-    /// timer and waking any idle-paused ambient animations under
-    /// [`MotionMode::Full`].
-    pub(crate) fn note_user_input(&mut self, now: Instant) {
-        self.last_user_input = Some(match self.last_user_input {
-            Some(prev) if prev > now => prev,
-            _ => now,
-        });
-        if self.motion_mode == MotionMode::Full {
+    /// Update out-of-view culling for looping entries (Batch 11 point 3 / N6).
+    /// Returns `true` if any entry's visibility changed.
+    pub(crate) fn update_visibility(&mut self, mut is_visible: impl FnMut(NodeId) -> bool) -> bool {
+        if self.ambient_count == 0 {
+            return false;
+        }
+        let mut changed = false;
+        for entry in &mut self.entries {
+            if let AnimKind::Ambient {
+                needs_initial,
+                next_due,
+                culled,
+                paused_rest_written,
+                ..
+            } = &mut entry.kind
+            {
+                let next_culled = !is_visible(entry.node);
+                if next_culled != *culled {
+                    *culled = next_culled;
+                    if next_culled {
+                        *needs_initial = false;
+                        *next_due = None;
+                    } else if !*paused_rest_written && self.effective_mode == MotionMode::Full {
+                        *needs_initial = true;
+                        *next_due = None;
+                    }
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.recompute_caches();
+            self.debug_assert_invariants();
+        }
+        changed
+    }
+
+    pub(crate) fn set_ambient_idle_timeout(&mut self, timeout: Option<Duration>) {
+        self.ambient_idle_timeout = timeout;
+        if timeout.is_none()
+            && self.effective_mode == MotionMode::Full
+            && self.any_paused_rest_written
+        {
             for entry in &mut self.entries {
                 if let AnimKind::Ambient {
                     paused_rest_written,
                     needs_initial,
+                    next_due,
+                    culled,
                     ..
                 } = &mut entry.kind
                     && *paused_rest_written
                 {
                     *paused_rest_written = false;
-                    *needs_initial = true;
+                    if !*culled {
+                        *needs_initial = true;
+                    }
+                    *next_due = None;
+                }
+            }
+            self.recompute_caches();
+        }
+    }
+
+    /// Update the app-requested [`MotionMode`]. Returns the new effective mode.
+    pub(crate) fn set_motion_mode(&mut self, mode: MotionMode) -> MotionMode {
+        self.app_mode = mode;
+        self.apply_effective_mode()
+    }
+
+    /// Update the OS-imposed [`MotionMode`] cap. Returns the new effective mode.
+    pub(crate) fn set_motion_cap(&mut self, cap: MotionMode) -> MotionMode {
+        self.os_cap = cap;
+        self.apply_effective_mode()
+    }
+
+    fn apply_effective_mode(&mut self) -> MotionMode {
+        let next = self.os_cap.stricter(self.app_mode);
+        if self.effective_mode == next {
+            return next;
+        }
+        self.effective_mode = next;
+        for entry in &mut self.entries {
+            match &mut entry.kind {
+                AnimKind::OneShot { value } => {
+                    if next == MotionMode::Off {
+                        value.snap();
+                    }
+                }
+                AnimKind::Ambient {
+                    paused_rest_written,
+                    needs_initial,
+                    next_due,
+                    culled,
+                    ..
+                } => {
+                    if next == MotionMode::Full {
+                        *paused_rest_written = false;
+                        *needs_initial = !*culled;
+                        *next_due = None;
+                    } else {
+                        *needs_initial = false;
+                        *next_due = None;
+                    }
                 }
             }
         }
+        self.recompute_caches();
+        next
     }
 
-    /// Whether ambient motion is currently paused at `at` (due to
-    /// [`MotionMode::Calm`]/[`MotionMode::Off`] or the ambient idle timeout).
-    pub(crate) fn is_ambient_paused(&self, at: Option<Instant>) -> bool {
-        if self.motion_mode != MotionMode::Full {
-            return true;
+    /// Update whether the window is occluded (minimized, hidden, another Space,
+    /// or fully covered).
+    ///
+    /// While `occluded == true`, looping animations stop 100% (0 frames, 0
+    /// wakes). When `occluded` clears to `false`, active loops resume cleanly
+    /// on the first visible frame at the current planned time.
+    pub(crate) fn set_occluded(&mut self, occluded: bool) -> bool {
+        if self.occluded == occluded {
+            return false;
         }
-        let (Some(now), Some(last)) = (at, self.last_user_input) else {
+        self.occluded = occluded;
+        if !occluded && self.effective_mode == MotionMode::Full {
+            for entry in &mut self.entries {
+                if let AnimKind::Ambient {
+                    paused_rest_written,
+                    needs_initial,
+                    next_due,
+                    culled,
+                    ..
+                } = &mut entry.kind
+                    && !*paused_rest_written
+                    && !*culled
+                {
+                    *needs_initial = true;
+                    *next_due = None;
+                }
+            }
+            self.recompute_caches();
+        }
+        true
+    }
+
+    /// Record non-synthetic user input at `now`, resetting the opt-in ambient
+    /// idle timer and waking any idle-paused ambient animations under
+    /// [`MotionMode::Full`].
+    ///
+    /// Fast no-op when `ambient_idle_timeout` is `None` (default), so pointer
+    /// moves never scan entries or disturb running loop schedules (N1/N8).
+    /// Returns `true` if any idle-paused loop was woken.
+    pub(crate) fn note_user_input(&mut self, now: Instant) -> bool {
+        if self.ambient_idle_timeout.is_none() {
+            return false;
+        }
+        self.last_user_input = Some(match self.last_user_input {
+            Some(prev) if prev > now => prev,
+            _ => now,
+        });
+        if self.effective_mode != MotionMode::Full || !self.any_paused_rest_written {
+            return false;
+        }
+        let mut woke = false;
+        for entry in &mut self.entries {
+            if let AnimKind::Ambient {
+                paused_rest_written,
+                needs_initial,
+                next_due,
+                culled,
+                ..
+            } = &mut entry.kind
+                && *paused_rest_written
+            {
+                *paused_rest_written = false;
+                if !*culled {
+                    *needs_initial = true;
+                }
+                *next_due = None;
+                woke = true;
+            }
+        }
+        if woke {
+            self.recompute_caches();
+        }
+        woke
+    }
+
+    fn is_idle_timed_out(&self, at: Option<Instant>) -> bool {
+        let (Some(timeout), Some(now), Some(last)) =
+            (self.ambient_idle_timeout, at, self.last_user_input)
+        else {
             return false;
         };
-        now.saturating_duration_since(last) >= self.ambient_idle_timeout
+        now.saturating_duration_since(last) >= timeout
     }
 
+    /// Whether ambient motion is paused at `at` (due to occlusion,
+    /// [`MotionMode::Calm`]/[`MotionMode::Off`], or an opt-in idle timeout).
+    pub(crate) fn is_ambient_paused(&self, at: Option<Instant>) -> bool {
+        self.occluded || self.effective_mode != MotionMode::Full || self.is_idle_timed_out(at)
+    }
+
+    /// O(channels of `node`) intrusive chain lookup.
     fn find(&self, node: NodeId, channel: u16) -> Option<usize> {
-        self.entries
-            .iter()
-            .position(|e| e.node == node && e.channel == channel)
+        let mut cur = self
+            .node_heads
+            .get(node.index() as usize)
+            .copied()
+            .unwrap_or(NONE_LINK);
+        while cur != NONE_LINK {
+            let idx = cur as usize;
+            let entry = &self.entries[idx];
+            debug_assert_eq!(
+                entry.node.index(),
+                node.index(),
+                "AnimTable chain node mismatch"
+            );
+            if entry.channel == channel && entry.node == node {
+                return Some(idx);
+            }
+            cur = entry.next_for_node;
+        }
+        None
     }
 
-    fn upsert(&mut self, entry: AnimEntry) {
-        let is_ambient = matches!(entry.kind, AnimKind::Ambient { .. });
-        if let Some(idx) = self.find(entry.node, entry.channel) {
+    /// Remove entry at `idx` in O(1), unlinking from its node's intrusive chain
+    /// and fixing the swapped-in entry's back-pointers.
+    fn remove_at(&mut self, idx: usize) -> AnimEntry {
+        let target = self.entries[idx];
+        let target_nidx = target.node.index() as usize;
+        if target.prev_for_node == NONE_LINK {
+            self.node_heads[target_nidx] = target.next_for_node;
+        } else {
+            self.entries[target.prev_for_node as usize].next_for_node = target.next_for_node;
+        }
+        if target.next_for_node != NONE_LINK {
+            self.entries[target.next_for_node as usize].prev_for_node = target.prev_for_node;
+        }
+
+        let removed = self.entries.swap_remove(idx);
+        if matches!(removed.kind, AnimKind::Ambient { .. }) {
+            self.ambient_count -= 1;
+        }
+
+        // Fix back-pointers of the entry moved from the tail into `idx`.
+        if idx < self.entries.len() {
+            let moved_idx = idx as u32;
+            let moved = self.entries[idx];
+            if moved.prev_for_node == NONE_LINK {
+                self.node_heads[moved.node.index() as usize] = moved_idx;
+            } else {
+                self.entries[moved.prev_for_node as usize].next_for_node = moved_idx;
+            }
+            if moved.next_for_node != NONE_LINK {
+                self.entries[moved.next_for_node as usize].prev_for_node = moved_idx;
+            }
+        }
+        removed
+    }
+
+    fn upsert(&mut self, node: NodeId, channel: u16, activity: Activity, kind: AnimKind) {
+        let is_ambient = matches!(kind, AnimKind::Ambient { .. });
+        if let Some(idx) = self.find(node, channel) {
             let was_ambient = matches!(self.entries[idx].kind, AnimKind::Ambient { .. });
-            self.entries[idx] = entry;
+            self.entries[idx].activity = activity;
+            self.entries[idx].kind = kind;
             if was_ambient && !is_ambient {
                 self.ambient_count -= 1;
             } else if !was_ambient && is_ambient {
                 self.ambient_count += 1;
             }
-        } else {
-            self.entries.push(entry);
             if is_ambient {
-                self.ambient_count += 1;
+                self.vis_dirty = true;
             }
+            self.recompute_caches();
+            self.debug_assert_invariants();
+            return;
+        }
+
+        let nidx = node.index() as usize;
+        if nidx >= self.node_heads.len() {
+            self.node_heads.resize(nidx + 1, NONE_LINK);
+        }
+        let idx = u32::try_from(self.entries.len()).expect("AnimTable entry count fits in u32");
+        let old_head = self.node_heads[nidx];
+        self.entries.push(AnimEntry {
+            node,
+            channel,
+            activity,
+            prev_for_node: NONE_LINK,
+            next_for_node: old_head,
+            kind,
+        });
+        if old_head != NONE_LINK {
+            self.entries[old_head as usize].prev_for_node = idx;
+        }
+        self.node_heads[nidx] = idx;
+        if is_ambient {
+            self.ambient_count += 1;
+            self.vis_dirty = true;
+        }
+        self.recompute_caches();
+        self.debug_assert_invariants();
+    }
+
+    fn debug_assert_invariants(&self) {
+        #[cfg(debug_assertions)]
+        {
+            let mut ambient = 0usize;
+            let mut visible_ambient = 0usize;
+            let mut unwritten_paused = 0usize;
+            let mut essential_oneshots = 0usize;
+            for (i, e) in self.entries.iter().enumerate() {
+                let idx = i as u32;
+                let nidx = e.node.index() as usize;
+                debug_assert!(nidx < self.node_heads.len());
+                if e.prev_for_node == NONE_LINK {
+                    debug_assert_eq!(self.node_heads[nidx], idx, "head pointer drift");
+                } else {
+                    debug_assert_eq!(
+                        self.entries[e.prev_for_node as usize].next_for_node, idx,
+                        "prev->next back-pointer drift"
+                    );
+                }
+                if e.next_for_node != NONE_LINK {
+                    debug_assert_eq!(
+                        self.entries[e.next_for_node as usize].prev_for_node, idx,
+                        "next->prev back-pointer drift"
+                    );
+                }
+                match e.kind {
+                    AnimKind::OneShot { .. } => {
+                        if e.activity == Activity::Essential {
+                            essential_oneshots += 1;
+                        }
+                    }
+                    AnimKind::Ambient {
+                        culled,
+                        paused_rest_written,
+                        ..
+                    } => {
+                        ambient += 1;
+                        if !culled {
+                            visible_ambient += 1;
+                            if !paused_rest_written {
+                                unwritten_paused += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            debug_assert_eq!(self.ambient_count, ambient, "ambient_count drifted");
+            debug_assert_eq!(
+                self.visible_ambient_count, visible_ambient,
+                "visible_ambient_count drifted"
+            );
+            debug_assert_eq!(
+                self.unwritten_paused_rest_count, unwritten_paused,
+                "unwritten_paused_rest_count drifted"
+            );
+            debug_assert_eq!(
+                self.essential_oneshot_count, essential_oneshots,
+                "essential_oneshot_count drifted"
+            );
         }
     }
 
@@ -1141,18 +2145,17 @@ impl AnimTable {
         activity: Activity,
         mut track: Track,
     ) {
-        if self.motion_mode == MotionMode::Off {
+        if self.effective_mode == MotionMode::Off {
             track.snap();
         }
-        self.upsert(AnimEntry {
+        self.upsert(
             node,
             channel,
             activity,
-            kind: AnimKind::OneShot {
+            AnimKind::OneShot {
                 value: AnimValue::Track(track),
-                final_written: false,
             },
-        });
+        );
     }
 
     /// Retarget `(node, channel)` to `to` starting at `at`, sampling the live
@@ -1174,7 +2177,7 @@ impl AnimTable {
         let from = self
             .find(node, channel)
             .and_then(|idx| match &self.entries[idx].kind {
-                AnimKind::OneShot { value, .. } => Some(value.sample(at, scale).0),
+                AnimKind::OneShot { value } => Some(value.sample(at, scale).0),
                 AnimKind::Ambient { .. } => None,
             })
             .unwrap_or(fallback_from);
@@ -1190,18 +2193,17 @@ impl AnimTable {
         activity: Activity,
         mut spring: Spring,
     ) {
-        if self.motion_mode == MotionMode::Off {
+        if self.effective_mode == MotionMode::Off {
             spring.snap();
         }
-        self.upsert(AnimEntry {
+        self.upsert(
             node,
             channel,
             activity,
-            kind: AnimKind::OneShot {
+            AnimKind::OneShot {
                 value: AnimValue::Spring(spring),
-                final_written: false,
             },
-        });
+        );
     }
 
     /// Retarget `(node, channel)` to `to` at `at`, preserving both position and
@@ -1221,7 +2223,7 @@ impl AnimTable {
         let (pos, vel) = self
             .find(node, channel)
             .and_then(|idx| match &self.entries[idx].kind {
-                AnimKind::OneShot { value, .. } => Some(value.sample(at, scale)),
+                AnimKind::OneShot { value } => Some(value.sample(at, scale)),
                 AnimKind::Ambient { .. } => None,
             })
             .unwrap_or((fallback_pos, 0.0));
@@ -1230,13 +2232,18 @@ impl AnimTable {
     }
 
     /// Register a looping [`Activity::Ambient`] animation on `(node, channel)`
-    /// anchored at `phase_origin`, seeding idle tracking from
-    /// `last_user_activity` (or `phase_origin` when no user input has occurred).
+    /// anchored at `phase_origin`, optionally carrying a closed-form
+    /// [`LoopSpec`] for perceptual-step vsync wake pacing.
+    ///
+    /// Does not seed the opt-in idle timer from `phase_origin` (which may be a
+    /// shared epoch older than the timeout); seeds only from real user activity
+    /// or the first sampled frame.
     pub(crate) fn register_ambient(
         &mut self,
         node: NodeId,
         channel: u16,
         phase_origin: Instant,
+        spec: Option<LoopSpec>,
         last_user_activity: Option<Instant>,
     ) {
         if let Some(activity) = last_user_activity {
@@ -1244,82 +2251,96 @@ impl AnimTable {
                 Some(prev) if prev > activity => prev,
                 _ => activity,
             });
-        } else if self.last_user_input.is_none() {
-            self.last_user_input = Some(phase_origin);
         }
-        self.upsert(AnimEntry {
+        self.upsert(
             node,
             channel,
-            activity: Activity::Ambient,
-            kind: AnimKind::Ambient {
+            Activity::Ambient,
+            AnimKind::Ambient {
                 phase_origin,
+                spec,
                 paused_rest_written: false,
                 needs_initial: true,
+                next_due: None,
+                culled: false,
             },
-        });
+        );
     }
 
-    /// Cancel a single `(node, channel)` registration. Returns `true` if one
-    /// was removed.
+    /// Cancel a single `(node, channel)` registration in O(channels of `node`).
+    ///
+    /// Note: cancelling removes the registration without marking `Props`; the
+    /// last written value stays on screen until the caller updates it.
     pub(crate) fn cancel(&mut self, node: NodeId, channel: u16) -> bool {
-        if let Some(idx) = self.find(node, channel) {
-            let removed = self.entries.swap_remove(idx);
-            if matches!(removed.kind, AnimKind::Ambient { .. }) {
-                self.ambient_count -= 1;
-            }
-            true
-        } else {
-            false
-        }
+        let Some(idx) = self.find(node, channel) else {
+            return false;
+        };
+        let _ = self.remove_at(idx);
+        self.recompute_caches();
+        self.debug_assert_invariants();
+        true
     }
 
-    /// Unmount hook: immediately drop every one-shot and ambient registration
-    /// owned by `node` (zero heap allocations).
+    /// Unmount hook: immediately drop every one-shot and looping registration
+    /// owned by `node` in O(channels of `node`) — one load when `node` has none.
     pub(crate) fn unmount(&mut self, node: NodeId) -> usize {
+        let nidx = node.index() as usize;
+        if nidx >= self.node_heads.len() || self.node_heads[nidx] == NONE_LINK {
+            return 0;
+        }
         let mut removed = 0;
-        let mut i = 0;
-        while i < self.entries.len() {
-            if self.entries[i].node == node {
-                let entry = self.entries.swap_remove(i);
-                if matches!(entry.kind, AnimKind::Ambient { .. }) {
-                    self.ambient_count -= 1;
-                }
-                removed += 1;
-            } else {
-                i += 1;
-            }
+        while self.node_heads[nidx] != NONE_LINK {
+            let head = self.node_heads[nidx] as usize;
+            debug_assert_eq!(self.entries[head].node, node);
+            let _ = self.remove_at(head);
+            removed += 1;
+        }
+        if removed > 0 {
+            self.recompute_caches();
+            self.debug_assert_invariants();
         }
         removed
     }
 
-    /// Whether any registered animation wants a frame at `at`.
-    pub(crate) fn wants_frame(&self, at: Option<Instant>) -> bool {
-        // The palette flag is read last: an active entry answers first.
-        if self.entries.is_empty() {
-            return self.palette_active;
+    fn has_due_oneshot(&self, at: Option<Instant>) -> bool {
+        if !self.has_oneshots() {
+            return false;
         }
-        let ambient_paused = self.is_ambient_paused(at);
-        for entry in &self.entries {
-            match entry.kind {
-                AnimKind::OneShot { final_written, .. } => {
-                    if !final_written {
-                        return true;
-                    }
-                }
-                AnimKind::Ambient {
-                    paused_rest_written,
-                    ..
-                } => {
-                    if !ambient_paused || !paused_rest_written {
-                        return true;
-                    }
-                }
-            }
+        match (self.min_oneshot_start, at) {
+            (Some(min_start), Some(t)) => min_start <= t,
+            _ => true,
         }
-        self.palette_active
     }
 
-    /// Highest [`DemandClass`] demanded by currently active animations at `at`.
+    /// Whether any registered animation wants a frame right now at `at`.
+    ///
+    /// Returns `false` while occluded (for loops), while a loop is culled out
+    /// of view (`N6`), while waiting between perceptual steps (`t < due`,
+    /// `N4`), or before a delayed one-shot's `start` time (`N4`). An active
+    /// palette cross-fade wants every frame until it ends.
+    pub(crate) fn wants_frame(&self, at: Option<Instant>) -> bool {
+        if self.palette_active || self.has_due_oneshot(at) {
+            return true;
+        }
+        if self.visible_ambient_count == 0 || self.occluded {
+            return false;
+        }
+        if self.unsampled_hidden {
+            return self.unwritten_paused_rest_count > 0;
+        }
+        if self.is_ambient_paused(at) {
+            return self.unwritten_paused_rest_count > 0;
+        }
+        if self.any_loop_needs_initial {
+            return true;
+        }
+        match (self.next_loop_due, at) {
+            (Some(due), Some(t)) => due <= t,
+            _ => false,
+        }
+    }
+
+    /// Highest [`DemandClass`] demanded by currently due animations at `at`.
     pub(crate) fn pending_class(&self, at: Option<Instant>) -> DemandClass {
         let palette = |class: DemandClass| {
             if self.palette_active {
@@ -1332,80 +2353,107 @@ impl AnimTable {
             return palette(DemandClass::None);
         }
         let mut class = DemandClass::None;
-        let ambient_paused = self.is_ambient_paused(at);
-        for entry in &self.entries {
-            let active = match entry.kind {
-                AnimKind::OneShot { final_written, .. } => !final_written,
-                AnimKind::Ambient {
-                    paused_rest_written,
-                    ..
-                } => !ambient_paused || !paused_rest_written,
+        if self.has_due_oneshot(at) {
+            if self.essential_oneshot_count == 0 {
+                class = DemandClass::Decorative;
+            } else if let Some(t) = at {
+                let mut essential_due = false;
+                for entry in &self.entries {
+                    if let AnimKind::OneShot { value } = &entry.kind
+                        && entry.activity == Activity::Essential
+                        && value.start() <= t
+                    {
+                        essential_due = true;
+                        break;
+                    }
+                }
+                class = if essential_due {
+                    DemandClass::Essential
+                } else {
+                    DemandClass::Decorative
+                };
+            } else {
+                return DemandClass::Essential;
+            }
+            if class == DemandClass::Essential {
+                return class;
+            }
+        }
+        if !self.occluded && self.visible_ambient_count > 0 {
+            let ambient_due = if self.unsampled_hidden || self.is_ambient_paused(at) {
+                self.unwritten_paused_rest_count > 0
+            } else {
+                self.any_loop_needs_initial
+                    || self
+                        .next_loop_due
+                        .is_some_and(|due| at.is_some_and(|t| due <= t))
             };
-            if active {
-                class = class.max(entry.activity.demand_class());
+            if ambient_due {
+                class = class.max(DemandClass::Ambient);
             }
         }
         palette(class)
     }
 
-    /// Next instant at which an animation needs a frame, given current time
-    /// `now`:
-    /// - `Some(now)` if any one-shot or palette cross-fade is active, or an
-    ///   ambient entry owes an immediate initial or paused-rest frame;
-    /// - `Some(last + cadence)` when only rate-capped ambient animations are
-    ///   waiting for their next admitted slot;
-    /// - `None` when idle (all one-shots settled, all ambient entries paused
-    ///   and at rest, or no entries registered).
+    /// Next **present** instant at which an animation needs a frame, given
+    /// current time `now`:
+    /// - `Some(now)` if any active one-shot has `start <= now`, or (while
+    ///   visible) a loop owes an initial draw or paused-rest write;
+    /// - `Some(start)` if only delayed one-shots (`start > now`) are live (`N4`);
+    /// - `Some(due.max(now))` for perceptual-step loops and opt-in idle-timeout
+    ///   hide deadlines (`N11`);
+    /// - `None` when idle, occluded or culled with no one-shots, all loops are
+    ///   paused at rest, or all loops are sub-perceptual with no timeout.
+    ///
+    /// An active palette cross-fade answers `Some(now)`: every other deadline
+    /// is at least `now`, so it is the earliest.
     pub(crate) fn next_deadline(&self, now: Instant) -> Option<Instant> {
-        // Every entry's due instant is at least `now`, so an active palette
-        // fade's `Some(now)` is the earliest: read it after the loop.
-        if self.entries.is_empty() {
-            return self.palette_active.then_some(now);
-        }
-        let ambient_paused = self.is_ambient_paused(Some(now));
-        let mut earliest: Option<Instant> = None;
-        for entry in &self.entries {
-            let due = match entry.kind {
-                AnimKind::OneShot { final_written, .. } => (!final_written).then_some(now),
-                AnimKind::Ambient {
-                    paused_rest_written,
-                    needs_initial,
-                    ..
-                } => {
-                    if ambient_paused {
-                        (!paused_rest_written).then_some(now)
-                    } else if needs_initial {
-                        Some(now)
-                    } else {
-                        match self.ambient_last_fire {
-                            None => Some(now),
-                            Some(last) => {
-                                let next = last.checked_add(self.ambient_cadence).unwrap_or(now);
-                                Some(next.max(now))
-                            }
-                        }
-                    }
-                }
-            };
-            if let Some(d) = due {
-                earliest = Some(match earliest {
-                    Some(e) => e.min(d),
-                    None => d,
-                });
-            }
-        }
         if self.palette_active {
             return Some(now);
         }
-        earliest
+        let oneshot_dl = if self.has_oneshots() {
+            Some(self.min_oneshot_start.map_or(now, |s| s.max(now)))
+        } else {
+            None
+        };
+        let loop_dl = if self.visible_ambient_count == 0 || self.occluded {
+            None
+        } else if self.unsampled_hidden || self.is_ambient_paused(Some(now)) {
+            (self.unwritten_paused_rest_count > 0).then_some(now)
+        } else if self.any_loop_needs_initial {
+            Some(now)
+        } else {
+            let mut dl = self.next_loop_due.map(|due| due.max(now));
+            if let (Some(timeout), Some(last)) = (self.ambient_idle_timeout, self.last_user_input) {
+                let hide_at = last.checked_add(timeout).map_or(now, |t| t.max(now));
+                dl = Some(dl.map_or(hide_at, |cur| cur.min(hide_at)));
+            }
+            dl
+        };
+        match (oneshot_dl, loop_dl) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     /// Prepare active animations before the `PROPS` pass of a frame sampled at
     /// `sample_time`, invoking `mark_props(node)` for each node whose `Props`
     /// lane must run this frame.
+    ///
+    /// - Delayed one-shots (`start > sample_time`) do not wake until `start`
+    ///   arrives (`N4`).
+    /// - Unsampled `Phases::frame()` (`sample_time == None`) snaps/retires
+    ///   one-shots and hides loops once (`N2b`) so untimed hosts never wedge.
+    /// - Culled out-of-view loops (`N6`) are skipped completely.
+    /// - When `frame_drawing` is `true` (or any due one-shot or due loop drives
+    ///   this frame), **every** visible active loop is sampled at `sample_time`
+    ///   and its next quantization-boundary deadline is recomputed from
+    ///   `sample_time`.
     pub(crate) fn prepare_props(
         &mut self,
         sample_time: Option<Instant>,
+        scale: f32,
+        frame_drawing: bool,
         mut mark_props: impl FnMut(NodeId),
     ) {
         self.current_sample_time = sample_time;
@@ -1414,105 +2462,178 @@ impl AnimTable {
             return;
         }
         if let Some(t) = sample_time
+            && self.ambient_idle_timeout.is_some()
             && self.last_user_input.is_none()
         {
             self.last_user_input = Some(t);
         }
-        let ambient_paused = self.is_ambient_paused(sample_time);
-        let ambient_due = !ambient_paused
-            && match (sample_time, self.ambient_last_fire) {
-                (Some(now), Some(last)) => {
-                    now.saturating_duration_since(last) >= self.ambient_cadence
-                }
-                (Some(_), None) => true,
-                (None, _) => false,
-            };
-        let mut any_ambient_fired = false;
-        self.ambient_active_this_frame = !ambient_paused;
 
-        for entry in &mut self.entries {
-            match &mut entry.kind {
-                AnimKind::OneShot { final_written, .. } => {
-                    if !*final_written {
-                        mark_props(entry.node);
-                    }
-                }
-                AnimKind::Ambient {
-                    paused_rest_written,
-                    needs_initial,
-                    ..
-                } => {
-                    if ambient_paused {
-                        if !*paused_rest_written {
-                            mark_props(entry.node);
-                        }
-                    } else if ambient_due || *needs_initial {
-                        mark_props(entry.node);
-                        *needs_initial = false;
-                        any_ambient_fired = true;
-                    }
+        let mut active_oneshots = false;
+        if self.has_due_oneshot(sample_time) {
+            for entry in &self.entries {
+                if let AnimKind::OneShot { value } = &entry.kind
+                    && sample_time.is_none_or(|t| value.start() <= t)
+                {
+                    mark_props(entry.node);
+                    active_oneshots = true;
                 }
             }
         }
-        if any_ambient_fired && let Some(t) = sample_time {
-            self.ambient_last_fire = Some(t);
+
+        if self.visible_ambient_count == 0 || self.occluded {
+            self.ambient_active_this_frame = false;
+            return;
         }
+
+        let Some(now) = sample_time else {
+            // N2b: unsampled `Phases::frame()` hides loops and clears
+            // `needs_initial` so untimed hosts never spin `wants_frame()`.
+            self.ambient_active_this_frame = false;
+            self.unsampled_hidden = true;
+            for entry in &mut self.entries {
+                if let AnimKind::Ambient {
+                    paused_rest_written,
+                    needs_initial,
+                    next_due,
+                    culled,
+                    ..
+                } = &mut entry.kind
+                {
+                    *needs_initial = false;
+                    *next_due = None;
+                    if !*culled && !*paused_rest_written {
+                        mark_props(entry.node);
+                    }
+                }
+            }
+            self.recompute_caches();
+            return;
+        };
+
+        if self.unsampled_hidden {
+            self.unsampled_hidden = false;
+            if !self.is_ambient_paused(Some(now)) {
+                for entry in &mut self.entries {
+                    if let AnimKind::Ambient {
+                        paused_rest_written,
+                        needs_initial,
+                        next_due,
+                        culled,
+                        ..
+                    } = &mut entry.kind
+                    {
+                        *paused_rest_written = false;
+                        *needs_initial = !*culled;
+                        *next_due = None;
+                    }
+                }
+                self.recompute_caches();
+            }
+        }
+
+        let ambient_paused = self.is_ambient_paused(Some(now));
+        self.ambient_active_this_frame = !ambient_paused;
+        if ambient_paused {
+            if self.unwritten_paused_rest_count > 0 {
+                for entry in &self.entries {
+                    if let AnimKind::Ambient {
+                        paused_rest_written: false,
+                        culled: false,
+                        ..
+                    } = entry.kind
+                    {
+                        mark_props(entry.node);
+                    }
+                }
+            }
+            return;
+        }
+
+        let loop_due =
+            self.any_loop_needs_initial || self.next_loop_due.is_some_and(|due| now >= due);
+        let sample_all_loops = frame_drawing || active_oneshots || loop_due;
+        if !sample_all_loops {
+            return;
+        }
+
+        let mut earliest: Option<Instant> = None;
+        for entry in &mut self.entries {
+            if let AnimKind::Ambient {
+                phase_origin,
+                spec,
+                needs_initial,
+                next_due,
+                culled,
+                ..
+            } = &mut entry.kind
+            {
+                if *culled {
+                    continue;
+                }
+                mark_props(entry.node);
+                *needs_initial = false;
+                let next = loop_next_wake_policy(*spec, *phase_origin, now, scale);
+                *next_due = next;
+                if let Some(d) = next {
+                    earliest = Some(match earliest {
+                        Some(cur) => cur.min(d),
+                        None => d,
+                    });
+                }
+            }
+        }
+        self.any_loop_needs_initial = false;
+        self.next_loop_due = earliest;
     }
 
     /// Retire settled one-shot animations and mark paused ambient rest writes
     /// complete after the `PROPS` pass finishes.
+    ///
+    /// Fast early return when no one-shots exist and no ambient hide pass ran
+    /// (`N8`).
     pub(crate) fn finish_props(&mut self, sample_time: Option<Instant>, scale: f32) {
         if self.entries.is_empty() {
-            self.current_sample_time = None;
             return;
         }
-        let ambient_paused = self.is_ambient_paused(sample_time);
+        let hiding_ambient = !self.occluded
+            && (sample_time.is_none() || self.is_ambient_paused(sample_time))
+            && self.unwritten_paused_rest_count > 0;
+        if !self.has_oneshots() && !hiding_ambient {
+            return;
+        }
+        let mut mutated = false;
         let mut i = 0;
         while i < self.entries.len() {
             let remove = match &mut self.entries[i].kind {
-                AnimKind::OneShot {
-                    value,
-                    final_written,
-                } => {
-                    let settled = match sample_time {
-                        Some(t) => value.is_settled(t, scale),
-                        // Unsampled `Phases::frame()` samples one-shots at their exact end
-                        // values (`sample` / `is_settled`), so retire them in the same pass
-                        // instead of wedging `wants_frame()`.
-                        None => true,
-                    };
-                    if settled {
-                        *final_written = true;
-                        true
-                    } else {
-                        false
-                    }
-                }
+                AnimKind::OneShot { value } => match sample_time {
+                    Some(t) => value.is_settled(t, scale),
+                    // Unsampled `Phases::frame()` samples one-shots at their exact end
+                    // values, so retire them in the same pass instead of wedging `wants_frame()`.
+                    None => true,
+                },
                 AnimKind::Ambient {
                     paused_rest_written,
+                    culled,
                     ..
                 } => {
-                    if ambient_paused {
+                    if hiding_ambient && !*culled && !*paused_rest_written {
                         *paused_rest_written = true;
+                        mutated = true;
                     }
                     false
                 }
             };
             if remove {
-                self.entries.swap_remove(i);
+                let _ = self.remove_at(i);
+                mutated = true;
             } else {
                 i += 1;
             }
         }
-        self.current_sample_time = None;
-        debug_assert_eq!(
-            self.ambient_count,
-            self.entries
-                .iter()
-                .filter(|e| matches!(e.kind, AnimKind::Ambient { .. }))
-                .count(),
-            "AnimTable::ambient_count drifted"
-        );
+        if mutated {
+            self.recompute_caches();
+            self.debug_assert_invariants();
+        }
     }
 
     /// Sample `(value, velocity)` for `(node, channel)` at the current frame's
@@ -1521,7 +2642,7 @@ impl AnimTable {
     pub(crate) fn sample(&self, node: NodeId, channel: u16, scale: f32) -> Option<(f32, f32)> {
         let idx = self.find(node, channel)?;
         match &self.entries[idx].kind {
-            AnimKind::OneShot { value, .. } => match self.current_sample_time {
+            AnimKind::OneShot { value } => match self.current_sample_time {
                 Some(t) => Some(value.sample(t, scale)),
                 None => Some((value.target(), 0.0)),
             },
@@ -1537,16 +2658,15 @@ impl AnimTable {
             return true;
         };
         match &self.entries[idx].kind {
-            AnimKind::OneShot { value, .. } => self
+            AnimKind::OneShot { value } => self
                 .current_sample_time
                 .is_none_or(|t| value.is_settled(t, scale)),
             AnimKind::Ambient { .. } => false,
         }
     }
 
-    /// Elapsed duration since `phase_origin` for an active ambient loop on
-    /// `(node, channel)`, or `None` when the ambient loop is paused (caller
-    /// must emit its rest state) or absent.
+    /// Elapsed duration since `phase_origin` for an active looping animation on
+    /// `(node, channel)`, or `None` when paused/occluded or absent.
     #[must_use]
     pub(crate) fn ambient_elapsed(&self, node: NodeId, channel: u16) -> Option<Duration> {
         if !self.ambient_active_this_frame {
@@ -1559,6 +2679,45 @@ impl AnimTable {
                 Some(now.saturating_duration_since(phase_origin))
             }
             AnimKind::OneShot { .. } => None,
+        }
+    }
+
+    /// Exact normalized cycle phase in `[0.0, 1.0)` computed in `u128`/`f64`
+    /// (zero uptime precision loss) for an active looping animation.
+    #[must_use]
+    pub(crate) fn ambient_phase(
+        &self,
+        node: NodeId,
+        channel: u16,
+        period: Duration,
+    ) -> Option<f32> {
+        let period_ns = period.as_nanos();
+        if period_ns == 0 {
+            return None;
+        }
+        let elapsed = self.ambient_elapsed(node, channel)?;
+        let rem_ns = elapsed.as_nanos() % period_ns;
+        Some(((rem_ns as f64) / (period_ns as f64)) as f32)
+    }
+
+    /// Sample the quantized closed-form [`LoopSpec`] value for an active
+    /// visible looping animation registered via `register_loop`, or `None` when
+    /// paused, occluded, culled, or absent (`N7`).
+    #[must_use]
+    pub(crate) fn loop_value(&self, node: NodeId, channel: u16, scale: f32) -> Option<f32> {
+        if !self.ambient_active_this_frame {
+            return None;
+        }
+        let now = self.current_sample_time?;
+        let idx = self.find(node, channel)?;
+        match self.entries[idx].kind {
+            AnimKind::Ambient {
+                phase_origin,
+                spec: Some(spec),
+                culled: false,
+                ..
+            } => Some(spec.sample_quantized(now.saturating_duration_since(phase_origin), scale)),
+            _ => None,
         }
     }
 }
@@ -1595,17 +2754,14 @@ mod tests {
         }
         assert!((Curve::Linear.sample(0.37) - 0.37).abs() < 1e-6);
         assert_eq!(Curve::Snap.sample(0.001), 1.0);
-        // EaseInOut is symmetric around (0.5, 0.5).
         assert!((Curve::EaseInOut.sample(0.5) - 0.5).abs() < 1e-4);
-        // EaseOut starts faster than linear: sample(0.5) > 0.5.
         assert!(Curve::EaseOut.sample(0.5) > 0.65);
-        // Overshoot bezier supports y outside [0, 1].
         let overshoot = Curve::CubicBezier([0.34, 1.56, 0.64, 1.0]);
         assert!(overshoot.sample(0.7) > 1.0);
     }
 
     #[test]
-    fn track_sampling_settle_and_retarget_continuity() {
+    fn track_sampling_settle_retarget_and_duration_max_overflow_parity() {
         let t0 = Instant::now();
         let dur = Duration::from_millis(200);
         let mut tr = Track::new(10.0, 110.0, t0, dur, Curve::EaseOut);
@@ -1615,7 +2771,6 @@ mod tests {
         let mid_val = tr.sample(mid_t);
         assert!(mid_val > 10.0 && mid_val < 110.0);
 
-        // Retarget rule: from = old.sample(mid_t), C0 continuous!
         tr.retarget(0.0, mid_t, Duration::from_millis(160), Curve::EaseInOut);
         assert_eq!(tr.from(), mid_val);
         assert_eq!(tr.sample(mid_t), mid_val);
@@ -1623,6 +2778,13 @@ mod tests {
         assert!(tr.is_settled(mid_t + Duration::from_millis(160)));
         assert_eq!(tr.sample(mid_t + Duration::from_millis(160)), 0.0);
         assert_eq!(tr.sample(mid_t + Duration::from_millis(500)), 0.0);
+
+        // S-anim R7: `Duration::MAX` overflow must agree between `is_settled` and `sample`.
+        let hold = Track::new(0.0, 1.0, t0, Duration::MAX, Curve::Linear);
+        assert!(!hold.is_settled(t0));
+        assert!(!hold.is_settled(t0 + Duration::from_secs(10)));
+        assert_eq!(hold.sample(t0), 0.0);
+        assert!(hold.sample(t0 + Duration::from_secs(10)) < 1e-6);
     }
 
     #[test]
@@ -1638,7 +2800,6 @@ mod tests {
             assert!((p0 - 0.0).abs() < 1e-4, "{name}: {p0}");
             assert!((v0 - 0.0).abs() < 1e-4, "{name}: {v0}");
             assert!(!s.is_settled(t0 + Duration::from_millis(20), 1.0));
-            // Must settle in finite time and stay settled monotonically.
             assert!(
                 (s.settle_threshold(2.0) - 0.5 * s.settle_threshold(1.0)).abs() < 1e-6,
                 "{name}: settle threshold must scale by 1/scale"
@@ -1667,7 +2828,6 @@ mod tests {
             );
         }
 
-        // Retarget preserves both position and velocity (C1 continuity).
         let mut s = Spring::new(0.0, 0.0, 100.0, t0, SpringConfig::SNAPPY);
         let mid = t0 + Duration::from_millis(40);
         let (p_before, v_before) = s.sample(mid, 2.0);
@@ -1676,5 +2836,143 @@ mod tests {
         let (p_after, v_after) = s.sample(mid, 2.0);
         assert!((p_after - p_before).abs() < 1e-4);
         assert!((v_after - v_before).abs() < 1e-4);
+    }
+
+    #[test]
+    fn loop_spec_perceptual_step_solver_is_exact_across_waves() {
+        // Slow ±5% opacity cosine over 2 s: solves exact quantization-boundary
+        // crossings `(k ± 0.5) * q`, so `t + dt - 1ns` stays in bucket `k` and
+        // `t + dt` enters a new bucket.
+        let slow = LoopSpec::new(
+            LoopWave::Cosine {
+                from: 0.50,
+                to: 0.60,
+            },
+            Duration::from_secs(2),
+            PerceptualQuantum::Color8Bit,
+        );
+        let dt_peak = slow.next_change_after(Duration::ZERO, 1.0).unwrap();
+        assert!(
+            dt_peak > Duration::from_millis(80) && dt_peak < Duration::from_millis(135),
+            "peak dt={dt_peak:?}"
+        );
+        assert_eq!(
+            slow.sample_quantized(Duration::ZERO, 1.0),
+            slow.sample_quantized(dt_peak - Duration::from_nanos(1), 1.0)
+        );
+        assert_ne!(
+            slow.sample_quantized(Duration::ZERO, 1.0),
+            slow.sample_quantized(dt_peak, 1.0)
+        );
+
+        let t_mid = Duration::from_millis(500);
+        let dt_edge = slow.next_change_after(t_mid, 1.0).unwrap();
+        assert_eq!(
+            slow.sample_quantized(t_mid, 1.0),
+            slow.sample_quantized(t_mid + dt_edge - Duration::from_nanos(1), 1.0)
+        );
+        assert_ne!(
+            slow.sample_quantized(t_mid, 1.0),
+            slow.sample_quantized(t_mid + dt_edge, 1.0)
+        );
+        // Full bucket crossing right after entering the new bucket at peak slope (~25 ms).
+        let dt_full_bucket = slow.next_change_after(t_mid + dt_edge, 1.0).unwrap();
+        assert!(
+            dt_full_bucket > Duration::from_millis(20)
+                && dt_full_bucket < Duration::from_millis(30),
+            "full bucket slope dt={dt_full_bucket:?}"
+        );
+
+        // Fast full-range cosine: wakes faster than a 120 Hz frame -> runs at full native refresh.
+        let fast = LoopSpec::new(
+            LoopWave::Cosine { from: 0.0, to: 1.0 },
+            Duration::from_millis(500),
+            PerceptualQuantum::Color8Bit,
+        );
+        let dt_fast = fast
+            .next_change_after(Duration::from_millis(125), 1.0)
+            .unwrap();
+        assert!(dt_fast < Duration::from_millis(2), "fast dt={dt_fast:?}");
+
+        // Sub-perceptual swing inside a single quantization bucket: never wakes.
+        let invisible = LoopSpec::new(
+            LoopWave::Cosine {
+                from: 0.501,
+                to: 0.502,
+            },
+            Duration::from_secs(1),
+            PerceptualQuantum::Color8Bit,
+        );
+        assert_eq!(invisible.next_change_after(Duration::ZERO, 1.0), None);
+
+        // Blink (500 ms caret toggle): wakes strictly on the 500 ms edges.
+        let caret = LoopSpec::new(
+            LoopWave::Blink {
+                from: 1.0,
+                to: 0.0,
+                duty: 0.5,
+            },
+            Duration::from_secs(1),
+            PerceptualQuantum::Color8Bit,
+        );
+        assert_eq!(
+            caret.next_change_after(Duration::ZERO, 1.0),
+            Some(Duration::from_millis(500))
+        );
+        assert_eq!(caret.sample(Duration::from_millis(499)), 1.0);
+        assert_eq!(caret.sample(Duration::from_millis(500)), 0.0);
+        assert_eq!(
+            caret.next_change_after(Duration::from_millis(500), 1.0),
+            Some(Duration::from_millis(500))
+        );
+
+        // N10: 1 ns Blink period returns None and never panics.
+        let blink_1ns = LoopSpec::new(
+            LoopWave::Blink {
+                from: 1.0,
+                to: 0.0,
+                duty: 0.5,
+            },
+            Duration::from_nanos(1),
+            PerceptualQuantum::Color8Bit,
+        );
+        assert_eq!(blink_1ns.next_change_after(Duration::ZERO, 1.0), None);
+
+        // QuarterDevicePx halves its crossing times at 2x scale (first boundary at 0.5*q, then full q).
+        let slide = LoopSpec::new(
+            LoopWave::Triangle {
+                from: 0.0,
+                to: 10.0,
+            },
+            Duration::from_secs(2),
+            PerceptualQuantum::QuarterDevicePx,
+        );
+        let dt_1x_first = slide.next_change_after(Duration::ZERO, 1.0).unwrap();
+        let dt_2x_first = slide.next_change_after(Duration::ZERO, 2.0).unwrap();
+        assert_eq!(dt_1x_first, Duration::from_micros(12_500));
+        assert_eq!(dt_2x_first, Duration::from_micros(6_250));
+        let dt_1x_next = slide.next_change_after(dt_1x_first, 1.0).unwrap();
+        let dt_2x_next = slide.next_change_after(dt_2x_first, 2.0).unwrap();
+        assert_eq!(dt_1x_next, Duration::from_millis(25));
+        assert_eq!(dt_2x_next, Duration::from_micros(12_500));
+    }
+
+    #[test]
+    fn motion_mode_stricter_ordering() {
+        assert_eq!(
+            MotionMode::Full.stricter(MotionMode::Full),
+            MotionMode::Full
+        );
+        assert_eq!(
+            MotionMode::Full.stricter(MotionMode::Calm),
+            MotionMode::Calm
+        );
+        assert_eq!(
+            MotionMode::Calm.stricter(MotionMode::Full),
+            MotionMode::Calm
+        );
+        assert_eq!(MotionMode::Full.stricter(MotionMode::Off), MotionMode::Off);
+        assert_eq!(MotionMode::Calm.stricter(MotionMode::Off), MotionMode::Off);
+        assert_eq!(MotionMode::Off.stricter(MotionMode::Full), MotionMode::Off);
     }
 }

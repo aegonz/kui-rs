@@ -148,7 +148,8 @@ pub use state::__state;
 pub use state::{Lens, State, StateCx, StateId, Tracked, Untracked};
 pub use text::{TextConfig, TextSize};
 
-use crate::anim::{Activity, AnimTable, Curve, MotionMode, Spring, SpringConfig, Track};
+use crate::anim::{Activity, AnimTable, Curve, LoopSpec, MotionMode, Spring, SpringConfig, Track};
+use cx::PropsFrame;
 
 use crate::cells::{CellId, Changes, Feed, Rows};
 use crate::inbox::{Budget, Inbox};
@@ -284,8 +285,9 @@ impl Default for Config {
 pub enum DemandClass {
     /// Nothing, or Semantics alone.
     None,
-    /// Looping ambient animation (capped cadence, pauses under `Calm`/`Off` or
-    /// after the ambient idle timeout).
+    /// Looping ambient animation (paced by visible perceptual change up to
+    /// native refresh while visible and in view; zero work while occluded or
+    /// culled; pauses under `Calm`/`Off` or an opt-in idle timeout).
     Ambient,
     /// Finite decorative one-shot animation (pauses/snaps under
     /// [`crate::anim::MotionMode::Off`]).
@@ -624,12 +626,16 @@ struct Built {
 /// - bit 0: `!anim.is_empty()` (`ANIM_HAS_ANY`)
 /// - bit 1: `anim.has_ambient()` (`ANIM_HAS_AMBIENT`)
 /// - bit 2: currently inside `Phases::frame_sampled` (`ANIM_SAMPLED_BIT`)
-/// - bits 3..4: `MotionMode` (`Full=0`, `Calm=1`, `Off=2`)
+/// - bits 3..4: effective `MotionMode` (`Full=0`, `Calm=1`, `Off=2`)
+/// - bit 6: window occluded (`ANIM_OCCLUDED`)
+/// - bit 7: `anim.needs_frame_pass()` (`ANIM_NEEDS_FRAME`)
 const ANIM_HAS_ANY: u8 = 1 << 0;
 const ANIM_HAS_AMBIENT: u8 = 1 << 1;
 const ANIM_SAMPLED_BIT: u8 = 1 << 2;
 const ANIM_MODE_SHIFT: u8 = 3;
 const ANIM_MODE_MASK: u8 = 0b11 << ANIM_MODE_SHIFT;
+const ANIM_OCCLUDED: u8 = 1 << 6;
+const ANIM_NEEDS_FRAME: u8 = 1 << 7;
 
 /// The node table, each node's body, rect, Build stamp and layout entry,
 /// the work lists, and the painter.
@@ -1083,18 +1089,35 @@ impl Tree {
     }
 
     #[inline]
-    const fn needs_anim_props(&self) -> bool {
-        self.anim_state & (ANIM_HAS_ANY | ANIM_SAMPLED_BIT) != 0
+    const fn is_sampled_frame(&self) -> bool {
+        self.anim_state & ANIM_SAMPLED_BIT != 0
     }
 
     #[inline]
-    fn sync_anim_flags(&mut self) {
-        let mut bits = self.anim_state & !(ANIM_HAS_ANY | ANIM_HAS_AMBIENT);
+    const fn is_occluded(&self) -> bool {
+        self.anim_state & ANIM_OCCLUDED != 0
+    }
+
+    #[inline]
+    const fn needs_anim_frame(&self) -> bool {
+        self.anim_state & ANIM_NEEDS_FRAME != 0
+    }
+
+    #[inline]
+    pub(crate) fn sync_anim_flags(&mut self) {
+        let mut bits =
+            self.anim_state & !(ANIM_HAS_ANY | ANIM_HAS_AMBIENT | ANIM_OCCLUDED | ANIM_NEEDS_FRAME);
         if !self.anim.is_empty() {
             bits |= ANIM_HAS_ANY;
         }
         if self.anim.has_ambient() {
             bits |= ANIM_HAS_AMBIENT;
+        }
+        if self.anim.is_occluded() {
+            bits |= ANIM_OCCLUDED;
+        }
+        if self.anim.needs_frame_pass() {
+            bits |= ANIM_NEEDS_FRAME;
         }
         self.anim_state = bits;
     }
@@ -1467,7 +1490,7 @@ impl Phases {
                 dry_used: Vec::with_capacity(config.nodes),
                 ..Work::default()
             },
-            anim: Box::new(AnimTable::new()),
+            anim: Box::new(AnimTable::new(config.nodes)),
             hits: hit::Hits::new(config.hit_index),
             keyed: reconcile::Keyed::default(),
             semantics: false,
@@ -1675,6 +1698,9 @@ impl Phases {
         self.layout.root = root;
         self.layout.scale = scale;
         self.layout.rescale |= rescale;
+        if self.tree.has_ambient() {
+            self.tree.anim.mark_vis_dirty();
+        }
         self.mark_roots();
     }
 
@@ -1985,9 +2011,13 @@ impl Phases {
         self.tree.anim.pending_class(at)
     }
 
-    /// Next instant at which an active animation requires a frame, given `now`.
-    /// Returns `None` once all one-shots have settled and all ambient loops are
-    /// paused (or none are registered).
+    /// Next **present** instant at which an active animation requires a frame,
+    /// given current time `now`.
+    ///
+    /// Hosts scheduling a wake timer should subtract their frame-build lead
+    /// time from this present deadline. Returns `None` once all one-shots have
+    /// settled and all visible loops are paused, occluded, culled out of view,
+    /// or sub-perceptual (with no opt-in idle timeout).
     pub fn next_anim_deadline(&self, now: Instant) -> Option<Instant> {
         if !self.tree.has_anim() {
             return None;
@@ -1995,64 +2025,107 @@ impl Phases {
         self.tree.anim.next_deadline(now)
     }
 
-    /// Current window [`MotionMode`].
+    /// Current effective window [`MotionMode`] (`min(os_cap, app_mode)`).
     pub const fn motion_mode(&self) -> MotionMode {
         self.tree.motion_mode()
     }
 
-    /// Set the window's [`MotionMode`].
+    /// Current OS-imposed [`MotionMode`] cap set via [`Self::set_motion_cap`].
+    pub fn motion_cap(&self) -> MotionMode {
+        self.tree.anim.motion_cap()
+    }
+
+    /// Current app-requested [`MotionMode`] set via [`Self::set_motion_mode`].
+    pub fn app_motion_mode(&self) -> MotionMode {
+        self.tree.anim.app_motion_mode()
+    }
+
+    /// Request an app-level [`MotionMode`]; the effective mode is clamped
+    /// against any stricter OS cap set via [`Self::set_motion_cap`].
     ///
-    /// Entering [`MotionMode::Off`] snaps live one-shots to their exact end
-    /// values (delivering one final `Props` pass) and pauses ambient motion at
-    /// rest; entering [`MotionMode::Calm`] pauses ambient motion at rest while
-    /// letting finite one-shots finish.
+    /// Entering effective [`MotionMode::Off`] snaps live one-shots to their
+    /// exact end values (delivering one final `Props` pass) and pauses ambient
+    /// motion at rest; entering [`MotionMode::Calm`] pauses ambient motion at
+    /// rest while letting finite one-shots finish.
     pub fn set_motion_mode(&mut self, mode: MotionMode) {
-        self.tree.set_motion_mode_inline(mode);
-        self.tree.anim.set_motion_mode(mode);
-        if mode == MotionMode::Off && self.tree.has_anim() {
+        let effective = self.tree.anim.set_motion_mode(mode);
+        self.apply_effective_motion_mode(effective);
+    }
+
+    /// Set the OS-imposed [`MotionMode`] cap (e.g. `MotionMode::Off` under
+    /// Reduce Motion, `MotionMode::Calm` under Low Power, or `MotionMode::Full`
+    /// when unrestricted).
+    ///
+    /// The window's effective mode is always `os_cap.stricter(app_mode)`, so
+    /// app calls to [`Self::set_motion_mode`] or [`Lease::set_motion_mode`]
+    /// can never override a stricter OS accessibility/power cap.
+    pub fn set_motion_cap(&mut self, cap: MotionMode) {
+        let effective = self.tree.anim.set_motion_cap(cap);
+        self.apply_effective_motion_mode(effective);
+    }
+
+    /// Store the effective [`MotionMode`] inline and, when it is
+    /// [`MotionMode::Off`], snap every palette cross-fade to its target: the
+    /// effective mode changes through both [`Self::set_motion_mode`] and
+    /// [`Self::set_motion_cap`], so Reduce Motion stops a cross-fade too (WT2
+    /// port, review S4 item 3).
+    fn apply_effective_motion_mode(&mut self, effective: MotionMode) {
+        self.tree.set_motion_mode_inline(effective);
+        if effective == MotionMode::Off && self.tree.anim.has_palette_fades() {
             let Tree { anim, paint, .. } = &mut self.tree;
             anim.snap_palette_fades(paint);
+        }
+        self.tree.sync_anim_flags();
+    }
+
+    /// Whether the window is currently marked occluded (minimized, hidden, on
+    /// another Space, or fully covered).
+    pub const fn is_occluded(&self) -> bool {
+        self.tree.is_occluded()
+    }
+
+    /// Notify the core whether the window is occluded (minimized, hidden, on
+    /// another Space, or fully covered).
+    ///
+    /// While `occluded` is `true`, all looping animations stop completely
+    /// (zero frames, zero wakes). Clearing `occluded` to `false` resumes active
+    /// loops cleanly on the next frame at the current planned time.
+    pub fn set_occluded(&mut self, occluded: bool) {
+        if self.tree.anim.set_occluded(occluded) {
             self.tree.sync_anim_flags();
         }
     }
 
-    /// Configured ambient idle timeout (default
-    /// [`crate::anim::DEFAULT_AMBIENT_IDLE_TIMEOUT`], 30 s).
-    pub fn ambient_idle_timeout(&self) -> Duration {
+    /// Configured opt-in ambient idle timeout (`None` by default — disabled
+    /// unless an app opts in).
+    pub fn ambient_idle_timeout(&self) -> Option<Duration> {
         self.tree.anim.ambient_idle_timeout()
     }
 
-    /// Set the duration of user inactivity after which
-    /// [`crate::anim::Activity::Ambient`] animations pause at their rest state.
-    pub fn set_ambient_idle_timeout(&mut self, timeout: Duration) {
+    /// Opt in to (or disable with `None`) an ambient inactivity timeout after
+    /// which [`crate::anim::Activity::Ambient`] loops pause at their rest state.
+    pub fn set_ambient_idle_timeout(&mut self, timeout: Option<Duration>) {
         self.tree.anim.set_ambient_idle_timeout(timeout);
+        self.tree.sync_anim_flags();
     }
 
-    /// Configured minimum cadence between [`crate::anim::Activity::Ambient`]
-    /// samples (default [`crate::anim::DEFAULT_AMBIENT_CADENCE`]).
-    pub fn ambient_cadence(&self) -> Duration {
-        self.tree.anim.ambient_cadence()
-    }
-
-    /// Set the minimum interval between [`crate::anim::Activity::Ambient`]
-    /// samples.
-    pub fn set_ambient_cadence(&mut self, cadence: Duration) {
-        self.tree.anim.set_ambient_cadence(cadence);
-    }
-
-    /// Record non-synthetic user activity at `now`, resetting the ambient idle
-    /// timer and waking any idle-paused ambient animations under
+    /// Record non-synthetic user activity at `now`, resetting any opt-in
+    /// ambient idle timer and waking idle-paused ambient animations under
     /// [`MotionMode::Full`].
+    #[doc(hidden)]
     pub fn note_user_input(&mut self, now: Instant) {
         self.input.last_user_activity = Some(
             self.input
                 .last_user_activity
                 .map_or(now, |prev| prev.max(now)),
         );
-        self.tree.anim.note_user_input(now);
+        if self.tree.anim.note_user_input(now) {
+            self.tree.sync_anim_flags();
+        }
     }
 
     /// Timestamp of the last recorded non-synthetic user input, if any.
+    #[doc(hidden)]
     pub fn last_user_input(&self) -> Option<Instant> {
         match (
             self.input.last_user_activity,
@@ -2065,6 +2138,7 @@ impl Phases {
 
     /// Number of currently registered animation, ambient, and palette
     /// cross-fade entries.
+    #[doc(hidden)]
     pub fn active_animations(&self) -> usize {
         if self.tree.has_anim() {
             self.tree.anim.len()
@@ -2090,6 +2164,13 @@ impl Phases {
     /// replays every recorded segment and origin row and the palette, and
     /// in which every node writes its props. `delta` must come in empty
     /// (reset it each frame): whether the frame was shown is read from it.
+    ///
+    /// # Unsampled animation contract
+    ///
+    /// Calling `frame` directly (rather than [`Self::frame_sampled`]) supplies
+    /// no animation sample time: every live one-shot animation is sampled at
+    /// its exact target end value and retired in this same pass so
+    /// [`Self::wants_frame`] never wedges.
     pub fn frame(&mut self, full: bool, delta: &mut FrameDelta) -> Frame {
         debug_assert!(delta.is_empty(), "frame: the delta must come in empty");
         // The last frame's hit upkeep, if its present never came: its lists
@@ -2097,13 +2178,22 @@ impl Phases {
         self.keep_hits();
         self.begin(full);
         self.lay_out(full, delta);
+        if self.tree.has_ambient()
+            && (!self.layout.moved.is_empty()
+                || !self.layout.resized.is_empty()
+                || self.tree.anim.needs_vis_sync(self.tree.offset_epoch))
+        {
+            self.sync_loop_visibility();
+        }
         // The Place→Paint boundary: every placement is made, so `moved()`
         // names this frame's moves, each once, for Paint's records.
-        let ran = if self.tree.needs_anim_props() {
+        let ran = if self.tree.needs_anim_frame() {
             self.lanes_with_anim(full, delta)
         } else {
             self.lanes(PAINT..=PROPS, full, delta)
         };
+        if self.tree.has_ambient() && self.tree.anim.needs_vis_sync(self.tree.offset_epoch) {
+            self.sync_loop_visibility();
         if ran && !self.tree.work.is_empty(PAINT) {
             self.pass(PAINT, false, delta);
             self.boundary(PAINT);
@@ -2149,44 +2239,150 @@ impl Phases {
         sample_time: Instant,
         delta: &mut FrameDelta,
     ) -> Frame {
-        self.begin_sampled_frame(sample_time);
+        self.tree.anim.sync_frame_target_ns(sample_time, delta);
+        if self.tree.has_ambient() && self.tree.anim.is_unsampled_hidden() {
+            self.tree.anim.resume_from_unsampled();
+            self.tree.sync_anim_flags();
+        }
+        self.tree.anim.set_last_sample_time(sample_time);
+        self.tree.anim.set_current_sample_time(Some(sample_time));
+        self.tree.set_sampled_frame(true);
         let frame = self.frame(full, delta);
-        self.end_sampled_frame();
+        self.tree.set_sampled_frame(false);
+        self.tree.anim.set_current_sample_time(None);
         frame
     }
 
-    #[cold]
-    #[inline(never)]
-    fn begin_sampled_frame(&mut self, sample_time: Instant) {
-        self.tree.anim.set_last_sample_time(sample_time);
-        self.tree.anim.set_pending_sample_time(Some(sample_time));
-        self.tree.set_sampled_frame(true);
+    /// Whether `node`'s layout rect intersects every ancestor clipping container
+    /// (`child_row().is_some()`, such as a scroll viewport) and the window's
+    /// logical `viewport` (`N6`: out-of-view loops request zero frames).
+    ///
+    /// Unconfigured headless viewports (`viewport == 0x0` with no clipping
+    /// ancestor) treat mounted nodes as visible so layout-free unit tests keep
+    /// running.
+    fn node_in_view(
+        table: &NodeTable,
+        rects: &[[f32; 4]],
+        child_offsets: &[[f32; 2]],
+        viewport: Size,
+        node: NodeId,
+    ) -> bool {
+        if !table.contains(node) {
+            return false;
+        }
+        let self_rect = rects[node.index() as usize];
+        let zero_area = self_rect[2] <= 0.0 || self_rect[3] <= 0.0;
+        let mut x0 = 0.0_f32;
+        let mut y0 = 0.0_f32;
+        let mut x1 = self_rect[2];
+        let mut y1 = self_rect[3];
+
+        let mut cur = node;
+        loop {
+            let cr = rects[cur.index() as usize];
+            x0 += cr[0];
+            y0 += cr[1];
+            x1 += cr[0];
+            y1 += cr[1];
+            let Some(parent) = table.node(cur).and_then(NodeRef::parent) else {
+                break;
+            };
+            let off = child_offsets[parent.index() as usize];
+            x0 += off[0];
+            y0 += off[1];
+            x1 += off[0];
+            y1 += off[1];
+            if let Some(p_ref) = table.node(parent)
+                && p_ref.child_row().is_some()
+            {
+                let pr = rects[parent.index() as usize];
+                let pw = pr[2];
+                let ph = pr[3];
+                if pw <= 0.0 || ph <= 0.0 {
+                    return false;
+                }
+                if zero_area {
+                    if x0 < 0.0 || y0 < 0.0 || x0 >= pw || y0 >= ph {
+                        return false;
+                    }
+                } else {
+                    if x1 <= 0.0 || y1 <= 0.0 || x0 >= pw || y0 >= ph {
+                        return false;
+                    }
+                    x0 = x0.max(0.0);
+                    y0 = y0.max(0.0);
+                    x1 = x1.min(pw);
+                    y1 = y1.min(ph);
+                }
+            }
+            cur = parent;
+        }
+
+        if viewport.width > 0.0 && viewport.height > 0.0 {
+            if zero_area {
+                if x0 < 0.0 || y0 < 0.0 || x0 >= viewport.width || y0 >= viewport.height {
+                    return false;
+                }
+            } else if x1 <= 0.0 || y1 <= 0.0 || x0 >= viewport.width || y0 >= viewport.height {
+                return false;
+            }
+        }
+        true
     }
 
+    /// Cold slow path (`N6`): update out-of-view culling for looping animations
+    /// whenever layout, viewport, scroll offsets (`offset_epoch`), or loop
+    /// registrations change.
     #[cold]
     #[inline(never)]
-    fn end_sampled_frame(&mut self) {
-        self.tree.set_sampled_frame(false);
-        self.tree.anim.set_pending_sample_time(None);
+    fn sync_loop_visibility(&mut self) {
+        let viewport = self.layout.root.max;
+        let Tree {
+            table,
+            rects,
+            child_offsets,
+            offset_epoch,
+            anim,
+            ..
+        } = &mut self.tree;
+        let epoch = *offset_epoch;
+        anim.update_visibility(|node| {
+            Self::node_in_view(table, rects, child_offsets, viewport, node)
+        });
+        anim.mark_vis_synced(epoch);
+        self.tree.sync_anim_flags();
     }
 
     #[cold]
     #[inline(never)]
     fn lanes_with_anim(&mut self, full: bool, delta: &mut FrameDelta) -> bool {
-        let sample_time = self.tree.anim.pending_sample_time();
+        let sample_time = if self.tree.is_sampled_frame() {
+            self.tree.anim.current_sample_time()
+        } else {
+            None
+        };
+        let paint_had_work = !self.tree.work.is_empty(PAINT);
         let _ = self.lanes(PAINT..=PAINT, full, delta);
+        let frame_drawing = full
+            || paint_had_work
+            || !self.tree.work.is_empty(PROPS)
+            || !delta.is_empty()
+            || self.publish_waits();
+        let scale = self.layout.scale;
         {
             let Tree {
                 table, work, anim, ..
             } = &mut self.tree;
-            anim.prepare_props(sample_time, |node| dirty(table, work, node, PROPS));
+            anim.prepare_props(sample_time, scale, frame_drawing, |node| {
+                dirty(table, work, node, PROPS);
+            });
         }
         let ran = self.lanes(PROPS..=PROPS, full, delta);
         if self.tree.anim.has_palette_fades() {
             let Tree { anim, paint, .. } = &mut self.tree;
             anim.step_palette_fades(sample_time, paint);
         }
-        self.tree.anim.finish_props(sample_time, self.layout.scale);
+        self.tree.anim.finish_props(sample_time, scale);
         self.tree.sync_anim_flags();
         ran
     }
@@ -2713,6 +2909,9 @@ impl Phases {
         if lane == MEASURE {
             return self.measure_pass();
         }
+        if lane == PROPS {
+            return self.props_pass(full, delta);
+        }
         let bit = LaneBits::from_bits(1 << lane);
         let mut ran = false;
         while let Some(node) = self.tree.work.pop(lane) {
@@ -2736,13 +2935,116 @@ impl Phases {
             self.visits.node(lane);
             ran = true;
             self.levels[0].reset();
-            self.run(lane, node, &mut *body, full, delta);
+            self.run(lane, node, &mut *body);
             let computed = self.memos.computed();
             if computed {
                 self.memo_commits();
             }
             if self.tree.table.contains(node) {
                 self.commit(node, lane);
+                self.tree.bodies[index] = Some(body);
+            } else {
+                drop_unmounted(body);
+            }
+            if computed {
+                self.memo_upgrades();
+            }
+        }
+        ran
+    }
+
+    /// Dedicated `PROPS` pass hoisting loop-invariant animation/frame fields
+    /// out of the per-node loop (`S-anim R8`).
+    fn props_pass(&mut self, full: bool, delta: &mut FrameDelta) -> bool {
+        let bit = LaneBits::from_bits(1 << PROPS);
+        let mut ran = false;
+        let motion_mode = self.tree.motion_mode();
+        let sampled = self.tree.is_sampled_frame();
+        let has_anim = self.tree.has_anim();
+        let scale = self.layout.scale;
+        let sample_time = if sampled {
+            self.tree.anim.current_sample_time()
+        } else {
+            None
+        };
+        while let Some(node) = self.tree.work.pop(PROPS) {
+            let Some(lanes) = self.tree.table.lanes_mut(node) else {
+                continue;
+            };
+            lanes.remove(bit);
+            if self.tree.work.checked(node, PROPS) && !self.check_pop(node, PROPS) {
+                continue;
+            }
+            let index = node.index() as usize;
+            let Some(mut body) = self.tree.bodies[index].take() else {
+                continue;
+            };
+            self.visits.node(PROPS);
+            ran = true;
+            self.levels[0].reset();
+            let repaint;
+            {
+                let Self {
+                    rows,
+                    states,
+                    memos,
+                    edges,
+                    levels,
+                    tree,
+                    ..
+                } = self;
+                let (own, origin) = tree
+                    .table
+                    .node(node)
+                    .map(|n| (n.rows(), n.origin_row()))
+                    .unwrap_or_default();
+                let Tree {
+                    child_offsets,
+                    offset_epoch,
+                    anim,
+                    ..
+                } = &mut *tree;
+                let props_frame = PropsFrame {
+                    sample_time,
+                    scale,
+                    motion_mode,
+                    anim: if has_anim { Some(&**anim) } else { None },
+                };
+                let mut cx = PropsCx {
+                    node,
+                    delta,
+                    full,
+                    own,
+                    origin,
+                    child_offset: &mut child_offsets[index],
+                    offset_epoch,
+                    frame: &props_frame,
+                    repaint: false,
+                };
+                body.props(
+                    &Rd::new(
+                        rows,
+                        states,
+                        memos,
+                        edges.fwd(node, PROPS),
+                        &levels[0],
+                        node,
+                    ),
+                    &mut cx,
+                );
+                repaint = cx.repaint;
+            }
+            // WM1's `PropsCx::request_paint`: the node's Paint runs in the
+            // frame's post-Props Paint pass, before publish.
+            if repaint {
+                dirty(&mut self.tree.table, &mut self.tree.work, node, PAINT);
+            }
+            let computed = self.memos.computed();
+            if computed {
+                self.memo_commits();
+            }
+            if self.tree.table.contains(node) {
+                self.commit(node, PROPS);
                 self.tree.bodies[index] = Some(body);
             } else {
                 drop_unmounted(body);
@@ -2783,14 +3085,7 @@ impl Phases {
     }
 
     /// One reader call.
-    fn run(
-        &mut self,
-        lane: u8,
-        node: NodeId,
-        body: &mut dyn Body,
-        full: bool,
-        delta: &mut FrameDelta,
-    ) {
+    fn run(&mut self, lane: u8, node: NodeId, body: &mut dyn Body) {
         let Self {
             rows,
             states,
@@ -2863,15 +3158,7 @@ impl Phases {
                     text.as_deref_mut(),
                 );
             }
-            PROPS => props_node(
-                tree,
-                &Rd::new(rows, states, memos, prev, log, node),
-                node,
-                body,
-                full,
-                delta,
-                layout.scale,
-            ),
+            PROPS => unreachable!("PROPS runs via props_pass"),
             _ => body.semantics(
                 &Rd::new(rows, states, memos, prev, log, node),
                 &mut SemanticsCx { node },
@@ -3130,64 +3417,6 @@ fn drop_unmounted(body: Box<dyn Body>) {
 /// the store. Out of line: the pass that runs it runs every lane's
 /// nodes, and the painter's work would crowd Measure's and Place's there.
 ///
-/// One Props call. The node's own rows and origin row, its slot in the
-/// child-offset table, and, only while a fade or a spring wants it, the
-/// anim sample. A props body that changes how the node paints asks for
-/// its Paint through `repaint`.
-#[inline]
-fn props_node(
-    tree: &mut Tree,
-    rd: &Rd<'_, lane::Props>,
-    node: NodeId,
-    body: &mut dyn Body,
-    full: bool,
-    delta: &mut FrameDelta,
-    scale: f32,
-) {
-    let (own, origin) = tree
-        .table
-        .node(node)
-        .map(|node| (node.rows(), node.origin_row()))
-        .unwrap_or_default();
-    let idx = node.index() as usize;
-    let motion_mode = tree.motion_mode();
-    let use_anim = tree.needs_anim_props();
-    let Tree {
-        table,
-        work,
-        child_offsets,
-        offset_epoch,
-        anim,
-        ..
-    } = &mut *tree;
-    let (sample_time, anim_ref) = if use_anim {
-        (anim.current_sample_time(), Some(&**anim))
-    } else {
-        (None, None)
-    };
-    let mut repaint = false;
-    body.props(
-        rd,
-        &mut PropsCx {
-            node,
-            delta,
-            full,
-            own,
-            origin,
-            child_offset: &mut child_offsets[idx],
-            offset_epoch,
-            sample_time,
-            scale,
-            motion_mode,
-            anim: anim_ref,
-            repaint: &mut repaint,
-        },
-    );
-    if repaint {
-        dirty(table, work, node, PAINT);
-    }
-}
-
 /// Most Paints are of a node whose entry keeps its spot (a segment root,
 /// or a base kept at the scale): those read the entry once, and only the
 /// node's painter, its entry and its id live across the body's call, so
@@ -3651,7 +3880,32 @@ impl Lease<'_> {
         self.phases
             .tree
             .anim
-            .register_ambient(node, channel, phase_origin, last_activity);
+            .register_ambient(node, channel, phase_origin, None, last_activity);
+        self.phases.tree.sync_anim_flags();
+        true
+    }
+
+    /// Register a closed-form looping animation on `(node, channel)` anchored
+    /// at `phase_origin` and paced by visible change via [`LoopSpec`]. Dropped
+    /// automatically when `node` unmounts.
+    pub fn register_loop(
+        &mut self,
+        node: NodeId,
+        channel: u16,
+        phase_origin: Instant,
+        spec: LoopSpec,
+    ) -> bool {
+        if !self.phases.tree.table.contains(node) {
+            return false;
+        }
+        let last_activity = self.phases.input.last_user_activity;
+        self.phases.tree.anim.register_ambient(
+            node,
+            channel,
+            phase_origin,
+            Some(spec),
+            last_activity,
+        );
         self.phases.tree.sync_anim_flags();
         true
     }
@@ -3685,14 +3939,9 @@ impl Lease<'_> {
         self.phases.motion_mode()
     }
 
-    /// Set the ambient idle timeout (default 30 s).
-    pub fn set_ambient_idle_timeout(&mut self, timeout: Duration) {
+    /// Opt in to (or disable with `None`) an ambient inactivity timeout.
+    pub fn set_ambient_idle_timeout(&mut self, timeout: Option<Duration>) {
         self.phases.set_ambient_idle_timeout(timeout);
-    }
-
-    /// Set the minimum interval between ambient samples.
-    pub fn set_ambient_cadence(&mut self, cadence: Duration) {
-        self.phases.set_ambient_cadence(cadence);
     }
 
     /// Mark `lanes` of `node` to run next frame. A Paint mark of a node
