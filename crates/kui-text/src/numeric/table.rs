@@ -21,6 +21,8 @@
 //! (`engine_api_gate`), so all three live here.
 
 use std::sync::Arc;
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
@@ -100,6 +102,15 @@ struct Board {
     /// Tests hold the worker here before it publishes.
     #[cfg(any(test, feature = "testing"))]
     hold: parking_lot::Mutex<Option<Arc<std::sync::Barrier>>>,
+    /// Whether the worker has begun proving at least one job (F-419: lets
+    /// worker-path tests count their deadline from proof start rather than
+    /// `QOS_CLASS_UTILITY` queue wait).
+    #[cfg(test)]
+    prove_started: AtomicBool,
+    /// Whether the spawned worker thread is alive (F-419: lets worker-path
+    /// tests fail immediately if the worker exited unexpectedly).
+    #[cfg(test)]
+    worker_alive: AtomicBool,
 }
 
 impl std::fmt::Debug for Board {
@@ -216,6 +227,29 @@ impl NumericStore {
     pub(crate) fn proofs(&self) -> usize {
         self.board.tables.lock().len()
     }
+
+    /// Whether the background worker has begun proving at least one job.
+    #[cfg(test)]
+    pub(crate) fn prove_started(&self) -> bool {
+        self.board.prove_started.load(Ordering::Acquire)
+    }
+
+    /// Whether the background worker thread is currently alive.
+    #[cfg(test)]
+    pub(crate) fn worker_alive(&self) -> bool {
+        self.board.worker_alive.load(Ordering::Acquire)
+    }
+}
+
+/// Clears [`Board::worker_alive`] if the test worker exits or panics.
+#[cfg(test)]
+struct WorkerAliveGuard(Arc<Board>);
+
+#[cfg(test)]
+impl Drop for WorkerAliveGuard {
+    fn drop(&mut self) {
+        self.0.worker_alive.store(false, Ordering::Release);
+    }
 }
 
 /// Start the worker on its own font system over `db`.
@@ -225,21 +259,29 @@ fn spawn_worker(
     locale: &str,
 ) -> Option<std::sync::mpsc::Sender<Job>> {
     let (send, receive) = std::sync::mpsc::channel::<Job>();
-    let board = Arc::clone(board);
+    let worker_board = Arc::clone(board);
     let locale = locale.to_owned();
+    #[cfg(test)]
+    board.worker_alive.store(true, Ordering::Release);
     let spawned = std::thread::Builder::new()
         .name(NUMERIC_THREAD.to_owned())
         .spawn(move || {
+            #[cfg(test)]
+            let _alive = WorkerAliveGuard(Arc::clone(&worker_board));
             let utility_qos = qos::set_current_thread_utility();
             let mut fonts = CosmicFontSystem::new_with_locale_and_db(locale, db);
             while let Ok(job) = receive.recv() {
+                #[cfg(test)]
+                worker_board.prove_started.store(true, Ordering::Release);
                 let table = prove(&mut fonts, job, utility_qos);
-                board.publish(job.face, Arc::new(table));
+                worker_board.publish(job.face, Arc::new(table));
             }
         });
     match spawned {
         Ok(_) => Some(send),
         Err(error) => {
+            #[cfg(test)]
+            board.worker_alive.store(false, Ordering::Release);
             tracing::warn!(%error, "no numeric worker: numerics keep the normal shaper");
             None
         }

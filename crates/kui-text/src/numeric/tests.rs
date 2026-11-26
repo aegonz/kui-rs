@@ -5,19 +5,22 @@
 
 use std::fmt::Write as _;
 use std::sync::{Arc, Barrier};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use cosmic_text::CacheKeyFlags;
+use cosmic_text::fallback::FontFallbackIter;
 use read_fonts::types::F2Dot14;
 
 use super::probe::{PROBE_STRINGS, for_each_string};
-use super::table::prove_with;
+use super::table::{NumericKey, prove_with};
 use super::walk::{HARFRUST_DEFAULT_FEATURES, WalkFeatures, WalkReport, walk};
 use super::{ALL, ALPHABET, ALPHABET_LEN, FailClosed, GlyphPlace, NumericFace, alphabet_bits};
+use crate::glyph_key::NO_FACE;
 use crate::library::tests::{PLEX, TUFFY, bundled};
-use crate::prewarm::FontSpec;
+use crate::prewarm::{FontSpec, PREWARM_SAMPLE};
 use crate::raster::FaceKey;
 use crate::style::FontWeight;
+use crate::text_buffer::text_style_to_attrs;
 use crate::{FontLibrary, ShapedText, TextBuffer, TextEngine, TextStyle};
 
 #[path = "../../tests/support/otf.rs"]
@@ -63,28 +66,101 @@ fn frame_start_check(engine: &mut TextEngine) -> bool {
     engine.drain_numeric()
 }
 
-/// Drain `engine` until the table of `id` lands.
-fn wait_for_table(engine: &mut TextEngine, id: crate::StyleId) -> NumericFace {
-    let started = Instant::now();
+/// Poll `ready` until it yields `Some(T)` on a worker-path test (F-419).
+///
+/// Counts active 2 ms sleep ticks (immune to `SIGSTOP` quiet fences) and only
+/// starts the proof-execution budget once the worker has actually begun
+/// proving (`NumericStore::prove_started`), so macOS `QOS_CLASS_UTILITY`
+/// queue starvation under heavy compile load never trips a false timeout.
+fn wait_for_worker<T>(
+    library: &FontLibrary,
+    mut ready: impl FnMut() -> Option<T>,
+    what: &str,
+) -> T {
+    const PROOF_TICKS: u32 = 60_000; // ~2 min of active un-SIGSTOPped ticks after proof start
+    const QUEUE_TICKS: u32 = 300_000; // ~10 min active backstop if a worker never starts
+    let store = library.numeric_store();
+    let mut queued_ticks = 0_u32;
+    let mut proof_ticks = 0_u32;
     loop {
-        frame_start_check(engine);
-        if let Some(table) = engine.numeric(id) {
-            return *table;
+        if let Some(value) = ready() {
+            return value;
         }
         assert!(
-            started.elapsed() < Duration::from_mins(2),
-            "no numeric table landed"
+            store.worker_alive() || store.prove_started(),
+            "{what}: numeric worker thread exited before publishing"
         );
+        if store.prove_started() {
+            proof_ticks += 1;
+            assert!(proof_ticks < PROOF_TICKS, "{what}");
+        } else {
+            queued_ticks += 1;
+            assert!(queued_ticks < QUEUE_TICKS, "{what} (worker never started)");
+        }
         std::thread::sleep(Duration::from_millis(2));
     }
 }
 
-/// `style`'s table, proved on the library's worker through an engine.
+/// Drain `engine` until the table of `id` lands from `library`'s worker.
+fn wait_for_table(
+    library: &FontLibrary,
+    engine: &mut TextEngine,
+    id: crate::StyleId,
+) -> NumericFace {
+    wait_for_worker(
+        library,
+        || {
+            frame_start_check(engine);
+            engine.numeric(id).copied()
+        },
+        "no numeric table landed",
+    )
+}
+
+/// `style`'s table, proved synchronously on the calling test thread (F-419).
+///
+/// Table-contents tests use this so they never wait on the `QOS_CLASS_UTILITY`
+/// background worker, which macOS starves behind default-QoS `rustc`/test runs
+/// and `SIGSTOP` fences. Dedicated worker-path tests use [`prove_via_worker`]
+/// and [`wait_for_table`].
 fn prove_face(library: &FontLibrary, style: &TextStyle) -> NumericFace {
+    let mut fonts = library.font_system();
+    let spec = FontSpec::of(style);
+    let spec_style = spec.text_style();
+    let attrs = text_style_to_attrs(&spec_style);
+    let matches = fonts.get_font_matches(&attrs);
+    let face = FontFallbackIter::new(
+        &mut fonts,
+        &matches,
+        &[&attrs.family],
+        &[],
+        PREWARM_SAMPLE,
+        attrs.weight,
+    )
+    .next()
+    .map(|font| FaceKey {
+        id: font.id(),
+        weight: attrs.weight,
+    })
+    .expect("style resolves to a face");
+    let key = NumericKey::of(&fonts, face, spec.style);
+    let raw = prove_with(&mut fonts, face, spec, false, &|_| false);
+    let (faces, tag) = library.face_table();
+    let index = faces.index_of(face.id).unwrap_or(NO_FACE);
+    let table = raw.with_flags(key.flags).placed(tag, index);
+    assert_eq!(
+        (table.tag, Some(table.index)),
+        (tag, faces.index_of(table.face.id))
+    );
+    table
+}
+
+/// `style`'s table, proved on `library`'s background worker through an engine.
+fn prove_via_worker(library: &FontLibrary, style: &TextStyle) -> NumericFace {
     let mut engine = TextEngine::new(library);
     engine.prewarm(&[FontSpec::of(style)]);
     let id = engine.style(style);
-    let table = wait_for_table(&mut engine, id);
+    let table = wait_for_table(library, &mut engine, id);
     // The engine's copy names its face as the engine's shapes do.
     let (faces, tag) = library.face_table();
     assert_eq!(
@@ -203,7 +279,7 @@ fn a_price_s_keys_agree_across_shape_table_and_prewarm() {
     let mut faces: [Option<NumericFace>; 2] = [None; 2];
     for ((size, scale, italic, unhinted), id) in cases.into_iter().zip(ids) {
         let case = format!("{size} px at {scale}x, italic {italic}");
-        let table = wait_for_table(&mut engine, id);
+        let table = wait_for_table(&library, &mut engine, id);
         let first = *faces[usize::from(italic)].get_or_insert(table);
         assert_eq!(table, first, "{case}: one table a face and slant");
         let slant = if italic {
@@ -254,6 +330,11 @@ fn a_context_free_tnum_substitution_keeps_digits() {
 
     let library = library_of(Face::A);
     let table = prove_face(&library, &numeric_style(Face::A.family()));
+    assert_eq!(
+        library.numeric_store().proofs(),
+        0,
+        "synchronous prove_face runs on the test thread without spawning the worker"
+    );
     assert_eq!(table.accepted, ALL);
     assert_eq!(table.glyph(b'3'), Some(otf::tabular(b'3')));
     let proof = table.proof();
@@ -783,7 +864,7 @@ fn numerics_take_the_normal_path_until_the_table_lands() {
     assert_eq!(engine.shape_invocations(), before + 1);
     barrier.wait();
     library.numeric_store().hold(None);
-    let table = wait_for_table(&mut engine, early);
+    let table = wait_for_table(&library, &mut engine, early);
     assert_eq!(table.accepted, ALL);
     assert_eq!(engine.numeric(late), Some(&table), "a style made after");
     assert!(!engine.drain_numeric(), "nothing new");
@@ -835,14 +916,11 @@ fn numeric_waker_fires_on_publish_and_unregisters_on_drop() {
     barrier.wait();
     library.numeric_store().hold(None);
 
-    let started = Instant::now();
-    while wakes_alive.load(Ordering::Acquire) == 0 {
-        assert!(
-            started.elapsed() < Duration::from_mins(2),
-            "numeric waker did not fire on publish"
-        );
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    wait_for_worker(
+        &library,
+        || (wakes_alive.load(Ordering::Acquire) > 0).then_some(()),
+        "numeric waker did not fire on publish",
+    );
     assert_eq!(
         wakes_dropped.load(Ordering::Acquire),
         0,
@@ -923,11 +1001,11 @@ fn numeric_status_and_shared_key_pending_transitions() {
     barrier.wait();
     library.numeric_store().hold(None);
 
-    let started = Instant::now();
-    while !engine.numeric_pending() {
-        assert!(started.elapsed() < Duration::from_mins(2));
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    wait_for_worker(
+        &library,
+        || engine.numeric_pending().then_some(()),
+        "shared-key numeric table did not become pending",
+    );
     assert!(engine.drain_numeric());
     assert!(
         !engine.numeric_pending(),
@@ -955,8 +1033,13 @@ fn numeric_status_and_shared_key_pending_transitions() {
 fn engines_of_one_library_share_one_proof() {
     let library = library_of(Face::A);
     let style = numeric_style(Face::A.family());
-    let tables: Vec<NumericFace> = (0..2).map(|_| prove_face(&library, &style)).collect();
+    let tables: Vec<NumericFace> = (0..2).map(|_| prove_via_worker(&library, &style)).collect();
     assert_eq!(tables[0], tables[1]);
+    assert_eq!(
+        tables[0].with_cost(super::ProofCost::default()),
+        prove_face(&library, &style).with_cost(super::ProofCost::default()),
+        "worker and synchronous proof produce identical NumericFace"
+    );
     assert_eq!(library.numeric_store().proofs(), 1, "one proof per face");
     // An engine built after the proof landed takes it with no new proof,
     // and an italic style in this upright face gets synthesized italic.
@@ -967,8 +1050,8 @@ fn engines_of_one_library_share_one_proof() {
     assert!(!engine.drain_numeric(), "nothing declared yet");
     engine.prewarm(&[FontSpec::of(&style), FontSpec::of(&italic)]);
     let (upright, slanted) = (engine.style(&style), engine.style(&italic));
-    let upright = wait_for_table(&mut engine, upright);
-    let slanted_table = wait_for_table(&mut engine, slanted);
+    let upright = wait_for_table(&library, &mut engine, upright);
+    let slanted_table = wait_for_table(&library, &mut engine, slanted);
     assert_eq!(library.numeric_store().proofs(), 1);
     assert_eq!(upright.flags(), CacheKeyFlags::empty());
     assert_eq!(slanted_table.flags(), CacheKeyFlags::FAKE_ITALIC);
