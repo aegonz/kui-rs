@@ -414,6 +414,10 @@ pub(super) struct InputState {
     /// modifier or lock key alone); a button press clears it. A `Program`
     /// focus is visible by it.
     key_modality: bool,
+    /// Timestamp of the last non-synthetic user activity seen by
+    /// [`Phases::dispatch`] or [`Phases::note_user_input`], kept inline so
+    /// dispatch never touches `Box<AnimTable>` when no ambient loops exist.
+    pub(super) last_user_activity: Option<Instant>,
 }
 
 impl InputState {
@@ -448,6 +452,7 @@ impl InputState {
             cursor: CursorIcon::Default,
             cursor_owed: false,
             key_modality: false,
+            last_user_activity: None,
         }
     }
 }
@@ -831,7 +836,17 @@ impl Phases {
         if pending.is_empty() && self.next_deadline().is_none_or(|at| at > now) {
             return;
         }
-        pending.drain(|input, text| self.one(input, text, now));
+        let mut user_active = false;
+        pending.drain(|input, text| {
+            user_active |= input.is_user_activity();
+            self.one(input, text, now);
+        });
+        if user_active {
+            self.input.last_user_activity = Some(now);
+            if self.tree.has_ambient() {
+                self.wake_ambient_on_input(now);
+            }
+        }
         if self.input.armed {
             self.fire_due(now, now);
             self.take_asked(Stamp::at(now), now);
@@ -843,6 +858,14 @@ impl Phases {
             "a focus ask or a press outlived the dispatch unarmed"
         );
         self.ask_cursor();
+    }
+
+    /// Cold slow path: record user activity on `Box<AnimTable>` and wake any
+    /// idle-paused ambient animations when at least one ambient loop exists.
+    #[cold]
+    #[inline(never)]
+    fn wake_ambient_on_input(&mut self, now: Instant) {
+        self.tree.anim.note_user_input(now);
     }
 
     /// What `armed` promises: no press (so no deadline) and no focus asked

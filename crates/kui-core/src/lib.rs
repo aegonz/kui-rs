@@ -25,6 +25,8 @@
 #[doc(hidden)]
 #[cfg(not(all(test, loom)))]
 pub mod ab;
+#[cfg(not(all(test, loom)))]
+pub mod anim;
 pub mod cells;
 pub mod handle;
 pub mod inbox;

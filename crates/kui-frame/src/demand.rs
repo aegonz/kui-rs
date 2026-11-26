@@ -28,14 +28,20 @@ impl Lane {
     }
 }
 
-/// Whether a registration is subject to the ambient activity policy.
+/// Whether a registration is subject to the ambient or reduce-motion activity
+/// policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Activity {
-    /// Purposeful motion (scrolling, transitions, spinners, playheads): runs
-    /// at full refresh whenever the window is visible.
+    /// Purposeful motion (scrolling, spinners, playheads): runs at full refresh
+    /// whenever the window is visible (paused only when occluded).
     Essential,
-    /// Decorative motion (the pulse, the caret blink): capped by
-    /// `ActivityPolicy` and paused when the window is inactive or occluded.
+    /// Finite one-shot polish transitions (press return, hover fade, tick
+    /// flash): runs at full refresh while visible, paused/snapped when Reduce
+    /// Motion is on or the window is occluded.
+    Decorative,
+    /// Looping ambient motion (the pulse, the caret blink, drifts): capped by
+    /// `ActivityPolicy` and paused when the window is inactive, occluded, or
+    /// Reduce Motion is on.
     Ambient,
 }
 
