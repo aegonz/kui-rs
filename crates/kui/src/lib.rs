@@ -60,10 +60,9 @@
 //!     _: (WindowOptions, RunError, Viewport, Track),
 //!     _: (Divider, Elevation, FieldState, FieldValue, GridLayout, InlineText),
 //!     _: (Scroll, ScrollAxes, ScrollState, Spacer, Surface, Text, Toggle, Token, Tracks),
-//!     _: ThemeState,
 //! ) {
 //! }
-//! fn _traits<W: Words, T: ThemeWrite>() {}
+//! fn _traits<W: Words>() {}
 //! let _ = run::<(), fn(Viewport), fn(&mut CoreWindow)>;
 //! ```
 //!
@@ -230,16 +229,16 @@ pub mod prelude {
     // window root that shows one (kui-widgets), and what its view reads
     // through (kui-core's, as `kui::body` names them).
     pub use kui_core::phase::{Rd, lane};
-    pub use kui_widgets::{Component, Next, Root, Ui};
+    pub use kui_widgets::{Component, Root, Ui};
     // The theme a window installs, its handle and the ids, looks and
     // fixed blocks a component's props keep, and the M1 widgets
     // (kui-widgets). `State` stays in `kui::body` alone so the two globs
     // never clash.
     pub use kui_widgets::{
-        AccentBlock, Button, ChromeBlock, Divider, Elevation, Feel, FeelId, FieldLens, FieldState,
-        FieldValue, Finish, GridLayout, InlineText, Label, Look, Palette, PaletteId, Scheme,
-        SchemeId, Scroll, ScrollAxes, ScrollState, Spacer, Surface, Text, TextField, Theme,
-        ThemeState, ThemeWrite, Themes, Toggle, Token, Tracks,
+        AccentBlock, Button, ChromeBlock, Divider, Elevation, Feel, FeelId, FieldState, FieldValue,
+        Finish, GridLayout, InlineText, Label, Look, Palette, PaletteId, Scheme, SchemeId, Scroll,
+        ScrollAxes, ScrollState, Spacer, Surface, Text, TextField, Theme, Themes, Toggle, Token,
+        Tracks,
     };
     // The containers a view lays its nodes out in, how they align and fit
     // their children, and a child's place in its parent's layout

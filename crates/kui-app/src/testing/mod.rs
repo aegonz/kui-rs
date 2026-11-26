@@ -110,15 +110,15 @@ pub fn device() -> Arc<DeviceShared> {
     }))
 }
 
-/// A drawing harness window's capacities: small slabs, with room to spare
-/// for a test's scenes.
+/// A drawing harness window's capacities: smaller quad, line, row, and segment
+/// slabs than [`WindowConfig::default`], keeping its default glyph slab and
+/// staging region.
 pub fn window_config() -> WindowConfig {
     WindowConfig {
         max_quads: 8192,
         max_lines: 8192,
         max_rows: 256,
         max_segments: 1024,
-        staging_region_bytes: 2 << 20,
         ..WindowConfig::default()
     }
 }

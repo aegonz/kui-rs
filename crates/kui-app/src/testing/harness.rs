@@ -609,30 +609,24 @@ impl Harness {
     /// and the window has settled, waiting up to `timeout`. Returns `true` when
     /// no glyph slots remain pending (or when the window does not draw).
     pub fn wait_for_glyphs(&mut self, timeout: Duration) -> bool {
-        let deadline = Instant::now() + timeout;
-        loop {
-            let pending = self
+        let is_settled = |h: &Self| {
+            let pending = h
                 .core()
                 .drawing()
                 .map_or(0, |d| d.renderer().counters().glyphs.pending);
-            let wants = self
+            let wants = h
                 .core()
                 .drawing()
                 .is_some_and(|d| d.renderer().wants_glyph_landing());
-            if pending == 0 && !wants && !self.link_running() && self.armed().is_none() {
+            pending == 0 && !wants && !h.link_running() && h.armed().is_none()
+        };
+        let deadline = Instant::now() + timeout;
+        loop {
+            if is_settled(self) {
                 return true;
             }
             self.step();
-            let pending_after = self
-                .core()
-                .drawing()
-                .map_or(0, |d| d.renderer().counters().glyphs.pending);
-            let wants_after = self
-                .core()
-                .drawing()
-                .is_some_and(|d| d.renderer().wants_glyph_landing());
-            if pending_after == 0 && !wants_after && !self.link_running() && self.armed().is_none()
-            {
+            if is_settled(self) {
                 return true;
             }
             if Instant::now() >= deadline {
