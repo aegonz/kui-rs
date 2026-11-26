@@ -25,28 +25,28 @@ use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextStyle};
 use kui_widgets::feel::Recipe;
 use kui_widgets::theme::Srgb;
 use kui_widgets::{
-    Button, ButtonBody, Component, Feel, FeelId, Finish, Palette, PaletteId, Part, Root, Scheme,
+    Button, ButtonBody, Component, Feel, FeelId, Finish, Palette, PaletteId, Part, Scheme,
     SchemeId, Text, Theme, Themes, Toggle, ToggleBody, Token, Ui,
 };
 
 #[global_allocator]
 static ALLOC: Counting = Counting::untagged();
 
-const THEME: Theme = Theme::new(Scheme::DARK_TITANIUM, Palette::PERSIMMON, Feel::RUBBER);
+const THEME: Theme = kui_widgets::probe::THEME;
 
-const SLATE: Scheme = Scheme::DARK_TITANIUM
+const SLATE: Scheme = kui_widgets::probe::SCHEME
     .derive("controls alloc slate")
     .with(Token::TextStrong, Srgb::hex(0xf0_f4_f8));
 
-const TEAL: Palette = Palette::PERSIMMON
+const TEAL: Palette = kui_widgets::probe::PALETTE
     .derive("controls alloc teal")
     .with(Token::Accent, Srgb::hex(0x00_aa_99));
 
 static ALT_KEY: Recipe = Recipe {
     radius: kui_core::paint::CornerRadii::all(4.0),
-    ..*Feel::RUBBER.recipe(Part::Key, Finish::Neutral)
+    ..*kui_widgets::probe::FEEL.recipe(Part::Key, Finish::Neutral)
 };
-static ALT_FEEL: Feel = Feel::RUBBER
+static ALT_FEEL: Feel = kui_widgets::probe::FEEL
     .derive("controls alloc alt")
     .part(Part::Key, &ALT_KEY);
 
@@ -206,14 +206,13 @@ impl Rig {
             ..Config::default()
         }
         .with_text(TextConfig::new(library(), declared));
-        let mut phases = Phases::new(cfg, || {}, Root::new(Screen { st: None, style }));
-        phases.set_viewport(320, 200, 2.0);
+        let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
+        unrooted.set_viewport(320, 200, 2.0);
         let lbl_a = ByPtr::new(Arc::<str>::from("Submit"));
         let lbl_b = ByPtr::new(Arc::<str>::from("Cancel"));
         let (st, themes, slate, teal, alt) = {
-            let mut lease = phases.lease();
+            let mut lease = unrooted.lease();
             let themes = THEME.install(&mut lease);
-            assert!(Root::<Screen>::set_look(&mut lease, themes.look()));
             let slate = themes.add_scheme(&mut lease, SLATE);
             let teal = themes.add_palette(&mut lease, TEAL);
             let alt = themes.add_feel(&mut lease, &ALT_FEEL);
@@ -224,10 +223,12 @@ impl Rig {
                 enabled: cx.local(true),
                 shared_label: cx.local(lbl_a.share()),
             });
-            let root = lease.root();
-            lease.body_mut::<Root<Screen>>(root).unwrap().component.st = Some(st);
             (st, themes, slate, teal, alt)
         };
+        let phases = unrooted.root(themes.root(Screen {
+            st: Some(st),
+            style,
+        }));
         Self {
             phases,
             delta: FrameDelta::with_capacity(CAP),

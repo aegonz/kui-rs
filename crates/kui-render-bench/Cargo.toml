@@ -63,6 +63,7 @@ kui-text = { workspace = true, features = ["testing"] }
 kui-types.workspace = true
 # The timing check's `widgets/` workloads and the feel switch's render scene:
 # the theme's switches and the builder, stepped headless.
+kui-theme-rubber.workspace = true
 kui-widgets.workspace = true
 # getloadavg, recorded per run.
 libc = "0.2.186"

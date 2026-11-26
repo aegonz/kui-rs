@@ -9,6 +9,7 @@
 use kui_core::layout::Flex;
 use kui_core::paint::CornerRadii;
 use kui_core::phase::{Config, Rd, lane};
+use kui_theme_rubber::RUBBER;
 use kui_widgets::feel::Recipe;
 use kui_widgets::{Button, Component, Feel, Finish, Look, Part, Ui};
 
@@ -19,24 +20,24 @@ const ROW: usize = 40;
 /// Every tenth key is `Finish::Primary`.
 const PRIMARY_EVERY: usize = 10;
 
-/// Rubber's neutral key with squarer corners (same layout statics as `Feel::RUBBER`).
+/// Rubber's neutral key with squarer corners (same layout statics as `RUBBER`).
 static SWITCH_KEY: Recipe = Recipe {
     radius: CornerRadii::all(6.0),
-    ..*Feel::RUBBER.recipe(Part::Key, Finish::Neutral)
+    ..*RUBBER.recipe(Part::Key, Finish::Neutral)
 };
 /// Rubber's primary dome with squarer corners.
 static SWITCH_DOME: Recipe = Recipe {
     radius: CornerRadii::all(6.0),
-    ..*Feel::RUBBER.recipe(Part::Key, Finish::Primary)
+    ..*RUBBER.recipe(Part::Key, Finish::Primary)
 };
 /// Rubber's focus ring with squarer corners.
 static SWITCH_RING: Recipe = Recipe {
     radius: CornerRadii::all(6.0),
-    ..*Feel::RUBBER.recipe(Part::FocusRing, Finish::Neutral)
+    ..*RUBBER.recipe(Part::FocusRing, Finish::Neutral)
 };
 
 /// Second feel differing in every key/ring recipe with identical layout statics.
-pub static SWITCH: Feel = Feel::RUBBER
+pub static SWITCH: Feel = RUBBER
     .derive("window proof switch")
     .part(Part::Key, &SWITCH_KEY)
     .with(Part::Key, Finish::Primary, &SWITCH_DOME)

@@ -36,22 +36,22 @@ use kui_widgets::{
     Widget, WidgetProps,
 };
 
-const THEME: Theme = Theme::new(Scheme::DARK_TITANIUM, Palette::PERSIMMON, Feel::RUBBER);
+const THEME: Theme = kui_widgets::probe::THEME;
 
-const SLATE: Scheme = Scheme::DARK_TITANIUM
+const SLATE: Scheme = kui_widgets::probe::SCHEME
     .derive("controls slate")
     .with(Token::TextStrong, Srgb::hex(0xf5_f7_fa))
     .with(Token::Bg, Srgb::hex(0x16_1a_20));
 
-const TEAL: Palette = Palette::PERSIMMON
+const TEAL: Palette = kui_widgets::probe::PALETTE
     .derive("controls teal")
     .with(Token::Accent, Srgb::hex(0x00_aa_99));
 
 static ALT_KEY: Recipe = Recipe {
     radius: kui_core::paint::CornerRadii::all(4.0),
-    ..*Feel::RUBBER.recipe(Part::Key, Finish::Neutral)
+    ..*kui_widgets::probe::FEEL.recipe(Part::Key, Finish::Neutral)
 };
-static ALT_FEEL: Feel = Feel::RUBBER
+static ALT_FEEL: Feel = kui_widgets::probe::FEEL
     .derive("controls alt")
     .part(Part::Key, &ALT_KEY);
 
@@ -66,9 +66,9 @@ static WIDE_KEY_LAYOUT: Layout = Layout {
 };
 static WIDE_KEY: Recipe = Recipe {
     layout: &WIDE_KEY_LAYOUT,
-    ..*Feel::RUBBER.recipe(Part::Key, Finish::Neutral)
+    ..*kui_widgets::probe::FEEL.recipe(Part::Key, Finish::Neutral)
 };
-static WIDE_FEEL: Feel = Feel::RUBBER
+static WIDE_FEEL: Feel = kui_widgets::probe::FEEL
     .derive("controls wide")
     .part(Part::Key, &WIDE_KEY);
 
@@ -435,26 +435,23 @@ impl Component for LabeledButtonScreen {
 #[test]
 fn labeled_button_measures_insets_baseline_paints_ink_press_shift_and_rebind_reserve() {
     let (cfg, style) = text_config();
-    let mut phases = Phases::new(
-        cfg,
-        || {},
-        Root::new(LabeledButtonScreen { st: None, style }),
-    );
-    phases.set_viewport(480, 200, 2.0);
-    let themes = install_theme::<LabeledButtonScreen>(&mut phases);
+    let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
+    unrooted.set_viewport(480, 200, 2.0);
+    let (themes, st) = {
+        let mut lease = unrooted.lease();
+        let themes = THEME.install(&mut lease);
+        let st = lease.insert_state(|cx| ButtonTestState {
+            text: cx.local(Text::from("OK")),
+            enabled: cx.local(true),
+            clicks: cx.local(0),
+        });
+        (themes, st)
+    };
     let look = themes.look();
-    let st = phases.lease().insert_state(|cx| ButtonTestState {
-        text: cx.local(Text::from("OK")),
-        enabled: cx.local(true),
-        clicks: cx.local(0),
-    });
-    let root = phases.root();
-    phases
-        .lease()
-        .body_mut::<Root<LabeledButtonScreen>>(root)
-        .unwrap()
-        .component
-        .st = Some(st);
+    let mut phases = unrooted.root(themes.root(LabeledButtonScreen {
+        st: Some(st),
+        style,
+    }));
 
     let mut delta = FrameDelta::with_capacity(CAP);
     let mut pending = Pending::new();
@@ -478,7 +475,7 @@ fn labeled_button_measures_insets_baseline_paints_ink_press_shift_and_rebind_res
         .size()
         .width
         / 2.0;
-    let insets = Feel::RUBBER
+    let insets = kui_widgets::probe::FEEL
         .recipe(Part::Key, Finish::Neutral)
         .layout
         .insets;
@@ -723,24 +720,25 @@ fn assert_toggle_keyboard_and_disable(
 #[test]
 fn toggle_latch_states_indicator_pip_ink_hover_outranking_and_keyboard_pointer() {
     let (cfg, style) = text_config();
-    let mut phases = Phases::new(cfg, || {}, Root::new(ToggleScreen { st: None, style }));
-    phases.set_viewport(480, 240, 2.0);
-    let themes = install_theme::<ToggleScreen>(&mut phases);
+    let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
+    unrooted.set_viewport(480, 240, 2.0);
+    let (themes, st) = {
+        let mut lease = unrooted.lease();
+        let themes = THEME.install(&mut lease);
+        let st = lease.insert_state(|cx| ToggleTestState {
+            checked_a: cx.local(false),
+            checked_b: cx.local(false),
+            enabled_a: cx.local(true),
+            label_a: cx.local(Text::from("Auto")),
+            flips: cx.local(0),
+        });
+        (themes, st)
+    };
     let look = themes.look();
-    let st = phases.lease().insert_state(|cx| ToggleTestState {
-        checked_a: cx.local(false),
-        checked_b: cx.local(false),
-        enabled_a: cx.local(true),
-        label_a: cx.local(Text::from("Auto")),
-        flips: cx.local(0),
-    });
-    let root = phases.root();
-    phases
-        .lease()
-        .body_mut::<Root<ToggleScreen>>(root)
-        .unwrap()
-        .component
-        .st = Some(st);
+    let mut phases = unrooted.root(themes.root(ToggleScreen {
+        st: Some(st),
+        style,
+    }));
 
     let mut delta = FrameDelta::with_capacity(CAP);
     let mut pending = Pending::new();
@@ -758,7 +756,7 @@ fn toggle_latch_states_indicator_pip_ink_hover_outranking_and_keyboard_pointer()
     let r_spc = phases.rect(sib_spc).unwrap();
     assert!(r_sib[1] > 0.0 && r_sib[1] + r_sib[3] < r_ta[1] + r_ta[3]);
     assert_ne!(r_sib[1], r_spc[1]);
-    let insets = Feel::RUBBER
+    let insets = kui_widgets::probe::FEEL
         .recipe(Part::Key, Finish::Neutral)
         .layout
         .insets;
@@ -948,25 +946,26 @@ impl Component for BatchGuardScreen {
 #[test]
 fn two_clicks_in_one_batch_guard_against_stale_props() {
     let (cfg, style) = text_config();
-    let mut phases = Phases::new(cfg, || {}, Root::new(BatchGuardScreen { st: None, style }));
-    phases.set_viewport(320, 280, 1.0);
-    install_theme::<BatchGuardScreen>(&mut phases);
-    let st = phases.lease().insert_state(|cx| BatchGuardState {
-        one_shot_enabled: cx.local(true),
-        one_shot_fired: cx.local(0),
-        unguarded_fired: cx.local(0),
-        toggle_flip_state: cx.local(false),
-        toggle_flips: cx.local(0),
-        toggle_latch_checked: cx.local(false),
-        toggle_latch_fires: cx.local(0),
-    });
-    let root = phases.root();
-    phases
-        .lease()
-        .body_mut::<Root<BatchGuardScreen>>(root)
-        .unwrap()
-        .component
-        .st = Some(st);
+    let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
+    unrooted.set_viewport(320, 280, 1.0);
+    let (themes, st) = {
+        let mut lease = unrooted.lease();
+        let themes = THEME.install(&mut lease);
+        let st = lease.insert_state(|cx| BatchGuardState {
+            one_shot_enabled: cx.local(true),
+            one_shot_fired: cx.local(0),
+            unguarded_fired: cx.local(0),
+            toggle_flip_state: cx.local(false),
+            toggle_flips: cx.local(0),
+            toggle_latch_checked: cx.local(false),
+            toggle_latch_fires: cx.local(0),
+        });
+        (themes, st)
+    };
+    let mut phases = unrooted.root(themes.root(BatchGuardScreen {
+        st: Some(st),
+        style,
+    }));
 
     let mut delta = FrameDelta::with_capacity(CAP);
     let mut pending = Pending::new();
@@ -1200,11 +1199,11 @@ fn labeled_controls_pixel_oracle_at_three_scales() {
         let btns = nodes_of::<ButtonBody<()>>(&phases);
         let togs = nodes_of::<ToggleBody<()>>(&phases);
 
-        // Neutral Button face -> RubFaceHi, Primary dome face -> AccentHi.
+        // Neutral Button face -> RaiseHi (probe), Primary dome face -> AccentHi.
         let p_neut = px(center_of(&phases, btns[0]));
         let p_prim = px(center_of(&phases, btns[1]));
         assert!(
-            near(p_neut, srgb_of(Token::RubFaceHi).rgb, 3),
+            near(p_neut, srgb_of(Token::RaiseHi).rgb, 3),
             "scale={scale} neutral face {p_neut:?}"
         );
         assert!(
@@ -1512,16 +1511,15 @@ fn build_oracle(
     FeelId,
 ) {
     let (cfg, style) = text_config();
-    let mut phases = Phases::new(cfg, || {}, Root::new(OracleScreen { st: None, style }));
-    phases.set_viewport(
+    let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
+    unrooted.set_viewport(
         (360.0 * snap.scale) as u32,
         (200.0 * snap.scale) as u32,
         snap.scale,
     );
     let (st, themes, slate, teal, alt) = {
-        let mut lease = phases.lease();
+        let mut lease = unrooted.lease();
         let themes = THEME.install(&mut lease);
-        assert!(Root::<OracleScreen>::set_look(&mut lease, themes.look()));
         let slate = themes.add_scheme(&mut lease, SLATE);
         let teal = themes.add_palette(&mut lease, TEAL);
         let alt = themes.add_feel(&mut lease, &ALT_FEEL);
@@ -1535,14 +1533,12 @@ fn build_oracle(
             tog_finish: cx.local(snap.tog_finish),
             tog_enabled: cx.local(snap.tog_enabled),
         });
-        let root = lease.root();
-        lease
-            .body_mut::<Root<OracleScreen>>(root)
-            .unwrap()
-            .component
-            .st = Some(st);
         (st, themes, slate, teal, alt)
     };
+    let mut phases = unrooted.root(themes.root(OracleScreen {
+        st: Some(st),
+        style,
+    }));
     let mut delta = FrameDelta::with_capacity(CAP);
     phases.frame(true, &mut delta);
     (phases, st, themes, slate, teal, alt)
@@ -1743,7 +1739,7 @@ fn assert_narrow_controls_at_scale(scale: f32) {
         }
     }
 
-    let insets = Feel::RUBBER
+    let insets = kui_widgets::probe::FEEL
         .recipe(Part::Key, Finish::Neutral)
         .layout
         .insets;

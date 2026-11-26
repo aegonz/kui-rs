@@ -456,11 +456,9 @@ impl Window {
             rows: 64,
             ..Config::default()
         };
-        let screen = Root::new(Screen { st: None, shape });
-        let mut phases = Phases::new(config, || {}, screen);
-        phases.set_viewport(400, 400, 1.0);
-        let mut lease = phases.lease();
-        let st = lease.insert_state(|cx| Model {
+        let mut unrooted = Phases::unrooted(config, || {}, |_| {});
+        unrooted.set_viewport(400, 400, 1.0);
+        let st = unrooted.lease().insert_state(|cx| Model {
             tick: cx.local(0),
             banner: cx.local(false),
             ids: cx.local(ids),
@@ -470,12 +468,10 @@ impl Window {
             card: cx.local(1),
             inner: cx.local(0),
         });
-        let root = lease.root();
-        lease
-            .body_mut::<Root<Screen>>(root)
-            .expect("the root")
-            .component
-            .st = Some(st);
+        let phases = unrooted.root(Root::new(Screen {
+            st: Some(st),
+            shape,
+        }));
         let mut window = Self {
             phases,
             delta: FrameDelta::with_capacity(DELTA),
@@ -1026,12 +1022,7 @@ fn themes_root_installs_theme_look_and_exposes_component() {
     }
 
     let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
-    let themes = crate::Theme::new(
-        crate::Scheme::DARK_TITANIUM,
-        crate::Palette::PERSIMMON,
-        crate::Feel::RUBBER,
-    )
-    .install(&mut unrooted.lease());
+    let themes = crate::probe::THEME.install(&mut unrooted.lease());
     let root = themes.root(Tag(42));
     assert_eq!(root.look(), themes.look());
     assert_ne!(root.look(), crate::Look::BARE);

@@ -30,9 +30,7 @@ use kui_core::phase::{
 };
 use kui_records::{DeltaCapacity, FrameDelta};
 use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextStyle};
-use kui_widgets::{
-    Button, Component, Feel, Label, Look, Palette, Root, Scheme, Theme, Toggle, Ui, Widget, key_at,
-};
+use kui_widgets::{Button, Component, Label, Look, Toggle, Ui, Widget, key_at};
 
 /// A leaf, 10 points square.
 #[derive(PartialEq)]
@@ -287,7 +285,7 @@ fn a_key_is_its_sites_text_in_every_profile() {
     let mut phases = Phases::new(cfg, || {}, Probes::new(style));
     {
         let mut lease = phases.lease();
-        let theme = Theme::new(Scheme::DARK_TITANIUM, Palette::PERSIMMON, Feel::RUBBER);
+        let theme = kui_widgets::probe::THEME;
         let themes = theme.install(&mut lease);
         let root = lease.root();
         lease.body_mut::<Probes>(root).unwrap().look = themes.look();
@@ -500,34 +498,23 @@ fn nested_components_skip_on_equal_props_and_keyed_widgets_reorder_without_remou
     .with_text(TextConfig::new(test_library(), declared));
     let inner_u8 = Arc::new(AtomicU64::new(0));
     let inner_u64 = Arc::new(AtomicU64::new(0));
-    let mut phases = Phases::new(
-        cfg,
-        || {},
-        Root::new(NestOuter {
-            st: None,
-            style,
-            inner_u8: ByPtr::new(Arc::clone(&inner_u8)),
-            inner_u64: ByPtr::new(Arc::clone(&inner_u64)),
-        }),
-    );
-    phases.set_viewport(400, 400, 1.0);
-    let st = {
-        let mut lease = phases.lease();
-        let theme = Theme::new(Scheme::DARK_TITANIUM, Palette::PERSIMMON, Feel::RUBBER);
-        let themes = theme.install(&mut lease);
-        assert!(Root::<NestOuter>::set_look(&mut lease, themes.look()));
+    let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
+    unrooted.set_viewport(400, 400, 1.0);
+    let (themes, st) = {
+        let mut lease = unrooted.lease();
+        let themes = kui_widgets::probe::THEME.install(&mut lease);
         let st = lease.insert_state(|cx| NestState {
             outer_tick: cx.local(0),
             order: cx.local(vec![10, 20, 30]),
         });
-        let root = lease.root();
-        lease
-            .body_mut::<Root<NestOuter>>(root)
-            .unwrap()
-            .component
-            .st = Some(st);
-        st
+        (themes, st)
     };
+    let mut phases = unrooted.root(themes.root(NestOuter {
+        st: Some(st),
+        style,
+        inner_u8: ByPtr::new(Arc::clone(&inner_u8)),
+        inner_u64: ByPtr::new(Arc::clone(&inner_u64)),
+    }));
 
     let mut delta = FrameDelta::with_capacity(DeltaCapacity {
         arena_bytes: 64 << 10,

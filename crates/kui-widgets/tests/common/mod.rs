@@ -249,38 +249,36 @@ impl Window {
             rows: 64,
             ..Config::default()
         };
-        let mut phases = Phases::new(config, || {}, Root::new(Screen(None)));
+        let mut unrooted = Phases::unrooted(config, || {}, |_| {});
         let rows = keys.len() + swatches.len();
         let height = PAD + rows as f32 * (H + PAD);
-        phases.set_viewport(
+        unrooted.set_viewport(
             (WIDTH * scale).ceil() as u32,
             (height * scale).ceil() as u32,
             scale,
         );
-        let mut lease = phases.lease();
-        let st = lease.insert_state(|cx| Model {
-            keys: cx.local(keys.to_vec()),
-            free: cx.local(Vec::new()),
-            swatches: cx.local(swatches.to_vec()),
-            scoped: cx.local((None, Vec::new())),
-            // Room for every test's clicks: a click allocates nothing.
-            clicks: cx.local(Vec::with_capacity(1024)),
-        });
-        let root = lease.root();
-        lease
-            .body_mut::<Root<Screen>>(root)
-            .expect("the root")
-            .component
-            .0 = Some(st);
-        let themes = install.then(|| {
-            let themes = theme.install(&mut lease);
-            assert!(
-                Root::<Screen>::set_look(&mut lease, themes.look()),
-                "a Root<Screen>"
-            );
-            setup(&mut lease, themes, st);
-            themes
-        });
+        let (st, themes) = {
+            let mut lease = unrooted.lease();
+            let st = lease.insert_state(|cx| Model {
+                keys: cx.local(keys.to_vec()),
+                free: cx.local(Vec::new()),
+                swatches: cx.local(swatches.to_vec()),
+                scoped: cx.local((None, Vec::new())),
+                // Room for every test's clicks: a click allocates nothing.
+                clicks: cx.local(Vec::with_capacity(1024)),
+            });
+            let themes = install.then(|| {
+                let themes = theme.install(&mut lease);
+                setup(&mut lease, themes, st);
+                themes
+            });
+            (st, themes)
+        };
+        let root = match themes {
+            Some(themes) => themes.root(Screen(Some(st))),
+            None => Root::new(Screen(Some(st))),
+        };
+        let phases = unrooted.root(root);
         let mut window = Self {
             phases,
             delta: FrameDelta::with_capacity(DELTA),

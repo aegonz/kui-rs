@@ -29,8 +29,7 @@ use kui_widgets::feel::{
 };
 use kui_widgets::theme::ALL;
 use kui_widgets::{
-    Component, Elevation, Feel, Finish, Look, Palette, Part, Recipe, Root, Scheme, State, Surface,
-    Theme, Token, Ui,
+    Component, Elevation, Feel, Finish, Look, Part, Recipe, Root, State, Surface, Theme, Token, Ui,
 };
 
 /// A probe's shadow: every field moved by `s` (quarter points, so f16
@@ -276,13 +275,13 @@ static RING_LAYOUT: Layout = Layout {
 };
 
 /// A feel named `name` whose key and focus ring recipes are `key` and
-/// `ring`, by finish (surface parts kept from `Feel::RUBBER`).
+/// `ring`, by finish (surface parts kept from `&kui_widgets::probe::FEEL`).
 const fn table(
     name: &'static str,
     key: [&'static Recipe; FINISHES],
     ring: [&'static Recipe; FINISHES],
 ) -> Feel {
-    let mut feel = Feel::RUBBER.derive(name);
+    let mut feel = kui_widgets::probe::FEEL.derive(name);
     let mut f = 0;
     while f < FINISHES {
         feel = feel.with(Part::Key, Finish::ALL[f], key[f]).with(
@@ -444,7 +443,11 @@ probe!(
 );
 
 fn theme(feel: &'static Feel) -> Theme {
-    Theme::new(Scheme::DARK_TITANIUM, Palette::PERSIMMON, feel)
+    Theme::new(
+        kui_widgets::probe::SCHEME,
+        kui_widgets::probe::PALETTE,
+        feel,
+    )
 }
 
 /// Every swatch: the key's recipe in each finish and state, with the
@@ -797,11 +800,14 @@ static FACE_RING: Feel = table("face ring", [&A; FINISHES], [&R1, &R1, &R1, &FAC
 /// finish; and its own name.
 #[test]
 fn a_derived_feel_keeps_its_base_but_what_it_names() {
-    static ONE_KEY: Feel = Feel::RUBBER
-        .derive("one key")
-        .with(Part::Key, Finish::Primary, &A);
-    static RINGS: Feel = Feel::RUBBER.derive("rings").part(Part::FocusRing, &R1);
-    let (base, a, r1): (&Feel, &Recipe, &Recipe) = (Feel::RUBBER, &A, &R1);
+    static ONE_KEY: Feel =
+        kui_widgets::probe::FEEL
+            .derive("one key")
+            .with(Part::Key, Finish::Primary, &A);
+    static RINGS: Feel = kui_widgets::probe::FEEL
+        .derive("rings")
+        .part(Part::FocusRing, &R1);
+    let (base, a, r1): (&Feel, &Recipe, &Recipe) = (&kui_widgets::probe::FEEL, &A, &R1);
     assert_eq!((ONE_KEY.name, RINGS.name), ("one key", "rings"));
     for part in Part::ALL {
         for finish in Finish::ALL {
@@ -839,17 +845,19 @@ fn a_feel_over_a_cap_split_in_layout_or_with_a_face_for_a_ring_is_refused() {
     static DECK_OVER_R: Recipe = with_layers(&TWO, &probe_a::LAYOUT);
     static BAY_OVER_R: Recipe = with_layers(&FOUR, &probe_a::LAYOUT);
     static SLAB_OVER_R: Recipe = with_layers(&FIVE, &probe_a::LAYOUT);
-    static DECK_OVER: Feel = Feel::RUBBER
+    static DECK_OVER: Feel = kui_widgets::probe::FEEL
         .derive("deck over")
         .part(Part::Deck, &DECK_OVER_R);
-    static BAY_OVER: Feel = Feel::RUBBER.derive("bay over").part(Part::Bay, &BAY_OVER_R);
-    static RAISED_OVER: Feel = Feel::RUBBER
+    static BAY_OVER: Feel = kui_widgets::probe::FEEL
+        .derive("bay over")
+        .part(Part::Bay, &BAY_OVER_R);
+    static RAISED_OVER: Feel = kui_widgets::probe::FEEL
         .derive("raised over")
         .part(Part::Raised, &SLAB_OVER_R);
-    static FLOAT_OVER: Feel = Feel::RUBBER
+    static FLOAT_OVER: Feel = kui_widgets::probe::FEEL
         .derive("float over")
         .part(Part::Float, &SLAB_OVER_R);
-    assert!(Feel::RUBBER.fits());
+    assert!(kui_widgets::probe::FEEL.fits());
     assert!(FIT.fits(), "the control");
     assert!(!KEY_OVER.fits(), "six layers on a key");
     assert!(!RING_OVER.fits(), "two rings on a focus ring");
@@ -1112,14 +1120,18 @@ fn wt_seam_part_chassis_and_theme_getters() {
     assert_eq!(tog_spec.segment, Some(key_chassis.segment));
 
     // 3. Theme getters return exact bundle components.
-    let bundle = Theme::new(Scheme::DARK_TITANIUM, Palette::PERSIMMON, &probe_a::FEEL);
+    let bundle = Theme::new(
+        kui_widgets::probe::SCHEME,
+        kui_widgets::probe::PALETTE,
+        &probe_a::FEEL,
+    );
     assert_eq!(
         bundle.scheme().layer_background(),
-        Scheme::DARK_TITANIUM.layer_background()
+        kui_widgets::probe::SCHEME.layer_background()
     );
     assert_eq!(
         bundle.palette().entries(&bundle.scheme()),
-        Palette::PERSIMMON.entries(&Scheme::DARK_TITANIUM)
+        kui_widgets::probe::PALETTE.entries(&kui_widgets::probe::SCHEME)
     );
     assert!(std::ptr::eq(bundle.feel(), &raw const probe_a::FEEL));
 }
@@ -1179,7 +1191,11 @@ fn wt_seam_look_recipe_and_layout_track_feel_switches() {
         }
     }
 
-    let bundle = Theme::new(Scheme::DARK_TITANIUM, Palette::PERSIMMON, &probe_a::FEEL);
+    let bundle = Theme::new(
+        kui_widgets::probe::SCHEME,
+        kui_widgets::probe::PALETTE,
+        &probe_a::FEEL,
+    );
     let mut phases = Phases::new(Config::default(), || {}, Root::new(ProbeScreen));
     phases.set_viewport(200, 100, 1.0);
     let (themes, feel_b) = {

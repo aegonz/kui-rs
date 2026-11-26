@@ -418,15 +418,15 @@ pub(crate) fn bar_geometry(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Feel;
     use crate::feel::{Finish, Part};
+    use crate::probe;
 
     #[test]
     fn chassis_inset_clears_rim_and_rounded_corners() {
-        let deck = Feel::RUBBER.recipe(Part::Deck, Finish::Neutral);
+        let deck = probe::FEEL.recipe(Part::Deck, Finish::Neutral);
         assert_eq!(chassis_inset(deck), 0.0);
 
-        let bay = Feel::RUBBER.recipe(Part::Bay, Finish::Neutral);
+        let bay = probe::FEEL.recipe(Part::Bay, Finish::Neutral);
         let d = chassis_inset(bay);
         assert!(d >= bay.border_w);
         // Corner of the inset port `(d, d)` lies strictly inside `Bay`'s inner
@@ -443,7 +443,7 @@ mod tests {
 
     #[test]
     fn bar_geometry_scales_thumb_and_reserves_corner_when_both() {
-        let m = Feel::RUBBER.scroll_metrics();
+        let m = probe::FEEL.scroll_metrics();
         let ext = ScrollExtent {
             content: Size::new(200.0, 400.0),
             viewport: Size::new(200.0, 100.0),

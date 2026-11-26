@@ -1,0 +1,22 @@
+[package]
+name = "kui-theme-rubber"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Soft Rubber feel, Dark Titanium scheme, and Persimmon palette theme crate for KUI"
+license.workspace = true
+repository.workspace = true
+keywords = ["gui", "theme", "kui"]
+categories = ["gui"]
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+kui-core.workspace = true
+kui-widgets.workspace = true
+
+[dev-dependencies]
+kui-records.workspace = true
+kui-types.workspace = true

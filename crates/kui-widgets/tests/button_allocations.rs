@@ -14,12 +14,12 @@ mod common;
 use common::{Spec, Window, click, down, move_to, tab, up};
 use kui_core::phase::{BUILD, PAINT};
 use kui_counters::alloc::{Counting, Snapshot};
-use kui_widgets::{Feel, Finish, Palette, Scheme, Theme};
+use kui_widgets::{Finish, Theme};
 
 #[global_allocator]
 static ALLOC: Counting = Counting::untagged();
 
-const THEME: Theme = Theme::new(Scheme::DARK_TITANIUM, Palette::PERSIMMON, Feel::RUBBER);
+const THEME: Theme = kui_widgets::probe::THEME;
 
 /// Allocations `f` makes on this thread, and its result.
 fn allocations<R>(f: impl FnOnce() -> R) -> (u64, R) {

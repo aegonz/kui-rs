@@ -38,14 +38,14 @@ use kui_widgets::{
     WidgetProps,
 };
 
-const THEME: Theme = Theme::new(Scheme::DARK_TITANIUM, Palette::PERSIMMON, Feel::RUBBER);
+const THEME: Theme = kui_widgets::probe::THEME;
 
-const SLATE: Scheme = Scheme::DARK_TITANIUM
+const SLATE: Scheme = kui_widgets::probe::SCHEME
     .derive("field slate")
     .with(Token::TextStrong, Srgb::hex(0xf4_f7_fb))
     .with(Token::Bay, Srgb::hex(0x14_18_1e));
 
-const TEAL: Palette = Palette::PERSIMMON
+const TEAL: Palette = kui_widgets::probe::PALETTE
     .derive("field teal")
     .with(Token::Accent, Srgb::hex(0x00_aa_99));
 
@@ -61,10 +61,10 @@ static WIDE_BAY_LAYOUT: Layout = Layout {
 
 static WIDE_BAY: Recipe = Recipe {
     layout: &WIDE_BAY_LAYOUT,
-    ..*Feel::RUBBER.recipe(Part::Bay, Finish::Neutral)
+    ..*kui_widgets::probe::FEEL.recipe(Part::Bay, Finish::Neutral)
 };
 
-static WIDE_BAY_FEEL: Feel = Feel::RUBBER
+static WIDE_BAY_FEEL: Feel = kui_widgets::probe::FEEL
     .derive("field wide bay")
     .part(Part::Bay, &WIDE_BAY);
 
@@ -648,25 +648,26 @@ type SecondaryFieldBody = TextFieldBody<FieldLens<FormState>, (), ()>;
 
 fn setup_form(scale: f32) -> (Phases, StateId<FormState>, Themes, StyleId, NodeId, NodeId) {
     let (cfg, style) = text_config();
-    let mut phases = Phases::new(cfg, || {}, Root::new(FormScreen { st: None, style }));
-    phases.set_viewport((480.0 * scale) as u32, (260.0 * scale) as u32, scale);
-    let themes = install_theme::<FormScreen>(&mut phases);
-    let st = phases.lease().insert_state(|cx| FormState {
-        primary: FieldState::new(cx),
-        secondary: FieldState::new(cx),
-        enabled_a: cx.local(true),
-        changes_a: cx.local(0),
-        submits_a: cx.local(0),
-        bubbled_keys: cx.local(0),
-        field_width: cx.local(180.0),
-    });
-    let root = phases.root();
-    phases
-        .lease()
-        .body_mut::<Root<FormScreen>>(root)
-        .unwrap()
-        .component
-        .st = Some(st);
+    let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
+    unrooted.set_viewport((480.0 * scale) as u32, (260.0 * scale) as u32, scale);
+    let (themes, st) = {
+        let mut lease = unrooted.lease();
+        let themes = THEME.install(&mut lease);
+        let st = lease.insert_state(|cx| FormState {
+            primary: FieldState::new(cx),
+            secondary: FieldState::new(cx),
+            enabled_a: cx.local(true),
+            changes_a: cx.local(0),
+            submits_a: cx.local(0),
+            bubbled_keys: cx.local(0),
+            field_width: cx.local(180.0),
+        });
+        (themes, st)
+    };
+    let mut phases = unrooted.root(themes.root(FormScreen {
+        st: Some(st),
+        style,
+    }));
     let mut delta = FrameDelta::with_capacity(CAP);
     step_frame(&mut phases, &mut delta, true);
     let f1 = nodes_of::<PrimaryFieldBody>(&phases)[0];
@@ -1022,7 +1023,7 @@ fn assert_pointer_clicks_and_drag_at_scale(scale: f32) {
     step_frame(&mut phases, &mut delta, false);
 
     let rect = bounds_of(&phases, f1);
-    let insets = Feel::RUBBER
+    let insets = kui_widgets::probe::FEEL
         .recipe(Part::Bay, Finish::Neutral)
         .layout
         .insets;
@@ -1431,17 +1432,18 @@ fn make_focused_pixel_field(
     Pending,
 ) {
     let (cfg, style) = text_config();
-    let mut phases = Phases::new(cfg, || {}, Root::new(PixelFieldScreen { st: None, style }));
-    phases.set_viewport(width_px, height_px, scale);
-    install_theme::<PixelFieldScreen>(&mut phases);
-    let st = phases.lease().insert_state(FieldState::new);
-    let root = phases.root();
-    phases
-        .lease()
-        .body_mut::<Root<PixelFieldScreen>>(root)
-        .unwrap()
-        .component
-        .st = Some(st);
+    let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
+    unrooted.set_viewport(width_px, height_px, scale);
+    let (themes, st) = {
+        let mut lease = unrooted.lease();
+        let themes = THEME.install(&mut lease);
+        let st = lease.insert_state(FieldState::new);
+        (themes, st)
+    };
+    let mut phases = unrooted.root(themes.root(PixelFieldScreen {
+        st: Some(st),
+        style,
+    }));
     let mut delta = FrameDelta::with_capacity(CAP);
     let mut mirror = OracleMirror::new(&library());
     step_frame(&mut phases, &mut delta, true);
@@ -1505,7 +1507,7 @@ fn assert_clipped_pixels_at_scale(scale: f32) {
 
     let b = bounds_of(&phases_b, node_b);
     assert_eq!(b, bounds_of(&phases_a, node_a));
-    let insets = Feel::RUBBER
+    let insets = kui_widgets::probe::FEEL
         .recipe(Part::Bay, Finish::Neutral)
         .layout
         .insets;
@@ -1613,19 +1615,19 @@ struct FieldSnap {
 
 fn build_scale_field(scale: f32) -> (Phases, NodeId, OracleMirror, FrameDelta) {
     let (cfg, style) = text_config();
-    let mut phases = Phases::new(cfg, || {}, Root::new(PixelFieldScreen { st: None, style }));
-    phases.set_viewport((220.0 * scale) as u32, (90.0 * scale) as u32, scale);
-    install_theme::<PixelFieldScreen>(&mut phases);
-    let st = phases
-        .lease()
-        .insert_state(|cx| FieldState::with_text(cx, "Order-1234567890-café-long-symbol"));
-    let root = phases.root();
-    phases
-        .lease()
-        .body_mut::<Root<PixelFieldScreen>>(root)
-        .unwrap()
-        .component
-        .st = Some(st);
+    let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
+    unrooted.set_viewport((220.0 * scale) as u32, (90.0 * scale) as u32, scale);
+    let (themes, st) = {
+        let mut lease = unrooted.lease();
+        let themes = THEME.install(&mut lease);
+        let st =
+            lease.insert_state(|cx| FieldState::with_text(cx, "Order-1234567890-café-long-symbol"));
+        (themes, st)
+    };
+    let mut phases = unrooted.root(themes.root(PixelFieldScreen {
+        st: Some(st),
+        style,
+    }));
     let mut delta = FrameDelta::with_capacity(CAP);
     let mut mirror = OracleMirror::new(&library());
     step_frame(&mut phases, &mut delta, true);
@@ -1801,23 +1803,22 @@ fn zero_literal_colours_across_all_field_states_plus_planted_control() {
             }
         }
     }
-    let mut phases = Phases::new(cfg, || {}, Root::new(Holder(None)));
-    phases.set_viewport(320, 240, 2.0);
-    install_theme::<Holder>(&mut phases);
-    let (s_empty, s_text, s_dis) = {
-        let mut lease = phases.lease();
+    let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
+    unrooted.set_viewport(320, 240, 2.0);
+    let (themes, s_empty, s_text, s_dis) = {
+        let mut lease = unrooted.lease();
+        let themes = THEME.install(&mut lease);
         let a = lease.insert_state(FieldState::new);
         let b = lease.insert_state(|cx| FieldState::with_text(cx, "Selected Text"));
         let c = lease.insert_state(|cx| FieldState::with_text(cx, "Disabled Text"));
-        let root = lease.root();
-        lease.body_mut::<Root<Holder>>(root).unwrap().component.0 = Some(ZeroLiteralFieldScreen {
-            s_empty: a,
-            s_text: b,
-            s_dis: c,
-            style,
-        });
-        (a, b, c)
+        (themes, a, b, c)
     };
+    let mut phases = unrooted.root(themes.root(Holder(Some(ZeroLiteralFieldScreen {
+        s_empty,
+        s_text,
+        s_dis,
+        style,
+    }))));
     let _ = (s_empty, s_text, s_dis);
     let mut delta = FrameDelta::with_capacity(CAP);
     let mut pending = Pending::new();
@@ -1909,16 +1910,15 @@ fn build_inc_fresh(
     FrameDelta,
 ) {
     let (cfg, style) = text_config();
-    let mut phases = Phases::new(cfg, || {}, Root::new(IncScreen { st: None, style }));
-    phases.set_viewport(
+    let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
+    unrooted.set_viewport(
         (300.0 * snap.scale) as u32,
         (100.0 * snap.scale) as u32,
         snap.scale,
     );
     let (st, themes, slate, teal) = {
-        let mut lease = phases.lease();
+        let mut lease = unrooted.lease();
         let themes = THEME.install(&mut lease);
-        assert!(Root::<IncScreen>::set_look(&mut lease, themes.look()));
         let slate = themes.add_scheme(&mut lease, SLATE);
         let teal = themes.add_palette(&mut lease, TEAL);
         if snap.slate {
@@ -1942,14 +1942,12 @@ fn build_inc_fresh(
                 v.set_scroll_x(snap.scroll_x);
             });
         });
-        let root = lease.root();
-        lease
-            .body_mut::<Root<IncScreen>>(root)
-            .unwrap()
-            .component
-            .st = Some(st);
         (st, themes, slate, teal)
     };
+    let mut phases = unrooted.root(themes.root(IncScreen {
+        st: Some(st),
+        style,
+    }));
     let mut delta = FrameDelta::with_capacity(CAP);
     let mut mirror = OracleMirror::new(&library());
     step_frame(&mut phases, &mut delta, true);
@@ -2164,7 +2162,7 @@ fn stop_cache_reuses_across_paint_and_non_edit_interactions_and_maps_utf8_in_one
         .iter()
         .position(|&b| b as usize == combining_end_byte)
         .expect("combining cluster boundary in stop_bytes");
-    let insets = Feel::RUBBER
+    let insets = kui_widgets::probe::FEEL
         .recipe(Part::Bay, Finish::Neutral)
         .layout
         .insets;
@@ -2275,17 +2273,18 @@ fn mount_field_with_style(style_spec: &TextStyle) {
         ..Config::default()
     }
     .with_text(TextConfig::new(library(), declared));
-    let mut phases = Phases::new(cfg, || {}, Root::new(PixelFieldScreen { st: None, style }));
-    phases.set_viewport(240, 80, 1.0);
-    install_theme::<PixelFieldScreen>(&mut phases);
-    let st = phases.lease().insert_state(FieldState::new);
-    let root = phases.root();
-    phases
-        .lease()
-        .body_mut::<Root<PixelFieldScreen>>(root)
-        .unwrap()
-        .component
-        .st = Some(st);
+    let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
+    unrooted.set_viewport(240, 80, 1.0);
+    let (themes, st) = {
+        let mut lease = unrooted.lease();
+        let themes = THEME.install(&mut lease);
+        let st = lease.insert_state(FieldState::new);
+        (themes, st)
+    };
+    let mut phases = unrooted.root(themes.root(PixelFieldScreen {
+        st: Some(st),
+        style,
+    }));
     let mut delta = FrameDelta::with_capacity(CAP);
     phases.frame(true, &mut delta);
 }
@@ -2342,7 +2341,7 @@ fn degenerate_zero_inner_box_emits_no_inner_records_and_recovers_to_fresh() {
     );
 
     // Collapse field width to insets.left + insets.right so inner_w <= 0.
-    let bay_insets = Feel::RUBBER
+    let bay_insets = kui_widgets::probe::FEEL
         .recipe(Part::Bay, Finish::Neutral)
         .layout
         .insets;
@@ -2476,18 +2475,12 @@ fn planted_stale_body_field_control_fails_incremental_equals_fresh() {
     }
 
     let build_at = |width: f32| {
-        let mut phases = Phases::new(Config::default(), || {}, Root::new(PlantedHost(None)));
-        phases.set_viewport(300, 80, 1.0);
-        let st = phases
+        let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
+        unrooted.set_viewport(300, 80, 1.0);
+        let st = unrooted
             .lease()
             .insert_state(|cx| WidthState { w: cx.local(width) });
-        let root = phases.root();
-        phases
-            .lease()
-            .body_mut::<Root<PlantedHost>>(root)
-            .unwrap()
-            .component
-            .0 = Some(st);
+        let mut phases = unrooted.root(Root::new(PlantedHost(Some(st))));
         let mut delta = FrameDelta::with_capacity(CAP);
         phases.frame(true, &mut delta);
         (phases, st, delta)

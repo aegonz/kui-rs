@@ -250,18 +250,18 @@ impl Registry {
 /// ```
 /// use kui_core::phase::{Config, Phases};
 /// use kui_widgets::feel::{Finish, Part, Recipe};
+/// use kui_widgets::probe::{FEEL, PALETTE, THEME};
 /// use kui_widgets::theme::Srgb;
-/// use kui_widgets::{Feel, Palette, Root, Scheme, Theme, Token};
+/// use kui_widgets::{Feel, Token};
 ///
-/// static DENSE_KEY: Recipe = *Feel::RUBBER.recipe(Part::Key, Finish::Neutral);
-/// static DENSE: Feel = Feel::RUBBER.derive("Dense").with(Part::Key, Finish::Neutral, &DENSE_KEY);
+/// static DENSE_KEY: Recipe = *FEEL.recipe(Part::Key, Finish::Neutral);
+/// static DENSE: Feel = FEEL.derive("Dense").with(Part::Key, Finish::Neutral, &DENSE_KEY);
 ///
 /// let mut phases = Phases::new(Config::default(), || {}, ());
 /// let mut lease = phases.lease();
-/// let theme = Theme::new(Scheme::DARK_TITANIUM, Palette::PERSIMMON, Feel::RUBBER);
-/// let themes = theme.install(&mut lease);
+/// let themes = THEME.install(&mut lease);
 /// let dense = themes.add_feel(&mut lease, &DENSE);
-/// let teal = themes.add_palette(&mut lease, Palette::PERSIMMON.derive("Teal").with(Token::Accent, Srgb::hex(0x00_99_88)));
+/// let teal = themes.add_palette(&mut lease, PALETTE.derive("Teal").with(Token::Accent, Srgb::hex(0x00_99_88)));
 /// assert!(themes.set_feel(&mut lease, dense));
 /// assert!(themes.set_palette(&mut lease, teal));
 /// assert!(!themes.set_palette(&mut lease, teal), "held already");

@@ -33,21 +33,21 @@ use kui_widgets::{
     ScrollPortBody, ScrollState, Theme, Themes, Toggle, ToggleBody, Token, Ui, Widget,
 };
 
-const THEME: Theme = Theme::new(Scheme::DARK_TITANIUM, Palette::PERSIMMON, Feel::RUBBER);
+const THEME: Theme = kui_widgets::probe::THEME;
 
-const SLATE: Scheme = Scheme::DARK_TITANIUM
+const SLATE: Scheme = kui_widgets::probe::SCHEME
     .derive("scroll slate")
     .with(Token::Bay, Srgb::hex(0x13_17_1e));
 
-const TEAL: Palette = Palette::PERSIMMON
+const TEAL: Palette = kui_widgets::probe::PALETTE
     .derive("scroll teal")
     .with(Token::Accent, Srgb::hex(0x00_aa_99));
 
 static ALT_BAY: Recipe = Recipe {
     radius: kui_core::paint::CornerRadii::all(10.0),
-    ..*Feel::RUBBER.recipe(Part::Bay, Finish::Neutral)
+    ..*kui_widgets::probe::FEEL.recipe(Part::Bay, Finish::Neutral)
 };
-static ALT_FEEL: Feel = Feel::RUBBER
+static ALT_FEEL: Feel = kui_widgets::probe::FEEL
     .derive("scroll alt")
     .part(Part::Bay, &ALT_BAY)
     .with_scroll_metrics(ScrollMetrics {
@@ -363,34 +363,24 @@ impl Component for HitListScreen {
 #[test]
 fn scroll_hit_testing_clips_to_viewport_and_translates_children_plus_rehover() {
     let (cfg, style) = text_config();
-    let mut phases = Phases::new(
-        cfg,
-        || {},
-        Root::new(HitListScreen {
-            scroll: None,
-            clicks: None,
-            style,
-        }),
-    );
-    phases.set_viewport(400, 320, 1.0);
-    install_theme::<HitListScreen>(&mut phases);
-    let (scroll_st, click_st) = {
-        let mut lease = phases.lease();
+    let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
+    unrooted.set_viewport(400, 320, 1.0);
+    let (themes, scroll_st, click_st) = {
+        let mut lease = unrooted.lease();
+        let themes = THEME.install(&mut lease);
         let scroll_st = lease.insert_state(ScrollState::new);
         let click_st = lease.insert_state(|cx| ListClickState {
             last_clicked: cx.local(None),
             total_clicks: cx.local(0),
             toggled_row: cx.local(None),
         });
-        let root = lease.root();
-        let comp = &mut lease
-            .body_mut::<Root<HitListScreen>>(root)
-            .unwrap()
-            .component;
-        comp.scroll = Some(scroll_st);
-        comp.clicks = Some(click_st);
-        (scroll_st, click_st)
+        (themes, scroll_st, click_st)
     };
+    let mut phases = unrooted.root(themes.root(HitListScreen {
+        scroll: Some(scroll_st),
+        clicks: Some(click_st),
+        style,
+    }));
 
     let mut delta = FrameDelta::with_capacity(CAP);
     let mut pending = Pending::new();
@@ -589,32 +579,21 @@ impl Component for NestedScrollScreen {
 #[test]
 fn nested_scroll_containers_wheel_clamping_axis_routing_and_trackpad_momentum() {
     let (cfg, _) = text_config();
-    let mut phases = Phases::new(
-        cfg,
-        || {},
-        Root::new(NestedScrollScreen {
-            outer: None,
-            inner_v: None,
-            inner_h: None,
-        }),
-    );
-    phases.set_viewport(320, 240, 1.0);
-    install_theme::<NestedScrollScreen>(&mut phases);
-    let (outer_st, vert_inner, horiz_inner) = {
-        let mut lease = phases.lease();
+    let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
+    unrooted.set_viewport(320, 240, 1.0);
+    let (themes, outer_st, vert_inner, horiz_inner) = {
+        let mut lease = unrooted.lease();
+        let themes = THEME.install(&mut lease);
         let outer = lease.insert_state(ScrollState::new);
         let inner_v = lease.insert_state(ScrollState::new);
         let inner_h = lease.insert_state(ScrollState::new);
-        let root = lease.root();
-        let comp = &mut lease
-            .body_mut::<Root<NestedScrollScreen>>(root)
-            .unwrap()
-            .component;
-        comp.outer = Some(outer);
-        comp.inner_v = Some(inner_v);
-        comp.inner_h = Some(inner_h);
-        (outer, inner_v, inner_h)
+        (themes, outer, inner_v, inner_h)
     };
+    let mut phases = unrooted.root(themes.root(NestedScrollScreen {
+        outer: Some(outer_st),
+        inner_v: Some(vert_inner),
+        inner_h: Some(horiz_inner),
+    }));
     let mut delta = FrameDelta::with_capacity(CAP);
     let mut pending = Pending::new();
     step_frame(&mut phases, &mut delta, true);
@@ -767,18 +746,11 @@ impl Component for PlantedScrollScreen {
 #[test]
 fn scroll_chassis_has_zero_literal_colours_plus_planted_control() {
     let (cfg, style) = text_config();
-    let mut phases = Phases::new(
-        cfg,
-        || {},
-        Root::new(ChromeScrollScreen {
-            states: None,
-            style,
-        }),
-    );
-    phases.set_viewport(240, 460, 1.0);
-    install_theme::<ChromeScrollScreen>(&mut phases);
-    {
-        let mut lease = phases.lease();
+    let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
+    unrooted.set_viewport(240, 460, 1.0);
+    let (themes, states) = {
+        let mut lease = unrooted.lease();
+        let themes = THEME.install(&mut lease);
         let states = [
             lease.insert_state(|cx| ScrollState::at(cx, 20.0, 40.0)),
             lease.insert_state(|cx| ScrollState::at(cx, 20.0, 40.0)),
@@ -786,13 +758,12 @@ fn scroll_chassis_has_zero_literal_colours_plus_planted_control() {
             lease.insert_state(|cx| ScrollState::at(cx, 20.0, 40.0)),
             lease.insert_state(|cx| ScrollState::at(cx, 0.0, 0.0)),
         ];
-        let root = lease.root();
-        lease
-            .body_mut::<Root<ChromeScrollScreen>>(root)
-            .unwrap()
-            .component
-            .states = Some(states);
-    }
+        (themes, states)
+    };
+    let mut phases = unrooted.root(themes.root(ChromeScrollScreen {
+        states: Some(states),
+        style,
+    }));
 
     let mut delta = FrameDelta::with_capacity(CAP);
     step_frame(&mut phases, &mut delta, true);
@@ -916,33 +887,23 @@ fn snap_scroll_frame(
 #[test]
 fn scroll_f398_scale_invariance_two_to_one_to_two_and_resize_clamping() {
     let (cfg, style) = text_config();
-    let mut phases = Phases::new(
-        cfg,
-        || {},
-        Root::new(ScaleScrollScreen {
-            scroll: None,
-            resize: None,
-            style,
-        }),
-    );
-    phases.set_viewport(600, 500, 2.0);
-    install_theme::<ScaleScrollScreen>(&mut phases);
-    let (scroll_st, resize_st) = {
-        let mut lease = phases.lease();
+    let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
+    unrooted.set_viewport(600, 500, 2.0);
+    let (themes, scroll_st, resize_st) = {
+        let mut lease = unrooted.lease();
+        let themes = THEME.install(&mut lease);
         let scroll_st = lease.insert_state(|cx| ScrollState::at(cx, 0.0, 120.5));
         let resize_st = lease.insert_state(|cx| ResizeState {
             viewport_h: cx.local(150.0),
             content_h: cx.local(500.0),
         });
-        let root = lease.root();
-        let comp = &mut lease
-            .body_mut::<Root<ScaleScrollScreen>>(root)
-            .unwrap()
-            .component;
-        comp.scroll = Some(scroll_st);
-        comp.resize = Some(resize_st);
-        (scroll_st, resize_st)
+        (themes, scroll_st, resize_st)
     };
+    let mut phases = unrooted.root(themes.root(ScaleScrollScreen {
+        scroll: Some(scroll_st),
+        resize: Some(resize_st),
+        style,
+    }));
 
     let mut delta = FrameDelta::with_capacity(CAP);
     step_frame(&mut phases, &mut delta, true);
@@ -1245,23 +1206,11 @@ struct WorldParams {
 
 fn build_fresh_world(p: WorldParams) -> FullWorldSnap {
     let (cfg, style) = text_config();
-    let mut phases = Phases::new(
-        cfg,
-        || {},
-        Root::new(OracleScrollScreen {
-            scroll: None,
-            model: None,
-            style,
-        }),
-    );
-    phases.set_viewport(320, 220, 2.0);
-    let (themes, slate, teal, alt) = {
-        let mut lease = phases.lease();
+    let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
+    unrooted.set_viewport(320, 220, 2.0);
+    let (themes, slate, teal, alt, scroll, model) = {
+        let mut lease = unrooted.lease();
         let themes = THEME.install(&mut lease);
-        assert!(Root::<OracleScrollScreen>::set_look(
-            &mut lease,
-            themes.look()
-        ));
         let slate = themes.add_scheme(&mut lease, SLATE);
         let teal = themes.add_palette(&mut lease, TEAL);
         let alt = themes.add_feel(&mut lease, &ALT_FEEL);
@@ -1272,15 +1221,13 @@ fn build_fresh_world(p: WorldParams) -> FullWorldSnap {
             content_h: cx.local(p.content_h),
             show_tall: cx.local(p.show_tall),
         });
-        let root = lease.root();
-        let comp = &mut lease
-            .body_mut::<Root<OracleScrollScreen>>(root)
-            .unwrap()
-            .component;
-        comp.scroll = Some(scroll);
-        comp.model = Some(model);
-        (themes, slate, teal, alt)
+        (themes, slate, teal, alt, scroll, model)
     };
+    let mut phases = unrooted.root(themes.root(OracleScrollScreen {
+        scroll: Some(scroll),
+        model: Some(model),
+        style,
+    }));
     if p.scheme == 1 {
         themes.set_scheme(&mut phases.lease(), slate);
     }
@@ -1399,23 +1346,11 @@ const ORACLE_STEPS: [WorldParams; 9] = [
 #[test]
 fn scroll_incremental_equals_fresh_oracle() {
     let (cfg, style) = text_config();
-    let mut phases = Phases::new(
-        cfg,
-        || {},
-        Root::new(OracleScrollScreen {
-            scroll: None,
-            model: None,
-            style,
-        }),
-    );
-    phases.set_viewport(320, 220, 2.0);
+    let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
+    unrooted.set_viewport(320, 220, 2.0);
     let (themes, slate, teal, alt, scroll_st, model_st) = {
-        let mut lease = phases.lease();
+        let mut lease = unrooted.lease();
         let themes = THEME.install(&mut lease);
-        assert!(Root::<OracleScrollScreen>::set_look(
-            &mut lease,
-            themes.look()
-        ));
         let slate = themes.add_scheme(&mut lease, SLATE);
         let teal = themes.add_palette(&mut lease, TEAL);
         let alt = themes.add_feel(&mut lease, &ALT_FEEL);
@@ -1426,15 +1361,13 @@ fn scroll_incremental_equals_fresh_oracle() {
             content_h: cx.local(400.0),
             show_tall: cx.local(false),
         });
-        let root = lease.root();
-        let comp = &mut lease
-            .body_mut::<Root<OracleScrollScreen>>(root)
-            .unwrap()
-            .component;
-        comp.scroll = Some(scroll);
-        comp.model = Some(model);
         (themes, slate, teal, alt, scroll, model)
     };
+    let mut phases = unrooted.root(themes.root(OracleScrollScreen {
+        scroll: Some(scroll_st),
+        model: Some(model_st),
+        style,
+    }));
     let mut delta = FrameDelta::with_capacity(CAP);
     let mut rows = RowMirror::default();
     step_frame(&mut phases, &mut delta, true);
@@ -1519,33 +1452,23 @@ impl Component for ZeroVpScreen {
 #[test]
 fn zero_size_viewport_hides_content_and_recovers_on_resize() {
     let (cfg, style) = text_config();
-    let mut phases = Phases::new(
-        cfg,
-        || {},
-        Root::new(ZeroVpScreen {
-            scroll: None,
-            model: None,
-            style,
-        }),
-    );
-    phases.set_viewport(300, 200, 1.0);
-    install_theme::<ZeroVpScreen>(&mut phases);
-    let (scroll_st, model_st) = {
-        let mut lease = phases.lease();
+    let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
+    unrooted.set_viewport(300, 200, 1.0);
+    let (themes, scroll_st, model_st) = {
+        let mut lease = unrooted.lease();
+        let themes = THEME.install(&mut lease);
         let scroll = lease.insert_state(|cx| ScrollState::at(cx, 0.0, 100.0));
         let model = lease.insert_state(|cx| ZeroVpModel {
             vp_w: cx.local(220.0),
             vp_h: cx.local(0.0),
         });
-        let root = lease.root();
-        let comp = &mut lease
-            .body_mut::<Root<ZeroVpScreen>>(root)
-            .unwrap()
-            .component;
-        comp.scroll = Some(scroll);
-        comp.model = Some(model);
-        (scroll, model)
+        (themes, scroll, model)
     };
+    let mut phases = unrooted.root(themes.root(ZeroVpScreen {
+        scroll: Some(scroll_st),
+        model: Some(model_st),
+        style,
+    }));
     let mut delta = FrameDelta::with_capacity(CAP);
     let mut rows = RowMirror::default();
 
@@ -1658,18 +1581,11 @@ fn mount_two_child(
     RowMirror,
 ) {
     let (cfg, _) = text_config();
-    let mut phases = Phases::new(
-        cfg,
-        || {},
-        Root::new(TwoChildScrollScreen {
-            scroll: None,
-            model: None,
-        }),
-    );
-    phases.set_viewport(300, 200, 1.0);
-    install_theme::<TwoChildScrollScreen>(&mut phases);
-    let (scroll, model) = {
-        let mut lease = phases.lease();
+    let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
+    unrooted.set_viewport(300, 200, 1.0);
+    let (themes, scroll, model) = {
+        let mut lease = unrooted.lease();
+        let themes = THEME.install(&mut lease);
         let scroll = lease.insert_state(|cx| ScrollState::at(cx, 0.0, offset_y));
         let model = lease.insert_state(|cx| TwoChildModel {
             show_tall: cx.local(show_tall),
@@ -1677,15 +1593,12 @@ fn mount_two_child(
             tall_h: cx.local(tall_h),
             short_h: cx.local(short_h),
         });
-        let root = lease.root();
-        let comp = &mut lease
-            .body_mut::<Root<TwoChildScrollScreen>>(root)
-            .unwrap()
-            .component;
-        comp.scroll = Some(scroll);
-        comp.model = Some(model);
-        (scroll, model)
+        (themes, scroll, model)
     };
+    let mut phases = unrooted.root(themes.root(TwoChildScrollScreen {
+        scroll: Some(scroll),
+        model: Some(model),
+    }));
     let mut delta = FrameDelta::with_capacity(CAP);
     let mut rows = RowMirror::default();
     step_frame(&mut phases, &mut delta, true);
@@ -1852,18 +1765,11 @@ fn extent_write_defers_nothing() {
     assert!(cfg.strict_phase_writes);
     cfg.nodes = 256;
     cfg.rows = 64;
-    let mut phases = Phases::new(
-        cfg,
-        || {},
-        Root::new(TwoChildScrollScreen {
-            scroll: None,
-            model: None,
-        }),
-    );
-    phases.set_viewport(300, 200, 1.0);
-    install_theme::<TwoChildScrollScreen>(&mut phases);
-    let (scroll_st, model_st) = {
-        let mut lease = phases.lease();
+    let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
+    unrooted.set_viewport(300, 200, 1.0);
+    let (themes, scroll_st, model_st) = {
+        let mut lease = unrooted.lease();
+        let themes = THEME.install(&mut lease);
         let scroll = lease.insert_state(|cx| ScrollState::at(cx, 0.0, 400.0));
         let model = lease.insert_state(|cx| TwoChildModel {
             show_tall: cx.local(true),
@@ -1871,15 +1777,12 @@ fn extent_write_defers_nothing() {
             tall_h: cx.local(1_000.0),
             short_h: cx.local(100.0),
         });
-        let root = lease.root();
-        let comp = &mut lease
-            .body_mut::<Root<TwoChildScrollScreen>>(root)
-            .unwrap()
-            .component;
-        comp.scroll = Some(scroll);
-        comp.model = Some(model);
-        (scroll, model)
+        (themes, scroll, model)
     };
+    let mut phases = unrooted.root(themes.root(TwoChildScrollScreen {
+        scroll: Some(scroll_st),
+        model: Some(model_st),
+    }));
     let mut delta = FrameDelta::with_capacity(CAP);
     let (_, f0) = step_frame_full(&mut phases, &mut delta, true);
     assert_eq!(f0.deferred, 0);
@@ -2107,7 +2010,7 @@ impl Component for BarContentScreen {
         let content_h = *rd.local(&m.content_h);
         let scrollbar = *rd.local(&m.scrollbar);
         // Outer 228x148 with Bay chassis (4 pt R7 inset) gives an inner port
-        // of exactly 220x140 (track_len = 136 pt under Feel::RUBBER).
+        // of exactly 220x140 (track_len = 136 pt under &kui_widgets::probe::FEEL).
         ui.sized(SizedBox::fixed(Size::new(228.0, 148.0)), |ui| {
             ui.scroll(
                 Scroll::new(scroll)
@@ -2135,37 +2038,23 @@ fn mount_bar_content(
     RowMirror,
 ) {
     let (cfg, _) = text_config();
-    let mut phases = Phases::new(
-        cfg,
-        || {},
-        Root::new(BarContentScreen {
-            scroll: None,
-            model: None,
-        }),
-    );
-    phases.set_viewport(320, 220, 1.0);
+    let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
+    unrooted.set_viewport(320, 220, 1.0);
     let (themes, alt, scroll, model) = {
-        let mut lease = phases.lease();
+        let mut lease = unrooted.lease();
         let themes = THEME.install(&mut lease);
-        assert!(Root::<BarContentScreen>::set_look(
-            &mut lease,
-            themes.look()
-        ));
         let alt = themes.add_feel(&mut lease, &ALT_FEEL);
         let scroll = lease.insert_state(|cx| ScrollState::at(cx, 0.0, offset_y));
         let model = lease.insert_state(|cx| BarContentModel {
             content_h: cx.local(content_h),
             scrollbar: cx.local(scrollbar),
         });
-        let root = lease.root();
-        let comp = &mut lease
-            .body_mut::<Root<BarContentScreen>>(root)
-            .unwrap()
-            .component;
-        comp.scroll = Some(scroll);
-        comp.model = Some(model);
         (themes, alt, scroll, model)
     };
+    let mut phases = unrooted.root(themes.root(BarContentScreen {
+        scroll: Some(scroll),
+        model: Some(model),
+    }));
     if use_alt_feel {
         themes.set_feel(&mut phases.lease(), alt);
     }
@@ -2239,7 +2128,7 @@ fn thumb_follows_content_alone() {
         "content-only resize with scrollbar must match fresh mount"
     );
 
-    // Growing further (560 -> 1000) clamps thumb length to Feel::RUBBER.min_thumb (24.0).
+    // Growing further (560 -> 1000) clamps thumb length to kui_widgets::probe::FEEL.min_thumb (24.0).
     phases
         .lease()
         .update(model_st, |m, marks| m.content_h.set(marks, 1_000.0));
@@ -2394,34 +2283,24 @@ impl Body for PointerBarControlRoot {
 #[test]
 fn wheel_over_the_strip_scrolls_and_content_under_strip_is_clickable() {
     let (cfg, style) = text_config();
-    let mut phases = Phases::new(
-        cfg,
-        || {},
-        Root::new(StripHitScreen {
-            scroll: None,
-            clicks: None,
-            style,
-        }),
-    );
-    phases.set_viewport(240, 180, 1.0);
-    install_theme::<StripHitScreen>(&mut phases);
-    let (scroll_st, click_st) = {
-        let mut lease = phases.lease();
+    let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
+    unrooted.set_viewport(240, 180, 1.0);
+    let (themes, scroll_st, click_st) = {
+        let mut lease = unrooted.lease();
+        let themes = THEME.install(&mut lease);
         let scroll = lease.insert_state(ScrollState::new);
         let clicks = lease.insert_state(|cx| ListClickState {
             last_clicked: cx.local(None),
             total_clicks: cx.local(0),
             toggled_row: cx.local(None),
         });
-        let root = lease.root();
-        let comp = &mut lease
-            .body_mut::<Root<StripHitScreen>>(root)
-            .unwrap()
-            .component;
-        comp.scroll = Some(scroll);
-        comp.clicks = Some(clicks);
-        (scroll, clicks)
+        (themes, scroll, clicks)
     };
+    let mut phases = unrooted.root(themes.root(StripHitScreen {
+        scroll: Some(scroll_st),
+        clicks: Some(click_st),
+        style,
+    }));
     let mut delta = FrameDelta::with_capacity(CAP);
     let mut pending = Pending::new();
     let mut rows = RowMirror::default();

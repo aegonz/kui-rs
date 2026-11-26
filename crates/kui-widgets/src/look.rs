@@ -319,11 +319,12 @@ impl<'a> WidgetInput<'a> for CursorCx<'a> {
 /// bundle additions remain backwards-compatible:
 ///
 /// ```compile_fail
-/// use kui_widgets::{Feel, Palette, Scheme, Theme};
+/// use kui_widgets::probe;
+/// use kui_widgets::Theme;
 /// let _ = Theme {
-///     scheme: Scheme::DARK_TITANIUM,
-///     palette: Palette::PERSIMMON,
-///     feel: &Feel::RUBBER,
+///     scheme: probe::SCHEME,
+///     palette: probe::PALETTE,
+///     feel: &probe::FEEL,
 /// };
 /// ```
 #[derive(Debug, Clone, Copy)]

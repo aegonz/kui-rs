@@ -19,12 +19,12 @@ use std::sync::{Arc, OnceLock};
 use kui::prelude::*;
 
 /// The window's theme: Dark Titanium chrome, Persimmon accent, Soft Rubber feel.
-pub const THEME: Theme = Theme::new(Scheme::DARK_TITANIUM, Palette::PERSIMMON, Feel::RUBBER);
+pub const THEME: Theme = Theme::new(DARK_TITANIUM, PERSIMMON, &RUBBER);
 
 /// The deck: the window's ground, under every widget (w-design §6's
-/// elevation 0), derived directly from [`Scheme::DARK_TITANIUM`]'s
+/// elevation 0), derived directly from [`DARK_TITANIUM`]'s
 /// [`Token::Bg`] layer background.
-pub const DECK: Color = Scheme::DARK_TITANIUM.layer_background();
+pub const DECK: Color = DARK_TITANIUM.layer_background();
 
 /// Number of keyed label rows inside the scrolling list.
 pub const LIST_COUNT: u32 = 1_000;

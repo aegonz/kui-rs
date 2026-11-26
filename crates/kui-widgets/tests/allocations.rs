@@ -27,8 +27,8 @@ use kui_widgets::ab::{BuilderLoad, KEYS, ThemeLoad, ThemeStep};
 use kui_widgets::feel::Recipe;
 use kui_widgets::theme::Srgb;
 use kui_widgets::{
-    Component, Feel, FeelId, Finish, Look, Palette, PaletteId, Part, Root, Scheme, SchemeId, Theme,
-    Themes, Token, Ui, Widget,
+    Component, Feel, FeelId, Finish, Look, PaletteId, Part, Root, SchemeId, Themes, Token, Ui,
+    Widget,
 };
 
 #[global_allocator]
@@ -124,19 +124,13 @@ fn a_warm_build_allocates_nothing() {
         rows: 64,
         ..Config::default()
     };
-    let mut phases = Phases::new(config, || {}, Root::new(Screen(None)));
-    phases.set_viewport(800, 800, 2.0);
-    let mut lease = phases.lease();
-    let st = lease.insert_state(|cx| Model {
+    let mut unrooted = Phases::unrooted(config, || {}, |_| {});
+    unrooted.set_viewport(800, 800, 2.0);
+    let st = unrooted.lease().insert_state(|cx| Model {
         tick: cx.local(0),
         ids: cx.local((0..64).map(|id| id * 10).collect()),
     });
-    let root = lease.root();
-    lease
-        .body_mut::<Root<Screen>>(root)
-        .expect("the root")
-        .component
-        .0 = Some(st);
+    let mut phases = unrooted.root(Root::new(Screen(Some(st))));
     let mut delta = FrameDelta::with_capacity(DELTA);
     let mut frame = |phases: &mut Phases| -> (u64, Visits) {
         let before = phases.visits();
@@ -186,12 +180,13 @@ fn a_warm_build_allocates_nothing() {
 /// Soft Rubber's neutral key with squarer corners.
 static SQUARE_KEY: Recipe = Recipe {
     radius: kui_core::paint::CornerRadii::all(4.0),
-    ..*Feel::RUBBER.recipe(Part::Key, Finish::Neutral)
+    ..*kui_widgets::probe::FEEL.recipe(Part::Key, Finish::Neutral)
 };
 /// Soft Rubber but its neutral key.
-static SQUARE: Feel = Feel::RUBBER
-    .derive("square")
-    .with(Part::Key, Finish::Neutral, &SQUARE_KEY);
+static SQUARE: Feel =
+    kui_widgets::probe::FEEL
+        .derive("square")
+        .with(Part::Key, Finish::Neutral, &SQUARE_KEY);
 
 /// What [`switches`] switches between.
 #[derive(Clone, Copy)]
@@ -233,16 +228,16 @@ fn switches(w: &mut Window, r: Registered) -> u64 {
 
 #[test]
 fn a_warm_theme_switch_allocates_nothing() {
-    let theme = Theme::new(Scheme::DARK_TITANIUM, Palette::PERSIMMON, Feel::RUBBER);
+    let theme = kui_widgets::probe::THEME;
     let keys: Vec<Spec> = (0..5).map(Spec::new).collect();
     let mut w = Window::new(&theme, &keys, &[], 1.0);
     let themes = w.themes();
     let r = {
         let mut lease = w.phases.lease();
-        let slate = Scheme::DARK_TITANIUM
+        let slate = kui_widgets::probe::SCHEME
             .derive("slate")
             .with(Token::Bg, Srgb::hex(0x20_24_2a));
-        let teal = Palette::PERSIMMON
+        let teal = kui_widgets::probe::PALETTE
             .derive("teal")
             .with(Token::Accent, Srgb::hex(0x00_99_88));
         let ink = themes.fixed_accent(&mut lease, None, Some(SchemeId::INSTALLED));

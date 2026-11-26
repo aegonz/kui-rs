@@ -80,6 +80,7 @@ const CORE_FORBIDDEN: &[&str] = &[
     "kui",
     "kui-proofs",
     "kui-reference",
+    "kui-theme-rubber",
     "kui-widgets",
 ];
 
@@ -95,12 +96,26 @@ const HOST_FORBIDDEN: &[&str] = &[
     "kui",
     "kui-proofs",
     "kui-reference",
+    "kui-theme-rubber",
     "kui-widgets",
 ];
 
-/// The facade's direct normal dependencies: exactly these, all KUI crates,
-/// since it only re-exports them.
+/// The facade's direct normal dependencies under all features (including the
+/// default-on `default-theme` feature): exactly these, all KUI crates, since
+/// it only re-exports them.
 const FACADE_DIRECT: &[&str] = &[
+    "kui-app",
+    "kui-core",
+    "kui-records",
+    "kui-text",
+    "kui-theme-rubber",
+    "kui-types",
+    "kui-widgets",
+];
+
+/// The facade's direct normal dependencies when `default-theme` is turned off
+/// (`--no-default-features`).
+const FACADE_DIRECT_NO_DEFAULT: &[&str] = &[
     "kui-app",
     "kui-core",
     "kui-records",
@@ -112,6 +127,16 @@ const FACADE_DIRECT: &[&str] = &[
 /// The KUI crates `kui-widgets`' closure may reach: the core and the
 /// crates the core may reach.
 const WIDGETS_ALLOWED: &[&str] = &["kui-core", "kui-records", "kui-text", "kui-types"];
+
+/// The KUI crates `kui-theme-rubber`'s closure may reach: widgets and the core
+/// closure (never GPU, host, app, or facade).
+const THEME_RUBBER_ALLOWED: &[&str] = &[
+    "kui-core",
+    "kui-records",
+    "kui-text",
+    "kui-types",
+    "kui-widgets",
+];
 
 /// Each leaf crate and the KUI crates its closure may reach.
 const LEAVES: &[(&str, &[&str])] = &[
@@ -166,7 +191,8 @@ const RENDERERS: &[(&str, &[&str])] = &[
             "kui-app",
             // The `widgets/` workloads' frames and the feel switch's render
             // scene (ADR-055, theme-design.md §5): the bench measures the
-            // widgets, which kui-render does not reach.
+            // widgets and Soft Rubber look, which kui-render does not reach.
+            "kui-theme-rubber",
             "kui-widgets",
         ],
     ),
@@ -344,6 +370,9 @@ fn the_host_reaches_no_core_crate() {
 
 /// The control: the facade reaches the host and the renderer through
 /// kui-app, as kui-app does, so a walk that stopped short fails here.
+/// Turning off default features (`--no-default-features`) drops
+/// `kui-theme-rubber` cleanly so an app that brings its own theme does not
+/// pull in the default look.
 #[test]
 fn the_facade_depends_on_exactly_the_crates_it_joins() {
     let graph = graph();
@@ -358,6 +387,114 @@ fn the_facade_depends_on_exactly_the_crates_it_joins() {
         names.contains("kui-host") && names.contains("kui-render"),
         "{names:?}"
     );
+
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.toml");
+    let tree_for = |extra: &[&str]| -> BTreeSet<String> {
+        let output = Command::new(&cargo)
+            .args([
+                "tree",
+                "--offline",
+                "--manifest-path",
+                manifest.to_str().expect("utf-8 manifest path"),
+                "-p",
+                "kui",
+                "-e",
+                "normal",
+                "--depth",
+                "1",
+                "--prefix",
+                "none",
+            ])
+            .args(extra)
+            .output()
+            .expect("run cargo tree on kui");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| line.split_whitespace().next())
+            .filter(|&pkg| pkg != "kui")
+            .map(str::to_owned)
+            .collect()
+    };
+    let with_default = tree_for(&[]);
+    assert_eq!(
+        with_default, listed,
+        "control: kui default features must include kui-theme-rubber"
+    );
+    let no_default = tree_for(&["--no-default-features"]);
+    let no_default_listed: BTreeSet<String> = FACADE_DIRECT_NO_DEFAULT
+        .iter()
+        .map(|&n| n.to_owned())
+        .collect();
+    assert_eq!(
+        no_default, no_default_listed,
+        "kui --no-default-features must omit kui-theme-rubber while keeping core crates"
+    );
+    assert!(
+        !no_default.contains("kui-theme-rubber"),
+        "kui --no-default-features must not reach kui-theme-rubber"
+    );
+}
+
+/// `kui-theme-rubber` (owner ruling 2026-11-25) reaches only `kui-widgets` and
+/// the core closure (`THEME_RUBBER_ALLOWED`), reaches no GPU, window, host, or
+/// app crate, stays `publish = false`, and `kui-widgets` never depends on it
+/// (even as a dev-dependency, which would duplicate widget types in unit tests).
+#[test]
+fn kui_theme_rubber_reaches_only_widgets_and_core_closure() {
+    let graph = graph();
+    let names = reached(graph, "kui-theme-rubber");
+    assert!(
+        names.contains("kui-widgets") && names.contains("kui-core"),
+        "control: kui-theme-rubber must reach kui-widgets and kui-core: {names:?}"
+    );
+    let gpu: Vec<String> = names.iter().filter(|n| gpu_or_window(n)).cloned().collect();
+    let forbidden: Vec<String> = CORE_FORBIDDEN
+        .iter()
+        .copied()
+        .filter(|&c| c != "kui-widgets" && c != "kui-theme-rubber" && names.contains(c))
+        .map(str::to_owned)
+        .collect();
+    let outside = kui_outside(graph, &names, THEME_RUBBER_ALLOWED);
+    assert!(
+        gpu.is_empty() && forbidden.is_empty() && outside.is_empty(),
+        "kui-theme-rubber reached forbidden crates: gpu={gpu:?} forbidden={forbidden:?} outside={outside:?}"
+    );
+
+    let rubber_id = id_of(graph, "kui-theme-rubber");
+    let widgets_id = id_of(graph, "kui-widgets");
+    let mut rubber_pkg = None;
+    let mut widgets_pkg = None;
+    for package in metadata()["packages"].as_array().expect("packages") {
+        let id = package["id"].as_str().expect("id");
+        if id == rubber_id {
+            rubber_pkg = Some(package);
+        } else if id == widgets_id {
+            widgets_pkg = Some(package);
+        }
+    }
+    let rubber_pkg = rubber_pkg.expect("kui-theme-rubber package in metadata");
+    assert_eq!(
+        rubber_pkg["publish"].as_array().map(Vec::as_slice),
+        Some(&[][..]),
+        "kui-theme-rubber must stay publish = false"
+    );
+    let widgets_pkg = widgets_pkg.expect("kui-widgets package in metadata");
+    for dep in widgets_pkg["dependencies"]
+        .as_array()
+        .expect("dependencies")
+    {
+        assert_ne!(
+            dep["name"].as_str(),
+            Some("kui-theme-rubber"),
+            "kui-widgets must not depend on kui-theme-rubber (not even dev): {dep}"
+        );
+    }
 }
 
 /// kui-reference's KUI dependencies by kind, read from the manifests (the
@@ -431,8 +568,8 @@ fn the_app_reaches_widgets_as_a_dev_dependency_only() {
     let graph = graph();
     let normal = reached(graph, "kui-app");
     assert!(
-        !normal.contains("kui-widgets"),
-        "kui-app reaches kui-widgets over normal edges: {normal:?}"
+        !normal.contains("kui-widgets") && !normal.contains("kui-theme-rubber"),
+        "kui-app reaches widgets/theme over normal edges: {normal:?}"
     );
     let app_id = id_of(graph, "kui-app");
     let app = metadata()["packages"]
@@ -441,18 +578,20 @@ fn the_app_reaches_widgets_as_a_dev_dependency_only() {
         .iter()
         .find(|p| p["id"].as_str() == Some(app_id))
         .expect("kui-app package");
-    let kinds: BTreeSet<&str> = app["dependencies"]
-        .as_array()
-        .expect("dependencies")
-        .iter()
-        .filter(|d| d["name"].as_str() == Some("kui-widgets"))
-        .map(|d| d["kind"].as_str().unwrap_or("normal"))
-        .collect();
-    assert_eq!(
-        kinds,
-        BTreeSet::from(["dev"]),
-        "kui-app's kui-widgets dependency must be dev-only (F-397): {kinds:?}"
-    );
+    for crate_name in ["kui-widgets", "kui-theme-rubber"] {
+        let kinds: BTreeSet<&str> = app["dependencies"]
+            .as_array()
+            .expect("dependencies")
+            .iter()
+            .filter(|d| d["name"].as_str() == Some(crate_name))
+            .map(|d| d["kind"].as_str().unwrap_or("normal"))
+            .collect();
+        assert_eq!(
+            kinds,
+            BTreeSet::from(["dev"]),
+            "kui-app's {crate_name} dependency must be dev-only (F-397): {kinds:?}"
+        );
+    }
 }
 
 /// `kui-proofs` (F-397) is an unpublishable leaf proof package with normal
@@ -466,8 +605,10 @@ fn kui_proofs_builds_without_testing_or_mutants_and_reaches_no_facade() {
     let proofs_id = id_of(graph, "kui-proofs");
     let reached_names = reached(graph, "kui-proofs");
     assert!(
-        reached_names.contains("kui-app") && reached_names.contains("kui-widgets"),
-        "control: kui-proofs must reach kui-app and kui-widgets: {reached_names:?}"
+        reached_names.contains("kui-app")
+            && reached_names.contains("kui-widgets")
+            && reached_names.contains("kui-theme-rubber"),
+        "control: kui-proofs must reach kui-app, kui-widgets, and kui-theme-rubber: {reached_names:?}"
     );
     for forbidden in ["kui", "kui-oracle", "kui-reference", "kui-render-bench"] {
         assert!(
@@ -848,6 +989,65 @@ fn reference_and_examples_avoid_post_mount_root_patching() {
     assert!(
         offenders.is_empty(),
         "reference app or examples still patch the root post-mount:\n{}",
+        offenders.join("\n")
+    );
+}
+
+/// Named look identifiers forbidden inside `crates/kui-widgets/src/` once the
+/// Soft Rubber look lives in its own `kui-theme-rubber` crate (owner ruling
+/// 2026-11-25).
+const FORBIDDEN_WIDGETS_LOOKS: &[&str] = &["DARK_TITANIUM", "PERSIMMON", "RUBBER"];
+
+fn find_forbidden_widgets_looks(source: &str) -> Vec<(usize, &'static str)> {
+    let mut hits = Vec::new();
+    for (idx, line) in source.lines().enumerate() {
+        for &pat in FORBIDDEN_WIDGETS_LOOKS {
+            if line.contains(pat) {
+                hits.push((idx + 1, pat));
+            }
+        }
+    }
+    hits
+}
+
+#[test]
+fn kui_widgets_holds_no_named_rubber_look() {
+    // Positive controls: the scanner catches every forbidden named look.
+    assert_eq!(
+        find_forbidden_widgets_looks("pub const DARK_TITANIUM: Scheme = ...;"),
+        vec![(1, "DARK_TITANIUM")]
+    );
+    assert_eq!(
+        find_forbidden_widgets_looks("pub const PERSIMMON: Palette = ...;"),
+        vec![(1, "PERSIMMON")]
+    );
+    assert_eq!(
+        find_forbidden_widgets_looks("pub static RUBBER: Feel = ...;"),
+        vec![(1, "RUBBER")]
+    );
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let widgets_src = root.join("crates/kui-widgets/src");
+    let mut files = Vec::new();
+    collect_rs_files(&widgets_src, &mut files);
+    files.sort();
+    assert!(
+        files.len() >= 12,
+        "expected >= 12 source files in crates/kui-widgets/src, found {}",
+        files.len()
+    );
+
+    let mut offenders = Vec::new();
+    for file in &files {
+        let src = std::fs::read_to_string(file).expect("read widgets source file");
+        for (line, pat) in find_forbidden_widgets_looks(&src) {
+            let rel = file.strip_prefix(&root).unwrap_or(file);
+            offenders.push(format!("{}:{line}: forbidden `{pat}`", rel.display()));
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "crates/kui-widgets/src/ must hold no named Soft Rubber look:\n{}",
         offenders.join("\n")
     );
 }

@@ -24,30 +24,29 @@ use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextStyle};
 use kui_widgets::feel::Recipe;
 use kui_widgets::theme::Srgb;
 use kui_widgets::{
-    Button, Component, Elevation, Feel, FeelId, Finish, Label, Palette, PaletteId, Part, Root,
-    Scheme, SchemeId, Scroll, ScrollBarBody, ScrollPortBody, ScrollState, Theme, Themes, Toggle,
-    Token, Ui,
+    Button, Component, Elevation, Feel, FeelId, Finish, Label, Palette, PaletteId, Part, Scheme,
+    SchemeId, Scroll, ScrollBarBody, ScrollPortBody, ScrollState, Theme, Themes, Toggle, Token, Ui,
 };
 
 #[global_allocator]
 static ALLOC: Counting = Counting::untagged();
 
 const LABELS: usize = 1_000;
-const THEME: Theme = Theme::new(Scheme::DARK_TITANIUM, Palette::PERSIMMON, Feel::RUBBER);
+const THEME: Theme = kui_widgets::probe::THEME;
 
-const SLATE: Scheme = Scheme::DARK_TITANIUM
+const SLATE: Scheme = kui_widgets::probe::SCHEME
     .derive("scroll alloc slate")
     .with(Token::Bay, Srgb::hex(0x13_17_1e));
 
-const TEAL: Palette = Palette::PERSIMMON
+const TEAL: Palette = kui_widgets::probe::PALETTE
     .derive("scroll alloc teal")
     .with(Token::Accent, Srgb::hex(0x00_aa_99));
 
 static ALT_BAY: Recipe = Recipe {
     radius: kui_core::paint::CornerRadii::all(10.0),
-    ..*Feel::RUBBER.recipe(Part::Bay, Finish::Neutral)
+    ..*kui_widgets::probe::FEEL.recipe(Part::Bay, Finish::Neutral)
 };
-static ALT_FEEL: Feel = Feel::RUBBER
+static ALT_FEEL: Feel = kui_widgets::probe::FEEL
     .derive("scroll alloc alt")
     .part(Part::Bay, &ALT_BAY);
 
@@ -204,24 +203,11 @@ impl Rig {
             ..Config::default()
         }
         .with_text(TextConfig::new(library(), declared));
-        let mut phases = Phases::new(
-            cfg,
-            || {},
-            Root::new(ThousandRowScreen {
-                scroll: None,
-                app: None,
-                style,
-                scrollbar,
-            }),
-        );
-        phases.set_viewport(640, 560, 2.0);
+        let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
+        unrooted.set_viewport(640, 560, 2.0);
         let (scroll, app, themes, slate, teal, alt) = {
-            let mut lease = phases.lease();
+            let mut lease = unrooted.lease();
             let themes = THEME.install(&mut lease);
-            assert!(Root::<ThousandRowScreen>::set_look(
-                &mut lease,
-                themes.look()
-            ));
             let slate = themes.add_scheme(&mut lease, SLATE);
             let teal = themes.add_palette(&mut lease, TEAL);
             let alt = themes.add_feel(&mut lease, &ALT_FEEL);
@@ -231,15 +217,14 @@ impl Rig {
                 checked: cx.local(false),
                 viewport_h: cx.local(200.0),
             });
-            let root = lease.root();
-            let comp = &mut lease
-                .body_mut::<Root<ThousandRowScreen>>(root)
-                .unwrap()
-                .component;
-            comp.scroll = Some(scroll);
-            comp.app = Some(app);
             (scroll, app, themes, slate, teal, alt)
         };
+        let phases = unrooted.root(themes.root(ThousandRowScreen {
+            scroll: Some(scroll),
+            app: Some(app),
+            style,
+            scrollbar,
+        }));
         Self {
             phases,
             delta: FrameDelta::with_capacity(CAP),

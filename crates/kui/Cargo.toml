@@ -14,6 +14,9 @@ publish.workspace = true
 workspace = true
 
 [features]
+default = ["default-theme"]
+# Soft Rubber default theme bundle (`kui::theme_rubber` + prelude re-exports).
+default-theme = ["dep:kui-theme-rubber"]
 # kui-app's headless harness, as `kui::testing`.
 testing = ["kui-app/testing"]
 # kui-widgets' count of the node table's refusals, as
@@ -26,5 +29,6 @@ kui-app.workspace = true
 kui-core.workspace = true
 kui-records.workspace = true
 kui-text.workspace = true
+kui-theme-rubber = { workspace = true, optional = true }
 kui-types.workspace = true
 kui-widgets.workspace = true

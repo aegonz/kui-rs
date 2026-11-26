@@ -46,13 +46,13 @@ fn the_window_and_its_clear_are_the_deck() {
     assert_eq!(opts.background, DECK);
     assert_eq!(
         DECK,
-        Scheme::DARK_TITANIUM.layer_background(),
-        "DECK must match Scheme::DARK_TITANIUM's Token::Bg layer background"
+        DARK_TITANIUM.layer_background(),
+        "DECK must match DARK_TITANIUM's Token::Bg layer background"
     );
     assert_eq!(
         PaletteEntry::from_color(DECK),
-        Scheme::DARK_TITANIUM.entries()[Token::Bg as usize],
-        "DECK linear clear entry must match Scheme::DARK_TITANIUM[Token::Bg]"
+        DARK_TITANIUM.entries()[Token::Bg as usize],
+        "DECK linear clear entry must match DARK_TITANIUM[Token::Bg]"
     );
     let [r, g, b, _] = DECK.to_f32();
     let deck = [r, g, b].map(|c| f64::from(srgb_to_linear(c)));
