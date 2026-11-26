@@ -18,6 +18,9 @@ workspace = true
 # release build otherwise goes on past unseen; a build without it keeps no
 # atomic. `kui/metrics` turns it on.
 metrics = []
+# Expose the neutral `probe` theme and `ab` benchmark loads for integration
+# tests, doctests, and `kui-render-bench`; omitted from default/release builds.
+testing = []
 
 [dependencies]
 # Components and widgets are kui-core bodies, bound by its keyed
@@ -37,3 +40,5 @@ kui-counters.workspace = true
 kui-oracle.workspace = true
 # Bundled deterministic font (`kui_text::testing::plex_sans`) for text tests.
 kui-text = { workspace = true, features = ["testing"] }
+# Expose `probe` and `ab` in integration tests and doctests.
+kui-widgets = { path = ".", features = ["testing"] }

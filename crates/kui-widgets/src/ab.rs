@@ -333,7 +333,7 @@ impl BuilderLoad {
         let st = unrooted
             .lease()
             .insert_state(|cx| Leaves { tick: cx.local(0) });
-        let phases = unrooted.root(Root::new(LeafList(Some(st))));
+        let phases = unrooted.root(Root::new(LeafList(st)));
         let mut load = Self {
             phases,
             delta: FrameDelta::with_capacity(DeltaCapacity::STARTING),
@@ -373,14 +373,11 @@ impl Default for BuilderLoad {
 
 /// [`BuilderLoad`]'s view.
 #[derive(PartialEq)]
-struct LeafList(Option<StateId<Leaves>>);
+struct LeafList(StateId<Leaves>);
 
 impl Component for LeafList {
     fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-        let Some(st) = self.0 else {
-            return;
-        };
-        rd.local(&rd.state(st).tick);
+        rd.local(&rd.state(self.0).tick);
         for key in 0..LEAVES as u64 {
             ui.key(key).add(Leaf(key));
         }

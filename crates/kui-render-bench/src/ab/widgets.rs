@@ -59,7 +59,20 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
         .iter()
         .find(|workload| workload.0 == name)
         .unwrap_or_else(|| panic!("no widgets workload is named {name}"));
-    let mut load = ThemeLoad::new(step);
+    let other = if step == ThemeStep::Override {
+        &crate::scenes::widgets::OVERRIDE
+    } else {
+        &crate::scenes::widgets::SWITCH
+    };
+    let mut load = ThemeLoad::with_theme(
+        step,
+        2_048,
+        2_048,
+        1.0,
+        kui_theme_rubber::THEME,
+        other,
+        crate::scenes::widgets::NIGHT,
+    );
     measure(name, advisory, |_| {
         black_box(load.frame());
     })
