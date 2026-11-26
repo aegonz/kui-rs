@@ -797,6 +797,161 @@ fn numerics_take_the_normal_path_until_the_table_lands() {
 }
 
 #[test]
+fn numeric_waker_fires_on_publish_and_unregisters_on_drop() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let library = library_of(Face::A);
+    let barrier = Arc::new(Barrier::new(2));
+    library.numeric_store().hold(Some(Arc::clone(&barrier)));
+    let style = numeric_style(Face::A.family());
+
+    let wakes_alive = Arc::new(AtomicUsize::new(0));
+    let wakes_dropped = Arc::new(AtomicUsize::new(0));
+
+    let mut alive = TextEngine::new(&library);
+    {
+        let counter = Arc::clone(&wakes_alive);
+        alive.set_numeric_waker(move || {
+            counter.fetch_add(1, Ordering::Release);
+        });
+    }
+    let id = alive.style(&style);
+    alive.prewarm(&[FontSpec::of(&style)]);
+
+    let mut dropped = TextEngine::new(&library);
+    {
+        let counter = Arc::clone(&wakes_dropped);
+        dropped.set_numeric_waker(move || {
+            counter.fetch_add(1, Ordering::Release);
+        });
+    }
+    // Drop the second engine before publication so its waker is unregistered.
+    drop(dropped);
+
+    assert!(!alive.drain_numeric());
+    assert!(!alive.numeric_pending());
+    assert_eq!(wakes_alive.load(Ordering::Acquire), 0);
+
+    barrier.wait();
+    library.numeric_store().hold(None);
+
+    let started = Instant::now();
+    while wakes_alive.load(Ordering::Acquire) == 0 {
+        assert!(
+            started.elapsed() < Duration::from_mins(2),
+            "numeric waker did not fire on publish"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(
+        wakes_dropped.load(Ordering::Acquire),
+        0,
+        "dropped engine's waker must be unregistered"
+    );
+    assert!(
+        alive.numeric_pending(),
+        "pending() must report true once published and before drain"
+    );
+    assert!(alive.drain_numeric());
+    assert!(!alive.numeric_pending(), "pending() clears after drain");
+    assert!(alive.numeric(id).is_some());
+    assert_eq!(alive.numeric_landed_count(), 1);
+}
+
+#[test]
+fn numeric_status_and_shared_key_pending_transitions() {
+    use crate::NumericStatus;
+
+    let library = library_of(Face::A);
+    let barrier = Arc::new(Barrier::new(2));
+    library.numeric_store().hold(Some(Arc::clone(&barrier)));
+
+    // Two distinct specs (regular upright vs bold-sized? No: same face & slant
+    // at two different font sizes -> two FontSpecs sharing ONE NumericKey!).
+    let base = numeric_style(Face::A.family());
+    let mut engine = TextEngine::new(&library);
+    let plain = engine.style(&TextStyle::default().font_family(Face::A.family()));
+    let wrapping = engine.style(&base.max_lines(0));
+    let undeclared = engine.style(&base.weight(FontWeight::Bold));
+    let declared_a = engine.style(&base);
+    let declared_b = engine.style(&base.font_size(18.0));
+
+    // Before prewarm: every style is Unavailable and pending() is false.
+    for id in [plain, wrapping, undeclared, declared_a, declared_b] {
+        assert!(matches!(
+            engine.numeric_status(id),
+            Some((_, NumericStatus::Unavailable))
+        ));
+    }
+    assert!(!engine.numeric_pending());
+
+    // Prewarm two specs that map to the same NumericKey (upright Face::A,
+    // regular vs synthetic-italic would be 2 keys; two sizes share 1 spec, so
+    // also add an italic style on Face::A? Wait: FontSpec holds family/weight/
+    // style/shaping, not size — so use two distinct families resolving to the
+    // same default face: Face::A family and an unknown family falling back to
+    // Face::A -> 2 distinct FontSpecs, 1 shared NumericKey!).
+    let fallback_spec_style = numeric_style("Unregistered Fallback Alias");
+    let declared_alias = engine.style(&fallback_spec_style);
+    engine.prewarm(&[FontSpec::of(&base), FontSpec::of(&fallback_spec_style)]);
+    assert_eq!(engine.numeric_declared_gen(), 2);
+
+    // Initial drain observes 0 published tables and resets `seen = 0`.
+    assert!(!engine.drain_numeric());
+    assert!(!engine.numeric_pending());
+    assert!(matches!(
+        engine.numeric_status(plain),
+        Some((_, NumericStatus::Unavailable))
+    ));
+    assert!(matches!(
+        engine.numeric_status(wrapping),
+        Some((_, NumericStatus::Unavailable))
+    ));
+    assert!(matches!(
+        engine.numeric_status(undeclared),
+        Some((_, NumericStatus::Unavailable))
+    ));
+    assert!(matches!(
+        engine.numeric_status(declared_a),
+        Some((_, NumericStatus::Pending))
+    ));
+    assert!(matches!(
+        engine.numeric_status(declared_alias),
+        Some((_, NumericStatus::Pending))
+    ));
+
+    barrier.wait();
+    library.numeric_store().hold(None);
+
+    let started = Instant::now();
+    while !engine.numeric_pending() {
+        assert!(started.elapsed() < Duration::from_mins(2));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(engine.drain_numeric());
+    assert!(
+        !engine.numeric_pending(),
+        "shared NumericKey across two declared specs must clear pending() once landed"
+    );
+    assert!(matches!(
+        engine.numeric_status(declared_a),
+        Some((_, NumericStatus::Ready(_)))
+    ));
+    assert!(matches!(
+        engine.numeric_status(declared_b),
+        Some((_, NumericStatus::Ready(_)))
+    ));
+    assert!(matches!(
+        engine.numeric_status(declared_alias),
+        Some((_, NumericStatus::Ready(_)))
+    ));
+    assert!(matches!(
+        engine.numeric_status(undeclared),
+        Some((_, NumericStatus::Unavailable))
+    ));
+}
+
+#[test]
 fn engines_of_one_library_share_one_proof() {
     let library = library_of(Face::A);
     let style = numeric_style(Face::A.family());

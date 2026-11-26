@@ -53,38 +53,6 @@ pub const DEFAULT_DYNAMIC_RESERVE: u32 = 64;
 /// range should pass [`Label::reserve`] or format into [`InlineText`]/[`Num`].
 const DEFAULT_FLOAT_RESERVE: u32 = 32;
 
-/// Measure `text` via TL4's landed numeric table when `style` is a single-line
-/// numeric style and the placed figure fits inside the node's `max_width`,
-/// falling back to general shaping (`cx.text`) otherwise (`w-design.md:116`,
-/// Fable F7).
-fn measure_str(cx: &mut MeasureCx<'_>, text: &str, style: StyleId) -> TextSize {
-    if let Some(buf) = NumBuf::from_ascii(text.as_bytes())
-        && let Some(size) = cx.try_numeric(Num::from_buf(buf), style)
-    {
-        return size;
-    }
-    cx.text(text, style)
-}
-
-/// Paint `text` via TL4's landed numeric table when `style` is a single-line
-/// numeric style and the placed figure fits inside the node's committed width,
-/// falling back to `cx.text_str` otherwise.
-fn paint_str(
-    cx: &mut PaintCx<'_>,
-    at: [f32; 2],
-    text: &str,
-    style: StyleId,
-    align: Align2,
-    paint: Paint,
-) {
-    if let Some(buf) = NumBuf::from_ascii(text.as_bytes())
-        && cx.try_numeric(at, Num::from_buf(buf), style, align, paint)
-    {
-        return;
-    }
-    cx.text_str(at, text, style, align, paint);
-}
-
 /// A value that [`Label::of`] or [`Label::memo`] can measure and paint in
 /// Measure and Paint with zero steady-frame heap allocations.
 pub trait LabelValue: 'static {
@@ -111,7 +79,7 @@ macro_rules! impl_str_label_value {
         impl LabelValue for $ty {
             fn measure_value(&self, cx: &mut MeasureCx<'_>, style: StyleId) -> TextSize {
                 let $v = self;
-                measure_str(cx, $as_str, style)
+                cx.text($as_str, style)
             }
 
             fn paint_value(
@@ -123,7 +91,7 @@ macro_rules! impl_str_label_value {
                 paint: Paint,
             ) {
                 let $v = self;
-                paint_str(cx, at, $as_str, style, align, paint);
+                cx.text_str(at, $as_str, style, align, paint);
             }
         }
     )*};
@@ -150,7 +118,7 @@ impl<const N: usize> LabelValue for InlineText<N> {
     };
 
     fn measure_value(&self, cx: &mut MeasureCx<'_>, style: StyleId) -> TextSize {
-        measure_str(cx, self.as_str(), style)
+        cx.text(self.as_str(), style)
     }
 
     fn paint_value(
@@ -161,7 +129,7 @@ impl<const N: usize> LabelValue for InlineText<N> {
         align: Align2,
         paint: Paint,
     ) {
-        paint_str(cx, at, self.as_str(), style, align, paint);
+        cx.text_str(at, self.as_str(), style, align, paint);
     }
 }
 
@@ -173,9 +141,6 @@ impl LabelValue for Num {
     const DEFAULT_RESERVE: u32 = MAX_NUM_BYTES as u32;
 
     fn measure_value(&self, cx: &mut MeasureCx<'_>, style: StyleId) -> TextSize {
-        if let Some(size) = cx.try_numeric(*self, style) {
-            return size;
-        }
         let buf = self.format();
         cx.text(buf.as_str(), style)
     }
@@ -188,9 +153,6 @@ impl LabelValue for Num {
         align: Align2,
         paint: Paint,
     ) {
-        if cx.try_numeric(at, *self, style, align, paint) {
-            return;
-        }
         let buf = self.format();
         cx.text_str(at, buf.as_str(), style, align, paint);
     }
@@ -204,7 +166,7 @@ impl LabelValue for NumBuf {
     const DEFAULT_RESERVE: u32 = MAX_NUM_BYTES as u32;
 
     fn measure_value(&self, cx: &mut MeasureCx<'_>, style: StyleId) -> TextSize {
-        Num::from_buf(*self).measure_value(cx, style)
+        cx.text(self.as_str(), style)
     }
 
     fn paint_value(
@@ -215,7 +177,7 @@ impl LabelValue for NumBuf {
         align: Align2,
         paint: Paint,
     ) {
-        Num::from_buf(*self).paint_value(cx, at, style, align, paint);
+        cx.text_str(at, self.as_str(), style, align, paint);
     }
 }
 
@@ -226,10 +188,9 @@ macro_rules! impl_num_int_label_value {
 
             fn measure_value(&self, cx: &mut MeasureCx<'_>, style: StyleId) -> TextSize {
                 let $v = *self;
-                if let Some(num) = $to_num
-                    && let Some(size) = cx.try_numeric(num, style)
-                {
-                    return size;
+                if let Some(num) = $to_num {
+                    let buf = num.format();
+                    return cx.text(buf.as_str(), style);
                 }
                 cx.text_args(format_args!("{self}"), style)
             }
@@ -243,9 +204,9 @@ macro_rules! impl_num_int_label_value {
                 paint: Paint,
             ) {
                 let $v = *self;
-                if let Some(num) = $to_num
-                    && cx.try_numeric(at, num, style, align, paint)
-                {
+                if let Some(num) = $to_num {
+                    let buf = num.format();
+                    cx.text_str(at, buf.as_str(), style, align, paint);
                     return;
                 }
                 cx.text(at, format_args!("{self}"), style, align, paint);
@@ -273,10 +234,6 @@ macro_rules! impl_display_label_value {
             const DEFAULT_RESERVE: u32 = $reserve;
 
             fn measure_value(&self, cx: &mut MeasureCx<'_>, style: StyleId) -> TextSize {
-                if let Ok(inline) = InlineText::<MAX_NUM_BYTES>::try_format(format_args!("{self}"))
-                {
-                    return measure_str(cx, inline.as_str(), style);
-                }
                 cx.text_args(format_args!("{self}"), style)
             }
 
@@ -288,11 +245,6 @@ macro_rules! impl_display_label_value {
                 align: Align2,
                 paint: Paint,
             ) {
-                if let Ok(inline) = InlineText::<MAX_NUM_BYTES>::try_format(format_args!("{self}"))
-                {
-                    paint_str(cx, at, inline.as_str(), style, align, paint);
-                    return;
-                }
                 cx.text(at, format_args!("{self}"), style, align, paint);
             }
         }

@@ -54,7 +54,7 @@ pub use builder::{
 };
 #[cfg(test)]
 pub(crate) use counters::{TextCounters, note_cut_search, note_shape, note_text_shaped};
-pub use engine::{LineBox, StyleId, TextEngine};
+pub use engine::{LineBox, NumericStatus, StyleId, TextEngine};
 pub use family::FontFamily;
 pub use font_match_scans::FontMatchScans;
 pub use glyph_key::GlyphKey;

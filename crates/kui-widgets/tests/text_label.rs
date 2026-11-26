@@ -1123,7 +1123,7 @@ fn numeric_label_takes_numeric_table_not_general_shaper() {
 
     // 1. Full-width `.numeric().single_line()` Label alone: after the numeric
     // table lands, ticking to a brand-new unseen figure invokes `engine.shape`
-    // 0 times (fails immediately if Label bypasses `try_numeric`).
+    // 0 times (fails immediately if core bypasses `NumericFace`).
     let full_numeric_w = assert_full_numeric_table_zero_shapes(styles.numeric);
 
     // 2. Narrow `.numeric().single_line()` Label (w-design.md:116, Fable F7)
@@ -2060,4 +2060,299 @@ fn incremental_equals_fresh_oracle_across_label_edits_and_switches() {
             "incremental != fresh at step '{label}'"
         );
     }
+}
+
+/// `N1` widget regression (`FIX-REVIEW.md:59-62`): a static `Label::text` in a
+/// single-line numeric style measured at `1x` before its `NumericFace` lands
+/// must re-measure and repaint once the table lands (even when only a Paint
+/// mark triggers the next frame) so its rect, baseline, and glyph replay match
+/// a fresh post-landing window bit-for-bit.
+#[test]
+fn static_numeric_label_at_1x_matches_fresh_after_table_lands() {
+    let lib = Arc::new(kui_text::testing::plex_sans());
+    let numeric_ts = TextStyle::default().font_size(13.0).numeric().single_line();
+    let cfg = Config {
+        nodes: 64,
+        rows: 32,
+        ..Config::default()
+    }
+    .with_text(TextConfig::new(Arc::clone(&lib), DeclaredStyles::new()));
+
+    let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
+    unrooted.set_viewport(400, 120, 1.0);
+    let (themes, num_style) = {
+        let mut lease = unrooted.lease();
+        let num_style = lease.text_mut().unwrap().style(&numeric_ts);
+        let themes = THEME.install(&mut lease);
+        (themes, num_style)
+    };
+    #[derive(PartialEq)]
+    struct StaticNumericScreen(StyleId);
+    impl Component for StaticNumericScreen {
+        fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+            ui.add(Label::text("1,234,567.89", self.0));
+        }
+    }
+    let mut inc = unrooted.root(themes.root(StaticNumericScreen(num_style)));
+    let mut delta = FrameDelta::with_capacity(CAP);
+    step_frame(&mut inc, &mut delta, true);
+    let inc_label = nodes_of::<LabelBody<Text>>(&inc)[0];
+    let rect_before = inc.rect(inc_label).expect("measured before landing");
+    assert!(inc.text().unwrap().numeric(num_style).is_none());
+
+    // Prove the numeric face on the shared library without draining `inc` yet.
+    inc.text_mut()
+        .unwrap()
+        .prewarm(&[kui_text::FontSpec::of(&numeric_ts)]);
+    {
+        let mut probe = kui_text::TextEngine::new(&lib);
+        let id = probe.style(&numeric_ts);
+        probe.prewarm(&[kui_text::FontSpec::of(&numeric_ts)]);
+        let started = std::time::Instant::now();
+        while probe.numeric(id).is_none() {
+            probe.drain_numeric();
+            assert!(started.elapsed() < std::time::Duration::from_mins(2));
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+    assert!(inc.text().unwrap().numeric(num_style).is_none());
+
+    // Paint-only mark after landing: `WindowText::begin_frame` drains the
+    // table and wakes Measure + Paint on the waiting label.
+    inc.lease()
+        .dirty(inc_label, kui_core::node::LaneBits::from_bits(1 << PAINT));
+    let (v, shown) = step_frame(&mut inc, &mut delta, false);
+    assert!(shown);
+    assert!(
+        v.lane(MEASURE) >= 1,
+        "waiting label must re-measure on landing"
+    );
+    let rect_after = inc.rect(inc_label).expect("measured after landing");
+    assert_ne!(
+        rect_after[2], rect_before[2],
+        "1x numeric label width must update from shaper ({}) to snapped NumericFace ({})",
+        rect_before[2], rect_after[2]
+    );
+    assert_eq!(inc.recheck_paint(), []);
+
+    // Fresh window with the table already landed must match bit-for-bit.
+    let mut fresh_styles = DeclaredStyles::new();
+    let fresh_num = fresh_styles.declare(&numeric_ts);
+    let fresh_cfg = Config {
+        nodes: 64,
+        rows: 32,
+        ..Config::default()
+    }
+    .with_text(TextConfig::new(lib, fresh_styles));
+    let mut fresh_unrooted = Phases::unrooted(fresh_cfg, || {}, |_| {});
+    fresh_unrooted.set_viewport(400, 120, 1.0);
+    let fresh_themes = {
+        let mut lease = fresh_unrooted.lease();
+        THEME.install(&mut lease)
+    };
+    let mut fresh = fresh_unrooted.root(fresh_themes.root(StaticNumericScreen(fresh_num)));
+    step_frame(&mut fresh, &mut delta, true);
+    let fresh_label = nodes_of::<LabelBody<Text>>(&fresh)[0];
+
+    assert_eq!(inc.rect(inc_label), fresh.rect(fresh_label));
+    assert_eq!(semantic_replay(&inc), semantic_replay(&fresh));
+}
+
+/// `N3` widget regression: `Button` and `Toggle` with a `.numeric().single_line()`
+/// style automatically take core's zero-shape `NumericFace` fast path when the
+/// label fits (emitting real glyphs, not vacuous empty runs), and fall back to
+/// ellipsis shaping (`+1` shape each) when constrained narrow.
+#[test]
+fn button_and_toggle_with_numeric_style_take_zero_shape_numeric_path() {
+    use kui_widgets::{ButtonBody, Toggle, ToggleBody};
+
+    let (cfg, styles) = text_config(false);
+    let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
+    unrooted.set_viewport(400, 200, 2.0);
+    let themes = {
+        let mut lease = unrooted.lease();
+        THEME.install(&mut lease)
+    };
+    #[derive(PartialEq)]
+    struct NumericControlsScreen(StyleId);
+    impl Component for NumericControlsScreen {
+        fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+            ui.column(Flex::column().gap(6.0), |ui| {
+                ui.add(Button::labeled("123,456.78", self.0, ()));
+                ui.add(Toggle::labeled(true, "987,654.32", self.0, ()));
+            });
+        }
+    }
+    let mut phases = unrooted.root(themes.root(NumericControlsScreen(styles.numeric)));
+    wait_for_numeric(&mut phases, styles.numeric);
+
+    let shapes_before = phases.text().unwrap().shape_invocations();
+    let mut delta = FrameDelta::with_capacity(CAP);
+    step_frame(&mut phases, &mut delta, true);
+    assert_eq!(
+        phases.text().unwrap().shape_invocations(),
+        shapes_before,
+        "Button and Toggle with fitting numeric labels must invoke 0 shapes"
+    );
+    let btn_node = nodes_of::<ButtonBody<()>>(&phases)[0];
+    let tog_node = nodes_of::<ToggleBody<()>>(&phases)[0];
+    let (_, btn_glyphs) = segment_glyphs(&delta, btn_node).expect("button drew glyphs");
+    let (_, tog_glyphs) = segment_glyphs(&delta, tog_node).expect("toggle drew glyphs");
+    assert_eq!(
+        btn_glyphs.len(),
+        10,
+        "wide numeric Button drew all 10 glyphs"
+    );
+    assert_eq!(
+        tog_glyphs.len(),
+        10,
+        "wide numeric Toggle drew all 10 glyphs"
+    );
+    assert_eq!(phases.recheck_paint(), []);
+
+    // Narrow boxes force ellipsis fallback through the general shaper (+1 shape
+    // each: Measure and Paint share one cached shape via text_within/text_str_within).
+    let (narrow_cfg, narrow_styles) = text_config(false);
+    let mut narrow_unrooted = Phases::unrooted(narrow_cfg, || {}, |_| {});
+    narrow_unrooted.set_viewport(200, 200, 2.0);
+    let narrow_themes = {
+        let mut lease = narrow_unrooted.lease();
+        THEME.install(&mut lease)
+    };
+    #[derive(PartialEq)]
+    struct NarrowNumericControlsScreen(StyleId);
+    impl Component for NarrowNumericControlsScreen {
+        fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+            let narrow = SizedBox::fixed(Size::new(56.0, 32.0));
+            ui.column(Flex::column().gap(6.0), |ui| {
+                ui.sized(narrow, |ui| {
+                    ui.add(Button::labeled("123,456.78", self.0, ()));
+                });
+                ui.sized(narrow, |ui| {
+                    ui.add(Toggle::labeled(true, "987,654.32", self.0, ()));
+                });
+            });
+        }
+    }
+    let mut narrow = narrow_unrooted
+        .root(narrow_themes.root(NarrowNumericControlsScreen(narrow_styles.numeric)));
+    wait_for_numeric(&mut narrow, narrow_styles.numeric);
+    let narrow_before = narrow.text().unwrap().shape_invocations();
+    step_frame(&mut narrow, &mut delta, true);
+    assert_eq!(
+        narrow.text().unwrap().shape_invocations(),
+        narrow_before + 2,
+        "narrow numeric Button and Toggle must fall back to 1 shared shape each"
+    );
+    let narrow_btn = nodes_of::<ButtonBody<()>>(&narrow)[0];
+    let narrow_tog = nodes_of::<ToggleBody<()>>(&narrow)[0];
+    let (_, narrow_btn_glyphs) = segment_glyphs(&delta, narrow_btn).expect("narrow button glyphs");
+    let (_, narrow_toggle_glyphs) =
+        segment_glyphs(&delta, narrow_tog).expect("narrow toggle glyphs");
+    assert!(
+        !narrow_btn_glyphs.is_empty() && narrow_btn_glyphs.len() < 10,
+        "button ellipsized: {}",
+        narrow_btn_glyphs.len()
+    );
+    assert!(
+        !narrow_toggle_glyphs.is_empty() && narrow_toggle_glyphs.len() < 10,
+        "toggle ellipsized: {}",
+        narrow_toggle_glyphs.len()
+    );
+    assert_eq!(narrow.recheck_paint(), []);
+}
+
+/// `W-R6` widget landing parity: `Button` and `Toggle` with a declared numeric
+/// style at `1x` wake when the background proof lands, re-measure to 1x snapped
+/// digit pitch, and match a fresh post-landing window bit-for-bit.
+#[test]
+fn button_and_toggle_numeric_at_1x_match_fresh_after_table_lands() {
+    use kui_widgets::{ButtonBody, Toggle, ToggleBody};
+    use std::sync::Barrier;
+    use std::sync::atomic::AtomicUsize;
+
+    let lib = Arc::new(kui_text::testing::plex_sans());
+    let barrier = Arc::new(Barrier::new(2));
+    kui_text::testing::hold_numeric_proof(&lib, Some(Arc::clone(&barrier)));
+
+    let numeric_ts = TextStyle::default().font_size(13.0).numeric().single_line();
+    let mut declared = DeclaredStyles::new();
+    let num_style = declared.declare(&numeric_ts);
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wake_cb = {
+        let wakes = Arc::clone(&wakes);
+        move || {
+            wakes.fetch_add(1, Ordering::Release);
+        }
+    };
+    let cfg = Config {
+        nodes: 64,
+        rows: 32,
+        ..Config::default()
+    }
+    .with_text(TextConfig::new(Arc::clone(&lib), declared.clone()));
+    let mut unrooted = Phases::unrooted(cfg, wake_cb, |_| {});
+    unrooted.set_viewport(400, 200, 1.0);
+    let themes = {
+        let mut lease = unrooted.lease();
+        THEME.install(&mut lease)
+    };
+    #[derive(PartialEq)]
+    struct LandingControlsScreen(StyleId);
+    impl Component for LandingControlsScreen {
+        fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+            ui.column(Flex::column().gap(6.0), |ui| {
+                ui.add(Button::labeled("1,234,567.89", self.0, ()));
+                ui.add(Toggle::labeled(true, "9,876,543.21", self.0, ()));
+            });
+        }
+    }
+    let mut inc = unrooted.root(themes.root(LandingControlsScreen(num_style)));
+    let mut delta = FrameDelta::with_capacity(CAP);
+    step_frame(&mut inc, &mut delta, true);
+    let btn = nodes_of::<ButtonBody<()>>(&inc)[0];
+    let tog = nodes_of::<ToggleBody<()>>(&inc)[0];
+    let btn_before = inc.rect(btn).unwrap();
+    let tog_before = inc.rect(tog).unwrap();
+    assert_eq!(inc.numeric_waiter_count(), 2);
+    assert!(!inc.wants_frame());
+
+    // Release worker; window wake fires and wants_frame() flips without manual drain.
+    wakes.store(0, Ordering::SeqCst);
+    barrier.wait();
+    kui_text::testing::hold_numeric_proof(&lib, None);
+    let started = std::time::Instant::now();
+    while wakes.load(Ordering::Acquire) == 0 {
+        assert!(started.elapsed() < std::time::Duration::from_mins(2));
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(
+        inc.wants_frame(),
+        "landed proof must wake idle Button/Toggle window"
+    );
+
+    let (v, shown) = step_frame(&mut inc, &mut delta, false);
+    assert!(shown);
+    assert!(v.lane(MEASURE) >= 2);
+    assert_ne!(inc.rect(btn).unwrap()[2], btn_before[2]);
+    assert_ne!(inc.rect(tog).unwrap()[2], tog_before[2]);
+    assert_eq!(inc.numeric_waiter_count(), 0);
+    assert!(!inc.wants_frame());
+    assert_eq!(inc.recheck_paint(), []);
+
+    let fresh_cfg = Config {
+        nodes: 64,
+        rows: 32,
+        ..Config::default()
+    }
+    .with_text(TextConfig::new(lib, declared));
+    let mut fresh_unrooted = Phases::unrooted(fresh_cfg, || {}, |_| {});
+    fresh_unrooted.set_viewport(400, 200, 1.0);
+    let fresh_themes = {
+        let mut lease = fresh_unrooted.lease();
+        THEME.install(&mut lease)
+    };
+    let mut fresh = fresh_unrooted.root(fresh_themes.root(LandingControlsScreen(num_style)));
+    step_frame(&mut fresh, &mut delta, true);
+    assert_eq!(semantic_replay(&inc), semantic_replay(&fresh));
 }

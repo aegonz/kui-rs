@@ -8,6 +8,8 @@
 //! it shapes on the same path as the faces an app bundles. Its digits are
 //! tabular: 600 of 1,000 units each.
 
+use std::sync::{Arc, Barrier};
+
 use crate::{FontLibrary, SystemFonts};
 
 /// IBM Plex Sans Regular, the face's bytes.
@@ -26,4 +28,13 @@ pub fn plex_sans() -> FontLibrary {
         .font_data(PLEX_SANS)
         .default_family(PLEX_SANS_FAMILY)
         .build()
+}
+
+/// Hold `library`'s background numeric proof worker before its next publication.
+///
+/// When `barrier` is `Some`, the worker waits on it before publishing; pass
+/// `None` to release subsequent publications. For deterministic pre/post-landing
+/// tests across downstream crates.
+pub fn hold_numeric_proof(library: &FontLibrary, barrier: Option<Arc<Barrier>>) {
+    library.numeric_store().hold(barrier);
 }

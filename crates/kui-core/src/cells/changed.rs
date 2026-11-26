@@ -233,6 +233,17 @@ impl Changes {
         Arc::as_ptr(&self.inner).addr()
     }
 
+    /// A weak wake callback that invokes the window's `wake` closure while
+    /// this change set is alive and becomes a no-op once the window drops.
+    pub(crate) fn wake_handle(&self) -> impl Fn() + Send + Sync + 'static {
+        let weak = Arc::downgrade(&self.inner);
+        move || {
+            if let Some(inner) = weak.upgrade() {
+                (inner.wake)();
+            }
+        }
+    }
+
     /// Mark `id` changed; the first mark after a take wakes the window.
     pub(crate) fn mark(&self, id: CellId) {
         let inner = &*self.inner;

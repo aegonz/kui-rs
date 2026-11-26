@@ -24,11 +24,12 @@ use std::sync::Arc;
 
 use kui_text::{
     ALPHABET, DeclaredStyles, FontLibrary, GlyphKey, GlyphPlace, GlyphRasterizer, NumericFace,
-    PrewarmReport, RasterImage, ShapeHandle, ShapedText, StyleId, TextEngine, TextShaping,
-    TextStyle,
+    NumericStatus, PrewarmReport, RasterImage, ShapeHandle, ShapedText, StyleId, TextEngine,
+    TextShaping, TextStyle,
 };
 
 use super::{Config, Lease, MeasureCx, PaintCx, Phases};
+use crate::cells::Changes;
 use crate::layout::Size;
 use crate::node::NodeId;
 use crate::numeric::MAX_NUM_BYTES;
@@ -58,7 +59,7 @@ impl TextConfig {
 
 /// Cached measured raster ink envelope for one numeric `(StyleId, scale)` pair.
 #[derive(Clone, Copy)]
-struct NumericInkEntry {
+pub(super) struct NumericInkEntry {
     style: StyleId,
     scale_bits: u32,
     envelope: Option<[i32; 4]>,
@@ -124,9 +125,19 @@ pub(super) enum HandlePolicy {
     ReadOnly,
 }
 
+/// Whether `style` is eligible for TL4's zero-shape [`NumericFace`] path:
+/// single-line `TextShaping::Numeric` with zero letter spacing.
+#[inline]
+pub(super) fn is_numeric_eligible(style: &TextStyle) -> bool {
+    style.shape.shaping == TextShaping::Numeric
+        && style.shape.max_lines == 1
+        && style.shape.letter_spacing == 0.0
+}
+
 /// A window's text engine, its per-window glyph slot cache, reusable format
-/// scratch, per-node retained [`ShapeHandle`] table, cached numeric ink
-/// envelopes, and what preparing the engine cost.
+/// scratch, per-node retained [`ShapeHandle`] table, compact pre-landing
+/// numeric waiter bitset, cached numeric ink envelopes, and what preparing the
+/// engine cost.
 pub(crate) struct WindowText {
     pub(crate) engine: TextEngine,
     pub(crate) slots: LocalSlots,
@@ -134,25 +145,121 @@ pub(crate) struct WindowText {
     /// Per-node retained [`ShapeHandle`] hints indexed by `NodeId::index()`,
     /// pre-sized to `config.nodes` so steady frames allocate zero bytes.
     pub(crate) node_shapes: Vec<NodeShape>,
-    fonts: Arc<FontLibrary>,
-    numeric_ink: Vec<NumericInkEntry>,
+    /// Compact bitset indexed by `NodeId::index()` of nodes that measured or
+    /// painted in a declared `Pending` numeric style before its [`NumericFace`]
+    /// landed. Starts empty (`0` bytes when no node ever waits); cleared on
+    /// unmount and drained in O(words) once a table lands at frame start.
+    numeric_waiters: Vec<u64>,
+    /// Number of set bits currently in [`Self::numeric_waiters`].
+    numeric_waiter_count: u32,
+    /// Last observed [`TextEngine::numeric_landed_count`] processed by
+    /// [`Self::begin_frame`].
+    seen_landed_count: u64,
+    /// Last observed [`TextEngine::numeric_declared_gen`] processed by
+    /// [`Self::begin_frame`].
+    seen_declared_gen: u64,
+    /// Pre-filter bitmask for style indices `< 64`: bit `i` is `0` iff `i` is a
+    /// known non-numeric style (`1` for numeric-eligible, newly registered
+    /// prior to refresh, or unknown ids), rejecting ordinary styles in ~2 insns.
+    numeric_mask: u64,
+    /// Per-style bitmask for indices `>= 64` (empty when `styles_len <= 64`).
+    high_numeric_mask: Vec<u64>,
+    /// Number of engine styles currently baked into `numeric_mask` /
+    /// `high_numeric_mask`; refreshed at frame start whenever `styles_len` grows.
+    mask_styles: usize,
+    pub(super) fonts: Arc<FontLibrary>,
+    pub(super) numeric_ink: Vec<NumericInkEntry>,
     prewarm: PrewarmReport,
 }
 
 impl WindowText {
     /// The engine `config` describes, prepared on the calling thread, with
-    /// per-node handle slots pre-sized for `nodes` nodes.
-    pub(super) fn new(config: &TextConfig, nodes: usize) -> Self {
-        let (engine, prewarm) = TextEngine::prepared(&config.fonts, &config.styles);
-        Self {
+    /// per-node handle slots pre-sized for `nodes` nodes and the numeric proof
+    /// worker wired to wake the window through `changes`.
+    pub(super) fn new(config: &TextConfig, nodes: usize, changes: &Changes) -> Self {
+        let (mut engine, prewarm) = TextEngine::prepared(&config.fonts, &config.styles);
+        engine.set_numeric_waker(changes.wake_handle());
+        let seen_landed_count = engine.numeric_landed_count();
+        let seen_declared_gen = engine.numeric_declared_gen();
+        let mut wt = Self {
             engine,
             slots: LocalSlots::new(),
             scratch: String::with_capacity(256),
             node_shapes: vec![NodeShape::default(); nodes],
+            numeric_waiters: Vec::new(),
+            numeric_waiter_count: 0,
+            seen_landed_count,
+            seen_declared_gen,
+            numeric_mask: u64::MAX,
+            high_numeric_mask: Vec::new(),
+            mask_styles: 0,
             fonts: Arc::clone(&config.fonts),
             numeric_ink: Vec::new(),
             prewarm,
+        };
+        wt.refresh_numeric_mask();
+        wt
+    }
+
+    /// Fast pre-filter: returns `false` for any known non-numeric style
+    /// without touching `TextEngine::styles`, and `true` for numeric-eligible,
+    /// freshly registered (pre-refresh), or unknown `StyleId`s.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(super) fn maybe_numeric(&self, id: StyleId) -> bool {
+        let idx = id.index();
+        if idx < 64 {
+            (self.numeric_mask & (1_u64 << idx)) != 0
+        } else {
+            self.maybe_numeric_high(idx)
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn maybe_numeric_high(&self, idx: usize) -> bool {
+        if idx >= self.mask_styles {
+            return true;
+        }
+        let hi = idx - 64;
+        let word = hi >> 6;
+        self.high_numeric_mask
+            .get(word)
+            .is_none_or(|&w| (w & (1_u64 << (hi & 63))) != 0)
+    }
+
+    /// Update `numeric_mask` and `high_numeric_mask` for styles registered
+    /// since the last refresh (including runtime `TextEngine::style` calls).
+    #[cold]
+    #[inline(never)]
+    fn refresh_numeric_mask(&mut self) {
+        let total = self.engine.styles_len();
+        if total > 64 {
+            let words = (total - 64).div_ceil(64);
+            if self.high_numeric_mask.len() < words {
+                self.high_numeric_mask.resize(words, u64::MAX);
+            }
+        }
+        for i in self.mask_styles..total {
+            let eligible = self.engine.style_at(i).is_none_or(is_numeric_eligible);
+            if i < 64 {
+                if eligible {
+                    self.numeric_mask |= 1_u64 << i;
+                } else {
+                    self.numeric_mask &= !(1_u64 << i);
+                }
+            } else {
+                let hi = i - 64;
+                let word = hi >> 6;
+                let bit = 1_u64 << (hi & 63);
+                if eligible {
+                    self.high_numeric_mask[word] |= bit;
+                } else {
+                    self.high_numeric_mask[word] &= !bit;
+                }
+            }
+        }
+        self.mask_styles = total;
     }
 
     /// Cached [`ShapeHandle`] hints stored for `node`'s inline slots.
@@ -163,20 +270,133 @@ impl WindowText {
             .map_or([None; INLINE_NODE_SHAPES], |entry| entry.handles)
     }
 
-    /// Clear retained handles for unmounted nodes so recycled slots never
-    /// inherit an old occupant's handles.
+    /// Clear retained handles and any pending numeric-waiter bits for
+    /// unmounted nodes so recycled slots never inherit stale state.
     pub(super) fn on_unmount(&mut self, gone: &[NodeId]) {
         for &node in gone {
-            if let Some(slot) = self.node_shapes.get_mut(node.index() as usize) {
+            let idx = node.index() as usize;
+            if let Some(slot) = self.node_shapes.get_mut(idx) {
                 *slot = NodeShape::default();
+            }
+            if self.numeric_waiter_count > 0 {
+                self.clear_numeric_waiter_index(idx);
             }
         }
     }
 
-    /// Start a frame for the engine's shape cache
-    /// ([`TextEngine::begin_frame`]).
-    pub(super) fn begin_frame(&mut self) {
+    fn clear_numeric_waiter_index(&mut self, idx: usize) {
+        let word = idx >> 6;
+        let bit = 1_u64 << (idx & 63);
+        if let Some(entry) = self.numeric_waiters.get_mut(word)
+            && (*entry & bit) != 0
+        {
+            *entry &= !bit;
+            self.numeric_waiter_count = self.numeric_waiter_count.saturating_sub(1);
+        }
+    }
+
+    /// Record `node` in the O(1) waiter bitset while a declared numeric style's
+    /// proof is still pending. Kept cold/out-of-line so landed frames carry no
+    /// waiter-tracking code.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn record_numeric_waiter(&mut self, node: NodeId) {
+        let idx = node.index() as usize;
+        let word = idx >> 6;
+        let bit = 1_u64 << (idx & 63);
+        if word >= self.numeric_waiters.len() {
+            self.numeric_waiters.resize(word + 1, 0);
+        }
+        if (self.numeric_waiters[word] & bit) == 0 {
+            self.numeric_waiters[word] |= bit;
+            self.numeric_waiter_count = self.numeric_waiter_count.saturating_add(1);
+        }
+    }
+
+    /// Count of mounted nodes currently waiting on an unlanded declared
+    /// numeric table.
+    #[inline]
+    pub(super) const fn numeric_waiter_count(&self) -> usize {
+        self.numeric_waiter_count as usize
+    }
+
+    /// Whether a newly proved numeric table is ready to drain (or was already
+    /// drained manually since the last frame) while waiting nodes or a late
+    /// runtime `prewarm` still need a re-measure/repaint frame.
+    ///
+    /// Paid only while waiters exist or a late `prewarm` declared a new
+    /// numeric style: steady windows with no waiters touch zero atomics.
+    #[inline]
+    pub(super) fn numeric_work_ready(&self) -> bool {
+        let late_prewarm = self.engine.numeric_declared_gen() != self.seen_declared_gen;
+        if self.numeric_waiter_count == 0 && !late_prewarm {
+            return false;
+        }
+        self.engine.numeric_landed_count() != self.seen_landed_count
+            || self.engine.numeric_pending()
+    }
+
+    /// Start a frame for the engine's shape cache ([`TextEngine::begin_frame`]),
+    /// refresh the non-numeric style pre-filter when new styles were registered
+    /// at run time, drain newly proved numeric tables once at frame start, and
+    /// mark `MEASURE | PAINT` on waiting nodes when a table lands.
+    ///
+    /// Returns whether [`TextEngine::drain_numeric`] landed any new table on
+    /// this frame.
+    pub(super) fn begin_frame(&mut self, tree: &mut super::Tree) -> bool {
         self.engine.begin_frame();
+        if self.engine.styles_len() != self.mask_styles {
+            self.refresh_numeric_mask();
+        }
+        let drained = self.engine.drain_numeric();
+        let landed_now = self.engine.numeric_landed_count();
+        if drained || landed_now != self.seen_landed_count {
+            self.seen_landed_count = landed_now;
+            let late_prewarm = self.engine.numeric_declared_gen() != self.seen_declared_gen;
+            if late_prewarm {
+                self.seen_declared_gen = self.engine.numeric_declared_gen();
+            }
+            if self.numeric_waiter_count > 0 || late_prewarm {
+                self.wake_numeric_waiters(tree, late_prewarm);
+            }
+        }
+        drained
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn wake_numeric_waiters(&mut self, tree: &mut super::Tree, mark_all: bool) {
+        let lanes = super::LaneBits::from_bits((1 << super::MEASURE) | (1 << super::PAINT));
+        if mark_all {
+            for word in &mut self.numeric_waiters {
+                *word = 0;
+            }
+            self.numeric_waiter_count = 0;
+            for index in 0..tree.table.slots() {
+                if let Some(node) = tree.table.id_at(index) {
+                    tree.dirty_all(node, lanes);
+                }
+            }
+            return;
+        }
+        for (word_idx, word) in self.numeric_waiters.iter_mut().enumerate() {
+            let mut bits = *word;
+            if bits == 0 {
+                continue;
+            }
+            *word = 0;
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let slot = (word_idx << 6) + bit;
+                if let Ok(slot) = u32::try_from(slot)
+                    && let Some(node) = tree.table.id_at(slot)
+                {
+                    tree.dirty_all(node, lanes);
+                }
+            }
+        }
+        self.numeric_waiter_count = 0;
     }
 
     /// Measured raster ink envelope `[left, top, right, bottom]` relative to a
@@ -187,38 +407,39 @@ impl WindowText {
     /// 0 locks, 0 atomics, 0 hashes) and keep `bounds` invariant across
     /// equal-width digit changes (`same_shape`).
     #[inline]
-    pub(super) fn numeric_ink_envelope(
-        &mut self,
+    pub(super) fn numeric_ink_envelope_in(
+        fonts: &FontLibrary,
+        numeric_ink: &mut Vec<NumericInkEntry>,
         style: StyleId,
         table: &NumericFace,
         device_size: f32,
         scale: f32,
     ) -> Option<[i32; 4]> {
         let scale_bits = scale.to_bits();
-        if let Some(entry) = self
-            .numeric_ink
+        if let Some(entry) = numeric_ink
             .iter()
             .find(|entry| entry.style == style && entry.scale_bits == scale_bits)
         {
             return entry.envelope;
         }
-        self.measure_and_cache_numeric_ink(style, table, device_size, scale)
+        Self::measure_and_cache_numeric_ink(fonts, numeric_ink, style, table, device_size, scale)
     }
 
     #[cold]
     #[inline(never)]
     fn measure_and_cache_numeric_ink(
-        &mut self,
+        fonts: &FontLibrary,
+        numeric_ink: &mut Vec<NumericInkEntry>,
         style: StyleId,
         table: &NumericFace,
         device_size: f32,
         scale: f32,
     ) -> Option<[i32; 4]> {
-        let envelope = measure_numeric_ink_envelope(&self.fonts, table, device_size, scale);
-        if self.numeric_ink.len() >= MAX_NUMERIC_INK_ENTRIES {
-            self.numeric_ink.clear();
+        let envelope = measure_numeric_ink_envelope(fonts, table, device_size, scale);
+        if numeric_ink.len() >= MAX_NUMERIC_INK_ENTRIES {
+            numeric_ink.clear();
         }
-        self.numeric_ink.push(NumericInkEntry {
+        numeric_ink.push(NumericInkEntry {
             style,
             scale_bits: scale.to_bits(),
             envelope,
@@ -437,28 +658,116 @@ pub(super) fn place_numeric(
     })
 }
 
-/// Look up `id`'s style and its landed numeric table (when eligible).
-///
-/// Returns `None` when `id` is past the engine's style table (already counted
-/// in `TextEngine::unknown_styles`). Once an eligible style's table has
-/// landed, `engine.numeric(id)` hits directly with zero atomic loads.
+/// Style resolution result for TL4's [`NumericFace`] path without draining
+/// mid-frame (tables drain once at frame start in [`WindowText::begin_frame`]).
+pub(super) enum NumericStyle<'a> {
+    /// `id` is past the engine's style table (already counted in
+    /// `TextEngine::unknown_styles`).
+    Unknown,
+    /// `id` is known, but not eligible for `NumericFace` (non-numeric,
+    /// wrapping, or non-zero letter spacing).
+    Ineligible,
+    /// `id` is eligible, and its background proof has not yet landed.
+    Pending,
+    /// `id` is eligible and its landed table is ready (may still carry
+    /// `accepted == 0` for a face rejected whole, such as `morx`).
+    Ready(&'a TextStyle, &'a NumericFace),
+}
+
+/// Outcome of attempting TL4's zero-shape [`NumericFace`] fast path from
+/// Measure (`16` bytes so ARM64 returns it in registers without an
+/// address-taken stack slot blocking `TextSize` SROA in callers).
+pub(super) enum NumericMeasure {
+    /// Handled directly via [`NumericFace`] with zero shapes and zero allocs;
+    /// single-line numerics share `baseline` as both first and last baseline.
+    Handled {
+        width: f32,
+        height: f32,
+        baseline: f32,
+    },
+    /// Fall back to the general shaper.
+    Fallback,
+    /// `style` is past the engine's style table (already counted in
+    /// `TextEngine::unknown_styles`); callers must not invoke the shaper again.
+    UnknownStyle,
+}
+
+const _: () = assert!(
+    size_of::<NumericMeasure>() <= 16,
+    "NumericMeasure stays within two registers so MeasureCx callers SROA TextSize"
+);
+
+/// Outcome of attempting TL4's zero-shape [`NumericFace`] fast path from
+/// Paint.
+pub(super) enum NumericOutcome<T> {
+    /// Handled directly via [`NumericFace`] with zero shapes and zero allocs.
+    Handled(T),
+    /// Fall back to the general shaper (non-numeric/wrapping style, unlanded
+    /// table, rejected face/byte, length past `MAX_NUM_BYTES`, or wider than
+    /// `max_px`).
+    Fallback,
+    /// `style` is past the engine's style table (already counted in
+    /// `TextEngine::unknown_styles`); callers must not invoke the shaper again.
+    UnknownStyle,
+}
+
+/// Look up `id`'s style and its three-state numeric-table status
+/// (`Unavailable`, `Pending`, or `Ready`) in one bounds check, with zero atomic
+/// loads and zero mid-frame draining.
 #[inline]
-pub(super) fn resolve_numeric(
-    engine: &mut TextEngine,
-    id: StyleId,
-) -> Option<(TextStyle, Option<NumericFace>)> {
-    let style = *engine.text_style(id)?;
-    let eligible = style.shape.shaping == TextShaping::Numeric
-        && style.shape.max_lines == 1
-        && style.shape.letter_spacing == 0.0;
-    if !eligible {
-        return Some((style, None));
+pub(super) fn resolve_numeric(engine: &TextEngine, id: StyleId) -> NumericStyle<'_> {
+    let Some((style, status)) = engine.numeric_status(id) else {
+        return NumericStyle::Unknown;
+    };
+    match status {
+        NumericStatus::Unavailable => NumericStyle::Ineligible,
+        NumericStatus::Pending => NumericStyle::Pending,
+        NumericStatus::Ready(table) => NumericStyle::Ready(style, table),
     }
-    if let Some(&table) = engine.numeric(id) {
-        return Some((style, Some(table)));
+}
+
+/// Try to measure non-empty `text` directly through TL4's landed
+/// [`NumericFace`] table within `max_px` (`None` = unbounded).
+///
+/// When `style` has a declared `Pending` background proof, sets `node`'s bit
+/// in `wt.numeric_waiters` (in dry queries too, since `dirty_all` walks
+/// `dry_used` up to any dry-querying parent) so the node re-measures and
+/// repaints once the table lands at a future frame start. Kept out of line so
+/// `[GlyphPlace; MAX_NUM_BYTES]` never bloats recursive `Measure` stack frames
+/// or `MeasureCx::text_args_fmt`.
+#[inline(never)]
+pub(super) fn try_measure_numeric(
+    wt: &mut WindowText,
+    node: NodeId,
+    text: &str,
+    style: StyleId,
+    max_px: Option<u32>,
+    scale: f32,
+) -> NumericMeasure {
+    let (text_style, table) = match resolve_numeric(&wt.engine, style) {
+        NumericStyle::Unknown => return NumericMeasure::UnknownStyle,
+        NumericStyle::Ineligible => return NumericMeasure::Fallback,
+        NumericStyle::Pending => {
+            wt.record_numeric_waiter(node);
+            return NumericMeasure::Fallback;
+        }
+        NumericStyle::Ready(text_style, table) => (text_style, table),
+    };
+    if table.accepted == 0 || text.len() > MAX_NUM_BYTES {
+        return NumericMeasure::Fallback;
     }
-    engine.drain_numeric();
-    Some((style, engine.numeric(id).copied()))
+    let mut placed = [GlyphPlace::default(); MAX_NUM_BYTES];
+    let Some(info) = place_numeric(table, text.as_bytes(), text_style, scale, &mut placed) else {
+        return NumericMeasure::Fallback;
+    };
+    if max_px.is_some_and(|limit| info.width_px > limit as f32) {
+        return NumericMeasure::Fallback;
+    }
+    NumericMeasure::Handled {
+        width: info.width_px / scale,
+        height: info.height_px / scale,
+        baseline: info.line_y.trunc() / scale,
+    }
 }
 
 /// A text's size and baselines as Measure's text verbs report them
@@ -514,6 +823,23 @@ pub(super) fn measure(
 ) -> Option<TextSize> {
     if text.is_empty() {
         return measure_empty(&mut wt.engine, style, scale);
+    }
+    if wt.maybe_numeric(style) {
+        match try_measure_numeric(wt, node, text, style, max_px, scale) {
+            NumericMeasure::Handled {
+                width,
+                height,
+                baseline,
+            } => {
+                return Some(TextSize {
+                    size: Size::new(width, height),
+                    first_baseline: Some(baseline),
+                    last_baseline: Some(baseline),
+                });
+            }
+            NumericMeasure::UnknownStyle => return None,
+            NumericMeasure::Fallback => {}
+        }
     }
     let WindowText {
         engine,
@@ -589,52 +915,6 @@ fn measure_glyphless(
     })
 }
 
-/// Measure `text` as a numeric value in `style` at `scale`: uses TL4's
-/// [`NumericFace`] (0 shapes, 0 allocations, 0 atomics once landed, with 1x
-/// integer digit pitch when [`snaps_digit_pitch`] holds) and falls back to
-/// unbounded [`measure`] (`max_px = None`) before the table lands, for a
-/// non-numeric style, or for a rejected byte.
-///
-/// Kept out of line so `[GlyphPlace; MAX_NUM_BYTES]` never bloats recursive
-/// `Measure` stack frames.
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn measure_numeric(
-    wt: &mut WindowText,
-    node: NodeId,
-    text_call: &mut u8,
-    policy: HandlePolicy,
-    text: &str,
-    style: StyleId,
-    scale: f32,
-) -> Option<TextSize> {
-    let (text_style, table) = resolve_numeric(&mut wt.engine, style)?;
-    if text.is_empty() {
-        let line = wt.engine.line_box(style, scale)?;
-        let row = line.baseline.trunc() / scale;
-        return Some(TextSize {
-            size: Size::new(0.0, line.height / scale),
-            first_baseline: Some(row),
-            last_baseline: Some(row),
-        });
-    }
-    if let Some(table) = table
-        && table.accepted != 0
-    {
-        let mut placed = [GlyphPlace::default(); MAX_NUM_BYTES];
-        if let Some(info) = place_numeric(&table, text.as_bytes(), &text_style, scale, &mut placed)
-        {
-            let row = info.line_y.trunc() / scale;
-            return Some(TextSize {
-                size: Size::new(info.width_px / scale, info.height_px / scale),
-                first_baseline: Some(row),
-                last_baseline: Some(row),
-            });
-        }
-    }
-    measure(wt, node, text_call, policy, text, style, None, scale)
-}
-
 impl Phases {
     /// Text verb calls that measured nothing because the window has no
     /// text engine ([`Config::text`]); a debug build stops at the first.
@@ -699,6 +979,26 @@ impl Phases {
         self.text
             .as_deref()
             .map_or([None; 2], |wt| wt.node_shapes_of(node))
+    }
+
+    /// Number of mounted nodes currently waiting on an unlanded declared
+    /// [`NumericFace`] table (for landing and unmount pruning tests).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn numeric_waiter_count(&self) -> usize {
+        self.text
+            .as_deref()
+            .map_or(0, WindowText::numeric_waiter_count)
+    }
+
+    /// Whether `style` passes `WindowText::maybe_numeric` (for style-mask
+    /// regression tests).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn style_maybe_numeric(&self, style: StyleId) -> bool {
+        self.text
+            .as_deref()
+            .is_some_and(|wt| wt.maybe_numeric(style))
     }
 
     /// What prewarming the window's engine cost, in [`Phases::new`].

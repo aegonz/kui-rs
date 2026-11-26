@@ -1493,7 +1493,7 @@ impl Phases {
         let text = config
             .text
             .as_ref()
-            .map(|text| Box::new(text::WindowText::new(text, config.nodes)));
+            .map(|text| Box::new(text::WindowText::new(text, config.nodes, &changes)));
         Unrooted(Self {
             rows: Rows::new(&changes),
             tree,
@@ -1923,10 +1923,9 @@ impl Phases {
     fn publish_waits(&self) -> bool {
         self.tree.paint.has_pending()
             || self.tree.table.labels_pending()
-            || self
-                .text
-                .as_deref()
-                .is_some_and(|text| text.slots.has_pending() || text.slots.needs_recovery())
+            || self.text.as_deref().is_some_and(|text| {
+                text.slots.has_pending() || text.slots.needs_recovery() || text.numeric_work_ready()
+            })
     }
 
     /// The class of the work waiting: the pending sources' summaries, the
@@ -2410,8 +2409,10 @@ impl Phases {
         }
         self.layout.frame = self.number;
         if let Some(text) = &mut self.text {
-            // The shape cache keeps this frame's texts over older ones.
-            text.begin_frame();
+            // The shape cache keeps this frame's texts over older ones, and
+            // any newly landed numeric tables wake waiting nodes before
+            // Measure runs so Measure and Paint agree on 1x snapped pitch.
+            let _ = text.begin_frame(&mut self.tree);
         }
         self.layout.deferred_measure = false;
         self.layout.touched.clear();

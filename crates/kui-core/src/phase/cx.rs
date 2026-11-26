@@ -970,7 +970,7 @@ impl MeasureCx<'_> {
     }
 
     /// Compute pixel width, scale, and handle policy shared by
-    /// [`Self::measure_text_at`] and [`Self::text_args`].
+    /// [`Self::measure_text_at`] and [`Self::text_args_fmt`].
     #[allow(clippy::inline_always)]
     #[inline(always)]
     fn prepare_text_measure(&mut self, bound: f32) -> (Option<u32>, f32, text::HandlePolicy) {
@@ -1097,6 +1097,7 @@ impl MeasureCx<'_> {
     /// ([`TextEngine::unknown_styles`](kui_text::TextEngine::unknown_styles),
     /// [`Phases::textless_measures`](super::Phases::textless_measures)); a
     /// debug build stops at it.
+    #[inline(never)]
     pub fn numeric(&mut self, v: Num, style: StyleId) -> TextSize {
         let scale = self.nest.layout.scale;
         let policy = if self.charge.is_none() {
@@ -1114,13 +1115,14 @@ impl MeasureCx<'_> {
             return TextSize::NONE;
         };
         let buf = v.format();
-        let size = text::measure_numeric(
+        let size = text::measure(
             wt,
             self.node,
             &mut self.text_call,
             policy,
             buf.as_str(),
             style,
+            None,
             scale,
         );
         debug_assert!(
@@ -1129,52 +1131,6 @@ impl MeasureCx<'_> {
             self.node
         );
         size.unwrap_or(TextSize::NONE)
-    }
-
-    /// Try to measure `v` in `style` directly through TL4's landed
-    /// [`NumericFace`](kui_text::NumericFace) table without invoking the
-    /// general shaper (`0` shapes, `0` allocations).
-    ///
-    /// Returns `None` whenever the general shaper must handle the label
-    /// instead: non-numeric or wrapping styles, an unlanded table, a byte
-    /// outside the face's accepted alphabet, or a bounded box narrower than
-    /// the placed figure (`w-design.md:116`, Fable F7: narrow single-line
-    /// numeric labels fall back to `shape` so ellipsis fits without overflow).
-    /// Pair with [`PaintCx::try_numeric`] for the exact same decision in Paint.
-    #[inline(never)]
-    pub fn try_numeric(&mut self, v: Num, style: StyleId) -> Option<TextSize> {
-        let scale = self.nest.layout.scale;
-        let limit_px = text_px(self.constraints.max.width, scale);
-        let engine = &mut self.nest.text.as_deref_mut()?.engine;
-        let (text_style, Some(table)) = text::resolve_numeric(engine, style)? else {
-            return None;
-        };
-        if table.accepted == 0 {
-            return None;
-        }
-        let buf = v.format();
-        if buf.is_empty() {
-            let line = engine.line_box(style, scale)?;
-            let row = line.baseline.trunc() / scale;
-            self.shaped = true;
-            return Some(TextSize {
-                size: Size::new(0.0, line.height / scale),
-                first_baseline: Some(row),
-                last_baseline: Some(row),
-            });
-        }
-        let mut placed = [GlyphPlace::default(); MAX_NUM_BYTES];
-        let info = text::place_numeric(&table, buf.as_bytes(), &text_style, scale, &mut placed)?;
-        if limit_px.is_some_and(|limit| info.width_px > limit as f32) {
-            return None;
-        }
-        self.shaped = true;
-        let row = info.line_y.trunc() / scale;
-        Some(TextSize {
-            size: Size::new(info.width_px / scale, info.height_px / scale),
-            first_baseline: Some(row),
-            last_baseline: Some(row),
-        })
     }
 
     /// The stack rule, every body's default measure: each child is
@@ -1702,21 +1658,15 @@ impl PaintCx<'_> {
         align: Align2,
         paint: Paint,
     ) {
-        if !self.measured() || text.is_empty() {
-            return;
-        }
-        debug_assert!(
-            at[0].is_finite() && at[1].is_finite(),
-            "{:?} drew text at {at:?}: coordinates must be finite",
-            self.node
-        );
-        let max_px = self.text_width_px();
-        self.text_str_with_width(at, text, style, max_px, align, paint);
+        self.text_str_within(at, text, style, f32::INFINITY, align, paint);
     }
 
     /// [`Self::text_str`] bounded to `max_width` logical points (clamped to
     /// [`Self::committed_max_width`] and non-negative), matching
-    /// [`MeasureCx::text_within`] so Paint hits Measure's shape cache entry.
+    /// [`MeasureCx::text_within`] so Paint hits Measure's shape cache entry
+    /// (and routes eligible single-line numeric styles through TL4's landed
+    /// [`NumericFace`](kui_text::NumericFace) table with zero shapes when the
+    /// placed figure fits within `max_width`).
     ///
     /// # Panics
     ///
@@ -1742,35 +1692,6 @@ impl PaintCx<'_> {
         let bound = self.committed_max_width().min(max_width.max(0.0));
         let max_px = text_px(bound, self.scale);
         self.text_str_with_width(at, text, style, max_px, align, paint);
-    }
-
-    /// Try to draw `v` directly through TL4's landed
-    /// [`NumericFace`](kui_text::NumericFace) table without invoking the
-    /// general shaper (`0` shapes, `0` allocations).
-    ///
-    /// Returns `false` when the caller should fall back to [`Self::text_str`]
-    /// (non-numeric/wrapping style, unlanded table, rejected byte, or figure
-    /// wider than [`Self::text_width_px`], matching [`MeasureCx::try_numeric`]).
-    #[inline(never)]
-    pub fn try_numeric(
-        &mut self,
-        at: [f32; 2],
-        v: Num,
-        style: StyleId,
-        align: Align2,
-        paint: Paint,
-    ) -> bool {
-        if !self.measured() {
-            return true;
-        }
-        debug_assert!(
-            at[0].is_finite() && at[1].is_finite(),
-            "{:?} drew numeric text at {at:?}: coordinates must be finite",
-            self.node
-        );
-        let buf = v.format();
-        let max_px = self.text_width_px();
-        self.try_emit_numeric(at, buf.as_bytes(), style, max_px, align, paint)
     }
 
     /// Draw `v` formatted in `style`, anchored at `at` (local points) by
@@ -1809,16 +1730,14 @@ impl PaintCx<'_> {
         if buf.is_empty() {
             return;
         }
-        if self.try_emit_numeric(at, buf.as_bytes(), style, None, align, paint) {
-            return;
-        }
-        // Fallback: unbounded shape (`max_px = None`), matching `MeasureCx::numeric`.
         self.text_str_with_width(at, buf.as_str(), style, None, align, paint);
     }
 
     /// Emit `bytes` directly from `style`'s landed numeric table when eligible
-    /// and within `limit_px` (if `Some`); returns `true` when handled (drawn
-    /// or empty/blank) and `false` when the caller should fall back to shaping.
+    /// and within `limit_px` (if `Some`); records `(self.node, style)` in
+    /// `WindowText::numeric_waiters` (when not rechecking) if an eligible
+    /// style's table has not yet landed.
+    #[inline(never)]
     fn try_emit_numeric(
         &mut self,
         at: [f32; 2],
@@ -1827,7 +1746,7 @@ impl PaintCx<'_> {
         limit_px: Option<u32>,
         align: Align2,
         paint: Paint,
-    ) -> bool {
+    ) -> text::NumericOutcome<()> {
         let scale = self.scale;
         let base = self.base;
         let row = self.row;
@@ -1835,36 +1754,44 @@ impl PaintCx<'_> {
         let node = self.node;
         let Some(wt) = self.text.as_deref_mut() else {
             self.note_textless();
-            return true;
+            return text::NumericOutcome::Handled(());
         };
-        let Some((text_style, table)) = text::resolve_numeric(&mut wt.engine, style) else {
-            debug_assert!(
-                false,
-                "{node:?} drew numeric text in {style:?}, which the window's engine does not know"
-            );
-            return true;
+        let (text_style, table) = match text::resolve_numeric(&wt.engine, style) {
+            text::NumericStyle::Unknown => return text::NumericOutcome::UnknownStyle,
+            text::NumericStyle::Ineligible => return text::NumericOutcome::Fallback,
+            text::NumericStyle::Pending => {
+                if !recheck {
+                    wt.record_numeric_waiter(node);
+                }
+                return text::NumericOutcome::Fallback;
+            }
+            text::NumericStyle::Ready(text_style, table) => (text_style, table),
         };
-        let Some(table) = table else {
-            return false;
-        };
-        if table.accepted == 0 {
-            return false;
+        if table.accepted == 0 || bytes.len() > MAX_NUM_BYTES {
+            return text::NumericOutcome::Fallback;
         }
         if bytes.is_empty() {
-            return true;
+            return text::NumericOutcome::Handled(());
         }
         let mut placed = [GlyphPlace::default(); MAX_NUM_BYTES];
-        let Some(info) = text::place_numeric(&table, bytes, &text_style, scale, &mut placed) else {
-            return false;
+        let Some(info) = text::place_numeric(table, bytes, text_style, scale, &mut placed) else {
+            return text::NumericOutcome::Fallback;
         };
         if limit_px.is_some_and(|limit| info.width_px > limit as f32) {
-            return false;
+            return text::NumericOutcome::Fallback;
         }
         if bytes.iter().all(|&b| b == b' ') {
-            return true;
+            return text::NumericOutcome::Handled(());
         }
-        let Some(envelope) = wt.numeric_ink_envelope(style, &table, info.device_size, scale) else {
-            return true;
+        let Some(envelope) = WindowText::numeric_ink_envelope_in(
+            &wt.fonts,
+            &mut wt.numeric_ink,
+            style,
+            table,
+            info.device_size,
+            scale,
+        ) else {
+            return text::NumericOutcome::Handled(());
         };
         let origin_px = anchor_origin_px(base, at, [info.width_px, info.height_px], align, scale);
         let mut positions = [[0_i32; 2]; MAX_NUM_BYTES];
@@ -1907,7 +1834,7 @@ impl PaintCx<'_> {
                 });
         self.scratch
             .push_glyph_run(row, bounds, AA_PAD_PX + SNAP_PAD_PX, info.len, glyphs);
-        true
+        text::NumericOutcome::Handled(())
     }
 
     fn text_str_with_width(
@@ -1919,6 +1846,24 @@ impl PaintCx<'_> {
         align: Align2,
         paint: Paint,
     ) {
+        if self
+            .text
+            .as_deref()
+            .is_some_and(|wt| wt.maybe_numeric(style))
+        {
+            match self.try_emit_numeric(at, text.as_bytes(), style, max_px, align, paint) {
+                text::NumericOutcome::Handled(()) => return,
+                text::NumericOutcome::UnknownStyle => {
+                    debug_assert!(
+                        false,
+                        "{:?} drew text in {style:?}, which the window's engine does not know",
+                        self.node
+                    );
+                    return;
+                }
+                text::NumericOutcome::Fallback => {}
+            }
+        }
         let scale = self.scale;
         let base = self.base;
         let row = self.row;
