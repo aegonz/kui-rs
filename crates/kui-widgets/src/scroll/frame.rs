@@ -182,13 +182,16 @@ impl Body for ScrollFrameBody {
                 let cur = ScrollState::get_offset(cx.lease(), state);
                 let clamped = clamp_offset(cur, max, axes);
                 let next = clamp_offset([clamped[0] - dx, clamped[1] - dy], max, axes);
-                if next == clamped {
-                    return Handled::No;
+                if next != cur {
+                    cx.lease().update(state, |st, marks| {
+                        st.offset.set(marks, next);
+                    });
                 }
-                cx.lease().update(state, |st, marks| {
-                    st.offset.set(marks, next);
-                });
-                Handled::Yes
+                if next == clamped {
+                    Handled::No
+                } else {
+                    Handled::Yes
+                }
             }
             _ => Handled::No,
         }

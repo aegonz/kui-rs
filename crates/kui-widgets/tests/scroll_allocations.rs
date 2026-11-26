@@ -87,16 +87,16 @@ fn on_tog(cx: &mut ActionCx<'_>, st: StateId<AppState>, (): (), (): ()) {
 
 #[derive(PartialEq)]
 struct ThousandRowScreen {
-    scroll: Option<StateId<ScrollState>>,
-    app: Option<StateId<AppState>>,
+    scroll: StateId<ScrollState>,
+    app: StateId<AppState>,
     style: StyleId,
     scrollbar: bool,
 }
 
 impl Component for ThousandRowScreen {
     fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-        let scroll = self.scroll.expect("scroll");
-        let app = self.app.expect("app");
+        let scroll = self.scroll;
+        let app = self.app;
         let app_ref = rd.state(app);
         let checked = *rd.local(&app_ref.checked);
         let viewport_h = *rd.local(&app_ref.viewport_h);
@@ -220,8 +220,8 @@ impl Rig {
             (scroll, app, themes, slate, teal, alt)
         };
         let phases = unrooted.root(themes.root(ThousandRowScreen {
-            scroll: Some(scroll),
-            app: Some(app),
+            scroll,
+            app,
             style,
             scrollbar,
         }));
