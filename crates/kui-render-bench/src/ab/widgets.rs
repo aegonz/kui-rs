@@ -26,7 +26,7 @@
 use std::hint::black_box;
 
 use kui_theme_rubber::RUBBER;
-use kui_widgets::ab::{BuilderLoad, ThemeLoad, ThemeStep};
+use kui_widgets::ab::{BuilderLoad, ReleaseEaseLoad, ThemeLoad, ThemeStep};
 use kui_widgets::feel::{Feel, Finish, Part};
 
 use super::cells::measure;
@@ -48,8 +48,11 @@ const THEMES: [(&str, ThemeStep); 3] = [
 /// The builder's reconcile workload.
 const BUILDER: &str = "widgets/reconcile_10k_equal";
 
+/// One key easing its press release among 1,000 mounted keys (`WM1 P2`).
+const RELEASE_EASE: &str = "widgets/release_ease_1k";
+
 /// The workloads, in report order.
-pub const NAMES: [&str; 4] = [THEMES[0].0, THEMES[1].0, THEMES[2].0, BUILDER];
+pub const NAMES: [&str; 5] = [THEMES[0].0, THEMES[1].0, THEMES[2].0, BUILDER, RELEASE_EASE];
 
 /// Run the workload `name` (one of [`NAMES`]).
 ///
@@ -59,6 +62,12 @@ pub const NAMES: [&str; 4] = [THEMES[0].0, THEMES[1].0, THEMES[2].0, BUILDER];
 pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
     if name == BUILDER {
         let mut load = BuilderLoad::new();
+        return measure(name, advisory, |_| {
+            black_box(load.frame());
+        });
+    }
+    if name == RELEASE_EASE {
+        let mut load = ReleaseEaseLoad::new();
         return measure(name, advisory, |_| {
             black_box(load.frame());
         });

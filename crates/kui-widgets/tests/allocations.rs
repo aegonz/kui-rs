@@ -451,3 +451,195 @@ fn a_warm_sealed_pinned_and_mode_pair_switch_allocates_nothing() {
         "scheme switches published palette writes"
     );
 }
+
+static ALLOC_MOTION_KEY: Recipe = Recipe {
+    press: kui_widgets::feel::Press {
+        scale: 0.982,
+        dy: 1.0,
+    },
+    motion: [
+        kui_widgets::feel::Transition::INSTANT,
+        kui_widgets::feel::Transition {
+            ms: 150,
+            curve: kui_widgets::feel::Curve::EaseOut,
+            sweep: kui_widgets::feel::Sweep::Scale,
+        },
+        kui_widgets::feel::Transition::INSTANT,
+        kui_widgets::feel::Transition::INSTANT,
+        kui_widgets::feel::Transition::INSTANT,
+    ],
+    ..*kui_widgets::probe::FEEL.recipe(Part::Key, Finish::Neutral)
+};
+static ALLOC_MOTION_FEEL: Feel = kui_widgets::probe::FEEL
+    .derive("alloc-motion")
+    .part(Part::Key, &ALLOC_MOTION_KEY);
+
+#[derive(PartialEq)]
+struct ThousandMotionBoard;
+
+impl Component for ThousandMotionBoard {
+    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        ui.column(Flex::column().gap(2.0), |ui| {
+            for row in 0..25 {
+                ui.key(row).row(Flex::row().gap(2.0), |ui| {
+                    for col in 0..40 {
+                        ui.key(row * 40 + col).add(Button::new(()));
+                    }
+                });
+            }
+        });
+    }
+}
+
+fn first_button_center(phases: &Phases) -> kui_core::input::Point {
+    let nodes = phases.nodes();
+    let mut stack = vec![phases.root()];
+    let mut found = None;
+    while let Some(id) = stack.pop() {
+        if phases.body::<kui_widgets::ButtonBody<()>>(id).is_some() {
+            found = Some(id);
+            break;
+        }
+        let kids: Vec<_> = nodes.children(id).unwrap().iter().collect();
+        stack.extend(kids.into_iter().rev());
+    }
+    let btn0 = found.expect("first button");
+    let [_, _, width, height] = phases.rect(btn0).unwrap();
+    let (mut origin_x, mut origin_y) = (0.0, 0.0);
+    let mut at = Some(btn0);
+    while let Some(id) = at {
+        let rect = phases.rect(id).unwrap();
+        origin_x += rect[0];
+        origin_y += rect[1];
+        at = nodes.node(id).and_then(|n| n.parent());
+    }
+    kui_core::input::Point::new(origin_x + 0.5 * width, origin_y + 0.5 * height)
+}
+
+/// 1,000 mounted controls with chassis motion rows allocate zero heap bytes
+/// at rest, across press -> release -> mid-flight S-anim ticks -> settle, and
+/// after settle.
+#[test]
+fn a_thousand_controls_rest_press_release_and_settle_allocate_nothing() {
+    use kui_core::input::{Button as Pointer, Input, Modifiers, Pending, Stamp};
+    use std::time::{Duration, Instant};
+
+    let t0 = Instant::now();
+    let cfg = Config {
+        nodes: 2_048,
+        rows: 4_096,
+        ..Config::default()
+    };
+    let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
+    unrooted.set_viewport(2_048, 2_048, 1.0);
+    let theme = kui_widgets::Theme::new(
+        kui_widgets::probe::SCHEME,
+        kui_widgets::probe::PALETTE,
+        &ALLOC_MOTION_FEEL,
+    );
+    let themes = theme.install(&mut unrooted.lease());
+    let mut phases = unrooted.root(themes.root(ThousandMotionBoard));
+    let mut delta = FrameDelta::with_capacity(DeltaCapacity::STARTING);
+    let mut pending = Pending::new();
+    phases.frame_sampled(true, t0, &mut delta);
+    delta.reset();
+
+    let pt = first_button_center(&phases);
+
+    let run_cycle = |phases: &mut Phases,
+                     pending: &mut Pending,
+                     delta: &mut FrameDelta,
+                     start: Instant|
+     -> (u64, u64, u64) {
+        pending.push(Input::Move {
+            at: pt,
+            stamp: Stamp::at(start),
+        });
+        pending.push(Input::Down {
+            button: Pointer::Primary,
+            at: pt,
+            modifiers: Modifiers::NONE,
+            stamp: Stamp::at(start),
+        });
+        phases.dispatch(pending, start);
+        phases.frame_sampled(false, start, delta);
+        delta.reset();
+
+        let t_rel = start + Duration::from_millis(16);
+        pending.push(Input::Up {
+            button: Pointer::Primary,
+            at: pt,
+            modifiers: Modifiers::NONE,
+            stamp: Stamp::at(t_rel),
+        });
+        phases.dispatch(pending, t_rel);
+        phases.frame_sampled(false, t_rel, delta);
+        delta.reset();
+
+        let mut props_runs = 0_u64;
+        let mut mid_paint = 0_u64;
+        let mut settle_paint = 0_u64;
+        for step in 1..=6_u64 {
+            let t = t_rel + Duration::from_millis(step * 25);
+            let before = phases.visits();
+            phases.frame_sampled(false, t, delta);
+            let v = phases.visits().since(before);
+            props_runs += v.lane(kui_core::phase::PROPS);
+            if step < 6 {
+                mid_paint += v.lane(PAINT);
+            } else {
+                settle_paint += v.lane(PAINT);
+            }
+            delta.reset();
+        }
+        (props_runs, mid_paint, settle_paint)
+    };
+
+    // Warm up one cycle.
+    let _ = run_cycle(
+        &mut phases,
+        &mut pending,
+        &mut delta,
+        t0 + Duration::from_millis(16),
+    );
+
+    // Measure rest frame + full animated cycle + post-settle idle.
+    let t_rest = t0 + Duration::from_millis(500);
+    let (rest_allocs, rest_visits) = allocations(|| {
+        let before = phases.visits();
+        phases.frame_sampled(false, t_rest, &mut delta);
+        delta.reset();
+        phases.visits().since(before)
+    });
+    assert_eq!(rest_allocs, 0, "1,000 controls at rest allocate 0");
+    assert_eq!(
+        rest_visits.nodes_visited(),
+        0,
+        "1,000 controls at rest visit 0"
+    );
+
+    let t_live = t_rest + Duration::from_millis(32);
+    let (cycle_allocs, (props_runs, mid_paint, settle_paint)) =
+        allocations(|| run_cycle(&mut phases, &mut pending, &mut delta, t_live));
+    assert_eq!(
+        cycle_allocs, 0,
+        "press -> release -> S-anim -> settle allocates 0"
+    );
+    assert_eq!(props_runs, 6, "all 6 mid-flight/settle Props frames ran");
+    assert_eq!(mid_paint, 0, "zero Paint runs during mid-flight scale ease");
+    assert_eq!(
+        settle_paint, 1,
+        "exactly 1 same-frame Paint on settle to return to ungrouped origin_row"
+    );
+    assert_eq!(phases.active_animations(), 0);
+    assert!(!phases.wants_frame());
+
+    let (post_allocs, post_visits) = allocations(|| {
+        let before = phases.visits();
+        phases.frame_sampled(false, t_live + Duration::from_millis(300), &mut delta);
+        delta.reset();
+        phases.visits().since(before)
+    });
+    assert_eq!(post_allocs, 0);
+    assert_eq!(post_visits.nodes_visited(), 0);
+}

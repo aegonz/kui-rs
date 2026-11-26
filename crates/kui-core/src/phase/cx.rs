@@ -1955,6 +1955,7 @@ pub struct PropsCx<'a> {
     pub(crate) scale: f32,
     pub(crate) motion_mode: MotionMode,
     pub(crate) anim: Option<&'a AnimTable>,
+    pub(crate) repaint: &'a mut bool,
 }
 
 impl PropsCx<'_> {
@@ -2048,6 +2049,17 @@ impl PropsCx<'_> {
             *self.child_offset = next;
             *self.offset_epoch += 1;
         }
+    }
+
+    /// Request a same-frame post-`Props` `Paint` pass for this node before
+    /// `FrameDelta` publication (for example, returning a settled animated
+    /// control to its ungrouped resting records so incremental matches fresh).
+    ///
+    /// Interim `WM1` hook — hidden from public docs so external widgets do not
+    /// depend on it before `AC5` (`bind_row` `on_end: Some(PAINT)`) replaces it.
+    #[doc(hidden)]
+    pub fn request_paint(&mut self) {
+        *self.repaint = true;
     }
 
     /// The frame's records.

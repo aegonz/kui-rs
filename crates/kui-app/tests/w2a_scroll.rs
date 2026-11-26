@@ -797,9 +797,14 @@ fn run_w2a_gpu_suite(scale: f32, with_chrome: bool) {
     );
     assert_eq!(delta_rows, 1, "scroll emits 1 RowWrite");
     assert_eq!(apply.record_bytes, 0, "scroll uploads 0 record bytes");
+    // Without chrome: only the single 64 B `RowKind::Scroll` row.
+    // With chrome: 1 scroll row + 2 scrolled controls (`Button` + `Toggle`)
+    // × 3 rows (`origin_row` + `row(0)` chassis affine + `row(1)` fade opacity)
+    // resolved in the dirty scroll subtree (0 rows for the 1,000 labels).
+    let expected_row_bytes = if with_chrome { 7 * 64 } else { 64 };
     assert_eq!(
-        apply.row_bytes, 64,
-        "scroll uploads only the single 64 B RowKind::Scroll row"
+        apply.row_bytes, expected_row_bytes,
+        "scroll uploads only the dirty scroll row and scrolled control chassis rows"
     );
     assert!(
         matches!(report.outcome, Outcome::Damaged(n) if n >= 1),

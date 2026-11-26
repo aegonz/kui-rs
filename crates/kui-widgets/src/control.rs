@@ -4,15 +4,12 @@
 
 use kui_core::input::CursorIcon;
 use kui_core::layout::{EdgeInsets, Size};
-use kui_core::node::{LaneBits, MountSpec, NodeFlags, NodeKind};
-use kui_core::phase::{MeasureCx, PAINT};
+use kui_core::node::{MountSpec, NodeFlags, NodeKind};
+use kui_core::phase::MeasureCx;
 use kui_text::StyleId;
 
 use crate::feel::{ChassisSpec, Layout, Recipe, State};
 use crate::text::Text;
-
-/// Paint's lane bit, marked when transient control state or focus ring changes.
-pub(crate) const PAINT_LANE: LaneBits = LaneBits::from_bits(1 << PAINT);
 
 /// Mount specification for an interactive control with optional label text:
 /// reads base reserve, owned rows, and segment settings from `chassis`, adds

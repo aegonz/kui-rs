@@ -277,6 +277,13 @@ fn trough_fits_exposes_machined_recipes_and_differs_from_rubber_and_probe() {
             dy: 0.5
         }
     );
+    for finish in Finish::ALL {
+        let r = TROUGH.recipe(Part::Key, finish);
+        assert_eq!(r.motion[kui_widgets::feel::Motion::PressIn as usize].ms, 0);
+        let rel = r.motion[kui_widgets::feel::Motion::Release as usize];
+        assert!(rel.ms > 0 && rel.ms <= 160, "{finish:?}: rel.ms={}", rel.ms);
+        assert_eq!(rel.sweep, kui_widgets::feel::Sweep::Scale);
+    }
 
     // Trough's Positive/Negative keys carry a 1 pt Hairline border (unlike Rubber's Clear).
     for (finish, expected_ink) in [

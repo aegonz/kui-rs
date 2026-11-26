@@ -1160,7 +1160,10 @@ impl AnimTable {
                 } => {
                     let settled = match sample_time {
                         Some(t) => value.is_settled(t, scale),
-                        None => self.motion_mode == MotionMode::Off,
+                        // Unsampled `Phases::frame()` samples one-shots at their exact end
+                        // values (`sample` / `is_settled`), so retire them in the same pass
+                        // instead of wedging `wants_frame()`.
+                        None => true,
                     };
                     if settled {
                         *final_written = true;

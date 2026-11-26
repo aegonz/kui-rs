@@ -525,6 +525,7 @@ fn expected(
     ring: Option<&Recipe>,
     [x, y]: [f32; 2],
     row: RowIndex,
+    ring_row: RowIndex,
 ) -> Vec<QuadRec> {
     let rect = [x, y, x + W, y + H];
     let radii = recipe.radius;
@@ -533,7 +534,7 @@ fn expected(
     let ring_quads = |ring: &Recipe, out: &mut Vec<QuadRec>| {
         for layer in ring.look(State::Idle).layers {
             if let Layer::Ring { grow, width, token } = *layer {
-                out.push(ring_quad(look, rect, radii, (grow, width, token), row));
+                out.push(ring_quad(look, rect, radii, (grow, width, token), ring_row));
             }
         }
     };
@@ -609,7 +610,7 @@ fn drawn(feel: &'static Feel) -> Vec<(Swatch, Vec<QuadRec>, Vec<QuadRec>)> {
             let ring = swatch
                 .ring
                 .then(|| feel.recipe(Part::FocusRing, swatch.finish));
-            let want = expected(look, recipe, swatch.state, ring, [x0, y0], row);
+            let want = expected(look, recipe, swatch.state, ring, [x0, y0], row, row);
             (swatch, got, want)
         })
         .collect()
@@ -654,16 +655,36 @@ fn keys_drawn(feel: &'static Feel) -> Vec<(String, Vec<QuadRec>, Vec<QuadRec>)> 
     let mut check = |w: &Window, key: NodeId, f: usize, state: State, ring: bool| {
         let finish = Finish::ALL[f];
         let got = w.quads(key);
-        let row = RowIndex::new(got.first().map_or(0, Record::row)).expect("a row");
+        let node_ref = w.phases.nodes().node(key).expect("mounted key");
+        let origin_row = node_ref.origin_row().expect("key segment origin_row");
+        let chassis_row = node_ref.rows().get(0).expect("key chassis row(0)");
+        let ring_row = RowIndex::new(origin_row.index()).expect("origin row index");
         let [x0, y0, _, _] = w.bounds(key);
+        let replay = w.replay();
+        let origin_local = replay
+            .rows()
+            .iter()
+            .find(|rw| rw.id.index() == origin_row.index())
+            .expect("origin row in replay")
+            .row;
+        assert_eq!(
+            origin_local.affine[2],
+            [x0, y0],
+            "segment root origin_row carries window offset"
+        );
         let look = w
             .phases
             .body::<Root<common::Screen>>(w.phases.root())
             .expect("the root")
             .look();
         let recipe = feel.recipe(Part::Key, finish);
+        let row = if state == State::Pressed && recipe.press.scale != 1.0 {
+            RowIndex::new(chassis_row.index()).expect("chassis row index")
+        } else {
+            ring_row
+        };
         let ring = ring.then(|| feel.recipe(Part::FocusRing, finish));
-        let want = expected(look, recipe, state, ring, [x0, y0], row);
+        let want = expected(look, recipe, state, ring, [0.0, 0.0], row, ring_row);
         let what = format!("{} {finish:?} {state:?} ring {}", feel.name, ring.is_some());
         out.push((what, got, want));
     };
@@ -975,7 +996,7 @@ fn every_surface_record_and_layout_is_the_probes() {
                 Elevation::Float => Part::Float,
             };
             let recipe = feel.recipe(part, Finish::Neutral);
-            let want = expected(look, recipe, State::Idle, None, [x, y], row);
+            let want = expected(look, recipe, State::Idle, None, [x, y], row, row);
             assert_eq!(got, want, "{} {elevation:?}", feel.name);
             records.push(got);
         }
@@ -1083,11 +1104,26 @@ const fn with_layers(layers: &'static [Layer], layout: &'static Layout) -> Recip
     }
 }
 
+#[derive(PartialEq)]
+struct ReserveScreen {
+    field_state: kui_core::phase::StateId<kui_widgets::FieldState>,
+    style: kui_text::StyleId,
+}
+
+impl Component for ReserveScreen {
+    fn view(&self, _rd: &kui_core::phase::Rd<'_, kui_core::phase::lane::Build>, ui: &mut Ui<'_>) {
+        ui.column(kui_core::layout::Flex::column().gap(8.0), |ui| {
+            ui.add(kui_widgets::Button::new(()));
+            ui.add(kui_widgets::Toggle::new(true, ()));
+            ui.add(kui_widgets::TextField::new(self.field_state, self.style).width(160.0));
+        });
+    }
+}
+
 #[test]
 fn wt_seam_part_chassis_and_theme_getters() {
-    use kui_core::layout::Flex;
     use kui_core::node::{RecordReserve, SegmentSpec};
-    use kui_core::phase::{Config, Phases, Rd, TextConfig, lane};
+    use kui_core::phase::{Config, Phases, TextConfig};
     use kui_records::{DeltaCapacity, FrameDelta, KindId};
     use kui_text::{DeclaredStyles, TextStyle};
     use kui_widgets::{Button, ChassisSpec, FieldState, TextField, Toggle, Widget};
@@ -1100,12 +1136,16 @@ fn wt_seam_part_chassis_and_theme_getters() {
             RecordReserve::NONE.records(KindId::Quad, spec.quads),
             "{part:?} single-run reserve matches quads"
         );
-        assert_eq!(spec.rows, 0, "{part:?} rows stay 0 until WM1");
+        let (expected_rows, expected_root) = match part {
+            Part::Key => (2, true),
+            _ => (0, false),
+        };
+        assert_eq!(spec.rows, expected_rows, "{part:?} chassis rows");
         assert_eq!(
             spec.segment,
             SegmentSpec {
                 overlay: false,
-                root: false,
+                root: expected_root,
             },
             "{part:?} segment"
         );
@@ -1165,20 +1205,6 @@ fn wt_seam_part_chassis_and_theme_getters() {
             .records(KindId::Quad, 1)
     );
 
-    #[derive(PartialEq)]
-    struct ReserveScreen {
-        field_state: kui_core::phase::StateId<FieldState>,
-        style: kui_text::StyleId,
-    }
-    impl Component for ReserveScreen {
-        fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-            ui.column(Flex::column().gap(8.0), |ui| {
-                ui.add(Button::new(()));
-                ui.add(Toggle::new(true, ()));
-                ui.add(TextField::new(self.field_state, self.style).width(160.0));
-            });
-        }
-    }
     let mut phases = unrooted.root(themes.root(ReserveScreen { field_state, style }));
     let mut delta = FrameDelta::with_capacity(DeltaCapacity {
         arena_bytes: 32 << 10,

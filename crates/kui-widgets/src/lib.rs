@@ -92,6 +92,7 @@
 #[doc(hidden)]
 pub mod ab;
 mod button;
+pub mod chassis;
 mod container;
 mod control;
 mod divider;
@@ -145,6 +146,7 @@ pub(crate) const fn non_negative(value: f32) -> f32 {
 mod tests;
 
 pub use button::{Button, ButtonBody, Click, Interaction, Response};
+pub use chassis::{CUES, Cue, Cues};
 pub use container::{Container, GridLayout, Tracks};
 pub use divider::{Divider, DividerBody};
 pub use feel::{ChassisSpec, Feel, Finish, Part, PartDraw, Recipe, State, paint_part};
@@ -154,6 +156,7 @@ pub use field::{
 };
 #[doc(hidden)]
 pub use key::key_at;
+pub use kui_core::anim::MotionMode;
 pub use label::{CellSource, DEFAULT_DYNAMIC_RESERVE, Label, LabelBody, LabelValue};
 #[doc(hidden)]
 pub use label::{LabelCell, LabelSource};

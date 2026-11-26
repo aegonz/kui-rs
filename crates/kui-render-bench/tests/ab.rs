@@ -70,6 +70,8 @@ fn a_render_run_reports_what_the_names_list() {
             "render/glyphs_turned_tick",
             "render/mixed_quads_glyphs_tick",
             "render/feel_switch_1k",
+            "render/scroll_keys_100",
+            "render/scroll_keys_1k",
             "render/empty_full",
             "render/rows_1k_scroll_1",
             "render/rows_1k_scroll_subpx",
@@ -105,12 +107,13 @@ fn the_binary_lists_and_measures_the_render_workloads() {
          core/reconcile_10k_move_down\n\
          core/paint_tick\ncore/paint_equal\ncore/paint_full\n\
          widgets/feel_switch_1k\nwidgets/feel_override_1k\nwidgets/scheme_switch_1k\n\
-         widgets/reconcile_10k_equal\n\
+         widgets/reconcile_10k_equal\nwidgets/release_ease_1k\n\
          render/rrect_tick\nrender/lines_tick\nrender/quads_145k_churn\nrender/list_2k_scroll\n\
          render/list_2k_resize\nrender/list_2k_move\nrender/list_2k_reshape\n\
          render/list_flush_2k_resize\nrender/rrect_damaged_tick\nrender/lines_damaged_tick\n\
          render/list_2k_damaged_row\nrender/glyphs_tick\nrender/glyphs_turned_tick\n\
          render/mixed_quads_glyphs_tick\nrender/feel_switch_1k\n\
+         render/scroll_keys_100\nrender/scroll_keys_1k\n\
          render/empty_full\n\
          render/rows_1k_scroll_1\nrender/rows_1k_scroll_subpx\nrender/rows_1k_pan_pane\n\
          render/rows_1k_whole\nrender/rows_4k_scroll_1\nrender/rows_4k_scroll_subpx\n\
@@ -213,7 +216,8 @@ fn the_widgets_workloads_allocate_nothing_once_warm() {
             "widgets/feel_switch_1k",
             "widgets/feel_override_1k",
             "widgets/scheme_switch_1k",
-            "widgets/reconcile_10k_equal"
+            "widgets/reconcile_10k_equal",
+            "widgets/release_ease_1k",
         ]
     );
     for run in &runs {

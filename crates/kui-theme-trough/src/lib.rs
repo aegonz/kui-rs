@@ -784,11 +784,27 @@ static TROUGH_NEGATIVE: Recipe = Recipe {
     motion: KEY_MOTION,
 };
 
-static TROUGH_FOCUS_RING: Recipe = Recipe::ring(&[Layer::Ring {
-    grow: 4.0,
-    width: 2.0,
-    token: Token::Accent,
-}]);
+/// CNC Trough focus ring settle fade (90 ms ease-out on keyboard focus-in).
+const TROUGH_RING_MOTION: [Transition; MOTIONS] = [
+    Transition::INSTANT,
+    Transition::INSTANT,
+    Transition::INSTANT,
+    Transition::INSTANT,
+    Transition {
+        ms: 90,
+        curve: Curve::EaseOut,
+        sweep: Sweep::Fade(0b001),
+    },
+];
+
+static TROUGH_FOCUS_RING: Recipe = Recipe {
+    motion: TROUGH_RING_MOTION,
+    ..Recipe::ring(&[Layer::Ring {
+        grow: 4.0,
+        width: 2.0,
+        token: Token::Accent,
+    }])
+};
 
 static TROUGH_FIELD_RING: Recipe = Recipe::ring(&[Layer::Ring {
     grow: 2.0,

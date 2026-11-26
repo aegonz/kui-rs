@@ -5,6 +5,7 @@
 
 #![allow(dead_code, reason = "each test file uses its own share of the harness")]
 
+use std::collections::BTreeMap;
 use std::time::Instant;
 
 use kui_core::cells::Local;
@@ -209,6 +210,9 @@ pub struct Window {
     pub themes: Option<Themes>,
     pub scale: f32,
     rows: usize,
+    /// Mirror of node-owned property rows emitted by `Props` passes (`replay`
+    /// only emits `origin_row`s).
+    row_mirror: BTreeMap<u32, RowLocal>,
 }
 
 impl Window {
@@ -245,7 +249,7 @@ impl Window {
     ) -> Self {
         let config = Config {
             nodes: 256,
-            rows: 64,
+            rows: 128,
             ..Config::default()
         };
         let mut unrooted = Phases::unrooted(config, || {}, |_| {});
@@ -287,15 +291,29 @@ impl Window {
             themes,
             scale,
             rows,
+            row_mirror: BTreeMap::new(),
         };
         window.frame();
         window
+    }
+
+    fn record_rows(&mut self) {
+        if self.delta.flags.contains(kui_records::DeltaFlags::FULL) {
+            self.row_mirror.clear();
+        }
+        for &id in self.delta.removed_rows() {
+            self.row_mirror.remove(&id.index());
+        }
+        for write in self.delta.rows() {
+            self.row_mirror.insert(write.id.index(), write.row);
+        }
     }
 
     /// One frame, then the hover re-test after it; the visits it made.
     pub fn frame(&mut self) -> Visits {
         let before = self.phases.visits();
         self.phases.frame(false, &mut self.delta);
+        self.record_rows();
         self.delta.reset();
         self.phases.rehover(Instant::now());
         self.phases.visits().since(before)
@@ -315,6 +333,7 @@ impl Window {
     pub fn frame_palette(&mut self) -> (Visits, Vec<(u32, Vec<PaletteEntry>)>) {
         let before = self.phases.visits();
         self.phases.frame(false, &mut self.delta);
+        self.record_rows();
         let writes = self
             .delta
             .palette_writes()
@@ -432,10 +451,22 @@ impl Window {
         Point::new(x0 + fx * (x1 - x0), y0 + fy * (y1 - y0))
     }
 
-    /// A FULL replay: what a FULL frame would publish now.
+    /// A FULL replay: what a FULL frame would publish now, including mirrored
+    /// node-owned chassis rows.
     pub fn replay(&self) -> FrameDelta {
         let mut delta = FrameDelta::with_capacity(DELTA);
         self.phases.replay(&mut delta);
+        let mut replay_indices = std::collections::BTreeSet::new();
+        for w in delta.rows() {
+            replay_indices.insert(w.id.index());
+        }
+        for (&idx, &row) in &self.row_mirror {
+            if !replay_indices.contains(&idx)
+                && let Ok(id) = kui_records::PropId::new(idx, 1)
+            {
+                delta.write_row(id, row);
+            }
+        }
         delta
     }
 
@@ -558,11 +589,19 @@ fn resolve(writes: &[kui_records::RowWrite]) -> Vec<RowResolved> {
             return done;
         }
         let row = local[i].expect("every row a record names is written");
-        let affine = match row.parent() {
-            None => row.affine,
-            Some(parent) => compose(get(parent.get() as usize, local, out).affine, row.affine),
+        let (affine, opacity) = match row.parent() {
+            None => (row.affine, row.opacity),
+            Some(parent) => {
+                let p = get(parent.get() as usize, local, out);
+                (compose(p.affine, row.affine), p.opacity * row.opacity)
+            }
         };
-        let resolved = RowResolved::new(affine, 1.0, RowLocal::NO_CLIP, RowResolved::UNCLIPPED_BOX);
+        let resolved = RowResolved::new(
+            affine,
+            opacity,
+            RowLocal::NO_CLIP,
+            RowResolved::UNCLIPPED_BOX,
+        );
         out[i] = Some(resolved);
         resolved
     }

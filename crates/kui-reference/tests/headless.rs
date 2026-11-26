@@ -38,6 +38,21 @@ fn glyph_lock() -> std::sync::MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Bound-step active tactile transitions to rest before idle or fresh-parity
+/// assertions (0 extra steps when the display link is already stopped).
+fn settle_motion(harness: &mut Harness) {
+    for _ in 0..24 {
+        if !harness.link_running() {
+            break;
+        }
+        harness.step();
+    }
+    assert!(
+        !harness.link_running(),
+        "settle_motion: display link still running after 24 steps"
+    );
+}
+
 #[test]
 fn the_window_and_its_clear_are_the_deck() {
     let (opts, _styles) = options_system();
@@ -108,6 +123,7 @@ fn idle_window_does_no_work_initially_and_after_interactions() {
     assert!(snap.scroll_offset[1] > 80.0);
 
     // Settled after all interactions: 120 idle refreshes do zero work.
+    settle_motion(&mut harness);
     harness.assert_idle(120);
 
     // Positive control: a pointer move triggers a clean build (1, 1, 0).
@@ -323,6 +339,7 @@ fn assert_incremental_matches_fresh(
     harness.pointer_move(2.0, 2.0);
     harness.key_named(NamedKey::Tab, Modifiers::NONE);
     harness.step();
+    settle_motion(harness);
     if check_pixels {
         assert!(
             harness.wait_for_glyphs(Duration::from_secs(5)),
@@ -356,6 +373,7 @@ fn assert_incremental_matches_fresh(
     }
     fresh.pointer_move(2.0, 2.0);
     fresh.step();
+    settle_motion(&mut fresh);
     if check_pixels {
         assert!(
             fresh.wait_for_glyphs(Duration::from_secs(5)),

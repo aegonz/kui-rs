@@ -12,16 +12,17 @@ use kui_core::input::{CursorIcon, Event, Handled};
 use kui_core::layout::{Align2, Size};
 use kui_core::node::MountSpec;
 use kui_core::paint::CornerRadii;
-use kui_core::phase::{Action, Body, CursorCx, EventCx, Lease, MeasureCx, PaintCx, Rd, lane};
+use kui_core::phase::{
+    Action, Body, CursorCx, EventCx, Lease, MeasureCx, PaintCx, PropsCx, Rd, lane,
+};
 use kui_text::StyleId;
 
 use crate::button::Interaction;
-use crate::control::{
-    PAINT_LANE, content_max_width, control_cursor, control_spec, measure_labeled, press_dy,
-};
-use crate::feel::{Finish, Part, PartDraw, State, paint_part};
+use crate::chassis::{self, ChassisMotion};
+use crate::control::{content_max_width, control_cursor, control_spec, measure_labeled, press_dy};
+use crate::feel::{Finish, Part, PartDraw, Recipe, State, paint_part, paint_part_styled};
 use crate::kinds;
-use crate::look::{WidgetInput, WidgetProps};
+use crate::look::{Look, Mute, WidgetInput, WidgetProps};
 use crate::text::Text;
 use crate::theme::Token;
 use crate::widget::Widget;
@@ -186,14 +187,16 @@ impl<C: OnToggle> Widget for Toggle<C> {
     fn make() -> ToggleBody<C> {
         ToggleBody {
             interaction: Interaction::default(),
+            motion: ChassisMotion::new(),
             toggle: PhantomData,
         }
     }
 }
 
-/// [`Toggle`]'s body: transient [`Interaction`] state only.
+/// [`Toggle`]'s body: transient [`Interaction`] and chassis motion state.
 pub struct ToggleBody<C> {
     interaction: Interaction,
+    motion: ChassisMotion,
     toggle: PhantomData<fn() -> C>,
 }
 
@@ -206,6 +209,78 @@ impl<C> ToggleBody<C> {
     /// The resolved visual [`State`] drawn for props `(enabled, checked)`.
     pub const fn state(&self, enabled: bool, checked: bool) -> State {
         toggle_state(self.interaction, enabled, checked)
+    }
+
+    /// Cold paint path for toggles with active press scale, release ease, or
+    /// fade routing (`P1`, `R7`). Resting toggles record ungrouped on `origin_row`.
+    #[cold]
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "cold paint path outlined from ToggleBody::paint to keep steady feel switches lean"
+    )]
+    fn paint_cold(
+        &mut self,
+        cx: &mut PaintCx<'_>,
+        toggle: &Toggle<C>,
+        look: Look,
+        recipe: &Recipe,
+        state: State,
+        size: Size,
+        ring: Option<&Recipe>,
+        center_y: f32,
+        pip_rect: [f32; 4],
+        pip_radii: CornerRadii,
+        pip_paint: kui_records::Paint,
+    ) {
+        let tracks_size = self.motion.tracks_size();
+        if tracks_size && !cx.is_recheck() {
+            self.motion.note_size(size);
+        }
+        let chassis_row = tracks_size.then(|| self.motion.chassis_row(cx)).flatten();
+        let part = PartDraw::new(recipe, state, [0.0, 0.0, size.width, size.height]).ring(ring);
+        if ring.is_none() && !self.motion.has_fade() {
+            let draw_plain = |cx: &mut PaintCx<'_>| {
+                let ink = paint_part(cx, look, part);
+                cx.fill_rrect(pip_rect, pip_radii, pip_paint);
+                if let Some(ref label) = toggle.label
+                    && ink != Token::Clear
+                {
+                    paint_toggle_label(cx, look, recipe, center_y, ink, label);
+                }
+            };
+            if let Some(row) = chassis_row {
+                cx.group(row, draw_plain);
+            } else {
+                draw_plain(cx);
+            }
+            return;
+        }
+
+        let muted = look.muted().contains(Mute::MOTION);
+        let fade_mask = if muted { 0 } else { self.motion.fade_mask() };
+        let ring_fade = !muted && self.motion.ring_fade();
+        let ink_fade = !muted && self.motion.ink_fade();
+        let fade_row = cx.row(1);
+        let ink = paint_part_styled(cx, look, part, chassis_row, fade_row, fade_mask, ring_fade);
+        if let Some(row) = chassis_row {
+            cx.group(row, |cx| cx.fill_rrect(pip_rect, pip_radii, pip_paint));
+        } else {
+            cx.fill_rrect(pip_rect, pip_radii, pip_paint);
+        }
+
+        if let Some(ref label) = toggle.label
+            && ink != Token::Clear
+        {
+            let label_row = if ink_fade { fade_row } else { chassis_row };
+            if let Some(row) = label_row {
+                cx.group(row, |cx| {
+                    paint_toggle_label(cx, look, recipe, center_y, ink, label);
+                });
+            } else {
+                paint_toggle_label(cx, look, recipe, center_y, ink, label);
+            }
+        }
     }
 }
 
@@ -234,14 +309,10 @@ impl<C: OnToggle> Body for ToggleBody<C> {
         }
         let size = cx.size();
         let state = toggle_state(self.interaction, toggle.enabled, toggle.checked);
-        let part = PartDraw::new(recipe, state, [0.0, 0.0, size.width, size.height]).ring(ring);
-        let ink = paint_part(cx, look, part);
-
         let insets = recipe.layout.insets;
         let inner_w = (size.width - insets.left - insets.right).max(0.0);
         let inner_h = (size.height - insets.top - insets.bottom).max(0.0);
         let center_y = insets.top + 0.5 * inner_h + press_dy(recipe, state);
-
         let pip_x = if toggle.label.is_some() {
             insets.left
         } else {
@@ -249,44 +320,55 @@ impl<C: OnToggle> Body for ToggleBody<C> {
         };
         let pip_y = center_y - 0.5 * INDICATOR_SIZE;
         let pip_tok = indicator_token(toggle.finish, toggle.enabled, toggle.checked);
-        cx.fill_rrect(
-            [pip_x, pip_y, pip_x + INDICATOR_SIZE, pip_y + INDICATOR_SIZE],
-            CornerRadii::all(INDICATOR_SIZE * 0.5),
-            look.paint(pip_tok),
-        );
+        let pip_rect = [pip_x, pip_y, pip_x + INDICATOR_SIZE, pip_y + INDICATOR_SIZE];
+        let pip_radii = CornerRadii::all(INDICATOR_SIZE * 0.5);
+        let pip_paint = look.paint(pip_tok);
 
-        if let Some((ref text, style)) = toggle.label
-            && ink != Token::Clear
-        {
-            let chrome_w = INDICATOR_SIZE + INDICATOR_GAP;
-            let text_x = insets.left + chrome_w;
-            let max_text_w = content_max_width(cx.committed_max_width(), insets, chrome_w);
-            cx.text_str_within(
-                [text_x, center_y],
-                text.as_str(),
-                style,
-                max_text_w,
-                Align2::LEFT_CENTER,
-                look.paint(ink),
-            );
+        if ring.is_none() && !self.motion.is_active() {
+            let part = PartDraw::new(recipe, state, [0.0, 0.0, size.width, size.height]);
+            let ink = paint_part(cx, look, part);
+            cx.fill_rrect(pip_rect, pip_radii, pip_paint);
+            if let Some(ref label) = toggle.label
+                && ink != Token::Clear
+            {
+                paint_toggle_label(cx, look, recipe, center_y, ink, label);
+            }
+            return;
         }
+
+        self.paint_cold(
+            cx, toggle, look, recipe, state, size, ring, center_y, pip_rect, pip_radii, pip_paint,
+        );
+    }
+
+    fn props(&mut self, rd: &Rd<'_, lane::Props>, cx: &mut PropsCx<'_>) {
+        let toggle = rd.widget::<Toggle<C>>();
+        self.motion.write_props(cx, toggle.look, toggle.enabled);
     }
 
     fn event(&mut self, cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
         let Some(toggle) = cx.widget::<Toggle<C>>() else {
             return Handled::No;
         };
-        let (enabled, checked, on_toggle) = (toggle.enabled, toggle.checked, toggle.on_toggle);
-        let out = self.interaction.event_with(event, enabled, cx.size(), |i| {
-            toggle_state(i, enabled, checked)
-        });
-        if out.capture {
-            cx.capture();
-        }
-        if out.changed {
-            let node = cx.node();
-            cx.lease().dirty(node, PAINT_LANE);
-        }
+        let (look, finish, enabled, checked, on_toggle) = (
+            toggle.look,
+            toggle.finish,
+            toggle.enabled,
+            toggle.checked,
+            toggle.on_toggle,
+        );
+        let out = chassis::react_with(
+            cx,
+            &mut self.interaction,
+            &mut self.motion,
+            event,
+            chassis::ReactSpec {
+                target: chassis::ControlTarget::new(look, Part::Key, finish, enabled),
+                pinned: None,
+                checked: Some(checked),
+            },
+            |i| toggle_state(i, enabled, checked),
+        );
         if out.activate {
             on_toggle.toggle(cx.lease());
         }
@@ -297,4 +379,29 @@ impl<C: OnToggle> Body for ToggleBody<C> {
         let toggle = cx.widget::<Toggle<C>>()?;
         Some(control_cursor(toggle.enabled))
     }
+}
+
+/// Outlined so unlabeled toggles keep a minimal register frame in
+/// [`ToggleBody::paint`] (`R7`).
+#[inline(never)]
+fn paint_toggle_label(
+    cx: &mut PaintCx<'_>,
+    look: Look,
+    recipe: &Recipe,
+    center_y: f32,
+    ink: Token,
+    (text, style): &(Text, StyleId),
+) {
+    let insets = recipe.layout.insets;
+    let chrome_w = INDICATOR_SIZE + INDICATOR_GAP;
+    let text_x = insets.left + chrome_w;
+    let max_text_w = content_max_width(cx.committed_max_width(), insets, chrome_w);
+    cx.text_str_within(
+        [text_x, center_y],
+        text.as_str(),
+        *style,
+        max_text_w,
+        Align2::LEFT_CENTER,
+        look.paint(ink),
+    );
 }

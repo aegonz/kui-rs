@@ -5,15 +5,18 @@ use std::marker::PhantomData;
 use kui_core::input::{Button as PointerButton, CursorIcon, Event, Handled, Key, NamedKey, Point};
 use kui_core::layout::{Align2, Size};
 use kui_core::node::MountSpec;
-use kui_core::phase::{Action, Body, CursorCx, EventCx, Lease, MeasureCx, PaintCx, Rd, lane};
+use kui_core::phase::{
+    Action, Body, CursorCx, EventCx, Lease, MeasureCx, PaintCx, PropsCx, Rd, lane,
+};
 use kui_text::StyleId;
 
-use crate::control::{
-    PAINT_LANE, content_max_width, control_cursor, control_spec, measure_labeled, press_dy,
+use crate::chassis::{self, ChassisMotion, Cue, Cues};
+use crate::control::{content_max_width, control_cursor, control_spec, measure_labeled, press_dy};
+use crate::feel::{
+    Finish, Part, PartDraw, Recipe, State, paint_part, paint_part_styled, recipe_motion_fits,
 };
-use crate::feel::{Finish, Part, PartDraw, Recipe, State, paint_part};
 use crate::kinds;
-use crate::look::{Look, RecipeRef, WidgetInput, WidgetProps};
+use crate::look::{Look, Mute, RecipeRef, WidgetInput, WidgetProps};
 use crate::text::Text;
 use crate::theme::Token;
 use crate::widget::Widget;
@@ -62,6 +65,8 @@ pub struct Response {
     pub capture: bool,
     /// The event was the control's.
     pub handled: Handled,
+    /// Motion and effect cues raised by this event's state difference.
+    pub cues: Cues,
 }
 
 /// A control's transient interaction state, and the rules each control
@@ -174,6 +179,8 @@ impl Interaction {
                     if enabled {
                         self.pressed = true;
                         out.capture = true;
+                    } else {
+                        out.cues.insert(Cue::Blocked);
                     }
                 }
             }
@@ -236,7 +243,32 @@ impl Interaction {
             }
             _ => {}
         }
-        out.changed = visual(*self) != visual(before) || self.ring(enabled) != before.ring(enabled);
+        let before_visual = visual(before);
+        let after_visual = visual(*self);
+        let was_pressed = before.pressed || before.space;
+        let is_pressed = self.pressed || self.space;
+        if enabled && !was_pressed && is_pressed {
+            out.cues.insert(Cue::PressIn);
+        }
+        if was_pressed && !is_pressed {
+            out.cues.insert(Cue::Release);
+        }
+        if out.activate {
+            out.cues.insert(Cue::Activate);
+        }
+        if enabled && !before.over && self.over {
+            out.cues.insert(Cue::HoverIn);
+        }
+        if enabled && before.over && !self.over {
+            out.cues.insert(Cue::HoverOut);
+        }
+        if enabled && !before.ring(enabled) && self.ring(enabled) {
+            out.cues.insert(Cue::FocusIn);
+        }
+        if after_visual == State::Blocked && out.activate {
+            out.cues.insert(Cue::Blocked);
+        }
+        out.changed = after_visual != before_visual || self.ring(enabled) != before.ring(enabled);
         out
     }
 }
@@ -360,6 +392,10 @@ impl<C: Click> Button<C> {
             recipe.most_layers() <= Part::Key.cap() as usize,
             "a pinned button recipe draws past Part::Key's layer cap"
         );
+        assert!(
+            recipe_motion_fits(recipe),
+            "a pinned button recipe exceeds MOTION_MS or has non-finite press/curve parameters"
+        );
         self.recipe = Some(RecipeRef(recipe));
         self
     }
@@ -381,14 +417,16 @@ impl<C: Click> Widget for Button<C> {
     fn make() -> ButtonBody<C> {
         ButtonBody {
             interaction: Interaction::default(),
+            motion: ChassisMotion::new(),
             click: PhantomData,
         }
     }
 }
 
-/// A key button's body: its interaction state, nothing else.
+/// A key button's body: its transient interaction and chassis motion state.
 pub struct ButtonBody<C> {
     interaction: Interaction,
+    motion: ChassisMotion,
     click: PhantomData<fn() -> C>,
 }
 
@@ -396,6 +434,65 @@ impl<C> ButtonBody<C> {
     /// Its interaction state.
     pub const fn interaction(&self) -> Interaction {
         self.interaction
+    }
+    /// Cold paint path for buttons with active press scale, release ease, or
+    /// fade routing (`P1`). Resting buttons record ungrouped on `origin_row`.
+    #[cold]
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "cold paint path outlined from ButtonBody::paint to keep steady feel switches lean"
+    )]
+    fn paint_cold(
+        &mut self,
+        cx: &mut PaintCx<'_>,
+        button: &Button<C>,
+        look: Look,
+        recipe: &Recipe,
+        state: State,
+        size: Size,
+        ring: Option<&Recipe>,
+    ) {
+        let tracks_size = self.motion.tracks_size();
+        if tracks_size && !cx.is_recheck() {
+            self.motion.note_size(size);
+        }
+        let chassis_row = tracks_size.then(|| self.motion.chassis_row(cx)).flatten();
+        let part = PartDraw::new(recipe, state, [0.0, 0.0, size.width, size.height]).ring(ring);
+        if ring.is_none() && !self.motion.has_fade() {
+            let draw_plain = |cx: &mut PaintCx<'_>| {
+                let ink = paint_part(cx, look, part);
+                if let Some(ref label) = button.label
+                    && ink != Token::Clear
+                {
+                    paint_button_label(cx, look, recipe, size, state, ink, label);
+                }
+            };
+            if let Some(row) = chassis_row {
+                cx.group(row, draw_plain);
+            } else {
+                draw_plain(cx);
+            }
+            return;
+        }
+        let muted = look.muted().contains(Mute::MOTION);
+        let fade_mask = if muted { 0 } else { self.motion.fade_mask() };
+        let ring_fade = !muted && self.motion.ring_fade();
+        let ink_fade = !muted && self.motion.ink_fade();
+        let fade_row = cx.row(1);
+        let ink = paint_part_styled(cx, look, part, chassis_row, fade_row, fade_mask, ring_fade);
+        if let Some(ref label) = button.label
+            && ink != Token::Clear
+        {
+            let label_row = if ink_fade { fade_row } else { chassis_row };
+            if let Some(row) = label_row {
+                cx.group(row, |cx| {
+                    paint_button_label(cx, look, recipe, size, state, ink, label);
+                });
+            } else {
+                paint_button_label(cx, look, recipe, size, state, ink, label);
+            }
+        }
     }
 }
 
@@ -428,28 +525,47 @@ impl<C: Click> Body for ButtonBody<C> {
         }
         let size = cx.size();
         let state = self.interaction.state(button.enabled);
-        let part = PartDraw::new(recipe, state, [0.0, 0.0, size.width, size.height]).ring(ring);
-        let ink = paint_part(cx, look, part);
-        if let Some(ref label) = button.label
-            && ink != Token::Clear
-        {
-            paint_button_label(cx, look, recipe, size, state, ink, label);
+        if ring.is_none() && !self.motion.is_active() {
+            let part = PartDraw::new(recipe, state, [0.0, 0.0, size.width, size.height]);
+            let ink = paint_part(cx, look, part);
+            if let Some(ref label) = button.label
+                && ink != Token::Clear
+            {
+                paint_button_label(cx, look, recipe, size, state, ink, label);
+            }
+            return;
         }
+        self.paint_cold(cx, button, look, recipe, state, size, ring);
+    }
+
+    fn props(&mut self, rd: &Rd<'_, lane::Props>, cx: &mut PropsCx<'_>) {
+        let button = rd.widget::<Button<C>>();
+        self.motion.write_props(cx, button.look, button.enabled);
     }
 
     fn event(&mut self, cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
         let Some(button) = cx.widget::<Button<C>>() else {
             return Handled::No;
         };
-        let (enabled, on_click) = (button.enabled, button.on_click);
-        let out = self.interaction.event(event, enabled, cx.size());
-        if out.capture {
-            cx.capture();
-        }
-        if out.changed {
-            let node = cx.node();
-            cx.lease().dirty(node, PAINT_LANE);
-        }
+        let (look, finish, enabled, on_click, pinned) = (
+            button.look,
+            button.finish,
+            button.enabled,
+            button.on_click,
+            button.recipe.map(|r| r.0),
+        );
+        let out = chassis::react_with(
+            cx,
+            &mut self.interaction,
+            &mut self.motion,
+            event,
+            chassis::ReactSpec {
+                target: chassis::ControlTarget::new(look, Part::Key, finish, enabled),
+                pinned,
+                checked: None,
+            },
+            |i| i.state(enabled),
+        );
         if out.activate {
             on_click.click(cx.lease());
         }

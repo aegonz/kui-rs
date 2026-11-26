@@ -13,7 +13,7 @@ use kui_core::paint::CornerRadii;
 use kui_records::FrameDelta;
 use kui_render::WindowConfig;
 use kui_theme_rubber::{DARK_TITANIUM, RUBBER, THEME};
-use kui_widgets::ab::{KEYS, ThemeLoad, ThemeStep};
+use kui_widgets::ab::{KEYS, ScrollKeysLoad, ThemeLoad, ThemeStep};
 use kui_widgets::feel::{Feel, Finish, Part, Recipe};
 use kui_widgets::theme::{Scheme, Srgb, Token};
 
@@ -93,7 +93,7 @@ impl SceneGrid for FeelSwitch {
             max_quads: (self.records() as u32).next_power_of_two(),
             max_lines: 1024,
             max_glyphs: 1024,
-            max_rows: 64,
+            max_rows: 4096,
             max_segments: (2 * KEYS as u32).next_power_of_two(),
             scale: SCALE,
             ..WindowConfig::default()
@@ -107,6 +107,67 @@ impl SceneGrid for FeelSwitch {
     }
 
     /// The tick switches the feel; every other phase is static.
+    fn next(&mut self, phase: Phase, delta: &mut FrameDelta) {
+        delta.reset();
+        if phase == Phase::Tick {
+            self.load.frame_into(delta);
+        }
+    }
+
+    fn phases(&self) -> &'static [Phase] {
+        &[Phase::Tick]
+    }
+}
+
+/// `render/scroll_keys_{100,1k}`: a clipped scroll viewport holding `count`
+/// resting Soft Rubber keys, scrolled by 1 logical point per tick (`WM1 N1`).
+pub struct ScrollKeys {
+    count: usize,
+    load: ScrollKeysLoad,
+}
+
+impl ScrollKeys {
+    /// Scroll viewport of `count` resting Soft Rubber keys on the bench target.
+    #[must_use]
+    pub fn new(count: usize) -> Self {
+        Self {
+            count,
+            load: ScrollKeysLoad::with_theme(count, TARGET.0, TARGET.1, SCALE, THEME),
+        }
+    }
+}
+
+impl SceneGrid for ScrollKeys {
+    fn family(&self) -> &'static str {
+        "widgets"
+    }
+
+    fn size_name(&self) -> &'static str {
+        if self.count <= 100 { "100" } else { "1k" }
+    }
+
+    fn records(&self) -> usize {
+        self.count * KEY_QUADS
+    }
+
+    fn config(&self) -> WindowConfig {
+        WindowConfig {
+            max_quads: (self.records() as u32 + 64).next_power_of_two(),
+            max_lines: 1024,
+            max_glyphs: 1024,
+            max_rows: (3 * self.count as u32 + 128).next_power_of_two(),
+            max_segments: (2 * self.count as u32 + 64).next_power_of_two(),
+            scale: SCALE,
+            ..WindowConfig::default()
+        }
+    }
+
+    fn full(&self) -> FrameDelta {
+        let mut delta = FrameDelta::new();
+        self.load.replay(&mut delta);
+        delta
+    }
+
     fn next(&mut self, phase: Phase, delta: &mut FrameDelta) {
         delta.reset();
         if phase == Phase::Tick {
@@ -153,5 +214,21 @@ mod tests {
         }
         scene.next(Phase::Static, &mut delta);
         assert!(delta.segments().is_empty());
+    }
+
+    /// Each scroll tick writes strictly 1 scroll row and 0 segments.
+    #[test]
+    fn scroll_keys_tick_writes_one_scroll_row_only() {
+        for count in [100, 1_000] {
+            let mut scene = ScrollKeys::new(count);
+            let full = scene.full();
+            assert!(full.segments().len() >= count);
+            let mut delta = FrameDelta::new();
+            for _ in 0..4 {
+                scene.next(Phase::Tick, &mut delta);
+                assert!(delta.segments().is_empty());
+                assert_eq!(delta.rows().len(), 1);
+            }
+        }
     }
 }
