@@ -21,7 +21,7 @@
 //! (`engine_api_gate`), so all three live here.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use cosmic_text::{CacheKeyFlags, FontSystem as CosmicFontSystem};
@@ -78,9 +78,12 @@ struct Job {
     spec: FontSpec,
 }
 
+/// One engine's registered numeric-landing wake callback.
+type WakeCallback = Arc<dyn Fn() + Send + Sync>;
+
 /// The tables proved for one library, shared by the worker and every
 /// engine built from the library.
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct Board {
     /// The length of `tables`, raised after each push: an engine whose
     /// count is behind takes the lock.
@@ -89,32 +92,74 @@ struct Board {
     tables: parking_lot::Mutex<Vec<(FaceKey, Arc<NumericFace>)>>,
     /// The faces handed to the worker, so each is proved once.
     requested: parking_lot::Mutex<Vec<FaceKey>>,
+    /// Per-engine wakers notified (outside all locks) whenever a table lands
+    /// so an idle window wakes to drain it. Removed on [`NumericTables::drop`].
+    wakers: parking_lot::Mutex<Vec<(u64, WakeCallback)>>,
+    /// Monotonic id generator for [`Self::wakers`].
+    next_waker_id: AtomicU64,
     /// Tests hold the worker here before it publishes.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testing"))]
     hold: parking_lot::Mutex<Option<Arc<std::sync::Barrier>>>,
+}
+
+impl std::fmt::Debug for Board {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Board")
+            .field("published", &self.published.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
 }
 
 impl Board {
     fn publish(&self, face: FaceKey, table: Arc<NumericFace>) {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "testing"))]
         {
             let hold = self.hold.lock().clone();
             if let Some(barrier) = hold {
                 barrier.wait();
             }
         }
-        let mut tables = self.tables.lock();
-        tables.push((face, table));
-        self.published.store(tables.len(), Ordering::Release);
+        {
+            let mut tables = self.tables.lock();
+            tables.push((face, table));
+            self.published.store(tables.len(), Ordering::Release);
+        }
+        // Snapshot wakers under lock and invoke outside so a waker can never
+        // deadlock against the board.
+        let wakers: Vec<WakeCallback> = {
+            let guard = self.wakers.lock();
+            guard.iter().map(|(_, wake)| Arc::clone(wake)).collect()
+        };
+        for wake in wakers {
+            wake();
+        }
+    }
+
+    fn register_waker(&self, existing: Option<u64>, wake: WakeCallback) -> u64 {
+        let mut wakers = self.wakers.lock();
+        if let Some(id) = existing
+            && let Some(slot) = wakers.iter_mut().find(|(k, _)| *k == id)
+        {
+            slot.1 = wake;
+            return id;
+        }
+        let id = self.next_waker_id.fetch_add(1, Ordering::Relaxed);
+        wakers.push((id, wake));
+        id
+    }
+
+    fn unregister_waker(&self, id: u64) {
+        self.wakers.lock().retain(|(k, _)| *k != id);
     }
 }
 
 /// A library's numeric tables and the worker that proves them.
 pub(crate) struct NumericStore {
     board: Arc<Board>,
-    /// The worker's queue, made on the first declaration. The worker stops
-    /// once the store (the library and every engine built from it) is gone.
-    worker: std::sync::OnceLock<std::sync::mpsc::Sender<Job>>,
+    /// The worker's queue, made on the first declaration (`None` if spawning
+    /// the worker thread failed). The worker stops once the store (the library
+    /// and every engine built from it) is gone.
+    worker: std::sync::OnceLock<Option<std::sync::mpsc::Sender<Job>>>,
 }
 
 impl std::fmt::Debug for NumericStore {
@@ -134,28 +179,34 @@ impl NumericStore {
         })
     }
 
-    /// Hand `face` to the worker unless it already has it. The first call
-    /// starts the worker on a clone of `fonts`'s database, whose face ids
-    /// are the library's.
-    fn request(&self, fonts: &CosmicFontSystem, face: FaceKey, spec: FontSpec) {
-        {
+    /// Hand `face` to the worker unless it already has it. Returns `false` if
+    /// the worker thread could not start or stopped receiving jobs.
+    fn request(&self, fonts: &CosmicFontSystem, face: FaceKey, spec: FontSpec) -> bool {
+        let Some(worker) = self
+            .worker
+            .get_or_init(|| spawn_worker(&self.board, fonts.db().clone(), fonts.locale()))
+            .as_ref()
+        else {
+            return false;
+        };
+        let already_requested = {
             let mut requested = self.board.requested.lock();
             if requested.contains(&face) {
-                return;
+                true
+            } else {
+                requested.push(face);
+                false
             }
-            requested.push(face);
+        };
+        if !already_requested && worker.send(Job { face, spec }).is_err() {
+            return false;
         }
-        let worker = self
-            .worker
-            .get_or_init(|| spawn_worker(&self.board, fonts.db().clone(), fonts.locale()));
-        // A worker that could not start drops its queue: the send fails,
-        // and the face keeps the normal shaper.
-        let _ = worker.send(Job { face, spec });
+        true
     }
 
     /// Hold the worker before its next publication until `barrier` is
     /// waited on once more.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn hold(&self, barrier: Option<Arc<std::sync::Barrier>>) {
         *self.board.hold.lock() = barrier;
     }
@@ -172,7 +223,7 @@ fn spawn_worker(
     board: &Arc<Board>,
     db: fontdb::Database,
     locale: &str,
-) -> std::sync::mpsc::Sender<Job> {
+) -> Option<std::sync::mpsc::Sender<Job>> {
     let (send, receive) = std::sync::mpsc::channel::<Job>();
     let board = Arc::clone(board);
     let locale = locale.to_owned();
@@ -186,10 +237,13 @@ fn spawn_worker(
                 board.publish(job.face, Arc::new(table));
             }
         });
-    if let Err(error) = spawned {
-        tracing::warn!(%error, "no numeric worker: numerics keep the normal shaper");
+    match spawned {
+        Ok(_) => Some(send),
+        Err(error) => {
+            tracing::warn!(%error, "no numeric worker: numerics keep the normal shaper");
+            None
+        }
     }
-    send
 }
 
 /// Prove `job`'s face: the static walk, then the probe, then the accepted
@@ -259,10 +313,24 @@ pub(crate) struct NumericTables {
     tables: Vec<(NumericKey, NumericFace)>,
     /// The numeric specs this engine prewarmed, with their keys.
     declared: Vec<(FontSpec, NumericKey)>,
+    /// Distinct [`NumericKey`] count across [`Self::declared`]: once
+    /// `tables.len() == unique_keys`, [`Self::pending`] short-circuits with
+    /// zero atomic loads even when multiple specs share one key.
+    unique_keys: usize,
+    /// Optional waker registration id in [`Board::wakers`], removed on drop.
+    waker_id: Option<u64>,
     /// The library's face table and its tag, which a copy's glyph keys
     /// name its face by.
     faces: Arc<FaceTable>,
     tag: u32,
+}
+
+impl Drop for NumericTables {
+    fn drop(&mut self) {
+        if let Some(id) = self.waker_id.take() {
+            self.board.unregister_waker(id);
+        }
+    }
 }
 
 impl NumericTables {
@@ -275,26 +343,48 @@ impl NumericTables {
             seen: 0,
             tables: Vec::new(),
             declared: Vec::new(),
+            unique_keys: 0,
+            waker_id: None,
             faces: Arc::clone(faces),
             tag,
         }
     }
 
+    /// Register (or replace) the wake callback invoked when the library's
+    /// numeric worker publishes a new table. Unregistered on drop.
+    pub(crate) fn set_waker(&mut self, wake: WakeCallback) {
+        let id = self.board.register_waker(self.waker_id, wake);
+        self.waker_id = Some(id);
+    }
+
     /// Declare the numeric `spec`, which resolved to `face` in `fonts`,
-    /// and have its face proved.
-    pub(crate) fn declare(&mut self, fonts: &CosmicFontSystem, spec: FontSpec, face: FaceKey) {
+    /// and have its face proved. Returns `true` when the declaration is live
+    /// against an active worker (and `false` if the worker could not start).
+    pub(crate) fn declare(
+        &mut self,
+        fonts: &CosmicFontSystem,
+        spec: FontSpec,
+        face: FaceKey,
+    ) -> bool {
+        if !self.store.request(fonts, face, spec) {
+            return false;
+        }
         let key = NumericKey::of(fonts, face, spec.style);
+        let key_known = self.declared.iter().any(|(_, known)| *known == key);
         if !self.declared.iter().any(|(known, _)| *known == spec) {
             self.declared.push((spec, key));
-            // Room for every declared key's table, so the frame a table
-            // lands on allocates nothing.
-            self.tables
-                .reserve(self.declared.len().saturating_sub(self.tables.len()));
+            if !key_known {
+                self.unique_keys += 1;
+                // Room for every declared key's table, so the frame a table
+                // lands on allocates nothing.
+                self.tables
+                    .reserve(self.unique_keys.saturating_sub(self.tables.len()));
+            }
         }
-        self.store.request(fonts, face, spec);
         // A face another engine had proved landed before this declaration:
         // the next drain reads the whole board again.
         self.seen = usize::MAX;
+        true
     }
 
     /// The key of `style`'s table: a single-line numeric style with no
@@ -315,10 +405,13 @@ impl NumericTables {
             .map(|(_, key)| *key)
     }
 
-    /// Whether a table landed since the last drain: one atomic load.
+    /// Whether a table landed since the last drain: zero atomic loads once
+    /// every declared unique key has landed (or when none was declared), and
+    /// one acquire load while an unlanded declared table is still pending.
     #[inline]
     pub(crate) fn pending(&self) -> bool {
-        self.board.published.load(Ordering::Acquire) != self.seen
+        self.tables.len() < self.unique_keys
+            && self.board.published.load(Ordering::Acquire) != self.seen
     }
 
     /// Copy the landed tables of the declared keys. Returns whether any

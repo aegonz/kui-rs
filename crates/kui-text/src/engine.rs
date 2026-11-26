@@ -204,6 +204,21 @@ impl DebugOwner {
     }
 }
 
+/// Three-state status of a registered style's background [`NumericFace`] table
+/// ([`TextEngine::numeric_status`]).
+#[derive(Clone, Copy, Debug)]
+pub enum NumericStatus<'a> {
+    /// No background numeric proof is declared for this style (non-numeric,
+    /// wrapping, letter-spaced, never prewarmed, unresolved face, or no
+    /// numeric worker). Waiters should not track this style.
+    Unavailable,
+    /// A background proof was declared for this style and its table has not
+    /// yet landed in this engine.
+    Pending,
+    /// The style's proved numeric table has landed in this engine.
+    Ready(&'a NumericFace),
+}
+
 /// An owned text engine: fonts, styles and shapes for one thread, with no
 /// lock.
 ///
@@ -263,6 +278,12 @@ pub struct TextEngine {
     wrapping_numeric_styles: u32,
     /// The numeric tables of the styles prewarm declared, as they land.
     numeric: NumericTables,
+    /// Number of [`Self::drain_numeric`] calls that landed at least one new
+    /// table in this engine.
+    numeric_landed_count: u64,
+    /// Monotonic generation bumped whenever [`Self::prewarm`] declares a
+    /// numeric style on this engine.
+    numeric_declared_gen: u64,
     /// Each glyph key's raster box, for the ink box of a shape.
     bounds: GlyphBounds,
     owner: DebugOwner,
@@ -297,6 +318,8 @@ impl TextEngine {
             unknown_styles: Cell::new(0),
             wrapping_numeric_styles: 0,
             numeric: NumericTables::new(library.numeric_store(), table, tag),
+            numeric_landed_count: 0,
+            numeric_declared_gen: 0,
             bounds: GlyphBounds::new(),
             owner: DebugOwner::default(),
             not_sync: PhantomData,
@@ -393,13 +416,89 @@ impl TextEngine {
             .and_then(|key| self.numeric.get(key))
     }
 
+    /// Number of styles currently registered in this engine's style table.
+    #[inline]
+    #[must_use]
+    pub const fn styles_len(&self) -> usize {
+        self.styles.len()
+    }
+
+    /// Borrow the style registered at dense index `index` without counting
+    /// out-of-range indices in [`Self::unknown_styles`].
+    #[inline]
+    #[must_use]
+    pub fn style_at(&self, index: usize) -> Option<&TextStyle> {
+        self.styles.get(index).map(|resolved| &resolved.style)
+    }
+
+    /// Look up `id`'s registered [`TextStyle`] and the three-state status of
+    /// its background [`NumericFace`] table (`Unavailable`, `Pending`, or
+    /// `Ready`) in one bounds check, with zero atomic loads and zero draining.
+    /// Returns `None` for an id past the table (counted in
+    /// [`Self::unknown_styles`]).
+    #[inline]
+    #[must_use]
+    pub fn numeric_status(&self, id: StyleId) -> Option<(&TextStyle, NumericStatus<'_>)> {
+        let resolved = self.resolved(id)?;
+        let status = match resolved.numeric {
+            None => NumericStatus::Unavailable,
+            Some(key) => match self.numeric.get(key) {
+                Some(table) => NumericStatus::Ready(table),
+                None => NumericStatus::Pending,
+            },
+        };
+        Some((&resolved.style, status))
+    }
+
+    /// Whether the library's numeric worker has published a new table since
+    /// this engine last drained, while this engine still has an unlanded
+    /// declared numeric key. Zero atomic loads once all declared keys have
+    /// landed (or when none was declared).
+    #[inline]
+    #[must_use]
+    pub fn numeric_pending(&self) -> bool {
+        self.numeric.pending()
+    }
+
+    /// Count of [`Self::drain_numeric`] calls that landed at least one new
+    /// table in this engine.
+    #[inline]
+    #[must_use]
+    pub const fn numeric_landed_count(&self) -> u64 {
+        self.numeric_landed_count
+    }
+
+    /// Generation bumped whenever prewarming declares a numeric style on this
+    /// engine (so a caller can tell if a style previously seen as
+    /// [`NumericStatus::Unavailable`] gained a background proof at run time).
+    #[inline]
+    #[must_use]
+    pub const fn numeric_declared_gen(&self) -> u64 {
+        self.numeric_declared_gen
+    }
+
+    /// Register (or replace) a callback invoked on the background numeric
+    /// proof thread whenever the library publishes a newly proved table, so an
+    /// idle window wakes to drain it. Unregistered automatically when this
+    /// engine drops.
+    pub fn set_numeric_waker(&mut self, wake: impl Fn() + Send + Sync + 'static) {
+        self.owner.check();
+        self.numeric.set_waker(Arc::new(wake));
+    }
+
     /// Take the numeric tables proved since the last call. Call it at frame
-    /// start: when nothing landed it is one load of the store's count and a
-    /// compare. Returns whether a table landed.
+    /// start: zero atomic loads once every declared numeric key has landed,
+    /// and one load + compare while a declared table is still pending. Returns
+    /// whether a table landed.
     #[inline]
     pub fn drain_numeric(&mut self) -> bool {
         self.owner.check();
-        self.numeric.pending() && self.numeric.drain()
+        if self.numeric.pending() && self.numeric.drain() {
+            self.numeric_landed_count = self.numeric_landed_count.wrapping_add(1);
+            true
+        } else {
+            false
+        }
     }
 
     /// The shape of `text` in the style registered as `id`, at
@@ -741,8 +840,9 @@ impl TextEngine {
         // take the table once it lands.
         if spec.shaping == TextShaping::Numeric
             && let Some(face) = face
+            && self.numeric.declare(&self.fonts, *spec, face)
         {
-            self.numeric.declare(&self.fonts, *spec, face);
+            self.numeric_declared_gen = self.numeric_declared_gen.wrapping_add(1);
             for resolved in &mut self.styles {
                 resolved.numeric = self.numeric.key_for(&resolved.style);
             }
