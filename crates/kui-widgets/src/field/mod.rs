@@ -42,7 +42,7 @@ use std::fmt;
 use std::marker::PhantomData;
 use std::sync::Arc;
 #[cfg(debug_assertions)]
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use kui_core::cells::Local;
 use kui_core::input::{
@@ -52,6 +52,8 @@ use kui_core::input::{
 use kui_core::layout::{Align2, EdgeInsets, Size, snap};
 use kui_core::node::{LaneBits, MountSpec, NodeFlags, NodeKind, SegmentSpec};
 use kui_core::paint::CornerRadii;
+#[cfg(debug_assertions)]
+use kui_core::phase::Untracked;
 use kui_core::phase::{
     Action, Body, CursorCx, EventCx, Lease, Marks, MeasureCx, PAINT, PaintCx, PlaceCx, PropsCx, Rd,
     State as CoreState, StateCx, StateId, lane,
@@ -315,15 +317,31 @@ impl Default for FieldPlacement {
 }
 
 /// Debug-only RAII guard held by [`TextFieldBody`] while mounted against a
-/// [`FieldState`], decrementing its live-mount counter on unmount or rebind.
+/// [`FieldState`], clearing its liveness flag on unmount or rebind.
 #[cfg(debug_assertions)]
-struct MountGuard(Arc<AtomicUsize>);
+struct MountGuard {
+    key: usize,
+    live: Arc<AtomicBool>,
+}
 
 #[cfg(debug_assertions)]
 impl Drop for MountGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        self.live.store(false, Ordering::Release);
     }
+}
+
+#[cfg(debug_assertions)]
+fn record_live_mount(field: &mut FieldState, live: Arc<AtomicBool>) {
+    let slot = field.live_mount.get_mut();
+    if let Some(existing) = slot.as_ref() {
+        debug_assert!(
+            !existing.load(Ordering::Acquire),
+            "two live TextFields mounted against the same FieldState: \
+             each mounted TextField must own its own FieldState"
+        );
+    }
+    *slot = Some(live);
 }
 
 kui_core::state! {
@@ -345,10 +363,11 @@ kui_core::state! {
         /// Effective clamped horizontal scroll offset written by `Paint` and
         /// read solely by `Props`.
         shown_scroll: Local<f32>,
-        /// Debug-only live-mount counter catching two simultaneously mounted
-        /// `TextField`s sharing one `FieldState` (`0` bytes in release).
+        /// Debug-only liveness flag catching two simultaneously mounted
+        /// `TextField`s sharing one `FieldState` (`Untracked` so debug and
+        /// release record identical `Place` dependencies; `0` bytes in release).
         #[cfg(debug_assertions)]
-        mount_slot: Local<Arc<std::sync::atomic::AtomicUsize>>,
+        live_mount: kui_core::phase::Untracked<Option<Arc<std::sync::atomic::AtomicBool>>>,
     }
 }
 
@@ -361,7 +380,7 @@ impl FieldState {
             placement: cx.local(FieldPlacement::default()),
             shown_scroll: cx.local(0.0),
             #[cfg(debug_assertions)]
-            mount_slot: cx.local(Arc::new(AtomicUsize::new(0))),
+            live_mount: Untracked::new(None),
         }
     }
 
@@ -373,7 +392,7 @@ impl FieldState {
             placement: cx.local(FieldPlacement::default()),
             shown_scroll: cx.local(0.0),
             #[cfg(debug_assertions)]
-            mount_slot: cx.local(Arc::new(AtomicUsize::new(0))),
+            live_mount: Untracked::new(None),
         }
     }
 
@@ -386,7 +405,7 @@ impl FieldState {
             placement: cx.local(FieldPlacement::default()),
             shown_scroll: cx.local(0.0),
             #[cfg(debug_assertions)]
-            mount_slot: cx.local(Arc::new(AtomicUsize::new(0))),
+            live_mount: Untracked::new(None),
         }
     }
 
@@ -507,6 +526,8 @@ impl<S> fmt::Debug for FieldLens<S> {
 }
 
 mod sealed {
+    #[cfg(debug_assertions)]
+    use super::{Arc, AtomicBool, record_live_mount};
     use super::{
         CoreState, FieldLens, FieldPlacement, FieldState, PaintCx, PlaceCx, Size, StateId,
     };
@@ -514,6 +535,8 @@ mod sealed {
     pub trait FieldSourceSealed {
         fn set_placement(&self, cx: &mut PlaceCx<'_>, size: Size, scale: f32);
         fn set_shown_scroll(&self, cx: &mut PaintCx<'_>, scroll_x: f32);
+        #[cfg(debug_assertions)]
+        fn claim_mount(&self, cx: &mut PlaceCx<'_>, live: Arc<AtomicBool>);
     }
 
     impl FieldSourceSealed for StateId<FieldState> {
@@ -527,6 +550,13 @@ mod sealed {
         fn set_shown_scroll(&self, cx: &mut PaintCx<'_>, scroll_x: f32) {
             cx.update(*self, move |field, marks| {
                 field.shown_scroll.set(marks, scroll_x);
+            });
+        }
+
+        #[cfg(debug_assertions)]
+        fn claim_mount(&self, cx: &mut PlaceCx<'_>, live: Arc<AtomicBool>) {
+            cx.update(*self, move |field, _marks| {
+                record_live_mount(field, live);
             });
         }
     }
@@ -544,6 +574,14 @@ mod sealed {
             let get_mut = self.get_mut;
             cx.update(self.state, move |state, marks| {
                 get_mut(state).shown_scroll.set(marks, scroll_x);
+            });
+        }
+
+        #[cfg(debug_assertions)]
+        fn claim_mount(&self, cx: &mut PlaceCx<'_>, live: Arc<AtomicBool>) {
+            let get_mut = self.get_mut;
+            cx.update(self.state, move |state, _marks| {
+                record_live_mount(get_mut(state), live);
             });
         }
     }
@@ -1005,26 +1043,6 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
         self.focused
     }
 
-    #[cfg(debug_assertions)]
-    fn claim_mount(&mut self, slot: &Arc<AtomicUsize>) {
-        if self
-            .mount_guard
-            .as_ref()
-            .is_some_and(|guard| Arc::ptr_eq(&guard.0, slot))
-        {
-            return;
-        }
-        // Release any previous FieldState before claiming the new one (rebind).
-        self.mount_guard = None;
-        let prev = slot.fetch_add(1, Ordering::Relaxed);
-        self.mount_guard = Some(MountGuard(Arc::clone(slot)));
-        debug_assert_eq!(
-            prev, 0,
-            "two live TextFields mounted against the same FieldState: \
-             each mounted TextField must own its own FieldState"
-        );
-    }
-
     const fn visual_state(&self, enabled: bool) -> State {
         if !enabled {
             State::Disabled
@@ -1353,7 +1371,20 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Body
     fn place(&mut self, rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
         let field = rd.widget::<TextField<Src, OnChg, OnSub>>();
         #[cfg(debug_assertions)]
-        self.claim_mount(rd.local(&field.source.read(rd).mount_slot));
+        {
+            let key = std::ptr::from_ref(field.source.read(rd)) as usize;
+            if self
+                .mount_guard
+                .as_ref()
+                .is_none_or(|guard| guard.key != key)
+            {
+                // Release any previous FieldState before claiming the new one (rebind).
+                self.mount_guard = None;
+                let live = Arc::new(AtomicBool::new(true));
+                field.source.claim_mount(cx, Arc::clone(&live));
+                self.mount_guard = Some(MountGuard { key, live });
+            }
+        }
         field.source.set_placement(cx, cx.size(), cx.scale());
     }
 

@@ -2919,3 +2919,87 @@ fn unmounted_field_state_remounts_cleanly_on_new_node_and_rebind_releases_old_st
         2
     );
 }
+
+#[test]
+fn keyed_replace_of_field_in_one_frame_does_not_false_panic_and_place_records_zero_reads() {
+    kui_core::state! {
+        struct KeyedForm {
+            generation: Local<u64>,
+            field: FieldState,
+        }
+    }
+    #[derive(PartialEq)]
+    struct KeyedReplaceScreen {
+        form: StateId<KeyedForm>,
+        standalone: StateId<FieldState>,
+        style: StyleId,
+    }
+    impl Component for KeyedReplaceScreen {
+        fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+            let epoch = *rd.local(&rd.state(self.form).generation);
+            ui.column(Flex::column().gap(8.0), |ui| {
+                // Changing key forces unmount of the old TextField and mount of
+                // a brand-new TextField against the same FieldState in one frame.
+                ui.key(epoch)
+                    .add(TextField::new(self.standalone, self.style).width(160.0));
+                ui.key(100 + epoch).add(
+                    TextField::of(self.form, |s| &s.field, |s| &mut s.field, self.style)
+                        .width(180.0),
+                );
+            });
+        }
+    }
+
+    let (cfg, style) = text_config();
+    let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
+    unrooted.set_viewport(320, 180, 2.0);
+    let (themes, form, standalone) = {
+        let mut lease = unrooted.lease();
+        let themes = THEME.install(&mut lease);
+        let form = lease.insert_state(|cx| KeyedForm {
+            generation: cx.local(1),
+            field: FieldState::with_text(cx, "lens-text"),
+        });
+        let standalone = lease.insert_state(|cx| FieldState::with_text(cx, "state-text"));
+        (themes, form, standalone)
+    };
+    let mut phases = unrooted.root(themes.root(KeyedReplaceScreen {
+        form,
+        standalone,
+        style,
+    }));
+    let mut delta = FrameDelta::with_capacity(CAP);
+    step_frame(&mut phases, &mut delta, true);
+
+    let first_standalone = nodes_of::<TextFieldBody<StateId<FieldState>>>(&phases)[0];
+    let first_lens = nodes_of::<TextFieldBody<FieldLens<KeyedForm>>>(&phases)[0];
+    assert_eq!(
+        phases.reads(first_standalone, PLACE).count(),
+        0,
+        "Place must record 0 tracked dependencies in both debug and release"
+    );
+    assert_eq!(
+        phases.reads(first_lens, PLACE).count(),
+        0,
+        "Lens Place must record 0 tracked dependencies in both debug and release"
+    );
+
+    // Replace both keyed TextFields in a single frame without false-panicking.
+    phases
+        .lease()
+        .update(form, |m, marks| m.generation.set(marks, 2));
+    step_frame(&mut phases, &mut delta, false);
+    assert_eq!(phases.recheck_paint(), []);
+
+    let second_standalone = nodes_of::<TextFieldBody<StateId<FieldState>>>(&phases)[0];
+    let second_lens = nodes_of::<TextFieldBody<FieldLens<KeyedForm>>>(&phases)[0];
+    assert_ne!(second_standalone, first_standalone);
+    assert_ne!(second_lens, first_lens);
+    assert_eq!(phases.reads(second_standalone, PLACE).count(), 0);
+    assert_eq!(phases.reads(second_lens, PLACE).count(), 0);
+    {
+        let lease = phases.lease();
+        assert_eq!(lease.state(standalone).unwrap().text(&lease), "state-text");
+        assert_eq!(lease.state(form).unwrap().field.text(&lease), "lens-text");
+    }
+}
