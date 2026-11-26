@@ -20,6 +20,7 @@ pub struct StubCore {
     built: u64,
     ingests: u64,
     encoded: u64,
+    submitted: u64,
     presented_calls: u64,
     skipped: u64,
     replanned: u64,
@@ -50,6 +51,7 @@ impl StubCore {
             built: 0,
             ingests: 0,
             encoded: 0,
+            submitted: 0,
             presented_calls: 0,
             skipped: 0,
             replanned: 0,
@@ -108,6 +110,11 @@ impl StubCore {
     /// Frames encoded onto a drawable.
     pub const fn encoded(&self) -> u64 {
         self.encoded
+    }
+
+    /// GPU submission indices delivered via [`UiCore::submitted`].
+    pub const fn submitted(&self) -> u64 {
+        self.submitted
     }
 
     /// Present calls that returned.
@@ -176,6 +183,10 @@ impl<T> UiCore<T> for StubCore {
 
     fn encode(&mut self, _target: &mut T) {
         self.encoded += 1;
+    }
+
+    fn submitted(&mut self, _frame_id: u64, _index: wgpu::SubmissionIndex) {
+        self.submitted += 1;
     }
 
     fn presented_call(&mut self, record: &FrameTimings) {

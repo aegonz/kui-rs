@@ -144,6 +144,19 @@ pub trait UiCore<T = SurfaceFrame>: Send + 'static {
     /// Draw the frame just built onto the drawable.
     fn encode(&mut self, target: &mut T);
 
+    /// The frame's draw commands were submitted to the GPU queue under `index`
+    /// (R4 ask 3 / F-89), strictly after [`Self::encode`] ran and strictly
+    /// before [`Self::presented_call`].
+    ///
+    /// Called only when [`Present::take_submission`] yields `Some(index)` (a
+    /// real `wgpu` submission from an indexed submitter, never on clean builds
+    /// or failed acquires). A core whose surface pass reads GPU slabs directly
+    /// (overlay band) forwards `index` to its renderer's fence here; by
+    /// default it notes nothing.
+    fn submitted(&mut self, frame_id: u64, index: wgpu::SubmissionIndex) {
+        let _ = (frame_id, index);
+    }
+
     /// The frame's present call returned. `record` holds every stamp the
     /// loop took for it, and its present-call lower bound as its presented
     /// time.
@@ -302,12 +315,28 @@ pub trait Present: Send + 'static {
     /// Draw the held drawable through `encode`, then finish and submit it,
     /// hold the present call until `call_at` (a paced frame's), and present
     /// it.
+    ///
+    /// **Submission guarantee (R4 ask 3 / F-89):** once `encode` has run, the
+    /// frame's commands are submitted to the queue (never dropped silently),
+    /// and when [`Self::take_submission`] returns `Some(index)`, [`WindowLoop`]
+    /// delivers `(frame_id, index)` to [`UiCore::submitted`] strictly before
+    /// [`UiCore::presented_call`].
     fn present(
         &mut self,
         frame_id: Option<u64>,
         call_at: Option<Instant>,
         encode: impl FnOnce(&mut Self::Target),
     ) -> Result<Presentation, SlotOutcome>;
+
+    /// Take the [`wgpu::SubmissionIndex`] produced by the most recent
+    /// [`Self::present`] call, if the presenter submitted to a real
+    /// `wgpu::Queue` (`None` for fake/headless surfaces or unindexed submits).
+    ///
+    /// Called by [`WindowLoop`] right after [`Self::present`] returns `Ok` and
+    /// strictly before [`UiCore::presented_call`].
+    fn take_submission(&mut self) -> Option<wgpu::SubmissionIndex> {
+        None
+    }
 
     /// Drop a held drawable without presenting it.
     fn drop_acquired(&mut self);
@@ -350,6 +379,10 @@ impl Present for WindowSurface {
         encode: impl FnOnce(&mut SurfaceFrame),
     ) -> Result<Presentation, SlotOutcome> {
         Self::present(self, frame_id, call_at, encode)
+    }
+
+    fn take_submission(&mut self) -> Option<wgpu::SubmissionIndex> {
+        Self::take_submission(self)
     }
 
     fn drop_acquired(&mut self) {
@@ -1052,6 +1085,9 @@ where
                 return;
             }
         };
+        if let Some(index) = self.presenter.take_submission() {
+            self.core.submitted(frame_id, index);
+        }
         record.set_stamp(FrameStage::Encoded, presentation.encoded);
         record.set_stamp(FrameStage::Submitted, presentation.submitted);
         record.set_stamp(FrameStage::PresentCalled, presentation.present_called);
@@ -3640,6 +3676,560 @@ mod tests {
                 ],
                 "metrics ring keeps render_outcome for submitted and skipped frames, omitting frame 4"
             );
+        }
+    }
+
+    /// Ask 3 (`F-89`) negative control: a presenter whose `take_submission`
+    /// returns `None` never invokes `UiCore::submitted`.
+    #[test]
+    fn unindexed_present_never_calls_ui_core_submitted() {
+        let mut rig = Rig::new(false);
+        rig.settle();
+        rig.clock.advance(PERIOD);
+        rig.pointer(1.0);
+        rig.tick();
+        rig.settle();
+        assert_eq!(rig.window_loop.core().presented_calls(), 2);
+        assert_eq!(rig.window_loop.core().submitted(), 0);
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum SubmitTrace {
+        Build(u64),
+        Encode(u64),
+        Submitted(u64),
+        PresentedCall(u64),
+        Skipped(u64),
+    }
+
+    struct OrderCore {
+        outcomes: std::collections::VecDeque<BuildOutcome>,
+        active_frame: u64,
+        trace: Vec<SubmitTrace>,
+        indices: Vec<(u64, String)>,
+        record_trace: bool,
+    }
+
+    impl UiCore<()> for OrderCore {
+        fn event(&mut self, _event: &WindowEvent, _now: Instant) -> bool {
+            true
+        }
+        fn build(&mut self, frame: &FrameContext) -> BuildOutcome {
+            self.active_frame = frame.frame_id;
+            if self.record_trace {
+                self.trace.push(SubmitTrace::Build(frame.frame_id));
+            }
+            self.outcomes.pop_front().unwrap_or(BuildOutcome::PRESENT)
+        }
+        fn encode(&mut self, _target: &mut ()) {
+            if self.record_trace {
+                self.trace.push(SubmitTrace::Encode(self.active_frame));
+            }
+        }
+        fn submitted(&mut self, frame_id: u64, index: wgpu::SubmissionIndex) {
+            if self.record_trace {
+                self.trace.push(SubmitTrace::Submitted(frame_id));
+                self.indices.push((frame_id, format!("{index:?}")));
+            }
+        }
+        fn presented_call(&mut self, record: &FrameTimings) {
+            if self.record_trace {
+                self.trace.push(SubmitTrace::PresentedCall(record.frame_id));
+            }
+        }
+        fn skipped(&mut self, frame_id: u64, _outcome: SlotOutcome) {
+            if self.record_trace {
+                self.trace.push(SubmitTrace::Skipped(frame_id));
+            }
+        }
+    }
+
+    struct IndexedFakePresenter {
+        clock: Arc<ManualClock>,
+        next_drawable: u64,
+        fail: Vec<SlotOutcome>,
+        queued_indices: std::collections::VecDeque<wgpu::SubmissionIndex>,
+        last_submission: Option<wgpu::SubmissionIndex>,
+    }
+
+    impl Present for IndexedFakePresenter {
+        type Target = ();
+        fn acquire(&mut self) -> Result<(), SlotOutcome> {
+            match self.fail.pop() {
+                Some(outcome) => Err(outcome),
+                None => Ok(()),
+            }
+        }
+        fn present(
+            &mut self,
+            _frame_id: Option<u64>,
+            _call_at: Option<Instant>,
+            encode: impl FnOnce(&mut ()),
+        ) -> Result<Presentation, SlotOutcome> {
+            self.last_submission = None;
+            encode(&mut ());
+            self.last_submission = self.queued_indices.pop_front();
+            let now = self.clock.now();
+            let drawable_id = self.next_drawable;
+            self.next_drawable += 1;
+            Ok(Presentation {
+                encoded: now,
+                submitted: now,
+                ready: now,
+                present_called: now,
+                drawable_id: Some(drawable_id),
+                gpu_cost: GpuCostSample::Unmeasured,
+                gpu_newest: None,
+            })
+        }
+        fn take_submission(&mut self) -> Option<wgpu::SubmissionIndex> {
+            self.last_submission.take()
+        }
+        fn drop_acquired(&mut self) {}
+        fn resize(&mut self, _width: u32, _height: u32) {}
+        fn frame_latency(&self) -> u32 {
+            1
+        }
+        fn gpu_done(&self) -> &[FrameGpuCost] {
+            &[]
+        }
+        fn drain_presented(&mut self, _each: impl FnMut(DrawablePresented)) {}
+    }
+
+    fn headless_submission_indices() -> Option<[wgpu::SubmissionIndex; 3]> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let Ok(adapter) =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+        else {
+            assert!(
+                std::env::var_os("KUI_SKIP_METAL_TESTS").is_some_and(|skip| skip == "1"),
+                "no GPU adapter: set KUI_SKIP_METAL_TESTS=1 to skip this test"
+            );
+            return None;
+        };
+        let (_device, queue) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+                .expect("headless device for submission indices");
+        Some([
+            queue.submit(std::iter::empty()),
+            queue.submit(std::iter::empty()),
+            queue.submit(std::iter::empty()),
+        ])
+    }
+
+    /// Ask 3 (`F-89`) & Ask 7a: `UiCore::submitted` receives the exact
+    /// `(frame_id, SubmissionIndex)` strictly after `encode`/`present` and
+    /// strictly before `presented_call`, is never called for clean builds or
+    /// skipped acquires, and adds zero steady-frame heap allocations.
+    #[test]
+    fn ui_core_submitted_receives_exact_index_strictly_between_encode_and_presented_call() {
+        #[cfg(target_os = "macos")]
+        let _device_lock = crate::graphics::METAL_DEVICE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some([idx1, idx2, idx_alloc]) = headless_submission_indices() else {
+            return;
+        };
+        let idx1_dbg = format!("{idx1:?}");
+        let idx2_dbg = format!("{idx2:?}");
+        assert_ne!(idx1_dbg, idx2_dbg);
+
+        kui_frame::timings::timing_epoch();
+        let clock = Arc::new(ManualClock::new(Instant::now()));
+        let link = Arc::new(Mutex::new(LinkLog::default()));
+        let wake = WakeSlot::new();
+        let (events, events_rx) =
+            create_window_channel(Arc::clone(&wake) as Arc<dyn crate::event::QueueWaker>);
+        let mut window_loop = WindowLoop::with_clock(
+            WindowLoopParts {
+                core: OrderCore {
+                    outcomes: std::collections::VecDeque::from([
+                        BuildOutcome::PRESENT,
+                        BuildOutcome::SKIP,
+                        BuildOutcome::PRESENT,
+                        BuildOutcome::PRESENT,
+                    ]),
+                    active_frame: 0,
+                    trace: Vec::with_capacity(16),
+                    indices: Vec::with_capacity(4),
+                    record_trace: true,
+                },
+                presenter: IndexedFakePresenter {
+                    clock: Arc::clone(&clock),
+                    next_drawable: 1,
+                    fail: Vec::new(),
+                    queued_indices: std::collections::VecDeque::from([idx1, idx2, idx_alloc]),
+                    last_submission: None,
+                },
+                wake: Arc::clone(&wake),
+                events: events_rx,
+                link: Box::new(FakeLink(Arc::clone(&link))),
+                period: PERIOD,
+                occluded: false,
+                display: None,
+                max_drawable_px: None,
+            },
+            Box::new(SharedClock(Arc::clone(&clock))),
+        );
+
+        let drive_slot = |wloop: &mut WindowLoop<OrderCore, IndexedFakePresenter>, x: f32| {
+            clock.advance(PERIOD);
+            let now = clock.now();
+            events
+                .send(WindowEvent::Input(InputEvent::MouseMoved {
+                    x,
+                    y: 0.0,
+                    timestamp: EventTimestamp::new(now, now, 0),
+                }))
+                .expect("queued");
+            wake.tick(LinkTick {
+                timestamp: now,
+                target: now + PERIOD,
+                period: PERIOD,
+                native_period: PERIOD,
+            });
+            while wloop.iterate() == Iteration::Again {}
+        };
+
+        while window_loop.iterate() == Iteration::Again {}
+        drive_slot(&mut window_loop, 1.0);
+        window_loop.presenter.fail.push(SlotOutcome::AcquireTimeout);
+        drive_slot(&mut window_loop, 2.0);
+        drive_slot(&mut window_loop, 3.0);
+
+        assert_eq!(
+            window_loop.core().trace,
+            [
+                SubmitTrace::Build(1),
+                SubmitTrace::Encode(1),
+                SubmitTrace::Submitted(1),
+                SubmitTrace::PresentedCall(1),
+                SubmitTrace::Build(2),
+                SubmitTrace::Build(3),
+                SubmitTrace::Skipped(3),
+                SubmitTrace::Build(4),
+                SubmitTrace::Encode(4),
+                SubmitTrace::Submitted(4),
+                SubmitTrace::PresentedCall(4),
+            ],
+            "submitted runs strictly after encode and strictly before presented_call, and never on clean/skipped frames"
+        );
+        assert_eq!(window_loop.core().indices, [(1, idx1_dbg), (4, idx2_dbg)]);
+        assert!(window_loop.presenter.last_submission.is_none());
+
+        // Zero-allocation check for steady-frame submission handoff.
+        window_loop.core_mut().record_trace = false;
+        clock.advance(PERIOD);
+        let now = clock.now();
+        events
+            .send(WindowEvent::Input(InputEvent::MouseMoved {
+                x: 4.0,
+                y: 0.0,
+                timestamp: EventTimestamp::new(now, now, 0),
+            }))
+            .expect("queued");
+        wake.tick(LinkTick {
+            timestamp: now,
+            target: now + PERIOD,
+            period: PERIOD,
+            native_period: PERIOD,
+        });
+        let before = crate::alloc_counter::thread_snapshot();
+        while window_loop.iterate() == Iteration::Again {}
+        let delta = crate::alloc_counter::thread_snapshot().delta_since(before);
+        assert!(
+            delta.is_zero(),
+            "delivering SubmissionIndex to UiCore::submitted must not allocate: {delta:?}"
+        );
+    }
+
+    struct SlotTrackingCore {
+        next_wake: ControlFlow,
+        presented: Vec<(u64, u64, u64)>,
+    }
+
+    impl UiCore<()> for SlotTrackingCore {
+        fn event(&mut self, _event: &WindowEvent, _now: Instant) -> bool {
+            true
+        }
+        fn next_wake(&mut self, _now: Instant) -> ControlFlow {
+            self.next_wake
+        }
+        fn build(&mut self, _frame: &FrameContext) -> BuildOutcome {
+            BuildOutcome::PRESENT
+        }
+        fn encode(&mut self, _target: &mut ()) {}
+        fn presented_call(&mut self, record: &FrameTimings) {
+            self.presented
+                .push((record.frame_id, record.slot_index, record.link_target));
+        }
+    }
+
+    fn empty_fake_presenter(clock: &Arc<ManualClock>) -> FakePresenter {
+        FakePresenter {
+            clock: Arc::clone(clock),
+            next_drawable: 1,
+            fail: Vec::new(),
+            slow_acquires: 0,
+            sentinel: Duration::ZERO,
+            configure: Duration::ZERO,
+            configured: Vec::new(),
+            leads: Vec::new(),
+            presented: Vec::new(),
+            readings: Vec::new(),
+            calls: Vec::new(),
+            drawables: Vec::new(),
+            gpu_done: GpuDone::EMPTY,
+            gpu_done_now: GpuDone::EMPTY,
+            submits: Vec::new(),
+        }
+    }
+
+    fn settle_loop<U: UiCore<()>>(wloop: &mut WindowLoop<U, FakePresenter>) {
+        for _ in 0..32 {
+            match wloop.iterate() {
+                Iteration::Park => return,
+                Iteration::Again => {}
+                Iteration::End => panic!("loop ended"),
+            }
+        }
+        panic!("loop never parked");
+    }
+
+    /// Ask 7 (`0` double presents per slot under a scripted latch): across
+    /// burst pointer moves before and after armed latch deadlines, mid-slot
+    /// demand wakes after a present, transient acquire failures, and
+    /// continuous animation slots, no refresh slot ever receives two presents.
+    #[test]
+    fn zero_double_presents_per_slot_under_scripted_latch() {
+        kui_frame::timings::timing_epoch();
+        let clock = Arc::new(ManualClock::new(Instant::now()));
+        let link = Arc::new(Mutex::new(LinkLog::default()));
+        let wake = WakeSlot::new();
+        let (events, events_rx) =
+            create_window_channel(Arc::clone(&wake) as Arc<dyn crate::event::QueueWaker>);
+        let mut window_loop = WindowLoop::with_clock(
+            WindowLoopParts {
+                core: SlotTrackingCore {
+                    next_wake: ControlFlow::Break,
+                    presented: Vec::new(),
+                },
+                presenter: empty_fake_presenter(&clock),
+                wake: Arc::clone(&wake),
+                events: events_rx,
+                link: Box::new(FakeLink(Arc::clone(&link))),
+                period: PERIOD,
+                occluded: false,
+                display: None,
+                max_drawable_px: None,
+            },
+            Box::new(SharedClock(Arc::clone(&clock))),
+        );
+
+        settle_loop(&mut window_loop);
+        let send_move = |x: f32| {
+            let now = clock.now();
+            events
+                .send(WindowEvent::Input(InputEvent::MouseMoved {
+                    x,
+                    y: 0.0,
+                    timestamp: EventTimestamp::new(now, now, 0),
+                }))
+                .expect("queued");
+        };
+
+        for slot in 1..=24_u32 {
+            let slot_start = clock.now() + PERIOD;
+            clock.set(slot_start);
+            wake.tick(LinkTick {
+                timestamp: slot_start,
+                target: slot_start + PERIOD,
+                period: PERIOD,
+                native_period: PERIOD,
+            });
+            if slot == 12 {
+                window_loop.presenter.fail.push(SlotOutcome::AcquireTimeout);
+            }
+            if slot == 14 {
+                window_loop.core_mut().next_wake = ControlFlow::Continue;
+            }
+            if slot <= 13 {
+                for j in 0..5 {
+                    send_move((slot * 10 + j) as f32);
+                }
+            }
+            settle_loop(&mut window_loop);
+
+            for sub in 0..3 {
+                let armed = {
+                    let mut log = link.lock();
+                    if log.armed.is_some_and(|at| at < slot_start + PERIOD) {
+                        log.armed.take()
+                    } else {
+                        None
+                    }
+                };
+                if let Some(at) = armed {
+                    clock.set(at.max(clock.now()));
+                    wake.deadline(at);
+                    settle_loop(&mut window_loop);
+                }
+                let mid = (slot_start + PERIOD / 4 * (sub + 1))
+                    .min(slot_start + PERIOD - Duration::from_micros(50));
+                if mid > clock.now() {
+                    clock.set(mid);
+                }
+                wake.signal(WakeReason::REBUILD);
+                wake.signal(WakeReason::PAINT);
+                send_move((slot * 100 + sub) as f32);
+                settle_loop(&mut window_loop);
+            }
+        }
+
+        let presented = &window_loop.core().presented;
+        assert!(
+            presented.len() >= 15,
+            "positive control: scripted latch must present across slots (got {})",
+            presented.len()
+        );
+        let mut seen_slots = std::collections::BTreeSet::new();
+        let mut seen_targets = std::collections::BTreeSet::new();
+        let mut prev_target = 0_u64;
+        for &(frame_id, slot_index, link_target) in presented {
+            assert!(
+                seen_slots.insert(slot_index),
+                "double present on slot_index {slot_index} (frame {frame_id}): {presented:?}"
+            );
+            assert!(link_target > 0);
+            assert!(
+                seen_targets.insert(link_target),
+                "double present on link_target {link_target} (frame {frame_id}): {presented:?}"
+            );
+            assert!(
+                link_target > prev_target,
+                "link_target must strictly advance (prev {prev_target}, frame {frame_id} {link_target})"
+            );
+            prev_target = link_target;
+        }
+    }
+
+    struct PacedTargetCore {
+        replanned: u64,
+        presented_targets: Vec<(u64, u64)>,
+    }
+
+    impl UiCore<()> for PacedTargetCore {
+        fn event(&mut self, _event: &WindowEvent, _now: Instant) -> bool {
+            true
+        }
+        fn build(&mut self, _frame: &FrameContext) -> BuildOutcome {
+            BuildOutcome::PRESENT
+        }
+        fn encode(&mut self, _target: &mut ()) {}
+        fn replanned(&mut self, _frame_id: u64, _pace: PaceStart) {
+            self.replanned += 1;
+        }
+        fn presented_call(&mut self, record: &FrameTimings) {
+            self.presented_targets
+                .push((record.frame_id, record.link_target));
+        }
+    }
+
+    /// Ask 7 (`0` double presents per target refresh under paced bursts, late
+    /// completions, and missed-target replans): drives the paced loop on DELL
+    /// with burst inputs and slow acquires that trigger `acquired_paced`
+    /// replans, asserting strictly increasing `link_target` with zero duplicate
+    /// target refreshes.
+    #[test]
+    fn zero_double_presents_per_target_refresh_under_paced_bursts_and_replans() {
+        kui_frame::timings::timing_epoch();
+        let clock = Arc::new(ManualClock::new(Instant::now()));
+        let link = Arc::new(Mutex::new(LinkLog::default()));
+        let wake = WakeSlot::new();
+        let (events, events_rx) =
+            create_window_channel(Arc::clone(&wake) as Arc<dyn crate::event::QueueWaker>);
+        let mut window_loop = WindowLoop::with_clock(
+            WindowLoopParts {
+                core: PacedTargetCore {
+                    replanned: 0,
+                    presented_targets: Vec::new(),
+                },
+                presenter: empty_fake_presenter(&clock),
+                wake: Arc::clone(&wake),
+                events: events_rx,
+                link: Box::new(FakeLink(Arc::clone(&link))),
+                period: PERIOD,
+                occluded: false,
+                display: Some(DELL),
+                max_drawable_px: None,
+            },
+            Box::new(SharedClock(Arc::clone(&clock))),
+        );
+
+        settle_loop(&mut window_loop);
+
+        for step in 1..=20_u32 {
+            if step % 5 == 0 {
+                window_loop.presenter.slow_acquires = 1;
+            }
+            for j in 0..4 {
+                let now = clock.now();
+                events
+                    .send(WindowEvent::Input(InputEvent::MouseMoved {
+                        x: (step * 10 + j) as f32,
+                        y: 0.0,
+                        timestamp: EventTimestamp::new(now, now, 0),
+                    }))
+                    .expect("queued");
+            }
+            wake.signal(WakeReason::REBUILD);
+            wake.signal(WakeReason::PAINT);
+            let before = window_loop.core().presented_targets.len();
+            settle_loop(&mut window_loop);
+            for _ in 0..6 {
+                if window_loop.core().presented_targets.len() > before {
+                    break;
+                }
+                let at = link.lock().armed.take().expect("pacer armed deadline");
+                clock.set(at.max(clock.now()));
+                wake.deadline(at);
+                settle_loop(&mut window_loop);
+            }
+            assert_eq!(
+                window_loop.core().presented_targets.len(),
+                before + 1,
+                "step {step} presented exactly one frame"
+            );
+            let drawable_id = window_loop.presenter.next_drawable - 1;
+            let presented_at = clock.now() + Duration::from_nanos(DELL.period_ns);
+            window_loop.presenter.readings.push(DrawablePresented {
+                drawable_id,
+                at: Some(presented_at),
+                discarded: false,
+            });
+            wake.signal(WakeReason::PAINT);
+            settle_loop(&mut window_loop);
+        }
+
+        let core = window_loop.core();
+        assert!(
+            core.presented_targets.len() >= 15,
+            "positive control: paced loop presented {} frames",
+            core.presented_targets.len()
+        );
+        assert!(
+            core.replanned >= 2,
+            "positive control: slow acquires must trigger missed-target replans (got {})",
+            core.replanned
+        );
+        let mut prev_target = 0_u64;
+        for &(frame_id, link_target) in &core.presented_targets {
+            assert!(
+                link_target > prev_target,
+                "double or backwards target refresh (prev {prev_target}, frame {frame_id} target {link_target}): {:?}",
+                core.presented_targets
+            );
+            prev_target = link_target;
         }
     }
 }
