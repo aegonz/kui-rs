@@ -327,6 +327,18 @@ impl EditBuffer {
         }
     }
 
+    /// An empty buffer whose backing text storage is pre-reserved for at least
+    /// `capacity` UTF-8 bytes so steady edits up to `capacity` do not
+    /// reallocate.
+    #[must_use]
+    pub fn with_capacity(capacity: usize, single_line: bool) -> Self {
+        Self {
+            text: String::with_capacity(capacity),
+            single_line,
+            ..Self::default()
+        }
+    }
+
     /// A buffer holding `text`, with the caret at its end.
     pub fn with_text(text: &str, single_line: bool) -> Self {
         let mut buffer = Self::new(single_line);
@@ -1013,4 +1025,18 @@ fn paragraph(text: &str, at: usize) -> Range<usize> {
         .find(is_paragraph_break)
         .map_or(text.len(), |index| at + index);
     start..end
+}
+
+#[cfg(test)]
+mod capacity_tests {
+    use super::*;
+
+    #[test]
+    fn with_capacity_reserves_without_changing_empty_state() {
+        let buf = EditBuffer::with_capacity(256, true);
+        assert!(buf.text().is_empty());
+        assert!(buf.is_single_line());
+        assert_eq!(buf.selection(), Selection::caret(0));
+        assert!(buf.text.capacity() >= 256);
+    }
 }

@@ -467,6 +467,33 @@ impl ShapedText {
     pub fn is_empty(&self) -> bool {
         self.glyph_runs.is_empty() || self.glyph_runs.iter().all(|run| run.glyphs.is_empty())
     }
+
+    /// Caret x offsets (in device pixels) and UTF-8 byte offsets of `text` at
+    /// each extended grapheme boundary, start and end included, read from this
+    /// shape without re-shaping.
+    ///
+    /// Runs in a single linear pass over `text` and the first line's glyphs
+    /// for left-to-right lines. `stops` and `bytes` are cleared and populated
+    /// in lockstep (reusing existing capacity); `bytes` increases strictly
+    /// from `0` to `text.len()`. Allocates only if `stops`/`bytes` must grow
+    /// or `text` holds an unsplit paragraph separator.
+    pub fn caret_stops(&self, text: &str, stops: &mut Vec<f32>, bytes: &mut Vec<u32>) {
+        stops.clear();
+        bytes.clear();
+        let guarded = crate::separators::guard_paragraph_separators(text, true);
+        let glyphs = self
+            .glyph_runs
+            .first()
+            .map_or(&[][..], |run| run.glyphs.as_slice());
+        crate::text_buffer::push_caret_stops_slice(
+            glyphs,
+            PositionedGlyph::layout,
+            &guarded,
+            text,
+            stops,
+            Some(bytes),
+        );
+    }
 }
 
 #[cfg(test)]
@@ -945,5 +972,62 @@ mod tests {
             assert_eq!(shaped.last_baseline, buffer.last_baseline(), "{text}");
             assert_eq!(shaped.size(), buffer.size(), "{text}");
         }
+    }
+
+    #[test]
+    fn shaped_text_caret_stops_matches_buffer_and_returns_exact_byte_offsets() {
+        let mut fonts = CosmicFontSystem::new();
+        let plain = TextStyle::default().max_lines(1);
+        let tracked = TextStyle::default().max_lines(1).letter_spacing(0.75);
+        let long_latin = "café über ß fi fl ".repeat(120);
+
+        for (text, style, expected_bytes) in [
+            ("", &plain, Some(vec![0u32])),
+            ("abc", &plain, Some(vec![0, 1, 2, 3])),
+            ("café", &plain, Some(vec![0, 1, 2, 3, 5])),
+            ("e\u{301}b", &plain, Some(vec![0, 3, 4])),
+            ("caret 12", &tracked, Some(vec![0, 1, 2, 3, 4, 5, 6, 7, 8])),
+            ("ab\u{2029}cd", &plain, Some(vec![0, 1, 2, 5, 6, 7])),
+            ("\u{05E9}\u{05DC}\u{05D5}\u{05DD}", &plain, None),
+            (long_latin.as_str(), &plain, None),
+        ] {
+            let buffer = TextBuffer::new(&mut fonts, text, style, None);
+            let shaped = ShapedText::from_buffer(&buffer);
+            // Reference: brute-force `push_caret_stops` + `caret_x_in_line` on the
+            // exact same `ShapedText` (so tracked letter spacing matches too!).
+            let guarded = crate::separators::guard_paragraph_separators(text, true);
+            let line = shaped.glyph_runs.first();
+            let mut expected = Vec::new();
+            crate::text_buffer::push_caret_stops(text, &mut expected, |byte_index| {
+                line.map_or(0.0, |run| {
+                    crate::text_buffer::caret_x_in_line(
+                        run.glyphs.iter().map(PositionedGlyph::layout),
+                        &guarded,
+                        byte_index,
+                    )
+                })
+            });
+            let mut stops = Vec::new();
+            let mut bytes = Vec::new();
+            shaped.caret_stops(text, &mut stops, &mut bytes);
+            assert_eq!(stops, expected, "{text:?}");
+            assert_eq!(bytes.len(), stops.len(), "{text:?}");
+            assert_eq!(bytes[0], 0);
+            assert_eq!(*bytes.last().unwrap() as usize, text.len());
+            assert!(bytes.windows(2).all(|w| w[0] < w[1]), "{text:?}");
+            if let Some(exp) = expected_bytes {
+                assert_eq!(bytes, exp, "{text:?}");
+            }
+        }
+
+        // Mismatched shape: first cluster ends inside caller's `é`.
+        let other = ShapedText::from_buffer(&TextBuffer::new(&mut fonts, "\u{e9}a", &plain, None));
+        let mut stops = Vec::new();
+        let mut bytes = Vec::new();
+        other.caret_stops("a\u{e9}b", &mut stops, &mut bytes);
+        assert_eq!(bytes, vec![0, 1, 3, 4]);
+        assert_eq!(stops.len(), 4);
+        assert_eq!(stops[1], stops[0]);
+        assert!(stops[2] > stops[1]);
     }
 }

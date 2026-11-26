@@ -762,6 +762,108 @@ fn caret_x_for_byte_index(buffer: &Buffer, byte_index: usize) -> f32 {
     caret_x_in_line(run.glyphs.iter(), run.text, byte_index)
 }
 
+/// Push one caret stop (and optional UTF-8 byte offset in `text`) per extended
+/// grapheme boundary of `text`, start and end included.
+///
+/// When `glyphs` are monotone in source byte order (all left-to-right lines),
+/// resolves every boundary in a single forward cursor pass
+/// (`O(text.len() + glyphs.len())`); falls back to [`caret_x_in_line`] only on
+/// non-monotone bidi/RTL lines.
+pub(crate) fn push_caret_stops_slice<G>(
+    glyphs: &[G],
+    layout: impl Fn(&G) -> &cosmic_text::LayoutGlyph,
+    guarded: &str,
+    text: &str,
+    out: &mut Vec<f32>,
+    mut bytes: Option<&mut Vec<u32>>,
+) {
+    use crate::separators::guarded_byte_index;
+
+    let fallback_end = glyphs.last().map_or(0.0, |g| {
+        let g = layout(g);
+        if g.level.is_rtl() { g.x } else { g.x + g.w }
+    });
+    let monotone = glyphs.windows(2).all(|w| {
+        let a = layout(&w[0]);
+        let b = layout(&w[1]);
+        a.start <= b.start && a.end <= b.end
+    });
+
+    let mut raw_byte = 0usize;
+    let mut guarded_byte = 0usize;
+    let mut cursor = 0usize;
+
+    let mut emit = |raw: usize, g_byte: usize| {
+        let x = if monotone {
+            while cursor < glyphs.len() && layout(&glyphs[cursor]).end < g_byte {
+                cursor += 1;
+            }
+            glyphs
+                .get(cursor)
+                .and_then(|g| glyph_caret_x(layout(g), guarded, g_byte))
+                .unwrap_or(fallback_end)
+        } else {
+            caret_x_in_line(glyphs.iter().map(&layout), guarded, g_byte)
+        };
+        out.push(x);
+        if let Some(b) = bytes.as_deref_mut() {
+            b.push(u32::try_from(raw).unwrap_or(u32::MAX));
+        }
+    };
+
+    for grapheme in UnicodeSegmentation::graphemes(text, true) {
+        emit(raw_byte, guarded_byte);
+        raw_byte += grapheme.len();
+        guarded_byte += guarded_byte_index(grapheme, grapheme.len());
+    }
+    emit(raw_byte, guarded_byte);
+}
+
+#[inline]
+fn glyph_caret_x(
+    glyph: &cosmic_text::LayoutGlyph,
+    line_text: &str,
+    byte_index: usize,
+) -> Option<f32> {
+    if byte_index == glyph.start {
+        return Some(if glyph.level.is_rtl() {
+            glyph.x + glyph.w
+        } else {
+            glyph.x
+        });
+    }
+
+    if byte_index > glyph.start && byte_index < glyph.end {
+        // The engine's line text is the caller's: a shape of other text
+        // (an ellipsis cut) can name a range it does not hold, which
+        // falls back to the cluster's leading edge.
+        let offset = line_text
+            .get(glyph.start..glyph.end)
+            .and_then(|cluster| {
+                let before = cluster.get(..byte_index - glyph.start)?.chars().count();
+                let total = cluster.chars().count().max(1);
+                Some(glyph.w * (before as f32) / (total as f32))
+            })
+            .unwrap_or(0.0);
+
+        return Some(if glyph.level.is_rtl() {
+            glyph.x + glyph.w - offset
+        } else {
+            glyph.x + offset
+        });
+    }
+
+    if byte_index == glyph.end {
+        return Some(if glyph.level.is_rtl() {
+            glyph.x
+        } else {
+            glyph.x + glyph.w
+        });
+    }
+
+    None
+}
+
 /// The caret x at `byte_index` of `line_text` (the guarded text of the
 /// line `glyphs` lay out). A stop inside a cluster, such as a ligature,
 /// splits the cluster's advance by characters.
@@ -771,40 +873,8 @@ pub(crate) fn caret_x_in_line<'a>(
     byte_index: usize,
 ) -> f32 {
     for glyph in glyphs.clone() {
-        if byte_index == glyph.start {
-            return if glyph.level.is_rtl() {
-                glyph.x + glyph.w
-            } else {
-                glyph.x
-            };
-        }
-
-        if byte_index > glyph.start && byte_index < glyph.end {
-            // The engine's line text is the caller's: a shape of other text
-            // (an ellipsis cut) can name a range it does not hold, which
-            // falls back to the cluster's leading edge.
-            let offset = line_text
-                .get(glyph.start..glyph.end)
-                .and_then(|cluster| {
-                    let before = cluster.get(..byte_index - glyph.start)?.chars().count();
-                    let total = cluster.chars().count().max(1);
-                    Some(glyph.w * (before as f32) / (total as f32))
-                })
-                .unwrap_or(0.0);
-
-            return if glyph.level.is_rtl() {
-                glyph.x + glyph.w - offset
-            } else {
-                glyph.x + offset
-            };
-        }
-
-        if byte_index == glyph.end {
-            return if glyph.level.is_rtl() {
-                glyph.x
-            } else {
-                glyph.x + glyph.w
-            };
+        if let Some(x) = glyph_caret_x(glyph, line_text, byte_index) {
+            return x;
         }
     }
 

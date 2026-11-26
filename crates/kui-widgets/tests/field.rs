@@ -15,8 +15,8 @@ use kui_core::input::{
 use kui_core::layout::{Cross, EdgeInsets, Flex, Size, SizedBox};
 use kui_core::node::{MountSpec, NodeFlags, NodeId, NodeKind, SegmentSpec};
 use kui_core::phase::{
-    Action, ActionCx, BUILD, Body, Config, MEASURE, PLACE, PROPS, PaintCx, Phases, Rd, StateId,
-    TextConfig, lane,
+    Action, ActionCx, BUILD, Body, Config, MEASURE, PAINT, PLACE, PROPS, PaintCx, Phases, Rd,
+    StateId, TextConfig, lane,
 };
 use kui_core::visits::Visits;
 use kui_oracle::{GlyphSlot, Glyphs, Item, OracleFrame, OracleTolerance, Scene};
@@ -104,6 +104,10 @@ fn step_frame(phases: &mut Phases, delta: &mut FrameDelta, full: bool) -> (Visit
     delta.reset();
     let before = phases.visits();
     let frame = phases.frame(full, delta);
+    assert_eq!(
+        frame.deferred, 0,
+        "TextField cross-lane cell writes must never defer lane marks"
+    );
     phases.rehover(Instant::now());
     (phases.visits().since(before), frame.shown)
 }
@@ -1005,9 +1009,8 @@ fn enter_without_on_submit_and_non_editing_keys_bubble_to_ancestor() {
     assert_eq!(phases.recheck_paint(), []);
 }
 
-#[test]
-fn pointer_click_to_caret_shift_click_drag_select_and_auto_scroll() {
-    let (mut phases, st, _themes, style, f1, _f2) = setup_form(2.0);
+fn assert_pointer_clicks_and_drag_at_scale(scale: f32) {
+    let (mut phases, st, _themes, style, f1, _f2) = setup_form(scale);
     let mut pending = Pending::new();
     let mut delta = FrameDelta::with_capacity(CAP);
 
@@ -1022,17 +1025,20 @@ fn pointer_click_to_caret_shift_click_drag_select_and_auto_scroll() {
         .recipe(Part::Bay, Finish::Neutral)
         .layout
         .insets;
+    let clip_x0 = rect[0] + insets.left;
+    let inner_w = (rect[2] - rect[0]) - insets.left - insets.right;
     let mid_y = 0.5 * (rect[1] + rect[3]);
 
-    // Compute exact caret stops at 2x to test clicking right on "café| " (byte 5).
+    // Compute exact caret stops and UTF-8 byte offsets at `scale`.
     let mut stops = Vec::new();
+    let mut stop_bytes = Vec::new();
     {
         let engine = phases.text_mut().unwrap();
-        let shaped = engine.shape(sample, style, None, 2.0).unwrap().clone();
-        engine.caret_stops(&shaped, sample, &mut stops);
+        let shaped = engine.shape(sample, style, None, scale).unwrap();
+        shaped.caret_stops(sample, &mut stops, &mut stop_bytes);
     }
-    let x_after_cafe = stops[4] / 2.0; // 4th grapheme boundary = byte 5 ("café")
-    let click_cafe = Point::new(rect[0] + insets.left + x_after_cafe, mid_y);
+    let x_after_cafe = stops[4] / scale; // 4th grapheme boundary = byte 5 ("café")
+    let click_cafe = Point::new(clip_x0 + x_after_cafe, mid_y);
 
     // Click focuses field (focus ring shows on pointer focus too!) and places caret at byte 5.
     send_inputs(&mut phases, &mut pending, &mut delta, &click(click_cafe));
@@ -1042,12 +1048,13 @@ fn pointer_click_to_caret_shift_click_drag_select_and_auto_scroll() {
         let lease = phases.lease();
         assert_eq!(
             lease.state(st).unwrap().primary.get(&lease).selection(),
-            Selection::caret(5)
+            Selection::caret(5),
+            "scale={scale}: unscrolled click after café"
         );
     }
 
     // Shift-click at start of field extends selection backward to byte 0 ("café").
-    let click_start = Point::new(rect[0] + insets.left, mid_y);
+    let click_start = Point::new(clip_x0, mid_y);
     send_inputs(
         &mut phases,
         &mut pending,
@@ -1066,7 +1073,7 @@ fn pointer_click_to_caret_shift_click_drag_select_and_auto_scroll() {
 
     // Drag from near left edge past the right edge of the field: selection extends
     // AND scroll_x auto-scrolls > 0!
-    let drag_start = Point::new(rect[0] + insets.left + 10.0, mid_y);
+    let drag_start = Point::new(clip_x0 + 10.0, mid_y);
     let drag_past_right = Point::new(rect[2] + 90.0, mid_y);
     send_inputs(
         &mut phases,
@@ -1093,32 +1100,109 @@ fn pointer_click_to_caret_shift_click_drag_select_and_auto_scroll() {
         );
     }
 
-    // End scrolls all the way to the right; Home scrolls all the way back to 0.
-    send_inputs(
+    assert_scrolled_click_and_control(
         &mut phases,
+        st,
         &mut pending,
         &mut delta,
+        scale,
+        clip_x0,
+        inner_w,
+        mid_y,
+        &stops,
+        &stop_bytes,
+    );
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test helper receives harness handles and precomputed caret stops directly"
+)]
+fn assert_scrolled_click_and_control(
+    phases: &mut Phases,
+    st: StateId<FormState>,
+    pending: &mut Pending,
+    delta: &mut FrameDelta,
+    scale: f32,
+    clip_x0: f32,
+    inner_w: f32,
+    mid_y: f32,
+    stops: &[f32],
+    stop_bytes: &[u32],
+) {
+    // End scrolls all the way to the right; click a visible grapheme while
+    // horizontally scrolled (`scroll_x > 0`) and assert exact byte match!
+    send_inputs(
+        phases,
+        pending,
+        delta,
         &key_tap(NamedKey::End, Modifiers::NONE),
     );
     let scroll_at_end = {
         let lease = phases.lease();
-        lease.state(st).unwrap().primary.get(&lease).scroll_x()
+        lease.state(st).unwrap().primary.shown_scroll(&lease)
     };
-    assert!(scroll_at_end > 80.0, "End scrolled right: {scroll_at_end}");
+    assert!(
+        scroll_at_end > 80.0,
+        "scale={scale}: End scrolled right: {scroll_at_end}"
+    );
 
-    // Programmatic SetText to short string clamps both selection and resolved scroll_x to 0!
+    let (target_k, screen_dx) = stops
+        .iter()
+        .enumerate()
+        .find_map(|(k, &sx)| {
+            let dx = sx / scale - scroll_at_end;
+            (dx > 20.0 && dx < inner_w - 20.0).then_some((k, dx))
+        })
+        .expect("visible grapheme stop inside scrolled viewport");
+    let expected_scrolled_byte = stop_bytes[target_k] as usize;
+    let scrolled_click = Point::new(clip_x0 + screen_dx, mid_y);
+    send_inputs(phases, pending, delta, &click(scrolled_click));
+    assert_eq!(
+        primary_sel(phases, st),
+        Selection::caret(expected_scrolled_byte),
+        "scale={scale}: scrolled click at dx={screen_dx} (scroll={scroll_at_end}) must hit exact byte {expected_scrolled_byte}"
+    );
+
+    // Positive control: at `scroll_x == 0`, clicking the exact same screen point
+    // lands on a strictly earlier byte (proving `+ eff_scroll` is exercised).
+    send_inputs(
+        phases,
+        pending,
+        delta,
+        &key_tap(NamedKey::Home, Modifiers::NONE),
+    );
+    {
+        let lease = phases.lease();
+        assert_eq!(lease.state(st).unwrap().primary.shown_scroll(&lease), 0.0);
+    }
+    send_inputs(phases, pending, delta, &click(scrolled_click));
+    let unscrolled_byte = primary_sel(phases, st).head;
+    assert!(
+        unscrolled_byte < expected_scrolled_byte,
+        "scale={scale}: control failed (unscrolled={unscrolled_byte} vs scrolled={expected_scrolled_byte})"
+    );
+
+    // Programmatic SetText to short string clamps both selection and shown_scroll to 0!
     phases.lease().update(st, |m, marks| {
         let _ = m.primary.set_text(marks, "ok");
     });
-    step_frame(&mut phases, &mut delta, false);
+    step_frame(phases, delta, false);
     {
         let lease = phases.lease();
-        let val = lease.state(st).unwrap().primary.get(&lease);
+        let field = &lease.state(st).unwrap().primary;
+        let val = field.get(&lease);
         assert_eq!(val.text(), "ok");
         assert_eq!(val.selection(), Selection::caret(2));
+        assert_eq!(field.shown_scroll(&lease), 0.0);
     }
-    assert_eq!(phases.body::<PrimaryFieldBody>(f1).unwrap().scroll_x(), 0.0);
     assert_eq!(phases.recheck_paint(), []);
+}
+
+#[test]
+fn pointer_click_to_caret_shift_click_drag_select_and_auto_scroll() {
+    assert_pointer_clicks_and_drag_at_scale(1.0);
+    assert_pointer_clicks_and_drag_at_scale(2.0);
 }
 
 #[test]
@@ -1137,41 +1221,71 @@ fn size_boundary_typing_200_chars_triggers_zero_measure_and_place_and_disabled_i
     );
     assert_eq!(phases.take_cursor(), Some(CursorIcon::Text));
 
-    // Type 200 characters into f1 inside Flex column/row:
-    // MUST trigger 0 Measure and 0 Place across the ENTIRE tree, keep outer Size
-    // identical, and stay within reserve (over_reserve == 0, chunk_moves == 0)!
+    // Type 200 characters one keystroke + frame at a time into f1 inside Flex:
+    // MUST trigger 0 Measure and 0 Place across the ENTIRE tree across all 200
+    // typed frames, keep outer Size identical, and stay within reserve!
     let long_200: String = "0123456789".repeat(20);
-    let visits = type_str(&mut phases, &mut pending, &mut delta, &long_200);
+    let mut total_measure = 0u64;
+    let mut total_place = 0u64;
+    let mut total_paint = 0u64;
+    for ch in long_200.chars() {
+        let mut buf = [0u8; 4];
+        let slice = ch.encode_utf8(&mut buf);
+        let down_ev = char_key(&mut pending, ch, Modifiers::NONE, slice);
+        let up_ev = Input::Key {
+            key: Key::Character(ch),
+            pressed: false,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+            text: InputText::EMPTY,
+            stamp: Stamp::at(Instant::now()),
+        };
+        let (v, shown) = send_inputs(&mut phases, &mut pending, &mut delta, &[down_ev, up_ev]);
+        assert!(shown, "each typed char repaints");
+        total_measure += v.lane(MEASURE);
+        total_place += v.lane(PLACE);
+        total_paint += v.lane(PAINT);
+    }
     assert_eq!(
-        visits.lane(MEASURE),
-        0,
-        "typing 200 chars must trigger 0 Measure visits"
+        total_measure, 0,
+        "typing 200 chars across 200 frames must trigger 0 Measure visits"
     );
     assert_eq!(
-        visits.lane(PLACE),
-        0,
-        "typing 200 chars must trigger 0 Place visits"
+        total_place, 0,
+        "typing 200 chars across 200 frames must trigger 0 Place visits"
     );
+    assert_eq!(total_paint, 200, "each typed char painted the field once");
     assert_eq!(
         phases.rect(f1).unwrap(),
         before_rect,
         "outer size unchanged"
     );
-    assert!(
-        phases.body::<PrimaryFieldBody>(f1).unwrap().scroll_x() > 500.0,
-        "scrolled far right for 200 chars"
-    );
+    {
+        let lease = phases.lease();
+        assert!(
+            lease.state(st).unwrap().primary.shown_scroll(&lease) > 500.0,
+            "scrolled far right for 200 chars"
+        );
+    }
     assert_eq!(phases.paint_stats().over_reserve, 0);
     assert_eq!(phases.paint_stats().chunk_moves, 0);
 
-    // Resize field width from 180 -> 110 while Build also reads `primary.value`:
-    // Place bumps private `row_sync` -> Props updates clip_rect in SAME frame with
-    // zero strict_phase_writes panic and zero deferred lanes!
+    // In-test positive control + prop-driven resize: changing `field_width`
+    // from 180 -> 110 DOES run Measure (`>= 1`) and Place (`>= 1`), and Place's
+    // tracked `placement` cell updates `inner_row` in the SAME frame (`deferred == 0`)!
     phases.lease().update(st, |m, marks| {
         m.field_width.set(marks, 110.0);
     });
     let (v_resize, shown) = step_frame(&mut phases, &mut delta, false);
     assert!(shown);
+    assert!(
+        v_resize.lane(MEASURE) >= 1,
+        "in-test control: width prop change must run Measure"
+    );
+    assert!(
+        v_resize.lane(PLACE) >= 1,
+        "in-test control: width prop change must run Place"
+    );
     assert_eq!(phases.rect(f1).unwrap()[2], 110.0);
     assert!(
         v_resize.lane(PROPS) >= 1,
@@ -1191,7 +1305,7 @@ fn size_boundary_typing_200_chars_triggers_zero_measure_and_place_and_disabled_i
 
     // Viewport-driven resize with UNCHANGED TextField props (`0` Build visits):
     // `f2` is inside `padding(16)` -> max width shrinks `110 -> 88`; only `Place`'s
-    // `bump_row_sync` dirties `Props` so `f2`'s `inner_row` updates in the same frame!
+    // tracked `placement` cell dirties `Props` so `f2`'s `inner_row` updates in the same frame!
     phases.set_viewport((120.0 * 2.0) as u32, (260.0 * 2.0) as u32, 2.0);
     let (v_vp, shown) = step_frame(&mut phases, &mut delta, false);
     assert!(shown);
@@ -1307,7 +1421,14 @@ fn make_focused_pixel_field(
     width_px: u32,
     height_px: u32,
     scale: f32,
-) -> (Phases, NodeId, OracleMirror, FrameDelta, Pending) {
+) -> (
+    Phases,
+    StateId<FieldState>,
+    NodeId,
+    OracleMirror,
+    FrameDelta,
+    Pending,
+) {
     let (cfg, style) = text_config();
     let mut phases = Phases::new(cfg, || {}, Root::new(PixelFieldScreen { st: None, style }));
     phases.set_viewport(width_px, height_px, scale);
@@ -1333,17 +1454,18 @@ fn make_focused_pixel_field(
         &key_tap(NamedKey::Tab, Modifiers::NONE),
     );
     mirror.apply(&delta);
-    (phases, node, mirror, delta, pending)
+    (phases, st, node, mirror, delta, pending)
 }
 
 fn assert_clipped_pixels_at_scale(scale: f32) {
     let width_px = (220.0_f32 * scale) as u32;
     let height_px = (90.0_f32 * scale) as u32;
 
-    let (phases_a, node_a, mirror_a, _, _) = make_focused_pixel_field(width_px, height_px, scale);
+    let (phases_a, _st_a, node_a, mirror_a, _, _) =
+        make_focused_pixel_field(width_px, height_px, scale);
     let img_empty = mirror_a.render(width_px, height_px, scale, true);
 
-    let (mut phases_b, node_b, mut mirror_b, mut delta_b, mut pend_b) =
+    let (mut phases_b, st_b, node_b, mut mirror_b, mut delta_b, mut pend_b) =
         make_focused_pixel_field(width_px, height_px, scale);
     let long_text = "MMMMMM-MMMMMM-café-MMMMMM-MMMMMM-über-MMMMMM-MMMMMM";
     type_str(&mut phases_b, &mut pend_b, &mut delta_b, long_text);
@@ -1369,14 +1491,13 @@ fn assert_clipped_pixels_at_scale(scale: f32) {
         );
         mirror_b.apply(&delta_b);
     }
-    assert!(
-        phases_b
-            .body::<TextFieldBody<StateId<FieldState>>>(node_b)
-            .unwrap()
-            .scroll_x()
-            > 10.0,
-        "scale={scale}: scrolled mid-string"
-    );
+    {
+        let lease = phases_b.lease();
+        assert!(
+            lease.state(st_b).unwrap().shown_scroll(&lease) > 10.0,
+            "scale={scale}: scrolled mid-string"
+        );
+    }
 
     let img_clipped = mirror_b.render(width_px, height_px, scale, true);
     let img_unclipped = mirror_b.render(width_px, height_px, scale, false);
@@ -1953,4 +2074,229 @@ fn incremental_equals_fresh_across_typing_selection_scroll_focus_disable_clear_a
     step_frame(&mut inc, &mut delta, false);
     mirror.apply(&delta);
     verify("re-enabled and cleared", &mut inc, &mut mirror, &mut snap);
+}
+
+#[test]
+fn stop_cache_reuses_across_paint_and_non_edit_interactions_and_maps_utf8_in_one_pass() {
+    let (mut phases, st, _themes, style, f1, _f2) = setup_form(2.0);
+    let mut pending = Pending::new();
+    let mut delta = FrameDelta::with_capacity(CAP);
+
+    // Seed with non-ASCII + combining mark text and focus via Tab.
+    let initial = "café über ß e\u{301}x";
+    phases.lease().update(st, |m, marks| {
+        let _ = m.primary.set_text(marks, initial);
+    });
+    step_frame(&mut phases, &mut delta, false);
+    send_inputs(
+        &mut phases,
+        &mut pending,
+        &mut delta,
+        &key_tap(NamedKey::Tab, Modifiers::NONE),
+    );
+    let base_recomputes = phases
+        .body::<PrimaryFieldBody>(f1)
+        .unwrap()
+        .stop_recomputes();
+    assert_eq!(
+        base_recomputes, 1,
+        "initial non-empty text computed stops once"
+    );
+
+    // Typing one char recomputes stops ONCE in event, and Paint reuses them!
+    type_str(&mut phases, &mut pending, &mut delta, "!");
+    let after_type = phases
+        .body::<PrimaryFieldBody>(f1)
+        .unwrap()
+        .stop_recomputes();
+    assert_eq!(
+        after_type,
+        base_recomputes + 1,
+        "keystroke computes stops once and Paint reuses cached stops"
+    );
+
+    // Arrow moves, Home/End, Shift-select, Cmd-A, hover, blur/refocus, and drag
+    // Moves must compute ZERO stop passes!
+    let rect = bounds_of(&phases, f1);
+    let mid_y = 0.5 * (rect[1] + rect[3]);
+    let inside_a = Point::new(rect[0] + 20.0, mid_y);
+    let inside_b = Point::new(rect[0] + 70.0, mid_y);
+    let away = Point::new(rect[2] + 40.0, mid_y);
+    for inputs in [
+        key_tap(NamedKey::ArrowLeft, Modifiers::NONE).to_vec(),
+        key_tap(NamedKey::ArrowLeft, Modifiers::SHIFT).to_vec(),
+        key_tap(NamedKey::Home, Modifiers::NONE).to_vec(),
+        key_tap(NamedKey::End, Modifiers::NONE).to_vec(),
+        vec![char_key(&mut pending, 'a', Modifiers::SUPER, "")],
+        vec![move_to(inside_a), move_to(away), move_to(inside_a)],
+        key_tap(NamedKey::Tab, Modifiers::NONE).to_vec(),
+        key_tap(NamedKey::Tab, Modifiers::SHIFT).to_vec(),
+        vec![
+            down(inside_a),
+            move_to(Point::new(rect[0] + 40.0, mid_y)),
+            move_to(inside_b),
+            up(inside_b),
+        ],
+    ] {
+        send_inputs(&mut phases, &mut pending, &mut delta, &inputs);
+    }
+    assert_eq!(
+        phases
+            .body::<PrimaryFieldBody>(f1)
+            .unwrap()
+            .stop_recomputes(),
+        after_type,
+        "arrows, selection, hover, focus/blur, and drag moves compute 0 stop passes"
+    );
+
+    // Click right after combining cluster `e\u{301}` (just before `'x'`):
+    let cur = primary_text(&mut phases, st);
+    let mut stops = Vec::new();
+    let mut stop_bytes = Vec::new();
+    {
+        let engine = phases.text_mut().unwrap();
+        let shaped = engine.shape(&cur, style, None, 2.0).unwrap();
+        shaped.caret_stops(&cur, &mut stops, &mut stop_bytes);
+    }
+    let combining_end_byte = cur.find('x').unwrap();
+    let k = stop_bytes
+        .iter()
+        .position(|&b| b as usize == combining_end_byte)
+        .expect("combining cluster boundary in stop_bytes");
+    let insets = Feel::RUBBER
+        .recipe(Part::Bay, Finish::Neutral)
+        .layout
+        .insets;
+    let click_pt = Point::new(rect[0] + insets.left + stops[k] / 2.0, mid_y);
+    send_inputs(&mut phases, &mut pending, &mut delta, &click(click_pt));
+    assert_eq!(
+        primary_sel(&mut phases, st),
+        Selection::caret(combining_end_byte)
+    );
+    assert_eq!(
+        phases
+            .body::<PrimaryFieldBody>(f1)
+            .unwrap()
+            .stop_recomputes(),
+        after_type,
+        "pointer click on unchanged text computes 0 stop passes"
+    );
+
+    // Scale change invalidates cached stops once.
+    phases.set_viewport(480, 260, 1.0);
+    step_frame(&mut phases, &mut delta, false);
+    assert_eq!(
+        phases
+            .body::<PrimaryFieldBody>(f1)
+            .unwrap()
+            .stop_recomputes(),
+        after_type + 1,
+        "scale change recomputes stops once"
+    );
+}
+
+#[test]
+fn noop_set_text_clear_and_boundary_edits_mark_zero_lanes() {
+    let (mut phases, st, _themes, _style, f1, _f2) = setup_form(2.0);
+    let mut pending = Pending::new();
+    let mut delta = FrameDelta::with_capacity(CAP);
+
+    // Equal `clear` on an already-empty field marks 0 lanes.
+    phases.lease().update(st, |m, marks| {
+        let applied = m.primary.clear(marks);
+        assert!(!applied.text && !applied.selection && !applied.marked);
+    });
+    let (v, shown) = step_frame(&mut phases, &mut delta, false);
+    assert_eq!(v, Visits::default(), "clear on empty field marks 0 lanes");
+    assert!(!shown);
+
+    // Populate text, then repeat equal `set_text`: must mark 0 lanes.
+    phases.lease().update(st, |m, marks| {
+        let _ = m.primary.set_text(marks, "steady");
+    });
+    let (_, shown) = step_frame(&mut phases, &mut delta, false);
+    assert!(shown);
+    phases.lease().update(st, |m, marks| {
+        let applied = m.primary.set_text(marks, "steady");
+        assert!(!applied.text && !applied.selection && !applied.marked);
+    });
+    let (v, shown) = step_frame(&mut phases, &mut delta, false);
+    assert_eq!(v, Visits::default(), "equal set_text must mark 0 lanes");
+    assert!(!shown);
+
+    // Focus f1 (caret is at end = 6) and send boundary no-ops (ArrowRight, Delete,
+    // Home -> ArrowLeft, Backspace): Local::edit_if marks 0 Paint/Props!
+    send_inputs(
+        &mut phases,
+        &mut pending,
+        &mut delta,
+        &key_tap(NamedKey::Tab, Modifiers::NONE),
+    );
+    assert_eq!(phases.focused(), Some(f1));
+    send_inputs(
+        &mut phases,
+        &mut pending,
+        &mut delta,
+        &key_tap(NamedKey::End, Modifiers::NONE),
+    );
+    for key_ev in [
+        key_tap(NamedKey::ArrowRight, Modifiers::NONE),
+        key_tap(NamedKey::Delete, Modifiers::NONE),
+    ] {
+        let (v, shown) = send_inputs(&mut phases, &mut pending, &mut delta, &key_ev);
+        assert_eq!(v.lane(PAINT), 0, "end-boundary no-op must not repaint");
+        assert_eq!(v.lane(PROPS), 0, "end-boundary no-op must not run Props");
+        assert!(!shown);
+    }
+    send_inputs(
+        &mut phases,
+        &mut pending,
+        &mut delta,
+        &key_tap(NamedKey::Home, Modifiers::NONE),
+    );
+    for key_ev in [
+        key_tap(NamedKey::ArrowLeft, Modifiers::NONE),
+        key_tap(NamedKey::Backspace, Modifiers::NONE),
+    ] {
+        let (v, shown) = send_inputs(&mut phases, &mut pending, &mut delta, &key_ev);
+        assert_eq!(v.lane(PAINT), 0, "start-boundary no-op must not repaint");
+        assert_eq!(v.lane(PROPS), 0, "start-boundary no-op must not run Props");
+        assert!(!shown);
+    }
+}
+
+fn mount_field_with_style(style_spec: &TextStyle) {
+    let mut declared = DeclaredStyles::new();
+    let style = declared.declare(style_spec);
+    let cfg = Config {
+        nodes: 64,
+        rows: 16,
+        ..Config::default()
+    }
+    .with_text(TextConfig::new(library(), declared));
+    let mut phases = Phases::new(cfg, || {}, Root::new(PixelFieldScreen { st: None, style }));
+    phases.set_viewport(240, 80, 1.0);
+    install_theme::<PixelFieldScreen>(&mut phases);
+    let st = phases.lease().insert_state(FieldState::new);
+    let root = phases.root();
+    phases
+        .lease()
+        .body_mut::<Root<PixelFieldScreen>>(root)
+        .unwrap()
+        .component
+        .st = Some(st);
+    let mut delta = FrameDelta::with_capacity(CAP);
+    phases.frame(true, &mut delta);
+}
+
+#[test]
+#[should_panic(expected = "single-line non-ellipsized")]
+fn rejects_ellipsized_single_line_style_in_debug_and_release() {
+    mount_field_with_style(&TextStyle::default().font_size(14.0).single_line());
+}
+
+#[test]
+#[should_panic(expected = "single-line non-ellipsized")]
+fn rejects_wrapping_style_in_debug_and_release() {
+    mount_field_with_style(&TextStyle::default().font_size(14.0));
 }
