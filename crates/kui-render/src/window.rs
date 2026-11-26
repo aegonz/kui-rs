@@ -195,7 +195,7 @@ impl RetainedTarget {
     /// to the device's 2D texture limit) so resizes within `capacity` allocate
     /// nothing.
     pub fn with_capacity(shared: &DeviceShared, extent: (u32, u32), capacity: (u32, u32)) -> Self {
-        let limit = shared.device().limits().max_texture_dimension_2d.max(1);
+        let limit = shared.max_texture_dimension_2d();
         let ew = extent.0.clamp(1, limit);
         let eh = extent.1.clamp(1, limit);
         let cw = capacity.0.clamp(1, limit).max(ew);
@@ -337,7 +337,7 @@ impl RetainedTarget {
     /// the backing texture reallocates to the max of old and new dimensions on
     /// each axis and [`Self::reallocations`] increments.
     pub fn set_extent(&mut self, shared: &DeviceShared, width: u32, height: u32) -> bool {
-        let limit = shared.device().limits().max_texture_dimension_2d.max(1);
+        let limit = shared.max_texture_dimension_2d();
         let w = width.clamp(1, limit);
         let h = height.clamp(1, limit);
         if self.extent == (w, h) {
@@ -368,7 +368,7 @@ impl RetainedTarget {
         min_width: u32,
         min_height: u32,
     ) -> bool {
-        let limit = shared.device().limits().max_texture_dimension_2d.max(1);
+        let limit = shared.max_texture_dimension_2d();
         let need_w = min_width.clamp(1, limit);
         let need_h = min_height.clamp(1, limit);
         let (tw, th) = self.texture_size();

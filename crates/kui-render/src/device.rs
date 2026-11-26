@@ -286,6 +286,7 @@ pub struct DeviceShared {
     info: wgpu::AdapterInfo,
     route: UploadRoute,
     timestamp_period: Option<f32>,
+    max_texture_dimension_2d: u32,
     pub(crate) lost: Arc<AtomicBool>,
     maintain: Mutex<()>,
     pub(crate) kinds: Kinds,
@@ -383,6 +384,7 @@ impl DeviceShared {
             .features()
             .contains(wgpu::Features::TIMESTAMP_QUERY)
             .then(|| queue.get_timestamp_period());
+        let max_texture_dimension_2d = device.limits().max_texture_dimension_2d.max(1);
         let kinds = Kinds::new(&device);
         let composite = composite::Pipelines::new(&device);
         let atlas = GlyphAtlas::new(&device, route, options.glyph_heap_bytes);
@@ -392,6 +394,7 @@ impl DeviceShared {
             info: adapter.get_info(),
             route,
             timestamp_period,
+            max_texture_dimension_2d,
             lost,
             maintain: Mutex::new(()),
             kinds,
@@ -519,6 +522,14 @@ impl DeviceShared {
     /// Nanoseconds per timestamp tick, when pass timestamps are offered.
     pub const fn timestamp_period(&self) -> Option<f32> {
         self.timestamp_period
+    }
+
+    /// Maximum 2D texture dimension supported by the device (at least `1`),
+    /// cached once at device creation so per-frame extent checks avoid
+    /// `wgpu::Device::limits()`'s registry read lock and `Arc` clone (`F-409`).
+    #[inline]
+    pub const fn max_texture_dimension_2d(&self) -> u32 {
+        self.max_texture_dimension_2d
     }
 
     /// Whether the device was lost (or destroyed). Read once per frame.

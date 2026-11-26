@@ -633,3 +633,28 @@ fn max_size_vs_exact_size_whole_redraw_ab() {
          max_size(3024x1964) cpu={max_host_us:.1} us/f gpu={max_pass_ms:?} ms"
     );
 }
+
+/// F-409: `DeviceShared::max_texture_dimension_2d()` matches `device().limits()`
+/// without querying wgpu per frame, and `RetainedTarget::set_extent` early-returns
+/// cleanly with zero reallocations on unchanged (including zero-clamped) extents.
+#[test]
+fn cached_max_texture_dimension_matches_device_limits_and_set_extent_early_returns() {
+    let shared = common::shared();
+    let expected = shared.device().limits().max_texture_dimension_2d.max(1);
+    assert_eq!(shared.max_texture_dimension_2d(), expected);
+    assert!(expected >= 2048, "Metal 2D texture limit is at least 2048");
+
+    let mut target = RetainedTarget::with_capacity(&shared, (320, 240), (640, 480));
+    assert!(!target.set_extent(&shared, 320, 240));
+    assert_eq!(target.extent(), (320, 240));
+    assert_eq!(target.texture_size(), (640, 480));
+    assert_eq!(target.reallocations(), 0);
+
+    // Zero dimensions clamp to 1; repeating `(0, 0)` or `(1, 1)` hits the early return.
+    assert!(target.set_extent(&shared, 0, 0));
+    assert_eq!(target.extent(), (1, 1));
+    assert!(!target.set_extent(&shared, 0, 0));
+    assert!(!target.set_extent(&shared, 1, 1));
+    assert_eq!(target.texture_size(), (640, 480));
+    assert_eq!(target.reallocations(), 0);
+}
