@@ -102,6 +102,16 @@ pub struct DrawablePresented {
 /// Submits a frame's command buffer ([`DeviceAccess`]).
 pub type Submit = Box<dyn Fn(wgpu::CommandBuffer) + Send>;
 
+/// Submits a frame's command buffer and returns its [`wgpu::SubmissionIndex`].
+///
+/// Installed via [`WindowSurface::with_submit_indexed`] (R4 ask 3 / F-89) so
+/// the window loop can deliver the index to [`UiCore::submitted`] before
+/// [`UiCore::presented_call`].
+///
+/// [`UiCore::submitted`]: crate::app::window_loop::UiCore::submitted
+/// [`UiCore::presented_call`]: crate::app::window_loop::UiCore::presented_call
+pub type SubmitIndexed = Box<dyn Fn(wgpu::CommandBuffer) -> wgpu::SubmissionIndex + Send>;
+
 /// Configures the swapchain ([`DeviceAccess`]).
 ///
 /// It calls `surface.configure(device, config)`. A configure waits for the
@@ -139,6 +149,14 @@ impl DeviceAccess {
             }),
             configure: Box::new(move |surface, config| surface.configure(&device, config)),
         }
+    }
+
+    /// Submit on `queue` and return its [`wgpu::SubmissionIndex`], with no
+    /// lock: for a device no other thread submits to, polls or configures a
+    /// surface on ([`WindowSurface::with_submit_indexed`]).
+    pub fn direct_submit(queue: &wgpu::Queue) -> SubmitIndexed {
+        let queue = queue.clone();
+        Box::new(move |commands| queue.submit(std::iter::once(commands)))
     }
 }
 
@@ -235,6 +253,10 @@ pub struct WindowSurface {
     queue: wgpu::Queue,
     /// The frames' submits and the configures.
     access: DeviceAccess,
+    /// Optional indexed frame submitter ([`Self::with_submit_indexed`], R4 ask 3).
+    submit_indexed: Option<SubmitIndexed>,
+    /// Submission index returned by the most recent [`Self::present`] call.
+    last_submission: Option<wgpu::SubmissionIndex>,
     gpu_completion: GpuCompletion,
     /// Why presents are refused: the layer did not read display sync on
     /// after the last configure.
@@ -377,6 +399,8 @@ impl WindowSurface {
             device: device.clone(),
             queue: queue.clone(),
             access,
+            submit_indexed: None,
+            last_submission: None,
             gpu_completion: GpuCompletion::new(queue),
             refused: None,
             framebuffer_only: None,
@@ -573,6 +597,27 @@ impl WindowSurface {
         &self.surface
     }
 
+    /// Install an indexed frame submitter (R4 ask 3 / F-89) that replaces
+    /// [`DeviceAccess::submit`] during [`Self::present`] and returns the
+    /// submitted command buffer's [`wgpu::SubmissionIndex`] into
+    /// [`Self::take_submission`].
+    ///
+    /// As with [`DeviceAccess::submit`], a shared renderer device must run the
+    /// submission under its device-wide maintain lock.
+    #[must_use]
+    pub fn with_submit_indexed(mut self, submit: SubmitIndexed) -> Self {
+        self.submit_indexed = Some(submit);
+        self
+    }
+
+    /// Take the [`wgpu::SubmissionIndex`] produced by the most recent
+    /// [`Self::present`] call, if an indexed submitter was installed via
+    /// [`Self::with_submit_indexed`].
+    #[inline]
+    pub fn take_submission(&mut self) -> Option<wgpu::SubmissionIndex> {
+        self.last_submission.take()
+    }
+
     /// Acquire the drawable for the next frame and hold it. Under Fifo this
     /// blocks until the swapchain frees one. Lost and Outdated reconfigure
     /// the surface; Timeout and Validation log; Occluded is silent. Each
@@ -644,6 +689,7 @@ impl WindowSurface {
         call_at: Option<Instant>,
         encode: impl FnOnce(&mut SurfaceFrame),
     ) -> Result<Presentation, SlotOutcome> {
+        self.last_submission = None;
         self.acquire()?;
         let frame = self.acquired.take().expect("a drawable was just acquired");
         let encoder = self
@@ -659,7 +705,11 @@ impl WindowSurface {
         let commands = target.encoder.finish();
         let encoded_at = Instant::now();
         self.gpu_completion.before_submit();
-        (self.access.submit)(commands);
+        if let Some(submit) = &self.submit_indexed {
+            self.last_submission = Some(submit(commands));
+        } else {
+            (self.access.submit)(commands);
+        }
         let submitted_at = Instant::now();
         let submitted_ns = GpuCompletion::submit_returned();
         let (ready, present_called_at) = match call_at {
@@ -1626,6 +1676,84 @@ mod tests {
             GpuEndDropped::default(),
             "no frame missed"
         );
+        drop(window);
+        drop(layer);
+    }
+
+    /// Ask 3 (`F-89`): `WindowSurface::with_submit_indexed` returns each
+    /// submitted frame's real `wgpu::SubmissionIndex` from `take_submission`,
+    /// clears it once taken, advances across frames, and clears on failed
+    /// presents; without `with_submit_indexed`, `take_submission` stays `None`.
+    /// Needs a Metal device, not a window.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn with_submit_indexed_returns_submission_index_and_clears_on_take() {
+        const TEST: &str = "with_submit_indexed_returns_submission_index_and_clears_on_take";
+
+        let _device_lock = METAL_DEVICE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(bare) = bare_surface(wgpu::TextureUsages::COPY_DST, TEST) else {
+            return;
+        };
+        let BareSurface {
+            mut window,
+            device,
+            queue,
+            layer,
+            _root,
+        } = bare;
+        let frame = CopyFrame::new(&device, window.format());
+
+        // Without an indexed submitter, take_submission stays None.
+        window
+            .present(Some(1), None, |target| frame.encode(target, None))
+            .expect("unindexed present succeeds");
+        assert!(
+            window.take_submission().is_none(),
+            "unindexed DeviceAccess::submit yields no submission index"
+        );
+
+        // With an indexed submitter, each present yields a fresh index that clears on take.
+        let mut window = window.with_submit_indexed(DeviceAccess::direct_submit(&queue));
+        window
+            .present(Some(2), None, |target| frame.encode(target, None))
+            .expect("first indexed present succeeds");
+        let first = window
+            .take_submission()
+            .expect("first indexed present returns a SubmissionIndex");
+        assert!(
+            window.take_submission().is_none(),
+            "take_submission clears the stored index"
+        );
+
+        window
+            .present(Some(3), None, |target| frame.encode(target, None))
+            .expect("second indexed present succeeds");
+        let second = window
+            .take_submission()
+            .expect("second indexed present returns a SubmissionIndex");
+        assert!(window.take_submission().is_none());
+        assert_ne!(
+            format!("{first:?}"),
+            format!("{second:?}"),
+            "consecutive submissions yield distinct indices"
+        );
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(second),
+                timeout: Some(std::time::Duration::from_secs(5)),
+            })
+            .expect("device waits cleanly on returned submission index");
+
+        // A refused present must leave take_submission empty.
+        window.refused = Some(SurfaceError::NotVsynced(Some(false)));
+        assert!(matches!(
+            window.present(Some(4), None, |target| frame.encode(target, None)),
+            Err(SlotOutcome::NotVsynced)
+        ));
+        assert!(window.take_submission().is_none());
+
         drop(window);
         drop(layer);
     }
