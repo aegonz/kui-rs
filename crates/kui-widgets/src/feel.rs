@@ -587,6 +587,23 @@ pub struct Feel {
     recipes: [[&'static Recipe; FINISHES]; PARTS],
     fx: [[&'static crate::fx::EffectSet; FINISHES]; PARTS],
     scroll: ScrollMetrics,
+    still: bool,
+    has_ambient: bool,
+}
+
+const fn table_has_ambient(fx: &[[&'static crate::fx::EffectSet; FINISHES]; PARTS]) -> bool {
+    let mut p = 0;
+    while p < PARTS {
+        let mut f = 0;
+        while f < FINISHES {
+            if fx[p][f].has_ambient() {
+                return true;
+            }
+            f += 1;
+        }
+        p += 1;
+    }
+    false
 }
 
 impl Feel {
@@ -607,6 +624,8 @@ impl Feel {
             recipes,
             fx: [[&crate::fx::EffectSet::NONE; FINISHES]; PARTS],
             scroll,
+            still: false,
+            has_ambient: false,
         }
     }
     /// Part `part`'s recipe in finish `finish`.
@@ -621,15 +640,61 @@ impl Feel {
         self.fx[part as usize][finish as usize]
     }
 
+    /// Part `part`'s active ambient effect in finish `finish`, or `None` when
+    /// none is declared or [`Self::still`] was applied.
+    #[must_use]
+    pub const fn ambient(&self, part: Part, finish: Finish) -> Option<&'static crate::fx::Ambient> {
+        if self.still {
+            return None;
+        }
+        self.fx[part as usize][finish as usize].ambient_effect()
+    }
+
+    /// Whether [`Self::still`] cleared transitions and ambient effects on this
+    /// feel.
+    #[must_use]
+    pub const fn is_still(&self) -> bool {
+        self.still
+    }
+
+    /// Compile-time idle guarantee (§5 #2, §7.3 #4): `true` iff no
+    /// `(Part, Finish)` in this feel declares an active ambient effect.
+    #[must_use]
+    pub const fn idles(&self) -> bool {
+        !self.has_ambient
+    }
+
+    /// Whether `self` and `other` have identical ambient effect bindings in
+    /// every `(Part, Finish)` slot (O(1) when both idle).
+    pub(crate) fn same_ambient(&self, other: &Self) -> bool {
+        if self.idles() && other.idles() {
+            return true;
+        }
+        for &part in &Part::ALL {
+            for &finish in &Finish::ALL {
+                let equal = match (self.ambient(part, finish), other.ambient(part, finish)) {
+                    (None, None) => true,
+                    (Some(lhs), Some(rhs)) => std::ptr::eq(lhs, rhs),
+                    _ => false,
+                };
+                if !equal {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     /// Scrollbar geometry metrics for this feel.
     #[must_use]
     pub const fn scroll_metrics(&self) -> ScrollMetrics {
         self.scroll
     }
 
-    /// A feel named `name` with this one's recipes, effects, and scrollbar
-    /// metrics, to change with [`Self::with`], [`Self::part`], [`Self::fx`],
-    /// [`Self::fx_from`], [`Self::no_fx`], and [`Self::with_scroll_metrics`].
+    /// A feel named `name` with this one's recipes, effects, stillness, and
+    /// scrollbar metrics, to change with [`Self::with`], [`Self::part`],
+    /// [`Self::fx`], [`Self::fx_from`], [`Self::no_fx`], [`Self::still`], and
+    /// [`Self::with_scroll_metrics`].
     #[must_use]
     pub const fn derive(&self, name: &'static str) -> Self {
         Self {
@@ -637,6 +702,8 @@ impl Feel {
             recipes: self.recipes,
             fx: self.fx,
             scroll: self.scroll,
+            still: self.still,
+            has_ambient: self.has_ambient,
         }
     }
 
@@ -670,6 +737,7 @@ impl Feel {
         set: &'static crate::fx::EffectSet,
     ) -> Self {
         self.fx[part as usize][finish as usize] = set;
+        self.has_ambient = !self.still && table_has_ambient(&self.fx);
         self
     }
 
@@ -677,13 +745,25 @@ impl Feel {
     #[must_use]
     pub const fn fx_from(mut self, other: &Self) -> Self {
         self.fx = other.fx;
+        self.has_ambient = !self.still && table_has_ambient(&self.fx);
         self
     }
 
-    /// This feel with all cue effects cleared to [`crate::fx::EffectSet::NONE`].
+    /// This feel with all cue and ambient effects cleared to
+    /// [`crate::fx::EffectSet::NONE`].
     #[must_use]
     pub const fn no_fx(mut self) -> Self {
         self.fx = [[&crate::fx::EffectSet::NONE; FINISHES]; PARTS];
+        self.has_ambient = false;
+        self
+    }
+
+    /// This feel with all chassis transitions and ambient effects disabled
+    /// (§6.2), guaranteeing [`Self::idles`] is `true`.
+    #[must_use]
+    pub const fn still(mut self) -> Self {
+        self.still = true;
+        self.has_ambient = false;
         self
     }
 
@@ -1014,8 +1094,12 @@ pub mod fidelity {
     /// Whether chassis motion transitions and press scale play (`WM1`).
     pub const MOTION: bool = true;
 
-    /// Whether overlay-band cue effects play (`WFX1`).
+    /// Whether overlay-band cue and ambient drift effects play (`WFX1`/`WFX2`).
     pub const EFFECTS: bool = true;
+
+    /// Whether row-opacity ambient pulses ([`crate::fx::AmbientKind::Pulse`])
+    /// play: gated off until R5 dirty-subtree row resolve (`w-design` ruling 10).
+    pub const AMBIENT_PULSES: bool = false;
 
     /// The token a face fills with.
     pub(crate) const fn face(fill: Fill) -> Token {

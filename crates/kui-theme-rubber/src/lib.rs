@@ -677,6 +677,9 @@ pub static RUBBER: Feel = Feel::new(
 /// Compile-time budget check: Soft Rubber stays within `kui-widgets`'s part caps.
 const _: () = assert!(RUBBER.fits(), "RUBBER stays within its parts' caps");
 
+/// Compile-time idle proof: Soft Rubber declares no ambient effects (§5 #2, §7.3 #4).
+const _: () = assert!(RUBBER.idles(), "RUBBER idles at rest");
+
 /// Complete Soft Rubber bundle: [`DARK_TITANIUM`] chrome, [`PERSIMMON`] accent,
 /// and [`RUBBER`] feel.
 pub const THEME: Theme = Theme::new(DARK_TITANIUM, PERSIMMON, &RUBBER);

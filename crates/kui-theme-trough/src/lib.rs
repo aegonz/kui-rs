@@ -925,6 +925,9 @@ pub static TROUGH: Feel = Feel::new(
 /// Compile-time budget check: CNC Trough stays within `kui-widgets`'s part caps.
 const _: () = assert!(TROUGH.fits(), "TROUGH stays within its parts' caps");
 
+/// Compile-time idle proof: CNC Trough declares no ambient effects (§5 #2, §7.3 #4).
+const _: () = assert!(TROUGH.idles(), "TROUGH idles at rest");
+
 /// Daylight CNC Trough bundle: [`CERAMIC_FIELD`] light chrome, [`PERSIMMON`]
 /// accent (automatically selecting its light row), and [`TROUGH`] feel.
 pub const THEME_LIGHT: Theme = Theme::new(CERAMIC_FIELD, PERSIMMON, &TROUGH);

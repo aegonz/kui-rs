@@ -159,8 +159,9 @@ pub use field::{
     MIN_FIELD_HEIGHT, TextField, TextFieldBody,
 };
 pub use fx::{
-    Anchor, Blend, EffectRecipe, EffectSet, Emitter, FX_EMITTERS, FX_LIFE_MS, FX_PARTICLES,
-    FX_REACH, FxOverride, Side, SoundId, Sprite,
+    AMBIENT_DRIFT_SLOT, Ambient, AmbientKind, Anchor, Blend, EffectRecipe, EffectSet, Emitter,
+    FX_EMITTERS, FX_LIFE_MS, FX_PARTICLES, FX_REACH, FxOverride, MIN_AMBIENT_PERIOD_MS, Side,
+    SoundId, Sprite, States,
 };
 #[doc(hidden)]
 pub use key::key_at;

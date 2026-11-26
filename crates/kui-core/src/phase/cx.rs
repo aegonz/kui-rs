@@ -232,6 +232,8 @@ pub struct Rd<'f, L: Lane> {
     node: NodeId,
     /// A keyed child's props and the lanes that read them (`Bound`).
     props: Option<Props<'f>>,
+    /// Underlying unpropped reader (`Some` inside `Bound` via [`Self::with_props`]).
+    base: Option<&'f Rd<'f, L>>,
     lane: PhantomData<fn() -> L>,
 }
 
@@ -241,6 +243,25 @@ pub struct Rd<'f, L: Lane> {
 pub(crate) struct Props<'f> {
     value: &'f dyn Any,
     mask: &'f Cell<u8>,
+}
+
+/// Record one dependency read against `log` and `prev` without taking `&Rd`
+/// so cold-branch cell reads in `Bound::props` / `paint` never force an eager
+/// 80-byte `Rd::with_props` stack copy on the hot path.
+#[inline]
+fn record_read(log: &Log, prev: &[Fwd], src: u32) {
+    if log.last.replace(src) == src {
+        return;
+    }
+    if !log.diverged.get() {
+        let at = log.cursor.get();
+        if prev.get(at as usize).is_some_and(|fwd| fwd.src == src) {
+            log.cursor.set(at + 1);
+            return;
+        }
+        log.diverged.set(true);
+    }
+    log.tail.borrow_mut().push(src);
 }
 
 impl<'f, L: Lane> Rd<'f, L> {
@@ -260,6 +281,7 @@ impl<'f, L: Lane> Rd<'f, L> {
             log,
             node,
             props: None,
+            base: None,
             lane: PhantomData,
         }
     }
@@ -286,8 +308,18 @@ impl<'f, L: Lane> Rd<'f, L> {
             log: self.log,
             node: self.node,
             props: Some(Props { value, mask }),
+            base: Some(self),
             lane: PhantomData,
         }
+    }
+
+    /// Underlying unpropped reader for cold-path state and cell reads without
+    /// forcing `Bound::props` to materialize a local `Rd::with_props` stack
+    /// copy on the hot path.
+    #[inline]
+    #[must_use]
+    pub fn unpropped(&self) -> &Self {
+        self.base.unwrap_or(self)
     }
 
     /// Record a read of `src`: an immediate repeat is dropped, a read equal
@@ -295,19 +327,7 @@ impl<'f, L: Lane> Rd<'f, L> {
     /// joins the tail.
     #[inline]
     fn record(&self, src: u32) {
-        let log = self.log;
-        if log.last.replace(src) == src {
-            return;
-        }
-        if !log.diverged.get() {
-            let at = log.cursor.get();
-            if self.prev.get(at as usize).is_some_and(|fwd| fwd.src == src) {
-                log.cursor.set(at + 1);
-                return;
-            }
-            log.diverged.set(true);
-        }
-        log.tail.borrow_mut().push(src);
+        record_read(self.log, self.prev, src);
     }
 
     /// `cell`'s value; its edits re-run this reader in `L`.
@@ -445,6 +465,7 @@ impl<'f> Rd<'f, lane::Memo> {
             log,
             node: env.node,
             props: None,
+            base: None,
             lane: PhantomData,
         }
     }

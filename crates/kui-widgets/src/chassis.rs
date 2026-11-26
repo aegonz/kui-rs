@@ -19,7 +19,10 @@ use kui_records::{PropId, RowIndex, RowKind, RowLocal};
 
 use crate::button::{Interaction, Response};
 use crate::feel::{Feel, Finish, Motion, Part, Press, Recipe, State, Sweep, Transition, fidelity};
-use crate::fx::FxOverride;
+use crate::fx::{
+    AMBIENT_DRIFT_SLOT, Ambient, AmbientKind, Emitter, FxOverride, build_ambient_drift_rec,
+    emitter_seed, palette_slot,
+};
 use crate::look::{Look, Mute};
 
 /// Paint + Props lane bits.
@@ -202,6 +205,12 @@ impl BitOrAssign<Cue> for Cues {
     }
 }
 
+const FLAG_UNINITIALIZED: u8 = 1 << 0;
+const FLAG_FEEL_STILL: u8 = 1 << 1;
+const FLAG_FEEL_HAS_AMBIENT: u8 = 1 << 2;
+const FLAG_HAS_DRIFT: u8 = 1 << 3;
+const AMBIENT_SYNC_MASK: u8 = FLAG_UNINITIALIZED | FLAG_FEEL_HAS_AMBIENT | FLAG_HAS_DRIFT;
+
 /// Per-control transient chassis motion state owned by a control body.
 ///
 /// Tracks the last laid-out size, active press parameters, whether the control
@@ -218,10 +227,13 @@ pub(crate) struct ChassisMotion {
     fade_mask: u8,
     ring_fade: bool,
     ink_fade: bool,
+    ambient_flags: u8,
     last_affine: [[f32; 2]; 3],
     last_opacity: f32,
-    initialized: bool,
     fx_salt: u64,
+    /// Active [`AmbientKind::Drift`] identity `(ambient_addr, size_bits, palette_slot)`
+    /// so steady frames never re-submit unchanged looping records.
+    ambient_drift: Option<(usize, [u32; 2], u16)>,
 }
 
 impl Default for ChassisMotion {
@@ -243,10 +255,50 @@ impl ChassisMotion {
             fade_mask: 0,
             ring_fade: false,
             ink_fade: false,
+            ambient_flags: FLAG_UNINITIALIZED,
             last_affine: IDENTITY_AFFINE,
             last_opacity: 1.0,
-            initialized: false,
             fx_salt: 0,
+            ambient_drift: None,
+        }
+    }
+
+    /// Whether this control currently owns a live ambient drift registration.
+    #[inline]
+    pub(crate) const fn has_ambient_active(&self) -> bool {
+        (self.ambient_flags & FLAG_HAS_DRIFT) != 0
+    }
+
+    /// Single-byte fast-path gate for [`Self::sync_ambient_cold`]: `false` on
+    /// steady frames under idle feels with no live drift so release-ease
+    /// `Props` loops tail-call [`Self::write_props`] with zero stack frame and
+    /// zero `Scope` lookups.
+    #[inline]
+    pub(crate) const fn needs_ambient_check(&self) -> bool {
+        (self.ambient_flags & AMBIENT_SYNC_MASK) != 0
+    }
+
+    #[inline]
+    const fn initialized(&self) -> bool {
+        (self.ambient_flags & FLAG_UNINITIALIZED) == 0
+    }
+
+    #[inline]
+    const fn feel_still(&self) -> bool {
+        (self.ambient_flags & FLAG_FEEL_STILL) != 0
+    }
+
+    #[inline]
+    fn set_feel_flags(&mut self, feel: Option<&Feel>) {
+        if feel.is_some_and(Feel::is_still) {
+            self.ambient_flags |= FLAG_FEEL_STILL;
+        } else {
+            self.ambient_flags &= !FLAG_FEEL_STILL;
+        }
+        if feel.is_some_and(|f| !f.idles()) {
+            self.ambient_flags |= FLAG_FEEL_HAS_AMBIENT;
+        } else {
+            self.ambient_flags &= !FLAG_FEEL_HAS_AMBIENT;
         }
     }
 
@@ -316,7 +368,8 @@ impl ChassisMotion {
     /// from `S-anim`'s sampled planned-time values during `Body::props`.
     ///
     /// Writes nothing when unchanged on non-full frames after initialization, so
-    /// controls at rest emit zero row writes and zero `Scope` cell edges.
+    /// controls at rest emit zero row writes and release-ease frames perform
+    /// zero `Scope` state lookups.
     pub(crate) fn write_props(&mut self, cx: &mut PropsCx<'_>, look: Look, enabled: bool) {
         let Some(row0) = cx.row(0) else {
             return;
@@ -325,6 +378,7 @@ impl ChassisMotion {
         self.row0 = Some(row0);
         let parent = cx.origin_row().and_then(|p| RowIndex::new(p.index()).ok());
         let muted_or_off = !fidelity::MOTION
+            || self.feel_still()
             || look.muted().contains(Mute::MOTION)
             || cx.motion_mode() == MotionMode::Off;
 
@@ -368,7 +422,7 @@ impl ChassisMotion {
             [[s, 0.0], [0.0, s], [half_w * (1.0 - s), half_h * (1.0 - s)]]
         };
 
-        if cx.full() || !self.initialized || affine != self.last_affine {
+        if cx.full() || !self.initialized() || affine != self.last_affine {
             cx.delta().write_row(
                 row0,
                 RowLocal::new(parent, RowKind::Affine).with_affine(affine),
@@ -376,13 +430,15 @@ impl ChassisMotion {
             self.last_affine = affine;
         }
 
-        if let Some(row1) = cx.row(1) {
+        if (cx.full() || !self.initialized() || self.has_fade() || self.last_opacity != 1.0)
+            && let Some(row1) = cx.row(1)
+        {
             let opacity = if !enabled || muted_or_off || !self.has_fade() {
                 1.0
             } else {
                 cx.anim_value(CH_FADE).map_or(1.0, |v| v.clamp(0.0, 1.0))
             };
-            if cx.full() || !self.initialized || opacity != self.last_opacity {
+            if cx.full() || !self.initialized() || opacity != self.last_opacity {
                 let mut local = RowLocal::new(RowIndex::new(row0.index()).ok(), RowKind::Opacity);
                 local.opacity = opacity;
                 cx.delta().write_row(row1, local);
@@ -406,7 +462,111 @@ impl ChassisMotion {
             cx.request_paint();
         }
 
-        self.initialized = true;
+        self.ambient_flags &= !FLAG_UNINITIALIZED;
+    }
+
+    /// Cold ambient effect synchronizer (`WFX2`, §3.5, §5):
+    /// - Refreshes cached `feel_still` / `feel_has_ambient` flags from the
+    ///   untracked `feel` read by the caller (so `&Rd` never escapes an
+    ///   `#[inline(never)]` boundary and hot release-ease `Bound::props` frames
+    ///   SROA-eliminate the temporary `Rd` copy completely).
+    /// - Returns `true` ONLY when the active binding is inherited from the
+    ///   theme scope so the caller subscribes to `Scope::ambient_gen` (zero
+    ///   cell edges for non-ambient, `.fx(...)`, or [`Look::sealed`] controls).
+    /// - Starts/restarts state-bound [`AmbientKind::Drift`] overlay-band
+    ///   emitters (`life_ms == 0`, core-stamped `start_ns: 0`), honoring
+    ///   `fidelity::EFFECTS` and `Mute::EFFECTS | Mute::AMBIENT`. Occlusion,
+    ///   out-of-view culling, `MotionMode::{Calm, Off}`, and opt-in idle
+    ///   timeout pausing are enforced by `kui-core`'s band table so flips
+    ///   hide/resume cleanly without widget cell edges.
+    /// - Keeps [`AmbientKind::Pulse`] gated off while `!fidelity::AMBIENT_PULSES`
+    ///   (`w-design` ruling 10 until R5 dirty-subtree row resolve).
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn sync_ambient_cold(
+        &mut self,
+        cx: &mut PropsCx<'_>,
+        look: Look,
+        feel: Option<&'static Feel>,
+        part: Part,
+        finish: Finish,
+        fx: FxOverride,
+        state: State,
+        focused: bool,
+    ) -> bool {
+        self.set_feel_flags(feel);
+        if (self.ambient_flags & (FLAG_HAS_DRIFT | FLAG_FEEL_HAS_AMBIENT)) == 0
+            && !fx.has_own_ambient()
+        {
+            return false;
+        }
+
+        let resolved = fx.resolve_ambient(feel, part, finish);
+        let theme_inherited = !matches!(fx, FxOverride::Replace(_)) && !fx.has_own_ambient();
+        let subscribe = resolved.is_some() && theme_inherited;
+
+        let ambient_allowed =
+            fidelity::EFFECTS && !look.muted().intersects(Mute::EFFECTS | Mute::AMBIENT);
+        let active = resolved.filter(|amb| ambient_allowed && amb.when.matches(state, focused));
+
+        match active {
+            Some(
+                amb @ Ambient {
+                    kind:
+                        AmbientKind::Drift {
+                            emitter,
+                            period_ms,
+                            anchor,
+                            ..
+                        },
+                    ..
+                },
+            ) => {
+                let slot_token = match *emitter {
+                    Emitter::Burst { token, .. } | Emitter::Ring { token, .. } => token,
+                };
+                let slot = palette_slot(look, slot_token).unwrap_or(0);
+                let key = (
+                    std::ptr::from_ref(amb) as usize,
+                    [self.size.width.to_bits(), self.size.height.to_bits()],
+                    slot,
+                );
+                if self.ambient_drift != Some(key) || !cx.has_band(AMBIENT_DRIFT_SLOT) {
+                    let row = cx
+                        .origin_row()
+                        .and_then(|p| RowIndex::new(p.index()).ok())
+                        .unwrap_or(RowIndex::ZERO);
+                    let seed = emitter_seed(cx.node(), AMBIENT_DRIFT_SLOT, 0);
+                    if let Some(rec) = build_ambient_drift_rec(
+                        emitter, *period_ms, *anchor, look, self.size, row, 0, seed,
+                    ) && cx.play_band(AMBIENT_DRIFT_SLOT, rec)
+                    {
+                        self.ambient_drift = Some(key);
+                        self.ambient_flags |= FLAG_HAS_DRIFT;
+                    }
+                }
+            }
+            Some(Ambient {
+                kind: AmbientKind::Pulse { .. },
+                ..
+            }) => {
+                // `AmbientKind::Pulse` stays gated off until R5 dirty-subtree
+                // row resolve (`w-design` ruling 10, `fidelity::AMBIENT_PULSES`).
+                const { assert!(!fidelity::AMBIENT_PULSES) };
+                if self.ambient_drift.take().is_some() {
+                    self.ambient_flags &= !FLAG_HAS_DRIFT;
+                    cx.retire_band(AMBIENT_DRIFT_SLOT);
+                }
+            }
+            None => {
+                if self.ambient_drift.take().is_some() {
+                    self.ambient_flags &= !FLAG_HAS_DRIFT;
+                    cx.retire_band(AMBIENT_DRIFT_SLOT);
+                }
+            }
+        }
+        subscribe
     }
 }
 
@@ -497,8 +657,11 @@ pub(crate) fn react_with(
         (feel, recipe, ring)
     };
 
+    motion.set_feel_flags(feel);
+    let feel_still = motion.feel_still();
     let motion_allowed = target.enabled
         && fidelity::MOTION
+        && !feel_still
         && !target.look.muted().contains(Mute::MOTION)
         && cx.lease().motion_mode() != MotionMode::Off;
 
@@ -510,6 +673,16 @@ pub(crate) fn react_with(
         dirty_props: false,
         started_fade_this_event: false,
     };
+
+    if (out.changed || out.cues.contains(Cue::FocusIn) || matches!(event, Event::FocusLost))
+        && (spec
+            .fx
+            .resolve_ambient(feel, target.part, target.finish)
+            .is_some()
+            || motion.has_ambient_active())
+    {
+        tcx.dirty_props = true;
+    }
 
     if let Some(recipe) = recipe {
         if out.cues.contains(Cue::PressIn) {
