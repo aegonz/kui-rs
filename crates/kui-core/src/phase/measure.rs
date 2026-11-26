@@ -34,9 +34,9 @@ use super::cx::{Log, MeasureCx, Queue, Rd};
 use super::edges::Edges;
 use super::memo::Memos;
 use super::state::States;
+use super::text::WindowText;
 use super::{Body, MEASURE};
 use crate::cells::Rows;
-use kui_text::TextEngine;
 
 use crate::layout::{Constraints, ParentData, Size, fit, snap};
 use crate::node::{LaneBits, NodeId, NodeTable};
@@ -343,9 +343,9 @@ pub(crate) struct Nest<'a> {
     pub(crate) dry_used: &'a mut [bool],
     pub(crate) layout: &'a mut Layout,
     pub(crate) visits: &'a mut Visits,
-    /// The window's text engine, for the text verbs (`None`: no
-    /// [`super::Config::text`]).
-    pub(crate) text: Option<&'a mut TextEngine>,
+    /// The window's text engine and per-node handle cache, for the text verbs
+    /// (`None`: no [`super::Config::text`]).
+    pub(crate) text: Option<&'a mut WindowText>,
     pub(crate) level: usize,
 }
 

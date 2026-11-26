@@ -1042,6 +1042,7 @@ impl Tree {
         edges: &mut Edges,
         visits: &mut Visits,
         gone: &mut Vec<NodeId>,
+        text: Option<&mut text::WindowText>,
         node: NodeId,
         mut removed: impl FnMut(Unmounted),
     ) -> Result<u32, NodeError> {
@@ -1058,6 +1059,9 @@ impl Tree {
             self.bodies[node.index() as usize] = None;
             self.child_offsets[node.index() as usize] = [0.0; 2];
             self.hits.gone(node);
+        }
+        if let Some(text) = text {
+            text.on_unmount(gone);
         }
         if self.has_anim() {
             self.unmount_anim(gone);
@@ -1489,7 +1493,7 @@ impl Phases {
         let text = config
             .text
             .as_ref()
-            .map(|text| Box::new(text::WindowText::new(text)));
+            .map(|text| Box::new(text::WindowText::new(text, config.nodes)));
         Unrooted(Self {
             rows: Rows::new(&changes),
             tree,
@@ -2815,6 +2819,7 @@ impl Phases {
                     queue,
                     visits,
                     gone,
+                    text: text.as_deref_mut(),
                 },
             );
             return;
@@ -3055,7 +3060,7 @@ impl Phases {
             dry_used: &mut work.dry_used,
             layout,
             visits,
-            text: text.as_deref_mut().map(text::WindowText::engine_mut),
+            text: text.as_deref_mut(),
             level: 0,
         };
         measure::run(&mut nest, queue, node, c)
@@ -3208,6 +3213,7 @@ fn paint_node(
                 root: spot.root,
                 table,
                 recheck: false,
+                text_call: 0,
                 entries,
                 scale,
                 text: text.as_deref_mut(),
@@ -3280,6 +3286,7 @@ fn paint_call(
             root: spot.root,
             table,
             recheck,
+            text_call: 0,
             entries,
             scale,
             text,
@@ -3427,6 +3434,7 @@ impl Lease<'_> {
             &mut phases.edges,
             &mut phases.visits,
             &mut phases.gone,
+            phases.text.as_deref_mut(),
             node,
             |_| {},
         )

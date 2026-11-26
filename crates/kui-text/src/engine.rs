@@ -485,22 +485,14 @@ impl TextEngine {
         {
             return Some((handle, self.cache.get_validated(handle)));
         }
-        Some(self.shape_with_handle_slow(text, id, max_width_px, scale))
-    }
-
-    /// Fallback path for [`Self::shape_with_handle`] when no handle was given,
-    /// its slot was evicted, or any shaping input changed. Kept out of line so
-    /// the fast handle-hit path carries no hash-table or shaping stack frame.
-    #[inline(never)]
-    fn shape_with_handle_slow(
-        &mut self,
-        text: &str,
-        id: StyleId,
-        max_width_px: Option<u32>,
-        scale: f32,
-    ) -> (ShapeHandle, &Arc<ShapedText>) {
-        let slot = self.lookup_slot(text, id, max_width_px, scale);
-        self.cache.handle_and_shaped(slot)
+        let key = resolved.key_prefix.key_with_width(text, req_width);
+        let slot = if let Some(slot) = self.cache.find(key, text, &resolved.style) {
+            self.cache.touch(slot);
+            slot
+        } else {
+            self.shape_miss_for_id(key, text, id, scale)
+        };
+        Some(self.cache.handle_and_shaped(slot))
     }
 
     /// Test-only O(1) lookup by `(engine_tag, slot, generation)` alone,
@@ -874,6 +866,26 @@ impl TextEngine {
     #[must_use]
     pub const fn evictions(&self) -> u64 {
         self.cache.evictions()
+    }
+
+    /// Validated [`ShapeHandle`] fast-path hits served by
+    /// [`Self::shape_with_handle`] with no text hashing and no hash-table
+    /// probe. Available in tests and with the `testing` feature; compiled out
+    /// of production release builds.
+    #[cfg(any(test, feature = "testing"))]
+    #[must_use]
+    pub const fn handle_hits(&self) -> u64 {
+        self.cache.handle_hits()
+    }
+
+    /// Hash-table probes performed by the shape cache's slow lookup path
+    /// ([`Self::shape`], [`Self::shape_style`], or a [`Self::shape_with_handle`]
+    /// fallback). Available in tests and with the `testing` feature; compiled
+    /// out of production release builds.
+    #[cfg(any(test, feature = "testing"))]
+    #[must_use]
+    pub fn table_probes(&self) -> u64 {
+        self.cache.table_probes()
     }
 
     /// Start a frame for the shape cache: a full cache keeps the current and

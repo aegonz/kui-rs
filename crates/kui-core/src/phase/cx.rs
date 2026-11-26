@@ -534,6 +534,7 @@ pub struct BuildCx<'a> {
     pub(crate) queue: &'a mut Queue,
     pub(crate) visits: &'a mut Visits,
     pub(crate) gone: &'a mut Vec<NodeId>,
+    pub(crate) text: Option<&'a mut WindowText>,
 }
 
 impl BuildCx<'_> {
@@ -586,8 +587,14 @@ impl BuildCx<'_> {
         node: NodeId,
         removed: impl FnMut(Unmounted),
     ) -> Result<u32, NodeError> {
-        self.tree
-            .unmount(self.edges, self.visits, self.gone, node, removed)
+        self.tree.unmount(
+            self.edges,
+            self.visits,
+            self.gone,
+            self.text.as_deref_mut(),
+            node,
+            removed,
+        )
     }
 
     /// Move `node` among its siblings. A move that changes the order
@@ -725,6 +732,9 @@ pub struct MeasureCx<'a> {
     last: Option<(NodeId, Option<f32>)>,
     /// The run measured text ([`Self::text`]).
     shaped: bool,
+    /// Per-node text-call ordinal within this Measure run (indexes inline
+    /// retained [`ShapeHandle`](kui_text::ShapeHandle) slots).
+    text_call: u8,
 }
 
 impl<'a> MeasureCx<'a> {
@@ -744,6 +754,7 @@ impl<'a> MeasureCx<'a> {
             baseline: None,
             last: None,
             shaped: false,
+            text_call: 0,
         }
     }
 
@@ -958,9 +969,11 @@ impl MeasureCx<'_> {
         self.measure_text_at(text, style, bound)
     }
 
+    /// Compute pixel width, scale, and handle policy shared by
+    /// [`Self::measure_text_at`] and [`Self::text_args`].
     #[allow(clippy::inline_always)]
     #[inline(always)]
-    fn measure_text_at(&mut self, text: &str, style: StyleId, bound: f32) -> TextSize {
+    fn prepare_text_measure(&mut self, bound: f32) -> (Option<u32>, f32, text::HandlePolicy) {
         self.shaped = true;
         let scale = self.nest.layout.scale;
         let width = text_px(bound, scale);
@@ -971,19 +984,48 @@ impl MeasureCx<'_> {
                 .layout
                 .planted(super::LayoutMutant::TextIgnoresWidth)
         });
+        let policy = if self.charge.is_none() {
+            text::HandlePolicy::Commit
+        } else {
+            text::HandlePolicy::DrySeed
+        };
+        (width, scale, policy)
+    }
+
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn measure_text_at(&mut self, text: &str, style: StyleId, bound: f32) -> TextSize {
+        let (width, scale, policy) = self.prepare_text_measure(bound);
         debug_assert!(
             self.nest.text.is_some(),
             "{:?} measured text in a window with no text engine (Config::text)",
             self.node
         );
-        let Some(engine) = self.nest.text.as_deref_mut() else {
+        let Some(wt) = self.nest.text.as_deref_mut() else {
             return self.textless_measure();
         };
-        let size = text::measure(engine, text, style, width, scale);
+        Self::finish_text_measure(
+            self.node,
+            text::measure(
+                wt,
+                self.node,
+                &mut self.text_call,
+                policy,
+                text,
+                style,
+                width,
+                scale,
+            ),
+            style,
+        )
+    }
+
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn finish_text_measure(node: NodeId, size: Option<TextSize>, style: StyleId) -> TextSize {
         debug_assert!(
             size.is_some(),
-            "{:?} measured text in {style:?}, which the window's engine does not know",
-            self.node
+            "{node:?} measured text in {style:?}, which the window's engine does not know",
         );
         size.unwrap_or(TextSize::NONE)
     }
@@ -1002,18 +1044,44 @@ impl MeasureCx<'_> {
     /// # Panics
     ///
     /// When a `Display` it formats returns an error, as `format!` does.
-    #[inline]
+    // Always inline (matching `Self::text`): handle/numeric checks in
+    // `text::measure` otherwise tip thin LTO into out-of-lining `text_args`,
+    // costing ~+60 instr/label (+2.4% on `core/layout_text_1k`) from a
+    // 12-register frame and lost dead-baseline elimination.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     pub fn text_args(&mut self, args: fmt::Arguments<'_>, style: StyleId) -> TextSize {
-        if let Some(text) = args.as_str() {
-            return self.text(text, style);
+        let literal = args.as_str();
+        if literal.is_none() {
+            let scratch = &mut self.nest.layout.scratch;
+            scratch.clear();
+            fmt::Write::write_fmt(scratch, args)
+                .expect("a Display implementation returned an error");
         }
-        let mut scratch = std::mem::take(&mut self.nest.layout.scratch);
-        scratch.clear();
-        fmt::Write::write_fmt(&mut scratch, args)
-            .expect("a Display implementation returned an error");
-        let size = self.text(&scratch, style);
-        self.nest.layout.scratch = scratch;
-        size
+        let (width, scale, policy) = self.prepare_text_measure(self.constraints.max.width);
+        debug_assert!(
+            self.nest.text.is_some(),
+            "{:?} measured text in a window with no text engine (Config::text)",
+            self.node
+        );
+        let Some(wt) = self.nest.text.as_deref_mut() else {
+            return self.textless_measure();
+        };
+        let text = literal.unwrap_or(self.nest.layout.scratch.as_str());
+        Self::finish_text_measure(
+            self.node,
+            text::measure(
+                wt,
+                self.node,
+                &mut self.text_call,
+                policy,
+                text,
+                style,
+                width,
+                scale,
+            ),
+            style,
+        )
     }
 
     /// Measure `v` formatted as a numeric value in `style` at the window's
@@ -1031,17 +1099,30 @@ impl MeasureCx<'_> {
     /// debug build stops at it.
     pub fn numeric(&mut self, v: Num, style: StyleId) -> TextSize {
         let scale = self.nest.layout.scale;
+        let policy = if self.charge.is_none() {
+            text::HandlePolicy::Commit
+        } else {
+            text::HandlePolicy::DrySeed
+        };
         debug_assert!(
             self.nest.text.is_some(),
             "{:?} measured numeric text in a window with no text engine (Config::text)",
             self.node
         );
-        let Some(engine) = self.nest.text.as_deref_mut() else {
+        let Some(wt) = self.nest.text.as_deref_mut() else {
             self.nest.layout.textless += 1;
             return TextSize::NONE;
         };
         let buf = v.format();
-        let size = text::measure_numeric(engine, buf.as_str(), style, scale);
+        let size = text::measure_numeric(
+            wt,
+            self.node,
+            &mut self.text_call,
+            policy,
+            buf.as_str(),
+            style,
+            scale,
+        );
         debug_assert!(
             size.is_some(),
             "{:?} measured numeric text in {style:?}, which the window's engine does not know",
@@ -1064,7 +1145,7 @@ impl MeasureCx<'_> {
     pub fn try_numeric(&mut self, v: Num, style: StyleId) -> Option<TextSize> {
         let scale = self.nest.layout.scale;
         let limit_px = text_px(self.constraints.max.width, scale);
-        let engine = self.nest.text.as_deref_mut()?;
+        let engine = &mut self.nest.text.as_deref_mut()?.engine;
         let (text_style, Some(table)) = text::resolve_numeric(engine, style)? else {
             return None;
         };
@@ -1273,6 +1354,9 @@ pub struct PaintCx<'a> {
     pub(crate) table: &'a NodeTable,
     /// The call re-checks the store (`Phases::recheck_paint`).
     pub(crate) recheck: bool,
+    /// Per-node text-call ordinal within this Paint run (indexes inline
+    /// retained [`ShapeHandle`](kui_text::ShapeHandle) slots).
+    pub(crate) text_call: u8,
     /// Every node's layout entry, for the node's committed constraints
     /// (`None`: unmeasured): looked up only when its text asks
     /// ([`Self::measured`], [`Self::text_width_px`]), so a Paint that
@@ -1844,8 +1928,28 @@ impl PaintCx<'_> {
             self.note_textless();
             return;
         };
-        let WindowText { engine, slots, .. } = wt;
-        let Some(shaped) = engine.shape(text, style, max_px, scale) else {
+        let WindowText {
+            engine,
+            slots,
+            node_shapes,
+            ..
+        } = wt;
+        let policy = if recheck {
+            text::HandlePolicy::ReadOnly
+        } else {
+            text::HandlePolicy::Commit
+        };
+        let Some(shaped) = text::shape_for_node(
+            engine,
+            node_shapes,
+            node.index() as usize,
+            &mut self.text_call,
+            policy,
+            text,
+            style,
+            max_px,
+            scale,
+        ) else {
             debug_assert!(
                 false,
                 "{node:?} drew text in {style:?}, which the window's engine does not know"
