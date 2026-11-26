@@ -23,7 +23,9 @@
 use std::time::{Duration, Instant};
 
 use crate::node::NodeId;
+use crate::paint::Painter;
 use crate::phase::DemandClass;
+use kui_records::PaletteEntry;
 
 /// Default duration of user inactivity after which [`Activity::Ambient`]
 /// animations pause at their rest state (30 s).
@@ -628,6 +630,221 @@ struct AnimEntry {
     kind: AnimKind,
 }
 
+/// One nominal 120 Hz refresh period (`8_333_333 ns`) subtracted when anchoring
+/// an unstamped palette fade on its first sampled frame so the very first
+/// sampled frame already shows real progress (`w-design` ruling 9 / `AC1`).
+pub(crate) const PALETTE_FADE_LEAD: Duration = Duration::from_nanos(8_333_333);
+
+/// Header for one active, disjoint palette-range cross-fade `[first, end)`
+/// (`Activity::Decorative`). Endpoint premultiplied colors live at indices
+/// `[first..end]` in [`PaletteFades::from`] and [`PaletteFades::to`].
+#[derive(Debug, Clone, Copy)]
+struct PaletteFadeHeader {
+    first: u16,
+    end: u32,
+    /// Anchored start instant (`t - PALETTE_FADE_LEAD` on the first sampled
+    /// frame that steps this fade, so idle windows never snap on wakeup and
+    /// frame 1 already shows progress).
+    start: Option<Instant>,
+    duration: Duration,
+    curve: Curve,
+}
+
+/// Cold, lazily-allocated slot-indexed palette cross-fade table owned inside
+/// [`AnimTable`].
+///
+/// Invariant: every header in `active` has `u32::from(h.first) < h.end`, and
+/// all headers in `active` are pairwise disjoint. Because `from` and `to` are
+/// indexed directly by palette slot, trimming and middle-splitting active
+/// ranges are pure header edits with zero data copies and zero allocations.
+#[derive(Debug)]
+struct PaletteFades {
+    active: Vec<PaletteFadeHeader>,
+    from: Vec<PaletteEntry>,
+    to: Vec<PaletteEntry>,
+}
+
+impl PaletteFades {
+    /// Pre-reserved header capacity covering all 33 theme blocks plus splits.
+    const INITIAL_HEADERS: usize = 40;
+    /// Pre-reserved slot mirror matching `APP_SLOTS` (512 slots = 8 KiB/vec).
+    const INITIAL_SLOTS: usize = 512;
+
+    fn new() -> Self {
+        Self {
+            active: Vec::with_capacity(Self::INITIAL_HEADERS),
+            from: vec![PaletteEntry::default(); Self::INITIAL_SLOTS],
+            to: vec![PaletteEntry::default(); Self::INITIAL_SLOTS],
+        }
+    }
+
+    fn ensure_slots(&mut self, end: usize) {
+        if self.from.len() < end {
+            self.from.resize(end, PaletteEntry::default());
+            self.to.resize(end, PaletteEntry::default());
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    fn assert_disjoint(&self) {
+        for (idx, a) in self.active.iter().enumerate() {
+            let a_start = u32::from(a.first);
+            debug_assert!(a_start < a.end, "palette fade header must be non-empty");
+            for b in &self.active[idx + 1..] {
+                let b_start = u32::from(b.first);
+                debug_assert!(
+                    a.end <= b_start || b.end <= a_start,
+                    "palette fade headers must stay pairwise disjoint: [{a_start}..{}) vs [{b_start}..{})",
+                    a.end,
+                    b.end,
+                );
+            }
+        }
+    }
+
+    /// Remove, trim, or split every active header overlapping `[req_start, req_end)`.
+    ///
+    /// Correctness relies on the pairwise-disjoint invariant: at most one
+    /// active header can strictly contain `[req_start, req_end)` and trigger a
+    /// middle split, and the pushed right-tail header sits strictly past
+    /// `req_end` so `orig_len - removed` visits every pre-existing header once.
+    fn remove_or_trim_overlap(&mut self, req_start: u32, req_end: u32) {
+        let mut i = 0;
+        let mut removed = 0usize;
+        let orig_len = self.active.len();
+        while i < orig_len - removed {
+            let h = self.active[i];
+            let f_start = u32::from(h.first);
+            let f_end = h.end;
+            if f_end <= req_start || f_start >= req_end {
+                i += 1;
+                continue;
+            }
+            let ov_start = req_start.max(f_start);
+            let ov_end = req_end.min(f_end);
+            if ov_start == f_start && ov_end == f_end {
+                self.active.swap_remove(i);
+                removed += 1;
+                continue;
+            }
+            if ov_start == f_start {
+                self.active[i].first = ov_end as u16;
+                i += 1;
+                continue;
+            }
+            if ov_end == f_end {
+                self.active[i].end = ov_start;
+                i += 1;
+                continue;
+            }
+            // Middle split: keep left half in place and append right tail
+            // (endpoints already live at their slot indices in `from`/`to`).
+            self.active[i].end = ov_start;
+            self.active.push(PaletteFadeHeader {
+                first: ov_end as u16,
+                end: f_end,
+                start: h.start,
+                duration: h.duration,
+                curve: h.curve,
+            });
+            i += 1;
+        }
+        #[cfg(debug_assertions)]
+        self.assert_disjoint();
+    }
+
+    /// Start or C0-retarget a palette-range cross-fade from the painter's
+    /// live palette mirror to `to`. Returns `true` when an active fade remains
+    /// queued, or `false` when the mirror already equals `to`.
+    fn start_or_retarget(
+        &mut self,
+        first: u16,
+        to: &[PaletteEntry],
+        duration: Duration,
+        curve: Curve,
+        paint: &Painter,
+    ) -> bool {
+        let req_start = u32::from(first);
+        let req_end = req_start + to.len() as u32;
+        let range = req_start as usize..req_end as usize;
+        self.ensure_slots(req_end as usize);
+
+        // Capture `from` straight from the live palette mirror (which always
+        // holds what was last staged/drawn, giving exact C0 continuity on both
+        // exact and partial retargets).
+        paint.copy_palette_into(first, &mut self.from[range.clone()]);
+        self.to[range.clone()].copy_from_slice(to);
+
+        // Remove or trim any overlapping active fades (pure header edits).
+        self.remove_or_trim_overlap(req_start, req_end);
+
+        if self.from[range.clone()] == self.to[range] {
+            return false;
+        }
+
+        self.active.push(PaletteFadeHeader {
+            first,
+            end: req_end,
+            start: None,
+            duration,
+            curve,
+        });
+        #[cfg(debug_assertions)]
+        self.assert_disjoint();
+        true
+    }
+
+    /// Snap all active fades immediately to their exact `to` entries in `paint`
+    /// and retire them.
+    fn snap_all(&mut self, paint: &mut Painter) {
+        while let Some(h) = self.active.pop() {
+            let range = usize::from(h.first)..h.end as usize;
+            let _ = paint.set_palette(h.first, &self.to[range]);
+        }
+    }
+
+    fn step(&mut self, sample_time: Option<Instant>, paint: &mut Painter) {
+        let Some(t) = sample_time else {
+            self.snap_all(paint);
+            return;
+        };
+        let mut i = 0;
+        while i < self.active.len() {
+            let h = &mut self.active[i];
+            if h.duration.is_zero() {
+                let done = self.active.swap_remove(i);
+                let range = usize::from(done.first)..done.end as usize;
+                let _ = paint.set_palette(done.first, &self.to[range]);
+                continue;
+            }
+            let start = *h
+                .start
+                .get_or_insert_with(|| t.checked_sub(PALETTE_FADE_LEAD).unwrap_or(t));
+            let Some(elapsed) = t.checked_duration_since(start) else {
+                // Before start: mirror already holds `from`, write nothing.
+                i += 1;
+                continue;
+            };
+            if elapsed >= h.duration {
+                let done = self.active.swap_remove(i);
+                let range = usize::from(done.first)..done.end as usize;
+                let _ = paint.set_palette(done.first, &self.to[range]);
+                continue;
+            }
+            if elapsed.is_zero() {
+                // Mirror already holds `from`, avoid redundant re-publish.
+                i += 1;
+                continue;
+            }
+            let frac = (elapsed.as_secs_f64() / h.duration.as_secs_f64()) as f32;
+            let e = h.curve.sample(frac);
+            let range = usize::from(h.first)..h.end as usize;
+            paint.lerp_palette(h.first, &self.from[range.clone()], &self.to[range], e);
+            i += 1;
+        }
+    }
+}
+
 /// Per-window animation table owned by [`crate::phase::Tree`].
 ///
 /// Pre-reserved so steady-frame registration, sampling, retargeting, and
@@ -650,6 +867,8 @@ pub(crate) struct AnimTable {
     pending_sample_time: Option<Instant>,
     /// Most recent planned sample time passed to [`crate::phase::Phases::frame_sampled`].
     last_sample_time: Option<Instant>,
+    /// Cold lazily-allocated table of active palette-range cross-fades.
+    palette_fades: Option<Box<PaletteFades>>,
 }
 
 impl AnimTable {
@@ -668,6 +887,7 @@ impl AnimTable {
             current_sample_time: None,
             pending_sample_time: None,
             last_sample_time: None,
+            palette_fades: None,
         }
     }
 
@@ -691,16 +911,88 @@ impl AnimTable {
         self.last_sample_time = Some(t);
     }
 
-    pub(crate) const fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty() && !self.has_palette_fades()
     }
 
     pub(crate) const fn has_ambient(&self) -> bool {
         self.ambient_count > 0
     }
 
-    pub(crate) const fn len(&self) -> usize {
-        self.entries.len()
+    pub(crate) fn has_palette_fades(&self) -> bool {
+        self.palette_fades
+            .as_deref()
+            .is_some_and(|p| !p.active.is_empty())
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len() + self.palette_fades.as_deref().map_or(0, |p| p.active.len())
+    }
+
+    /// Start or C0-retarget a palette-range cross-fade (`Activity::Decorative`)
+    /// from `paint`'s live palette mirror to `to`. Returns `true` when an
+    /// active fade remains queued, or `false` when the mirror already equals
+    /// `to`.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn fade_palette(
+        &mut self,
+        first: u16,
+        to: &[PaletteEntry],
+        duration: Duration,
+        curve: Curve,
+        paint: &Painter,
+    ) -> bool {
+        let fades = self
+            .palette_fades
+            .get_or_insert_with(|| Box::new(PaletteFades::new()));
+        fades.start_or_retarget(first, to, duration, curve, paint)
+    }
+
+    /// Snap all active palette cross-fades immediately to their exact targets
+    /// in `paint` and retire them (called when entering [`MotionMode::Off`]).
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn snap_palette_fades(&mut self, paint: &mut Painter) {
+        if let Some(fades) = self.palette_fades.as_deref_mut()
+            && !fades.active.is_empty()
+        {
+            fades.snap_all(paint);
+        }
+    }
+
+    /// Cancel or trim any active palette cross-fades overlapping
+    /// `[first, first + len)`.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn cancel_palette_fades(&mut self, first: u16, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let Some(fades) = self.palette_fades.as_deref_mut() else {
+            return;
+        };
+        if fades.active.is_empty() {
+            return;
+        }
+        let req_start = u32::from(first);
+        let req_end = req_start + len as u32;
+        fades.remove_or_trim_overlap(req_start, req_end);
+    }
+
+    /// Step all active palette cross-fades at `sample_time`, staging the
+    /// interpolated (or final exact `to`) ranges into `paint` right before
+    /// `paint.publish`.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn step_palette_fades(&mut self, sample_time: Option<Instant>, paint: &mut Painter) {
+        let Some(fades) = self.palette_fades.as_deref_mut() else {
+            return;
+        };
+        if fades.active.is_empty() {
+            return;
+        }
+        fades.step(sample_time, paint);
     }
 
     pub(crate) const fn ambient_idle_timeout(&self) -> Duration {
@@ -991,6 +1283,9 @@ impl AnimTable {
 
     /// Whether any registered animation wants a frame at `at`.
     pub(crate) fn wants_frame(&self, at: Option<Instant>) -> bool {
+        if self.has_palette_fades() {
+            return true;
+        }
         if self.entries.is_empty() {
             return false;
         }
@@ -1017,11 +1312,15 @@ impl AnimTable {
 
     /// Highest [`DemandClass`] demanded by currently active animations at `at`.
     pub(crate) fn pending_class(&self, at: Option<Instant>) -> DemandClass {
+        let mut class = if self.has_palette_fades() {
+            DemandClass::Decorative
+        } else {
+            DemandClass::None
+        };
         if self.entries.is_empty() {
-            return DemandClass::None;
+            return class;
         }
         let ambient_paused = self.is_ambient_paused(at);
-        let mut class = DemandClass::None;
         for entry in &self.entries {
             let active = match entry.kind {
                 AnimKind::OneShot { final_written, .. } => !final_written,
@@ -1039,13 +1338,16 @@ impl AnimTable {
 
     /// Next instant at which an animation needs a frame, given current time
     /// `now`:
-    /// - `Some(now)` if any one-shot is active or an ambient entry owes an
-    ///   immediate initial or paused-rest frame;
+    /// - `Some(now)` if any one-shot or palette cross-fade is active, or an
+    ///   ambient entry owes an immediate initial or paused-rest frame;
     /// - `Some(last + cadence)` when only rate-capped ambient animations are
     ///   waiting for their next admitted slot;
     /// - `None` when idle (all one-shots settled, all ambient entries paused
     ///   and at rest, or no entries registered).
     pub(crate) fn next_deadline(&self, now: Instant) -> Option<Instant> {
+        if self.has_palette_fades() {
+            return Some(now);
+        }
         if self.entries.is_empty() {
             return None;
         }

@@ -451,6 +451,8 @@ mod tests {
                 "widgets/scheme_switch_1k",
                 "widgets/reconcile_10k_equal",
                 "widgets/release_ease_1k",
+                "widgets/scheme_fade_start_1k",
+                "widgets/scheme_fade_frame_1k",
                 "render/rrect_tick",
                 "render/lines_tick",
                 "render/quads_145k_churn",

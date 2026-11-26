@@ -2006,6 +2006,11 @@ impl Phases {
     pub fn set_motion_mode(&mut self, mode: MotionMode) {
         self.tree.set_motion_mode_inline(mode);
         self.tree.anim.set_motion_mode(mode);
+        if mode == MotionMode::Off && self.tree.has_anim() {
+            let Tree { anim, paint, .. } = &mut self.tree;
+            anim.snap_palette_fades(paint);
+            self.tree.sync_anim_flags();
+        }
     }
 
     /// Configured ambient idle timeout (default
@@ -2055,8 +2060,8 @@ impl Phases {
         }
     }
 
-    /// Number of currently registered animation/ambient entries across mounted
-    /// nodes.
+    /// Number of currently registered animation, ambient, and palette
+    /// cross-fade entries.
     pub fn active_animations(&self) -> usize {
         if self.tree.has_anim() {
             self.tree.anim.len()
@@ -2174,9 +2179,69 @@ impl Phases {
             anim.prepare_props(sample_time, |node| dirty(table, work, node, PROPS));
         }
         let ran = self.lanes(PROPS..=PROPS, full, delta);
+        {
+            let Tree { anim, paint, .. } = &mut self.tree;
+            anim.step_palette_fades(sample_time, paint);
+        }
         self.tree.anim.finish_props(sample_time, self.layout.scale);
         self.tree.sync_anim_flags();
         ran
+    }
+
+    /// Stage an instant palette write, cancelling any overlapping active
+    /// palette cross-fades so stale animation never overwrites explicit writes.
+    pub(crate) fn set_palette_impl(
+        &mut self,
+        first: u16,
+        entries: &[PaletteEntry],
+    ) -> Result<(), PaletteRangeError> {
+        self.tree.paint.set_palette(first, entries)?;
+        if self.tree.has_anim() && !entries.is_empty() {
+            self.cancel_palette_fades_cold(first, entries.len());
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn cancel_palette_fades_cold(&mut self, first: u16, len: usize) {
+        self.tree.anim.cancel_palette_fades(first, len);
+        self.tree.sync_anim_flags();
+    }
+
+    /// Start or C0-retarget a linear premultiplied palette-range cross-fade
+    /// (`Activity::Decorative`) from the painter's live palette mirror to `to`.
+    /// Snaps immediately to `to` when `duration` is zero or [`MotionMode::Off`]
+    /// is active.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn fade_palette_impl(
+        &mut self,
+        first: u16,
+        to: &[PaletteEntry],
+        duration: Duration,
+        curve: Curve,
+    ) -> Result<(), PaletteRangeError> {
+        let end = usize::from(first) + to.len();
+        if end > 1 << 16 {
+            return Err(PaletteRangeError {
+                first,
+                count: to.len(),
+            });
+        }
+        if to.is_empty() {
+            return Ok(());
+        }
+        if duration.is_zero() || self.tree.motion_mode() == MotionMode::Off {
+            return self.set_palette_impl(first, to);
+        }
+        let Tree { anim, paint, .. } = &mut self.tree;
+        let active = anim.fade_palette(first, to, duration, curve, paint);
+        if !active && paint.palette_len() < end {
+            paint.set_palette(first, to)?;
+        }
+        self.tree.sync_anim_flags();
+        Ok(())
     }
 
     /// `lanes`' passes in order, each with its boundary; returns whether
@@ -3395,7 +3460,8 @@ impl Lease<'_> {
     }
 
     /// Set palette slots from `first`; the next frame publishes them, and
-    /// every FULL frame the whole palette.
+    /// every FULL frame the whole palette. Cancels any active palette
+    /// cross-fade overlapping `[first, first + entries.len())`.
     ///
     /// # Errors
     ///
@@ -3405,7 +3471,32 @@ impl Lease<'_> {
         first: u16,
         entries: &[PaletteEntry],
     ) -> Result<(), PaletteRangeError> {
-        self.phases.tree.paint.set_palette(first, entries)
+        self.phases.set_palette_impl(first, entries)
+    }
+
+    /// Cross-fade palette slots from `first` from the current on-screen palette
+    /// mirror to `to` in linear premultiplied RGBA over `duration` using
+    /// `curve` (`Activity::Decorative`, zero node visits, zero segment writes).
+    ///
+    /// Core-anchored (`AC1`): the start instant is stamped one nominal 120 Hz
+    /// period (`8_333_333 ns`) before the first sampled frame so idle windows
+    /// never snap on wakeup and frame 1 already shows progress. Re-triggering
+    /// an active range preserves C0 continuity by copying the live mirror
+    /// values as the new start colors. Snaps directly to exact `to` when
+    /// `duration` is zero, under [`MotionMode::Off`], or on an unsampled
+    /// [`Phases::frame`].
+    ///
+    /// # Errors
+    ///
+    /// When the slots run past the palette's 2^16; nothing is written.
+    pub fn fade_palette(
+        &mut self,
+        first: u16,
+        to: &[PaletteEntry],
+        duration: Duration,
+        curve: Curve,
+    ) -> Result<(), PaletteRangeError> {
+        self.phases.fade_palette_impl(first, to, duration, curve)
     }
 
     /// Register a closed-form one-shot [`Track`] on `(node, channel)` with

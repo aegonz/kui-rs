@@ -26,7 +26,9 @@
 use std::hint::black_box;
 
 use kui_theme_rubber::RUBBER;
-use kui_widgets::ab::{BuilderLoad, ReleaseEaseLoad, ThemeLoad, ThemeStep};
+use kui_widgets::ab::{
+    BuilderLoad, ReleaseEaseLoad, SchemeFadeLoad, SchemeFadeStep, ThemeLoad, ThemeStep,
+};
 use kui_widgets::feel::{Feel, Finish, Part};
 
 use super::cells::measure;
@@ -51,8 +53,22 @@ const BUILDER: &str = "widgets/reconcile_10k_equal";
 /// One key easing its press release among 1,000 mounted keys (`WM1 P2`).
 const RELEASE_EASE: &str = "widgets/release_ease_1k";
 
+/// Scheme cross-fade start + first sampled frame across 5 blocks (`WT2 S5`).
+const SCHEME_FADE_START: &str = "widgets/scheme_fade_start_1k";
+
+/// Mid-flight sampled scheme cross-fade frame across 5 blocks (`WT2 S5`).
+const SCHEME_FADE_FRAME: &str = "widgets/scheme_fade_frame_1k";
+
 /// The workloads, in report order.
-pub const NAMES: [&str; 5] = [THEMES[0].0, THEMES[1].0, THEMES[2].0, BUILDER, RELEASE_EASE];
+pub const NAMES: [&str; 7] = [
+    THEMES[0].0,
+    THEMES[1].0,
+    THEMES[2].0,
+    BUILDER,
+    RELEASE_EASE,
+    SCHEME_FADE_START,
+    SCHEME_FADE_FRAME,
+];
 
 /// Run the workload `name` (one of [`NAMES`]).
 ///
@@ -68,6 +84,21 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
     }
     if name == RELEASE_EASE {
         let mut load = ReleaseEaseLoad::new();
+        return measure(name, advisory, |_| {
+            black_box(load.frame());
+        });
+    }
+    if name == SCHEME_FADE_START || name == SCHEME_FADE_FRAME {
+        let step = if name == SCHEME_FADE_START {
+            SchemeFadeStep::Start
+        } else {
+            SchemeFadeStep::Frame
+        };
+        let mut load = SchemeFadeLoad::with_theme(
+            step,
+            kui_theme_rubber::THEME,
+            crate::scenes::widgets::NIGHT,
+        );
         return measure(name, advisory, |_| {
             black_box(load.frame());
         });

@@ -1055,6 +1055,59 @@ impl Painter {
         }
     }
 
+    /// Current length of the palette mirror (in slots).
+    pub(crate) const fn palette_len(&self) -> usize {
+        self.palette.len()
+    }
+
+    /// Copy the current on-screen palette mirror slots `[first, first + dst.len())`
+    /// into `dst` (filling uninitialized slots beyond the mirror with zero
+    /// entries). Allocates nothing.
+    pub(crate) fn copy_palette_into(&self, first: u16, dst: &mut [PaletteEntry]) {
+        let start = usize::from(first);
+        let available = self.palette.len().saturating_sub(start).min(dst.len());
+        if available > 0 {
+            dst[..available].copy_from_slice(&self.palette[start..start + available]);
+        }
+        if available < dst.len() {
+            dst[available..].fill(PaletteEntry::default());
+        }
+    }
+
+    /// Interpolate `from` -> `to` in linear premultiplied RGBA using
+    /// `a + (b - a) * e` (with `e = factor.clamp(0.0, 1.0)`), writing directly
+    /// into the palette mirror at `[first, first + from.len())` and marking
+    /// that range dirty. Zero scratch buffers, zero copies.
+    pub(crate) fn lerp_palette(
+        &mut self,
+        first: u16,
+        from: &[PaletteEntry],
+        to: &[PaletteEntry],
+        factor: f32,
+    ) {
+        debug_assert_eq!(from.len(), to.len());
+        if from.is_empty() {
+            return;
+        }
+        let start = u32::from(first);
+        let end = start + from.len() as u32;
+        debug_assert!(end <= 1 << 16);
+        if self.palette.len() < end as usize {
+            self.palette.resize(end as usize, PaletteEntry::default());
+        }
+        let e = factor.clamp(0.0, 1.0);
+        let dst = &mut self.palette[start as usize..end as usize];
+        for ((out, a), b) in dst.iter_mut().zip(from).zip(to) {
+            for c in 0..4 {
+                out.rgba[c] = a.rgba[c] + (b.rgba[c] - a.rgba[c]) * e;
+            }
+        }
+        self.palette_dirty = Some(match self.palette_dirty {
+            Some((lo, hi)) => (lo.min(start), hi.max(end)),
+            None => (start, end),
+        });
+    }
+
     /// Set palette slots from `first`.
     pub(crate) fn set_palette(
         &mut self,
