@@ -41,7 +41,10 @@ use crate::prewarm::{FontSpec, PREWARM_SAMPLE, TemplateKey, template_glyphs_of};
 use crate::raster::{FaceKey, RasterFont};
 use crate::shape_cache::{ShapeCache, Slot};
 use crate::style::{TextShaping, TextStyle};
-use crate::text_buffer::{PLACEHOLDER_METRICS, text_style_to_attrs};
+use crate::text_buffer::{
+    EllipsisContext, EllipsisMetrics, EllipsisScratch, PLACEHOLDER_METRICS, text_style_to_attrs,
+};
+use crate::text_key::{EllipsisStyleKey, StyleKeyPrefix, bounds_width};
 use crate::{ShapedText, TextBuffer, TextKey};
 
 /// Entries a shape cache holds, until the cache is bounded by bytes.
@@ -81,16 +84,57 @@ impl StyleId {
     }
 }
 
-/// A registered style, whether its family is installed, and the key of
+/// A registered style, its precomputed key prefix and cached ellipsis metrics
+/// at the last shaping scale, whether its family is installed, and the key of
 /// its numeric table when a prewarm declared it.
 #[derive(Debug)]
 struct ResolvedStyle {
     style: TextStyle,
-    status: FamilyStatus,
-    numeric: Option<NumericKey>,
+    /// Precomputed style key prefix at the last shaping scale (starts at
+    /// `1.0`). Updated lazily when `scale.to_bits()` changes.
+    key_prefix: StyleKeyPrefix,
+    /// Cached `"..."` metrics at `key_prefix.scale_bits()`, populated lazily
+    /// on the first ellipsis cut miss at that scale and cleared on scale
+    /// changes.
+    ellipsis: Option<EllipsisMetrics>,
     /// Its one-line box at the scale whose bits it holds
     /// ([`TextEngine::line_box`]).
     line_box: Option<(u32, LineBox)>,
+    numeric: Option<NumericKey>,
+    status: FamilyStatus,
+    /// Cached result of [`bounds_width`] for `style`: whether bounded widths
+    /// key on `WidthKey::Px` rather than collapsing to `WidthKey::Unbounded`.
+    bounds_width: bool,
+}
+
+impl ResolvedStyle {
+    fn new(style: TextStyle, status: FamilyStatus, numeric: Option<NumericKey>) -> Self {
+        Self {
+            key_prefix: StyleKeyPrefix::for_style(&style, 1.0),
+            ellipsis: None,
+            line_box: None,
+            numeric,
+            status,
+            bounds_width: bounds_width(&style),
+            style,
+        }
+    }
+
+    #[inline]
+    fn key_for(&mut self, content: &str, max_width_px: Option<u32>, scale: f32) -> TextKey {
+        if self.key_prefix.scale_bits() != scale.to_bits() {
+            self.rescale(scale);
+        }
+        self.key_prefix
+            .key(content, max_width_px, self.bounds_width)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn rescale(&mut self, scale: f32) {
+        self.key_prefix = StyleKeyPrefix::for_style(&self.style, scale);
+        self.ellipsis = None;
+    }
 }
 
 /// One line of a style with no text in it, in device pixels at the scale
@@ -178,6 +222,16 @@ pub struct TextEngine {
     /// shape, and only while that text is label-sized
     /// ([`Self::keep_scratch`]); empty, it holds nothing.
     scratch: Buffer,
+    /// Reusable scratch vectors and cut string for ellipsis misses, trimmed
+    /// back to [`SCRATCH_MAX_TEXT`] after each miss so one unusually large cut
+    /// does not pin memory for the engine's lifetime.
+    ellipsis_scratch: EllipsisScratch,
+    /// Small inline cache of `"..."` metrics for [`Self::shape_style`] misses
+    /// (which have no [`StyleId`] slot), keyed by scaled font size, packed
+    /// `ShapeAttrs`, and F-305 hinting bits.
+    style_ellipsis: [Option<(EllipsisStyleKey, EllipsisMetrics)>; 4],
+    /// Next replacement slot in [`Self::style_ellipsis`].
+    style_ellipsis_next: u8,
     /// The library's face table and its tag, which a shape's glyphs name
     /// their faces by.
     table: Arc<FaceTable>,
@@ -227,6 +281,9 @@ impl TextEngine {
             ledger: FontMatchLedger::default(),
             shape_invocations: 0,
             scratch: Buffer::new_empty(PLACEHOLDER_METRICS),
+            ellipsis_scratch: EllipsisScratch::default(),
+            style_ellipsis: [None; 4],
+            style_ellipsis_next: 0,
             faces: Vec::new(),
             primaries: Vec::new(),
             prewarmed: false,
@@ -273,21 +330,26 @@ impl TextEngine {
                 );
             }
         }
-        self.styles.push(ResolvedStyle {
-            style: *style,
+        self.styles.push(ResolvedStyle::new(
+            *style,
             status,
-            numeric: self.numeric.key_for(style),
-            line_box: None,
-        });
+            self.numeric.key_for(style),
+        ));
         StyleId(id)
+    }
+
+    /// Count a lookup of a style id past the table.
+    #[cold]
+    fn note_unknown_style(&self) {
+        self.unknown_styles
+            .set(self.unknown_styles.get().saturating_add(1));
     }
 
     /// The style registered as `id`, or `None` past the table (counted).
     fn resolved(&self, id: StyleId) -> Option<&ResolvedStyle> {
         let resolved = self.styles.get(id.index());
         if resolved.is_none() {
-            self.unknown_styles
-                .set(self.unknown_styles.get().saturating_add(1));
+            self.note_unknown_style();
         }
         resolved
     }
@@ -349,8 +411,16 @@ impl TextEngine {
         // First, so a second thread asserts in debug builds whether or not
         // the id is in the table.
         self.owner.check();
-        let style = self.resolved(id)?.style;
-        Some(self.shape_style(text, &style, max_width_px, scale))
+        let Some(resolved) = self.styles.get_mut(id.index()) else {
+            self.note_unknown_style();
+            return None;
+        };
+        let key = resolved.key_for(text, max_width_px, scale);
+        if let Some(slot) = self.cache.find(key, text, &resolved.style) {
+            return Some(self.cache.get(slot));
+        }
+        let slot = self.shape_miss_for_id(key, text, id, scale);
+        Some(self.cache.shaped(slot))
     }
 
     /// The shape of `text` in `style` at `max_width_px` whole device pixels
@@ -378,7 +448,7 @@ impl TextEngine {
         if let Some(slot) = self.cache.find(key, text, style) {
             return self.cache.get(slot);
         }
-        let slot = self.shape_miss(key, text, style, scale);
+        let slot = self.shape_miss_for_style(key, text, style, scale);
         self.cache.shaped(slot)
     }
 
@@ -466,18 +536,67 @@ impl TextEngine {
     }
 
     #[cold]
-    fn shape_miss(&mut self, key: TextKey, text: &str, style: &TextStyle, scale: f32) -> Slot {
+    fn shape_miss_for_id(&mut self, key: TextKey, text: &str, id: StyleId, scale: f32) -> Slot {
+        let style = self.styles[id.index()].style;
+        let mut ellipsis = self.styles[id.index()].ellipsis;
+        let slot = self.shape_miss(key, text, &style, scale, &mut ellipsis);
+        self.styles[id.index()].ellipsis = ellipsis;
+        slot
+    }
+
+    #[cold]
+    fn shape_miss_for_style(
+        &mut self,
+        key: TextKey,
+        text: &str,
+        style: &TextStyle,
+        scale: f32,
+    ) -> Slot {
+        let style_key = key.ellipsis_style_key();
+        let hit = self
+            .style_ellipsis
+            .iter()
+            .flatten()
+            .find_map(|&(cached_key, metrics)| (cached_key == style_key).then_some(metrics));
+        let mut ellipsis = hit;
+        let slot = self.shape_miss(key, text, style, scale, &mut ellipsis);
+        if hit.is_none()
+            && let Some(metrics) = ellipsis
+        {
+            let idx = usize::from(self.style_ellipsis_next);
+            self.style_ellipsis[idx] = Some((style_key, metrics));
+            self.style_ellipsis_next = (self.style_ellipsis_next + 1) & 3;
+        }
+        slot
+    }
+
+    #[cold]
+    fn shape_miss(
+        &mut self,
+        key: TextKey,
+        text: &str,
+        style: &TextStyle,
+        scale: f32,
+        ellipsis: &mut Option<EllipsisMetrics>,
+    ) -> Slot {
         let scaled = self.scaled(style, scale);
         let max_width = key.width().shaping_width();
         let hinting = crate::raster::hinting(scale, scaled.font_size);
-        let buffer = TextBuffer::new_in(
-            self.take_scratch(),
+        let scratch_buffer = self.take_scratch();
+        let mut ctx = EllipsisContext {
+            scratch: &mut self.ellipsis_scratch,
+            metrics: ellipsis,
+        };
+        let buffer = TextBuffer::new_in_with_ellipsis(
+            scratch_buffer,
             &mut self.fonts,
             text,
             &scaled,
             max_width,
             hinting,
+            &mut ctx,
         );
+        self.ellipsis_scratch.trim_to_bound(SCRATCH_MAX_TEXT);
         self.shape_invocations += 1;
         let mut shaped = ShapedText::from_buffer(&buffer);
         self.keep_scratch(buffer.into_buffer());
@@ -2141,5 +2260,367 @@ pub(crate) mod tests {
                 fastest[index],
             );
         }
+    }
+
+    /// F-355 P1 + P2 + P3 parity and shape-count test:
+    /// - Across 4 font sizes × multiple cut widths × hinted (`1.0x`) and
+    ///   unhinted (`1.5x`, `2.0x`), cached ellipsis metrics and reused
+    ///   scratch buffers match `fresh()` width, baselines, glyphs, and
+    ///   hinting flags bit-for-bit on both `shape(id)` and `shape_style()`.
+    /// - Fitting labels never populate the ellipsis cache and shape once.
+    /// - Warm single-line LTR cut misses shape 3 times instead of 4 (skipping
+    ///   `"..."` re-shaping) on both `shape(id)` and `shape_style()`.
+    /// - Scale changes on a `StyleId` invalidate its cached ellipsis metrics
+    ///   and precomputed key prefix cleanly.
+    /// - Multi-line (`max_lines(2)`) and RTL (`searched_cut`) ellipsis cuts
+    ///   reuse scratch buffers and skip redundant `"..."` shapes with exact
+    ///   layout parity.
+    #[test]
+    fn ellipsis_cache_matches_fresh_across_sizes_widths_and_hinting() {
+        let library = bundled()
+            .font_data(TUFFY)
+            .font_data(PLEX)
+            .default_family("Tuffy")
+            .build();
+        let mut engine = TextEngine::new(&library);
+        let mut fonts = library.font_system();
+
+        // Single-line LTR across 4 font sizes × multiple cut widths × hinted & unhinted.
+        let mut checked_cuts = 0_u32;
+        for size in [9.0_f32, 14.0, 20.0, 31.0] {
+            let label = TextStyle::default().font_size(size).single_line();
+            let id = engine.style(&label);
+            // Fitting label first: must NOT eagerly populate `resolved.ellipsis`.
+            let fit_before = TextCounters::this_thread();
+            let fit = Arc::clone(
+                engine
+                    .shape("short", id, Some(400), 1.0)
+                    .expect("registered"),
+            );
+            assert!(!fit.fit.truncated);
+            assert_eq!(
+                TextCounters::this_thread().since(fit_before).texts_shaped,
+                1,
+                "{size} px: fitting label shapes once"
+            );
+            assert!(
+                engine.styles[id.index()].ellipsis.is_none(),
+                "{size} px: fitting label must not populate ellipsis cache"
+            );
+
+            for scale in [1.0_f32, 1.5, 2.0] {
+                let expected_unhinted = !crate::raster::hinting(scale, size * scale).is_empty();
+                let sample = "AAPL 187.42 +1.3% extended quote";
+                let natural = fresh_in(&mut fonts, sample, &label, scale, None).size.width;
+                let cut_widths = [
+                    1_u32,
+                    (natural * 0.25).floor().max(2.0) as u32,
+                    (natural * 0.5).floor().max(3.0) as u32,
+                    (natural * 0.75).floor().max(4.0) as u32,
+                ];
+                for (idx, &width) in cut_widths.iter().enumerate() {
+                    let text_id = format!("AAPL {size:.0}.{idx}0 +1.3% extended quote");
+                    let before = TextCounters::this_thread();
+                    let served_id = Arc::clone(
+                        engine
+                            .shape(&text_id, id, Some(width), scale)
+                            .expect("registered"),
+                    );
+                    let work = TextCounters::this_thread().since(before);
+                    let reference =
+                        fresh_in(&mut fonts, &text_id, &label, scale, Some(width as f32));
+                    let case = format!("shape(id) {size} px x{scale} w={width}");
+                    assert_same_layout(&served_id, &reference, &case);
+                    assert_eq!(served_id.fit.truncated, reference.fit.truncated, "{case}");
+                    for run in served_id.displayed_runs() {
+                        for (key, _) in run.located() {
+                            assert_eq!(
+                                key.flags().contains(CacheKeyFlags::DISABLE_HINTING),
+                                expected_unhinted,
+                                "{case}: hinting flag"
+                            );
+                        }
+                    }
+                    // Warm cut (idx >= 2 guarantees ellipsis was cached on idx 0/1
+                    // and width fits the ellipsis itself) skips `"..."` shaping: 3 shapes!
+                    if idx >= 2 && work.cut_searches == 0 {
+                        assert_eq!(
+                            work.texts_shaped, 3,
+                            "{case}: warm shape(id) cut skips ellipsis shape"
+                        );
+                    }
+                    // Sharing check: `shape_style` hits the exact Arc `shape(id)` cached!
+                    let hit_shapes = engine.shape_invocations();
+                    let via_style = engine.shape_style(&text_id, &label, Some(width), scale);
+                    assert!(
+                        Arc::ptr_eq(via_style, &served_id),
+                        "{case}: shape(id) and shape_style share cache entry"
+                    );
+                    assert_eq!(engine.shape_invocations(), hit_shapes);
+
+                    // Distinct text via `shape_style` directly (exercises `style_ellipsis` cache).
+                    let text_style = format!("MSFT {size:.0}.{idx}5 +2.4% extended quote");
+                    let before_s = TextCounters::this_thread();
+                    let served_s =
+                        Arc::clone(engine.shape_style(&text_style, &label, Some(width), scale));
+                    let work_s = TextCounters::this_thread().since(before_s);
+                    let ref_s =
+                        fresh_in(&mut fonts, &text_style, &label, scale, Some(width as f32));
+                    let case_s = format!("shape_style {size} px x{scale} w={width}");
+                    assert_same_layout(&served_s, &ref_s, &case_s);
+                    if idx >= 2 && work_s.cut_searches == 0 {
+                        assert_eq!(
+                            work_s.texts_shaped, 3,
+                            "{case_s}: warm shape_style cut skips ellipsis shape"
+                        );
+                    }
+                    checked_cuts += u32::from(served_id.fit.truncated);
+                }
+            }
+        }
+        assert!(checked_cuts >= 40, "anchor: checked {checked_cuts} cuts");
+    }
+
+    /// F-355 P1 + P2 for F-305 hinting boundary (`20 px @ 1x` vs `10 px @ 2x`),
+    /// multi-line (`max_lines(2)`), and RTL (`searched_cut`) ellipsis cuts:
+    /// warm cuts match `fresh()` bit-for-bit and skip the redundant `"..."`
+    /// probe shape.
+    #[test]
+    fn ellipsis_cache_covers_hinting_boundary_multiline_and_rtl_cuts() {
+        let library = bundled()
+            .font_data(TUFFY)
+            .font_data(PLEX)
+            .default_family("Tuffy")
+            .build();
+        let mut engine = TextEngine::new(&library);
+        let mut fonts = library.font_system();
+
+        // F-305 boundary: 20 px @ 1x (hinted) vs 10 px @ 2x (unhinted) on `shape_style`.
+        let hinted_style = TextStyle::default().font_size(20.0).single_line();
+        let unhinted_style = TextStyle::default().font_size(10.0).single_line();
+        let hinted_cut = Arc::clone(engine.shape_style(
+            "Boundary Hinted Label 187.42",
+            &hinted_style,
+            Some(90),
+            1.0,
+        ));
+        let unhinted_cut = Arc::clone(engine.shape_style(
+            "Boundary Hinted Label 187.42",
+            &unhinted_style,
+            Some(90),
+            2.0,
+        ));
+        assert!(!Arc::ptr_eq(&hinted_cut, &unhinted_cut));
+        assert_same_layout(
+            &hinted_cut,
+            &fresh_in(
+                &mut fonts,
+                "Boundary Hinted Label 187.42",
+                &hinted_style,
+                1.0,
+                Some(90.0),
+            ),
+            "20 px @ 1x hinted",
+        );
+        assert_same_layout(
+            &unhinted_cut,
+            &fresh_in(
+                &mut fonts,
+                "Boundary Hinted Label 187.42",
+                &unhinted_style,
+                2.0,
+                Some(90.0),
+            ),
+            "10 px @ 2x unhinted",
+        );
+
+        // Multi-line (`max_lines(2)`) ellipsis: warm cuts match `fresh()` and skip `"..."` shape.
+        let multi = TextStyle::default()
+            .font_size(13.0)
+            .max_lines(2)
+            .overflow(TextOverflow::Ellipsis);
+        let multi_id = engine.style(&multi);
+        let multi_texts = [
+            "U.S. International Trade in Goods and Services balance report",
+            "Federal Reserve Monetary Policy Committee quarterly summary report",
+        ];
+        let mut multi_shapes = Vec::new();
+        for text in multi_texts {
+            let before = TextCounters::this_thread();
+            let served = Arc::clone(engine.shape(text, multi_id, Some(90), 1.0).expect("id"));
+            multi_shapes.push(TextCounters::this_thread().since(before).texts_shaped);
+            let reference = fresh_in(&mut fonts, text, &multi, 1.0, Some(90.0));
+            assert!(served.fit.truncated);
+            assert_same_layout(&served, &reference, "multi-line ellipsis");
+        }
+        assert!(
+            engine.styles[multi_id.index()].ellipsis.is_some(),
+            "multi-line cut populated ellipsis cache"
+        );
+        // Verify second multi-line cut shaped 1 fewer time than uncached fresh!
+        let uncached_before = TextCounters::this_thread();
+        let _ = fresh_in(&mut fonts, multi_texts[1], &multi, 1.0, Some(90.0));
+        let uncached_shapes = TextCounters::this_thread()
+            .since(uncached_before)
+            .texts_shaped;
+        assert_eq!(
+            multi_shapes[1],
+            uncached_shapes - 1,
+            "warm multi-line cut skips the ellipsis probe shape"
+        );
+
+        // RTL (`searched_cut`): exact parity and skips `"..."` shape once cached.
+        let rtl_style = TextStyle::default().font_size(14.0).single_line();
+        let rtl_id = engine.style(&rtl_style);
+        let hebrew1 = "\u{5e9}\u{5dc}\u{5d5}\u{5dd} \u{5e2}\u{5d5}\u{5dc}\u{5dd} \u{5e9}\u{5dc}\u{5d5}\u{5dd} \u{5e8}\u{5d1}";
+        let hebrew2 = "\u{5e9}\u{5dc}\u{5d5}\u{5dd} \u{5e2}\u{5d5}\u{5dc}\u{5dd} \u{5d8}\u{5d5}\u{5d1} \u{5de}\u{5d0}\u{5d5}\u{5d3}";
+        let _ = engine.shape(hebrew1, rtl_id, Some(50), 1.0);
+        let warm_before = TextCounters::this_thread();
+        let rtl_served = Arc::clone(engine.shape(hebrew2, rtl_id, Some(50), 1.0).expect("id"));
+        let warm_rtl = TextCounters::this_thread().since(warm_before);
+        let cold_before = TextCounters::this_thread();
+        let rtl_fresh = fresh_in(&mut fonts, hebrew2, &rtl_style, 1.0, Some(50.0));
+        let cold_rtl = TextCounters::this_thread().since(cold_before);
+        assert!(rtl_served.fit.truncated);
+        assert_same_layout(&rtl_served, &rtl_fresh, "RTL searched_cut");
+        assert_eq!(warm_rtl.cut_searches, 1);
+        assert_eq!(
+            warm_rtl.texts_shaped,
+            cold_rtl.texts_shaped - 1,
+            "warm RTL searched_cut skips ellipsis shape"
+        );
+    }
+
+    /// F-355 P1 + P3: scaling down (`2.0x -> 1.0x`) on a `StyleId` invalidates
+    /// cached ellipsis metrics so widths between the `1.0x` and `2.0x` ellipsis
+    /// widths are not wrongly rejected as empty.
+    #[test]
+    fn ellipsis_cache_invalidates_on_scale_down() {
+        let library = tuffy();
+        let mut engine = TextEngine::new(&library);
+        let mut fonts = library.font_system();
+        let scale_style = TextStyle::default().font_size(14.0).single_line();
+        let scale_id = engine.style(&scale_style);
+        let _ = engine.shape("AAPL 187.42 +1.3% long", scale_id, Some(60), 2.0);
+        let w2 = engine.styles[scale_id.index()]
+            .ellipsis
+            .expect("2x ellipsis cached")
+            .width;
+        let w1 = fresh_in(&mut fonts, "...", &scale_style, 1.0, None)
+            .size
+            .width;
+        assert!(w1 + 2.0 < w2, "anchor: 2x ellipsis ({w2}) > 1x ({w1})");
+        let mid_w = ((w1 + w2) * 0.5).ceil() as u32;
+        let down = Arc::clone(
+            engine
+                .shape("AAPL 187.42 +1.3% long", scale_id, Some(mid_w), 1.0)
+                .expect("id"),
+        );
+        let down_ref = fresh_in(
+            &mut fonts,
+            "AAPL 187.42 +1.3% long",
+            &scale_style,
+            1.0,
+            Some(mid_w as f32),
+        );
+        assert!(
+            down.size.width > 0.0,
+            "1x ellipsis fits mid_w={mid_w} (w1={w1}, w2={w2})"
+        );
+        assert_same_layout(&down, &down_ref, "scale down 2x->1x invalidates ellipsis");
+    }
+
+    /// F-355 P2: ellipsis scratch vectors and candidate string are reused across
+    /// label-sized cuts and dropped when a single oversized cut exceeds
+    /// `SCRATCH_MAX_TEXT`.
+    #[test]
+    fn ellipsis_scratch_is_reused_and_drops_oversized_buffers() {
+        let mut engine = TextEngine::new(&tuffy());
+        let label = engine.style(&TextStyle::default().single_line());
+        let multi = engine.style(
+            &TextStyle::default()
+                .max_lines(2)
+                .overflow(TextOverflow::Ellipsis),
+        );
+
+        // Cold engine starts with empty scratch.
+        assert_eq!(engine.ellipsis_scratch.capacities(), (0, 0, 0));
+
+        // Label-sized single-line cut populates `boundaries` and `cut`.
+        let _ = engine.shape("AAPL 187.42 +1.3% long label", label, Some(60), 1.0);
+        let (b1, e1, c1) = engine.ellipsis_scratch.capacities();
+        assert!(
+            b1 > 0 && c1 > 0 && e1 == 0,
+            "caps after LTR cut: {:?}",
+            (b1, e1, c1)
+        );
+
+        // Second same-sized cut reuses the exact same capacities.
+        let _ = engine.shape("MSFT 411.20 -0.4% long label", label, Some(60), 1.0);
+        assert_eq!(
+            engine.ellipsis_scratch.capacities(),
+            (b1, e1, c1),
+            "warm single-line cut reuses scratch without growing or dropping"
+        );
+
+        // Oversized single-line cut drops oversized `boundaries`.
+        let huge = "A".repeat(SCRATCH_MAX_TEXT + 64);
+        let _ = engine.shape(&huge, label, Some(60), 1.0);
+        let (b_huge, _, _) = engine.ellipsis_scratch.capacities();
+        assert_eq!(b_huge, 0, "oversized boundaries buffer must be dropped");
+
+        // Label-sized multi-line cut populates `ends` and `cut`, reused on next cut.
+        let _ = engine.shape(
+            "U.S. International Trade in Goods and Services balance report",
+            multi,
+            Some(90),
+            1.0,
+        );
+        let (_, e_m1, c_m1) = engine.ellipsis_scratch.capacities();
+        assert!(e_m1 > 0 && c_m1 > 0, "multi-line cut populates ends & cut");
+        let _ = engine.shape(
+            "Federal Reserve Policy Committee quarterly balance sheet note",
+            multi,
+            Some(90),
+            1.0,
+        );
+        let (_, e_m2, c_m2) = engine.ellipsis_scratch.capacities();
+        assert_eq!(
+            (e_m2, c_m2),
+            (e_m1, c_m1),
+            "warm multi-line cut reuses scratch"
+        );
+
+        // Oversized multi-line cut drops oversized `ends` and `cut`.
+        let huge_multi = "word ".repeat(SCRATCH_MAX_TEXT / 2);
+        let _ = engine.shape(&huge_multi, multi, Some(90), 1.0);
+        let (_, e_drop, c_drop) = engine.ellipsis_scratch.capacities();
+        assert_eq!(
+            (e_drop, c_drop),
+            (0, 0),
+            "oversized multi-line ends and cut buffers must be dropped"
+        );
+
+        // Normal label cut afterwards re-populates and keeps small scratch again.
+        let _ = engine.shape("NVDA 912.30 +4.1% long label", label, Some(60), 1.0);
+        let (b_after, _, c_after) = engine.ellipsis_scratch.capacities();
+        assert!(b_after > 0 && c_after > 0);
+    }
+
+    /// Pin `size_of::<ResolvedStyle>()` (before vs after F-355) so any future
+    /// layout growth is noticed.
+    #[test]
+    fn resolved_style_size_is_pinned() {
+        #[expect(dead_code, reason = "layout mirror of pre-F-355 ResolvedStyle")]
+        struct PreF355ResolvedStyle {
+            style: TextStyle,
+            status: FamilyStatus,
+            numeric: Option<NumericKey>,
+            line_box: Option<(u32, LineBox)>,
+        }
+        assert_eq!(std::mem::size_of::<PreF355ResolvedStyle>(), 68);
+        assert_eq!(std::mem::size_of::<StyleKeyPrefix>(), 40);
+        assert_eq!(std::mem::size_of::<EllipsisMetrics>(), 12);
+        assert_eq!(std::mem::size_of::<ResolvedStyle>(), 128);
     }
 }

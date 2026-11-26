@@ -304,25 +304,25 @@ fn miss_costs() {
 /// the same texts with no ellipsis do, and a plain miss stays under what a
 /// new buffer per miss cost (31 allocations a miss on these texts; 15 with
 /// the buffer reused). A label that is cut reads its cut from the whole
-/// text's shape and stays under what searching for every cut costs (93
-/// allocations a miss on these texts; 52 with the cut read).
+/// text's shape, reuses cached ellipsis metrics (F-355 P1) and engine-owned
+/// scratch buffers (F-355 P2), and stays strictly below the F-331 baseline
+/// (52 allocations a miss before F-355; 36–37 with cached ellipsis metrics
+/// and reused scratch on both `shape_style` and `shape(id)`).
 #[test]
 fn a_miss_reuses_the_engines_buffer() {
     use kui_text::TextOverflow;
 
     const MISSES: u64 = 50;
-    const CUT_BOUND: u64 = 60;
+    const CUT_BOUND: u64 = 42;
     let library = FontLibrary::builder()
         .system_fonts(SystemFonts::None)
         .font_data(TUFFY)
         .default_family("Tuffy")
         .build();
     let label = TextStyle::default().single_line();
-    let mut round = 0;
     // Allocations over `MISSES` never-seen texts of one length, in a fresh
     // engine after one warm miss.
-    let mut misses = |style: &TextStyle, width: Option<u32>| {
-        round += 1;
+    let misses_style = |round: u64, style: &TextStyle, width: Option<u32>| {
         let texts: Vec<String> = (0..MISSES)
             .map(|tick| format!("AAPL {round}{tick:03}.42 +1.3%"))
             .collect();
@@ -341,21 +341,47 @@ fn a_miss_reuses_the_engines_buffer() {
         );
         allocated
     };
-    let fitting = misses(&label, Some(400));
-    let unlabelled = misses(&label.overflow(TextOverflow::Clip), Some(400));
+    let misses_id = |round: u64, style: &TextStyle, width: Option<u32>| {
+        let texts: Vec<String> = (0..MISSES)
+            .map(|tick| format!("AAPL {round}{tick:03}.42 +1.3%"))
+            .collect();
+        let mut engine = TextEngine::new(&library);
+        let id = engine.style(style);
+        black_box(engine.shape("AAPL 9999.42 +1.3%", id, width, 1.0));
+        let shapes = engine.shape_invocations();
+        let before = allocations();
+        for text in &texts {
+            black_box(engine.shape(text, id, width, 1.0).expect("known id"));
+        }
+        let allocated = allocations() - before;
+        assert_eq!(
+            engine.shape_invocations() - shapes,
+            MISSES,
+            "every request misses"
+        );
+        allocated
+    };
+    let fitting = misses_style(1, &label, Some(400));
+    let unlabelled = misses_style(2, &label.overflow(TextOverflow::Clip), Some(400));
     assert!(fitting > 0, "anchor: the counter sees the misses");
     assert_eq!(fitting, unlabelled, "a fitting label shapes once");
-    let plain = misses(&TextStyle::default(), None);
+    let plain = misses_style(3, &TextStyle::default(), None);
     assert!(
         plain <= 20 * MISSES,
         "{:.1} allocations per plain miss",
         plain as f64 / MISSES as f64
     );
-    let cut = misses(&label, Some(60));
+    let cut_style = misses_style(4, &label, Some(60));
     assert!(
-        cut <= CUT_BOUND * MISSES,
-        "{:.1} allocations per cut label miss",
-        cut as f64 / MISSES as f64
+        cut_style <= CUT_BOUND * MISSES,
+        "{:.1} allocations per shape_style cut label miss (bound {CUT_BOUND})",
+        cut_style as f64 / MISSES as f64
+    );
+    let cut_id = misses_id(5, &label, Some(60));
+    assert!(
+        cut_id <= CUT_BOUND * MISSES,
+        "{:.1} allocations per shape(id) cut label miss (bound {CUT_BOUND})",
+        cut_id as f64 / MISSES as f64
     );
 }
 
@@ -824,4 +850,132 @@ fn full_cache_miss_costs_multi_frame() {
          p99 {s_p99} ns, p99.9 {s_p999} ns, max {s_max} ns (500 misses, crowded {})",
         engine.crowded_frames(),
     );
+}
+
+/// Same lanes as [`hit_costs`], exercising [`TextEngine::shape`] (precomputed
+/// `ResolvedStyle` key prefix, F-355 P3) instead of [`TextEngine::shape_style`].
+/// Timing, so ignored: run it in release with `--ignored --nocapture`.
+#[test]
+#[ignore = "timing: run in release with --ignored --nocapture"]
+fn hit_costs_by_id() {
+    use std::time::Instant;
+
+    const ROUNDS: usize = 400;
+    const REPEATS: usize = 7;
+    let library = FontLibrary::builder()
+        .system_fonts(SystemFonts::None)
+        .font_data(TUFFY)
+        .default_family("Tuffy")
+        .build();
+    let plain = TextStyle::default();
+    let label = TextStyle::default().single_line();
+    let texts: Vec<String> = (0..256)
+        .map(|index| format!("PX {:.2}", 100.0 + f64::from(index) * 0.37))
+        .collect();
+    for (lane, style, width, unbounded_first) in [
+        ("no width", plain, None, false),
+        ("fits (1,000 px)", plain, Some(1_000), false),
+        ("wraps (30 px)", plain, Some(30), true),
+        ("wraps, no unbounded entry", plain, Some(30), false),
+        ("label fits (400 px)", label, Some(400), false),
+        ("label cut (40 px)", label, Some(40), true),
+    ] {
+        let mut engine = TextEngine::new(&library);
+        let id = engine.style(&style);
+        black_box(engine.shape("another text", id, None, 1.0));
+        if unbounded_first {
+            for text in &texts {
+                black_box(engine.shape(text, id, None, 1.0));
+            }
+        }
+        let shapes = engine.shape_invocations();
+        for text in &texts {
+            black_box(engine.shape(text, id, width, 1.0));
+        }
+        assert_eq!(engine.shape_invocations() - shapes, texts.len() as u64);
+        let shapes = engine.shape_invocations();
+        let before = allocations();
+        let mut best = f64::MAX;
+        for _ in 0..REPEATS {
+            let started = Instant::now();
+            for _ in 0..ROUNDS {
+                for text in &texts {
+                    black_box(
+                        engine
+                            .shape(black_box(text), id, width, 1.0)
+                            .expect("known id")
+                            .width(),
+                    );
+                }
+            }
+            let per_hit = started.elapsed().as_nanos() as f64 / (ROUNDS * texts.len()) as f64;
+            best = best.min(per_hit);
+        }
+        assert_eq!(engine.shape_invocations(), shapes);
+        assert_eq!(allocations() - before, 0);
+        println!("hit (shape id), {lane}: {best:.1} ns");
+    }
+}
+
+/// Same lanes as [`full_cache_hit_costs`], exercising [`TextEngine::shape`]
+/// (precomputed `ResolvedStyle` key prefix, F-355 P3). Timing, so ignored:
+/// run it in release with `--ignored --nocapture`.
+#[test]
+#[ignore = "timing: run in release with --ignored --nocapture"]
+fn full_cache_hit_costs_by_id() {
+    use std::time::Instant;
+
+    const REPEATS: usize = 7;
+    const ROUNDS: usize = 20;
+    let library = FontLibrary::builder()
+        .system_fonts(SystemFonts::None)
+        .font_data(TUFFY)
+        .default_family("Tuffy")
+        .build();
+    let plain = TextStyle::default();
+    let label = TextStyle::default().single_line();
+    for (lane, style, width, count, unbounded_first) in [
+        ("no width", plain, None, 10_000, false),
+        ("fits (1,000 px)", plain, Some(1_000), 10_000, false),
+        ("wraps (30 px)", plain, Some(30), 5_000, true),
+        ("label cut (40 px)", label, Some(40), 5_000, true),
+    ] {
+        let texts: Vec<String> = (0..count)
+            .map(|index| format!("PX {:.2}", 100.0 + index as f64 * 0.37))
+            .collect();
+        let order: Vec<&String> = (0..count)
+            .map(|index| &texts[(index * 7_919) % count])
+            .collect();
+        let mut engine = TextEngine::new(&library);
+        let id = engine.style(&style);
+        if unbounded_first {
+            for text in &texts {
+                black_box(engine.shape(text, id, None, 1.0));
+            }
+        }
+        for text in &texts {
+            black_box(engine.shape(text, id, width, 1.0));
+        }
+        let made = engine.shape_invocations();
+        let before = allocations();
+        let mut best = f64::MAX;
+        for _ in 0..REPEATS {
+            let started = Instant::now();
+            for _ in 0..ROUNDS {
+                for text in &order {
+                    black_box(
+                        engine
+                            .shape(black_box(text), id, width, 1.0)
+                            .expect("known id")
+                            .width(),
+                    );
+                }
+            }
+            let per_hit = started.elapsed().as_nanos() as f64 / (ROUNDS * count) as f64;
+            best = best.min(per_hit);
+        }
+        assert_eq!(engine.shape_invocations(), made);
+        assert_eq!(allocations() - before, 0);
+        println!("full-cache hit (shape id), {lane}: {best:.1} ns ({count} texts)");
+    }
 }

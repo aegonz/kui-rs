@@ -27,8 +27,16 @@ use crate::style::{FontStyle, ShapeAttrs, TextOverflow, TextStyle};
 /// (ellipsis rewrite). Mirrors the `TextBuffer::new` ellipsization arms:
 /// `Ellipsis` with a line cap of 1 (single-line) or more (multi-line);
 /// `max_lines == 0` never truncates.
-pub(crate) fn ellipsis_truncates(style: &TextStyle) -> bool {
-    style.shape.overflow == TextOverflow::Ellipsis && style.shape.max_lines > 0
+pub(crate) const fn ellipsis_truncates(style: &TextStyle) -> bool {
+    matches!(style.shape.overflow, TextOverflow::Ellipsis) && style.shape.max_lines > 0
+}
+
+/// Whether bounded widths for `style` key on [`WidthKey::Px`] rather than
+/// collapsing to [`WidthKey::Unbounded`] (single-line non-ellipsis text is
+/// shaped unbounded).
+#[inline]
+pub(crate) const fn bounds_width(style: &TextStyle) -> bool {
+    ellipsis_truncates(style) || style.shape.max_lines != 1
 }
 
 /// The width lane of a [`TextKey`].
@@ -49,20 +57,15 @@ pub(crate) enum WidthKey {
 pub const MAX_EXACT_PX: u32 = 1 << 24;
 
 impl WidthKey {
-    /// The lane of an engine request at `max_width_px` whole device
-    /// pixels. Ellipsis text keys on its width, other single-line text is
-    /// unbounded (`TextBuffer::new` shapes it so), and everything else
-    /// wraps at its width. A width past [`MAX_EXACT_PX`] is unbounded.
-    pub(crate) fn for_px(style: &TextStyle, max_width_px: Option<u32>) -> Self {
+    /// The lane of an engine request at `max_width_px` whole device pixels
+    /// when `bounds_width` says whether the style keys on bounded widths
+    /// (`ellipsis_truncates(style) || style.shape.max_lines != 1`: single-line
+    /// non-ellipsis text is shaped unbounded). A width past [`MAX_EXACT_PX`]
+    /// is unbounded.
+    #[inline]
+    pub(crate) const fn for_px_bounded(bounds_width: bool, max_width_px: Option<u32>) -> Self {
         match max_width_px {
-            Some(px) if px <= MAX_EXACT_PX => {
-                if ellipsis_truncates(style) || style.shape.max_lines != 1 {
-                    Self::Px(px)
-                } else {
-                    // `TextBuffer::new` shapes single-line text unbounded.
-                    Self::Unbounded
-                }
-            }
+            Some(px) if px <= MAX_EXACT_PX && bounds_width => Self::Px(px),
             _ => Self::Unbounded,
         }
     }
@@ -79,12 +82,14 @@ impl WidthKey {
 /// The one cache key for shaped text. Colour, decoration and alignment are
 /// not in it: they do not change a shape.
 ///
-/// The key is hashed once, when it is made: the content's hash and every
-/// field but the width go into `base_hash`, and the key's hash
-/// ([`Self::lane_hash`]) is that hash mixed with the width lane, one word.
-/// So a lookup, and a second lookup in another lane, hash no field again:
-/// the owned engine's cache takes the word's low half as a bucket's tag,
-/// and hashing the key ([`Hash`]) writes the word.
+/// The key is hashed once, when it is made: the packed style words (which
+/// [`StyleKeyPrefix`] can precompute once per style and scale), `sized`
+/// (content byte length + scaled font size bits), and the content go into
+/// `base_hash`, and the key's hash ([`Self::lane_hash`]) is that hash mixed
+/// with the width lane, one word. So a lookup, and a second lookup in
+/// another lane, hash no field again: the owned engine's cache takes the
+/// word's low half as a bucket's tag, and hashing the key ([`Hash`]) writes
+/// the word.
 ///
 /// The fields are held packed, as the words they were hashed as: equality
 /// compares five words and the width, whatever the fields are, so a shape
@@ -93,13 +98,10 @@ impl WidthKey {
 /// finds the entry, and marking it used follows its index).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct TextKey {
-    /// The content's hash, then every word below but `width`, hashed when
-    /// the key was made. It stands in for the content's hash in equality:
-    /// with the other words equal, it is a one-to-one function of that hash
-    /// on a 64-bit target (the content's hash is the first word, each
-    /// FxHasher step adds a word and multiplies by an odd constant, and its
-    /// finish rotates), so two keys are equal exactly when their content
-    /// hashes and fields are.
+    /// The style words, `sized`, and content hashed in one `FxHasher` pass
+    /// when the key was made. With `(sized, shape)` equal, it is the
+    /// content's hash from the style-and-size state (and the cache always
+    /// compares the string bytes on every hit).
     base_hash: u64,
     /// The content's length in bytes, and the font size at the shaping
     /// scale's bits above it.
@@ -180,27 +182,51 @@ impl ShapeAttrsKey {
     }
 }
 
-impl TextKey {
-    /// The key for shaping `content` in `style` at `scale` (font size and
-    /// letter spacing multiplied by it, as the shaped style is) at
-    /// `max_width_px` whole device pixels ([`WidthKey::Px`]).
-    ///
-    /// Both structs are destructured without `..` (`Self::unbounded`): a
-    /// style field added and not named there does not compile, so no
-    /// shaping input can be left out of the key by accident. The family is
-    /// an interned id, so the content is the only string hashed.
-    #[must_use]
-    pub(crate) fn scaled_px(
-        content: &str,
-        style: &TextStyle,
-        max_width_px: Option<u32>,
-        scale: f32,
-    ) -> Self {
-        Self::unbounded(content, style, scale).with_width(WidthKey::for_px(style, max_width_px))
-    }
+/// Style-and-scale identity for caching ellipsis metrics on
+/// [`crate::TextEngine::shape_style`] misses: exact scaled font size bits plus
+/// all packed [`ShapeAttrs`] and F-305 hinting bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct EllipsisStyleKey {
+    font_size_bits: u32,
+    shape: [u64; 3],
+}
 
-    /// The key's fields for shaping at `scale`, in the unbounded lane.
-    fn unbounded(content: &str, style: &TextStyle, scale: f32) -> Self {
+/// Precomputed style half of a [`TextKey`] at one shaping scale, held on each
+/// registered style so [`crate::TextEngine::shape`] hits skip style unpacking,
+/// float scaling, hinting classification, and the three style hash rounds.
+#[derive(Clone)]
+pub(crate) struct StyleKeyPrefix {
+    /// `FxHasher` after absorbing `shape[0..3]`.
+    hasher: FxHasher,
+    /// The shape attributes, packed ([`ShapeAttrsKey::words`]) at `scale_bits`.
+    shape: [u64; 3],
+    /// `scale.to_bits()` this prefix was computed at.
+    scale_bits: u32,
+    /// `(style.font_size * scale).to_bits()` at `scale_bits`.
+    font_size_bits: u32,
+}
+
+impl std::fmt::Debug for StyleKeyPrefix {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StyleKeyPrefix")
+            .field("scale_bits", &self.scale_bits)
+            .field("font_size_bits", &self.font_size_bits)
+            .field("shape", &self.shape)
+            .field("style_hash", &self.hasher.finish())
+            .finish()
+    }
+}
+
+impl StyleKeyPrefix {
+    /// Pack and pre-hash every shaping field of `style` at `scale`.
+    ///
+    /// Both structs are destructured without `..`: a style field added and not
+    /// named here does not compile, so no shaping input can be left out of the
+    /// key by accident. The family is an interned id, so no family string is
+    /// hashed.
+    #[inline]
+    #[must_use]
+    pub(crate) fn for_style(style: &TextStyle, scale: f32) -> Self {
         let TextStyle {
             shape,
             font_size,
@@ -218,12 +244,8 @@ impl TextKey {
             line_height,
             letter_spacing,
         } = shape;
-        let mut content_hasher = FxHasher::default();
-        content.hash(&mut content_hasher);
-        let content_hash = content_hasher.finish();
-        let content_len = u32::try_from(content.len()).unwrap_or(u32::MAX);
-        let font_size_bits = (font_size * scale).to_bits();
-        let sized = u64::from(content_len) | (u64::from(font_size_bits) << 32);
+        let scaled_size = font_size * scale;
+        let font_size_bits = scaled_size.to_bits();
         let shape = ShapeAttrsKey {
             family: family.map_or(0, FontFamily::id),
             letter_spacing_bits: (letter_spacing * scale).to_bits(),
@@ -233,20 +255,79 @@ impl TextKey {
             italic: font_style == FontStyle::Italic,
             shaping: shaping as u8,
             overflow: overflow as u8,
-            unhinted: !crate::raster::hinting(scale, font_size * scale).is_empty(),
+            unhinted: !crate::raster::hinting(scale, scaled_size).is_empty(),
         }
         .words();
-        let mut base_hasher = FxHasher::default();
-        base_hasher.write_u64(content_hash);
-        base_hasher.write_u64(sized);
+        let mut hasher = FxHasher::default();
         for word in shape {
-            base_hasher.write_u64(word);
+            hasher.write_u64(word);
         }
         Self {
+            hasher,
+            shape,
+            scale_bits: scale.to_bits(),
+            font_size_bits,
+        }
+    }
+
+    /// `scale.to_bits()` this prefix was built at.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn scale_bits(&self) -> u32 {
+        self.scale_bits
+    }
+
+    /// Build the [`TextKey`] for `content` and `max_width_px` using this
+    /// precomputed style prefix. `bounds_width` must match [`bounds_width`]
+    /// for the style.
+    #[inline]
+    #[must_use]
+    pub(crate) fn key(
+        &self,
+        content: &str,
+        max_width_px: Option<u32>,
+        bounds_width: bool,
+    ) -> TextKey {
+        let width = WidthKey::for_px_bounded(bounds_width, max_width_px);
+        let content_len = u32::try_from(content.len()).unwrap_or(u32::MAX);
+        let sized = u64::from(content_len) | (u64::from(self.font_size_bits) << 32);
+        let mut base_hasher = self.hasher.clone();
+        base_hasher.write_u64(sized);
+        content.hash(&mut base_hasher);
+        TextKey {
             base_hash: base_hasher.finish(),
             sized,
-            shape,
-            width: WidthKey::Unbounded,
+            shape: self.shape,
+            width,
+        }
+    }
+}
+
+impl TextKey {
+    /// The key for shaping `content` in `style` at `scale` (font size and
+    /// letter spacing multiplied by it, as the shaped style is) at
+    /// `max_width_px` whole device pixels ([`WidthKey::Px`]).
+    ///
+    /// Built through [`StyleKeyPrefix::for_style`] so `TextEngine::shape(id)`
+    /// and `TextEngine::shape_style(&style)` produce bit-identical keys.
+    #[inline]
+    #[must_use]
+    pub(crate) fn scaled_px(
+        content: &str,
+        style: &TextStyle,
+        max_width_px: Option<u32>,
+        scale: f32,
+    ) -> Self {
+        StyleKeyPrefix::for_style(style, scale).key(content, max_width_px, bounds_width(style))
+    }
+
+    /// The style-and-scale identity for caching ellipsis metrics.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn ellipsis_style_key(&self) -> EllipsisStyleKey {
+        EllipsisStyleKey {
+            font_size_bits: (self.sized >> 32) as u32,
+            shape: self.shape,
         }
     }
 
@@ -451,5 +532,104 @@ mod tests {
         assert_eq!(key("a", &ellipsis, Some(100)).width(), WidthKey::Px(100));
         assert_eq!(WidthKey::Px(100).shaping_width(), Some(100.0));
         assert_eq!(WidthKey::Unbounded.shaping_width(), None);
+    }
+
+    #[test]
+    fn prefix_key_matches_scaled_px_across_styles_scales_and_widths() {
+        assert_eq!(std::mem::size_of::<StyleKeyPrefix>(), 40);
+        let base = TextStyle::default();
+        let styles = [
+            base,
+            base.font_size(9.0).single_line(),
+            base.font_size(10.0).letter_spacing(0.5),
+            base.font_size(16.0).letter_spacing(-0.25).single_line(),
+            base.font_size(19.0).bold().italic(),
+            base.font_size(20.0)
+                .max_lines(2)
+                .overflow(TextOverflow::Ellipsis),
+            base.font_size(24.0)
+                .shaping(TextShaping::Basic)
+                .max_lines(1),
+            base.font_size(31.0)
+                .shaping(TextShaping::Numeric)
+                .single_line(),
+            base.font_family("Inter")
+                .line_height(1.25)
+                .overflow(TextOverflow::Visible),
+            base.color(Color::RED)
+                .underline()
+                .align(Align2::CENTER_CENTER),
+        ];
+        let scales = [0.5_f32, 1.0, 1.25, 1.5, 2.0];
+        let widths = [
+            None,
+            Some(0),
+            Some(40),
+            Some(100),
+            Some(MAX_EXACT_PX),
+            Some(MAX_EXACT_PX + 1),
+        ];
+        let texts = [
+            "",
+            "a",
+            "AAPL 187.42 +1.3%",
+            "longer headline with spaces...",
+        ];
+        for style in &styles {
+            let bounded = bounds_width(style);
+            for scale in scales {
+                let prefix = StyleKeyPrefix::for_style(style, scale);
+                assert_eq!(prefix.scale_bits(), scale.to_bits());
+                for width in widths {
+                    for text in texts {
+                        let via_prefix = prefix.key(text, width, bounded);
+                        let via_scaled = TextKey::scaled_px(text, style, width, scale);
+                        assert_eq!(
+                            via_prefix, via_scaled,
+                            "{text:?} {style:?} x{scale} w={width:?}"
+                        );
+                        assert_eq!(
+                            via_prefix.lane_hash(),
+                            via_scaled.lane_hash(),
+                            "lane_hash parity: {text:?} {style:?} x{scale} w={width:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ellipsis_style_key_distinguishes_hinting_and_shaping_inputs() {
+        let base = TextStyle::default().single_line();
+        let hinted =
+            TextKey::scaled_px("a", &base.font_size(20.0), Some(40), 1.0).ellipsis_style_key();
+        let unhinted =
+            TextKey::scaled_px("a", &base.font_size(10.0), Some(40), 2.0).ellipsis_style_key();
+        assert_ne!(
+            hinted, unhinted,
+            "20 px @ 1x (hinted) and 10 px @ 2x (unhinted) must not share ellipsis metrics"
+        );
+        let painted = base.font_size(20.0).color(Color::RED).underline();
+        assert_eq!(
+            TextKey::scaled_px("other", &painted, Some(80), 1.0).ellipsis_style_key(),
+            hinted,
+            "paint fields, content, and width do not change ellipsis metrics"
+        );
+        assert_ne!(
+            TextKey::scaled_px(
+                "a",
+                &base.font_size(20.0).letter_spacing(0.5),
+                Some(40),
+                1.0
+            )
+            .ellipsis_style_key(),
+            hinted
+        );
+        assert_ne!(
+            TextKey::scaled_px("a", &base.font_size(20.0).bold(), Some(40), 1.0)
+                .ellipsis_style_key(),
+            hinted
+        );
     }
 }
