@@ -1,17 +1,21 @@
 //! [`TextField`]: M1 Latin-only single-line text field (`W3a`).
 //!
 //! Built directly on [`kui_text::edit::EditBuffer`] (`single_line = true`) with
-//! [`PlainLine`] and [`EditBehavior::NATIVE`], so `T2` adds IME composition
-//! without rewriting the field (`s9-ime-note.md` §2, `s9-t2-0-api.md`).
+//! [`PlainLine`] and [`kui_text::edit::EditBehavior::NATIVE`], so `T2` adds IME
+//! composition without rewriting the field (`s9-ime-note.md` §2,
+//! `s9-t2-0-api.md`).
 //!
 //! # Architecture
 //!
 //! - **Window-scoped editing state ([`FieldState`] / [`FieldValue`]):** text,
-//!   caret/selection (`EditBuffer`), and horizontal scroll offset (`scroll_x`)
-//!   live in a [`kui_core::state!`] cell inside the app's state struct (or as
-//!   its own `StateId<FieldState>`), so forms with multiple fields can read,
-//!   validate, and clear them in submit actions and fresh builds match
-//!   incremental builds byte-for-byte.
+//!   caret/selection (`EditBuffer`), and requested horizontal scroll offset
+//!   (`scroll_x`) live in a [`kui_core::state!`] cell inside the app's state
+//!   struct (or as its own `StateId<FieldState>`), so forms with multiple
+//!   fields can read, validate, and clear them in submit actions and fresh
+//!   builds match incremental builds byte-for-byte. Cross-lane layout and
+//!   clamped scroll values (`Place -> Props` and `Paint -> Props`) travel
+//!   through private tracked `Local` cells on [`FieldState`], keeping
+//!   `Frame::deferred == 0`.
 //! - **Size boundary (`soft-rubber-translation.md` §6):** [`TextFieldBody::measure`]
 //!   depends only on constraints, `Part::Bay` layout insets/min, optional
 //!   preferred [`TextField::width`], and the declared style's single-line
@@ -26,18 +30,24 @@
 //!   non-blinking caret paint inside `PaintCx::group(inner_row, ...)` clipped
 //!   to the field's inner content rect and horizontally scrolled by
 //!   `RowKind::Scroll` (whole-device-pixel snapped).
+//! - **Cached `O(n)` caret stops:** caret stops and UTF-8 byte offsets are
+//!   computed in one linear pass via [`ShapedText::caret_stops`] and cached on
+//!   [`TextFieldBody`] by `(Arc<ShapedText>, scale.to_bits())` (`Arc::ptr_eq`),
+//!   so `Paint` reuses the event pass's stops and caret/focus/hover/drag moves
+//!   compute zero stop passes.
 //! - **Zero literal colours:** every quad and glyph resolves through
 //!   [`crate::Look`] palette [`Token`]s.
 
 use std::fmt;
 use std::marker::PhantomData;
+use std::sync::Arc;
 
 use kui_core::cells::Local;
 use kui_core::input::{
     Button as PointerButton, CursorIcon, Event, Handled, Key, Modifiers, NamedKey, Point,
     text_command,
 };
-use kui_core::layout::{Align2, EdgeInsets, Size};
+use kui_core::layout::{Align2, EdgeInsets, Size, snap};
 use kui_core::node::{LaneBits, MountSpec, NodeFlags, NodeKind, RecordReserve, SegmentSpec};
 use kui_core::paint::CornerRadii;
 use kui_core::phase::{
@@ -45,9 +55,8 @@ use kui_core::phase::{
     State as CoreState, StateCx, StateId, lane,
 };
 use kui_records::{KindId, RowIndex, RowKind, RowLocal};
-use kui_text::edit::{Applied, Edit, EditBehavior, EditBuffer, PlainLine, Selection};
-use kui_text::{StyleId, TextEngine};
-use kui_types::Utf16Range;
+use kui_text::edit::{Applied, Edit, EditBuffer, PlainLine, Selection};
+use kui_text::{ShapedText, StyleId, TextEngine, TextOverflow};
 
 use crate::feel::{
     self, Finish, Layer, Layout, Part, PartDraw, Press, Recipe, State, StateLook, Transition,
@@ -204,13 +213,10 @@ impl FieldValue {
     /// `capacity` does not reallocate.
     #[must_use]
     pub fn with_capacity(capacity: usize) -> Self {
-        let mut value = Self::new();
-        if capacity > 0 {
-            let pad = " ".repeat(capacity);
-            let _ = value.buffer.apply(Edit::SetText(&pad), &PlainLine);
-            let _ = value.buffer.apply(Edit::SetText(""), &PlainLine);
+        Self {
+            buffer: EditBuffer::with_capacity(capacity, true),
+            scroll_x: 0.0,
         }
-        value
     }
 
     /// The current UTF-8 text.
@@ -243,7 +249,10 @@ impl FieldValue {
         self.buffer.selected_text()
     }
 
-    /// Current horizontal scroll offset in logical points (`>= 0.0`).
+    /// Requested horizontal scroll offset in logical points (`>= 0.0`).
+    ///
+    /// For the clamped offset last drawn onto the inner scroll row, see
+    /// [`FieldState::shown_scroll`].
     #[must_use]
     pub const fn scroll_x(&self) -> f32 {
         self.scroll_x
@@ -259,22 +268,6 @@ impl FieldValue {
     #[must_use]
     pub const fn buffer(&self) -> &EditBuffer {
         &self.buffer
-    }
-
-    /// Mutable access to the underlying [`EditBuffer`].
-    pub const fn buffer_mut(&mut self) -> &mut EditBuffer {
-        &mut self.buffer
-    }
-
-    /// Platform editing behaviour on the underlying [`EditBuffer`].
-    #[must_use]
-    pub const fn behavior(&self) -> EditBehavior {
-        self.buffer.behavior()
-    }
-
-    /// Override the platform editing behaviour on the underlying [`EditBuffer`].
-    pub const fn set_behavior(&mut self, behavior: EditBehavior) {
-        self.buffer.set_behavior(behavior);
     }
 
     /// Apply an [`Edit`] against [`PlainLine`].
@@ -301,20 +294,42 @@ impl FieldValue {
     }
 }
 
+/// What `Place` last laid out for one [`TextField`]: committed box size and
+/// device scale. Carried in a private tracked cell on [`FieldState`] and read
+/// solely by `Props`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct FieldPlacement {
+    size: Size,
+    scale: f32,
+}
+
+impl Default for FieldPlacement {
+    fn default() -> Self {
+        Self {
+            size: Size::ZERO,
+            scale: 1.0,
+        }
+    }
+}
+
 kui_core::state! {
     /// Window-scoped editing state for one [`TextField`].
     ///
-    /// Embed directly inside an app's `state!` struct (nested `state!` structs
-    /// are `Tracked`) so multi-field forms can read, validate, and clear fields
-    /// in actions, or insert standalone with `lease.insert_state(FieldState::new)`.
+    /// One [`FieldState`] belongs to one mounted [`TextField`]: mounting two
+    /// fields against the same state overwrites each other's layout and scroll
+    /// cells. Embed directly inside an app's `state!` struct (nested `state!`
+    /// structs are `Tracked`) so multi-field forms can read, validate, and
+    /// clear fields in actions, or insert standalone with
+    /// `lease.insert_state(FieldState::new)`.
     pub struct FieldState {
-        /// Text, selection, and horizontal scroll offset.
+        /// Text, selection, and requested horizontal scroll offset.
         pub value: Local<FieldValue>,
-        /// Private layout-sync tick written by `Place` only when the field's
-        /// committed size or device scale changes, and read solely by `Props`,
-        /// so resizing/rescaling updates the inner clip row in the same frame
-        /// even when `Build` also reads `value`.
-        row_sync: Local<u64>,
+        /// Committed box size and device scale written by `Place` and read
+        /// solely by `Props`.
+        placement: Local<FieldPlacement>,
+        /// Effective clamped horizontal scroll offset written by `Paint` and
+        /// read solely by `Props`.
+        shown_scroll: Local<f32>,
     }
 }
 
@@ -324,7 +339,8 @@ impl FieldState {
     pub fn new<S: Send + 'static>(cx: &mut StateCx<'_, S>) -> Self {
         Self {
             value: cx.local(FieldValue::new()),
-            row_sync: cx.local(0),
+            placement: cx.local(FieldPlacement::default()),
+            shown_scroll: cx.local(0.0),
         }
     }
 
@@ -333,7 +349,8 @@ impl FieldState {
     pub fn with_text<S: Send + 'static>(cx: &mut StateCx<'_, S>, text: &str) -> Self {
         Self {
             value: cx.local(FieldValue::with_text(text)),
-            row_sync: cx.local(0),
+            placement: cx.local(FieldPlacement::default()),
+            shown_scroll: cx.local(0.0),
         }
     }
 
@@ -343,7 +360,8 @@ impl FieldState {
     pub fn with_capacity<S: Send + 'static>(cx: &mut StateCx<'_, S>, capacity: usize) -> Self {
         Self {
             value: cx.local(FieldValue::with_capacity(capacity)),
-            row_sync: cx.local(0),
+            placement: cx.local(FieldPlacement::default()),
+            shown_scroll: cx.local(0.0),
         }
     }
 
@@ -365,15 +383,39 @@ impl FieldState {
         self.value.get(lease).text()
     }
 
-    /// Programmatically replace the field's text via [`Edit::SetText`], marking
-    /// readers only if text, selection, or scroll changed.
-    pub fn set_text(&mut self, marks: &mut Marks, text: &str) -> Applied {
-        self.value.edit(marks, |v| v.set_text(text))
+    /// The clamped horizontal scroll offset as last drawn onto the inner scroll
+    /// row (zero before the first frame).
+    #[must_use]
+    pub const fn shown_scroll(&self, lease: &Lease<'_>) -> f32 {
+        *self.shown_scroll.get(lease)
     }
 
-    /// Programmatically clear the field's text, selection, and scroll offset.
+    /// Programmatically replace the field's text via [`Edit::SetText`], marking
+    /// readers only if text, selection, marked composition, or scroll changed.
+    pub fn set_text(&mut self, marks: &mut Marks, text: &str) -> Applied {
+        self.value.edit_if(marks, |v| {
+            let before_scroll = canonical_scroll(v.scroll_x).to_bits();
+            let applied = v.set_text(text);
+            let changed = applied.text
+                || applied.selection
+                || applied.marked
+                || canonical_scroll(v.scroll_x).to_bits() != before_scroll;
+            (applied, changed)
+        })
+    }
+
+    /// Programmatically clear the field's text, selection, and scroll offset,
+    /// marking readers only if anything changed.
     pub fn clear(&mut self, marks: &mut Marks) -> Applied {
-        self.value.edit(marks, FieldValue::clear)
+        self.value.edit_if(marks, |v| {
+            let before_scroll = canonical_scroll(v.scroll_x).to_bits();
+            let applied = v.clear();
+            let changed = applied.text
+                || applied.selection
+                || applied.marked
+                || canonical_scroll(v.scroll_x).to_bits() != before_scroll;
+            (applied, changed)
+        })
     }
 
     /// Mutate the underlying [`FieldValue`] in place and mark readers.
@@ -441,10 +483,53 @@ impl<S> fmt::Debug for FieldLens<S> {
     }
 }
 
+mod sealed {
+    use super::{
+        CoreState, FieldLens, FieldPlacement, FieldState, PaintCx, PlaceCx, Size, StateId,
+    };
+
+    pub trait FieldSourceSealed {
+        fn set_placement(&self, cx: &mut PlaceCx<'_>, size: Size, scale: f32);
+        fn set_shown_scroll(&self, cx: &mut PaintCx<'_>, scroll_x: f32);
+    }
+
+    impl FieldSourceSealed for StateId<FieldState> {
+        fn set_placement(&self, cx: &mut PlaceCx<'_>, size: Size, scale: f32) {
+            let next = FieldPlacement { size, scale };
+            cx.update(*self, move |field, marks| {
+                field.placement.set(marks, next);
+            });
+        }
+
+        fn set_shown_scroll(&self, cx: &mut PaintCx<'_>, scroll_x: f32) {
+            cx.update(*self, move |field, marks| {
+                field.shown_scroll.set(marks, scroll_x);
+            });
+        }
+    }
+
+    impl<S: CoreState> FieldSourceSealed for FieldLens<S> {
+        fn set_placement(&self, cx: &mut PlaceCx<'_>, size: Size, scale: f32) {
+            let next = FieldPlacement { size, scale };
+            let get_mut = self.get_mut;
+            cx.update(self.state, move |state, marks| {
+                get_mut(state).placement.set(marks, next);
+            });
+        }
+
+        fn set_shown_scroll(&self, cx: &mut PaintCx<'_>, scroll_x: f32) {
+            let get_mut = self.get_mut;
+            cx.update(self.state, move |state, marks| {
+                get_mut(state).shown_scroll.set(marks, scroll_x);
+            });
+        }
+    }
+}
+
 /// How a [`TextField`] reaches its window-scoped [`FieldState`]: either a
 /// standalone [`StateId<FieldState>`] or a [`FieldLens<S>`] inside a shared
 /// form state.
-pub trait FieldSource: Copy + PartialEq + Send + 'static {
+pub trait FieldSource: sealed::FieldSourceSealed + Copy + PartialEq + Send + 'static {
     /// Tracked read of the field's [`FieldState`] in lane `L`.
     fn read<'f, L: lane::Lane>(&self, rd: &Rd<'f, L>) -> &'f FieldState;
 
@@ -457,10 +542,6 @@ pub trait FieldSource: Copy + PartialEq + Send + 'static {
         lease: &mut Lease<'_>,
         write: impl FnOnce(&mut FieldState, &mut Marks) -> R,
     ) -> Option<R>;
-
-    /// Queue a layout-sync bump from `Place` so `Props` refreshes the inner
-    /// clip row in the same frame after a resize or scale change.
-    fn bump_row_sync(&self, cx: &mut PlaceCx<'_>);
 }
 
 impl FieldSource for StateId<FieldState> {
@@ -478,12 +559,6 @@ impl FieldSource for StateId<FieldState> {
         write: impl FnOnce(&mut FieldState, &mut Marks) -> R,
     ) -> Option<R> {
         lease.update(*self, write)
-    }
-
-    fn bump_row_sync(&self, cx: &mut PlaceCx<'_>) {
-        cx.update(*self, |field, marks| {
-            field.row_sync.edit(marks, |n| *n = n.wrapping_add(1));
-        });
     }
 }
 
@@ -504,15 +579,6 @@ impl<S: CoreState> FieldSource for FieldLens<S> {
         let get_mut = self.get_mut;
         lease.update(self.state, |state, marks| write(get_mut(state), marks))
     }
-
-    fn bump_row_sync(&self, cx: &mut PlaceCx<'_>) {
-        let get_mut = self.get_mut;
-        cx.update(self.state, move |state, marks| {
-            get_mut(state)
-                .row_sync
-                .edit(marks, |n| *n = n.wrapping_add(1));
-        });
-    }
 }
 
 /// A themed single-line Latin text input field (`W3a`).
@@ -521,8 +587,9 @@ impl<S: CoreState> FieldSource for FieldLens<S> {
 /// [`TextField::of`] (a [`FieldState`] field inside an app form's `state!`
 /// struct). `style` must be a single-line, non-ellipsized declared [`StyleId`]
 /// (`TextStyle::default().max_lines(1)`, keeping the default
-/// [`kui_text::TextOverflow::Clip`] rather than `.single_line()` which enables
-/// ellipsis truncation).
+/// [`TextOverflow::Clip`] rather than `.single_line()` which enables ellipsis
+/// truncation); this contract is enforced in both debug and release builds when
+/// the field measures.
 ///
 /// ```
 /// use kui_core::phase::{Config, Phases};
@@ -702,11 +769,7 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Widget
             dragging: false,
             focused: false,
             taken: false,
-            has_placed: false,
-            placed_size: Size::ZERO,
-            placed_scale: 1.0,
-            resolved_scroll_x: 0.0,
-            stops: Vec::new(),
+            stops_cache: CaretStopCache::new(),
             scratch_text: String::new(),
             marker: PhantomData,
         }
@@ -715,22 +778,184 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Widget
 
 type FieldMarker<Src, OnChg, OnSub> = PhantomData<fn() -> (Src, OnChg, OnSub)>;
 
-/// [`TextField`]'s body: transient pointer/focus state, last placed box/scale
-/// for `Props` row emission, and reusable caret-stop scratch (`0` steady allocs).
+/// Per-body cache of `(stop_px, byte_offset)` pairs keyed by
+/// `(Arc<ShapedText>, scale.to_bits())` via [`Arc::ptr_eq`], reusing `Vec`
+/// capacity across shapes so `Paint` reuses `event`'s stops and unchanged-text
+/// interactions perform `0` stop passes and `0` `Arc::clone`s.
+struct CaretStopCache {
+    of: Option<(Arc<ShapedText>, u32)>,
+    text_w: f32,
+    line_h: f32,
+    monotone: bool,
+    stops: Vec<f32>,
+    bytes: Vec<u32>,
+    recomputes: u64,
+}
+
+impl CaretStopCache {
+    const fn new() -> Self {
+        Self {
+            of: None,
+            text_w: 0.0,
+            line_h: 0.0,
+            monotone: true,
+            stops: Vec::new(),
+            bytes: Vec::new(),
+            recomputes: 0,
+        }
+    }
+
+    fn reset_empty(&mut self) {
+        self.of = None;
+        self.text_w = 0.0;
+        self.monotone = true;
+        self.stops.clear();
+        self.stops.push(0.0);
+        self.bytes.clear();
+        self.bytes.push(0);
+    }
+
+    /// Ensure `stops` and `bytes` hold the caret stops for `(text, style, scale)`,
+    /// returning `(text_width_pt, line_height_pt)`. Skips recomputation (and
+    /// skips `Arc::clone`) whenever `engine.shape` returns the cached shape at
+    /// the same scale.
+    fn ensure(
+        &mut self,
+        engine: &mut TextEngine,
+        text: &str,
+        style: StyleId,
+        scale: f32,
+    ) -> (f32, f32) {
+        if text.is_empty() {
+            let line_h = engine
+                .line_box(style, scale)
+                .map_or(0.0, |line| line.height / scale);
+            if self.of.is_some() || self.stops.len() != 1 || self.bytes.len() != 1 {
+                self.reset_empty();
+            }
+            self.line_h = line_h;
+            return (0.0, line_h);
+        }
+
+        let scale_bits = scale.to_bits();
+        let Some(shaped) = engine.shape(text, style, None, scale) else {
+            let line_h = engine
+                .line_box(style, scale)
+                .map_or(0.0, |line| line.height / scale);
+            self.reset_empty();
+            self.line_h = line_h;
+            return (0.0, line_h);
+        };
+
+        if let Some((cached, cached_scale)) = &self.of
+            && *cached_scale == scale_bits
+            && Arc::ptr_eq(cached, shaped)
+        {
+            return (self.text_w, self.line_h);
+        }
+
+        if self.stops.capacity() <= text.len() {
+            let target = (text.len() + 1)
+                .next_power_of_two()
+                .max(DEFAULT_FIELD_RESERVE as usize + 1);
+            self.stops.reserve(target - self.stops.len());
+            self.bytes.reserve(target - self.bytes.len());
+        }
+        shaped.caret_stops(text, &mut self.stops, &mut self.bytes);
+        if self.stops.is_empty() || self.bytes.len() != self.stops.len() {
+            self.stops.clear();
+            self.stops.push(0.0);
+            self.bytes.clear();
+            self.bytes.push(0);
+        }
+        let last_stop = self.stops.last().copied().unwrap_or(0.0);
+        let text_w = shaped.size().width.max(last_stop) / scale;
+        let shaped_arc = Arc::clone(shaped);
+        let line_h = engine
+            .line_box(style, scale)
+            .map_or(0.0, |line| line.height / scale);
+
+        self.monotone = self.stops.windows(2).all(|w| w[0] <= w[1]);
+        self.text_w = text_w;
+        self.line_h = line_h;
+        self.of = Some((shaped_arc, scale_bits));
+        self.recomputes = self.recomputes.wrapping_add(1);
+        (text_w, line_h)
+    }
+
+    /// Device-pixel x coordinate of UTF-8 byte offset `target_byte`: `O(1)` for
+    /// pure-ASCII text, `O(log n)` binary search for multi-byte UTF-8.
+    fn stop_px_for_byte(&self, target_byte: usize) -> f32 {
+        if self.stops.is_empty() || self.bytes.is_empty() {
+            return 0.0;
+        }
+        let target = u32::try_from(target_byte).unwrap_or(u32::MAX);
+        let idx = if self.bytes.last().copied().unwrap_or(0) as usize + 1 == self.bytes.len() {
+            (target as usize).min(self.stops.len() - 1)
+        } else {
+            match self.bytes.binary_search(&target) {
+                Ok(i) => i,
+                Err(i) => i.saturating_sub(1),
+            }
+        };
+        self.stops
+            .get(idx)
+            .or_else(|| self.stops.last())
+            .copied()
+            .unwrap_or(0.0)
+    }
+
+    /// Nearest extended-grapheme byte offset to `target_px` (device pixels):
+    /// `O(log n)` binary search on monotone LTR lines.
+    fn byte_for_stop_px(&self, target_px: f32) -> usize {
+        if self.stops.is_empty() || self.bytes.is_empty() {
+            return 0;
+        }
+        let best_idx = if self.monotone {
+            let hi = self.stops.partition_point(|&x| x < target_px);
+            if hi == 0 {
+                0
+            } else if hi >= self.stops.len() {
+                self.stops.len() - 1
+            } else if (target_px - self.stops[hi - 1]).abs() <= (self.stops[hi] - target_px).abs() {
+                let mut i = hi - 1;
+                while i > 0 && self.stops[i - 1].to_bits() == self.stops[i].to_bits() {
+                    i -= 1;
+                }
+                i
+            } else {
+                hi
+            }
+        } else {
+            let mut best = 0usize;
+            let mut best_dist = f32::INFINITY;
+            for (idx, &x) in self.stops.iter().enumerate() {
+                let dist = (x - target_px).abs();
+                if dist < best_dist {
+                    best_dist = dist;
+                    best = idx;
+                }
+            }
+            best
+        };
+        self.bytes
+            .get(best_idx)
+            .or_else(|| self.bytes.last())
+            .copied()
+            .unwrap_or(0) as usize
+    }
+}
+
+/// [`TextField`]'s body: transient pointer/focus state and cached caret stops
+/// (`0` steady allocations; cross-lane layout and scroll values live in
+/// [`FieldState`]).
 pub struct TextFieldBody<Src, OnChg = (), OnSub = ()> {
     over: bool,
     dragging: bool,
     focused: bool,
     /// Disabled, it took a primary down and swallows the matching up.
     taken: bool,
-    has_placed: bool,
-    placed_size: Size,
-    placed_scale: f32,
-    /// Effective clamped scroll offset computed in `Paint` (or `event`) for
-    /// `Props` to emit onto `inner_row`.
-    resolved_scroll_x: f32,
-    /// Reusable device-pixel caret stops scratch (`TextEngine::caret_stops`).
-    stops: Vec<f32>,
+    stops_cache: CaretStopCache,
     /// Reusable text scratch for disjoint borrow of state & `TextEngine` in
     /// `event` (allocates at most on growth, `0` allocs on steady frames).
     scratch_text: String,
@@ -744,22 +969,12 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
         self.focused
     }
 
-    /// Whether the pointer is currently over this field.
+    /// Number of caret-stop passes computed by this body so far (increments
+    /// once when a new `(ShapedText, scale)` is observed, and `0` on reused
+    /// `Paint`, arrow, focus, hover, or drag-move passes).
     #[must_use]
-    pub const fn is_over(&self) -> bool {
-        self.over
-    }
-
-    /// Whether a pointer drag-selection is in progress.
-    #[must_use]
-    pub const fn is_dragging(&self) -> bool {
-        self.dragging
-    }
-
-    /// The resolved horizontal scroll offset written to the inner scroll row.
-    #[must_use]
-    pub const fn scroll_x(&self) -> f32 {
-        self.resolved_scroll_x
+    pub const fn stop_recomputes(&self) -> u64 {
+        self.stops_cache.recomputes
     }
 
     const fn visual_state(&self, enabled: bool) -> State {
@@ -772,39 +987,9 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
         }
     }
 
-    /// Fill `self.stops` with device-pixel caret stops for `text` in `style`
-    /// at `scale`, returning `(text_width_pt, line_height_pt)`.
-    fn measure_stops(
-        &mut self,
-        engine: &mut TextEngine,
-        text: &str,
-        style: StyleId,
-        scale: f32,
-    ) -> (f32, f32) {
-        self.stops.clear();
-        let line_h = engine
-            .line_box(style, scale)
-            .map_or(0.0, |line| line.height / scale);
-        if text.is_empty() {
-            self.stops.push(0.0);
-            return (0.0, line_h);
-        }
-        let Some(shaped) = engine.shape(text, style, None, scale).cloned() else {
-            self.stops.push(0.0);
-            return (0.0, line_h);
-        };
-        engine.caret_stops(&shaped, text, &mut self.stops);
-        if self.stops.is_empty() {
-            self.stops.push(0.0);
-        }
-        let last_stop = self.stops.last().copied().unwrap_or(0.0);
-        let text_w = shaped.size().width.max(last_stop) / scale;
-        (text_w, line_h)
-    }
-
-    /// Apply `edit` to `source`, recompute horizontal auto-scroll against the
-    /// live text engine, and return `Applied`. Skips marking the cell when a
-    /// known boundary no-op changes nothing.
+    /// Apply `edit` to `source`, marking `FieldState::value` only if the buffer
+    /// actually changed, and recompute horizontal auto-scroll against the live
+    /// text engine.
     fn apply_edit_and_scroll(
         &mut self,
         cx: &mut EventCx<'_>,
@@ -816,16 +1001,6 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
     where
         Src: FieldSource,
     {
-        // Fast no-op checks so boundary moves/deletes at ends avoid dirtying
-        // Paint/Props unnecessarily.
-        {
-            let lease = cx.lease();
-            if let Some(state) = source.get(lease)
-                && is_known_noop(state.get(lease).buffer(), edit)
-            {
-                return Applied::default();
-            }
-        }
         let size = cx.size();
         let scale = cx.lease().scale();
         let [clip_x0, _, clip_x1, _] = inner_clip_rect(size, insets, scale);
@@ -833,7 +1008,15 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
 
         let applied = source
             .update(cx.lease(), |field, marks| {
-                field.value.edit(marks, |v| v.apply(edit))
+                field.value.edit_if(marks, |v| {
+                    let before_scroll = canonical_scroll(v.scroll_x).to_bits();
+                    let applied = v.apply(edit);
+                    let changed = applied.text
+                        || applied.selection
+                        || applied.marked
+                        || canonical_scroll(v.scroll_x).to_bits() != before_scroll;
+                    (applied, changed)
+                })
             })
             .unwrap_or_default();
 
@@ -855,24 +1038,25 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
     ) where
         Src: FieldSource,
     {
-        let Some(new_scroll) = self.compute_scroll_from_lease(lease, source, style, inner_w, scale)
+        let Some((text_w, sel, old_scroll)) =
+            self.ensure_stops_from_lease(lease, source, style, scale)
         else {
             return;
         };
-        self.resolved_scroll_x = new_scroll;
-        let current = source.get(lease).map(|s| s.get(lease).scroll_x);
-        if current.is_some_and(|old| old.to_bits() != new_scroll.to_bits()) {
+        let caret_x = self.stops_cache.stop_px_for_byte(sel.head) / scale;
+        let new_scroll = keep_caret_visible(old_scroll, caret_x, text_w, inner_w);
+        if old_scroll.to_bits() != new_scroll.to_bits() {
             let _ = source.update(lease, |field, marks| {
                 field.value.edit(marks, |v| v.set_scroll_x(new_scroll));
             });
         }
     }
 
-    /// Populate `self.stops` from `source`'s current text via `lease`'s text
-    /// engine (copying bytes into reusable `self.scratch_text` so state and
-    /// engine borrows stay disjoint with `0` warm allocations). Returns
-    /// `(text_width_pt, old_selection, old_scroll_x)`.
-    fn measure_stops_from_lease(
+    /// Refresh `self.stops_cache` from `source`'s current text via `lease`'s
+    /// text engine (copying bytes into reusable `self.scratch_text` so state
+    /// and engine borrows stay disjoint with `0` warm allocations). Returns
+    /// `(text_width_pt, selection, scroll_x)`.
+    fn ensure_stops_from_lease(
         &mut self,
         lease: &mut Lease<'_>,
         source: Src,
@@ -886,61 +1070,29 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
             let state = source.get(lease)?;
             let val = state.get(lease);
             self.scratch_text.clear();
-            self.scratch_text.push_str(val.text());
+            let text = val.text();
+            if self.scratch_text.capacity() < text.len() {
+                let target = text
+                    .len()
+                    .next_power_of_two()
+                    .max(DEFAULT_FIELD_RESERVE as usize);
+                self.scratch_text.reserve(target);
+            }
+            self.scratch_text.push_str(text);
             (val.selection(), val.scroll_x())
         };
-        if self.scratch_text.is_empty() {
-            self.stops.clear();
-            self.stops.push(0.0);
-            return Some((0.0, sel, old_scroll));
-        }
         let text_w = match lease.text_mut() {
             Some(engine) => {
-                self.stops.clear();
-                let Some(shaped) = engine
-                    .shape(&self.scratch_text, style, None, scale)
-                    .cloned()
-                else {
-                    self.stops.push(0.0);
-                    return Some((0.0, sel, old_scroll));
-                };
-                engine.caret_stops(&shaped, &self.scratch_text, &mut self.stops);
-                if self.stops.is_empty() {
-                    self.stops.push(0.0);
-                }
-                let last_stop = self.stops.last().copied().unwrap_or(0.0);
-                shaped.size().width.max(last_stop) / scale
+                self.stops_cache
+                    .ensure(engine, &self.scratch_text, style, scale)
+                    .0
             }
             None => {
-                self.stops.clear();
-                self.stops.push(0.0);
+                self.stops_cache.reset_empty();
                 0.0
             }
         };
         Some((text_w, sel, old_scroll))
-    }
-
-    /// Compute the clamped auto-scrolled `scroll_x` using `lease`'s text
-    /// engine without mutating state.
-    fn compute_scroll_from_lease(
-        &mut self,
-        lease: &mut Lease<'_>,
-        source: Src,
-        style: StyleId,
-        inner_w: f32,
-        scale: f32,
-    ) -> Option<f32>
-    where
-        Src: FieldSource,
-    {
-        let (text_w, sel, old_scroll) =
-            self.measure_stops_from_lease(lease, source, style, scale)?;
-        let caret_x = {
-            let state = source.get(lease)?;
-            let val = state.get(lease);
-            stop_px_for_byte(val.buffer(), &self.stops, sel.head) / scale
-        };
-        Some(keep_caret_visible(old_scroll, caret_x, text_w, inner_w))
     }
 
     /// Map pointer x coordinate `at_x` (field-local logical points) to the
@@ -966,28 +1118,22 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
         let [clip_x0, _, clip_x1, _] = inner_clip_rect(size, insets, scale);
         let inner_w = (clip_x1 - clip_x0).max(0.0);
         let Some((text_w, sel, old_scroll)) =
-            self.measure_stops_from_lease(lease, source, style, scale)
+            self.ensure_stops_from_lease(lease, source, style, scale)
         else {
             return;
         };
-        let Some((new_sel, new_scroll)) = source.get(lease).map(|state| {
-            let val = state.get(lease);
-            let cur_caret_x = stop_px_for_byte(val.buffer(), &self.stops, sel.head) / scale;
-            let eff_scroll = keep_caret_visible(old_scroll, cur_caret_x, text_w, inner_w);
-            let local_x = (at_x - clip_x0 + eff_scroll).max(0.0);
-            let byte = byte_for_stop_px(val.buffer(), &self.stops, local_x * scale);
-            let (anchor, head) = if extend {
-                (sel.anchor, byte)
-            } else {
-                (byte, byte)
-            };
-            let new_caret_x = stop_px_for_byte(val.buffer(), &self.stops, head) / scale;
-            let new_scroll = keep_caret_visible(eff_scroll, new_caret_x, text_w, inner_w);
-            (Selection { anchor, head }, new_scroll)
-        }) else {
-            return;
+        let cur_caret_x = self.stops_cache.stop_px_for_byte(sel.head) / scale;
+        let eff_scroll = keep_caret_visible(old_scroll, cur_caret_x, text_w, inner_w);
+        let local_x = (at_x - clip_x0 + eff_scroll).max(0.0);
+        let byte = self.stops_cache.byte_for_stop_px(local_x * scale);
+        let (anchor, head) = if extend {
+            (sel.anchor, byte)
+        } else {
+            (byte, byte)
         };
-        self.resolved_scroll_x = new_scroll;
+        let new_sel = Selection { anchor, head };
+        let new_caret_x = self.stops_cache.stop_px_for_byte(head) / scale;
+        let new_scroll = keep_caret_visible(eff_scroll, new_caret_x, text_w, inner_w);
         if new_sel != sel || new_scroll.to_bits() != old_scroll.to_bits() {
             let _ = source.update(lease, |field, marks| {
                 field.value.edit(marks, |v| {
@@ -1065,7 +1211,7 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
     }
 }
 
-/// Read `Part::Bay`'s layout insets from the active feel via `lease`.
+/// Read the active feel's `Part::Bay` insets untracked for event hit-testing.
 fn bay_insets(lease: &Lease<'_>, look: crate::Look) -> EdgeInsets {
     lease.state(look.scope()).map_or(EdgeInsets::ZERO, |scope| {
         scope
@@ -1076,25 +1222,15 @@ fn bay_insets(lease: &Lease<'_>, look: crate::Look) -> EdgeInsets {
     })
 }
 
-/// Inner content clip rect `[x0, y0, x1, y1]` in field-local logical points,
-/// snapped to whole device pixels so `RowKind::Scroll` clipping is exact at
-/// `1x`, `1.5x`, and `2x`.
+/// Inner content clip rect `[x0, y0, x1, y1]` in node-local logical points,
+/// snapped to whole device pixels so clip edges match painted geometry at `1x`
+/// and `2x`.
 fn inner_clip_rect(size: Size, insets: EdgeInsets, scale: f32) -> [f32; 4] {
-    let x0 = snap(insets.left, scale);
-    let y0 = snap(insets.top, scale);
-    let x1 = snap((size.width - insets.right).max(insets.left), scale).max(x0);
-    let y1 = snap((size.height - insets.bottom).max(insets.top), scale).max(y0);
-    [x0, y0, x1, y1]
-}
-
-/// Round `v` to the nearest whole device pixel (`kui_core::layout::snap`).
-#[inline]
-fn snap(v: f32, scale: f32) -> f32 {
-    if scale > 0.0 && v.is_finite() {
-        (v * scale).round() / scale
-    } else {
-        0.0
-    }
+    let left = snap(insets.left.max(0.0), scale);
+    let top = snap(insets.top.max(0.0), scale);
+    let right = snap((size.width - insets.right.max(0.0)).max(left), scale);
+    let bottom = snap((size.height - insets.bottom.max(0.0)).max(top), scale);
+    [left, top, right, bottom]
 }
 
 /// Canonicalize a scroll offset: finite, `>= 0.0`, and `-0.0` normalized to `+0.0`.
@@ -1139,134 +1275,18 @@ fn resolve_command_edit(
         .and_then(Edit::from_command)
 }
 
-/// Whether `edit` is provably a no-op on `buffer` without mutating it.
-fn is_known_noop(buffer: &EditBuffer, edit: Edit<'_>) -> bool {
-    let text = buffer.text();
-    let sel = buffer.selection();
-    match edit {
-        Edit::SelectAll => sel.anchor == 0 && sel.head == text.len() && buffer.marked().is_none(),
-        Edit::Delete { dir, .. } => {
-            if !sel.is_caret() || buffer.marked().is_some() {
-                return false;
-            }
-            if text.is_empty() {
-                return true;
-            }
-            match dir {
-                kui_core::input::EditDirection::Backward | kui_core::input::EditDirection::Left => {
-                    sel.head == 0
-                }
-                kui_core::input::EditDirection::Forward | kui_core::input::EditDirection::Right => {
-                    sel.head == text.len()
-                }
-            }
-        }
-        Edit::Move { dir, extend, .. } => {
-            if buffer.marked().is_some() {
-                return false;
-            }
-            if !sel.is_caret() && !extend {
-                return false;
-            }
-            match dir {
-                kui_core::input::EditDirection::Backward | kui_core::input::EditDirection::Left => {
-                    sel.head == 0 && (extend || sel.anchor == 0)
-                }
-                kui_core::input::EditDirection::Forward | kui_core::input::EditDirection::Right => {
-                    sel.head == text.len() && (extend || sel.anchor == text.len())
-                }
-            }
-        }
-        Edit::Insert { text: ins, replace } => {
-            ins.is_empty() && replace.is_none() && sel.is_caret() && buffer.marked().is_none()
-        }
-        _ => false,
-    }
-}
-
-/// Walk extended grapheme boundaries of `buffer`, calling `visit(stop_idx, byte)`
-/// in exact 1-to-1 correspondence with `TextEngine::caret_stops`.
-fn for_each_grapheme_boundary(buffer: &EditBuffer, mut visit: impl FnMut(usize, usize)) {
-    let text = buffer.text();
-    let total_utf16 = buffer.utf16_len();
-    visit(0, 0);
-    let mut stop = 1usize;
-    let mut byte = 0usize;
-    let mut utf16 = 0usize;
-    while byte < text.len() {
-        let cur_u = u32::try_from(utf16).unwrap_or(u32::MAX);
-        let next_u = u32::try_from(utf16.saturating_add(1).min(total_utf16)).unwrap_or(u32::MAX);
-        let range = buffer.byte_range(Utf16Range::new(cur_u, next_u));
-        let next_byte = range.end.max(byte + 1).min(text.len());
-        utf16 += text[byte..next_byte]
-            .chars()
-            .map(char::len_utf16)
-            .sum::<usize>();
-        byte = next_byte;
-        visit(stop, byte);
-        stop += 1;
-    }
-}
-
-/// Device-pixel x coordinate of UTF-8 byte offset `target_byte` in `stops`.
-fn stop_px_for_byte(buffer: &EditBuffer, stops: &[f32], target_byte: usize) -> f32 {
-    let text = buffer.text();
-    if stops.is_empty() || text.is_empty() {
-        return 0.0;
-    }
-    let target = target_byte.min(text.len());
-    if text.is_ascii() && !text.as_bytes().contains(&b'\r') {
-        return stops
-            .get(target)
-            .or_else(|| stops.last())
-            .copied()
-            .unwrap_or(0.0);
-    }
-    let mut best_idx = 0usize;
-    for_each_grapheme_boundary(buffer, |idx, byte| {
-        if byte <= target {
-            best_idx = idx;
-        }
-    });
-    stops
-        .get(best_idx)
-        .or_else(|| stops.last())
-        .copied()
-        .unwrap_or(0.0)
-}
-
-/// Nearest extended-grapheme byte offset to `target_px` (device pixels).
-fn byte_for_stop_px(buffer: &EditBuffer, stops: &[f32], target_px: f32) -> usize {
-    let text = buffer.text();
-    if stops.is_empty() || text.is_empty() {
-        return 0;
-    }
-    let mut best_idx = 0usize;
-    let mut best_dist = f32::INFINITY;
-    for (idx, &x) in stops.iter().enumerate() {
-        let dist = (x - target_px).abs();
-        if dist < best_dist {
-            best_dist = dist;
-            best_idx = idx;
-        }
-    }
-    if text.is_ascii() && !text.as_bytes().contains(&b'\r') {
-        return best_idx.min(text.len());
-    }
-    let mut found_byte = text.len();
-    for_each_grapheme_boundary(buffer, |idx, byte| {
-        if idx == best_idx {
-            found_byte = byte;
-        }
-    });
-    found_byte
-}
-
 impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Body
     for TextFieldBody<Src, OnChg, OnSub>
 {
     fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
         let field = rd.widget::<TextField<Src, OnChg, OnSub>>();
+        assert!(
+            cx.text_style(field.style).is_none_or(|s| {
+                s.shape.max_lines == 1 && s.shape.overflow != TextOverflow::Ellipsis
+            }),
+            "TextField requires a single-line non-ellipsized StyleId \
+             (`TextStyle::default().max_lines(1)` with `TextOverflow::Clip`, not `.single_line()`)"
+        );
         let layout = field.look.read(rd).layout(rd, Part::Bay);
         let insets = layout.insets;
         // Size boundary: measure only the style's empty single-line box —
@@ -1294,16 +1314,7 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Body
 
     fn place(&mut self, rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
         let field = rd.widget::<TextField<Src, OnChg, OnSub>>();
-        let size = cx.size();
-        let scale = cx.scale();
-        let changed = self.has_placed
-            && (self.placed_size != size || self.placed_scale.to_bits() != scale.to_bits());
-        self.has_placed = true;
-        self.placed_size = size;
-        self.placed_scale = scale;
-        if changed {
-            field.source.bump_row_sync(cx);
-        }
+        field.source.set_placement(cx, cx.size(), cx.scale());
     }
 
     fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
@@ -1332,37 +1343,26 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Body
         let inner_h = (bottom - top).max(0.0);
         if inner_w <= 0.0 || inner_h <= 0.0 {
             if !cx.is_recheck() {
-                self.resolved_scroll_x = 0.0;
+                field.source.set_shown_scroll(cx, 0.0);
             }
             return;
         }
 
         let text = value.text();
         let selection = value.selection();
-        let (text_w, line_h) = match cx.text_engine_mut() {
-            Some(engine) => {
-                debug_assert!(
-                    engine.text_style(field.style).is_none_or(|s| {
-                        s.shape.max_lines == 1
-                            && s.shape.overflow != kui_text::TextOverflow::Ellipsis
-                    }),
-                    "TextField requires a single-line non-ellipsized StyleId \
-                     (`TextStyle::default().max_lines(1)` with `TextOverflow::Clip`, not `.single_line()`)"
-                );
-                self.measure_stops(engine, text, field.style, scale)
-            }
+        let (text_w, line_h) = match cx.text_mut() {
+            Some(engine) => self.stops_cache.ensure(engine, text, field.style, scale),
             None => {
-                self.stops.clear();
-                self.stops.push(0.0);
+                self.stops_cache.reset_empty();
                 (0.0, inner_h)
             }
         };
 
-        let caret_dev = stop_px_for_byte(value.buffer(), &self.stops, selection.head);
+        let caret_dev = self.stops_cache.stop_px_for_byte(selection.head);
         let caret_pt = caret_dev / scale;
         let eff_scroll_x = keep_caret_visible(value.scroll_x(), caret_pt, text_w, inner_w);
         if !cx.is_recheck() {
-            self.resolved_scroll_x = eff_scroll_x;
+            field.source.set_shown_scroll(cx, eff_scroll_x);
         }
 
         let center_y = top + 0.5 * inner_h;
@@ -1376,8 +1376,8 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Body
 
         let sel_rect = if focused && !selection.is_caret() && !text.is_empty() {
             let range = selection.range();
-            let sx0 = stop_px_for_byte(value.buffer(), &self.stops, range.start) / scale;
-            let sx1 = stop_px_for_byte(value.buffer(), &self.stops, range.end) / scale;
+            let sx0 = self.stops_cache.stop_px_for_byte(range.start) / scale;
+            let sx1 = self.stops_cache.stop_px_for_byte(range.end) / scale;
             let (lo, hi) = if sx0 <= sx1 { (sx0, sx1) } else { (sx1, sx0) };
             (hi > lo).then_some([left + lo, band_top, left + hi, band_bottom])
         } else {
@@ -1440,16 +1440,15 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Body
     fn props(&mut self, rd: &Rd<'_, lane::Props>, cx: &mut PropsCx<'_>) {
         let field = rd.widget::<TextField<Src, OnChg, OnSub>>();
         let state = field.source.read(rd);
-        let _ = state.read(rd);
-        let _ = rd.local(&state.row_sync);
+        let placement = *rd.local(&state.placement);
+        let shown_scroll = *rd.local(&state.shown_scroll);
         let insets = field.look.read(rd).layout(rd, Part::Bay).insets;
         let Some(inner_row) = cx.row(0) else {
             return;
         };
         let parent = cx.origin_row().and_then(|p| RowIndex::new(p.index()).ok());
-        let mut row =
-            RowLocal::new(parent, RowKind::Scroll).with_translation(-self.resolved_scroll_x, 0.0);
-        row.params = inner_clip_rect(self.placed_size, insets, self.placed_scale);
+        let mut row = RowLocal::new(parent, RowKind::Scroll).with_translation(-shown_scroll, 0.0);
+        row.params = inner_clip_rect(placement.size, insets, placement.scale);
         cx.delta().write_row(inner_row, row);
     }
 
@@ -1508,7 +1507,6 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Body
                     self.taken = true;
                     self.dragging = false;
                 } else {
-                    cx.focus();
                     cx.capture();
                     self.dragging = true;
                     self.pointer_select(
@@ -1604,22 +1602,34 @@ mod tests {
     }
 
     #[test]
-    fn grapheme_boundaries_match_ascii_precomposed_and_combining_marks() {
-        for (sample, expected) in [
-            ("", vec![0]),
-            ("abc", vec![0, 1, 2, 3]),
-            ("café", vec![0, 1, 2, 3, 5]),
-            ("über ß", vec![0, 2, 3, 4, 5, 6, 8]),
-            ("e\u{301}x", vec![0, 3, 4]),
-        ] {
-            let buf = EditBuffer::with_text(sample, true);
-            let mut got = Vec::new();
-            for_each_grapheme_boundary(&buf, |idx, byte| {
-                assert_eq!(idx, got.len());
-                got.push(byte);
-            });
-            assert_eq!(got, expected, "sample={sample:?}");
-        }
+    fn caret_stop_cache_maps_ascii_and_utf8_in_log_time() {
+        let mut cache = CaretStopCache::new();
+        // Pure ASCII: "abc" -> bytes [0, 1, 2, 3]
+        cache.stops = vec![0.0, 10.0, 22.0, 34.0];
+        cache.bytes = vec![0, 1, 2, 3];
+        cache.monotone = true;
+        assert_eq!(cache.stop_px_for_byte(0), 0.0);
+        assert_eq!(cache.stop_px_for_byte(2), 22.0);
+        assert_eq!(cache.stop_px_for_byte(3), 34.0);
+        assert_eq!(cache.byte_for_stop_px(17.0), 2);
+        assert_eq!(cache.byte_for_stop_px(15.0), 1);
+
+        // Multi-byte Latin + combining mark: "café e\u{301}x"
+        // bytes: c(0) a(1) f(2) é(3..5) ' '(5) e\u{301}(6..9) x(9..10)
+        cache.stops = vec![0.0, 8.0, 16.0, 22.0, 30.0, 35.0, 44.0, 52.0];
+        cache.bytes = vec![0, 1, 2, 3, 5, 6, 9, 10];
+        assert_eq!(cache.stop_px_for_byte(3), 22.0);
+        assert_eq!(cache.stop_px_for_byte(5), 30.0);
+        assert_eq!(cache.stop_px_for_byte(6), 35.0);
+        assert_eq!(cache.stop_px_for_byte(9), 44.0);
+        assert_eq!(cache.stop_px_for_byte(10), 52.0);
+        // Byte inside a multi-byte grapheme floors to the grapheme's start.
+        assert_eq!(cache.stop_px_for_byte(4), 22.0);
+        assert_eq!(cache.stop_px_for_byte(7), 35.0);
+        // Pixel hits map back to exact UTF-8 byte offsets.
+        assert_eq!(cache.byte_for_stop_px(29.0), 5);
+        assert_eq!(cache.byte_for_stop_px(43.5), 9);
+        assert_eq!(cache.byte_for_stop_px(99.0), 10);
     }
 
     #[test]

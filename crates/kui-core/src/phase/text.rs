@@ -27,7 +27,7 @@ use kui_text::{
     PrewarmReport, RasterImage, StyleId, TextEngine, TextShaping, TextStyle,
 };
 
-use super::{Config, Lease, PaintCx, Phases};
+use super::{Config, Lease, MeasureCx, PaintCx, Phases};
 use crate::layout::Size;
 use crate::numeric::MAX_NUM_BYTES;
 use crate::paint::SlotStats;
@@ -530,6 +530,15 @@ impl Lease<'_> {
     }
 }
 
+impl MeasureCx<'_> {
+    /// The declared [`TextStyle`] registered under `id`, when [`Config::text`]
+    /// is set and `id` is known.
+    #[must_use]
+    pub fn text_style(&self, id: StyleId) -> Option<&TextStyle> {
+        self.nest.text.as_deref()?.text_style(id)
+    }
+}
+
 impl PaintCx<'_> {
     /// Device pixels per logical unit (the window's current scale).
     pub const fn scale(&self) -> f32 {
@@ -538,7 +547,7 @@ impl PaintCx<'_> {
 
     /// The window's text engine, when [`Config::text`] is set, for querying
     /// cached shapes and caret stops during Paint without re-shaping.
-    pub fn text_engine_mut(&mut self) -> Option<&mut TextEngine> {
+    pub fn text_mut(&mut self) -> Option<&mut TextEngine> {
         self.text.as_deref_mut().map(|wt| &mut wt.engine)
     }
 }
@@ -575,18 +584,21 @@ mod tests {
 
     impl Body for PaintTextProbe {
         fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+            assert_eq!(
+                cx.text_style(self.style).map(|s| s.shape.max_lines),
+                Some(1)
+            );
             cx.text("hi", self.style).size
         }
 
         fn paint(&mut self, _rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
             self.saw_scale = cx.scale();
-            if let Some(engine) = cx.text_engine_mut()
-                && let Some(shaped) = engine
-                    .shape("hi", self.style, None, self.saw_scale)
-                    .cloned()
+            if let Some(engine) = cx.text_mut()
+                && let Some(shaped) = engine.shape("hi", self.style, None, self.saw_scale)
             {
                 let mut stops = Vec::new();
-                engine.caret_stops(&shaped, "hi", &mut stops);
+                let mut bytes = Vec::new();
+                shaped.caret_stops("hi", &mut stops, &mut bytes);
                 self.saw_stops = stops.len();
             }
         }
@@ -621,7 +633,7 @@ mod tests {
     fn lease_and_paint_cx_expose_scale_and_text_engine() {
         let fonts = Arc::new(kui_text::testing::plex_sans());
         let mut declared = DeclaredStyles::new();
-        let style = declared.declare(&TextStyle::default().font_size(14.0).single_line());
+        let style = declared.declare(&TextStyle::default().font_size(14.0).max_lines(1));
         let cfg = Config::default().with_text(TextConfig::new(fonts, declared));
         let mut phases = Phases::new(cfg, || {}, RootProbe { style, child: None });
         phases.set_viewport(300, 120, 2.0);

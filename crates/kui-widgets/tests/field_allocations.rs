@@ -9,9 +9,12 @@
 //! - `0` allocations on warm caret moves, selection changes, Cmd-A, pointer
 //!   click/drag selection, Tab focus moves, horizontal auto-scroll on long
 //!   text, typing/Backspace into pre-reserved `FieldState::with_capacity` on
-//!   already-shaped strings, and warm scheme/palette/feel switches;
-//! - typing a brand-new unseen string stays within single shape-miss budget
-//!   with `Pending::growths() == 0`, `over_reserve == 0`, `chunk_moves == 0`.
+//!   already-shaped strings, warm viewport resize, and warm scheme/palette/feel
+//!   switches;
+//! - typing a brand-new unseen string reports its allocation count and adds
+//!   `0` allocations beyond a twin bare `TextEngine::shape` miss on the same
+//!   string, with `Pending::growths() == 0`, `over_reserve == 0`, and
+//!   `chunk_moves == 0`.
 
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
@@ -234,7 +237,8 @@ impl Rig {
     fn frame(&mut self, full: bool) -> Visits {
         self.delta.reset();
         let before = self.phases.visits();
-        self.phases.frame(full, &mut self.delta);
+        let frame = self.phases.frame(full, &mut self.delta);
+        assert_eq!(frame.deferred, 0, "TextField must never defer lane marks");
         self.phases.rehover(Instant::now());
         self.phases.visits().since(before)
     }
@@ -309,6 +313,10 @@ impl Rig {
             self.frame(false);
             self.themes
                 .set_feel(&mut self.phases.lease(), FeelId::INSTALLED);
+            self.frame(false);
+            self.phases.set_viewport(280, 180, 2.0);
+            self.frame(false);
+            self.phases.set_viewport(320, 180, 2.0);
             self.frame(false);
         }
     }
@@ -479,15 +487,57 @@ fn assert_switches_and_unseen_string(rig: &mut Rig) {
     assert_eq!(allocs, 0, "warm feel switch allocated");
     assert!(v.lane(PAINT) >= 2);
 
-    // Brand-new unseen string: shapes exactly once (single shape-miss budget),
-    // 0 Pending growths, 0 over_reserve, 0 chunk_moves!
+    // Warm viewport resize (triggers Place -> placement cell -> Props): 0 allocations!
+    let (allocs, v) = allocations(|| {
+        rig.phases.set_viewport(280, 180, 2.0);
+        rig.frame(false)
+    });
+    assert_eq!(allocs, 0, "warm viewport resize allocated");
+    assert!(v.lane(PLACE) >= 1);
+
+    // Brand-new unseen string: count & report keystroke allocations AND assert
+    // 0 extra widget allocations beyond a twin bare `TextEngine::shape` miss on
+    // the exact same string!
+    let expected_unseen = {
+        let lease = rig.phases.lease();
+        let mut s = lease.state(rig.st).unwrap().a.text(&lease).to_owned();
+        s.push('!');
+        s
+    };
+    let mut twin_declared = DeclaredStyles::new();
+    let twin_style = twin_declared.declare(&TextStyle::default().font_size(14.0).max_lines(1));
+    let (mut twin_engine, _) = kui_text::TextEngine::prepared(&library(), &twin_declared);
+    {
+        let lease = rig.phases.lease();
+        let prior = lease.state(rig.st).unwrap().a.text(&lease);
+        let _ = twin_engine.shape(prior, twin_style, None, 2.0);
+    }
+
     let shapes_before = rig.phases.text().unwrap().shape_invocations();
-    let (_, v_new) = allocations(|| rig.type_char('!'));
+    let (unseen_field_allocs, v_new) = allocations(|| rig.type_char('!'));
     let shapes_after = rig.phases.text().unwrap().shape_invocations();
+
+    let (twin_shape_allocs, twin_hit) = allocations(|| {
+        twin_engine
+            .shape(&expected_unseen, twin_style, None, 2.0)
+            .is_some()
+    });
+    assert!(twin_hit);
+    let extra_widget_allocs = unseen_field_allocs.saturating_sub(twin_shape_allocs);
+    eprintln!(
+        "W3a unseen-string keystroke allocations (counted & reported): \
+         field={unseen_field_allocs}, twin_shape_miss={twin_shape_allocs}, \
+         extra_widget={extra_widget_allocs}"
+    );
+    assert_eq!(
+        unseen_field_allocs, twin_shape_allocs,
+        "typing an unseen string must add 0 widget allocations beyond the one TextEngine::shape miss \
+         (field={unseen_field_allocs}, twin={twin_shape_allocs})"
+    );
     assert_eq!(
         shapes_after - shapes_before,
         1,
-        "typing a brand-new unseen string must invoke at most 1 shape miss"
+        "typing a brand-new unseen string must invoke exactly 1 shape miss"
     );
     assert_eq!(v_new.lane(MEASURE), 0);
     assert_eq!(v_new.lane(PLACE), 0);
@@ -496,6 +546,9 @@ fn assert_switches_and_unseen_string(rig: &mut Rig) {
     assert_eq!(rig.phases.paint_stats().chunk_moves, 0);
     {
         let lease = rig.phases.lease();
-        assert!(lease.state(rig.st).unwrap().a.text(&lease).ends_with("Z!"));
+        assert_eq!(
+            lease.state(rig.st).unwrap().a.text(&lease),
+            expected_unseen.as_str()
+        );
     }
 }

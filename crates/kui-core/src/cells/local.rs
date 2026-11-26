@@ -55,6 +55,17 @@ impl<T> Local<T> {
         edit(&mut self.value)
     }
 
+    /// Mutate the value in place, marking its readers only when `edit`
+    /// reports that the value changed (`(_, true)`).
+    pub fn edit_if<R>(&mut self, marks: &mut Marks, edit: impl FnOnce(&mut T) -> (R, bool)) -> R {
+        let (out, changed) = edit(&mut self.value);
+        if changed {
+            self.revision = self.revision.wrapping_add(1);
+            marks.push(self.src);
+        }
+        out
+    }
+
     /// Replace the value and mark its readers, unless it is equal; returns
     /// whether it changed.
     pub fn set(&mut self, marks: &mut Marks, value: T) -> bool
@@ -109,5 +120,19 @@ mod tests {
         other.set(&mut marks, 1);
         rows.set(&mut marks, vec![5]);
         assert_eq!(marks.srcs(), [7, 8, 7]);
+
+        let mut marks2 = Marks::new();
+        let before_rev = rows.revision;
+        let unchanged = rows.edit_if(&mut marks2, |r| (r.len(), false));
+        assert_eq!(unchanged, 1);
+        assert_eq!(rows.revision, before_rev);
+        assert!(marks2.srcs().is_empty());
+        let pushed = rows.edit_if(&mut marks2, |r| {
+            r.push(9);
+            (r.len(), true)
+        });
+        assert_eq!(pushed, 2);
+        assert_eq!(rows.revision, before_rev + 1);
+        assert_eq!(marks2.srcs(), [7]);
     }
 }
