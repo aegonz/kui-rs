@@ -45,6 +45,19 @@ impl ScrollPortBody {
     }
 }
 
+/// Snap a logical scroll translation to whole device pixels at `scale`,
+/// matching `kui-render`'s `Rows::resolve` (`scroll_step`) so hit-testing
+/// (`PropsCx::set_child_offset`) and painted pixels agree.
+fn snap_scroll(v: f32, scale: f32) -> f32 {
+    if scale.is_finite() && scale > 0.0 {
+        let snapped = (v * scale).round() / scale;
+        if snapped.is_finite() {
+            return if snapped == 0.0 { 0.0 } else { snapped };
+        }
+    }
+    v
+}
+
 impl Body for ScrollPortBody {
     fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
         let port = rd.props::<ScrollPort>();
@@ -106,9 +119,12 @@ impl Body for ScrollPortBody {
         let raw = *rd.local(&st.offset);
         let max = max_offset(extent, port.axes);
         let [sx, sy] = clamp_offset(raw, max, port.axes);
+        let scale = cx.scale();
+        let tx = snap_scroll(-sx, scale);
+        let ty = snap_scroll(-sy, scale);
         if let Some(scroll_id) = cx.row(0) {
             let parent = cx.origin_row().and_then(|p| RowIndex::new(p.index()).ok());
-            let mut row = RowLocal::new(parent, RowKind::Scroll).with_translation(-sx, -sy);
+            let mut row = RowLocal::new(parent, RowKind::Scroll).with_translation(tx, ty);
             if extent.viewport.width <= 0.0 || extent.viewport.height <= 0.0 {
                 row.opacity = 0.0;
             } else {
@@ -116,6 +132,6 @@ impl Body for ScrollPortBody {
             }
             cx.delta().write_row(scroll_id, row);
         }
-        cx.set_child_offset(-sx, -sy);
+        cx.set_child_offset(tx, ty);
     }
 }
