@@ -2206,6 +2206,11 @@ impl Phases {
         }
     }
 
+    /// `node`'s origin row when it is a segment root, or `None` otherwise.
+    pub fn origin_row(&self, node: NodeId) -> Option<kui_records::PropId> {
+        self.tree.table.node(node).and_then(NodeRef::origin_row)
+    }
+
     /// Snapshot of the window's overlay-band emitter occupancy and budget
     /// counters (`WFX1a`).
     #[must_use]
@@ -4198,6 +4203,11 @@ impl Lease<'_> {
     /// `stats`).
     pub const fn band(&mut self) -> Band<'_> {
         Band::new(self.phases)
+    }
+
+    /// `node`'s origin row when it is a segment root, or `None` otherwise.
+    pub fn origin_row(&self, node: NodeId) -> Option<kui_records::PropId> {
+        self.phases.origin_row(node)
     }
 
     /// Mark `lanes` of `node` to run next frame. A Paint mark of a node

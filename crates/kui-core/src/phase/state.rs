@@ -443,6 +443,11 @@ impl<T> Untracked<T> {
     pub fn into_inner(self) -> T {
         self.0
     }
+
+    /// Shared reference for terminal `Props` side-effect lookups (`PropsCx::untracked`).
+    pub(super) const fn get_ref(&self) -> &T {
+        &self.0
+    }
 }
 
 impl<T> fmt::Debug for Untracked<T> {

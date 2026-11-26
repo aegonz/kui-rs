@@ -101,6 +101,7 @@ mod control;
 mod divider;
 pub mod feel;
 mod field;
+pub mod fx;
 mod key;
 mod label;
 mod look;
@@ -148,7 +149,7 @@ pub(crate) const fn non_negative(value: f32) -> f32 {
 #[cfg(test)]
 mod tests;
 
-pub use button::{Button, ButtonBody, Click, Interaction, Response};
+pub use button::{Button, ButtonBody, Click, CueTrigger, CueWatch, Interaction, Response};
 pub use chassis::{CUES, Cue, Cues};
 pub use container::{Container, GridLayout, Tracks};
 pub use divider::{Divider, DividerBody};
@@ -156,6 +157,10 @@ pub use feel::{ChassisSpec, Feel, Finish, Part, PartDraw, Recipe, State, paint_p
 pub use field::{
     DEFAULT_FIELD_RESERVE, DEFAULT_FIELD_WIDTH, FieldAction, FieldSource, FieldState, FieldValue,
     MIN_FIELD_HEIGHT, TextField, TextFieldBody,
+};
+pub use fx::{
+    Anchor, Blend, EffectRecipe, EffectSet, Emitter, FX_EMITTERS, FX_LIFE_MS, FX_PARTICLES,
+    FX_REACH, FxOverride, Side, SoundId, Sprite,
 };
 #[doc(hidden)]
 pub use key::key_at;

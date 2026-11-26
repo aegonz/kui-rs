@@ -443,6 +443,21 @@ impl Look {
         }
     }
 
+    /// Read the active feel untracked from `Props` (for `cue_on` overlay-band
+    /// effects), recording zero cell dependencies so an effects-only feel
+    /// switch never dirties `Props`.
+    pub(crate) fn try_feel_in_props(
+        self,
+        rd: &Rd<'_, kui_core::phase::lane::Props>,
+        cx: &kui_core::phase::PropsCx<'_>,
+    ) -> Option<&'static Feel> {
+        match self.source {
+            Source::Scope { id, .. } => Some(*cx.untracked(&rd.state(id).held_feel)),
+            Source::Sealed { feel, .. } => Some(feel.0),
+            Source::Bare { .. } => None,
+        }
+    }
+
     /// This look with its chrome tokens resolved in `chrome` (a fixed or
     /// mode-following block from [`Themes::fixed_chrome`] /
     /// [`Themes::fixed_chrome_pair`], or [`ChromeBlock::AMBIENT`]).
