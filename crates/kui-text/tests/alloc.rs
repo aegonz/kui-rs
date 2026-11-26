@@ -709,3 +709,119 @@ fn full_cache_miss_costs() {
          max {max} ns; {over_20} over 20 us, {over_50} over 50 us ({MISSES} misses)"
     );
 }
+
+/// Multi-frame and high-occupancy stale-scan miss timings (F-353 R1):
+/// - Arm 1 advances `engine.begin_frame()` every 10 misses across 300,000
+///   misses (`crowded_frames() == 0`), exercising the stale-tier eviction path
+///   instead of the single-frame crowded shortcut.
+/// - Arm 2 hits 9,990 of 10,000 entries each frame and then misses 10 times
+///   across 50 frames (500 timed misses, `crowded_frames() == 0`), forcing
+///   long-distance SWAR stale scans on every eviction.
+///
+/// Timing, so ignored: run it in release with `--ignored --nocapture`.
+#[test]
+#[ignore = "timing: run in release with --ignored --nocapture"]
+fn full_cache_miss_costs_multi_frame() {
+    use std::fmt::Write as _;
+    use std::time::Instant;
+
+    const MISSES: usize = 300_000;
+    const FRAME_EVERY: usize = 10;
+    let library = FontLibrary::builder()
+        .system_fonts(SystemFonts::None)
+        .font_data(TUFFY)
+        .default_family("Tuffy")
+        .build();
+    let plain = TextStyle::default();
+
+    // Arm 1: begin_frame() every 10 misses across 300,000 misses.
+    let mut engine = TextEngine::new(&library);
+    let mut text = String::new();
+    let mut tick = 0_u64;
+    let mut next = |text: &mut String| {
+        tick += 1;
+        text.clear();
+        write!(text, "AAPL {}.{:02} +1.3%", 100 + tick / 100, tick % 100).expect("a String");
+    };
+    for idx in 0_usize..10_000 {
+        if idx.is_multiple_of(FRAME_EVERY) {
+            engine.begin_frame();
+        }
+        next(&mut text);
+        black_box(engine.shape_style(&text, &plain, None, 1.0));
+    }
+    assert_eq!(engine.evictions(), 0, "anchor: cache exactly full");
+    assert_eq!(engine.crowded_frames(), 0, "anchor: never crowded");
+    let shapes = engine.shape_invocations();
+    let mut times = Vec::with_capacity(MISSES);
+    for miss in 0..MISSES {
+        if miss.is_multiple_of(FRAME_EVERY) {
+            engine.begin_frame();
+        }
+        next(&mut text);
+        let started = Instant::now();
+        black_box(engine.shape_style(black_box(&text), &plain, None, 1.0));
+        times.push(u32::try_from(started.elapsed().as_nanos()).unwrap_or(u32::MAX));
+    }
+    assert_eq!(engine.shape_invocations() - shapes, MISSES as u64);
+    assert_eq!(engine.evictions(), MISSES as u64);
+    assert_eq!(
+        engine.crowded_frames(),
+        0,
+        "anchor: multi-frame arm never enters crowded mode"
+    );
+    let over = |ns: u32| times.iter().filter(|&&time| time > ns).count();
+    let (over_20, over_50) = (over(20_000), over(50_000));
+    let [median, p99, p999, max] = spread(&mut times);
+    println!(
+        "full-cache miss (begin_frame every {FRAME_EVERY}), no width: median {median} ns, \
+         p99 {p99} ns, p99.9 {p999} ns, max {max} ns; {over_20} over 20 us, \
+         {over_50} over 50 us ({MISSES} misses, crowded {})",
+        engine.crowded_frames(),
+    );
+
+    // Arm 2: high-occupancy stale scan (9,990 hot hits + 10 misses per frame x 50 frames).
+    let mut engine = TextEngine::new(&library);
+    let hot: Vec<String> = (0..9_990).map(|i| format!("HOT {i:05}.00 +0.1%")).collect();
+    for s in &hot {
+        black_box(engine.shape_style(s, &plain, None, 1.0));
+    }
+    for i in 0..10 {
+        let s = format!("SEED {i:04}");
+        black_box(engine.shape_style(&s, &plain, None, 1.0));
+    }
+    // Age the 10 seed entries past prev_frame so every timed frame hits stale eviction.
+    for _ in 0..2 {
+        engine.begin_frame();
+        for s in &hot {
+            black_box(engine.shape_style(s, &plain, None, 1.0));
+        }
+    }
+    let mut stale_times = Vec::with_capacity(500);
+    let mut miss_id = 0_u64;
+    for _ in 0..50 {
+        engine.begin_frame();
+        for s in &hot {
+            black_box(engine.shape_style(s, &plain, None, 1.0));
+        }
+        for _ in 0..10 {
+            miss_id += 1;
+            let s = format!("MISS {miss_id:05}.42 +1.3%");
+            let started = Instant::now();
+            black_box(engine.shape_style(black_box(&s), &plain, None, 1.0));
+            stale_times.push(u32::try_from(started.elapsed().as_nanos()).unwrap_or(u32::MAX));
+        }
+    }
+    assert_eq!(engine.evictions(), 500);
+    assert_eq!(
+        engine.crowded_frames(),
+        0,
+        "anchor: high-occupancy stale arm never enters crowded mode"
+    );
+    let [s_med, s_p99, s_p999, s_max] = spread(&mut stale_times);
+    println!(
+        "full-cache miss (9990 hot + 10 misses/frame), no width: median {s_med} ns, \
+         p99 {s_p99} ns, p99.9 {s_p999} ns, max {s_max} ns (500 misses, crowded {})",
+        engine.crowded_frames(),
+    );
+}

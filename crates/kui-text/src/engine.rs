@@ -686,12 +686,24 @@ impl TextEngine {
         self.cache.evictions()
     }
 
-    /// Start a frame for the shape cache: a full cache makes room by
-    /// dropping a shape the frame has not used, so the frame's own texts
-    /// stay. The window calls it at the start of each frame; an engine
-    /// whose owner never does treats all its life as one frame. Writes two
-    /// fields and reads no entry, but every 255th frame resets each entry's
-    /// frame byte (a 10 KB fill).
+    /// Start a frame for the shape cache: a full cache keeps the current and
+    /// previous active frames' shapes, drops stale insert-only entries first,
+    /// then oldest stale hit entries (preserving chronological order across
+    /// the last 62 active frames), then previous-frame entries, and falls
+    /// back to an O(1) drop if a single frame crowds every slot.
+    ///
+    /// Frames that performed no lookup or insert clear the crowded flag and
+    /// return without advancing the clock or losing retained recency. Active
+    /// frames advance the clock in O(1) without reading entries, except when
+    /// the frame byte wraps past 250 (after the first 126 active frames and
+    /// every 64 active frames thereafter), which runs a three-way remap over
+    /// the held entries to shift the recent 62-frame window down by 128 and
+    /// mark older entries stale.
+    ///
+    /// The window calls this at the start of each frame; an owner that never
+    /// calls it treats its entire lifetime as one frame, so once full every
+    /// eviction runs in crowded mode (`crowded_frames()` becomes 1 and the
+    /// once-only crowding warning fires).
     #[inline]
     pub fn begin_frame(&mut self) {
         self.owner.check();
