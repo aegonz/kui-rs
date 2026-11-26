@@ -3003,3 +3003,74 @@ fn keyed_replace_of_field_in_one_frame_does_not_false_panic_and_place_records_ze
         assert_eq!(lease.state(form).unwrap().field.text(&lease), "lens-text");
     }
 }
+
+#[test]
+fn field_focus_ring_follows_part_field_ring_across_feel_switch() {
+    use kui_widgets::feel::{Feel, Layer, Part, Recipe};
+    use kui_widgets::theme::Token;
+
+    static WIDE_FIELD_RING: Recipe = Recipe::ring(&[Layer::Ring {
+        grow: 6.0,
+        width: 3.0,
+        token: Token::Danger,
+    }]);
+    static WIDE_RING_FEEL: Feel = kui_widgets::probe::FEEL
+        .derive("WideFieldRing")
+        .part(Part::FieldRing, &WIDE_FIELD_RING);
+
+    #[derive(PartialEq)]
+    struct RingFieldScreen {
+        state: StateId<FieldState>,
+        style: StyleId,
+    }
+    impl Component for RingFieldScreen {
+        fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+            ui.add(TextField::new(self.state, self.style).width(180.0));
+        }
+    }
+
+    let (cfg, style) = text_config();
+    let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
+    unrooted.set_viewport(320, 120, 1.0);
+    let (themes, wide_id, state) = {
+        let mut lease = unrooted.lease();
+        let themes = THEME.install(&mut lease);
+        let wide_id = themes.add_feel(&mut lease, &WIDE_RING_FEEL);
+        let state = lease.insert_state(|cx| FieldState::with_text(cx, "hello"));
+        (themes, wide_id, state)
+    };
+    let mut phases = unrooted.root(themes.root(RingFieldScreen { state, style }));
+    let mut delta = FrameDelta::with_capacity(CAP);
+    step_frame(&mut phases, &mut delta, true);
+    let field_node = nodes_of::<TextFieldBody<StateId<FieldState>>>(&phases)[0];
+    phases.lease().focus(Some(field_node));
+    let mut pending = kui_core::input::Pending::new();
+    phases.dispatch(&mut pending, std::time::Instant::now());
+    step_frame(&mut phases, &mut delta, false);
+
+    let find_ring = |d: &FrameDelta| -> Option<QuadRec> {
+        d.segments()
+            .iter()
+            .flat_map(|s| d.runs_of(s).iter())
+            .filter_map(|r| d.run_records::<QuadRec>(r))
+            .flatten()
+            .copied()
+            .find(|q| q.fill_paint() == Some(kui_records::Paint::CLEAR) && q.border_w > 0.0)
+    };
+    let initial_ring = find_ring(&delta).expect("initial field focus ring quad");
+    assert_eq!(initial_ring.border_w, 2.0);
+    assert_eq!(
+        initial_ring.border_paint(),
+        Some(themes.look().paint(Token::Accent))
+    );
+
+    assert!(themes.set_feel(&mut phases.lease(), wide_id));
+    step_frame(&mut phases, &mut delta, false);
+    let switched_ring = find_ring(&delta).expect("switched field focus ring quad");
+    assert_eq!(switched_ring.border_w, 3.0);
+    assert_eq!(
+        switched_ring.border_paint(),
+        Some(themes.look().paint(Token::Danger))
+    );
+    assert_ne!(initial_ring.rect, switched_ring.rect);
+}

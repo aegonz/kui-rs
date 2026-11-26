@@ -1,16 +1,22 @@
 //! Verification tests for `kui-theme-trough` (WT2):
-//! - Ceramic Field & Machined Dark chrome + all 9 dark/light accent palettes
-//!   obey every [`Token::is_opaque`] opacity class and premultiplied invariants.
+//! - Ceramic Field & Machined Dark chrome + all 5 dual-row dark/light accent
+//!   palettes obey every [`Token::is_opaque`] opacity class and premultiplied
+//!   invariants.
+//! - Parity against `kui-theme-rubber`'s `DARK_TITANIUM` and `PERSIMMON`.
+//! - Dual-row polarity flip: switching `CERAMIC_FIELD <-> MACHINED_DARK` via a
+//!   single `set_scheme` automatically switches accent tokens and inks.
+//! - `CLOUD` dark Primary hover visibility (distinct hover face and dark rim).
 //! - Prototype sRGB color-mix values and rim-over-face alpha solving.
-//! - CNC [`TROUGH`] caps (`fits()`), bordered Smoked finishes, machined radii,
-//!   and scroll metrics distinct from Soft Rubber and `probe::FEEL`.
+//! - CNC [`TROUGH`] caps (`fits()`), bordered Positive/Negative finishes,
+//!   machined radii, flush `Part::FieldRing`, and scroll metrics distinct from
+//!   Soft Rubber and `probe::FEEL`.
 //! - Zero literal colours (`Paint::Literal` / `QUAD_AUX_LITERAL`) across all
 //!   parts, finishes, and states.
 //! - CPU pixel oracle renders (`kui-oracle`) at `1x`, `2x`, and `1.5x`
-//!   fractional scales across parts × states × finishes with positive controls
-//!   (`TROUGH != probe`, `TROUGH != RUBBER`, light `CERAMIC_FIELD` ground,
-//!   Smoked tint polarity).
-//! - `incremental == fresh` across scheme, palette, feel, and scoped switches.
+//!   fractional scales pinning Neutral, Primary, Positive, and Negative center
+//!   pixels to their token sRGB values.
+//! - `incremental == fresh` across scheme, palette, feel, and scoped switches
+//!   with exact `Paint` counts.
 
 use kui_core::cells::Local;
 use kui_core::layout::{EdgeInsets, Flex, Size, SizedBox};
@@ -22,10 +28,10 @@ use kui_records::{
     DashEntry, DeltaCapacity, FrameDelta, KindId, Paint, PaletteEntry, QuadRec, RowLocal,
     RowResolved, RowWrite, flags,
 };
-use kui_theme_rubber::{DARK_TITANIUM, PERSIMMON, RUBBER};
+use kui_theme_rubber::{DARK_TITANIUM, PERSIMMON as RUBBER_PERSIMMON, RUBBER};
 use kui_theme_trough::{
-    CERAMIC_FIELD, CLOUD, CLOUD_LIGHT, CYAN, CYAN_LIGHT, GLACIER, GLACIER_LIGHT, MACHINED_DARK,
-    PERSIMMON_LIGHT, PLUM, PLUM_LIGHT, THEME_DARK, THEME_LIGHT, TROUGH, TROUGH_SCROLL_METRICS,
+    CERAMIC_FIELD, CLOUD, CYAN, GLACIER, MACHINED_DARK, PERSIMMON, PLUM, THEME_DARK, THEME_LIGHT,
+    TROUGH, TROUGH_SCROLL_METRICS,
 };
 use kui_widgets::feel::Press;
 use kui_widgets::theme::{ALL, CHROME_TOKENS, Srgb};
@@ -35,24 +41,23 @@ use kui_widgets::{
     probe,
 };
 
-const ALL_PALETTES: [Palette; 9] = [
-    PERSIMMON_LIGHT,
-    GLACIER,
-    GLACIER_LIGHT,
-    PLUM,
-    PLUM_LIGHT,
-    CLOUD,
-    CLOUD_LIGHT,
-    CYAN,
-    CYAN_LIGHT,
-];
+const ALL_PALETTES: [Palette; 5] = [PERSIMMON, GLACIER, PLUM, CLOUD, CYAN];
+
+fn near_rgb(got: [u8; 4], want: [u8; 3], tol: u8) -> bool {
+    got[3] == 255 && (0..3).all(|c| got[c].abs_diff(want[c]) <= tol)
+}
 
 #[test]
 fn opaque_tokens_and_palettes_respect_opacity_classes() {
     const {
-        assert!(!CERAMIC_FIELD.dark, "Ceramic Field is a light scheme");
-        assert!(MACHINED_DARK.dark, "Machined Dark is a dark scheme");
+        assert!(!CERAMIC_FIELD.is_dark(), "Ceramic Field is a light scheme");
+        assert!(MACHINED_DARK.is_dark(), "Machined Dark is a dark scheme");
     }
+
+    // R9: shared dark scheme and Persimmon palette stay in exact lockstep with
+    // `kui-theme-rubber` despite zero normal crate dependency.
+    assert_eq!(MACHINED_DARK, DARK_TITANIUM.derive("Machined Dark"));
+    assert_eq!(PERSIMMON, RUBBER_PERSIMMON);
 
     for scheme in [CERAMIC_FIELD, MACHINED_DARK, DARK_TITANIUM] {
         let chrome = scheme.entries();
@@ -102,7 +107,7 @@ fn opaque_tokens_and_palettes_respect_opacity_classes() {
 }
 
 #[test]
-fn ceramic_field_mixes_and_light_smoked_tokens_match_prototype() {
+fn ceramic_field_mixes_and_dual_row_palettes_match_prototype() {
     // Prototype line 39: --kui-bg: #eae7e0; --kui-bay: #f7f6f2; --kui-text-strong: #14161c.
     assert_eq!(
         CERAMIC_FIELD.value(Token::Bg).unwrap().rgb,
@@ -118,25 +123,25 @@ fn ceramic_field_mixes_and_light_smoked_tokens_match_prototype() {
     );
     // Prototype line 1235: color-mix(in srgb, #0b8a55 13%, #f5f3ee) = (215, 229, 218).
     assert_eq!(
-        CERAMIC_FIELD.value(Token::SmkEmHi).unwrap().rgb,
+        CERAMIC_FIELD.value(Token::PositiveHi).unwrap().rgb,
         [215, 229, 218]
     );
     // Prototype line 1247: color-mix(in srgb, #d93829 10%, #f5f3ee) = (242, 224, 218).
     assert_eq!(
-        CERAMIC_FIELD.value(Token::SmkCrHi).unwrap().rgb,
+        CERAMIC_FIELD.value(Token::NegativeHi).unwrap().rgb,
         [242, 224, 218]
     );
     // Prototype line 1243 & 1255: light Smoked inks are deep forest/crimson.
     assert_eq!(
-        CERAMIC_FIELD.value(Token::SmkEmInk).unwrap().rgb,
+        CERAMIC_FIELD.value(Token::PositiveInk).unwrap().rgb,
         [0x06, 0x5f, 0x3a]
     );
     assert_eq!(
-        CERAMIC_FIELD.value(Token::SmkCrInk).unwrap().rgb,
+        CERAMIC_FIELD.value(Token::NegativeInk).unwrap().rgb,
         [0x99, 0x1b, 0x1b]
     );
-    // Light palette inks flip to white (or ceramic #f7f6f2 for Cloud Light).
-    for pal in [PERSIMMON_LIGHT, GLACIER_LIGHT, PLUM_LIGHT, CYAN_LIGHT] {
+    // Light rows flip inks to white (or ceramic #f7f6f2 for Cloud).
+    for pal in [PERSIMMON, GLACIER, PLUM, CYAN] {
         let block = pal.block(&CERAMIC_FIELD);
         assert_eq!(
             block[Token::AccentInk as usize - CHROME_TOKENS].rgb,
@@ -146,26 +151,88 @@ fn ceramic_field_mixes_and_light_smoked_tokens_match_prototype() {
         );
     }
     assert_eq!(
-        CLOUD_LIGHT.block(&CERAMIC_FIELD)[Token::AccentInk as usize - CHROME_TOKENS].rgb,
+        CLOUD.block(&CERAMIC_FIELD)[Token::AccentInk as usize - CHROME_TOKENS].rgb,
         [0xf7, 0xf6, 0xf2]
     );
-    // Dark palette inks remain deep dark tones over light/saturated dark accents.
-    for pal in [GLACIER, PLUM, CLOUD, CYAN] {
-        let ink = pal.block(&MACHINED_DARK)[Token::AccentInk as usize - CHROME_TOKENS].rgb;
+    // Dark rows select deep dark inks over saturated/light accents, and differ
+    // from their light rows on every palette.
+    for pal in ALL_PALETTES {
+        let dark = pal.block(&MACHINED_DARK);
+        let light = pal.block(&CERAMIC_FIELD);
+        assert_ne!(
+            dark[Token::Accent as usize - CHROME_TOKENS],
+            light[Token::Accent as usize - CHROME_TOKENS],
+            "{} dark and light Accent must differ",
+            pal.name
+        );
+        let ink = dark[Token::AccentInk as usize - CHROME_TOKENS].rgb;
         assert!(
             ink[0] < 40 && ink[1] < 40 && ink[2] < 45,
             "{} dark ink should be dark: {ink:?}",
             pal.name
         );
     }
-    // Primary rims solved cleanly against light-scheme accent faces.
-    let accent = PERSIMMON_LIGHT.entries(&CERAMIC_FIELD);
+    // Primary rims solved cleanly against light-scheme accent faces (tight bounds).
+    let accent = PERSIMMON.entries(&CERAMIC_FIELD);
     let rim = accent[Token::PrimaryRim as usize - CHROME_TOKENS].rgba[3];
     let press = accent[Token::PrimaryRimPress as usize - CHROME_TOKENS].rgba[3];
-    assert!((0.12..0.40).contains(&rim), "light primary rim: {rim}");
+    assert!((0.14..0.20).contains(&rim), "light primary rim: {rim}");
     assert!(
-        (0.40..0.70).contains(&press),
+        (0.53..0.60).contains(&press),
         "light primary press: {press}"
+    );
+}
+
+#[test]
+fn cloud_dark_primary_hover_contrasts_visibly_in_tokens_and_pixels() {
+    let dark = CLOUD.block(&MACHINED_DARK);
+    let idle_face = dark[Token::AccentHi as usize - CHROME_TOKENS];
+    let hover_face = dark[Token::PrimaryHovHi as usize - CHROME_TOKENS];
+    let idle_rim = dark[Token::PrimaryRim as usize - CHROME_TOKENS];
+    let hover_rim = dark[Token::PrimaryRimHover as usize - CHROME_TOKENS];
+    assert_ne!(
+        idle_face, hover_face,
+        "Cloud dark Primary hover face must not clamp to idle #ffffff"
+    );
+    assert_ne!(
+        idle_rim, hover_rim,
+        "Cloud dark Primary hover rim must differ from idle rim"
+    );
+
+    let cloud_dark = Theme::new(MACHINED_DARK, CLOUD, &TROUGH);
+    let swatches = [
+        Swatch {
+            part: Part::Key,
+            finish: Finish::Primary,
+            state: State::Idle,
+            ring: false,
+        },
+        Swatch {
+            part: Part::Key,
+            finish: Finish::Primary,
+            state: State::Hover,
+            ring: false,
+        },
+    ];
+    let (_, frame) = render_swatches(&cloud_dark, &swatches, 1.0);
+    let cx = (PAD + BOX_W * 0.5).floor() as u32;
+    let cy_idle = (PAD + BOX_H * 0.5).floor() as u32;
+    let cy_hover = (PAD + (BOX_H + PAD) + BOX_H * 0.5).floor() as u32;
+    let px_idle = frame.image().get_pixel(cx, cy_idle).0;
+    let px_hover = frame.image().get_pixel(cx, cy_hover).0;
+    assert!(
+        near_rgb(px_idle, idle_face.rgb, 2),
+        "Cloud idle Primary pixel {px_idle:?} vs {:?}",
+        idle_face.rgb
+    );
+    assert!(
+        near_rgb(px_hover, hover_face.rgb, 2),
+        "Cloud hover Primary pixel {px_hover:?} vs {:?}",
+        hover_face.rgb
+    );
+    assert_ne!(
+        px_idle, px_hover,
+        "Cloud dark Primary Idle vs Hover must render distinct pixels"
     );
 }
 
@@ -179,7 +246,7 @@ fn trough_fits_exposes_machined_recipes_and_differs_from_rubber_and_probe() {
     );
 
     assert_eq!(THEME_LIGHT.scheme(), CERAMIC_FIELD);
-    assert_eq!(THEME_LIGHT.palette(), PERSIMMON_LIGHT);
+    assert_eq!(THEME_LIGHT.palette(), PERSIMMON);
     assert!(std::ptr::eq(THEME_LIGHT.feel(), &raw const TROUGH));
     assert_eq!(
         THEME_LIGHT.layer_background(),
@@ -211,10 +278,10 @@ fn trough_fits_exposes_machined_recipes_and_differs_from_rubber_and_probe() {
         }
     );
 
-    // Trough's Smoked keys carry a 1 pt border and Smoked tokens (unlike Rubber).
+    // Trough's Positive/Negative keys carry a 1 pt Hairline border (unlike Rubber's Clear).
     for (finish, expected_ink) in [
-        (Finish::SmokedEmerald, Token::SmkEmInk),
-        (Finish::SmokedCrimson, Token::SmkCrInk),
+        (Finish::Positive, Token::PositiveInk),
+        (Finish::Negative, Token::NegativeInk),
     ] {
         let r = TROUGH.recipe(Part::Key, finish);
         assert_eq!(r.radius.top_left, 10.0);
@@ -225,17 +292,27 @@ fn trough_fits_exposes_machined_recipes_and_differs_from_rubber_and_probe() {
         assert_ne!(r, probe::FEEL.recipe(Part::Key, finish));
     }
 
+    // Flush machined field ring differs from Soft Rubber's offset field ring.
+    assert_ne!(
+        TROUGH.recipe(Part::FieldRing, Finish::Neutral),
+        RUBBER.recipe(Part::FieldRing, Finish::Neutral)
+    );
+
     // Derived variants over exported consts stay valid.
     let tinted = CERAMIC_FIELD
         .derive("Warm Ceramic")
         .with(Token::Bg, Srgb::hex(0xf0_ec_e3));
     assert_ne!(tinted.layer_background(), CERAMIC_FIELD.layer_background());
-    let custom_pal = GLACIER_LIGHT
+    let custom_pal = GLACIER
         .derive("Deep Glacier")
-        .with(Token::Accent, Srgb::hex(0x1a_52_99));
+        .with_light(Token::Accent, Srgb::hex(0x1a_52_99));
     assert_ne!(
         custom_pal.block(&CERAMIC_FIELD)[0],
-        GLACIER_LIGHT.block(&CERAMIC_FIELD)[0]
+        GLACIER.block(&CERAMIC_FIELD)[0]
+    );
+    assert_eq!(
+        custom_pal.block(&MACHINED_DARK)[0],
+        GLACIER.block(&MACHINED_DARK)[0]
     );
 }
 
@@ -507,7 +584,7 @@ fn trough_records_carry_zero_color_literals() {
 #[test]
 fn oracle_pixels_across_parts_states_finishes_and_scales() {
     let mut swatches = Vec::new();
-    // Cover all parts × states (for Neutral) + all 4 key finishes × all states.
+    // Cover all parts × states (for Neutral) + all 3 non-neutral key finishes × all states.
     for part in Part::ALL {
         for state in State::ALL {
             swatches.push(Swatch {
@@ -518,11 +595,7 @@ fn oracle_pixels_across_parts_states_finishes_and_scales() {
             });
         }
     }
-    for finish in [
-        Finish::Primary,
-        Finish::SmokedEmerald,
-        Finish::SmokedCrimson,
-    ] {
+    for finish in [Finish::Primary, Finish::Positive, Finish::Negative] {
         for state in State::ALL {
             swatches.push(Swatch {
                 part: Part::Key,
@@ -533,8 +606,8 @@ fn oracle_pixels_across_parts_states_finishes_and_scales() {
         }
     }
 
-    let probe_light = Theme::new(CERAMIC_FIELD, PERSIMMON_LIGHT, &probe::FEEL);
-    let rubber_light = Theme::new(CERAMIC_FIELD, PERSIMMON_LIGHT, &RUBBER);
+    let probe_light = Theme::new(CERAMIC_FIELD, PERSIMMON, &probe::FEEL);
+    let rubber_light = Theme::new(CERAMIC_FIELD, PERSIMMON, &RUBBER);
 
     for scale in [1.0_f32, 2.0_f32, 1.5_f32] {
         let (_, trough_light) = render_swatches(&THEME_LIGHT, &swatches, scale);
@@ -580,35 +653,57 @@ fn oracle_pixels_across_parts_states_finishes_and_scales() {
         let light_corner = trough_light.image().get_pixel(2, 2).0;
         let dark_corner = trough_dark.image().get_pixel(2, 2).0;
         assert!(
-            light_corner[0] > 220 && light_corner[1] > 220 && light_corner[2] > 210,
-            "CERAMIC_FIELD background must be bright light ground at scale {scale}: {light_corner:?}"
+            near_rgb(light_corner, CERAMIC_FIELD.value(Token::Bg).unwrap().rgb, 2),
+            "CERAMIC_FIELD background at scale {scale}: {light_corner:?}"
         );
         assert!(
-            dark_corner[0] < 35 && dark_corner[1] < 35 && dark_corner[2] < 40,
-            "MACHINED_DARK background must be dark ground at scale {scale}: {dark_corner:?}"
+            near_rgb(dark_corner, MACHINED_DARK.value(Token::Bg).unwrap().rgb, 2),
+            "MACHINED_DARK background at scale {scale}: {dark_corner:?}"
         );
 
-        // Positive control 4: Smoked Emerald (green-biased) vs Smoked Crimson
-        // (red-biased) centers on both light and dark grounds.
-        let em_idx = Part::ALL.len() * State::ALL.len() + State::ALL.len();
-        let cr_idx = em_idx + State::ALL.len();
+        // Positive control 4: pin Neutral, Primary, Positive, and Negative Idle
+        // key center pixels directly against their scheme/palette token sRGB values.
+        let neutral_idx = 0;
+        let primary_idx = Part::ALL.len() * State::ALL.len();
+        let pos_idx = primary_idx + State::ALL.len();
+        let neg_idx = pos_idx + State::ALL.len();
         let center_px = |frame: &OracleFrame, row_idx: usize| -> [u8; 4] {
             let cx = ((PAD + BOX_W * 0.5) * scale).floor() as u32;
             let cy = ((PAD + row_idx as f32 * (BOX_H + PAD) + BOX_H * 0.5) * scale).floor() as u32;
             frame.image().get_pixel(cx, cy).0
         };
-        for (label, frame) in [("light", &trough_light), ("dark", &trough_dark)] {
-            let em = center_px(frame, em_idx);
-            let cr = center_px(frame, cr_idx);
+        for (label, theme, frame) in [
+            ("light", &THEME_LIGHT, &trough_light),
+            ("dark", &THEME_DARK, &trough_dark),
+        ] {
+            let scheme = theme.scheme();
+            let accent = theme.palette().block(&scheme);
+            let neutral_px = center_px(frame, neutral_idx);
+            let primary_px = center_px(frame, primary_idx);
+            let pos_px = center_px(frame, pos_idx);
+            let neg_px = center_px(frame, neg_idx);
+
             assert!(
-                em[1] > em[0],
-                "{label} SmokedEmerald at scale {scale} should favor green: {em:?}"
+                near_rgb(neutral_px, scheme.value(Token::RaiseHi).unwrap().rgb, 2),
+                "{label} Neutral key center at scale {scale}: {neutral_px:?}"
             );
             assert!(
-                cr[0] > cr[1],
-                "{label} SmokedCrimson at scale {scale} should favor red: {cr:?}"
+                near_rgb(
+                    primary_px,
+                    accent[Token::AccentHi as usize - CHROME_TOKENS].rgb,
+                    2
+                ),
+                "{label} Primary key center at scale {scale}: {primary_px:?}"
             );
-            assert_ne!(em, cr, "{label} Smoked finishes must differ visually");
+            assert!(
+                near_rgb(pos_px, scheme.value(Token::PositiveHi).unwrap().rgb, 2),
+                "{label} Positive key center at scale {scale}: {pos_px:?}"
+            );
+            assert!(
+                near_rgb(neg_px, scheme.value(Token::NegativeHi).unwrap().rgb, 2),
+                "{label} Negative key center at scale {scale}: {neg_px:?}"
+            );
+            assert!(pos_px[1] > pos_px[0] && neg_px[0] > neg_px[1] && pos_px != neg_px);
         }
     }
 }
@@ -676,7 +771,7 @@ impl Component for SwitchScreen {
                 if let Some(look) = scoped {
                     ui.look(look, |ui| {
                         ui.key(99).sized(fixed, |ui| {
-                            ui.add(Button::new(()).finish(Finish::SmokedEmerald));
+                            ui.add(Button::new(()).finish(Finish::Positive));
                         });
                     });
                 }
@@ -719,6 +814,21 @@ fn assert_matches_fresh(
     );
 }
 
+fn assert_ambient_accent_written(delta: &FrameDelta, expected: &[PaletteEntry]) {
+    let base = usize::from(kui_widgets::theme::AccentBlock::AMBIENT.base());
+    let mut palette = vec![PaletteEntry { rgba: [0.0; 4] }; 256];
+    for w in delta.palette_writes() {
+        let entries = delta.palette_entries(w);
+        let first = w.first as usize;
+        palette[first..first + entries.len()].copy_from_slice(entries);
+    }
+    assert_eq!(
+        &palette[base..base + expected.len()],
+        expected,
+        "set_scheme dark->light must rewrite ambient accent block to expected row"
+    );
+}
+
 #[test]
 fn incremental_equals_fresh_across_feel_scheme_and_palette_switches() {
     let start = Theme::new(DARK_TITANIUM, PERSIMMON, &RUBBER);
@@ -731,15 +841,25 @@ fn incremental_equals_fresh_across_feel_scheme_and_palette_switches() {
         .into_iter()
         .map(|p| (p, themes.add_palette(&mut inc.lease(), p)))
         .collect();
+    let find_pal = |target: Palette| {
+        pal_ids
+            .iter()
+            .find(|(p, _)| *p == target)
+            .expect("registered palette")
+            .1
+    };
     let mut step_delta = FrameDelta::new();
 
     // 1. Scheme switch: DARK_TITANIUM -> CERAMIC_FIELD (0 lanes, palette write only).
+    //    Single set_scheme automatically flips PERSIMMON's accent row from dark to light!
     let before = inc.visits();
     assert!(themes.set_scheme(&mut inc.lease(), ceramic_id));
     step_delta.reset();
     assert!(inc.frame(false, &mut step_delta).shown);
     assert_eq!(inc.visits().since(before), Visits::default());
-    assert!(!step_delta.palette_writes().is_empty());
+    let light_persimmon = PERSIMMON.entries(&CERAMIC_FIELD);
+    assert_ne!(light_persimmon[0], PERSIMMON.entries(&DARK_TITANIUM)[0]);
+    assert_ambient_accent_written(&step_delta, &light_persimmon);
     assert_matches_fresh(
         &mut inc,
         &Theme::new(CERAMIC_FIELD, PERSIMMON, &RUBBER),
@@ -747,20 +867,23 @@ fn incremental_equals_fresh_across_feel_scheme_and_palette_switches() {
         "incremental != fresh after scheme switch to CERAMIC_FIELD",
     );
 
-    // 2. Feel switch: RUBBER -> TROUGH (Paint re-runs, Build stays 0, oracle pixels match).
+    // 2. Feel switch: RUBBER -> TROUGH (exact 6 ambient nodes repaint; 0 Build).
     let before = inc.visits();
     assert!(themes.set_feel(&mut inc.lease(), trough_id));
     step_delta.reset();
     assert!(inc.frame(false, &mut step_delta).shown);
     let step = inc.visits().since(before);
     assert_eq!(step.lane(BUILD), 0, "feel switch runs 0 Build");
-    assert!(step.lane(PAINT) >= 4, "feel switch repaints readers");
+    assert_eq!(
+        step.lane(PAINT),
+        6,
+        "feel switch repaints 6 ambient readers"
+    );
     let (mut fresh, _, _) = build_switch_window(
         &Theme::new(CERAMIC_FIELD, PERSIMMON, &TROUGH),
         Some(&TROUGH),
     );
-    let inc_delta = replay_full(&mut inc);
-    let fresh_delta = replay_full(&mut fresh);
+    let (inc_delta, fresh_delta) = (replay_full(&mut inc), replay_full(&mut fresh));
     assert_eq!(contents_of(&inc_delta), contents_of(&fresh_delta));
     assert_eq!(
         render_delta(&inc_delta, &CERAMIC_FIELD, 240.0, 420.0, 1.0)
@@ -772,73 +895,53 @@ fn incremental_equals_fresh_across_feel_scheme_and_palette_switches() {
         "incremental oracle pixels must match fresh after feel switch"
     );
 
-    // 3. Palette switches across all 9 palettes (0 lanes each) + final parity.
-    for &(palette, pid) in &pal_ids {
+    // 3. Palette switches across all 5 dual-row palettes (0 lanes each).
+    let sweep = [GLACIER, PLUM, CLOUD, CYAN, PERSIMMON];
+    for palette in sweep {
         let before = inc.visits();
-        assert!(themes.set_palette(&mut inc.lease(), pid));
+        assert!(themes.set_palette(&mut inc.lease(), find_pal(palette)));
         step_delta.reset();
         assert!(inc.frame(false, &mut step_delta).shown);
-        assert_eq!(
-            inc.visits().since(before),
-            Visits::default(),
-            "palette switch to {} runs 0 lanes",
-            palette.name
-        );
+        assert_eq!(inc.visits().since(before), Visits::default());
     }
-    let last_pal = pal_ids.last().unwrap().0;
     assert_matches_fresh(
         &mut inc,
-        &Theme::new(CERAMIC_FIELD, last_pal, &TROUGH),
+        &Theme::new(CERAMIC_FIELD, *sweep.last().unwrap(), &TROUGH),
         Some(&TROUGH),
         "incremental != fresh after palette sweeps",
     );
 
-    // 4. Switch to THEME_DARK (MACHINED_DARK + GLACIER + TROUGH), back to RUBBER, then THEME_LIGHT.
-    let find_pal = |target: Palette| {
-        pal_ids
-            .iter()
-            .find(|(p, _)| *p == target)
-            .expect("registered palette")
-            .1
-    };
+    // 4. Switch to THEME_DARK, back to RUBBER, then THEME_LIGHT.
     let before = inc.visits();
     assert!(themes.set_scheme(&mut inc.lease(), machined_id));
     assert!(themes.set_palette(&mut inc.lease(), find_pal(GLACIER)));
     step_delta.reset();
     assert!(inc.frame(false, &mut step_delta).shown);
     assert_eq!(inc.visits().since(before), Visits::default());
-    assert_matches_fresh(
-        &mut inc,
-        &THEME_DARK,
-        Some(&TROUGH),
-        "incremental != fresh after switching to THEME_DARK",
-    );
+    assert_matches_fresh(&mut inc, &THEME_DARK, Some(&TROUGH), "THEME_DARK parity");
 
     let before = inc.visits();
     assert!(themes.set_feel(&mut inc.lease(), FeelId::INSTALLED));
     step_delta.reset();
     assert!(inc.frame(false, &mut step_delta).shown);
     let step = inc.visits().since(before);
-    assert_eq!(step.lane(BUILD), 0);
-    assert!(step.lane(PAINT) >= 4);
+    assert_eq!((step.lane(BUILD), step.lane(PAINT)), (0, 6));
     assert_matches_fresh(
         &mut inc,
         &Theme::new(MACHINED_DARK, GLACIER, &RUBBER),
         Some(&TROUGH),
-        "incremental != fresh after switching back to RUBBER",
+        "back to RUBBER parity",
     );
 
     assert!(themes.set_scheme(&mut inc.lease(), ceramic_id));
-    assert!(themes.set_palette(&mut inc.lease(), find_pal(PERSIMMON_LIGHT)));
+    assert!(themes.set_palette(&mut inc.lease(), find_pal(PERSIMMON)));
     assert!(themes.set_feel(&mut inc.lease(), trough_id));
     step_delta.reset();
     let _ = inc.frame(false, &mut step_delta);
-    assert_matches_fresh(
-        &mut inc,
-        &THEME_LIGHT,
-        Some(&TROUGH),
-        "incremental != fresh on THEME_LIGHT round-trip",
-    );
+    assert_matches_fresh(&mut inc, &THEME_LIGHT, Some(&TROUGH), "THEME_LIGHT parity");
     assert!(themes.set_scheme(&mut inc.lease(), SchemeId::INSTALLED));
-    assert!(themes.set_palette(&mut inc.lease(), PaletteId::INSTALLED));
+    assert!(
+        !themes.set_palette(&mut inc.lease(), PaletteId::INSTALLED),
+        "PERSIMMON interns to PaletteId::INSTALLED"
+    );
 }

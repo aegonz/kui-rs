@@ -707,7 +707,7 @@ fn the_reserve_is_the_largest_list_not_a_sum() {
     };
     assert_eq!(reserves(&w), [reserve; 3]);
     w.set_keys(&[
-        Spec::new(0).finish(Finish::SmokedCrimson),
+        Spec::new(0).finish(Finish::Negative),
         Spec::new(1),
         Spec::new(2).finish(Finish::Primary),
     ]);
@@ -918,7 +918,7 @@ fn incremental_equals_fresh_for_the_root_look() {
     let mut keys = vec![
         Spec::new(0),
         Spec::new(1).finish(Finish::Primary),
-        Spec::new(2).finish(Finish::SmokedEmerald),
+        Spec::new(2).finish(Finish::Positive),
         Spec::new(3).enabled(false),
     ];
     let mut live = Window::new(&THEME, &keys, &[], 2.0);
@@ -946,7 +946,7 @@ fn incremental_equals_fresh_for_the_root_look() {
     live.set_keys(&keys);
     let hovered = [move_to(c0), tab_down, tab_up];
     check(&live, &keys, &hovered, "hovered, then disabled", &mut last);
-    keys[1] = keys[1].finish(Finish::SmokedCrimson);
+    keys[1] = keys[1].finish(Finish::Negative);
     live.set_keys(&keys);
     check(&live, &keys, &hovered, "a finish change", &mut last);
     live.send(&[leave()]);

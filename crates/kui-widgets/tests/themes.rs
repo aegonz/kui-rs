@@ -89,7 +89,7 @@ static WIDE: Feel = kui_widgets::probe::FEEL
     .with(Part::Key, Finish::Primary, &WIDE_DOME);
 
 /// Six faces: one over the key's cap.
-static OVER_LAYERS: [Layer; 6] = [Layer::Face(Fill::Flat(Token::RubFaceHi)); 6];
+static OVER_LAYERS: [Layer; 6] = [Layer::Face(Fill::Flat(Token::KeyFaceHi)); 6];
 /// A key drawing past its part's cap.
 static OVER_KEY: Recipe = {
     let base = kui_widgets::probe::FEEL.recipe(Part::Key, Finish::Neutral);
@@ -928,9 +928,33 @@ fn a_variant_changes_the_token_it_names() {
     let black = Srgb::hex(0);
     assert!(refusal(scheme(Token::Accent, black)).contains("chrome tokens only"));
     assert!(refusal(scheme(Token::Bg, half)).contains("opacity class"));
-    assert!(refusal(palette(Token::Bg, black)).contains("accent family's own tokens"));
-    assert!(refusal(palette(Token::AccentPressLo, black)).contains("accent family's own tokens"));
+    assert!(refusal(palette(Token::Bg, black)).contains("accent tokens only"));
+    assert!(refusal(palette(Token::Clear, black)).contains("accent tokens only"));
     assert!(refusal(palette(Token::Accent, half)).contains("opacity class"));
+    // Primary* and AccentPressLo overrides are accepted by Palette::with/with_dark/with_light.
+    let custom_pal = kui_widgets::probe::PALETTE
+        .derive("custom-accent")
+        .with(Token::AccentPressLo, Srgb::hex(0x11_22_33))
+        .with_dark(Token::PrimaryRimHover, Srgb::black(0.35))
+        .with_light(Token::PrimaryHovHi, Srgb::hex(0x44_66_88));
+    let mut light_slate = SLATE.derive("light-slate");
+    light_slate.dark = false;
+    assert_eq!(
+        custom_pal.block(&SLATE)[Token::AccentPressLo as usize - CHROME_TOKENS],
+        Srgb::hex(0x11_22_33)
+    );
+    assert_eq!(
+        custom_pal.block(&SLATE)[Token::PrimaryRimHover as usize - CHROME_TOKENS],
+        Srgb::black(0.35)
+    );
+    assert_eq!(
+        custom_pal.block(&light_slate)[Token::PrimaryHovHi as usize - CHROME_TOKENS],
+        Srgb::hex(0x44_66_88)
+    );
+    assert_ne!(
+        custom_pal.block(&SLATE)[Token::PrimaryHovHi as usize - CHROME_TOKENS],
+        Srgb::hex(0x44_66_88)
+    );
     let over = Srgb::rgba(0, 0, 0, 2.0);
     let under = Srgb::rgba(0, 0, 0, -0.5);
     assert!(refusal(scheme(Token::Bg, over)).contains("opacity class"));

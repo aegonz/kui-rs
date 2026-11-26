@@ -23,9 +23,10 @@
 //! buffer, and [`Feel::fits`] refuses a feel over a cap. Named feels live in
 //! theme crates (such as `kui-theme-rubber`) built on [`Feel::new`].
 
-use kui_core::layout::{EdgeInsets, Size};
+pub use kui_core::layout::{EdgeInsets, Size};
 use kui_core::node::{RecordReserve, SegmentSpec};
-use kui_core::paint::{Border, CornerRadii, Shadow};
+pub use kui_core::paint::CornerRadii;
+use kui_core::paint::{Border, Shadow};
 use kui_core::phase::PaintCx;
 use kui_records::KindId;
 
@@ -38,10 +39,11 @@ use crate::theme::Token;
 pub enum Part {
     /// A standalone key: a button.
     Key,
-    /// The focus ring around a standalone control (the prototype's
-    /// `outline: 2px; outline-offset: 2px`, :1859): drawn when the control
+    /// The focus ring around a standalone control: drawn when the control
     /// has focus by the keyboard.
     FocusRing,
+    /// The focus ring around a text field: drawn when the field has focus.
+    FieldRing,
     /// Depth-0 deck surface (`Token::Bg`, no shadows).
     Deck,
     /// Depth-−2 recessed bay surface (`Token::Bay`, `PressRim`, inner shadows).
@@ -53,13 +55,14 @@ pub enum Part {
 }
 
 /// How many parts there are.
-pub const PARTS: usize = 6;
+pub const PARTS: usize = 7;
 
 impl Part {
     /// Every part, in order.
     pub const ALL: [Self; PARTS] = [
         Self::Key,
         Self::FocusRing,
+        Self::FieldRing,
         Self::Deck,
         Self::Bay,
         Self::Raised,
@@ -67,13 +70,13 @@ impl Part {
     ];
 
     /// The most records a recipe of this part may draw in one state: the
-    /// largest list any state of any built-in feel draws. A widget
-    /// reserves it at mount; [`Feel::fits`] refuses a feel over it.
+    /// largest list any state of any feel may draw. A widget reserves it at
+    /// mount; [`Feel::fits`] refuses a feel over it.
     pub const fn cap(self) -> u32 {
         match self {
-            // Rubber's idle key: drop, lift, face, two inner shadows.
+            // Elevated key: two outer shadows, face, two inner shadows.
             Self::Key => 5,
-            Self::FocusRing | Self::Deck => 1,
+            Self::FocusRing | Self::FieldRing | Self::Deck => 1,
             // Bay: face + two inner shadows.
             Self::Bay => 3,
             // Raised slab and Float: two outer shadows, face, inner catchlight.
@@ -91,7 +94,12 @@ impl Part {
     pub const fn chassis(self) -> ChassisSpec {
         let quads = match self {
             Self::Key => Self::Key.cap() + Self::FocusRing.cap(),
-            Self::FocusRing | Self::Deck | Self::Bay | Self::Raised | Self::Float => self.cap(),
+            Self::FocusRing
+            | Self::FieldRing
+            | Self::Deck
+            | Self::Bay
+            | Self::Raised
+            | Self::Float => self.cap(),
         };
         ChassisSpec {
             reserve: RecordReserve::NONE.records(KindId::Quad, quads),
@@ -127,15 +135,15 @@ pub struct ChassisSpec {
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Finish {
-    /// The neutral rubber or metal of the feel.
+    /// The neutral material finish of the feel.
     #[default]
     Neutral,
     /// The solid accent dome: a form's submit.
     Primary,
-    /// The tinted emerald key (buy, accept).
-    SmokedEmerald,
-    /// The tinted crimson key (sell, deny, a guarded destructive key).
-    SmokedCrimson,
+    /// The tinted positive finish (buy, accept, confirm).
+    Positive,
+    /// The tinted negative finish (sell, deny, guarded destructive).
+    Negative,
 }
 
 /// How many finishes there are.
@@ -143,12 +151,8 @@ pub const FINISHES: usize = 4;
 
 impl Finish {
     /// Every finish, in order.
-    pub const ALL: [Self; FINISHES] = [
-        Self::Neutral,
-        Self::Primary,
-        Self::SmokedEmerald,
-        Self::SmokedCrimson,
-    ];
+    pub const ALL: [Self; FINISHES] =
+        [Self::Neutral, Self::Primary, Self::Positive, Self::Negative];
 }
 
 /// A control's state, as a recipe draws it. Focus is not one: the focus
@@ -277,8 +281,8 @@ pub enum Layer {
 /// What a recipe draws in one state.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StateLook {
-    /// The border's colour: [`Token::Clear`] for none (rubber's 1 pt
-    /// transparent border).
+    /// The border's colour: [`Token::Clear`] for none (a transparent border
+    /// preserves inset geometry without stroking a rim).
     pub border: Token,
     /// The label's and the glyphs' colour.
     pub ink: Token,
@@ -295,6 +299,14 @@ pub struct Layout {
     pub insets: EdgeInsets,
     /// Its least size.
     pub min: Size,
+}
+
+impl Layout {
+    /// Zero insets and zero minimum size, for rings and edge-to-edge surfaces.
+    pub const NONE: Self = Self {
+        insets: EdgeInsets::ZERO,
+        min: Size::ZERO,
+    };
 }
 
 /// Scrollbar track and thumb geometry provided by a [`Feel`], in logical
@@ -414,6 +426,54 @@ pub struct Recipe {
 }
 
 impl Recipe {
+    /// A static-appearance recipe sharing one [`StateLook`] across every
+    /// state, with no press motion and instant transitions.
+    pub const fn uniform(
+        radius: CornerRadii,
+        border_w: f32,
+        look: StateLook,
+        layout: &'static Layout,
+    ) -> Self {
+        Self {
+            radius,
+            border_w,
+            states: [look; STATES],
+            layout,
+            press: Press::NONE,
+            motion: [Transition::INSTANT; MOTIONS],
+        }
+    }
+
+    /// A focus-ring recipe drawing `layers` outside its control with zero
+    /// radius, border, layout room, and motion.
+    pub const fn ring(layers: &'static [Layer]) -> Self {
+        Self::uniform(
+            CornerRadii::ZERO,
+            0.0,
+            StateLook {
+                border: Token::Clear,
+                ink: Token::Accent,
+                layers,
+            },
+            &Layout::NONE,
+        )
+    }
+
+    /// A flat surface recipe (such as a deck) drawing `layers` with `ink`,
+    /// zero radius/border, and [`Layout::NONE`].
+    pub const fn flat(layers: &'static [Layer], ink: Token) -> Self {
+        Self::uniform(
+            CornerRadii::ZERO,
+            0.0,
+            StateLook {
+                border: Token::Clear,
+                ink,
+                layers,
+            },
+            &Layout::NONE,
+        )
+    }
+
     /// What state `state` draws.
     pub const fn look(&self, state: State) -> &StateLook {
         &self.states[state as usize]
@@ -523,10 +583,11 @@ impl Feel {
     }
 
     /// Whether every recipe stays within its part's cap
-    /// ([`Part::cap`]), a part's finishes share one layout, a focus ring's
-    /// recipe draws rings only, and scrollbar metrics are finite and positive.
-    /// A feel that does not is refused: a built-in one does not compile, and
-    /// [`crate::Theme::install`] stops on an app's.
+    /// ([`Part::cap`]), a part's finishes share one layout, every ring part
+    /// ([`Part::FocusRing`] and [`Part::FieldRing`]) draws rings only, and
+    /// scrollbar metrics are finite and positive. A feel that does not is
+    /// refused: a `const` / `static` feel asserted with `fits()` does not
+    /// compile, and [`crate::Theme::install`] stops on an app's.
     pub const fn fits(&self) -> bool {
         if !(self.scroll.thickness.is_finite()
             && self.scroll.thickness > 0.0
@@ -546,7 +607,7 @@ impl Feel {
                 let recipe = self.recipes[p][f];
                 if recipe.most_layers() > part.cap() as usize
                     || !same_layout(recipe.layout, first)
-                    || (matches!(part, Part::FocusRing) && !rings_only(recipe))
+                    || (matches!(part, Part::FocusRing | Part::FieldRing) && !rings_only(recipe))
                 {
                     return false;
                 }

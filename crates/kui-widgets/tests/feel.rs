@@ -623,7 +623,7 @@ fn every_record_is_the_probes() {
             assert_eq!(got, want, "{}: {swatch:?}", feel.name);
             let drawn_now = match swatch.part {
                 Part::Key => 2 + 1 + usize::from(swatch.ring),
-                Part::FocusRing | Part::Deck | Part::Bay => 1,
+                Part::FocusRing | Part::FieldRing | Part::Deck | Part::Bay => 1,
                 Part::Raised | Part::Float => 3,
             };
             assert_eq!(
@@ -857,10 +857,18 @@ fn a_feel_over_a_cap_split_in_layout_or_with_a_face_for_a_ring_is_refused() {
     static FLOAT_OVER: Feel = kui_widgets::probe::FEEL
         .derive("float over")
         .part(Part::Float, &SLAB_OVER_R);
+    static FIELD_RING_OVER: Feel = kui_widgets::probe::FEEL
+        .derive("field ring over")
+        .part(Part::FieldRing, &R2);
+    static FIELD_FACE_RING: Feel = kui_widgets::probe::FEEL
+        .derive("field face ring")
+        .part(Part::FieldRing, &FACE);
     assert!(kui_widgets::probe::FEEL.fits());
     assert!(FIT.fits(), "the control");
     assert!(!KEY_OVER.fits(), "six layers on a key");
     assert!(!RING_OVER.fits(), "two rings on a focus ring");
+    assert!(!FIELD_RING_OVER.fits(), "two rings on a field ring");
+    assert!(!FIELD_FACE_RING.fits(), "a face on a field ring");
     assert!(!DECK_OVER.fits(), "two layers on a deck");
     assert!(!BAY_OVER.fits(), "four layers on a bay");
     assert!(!RAISED_OVER.fits(), "five layers on a raised slab");

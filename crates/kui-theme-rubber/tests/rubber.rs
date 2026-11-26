@@ -1,5 +1,6 @@
 //! Verification tests for `kui-theme-rubber`: prototype palette entries,
-//! rim-over-face alpha solving, color mixes, recipe caps, and theme install.
+//! rim-over-face alpha solving, color mixes, recipe caps, Positive/Negative
+//! finishes, dual dark/light Persimmon rows, and theme install.
 
 use kui_core::phase::{Config, PAINT, Phases, Rd, lane};
 use kui_records::{FrameDelta, KindId, Paint, QuadRec, QuadVariant};
@@ -45,16 +46,37 @@ fn a_rim_is_solved_against_the_face_it_sits_on() {
 }
 
 #[test]
-fn mixes_match_the_prototype() {
+fn mixes_and_dual_persimmon_rows_match_the_prototype() {
     // color-mix(in srgb, #1f222a 82%, #14161a) = (29, 32, 39).
     assert_eq!(
-        DARK_TITANIUM.value(Token::RubFaceHi).unwrap().rgb,
+        DARK_TITANIUM.value(Token::KeyFaceHi).unwrap().rgb,
         [29, 32, 39]
     );
     // brightness(1.06) of #ff713d = (255, 120, 65).
-    let block = PERSIMMON.block(&DARK_TITANIUM);
-    let hov = block[Token::PrimaryHovHi as usize - CHROME_TOKENS];
+    let dark_block = PERSIMMON.block(&DARK_TITANIUM);
+    let hov = dark_block[Token::PrimaryHovHi as usize - CHROME_TOKENS];
     assert_eq!(hov.rgb, [255, 120, 65]);
+    assert_eq!(
+        dark_block[Token::Accent as usize - CHROME_TOKENS].rgb,
+        [0xff, 0x55, 0x1a]
+    );
+    assert_eq!(
+        dark_block[Token::AccentInk as usize - CHROME_TOKENS].rgb,
+        [0x12, 0x08, 0x04]
+    );
+
+    // Light row switches automatically under a light scheme.
+    let mut light_scheme = DARK_TITANIUM.derive("Light Test");
+    light_scheme.dark = false;
+    let light_block = PERSIMMON.block(&light_scheme);
+    assert_eq!(
+        light_block[Token::Accent as usize - CHROME_TOKENS].rgb,
+        [0xff, 0x4d, 0x00]
+    );
+    assert_eq!(
+        light_block[Token::AccentInk as usize - CHROME_TOKENS].rgb,
+        [0xff, 0xff, 0xff]
+    );
 }
 
 #[test]
@@ -78,6 +100,19 @@ fn rubber_fits_and_exposes_expected_recipes_and_bundle() {
             .len(),
         5
     );
+    // Positive and Negative have dedicated borderless Soft Rubber recipes.
+    let neutral = RUBBER.recipe(Part::Key, Finish::Neutral);
+    for (finish, expected_ink) in [
+        (Finish::Positive, Token::PositiveInk),
+        (Finish::Negative, Token::NegativeInk),
+    ] {
+        let r = RUBBER.recipe(Part::Key, finish);
+        assert_ne!(r, neutral, "{finish:?} must not alias Neutral");
+        assert_eq!(r.radius.top_left, 13.0);
+        assert_eq!(r.look(State::Idle).border, Token::Clear);
+        assert_eq!(r.look(State::Idle).ink, expected_ink);
+        assert_eq!(r.look(State::Idle).layers.len(), 5);
+    }
     // Verify derived schemes/palettes work cleanly over the exported consts.
     let custom = DARK_TITANIUM
         .derive("Custom")
@@ -94,23 +129,26 @@ fn rubber_theme_installs_and_paints_buttons_in_kui_widgets() {
         fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
             ui.add(Button::new(()));
             ui.add(Button::new(()).primary());
+            ui.add(Button::new(()).finish(Finish::Positive));
+            ui.add(Button::new(()).finish(Finish::Negative));
         }
     }
 
     let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
-    unrooted.set_viewport(320, 120, 1.0);
+    unrooted.set_viewport(320, 200, 1.0);
     let themes = THEME.install(&mut unrooted.lease());
     let mut phases = unrooted.root(themes.root(Panel));
     let mut delta = FrameDelta::new();
     let frame = phases.frame(true, &mut delta);
     assert!(frame.shown);
-    assert!(phases.visits().lane(PAINT) >= 2);
+    assert!(phases.visits().lane(PAINT) >= 4);
     assert!(!delta.segments().is_empty());
 
     // Soft Rubber draws each key's outer shadows + flat face strictly via
-    // palette slots (zero literal colors): neutral uses ShadowDrop / RubLift /
-    // RubFaceHi with transparent border and radius 13; Primary uses AccentGlow
-    // / AccentHi / PrimaryRim with border width 1.
+    // palette slots (zero literal colors): neutral uses ShadowDrop / KeyLift /
+    // KeyFaceHi with transparent border and radius 13; Primary uses AccentGlow
+    // / AccentHi / PrimaryRim with border width 1; Positive/Negative use their
+    // tinted faces with transparent border and radius 13.
     let look = themes.look();
     let mut key_quads: Vec<Vec<QuadRec>> = Vec::new();
     for seg in delta.segments() {
@@ -124,14 +162,14 @@ fn rubber_theme_installs_and_paints_buttons_in_kui_widgets() {
             key_quads.push(qs);
         }
     }
-    assert_eq!(key_quads.len(), 2, "neutral and primary keys");
+    assert_eq!(key_quads.len(), 4, "all four finishes");
     let neutral = &key_quads[0];
     assert_eq!(neutral.len(), 3);
     assert_eq!(neutral[0].variant(), Some(QuadVariant::Shadow));
     assert_eq!(neutral[0].fill_paint(), Some(look.paint(Token::ShadowDrop)));
-    assert_eq!(neutral[1].fill_paint(), Some(look.paint(Token::RubLift)));
+    assert_eq!(neutral[1].fill_paint(), Some(look.paint(Token::KeyLift)));
     let nface = neutral.last().expect("neutral face");
-    assert_eq!(nface.fill_paint(), Some(look.paint(Token::RubFaceHi)));
+    assert_eq!(nface.fill_paint(), Some(look.paint(Token::KeyFaceHi)));
     assert_eq!(nface.border_w, 0.0, "rubber neutral border is transparent");
     assert_eq!(nface.radii_f32(), [13.0; 4]);
 
@@ -143,6 +181,16 @@ fn rubber_theme_installs_and_paints_buttons_in_kui_widgets() {
     assert_eq!(pface.border_paint(), Some(look.paint(Token::PrimaryRim)));
     assert_eq!(pface.border_w, 1.0);
     assert_eq!(pface.radii_f32(), [13.0; 4]);
+
+    let pos_face = key_quads[2].last().expect("positive face");
+    assert_eq!(pos_face.fill_paint(), Some(look.paint(Token::PositiveHi)));
+    assert_eq!(pos_face.border_w, 0.0);
+    assert_eq!(pos_face.radii_f32(), [13.0; 4]);
+
+    let neg_face = key_quads[3].last().expect("negative face");
+    assert_eq!(neg_face.fill_paint(), Some(look.paint(Token::NegativeHi)));
+    assert_eq!(neg_face.border_w, 0.0);
+    assert_eq!(neg_face.radii_f32(), [13.0; 4]);
 
     for qs in &key_quads {
         for q in qs {

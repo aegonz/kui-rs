@@ -59,11 +59,11 @@ fn a_warm_hover_press_and_click_allocate_nothing() {
     };
     let rebinds = [
         vec![
-            Spec::new(0).finish(Finish::SmokedCrimson),
+            Spec::new(0).finish(Finish::Negative),
             Spec::new(1).finish(Finish::Primary),
         ],
         vec![
-            Spec::new(0).finish(Finish::SmokedCrimson),
+            Spec::new(0).finish(Finish::Negative),
             Spec::new(1).enabled(false),
         ],
         vec![Spec::new(0), Spec::new(1).finish(Finish::Primary)],

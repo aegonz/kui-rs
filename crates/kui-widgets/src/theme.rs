@@ -33,9 +33,9 @@ use kui_types::{Color, srgb_to_linear};
 /// alpha 0.
 ///
 /// Each token has an opacity class ([`Token::is_opaque`]), fixed here: a
-/// scheme or palette whose value breaks it does not build (a `const`
-/// check of each built-in), so a record marked opaque stays opaque after
-/// any switch.
+/// scheme or palette whose value breaks it does not build (checked at compile
+/// time by [`Scheme::new`] and [`Palette::new`]), so a record marked opaque
+/// stays opaque after any switch.
 #[repr(u16)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[allow(missing_docs)]
@@ -105,36 +105,36 @@ pub enum Token {
     StickyBg,
     PinShadow,
     HeadShadow,
-    // Soft Rubber.
-    RubFaceHi,
-    RubFaceLo,
-    RubLift,
-    RubShade,
-    RubShadeGroup,
-    RubShadeStrip,
-    RubSeam,
-    RubLiftSeam,
-    RubLiftStrip,
-    // Smoked emerald and crimson.
-    SmkShade,
-    SmkEmHi,
-    SmkEmLo,
-    SmkEmHovHi,
-    SmkEmHovLo,
-    SmkEmPrsHi,
-    SmkEmPrsLo,
-    SmkEmInk,
-    SmkEmInkHov,
-    SmkEmSheen,
-    SmkCrHi,
-    SmkCrLo,
-    SmkCrHovHi,
-    SmkCrHovLo,
-    SmkCrPrsHi,
-    SmkCrPrsLo,
-    SmkCrInk,
-    SmkCrInkHov,
-    SmkCrSheen,
+    // Elevated key shading and seams.
+    KeyFaceHi,
+    KeyFaceLo,
+    KeyLift,
+    KeyShade,
+    KeyShadeGroup,
+    KeyShadeStrip,
+    KeySeam,
+    KeyLiftSeam,
+    KeyLiftStrip,
+    // Tinted semantic finishes (positive / negative).
+    TintShade,
+    PositiveHi,
+    PositiveLo,
+    PositiveHoverHi,
+    PositiveHoverLo,
+    PositivePressHi,
+    PositivePressLo,
+    PositiveInk,
+    PositiveInkHover,
+    PositiveSheen,
+    NegativeHi,
+    NegativeLo,
+    NegativeHoverHi,
+    NegativeHoverLo,
+    NegativePressHi,
+    NegativePressLo,
+    NegativeInk,
+    NegativeInkHover,
+    NegativeSheen,
     // The accent block.
     Accent,
     AccentHi,
@@ -143,17 +143,16 @@ pub enum Token {
     AccentGlow,
     AccentRing,
     AccentInk,
-    /// `Accent` 7 % over `PressLo`: the selected chain half's end.
+    /// `Accent` 7 % over `PressLo`: the selected chain half's end (derived
+    /// from the active [`Scheme`]'s [`Token::PressLo`] when left [`Srgb::UNSET`]).
     AccentPressLo,
-    /// The Primary dome's faces with the prototype's `brightness(1.06)`
-    /// (hover) and `brightness(0.94)` (pressed) baked in.
+    /// The Primary control's hover and pressed face stops.
     PrimaryHovHi,
     PrimaryHovLo,
     PrimaryPrsHi,
     PrimaryPrsLo,
-    /// The Primary dome's rims and lights: white and black in the
-    /// prototype (its lines 170-185), solved against the dome's faces they
-    /// sit on, so they belong to the accent block.
+    /// The Primary control's rims and lights, solved against the Primary
+    /// faces they sit on.
     PrimaryRim,
     PrimaryRimHover,
     PrimaryRimPress,
@@ -168,10 +167,6 @@ pub const CHROME_TOKENS: usize = Token::Accent as usize;
 
 /// The accent block's length.
 pub const ACCENT_TOKENS: usize = Token::Clear as usize - CHROME_TOKENS;
-
-/// The accent tokens a palette gives; the rest of the block is derived
-/// from them and the scheme.
-pub const PALETTE_TOKENS: usize = Token::AccentPressLo as usize - CHROME_TOKENS;
 
 /// The first palette slot an app's own colours may use.
 ///
@@ -208,16 +203,16 @@ const TRANSLUCENT: &[Token] = &[
     Token::ChartGrid,
     Token::PinShadow,
     Token::HeadShadow,
-    Token::RubLift,
-    Token::RubShade,
-    Token::RubShadeGroup,
-    Token::RubShadeStrip,
-    Token::RubSeam,
-    Token::RubLiftSeam,
-    Token::RubLiftStrip,
-    Token::SmkShade,
-    Token::SmkEmSheen,
-    Token::SmkCrSheen,
+    Token::KeyLift,
+    Token::KeyShade,
+    Token::KeyShadeGroup,
+    Token::KeyShadeStrip,
+    Token::KeySeam,
+    Token::KeyLiftSeam,
+    Token::KeyLiftStrip,
+    Token::TintShade,
+    Token::PositiveSheen,
+    Token::NegativeSheen,
     Token::PrimaryRim,
     Token::PrimaryRimHover,
     Token::PrimaryRimPress,
@@ -293,6 +288,22 @@ impl Srgb {
     pub const fn rgba(r: u8, g: u8, b: u8, alpha: f32) -> Self {
         Self {
             rgb: [r, g, b],
+            alpha,
+        }
+    }
+
+    /// White (`rgb(255, 255, 255)`) at straight `alpha`.
+    pub const fn white(alpha: f32) -> Self {
+        Self {
+            rgb: [255, 255, 255],
+            alpha,
+        }
+    }
+
+    /// Black (`rgb(0, 0, 0)`) at straight `alpha`.
+    pub const fn black(alpha: f32) -> Self {
+        Self {
+            rgb: [0, 0, 0],
             alpha,
         }
     }
@@ -388,8 +399,8 @@ fn entry(c: Srgb, backdrop: Srgb) -> PaletteEntry {
 pub struct Scheme {
     /// Its name.
     pub name: &'static str,
-    /// Whether it is dark. A palette has a row per kind; the built-in
-    /// palettes give the dark row only, until a light scheme exists.
+    /// Whether it is dark (`true`) or light (`false`). A [`Palette`] selects
+    /// its dark or light row from this polarity.
     pub dark: bool,
     chrome: [Srgb; CHROME_TOKENS],
 }
@@ -441,8 +452,8 @@ impl Scheme {
         Self { name, ..*self }
     }
 
-    /// This scheme with `value` for chrome token `token`. The tokens a
-    /// built-in scheme mixes from this one keep their values.
+    /// This scheme with `value` for chrome token `token`. Other tokens
+    /// mixed from this one at construction time keep their existing values.
     ///
     /// # Panics
     ///
@@ -464,82 +475,101 @@ impl Scheme {
     }
 }
 
-/// A palette: the accent family. It holds the dark row; a light row comes
-/// with the light schemes.
+/// A palette: the accent token block, holding separate dark and light rows
+/// selected by [`Scheme::is_dark`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Palette {
     /// Its name.
     pub name: &'static str,
-    dark: [Srgb; PALETTE_TOKENS],
+    dark: [Srgb; ACCENT_TOKENS],
+    light: [Srgb; ACCENT_TOKENS],
 }
 
 impl Palette {
-    /// Construct a palette from its accent family tokens (`Accent` through
-    /// `AccentInk`), checking at compile time that every token is set and
-    /// matches its opacity class.
+    /// Construct a palette from complete dark and light accent token tables
+    /// (`Accent` through `PrimaryInset`), checking at compile time that every
+    /// token is set (except [`Token::AccentPressLo`], which may be left
+    /// [`Srgb::UNSET`] to mix `Accent` 7 % over the active [`Scheme`]'s
+    /// [`Token::PressLo`]) and matches its opacity class.
     ///
     /// # Panics
     ///
-    /// When any entry is unset or breaks its token's opacity class.
-    pub const fn new(name: &'static str, dark: [Srgb; PALETTE_TOKENS]) -> Self {
-        check_block(&dark, CHROME_TOKENS);
-        Self { name, dark }
+    /// When any entry is unset (other than [`Token::AccentPressLo`]) or breaks
+    /// its token's opacity class.
+    pub const fn new(
+        name: &'static str,
+        dark: [Srgb; ACCENT_TOKENS],
+        light: [Srgb; ACCENT_TOKENS],
+    ) -> Self {
+        check_accent_block(&dark);
+        check_accent_block(&light);
+        Self { name, dark, light }
     }
 
     /// A palette named `name` with this one's values, to change with
-    /// [`Self::with`]: an app's variant, registered with
-    /// [`crate::Themes::add_palette`].
+    /// [`Self::with`], [`Self::with_dark`], or [`Self::with_light`]: an app's
+    /// variant, registered with [`crate::Themes::add_palette`].
     pub const fn derive(&self, name: &'static str) -> Self {
         Self { name, ..*self }
     }
 
-    /// This palette with `value` for `token`, one of the accent tokens a
-    /// palette gives ([`Token::Accent`] to [`Token::AccentInk`]); the
-    /// rest of its block is derived from them.
+    /// This palette with `value` for accent token `token` on both its dark
+    /// and light rows.
     ///
     /// # Panics
     ///
-    /// When `token` is not one a palette gives, or `value` breaks its
-    /// opacity class or has an alpha outside 0-1: a `const` or `static`
-    /// palette does not build.
+    /// When `token` is not an accent token, or `value` breaks its opacity
+    /// class or has an alpha outside 0-1: a `const` or `static` palette does
+    /// not build.
     #[must_use]
     pub const fn with(mut self, token: Token, value: Srgb) -> Self {
-        assert!(
-            token.is_accent() && acc(token) < PALETTE_TOKENS,
-            "a palette gives the accent family's own tokens only"
-        );
-        assert!(
-            value.alpha >= 0.0 && value.alpha <= 1.0 && token.is_opaque() == value.is_opaque(),
-            "a value breaks its token's opacity class"
-        );
+        check_accent_override(token, value);
+        let idx = acc(token);
+        self.dark[idx] = value;
+        self.light[idx] = value;
+        self
+    }
+
+    /// This palette with `value` for accent token `token` on its dark row.
+    ///
+    /// # Panics
+    ///
+    /// When `token` is not an accent token, or `value` breaks its opacity
+    /// class or has an alpha outside 0-1.
+    #[must_use]
+    pub const fn with_dark(mut self, token: Token, value: Srgb) -> Self {
+        check_accent_override(token, value);
         self.dark[acc(token)] = value;
         self
     }
 
-    /// The accent block's values with `scheme`: the palette's own and
-    /// those derived from them and the scheme.
+    /// This palette with `value` for accent token `token` on its light row.
+    ///
+    /// # Panics
+    ///
+    /// When `token` is not an accent token, or `value` breaks its opacity
+    /// class or has an alpha outside 0-1.
+    #[must_use]
+    pub const fn with_light(mut self, token: Token, value: Srgb) -> Self {
+        check_accent_override(token, value);
+        self.light[acc(token)] = value;
+        self
+    }
+
+    /// The accent block's values with `scheme`: selects the dark or light row
+    /// by [`Scheme::is_dark`] and derives [`Token::AccentPressLo`] from
+    /// `scheme`'s [`Token::PressLo`] when that slot is [`Srgb::UNSET`].
     pub const fn block(&self, scheme: &Scheme) -> [Srgb; ACCENT_TOKENS] {
-        let row = &self.dark;
-        let mut out = [Srgb::UNSET; ACCENT_TOKENS];
-        let mut i = 0;
-        while i < PALETTE_TOKENS {
-            out[i] = row[i];
-            i += 1;
+        let mut out = if scheme.is_dark() {
+            self.dark
+        } else {
+            self.light
+        };
+        if out[acc(Token::AccentPressLo)].alpha < 0.0 {
+            let accent = out[acc(Token::Accent)];
+            let press_lo = scheme.chrome[Token::PressLo as usize];
+            out[acc(Token::AccentPressLo)] = accent.mix(0.07, press_lo);
         }
-        let accent = row[acc(Token::Accent)];
-        let hi = row[acc(Token::AccentHi)];
-        let lo = row[acc(Token::AccentLo)];
-        let press_lo = scheme.chrome[Token::PressLo as usize];
-        out[acc(Token::AccentPressLo)] = accent.mix(0.07, press_lo);
-        out[acc(Token::PrimaryHovHi)] = hi.brightness(1.06);
-        out[acc(Token::PrimaryHovLo)] = lo.brightness(1.06);
-        out[acc(Token::PrimaryPrsHi)] = lo.brightness(0.94);
-        out[acc(Token::PrimaryPrsLo)] = accent.brightness(0.94);
-        out[acc(Token::PrimaryRim)] = white(0.28);
-        out[acc(Token::PrimaryRimHover)] = white(0.42);
-        out[acc(Token::PrimaryRimPress)] = black(0.32);
-        out[acc(Token::PrimaryLight)] = white(0.38);
-        out[acc(Token::PrimaryInset)] = black(0.44);
         out
     }
 
@@ -610,14 +640,13 @@ const fn acc(token: Token) -> usize {
     token as usize - CHROME_TOKENS
 }
 
-/// White at `alpha`.
-const fn white(alpha: f32) -> Srgb {
-    Srgb::rgba(255, 255, 255, alpha)
-}
-
-/// Black at `alpha`.
-const fn black(alpha: f32) -> Srgb {
-    Srgb::rgba(0, 0, 0, alpha)
+/// Validates a single accent token override for [`Palette::with*`].
+const fn check_accent_override(token: Token, value: Srgb) {
+    assert!(token.is_accent(), "a palette gives the accent tokens only");
+    assert!(
+        value.alpha >= 0.0 && value.alpha <= 1.0 && token.is_opaque() == value.is_opaque(),
+        "a value breaks its token's opacity class"
+    );
 }
 
 /// The palette slot of `token` with these blocks, at full alpha;
@@ -671,9 +700,29 @@ const fn check_block(values: &[Srgb], first: usize) {
     let mut i = 0;
     while i < values.len() {
         let v = values[i];
-        assert!(v.alpha >= 0.0, "a token has no value");
+        assert!(v.alpha >= 0.0 && v.alpha <= 1.0, "a token has no value");
         assert!(
             token_at(first + i).is_opaque() == v.is_opaque(),
+            "a value breaks its token's opacity class"
+        );
+        i += 1;
+    }
+}
+
+/// Stops the build unless every accent token in `values` is set (except
+/// [`Token::AccentPressLo`], which may be left [`Srgb::UNSET`] to derive from
+/// the active scheme) and in its token's opacity class.
+const fn check_accent_block(values: &[Srgb; ACCENT_TOKENS]) {
+    let mut i = 0;
+    while i < values.len() {
+        let v = values[i];
+        if i == acc(Token::AccentPressLo) && v.alpha < 0.0 {
+            i += 1;
+            continue;
+        }
+        assert!(v.alpha >= 0.0 && v.alpha <= 1.0, "a token has no value");
+        assert!(
+            token_at(CHROME_TOKENS + i).is_opaque() == v.is_opaque(),
             "a value breaks its token's opacity class"
         );
         i += 1;
@@ -750,34 +799,34 @@ pub const ALL: [Token; CHROME_TOKENS + ACCENT_TOKENS] = {
         T::StickyBg,
         T::PinShadow,
         T::HeadShadow,
-        T::RubFaceHi,
-        T::RubFaceLo,
-        T::RubLift,
-        T::RubShade,
-        T::RubShadeGroup,
-        T::RubShadeStrip,
-        T::RubSeam,
-        T::RubLiftSeam,
-        T::RubLiftStrip,
-        T::SmkShade,
-        T::SmkEmHi,
-        T::SmkEmLo,
-        T::SmkEmHovHi,
-        T::SmkEmHovLo,
-        T::SmkEmPrsHi,
-        T::SmkEmPrsLo,
-        T::SmkEmInk,
-        T::SmkEmInkHov,
-        T::SmkEmSheen,
-        T::SmkCrHi,
-        T::SmkCrLo,
-        T::SmkCrHovHi,
-        T::SmkCrHovLo,
-        T::SmkCrPrsHi,
-        T::SmkCrPrsLo,
-        T::SmkCrInk,
-        T::SmkCrInkHov,
-        T::SmkCrSheen,
+        T::KeyFaceHi,
+        T::KeyFaceLo,
+        T::KeyLift,
+        T::KeyShade,
+        T::KeyShadeGroup,
+        T::KeyShadeStrip,
+        T::KeySeam,
+        T::KeyLiftSeam,
+        T::KeyLiftStrip,
+        T::TintShade,
+        T::PositiveHi,
+        T::PositiveLo,
+        T::PositiveHoverHi,
+        T::PositiveHoverLo,
+        T::PositivePressHi,
+        T::PositivePressLo,
+        T::PositiveInk,
+        T::PositiveInkHover,
+        T::PositiveSheen,
+        T::NegativeHi,
+        T::NegativeLo,
+        T::NegativeHoverHi,
+        T::NegativeHoverLo,
+        T::NegativePressHi,
+        T::NegativePressLo,
+        T::NegativeInk,
+        T::NegativeInkHover,
+        T::NegativeSheen,
         T::Accent,
         T::AccentHi,
         T::AccentLo,
@@ -867,7 +916,7 @@ mod tests {
         );
         assert_eq!(paint(Token::Clear, c, a), Paint::CLEAR);
         assert!(Token::Accent.is_accent() && Token::PrimaryInset.is_accent());
-        assert!(!Token::RubLift.is_accent() && Token::RubLift.backdrop() == Token::Bg);
+        assert!(!Token::KeyLift.is_accent() && Token::KeyLift.backdrop() == Token::Bg);
         assert!(!Token::Clear.is_opaque() && !Token::Clear.is_accent());
     }
 }
