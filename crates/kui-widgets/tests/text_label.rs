@@ -33,22 +33,24 @@ use kui_widgets::{
     WidgetProps,
 };
 
-const THEME: Theme = Theme::new(Scheme::DARK_TITANIUM, Palette::PERSIMMON, Feel::RUBBER);
+const THEME: Theme = kui_widgets::probe::THEME;
 
-const SLATE: Scheme = Scheme::DARK_TITANIUM
+const SLATE: Scheme = kui_widgets::probe::SCHEME
     .derive("label slate")
     .with(Token::Text, Srgb::hex(0xee_f0_f5))
     .with(Token::Bg, Srgb::hex(0x18_1c_22));
 
-const TEAL: Palette = Palette::PERSIMMON
+const TEAL: Palette = kui_widgets::probe::PALETTE
     .derive("label teal")
     .with(Token::Accent, Srgb::hex(0x00_aa_99));
 
 static ALT_KEY: Recipe = Recipe {
     radius: kui_core::paint::CornerRadii::all(2.0),
-    ..*Feel::RUBBER.recipe(Part::Key, Finish::Neutral)
+    ..*kui_widgets::probe::FEEL.recipe(Part::Key, Finish::Neutral)
 };
-static ALT_FEEL: Feel = Feel::RUBBER.derive("label alt").part(Part::Key, &ALT_KEY);
+static ALT_FEEL: Feel = kui_widgets::probe::FEEL
+    .derive("label alt")
+    .part(Part::Key, &ALT_KEY);
 
 const CAP: DeltaCapacity = DeltaCapacity {
     arena_bytes: 256 << 10,
@@ -340,29 +342,23 @@ impl Component for PropScreen {
 #[test]
 fn label_text_renders_glyphs_tokens_clear_and_rebind_reserve() {
     let (cfg, styles) = text_config(false);
-    let mut phases = Phases::new(
-        cfg,
-        || {},
-        Root::new(PropScreen {
-            st: None,
-            style: styles.body,
-        }),
-    );
-    let st = phases.lease().insert_state(|cx| PropScreenState {
-        text: cx.local(Text::from("Hi")),
-        shared: cx.local(ByPtr::new(Arc::<str>::from("AAPL"))),
-        ink: cx.local(Token::Accent),
-    });
-    let root = phases.root();
-    phases
-        .lease()
-        .body_mut::<Root<PropScreen>>(root)
-        .unwrap()
-        .component
-        .st = Some(st);
-    phases.set_viewport(400, 200, 1.0);
-    let themes = install_theme::<PropScreen>(&mut phases);
+    let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
+    unrooted.set_viewport(400, 200, 1.0);
+    let (themes, st) = {
+        let mut lease = unrooted.lease();
+        let themes = THEME.install(&mut lease);
+        let st = lease.insert_state(|cx| PropScreenState {
+            text: cx.local(Text::from("Hi")),
+            shared: cx.local(ByPtr::new(Arc::<str>::from("AAPL"))),
+            ink: cx.local(Token::Accent),
+        });
+        (themes, st)
+    };
     let look = themes.look();
+    let mut phases = unrooted.root(themes.root(PropScreen {
+        st: Some(st),
+        style: styles.body,
+    }));
 
     let mut delta = FrameDelta::with_capacity(CAP);
     step_frame(&mut phases, &mut delta, true);
@@ -757,38 +753,32 @@ fn make_leaf_window() -> (
 ) {
     let (cfg, styles) = text_config(false);
     let builds = Arc::new(AtomicU64::new(0));
-    let mut phases = Phases::new(
-        cfg,
-        || {},
-        Root::new(LeafScreen {
-            st: None,
-            styles,
-            builds: ByPtr::new(Arc::clone(&builds)),
-        }),
-    );
-    let (latest_price, latest_tx) = Latest::new(phases.changes(), 42_u64);
-    let (shared_sym, shared_tx) = Shared::new(
-        phases.changes(),
-        InlineText::<16>::from_str_truncating("AAPL"),
-    );
-    let st = phases.lease().insert_state(|cx| LeafState {
-        title: cx.local("Alpha".to_owned()),
-        alt_title: cx.local("Omega".to_owned()),
-        inline_px: cx.local(InlineText::from_str_truncating("100.12")),
-        count: cx.local(7),
-        latest_px: latest_price,
-        shared_sym,
-        use_alt: cx.local(false),
-    });
-    let root = phases.root();
-    phases
-        .lease()
-        .body_mut::<Root<LeafScreen>>(root)
-        .unwrap()
-        .component
-        .st = Some(st);
-    phases.set_viewport(400, 300, 1.0);
-    install_theme::<LeafScreen>(&mut phases);
+    let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
+    unrooted.set_viewport(400, 300, 1.0);
+    let (themes, st, latest_tx, shared_tx) = {
+        let mut lease = unrooted.lease();
+        let (latest_price, latest_tx) = Latest::new(lease.changes(), 42_u64);
+        let (shared_sym, shared_tx) = Shared::new(
+            lease.changes(),
+            InlineText::<16>::from_str_truncating("AAPL"),
+        );
+        let themes = THEME.install(&mut lease);
+        let st = lease.insert_state(|cx| LeafState {
+            title: cx.local("Alpha".to_owned()),
+            alt_title: cx.local("Omega".to_owned()),
+            inline_px: cx.local(InlineText::from_str_truncating("100.12")),
+            count: cx.local(7),
+            latest_px: latest_price,
+            shared_sym,
+            use_alt: cx.local(false),
+        });
+        (themes, st, latest_tx, shared_tx)
+    };
+    let phases = unrooted.root(themes.root(LeafScreen {
+        st: Some(st),
+        styles,
+        builds: ByPtr::new(Arc::clone(&builds)),
+    }));
     (phases, st, latest_tx, shared_tx, builds)
 }
 
@@ -858,27 +848,21 @@ fn label_of_reads_leaf_cells_with_zero_enclosing_build_and_fn_addr_eq() {
     // Positive control: prop-bound Label::text DOES re-run enclosing Build.
     let (cfg, styles) = text_config(false);
     let prop_builds = Arc::new(AtomicU64::new(0));
-    let mut prop_phases = Phases::new(
-        cfg,
-        || {},
-        Root::new(PropTickScreen {
-            st: None,
-            style: styles.single,
-            builds: ByPtr::new(Arc::clone(&prop_builds)),
-        }),
-    );
-    let pst = prop_phases.lease().insert_state(|cx| PropTickState {
-        text: cx.local(ByPtr::new(Arc::<str>::from("100.12"))),
-    });
-    let proot = prop_phases.root();
-    prop_phases
-        .lease()
-        .body_mut::<Root<PropTickScreen>>(proot)
-        .unwrap()
-        .component
-        .st = Some(pst);
-    prop_phases.set_viewport(300, 100, 1.0);
-    install_theme::<PropTickScreen>(&mut prop_phases);
+    let mut prop_unrooted = Phases::unrooted(cfg, || {}, |_| {});
+    prop_unrooted.set_viewport(300, 100, 1.0);
+    let (themes, pst) = {
+        let mut lease = prop_unrooted.lease();
+        let themes = THEME.install(&mut lease);
+        let pst = lease.insert_state(|cx| PropTickState {
+            text: cx.local(ByPtr::new(Arc::<str>::from("100.12"))),
+        });
+        (themes, pst)
+    };
+    let mut prop_phases = prop_unrooted.root(themes.root(PropTickScreen {
+        st: Some(pst),
+        style: styles.single,
+        builds: ByPtr::new(Arc::clone(&prop_builds)),
+    }));
     step_frame(&mut prop_phases, &mut delta, true);
     assert_eq!(prop_builds.load(Ordering::Relaxed), 1);
     prop_phases.lease().update(pst, |m, marks| {
@@ -925,28 +909,22 @@ impl Component for MemoPriceScreen {
 fn label_memo_backdates_subprecision_ticks_for_zero_build_measure_paint() {
     let (cfg, styles) = text_config(true);
     let builds = Arc::new(AtomicU64::new(0));
-    let mut phases = Phases::new(
-        cfg,
-        || {},
-        Root::new(MemoPriceScreen {
-            st: None,
-            style: styles.numeric,
-            builds: ByPtr::new(Arc::clone(&builds)),
-        }),
-    );
-    let st = phases.lease().insert_state(|cx| MemoPriceState {
-        price: cx.local(100.121),
-        shown: cx.memo(format_price),
-    });
-    let root = phases.root();
-    phases
-        .lease()
-        .body_mut::<Root<MemoPriceScreen>>(root)
-        .unwrap()
-        .component
-        .st = Some(st);
-    phases.set_viewport(300, 100, 1.0);
-    install_theme::<MemoPriceScreen>(&mut phases);
+    let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
+    unrooted.set_viewport(300, 100, 1.0);
+    let (themes, st) = {
+        let mut lease = unrooted.lease();
+        let themes = THEME.install(&mut lease);
+        let st = lease.insert_state(|cx| MemoPriceState {
+            price: cx.local(100.121),
+            shown: cx.memo(format_price),
+        });
+        (themes, st)
+    };
+    let mut phases = unrooted.root(themes.root(MemoPriceScreen {
+        st: Some(st),
+        style: styles.numeric,
+        builds: ByPtr::new(Arc::clone(&builds)),
+    }));
 
     let mut delta = FrameDelta::with_capacity(CAP);
     step_frame(&mut phases, &mut delta, true);
@@ -1063,23 +1041,20 @@ fn assert_full_numeric_table_zero_shapes(numeric: StyleId) -> f32 {
             ui.add(Label::of(st, |s| &s.figure, self.numeric));
         }
     }
-    let mut full_only = Phases::new(
-        text_config(false).0,
-        || {},
-        Root::new(FullOnlyNumeric { st: None, numeric }),
-    );
-    let full_st = full_only.lease().insert_state(|cx| NumericNarrowState {
-        figure: cx.local(InlineText::from_str_truncating("123,456.78")),
-    });
-    let root = full_only.root();
-    full_only
-        .lease()
-        .body_mut::<Root<FullOnlyNumeric>>(root)
-        .unwrap()
-        .component
-        .st = Some(full_st);
-    full_only.set_viewport(320, 200, 1.0);
-    install_theme::<FullOnlyNumeric>(&mut full_only);
+    let mut unrooted = Phases::unrooted(text_config(false).0, || {}, |_| {});
+    unrooted.set_viewport(320, 200, 1.0);
+    let (themes, full_st) = {
+        let mut lease = unrooted.lease();
+        let themes = THEME.install(&mut lease);
+        let full_st = lease.insert_state(|cx| NumericNarrowState {
+            figure: cx.local(InlineText::from_str_truncating("123,456.78")),
+        });
+        (themes, full_st)
+    };
+    let mut full_only = unrooted.root(themes.root(FullOnlyNumeric {
+        st: Some(full_st),
+        numeric,
+    }));
     wait_for_numeric(&mut full_only, numeric);
 
     let mut delta = FrameDelta::with_capacity(CAP);
@@ -1154,27 +1129,21 @@ fn numeric_label_takes_numeric_table_not_general_shaper() {
     // 2. Narrow `.numeric().single_line()` Label (w-design.md:116, Fable F7)
     // alongside full-width control: narrow box (< figure width) falls back to
     // general shaper, ellipsizes with "..." and keeps zero ink overflow.
-    let mut phases = Phases::new(
-        text_config(false).0,
-        || {},
-        Root::new(NumericNarrowScreen {
-            st: None,
-            numeric: styles.numeric,
-            narrow_w,
-        }),
-    );
-    let st = phases.lease().insert_state(|cx| NumericNarrowState {
-        figure: cx.local(InlineText::from_str_truncating("123,456.78")),
-    });
-    let root = phases.root();
-    phases
-        .lease()
-        .body_mut::<Root<NumericNarrowScreen>>(root)
-        .unwrap()
-        .component
-        .st = Some(st);
-    phases.set_viewport(320, 200, 1.0);
-    install_theme::<NumericNarrowScreen>(&mut phases);
+    let mut unrooted = Phases::unrooted(text_config(false).0, || {}, |_| {});
+    unrooted.set_viewport(320, 200, 1.0);
+    let (themes, st) = {
+        let mut lease = unrooted.lease();
+        let themes = THEME.install(&mut lease);
+        let st = lease.insert_state(|cx| NumericNarrowState {
+            figure: cx.local(InlineText::from_str_truncating("123,456.78")),
+        });
+        (themes, st)
+    };
+    let mut phases = unrooted.root(themes.root(NumericNarrowScreen {
+        st: Some(st),
+        numeric: styles.numeric,
+        narrow_w,
+    }));
     wait_for_numeric(&mut phases, styles.numeric);
 
     let mut delta = FrameDelta::with_capacity(CAP);
@@ -1381,26 +1350,20 @@ fn shared_text_rebind_with_equal_bytes_reruns_lanes_with_zero_shapes_and_empty_d
         }
     }
     let (cfg, styles) = text_config(false);
-    let mut phases = Phases::new(
-        cfg,
-        || {},
-        Root::new(SwapScreen {
-            st: None,
-            style: styles.single,
-        }),
-    );
-    let st = phases.lease().insert_state(|cx| SharedSwap {
-        sym: cx.local(ByPtr::new(Arc::<str>::from("AAPL"))),
-    });
-    let root = phases.root();
-    phases
-        .lease()
-        .body_mut::<Root<SwapScreen>>(root)
-        .unwrap()
-        .component
-        .st = Some(st);
-    phases.set_viewport(300, 100, 1.0);
-    install_theme::<SwapScreen>(&mut phases);
+    let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
+    unrooted.set_viewport(300, 100, 1.0);
+    let (themes, st) = {
+        let mut lease = unrooted.lease();
+        let themes = THEME.install(&mut lease);
+        let st = lease.insert_state(|cx| SharedSwap {
+            sym: cx.local(ByPtr::new(Arc::<str>::from("AAPL"))),
+        });
+        (themes, st)
+    };
+    let mut phases = unrooted.root(themes.root(SwapScreen {
+        st: Some(st),
+        style: styles.single,
+    }));
     let mut delta = FrameDelta::with_capacity(CAP);
     step_frame(&mut phases, &mut delta, true);
 
@@ -1486,21 +1449,22 @@ struct LabelSnap {
 
 fn build_scale_window(scale: f32) -> (Phases, Vec<NodeId>) {
     let (cfg, styles) = text_config(false);
-    let mut phases = Phases::new(cfg, || {}, Root::new(ScaleScreen { st: None, styles }));
-    let st = phases.lease().insert_state(|cx| ScaleState {
-        num: cx.local(InlineText::from_str_truncating("AAPL 184.25")),
-        raw: cx.local(184.25),
-        memo_long: cx.memo(fmt_scale_memo),
-    });
-    let root = phases.root();
-    phases
-        .lease()
-        .body_mut::<Root<ScaleScreen>>(root)
-        .unwrap()
-        .component
-        .st = Some(st);
-    phases.set_viewport((320.0 * scale) as u32, (260.0 * scale) as u32, scale);
-    install_theme::<ScaleScreen>(&mut phases);
+    let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
+    unrooted.set_viewport((320.0 * scale) as u32, (260.0 * scale) as u32, scale);
+    let (themes, st) = {
+        let mut lease = unrooted.lease();
+        let themes = THEME.install(&mut lease);
+        let st = lease.insert_state(|cx| ScaleState {
+            num: cx.local(InlineText::from_str_truncating("AAPL 184.25")),
+            raw: cx.local(184.25),
+            memo_long: cx.memo(fmt_scale_memo),
+        });
+        (themes, st)
+    };
+    let mut phases = unrooted.root(themes.root(ScaleScreen {
+        st: Some(st),
+        styles,
+    }));
     let mut delta = FrameDelta::with_capacity(CAP);
     phases.frame(true, &mut delta);
     let mut nodes = Vec::new();
@@ -1650,22 +1614,11 @@ impl Component for ButtonFeelControl {
 #[test]
 fn theme_switches_and_scoped_looks_run_zero_lanes_on_labels() {
     let (cfg, styles) = text_config(false);
-    let mut phases = Phases::new(
-        cfg,
-        || {},
-        Root::new(ThemeLabelScreen {
-            st: None,
-            style: styles.single,
-        }),
-    );
-    phases.set_viewport(300, 200, 1.0);
-    let (themes, slate, teal, alt, fixed_look) = {
-        let mut lease = phases.lease();
+    let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
+    unrooted.set_viewport(300, 200, 1.0);
+    let (themes, slate, teal, alt, fixed_look, st) = {
+        let mut lease = unrooted.lease();
         let themes = THEME.install(&mut lease);
-        assert!(Root::<ThemeLabelScreen>::set_look(
-            &mut lease,
-            themes.look()
-        ));
         let slate = themes.add_scheme(&mut lease, SLATE);
         let teal = themes.add_palette(&mut lease, TEAL);
         let alt = themes.add_feel(&mut lease, &ALT_FEEL);
@@ -1678,14 +1631,12 @@ fn theme_switches_and_scoped_looks_run_zero_lanes_on_labels() {
             memo: cx.memo(fmt_theme_memo),
             scoped: cx.local(fixed_look),
         });
-        let root = lease.root();
-        lease
-            .body_mut::<Root<ThemeLabelScreen>>(root)
-            .unwrap()
-            .component
-            .st = Some(st);
-        (themes, slate, teal, alt, fixed_look)
+        (themes, slate, teal, alt, fixed_look, st)
     };
+    let mut phases = unrooted.root(themes.root(ThemeLabelScreen {
+        st: Some(st),
+        style: styles.single,
+    }));
 
     let mut delta = FrameDelta::with_capacity(CAP);
     step_frame(&mut phases, &mut delta, true);
@@ -1999,16 +1950,15 @@ fn build_oracle_window(
     FeelId,
 ) {
     let (cfg, styles) = text_config(true);
-    let mut phases = Phases::new(cfg, || {}, Root::new(OracleScreen { st: None, styles }));
-    phases.set_viewport(
+    let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
+    unrooted.set_viewport(
         (320.0 * snap.scale) as u32,
         (240.0 * snap.scale) as u32,
         snap.scale,
     );
     let (st, themes, slate, teal, alt) = {
-        let mut lease = phases.lease();
+        let mut lease = unrooted.lease();
         let themes = THEME.install(&mut lease);
-        assert!(Root::<OracleScreen>::set_look(&mut lease, themes.look()));
         let slate = themes.add_scheme(&mut lease, SLATE);
         let teal = themes.add_palette(&mut lease, TEAL);
         let alt = themes.add_feel(&mut lease, &ALT_FEEL);
@@ -2023,14 +1973,12 @@ fn build_oracle_window(
             price: cx.local(snap.price),
             price_memo: cx.memo(fmt_oracle_price),
         });
-        let root = lease.root();
-        lease
-            .body_mut::<Root<OracleScreen>>(root)
-            .unwrap()
-            .component
-            .st = Some(st);
         (st, themes, slate, teal, alt)
     };
+    let mut phases = unrooted.root(themes.root(OracleScreen {
+        st: Some(st),
+        styles,
+    }));
     let mut delta = FrameDelta::with_capacity(CAP);
     phases.frame(true, &mut delta);
     (phases, st, themes, slate, teal, alt)

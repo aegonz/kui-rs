@@ -25,6 +25,7 @@ kui-oracle = { path = "crates/kui-oracle" }
 kui-records = { path = "crates/kui-records" }
 kui-render = { path = "crates/kui-render" }
 kui-text = { path = "crates/kui-text" }
+kui-theme-rubber = { path = "crates/kui-theme-rubber" }
 kui-types = { path = "crates/kui-types" }
 kui-widgets = { path = "crates/kui-widgets" }
 kui-perf-schema = { path = "crates/kui-perf-schema" }

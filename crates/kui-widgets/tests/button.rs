@@ -24,11 +24,10 @@ use kui_records::{KindId, Paint, QuadRec, QuadVariant, RowIndex, flags as rec};
 use kui_types::Color;
 use kui_widgets::theme::{CHROME_TOKENS, Srgb};
 use kui_widgets::{
-    Button, Component, Feel, Finish, Interaction, Look, Palette, Part, Root, Scheme, State, Theme,
-    Token, Ui,
+    Button, Component, Finish, Interaction, Look, Part, Root, State, Theme, Token, Ui,
 };
 
-const THEME: Theme = Theme::new(Scheme::DARK_TITANIUM, Palette::PERSIMMON, Feel::RUBBER);
+const THEME: Theme = kui_widgets::probe::THEME;
 
 /// A key's records as drawn today, by state: outer shadows and the face
 /// (inner shadows are skipped), plus the ring when it shows.
@@ -729,12 +728,12 @@ fn the_reserve_is_the_largest_list_not_a_sum() {
     );
 }
 
-/// Soft Rubber as drawn today: each state's records are its outer shadows
+/// The probe feel as drawn today: each state's records are its outer shadows
 /// and its face, flat at the gradient's first stop, in palette slots of
-/// the root's look; the Primary dome's face is bordered with its rim. No
-/// record names a literal colour.
+/// the root's look; the key face is bordered with its rim. No record names a
+/// literal colour.
 #[test]
-fn rubber_draws_its_recipes_flat() {
+fn probe_draws_its_recipes_flat() {
     let keys = [Spec::new(0), Spec::new(1).finish(Finish::Primary)];
     let mut w = Window::new(&THEME, &keys, &[], 2.0);
     let look = look(&w);
@@ -744,17 +743,17 @@ fn rubber_draws_its_recipes_flat() {
     assert_eq!(neutral.len(), 3);
     assert_eq!(neutral[0].variant(), Some(QuadVariant::Shadow));
     assert_eq!(neutral[0].fill_paint(), Some(look.paint(Token::ShadowDrop)));
-    assert_eq!(neutral[1].fill_paint(), Some(look.paint(Token::RubLift)));
+    assert_eq!(neutral[1].fill_paint(), Some(look.paint(Token::ShadowLift)));
     assert_eq!(
         face(&neutral).fill_paint(),
-        Some(look.paint(Token::RubFaceHi))
+        Some(look.paint(Token::RaiseHi))
     );
     assert_eq!(
-        face(&neutral).border_w,
-        0.0,
-        "rubber's border is transparent"
+        face(&neutral).border_paint(),
+        Some(look.paint(Token::RaiseRim))
     );
-    assert_eq!(face(&neutral).radii_f32(), [13.0; 4]);
+    assert_eq!(face(&neutral).border_w, 1.0);
+    assert_eq!(face(&neutral).radii_f32(), [10.0; 4]);
     let dome = w.quads(k[1]);
     assert_eq!(dome[0].fill_paint(), Some(look.paint(Token::AccentGlow)));
     assert_eq!(face(&dome).fill_paint(), Some(look.paint(Token::AccentHi)));
@@ -820,7 +819,7 @@ fn the_keys_pixels_at_three_scales() {
         let frame = w.pixels();
         let px = |w: &Window, at| w.pixel(&frame, at);
         let cases = [
-            (k[0], Token::RubFaceHi),
+            (k[0], Token::RaiseHi),
             (k[1], Token::AccentHi),
             (k[2], Token::PressHi),
         ];
@@ -883,7 +882,7 @@ fn the_keys_pixels_at_three_scales() {
         );
         // The positive control: the states' faces differ.
         let faces = [
-            Token::RubFaceHi,
+            Token::RaiseHi,
             Token::RaiseHoverHi,
             Token::PressHi,
             Token::AccentHi,

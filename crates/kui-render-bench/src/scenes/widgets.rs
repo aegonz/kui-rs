@@ -9,9 +9,13 @@
 //! (kui-widgets' `ab` module), so a switch that drew nothing new stops the
 //! run.
 
+use kui_core::paint::CornerRadii;
 use kui_records::FrameDelta;
 use kui_render::WindowConfig;
+use kui_theme_rubber::{DARK_TITANIUM, RUBBER, THEME};
 use kui_widgets::ab::{KEYS, ThemeLoad, ThemeStep};
+use kui_widgets::feel::{Feel, Finish, Part, Recipe};
+use kui_widgets::theme::{Scheme, Srgb, Token};
 
 use super::SceneGrid;
 use super::quads::{Phase, SCALE, TARGET};
@@ -19,6 +23,28 @@ use super::quads::{Phase, SCALE, TARGET};
 /// The quads a key draws at rest under Soft Rubber today (outer shadows
 /// and the face).
 const KEY_QUADS: usize = 3;
+
+static SWITCH_KEY: Recipe = Recipe {
+    radius: CornerRadii::all(6.0),
+    ..*RUBBER.recipe(Part::Key, Finish::Neutral)
+};
+static SWITCH_DOME: Recipe = Recipe {
+    radius: CornerRadii::all(6.0),
+    ..*RUBBER.recipe(Part::Key, Finish::Primary)
+};
+static SWITCH_RING: Recipe = Recipe {
+    radius: CornerRadii::all(6.0),
+    ..*RUBBER.recipe(Part::FocusRing, Finish::Neutral)
+};
+static SWITCH: Feel = RUBBER
+    .derive("bench switch")
+    .part(Part::Key, &SWITCH_KEY)
+    .with(Part::Key, Finish::Primary, &SWITCH_DOME)
+    .part(Part::FocusRing, &SWITCH_RING);
+const NIGHT: Scheme = DARK_TITANIUM
+    .derive("bench night")
+    .with(Token::Bg, Srgb::hex(0x20_24_2a))
+    .with(Token::PressLo, Srgb::hex(0x10_12_18));
 
 /// The board, its feel switched one way or back each tick.
 pub struct FeelSwitch {
@@ -30,7 +56,15 @@ impl FeelSwitch {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            load: ThemeLoad::with_viewport(ThemeStep::Feel, TARGET.0, TARGET.1, SCALE),
+            load: ThemeLoad::with_theme(
+                ThemeStep::Feel,
+                TARGET.0,
+                TARGET.1,
+                SCALE,
+                THEME,
+                &SWITCH,
+                NIGHT,
+            ),
         }
     }
 }

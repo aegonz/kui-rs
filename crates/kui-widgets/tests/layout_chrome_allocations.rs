@@ -17,13 +17,13 @@ use kui_widgets::feel::{Layout, Recipe};
 use kui_widgets::theme::Srgb;
 use kui_widgets::{
     Button, Component, Divider, Elevation, Feel, FeelId, Finish, GridLayout, Look, Palette,
-    PaletteId, Part, Root, Scheme, SchemeId, Spacer, Surface, Theme, Themes, Token, Ui,
+    PaletteId, Part, Scheme, SchemeId, Spacer, Surface, Theme, Themes, Token, Ui,
 };
 
 #[global_allocator]
 static ALLOC: Counting = Counting::untagged();
 
-const THEME: Theme = Theme::new(Scheme::DARK_TITANIUM, Palette::PERSIMMON, Feel::RUBBER);
+const THEME: Theme = kui_widgets::probe::THEME;
 
 const DELTA: DeltaCapacity = DeltaCapacity {
     arena_bytes: 64 << 10,
@@ -35,9 +35,9 @@ const DELTA: DeltaCapacity = DeltaCapacity {
 
 static SHARP_RAISED: Recipe = Recipe {
     radius: kui_core::paint::CornerRadii::all(4.0),
-    ..*Feel::RUBBER.recipe(Part::Raised, Finish::Neutral)
+    ..*kui_widgets::probe::FEEL.recipe(Part::Raised, Finish::Neutral)
 };
-static SHARP: Feel = Feel::RUBBER
+static SHARP: Feel = kui_widgets::probe::FEEL
     .derive("alloc sharp")
     .part(Part::Raised, &SHARP_RAISED);
 
@@ -47,14 +47,16 @@ static WIDE_BAY_LAYOUT: Layout = Layout {
 };
 static WIDE_BAY: Recipe = Recipe {
     layout: &WIDE_BAY_LAYOUT,
-    ..*Feel::RUBBER.recipe(Part::Bay, Finish::Neutral)
+    ..*kui_widgets::probe::FEEL.recipe(Part::Bay, Finish::Neutral)
 };
-static WIDE: Feel = Feel::RUBBER.derive("alloc wide").part(Part::Bay, &WIDE_BAY);
+static WIDE: Feel = kui_widgets::probe::FEEL
+    .derive("alloc wide")
+    .part(Part::Bay, &WIDE_BAY);
 
-const SLATE: Scheme = Scheme::DARK_TITANIUM
+const SLATE: Scheme = kui_widgets::probe::SCHEME
     .derive("alloc slate")
     .with(Token::Bg, Srgb::hex(0x20_24_2a));
-const TEAL: Palette = Palette::PERSIMMON
+const TEAL: Palette = kui_widgets::probe::PALETTE
     .derive("alloc teal")
     .with(Token::Accent, Srgb::hex(0x00_99_88));
 
@@ -155,18 +157,18 @@ struct AllocRig {
 
 impl AllocRig {
     fn new() -> Self {
-        let mut phases = Phases::new(
+        let mut unrooted = Phases::unrooted(
             Config {
                 nodes: 256,
                 rows: 64,
                 ..Config::default()
             },
             || {},
-            Root::new(Screen(None)),
+            |_| {},
         );
-        phases.set_viewport(400, 400, 2.0);
+        unrooted.set_viewport(400, 400, 2.0);
         let (st, themes, sharp, wide, slate, teal, scope) = {
-            let mut lease = phases.lease();
+            let mut lease = unrooted.lease();
             let themes = THEME.install(&mut lease);
             let sharp = themes.add_feel(&mut lease, &SHARP);
             let wide = themes.add_feel(&mut lease, &WIDE);
@@ -186,15 +188,9 @@ impl AllocRig {
                 ]))),
                 scoped: cx.local(scope),
             });
-            let root = lease.root();
-            lease
-                .body_mut::<Root<Screen>>(root)
-                .expect("root")
-                .component
-                .0 = Some(st);
-            assert!(Root::<Screen>::set_look(&mut lease, themes.look()));
             (st, themes, sharp, wide, slate, teal, scope)
         };
+        let phases = unrooted.root(themes.root(Screen(Some(st))));
         let mut rig = Self {
             phases,
             delta: FrameDelta::with_capacity(DELTA),

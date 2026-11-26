@@ -13,7 +13,7 @@
 //!   (`dependency_gate` isolates `kui-reference` from `kui-oracle` and Cargo
 //!   forbids a cyclic `kui-app -> kui-reference` dev-dependency, so `FullRa0Scene`
 //!   mirrors `kui_reference::Reference`'s exact structure, dimensions, gaps,
-//!   padding, styles, and `Scheme::DARK_TITANIUM.layer_background()` clear 1:1
+//!   padding, styles, and `kui_theme_rubber::DARK_TITANIUM.layer_background()` clear 1:1
 //!   and asserts structural parity.)
 
 mod common;
@@ -32,13 +32,14 @@ use kui_records::{DeltaCapacity, FrameDelta, PaletteEntry};
 use kui_render::{DeviceOptions, DeviceShared, RetainedTarget, WindowConfig, WindowRenderer};
 use kui_text::testing::plex_sans;
 use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextStyle};
+use kui_theme_rubber::{DARK_TITANIUM, THEME};
 use kui_types::Color;
 use kui_widgets::{
-    Button, Component, Divider, Elevation, Feel, FieldState, GridLayout, Label, Palette, Scheme,
-    Scroll, ScrollState, Spacer, Surface, Text, TextField, Theme, Token, Ui,
+    Button, Component, Divider, Elevation, FieldState, GridLayout, Label, Scroll, ScrollState,
+    Spacer, Surface, Text, TextField, Token, Ui,
 };
 
-const DECK: Color = Scheme::DARK_TITANIUM.layer_background();
+const DECK: Color = DARK_TITANIUM.layer_background();
 const LIST_COUNT: u32 = 1_000;
 const CAP: DeltaCapacity = DeltaCapacity {
     arena_bytes: 2 << 20,
@@ -349,8 +350,7 @@ fn verify_sharp_list_at_scale(scale: f32) {
     unrooted.set_viewport(w_px, h_px, scale);
     let (themes, scroll_st) = {
         let mut lease = unrooted.lease();
-        let themes =
-            Theme::new(Scheme::DARK_TITANIUM, Palette::PERSIMMON, Feel::RUBBER).install(&mut lease);
+        let themes = THEME.install(&mut lease);
         let scroll_st = lease.insert_state(ScrollState::new);
         (themes, scroll_st)
     };
@@ -525,8 +525,7 @@ fn verify_full_scene_at_scale(scale: f32) {
     unrooted.set_viewport(w_px, h_px, scale);
     let (themes, form_st, scroll_st) = {
         let mut lease = unrooted.lease();
-        let themes =
-            Theme::new(Scheme::DARK_TITANIUM, Palette::PERSIMMON, Feel::RUBBER).install(&mut lease);
+        let themes = THEME.install(&mut lease);
         let form_st = lease.insert_state(|cx| FormModel {
             symbol: FieldState::with_capacity(cx, 256),
             note: FieldState::with_capacity(cx, 256),

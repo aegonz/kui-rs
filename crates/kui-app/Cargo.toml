@@ -62,6 +62,7 @@ kui-render = { workspace = true, features = ["testing"] }
 # End-to-end M1 widget tests (W2a scroll container pixel-exact proof, RA0
 # oracle, and F-397 headless theme-switch tests): dev-only, gated in
 # kui-core's `tests/dependency_gate.rs`.
+kui-theme-rubber.workspace = true
 kui-widgets.workspace = true
 image.workspace = true
 

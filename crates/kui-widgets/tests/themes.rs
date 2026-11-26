@@ -23,40 +23,44 @@ use kui_widgets::{
     Recipe, Root, Scheme, SchemeId, State, Theme, Themes, Token, Ui,
 };
 
-const THEME: Theme = Theme::new(Scheme::DARK_TITANIUM, Palette::PERSIMMON, Feel::RUBBER);
+const THEME: Theme = kui_widgets::probe::THEME;
 
 /// Soft Rubber's neutral key with squarer corners: another recipe in the
 /// same layout.
 static SQUARE_KEY: Recipe = Recipe {
     radius: CornerRadii::all(4.0),
-    ..*Feel::RUBBER.recipe(Part::Key, Finish::Neutral)
+    ..*kui_widgets::probe::FEEL.recipe(Part::Key, Finish::Neutral)
 };
 /// Soft Rubber but its neutral key.
-static SQUARE: Feel = Feel::RUBBER
-    .derive("square")
-    .with(Part::Key, Finish::Neutral, &SQUARE_KEY);
+static SQUARE: Feel =
+    kui_widgets::probe::FEEL
+        .derive("square")
+        .with(Part::Key, Finish::Neutral, &SQUARE_KEY);
 
 /// Soft Rubber's neutral key with half its corners.
 static ROUND_KEY: Recipe = Recipe {
     radius: CornerRadii::all(8.0),
-    ..*Feel::RUBBER.recipe(Part::Key, Finish::Neutral)
+    ..*kui_widgets::probe::FEEL.recipe(Part::Key, Finish::Neutral)
 };
 /// Soft Rubber but its neutral key, another way.
-static ROUND: Feel = Feel::RUBBER
-    .derive("round")
-    .with(Part::Key, Finish::Neutral, &ROUND_KEY);
+static ROUND: Feel =
+    kui_widgets::probe::FEEL
+        .derive("round")
+        .with(Part::Key, Finish::Neutral, &ROUND_KEY);
 
 /// Rubber's key room, another static of the same values.
-static SAME_ROOM: Layout = *Feel::RUBBER.recipe(Part::Key, Finish::Neutral).layout;
+static SAME_ROOM: Layout = *kui_widgets::probe::FEEL
+    .recipe(Part::Key, Finish::Neutral)
+    .layout;
 /// SQUARE's neutral key in that room.
 static SAME_ROOM_KEY: Recipe = Recipe {
     layout: &SAME_ROOM,
     radius: CornerRadii::all(4.0),
-    ..*Feel::RUBBER.recipe(Part::Key, Finish::Neutral)
+    ..*kui_widgets::probe::FEEL.recipe(Part::Key, Finish::Neutral)
 };
 /// SQUARE with its key room at another address.
 static SAME_ROOM_FEEL: Feel =
-    Feel::RUBBER
+    kui_widgets::probe::FEEL
         .derive("same room")
         .with(Part::Key, Finish::Neutral, &SAME_ROOM_KEY);
 
@@ -72,24 +76,23 @@ static WIDE_LAYOUT: Layout = Layout {
 };
 static WIDE_KEY: Recipe = Recipe {
     layout: &WIDE_LAYOUT,
-    ..*Feel::RUBBER.recipe(Part::Key, Finish::Neutral)
+    ..*kui_widgets::probe::FEEL.recipe(Part::Key, Finish::Neutral)
 };
 static WIDE_DOME: Recipe = Recipe {
     layout: &WIDE_LAYOUT,
-    ..*Feel::RUBBER.recipe(Part::Key, Finish::Primary)
+    ..*kui_widgets::probe::FEEL.recipe(Part::Key, Finish::Primary)
 };
 /// Soft Rubber with every key finish in the larger room.
-static WIDE: Feel = Feel::RUBBER.derive("wide").part(Part::Key, &WIDE_KEY).with(
-    Part::Key,
-    Finish::Primary,
-    &WIDE_DOME,
-);
+static WIDE: Feel = kui_widgets::probe::FEEL
+    .derive("wide")
+    .part(Part::Key, &WIDE_KEY)
+    .with(Part::Key, Finish::Primary, &WIDE_DOME);
 
 /// Six faces: one over the key's cap.
 static OVER_LAYERS: [Layer; 6] = [Layer::Face(Fill::Flat(Token::RubFaceHi)); 6];
 /// A key drawing past its part's cap.
 static OVER_KEY: Recipe = {
-    let base = Feel::RUBBER.recipe(Part::Key, Finish::Neutral);
+    let base = kui_widgets::probe::FEEL.recipe(Part::Key, Finish::Neutral);
     let idle = StateLook {
         layers: &OVER_LAYERS,
         ..*base.look(State::Idle)
@@ -101,12 +104,12 @@ static OVER_KEY: Recipe = {
 };
 
 /// Dark Titanium with another background and pressed low.
-const SLATE: Scheme = Scheme::DARK_TITANIUM
+const SLATE: Scheme = kui_widgets::probe::SCHEME
     .derive("slate")
     .with(Token::Bg, Srgb::hex(0x20_24_2a))
     .with(Token::PressLo, Srgb::hex(0x10_12_18));
 /// Persimmon's teal sibling.
-const TEAL: Palette = Palette::PERSIMMON
+const TEAL: Palette = kui_widgets::probe::PALETTE
     .derive("teal")
     .with(Token::Accent, Srgb::hex(0x00_99_88))
     .with(Token::AccentHi, Srgb::hex(0x22_bb_aa));
@@ -259,7 +262,9 @@ fn the_same_room_elsewhere_measures_nothing() {
     let themes = w.themes();
     let same = themes.add_feel(&mut w.phases.lease(), &SAME_ROOM_FEEL);
     let room: &Layout = &SAME_ROOM;
-    let rubber = Feel::RUBBER.recipe(Part::Key, Finish::Neutral).layout;
+    let rubber = kui_widgets::probe::FEEL
+        .recipe(Part::Key, Finish::Neutral)
+        .layout;
     assert!(!std::ptr::eq(room, rubber), "the control: another address");
     assert!(themes.set_feel(&mut w.phases.lease(), same));
     assert_eq!(lanes(&w.frame()), [0, 0, 3], "no key measures");
@@ -283,7 +288,7 @@ fn a_scope_holds_its_own_feel_or_the_windows() {
     let k = w.keys();
     assert_eq!(k.len(), 7);
     let corners = |w: &Window| (corner(w, k[0]), corner(w, k[5]), corner(w, k[6]));
-    assert_eq!(corners(&w), (13.0, 8.0, 8.0));
+    assert_eq!(corners(&w), (10.0, 8.0, 8.0));
     let inner = quads(&w, &k[5..]);
     assert!(themes.set_feel(&mut w.phases.lease(), square));
     assert_eq!(
@@ -302,14 +307,14 @@ fn a_scope_holds_its_own_feel_or_the_windows() {
         [0, 0, 5],
         "following, its keys switch with the window's"
     );
-    assert_eq!(corners(&w), (13.0, 13.0, 13.0));
+    assert_eq!(corners(&w), (10.0, 10.0, 10.0));
     assert!(themes.set_scope_feel(&mut w.phases.lease(), scope, Some(round)));
     assert_eq!(
         lanes(&w.frame()),
         [0, 0, 2],
         "its own again: its keys alone"
     );
-    assert_eq!(corners(&w), (13.0, 8.0, 8.0));
+    assert_eq!(corners(&w), (10.0, 8.0, 8.0));
     assert_eq!(quads(&w, &k[5..]), inner, "back to the records they had");
     {
         let lease = w.phases.lease();
@@ -338,7 +343,7 @@ fn a_look_ends_with_its_closure() {
     w.set_free(&[Spec::new(20)]);
     let k = w.keys();
     assert_eq!(k.len(), 2);
-    assert_eq!((corner(&w, k[0]), corner(&w, k[1])), (4.0, 13.0));
+    assert_eq!((corner(&w, k[0]), corner(&w, k[1])), (4.0, 10.0));
 }
 
 /// A look takes another look's scope and keeps its own blocks: a key
@@ -416,7 +421,7 @@ fn scheme_and_palette_switches_write_the_palette_alone() {
     );
     assert_eq!(
         slots(&writes[0], AccentBlock::AMBIENT.base(), ACCENT_TOKENS),
-        Palette::PERSIMMON.entries(&SLATE)
+        kui_widgets::probe::PALETTE.entries(&SLATE)
     );
     assert_ne!(SLATE.layer_background(), THEME.layer_background());
     assert_eq!(
@@ -440,10 +445,13 @@ fn scheme_and_palette_switches_write_the_palette_alone() {
     assert_eq!((visits.nodes_visited(), writes.len()), (0, 0), "nothing");
     assert!(themes.set_scheme(&mut w.phases.lease(), SchemeId::INSTALLED));
     let (_, writes) = w.frame_palette();
-    assert_ne!(TEAL.entries(&Scheme::DARK_TITANIUM), TEAL.entries(&SLATE));
+    assert_ne!(
+        TEAL.entries(&kui_widgets::probe::SCHEME),
+        TEAL.entries(&SLATE)
+    );
     assert_eq!(
         slots(&writes[0], AccentBlock::AMBIENT.base(), ACCENT_TOKENS),
-        TEAL.entries(&Scheme::DARK_TITANIUM),
+        TEAL.entries(&kui_widgets::probe::SCHEME),
         "a scheme switch solves the palette held, not the installed one"
     );
     assert_eq!(quads(&w, &k), before, "no record changed");
@@ -502,10 +510,13 @@ fn fixed_blocks_keep_their_colours() {
     );
     assert_eq!(
         slots(&writes[0], chrome.base(), CHROME_TOKENS),
-        Scheme::DARK_TITANIUM.entries(),
+        kui_widgets::probe::SCHEME.entries(),
         "the fixed chrome kept its scheme"
     );
-    assert_ne!(TEAL.entries(&SLATE), TEAL.entries(&Scheme::DARK_TITANIUM));
+    assert_ne!(
+        TEAL.entries(&SLATE),
+        TEAL.entries(&kui_widgets::probe::SCHEME)
+    );
     assert_eq!(
         slots(&writes[0], accent.base(), ACCENT_TOKENS),
         TEAL.entries(&SLATE),
@@ -549,8 +560,8 @@ fn an_accent_under_a_fixed_chrome_is_solved_against_it() {
         (chrome, ink.expect("room"), pinned.expect("room"))
     };
     assert!(chrome.base() < ink.base() && ink.base() < pinned.base());
-    let titanium = &Scheme::DARK_TITANIUM;
-    let persimmon = Palette::PERSIMMON;
+    let titanium = &kui_widgets::probe::SCHEME;
+    let persimmon = kui_widgets::probe::PALETTE;
     let (_, writes) = w.frame_palette();
     assert_eq!(writes.len(), 1, "the three blocks, one range");
     assert_eq!(
@@ -616,7 +627,7 @@ fn fixed_blocks_stop_below_the_apps_slots() {
     let schemes: Vec<SchemeId> = [0x30_30_30, 0x40_40_40, 0x50_50_50, 0x60_60_60]
         .into_iter()
         .map(|bg| {
-            let scheme = Scheme::DARK_TITANIUM
+            let scheme = kui_widgets::probe::SCHEME
                 .derive("fixed")
                 .with(Token::Bg, Srgb::hex(bg));
             themes.add_scheme(&mut lease, scheme)
@@ -685,19 +696,22 @@ fn registering_again_gives_the_same_id() {
     let mut w = Window::new(&THEME, &[], &[], 1.0);
     let themes = w.themes();
     let mut lease = w.phases.lease();
-    assert_eq!(themes.add_feel(&mut lease, Feel::RUBBER), FeelId::INSTALLED);
+    assert_eq!(
+        themes.add_feel(&mut lease, &kui_widgets::probe::FEEL),
+        FeelId::INSTALLED
+    );
     let square = themes.add_feel(&mut lease, &SQUARE);
     assert_ne!(square, FeelId::INSTALLED);
     assert_eq!(themes.add_feel(&mut lease, &SQUARE), square);
     assert_eq!(
-        themes.add_scheme(&mut lease, Scheme::DARK_TITANIUM),
+        themes.add_scheme(&mut lease, kui_widgets::probe::SCHEME),
         SchemeId::INSTALLED
     );
     let slate = themes.add_scheme(&mut lease, SLATE);
     assert_ne!(slate, SchemeId::INSTALLED);
     assert_eq!(themes.add_scheme(&mut lease, SLATE), slate);
     assert_eq!(
-        themes.add_palette(&mut lease, Palette::PERSIMMON),
+        themes.add_palette(&mut lease, kui_widgets::probe::PALETTE),
         PaletteId::INSTALLED
     );
     assert!(!themes.set_palette(&mut lease, foreign), "not registered");
@@ -711,9 +725,10 @@ fn registering_again_gives_the_same_id() {
 #[test]
 #[should_panic(expected = "draws past a part's cap")]
 fn a_feel_that_does_not_fit_is_refused() {
-    static OVER: Feel = Feel::RUBBER
-        .derive("over")
-        .with(Part::Key, Finish::Neutral, &OVER_KEY);
+    static OVER: Feel =
+        kui_widgets::probe::FEEL
+            .derive("over")
+            .with(Part::Key, Finish::Neutral, &OVER_KEY);
     let mut w = Window::new(&THEME, &[], &[], 1.0);
     let themes = w.themes();
     themes.add_feel(&mut w.phases.lease(), &OVER);
@@ -887,14 +902,14 @@ fn a_variant_changes_the_token_it_names() {
             let want = match token {
                 Token::Accent => Srgb::hex(0x00_99_88),
                 Token::AccentHi => Srgb::hex(0x22_bb_aa),
-                _ => Palette::PERSIMMON.block(&SLATE)[i - CHROME_TOKENS],
+                _ => kui_widgets::probe::PALETTE.block(&SLATE)[i - CHROME_TOKENS],
             };
             assert_eq!(TEAL.block(&SLATE)[i - CHROME_TOKENS], want, "{token:?}");
         } else {
             let want = match token {
                 Token::Bg => Some(Srgb::hex(0x20_24_2a)),
                 Token::PressLo => Some(Srgb::hex(0x10_12_18)),
-                _ => Scheme::DARK_TITANIUM.value(token),
+                _ => kui_widgets::probe::SCHEME.value(token),
             };
             assert_eq!(SLATE.value(token), want, "{token:?}");
         }
@@ -902,12 +917,12 @@ fn a_variant_changes_the_token_it_names() {
     let half = Srgb::rgba(0, 0, 0, 0.5);
     let scheme = |token, value| {
         move || {
-            let _ = Scheme::DARK_TITANIUM.with(token, value);
+            let _ = kui_widgets::probe::SCHEME.with(token, value);
         }
     };
     let palette = |token, value| {
         move || {
-            let _ = Palette::PERSIMMON.with(token, value);
+            let _ = kui_widgets::probe::PALETTE.with(token, value);
         }
     };
     let black = Srgb::hex(0);

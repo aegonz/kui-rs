@@ -34,7 +34,7 @@ use kui_widgets::{
     Theme, Themes, Token, Tracks, Ui,
 };
 
-const THEME: Theme = Theme::new(Scheme::DARK_TITANIUM, Palette::PERSIMMON, Feel::RUBBER);
+const THEME: Theme = kui_widgets::probe::THEME;
 
 const DELTA: DeltaCapacity = DeltaCapacity {
     arena_bytes: 64 << 10,
@@ -44,7 +44,7 @@ const DELTA: DeltaCapacity = DeltaCapacity {
     ids: 64,
 };
 
-const SLATE: Scheme = Scheme::DARK_TITANIUM
+const SLATE: Scheme = kui_widgets::probe::SCHEME
     .derive("slate")
     .with(Token::Bg, Srgb::hex(0x20_24_2a))
     .with(Token::Bay, Srgb::hex(0x16_1a_22))
@@ -52,16 +52,16 @@ const SLATE: Scheme = Scheme::DARK_TITANIUM
     .with(Token::FloatHi, Srgb::hex(0x28_2d_38))
     .with(Token::Hairline, Srgb::rgba(255, 255, 255, 0.25));
 
-const TEAL: Palette = Palette::PERSIMMON
+const TEAL: Palette = kui_widgets::probe::PALETTE
     .derive("teal")
     .with(Token::Accent, Srgb::hex(0x00_99_88))
     .with(Token::AccentHi, Srgb::hex(0x22_bb_aa));
 
 static SHARP_RAISED: Recipe = Recipe {
     radius: kui_core::paint::CornerRadii::all(3.0),
-    ..*Feel::RUBBER.recipe(Part::Raised, Finish::Neutral)
+    ..*kui_widgets::probe::FEEL.recipe(Part::Raised, Finish::Neutral)
 };
-static SHARP_FEEL: Feel = Feel::RUBBER
+static SHARP_FEEL: Feel = kui_widgets::probe::FEEL
     .derive("sharp raised")
     .part(Part::Raised, &SHARP_RAISED);
 
@@ -71,9 +71,11 @@ static WIDE_BAY_LAYOUT: Layout = Layout {
 };
 static WIDE_BAY: Recipe = Recipe {
     layout: &WIDE_BAY_LAYOUT,
-    ..*Feel::RUBBER.recipe(Part::Bay, Finish::Neutral)
+    ..*kui_widgets::probe::FEEL.recipe(Part::Bay, Finish::Neutral)
 };
-static WIDE_BAY_FEEL: Feel = Feel::RUBBER.derive("wide bay").part(Part::Bay, &WIDE_BAY);
+static WIDE_BAY_FEEL: Feel = kui_widgets::probe::FEEL
+    .derive("wide bay")
+    .part(Part::Bay, &WIDE_BAY);
 
 fn lanes(v: Visits) -> [u64; 4] {
     [v.lane(BUILD), v.lane(MEASURE), v.lane(PLACE), v.lane(PAINT)]
@@ -280,21 +282,12 @@ fn spacer_flex_and_fixed_layout_without_segments_or_paint() {
     }
 
     // Runs under Look::BARE (no theme installed).
-    let mut phases = Phases::new(Config::default(), || {}, Root::new(Screen(None)));
-    phases.set_viewport(400, 400, 2.0);
-    let st = {
-        let mut lease = phases.lease();
-        let st = lease.insert_state(|cx| Model {
-            gap: cx.local(10.0),
-        });
-        let root = lease.root();
-        lease
-            .body_mut::<Root<Screen>>(root)
-            .expect("root")
-            .component
-            .0 = Some(st);
-        st
-    };
+    let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
+    unrooted.set_viewport(400, 400, 2.0);
+    let st = unrooted.lease().insert_state(|cx| Model {
+        gap: cx.local(10.0),
+    });
+    let mut phases = unrooted.root(Root::new(Screen(Some(st))));
     let mut delta = FrameDelta::with_capacity(DELTA);
     let first = {
         let before = phases.visits();
@@ -700,24 +693,19 @@ fn check_surface_pixels(phases: &Phases, surfaces: &[NodeId], img: &OracleFrame,
 fn surface_elevations_records_layout_pixels_and_in_place_switching() {
     for scale in [1.0_f32, 1.5, 2.0] {
         let (pw, ph) = ((260.0 * scale).ceil() as u32, (620.0 * scale).ceil() as u32);
-        let mut phases = Phases::new(Config::default(), || {}, Root::new(SurfaceBoard(None)));
-        phases.set_viewport(pw, ph, scale);
-        let (st, look) = {
-            let mut lease = phases.lease();
+        let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
+        unrooted.set_viewport(pw, ph, scale);
+        let (st, themes) = {
+            let mut lease = unrooted.lease();
             let st = lease.insert_state(|cx| SurfaceModel {
                 dynamic: cx.local(Elevation::Deck),
                 custom_pad: cx.local(None),
             });
-            let root = lease.root();
-            lease
-                .body_mut::<Root<SurfaceBoard>>(root)
-                .expect("root")
-                .component
-                .0 = Some(st);
             let themes = THEME.install(&mut lease);
-            assert!(Root::<SurfaceBoard>::set_look(&mut lease, themes.look()));
-            (st, themes.look())
+            (st, themes)
         };
+        let look = themes.look();
+        let mut phases = unrooted.root(themes.root(SurfaceBoard(Some(st))));
         let mut delta = FrameDelta::with_capacity(DELTA);
         phases.frame(false, &mut delta);
         delta.reset();
@@ -824,23 +812,17 @@ impl Component for MixedBoard {
 
 #[test]
 fn surface_feel_and_scheme_switches_visit_only_affected_lanes() {
-    let mut phases = Phases::new(Config::default(), || {}, Root::new(MixedBoard(None)));
-    phases.set_viewport(400, 400, 1.0);
+    let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
+    unrooted.set_viewport(400, 400, 1.0);
     let (st, themes) = {
-        let mut lease = phases.lease();
+        let mut lease = unrooted.lease();
         let st = lease.insert_state(|cx| MixedModel {
             scoped: cx.local(None),
         });
-        let root = lease.root();
-        lease
-            .body_mut::<Root<MixedBoard>>(root)
-            .expect("root")
-            .component
-            .0 = Some(st);
         let themes = THEME.install(&mut lease);
-        assert!(Root::<MixedBoard>::set_look(&mut lease, themes.look()));
         (st, themes)
     };
+    let mut phases = unrooted.root(themes.root(MixedBoard(Some(st))));
     let mut delta = FrameDelta::with_capacity(DELTA);
     phases.frame(false, &mut delta);
     delta.reset();
@@ -1033,24 +1015,15 @@ fn core_grid_reference(scale: f32) -> (Phases, Vec<NodeId>) {
 #[test]
 fn grid_adapter_matches_core_grid_visits_shared_tracks_and_empty_guard() {
     for scale in [1.0_f32, 1.5, 2.0] {
-        let mut w = Phases::new(Config::default(), || {}, Root::new(GridScreen(None)));
-        w.set_viewport((400.0 * scale) as u32, (400.0 * scale) as u32, scale);
-        let st = {
-            let mut lease = w.lease();
-            let st = lease.insert_state(|cx| GridModel {
-                tick: cx.local(0),
-                gap: cx.local(6.0),
-                shared: cx.local(None),
-                empty: cx.local(false),
-            });
-            let root = lease.root();
-            lease
-                .body_mut::<Root<GridScreen>>(root)
-                .expect("root")
-                .component
-                .0 = Some(st);
-            st
-        };
+        let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
+        unrooted.set_viewport((400.0 * scale) as u32, (400.0 * scale) as u32, scale);
+        let st = unrooted.lease().insert_state(|cx| GridModel {
+            tick: cx.local(0),
+            gap: cx.local(6.0),
+            shared: cx.local(None),
+            empty: cx.local(false),
+        });
+        let mut w = unrooted.root(Root::new(GridScreen(Some(st))));
         let mut delta = FrameDelta::with_capacity(DELTA);
         w.frame(false, &mut delta);
         delta.reset();
@@ -1152,15 +1125,12 @@ fn grid_gap_change_in_fixed_box_runs_exactly_one_measure_and_one_place() {
             });
         }
     }
-    let mut w = Phases::new(Config::default(), || {}, Root::new(FixedGrid(None)));
-    w.set_viewport(400, 400, 1.0);
-    let st = {
-        let mut lease = w.lease();
-        let st = lease.insert_state(|cx| GapOnly { gap: cx.local(4.0) });
-        let root = lease.root();
-        lease.body_mut::<Root<FixedGrid>>(root).unwrap().component.0 = Some(st);
-        st
-    };
+    let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
+    unrooted.set_viewport(400, 400, 1.0);
+    let st = unrooted
+        .lease()
+        .insert_state(|cx| GapOnly { gap: cx.local(4.0) });
+    let mut w = unrooted.root(Root::new(FixedGrid(Some(st))));
     let mut delta = FrameDelta::with_capacity(DELTA);
     w.frame(false, &mut delta);
     delta.reset();
@@ -1324,31 +1294,28 @@ fn no_literal_colors_in_any_w1a_2a_record_with_controls() {
         }
     }
 
-    let mut phases = Phases::new(
+    let mut unrooted = Phases::unrooted(
         Config {
             nodes: 256,
             rows: 64,
             ..Config::default()
         },
         || {},
-        Root::new(EveryWidget { fixed_look: None }),
+        |_| {},
     );
-    phases.set_viewport(400, 600, 2.0);
-    {
-        let mut lease = phases.lease();
+    unrooted.set_viewport(400, 600, 2.0);
+    let (themes, fixed_look) = {
+        let mut lease = unrooted.lease();
         let themes = THEME.install(&mut lease);
         let fixed = themes
             .fixed_chrome(&mut lease, SchemeId::INSTALLED)
             .expect("fixed chrome");
         let fixed_look = themes.look().with_chrome(fixed);
-        let root = lease.root();
-        lease
-            .body_mut::<Root<EveryWidget>>(root)
-            .expect("root")
-            .component
-            .fixed_look = Some(fixed_look);
-        assert!(Root::<EveryWidget>::set_look(&mut lease, themes.look()));
-    }
+        (themes, fixed_look)
+    };
+    let mut phases = unrooted.root(themes.root(EveryWidget {
+        fixed_look: Some(fixed_look),
+    }));
     let mut delta = FrameDelta::with_capacity(DELTA);
     phases.frame(false, &mut delta);
     delta.reset();
@@ -1538,18 +1505,18 @@ struct OracleWindow {
 
 impl OracleWindow {
     fn new(spec: &OracleSpec) -> Self {
-        let mut phases = Phases::new(
+        let mut unrooted = Phases::unrooted(
             Config {
                 nodes: 256,
                 rows: 64,
                 ..Config::default()
             },
             || {},
-            Root::new(OracleScreen(None)),
+            |_| {},
         );
-        phases.set_viewport(360, 420, 1.0);
+        unrooted.set_viewport(360, 420, 1.0);
         let (st, themes, schemes, palettes, feels, scope, fixed_chrome) = {
-            let mut lease = phases.lease();
+            let mut lease = unrooted.lease();
             let themes = THEME.install(&mut lease);
             let slate = themes.add_scheme(&mut lease, SLATE);
             let teal = themes.add_palette(&mut lease, TEAL);
@@ -1575,15 +1542,9 @@ impl OracleWindow {
                 shared_tracks: cx.local(ByPtr::new(Arc::from(spec.grid_cols.clone()))),
                 scoped_look: cx.local(scoped_look),
             });
-            let root = lease.root();
-            lease
-                .body_mut::<Root<OracleScreen>>(root)
-                .expect("root")
-                .component
-                .0 = Some(st);
-            assert!(Root::<OracleScreen>::set_look(&mut lease, themes.look()));
             (st, themes, schemes, palettes, feels, scope, fixed_chrome)
         };
+        let phases = unrooted.root(themes.root(OracleScreen(Some(st))));
         let mut w = Self {
             phases,
             delta: FrameDelta::with_capacity(DELTA),

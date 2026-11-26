@@ -201,6 +201,8 @@ pub use kui_app as app;
 pub use kui_core as core;
 pub use kui_records as records;
 pub use kui_text as text;
+#[cfg(feature = "default-theme")]
+pub use kui_theme_rubber as theme_rubber;
 pub use kui_types as types;
 pub use kui_widgets as widgets;
 
@@ -249,6 +251,9 @@ pub mod prelude {
         ScrollAxes, ScrollState, Spacer, Surface, Text, TextField, Theme, Themes, Toggle, Token,
         Tracks,
     };
+    // Default theme bundle when `default-theme` is enabled.
+    #[cfg(feature = "default-theme")]
+    pub use kui_theme_rubber::{DARK_TITANIUM, PERSIMMON, RUBBER};
     // The containers a view lays its nodes out in, how they align and fit
     // their children, and a child's place in its parent's layout
     // (kui-core).

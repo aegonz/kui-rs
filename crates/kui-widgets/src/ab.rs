@@ -23,7 +23,8 @@ use kui_records::{DeltaCapacity, FrameDelta, PaletteEntry};
 
 use crate::feel::{Feel, Finish, Part, Recipe};
 use crate::look::{Theme, WidgetProps};
-use crate::theme::{ACCENT_TOKENS, CHROME_TOKENS, ChromeBlock, Palette, Scheme, Srgb, Token};
+use crate::probe;
+use crate::theme::{ACCENT_TOKENS, CHROME_TOKENS, ChromeBlock, Scheme, Srgb, Token};
 use crate::themes::{FeelId, SchemeId, Themes};
 use crate::{Button, Component, Root, Ui, Widget};
 
@@ -38,36 +39,36 @@ const ROW: usize = 40;
 /// The board's viewport, in pixels at scale 1.
 const VIEW: (u32, u32) = (2_048, 2_048);
 
-/// Rubber's key, its corners squarer: another recipe in the same layout.
+/// Probe key with squarer corners: another recipe in the same layout.
 static SWITCH_KEY: Recipe = Recipe {
     radius: CornerRadii::all(6.0),
-    ..*Feel::RUBBER.recipe(Part::Key, Finish::Neutral)
+    ..*probe::FEEL.recipe(Part::Key, Finish::Neutral)
 };
-/// Rubber's dome, its corners squarer.
+/// Probe Primary key with squarer corners.
 static SWITCH_DOME: Recipe = Recipe {
     radius: CornerRadii::all(6.0),
-    ..*Feel::RUBBER.recipe(Part::Key, Finish::Primary)
+    ..*probe::FEEL.recipe(Part::Key, Finish::Primary)
 };
-/// Rubber's focus ring, its corners squarer.
+/// Probe focus ring with squarer corners.
 static SWITCH_RING: Recipe = Recipe {
     radius: CornerRadii::all(6.0),
-    ..*Feel::RUBBER.recipe(Part::FocusRing, Finish::Neutral)
+    ..*probe::FEEL.recipe(Part::FocusRing, Finish::Neutral)
 };
-/// Rubber with another recipe in every part and finish, each in the same
+/// Probe feel with another recipe in every part and finish, each in the same
 /// layout: a switch to it repaints every key and measures none.
-static SWITCH: Feel = Feel::RUBBER
+static SWITCH: Feel = probe::FEEL
     .derive("bench switch")
     .part(Part::Key, &SWITCH_KEY)
     .with(Part::Key, Finish::Primary, &SWITCH_DOME)
     .part(Part::FocusRing, &SWITCH_RING);
-/// Rubber with its Primary key alone overridden.
+/// Probe feel with its Primary key alone overridden.
 static OVERRIDE: Feel =
-    Feel::RUBBER
+    probe::FEEL
         .derive("bench override")
         .with(Part::Key, Finish::Primary, &SWITCH_DOME);
-/// Dark Titanium with another background and pressed low: a switch to it
+/// Probe scheme with another background and pressed low: a switch to it
 /// writes every token of both ambient blocks.
-const NIGHT: Scheme = Scheme::DARK_TITANIUM
+const NIGHT: Scheme = probe::SCHEME
     .derive("bench night")
     .with(Token::Bg, Srgb::hex(0x20_24_2a))
     .with(Token::PressLo, Srgb::hex(0x10_12_18));
@@ -75,11 +76,11 @@ const NIGHT: Scheme = Scheme::DARK_TITANIUM
 /// What a [`ThemeLoad`] frame switches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThemeStep {
-    /// `widgets/feel_switch_1k`: the window's feel, between Rubber and a
-    /// feel that differs in every part. Paint runs on every key.
+    /// `widgets/feel_switch_1k`: the window's feel, between the installed feel
+    /// and one that differs in every part. Paint runs on every key.
     Feel,
-    /// `widgets/feel_override_1k`: between Rubber and a feel that differs
-    /// in the Primary key alone. Paint runs on the 100 Primary keys.
+    /// `widgets/feel_override_1k`: between the installed feel and one that
+    /// differs in the Primary key alone. Paint runs on the 100 Primary keys.
     Override,
     /// `widgets/scheme_switch_1k`: the window's scheme. No lane runs; the
     /// palette publishes both ambient blocks.
@@ -112,24 +113,41 @@ impl ThemeLoad {
     /// renderer's target), past its first frame.
     #[must_use]
     pub fn with_viewport(step: ThemeStep, width: u32, height: u32, scale: f32) -> Self {
-        let config = Config {
-            nodes: 2 * KEYS,
-            rows: 64,
-            ..Config::default()
-        };
-        let mut phases = Phases::new(config, || {}, Root::new(Board));
-        phases.set_viewport(width, height, scale);
-        let mut lease = phases.lease();
-        let theme = Theme::new(Scheme::DARK_TITANIUM, Palette::PERSIMMON, Feel::RUBBER);
-        let themes = theme.install(&mut lease);
-        assert!(Root::<Board>::set_look(&mut lease, themes.look()));
         let other = if step == ThemeStep::Override {
             &OVERRIDE
         } else {
             &SWITCH
         };
-        let feel = themes.add_feel(&mut lease, other);
-        let scheme = themes.add_scheme(&mut lease, NIGHT);
+        Self::with_theme(step, width, height, scale, probe::THEME, other, NIGHT)
+    }
+
+    /// The board driven by a caller-supplied `theme`, alternate `other_feel`,
+    /// and alternate `other_scheme`.
+    #[must_use]
+    pub fn with_theme(
+        step: ThemeStep,
+        width: u32,
+        height: u32,
+        scale: f32,
+        theme: Theme,
+        other_feel: &'static Feel,
+        other_scheme: Scheme,
+    ) -> Self {
+        let config = Config {
+            nodes: 2 * KEYS,
+            rows: 64,
+            ..Config::default()
+        };
+        let mut unrooted = Phases::unrooted(config, || {}, |_| {});
+        unrooted.set_viewport(width, height, scale);
+        let (themes, feel, scheme) = {
+            let mut lease = unrooted.lease();
+            let themes = theme.install(&mut lease);
+            let feel = themes.add_feel(&mut lease, other_feel);
+            let scheme = themes.add_scheme(&mut lease, other_scheme);
+            (themes, feel, scheme)
+        };
+        let phases = unrooted.root(themes.root(Board));
         let mut load = Self {
             phases,
             delta: FrameDelta::with_capacity(DeltaCapacity::STARTING),
@@ -311,15 +329,11 @@ impl BuilderLoad {
             rows: 64,
             ..Config::default()
         };
-        let mut phases = Phases::new(config, || {}, Root::new(LeafList(None)));
-        let mut lease = phases.lease();
-        let st = lease.insert_state(|cx| Leaves { tick: cx.local(0) });
-        let root = lease.root();
-        lease
-            .body_mut::<Root<LeafList>>(root)
-            .expect("the list is the root")
-            .component
-            .0 = Some(st);
+        let mut unrooted = Phases::unrooted(config, || {}, |_| {});
+        let st = unrooted
+            .lease()
+            .insert_state(|cx| Leaves { tick: cx.local(0) });
+        let phases = unrooted.root(Root::new(LeafList(Some(st))));
         let mut load = Self {
             phases,
             delta: FrameDelta::with_capacity(DeltaCapacity::STARTING),

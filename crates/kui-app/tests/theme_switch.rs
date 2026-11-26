@@ -23,7 +23,8 @@ use kui_app::testing::{Env, Harness};
 use kui_core::phase::PAINT;
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_render::regions::AllocRegion;
-use kui_widgets::{Feel, FeelId, Palette, Root, Scheme, Theme};
+use kui_theme_rubber::THEME;
+use kui_widgets::{FeelId, Root};
 
 #[global_allocator]
 static ALLOC: Counting = Counting::tagged(kui_render::regions::current_index);
@@ -43,7 +44,7 @@ fn a_1000_key_feel_switch_paints_1000_idles_quietly_and_allocates_nothing() {
 
     let env = Env::PANEL.with_pixels();
     let mut harness = Harness::with_config(env, board_config(), Root::new(Board));
-    let theme = Theme::new(Scheme::DARK_TITANIUM, Palette::PERSIMMON, Feel::RUBBER);
+    let theme = THEME;
     let (themes, switch_feel) = harness.edit(|lease| {
         let themes = theme.install(lease);
         assert!(Root::<Board>::set_look(lease, themes.look()));
@@ -201,7 +202,7 @@ fn frame_probe_and_attach_timings_record_commits_and_zero_full_frame_allocs() {
     use kui_frame::timings::FrameOutcome;
 
     let env = Env::PANEL;
-    let theme = Theme::new(Scheme::DARK_TITANIUM, Palette::PERSIMMON, Feel::RUBBER);
+    let theme = THEME;
     let counters = Arc::new(ProbeCounters::default());
     counters.last_replanned.store(true, Ordering::Relaxed);
     counters

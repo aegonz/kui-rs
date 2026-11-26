@@ -235,18 +235,12 @@ impl Window {
             rows: 64,
             ..Config::default()
         };
-        let mut phases = Phases::new(config, || {}, Root::new(Screen(None)));
-        phases.set_viewport(1200, 1200, 2.0);
-        let mut lease = phases.lease();
-        let st = lease.insert_state(|cx| Model {
+        let mut unrooted = Phases::unrooted(config, || {}, |_| {});
+        unrooted.set_viewport(1200, 1200, 2.0);
+        let st = unrooted.lease().insert_state(|cx| Model {
             spec: cx.local(spec),
         });
-        let root = lease.root();
-        lease
-            .body_mut::<Root<Screen>>(root)
-            .expect("the root")
-            .component
-            .0 = Some(st);
+        let phases = unrooted.root(Root::new(Screen(Some(st))));
         let mut window = Self {
             phases,
             delta: FrameDelta::with_capacity(DELTA),

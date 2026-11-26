@@ -23,6 +23,7 @@ kui-counters.workspace = true
 kui-frame.workspace = true
 kui-host.workspace = true
 kui-render.workspace = true
+kui-theme-rubber.workspace = true
 kui-types.workspace = true
 kui-widgets.workspace = true
 

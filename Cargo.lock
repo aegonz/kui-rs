@@ -1171,6 +1171,7 @@ dependencies = [
  "kui-core",
  "kui-records",
  "kui-text",
+ "kui-theme-rubber",
  "kui-types",
  "kui-widgets",
 ]
@@ -1191,6 +1192,7 @@ dependencies = [
  "kui-records",
  "kui-render",
  "kui-text",
+ "kui-theme-rubber",
  "kui-types",
  "kui-widgets",
  "objc2 0.6.5",
@@ -1298,6 +1300,7 @@ dependencies = [
  "kui-frame",
  "kui-host",
  "kui-render",
+ "kui-theme-rubber",
  "kui-types",
  "kui-widgets",
  "objc2 0.6.5",
@@ -1352,6 +1355,7 @@ dependencies = [
  "kui-records",
  "kui-render",
  "kui-text",
+ "kui-theme-rubber",
  "kui-types",
  "kui-widgets",
  "libc",
@@ -1382,6 +1386,16 @@ dependencies = [
  "tracing",
  "unicode-script",
  "unicode-segmentation",
+]
+
+[[package]]
+name = "kui-theme-rubber"
+version = "0.32.1"
+dependencies = [
+ "kui-core",
+ "kui-records",
+ "kui-types",
+ "kui-widgets",
 ]
 
 [[package]]

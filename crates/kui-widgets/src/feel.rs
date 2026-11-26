@@ -18,13 +18,10 @@
 //! on.
 //!
 //! **Reserves.** Each part has a compile-time cap ([`Part::cap`]): the
-//! most records any state of any built-in feel draws for it. A widget
-//! reserves its parts' caps at mount, so a state, finish or feel change
-//! never grows a buffer, and [`Feel::fits`] refuses a feel over a cap.
-//!
-//! RUBBER's values are the design prototype's Soft Rubber
-//! (`design-prototype.html`, its lines 1284-1560) and its
-//! Primary dome (lines 170-185). A shadow's sigma is half the CSS blur.
+//! most records any state of any feel draws for it. A widget reserves its
+//! parts' caps at mount, so a state, finish or feel change never grows a
+//! buffer, and [`Feel::fits`] refuses a feel over a cap. Named feels live in
+//! theme crates (such as `kui-theme-rubber`) built on [`Feel::new`].
 
 use kui_core::layout::{EdgeInsets, Size};
 use kui_core::node::{RecordReserve, SegmentSpec};
@@ -439,18 +436,19 @@ impl Recipe {
 
 /// A feel: a recipe for each part and finish.
 ///
-/// An app makes its own from a built-in one, in a `static` so each recipe
-/// and the feel keep one address (scopes compare them by pointer):
+/// An app or theme crate builds a feel in a `static` so each recipe and the
+/// feel keep one address (scopes compare them by pointer):
 ///
 /// ```
 /// use kui_widgets::feel::{Finish, Part, Recipe};
+/// use kui_widgets::probe;
 /// use kui_widgets::Feel;
 ///
 /// static SQUARE_KEY: Recipe = Recipe {
 ///     radius: kui_core::paint::CornerRadii::ZERO,
-///     ..*Feel::RUBBER.recipe(Part::Key, Finish::Neutral)
+///     ..*probe::FEEL.recipe(Part::Key, Finish::Neutral)
 /// };
-/// static SQUARE: Feel = Feel::RUBBER.derive("Square").with(Part::Key, Finish::Neutral, &SQUARE_KEY);
+/// static SQUARE: Feel = probe::FEEL.derive("Square").with(Part::Key, Finish::Neutral, &SQUARE_KEY);
 /// assert!(SQUARE.fits());
 /// ```
 ///
@@ -465,6 +463,23 @@ pub struct Feel {
 }
 
 impl Feel {
+    /// Construct a feel from a complete part/finish recipe table and scrollbar
+    /// metrics.
+    ///
+    /// Theme crates should assert `const _: () = assert!(FEEL.fits());` at
+    /// compile time so every recipe stays within its part's cap and finishes
+    /// share one layout.
+    pub const fn new(
+        name: &'static str,
+        recipes: [[&'static Recipe; FINISHES]; PARTS],
+        scroll: ScrollMetrics,
+    ) -> Self {
+        Self {
+            name,
+            recipes,
+            scroll,
+        }
+    }
     /// Part `part`'s recipe in finish `finish`.
     pub const fn recipe(&self, part: Part, finish: Finish) -> &'static Recipe {
         self.recipes[part as usize][finish as usize]
@@ -736,400 +751,3 @@ pub mod fidelity {
     ) {
     }
 }
-
-/// A standalone key's room: 12 pt across and 6 pt down (the prototype's
-/// most common `px-3 py-1.5` on `.kui-btn`), at least 30 pt square (the
-/// rubber key's class, :1305).
-static KEY_LAYOUT: Layout = Layout {
-    insets: EdgeInsets {
-        top: 6.0,
-        right: 12.0,
-        bottom: 6.0,
-        left: 12.0,
-    },
-    min: Size::new(30.0, 30.0),
-};
-
-/// A ring takes no room: it is drawn outside its control.
-static RING_LAYOUT: Layout = Layout {
-    insets: EdgeInsets::ZERO,
-    min: Size::ZERO,
-};
-
-/// Rubber's spring-back curve (:1310).
-const SPRING: Curve = Curve::Bezier([0.22, 1.0, 0.36, 1.0]);
-
-/// The rubber key's motions (Soft Rubber): press-in instant; release
-/// springs the scale back over 150 ms; hover flips; the ink eases 130 ms;
-/// selection is instant.
-const KEY_MOTION: [Transition; MOTIONS] = [
-    Transition::INSTANT,
-    Transition {
-        ms: 150,
-        curve: SPRING,
-        sweep: Sweep::Scale,
-    },
-    Transition::INSTANT,
-    Transition {
-        ms: 130,
-        curve: Curve::Ease,
-        sweep: Sweep::Ink,
-    },
-    Transition::INSTANT,
-];
-
-/// The Primary dome's motions (the base `.kui-btn` transition, :144):
-/// its scale springs back over 110 ms and its ink eases 120 ms.
-const DOME_MOTION: [Transition; MOTIONS] = [
-    Transition::INSTANT,
-    Transition {
-        ms: 110,
-        curve: SPRING,
-        sweep: Sweep::Scale,
-    },
-    Transition::INSTANT,
-    Transition {
-        ms: 120,
-        curve: Curve::Ease,
-        sweep: Sweep::Ink,
-    },
-    Transition::INSTANT,
-];
-
-/// Rubber's recessed interlock (Soft Rubber): every control's disabled
-/// and blocked look.
-const INTERLOCK: &[Layer] = &[
-    Layer::Face(Fill::Gradient {
-        angle: 155.0,
-        from: Token::PressHi,
-        to: Token::PressLo,
-    }),
-    Layer::Inner(Shade::new(2.5, 3.5, 3.5, Token::ShadowInsetDark)),
-    Layer::Inner(Shade::new(-1.5, -1.5, 2.0, Token::ShadowInsetLight)),
-];
-
-/// The rubber key held down (Soft Rubber): depth only.
-const KEY_PRESSED: &[Layer] = &[
-    Layer::Face(Fill::Gradient {
-        angle: 145.0,
-        from: Token::PressHi,
-        to: Token::PressLo,
-    }),
-    Layer::Inner(Shade::new(5.0, 6.0, 6.5, Token::ShadowInsetDark)),
-    Layer::Inner(Shade::new(-3.5, -3.5, 4.0, Token::ShadowInsetLight)),
-];
-
-/// Rubber's neutral key (prototype :1305-1338), radius 13, its
-/// 1 pt border transparent.
-static RUBBER_KEY: Recipe = Recipe {
-    radius: CornerRadii::all(13.0),
-    border_w: 1.0,
-    states: [
-        StateLook {
-            border: Token::Clear,
-            ink: Token::TextStrong,
-            layers: &[
-                Layer::Outer(Shade::new(5.0, 6.0, 7.0, Token::ShadowDrop)),
-                Layer::Outer(Shade::new(-3.5, -3.5, 4.5, Token::RubLift)),
-                Layer::Face(Fill::Gradient {
-                    angle: 145.0,
-                    from: Token::RubFaceHi,
-                    to: Token::RubFaceLo,
-                }),
-                Layer::Inner(Shade::new(1.5, 1.5, 1.5, Token::RubLift)),
-                Layer::Inner(Shade::new(-1.5, -1.5, 1.5, Token::RubShade)),
-            ],
-        },
-        StateLook {
-            border: Token::Clear,
-            ink: Token::TextStrong,
-            layers: &[
-                Layer::Outer(Shade::new(6.0, 7.0, 8.0, Token::ShadowDrop)),
-                Layer::Outer(Shade::new(-4.0, -4.0, 5.0, Token::RubLift)),
-                Layer::Face(Fill::Gradient {
-                    angle: 145.0,
-                    from: Token::RaiseHoverHi,
-                    to: Token::RaiseLo,
-                }),
-                Layer::Inner(Shade::new(1.5, 1.5, 1.5, Token::RubLift)),
-            ],
-        },
-        StateLook {
-            border: Token::Clear,
-            ink: Token::TextStrong,
-            layers: KEY_PRESSED,
-        },
-        StateLook {
-            border: Token::Clear,
-            ink: Token::Accent,
-            layers: KEY_PRESSED,
-        },
-        StateLook {
-            border: Token::Clear,
-            ink: Token::MutedDim,
-            layers: INTERLOCK,
-        },
-        StateLook {
-            border: Token::Clear,
-            ink: Token::MutedDim,
-            layers: INTERLOCK,
-        },
-    ],
-    layout: &KEY_LAYOUT,
-    press: Press {
-        scale: 0.982,
-        dy: 0.0,
-    },
-    motion: KEY_MOTION,
-};
-
-/// The dome's idle and hover shadows: its glow, then its drop.
-const DOME_GLOW: Shade = Shade::new(0.0, 8.0, 10.0, Token::AccentGlow).spread(-4.0);
-const DOME_DROP: Shade = Shade::new(3.0, 5.0, 6.0, Token::ShadowDrop);
-/// Its catch-light (`inset 0 1px 1px`).
-const DOME_LIGHT: Shade = Shade::new(0.0, 1.0, 0.5, Token::PrimaryLight);
-
-/// The solid Persimmon dome (prototype :170-185), radius 13 under rubber,
-/// two gradient stops where the prototype has three. Hover and press
-/// bake the prototype's `brightness(1.06)` and `brightness(0.94)` into
-/// their face tokens. Disabled is the rubber interlock (Soft Rubber:
-/// every control).
-static RUBBER_DOME: Recipe = Recipe {
-    radius: CornerRadii::all(13.0),
-    border_w: 1.0,
-    states: [
-        StateLook {
-            border: Token::PrimaryRim,
-            ink: Token::AccentInk,
-            layers: &[
-                Layer::Outer(DOME_GLOW),
-                Layer::Outer(DOME_DROP),
-                Layer::Face(Fill::Gradient {
-                    angle: 160.0,
-                    from: Token::AccentHi,
-                    to: Token::AccentLo,
-                }),
-                Layer::Inner(DOME_LIGHT),
-            ],
-        },
-        StateLook {
-            border: Token::PrimaryRimHover,
-            ink: Token::AccentInk,
-            layers: &[
-                Layer::Outer(DOME_GLOW),
-                Layer::Outer(DOME_DROP),
-                Layer::Face(Fill::Gradient {
-                    angle: 160.0,
-                    from: Token::PrimaryHovHi,
-                    to: Token::PrimaryHovLo,
-                }),
-                Layer::Inner(DOME_LIGHT),
-            ],
-        },
-        StateLook {
-            border: Token::PrimaryRimPress,
-            ink: Token::AccentInk,
-            layers: DOME_PRESSED,
-        },
-        StateLook {
-            border: Token::PrimaryRimPress,
-            ink: Token::AccentInk,
-            layers: DOME_PRESSED,
-        },
-        StateLook {
-            border: Token::Clear,
-            ink: Token::MutedDim,
-            layers: INTERLOCK,
-        },
-        StateLook {
-            border: Token::Clear,
-            ink: Token::MutedDim,
-            layers: INTERLOCK,
-        },
-    ],
-    layout: &KEY_LAYOUT,
-    press: Press {
-        scale: 0.99,
-        dy: 1.5,
-    },
-    motion: DOME_MOTION,
-};
-
-/// The dome held down: a close glow, the darker face, a deep inset.
-const DOME_PRESSED: &[Layer] = &[
-    Layer::Outer(Shade::new(0.0, 0.0, 7.0, Token::AccentGlow)),
-    Layer::Face(Fill::Gradient {
-        angle: 160.0,
-        from: Token::PrimaryPrsHi,
-        to: Token::PrimaryPrsLo,
-    }),
-    Layer::Inner(Shade::new(3.0, 4.0, 5.0, Token::PrimaryInset)),
-];
-
-/// The standalone focus ring (Soft Rubber): 2 pt of `Accent` from 2 to
-/// 4 pt outside the control. No glow, no gap ring.
-const RING_LAYERS: &[Layer] = &[Layer::Ring {
-    grow: 4.0,
-    width: 2.0,
-    token: Token::Accent,
-}];
-
-const RING_LOOK: StateLook = StateLook {
-    border: Token::Clear,
-    ink: Token::Accent,
-    layers: RING_LAYERS,
-};
-
-static FOCUS_RING: Recipe = Recipe {
-    radius: CornerRadii::ZERO,
-    border_w: 0.0,
-    states: [RING_LOOK; STATES],
-    layout: &RING_LAYOUT,
-    press: Press::NONE,
-    motion: [Transition::INSTANT; MOTIONS],
-};
-
-/// Deck takes no default padding or minimum size.
-static DECK_LAYOUT: Layout = Layout {
-    insets: EdgeInsets::ZERO,
-    min: Size::ZERO,
-};
-
-/// A recessed bay's default room: 8 pt insets.
-static BAY_LAYOUT: Layout = Layout {
-    insets: EdgeInsets::all(8.0),
-    min: Size::ZERO,
-};
-
-/// A raised slab's default room: 12 pt insets.
-static RAISED_LAYOUT: Layout = Layout {
-    insets: EdgeInsets::all(12.0),
-    min: Size::ZERO,
-};
-
-/// A floating panel's default room: 12 pt insets.
-static FLOAT_LAYOUT: Layout = Layout {
-    insets: EdgeInsets::all(12.0),
-    min: Size::ZERO,
-};
-
-const DECK_LOOK: StateLook = StateLook {
-    border: Token::Clear,
-    ink: Token::Text,
-    layers: &[Layer::Face(Fill::Flat(Token::Bg))],
-};
-
-/// Depth-0 deck panel: flat `Bg`, square corners, no border or shadow.
-static RUBBER_DECK: Recipe = Recipe {
-    radius: CornerRadii::ZERO,
-    border_w: 0.0,
-    states: [DECK_LOOK; STATES],
-    layout: &DECK_LAYOUT,
-    press: Press::NONE,
-    motion: [Transition::INSTANT; MOTIONS],
-};
-
-const BAY_LOOK: StateLook = StateLook {
-    border: Token::PressRim,
-    ink: Token::Text,
-    layers: &[
-        Layer::Face(Fill::Flat(Token::Bay)),
-        Layer::Inner(Shade::new(3.0, 4.0, 5.0, Token::ShadowInsetDark)),
-        Layer::Inner(Shade::new(-1.0, -1.0, 1.5, Token::ShadowInsetLight)),
-    ],
-};
-
-/// Depth-−2 recessed bay (w-design §6, Soft Rubber wells): `Bay` face with
-/// 1 pt `PressRim` border and two inner shadows.
-static RUBBER_BAY: Recipe = Recipe {
-    radius: CornerRadii::all(10.0),
-    border_w: 1.0,
-    states: [BAY_LOOK; STATES],
-    layout: &BAY_LAYOUT,
-    press: Press::NONE,
-    motion: [Transition::INSTANT; MOTIONS],
-};
-
-const RAISED_LOOK: StateLook = StateLook {
-    border: Token::RaiseRim,
-    ink: Token::Text,
-    layers: &[
-        Layer::Outer(Shade::new(5.0, 7.0, 8.0, Token::ShadowDrop)),
-        Layer::Outer(Shade::new(-1.5, -1.5, 2.5, Token::ShadowLift)),
-        Layer::Face(Fill::Gradient {
-            angle: 145.0,
-            from: Token::RaiseHi,
-            to: Token::RaiseLo,
-        }),
-        Layer::Inner(Shade::new(0.0, 1.0, 0.0, Token::RaiseRim)),
-    ],
-};
-
-/// Depth-+1 raised slab (w-design §6, Soft Rubber §2): drop/lift shadows,
-/// 145° `RaiseHi`→`RaiseLo` face with 1 pt `RaiseRim` border and catchlight.
-static RUBBER_RAISED: Recipe = Recipe {
-    radius: CornerRadii::all(12.0),
-    border_w: 1.0,
-    states: [RAISED_LOOK; STATES],
-    layout: &RAISED_LAYOUT,
-    press: Press::NONE,
-    motion: [Transition::INSTANT; MOTIONS],
-};
-
-const FLOAT_LOOK: StateLook = StateLook {
-    border: Token::FloatRim,
-    ink: Token::Text,
-    layers: &[
-        Layer::Outer(Shade::new(0.0, 24.0, 25.0, Token::FloatShadowDeep).spread(-10.0)),
-        Layer::Outer(Shade::new(0.0, 4.0, 6.0, Token::FloatShadowTight)),
-        Layer::Face(Fill::Gradient {
-            angle: 155.0,
-            from: Token::FloatHi,
-            to: Token::FloatLo,
-        }),
-        Layer::Inner(Shade::new(0.0, 1.0, 0.0, Token::FloatRim)),
-    ],
-};
-
-/// Depth-+2 float surface (w-design §6, Soft Rubber §1 float ruling): deep drop
-/// `(0, 24, σ25, −10)`, tight drop `(0, 4, σ6)`, 155° `FloatHi`→`FloatLo` face
-/// with 1 pt `FloatRim` border and catchlight.
-static RUBBER_FLOAT: Recipe = Recipe {
-    radius: CornerRadii::all(14.0),
-    border_w: 1.0,
-    states: [FLOAT_LOOK; STATES],
-    layout: &FLOAT_LAYOUT,
-    press: Press::NONE,
-    motion: [Transition::INSTANT; MOTIONS],
-};
-
-/// Soft Rubber's default scrollbar metrics: 6 pt pill track/thumb inset 2 pt
-/// from the port edge (10 pt total strip) with a 24 pt minimum thumb length.
-const RUBBER_SCROLL_METRICS: ScrollMetrics = ScrollMetrics {
-    thickness: 6.0,
-    inset: 2.0,
-    min_thumb: 24.0,
-};
-
-/// Soft Rubber's recipes. A static, as each recipe is, so a recipe has one
-/// address: scopes compare recipes by pointer.
-static RUBBER: Feel = Feel {
-    name: "Soft Rubber",
-    recipes: [
-        [&RUBBER_KEY, &RUBBER_DOME, &RUBBER_KEY, &RUBBER_KEY],
-        [&FOCUS_RING; FINISHES],
-        [&RUBBER_DECK; FINISHES],
-        [&RUBBER_BAY; FINISHES],
-        [&RUBBER_RAISED; FINISHES],
-        [&RUBBER_FLOAT; FINISHES],
-    ],
-    scroll: RUBBER_SCROLL_METRICS,
-};
-
-impl Feel {
-    /// Soft Rubber, the tactile material. The Smoked finishes draw the
-    /// neutral key until they have recipes of their own.
-    pub const RUBBER: &'static Self = &RUBBER;
-}
-
-const _: () = assert!(Feel::RUBBER.fits(), "RUBBER stays within its parts' caps");

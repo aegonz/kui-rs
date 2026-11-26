@@ -17,7 +17,7 @@
 //!
 //! It drives itself and needs no one at the screen: it opens one window
 //! holding 1,000 `Button` keys (25 rows of 40, one in ten `Finish::Primary`,
-//! under `Scheme::DARK_TITANIUM`, `Palette::PERSIMMON` and `Feel::RUBBER`),
+//! under `kui_theme_rubber::{DARK_TITANIUM, PERSIMMON, RUBBER}`),
 //! waits for the initial frame to present, runs 16 warm-up feel switches
 //! (`Rubber` ↔ `SWITCH`, squarer corners in the same layout statics), then
 //! runs 40 measured switches separated by idle gaps, waits a 2 s quiet idle
@@ -419,8 +419,9 @@ mod proof {
         FrameOutcome, FrameStage, FrameTimings, PresentedSource, instant_from_stamp_ns, stamp_ns,
     };
     use kui_render::regions::AllocRegion;
+    use kui_theme_rubber::THEME;
     use kui_types::Size;
-    use kui_widgets::{Feel, FeelId, Palette, Scheme, Theme, Themes};
+    use kui_widgets::{FeelId, Themes};
     use objc2_06::MainThreadMarker;
     use objc2_app_kit_03::{NSApplication, NSWindow};
     use objc2_foundation_03::NSOperationQueue;
@@ -1185,7 +1186,7 @@ mod proof {
     }
 
     pub fn main() -> ExitCode {
-        let theme = Theme::new(Scheme::DARK_TITANIUM, Palette::PERSIMMON, Feel::RUBBER);
+        let theme = THEME;
         let options = WindowOptions {
             title: TITLE.to_owned(),
             size: Size::new(1400.0, 880.0),

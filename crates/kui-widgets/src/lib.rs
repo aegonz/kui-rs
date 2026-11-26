@@ -66,7 +66,8 @@
 //!
 //! ```
 //! use kui_core::phase::{lane, Config, Phases, Rd};
-//! use kui_widgets::{Button, Component, Feel, Palette, Root, Scheme, Theme, Ui};
+//! use kui_widgets::probe::THEME;
+//! use kui_widgets::{Button, Component, Ui};
 //!
 //! #[derive(PartialEq)]
 //! struct Form;
@@ -77,11 +78,9 @@
 //!     }
 //! }
 //!
-//! let theme = Theme::new(Scheme::DARK_TITANIUM, Palette::PERSIMMON, Feel::RUBBER);
-//! let mut phases = Phases::new(Config::default(), || {}, Root::new(Form));
-//! let mut lease = phases.lease();
-//! let themes = theme.install(&mut lease);
-//! assert!(Root::<Form>::set_look(&mut lease, themes.look()));
+//! let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
+//! let themes = THEME.install(&mut unrooted.lease());
+//! let _phases = unrooted.root(themes.root(Form));
 //! ```
 
 #![forbid(unsafe_code)]
@@ -100,6 +99,9 @@ mod label;
 mod look;
 #[cfg(feature = "metrics")]
 pub mod metrics;
+// Neutral probe theme for `kui-widgets`'s own tests, doctests, and `ab` loads.
+#[doc(hidden)]
+pub mod probe;
 mod scroll;
 mod spacer;
 mod surface;

@@ -58,10 +58,11 @@ use kui_text::{
     DeclaredStyles, FontLibrary, GlyphKey, GlyphRasterizer, RasterFaces, RasterImage, StyleId,
     TextStyle,
 };
+use kui_theme_rubber::{DARK_TITANIUM, PERSIMMON, RUBBER, THEME};
 use kui_widgets::theme::Srgb;
 use kui_widgets::{
-    Button, Component, Elevation, Feel, Label, Palette, Root, Scheme, Scroll, ScrollPortBody,
-    ScrollState, Surface, Theme, Toggle, Token, Ui,
+    Button, Component, Elevation, Label, Scheme, Scroll, ScrollPortBody, ScrollState, Surface,
+    Theme, Toggle, Token, Ui,
 };
 
 #[global_allocator]
@@ -72,8 +73,6 @@ const VIEWPORT_POS: [f32; 2] = [20.0, 30.0];
 const VIEWPORT_SIZE: [f32; 2] = [280.0, 200.0];
 const ROW_HEIGHT: f32 = 20.0;
 const WINDOW_PTS: (u32, u32) = (400, 300);
-
-const THEME: Theme = Theme::new(Scheme::DARK_TITANIUM, Palette::PERSIMMON, Feel::RUBBER);
 
 const DELTA_CAP: DeltaCapacity = DeltaCapacity {
     arena_bytes: 4 << 20,
@@ -571,21 +570,11 @@ impl GpuScrollRig {
         let width = (WINDOW_PTS.0 as f32 * scale).round() as u32;
         let height = (WINDOW_PTS.1 as f32 * scale).round() as u32;
 
-        let mut phases = Phases::new(
-            cfg,
-            || {},
-            Root::new(W2aScrollScreen {
-                scroll: None,
-                screen: None,
-                style,
-                with_chrome,
-            }),
-        );
-        phases.set_viewport(width, height, scale);
-        let (scroll_st, screen_st) = {
-            let mut lease = phases.lease();
+        let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
+        unrooted.set_viewport(width, height, scale);
+        let (themes, scroll_st, screen_st) = {
+            let mut lease = unrooted.lease();
             let themes = THEME.install(&mut lease);
-            assert!(Root::<W2aScrollScreen>::set_look(&mut lease, themes.look()));
             // Start scrolled partially across labels + control row (y = 113.4).
             let scroll_st = lease.insert_state(|cx| ScrollState::at(cx, 0.0, 113.4));
             let screen_st = lease.insert_state(|cx| ScreenState {
@@ -593,15 +582,14 @@ impl GpuScrollRig {
                 clicks: cx.local(0),
                 checked: cx.local(false),
             });
-            let root = lease.root();
-            let comp = &mut lease
-                .body_mut::<Root<W2aScrollScreen>>(root)
-                .unwrap()
-                .component;
-            comp.scroll = Some(scroll_st);
-            comp.screen = Some(screen_st);
-            (scroll_st, screen_st)
+            (themes, scroll_st, screen_st)
         };
+        let mut phases = unrooted.root(themes.root(W2aScrollScreen {
+            scroll: Some(scroll_st),
+            screen: Some(screen_st),
+            style,
+            with_chrome,
+        }));
 
         let mut delta = FrameDelta::with_capacity(DELTA_CAP);
         let first = phases.frame(true, &mut delta);
@@ -937,37 +925,23 @@ fn run_zero_size_viewport_gpu(scale: f32) {
         (320.0 * scale).round() as u32,
         (220.0 * scale).round() as u32,
     );
-    let mut phases = Phases::new(
-        cfg,
-        || {},
-        Root::new(CollapseScrollScreen {
-            scroll: None,
-            collapse: None,
-            style,
-        }),
-    );
-    phases.set_viewport(width, height, scale);
-    let collapse_st = {
-        let mut lease = phases.lease();
+    let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
+    unrooted.set_viewport(width, height, scale);
+    let (themes, scroll_st, collapse_st) = {
+        let mut lease = unrooted.lease();
         let themes = THEME.install(&mut lease);
-        assert!(Root::<CollapseScrollScreen>::set_look(
-            &mut lease,
-            themes.look()
-        ));
         let scroll = lease.insert_state(ScrollState::new);
         let collapse = lease.insert_state(|cx| CollapseState {
             width: cx.local(220.0),
             height: cx.local(0.0),
         });
-        let root = lease.root();
-        let comp = &mut lease
-            .body_mut::<Root<CollapseScrollScreen>>(root)
-            .unwrap()
-            .component;
-        comp.scroll = Some(scroll);
-        comp.collapse = Some(collapse);
-        collapse
+        (themes, scroll, collapse)
     };
+    let mut phases = unrooted.root(themes.root(CollapseScrollScreen {
+        scroll: Some(scroll_st),
+        collapse: Some(collapse_st),
+        style,
+    }));
 
     let mut renderer = WindowRenderer::new(
         &shared,
@@ -1435,18 +1409,15 @@ impl SimpleGpuRig {
 }
 
 fn run_thumb_over_opaque_and_fixed_track(scale: f32) {
-    let thumb_rgb = Scheme::DARK_TITANIUM
+    let thumb_rgb = DARK_TITANIUM
         .value(Token::ScrollThumb)
         .expect("ScrollThumb")
         .rgb;
-    let track_rgb = Scheme::DARK_TITANIUM
+    let track_rgb = DARK_TITANIUM
         .value(Token::ScrollTrack)
         .expect("ScrollTrack")
         .rgb;
-    let surface_rgb = Scheme::DARK_TITANIUM
-        .value(Token::RaiseHi)
-        .expect("RaiseHi")
-        .rgb;
+    let surface_rgb = DARK_TITANIUM.value(Token::RaiseHi).expect("RaiseHi").rgb;
     assert_ne!(thumb_rgb, surface_rgb);
     assert_ne!(thumb_rgb, track_rgb);
     assert_ne!(track_rgb, surface_rgb);
@@ -1541,10 +1512,10 @@ fn w2a_scroll_thumb_draws_over_opaque_content_and_does_not_scroll_or_clip() {
 }
 
 const R7_CONTENT_RGB: [u8; 3] = [0x00, 0xee, 0x44];
-const R7_SCHEME: Scheme = Scheme::DARK_TITANIUM
+const R7_SCHEME: Scheme = DARK_TITANIUM
     .derive("r7 contrast deck")
     .with(Token::Bg, Srgb::hex(0x00_ee_44));
-const R7_THEME: Theme = Theme::new(R7_SCHEME, Palette::PERSIMMON, Feel::RUBBER);
+const R7_THEME: Theme = Theme::new(R7_SCHEME, PERSIMMON, &RUBBER);
 
 #[derive(PartialEq)]
 struct R7BayScreen {

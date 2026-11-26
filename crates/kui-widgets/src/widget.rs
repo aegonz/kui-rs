@@ -136,9 +136,24 @@ impl<C: Component> Body for View<C> {
 /// it is a cell its view reads, or a new look ([`Self::set_look`]). Its
 /// children are laid out loose in the window (the default rule), so a top
 /// node may be smaller than it.
+///
+/// The component field is private; read it through [`Self::component`]:
+///
+/// ```compile_fail,E0616
+/// use kui_core::phase::{lane, Rd};
+/// use kui_widgets::{Component, Root, Ui};
+///
+/// #[derive(PartialEq)]
+/// struct Screen(u32);
+/// impl Component for Screen {
+///     fn view(&self, _: &Rd<'_, lane::Build>, _: &mut Ui<'_>) {}
+/// }
+///
+/// let mut root = Root::new(Screen(0));
+/// root.component.0 = 1;
+/// ```
 pub struct Root<C> {
-    /// The component it shows.
-    pub component: C,
+    component: C,
     look: Look,
 }
 
