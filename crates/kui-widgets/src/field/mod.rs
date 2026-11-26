@@ -48,7 +48,7 @@ use kui_core::input::{
     text_command,
 };
 use kui_core::layout::{Align2, EdgeInsets, Size, snap};
-use kui_core::node::{LaneBits, MountSpec, NodeFlags, NodeKind, RecordReserve, SegmentSpec};
+use kui_core::node::{LaneBits, MountSpec, NodeFlags, NodeKind, SegmentSpec};
 use kui_core::paint::CornerRadii;
 use kui_core::phase::{
     Action, Body, CursorCx, EventCx, Lease, Marks, MeasureCx, PAINT, PaintCx, PlaceCx, PropsCx, Rd,
@@ -393,35 +393,33 @@ impl FieldState {
     /// Programmatically replace the field's text via [`Edit::SetText`], marking
     /// readers only if text, selection, marked composition, or scroll changed.
     pub fn set_text(&mut self, marks: &mut Marks, text: &str) -> Applied {
-        self.value.edit_if(marks, |v| {
-            let before_scroll = canonical_scroll(v.scroll_x).to_bits();
-            let applied = v.set_text(text);
-            let changed = applied.text
-                || applied.selection
-                || applied.marked
-                || canonical_scroll(v.scroll_x).to_bits() != before_scroll;
-            (applied, changed)
-        })
+        self.value
+            .edit_if(marks, |v| tracked(v, |v| v.set_text(text)))
     }
 
     /// Programmatically clear the field's text, selection, and scroll offset,
     /// marking readers only if anything changed.
     pub fn clear(&mut self, marks: &mut Marks) -> Applied {
-        self.value.edit_if(marks, |v| {
-            let before_scroll = canonical_scroll(v.scroll_x).to_bits();
-            let applied = v.clear();
-            let changed = applied.text
-                || applied.selection
-                || applied.marked
-                || canonical_scroll(v.scroll_x).to_bits() != before_scroll;
-            (applied, changed)
-        })
+        self.value.edit_if(marks, |v| tracked(v, FieldValue::clear))
     }
 
     /// Mutate the underlying [`FieldValue`] in place and mark readers.
     pub fn edit<R>(&mut self, marks: &mut Marks, f: impl FnOnce(&mut FieldValue) -> R) -> R {
         self.value.edit(marks, f)
     }
+}
+
+/// Apply `f` to `v` and return `(applied, changed)` for [`Local::edit_if`],
+/// marking readers whenever text, selection, marked composition, or canonical
+/// scroll changed.
+fn tracked(v: &mut FieldValue, f: impl FnOnce(&mut FieldValue) -> Applied) -> (Applied, bool) {
+    let before_scroll = canonical_scroll(v.scroll_x).to_bits();
+    let applied = f(v);
+    let changed = applied.text
+        || applied.selection
+        || applied.marked
+        || canonical_scroll(v.scroll_x).to_bits() != before_scroll;
+    (applied, changed)
 }
 
 /// Lens addressing one [`FieldState`] field inside an enclosing `state!`
@@ -743,22 +741,24 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Widget
             .as_ref()
             .map_or(0, |p| u32::try_from(p.len()).unwrap_or(u32::MAX));
         let glyphs = self.reserve_glyphs.max(placeholder_len);
-        // Reserve 3 quad runs (origin chassis + focus ring; inner selection;
-        // inner caret reopening Quad after Glyph) + 1 inner glyph run so
+        // Reserve chassis quads (from `Part::Bay.chassis()`) + focus ring,
+        // inner selection quad, inner glyph run, and inner caret quad so
         // focus/selection/typing transitions stay within reserve with
         // over_reserve == 0 and chunk_moves == 0.
-        let reserve = RecordReserve::NONE
-            .records(KindId::Quad, Part::Bay.cap() + Part::FocusRing.cap())
+        let chassis = Part::Bay.chassis();
+        let reserve = chassis
+            .reserve
+            .records(KindId::Quad, Part::FocusRing.cap())
             .records(KindId::Quad, 1)
             .glyph_run(glyphs)
             .records(KindId::Quad, 1);
         MountSpec {
             flags,
             reserve,
-            rows: 1,
+            rows: chassis.rows + 1,
             ..MountSpec::new(KIND).segment(SegmentSpec {
-                overlay: false,
                 root: true,
+                ..chassis.segment
             })
         }
     }
@@ -969,9 +969,10 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
         self.focused
     }
 
-    /// Number of caret-stop passes computed by this body so far (increments
-    /// once when a new `(ShapedText, scale)` is observed, and `0` on reused
-    /// `Paint`, arrow, focus, hover, or drag-move passes).
+    /// Diagnostic counter of caret-stop passes computed by this body so far
+    /// (increments once per newly observed `(ShapedText, scale)`, and `0` on
+    /// reused `Paint`, arrow, focus, hover, or drag-move passes).
+    #[doc(hidden)]
     #[must_use]
     pub const fn stop_recomputes(&self) -> u64 {
         self.stops_cache.recomputes
@@ -1008,15 +1009,9 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
 
         let applied = source
             .update(cx.lease(), |field, marks| {
-                field.value.edit_if(marks, |v| {
-                    let before_scroll = canonical_scroll(v.scroll_x).to_bits();
-                    let applied = v.apply(edit);
-                    let changed = applied.text
-                        || applied.selection
-                        || applied.marked
-                        || canonical_scroll(v.scroll_x).to_bits() != before_scroll;
-                    (applied, changed)
-                })
+                field
+                    .value
+                    .edit_if(marks, |v| tracked(v, |v| v.apply(edit)))
             })
             .unwrap_or_default();
 
@@ -1287,7 +1282,7 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Body
             "TextField requires a single-line non-ellipsized StyleId \
              (`TextStyle::default().max_lines(1)` with `TextOverflow::Clip`, not `.single_line()`)"
         );
-        let layout = field.look.read(rd).layout(rd, Part::Bay);
+        let layout = field.look.layout(rd, Part::Bay);
         let insets = layout.insets;
         // Size boundary: measure only the style's empty single-line box —
         // never read `FieldState::value` so typing/editing cannot resize the
@@ -1320,8 +1315,7 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Body
     fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
         let field = rd.widget::<TextField<Src, OnChg, OnSub>>();
         let look = field.look;
-        let scope = look.read(rd);
-        let recipe = scope.recipe(rd, Part::Bay, Finish::Neutral);
+        let recipe = look.recipe(rd, Part::Bay, Finish::Neutral);
         let value = field.source.read(rd).read(rd);
 
         if !field.enabled && !cx.is_recheck() {
@@ -1442,7 +1436,7 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Body
         let state = field.source.read(rd);
         let placement = *rd.local(&state.placement);
         let shown_scroll = *rd.local(&state.shown_scroll);
-        let insets = field.look.read(rd).layout(rd, Part::Bay).insets;
+        let insets = field.look.layout(rd, Part::Bay).insets;
         let Some(inner_row) = cx.row(0) else {
             return;
         };

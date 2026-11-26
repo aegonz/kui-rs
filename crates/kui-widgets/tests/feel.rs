@@ -1066,3 +1066,146 @@ const fn with_layers(layers: &'static [Layer], layout: &'static Layout) -> Recip
         motion: MOTION,
     }
 }
+
+#[test]
+fn wt_seam_part_chassis_and_theme_getters() {
+    use kui_core::node::{RecordReserve, SegmentSpec};
+    use kui_records::KindId;
+    use kui_widgets::{Button, ChassisSpec, Toggle, Widget};
+
+    // 1. Part::chassis() owns reserve, rows, and segment for every Part.
+    for part in Part::ALL {
+        let spec: ChassisSpec = part.chassis();
+        let expected_quads = match part {
+            Part::Key => Part::Key.cap() + Part::FocusRing.cap(),
+            _ => part.cap(),
+        };
+        assert_eq!(
+            spec.reserve,
+            RecordReserve::NONE.records(KindId::Quad, expected_quads),
+            "{part:?} reserve"
+        );
+        assert_eq!(spec.rows, 0, "{part:?} rows stay 0 until WM1");
+        assert_eq!(
+            spec.segment,
+            SegmentSpec {
+                overlay: false,
+                root: false,
+            },
+            "{part:?} segment"
+        );
+    }
+
+    // 2. Button and Toggle derive their mount specs from Part::Key.chassis().
+    let key_chassis = Part::Key.chassis();
+    let btn_spec = Button::new(()).spec();
+    assert_eq!(btn_spec.reserve, key_chassis.reserve);
+    assert_eq!(btn_spec.rows, key_chassis.rows);
+    assert_eq!(btn_spec.segment, Some(key_chassis.segment));
+
+    let tog_spec = Toggle::new(false, ()).spec();
+    assert_eq!(
+        tog_spec.reserve,
+        key_chassis.reserve.records(KindId::Quad, 1)
+    );
+    assert_eq!(tog_spec.rows, key_chassis.rows);
+    assert_eq!(tog_spec.segment, Some(key_chassis.segment));
+
+    // 3. Theme getters return exact bundle components.
+    let bundle = Theme::new(Scheme::DARK_TITANIUM, Palette::PERSIMMON, &probe_a::FEEL);
+    assert_eq!(
+        bundle.scheme().layer_background(),
+        Scheme::DARK_TITANIUM.layer_background()
+    );
+    assert_eq!(
+        bundle.palette().entries(&bundle.scheme()),
+        Palette::PERSIMMON.entries(&Scheme::DARK_TITANIUM)
+    );
+    assert!(std::ptr::eq(bundle.feel(), &raw const probe_a::FEEL));
+}
+
+#[test]
+fn wt_seam_look_recipe_and_layout_track_feel_switches() {
+    use kui_core::node::{MountSpec, NodeKind};
+    use kui_core::phase::{
+        BUILD, Body, Config, MEASURE, MeasureCx, PAINT, PLACE, PaintCx, Phases, Rd, lane,
+    };
+    use kui_records::{DeltaCapacity, FrameDelta};
+    use kui_widgets::{PartDraw, Widget, WidgetProps, paint_part};
+
+    #[derive(PartialEq)]
+    struct LookProbeWidget;
+    struct LookProbeBody;
+    impl Widget for LookProbeWidget {
+        type Body = LookProbeBody;
+        fn spec(&self) -> MountSpec {
+            let chassis = Part::Key.chassis();
+            MountSpec {
+                reserve: chassis.reserve,
+                rows: chassis.rows,
+                ..MountSpec::new(NodeKind::new(202)).segment(chassis.segment)
+            }
+        }
+        fn make() -> Self::Body {
+            LookProbeBody
+        }
+    }
+    impl Body for LookProbeBody {
+        fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+            let look = rd.widget::<LookProbeWidget>().look;
+            let via_look = look.layout(rd, Part::Key);
+            let via_scope = look.read(rd).layout(rd, Part::Key);
+            assert_eq!(via_look, via_scope);
+            cx.constraints().constrain(via_look.min)
+        }
+        fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+            let look = rd.widget::<LookProbeWidget>().look;
+            let via_look = look.recipe(rd, Part::Key, Finish::Neutral);
+            let via_scope = look.read(rd).recipe(rd, Part::Key, Finish::Neutral);
+            assert!(std::ptr::eq(via_look, via_scope));
+            let size = cx.size();
+            let _ = paint_part(
+                cx,
+                look,
+                PartDraw::new(via_look, State::Idle, [0.0, 0.0, size.width, size.height]),
+            );
+        }
+    }
+    #[derive(PartialEq)]
+    struct ProbeScreen;
+    impl Component for ProbeScreen {
+        fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+            ui.add(LookProbeWidget);
+        }
+    }
+
+    let bundle = Theme::new(Scheme::DARK_TITANIUM, Palette::PERSIMMON, &probe_a::FEEL);
+    let mut phases = Phases::new(Config::default(), || {}, Root::new(ProbeScreen));
+    phases.set_viewport(200, 100, 1.0);
+    let (themes, feel_b) = {
+        let mut lease = phases.lease();
+        let themes = bundle.install(&mut lease);
+        assert!(Root::<ProbeScreen>::set_look(&mut lease, themes.look()));
+        let feel_b = themes.add_feel(&mut lease, &probe_b::FEEL);
+        (themes, feel_b)
+    };
+    let mut delta = FrameDelta::with_capacity(DeltaCapacity {
+        arena_bytes: 16 << 10,
+        segments: 16,
+        runs: 64,
+        edits: 16,
+        ids: 32,
+    });
+    phases.frame(true, &mut delta);
+    delta.reset();
+
+    assert!(themes.set_feel(&mut phases.lease(), feel_b));
+    let before = phases.visits();
+    phases.frame(false, &mut delta);
+    let v = phases.visits().since(before);
+    assert_eq!(v.lane(BUILD), 0, "feel switch must not run Build");
+    assert!(
+        v.lane(MEASURE) >= 1 && v.lane(PLACE) >= 1 && v.lane(PAINT) >= 1,
+        "Look::layout and Look::recipe must track feel layout & recipe cells"
+    );
+}

@@ -51,10 +51,10 @@ fn look(w: &Window) -> Look {
 
 /// `token`'s value under the theme.
 fn srgb(token: Token) -> Srgb {
-    let scheme = THEME.scheme;
+    let scheme = THEME.scheme();
     scheme
         .value(token)
-        .unwrap_or_else(|| THEME.palette.block(&scheme)[token as usize - CHROME_TOKENS])
+        .unwrap_or_else(|| THEME.palette().block(&scheme)[token as usize - CHROME_TOKENS])
 }
 
 /// Two pixels within `tolerance` per channel.

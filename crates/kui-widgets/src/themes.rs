@@ -274,19 +274,20 @@ pub struct Themes {
 impl Themes {
     /// Install `theme` ([`Theme::install`]).
     pub(crate) fn install(theme: &Theme, lease: &mut Lease<'_>) -> Self {
-        assert_fits(theme.feel);
-        let scheme = theme.scheme;
+        assert_fits(theme.feel());
+        let scheme = theme.scheme();
+        let palette = theme.palette();
         write(lease, ChromeBlock::AMBIENT.base(), &scheme.entries());
         write(
             lease,
             AccentBlock::AMBIENT.base(),
-            &theme.palette.entries(&scheme),
+            &palette.entries(&scheme),
         );
-        let feel = theme.feel;
+        let feel = theme.feel();
         let root = lease.insert_state(|cx| Scope::new(cx, feel));
         let reg = Registry {
             schemes: vec![scheme],
-            palettes: vec![theme.palette],
+            palettes: vec![palette],
             feels: vec![feel],
             scheme: SchemeId::INSTALLED,
             palette: PaletteId::INSTALLED,

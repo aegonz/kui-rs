@@ -27,8 +27,10 @@
 //! Primary dome (lines 170-185). A shadow's sigma is half the CSS blur.
 
 use kui_core::layout::{EdgeInsets, Size};
+use kui_core::node::{RecordReserve, SegmentSpec};
 use kui_core::paint::{Border, CornerRadii, Shadow};
 use kui_core::phase::PaintCx;
+use kui_records::KindId;
 
 use crate::look::Look;
 use crate::theme::Token;
@@ -81,6 +83,47 @@ impl Part {
             Self::Raised | Self::Float => 4,
         }
     }
+
+    /// Mount facts for a node whose chassis draws this part: its record
+    /// reserve, owned row count, and segment settings.
+    ///
+    /// Interactive parts ([`Self::Key`]) include [`Self::FocusRing`] in their
+    /// base reserve. Chassis rows stay `0` and `segment.root` stays `false`
+    /// until motion (`WM1`) turns chassis rows on.
+    #[must_use]
+    pub const fn chassis(self) -> ChassisSpec {
+        let quads = match self {
+            Self::Key => Self::Key.cap() + Self::FocusRing.cap(),
+            Self::FocusRing | Self::Deck | Self::Bay | Self::Raised | Self::Float => self.cap(),
+        };
+        ChassisSpec {
+            reserve: RecordReserve::NONE.records(KindId::Quad, quads),
+            rows: 0,
+            segment: SegmentSpec {
+                overlay: false,
+                root: false,
+            },
+        }
+    }
+}
+
+/// Mount facts a [`Part`] owns: its record reserve, owned row count, and
+/// segment settings.
+///
+/// Widgets build their [`MountSpec`](kui_core::node::MountSpec) from
+/// [`Part::chassis`] instead of hard-coding reserve caps, row counts, or
+/// segment flags per widget, so turning on chassis motion changes one table
+/// here instead of every control.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChassisSpec {
+    /// Base record reserve for this part's chassis (and [`Part::FocusRing`]
+    /// for interactive parts).
+    pub reserve: RecordReserve,
+    /// Number of owned rows reserved for the chassis itself (`0` until motion
+    /// turns chassis rows on).
+    pub rows: u8,
+    /// Segment placement (`overlay` / `root`) for the chassis node.
+    pub segment: SegmentSpec,
 }
 
 /// A recipe's finish: the colour family a control takes within a feel.

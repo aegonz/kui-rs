@@ -10,10 +10,9 @@ use std::marker::PhantomData;
 
 use kui_core::input::{CursorIcon, Event, Handled};
 use kui_core::layout::{Align2, Size};
-use kui_core::node::{MountSpec, RecordReserve};
+use kui_core::node::MountSpec;
 use kui_core::paint::CornerRadii;
 use kui_core::phase::{Action, Body, CursorCx, EventCx, Lease, MeasureCx, PaintCx, Rd, lane};
-use kui_records::KindId;
 use kui_text::StyleId;
 
 use crate::button::Interaction;
@@ -33,10 +32,6 @@ const INDICATOR_SIZE: f32 = 6.0;
 /// Horizontal gap between the indicator pip and an attached label in logical
 /// points.
 const INDICATOR_GAP: f32 = 6.0;
-
-/// Chassis quads (`Part::Key` + `Part::FocusRing`) plus 1 indicator pip quad.
-const RESERVE: RecordReserve =
-    RecordReserve::NONE.records(KindId::Quad, Part::Key.cap() + Part::FocusRing.cap() + 1);
 
 /// What a [`Toggle`] runs when activated (click, Enter, Space).
 ///
@@ -179,7 +174,13 @@ impl<C: OnToggle> Widget for Toggle<C> {
     type Body = ToggleBody<C>;
 
     fn spec(&self) -> MountSpec {
-        control_spec(kinds::TOGGLE, RESERVE, self.enabled, self.label.as_ref())
+        control_spec(
+            kinds::TOGGLE,
+            Part::Key.chassis(),
+            1,
+            self.enabled,
+            self.label.as_ref(),
+        )
     }
 
     fn make() -> ToggleBody<C> {
@@ -211,7 +212,7 @@ impl<C> ToggleBody<C> {
 impl<C: OnToggle> Body for ToggleBody<C> {
     fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
         let toggle = rd.widget::<Toggle<C>>();
-        let layout = toggle.look.read(rd).layout(rd, Part::Key);
+        let layout = toggle.look.layout(rd, Part::Key);
         let extra_w = if toggle.label.is_some() {
             INDICATOR_SIZE + INDICATOR_GAP
         } else {
@@ -223,12 +224,11 @@ impl<C: OnToggle> Body for ToggleBody<C> {
     fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
         let toggle = rd.widget::<Toggle<C>>();
         let look = toggle.look;
-        let scope = look.read(rd);
-        let recipe = scope.recipe(rd, Part::Key, toggle.finish);
+        let recipe = look.recipe(rd, Part::Key, toggle.finish);
         let ring = self
             .interaction
             .ring(toggle.enabled)
-            .then(|| scope.recipe(rd, Part::FocusRing, toggle.finish));
+            .then(|| look.recipe(rd, Part::FocusRing, toggle.finish));
         if !toggle.enabled && !cx.is_recheck() {
             self.interaction.release();
         }
