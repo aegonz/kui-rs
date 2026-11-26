@@ -935,8 +935,12 @@ impl MeasureCx<'_> {
     /// ([`TextEngine::unknown_styles`](kui_text::TextEngine::unknown_styles),
     /// [`Phases::textless_measures`](super::Phases::textless_measures)); a
     /// debug build stops at it.
+    // Always inline: extra widget callers can tip thin LTO into out-of-lining
+    // `MeasureCx::text` (+21 instr/label on `core/layout_text_resize_seen_1k`).
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     pub fn text(&mut self, text: &str, style: StyleId) -> TextSize {
-        self.text_within(text, style, self.constraints.max.width)
+        self.measure_text_at(text, style, self.constraints.max.width)
     }
 
     /// Measure `text` in `style` within `max_width` logical points (clamped to
@@ -946,10 +950,17 @@ impl MeasureCx<'_> {
     /// Pair with [`PaintCx::text_str_within`] using the same `max_width`
     /// derived from [`PaintCx::committed_max_width`] so Paint hits Measure's
     /// shape cache entry.
+    #[inline]
     pub fn text_within(&mut self, text: &str, style: StyleId, max_width: f32) -> TextSize {
+        let bound = self.constraints.max.width.min(max_width.max(0.0));
+        self.measure_text_at(text, style, bound)
+    }
+
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn measure_text_at(&mut self, text: &str, style: StyleId, bound: f32) -> TextSize {
         self.shaped = true;
         let scale = self.nest.layout.scale;
-        let bound = self.constraints.max.width.min(max_width.max(0.0));
         let width = text_px(bound, scale);
         #[cfg(feature = "mutants")]
         let width = width.filter(|_| {
@@ -964,8 +975,7 @@ impl MeasureCx<'_> {
             self.node
         );
         let Some(engine) = self.nest.text.as_deref_mut() else {
-            self.nest.layout.textless += 1;
-            return TextSize::NONE;
+            return self.textless_measure();
         };
         let size = text::measure(engine, text, style, width, scale);
         debug_assert!(
@@ -976,6 +986,13 @@ impl MeasureCx<'_> {
         size.unwrap_or(TextSize::NONE)
     }
 
+    #[cold]
+    #[inline(never)]
+    fn textless_measure(&mut self) -> TextSize {
+        self.nest.layout.textless += 1;
+        TextSize::NONE
+    }
+
     /// [`Self::text`] of `args` formatted, into bytes the window keeps: a
     /// label grows them once. Formatted on every run, as paint formats it
     /// again.
@@ -983,6 +1000,7 @@ impl MeasureCx<'_> {
     /// # Panics
     ///
     /// When a `Display` it formats returns an error, as `format!` does.
+    #[inline]
     pub fn text_args(&mut self, args: fmt::Arguments<'_>, style: StyleId) -> TextSize {
         if let Some(text) = args.as_str() {
             return self.text(text, style);

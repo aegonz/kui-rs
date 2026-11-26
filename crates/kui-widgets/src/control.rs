@@ -54,6 +54,7 @@ pub(crate) fn content_max_width(max_width: f32, insets: EdgeInsets, extra_w: f32
 /// (`constraints.max.width - insets - extra_w`) so narrow labels wrap or
 /// ellipsize cleanly without overflowing the insets or control edge, and
 /// declaring the centered first baseline.
+#[inline]
 pub(crate) fn measure_labeled(
     cx: &mut MeasureCx<'_>,
     layout: &Layout,
@@ -61,29 +62,41 @@ pub(crate) fn measure_labeled(
     extra_h: f32,
     label: Option<&(Text, StyleId)>,
 ) -> Size {
-    let insets = layout.insets;
     if let Some((text, style)) = label {
-        let max_text_w = content_max_width(cx.constraints().max.width, insets, extra_w);
-        let measured = cx.text_within(text.as_str(), *style, max_text_w);
-        let content_w = extra_w + measured.size.width;
-        let content_h = measured.size.height.max(extra_h);
-        let raw = Size::new(
-            (content_w + insets.left + insets.right).max(layout.min.width),
-            (content_h + insets.top + insets.bottom).max(layout.min.height),
-        );
-        let size = cx.constraints().constrain(raw);
-        if let Some(first_baseline) = measured.first_baseline {
-            let center_y = insets.top + 0.5 * (size.height - insets.top - insets.bottom);
-            cx.set_baseline((center_y - 0.5 * measured.size.height + first_baseline).max(0.0));
-        }
-        size
-    } else {
-        let raw = Size::new(
-            (extra_w + insets.left + insets.right).max(layout.min.width),
-            (extra_h + insets.top + insets.bottom).max(layout.min.height),
-        );
-        cx.constraints().constrain(raw)
+        return measure_labeled_text(cx, layout, extra_w, extra_h, text.as_str(), *style);
     }
+    let insets = layout.insets;
+    let raw = Size::new(
+        (extra_w + insets.left + insets.right).max(layout.min.width),
+        (extra_h + insets.top + insets.bottom).max(layout.min.height),
+    );
+    cx.constraints().constrain(raw)
+}
+
+#[inline(never)]
+fn measure_labeled_text(
+    cx: &mut MeasureCx<'_>,
+    layout: &Layout,
+    extra_w: f32,
+    extra_h: f32,
+    text: &str,
+    style: StyleId,
+) -> Size {
+    let insets = layout.insets;
+    let max_text_w = content_max_width(cx.constraints().max.width, insets, extra_w);
+    let measured = cx.text_within(text, style, max_text_w);
+    let content_w = extra_w + measured.size.width;
+    let content_h = measured.size.height.max(extra_h);
+    let raw = Size::new(
+        (content_w + insets.left + insets.right).max(layout.min.width),
+        (content_h + insets.top + insets.bottom).max(layout.min.height),
+    );
+    let size = cx.constraints().constrain(raw);
+    if let Some(first_baseline) = measured.first_baseline {
+        let center_y = insets.top + 0.5 * (size.height - insets.top - insets.bottom);
+        cx.set_baseline((center_y - 0.5 * measured.size.height + first_baseline).max(0.0));
+    }
+    size
 }
 
 /// Vertical content shift applied while a control is pressed or latched.
