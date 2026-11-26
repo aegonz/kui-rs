@@ -198,122 +198,83 @@ impl ShapeTable {
     }
 
     #[inline]
-    fn write_empty_at(&mut self, at: usize, tag: u32, bucket: Bucket) {
-        debug_assert_eq!(self.controls[at], Self::EMPTY);
+    fn write_at(&mut self, at: usize, tag: u32, bucket: Bucket) {
         self.controls[at] = control_of(tag, bucket.fit);
         self.buckets[at] = bucket;
     }
 
-    /// The first bucket in `tag`'s run whose control byte carries `tag4`
-    /// and that `is` accepts.
+    /// Walk `tag`'s linear run from its home bucket to the first [`Self::EMPTY`]
+    /// control byte, returning the first `(index, bucket)` whose control byte
+    /// satisfies `ctrl_ok` and whose bucket satisfies `is`.
     #[inline]
-    fn find(&self, tag: u32, mut is: impl FnMut(Bucket) -> bool) -> Option<Bucket> {
+    fn probe(
+        &self,
+        tag: u32,
+        mut ctrl_ok: impl FnMut(u8) -> bool,
+        mut is: impl FnMut(Bucket) -> bool,
+    ) -> Option<(usize, Bucket)> {
         if self.controls.len() != self.buckets.len() {
             unreachable!();
         }
         let mask = self.mask();
-        let tag4 = tag4_of(tag);
         let mut at = tag as usize & mask;
         loop {
             let byte = self.controls[at];
             if byte == Self::EMPTY {
                 return None;
             }
-            if (byte & TAG4_MASK) == tag4 {
+            if ctrl_ok(byte) {
                 let bucket = self.buckets[at];
                 if is(bucket) {
-                    return Some(bucket);
+                    return Some((at, bucket));
                 }
             }
             at = (at + 1) & mask;
         }
+    }
+
+    /// The first bucket in `tag`'s run whose control byte carries `tag4`
+    /// and that `is` accepts.
+    #[inline]
+    fn find(&self, tag: u32, is: impl FnMut(Bucket) -> bool) -> Option<Bucket> {
+        let tag4 = tag4_of(tag);
+        self.probe(tag, |byte| (byte & TAG4_MASK) == tag4, is)
+            .map(|(_, bucket)| bucket)
     }
 
     /// Bounded own-key probe: every bounded entry holds `Bucket::FIT_NONE`
     /// (`TIER_FIT_NONE`), so an exact byte compare rejects all `Unbounded`
     /// fitting entries without masking or reading `buckets`.
     #[inline]
-    fn find_bounded(&self, tag: u32, mut is: impl FnMut(Bucket) -> bool) -> Option<Bucket> {
-        if self.controls.len() != self.buckets.len() {
-            unreachable!();
-        }
-        let mask = self.mask();
+    fn find_bounded(&self, tag: u32, is: impl FnMut(Bucket) -> bool) -> Option<Bucket> {
         let exact = 0x80 | (TIER_FIT_NONE << 4) | tag4_of(tag);
-        let mut at = tag as usize & mask;
-        loop {
-            let byte = self.controls[at];
-            if byte == Self::EMPTY {
-                return None;
-            }
-            if byte == exact {
-                let bucket = self.buckets[at];
-                if is(bucket) {
-                    return Some(bucket);
-                }
-            }
-            at = (at + 1) & mask;
-        }
+        self.probe(tag, |byte| byte == exact, is)
+            .map(|(_, bucket)| bucket)
     }
 
     /// Bounded probe on the `Unbounded` lane: skips reading `buckets[at]`
     /// whenever the control byte's `fit_tier` exceeds `px_tier_of(px)`.
     #[inline]
-    fn find_serving(
-        &self,
-        tag: u32,
-        px: u32,
-        mut is: impl FnMut(Bucket) -> bool,
-    ) -> Option<Bucket> {
-        if self.controls.len() != self.buckets.len() {
-            unreachable!();
-        }
-        let mask = self.mask();
+    fn find_serving(&self, tag: u32, px: u32, is: impl FnMut(Bucket) -> bool) -> Option<Bucket> {
         let tag4 = tag4_of(tag);
         // Any occupied byte `0x80 | (tier << 4) | t4` with `t4 == tag4`
         // satisfies `byte <= max_ctrl` iff `tier <= px_tier_of(px)`.
         let max_ctrl = 0x80 | (px_tier_of(px) << 4) | TAG4_MASK;
-        let mut at = tag as usize & mask;
-        loop {
-            let byte = self.controls[at];
-            if byte == Self::EMPTY {
-                return None;
-            }
-            if (byte & TAG4_MASK) == tag4 && byte <= max_ctrl {
-                let bucket = self.buckets[at];
-                if is(bucket) {
-                    return Some(bucket);
-                }
-            }
-            at = (at + 1) & mask;
-        }
+        self.probe(
+            tag,
+            |byte| byte <= max_ctrl && (byte & TAG4_MASK) == tag4,
+            is,
+        )
+        .map(|(_, bucket)| bucket)
     }
 
     /// Index of the first bucket in `tag`'s run whose control byte carries
     /// `tag4` and that `is` accepts.
     #[inline]
-    fn position(&self, tag: u32, mut is: impl FnMut(Bucket) -> bool) -> Option<usize> {
-        if self.controls.len() != self.buckets.len() {
-            unreachable!();
-        }
-        let mask = self.mask();
+    fn position(&self, tag: u32, is: impl FnMut(Bucket) -> bool) -> Option<usize> {
         let tag4 = tag4_of(tag);
-        let mut at = tag as usize & mask;
-        loop {
-            let byte = self.controls[at];
-            if byte == Self::EMPTY {
-                return None;
-            }
-            if (byte & TAG4_MASK) == tag4 && is(self.buckets[at]) {
-                return Some(at);
-            }
-            at = (at + 1) & mask;
-        }
-    }
-
-    #[inline]
-    fn replace_bucket_at(&mut self, at: usize, tag: u32, bucket: Bucket) {
-        self.controls[at] = control_of(tag, bucket.fit);
-        self.buckets[at] = bucket;
+        self.probe(tag, |byte| (byte & TAG4_MASK) == tag4, is)
+            .map(|(at, _)| at)
     }
 
     /// Put `bucket` (with hash tag `tag`) at the end of its run. Its key is
@@ -324,8 +285,7 @@ impl ShapeTable {
         while self.controls[at] != Self::EMPTY {
             at = (at + 1) & mask;
         }
-        self.controls[at] = control_of(tag, bucket.fit);
-        self.buckets[at] = bucket;
+        self.write_at(at, tag, bucket);
     }
 
     /// Take out entry `slot`'s bucket, whose tag is `tag`, and close the
@@ -334,7 +294,7 @@ impl ShapeTable {
     fn remove(&mut self, tag: u32, slot: u16, mut home_of: impl FnMut(u16) -> usize) {
         let mask = self.mask();
         let base = tag as usize & mask;
-        // Fast path (~85 % of evictions): if the slot right after `base` is
+        // Fast path (~73 % of evictions): if the slot right after `base` is
         // empty, the run has length 1, so `slot` sits at `base` and nothing
         // follows it to shift back — zero bucket or entry reads/writes.
         if self.controls[(base + 1) & mask] == Self::EMPTY {
@@ -449,23 +409,32 @@ const TABLE_ROOM: usize = 4;
 /// from the control byte's fit tier or the bucket's exact fit before
 /// reading the entry.
 ///
-/// A full cache drops entries by a two-frame clock: each entry keeps a byte
-/// stamping the frame it was last touched in, with bit 0 distinguishing a
-/// cache hit (odd, `frame | 1`) from an insert (even, `frame`). A second
-/// hit in the same frame sees `*used == frame | 1` and writes nothing.
-/// [`Self::begin_frame`] advances the frame lazily (only when the prior
-/// frame touched the cache, so non-text frames neither lose retained
-/// recency nor run a wrap remap). On wrap past [`Self::LAST_FRAME`] (every
-/// 126 active frames), live entries from the ending frame remap to `0`/`1`
-/// and older entries remap to [`Self::OLD`], so an old stamp never aliases
-/// the current or previous frame.
+/// A full cache drops entries by a two-frame, 62-frame-window age clock:
+/// each entry keeps a byte stamping the frame it was last touched in, with
+/// bit 0 distinguishing a cache hit (odd, `frame | 1`) from an insert (even,
+/// `frame`). A second hit in the same frame sees `*used == frame | 1` and
+/// writes nothing. [`Self::begin_frame`] advances the frame lazily (only
+/// when the prior frame touched the cache, so non-text frames neither lose
+/// retained recency nor run a wrap remap). On wrap past [`Self::LAST_FRAME`]
+/// (`250`: after the first 126 active frames, then every 64 active frames),
+/// stamps in `128..=251` (the most recent 62 active frames) shift down by
+/// `128` to `0..=123` preserving chronological order and bit 0, while older
+/// stamps remap to [`Self::OLD_INS`] (`254`) or [`Self::OLD_HIT`] (`255`).
 ///
-/// To make room, exact counters pick the lowest non-empty eviction tier:
-/// 1. Stale: used in neither this frame nor the previous active frame.
-/// 2. Previous-frame insert-only (`prev_frame`, never hit since): keeps
+/// To make room, exact O(1) counters pick the lowest non-empty eviction tier:
+/// 1. Stale insert-only (`stale_ins > 0`: even stamps older than `prev_frame`
+///    and [`Self::OLD_INS`]): drops dead one-shot inserts ahead of periodic
+///    hit panels (e.g. rotating sets or 10 Hz panels on a 120 Hz display).
+/// 2. Stale hit (`stale_hit > 0`: odd stamps older than `prev_frame` and
+///    [`Self::OLD_HIT`]): prefers the oldest stale stamp (`OLD_HIT` first,
+///    then smallest odd stamp, cached in `stale_floor` so entries from the
+///    same old frame evict in SWAR scans without rescanning), matching
+///    frame-granularity LRU for periods up to 62 active frames (entries
+///    untouched for `>= 63` active frames share [`Self::OLD_HIT`]).
+/// 3. Previous-frame insert-only (`prev_ins > 0`, never hit since): keeps
 ///    hot labels alive even when misses run before hot texts in a frame.
-/// 3. Previous-frame hit (`prev_frame | 1`, not yet used this frame).
-/// 4. Crowded: every slot was hit or inserted this frame (`crowded_frames`
+/// 4. Previous-frame hit (`prev_hit > 0`, not yet used this frame).
+/// 5. Crowded: every slot was hit or inserted this frame (`crowded_frames`
 ///    increments once per frame). Evicts in O(1) without scanning,
 ///    preferring an insert-only slot (`hand` or `last_inserted`) over a
 ///    hit slot before falling back to `hand`.
@@ -478,15 +447,19 @@ pub(crate) struct ShapeCache {
     entries: Vec<CacheEntry>,
     /// Entries held at most: `entries` never grows past it.
     capacity: usize,
-    /// Per slot, the frame stamp (`frame` = inserted, `frame | 1` = hit, or
-    /// [`Self::OLD`]). Padded to whole 8-byte words so the hand scans eight
-    /// slots per word; slots past `capacity` are masked off.
+    /// Per slot, the frame stamp (`frame` = inserted, `frame | 1` = hit,
+    /// [`Self::OLD_INS`], or [`Self::OLD_HIT`]). Padded to whole 8-byte words
+    /// so the hand scans eight slots per word; slots past `capacity` are
+    /// masked off.
     used: Box<[u8]>,
     /// The current frame (even, `0..=LAST_FRAME`).
     frame: u8,
     /// The previous active frame (even, `0..=LAST_FRAME`, or
     /// [`Self::NO_PREV`] before the first active frame ends).
     prev_frame: u8,
+    /// Oldest stale-hit stamp currently targeted by Tier 2 (`OLD_HIT` or an
+    /// odd frame stamp); monotonically non-decreasing between wraps.
+    stale_floor: u8,
     /// Whether this frame has recorded any hit or insert since the last
     /// [`Self::begin_frame`]: idle frames skip advancing `frame`.
     touched: bool,
@@ -498,28 +471,39 @@ pub(crate) struct ShapeCache {
     /// The slot most recently populated by `insert` (or `NO_SLOT`), checked
     /// in O(1) when crowded so repeat misses do not evict hit entries.
     last_inserted: u32,
-    /// Exact counts of slots in `0..entries.len()` holding each active stamp
-    /// (pairwise disjoint, sum `<= entries.len()`).
+    /// Exact counts of slots in `0..entries.len()` holding each stamp class
+    /// (six pairwise-disjoint buckets summing to `entries.len()`).
     this_ins: u32,
     this_hit: u32,
     prev_ins: u32,
     prev_hit: u32,
+    stale_ins: u32,
+    stale_hit: u32,
     /// Shapes the cache dropped to make room ([`crate::TextEngine::evictions`]).
     evictions: u64,
     /// Frames whose texts outnumbered the cache ([`Self::crowded_frames`]).
     crowded_frames: u64,
+    /// Test-only counter of 8-byte word steps taken by victim scans.
+    #[cfg(test)]
+    scan_word_steps: std::cell::Cell<u64>,
 }
 
 impl ShapeCache {
-    /// Last valid even frame before wrapping (126 active frames per cycle:
-    /// `0, 2, ..., 250`).
+    /// Last valid even frame before wrapping (`0, 2, ..., 250`; wraps shift
+    /// `128..=251` down to `0..=123` and resume at `124`).
     const LAST_FRAME: u8 = 250;
+    /// Shift subtracted from recent stamps (`>= WRAP_SHIFT`) on wrap,
+    /// retaining 62 active frames of chronological history across every wrap.
+    const WRAP_SHIFT: u8 = 128;
     /// `prev_frame` before the first active frame ends: even, distinct from
-    /// every valid frame and from [`Self::OLD`], never stored in `used`.
+    /// every valid frame and from [`Self::OLD_INS`], never stored in `used`.
     const NO_PREV: u8 = 252;
-    /// Stale entry stamp: even, distinct from every valid frame (`0..=250`)
-    /// and from [`Self::NO_PREV`] (`252`).
-    const OLD: u8 = 254;
+    /// Aged-out insert-only stamp: even, distinct from every valid frame
+    /// (`0..=250`) and from [`Self::NO_PREV`] (`252`).
+    const OLD_INS: u8 = 254;
+    /// Aged-out hit stamp: odd, strictly older than every live hit stamp
+    /// (`1..=251`).
+    const OLD_HIT: u8 = 255;
     /// Sentinel for [`Self::last_inserted`] when no entry has been inserted.
     const NO_SLOT: u32 = u32::MAX;
 
@@ -536,9 +520,10 @@ impl ShapeCache {
             table: ShapeTable::new((capacity * TABLE_ROOM).next_power_of_two()),
             entries: Vec::new(),
             capacity,
-            used: vec![Self::OLD; capacity.div_ceil(8) * 8].into_boxed_slice(),
+            used: vec![Self::OLD_INS; capacity.div_ceil(8) * 8].into_boxed_slice(),
             frame: 0,
             prev_frame: Self::NO_PREV,
+            stale_floor: Self::OLD_HIT,
             touched: false,
             crowded: false,
             hand: 0,
@@ -547,8 +532,12 @@ impl ShapeCache {
             this_hit: 0,
             prev_ins: 0,
             prev_hit: 0,
+            stale_ins: 0,
+            stale_hit: 0,
             evictions: 0,
             crowded_frames: 0,
+            #[cfg(test)]
+            scan_word_steps: std::cell::Cell::new(0),
         }
     }
 
@@ -566,33 +555,36 @@ impl ShapeCache {
     /// Start the next frame. Frames that performed no lookup or insert leave
     /// the frame clock untouched so retained widgets keep their recency and
     /// non-text frames pay zero array work. On wrap past
-    /// [`Self::LAST_FRAME`] (every 126 active frames), live entries from the
-    /// ending frame remap to `0`/`1` and older entries remap to [`Self::OLD`].
+    /// [`Self::LAST_FRAME`] (after 126 active frames, then every 64 active
+    /// frames), stamps in `128..=251` shift down by `128` (preserving 62
+    /// frames of chronological order and hit/insert parity) and older stamps
+    /// remap to [`Self::OLD_INS`] or [`Self::OLD_HIT`].
     pub(crate) fn begin_frame(&mut self) {
         self.crowded = false;
         if !self.touched {
             return;
         }
         self.touched = false;
+        self.stale_ins += self.prev_ins;
+        self.stale_hit += self.prev_hit;
         self.prev_ins = self.this_ins;
         self.prev_hit = self.this_hit;
         self.this_ins = 0;
         self.this_hit = 0;
         if self.frame == Self::LAST_FRAME {
-            let last_ins = Self::LAST_FRAME;
-            let last_hit = Self::LAST_FRAME | 1;
             for byte in &mut self.used[..self.entries.len()] {
                 let b = *byte;
-                *byte = if b == last_ins {
-                    0
-                } else if b == last_hit {
-                    1
+                *byte = if (Self::WRAP_SHIFT..Self::NO_PREV).contains(&b) {
+                    b - Self::WRAP_SHIFT
+                } else if (b & 1) == 0 {
+                    Self::OLD_INS
                 } else {
-                    Self::OLD
+                    Self::OLD_HIT
                 };
             }
-            self.prev_frame = 0;
-            self.frame = 2;
+            self.prev_frame = Self::LAST_FRAME - Self::WRAP_SHIFT;
+            self.frame = self.prev_frame + 2;
+            self.stale_floor = Self::OLD_HIT;
         } else {
             self.prev_frame = self.frame;
             self.frame += 2;
@@ -711,39 +703,49 @@ impl ShapeCache {
         }
     }
 
-    /// Update `slot`'s frame stamp and active counters on its first hit in
+    /// Decrement the exact class counter for a previously-held slot's `prev`
+    /// stamp.
+    #[inline]
+    fn dec_stamp_count(&mut self, prev: u8) {
+        if prev == self.frame {
+            self.this_ins -= 1;
+        } else if prev == self.frame | 1 {
+            self.this_hit -= 1;
+        } else if prev == self.prev_frame {
+            self.prev_ins -= 1;
+        } else if prev == self.prev_frame | 1 {
+            self.prev_hit -= 1;
+        } else if (prev & 1) == 0 {
+            self.stale_ins -= 1;
+        } else {
+            self.stale_hit -= 1;
+        }
+    }
+
+    /// Update `slot`'s frame stamp and class counters on its first hit in
     /// the current frame. Kept out of line so the repeat-hit path stays
     /// three instructions with no extra register pressure in `shape_style`.
     #[inline(never)]
     fn mark_hit(&mut self, slot: u32) {
         let prev = self.used[slot as usize];
         self.used[slot as usize] = self.frame | 1;
-        if prev == self.frame {
-            self.this_ins -= 1;
-        } else if prev == self.prev_frame {
-            self.prev_ins -= 1;
-        } else if prev == self.prev_frame | 1 {
-            self.prev_hit -= 1;
-        }
+        self.dec_stamp_count(prev);
         self.this_hit += 1;
         self.touched = true;
     }
 
-    /// Stamp `slot` as inserted this frame, adjusting the active counters
-    /// for whatever stamp it previously held (or [`Self::OLD`] for a fresh
-    /// slot).
+    /// Stamp `slot` as inserted this frame, adjusting class counters when
+    /// `evicting` overwrites a previously held slot.
     #[inline]
-    fn mark_inserted(&mut self, slot: u32) {
+    fn mark_inserted(&mut self, slot: u32, evicting: bool) {
         let prev = self.used[slot as usize];
         self.used[slot as usize] = self.frame;
-        if prev != self.frame {
-            if prev == self.frame | 1 {
-                self.this_hit -= 1;
-            } else if prev == self.prev_frame {
-                self.prev_ins -= 1;
-            } else if prev == self.prev_frame | 1 {
-                self.prev_hit -= 1;
+        if evicting {
+            if prev != self.frame {
+                self.dec_stamp_count(prev);
+                self.this_ins += 1;
             }
+        } else {
             self.this_ins += 1;
         }
         self.last_inserted = slot;
@@ -783,11 +785,8 @@ impl ShapeCache {
                 entries[usize::from(bucket.slot)].key == target
             }) {
                 let slot = u32::from(self.table.buckets[at].slot);
-                self.table.replace_bucket_at(
-                    at,
-                    target_tag,
-                    Bucket::new(slot, target, &shaped, style),
-                );
+                self.table
+                    .write_at(at, target_tag, Bucket::new(slot, target, &shaped, style));
                 let entry = &mut self.entries[slot as usize];
                 entry.content = content;
                 entry.shaped = shaped;
@@ -795,7 +794,7 @@ impl ShapeCache {
                 return Slot(slot);
             }
         }
-        let slot = if self.entries.len() < self.capacity {
+        let (slot, evicting) = if self.entries.len() < self.capacity {
             if self.entries.len() == self.entries.capacity() {
                 // Doubling, but never past the capacity.
                 let room = self.capacity - self.entries.len();
@@ -808,7 +807,7 @@ impl ShapeCache {
                 content,
                 shaped,
             });
-            slot
+            (slot, false)
         } else {
             let slot = self.victim();
             let old_tag = tag_of(&self.entries[slot as usize].key);
@@ -822,12 +821,13 @@ impl ShapeCache {
             entry.content = content;
             entry.shaped = shaped;
             self.evictions += 1;
-            slot
+            (slot, true)
         };
-        self.mark_inserted(slot);
+        self.mark_inserted(slot, evicting);
         let bucket = Bucket::new(slot, target, &self.entries[slot as usize].shaped, style);
         if home_empty {
-            self.table.write_empty_at(target_home, target_tag, bucket);
+            debug_assert!(self.table.is_empty_at(target_home));
+            self.table.write_at(target_home, target_tag, bucket);
         } else {
             self.table.insert(target_tag, bucket);
         }
@@ -844,19 +844,43 @@ impl ShapeCache {
     }
 
     /// The slot a full cache drops:
-    /// 1. Stale (used in neither this frame nor `prev_frame`), if any exist.
-    /// 2. Inserted (not hit) in `prev_frame`, if any exist.
-    /// 3. Hit in `prev_frame` (not yet used this frame), if any exist.
-    /// 4. Crowded (every slot was hit or inserted this frame): counts the
+    /// 1. Stale insert-only (`stale_ins > 0`): even stamps older than
+    ///    `prev_frame` (including [`Self::OLD_INS`]).
+    /// 2. Stale hit (`stale_hit > 0`): oldest odd stamp older than
+    ///    `prev_frame` ([`Self::OLD_HIT`] first, else smallest odd stamp,
+    ///    cached in `stale_floor` so entries from the same old frame evict
+    ///    by SWAR scan without rescanning).
+    /// 3. Inserted (not hit) in `prev_frame` (`prev_ins > 0`).
+    /// 4. Hit in `prev_frame` (not yet used this frame, `prev_hit > 0`).
+    /// 5. Crowded (every slot was hit or inserted this frame): counts the
     ///    crowded frame once, then drops in O(1) without scanning — taking
     ///    `hand` if not hit, else `last_inserted` if not hit, else `hand`.
     fn victim(&mut self) -> u32 {
         let cap = self.capacity as u32;
-        let this_frame = self.this_ins + self.this_hit;
-        if this_frame + self.prev_ins + self.prev_hit < cap {
+        if self.stale_ins > 0 {
             let slot = self
-                .find_stale_from(self.hand)
-                .expect("stale count > 0 guarantees a stale slot");
+                .find_stale_ins_from(self.hand)
+                .expect("stale_ins > 0 guarantees a stale insert-only slot");
+            self.advance_hand(slot);
+            return slot;
+        }
+        if self.stale_hit > 0 {
+            let floor = self.stale_floor;
+            let floor_is_stale = floor == Self::OLD_HIT
+                || ((floor & 1) == 1
+                    && floor != (self.frame | 1)
+                    && floor != (self.prev_frame | 1));
+            let slot = if floor_is_stale {
+                self.find_stamp_from(self.hand, floor).unwrap_or_else(|| {
+                    let (best_slot, best_stamp) = self.find_oldest_stale_hit_from(self.hand);
+                    self.stale_floor = best_stamp;
+                    best_slot
+                })
+            } else {
+                let (best_slot, best_stamp) = self.find_oldest_stale_hit_from(self.hand);
+                self.stale_floor = best_stamp;
+                best_slot
+            };
             self.advance_hand(slot);
             return slot;
         }
@@ -913,6 +937,8 @@ impl ShapeCache {
         let first = from as usize / 8;
         let first_mask = u64::MAX << (from % 8 * 8);
         for word in first..words {
+            #[cfg(test)]
+            self.scan_word_steps.set(self.scan_word_steps.get() + 1);
             let at = word * 8;
             let bytes: [u8; 8] = self.used[at..at + 8].try_into().expect("a word");
             let mut hits = match_word(u64::from_le_bytes(bytes));
@@ -927,6 +953,8 @@ impl ShapeCache {
             }
         }
         for word in 0..=first {
+            #[cfg(test)]
+            self.scan_word_steps.set(self.scan_word_steps.get() + 1);
             let at = word * 8;
             let bytes: [u8; 8] = self.used[at..at + 8].try_into().expect("a word");
             let mut hits = match_word(u64::from_le_bytes(bytes));
@@ -940,22 +968,59 @@ impl ShapeCache {
         None
     }
 
-    /// First slot from `from` on whose stamp belongs to neither `self.frame`
-    /// nor `self.prev_frame` (i.e. `(byte & !1)` equals neither).
-    fn find_stale_from(&self, from: u32) -> Option<u32> {
-        const EVEN: u64 = 0xfefe_fefe_fefe_fefe;
+    /// First slot from `from` on whose stamp is even (insert-only or
+    /// [`Self::OLD_INS`]) and belongs to neither `self.frame` nor
+    /// `self.prev_frame`.
+    fn find_stale_ins_from(&self, from: u32) -> Option<u32> {
         const LOW: u64 = 0x7f7f_7f7f_7f7f_7f7f;
         const HIGH: u64 = 0x8080_8080_8080_8080;
         let now = u64::from(self.frame) * 0x0101_0101_0101_0101;
         let prev = u64::from(self.prev_frame) * 0x0101_0101_0101_0101;
         self.scan_words_from(from, |word| {
-            let even = word & EVEN;
-            let d_now = even ^ now;
-            let d_prev = even ^ prev;
+            let even_high = (!word << 7) & HIGH;
+            let d_now = word ^ now;
+            let d_prev = word ^ prev;
             let not_now = (((d_now & LOW) + LOW) | d_now) & HIGH;
             let not_prev = (((d_prev & LOW) + LOW) | d_prev) & HIGH;
-            not_now & not_prev
+            even_high & not_now & not_prev
         })
+    }
+
+    /// Chronological fallback for Tier 2 (`stale_ins == 0 && stale_hit > 0`):
+    /// returns `(slot, stamp)` for the oldest stale-hit slot from `from` on,
+    /// returning immediately on [`Self::OLD_HIT`] and otherwise choosing the
+    /// smallest odd stamp distinct from `self.frame | 1` and `self.prev_frame | 1`.
+    fn find_oldest_stale_hit_from(&self, from: u32) -> (u32, u8) {
+        let cap = self.capacity;
+        let start = from as usize;
+        let now_hit = self.frame | 1;
+        let prev_hit = self.prev_frame | 1;
+        let mut best_slot = 0_u32;
+        let mut best_stamp = u8::MAX;
+        for range in [start..cap, 0..start] {
+            #[cfg(test)]
+            self.scan_word_steps
+                .set(self.scan_word_steps.get() + range.len().div_ceil(8) as u64);
+            for (offset, &b) in self.used[range.clone()].iter().enumerate() {
+                if (b & 1) == 0 || b == now_hit || b == prev_hit {
+                    continue;
+                }
+                let slot = (range.start + offset) as u32;
+                if b == Self::OLD_HIT {
+                    return (slot, Self::OLD_HIT);
+                }
+                if b < best_stamp {
+                    best_stamp = b;
+                    best_slot = slot;
+                }
+            }
+        }
+        debug_assert_ne!(
+            best_stamp,
+            u8::MAX,
+            "stale_hit > 0 guarantees a stale-hit slot"
+        );
+        (best_slot, best_stamp)
     }
 
     /// First slot from `from` on whose stamp equals `target` exactly.
@@ -993,8 +1058,8 @@ impl ShapeCache {
     }
 
     /// The keys held, in slot order, after checking the table against
-    /// itself and the entries, the marks against the slots, and the four
-    /// active-frame counters against `used`.
+    /// itself and the entries, the marks against the slots, and all six
+    /// stamp-class counters against `used`.
     #[cfg(test)]
     fn keys(&self) -> Vec<TextKey> {
         assert_eq!(
@@ -1020,19 +1085,27 @@ impl ShapeCache {
             "the entries never grow past the capacity"
         );
         let held_used = &self.used[..self.entries.len()];
-        let count = |stamp: u8| {
+        let count_eq = |stamp: u8| {
             held_used
                 .iter()
                 .fold(0_u32, |acc, &b| acc + u32::from(b == stamp))
         };
-        assert_eq!(self.this_ins, count(self.frame), "this_ins counter");
-        assert_eq!(self.this_hit, count(self.frame | 1), "this_hit counter");
-        assert_eq!(self.prev_ins, count(self.prev_frame), "prev_ins counter");
+        let stale_ins_actual = held_used.iter().fold(0_u32, |acc, &b| {
+            acc + u32::from((b & 1) == 0 && b != self.frame && b != self.prev_frame)
+        });
+        let stale_hit_actual = held_used.iter().fold(0_u32, |acc, &b| {
+            acc + u32::from((b & 1) == 1 && b != (self.frame | 1) && b != (self.prev_frame | 1))
+        });
+        assert_eq!(self.this_ins, count_eq(self.frame), "this_ins counter");
+        assert_eq!(self.this_hit, count_eq(self.frame | 1), "this_hit counter");
+        assert_eq!(self.prev_ins, count_eq(self.prev_frame), "prev_ins counter");
         assert_eq!(
             self.prev_hit,
-            count(self.prev_frame | 1),
+            count_eq(self.prev_frame | 1),
             "prev_hit counter"
         );
+        assert_eq!(self.stale_ins, stale_ins_actual, "stale_ins counter");
+        assert_eq!(self.stale_hit, stale_hit_actual, "stale_hit counter");
         keys
     }
 }
@@ -1386,16 +1459,16 @@ mod tests {
         *touched = false;
         if *frame == ShapeCache::LAST_FRAME {
             for b in used {
-                *b = if *b == ShapeCache::LAST_FRAME {
-                    0
-                } else if *b == ShapeCache::LAST_FRAME | 1 {
-                    1
+                *b = if (ShapeCache::WRAP_SHIFT..ShapeCache::NO_PREV).contains(b) {
+                    *b - ShapeCache::WRAP_SHIFT
+                } else if (*b & 1) == 0 {
+                    ShapeCache::OLD_INS
                 } else {
-                    ShapeCache::OLD
+                    ShapeCache::OLD_HIT
                 };
             }
-            *prev_frame = 0;
-            *frame = 2;
+            *prev_frame = ShapeCache::LAST_FRAME - ShapeCache::WRAP_SHIFT;
+            *frame = *prev_frame + 2;
             *resets += 1;
         } else {
             *prev_frame = *frame;
@@ -1404,9 +1477,9 @@ mod tests {
         true
     }
 
-    /// Reference victim selection for the two-frame clock model: returns
-    /// `(slot, advance_hand, tier_index)` where `tier_index` is `0` stale,
-    /// `1` prev_ins, `2` prev_hit, `3` crowded.
+    /// Reference victim selection for the 5-tier age-clock model: returns
+    /// `(slot, advance_hand, tier_index)` where `tier_index` is `0` stale_ins,
+    /// `1` oldest stale_hit, `2` prev_ins, `3` prev_hit, `4` crowded.
     fn pick_model_victim(
         used: &[u8],
         hand: usize,
@@ -1417,28 +1490,49 @@ mod tests {
         let room = used.len();
         if let Some(s) = (0..room)
             .map(|step| (hand + step) % room)
-            .find(|&s| (used[s] & !1) != frame && (used[s] & !1) != prev_frame)
+            .find(|&s| (used[s] & 1) == 0 && used[s] != frame && used[s] != prev_frame)
         {
             return (s, true, 0);
         }
         if let Some(s) = (0..room)
             .map(|step| (hand + step) % room)
-            .find(|&s| used[s] == prev_frame)
+            .find(|&s| used[s] == ShapeCache::OLD_HIT)
         {
             return (s, true, 1);
+        }
+        let mut best: Option<(usize, u8)> = None;
+        for step in 0..room {
+            let s = (hand + step) % room;
+            let b = used[s];
+            if (b & 1) == 1
+                && b != (frame | 1)
+                && b != (prev_frame | 1)
+                && best.is_none_or(|(_, stamp)| b < stamp)
+            {
+                best = Some((s, b));
+            }
+        }
+        if let Some((s, _)) = best {
+            return (s, true, 1);
+        }
+        if let Some(s) = (0..room)
+            .map(|step| (hand + step) % room)
+            .find(|&s| used[s] == prev_frame)
+        {
+            return (s, true, 2);
         }
         if let Some(s) = (0..room)
             .map(|step| (hand + step) % room)
             .find(|&s| used[s] == prev_frame | 1)
         {
-            return (s, true, 2);
+            return (s, true, 3);
         }
         if used[hand] != frame | 1 {
-            (hand, true, 3)
+            (hand, true, 4)
         } else if last_inserted < room && used[last_inserted] != frame | 1 {
-            (last_inserted, false, 3)
+            (last_inserted, false, 4)
         } else {
-            (hand, true, 3)
+            (hand, true, 4)
         }
     }
 
@@ -1464,11 +1558,12 @@ mod tests {
         }
     }
 
-    /// The cache against a plain slot-by-slot model of its two-frame clock,
-    /// over long mixes of hits, misses, idle frames (no lookups), crowded
-    /// frames, and frame wraps past `LAST_FRAME` (250). Every key, slot,
-    /// frame byte, hand, counter, eviction count and crowded frame count
-    /// must match after every single operation across rooms `1, 3, 7, 8, 9, 130`.
+    /// The cache against a plain slot-by-slot model of its five-tier age
+    /// clock, over long mixes of hits, misses, idle frames (no lookups),
+    /// crowded frames, and 62-frame shift wraps past `LAST_FRAME` (250).
+    /// Every key, slot, frame byte, hand, counter, eviction count and crowded
+    /// frame count must match after every single operation across rooms
+    /// `1, 3, 7, 8, 9, 130`.
     #[test]
     fn the_cache_drops_what_a_frame_clock_drops() {
         let library = tuffy();
@@ -1485,7 +1580,7 @@ mod tests {
             let (mut hand, mut last_inserted) = (0_usize, usize::MAX);
             let (mut evictions, mut crowded_frames) = (0_u64, 0_u64);
             let (mut hits, mut crossed, mut resets, mut idle_frames) = (0, 0, 0, 0);
-            let (mut frames, mut asked, mut tiers) = (0_usize, 0_usize, [0_usize; 4]);
+            let (mut frames, mut asked, mut tiers) = (0_usize, 0_usize, [0_usize; 5]);
             let lookups = (room * 3 + 16) * 140;
             let mut seed = 0x2545_f491_u32;
             for _ in 0..lookups {
@@ -1530,7 +1625,7 @@ mod tests {
                     let (slot, advance, tier) =
                         pick_model_victim(&used, hand, last_inserted, frame, prev_frame);
                     tiers[tier] += 1;
-                    if tier == 3 && !crowded {
+                    if tier == 4 && !crowded {
                         crowded = true;
                         crowded_frames += 1;
                     }
@@ -1564,23 +1659,24 @@ mod tests {
                 );
             }
             println!(
-                "room {room}: {hits} hits, {evictions} evictions (stale {}, \
-                 prev_ins {}, prev_hit {}, crowded {}), {crossed} crossed, \
+                "room {room}: {hits} hits, {evictions} evictions (stale_ins {}, \
+                 stale_hit {}, prev_ins {}, prev_hit {}, crowded {}), {crossed} crossed, \
                  {crowded_frames} crowded frames, {frames} frames, \
                  {idle_frames} idle, {resets} resets",
-                tiers[0], tiers[1], tiers[2], tiers[3]
+                tiers[0], tiers[1], tiers[2], tiers[3], tiers[4]
             );
             assert!(
                 hits * 10 > lookups
-                    && evictions as usize * 10 > lookups
+                    && evictions as usize * 20 > lookups
                     && (crossed > 10 || room == 1)
                     && crowded_frames > 10
                     && resets > 0
                     && idle_frames > 0
                     && (tiers[0] > 0 || room == 1)
-                    && tiers[1] > 0
+                    && (tiers[1] > 0 || room == 1)
                     && tiers[2] > 0
-                    && tiers[3] > 0,
+                    && tiers[3] > 0
+                    && tiers[4] > 0,
                 "anchor: room {room}: every path exercised"
             );
         }
@@ -1741,21 +1837,21 @@ mod tests {
         assert_eq!(evicted, Slot(0), "stale slot 0 (0 ^ 128 == 0x80) is found");
         assert_eq!(cache.keys().len(), 9);
 
-        // Advance through one wrap past LAST_FRAME (250) and up to frame 126,
-        // keeping slots 1..9 hot so slot 0 becomes `OLD` (254, `254 ^ 126 == 0x80`).
-        for _ in 0..124 {
+        // Advance through two wraps past LAST_FRAME (250) and up to frame 126,
+        // keeping slots 1..9 hot so slot 0 ages to `OLD_INS` (254, `254 ^ 126 == 0x80`).
+        for _ in 0..127 {
             for slot in 1..9 {
                 let _ = cache.get(Slot(slot));
             }
             cache.begin_frame();
         }
-        assert_eq!((cache.frame, cache.used[0]), (126, ShapeCache::OLD));
+        assert_eq!((cache.frame, cache.used[0]), (126, ShapeCache::OLD_INS));
         let key2 = TextKey::scaled_px("replace0_old", &style, None, 1.0);
         let evicted2 = cache.insert(key2, "replace0_old", &style, Arc::clone(&shaped));
         assert_eq!(
             evicted2,
             Slot(0),
-            "stale OLD slot 0 (254 ^ 126 == 0x80) is found"
+            "stale OLD_INS slot 0 (254 ^ 126 == 0x80) is found"
         );
         assert_eq!(cache.keys().len(), 9);
     }
@@ -2163,6 +2259,10 @@ mod tests {
     enum Order {
         HotFirst,
         YoungFirst,
+        /// Splits `hot` into `period` disjoint sets and touches only set
+        /// `frame % period` each frame (e.g. `Rotating(3)` for period-3
+        /// rotation of sets A, B, C), with `young` misses every frame.
+        Rotating(usize),
     }
 
     /// Shapes per frame, once warm, of the cache and of least-recently-used
@@ -2233,16 +2333,28 @@ mod tests {
                         step(pair);
                     }
                 }
+                Order::Rotating(period) => {
+                    let bucket = frame % period;
+                    for (idx, pair) in hot.iter().enumerate() {
+                        if idx % period == bucket {
+                            step(pair);
+                        }
+                    }
+                    for pair in &young {
+                        step(pair);
+                    }
+                }
             }
         }
         (made, least, cache.crowded_frames)
     }
 
     /// Gate (e) of F-353: at the engine's capacity, on every row (including
-    /// young-before-hot rows where single-frame amnesia cascaded) the cache
-    /// makes no more shapes a frame than least-recently-used order, and the
-    /// over-capacity row triggers `crowded_frames`. Long, so ignored: run in
-    /// release with `--ignored --nocapture`.
+    /// young-before-hot rows and period-3 rotating hot sets with both
+    /// `lives = 1` and `lives = 2`) the cache makes no more shapes a frame
+    /// than least-recently-used order, and the over-capacity row triggers
+    /// `crowded_frames`. Long, so ignored: run in release with
+    /// `--ignored --nocapture`.
     #[test]
     #[ignore = "long: run in release with --ignored --nocapture"]
     fn the_cache_against_least_recently_used() {
@@ -2257,6 +2369,9 @@ mod tests {
             ((10_500, 10, 1), Order::HotFirst, true),
             ((9_990, 10, 1), Order::YoungFirst, false),
             ((9_999, 1, 1), Order::YoungFirst, false),
+            ((9_000, 100, 1), Order::Rotating(3), false),
+            ((9_900, 10, 1), Order::Rotating(3), false),
+            ((9_000, 50, 2), Order::Rotating(3), false),
         ] {
             let (made, least, crowded) =
                 against_least_recently_used(SHAPE_CACHE_CAPACITY, row, order, 100, 200);
@@ -2280,7 +2395,8 @@ mod tests {
     }
 
     /// Scaled rows at capacity 100: hot-first, young-before-hot, two-frame
-    /// alternating hot sets, nearly-full crowded burst, and over-capacity.
+    /// alternating hot sets, period-3 rotating hot sets (`lives = 1` and
+    /// `lives = 2`), nearly-full crowded burst, and over-capacity.
     #[test]
     fn a_frame_keeps_the_texts_it_uses() {
         let capacity = NonZeroU16::new(100).expect("nonzero");
@@ -2294,6 +2410,10 @@ mod tests {
             ((105, 1, 1), Order::HotFirst, false, true),
             ((99, 1, 1), Order::YoungFirst, true, false),
             ((90, 10, 1), Order::YoungFirst, true, false),
+            ((90, 1, 1), Order::Rotating(3), true, false),
+            ((90, 1, 2), Order::Rotating(3), true, false),
+            ((90, 1, 1), Order::Rotating(5), true, false),
+            ((90, 1, 2), Order::Rotating(5), true, false),
         ] {
             let (made, least, crowded) = against_least_recently_used(capacity, row, order, 30, 60);
             assert!(
@@ -2553,6 +2673,250 @@ mod tests {
              (1,000 batches)",
             per_insert[500], per_insert[990],
         );
+    }
+
+    /// Deterministic non-ignored invariant check (F-353 R1): pins linear
+    /// probe length, singleton-remove fast-path share, steady multi-frame
+    /// stale-tier scan steps (`<= 2` words/eviction), and worst-case
+    /// high-occupancy stale scans (single stale slot right behind `hand`)
+    /// at both 10,000 and 65,535 entries for `stale_ins` and `stale_hit`.
+    #[test]
+    fn scan_and_probe_step_bounds_hold() {
+        let library = tuffy();
+        let style = TextStyle::default();
+        let shaped = Arc::new(fresh(&library, "any", &style, 1.0, None));
+        let mut cache = ShapeCache::new(SHAPE_CACHE_CAPACITY);
+        let (mut tick, mut text) = (0_u64, String::new());
+        for idx in 0..usize::from(SHAPE_CACHE_CAPACITY.get()) {
+            if idx.is_multiple_of(10) {
+                cache.begin_frame();
+            }
+            let key = next_key(&mut tick, &mut text, &style);
+            cache.insert(key, &text, &style, Arc::clone(&shaped));
+        }
+        // Probe length and singleton-run share on a full 10,000-entry table.
+        let mask = cache.table.mask();
+        let (mut total_probe, mut max_probe, mut singletons) = (0_usize, 0_usize, 0_usize);
+        for (slot, entry) in cache.entries.iter().enumerate() {
+            let tag = tag_of(&entry.key);
+            let base = tag as usize & mask;
+            if cache.table.controls[(base + 1) & mask] == ShapeTable::EMPTY {
+                singletons += 1;
+            }
+            let mut steps = 1_usize;
+            let mut at = base;
+            while cache.table.buckets[at].slot as usize != slot {
+                at = (at + 1) & mask;
+                steps += 1;
+            }
+            total_probe += steps;
+            max_probe = max_probe.max(steps);
+        }
+        assert!(
+            total_probe * 10 < cache.entries.len() * 13,
+            "average probe length {:.2} >= 1.3",
+            total_probe as f64 / cache.entries.len() as f64
+        );
+        assert!(max_probe < 24, "max probe length {max_probe} >= 24");
+        assert!(
+            singletons * 100 > cache.entries.len() * 70,
+            "singleton runs {singletons}/{}",
+            cache.entries.len()
+        );
+
+        // Multi-frame steady misses (begin_frame every 10 misses): zero crowding,
+        // every eviction hits Tier 1 (`stale_ins`) in <= 2 words on average.
+        cache.scan_word_steps.set(0);
+        for miss in 0_usize..2_000 {
+            if miss.is_multiple_of(10) {
+                cache.begin_frame();
+            }
+            let key = next_key(&mut tick, &mut text, &style);
+            cache.insert(key, &text, &style, Arc::clone(&shaped));
+        }
+        assert_eq!(cache.crowded_frames, 0, "multi-frame misses never crowd");
+        let steady_words = cache.scan_word_steps.get();
+        assert!(
+            steady_words > 0 && steady_words <= 4_000,
+            "steady multi-frame stale scan used {steady_words} words for 2,000 evictions"
+        );
+
+        // Worst-case high-occupancy stale scan (both 10,000 and 65,535 entries):
+        // 1 stale slot placed immediately behind `hand` (`hand = stale + 1`).
+        for capacity in [SHAPE_CACHE_CAPACITY, NonZeroU16::MAX] {
+            let cap = u32::from(capacity.get());
+            let mut c = ShapeCache::new(capacity);
+            for _ in 0..cap {
+                let key = next_key(&mut tick, &mut text, &style);
+                c.insert(key, &text, &style, Arc::clone(&shaped));
+            }
+            // Advance 2 active frames hitting slots 1..cap so slot 0 is stale_ins.
+            for _ in 0..2 {
+                c.begin_frame();
+                for slot in 1..cap {
+                    let _ = c.get(Slot(slot));
+                }
+            }
+            c.hand = 1;
+            c.scan_word_steps.set(0);
+            let key = next_key(&mut tick, &mut text, &style);
+            let evicted = c.insert(key, &text, &style, Arc::clone(&shaped));
+            let words_ins = c.scan_word_steps.get();
+            assert_eq!(evicted, Slot(0), "cap {cap}: found sole stale_ins slot 0");
+            assert_eq!(
+                c.crowded_frames, 0,
+                "cap {cap}: stale_ins scan never crowds"
+            );
+            let max_words = (cap as u64).div_ceil(8) + 1;
+            assert!(
+                words_ins <= max_words,
+                "cap {cap}: stale_ins scan took {words_ins} > {max_words} words"
+            );
+
+            // Now mark slot 0 hit on this frame, then advance 2 frames hitting
+            // 1..cap so slot 0 is the sole `stale_hit` slot right behind hand=1.
+            let _ = c.get(Slot(0));
+            for _ in 0..2 {
+                c.begin_frame();
+                for slot in 1..cap {
+                    let _ = c.get(Slot(slot));
+                }
+            }
+            c.hand = 1;
+            c.scan_word_steps.set(0);
+            let key2 = next_key(&mut tick, &mut text, &style);
+            let evicted2 = c.insert(key2, &text, &style, Arc::clone(&shaped));
+            let words_hit = c.scan_word_steps.get();
+            assert_eq!(evicted2, Slot(0), "cap {cap}: found sole stale_hit slot 0");
+            assert_eq!(
+                c.crowded_frames, 0,
+                "cap {cap}: stale_hit scan never crowds"
+            );
+            assert!(
+                words_hit <= max_words * 2 + 1,
+                "cap {cap}: stale_hit scan took {words_hit} words"
+            );
+        }
+    }
+
+    /// Gate (a) multi-frame companion (F-353 R1): 6,000,000 evicting inserts
+    /// in two runs calling `begin_frame()` every 10 misses, so every eviction
+    /// executes the stale-tier SWAR scan with `crowded_frames == 0`, 0 rehashes,
+    /// and 0 recurring `> 20 us` spikes across runs.
+    #[test]
+    #[ignore = "timing: run in release with --ignored --nocapture"]
+    fn a_full_cache_never_rehashes_multi_frame() {
+        use std::time::Instant;
+
+        const FRAME_EVERY: usize = 10;
+        let library = tuffy();
+        let style = TextStyle::default();
+        let shaped = Arc::new(fresh(&library, "any", &style, 1.0, None));
+        let mut runs: Vec<Vec<(usize, u32)>> = Vec::new();
+        let mut text = String::new();
+        for run in 1..=2 {
+            let mut cache = ShapeCache::new(SHAPE_CACHE_CAPACITY);
+            let mut tick = 0;
+            for idx in 0..usize::from(SHAPE_CACHE_CAPACITY.get()) {
+                if idx.is_multiple_of(FRAME_EVERY) {
+                    cache.begin_frame();
+                }
+                let key = next_key(&mut tick, &mut text, &style);
+                cache.insert(key, &text, &style, Arc::clone(&shaped));
+            }
+            let table = (cache.table.controls.as_ptr(), cache.table.buckets.as_ptr());
+            let mut times = Vec::with_capacity(MISSES);
+            let mut slow: Vec<(usize, u32)> = Vec::new();
+            for miss in 0..MISSES {
+                if miss.is_multiple_of(FRAME_EVERY) {
+                    cache.begin_frame();
+                }
+                let key = next_key(&mut tick, &mut text, &style);
+                let shape = Arc::clone(&shaped);
+                let started = Instant::now();
+                cache.insert(key, &text, &style, shape);
+                let time = u32::try_from(started.elapsed().as_nanos()).unwrap_or(u32::MAX);
+                if time > SLOW_NS {
+                    slow.push((miss, time));
+                }
+                times.push(time);
+            }
+            assert_eq!(cache.evictions, MISSES as u64);
+            assert_eq!(
+                cache.crowded_frames, 0,
+                "multi-frame 6M run must never enter crowded mode"
+            );
+            assert_eq!(
+                (cache.table.controls.as_ptr(), cache.table.buckets.as_ptr()),
+                table
+            );
+            let [median, p99, p999, max] = spread(&mut times);
+            println!(
+                "cache (begin_frame every {FRAME_EVERY}): {} over 20 us in {MISSES} misses \
+                 (at misses {slow:?}); insert median {median} ns, p99 {p99} ns, p99.9 {p999} ns, \
+                 max {max} ns; crowded {} (run {run})",
+                slow.len(),
+                cache.crowded_frames,
+            );
+            runs.push(slow);
+        }
+        let again = slow_in_both(&runs[0], &runs[1]);
+        assert!(
+            again.is_empty(),
+            "no multi-frame insert is slow at the same miss in both runs: {again:?}"
+        );
+    }
+
+    /// Worst-case high-occupancy stale-tier insert latency (F-353 R1 + Proposal):
+    /// hits `capacity - 1` entries each frame with the single stale slot right
+    /// behind `hand`, forcing a full-array scan at both 10,000 and 65,535
+    /// entries for both `stale_ins` and `stale_hit`. Timing, so ignored.
+    #[test]
+    #[ignore = "timing: run in release with --ignored --nocapture"]
+    fn a_stale_scan_insert_at_high_occupancy() {
+        use std::time::Instant;
+
+        let library = tuffy();
+        let style = TextStyle::default();
+        let shaped = Arc::new(fresh(&library, "any", &style, 1.0, None));
+        for capacity in [SHAPE_CACHE_CAPACITY, NonZeroU16::MAX] {
+            let held = u32::from(capacity.get());
+            for (kind, mark_victim_hit) in [("stale_ins", false), ("stale_hit", true)] {
+                let mut cache = ShapeCache::new(capacity);
+                let (mut tick, mut text) = (0_u64, String::new());
+                for _ in 0..held {
+                    let key = next_key(&mut tick, &mut text, &style);
+                    cache.insert(key, &text, &style, Arc::clone(&shaped));
+                }
+                let mut times = Vec::with_capacity(101);
+                for _ in 0..101 {
+                    if mark_victim_hit {
+                        let _ = cache.get(Slot(0));
+                    }
+                    // Age slot 0 past prev_frame while keeping slots 1..held hot.
+                    for _ in 0..2 {
+                        cache.begin_frame();
+                        for slot in 1..held {
+                            let _ = cache.get(Slot(slot));
+                        }
+                    }
+                    cache.hand = 1;
+                    let key = next_key(&mut tick, &mut text, &style);
+                    let shape = Arc::clone(&shaped);
+                    let started = Instant::now();
+                    let evicted = cache.insert(key, &text, &style, shape);
+                    times.push(u32::try_from(started.elapsed().as_nanos()).unwrap_or(u32::MAX));
+                    assert_eq!(evicted, Slot(0));
+                }
+                assert_eq!(cache.crowded_frames, 0, "stale scan never crowds");
+                let [p50, p99, _, max] = spread(&mut times);
+                println!(
+                    "stale-scan insert ({kind}, {held} entries, worst-case behind hand): \
+                     fastest {} ns, p50 {p50} ns, p99 {p99} ns, max {max} ns (101 inserts)",
+                    times[0],
+                );
+            }
+        }
     }
 
     /// What a miss's insert costs in a crowded frame: every entry hit this
