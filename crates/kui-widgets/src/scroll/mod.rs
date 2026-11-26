@@ -24,7 +24,8 @@
 //! [`crate::feel::ScrollMetrics`] only (never `offset`), a steady scroll frame
 //! with a visible scrollbar runs **`0` Build, `0` Measure, `0` Place, `0`
 //! Paint, `2` Props (`ScrollPort` + `ScrollBar`), `0` record bytes, `2`
-//! `RowWrite`s (on a single-axis scroll), and `0` heap allocations**.
+//! `RowWrite`s (on a single-axis scroll, including under [`ScrollAxes::Both`]),
+//! and `0` heap allocations**.
 
 mod bar;
 mod frame;
@@ -415,6 +416,31 @@ pub(crate) fn bar_geometry(
     }
 }
 
+/// Compute `[vertical, horizontal]` scrollbar geometries for `extent`, `axes`,
+/// and `m` (the single source of truth shared by [`ScrollBarBody`]'s `paint`
+/// and `props`), reserving the bottom-right corner when both axes show.
+pub(crate) fn bars(
+    extent: ScrollExtent,
+    axes: ScrollAxes,
+    m: ScrollMetrics,
+) -> [Option<BarGeometry>; 2] {
+    let vw = extent.viewport.width;
+    let vh = extent.viewport.height;
+    if vw <= 0.0 || vh <= 0.0 {
+        return [None, None];
+    }
+    let show_y = axes.scrolls_y() && extent.content.height > vh;
+    let show_x = axes.scrolls_x() && extent.content.width > vw;
+    let both = show_x && show_y;
+    let y = show_y
+        .then(|| bar_geometry(extent, BarAxis::Vertical, both, m))
+        .flatten();
+    let x = show_x
+        .then(|| bar_geometry(extent, BarAxis::Horizontal, both, m))
+        .flatten();
+    [y, x]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -501,5 +527,49 @@ mod tests {
         let gh = bar_geometry(both_ext, BarAxis::Horizontal, true, m).unwrap();
         assert!(gv.track[3] <= gh.track[1]);
         assert!(gh.track[2] <= gv.track[0]);
+    }
+
+    #[test]
+    fn bars_computes_visibility_and_corner_consistently() {
+        let m = probe::FEEL.scroll_metrics();
+        let both_ext = ScrollExtent {
+            content: Size::new(600.0, 600.0),
+            viewport: Size::new(200.0, 200.0),
+        };
+        let [vy, vx] = bars(both_ext, ScrollAxes::Vertical, m);
+        assert!(vy.is_some());
+        assert!(vx.is_none());
+
+        let [hy, hx] = bars(both_ext, ScrollAxes::Horizontal, m);
+        assert!(hy.is_none());
+        assert!(hx.is_some());
+
+        // Single overflowing axis under ScrollAxes::Both does not reserve corner.
+        let y_only_ext = ScrollExtent {
+            content: Size::new(200.0, 600.0),
+            viewport: Size::new(200.0, 200.0),
+        };
+        let [vert_only, horiz_only] = bars(y_only_ext, ScrollAxes::Both, m);
+        assert_eq!(
+            vert_only,
+            bar_geometry(y_only_ext, BarAxis::Vertical, false, m)
+        );
+        assert!(horiz_only.is_none());
+
+        // Both overflowing under ScrollAxes::Both reserves bottom-right corner.
+        let [vert_both, horiz_both] = bars(both_ext, ScrollAxes::Both, m);
+        let gy = vert_both.unwrap();
+        let gx = horiz_both.unwrap();
+        assert_eq!(
+            gy,
+            bar_geometry(both_ext, BarAxis::Vertical, true, m).unwrap()
+        );
+        assert_eq!(
+            gx,
+            bar_geometry(both_ext, BarAxis::Horizontal, true, m).unwrap()
+        );
+        assert!(gy.track[3] <= gx.track[1]);
+        assert!(gx.track[2] <= gy.track[0]);
+        assert!(gy.track[3] < vy.unwrap().track[3]);
     }
 }

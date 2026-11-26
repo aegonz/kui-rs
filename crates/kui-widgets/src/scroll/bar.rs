@@ -22,7 +22,7 @@ use crate::kinds;
 use crate::look::WidgetProps;
 use crate::theme::Token;
 
-use super::{BarAxis, ScrollAxes, ScrollState, bar_geometry, clamp_offset, max_offset};
+use super::{ScrollAxes, ScrollState, bars, clamp_offset, max_offset};
 
 /// Reserve 3 quad runs (up to 2 tracks on `origin_row`, 1 vertical thumb on
 /// `row(0)`, 1 horizontal thumb on `row(1)`) so toggling axes or overflow never
@@ -57,11 +57,18 @@ impl ScrollBar {
 }
 
 /// Foreground scrollbar body of [`super::Scroll`].
-pub struct ScrollBarBody(());
+pub struct ScrollBarBody {
+    // Props-private cache of the last `RowLocal` written to `[row(0), row(1)]`
+    // so a single-axis scroll under `ScrollAxes::Both` skips rewriting the
+    // unchanged (or hidden) sibling thumb row on incremental frames.
+    last_rows: [Option<RowLocal>; 2],
+}
 
 impl ScrollBarBody {
     pub(crate) const fn new() -> Self {
-        Self(())
+        Self {
+            last_rows: [None, None],
+        }
     }
 }
 
@@ -76,22 +83,7 @@ impl Body for ScrollBarBody {
         let extent = *rd.local(&rd.state(bar.state).extent);
         let metrics = look.scroll_metrics(rd);
 
-        let show_y = bar.axes.scrolls_y()
-            && extent.viewport.width > 0.0
-            && extent.viewport.height > 0.0
-            && extent.content.height > extent.viewport.height;
-        let show_x = bar.axes.scrolls_x()
-            && extent.viewport.width > 0.0
-            && extent.viewport.height > 0.0
-            && extent.content.width > extent.viewport.width;
-        let both = show_x && show_y;
-
-        let geom_y = show_y
-            .then(|| bar_geometry(extent, BarAxis::Vertical, both, metrics))
-            .flatten();
-        let geom_x = show_x
-            .then(|| bar_geometry(extent, BarAxis::Horizontal, both, metrics))
-            .flatten();
+        let [geom_y, geom_x] = bars(extent, bar.axes, metrics);
 
         let radius = CornerRadii::all(0.5 * metrics.thickness);
         let track_paint = look.paint(Token::ScrollTrack);
@@ -144,50 +136,36 @@ impl Body for ScrollBarBody {
         let max = max_offset(extent, bar.axes);
         let [sx, sy] = clamp_offset(raw, max, bar.axes);
 
-        let show_y = bar.axes.scrolls_y()
-            && extent.viewport.width > 0.0
-            && extent.viewport.height > 0.0
-            && extent.content.height > extent.viewport.height;
-        let show_x = bar.axes.scrolls_x()
-            && extent.viewport.width > 0.0
-            && extent.viewport.height > 0.0
-            && extent.content.width > extent.viewport.width;
-        let both = show_x && show_y;
-
+        let [geom_y, geom_x] = bars(extent, bar.axes, metrics);
         let parent = cx.origin_row().and_then(|p| RowIndex::new(p.index()).ok());
+        let full = cx.full();
 
         if bar.axes.scrolls_y()
             && let Some(row_y) = cx.row(0)
         {
-            let dy = if show_y
-                && max[1] > 0.0
-                && let Some(gy) = bar_geometry(extent, BarAxis::Vertical, both, metrics)
-            {
-                (sy / max[1]).clamp(0.0, 1.0) * gy.travel
-            } else {
-                0.0
+            let dy = match geom_y {
+                Some(gy) if max[1] > 0.0 => (sy / max[1]).clamp(0.0, 1.0) * gy.travel,
+                _ => 0.0,
             };
-            cx.delta().write_row(
-                row_y,
-                RowLocal::new(parent, RowKind::Affine).with_translation(0.0, dy),
-            );
+            let next = RowLocal::new(parent, RowKind::Affine).with_translation(0.0, dy);
+            if full || self.last_rows[0] != Some(next) {
+                cx.delta().write_row(row_y, next);
+                self.last_rows[0] = Some(next);
+            }
         }
 
         if bar.axes.scrolls_x()
             && let Some(row_x) = cx.row(1)
         {
-            let dx = if show_x
-                && max[0] > 0.0
-                && let Some(gx) = bar_geometry(extent, BarAxis::Horizontal, both, metrics)
-            {
-                (sx / max[0]).clamp(0.0, 1.0) * gx.travel
-            } else {
-                0.0
+            let dx = match geom_x {
+                Some(gx) if max[0] > 0.0 => (sx / max[0]).clamp(0.0, 1.0) * gx.travel,
+                _ => 0.0,
             };
-            cx.delta().write_row(
-                row_x,
-                RowLocal::new(parent, RowKind::Affine).with_translation(dx, 0.0),
-            );
+            let next = RowLocal::new(parent, RowKind::Affine).with_translation(dx, 0.0);
+            if full || self.last_rows[1] != Some(next) {
+                cx.delta().write_row(row_x, next);
+                self.last_rows[1] = Some(next);
+            }
         }
     }
 }
