@@ -1,34 +1,22 @@
-//! CNC Trough feel, Ceramic Field daylight scheme, and dark/light accent
-//! palettes for KUI (ADR-055, WT2, `w-design.md` 2026-11-25 theme-crate split).
+//! CNC Trough feel, Ceramic Field daylight scheme, and dual-row dark/light
+//! accent palettes for KUI (ADR-055, WT2, `w-design.md` 2026-11-25 theme-crate
+//! split).
 //!
 //! Built solely on `kui-widgets`'s public theme and feel APIs, with zero
 //! private access and zero normal dependency on `kui-theme-rubber`. Each
-//! exported part ([`CERAMIC_FIELD`], [`MACHINED_DARK`], [`PERSIMMON_LIGHT`],
-//! [`GLACIER`], [`GLACIER_LIGHT`], [`PLUM`], [`PLUM_LIGHT`], [`CLOUD`],
-//! [`CLOUD_LIGHT`], [`CYAN`], [`CYAN_LIGHT`], and [`TROUGH`]) can be mixed
+//! exported part ([`CERAMIC_FIELD`], [`MACHINED_DARK`], [`PERSIMMON`],
+//! [`GLACIER`], [`PLUM`], [`CLOUD`], [`CYAN`], and [`TROUGH`]) can be mixed
 //! freely with any other theme crate's schemes, palettes, or feels, or
 //! installed together via [`THEME_LIGHT`] or [`THEME_DARK`].
 
 #![forbid(unsafe_code)]
 
-use kui_core::layout::{EdgeInsets, Size};
-use kui_core::paint::CornerRadii;
 use kui_widgets::feel::{
-    Curve, FINISHES, Fill, Layer, Layout, MOTIONS, Press, Recipe, STATES, ScrollMetrics, Shade,
-    StateLook, Sweep, Transition,
+    CornerRadii, Curve, EdgeInsets, FINISHES, Fill, Layer, Layout, MOTIONS, Press, Recipe,
+    ScrollMetrics, Shade, Size, StateLook, Sweep, Transition,
 };
-use kui_widgets::theme::{CHROME_TOKENS, PALETTE_TOKENS, Srgb};
+use kui_widgets::theme::{ACCENT_TOKENS, CHROME_TOKENS, Srgb};
 use kui_widgets::{Feel, Palette, Scheme, Theme, Token};
-
-/// White at straight alpha `alpha`.
-const fn white(alpha: f32) -> Srgb {
-    Srgb::rgba(255, 255, 255, alpha)
-}
-
-/// Black at straight alpha `alpha`.
-const fn black(alpha: f32) -> Srgb {
-    Srgb::rgba(0, 0, 0, alpha)
-}
 
 /// Ceramic Field's light chrome token table (design prototype lines 38-61 and
 /// light Smoked tokens at 1234-1259).
@@ -46,12 +34,12 @@ const fn ceramic_field_chrome() -> [Srgb; CHROME_TOKENS] {
     c[T::Bay as usize] = Srgb::hex(0xf7_f6_f2);
     c[T::Slate as usize] = Srgb::hex(0xef_ec_e5);
     c[T::Oled as usize] = Srgb::hex(0x12_14_17);
-    c[T::OledBorder as usize] = white(0.08);
+    c[T::OledBorder as usize] = Srgb::white(0.08);
     c[T::Hairline as usize] = Srgb::rgba(21, 23, 28, 0.10);
     let seam = Srgb::hex(0xc5_c0_b4);
     c[T::Seam as usize] = seam;
     c[T::BezelBg as usize] = Srgb::hex(0xd5_d0_c6);
-    c[T::BezelRim as usize] = white(0.80);
+    c[T::BezelRim as usize] = Srgb::white(0.80);
     let raise_hi = Srgb::hex(0xf5_f3_ee);
     let raise_lo = Srgb::hex(0xe1_de_d6);
     let hover_hi = Srgb::hex(0xfa_f8_f4);
@@ -60,23 +48,23 @@ const fn ceramic_field_chrome() -> [Srgb; CHROME_TOKENS] {
     c[T::RaiseLo as usize] = raise_lo;
     c[T::RaiseHoverHi as usize] = hover_hi;
     c[T::RaiseHoverLo as usize] = hover_lo;
-    c[T::RaiseRim as usize] = white(0.92);
+    c[T::RaiseRim as usize] = Srgb::white(0.92);
     // Prototype uses 1.0; clamped to 0.99 to preserve Token::RaiseRimHover's
     // translucent opacity class across dark/light scheme switches.
-    c[T::RaiseRimHover as usize] = white(0.99);
+    c[T::RaiseRimHover as usize] = Srgb::white(0.99);
     c[T::ShadowDrop as usize] = Srgb::rgba(156, 151, 140, 0.66);
-    let shadow_lift = white(0.88);
+    let shadow_lift = Srgb::white(0.88);
     c[T::ShadowLift as usize] = shadow_lift;
     let press_hi = Srgb::hex(0xdb_d7_ce);
     let press_lo = Srgb::hex(0xec_e9_e2);
     c[T::PressHi as usize] = press_hi;
     c[T::PressLo as usize] = press_lo;
-    c[T::PressRim as usize] = white(0.75);
+    c[T::PressRim as usize] = Srgb::white(0.75);
     c[T::ShadowInsetDark as usize] = Srgb::rgba(145, 140, 129, 0.72);
-    c[T::ShadowInsetLight as usize] = white(0.90);
+    c[T::ShadowInsetLight as usize] = Srgb::white(0.90);
     c[T::FloatHi as usize] = Srgb::hex(0xf4_f2_ec);
     c[T::FloatLo as usize] = Srgb::hex(0xe7_e4_dc);
-    c[T::FloatRim as usize] = white(0.94);
+    c[T::FloatRim as usize] = Srgb::white(0.94);
     c[T::FloatShadowDeep as usize] = Srgb::rgba(72, 68, 60, 0.28);
     c[T::FloatShadowTight as usize] = Srgb::rgba(72, 68, 60, 0.16);
     c[T::Backdrop as usize] = Srgb::rgba(20, 22, 26, 0.44);
@@ -92,7 +80,7 @@ const fn ceramic_field_chrome() -> [Srgb; CHROME_TOKENS] {
     c[T::SuccessInk as usize] = Srgb::hex(0xff_ff_ff);
     c[T::SuccessGlow as usize] = success.fade(0.32);
     c[T::SuccessSoft as usize] = success.fade(0.10);
-    let warning = Srgb::hex(0x00b5_7e16);
+    let warning = Srgb::hex(0xb5_7e16);
     c[T::Warning as usize] = warning;
     c[T::WarningGlow as usize] = warning.fade(0.30);
     c[T::WarningSoft as usize] = warning.fade(0.11);
@@ -114,37 +102,37 @@ const fn ceramic_field_chrome() -> [Srgb; CHROME_TOKENS] {
     c[T::StickyBg as usize] = bg;
     c[T::PinShadow as usize] = Srgb::rgba(84, 78, 68, 0.22);
     c[T::HeadShadow as usize] = Srgb::rgba(84, 78, 68, 0.24);
-    // Soft Rubber tokens solved on Ceramic Field so Rubber + Ceramic Field
+    // Elevated key shading solved on Ceramic Field so Rubber + Ceramic Field
     // mixes cleanly without dark-ground artefacts (prototype line 1258).
-    c[T::RubFaceHi as usize] = raise_hi.mix(0.82, bg);
-    c[T::RubFaceLo as usize] = raise_lo.mix(0.90, bg);
-    c[T::RubLift as usize] = shadow_lift;
-    c[T::RubShade as usize] = Srgb::rgba(145, 140, 129, 0.16);
-    c[T::RubShadeGroup as usize] = Srgb::rgba(145, 140, 129, 0.15);
-    c[T::RubShadeStrip as usize] = Srgb::rgba(145, 140, 129, 0.14);
-    c[T::RubSeam as usize] = seam.fade(0.36);
-    c[T::RubLiftSeam as usize] = shadow_lift.fade(0.75);
-    c[T::RubLiftStrip as usize] = shadow_lift.fade(0.70);
-    c[T::SmkShade as usize] = Srgb::rgba(145, 140, 129, 0.18);
-    // Light Smoked emerald and crimson (prototype lines 1235-1257).
-    c[T::SmkEmHi as usize] = success.mix(0.13, raise_hi);
-    c[T::SmkEmLo as usize] = success.mix(0.05, raise_lo);
-    c[T::SmkEmHovHi as usize] = success.mix(0.19, hover_hi);
-    c[T::SmkEmHovLo as usize] = success.mix(0.08, hover_lo);
-    c[T::SmkEmPrsHi as usize] = success.mix(0.12, press_hi);
-    c[T::SmkEmPrsLo as usize] = success.mix(0.05, press_lo);
-    c[T::SmkEmInk as usize] = Srgb::hex(0x06_5f_3a);
-    c[T::SmkEmInkHov as usize] = Srgb::hex(0x04_47_2b);
-    c[T::SmkEmSheen as usize] = white(0.85);
-    c[T::SmkCrHi as usize] = danger.mix(0.10, raise_hi);
-    c[T::SmkCrLo as usize] = danger.mix(0.04, raise_lo);
-    c[T::SmkCrHovHi as usize] = danger.mix(0.15, hover_hi);
-    c[T::SmkCrHovLo as usize] = danger.mix(0.06, hover_lo);
-    c[T::SmkCrPrsHi as usize] = danger.mix(0.09, press_hi);
-    c[T::SmkCrPrsLo as usize] = danger.mix(0.04, press_lo);
-    c[T::SmkCrInk as usize] = Srgb::hex(0x99_1b_1b);
-    c[T::SmkCrInkHov as usize] = Srgb::hex(0x7f_1d_1d);
-    c[T::SmkCrSheen as usize] = white(0.85);
+    c[T::KeyFaceHi as usize] = raise_hi.mix(0.82, bg);
+    c[T::KeyFaceLo as usize] = raise_lo.mix(0.90, bg);
+    c[T::KeyLift as usize] = shadow_lift;
+    c[T::KeyShade as usize] = Srgb::rgba(145, 140, 129, 0.16);
+    c[T::KeyShadeGroup as usize] = Srgb::rgba(145, 140, 129, 0.15);
+    c[T::KeyShadeStrip as usize] = Srgb::rgba(145, 140, 129, 0.14);
+    c[T::KeySeam as usize] = seam.fade(0.36);
+    c[T::KeyLiftSeam as usize] = shadow_lift.fade(0.75);
+    c[T::KeyLiftStrip as usize] = shadow_lift.fade(0.70);
+    c[T::TintShade as usize] = Srgb::rgba(145, 140, 129, 0.18);
+    // Light Smoked emerald (Positive) and crimson (Negative) (prototype lines 1235-1257).
+    c[T::PositiveHi as usize] = success.mix(0.13, raise_hi);
+    c[T::PositiveLo as usize] = success.mix(0.05, raise_lo);
+    c[T::PositiveHoverHi as usize] = success.mix(0.19, hover_hi);
+    c[T::PositiveHoverLo as usize] = success.mix(0.08, hover_lo);
+    c[T::PositivePressHi as usize] = success.mix(0.12, press_hi);
+    c[T::PositivePressLo as usize] = success.mix(0.05, press_lo);
+    c[T::PositiveInk as usize] = Srgb::hex(0x06_5f_3a);
+    c[T::PositiveInkHover as usize] = Srgb::hex(0x04_47_2b);
+    c[T::PositiveSheen as usize] = Srgb::white(0.85);
+    c[T::NegativeHi as usize] = danger.mix(0.10, raise_hi);
+    c[T::NegativeLo as usize] = danger.mix(0.04, raise_lo);
+    c[T::NegativeHoverHi as usize] = danger.mix(0.15, hover_hi);
+    c[T::NegativeHoverLo as usize] = danger.mix(0.06, hover_lo);
+    c[T::NegativePressHi as usize] = danger.mix(0.09, press_hi);
+    c[T::NegativePressLo as usize] = danger.mix(0.04, press_lo);
+    c[T::NegativeInk as usize] = Srgb::hex(0x99_1b_1b);
+    c[T::NegativeInkHover as usize] = Srgb::hex(0x7f_1d_1d);
+    c[T::NegativeSheen as usize] = Srgb::white(0.85);
     c
 }
 
@@ -160,12 +148,12 @@ const fn machined_dark_chrome() -> [Srgb; CHROME_TOKENS] {
     c[T::Bay as usize] = Srgb::hex(0x0c_0e_11);
     c[T::Slate as usize] = Srgb::hex(0x11_13_18);
     c[T::Oled as usize] = Srgb::hex(0x09_0b_0e);
-    c[T::OledBorder as usize] = white(0.06);
-    c[T::Hairline as usize] = white(0.07);
+    c[T::OledBorder as usize] = Srgb::white(0.06);
+    c[T::Hairline as usize] = Srgb::white(0.07);
     let seam = Srgb::hex(0x07_08_0b);
     c[T::Seam as usize] = seam;
     c[T::BezelBg as usize] = Srgb::hex(0x0b_0d_10);
-    c[T::BezelRim as usize] = white(0.07);
+    c[T::BezelRim as usize] = Srgb::white(0.07);
     let raise_hi = Srgb::hex(0x1f_22_2a);
     let raise_lo = Srgb::hex(0x15_17_1c);
     let hover_hi = Srgb::hex(0x26_2a_34);
@@ -174,22 +162,22 @@ const fn machined_dark_chrome() -> [Srgb; CHROME_TOKENS] {
     c[T::RaiseLo as usize] = raise_lo;
     c[T::RaiseHoverHi as usize] = hover_hi;
     c[T::RaiseHoverLo as usize] = hover_lo;
-    c[T::RaiseRim as usize] = white(0.085);
-    c[T::RaiseRimHover as usize] = white(0.16);
-    c[T::ShadowDrop as usize] = black(0.64);
-    c[T::ShadowLift as usize] = white(0.045);
+    c[T::RaiseRim as usize] = Srgb::white(0.085);
+    c[T::RaiseRimHover as usize] = Srgb::white(0.16);
+    c[T::ShadowDrop as usize] = Srgb::black(0.64);
+    c[T::ShadowLift as usize] = Srgb::white(0.045);
     let press_hi = Srgb::hex(0x0d_0f_13);
     let press_lo = Srgb::hex(0x15_18_1e);
     c[T::PressHi as usize] = press_hi;
     c[T::PressLo as usize] = press_lo;
-    c[T::PressRim as usize] = white(0.055);
-    c[T::ShadowInsetDark as usize] = black(0.82);
-    c[T::ShadowInsetLight as usize] = white(0.045);
+    c[T::PressRim as usize] = Srgb::white(0.055);
+    c[T::ShadowInsetDark as usize] = Srgb::black(0.82);
+    c[T::ShadowInsetLight as usize] = Srgb::white(0.045);
     c[T::FloatHi as usize] = Srgb::hex(0x1c_1f_26);
     c[T::FloatLo as usize] = Srgb::hex(0x13_15_1a);
-    c[T::FloatRim as usize] = white(0.11);
-    c[T::FloatShadowDeep as usize] = black(0.82);
-    c[T::FloatShadowTight as usize] = black(0.55);
+    c[T::FloatRim as usize] = Srgb::white(0.11);
+    c[T::FloatShadowDeep as usize] = Srgb::black(0.82);
+    c[T::FloatShadowTight as usize] = Srgb::black(0.55);
     c[T::Backdrop as usize] = Srgb::rgba(6, 7, 10, 0.72);
     c[T::TextStrong as usize] = Srgb::hex(0xf2_f4_f8);
     c[T::Text as usize] = Srgb::hex(0xd4_d9_e2);
@@ -215,7 +203,7 @@ const fn machined_dark_chrome() -> [Srgb; CHROME_TOKENS] {
     c[T::ScrollTrack as usize] = Srgb::hex(0x0a_0c_0f);
     c[T::ScrollThumb as usize] = Srgb::hex(0x27_2c_36);
     c[T::ScrollThumbHover as usize] = Srgb::hex(0x36_3e_4d);
-    c[T::ChartGrid as usize] = white(0.05);
+    c[T::ChartGrid as usize] = Srgb::white(0.05);
     c[T::ChartText as usize] = Srgb::hex(0x8b_94_a4);
     c[T::ChartVwap as usize] = Srgb::hex(0x38_bd_f8);
     c[T::RowBg as usize] = Srgb::hex(0x0c_0e_11);
@@ -223,51 +211,51 @@ const fn machined_dark_chrome() -> [Srgb; CHROME_TOKENS] {
     c[T::RowItm as usize] = Srgb::hex(0x12_16_1e);
     c[T::RowHover as usize] = Srgb::hex(0x19_1d_26);
     c[T::StickyBg as usize] = Srgb::hex(0x11_14_19);
-    c[T::PinShadow as usize] = black(0.68);
-    c[T::HeadShadow as usize] = black(0.72);
-    let lift = white(0.08);
-    c[T::RubFaceHi as usize] = raise_hi.mix(0.82, bg);
-    c[T::RubFaceLo as usize] = raise_lo.mix(0.90, bg);
-    c[T::RubLift as usize] = lift;
-    c[T::RubShade as usize] = black(0.16);
-    c[T::RubShadeGroup as usize] = black(0.15);
-    c[T::RubShadeStrip as usize] = black(0.14);
-    c[T::RubSeam as usize] = seam.fade(0.36);
-    c[T::RubLiftSeam as usize] = lift.fade(0.75);
-    c[T::RubLiftStrip as usize] = lift.fade(0.70);
-    c[T::SmkShade as usize] = black(0.18);
-    c[T::SmkEmHi as usize] = success.mix(0.15, raise_hi);
-    c[T::SmkEmLo as usize] = success.mix(0.05, raise_lo);
-    c[T::SmkEmHovHi as usize] = success.mix(0.24, hover_hi);
-    c[T::SmkEmHovLo as usize] = success.mix(0.09, hover_lo);
-    c[T::SmkEmPrsHi as usize] = success.mix(0.12, press_hi);
-    c[T::SmkEmPrsLo as usize] = success.mix(0.05, press_lo);
-    c[T::SmkEmInk as usize] = Srgb::hex(0x86_ef_ac);
-    c[T::SmkEmInkHov as usize] = Srgb::hex(0xdc_fc_e7);
-    c[T::SmkEmSheen as usize] = Srgb::rgba(74, 222, 128, 0.16);
-    c[T::SmkCrHi as usize] = danger.mix(0.13, raise_hi);
-    c[T::SmkCrLo as usize] = danger.mix(0.04, raise_lo);
-    c[T::SmkCrHovHi as usize] = danger.mix(0.21, hover_hi);
-    c[T::SmkCrHovLo as usize] = danger.mix(0.08, hover_lo);
-    c[T::SmkCrPrsHi as usize] = danger.mix(0.10, press_hi);
-    c[T::SmkCrPrsLo as usize] = danger.mix(0.04, press_lo);
-    c[T::SmkCrInk as usize] = Srgb::hex(0xfd_a4_af);
-    c[T::SmkCrInkHov as usize] = Srgb::hex(0xff_e4_e6);
-    c[T::SmkCrSheen as usize] = Srgb::rgba(255, 107, 118, 0.16);
+    c[T::PinShadow as usize] = Srgb::black(0.68);
+    c[T::HeadShadow as usize] = Srgb::black(0.72);
+    let lift = Srgb::white(0.08);
+    c[T::KeyFaceHi as usize] = raise_hi.mix(0.82, bg);
+    c[T::KeyFaceLo as usize] = raise_lo.mix(0.90, bg);
+    c[T::KeyLift as usize] = lift;
+    c[T::KeyShade as usize] = Srgb::black(0.16);
+    c[T::KeyShadeGroup as usize] = Srgb::black(0.15);
+    c[T::KeyShadeStrip as usize] = Srgb::black(0.14);
+    c[T::KeySeam as usize] = seam.fade(0.36);
+    c[T::KeyLiftSeam as usize] = lift.fade(0.75);
+    c[T::KeyLiftStrip as usize] = lift.fade(0.70);
+    c[T::TintShade as usize] = Srgb::black(0.18);
+    c[T::PositiveHi as usize] = success.mix(0.15, raise_hi);
+    c[T::PositiveLo as usize] = success.mix(0.05, raise_lo);
+    c[T::PositiveHoverHi as usize] = success.mix(0.24, hover_hi);
+    c[T::PositiveHoverLo as usize] = success.mix(0.09, hover_lo);
+    c[T::PositivePressHi as usize] = success.mix(0.12, press_hi);
+    c[T::PositivePressLo as usize] = success.mix(0.05, press_lo);
+    c[T::PositiveInk as usize] = Srgb::hex(0x86_ef_ac);
+    c[T::PositiveInkHover as usize] = Srgb::hex(0xdc_fc_e7);
+    c[T::PositiveSheen as usize] = Srgb::rgba(74, 222, 128, 0.16);
+    c[T::NegativeHi as usize] = danger.mix(0.13, raise_hi);
+    c[T::NegativeLo as usize] = danger.mix(0.04, raise_lo);
+    c[T::NegativeHoverHi as usize] = danger.mix(0.21, hover_hi);
+    c[T::NegativeHoverLo as usize] = danger.mix(0.08, hover_lo);
+    c[T::NegativePressHi as usize] = danger.mix(0.10, press_hi);
+    c[T::NegativePressLo as usize] = danger.mix(0.04, press_lo);
+    c[T::NegativeInk as usize] = Srgb::hex(0xfd_a4_af);
+    c[T::NegativeInkHover as usize] = Srgb::hex(0xff_e4_e6);
+    c[T::NegativeSheen as usize] = Srgb::rgba(255, 107, 118, 0.16);
     c
 }
 
-/// Ceramic Field, the warm daylight chrome scheme (`dark = false`) with
+/// Ceramic Field, the warm daylight chrome scheme (`is_dark() == false`) with
 /// light-ground Smoked and Soft Rubber tokens solved against `#eae7e0`.
 pub const CERAMIC_FIELD: Scheme = Scheme::new("Ceramic Field", false, ceramic_field_chrome());
 
-/// Machined Dark, the dark titanium chrome scheme (`dark = true`) paired with
-/// [`TROUGH`] in [`THEME_DARK`] without depending on `kui-theme-rubber`.
+/// Machined Dark, the dark titanium chrome scheme (`is_dark() == true`) paired
+/// with [`TROUGH`] in [`THEME_DARK`] without depending on `kui-theme-rubber`.
 pub const MACHINED_DARK: Scheme = Scheme::new("Machined Dark", true, machined_dark_chrome());
 
-/// Helper to assemble the 7-token accent block (`Accent`, `AccentHi`,
-/// `AccentLo`, `AccentSoft`, `AccentGlow`, `AccentRing`, `AccentInk`).
-const fn accent_tokens(
+/// Helper to assemble a full 17-token accent block row with standard hover/press
+/// brightness shifts and rim/light/inset tokens.
+const fn accent_row(
     accent: Srgb,
     hi: Srgb,
     lo: Srgb,
@@ -275,7 +263,7 @@ const fn accent_tokens(
     glow: Srgb,
     ring_alpha: f32,
     ink: Srgb,
-) -> [Srgb; PALETTE_TOKENS] {
+) -> [Srgb; ACCENT_TOKENS] {
     [
         accent,
         hi,
@@ -284,14 +272,33 @@ const fn accent_tokens(
         glow,
         accent.fade(ring_alpha),
         ink,
+        Srgb::UNSET,
+        hi.brightness(1.06),
+        lo.brightness(1.06),
+        lo.brightness(0.94),
+        accent.brightness(0.94),
+        Srgb::white(0.28),
+        Srgb::white(0.42),
+        Srgb::black(0.32),
+        Srgb::white(0.38),
+        Srgb::black(0.44),
     ]
 }
 
-/// Persimmon (light scheme row: high-contrast orange over Ceramic Field with
-/// white ink; dark Persimmon lives in `kui-theme-rubber::PERSIMMON`).
-pub const PERSIMMON_LIGHT: Palette = Palette::new(
-    "Persimmon Light",
-    accent_tokens(
+/// Persimmon (dual dark/light rows; identical to `kui_theme_rubber::PERSIMMON`
+/// without depending on `kui-theme-rubber`).
+pub const PERSIMMON: Palette = Palette::new(
+    "Persimmon",
+    accent_row(
+        Srgb::hex(0xff_55_1a),
+        Srgb::hex(0xff_71_3d),
+        Srgb::hex(0xd9_3e_08),
+        0.16,
+        Srgb::rgba(255, 85, 26, 0.44),
+        0.82,
+        Srgb::hex(0x12_08_04),
+    ),
+    accent_row(
         Srgb::hex(0xff_4d_00),
         Srgb::hex(0xff_69_26),
         Srgb::hex(0xd4_3e_00),
@@ -302,10 +309,11 @@ pub const PERSIMMON_LIGHT: Palette = Palette::new(
     ),
 );
 
-/// Glacier (dark scheme row: cool alpine blue, prototype lines 73-77).
+/// Glacier (alpine blue on dark schemes, deep cobalt with white ink on light
+/// schemes; prototype lines 73-81).
 pub const GLACIER: Palette = Palette::new(
     "Glacier",
-    accent_tokens(
+    accent_row(
         Srgb::hex(0x68_b5_ff),
         Srgb::hex(0x8e_c8_ff),
         Srgb::hex(0x3d_8d_e0),
@@ -314,12 +322,7 @@ pub const GLACIER: Palette = Palette::new(
         0.82,
         Srgb::hex(0x07_13_21),
     ),
-);
-
-/// Glacier (light scheme row: deep cobalt blue with white ink, lines 78-81).
-pub const GLACIER_LIGHT: Palette = Palette::new(
-    "Glacier Light",
-    accent_tokens(
+    accent_row(
         Srgb::hex(0x22_66_b8),
         Srgb::hex(0x34_7c_d4),
         Srgb::hex(0x17_4c_8f),
@@ -330,10 +333,11 @@ pub const GLACIER_LIGHT: Palette = Palette::new(
     ),
 );
 
-/// Plum (dark scheme row: violet accent, prototype lines 82-86).
+/// Plum (violet on dark schemes, deep violet with white ink on light schemes;
+/// prototype lines 82-90).
 pub const PLUM: Palette = Palette::new(
     "Plum",
-    accent_tokens(
+    accent_row(
         Srgb::hex(0xb2_8c_ff),
         Srgb::hex(0xc8_ab_ff),
         Srgb::hex(0x8b_5c_f6),
@@ -342,12 +346,7 @@ pub const PLUM: Palette = Palette::new(
         0.82,
         Srgb::hex(0x12_09_21),
     ),
-);
-
-/// Plum (light scheme row: deep violet with white ink, lines 87-90).
-pub const PLUM_LIGHT: Palette = Palette::new(
-    "Plum Light",
-    accent_tokens(
+    accent_row(
         Srgb::hex(0x6d_4c_d1),
         Srgb::hex(0x83_63_e5),
         Srgb::hex(0x55_35_b5),
@@ -358,25 +357,34 @@ pub const PLUM_LIGHT: Palette = Palette::new(
     ),
 );
 
-/// Cloud (dark scheme row: monochrome ceramic accent, prototype lines 91-95).
+/// Cloud (monochrome ceramic on dark schemes, monochrome graphite with ceramic
+/// ink on light schemes; prototype lines 91-99).
+///
+/// The dark row overrides `PrimaryHovHi`, `PrimaryHovLo`, `PrimaryRim`, and
+/// `PrimaryRimHover` with contrasting tones so hovering a white ceramic Primary
+/// key shifts visibly instead of clamping at `#ffffff`.
 pub const CLOUD: Palette = Palette::new(
     "Cloud",
-    accent_tokens(
+    [
         Srgb::hex(0xec_ea_e4),
         Srgb::hex(0xff_ff_ff),
         Srgb::hex(0xcb_c7_be),
-        0.14,
-        white(0.28),
-        0.72,
+        Srgb::hex(0xec_ea_e4).fade(0.14),
+        Srgb::white(0.28),
+        Srgb::hex(0xec_ea_e4).fade(0.72),
         Srgb::hex(0x11_12_15),
-    ),
-);
-
-/// Cloud (light scheme row: monochrome graphite accent with ceramic ink,
-/// prototype lines 96-99).
-pub const CLOUD_LIGHT: Palette = Palette::new(
-    "Cloud Light",
-    accent_tokens(
+        Srgb::UNSET,
+        Srgb::hex(0xf0_ee_e8),
+        Srgb::hex(0xd6_d2_c8),
+        Srgb::hex(0xcb_c7_be).brightness(0.94),
+        Srgb::hex(0xec_ea_e4).brightness(0.94),
+        Srgb::black(0.18),
+        Srgb::black(0.36),
+        Srgb::black(0.42),
+        Srgb::white(0.50),
+        Srgb::black(0.32),
+    ],
+    accent_row(
         Srgb::hex(0x22_25_2b),
         Srgb::hex(0x34_39_42),
         Srgb::hex(0x11_13_17),
@@ -387,10 +395,11 @@ pub const CLOUD_LIGHT: Palette = Palette::new(
     ),
 );
 
-/// Cyan (dark scheme row: electric sky cyan, prototype lines 100-104).
+/// Cyan (electric sky cyan on dark schemes, deep teal-cyan with white ink on
+/// light schemes; prototype lines 100-108).
 pub const CYAN: Palette = Palette::new(
     "Cyan",
-    accent_tokens(
+    accent_row(
         Srgb::hex(0x38_bd_f8),
         Srgb::hex(0x67_d2_ff),
         Srgb::hex(0x02_84_c7),
@@ -399,12 +408,7 @@ pub const CYAN: Palette = Palette::new(
         0.82,
         Srgb::hex(0x04_16_21),
     ),
-);
-
-/// Cyan (light scheme row: deep teal-cyan with white ink, lines 105-108).
-pub const CYAN_LIGHT: Palette = Palette::new(
-    "Cyan Light",
-    accent_tokens(
+    accent_row(
         Srgb::hex(0x05_78_ad),
         Srgb::hex(0x0e_90_cc),
         Srgb::hex(0x03_5c_86),
@@ -425,12 +429,6 @@ static KEY_LAYOUT: Layout = Layout {
         left: 12.0,
     },
     min: Size::new(30.0, 30.0),
-};
-
-/// A ring takes no room: it is drawn outside its control.
-static RING_LAYOUT: Layout = Layout {
-    insets: EdgeInsets::ZERO,
-    min: Size::ZERO,
 };
 
 /// CNC Trough's crisp vertical key travel (`transform: translateY(0.5px)`).
@@ -618,61 +616,61 @@ static TROUGH_PRIMARY: Recipe = Recipe {
     motion: KEY_MOTION,
 };
 
-const SMOKED_DROP: Shade = Shade::new(0.0, 2.0, 2.5, Token::ShadowDrop);
+const TINTED_DROP: Shade = Shade::new(0.0, 2.0, 2.5, Token::ShadowDrop);
 
-const SMOKED_EM_PRESSED: &[Layer] = &[
+const POSITIVE_PRESSED: &[Layer] = &[
     Layer::Face(Fill::Gradient {
         angle: 180.0,
-        from: Token::SmkEmPrsHi,
-        to: Token::SmkEmPrsLo,
+        from: Token::PositivePressHi,
+        to: Token::PositivePressLo,
     }),
     Layer::Inner(Shade::new(0.0, 3.0, 4.0, Token::ShadowInsetDark)),
-    Layer::Inner(Shade::new(1.0, 0.0, 0.0, Token::SmkEmSheen)),
+    Layer::Inner(Shade::new(1.0, 0.0, 0.0, Token::PositiveSheen)),
 ];
 
-/// CNC Trough Smoked Emerald key (prototype lines 1614-1621 and 1684-1716;
-/// `theme-design.md` §2: bordered in CNC Trough, unlike Soft Rubber).
-static TROUGH_SMOKED_EMERALD: Recipe = Recipe {
+/// CNC Trough Positive (Smoked Emerald) key (prototype lines 1614-1621 and
+/// 1684-1716; bordered in CNC Trough, unlike Soft Rubber).
+static TROUGH_POSITIVE: Recipe = Recipe {
     radius: CornerRadii::all(10.0),
     border_w: 1.0,
     states: [
         StateLook {
             border: Token::Hairline,
-            ink: Token::SmkEmInk,
+            ink: Token::PositiveInk,
             layers: &[
-                Layer::Outer(SMOKED_DROP),
+                Layer::Outer(TINTED_DROP),
                 Layer::Face(Fill::Gradient {
                     angle: 180.0,
-                    from: Token::SmkEmHi,
-                    to: Token::SmkEmLo,
+                    from: Token::PositiveHi,
+                    to: Token::PositiveLo,
                 }),
                 Layer::Inner(Shade::new(0.0, 1.0, 0.0, Token::RaiseRim)),
-                Layer::Inner(Shade::new(1.0, 0.0, 0.0, Token::SmkEmSheen)),
+                Layer::Inner(Shade::new(1.0, 0.0, 0.0, Token::PositiveSheen)),
             ],
         },
         StateLook {
             border: Token::Hairline,
-            ink: Token::SmkEmInkHov,
+            ink: Token::PositiveInkHover,
             layers: &[
-                Layer::Outer(SMOKED_DROP),
+                Layer::Outer(TINTED_DROP),
                 Layer::Face(Fill::Gradient {
                     angle: 180.0,
-                    from: Token::SmkEmHovHi,
-                    to: Token::SmkEmHovLo,
+                    from: Token::PositiveHoverHi,
+                    to: Token::PositiveHoverLo,
                 }),
                 Layer::Inner(Shade::new(0.0, 1.0, 0.0, Token::RaiseRimHover)),
-                Layer::Inner(Shade::new(1.0, 0.0, 0.0, Token::SmkEmSheen)),
+                Layer::Inner(Shade::new(1.0, 0.0, 0.0, Token::PositiveSheen)),
             ],
         },
         StateLook {
             border: Token::Hairline,
-            ink: Token::SmkEmInkHov,
-            layers: SMOKED_EM_PRESSED,
+            ink: Token::PositiveInkHover,
+            layers: POSITIVE_PRESSED,
         },
         StateLook {
-            border: Token::SmkEmSheen,
-            ink: Token::SmkEmInkHov,
-            layers: SMOKED_EM_PRESSED,
+            border: Token::PositiveSheen,
+            ink: Token::PositiveInkHover,
+            layers: POSITIVE_PRESSED,
         },
         StateLook {
             border: Token::Clear,
@@ -690,59 +688,59 @@ static TROUGH_SMOKED_EMERALD: Recipe = Recipe {
     motion: KEY_MOTION,
 };
 
-const SMOKED_CR_PRESSED: &[Layer] = &[
+const NEGATIVE_PRESSED: &[Layer] = &[
     Layer::Face(Fill::Gradient {
         angle: 180.0,
-        from: Token::SmkCrPrsHi,
-        to: Token::SmkCrPrsLo,
+        from: Token::NegativePressHi,
+        to: Token::NegativePressLo,
     }),
     Layer::Inner(Shade::new(0.0, 3.0, 4.0, Token::ShadowInsetDark)),
-    Layer::Inner(Shade::new(1.0, 0.0, 0.0, Token::SmkCrSheen)),
+    Layer::Inner(Shade::new(1.0, 0.0, 0.0, Token::NegativeSheen)),
 ];
 
-/// CNC Trough Smoked Crimson key (prototype lines 1614-1621 and 1718-1756;
-/// bordered in CNC Trough).
-static TROUGH_SMOKED_CRIMSON: Recipe = Recipe {
+/// CNC Trough Negative (Smoked Crimson) key (prototype lines 1614-1621 and
+/// 1718-1756; bordered in CNC Trough).
+static TROUGH_NEGATIVE: Recipe = Recipe {
     radius: CornerRadii::all(10.0),
     border_w: 1.0,
     states: [
         StateLook {
             border: Token::Hairline,
-            ink: Token::SmkCrInk,
+            ink: Token::NegativeInk,
             layers: &[
-                Layer::Outer(SMOKED_DROP),
+                Layer::Outer(TINTED_DROP),
                 Layer::Face(Fill::Gradient {
                     angle: 180.0,
-                    from: Token::SmkCrHi,
-                    to: Token::SmkCrLo,
+                    from: Token::NegativeHi,
+                    to: Token::NegativeLo,
                 }),
                 Layer::Inner(Shade::new(0.0, 1.0, 0.0, Token::RaiseRim)),
-                Layer::Inner(Shade::new(1.0, 0.0, 0.0, Token::SmkCrSheen)),
+                Layer::Inner(Shade::new(1.0, 0.0, 0.0, Token::NegativeSheen)),
             ],
         },
         StateLook {
             border: Token::Hairline,
-            ink: Token::SmkCrInkHov,
+            ink: Token::NegativeInkHover,
             layers: &[
-                Layer::Outer(SMOKED_DROP),
+                Layer::Outer(TINTED_DROP),
                 Layer::Face(Fill::Gradient {
                     angle: 180.0,
-                    from: Token::SmkCrHovHi,
-                    to: Token::SmkCrHovLo,
+                    from: Token::NegativeHoverHi,
+                    to: Token::NegativeHoverLo,
                 }),
                 Layer::Inner(Shade::new(0.0, 1.0, 0.0, Token::RaiseRimHover)),
-                Layer::Inner(Shade::new(1.0, 0.0, 0.0, Token::SmkCrSheen)),
+                Layer::Inner(Shade::new(1.0, 0.0, 0.0, Token::NegativeSheen)),
             ],
         },
         StateLook {
             border: Token::Hairline,
-            ink: Token::SmkCrInkHov,
-            layers: SMOKED_CR_PRESSED,
+            ink: Token::NegativeInkHover,
+            layers: NEGATIVE_PRESSED,
         },
         StateLook {
-            border: Token::SmkCrSheen,
-            ink: Token::SmkCrInkHov,
-            layers: SMOKED_CR_PRESSED,
+            border: Token::NegativeSheen,
+            ink: Token::NegativeInkHover,
+            layers: NEGATIVE_PRESSED,
         },
         StateLook {
             border: Token::Clear,
@@ -760,31 +758,17 @@ static TROUGH_SMOKED_CRIMSON: Recipe = Recipe {
     motion: KEY_MOTION,
 };
 
-const RING_LAYERS: &[Layer] = &[Layer::Ring {
+static TROUGH_FOCUS_RING: Recipe = Recipe::ring(&[Layer::Ring {
     grow: 4.0,
     width: 2.0,
     token: Token::Accent,
-}];
+}]);
 
-const RING_LOOK: StateLook = StateLook {
-    border: Token::Clear,
-    ink: Token::Accent,
-    layers: RING_LAYERS,
-};
-
-static TROUGH_FOCUS_RING: Recipe = Recipe {
-    radius: CornerRadii::ZERO,
-    border_w: 0.0,
-    states: [RING_LOOK; STATES],
-    layout: &RING_LAYOUT,
-    press: Press::NONE,
-    motion: [Transition::INSTANT; MOTIONS],
-};
-
-static DECK_LAYOUT: Layout = Layout {
-    insets: EdgeInsets::ZERO,
-    min: Size::ZERO,
-};
+static TROUGH_FIELD_RING: Recipe = Recipe::ring(&[Layer::Ring {
+    grow: 2.0,
+    width: 2.0,
+    token: Token::Accent,
+}]);
 
 static BAY_LAYOUT: Layout = Layout {
     insets: EdgeInsets::all(8.0),
@@ -801,94 +785,69 @@ static FLOAT_LAYOUT: Layout = Layout {
     min: Size::ZERO,
 };
 
-const DECK_LOOK: StateLook = StateLook {
-    border: Token::Clear,
-    ink: Token::Text,
-    layers: &[Layer::Face(Fill::Flat(Token::Bg))],
-};
-
-static TROUGH_DECK: Recipe = Recipe {
-    radius: CornerRadii::ZERO,
-    border_w: 0.0,
-    states: [DECK_LOOK; STATES],
-    layout: &DECK_LAYOUT,
-    press: Press::NONE,
-    motion: [Transition::INSTANT; MOTIONS],
-};
+static TROUGH_DECK: Recipe = Recipe::flat(&[Layer::Face(Fill::Flat(Token::Bg))], Token::Text);
 
 /// Recessed milled bezel bay (prototype lines 1634-1637 and 1760-1764):
 /// radius 11, crisp `BezelRim` 1 pt border, recessed dark inset shadow and
 /// sigma-0 bottom catch-line.
-const BAY_LOOK: StateLook = StateLook {
-    border: Token::BezelRim,
-    ink: Token::Text,
-    layers: &[
-        Layer::Face(Fill::Flat(Token::Bay)),
-        Layer::Inner(Shade::new(2.0, 3.0, 3.5, Token::ShadowInsetDark)),
-        Layer::Inner(Shade::new(0.0, -1.0, 0.0, Token::ShadowLift)),
-    ],
-};
-
-static TROUGH_BAY: Recipe = Recipe {
-    radius: CornerRadii::all(11.0),
-    border_w: 1.0,
-    states: [BAY_LOOK; STATES],
-    layout: &BAY_LAYOUT,
-    press: Press::NONE,
-    motion: [Transition::INSTANT; MOTIONS],
-};
+static TROUGH_BAY: Recipe = Recipe::uniform(
+    CornerRadii::all(11.0),
+    1.0,
+    StateLook {
+        border: Token::BezelRim,
+        ink: Token::Text,
+        layers: &[
+            Layer::Face(Fill::Flat(Token::Bay)),
+            Layer::Inner(Shade::new(2.0, 3.0, 3.5, Token::ShadowInsetDark)),
+            Layer::Inner(Shade::new(0.0, -1.0, 0.0, Token::ShadowLift)),
+        ],
+    },
+    &BAY_LAYOUT,
+);
 
 /// Machined raised chassis slab: radius 10, `Hairline` border, vertical
 /// 180-degree gradient and crisp sigma-0 top specular chamfer.
-const RAISED_LOOK: StateLook = StateLook {
-    border: Token::Hairline,
-    ink: Token::Text,
-    layers: &[
-        Layer::Outer(Shade::new(0.0, 3.0, 3.5, Token::ShadowDrop)),
-        Layer::Outer(Shade::new(0.0, -1.0, 1.0, Token::ShadowLift)),
-        Layer::Face(Fill::Gradient {
-            angle: 180.0,
-            from: Token::RaiseHi,
-            to: Token::RaiseLo,
-        }),
-        Layer::Inner(Shade::new(0.0, 1.0, 0.0, Token::RaiseRim)),
-    ],
-};
-
-static TROUGH_RAISED: Recipe = Recipe {
-    radius: CornerRadii::all(10.0),
-    border_w: 1.0,
-    states: [RAISED_LOOK; STATES],
-    layout: &RAISED_LAYOUT,
-    press: Press::NONE,
-    motion: [Transition::INSTANT; MOTIONS],
-};
+static TROUGH_RAISED: Recipe = Recipe::uniform(
+    CornerRadii::all(10.0),
+    1.0,
+    StateLook {
+        border: Token::Hairline,
+        ink: Token::Text,
+        layers: &[
+            Layer::Outer(Shade::new(0.0, 3.0, 3.5, Token::ShadowDrop)),
+            Layer::Outer(Shade::new(0.0, -1.0, 1.0, Token::ShadowLift)),
+            Layer::Face(Fill::Gradient {
+                angle: 180.0,
+                from: Token::RaiseHi,
+                to: Token::RaiseLo,
+            }),
+            Layer::Inner(Shade::new(0.0, 1.0, 0.0, Token::RaiseRim)),
+        ],
+    },
+    &RAISED_LAYOUT,
+);
 
 /// Machined floating panel: radius 12, `FloatRim` border, vertical gradient
 /// and sigma-0 top specular catch-line.
-const FLOAT_LOOK: StateLook = StateLook {
-    border: Token::FloatRim,
-    ink: Token::Text,
-    layers: &[
-        Layer::Outer(Shade::new(0.0, 24.0, 25.0, Token::FloatShadowDeep).spread(-10.0)),
-        Layer::Outer(Shade::new(0.0, 4.0, 6.0, Token::FloatShadowTight)),
-        Layer::Face(Fill::Gradient {
-            angle: 180.0,
-            from: Token::FloatHi,
-            to: Token::FloatLo,
-        }),
-        Layer::Inner(Shade::new(0.0, 1.0, 0.0, Token::FloatRim)),
-    ],
-};
-
-static TROUGH_FLOAT: Recipe = Recipe {
-    radius: CornerRadii::all(12.0),
-    border_w: 1.0,
-    states: [FLOAT_LOOK; STATES],
-    layout: &FLOAT_LAYOUT,
-    press: Press::NONE,
-    motion: [Transition::INSTANT; MOTIONS],
-};
+static TROUGH_FLOAT: Recipe = Recipe::uniform(
+    CornerRadii::all(12.0),
+    1.0,
+    StateLook {
+        border: Token::FloatRim,
+        ink: Token::Text,
+        layers: &[
+            Layer::Outer(Shade::new(0.0, 24.0, 25.0, Token::FloatShadowDeep).spread(-10.0)),
+            Layer::Outer(Shade::new(0.0, 4.0, 6.0, Token::FloatShadowTight)),
+            Layer::Face(Fill::Gradient {
+                angle: 180.0,
+                from: Token::FloatHi,
+                to: Token::FloatLo,
+            }),
+            Layer::Inner(Shade::new(0.0, 1.0, 0.0, Token::FloatRim)),
+        ],
+    },
+    &FLOAT_LAYOUT,
+);
 
 /// CNC Trough's machined slim scrollbar metrics: 5 pt groove/thumb inset 2 pt
 /// from the port edge with a 28 pt minimum thumb length.
@@ -898,19 +857,21 @@ pub const TROUGH_SCROLL_METRICS: ScrollMetrics = ScrollMetrics {
     min_thumb: 28.0,
 };
 
-/// CNC Trough, the machined titanium / ceramic material feel with bordered
-/// Smoked finishes, crisp 10 pt corners, centered vertical drops, and 1 pt
-/// sigma-0 specular catch-lines.
+/// CNC Trough, the machined titanium / ceramic material feel.
+///
+/// Uses bordered Positive/Negative finishes, crisp 10 pt corners, centered
+/// vertical drops, flush field rings, and 1 pt sigma-0 specular catch-lines.
 pub static TROUGH: Feel = Feel::new(
     "CNC Trough",
     [
         [
             &TROUGH_KEY,
             &TROUGH_PRIMARY,
-            &TROUGH_SMOKED_EMERALD,
-            &TROUGH_SMOKED_CRIMSON,
+            &TROUGH_POSITIVE,
+            &TROUGH_NEGATIVE,
         ],
         [&TROUGH_FOCUS_RING; FINISHES],
+        [&TROUGH_FIELD_RING; FINISHES],
         [&TROUGH_DECK; FINISHES],
         [&TROUGH_BAY; FINISHES],
         [&TROUGH_RAISED; FINISHES],
@@ -922,10 +883,10 @@ pub static TROUGH: Feel = Feel::new(
 /// Compile-time budget check: CNC Trough stays within `kui-widgets`'s part caps.
 const _: () = assert!(TROUGH.fits(), "TROUGH stays within its parts' caps");
 
-/// Daylight CNC Trough bundle: [`CERAMIC_FIELD`] light chrome,
-/// [`PERSIMMON_LIGHT`] accent, and [`TROUGH`] feel.
-pub const THEME_LIGHT: Theme = Theme::new(CERAMIC_FIELD, PERSIMMON_LIGHT, &TROUGH);
+/// Daylight CNC Trough bundle: [`CERAMIC_FIELD`] light chrome, [`PERSIMMON`]
+/// accent (automatically selecting its light row), and [`TROUGH`] feel.
+pub const THEME_LIGHT: Theme = Theme::new(CERAMIC_FIELD, PERSIMMON, &TROUGH);
 
-/// Dark CNC Trough bundle: [`MACHINED_DARK`] dark chrome, [`GLACIER`] accent,
-/// and [`TROUGH`] feel.
+/// Dark CNC Trough bundle: [`MACHINED_DARK`] dark chrome, [`GLACIER`] accent
+/// (automatically selecting its dark row), and [`TROUGH`] feel.
 pub const THEME_DARK: Theme = Theme::new(MACHINED_DARK, GLACIER, &TROUGH);

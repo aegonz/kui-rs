@@ -101,6 +101,7 @@ static SEALED_FEEL: Feel = Feel::new(
     [
         [&SEALED_KEY; 4],
         [probe::FEEL.recipe(Part::FocusRing, Finish::Neutral); 4],
+        [probe::FEEL.recipe(Part::FieldRing, Finish::Neutral); 4],
         [probe::FEEL.recipe(Part::Deck, Finish::Neutral); 4],
         [&SEALED_BAY; 4],
         [&SEALED_RAISED; 4],

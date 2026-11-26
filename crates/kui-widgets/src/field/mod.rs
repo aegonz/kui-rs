@@ -24,9 +24,8 @@
 //! - **Segment root + clipped scroll row:** mounted with
 //!   `SegmentSpec { root: true, overlay: false }` and `rows: 1` (giving an
 //!   `origin_row` plus owned inner content row `0`). The recessed `Part::Bay`
-//!   chassis and the `2 pt` `Token::Accent` focus ring (`1..3 pt` outside the
-//!   box, shown on both pointer and keyboard focus per `w-design.md` §6) paint
-//!   on `origin_row`; selection highlight, text/placeholder glyphs, and
+//!   chassis and the feel's [`Part::FieldRing`] focus ring (shown on both
+//!   pointer and keyboard focus per `w-design.md` §6) paint on `origin_row`; selection highlight, text/placeholder glyphs, and
 //!   non-blinking caret paint inside `PaintCx::group(inner_row, ...)` clipped
 //!   to the field's inner content rect and horizontally scrolled by
 //!   `RowKind::Scroll` (whole-device-pixel snapped).
@@ -51,7 +50,6 @@ use kui_core::input::{
 };
 use kui_core::layout::{Align2, EdgeInsets, Size, snap};
 use kui_core::node::{LaneBits, MountSpec, NodeFlags, NodeKind, SegmentSpec};
-use kui_core::paint::CornerRadii;
 #[cfg(debug_assertions)]
 use kui_core::phase::Untracked;
 use kui_core::phase::{
@@ -62,10 +60,7 @@ use kui_records::{KindId, RowIndex, RowKind, RowLocal};
 use kui_text::edit::{Applied, Edit, EditBuffer, PlainLine, Selection};
 use kui_text::{ShapedText, StyleId, TextEngine, TextOverflow};
 
-use crate::feel::{
-    self, Finish, Layer, Layout, Part, PartDraw, Press, Recipe, State, StateLook, Transition,
-    paint_part,
-};
+use crate::feel::{Finish, Part, PartDraw, State, paint_part};
 use crate::look::{WidgetInput, WidgetProps};
 use crate::text::Text;
 use crate::theme::Token;
@@ -93,34 +88,6 @@ pub const DEFAULT_FIELD_RESERVE: u32 = 256;
 
 /// Caret thickness in logical points (`1 pt`, snapped to at least `1 px`).
 const CARET_WIDTH_PT: f32 = 1.0;
-
-/// Focus ring recipe for text fields (`soft-rubber-translation.md:115`):
-/// a `2 pt` [`Token::Accent`] ring spanning `1..3 pt` outside the field box.
-static RING_LAYOUT: Layout = Layout {
-    insets: EdgeInsets::ZERO,
-    min: Size::ZERO,
-};
-
-const FIELD_RING_LAYERS: &[Layer] = &[Layer::Ring {
-    grow: 3.0,
-    width: 2.0,
-    token: Token::Accent,
-}];
-
-const FIELD_RING_LOOK: StateLook = StateLook {
-    border: Token::Clear,
-    ink: Token::Accent,
-    layers: FIELD_RING_LAYERS,
-};
-
-static FIELD_FOCUS_RING: Recipe = Recipe {
-    radius: CornerRadii::ZERO,
-    border_w: 0.0,
-    states: [FIELD_RING_LOOK; feel::STATES],
-    layout: &RING_LAYOUT,
-    press: Press::NONE,
-    motion: [Transition::INSTANT; feel::MOTIONS],
-};
 
 /// An action callback for [`TextField::on_change`] or [`TextField::on_submit`]:
 /// either an [`Action`] (with no argument), an `Option<A>`, or nothing (`()`).
@@ -811,7 +778,7 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Widget
         let chassis = Part::Bay.chassis();
         let reserve = chassis
             .reserve
-            .records(KindId::Quad, Part::FocusRing.cap())
+            .records(KindId::Quad, Part::FieldRing.cap())
             .records(KindId::Quad, 1)
             .glyph_run(glyphs)
             .records(KindId::Quad, 1);
@@ -1403,7 +1370,7 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Body
         let scale = cx.scale();
         let state = self.visual_state(field.enabled);
         let focused = self.focused && field.enabled;
-        let ring = focused.then_some(&FIELD_FOCUS_RING);
+        let ring = focused.then(|| look.recipe(rd, Part::FieldRing, Finish::Neutral));
         let part = PartDraw::new(recipe, state, [0.0, 0.0, size.width, size.height]).ring(ring);
         let _ink = paint_part(cx, look, part);
 

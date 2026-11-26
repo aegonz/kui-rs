@@ -1,7 +1,7 @@
 //! Steady-frame zero-allocation proof for `kui-theme-trough`: warm idle frames
 //! and warm switches across Ceramic Field / Machined Dark / Dark Titanium,
-//! dark/light accent palettes, and CNC Trough <-> Soft Rubber allocate 0 bytes
-//! on the frame thread.
+//! dual-row accent palettes, and CNC Trough <-> Soft Rubber allocate 0 bytes on
+//! the frame thread.
 
 use std::hint::black_box;
 
@@ -11,9 +11,7 @@ use kui_core::visits::Visits;
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_records::{DeltaCapacity, FrameDelta};
 use kui_theme_rubber::{DARK_TITANIUM, RUBBER};
-use kui_theme_trough::{
-    CLOUD_LIGHT, CYAN_LIGHT, GLACIER_LIGHT, MACHINED_DARK, PLUM_LIGHT, THEME_LIGHT,
-};
+use kui_theme_trough::{CLOUD, CYAN, GLACIER, MACHINED_DARK, PLUM, THEME_LIGHT};
 use kui_widgets::{Button, Component, FeelId, Finish, PaletteId, SchemeId, Surface, Ui};
 
 #[global_allocator]
@@ -64,10 +62,10 @@ fn warm_trough_frames_and_theme_switches_allocate_nothing() {
     let themes = THEME_LIGHT.install(&mut unrooted.lease());
     let machined = themes.add_scheme(&mut unrooted.lease(), MACHINED_DARK);
     let titanium = themes.add_scheme(&mut unrooted.lease(), DARK_TITANIUM);
-    let glacier = themes.add_palette(&mut unrooted.lease(), GLACIER_LIGHT);
-    let plum = themes.add_palette(&mut unrooted.lease(), PLUM_LIGHT);
-    let cloud = themes.add_palette(&mut unrooted.lease(), CLOUD_LIGHT);
-    let cyan = themes.add_palette(&mut unrooted.lease(), CYAN_LIGHT);
+    let glacier = themes.add_palette(&mut unrooted.lease(), GLACIER);
+    let plum = themes.add_palette(&mut unrooted.lease(), PLUM);
+    let cloud = themes.add_palette(&mut unrooted.lease(), CLOUD);
+    let cyan = themes.add_palette(&mut unrooted.lease(), CYAN);
     let rubber = themes.add_feel(&mut unrooted.lease(), &RUBBER);
 
     let mut phases = unrooted.root(themes.root(SteadyScreen));
@@ -115,7 +113,7 @@ fn warm_trough_frames_and_theme_switches_allocate_nothing() {
         delta.reset();
     }
 
-    // 3. Warm palette switches across all light palettes: 0 allocs, 0 lanes run.
+    // 3. Warm palette switches across all dual-row palettes: 0 allocs, 0 lanes run.
     for pal in [glacier, plum, cloud, cyan, PaletteId::INSTALLED] {
         let before = phases.visits();
         let (allocs, frame) = allocations(|| {
@@ -128,7 +126,7 @@ fn warm_trough_frames_and_theme_switches_allocate_nothing() {
         delta.reset();
     }
 
-    // 4. Warm feel switches (TROUGH <-> RUBBER): 0 allocs, Paint only (0 Build).
+    // 4. Warm feel switches (TROUGH <-> RUBBER): 0 allocs, exact 6 Paint visits (0 Build).
     for feel in [rubber, FeelId::INSTALLED, rubber, FeelId::INSTALLED] {
         let before = phases.visits();
         let (allocs, frame) = allocations(|| {
@@ -139,7 +137,7 @@ fn warm_trough_frames_and_theme_switches_allocate_nothing() {
         assert!(frame.shown);
         let step = phases.visits().since(before);
         assert_eq!(step.lane(BUILD), 0);
-        assert!(step.lane(PAINT) >= 4);
+        assert_eq!(step.lane(PAINT), 6);
         delta.reset();
     }
 }
