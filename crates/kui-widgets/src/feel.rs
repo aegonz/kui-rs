@@ -300,6 +300,19 @@ pub struct Layout {
     pub min: Size,
 }
 
+/// Scrollbar track and thumb geometry provided by a [`Feel`], in logical
+/// points.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScrollMetrics {
+    /// Track and thumb thickness across the scroll axis.
+    pub thickness: f32,
+    /// Margin from the scroll port's edges to the track strip.
+    pub inset: f32,
+    /// Shortest thumb length along the scroll axis so long content stays
+    /// visible.
+    pub min_thumb: f32,
+}
+
 /// What a press does to the chassis, through its row's affine: never a
 /// re-record.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -448,6 +461,7 @@ pub struct Feel {
     /// Its name.
     pub name: &'static str,
     recipes: [[&'static Recipe; FINISHES]; PARTS],
+    scroll: ScrollMetrics,
 }
 
 impl Feel {
@@ -456,13 +470,27 @@ impl Feel {
         self.recipes[part as usize][finish as usize]
     }
 
-    /// A feel named `name` with this one's recipes, to change with
-    /// [`Self::with`] and [`Self::part`].
+    /// Scrollbar geometry metrics for this feel.
+    pub const fn scroll_metrics(&self) -> ScrollMetrics {
+        self.scroll
+    }
+
+    /// A feel named `name` with this one's recipes and scrollbar metrics, to
+    /// change with [`Self::with`], [`Self::part`], and
+    /// [`Self::with_scroll_metrics`].
     pub const fn derive(&self, name: &'static str) -> Self {
         Self {
             name,
             recipes: self.recipes,
+            scroll: self.scroll,
         }
+    }
+
+    /// This feel with `metrics` for its scrollbars.
+    #[must_use]
+    pub const fn with_scroll_metrics(mut self, metrics: ScrollMetrics) -> Self {
+        self.scroll = metrics;
+        self
     }
 
     /// This feel with `recipe` for part `part` in finish `finish`.
@@ -480,11 +508,20 @@ impl Feel {
     }
 
     /// Whether every recipe stays within its part's cap
-    /// ([`Part::cap`]), a part's finishes share one layout, and a focus
-    /// ring's recipe draws rings only. A feel that does not is refused: a
-    /// built-in one does not compile, and [`crate::Theme::install`] stops
-    /// on an app's.
+    /// ([`Part::cap`]), a part's finishes share one layout, a focus ring's
+    /// recipe draws rings only, and scrollbar metrics are finite and positive.
+    /// A feel that does not is refused: a built-in one does not compile, and
+    /// [`crate::Theme::install`] stops on an app's.
     pub const fn fits(&self) -> bool {
+        if !(self.scroll.thickness.is_finite()
+            && self.scroll.thickness > 0.0
+            && self.scroll.inset.is_finite()
+            && self.scroll.inset >= 0.0
+            && self.scroll.min_thumb.is_finite()
+            && self.scroll.min_thumb > 0.0)
+        {
+            return false;
+        }
         let mut p = 0;
         while p < PARTS {
             let part = Part::ALL[p];
@@ -1066,6 +1103,14 @@ static RUBBER_FLOAT: Recipe = Recipe {
     motion: [Transition::INSTANT; MOTIONS],
 };
 
+/// Soft Rubber's default scrollbar metrics: 6 pt pill track/thumb inset 2 pt
+/// from the port edge (10 pt total strip) with a 24 pt minimum thumb length.
+const RUBBER_SCROLL_METRICS: ScrollMetrics = ScrollMetrics {
+    thickness: 6.0,
+    inset: 2.0,
+    min_thumb: 24.0,
+};
+
 /// Soft Rubber's recipes. A static, as each recipe is, so a recipe has one
 /// address: scopes compare recipes by pointer.
 static RUBBER: Feel = Feel {
@@ -1078,6 +1123,7 @@ static RUBBER: Feel = Feel {
         [&RUBBER_RAISED; FINISHES],
         [&RUBBER_FLOAT; FINISHES],
     ],
+    scroll: RUBBER_SCROLL_METRICS,
 };
 
 impl Feel {

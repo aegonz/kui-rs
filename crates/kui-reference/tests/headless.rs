@@ -742,12 +742,16 @@ fn no_blank_window_from_root_alone() {
         "root alone must mount the full screen and all 1,000 keyed rows (got {} nodes)",
         all.len()
     );
-    // Scroll -> Padding -> Column holding all 1,000 keyed ListRows.
+    // ScrollFrame -> ScrollPort -> Padding -> Column holding all 1,000 keyed ListRows.
     let nodes = harness.core().phases().nodes();
-    let padding = nodes
+    let port = nodes
         .children(w.scroll_vp.0)
         .and_then(|c| c.into_iter().next())
-        .expect("scroll viewport mounts padding");
+        .expect("scroll frame mounts scroll port");
+    let padding = nodes
+        .children(port)
+        .and_then(|c| c.into_iter().next())
+        .expect("scroll port mounts padding");
     let rows_parent = nodes
         .children(padding)
         .and_then(|c| c.into_iter().next())

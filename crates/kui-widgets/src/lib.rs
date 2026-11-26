@@ -122,6 +122,8 @@ pub(crate) mod kinds {
     pub(crate) const LABEL: NodeKind = NodeKind::new(4);
     pub(crate) const TOGGLE: NodeKind = NodeKind::new(5);
     pub(crate) const SCROLL: NodeKind = NodeKind::new(6);
+    pub(crate) const SCROLL_PORT: NodeKind = NodeKind::new(8);
+    pub(crate) const SCROLL_BAR: NodeKind = NodeKind::new(9);
 }
 
 /// Finite positive length, or `0.0`.
@@ -150,7 +152,9 @@ pub use label::{CellSource, DEFAULT_DYNAMIC_RESERVE, Label, LabelBody, LabelValu
 #[doc(hidden)]
 pub use label::{LabelCell, LabelSource};
 pub use look::{LayoutRef, Look, RecipeRef, Scope, Theme, Themed, WidgetInput, WidgetProps};
-pub use scroll::{Scroll, ScrollAxes, ScrollBody, ScrollExtent, ScrollState};
+pub use scroll::{
+    Scroll, ScrollAxes, ScrollBarBody, ScrollExtent, ScrollFrameBody, ScrollPortBody, ScrollState,
+};
 pub use spacer::{Spacer, SpacerBody};
 pub use surface::{Elevation, Surface, SurfaceBody};
 pub use text::{InlineText, InlineTextFull, Text};

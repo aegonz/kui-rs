@@ -10,7 +10,9 @@ use kui_core::phase::{Body, Kids, Named};
 
 use crate::container::{Container, GridLayout, Laid, LaidGrid};
 use crate::look::{Look, Themed};
-use crate::scroll::{Scroll, ScrollBody};
+use crate::scroll::{
+    Scroll, ScrollBar, ScrollBarBody, ScrollFrameBody, ScrollPort, ScrollPortBody,
+};
 use crate::surface::{Surface, SurfaceBody};
 use crate::widget::Widget;
 use crate::{key, kinds};
@@ -589,19 +591,52 @@ impl Next<'_, '_> {
     #[inline(always)]
     #[track_caller]
     pub fn scroll(self, scroll: Scroll, children: impl FnOnce(&mut Ui<'_>)) -> Option<NodeId> {
+        const PORT_KEY: u64 = 0;
+        const BAR_KEY: u64 = 1;
+
         let at = Location::caller();
-        let spec = scroll.spec();
-        let look = self.ui.look;
-        self.nest(
+        let frame_key = self.key_at(at);
+        let ui = self.ui;
+        let look = ui.look;
+        let frame_props = scroll.frame_props();
+        let frame = ui.bind(
+            frame_key,
             at,
-            spec,
+            frame_props.spec(),
             Themed {
-                widget: scroll,
+                widget: frame_props,
                 look,
             },
-            ScrollBody::new,
-            children,
-        )
+            ScrollFrameBody::new,
+            self.data,
+        )?;
+        let mut frame_ui = Ui::new(ui.kids.nest(frame), look);
+        let port = frame_ui.bind(
+            PORT_KEY,
+            at,
+            ScrollPort::spec(),
+            scroll.port_props(),
+            ScrollPortBody::new,
+            ParentData::NONE,
+        )?;
+        {
+            let mut port_ui = Ui::new(frame_ui.kids.nest(port), look);
+            children(&mut port_ui);
+        }
+        if scroll.scrollbar {
+            let _ = frame_ui.bind(
+                BAR_KEY,
+                at,
+                ScrollBar::spec(),
+                Themed {
+                    widget: scroll.bar_props(),
+                    look,
+                },
+                ScrollBarBody::new,
+                ParentData::NONE,
+            );
+        }
+        Some(frame)
     }
 
     /// The key of the call at `at`; a debug build stops when the builder

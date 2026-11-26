@@ -1,76 +1,70 @@
-//! [`Scroll`]: a clipped, wheel- and trackpad-driven scroll container built on
-//! `kui-core`'s `child_row` seam (`R5-3`) and `kui-render`'s `RowKind::Scroll`
-//! transform (`F-310`).
+//! [`Scroll`]: a three-node clipped scroll container built on `kui-core`'s
+//! `child_row` seam (`R5-3`) and `kui-render`'s `RowKind::Scroll` transform
+//! (`F-310`), with a true foreground scrollbar (`W2a-sb`).
 //!
-//! A [`Scroll`] mounts as a segment root with `rows: 1` and `.child_row(0)`:
-//! - Its optional chassis ([`Elevation`]) draws on `origin_row`, outside the
-//!   scroll translation and viewport clip, using palette tokens alone (zero
-//!   literal colours).
-//! - Its descendants inherit `row(0)` (`RowKind::Scroll`), so scrolling updates
-//!   only [`ScrollState`]'s `Local<[f32; 2]>` offset and runs **`0` Build, `0`
-//!   Measure, `0` Place, `0` Paint, `1` Props, `0` record bytes, `1`
-//!   `RowWrite`, and `0` steady-frame heap allocations**.
-//! - `Place` publishes the container's measured [`ScrollExtent`] (content and
-//!   viewport sizes) into a private `Local<ScrollExtent>` on [`ScrollState`],
-//!   and `Props` reads both `extent` and `offset`. Viewport resizes, content
-//!   resizes, and direct-child mounts/unmounts that change the extent therefore
-//!   re-run `Props` in the same frame (`0` Paint, `0` deferred writes) while
-//!   ignoring sibling edits that leave the extent unchanged.
-//! - `Props` publishes `(-offset.x, -offset.y)` via
-//!   [`PropsCx::set_child_offset`] so pointer hit-testing and
-//!   [`kui_core::phase::Phases::rehover`] track scrolled children accurately
-//!   and clip hits to `[0, 0, viewport_w, viewport_h]`. When either viewport
-//!   side is `<= 0.0`, `Props` sets the scroll row's opacity to `0.0` so
-//!   zero descendant pixels draw.
+//! [`crate::Ui::scroll`] mounts up to three nodes sharing one [`ScrollState`]:
+//! - **`ScrollFrame`** ([`ScrollFrameBody`]): non-root segment holding
+//!   `POINTER | SCROLLS_X/Y`. Paints the optional [`Elevation`] chassis,
+//!   handles [`kui_core::input::Event::Wheel`], and insets its port (and bar)
+//!   inside the chassis rim and rounded corners so content never draws over
+//!   the chassis border.
+//! - **`ScrollPort`** ([`ScrollPortBody`]): segment root with `rows: 1` and
+//!   `.child_row(0)`, mounted under fixed key `0`. Measures/places the app's
+//!   children, publishes [`ScrollExtent`] into `ScrollState`, emits the
+//!   `RowKind::Scroll` row (`opacity = 0.0` when collapsed to zero area), and
+//!   updates [`kui_core::phase::PropsCx::set_child_offset`] for hit-testing
+//!   and `rehover`.
+//! - **`ScrollBar`** ([`ScrollBarBody`]): segment root with `rows: 2` (one
+//!   `RowKind::Affine` thumb row per axis) and **no `POINTER` flag**, mounted
+//!   last under fixed key `1` only when [`Scroll::scrollbar`] is `true`. Its
+//!   tracks draw on its `origin_row` and its thumbs draw in `cx.group(row_k)`
+//!   on top of opaque content without scrolling or being clipped by the port.
+//!
+//! Because [`ScrollBarBody::paint`] reads [`ScrollExtent`] and
+//! [`crate::feel::ScrollMetrics`] only (never `offset`), a steady scroll frame
+//! with a visible scrollbar runs **`0` Build, `0` Measure, `0` Place, `0`
+//! Paint, `2` Props (`ScrollPort` + `ScrollBar`), `0` record bytes, `2`
+//! `RowWrite`s (on a single-axis scroll), and `0` heap allocations**.
+
+mod bar;
+mod frame;
+mod port;
 
 use kui_core::cells::Local;
-use kui_core::input::{Event, Handled, Point};
-use kui_core::layout::{Constraints, Size};
-use kui_core::node::{MountSpec, NodeFlags, RecordReserve, SegmentSpec};
-use kui_core::phase::{
-    Body, EventCx, Lease, MeasureCx, PaintCx, PlaceCx, PropsCx, Rd, StateCx, StateId, lane,
-};
-use kui_records::{KindId, RowIndex, RowKind, RowLocal};
+use kui_core::layout::Size;
+use kui_core::phase::{Lease, StateCx, StateId};
 
-use crate::feel::{Finish, Part, PartDraw, State, paint_part};
-use crate::kinds;
-use crate::look::{WidgetInput, WidgetProps};
+use crate::feel::{Recipe, ScrollMetrics};
+use crate::non_negative;
 use crate::surface::Elevation;
 
-/// Largest quad cap of any optional chassis [`Elevation`].
-const CHASSIS_MAX_CAP: u32 = {
-    let mut max = Part::Deck.cap();
-    if Part::Bay.cap() > max {
-        max = Part::Bay.cap();
-    }
-    if Part::Raised.cap() > max {
-        max = Part::Raised.cap();
-    }
-    if Part::Float.cap() > max {
-        max = Part::Float.cap();
-    }
-    max
-};
+pub use bar::ScrollBarBody;
+pub use frame::ScrollFrameBody;
+pub use port::ScrollPortBody;
 
-/// Reserve covering any chassis elevation so rebinding never grows a chunk.
-const RESERVE: RecordReserve = RecordReserve::NONE.records(KindId::Quad, CHASSIS_MAX_CAP);
+pub(crate) use bar::ScrollBar;
+pub(crate) use frame::ScrollFrame;
+pub(crate) use port::ScrollPort;
 
-/// The content and viewport dimensions last placed by a [`Scroll`] container,
-/// in logical points.
+/// The content and viewport dimensions last placed by a [`Scroll`] container's
+/// inner port, in logical points.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct ScrollExtent {
-    /// Maximum width and height across the container's direct children.
+    /// Maximum width and height across the port's direct children.
     pub content: Size,
-    /// Committed logical size of the [`Scroll`] container itself.
+    /// Committed logical size of the scroll port itself (inside any chassis
+    /// rim/corner inset).
     pub viewport: Size,
 }
 
 kui_core::state! {
     /// Window-scoped scroll state owned at setup (`Lease::insert_state`).
     ///
-    /// One `ScrollState` belongs to one [`Scroll`] container: `Place` records
-    /// that container's [`ScrollExtent`] into this state so `Props` and wheel
-    /// handling can clamp against the latest content and viewport bounds.
+    /// One `ScrollState` belongs to one [`Scroll`] container: `ScrollPort`'s
+    /// `Place` records that container's [`ScrollExtent`] into this state so
+    /// `ScrollPort`'s `Props`, `ScrollBar`'s `Paint`/`Props`, and
+    /// `ScrollFrame`'s wheel handler all derive from the latest content and
+    /// viewport bounds.
     ///
     /// `offset` stores the requested logical scroll offset `[x, y]` in points
     /// (`>= 0.0`), never rounded in app state (`F-310`): `kui-render` snaps the
@@ -80,11 +74,11 @@ kui_core::state! {
     /// content or viewport shrinks); [`Self::shown_offset`] returns the
     /// clamped offset actually drawn.
     pub struct ScrollState {
-        offset: Local<[f32; 2]>,
-        // Written in Place, read in Props only: kept private (no `&Local`
-        // accessor) so Build/Measure cannot read it and trigger deferred
-        // phase-write violations.
-        extent: Local<ScrollExtent>,
+        pub(crate) offset: Local<[f32; 2]>,
+        // Written in Place, read in Paint (ScrollBar) and Props only: kept
+        // private (no `&Local` accessor) so Build/Measure cannot read it and
+        // trigger deferred phase-write violations.
+        pub(crate) extent: Local<ScrollExtent>,
     }
 }
 
@@ -148,26 +142,6 @@ impl ScrollState {
     }
 }
 
-/// Sanitize a scroll offset coordinate: finite and `>= 0.0`.
-const fn sanitize_offset(v: f32) -> f32 {
-    if v.is_finite() && v > 0.0 { v } else { 0.0 }
-}
-
-/// Maximum reachable `[x, y]` scroll offset for `extent` and `axes`.
-const fn max_offset(extent: ScrollExtent, axes: ScrollAxes) -> [f32; 2] {
-    let max_x = if axes.scrolls_x() {
-        (extent.content.width - extent.viewport.width).max(0.0)
-    } else {
-        0.0
-    };
-    let max_y = if axes.scrolls_y() {
-        (extent.content.height - extent.viewport.height).max(0.0)
-    } else {
-        0.0
-    };
-    [max_x, max_y]
-}
-
 /// Which axes a [`Scroll`] container scrolls along.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ScrollAxes {
@@ -194,12 +168,9 @@ impl ScrollAxes {
 
 /// A clipped scroll container named with [`crate::Ui::scroll`].
 ///
-/// Mounts with `SegmentSpec { root: true, overlay: false }`, `rows: 1`, and
-/// `.child_row(0)` so all descendants inherit the container's `RowKind::Scroll`
-/// transform while its optional chassis draws on `origin_row` outside the
-/// scroll offset and viewport clip.
-///
-/// Each `Scroll` must own its own [`ScrollState`].
+/// Mounts a three-node structure (`ScrollFrame`, `ScrollPort`, and optional
+/// foreground `ScrollBar`) sharing one [`ScrollState`]. Each `Scroll` must own
+/// its own [`ScrollState`].
 ///
 /// ```
 /// use kui_core::phase::{Config, Phases};
@@ -207,9 +178,13 @@ impl ScrollAxes {
 ///
 /// let mut phases = Phases::new(Config::default(), || {}, ());
 /// let st = phases.lease().insert_state(ScrollState::new);
-/// let sc = Scroll::new(st).axes(ScrollAxes::Both).chassis(Elevation::Bay);
+/// let sc = Scroll::new(st)
+///     .axes(ScrollAxes::Both)
+///     .chassis(Elevation::Bay)
+///     .scrollbar(true);
 /// assert_eq!(sc.axes, ScrollAxes::Both);
 /// assert_eq!(sc.chassis, Some(Elevation::Bay));
+/// assert!(sc.scrollbar);
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Scroll {
@@ -217,23 +192,23 @@ pub struct Scroll {
     pub state: StateId<ScrollState>,
     /// Scrollable axes (defaults to [`ScrollAxes::Vertical`]).
     pub axes: ScrollAxes,
-    /// Optional elevation chassis drawn on `origin_row` behind scrolled
-    /// content.
-    ///
-    /// Scrolled content currently clips to the container's outer bounds; wrap
-    /// children in `ui.padding(...)` when clearance inside a chassis rim or
-    /// corner radius is desired.
+    /// Optional elevation chassis drawn behind scrolled content; when set, the
+    /// scroll port and scrollbar are inset inside the chassis rim and corners.
     pub chassis: Option<Elevation>,
+    /// Whether to mount the foreground scrollbar overlay (defaults to `false`).
+    pub scrollbar: bool,
 }
 
 impl Scroll {
-    /// A vertical scroll container backed by `state`, with no chassis.
+    /// A vertical scroll container backed by `state`, with no chassis and no
+    /// scrollbar.
     #[must_use]
     pub const fn new(state: StateId<ScrollState>) -> Self {
         Self {
             state,
             axes: ScrollAxes::Vertical,
             chassis: None,
+            scrollbar: false,
         }
     }
 
@@ -262,48 +237,66 @@ impl Scroll {
         self.axes(ScrollAxes::Both)
     }
 
-    /// Draw an [`Elevation`] chassis on `origin_row` behind scrolled content.
+    /// Draw an [`Elevation`] chassis behind scrolled content and inset the
+    /// viewport inside its rim and rounded corners.
     #[must_use]
     pub const fn chassis(mut self, elevation: Elevation) -> Self {
         self.chassis = Some(elevation);
         self
     }
 
-    /// Mount spec: segment root with 1 owned row assigned as `child_row(0)`,
-    /// pointer + scroll-axis flags, and full chassis quad reserve.
-    pub(crate) fn spec(&self) -> MountSpec {
-        let mut flags = NodeFlags::POINTER;
-        if self.axes.scrolls_x() {
-            flags |= NodeFlags::SCROLLS_X;
+    /// Enable or disable the foreground scrollbar overlay.
+    #[must_use]
+    pub const fn scrollbar(mut self, show: bool) -> Self {
+        self.scrollbar = show;
+        self
+    }
+
+    pub(crate) const fn frame_props(&self) -> ScrollFrame {
+        ScrollFrame {
+            state: self.state,
+            axes: self.axes,
+            chassis: self.chassis,
         }
-        if self.axes.scrolls_y() {
-            flags |= NodeFlags::SCROLLS_Y;
+    }
+
+    pub(crate) const fn port_props(&self) -> ScrollPort {
+        ScrollPort {
+            state: self.state,
+            axes: self.axes,
         }
-        MountSpec {
-            flags,
-            reserve: RESERVE,
-            rows: 1,
-            ..MountSpec::new(kinds::SCROLL)
-                .segment(SegmentSpec {
-                    overlay: false,
-                    root: true,
-                })
-                .child_row(0)
+    }
+
+    pub(crate) const fn bar_props(&self) -> ScrollBar {
+        ScrollBar {
+            state: self.state,
+            axes: self.axes,
         }
     }
 }
 
-/// [`Scroll`]'s body; scroll offset and placed extent live in [`ScrollState`].
-pub struct ScrollBody(());
+/// Sanitize a scroll offset coordinate: finite and `>= 0.0`.
+pub(crate) const fn sanitize_offset(v: f32) -> f32 {
+    if v.is_finite() && v > 0.0 { v } else { 0.0 }
+}
 
-impl ScrollBody {
-    pub(crate) const fn new() -> Self {
-        Self(())
-    }
+/// Maximum reachable `[x, y]` scroll offset for `extent` and `axes`.
+pub(crate) const fn max_offset(extent: ScrollExtent, axes: ScrollAxes) -> [f32; 2] {
+    let max_x = if axes.scrolls_x() {
+        (extent.content.width - extent.viewport.width).max(0.0)
+    } else {
+        0.0
+    };
+    let max_y = if axes.scrolls_y() {
+        (extent.content.height - extent.viewport.height).max(0.0)
+    } else {
+        0.0
+    };
+    [max_x, max_y]
 }
 
 /// Clamp `raw` scroll offset to `[0, max]` along each enabled axis.
-fn clamp_offset(raw: [f32; 2], max: [f32; 2], axes: ScrollAxes) -> [f32; 2] {
+pub(crate) fn clamp_offset(raw: [f32; 2], max: [f32; 2], axes: ScrollAxes) -> [f32; 2] {
     [
         if axes.scrolls_x() {
             sanitize_offset(raw[0]).clamp(0.0, max[0])
@@ -318,128 +311,195 @@ fn clamp_offset(raw: [f32; 2], max: [f32; 2], axes: ScrollAxes) -> [f32; 2] {
     ]
 }
 
-impl Body for ScrollBody {
-    fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
-        let scroll = rd.widget::<Scroll>();
-        let c = cx.constraints();
-        let inner = Constraints {
-            min: Size::ZERO,
-            max: Size::new(
-                if scroll.axes.scrolls_x() {
-                    f32::INFINITY
-                } else {
-                    c.max.width
-                },
-                if scroll.axes.scrolls_y() {
-                    f32::INFINITY
-                } else {
-                    c.max.height
-                },
-            ),
-        };
-        let mut content = Size::ZERO;
-        let mut next = cx.first_child();
-        while let Some(child) = next {
-            next = cx.next_sibling(child);
-            let measured = cx.measure(child, inner);
-            content = Size::new(
-                content.width.max(measured.width),
-                content.height.max(measured.height),
-            );
-        }
-        c.constrain(content)
-    }
+/// Axis-aligned inset (in logical points) that keeps the scroll port and
+/// scrollbar strictly inside both a chassis recipe's rim (`border_w`) and its
+/// rounded corners.
+pub(crate) fn chassis_inset(recipe: &Recipe) -> f32 {
+    let b = non_negative(recipe.border_w);
+    let r = non_negative(recipe.radius.top_left)
+        .max(non_negative(recipe.radius.top_right))
+        .max(non_negative(recipe.radius.bottom_right))
+        .max(non_negative(recipe.radius.bottom_left));
+    let r_in = (r - b).max(0.0);
+    // At 45 degrees inside a circular corner of outer radius `r` and inner
+    // radius `r_in`, an axis-aligned inner box clears the arc when
+    // `inset >= r - r_in / sqrt(2)`.
+    let corner_clear = (r - r_in * std::f32::consts::FRAC_1_SQRT_2).ceil();
+    b.max(corner_clear)
+}
 
-    fn place(&mut self, rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
-        let scroll = rd.widget::<Scroll>();
-        let mut content = Size::ZERO;
-        let mut next = cx.first_child();
-        while let Some(child) = next {
-            next = cx.next_sibling(child);
-            cx.place(child, 0.0, 0.0);
-            let child_size = cx.child_size(child);
-            content = Size::new(
-                content.width.max(child_size.width),
-                content.height.max(child_size.height),
-            );
-        }
-        let next_extent = ScrollExtent {
-            content,
-            viewport: cx.size(),
-        };
-        cx.update(scroll.state, move |st, marks| {
-            st.extent.set(marks, next_extent);
-        });
-    }
+/// Axis of a scrollbar track/thumb strip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BarAxis {
+    Vertical,
+    Horizontal,
+}
 
-    fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
-        let scroll = rd.widget::<Scroll>();
-        if let Some(elevation) = scroll.chassis {
-            let look = scroll.look;
-            let size = cx.size();
-            let recipe = look.recipe(rd, elevation.part(), Finish::Neutral);
-            let part = PartDraw::new(recipe, State::Idle, [0.0, 0.0, size.width, size.height]);
-            let _ink = paint_part(cx, look, part);
-        }
-    }
+/// Pure track and thumb layout for one scrollbar axis, shared by
+/// [`ScrollBarBody`]'s `paint` and `props`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct BarGeometry {
+    /// Track bounds `[x0, y0, x1, y1]` in `ScrollBar`-local logical points.
+    pub(crate) track: [f32; 4],
+    /// Thumb length along the scroll axis, in logical points.
+    pub(crate) thumb: f32,
+    /// Maximum thumb translation along the scroll axis (`track_len - thumb`).
+    pub(crate) travel: f32,
+}
 
-    fn props(&mut self, rd: &Rd<'_, lane::Props>, cx: &mut PropsCx<'_>) {
-        let scroll = rd.widget::<Scroll>();
-        let st = rd.state(scroll.state);
-        let extent = *rd.local(&st.extent);
-        let raw = *rd.local(&st.offset);
-        let max = max_offset(extent, scroll.axes);
-        let [sx, sy] = clamp_offset(raw, max, scroll.axes);
-        if let Some(scroll_id) = cx.row(0) {
-            let parent = cx.origin_row().and_then(|p| RowIndex::new(p.index()).ok());
-            let mut row = RowLocal::new(parent, RowKind::Scroll).with_translation(-sx, -sy);
-            if extent.viewport.width <= 0.0 || extent.viewport.height <= 0.0 {
-                row.opacity = 0.0;
-            } else {
-                row.params = [0.0, 0.0, extent.viewport.width, extent.viewport.height];
+/// Compute track and thumb geometry for `axis` within `extent.viewport`, or
+/// `None` when the axis does not overflow or the viewport has no room.
+pub(crate) fn bar_geometry(
+    extent: ScrollExtent,
+    axis: BarAxis,
+    both: bool,
+    m: ScrollMetrics,
+) -> Option<BarGeometry> {
+    let vw = extent.viewport.width;
+    let vh = extent.viewport.height;
+    if vw <= 0.0 || vh <= 0.0 {
+        return None;
+    }
+    let t = non_negative(m.thickness);
+    let inset = non_negative(m.inset);
+    let min_thumb = non_negative(m.min_thumb);
+    if t <= 0.0 {
+        return None;
+    }
+    let corner = if both { t + inset } else { 0.0 };
+    match axis {
+        BarAxis::Vertical => {
+            if extent.content.height <= vh {
+                return None;
             }
-            cx.delta().write_row(scroll_id, row);
+            let x1 = vw - inset;
+            let x0 = x1 - t;
+            let y0 = inset;
+            let y1 = vh - inset - corner;
+            let track_len = y1 - y0;
+            if x0 < 0.0 || x1 <= x0 || track_len <= 0.0 {
+                return None;
+            }
+            let thumb = (track_len * (vh / extent.content.height))
+                .max(min_thumb)
+                .min(track_len);
+            let travel = (track_len - thumb).max(0.0);
+            Some(BarGeometry {
+                track: [x0, y0, x1, y1],
+                thumb,
+                travel,
+            })
         }
-        cx.set_child_offset(-sx, -sy);
+        BarAxis::Horizontal => {
+            if extent.content.width <= vw {
+                return None;
+            }
+            let y1 = vh - inset;
+            let y0 = y1 - t;
+            let x0 = inset;
+            let x1 = vw - inset - corner;
+            let track_len = x1 - x0;
+            if y0 < 0.0 || y1 <= y0 || track_len <= 0.0 {
+                return None;
+            }
+            let thumb = (track_len * (vw / extent.content.width))
+                .max(min_thumb)
+                .min(track_len);
+            let travel = (track_len - thumb).max(0.0);
+            Some(BarGeometry {
+                track: [x0, y0, x1, y1],
+                thumb,
+                travel,
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Feel;
+    use crate::feel::{Finish, Part};
+
+    #[test]
+    fn chassis_inset_clears_rim_and_rounded_corners() {
+        let deck = Feel::RUBBER.recipe(Part::Deck, Finish::Neutral);
+        assert_eq!(chassis_inset(deck), 0.0);
+
+        let bay = Feel::RUBBER.recipe(Part::Bay, Finish::Neutral);
+        let d = chassis_inset(bay);
+        assert!(d >= bay.border_w);
+        // Corner of the inset port `(d, d)` lies strictly inside `Bay`'s inner
+        // corner radius (`r - border_w = 9.0` centered at `(10.0, 10.0)`).
+        let r = bay.radius.top_left;
+        let r_in = r - bay.border_w;
+        let dist_sq = (r - d).powi(2) + (r - d).powi(2);
+        assert!(
+            dist_sq <= r_in * r_in,
+            "d={d} dist_sq={dist_sq} r_in^2={}",
+            r_in * r_in
+        );
     }
 
-    fn event(&mut self, cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
-        let Some(scroll) = cx.widget::<Scroll>() else {
-            return Handled::No;
+    #[test]
+    fn bar_geometry_scales_thumb_and_reserves_corner_when_both() {
+        let m = Feel::RUBBER.scroll_metrics();
+        let ext = ScrollExtent {
+            content: Size::new(200.0, 400.0),
+            viewport: Size::new(200.0, 100.0),
         };
-        let (state, axes) = (scroll.state, scroll.axes);
-        match *event {
-            Event::Wheel { delta, .. } => {
-                if delta == Point::ZERO {
-                    return Handled::No;
-                }
-                let dx = if axes.scrolls_x() && delta.x.is_finite() {
-                    delta.x
-                } else {
-                    0.0
-                };
-                let dy = if axes.scrolls_y() && delta.y.is_finite() {
-                    delta.y
-                } else {
-                    0.0
-                };
-                if dx == 0.0 && dy == 0.0 {
-                    return Handled::No;
-                }
-                let extent = ScrollState::extent(cx.lease(), state);
-                let max = max_offset(extent, axes);
-                let cur = ScrollState::get_offset(cx.lease(), state);
-                let clamped = clamp_offset(cur, max, axes);
-                let next = clamp_offset([clamped[0] - dx, clamped[1] - dy], max, axes);
-                if next == clamped {
-                    return Handled::No;
-                }
-                cx.lease().update(state, |st, marks| {
-                    st.offset.set(marks, next);
-                });
-                Handled::Yes
-            }
-            _ => Handled::No,
-        }
+        let g1 = bar_geometry(ext, BarAxis::Vertical, false, m).unwrap();
+        assert_eq!(g1.track, [192.0, 2.0, 198.0, 98.0]);
+        assert!((g1.thumb - 24.0).abs() < 1e-4);
+        assert!((g1.travel - 72.0).abs() < 1e-4);
+
+        // Doubling content halves proportional thumb when above min_thumb.
+        let tall_vp = ScrollExtent {
+            content: Size::new(200.0, 800.0),
+            viewport: Size::new(200.0, 200.0),
+        };
+        let double_tall = ScrollExtent {
+            content: Size::new(200.0, 1600.0),
+            viewport: Size::new(200.0, 200.0),
+        };
+        let ga = bar_geometry(tall_vp, BarAxis::Vertical, false, m).unwrap();
+        let gb = bar_geometry(double_tall, BarAxis::Vertical, false, m).unwrap();
+        assert!((ga.thumb - 2.0 * gb.thumb).abs() < 1e-3);
+
+        // No overflow or zero viewport returns None.
+        assert!(
+            bar_geometry(
+                ScrollExtent {
+                    content: Size::new(200.0, 100.0),
+                    viewport: Size::new(200.0, 100.0),
+                },
+                BarAxis::Vertical,
+                false,
+                m,
+            )
+            .is_none()
+        );
+        assert!(
+            bar_geometry(
+                ScrollExtent {
+                    content: Size::new(200.0, 400.0),
+                    viewport: Size::new(200.0, 0.0),
+                },
+                BarAxis::Vertical,
+                false,
+                m,
+            )
+            .is_none()
+        );
+
+        // When both axes show, tracks stop short of the bottom-right corner.
+        let both_ext = ScrollExtent {
+            content: Size::new(600.0, 600.0),
+            viewport: Size::new(200.0, 200.0),
+        };
+        let gv = bar_geometry(both_ext, BarAxis::Vertical, true, m).unwrap();
+        let gh = bar_geometry(both_ext, BarAxis::Horizontal, true, m).unwrap();
+        assert!(gv.track[3] <= gh.track[1]);
+        assert!(gh.track[2] <= gv.track[0]);
     }
 }

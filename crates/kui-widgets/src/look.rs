@@ -19,7 +19,7 @@ use kui_core::phase::{
 use kui_records::Paint;
 use kui_types::Color;
 
-use crate::feel::{FINISHES, Feel, Finish, Layout, PARTS, Part, Recipe};
+use crate::feel::{FINISHES, Feel, Finish, Layout, PARTS, Part, Recipe, ScrollMetrics};
 use crate::theme::{self, AccentBlock, ChromeBlock, Palette, Scheme, Token};
 use crate::themes::Themes;
 
@@ -56,6 +56,8 @@ kui_core::state! {
         paint: Box<[Local<RecipeRef>]>,
         /// Each part's layout, by `Part`.
         layout: Box<[Local<LayoutRef>]>,
+        /// Scrollbar track/thumb geometry metrics for this feel.
+        scroll: Local<ScrollMetrics>,
         /// The feel it holds now: no phase reads it.
         feel: Untracked<&'static Feel>,
     }
@@ -81,6 +83,12 @@ impl Scope {
         rd.local(&self.layout[part as usize]).0
     }
 
+    /// Scrollbar metrics for the held feel, read in `rd`'s lane: a feel switch
+    /// that changes them re-runs that lane.
+    pub fn scroll_metrics<'f, L: Lane>(&'f self, rd: &Rd<'f, L>) -> ScrollMetrics {
+        *rd.local(&self.scroll)
+    }
+
     /// The feel it holds, read outside the phases.
     pub fn feel(&self, lease: &Lease<'_>) -> &'static Feel {
         self.feel.get(lease)
@@ -100,6 +108,7 @@ impl Scope {
                 .iter()
                 .map(|&part| cx.local(LayoutRef(feel.recipe(part, Finish::Neutral).layout)))
                 .collect(),
+            scroll: cx.local(feel.scroll_metrics()),
             feel: Untracked::new(feel),
         }
     }
@@ -120,6 +129,7 @@ impl Scope {
         for (cell, &part) in self.layout.iter_mut().zip(&Part::ALL) {
             cell.set(marks, LayoutRef(feel.recipe(part, Finish::Neutral).layout));
         }
+        self.scroll.set(marks, feel.scroll_metrics());
         *self.feel.get_mut() = feel;
     }
 }
@@ -179,6 +189,17 @@ impl Look {
     #[inline]
     pub fn layout<L: Lane>(self, rd: &Rd<'_, L>, part: Part) -> &'static Layout {
         self.read(rd).layout(rd, part)
+    }
+
+    /// Scrollbar geometry metrics for the held feel, read in `rd`'s lane: a
+    /// feel switch that changes them re-runs that lane.
+    ///
+    /// Widgets read scrollbar metrics through this method rather than
+    /// [`Self::read`] so sealed looks can resolve statically without widget
+    /// edits.
+    #[inline]
+    pub fn scroll_metrics<L: Lane>(self, rd: &Rd<'_, L>) -> ScrollMetrics {
+        self.read(rd).scroll_metrics(rd)
     }
 
     /// The look of scope `scope` with the ambient blocks.

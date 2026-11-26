@@ -58,9 +58,10 @@ use kui_text::{
     DeclaredStyles, FontLibrary, GlyphKey, GlyphRasterizer, RasterFaces, RasterImage, StyleId,
     TextStyle,
 };
+use kui_widgets::theme::Srgb;
 use kui_widgets::{
-    Button, Component, Elevation, Feel, Label, Palette, Root, Scheme, Scroll, ScrollBody,
-    ScrollState, Theme, Toggle, Ui,
+    Button, Component, Elevation, Feel, Label, Palette, Root, Scheme, Scroll, ScrollPortBody,
+    ScrollState, Surface, Theme, Toggle, Token, Ui,
 };
 
 #[global_allocator]
@@ -522,13 +523,13 @@ fn find_scroll(phases: &Phases) -> NodeId {
     let nodes = phases.nodes();
     let mut stack = vec![phases.root()];
     while let Some(node) = stack.pop() {
-        if phases.body::<ScrollBody>(node).is_some() {
+        if phases.body::<ScrollPortBody>(node).is_some() {
             return node;
         }
         let kids: Vec<NodeId> = nodes.children(node).expect("mounted").iter().collect();
         stack.extend(kids.into_iter().rev());
     }
-    panic!("ScrollBody not mounted")
+    panic!("ScrollPortBody not mounted")
 }
 
 fn lane_visits(v: &kui_core::visits::Visits) -> [u64; 5] {
@@ -1178,39 +1179,30 @@ fn w2a_scroll_host_lines_pixels_and_momentum_through_core_window() {
         height: WINDOW_PTS.1,
         scale: 1.0,
     };
+    let mut scroll_st_slot = None;
     let mut core = CoreWindow::new(
         viewport,
         &WakeSlot::new(),
         cfg,
-        |_| {
-            Root::new(W2aScrollScreen {
-                scroll: None,
-                screen: None,
+        |cx| {
+            let themes = THEME.install(cx);
+            let scroll_st = cx.insert_state(ScrollState::new);
+            let screen_st = cx.insert_state(|cx| ScreenState {
+                mounted: cx.local(true),
+                clicks: cx.local(0),
+                checked: cx.local(false),
+            });
+            scroll_st_slot = Some(scroll_st);
+            themes.root(W2aScrollScreen {
+                scroll: Some(scroll_st),
+                screen: Some(screen_st),
                 style,
                 with_chrome: true,
             })
         },
         None,
     );
-    let scroll_st = {
-        let mut lease = core.lease();
-        let themes = THEME.install(&mut lease);
-        assert!(Root::<W2aScrollScreen>::set_look(&mut lease, themes.look()));
-        let scroll_st = lease.insert_state(ScrollState::new);
-        let screen_st = lease.insert_state(|cx| ScreenState {
-            mounted: cx.local(true),
-            clicks: cx.local(0),
-            checked: cx.local(false),
-        });
-        let root = lease.root();
-        let comp = &mut lease
-            .body_mut::<Root<W2aScrollScreen>>(root)
-            .unwrap()
-            .component;
-        comp.scroll = Some(scroll_st);
-        comp.screen = Some(screen_st);
-        scroll_st
-    };
+    let scroll_st = scroll_st_slot.expect("scroll state");
 
     let t0 = Instant::now();
     let instant_at = |ms: u64| t0 + Duration::from_millis(ms);
@@ -1275,4 +1267,387 @@ fn w2a_scroll_host_lines_pixels_and_momentum_through_core_window() {
         (after_momentum - (after_pixels + 14.5 + 9.25 + 4.5)).abs() < 1e-4,
         "trackpad pan + momentum must accumulate exact fractional points: {after_momentum}"
     );
+}
+
+// =============================================================================
+// W2a-sb headless GPU + oracle pixel proofs:
+// 3. thumb_draws_over_opaque_content (with scrollbar(false) control)
+// 4. thumb_does_not_scroll_or_clip (track stays fixed; thumb moves start -> end)
+// 7. R7: chassis(Bay) rim & corner pixels clear full-viewport opaque content
+// =============================================================================
+
+fn read_rgb_at(bgra: &[u8], width: u32, scale: f32, pt_x: f32, pt_y: f32) -> [u8; 3] {
+    let px = (pt_x * scale).floor() as u32;
+    let py = (pt_y * scale).floor() as u32;
+    let i = ((py * width + px) * 4) as usize;
+    [bgra[i + 2], bgra[i + 1], bgra[i]]
+}
+
+fn assert_rgb_near(actual: [u8; 3], expected: [u8; 3], tol: u8, label: &str) {
+    for c in 0..3 {
+        assert!(
+            actual[c].abs_diff(expected[c]) <= tol,
+            "{label}: actual={actual:?} expected={expected:?} (tol={tol})"
+        );
+    }
+}
+
+#[derive(PartialEq)]
+struct OpaqueBarScreen {
+    scroll: StateId<ScrollState>,
+    scrollbar: bool,
+}
+
+impl Component for OpaqueBarScreen {
+    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        ui.padding(
+            EdgeInsets {
+                top: 30.0,
+                left: 20.0,
+                right: 0.0,
+                bottom: 0.0,
+            },
+            |ui| {
+                ui.sized(SizedBox::fixed(Size::new(220.0, 140.0)), |ui| {
+                    ui.scroll(Scroll::new(self.scroll).scrollbar(self.scrollbar), |ui| {
+                        ui.sized(SizedBox::fixed(Size::new(220.0, 420.0)), |ui| {
+                            ui.surface(Surface::raised(), |_ui| {});
+                        });
+                    });
+                });
+            },
+        );
+    }
+}
+
+struct SimpleGpuRig {
+    shared: Arc<DeviceShared>,
+    phases: Phases,
+    pending: Pending,
+    delta: FrameDelta,
+    renderer: WindowRenderer,
+    target: RetainedTarget,
+    mirror: OracleMirror,
+    width: u32,
+    scale: f32,
+}
+
+impl SimpleGpuRig {
+    fn new<C: Component>(
+        scale: f32,
+        pts: (u32, u32),
+        theme: &Theme,
+        build: impl FnOnce(&mut kui_core::phase::Lease<'_>) -> C,
+    ) -> Self {
+        let shared = device();
+        let lib = fonts();
+        let declared = DeclaredStyles::new();
+        let cfg = Config {
+            nodes: 256,
+            rows: 64,
+            ..Config::default()
+        }
+        .with_text(TextConfig::new(Arc::clone(&lib), declared));
+        let width = (pts.0 as f32 * scale).round() as u32;
+        let height = (pts.1 as f32 * scale).round() as u32;
+        let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
+        unrooted.set_viewport(width, height, scale);
+        let root = {
+            let mut lease = unrooted.lease();
+            let themes = theme.install(&mut lease);
+            let component = build(&mut lease);
+            themes.root(component)
+        };
+        let mut phases = unrooted.root(root);
+        let mut renderer = WindowRenderer::new(
+            &shared,
+            WindowConfig {
+                max_quads: 512,
+                max_glyphs: 1_024,
+                max_rows: 64,
+                max_segments: 256,
+                max_runs: 512,
+                staging_region_bytes: 2 << 20,
+                scale,
+                ..WindowConfig::default()
+            },
+        );
+        let target = RetainedTarget::new(&shared, width, height);
+        let mut mirror = OracleMirror::new(&lib);
+        let mut delta = FrameDelta::with_capacity(DELTA_CAP);
+        let first = phases.frame(true, &mut delta);
+        assert_eq!(first.deferred, 0);
+        mirror.apply(&shared, &delta);
+        let apply = renderer.apply(&delta);
+        assert!(!apply.resync_requested);
+        let _ = renderer.render(&target);
+        Self {
+            shared,
+            phases,
+            pending: Pending::new(),
+            delta,
+            renderer,
+            target,
+            mirror,
+            width,
+            scale,
+        }
+    }
+
+    fn verify_and_read(&self, label: &str) -> Vec<u8> {
+        self.mirror.assert_oracle(
+            &self.shared,
+            &self.target,
+            self.scale,
+            OracleTolerance::SDF_EDGES,
+            label,
+        )
+    }
+
+    fn step_wheel(
+        &mut self,
+        dy: f32,
+    ) -> (kui_core::visits::Visits, kui_render::ApplyReport, Snapshot) {
+        self.delta.reset();
+        let before_v = self.phases.visits();
+        let before_a = Snapshot::now();
+        self.pending.push(Input::Move {
+            at: Point::new(100.0, 100.0),
+            stamp: Stamp::at(Instant::now()),
+        });
+        self.pending.push(Input::Wheel {
+            delta: Point::new(0.0, dy),
+            phase: WheelPhase::None,
+            stamp: Stamp::at(Instant::now()),
+        });
+        self.phases.dispatch(&mut self.pending, Instant::now());
+        let frame = self.phases.frame(false, &mut self.delta);
+        assert_eq!(frame.deferred, 0);
+        self.phases.rehover(Instant::now());
+        let allocs = Snapshot::now().since(before_a);
+        let visits = self.phases.visits().since(before_v);
+        self.mirror.apply(&self.shared, &self.delta);
+        let apply = self.renderer.apply(&self.delta);
+        assert!(!apply.resync_requested);
+        let _ = self.renderer.render(&self.target);
+        (visits, apply, allocs)
+    }
+}
+
+fn run_thumb_over_opaque_and_fixed_track(scale: f32) {
+    let thumb_rgb = Scheme::DARK_TITANIUM
+        .value(Token::ScrollThumb)
+        .expect("ScrollThumb")
+        .rgb;
+    let track_rgb = Scheme::DARK_TITANIUM
+        .value(Token::ScrollTrack)
+        .expect("ScrollTrack")
+        .rgb;
+    let surface_rgb = Scheme::DARK_TITANIUM
+        .value(Token::RaiseHi)
+        .expect("RaiseHi")
+        .rgb;
+    assert_ne!(thumb_rgb, surface_rgb);
+    assert_ne!(thumb_rgb, track_rgb);
+    assert_ne!(track_rgb, surface_rgb);
+
+    // Strip geometry inside viewport [20, 30, 240, 170] (220x140):
+    // RUBBER ScrollMetrics = { thickness: 6, inset: 2, min_thumb: 24 }.
+    // Track x = [20 + 212, 20 + 218] = [232, 238] (center x = 235).
+    // Track y = [30 + 2, 30 + 138] = [32, 168] (len = 136).
+    // Content 420 -> thumb = 136 * 140 / 420 = 45.333, travel = 90.667.
+    let strip_x = 235.0;
+    let top_y = 52.0; // strictly inside thumb at offset 0 (32..77.3), track at max offset
+    let bot_y = 148.0; // strictly inside track at offset 0, thumb at max offset (122.7..168)
+
+    let mut scroll_st_slot = None;
+    let mut rig = SimpleGpuRig::new(scale, (300, 220), &THEME, |lease| {
+        let st = lease.insert_state(ScrollState::new);
+        scroll_st_slot = Some(st);
+        OpaqueBarScreen {
+            scroll: st,
+            scrollbar: true,
+        }
+    });
+    let scroll_st = scroll_st_slot.unwrap();
+    let px0 = rig.verify_and_read("thumb_over_opaque_offset_0");
+
+    // Test 3 (foreground): thumb draws over the opaque Surface::raised().
+    assert_rgb_near(
+        read_rgb_at(&px0, rig.width, scale, strip_x, top_y),
+        thumb_rgb,
+        1,
+        "offset 0 top of strip must show ScrollThumb over opaque Surface",
+    );
+    // Test 4 (start): bottom of track shows ScrollTrack (not clipped, not scrolled).
+    assert_rgb_near(
+        read_rgb_at(&px0, rig.width, scale, strip_x, bot_y),
+        track_rgb,
+        1,
+        "offset 0 bottom of strip must show ScrollTrack",
+    );
+
+    // Control for Test 3: with scrollbar(false), the exact same pixel is RaiseHi!
+    let ctrl = SimpleGpuRig::new(scale, (300, 220), &THEME, |lease| {
+        let st = lease.insert_state(ScrollState::new);
+        OpaqueBarScreen {
+            scroll: st,
+            scrollbar: false,
+        }
+    });
+    let ctrl_px = ctrl.verify_and_read("thumb_over_opaque_control_off");
+    assert_rgb_near(
+        read_rgb_at(&ctrl_px, ctrl.width, scale, strip_x, top_y),
+        surface_rgb,
+        1,
+        "scrollbar(false) control must show opaque Surface::raised()",
+    );
+
+    // Test 4 (scroll to maximum offset = 280.0):
+    // Warm up one small wheel step, then scroll to bottom and check GPU metrics too.
+    let _ = rig.step_wheel(-20.0);
+    let (visits, apply, allocs) = rig.step_wheel(-400.0);
+    assert_eq!(
+        ScrollState::get_offset(&rig.phases.lease(), scroll_st),
+        [0.0, 280.0]
+    );
+    assert_eq!(lane_visits(&visits), [0, 0, 0, 0, 2]);
+    assert_eq!(rig.delta.rows().len(), 2);
+    assert_eq!(apply.record_bytes, 0);
+    assert_eq!(apply.row_bytes, 128, "2 rows x 64 B = 128 B uploaded");
+    assert_eq!(allocs.allocs(), 0);
+
+    let px_max = rig.verify_and_read("thumb_does_not_scroll_or_clip_max");
+    // Track did NOT scroll away or clip: top of strip now shows ScrollTrack,
+    // bottom of strip now shows ScrollThumb!
+    assert_rgb_near(
+        read_rgb_at(&px_max, rig.width, scale, strip_x, top_y),
+        track_rgb,
+        1,
+        "max offset top of strip must stay ScrollTrack (unscrolled & unclipped)",
+    );
+    assert_rgb_near(
+        read_rgb_at(&px_max, rig.width, scale, strip_x, bot_y),
+        thumb_rgb,
+        1,
+        "max offset bottom of strip must show ScrollThumb at track end",
+    );
+}
+
+#[test]
+fn w2a_scroll_thumb_draws_over_opaque_content_and_does_not_scroll_or_clip() {
+    run_thumb_over_opaque_and_fixed_track(1.0);
+    run_thumb_over_opaque_and_fixed_track(2.0);
+}
+
+const R7_CONTENT_RGB: [u8; 3] = [0x00, 0xee, 0x44];
+const R7_SCHEME: Scheme = Scheme::DARK_TITANIUM
+    .derive("r7 contrast deck")
+    .with(Token::Bg, Srgb::hex(0x00_ee_44));
+const R7_THEME: Theme = Theme::new(R7_SCHEME, Palette::PERSIMMON, Feel::RUBBER);
+
+#[derive(PartialEq)]
+struct R7BayScreen {
+    scroll: Option<StateId<ScrollState>>,
+    as_scroll: bool,
+}
+
+impl Component for R7BayScreen {
+    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        ui.padding(
+            EdgeInsets {
+                top: 30.0,
+                left: 20.0,
+                right: 0.0,
+                bottom: 0.0,
+            },
+            |ui| {
+                ui.sized(SizedBox::fixed(Size::new(200.0, 140.0)), |ui| {
+                    if self.as_scroll {
+                        let st = self.scroll.expect("scroll");
+                        ui.scroll(Scroll::new(st).chassis(Elevation::Bay), |ui| {
+                            // Full-viewport square Deck (CornerRadii::ZERO, bright green Token::Bg)
+                            // that would immediately bleed over the Bay rim & 10 pt rounded corners
+                            // if ScrollFrame did not inset ScrollPort by chassis_inset(Bay)!
+                            ui.sized(SizedBox::fixed(Size::new(200.0, 400.0)), |ui| {
+                                ui.surface(Surface::deck(), |_ui| {});
+                            });
+                        });
+                    } else {
+                        ui.surface(Surface::bay(), |_ui| {});
+                    }
+                });
+            },
+        );
+    }
+}
+
+fn run_r7_bay_rim_and_corners(scale: f32) {
+    // Reference: empty Bay surface at [20, 30, 220, 170].
+    let ref_rig = SimpleGpuRig::new(scale, (260, 200), &R7_THEME, |_| R7BayScreen {
+        scroll: None,
+        as_scroll: false,
+    });
+    let ref_px = ref_rig.verify_and_read("r7_empty_bay_ref");
+
+    // Subject: Scroll::chassis(Elevation::Bay) at [20, 30, 220, 170] with
+    // full-viewport bright-green Deck content.
+    let scroll_rig = SimpleGpuRig::new(scale, (260, 200), &R7_THEME, |lease| {
+        let st = lease.insert_state(ScrollState::new);
+        R7BayScreen {
+            scroll: Some(st),
+            as_scroll: true,
+        }
+    });
+    let scroll_px = scroll_rig.verify_and_read("r7_scroll_bay_full_content");
+
+    // 1. All 4 rim midpoints (0.5 pt inside outer box) belong to the Bay chassis,
+    //    NOT the bright green content.
+    for (name, pt) in [
+        ("top rim", (120.0, 30.0)),
+        ("bottom rim", (120.0, 169.0)),
+        ("left rim", (20.0, 100.0)),
+        ("right rim", (219.0, 100.0)),
+    ] {
+        let got = read_rgb_at(&scroll_px, scroll_rig.width, scale, pt.0, pt.1);
+        let exp = read_rgb_at(&ref_px, ref_rig.width, scale, pt.0, pt.1);
+        assert_eq!(got, exp, "R7 {name} at {pt:?} (scale={scale}) bled content");
+        assert_ne!(got, R7_CONTENT_RGB, "R7 {name} must not show content");
+    }
+
+    // 2. All 4 corner pixels outside the 10 pt rounded corner arc (1.5 pt from
+    //    outer corner — where a 1 pt-only rim inset would bleed content!) must
+    //    match the empty Bay reference pixel-for-pixel.
+    for (name, pt) in [
+        ("top-left outside corner", (21.5, 31.5)),
+        ("top-right outside corner", (218.5, 31.5)),
+        ("bottom-left outside corner", (21.5, 168.5)),
+        ("bottom-right outside corner", (218.5, 168.5)),
+    ] {
+        let got = read_rgb_at(&scroll_px, scroll_rig.width, scale, pt.0, pt.1);
+        let exp = read_rgb_at(&ref_px, ref_rig.width, scale, pt.0, pt.1);
+        assert_eq!(got, exp, "R7 {name} at {pt:?} (scale={scale}) bled content");
+        assert_ne!(got, R7_CONTENT_RGB, "R7 {name} must not show content");
+    }
+
+    // 3. Positive control: interior pixels inside the inset port [24, 34, 216, 166]
+    //    show the bright-green content colour!
+    for (name, pt) in [
+        ("interior corner", (26.0, 36.0)),
+        ("center", (120.0, 100.0)),
+    ] {
+        let got = read_rgb_at(&scroll_px, scroll_rig.width, scale, pt.0, pt.1);
+        assert_rgb_near(
+            got,
+            R7_CONTENT_RGB,
+            1,
+            &format!("R7 positive control {name}"),
+        );
+    }
+}
+
+#[test]
+fn w2a_scroll_chassis_bay_rim_and_corners_clear_full_viewport_content() {
+    run_r7_bay_rim_and_corners(1.0);
+    run_r7_bay_rim_and_corners(2.0);
 }
