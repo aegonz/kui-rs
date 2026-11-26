@@ -1550,8 +1550,9 @@ impl Phases {
             .then(|| self.tree.rects[node.index() as usize])
     }
 
-    /// `node`'s rect from the window's origin: a walk up its parents (for
-    /// tests).
+    /// `node`'s layout rect from the window's origin: a walk up its parents
+    /// (for tests). Excludes ancestor descendant hit-test translations set by
+    /// [`PropsCx::set_child_offset`].
     pub fn abs_rect(&self, node: NodeId) -> Option<[f32; 4]> {
         let mut rect = self.rect(node)?;
         for parent in self.tree.table.ancestors(node).skip(1) {
@@ -1563,7 +1564,8 @@ impl Phases {
     }
 
     /// `node`'s descendant hit-test offset set by [`PropsCx::set_child_offset`]
-    /// (`[0.0, 0.0]` when none or unmounted).
+    /// (`[0.0, 0.0]` when none or unmounted; for tests and hit-test
+    /// inspection).
     pub fn child_offset(&self, node: NodeId) -> [f32; 2] {
         if !self.tree.table.contains(node) {
             return [0.0, 0.0];
@@ -2436,7 +2438,6 @@ impl Phases {
                     .map(|node| (node.rows(), node.origin_row()))
                     .unwrap_or_default();
                 let idx = node.index() as usize;
-                let size = rect_size(&tree.rects[idx]);
                 body.props(
                     &Rd::new(rows, states, memos, prev, log, node),
                     &mut PropsCx {
@@ -2445,7 +2446,6 @@ impl Phases {
                         full,
                         own,
                         origin,
-                        size,
                         child_offset: &mut tree.child_offsets[idx],
                         offset_epoch: &mut tree.offset_epoch,
                     },
@@ -2656,11 +2656,9 @@ impl Phases {
             // A later round's Build unmounted it: no list names it. Its
             // slot's flag is left to a node mounted there (a mount resets
             // the entry), which has its own place in the list.
-            let Some(node_ref) = table.node(node) else {
+            let Some(parent) = table.node(node).map(NodeRef::parent) else {
                 continue;
             };
-            let parent = node_ref.parent();
-            let has_rows = !node_ref.rows().is_empty();
             let repaint = std::mem::take(&mut entries[index].repaint);
             let end = entries[index].committed.map(|_| rect_size(&rects[index]));
             if start.size == end && !(all && end.is_some()) {
@@ -2677,14 +2675,8 @@ impl Phases {
             resized.push(node);
             dirty(table, work, node, PLACE);
             dirty(table, work, node, PAINT);
-            if has_rows {
-                dirty(table, work, node, PROPS);
-            }
             if let Some(parent) = parent {
                 dirty(table, work, parent, PLACE);
-                if table.node(parent).is_some_and(|p| !p.rows().is_empty()) {
-                    dirty(table, work, parent, PROPS);
-                }
             }
         }
         if all {

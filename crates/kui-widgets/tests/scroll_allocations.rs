@@ -72,6 +72,7 @@ kui_core::state! {
     struct AppState {
         clicks: Local<u64>,
         checked: Local<bool>,
+        viewport_h: Local<f32>,
     }
 }
 
@@ -94,8 +95,10 @@ impl Component for ThousandRowScreen {
     fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
         let scroll = self.scroll.expect("scroll");
         let app = self.app.expect("app");
-        let checked = *rd.local(&rd.state(app).checked);
-        ui.sized(SizedBox::fixed(Size::new(280.0, 200.0)), |ui| {
+        let app_ref = rd.state(app);
+        let checked = *rd.local(&app_ref.checked);
+        let viewport_h = *rd.local(&app_ref.viewport_h);
+        ui.sized(SizedBox::fixed(Size::new(280.0, viewport_h)), |ui| {
             ui.scroll(Scroll::new(scroll).chassis(Elevation::Bay), |ui| {
                 ui.column(Flex::column(), |ui| {
                     ui.row(Flex::row().gap(8.0), |ui| {
@@ -163,6 +166,7 @@ struct Rig {
     delta: FrameDelta,
     pending: Pending,
     scroll: StateId<ScrollState>,
+    app: StateId<AppState>,
     themes: Themes,
     slate: SchemeId,
     teal: PaletteId,
@@ -188,8 +192,8 @@ impl Rig {
                 style,
             }),
         );
-        phases.set_viewport(320, 240, 2.0);
-        let (scroll, themes, slate, teal, alt) = {
+        phases.set_viewport(640, 560, 2.0);
+        let (scroll, app, themes, slate, teal, alt) = {
             let mut lease = phases.lease();
             let themes = THEME.install(&mut lease);
             assert!(Root::<ThousandRowScreen>::set_look(
@@ -203,6 +207,7 @@ impl Rig {
             let app = lease.insert_state(|cx| AppState {
                 clicks: cx.local(0),
                 checked: cx.local(false),
+                viewport_h: cx.local(200.0),
             });
             let root = lease.root();
             let comp = &mut lease
@@ -211,13 +216,14 @@ impl Rig {
                 .component;
             comp.scroll = Some(scroll);
             comp.app = Some(app);
-            (scroll, themes, slate, teal, alt)
+            (scroll, app, themes, slate, teal, alt)
         };
         Self {
             phases,
             delta: FrameDelta::with_capacity(CAP),
             pending: Pending::new(),
             scroll,
+            app,
             themes,
             slate,
             teal,
@@ -270,6 +276,14 @@ impl Rig {
             self.frame(false);
             self.themes
                 .set_feel(&mut self.phases.lease(), FeelId::INSTALLED);
+            self.frame(false);
+            self.phases
+                .lease()
+                .update(self.app, |m, marks| m.viewport_h.set(marks, 180.0));
+            self.frame(false);
+            self.phases
+                .lease()
+                .update(self.app, |m, marks| m.viewport_h.set(marks, 200.0));
             self.frame(false);
         }
     }
@@ -369,6 +383,18 @@ fn steady_1k_label_scroll_rehover_and_theme_switches_allocate_nothing() {
         rig.frame(false)
     });
     assert_eq!(allocs, 0, "warm feel switch allocated");
+
+    // Warm resize frame (Place queues ScrollState::extent -> Props rewrites row):
+    // 0 heap allocations once the typed Place queue is warm!
+    let (allocs, v) = allocations(|| {
+        rig.phases
+            .lease()
+            .update(rig.app, |m, marks| m.viewport_h.set(marks, 160.0));
+        rig.frame(false)
+    });
+    assert_eq!(allocs, 0, "warm scroll viewport resize allocated");
+    assert_eq!(v.lane(PROPS), 1, "warm resize ran Scroll Props");
+    assert_eq!(rig.delta.rows().len(), 1, "warm resize emitted 1 RowWrite");
 
     assert_eq!(rig.phases.paint_stats().over_reserve, 0);
     assert_eq!(rig.phases.paint_stats().chunk_moves, 0);

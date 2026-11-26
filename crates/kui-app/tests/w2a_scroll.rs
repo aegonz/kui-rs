@@ -870,6 +870,170 @@ fn w2a_scroll_1k_labels_bay_chassis_and_controls_at_1x_and_2x() {
     run_w2a_gpu_suite(2.0, true);
 }
 
+kui_core::state! {
+    struct CollapseState {
+        width: Local<f32>,
+        height: Local<f32>,
+    }
+}
+
+#[derive(PartialEq)]
+struct CollapseScrollScreen {
+    scroll: Option<StateId<ScrollState>>,
+    collapse: Option<StateId<CollapseState>>,
+    style: StyleId,
+}
+
+impl Component for CollapseScrollScreen {
+    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        let scroll = self.scroll.expect("scroll");
+        let c = rd.state(self.collapse.expect("collapse"));
+        let w = *rd.local(&c.width);
+        let h = *rd.local(&c.height);
+        ui.padding(
+            EdgeInsets {
+                top: 20.0,
+                left: 20.0,
+                right: 0.0,
+                bottom: 0.0,
+            },
+            |ui| {
+                ui.sized(SizedBox::fixed(Size::new(w, h)), |ui| {
+                    ui.scroll(Scroll::new(scroll), |ui| {
+                        ui.sized(SizedBox::fixed(Size::new(220.0, 280.0)), |ui| {
+                            ui.column(Flex::column().gap(8.0), |ui| {
+                                ui.add(Button::labeled("Bright CTA", self.style, ()).primary());
+                                ui.add(Label::text("Visible when expanded", self.style));
+                            });
+                        });
+                    });
+                });
+            },
+        );
+    }
+}
+
+fn run_zero_size_viewport_gpu(scale: f32) {
+    let shared = device();
+    let lib = fonts();
+    let mut declared = DeclaredStyles::new();
+    let style = declared.declare(&TextStyle::default().font_size(14.0).max_lines(1));
+    let cfg = Config {
+        nodes: 256,
+        rows: 64,
+        ..Config::default()
+    }
+    .with_text(TextConfig::new(Arc::clone(&lib), declared));
+    let width = (320.0 * scale).round() as u32;
+    let height = (220.0 * scale).round() as u32;
+    let mut phases = Phases::new(
+        cfg,
+        || {},
+        Root::new(CollapseScrollScreen {
+            scroll: None,
+            collapse: None,
+            style,
+        }),
+    );
+    phases.set_viewport(width, height, scale);
+    let collapse_st = {
+        let mut lease = phases.lease();
+        let themes = THEME.install(&mut lease);
+        assert!(Root::<CollapseScrollScreen>::set_look(
+            &mut lease,
+            themes.look()
+        ));
+        let scroll = lease.insert_state(ScrollState::new);
+        let collapse = lease.insert_state(|cx| CollapseState {
+            width: cx.local(220.0),
+            height: cx.local(0.0),
+        });
+        let root = lease.root();
+        let comp = &mut lease
+            .body_mut::<Root<CollapseScrollScreen>>(root)
+            .unwrap()
+            .component;
+        comp.scroll = Some(scroll);
+        comp.collapse = Some(collapse);
+        collapse
+    };
+
+    let mut renderer = WindowRenderer::new(
+        &shared,
+        WindowConfig {
+            max_quads: 512,
+            max_glyphs: 2_048,
+            max_rows: 64,
+            max_segments: 256,
+            max_runs: 512,
+            staging_region_bytes: 2 << 20,
+            scale,
+            ..WindowConfig::default()
+        },
+    );
+    let target = RetainedTarget::new(&shared, width, height);
+    let mut mirror = OracleMirror::new(&lib);
+    let mut delta = FrameDelta::with_capacity(DELTA_CAP);
+
+    let step = |phases: &mut Phases,
+                delta: &mut FrameDelta,
+                mirror: &mut OracleMirror,
+                renderer: &mut WindowRenderer,
+                full: bool| {
+        delta.reset();
+        let frame = phases.frame(full, delta);
+        assert_eq!(frame.deferred, 0);
+        mirror.apply(&shared, delta);
+        let apply = renderer.apply(delta);
+        assert!(!apply.resync_requested);
+        let _ = renderer.render(&target);
+    };
+
+    // 1. (220, 0) collapsed viewport draws 0 content pixels!
+    step(&mut phases, &mut delta, &mut mirror, &mut renderer, true);
+    let zero_height_px = target.read_pixels(&shared);
+    assert!(
+        zero_height_px.iter().all(|&b| b == 0),
+        "(220, 0) scroll at {scale}x drew leaked content pixels"
+    );
+
+    // 2. (0, 140) collapsed viewport draws 0 content pixels!
+    phases.lease().update(collapse_st, |m, marks| {
+        m.width.set(marks, 0.0);
+        m.height.set(marks, 140.0);
+    });
+    step(&mut phases, &mut delta, &mut mirror, &mut renderer, false);
+    let zero_width_px = target.read_pixels(&shared);
+    assert!(
+        zero_width_px.iter().all(|&b| b == 0),
+        "(0, 140) scroll at {scale}x drew leaked content pixels"
+    );
+
+    // 3. Resize to (220, 140): content draws and matches oracle!
+    phases.lease().update(collapse_st, |m, marks| {
+        m.width.set(marks, 220.0);
+        m.height.set(marks, 140.0);
+    });
+    step(&mut phases, &mut delta, &mut mirror, &mut renderer, false);
+    let restored = mirror.assert_oracle(
+        &shared,
+        &target,
+        scale,
+        OracleTolerance::SDF_EDGES,
+        "recovered_after_zero_viewport",
+    );
+    assert!(
+        restored.iter().any(|&b| b != 0),
+        "recovered (220, 140) scroll must draw visible content"
+    );
+}
+
+#[test]
+fn w2a_scroll_zero_size_viewport_draws_zero_pixels_and_recovers() {
+    run_zero_size_viewport_gpu(1.0);
+    run_zero_size_viewport_gpu(2.0);
+}
+
 fn step_core_build(core: &mut CoreWindow, frame_id: u64, now: Instant) -> bool {
     let period = Duration::from_nanos(8_333_333);
     let frame = FrameContext {

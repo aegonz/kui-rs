@@ -144,10 +144,7 @@ pub use label::{CellSource, DEFAULT_DYNAMIC_RESERVE, Label, LabelBody, LabelValu
 #[doc(hidden)]
 pub use label::{LabelCell, LabelSource};
 pub use look::{LayoutRef, Look, RecipeRef, Scope, Theme, Themed, WidgetInput, WidgetProps};
-pub use scroll::{
-    SCROLLBAR_INSET, SCROLLBAR_MIN_THUMB, SCROLLBAR_THICKNESS, Scroll, ScrollAxes, ScrollBody,
-    ScrollState,
-};
+pub use scroll::{Scroll, ScrollAxes, ScrollBody, ScrollExtent, ScrollState};
 pub use spacer::{Spacer, SpacerBody};
 pub use surface::{Elevation, Surface, SurfaceBody};
 pub use text::{InlineText, InlineTextFull, Text};
