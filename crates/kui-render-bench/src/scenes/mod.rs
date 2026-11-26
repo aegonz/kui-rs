@@ -17,6 +17,7 @@ pub mod fx;
 pub mod glyphs;
 pub mod lines;
 pub mod list;
+pub mod neumorphic;
 pub mod quads;
 pub mod quads_timed;
 pub mod rows;

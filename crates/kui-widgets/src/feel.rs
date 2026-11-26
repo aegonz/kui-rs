@@ -984,18 +984,30 @@ pub(crate) fn paint_part_styled(
 
 #[allow(clippy::inline_always)]
 #[inline(always)]
-fn paint_one_layer(
+fn paint_face(
     cx: &mut PaintCx<'_>,
     look: Look,
     recipe: &Recipe,
     st: &StateLook,
     rect: [f32; 4],
     radii: CornerRadii,
-    layer: &Layer,
+    fill: Fill,
 ) {
-    match *layer {
-        Layer::Outer(shade) => cx.outer_shadow(rect, radii, shade.shadow(look)),
-        Layer::Face(fill) => {
+    match fill {
+        Fill::Gradient { angle, from, to } if fidelity::GRADIENTS => {
+            let from = look.paint(from);
+            let to = look.paint(to);
+            if st.border == Token::Clear {
+                cx.fill_rrect_gradient(rect, radii, from, to, angle);
+            } else {
+                let border = Border {
+                    paint: look.paint(st.border),
+                    width: recipe.border_w,
+                };
+                cx.fill_rrect_gradient_bordered(rect, radii, from, to, angle, border);
+            }
+        }
+        fill => {
             let fill = look.paint(fidelity::face(fill));
             if st.border == Token::Clear {
                 cx.fill_rrect(rect, radii, fill);
@@ -1007,7 +1019,24 @@ fn paint_one_layer(
                 cx.fill_rrect_bordered(rect, radii, fill, border);
             }
         }
-        Layer::Inner(shade) => fidelity::inner(cx, look, recipe, rect, shade),
+    }
+}
+
+#[allow(clippy::inline_always)]
+#[inline(always)]
+fn paint_one_layer(
+    cx: &mut PaintCx<'_>,
+    look: Look,
+    recipe: &Recipe,
+    st: &StateLook,
+    rect: [f32; 4],
+    radii: CornerRadii,
+    layer: &Layer,
+) {
+    match *layer {
+        Layer::Outer(shade) => cx.outer_shadow(rect, radii, shade.shadow(look)),
+        Layer::Face(fill) => paint_face(cx, look, recipe, st, rect, radii, fill),
+        Layer::Inner(shade) => fidelity::inner(cx, look, recipe, st.border, rect, shade),
         Layer::Ring { grow, width, token } => {
             ring_at(cx, look, rect, radii, grow, width, token);
         }
@@ -1075,22 +1104,21 @@ fn ring_at(
     cx.stroke_rrect(rect, radii, border);
 }
 
-/// The renderer's fidelity: faces flat and no inner shadows until it
-/// draws gradients and inner shadows. Turning it on changes these two
-/// functions and no widget.
+/// The renderer's full-fidelity flags: inner shadows, linear gradients, and
+/// chassis motion are all live (`R2a-n` + `WM1`).
 pub mod fidelity {
+    use kui_core::paint::CornerRadii;
     use kui_core::phase::PaintCx;
 
     use super::{Fill, Recipe, Shade};
     use crate::look::Look;
     use crate::theme::Token;
 
-    /// Whether inner shadows are drawn: not yet.
-    pub const INNER_SHADOWS: bool = false;
+    /// Whether inner shadows (and `sigma == 0` bevel catchlights) are drawn (`R2a-n`).
+    pub const INNER_SHADOWS: bool = true;
 
-    /// Whether faces draw their gradients: not yet; a gradient is drawn
-    /// flat at its first stop.
-    pub const GRADIENTS: bool = false;
+    /// Whether faces draw their linear gradients (`R2a-n`).
+    pub const GRADIENTS: bool = true;
 
     /// Whether chassis motion transitions and press scale play (`WM1`).
     pub const MOTION: bool = true;
@@ -1102,21 +1130,44 @@ pub mod fidelity {
     /// play: gated off until R5 dirty-subtree row resolve (`w-design` ruling 10).
     pub const AMBIENT_PULSES: bool = false;
 
-    /// The token a face fills with.
+    /// The token a flat face (or gradient fallback) fills with.
     pub(crate) const fn face(fill: Fill) -> Token {
         match fill {
             Fill::Flat(token) | Fill::Gradient { from: token, .. } => token,
         }
     }
 
-    /// An inner shadow: none yet. Once the renderer draws them, it is
-    /// drawn in the face shrunk by the recipe's border.
-    pub(crate) const fn inner(
-        _cx: &mut PaintCx<'_>,
-        _look: Look,
-        _recipe: &Recipe,
-        _rect: [f32; 4],
-        _shade: Shade,
+    /// Draw an inner shadow clipped inside the face (shrunk by the recipe's
+    /// border when `border != Token::Clear` and `recipe.border_w > 0.0`).
+    #[inline]
+    pub(crate) fn inner(
+        cx: &mut PaintCx<'_>,
+        look: Look,
+        recipe: &Recipe,
+        border: Token,
+        [x0, y0, x1, y1]: [f32; 4],
+        shade: Shade,
     ) {
+        if !INNER_SHADOWS {
+            return;
+        }
+        let inset = if border != Token::Clear && recipe.border_w > 0.0 {
+            recipe.border_w
+        } else {
+            0.0
+        };
+        let rect = [x0 + inset, y0 + inset, x1 - inset, y1 - inset];
+        if !(rect[0] < rect[2] && rect[1] < rect[3]) {
+            return;
+        }
+        let r = recipe.radius;
+        let shrink = |v: f32| if v > 0.0 { (v - inset).max(0.0) } else { 0.0 };
+        let radii = CornerRadii {
+            top_left: shrink(r.top_left),
+            top_right: shrink(r.top_right),
+            bottom_right: shrink(r.bottom_right),
+            bottom_left: shrink(r.bottom_left),
+        };
+        cx.inset_shadow(rect, radii, shade.shadow(look));
     }
 }

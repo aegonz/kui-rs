@@ -1422,10 +1422,11 @@ fn run_thumb_over_opaque_and_fixed_track(scale: f32) {
         .value(Token::ScrollTrack)
         .expect("ScrollTrack")
         .rgb;
-    let surface_rgb = DARK_TITANIUM.value(Token::RaiseHi).expect("RaiseHi").rgb;
-    assert_ne!(thumb_rgb, surface_rgb);
+    let surface_hi = DARK_TITANIUM.value(Token::RaiseHi).expect("RaiseHi").rgb;
+    let surface_lo = DARK_TITANIUM.value(Token::RaiseLo).expect("RaiseLo").rgb;
+    assert_ne!(thumb_rgb, surface_hi);
     assert_ne!(thumb_rgb, track_rgb);
-    assert_ne!(track_rgb, surface_rgb);
+    assert_ne!(track_rgb, surface_hi);
 
     // Strip geometry inside viewport [20, 30, 240, 170] (220x140):
     // RUBBER ScrollMetrics = { thickness: 6, inset: 2, min_thumb: 24 }.
@@ -1463,7 +1464,8 @@ fn run_thumb_over_opaque_and_fixed_track(scale: f32) {
         "offset 0 bottom of strip must show ScrollTrack",
     );
 
-    // Control for Test 3: with scrollbar(false), the exact same pixel is RaiseHi!
+    // Control for Test 3: with scrollbar(false), the exact same pixel is inside
+    // Surface::raised()'s RaiseHi..RaiseLo linear gradient (and not thumb/track).
     let ctrl = SimpleGpuRig::new(scale, (300, 220), &THEME, |lease| {
         let st = lease.insert_state(ScrollState::new);
         OpaqueBarScreen {
@@ -1472,12 +1474,17 @@ fn run_thumb_over_opaque_and_fixed_track(scale: f32) {
         }
     });
     let ctrl_px = ctrl.verify_and_read("thumb_over_opaque_control_off");
-    assert_rgb_near(
-        read_rgb_at(&ctrl_px, ctrl.width, scale, strip_x, top_y),
-        surface_rgb,
-        1,
-        "scrollbar(false) control must show opaque Surface::raised()",
-    );
+    let ctrl_rgb = read_rgb_at(&ctrl_px, ctrl.width, scale, strip_x, top_y);
+    for c in 0..3 {
+        let lo = surface_lo[c].min(surface_hi[c]).saturating_sub(1);
+        let hi = surface_lo[c].max(surface_hi[c]).saturating_add(1);
+        assert!(
+            (lo..=hi).contains(&ctrl_rgb[c]),
+            "scrollbar(false) control must show opaque Surface::raised() gradient: actual={ctrl_rgb:?} range={surface_lo:?}..={surface_hi:?}"
+        );
+    }
+    assert_ne!(ctrl_rgb, thumb_rgb, "control must not show ScrollThumb");
+    assert_ne!(ctrl_rgb, track_rgb, "control must not show ScrollTrack");
 
     // Test 4 (scroll to maximum offset = 280.0):
     // Warm up one small wheel step, then scroll to bottom and check GPU metrics too.

@@ -13,16 +13,19 @@ use kui_core::paint::CornerRadii;
 use kui_records::FrameDelta;
 use kui_render::WindowConfig;
 use kui_theme_rubber::{DARK_TITANIUM, RUBBER, THEME};
-use kui_widgets::ab::{KEYS, ScrollKeysLoad, ThemeLoad, ThemeStep};
+use kui_widgets::ab::{KEYS, PRIMARY_KEYS, ScrollKeysLoad, ThemeLoad, ThemeStep};
 use kui_widgets::feel::{Feel, Finish, Part, Recipe};
 use kui_widgets::theme::{Scheme, Srgb, Token};
 
 use super::SceneGrid;
 use super::quads::{Phase, SCALE, TARGET};
 
-/// The quads a key draws at rest under Soft Rubber today (outer shadows
-/// and the face).
-const KEY_QUADS: usize = 3;
+/// The quads a Neutral key draws at rest under Soft Rubber at full fidelity
+/// (2 outer shadows, gradient face, and 2 inner shadows).
+const KEY_QUADS: usize = 5;
+/// The quads a Primary dome draws at rest under Soft Rubber at full fidelity
+/// (2 outer shadows, gradient face, and 1 inner highlight shadow).
+const PRIMARY_KEY_QUADS: usize = 4;
 
 static SWITCH_KEY: Recipe = Recipe {
     radius: CornerRadii::all(6.0),
@@ -85,7 +88,7 @@ impl SceneGrid for FeelSwitch {
     }
 
     fn records(&self) -> usize {
-        KEYS * KEY_QUADS
+        (KEYS - PRIMARY_KEYS) * KEY_QUADS + PRIMARY_KEYS * PRIMARY_KEY_QUADS
     }
 
     fn config(&self) -> WindowConfig {
@@ -147,7 +150,8 @@ impl SceneGrid for ScrollKeys {
     }
 
     fn records(&self) -> usize {
-        self.count * KEY_QUADS
+        let primary = self.count.div_ceil(KEYS / PRIMARY_KEYS);
+        (self.count - primary) * KEY_QUADS + primary * PRIMARY_KEY_QUADS
     }
 
     fn config(&self) -> WindowConfig {

@@ -35,6 +35,7 @@ use kui_render::{DeviceOptions, DeviceShared, RetainedTarget, WindowConfig, Wind
 
 use super::SceneGrid;
 use super::lines::LineGrid;
+use super::neumorphic::NeumorphicGrid;
 use super::quads::{self, GridSize, Phase, QuadGrid, QuadStyle};
 use crate::counters::Region;
 use crate::gpu::OpenError;
@@ -80,6 +81,16 @@ pub static SCENES: &[SceneEntry] = &[
         name: "lines/50k/tick",
         about: "50,000 chart-grid lines, 100 single-line rewrites a frame",
         open: |cx| open_grid(cx, Box::new(LineGrid::new()), Phase::Tick),
+    },
+    SceneEntry {
+        name: "neumorphic/1k/static",
+        about: "1,000 full-fidelity neumorphic cards (5,000 quads: outer, gradient, inset, bevel), empty delta",
+        open: |cx| open_grid(cx, Box::new(NeumorphicGrid::new()), Phase::Static),
+    },
+    SceneEntry {
+        name: "neumorphic/1k/tick",
+        about: "1,000 full-fidelity neumorphic cards (5,000 quads), 100 card rewrites a frame",
+        open: |cx| open_grid(cx, Box::new(NeumorphicGrid::new()), Phase::Tick),
     },
 ];
 
