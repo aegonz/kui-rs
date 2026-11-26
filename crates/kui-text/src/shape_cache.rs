@@ -93,6 +93,75 @@ const fn next_generation(generation: NonZeroU32) -> NonZeroU32 {
     }
 }
 
+/// Fast byte-slice equality that handles `0..=16` bytes inline (avoiding any
+/// function call or dynamic `bcmp`/`memcmp` PLT stub on prices and short UI
+/// labels, checking the tail word first so ticking digits like `"100.00"` vs
+/// `"100.01"` reject on the very first load) and delegates longer slices to
+/// [`bytes_eq_long`].
+#[allow(clippy::inline_always)]
+#[inline(always)]
+fn bytes_eq_fast(a: &[u8], b: &[u8]) -> bool {
+    let len = a.len();
+    if len != b.len() {
+        return false;
+    }
+    if len <= 16 {
+        if len >= 8 {
+            let tail = len - 8;
+            let a_tail = u64::from_ne_bytes([
+                a[tail],
+                a[tail + 1],
+                a[tail + 2],
+                a[tail + 3],
+                a[tail + 4],
+                a[tail + 5],
+                a[tail + 6],
+                a[tail + 7],
+            ]);
+            let b_tail = u64::from_ne_bytes([
+                b[tail],
+                b[tail + 1],
+                b[tail + 2],
+                b[tail + 3],
+                b[tail + 4],
+                b[tail + 5],
+                b[tail + 6],
+                b[tail + 7],
+            ]);
+            if a_tail != b_tail {
+                return false;
+            }
+            let a_head = u64::from_ne_bytes([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]]);
+            let b_head = u64::from_ne_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+            return a_head == b_head;
+        }
+        if len >= 4 {
+            let tail = len - 4;
+            let a_tail = u32::from_ne_bytes([a[tail], a[tail + 1], a[tail + 2], a[tail + 3]]);
+            let b_tail = u32::from_ne_bytes([b[tail], b[tail + 1], b[tail + 2], b[tail + 3]]);
+            if a_tail != b_tail {
+                return false;
+            }
+            let a_head = u32::from_ne_bytes([a[0], a[1], a[2], a[3]]);
+            let b_head = u32::from_ne_bytes([b[0], b[1], b[2], b[3]]);
+            return a_head == b_head;
+        }
+        if len == 0 {
+            return true;
+        }
+        let mid = len >> 1;
+        return a[len - 1] == b[len - 1] && a[0] == b[0] && a[mid] == b[mid];
+    }
+    bytes_eq_long(a, b)
+}
+
+/// Out-of-line byte-slice equality for equal-length slices longer than 16 bytes.
+#[inline(never)]
+fn bytes_eq_long(a: &[u8], b: &[u8]) -> bool {
+    let len = a.len();
+    a[len - 1] == b[len - 1] && a[0] == b[0] && a == b
+}
+
 struct CacheEntry {
     key: TextKey,
     /// The shaped string: the key holds only its hash, so every hit
@@ -581,6 +650,14 @@ pub(crate) struct ShapeCache {
     evictions: u64,
     /// Frames whose texts outnumbered the cache ([`Self::crowded_frames`]).
     crowded_frames: u64,
+    /// Test-only counter of validated [`ShapeHandle`] fast-path hits
+    /// ([`Self::get_validated`]). Compiled out of production release builds.
+    #[cfg(any(test, feature = "testing"))]
+    handle_hits: u64,
+    /// Test-only counter of hash-table probes in [`Self::find`]. Compiled out
+    /// of production release builds.
+    #[cfg(any(test, feature = "testing"))]
+    table_probes: std::cell::Cell<u64>,
     /// Test-only counter of 8-byte word steps taken by victim scans.
     #[cfg(test)]
     scan_word_steps: std::cell::Cell<u64>,
@@ -635,9 +712,25 @@ impl ShapeCache {
             stale_hit: 0,
             evictions: 0,
             crowded_frames: 0,
+            #[cfg(any(test, feature = "testing"))]
+            handle_hits: 0,
+            #[cfg(any(test, feature = "testing"))]
+            table_probes: std::cell::Cell::new(0),
             #[cfg(test)]
             scan_word_steps: std::cell::Cell::new(0),
         }
+    }
+
+    /// Validated [`ShapeHandle`] hits served by [`Self::get_validated`].
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) const fn handle_hits(&self) -> u64 {
+        self.handle_hits
+    }
+
+    /// Hash-table probes executed by [`Self::find`].
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn table_probes(&self) -> u64 {
+        self.table_probes.get()
     }
 
     /// Shapes the cache dropped to make room.
@@ -753,9 +846,16 @@ impl ShapeCache {
     /// array on the `Unbounded` probe whenever its tier is below the shape's,
     /// and falls straight into `find_bounded` with the same table pointers.
     pub(crate) fn find(&self, key: TextKey, content: &str, style: &TextStyle) -> Option<Slot> {
+        #[cfg(any(test, feature = "testing"))]
+        self.table_probes
+            .set(self.table_probes.get().wrapping_add(1));
         let WidthKey::Px(px) = key.width() else {
             let slot = self.slot_of_unbounded(key)?;
-            return (&*self.entries[slot as usize].content == content).then_some(Slot(slot));
+            return bytes_eq_fast(
+                self.entries[slot as usize].content.as_bytes(),
+                content.as_bytes(),
+            )
+            .then_some(Slot(slot));
         };
         let unbounded = key.with_width(WidthKey::Unbounded);
         let entries = &self.entries;
@@ -765,7 +865,7 @@ impl ShapeCache {
             let slot = u32::from(bucket.slot);
             let entry = &entries[slot as usize];
             if (bucket.fit != Bucket::FIT_ASK || Self::check_fit_ask(&entry.shaped, style, px))
-                && &*entry.content == content
+                && bytes_eq_fast(entry.content.as_bytes(), content.as_bytes())
             {
                 return Some(Slot(slot));
             }
@@ -778,7 +878,11 @@ impl ShapeCache {
                 })?
                 .slot,
         );
-        (&*entries[slot as usize].content == content).then_some(Slot(slot))
+        bytes_eq_fast(
+            entries[slot as usize].content.as_bytes(),
+            content.as_bytes(),
+        )
+        .then_some(Slot(slot))
     }
 
     /// The shape in `slot`, its entry marked hit this frame.
@@ -832,24 +936,33 @@ impl ShapeCache {
         if entry.generation != handle.generation {
             return false;
         }
+        // Check content bytes before style prefix and width fit so ticking
+        // labels whose text changed exit in a single word compare without
+        // touching style words or `may_serve`.
+        if !bytes_eq_fast(entry.content.as_bytes(), content.as_bytes()) {
+            return false;
+        }
         let content_len = u32::try_from(content.len()).unwrap_or(u32::MAX);
         if !entry.key.matches_prefix(prefix, content_len) {
             return false;
         }
-        let width_ok = match req_width {
+        match req_width {
             WidthKey::Unbounded => entry.key.width() == WidthKey::Unbounded,
             WidthKey::Px(px) => {
                 entry.key.width() == WidthKey::Px(px)
                     || (entry.key.width() == WidthKey::Unbounded && entry.may_serve(px, style))
             }
-        };
-        width_ok && &*entry.content == content
+        }
     }
 
     /// Return the shape for a `handle` just validated by [`Self::matches_handle`],
     /// marking its slot hit in the frame clock.
     #[inline]
     pub(crate) fn get_validated(&mut self, handle: ShapeHandle) -> &Arc<ShapedText> {
+        #[cfg(any(test, feature = "testing"))]
+        {
+            self.handle_hits = self.handle_hits.wrapping_add(1);
+        }
         let slot = usize::from(handle.slot);
         self.visit(u32::from(handle.slot));
         &self.entries[slot].shaped
@@ -3353,5 +3466,24 @@ mod tests {
         let (new_h0, _) = max_cache.handle_and_shaped(evicted_slot);
         assert_ne!(new_h0, old_h0);
         assert!(max_cache.matches_handle(new_h0, &prefix, WidthKey::Unbounded, "overflow", &style));
+    }
+
+    #[test]
+    fn bytes_eq_fast_matches_slice_eq_across_all_lengths_and_positions() {
+        assert!(bytes_eq_fast(b"", b""));
+        assert!(!bytes_eq_fast(b"", b"a"));
+        for len in 1..=32 {
+            let base: Vec<u8> = (0..len).map(|i| b'a' + (i as u8 % 26)).collect();
+            assert!(bytes_eq_fast(&base, &base), "equal len={len}");
+            assert!(!bytes_eq_fast(&base, &base[..len - 1]), "shorter len={len}");
+            for pos in 0..len {
+                let mut mutated = base.clone();
+                mutated[pos] ^= 0x01;
+                assert!(
+                    !bytes_eq_fast(&base, &mutated),
+                    "single-bit flip at pos={pos} of len={len}"
+                );
+            }
+        }
     }
 }

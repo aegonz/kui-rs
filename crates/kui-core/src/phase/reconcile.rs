@@ -367,6 +367,7 @@ impl BuildCx<'_> {
             edges: &mut *self.edges,
             visits: &mut *self.visits,
             gone: &mut *self.gone,
+            text: self.text.as_deref_mut(),
             building: self.node,
             parent,
             prev: None,
@@ -399,6 +400,7 @@ pub struct Kids<'k> {
     edges: &'k mut Edges,
     visits: &'k mut Visits,
     gone: &'k mut Vec<NodeId>,
+    text: Option<&'k mut super::text::WindowText>,
     /// The node whose Build runs: its body is out of the tree.
     building: NodeId,
     parent: NodeId,
@@ -591,6 +593,7 @@ impl Kids<'_> {
             edges: &mut *self.edges,
             visits: &mut *self.visits,
             gone: &mut *self.gone,
+            text: self.text.as_deref_mut(),
             building: self.building,
             parent: child,
             prev: None,
@@ -749,7 +752,14 @@ impl Kids<'_> {
             }
         };
         self.tree
-            .unmount(self.edges, self.visits, self.gone, node, report)
+            .unmount(
+                self.edges,
+                self.visits,
+                self.gone,
+                self.text.as_deref_mut(),
+                node,
+                report,
+            )
             .expect("a mounted child unmounts");
     }
 }

@@ -24,11 +24,13 @@ use std::sync::Arc;
 
 use kui_text::{
     ALPHABET, DeclaredStyles, FontLibrary, GlyphKey, GlyphPlace, GlyphRasterizer, NumericFace,
-    PrewarmReport, RasterImage, StyleId, TextEngine, TextShaping, TextStyle,
+    PrewarmReport, RasterImage, ShapeHandle, ShapedText, StyleId, TextEngine, TextShaping,
+    TextStyle,
 };
 
 use super::{Config, Lease, MeasureCx, PaintCx, Phases};
 use crate::layout::Size;
+use crate::node::NodeId;
 use crate::numeric::MAX_NUM_BYTES;
 use crate::paint::SlotStats;
 use crate::paint::slots::LocalSlots;
@@ -73,34 +75,102 @@ const SNAP_PITCH_BELOW_SCALE: f32 = 1.5;
 /// Device-pixel font-size ceiling for 1x integer digit pitch (matching F-305).
 const SNAP_PITCH_MAX_PX: f32 = 24.0;
 
+/// Inline retained [`ShapeHandle`] slots stored per node.
+///
+/// Covers single-text labels (slot `0`) and dual-text nodes such as title +
+/// subtitle or label + value (slots `0` and `1`) keyed by per-node call
+/// ordinal (reset at the start of each Measure and Paint run). Calls past
+/// `INLINE_NODE_SHAPES` bypass directly to [`TextEngine::shape`] without
+/// thrashing the inline slots.
+pub(super) const INLINE_NODE_SHAPES: usize = 2;
+
+/// Consecutive handle misses on an inline text slot before bypassing directly
+/// to [`TextEngine::shape`].
+///
+/// Triggered only by slots whose input changes on every call without an
+/// intervening handle hit (such as measure-only ticking labels in
+/// `core/layout_text_1k`, or nodes whose Measure and Paint request incompatible
+/// widths). A ticking painter that measures and paints the same string resets
+/// its counter inline on Paint's hit (`0 -> 1 -> 0`) and stays on the retained
+/// handle path with zero cold calls. Once bypassed, committing calls wrap the
+/// `u8` counter naturally back to `0` every `256` calls (`252` bypassed calls)
+/// so a node that stops ticking automatically re-seeds its [`ShapeHandle`].
+pub(super) const VOLATILE_SHAPE_THRESHOLD: u8 = 4;
+
+/// Per-node retained [`ShapeHandle`] hints for up to [`INLINE_NODE_SHAPES`]
+/// text calls per node (`20` bytes: two 8-byte niche-packed
+/// `Option<ShapeHandle>` slots + two 1-byte per-slot miss/bypass counters,
+/// 4-byte aligned).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct NodeShape {
+    pub(crate) handles: [Option<ShapeHandle>; INLINE_NODE_SHAPES],
+    pub(crate) misses: [u8; INLINE_NODE_SHAPES],
+}
+
+const _: () = assert!(
+    size_of::<NodeShape>() == 20,
+    "NodeShape holds two Option<ShapeHandle> slots plus two u8 miss counters (20 bytes)"
+);
+
+/// How [`shape_for_node`] updates a node's retained [`ShapeHandle`] slot.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum HandlePolicy {
+    /// Normal committing Measure or Paint: store whenever the handle changed.
+    Commit,
+    /// Dry Measure query: seed an empty slot only, never overwriting a
+    /// committed handle.
+    DrySeed,
+    /// Read-only Paint recheck (`recheck_paint`): never write to `node_shapes`.
+    ReadOnly,
+}
+
 /// A window's text engine, its per-window glyph slot cache, reusable format
-/// scratch, cached numeric ink envelopes, and what preparing the engine cost.
+/// scratch, per-node retained [`ShapeHandle`] table, cached numeric ink
+/// envelopes, and what preparing the engine cost.
 pub(crate) struct WindowText {
     pub(crate) engine: TextEngine,
     pub(crate) slots: LocalSlots,
     pub(crate) scratch: String,
+    /// Per-node retained [`ShapeHandle`] hints indexed by `NodeId::index()`,
+    /// pre-sized to `config.nodes` so steady frames allocate zero bytes.
+    pub(crate) node_shapes: Vec<NodeShape>,
     fonts: Arc<FontLibrary>,
     numeric_ink: Vec<NumericInkEntry>,
     prewarm: PrewarmReport,
 }
 
 impl WindowText {
-    /// The engine `config` describes, prepared on the calling thread.
-    pub(super) fn new(config: &TextConfig) -> Self {
+    /// The engine `config` describes, prepared on the calling thread, with
+    /// per-node handle slots pre-sized for `nodes` nodes.
+    pub(super) fn new(config: &TextConfig, nodes: usize) -> Self {
         let (engine, prewarm) = TextEngine::prepared(&config.fonts, &config.styles);
         Self {
             engine,
             slots: LocalSlots::new(),
             scratch: String::with_capacity(256),
+            node_shapes: vec![NodeShape::default(); nodes],
             fonts: Arc::clone(&config.fonts),
             numeric_ink: Vec::new(),
             prewarm,
         }
     }
 
-    /// The engine, for Measure's text verbs.
-    pub(super) const fn engine_mut(&mut self) -> &mut TextEngine {
-        &mut self.engine
+    /// Cached [`ShapeHandle`] hints stored for `node`'s inline slots.
+    #[inline]
+    pub(super) fn node_shapes_of(&self, node: NodeId) -> [Option<ShapeHandle>; INLINE_NODE_SHAPES] {
+        self.node_shapes
+            .get(node.index() as usize)
+            .map_or([None; INLINE_NODE_SHAPES], |entry| entry.handles)
+    }
+
+    /// Clear retained handles for unmounted nodes so recycled slots never
+    /// inherit an old occupant's handles.
+    pub(super) fn on_unmount(&mut self, gone: &[NodeId]) {
+        for &node in gone {
+            if let Some(slot) = self.node_shapes.get_mut(node.index() as usize) {
+                *slot = NodeShape::default();
+            }
+        }
     }
 
     /// Start a frame for the engine's shape cache
@@ -155,6 +225,105 @@ impl WindowText {
         });
         envelope
     }
+}
+
+/// Look up or shape `(text, style, max_px, scale)` for node slot `idx` at
+/// per-node call `ordinal`, reusing its retained [`ShapeHandle`] (no hash, no
+/// probe, one byte compare on a hit) for ordinals `< INLINE_NODE_SHAPES` and
+/// bypassing directly to [`TextEngine::shape`] past that.
+///
+/// Shared by both Measure and Paint (borrowing only `engine` and `node_shapes`
+/// so Paint retains disjoint access to `slots`).
+#[allow(clippy::inline_always, clippy::too_many_arguments)]
+#[inline(always)]
+pub(super) fn shape_for_node<'a>(
+    engine: &'a mut TextEngine,
+    node_shapes: &mut Vec<NodeShape>,
+    idx: usize,
+    text_call: &mut u8,
+    policy: HandlePolicy,
+    text: &str,
+    style: StyleId,
+    max_px: Option<u32>,
+    scale: f32,
+) -> Option<&'a ShapedText> {
+    let slot = usize::from(*text_call);
+    if slot >= INLINE_NODE_SHAPES {
+        return engine.shape(text, style, max_px, scale).map(Arc::as_ref);
+    }
+    *text_call += 1;
+    if let Some(entry) = node_shapes.get_mut(idx) {
+        let misses = &mut entry.misses[slot];
+        if *misses >= VOLATILE_SHAPE_THRESHOLD {
+            if policy == HandlePolicy::Commit {
+                *misses = misses.wrapping_add(1);
+            }
+            return engine.shape(text, style, max_px, scale).map(Arc::as_ref);
+        }
+        let dst = &mut entry.handles[slot];
+        let prev = *dst;
+        let (handle, shaped) = engine.shape_with_handle(text, style, max_px, scale, prev)?;
+        if prev == Some(handle) {
+            if policy != HandlePolicy::ReadOnly && *misses != 0 {
+                *misses = 0;
+            }
+        } else {
+            match policy {
+                HandlePolicy::Commit => {
+                    let next = *misses + 1;
+                    if next >= VOLATILE_SHAPE_THRESHOLD {
+                        *dst = None;
+                        *misses = VOLATILE_SHAPE_THRESHOLD;
+                    } else {
+                        *dst = Some(handle);
+                        *misses = next;
+                    }
+                }
+                HandlePolicy::DrySeed => {
+                    if prev.is_none() {
+                        *dst = Some(handle);
+                    }
+                }
+                HandlePolicy::ReadOnly => {}
+            }
+        }
+        return Some(shaped);
+    }
+    shape_for_node_grow(
+        engine,
+        node_shapes,
+        idx,
+        slot,
+        policy,
+        text,
+        style,
+        max_px,
+        scale,
+    )
+}
+
+/// Out-of-line fallback when the tree grew past `Config::nodes` and
+/// `node_shapes` needs resizing before storing a handle.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn shape_for_node_grow<'a>(
+    engine: &'a mut TextEngine,
+    node_shapes: &mut Vec<NodeShape>,
+    idx: usize,
+    slot: usize,
+    policy: HandlePolicy,
+    text: &str,
+    style: StyleId,
+    max_px: Option<u32>,
+    scale: f32,
+) -> Option<&'a ShapedText> {
+    let (handle, shaped) = engine.shape_with_handle(text, style, max_px, scale, None)?;
+    if policy != HandlePolicy::ReadOnly {
+        node_shapes.resize(idx + 1, NodeShape::default());
+        node_shapes[idx].handles[slot] = Some(handle);
+    }
+    Some(shaped)
 }
 
 /// Measure the exact rasterized ink envelope `[left, top, right, bottom]`
@@ -331,19 +500,37 @@ impl TextSize {
 /// (ellipsis text cut to nothing, a newline alone, a blank first line with
 /// the rest past `max_lines`), in place of the half line height cosmic
 /// gives an empty line, so a label that turns empty keeps its row.
-#[allow(clippy::inline_always)]
+#[allow(clippy::inline_always, clippy::too_many_arguments)]
 #[inline(always)]
 pub(super) fn measure(
-    engine: &mut TextEngine,
+    wt: &mut WindowText,
+    node: NodeId,
+    text_call: &mut u8,
+    policy: HandlePolicy,
     text: &str,
     style: StyleId,
     max_px: Option<u32>,
     scale: f32,
 ) -> Option<TextSize> {
     if text.is_empty() {
-        return measure_empty(engine, style, scale);
+        return measure_empty(&mut wt.engine, style, scale);
     }
-    let shape = engine.shape(text, style, max_px, scale)?;
+    let WindowText {
+        engine,
+        node_shapes,
+        ..
+    } = wt;
+    let shape = shape_for_node(
+        engine,
+        node_shapes,
+        node.index() as usize,
+        text_call,
+        policy,
+        text,
+        style,
+        max_px,
+        scale,
+    )?;
     let size = shape.size();
     let (width, height) = (size.width, size.height);
     let (first, last) = (shape.first_baseline(), shape.last_baseline());
@@ -411,15 +598,19 @@ fn measure_glyphless(
 /// Kept out of line so `[GlyphPlace; MAX_NUM_BYTES]` never bloats recursive
 /// `Measure` stack frames.
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn measure_numeric(
-    engine: &mut TextEngine,
+    wt: &mut WindowText,
+    node: NodeId,
+    text_call: &mut u8,
+    policy: HandlePolicy,
     text: &str,
     style: StyleId,
     scale: f32,
 ) -> Option<TextSize> {
-    let (text_style, table) = resolve_numeric(engine, style)?;
+    let (text_style, table) = resolve_numeric(&mut wt.engine, style)?;
     if text.is_empty() {
-        let line = engine.line_box(style, scale)?;
+        let line = wt.engine.line_box(style, scale)?;
         let row = line.baseline.trunc() / scale;
         return Some(TextSize {
             size: Size::new(0.0, line.height / scale),
@@ -441,7 +632,7 @@ pub(super) fn measure_numeric(
             });
         }
     }
-    measure(engine, text, style, None, scale)
+    measure(wt, node, text_call, policy, text, style, None, scale)
 }
 
 impl Phases {
@@ -487,6 +678,27 @@ impl Phases {
     /// The window's text engine, mutable: see [`Self::text`].
     pub fn text_mut(&mut self) -> Option<&mut TextEngine> {
         self.text.as_mut().map(|text| &mut text.engine)
+    }
+
+    /// First retained [`ShapeHandle`] hint stored for `node`'s slot after
+    /// Measure or Paint, when [`Config::text`] is set and `node` is mounted.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn node_shape_handle(&self, node: NodeId) -> Option<ShapeHandle> {
+        self.node_shape_handles(node)[0]
+    }
+
+    /// Both inline retained [`ShapeHandle`] hints stored for `node` after
+    /// Measure or Paint, when [`Config::text`] is set and `node` is mounted.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn node_shape_handles(&self, node: NodeId) -> [Option<ShapeHandle>; 2] {
+        if !self.tree.table.contains(node) {
+            return [None; 2];
+        }
+        self.text
+            .as_deref()
+            .map_or([None; 2], |wt| wt.node_shapes_of(node))
     }
 
     /// What prewarming the window's engine cost, in [`Phases::new`].
@@ -541,7 +753,7 @@ impl MeasureCx<'_> {
     /// is set and `id` is known.
     #[must_use]
     pub fn text_style(&self, id: StyleId) -> Option<&TextStyle> {
-        self.nest.text.as_deref()?.text_style(id)
+        self.nest.text.as_deref()?.engine.text_style(id)
     }
 }
 

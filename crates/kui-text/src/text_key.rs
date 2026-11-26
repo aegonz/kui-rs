@@ -295,7 +295,17 @@ impl StyleKeyPrefix {
         max_width_px: Option<u32>,
         bounds_width: bool,
     ) -> TextKey {
-        let width = WidthKey::for_px_bounded(bounds_width, max_width_px);
+        self.key_with_width(
+            content,
+            WidthKey::for_px_bounded(bounds_width, max_width_px),
+        )
+    }
+
+    /// Build the [`TextKey`] for `content` and a precomputed [`WidthKey`]
+    /// using this precomputed style prefix.
+    #[inline]
+    #[must_use]
+    pub(crate) fn key_with_width(&self, content: &str, width: WidthKey) -> TextKey {
         let content_len = u32::try_from(content.len()).unwrap_or(u32::MAX);
         let sized = u64::from(content_len) | (u64::from(self.font_size_bits) << 32);
         let mut base_hasher = self.hasher.clone();
