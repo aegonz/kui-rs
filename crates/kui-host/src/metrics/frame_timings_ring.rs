@@ -2,8 +2,8 @@
 //!
 //! One record per frame the window loop ends, in the order it ends them,
 //! which is `frame_id` order. Storage is allocated once in
-//! [`FrameTimingsRing::new`]; `commit` and `amend_presented` never
-//! allocate, and [`FrameTimingsRing::latest`] reserves its output before
+//! [`FrameTimingsRing::new`]; `commit`, `amend_presented`, and `amend_gpu`
+//! never allocate, and [`FrameTimingsRing::latest`] reserves its output before
 //! taking the lock.
 
 use kui_frame::timings::{DrawableReading, FrameTimings};
@@ -72,6 +72,28 @@ impl FrameTimingsRing {
             let index = ((state.committed - back) % capacity) as usize;
             if state.records[index].frame_id == frame_id {
                 state.records[index].apply_drawable_reading(reading);
+                return Some(state.records[index]);
+            }
+        }
+        None
+    }
+
+    /// Record the measured GPU completion cost `gpu_cost_ns` on the newest
+    /// record with `frame_id`, searching at most 32 records back
+    /// (`AMEND_SCAN`). Returns a copy of the amended record, or `None` when
+    /// no record matched.
+    ///
+    /// GPU completion arrives on a later frame's present (1–4 frames after
+    /// commit); until then, and off Metal, [`FrameTimings::gpu_cost_ns`] stays
+    /// `None`.
+    pub fn amend_gpu(&self, frame_id: u64, gpu_cost_ns: u64) -> Option<FrameTimings> {
+        let capacity = self.capacity as u64;
+        let mut state = self.state.lock();
+        let scan = state.committed.min(capacity).min(AMEND_SCAN as u64);
+        for back in 1..=scan {
+            let index = ((state.committed - back) % capacity) as usize;
+            if state.records[index].frame_id == frame_id {
+                state.records[index].gpu_cost_ns = Some(gpu_cost_ns);
                 return Some(state.records[index]);
             }
         }
@@ -200,6 +222,43 @@ mod tests {
     }
 
     #[test]
+    fn amend_gpu_sets_the_gpu_cost_on_the_matching_record() {
+        let ring = FrameTimingsRing::new(8);
+        for frame_id in 1..=5 {
+            ring.commit(record(frame_id));
+        }
+        let amended = ring
+            .amend_gpu(3, 1_234_567)
+            .expect("frame 3 is in the ring");
+        assert_eq!(
+            (amended.frame_id, amended.gpu_cost_ns),
+            (3, Some(1_234_567))
+        );
+        assert!(
+            ring.amend_gpu(99, 500_000).is_none(),
+            "an unknown frame is reported, not invented"
+        );
+        let mut out = Vec::new();
+        ring.latest(8, &mut out);
+        assert_eq!(out[2].gpu_cost_ns, Some(1_234_567));
+        assert_eq!(out[3].gpu_cost_ns, None);
+    }
+
+    #[test]
+    fn amend_gpu_misses_a_record_older_than_the_scan() {
+        let ring = FrameTimingsRing::new(64);
+        for frame_id in 0..=40 {
+            ring.commit(record(frame_id));
+        }
+        let back_33 = 41 - 33;
+        assert!(ring.amend_gpu(back_33, 999).is_none());
+        assert!(ring.amend_gpu(41 - 32, 999).is_some());
+        let mut out = Vec::new();
+        ring.latest(64, &mut out);
+        assert_eq!(out[back_33 as usize].gpu_cost_ns, None);
+    }
+
+    #[test]
     fn commit_and_amend_are_allocation_free_after_construction() {
         let ring = FrameTimingsRing::new(64);
         let before = crate::alloc_counter::thread_snapshot();
@@ -207,6 +266,7 @@ mod tests {
             ring.commit(record(frame_id));
         }
         let _ = ring.amend_presented(9_998, DrawableReading::Missing);
+        let _ = ring.amend_gpu(9_998, 420_000);
         let delta = crate::alloc_counter::thread_snapshot().delta_since(before);
         assert!(
             delta.is_zero(),

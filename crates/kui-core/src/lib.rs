@@ -43,3 +43,6 @@ pub mod visits;
 
 #[cfg(not(all(test, loom)))]
 pub use numeric::{Num, NumBuf};
+
+/// Whether this crate was built with its test-only `mutants` feature.
+pub const MUTANTS_ENABLED: bool = cfg!(feature = "mutants");

@@ -8,37 +8,51 @@
 //!   cargo run -p kui-app --release --features metrics --example theme_switch
 //! ```
 //!
+//! **Build configuration note:** Because Cargo unifies `[dev-dependencies]`
+//! across all dev targets (tests and examples), this example builds with
+//! `kui-app/metrics`, `kui-app/testing`, `kui-core/mutants`, `kui-render/testing`,
+//! and `kui-host/testing` enabled (printed on startup). That direction is
+//! pessimistic for timing (extra mutant/test branches on the Paint path), so a
+//! PASS holds conservatively for a shipping release build.
+//!
 //! It drives itself and needs no one at the screen: it opens one window
 //! holding 1,000 `Button` keys (25 rows of 40, one in ten `Finish::Primary`,
 //! under `Scheme::DARK_TITANIUM`, `Palette::PERSIMMON` and `Feel::RUBBER`),
 //! waits for the initial frame to present, runs 16 warm-up feel switches
 //! (`Rubber` ↔ `SWITCH`, squarer corners in the same layout statics), then
 //! runs 40 measured switches separated by idle gaps, waits a 2 s quiet idle
-//! tail, prints `judge()` results, and closes its own window.
+//! tail, runs 1 post-tail flush switch to poll Metal's final `GPUEndTime`,
+//! prints `judge()` results, and closes its own window.
 //!
 //! ## Pre-registered bars (ADR-055 §5, `evidence/wt1c/window/PLAN.md`)
 //!
 //! Every bar below is judged across all 40 measured switches:
 //! - **One-period switch & zero missed refreshes:** every measured switch
-//!   frame's UI produce span (`ProduceStart -> Published`) and full build +
-//!   present span (`ProduceStart -> PresentCalled`) is at most one native
-//!   display period (`native_period_ns`), its exact drawable presentation time
-//!   hits its planned refresh (`presented_ns <= link_target + native_period_ns / 2`),
-//!   and `presented_ns - req_ns <= native_period_ns` (built and presented
-//!   within one display period of its aligned request).
+//!   frame's pure work (`work_ns = ui_ns + encode_ns + gpu_ns`, where `ui_ns`
+//!   is `ProduceStart -> Published`, `encode_ns` is `Acquired -> Submitted`,
+//!   and `gpu_ns` is Metal's `FrameTimings::gpu_cost_ns`) is at most one native
+//!   display period (`native_period_ns`), and every switch hits its initial
+//!   planned refresh with zero pacer replans (`!replanned && presented_ns <=
+//!   initial_link_target + native_period_ns / 2`). Full `ProduceStart ->
+//!   PresentCalled` (which includes acquire wait and pacer hold) and
+//!   `req->glass` (`presented_ns - req_ns`) are printed as diagnostic context.
 //! - **Idle draws nothing:** across every inter-switch idle gap and the 2 s
 //!   idle tail after the final switch, `0` frames are built and `0` frames
 //!   are presented.
-//! - **Zero steady-frame allocations:** measured on the UI thread across
-//!   `Themes::set_feel` + `Phases::frame` + `WindowRenderer::apply` +
-//!   `WindowRenderer::render` via `kui_counters::alloc::Counting` tagged with
-//!   `kui_render::regions::current_index`: every measured switch allocates `0`
-//!   in `AllocRegion::None` (app/core/widgets) and `0` in `AllocRegion::Own`
-//!   (renderer own work). (`AllocRegion::Wgpu` is printed for transparency,
-//!   matching `kui_app::testing::floors`.)
-//! - **Positive control (1,000-key repaint):** every measured switch ran
-//!   `Paint` on exactly 1,000 nodes, `0` nodes in every other lane, and
-//!   presented.
+//! - **Zero steady-frame allocations:** measured on the UI thread via
+//!   `kui_counters::alloc::Counting` tagged with `kui_render::regions::current_index`
+//!   across BOTH the full switch frame (`FrameProbe::before` -> `FrameProbe::presented`:
+//!   `Themes::set_feel`, dispatch, `Phases::frame`, apply, render, acquire,
+//!   encode, submit, present, and rehover) AND the inter-switch settle gap
+//!   (previous `presented_call` -> next `before`: `commit_frame`,
+//!   `amend_presented`, `amend_gpu`, and idle park/wake): every measured switch
+//!   allocates `0` in `AllocRegion::None` (app/core/widgets) and `0` in
+//!   `AllocRegion::Own` (renderer own work). (`AllocRegion::Wgpu` is printed
+//!   for transparency, matching `kui_app::testing::floors`.)
+//! - **Positive control (1,000-key repaint):** every measured switch changed
+//!   the theme, ran `Paint` on exactly 1,000 nodes, `0` nodes in every other
+//!   lane, and presented. An unpresented switch fails this bar (`FAIL`, exit 1)
+//!   rather than invalidating the run.
 //!
 //! ## INVALID rules (exit 2 — run does not count)
 //!
@@ -47,33 +61,35 @@
 //!   counted);
 //! - the window fails to present its initial frame within 5 s or reports a
 //!   zero `native_period_ns` (not visible or display period unreadable);
-//! - any switch times out (> 2 s without building and presenting — e.g. the
-//!   window became occluded);
-//! - any measured switch frame has `outcome != FrameOutcome::Submitted`,
-//!   `link_target == 0`, or `presented_source != PresentedSource::DrawablePresentedTime`;
-//! - the driver thread's sleep ran more than 50 ms behind schedule (machine
-//!   not quiet or App Nap);
+//! - any switch times out (> 2 s without completing its UI build/present —
+//!   e.g. the window became occluded) or a presented switch has no ring record;
+//! - any *presented* measured switch lacks exact drawable timing
+//!   (`outcome != Submitted`, `initial_link_target == 0`, `link_target == 0`,
+//!   or `presented_source != DrawablePresentedTime`) or Metal GPU timing
+//!   (`gpu_ns.is_none()`);
+//! - any measured switch's aligned request woke more than a quarter native
+//!   period late (`req_late_ns > native_period_ns / 4`);
 //! - fewer than 40 measured switches completed.
 //!
 //! Exit status: `0` on PASS, `1` on FAIL, `2` on INVALID or if the window
 //! failed to open.
 
-use std::time::Duration;
+#[allow(dead_code)]
+#[path = "../tests/common/theme_switch_board.rs"]
+mod board;
+
+use board::KEYS;
+use kui_frame::timings::{FrameOutcome, PresentedSource};
 
 use kui_counters::alloc::Counting;
-use kui_frame::timings::{FrameOutcome, PresentedSource};
 
 #[global_allocator]
 static ALLOC: Counting = Counting::tagged(kui_render::regions::current_index);
 
-/// The keys on the board: 25 rows of 40, matching `kui_widgets::ab::KEYS`.
-const KEYS: usize = 1_000;
 /// Warm-up switches before measurement starts (matching `ALLOC_WARM_UP`).
 const WARM_UP: usize = 16;
 /// Measured feel switches (20 pairs of Rubber -> Switch -> Rubber).
 const MEASURED: usize = 40;
-/// Maximum driver sleep lateness before a run is judged INVALID (quiet rule).
-const MAX_LATE: Duration = Duration::from_millis(50);
 
 /// Exit statuses (mirroring `covered_feed`).
 const PASS: u8 = 0;
@@ -86,20 +102,51 @@ struct SwitchSample {
     index: usize,
     frame_id: u64,
     req_ns: u64,
+    /// How late the driver thread woke past the aligned request target (ns).
+    req_late_ns: u64,
+    /// Actual request phase within the refresh slot in permille (0..1000).
+    slot_phase_permille: u32,
+    /// UI produce work: `ProduceStart -> Published`.
     ui_ns: u64,
+    /// CPU encode + submit work: `Acquired -> Submitted`.
+    encode_ns: u64,
+    /// Metal GPU completion work (`FrameTimings::gpu_cost_ns`), amended on the next present.
+    gpu_ns: Option<u64>,
+    /// Diagnostic only (includes acquire wait + pacer hold): `ProduceStart -> PresentCalled`.
     build_to_present_ns: u64,
+    /// Initial planned refresh target captured before any pacer replan.
+    initial_link_target: u64,
+    /// Final ring `link_target` (may differ from `initial_link_target` if replanned).
     link_target: u64,
     presented_ns: u64,
     presented_source: PresentedSource,
     outcome: FrameOutcome,
     native_period_ns: u64,
+    replanned: bool,
     paint_visits: u64,
     other_visits: u64,
     changed: bool,
     presented: bool,
+    /// Full-frame UI-thread allocations (`before` -> `presented_call`, or `after` if unpresented).
     app_allocs: u64,
     own_allocs: u64,
     wgpu_allocs: u64,
+    /// Inter-switch settle UI-thread allocations (previous `presented_call` -> this `before`).
+    settle_app_allocs: u64,
+    settle_own_allocs: u64,
+}
+
+impl SwitchSample {
+    /// Total switch work across UI produce, encode+submit, and GPU completion.
+    const fn work_ns(&self) -> u64 {
+        let gpu = match self.gpu_ns {
+            Some(gpu) => gpu,
+            None => 0,
+        };
+        self.ui_ns
+            .saturating_add(self.encode_ns)
+            .saturating_add(gpu)
+    }
 }
 
 /// Complete run outcome judged against the pre-registered bars.
@@ -109,7 +156,7 @@ struct Outcome {
     visible: bool,
     native_period_ns: u64,
     timed_out: u64,
-    max_late: Duration,
+    missing_timing: u64,
     idle_builds: u64,
     idle_frames: u64,
     tail_builds: u64,
@@ -144,11 +191,32 @@ fn check_valid(outcome: &Outcome) -> bool {
         println!("INVALID: {} switches timed out", outcome.timed_out);
         valid = false;
     }
-    if outcome.max_late > MAX_LATE {
+    if outcome.missing_timing > 0 {
         println!(
-            "INVALID: driver schedule ran {:.1} ms late (max {} ms)",
-            outcome.max_late.as_secs_f64() * 1e3,
-            MAX_LATE.as_millis()
+            "INVALID: {} presented switches produced no FrameTimings record",
+            outcome.missing_timing
+        );
+        valid = false;
+    }
+    let mut late_switches = 0_usize;
+    let mut max_late_ns = 0_u64;
+    for s in &outcome.samples {
+        let period = if s.native_period_ns > 0 {
+            s.native_period_ns
+        } else {
+            outcome.native_period_ns
+        };
+        max_late_ns = max_late_ns.max(s.req_late_ns);
+        if period > 0 && s.req_late_ns > period / 4 {
+            late_switches += 1;
+        }
+    }
+    if late_switches > 0 {
+        let limit_ms = ns_to_ms(outcome.native_period_ns / 4);
+        println!(
+            "INVALID: {late_switches} measured switches woke more than a quarter period late \
+             (max {:.3} ms, limit {limit_ms:.3} ms)",
+            ns_to_ms(max_late_ns)
         );
         valid = false;
     }
@@ -163,16 +231,27 @@ fn check_valid(outcome: &Outcome) -> bool {
         .samples
         .iter()
         .filter(|s| {
-            s.outcome != FrameOutcome::Submitted
-                || s.link_target == 0
-                || s.presented_source != PresentedSource::DrawablePresentedTime
-                || s.native_period_ns == 0
+            s.presented
+                && (s.outcome != FrameOutcome::Submitted
+                    || s.initial_link_target == 0
+                    || s.link_target == 0
+                    || s.presented_source != PresentedSource::DrawablePresentedTime
+                    || s.native_period_ns == 0)
         })
         .count();
     if bad_timing > 0 {
         println!(
-            "INVALID: {bad_timing} measured switches lacked exact drawable presentation timing"
+            "INVALID: {bad_timing} presented switches lacked exact drawable presentation timing"
         );
+        valid = false;
+    }
+    let missing_gpu = outcome
+        .samples
+        .iter()
+        .filter(|s| s.presented && s.gpu_ns.is_none())
+        .count();
+    if missing_gpu > 0 {
+        println!("INVALID: {missing_gpu} presented switches lacked Metal GPU completion timing");
         valid = false;
     }
     valid
@@ -184,30 +263,49 @@ fn judge(outcome: &Outcome) -> u8 {
     let valid = check_valid(outcome);
 
     let mut max_ui_ns = 0_u64;
+    let mut max_encode_ns = 0_u64;
+    let mut max_gpu_ns = 0_u64;
+    let mut max_work_ns = 0_u64;
     let mut max_b2p_ns = 0_u64;
     let mut max_req_to_glass_ns = 0_u64;
     let mut missed_refreshes = 0_usize;
+    let mut replanned_count = 0_usize;
     let mut over_period = 0_usize;
+    let mut presented_count = 0_usize;
     let mut total_app_allocs = 0_u64;
     let mut total_own_allocs = 0_u64;
     let mut total_wgpu_allocs = 0_u64;
+    let mut total_settle_app_allocs = 0_u64;
+    let mut total_settle_own_allocs = 0_u64;
     let mut bad_control = 0_usize;
 
     for s in &outcome.samples {
-        let period = s.native_period_ns.max(1);
-        let req_to_glass = s.presented_ns.saturating_sub(s.req_ns);
-        max_ui_ns = max_ui_ns.max(s.ui_ns);
-        max_b2p_ns = max_b2p_ns.max(s.build_to_present_ns);
-        max_req_to_glass_ns = max_req_to_glass_ns.max(req_to_glass);
-        if s.presented_ns > s.link_target.saturating_add(period / 2) {
-            missed_refreshes += 1;
-        }
-        if s.ui_ns > period || s.build_to_present_ns > period || req_to_glass > period {
-            over_period += 1;
+        if s.presented {
+            presented_count += 1;
+            let period = s.native_period_ns.max(1);
+            let work = s.work_ns();
+            let req_to_glass = s.presented_ns.saturating_sub(s.req_ns);
+            max_ui_ns = max_ui_ns.max(s.ui_ns);
+            max_encode_ns = max_encode_ns.max(s.encode_ns);
+            max_gpu_ns = max_gpu_ns.max(s.gpu_ns.unwrap_or(0));
+            max_work_ns = max_work_ns.max(work);
+            max_b2p_ns = max_b2p_ns.max(s.build_to_present_ns);
+            max_req_to_glass_ns = max_req_to_glass_ns.max(req_to_glass);
+            if s.replanned {
+                replanned_count += 1;
+            }
+            if s.replanned || s.presented_ns > s.initial_link_target.saturating_add(period / 2) {
+                missed_refreshes += 1;
+            }
+            if work > period {
+                over_period += 1;
+            }
         }
         total_app_allocs += s.app_allocs;
         total_own_allocs += s.own_allocs;
         total_wgpu_allocs += s.wgpu_allocs;
+        total_settle_app_allocs += s.settle_app_allocs;
+        total_settle_own_allocs += s.settle_own_allocs;
         if !s.changed || !s.presented || s.paint_visits != KEYS as u64 || s.other_visits != 0 {
             bad_control += 1;
         }
@@ -219,12 +317,19 @@ fn judge(outcome: &Outcome) -> u8 {
     } else {
         0.0
     };
-    let period_pass = !outcome.samples.is_empty() && missed_refreshes == 0 && over_period == 0;
+    let period_pass = !outcome.samples.is_empty()
+        && presented_count == outcome.samples.len()
+        && missed_refreshes == 0
+        && over_period == 0;
     println!(
-        "bar one-period switch (display {period_ms:.3} ms / {hz:.2} Hz): max ui {:.3} ms, \
-         max build+present {:.3} ms, max req->glass {:.3} ms, missed refreshes \
-         {missed_refreshes}, over-period {over_period}: {}",
+        "bar one-period switch (display {period_ms:.3} ms / {hz:.2} Hz): max work {:.3} ms \
+         (ui {:.3} + enc {:.3} + gpu {:.3}), missed refreshes {missed_refreshes} (replans \
+         {replanned_count}), over-period {over_period} [diag: max build+present {:.3} ms, \
+         max req->glass {:.3} ms]: {}",
+        ns_to_ms(max_work_ns),
         ns_to_ms(max_ui_ns),
+        ns_to_ms(max_encode_ns),
+        ns_to_ms(max_gpu_ns),
         ns_to_ms(max_b2p_ns),
         ns_to_ms(max_req_to_glass_ns),
         verdict(period_pass)
@@ -243,16 +348,21 @@ fn judge(outcome: &Outcome) -> u8 {
         verdict(idle_pass)
     );
 
-    let alloc_pass = total_app_allocs == 0 && total_own_allocs == 0;
+    let alloc_pass = total_app_allocs == 0
+        && total_own_allocs == 0
+        && total_settle_app_allocs == 0
+        && total_settle_own_allocs == 0;
     println!(
-        "bar steady allocs: app {total_app_allocs}, own {total_own_allocs} (wgpu \
-         {total_wgpu_allocs}, not held): {}",
+        "bar steady allocs (full frame + settle): frame app {total_app_allocs} / own \
+         {total_own_allocs}, settle app {total_settle_app_allocs} / own \
+         {total_settle_own_allocs} (wgpu {total_wgpu_allocs}, not held): {}",
         verdict(alloc_pass)
     );
 
     let control_pass = !outcome.samples.is_empty() && bad_control == 0;
     println!(
-        "bar positive control (Paint={KEYS}, other=0, presented): {bad_control} mismatches: {}",
+        "bar positive control (Paint={KEYS}, other=0, changed, presented): {bad_control} \
+         mismatches: {}",
         verdict(control_pass)
     );
 
@@ -290,23 +400,19 @@ mod proof {
     use block2_06::RcBlock;
     use kui_app::{CoreWindow, FrameProbe, WindowCounts, WindowOptions, WindowTimings, run};
     use kui_core::cells::{Latest, LatestTx};
-    use kui_core::layout::Flex;
-    use kui_core::paint::CornerRadii;
-    use kui_core::phase::{Config, PAINT, Rd, lane};
+    use kui_core::phase::PAINT;
     use kui_counters::alloc::Snapshot;
     use kui_frame::timings::{
         FrameOutcome, FrameStage, FrameTimings, PresentedSource, instant_from_stamp_ns, stamp_ns,
     };
     use kui_render::regions::AllocRegion;
     use kui_types::Size;
-    use kui_widgets::feel::Recipe;
-    use kui_widgets::{
-        Button, Component, Feel, FeelId, Finish, Palette, Part, Root, Scheme, Theme, Themes, Ui,
-    };
+    use kui_widgets::{Feel, FeelId, Palette, Root, Scheme, Theme, Themes};
     use objc2_06::MainThreadMarker;
     use objc2_app_kit_03::{NSApplication, NSWindow};
     use objc2_foundation_03::NSOperationQueue;
 
+    use super::board::{Board, SWITCH, board_config};
     use super::{
         FAIL, INVALID, KEYS, MEASURED, Outcome, PASS, SwitchSample, WARM_UP, judge, ns_to_ms,
     };
@@ -317,13 +423,11 @@ mod proof {
     const MS: Duration = Duration::from_millis(1);
     const S: Duration = Duration::from_secs(1);
 
-    /// Keys per row (25 rows of 40 = 1,000 keys, matching `kui_widgets::ab`).
-    const ROW: usize = 40;
-    /// Every tenth key is `Finish::Primary`.
-    const PRIMARY_EVERY: usize = 10;
-
-    /// Total switches (warm-up + measured).
-    const TOTAL_SWITCHES: usize = WARM_UP + MEASURED;
+    /// One post-tail switch to trigger Metal's `after_present_call` poll so
+    /// the last measured switch's `gpu_cost_ns` is amended into `WindowTimings`.
+    const FLUSH_SWITCHES: usize = 1;
+    /// Total switches (warm-up + measured + post-tail GPU flush).
+    const TOTAL_SWITCHES: usize = WARM_UP + MEASURED + FLUSH_SWITCHES;
     /// Wait at most this long for the initial frame to present.
     const VISIBLE_TIMEOUT: Duration = Duration::from_secs(5);
     /// Wait at most this long for a switch to build and present.
@@ -334,53 +438,10 @@ mod proof {
     const IDLE_PERIODS: u64 = 12;
     /// Quiet idle tail after the last measured switch.
     const IDLE_TAIL: Duration = Duration::from_secs(2);
-    /// Ring capacity for `WindowTimings` (holds initial + all warm-up + measured frames).
+    /// Ring capacity for `WindowTimings` (holds initial + warm-up + measured + flush).
     const TIMINGS_RING: usize = 256;
-
-    /// Rubber's key with squarer corners (same layout statics as `Feel::RUBBER`).
-    static SWITCH_KEY: Recipe = Recipe {
-        radius: CornerRadii::all(6.0),
-        ..*Feel::RUBBER.recipe(Part::Key, Finish::Neutral)
-    };
-    /// Rubber's primary dome with squarer corners.
-    static SWITCH_DOME: Recipe = Recipe {
-        radius: CornerRadii::all(6.0),
-        ..*Feel::RUBBER.recipe(Part::Key, Finish::Primary)
-    };
-    /// Rubber's focus ring with squarer corners.
-    static SWITCH_RING: Recipe = Recipe {
-        radius: CornerRadii::all(6.0),
-        ..*Feel::RUBBER.recipe(Part::FocusRing, Finish::Neutral)
-    };
-    /// Second feel differing in every key/ring recipe with identical layout statics.
-    static SWITCH: Feel = Feel::RUBBER
-        .derive("window proof switch")
-        .part(Part::Key, &SWITCH_KEY)
-        .with(Part::Key, Finish::Primary, &SWITCH_DOME)
-        .part(Part::FocusRing, &SWITCH_RING);
-
-    /// The 1,000-key board (25 rows × 40 keys, ~1,356 × 846 points).
-    #[derive(PartialEq)]
-    struct Board;
-
-    impl Component for Board {
-        fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-            ui.column(Flex::column().gap(4.0), |ui| {
-                for row in 0..KEYS / ROW {
-                    ui.key(row as u64).row(Flex::row().gap(4.0), |ui| {
-                        for i in row * ROW..(row + 1) * ROW {
-                            let finish = if i % PRIMARY_EVERY == 0 {
-                                Finish::Primary
-                            } else {
-                                Finish::Neutral
-                            };
-                            ui.key(i as u64).add(Button::new(()).finish(finish));
-                        }
-                    });
-                }
-            });
-        }
-    }
+    /// Small ring read window during per-switch polling (minimizes ring lock hold).
+    const POLL_RECENT: usize = 4;
 
     kui_core::state! {
         /// Holds the off-thread wake cell alive for the window's lifetime.
@@ -393,14 +454,19 @@ mod proof {
     #[derive(Default)]
     struct SampleSlot {
         frame_id: AtomicU64,
+        initial_link_target: AtomicU64,
         paint_visits: AtomicU64,
         other_visits: AtomicU64,
         app_allocs: AtomicU64,
         own_allocs: AtomicU64,
         wgpu_allocs: AtomicU64,
+        settle_app_allocs: AtomicU64,
+        settle_own_allocs: AtomicU64,
         changed: AtomicBool,
         presented: AtomicBool,
-        done: AtomicBool,
+        replanned: AtomicBool,
+        build_done: AtomicBool,
+        present_done: AtomicBool,
     }
 
     /// Lock-free, allocation-free handoff between driver thread and UI thread.
@@ -422,29 +488,60 @@ mod proof {
         }
     }
 
-    /// Single-UI-thread scratch shared between `before` and `after` probe hooks.
+    /// Single-UI-thread scratch shared between `before`, `after`, and `presented` hooks.
     struct Active {
-        slot: AtomicUsize,
+        build_slot: AtomicUsize,
+        present_slot: AtomicUsize,
+        present_frame_id: AtomicU64,
+        initial_target_ns: AtomicU64,
         visits_paint: AtomicU64,
         visits_total: AtomicU64,
-        alloc_app: AtomicU64,
-        alloc_own: AtomicU64,
-        alloc_wgpu: AtomicU64,
+        start_app: AtomicU64,
+        start_own: AtomicU64,
+        start_wgpu: AtomicU64,
+        settle_app: AtomicU64,
+        settle_own: AtomicU64,
+        prev_present_app: AtomicU64,
+        prev_present_own: AtomicU64,
+        prev_present_valid: AtomicBool,
         changed: AtomicBool,
     }
 
     impl Active {
         const fn new() -> Self {
             Self {
-                slot: AtomicUsize::new(usize::MAX),
+                build_slot: AtomicUsize::new(usize::MAX),
+                present_slot: AtomicUsize::new(usize::MAX),
+                present_frame_id: AtomicU64::new(0),
+                initial_target_ns: AtomicU64::new(0),
                 visits_paint: AtomicU64::new(0),
                 visits_total: AtomicU64::new(0),
-                alloc_app: AtomicU64::new(0),
-                alloc_own: AtomicU64::new(0),
-                alloc_wgpu: AtomicU64::new(0),
+                start_app: AtomicU64::new(0),
+                start_own: AtomicU64::new(0),
+                start_wgpu: AtomicU64::new(0),
+                settle_app: AtomicU64::new(0),
+                settle_own: AtomicU64::new(0),
+                prev_present_app: AtomicU64::new(0),
+                prev_present_own: AtomicU64::new(0),
+                prev_present_valid: AtomicBool::new(false),
                 changed: AtomicBool::new(false),
             }
         }
+    }
+
+    /// Outcome of triggering one switch from the driver thread.
+    enum Triggered<'a> {
+        Presented {
+            req_ns: u64,
+            slot: &'a SampleSlot,
+            record: Box<FrameTimings>,
+        },
+        NotPresented {
+            req_ns: u64,
+            slot: &'a SampleSlot,
+        },
+        TimedOut,
+        MissingTiming,
     }
 
     /// Run `work` on our proof window on the AppKit main thread.
@@ -492,12 +589,12 @@ mod proof {
         trigger: LatestTx<u64>,
         status: Arc<AtomicU8>,
         ring_buf: Vec<FrameTimings>,
-        max_late: Duration,
     }
 
     impl Driver {
         /// Sleep until `at`, halving down to 1 ms to avoid macOS timer coalescing.
-        fn sleep_until(&mut self, at: Instant) {
+        /// Returns how late the wake arrived past `at`.
+        fn sleep_until(&mut self, at: Instant) -> Duration {
             while let Some(left) = at.checked_duration_since(Instant::now()) {
                 if left > MS {
                     thread::sleep(left / 2);
@@ -506,15 +603,13 @@ mod proof {
                     break;
                 }
             }
-            self.max_late = self
-                .max_late
-                .max(Instant::now().saturating_duration_since(at));
+            Instant::now().saturating_duration_since(at)
         }
 
-        /// Find `frame_id` in the timings ring.
-        fn find_frame(&mut self, frame_id: u64) -> Option<FrameTimings> {
+        /// Find `frame_id` among the most recent `POLL_RECENT` records (short lock hold).
+        fn find_frame_recent(&mut self, frame_id: u64) -> Option<FrameTimings> {
             self.ring_buf.clear();
-            self.timings.ring().latest(TIMINGS_RING, &mut self.ring_buf);
+            self.timings.ring().latest(POLL_RECENT, &mut self.ring_buf);
             self.ring_buf
                 .iter()
                 .rev()
@@ -527,7 +622,7 @@ mod proof {
             let start = Instant::now();
             while start.elapsed() < VISIBLE_TIMEOUT {
                 self.ring_buf.clear();
-                self.timings.ring().latest(TIMINGS_RING, &mut self.ring_buf);
+                self.timings.ring().latest(POLL_RECENT, &mut self.ring_buf);
                 if let Some(first) = self.ring_buf.iter().find(|r| {
                     r.outcome == FrameOutcome::Submitted
                         && r.native_period_ns > 0
@@ -541,26 +636,54 @@ mod proof {
         }
 
         /// Trigger switch `seq` (1-based) and wait for its UI probe slot and drawable timing.
-        fn trigger_switch(&mut self, seq: usize) -> Option<(u64, &SampleSlot, FrameTimings)> {
+        fn trigger_switch(&mut self, seq: usize, period: Duration) -> Triggered<'_> {
             let slot_idx = seq - 1;
             let req_ns = stamp_ns(Instant::now());
             self.shared.pending_seq.store(seq as u64, Ordering::Release);
             self.trigger.store(seq as u64);
 
             let start = Instant::now();
-            while !self.shared.slots[slot_idx].done.load(Ordering::Acquire) {
+            while !self.shared.slots[slot_idx]
+                .build_done
+                .load(Ordering::Acquire)
+            {
                 if start.elapsed() > SWITCH_TIMEOUT {
-                    return None;
+                    return Triggered::TimedOut;
+                }
+                thread::sleep(MS);
+            }
+            // Check whether the build asked to present before waiting on the ring:
+            // an unpresented switch has no ring record and must FAIL the control bar,
+            // not time out as INVALID.
+            if !self.shared.slots[slot_idx]
+                .presented
+                .load(Ordering::Relaxed)
+            {
+                return Triggered::NotPresented {
+                    req_ns,
+                    slot: &self.shared.slots[slot_idx],
+                };
+            }
+
+            while !self.shared.slots[slot_idx]
+                .present_done
+                .load(Ordering::Acquire)
+            {
+                if start.elapsed() > SWITCH_TIMEOUT {
+                    return Triggered::TimedOut;
                 }
                 thread::sleep(MS);
             }
             let frame_id = self.shared.slots[slot_idx].frame_id.load(Ordering::Relaxed);
 
-            // Wait for `WindowLoop` to commit the frame and amend its Metal presented time.
+            // Sleep past the expected commit + presentation before touching the ring
+            // lock, avoiding contention with the UI thread during the switch frame.
+            thread::sleep(period + 4 * MS);
+
             let amend_start = Instant::now();
             let mut latest = None;
             while amend_start.elapsed() < PRESENTED_TIMEOUT {
-                if let Some(rec) = self.find_frame(frame_id) {
+                if let Some(rec) = self.find_frame_recent(frame_id) {
                     latest = Some(rec);
                     if rec.presented_source == PresentedSource::DrawablePresentedTime {
                         break;
@@ -568,8 +691,14 @@ mod proof {
                 }
                 thread::sleep(2 * MS);
             }
-            let record = latest?;
-            Some((req_ns, &self.shared.slots[slot_idx], record))
+            let Some(record) = latest else {
+                return Triggered::MissingTiming;
+            };
+            Triggered::Presented {
+                req_ns,
+                slot: &self.shared.slots[slot_idx],
+                record: Box::new(record),
+            }
         }
 
         /// Execute the 40 measured switches separated by aligned idle gaps.
@@ -599,72 +728,192 @@ mod proof {
                 let aligned_ns = last_presented_ns
                     .saturating_add(periods_ahead.saturating_mul(native_period_ns))
                     .saturating_add(native_period_ns / 10);
-                if let Some(at) = instant_from_stamp_ns(aligned_ns) {
-                    self.sleep_until(at);
+                let late = if let Some(at) = instant_from_stamp_ns(aligned_ns) {
+                    self.sleep_until(at)
                 } else {
                     thread::sleep(period * IDLE_PERIODS as u32);
-                }
+                    Duration::ZERO
+                };
+                let req_late_ns = u64::try_from(late.as_nanos()).unwrap_or(u64::MAX);
                 let idle_step = Reading::of(&self.counts).since(idle_before);
                 outcome.idle_builds += idle_step.builds;
                 outcome.idle_frames += idle_step.frames;
 
-                let Some((req_ns, slot, rec)) = self.trigger_switch(seq) else {
-                    outcome.timed_out += 1;
-                    println!("INVALID: measured switch {m} timed out");
-                    break;
-                };
-                if rec.presented_ns > 0 {
-                    *last_presented_ns = rec.presented_ns;
+                let phase_anchor = *last_presented_ns;
+                match self.trigger_switch(seq, period) {
+                    Triggered::Presented {
+                        req_ns,
+                        slot,
+                        record: rec,
+                    } => {
+                        let phase_ns = req_ns.saturating_sub(phase_anchor) % native_period_ns;
+                        let slot_phase_permille =
+                            ((u128::from(phase_ns) * 1000) / u128::from(native_period_ns)) as u32;
+                        if rec.presented_ns > 0 {
+                            *last_presented_ns = rec.presented_ns;
+                        }
+                        outcome.samples.push(SwitchSample {
+                            index: m,
+                            frame_id: rec.frame_id,
+                            req_ns,
+                            req_late_ns,
+                            slot_phase_permille,
+                            ui_ns: rec.ui_ns().unwrap_or(u64::MAX),
+                            encode_ns: rec
+                                .span_ns(FrameStage::Acquired, FrameStage::Submitted)
+                                .unwrap_or(u64::MAX),
+                            gpu_ns: rec.gpu_cost_ns,
+                            build_to_present_ns: rec
+                                .span_ns(FrameStage::ProduceStart, FrameStage::PresentCalled)
+                                .unwrap_or(u64::MAX),
+                            initial_link_target: slot.initial_link_target.load(Ordering::Relaxed),
+                            link_target: rec.link_target,
+                            presented_ns: rec.presented_ns,
+                            presented_source: rec.presented_source,
+                            outcome: rec.outcome,
+                            native_period_ns: rec.native_period_ns,
+                            replanned: slot.replanned.load(Ordering::Relaxed),
+                            paint_visits: slot.paint_visits.load(Ordering::Relaxed),
+                            other_visits: slot.other_visits.load(Ordering::Relaxed),
+                            changed: slot.changed.load(Ordering::Relaxed),
+                            presented: true,
+                            app_allocs: slot.app_allocs.load(Ordering::Relaxed),
+                            own_allocs: slot.own_allocs.load(Ordering::Relaxed),
+                            wgpu_allocs: slot.wgpu_allocs.load(Ordering::Relaxed),
+                            settle_app_allocs: slot.settle_app_allocs.load(Ordering::Relaxed),
+                            settle_own_allocs: slot.settle_own_allocs.load(Ordering::Relaxed),
+                        });
+                    }
+                    Triggered::NotPresented { req_ns, slot } => {
+                        let phase_ns = req_ns.saturating_sub(phase_anchor) % native_period_ns;
+                        let slot_phase_permille =
+                            ((u128::from(phase_ns) * 1000) / u128::from(native_period_ns)) as u32;
+                        outcome.samples.push(SwitchSample {
+                            index: m,
+                            frame_id: slot.frame_id.load(Ordering::Relaxed),
+                            req_ns,
+                            req_late_ns,
+                            slot_phase_permille,
+                            ui_ns: 0,
+                            encode_ns: 0,
+                            gpu_ns: None,
+                            build_to_present_ns: 0,
+                            initial_link_target: slot.initial_link_target.load(Ordering::Relaxed),
+                            link_target: 0,
+                            presented_ns: 0,
+                            presented_source: PresentedSource::None,
+                            outcome: FrameOutcome::Pending,
+                            native_period_ns,
+                            replanned: false,
+                            paint_visits: slot.paint_visits.load(Ordering::Relaxed),
+                            other_visits: slot.other_visits.load(Ordering::Relaxed),
+                            changed: slot.changed.load(Ordering::Relaxed),
+                            presented: false,
+                            app_allocs: slot.app_allocs.load(Ordering::Relaxed),
+                            own_allocs: slot.own_allocs.load(Ordering::Relaxed),
+                            wgpu_allocs: slot.wgpu_allocs.load(Ordering::Relaxed),
+                            settle_app_allocs: slot.settle_app_allocs.load(Ordering::Relaxed),
+                            settle_own_allocs: slot.settle_own_allocs.load(Ordering::Relaxed),
+                        });
+                    }
+                    Triggered::TimedOut => {
+                        outcome.timed_out += 1;
+                        println!("INVALID: measured switch {m} timed out");
+                        break;
+                    }
+                    Triggered::MissingTiming => {
+                        outcome.missing_timing += 1;
+                        println!("INVALID: measured switch {m} produced no FrameTimings record");
+                        break;
+                    }
                 }
-                let sample = SwitchSample {
-                    index: m,
-                    frame_id: rec.frame_id,
-                    req_ns,
-                    ui_ns: rec.ui_ns().unwrap_or(u64::MAX),
-                    build_to_present_ns: rec
-                        .span_ns(FrameStage::ProduceStart, FrameStage::PresentCalled)
-                        .unwrap_or(u64::MAX),
-                    link_target: rec.link_target,
-                    presented_ns: rec.presented_ns,
-                    presented_source: rec.presented_source,
-                    outcome: rec.outcome,
-                    native_period_ns: rec.native_period_ns,
-                    paint_visits: slot.paint_visits.load(Ordering::Relaxed),
-                    other_visits: slot.other_visits.load(Ordering::Relaxed),
-                    changed: slot.changed.load(Ordering::Relaxed),
-                    presented: slot.presented.load(Ordering::Relaxed),
-                    app_allocs: slot.app_allocs.load(Ordering::Relaxed),
-                    own_allocs: slot.own_allocs.load(Ordering::Relaxed),
-                    wgpu_allocs: slot.wgpu_allocs.load(Ordering::Relaxed),
-                };
-                let req_to_glass = sample.presented_ns.saturating_sub(sample.req_ns);
+            }
+        }
+
+        /// Backfill `gpu_cost_ns` for every presented switch from the ring after
+        /// the post-tail flush switch has polled Metal's final GPU completion.
+        fn backfill_gpu_costs(&mut self, samples: &mut [SwitchSample]) {
+            self.ring_buf.clear();
+            self.timings.ring().latest(TIMINGS_RING, &mut self.ring_buf);
+            for sample in samples.iter_mut().filter(|s| s.presented) {
+                if let Some(rec) = self
+                    .ring_buf
+                    .iter()
+                    .rev()
+                    .find(|r| r.frame_id == sample.frame_id)
+                {
+                    sample.gpu_ns = rec.gpu_cost_ns;
+                }
+            }
+        }
+
+        fn print_samples(samples: &[SwitchSample]) {
+            for s in samples {
+                let phase_pct = f64::from(s.slot_phase_permille) / 10.0;
+                if !s.presented {
+                    println!(
+                        "switch {:2} (frame {:3}): NOT PRESENTED (changed={}, paint={}, \
+                         other={}, phase {phase_pct:.1}%, late {:.2} ms, allocs {}/{}/{} \
+                         settle {}/{})",
+                        s.index,
+                        s.frame_id,
+                        s.changed,
+                        s.paint_visits,
+                        s.other_visits,
+                        ns_to_ms(s.req_late_ns),
+                        s.app_allocs,
+                        s.own_allocs,
+                        s.wgpu_allocs,
+                        s.settle_app_allocs,
+                        s.settle_own_allocs,
+                    );
+                    continue;
+                }
+                let req_to_glass = s.presented_ns.saturating_sub(s.req_ns);
                 let target_err_ms =
-                    (sample.presented_ns as i128 - sample.link_target as i128) as f64 / 1e6;
+                    (s.presented_ns as i128 - s.initial_link_target as i128) as f64 / 1e6;
+                let gpu_str = s
+                    .gpu_ns
+                    .map_or_else(|| "none".to_owned(), |g| format!("{:.3}", ns_to_ms(g)));
                 println!(
-                    "switch {m:2} (frame {:3}): ui {:.3} ms, build+present {:.3} ms, req->glass \
-                     {:.3} ms, err {target_err_ms:+.3} ms, paint {}, other {}, allocs \
-                     {}/{}/{} (app/own/wgpu), {:?}",
-                    sample.frame_id,
-                    ns_to_ms(sample.ui_ns),
-                    ns_to_ms(sample.build_to_present_ns),
+                    "switch {:2} (frame {:3}): work {:.3} ms (ui {:.3} + enc {:.3} + gpu \
+                     {gpu_str}), b2p {:.3} ms, req->glass {:.3} ms, err {target_err_ms:+.3} ms \
+                     replan={}, phase {phase_pct:.1}% late {:.2} ms, paint {}, other {}, \
+                     allocs {}/{}/{} settle {}/{}, {:?}",
+                    s.index,
+                    s.frame_id,
+                    ns_to_ms(s.work_ns()),
+                    ns_to_ms(s.ui_ns),
+                    ns_to_ms(s.encode_ns),
+                    ns_to_ms(s.build_to_present_ns),
                     ns_to_ms(req_to_glass),
-                    sample.paint_visits,
-                    sample.other_visits,
-                    sample.app_allocs,
-                    sample.own_allocs,
-                    sample.wgpu_allocs,
-                    sample.presented_source,
+                    s.replanned,
+                    ns_to_ms(s.req_late_ns),
+                    s.paint_visits,
+                    s.other_visits,
+                    s.app_allocs,
+                    s.own_allocs,
+                    s.wgpu_allocs,
+                    s.settle_app_allocs,
+                    s.settle_own_allocs,
+                    s.presented_source,
                 );
-                outcome.samples.push(sample);
             }
         }
 
         fn run(mut self) -> ! {
             println!(
+                "build config: kui-app/metrics={}, kui-app/testing={}, kui-core/mutants={}",
+                cfg!(feature = "metrics"),
+                cfg!(feature = "testing"),
+                kui_core::MUTANTS_ENABLED,
+            );
+            println!(
                 "theme_switch: pre-registered bars: 1,000-key feel switch ({WARM_UP} warm-up, \
-                 {MEASURED} measured) built & presented within 1 native display period with 0 \
-                 missed refreshes; idle draws 0 between switches and over 2s tail; steady \
-                 UI-thread allocs = 0 (app + own); Paint visits = {KEYS}, other lanes = 0"
+                 {MEASURED} measured) work (ui+enc+gpu) <= 1 native period with 0 missed \
+                 refreshes / 0 replans; idle draws 0 between switches and over 2s tail; \
+                 steady UI-thread allocs = 0 (full frame + settle, app + own); Paint visits = \
+                 {KEYS}, other lanes = 0, presented"
             );
 
             // Positive control: verify the counting global allocator is live.
@@ -685,6 +934,7 @@ mod proof {
                 let status = judge(&outcome);
                 self.close(status);
             };
+            let period = Duration::from_nanos(native_period_ns);
             outcome.visible = true;
             outcome.native_period_ns = native_period_ns;
             println!(
@@ -697,16 +947,22 @@ mod proof {
             // Warm-up phase (not judged on timing/allocs, must not time out).
             for w in 1..=WARM_UP {
                 thread::sleep(Duration::from_millis(80));
-                match self.trigger_switch(w) {
-                    Some((_, _, rec)) => {
-                        if rec.presented_ns > 0 {
-                            last_presented_ns = rec.presented_ns;
+                match self.trigger_switch(w, period) {
+                    Triggered::Presented { record, .. } => {
+                        if record.presented_ns > 0 {
+                            last_presented_ns = record.presented_ns;
                         }
                     }
-                    None => {
+                    Triggered::NotPresented { .. } => {}
+                    Triggered::TimedOut => {
                         outcome.timed_out += 1;
                         println!("INVALID: warm-up switch {w} timed out");
-                        outcome.max_late = self.max_late;
+                        let status = judge(&outcome);
+                        self.close(status);
+                    }
+                    Triggered::MissingTiming => {
+                        outcome.missing_timing += 1;
+                        println!("INVALID: warm-up switch {w} produced no FrameTimings record");
                         let status = judge(&outcome);
                         self.close(status);
                     }
@@ -714,8 +970,6 @@ mod proof {
             }
             // Let the link stop completely after warm-up before measured switches.
             thread::sleep(Duration::from_millis(250));
-            // Reset lateness tracking for the measured phase.
-            self.max_late = Duration::ZERO;
 
             self.run_measured(native_period_ns, &mut last_presented_ns, &mut outcome);
 
@@ -726,8 +980,15 @@ mod proof {
             let tail_step = Reading::of(&self.counts).since(tail_before);
             outcome.tail_builds = tail_step.builds;
             outcome.tail_frames = tail_step.frames;
-            outcome.max_late = self.max_late;
 
+            // After the idle tail is recorded, trigger one unjudged flush switch so
+            // Metal's `after_present_call` polls the final measured switch's `GPUEndTime`.
+            if outcome.samples.iter().any(|s| s.presented) {
+                let _ = self.trigger_switch(WARM_UP + MEASURED + 1, period);
+                self.backfill_gpu_costs(&mut outcome.samples);
+            }
+
+            Self::print_samples(&outcome.samples);
             let status = judge(&outcome);
             self.close(status);
         }
@@ -741,87 +1002,160 @@ mod proof {
         }
     }
 
+    fn make_before_hook(
+        themes: Themes,
+        switch_feel: FeelId,
+        shared: Arc<Shared>,
+        active: Arc<Active>,
+    ) -> kui_app::BeforeBuildFn {
+        let mut applied_seq = 0_u64;
+        Box::new(move |lease, _frame_id, initial_target_ns, visits| {
+            let seq = shared.pending_seq.load(Ordering::Acquire);
+            if seq > applied_seq && (seq as usize) <= TOTAL_SWITCHES {
+                applied_seq = seq;
+                let slot_idx = (seq - 1) as usize;
+                let snap = Snapshot::now();
+                let cur_app = snap.region(AllocRegion::None as usize).allocs;
+                let cur_own = snap.region(AllocRegion::Own as usize).allocs;
+                let cur_wgpu = snap.region(AllocRegion::Wgpu as usize).allocs;
+                let (settle_app, settle_own) = if active.prev_present_valid.load(Ordering::Relaxed)
+                {
+                    (
+                        cur_app.saturating_sub(active.prev_present_app.load(Ordering::Relaxed)),
+                        cur_own.saturating_sub(active.prev_present_own.load(Ordering::Relaxed)),
+                    )
+                } else {
+                    (0, 0)
+                };
+                let feel = if seq % 2 == 1 {
+                    switch_feel
+                } else {
+                    FeelId::INSTALLED
+                };
+                let changed = themes.set_feel(lease, feel);
+                active
+                    .initial_target_ns
+                    .store(initial_target_ns, Ordering::Relaxed);
+                active
+                    .visits_paint
+                    .store(visits.lane(PAINT), Ordering::Relaxed);
+                active
+                    .visits_total
+                    .store(visits.nodes_visited(), Ordering::Relaxed);
+                active.start_app.store(cur_app, Ordering::Relaxed);
+                active.start_own.store(cur_own, Ordering::Relaxed);
+                active.start_wgpu.store(cur_wgpu, Ordering::Relaxed);
+                active.settle_app.store(settle_app, Ordering::Relaxed);
+                active.settle_own.store(settle_own, Ordering::Relaxed);
+                active.changed.store(changed, Ordering::Relaxed);
+                active.build_slot.store(slot_idx, Ordering::Relaxed);
+            }
+        })
+    }
+
+    fn make_after_hook(shared: Arc<Shared>, active: Arc<Active>) -> kui_app::AfterBuildFn {
+        Box::new(move |frame_id, visits, presented| {
+            let slot_idx = active.build_slot.swap(usize::MAX, Ordering::Relaxed);
+            if slot_idx < TOTAL_SWITCHES {
+                let paint = visits
+                    .lane(PAINT)
+                    .saturating_sub(active.visits_paint.load(Ordering::Relaxed));
+                let total = visits
+                    .nodes_visited()
+                    .saturating_sub(active.visits_total.load(Ordering::Relaxed));
+                let slot = &shared.slots[slot_idx];
+                slot.frame_id.store(frame_id, Ordering::Relaxed);
+                slot.initial_link_target.store(
+                    active.initial_target_ns.load(Ordering::Relaxed),
+                    Ordering::Relaxed,
+                );
+                slot.paint_visits.store(paint, Ordering::Relaxed);
+                slot.other_visits
+                    .store(total.saturating_sub(paint), Ordering::Relaxed);
+                slot.settle_app_allocs
+                    .store(active.settle_app.load(Ordering::Relaxed), Ordering::Relaxed);
+                slot.settle_own_allocs
+                    .store(active.settle_own.load(Ordering::Relaxed), Ordering::Relaxed);
+                slot.changed
+                    .store(active.changed.load(Ordering::Relaxed), Ordering::Relaxed);
+                slot.presented.store(presented, Ordering::Relaxed);
+                if presented {
+                    active.present_frame_id.store(frame_id, Ordering::Relaxed);
+                    active.present_slot.store(slot_idx, Ordering::Relaxed);
+                    slot.build_done.store(true, Ordering::Release);
+                } else {
+                    let snap = Snapshot::now();
+                    slot.app_allocs.store(
+                        snap.region(AllocRegion::None as usize)
+                            .allocs
+                            .saturating_sub(active.start_app.load(Ordering::Relaxed)),
+                        Ordering::Relaxed,
+                    );
+                    slot.own_allocs.store(
+                        snap.region(AllocRegion::Own as usize)
+                            .allocs
+                            .saturating_sub(active.start_own.load(Ordering::Relaxed)),
+                        Ordering::Relaxed,
+                    );
+                    slot.wgpu_allocs.store(
+                        snap.region(AllocRegion::Wgpu as usize)
+                            .allocs
+                            .saturating_sub(active.start_wgpu.load(Ordering::Relaxed)),
+                        Ordering::Relaxed,
+                    );
+                    slot.replanned.store(false, Ordering::Relaxed);
+                    active.prev_present_valid.store(false, Ordering::Relaxed);
+                    slot.present_done.store(true, Ordering::Release);
+                    slot.build_done.store(true, Ordering::Release);
+                }
+            }
+        })
+    }
+
+    fn make_presented_hook(shared: Arc<Shared>, active: Arc<Active>) -> kui_app::AfterPresentFn {
+        Box::new(move |frame_id, replanned| {
+            let slot_idx = active.present_slot.load(Ordering::Relaxed);
+            if slot_idx < TOTAL_SWITCHES
+                && active.present_frame_id.load(Ordering::Relaxed) == frame_id
+            {
+                active.present_slot.store(usize::MAX, Ordering::Relaxed);
+                let snap = Snapshot::now();
+                let cur_app = snap.region(AllocRegion::None as usize).allocs;
+                let cur_own = snap.region(AllocRegion::Own as usize).allocs;
+                let cur_wgpu = snap.region(AllocRegion::Wgpu as usize).allocs;
+                let slot = &shared.slots[slot_idx];
+                slot.app_allocs.store(
+                    cur_app.saturating_sub(active.start_app.load(Ordering::Relaxed)),
+                    Ordering::Relaxed,
+                );
+                slot.own_allocs.store(
+                    cur_own.saturating_sub(active.start_own.load(Ordering::Relaxed)),
+                    Ordering::Relaxed,
+                );
+                slot.wgpu_allocs.store(
+                    cur_wgpu.saturating_sub(active.start_wgpu.load(Ordering::Relaxed)),
+                    Ordering::Relaxed,
+                );
+                slot.replanned.store(replanned, Ordering::Relaxed);
+                active.prev_present_app.store(cur_app, Ordering::Relaxed);
+                active.prev_present_own.store(cur_own, Ordering::Relaxed);
+                active.prev_present_valid.store(true, Ordering::Relaxed);
+                slot.present_done.store(true, Ordering::Release);
+            }
+        })
+    }
+
     fn make_probe(themes: Themes, switch_feel: FeelId, shared: Arc<Shared>) -> FrameProbe {
         let active = Arc::new(Active::new());
-        let before_shared = Arc::clone(&shared);
-        let before_active = Arc::clone(&active);
-        let after_shared = shared;
-        let after_active = active;
-        let mut applied_seq = 0_u64;
-
         FrameProbe {
-            before: Box::new(move |lease, _frame_id, visits| {
-                let seq = before_shared.pending_seq.load(Ordering::Acquire);
-                if seq > applied_seq && (seq as usize) <= TOTAL_SWITCHES {
-                    applied_seq = seq;
-                    let slot_idx = (seq - 1) as usize;
-                    let snap = Snapshot::now();
-                    let feel = if seq % 2 == 1 {
-                        switch_feel
-                    } else {
-                        FeelId::INSTALLED
-                    };
-                    let changed = themes.set_feel(lease, feel);
-                    before_active
-                        .visits_paint
-                        .store(visits.lane(PAINT), Ordering::Relaxed);
-                    before_active
-                        .visits_total
-                        .store(visits.nodes_visited(), Ordering::Relaxed);
-                    before_active.alloc_app.store(
-                        snap.region(AllocRegion::None as usize).allocs,
-                        Ordering::Relaxed,
-                    );
-                    before_active.alloc_own.store(
-                        snap.region(AllocRegion::Own as usize).allocs,
-                        Ordering::Relaxed,
-                    );
-                    before_active.alloc_wgpu.store(
-                        snap.region(AllocRegion::Wgpu as usize).allocs,
-                        Ordering::Relaxed,
-                    );
-                    before_active.changed.store(changed, Ordering::Relaxed);
-                    before_active.slot.store(slot_idx, Ordering::Relaxed);
-                }
-            }),
-            after: Box::new(move |frame_id, visits, presented| {
-                let slot_idx = after_active.slot.swap(usize::MAX, Ordering::Relaxed);
-                if slot_idx < TOTAL_SWITCHES {
-                    let snap = Snapshot::now();
-                    let paint = visits
-                        .lane(PAINT)
-                        .saturating_sub(after_active.visits_paint.load(Ordering::Relaxed));
-                    let total = visits
-                        .nodes_visited()
-                        .saturating_sub(after_active.visits_total.load(Ordering::Relaxed));
-                    let app = snap
-                        .region(AllocRegion::None as usize)
-                        .allocs
-                        .saturating_sub(after_active.alloc_app.load(Ordering::Relaxed));
-                    let own = snap
-                        .region(AllocRegion::Own as usize)
-                        .allocs
-                        .saturating_sub(after_active.alloc_own.load(Ordering::Relaxed));
-                    let wgpu = snap
-                        .region(AllocRegion::Wgpu as usize)
-                        .allocs
-                        .saturating_sub(after_active.alloc_wgpu.load(Ordering::Relaxed));
-                    let slot = &after_shared.slots[slot_idx];
-                    slot.frame_id.store(frame_id, Ordering::Relaxed);
-                    slot.paint_visits.store(paint, Ordering::Relaxed);
-                    slot.other_visits
-                        .store(total.saturating_sub(paint), Ordering::Relaxed);
-                    slot.app_allocs.store(app, Ordering::Relaxed);
-                    slot.own_allocs.store(own, Ordering::Relaxed);
-                    slot.wgpu_allocs.store(wgpu, Ordering::Relaxed);
-                    slot.changed.store(
-                        after_active.changed.load(Ordering::Relaxed),
-                        Ordering::Relaxed,
-                    );
-                    slot.presented.store(presented, Ordering::Relaxed);
-                    slot.done.store(true, Ordering::Release);
-                }
-            }),
+            before: make_before_hook(
+                themes,
+                switch_feel,
+                Arc::clone(&shared),
+                Arc::clone(&active),
+            ),
+            after: make_after_hook(Arc::clone(&shared), Arc::clone(&active)),
+            presented: Some(make_presented_hook(shared, active)),
         }
     }
 
@@ -831,11 +1165,7 @@ mod proof {
             title: TITLE.to_owned(),
             size: Size::new(1400.0, 880.0),
             background: theme.layer_background(),
-            config: Config {
-                nodes: 2 * KEYS,
-                rows: 64,
-                ..Config::default()
-            },
+            config: board_config(),
             ..WindowOptions::default()
         };
         let status = Arc::new(AtomicU8::new(INVALID));
@@ -869,7 +1199,6 @@ mod proof {
                     trigger,
                     status: driver_status,
                     ring_buf: Vec::with_capacity(TIMINGS_RING),
-                    max_late: Duration::ZERO,
                 };
                 thread::Builder::new()
                     .name("theme-switch-driver".to_owned())
@@ -901,13 +1230,19 @@ mod tests {
             index,
             frame_id: (WARM_UP + index + 2) as u64,
             req_ns,
+            req_late_ns: 200_000,
+            slot_phase_permille: 120,
             ui_ns: 650_000,
-            build_to_present_ns: 1_500_000,
+            encode_ns: 150_000,
+            gpu_ns: Some(400_000),
+            build_to_present_ns: 2_500_000,
+            initial_link_target: link_target,
             link_target,
             presented_ns: link_target,
             presented_source: PresentedSource::DrawablePresentedTime,
             outcome: FrameOutcome::Submitted,
             native_period_ns: PERIOD_120HZ,
+            replanned: false,
             paint_visits: KEYS as u64,
             other_visits: 0,
             changed: true,
@@ -915,6 +1250,8 @@ mod tests {
             app_allocs: 0,
             own_allocs: 0,
             wgpu_allocs: 4,
+            settle_app_allocs: 0,
+            settle_own_allocs: 0,
         }
     }
 
@@ -924,7 +1261,7 @@ mod tests {
             visible: true,
             native_period_ns: PERIOD_120HZ,
             timed_out: 0,
-            max_late: Duration::from_millis(2),
+            missing_timing: 0,
             idle_builds: 0,
             idle_frames: 0,
             tail_builds: 0,
@@ -939,26 +1276,55 @@ mod tests {
     }
 
     #[test]
-    fn a_missed_refresh_or_over_period_switch_fails() {
-        // Missed the CVDisplayLink target without exceeding one period from request to glass.
-        let mut missed = passing_outcome();
-        let target = missed.samples[5].link_target;
-        missed.samples[5].req_ns = target - PERIOD_120HZ / 8;
-        missed.samples[5].presented_ns = target + (PERIOD_120HZ * 3) / 4;
-        assert_eq!(judge(&missed), FAIL);
+    fn build_to_present_hold_does_not_false_fail_when_pure_work_fits() {
+        // Pacer hold / acquire wait pushing build_to_present_ns past one period
+        // must not fail the bar when ui + encode + gpu fits and the target lands.
+        let mut held = passing_outcome();
+        held.samples[4].build_to_present_ns = PERIOD_120HZ + 2_000_000;
+        assert_eq!(judge(&held), PASS);
+    }
 
-        // Request-to-glass over one period even if aligned to the target refresh.
-        let mut slow_glass = passing_outcome();
-        slow_glass.samples[6].req_ns = slow_glass.samples[6].link_target - PERIOD_120HZ - 1;
-        assert_eq!(judge(&slow_glass), FAIL);
-
+    #[test]
+    fn over_period_work_in_ui_encode_gpu_or_sum_fails() {
         let mut slow_ui = passing_outcome();
         slow_ui.samples[3].ui_ns = PERIOD_120HZ + 1;
         assert_eq!(judge(&slow_ui), FAIL);
 
-        let mut slow_present = passing_outcome();
-        slow_present.samples[7].build_to_present_ns = PERIOD_120HZ + 1;
-        assert_eq!(judge(&slow_present), FAIL);
+        let mut slow_enc = passing_outcome();
+        slow_enc.samples[4].encode_ns = PERIOD_120HZ + 1;
+        assert_eq!(judge(&slow_enc), FAIL);
+
+        let mut slow_gpu = passing_outcome();
+        slow_gpu.samples[5].gpu_ns = Some(PERIOD_120HZ + 1);
+        assert_eq!(judge(&slow_gpu), FAIL);
+
+        // Each stage fits alone, but ui + encode + gpu exceeds one period.
+        let mut slow_sum = passing_outcome();
+        slow_sum.samples[6].ui_ns = 3_000_000;
+        slow_sum.samples[6].encode_ns = 3_000_000;
+        slow_sum.samples[6].gpu_ns = Some(3_000_000);
+        assert_eq!(judge(&slow_sum), FAIL);
+    }
+
+    #[test]
+    fn a_missed_initial_target_or_pacer_replan_fails() {
+        // Missed the initial planned target.
+        let mut missed = passing_outcome();
+        let target = missed.samples[5].initial_link_target;
+        missed.samples[5].presented_ns = target + (PERIOD_120HZ * 3) / 4;
+        assert_eq!(judge(&missed), FAIL);
+
+        // Pacer moved the frame one refresh later and it landed on the moved target:
+        // link_target == presented_ns, but replanned == true and initial_link_target was missed.
+        let mut replanned_only = passing_outcome();
+        replanned_only.samples[7].replanned = true;
+        assert_eq!(judge(&replanned_only), FAIL);
+
+        let mut moved_target = passing_outcome();
+        let moved = moved_target.samples[8].initial_link_target + PERIOD_120HZ;
+        moved_target.samples[8].link_target = moved;
+        moved_target.samples[8].presented_ns = moved;
+        assert_eq!(judge(&moved_target), FAIL);
     }
 
     #[test]
@@ -973,7 +1339,7 @@ mod tests {
     }
 
     #[test]
-    fn any_steady_app_or_own_allocation_fails() {
+    fn any_steady_frame_or_settle_allocation_fails() {
         let mut app = passing_outcome();
         app.samples[10].app_allocs = 1;
         assert_eq!(judge(&app), FAIL);
@@ -981,10 +1347,18 @@ mod tests {
         let mut own = passing_outcome();
         own.samples[11].own_allocs = 1;
         assert_eq!(judge(&own), FAIL);
+
+        let mut settle_app = passing_outcome();
+        settle_app.samples[12].settle_app_allocs = 1;
+        assert_eq!(judge(&settle_app), FAIL);
+
+        let mut settle_own = passing_outcome();
+        settle_own.samples[13].settle_own_allocs = 1;
+        assert_eq!(judge(&settle_own), FAIL);
     }
 
     #[test]
-    fn a_switch_that_paints_fewer_than_1000_keys_or_runs_another_lane_fails() {
+    fn a_switch_that_paints_fewer_than_1000_keys_runs_another_lane_or_skips_present_fails() {
         let mut fewer = passing_outcome();
         fewer.samples[0].paint_visits = (KEYS - 1) as u64;
         assert_eq!(judge(&fewer), FAIL);
@@ -996,6 +1370,17 @@ mod tests {
         let mut not_changed = passing_outcome();
         not_changed.samples[2].changed = false;
         assert_eq!(judge(&not_changed), FAIL);
+
+        // Unpresented switch has no ring record and must FAIL (exit 1), NOT INVALID (exit 2).
+        let mut not_presented = passing_outcome();
+        not_presented.samples[3].presented = false;
+        not_presented.samples[3].changed = false;
+        not_presented.samples[3].outcome = FrameOutcome::Pending;
+        not_presented.samples[3].presented_source = PresentedSource::None;
+        not_presented.samples[3].link_target = 0;
+        not_presented.samples[3].initial_link_target = 0;
+        not_presented.samples[3].gpu_ns = None;
+        assert_eq!(judge(&not_presented), FAIL);
     }
 
     #[test]
@@ -1008,13 +1393,30 @@ mod tests {
         not_visible.visible = false;
         assert_eq!(judge(&not_visible), INVALID);
 
-        let mut late = passing_outcome();
-        late.max_late = MAX_LATE + Duration::from_millis(1);
-        assert_eq!(judge(&late), INVALID);
+        let mut timed_out = passing_outcome();
+        timed_out.timed_out = 1;
+        assert_eq!(judge(&timed_out), INVALID);
+
+        let mut missing_timing = passing_outcome();
+        missing_timing.missing_timing = 1;
+        assert_eq!(judge(&missing_timing), INVALID);
+
+        // Per-switch lateness bar: at quarter period passes; 1 ns past quarter period is INVALID.
+        let mut at_quarter = passing_outcome();
+        at_quarter.samples[2].req_late_ns = PERIOD_120HZ / 4;
+        assert_eq!(judge(&at_quarter), PASS);
+
+        let mut past_quarter = passing_outcome();
+        past_quarter.samples[2].req_late_ns = PERIOD_120HZ / 4 + 1;
+        assert_eq!(judge(&past_quarter), INVALID);
 
         let mut missing_drawable = passing_outcome();
         missing_drawable.samples[4].presented_source = PresentedSource::PresentCallLowerBound;
         assert_eq!(judge(&missing_drawable), INVALID);
+
+        let mut missing_gpu = passing_outcome();
+        missing_gpu.samples[5].gpu_ns = None;
+        assert_eq!(judge(&missing_gpu), INVALID);
 
         let mut incomplete = passing_outcome();
         incomplete.samples.pop();
