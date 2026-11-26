@@ -1495,3 +1495,55 @@ fn mixed_sealed_pinned_and_live_sequence_matches_fresh_records() {
         "mixed sealed/pinned/live incremental != fresh after feel+polarity+mute"
     );
 }
+
+#[test]
+fn root_with_look_and_set_look_strip_unmuted_flag() {
+    #[derive(PartialEq)]
+    struct Dummy;
+    impl Component for Dummy {
+        fn view(&self, _rd: &Rd<'_, lane::Build>, _ui: &mut Ui<'_>) {}
+    }
+
+    let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
+    unrooted.set_viewport(120, 120, 1.0);
+    let themes = probe::THEME.install(&mut unrooted.lease());
+    let base = themes.look();
+
+    // `Look::unmuted()` carries the private `CLEAR_OUTER` flag so it differs
+    // from `base` before binding, yet `Root::with_look` must strip it.
+    assert_ne!(base.unmuted(), base);
+    let root_unmuted = Root::with_look(Dummy, base.unmuted());
+    assert_eq!(root_unmuted.look(), base);
+    let root_unmuted_effects = Root::with_look(Dummy, base.unmuted().mute(Mute::EFFECTS));
+    assert_eq!(root_unmuted_effects.look(), base.mute(Mute::EFFECTS));
+
+    // `Root::set_look` strips the flag too: passing `base.unmuted()` when the
+    // root already holds `base` must not dirty Build, and passing
+    // `base.unmuted().mute(Mute::MOTION)` binds the normalized look.
+    let mut phases = unrooted.root(root_unmuted);
+    let mut delta = FrameDelta::with_capacity(DELTA);
+    phases.frame(true, &mut delta);
+    delta.reset();
+
+    let before = phases.visits();
+    assert!(Root::<Dummy>::set_look(&mut phases.lease(), base.unmuted()));
+    phases.frame(false, &mut delta);
+    assert_eq!(
+        phases.visits().since(before).lane(BUILD),
+        0,
+        "set_look(base.unmuted()) must compare equal to base after stripping CLEAR_OUTER"
+    );
+    assert_eq!(
+        phases.body::<Root<Dummy>>(phases.root()).unwrap().look(),
+        base
+    );
+
+    assert!(Root::<Dummy>::set_look(
+        &mut phases.lease(),
+        base.unmuted().mute(Mute::MOTION)
+    ));
+    assert_eq!(
+        phases.body::<Root<Dummy>>(phases.root()).unwrap().look(),
+        base.mute(Mute::MOTION)
+    );
+}

@@ -7,7 +7,7 @@ use kui_core::node::{LaneBits, MountSpec, NodeId, NodeKind};
 use kui_core::phase::{BUILD, Body, BuildCx, Lease, MeasureCx, Rd, lane};
 
 use crate::Ui;
-use crate::look::{Look, WidgetProps};
+use crate::look::{Look, Mute, WidgetProps};
 
 /// A node the builder names, with this value its props.
 ///
@@ -168,7 +168,10 @@ impl<C: Component> Root<C> {
     /// root (a menu, a modal), mounted as another table root once the
     /// window's theme is installed.
     pub const fn with_look(component: C, look: Look) -> Self {
-        Self { component, look }
+        Self {
+            component,
+            look: look.apply_outer_mute(Mute::NONE),
+        }
     }
 
     /// The component this root shows.
@@ -197,6 +200,7 @@ impl<C: Component> Root<C> {
         let Some(body) = lease.body_mut::<Self>(node) else {
             return false;
         };
+        let look = look.apply_outer_mute(Mute::NONE);
         if body.look != look {
             body.look = look;
             lease.dirty(node, LaneBits::from_bits(1 << BUILD));
