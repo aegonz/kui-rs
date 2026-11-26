@@ -1,16 +1,14 @@
 //! [`Surface`]: themed elevation panel wrapper (`Deck`, `Bay`, `Raised`,
 //! `Float`) drawn from the active [`crate::Feel`].
 
-use kui_core::layout::{Constraints, EdgeInsets, Size};
-use kui_core::node::{MountSpec, NodeKind, RecordReserve, SegmentSpec};
+use kui_core::layout::{EdgeInsets, Padding, Size};
+use kui_core::node::{MountSpec, RecordReserve, SegmentSpec};
 use kui_core::phase::{Body, MeasureCx, PaintCx, PlaceCx, Rd, lane};
 use kui_records::KindId;
 
 use crate::feel::{Finish, Part, PartDraw, State, paint_part};
+use crate::kinds;
 use crate::look::WidgetProps;
-
-/// The surface's node kind.
-const KIND: NodeKind = NodeKind::new(3);
 
 /// The largest quad cap of any [`Elevation`]'s [`Part`]. Reserving it across
 /// all elevations lets a node switch elevation in place without crossing a
@@ -100,7 +98,9 @@ impl Surface {
         }
     }
 
-    /// A depth-0 deck surface ([`Elevation::Deck`]).
+    /// A depth-0 deck surface ([`Elevation::Deck`]), drawing a flat deck quad
+    /// (`Token::Bg`). Use this for a deck-coloured region nested inside another
+    /// surface; the window's own background already clears to the deck colour.
     #[must_use]
     pub const fn deck() -> Self {
         Self::new(Elevation::Deck)
@@ -136,7 +136,7 @@ impl Surface {
     pub(crate) const fn spec(&self) -> MountSpec {
         MountSpec {
             reserve: RESERVE,
-            ..MountSpec::new(KIND).segment(SegmentSpec {
+            ..MountSpec::new(kinds::SURFACE).segment(SegmentSpec {
                 overlay: false,
                 root: false,
             })
@@ -144,8 +144,8 @@ impl Surface {
     }
 }
 
-/// [`Surface`]'s zero-sized body: lays out children inside its insets and
-/// paints its elevation recipe behind them.
+/// [`Surface`]'s zero-sized body: lays out children inside its insets via
+/// [`kui_core::layout::Padding`] and paints its elevation recipe behind them.
 pub struct SurfaceBody;
 
 impl SurfaceBody {
@@ -154,54 +154,16 @@ impl SurfaceBody {
     }
 }
 
-/// `value` rounded to whole device pixels at `scale` (0 for negative/non-finite).
-fn pixels(value: f32, scale: f32) -> u64 {
-    let px = (value * scale).round();
-    if px.is_finite() && px > 0.0 {
-        px as u64
-    } else {
-        0
-    }
-}
-
-/// `[left, top, right, bottom]` insets in whole device pixels at `scale`.
-fn inset_pixels(insets: EdgeInsets, scale: f32) -> [u64; 4] {
-    [insets.left, insets.top, insets.right, insets.bottom].map(|inset| pixels(inset, scale))
-}
-
 impl Body for SurfaceBody {
     fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
         let surface = rd.widget::<Surface>();
         let layout = surface.look.read(rd).layout(rd, surface.elevation.part());
         let insets = surface.padding.unwrap_or(layout.insets);
-        let (c, scale) = (cx.constraints(), cx.scale());
-        let [left, top, right, bottom] = inset_pixels(insets, scale);
-        let (across, down) = (left + right, top + bottom);
-        let less = |value: f32, inset: u64| {
-            if value.is_finite() {
-                pixels(value, scale).saturating_sub(inset) as f32 / scale
-            } else {
-                value
-            }
-        };
-        let inner = Constraints {
-            min: Size::new(less(c.min.width, across), less(c.min.height, down)),
-            max: Size::new(less(c.max.width, across), less(c.max.height, down)),
-        };
-        let mut children = Size::ZERO;
-        let mut next = cx.first_child();
-        while let Some(child) = next {
-            next = cx.next_sibling(child);
-            let measured = cx.measure(child, inner);
-            children = Size::new(
-                children.width.max(measured.width),
-                children.height.max(measured.height),
-            );
-        }
-        let width = ((pixels(children.width, scale) + across) as f32 / scale).max(layout.min.width);
-        let height =
-            ((pixels(children.height, scale) + down) as f32 / scale).max(layout.min.height);
-        c.constrain(Size::new(width, height))
+        let size = Padding { insets }.measure(rd, cx);
+        cx.constraints().constrain(Size::new(
+            size.width.max(layout.min.width),
+            size.height.max(layout.min.height),
+        ))
     }
 
     fn place(&mut self, rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
@@ -213,14 +175,7 @@ impl Body for SurfaceBody {
                 .layout(rd, surface.elevation.part())
                 .insets
         });
-        let scale = cx.scale();
-        let [left, top, ..] = inset_pixels(insets, scale);
-        let (x, y) = (left as f32 / scale, top as f32 / scale);
-        let mut next = cx.first_child();
-        while let Some(child) = next {
-            next = cx.next_sibling(child);
-            cx.place(child, x, y);
-        }
+        Padding { insets }.place(rd, cx);
     }
 
     fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {

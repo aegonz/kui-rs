@@ -2,41 +2,37 @@
 //! [`Interaction`] rules.
 //!
 //! When checked (latched), the toggle draws in [`State::Selected`] (which
-//! outranks hover under Soft Rubber, keeping the sunken face and
-//! [`Token::Accent`] ink) along with an indicator pip resolved solely from
-//! theme [`Token`]s (zero literal colours).
+//! outranks hover so hovering a latched toggle keeps its selected recipe and
+//! skips Paint) along with an indicator pip resolved solely from theme
+//! [`Token`]s (zero literal colours).
 
 use std::marker::PhantomData;
 
 use kui_core::input::{CursorIcon, Event, Handled};
 use kui_core::layout::{Align2, Size};
-use kui_core::node::{LaneBits, MountSpec, NodeFlags, NodeKind, RecordReserve, SegmentSpec};
+use kui_core::node::{MountSpec, RecordReserve};
 use kui_core::paint::CornerRadii;
-use kui_core::phase::{
-    Action, Body, CursorCx, EventCx, Lease, MeasureCx, PAINT, PaintCx, Rd, lane,
-};
+use kui_core::phase::{Action, Body, CursorCx, EventCx, Lease, MeasureCx, PaintCx, Rd, lane};
 use kui_records::KindId;
 use kui_text::StyleId;
 
 use crate::button::Interaction;
+use crate::control::{
+    PAINT_LANE, content_max_width, control_cursor, control_spec, measure_labeled, press_dy,
+};
 use crate::feel::{Finish, Part, PartDraw, State, paint_part};
+use crate::kinds;
 use crate::look::{WidgetInput, WidgetProps};
 use crate::text::Text;
 use crate::theme::Token;
 use crate::widget::Widget;
 
-/// Paint's lane bit, to mark on state or ring transitions.
-const PAINT_LANE: LaneBits = LaneBits::from_bits(1 << PAINT);
-
-/// The toggle's node kind.
-const KIND: NodeKind = NodeKind::new(5);
-
 /// Diameter of the latched indicator pip in logical points.
-pub const INDICATOR_SIZE: f32 = 6.0;
+const INDICATOR_SIZE: f32 = 6.0;
 
 /// Horizontal gap between the indicator pip and an attached label in logical
 /// points.
-pub const INDICATOR_GAP: f32 = 6.0;
+const INDICATOR_GAP: f32 = 6.0;
 
 /// Chassis quads (`Part::Key` + `Part::FocusRing`) plus 1 indicator pip quad.
 const RESERVE: RecordReserve =
@@ -44,31 +40,23 @@ const RESERVE: RecordReserve =
 
 /// What a [`Toggle`] runs when activated (click, Enter, Space).
 ///
-/// Implemented for `()` (no-op), [`Action<S, M, ()>`] (state-driven flip), and
-/// [`Action<S, M, bool>`] (receives `!checked` from the last Build's props).
-///
-/// **Stale props within one input batch:** `Phases::dispatch` delivers an
-/// entire input batch without running Build between inputs. A reducer that must
-/// flip cleanly across two clicks in one batch (or latch once) reads and edits
-/// its state cell directly rather than trusting `next` from stale props alone.
+/// Implemented for `()` (no-op) and [`Action<S, M, ()>`] (state-reading flip).
+/// Because `Phases::dispatch` delivers an entire input batch without running
+/// Build between inputs, reducers always read and flip their own state cell
+/// directly rather than relying on a stale boolean captured from the last
+/// Build's props.
 pub trait OnToggle: Copy + PartialEq + Send + 'static {
-    /// Fire the toggle handler with proposed next state `next` (`!checked`).
-    fn toggle(&self, lease: &mut Lease<'_>, next: bool);
+    /// Fire the toggle handler through the window's lease.
+    fn toggle(&self, lease: &mut Lease<'_>);
 }
 
 impl OnToggle for () {
-    fn toggle(&self, _lease: &mut Lease<'_>, _next: bool) {}
+    fn toggle(&self, _lease: &mut Lease<'_>) {}
 }
 
 impl<S: 'static, M: Copy + PartialEq + Send + 'static> OnToggle for Action<S, M, ()> {
-    fn toggle(&self, lease: &mut Lease<'_>, _next: bool) {
+    fn toggle(&self, lease: &mut Lease<'_>) {
         lease.fire(self, ());
-    }
-}
-
-impl<S: 'static, M: Copy + PartialEq + Send + 'static> OnToggle for Action<S, M, bool> {
-    fn toggle(&self, lease: &mut Lease<'_>, next: bool) {
-        lease.fire(self, next);
     }
 }
 
@@ -88,9 +76,14 @@ pub const fn toggle_state(interaction: Interaction, enabled: bool, checked: bool
 }
 
 /// Indicator pip token: never a literal colour.
+///
+/// Disabled toggles preserve a checked signal by token alone: [`Token::Muted`]
+/// when `checked && !enabled` versus [`Token::MutedDim`] when unchecked.
 const fn indicator_token(finish: Finish, enabled: bool, checked: bool) -> Token {
-    if !enabled || !checked {
+    if !checked {
         Token::MutedDim
+    } else if !enabled {
+        Token::Muted
     } else if matches!(finish, Finish::Primary) {
         Token::AccentInk
     } else {
@@ -186,23 +179,7 @@ impl<C: OnToggle> Widget for Toggle<C> {
     type Body = ToggleBody<C>;
 
     fn spec(&self) -> MountSpec {
-        let flags = if self.enabled {
-            NodeFlags::POINTER | NodeFlags::CURSOR | NodeFlags::FOCUSABLE
-        } else {
-            NodeFlags::POINTER | NodeFlags::CURSOR
-        };
-        let reserve = match &self.label {
-            None => RESERVE,
-            Some((text, _)) => RESERVE.glyph_run(u32::try_from(text.len()).unwrap_or(u32::MAX)),
-        };
-        MountSpec {
-            flags,
-            reserve,
-            ..MountSpec::new(KIND).segment(SegmentSpec {
-                overlay: false,
-                root: false,
-            })
-        }
+        control_spec(kinds::TOGGLE, RESERVE, self.enabled, self.label.as_ref())
     }
 
     fn make() -> ToggleBody<C> {
@@ -235,28 +212,12 @@ impl<C: OnToggle> Body for ToggleBody<C> {
     fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
         let toggle = rd.widget::<Toggle<C>>();
         let layout = toggle.look.read(rd).layout(rd, Part::Key);
-        let insets = layout.insets;
-        if let Some((ref text, style)) = toggle.label {
-            let measured = cx.text(text.as_str(), style);
-            let content_w = INDICATOR_SIZE + INDICATOR_GAP + measured.size.width;
-            let content_h = measured.size.height.max(INDICATOR_SIZE);
-            let raw = Size::new(
-                (content_w + insets.left + insets.right).max(layout.min.width),
-                (content_h + insets.top + insets.bottom).max(layout.min.height),
-            );
-            let size = cx.constraints().constrain(raw);
-            if let Some(first_baseline) = measured.first_baseline {
-                let center_y = insets.top + 0.5 * (size.height - insets.top - insets.bottom);
-                cx.set_baseline((center_y - 0.5 * measured.size.height + first_baseline).max(0.0));
-            }
-            size
+        let extra_w = if toggle.label.is_some() {
+            INDICATOR_SIZE + INDICATOR_GAP
         } else {
-            let raw = Size::new(
-                (INDICATOR_SIZE + insets.left + insets.right).max(layout.min.width),
-                (INDICATOR_SIZE + insets.top + insets.bottom).max(layout.min.height),
-            );
-            cx.constraints().constrain(raw)
-        }
+            INDICATOR_SIZE
+        };
+        measure_labeled(cx, layout, extra_w, INDICATOR_SIZE, toggle.label.as_ref())
     }
 
     fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
@@ -277,14 +238,9 @@ impl<C: OnToggle> Body for ToggleBody<C> {
         let ink = paint_part(cx, look, part);
 
         let insets = recipe.layout.insets;
-        let press_dy = if matches!(state, State::Pressed | State::Selected) {
-            recipe.press.dy
-        } else {
-            0.0
-        };
         let inner_w = (size.width - insets.left - insets.right).max(0.0);
         let inner_h = (size.height - insets.top - insets.bottom).max(0.0);
-        let center_y = insets.top + 0.5 * inner_h + press_dy;
+        let center_y = insets.top + 0.5 * inner_h + press_dy(recipe, state);
 
         let pip_x = if toggle.label.is_some() {
             insets.left
@@ -302,11 +258,14 @@ impl<C: OnToggle> Body for ToggleBody<C> {
         if let Some((ref text, style)) = toggle.label
             && ink != Token::Clear
         {
-            let text_x = insets.left + INDICATOR_SIZE + INDICATOR_GAP;
-            cx.text_str(
+            let chrome_w = INDICATOR_SIZE + INDICATOR_GAP;
+            let text_x = insets.left + chrome_w;
+            let max_text_w = content_max_width(cx.committed_max_width(), insets, chrome_w);
+            cx.text_str_within(
                 [text_x, center_y],
                 text.as_str(),
                 style,
+                max_text_w,
                 Align2::LEFT_CENTER,
                 look.paint(ink),
             );
@@ -318,30 +277,24 @@ impl<C: OnToggle> Body for ToggleBody<C> {
             return Handled::No;
         };
         let (enabled, checked, on_toggle) = (toggle.enabled, toggle.checked, toggle.on_toggle);
-        let before_state = toggle_state(self.interaction, enabled, checked);
-        let before_ring = self.interaction.ring(enabled);
-        let out = self.interaction.event(event, enabled, cx.size());
-        let after_state = toggle_state(self.interaction, enabled, checked);
-        let after_ring = self.interaction.ring(enabled);
+        let out = self.interaction.event_with(event, enabled, cx.size(), |i| {
+            toggle_state(i, enabled, checked)
+        });
         if out.capture {
             cx.capture();
         }
-        if after_state != before_state || after_ring != before_ring {
+        if out.changed {
             let node = cx.node();
             cx.lease().dirty(node, PAINT_LANE);
         }
         if out.activate {
-            on_toggle.toggle(cx.lease(), !checked);
+            on_toggle.toggle(cx.lease());
         }
         out.handled
     }
 
     fn cursor(&self, cx: &CursorCx<'_>) -> Option<CursorIcon> {
         let toggle = cx.widget::<Toggle<C>>()?;
-        Some(if toggle.enabled {
-            CursorIcon::Pointer
-        } else {
-            CursorIcon::NotAllowed
-        })
+        Some(control_cursor(toggle.enabled))
     }
 }

@@ -57,10 +57,15 @@ impl Text {
     /// The empty static text (`""`).
     pub const EMPTY: Self = Self::Static("");
 
-    /// Wrap a runtime `Arc<str>` for pointer-compared sharing in props.
+    /// Wrap a pre-allocated runtime `Arc<str>` for pointer-compared sharing in
+    /// props.
+    ///
+    /// Takes `Arc<str>` directly (never `String` or `&str`) so a `view` cannot
+    /// accidentally allocate a fresh `Arc` on every Build: create the shared
+    /// `Arc<str>` once in state and clone/share its handle into props.
     #[must_use]
-    pub fn shared(text: impl Into<Arc<str>>) -> Self {
-        Self::Shared(ByPtr::new(text.into()))
+    pub const fn shared(text: Arc<str>) -> Self {
+        Self::Shared(ByPtr::new(text))
     }
 
     /// Borrow the text as a string slice.
@@ -401,6 +406,12 @@ impl<const N: usize> fmt::Display for InlineText<N> {
     }
 }
 
+/// Appends formatted chunks via [`InlineText::try_push_str`].
+///
+/// Overflow fails **per chunk**: a multi-chunk `write!(buf, "{a}{b}")` that
+/// overflows in `b` returns `Err(fmt::Error)` and leaves `a` written in `buf`.
+/// Use [`InlineText::try_format`] when atomic all-or-nothing formatting into a
+/// fresh buffer is needed.
 impl<const N: usize> fmt::Write for InlineText<N> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         self.try_push_str(s).map_err(|_| fmt::Error)

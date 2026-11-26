@@ -968,8 +968,10 @@ impl Component for GridScreen {
         };
         ui.sized(SizedBox::width(300.0), |ui| {
             ui.grid(grid, |ui| {
-                for (i, (w, h)) in GRID_CELL_SIZES.into_iter().enumerate() {
-                    ui.key(i as u64).add(Spacer::fixed(Size::new(w, h)));
+                if !empty {
+                    for (i, (w, h)) in GRID_CELL_SIZES.into_iter().enumerate() {
+                        ui.key(i as u64).add(Spacer::fixed(Size::new(w, h)));
+                    }
                 }
             });
         });
@@ -1072,15 +1074,19 @@ fn grid_adapter_matches_core_grid_visits_shared_tracks_and_empty_guard() {
         delta.reset();
         assert_eq!(lanes(w.visits().since(before)), [1, 0, 0, 0]);
 
-        // Gap change re-runs ONLY the grid's Measure + Place (plus parent height climb).
+        // Gap change shrinks the 2 Fraction columns (cells 2 & 3) and grows Grid
+        // height (Grid + SizedBox + Root), leaving the 4 Fixed/Auto cells unvisited:
+        // 1 Build, 5 Measures (Grid+SizedBox+Root + 2 Fraction cells), 5 Places, 0 Paint.
         w.lease().update(st, |m, marks| m.gap.set(marks, 12.0));
         let before = w.visits();
         w.frame(false, &mut delta);
         delta.reset();
         let v = w.visits().since(before);
-        assert_eq!(v.lane(BUILD), 1);
-        assert!(v.lane(MEASURE) >= 1 && v.lane(PLACE) >= 1);
-        assert_eq!(v.lane(PAINT), 0);
+        assert_eq!(
+            lanes(v),
+            [1, 5, 5, 0],
+            "gap change: 1 Build, 5 Measures (Grid+SizedBox+Root+2 Fr cells, 0 Fixed/Auto cells), 5 Places, 0 Paint"
+        );
         assert!(bounds(&w, ui_cells[4])[1] > bounds(&core, core_cells[4])[1]);
 
         // Shared Tracks via ByPtr<Arc<[Track]>>.
@@ -1102,11 +1108,177 @@ fn grid_adapter_matches_core_grid_visits_shared_tracks_and_empty_guard() {
         delta.reset();
         assert_eq!(lanes(w.visits().since(before)), [1, 0, 0, 0]);
 
-        // Empty columns guard: completes cleanly without hanging.
+        // Empty columns with no children measures to Size::ZERO cleanly.
         w.lease().update(st, |m, marks| m.empty.set(marks, true));
         w.frame(false, &mut delta);
         delta.reset();
+        let root_child = w
+            .nodes()
+            .children(w.root())
+            .expect("root")
+            .iter()
+            .next()
+            .expect("sized");
+        let grid_node = w
+            .nodes()
+            .children(root_child)
+            .expect("sized")
+            .iter()
+            .next()
+            .expect("grid");
+        assert_eq!(w.rect(grid_node).unwrap(), [0.0, 0.0, 300.0, 0.0]);
     }
+}
+
+#[test]
+fn grid_gap_change_in_fixed_box_runs_exactly_one_measure_and_one_place() {
+    const FIXED_COLS: &[Track] = &[Track::Fixed(50.0), Track::Fixed(50.0)];
+    kui_core::state! {
+        struct GapOnly {
+            gap: Local<f32>,
+        }
+    }
+    #[derive(PartialEq)]
+    struct FixedGrid(Option<StateId<GapOnly>>);
+    impl Component for FixedGrid {
+        fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+            let gap = *rd.local(&rd.state(self.0.expect("st")).gap);
+            ui.sized(SizedBox::fixed(Size::new(300.0, 120.0)), |ui| {
+                ui.grid(GridLayout::new(FIXED_COLS).gap(gap), |ui| {
+                    for (i, (w, h)) in GRID_CELL_SIZES.into_iter().enumerate() {
+                        ui.key(i as u64).add(Spacer::fixed(Size::new(w, h)));
+                    }
+                });
+            });
+        }
+    }
+    let mut w = Phases::new(Config::default(), || {}, Root::new(FixedGrid(None)));
+    w.set_viewport(400, 400, 1.0);
+    let st = {
+        let mut lease = w.lease();
+        let st = lease.insert_state(|cx| GapOnly { gap: cx.local(4.0) });
+        let root = lease.root();
+        lease.body_mut::<Root<FixedGrid>>(root).unwrap().component.0 = Some(st);
+        st
+    };
+    let mut delta = FrameDelta::with_capacity(DELTA);
+    w.frame(false, &mut delta);
+    delta.reset();
+
+    w.lease().update(st, |m, marks| m.gap.set(marks, 10.0));
+    let before = w.visits();
+    w.frame(false, &mut delta);
+    let v = w.visits().since(before);
+    assert_eq!(
+        lanes(v),
+        [1, 1, 1, 0],
+        "fixed-box gap change must run exactly 1 Build, 1 Measure, 1 Place, 0 Paint"
+    );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "GridLayout with empty columns must not have children")]
+fn grid_empty_columns_with_children_trips_debug_assert() {
+    #[derive(PartialEq)]
+    struct BadGrid;
+    impl Component for BadGrid {
+        fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+            ui.grid(GridLayout::new(&[]), |ui| {
+                ui.add(Spacer::square(10.0));
+            });
+        }
+    }
+    let mut w = Phases::new(Config::default(), || {}, Root::new(BadGrid));
+    w.set_viewport(200, 200, 1.0);
+    let mut delta = FrameDelta::with_capacity(DELTA);
+    w.frame(false, &mut delta);
+}
+
+#[test]
+fn thin_divider_snaps_measured_thickness_to_drawn_pixel_floor() {
+    #[derive(PartialEq)]
+    struct ThinDiv;
+    impl Component for ThinDiv {
+        fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+            ui.column(Flex::column(), |ui| {
+                ui.add(Divider::horizontal().thickness(0.25));
+                ui.add(Spacer::height(10.0));
+            });
+        }
+    }
+    for scale in [1.0_f32, 2.0_f32] {
+        let mut w = Phases::new(Config::default(), || {}, Root::new(ThinDiv));
+        w.set_viewport((200.0 * scale) as u32, (200.0 * scale) as u32, scale);
+        {
+            let mut lease = w.lease();
+            let themes = THEME.install(&mut lease);
+            assert!(Root::<ThinDiv>::set_look(&mut lease, themes.look()));
+        }
+        let mut delta = FrameDelta::with_capacity(DELTA);
+        w.frame(false, &mut delta);
+        let div = nodes_of::<DividerBody>(&w)[0];
+        let spc = nodes_of::<SpacerBody>(&w)[0];
+        let expected_h = 1.0 / scale;
+        assert_eq!(
+            w.rect(div).unwrap()[3],
+            expected_h,
+            "scale {scale}: thin 0.25pt divider must measure 1 device px ({expected_h}pt)"
+        );
+        assert!(
+            w.rect(spc).unwrap()[1] >= expected_h,
+            "scale {scale}: next sibling must start at or after snapped divider height"
+        );
+    }
+}
+
+#[test]
+fn vertical_divider_in_unbounded_cross_axis_collapses_vs_bounded_control() {
+    #[derive(PartialEq)]
+    struct VertDivs;
+    impl Component for VertDivs {
+        fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+            ui.column(Flex::column(), |ui| {
+                // Unbounded cross height inside column: vertical divider measures 0 tall & draws 0 lines.
+                ui.row(Flex::row(), |ui| {
+                    ui.add(Spacer::square(20.0));
+                    ui.add(Divider::vertical());
+                    ui.add(Spacer::square(20.0));
+                });
+                // Bounded control: row inside fixed height 40pt -> divider measures 40pt & draws 1 line.
+                ui.sized(SizedBox::height(40.0), |ui| {
+                    ui.row(Flex::row(), |ui| {
+                        ui.add(Spacer::square(20.0));
+                        ui.add(Divider::vertical());
+                        ui.add(Spacer::square(20.0));
+                    });
+                });
+            });
+        }
+    }
+    let mut w = Phases::new(Config::default(), || {}, Root::new(VertDivs));
+    w.set_viewport(200, 200, 1.0);
+    {
+        let mut lease = w.lease();
+        let themes = THEME.install(&mut lease);
+        assert!(Root::<VertDivs>::set_look(&mut lease, themes.look()));
+    }
+    let mut delta = FrameDelta::with_capacity(DELTA);
+    w.frame(false, &mut delta);
+    let divs = nodes_of::<DividerBody>(&w);
+    assert_eq!(divs.len(), 2);
+    assert_eq!(w.rect(divs[0]).unwrap()[3], 0.0, "unbounded collapses to 0");
+    assert_eq!(
+        lines_of(&delta, divs[0]).len(),
+        0,
+        "collapsed divider draws 0 lines"
+    );
+    assert_eq!(w.rect(divs[1]).unwrap()[3], 40.0, "bounded spans 40pt");
+    assert_eq!(
+        lines_of(&delta, divs[1]).len(),
+        1,
+        "bounded vertical divider draws 1 line"
+    );
 }
 
 // ---------------------------------------------------------------------------

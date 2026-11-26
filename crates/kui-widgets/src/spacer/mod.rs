@@ -77,14 +77,9 @@ pub struct SpacerBody;
 impl Body for SpacerBody {
     fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
         let size = rd.widget::<Spacer>().size;
-        let clamp = |value: f32| {
-            if value.is_finite() && value > 0.0 {
-                value
-            } else {
-                0.0
-            }
-        };
-        cx.constraints()
-            .constrain(Size::new(clamp(size.width), clamp(size.height)))
+        cx.constraints().constrain(Size::new(
+            crate::non_negative(size.width),
+            crate::non_negative(size.height),
+        ))
     }
 }

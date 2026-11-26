@@ -67,6 +67,7 @@ kui_core::state! {
     struct Model {
         tick: Local<u64>,
         shared: Local<ByPtr<Arc<str>>>,
+        single_text: Local<InlineText<32>>,
         cell_text: Local<InlineText<32>>,
         count: Local<u64>,
         price: Local<f64>,
@@ -96,6 +97,7 @@ impl Component for Screen {
         ui.column(Flex::column().gap(4.0), |ui| {
             ui.add(Label::text("Static Label", self.single));
             ui.add(Label::text(shared, self.single).ink(Token::Accent));
+            ui.add(Label::of(st, |s| &s.single_text, self.single));
             ui.sized(SizedBox::fixed(Size::new(140.0, 24.0)), |ui| {
                 ui.add(Label::of(st, |s| &s.cell_text, self.numeric).align(Align2::RIGHT_CENTER));
             });
@@ -129,6 +131,7 @@ struct Rig {
     phases: Phases,
     delta: FrameDelta,
     st: StateId<Model>,
+    numeric: StyleId,
     themes: Themes,
     slate: SchemeId,
     teal: PaletteId,
@@ -171,6 +174,7 @@ impl Rig {
             let st = lease.insert_state(|cx| Model {
                 tick: cx.local(0),
                 shared: cx.local(sym_a.share()),
+                single_text: cx.local(InlineText::from_str_truncating("WARM-0")),
                 cell_text: cx.local(InlineText::from_str_truncating("100.12")),
                 count: cx.local(10),
                 price: cx.local(200.501),
@@ -188,6 +192,7 @@ impl Rig {
             phases,
             delta: FrameDelta::with_capacity(CAP),
             st,
+            numeric,
             themes,
             slate,
             teal,
@@ -205,17 +210,30 @@ impl Rig {
     }
 
     fn warm_up(&mut self) {
+        // Wait for the background NumericFace table to land and pre-warm slots
+        // for the numeric alphabet digits.
+        {
+            let engine = self.phases.text_mut().expect("text engine");
+            while engine.numeric(self.numeric).is_none() {
+                engine.drain_numeric();
+                std::thread::yield_now();
+            }
+        }
         // Warm both steady vocabularies into TextEngine's shape cache & LocalSlots.
         self.phases.lease().update(self.st, |m, marks| {
             m.shared.set(marks, self.sym_b.share());
+            m.single_text
+                .set(marks, InlineText::from_str_truncating("WARM-1"));
             m.cell_text
-                .set(marks, InlineText::from_str_truncating("100.13"));
+                .set(marks, InlineText::from_str_truncating("0123456789.,"));
             m.count.set(marks, 11);
             m.price.set(marks, 200.511);
         });
         self.frame(false);
         self.phases.lease().update(self.st, |m, marks| {
             m.shared.set(marks, self.sym_a.share());
+            m.single_text
+                .set(marks, InlineText::from_str_truncating("WARM-0"));
             m.cell_text
                 .set(marks, InlineText::from_str_truncating("100.12"));
             m.count.set(marks, 10);
@@ -306,6 +324,54 @@ fn assert_zero_steady_checks(rig: &mut Rig) {
         rig.frame(false)
     });
     assert_eq!(allocs, 0, "warm Label::text(Shared) switch allocated");
+
+    // 7. Brand-new UNSEEN numeric figure through NumericFace table: 0 shapes, 0 allocs!
+    let shapes_before_num = rig.phases.text().unwrap().shape_invocations();
+    let (allocs, v) = allocations(|| {
+        rig.phases.lease().update(rig.st, |m, marks| {
+            m.cell_text
+                .set(marks, InlineText::from_str_truncating("456,789.01"));
+        });
+        rig.frame(false)
+    });
+    assert_eq!(
+        allocs, 0,
+        "unseen numeric figure via NumericFace table allocated"
+    );
+    assert_eq!(
+        rig.phases.text().unwrap().shape_invocations(),
+        shapes_before_num,
+        "unseen numeric figure must not invoke general shaper"
+    );
+    assert_eq!(
+        [v.lane(BUILD), v.lane(MEASURE), v.lane(PLACE), v.lane(PAINT)],
+        [0, 1, 0, 1]
+    );
+
+    // 8. Cold-tick positive control (W1a-2b R2): ticking a non-numeric label to
+    // a never-shaped string misses the shape cache (+1 shape invocation, > 0 allocs).
+    let shapes_before_cold = rig.phases.text().unwrap().shape_invocations();
+    let (cold_allocs, v) = allocations(|| {
+        rig.phases.lease().update(rig.st, |m, marks| {
+            m.single_text
+                .set(marks, InlineText::from_str_truncating("COLD-UNSEEN-999"));
+        });
+        rig.frame(false)
+    });
+    assert_eq!(
+        rig.phases.text().unwrap().shape_invocations(),
+        shapes_before_cold + 1,
+        "positive control: unseen non-numeric tick must invoke shaper once"
+    );
+    assert!(
+        cold_allocs > 0,
+        "positive control: unseen non-numeric tick must allocate on shape miss"
+    );
+    assert_eq!(v.lane(BUILD), 0);
+    assert!(
+        v.lane(MEASURE) >= 1 && v.lane(PAINT) == 1,
+        "cold non-numeric tick must measure and paint"
+    );
 }
 
 #[test]

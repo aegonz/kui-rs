@@ -91,6 +91,7 @@
 pub mod ab;
 mod button;
 mod container;
+mod control;
 mod divider;
 pub mod feel;
 mod key;
@@ -107,6 +108,28 @@ mod toggle;
 mod ui;
 mod widget;
 
+/// Central table of [`kui_core::node::NodeKind`] values used across built-in
+/// widgets so no two widget types collide.
+pub(crate) mod kinds {
+    use kui_core::node::NodeKind;
+
+    pub(crate) const CONTAINER: NodeKind = NodeKind::new(0);
+    pub(crate) const BUTTON: NodeKind = NodeKind::new(1);
+    pub(crate) const DIVIDER: NodeKind = NodeKind::new(2);
+    pub(crate) const SURFACE: NodeKind = NodeKind::new(3);
+    pub(crate) const LABEL: NodeKind = NodeKind::new(4);
+    pub(crate) const TOGGLE: NodeKind = NodeKind::new(5);
+}
+
+/// Finite positive length, or `0.0`.
+pub(crate) const fn non_negative(value: f32) -> f32 {
+    if value.is_finite() && value > 0.0 {
+        value
+    } else {
+        0.0
+    }
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -116,15 +139,15 @@ pub use divider::{Divider, DividerBody};
 pub use feel::{Feel, Finish, Part, PartDraw, Recipe, State, paint_part};
 #[doc(hidden)]
 pub use key::key_at;
-pub use label::{
-    CellSource, DEFAULT_DYNAMIC_RESERVE, Label, LabelBody, LabelCell, LabelSource, LabelValue,
-};
+pub use label::{CellSource, DEFAULT_DYNAMIC_RESERVE, Label, LabelBody, LabelValue};
+#[doc(hidden)]
+pub use label::{LabelCell, LabelSource};
 pub use look::{LayoutRef, Look, RecipeRef, Scope, Theme, Themed, WidgetInput, WidgetProps};
 pub use spacer::{Spacer, SpacerBody};
 pub use surface::{Elevation, Surface, SurfaceBody};
 pub use text::{InlineText, InlineTextFull, Text};
 pub use theme::{AccentBlock, ChromeBlock, Palette, Scheme, Token};
 pub use themes::{FeelId, PaletteId, SchemeId, ThemeState, ThemeWrite, Themes};
-pub use toggle::{INDICATOR_GAP, INDICATOR_SIZE, OnToggle, Toggle, ToggleBody, toggle_state};
+pub use toggle::{OnToggle, Toggle, ToggleBody, toggle_state};
 pub use ui::{Next, Ui};
 pub use widget::{Component, Root, View, Widget};

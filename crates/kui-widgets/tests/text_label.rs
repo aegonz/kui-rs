@@ -241,7 +241,7 @@ fn text_static_and_shared_equality_share_and_hash() {
     let s1 = Text::from(ptr.share());
     let s2 = s1.share();
     let s3 = s1.clone();
-    let twin = Text::shared("AAPL");
+    let twin = Text::shared(Arc::from("AAPL"));
     assert_eq!(s1, s2);
     assert_eq!(s1, s3);
     assert_eq!(hash_of(&s1), hash_of(&s2));
@@ -1043,11 +1043,88 @@ fn check_ink_inside_width(
     (glyphs.len(), keys)
 }
 
+fn wait_for_numeric(phases: &mut Phases, style: StyleId) {
+    let engine = phases.text_mut().expect("text engine");
+    while engine.numeric(style).is_none() {
+        engine.drain_numeric();
+        std::thread::yield_now();
+    }
+}
+
+fn assert_full_numeric_table_zero_shapes(numeric: StyleId) -> f32 {
+    #[derive(PartialEq)]
+    struct FullOnlyNumeric {
+        st: Option<StateId<NumericNarrowState>>,
+        numeric: StyleId,
+    }
+    impl Component for FullOnlyNumeric {
+        fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+            let st = self.st.expect("attached");
+            ui.add(Label::of(st, |s| &s.figure, self.numeric));
+        }
+    }
+    let mut full_only = Phases::new(
+        text_config(false).0,
+        || {},
+        Root::new(FullOnlyNumeric { st: None, numeric }),
+    );
+    let full_st = full_only.lease().insert_state(|cx| NumericNarrowState {
+        figure: cx.local(InlineText::from_str_truncating("123,456.78")),
+    });
+    let root = full_only.root();
+    full_only
+        .lease()
+        .body_mut::<Root<FullOnlyNumeric>>(root)
+        .unwrap()
+        .component
+        .st = Some(full_st);
+    full_only.set_viewport(320, 200, 1.0);
+    install_theme::<FullOnlyNumeric>(&mut full_only);
+    wait_for_numeric(&mut full_only, numeric);
+
+    let mut delta = FrameDelta::with_capacity(CAP);
+    let mut tracker = SlotTracker::default();
+    let shapes_before_first = full_only.text().unwrap().shape_invocations();
+    step_frame(&mut full_only, &mut delta, true);
+    tracker.apply(&delta);
+    assert_eq!(
+        full_only.text().unwrap().shape_invocations(),
+        shapes_before_first,
+        "full-width numeric Label must take NumericFace table, not engine.shape"
+    );
+    let full_node = nodes_of::<
+        LabelBody<kui_widgets::CellSource<NumericNarrowState, Local<InlineText<32>>>>,
+    >(&full_only)[0];
+    let full_width = full_only.rect(full_node).unwrap()[2];
+    let (count_before, _) = check_ink_inside_width(&delta, &tracker, full_node, 320.0);
+    assert_eq!(count_before, 10);
+
+    // Tick to a brand-new unseen figure: still 0 general-shaper invocations and
+    // identical tabular figure width.
+    full_only.lease().update(full_st, |m, marks| {
+        m.figure
+            .set(marks, InlineText::from_str_truncating("987,654.32"));
+    });
+    let shapes_before_tick = full_only.text().unwrap().shape_invocations();
+    let (v, shown) = step_frame(&mut full_only, &mut delta, false);
+    tracker.apply(&delta);
+    assert!(shown);
+    assert_eq!(
+        full_only.text().unwrap().shape_invocations(),
+        shapes_before_tick,
+        "unseen numeric tick must stay on NumericFace table (0 shapes)"
+    );
+    assert_eq!(full_only.rect(full_node).unwrap()[2], full_width);
+    assert_eq!(v.lane(BUILD), 0);
+    assert_eq!(full_only.recheck_paint(), []);
+    full_width
+}
+
 #[test]
-fn narrow_numeric_single_line_label_ellipsizes_without_overflow_plus_full_width_control() {
+fn numeric_label_takes_numeric_table_not_general_shaper() {
     let (cfg, styles) = text_config(false);
-    // Measure unbounded figure width and ellipsis glyph id first.
     let mut probe = Phases::new(cfg, || {}, ());
+    wait_for_numeric(&mut probe, styles.numeric);
     let full_w = probe
         .text_mut()
         .unwrap()
@@ -1069,6 +1146,14 @@ fn narrow_numeric_single_line_label_ellipsizes_without_overflow_plus_full_width_
     let narrow_w = (full_w * 0.55).floor();
     assert!(narrow_w > 16.0 && narrow_w < full_w - 10.0);
 
+    // 1. Full-width `.numeric().single_line()` Label alone: after the numeric
+    // table lands, ticking to a brand-new unseen figure invokes `engine.shape`
+    // 0 times (fails immediately if Label bypasses `try_numeric`).
+    let full_numeric_w = assert_full_numeric_table_zero_shapes(styles.numeric);
+
+    // 2. Narrow `.numeric().single_line()` Label (w-design.md:116, Fable F7)
+    // alongside full-width control: narrow box (< figure width) falls back to
+    // general shaper, ellipsizes with "..." and keeps zero ink overflow.
     let mut phases = Phases::new(
         text_config(false).0,
         || {},
@@ -1090,18 +1175,23 @@ fn narrow_numeric_single_line_label_ellipsizes_without_overflow_plus_full_width_
         .st = Some(st);
     phases.set_viewport(320, 200, 1.0);
     install_theme::<NumericNarrowScreen>(&mut phases);
+    wait_for_numeric(&mut phases, styles.numeric);
 
     let mut delta = FrameDelta::with_capacity(CAP);
     let mut tracker = SlotTracker::default();
+    let shapes_before_narrow = phases.text().unwrap().shape_invocations();
     step_frame(&mut phases, &mut delta, true);
     tracker.apply(&delta);
+    assert!(
+        phases.text().unwrap().shape_invocations() > shapes_before_narrow,
+        "narrow numeric label must fall back to general shaper for ellipsis"
+    );
 
     let labels = nodes_of::<
         LabelBody<kui_widgets::CellSource<NumericNarrowState, Local<InlineText<32>>>>,
     >(&phases);
     assert_eq!(labels.len(), 2);
 
-    // Full-width control: renders all 10 characters at full figure width.
     let r_full = phases.rect(labels[0]).unwrap();
     let (count_full, keys_full) = check_ink_inside_width(&delta, &tracker, labels[0], 320.0);
     assert_eq!(count_full, 10, "full-width control renders all 10 glyphs");
@@ -1111,10 +1201,12 @@ fn narrow_numeric_single_line_label_ellipsizes_without_overflow_plus_full_width_
             .all(|k| k.glyph_id() == dot_glyph_id),
         "full-width control is not ellipsized"
     );
-    assert!((r_full[2] - full_w).abs() <= 1.0);
+    assert_eq!(
+        r_full[2], full_numeric_w,
+        "full-width numeric control matches NumericFace width"
+    );
+    assert!(r_full[2] > narrow_w + 10.0);
 
-    // Narrow .numeric().single_line() label: constrained <= narrow_w,
-    // ellipsized with "..." and zero rastered ink overflow.
     let r_ellip = phases.rect(labels[1]).unwrap();
     let (count_ellip, keys_ellip) = check_ink_inside_width(&delta, &tracker, labels[1], narrow_w);
     assert!(
@@ -1132,18 +1224,212 @@ fn narrow_numeric_single_line_label_ellipsizes_without_overflow_plus_full_width_
             .all(|k| k.glyph_id() == dot_glyph_id),
         "narrow numeric single_line ends with '...' ellipsis"
     );
+    assert_eq!(phases.recheck_paint(), []);
+}
 
-    // Tabular numeric stability on the full-width control when last digit ticks.
+#[test]
+fn wrapping_body_label_grows_height_keeps_first_baseline_and_aligns() {
+    let (cfg, styles) = text_config(false);
+    let text = "Execution routing venue depth";
+    let mut probe = Phases::new(cfg, || {}, ());
+    let one_line = probe
+        .text_mut()
+        .unwrap()
+        .shape(text, styles.body, None, 1.0)
+        .unwrap();
+    let one_w = one_line.size().width;
+    let one_h = one_line.size().height;
+    let one_base = one_line.first_baseline().unwrap().trunc();
+    let half_w = (one_w * 0.52).floor();
+    let two_line = probe
+        .text_mut()
+        .unwrap()
+        .shape(text, styles.body, Some(half_w as u32), 1.0)
+        .unwrap();
+    let two_h = two_line.size().height;
+    assert!(two_h > one_h + 4.0, "expected wrapping to >= 2 lines");
+
+    #[derive(PartialEq)]
+    struct WrapScreen {
+        body: StyleId,
+        half_w: f32,
+        two_h: f32,
+        text: &'static str,
+    }
+    impl Component for WrapScreen {
+        fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+            ui.column(Flex::column().gap(8.0), |ui| {
+                ui.sized(SizedBox::width(self.half_w), |ui| {
+                    ui.add(Label::text(self.text, self.body));
+                });
+                ui.sized(
+                    SizedBox::fixed(Size::new(self.half_w + 40.0, self.two_h + 20.0)),
+                    |ui| {
+                        ui.add(Label::text(self.text, self.body).align(Align2::RIGHT_BOTTOM));
+                    },
+                );
+            });
+        }
+    }
+
+    let mut phases = Phases::new(
+        text_config(false).0,
+        || {},
+        Root::new(WrapScreen {
+            body: styles.body,
+            half_w,
+            two_h,
+            text,
+        }),
+    );
+    phases.set_viewport(400, 300, 1.0);
+    install_theme::<WrapScreen>(&mut phases);
+    let mut delta = FrameDelta::with_capacity(CAP);
+    step_frame(&mut phases, &mut delta, true);
+
+    let labels = nodes_of::<LabelBody<Text>>(&phases);
+    assert_eq!(labels.len(), 2);
+    let r_wrap = phases.rect(labels[0]).unwrap();
+    assert!(
+        (r_wrap[3] - two_h).abs() <= 1.0,
+        "wrapped height matches 2-line shape"
+    );
+    let (_, g_top) = segment_glyphs(&delta, labels[0]).expect("wrapped glyphs");
+    let (_, g_bot) = segment_glyphs(&delta, labels[1]).expect("aligned wrapped glyphs");
+    assert!(
+        g_bot[0].origin[1] > g_top[0].origin[1] + 15.0,
+        "Align2::RIGHT_BOTTOM anchors the whole wrapped block lower"
+    );
+    assert_eq!(phases.paint_stats().over_reserve, 0);
+    assert_eq!(phases.recheck_paint(), []);
+
+    // Verify wrapped label declares its first line's baseline via a direct parent probe.
+    assert_wrapped_first_baseline(styles.body, text, half_w, one_base);
+}
+
+fn assert_wrapped_first_baseline(style: StyleId, text: &'static str, half_w: f32, want: f32) {
+    struct WrapBaselineProbe {
+        style: StyleId,
+        look: Look,
+        text: &'static str,
+        half_w: f32,
+        seen: Arc<std::sync::Mutex<Option<f32>>>,
+    }
+    impl Body for WrapBaselineProbe {
+        fn build(&mut self, _rd: &Rd<'_, lane::Build>, cx: &mut kui_core::phase::BuildCx<'_>) {
+            let mut ui = Ui::new(cx.kids(), self.look);
+            ui.add(Label::text(self.text, self.style));
+        }
+        fn measure(
+            &self,
+            _rd: &Rd<'_, lane::Measure>,
+            cx: &mut kui_core::phase::MeasureCx<'_>,
+        ) -> Size {
+            let child = cx.first_child().expect("label child");
+            let sz = cx.measure(
+                child,
+                kui_core::layout::Constraints::loose(Size::new(self.half_w, 300.0)),
+            );
+            *self.seen.lock().unwrap() = cx.baseline(child);
+            sz
+        }
+    }
+    let seen = Arc::new(std::sync::Mutex::new(None));
+    let mut bp = Phases::new(
+        text_config(false).0,
+        || {},
+        WrapBaselineProbe {
+            style,
+            look: Look::BARE,
+            text,
+            half_w,
+            seen: Arc::clone(&seen),
+        },
+    );
+    bp.set_viewport(400, 300, 1.0);
+    {
+        let mut lease = bp.lease();
+        let look = THEME.install(&mut lease).look();
+        let root = lease.root();
+        lease.body_mut::<WrapBaselineProbe>(root).unwrap().look = look;
+    }
+    let mut delta = FrameDelta::with_capacity(CAP);
+    step_frame(&mut bp, &mut delta, true);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        Some(want),
+        "wrapped label declares its first line's baseline"
+    );
+}
+
+#[test]
+fn shared_text_rebind_with_equal_bytes_reruns_lanes_with_zero_shapes_and_empty_delta() {
+    kui_core::state! {
+        struct SharedSwap {
+            sym: Local<ByPtr<Arc<str>>>,
+        }
+    }
+    #[derive(PartialEq)]
+    struct SwapScreen {
+        st: Option<StateId<SharedSwap>>,
+        style: StyleId,
+    }
+    impl Component for SwapScreen {
+        fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+            let sym = rd.local(&rd.state(self.st.expect("attached")).sym).share();
+            ui.add(Label::text(sym, self.style));
+        }
+    }
+    let (cfg, styles) = text_config(false);
+    let mut phases = Phases::new(
+        cfg,
+        || {},
+        Root::new(SwapScreen {
+            st: None,
+            style: styles.single,
+        }),
+    );
+    let st = phases.lease().insert_state(|cx| SharedSwap {
+        sym: cx.local(ByPtr::new(Arc::<str>::from("AAPL"))),
+    });
+    let root = phases.root();
+    phases
+        .lease()
+        .body_mut::<Root<SwapScreen>>(root)
+        .unwrap()
+        .component
+        .st = Some(st);
+    phases.set_viewport(300, 100, 1.0);
+    install_theme::<SwapScreen>(&mut phases);
+    let mut delta = FrameDelta::with_capacity(CAP);
+    step_frame(&mut phases, &mut delta, true);
+
+    let lbl = nodes_of::<LabelBody<Text>>(&phases)[0];
+    let shapes_before = phases.text().unwrap().shape_invocations();
+
+    // Swap to a distinct Arc allocation with identical bytes ("AAPL"):
+    // pointer equality triggers parent Build + Label Measure + Label Paint,
+    // with 0 new shapes (cache keyed by content) and an empty delta for that
+    // segment (paint cut-off compares records equal).
     phases.lease().update(st, |m, marks| {
-        m.figure
-            .set(marks, InlineText::from_str_truncating("123,456.79"));
+        m.sym.set(marks, ByPtr::new(Arc::<str>::from("AAPL")));
     });
     let (v, shown) = step_frame(&mut phases, &mut delta, false);
-    tracker.apply(&delta);
-    assert!(shown);
-    assert_eq!(phases.rect(labels[0]).unwrap()[2], r_full[2]);
-    assert_eq!(v.lane(BUILD), 0);
-    assert_eq!(phases.recheck_paint(), []);
+    assert_eq!(
+        [v.lane(BUILD), v.lane(MEASURE), v.lane(PLACE), v.lane(PAINT)],
+        [1, 1, 0, 1],
+        "distinct Arc re-runs Build/Measure/Paint"
+    );
+    assert_eq!(
+        phases.text().unwrap().shape_invocations(),
+        shapes_before,
+        "shape cache must hit by content (0 new shapes)"
+    );
+    assert!(
+        segment_glyphs(&delta, lbl).is_none(),
+        "paint cut-off must suppress unchanged segment records"
+    );
+    assert!(!shown);
 }
 
 kui_core::state! {

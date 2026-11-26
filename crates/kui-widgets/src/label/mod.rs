@@ -24,18 +24,21 @@ use std::sync::Arc;
 
 use kui_core::cells::{ByPtr, Latest, Local, Shared, Words};
 use kui_core::layout::{Align, Align2, Size};
-use kui_core::node::{MountSpec, NodeKind, RecordReserve, SegmentSpec};
+use kui_core::node::{MountSpec, RecordReserve, SegmentSpec};
+use kui_core::numeric::{MAX_NUM_BYTES, Num, NumBuf};
 use kui_core::phase::{Body, MeasureCx, Memo, PaintCx, Rd, State, StateId, TextSize, lane};
 use kui_records::Paint;
 use kui_text::StyleId;
 
+use crate::kinds;
 use crate::look::WidgetProps;
 use crate::text::{InlineText, Text};
 use crate::theme::Token;
 use crate::widget::Widget;
 
-/// The label's node kind.
-const KIND: NodeKind = NodeKind::new(4);
+mod sealed {
+    pub trait Sealed {}
+}
 
 /// Default glyph reserve for dynamic cell/memo text whose maximum byte length
 /// is not statically known (e.g. `Local<String>`).
@@ -43,6 +46,44 @@ const KIND: NodeKind = NodeKind::new(4);
 /// Callers showing longer strings pass [`Label::reserve`] so steady updates
 /// never exceed reserve.
 pub const DEFAULT_DYNAMIC_RESERVE: u32 = 64;
+
+/// Default glyph reserve for unformatted `f32`/`f64` [`LabelValue`]s: covers
+/// values up to roughly `1e31` (or `1e15` with fractional digits). Rust's
+/// `Display` for floats never uses scientific notation, so values outside that
+/// range should pass [`Label::reserve`] or format into [`InlineText`]/[`Num`].
+const DEFAULT_FLOAT_RESERVE: u32 = 32;
+
+/// Measure `text` via TL4's landed numeric table when `style` is a single-line
+/// numeric style and the placed figure fits inside the node's `max_width`,
+/// falling back to general shaping (`cx.text`) otherwise (`w-design.md:116`,
+/// Fable F7).
+fn measure_str(cx: &mut MeasureCx<'_>, text: &str, style: StyleId) -> TextSize {
+    if let Some(buf) = NumBuf::from_ascii(text.as_bytes())
+        && let Some(size) = cx.try_numeric(Num::from_buf(buf), style)
+    {
+        return size;
+    }
+    cx.text(text, style)
+}
+
+/// Paint `text` via TL4's landed numeric table when `style` is a single-line
+/// numeric style and the placed figure fits inside the node's committed width,
+/// falling back to `cx.text_str` otherwise.
+fn paint_str(
+    cx: &mut PaintCx<'_>,
+    at: [f32; 2],
+    text: &str,
+    style: StyleId,
+    align: Align2,
+    paint: Paint,
+) {
+    if let Some(buf) = NumBuf::from_ascii(text.as_bytes())
+        && cx.try_numeric(at, Num::from_buf(buf), style, align, paint)
+    {
+        return;
+    }
+    cx.text_str(at, text, style, align, paint);
+}
 
 /// A value that [`Label::of`] or [`Label::memo`] can measure and paint in
 /// Measure and Paint with zero steady-frame heap allocations.
@@ -70,7 +111,7 @@ macro_rules! impl_str_label_value {
         impl LabelValue for $ty {
             fn measure_value(&self, cx: &mut MeasureCx<'_>, style: StyleId) -> TextSize {
                 let $v = self;
-                cx.text($as_str, style)
+                measure_str(cx, $as_str, style)
             }
 
             fn paint_value(
@@ -82,7 +123,7 @@ macro_rules! impl_str_label_value {
                 paint: Paint,
             ) {
                 let $v = self;
-                cx.text_str(at, $as_str, style, align, paint);
+                paint_str(cx, at, $as_str, style, align, paint);
             }
         }
     )*};
@@ -109,7 +150,7 @@ impl<const N: usize> LabelValue for InlineText<N> {
     };
 
     fn measure_value(&self, cx: &mut MeasureCx<'_>, style: StyleId) -> TextSize {
-        cx.text(self.as_str(), style)
+        measure_str(cx, self.as_str(), style)
     }
 
     fn paint_value(
@@ -120,16 +161,76 @@ impl<const N: usize> LabelValue for InlineText<N> {
         align: Align2,
         paint: Paint,
     ) {
-        cx.text_str(at, self.as_str(), style, align, paint);
+        paint_str(cx, at, self.as_str(), style, align, paint);
     }
 }
 
-macro_rules! impl_display_label_value {
-    ($($ty:ty : $reserve:expr;)*) => {$(
+impl LabelValue for Num {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "MAX_NUM_BYTES is 48, well within u32"
+    )]
+    const DEFAULT_RESERVE: u32 = MAX_NUM_BYTES as u32;
+
+    fn measure_value(&self, cx: &mut MeasureCx<'_>, style: StyleId) -> TextSize {
+        if let Some(size) = cx.try_numeric(*self, style) {
+            return size;
+        }
+        let buf = self.format();
+        cx.text(buf.as_str(), style)
+    }
+
+    fn paint_value(
+        &self,
+        cx: &mut PaintCx<'_>,
+        at: [f32; 2],
+        style: StyleId,
+        align: Align2,
+        paint: Paint,
+    ) {
+        if cx.try_numeric(at, *self, style, align, paint) {
+            return;
+        }
+        let buf = self.format();
+        cx.text_str(at, buf.as_str(), style, align, paint);
+    }
+}
+
+impl LabelValue for NumBuf {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "MAX_NUM_BYTES is 48, well within u32"
+    )]
+    const DEFAULT_RESERVE: u32 = MAX_NUM_BYTES as u32;
+
+    fn measure_value(&self, cx: &mut MeasureCx<'_>, style: StyleId) -> TextSize {
+        Num::from_buf(*self).measure_value(cx, style)
+    }
+
+    fn paint_value(
+        &self,
+        cx: &mut PaintCx<'_>,
+        at: [f32; 2],
+        style: StyleId,
+        align: Align2,
+        paint: Paint,
+    ) {
+        Num::from_buf(*self).paint_value(cx, at, style, align, paint);
+    }
+}
+
+macro_rules! impl_num_int_label_value {
+    ($($ty:ty : $reserve:expr => |$v:ident| $to_num:expr;)*) => {$(
         impl LabelValue for $ty {
             const DEFAULT_RESERVE: u32 = $reserve;
 
             fn measure_value(&self, cx: &mut MeasureCx<'_>, style: StyleId) -> TextSize {
+                let $v = *self;
+                if let Some(num) = $to_num
+                    && let Some(size) = cx.try_numeric(num, style)
+                {
+                    return size;
+                }
                 cx.text_args(format_args!("{self}"), style)
             }
 
@@ -141,6 +242,57 @@ macro_rules! impl_display_label_value {
                 align: Align2,
                 paint: Paint,
             ) {
+                let $v = *self;
+                if let Some(num) = $to_num
+                    && cx.try_numeric(at, num, style, align, paint)
+                {
+                    return;
+                }
+                cx.text(at, format_args!("{self}"), style, align, paint);
+            }
+        }
+    )*};
+}
+
+impl_num_int_label_value! {
+    u8: 3 => |v| Some(Num::uint(u64::from(v)));
+    u16: 5 => |v| Some(Num::uint(u64::from(v)));
+    u32: 10 => |v| Some(Num::uint(u64::from(v)));
+    u64: 20 => |v| Some(Num::uint(v));
+    usize: 20 => |v| u64::try_from(v).ok().map(Num::uint);
+    i8: 4 => |v| Some(Num::int(i64::from(v)));
+    i16: 6 => |v| Some(Num::int(i64::from(v)));
+    i32: 11 => |v| Some(Num::int(i64::from(v)));
+    i64: 20 => |v| Some(Num::int(v));
+    isize: 20 => |v| i64::try_from(v).ok().map(Num::int);
+}
+
+macro_rules! impl_display_label_value {
+    ($($ty:ty : $reserve:expr;)*) => {$(
+        impl LabelValue for $ty {
+            const DEFAULT_RESERVE: u32 = $reserve;
+
+            fn measure_value(&self, cx: &mut MeasureCx<'_>, style: StyleId) -> TextSize {
+                if let Ok(inline) = InlineText::<MAX_NUM_BYTES>::try_format(format_args!("{self}"))
+                {
+                    return measure_str(cx, inline.as_str(), style);
+                }
+                cx.text_args(format_args!("{self}"), style)
+            }
+
+            fn paint_value(
+                &self,
+                cx: &mut PaintCx<'_>,
+                at: [f32; 2],
+                style: StyleId,
+                align: Align2,
+                paint: Paint,
+            ) {
+                if let Ok(inline) = InlineText::<MAX_NUM_BYTES>::try_format(format_args!("{self}"))
+                {
+                    paint_str(cx, at, inline.as_str(), style, align, paint);
+                    return;
+                }
                 cx.text(at, format_args!("{self}"), style, align, paint);
             }
         }
@@ -150,25 +302,18 @@ macro_rules! impl_display_label_value {
 impl_display_label_value! {
     bool: 5;
     char: 4;
-    u8: 3;
-    u16: 5;
-    u32: 10;
-    u64: 20;
     u128: 39;
-    usize: 20;
-    i8: 4;
-    i16: 6;
-    i32: 11;
-    i64: 20;
     i128: 40;
-    isize: 20;
-    f32: 32;
-    f64: 32;
+    f32: DEFAULT_FLOAT_RESERVE;
+    f64: DEFAULT_FLOAT_RESERVE;
 }
 
 /// A cell field inside a [`State`] struct that [`Label::of`] can read directly
 /// in Measure and Paint: [`Local`], [`Latest`], [`Shared`], or [`Memo`].
-pub trait LabelCell: 'static {
+///
+/// Sealed: apps extend [`Label`] by implementing [`LabelValue`] for their own
+/// value types.
+pub trait LabelCell: sealed::Sealed + 'static {
     /// Default glyph reserve when [`Label::reserve`] is not explicitly set.
     const DEFAULT_RESERVE: u32;
 
@@ -193,6 +338,7 @@ pub trait LabelCell: 'static {
     );
 }
 
+impl<T: LabelValue> sealed::Sealed for Local<T> {}
 impl<T: LabelValue> LabelCell for Local<T> {
     const DEFAULT_RESERVE: u32 = T::DEFAULT_RESERVE;
 
@@ -218,6 +364,7 @@ impl<T: LabelValue> LabelCell for Local<T> {
     }
 }
 
+impl<T: LabelValue + Words> sealed::Sealed for Latest<T> {}
 impl<T: LabelValue + Words> LabelCell for Latest<T> {
     const DEFAULT_RESERVE: u32 = T::DEFAULT_RESERVE;
 
@@ -243,6 +390,7 @@ impl<T: LabelValue + Words> LabelCell for Latest<T> {
     }
 }
 
+impl<T: LabelValue + Send + Sync> sealed::Sealed for Shared<T> {}
 impl<T: LabelValue + Send + Sync> LabelCell for Shared<T> {
     const DEFAULT_RESERVE: u32 = T::DEFAULT_RESERVE;
 
@@ -268,6 +416,7 @@ impl<T: LabelValue + Send + Sync> LabelCell for Shared<T> {
     }
 }
 
+impl<T: LabelValue> sealed::Sealed for Memo<T> {}
 impl<T: LabelValue> LabelCell for Memo<T> {
     const DEFAULT_RESERVE: u32 = T::DEFAULT_RESERVE;
 
@@ -300,14 +449,6 @@ pub struct CellSource<S, C> {
     selector: fn(&S) -> &C,
 }
 
-impl<S, C> CellSource<S, C> {
-    /// The state handle this source reads.
-    #[must_use]
-    pub const fn state(&self) -> StateId<S> {
-        self.state
-    }
-}
-
 impl<S, C> Clone for CellSource<S, C> {
     fn clone(&self) -> Self {
         *self
@@ -334,7 +475,10 @@ impl<S, C> fmt::Debug for CellSource<S, C> {
 }
 
 /// Where a [`Label`] obtains its text in Measure and Paint.
-pub trait LabelSource: PartialEq + Send + 'static {
+///
+/// Sealed: construct labels with [`Label::text`], [`Label::of`], or
+/// [`Label::memo`], and implement [`LabelValue`] for custom displayed values.
+pub trait LabelSource: sealed::Sealed + PartialEq + Send + 'static {
     /// Measure the source's text in `style`.
     fn measure_source(
         &self,
@@ -356,6 +500,7 @@ pub trait LabelSource: PartialEq + Send + 'static {
     );
 }
 
+impl sealed::Sealed for Text {}
 impl LabelSource for Text {
     fn measure_source(
         &self,
@@ -363,7 +508,7 @@ impl LabelSource for Text {
         cx: &mut MeasureCx<'_>,
         style: StyleId,
     ) -> TextSize {
-        cx.text(self.as_str(), style)
+        self.measure_value(cx, style)
     }
 
     fn paint_source(
@@ -375,10 +520,11 @@ impl LabelSource for Text {
         align: Align2,
         paint: Paint,
     ) {
-        cx.text_str(at, self.as_str(), style, align, paint);
+        self.paint_value(cx, at, style, align, paint);
     }
 }
 
+impl<S: State, C: LabelCell> sealed::Sealed for CellSource<S, C> {}
 impl<S: State, C: LabelCell> LabelSource for CellSource<S, C> {
     fn measure_source(
         &self,
@@ -411,7 +557,7 @@ impl<T: LabelValue> LabelSource for Memo<T> {
         cx: &mut MeasureCx<'_>,
         style: StyleId,
     ) -> TextSize {
-        rd.memo(self).measure_value(cx, style)
+        self.measure_cell(rd, cx, style)
     }
 
     fn paint_source(
@@ -423,7 +569,7 @@ impl<T: LabelValue> LabelSource for Memo<T> {
         align: Align2,
         paint: Paint,
     ) {
-        rd.memo(self).paint_value(cx, at, style, align, paint);
+        self.paint_cell(rd, cx, at, style, align, paint);
     }
 }
 
@@ -553,7 +699,7 @@ impl<Source: LabelSource> Widget for Label<Source> {
         };
         MountSpec {
             reserve: RecordReserve::NONE.glyph_run(glyphs),
-            ..MountSpec::new(KIND).segment(SegmentSpec {
+            ..MountSpec::new(kinds::LABEL).segment(SegmentSpec {
                 overlay: false,
                 root: false,
             })

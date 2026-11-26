@@ -24,14 +24,16 @@ use kui_records::{
     DashEntry, DeltaCapacity, DeltaFlags, FrameDelta, GlyphKeyBits, GlyphRec, LineRec, Paint,
     Paint32, PaletteEntry, QuadRec, RowLocal, RowResolved, SlotRef, flags,
 };
-use kui_text::{DeclaredStyles, FontLibrary, GlyphKey, StyleId, TextStyle};
+use kui_text::{
+    DeclaredStyles, FontLibrary, GlyphKey, GlyphRasterizer, RasterImage, StyleId, TextStyle,
+};
 use kui_types::Color;
 use kui_widgets::feel::{Layout, Recipe};
 use kui_widgets::theme::{CHROME_TOKENS, Srgb};
 use kui_widgets::{
-    Button, ButtonBody, Component, Feel, FeelId, Finish, INDICATOR_GAP, INDICATOR_SIZE, Label,
-    LabelBody, Palette, PaletteId, Part, Root, Scheme, SchemeId, State, Text, Theme, Themes,
-    Toggle, ToggleBody, Token, Ui, Widget, WidgetProps,
+    Button, ButtonBody, Component, Feel, FeelId, Finish, Label, LabelBody, Palette, PaletteId,
+    Part, Root, Scheme, SchemeId, State, Text, Theme, Themes, Toggle, ToggleBody, Token, Ui,
+    Widget, WidgetProps,
 };
 
 const THEME: Theme = Theme::new(Scheme::DARK_TITANIUM, Palette::PERSIMMON, Feel::RUBBER);
@@ -570,9 +572,9 @@ kui_core::state! {
     }
 }
 
-fn toggle_set_a(cx: &mut ActionCx<'_>, st: StateId<ToggleTestState>, (): (), next: bool) {
+fn toggle_flip_a(cx: &mut ActionCx<'_>, st: StateId<ToggleTestState>, (): (), (): ()) {
     cx.update(st, |m, marks| {
-        m.checked_a.set(marks, next);
+        m.checked_a.edit(marks, |v| *v = !*v);
         m.flips.edit(marks, |n| *n += 1);
     });
 }
@@ -605,7 +607,7 @@ impl Component for ToggleScreen {
                         checked_a,
                         label_a,
                         self.style,
-                        Action::new(st, (), toggle_set_a),
+                        Action::new(st, (), toggle_flip_a),
                     )
                     .enabled(enabled_a),
                 );
@@ -653,7 +655,8 @@ fn assert_toggle_keyboard_and_disable(
         assert!(*lease.state(st).unwrap().checked_b.get(&lease));
     }
 
-    // Disable ta: MutedDim ink & pip, NotAllowed cursor, not focusable, clicks ignored.
+    // Disable ta while checked: Muted pip (distinct from unchecked MutedDim),
+    // MutedDim ink, NotAllowed cursor, not focusable, clicks ignored.
     phases.lease().update(st, |m, marks| {
         m.checked_a.set(marks, true);
         m.enabled_a.set(marks, false);
@@ -667,12 +670,12 @@ fn assert_toggle_keyboard_and_disable(
             .flags()
             .contains(NodeFlags::FOCUSABLE)
     );
-    let (q_dis, g_dis) = segment_records(delta, ta);
+    let (q_dis_on, g_dis_on) = segment_records(delta, ta);
     assert_eq!(
-        q_dis.last().unwrap().fill(),
-        look.paint(Token::MutedDim).word()
+        q_dis_on.last().unwrap().fill(),
+        look.paint(Token::Muted).word()
     );
-    assert_eq!(g_dis[0].color(), look.paint(Token::MutedDim).word());
+    assert_eq!(g_dis_on[0].color(), look.paint(Token::MutedDim).word());
     let flips_before = {
         let lease = phases.lease();
         *lease.state(st).unwrap().flips.get(&lease)
@@ -688,6 +691,23 @@ fn assert_toggle_keyboard_and_disable(
         let lease = phases.lease();
         assert_eq!(*lease.state(st).unwrap().flips.get(&lease), flips_before);
     }
+
+    // Disabled unchecked uses MutedDim pip, remaining visually distinct from disabled checked.
+    phases.lease().update(st, |m, marks| {
+        m.checked_a.set(marks, false);
+    });
+    step_frame(phases, delta, false);
+    let (q_dis_off, g_dis_off) = segment_records(delta, ta);
+    assert_eq!(
+        q_dis_off.last().unwrap().fill(),
+        look.paint(Token::MutedDim).word()
+    );
+    assert_eq!(g_dis_off[0].color(), look.paint(Token::MutedDim).word());
+    assert_ne!(
+        q_dis_on.last().unwrap().fill(),
+        q_dis_off.last().unwrap().fill(),
+        "disabled checked vs disabled unchecked pip must stay distinguishable"
+    );
 
     // Unequal label rebind on Toggle updates reserve via set_reserve.
     phases.lease().update(st, |m, marks| {
@@ -726,8 +746,9 @@ fn toggle_latch_states_indicator_pip_ink_hover_outranking_and_keyboard_pointer()
     let mut pending = Pending::new();
     step_frame(&mut phases, &mut delta, true);
 
-    let ta = nodes_of::<ToggleBody<Action<ToggleTestState, (), bool>>>(&phases)[0];
-    let tb = nodes_of::<ToggleBody<Action<ToggleTestState, (), ()>>>(&phases)[0];
+    let action_toggles = nodes_of::<ToggleBody<Action<ToggleTestState, (), ()>>>(&phases);
+    assert_eq!(action_toggles.len(), 2);
+    let (ta, tb) = (action_toggles[0], action_toggles[1]);
     let tp = nodes_of::<ToggleBody<()>>(&phases)[0];
     let sib_lbl = nodes_of::<LabelBody<Text>>(&phases)[0];
     let sib_spc = nodes_of::<kui_widgets::SpacerBody>(&phases)[0];
@@ -749,14 +770,25 @@ fn toggle_latch_states_indicator_pip_ink_hover_outranking_and_keyboard_pointer()
         .size()
         .width
         / 2.0;
-    assert!(
-        (r_ta[2]
-            - (INDICATOR_SIZE + INDICATOR_GAP + auto_w + insets.left + insets.right).max(30.0))
-        .abs()
-            <= 1.0
-    );
 
     let (q_off, g_off) = segment_records(&delta, ta);
+    let pip_rect = q_off.last().unwrap().rect;
+    let pip_w = pip_rect[2] - pip_rect[0];
+    let pip_h = pip_rect[3] - pip_rect[1];
+    assert!(
+        pip_w > 0.0 && (pip_w - pip_h).abs() < 1e-4,
+        "square indicator pip"
+    );
+    assert!(
+        g_off[0].origin[0] > pip_rect[2],
+        "toggle label glyphs start strictly right of the pip"
+    );
+    assert!(
+        r_ta[2] >= (insets.left + pip_w + auto_w + insets.right).max(30.0) - 1.0
+            && r_ta[2] <= (insets.left + pip_w + 16.0 + auto_w + insets.right).max(30.0) + 1.0,
+        "labeled toggle width includes insets + pip + gap + text: got {}",
+        r_ta[2]
+    );
     assert_eq!(
         q_off.last().unwrap().fill(),
         look.paint(Token::MutedDim).word()
@@ -769,7 +801,7 @@ fn toggle_latch_states_indicator_pip_ink_hover_outranking_and_keyboard_pointer()
     assert_eq!(lane_counts(v_hov), [0, 0, 0, 1]);
     assert_eq!(
         phases
-            .body::<ToggleBody<Action<ToggleTestState, (), bool>>>(ta)
+            .body::<ToggleBody<Action<ToggleTestState, (), ()>>>(ta)
             .unwrap()
             .state(true, false),
         State::Hover
@@ -793,7 +825,7 @@ fn toggle_latch_states_indicator_pip_ink_hover_outranking_and_keyboard_pointer()
     assert_eq!(lane_counts(v_enter), [0, 0, 0, 0]);
     assert_eq!(
         phases
-            .body::<ToggleBody<Action<ToggleTestState, (), bool>>>(ta)
+            .body::<ToggleBody<Action<ToggleTestState, (), ()>>>(ta)
             .unwrap()
             .state(true, true),
         State::Selected
@@ -1167,10 +1199,6 @@ fn labeled_controls_pixel_oracle_at_three_scales() {
         };
         let btns = nodes_of::<ButtonBody<()>>(&phases);
         let togs = nodes_of::<ToggleBody<()>>(&phases);
-        let insets = Feel::RUBBER
-            .recipe(Part::Key, Finish::Neutral)
-            .layout
-            .insets;
 
         // Neutral Button face -> RubFaceHi, Primary dome face -> AccentHi.
         let p_neut = px(center_of(&phases, btns[0]));
@@ -1185,16 +1213,13 @@ fn labeled_controls_pixel_oracle_at_three_scales() {
         );
 
         // Unchecked Toggle pip -> MutedDim; Checked Toggle pip -> Accent, face -> PressHi!
-        let b_off = bounds_of(&phases, togs[0]);
-        let b_on = bounds_of(&phases, togs[1]);
-        let pip_off = Point::new(
-            b_off[0] + insets.left + 0.5 * INDICATOR_SIZE,
-            0.5 * (b_off[1] + b_off[3]),
-        );
-        let pip_on = Point::new(
-            b_on[0] + insets.left + 0.5 * INDICATOR_SIZE,
-            0.5 * (b_on[1] + b_on[3]),
-        );
+        let full = replay_delta(&phases);
+        let pip_center = |id: NodeId| {
+            let [x0, y0, x1, y1] = segment_records(&full, id).0.last().unwrap().rect;
+            Point::new(0.5 * (x0 + x1), 0.5 * (y0 + y1))
+        };
+        let pip_off = pip_center(togs[0]);
+        let pip_on = pip_center(togs[1]);
         let c_pip_off = px(pip_off);
         let c_pip_on = px(pip_on);
         let c_face_on = px(center_of(&phases, togs[1]));
@@ -1653,5 +1678,166 @@ fn incremental_equals_fresh_oracle_across_button_toggle_and_theme_switches() {
             semantic_replay(&fresh),
             "incremental != fresh at '{name}'"
         );
+    }
+}
+
+fn check_control_glyph_ink(
+    glyphs: &[GlyphRec],
+    tracker: &SlotTracker,
+    min_x: f32,
+    max_x: f32,
+    scale: f32,
+) -> Vec<GlyphKey> {
+    let mut raster = GlyphRasterizer::new();
+    let mut img = RasterImage::new();
+    let mut faces = library().raster_faces();
+    let mut keys = Vec::with_capacity(glyphs.len());
+    for g in glyphs {
+        let key = tracker.resolve(g.slot).expect("resolved slot");
+        keys.push(key);
+        if !faces.rasterize(key, &mut raster, &mut img).expect("face") {
+            continue;
+        }
+        let ([bx, _], [w, h]) = (img.offset(), img.size().map(|v| v as i32));
+        if w == 0 || h == 0 {
+            continue;
+        }
+        let left = g.origin[0] + bx as f32 / scale;
+        let right = g.origin[0] + (bx + w) as f32 / scale;
+        assert!(
+            left >= min_x - 1.0,
+            "scale={scale}: glyph left {left} intruded before content start {min_x}"
+        );
+        assert!(
+            right <= max_x + 1.0,
+            "scale={scale}: glyph right {right} overflowed content end {max_x}"
+        );
+    }
+    keys
+}
+
+fn assert_narrow_controls_at_scale(scale: f32) {
+    const LONG: &str = "Automatic Smart Routing Venue";
+    const NARROW_W: f32 = 104.0;
+    const WIDE_W: f32 = 340.0;
+
+    #[derive(PartialEq)]
+    struct NarrowControlsScreen(StyleId);
+
+    impl Component for NarrowControlsScreen {
+        fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+            ui.column(Flex::column().gap(8.0), |ui| {
+                ui.sized(SizedBox::width(NARROW_W), |ui| {
+                    ui.add(Button::labeled(LONG, self.0, ()));
+                });
+                ui.sized(SizedBox::width(WIDE_W), |ui| {
+                    ui.add(Button::labeled(LONG, self.0, ()));
+                });
+                ui.sized(SizedBox::width(NARROW_W), |ui| {
+                    ui.add(Toggle::labeled(true, LONG, self.0, ()));
+                });
+                ui.sized(SizedBox::width(WIDE_W), |ui| {
+                    ui.add(Toggle::labeled(true, LONG, self.0, ()));
+                });
+            });
+        }
+    }
+
+    let insets = Feel::RUBBER
+        .recipe(Part::Key, Finish::Neutral)
+        .layout
+        .insets;
+    let (cfg, style) = text_config();
+    let mut phases = Phases::new(cfg, || {}, Root::new(NarrowControlsScreen(style)));
+    phases.set_viewport((400.0 * scale) as u32, (240.0 * scale) as u32, scale);
+    install_theme::<NarrowControlsScreen>(&mut phases);
+
+    let mut delta = FrameDelta::with_capacity(CAP);
+    let mut tracker = SlotTracker::default();
+    step_frame(&mut phases, &mut delta, true);
+    tracker.apply(&delta);
+
+    // Measure and Paint must pass identical content max_width so Paint hits
+    // Measure's shape cache entry (4 controls -> exactly 4 shape calls, 0 extra on repaint).
+    let shapes_first = phases.text().unwrap().shape_invocations();
+    assert_eq!(shapes_first, 4, "scale={scale}: cache hit symmetry");
+    let mut repaint_delta = FrameDelta::with_capacity(CAP);
+    step_frame(&mut phases, &mut repaint_delta, true);
+    assert_eq!(phases.text().unwrap().shape_invocations(), shapes_first);
+
+    let dot_id = phases
+        .text_mut()
+        .unwrap()
+        .shape(".", style, None, scale)
+        .unwrap()
+        .displayed_runs()[0]
+        .located()
+        .next()
+        .unwrap()
+        .0
+        .glyph_id();
+
+    let btns = nodes_of::<ButtonBody<()>>(&phases);
+    let togs = nodes_of::<ToggleBody<()>>(&phases);
+    assert_eq!((btns.len(), togs.len()), (2, 2));
+
+    let btn_box = bounds_of(&phases, btns[0]);
+    let tog_box = bounds_of(&phases, togs[0]);
+    assert!((btn_box[2] - btn_box[0] - NARROW_W).abs() <= 0.5);
+    assert!((tog_box[2] - tog_box[0] - NARROW_W).abs() <= 0.5);
+
+    let (_, narrow_btn_glyphs) = segment_records(&delta, btns[0]);
+    let (_, wide_btn_glyphs) = segment_records(&delta, btns[1]);
+    let (narrow_tog_quads, narrow_tog_glyphs) = segment_records(&delta, togs[0]);
+    let (wide_tog_quads, wide_tog_glyphs) = segment_records(&delta, togs[1]);
+
+    let narrow_btn_keys = check_control_glyph_ink(
+        &narrow_btn_glyphs,
+        &tracker,
+        btn_box[0] + insets.left,
+        btn_box[2] - insets.right,
+        scale,
+    );
+    let wide_btn_keys = check_control_glyph_ink(
+        &wide_btn_glyphs,
+        &tracker,
+        bounds_of(&phases, btns[1])[0] + insets.left,
+        bounds_of(&phases, btns[1])[2] - insets.right,
+        scale,
+    );
+    let pip = narrow_tog_quads.last().unwrap().rect;
+    let narrow_tog_keys = check_control_glyph_ink(
+        &narrow_tog_glyphs,
+        &tracker,
+        pip[2],
+        tog_box[2] - insets.right,
+        scale,
+    );
+    let pip_wide = wide_tog_quads.last().unwrap().rect;
+    let wide_tog_keys = check_control_glyph_ink(
+        &wide_tog_glyphs,
+        &tracker,
+        pip_wide[2],
+        bounds_of(&phases, togs[1])[2] - insets.right,
+        scale,
+    );
+
+    let ends_with_dots = |ks: &[GlyphKey]| {
+        ks.len() >= 3 && ks[ks.len() - 3..].iter().all(|k| k.glyph_id() == dot_id)
+    };
+    assert!(narrow_btn_keys.len() < wide_btn_keys.len() && ends_with_dots(&narrow_btn_keys));
+    assert!(!ends_with_dots(&wide_btn_keys));
+    assert!(narrow_tog_keys.len() < wide_tog_keys.len() && ends_with_dots(&narrow_tog_keys));
+    assert!(narrow_tog_keys.len() <= narrow_btn_keys.len());
+    assert!(!ends_with_dots(&wide_tog_keys));
+    assert_eq!(phases.paint_stats().over_reserve, 0);
+    assert_eq!(phases.paint_stats().chunk_moves, 0);
+    assert_eq!(phases.recheck_paint(), []);
+}
+
+#[test]
+fn narrow_button_and_toggle_labels_ellipsize_inside_content_insets_vs_wide_control() {
+    for scale in [1.0_f32, 2.0] {
+        assert_narrow_controls_at_scale(scale);
     }
 }

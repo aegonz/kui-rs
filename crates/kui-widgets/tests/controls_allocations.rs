@@ -310,6 +310,153 @@ fn the_counter_counts_a_planted_allocation() {
     assert_eq!(planted, 1);
 }
 
+type InteractionStep = (&'static str, Vec<Input>, bool, Option<NodeId>, u64, bool);
+
+fn warm_interaction_steps(
+    btn: NodeId,
+    tog: NodeId,
+    btn_pt: Point,
+    tog_pt: Point,
+    away: Point,
+) -> [InteractionStep; 12] {
+    [
+        ("button hover", vec![move_to(btn_pt)], true, None, 0, false),
+        (
+            "button press",
+            vec![down(btn_pt)],
+            true,
+            Some(btn),
+            0,
+            false,
+        ),
+        (
+            "button release",
+            vec![up(btn_pt)],
+            true,
+            Some(btn),
+            1,
+            false,
+        ),
+        (
+            "toggle click on",
+            vec![move_to(tog_pt), down(tog_pt), up(tog_pt)],
+            true,
+            Some(tog),
+            0,
+            true,
+        ),
+        (
+            "checked toggle leave",
+            vec![move_to(away)],
+            false,
+            Some(tog),
+            0,
+            false,
+        ),
+        (
+            "checked toggle hover",
+            vec![move_to(tog_pt)],
+            false,
+            Some(tog),
+            0,
+            false,
+        ),
+        (
+            "toggle click off",
+            vec![down(tog_pt), up(tog_pt)],
+            true,
+            Some(tog),
+            0,
+            true,
+        ),
+        (
+            "tab to button",
+            vec![key(NamedKey::Tab, true), key(NamedKey::Tab, false)],
+            true,
+            Some(btn),
+            0,
+            false,
+        ),
+        (
+            "space button",
+            vec![key(NamedKey::Space, true), key(NamedKey::Space, false)],
+            true,
+            Some(btn),
+            1,
+            false,
+        ),
+        (
+            "tab to toggle",
+            vec![key(NamedKey::Tab, true), key(NamedKey::Tab, false)],
+            true,
+            Some(tog),
+            0,
+            false,
+        ),
+        (
+            "space toggle",
+            vec![key(NamedKey::Space, true), key(NamedKey::Space, false)],
+            true,
+            Some(tog),
+            0,
+            true,
+        ),
+        (
+            "enter toggle",
+            vec![key(NamedKey::Enter, true), key(NamedKey::Enter, false)],
+            true,
+            Some(tog),
+            0,
+            true,
+        ),
+    ]
+}
+
+fn assert_warm_interactions_zero_alloc(
+    rig: &mut Rig,
+    btn: NodeId,
+    tog: NodeId,
+    btn_pt: Point,
+    tog_pt: Point,
+    away: Point,
+) {
+    let read_model = |rig: &mut Rig| -> (u64, bool) {
+        let lease = rig.phases.lease();
+        let m = lease.state(rig.st).expect("model");
+        (*m.clicks.get(&lease), *m.checked.get(&lease))
+    };
+    let (mut expected_clicks, mut expected_checked) = read_model(rig);
+    assert!(!expected_checked, "warm-up ends unchecked");
+
+    // Warm pointer hover/press/click on Button and Toggle + checked-hover 0 Paint
+    // + keyboard Tab/Space/Enter on both Button and Toggle (W1a-2c R5).
+    for (name, inputs, expect_paint, expect_focus, click_delta, flips_checked) in
+        warm_interaction_steps(btn, tog, btn_pt, tog_pt, away)
+    {
+        let (allocs, v) = allocations(|| rig.send(&inputs));
+        assert_eq!(allocs, 0, "{name} allocated");
+        if expect_paint {
+            assert!(v.lane(PAINT) >= 1, "{name} must repaint");
+        } else {
+            assert_eq!(
+                [v.lane(BUILD), v.lane(MEASURE), v.lane(PLACE), v.lane(PAINT)],
+                [0, 0, 0, 0],
+                "{name} must not repaint"
+            );
+        }
+        if let Some(want_focus) = expect_focus {
+            assert_eq!(rig.phases.focused(), Some(want_focus), "{name} focus");
+        }
+        let (clicks, checked) = read_model(rig);
+        expected_clicks += click_delta;
+        if flips_checked {
+            expected_checked = !expected_checked;
+        }
+        assert_eq!(clicks, expected_clicks, "{name} clicks");
+        assert_eq!(checked, expected_checked, "{name} checked");
+    }
+}
+
 #[test]
 fn warm_labeled_button_and_toggle_interactions_and_switches_allocate_nothing() {
     let mut rig = Rig::new();
@@ -323,42 +470,7 @@ fn warm_labeled_button_and_toggle_interactions_and_switches_allocate_nothing() {
     let away = Point::new(300.0, 190.0);
 
     rig.warm_up(btn_pt, tog_pt, away);
-
-    // Warm pointer hover/press/click on Button and Toggle + checked-hover 0 Paint.
-    for (name, inputs) in [
-        ("button hover", vec![move_to(btn_pt)]),
-        ("button press", vec![down(btn_pt)]),
-        ("button release", vec![up(btn_pt)]),
-        (
-            "toggle click on",
-            vec![move_to(tog_pt), down(tog_pt), up(tog_pt)],
-        ),
-        ("checked toggle leave", vec![move_to(away)]),
-        ("checked toggle hover", vec![move_to(tog_pt)]),
-        ("toggle click off", vec![down(tog_pt), up(tog_pt)]),
-        (
-            "tab focus",
-            vec![key(NamedKey::Tab, true), key(NamedKey::Tab, false)],
-        ),
-        (
-            "space toggle",
-            vec![key(NamedKey::Space, true), key(NamedKey::Space, false)],
-        ),
-        (
-            "enter toggle",
-            vec![key(NamedKey::Enter, true), key(NamedKey::Enter, false)],
-        ),
-    ] {
-        let (allocs, v) = allocations(|| rig.send(&inputs));
-        assert_eq!(allocs, 0, "{name} allocated");
-        if name == "checked toggle hover" || name == "checked toggle leave" {
-            assert_eq!(
-                [v.lane(BUILD), v.lane(MEASURE), v.lane(PLACE), v.lane(PAINT)],
-                [0, 0, 0, 0],
-                "{name} must not repaint"
-            );
-        }
-    }
+    assert_warm_interactions_zero_alloc(&mut rig, btn, tog, btn_pt, tog_pt, away);
 
     // Warm shared Text prop swap + finish + enabled rebinds: 0 allocs.
     let next_lbl = rig.lbl_b.share();

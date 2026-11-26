@@ -4,14 +4,16 @@ use std::marker::PhantomData;
 
 use kui_core::input::{Button as PointerButton, CursorIcon, Event, Handled, Key, NamedKey, Point};
 use kui_core::layout::{Align2, Size};
-use kui_core::node::{LaneBits, MountSpec, NodeFlags, NodeKind, RecordReserve, SegmentSpec};
-use kui_core::phase::{
-    Action, Body, CursorCx, EventCx, Lease, MeasureCx, PAINT, PaintCx, Rd, lane,
-};
+use kui_core::node::{MountSpec, RecordReserve};
+use kui_core::phase::{Action, Body, CursorCx, EventCx, Lease, MeasureCx, PaintCx, Rd, lane};
 use kui_records::KindId;
 use kui_text::StyleId;
 
+use crate::control::{
+    PAINT_LANE, content_max_width, control_cursor, control_spec, measure_labeled, press_dy,
+};
 use crate::feel::{Finish, Part, PartDraw, State, paint_part};
+use crate::kinds;
 use crate::look::{WidgetInput, WidgetProps};
 use crate::text::Text;
 use crate::theme::Token;
@@ -114,6 +116,20 @@ impl Interaction {
 
     /// Take `event` for a control of `size`, `enabled` from its props.
     pub fn event(&mut self, event: &Event<'_>, enabled: bool, size: Size) -> Response {
+        self.event_with(event, enabled, size, |i| i.state(enabled))
+    }
+
+    /// Take `event` for a control of `size`, `enabled` from its props,
+    /// computing [`Response::changed`] against caller-supplied visual state
+    /// mapping `visual` (for example [`crate::toggle_state`] where `Selected`
+    /// outranks hover so hovering a latched toggle reports `changed == false`).
+    pub fn event_with(
+        &mut self,
+        event: &Event<'_>,
+        enabled: bool,
+        size: Size,
+        visual: impl Fn(Self) -> State,
+    ) -> Response {
         let before = *self;
         let mut out = Response::default();
         if !enabled {
@@ -206,8 +222,7 @@ impl Interaction {
             }
             _ => {}
         }
-        out.changed = self.state(enabled) != before.state(enabled)
-            || self.ring(enabled) != before.ring(enabled);
+        out.changed = visual(*self) != visual(before) || self.ring(enabled) != before.ring(enabled);
         out
     }
 }
@@ -216,12 +231,6 @@ impl Interaction {
 fn inside(at: Point, size: Size) -> bool {
     at.x >= 0.0 && at.y >= 0.0 && at.x < size.width && at.y < size.height
 }
-
-/// Paint's lane bit, to mark.
-const PAINT_LANE: LaneBits = LaneBits::from_bits(1 << PAINT);
-
-/// The key button's node kind.
-const KIND: NodeKind = NodeKind::new(1);
 
 /// What a key reserves: its part's cap and the focus ring's, as quads.
 /// When labeled, the label's glyph run joins it via [`RecordReserve::glyph_run`].
@@ -324,23 +333,7 @@ impl<C: Click> Widget for Button<C> {
     type Body = ButtonBody<C>;
 
     fn spec(&self) -> MountSpec {
-        let flags = if self.enabled {
-            NodeFlags::POINTER | NodeFlags::CURSOR | NodeFlags::FOCUSABLE
-        } else {
-            NodeFlags::POINTER | NodeFlags::CURSOR
-        };
-        let reserve = match &self.label {
-            None => RESERVE,
-            Some((text, _)) => RESERVE.glyph_run(u32::try_from(text.len()).unwrap_or(u32::MAX)),
-        };
-        MountSpec {
-            flags,
-            reserve,
-            ..MountSpec::new(KIND).segment(SegmentSpec {
-                overlay: false,
-                root: false,
-            })
-        }
+        control_spec(kinds::BUTTON, RESERVE, self.enabled, self.label.as_ref())
     }
 
     fn make() -> ButtonBody<C> {
@@ -368,26 +361,7 @@ impl<C: Click> Body for ButtonBody<C> {
     fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
         let button = rd.widget::<Button<C>>();
         let layout = button.look.read(rd).layout(rd, Part::Key);
-        let insets = layout.insets;
-        if let Some((ref text, style)) = button.label {
-            let measured = cx.text(text.as_str(), style);
-            let raw = Size::new(
-                (measured.size.width + insets.left + insets.right).max(layout.min.width),
-                (measured.size.height + insets.top + insets.bottom).max(layout.min.height),
-            );
-            let size = cx.constraints().constrain(raw);
-            if let Some(first_baseline) = measured.first_baseline {
-                let center_y = insets.top + 0.5 * (size.height - insets.top - insets.bottom);
-                cx.set_baseline((center_y - 0.5 * measured.size.height + first_baseline).max(0.0));
-            }
-            size
-        } else {
-            let content = Size::new(insets.left + insets.right, insets.top + insets.bottom);
-            cx.constraints().constrain(Size::new(
-                content.width.max(layout.min.width),
-                content.height.max(layout.min.height),
-            ))
-        }
+        measure_labeled(cx, layout, 0.0, 0.0, button.label.as_ref())
     }
 
     fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
@@ -410,17 +384,16 @@ impl<C: Click> Body for ButtonBody<C> {
             && ink != Token::Clear
         {
             let insets = recipe.layout.insets;
-            let press_dy = if matches!(state, State::Pressed | State::Selected) {
-                recipe.press.dy
-            } else {
-                0.0
-            };
             let center_x = insets.left + 0.5 * (size.width - insets.left - insets.right);
-            let center_y = insets.top + 0.5 * (size.height - insets.top - insets.bottom) + press_dy;
-            cx.text_str(
+            let center_y = insets.top
+                + 0.5 * (size.height - insets.top - insets.bottom)
+                + press_dy(recipe, state);
+            let max_text_w = content_max_width(cx.committed_max_width(), insets, 0.0);
+            cx.text_str_within(
                 [center_x, center_y],
                 text.as_str(),
                 style,
+                max_text_w,
                 Align2::CENTER_CENTER,
                 look.paint(ink),
             );
@@ -448,10 +421,6 @@ impl<C: Click> Body for ButtonBody<C> {
 
     fn cursor(&self, cx: &CursorCx<'_>) -> Option<CursorIcon> {
         let button = cx.widget::<Button<C>>()?;
-        Some(if button.enabled {
-            CursorIcon::Pointer
-        } else {
-            CursorIcon::NotAllowed
-        })
+        Some(control_cursor(button.enabled))
     }
 }

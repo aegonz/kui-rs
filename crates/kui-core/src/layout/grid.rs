@@ -60,6 +60,19 @@ impl Grid {
             widths,
         }
     }
+
+    /// Update `columns` and `gap` in place, reusing the internal column and
+    /// scratch buffers whenever `columns.len()` fits the existing capacity
+    /// (`0` allocations on a `gap` change or a column swap within capacity).
+    pub fn set(&mut self, columns: &[Track], gap: f32) {
+        if self.columns == columns && self.gap.to_bits() == gap.to_bits() {
+            return;
+        }
+        self.columns.clear();
+        self.columns.extend_from_slice(columns);
+        self.gap = gap;
+        self.widths.get_mut().resize(columns.len(), 0);
+    }
 }
 
 impl Body for Grid {
@@ -96,9 +109,9 @@ impl Body for Grid {
         };
         let sum: u64 = self.columns.iter().map(weight).sum();
         if sum > 0 {
-            let used: u64 = widths.iter().sum();
-            let gaps = gap * (n as u64 - 1);
-            let free = pixels(c.max.width, scale).saturating_sub(used + gaps);
+            let used: u64 = widths.iter().copied().fold(0_u64, u64::saturating_add);
+            let gaps = gap.saturating_mul(n as u64 - 1);
+            let free = pixels(c.max.width, scale).saturating_sub(used.saturating_add(gaps));
             let mut shares = Shares::new(free, sum, || self.columns.iter().map(weight));
             for (width, track) in widths.iter_mut().zip(&self.columns) {
                 let weight = weight(track);
@@ -107,7 +120,7 @@ impl Body for Grid {
                 }
             }
         }
-        let (mut height, mut row, mut rows) = (0, 0, 0_u64);
+        let (mut height, mut row, mut rows) = (0_u64, 0_u64, 0_u64);
         let (mut column, mut next) = (0, cx.first_child());
         while let Some(cell) = next {
             next = cx.next_sibling(cell);
@@ -119,36 +132,120 @@ impl Body for Grid {
             row = row.max(pixels(cx.measure(cell, under).height, scale));
             column = (column + 1) % n;
             if column == 0 || next.is_none() {
-                (height, row, rows) = (height + row, 0, rows + 1);
+                (height, row, rows) = (height.saturating_add(row), 0, rows + 1);
             }
         }
-        let width = widths.iter().sum::<u64>() + gap * (n as u64 - 1);
-        let height = height + gap * rows.saturating_sub(1);
+        let width = widths
+            .iter()
+            .copied()
+            .fold(0_u64, u64::saturating_add)
+            .saturating_add(gap.saturating_mul(n as u64 - 1));
+        let height = height.saturating_add(gap.saturating_mul(rows.saturating_sub(1)));
         c.constrain(Size::new(width as f32 / scale, height as f32 / scale))
     }
 
     fn place(&mut self, _rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
         let (scale, n) = (cx.scale(), self.columns.len());
+        if n == 0 {
+            return;
+        }
         let gap = pixels(self.gap, scale);
-        let mut top = 0;
+        let mut top = 0_u64;
         let mut start = cx.first_child();
         while let Some(first) = start {
-            let mut tallest = 0;
+            let mut tallest = 0_u64;
             let mut at = Some(first);
             for _ in 0..n {
                 let Some(cell) = at else { break };
                 tallest = tallest.max(pixels(cx.child_size(cell).height, scale));
                 at = cx.next_sibling(cell);
             }
-            let (mut left, mut at) = (0, Some(first));
+            let (mut left, mut at) = (0_u64, Some(first));
             for _ in 0..n {
                 let Some(cell) = at else { break };
                 cx.place(cell, left as f32 / scale, top as f32 / scale);
-                left += pixels(cx.child_size(cell).width, scale) + gap;
+                left = left
+                    .saturating_add(pixels(cx.child_size(cell).width, scale))
+                    .saturating_add(gap);
                 at = cx.next_sibling(cell);
             }
             start = at;
-            top += tallest + gap;
+            top = top.saturating_add(tallest).saturating_add(gap);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::node::{MountSpec, NodeKind};
+    use crate::phase::{Config, Phases};
+    use crate::slots::At;
+    use kui_records::{DeltaCapacity, FrameDelta};
+
+    #[test]
+    fn grid_set_reuses_buffers_within_capacity() {
+        let mut grid = Grid::new([Track::Fixed(80.0), Track::Fraction(1), Track::Auto], 4.0);
+        let cols_ptr = grid.columns.as_ptr();
+        let widths_ptr = grid.widths.get_mut().as_ptr();
+        grid.set(&[Track::Fixed(80.0), Track::Fraction(1), Track::Auto], 12.0);
+        assert_eq!(grid.columns.as_ptr(), cols_ptr, "gap update reuses columns");
+        assert_eq!(
+            grid.widths.get_mut().as_ptr(),
+            widths_ptr,
+            "gap update reuses widths"
+        );
+        assert_eq!(grid.gap, 12.0);
+
+        grid.set(&[Track::Fixed(100.0), Track::Fixed(100.0)], 12.0);
+        assert_eq!(
+            grid.columns.as_ptr(),
+            cols_ptr,
+            "narrower column swap reuses columns"
+        );
+        assert_eq!(
+            grid.widths.get_mut().as_ptr(),
+            widths_ptr,
+            "narrower column swap reuses widths"
+        );
+        assert_eq!(grid.columns.len(), 2);
+        assert_eq!(grid.widths.get_mut().len(), 2);
+    }
+
+    #[test]
+    fn grid_saturates_huge_gap_without_overflow_panic() {
+        let mut phases = Phases::new(Config::default(), || {}, ());
+        phases.set_viewport(300, 200, 1.0);
+        let grid_node = {
+            let mut lease = phases.lease();
+            let root = lease.root();
+            let grid = lease
+                .mount(
+                    Some(root),
+                    At::End,
+                    MountSpec::new(NodeKind::new(0)),
+                    Grid::new(
+                        [Track::Fixed(50.0), Track::Fraction(1), Track::Fixed(50.0)],
+                        f32::MAX,
+                    ),
+                )
+                .expect("grid");
+            for _ in 0..3 {
+                lease
+                    .mount(Some(grid), At::End, MountSpec::new(NodeKind::new(0)), ())
+                    .expect("cell");
+            }
+            grid
+        };
+        let mut delta = FrameDelta::with_capacity(DeltaCapacity {
+            arena_bytes: 4 << 10,
+            segments: 8,
+            runs: 8,
+            edits: 8,
+            ids: 8,
+        });
+        phases.frame(true, &mut delta);
+        let rect = phases.rect(grid_node).expect("grid measured");
+        assert!(rect[2].is_finite() && rect[3].is_finite());
     }
 }

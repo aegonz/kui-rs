@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use kui_core::cells::{ByPtr, Local};
 use kui_core::layout::{EdgeInsets, Flex, MainSize, Size, SizedBox, Track};
-use kui_core::phase::{BUILD, Config, MEASURE, PAINT, Phases, Rd, StateId, lane};
+use kui_core::phase::{BUILD, Config, MEASURE, PAINT, PLACE, Phases, Rd, StateId, lane};
 use kui_core::visits::Visits;
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_records::{DeltaCapacity, FrameDelta};
@@ -70,10 +70,15 @@ kui_core::state! {
         elev: Local<Elevation>,
         spacer_w: Local<f32>,
         div_token: Local<Token>,
+        grid_gap: Local<f32>,
+        compact_cols: Local<bool>,
         shared_tracks: Local<ByPtr<Arc<[Track]>>>,
         scoped: Local<Look>,
     }
 }
+
+const COLS_WIDE: &[Track] = &[Track::Fixed(90.0), Track::Auto, Track::Fraction(1)];
+const COLS_COMPACT: &[Track] = &[Track::Fixed(120.0), Track::Fraction(1)];
 
 #[derive(PartialEq)]
 struct Screen(Option<StateId<Model>>);
@@ -85,26 +90,29 @@ impl Component for Screen {
         let elev = *rd.local(&m.elev);
         let spacer_w = *rd.local(&m.spacer_w);
         let div_token = *rd.local(&m.div_token);
+        let grid_gap = *rd.local(&m.grid_gap);
+        let compact_cols = *rd.local(&m.compact_cols);
         let shared = rd.local(&m.shared_tracks);
         let scoped = *rd.local(&m.scoped);
+        let cols = if compact_cols {
+            COLS_COMPACT
+        } else {
+            COLS_WIDE
+        };
 
         ui.surface(Surface::new(elev), |ui| {
             ui.column(Flex::column().gap(8.0), |ui| {
-                ui.grid(
-                    GridLayout::new(&[Track::Fixed(90.0), Track::Auto, Track::Fraction(1)])
-                        .gap(6.0),
-                    |ui| {
-                        ui.surface(Surface::deck(), |ui| {
-                            ui.add(Spacer::width(spacer_w));
-                        });
-                        ui.surface(Surface::bay(), |ui| {
-                            ui.add(Button::new(()));
-                        });
-                        ui.surface(Surface::raised(), |ui| {
-                            ui.add(Button::new(()).primary());
-                        });
-                    },
-                );
+                ui.grid(GridLayout::new(cols).gap(grid_gap), |ui| {
+                    ui.surface(Surface::deck(), |ui| {
+                        ui.add(Spacer::width(spacer_w));
+                    });
+                    ui.surface(Surface::bay(), |ui| {
+                        ui.add(Button::new(()));
+                    });
+                    ui.surface(Surface::raised(), |ui| {
+                        ui.add(Button::new(()).primary());
+                    });
+                });
                 ui.add(Divider::horizontal().token(div_token));
                 ui.sized(SizedBox::width(240.0), |ui| {
                     ui.row(Flex::row().main_size(MainSize::Max), |ui| {
@@ -170,6 +178,8 @@ impl AllocRig {
                 elev: cx.local(Elevation::Raised),
                 spacer_w: cx.local(12.0),
                 div_token: cx.local(Token::Hairline),
+                grid_gap: cx.local(6.0),
+                compact_cols: cx.local(false),
                 shared_tracks: cx.local(ByPtr::new(Arc::from([
                     Track::Fixed(80.0),
                     Track::Fraction(1),
@@ -318,6 +328,46 @@ fn warm_layout_chrome_rebuilds_edits_and_switches_allocate_nothing() {
     });
     assert_eq!(allocs, 0, "warm viewport resize over ui.grid");
     assert!(v.lane(MEASURE) >= 1);
+
+    // W1a-2a R1: changing GridLayout::gap and swapping static column slices
+    // within cached capacity update Grid in place with 0 allocations.
+    let (allocs, v) = allocations(|| {
+        rig.phases
+            .lease()
+            .update(rig.st, |m, marks| m.grid_gap.set(marks, 10.0));
+        rig.step()
+    });
+    assert_eq!(allocs, 0, "warm ui.grid gap change must allocate nothing");
+    assert!(v.lane(MEASURE) >= 1 && v.lane(PLACE) >= 1);
+
+    for compact in [true, false] {
+        let (allocs, v) = allocations(|| {
+            rig.phases
+                .lease()
+                .update(rig.st, |m, marks| m.compact_cols.set(marks, compact));
+            rig.step()
+        });
+        assert_eq!(
+            allocs, 0,
+            "warm ui.grid static column swap (compact={compact}) must allocate nothing"
+        );
+        assert!(v.lane(MEASURE) >= 1 && v.lane(PLACE) >= 1);
+    }
+
+    // Swapping in a freshly allocated equal Arc<[Track]> triggers a rebind/
+    // relayout without reallocating Grid's internal buffers (0 allocs inside frame).
+    let fresh_equal = ByPtr::new(Arc::from([Track::Fixed(80.0), Track::Fraction(1)]));
+    let (allocs, v) = allocations(|| {
+        rig.phases
+            .lease()
+            .update(rig.st, |m, marks| m.shared_tracks.set(marks, fresh_equal));
+        rig.step()
+    });
+    assert_eq!(
+        allocs, 0,
+        "warm ui.grid equal Arc<[Track]> swap must allocate nothing in Grid"
+    );
+    assert!(v.lane(MEASURE) >= 1 && v.lane(PLACE) >= 1);
 
     let (allocs, (painted, measured)) = allocations(|| rig.run_all_switches());
     assert_eq!(allocs, 0, "all warm theme/feel/scope switches");

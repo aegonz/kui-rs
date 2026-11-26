@@ -5,14 +5,14 @@ use std::panic::Location;
 use kui_core::layout::{
     Align2, AlignBox, Axis, EdgeInsets, Flex, Padding, ParentData, SizedBox, Stack,
 };
-use kui_core::node::{MountSpec, NodeError, NodeId, NodeKind};
+use kui_core::node::{MountSpec, NodeError, NodeId};
 use kui_core::phase::{Body, Kids, Named};
 
 use crate::container::{Container, GridLayout, Laid, LaidGrid};
-use crate::key;
 use crate::look::{Look, Themed};
 use crate::surface::{Surface, SurfaceBody};
 use crate::widget::Widget;
+use crate::{key, kinds};
 
 /// The builder a view names its nodes with.
 ///
@@ -462,13 +462,13 @@ impl Next<'_, '_> {
         children: impl FnOnce(&mut Ui<'_>),
     ) -> Option<NodeId> {
         let at = Location::caller();
-        let key = self.key_at(at);
-        let spec = MountSpec::new(NodeKind::new(0));
-        let ui = self.ui;
-        let node = ui.bind(key, at, spec, container, Laid::<C>::new, self.data)?;
-        let mut nested = Ui::new(ui.kids.nest(node), ui.look);
-        children(&mut nested);
-        Some(node)
+        self.nest(
+            at,
+            MountSpec::new(kinds::CONTAINER),
+            container,
+            Laid::<C>::new,
+            children,
+        )
     }
 
     /// [`Ui::column`].
@@ -526,13 +526,13 @@ impl Next<'_, '_> {
     #[track_caller]
     pub fn grid(self, grid: GridLayout, children: impl FnOnce(&mut Ui<'_>)) -> Option<NodeId> {
         let at = Location::caller();
-        let key = self.key_at(at);
-        let spec = MountSpec::new(NodeKind::new(0));
-        let ui = self.ui;
-        let node = ui.bind(key, at, spec, grid, LaidGrid::new, self.data)?;
-        let mut nested = Ui::new(ui.kids.nest(node), ui.look);
-        children(&mut nested);
-        Some(node)
+        self.nest(
+            at,
+            MountSpec::new(kinds::CONTAINER),
+            grid,
+            LaidGrid::new,
+            children,
+        )
     }
 
     /// [`Ui::surface`].
@@ -540,12 +540,9 @@ impl Next<'_, '_> {
     #[track_caller]
     pub fn surface(self, surface: Surface, children: impl FnOnce(&mut Ui<'_>)) -> Option<NodeId> {
         let at = Location::caller();
-        let key = self.key_at(at);
         let spec = surface.spec();
-        let ui = self.ui;
-        let look = ui.look;
-        let node = ui.bind(
-            key,
+        let look = self.ui.look;
+        self.nest(
             at,
             spec,
             Themed {
@@ -553,9 +550,26 @@ impl Next<'_, '_> {
                 look,
             },
             SurfaceBody::new,
-            self.data,
-        )?;
-        let mut nested = Ui::new(ui.kids.nest(node), look);
+            children,
+        )
+    }
+
+    /// Shared bind-and-nest body for container wrappers (`container`, `grid`,
+    /// `surface`): computes the call-site key, binds the parent node, and runs
+    /// `children` in a nested [`Ui`] inheriting the active [`Look`].
+    #[inline(always)]
+    fn nest<P: PartialEq + Send + 'static, B: Body>(
+        self,
+        at: &'static Location<'static>,
+        spec: MountSpec,
+        props: P,
+        make: impl FnOnce() -> B,
+        children: impl FnOnce(&mut Ui<'_>),
+    ) -> Option<NodeId> {
+        let key = self.key_at(at);
+        let ui = self.ui;
+        let node = ui.bind(key, at, spec, props, make, self.data)?;
+        let mut nested = Ui::new(ui.kids.nest(node), ui.look);
         children(&mut nested);
         Some(node)
     }
