@@ -3,6 +3,7 @@
 //! thread never scans records.
 
 use crate::delta::Run;
+use crate::emitter::{EmitterKind, EmitterRec, EmitterShape};
 use crate::f16;
 use crate::flags;
 use crate::line::{LineCap, LineRec};
@@ -200,6 +201,57 @@ macro_rules! rect_footprint {
 
 rect_footprint!(SpriteRec, ImageRec, EffectRec);
 
+impl EmitterRec {
+    /// Conservative local reach around `anchor` over the emitter's lifetime.
+    fn reach(&self) -> f32 {
+        match self.kind() {
+            Some(EmitterKind::Ring) => {
+                let r = self.p0[0].abs().max(self.p0[1].abs());
+                let half_w = self.p0[2].abs().max(self.p0[3].abs()) * 0.5;
+                r + half_w
+            }
+            Some(EmitterKind::Burst) => {
+                let t = match self.life_ms() {
+                    0 => self.ambient_period_s(),
+                    ms => f32::from(ms) * 0.001,
+                };
+                let speed = self.p0[0].abs().max(self.p0[1].abs());
+                let gravity = self.p1[0].abs();
+                let drag = self.p1[1].max(0.0);
+                let travel = if drag > 1.0e-4 {
+                    (1.0 - (-drag * t).exp()) / drag
+                } else {
+                    t
+                };
+                let size_max = self.p1[2].abs().max(self.p1[3].abs());
+                let particle_reach = match self.shape() {
+                    EmitterShape::Disc => size_max * 0.5,
+                    // Spark capsule extends up to half_len <= 5.0 * radius
+                    // plus half_thick <= 0.45 * radius (radius = size / 2).
+                    EmitterShape::Spark => size_max * 2.75,
+                };
+                speed * travel + 0.5 * gravity * t * t + particle_reach
+            }
+            None => 0.0,
+        }
+    }
+}
+
+impl Footprint for EmitterRec {
+    fn local_bounds(&self) -> [f32; 4] {
+        let [ax, ay] = self.anchor;
+        let reach = self.reach();
+        [ax - reach, ay - reach, ax + reach, ay + reach]
+    }
+
+    fn device_pad(&self) -> f32 {
+        match (self.kind(), self.shape()) {
+            (Some(EmitterKind::Burst), EmitterShape::Spark) => base_pad(self.flags) + 0.5,
+            _ => base_pad(self.flags),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -326,5 +378,37 @@ mod tests {
         let line = LineRec::new([0.0, 3.0], [8.0, 3.0], 4.0, Paint::slot(1), R0)
             .with_common_flags(flags::SNAP);
         assert_eq!(flags_of(&line), 0);
+    }
+
+    #[test]
+    fn emitter_spark_reach_covers_capsule_elongation() {
+        use crate::{BurstSpec, EmitterBlend, EmitterCurve};
+        let make = |shape| {
+            EmitterRec::burst(BurstSpec {
+                anchor: [50.0, 50.0],
+                count: 8,
+                speed: [10.0, 10.0],
+                cone: [0.0, 1.0],
+                gravity: 0.0,
+                drag: 0.0,
+                size: [8.0, 4.0],
+                fade: EmitterCurve::Linear,
+                seed: 1,
+                palette_slot: 1,
+                blend: EmitterBlend::Over,
+                shape,
+                start_ns: 0,
+                life_ms: 100,
+                row: R0,
+            })
+        };
+        let disc = make(EmitterShape::Disc);
+        let spark = make(EmitterShape::Spark);
+        // travel = 10 * 0.1 = 1.0; disc adds 8 * 0.5 = 4.0 (reach 5.0);
+        // spark adds 8 * 2.75 = 22.0 (reach 23.0), plus 0.5 px min half-thick pad.
+        assert_eq!(disc.local_bounds(), [45.0, 45.0, 55.0, 55.0]);
+        assert_eq!(spark.local_bounds(), [27.0, 27.0, 73.0, 73.0]);
+        assert_eq!(disc.device_pad(), AA_PAD_PX);
+        assert_eq!(spark.device_pad(), AA_PAD_PX + 0.5);
     }
 }

@@ -11,10 +11,11 @@ use naga::{ArraySize, Expression, Literal, Module, ScalarKind, TypeInner, proc::
 
 use crate::bindings;
 use crate::flags::*;
-use crate::wgsl::{COMPOSITE_WGSL, PRELUDE_WGSL, RECORDS_WGSL};
+use crate::wgsl::{COMPOSITE_WGSL, EMITTER_PRELUDE_WGSL, PRELUDE_WGSL, RECORDS_WGSL};
 use crate::{
-    DashEntry, EffectRec, FrameGlobals, GlyphRec, ImageRec, LineRec, Paint32, PaletteEntry,
-    QuadRec, RowResolved, SeriesDrawRec, SlotEntry, SlotFormat, SlotRef, SpriteRec,
+    DashEntry, EffectRec, EmitterGlobals, EmitterRec, FrameGlobals, GlyphRec, ImageRec, LineRec,
+    Paint32, PaletteEntry, QuadRec, RowResolved, SeriesDrawRec, SlotEntry, SlotFormat, SlotRef,
+    SpriteRec,
 };
 
 /// The scalar kind of a member, as WGSL declares it.
@@ -150,6 +151,17 @@ fn rust_layouts() -> Vec<RustLayout> {
             row,
             flags
         }),
+        rust_layout!(EmitterRec {
+            anchor,
+            start_ns,
+            p0,
+            p1,
+            seed,
+            timing,
+            row,
+            flags
+        }),
+        rust_layout!(EmitterGlobals { planned_ns, pad }),
         rust_layout!(RowResolved {
             affine,
             opacity,
@@ -401,6 +413,16 @@ fn wgsl_constants_match_rust() {
         ("LINE_DASH_MASK", LINE_DASH_MASK),
         ("SPRITE_RGBA", SPRITE_RGBA),
         ("SPRITE_LINEAR", SPRITE_LINEAR),
+        ("EMITTER_KIND_SHIFT", EMITTER_KIND_SHIFT),
+        ("EMITTER_KIND_MASK", EMITTER_KIND_MASK),
+        ("EMITTER_ADD", EMITTER_ADD),
+        ("EMITTER_SPARK", EMITTER_SPARK),
+        ("EMITTER_FADE_SHIFT", EMITTER_FADE_SHIFT),
+        ("EMITTER_FADE_MASK", EMITTER_FADE_MASK),
+        ("EMITTER_EASE_SHIFT", EMITTER_EASE_SHIFT),
+        ("EMITTER_EASE_MASK", EMITTER_EASE_MASK),
+        ("EMITTER_PALETTE_SHIFT", EMITTER_PALETTE_SHIFT),
+        ("EMITTER_PALETTE_MASK", EMITTER_PALETTE_MASK),
         ("PAINT_SLOT_MASK", Paint32::SLOT_MASK),
         ("PAINT_ALPHA_SHIFT", Paint32::ALPHA_SHIFT),
         ("SLOT_REF_INDEX_MASK", SlotRef::MAX_INDEX),
@@ -604,5 +626,78 @@ fn composite_bindings_match_rust() {
         seen,
         ["kui_composite_source"],
         "the one binding is declared"
+    );
+}
+
+#[test]
+fn emitter_bindings_match_rust() {
+    use bindings::emitter;
+    let module = parse(EMITTER_PRELUDE_WGSL);
+    let expected_consts: &[(&str, u32)] = &[
+        ("KUI_EMITTER_GROUP", emitter::GROUP),
+        ("BINDING_EMITTER_GLOBALS", emitter::GLOBALS),
+        ("BINDING_EMITTER_ROWS", emitter::ROWS),
+        ("BINDING_EMITTER_PALETTE", emitter::PALETTE),
+        ("BINDING_EMITTER_RECS", emitter::EMITTERS),
+        ("BINDING_EMITTER_TIME", emitter::TIME),
+    ];
+    for &(name, expected) in expected_consts {
+        let found = module.constants.iter().find_map(|(_, c)| {
+            (c.name.as_deref() == Some(name)).then(|| {
+                let Expression::Literal(Literal::U32(v)) = module.global_expressions[c.init] else {
+                    panic!("WGSL constant {name} is not a u32 literal");
+                };
+                v
+            })
+        });
+        assert_eq!(found, Some(expected), "emitter WGSL constant {name}");
+    }
+    let expected_globals: &[(&str, u32, bool, &str)] = &[
+        ("kui_globals", emitter::GLOBALS, true, "FrameGlobals"),
+        ("kui_rows", emitter::ROWS, false, "RowResolved"),
+        ("kui_palette", emitter::PALETTE, false, "PaletteEntry"),
+        ("kui_emitters", emitter::EMITTERS, false, "EmitterRec"),
+        ("kui_emitter_time", emitter::TIME, true, "EmitterGlobals"),
+    ];
+    let mut seen = 0;
+    for (_, global) in module.global_variables.iter() {
+        let name = global.name.as_deref().unwrap_or("<unnamed>");
+        let binding = global.binding.as_ref().expect("every global is bound");
+        assert_eq!(binding.group, emitter::GROUP, "{name}");
+        let &(_, expected_binding, is_uniform, expected_ty) = expected_globals
+            .iter()
+            .find(|(n, ..)| *n == name)
+            .unwrap_or_else(|| panic!("unexpected emitter global {name}"));
+        assert_eq!(binding.binding, expected_binding, "{name}");
+        if is_uniform {
+            assert_eq!(global.space, naga::AddressSpace::Uniform, "{name}");
+            assert_eq!(
+                module.types[global.ty].name.as_deref(),
+                Some(expected_ty),
+                "{name}"
+            );
+        } else {
+            assert_eq!(
+                global.space,
+                naga::AddressSpace::Storage {
+                    access: naga::StorageAccess::LOAD
+                },
+                "{name}"
+            );
+            let TypeInner::Array { base, .. } = module.types[global.ty].inner else {
+                panic!("{name} is not an array");
+            };
+            assert_eq!(
+                module.types[base].name.as_deref(),
+                Some(expected_ty),
+                "{name}"
+            );
+        }
+        seen += 1;
+    }
+    assert_eq!(
+        seen,
+        expected_globals.len(),
+        "every emitter binding is checked"
     );
 }

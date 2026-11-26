@@ -29,8 +29,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use kui_records::{
-    DashEntry, DeltaFlags, FrameDelta, FrameGlobals, GlyphRec, LineRec, PaletteEntry, QuadRec,
-    RowResolved,
+    DashEntry, DeltaFlags, EmitterGlobals, EmitterRec, FrameDelta, FrameGlobals, GlyphRec, LineRec,
+    PaletteEntry, PresentTime, QuadRec, RowResolved,
 };
 
 use crate::atlas::{GlyphStats, SlotTable};
@@ -43,8 +43,12 @@ use crate::encode::{
 use crate::gpu;
 use crate::kinds::{DRAWN, Groups, KindSet, Kinds, SLOTTED, TARGET_FORMAT};
 use crate::regions::AllocRegion;
-use crate::store::{Filter, Frame, Grow, MAX_RECORDS, Rows, Store, StoreConfig, StoreStats};
-use crate::upload::{SlabId, SlabSpec, TextureWrite, UploadRoute, UploadStats, Uploader};
+use crate::store::{
+    EmitterTick, Filter, Frame, Grow, MAX_RECORDS, Rows, Store, StoreConfig, StoreStats,
+};
+use crate::upload::{
+    Sink, SlabId, SlabSpec, TextureWrite, UploadRoute, UploadStats, Uploader, WriteBatch,
+};
 
 /// Each drawn kind's slab.
 const KIND_SLABS: [SlabId; DRAWN.len()] = [SlabId::Quads, SlabId::Lines, SlabId::Glyphs];
@@ -64,6 +68,12 @@ const PALETTE_SLOTS: u64 = 1 << 16;
 
 /// The dash table's bytes.
 const DASH_TABLE_BYTES: u64 = size_of::<[DashEntry; DashEntry::TABLE_LEN]>() as u64;
+
+/// Initial overlay-band emitter slab capacity (records, 64 bytes each; grows on demand).
+const INITIAL_EMITTERS: u32 = 64;
+
+/// Size of one [`EmitterRec`] record in bytes.
+const EMITTER_RECORD_SIZE: u64 = size_of::<EmitterRec>() as u64;
 
 /// A window's capacities, reserved when it is created.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -679,6 +689,7 @@ fn groups_for(shared: &DeviceShared, uploader: &Uploader) -> Groups {
     Groups {
         main: main_group(shared, uploader),
         slotted: slotted_group(shared, uploader),
+        emitter: None,
     }
 }
 
@@ -731,6 +742,265 @@ fn slotted_group(shared: &DeviceShared, uploader: &Uploader) -> wgpu::BindGroup 
                 },
             ],
         })
+}
+
+/// The overlay-band emitter group ([`kui_records::bindings::emitter::GROUP`])
+/// over the window's globals, rows, palette, emitter records, and planned-time
+/// uniform.
+fn emitter_group(shared: &DeviceShared, uploader: &Uploader) -> wgpu::BindGroup {
+    let _wgpu = AllocRegion::Wgpu.enter();
+    let entry = |binding, slab| slab_entry(uploader, binding, slab);
+    shared
+        .device()
+        .create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("kui emitter"),
+            layout: &shared.kinds.emitter_layout,
+            entries: &[
+                entry(kui_records::bindings::emitter::GLOBALS, SlabId::Globals),
+                entry(kui_records::bindings::emitter::ROWS, SlabId::Rows),
+                entry(kui_records::bindings::emitter::PALETTE, SlabId::Palette),
+                entry(kui_records::bindings::emitter::EMITTERS, SlabId::Emitters),
+                entry(kui_records::bindings::emitter::TIME, SlabId::EmitterGlobals),
+            ],
+        })
+}
+
+/// Ensure the lazy overlay-band emitter slabs and bind group exist on the GPU.
+/// Called only on a window's first emitter write.
+#[cold]
+#[inline(never)]
+fn ensure_emitter_gpu(shared: &DeviceShared, uploader: &mut Uploader, groups: &mut Groups) {
+    let device = shared.device();
+    let mut created = uploader.ensure_slab(device, SlabId::Emitters);
+    created |= uploader.ensure_slab(device, SlabId::EmitterGlobals);
+    if created || groups.emitter.is_none() {
+        groups.emitter = Some(emitter_group(shared, uploader));
+    }
+}
+
+/// Grow the overlay-band emitter slab before writing records, copying live
+/// retained records and rebuilding `groups.emitter`. Returns whether it grew.
+#[cold]
+#[inline(never)]
+fn grow_emitter_slab(
+    shared: &DeviceShared,
+    uploader: &mut Uploader,
+    groups: &mut Groups,
+    grow: Option<Grow>,
+) -> bool {
+    let Some(grow) = grow else {
+        return false;
+    };
+    uploader.grow(
+        shared,
+        SlabId::Emitters,
+        u64::from(grow.records) * EMITTER_RECORD_SIZE,
+        u64::from(grow.keep) * EMITTER_RECORD_SIZE,
+    );
+    groups.emitter = Some(emitter_group(shared, uploader));
+    true
+}
+
+/// Build the initial GPU slab descriptors for a window.
+fn window_slab_specs(
+    config: &WindowConfig,
+    initial_kinds: [u32; DRAWN.len()],
+    ring_instances: u32,
+    initial_emitters: u32,
+) -> [SlabSpec; crate::upload::SLABS] {
+    let storage = wgpu::BufferUsages::STORAGE;
+    // A kind's slab is the source of its growth's copy.
+    let kind_storage = storage | wgpu::BufferUsages::COPY_SRC;
+    [
+        SlabSpec {
+            label: "kui globals",
+            size: size_of::<FrameGlobals>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM,
+            lazy: false,
+        },
+        SlabSpec {
+            label: "kui rows",
+            size: u64::from(config.max_rows.max(1)) * size_of::<RowResolved>() as u64,
+            usage: storage,
+            lazy: false,
+        },
+        SlabSpec {
+            label: "kui palette",
+            size: PALETTE_SLOTS * size_of::<PaletteEntry>() as u64,
+            usage: storage,
+            lazy: false,
+        },
+        SlabSpec {
+            label: "kui quads",
+            size: u64::from(initial_kinds[0]) * RECORD_SIZES[0],
+            usage: kind_storage,
+            lazy: false,
+        },
+        SlabSpec {
+            label: "kui lines",
+            size: u64::from(initial_kinds[1]) * RECORD_SIZES[1],
+            usage: kind_storage,
+            lazy: false,
+        },
+        SlabSpec {
+            label: "kui dashes",
+            size: DASH_TABLE_BYTES,
+            usage: storage,
+            lazy: false,
+        },
+        SlabSpec {
+            label: "kui order ring",
+            size: Encoder::ring_bytes(ring_instances),
+            usage: storage,
+            lazy: false,
+        },
+        SlabSpec {
+            label: "kui glyphs",
+            size: u64::from(initial_kinds[2]) * RECORD_SIZES[2],
+            usage: kind_storage,
+            lazy: false,
+        },
+        SlabSpec {
+            label: "kui slot table",
+            size: SlotTable::BYTES,
+            usage: storage,
+            lazy: false,
+        },
+        SlabSpec {
+            label: "kui emitters",
+            size: u64::from(initial_emitters) * EMITTER_RECORD_SIZE,
+            usage: kind_storage,
+            lazy: true,
+        },
+        SlabSpec {
+            label: "kui emitter globals",
+            size: size_of::<EmitterGlobals>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM,
+            lazy: true,
+        },
+    ]
+}
+
+/// Cold grow + upload path for overlay-band emitter records. Never called on
+/// non-band windows.
+#[cold]
+#[inline(never)]
+fn apply_band_emitters(
+    shared: &DeviceShared,
+    uploader: &mut Uploader,
+    store: &mut Store,
+    groups: &mut Groups,
+    delta: &FrameDelta,
+    frame: Frame,
+    report: &mut ApplyReport,
+) {
+    let grow = store.take_emitter_grow();
+    let (emitters, emitters_stale) = store.take_placed_emitters();
+    if grow.is_none() && emitters == 0 {
+        return;
+    }
+    ensure_emitter_gpu(shared, uploader, groups);
+    if grow_emitter_slab(shared, uploader, groups, grow) {
+        report.in_place = true;
+    }
+    if emitters == 0 {
+        return;
+    }
+    let mut write = |filter, fresh_route: bool| {
+        let pass =
+            |sink: &mut dyn crate::upload::Sink| store.write_emitters(delta, filter, frame, sink);
+        if fresh_route {
+            uploader.batch_fresh(shared, SlabId::Emitters, pass)
+        } else {
+            uploader.batch(shared, SlabId::Emitters, pass)
+        }
+    };
+    report.record_bytes += if report.in_place {
+        write(Filter::All, false)
+    } else {
+        let mut bytes = write(Filter::Fresh, true);
+        if emitters_stale > 0 {
+            bytes += write(Filter::Stale, false);
+        }
+        bytes
+    };
+}
+
+/// The window's emitter uniform and 60 s ambient-rebase writes owed for the
+/// current frame.
+struct EmitterFramePlan {
+    planned_ns: u64,
+    rebase_bytes: u64,
+    globals: Option<EmitterGlobals>,
+}
+
+impl EmitterFramePlan {
+    const EMPTY: Self = Self {
+        planned_ns: 0,
+        rebase_bytes: 0,
+        globals: None,
+    };
+
+    const fn has_work(&self) -> bool {
+        self.rebase_bytes > 0 || self.globals.is_some()
+    }
+
+    const fn bound(&self) -> u64 {
+        self.rebase_bytes
+            + if self.globals.is_some() {
+                size_of::<EmitterGlobals>() as u64
+            } else {
+                0
+            }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn apply(
+        self,
+        shared: &DeviceShared,
+        uploader: &mut Uploader,
+        store: &mut Store,
+        band: Option<&mut BandState>,
+    ) {
+        if self.rebase_bytes > 0 {
+            uploader.batch(shared, SlabId::Emitters, |sink| {
+                store.rebase_ambient_emitters(self.planned_ns, sink);
+            });
+        }
+        if let Some(wanted) = self.globals {
+            uploader.batch(shared, SlabId::EmitterGlobals, |sink| {
+                sink.write(0, bytemuck::bytes_of(&wanted));
+            });
+            if let Some(band) = band {
+                band.emitter_globals = Some(wanted);
+            }
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn emitter_frame_plan(
+    store: &Store,
+    band: Option<&BandState>,
+    planned_ns: u64,
+    tick: EmitterTick,
+) -> EmitterFramePlan {
+    if !tick.any_drawing && !tick.needs_rebase {
+        return EmitterFramePlan::EMPTY;
+    }
+    let wanted = EmitterGlobals::for_planned_time_ns(planned_ns);
+    let current = band.and_then(|b| b.emitter_globals);
+    EmitterFramePlan {
+        planned_ns,
+        rebase_bytes: if tick.needs_rebase {
+            store.count_ambient_rebases(planned_ns) * EMITTER_RECORD_SIZE
+        } else {
+            0
+        },
+        globals: (tick.any_drawing && current != Some(wanted)).then_some(wanted),
+    }
 }
 
 /// Grow the kinds' slabs the frame's placement asked for, before any
@@ -866,6 +1136,12 @@ struct BandState {
     /// this window's slabs whose submission has not yet been noted via
     /// [`WindowRenderer::note_band_submission`].
     encoded: AtomicBool,
+    /// Planned timestamp used by the last `update_band` pass.
+    last_planned_ns: Option<u64>,
+    /// Whether `items` currently contains at least one emitter draw.
+    has_emitter_items: bool,
+    /// Last [`EmitterGlobals`] uniform uploaded to [`SlabId::EmitterGlobals`].
+    emitter_globals: Option<EmitterGlobals>,
 }
 
 impl BandState {
@@ -875,6 +1151,9 @@ impl BandState {
             dirty: AtomicBool::new(false),
             drawn_last: AtomicBool::new(false),
             encoded: AtomicBool::new(false),
+            last_planned_ns: None,
+            has_emitter_items: false,
+            emitter_globals: None,
         }
     }
 }
@@ -909,6 +1188,11 @@ pub struct WindowRenderer {
     /// Cold overlay-band state, allocated lazily on the first `Layer::Overlay`
     /// segment so non-band windows incur zero atomic ops or vector allocations.
     band: Option<Box<BandState>>,
+    /// Planned presentation timestamp (nanoseconds) read from
+    /// [`FrameDelta::target`] (or [`Self::note_replanned_target`]) and
+    /// evaluated by closed-form overlay-band emitters; stored inline so
+    /// non-band windows never allocate `BandState`.
+    planned_time_ns: u64,
 }
 
 impl std::fmt::Debug for WindowRenderer {
@@ -934,9 +1218,6 @@ impl WindowRenderer {
             a: f64::from(clear.a as f32),
         };
         let device = shared.device();
-        let storage = wgpu::BufferUsages::STORAGE;
-        // A kind's slab is the source of its growth's copy.
-        let kind_storage = storage | wgpu::BufferUsages::COPY_SRC;
         let transient = config.transient_records.min(MAX_RECORDS / 2);
         let limits = device.limits();
         let binding = limits
@@ -947,59 +1228,21 @@ impl WindowRenderer {
         });
         let initial =
             |records: u32, slot: usize| (records.max(1) + transient).min(max_records[slot]);
+        let initial_kinds = [
+            initial(config.max_quads, 0),
+            initial(config.max_lines, 1),
+            initial(config.max_glyphs, 2),
+        ];
+        let max_emitters =
+            ((binding / EMITTER_RECORD_SIZE).min(u64::from(MAX_RECORDS)) as u32).max(1);
+        let initial_emitters = INITIAL_EMITTERS.min(max_emitters);
         // The order ring's three regions, each up to what the binding holds
         // beside the damage areas.
         let damage_slots = DAMAGE_AREAS as u64 * u64::from(DAMAGE_SLOTS);
         let ring_most = ((binding / 4).saturating_sub(damage_slots) / RING_REGIONS as u64)
             .min(u64::from(MAX_RECORDS) * 2) as u32;
         let ring_instances = RING_START.min(ring_most);
-        let specs = [
-            SlabSpec {
-                label: "kui globals",
-                size: size_of::<FrameGlobals>() as u64,
-                usage: wgpu::BufferUsages::UNIFORM,
-            },
-            SlabSpec {
-                label: "kui rows",
-                size: u64::from(config.max_rows.max(1)) * size_of::<RowResolved>() as u64,
-                usage: storage,
-            },
-            SlabSpec {
-                label: "kui palette",
-                size: PALETTE_SLOTS * size_of::<PaletteEntry>() as u64,
-                usage: storage,
-            },
-            SlabSpec {
-                label: "kui quads",
-                size: u64::from(initial(config.max_quads, 0)) * RECORD_SIZES[0],
-                usage: kind_storage,
-            },
-            SlabSpec {
-                label: "kui lines",
-                size: u64::from(initial(config.max_lines, 1)) * RECORD_SIZES[1],
-                usage: kind_storage,
-            },
-            SlabSpec {
-                label: "kui dashes",
-                size: DASH_TABLE_BYTES,
-                usage: storage,
-            },
-            SlabSpec {
-                label: "kui order ring",
-                size: Encoder::ring_bytes(ring_instances),
-                usage: storage,
-            },
-            SlabSpec {
-                label: "kui glyphs",
-                size: u64::from(initial(config.max_glyphs, 2)) * RECORD_SIZES[2],
-                usage: kind_storage,
-            },
-            SlabSpec {
-                label: "kui slot table",
-                size: SlotTable::BYTES,
-                usage: storage,
-            },
-        ];
+        let specs = window_slab_specs(&config, initial_kinds, ring_instances, initial_emitters);
         config.scale = valid_scale(config.scale);
         let uploader = Uploader::new(device, shared.route(), &specs, config.staging_region_bytes);
         let groups = groups_for(shared, &uploader);
@@ -1024,6 +1267,8 @@ impl WindowRenderer {
                 budget_bytes: config.budget_bytes,
                 pending: config.max_pending_frees.max(1) as usize,
                 max_records,
+                emitters: initial_emitters,
+                max_emitters,
             }),
             rows: Rows::new(config.max_rows.max(1)),
             encoder: Encoder::new(
@@ -1045,6 +1290,7 @@ impl WindowRenderer {
             picture: None,
             whole_next: true,
             band: None,
+            planned_time_ns: 0,
         }
     }
 
@@ -1160,6 +1406,93 @@ impl WindowRenderer {
         uploader.begin_frame(shared)
     }
 
+    #[allow(
+        clippy::inline_always,
+        reason = "single-caller helper split from apply to satisfy clippy::too_many_lines"
+    )]
+    #[inline(always)]
+    fn upload_retained_records(
+        shared: &DeviceShared,
+        uploader: &mut Uploader,
+        store: &mut Store,
+        delta: &FrameDelta,
+        placed: &crate::store::Placed,
+        frame: Frame,
+    ) -> u64 {
+        struct WriteRecords<'a> {
+            store: &'a mut Store,
+            delta: &'a FrameDelta,
+            slot: usize,
+            filter: Filter,
+            frame: Frame,
+        }
+
+        impl WriteBatch for WriteRecords<'_> {
+            type Output = u64;
+
+            #[inline]
+            fn write<S: Sink>(self, sink: &mut S) -> u64 {
+                self.store
+                    .write_records(self.delta, self.slot, self.filter, self.frame, sink)
+            }
+        }
+
+        let mut record_bytes = 0;
+        for (slot, &slab) in KIND_SLABS.iter().enumerate() {
+            // A kind with no retained records in the delta takes no write
+            // batch: a quad-only frame pays nothing for lines.
+            if placed.records[slot] > 0 {
+                let mut write = |filter, fresh_route: bool| {
+                    let batch = WriteRecords {
+                        store,
+                        delta,
+                        slot,
+                        filter,
+                        frame,
+                    };
+                    if fresh_route {
+                        uploader.batch_fresh_with(shared, slab, batch)
+                    } else {
+                        uploader.batch_with(shared, slab, batch)
+                    }
+                };
+                record_bytes += if frame.in_place {
+                    write(Filter::All, false)
+                } else {
+                    let mut bytes = write(Filter::Fresh, true);
+                    if placed.stale[slot] > 0 {
+                        bytes += write(Filter::Stale, false);
+                    }
+                    bytes
+                };
+            }
+        }
+        record_bytes
+    }
+
+    #[inline]
+    fn reset_for_full(
+        store: &mut Store,
+        rows: &mut Rows,
+        globals: &mut Option<FrameGlobals>,
+        dashes_written: &mut bool,
+        band: Option<&mut BandState>,
+        arena_len: u32,
+        frame: Frame,
+    ) {
+        if store.resync.full(u64::from(arena_len)) {
+            // Rebuild the globals and the dash table the loss took (the
+            // rows are rewritten whole already).
+            *globals = None;
+            *dashes_written = false;
+            if let Some(band) = band {
+                band.emitter_globals = None;
+            }
+        }
+        store.reset(frame);
+        rows.reset();
+    }
+
     /// Apply `delta`: its slot reset and assignments (resolved against the
     /// device's glyph atlas, under its lock), rekeys that keep the order,
     /// removals, segment writes, order edits, local rows, palette writes,
@@ -1179,6 +1512,9 @@ impl WindowRenderer {
         if delta.flags.contains(DeltaFlags::OVERFLOWED) || (self.store.resync.is_lost() && !full) {
             return self.apply_resync_only(report);
         }
+        if delta.target.host_ns != 0 {
+            self.planned_time_ns = delta.target.host_ns;
+        }
         let (rebuild, slot_writes) = self.apply_slots(delta, full);
         // Each waiting slot may land at the apply's end; a slot is written
         // once however it changed.
@@ -1186,12 +1522,15 @@ impl WindowRenderer {
             u64::from((slot_writes + self.slots.pending()).min(kui_records::GLYPH_SLOTS));
         let Self {
             shared,
+            config,
             uploader,
             store,
             rows,
             groups,
             globals,
             dashes_written,
+            band,
+            planned_time_ns,
             ..
         } = self;
         if rebuild {
@@ -1219,14 +1558,15 @@ impl WindowRenderer {
         #[cfg(feature = "metrics")]
         let start = std::time::Instant::now();
         if full {
-            if store.resync.full(u64::from(delta.arena().len())) {
-                // Rebuild the globals and the dash table the loss took (the
-                // rows are rewritten whole already).
-                *globals = None;
-                *dashes_written = false;
-            }
-            store.reset(frame);
-            rows.reset();
+            Self::reset_for_full(
+                store,
+                rows,
+                globals,
+                dashes_written,
+                band.as_deref_mut(),
+                delta.arena().len(),
+                frame,
+            );
         }
         let placed = store.apply_structure(delta, frame);
         #[cfg(feature = "metrics")]
@@ -1236,32 +1576,12 @@ impl WindowRenderer {
         if grow_kind_slabs(shared, uploader, groups, &store.take_grows()) {
             report.in_place = true;
         }
-        for (slot, &slab) in KIND_SLABS.iter().enumerate() {
-            // A kind with no retained records in the delta takes no write
-            // batch: a quad-only frame pays nothing for lines.
-            if placed.records[slot] > 0 {
-                let mut write = |filter, fresh_route: bool| {
-                    let pass = |sink: &mut dyn crate::upload::Sink| {
-                        store.write_records(delta, slot, filter, frame, sink)
-                    };
-                    if fresh_route {
-                        uploader.batch_fresh(shared, slab, pass)
-                    } else {
-                        uploader.batch(shared, slab, pass)
-                    }
-                };
-                report.record_bytes += if frame.in_place {
-                    write(Filter::All, false)
-                } else {
-                    // Two batches: one slab's in-place and staged writes
-                    // never hold two mapped pointers at once. Only a stale
-                    // write opens the staged one: it takes a ring region.
-                    let mut bytes = write(Filter::Fresh, true);
-                    if placed.stale[slot] > 0 {
-                        bytes += write(Filter::Stale, false);
-                    }
-                    bytes
-                };
+        report.record_bytes +=
+            Self::upload_retained_records(shared, uploader, store, delta, &placed, frame);
+        if store.has_band_state() {
+            apply_band_emitters(shared, uploader, store, groups, delta, frame, &mut report);
+            if store.emitter_schedule_dirty() {
+                store.sync_emitter_schedule(*planned_time_ns, config.scale);
             }
         }
         for (slot, &slab) in KIND_SLABS.iter().enumerate() {
@@ -1363,6 +1683,9 @@ impl WindowRenderer {
         self.uploader.wait_idle(&self.shared);
         let garbage = [0xA5u8; 4096];
         for slab in SlabId::ALL {
+            if !self.uploader.has_slab(slab) {
+                continue;
+            }
             let len = self.uploader.buffer(slab).size();
             self.uploader.batch(&self.shared, slab, |sink| {
                 let mut at = 0;
@@ -1681,18 +2004,33 @@ impl WindowRenderer {
     /// composite present (active band changed, or emptied after being drawn).
     #[cold]
     #[inline(never)]
-    fn update_band(&mut self, wanted: FrameGlobals) {
+    fn update_band(&mut self, wanted: FrameGlobals) -> EmitterTick {
         let max_runs = self.config.max_runs;
+        let planned_ns = self.planned_time_ns;
+        let tick = self
+            .store
+            .sync_emitter_schedule(planned_ns, self.config.scale);
         let band = self
             .band
             .get_or_insert_with(|| Box::new(BandState::new(max_runs)));
-        if self.store.take_band_list_dirty() {
+        let time_changed = band.last_planned_ns != Some(planned_ns);
+        let prev_had_emitters = band.has_emitter_items;
+        if self.store.take_band_list_dirty() || tick.items_changed {
             let cap_before = band.items.capacity();
-            crate::encode::build_band_items(self.store.band_painter(), &mut band.items);
+            band.has_emitter_items = crate::encode::build_band_items(
+                self.store.band_painter(),
+                self.store.emitter_records(),
+                planned_ns,
+                &mut band.items,
+            );
             if band.items.capacity() > cap_before {
                 self.store.count_table_grow();
             }
         }
+        band.last_planned_ns = Some(planned_ns);
+        let now_has_emitters = band.has_emitter_items;
+        let emitter_changed =
+            (now_has_emitters && time_changed) || (prev_had_emitters && !now_has_emitters);
         let band_changed = self.store.band_changed();
         let band_row_moved = !band.items.is_empty()
             && !self.rows.moved().is_empty()
@@ -1707,12 +2045,13 @@ impl WindowRenderer {
             || !self.dashes_written
             || self.globals != Some(wanted);
         if !band.items.is_empty() {
-            if band_changed || band_row_moved || band_env_changed {
+            if band_changed || band_row_moved || band_env_changed || emitter_changed {
                 *band.dirty.get_mut() = true;
             }
         } else {
             *band.dirty.get_mut() = *band.drawn_last.get_mut();
         }
+        tick
     }
 
     /// Decide whether a frame can draw incrementally from the last `picture`
@@ -1794,9 +2133,11 @@ impl WindowRenderer {
         if self.encoder.layered() {
             self.rows.clear_geom_touched();
         }
-        if self.band.is_some() || self.store.has_band_state() {
-            self.update_band(wanted);
-        }
+        let emitter_tick = if self.band.is_some() || self.store.has_band_state() {
+            self.update_band(wanted)
+        } else {
+            EmitterTick::NONE
+        };
         report.lists_built = prepared.rebuilt;
         report.lists_patched = prepared.patched;
         report.footprint_writes = prepared.layers.footprints;
@@ -1812,10 +2153,13 @@ impl WindowRenderer {
         let Self {
             shared,
             uploader,
+            store,
             rows,
             encoder: lists,
             globals,
             dashes_written,
+            band,
+            planned_time_ns,
             ..
         } = self;
         let damage_write = match report.outcome {
@@ -1830,7 +2174,12 @@ impl WindowRenderer {
             size_of::<FrameGlobals>() as u64
         };
         let dash_bytes = if *dashes_written { 0 } else { DASH_TABLE_BYTES };
-        let bound = globals_bytes + row_bytes + dash_bytes + order_bound;
+        let emitter_plan = if emitter_tick.any_drawing || emitter_tick.needs_rebase {
+            emitter_frame_plan(store, band.as_deref(), *planned_time_ns, emitter_tick)
+        } else {
+            EmitterFramePlan::EMPTY
+        };
+        let bound = globals_bytes + row_bytes + dash_bytes + order_bound + emitter_plan.bound();
         if bound > 0 {
             uploader.reserve(bound);
         }
@@ -1852,6 +2201,9 @@ impl WindowRenderer {
             });
             *globals = Some(wanted);
             report.globals_bytes = size_of::<FrameGlobals>() as u64;
+        }
+        if emitter_plan.has_work() {
+            emitter_plan.apply(shared, uploader, store, band.as_deref_mut());
         }
         #[cfg(feature = "metrics")]
         let start = std::time::Instant::now();
@@ -1875,6 +2227,98 @@ impl WindowRenderer {
         {
             report.encode_ns = report.draw_list_ns + start.elapsed().as_nanos() as u64;
         }
+    }
+
+    /// Update the planned presentation time when the compositor replans a
+    /// frame's target present timestamp without a new [`FrameDelta`].
+    ///
+    /// When live overlay-band emitters exist and no composite submission is
+    /// un-noted, immediately updates the emitter schedule, refreshes band draw
+    /// items if an emitter started or expired across the replan, and writes
+    /// the 16-byte [`EmitterGlobals`] uniform so a subsequent
+    /// [`Self::composite`] evaluates at `target`.
+    pub fn note_replanned_target(&mut self, target: PresentTime) {
+        let _own = AllocRegion::Own.enter();
+        if target.host_ns == 0 || target.host_ns == self.planned_time_ns {
+            return;
+        }
+        self.planned_time_ns = target.host_ns;
+        if self.lost || self.store.resync.is_lost() || !self.store.has_emitters() {
+            return;
+        }
+        self.replan_band_emitters(target.host_ns);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn replan_band_emitters(&mut self, planned_ns: u64) {
+        if self
+            .band
+            .as_deref_mut()
+            .is_some_and(|b| *b.encoded.get_mut())
+        {
+            return;
+        }
+        let scale = self.config.scale;
+        if self.frame_begun {
+            let tick = self.store.sync_emitter_schedule(planned_ns, scale);
+            if tick.items_changed {
+                self.store.mark_band_list_dirty();
+            }
+            return;
+        }
+        let max_runs = self.config.max_runs;
+        let tick = self.store.sync_emitter_schedule(planned_ns, scale);
+        let band = self
+            .band
+            .get_or_insert_with(|| Box::new(BandState::new(max_runs)));
+        let prev_had_emitters = band.has_emitter_items;
+        if self.store.take_band_list_dirty() || tick.items_changed {
+            let cap_before = band.items.capacity();
+            band.has_emitter_items = crate::encode::build_band_items(
+                self.store.band_painter(),
+                self.store.emitter_records(),
+                planned_ns,
+                &mut band.items,
+            );
+            if band.items.capacity() > cap_before {
+                self.store.count_table_grow();
+            }
+        }
+        band.last_planned_ns = Some(planned_ns);
+        if band.has_emitter_items || prev_had_emitters {
+            *band.dirty.get_mut() = true;
+        }
+        let emitter_plan = emitter_frame_plan(&self.store, Some(band), planned_ns, tick);
+        if emitter_plan.has_work() {
+            self.begin();
+            self.uploader.reserve(emitter_plan.bound());
+            emitter_plan.apply(
+                &self.shared,
+                &mut self.uploader,
+                &mut self.store,
+                self.band.as_deref_mut(),
+            );
+            self.uploader.end_unsubmitted(&self.shared);
+            self.frame_begun = false;
+        }
+    }
+
+    /// Next host timestamp (nanoseconds) when overlay-band emitters need a
+    /// frame, or `None` when idle.
+    ///
+    /// - Finite one-shot emitters (`life_ms > 0`): returns `Some(0)` while
+    ///   drawing (including across expiry until the post-expiry erase frame
+    ///   has rendered), `Some(start_ns)` when only delayed one-shots exist,
+    ///   and `None` once expired and erased.
+    /// - Ambient looping emitters (`life_ms == 0`): included only when
+    ///   `include_looping` is `true` (pass `false` when the window is occluded
+    ///   or hidden). Returns `Some(last_planned_ns + min_step_ns)` using each
+    ///   emitter's perceptual-step interval ([`EmitterRec::loop_step_ns`]), or
+    ///   `Some(start_ns)` when delayed.
+    /// - Non-band windows return `None` in a single pointer check.
+    pub fn emitter_wake_ns(&self, include_looping: bool) -> Option<u64> {
+        self.store.emitter_wake_ns(include_looping)
     }
 
     /// Whether the window currently has active overlay-band (`Layer::Overlay`)

@@ -30,6 +30,8 @@ fn config(records: u32, budget_bytes: u64) -> StoreConfig {
         budget_bytes,
         pending: 1 << 12,
         max_records: [MAX_RECORDS; DRAWN.len()],
+        emitters: 64,
+        max_emitters: MAX_RECORDS,
     }
 }
 

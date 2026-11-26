@@ -67,6 +67,10 @@ pub(crate) enum SlabId {
     Glyphs = 7,
     /// The slot table (`atlas`).
     Slots = 8,
+    /// Overlay-band emitter records (`KindId::Emitter`).
+    Emitters = 9,
+    /// Overlay-band planned-time uniform (`EmitterGlobals`).
+    EmitterGlobals = 10,
 }
 
 impl SlabId {
@@ -82,15 +86,19 @@ impl SlabId {
         Self::Order,
         Self::Glyphs,
         Self::Slots,
+        Self::Emitters,
+        Self::EmitterGlobals,
     ];
 }
 
-const SLABS: usize = 9;
+pub(crate) const SLABS: usize = 11;
 
-/// A slab: mapped on the product route, plain on the degraded one.
+/// A slab: mapped on the product route, plain on the degraded one, or
+/// unallocated for lazy slabs until first use.
 enum Slab {
     Mapped(MappedSlab),
     Plain(wgpu::Buffer),
+    Unallocated,
 }
 
 impl Slab {
@@ -98,16 +106,18 @@ impl Slab {
         match self {
             Self::Mapped(slab) => slab.buffer(),
             Self::Plain(buffer) => buffer,
+            Self::Unallocated => panic!("lazy slab used before allocation"),
         }
     }
 }
 
-/// One slab's size and usage.
+/// One slab's size, usage, and whether it is allocated lazily on first use.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SlabSpec {
     pub(crate) label: &'static str,
     pub(crate) size: u64,
     pub(crate) usage: wgpu::BufferUsages,
+    pub(crate) lazy: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -218,6 +228,25 @@ pub(crate) trait Sink {
     fn write(&mut self, offset: u64, bytes: &[u8]);
 }
 
+/// A batch of writes specialized over the concrete [`Sink`] (in-place, staged,
+/// queue-written, or refused) so hot record-upload loops devirtualize
+/// `sink.write` and hoist mapped buffer bounds out of the inner loop.
+pub(crate) trait WriteBatch {
+    type Output;
+    fn write<S: Sink>(self, sink: &mut S) -> Self::Output;
+}
+
+struct FnBatch<F>(F);
+
+impl<R, F: FnOnce(&mut dyn Sink) -> R> WriteBatch for FnBatch<F> {
+    type Output = R;
+
+    #[inline]
+    fn write<S: Sink>(self, sink: &mut S) -> R {
+        (self.0)(sink)
+    }
+}
+
 #[derive(Default)]
 struct Tally {
     written: u64,
@@ -230,6 +259,7 @@ struct InPlace<'a, 'w> {
 }
 
 impl Sink for InPlace<'_, '_> {
+    #[inline]
     fn write(&mut self, offset: u64, bytes: &[u8]) {
         if self.window.write(offset, bytes) {
             self.tally.written += bytes.len() as u64;
@@ -250,6 +280,7 @@ struct Staging<'a, 'w> {
 }
 
 impl Sink for Staging<'_, '_> {
+    #[inline]
     fn write(&mut self, offset: u64, bytes: &[u8]) {
         let len = bytes.len() as u64;
         debug_assert!(
@@ -381,6 +412,10 @@ impl Uploader {
             .then(|| {
                 let mut slabs = Vec::with_capacity(SLABS);
                 for spec in specs {
+                    if spec.lazy {
+                        slabs.push(Slab::Unallocated);
+                        continue;
+                    }
                     // COPY_DST: a staged frame's copies land in the slab.
                     let usage = spec.usage | wgpu::BufferUsages::COPY_DST;
                     slabs.push(Slab::Mapped(MappedSlab::new(
@@ -397,12 +432,16 @@ impl Uploader {
             None => (
                 UploadRoute::QueueWrite,
                 specs.map(|spec| {
-                    Slab::Plain(device.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some(spec.label),
-                        size: spec.size,
-                        usage: spec.usage | wgpu::BufferUsages::COPY_DST,
-                        mapped_at_creation: false,
-                    }))
+                    if spec.lazy {
+                        Slab::Unallocated
+                    } else {
+                        Slab::Plain(device.create_buffer(&wgpu::BufferDescriptor {
+                            label: Some(spec.label),
+                            size: spec.size,
+                            usage: spec.usage | wgpu::BufferUsages::COPY_DST,
+                            mapped_at_creation: false,
+                        }))
+                    }
                 }),
                 None,
             ),
@@ -436,6 +475,38 @@ impl Uploader {
     /// A slab's buffer.
     pub(crate) fn buffer(&self, slab: SlabId) -> &wgpu::Buffer {
         self.slabs[slab as usize].buffer()
+    }
+
+    /// Whether `slab` has been allocated on the GPU.
+    #[cfg(feature = "testing")]
+    pub(crate) fn has_slab(&self, slab: SlabId) -> bool {
+        !matches!(self.slabs[slab as usize], Slab::Unallocated)
+    }
+
+    /// Allocate a lazy slab on first use; returns whether it was newly created.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn ensure_slab(&mut self, device: &wgpu::Device, slab: SlabId) -> bool {
+        if !matches!(self.slabs[slab as usize], Slab::Unallocated) {
+            return false;
+        }
+        let spec = self.specs[slab as usize];
+        let usage = spec.usage | wgpu::BufferUsages::COPY_DST;
+        let created = if self.route == UploadRoute::Mapped {
+            MappedSlab::new(device, spec.label, spec.size, usage).map(Slab::Mapped)
+        } else {
+            None
+        }
+        .unwrap_or_else(|| {
+            Slab::Plain(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(spec.label),
+                size: spec.size,
+                usage,
+                mapped_at_creation: false,
+            }))
+        });
+        self.slabs[slab as usize] = created;
+        true
     }
 
     /// The counters, the completion check's included.
@@ -616,6 +687,9 @@ impl Uploader {
         if self.lost {
             return;
         }
+        if matches!(self.slabs[slab as usize], Slab::Unallocated) {
+            self.ensure_slab(shared.device(), slab);
+        }
         self.wait_idle(shared);
         let SlabSpec { label, usage, .. } = self.specs[slab as usize];
         let device = shared.device();
@@ -626,7 +700,7 @@ impl Uploader {
                 MappedSlab::new(device, label, size, usage | wgpu::BufferUsages::COPY_DST)
                     .map(Slab::Mapped)
             }
-            Slab::Plain(_) => None,
+            Slab::Plain(_) | Slab::Unallocated => None,
         };
         let new = new.unwrap_or_else(|| {
             Slab::Plain(device.create_buffer(&wgpu::BufferDescriptor {
@@ -660,6 +734,17 @@ impl Uploader {
         slab: SlabId,
         write: impl FnOnce(&mut dyn Sink) -> R,
     ) -> R {
+        self.batch_on(shared, slab, Route::Frame, FnBatch(write))
+    }
+
+    /// Run `write` against `slab` on the frame's route, monomorphized over the
+    /// concrete [`Sink`] for hot multi-record upload passes.
+    pub(crate) fn batch_with<W: WriteBatch>(
+        &mut self,
+        shared: &DeviceShared,
+        slab: SlabId,
+        write: W,
+    ) -> W::Output {
         self.batch_on(shared, slab, Route::Frame, write)
     }
 
@@ -672,16 +757,51 @@ impl Uploader {
         slab: SlabId,
         write: impl FnOnce(&mut dyn Sink) -> R,
     ) -> R {
+        self.batch_on(shared, slab, Route::Fresh, FnBatch(write))
+    }
+
+    /// Run `write` against `slab` in place, monomorphized over the concrete
+    /// [`Sink`], for hot fresh-block multi-record upload passes.
+    pub(crate) fn batch_fresh_with<W: WriteBatch>(
+        &mut self,
+        shared: &DeviceShared,
+        slab: SlabId,
+        write: W,
+    ) -> W::Output {
         self.batch_on(shared, slab, Route::Fresh, write)
     }
 
-    fn batch_on<R>(
+    #[cold]
+    #[inline(never)]
+    fn write_queued<W: WriteBatch>(
+        queue: &wgpu::Queue,
+        buffer: &wgpu::Buffer,
+        write: W,
+    ) -> (W::Output, Tally) {
+        let mut sink = Queued {
+            queue,
+            buffer,
+            tally: Tally::default(),
+        };
+        let result = write.write(&mut sink);
+        (result, sink.tally)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn write_refused<W: WriteBatch>(write: W) -> (W::Output, u64) {
+        let mut refused = Refused(Tally::default());
+        let result = write.write(&mut refused);
+        (result, refused.0.refused)
+    }
+
+    fn batch_on<W: WriteBatch>(
         &mut self,
         shared: &DeviceShared,
         slab: SlabId,
         route: Route,
-        write: impl FnOnce(&mut dyn Sink) -> R,
-    ) -> R {
+        write: W,
+    ) -> W::Output {
         debug_assert!(self.mode != Mode::Undecided, "begin_frame runs first");
         if route == Route::Frame && matches!(self.slabs[slab as usize], Slab::Mapped(_)) {
             // The frame's first staged write: take its region now (or, when
@@ -690,7 +810,6 @@ impl Uploader {
         }
         let queue = shared.queue();
         let mut write = Some(write);
-        let mut run = |sink: &mut dyn Sink| (write.take().expect("runs once"))(sink);
         let mut tally = Tally::default();
         let mut staged = false;
         let in_place = self.mode == Mode::InPlace || route == Route::Fresh;
@@ -699,14 +818,10 @@ impl Uploader {
         } else {
             match &mut self.slabs[slab as usize] {
                 Slab::Plain(buffer) => {
-                    let mut sink = Queued {
-                        queue,
-                        buffer,
-                        tally: Tally::default(),
-                    };
-                    let result = run(&mut sink);
-                    self.stats.bytes_queue_written += sink.tally.written;
-                    tally = sink.tally;
+                    let (result, queued_tally) =
+                        Self::write_queued(queue, buffer, write.take().expect("runs once"));
+                    self.stats.bytes_queue_written += queued_tally.written;
+                    tally = queued_tally;
                     Some(result)
                 }
                 Slab::Mapped(mapped) if in_place => mapped.open(|window| {
@@ -714,7 +829,7 @@ impl Uploader {
                         window,
                         tally: Tally::default(),
                     };
-                    let result = run(&mut sink);
+                    let result = write.take().expect("runs once").write(&mut sink);
                     tally = sink.tally;
                     result
                 }),
@@ -732,19 +847,19 @@ impl Uploader {
                                 slab_len,
                                 tally: Tally::default(),
                             };
-                            let result = run(&mut sink);
+                            let result = write.take().expect("runs once").write(&mut sink);
                             tally = sink.tally;
                             staged = true;
                             result
                         })
                     })
                 }
+                Slab::Unallocated => None,
             }
         };
         let result = result.unwrap_or_else(|| {
-            let mut refused = Refused(Tally::default());
-            let result = run(&mut refused);
-            tally.refused += refused.0.refused;
+            let (result, refused) = Self::write_refused(write.take().expect("runs once"));
+            tally.refused += refused;
             result
         });
         if staged {

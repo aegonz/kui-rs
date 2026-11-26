@@ -42,7 +42,9 @@ mod resync;
 mod rows;
 mod segments;
 
-use kui_records::{FrameDelta, KindId, Layer, OrderEdit, Run, SegmentWrite};
+use kui_records::{
+    EMITTER_REBASE_INTERVAL_NS, EmitterRec, FrameDelta, KindId, Layer, OrderEdit, Run, SegmentWrite,
+};
 
 use alloc::{KindAlloc, capacity_for};
 use budget::{Budget, Transient};
@@ -85,6 +87,13 @@ const SIZES: [usize; DRAWN.len()] = {
 
 /// A painter-list entry's slot when it is an effect barrier, not a draw.
 pub(crate) const BARRIER: u8 = u8::MAX;
+
+/// A band painter-list entry's slot when it is an overlay-band emitter
+/// (`KindId::Emitter`, drawn exclusively in the composite pass).
+pub(crate) const EMITTER: u8 = u8::MAX - 1;
+
+/// Size in bytes of one [`EmitterRec`] record.
+const EMITTER_RECORD_SIZE: usize = size_of::<EmitterRec>();
 
 /// A footprint a run no longer has: its container and the box, in the
 /// container's units.
@@ -266,6 +275,118 @@ fn kept(run: &Run, max_rows: u32) -> Option<Kept> {
     }
 }
 
+/// Whether an overlay-band run is kept in the band painter list: any drawn
+/// kind, effect barrier, or [`KindId::Emitter`] with records and a valid row.
+fn is_band_kept(run: &Run, max_rows: u32) -> bool {
+    if run.count == 0 || run.row >= max_rows {
+        return false;
+    }
+    run.kind == KindId::Emitter || kept(run, max_rows).is_some()
+}
+
+fn ambient_period_ns(rec: &EmitterRec) -> u64 {
+    ((f64::from(rec.ambient_period_s()) * 1_000_000_000.0).round() as u64).max(1)
+}
+
+/// Earliest `planned_ns` at which [`ambient_rebased_start`] will advance an
+/// ambient emitter's `start_ns`.
+fn ambient_next_rebase_ns(rec: &EmitterRec) -> Option<u64> {
+    if rec.life_ms() != 0 || rec.draw_instances() == 0 {
+        return None;
+    }
+    let period_ns = ambient_period_ns(rec);
+    let slack = period_ns.max(1_000_000_000);
+    let threshold = EMITTER_REBASE_INTERVAL_NS
+        .max(period_ns)
+        .saturating_add(slack);
+    rec.start_time_ns().checked_add(threshold)
+}
+
+/// Compute the phase-preserving 60 s rebased `start_ns` for an ambient emitter
+/// (`life_ms == 0`), or `None` if no rebase is needed at `planned_ns`.
+///
+/// Leaves at least `max(period_ns, 1 s)` of slack behind `planned_ns` so a
+/// subsequent replan that steps `planned_ns` slightly earlier never makes
+/// `planned_ns < start_ns` (which would blank the emitter).
+fn ambient_rebased_start(rec: &EmitterRec, planned_ns: u64) -> Option<u64> {
+    if rec.life_ms() != 0 || rec.draw_instances() == 0 {
+        return None;
+    }
+    let start = rec.start_time_ns();
+    let period_ns = ambient_period_ns(rec);
+    let slack = period_ns.max(1_000_000_000);
+    let threshold = EMITTER_REBASE_INTERVAL_NS
+        .max(period_ns)
+        .saturating_add(slack);
+    let elapsed = planned_ns.checked_sub(start)?;
+    if elapsed < threshold {
+        return None;
+    }
+    let cycles = (elapsed - slack) / period_ns;
+    if cycles == 0 {
+        return None;
+    }
+    let next = start.saturating_add(cycles.saturating_mul(period_ns));
+    (next != start).then_some(next)
+}
+
+/// Result of synchronizing the overlay-band emitter schedule at `(planned_ns, scale)`.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct EmitterTick {
+    /// Whether the set of drawing emitters may have changed since the last
+    /// `build_band_items` (structure changed, an emitter started/expired, or
+    /// `planned_ns` stepped backward).
+    pub(crate) items_changed: bool,
+    /// Whether at least one emitter is drawing at `planned_ns`.
+    pub(crate) any_drawing: bool,
+    /// Whether at least one ambient emitter needs a 60 s rebase at `planned_ns`.
+    pub(crate) needs_rebase: bool,
+}
+
+impl EmitterTick {
+    pub(crate) const NONE: Self = Self {
+        items_changed: false,
+        any_drawing: false,
+        needs_rebase: false,
+    };
+}
+
+/// Cached emitter wake & transition schedule kept inside [`BandStore`] so
+/// steady emitter ticks run in `O(1)` (zero record scans, zero
+/// `build_band_items` rebuilds) and `WindowRenderer::emitter_wake_ns` is a
+/// single field read.
+#[derive(Debug, Clone, Copy)]
+struct EmitterSchedule {
+    dirty: bool,
+    evaluated_ns: u64,
+    scale_bits: u32,
+    any_drawing: bool,
+    /// True while a finite one-shot emitter (`life_ms > 0`) was drawing on the
+    /// last evaluated frame; guarantees `emitter_wake_ns` returns `Some(0)`
+    /// until the post-expiry erase frame renders.
+    oneshot_drawing: bool,
+    oneshot_future_start_ns: Option<u64>,
+    loop_min_step_ns: Option<u64>,
+    loop_future_start_ns: Option<u64>,
+    next_transition_ns: u64,
+    next_rebase_ns: u64,
+}
+
+impl EmitterSchedule {
+    const EMPTY: Self = Self {
+        dirty: false,
+        evaluated_ns: 0,
+        scale_bits: 0,
+        any_drawing: false,
+        oneshot_drawing: false,
+        oneshot_future_start_ns: None,
+        loop_min_step_ns: None,
+        loop_future_start_ns: None,
+        next_transition_ns: u64::MAX,
+        next_rebase_ns: u64::MAX,
+    };
+}
+
 /// Cumulative store counters, and gauges of what it holds now.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct StoreStats {
@@ -353,6 +474,10 @@ pub(crate) struct StoreConfig {
     pub(crate) pending: usize,
     /// The most records each kind's slab may grow to, by slot.
     pub(crate) max_records: [u32; DRAWN.len()],
+    /// Records the overlay-band emitter slab retains at first.
+    pub(crate) emitters: u32,
+    /// The most records the overlay-band emitter slab may grow to.
+    pub(crate) max_emitters: u32,
 }
 
 /// The frame a change is made in.
@@ -416,14 +541,6 @@ fn entry_of(
     }
 }
 
-/// The kind slot and drawability of a run, without counting.
-fn drawn_slot(run: &Run, max_rows: u32) -> Option<usize> {
-    match kept(run, max_rows)? {
-        Kept::Draw(slot) => Some(slot),
-        Kept::Barrier => None,
-    }
-}
-
 /// What painter's order sorts a live segment by.
 fn sort_key(&(layer, key, index): &(Layer, u64, u32)) -> (u8, u64, u32) {
     (layer as u8, key, index)
@@ -464,10 +581,27 @@ struct BandStore {
     /// a mismatch triggers a rebuild so `painter[*].run` never holds stale
     /// run-table indices after a base write compacts the table (`N1`).
     compactions_seen: u64,
+    /// Dedicated buddy allocator for overlay-band emitter records.
+    emitter_alloc: KindAlloc,
+    /// CPU shadow of the emitter slab (`len == emitter_alloc.capacity()`).
+    emitter_records: Vec<EmitterRec>,
+    /// Active emitter blocks keyed by segment index `(seg_index, Part)`,
+    /// kept sorted ascending by `seg_index` for `O(log band)` binary search,
+    /// keeping [`segments::Segment`] at zero extra bytes.
+    emitter_parts: Vec<(u32, Part)>,
+    /// Live emitter records currently placed across overlay segments.
+    emitter_live: u32,
+    emitter_grow: Option<Grow>,
+    /// Emitter records placed in the current `apply_structure` call
+    /// (`(total, stale)`), keeping [`Placed`] at its exact retained size.
+    placed_emitters: u32,
+    placed_emitters_stale: u32,
+    /// Cached wake, transition, and 60 s rebase schedule for live emitters.
+    schedule: EmitterSchedule,
 }
 
 impl BandStore {
-    fn new() -> Self {
+    fn new(emitters: u32, pending: usize) -> Self {
         Self {
             order: Vec::with_capacity(BAND_RESERVE),
             pending_add: Vec::with_capacity(BAND_RESERVE),
@@ -479,7 +613,23 @@ impl BandStore {
             changed: false,
             rekeyed: 0,
             compactions_seen: 0,
+            emitter_alloc: KindAlloc::new(emitters, pending),
+            emitter_records: vec![bytemuck::Zeroable::zeroed(); emitters as usize],
+            emitter_parts: Vec::new(),
+            emitter_live: 0,
+            emitter_grow: None,
+            placed_emitters: 0,
+            placed_emitters_stale: 0,
+            schedule: EmitterSchedule::EMPTY,
         }
+    }
+
+    fn emitter_part(&self, index: u32) -> Option<(usize, Part)> {
+        let pos = self
+            .emitter_parts
+            .binary_search_by_key(&index, |&(seg, _)| seg)
+            .ok()?;
+        Some((pos, self.emitter_parts[pos].1))
     }
 }
 
@@ -550,6 +700,9 @@ pub(crate) struct Store {
     band_live: u32,
     /// Cold overlay-band tables, allocated lazily on the first overlay write.
     band: Option<Box<BandStore>>,
+    /// Initial `(emitters, max_emitters, pending)` capacities for lazy
+    /// [`BandStore`] creation.
+    emitter_cfg: (u32, u32, usize),
 }
 
 impl Store {
@@ -561,6 +714,8 @@ impl Store {
         });
         let records: [u32; DRAWN.len()] =
             std::array::from_fn(|slot| config.records[slot].min(max_records[slot] - transient));
+        let max_emitters = config.max_emitters.clamp(1, MAX_RECORDS);
+        let emitters = config.emitters.clamp(1, max_emitters);
         let largest = SIZES.iter().max().copied().unwrap_or(0);
         let runs = config.runs as usize;
         Self {
@@ -599,13 +754,16 @@ impl Store {
             },
             band_live: 0,
             band: None,
+            emitter_cfg: (emitters, max_emitters, config.pending),
         }
     }
 
     #[cold]
     #[inline(never)]
     fn band_mut(&mut self) -> &mut BandStore {
-        self.band.get_or_insert_with(|| Box::new(BandStore::new()))
+        let (emitters, _, pending) = self.emitter_cfg;
+        self.band
+            .get_or_insert_with(|| Box::new(BandStore::new(emitters, pending)))
     }
 
     /// The counters, with the gauges read now.
@@ -631,6 +789,14 @@ impl Store {
             stats.transient_bytes += u64::from(self.transient[slot].live()) * size;
             stats.packs += self.transient[slot].packs;
         }
+        if let Some(band) = self.band.as_deref() {
+            let em_size = EMITTER_RECORD_SIZE as u64;
+            stats.allocs += band.emitter_alloc.stats.allocs;
+            stats.frees += band.emitter_alloc.stats.frees;
+            stats.live_bytes += band.emitter_alloc.live_records() * em_size;
+            stats.retiring_bytes += band.emitter_alloc.retiring_records() * em_size;
+            stats.high_water_bytes += u64::from(band.emitter_alloc.high_water()) * em_size;
+        }
         stats
     }
 
@@ -653,6 +819,17 @@ impl Store {
         for alloc in &mut self.allocs {
             alloc.retire(fence.done);
         }
+        if self.band.is_some() {
+            self.retire_band(fence.done);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn retire_band(&mut self, done: u64) {
+        if let Some(band) = self.band.as_deref_mut() {
+            band.emitter_alloc.retire(done);
+        }
     }
 
     /// The frame ended with no submission: what it freed waits only for
@@ -661,15 +838,23 @@ impl Store {
         for alloc in &mut self.allocs {
             alloc.unsubmitted(last);
         }
+        if let Some(band) = self.band.as_deref_mut() {
+            band.emitter_alloc.unsubmitted(last);
+        }
     }
 
     /// The fewest frees any kind can still queue.
     pub(crate) fn free_room(&self) -> usize {
-        self.allocs
+        let room = self
+            .allocs
             .iter()
             .map(KindAlloc::pending_room)
             .min()
-            .unwrap_or(usize::MAX)
+            .unwrap_or(usize::MAX);
+        match self.band.as_deref() {
+            Some(band) => room.min(band.emitter_alloc.pending_room()),
+            None => room,
+        }
     }
 
     /// With the delta's arena, the most bytes the transient regions can
@@ -705,6 +890,16 @@ impl Store {
             band.addresses_dirty = false;
             band.changed = true;
             band.rekeyed = 0;
+            band.emitter_alloc.reset(frame.reader());
+            band.emitter_parts.clear();
+            band.emitter_live = 0;
+            band.emitter_grow = None;
+            band.placed_emitters = 0;
+            band.placed_emitters_stale = 0;
+            band.schedule = EmitterSchedule {
+                dirty: true,
+                ..EmitterSchedule::EMPTY
+            };
         }
         self.reset_since = true;
         self.geometry_dirty = true;
@@ -749,6 +944,10 @@ impl Store {
     /// the order, the removals, the segment writes (placed), the order
     /// edits, and then the check of the rekeys once those moves are in.
     pub(crate) fn apply_structure(&mut self, delta: &FrameDelta, frame: Frame) -> Placed {
+        if let Some(band) = self.band.as_deref_mut() {
+            band.placed_emitters = 0;
+            band.placed_emitters_stale = 0;
+        }
         let rekeyed = if self.band_live == 0 {
             self.write_rekeys(delta)
         } else {
@@ -820,6 +1019,7 @@ impl Store {
                 Self::release(&mut self.allocs, &mut self.transient, slot, part, frame);
             }
             if overlay {
+                self.release_emitters(index, frame);
                 self.band_live -= 1;
                 let band = self.band_mut();
                 band.order_dirty = true;
@@ -850,8 +1050,7 @@ impl Store {
         // `Overlay -> Base` transition can only occur if an overlay segment
         // was already live when `place` started. Hoisting this flag into a
         // register avoids reloading `band_live` per segment, while keeping
-        // `place_runs`, `place_one::<S>`, and `place_all` single-call-site
-        // for inlining.
+        // `place_runs` and `place_one::<S>` single-call-site for inlining.
         let had_band = self.band_live != 0;
         for write in delta.segments() {
             if write.layer == Layer::Overlay {
@@ -859,7 +1058,7 @@ impl Store {
                 continue;
             }
             if had_band {
-                self.drop_if_was_overlay(write.id.index() as usize);
+                self.drop_if_was_overlay(write.id.index() as usize, frame);
             }
             let runs = delta.runs_of(write);
             let mut totals = [0u32; DRAWN.len()];
@@ -957,12 +1156,13 @@ impl Store {
     /// was live at the start of [`Self::place`].
     #[cold]
     #[inline(never)]
-    fn drop_if_was_overlay(&mut self, index: usize) {
+    fn drop_if_was_overlay(&mut self, index: usize, frame: Frame) {
         if self
             .table
             .get(index)
             .is_some_and(|segment| segment.live && segment.layer == Layer::Overlay)
         {
+            self.release_emitters(index, frame);
             self.band_live -= 1;
             let band = self.band_mut();
             band.order_dirty = true;
@@ -984,16 +1184,7 @@ impl Store {
     ) {
         let index = write.id.index() as usize;
         let runs = delta.runs_of(write);
-        let mut totals = [0u32; DRAWN.len()];
-        let mut kept_runs = 0usize;
-        for run in runs {
-            if let Some(kept) = self.tally(run) {
-                kept_runs += 1;
-                if let Kept::Draw(slot) = kept {
-                    totals[slot] += run.count;
-                }
-            }
-        }
+        let (totals, kept_runs, emitters_need) = self.tally_overlay_runs(runs);
         let (was_live, was_overlay, old_key) = {
             let segment = self.table.row(index);
             (
@@ -1010,8 +1201,6 @@ impl Store {
             self.stats.table_grows += u64::from(grows);
         }
         if was_live && !was_overlay {
-            // Transition from retained Base to Overlay band: remove old
-            // footprints from retained target and damage them.
             Self::vacate(
                 &mut self.vacated,
                 &mut self.vacated_overflow,
@@ -1036,6 +1225,14 @@ impl Store {
         self.band_mut().changed = true;
         let mut readdress = self.place_band_runs(index, runs, kept_runs);
         readdress |= self.place_overlay_parts(delta, runs, index, &totals, frame, placed);
+        if emitters_need > 0
+            || self
+                .band
+                .as_deref()
+                .is_some_and(|b| b.emitter_part(index as u32).is_some())
+        {
+            readdress |= self.place_emitters(delta, runs, index, emitters_need, frame);
+        }
         if readdress {
             self.band_mut().addresses_dirty = true;
         }
@@ -1076,6 +1273,466 @@ impl Store {
         readdress
     }
 
+    /// Classify the runs of an overlay-band (`Layer::Overlay`) segment write,
+    /// admitting [`KindId::Emitter`] alongside drawn kinds and effect barriers.
+    #[cold]
+    fn tally_overlay_runs(&mut self, runs: &[Run]) -> ([u32; DRAWN.len()], usize, u32) {
+        let mut totals = [0u32; DRAWN.len()];
+        let mut kept_runs = 0usize;
+        let mut emitters_need = 0u32;
+        for run in runs {
+            if run.kind == KindId::Emitter {
+                if run.row >= self.max_rows {
+                    self.stats.row_out_of_range += 1;
+                    continue;
+                }
+                if run.count == 0 {
+                    continue;
+                }
+                kept_runs += 1;
+                emitters_need += run.count;
+                continue;
+            }
+            if let Some(kept) = self.tally(run) {
+                kept_runs += 1;
+                if let Kept::Draw(slot) = kept {
+                    totals[slot] += run.count;
+                }
+            }
+        }
+        (totals, kept_runs, emitters_need)
+    }
+
+    /// Free the emitter block owned by `index` (if any) and drop it from
+    /// `BandStore::emitter_parts`.
+    #[cold]
+    fn release_emitters(&mut self, index: usize, frame: Frame) {
+        let Some(band) = self.band.as_deref_mut() else {
+            return;
+        };
+        let Some((pos, part)) = band.emitter_part(index as u32) else {
+            return;
+        };
+        band.emitter_parts.remove(pos);
+        if let Place::Retained(block) = part.place {
+            band.emitter_alloc.free(block, frame.reader());
+            band.emitter_live = band.emitter_live.saturating_sub(part.used);
+            band.list_dirty = true;
+            band.schedule.dirty = true;
+        }
+    }
+
+    /// Place an overlay segment's emitter records in the dedicated emitter
+    /// slab, mirroring them into `BandStore::emitter_records`. Returns whether
+    /// the block's address changed.
+    #[cold]
+    fn place_emitters(
+        &mut self,
+        delta: &FrameDelta,
+        runs: &[Run],
+        index: usize,
+        need: u32,
+        frame: Frame,
+    ) -> bool {
+        let existing = self
+            .band
+            .as_deref()
+            .and_then(|b| b.emitter_part(index as u32));
+        if need == 0 {
+            if existing.is_some() {
+                self.release_emitters(index, frame);
+                return true;
+            }
+            return false;
+        }
+        if let Some((pos, part)) = existing
+            && let Place::Retained(block) = part.place
+            && capacity_for(need) == block.capacity
+        {
+            self.stats.rewrites_in_place += 1;
+            let max_rows = self.max_rows;
+            let band = self.band_mut();
+            band.emitter_parts[pos].1.used = need;
+            band.emitter_live = band.emitter_live - part.used + need;
+            Self::copy_emitter_shadow(band, delta, runs, max_rows, block.first, need);
+            band.placed_emitters += need;
+            if part.fresh_for != frame.fence.open() {
+                band.placed_emitters_stale += need;
+            }
+            band.list_dirty = true;
+            band.schedule.dirty = true;
+            return false;
+        }
+        if existing.is_some() {
+            self.stats.moves += 1;
+            self.release_emitters(index, frame);
+        }
+        let Some((block, fresh)) = self.alloc_or_grow_emitter(need, frame) else {
+            self.stats.not_drawn += 1;
+            return existing.is_some();
+        };
+        let new_part = Part {
+            place: Place::Retained(block),
+            used: need,
+            fresh_for: if fresh { frame.fence.open() } else { 0 },
+        };
+        let max_rows = self.max_rows;
+        let band = self.band_mut();
+        let pos = band
+            .emitter_parts
+            .binary_search_by_key(&(index as u32), |&(seg, _)| seg)
+            .unwrap_or_else(|p| p);
+        band.emitter_parts.insert(pos, (index as u32, new_part));
+        band.emitter_live += need;
+        Self::copy_emitter_shadow(band, delta, runs, max_rows, block.first, need);
+        band.placed_emitters += need;
+        if !fresh {
+            band.placed_emitters_stale += need;
+        }
+        band.list_dirty = true;
+        band.schedule.dirty = true;
+        true
+    }
+
+    #[cold]
+    fn alloc_or_grow_emitter(&mut self, need: u32, frame: Frame) -> Option<(alloc::Block, bool)> {
+        let max_emitters = self.emitter_cfg.1;
+        let band = self.band_mut();
+        if let Some(found) = band.emitter_alloc.alloc(need, frame.fence.done) {
+            return Some(found);
+        }
+        let retained = band.emitter_alloc.capacity();
+        let wanted = (2 * retained)
+            .max(retained + capacity_for(need))
+            .min(max_emitters);
+        if wanted <= retained {
+            return None;
+        }
+        let keep = band.emitter_grow.map_or(retained, |grow| grow.keep);
+        band.emitter_grow = Some(Grow {
+            records: wanted,
+            keep,
+        });
+        band.emitter_alloc.grow(wanted);
+        band.emitter_records
+            .resize(wanted as usize, bytemuck::Zeroable::zeroed());
+        band.addresses_dirty = true;
+        let found = band.emitter_alloc.alloc(need, frame.fence.done);
+        self.stats.slab_grows += 1;
+        found
+    }
+
+    #[cold]
+    fn copy_emitter_shadow(
+        band: &mut BandStore,
+        delta: &FrameDelta,
+        runs: &[Run],
+        max_rows: u32,
+        first: u32,
+        need: u32,
+    ) {
+        let mut at = first as usize;
+        for run in runs {
+            if run.kind == KindId::Emitter && run.count > 0 && run.row < max_rows {
+                let src: &[EmitterRec] = bytemuck::cast_slice(delta.run_bytes(run));
+                band.emitter_records[at..at + src.len()].copy_from_slice(src);
+                at += src.len();
+            }
+        }
+        debug_assert_eq!(at, first as usize + need as usize);
+    }
+
+    /// Emitter records placed by the most recent [`Self::apply_structure`]
+    /// (`(total, stale)`).
+    pub(crate) fn take_placed_emitters(&mut self) -> (u32, u32) {
+        let Some(band) = self.band.as_deref_mut() else {
+            return (0, 0);
+        };
+        (
+            std::mem::take(&mut band.placed_emitters),
+            std::mem::take(&mut band.placed_emitters_stale),
+        )
+    }
+
+    /// The emitter slab growth requested by this apply; taken once.
+    pub(crate) fn take_emitter_grow(&mut self) -> Option<Grow> {
+        self.band.as_deref_mut()?.emitter_grow.take()
+    }
+
+    /// Write a delta's retained emitter records selected by `filter` through
+    /// `sink`; returns bytes written.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn write_emitters(
+        &mut self,
+        delta: &FrameDelta,
+        filter: Filter,
+        frame: Frame,
+        sink: &mut dyn Sink,
+    ) -> u64 {
+        let Some(band) = self.band.as_deref() else {
+            return 0;
+        };
+        let size = EMITTER_RECORD_SIZE as u64;
+        let max_rows = self.max_rows;
+        let mut bytes = 0;
+        for write in delta.segments() {
+            let Some((_, part)) = band.emitter_part(write.id.index()) else {
+                continue;
+            };
+            let Place::Retained(block) = part.place else {
+                continue;
+            };
+            let fresh = part.fresh_for == frame.fence.open();
+            let wanted = match filter {
+                Filter::All => true,
+                Filter::Fresh => fresh,
+                Filter::Stale => !fresh,
+            };
+            if !wanted {
+                continue;
+            }
+            let mut at = u64::from(block.first) * size;
+            for run in delta.runs_of(write) {
+                if run.kind == KindId::Emitter && run.count > 0 && run.row < max_rows {
+                    let source = delta.run_bytes(run);
+                    sink.write(at, source);
+                    at += source.len() as u64;
+                    bytes += source.len() as u64;
+                }
+            }
+        }
+        self.stats.record_bytes += bytes;
+        bytes
+    }
+
+    /// Whether any live overlay segment currently owns emitter records.
+    pub(crate) fn has_emitters(&self) -> bool {
+        self.band.as_deref().is_some_and(|b| b.emitter_live > 0)
+    }
+
+    /// Whether the cached emitter schedule needs refreshing due to structural
+    /// emitter changes.
+    pub(crate) fn emitter_schedule_dirty(&self) -> bool {
+        self.band.as_deref().is_some_and(|b| b.schedule.dirty)
+    }
+
+    /// Force the next `update_band` pass to rebuild `BandState::items`.
+    pub(crate) fn mark_band_list_dirty(&mut self) {
+        if let Some(band) = self.band.as_deref_mut() {
+            band.list_dirty = true;
+        }
+    }
+
+    /// CPU shadow of the emitter slab.
+    pub(crate) fn emitter_records(&self) -> &[EmitterRec] {
+        self.band
+            .as_deref()
+            .map_or(&[], |b| b.emitter_records.as_slice())
+    }
+
+    /// Synchronize the cached emitter wake/transition schedule at
+    /// `(planned_ns, scale)`. Runs in `O(1)` (four comparisons, zero scans) on
+    /// steady forward ticks while `planned_ns < next_transition_ns`.
+    pub(crate) fn sync_emitter_schedule(&mut self, planned_ns: u64, scale: f32) -> EmitterTick {
+        let Some(band) = self.band.as_deref_mut() else {
+            return EmitterTick::NONE;
+        };
+        let scale_bits = scale.to_bits();
+        if band.emitter_live == 0 {
+            let had_any = band.schedule.any_drawing || band.schedule.dirty;
+            band.schedule = EmitterSchedule {
+                evaluated_ns: planned_ns,
+                scale_bits,
+                ..EmitterSchedule::EMPTY
+            };
+            return EmitterTick {
+                items_changed: had_any,
+                any_drawing: false,
+                needs_rebase: false,
+            };
+        }
+        let s = &mut band.schedule;
+        if !s.dirty
+            && s.scale_bits == scale_bits
+            && planned_ns >= s.evaluated_ns
+            && planned_ns < s.next_transition_ns
+        {
+            s.evaluated_ns = planned_ns;
+            return EmitterTick {
+                items_changed: false,
+                any_drawing: s.any_drawing,
+                needs_rebase: planned_ns >= s.next_rebase_ns,
+            };
+        }
+        let mut any_drawing = false;
+        let mut oneshot_drawing = false;
+        let mut oneshot_future_start_ns: Option<u64> = None;
+        let mut loop_min_step_ns: Option<u64> = None;
+        let mut loop_future_start_ns: Option<u64> = None;
+        let mut next_transition_ns = u64::MAX;
+        let mut next_rebase_ns = u64::MAX;
+        for &(_, part) in &band.emitter_parts {
+            let Place::Retained(block) = part.place else {
+                continue;
+            };
+            let start = block.first as usize;
+            let end = start + part.used as usize;
+            for rec in &band.emitter_records[start..end] {
+                if rec.draw_instances() == 0 {
+                    continue;
+                }
+                let start_ns = rec.start_time_ns();
+                match rec.life_ns() {
+                    Some(life_ns) => {
+                        let end_ns = start_ns.saturating_add(life_ns);
+                        if planned_ns < start_ns {
+                            oneshot_future_start_ns = Some(
+                                oneshot_future_start_ns.map_or(start_ns, |cur| cur.min(start_ns)),
+                            );
+                            next_transition_ns = next_transition_ns.min(start_ns);
+                        } else if planned_ns < end_ns {
+                            any_drawing = true;
+                            oneshot_drawing = true;
+                            next_transition_ns = next_transition_ns.min(end_ns);
+                        }
+                    }
+                    None => {
+                        if let Some(rebase_at) = ambient_next_rebase_ns(rec) {
+                            next_rebase_ns = next_rebase_ns.min(rebase_at);
+                        }
+                        if planned_ns < start_ns {
+                            loop_future_start_ns = Some(
+                                loop_future_start_ns.map_or(start_ns, |cur| cur.min(start_ns)),
+                            );
+                            next_transition_ns = next_transition_ns.min(start_ns);
+                        } else {
+                            any_drawing = true;
+                            let step = rec.loop_step_ns(scale);
+                            if step != u64::MAX {
+                                loop_min_step_ns =
+                                    Some(loop_min_step_ns.map_or(step, |cur| cur.min(step)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        band.schedule = EmitterSchedule {
+            dirty: false,
+            evaluated_ns: planned_ns,
+            scale_bits,
+            any_drawing,
+            oneshot_drawing,
+            oneshot_future_start_ns,
+            loop_min_step_ns,
+            loop_future_start_ns,
+            next_transition_ns,
+            next_rebase_ns,
+        };
+        EmitterTick {
+            items_changed: true,
+            any_drawing,
+            needs_rebase: planned_ns >= next_rebase_ns,
+        }
+    }
+
+    /// Next host timestamp (nanoseconds) when overlay-band emitters need a
+    /// frame, or `None` when idle. `O(1)` read of the cached schedule.
+    pub(crate) fn emitter_wake_ns(&self, include_looping: bool) -> Option<u64> {
+        let band = self.band.as_deref()?;
+        if band.emitter_live == 0 {
+            return None;
+        }
+        let s = &band.schedule;
+        let oneshot = if s.oneshot_drawing {
+            Some(0)
+        } else {
+            s.oneshot_future_start_ns
+        };
+        let looping = if include_looping {
+            let step_wake = s
+                .loop_min_step_ns
+                .map(|step| s.evaluated_ns.saturating_add(step));
+            match (step_wake, s.loop_future_start_ns) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            }
+        } else {
+            None
+        };
+        match (oneshot, looping) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// Count ambient emitters (`life_ms == 0`) whose `start_ns` lags
+    /// `planned_ns` past the 60 s rebase threshold.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn count_ambient_rebases(&self, planned_ns: u64) -> u64 {
+        let Some(band) = self.band.as_deref() else {
+            return 0;
+        };
+        if band.emitter_live == 0 {
+            return 0;
+        }
+        let mut count = 0u64;
+        for &(_, part) in &band.emitter_parts {
+            let Place::Retained(block) = part.place else {
+                continue;
+            };
+            let start = block.first as usize;
+            let end = start + part.used as usize;
+            for rec in &band.emitter_records[start..end] {
+                if ambient_rebased_start(rec, planned_ns).is_some() {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    /// Rebase ambient emitters (`life_ms == 0`) in the CPU shadow, write the
+    /// updated 64-byte records to the GPU emitter slab through `sink`, and
+    /// advance the cached `next_rebase_ns` watermark.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn rebase_ambient_emitters(&mut self, planned_ns: u64, sink: &mut dyn Sink) {
+        let Some(band) = self.band.as_deref_mut() else {
+            return;
+        };
+        if band.emitter_live == 0 {
+            return;
+        }
+        let size = EMITTER_RECORD_SIZE as u64;
+        let mut next_rebase_ns = u64::MAX;
+        for i in 0..band.emitter_parts.len() {
+            let part = band.emitter_parts[i].1;
+            let Place::Retained(block) = part.place else {
+                continue;
+            };
+            let start = block.first as usize;
+            let end = start + part.used as usize;
+            for idx in start..end {
+                if let Some(next_start) =
+                    ambient_rebased_start(&band.emitter_records[idx], planned_ns)
+                {
+                    band.emitter_records[idx].set_start_time_ns(next_start);
+                    sink.write(
+                        idx as u64 * size,
+                        bytemuck::bytes_of(&band.emitter_records[idx]),
+                    );
+                }
+                if let Some(rebase_at) = ambient_next_rebase_ns(&band.emitter_records[idx]) {
+                    next_rebase_ns = next_rebase_ns.min(rebase_at);
+                }
+            }
+        }
+        band.schedule.next_rebase_ns = next_rebase_ns;
+    }
+
     /// Cold twin of [`Self::place_runs`] for overlay-band writes: stores kept
     /// runs without touching retained footprints, layering, or damage notes
     /// (keeping [`Self::place_runs`] single-caller inlined in [`Self::place`];
@@ -1099,7 +1756,7 @@ impl Store {
         let every = kept_runs == runs.len();
         let mut at = 0;
         for run in runs {
-            if !every && kept(run, max_rows).is_none() {
+            if !every && !is_band_kept(run, max_rows) {
                 continue;
             }
             let new = RunInfo {
@@ -1472,11 +2129,15 @@ impl Store {
         first: u32,
         need: u32,
     ) {
+        let kind = DRAWN[slot];
+        let size = SIZES[slot];
+        let arena = delta.arena().as_bytes();
         let span = self.transient[slot].span_mut(first, need);
         let mut at = 0;
         for run in runs {
-            if drawn_slot(run, self.max_rows) == Some(slot) {
-                let bytes = delta.run_bytes(run);
+            if run.kind == kind && run.count > 0 && run.row < self.max_rows {
+                let start = run.offset as usize;
+                let bytes = &arena[start..start + run.count as usize * size];
                 span[at..at + bytes.len()].copy_from_slice(bytes);
                 at += bytes.len();
             }
@@ -1486,15 +2147,20 @@ impl Store {
 
     /// Write a delta's retained records of the kind in `slot` that `filter`
     /// selects through `sink`; returns the bytes written.
-    pub(crate) fn write_records(
+    #[inline]
+    pub(crate) fn write_records<S: Sink + ?Sized>(
         &mut self,
         delta: &FrameDelta,
         slot: usize,
         filter: Filter,
         frame: Frame,
-        sink: &mut dyn Sink,
+        sink: &mut S,
     ) -> u64 {
-        let size = SIZES[slot] as u64;
+        let kind = DRAWN[slot];
+        let size = SIZES[slot];
+        let size_u64 = size as u64;
+        let arena = delta.arena().as_bytes();
+        let max_rows = self.max_rows;
         let mut bytes = 0;
         for write in delta.segments() {
             let Some(segment) = self.table.get(write.id.index() as usize) else {
@@ -1513,10 +2179,11 @@ impl Store {
             if !wanted {
                 continue;
             }
-            let mut at = u64::from(block.first) * size;
+            let mut at = u64::from(block.first) * size_u64;
             for run in delta.runs_of(write) {
-                if drawn_slot(run, self.max_rows) == Some(slot) {
-                    let source = delta.run_bytes(run);
+                if run.kind == kind && run.count > 0 && run.row < max_rows {
+                    let start = run.offset as usize;
+                    let source = &arena[start..start + run.count as usize * size];
                     sink.write(at, source);
                     at += source.len() as u64;
                     bytes += source.len() as u64;
@@ -2220,13 +2887,29 @@ impl Store {
         for at in 0..band.order.len() {
             let index = band.order[at].1 as usize;
             let bases = self.bases(index);
+            let emitter_base =
+                band.emitter_part(index as u32)
+                    .and_then(|(_, part)| match part.place {
+                        Place::Retained(block) => Some(block.first),
+                        _ => None,
+                    });
             let first_entry = band.painter.len() as u32;
             let segment = &mut self.table.rows_mut()[index];
             segment.painter = first_entry;
             let start = segment.runs.start;
             let mut offsets = [0u32; DRAWN.len()];
+            let mut emitter_offset = 0u32;
             for (i, run) in self.table.runs_of(index).iter().enumerate() {
-                let (slot, first, count) = entry_of(run, &bases, &mut offsets);
+                let (slot, first, count) = if run.kind == KindId::Emitter {
+                    let offset = emitter_offset;
+                    emitter_offset += run.count;
+                    match emitter_base {
+                        Some(base) => (EMITTER, base + offset, run.count),
+                        None => (EMITTER, 0, 0),
+                    }
+                } else {
+                    entry_of(run, &bases, &mut offsets)
+                };
                 let grows = band.painter.len() == band.painter.capacity();
                 self.stats.table_grows += u64::from(grows);
                 band.painter.push(PRun {

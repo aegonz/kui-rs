@@ -7,6 +7,7 @@
 //! pipelines over both groups, which a pass draws them with once it has
 //! set the slotted group.
 
+pub(crate) mod emitter;
 pub(crate) mod glyph;
 pub(crate) mod line;
 pub(crate) mod quad;
@@ -378,6 +379,11 @@ pub(crate) struct Groups {
     /// [`bindings::SLOTTED_GROUP`]: a pass sets it before its first draw of
     /// a [`SLOTTED`] kind, once; a pass with none never sets it.
     pub(crate) slotted: wgpu::BindGroup,
+    /// [`bindings::emitter::GROUP`]: bound in the composite pass when drawing
+    /// overlay-band emitters (`KindId::Emitter`). Allocated lazily on the
+    /// window's first emitter write so non-emitter windows create no extra
+    /// GPU buffers or bind groups.
+    pub(crate) emitter: Option<wgpu::BindGroup>,
 }
 
 /// The pipelines every window draws with, built once per device.
@@ -388,9 +394,13 @@ pub(crate) struct Kinds {
     /// [`SLOTTED`] kinds' pipelines have it, and the other kinds'
     /// `beside_slotted` ones.
     pub(crate) slotted: wgpu::BindGroupLayout,
+    /// The overlay-band emitter group's layout ([`bindings::emitter::GROUP`]).
+    pub(crate) emitter_layout: wgpu::BindGroupLayout,
     pub(crate) quad: KindPipelines,
     pub(crate) line: KindPipelines,
     pub(crate) glyph: KindPipelines,
+    /// Closed-form overlay-band emitter pipeline (`Burst` & `Ring`, `Over` & `Add`).
+    pub(crate) emitter: wgpu::RenderPipeline,
     /// The damaged rects' fill.
     pub(crate) fill: wgpu::RenderPipeline,
 }
@@ -405,6 +415,7 @@ impl Kinds {
             label: Some("kui slotted"),
             entries: &SLOTTED_ENTRIES,
         });
+        let (emitter_layout, emitter) = emitter::layout_and_pipeline(device);
         // One pipeline layout for each group set, which every pipeline over
         // it shares: wgpu passes over a switch between two such pipelines
         // without comparing their groups.
@@ -428,9 +439,11 @@ impl Kinds {
         Self {
             layout,
             slotted,
+            emitter_layout,
             quad,
             line,
             glyph,
+            emitter,
             fill,
         }
     }
