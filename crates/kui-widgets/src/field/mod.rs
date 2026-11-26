@@ -777,8 +777,7 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Widget
         // over_reserve == 0 and chunk_moves == 0.
         let chassis = Part::Bay.chassis();
         let reserve = chassis
-            .reserve
-            .records(KindId::Quad, Part::FieldRing.cap())
+            .with_extra_quads(Part::FieldRing.cap())
             .records(KindId::Quad, 1)
             .glyph_run(glyphs)
             .records(KindId::Quad, 1);

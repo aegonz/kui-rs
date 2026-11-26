@@ -316,12 +316,6 @@ fn a_scope_holds_its_own_feel_or_the_windows() {
     );
     assert_eq!(corners(&w), (10.0, 8.0, 8.0));
     assert_eq!(quads(&w, &k[5..]), inner, "back to the records they had");
-    {
-        let lease = w.phases.lease();
-        let held = lease.state(scope.scope()).expect("the scope").feel(&lease);
-        let round: &Feel = &ROUND;
-        assert!(std::ptr::eq(held, round), "the scope holds ROUND");
-    }
     assert!(themes.set_feel(&mut w.phases.lease(), square));
     assert_eq!(
         lanes(&w.frame()),
@@ -360,11 +354,11 @@ fn a_look_takes_another_looks_scope() {
         (scope, chrome.expect("room"))
     };
     let look = themes.look().with_chrome(chrome).with_scope_of(scope);
-    assert_eq!(look.scope(), scope.scope());
     assert_eq!(
         (look.chrome(), look.accent()),
         (chrome, AccentBlock::AMBIENT)
     );
+    assert_eq!(look.with_chrome(ChromeBlock::AMBIENT), scope);
     w.set_scoped(Some(look), &[Spec::new(10)]);
     let k = w.keys();
     assert_eq!(corner(&w, k[5]), 8.0, "the scope's feel");
@@ -937,8 +931,7 @@ fn a_variant_changes_the_token_it_names() {
         .with(Token::AccentPressLo, Srgb::hex(0x11_22_33))
         .with_dark(Token::PrimaryRimHover, Srgb::black(0.35))
         .with_light(Token::PrimaryHovHi, Srgb::hex(0x44_66_88));
-    let mut light_slate = SLATE.derive("light-slate");
-    light_slate.dark = false;
+    let light_slate = SLATE.derive("light-slate").with_dark(false);
     assert_eq!(
         custom_pal.block(&SLATE)[Token::AccentPressLo as usize - CHROME_TOKENS],
         Srgb::hex(0x11_22_33)

@@ -6,7 +6,6 @@ use kui_core::input::CursorIcon;
 use kui_core::layout::{EdgeInsets, Size};
 use kui_core::node::{LaneBits, MountSpec, NodeFlags, NodeKind};
 use kui_core::phase::{MeasureCx, PAINT};
-use kui_records::KindId;
 use kui_text::StyleId;
 
 use crate::feel::{ChassisSpec, Layout, Recipe, State};
@@ -31,7 +30,7 @@ pub(crate) fn control_spec(
     } else {
         NodeFlags::POINTER | NodeFlags::CURSOR
     };
-    let base_reserve = chassis.reserve.records(KindId::Quad, extra_quads);
+    let base_reserve = chassis.with_extra_quads(extra_quads);
     let reserve = match label {
         None => base_reserve,
         Some((text, _)) => base_reserve.glyph_run(u32::try_from(text.len()).unwrap_or(u32::MAX)),

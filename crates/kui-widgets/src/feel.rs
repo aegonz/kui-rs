@@ -102,6 +102,7 @@ impl Part {
             | Self::Float => self.cap(),
         };
         ChassisSpec {
+            quads,
             reserve: RecordReserve::NONE.records(KindId::Quad, quads),
             rows: 0,
             segment: SegmentSpec {
@@ -121,14 +122,25 @@ impl Part {
 /// here instead of every control.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChassisSpec {
-    /// Base record reserve for this part's chassis (and [`Part::FocusRing`]
+    /// Base quad count reserved for this part's chassis (and [`Part::FocusRing`]
     /// for interactive parts).
+    pub quads: u32,
+    /// Base record reserve for this part's chassis (one quad run of [`Self::quads`]).
     pub reserve: RecordReserve,
     /// Number of owned rows reserved for the chassis itself (`0` until motion
     /// turns chassis rows on).
     pub rows: u8,
     /// Segment placement (`overlay` / `root`) for the chassis node.
     pub segment: SegmentSpec,
+}
+
+impl ChassisSpec {
+    /// This chassis's base quad reserve plus `extra` additional quads folded
+    /// into a single contiguous quad run.
+    #[must_use]
+    pub const fn with_extra_quads(self, extra: u32) -> RecordReserve {
+        RecordReserve::NONE.records(KindId::Quad, self.quads + extra)
+    }
 }
 
 /// A recipe's finish: the colour family a control takes within a feel.
