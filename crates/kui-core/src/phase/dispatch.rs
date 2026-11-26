@@ -870,8 +870,9 @@ impl Phases {
         self.ask_cursor();
     }
 
-    /// Cold slow path: record user activity on `Box<AnimTable>` and wake any
-    /// idle-paused ambient animations when an opt-in idle timeout is active.
+    /// Cold slow path: record user activity on `Box<AnimState>` and wake any
+    /// idle-paused ambient animations and band loops when an opt-in idle
+    /// timeout is active (`N1`/`N8`).
     #[cold]
     #[inline(never)]
     fn wake_ambient_on_input(&mut self, now: Instant) {

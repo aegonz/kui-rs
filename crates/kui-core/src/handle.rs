@@ -367,6 +367,27 @@ impl<T> Ids<T> {
         self.retired
     }
 
+    /// Permanently reserve one retired slot below `max_slots` (and
+    /// [`Ids::MAX_SLOTS`]) for a window-owned non-node handle (such as the
+    /// overlay-band emitter segment).
+    ///
+    /// The reserved slot is marked `RETIRED` at generation 1, never increments
+    /// [`Self::live`], never appears in [`Self::contains`] or [`Self::live_at`],
+    /// and can never be reused by [`Self::lease`].
+    pub(crate) fn reserve_retired(&mut self, max_slots: u32) -> Option<u32> {
+        let limit = max_slots.min(Self::MAX_SLOTS) as usize;
+        if self.entries.len() >= limit {
+            return None;
+        }
+        let index = u32::try_from(self.entries.len()).ok()?;
+        self.entries.push(Entry {
+            generation: 1,
+            link: RETIRED,
+        });
+        self.retired += 1;
+        Some(index)
+    }
+
     /// Set slot `index`'s generation, so a test reaches the retirement
     /// path without four billion leases (and a planted mutant keeps one).
     #[cfg(any(test, feature = "mutants"))]
