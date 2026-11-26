@@ -10,9 +10,8 @@
 //! so a scheme or palette switch rewrites palette slots and re-records
 //! nothing.
 //!
-//! Named schemes and palettes live in their own theme crates (such as
-//! `kui-theme-rubber`) and construct [`Scheme`] and [`Palette`] through
-//! [`Scheme::new`] and [`Palette::new`].
+//! Named schemes and palettes live in their own theme crates and construct
+//! [`Scheme`] and [`Palette`] through [`Scheme::new`] and [`Palette::new`].
 //!
 //! **Blend space.** KUI blends in linear light and a browser blends CSS
 //! colours in sRGB, so a translucent token's alpha is solved against the

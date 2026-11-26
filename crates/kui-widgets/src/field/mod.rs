@@ -16,7 +16,7 @@
 //!   clamped scroll values (`Place -> Props` and `Paint -> Props`) travel
 //!   through private tracked `Local` cells on [`FieldState`], keeping
 //!   `Frame::deferred == 0`.
-//! - **Size boundary (`soft-rubber-translation.md` §6):** [`TextFieldBody::measure`]
+//! - **Size boundary:** [`TextFieldBody::measure`]
 //!   depends only on constraints, `Part::Bay` layout insets/min, optional
 //!   preferred [`TextField::width`], and the declared style's single-line
 //!   `line_box` height — never on the typed string's width. Typing or deleting

@@ -23,3 +23,4 @@ kui-oracle.workspace = true
 kui-records.workspace = true
 kui-theme-rubber.workspace = true
 kui-types.workspace = true
+kui-widgets = { workspace = true, features = ["testing"] }

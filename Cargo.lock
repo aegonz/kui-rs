@@ -1428,6 +1428,7 @@ dependencies = [
  "kui-records",
  "kui-text",
  "kui-types",
+ "kui-widgets",
 ]
 
 [[package]]

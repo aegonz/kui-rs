@@ -21,7 +21,7 @@
 //! most records any state of any feel draws for it. A widget reserves its
 //! parts' caps at mount, so a state, finish or feel change never grows a
 //! buffer, and [`Feel::fits`] refuses a feel over a cap. Named feels live in
-//! theme crates (such as `kui-theme-rubber`) built on [`Feel::new`].
+//! separate theme crates built on [`Feel::new`].
 
 pub use kui_core::layout::{EdgeInsets, Size};
 use kui_core::node::{RecordReserve, SegmentSpec};

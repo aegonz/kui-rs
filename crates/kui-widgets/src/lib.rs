@@ -86,6 +86,7 @@
 #![forbid(unsafe_code)]
 
 // The timing check's `widgets/` frames (kui-render-bench). Not API.
+#[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
 pub mod ab;
 mod button;
@@ -100,6 +101,7 @@ mod look;
 #[cfg(feature = "metrics")]
 pub mod metrics;
 // Neutral probe theme for `kui-widgets`'s own tests, doctests, and `ab` loads.
+#[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
 pub mod probe;
 mod scroll;
