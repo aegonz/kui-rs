@@ -129,6 +129,8 @@ struct Registry {
     scheme: SchemeId,
     palette: PaletteId,
     feel: FeelId,
+    /// Dark/light polarity last pushed to mode-following fixed pairs.
+    pairs_dark: bool,
     /// The root's scope first.
     scopes: Vec<Scoped>,
     fixed: Vec<Fixed>,
@@ -136,11 +138,27 @@ struct Registry {
     next: u16,
 }
 
+/// Compile-time guarantee that every fixed block below [`APP_SLOTS`] fits in a
+/// `u32` bitmask (smallest fixed block is [`ACCENT_TOKENS`]).
+const _: () = assert!((APP_SLOTS - FIXED_SLOTS) as usize / ACCENT_TOKENS < 32);
+
 /// A scope, and the feel it holds: `None` follows the window's.
 #[derive(Clone, Copy)]
 struct Scoped {
     id: StateId<Scope>,
     feel: Option<FeelId>,
+}
+
+/// Which scheme a fixed accent block solves against.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AccentUnder {
+    /// Follows the window's active scheme.
+    Window,
+    /// Pinned to a single registered scheme.
+    Scheme(SchemeId),
+    /// Mode-following pair: solves under `dark` while the window scheme is
+    /// dark, and under `light` while the window scheme is light.
+    Pair { dark: SchemeId, light: SchemeId },
 }
 
 /// A fixed block and what it holds, its key: no two blocks hold the same.
@@ -154,12 +172,12 @@ enum Fixed {
         dark: SchemeId,
         light: Option<SchemeId>,
     },
-    /// A palette's accent solved under a scheme; `None` on either axis
-    /// follows the window's.
+    /// A palette's accent solved under a scheme (window, pinned, or dark/light
+    /// pair); `palette: None` follows the window's palette.
     Accent {
         block: AccentBlock,
         palette: Option<PaletteId>,
-        scheme: Option<SchemeId>,
+        under: AccentUnder,
     },
 }
 
@@ -175,53 +193,96 @@ impl Registry {
         &self.schemes[usize::from(self.scheme.0)]
     }
 
-    /// The accent entries of `palette` solved under `scheme`, each
-    /// `None` naming the window's.
+    /// Resolve `under` to the scheme id active under the window's current state.
+    fn resolve_under(&self, under: AccentUnder) -> SchemeId {
+        match under {
+            AccentUnder::Window => self.scheme,
+            AccentUnder::Scheme(s) => s,
+            AccentUnder::Pair { dark, light } => {
+                if self.scheme().is_dark() {
+                    dark
+                } else {
+                    light
+                }
+            }
+        }
+    }
+
+    /// The accent entries of `palette` solved under `under`, `None` naming the
+    /// window's palette.
     fn accent_entries(
         &self,
         palette: Option<PaletteId>,
-        scheme: Option<SchemeId>,
+        under: AccentUnder,
     ) -> [PaletteEntry; ACCENT_TOKENS] {
         let palette = &self.palettes[usize::from(palette.unwrap_or(self.palette).0)];
-        palette.entries(&self.schemes[usize::from(scheme.unwrap_or(self.scheme).0)])
+        let scheme = self.resolve_under(under);
+        palette.entries(&self.schemes[usize::from(scheme.0)])
     }
 
-    /// Fixed block `i`'s block and entries, when it is an accent block
-    /// that follows the window's `axis`.
-    fn following(
-        &self,
-        i: usize,
-        axis: Axis,
-    ) -> Option<(AccentBlock, [PaletteEntry; ACCENT_TOKENS])> {
-        let Fixed::Accent {
-            block,
-            palette,
-            scheme,
-        } = self.fixed[i]
-        else {
-            return None;
+    /// Bitmasks `(chrome_mask, accent_mask)` of fixed blocks that must be
+    /// rewritten for a switch on `axis`. Updates `self.pairs_dark` on scheme
+    /// switches so polarity flips are tracked without bloating `set_scheme`.
+    fn following_masks(&mut self, axis: Axis) -> (u32, u32) {
+        let mode_flipped = if matches!(axis, Axis::Scheme) {
+            let is_dark = self.scheme().is_dark();
+            let flipped = is_dark != self.pairs_dark;
+            self.pairs_dark = is_dark;
+            flipped
+        } else {
+            false
         };
-        let follows = match axis {
-            Axis::Scheme => scheme.is_none(),
-            Axis::Palette => palette.is_none(),
-        };
-        follows.then(|| (block, self.accent_entries(palette, scheme)))
+        let (mut chrome_mask, mut accent_mask) = (0_u32, 0_u32);
+        for (i, fixed) in self.fixed.iter().enumerate() {
+            match *fixed {
+                Fixed::Chrome { light: Some(_), .. } if mode_flipped => {
+                    chrome_mask |= 1_u32 << i;
+                }
+                Fixed::Accent { palette, under, .. } => {
+                    let follows = match axis {
+                        Axis::Palette => palette.is_none(),
+                        Axis::Scheme => match under {
+                            AccentUnder::Window => true,
+                            AccentUnder::Scheme(_) => false,
+                            AccentUnder::Pair { .. } => mode_flipped,
+                        },
+                    };
+                    if follows {
+                        accent_mask |= 1_u32 << i;
+                    }
+                }
+                Fixed::Chrome { .. } => {}
+            }
+        }
+        (chrome_mask, accent_mask)
     }
 
-    /// Fixed block `i`'s block and entries when it is a mode-following chrome
-    /// pair (`light: Some(_)`), picking `dark` or `light` from the window's
-    /// current scheme polarity.
-    fn following_chrome(&self, i: usize) -> Option<(ChromeBlock, [PaletteEntry; CHROME_TOKENS])> {
+    /// Chrome block `i`'s base slot and current entries (for a mode-following
+    /// chrome pair).
+    fn chrome_pair_write(&self, i: usize) -> (ChromeBlock, [PaletteEntry; CHROME_TOKENS]) {
         let Fixed::Chrome {
             block,
             dark,
             light: Some(light),
         } = self.fixed[i]
         else {
-            return None;
+            unreachable!("chrome_mask only marks mode-following chrome pairs");
         };
-        let target = if self.scheme().is_dark() { dark } else { light };
-        Some((block, self.schemes[usize::from(target.0)].entries()))
+        let target = if self.pairs_dark { dark } else { light };
+        (block, self.schemes[usize::from(target.0)].entries())
+    }
+
+    /// Accent block `i`'s base slot and current entries.
+    fn accent_block_write(&self, i: usize) -> (AccentBlock, [PaletteEntry; ACCENT_TOKENS]) {
+        let Fixed::Accent {
+            block,
+            palette,
+            under,
+        } = self.fixed[i]
+        else {
+            unreachable!("accent_mask only marks fixed accent blocks");
+        };
+        (block, self.accent_entries(palette, under))
     }
 }
 
@@ -312,6 +373,7 @@ impl Themes {
             scheme: SchemeId::INSTALLED,
             palette: PaletteId::INSTALLED,
             feel: FeelId::INSTALLED,
+            pairs_dark: scheme.is_dark(),
             scopes: vec![Scoped {
                 id: root,
                 feel: None,
@@ -419,31 +481,28 @@ impl Themes {
 
     /// Hold scheme `scheme`: write the ambient chrome and accent blocks,
     /// each fixed accent block solved under the window's scheme, and (when
-    /// [`Scheme::is_dark`] flips) each mode-following chrome pair
-    /// ([`Self::fixed_chrome_pair`]). No record is written again and no lane
-    /// runs; the window's clear colour follows once the renderer takes it from
-    /// the `Bg` slot. Returns whether it changed anything: false for the
-    /// scheme held, an id not registered, or when the window's themes were
-    /// removed (as for each switch).
+    /// [`Scheme::is_dark`] flips) each mode-following chrome and accent pair
+    /// ([`Self::fixed_chrome_pair`], [`Self::fixed_accent_pair`]). No record
+    /// is written again and no lane runs; the window's clear colour follows
+    /// once the renderer takes it from the `Bg` slot. Returns whether it
+    /// changed anything: false for the scheme held, an id not registered, or
+    /// when the window's themes were removed (as for each switch).
     pub fn set_scheme(self, w: &mut impl ThemeWrite, scheme: SchemeId) -> bool {
-        let Some((chrome, accent, mode_flipped)) = self.try_with(w, |reg| {
+        let Some((chrome, accent)) = self.try_with(w, |reg| {
             if usize::from(scheme.0) >= reg.schemes.len() || reg.scheme == scheme {
                 return None;
             }
-            let was_dark = reg.scheme().is_dark();
             reg.scheme = scheme;
-            let mode_flipped = reg.scheme().is_dark() != was_dark;
             Some((
                 reg.scheme().entries(),
-                reg.accent_entries(None, None),
-                mode_flipped,
+                reg.accent_entries(None, AccentUnder::Window),
             ))
         }) else {
             return false;
         };
         write(w, ChromeBlock::AMBIENT.base(), &chrome);
         write(w, AccentBlock::AMBIENT.base(), &accent);
-        self.rewrite_following(w, Axis::Scheme, mode_flipped);
+        self.rewrite_following(w, Axis::Scheme);
         true
     }
 
@@ -456,28 +515,31 @@ impl Themes {
                 return None;
             }
             reg.palette = palette;
-            Some(reg.accent_entries(None, None))
+            Some(reg.accent_entries(None, AccentUnder::Window))
         }) else {
             return false;
         };
         write(w, AccentBlock::AMBIENT.base(), &accent);
-        self.rewrite_following(w, Axis::Palette, false);
+        self.rewrite_following(w, Axis::Palette);
         true
     }
 
-    /// Write each fixed block that follows the window's `axis` (and, when
-    /// `mode_flipped` is true on a scheme switch, each mode-following chrome
-    /// pair): one registry read and one palette write per affected block.
-    fn rewrite_following(self, w: &mut impl ThemeWrite, axis: Axis, mode_flipped: bool) {
-        let blocks = self.with(w, |reg| reg.fixed.len());
-        for i in 0..blocks {
-            if let Some((block, entries)) = self.with(w, |reg| reg.following(i, axis)) {
-                write(w, block.base(), &entries);
-            } else if mode_flipped
-                && let Some((block, entries)) = self.with(w, |reg| reg.following_chrome(i))
-            {
-                write(w, block.base(), &entries);
-            }
+    /// Write each fixed block that follows the window's `axis`: computes exact
+    /// bitmasks in one registry pass, exits immediately when empty, and reads
+    /// each affected block once.
+    fn rewrite_following(self, w: &mut impl ThemeWrite, axis: Axis) {
+        let (mut chrome_mask, mut accent_mask) = self.with(w, |reg| reg.following_masks(axis));
+        while chrome_mask != 0 {
+            let i = chrome_mask.trailing_zeros() as usize;
+            chrome_mask &= chrome_mask - 1;
+            let (block, entries) = self.with(w, |reg| reg.chrome_pair_write(i));
+            write(w, block.base(), &entries);
+        }
+        while accent_mask != 0 {
+            let i = accent_mask.trailing_zeros() as usize;
+            accent_mask &= accent_mask - 1;
+            let (block, entries) = self.with(w, |reg| reg.accent_block_write(i));
+            write(w, block.base(), &entries);
         }
     }
 
@@ -680,21 +742,64 @@ impl Themes {
         palette: Option<PaletteId>,
         under: Option<SchemeId>,
     ) -> Option<AccentBlock> {
+        let under = match under {
+            None => AccentUnder::Window,
+            Some(s) => AccentUnder::Scheme(s),
+        };
+        self.fixed_accent_under(w, palette, under)
+    }
+
+    /// A mode-following accent block holding `palette` (`None`: following the
+    /// window's palette), solved under `dark` while the window's active scheme
+    /// has `is_dark() == true` and under `light` while `is_dark() == false`.
+    ///
+    /// Pair with [`Self::fixed_chrome_pair`] so accent translucent tokens
+    /// (`AccentSoft`, `AccentGlow`, `AccentRing`, `AccentPressLo`) and
+    /// dark/light palette rows solve against the subtree's own mode-following
+    /// chrome pair. Rewritten only on dark/light polarity flips (or palette
+    /// switches when `palette` is `None`), with zero lanes and zero re-records.
+    /// When `dark == light`, shares the same block as [`Self::fixed_accent`].
+    pub fn fixed_accent_pair(
+        self,
+        w: &mut impl ThemeWrite,
+        palette: Option<PaletteId>,
+        dark: SchemeId,
+        light: SchemeId,
+    ) -> Option<AccentBlock> {
+        if dark == light {
+            return self.fixed_accent(w, palette, Some(dark));
+        }
+        self.fixed_accent_under(w, palette, AccentUnder::Pair { dark, light })
+    }
+
+    fn fixed_accent_under(
+        self,
+        w: &mut impl ThemeWrite,
+        palette: Option<PaletteId>,
+        under: AccentUnder,
+    ) -> Option<AccentBlock> {
         let (block, entries) = self.try_with(w, |reg| {
-            if palette.is_none() && under.is_none() {
+            if palette.is_none() && matches!(under, AccentUnder::Window) {
                 return Some((AccentBlock::AMBIENT, None));
             }
-            let known = palette.is_none_or(|p| usize::from(p.0) < reg.palettes.len())
-                && under.is_none_or(|s| usize::from(s.0) < reg.schemes.len());
-            if !known {
+            let palette_ok = palette.is_none_or(|p| usize::from(p.0) < reg.palettes.len());
+            let scheme_ok = match under {
+                AccentUnder::Window => true,
+                AccentUnder::Scheme(s) => usize::from(s.0) < reg.schemes.len(),
+                AccentUnder::Pair { dark, light } => {
+                    usize::from(dark.0) < reg.schemes.len()
+                        && usize::from(light.0) < reg.schemes.len()
+                }
+            };
+            if !palette_ok || !scheme_ok {
                 return None;
             }
             let found = reg.fixed.iter().find_map(|fixed| match *fixed {
                 Fixed::Accent {
                     block,
                     palette: p,
-                    scheme: s,
-                } if p == palette && s == under => Some(block),
+                    under: u,
+                } if p == palette && u == under => Some(block),
                 _ => None,
             });
             if let Some(block) = found {
@@ -704,7 +809,7 @@ impl Themes {
             reg.fixed.push(Fixed::Accent {
                 block,
                 palette,
-                scheme: under,
+                under,
             });
             Some((block, Some(reg.accent_entries(palette, under))))
         })?;

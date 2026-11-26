@@ -83,11 +83,10 @@ pub struct SwatchBody;
 impl Body for SwatchBody {
     fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
         let swatch = rd.widget::<Swatch>();
-        let scope = swatch.look.read(rd);
-        let recipe = scope.recipe(rd, swatch.part, swatch.finish);
+        let recipe = swatch.look.recipe(rd, swatch.part, swatch.finish);
         let ring = swatch
             .ring
-            .then(|| scope.recipe(rd, Part::FocusRing, swatch.finish));
+            .then(|| swatch.look.recipe(rd, Part::FocusRing, swatch.finish));
         let size = cx.size();
         let part = PartDraw::new(recipe, swatch.state, [0.0, 0.0, size.width, size.height]);
         let _ink = paint_part(cx, swatch.look, part.ring(ring));

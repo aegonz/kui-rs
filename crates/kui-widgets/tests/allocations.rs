@@ -313,11 +313,10 @@ static SEALED_ALLOC_FEEL: Feel = kui_widgets::probe::FEEL
     .part(Part::Key, &PINNED_BTN_KEY);
 
 const fn make_light_scheme(name: &'static str, bg: u32) -> Scheme {
-    let mut s = kui_widgets::probe::SCHEME
+    kui_widgets::probe::SCHEME
         .derive(name)
-        .with(Token::Bg, Srgb::hex(bg));
-    s.dark = false;
-    s
+        .with_dark(false)
+        .with(Token::Bg, Srgb::hex(bg))
 }
 
 kui_core::state! {

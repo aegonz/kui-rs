@@ -1085,21 +1085,20 @@ const fn with_layers(layers: &'static [Layer], layout: &'static Layout) -> Recip
 
 #[test]
 fn wt_seam_part_chassis_and_theme_getters() {
+    use kui_core::layout::Flex;
     use kui_core::node::{RecordReserve, SegmentSpec};
-    use kui_records::KindId;
-    use kui_widgets::{Button, ChassisSpec, Toggle, Widget};
+    use kui_core::phase::{Config, Phases, Rd, TextConfig, lane};
+    use kui_records::{DeltaCapacity, FrameDelta, KindId};
+    use kui_text::{DeclaredStyles, TextStyle};
+    use kui_widgets::{Button, ChassisSpec, FieldState, TextField, Toggle, Widget};
 
-    // 1. Part::chassis() owns reserve, rows, and segment for every Part.
+    // 1. Part::chassis() owns quads, single-run reserve, rows, and segment.
     for part in Part::ALL {
         let spec: ChassisSpec = part.chassis();
-        let expected_quads = match part {
-            Part::Key => Part::Key.cap() + Part::FocusRing.cap(),
-            _ => part.cap(),
-        };
         assert_eq!(
             spec.reserve,
-            RecordReserve::NONE.records(KindId::Quad, expected_quads),
-            "{part:?} reserve"
+            RecordReserve::NONE.records(KindId::Quad, spec.quads),
+            "{part:?} single-run reserve matches quads"
         );
         assert_eq!(spec.rows, 0, "{part:?} rows stay 0 until WM1");
         assert_eq!(
@@ -1112,7 +1111,8 @@ fn wt_seam_part_chassis_and_theme_getters() {
         );
     }
 
-    // 2. Button and Toggle derive their mount specs from Part::Key.chassis().
+    // 2. Button, Toggle, and TextField fold outer quads into a single quad run
+    //    via ChassisSpec::with_extra_quads (WT-seam R4).
     let key_chassis = Part::Key.chassis();
     let btn_spec = Button::new(()).spec();
     assert_eq!(btn_spec.reserve, key_chassis.reserve);
@@ -1120,14 +1120,90 @@ fn wt_seam_part_chassis_and_theme_getters() {
     assert_eq!(btn_spec.segment, Some(key_chassis.segment));
 
     let tog_spec = Toggle::new(false, ()).spec();
+    assert_eq!(tog_spec.reserve, key_chassis.with_extra_quads(1));
     assert_eq!(
         tog_spec.reserve,
-        key_chassis.reserve.records(KindId::Quad, 1)
+        RecordReserve::NONE.records(KindId::Quad, key_chassis.quads + 1),
+        "Toggle folds indicator pip into one quad run"
+    );
+    assert_ne!(
+        tog_spec.reserve,
+        key_chassis.reserve.records(KindId::Quad, 1),
+        "positive control: separate .records() call would add an extra run"
     );
     assert_eq!(tog_spec.rows, key_chassis.rows);
     assert_eq!(tog_spec.segment, Some(key_chassis.segment));
 
-    // 3. Theme getters return exact bundle components.
+    // 3. Drawing-backed check (WT-seam R10): mount Button, Toggle, and TextField
+    //    with focus rings active and assert over_reserve == 0, chunk_moves == 0,
+    //    and drawn runs fit inside the folded single-run reserves.
+    let mut styles = DeclaredStyles::new();
+    let style = styles.declare(&TextStyle::default().font_size(13.0).max_lines(1));
+    let font_lib = std::sync::Arc::new(kui_text::testing::plex_sans());
+    let cfg = Config {
+        nodes: 128,
+        rows: 32,
+        ..Config::default()
+    }
+    .with_text(TextConfig::new(font_lib, styles));
+    let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
+    unrooted.set_viewport(320, 200, 1.0);
+    let (themes, field_state) = {
+        let mut lease = unrooted.lease();
+        let themes = kui_widgets::probe::THEME.install(&mut lease);
+        let field_state = lease.insert_state(|cx| FieldState::with_text(cx, "abc"));
+        (themes, field_state)
+    };
+    let field_spec = TextField::new(field_state, style).spec();
+    assert_eq!(
+        field_spec.reserve,
+        Part::Bay
+            .chassis()
+            .with_extra_quads(Part::FieldRing.cap())
+            .records(KindId::Quad, 1)
+            .glyph_run(kui_widgets::DEFAULT_FIELD_RESERVE)
+            .records(KindId::Quad, 1)
+    );
+
+    #[derive(PartialEq)]
+    struct ReserveScreen {
+        field_state: kui_core::phase::StateId<FieldState>,
+        style: kui_text::StyleId,
+    }
+    impl Component for ReserveScreen {
+        fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+            ui.column(Flex::column().gap(8.0), |ui| {
+                ui.add(Button::new(()));
+                ui.add(Toggle::new(true, ()));
+                ui.add(TextField::new(self.field_state, self.style).width(160.0));
+            });
+        }
+    }
+    let mut phases = unrooted.root(themes.root(ReserveScreen { field_state, style }));
+    let mut delta = FrameDelta::with_capacity(DeltaCapacity {
+        arena_bytes: 32 << 10,
+        segments: 32,
+        runs: 128,
+        edits: 32,
+        ids: 64,
+    });
+    phases.frame(true, &mut delta);
+    // Focus each interactive control via Tab to exercise focus-ring + pip + field-ring draws.
+    let mut pending = kui_core::input::Pending::new();
+    for _ in 0..3 {
+        let [d, u] = tab();
+        pending.push(d);
+        pending.push(u);
+        phases.dispatch(&mut pending, std::time::Instant::now());
+        delta.reset();
+        phases.frame(false, &mut delta);
+    }
+    let stats = phases.paint_stats();
+    assert_eq!(stats.over_reserve, 0, "no control drew past its reserve");
+    assert_eq!(stats.chunk_moves, 0, "no control segment chunk moved");
+    assert!(stats.writes > 0, "control: segments were written");
+
+    // 4. Theme getters return exact bundle components.
     let bundle = Theme::new(
         kui_widgets::probe::SCHEME,
         kui_widgets::probe::PALETTE,
@@ -1174,15 +1250,11 @@ fn wt_seam_look_recipe_and_layout_track_feel_switches() {
         fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
             let look = rd.widget::<LookProbeWidget>().look;
             let via_look = look.layout(rd, Part::Key);
-            let via_scope = look.read(rd).layout(rd, Part::Key);
-            assert_eq!(via_look, via_scope);
             cx.constraints().constrain(via_look.min)
         }
         fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
             let look = rd.widget::<LookProbeWidget>().look;
             let via_look = look.recipe(rd, Part::Key, Finish::Neutral);
-            let via_scope = look.read(rd).recipe(rd, Part::Key, Finish::Neutral);
-            assert!(std::ptr::eq(via_look, via_scope));
             let size = cx.size();
             let _ = paint_part(
                 cx,

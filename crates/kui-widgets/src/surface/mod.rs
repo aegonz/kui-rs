@@ -18,6 +18,17 @@ const RESERVE: RecordReserve = Part::Deck
     .max(Part::Raised.chassis().reserve)
     .max(Part::Float.chassis().reserve);
 
+const fn max_u8(a: u8, b: u8) -> u8 {
+    if a > b { a } else { b }
+}
+
+/// Owned chassis row count across all four [`Elevation`] parts so switching
+/// elevation in place keeps mount flags invariant when motion adds rows.
+const ROWS: u8 = max_u8(
+    max_u8(Part::Deck.chassis().rows, Part::Bay.chassis().rows),
+    max_u8(Part::Raised.chassis().rows, Part::Float.chassis().rows),
+);
+
 /// A panel's elevation in the theme's depth hierarchy (w-design §6, ADR-055).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -126,7 +137,7 @@ impl Surface {
         let chassis = self.elevation.part().chassis();
         MountSpec {
             reserve: RESERVE,
-            rows: chassis.rows,
+            rows: ROWS,
             ..MountSpec::new(kinds::SURFACE).segment(chassis.segment)
         }
     }

@@ -66,8 +66,7 @@ fn mixes_and_dual_persimmon_rows_match_the_prototype() {
     );
 
     // Light row switches automatically under a light scheme.
-    let mut light_scheme = DARK_TITANIUM.derive("Light Test");
-    light_scheme.dark = false;
+    let light_scheme = DARK_TITANIUM.derive("Light Test").with_dark(false);
     let light_block = PERSIMMON.block(&light_scheme);
     assert_eq!(
         light_block[Token::Accent as usize - CHROME_TOKENS].rgb,

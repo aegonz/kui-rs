@@ -400,7 +400,7 @@ pub struct Scheme {
     pub name: &'static str,
     /// Whether it is dark (`true`) or light (`false`). A [`Palette`] selects
     /// its dark or light row from this polarity.
-    pub dark: bool,
+    dark: bool,
     chrome: [Srgb; CHROME_TOKENS],
 }
 
@@ -421,6 +421,13 @@ impl Scheme {
     #[must_use]
     pub const fn is_dark(&self) -> bool {
         self.dark
+    }
+
+    /// This scheme with dark/light polarity set to `dark`.
+    #[must_use]
+    pub const fn with_dark(mut self, dark: bool) -> Self {
+        self.dark = dark;
+        self
     }
 
     /// `token`'s value; `None` for an accent token or [`Token::Clear`].

@@ -25,6 +25,7 @@ use kui_core::phase::{
     BUILD, Body, Config, MEASURE, PAINT, PLACE, PROPS, Phases, Rd, StateId, TextConfig, lane,
 };
 use kui_core::state;
+use kui_core::visits::Visits;
 use kui_records::{DeltaCapacity, FrameDelta, KindId, PaletteEntry, QuadRec};
 use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextStyle};
 use kui_widgets::feel::{
@@ -64,9 +65,10 @@ fn text_cfg() -> (Config, StyleId) {
 }
 
 const fn light_scheme(name: &'static str, bg: u32) -> Scheme {
-    let mut s = probe::SCHEME.derive(name).with(Token::Bg, Srgb::hex(bg));
-    s.dark = false;
-    s
+    probe::SCHEME
+        .derive(name)
+        .with_dark(false)
+        .with(Token::Bg, Srgb::hex(bg))
 }
 
 static SEALED_KEY_LAYOUT: Layout = Layout {
@@ -1029,6 +1031,7 @@ state! {
     struct MuteModel {
         outer_mute: Local<Mute>,
         seal_inner: Local<bool>,
+        unmute_inner: Local<bool>,
     }
 }
 
@@ -1040,17 +1043,20 @@ impl Component for MuteScreen {
         let m = rd.state(self.0);
         let outer_mute = *rd.local(&m.outer_mute);
         let seal_inner = *rd.local(&m.seal_inner);
+        let unmute_inner = *rd.local(&m.unmute_inner);
         ui.column(Flex::column(), |ui| {
             // 0: outer unmuted
             ui.add(MuteProbe(0));
-            // 1 & 2: cumulative mute via ui.look(ui.current_look().mute(...)) + ui.mute(...)
+            // 1 & 2: cumulative mute via ui.look + ui.mute; ui.look preserves enclosing
+            // mutes on plain SEALED_CONST_LOOK unless .unmuted() opts out (WT-seal R5).
             ui.look(ui.current_look().mute(outer_mute), |ui| {
                 ui.add(MuteProbe(1));
                 ui.mute(Mute::AMBIENT, |ui| {
-                    let look = if seal_inner {
-                        Look::sealed(&SEALED_FEEL).mute(ui.current_look().muted())
-                    } else {
-                        ui.current_look()
+                    let look = match (seal_inner, unmute_inner) {
+                        (true, false) => SEALED_CONST_LOOK,
+                        (true, true) => SEALED_CONST_LOOK.unmuted().mute(Mute::MOTION),
+                        (false, true) => ui.current_look().unmuted(),
+                        (false, false) => ui.current_look(),
                     };
                     ui.look(look, |ui| {
                         ui.add(MuteProbe(2));
@@ -1063,7 +1069,11 @@ impl Component for MuteScreen {
     }
 }
 
-fn make_mute_window(outer_mute: Mute, seal_inner: bool) -> (Phases, StateId<MuteModel>) {
+fn make_mute_window(
+    outer_mute: Mute,
+    seal_inner: bool,
+    unmute_inner: bool,
+) -> (Phases, StateId<MuteModel>) {
     let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
     unrooted.set_viewport(200, 200, 1.0);
     let (themes, st) = {
@@ -1072,6 +1082,7 @@ fn make_mute_window(outer_mute: Mute, seal_inner: bool) -> (Phases, StateId<Mute
         let st = lease.insert_state(|cx| MuteModel {
             outer_mute: cx.local(outer_mute),
             seal_inner: cx.local(seal_inner),
+            unmute_inner: cx.local(unmute_inner),
         });
         (themes, st)
     };
@@ -1106,7 +1117,7 @@ fn mute_flags_accumulate_propagate_through_themed_and_match_fresh() {
     assert!(m.intersects(Mute::ALL));
     assert!(!m.intersects(Mute::AMBIENT));
 
-    let (mut live, st) = make_mute_window(Mute::EFFECTS, false);
+    let (mut live, st) = make_mute_window(Mute::EFFECTS, false, false);
     assert_eq!(
         read_mutes(&live),
         vec![
@@ -1117,25 +1128,39 @@ fn mute_flags_accumulate_propagate_through_themed_and_match_fresh() {
         ]
     );
 
-    // Mutate incrementally through multiple mute + seal combinations and compare against fresh.
+    // Mutate incrementally through mute + seal + unmuted combinations and compare against fresh.
     let mut delta = FrameDelta::with_capacity(DELTA);
-    for (outer_mute, seal_inner) in [
-        (Mute::EFFECTS | Mute::MOTION, true),
-        (Mute::NONE, true),
-        (Mute::ALL, false),
-        (Mute::MOTION, false),
+    for (outer_mute, seal_inner, unmute_inner, expected_inner_mute) in [
+        (
+            Mute::EFFECTS | Mute::MOTION,
+            true,
+            false,
+            Mute::EFFECTS | Mute::AMBIENT | Mute::MOTION,
+        ),
+        (Mute::EFFECTS, true, true, Mute::MOTION),
+        (Mute::EFFECTS, false, true, Mute::NONE),
+        (Mute::NONE, true, false, Mute::AMBIENT),
+        (Mute::ALL, false, false, Mute::ALL),
+        (Mute::MOTION, false, false, Mute::MOTION | Mute::AMBIENT),
     ] {
         live.lease().update(st, |m, marks| {
             m.outer_mute.set(marks, outer_mute);
             m.seal_inner.set(marks, seal_inner);
+            m.unmute_inner.set(marks, unmute_inner);
         });
         live.frame(false, &mut delta);
         delta.reset();
-        let (fresh, _) = make_mute_window(outer_mute, seal_inner);
+        let got = read_mutes(&live);
         assert_eq!(
-            read_mutes(&live),
+            got[2],
+            (expected_inner_mute, seal_inner),
+            "inner mute mismatch for outer={outer_mute:?}, seal={seal_inner}, unmute={unmute_inner}"
+        );
+        let (fresh, _) = make_mute_window(outer_mute, seal_inner, unmute_inner);
+        assert_eq!(
+            got,
             read_mutes(&fresh),
-            "incremental == fresh for outer_mute={outer_mute:?}, seal_inner={seal_inner}"
+            "incremental == fresh for outer_mute={outer_mute:?}, seal_inner={seal_inner}, unmute={unmute_inner}"
         );
     }
 
@@ -1144,4 +1169,312 @@ fn mute_flags_accumulate_propagate_through_themed_and_match_fresh() {
     let sealed_with_mute = base.with_scope_of(SEALED_CONST_LOOK);
     assert!(sealed_with_mute.is_sealed());
     assert_eq!(sealed_with_mute.muted(), Mute::EFFECTS);
+}
+
+#[test]
+fn fixed_chrome_pair_respects_slot_capacity_and_deduplicates() {
+    let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
+    let mut lease = unrooted.lease();
+    let themes = probe::THEME.install(&mut lease);
+    let d1 = themes.add_scheme(&mut lease, DARK_2_SCHEME);
+    let d2 = themes.add_scheme(&mut lease, PAIR_DARK_SCHEME);
+    let d3 = themes.add_scheme(&mut lease, PINNED_DARK_SCHEME);
+    let d4 = themes.add_scheme(
+        &mut lease,
+        probe::SCHEME
+            .derive("dark4")
+            .with(Token::Bg, Srgb::hex(0x0c_0e_12)),
+    );
+    let d5 = themes.add_scheme(
+        &mut lease,
+        probe::SCHEME
+            .derive("dark5")
+            .with(Token::Bg, Srgb::hex(0x09_0b_0e)),
+    );
+    let l1 = themes.add_scheme(&mut lease, LIGHT_1_SCHEME);
+    let l2 = themes.add_scheme(&mut lease, LIGHT_2_SCHEME);
+    let l3 = themes.add_scheme(&mut lease, PAIR_LIGHT_SCHEME);
+
+    // 4 fixed chrome pairs fit below APP_SLOTS (512 - 106 = 406 >= 4 * 88 = 352; 5 * 88 = 440 > 406).
+    let p1 = themes
+        .fixed_chrome_pair(&mut lease, d1, l1)
+        .expect("pair 1");
+    let p2 = themes
+        .fixed_chrome_pair(&mut lease, d2, l2)
+        .expect("pair 2");
+    let p3 = themes
+        .fixed_chrome_pair(&mut lease, d3, l3)
+        .expect("pair 3");
+    let p4 = themes
+        .fixed_chrome_pair(&mut lease, d4, l1)
+        .expect("pair 4");
+    assert!(
+        themes.fixed_chrome_pair(&mut lease, d5, l2).is_none(),
+        "5th chrome pair exceeds APP_SLOTS"
+    );
+    // Existing pairs still deduplicate to their allocated blocks even when full.
+    assert_eq!(themes.fixed_chrome_pair(&mut lease, d1, l1), Some(p1));
+    assert_eq!(themes.fixed_chrome_pair(&mut lease, d2, l2), Some(p2));
+    assert_eq!(themes.fixed_chrome_pair(&mut lease, d3, l3), Some(p3));
+    assert_eq!(themes.fixed_chrome_pair(&mut lease, d4, l1), Some(p4));
+}
+
+#[test]
+fn palette_switch_leaves_chrome_pair_untouched() {
+    let PairFixture {
+        mut phases,
+        themes,
+        pair_block,
+        pinned_block,
+        mut palette,
+        mut delta,
+        ..
+    } = setup_pair_fixture();
+
+    let alt_pal = probe::PALETTE
+        .derive("alt-pal")
+        .with(Token::Accent, Srgb::hex(0x00_aa_88));
+    let alt_id = themes.add_palette(&mut phases.lease(), alt_pal);
+    let before = phases.visits();
+    assert!(themes.set_palette(&mut phases.lease(), alt_id));
+    assert!(phases.frame(false, &mut delta).shown);
+    assert_eq!(phases.visits().since(before), Visits::default());
+    assert!(
+        !touches_block(&delta, pair_block),
+        "palette switch must leave chrome pair untouched"
+    );
+    assert!(
+        !touches_block(&delta, pinned_block),
+        "palette switch must leave pinned chrome untouched"
+    );
+    apply_palette(&mut palette, &delta);
+    assert_eq!(
+        block_slice(&palette, pair_block),
+        PAIR_DARK_SCHEME.entries()
+    );
+}
+
+fn accent_slice(
+    palette: &[PaletteEntry],
+    block: kui_widgets::theme::AccentBlock,
+) -> &[PaletteEntry] {
+    let base = usize::from(block.base());
+    &palette[base..base + kui_widgets::theme::ACCENT_TOKENS]
+}
+
+fn touches_accent(delta: &FrameDelta, block: kui_widgets::theme::AccentBlock) -> bool {
+    let base = u32::from(block.base());
+    let end = base + kui_widgets::theme::ACCENT_TOKENS as u32;
+    delta.palette_writes().iter().any(|w| {
+        let w_end = w.first + delta.palette_entries(w).len() as u32;
+        w.first < end && w_end > base
+    })
+}
+
+#[test]
+fn fixed_accent_pair_follows_mode_polarity_and_palette_with_zero_lanes() {
+    let alt_pal = probe::PALETTE
+        .derive("emerald-accent")
+        .with_dark(Token::Accent, Srgb::hex(0x22_cc_77))
+        .with_light(Token::Accent, Srgb::hex(0x0a_77_44));
+    let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
+    unrooted.set_viewport(240, 240, 1.0);
+    let (themes, dark2, light1, light2, alt_id, follow_acc, pinned_acc) = {
+        let mut lease = unrooted.lease();
+        let themes = probe::THEME.install(&mut lease);
+        let dark2 = themes.add_scheme(&mut lease, DARK_2_SCHEME);
+        let light1 = themes.add_scheme(&mut lease, LIGHT_1_SCHEME);
+        let light2 = themes.add_scheme(&mut lease, LIGHT_2_SCHEME);
+        let pair_dark = themes.add_scheme(&mut lease, PAIR_DARK_SCHEME);
+        let pair_light = themes.add_scheme(&mut lease, PAIR_LIGHT_SCHEME);
+        let alt_id = themes.add_palette(&mut lease, alt_pal);
+
+        let follow_acc = themes
+            .fixed_accent_pair(&mut lease, None, pair_dark, pair_light)
+            .expect("mode-following window-palette accent pair");
+        let pinned_acc = themes
+            .fixed_accent_pair(&mut lease, Some(alt_id), pair_dark, pair_light)
+            .expect("mode-following pinned-palette accent pair");
+        assert_eq!(
+            themes.fixed_accent_pair(&mut lease, None, pair_dark, pair_light),
+            Some(follow_acc)
+        );
+        // Degenerate dark == light delegates to fixed_accent.
+        assert_eq!(
+            themes.fixed_accent_pair(&mut lease, Some(alt_id), pair_dark, pair_dark),
+            themes.fixed_accent(&mut lease, Some(alt_id), Some(pair_dark))
+        );
+        (
+            themes, dark2, light1, light2, alt_id, follow_acc, pinned_acc,
+        )
+    };
+    let mut phases = unrooted.root(themes.root(PairScreen {
+        pair_block: ChromeBlock::AMBIENT,
+        pinned_block: ChromeBlock::AMBIENT,
+    }));
+    let mut palette = vec![PaletteEntry { rgba: [0.0; 4] }; 512];
+    let mut delta = FrameDelta::with_capacity(DELTA);
+    phases.frame(true, &mut delta);
+    apply_palette(&mut palette, &delta);
+    delta.reset();
+
+    assert_eq!(
+        accent_slice(&palette, follow_acc),
+        probe::PALETTE.entries(&PAIR_DARK_SCHEME)
+    );
+    assert_eq!(
+        accent_slice(&palette, pinned_acc),
+        alt_pal.entries(&PAIR_DARK_SCHEME)
+    );
+
+    // 1. dark1 -> dark2: polarity unchanged, neither accent pair rewritten.
+    switch_scheme_zero_lanes(&mut phases, themes, dark2, &mut palette, &mut delta);
+    assert!(!touches_accent(&delta, follow_acc));
+    assert!(!touches_accent(&delta, pinned_acc));
+    delta.reset();
+
+    // 2. dark2 -> light1: polarity flips, BOTH accent pairs solve under PAIR_LIGHT_SCHEME.
+    switch_scheme_zero_lanes(&mut phases, themes, light1, &mut palette, &mut delta);
+    assert!(touches_accent(&delta, follow_acc));
+    assert!(touches_accent(&delta, pinned_acc));
+    delta.reset();
+    assert_eq!(
+        accent_slice(&palette, follow_acc),
+        probe::PALETTE.entries(&PAIR_LIGHT_SCHEME)
+    );
+    assert_eq!(
+        accent_slice(&palette, pinned_acc),
+        alt_pal.entries(&PAIR_LIGHT_SCHEME)
+    );
+
+    // 3. light1 -> light2: polarity unchanged, neither accent pair rewritten.
+    switch_scheme_zero_lanes(&mut phases, themes, light2, &mut palette, &mut delta);
+    assert!(!touches_accent(&delta, follow_acc));
+    assert!(!touches_accent(&delta, pinned_acc));
+    delta.reset();
+
+    // 4. Palette switch while light: follow_acc rewrites to alt_pal under PAIR_LIGHT_SCHEME,
+    //    pinned_acc stays untouched, 0 lanes run.
+    let before = phases.visits();
+    assert!(themes.set_palette(&mut phases.lease(), alt_id));
+    assert!(phases.frame(false, &mut delta).shown);
+    assert_eq!(phases.visits().since(before), Visits::default());
+    assert!(touches_accent(&delta, follow_acc));
+    assert!(!touches_accent(&delta, pinned_acc));
+    apply_palette(&mut palette, &delta);
+    assert_eq!(
+        accent_slice(&palette, follow_acc),
+        alt_pal.entries(&PAIR_LIGHT_SCHEME)
+    );
+}
+
+#[test]
+fn mixed_sealed_pinned_and_live_sequence_matches_fresh_records() {
+    state! {
+        struct MixedModel {
+            muted: Local<Mute>,
+        }
+    }
+    #[derive(PartialEq)]
+    struct MixedScreen {
+        st: StateId<MixedModel>,
+        sealed_look: Look,
+    }
+    impl Component for MixedScreen {
+        fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+            let muted = *rd.local(&rd.state(self.st).muted);
+            ui.mute(muted, |ui| {
+                ui.column(Flex::column().gap(6.0), |ui| {
+                    ui.add(Button::new(()));
+                    ui.add(Button::new(()).recipe(&INST_KEY_A));
+                    ui.look(self.sealed_look, |ui| {
+                        ui.add(Button::new(()));
+                        ui.add(Button::new(()).primary());
+                    });
+                });
+            });
+        }
+    }
+
+    let snapshot = |phases: &mut Phases| {
+        let mut d = FrameDelta::with_capacity(DELTA);
+        phases.frame(true, &mut d);
+        let segs: Vec<(u32, Vec<u8>)> = d
+            .segments()
+            .iter()
+            .map(|s| {
+                let bytes = d
+                    .runs_of(s)
+                    .iter()
+                    .flat_map(|r| d.run_bytes(r).to_vec())
+                    .collect();
+                (s.id.index(), bytes)
+            })
+            .collect();
+        let pal: Vec<(u32, Vec<PaletteEntry>)> = d
+            .palette_writes()
+            .iter()
+            .map(|w| (w.first, d.palette_entries(w).to_vec()))
+            .collect();
+        (segs, pal)
+    };
+
+    let build = |use_alt_feel: bool, use_light: bool, muted: Mute| {
+        let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
+        unrooted.set_viewport(240, 240, 1.0);
+        let (themes, alt_feel, light_id, st, sealed_look) = {
+            let mut lease = unrooted.lease();
+            let base_scheme = if use_light {
+                LIGHT_1_SCHEME
+            } else {
+                probe::SCHEME
+            };
+            let base_feel: &'static Feel = if use_alt_feel {
+                &ALT_FEEL
+            } else {
+                &probe::FEEL
+            };
+            let themes =
+                kui_widgets::Theme::new(base_scheme, probe::PALETTE, base_feel).install(&mut lease);
+            let alt_feel = themes.add_feel(&mut lease, &ALT_FEEL);
+            let light_id = themes.add_scheme(&mut lease, LIGHT_1_SCHEME);
+            let pair_d = themes.add_scheme(&mut lease, PAIR_DARK_SCHEME);
+            let pair_l = themes.add_scheme(&mut lease, PAIR_LIGHT_SCHEME);
+            let pair_chrome = themes
+                .fixed_chrome_pair(&mut lease, pair_d, pair_l)
+                .expect("pair chrome");
+            let pair_accent = themes
+                .fixed_accent_pair(&mut lease, None, pair_d, pair_l)
+                .expect("pair accent");
+            let sealed_look = SEALED_CONST_LOOK
+                .with_chrome(pair_chrome)
+                .with_accent(pair_accent);
+            let st = lease.insert_state(|cx| MixedModel {
+                muted: cx.local(muted),
+            });
+            (themes, alt_feel, light_id, st, sealed_look)
+        };
+        let mut phases = unrooted.root(themes.root(MixedScreen { st, sealed_look }));
+        let mut delta = FrameDelta::with_capacity(DELTA);
+        phases.frame(true, &mut delta);
+        (phases, themes, alt_feel, light_id, st)
+    };
+
+    let (mut inc, themes, alt_feel, light_id, st) = build(false, false, Mute::NONE);
+    let mut delta = FrameDelta::with_capacity(DELTA);
+
+    // Step 1: feel switch + polarity flip + mute toggle incrementally.
+    assert!(themes.set_feel(&mut inc.lease(), alt_feel));
+    assert!(themes.set_scheme(&mut inc.lease(), light_id));
+    inc.lease()
+        .update(st, |m, marks| m.muted.set(marks, Mute::EFFECTS));
+    inc.frame(false, &mut delta);
+    delta.reset();
+
+    let (mut fresh, _, _, _, _) = build(true, true, Mute::EFFECTS);
+    assert_eq!(
+        snapshot(&mut inc),
+        snapshot(&mut fresh),
+        "mixed sealed/pinned/live incremental != fresh after feel+polarity+mute"
+    );
 }

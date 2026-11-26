@@ -341,12 +341,15 @@ impl<C: Click> Button<C> {
         self
     }
 
-    /// Pin this button's key recipe, overriding both its subtree and window
-    /// feel (inheritance chain step 1: instance > subtree > app).
+    /// Pin this button's key recipe (for the key body itself; the focus ring
+    /// still reads [`Part::FocusRing`] from the look), overriding both its
+    /// subtree and window feel (inheritance chain step 1: instance > subtree >
+    /// app).
     ///
-    /// Measure reads `recipe.layout` and Paint reads `recipe` directly with
-    /// zero scope cell reads, so feel switches on the window or subtree mark
-    /// no lane on this button.
+    /// Pinning replaces every [`Finish`] on this button (combining `.primary()`
+    /// with `.recipe(&R)` uses `R` directly). Measure reads `recipe.layout` and
+    /// Paint reads `recipe` directly with zero scope cell reads, so feel
+    /// switches on the window or subtree mark no lane on this button.
     ///
     /// # Panics
     ///
@@ -362,6 +365,7 @@ impl<C: Click> Button<C> {
     }
 
     /// The per-instance recipe pinned via [`Self::recipe`], if any.
+    #[doc(hidden)]
     #[must_use]
     pub const fn pinned_recipe(&self) -> Option<&'static Recipe> {
         match self.recipe {
