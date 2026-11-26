@@ -357,6 +357,7 @@ impl SlotTable {
                     bearing,
                 } => {
                     state.retain(id);
+                    state.mark_shown(id);
                     self.stats.resident += 1;
                     let gpu =
                         SlotEntry::new(location, size, bearing, generation, SlotFormat::Coverage);
@@ -480,6 +481,7 @@ impl SlotTable {
                     bearing,
                     ..
                 } => {
+                    state.mark_shown(slot.entry);
                     // A landing after its apply, or one an earlier apply's
                     // records show, changes pixels outside this delta's
                     // segments.
@@ -1005,5 +1007,49 @@ mod tests {
             .map(late_bucket)
             .collect();
         assert_eq!(buckets, [0, 1, 2, 2, 3, 3, 4, 4, 5, 5]);
+    }
+
+    #[test]
+    fn slot_table_survives_clock_eviction_and_generation_wrap_after_reset() {
+        // Heap fits exactly 2 blocks of 16 bytes (32 B).
+        let atlas = Mutex::new(state(32));
+        let mut table = SlotTable::new(&atlas);
+        let id1 = fill(&atlas, 1);
+        let id2 = fill(&atlas, 2);
+        // Pin key 1 at u8::MAX generation; leave key 2 unpinned.
+        step(
+            &mut table,
+            &delta(&[(0, u8::MAX, 1)], DeltaFlags::default()),
+            &atlas,
+        );
+        table.write(&mut Writes::default());
+        assert_eq!(atlas.lock().unwrap().refs(id1), 1);
+        assert_eq!(atlas.lock().unwrap().refs(id2), 0);
+        // Filling key 3 evicts unpinned key 2, keeping pinned slot 0 intact.
+        let id3 = fill(&atlas, 3);
+        assert_eq!(table.entry(0).1, id1);
+        assert_eq!(table.entry(0).0.generation(), u8::MAX);
+        // SLOTS_RESET clears generation u8::MAX safely and unpins key 1;
+        // reassigning slot 0 at generation 1 to evicted key 2 queues a fresh
+        // first use with SlotEntry::EMPTY (gen 0) until it lands.
+        let mut reset_delta = delta(&[(0, 1, 2)], DeltaFlags::SLOTS_RESET);
+        reset_delta
+            .assign_slot(SlotRef::new(1, 1).unwrap(), key(3))
+            .unwrap();
+        step(&mut table, &reset_delta, &atlas);
+        table.write(&mut Writes::default());
+        assert_eq!(
+            table.entry(0).0,
+            SlotEntry::EMPTY,
+            "evicted key draws gen 0 until landed"
+        );
+        assert_eq!(table.entry(1).1, id3);
+        assert_eq!(table.stats().pending, 1);
+        // Filling key 2 evicts now-unpinned key 1, and key 2 lands at gen 1.
+        fill(&atlas, 2);
+        assert_eq!(step(&mut table, &FrameDelta::new(), &atlas), 1);
+        assert_eq!(table.entry(0).0.generation(), 1);
+        assert_eq!(table.stats().pending, 0);
+        assert_eq!(atlas.lock().unwrap().stats().evicted, 2);
     }
 }
