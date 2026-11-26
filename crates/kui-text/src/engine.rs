@@ -39,13 +39,10 @@ use crate::numeric::table::NumericTables;
 use crate::numeric::{NumericFace, NumericKey};
 use crate::prewarm::{FontSpec, PREWARM_SAMPLE, TemplateKey, template_glyphs_of};
 use crate::raster::{FaceKey, RasterFont};
-use crate::separators::guard_paragraph_separators;
 use crate::shape_cache::{ShapeCache, Slot};
 use crate::style::{TextShaping, TextStyle};
-use crate::text_buffer::{
-    PLACEHOLDER_METRICS, caret_x_in_line, push_caret_stops, text_style_to_attrs,
-};
-use crate::{PositionedGlyph, ShapedText, TextBuffer, TextKey};
+use crate::text_buffer::{PLACEHOLDER_METRICS, text_style_to_attrs};
+use crate::{ShapedText, TextBuffer, TextKey};
 
 /// Entries a shape cache holds, until the cache is bounded by bytes.
 pub(crate) const SHAPE_CACHE_CAPACITY: NonZeroU16 =
@@ -621,27 +618,6 @@ impl TextEngine {
     /// `0..declared`.
     pub(crate) fn declared_ids(&self) -> impl ExactSizeIterator<Item = StyleId> + use<> {
         (0..self.declared).map(|index| StyleId::at(index as u16))
-    }
-
-    /// Caret x offsets of `text` at each grapheme boundary, start and end
-    /// included, read from `shaped` (`text`'s shape): no shaping. They
-    /// follow the painted glyphs of the first line, letter spacing
-    /// included. For a shape cut short with an ellipsis, the stops past the
-    /// cut are the ellipsis's. Allocates only for text holding a paragraph
-    /// separator.
-    pub fn caret_stops(&self, shaped: &ShapedText, text: &str, out: &mut Vec<f32>) {
-        out.clear();
-        let guarded = guard_paragraph_separators(text, true);
-        let line = shaped.glyph_runs.first();
-        push_caret_stops(text, out, |byte_index| {
-            line.map_or(0.0, |run| {
-                caret_x_in_line(
-                    run.glyphs.iter().map(PositionedGlyph::layout),
-                    &guarded,
-                    byte_index,
-                )
-            })
-        });
     }
 
     /// The families this engine's styles and shapes named that no face
@@ -1356,6 +1332,7 @@ pub(crate) mod tests {
         let mut engine = TextEngine::new(&library);
         let mut fonts = library.font_system();
         let mut stops = Vec::new();
+        let mut bytes = Vec::new();
         for (text, style) in [
             ("e\u{301}b caret", TextStyle::default()),
             ("ab\u{2029}cd", TextStyle::default().max_lines(1)),
@@ -1364,12 +1341,15 @@ pub(crate) mod tests {
         ] {
             let shaped = Arc::clone(engine.shape_style(text, &style, None, 1.0));
             let before = (shapes(&engine), TextCounters::this_thread());
-            engine.caret_stops(&shaped, text, &mut stops);
+            shaped.caret_stops(text, &mut stops, &mut bytes);
             assert_eq!(shapes(&engine), before.0, "{text:?}");
             assert_eq!(
                 TextCounters::this_thread().since(before.1),
                 TextCounters::default()
             );
+            assert_eq!(bytes.len(), stops.len(), "{text:?}");
+            assert_eq!(bytes.first().copied(), Some(0));
+            assert_eq!(bytes.last().copied(), Some(text.len() as u32));
             let buffer = TextBuffer::new(&mut fonts, text, &style, None).caret_offsets(text);
             assert_eq!(stops, buffer, "{text:?}: the buffer's own stops");
         }
@@ -1378,10 +1358,10 @@ pub(crate) mod tests {
         let text = "caret 12";
         let plain = Arc::clone(engine.shape_style(text, &TextStyle::default(), None, 1.0));
         let mut untracked = Vec::new();
-        engine.caret_stops(&plain, text, &mut untracked);
+        plain.caret_stops(text, &mut untracked, &mut bytes);
         let tracked = TextStyle::default().letter_spacing(0.75);
         let tracked = Arc::clone(engine.shape_style(text, &tracked, None, 1.0));
-        engine.caret_stops(&tracked, text, &mut stops);
+        tracked.caret_stops(text, &mut stops, &mut bytes);
         assert_eq!((stops.len(), untracked.len()), (9, 9));
         for (index, (ours, plain)) in stops.iter().zip(&untracked).enumerate() {
             let expected = plain + 0.75 * index.saturating_sub(1) as f32;
@@ -1399,8 +1379,9 @@ pub(crate) mod tests {
         // A shape of other text: its first cluster (`é`, two bytes) ends
         // inside the caller's `é`, so the stop takes the cluster's edge.
         let other = Arc::clone(engine.shape_style("\u{e9}a", &TextStyle::default(), None, 1.0));
-        engine.caret_stops(&other, "a\u{e9}b", &mut stops);
+        other.caret_stops("a\u{e9}b", &mut stops, &mut bytes);
         assert_eq!(stops.len(), 4);
+        assert_eq!(bytes, vec![0, 1, 3, 4]);
         assert_eq!(stops[1], stops[0], "byte 1 takes the first cluster's edge");
         assert!(stops[2] > stops[1]);
     }
