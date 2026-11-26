@@ -2075,6 +2075,23 @@ fn incremental_equals_fresh_across_typing_selection_scroll_focus_disable_clear_a
     verify("re-enabled and cleared", &mut inc, &mut mirror, &mut snap);
 }
 
+fn assert_shape_arc(
+    phases: &mut Phases,
+    text: &str,
+    style: StyleId,
+    scale: f32,
+    expected: usize,
+) -> *const kui_text::ShapedText {
+    let engine = phases.text_mut().unwrap();
+    let shaped = engine.shape(text, style, None, scale).unwrap();
+    assert_eq!(
+        Arc::strong_count(shaped),
+        expected,
+        "expected Arc::strong_count == {expected} for {text:?} at scale {scale}"
+    );
+    Arc::as_ptr(shaped)
+}
+
 #[test]
 fn stop_cache_reuses_across_paint_and_non_edit_interactions_and_maps_utf8_in_one_pass() {
     let (mut phases, st, _themes, style, f1, _f2) = setup_form(2.0);
@@ -2093,29 +2110,19 @@ fn stop_cache_reuses_across_paint_and_non_edit_interactions_and_maps_utf8_in_one
         &mut delta,
         &key_tap(NamedKey::Tab, Modifiers::NONE),
     );
-    let base_recomputes = phases
-        .body::<PrimaryFieldBody>(f1)
-        .unwrap()
-        .stop_recomputes();
-    assert_eq!(
-        base_recomputes, 1,
-        "initial non-empty text computed stops once"
-    );
+    let ptr0 = assert_shape_arc(&mut phases, initial, style, 2.0, 2);
 
-    // Typing one char recomputes stops ONCE in event, and Paint reuses them!
+    // Typing one char releases the old cached Arc and pins the newly shaped Arc
+    // once in event, and Paint reuses it with 0 extra shapes.
     type_str(&mut phases, &mut pending, &mut delta, "!");
-    let after_type = phases
-        .body::<PrimaryFieldBody>(f1)
-        .unwrap()
-        .stop_recomputes();
-    assert_eq!(
-        after_type,
-        base_recomputes + 1,
-        "keystroke computes stops once and Paint reuses cached stops"
-    );
+    let cur = primary_text(&mut phases, st);
+    let _ = assert_shape_arc(&mut phases, initial, style, 2.0, 1);
+    let ptr1 = assert_shape_arc(&mut phases, &cur, style, 2.0, 2);
+    assert_ne!(ptr1, ptr0);
 
     // Arrow moves, Home/End, Shift-select, Cmd-A, hover, blur/refocus, and drag
-    // Moves must compute ZERO stop passes!
+    // moves must perform 0 new shapes and keep the exact same Arc pinned.
+    let shapes_before = phases.text().unwrap().shape_invocations();
     let rect = bounds_of(&phases, f1);
     let mid_y = 0.5 * (rect[1] + rect[3]);
     let inside_a = Point::new(rect[0] + 20.0, mid_y);
@@ -2139,17 +2146,10 @@ fn stop_cache_reuses_across_paint_and_non_edit_interactions_and_maps_utf8_in_one
     ] {
         send_inputs(&mut phases, &mut pending, &mut delta, &inputs);
     }
-    assert_eq!(
-        phases
-            .body::<PrimaryFieldBody>(f1)
-            .unwrap()
-            .stop_recomputes(),
-        after_type,
-        "arrows, selection, hover, focus/blur, and drag moves compute 0 stop passes"
-    );
+    assert_eq!(phases.text().unwrap().shape_invocations(), shapes_before);
+    assert_eq!(assert_shape_arc(&mut phases, &cur, style, 2.0, 2), ptr1);
 
     // Click right after combining cluster `e\u{301}` (just before `'x'`):
-    let cur = primary_text(&mut phases, st);
     let mut stops = Vec::new();
     let mut stop_bytes = Vec::new();
     {
@@ -2172,26 +2172,14 @@ fn stop_cache_reuses_across_paint_and_non_edit_interactions_and_maps_utf8_in_one
         primary_sel(&mut phases, st),
         Selection::caret(combining_end_byte)
     );
-    assert_eq!(
-        phases
-            .body::<PrimaryFieldBody>(f1)
-            .unwrap()
-            .stop_recomputes(),
-        after_type,
-        "pointer click on unchanged text computes 0 stop passes"
-    );
+    assert_eq!(phases.text().unwrap().shape_invocations(), shapes_before);
+    assert_eq!(assert_shape_arc(&mut phases, &cur, style, 2.0, 2), ptr1);
 
-    // Scale change invalidates cached stops once.
+    // Scale change releases the 2x cached Arc and pins the 1x cached Arc.
     phases.set_viewport(480, 260, 1.0);
     step_frame(&mut phases, &mut delta, false);
-    assert_eq!(
-        phases
-            .body::<PrimaryFieldBody>(f1)
-            .unwrap()
-            .stop_recomputes(),
-        after_type + 1,
-        "scale change recomputes stops once"
-    );
+    let _ = assert_shape_arc(&mut phases, &cur, style, 2.0, 1);
+    let _ = assert_shape_arc(&mut phases, &cur, style, 1.0, 2);
 }
 
 #[test]
@@ -2523,5 +2511,411 @@ fn planted_stale_body_field_control_fails_incremental_equals_fresh() {
     assert_ne!(
         live_row.params, fresh_row.params,
         "planted stale-body control must diverge from fresh build (140 vs 200)"
+    );
+}
+
+kui_core::state! {
+    struct HeightFieldState {
+        field: FieldState,
+        height: Local<f32>,
+    }
+}
+
+#[derive(PartialEq)]
+struct HeightFieldScreen {
+    st: StateId<HeightFieldState>,
+    style: StyleId,
+}
+
+impl Component for HeightFieldScreen {
+    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        let m = rd.state(self.st);
+        let h = *rd.local(&m.height);
+        ui.sized(SizedBox::fixed(Size::new(140.0, h)), |ui| {
+            ui.add(
+                TextField::of(self.st, |s| &s.field, |s| &mut s.field, self.style)
+                    .placeholder("Height test")
+                    .width(140.0),
+            );
+        });
+    }
+}
+
+fn build_height_field(
+    text: &str,
+    sel: Selection,
+    scroll_x: f32,
+    height: f32,
+    focused: bool,
+) -> (
+    Phases,
+    StateId<HeightFieldState>,
+    NodeId,
+    OracleMirror,
+    FrameDelta,
+) {
+    let (cfg, style) = text_config();
+    let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
+    unrooted.set_viewport(480, 200, 2.0);
+    let (themes, st) = {
+        let mut lease = unrooted.lease();
+        let themes = THEME.install(&mut lease);
+        let st = lease.insert_state(|cx| HeightFieldState {
+            field: FieldState::new(cx),
+            height: cx.local(height),
+        });
+        lease.update(st, |m, marks| {
+            m.field.edit(marks, |v| {
+                let _ = v.set_text(text);
+                let _ = v.apply(kui_text::edit::Edit::SetSelection {
+                    anchor: sel.anchor,
+                    head: sel.head,
+                });
+                v.set_scroll_x(scroll_x);
+            });
+        });
+        (themes, st)
+    };
+    let mut phases = unrooted.root(themes.root(HeightFieldScreen { st, style }));
+    let mut delta = FrameDelta::with_capacity(CAP);
+    let mut mirror = OracleMirror::new(&library());
+    step_frame(&mut phases, &mut delta, true);
+    mirror.apply(&delta);
+    let node = nodes_of::<TextFieldBody<FieldLens<HeightFieldState>>>(&phases)[0];
+    if focused {
+        let mut pending = Pending::new();
+        send_inputs(
+            &mut phases,
+            &mut pending,
+            &mut delta,
+            &key_tap(NamedKey::Tab, Modifiers::NONE),
+        );
+        mirror.apply(&delta);
+    }
+    step_frame(&mut phases, &mut delta, true);
+    mirror.apply(&delta);
+    (phases, st, node, mirror, delta)
+}
+
+#[test]
+fn degenerate_zero_inner_height_emits_no_inner_records_and_recovers_to_fresh() {
+    let (mut inc, st, node, mut mirror, _d0) =
+        build_height_field("", Selection::caret(0), 0.0, 36.0, false);
+    let mut delta = FrameDelta::with_capacity(CAP);
+    let mut pending = Pending::new();
+
+    send_inputs(
+        &mut inc,
+        &mut pending,
+        &mut delta,
+        &key_tap(NamedKey::Tab, Modifiers::NONE),
+    );
+    type_str(
+        &mut inc,
+        &mut pending,
+        &mut delta,
+        "Order-0123456789-ABCDEFGHIJKLMNOPQRSTUV",
+    );
+    let scrolled_before = {
+        let lease = inc.lease();
+        lease.state(st).unwrap().field.shown_scroll(&lease)
+    };
+    assert!(
+        scrolled_before > 0.0,
+        "precondition: long scrolled text must have shown_scroll > 0 (got {scrolled_before})"
+    );
+
+    // Collapse height to insets.top + insets.bottom while keeping width > insets.left + insets.right.
+    let bay_insets = kui_widgets::probe::FEEL
+        .recipe(Part::Bay, Finish::Neutral)
+        .layout
+        .insets;
+    let collapsed_h = bay_insets.top + bay_insets.bottom;
+    inc.lease().update(st, |m, marks| {
+        m.height.set(marks, collapsed_h);
+    });
+    step_frame(&mut inc, &mut delta, false);
+    mirror.apply(&delta);
+    assert_eq!(inc.recheck_paint(), []);
+
+    let rect_collapsed = inc.rect(node).unwrap();
+    assert!(
+        rect_collapsed[2] > bay_insets.left + bay_insets.right,
+        "width stays non-degenerate ({}) while height collapses ({})",
+        rect_collapsed[2],
+        rect_collapsed[3]
+    );
+    let shown_collapsed = {
+        let lease = inc.lease();
+        lease.state(st).unwrap().field.shown_scroll(&lease)
+    };
+    assert_eq!(
+        shown_collapsed, 0.0,
+        "collapsed zero-inner-height field must clamp shown_scroll to 0.0"
+    );
+
+    let inner_row = inc.nodes().node(node).unwrap().rows().get(0).unwrap();
+    let mut replay = FrameDelta::with_capacity(CAP);
+    inc.replay(&mut replay);
+    let inner_runs = replay
+        .segments()
+        .iter()
+        .filter(|seg| seg.id.index() == node.index())
+        .flat_map(|seg| replay.runs_of(seg))
+        .filter(|run| run.row == inner_row.index())
+        .count();
+    assert_eq!(
+        inner_runs, 0,
+        "collapsed zero-inner-height field must emit zero runs on its inner scroll row"
+    );
+
+    // Restore height to 36pt and verify incremental matches a fresh build bit-for-bit.
+    inc.lease().update(st, |m, marks| {
+        m.height.set(marks, 36.0);
+    });
+    step_frame(&mut inc, &mut delta, false);
+    mirror.apply(&delta);
+    assert_eq!(inc.recheck_paint(), []);
+    let (cur_text, cur_sel, cur_scroll, cur_focused) = {
+        let lease = inc.lease();
+        let st_ref = lease.state(st).unwrap();
+        let val = st_ref.field.get(&lease);
+        assert!(
+            st_ref.field.shown_scroll(&lease) > 0.0,
+            "restoring height restores non-zero horizontal scroll"
+        );
+        (
+            val.text().to_owned(),
+            val.selection(),
+            val.scroll_x(),
+            inc.focused() == Some(node),
+        )
+    };
+    let mut full_inc = FrameDelta::with_capacity(CAP);
+    step_frame(&mut inc, &mut full_inc, true);
+    mirror.apply(&full_inc);
+    let inc_snap = snap_field(&inc, &full_inc, &mirror, node);
+
+    let (fresh, _, f_node, f_mirror, f_delta) =
+        build_height_field(&cur_text, cur_sel, cur_scroll, 36.0, cur_focused);
+    let fresh_snap = snap_field(&fresh, &f_delta, &f_mirror, f_node);
+    assert_eq!(
+        inc_snap, fresh_snap,
+        "restoring height from zero inner height must match a fresh build"
+    );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "two live TextFields mounted against the same FieldState")]
+fn double_mounted_field_state_panics_in_debug() {
+    #[derive(PartialEq)]
+    struct DoubleStateScreen {
+        st: StateId<FieldState>,
+        style: StyleId,
+    }
+    impl Component for DoubleStateScreen {
+        fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+            ui.column(Flex::column().gap(8.0), |ui| {
+                ui.add(TextField::new(self.st, self.style).width(140.0));
+                ui.add(TextField::new(self.st, self.style).width(220.0));
+            });
+        }
+    }
+
+    let (cfg, style) = text_config();
+    let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
+    unrooted.set_viewport(320, 160, 1.0);
+    let (themes, st) = {
+        let mut lease = unrooted.lease();
+        let themes = THEME.install(&mut lease);
+        let st = lease.insert_state(FieldState::new);
+        (themes, st)
+    };
+    let mut phases = unrooted.root(themes.root(DoubleStateScreen { st, style }));
+    let mut delta = FrameDelta::with_capacity(CAP);
+    phases.frame(true, &mut delta);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "two live TextFields mounted against the same FieldState")]
+fn double_mounted_field_lens_panics_in_debug() {
+    kui_core::state! {
+        struct SharedForm {
+            only: FieldState,
+        }
+    }
+    #[derive(PartialEq)]
+    struct DoubleLensScreen {
+        st: StateId<SharedForm>,
+        style: StyleId,
+    }
+    impl Component for DoubleLensScreen {
+        fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+            ui.column(Flex::column().gap(8.0), |ui| {
+                ui.add(TextField::of(
+                    self.st,
+                    |s| &s.only,
+                    |s| &mut s.only,
+                    self.style,
+                ));
+                ui.add(TextField::of(
+                    self.st,
+                    |s| &s.only,
+                    |s| &mut s.only,
+                    self.style,
+                ));
+            });
+        }
+    }
+
+    let (cfg, style) = text_config();
+    let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
+    unrooted.set_viewport(320, 160, 1.0);
+    let (themes, st) = {
+        let mut lease = unrooted.lease();
+        let themes = THEME.install(&mut lease);
+        let st = lease.insert_state(|cx| SharedForm {
+            only: FieldState::new(cx),
+        });
+        (themes, st)
+    };
+    let mut phases = unrooted.root(themes.root(DoubleLensScreen { st, style }));
+    let mut delta = FrameDelta::with_capacity(CAP);
+    phases.frame(true, &mut delta);
+}
+
+#[test]
+fn unmounted_field_state_remounts_cleanly_on_new_node_and_rebind_releases_old_state() {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Mode {
+        SlotA,
+        SlotB,
+        NoneMounted,
+        ReboundOnly,
+        ReboundAndSecond,
+    }
+    kui_core::state! {
+        struct SwapState {
+            mode: Local<Mode>,
+        }
+    }
+    #[derive(PartialEq)]
+    struct SwapScreen {
+        mode: StateId<SwapState>,
+        field_a: StateId<FieldState>,
+        field_b: StateId<FieldState>,
+        style: StyleId,
+    }
+    impl Component for SwapScreen {
+        fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+            let mode = *rd.local(&rd.state(self.mode).mode);
+            ui.column(Flex::column().gap(8.0), |ui| match mode {
+                Mode::SlotA => {
+                    ui.key(1)
+                        .add(TextField::new(self.field_a, self.style).width(140.0));
+                }
+                Mode::NoneMounted => {}
+                Mode::SlotB | Mode::ReboundOnly | Mode::ReboundAndSecond => {
+                    // One call site + key(2) so SlotB -> ReboundOnly rebinds the
+                    // exact same mounted node in place from field_a to field_b.
+                    let primary = if mode == Mode::SlotB {
+                        self.field_a
+                    } else {
+                        self.field_b
+                    };
+                    ui.key(2)
+                        .add(TextField::new(primary, self.style).width(180.0));
+                    if mode == Mode::ReboundAndSecond {
+                        // Mount a second live node on field_a while key(2) stays
+                        // live on field_b — succeeds only because rebind released field_a.
+                        ui.key(3)
+                            .add(TextField::new(self.field_a, self.style).width(140.0));
+                    }
+                }
+            });
+        }
+    }
+
+    let (cfg, style) = text_config();
+    let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
+    unrooted.set_viewport(320, 180, 2.0);
+    let (themes, mode_st, field_a, field_b) = {
+        let mut lease = unrooted.lease();
+        let themes = THEME.install(&mut lease);
+        let mode_st = lease.insert_state(|cx| SwapState {
+            mode: cx.local(Mode::SlotA),
+        });
+        let field_a = lease.insert_state(|cx| FieldState::with_text(cx, "kept"));
+        let field_b = lease.insert_state(|cx| FieldState::with_text(cx, "other"));
+        (themes, mode_st, field_a, field_b)
+    };
+    let mut phases = unrooted.root(themes.root(SwapScreen {
+        mode: mode_st,
+        field_a,
+        field_b,
+        style,
+    }));
+    let mut delta = FrameDelta::with_capacity(CAP);
+
+    // 1. Mount under key(1).
+    step_frame(&mut phases, &mut delta, true);
+    let initial_nodes = nodes_of::<TextFieldBody<StateId<FieldState>>>(&phases);
+    assert_eq!(initial_nodes.len(), 1);
+    let first_node = initial_nodes[0];
+
+    // 2. Same-frame unmount(key 1) + mount(key 2) reusing field_a must pass.
+    phases
+        .lease()
+        .update(mode_st, |m, marks| m.mode.set(marks, Mode::SlotB));
+    step_frame(&mut phases, &mut delta, false);
+    assert_eq!(phases.recheck_paint(), []);
+    let swapped_nodes = nodes_of::<TextFieldBody<StateId<FieldState>>>(&phases);
+    assert_eq!(swapped_nodes.len(), 1);
+    assert_ne!(
+        swapped_nodes[0], first_node,
+        "keyed swap must mount a distinct node after unmounting key(1)"
+    );
+    {
+        let lease = phases.lease();
+        assert_eq!(lease.state(field_a).unwrap().text(&lease), "kept");
+    }
+
+    // 3. Unmount completely, then remount on key(2) in a later frame.
+    phases
+        .lease()
+        .update(mode_st, |m, marks| m.mode.set(marks, Mode::NoneMounted));
+    step_frame(&mut phases, &mut delta, false);
+    assert!(nodes_of::<TextFieldBody<StateId<FieldState>>>(&phases).is_empty());
+
+    phases
+        .lease()
+        .update(mode_st, |m, marks| m.mode.set(marks, Mode::SlotB));
+    step_frame(&mut phases, &mut delta, false);
+    let node_b2 = nodes_of::<TextFieldBody<StateId<FieldState>>>(&phases)[0];
+
+    // 4. Rebind key(2) in place from field_a to field_b, then mount key(3) on
+    //    field_a while key(2) remains live — succeeds only because rebind
+    //    released field_a's guard.
+    phases
+        .lease()
+        .update(mode_st, |m, marks| m.mode.set(marks, Mode::ReboundOnly));
+    step_frame(&mut phases, &mut delta, false);
+    assert_eq!(phases.recheck_paint(), []);
+    assert_eq!(
+        nodes_of::<TextFieldBody<StateId<FieldState>>>(&phases),
+        vec![node_b2],
+        "rebind keeps the same mounted node"
+    );
+
+    phases.lease().update(mode_st, |m, marks| {
+        m.mode.set(marks, Mode::ReboundAndSecond);
+    });
+    step_frame(&mut phases, &mut delta, false);
+    assert_eq!(phases.recheck_paint(), []);
+    assert_eq!(
+        nodes_of::<TextFieldBody<StateId<FieldState>>>(&phases).len(),
+        2
     );
 }

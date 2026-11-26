@@ -41,6 +41,8 @@
 use std::fmt;
 use std::marker::PhantomData;
 use std::sync::Arc;
+#[cfg(debug_assertions)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use kui_core::cells::Local;
 use kui_core::input::{
@@ -312,14 +314,27 @@ impl Default for FieldPlacement {
     }
 }
 
+/// Debug-only RAII guard held by [`TextFieldBody`] while mounted against a
+/// [`FieldState`], decrementing its live-mount counter on unmount or rebind.
+#[cfg(debug_assertions)]
+struct MountGuard(Arc<AtomicUsize>);
+
+#[cfg(debug_assertions)]
+impl Drop for MountGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 kui_core::state! {
     /// Window-scoped editing state for one [`TextField`].
     ///
     /// One [`FieldState`] belongs to one mounted [`TextField`]: mounting two
     /// fields against the same state overwrites each other's layout and scroll
-    /// cells. Embed directly inside an app's `state!` struct (nested `state!`
-    /// structs are `Tracked`) so multi-field forms can read, validate, and
-    /// clear fields in actions, or insert standalone with
+    /// cells (enforced by a `debug_assert!` when a second live field places
+    /// against the same state). Embed directly inside an app's `state!` struct
+    /// (nested `state!` structs are `Tracked`) so multi-field forms can read,
+    /// validate, and clear fields in actions, or insert standalone with
     /// `lease.insert_state(FieldState::new)`.
     pub struct FieldState {
         /// Text, selection, and requested horizontal scroll offset.
@@ -330,6 +345,10 @@ kui_core::state! {
         /// Effective clamped horizontal scroll offset written by `Paint` and
         /// read solely by `Props`.
         shown_scroll: Local<f32>,
+        /// Debug-only live-mount counter catching two simultaneously mounted
+        /// `TextField`s sharing one `FieldState` (`0` bytes in release).
+        #[cfg(debug_assertions)]
+        mount_slot: Local<Arc<std::sync::atomic::AtomicUsize>>,
     }
 }
 
@@ -341,6 +360,8 @@ impl FieldState {
             value: cx.local(FieldValue::new()),
             placement: cx.local(FieldPlacement::default()),
             shown_scroll: cx.local(0.0),
+            #[cfg(debug_assertions)]
+            mount_slot: cx.local(Arc::new(AtomicUsize::new(0))),
         }
     }
 
@@ -351,6 +372,8 @@ impl FieldState {
             value: cx.local(FieldValue::with_text(text)),
             placement: cx.local(FieldPlacement::default()),
             shown_scroll: cx.local(0.0),
+            #[cfg(debug_assertions)]
+            mount_slot: cx.local(Arc::new(AtomicUsize::new(0))),
         }
     }
 
@@ -362,6 +385,8 @@ impl FieldState {
             value: cx.local(FieldValue::with_capacity(capacity)),
             placement: cx.local(FieldPlacement::default()),
             shown_scroll: cx.local(0.0),
+            #[cfg(debug_assertions)]
+            mount_slot: cx.local(Arc::new(AtomicUsize::new(0))),
         }
     }
 
@@ -771,6 +796,8 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Widget
             taken: false,
             stops_cache: CaretStopCache::new(),
             scratch_text: String::new(),
+            #[cfg(debug_assertions)]
+            mount_guard: None,
             marker: PhantomData,
         }
     }
@@ -789,6 +816,7 @@ struct CaretStopCache {
     monotone: bool,
     stops: Vec<f32>,
     bytes: Vec<u32>,
+    #[cfg(test)]
     recomputes: u64,
 }
 
@@ -801,6 +829,7 @@ impl CaretStopCache {
             monotone: true,
             stops: Vec::new(),
             bytes: Vec::new(),
+            #[cfg(test)]
             recomputes: 0,
         }
     }
@@ -879,7 +908,10 @@ impl CaretStopCache {
         self.text_w = text_w;
         self.line_h = line_h;
         self.of = Some((shaped_arc, scale_bits));
-        self.recomputes = self.recomputes.wrapping_add(1);
+        #[cfg(test)]
+        {
+            self.recomputes = self.recomputes.wrapping_add(1);
+        }
         (text_w, line_h)
     }
 
@@ -959,6 +991,10 @@ pub struct TextFieldBody<Src, OnChg = (), OnSub = ()> {
     /// Reusable text scratch for disjoint borrow of state & `TextEngine` in
     /// `event` (allocates at most on growth, `0` allocs on steady frames).
     scratch_text: String,
+    /// Debug-only guard claiming exclusive mount ownership of the bound
+    /// [`FieldState`], released on unmount or rebind (`0` bytes in release).
+    #[cfg(debug_assertions)]
+    mount_guard: Option<MountGuard>,
     marker: FieldMarker<Src, OnChg, OnSub>,
 }
 
@@ -969,13 +1005,24 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
         self.focused
     }
 
-    /// Diagnostic counter of caret-stop passes computed by this body so far
-    /// (increments once per newly observed `(ShapedText, scale)`, and `0` on
-    /// reused `Paint`, arrow, focus, hover, or drag-move passes).
-    #[doc(hidden)]
-    #[must_use]
-    pub const fn stop_recomputes(&self) -> u64 {
-        self.stops_cache.recomputes
+    #[cfg(debug_assertions)]
+    fn claim_mount(&mut self, slot: &Arc<AtomicUsize>) {
+        if self
+            .mount_guard
+            .as_ref()
+            .is_some_and(|guard| Arc::ptr_eq(&guard.0, slot))
+        {
+            return;
+        }
+        // Release any previous FieldState before claiming the new one (rebind).
+        self.mount_guard = None;
+        let prev = slot.fetch_add(1, Ordering::Relaxed);
+        self.mount_guard = Some(MountGuard(Arc::clone(slot)));
+        debug_assert_eq!(
+            prev, 0,
+            "two live TextFields mounted against the same FieldState: \
+             each mounted TextField must own its own FieldState"
+        );
     }
 
     const fn visual_state(&self, enabled: bool) -> State {
@@ -1305,6 +1352,8 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Body
 
     fn place(&mut self, rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
         let field = rd.widget::<TextField<Src, OnChg, OnSub>>();
+        #[cfg(debug_assertions)]
+        self.claim_mount(rd.local(&field.source.read(rd).mount_slot));
         field.source.set_placement(cx, cx.size(), cx.scale());
     }
 
@@ -1675,5 +1724,54 @@ mod tests {
                 extend: false,
             })
         );
+    }
+
+    #[test]
+    fn caret_stop_cache_reuses_cached_shape_and_recomputes_on_text_or_scale_change() {
+        let library = kui_text::testing::plex_sans();
+        let mut declared = kui_text::DeclaredStyles::new();
+        let style = declared.declare(&kui_text::TextStyle::default().font_size(14.0).max_lines(1));
+        let (mut engine, _) = TextEngine::prepared(&library, &declared);
+        let mut cache = CaretStopCache::new();
+
+        let text = "café über ß e\u{301}x";
+        let (w1, h1) = cache.ensure(&mut engine, text, style, 2.0);
+        assert!(w1 > 0.0 && h1 > 0.0);
+        assert_eq!(
+            cache.recomputes, 1,
+            "initial non-empty ensure computes stops once"
+        );
+
+        // Repeated ensures on the exact same text and scale hit Arc::ptr_eq.
+        let (w2, h2) = cache.ensure(&mut engine, text, style, 2.0);
+        assert_eq!((w2, h2), (w1, h1));
+        assert_eq!(
+            cache.recomputes, 1,
+            "unchanged text and scale must reuse cached stops without recomputing"
+        );
+
+        // Editing text invalidates cache once, then subsequent ensures reuse it.
+        let edited = "café über ß e\u{301}x!";
+        let (w3, _) = cache.ensure(&mut engine, edited, style, 2.0);
+        assert!(w3 > w1);
+        assert_eq!(cache.recomputes, 2, "edited text recomputes stops once");
+        let _ = cache.ensure(&mut engine, edited, style, 2.0);
+        assert_eq!(
+            cache.recomputes, 2,
+            "subsequent ensure on edited text reuses cached stops"
+        );
+
+        // Scale change invalidates cache once.
+        let _ = cache.ensure(&mut engine, edited, style, 1.0);
+        assert_eq!(cache.recomputes, 3, "scale change recomputes stops once");
+        let _ = cache.ensure(&mut engine, edited, style, 1.0);
+        assert_eq!(cache.recomputes, 3);
+
+        // Clearing to empty resets stops without counting as a shaped pass.
+        let (w_empty, _) = cache.ensure(&mut engine, "", style, 1.0);
+        assert_eq!(w_empty, 0.0);
+        assert_eq!(cache.recomputes, 3);
+        assert_eq!(cache.stops, vec![0.0]);
+        assert_eq!(cache.bytes, vec![0]);
     }
 }
