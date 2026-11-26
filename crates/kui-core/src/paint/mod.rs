@@ -1013,7 +1013,10 @@ impl Painter {
         }
         if !planted!(self, CutoffNeverFires)
             && stored_len == len
-            && self.store.get(stored, stored_len) == self.scratch.blocks.as_slice()
+            && blocks_equal(
+                self.store.get(stored, stored_len),
+                self.scratch.blocks.as_slice(),
+            )
         {
             #[cfg(test)]
             {
@@ -1125,7 +1128,11 @@ impl Painter {
         if entries.is_empty() {
             return Ok(());
         }
-        if self.palette.len() < end as usize {
+        let grew = self.palette.len() < end as usize;
+        if !grew && palette_equal(&self.palette[start as usize..end as usize], entries) {
+            return Ok(());
+        }
+        if grew {
             self.palette.resize(end as usize, PaletteEntry::default());
         }
         self.palette[start as usize..end as usize].copy_from_slice(entries);
@@ -1485,11 +1492,175 @@ impl Painter {
     pub(crate) fn recheck(&mut self, id: NodeId) -> bool {
         let equal = match self.entry(id) {
             Some(dir) if dir.paints => {
-                self.store.get(dir.chunk, dir.len) == self.scratch.blocks.as_slice()
+                let stored = self.store.get(dir.chunk, dir.len);
+                let scratch = self.scratch.blocks.as_slice();
+                stored.len() == scratch.len() && blocks_equal(stored, scratch)
             }
             _ => self.scratch.is_empty(),
         };
         self.scratch.clear();
         equal
+    }
+}
+
+/// Byte-equal comparison of two equal-length `Block` slices.
+///
+/// Small widget chrome segments (`< 16` blocks) stay inline as a 1-block loop
+/// so differing segments exit on their first changed block with zero call
+/// overhead. Larger segments (`>= 16` blocks, e.g. chart chunks) dispatch to
+/// [`blocks_equal_simd`], keeping `cut_off` small enough to inline cleanly.
+#[allow(clippy::inline_always)]
+#[inline(always)]
+fn blocks_equal(a: &[Block], b: &[Block]) -> bool {
+    debug_assert_eq!(a.len(), b.len());
+    if a.len() >= 16 {
+        return blocks_equal_simd(a, b);
+    }
+    a == b
+}
+
+/// 64-byte (four-block) XOR-OR SIMD comparison for larger segments (`>= 16`
+/// blocks), auto-vectorized into aligned 128-bit SIMD comparisons (~5
+/// instructions per 16-byte block on Apple Silicon) without out-of-line `bcmp`
+/// alignment overhead.
+#[inline(never)]
+fn blocks_equal_simd(a: &[Block], b: &[Block]) -> bool {
+    debug_assert_eq!(a.len(), b.len());
+    let mut ac = a.chunks_exact(4);
+    let mut bc = b.chunks_exact(4);
+    for (ax, bx) in (&mut ac).zip(&mut bc) {
+        let mut diff = [0_u32; 4];
+        for i in 0..4 {
+            diff[0] |= ax[i].0[0] ^ bx[i].0[0];
+            diff[1] |= ax[i].0[1] ^ bx[i].0[1];
+            diff[2] |= ax[i].0[2] ^ bx[i].0[2];
+            diff[3] |= ax[i].0[3] ^ bx[i].0[3];
+        }
+        if (diff[0] | diff[1] | diff[2] | diff[3]) != 0 {
+            return false;
+        }
+    }
+    ac.remainder() == bc.remainder()
+}
+
+/// Bit-exact comparison of two equal-length `PaletteEntry` slices.
+///
+/// Compares inline in 16-byte (`[u32; 4]`) strides so differing scheme switches
+/// exit immediately without paying out-of-line `bcmp` call overhead.
+#[inline]
+fn palette_equal(a: &[PaletteEntry], b: &[PaletteEntry]) -> bool {
+    debug_assert_eq!(a.len(), b.len());
+    let a = bytemuck::cast_slice::<PaletteEntry, [u32; 4]>(a);
+    let b = bytemuck::cast_slice::<PaletteEntry, [u32; 4]>(b);
+    a.iter().zip(b).all(|(x, y)| x == y)
+}
+
+#[cfg(test)]
+mod palette_dedup_tests {
+    use super::*;
+    use kui_records::DeltaCapacity;
+
+    const CAP: DeltaCapacity = DeltaCapacity {
+        arena_bytes: 16 << 10,
+        segments: 16,
+        runs: 16,
+        edits: 16,
+        ids: 64,
+    };
+
+    #[test]
+    fn equal_palette_write_emits_empty_incremental_delta_but_full_still_emits() {
+        let table = NodeTable::new();
+        let mut painter = Painter::new(16);
+        let mut delta = FrameDelta::with_capacity(CAP);
+
+        let a = PaletteEntry {
+            rgba: [0.25, 0.5, 0.75, 1.0],
+        };
+        let b = PaletteEntry {
+            rgba: [1.0, 0.0, 0.0, 1.0],
+        };
+        let c = PaletteEntry {
+            rgba: [0.0, 1.0, 0.0, 1.0],
+        };
+
+        // First write grows palette and emits an incremental write.
+        painter.set_palette(0, &[a, b]).expect("initial write");
+        assert!(painter.has_pending());
+        assert!(painter.publish(&mut delta, false, &table, &[], 1.0, None));
+        assert_eq!(delta.palette_writes().len(), 1);
+        assert_eq!(delta.palette_entries(&delta.palette_writes()[0]), &[a, b]);
+        delta.reset();
+
+        // Redundant equal write (full range and subrange) skips dirtying and emits nothing.
+        painter.set_palette(0, &[a, b]).expect("equal full");
+        painter.set_palette(1, &[b]).expect("equal subrange");
+        assert!(!painter.has_pending());
+        assert!(!painter.publish(&mut delta, false, &table, &[], 1.0, None));
+        assert!(delta.palette_writes().is_empty());
+
+        // Writing default entries past the current length still marks dirty so the
+        // renderer grows its palette buffer.
+        painter
+            .set_palette(2, &[PaletteEntry::default()])
+            .expect("grow with default");
+        assert!(painter.has_pending());
+        assert!(painter.publish(&mut delta, false, &table, &[], 1.0, None));
+        assert_eq!(delta.palette_writes().len(), 1);
+        assert_eq!(
+            (
+                delta.palette_writes()[0].first,
+                delta.palette_writes()[0].count
+            ),
+            (2, 1)
+        );
+        delta.reset();
+
+        // Repeating that default write at an already-allocated slot skips.
+        painter
+            .set_palette(2, &[PaletteEntry::default()])
+            .expect("equal default");
+        assert!(!painter.has_pending());
+        assert!(!painter.publish(&mut delta, false, &table, &[], 1.0, None));
+
+        // Unequal write emits normally.
+        painter.set_palette(1, &[c]).expect("changed slot");
+        assert!(painter.has_pending());
+        assert!(painter.publish(&mut delta, false, &table, &[], 1.0, None));
+        assert_eq!(delta.palette_writes().len(), 1);
+        assert_eq!(delta.palette_entries(&delta.palette_writes()[0]), &[c]);
+        delta.reset();
+
+        // Full resync always emits the whole palette even when palette_dirty is None.
+        assert!(!painter.has_pending());
+        assert!(painter.publish(&mut delta, true, &table, &[], 1.0, None));
+        assert_eq!(delta.palette_writes().len(), 1);
+        assert_eq!(
+            delta.palette_entries(&delta.palette_writes()[0]),
+            &[a, c, PaletteEntry::default()]
+        );
+    }
+
+    #[test]
+    fn blocks_equal_matches_exact_bytes_across_small_and_large_segments() {
+        for len in [0_usize, 1, 3, 7, 15, 16, 17, 32, 64] {
+            let a: Vec<Block> = (0..len)
+                .map(|i| Block([i as u32, i as u32 ^ 0x5a5a, 0xdead_beef, !i as u32]))
+                .collect();
+            let mut b = a.clone();
+            assert!(blocks_equal(&a, &b), "len={len} equal");
+            for pos in [0, len / 2, len.saturating_sub(1)] {
+                if pos < len {
+                    for lane in 0..4 {
+                        b[pos].0[lane] ^= 1;
+                        assert!(
+                            !blocks_equal(&a, &b),
+                            "len={len} pos={pos} lane={lane} must differ"
+                        );
+                        b[pos].0[lane] ^= 1;
+                    }
+                }
+            }
+        }
     }
 }

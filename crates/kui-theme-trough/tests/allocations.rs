@@ -99,16 +99,25 @@ fn warm_trough_frames_and_theme_switches_allocate_nothing() {
     assert!(!idle_frame.shown);
     delta.reset();
 
-    // 2. Warm scheme switches (CERAMIC_FIELD -> MACHINED_DARK -> DARK_TITANIUM -> CERAMIC_FIELD):
-    //    0 allocs, 0 lanes run.
-    for scheme in [machined, titanium, SchemeId::INSTALLED] {
+    // 2. Warm scheme switches (CERAMIC_FIELD -> MACHINED_DARK -> DARK_TITANIUM -> CERAMIC_FIELD
+    //    -> DARK_TITANIUM -> CERAMIC_FIELD): 0 allocs, 0 lanes run.
+    //    MACHINED_DARK and DARK_TITANIUM share byte-identical chrome palette entries, so
+    //    switching directly between them skips the redundant incremental palette upload
+    //    (`!frame.shown`), while switching across light <-> dark emits (`frame.shown`).
+    for (scheme, expect_shown) in [
+        (machined, true),
+        (titanium, false),
+        (SchemeId::INSTALLED, true),
+        (titanium, true),
+        (SchemeId::INSTALLED, true),
+    ] {
         let before = phases.visits();
         let (allocs, frame) = allocations(|| {
             assert!(themes.set_scheme(&mut phases.lease(), scheme));
             phases.frame(false, &mut delta)
         });
         assert_eq!(allocs, 0, "warm scheme switch allocated {allocs}");
-        assert!(frame.shown);
+        assert_eq!(frame.shown, expect_shown);
         assert_eq!(phases.visits().since(before), Visits::default());
         delta.reset();
     }

@@ -18,7 +18,19 @@ pub const MAX_NUM_BYTES: usize = 48;
 /// Maximum decimal places formatted by [`Num::fixed`] and its siblings.
 const MAX_DECIMALS: u8 = 9;
 
-/// Powers of ten up to `10^MAX_DECIMALS`, as `u128` and `f64`.
+/// Powers of ten up to `10^MAX_DECIMALS`, as `u64`, `u128` and `f64`.
+const POW10_U64: [u64; 10] = [
+    1,
+    10,
+    100,
+    1_000,
+    10_000,
+    100_000,
+    1_000_000,
+    10_000_000,
+    100_000_000,
+    1_000_000_000,
+];
 const POW10_U128: [u128; 10] = [
     1,
     10,
@@ -31,6 +43,19 @@ const POW10_U128: [u128; 10] = [
     100_000_000,
     1_000_000_000,
 ];
+/// Two-digit ASCII lookup table (`"00"`..`"99"`) for emitting pairs of decimal
+/// digits per division on the `u64` fast path.
+const TWO_DIGITS: &[u8; 200] = b"\
+00010203040506070809\
+10111213141516171819\
+20212223242526272829\
+30313233343536373839\
+40414243444546474849\
+50515253545556575859\
+60616263646566676869\
+70717273747576777879\
+80818283848586878889\
+90919293949596979899";
 const POW10_F64: [f64; 10] = [
     1.0,
     10.0,
@@ -356,7 +381,139 @@ const fn placeholder() -> NumBuf {
 
 /// Format `scaled = |value| * 10^decimals` into a [`NumBuf`] without
 /// allocating.
+///
+/// Uses a `u64` two-digit-table fast path whenever `scaled <= u64::MAX` (all
+/// practical values) so aarch64 avoids per-digit `u128` division libcalls,
+/// keeping `u128` as a cold fallback for values above `u64::MAX`.
+#[inline]
 fn format_scaled(scaled: u128, decimals: u8, sign: Sign, grouped: bool, percent: bool) -> NumBuf {
+    if let Ok(v) = u64::try_from(scaled) {
+        format_scaled_u64(v, decimals, sign, grouped, percent)
+    } else {
+        format_scaled_u128(scaled, decimals, sign, grouped, percent)
+    }
+}
+
+/// Fast `u64` path for [`format_scaled`] emitting two digits per step from
+/// [`TWO_DIGITS`] (and three digits per comma group when `grouped`).
+fn format_scaled_u64(
+    scaled: u64,
+    decimals: u8,
+    sign: Sign,
+    grouped: bool,
+    percent: bool,
+) -> NumBuf {
+    let (mut int_part, mut frac_part) = if decimals == 0 {
+        (scaled, 0)
+    } else {
+        let scale = POW10_U64[usize::from(decimals)];
+        (scaled / scale, scaled % scale)
+    };
+
+    // Build right-to-left in a scratch array, then copy forward into `NumBuf`.
+    let mut rev = [0_u8; MAX_NUM_BYTES];
+    let mut pos = MAX_NUM_BYTES;
+
+    if percent {
+        pos -= 1;
+        rev[pos] = b'%';
+    }
+    if decimals > 0 {
+        let mut rem = decimals;
+        while rem >= 2 {
+            let pair = ((frac_part % 100) as usize) * 2;
+            frac_part /= 100;
+            pos -= 2;
+            rev[pos] = TWO_DIGITS[pair];
+            rev[pos + 1] = TWO_DIGITS[pair + 1];
+            rem -= 2;
+        }
+        if rem == 1 {
+            pos -= 1;
+            rev[pos] = b'0' + (frac_part % 10) as u8;
+        }
+        pos -= 1;
+        rev[pos] = b'.';
+    }
+    if int_part == 0 {
+        pos -= 1;
+        rev[pos] = b'0';
+    } else if !grouped {
+        while int_part >= 100 {
+            let pair = ((int_part % 100) as usize) * 2;
+            int_part /= 100;
+            pos -= 2;
+            rev[pos] = TWO_DIGITS[pair];
+            rev[pos + 1] = TWO_DIGITS[pair + 1];
+        }
+        if int_part >= 10 {
+            let pair = (int_part as usize) * 2;
+            pos -= 2;
+            rev[pos] = TWO_DIGITS[pair];
+            rev[pos + 1] = TWO_DIGITS[pair + 1];
+        } else {
+            pos -= 1;
+            rev[pos] = b'0' + int_part as u8;
+        }
+    } else {
+        while int_part >= 1_000 {
+            let chunk = (int_part % 1_000) as usize;
+            int_part /= 1_000;
+            let lo = (chunk % 100) * 2;
+            pos -= 4;
+            rev[pos] = b',';
+            rev[pos + 1] = b'0' + (chunk / 100) as u8;
+            rev[pos + 2] = TWO_DIGITS[lo];
+            rev[pos + 3] = TWO_DIGITS[lo + 1];
+        }
+        if int_part >= 100 {
+            let chunk = int_part as usize;
+            let lo = (chunk % 100) * 2;
+            pos -= 3;
+            rev[pos] = b'0' + (chunk / 100) as u8;
+            rev[pos + 1] = TWO_DIGITS[lo];
+            rev[pos + 2] = TWO_DIGITS[lo + 1];
+        } else if int_part >= 10 {
+            let pair = (int_part as usize) * 2;
+            pos -= 2;
+            rev[pos] = TWO_DIGITS[pair];
+            rev[pos + 1] = TWO_DIGITS[pair + 1];
+        } else {
+            pos -= 1;
+            rev[pos] = b'0' + int_part as u8;
+        }
+    }
+    match sign {
+        Sign::None => {}
+        Sign::Minus => {
+            pos -= 1;
+            rev[pos] = b'-';
+        }
+        Sign::Plus => {
+            pos -= 1;
+            rev[pos] = b'+';
+        }
+    }
+
+    let len = MAX_NUM_BYTES - pos;
+    let mut bytes = [0_u8; MAX_NUM_BYTES];
+    bytes[..len].copy_from_slice(&rev[pos..]);
+    NumBuf {
+        bytes,
+        len: len as u8,
+    }
+}
+
+/// Cold `u128` fallback for [`format_scaled`] when `scaled > u64::MAX`.
+#[cold]
+#[inline(never)]
+fn format_scaled_u128(
+    scaled: u128,
+    decimals: u8,
+    sign: Sign,
+    grouped: bool,
+    percent: bool,
+) -> NumBuf {
     let scale = POW10_U128[usize::from(decimals)];
     let mut int_part = scaled / scale;
     let mut frac_part = scaled % scale;
@@ -496,5 +653,96 @@ mod tests {
         assert_eq!(NumBuf::from_ascii(b"(12.34)").unwrap().as_str(), "(12.34)");
         assert!(NumBuf::from_ascii(&[b'0'; MAX_NUM_BYTES + 1]).is_none());
         assert!(NumBuf::from_ascii("€10".as_bytes()).is_none());
+    }
+
+    #[test]
+    fn u64_fast_path_matches_u128_reference_across_edge_cases() {
+        let u64_samples: &[u64] = &[
+            0,
+            1,
+            7,
+            9,
+            10,
+            19,
+            42,
+            99,
+            100,
+            105,
+            999,
+            1_000,
+            1_001,
+            9_999,
+            10_000,
+            12_345,
+            99_999,
+            100_000,
+            999_999,
+            1_000_000,
+            12_345_678,
+            123_456_789,
+            1_234_567_890,
+            9_999_999_999,
+            i64::MAX as u64,
+            u64::MAX - 1,
+            u64::MAX,
+        ];
+        for &v in u64_samples {
+            for decimals in 0..=MAX_DECIMALS {
+                for sign in [Sign::None, Sign::Minus, Sign::Plus] {
+                    for grouped in [false, true] {
+                        for percent in [false, true] {
+                            let fast = format_scaled_u64(v, decimals, sign, grouped, percent);
+                            let reference =
+                                format_scaled_u128(u128::from(v), decimals, sign, grouped, percent);
+                            assert_eq!(
+                                fast.as_bytes(),
+                                reference.as_bytes(),
+                                "mismatch for v={v} decimals={decimals} grouped={grouped} percent={percent}: fast={:?} ref={:?}",
+                                fast.as_str(),
+                                reference.as_str()
+                            );
+                            let dispatched =
+                                format_scaled(u128::from(v), decimals, sign, grouped, percent);
+                            assert_eq!(dispatched.as_bytes(), reference.as_bytes());
+                        }
+                    }
+                }
+            }
+        }
+
+        // Cover every single entry `00..=99` of `TWO_DIGITS` in ungrouped integer,
+        // grouped integer, and fractional positions.
+        for pair in 0..=99_u64 {
+            for (v, decimals, grouped) in [
+                (100 + pair, 0, false),
+                (1_000 + pair, 0, true),
+                (pair, 2, false),
+            ] {
+                let fast = format_scaled_u64(v, decimals, Sign::None, grouped, false);
+                let reference =
+                    format_scaled_u128(u128::from(v), decimals, Sign::None, grouped, false);
+                assert_eq!(
+                    fast.as_bytes(),
+                    reference.as_bytes(),
+                    "TWO_DIGITS mismatch for pair={pair:02} v={v} decimals={decimals} grouped={grouped}"
+                );
+            }
+        }
+
+        // > u64::MAX boundary takes the cold u128 fallback and formats cleanly.
+        let just_over = u128::from(u64::MAX) + 1;
+        assert_eq!(
+            format_scaled(just_over, 0, Sign::None, false, false).as_str(),
+            "18446744073709551616"
+        );
+        assert_eq!(
+            format_scaled(just_over, 2, Sign::Minus, true, true).as_str(),
+            "-184,467,440,737,095,516.16%"
+        );
+        let huge = 999_999_999_999_999_999_999_999_u128;
+        assert_eq!(
+            format_scaled(huge, 4, Sign::Plus, true, false).as_str(),
+            "+99,999,999,999,999,999,999.9999"
+        );
     }
 }
