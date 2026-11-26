@@ -330,10 +330,11 @@ impl Registry {
 /// ```
 /// use kui_core::phase::{Config, Phases};
 /// use kui_widgets::feel::{Finish, Part, Recipe};
-/// use kui_widgets::probe::{FEEL, PALETTE, THEME};
+/// # use kui_widgets::probe::{FEEL, PALETTE, THEME};
 /// use kui_widgets::theme::Srgb;
 /// use kui_widgets::{Feel, Token};
 ///
+/// // Start from a theme crate's bundle (such as from `kui-theme-rubber`).
 /// static DENSE_KEY: Recipe = *FEEL.recipe(Part::Key, Finish::Neutral);
 /// static DENSE: Feel = FEEL.derive("Dense").with(Part::Key, Finish::Neutral, &DENSE_KEY);
 ///
@@ -730,8 +731,12 @@ impl Themes {
     ///   `Some(s)`, so the accent's ink and translucent tokens are solved
     ///   against the chrome they draw on (an always-dark strip in the
     ///   window's palette: `palette` `None`);
+    /// - under a mode-following [`Self::fixed_chrome_pair`] block, use
+    ///   [`Self::fixed_accent_pair`] so the accent solves against the pair's
+    ///   active dark/light half (or `under: None` to follow the window's
+    ///   chrome);
     /// - a pinned palette under the window's chrome: `under` `None`, so
-    ///   its ink flips with the window's scheme.
+    ///   its row and ink flip with the window's scheme.
     ///
     /// Both `None` is the ambient block. The same pair again gives the
     /// same block. `None` for an id not registered, when no room is left

@@ -122,9 +122,14 @@ const fn dark_titanium_chrome() -> [Srgb; CHROME_TOKENS] {
     c
 }
 
-/// Assemble a complete accent block row with the prototype's `brightness(1.06)`
-/// hover, `brightness(0.94)` press, and dome rim/light/inset tokens.
-const fn primary_accent_row(
+/// Assemble a complete 17-token accent block row with Soft Rubber's
+/// `brightness(1.06)` hover, `brightness(0.94)` press, and dome rim/light/inset
+/// tokens.
+///
+/// Apps creating custom brand palettes can pass dark and light rows built with
+/// this helper to [`Palette::new`] so Primary hover and pressed faces derive
+/// consistently from the brand hue.
+pub const fn accent_row(
     accent: Srgb,
     hi: Srgb,
     lo: Srgb,
@@ -161,7 +166,7 @@ pub const DARK_TITANIUM: Scheme = Scheme::new("Dark Titanium", true, dark_titani
 /// [`Scheme::is_dark`].
 pub const PERSIMMON: Palette = Palette::new(
     "Persimmon",
-    primary_accent_row(
+    accent_row(
         Srgb::hex(0xff_55_1a),
         Srgb::hex(0xff_71_3d),
         Srgb::hex(0xd9_3e_08),
@@ -170,7 +175,7 @@ pub const PERSIMMON: Palette = Palette::new(
         Srgb::rgba(255, 85, 26, 0.82),
         Srgb::hex(0x12_08_04),
     ),
-    primary_accent_row(
+    accent_row(
         Srgb::hex(0xff_4d_00),
         Srgb::hex(0xff_69_26),
         Srgb::hex(0xd4_3e_00),
@@ -397,11 +402,11 @@ const RUBBER_POSITIVE_PRESSED: &[Layer] = &[
         to: Token::PositivePressLo,
     }),
     Layer::Inner(Shade::new(5.0, 6.0, 6.5, Token::ShadowInsetDark)),
-    Layer::Inner(Shade::new(1.5, 1.5, 1.5, Token::PositiveSheen)),
+    Layer::Inner(Shade::new(-3.0, -3.0, 4.0, Token::PositiveSheen)),
 ];
 
 /// Soft Rubber × Smoked Emerald (`Finish::Positive`) key: radius 13, borderless
-/// pillowed chassis with emerald tint and sheen.
+/// pillowed chassis with emerald tint, hover glow, and sheen.
 static RUBBER_POSITIVE: Recipe = Recipe {
     radius: CornerRadii::all(13.0),
     border_w: 1.0,
@@ -427,6 +432,7 @@ static RUBBER_POSITIVE: Recipe = Recipe {
             layers: &[
                 Layer::Outer(Shade::new(6.0, 7.0, 8.0, Token::ShadowDrop)),
                 Layer::Outer(Shade::new(-4.0, -4.0, 5.0, Token::KeyLift)),
+                Layer::Outer(Shade::new(0.0, 0.0, 7.0, Token::SuccessGlow).spread(-5.0)),
                 Layer::Face(Fill::Gradient {
                     angle: 145.0,
                     from: Token::PositiveHoverHi,
@@ -471,11 +477,11 @@ const RUBBER_NEGATIVE_PRESSED: &[Layer] = &[
         to: Token::NegativePressLo,
     }),
     Layer::Inner(Shade::new(5.0, 6.0, 6.5, Token::ShadowInsetDark)),
-    Layer::Inner(Shade::new(1.5, 1.5, 1.5, Token::NegativeSheen)),
+    Layer::Inner(Shade::new(-3.0, -3.0, 4.0, Token::NegativeSheen)),
 ];
 
 /// Soft Rubber × Smoked Crimson (`Finish::Negative`) key: radius 13, borderless
-/// pillowed chassis with crimson tint and sheen.
+/// pillowed chassis with crimson tint, hover glow, and sheen.
 static RUBBER_NEGATIVE: Recipe = Recipe {
     radius: CornerRadii::all(13.0),
     border_w: 1.0,
@@ -501,6 +507,7 @@ static RUBBER_NEGATIVE: Recipe = Recipe {
             layers: &[
                 Layer::Outer(Shade::new(6.0, 7.0, 8.0, Token::ShadowDrop)),
                 Layer::Outer(Shade::new(-4.0, -4.0, 5.0, Token::KeyLift)),
+                Layer::Outer(Shade::new(0.0, 0.0, 7.0, Token::DangerGlow).spread(-5.0)),
                 Layer::Face(Fill::Gradient {
                     angle: 145.0,
                     from: Token::NegativeHoverHi,

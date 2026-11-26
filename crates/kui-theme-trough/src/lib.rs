@@ -80,7 +80,7 @@ const fn ceramic_field_chrome() -> [Srgb; CHROME_TOKENS] {
     c[T::SuccessInk as usize] = Srgb::hex(0xff_ff_ff);
     c[T::SuccessGlow as usize] = success.fade(0.32);
     c[T::SuccessSoft as usize] = success.fade(0.10);
-    let warning = Srgb::hex(0xb5_7e16);
+    let warning = Srgb::rgba(0xb5, 0x7e, 0x16, 1.0);
     c[T::Warning as usize] = warning;
     c[T::WarningGlow as usize] = warning.fade(0.30);
     c[T::WarningSoft as usize] = warning.fade(0.11);
@@ -253,24 +253,28 @@ pub const CERAMIC_FIELD: Scheme = Scheme::new("Ceramic Field", false, ceramic_fi
 /// with [`TROUGH`] in [`THEME_DARK`] without depending on `kui-theme-rubber`.
 pub const MACHINED_DARK: Scheme = Scheme::new("Machined Dark", true, machined_dark_chrome());
 
-/// Helper to assemble a full 17-token accent block row with standard hover/press
-/// brightness shifts and rim/light/inset tokens.
-const fn accent_row(
+/// Assemble a full 17-token accent block row with CNC Trough's `brightness(1.06)`
+/// hover, `brightness(0.94)` press, and Primary rim/light/inset tokens.
+///
+/// Apps creating custom brand palettes can pass dark and light rows built with
+/// this helper to [`Palette::new`] so Primary hover and pressed faces derive
+/// consistently from the brand hue.
+pub const fn accent_row(
     accent: Srgb,
     hi: Srgb,
     lo: Srgb,
-    soft_alpha: f32,
+    soft: Srgb,
     glow: Srgb,
-    ring_alpha: f32,
+    ring: Srgb,
     ink: Srgb,
 ) -> [Srgb; ACCENT_TOKENS] {
     [
         accent,
         hi,
         lo,
-        accent.fade(soft_alpha),
+        soft,
         glow,
-        accent.fade(ring_alpha),
+        ring,
         ink,
         Srgb::UNSET,
         hi.brightness(1.06),
@@ -285,11 +289,31 @@ const fn accent_row(
     ]
 }
 
+const fn faded_accent_row(
+    accent: Srgb,
+    hi: Srgb,
+    lo: Srgb,
+    soft_alpha: f32,
+    glow: Srgb,
+    ring_alpha: f32,
+    ink: Srgb,
+) -> [Srgb; ACCENT_TOKENS] {
+    accent_row(
+        accent,
+        hi,
+        lo,
+        accent.fade(soft_alpha),
+        glow,
+        accent.fade(ring_alpha),
+        ink,
+    )
+}
+
 /// Persimmon (dual dark/light rows; identical to `kui_theme_rubber::PERSIMMON`
 /// without depending on `kui-theme-rubber`).
 pub const PERSIMMON: Palette = Palette::new(
     "Persimmon",
-    accent_row(
+    faded_accent_row(
         Srgb::hex(0xff_55_1a),
         Srgb::hex(0xff_71_3d),
         Srgb::hex(0xd9_3e_08),
@@ -298,7 +322,7 @@ pub const PERSIMMON: Palette = Palette::new(
         0.82,
         Srgb::hex(0x12_08_04),
     ),
-    accent_row(
+    faded_accent_row(
         Srgb::hex(0xff_4d_00),
         Srgb::hex(0xff_69_26),
         Srgb::hex(0xd4_3e_00),
@@ -313,7 +337,7 @@ pub const PERSIMMON: Palette = Palette::new(
 /// schemes; prototype lines 73-81).
 pub const GLACIER: Palette = Palette::new(
     "Glacier",
-    accent_row(
+    faded_accent_row(
         Srgb::hex(0x68_b5_ff),
         Srgb::hex(0x8e_c8_ff),
         Srgb::hex(0x3d_8d_e0),
@@ -322,7 +346,7 @@ pub const GLACIER: Palette = Palette::new(
         0.82,
         Srgb::hex(0x07_13_21),
     ),
-    accent_row(
+    faded_accent_row(
         Srgb::hex(0x22_66_b8),
         Srgb::hex(0x34_7c_d4),
         Srgb::hex(0x17_4c_8f),
@@ -337,7 +361,7 @@ pub const GLACIER: Palette = Palette::new(
 /// prototype lines 82-90).
 pub const PLUM: Palette = Palette::new(
     "Plum",
-    accent_row(
+    faded_accent_row(
         Srgb::hex(0xb2_8c_ff),
         Srgb::hex(0xc8_ab_ff),
         Srgb::hex(0x8b_5c_f6),
@@ -346,7 +370,7 @@ pub const PLUM: Palette = Palette::new(
         0.82,
         Srgb::hex(0x12_09_21),
     ),
-    accent_row(
+    faded_accent_row(
         Srgb::hex(0x6d_4c_d1),
         Srgb::hex(0x83_63_e5),
         Srgb::hex(0x55_35_b5),
@@ -360,9 +384,11 @@ pub const PLUM: Palette = Palette::new(
 /// Cloud (monochrome ceramic on dark schemes, monochrome graphite with ceramic
 /// ink on light schemes; prototype lines 91-99).
 ///
-/// The dark row overrides `PrimaryHovHi`, `PrimaryHovLo`, `PrimaryRim`, and
-/// `PrimaryRimHover` with contrasting tones so hovering a white ceramic Primary
-/// key shifts visibly instead of clamping at `#ffffff`.
+/// The dark row overrides seven Primary tokens relative to [`accent_row`]
+/// (`PrimaryHovHi`, `PrimaryHovLo`, `PrimaryRim`, `PrimaryRimHover`,
+/// `PrimaryRimPress`, `PrimaryLight`, and `PrimaryInset` — contrast overrides
+/// beyond the HTML prototype) so hovering and pressing a white ceramic Primary
+/// key shift visibly instead of clamping at `#ffffff`.
 pub const CLOUD: Palette = Palette::new(
     "Cloud",
     [
@@ -384,7 +410,7 @@ pub const CLOUD: Palette = Palette::new(
         Srgb::white(0.50),
         Srgb::black(0.32),
     ],
-    accent_row(
+    faded_accent_row(
         Srgb::hex(0x22_25_2b),
         Srgb::hex(0x34_39_42),
         Srgb::hex(0x11_13_17),
@@ -399,7 +425,7 @@ pub const CLOUD: Palette = Palette::new(
 /// light schemes; prototype lines 100-108).
 pub const CYAN: Palette = Palette::new(
     "Cyan",
-    accent_row(
+    faded_accent_row(
         Srgb::hex(0x38_bd_f8),
         Srgb::hex(0x67_d2_ff),
         Srgb::hex(0x02_84_c7),
@@ -408,7 +434,7 @@ pub const CYAN: Palette = Palette::new(
         0.82,
         Srgb::hex(0x04_16_21),
     ),
-    accent_row(
+    faded_accent_row(
         Srgb::hex(0x05_78_ad),
         Srgb::hex(0x0e_90_cc),
         Srgb::hex(0x03_5c_86),

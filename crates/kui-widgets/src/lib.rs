@@ -62,11 +62,12 @@
 //! [`Recipe`]s through [`paint_part`], never building a record; its
 //! [`Look`], bound with its props ([`Themed`]), names the scope whose
 //! recipes it reads and the palette blocks its tokens resolve into. A
-//! window installs a [`Theme`] and gives its root the look:
+//! window installs a [`Theme`] from a theme crate (such as
+//! `kui-theme-rubber::THEME`) and gives its root the look:
 //!
 //! ```
 //! use kui_core::phase::{lane, Config, Phases, Rd};
-//! use kui_widgets::probe::THEME;
+//! # use kui_widgets::probe::THEME;
 //! use kui_widgets::{Button, Component, Ui};
 //!
 //! #[derive(PartialEq)]
@@ -78,6 +79,7 @@
 //!     }
 //! }
 //!
+//! // Install a theme crate's bundle (for example `kui_theme_rubber::THEME`).
 //! let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
 //! let themes = THEME.install(&mut unrooted.lease());
 //! let _phases = unrooted.root(themes.root(Form));

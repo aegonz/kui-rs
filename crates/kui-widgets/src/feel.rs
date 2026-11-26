@@ -21,7 +21,8 @@
 //! most records any state of any feel draws for it. A widget reserves its
 //! parts' caps at mount, so a state, finish or feel change never grows a
 //! buffer, and [`Feel::fits`] refuses a feel over a cap. Named feels live in
-//! separate theme crates built on [`Feel::new`].
+//! separate theme crates (such as `kui-theme-rubber` and `kui-theme-trough`)
+//! built on [`Feel::new`].
 
 pub use kui_core::layout::{EdgeInsets, Size};
 use kui_core::node::{RecordReserve, SegmentSpec};
@@ -508,24 +509,26 @@ impl Recipe {
 
 /// A feel: a recipe for each part and finish.
 ///
-/// An app or theme crate builds a feel in a `static` so each recipe and the
-/// feel keep one address (scopes compare them by pointer):
+/// An app derives from a theme crate's feel (such as from `kui-theme-rubber`)
+/// in a `static` so each recipe and the feel keep one address (scopes compare
+/// them by pointer):
 ///
 /// ```
-/// use kui_widgets::feel::{Finish, Part, Recipe};
-/// use kui_widgets::probe;
+/// use kui_widgets::feel::{CornerRadii, Finish, Part, Recipe};
+/// # use kui_widgets::probe::FEEL as BASE;
 /// use kui_widgets::Feel;
 ///
 /// static SQUARE_KEY: Recipe = Recipe {
-///     radius: kui_core::paint::CornerRadii::ZERO,
-///     ..*probe::FEEL.recipe(Part::Key, Finish::Neutral)
+///     radius: CornerRadii::ZERO,
+///     ..*BASE.recipe(Part::Key, Finish::Neutral)
 /// };
-/// static SQUARE: Feel = probe::FEEL.derive("Square").with(Part::Key, Finish::Neutral, &SQUARE_KEY);
+/// static SQUARE: Feel = BASE.derive("Square").with(Part::Key, Finish::Neutral, &SQUARE_KEY);
 /// assert!(SQUARE.fits());
 /// ```
 ///
-/// Its table is private, so a part added later takes the base feel's
-/// recipes and no app's feel stops building.
+/// Its table is private: feels built with [`Feel::derive`] inherit any newly
+/// added part from their base feel without source changes, while theme crates
+/// constructing via [`Feel::new`] supply the complete part table.
 #[derive(Debug)]
 pub struct Feel {
     /// Its name.

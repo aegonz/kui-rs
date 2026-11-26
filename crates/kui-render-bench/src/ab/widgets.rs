@@ -25,10 +25,18 @@
 
 use std::hint::black_box;
 
+use kui_theme_rubber::RUBBER;
 use kui_widgets::ab::{BuilderLoad, ThemeLoad, ThemeStep};
+use kui_widgets::feel::{Feel, Finish, Part};
 
 use super::cells::measure;
 use super::compare::WorkloadRun;
+
+static OVERRIDE: Feel = RUBBER.derive("bench override").with(
+    Part::Key,
+    Finish::Primary,
+    &crate::scenes::widgets::SWITCH_DOME,
+);
 
 /// The theme workloads: name and step.
 const THEMES: [(&str, ThemeStep); 3] = [
@@ -60,7 +68,7 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
         .find(|workload| workload.0 == name)
         .unwrap_or_else(|| panic!("no widgets workload is named {name}"));
     let other = if step == ThemeStep::Override {
-        &crate::scenes::widgets::OVERRIDE
+        &OVERRIDE
     } else {
         &crate::scenes::widgets::SWITCH
     };

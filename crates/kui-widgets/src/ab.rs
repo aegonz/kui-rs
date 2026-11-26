@@ -103,14 +103,17 @@ pub struct ThemeLoad {
 }
 
 impl ThemeLoad {
-    /// The board in a 2,048-pixel square at scale 1, past its first frame.
+    /// The board in a 2,048-pixel square at scale 1 using the neutral `probe`
+    /// theme (for `kui-widgets`'s own tests; `kui-render-bench` passes a real
+    /// theme via [`Self::with_theme`]), past its first frame.
     #[must_use]
     pub fn new(step: ThemeStep) -> Self {
         Self::with_viewport(step, VIEW.0, VIEW.1, 1.0)
     }
 
-    /// The board in a `width` by `height` pixel viewport at `scale` (a
-    /// renderer's target), past its first frame.
+    /// The board in a `width` by `height` pixel viewport at `scale` using the
+    /// neutral `probe` theme (for `kui-widgets`'s own tests), past its first
+    /// frame.
     #[must_use]
     pub fn with_viewport(step: ThemeStep, width: u32, height: u32, scale: f32) -> Self {
         let other = if step == ThemeStep::Override {

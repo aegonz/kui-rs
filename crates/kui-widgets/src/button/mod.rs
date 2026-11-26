@@ -363,16 +363,6 @@ impl<C: Click> Button<C> {
         self.recipe = Some(RecipeRef(recipe));
         self
     }
-
-    /// The per-instance recipe pinned via [`Self::recipe`], if any.
-    #[doc(hidden)]
-    #[must_use]
-    pub const fn pinned_recipe(&self) -> Option<&'static Recipe> {
-        match self.recipe {
-            Some(recipe) => Some(recipe.0),
-            None => None,
-        }
-    }
 }
 
 impl<C: Click> Widget for Button<C> {
