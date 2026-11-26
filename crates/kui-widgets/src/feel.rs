@@ -585,6 +585,7 @@ pub struct Feel {
     /// Its name.
     pub name: &'static str,
     recipes: [[&'static Recipe; FINISHES]; PARTS],
+    fx: [[&'static crate::fx::EffectSet; FINISHES]; PARTS],
     scroll: ScrollMetrics,
 }
 
@@ -604,6 +605,7 @@ impl Feel {
         Self {
             name,
             recipes,
+            fx: [[&crate::fx::EffectSet::NONE; FINISHES]; PARTS],
             scroll,
         }
     }
@@ -613,20 +615,27 @@ impl Feel {
         self.recipes[part as usize][finish as usize]
     }
 
+    /// Part `part`'s cue effect set in finish `finish`.
+    #[must_use]
+    pub const fn effect_set(&self, part: Part, finish: Finish) -> &'static crate::fx::EffectSet {
+        self.fx[part as usize][finish as usize]
+    }
+
     /// Scrollbar geometry metrics for this feel.
     #[must_use]
     pub const fn scroll_metrics(&self) -> ScrollMetrics {
         self.scroll
     }
 
-    /// A feel named `name` with this one's recipes and scrollbar metrics, to
-    /// change with [`Self::with`], [`Self::part`], and
-    /// [`Self::with_scroll_metrics`].
+    /// A feel named `name` with this one's recipes, effects, and scrollbar
+    /// metrics, to change with [`Self::with`], [`Self::part`], [`Self::fx`],
+    /// [`Self::fx_from`], [`Self::no_fx`], and [`Self::with_scroll_metrics`].
     #[must_use]
     pub const fn derive(&self, name: &'static str) -> Self {
         Self {
             name,
             recipes: self.recipes,
+            fx: self.fx,
             scroll: self.scroll,
         }
     }
@@ -652,13 +661,40 @@ impl Feel {
         self
     }
 
+    /// This feel with cue effect set `set` for part `part` in finish `finish`.
+    #[must_use]
+    pub const fn fx(
+        mut self,
+        part: Part,
+        finish: Finish,
+        set: &'static crate::fx::EffectSet,
+    ) -> Self {
+        self.fx[part as usize][finish as usize] = set;
+        self
+    }
+
+    /// This feel with its entire effect table copied from `other`.
+    #[must_use]
+    pub const fn fx_from(mut self, other: &Self) -> Self {
+        self.fx = other.fx;
+        self
+    }
+
+    /// This feel with all cue effects cleared to [`crate::fx::EffectSet::NONE`].
+    #[must_use]
+    pub const fn no_fx(mut self) -> Self {
+        self.fx = [[&crate::fx::EffectSet::NONE; FINISHES]; PARTS];
+        self
+    }
+
     /// Whether every recipe stays within its part's cap
     /// ([`Part::cap`]), a part's finishes share one layout, every ring part
     /// ([`Part::FocusRing`] and [`Part::FieldRing`]) draws rings only, every
     /// transition stays within [`MOTION_MS`], press parameters are finite and
-    /// positive, and scrollbar metrics are finite and positive. A feel that
-    /// does not is refused: a `const` / `static` feel asserted with `fits()`
-    /// does not compile, and [`crate::Theme::install`] stops on an app's.
+    /// positive, every cue effect stays within the `WFX1` budgets, and
+    /// scrollbar metrics are finite and positive. A feel that does not is
+    /// refused: a `const` / `static` feel asserted with `fits()` does not
+    /// compile, and [`crate::Theme::install`] stops on an app's.
     #[must_use]
     pub const fn fits(&self) -> bool {
         if !(self.scroll.thickness.is_finite()
@@ -681,6 +717,7 @@ impl Feel {
                     || !same_layout(recipe.layout, first)
                     || (matches!(part, Part::FocusRing | Part::FieldRing) && !rings_only(recipe))
                     || !recipe_motion_fits(recipe)
+                    || !self.fx[p][f].fits_part(part)
                 {
                     return false;
                 }
@@ -976,6 +1013,9 @@ pub mod fidelity {
 
     /// Whether chassis motion transitions and press scale play (`WM1`).
     pub const MOTION: bool = true;
+
+    /// Whether overlay-band cue effects play (`WFX1`).
+    pub const EFFECTS: bool = true;
 
     /// The token a face fills with.
     pub(crate) const fn face(fill: Fill) -> Token {

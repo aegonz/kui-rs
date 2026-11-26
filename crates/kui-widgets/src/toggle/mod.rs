@@ -21,6 +21,7 @@ use crate::button::Interaction;
 use crate::chassis::{self, ChassisMotion};
 use crate::control::{content_max_width, control_cursor, control_spec, measure_labeled, press_dy};
 use crate::feel::{Finish, Part, PartDraw, Recipe, State, paint_part, paint_part_styled};
+use crate::fx::{EffectSet, FxOverride};
 use crate::kinds;
 use crate::look::{Look, Mute, WidgetInput, WidgetProps};
 use crate::text::Text;
@@ -115,6 +116,8 @@ pub struct Toggle<C = ()> {
     pub finish: Finish,
     /// Whether the toggle takes input.
     pub enabled: bool,
+    /// Per-instance overlay-band effect override (`.fx` / `.fx_also`).
+    fx: FxOverride,
 }
 
 impl<C: OnToggle> Toggle<C> {
@@ -127,6 +130,7 @@ impl<C: OnToggle> Toggle<C> {
             label: None,
             finish: Finish::Neutral,
             enabled: true,
+            fx: FxOverride::Theme,
         }
     }
 
@@ -140,6 +144,7 @@ impl<C: OnToggle> Toggle<C> {
             label: Some((text.into(), style)),
             finish: Finish::Neutral,
             enabled: true,
+            fx: FxOverride::Theme,
         }
     }
 
@@ -167,6 +172,39 @@ impl<C: OnToggle> Toggle<C> {
     #[must_use]
     pub const fn enabled(mut self, enabled: bool) -> Self {
         self.enabled = enabled;
+        self
+    }
+
+    /// Replace the theme feel's [`EffectSet`] for this toggle instance.
+    /// Passing [`EffectSet::NONE`] silences theme effects on this toggle.
+    ///
+    /// # Panics
+    ///
+    /// When any recipe in `set` violates the `WFX1` budgets for [`Part::Key`].
+    #[must_use]
+    pub const fn fx(mut self, set: &'static EffectSet) -> Self {
+        assert!(
+            set.fits_part(Part::Key),
+            "a per-instance toggle EffectSet violates the WFX1 budgets"
+        );
+        self.fx = FxOverride::Replace(set);
+        self
+    }
+
+    /// Overlay non-empty cue entries from `set` on top of the theme feel's
+    /// [`EffectSet`] for this toggle instance (entries in `set` win per cue;
+    /// cues left `None` fall back to the theme feel).
+    ///
+    /// # Panics
+    ///
+    /// When any recipe in `set` violates the `WFX1` budgets for [`Part::Key`].
+    #[must_use]
+    pub const fn fx_also(mut self, set: &'static EffectSet) -> Self {
+        assert!(
+            set.fits_part(Part::Key),
+            "a per-instance toggle EffectSet violates the WFX1 budgets"
+        );
+        self.fx = FxOverride::Overlay(set);
         self
     }
 }
@@ -352,12 +390,13 @@ impl<C: OnToggle> Body for ToggleBody<C> {
         let Some(toggle) = cx.widget::<Toggle<C>>() else {
             return Handled::No;
         };
-        let (look, finish, enabled, checked, on_toggle) = (
+        let (look, finish, enabled, checked, on_toggle, fx) = (
             toggle.look,
             toggle.finish,
             toggle.enabled,
             toggle.checked,
             toggle.on_toggle,
+            toggle.fx,
         );
         let out = chassis::react_with(
             cx,
@@ -368,6 +407,7 @@ impl<C: OnToggle> Body for ToggleBody<C> {
                 target: chassis::ControlTarget::new(look, Part::Key, finish, enabled),
                 pinned: None,
                 checked: Some(checked),
+                fx,
             },
             |i| toggle_state(i, enabled, checked),
         );

@@ -11,14 +11,15 @@ use std::ops::{BitOr, BitOrAssign};
 use std::time::Duration;
 
 use kui_core::anim::{Activity, MotionMode};
-use kui_core::input::Event;
+use kui_core::input::{Event, Point};
 use kui_core::layout::Size;
 use kui_core::node::LaneBits;
 use kui_core::phase::{EventCx, PAINT, PROPS, PaintCx, PropsCx};
 use kui_records::{PropId, RowIndex, RowKind, RowLocal};
 
 use crate::button::{Interaction, Response};
-use crate::feel::{Finish, Motion, Part, Press, Recipe, State, Sweep, Transition, fidelity};
+use crate::feel::{Feel, Finish, Motion, Part, Press, Recipe, State, Sweep, Transition, fidelity};
+use crate::fx::FxOverride;
 use crate::look::{Look, Mute};
 
 /// Paint + Props lane bits.
@@ -93,6 +94,13 @@ impl Cue {
     #[must_use]
     pub const fn bit(self) -> u16 {
         1u16 << (self as u8)
+    }
+
+    /// Whether this cue is one of the application-triggered slots
+    /// (`App0..=App3`).
+    #[must_use]
+    pub const fn is_app(self) -> bool {
+        matches!(self, Self::App0 | Self::App1 | Self::App2 | Self::App3)
     }
 }
 
@@ -213,6 +221,7 @@ pub(crate) struct ChassisMotion {
     last_affine: [[f32; 2]; 3],
     last_opacity: f32,
     initialized: bool,
+    fx_salt: u64,
 }
 
 impl Default for ChassisMotion {
@@ -237,6 +246,7 @@ impl ChassisMotion {
             last_affine: IDENTITY_AFFINE,
             last_opacity: 1.0,
             initialized: false,
+            fx_salt: 0,
         }
     }
 
@@ -433,6 +443,7 @@ pub(crate) struct ReactSpec {
     pub(crate) target: ControlTarget,
     pub(crate) pinned: Option<&'static Recipe>,
     pub(crate) checked: Option<bool>,
+    pub(crate) fx: FxOverride,
 }
 
 /// Shared chassis reaction helper supporting pinned per-instance recipes,
@@ -476,14 +487,14 @@ pub(crate) fn react_with(
     let after_state = visual(*interaction);
     let node = cx.node();
 
-    let (recipe, ring_recipe) = {
+    let (feel, recipe, ring_recipe) = {
         let lease = cx.lease();
         let feel = target.look.try_feel_untracked(lease);
         let recipe = spec
             .pinned
             .or_else(|| feel.map(|f| f.recipe(target.part, target.finish)));
         let ring = feel.map(|f| f.recipe(Part::FocusRing, target.finish));
-        (recipe, ring)
+        (feel, recipe, ring)
     };
 
     let motion_allowed = target.enabled
@@ -548,7 +559,93 @@ pub(crate) fn react_with(
     }
 
     tcx.flush_dirty();
+
+    if !out.cues.is_empty() {
+        play_cue_effects(
+            cx,
+            node,
+            size,
+            event_pointer(event),
+            target,
+            feel,
+            spec.fx,
+            out.cues,
+            &mut motion.fx_salt,
+        );
+    }
+
     out
+}
+
+/// Local pointer position carried by `event`, if any.
+const fn event_pointer(event: &Event<'_>) -> Option<Point> {
+    match *event {
+        Event::Move { at }
+        | Event::Down { at, .. }
+        | Event::Up { at, .. }
+        | Event::Click { at, .. }
+        | Event::DragStart { at, .. }
+        | Event::LongPress { at, .. } => Some(at),
+        _ => None,
+    }
+}
+
+/// Cold overlay-band cue playback: resolves each raised cue untracked through
+/// `.fx` / `.fx_also` / theme `Feel`, enforces `fidelity::EFFECTS`,
+/// `Mute::EFFECTS`, and `MotionMode::Off` (including inside `Look::sealed`),
+/// and emits closed-form records on `(node, slot)` with core-stamped starts.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn play_cue_effects(
+    cx: &mut EventCx<'_>,
+    node: kui_core::node::NodeId,
+    size: Size,
+    pointer: Option<Point>,
+    target: ControlTarget,
+    feel: Option<&'static Feel>,
+    fx: FxOverride,
+    cues: Cues,
+    fx_salt: &mut u64,
+) {
+    if !fidelity::EFFECTS
+        || target.look.muted().contains(Mute::EFFECTS)
+        || cx.lease().motion_mode() == MotionMode::Off
+    {
+        return;
+    }
+
+    let mut cached_row: Option<RowIndex> = None;
+    for cue in Cue::ALL {
+        if !cues.contains(cue) {
+            continue;
+        }
+        let Some(recipe) = fx.resolve(feel, target.part, target.finish, cue) else {
+            continue;
+        };
+        let row = *cached_row.get_or_insert_with(|| {
+            cx.lease()
+                .origin_row(node)
+                .and_then(|p| RowIndex::new(p.index()).ok())
+                .unwrap_or(RowIndex::ZERO)
+        });
+        *fx_salt = fx_salt.wrapping_add(1);
+        let salt = fx_salt.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let lease = cx.lease();
+        let mut band = lease.band();
+        crate::fx::play_recipe(
+            recipe,
+            cue,
+            target.look,
+            node,
+            size,
+            pointer,
+            row,
+            0,
+            salt,
+            |slot, rec| band.play(node, slot, rec),
+        );
+    }
 }
 
 /// Shared state for applying chassis transitions within one [`react_with`] call.

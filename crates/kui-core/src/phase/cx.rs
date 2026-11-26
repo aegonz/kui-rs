@@ -2256,6 +2256,14 @@ impl PropsCx<'_> {
         self.repaint = true;
     }
 
+    /// Read an [`super::Untracked`] state field during `Props` for terminal
+    /// side-effect lookups (such as reading a theme's effect table when playing
+    /// a `cue_on` overlay-band emitter) without recording a cell dependency.
+    #[must_use]
+    pub const fn untracked<'u, T>(&self, field: &'u super::Untracked<T>) -> &'u T {
+        field.get_ref()
+    }
+
     /// The frame's records.
     pub const fn delta(&mut self) -> &mut FrameDelta {
         self.delta

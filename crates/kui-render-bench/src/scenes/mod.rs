@@ -13,6 +13,7 @@ use crate::harness::SceneEntry;
 pub mod board;
 pub mod composite;
 pub mod empty;
+pub mod fx;
 pub mod glyphs;
 pub mod lines;
 pub mod list;
@@ -57,6 +58,7 @@ pub fn all() -> impl Iterator<Item = &'static SceneEntry> {
         .iter()
         .chain(quads_timed::SCENES)
         .chain(composite::SCENES)
+        .chain(fx::SCENES)
 }
 
 /// The scene called `name`.

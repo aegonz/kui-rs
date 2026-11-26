@@ -1,25 +1,202 @@
 //! The key button, and the interaction rules every control shares.
 
+use std::fmt;
 use std::marker::PhantomData;
 
+use kui_core::anim::MotionMode;
+use kui_core::cells::Local;
 use kui_core::input::{Button as PointerButton, CursorIcon, Event, Handled, Key, NamedKey, Point};
 use kui_core::layout::{Align2, Size};
 use kui_core::node::MountSpec;
 use kui_core::phase::{
-    Action, Body, CursorCx, EventCx, Lease, MeasureCx, PaintCx, PropsCx, Rd, lane,
+    Action, Body, CursorCx, EventCx, Lease, MeasureCx, PaintCx, PropsCx, Rd, State as CoreState,
+    StateId, lane,
 };
+use kui_records::RowIndex;
 use kui_text::StyleId;
 
 use crate::chassis::{self, ChassisMotion, Cue, Cues};
 use crate::control::{content_max_width, control_cursor, control_spec, measure_labeled, press_dy};
 use crate::feel::{
-    Finish, Part, PartDraw, Recipe, State, paint_part, paint_part_styled, recipe_motion_fits,
+    Finish, Part, PartDraw, Recipe, State, fidelity, paint_part, paint_part_styled,
+    recipe_motion_fits,
 };
+use crate::fx::{EffectSet, FxOverride};
 use crate::kinds;
 use crate::look::{Look, Mute, RecipeRef, WidgetInput, WidgetProps};
 use crate::text::Text;
 use crate::theme::Token;
 use crate::widget::Widget;
+
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// A `Props`-lane counter watcher carried by [`Button::cue_on`].
+///
+/// Observes a [`Local<V>`] inside `StateId<S>` in `Body::props` and plays an
+/// application cue (`Cue::App0..=Cue::App3`) whenever the value changes,
+/// without re-running Build or Paint.
+pub struct CueWatch<S, V> {
+    state: StateId<S>,
+    selector: fn(&S) -> &Local<V>,
+    cue: Cue,
+}
+
+impl<S, V> Clone for CueWatch<S, V> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<S, V> Copy for CueWatch<S, V> {}
+
+impl<S, V> PartialEq for CueWatch<S, V> {
+    fn eq(&self, other: &Self) -> bool {
+        self.state == other.state
+            && std::ptr::fn_addr_eq(self.selector, other.selector)
+            && self.cue == other.cue
+    }
+}
+
+impl<S, V> Eq for CueWatch<S, V> {}
+
+impl<S, V> fmt::Debug for CueWatch<S, V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CueWatch")
+            .field("state", &self.state)
+            .field("selector", &(self.selector as *const ()))
+            .field("cue", &self.cue)
+            .finish()
+    }
+}
+
+/// Body-side tracking state for [`CueWatch`].
+#[doc(hidden)]
+pub struct CueWatchState<V> {
+    last: Option<V>,
+    size: Size,
+    salt: u64,
+}
+
+impl<V> Default for CueWatchState<V> {
+    fn default() -> Self {
+        Self {
+            last: None,
+            size: Size::ZERO,
+            salt: 0,
+        }
+    }
+}
+
+/// Sealed trait describing a [`Button`]'s optional `Props`-lane cue watcher
+/// (`()` by default, or [`CueWatch<S, V>`] attached with [`Button::cue_on`]).
+pub trait CueTrigger: sealed::Sealed + Copy + PartialEq + Send + 'static {
+    /// Body-side state (`()` for `()`, zero bytes).
+    #[doc(hidden)]
+    type State: Default + Send + 'static;
+
+    /// Record the painted control bounds for local effect anchoring.
+    #[doc(hidden)]
+    fn note_size(state: &mut Self::State, size: Size);
+
+    /// Poll the watched cell in `Props` and emit the configured cue on change.
+    #[doc(hidden)]
+    fn poll(
+        &self,
+        state: &mut Self::State,
+        rd: &Rd<'_, lane::Props>,
+        cx: &mut PropsCx<'_>,
+        look: Look,
+        finish: Finish,
+        fx: FxOverride,
+    );
+}
+
+impl sealed::Sealed for () {}
+
+impl CueTrigger for () {
+    type State = ();
+
+    #[inline]
+    fn note_size(_state: &mut Self::State, _size: Size) {}
+
+    #[inline]
+    fn poll(
+        &self,
+        _state: &mut Self::State,
+        _rd: &Rd<'_, lane::Props>,
+        _cx: &mut PropsCx<'_>,
+        _look: Look,
+        _finish: Finish,
+        _fx: FxOverride,
+    ) {
+    }
+}
+
+impl<S, V> sealed::Sealed for CueWatch<S, V> {}
+
+impl<S, V> CueTrigger for CueWatch<S, V>
+where
+    S: CoreState + 'static,
+    V: Copy + PartialEq + Send + 'static,
+{
+    type State = CueWatchState<V>;
+
+    #[inline]
+    fn note_size(state: &mut Self::State, size: Size) {
+        state.size = size;
+    }
+
+    fn poll(
+        &self,
+        state: &mut Self::State,
+        rd: &Rd<'_, lane::Props>,
+        cx: &mut PropsCx<'_>,
+        look: Look,
+        finish: Finish,
+        fx: FxOverride,
+    ) {
+        let cur = *rd.local((self.selector)(rd.state(self.state)));
+        let Some(prev) = state.last else {
+            state.last = Some(cur);
+            return;
+        };
+        if prev == cur {
+            return;
+        }
+        state.last = Some(cur);
+        state.salt = state.salt.wrapping_add(1);
+        if !fidelity::EFFECTS
+            || look.muted().contains(Mute::EFFECTS)
+            || cx.motion_mode() == MotionMode::Off
+        {
+            return;
+        }
+        let feel = look.try_feel_in_props(rd, cx);
+        let Some(recipe) = fx.resolve(feel, Part::Key, finish, self.cue) else {
+            return;
+        };
+        let row = cx
+            .origin_row()
+            .and_then(|p| RowIndex::new(p.index()).ok())
+            .unwrap_or(RowIndex::ZERO);
+        let salt = state.salt.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let node = cx.node();
+        crate::fx::play_recipe(
+            recipe,
+            self.cue,
+            look,
+            node,
+            state.size,
+            None,
+            row,
+            0,
+            salt,
+            |slot, rec| cx.play_band(slot, rec),
+        );
+    }
+}
 
 /// What a control does when it is activated: an [`Action`] (with no
 /// argument), or nothing (`()`). Data, so the props still compare.
@@ -310,7 +487,7 @@ fn inside(at: Point, size: Size) -> bool {
 /// assert!(submit.label.is_none());
 /// ```
 #[derive(Debug, Clone, PartialEq)]
-pub struct Button<C = ()> {
+pub struct Button<C = (), W = ()> {
     /// What activating it does.
     pub on_click: C,
     /// Optional text label drawn inside the key's padded content box.
@@ -321,9 +498,13 @@ pub struct Button<C = ()> {
     pub enabled: bool,
     /// Optional pinned per-instance recipe overriding subtree and app feels.
     recipe: Option<RecipeRef>,
+    /// Per-instance overlay-band effect override (`.fx` / `.fx_also`).
+    fx: FxOverride,
+    /// Optional `Props`-lane counter watcher installed via [`Self::cue_on`].
+    cue_watch: W,
 }
 
-impl<C: Click> Button<C> {
+impl<C: Click> Button<C, ()> {
     /// A neutral, enabled key that runs `on_click`.
     pub const fn new(on_click: C) -> Self {
         Self {
@@ -332,6 +513,8 @@ impl<C: Click> Button<C> {
             finish: Finish::Neutral,
             enabled: true,
             recipe: None,
+            fx: FxOverride::Theme,
+            cue_watch: (),
         }
     }
 
@@ -345,9 +528,13 @@ impl<C: Click> Button<C> {
             finish: Finish::Neutral,
             enabled: true,
             recipe: None,
+            fx: FxOverride::Theme,
+            cue_watch: (),
         }
     }
+}
 
+impl<C: Click, W: CueTrigger> Button<C, W> {
     /// Attach or replace the button's label (`text` in declared `style`).
     #[must_use]
     pub fn label(mut self, text: impl Into<Text>, style: StyleId) -> Self {
@@ -401,10 +588,80 @@ impl<C: Click> Button<C> {
         self.recipe = Some(RecipeRef(recipe));
         self
     }
+
+    /// Replace the theme feel's [`EffectSet`] for this button instance.
+    /// Passing [`EffectSet::NONE`] silences theme effects on this button.
+    ///
+    /// # Panics
+    ///
+    /// When any recipe in `set` violates the `WFX1` budgets for [`Part::Key`].
+    #[must_use]
+    pub const fn fx(mut self, set: &'static EffectSet) -> Self {
+        assert!(
+            set.fits_part(Part::Key),
+            "a per-instance button EffectSet violates the WFX1 budgets"
+        );
+        self.fx = FxOverride::Replace(set);
+        self
+    }
+
+    /// Overlay non-empty cue entries from `set` on top of the theme feel's
+    /// [`EffectSet`] for this button instance (entries in `set` win per cue;
+    /// cues left `None` fall back to the theme feel).
+    ///
+    /// # Panics
+    ///
+    /// When any recipe in `set` violates the `WFX1` budgets for [`Part::Key`].
+    #[must_use]
+    pub const fn fx_also(mut self, set: &'static EffectSet) -> Self {
+        assert!(
+            set.fits_part(Part::Key),
+            "a per-instance button EffectSet violates the WFX1 budgets"
+        );
+        self.fx = FxOverride::Overlay(set);
+        self
+    }
+
+    /// Watch `selector(state)` in `Body::props` and play `cue`
+    /// (`Cue::App0..=Cue::App3`) whenever its value changes, running only
+    /// `Props` on this button (zero Build, zero Paint).
+    ///
+    /// # Panics
+    ///
+    /// When `cue` is not an application cue (`Cue::App0..=Cue::App3`).
+    #[must_use]
+    pub fn cue_on<S, V>(
+        self,
+        state: StateId<S>,
+        selector: fn(&S) -> &Local<V>,
+        cue: Cue,
+    ) -> Button<C, CueWatch<S, V>>
+    where
+        S: CoreState + 'static,
+        V: Copy + PartialEq + Send + 'static,
+    {
+        assert!(
+            cue.is_app(),
+            "Button::cue_on accepts only application cues (Cue::App0..=Cue::App3)"
+        );
+        Button {
+            on_click: self.on_click,
+            label: self.label,
+            finish: self.finish,
+            enabled: self.enabled,
+            recipe: self.recipe,
+            fx: self.fx,
+            cue_watch: CueWatch {
+                state,
+                selector,
+                cue,
+            },
+        }
+    }
 }
 
-impl<C: Click> Widget for Button<C> {
-    type Body = ButtonBody<C>;
+impl<C: Click, W: CueTrigger> Widget for Button<C, W> {
+    type Body = ButtonBody<C, W>;
 
     fn spec(&self) -> MountSpec {
         control_spec(
@@ -416,23 +673,25 @@ impl<C: Click> Widget for Button<C> {
         )
     }
 
-    fn make() -> ButtonBody<C> {
+    fn make() -> ButtonBody<C, W> {
         ButtonBody {
             interaction: Interaction::default(),
             motion: ChassisMotion::new(),
+            cue_watch: W::State::default(),
             click: PhantomData,
         }
     }
 }
 
 /// A key button's body: its transient interaction and chassis motion state.
-pub struct ButtonBody<C> {
+pub struct ButtonBody<C, W: CueTrigger = ()> {
     interaction: Interaction,
     motion: ChassisMotion,
+    cue_watch: W::State,
     click: PhantomData<fn() -> C>,
 }
 
-impl<C> ButtonBody<C> {
+impl<C, W: CueTrigger> ButtonBody<C, W> {
     /// Its interaction state.
     #[must_use]
     pub const fn interaction(&self) -> Interaction {
@@ -449,7 +708,7 @@ impl<C> ButtonBody<C> {
     fn paint_cold(
         &mut self,
         cx: &mut PaintCx<'_>,
-        button: &Button<C>,
+        button: &Button<C, W>,
         look: Look,
         recipe: &Recipe,
         state: State,
@@ -499,9 +758,9 @@ impl<C> ButtonBody<C> {
     }
 }
 
-impl<C: Click> Body for ButtonBody<C> {
+impl<C: Click, W: CueTrigger> Body for ButtonBody<C, W> {
     fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
-        let button = rd.widget::<Button<C>>();
+        let button = rd.widget::<Button<C, W>>();
         let layout = match button.recipe {
             Some(recipe) => recipe.0.layout,
             None => button.look.layout(rd, Part::Key),
@@ -510,7 +769,7 @@ impl<C: Click> Body for ButtonBody<C> {
     }
 
     fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
-        let button = rd.widget::<Button<C>>();
+        let button = rd.widget::<Button<C, W>>();
         let look = button.look;
         let recipe = match button.recipe {
             Some(recipe) => {
@@ -527,6 +786,9 @@ impl<C: Click> Body for ButtonBody<C> {
             self.interaction.release();
         }
         let size = cx.size();
+        if !cx.is_recheck() {
+            W::note_size(&mut self.cue_watch, size);
+        }
         let state = self.interaction.state(button.enabled);
         if ring.is_none() && !self.motion.is_active() {
             let part = PartDraw::new(recipe, state, [0.0, 0.0, size.width, size.height]);
@@ -542,20 +804,29 @@ impl<C: Click> Body for ButtonBody<C> {
     }
 
     fn props(&mut self, rd: &Rd<'_, lane::Props>, cx: &mut PropsCx<'_>) {
-        let button = rd.widget::<Button<C>>();
+        let button = rd.widget::<Button<C, W>>();
         self.motion.write_props(cx, button.look, button.enabled);
+        button.cue_watch.poll(
+            &mut self.cue_watch,
+            rd,
+            cx,
+            button.look,
+            button.finish,
+            button.fx,
+        );
     }
 
     fn event(&mut self, cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
-        let Some(button) = cx.widget::<Button<C>>() else {
+        let Some(button) = cx.widget::<Button<C, W>>() else {
             return Handled::No;
         };
-        let (look, finish, enabled, on_click, pinned) = (
+        let (look, finish, enabled, on_click, pinned, fx) = (
             button.look,
             button.finish,
             button.enabled,
             button.on_click,
             button.recipe.map(|r| r.0),
+            button.fx,
         );
         let out = chassis::react_with(
             cx,
@@ -566,6 +837,7 @@ impl<C: Click> Body for ButtonBody<C> {
                 target: chassis::ControlTarget::new(look, Part::Key, finish, enabled),
                 pinned,
                 checked: None,
+                fx,
             },
             |i| i.state(enabled),
         );
@@ -576,7 +848,7 @@ impl<C: Click> Body for ButtonBody<C> {
     }
 
     fn cursor(&self, cx: &CursorCx<'_>) -> Option<CursorIcon> {
-        let button = cx.widget::<Button<C>>()?;
+        let button = cx.widget::<Button<C, W>>()?;
         Some(control_cursor(button.enabled))
     }
 }
