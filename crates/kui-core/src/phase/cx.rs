@@ -5,6 +5,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::fmt;
 use std::marker::PhantomData;
+use std::time::{Duration, Instant};
 
 use kui_records::{
     AA_PAD_PX, FrameDelta, GivenBounds, GlyphRec, LineRec, Paint, PropId, QuadRec, RowIndex,
@@ -20,6 +21,7 @@ use super::memo::{Env, Memo, Memos};
 use super::state::{State, States};
 use super::text::{self, TextSize, WindowText};
 use super::{Body, MEASURE, PAINT, PROPS, StateId, Tree};
+use crate::anim::{AnimTable, MotionMode};
 use crate::cells::{Latest, Local, Rows, Shared, Words};
 use crate::layout::{Constraints, ParentData, Size, snap, text_px};
 use crate::node::{
@@ -1938,8 +1940,9 @@ impl PaintCx<'_> {
     }
 }
 
-/// Props' writer: the frame's records. No queued writes: nothing runs
-/// after Props that could read them.
+/// Props' writer: the frame's records, planned animation sample time, and
+/// per-node animation sampling. No queued writes: nothing runs after Props that
+/// could read them.
 pub struct PropsCx<'a> {
     pub(crate) node: NodeId,
     pub(crate) delta: &'a mut FrameDelta,
@@ -1948,6 +1951,10 @@ pub struct PropsCx<'a> {
     pub(crate) origin: Option<PropId>,
     pub(crate) child_offset: &'a mut [f32; 2],
     pub(crate) offset_epoch: &'a mut u64,
+    pub(crate) sample_time: Option<Instant>,
+    pub(crate) scale: f32,
+    pub(crate) motion_mode: MotionMode,
+    pub(crate) anim: Option<&'a AnimTable>,
 }
 
 impl PropsCx<'_> {
@@ -1960,6 +1967,63 @@ impl PropsCx<'_> {
     /// are parented to it.
     pub const fn origin_row(&self) -> Option<PropId> {
         self.origin
+    }
+
+    /// The frame's planned animation sample time (supplied via
+    /// [`super::Phases::frame_sampled`]), or `None` when the frame ran via
+    /// [`super::Phases::frame`] without a planned sample time.
+    ///
+    /// Animations always sample against this planned time, never
+    /// `Instant::now()`.
+    pub const fn sample_time(&self) -> Option<Instant> {
+        self.sample_time
+    }
+
+    /// Device scale factor for this window (used by spring settle thresholds
+    /// `1.0 / scale`).
+    pub const fn scale(&self) -> f32 {
+        self.scale
+    }
+
+    /// Current window [`MotionMode`].
+    pub const fn motion_mode(&self) -> MotionMode {
+        self.motion_mode
+    }
+
+    /// Sample the active one-shot [`crate::anim::Track`] or
+    /// [`crate::anim::Spring`] registered on `(self.node(), channel)` at this
+    /// frame's planned [`Self::sample_time`]. Returns `None` if no one-shot is
+    /// registered on `channel`.
+    pub fn anim_value(&self, channel: u16) -> Option<f32> {
+        self.anim?
+            .sample(self.node, channel, self.scale)
+            .map(|(v, _)| v)
+    }
+
+    /// Sample the velocity (in logical points/second) of the active one-shot
+    /// animation registered on `(self.node(), channel)` at this frame's planned
+    /// [`Self::sample_time`]. Tracks and settled springs return `0.0`.
+    pub fn anim_velocity(&self, channel: u16) -> Option<f32> {
+        self.anim?
+            .sample(self.node, channel, self.scale)
+            .map(|(_, vel)| vel)
+    }
+
+    /// Whether the one-shot animation registered on `(self.node(), channel)`
+    /// has settled at this frame's planned [`Self::sample_time`] (or no
+    /// one-shot is registered on `channel`).
+    pub fn anim_settled(&self, channel: u16) -> bool {
+        self.anim
+            .is_none_or(|anim| anim.is_settled(self.node, channel, self.scale))
+    }
+
+    /// Elapsed duration since `phase_origin` for an active
+    /// [`crate::anim::Activity::Ambient`] animation registered on
+    /// `(self.node(), channel)`, or `None` when paused (under
+    /// [`MotionMode::Calm`]/[`MotionMode::Off`] or after the ambient idle
+    /// timeout) so the body writes its rest state.
+    pub fn ambient_elapsed(&self, channel: u16) -> Option<Duration> {
+        self.anim?.ambient_elapsed(self.node, channel)
     }
 
     /// Set the coordinate translation applied to this node's descendants

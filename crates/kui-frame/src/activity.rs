@@ -90,6 +90,8 @@ impl ActivityPolicy {
     /// `last_fire`, may fire at `now`.
     ///
     /// - Essential: paused only while occluded (nothing is visible).
+    /// - Decorative: runs at full refresh while visible unless Reduce Motion is
+    ///   on (or the window is occluded), in which case it pauses.
     /// - Ambient: paused when the window is not key, is occluded, or Reduce
     ///   Motion is on (the Reduce Motion pause is ratified by ADR-046
     ///   decision 20(b)); otherwise capped to one firing per
@@ -108,6 +110,13 @@ impl ActivityPolicy {
         }
         match activity {
             Activity::Essential => Admission::Now,
+            Activity::Decorative => {
+                if state.reduce_motion {
+                    Admission::Paused
+                } else {
+                    Admission::Now
+                }
+            }
             Activity::Ambient => {
                 if !state.key || state.reduce_motion {
                     return Admission::Paused;

@@ -189,3 +189,24 @@ fn a_caret_on_its_500_ms_toggle_is_admitted_every_time_at_2_fps() {
     // 4 toggles in 2 s: 2 fps, under AT-10's caret ceiling of 4 fps.
     assert_eq!(toggles, 4);
 }
+
+#[test]
+fn decorative_work_runs_at_full_rate_unless_occluded_or_reducing_motion() {
+    let policy = ActivityPolicy::o1();
+    let now = Instant::now();
+    for hz in RATES_HZ {
+        for s in [ActivityState::ACTIVE, INACTIVE, LOW_POWER] {
+            assert_eq!(rate(hz, Activity::Decorative, &s), hz, "{hz} Hz: {s:?}");
+        }
+    }
+    for s in [OCCLUDED, REDUCE_MOTION, RESTRICTED] {
+        assert_eq!(
+            policy.admit(Activity::Decorative, &s, None, now),
+            Admission::Paused,
+            "{s:?}"
+        );
+        for hz in RATES_HZ {
+            assert_eq!(rate(hz, Activity::Decorative, &s), 0, "{hz} Hz: {s:?}");
+        }
+    }
+}

@@ -336,6 +336,23 @@ impl Input {
             | Self::Modifiers { stamp, .. } => stamp,
         }
     }
+
+    /// Whether this input represents active non-synthetic user interaction
+    /// (pointer move/press/release/wheel, key press/release, or modifier
+    /// change — excluding passive/synthetic `Leave`, `Cancel`, and `Blur`).
+    ///
+    /// Used by `Phases::dispatch` to reset the ambient idle timeout.
+    pub const fn is_user_activity(&self) -> bool {
+        matches!(
+            *self,
+            Self::Move { .. }
+                | Self::Down { .. }
+                | Self::Up { .. }
+                | Self::Wheel { .. }
+                | Self::Key { .. }
+                | Self::Modifiers { .. }
+        )
+    }
 }
 
 /// What a body receives: positions are in its own coordinates.
