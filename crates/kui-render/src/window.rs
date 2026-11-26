@@ -26,7 +26,7 @@
 //! by every window of the device.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use kui_records::{
     DashEntry, DeltaFlags, FrameDelta, FrameGlobals, GlyphRec, LineRec, PaletteEntry, QuadRec,
@@ -37,7 +37,7 @@ use crate::atlas::{GlyphStats, SlotTable};
 use crate::composite;
 use crate::device::{DeviceShared, LockWaits};
 use crate::encode::{
-    DAMAGE_AREAS, DAMAGE_SLOTS, DamageStats, EncodeStats, Encoder, Full, Gathered, GpuTimer,
+    DAMAGE_AREAS, DAMAGE_SLOTS, DamageStats, EncodeStats, Encoder, Full, Gathered, GpuTimer, Item,
     Prepared, RING_REGIONS, RING_START, RingWrite,
 };
 use crate::gpu;
@@ -845,6 +845,40 @@ enum Draw {
     Damaged,
 }
 
+/// Initial reservation for overlay-band direct draw items (sized to cover the
+/// typical active overlay/effect count without growing on steady frames;
+/// allocated lazily only when a window mounts an overlay segment).
+const BAND_ITEMS_RESERVE: usize = 256;
+
+/// Overlay-band state owned by [`WindowRenderer`].
+struct BandState {
+    /// Active overlay-band direct draw items (in painter's order), encoded
+    /// into the composite pass directly after the retained target.
+    items: Vec<Item>,
+    /// Whether the overlay band needs a composite present: either active band
+    /// draws changed since the last composite, or the band became empty after
+    /// a previous composite drew band pixels (one clean present clears them).
+    dirty: AtomicBool,
+    /// Whether the last [`WindowRenderer::composite`] encoded active
+    /// overlay-band draws onto the drawable.
+    drawn_last: AtomicBool,
+    /// Whether a [`WindowRenderer::composite`] encoded overlay-band draws from
+    /// this window's slabs whose submission has not yet been noted via
+    /// [`WindowRenderer::note_band_submission`].
+    encoded: AtomicBool,
+}
+
+impl BandState {
+    fn new(max_runs: u32) -> Self {
+        Self {
+            items: Vec::with_capacity((max_runs as usize).min(BAND_ITEMS_RESERVE)),
+            dirty: AtomicBool::new(false),
+            drawn_last: AtomicBool::new(false),
+            encoded: AtomicBool::new(false),
+        }
+    }
+}
+
 /// One window's renderer.
 pub struct WindowRenderer {
     shared: Arc<DeviceShared>,
@@ -872,6 +906,9 @@ pub struct WindowRenderer {
     picture: Option<(u64, (u32, u32))>,
     /// A change since the last frame damages everything.
     whole_next: bool,
+    /// Cold overlay-band state, allocated lazily on the first `Layer::Overlay`
+    /// segment so non-band windows incur zero atomic ops or vector allocations.
+    band: Option<Box<BandState>>,
 }
 
 impl std::fmt::Debug for WindowRenderer {
@@ -1007,6 +1044,7 @@ impl WindowRenderer {
             dashes_written: false,
             picture: None,
             whole_next: true,
+            band: None,
         }
     }
 
@@ -1067,6 +1105,13 @@ impl WindowRenderer {
 
     fn begin(&mut self) -> bool {
         if !self.frame_begun {
+            debug_assert!(
+                self.band
+                    .as_deref_mut()
+                    .is_none_or(|b| !*b.encoded.get_mut()),
+                "WindowRenderer::composite drew overlay band items without a matching \
+                 WindowRenderer::note_band_submission call before the next frame"
+            );
             self.frame_begun = true;
             let in_place = self.uploader.begin_frame(&self.shared);
             // Read after the poll: a destroyed device reports its loss there.
@@ -1094,6 +1139,25 @@ impl WindowRenderer {
         self.whole_next = true;
         self.frame_begun = false;
         report
+    }
+
+    /// Retire freed blocks and ensure free-queue capacity before applying
+    /// `frees` removals/writes.
+    #[inline]
+    fn retire_for_apply(
+        shared: &DeviceShared,
+        uploader: &mut Uploader,
+        store: &mut Store,
+        frees: usize,
+    ) -> bool {
+        store.retire(uploader.fence());
+        if !uploader.in_place() && store.free_room() < frees {
+            // Room for the frees: once the GPU is idle they need none.
+            uploader.wait_idle(shared);
+            store.count_free_queue_wait();
+            store.retire(uploader.fence());
+        }
+        uploader.begin_frame(shared)
     }
 
     /// Apply `delta`: its slot reset and assignments (resolved against the
@@ -1146,16 +1210,8 @@ impl WindowRenderer {
             + store.transient_bound();
         // Noted only: the first staged batch takes it.
         uploader.reserve(bound);
-        store.retire(uploader.fence());
-        if !uploader.in_place()
-            && store.free_room() < delta.removed().len() + delta.segments().len()
-        {
-            // Room for the frees: once the GPU is idle they need none.
-            uploader.wait_idle(shared);
-            store.count_free_queue_wait();
-            store.retire(uploader.fence());
-        }
-        report.in_place = uploader.begin_frame(shared);
+        let frees = delta.removed().len() + delta.segments().len();
+        report.in_place = Self::retire_for_apply(shared, uploader, store, frees);
         let frame = Frame {
             fence: uploader.fence(),
             in_place: report.in_place,
@@ -1528,8 +1584,9 @@ impl WindowRenderer {
             ..
         } = self;
         if report.outcome == Outcome::IdenticalComposite {
-            // Nothing to draw: the writes stay where they went (the next
-            // frame's lists read them), the staged copies go out alone.
+            // Nothing to draw into the retained target: the writes stay
+            // where they went (the next frame's lists or the overlay band
+            // read them), and staged copies go out alone.
             let alone = uploader.end_unsubmitted(shared);
             // A staged write of the full lists went out with the copies.
             lists.ring_carried(uploader.fence().last);
@@ -1620,6 +1677,44 @@ impl WindowRenderer {
         (report, Some(index))
     }
 
+    /// Refresh overlay-band draw items and track whether the band owes a
+    /// composite present (active band changed, or emptied after being drawn).
+    #[cold]
+    #[inline(never)]
+    fn update_band(&mut self, wanted: FrameGlobals) {
+        let max_runs = self.config.max_runs;
+        let band = self
+            .band
+            .get_or_insert_with(|| Box::new(BandState::new(max_runs)));
+        if self.store.take_band_list_dirty() {
+            let cap_before = band.items.capacity();
+            crate::encode::build_band_items(self.store.band_painter(), &mut band.items);
+            if band.items.capacity() > cap_before {
+                self.store.count_table_grow();
+            }
+        }
+        let band_changed = self.store.band_changed();
+        let band_row_moved = !band.items.is_empty()
+            && !self.rows.moved().is_empty()
+            && self.store.band_painter().iter().any(|entry| {
+                entry.slot != crate::store::BARRIER
+                    && self
+                        .rows
+                        .was_moved(self.store.runs()[entry.run as usize].row)
+            });
+        let band_env_changed = self.whole_next
+            || self.rows.whole_since()
+            || !self.dashes_written
+            || self.globals != Some(wanted);
+        if !band.items.is_empty() {
+            if band_changed || band_row_moved || band_env_changed {
+                *band.dirty.get_mut() = true;
+            }
+        } else {
+            *band.dirty.get_mut() = *band.drawn_last.get_mut();
+        }
+    }
+
     /// Decide whether a frame can draw incrementally from the last `picture`
     /// or must redraw whole, recording `report.outcome` and `report.full_reason`.
     fn choose_outcome(
@@ -1698,6 +1793,9 @@ impl WindowRenderer {
         );
         if self.encoder.layered() {
             self.rows.clear_geom_touched();
+        }
+        if self.band.is_some() || self.store.has_band_state() {
+            self.update_band(wanted);
         }
         report.lists_built = prepared.rebuilt;
         report.lists_patched = prepared.patched;
@@ -1779,15 +1877,90 @@ impl WindowRenderer {
         }
     }
 
-    /// Record the composite of `target`, as this window's frames left it,
-    /// onto `drawable` (a window's drawable, in [`RetainedTarget::FORMAT`])
-    /// into `encoder`, which the caller submits. The drawable is cleared to
-    /// the window's clear colour and takes the target's pixels where the
-    /// target covers it, from the top left. The window's own frame is
-    /// untouched: no frame number, no upload, no submission of its own, and
-    /// nothing made (the target carries its bind group). On a lost device
-    /// wgpu drops the calls without a panic (tested), so the caller need
-    /// not check.
+    /// Whether the window currently has active overlay-band (`Layer::Overlay`)
+    /// draws that [`Self::composite`] will encode over the retained target.
+    pub fn has_band(&self) -> bool {
+        !self.lost
+            && !self.store.resync.is_lost()
+            && self.band.as_deref().is_some_and(|b| !b.items.is_empty())
+    }
+
+    /// Whether the overlay band requires a composite present even when
+    /// [`Self::render`] returned [`Outcome::IdenticalComposite`]: `true` when
+    /// active band draws changed since the last [`Self::composite`], or when
+    /// the band became empty after a previous composite drew band pixels (one
+    /// clean composite-only present clears the drawable, then idle draws 0
+    /// frames).
+    ///
+    /// Always returns `false` when the device is lost (preventing wake loops).
+    /// During an awaited resync it may remain `true` for one composite pass,
+    /// which encodes no band draws and clears the flag.
+    pub fn has_band_work(&self) -> bool {
+        !self.lost
+            && self
+                .band
+                .as_deref()
+                .is_some_and(|b| b.dirty.load(Ordering::Relaxed))
+    }
+
+    /// Fence subsequent in-place slab writes and block retirements against
+    /// `index`, the submission carrying a [`Self::composite`] pass.
+    ///
+    /// Returns `true` when the preceding [`Self::composite`] encoded
+    /// overlay-band draws from this window's slabs (and `index` was therefore
+    /// registered with the uploader's fence), or `false` when no band draw was
+    /// encoded (a no-op with zero uploader work). Callers may call this
+    /// unconditionally after every composite submission without keeping a
+    /// separate mirror of [`Self::has_band`].
+    ///
+    /// Must be called after the frame's [`Self::render`] and [`Self::composite`]
+    /// have completed (never between [`Self::apply`] and [`Self::render`]), and
+    /// before the next frame begins (`apply`, `render`, `write_texture`, or
+    /// `begin_frame`): violating either trips a `debug_assert!`. If multiple
+    /// composites are submitted before the next frame, note the index of the
+    /// last submitted composite. Do not drop a command encoder after calling
+    /// [`Self::composite`] without submitting and noting it.
+    pub fn note_band_submission(&mut self, index: wgpu::SubmissionIndex) -> bool {
+        let _own = AllocRegion::Own.enter();
+        debug_assert!(
+            !self.frame_begun,
+            "WindowRenderer::note_band_submission must be called after render/composite, \
+             not between apply and render"
+        );
+        let Some(band) = self.band.as_deref_mut() else {
+            return false;
+        };
+        let encoded = band.encoded.get_mut();
+        if !*encoded {
+            return false;
+        }
+        *encoded = false;
+        self.uploader.note_external_submission(index);
+        true
+    }
+
+    /// Number of merged direct draws currently queued for the overlay band.
+    /// For tests.
+    #[cfg(feature = "testing")]
+    pub fn band_draw_count(&self) -> u32 {
+        self.band.as_deref().map_or(0, |b| b.items.len() as u32)
+    }
+
+    /// Record the window-present composite of `target`, as this window's frames
+    /// left it, onto `drawable` (a window's drawable, in
+    /// [`RetainedTarget::FORMAT`]) into `encoder`, which the caller submits.
+    /// The drawable is cleared to the window's clear colour, takes the
+    /// target's pixels where the target covers it from the top left, and then
+    /// draws any active overlay-band (`Layer::Overlay`) records in the same
+    /// render pass directly from this window's slabs.
+    ///
+    /// This is the window present path: it clears [`Self::has_band_work`] and
+    /// arms the submission fence. After submitting `encoder`, the caller must
+    /// pass the submission's index to [`Self::note_band_submission`] before
+    /// starting the next frame. For offscreen screenshots or readback without
+    /// disturbing present state, use [`Self::composite_for_capture`]. On a lost
+    /// device wgpu drops the calls without a panic (tested), so the caller
+    /// need not check.
     ///
     /// # Panics
     ///
@@ -1799,6 +1972,27 @@ impl WindowRenderer {
         drawable: &wgpu::Texture,
     ) {
         self.composite_timed(encoder, target, drawable, None);
+    }
+
+    /// Record a capture/readback composite of `target` plus any active
+    /// overlay-band draws onto an offscreen `drawable` without clearing
+    /// [`Self::has_band_work`] or arming [`Self::note_band_submission`].
+    ///
+    /// Because capture reads this window's slabs without registering a fence
+    /// entry, the caller must wait for the capture submission to complete
+    /// before starting the next frame that writes slabs.
+    ///
+    /// # Panics
+    ///
+    /// When `drawable` is not in [`RetainedTarget::FORMAT`].
+    pub fn composite_for_capture(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &RetainedTarget,
+        drawable: &wgpu::Texture,
+    ) {
+        let _own = AllocRegion::Own.enter();
+        self.encode_composite(encoder, target, drawable, None, false);
     }
 
     /// As [`Self::composite`], its pass writing `timestamps` (the caller's
@@ -1815,6 +2009,17 @@ impl WindowRenderer {
         timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
     ) {
         let _own = AllocRegion::Own.enter();
+        self.encode_composite(encoder, target, drawable, timestamps, true);
+    }
+
+    fn encode_composite(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &RetainedTarget,
+        drawable: &wgpu::Texture,
+        timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
+        track_present: bool,
+    ) {
         let pipelines = &self.shared.composite;
         // The layers, bottom first: the retained target alone until the
         // float layer lands.
@@ -1822,6 +2027,20 @@ impl WindowRenderer {
             group: &target.composite,
             size: target.size(),
         }];
+        let band_state = self.band.as_deref();
+        let has_band =
+            band_state.is_some_and(|b| !self.store.resync.is_lost() && !b.items.is_empty());
+        let band = has_band.then(|| {
+            let b = band_state.expect("has_band requires BandState");
+            composite::Band {
+                items: &b.items,
+                kinds: &self.shared.kinds,
+                groups: &self.groups,
+                globals_extent: self
+                    .globals
+                    .map(|g| (g.viewport[0] as u32, g.viewport[1] as u32)),
+            }
+        });
         composite::encode(
             encoder,
             pipelines,
@@ -1829,7 +2048,15 @@ impl WindowRenderer {
             drawable,
             self.config.clear,
             timestamps,
+            band,
         );
+        if track_present && let Some(b) = band_state {
+            b.drawn_last.store(has_band, Ordering::Relaxed);
+            b.dirty.store(false, Ordering::Relaxed);
+            if has_band {
+                b.encoded.store(true, Ordering::Relaxed);
+            }
+        }
     }
 
     /// The newest submission the window's fence has numbered (its own

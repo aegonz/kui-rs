@@ -38,7 +38,7 @@ use super::measure::{Mark, Tally};
 use super::{Tool, cells, host, plant, widgets};
 use crate::acceptance::{Drawn, SceneRun};
 use crate::scenes::MakeGrid;
-use crate::scenes::composite::CompositeOnly;
+use crate::scenes::composite::{BandTick, CompositeOnly};
 use crate::scenes::empty::EmptyScene;
 use crate::scenes::glyphs::{GlyphLabels, GlyphStyle, MixedLabels};
 use crate::scenes::lines::LineGrid;
@@ -215,6 +215,11 @@ const RUNS: [(&str, MakeGrid, Phase, Drawn); 26] = [
 
 /// The composite alone ([`CompositeOnly`]), after [`RUNS`].
 const COMPOSITE_ONLY: &str = "render/composite_only";
+/// Overlay-band tick ([`BandTick`]): band rewrite + row move + composite (idle queue).
+const BAND_TICK: &str = "render/band_tick";
+/// Back-to-back overlay-band tick without waiting between frames (exercises the
+/// staged upload path under in-flight composite submissions, `R4-4a N6`).
+const BAND_TICK_BUSY: &str = "render/band_tick_busy";
 
 /// `kui-render-bench ab`.
 pub const TOOL: Tool = Tool {
@@ -235,7 +240,7 @@ fn names() -> Vec<String> {
         .chain(cells::NAMES)
         .chain(widgets::NAMES)
         .chain(RUNS.iter().map(|(name, _, _, _)| *name))
-        .chain([COMPOSITE_ONLY])
+        .chain([COMPOSITE_ONLY, BAND_TICK, BAND_TICK_BUSY])
         .map(str::to_owned)
         .collect()
 }
@@ -266,10 +271,15 @@ fn run(selectors: &[String]) -> Vec<WorkloadRun> {
     let composite = std::iter::once(COMPOSITE_ONLY)
         .filter(|name| selects(selectors, name))
         .map(run_composite);
+    let band_tick = [BAND_TICK, BAND_TICK_BUSY]
+        .into_iter()
+        .filter(|name| selects(selectors, name))
+        .map(|name| run_band_tick(name, name == BAND_TICK));
     host.chain(cells)
         .chain(widgets)
         .chain(render)
         .chain(composite)
+        .chain(band_tick)
         .collect()
 }
 
@@ -404,6 +414,47 @@ fn run_composite(name: &str) -> WorkloadRun {
     tally.into_run(name.to_owned(), TOOL.is_advisory(name))
 }
 
+/// Run [`BAND_TICK`] (with per-frame wait, in-place route) or
+/// [`BAND_TICK_BUSY`] (back-to-back without waiting, staged route under
+/// in-flight band composites).
+fn run_band_tick(name: &str, wait_between: bool) -> WorkloadRun {
+    let shared = DeviceShared::new(&DeviceOptions::from_env())
+        .unwrap_or_else(|error| panic!("{error}: {name} needs a GPU adapter"));
+    let mut run = BandTick::new(&shared);
+    let mut warmup = plant::Warmup::default();
+    for _ in 0..WARMUP {
+        if wait_between {
+            run.wait();
+        }
+        let mark = warmup.start();
+        run.frame();
+        warmup.add(mark);
+    }
+    let mut tally = Tally::default();
+    run.wait();
+    let plant = warmup.plant(FRAMES);
+    let span = CpuReading::start();
+    for frame in 0..FRAMES {
+        if wait_between && frame > 0 {
+            run.wait();
+        }
+        let before = Mark::start();
+        run.frame();
+        plant.frame();
+        let after = Mark::end();
+        plant.helper();
+        tally.add(before, after, 1, 1);
+    }
+    run.wait();
+    tally.span(span, CpuReading::end());
+    plant.finish();
+    assert!(
+        !shared.is_lost(),
+        "{name}: the device was lost: a hollow run"
+    );
+    tally.into_run(name.to_owned(), TOOL.is_advisory(name))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -485,7 +536,9 @@ mod tests {
                 "render/rows_4k_scroll_subpx",
                 "render/rows_4k_pan_pane",
                 "render/rows_4k_whole",
-                "render/composite_only"
+                "render/composite_only",
+                "render/band_tick",
+                "render/band_tick_busy"
             ]
         );
         // The shaping resize alone is advisory, and it is a workload.

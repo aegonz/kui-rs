@@ -1,0 +1,1521 @@
+//! Overlay band (`R4-4a`): `Layer::Overlay` segments live in the window's GPU
+//! slabs, stay out of `RetainedTarget` and retained damage, draw over the
+//! retained composite in the same render pass (0 extra passes, 0 steady-frame
+//! allocations), clear cleanly on unmount, and fence subsequent in-place slab
+//! writes against the composite submission. Needs the Metal adapter; never
+//! skipped.
+
+mod common;
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::sync::Arc;
+use std::time::Duration;
+
+use common::{busy_pass, differing, root_prop, root_row};
+use kui_records::{
+    DeltaFlags, FrameDelta, Layer, LineRec, Paint, PropId, QuadRec, RowIndex, RowKind, RowLocal,
+    SegmentHeader, SegmentId, flags,
+};
+use kui_render::regions::{AllocRegion, current_index};
+use kui_render::{DeviceShared, Outcome, RetainedTarget, WindowConfig, WindowRenderer};
+use kui_types::Color;
+
+/// Thread-local counting allocator split by [`AllocRegion`], verifying zero
+/// steady-frame allocations in [`AllocRegion::Own`] without cross-talk from
+/// parallel test threads.
+struct RegionCounting;
+
+thread_local! {
+    static OWN_ALLOCS: Cell<u64> = const { Cell::new(0) };
+    static OWN_BYTES: Cell<u64> = const { Cell::new(0) };
+}
+
+#[allow(unsafe_code)]
+unsafe impl GlobalAlloc for RegionCounting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if current_index() == AllocRegion::Own as usize {
+            let _ = OWN_ALLOCS.try_with(|c| c.set(c.get() + 1));
+            let _ = OWN_BYTES.try_with(|c| c.set(c.get() + layout.size() as u64));
+        }
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        if current_index() == AllocRegion::Own as usize {
+            let _ = OWN_ALLOCS.try_with(|c| c.set(c.get() + 1));
+            let _ = OWN_BYTES.try_with(|c| c.set(c.get() + new_size as u64));
+        }
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+}
+
+#[global_allocator]
+static ALLOC: RegionCounting = RegionCounting;
+
+const READ_BOUND: Duration = Duration::from_secs(10);
+const BUSY_ITERATIONS: u32 = 20_000;
+
+fn own_alloc_snapshot() -> (u64, u64) {
+    (OWN_ALLOCS.with(Cell::get), OWN_BYTES.with(Cell::get))
+}
+
+fn drawable(shared: &DeviceShared, width: u32, height: u32) -> wgpu::Texture {
+    shared.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("band test drawable"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: RetainedTarget::FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    })
+}
+
+fn encoder(shared: &DeviceShared) -> wgpu::CommandEncoder {
+    shared
+        .device()
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor::default())
+}
+
+struct DrawableCopy {
+    buffer: wgpu::Buffer,
+    index: wgpu::SubmissionIndex,
+    width: u32,
+    height: u32,
+    row_bytes: u32,
+}
+
+impl DrawableCopy {
+    fn queue(shared: &DeviceShared, texture: &wgpu::Texture) -> Self {
+        let (width, height) = (texture.width(), texture.height());
+        let row_bytes = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let buffer = shared.device().create_buffer(&wgpu::BufferDescriptor {
+            label: Some("band drawable readback"),
+            size: u64::from(row_bytes) * u64::from(height),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut copy = encoder(shared);
+        copy.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row_bytes),
+                    rows_per_image: Some(height),
+                },
+            },
+            texture.size(),
+        );
+        let index = shared.submit(copy.finish());
+        Self {
+            buffer,
+            index,
+            width,
+            height,
+            row_bytes,
+        }
+    }
+
+    fn read(self, shared: &DeviceShared) -> Vec<u8> {
+        let slice = self.buffer.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        shared
+            .wait(&self.index, READ_BOUND)
+            .expect("drawable readback completes");
+        let data = slice.get_mapped_range().expect("mapped readback");
+        data.chunks(self.row_bytes as usize)
+            .take(self.height as usize)
+            .flat_map(|line| line[..(self.width * 4) as usize].iter().copied())
+            .collect()
+    }
+}
+
+fn read_drawable(shared: &DeviceShared, texture: &wgpu::Texture) -> Vec<u8> {
+    DrawableCopy::queue(shared, texture).read(shared)
+}
+
+fn seg_id(index: u32) -> SegmentId {
+    SegmentId::new(index, 0).expect("small segment id")
+}
+
+fn header(index: u32, layer: Layer, order_key: u64) -> SegmentHeader {
+    SegmentHeader {
+        id: seg_id(index),
+        layer,
+        root_row: RowIndex::ZERO,
+        order_key,
+        clip_group: 0,
+    }
+}
+
+fn snapped_quad(rect: [f32; 4], color: Color, row: RowIndex) -> QuadRec {
+    QuadRec::new(rect, Paint::Literal(color), row).with_common_flags(flags::SNAP)
+}
+
+fn push_quad_seg(
+    delta: &mut FrameDelta,
+    index: u32,
+    layer: Layer,
+    order_key: u64,
+    rect: [f32; 4],
+    color: Color,
+    row: RowIndex,
+) {
+    let mut seg = delta.begin_segment(header(index, layer, order_key));
+    seg.push(&[snapped_quad(rect, color, row)]);
+    seg.finish();
+}
+
+fn all_pixels(pixels: &[u8], color: Color) -> bool {
+    pixels
+        .chunks(4)
+        .all(|p| p == [color.b, color.g, color.r, color.a])
+}
+
+fn pixel_at(pixels: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
+    let at = ((y * width + x) * 4) as usize;
+    [pixels[at], pixels[at + 1], pixels[at + 2], pixels[at + 3]]
+}
+
+fn composite_and_note(
+    shared: &DeviceShared,
+    window: &mut WindowRenderer,
+    target: &RetainedTarget,
+    onto: &wgpu::Texture,
+) -> wgpu::SubmissionIndex {
+    let mut enc = encoder(shared);
+    window.composite(&mut enc, target, onto);
+    let idx = shared.submit(enc.finish());
+    let noted = window.note_band_submission(idx.clone());
+    assert_eq!(noted, window.has_band());
+    idx
+}
+
+fn build_retained_no_band_scene(w: u32, h: u32, overlay_layer: Layer, key_base: u64) -> FrameDelta {
+    let base_color = Color::rgb(210, 35, 45);
+    let band_green = Color::rgb(30, 195, 70);
+    let band_blue = Color::rgba(40, 100, 240, 140);
+    let band_line = Color::rgb(250, 230, 40);
+    let mut delta = FrameDelta::new();
+    delta.flags.insert(DeltaFlags::FULL);
+    delta.write_row(root_prop(), root_row(1.0, 0.0, 0.0));
+    push_quad_seg(
+        &mut delta,
+        0,
+        Layer::Base,
+        10,
+        [0.0, 0.0, w as f32, h as f32],
+        base_color,
+        RowIndex::ZERO,
+    );
+    push_quad_seg(
+        &mut delta,
+        1,
+        overlay_layer,
+        key_base + 5,
+        [16.0, 16.0, 76.0, 76.0],
+        band_green,
+        RowIndex::ZERO,
+    );
+    push_quad_seg(
+        &mut delta,
+        2,
+        overlay_layer,
+        key_base + 20,
+        [44.0, 44.0, 108.0, 108.0],
+        band_blue,
+        RowIndex::ZERO,
+    );
+    let mut seg = delta.begin_segment(header(3, overlay_layer, key_base + 30));
+    seg.push(&[LineRec::new(
+        [12.0, 114.0],
+        [116.0, 114.0],
+        4.0,
+        Paint::Literal(band_line),
+        RowIndex::ZERO,
+    )]);
+    seg.finish();
+    delta
+}
+
+/// `RetainedTarget` holds zero overlay-band pixels, while compositing onto a
+/// drawable blends all active overlay-band runs (quads, premultiplied alpha,
+/// lines) in exact painter's order, pixel-for-pixel identical to an all-base
+/// reference window. Transitioning a segment from `Layer::Base` to
+/// `Layer::Overlay` removes it from `RetainedTarget` while keeping it on the
+/// drawable.
+#[test]
+fn retained_holds_no_band() {
+    let shared = common::shared();
+    let (w, h) = (128u32, 128u32);
+    let base_color = Color::rgb(210, 35, 45);
+
+    let (mut ref_win, ref_target) = common::window(&shared, w, h);
+    ref_win.apply(&build_retained_no_band_scene(w, h, Layer::Base, 100));
+    ref_win.render_full(&ref_target);
+    let expected_combined = ref_target.read_pixels(&shared);
+
+    let (mut win, target) = common::window(&shared, w, h);
+    win.apply(&build_retained_no_band_scene(w, h, Layer::Overlay, 0));
+    let report = win.render(&target);
+    assert_eq!(report.outcome, Outcome::Full);
+    assert!(win.has_band(), "overlay band is active");
+    assert!(win.has_band_work(), "overlay band needs composite present");
+
+    let retained = target.read_pixels(&shared);
+    assert!(
+        all_pixels(&retained, base_color),
+        "RetainedTarget leaked overlay-band pixels"
+    );
+
+    let onto = drawable(&shared, w, h);
+    composite_and_note(&shared, &mut win, &target, &onto);
+    let composited = read_drawable(&shared, &onto);
+    assert_eq!(
+        differing(&composited, &expected_combined),
+        0,
+        "composite with overlay band differs from reference"
+    );
+    assert!(
+        differing(&composited, &retained) > 4000,
+        "positive control: overlay band visibly drew over retained target"
+    );
+
+    // Promoting a Base segment to Overlay removes it from RetainedTarget while
+    // keeping it on the drawable.
+    let mut delta = FrameDelta::new();
+    push_quad_seg(
+        &mut delta,
+        4,
+        Layer::Base,
+        15,
+        [4.0, 4.0, 12.0, 12.0],
+        Color::rgb(255, 255, 255),
+        RowIndex::ZERO,
+    );
+    win.apply(&delta);
+    win.render(&target);
+    assert_eq!(
+        pixel_at(&target.read_pixels(&shared), w, 8, 8),
+        [255, 255, 255, 255]
+    );
+    let mut promote = FrameDelta::new();
+    push_quad_seg(
+        &mut promote,
+        4,
+        Layer::Overlay,
+        40,
+        [4.0, 4.0, 12.0, 12.0],
+        Color::rgb(255, 255, 255),
+        RowIndex::ZERO,
+    );
+    win.apply(&promote);
+    win.render(&target);
+    assert_eq!(
+        pixel_at(&target.read_pixels(&shared), w, 8, 8),
+        [base_color.b, base_color.g, base_color.r, 255]
+    );
+    composite_and_note(&shared, &mut win, &target, &onto);
+    assert_eq!(
+        pixel_at(&read_drawable(&shared, &onto), w, 8, 8),
+        [255, 255, 255, 255]
+    );
+}
+
+fn verify_band_lifecycle_at_scale(shared: &Arc<DeviceShared>, scale: f32) {
+    let base_color = Color::rgb(30, 50, 120);
+    let band_color = Color::rgba(240, 200, 20, 180);
+    let logical = 64u32;
+    let px = (logical as f32 * scale) as u32;
+    let mut win = WindowRenderer::new(
+        shared,
+        WindowConfig {
+            scale,
+            ..common::small_config()
+        },
+    );
+    let target = RetainedTarget::new(shared, px, px);
+    let onto = drawable(shared, px, px);
+
+    let clip_prop = PropId::new(1, 0).expect("row 1");
+    let clip_row_idx = RowIndex::new(1).expect("row 1");
+    let mut clip_row = RowLocal::new(Some(RowIndex::ZERO), RowKind::Clip);
+    clip_row.params = [16.0, 16.0, 48.0, 48.0];
+
+    let mut full = FrameDelta::new();
+    full.flags.insert(DeltaFlags::FULL);
+    full.write_row(root_prop(), root_row(scale, 0.0, 0.0));
+    full.write_row(clip_prop, clip_row);
+    push_quad_seg(
+        &mut full,
+        0,
+        Layer::Base,
+        0,
+        [0.0, 0.0, logical as f32, logical as f32],
+        base_color,
+        RowIndex::ZERO,
+    );
+    push_quad_seg(
+        &mut full,
+        1,
+        Layer::Overlay,
+        0,
+        [8.0, 8.0, 56.0, 56.0],
+        band_color,
+        clip_row_idx,
+    );
+    win.apply(&full);
+    assert_eq!(win.render(&target).outcome, Outcome::Full);
+    assert!(win.has_band() && win.has_band_work());
+
+    let retained = target.read_pixels(shared);
+    assert!(
+        all_pixels(&retained, base_color),
+        "scale {scale}: retained holds no band"
+    );
+
+    composite_and_note(shared, &mut win, &target, &onto);
+    assert!(!win.has_band_work());
+    let with_band = read_drawable(shared, &onto);
+    let inside = pixel_at(&with_band, px, (32.0 * scale) as u32, (32.0 * scale) as u32);
+    let outside = pixel_at(&with_band, px, (10.0 * scale) as u32, (10.0 * scale) as u32);
+    let base_bgra = [base_color.b, base_color.g, base_color.r, 255];
+    assert_ne!(inside, base_bgra, "scale {scale}: band drew inside clip");
+    assert_eq!(outside, base_bgra, "scale {scale}: band clipped outside");
+
+    // Idle with active band draws 0 frames.
+    let empty = FrameDelta::new();
+    win.apply(&empty);
+    assert_eq!(win.render(&target).outcome, Outcome::IdenticalComposite);
+    assert!(win.has_band() && !win.has_band_work());
+
+    // Unmount skips retained pass and owes 1 clean clear composite.
+    let mut unmount = FrameDelta::new();
+    unmount.remove_segment(seg_id(1));
+    win.apply(&unmount);
+    let r3 = win.render(&target);
+    assert_eq!(r3.outcome, Outcome::IdenticalComposite);
+    assert_eq!(r3.draws, 0);
+    assert!(!win.has_band() && win.has_band_work());
+
+    composite_and_note(shared, &mut win, &target, &onto);
+    assert!(!win.has_band_work());
+    assert_eq!(
+        differing(&read_drawable(shared, &onto), &retained),
+        0,
+        "scale {scale}: drawable band pixels cleared on unmount"
+    );
+
+    // Idle after unmount draws 0 frames.
+    win.apply(&empty);
+    assert_eq!(win.render(&target).outcome, Outcome::IdenticalComposite);
+    assert!(!win.has_band() && !win.has_band_work());
+}
+
+/// Headless GPU pixel proof at 1x and 2x:
+/// - Clipped overlay band draws over the retained composite in one pass.
+/// - Scissor reset lets band draw across the full drawable even when the
+///   composited target covers a smaller top-left sub-rect.
+/// - Unmounting the band skips the retained pass (`IdenticalComposite`),
+///   marks `has_band_work() == true` for exactly one clean composite present
+///   that clears the old band pixels from the drawable, and then idle reports
+///   `has_band_work() == false` (0 frames drawn).
+#[test]
+fn band_draws_over_composite_and_clears_on_unmount() {
+    let shared = common::shared();
+    for scale in [1.0_f32, 2.0_f32] {
+        verify_band_lifecycle_at_scale(&shared, scale);
+    }
+
+    // Scissor reset verification: composite a smaller target (64x64) onto a
+    // 128x128 drawable after globals were uploaded for 128x128; the overlay
+    // band quad at [80..112, 80..112] lies past the target's covered rect
+    // [0..64, 0..64] and must still draw onto the drawable.
+    let (mut win, target_128) = common::window(&shared, 128, 128);
+    let target_64 = RetainedTarget::new(&shared, 64, 64);
+    let onto_128 = drawable(&shared, 128, 128);
+    let mut delta = FrameDelta::new();
+    delta.flags.insert(DeltaFlags::FULL);
+    delta.write_row(root_prop(), root_row(1.0, 0.0, 0.0));
+    push_quad_seg(
+        &mut delta,
+        0,
+        Layer::Base,
+        0,
+        [0.0, 0.0, 128.0, 128.0],
+        Color::rgb(30, 50, 120),
+        RowIndex::ZERO,
+    );
+    push_quad_seg(
+        &mut delta,
+        1,
+        Layer::Overlay,
+        0,
+        [80.0, 80.0, 112.0, 112.0],
+        Color::rgb(250, 40, 200),
+        RowIndex::ZERO,
+    );
+    win.apply(&delta);
+    win.render(&target_128);
+    composite_and_note(&shared, &mut win, &target_64, &onto_128);
+    assert_eq!(
+        pixel_at(&read_drawable(&shared, &onto_128), 128, 96, 96),
+        [200, 40, 250, 255],
+        "composite must reset scissor past target's covered rect before band draw"
+    );
+}
+
+fn setup_band_tick_window(
+    shared: &Arc<DeviceShared>,
+    w: u32,
+    h: u32,
+    base_color: Color,
+) -> (WindowRenderer, RetainedTarget, wgpu::Texture) {
+    let (mut win, target) = common::window(shared, w, h);
+    let onto = drawable(shared, w, h);
+    let band_clip_prop = PropId::new(1, 0).expect("row 1");
+    let band_clip_idx = RowIndex::new(1).expect("row 1");
+    let band_move_prop = PropId::new(2, 0).expect("row 2");
+    let band_move_idx = RowIndex::new(2).expect("row 2");
+
+    let mut band_clip = RowLocal::new(Some(RowIndex::ZERO), RowKind::Clip);
+    band_clip.params = [4.0, 4.0, 124.0, 124.0];
+    let band_move = RowLocal::new(Some(band_clip_idx), RowKind::Affine);
+
+    let mut full = FrameDelta::new();
+    full.flags.insert(DeltaFlags::FULL);
+    full.write_row(root_prop(), root_row(1.0, 0.0, 0.0));
+    full.write_row(band_clip_prop, band_clip);
+    full.write_row(band_move_prop, band_move);
+    push_quad_seg(
+        &mut full,
+        0,
+        Layer::Base,
+        0,
+        [0.0, 0.0, w as f32, h as f32],
+        base_color,
+        RowIndex::ZERO,
+    );
+    push_quad_seg(
+        &mut full,
+        1,
+        Layer::Overlay,
+        0,
+        [10.0, 10.0, 30.0, 30.0],
+        Color::rgb(200, 100, 50),
+        band_move_idx,
+    );
+    win.apply(&full);
+    assert_eq!(win.render(&target).outcome, Outcome::Full);
+    let idx = composite_and_note(shared, &mut win, &target, &onto);
+    shared.wait(&idx, READ_BOUND).expect("warmup completes");
+
+    let mut delta = FrameDelta::new();
+    for warm in 0..2u32 {
+        delta.reset();
+        let moved = RowLocal::new(Some(band_clip_idx), RowKind::Affine).with_affine([
+            [1.0, 0.0],
+            [0.0, 1.0],
+            [(warm * 2) as f32, 0.0],
+        ]);
+        delta.write_row(band_move_prop, moved);
+        win.apply(&delta);
+        assert_eq!(win.render(&target).outcome, Outcome::IdenticalComposite);
+        let idx = composite_and_note(shared, &mut win, &target, &onto);
+        shared
+            .wait(&idx, READ_BOUND)
+            .expect("warmup tick completes");
+    }
+    (win, target, onto)
+}
+
+/// Band-only ticks (rewriting an overlay segment, moving an overlay-only
+/// affine row, or changing an overlay-only clip row) skip the retained render
+/// pass (`Outcome::IdenticalComposite`, 0 retained draws, 0 list rebuilds) and
+/// make 0 heap allocations in `AllocRegion::Own` across steady frames.
+#[test]
+fn band_only_tick_skips_retained_pass_and_allocates_nothing() {
+    let shared = common::shared();
+    let (w, h) = (128u32, 128u32);
+    let base_color = Color::rgb(20, 40, 60);
+    let (mut win, target, onto) = setup_band_tick_window(&shared, w, h, base_color);
+
+    let band_clip_prop = PropId::new(1, 0).expect("row 1");
+    let band_clip_idx = RowIndex::new(1).expect("row 1");
+    let band_move_prop = PropId::new(2, 0).expect("row 2");
+    let band_move_idx = RowIndex::new(2).expect("row 2");
+
+    let (before_ctrl, _) = own_alloc_snapshot();
+    {
+        let _own = AllocRegion::Own.enter();
+        drop(std::hint::black_box(Box::new([42u8; 64])));
+    }
+    assert!(
+        own_alloc_snapshot().0 > before_ctrl,
+        "positive control: counting allocator must observe AllocRegion::Own"
+    );
+
+    let frames_before = win.counters().frames;
+    let identical_before = win.counters().damage.identical_frames;
+    let (mut own_allocs, mut own_bytes) = (0u64, 0u64);
+    let ticks = 30u32;
+    let final_color = Color::rgb(40, 240, 180);
+    let mut delta = FrameDelta::new();
+
+    for tick in 0..ticks {
+        delta.reset();
+        let dx = (tick * 2) as f32;
+        if tick.is_multiple_of(2) {
+            let color = if tick + 2 >= ticks {
+                final_color
+            } else {
+                Color::rgb(200, (tick * 7) as u8, 90)
+            };
+            push_quad_seg(
+                &mut delta,
+                1,
+                Layer::Overlay,
+                0,
+                [10.0, 10.0, 30.0, 30.0],
+                color,
+                band_move_idx,
+            );
+        } else {
+            let mut c = RowLocal::new(Some(RowIndex::ZERO), RowKind::Clip);
+            c.params = [4.0, 4.0, 120.0 + (tick % 4) as f32, 124.0];
+            delta.write_row(band_clip_prop, c);
+        }
+        let moved = RowLocal::new(Some(band_clip_idx), RowKind::Affine).with_affine([
+            [1.0, 0.0],
+            [0.0, 1.0],
+            [dx, 4.0],
+        ]);
+        delta.write_row(band_move_prop, moved);
+
+        let mut enc = encoder(&shared);
+        let (a0, b0) = own_alloc_snapshot();
+        win.apply(&delta);
+        let report = win.render(&target);
+        let needed_present = win.has_band_work();
+        win.composite(&mut enc, &target, &onto);
+        let still_needed = win.has_band_work();
+        let (a1, b1) = own_alloc_snapshot();
+        let idx = shared.submit(enc.finish());
+        let (a2, b2) = own_alloc_snapshot();
+        win.note_band_submission(idx.clone());
+        let (a3, b3) = own_alloc_snapshot();
+        own_allocs += (a1 - a0) + (a3 - a2);
+        own_bytes += (b1 - b0) + (b3 - b2);
+        shared.wait(&idx, READ_BOUND).expect("tick completes");
+
+        assert_eq!(report.outcome, Outcome::IdenticalComposite);
+        assert_eq!(
+            (
+                report.frame,
+                report.draws,
+                report.instances,
+                report.order_bytes
+            ),
+            (0, 0, 0, 0)
+        );
+        assert!(!report.lists_built && !report.lists_patched);
+        assert!(needed_present && !still_needed);
+    }
+
+    assert_eq!(win.counters().frames, frames_before);
+    assert_eq!(
+        win.counters().damage.identical_frames,
+        identical_before + u64::from(ticks)
+    );
+    assert_eq!(
+        (own_allocs, own_bytes),
+        (0, 0),
+        "steady band-only ticks must allocate 0 bytes in AllocRegion::Own"
+    );
+
+    let final_px = read_drawable(&shared, &onto);
+    assert_eq!(
+        pixel_at(&final_px, w, 78, 24),
+        [final_color.b, final_color.g, final_color.r, 255]
+    );
+    assert!(all_pixels(&target.read_pixels(&shared), base_color));
+}
+
+/// Overlay-band slab writes are fenced against the composite submission that
+/// reads them:
+/// - `note_band_submission(idx)` returns `true` when `composite` encoded band
+///   draws (and `false` on a second call or on a non-band/empty-band composite).
+/// - After `note_band_submission(idx)`, an immediate `apply()` while `idx` is
+///   still running on the GPU MUST stage (`!report.in_place`) so Frame N's
+///   band pixels are never corrupted; once `idx` finishes, `apply()` returns
+///   to zero-copy in-place writes (`report.in_place`).
+/// - Across 40 consecutive frames that free retained blocks while a band
+///   segment is visible, noted submissions retire freed blocks cleanly without
+///   overflowing the free queue.
+#[test]
+fn band_submission_is_fenced() {
+    let shared = common::shared();
+    const SIZE: u32 = 1024;
+    let busy = common::busy_pipeline(&shared, BUSY_ITERATIONS);
+    let (mut win, target) = common::window(&shared, SIZE, SIZE);
+    let busy_target = RetainedTarget::new(&shared, SIZE, SIZE);
+
+    let base_color = Color::rgb(15, 25, 45);
+    let old = Color::rgb(220, 20, 60);
+    let new = Color::rgb(10, 200, 120);
+
+    // Non-band window: `note_band_submission` returns `false` with zero work.
+    let (mut plain_win, plain_target) = common::window(&shared, 64, 64);
+    let plain_onto = drawable(&shared, 64, 64);
+    let mut plain_full = FrameDelta::new();
+    plain_full.flags.insert(DeltaFlags::FULL);
+    plain_full.write_row(root_prop(), root_row(1.0, 0.0, 0.0));
+    push_quad_seg(
+        &mut plain_full,
+        0,
+        Layer::Base,
+        0,
+        [0.0, 0.0, 64.0, 64.0],
+        base_color,
+        RowIndex::ZERO,
+    );
+    plain_win.apply(&plain_full);
+    assert_eq!(plain_win.render(&plain_target).outcome, Outcome::Full);
+    let mut plain_enc = encoder(&shared);
+    plain_win.composite(&mut plain_enc, &plain_target, &plain_onto);
+    let plain_idx = shared.submit(plain_enc.finish());
+    assert!(
+        !plain_win.note_band_submission(plain_idx.clone()),
+        "non-band composite must return false from note_band_submission"
+    );
+    shared
+        .wait(&plain_idx, READ_BOUND)
+        .expect("plain composite completes");
+
+    let mut full = FrameDelta::new();
+    full.flags.insert(DeltaFlags::FULL);
+    full.write_row(root_prop(), root_row(1.0, 0.0, 0.0));
+    push_quad_seg(
+        &mut full,
+        0,
+        Layer::Base,
+        0,
+        [0.0, 0.0, SIZE as f32, SIZE as f32],
+        base_color,
+        RowIndex::ZERO,
+    );
+    push_quad_seg(
+        &mut full,
+        1,
+        Layer::Overlay,
+        0,
+        [0.0, 0.0, SIZE as f32, SIZE as f32],
+        old,
+        RowIndex::ZERO,
+    );
+    win.apply(&full);
+    assert_eq!(win.render(&target).outcome, Outcome::Full);
+    assert!(all_pixels(&target.read_pixels(&shared), base_color));
+
+    // Fence via `note_band_submission` while GPU is busy.
+    let drawable_n = drawable(&shared, SIZE, SIZE);
+    let drawable_n1 = drawable(&shared, SIZE, SIZE);
+    let drawable_n2 = drawable(&shared, SIZE, SIZE);
+
+    let mut enc_n = encoder(&shared);
+    busy_pass(&mut enc_n, &busy, &busy_target);
+    win.composite(&mut enc_n, &target, &drawable_n);
+    let idx_n = shared.submit(enc_n.finish());
+    assert!(
+        win.note_band_submission(idx_n.clone()),
+        "band composite must return true from note_band_submission"
+    );
+    assert!(
+        !win.note_band_submission(idx_n),
+        "second note_band_submission without a new band composite is a no-op returning false"
+    );
+    let copy_n = DrawableCopy::queue(&shared, &drawable_n);
+
+    let mut delta_new = FrameDelta::new();
+    push_quad_seg(
+        &mut delta_new,
+        1,
+        Layer::Overlay,
+        0,
+        [0.0, 0.0, SIZE as f32, SIZE as f32],
+        new,
+        RowIndex::ZERO,
+    );
+    let rep_busy = win.apply(&delta_new);
+    assert_eq!(win.render(&target).outcome, Outcome::IdenticalComposite);
+    let idx_n1 = composite_and_note(&shared, &mut win, &target, &drawable_n1);
+
+    assert!(
+        !rep_busy.in_place,
+        "band composite submission is still in flight, so apply must stage"
+    );
+    assert!(
+        all_pixels(&copy_n.read(&shared), old),
+        "Frame N band pixels corrupted: slab write landed in running composite"
+    );
+    assert!(all_pixels(&read_drawable(&shared, &drawable_n1), new));
+    shared
+        .wait(&idx_n1, READ_BOUND)
+        .expect("Frame N+1 completes");
+
+    let mut delta_old = FrameDelta::new();
+    push_quad_seg(
+        &mut delta_old,
+        1,
+        Layer::Overlay,
+        0,
+        [0.0, 0.0, SIZE as f32, SIZE as f32],
+        old,
+        RowIndex::ZERO,
+    );
+    let rep_idle = win.apply(&delta_old);
+    assert!(
+        rep_idle.in_place,
+        "after noted band submission completes, apply returns to in-place writes"
+    );
+    assert_eq!(win.render(&target).outcome, Outcome::IdenticalComposite);
+    let idx_n2 = composite_and_note(&shared, &mut win, &target, &drawable_n2);
+    shared
+        .wait(&idx_n2, READ_BOUND)
+        .expect("Frame N+2 completes");
+    assert!(all_pixels(&read_drawable(&shared, &drawable_n2), old));
+}
+
+/// Across 40 consecutive frames that free retained blocks while a band segment
+/// is visible, noted submissions retire freed blocks cleanly without
+/// overflowing the free queue (R4-4a R2).
+#[test]
+fn band_submission_retires_freed_blocks_across_40_frames() {
+    let shared = common::shared();
+    let base_color = Color::rgb(15, 25, 45);
+    let old = Color::rgb(220, 20, 60);
+    let new = Color::rgb(10, 200, 120);
+    let small_target = RetainedTarget::new(&shared, 64, 64);
+    let small_onto = drawable(&shared, 64, 64);
+    let (mut retire_win, _) = common::window(&shared, 64, 64);
+    let mut init = FrameDelta::new();
+    init.flags.insert(DeltaFlags::FULL);
+    init.write_row(root_prop(), root_row(1.0, 0.0, 0.0));
+    push_quad_seg(
+        &mut init,
+        0,
+        Layer::Base,
+        0,
+        [0.0, 0.0, 64.0, 64.0],
+        base_color,
+        RowIndex::ZERO,
+    );
+    push_quad_seg(
+        &mut init,
+        1,
+        Layer::Overlay,
+        0,
+        [4.0, 4.0, 24.0, 24.0],
+        old,
+        RowIndex::ZERO,
+    );
+    retire_win.apply(&init);
+    retire_win.render(&small_target);
+    let idx0 = composite_and_note(&shared, &mut retire_win, &small_target, &small_onto);
+    shared.wait(&idx0, READ_BOUND).expect("init completes");
+
+    for step in 0..40u32 {
+        let mut d = FrameDelta::new();
+        let count = if step % 2 == 0 { 8 } else { 1 };
+        let mut seg = d.begin_segment(header(1, Layer::Overlay, 0));
+        let quads: Vec<QuadRec> = (0..count)
+            .map(|k| {
+                let x = (k as f32) * 4.0;
+                snapped_quad([x, 4.0, x + 3.0, 20.0], new, RowIndex::ZERO)
+            })
+            .collect();
+        seg.push(&quads);
+        seg.finish();
+        retire_win.apply(&d);
+        assert_eq!(
+            retire_win.render(&small_target).outcome,
+            Outcome::IdenticalComposite
+        );
+        let idx = composite_and_note(&shared, &mut retire_win, &small_target, &small_onto);
+        shared.wait(&idx, READ_BOUND).expect("step completes");
+    }
+    assert_eq!(retire_win.counters().store.free_queue_waits, 0);
+}
+
+/// Calling `apply()` after `composite()` drew overlay band items without a
+/// matching `note_band_submission()` call must panic in debug builds (R4-4a R2/R3).
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "note_band_submission")]
+fn unnoted_band_composite_panics_in_debug() {
+    let shared = common::shared();
+    let (mut win, target) = common::window(&shared, 64, 64);
+    let onto = drawable(&shared, 64, 64);
+    let mut full = FrameDelta::new();
+    full.flags.insert(DeltaFlags::FULL);
+    full.write_row(root_prop(), root_row(1.0, 0.0, 0.0));
+    push_quad_seg(
+        &mut full,
+        0,
+        Layer::Base,
+        0,
+        [0.0, 0.0, 64.0, 64.0],
+        Color::rgb(10, 20, 30),
+        RowIndex::ZERO,
+    );
+    push_quad_seg(
+        &mut full,
+        1,
+        Layer::Overlay,
+        0,
+        [8.0, 8.0, 32.0, 32.0],
+        Color::rgb(220, 40, 40),
+        RowIndex::ZERO,
+    );
+    win.apply(&full);
+    assert_eq!(win.render(&target).outcome, Outcome::Full);
+
+    let mut enc = encoder(&shared);
+    win.composite(&mut enc, &target, &onto);
+    let idx = shared.submit(enc.finish());
+    shared.wait(&idx, READ_BOUND).expect("composite completes");
+
+    // Deliberately omit `win.note_band_submission(idx)` before next `apply`.
+    let mut next = FrameDelta::new();
+    push_quad_seg(
+        &mut next,
+        1,
+        Layer::Overlay,
+        0,
+        [8.0, 8.0, 32.0, 32.0],
+        Color::rgb(40, 220, 40),
+        RowIndex::ZERO,
+    );
+    win.apply(&next);
+}
+
+/// When the drawable extent differs from the retained target's `FrameGlobals`
+/// extent (shrinking, growing, or mixed wider-and-shorter), the overlay band
+/// must project with `viewport = globals_extent` and scissor to
+/// `covered(globals_extent, drawable)` so band geometry renders at exact 1:1
+/// device pixels aligned with the retained layer (never stretched, R4-4a R4).
+#[test]
+fn band_viewport_matches_globals_when_drawable_differs_from_target() {
+    let shared = common::shared();
+    let target_ext = (128u32, 128u32);
+    let (mut win, target) = common::window(&shared, target_ext.0, target_ext.1);
+
+    let base_color = Color::rgb(20, 30, 50);
+    let band_color = Color::rgb(240, 80, 30);
+    let mut full = FrameDelta::new();
+    full.flags.insert(DeltaFlags::FULL);
+    full.write_row(root_prop(), root_row(1.0, 0.0, 0.0));
+    push_quad_seg(
+        &mut full,
+        0,
+        Layer::Base,
+        0,
+        [0.0, 0.0, 128.0, 128.0],
+        base_color,
+        RowIndex::ZERO,
+    );
+    // Band quad spanning device pixels [32..96, 24..88].
+    push_quad_seg(
+        &mut full,
+        1,
+        Layer::Overlay,
+        0,
+        [32.0, 24.0, 96.0, 88.0],
+        band_color,
+        RowIndex::ZERO,
+    );
+    win.apply(&full);
+    assert_eq!(win.render(&target).outcome, Outcome::Full);
+
+    let band_bgra = [band_color.b, band_color.g, band_color.r, 255];
+    let base_bgra = [base_color.b, base_color.g, base_color.r, 255];
+    // `common::window` defaults `clear` to transparent black (`Color::TRANSPARENT`).
+    let clear_bgra = [0, 0, 0, 0];
+
+    // 1. Shrinking drawable (80x96 < 128x128): quad must remain unstretched at
+    //    x in [32..80), y in [24..88) (if stretched by 80/128 = 0.625, x=24
+    //    would erroneously be band_color and x=70 would be base_color!).
+    let shrink = drawable(&shared, 80, 96);
+    let idx = composite_and_note(&shared, &mut win, &target, &shrink);
+    shared.wait(&idx, READ_BOUND).expect("shrink completes");
+    let px = read_drawable(&shared, &shrink);
+    assert_eq!(
+        pixel_at(&px, 80, 24, 50),
+        base_bgra,
+        "left of quad unstretched"
+    );
+    assert_eq!(
+        pixel_at(&px, 80, 36, 50),
+        band_bgra,
+        "inside quad unstretched"
+    );
+    assert_eq!(
+        pixel_at(&px, 80, 74, 50),
+        band_bgra,
+        "right half unstretched"
+    );
+    assert_eq!(
+        pixel_at(&px, 80, 50, 92),
+        base_bgra,
+        "below quad unstretched"
+    );
+
+    // 2. Growing drawable (192x160 > 128x128): quad stays at [32..96, 24..88],
+    //    area outside target [128..192] stays clear.
+    let grow = drawable(&shared, 192, 160);
+    let idx = composite_and_note(&shared, &mut win, &target, &grow);
+    shared.wait(&idx, READ_BOUND).expect("grow completes");
+    let px = read_drawable(&shared, &grow);
+    assert_eq!(pixel_at(&px, 192, 24, 50), base_bgra);
+    assert_eq!(pixel_at(&px, 192, 36, 50), band_bgra);
+    assert_eq!(pixel_at(&px, 192, 92, 50), band_bgra);
+    assert_eq!(pixel_at(&px, 192, 100, 50), base_bgra);
+    assert_eq!(pixel_at(&px, 192, 150, 50), clear_bgra);
+
+    // 3. Mixed drawable (160x64: wider and shorter than 128x128).
+    let mixed = drawable(&shared, 160, 64);
+    let idx = composite_and_note(&shared, &mut win, &target, &mixed);
+    shared.wait(&idx, READ_BOUND).expect("mixed completes");
+    let px = read_drawable(&shared, &mixed);
+    assert_eq!(pixel_at(&px, 160, 24, 40), base_bgra);
+    assert_eq!(pixel_at(&px, 160, 36, 40), band_bgra);
+    assert_eq!(pixel_at(&px, 160, 92, 40), band_bgra);
+    assert_eq!(pixel_at(&px, 160, 100, 40), base_bgra);
+    assert_eq!(pixel_at(&px, 160, 140, 40), clear_bgra);
+}
+
+/// Overlay<->Base transitions, overlay rekeys + order edits + same-delta
+/// remove/reinsert (incremental `O(band)` `BandStore::order`), and FULL reset
+/// with live overlay segments.
+#[test]
+fn band_overlay_base_transitions_rekeys_and_full_reset() {
+    let shared = common::shared();
+    let (mut win, target) = common::window(&shared, 128, 128);
+    let onto = drawable(&shared, 128, 128);
+
+    let bg = Color::rgb(10, 10, 20);
+    let red = Color::rgb(230, 30, 30);
+    let green = Color::rgb(30, 220, 60);
+    let blue = Color::rgb(40, 90, 240);
+    let bgra = |c: Color| [c.b, c.g, c.r, 255];
+    let sample = |win: &mut WindowRenderer| {
+        let idx = composite_and_note(&shared, win, &target, &onto);
+        shared.wait(&idx, READ_BOUND).expect("composite completes");
+        pixel_at(&read_drawable(&shared, &onto), 128, 48, 48)
+    };
+    let box_rect = [16.0, 16.0, 96.0, 96.0];
+
+    // 1. Mount base + two overlapping overlay segments (seg 1 key=10 red, seg 2 key=20 green).
+    let mut full = FrameDelta::new();
+    full.flags.insert(DeltaFlags::FULL);
+    full.write_row(root_prop(), root_row(1.0, 0.0, 0.0));
+    push_quad_seg(
+        &mut full,
+        0,
+        Layer::Base,
+        0,
+        [0.0, 0.0, 128.0, 128.0],
+        bg,
+        RowIndex::ZERO,
+    );
+    push_quad_seg(
+        &mut full,
+        1,
+        Layer::Overlay,
+        10,
+        box_rect,
+        red,
+        RowIndex::ZERO,
+    );
+    push_quad_seg(
+        &mut full,
+        2,
+        Layer::Overlay,
+        20,
+        box_rect,
+        green,
+        RowIndex::ZERO,
+    );
+    win.apply(&full);
+    assert_eq!(win.render(&target).outcome, Outcome::Full);
+    assert_eq!(sample(&mut win), bgra(green));
+
+    // 2a. Order-preserving rekey on live overlay segment (`write_rekeys_with_band`).
+    let mut rekey_only = FrameDelta::new();
+    rekey_only.rekey_keeping_order(seg_id(1), 5);
+    win.apply(&rekey_only);
+    assert_eq!(win.render(&target).outcome, Outcome::IdenticalComposite);
+    assert_eq!(sample(&mut win), bgra(green));
+
+    // 2b. Same-delta remove + reinsert of seg 2 (gen 1) plus order_edit swapping
+    //     seg 1 above seg 2 (exercises incremental O(band) `sort_band`).
+    let mut swap = FrameDelta::new();
+    swap.remove_segment(seg_id(2));
+    {
+        let mut seg = swap.begin_segment(SegmentHeader {
+            id: SegmentId::new(2, 1).unwrap(),
+            layer: Layer::Overlay,
+            order_key: 15,
+            root_row: RowIndex::ZERO,
+            clip_group: 0,
+        });
+        seg.push(&[snapped_quad(box_rect, green, RowIndex::ZERO)]);
+        seg.finish();
+    }
+    swap.set_order_key(seg_id(1), 30);
+    win.apply(&swap);
+    assert_eq!(win.render(&target).outcome, Outcome::IdenticalComposite);
+    assert_eq!(
+        sample(&mut win),
+        bgra(red),
+        "seg 1 order_edit(30) must sort above reinserted seg 2(15)"
+    );
+
+    // 3. Demote seg 1 Overlay -> Base: retained target holds red; seg 2 draws above it.
+    let mut demote = FrameDelta::new();
+    push_quad_seg(
+        &mut demote,
+        1,
+        Layer::Base,
+        5,
+        box_rect,
+        red,
+        RowIndex::ZERO,
+    );
+    win.apply(&demote);
+    assert_ne!(win.render(&target).outcome, Outcome::IdenticalComposite);
+    assert_eq!(
+        pixel_at(&target.read_pixels(&shared), 128, 48, 48),
+        bgra(red)
+    );
+    assert_eq!(sample(&mut win), bgra(green));
+
+    // 4. FULL reset with a fresh overlay segment (blue).
+    let mut reset = FrameDelta::new();
+    reset.flags.insert(DeltaFlags::FULL);
+    reset.write_row(root_prop(), root_row(1.0, 0.0, 0.0));
+    push_quad_seg(
+        &mut reset,
+        0,
+        Layer::Base,
+        0,
+        [0.0, 0.0, 128.0, 128.0],
+        bg,
+        RowIndex::ZERO,
+    );
+    push_quad_seg(
+        &mut reset,
+        3,
+        Layer::Overlay,
+        1,
+        box_rect,
+        blue,
+        RowIndex::ZERO,
+    );
+    win.apply(&reset);
+    assert_eq!(win.render(&target).outcome, Outcome::Full);
+    assert!(all_pixels(&target.read_pixels(&shared), bg));
+    assert_eq!(sample(&mut win), bgra(blue));
+}
+
+/// A base write that compacts the run table moves every live segment's
+/// `runs.start` — including overlay-band segments. `Store::refresh_band` must
+/// notice the compaction count bump and rebuild `BandStore::painter` so a
+/// subsequent row move neither panics nor reads the wrong run (`R4-4a N1`).
+#[test]
+fn band_survives_base_run_table_compaction_and_row_move() {
+    let shared = common::shared();
+    let mut cfg = common::small_config();
+    cfg.max_runs = 64;
+    let mut win = WindowRenderer::new(&shared, cfg);
+    let target = RetainedTarget::new(&shared, 128, 128);
+    let onto = drawable(&shared, 128, 128);
+
+    let bg = Color::rgb(12, 16, 24);
+    let base_fg = Color::rgb(40, 60, 90);
+    let band_col = Color::rgb(240, 120, 30);
+    let band_prop = PropId::new(1, 0).expect("row 1");
+    let band_row = RowIndex::new(1).expect("row 1");
+
+    // Mount base seg 0 with 30 alternating runs FIRST so overlay seg 1 sits at
+    // run index 30; shrinking seg 0 and triggering compaction drops runs.len()
+    // well below 30 so any stale BandStore::painter[*].run panics out-of-bounds.
+    let mut full = FrameDelta::new();
+    full.flags.insert(DeltaFlags::FULL);
+    full.write_row(root_prop(), root_row(1.0, 0.0, 0.0));
+    full.write_row(
+        band_prop,
+        RowLocal::new(Some(RowIndex::ZERO), RowKind::Affine),
+    );
+    {
+        let mut seg = full.begin_segment(header(0, Layer::Base, 0));
+        seg.push(&[
+            QuadRec::new([0.0, 0.0, 128.0, 128.0], Paint::Literal(bg), RowIndex::ZERO)
+                .with_common_flags(flags::SNAP),
+        ]);
+        for i in 0..15u32 {
+            let y = 100.0 + i as f32;
+            seg.push(&[LineRec::new(
+                [0.0, y],
+                [8.0, y],
+                1.0,
+                Paint::Literal(base_fg),
+                RowIndex::ZERO,
+            )]);
+            seg.push(&[QuadRec::new(
+                [0.0, y, 4.0, y + 1.0],
+                Paint::Literal(base_fg),
+                RowIndex::ZERO,
+            )]);
+        }
+        seg.finish();
+    }
+    push_quad_seg(
+        &mut full,
+        1,
+        Layer::Overlay,
+        0,
+        [8.0, 8.0, 40.0, 40.0],
+        band_col,
+        band_row,
+    );
+    win.apply(&full);
+    assert_eq!(win.render(&target).outcome, Outcome::Full);
+    let idx = composite_and_note(&shared, &mut win, &target, &onto);
+    shared.wait(&idx, READ_BOUND).expect("init completes");
+
+    // Shrink base seg 0 and churn with alternating 1-run / 2-run writes (zero
+    // overlay writes) until the run table compacts; overlay seg 1's run moves
+    // from index 31 down to index <= 2 while runs.len() drops well below 31.
+    let compactions_before = win.counters().store.compactions;
+    for step in 0..80u32 {
+        let mut churn = FrameDelta::new();
+        let mut seg = churn.begin_segment(header(0, Layer::Base, 0));
+        seg.push(&[
+            QuadRec::new([0.0, 0.0, 128.0, 128.0], Paint::Literal(bg), RowIndex::ZERO)
+                .with_common_flags(flags::SNAP),
+        ]);
+        if step % 2 == 1 {
+            seg.push(&[LineRec::new(
+                [0.0, 124.0],
+                [20.0, 124.0],
+                2.0,
+                Paint::Literal(base_fg),
+                RowIndex::ZERO,
+            )]);
+        }
+        seg.finish();
+        win.apply(&churn);
+        win.render(&target);
+        if win.counters().store.compactions > compactions_before {
+            break;
+        }
+    }
+    assert!(
+        win.counters().store.compactions > compactions_before,
+        "positive control: base churn must compact the run table"
+    );
+    // Flush any pending present cleanly before moving only the overlay's row.
+    let idx = composite_and_note(&shared, &mut win, &target, &onto);
+    shared.wait(&idx, READ_BOUND).expect("post-compaction draw");
+
+    // Move the overlay's row by (+48, 0) with zero overlay segment writes.
+    let mut move_row = FrameDelta::new();
+    move_row.write_row(
+        band_prop,
+        RowLocal::new(Some(RowIndex::ZERO), RowKind::Affine).with_affine([
+            [1.0, 0.0],
+            [0.0, 1.0],
+            [48.0, 0.0],
+        ]),
+    );
+    win.apply(&move_row);
+    assert_eq!(win.render(&target).outcome, Outcome::IdenticalComposite);
+    assert!(
+        win.has_band_work(),
+        "row move after base run-table compaction must mark overlay band dirty"
+    );
+    let idx = composite_and_note(&shared, &mut win, &target, &onto);
+    shared.wait(&idx, READ_BOUND).expect("moved draw");
+    let px = read_drawable(&shared, &onto);
+    assert_eq!(pixel_at(&px, 128, 24, 24), [bg.b, bg.g, bg.r, 255]);
+    assert_eq!(
+        pixel_at(&px, 128, 24 + 48, 24),
+        [band_col.b, band_col.g, band_col.r, 255]
+    );
+}
+
+/// Calling `render()` directly (render-only frame, e.g. refit) after
+/// `composite()` drew overlay band items without a matching
+/// `note_band_submission()` must panic in debug builds (`R4-4a N3`).
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "note_band_submission")]
+fn unnoted_band_composite_panics_on_render_only_frame() {
+    let shared = common::shared();
+    let (mut win, target) = common::window(&shared, 64, 64);
+    let onto = drawable(&shared, 64, 64);
+    let mut full = FrameDelta::new();
+    full.flags.insert(DeltaFlags::FULL);
+    full.write_row(root_prop(), root_row(1.0, 0.0, 0.0));
+    push_quad_seg(
+        &mut full,
+        0,
+        Layer::Overlay,
+        0,
+        [8.0, 8.0, 32.0, 32.0],
+        Color::rgb(220, 40, 40),
+        RowIndex::ZERO,
+    );
+    win.apply(&full);
+    win.render(&target);
+    let mut enc = encoder(&shared);
+    win.composite(&mut enc, &target, &onto);
+    let idx = shared.submit(enc.finish());
+    shared.wait(&idx, READ_BOUND).expect("composite completes");
+    // Render-only frame without noting submission must trip begin()'s assert.
+    win.render(&target);
+}
+
+/// Calling `note_band_submission()` between `apply()` and `render()` of the
+/// same frame is unsupported and must panic in debug builds (`R4-4a N3`).
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "between apply and render")]
+fn mid_frame_note_band_submission_panics_in_debug() {
+    let shared = common::shared();
+    let (mut win, target) = common::window(&shared, 64, 64);
+    let onto = drawable(&shared, 64, 64);
+    let mut full = FrameDelta::new();
+    full.flags.insert(DeltaFlags::FULL);
+    full.write_row(root_prop(), root_row(1.0, 0.0, 0.0));
+    push_quad_seg(
+        &mut full,
+        0,
+        Layer::Overlay,
+        0,
+        [8.0, 8.0, 32.0, 32.0],
+        Color::rgb(220, 40, 40),
+        RowIndex::ZERO,
+    );
+    win.apply(&full);
+    win.render(&target);
+    let idx = composite_and_note(&shared, &mut win, &target, &onto);
+    shared.wait(&idx, READ_BOUND).expect("composite completes");
+
+    // Start a new frame with apply(), then erroneously call note_band_submission before render().
+    win.apply(&FrameDelta::new());
+    win.note_band_submission(idx);
+}
+
+/// `composite_for_capture` renders the overlay band onto an offscreen drawable
+/// without clearing `has_band_work()` or arming `note_band_submission` (`N7`),
+/// and content loss clears `has_band()` cleanly (`N4`).
+#[test]
+fn band_capture_composite_preserves_dirty_and_does_not_arm_assert() {
+    let shared = common::shared();
+    let (mut win, target) = common::window(&shared, 64, 64);
+    let capture = drawable(&shared, 64, 64);
+    let glass = drawable(&shared, 64, 64);
+    let bg = Color::rgb(10, 20, 30);
+    let band_col = Color::rgb(240, 60, 120);
+
+    let mut full = FrameDelta::new();
+    full.flags.insert(DeltaFlags::FULL);
+    full.write_row(root_prop(), root_row(1.0, 0.0, 0.0));
+    push_quad_seg(
+        &mut full,
+        0,
+        Layer::Base,
+        0,
+        [0.0, 0.0, 64.0, 64.0],
+        bg,
+        RowIndex::ZERO,
+    );
+    push_quad_seg(
+        &mut full,
+        1,
+        Layer::Overlay,
+        0,
+        [16.0, 16.0, 48.0, 48.0],
+        band_col,
+        RowIndex::ZERO,
+    );
+    win.apply(&full);
+    assert_eq!(win.render(&target).outcome, Outcome::Full);
+    assert!(win.has_band() && win.has_band_work());
+
+    // Capture composite onto offscreen texture: renders band pixels, keeps
+    // has_band_work() == true, and does NOT arm the un-noted present assert.
+    let mut enc = encoder(&shared);
+    win.composite_for_capture(&mut enc, &target, &capture);
+    let idx = shared.submit(enc.finish());
+    shared.wait(&idx, READ_BOUND).expect("capture completes");
+    assert_eq!(
+        pixel_at(&read_drawable(&shared, &capture), 64, 32, 32),
+        [band_col.b, band_col.g, band_col.r, 255]
+    );
+    assert!(
+        win.has_band_work(),
+        "capture composite must not steal owed window present"
+    );
+
+    // Next apply without note_band_submission must not panic.
+    win.apply(&FrameDelta::new());
+    win.render(&target);
+    assert!(win.has_band_work());
+
+    // Real window present consumes dirty and requires note_band_submission.
+    let idx_g = composite_and_note(&shared, &mut win, &target, &glass);
+    shared.wait(&idx_g, READ_BOUND).expect("glass completes");
+    assert!(!win.has_band_work());
+
+    // Simulated content loss clears has_band() immediately (composite skips band).
+    #[cfg(feature = "testing")]
+    {
+        win.simulate_content_loss();
+        assert!(!win.has_band());
+    }
+}
+
+/// Moving an entry-less viewport row over retained children while an overlay
+/// segment is live still damages the retained target accurately (`N8`), and an
+/// over-budget overlay segment in the transient region draws cleanly.
+#[test]
+fn band_entryless_viewport_move_and_transient_band() {
+    let shared = common::shared();
+    let (mut win, target) = common::window(&shared, 128, 128);
+    let onto = drawable(&shared, 128, 128);
+    let bg = Color::rgb(12, 18, 28);
+    let child_col = Color::rgb(40, 200, 120);
+    let band_col = Color::rgb(240, 80, 40);
+
+    let vp_prop = PropId::new(1, 0).expect("vp row");
+    let vp_row = RowIndex::new(1).expect("vp row");
+    let child_prop = PropId::new(2, 0).expect("child row");
+    let child_row = RowIndex::new(2).expect("child row");
+    let mut vp_local = RowLocal::new(Some(RowIndex::ZERO), RowKind::Clip);
+    vp_local.params = [16.0, 16.0, 64.0, 64.0];
+
+    // Retained child lives on child_row under entry-less clip viewport vp_row;
+    // an overlay band segment lives on root.
+    let mut full = FrameDelta::new();
+    full.flags.insert(DeltaFlags::FULL);
+    full.write_row(root_prop(), root_row(1.0, 0.0, 0.0));
+    full.write_row(vp_prop, vp_local);
+    full.write_row(child_prop, RowLocal::new(Some(vp_row), RowKind::Affine));
+    push_quad_seg(
+        &mut full,
+        0,
+        Layer::Base,
+        0,
+        [0.0, 0.0, 128.0, 128.0],
+        bg,
+        RowIndex::ZERO,
+    );
+    push_quad_seg(
+        &mut full,
+        1,
+        Layer::Base,
+        1,
+        [0.0, 0.0, 128.0, 128.0],
+        child_col,
+        child_row,
+    );
+    push_quad_seg(
+        &mut full,
+        2,
+        Layer::Overlay,
+        0,
+        [96.0, 96.0, 120.0, 120.0],
+        band_col,
+        RowIndex::ZERO,
+    );
+    win.apply(&full);
+    assert_eq!(win.render(&target).outcome, Outcome::Full);
+    let idx = composite_and_note(&shared, &mut win, &target, &onto);
+    shared.wait(&idx, READ_BOUND).expect("init completes");
+
+    // Shrink the entry-less viewport row to [16..40, 16..40] while band is live.
+    let mut shrink_vp = FrameDelta::new();
+    vp_local.params = [16.0, 16.0, 40.0, 40.0];
+    shrink_vp.write_row(vp_prop, vp_local);
+    win.apply(&shrink_vp);
+    assert_ne!(
+        win.render(&target).outcome,
+        Outcome::IdenticalComposite,
+        "moving an entry-less viewport over retained children must damage target"
+    );
+    let damaged_px = target.read_pixels(&shared);
+    let ref_target = RetainedTarget::new(&shared, 128, 128);
+    win.render_full(&ref_target);
+    assert_eq!(
+        differing(&damaged_px, &ref_target.read_pixels(&shared)),
+        0,
+        "entry-less viewport damage must match render_full bit-exact"
+    );
+
+    // Transient-region overlay band (tight budget forces Place::Transient).
+    let mut tight = common::small_config();
+    tight.budget_bytes = 1;
+    let mut win_t = WindowRenderer::new(&shared, tight);
+    let target_t = RetainedTarget::new(&shared, 64, 64);
+    let onto_t = drawable(&shared, 64, 64);
+    let mut d = FrameDelta::new();
+    d.flags.insert(DeltaFlags::FULL);
+    d.write_row(root_prop(), root_row(1.0, 0.0, 0.0));
+    push_quad_seg(
+        &mut d,
+        0,
+        Layer::Base,
+        0,
+        [0.0, 0.0, 64.0, 64.0],
+        bg,
+        RowIndex::ZERO,
+    );
+    push_quad_seg(
+        &mut d,
+        1,
+        Layer::Overlay,
+        0,
+        [8.0, 8.0, 32.0, 32.0],
+        band_col,
+        RowIndex::ZERO,
+    );
+    win_t.apply(&d);
+    assert!(
+        win_t.counters().store.over_budget > 0,
+        "tight budget placed overlay band segment in transient region"
+    );
+    assert_eq!(win_t.render(&target_t).outcome, Outcome::Full);
+    let idx_t = composite_and_note(&shared, &mut win_t, &target_t, &onto_t);
+    shared
+        .wait(&idx_t, READ_BOUND)
+        .expect("transient completes");
+    assert_eq!(
+        pixel_at(&read_drawable(&shared, &onto_t), 64, 16, 16),
+        [band_col.b, band_col.g, band_col.r, 255]
+    );
+}

@@ -118,6 +118,7 @@ impl KindAlloc {
     }
 
     /// Grow the space to `capacity` records; every block keeps its place.
+    #[inline]
     pub(crate) fn grow(&mut self, capacity: u32) {
         self.space.grow(capacity);
     }
@@ -182,6 +183,7 @@ impl KindAlloc {
     /// Free `block`, which submissions up to `reader` may read (0: none
     /// read it). It is reused only after [`Self::retire`] reaches
     /// `reader`. The caller has made room ([`Self::pending_room`]).
+    #[inline]
     pub(crate) fn free(&mut self, block: Block, reader: u64) {
         debug_assert!(block.capacity > 0, "a free of no block");
         self.stats.frees += 1;
@@ -214,7 +216,15 @@ impl KindAlloc {
 
     /// Every submission up to `done` is complete: give back the blocks
     /// they were the last to read.
+    #[inline]
     pub(crate) fn retire(&mut self, done: u64) {
+        if self.queued > 0 {
+            self.retire_queued(done);
+        }
+    }
+
+    #[inline(never)]
+    fn retire_queued(&mut self, done: u64) {
         while self.queued > 0 {
             let Pending { block, reader } = self.pending[self.head];
             if reader > done {
