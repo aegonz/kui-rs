@@ -16,7 +16,7 @@ use kui::testing::{
     ALLOC_WARM_UP, AllocRegion, Counting, Env, Harness, Modifiers, NamedKey, Snapshot,
     counting_allocator, shared_font_library,
 };
-use kui_reference::{AppHandles, DECK, format_count, options_with_fonts, root, setup};
+use kui_reference::{DECK, Reference, format_count, options_with_fonts, root};
 
 #[global_allocator]
 static ALLOC: Counting = counting_allocator();
@@ -41,11 +41,11 @@ fn steady_hover_tab_counter_scroll_typing_and_live_resize_allocate_nothing() {
         .with_max_drawable_px(Some((2560, 1600)))
         .with_background(DECK)
         .with_pixels();
-    let mut handles: Option<AppHandles> = None;
-    let mut harness = Harness::with_setup(env, opts.config, root(styles), |window| {
-        handles = Some(setup(window));
-    });
-    let handles = handles.expect("setup ran");
+    let mut harness = Harness::with_root(env, opts.config, |cx| root(cx, styles));
+    let screen = *harness
+        .body::<Root<Reference>>(harness.root())
+        .expect("window root is Root<Reference>")
+        .component();
     assert!(harness.start_glyphs(&fonts));
     assert!(harness.wait_for_glyphs(Duration::from_secs(5)));
 
@@ -97,7 +97,7 @@ fn steady_hover_tab_counter_scroll_typing_and_live_resize_allocate_nothing() {
     }
     assert!(harness.wait_for_glyphs(Duration::from_secs(5)));
     harness.edit(|lease| {
-        let _ = lease.update(handles.app, |app, marks| {
+        let _ = lease.update(screen.app(), |app, marks| {
             let _ = app.count.set(marks, 0);
             let _ = app.count_text.set(marks, format_count(0));
         });
@@ -113,13 +113,13 @@ fn steady_hover_tab_counter_scroll_typing_and_live_resize_allocate_nothing() {
         harness.presents() - presents_before >= 24,
         "counter arm must present real frames"
     );
-    assert!(snapshot(harness.core_mut(), handles).count >= 24);
+    assert!(snapshot(harness.core_mut(), screen).count >= 24);
 
-    assert_monotonic_scroll_allocs(&mut harness, handles, vx, vy);
-    assert_resize_and_typing_allocs(&mut harness, handles);
+    assert_monotonic_scroll_allocs(&mut harness, screen, vx, vy);
+    assert_resize_and_typing_allocs(&mut harness, screen);
 }
 
-fn assert_monotonic_scroll_allocs(harness: &mut Harness, handles: AppHandles, vx: f32, vy: f32) {
+fn assert_monotonic_scroll_allocs(harness: &mut Harness, screen: Reference, vx: f32, vy: f32) {
     // Uncounted full-list warm-up pass scrolling all the way to the bottom of
     // the 1,000 labels to discover exact max_y and settle every raster/buffer,
     // then returning cleanly to 0 before the counted monotonic sweep.
@@ -129,7 +129,7 @@ fn assert_monotonic_scroll_allocs(harness: &mut Harness, handles: AppHandles, vx
     loop {
         harness.wheel_pixels(vx, vy, 0.0, -1_200.0);
         harness.step();
-        let cur_y = snapshot(harness.core_mut(), handles).scroll_offset[1];
+        let cur_y = snapshot(harness.core_mut(), screen).scroll_offset[1];
         if (cur_y - prev_y).abs() < 1e-3 {
             break;
         }
@@ -143,7 +143,7 @@ fn assert_monotonic_scroll_allocs(harness: &mut Harness, handles: AppHandles, vx
     assert!(harness.wait_for_glyphs(Duration::from_secs(5)));
 
     harness.edit(|lease| {
-        ScrollState::set_offset(lease, handles.scroll, 0.0, 0.0);
+        ScrollState::set_offset(lease, screen.scroll(), 0.0, 0.0);
     });
     harness.step();
     assert!(harness.wait_for_glyphs(Duration::from_secs(5)));
@@ -156,7 +156,7 @@ fn assert_monotonic_scroll_allocs(harness: &mut Harness, handles: AppHandles, vx
     let step_dy = (max_y * 0.94) / total_ticks;
     let mut scroll_i = 0u64;
     let presents_before = harness.presents();
-    let offset_before = snapshot(harness.core_mut(), handles).scroll_offset[1];
+    let offset_before = snapshot(harness.core_mut(), screen).scroll_offset[1];
     let c_scroll = harness.assert_no_allocs(SCROLL_TICKS, |h| {
         if scroll_i.is_multiple_of(3) {
             #[expect(
@@ -176,7 +176,7 @@ fn assert_monotonic_scroll_allocs(harness: &mut Harness, handles: AppHandles, vx
         }
         scroll_i += 1;
     });
-    let offset_after = snapshot(harness.core_mut(), handles).scroll_offset[1];
+    let offset_after = snapshot(harness.core_mut(), screen).scroll_offset[1];
     assert_eq!(app_and_own(c_scroll), (0, 0));
     assert!(
         harness.presents() - presents_before >= u64::from(SCROLL_TICKS),
@@ -189,7 +189,7 @@ fn assert_monotonic_scroll_allocs(harness: &mut Harness, handles: AppHandles, vx
     );
 }
 
-fn assert_resize_and_typing_allocs(harness: &mut Harness, handles: AppHandles) {
+fn assert_resize_and_typing_allocs(harness: &mut Harness, screen: Reference) {
     // 5. Steady live window resize sweep within max_drawable_px (R4-3 + RA0):
     // 0 app, 0 own, 0 backing texture reallocations!
     let resize_steps: [(u32, u32); 6] = [
@@ -262,7 +262,7 @@ fn assert_resize_and_typing_allocs(harness: &mut Harness, handles: AppHandles) {
     eprintln!("unseen string 'AAPLZQ9!' allocs: app={unseen_app} own={unseen_own}");
     assert!(harness.wait_for_glyphs(Duration::from_secs(5)));
     assert_eq!(
-        snapshot(harness.core_mut(), handles).symbol.text(),
+        snapshot(harness.core_mut(), screen).symbol.text(),
         "AAPLZQ9!"
     );
 

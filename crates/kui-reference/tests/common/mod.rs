@@ -6,13 +6,11 @@
 
 use std::sync::{Arc, Mutex};
 
+use kui::app::CoreWindow;
 use kui::core::node::{NodeFlags, NodeId, NodeKind};
 use kui::prelude::*;
 use kui::testing::{Env, Harness, Tapped, shared_font_library, tap};
-use kui_reference::{
-    AppHandles, AppState, AppStyles, DECK, FIELD_CAPACITY, Reference, format_count,
-    options_with_fonts, root, setup,
-};
+use kui_reference::{AppStyles, DECK, Reference, format_count, options_with_fonts, root};
 
 /// Plain snapshot of `RA0`'s model and scroll state, used to seed a fresh
 /// window for incremental-equals-fresh comparisons.
@@ -27,48 +25,37 @@ pub struct AppSnapshot {
 }
 
 /// Read the complete model and scroll snapshot from `window`.
-pub fn snapshot(window: &mut CoreWindow, handles: AppHandles) -> AppSnapshot {
+pub fn snapshot(window: &mut CoreWindow, screen: Reference) -> AppSnapshot {
     let lease = window.lease();
-    let app = lease.state(handles.app).expect("AppState installed");
+    let app = lease.state(screen.app()).expect("AppState installed");
     AppSnapshot {
         count: *app.count.get(&lease),
         symbol: app.symbol.get(&lease).clone(),
         note: app.note.get(&lease).clone(),
         submissions: *app.submissions.get(&lease),
         last_submitted: *app.last_submitted.get(&lease),
-        scroll_offset: ScrollState::get_offset(&lease, handles.scroll),
+        scroll_offset: ScrollState::get_offset(&lease, screen.scroll()),
     }
 }
 
-/// Install the M1 theme and populate `window` from `snap`, for building a fresh
-/// window matching an incremental window's exact model state.
-pub fn setup_snapshot(window: &mut CoreWindow, snap: &AppSnapshot) -> AppHandles {
-    let mut lease = window.lease();
-    let themes =
-        Theme::new(Scheme::DARK_TITANIUM, Palette::PERSIMMON, Feel::RUBBER).install(&mut lease);
-    assert!(Root::<Reference>::set_look(&mut lease, themes.look()));
-    let app = lease.insert_state(|cx| AppState {
-        count: cx.local(snap.count),
-        count_text: cx.local(format_count(snap.count)),
-        symbol: FieldState::with_capacity(cx, FIELD_CAPACITY),
-        note: FieldState::with_capacity(cx, FIELD_CAPACITY),
-        submissions: cx.local(snap.submissions),
-        last_submitted: cx.local(snap.last_submitted),
-    });
-    let _ = lease.update(app, |st, marks| {
+/// Seed an already-created [`Reference`] screen from `snap` before frame 1,
+/// for building a fresh window matching an incremental window's exact model
+/// state.
+pub fn seed_snapshot(lease: &mut Lease<'_>, screen: Reference, snap: &AppSnapshot) {
+    let _ = lease.update(screen.app(), |st, marks| {
+        let _ = st.count.set(marks, snap.count);
+        let _ = st.count_text.set(marks, format_count(snap.count));
         st.symbol.edit(marks, |v| *v = snap.symbol.clone());
         st.note.edit(marks, |v| *v = snap.note.clone());
+        let _ = st.submissions.set(marks, snap.submissions);
+        let _ = st.last_submitted.set(marks, snap.last_submitted);
     });
-    let scroll =
-        lease.insert_state(|cx| ScrollState::at(cx, snap.scroll_offset[0], snap.scroll_offset[1]));
-    let handles = AppHandles { app, scroll };
-    let root_id = lease.root();
-    lease
-        .body_mut::<Root<Reference>>(root_id)
-        .expect("window root is Root<Reference>")
-        .component
-        .handles = Some(handles);
-    handles
+    ScrollState::set_offset(
+        lease,
+        screen.scroll(),
+        snap.scroll_offset[0],
+        snap.scroll_offset[1],
+    );
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -168,22 +155,25 @@ pub fn locate_widgets(harness: &Harness) -> ScreenWidgets {
 pub fn spawn_app(
     env: Env,
     snap: Option<&AppSnapshot>,
-) -> (Harness, AppHandles, AppStyles, Arc<Mutex<Tapped>>) {
+) -> (Harness, Reference, AppStyles, Arc<Mutex<Tapped>>) {
     let fonts = shared_font_library();
     let (opts, styles) = options_with_fonts(Arc::clone(&fonts));
     let tapped = Arc::new(Mutex::new(Tapped::default()));
-    let mut handles: Option<AppHandles> = None;
-    let harness = Harness::tapped_with_setup(
+    let harness = Harness::tapped_with_root(
         env.with_background(DECK),
         opts.config,
-        root(styles),
-        |window| {
-            handles = Some(match snap {
-                Some(s) => setup_snapshot(window, s),
-                None => setup(window),
-            });
+        |cx| {
+            let body = root(cx, styles);
+            if let Some(s) = snap {
+                seed_snapshot(cx, *body.component(), s);
+            }
+            body
         },
         tap(&tapped),
     );
-    (harness, handles.expect("setup ran"), styles, tapped)
+    let screen = *harness
+        .body::<Root<Reference>>(harness.root())
+        .expect("window root is Root<Reference>")
+        .component();
+    (harness, screen, styles, tapped)
 }

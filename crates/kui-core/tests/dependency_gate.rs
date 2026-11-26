@@ -775,3 +775,79 @@ fn kui_counters_has_no_dependencies() {
     // The renderer bench reaches it, so the graph read is the real one.
     assert!(reached(graph, "kui-render-bench").contains("kui-counters"));
 }
+
+/// Patterns forbidden in the public reference app and examples once `Unrooted`
+/// and `SetupCx` construct the root body directly with its state handles and
+/// theme look (R4 source gate).
+const FORBIDDEN_SETUP_PATTERNS: &[&str] = &["body_mut", "set_look(", "Option<StateId"];
+
+fn find_forbidden_setup_patterns(source: &str) -> Vec<(usize, &'static str)> {
+    let mut hits = Vec::new();
+    for (idx, line) in source.lines().enumerate() {
+        for &pat in FORBIDDEN_SETUP_PATTERNS {
+            if line.contains(pat) {
+                hits.push((idx + 1, pat));
+            }
+        }
+    }
+    hits
+}
+
+fn collect_rs_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+    for entry in std::fs::read_dir(dir).expect("read directory") {
+        let path = entry.expect("dir entry").path();
+        if path.is_dir() {
+            collect_rs_files(&path, out);
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
+            out.push(path);
+        }
+    }
+}
+
+#[test]
+fn reference_and_examples_avoid_post_mount_root_patching() {
+    // Positive controls: the scanner catches each forbidden pattern.
+    assert_eq!(
+        find_forbidden_setup_patterns("lease.body_mut::<Root<App>>(root)"),
+        vec![(1, "body_mut")]
+    );
+    assert_eq!(
+        find_forbidden_setup_patterns("Root::<App>::set_look(&mut lease, themes.look())"),
+        vec![(1, "set_look(")]
+    );
+    assert_eq!(
+        find_forbidden_setup_patterns("handles: Option<StateId<Model>>"),
+        vec![(1, "Option<StateId")]
+    );
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let dirs = [
+        root.join("crates/kui-reference/src"),
+        root.join("crates/kui-app/examples"),
+        root.join("crates/kui-proofs/src"),
+    ];
+    let mut files = Vec::new();
+    for dir in &dirs {
+        collect_rs_files(dir, &mut files);
+    }
+    files.sort();
+    assert!(
+        files.len() >= 6,
+        "expected >= 6 source files in reference + examples + proofs, found {}",
+        files.len()
+    );
+
+    let mut offenders = Vec::new();
+    for file in &files {
+        let src = std::fs::read_to_string(file).expect("read source file");
+        for (line, pat) in find_forbidden_setup_patterns(&src) {
+            let rel = file.strip_prefix(&root).unwrap_or(file);
+            offenders.push(format!("{}:{line}: forbidden `{pat}`", rel.display()));
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "reference app or examples still patch the root post-mount:\n{}",
+        offenders.join("\n")
+    );
+}

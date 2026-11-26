@@ -1,5 +1,5 @@
-//! Coverage for `kui_app::testing` input helpers (`with_setup`,
-//! `tapped_with_setup`, `pointer_click`, `wheel_lines`, `wheel_pixels`,
+//! Coverage for `kui_app::testing` input helpers (`with_root`,
+//! `tapped_with_root`, `pointer_click`, `wheel_lines`, `wheel_pixels`,
 //! `wheel_sequence`, `key_char`, `key_text`, `key_named`, `resize`,
 //! `resize_logical`, `wait_for_glyphs`) and `Drawn::check_equivalent`
 //! (including negative controls rejecting mismatches).
@@ -135,13 +135,11 @@ fn harness_input_setup_resize_and_glyph_helpers_deliver_end_to_end() {
         })
         .with_background(Color::rgb(0x14, 0x16, 0x1a))
         .with_pixels();
-    let mut harness = Harness::tapped_with_setup(
+    let mut harness = Harness::tapped_with_root(
         env,
         config,
-        (),
-        |window| {
-            let mut lease = window.lease();
-            let root = lease.root();
+        |cx| {
+            let root = cx.root();
             let spec = MountSpec {
                 flags: NodeFlags::POINTER | NodeFlags::FOCUSABLE | NodeFlags::SCROLLS_Y,
                 ..MountSpec::new(NodeKind::new(7)).segment(SegmentSpec {
@@ -150,8 +148,7 @@ fn harness_input_setup_resize_and_glyph_helpers_deliver_end_to_end() {
                 })
             };
             child_id = Some(
-                lease
-                    .mount(Some(root), At::End, spec, Recorder::new(Some(style)))
+                cx.mount(Some(root), At::End, spec, Recorder::new(Some(style)))
                     .expect("mount recorder"),
             );
         },
@@ -251,4 +248,33 @@ fn drawn_check_equivalent_detects_mismatches() {
         },
     );
     assert!(drawn_a.check_equivalent(&drawn_extra_seg).is_err());
+}
+
+/// Guards the viewport-before-setup order in `CoreWindow::new`: inside
+/// `Harness::with_root`'s closure, `cx.viewport()`, `cx.scale()`, and
+/// `cx.text_mut()` already match `Env` before frame 1 runs.
+#[test]
+fn with_root_sets_viewport_and_text_before_setup_closure_runs() {
+    let fonts = shared_font_library();
+    let mut declared = DeclaredStyles::new();
+    let _ = declared.declare(&TextStyle::default().font_size(14.0).max_lines(1));
+    let config = Config::default().with_text(TextConfig::new(fonts, declared));
+    let expected = Viewport {
+        width: 720,
+        height: 480,
+        scale: 2.0,
+    };
+    let env = Env::PANEL.with_viewport(expected);
+    let mut seen_viewport = None;
+    let mut seen_scale = None;
+    let mut seen_text = None;
+    let harness = Harness::with_root(env, config, |cx| {
+        seen_viewport = Some(cx.viewport());
+        seen_scale = Some(cx.scale());
+        seen_text = Some(cx.text_mut().is_some());
+    });
+    assert_eq!(seen_viewport, Some(expected));
+    assert_eq!(seen_scale, Some(expected.scale));
+    assert_eq!(seen_text, Some(true));
+    assert_eq!(harness.core().viewport(), expected);
 }

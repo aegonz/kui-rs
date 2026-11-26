@@ -26,7 +26,7 @@ use kui_types::{Color, Size};
 use crate::drawing::clear_colour;
 use crate::glyphs::{self, GlyphWorker};
 use crate::window::Tap;
-use crate::{CoreWindow, Drawing, Viewport};
+use crate::{CoreWindow, Drawing, SetupCx, Viewport};
 
 /// Refreshes a new or busy harness may take to settle: its frame, two
 /// idle slots to stop the link, and the reading's arrival.
@@ -35,9 +35,6 @@ const SETTLE: u32 = 16;
 /// Frame records the harness's own timings hub keeps (`metrics`).
 #[cfg(feature = "metrics")]
 const TIMINGS_RING: usize = 256;
-
-/// One-shot window setup callback run before the harness settles frame 1.
-type Setup<'a> = Box<dyn FnOnce(&mut CoreWindow) + 'a>;
 
 /// The window a harness runs: its size, its display's refresh, its screen's
 /// maximum drawable size, and whether it draws.
@@ -165,26 +162,26 @@ impl Harness {
     ///
     /// As [`Self::new`].
     pub fn with_config(env: Env, config: Config, root: impl Body) -> Self {
-        Self::make(env, config, root, None, None)
+        Self::make(env, config, move |_| root, None)
     }
 
-    /// [`Self::with_config`], running `setup` once on the window before its
-    /// first frame settles (as [`crate::run`] runs its setup callback).
+    /// [`Self::with_config`], building the root body through `root` with a
+    /// [`SetupCx`] before the window's first frame settles (as [`crate::run`]
+    /// runs its root closure).
     ///
-    /// Under `metrics`, any hub attached inside `setup` via
-    /// [`CoreWindow::attach_timings`] is handed to the headless loop instead
+    /// Under `metrics`, any hub attached inside `root` via
+    /// [`SetupCx::attach_timings`] is handed to the headless loop instead
     /// of creating a fresh default hub.
     ///
     /// # Panics
     ///
     /// As [`Self::new`].
-    pub fn with_setup(
+    pub fn with_root<B: Body>(
         env: Env,
         config: Config,
-        root: impl Body,
-        setup: impl FnOnce(&mut CoreWindow),
+        root: impl FnOnce(&mut SetupCx<'_>) -> B,
     ) -> Self {
-        Self::make(env, config, root, Some(Box::new(setup)), None)
+        Self::make(env, config, root, None)
     }
 
     /// [`Self::with_config`], with `tap` called with every frame's delta
@@ -199,36 +196,29 @@ impl Harness {
         root: impl Body,
         tap: impl FnMut(&FrameDelta) + Send + 'static,
     ) -> Self {
-        Self::make(env, config, root, None, Some(Box::new(tap)))
+        Self::make(env, config, move |_| root, Some(Box::new(tap)))
     }
 
-    /// [`Self::tapped`], running `setup` once on the window before its first
-    /// frame settles (and before `tap` sees frame 1's delta).
+    /// [`Self::tapped`], building the root body through `root` with a
+    /// [`SetupCx`] before the first frame settles (and before `tap` sees
+    /// frame 1's delta).
     ///
     /// # Panics
     ///
     /// As [`Self::new`].
-    pub fn tapped_with_setup(
+    pub fn tapped_with_root<B: Body>(
         env: Env,
         config: Config,
-        root: impl Body,
-        setup: impl FnOnce(&mut CoreWindow),
+        root: impl FnOnce(&mut SetupCx<'_>) -> B,
         tap: impl FnMut(&FrameDelta) + Send + 'static,
     ) -> Self {
-        Self::make(
-            env,
-            config,
-            root,
-            Some(Box::new(setup)),
-            Some(Box::new(tap)),
-        )
+        Self::make(env, config, root, Some(Box::new(tap)))
     }
 
-    fn make(
+    fn make<B: Body>(
         env: Env,
         config: Config,
-        root: impl Body,
-        setup: Option<Setup<'_>>,
+        root: impl FnOnce(&mut SetupCx<'_>) -> B,
         tap: Option<Box<Tap>>,
     ) -> Self {
         let drawing = env.pixels.then(|| {
@@ -255,9 +245,6 @@ impl Harness {
             }
             let mut core = CoreWindow::new(env.viewport, wake, config, root, drawing)
                 .with_max_drawable_px(env.max_drawable_px);
-            if let Some(setup) = setup {
-                setup(&mut core);
-            }
             if let Some(tap) = tap {
                 core.tap(tap);
             }
@@ -268,7 +255,7 @@ impl Harness {
             core
         })
         .with_max_drawable_px(env.max_drawable_px);
-        // The harness's own hub (or one attached in `setup`), never registered:
+        // The harness's own hub (or one attached in `root`), never registered:
         // no report reads it.
         #[cfg(feature = "metrics")]
         let timings = attached_timings.unwrap_or_else(|| {

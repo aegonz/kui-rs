@@ -1182,12 +1182,14 @@ fn w2a_scroll_host_lines_pixels_and_momentum_through_core_window() {
         viewport,
         &WakeSlot::new(),
         cfg,
-        Root::new(W2aScrollScreen {
-            scroll: None,
-            screen: None,
-            style,
-            with_chrome: true,
-        }),
+        |_| {
+            Root::new(W2aScrollScreen {
+                scroll: None,
+                screen: None,
+                style,
+                with_chrome: true,
+            })
+        },
         None,
     );
     let scroll_st = {

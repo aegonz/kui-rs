@@ -838,7 +838,7 @@ fn a_window_made_covered_wakes_for_its_feeds_only() {
             height: 100,
             scale: 2.0,
         };
-        let window = CoreWindow::new(viewport, &wake, Config::default(), Blank, None)
+        let window = CoreWindow::new(viewport, &wake, Config::default(), |_| Blank, None)
             .with_occluded(occluded);
         let made = wake.take();
         let (_cell, mut timer) = Latest::new(window.changes(), 0_u64);

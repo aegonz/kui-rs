@@ -8,9 +8,9 @@
 //! - Between switches, the window is idle and builds/presents nothing.
 //! - Once warm, steady switches allocate 0 in app/core/widgets and in the
 //!   renderer's own work (positive control: a planted allocation is counted).
-//! - Under `metrics`, `CoreWindow::attach_timings` wired through
-//!   `Harness::with_setup` receives real committed `FrameTimings` records, and
-//!   `CoreWindow::set_frame_probe` (`before`, `after`, and `presented`) runs
+//! - Under `metrics`, `SetupCx::attach_timings` wired through
+//!   `Harness::with_root` receives real committed `FrameTimings` records, and
+//!   `SetupCx::set_frame_probe` (`before`, `after`, and `presented`) runs
 //!   on the UI thread with zero full-frame and zero inter-switch settle
 //!   allocations.
 
@@ -202,39 +202,6 @@ fn frame_probe_and_attach_timings_record_commits_and_zero_full_frame_allocs() {
 
     let env = Env::PANEL;
     let theme = Theme::new(Scheme::DARK_TITANIUM, Palette::PERSIMMON, Feel::RUBBER);
-    let mut attached: Option<Arc<WindowTimings>> = None;
-    let mut harness = Harness::with_setup(env, board_config(), Root::new(Board), |core| {
-        attached = Some(core.attach_timings(64));
-    });
-    let attached = attached.expect("setup attached a timings hub");
-    assert!(
-        Arc::ptr_eq(&attached, harness.timings()),
-        "Harness::with_setup forwards the attached hub to the loop"
-    );
-    assert!(
-        attached.ring().total_committed() >= 1,
-        "initial settled frame commits to the attached hub"
-    );
-
-    let (themes, switch_feel) = harness.edit(|lease| {
-        let themes = theme.install(lease);
-        assert!(Root::<Board>::set_look(lease, themes.look()));
-        let switch_feel = themes.add_feel(lease, &SWITCH);
-        (themes, switch_feel)
-    });
-    harness.steps(8);
-
-    let (wake_cell, mut trigger) = Latest::new(harness.core().changes(), 0_u64);
-    kui_core::state! {
-        struct Keep {
-            _cell: Latest<u64>,
-        }
-    }
-    harness.edit(|lease| {
-        lease.insert_state(|_| Keep { _cell: wake_cell });
-    });
-    harness.steps(4);
-
     let counters = Arc::new(ProbeCounters::default());
     counters.last_replanned.store(true, Ordering::Relaxed);
     counters
@@ -243,9 +210,36 @@ fn frame_probe_and_attach_timings_record_commits_and_zero_full_frame_allocs() {
     counters
         .last_settle_allocs
         .store(u64::MAX, Ordering::Relaxed);
-    harness
-        .core_mut()
-        .set_frame_probe(build_test_probe(themes, switch_feel, &counters));
+
+    kui_core::state! {
+        struct Keep {
+            _cell: Latest<u64>,
+        }
+    }
+
+    let mut attached: Option<Arc<WindowTimings>> = None;
+    let mut trigger: Option<kui_core::cells::LatestTx<u64>> = None;
+    let mut harness = Harness::with_root(env, board_config(), |cx| {
+        attached = Some(cx.attach_timings(64));
+        let (wake_cell, tx) = Latest::new(cx.changes(), 0_u64);
+        trigger = Some(tx);
+        cx.insert_state(|_| Keep { _cell: wake_cell });
+        let themes = theme.install(cx);
+        let switch_feel = themes.add_feel(&mut **cx, &SWITCH);
+        cx.set_frame_probe(build_test_probe(themes, switch_feel, &counters));
+        themes.root(Board)
+    });
+    let attached = attached.expect("root closure attached a timings hub");
+    let mut trigger = trigger.expect("root closure created trigger");
+    assert!(
+        Arc::ptr_eq(&attached, harness.timings()),
+        "Harness::with_root forwards the attached hub to the loop"
+    );
+    assert!(
+        attached.ring().total_committed() >= 1,
+        "initial settled frame commits to the attached hub"
+    );
+    harness.steps(4);
 
     let committed_before = attached.ring().total_committed();
     // Warm up through the probe, then verify full-frame + settle allocs are 0.

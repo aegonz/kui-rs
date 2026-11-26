@@ -15,7 +15,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use kui_app::{CoreWindow, RunError, WindowOptions, run};
+use kui_app::{RunError, SetupCx, WindowOptions, run};
 use kui_core::cells::Latest;
 use kui_core::phase::{Body, Config, PropsCx, Rd, TextConfig, lane};
 use kui_records::{
@@ -36,9 +36,7 @@ const WIDTH: f32 = 1100.0;
 /// Glyphs to draw: each one's slot and origin, in points.
 type Line = Vec<(u32, [f32; 2])>;
 
-#[derive(Default)]
 struct Glyphs {
-    scale: f32,
     lines: Vec<Line>,
     /// Each slot's key: a slot per glyph drawn.
     keys: Vec<GlyphKeyBits>,
@@ -46,23 +44,62 @@ struct Glyphs {
     digits: [u32; 10],
     cell: f32,
     baseline: f32,
-    seconds: Option<Latest<u64>>,
+    seconds: Latest<u64>,
 }
 
 impl Glyphs {
-    /// `text` at `size` points, its top-left at `top` points.
-    fn shape(&mut self, window: &mut CoreWindow, size: f32, top: f32, text: &str) -> Line {
-        let (scale, style) = (self.scale, TextStyle::default().font_size(size));
-        let engine = window.phases_mut().text_mut().expect("the window has text");
-        let shaped = Arc::clone(engine.shape_style(text, &style, None, scale));
-        let (x0, y0) = ((LEFT * scale).round(), (top * scale).round());
-        let runs = shaped.glyph_runs().iter().flat_map(|run| run.located());
-        runs.map(|(key, [x, y])| {
-            self.keys.push(GlyphKeyBits::from_words(key.to_bits()));
-            let slot = (self.keys.len() - 1) as u32;
-            (slot, [(x0 + x as f32) / scale, (y0 + y as f32) / scale])
-        })
-        .collect()
+    /// Shape every line at the window's first scale, create the tick cell,
+    /// and return the root body wired to it.
+    fn new(cx: &mut SetupCx<'_>) -> Self {
+        let scale = cx.viewport().scale;
+        let mut keys = Vec::new();
+        let (lines, digits, cell, baseline) = {
+            let mut shape = |size: f32, top: f32, text: &str| -> Line {
+                let style = TextStyle::default().font_size(size);
+                let engine = cx.text_mut().expect("the window has text");
+                let shaped = Arc::clone(engine.shape_style(text, &style, None, scale));
+                let (x0, y0) = ((LEFT * scale).round(), (top * scale).round());
+                let runs = shaped.glyph_runs().iter().flat_map(|run| run.located());
+                runs.map(|(key, [x, y])| {
+                    keys.push(GlyphKeyBits::from_words(key.to_bits()));
+                    let slot = (keys.len() - 1) as u32;
+                    (slot, [(x0 + x as f32) / scale, (y0 + y as f32) / scale])
+                })
+                .collect()
+            };
+            let mut lines = Vec::with_capacity(SIZES.len());
+            let mut top = 16.0;
+            for size in SIZES {
+                lines.push(shape(size, top, TEXT));
+                top += size * 1.5;
+            }
+            // Each digit twice: its slot, and the widest advance as the cell.
+            let mut digits = [0; 10];
+            let mut cell = 0.0_f32;
+            let mut baseline = 0.0_f32;
+            for (digit, slot) in digits.iter_mut().enumerate() {
+                let pair = shape(COUNT.0, top, &digit.to_string().repeat(2));
+                *slot = pair[0].0;
+                cell = cell.max(pair[1].1[0] - pair[0].1[0]);
+                baseline = pair[0].1[1];
+            }
+            (lines, digits, cell, baseline)
+        };
+        let (seconds, mut tick) = Latest::new(cx.changes(), 0_u64);
+        std::thread::spawn(move || {
+            for n in 1.. {
+                std::thread::sleep(Duration::from_secs(1));
+                tick.store(n);
+            }
+        });
+        Self {
+            lines,
+            keys,
+            digits,
+            cell,
+            baseline,
+            seconds,
+        }
     }
 
     /// Segment `index`: `line`'s glyphs, within `size` of its baseline,
@@ -96,7 +133,7 @@ impl Body for Glyphs {
     /// A full frame writes every slot and every line; every frame Props
     /// runs in (a full one, a tick) writes the count.
     fn props(&mut self, rd: &Rd<'_, lane::Props>, cx: &mut PropsCx<'_>) {
-        let seconds = self.seconds.as_ref().map_or(0, |cell| rd.latest(cell));
+        let seconds = rd.latest(&self.seconds);
         let origin = cx
             .origin_row()
             .expect("the window's root is a segment root");
@@ -136,37 +173,5 @@ fn main() -> Result<(), RunError> {
         config: Config::default().with_text(TextConfig::new(fonts, styles)),
         ..WindowOptions::default()
     };
-    run(
-        options,
-        |_| Glyphs::default(),
-        |window| {
-            let mut scene = Glyphs {
-                scale: window.viewport().scale,
-                ..Glyphs::default()
-            };
-            let mut top = 16.0;
-            for size in SIZES {
-                let line = scene.shape(window, size, top, TEXT);
-                scene.lines.push(line);
-                top += size * 1.5;
-            }
-            // Each digit twice: its slot, and the widest advance as the cell.
-            for digit in 0..10 {
-                let pair = scene.shape(window, COUNT.0, top, &digit.to_string().repeat(2));
-                scene.digits[digit] = pair[0].0;
-                scene.cell = scene.cell.max(pair[1].1[0] - pair[0].1[0]);
-                scene.baseline = pair[0].1[1];
-            }
-            let (seconds, mut tick) = Latest::new(window.changes(), 0_u64);
-            scene.seconds = Some(seconds);
-            std::thread::spawn(move || {
-                for n in 1.. {
-                    std::thread::sleep(Duration::from_secs(1));
-                    tick.store(n);
-                }
-            });
-            let root = window.root();
-            *window.lease().body_mut::<Glyphs>(root).expect("the scene") = scene;
-        },
-    )
+    run(options, Glyphs::new)
 }

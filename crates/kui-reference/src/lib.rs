@@ -18,6 +18,9 @@ use std::sync::{Arc, OnceLock};
 
 use kui::prelude::*;
 
+/// The window's theme: Dark Titanium chrome, Persimmon accent, Soft Rubber feel.
+pub const THEME: Theme = Theme::new(Scheme::DARK_TITANIUM, Palette::PERSIMMON, Feel::RUBBER);
+
 /// The deck: the window's ground, under every widget (w-design §6's
 /// elevation 0), derived directly from [`Scheme::DARK_TITANIUM`]'s
 /// [`Token::Bg`] layer background.
@@ -89,15 +92,6 @@ state! {
     }
 }
 
-/// Window-scoped state handles installed by [`setup`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AppHandles {
-    /// Counter and form state.
-    pub app: StateId<AppState>,
-    /// 1,000-label list scroll offset state.
-    pub scroll: StateId<ScrollState>,
-}
-
 /// Format the counter readout on the stack (`0` heap allocations).
 #[must_use]
 pub fn format_count(count: u32) -> InlineText<32> {
@@ -163,30 +157,51 @@ fn row_label(index: usize) -> Text {
 /// submissions, and scrolling trigger zero top-level rebuilds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Reference {
-    /// Installed state handles (populated by [`setup`] before frame 1).
-    pub handles: Option<AppHandles>,
-    /// Declared styles from [`options_with_fonts`] or [`options_system`].
-    pub styles: AppStyles,
+    app: StateId<AppState>,
+    scroll: StateId<ScrollState>,
+    styles: AppStyles,
 }
 
 impl Reference {
-    /// Construct a [`Reference`] screen wired to `styles` (handles are attached
-    /// by [`setup`] before the first frame).
+    /// Create the screen's window-scoped state and construct the screen over it.
     #[must_use]
-    pub const fn new(styles: AppStyles) -> Self {
+    pub fn new(lease: &mut Lease<'_>, styles: AppStyles) -> Self {
+        let app = lease.insert_state(|cx| AppState {
+            count: cx.local(0),
+            count_text: cx.local(format_count(0)),
+            symbol: FieldState::with_capacity(cx, FIELD_CAPACITY),
+            note: FieldState::with_capacity(cx, FIELD_CAPACITY),
+            submissions: cx.local(0),
+            last_submitted: cx.local(InlineText::from_str_truncating(INITIAL_SUBMITTED)),
+        });
+        let scroll = lease.insert_state(ScrollState::new);
         Self {
-            handles: None,
+            app,
+            scroll,
             styles,
         }
+    }
+
+    /// Counter and form state handle.
+    #[must_use]
+    pub const fn app(&self) -> StateId<AppState> {
+        self.app
+    }
+
+    /// 1,000-label list scroll offset state handle.
+    #[must_use]
+    pub const fn scroll(&self) -> StateId<ScrollState> {
+        self.scroll
     }
 }
 
 impl Component for Reference {
     fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-        let Some(handles) = self.handles else {
-            return;
-        };
-        let styles = self.styles;
+        let Self {
+            app,
+            scroll,
+            styles,
+        } = *self;
         ui.surface(Surface::deck().padding(EdgeInsets::all(16.0)), |ui| {
             ui.column(Flex::column().gap(14.0).cross(Cross::Stretch), |ui| {
                 ui.add(Label::text("KUI Reference - M1", styles.heading));
@@ -195,20 +210,11 @@ impl Component for Reference {
                     .row(Flex::row().gap(16.0).cross(Cross::Stretch), |ui| {
                         ui.sized(SizedBox::width(360.0), |ui| {
                             ui.column(Flex::column().gap(12.0).cross(Cross::Stretch), |ui| {
-                                ui.add(CounterPanel {
-                                    app: handles.app,
-                                    styles,
-                                });
-                                ui.add(FormPanel {
-                                    app: handles.app,
-                                    styles,
-                                });
+                                ui.add(CounterPanel { app, styles });
+                                ui.add(FormPanel { app, styles });
                             });
                         });
-                        ui.flex(1).add(ListPanel {
-                            scroll: handles.scroll,
-                            styles,
-                        });
+                        ui.flex(1).add(ListPanel { scroll, styles });
                     });
             });
         });
@@ -363,40 +369,12 @@ impl Component for ListRow {
     }
 }
 
-/// Wrap [`Reference`] in the window [`Root`] body.
+/// Build the window's root: install [`THEME`], create the screen's state, and
+/// wrap [`Reference`] in the themed [`Root`].
 #[must_use]
-pub const fn root(styles: AppStyles) -> Root<Reference> {
-    Root::new(Reference::new(styles))
-}
-
-/// Install the M1 theme (Dark Titanium / Persimmon / Soft Rubber) and initial
-/// window-scoped [`AppState`] + [`ScrollState`] on `window` before frame 1.
-///
-/// # Panics
-///
-/// When `window`'s root body is not [`Root<Reference>`].
-pub fn setup(window: &mut CoreWindow) -> AppHandles {
-    let mut lease = window.lease();
-    let themes =
-        Theme::new(Scheme::DARK_TITANIUM, Palette::PERSIMMON, Feel::RUBBER).install(&mut lease);
-    assert!(Root::<Reference>::set_look(&mut lease, themes.look()));
-    let app = lease.insert_state(|cx| AppState {
-        count: cx.local(0),
-        count_text: cx.local(format_count(0)),
-        symbol: FieldState::with_capacity(cx, FIELD_CAPACITY),
-        note: FieldState::with_capacity(cx, FIELD_CAPACITY),
-        submissions: cx.local(0),
-        last_submitted: cx.local(InlineText::from_str_truncating(INITIAL_SUBMITTED)),
-    });
-    let scroll = lease.insert_state(ScrollState::new);
-    let handles = AppHandles { app, scroll };
-    let root_id = lease.root();
-    lease
-        .body_mut::<Root<Reference>>(root_id)
-        .expect("window root is Root<Reference>")
-        .component
-        .handles = Some(handles);
-    handles
+pub fn root(cx: &mut SetupCx<'_>, styles: AppStyles) -> Root<Reference> {
+    let themes = THEME.install(cx);
+    themes.root(Reference::new(cx, styles))
 }
 
 /// Build [`WindowOptions`] and [`AppStyles`] backed by an explicit

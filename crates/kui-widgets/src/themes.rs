@@ -11,6 +11,7 @@ use crate::look::{Look, Scope, Theme};
 use crate::theme::{
     ACCENT_TOKENS, APP_SLOTS, AccentBlock, CHROME_TOKENS, ChromeBlock, FIXED_SLOTS, Palette, Scheme,
 };
+use crate::widget::{Component, Root};
 
 mod sealed {
     /// Seals [`super::ThemeWrite`]: the switches may need more of a
@@ -305,10 +306,15 @@ impl Themes {
         Self { state, root }
     }
 
-    /// The root scope's look with the ambient blocks, which
-    /// [`crate::Root::set_look`] gives the window's root.
+    /// The root scope's look with the ambient blocks, which [`Self::root`]
+    /// or [`crate::Root::set_look`] gives the window's root.
     pub const fn look(self) -> Look {
         Look::of(self.root)
+    }
+
+    /// The window's root showing `component` under the installed theme.
+    pub const fn root<C: Component>(self, component: C) -> Root<C> {
+        Root::with_look(component, self.look())
     }
 
     /// The registry's state, which an [`Action`] of a switch names.

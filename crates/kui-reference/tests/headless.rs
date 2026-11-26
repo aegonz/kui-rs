@@ -27,7 +27,9 @@ use kui::core::phase::{BUILD, MEASURE, PLACE};
 use kui::prelude::*;
 use kui::testing::{Env, Harness, Modifiers, NamedKey, Tapped, shared_font_library};
 use kui::types::srgb_to_linear;
-use kui_reference::{AppHandles, DECK, WINDOW_SIZE, options_system};
+use kui_reference::{
+    DECK, LIST_COUNT, Reference, WINDOW_SIZE, options_system, options_with_fonts, root,
+};
 
 /// Serialize tests that start the shared GPU device's single glyph raster
 /// worker (`Harness::start_glyphs`).
@@ -310,7 +312,7 @@ fn next_u64(rng: &mut u64) -> u64 {
 
 fn assert_incremental_matches_fresh(
     harness: &mut Harness,
-    handles: AppHandles,
+    screen: Reference,
     inc_tapped: &Arc<Mutex<Tapped>>,
     checkpoint: usize,
     check_pixels: bool,
@@ -328,7 +330,7 @@ fn assert_incremental_matches_fresh(
         );
     }
 
-    let snap = snapshot(harness.core_mut(), handles);
+    let snap = snapshot(harness.core_mut(), screen);
     let viewport = harness.core().viewport();
     let w = locate_widgets(harness);
     let focus_slot = [
@@ -719,4 +721,52 @@ fn check_scroll_clip_at_scale(scale: f32) {
 fn scroll_viewport_clips_labels_pixel_exact_at_1x_and_2x() {
     check_scroll_clip_at_scale(1.0);
     check_scroll_clip_at_scale(2.0);
+}
+
+#[test]
+fn no_blank_window_from_root_alone() {
+    let fonts = shared_font_library();
+    let (opts, styles) = options_with_fonts(fonts);
+    let env = Env::PANEL
+        .with_viewport(Viewport {
+            width: 1280,
+            height: 800,
+            scale: 1.0,
+        })
+        .with_background(DECK);
+    let harness = Harness::with_root(env, opts.config, |cx| root(cx, styles));
+    let w = locate_widgets(&harness);
+    let all = collect_window_rects(&harness);
+    assert!(
+        all.len() > LIST_COUNT as usize * 2,
+        "root alone must mount the full screen and all 1,000 keyed rows (got {} nodes)",
+        all.len()
+    );
+    // Scroll -> Padding -> Column holding all 1,000 keyed ListRows.
+    let nodes = harness.core().phases().nodes();
+    let padding = nodes
+        .children(w.scroll_vp.0)
+        .and_then(|c| c.into_iter().next())
+        .expect("scroll viewport mounts padding");
+    let rows_parent = nodes
+        .children(padding)
+        .and_then(|c| c.into_iter().next())
+        .expect("padding mounts keyed rows column");
+    let row_count = nodes
+        .children(rows_parent)
+        .expect("rows column mounted")
+        .into_iter()
+        .count();
+    assert_eq!(
+        row_count, LIST_COUNT as usize,
+        "all 1,000 keyed ListRow children must be mounted"
+    );
+    let root_body = harness
+        .body::<Root<Reference>>(harness.root())
+        .expect("root is Root<Reference>");
+    assert_ne!(
+        root_body.look(),
+        Look::BARE,
+        "root must carry the installed theme look"
+    );
 }

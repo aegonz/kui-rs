@@ -82,7 +82,7 @@ use winit::window::{Window, WindowId};
 
 use crate::drawing::{Drawing, clear_colour};
 use crate::glyphs::{self, GlyphWorker};
-use crate::window::{CoreWindow, Viewport, renderer_config};
+use crate::window::{CoreWindow, SetupCx, Viewport, renderer_config};
 
 /// What [`run`] opens.
 #[derive(Debug, Clone)]
@@ -150,29 +150,28 @@ impl std::fmt::Display for RunError {
 
 impl std::error::Error for RunError {}
 
-/// Open a window that shows `root` and run it until it closes.
+/// Open a window whose root is built by `root` and run it until it closes.
 ///
 /// Call it on the main thread, once per process: winit makes one event
 /// loop per process, and a second call returns [`RunError::EventLoop`].
 /// Quitting from the app's menu ends the process inside `run`, after the
 /// UI thread has been joined, so `run` does not return then.
 ///
-/// `root` makes the root node's body, for the window's first viewport.
-/// `setup` runs once on the main thread, before the window's UI thread
-/// starts. It can add states and flags through [`CoreWindow::lease`], or
-/// make off-thread cells against [`CoreWindow::changes`], and it may use
-/// the window's text engine, which is handed to the UI thread after it.
-/// The window's first frame writes everything.
+/// `root` runs once on the main thread, before the window's UI thread
+/// starts, with a [`SetupCx`] holding the window's [`kui_core::phase::Lease`]
+/// and first [`Viewport`]. It can add states and flags through the lease,
+/// make off-thread cells against [`kui_core::phase::Lease::changes`], and use
+/// the window's text engine, which is handed to the UI thread after it, and
+/// returns the root node's body. The window's first frame writes everything.
 ///
 /// # Errors
 ///
 /// No GPU device, no event loop, a window that could not be opened, or a
 /// UI thread that panicked ([`RunError`]).
-pub fn run<B, R, S>(options: WindowOptions, root: R, setup: S) -> Result<(), RunError>
+pub fn run<B, R>(options: WindowOptions, root: R) -> Result<(), RunError>
 where
     B: Body,
-    R: FnOnce(Viewport) -> B + 'static,
-    S: FnOnce(&mut CoreWindow) + 'static,
+    R: FnOnce(&mut SetupCx<'_>) -> B + 'static,
 {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: if cfg!(target_os = "macos") {
@@ -221,10 +220,7 @@ where
         options,
         make: Some(Box::new(
             move |viewport, wake: &Arc<WakeSlot>, config, drawing| {
-                let mut window =
-                    CoreWindow::new(viewport, wake, config, root(viewport), Some(drawing));
-                setup(&mut window);
-                window
+                CoreWindow::new(viewport, wake, config, root, Some(drawing))
             },
         )),
         instance,
@@ -1053,7 +1049,7 @@ mod tests {
             },
             &wake,
             Config::default(),
-            EmptyBody,
+            |_| EmptyBody,
             None,
         );
         let timings = core.attach_timings(16);

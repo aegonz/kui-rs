@@ -13,7 +13,7 @@ use std::process::ExitCode;
 use kui_app::{WindowOptions, run};
 use kui_core::cells::Local;
 use kui_core::input::{Event, Handled};
-use kui_core::node::{NodeFlags, NodeId};
+use kui_core::node::NodeFlags;
 use kui_core::phase::{Body, EventCx, Lease, PaintCx, Rd, StateId, lane};
 use kui_records::Paint;
 use kui_types::{Color, Size};
@@ -37,21 +37,25 @@ kui_core::state! {
 }
 
 /// The button and the chart.
-#[derive(Default)]
 pub struct Exit {
-    /// The chart's cell, set up before the first frame.
-    chart: Option<StateId<Chart>>,
+    /// The chart's cell.
+    chart: StateId<Chart>,
     /// The clicks the bars on glass show.
     drawn: Option<u32>,
 }
 
 impl Exit {
-    /// The scene, before its cell is set up.
-    pub const fn new() -> Self {
-        Self {
-            chart: None,
-            drawn: None,
-        }
+    /// Create the chart's cell, let the root take the pointer, and return the
+    /// scene wired to it.
+    pub fn new(lease: &mut Lease<'_>) -> Self {
+        let chart = lease.insert_state(|cx| Chart {
+            clicks: cx.local(0),
+        });
+        let root = lease.root();
+        lease
+            .set_flags(root, NodeFlags::POINTER)
+            .expect("the root takes the pointer");
+        Self { chart, drawn: None }
     }
 
     /// The clicks the bars on glass show (`None` before the first frame).
@@ -73,7 +77,7 @@ impl Body for Exit {
     /// The button and the bars at the chart's clicks: a click re-records
     /// the root's segment.
     fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
-        let clicks = self.chart.map_or(0, |st| *rd.local(&rd.state(st).clicks));
+        let clicks = *rd.local(&rd.state(self.chart).clicks);
         cx.fill_rect(BUTTON, Paint::Literal(BUTTON_COLOR));
         for index in 0..BARS {
             cx.fill_rect(Self::bar(index, clicks), Paint::Literal(BAR_COLOR));
@@ -83,29 +87,18 @@ impl Body for Exit {
 
     /// A down on the button counts a click.
     fn event(&mut self, cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
-        let (Event::Down { at, .. }, Some(st)) = (*event, self.chart) else {
+        let Event::Down { at, .. } = *event else {
             return Handled::No;
         };
         let [left, top, right, bottom] = BUTTON;
         if !((left..right).contains(&at.x) && (top..bottom).contains(&at.y)) {
             return Handled::No;
         }
-        cx.update(st, |chart, marks| {
+        cx.update(self.chart, |chart, marks| {
             chart.clicks.edit(marks, |clicks| *clicks += 1)
         });
         Handled::Yes
     }
-}
-
-/// Give the scene its cell, and let its root take the pointer.
-pub fn setup(lease: &mut Lease<'_>, root: NodeId) {
-    let st = lease.insert_state(|cx| Chart {
-        clicks: cx.local(0),
-    });
-    lease.body_mut::<Exit>(root).expect("the scene").chart = Some(st);
-    lease
-        .set_flags(root, NodeFlags::POINTER)
-        .expect("the root takes the pointer");
 }
 
 fn main() -> ExitCode {
@@ -115,14 +108,7 @@ fn main() -> ExitCode {
         background: Color::rgb(24, 24, 28),
         ..WindowOptions::default()
     };
-    let opened = run(
-        options,
-        |_viewport| Exit::new(),
-        |window| {
-            let root = window.root();
-            setup(&mut window.lease(), root);
-        },
-    );
+    let opened = run(options, |cx| Exit::new(cx));
     match opened {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

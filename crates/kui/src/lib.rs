@@ -63,7 +63,15 @@
 //! ) {
 //! }
 //! fn _traits<W: Words>() {}
-//! let _ = run::<(), fn(Viewport), fn(&mut CoreWindow)>;
+//! let _ = run::<(), fn(&mut SetupCx<'_>)>;
+//! ```
+//!
+//! `CoreWindow` stays on [`app`] rather than in [`prelude`]:
+//!
+//! ```compile_fail,E0412
+//! use kui::prelude::*;
+//!
+//! fn _no_core_window(_: &CoreWindow) {}
 //! ```
 //!
 //! A view, from the prelude alone: a component names its nodes with the
@@ -108,6 +116,7 @@
 //!
 //! let root = Root::new(Screen { rows: vec![1, 2] });
 //! let _ = kui::core::phase::Phases::new(Config::default(), || {}, root);
+//! let _ = run::<Root<Screen>, fn(&mut SetupCx<'_>) -> Root<Screen>>;
 //! ```
 //!
 //! A widget and a component in one file, with both globs: no name clashes
@@ -206,7 +215,7 @@ pub use kui_app::testing;
 /// What an app names: `use kui::prelude::*`.
 pub mod prelude {
     // The window (kui-app).
-    pub use kui_app::{CoreWindow, RunError, Viewport, WindowOptions, run};
+    pub use kui_app::{RunError, SetupCx, Viewport, WindowOptions, run};
     // The cells an app's state is made of (kui-core).
     pub use kui_core::cells::{ByPtr, Latest, LatestTx, Local, Shared, SharedTx, Words};
     // The phases' settings, the window's state, its fields that are not

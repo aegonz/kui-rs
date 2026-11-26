@@ -24,7 +24,7 @@
 //! With the `metrics` feature, `WindowCounts` reads a window's loop wakes,
 //! builds, frames, ingest steps and pacer replans from another thread while
 //! it runs on screen (the `covered_feed` example), and
-//! `CoreWindow::attach_timings` plus `CoreWindow::set_frame_probe` expose
+//! `SetupCx::attach_timings` plus `SetupCx::set_frame_probe` expose
 //! per-frame `WindowTimings` and UI-thread build/present hooks (the
 //! `theme_switch` proof binary in `kui-proofs`).
 //!
@@ -42,7 +42,7 @@ pub use kui_host::metrics::window_timings::WindowTimings;
 pub use runner::{RunError, WindowOptions, run};
 #[cfg(feature = "metrics")]
 pub use window::{AfterBuildFn, AfterPresentFn, BeforeBuildFn, FrameProbe, WindowCounts};
-pub use window::{CoreWindow, RESYNC_ASKS, Viewport, delta_capacity, renderer_config};
+pub use window::{CoreWindow, RESYNC_ASKS, SetupCx, Viewport, delta_capacity, renderer_config};
 
 #[cfg(feature = "testing")]
 pub mod testing;
