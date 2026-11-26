@@ -1,0 +1,121 @@
+//! [`ScrollPort`]: clipped scroll-row and `child_offset` viewport node of
+//! [`super::Scroll`].
+
+use kui_core::layout::{Constraints, Size};
+use kui_core::node::{MountSpec, NodeFlags, RecordReserve, SegmentSpec};
+use kui_core::phase::{Body, MeasureCx, PlaceCx, PropsCx, Rd, StateId, lane};
+use kui_records::{RowIndex, RowKind, RowLocal};
+
+use crate::kinds;
+
+use super::{ScrollAxes, ScrollExtent, ScrollState, clamp_offset, max_offset};
+
+/// Props of the inner [`ScrollPortBody`] node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ScrollPort {
+    pub(crate) state: StateId<ScrollState>,
+    pub(crate) axes: ScrollAxes,
+}
+
+impl ScrollPort {
+    pub(crate) const fn spec() -> MountSpec {
+        MountSpec {
+            flags: NodeFlags::NONE,
+            reserve: RecordReserve::NONE,
+            rows: 1,
+            ..MountSpec::new(kinds::SCROLL_PORT)
+                .segment(SegmentSpec {
+                    overlay: false,
+                    root: true,
+                })
+                .child_row(0)
+        }
+    }
+}
+
+/// Inner scroll viewport body of [`super::Scroll`].
+///
+/// Owns the `RowKind::Scroll` child row, publishes [`ScrollExtent`] in `Place`,
+/// and updates the scroll row plus [`PropsCx::set_child_offset`] in `Props`.
+pub struct ScrollPortBody(());
+
+impl ScrollPortBody {
+    pub(crate) const fn new() -> Self {
+        Self(())
+    }
+}
+
+impl Body for ScrollPortBody {
+    fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        let port = rd.props::<ScrollPort>();
+        let c = cx.constraints();
+        let inner = Constraints {
+            min: Size::ZERO,
+            max: Size::new(
+                if port.axes.scrolls_x() {
+                    f32::INFINITY
+                } else {
+                    c.max.width
+                },
+                if port.axes.scrolls_y() {
+                    f32::INFINITY
+                } else {
+                    c.max.height
+                },
+            ),
+        };
+        let mut content = Size::ZERO;
+        let mut next = cx.first_child();
+        while let Some(child) = next {
+            next = cx.next_sibling(child);
+            let measured = cx.measure(child, inner);
+            content = Size::new(
+                content.width.max(measured.width),
+                content.height.max(measured.height),
+            );
+        }
+        c.constrain(content)
+    }
+
+    fn place(&mut self, rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
+        let port = rd.props::<ScrollPort>();
+        let mut content = Size::ZERO;
+        let mut next = cx.first_child();
+        while let Some(child) = next {
+            next = cx.next_sibling(child);
+            cx.place(child, 0.0, 0.0);
+            let child_size = cx.child_size(child);
+            content = Size::new(
+                content.width.max(child_size.width),
+                content.height.max(child_size.height),
+            );
+        }
+        let next_extent = ScrollExtent {
+            content,
+            viewport: cx.size(),
+        };
+        cx.update(port.state, move |st, marks| {
+            st.extent.set(marks, next_extent);
+        });
+    }
+
+    fn props(&mut self, rd: &Rd<'_, lane::Props>, cx: &mut PropsCx<'_>) {
+        let port = rd.props::<ScrollPort>();
+        let st = rd.state(port.state);
+        let extent = *rd.local(&st.extent);
+        let raw = *rd.local(&st.offset);
+        let max = max_offset(extent, port.axes);
+        let [sx, sy] = clamp_offset(raw, max, port.axes);
+        if let Some(scroll_id) = cx.row(0) {
+            let parent = cx.origin_row().and_then(|p| RowIndex::new(p.index()).ok());
+            let mut row = RowLocal::new(parent, RowKind::Scroll).with_translation(-sx, -sy);
+            if extent.viewport.width <= 0.0 || extent.viewport.height <= 0.0 {
+                row.opacity = 0.0;
+            } else {
+                row.params = [0.0, 0.0, extent.viewport.width, extent.viewport.height];
+            }
+            cx.delta().write_row(scroll_id, row);
+        }
+        cx.set_child_offset(-sx, -sy);
+    }
+}

@@ -12,9 +12,10 @@ use std::time::Instant;
 use kui_core::cells::Local;
 use kui_core::input::{Button as Pointer, Input, Modifiers, Pending, Point, Stamp, WheelPhase};
 use kui_core::layout::{Flex, Size, SizedBox};
+use kui_core::node::NodeId;
 use kui_core::phase::{
-    Action, ActionCx, BUILD, Config, MEASURE, PAINT, PLACE, PROPS, Phases, Rd, StateId, TextConfig,
-    lane,
+    Action, ActionCx, BUILD, Body, Config, MEASURE, PAINT, PLACE, PROPS, Phases, Rd, StateId,
+    TextConfig, lane,
 };
 use kui_core::visits::Visits;
 use kui_counters::alloc::{Counting, Snapshot};
@@ -24,7 +25,8 @@ use kui_widgets::feel::Recipe;
 use kui_widgets::theme::Srgb;
 use kui_widgets::{
     Button, Component, Elevation, Feel, FeelId, Finish, Label, Palette, PaletteId, Part, Root,
-    Scheme, SchemeId, Scroll, ScrollState, Theme, Themes, Toggle, Token, Ui,
+    Scheme, SchemeId, Scroll, ScrollBarBody, ScrollPortBody, ScrollState, Theme, Themes, Toggle,
+    Token, Ui,
 };
 
 #[global_allocator]
@@ -89,6 +91,7 @@ struct ThousandRowScreen {
     scroll: Option<StateId<ScrollState>>,
     app: Option<StateId<AppState>>,
     style: StyleId,
+    scrollbar: bool,
 }
 
 impl Component for ThousandRowScreen {
@@ -99,33 +102,51 @@ impl Component for ThousandRowScreen {
         let checked = *rd.local(&app_ref.checked);
         let viewport_h = *rd.local(&app_ref.viewport_h);
         ui.sized(SizedBox::fixed(Size::new(280.0, viewport_h)), |ui| {
-            ui.scroll(Scroll::new(scroll).chassis(Elevation::Bay), |ui| {
-                ui.column(Flex::column(), |ui| {
-                    ui.row(Flex::row().gap(8.0), |ui| {
-                        ui.add(Button::labeled(
-                            "Submit",
-                            self.style,
-                            Action::new(app, (), on_btn),
-                        ));
-                        ui.add(Toggle::labeled(
-                            checked,
-                            "Armed",
-                            self.style,
-                            Action::new(app, (), on_tog),
-                        ));
+            ui.scroll(
+                Scroll::new(scroll)
+                    .chassis(Elevation::Bay)
+                    .scrollbar(self.scrollbar),
+                |ui| {
+                    ui.column(Flex::column(), |ui| {
+                        ui.row(Flex::row().gap(8.0), |ui| {
+                            ui.add(Button::labeled(
+                                "Submit",
+                                self.style,
+                                Action::new(app, (), on_btn),
+                            ));
+                            ui.add(Toggle::labeled(
+                                checked,
+                                "Armed",
+                                self.style,
+                                Action::new(app, (), on_tog),
+                            ));
+                        });
+                        for idx in 0..LABELS {
+                            let text = if idx % 2 == 0 {
+                                "Even scroll row"
+                            } else {
+                                "Odd scroll row"
+                            };
+                            ui.key(idx as u64).add(Label::text(text, self.style));
+                        }
                     });
-                    for idx in 0..LABELS {
-                        let text = if idx % 2 == 0 {
-                            "Even scroll row"
-                        } else {
-                            "Odd scroll row"
-                        };
-                        ui.key(idx as u64).add(Label::text(text, self.style));
-                    }
-                });
-            });
+                },
+            );
         });
     }
+}
+
+fn find_node<B: Body>(phases: &Phases) -> NodeId {
+    let nodes = phases.nodes();
+    let mut stack = vec![phases.root()];
+    while let Some(node) = stack.pop() {
+        if phases.body::<B>(node).is_some() {
+            return node;
+        }
+        let kids: Vec<NodeId> = nodes.children(node).expect("mounted").iter().collect();
+        stack.extend(kids.into_iter().rev());
+    }
+    panic!("body not mounted")
 }
 
 fn move_to(at: Point) -> Input {
@@ -174,7 +195,7 @@ struct Rig {
 }
 
 impl Rig {
-    fn new() -> Self {
+    fn new(scrollbar: bool) -> Self {
         let mut declared = DeclaredStyles::new();
         let style = declared.declare(&TextStyle::default().font_size(14.0).single_line());
         let cfg = Config {
@@ -190,6 +211,7 @@ impl Rig {
                 scroll: None,
                 app: None,
                 style,
+                scrollbar,
             }),
         );
         phases.set_viewport(640, 560, 2.0);
@@ -234,7 +256,8 @@ impl Rig {
     fn frame(&mut self, full: bool) -> Visits {
         self.delta.reset();
         let before = self.phases.visits();
-        self.phases.frame(full, &mut self.delta);
+        let frame = self.phases.frame(full, &mut self.delta);
+        assert_eq!(frame.deferred, 0, "scroll frame must defer nothing");
         self.phases.rehover(Instant::now());
         self.phases.visits().since(before)
     }
@@ -297,7 +320,7 @@ fn the_counter_counts_a_planted_allocation() {
 
 #[test]
 fn steady_1k_label_scroll_rehover_and_theme_switches_allocate_nothing() {
-    let mut rig = Rig::new();
+    let mut rig = Rig::new(false);
     let (cold, _) = allocations(|| rig.frame(true));
     assert!(
         cold > 0,
@@ -395,6 +418,114 @@ fn steady_1k_label_scroll_rehover_and_theme_switches_allocate_nothing() {
     assert_eq!(allocs, 0, "warm scroll viewport resize allocated");
     assert_eq!(v.lane(PROPS), 1, "warm resize ran Scroll Props");
     assert_eq!(rig.delta.rows().len(), 1, "warm resize emitted 1 RowWrite");
+
+    assert_eq!(rig.phases.paint_stats().over_reserve, 0);
+    assert_eq!(rig.phases.paint_stats().chunk_moves, 0);
+}
+
+#[test]
+fn scroll_frame_with_scrollbar_is_two_row_writes() {
+    let mut rig = Rig::new(true);
+    let (cold, _) = allocations(|| rig.frame(true));
+    assert!(
+        cold > 0,
+        "positive control: cold mount of 1k labels + scrollbar allocates"
+    );
+    rig.warm_up();
+
+    let port_node = find_node::<ScrollPortBody>(&rig.phases);
+    let bar_node = find_node::<ScrollBarBody>(&rig.phases);
+    let port_row = rig
+        .phases
+        .nodes()
+        .node(port_node)
+        .unwrap()
+        .rows()
+        .get(0)
+        .unwrap();
+    let bar_row_y = rig
+        .phases
+        .nodes()
+        .node(bar_node)
+        .unwrap()
+        .rows()
+        .get(0)
+        .unwrap();
+
+    let mid = Point::new(140.0, 100.0);
+    rig.send(&[move_to(mid)]);
+
+    // One wheel step with foreground scrollbar: 0 Build, 0 Measure, 0 Place,
+    // 0 Paint, 2 Props (ScrollPort + ScrollBar), 2 RowWrites, 0 record bytes,
+    // and 0 heap allocations!
+    let (allocs, v) = allocations(|| rig.send(&[wheel(-45.5, WheelPhase::None)]));
+    assert_eq!(allocs, 0, "wheel scroll with scrollbar allocated");
+    assert_eq!(
+        [
+            v.lane(BUILD),
+            v.lane(MEASURE),
+            v.lane(PLACE),
+            v.lane(PAINT),
+            v.lane(PROPS),
+        ],
+        [0, 0, 0, 0, 2]
+    );
+    assert!(
+        rig.delta.segments().is_empty(),
+        "scrollbar scroll must upload 0 segment/record bytes"
+    );
+    assert_eq!(
+        rig.delta.rows().len(),
+        2,
+        "single-axis scrollbar scroll emits exactly 2 RowWrites"
+    );
+    let row_ids: Vec<_> = rig.delta.rows().iter().map(|w| w.id).collect();
+    assert!(row_ids.contains(&port_row));
+    assert!(row_ids.contains(&bar_row_y));
+
+    // Trackpad gesture + momentum + sub-pixel step: 0 allocs, 0 segments, 2 RowWrites!
+    for (name, inputs) in [
+        ("trackpad changed", vec![wheel(-18.25, WheelPhase::Changed)]),
+        ("trackpad subpx", vec![wheel(-0.05, WheelPhase::Changed)]),
+        ("momentum update", vec![wheel(-3.2, WheelPhase::Momentum)]),
+    ] {
+        let (allocs, v_step) = allocations(|| rig.send(&inputs));
+        assert_eq!(allocs, 0, "{name} with scrollbar allocated");
+        assert_eq!(v_step.lane(PAINT), 0, "{name} painted");
+        assert_eq!(v_step.lane(PROPS), 2, "{name} props");
+        assert!(rig.delta.segments().is_empty(), "{name} wrote segments");
+        assert_eq!(rig.delta.rows().len(), 2, "{name} row writes");
+    }
+
+    // Programmatic set_offset: 0 allocs, [0, 0, 0, 0, 2], 0 segments, 2 RowWrites.
+    let (allocs, v_set) = allocations(|| {
+        ScrollState::set_offset(&mut rig.phases.lease(), rig.scroll, 0.0, 210.4);
+        rig.frame(false)
+    });
+    assert_eq!(allocs, 0, "set_offset with scrollbar allocated");
+    assert_eq!(
+        [
+            v_set.lane(BUILD),
+            v_set.lane(MEASURE),
+            v_set.lane(PLACE),
+            v_set.lane(PAINT),
+            v_set.lane(PROPS),
+        ],
+        [0, 0, 0, 0, 2]
+    );
+    assert!(rig.delta.segments().is_empty());
+    assert_eq!(rig.delta.rows().len(), 2);
+
+    // Warm viewport resize with scrollbar: 0 allocs, 1 Paint (ScrollBar only), 2 Props.
+    let (allocs, v_resize) = allocations(|| {
+        rig.phases
+            .lease()
+            .update(rig.app, |m, marks| m.viewport_h.set(marks, 160.0));
+        rig.frame(false)
+    });
+    assert_eq!(allocs, 0, "warm viewport resize with scrollbar allocated");
+    assert_eq!(v_resize.lane(PROPS), 2);
+    assert_eq!(rig.delta.rows().len(), 2);
 
     assert_eq!(rig.phases.paint_stats().over_reserve, 0);
     assert_eq!(rig.phases.paint_stats().chunk_moves, 0);

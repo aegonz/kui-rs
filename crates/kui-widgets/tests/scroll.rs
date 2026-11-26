@@ -12,7 +12,7 @@ use kui_core::input::{
     Button as Pointer, CursorIcon, Input, Modifiers, Pending, Point, Stamp, WheelPhase,
 };
 use kui_core::layout::{Constraints, EdgeInsets, Flex, Size, SizedBox};
-use kui_core::node::{MountSpec, NodeId, NodeKind, SegmentSpec};
+use kui_core::node::{MountSpec, NodeFlags, NodeId, NodeKind, SegmentSpec};
 use kui_core::phase::{
     Action, ActionCx, BUILD, Body, BuildCx, Config, Frame, MEASURE, MeasureCx, PAINT, PLACE, PROPS,
     PaintCx, Phases, PlaceCx, PropsCx, Rd, StateId, TextConfig, lane,
@@ -25,12 +25,12 @@ use kui_records::{
 };
 use kui_text::{DeclaredStyles, FontLibrary, GlyphKey, StyleId, TextStyle};
 use kui_types::Color;
-use kui_widgets::feel::Recipe;
+use kui_widgets::feel::{Recipe, ScrollMetrics};
 use kui_widgets::theme::Srgb;
 use kui_widgets::{
     Button, ButtonBody, Component, Elevation, Feel, FeelId, Finish, Label, Palette, PaletteId,
-    Part, Root, Scheme, SchemeId, Scroll, ScrollAxes, ScrollBody, ScrollExtent, ScrollState, Theme,
-    Themes, Toggle, ToggleBody, Token, Ui, Widget,
+    Part, Root, Scheme, SchemeId, Scroll, ScrollAxes, ScrollBarBody, ScrollExtent, ScrollFrameBody,
+    ScrollPortBody, ScrollState, Theme, Themes, Toggle, ToggleBody, Token, Ui, Widget,
 };
 
 const THEME: Theme = Theme::new(Scheme::DARK_TITANIUM, Palette::PERSIMMON, Feel::RUBBER);
@@ -47,7 +47,14 @@ static ALT_BAY: Recipe = Recipe {
     radius: kui_core::paint::CornerRadii::all(10.0),
     ..*Feel::RUBBER.recipe(Part::Bay, Finish::Neutral)
 };
-static ALT_FEEL: Feel = Feel::RUBBER.derive("scroll alt").part(Part::Bay, &ALT_BAY);
+static ALT_FEEL: Feel = Feel::RUBBER
+    .derive("scroll alt")
+    .part(Part::Bay, &ALT_BAY)
+    .with_scroll_metrics(ScrollMetrics {
+        thickness: 8.0,
+        inset: 3.0,
+        min_thumb: 28.0,
+    });
 
 const CAP: DeltaCapacity = DeltaCapacity {
     arena_bytes: 512 << 10,
@@ -389,7 +396,7 @@ fn scroll_hit_testing_clips_to_viewport_and_translates_children_plus_rehover() {
     let mut pending = Pending::new();
     step_frame(&mut phases, &mut delta, true);
 
-    let scroll_node = nodes_of::<ScrollBody>(&phases)[0];
+    let scroll_node = nodes_of::<ScrollPortBody>(&phases)[0];
     let buttons = nodes_of::<ButtonBody<Action<ListClickState, u32, ()>>>(&phases);
     let toggles = nodes_of::<ToggleBody<Action<ListClickState, u32, ()>>>(&phases);
     assert_eq!(buttons.len(), HIT_ROWS as usize);
@@ -700,9 +707,12 @@ impl Component for ChromeScrollScreen {
             for (i, &elev) in Elevation::ALL.iter().enumerate() {
                 ui.keyed(i as u64, |ui| {
                     ui.sized(SizedBox::fixed(Size::new(160.0, 80.0)), |ui| {
-                        ui.scroll(Scroll::new(states[i]).both().chassis(elev), |ui| {
-                            ui.add(kui_widgets::Spacer::fixed(Size::new(320.0, 240.0)));
-                        });
+                        ui.scroll(
+                            Scroll::new(states[i]).both().chassis(elev).scrollbar(true),
+                            |ui| {
+                                ui.add(kui_widgets::Spacer::fixed(Size::new(320.0, 240.0)));
+                            },
+                        );
                     });
                 });
             }
@@ -736,7 +746,7 @@ impl Body for PlantedLiteralScrollBody {
 impl Widget for PlantedLiteralScroll {
     type Body = PlantedLiteralScrollBody;
     fn spec(&self) -> MountSpec {
-        MountSpec::new(NodeKind::new(9)).segment(SegmentSpec {
+        MountSpec::new(NodeKind::new(20)).segment(SegmentSpec {
             overlay: false,
             root: true,
         })
@@ -787,15 +797,16 @@ fn scroll_chassis_has_zero_literal_colours_plus_planted_control() {
     let mut delta = FrameDelta::with_capacity(CAP);
     step_frame(&mut phases, &mut delta, true);
 
-    let scrolls = nodes_of::<ScrollBody>(&phases);
-    assert_eq!(scrolls.len(), 5);
+    assert_eq!(nodes_of::<ScrollFrameBody>(&phases).len(), 5);
+    assert_eq!(nodes_of::<ScrollPortBody>(&phases).len(), 5);
+    assert_eq!(nodes_of::<ScrollBarBody>(&phases).len(), 4);
 
-    // Every record across all 5 scroll widgets (all 4 elevations + label) must
-    // have 0 literal colours.
+    // Every record across all 5 scroll widgets (all 4 elevations + 4 active
+    // both-axis scrollbars + label) must have 0 literal colours.
     let full = replay_delta(&phases);
     let (quads, glyphs) = assert_no_literal_records(&full);
     assert!(
-        quads >= 5 && glyphs >= 5,
+        quads >= 21 && glyphs >= 5,
         "checked {quads} quads, {glyphs} glyphs"
     );
 
@@ -935,8 +946,9 @@ fn scroll_f398_scale_invariance_two_to_one_to_two_and_resize_clamping() {
 
     let mut delta = FrameDelta::with_capacity(CAP);
     step_frame(&mut phases, &mut delta, true);
-    let scroll_node = nodes_of::<ScrollBody>(&phases)[0];
-    let mut paint_nodes = vec![scroll_node];
+    let frame_node = nodes_of::<ScrollFrameBody>(&phases)[0];
+    let scroll_node = nodes_of::<ScrollPortBody>(&phases)[0];
+    let mut paint_nodes = vec![frame_node];
     paint_nodes.extend(nodes_of::<kui_widgets::LabelBody<kui_widgets::Text>>(
         &phases,
     ));
@@ -953,8 +965,9 @@ fn scroll_f398_scale_invariance_two_to_one_to_two_and_resize_clamping() {
         scroll_node,
         &paint_nodes,
     );
+    // Bay chassis insets the inner port by 4.0 pt on each side (R7: rim + 10 pt corner arc).
     assert_eq!(snap_2x_a.scroll_row.row_kind(), Some(RowKind::Scroll));
-    assert_eq!(snap_2x_a.scroll_row.params, [0.0, 0.0, 220.0, 150.0]);
+    assert_eq!(snap_2x_a.scroll_row.params, [0.0, 0.0, 212.0, 142.0]);
     assert_eq!(snap_2x_a.child_offset, [0.0, -120.5]);
 
     // Scale 2x -> 1x at the same logical size: Place runs, logical extent is
@@ -1028,10 +1041,10 @@ fn assert_viewport_and_content_resize_clamping(
         .get(0)
         .unwrap();
     let resized_row = delta.rows().iter().find(|w| w.id == row_id).unwrap().row;
-    assert_eq!(resized_row.params, [0.0, 0.0, 220.0, 180.0]);
+    assert_eq!(resized_row.params, [0.0, 0.0, 212.0, 172.0]);
 
-    // Content shrink below current offset (content_h 500 -> 200, viewport_h 180 => max_y 20)
-    // automatically triggers Props via ScrollState::extent (0 Paint) and clamps offset to -20!
+    // Content shrink below current offset (content_h 500 -> 200, inner viewport_h 172 => max_y 28)
+    // automatically triggers Props via ScrollState::extent (0 Paint) and clamps offset to -28!
     phases
         .lease()
         .update(resize_st, |m, marks| m.content_h.set(marks, 200.0));
@@ -1039,8 +1052,8 @@ fn assert_viewport_and_content_resize_clamping(
     assert_eq!(v_shrink.lane(PROPS), 1, "content shrink triggers Props");
     assert_eq!(v_shrink.lane(PAINT), 0, "content shrink runs 0 Paint");
     let shrunk_row = delta.rows().iter().find(|w| w.id == row_id).unwrap().row;
-    assert_eq!(shrunk_row.affine[2], [0.0, -20.0]);
-    assert_eq!(phases.child_offset(scroll_node), [0.0, -20.0]);
+    assert_eq!(shrunk_row.affine[2], [0.0, -28.0]);
+    assert_eq!(phases.child_offset(scroll_node), [0.0, -28.0]);
     assert_eq!(
         ScrollState::get_offset(&phases.lease(), scroll_st),
         [0.0, 120.5],
@@ -1048,26 +1061,27 @@ fn assert_viewport_and_content_resize_clamping(
     );
     assert_eq!(
         ScrollState::shown_offset(&phases.lease(), scroll_st, ScrollAxes::Vertical),
-        [0.0, 20.0],
+        [0.0, 28.0],
         "shown_offset returns the clamped drawn offset"
     );
     assert_eq!(
         ScrollState::extent(&phases.lease(), scroll_st),
         ScrollExtent {
-            content: Size::new(220.0, 200.0),
-            viewport: Size::new(220.0, 180.0),
+            content: Size::new(212.0, 200.0),
+            viewport: Size::new(212.0, 172.0),
         }
     );
     assert_eq!(phases.recheck_paint(), []);
 }
 
 // =============================================================================
-// 5. Incremental == fresh oracle across scroll, chassis, theme & content edits
+// 5. Incremental == fresh oracle across scroll, chassis, scrollbar, theme & content edits
 // =============================================================================
 
 kui_core::state! {
     struct OracleScrollModel {
         chassis: Local<Option<Elevation>>,
+        scrollbar: Local<bool>,
         content_h: Local<f32>,
         show_tall: Local<bool>,
     }
@@ -1085,9 +1099,10 @@ impl Component for OracleScrollScreen {
         let scroll = self.scroll.expect("scroll");
         let m = rd.state(self.model.expect("model"));
         let chassis = *rd.local(&m.chassis);
+        let scrollbar = *rd.local(&m.scrollbar);
         let content_h = *rd.local(&m.content_h);
         let show_tall = *rd.local(&m.show_tall);
-        let mut sc = Scroll::new(scroll);
+        let mut sc = Scroll::new(scroll).scrollbar(scrollbar);
         if let Some(elev) = chassis {
             sc = sc.chassis(elev);
         }
@@ -1115,6 +1130,7 @@ impl Component for OracleScrollScreen {
 #[derive(Debug, PartialEq)]
 struct FullWorldSnap {
     scroll_row: RowLocal,
+    bar_rows: Vec<RowLocal>,
     child_offset: [f32; 2],
     palette: Vec<PaletteEntry>,
     quads: Vec<QuadRec>,
@@ -1142,13 +1158,17 @@ impl RowMirror {
     fn get(&self, id: kui_records::PropId) -> RowLocal {
         *self.rows.get(&id.index()).expect("mirrored row")
     }
+
+    fn try_get(&self, id: kui_records::PropId) -> Option<RowLocal> {
+        self.rows.get(&id.index()).copied()
+    }
 }
 
 fn capture_incremental_world(phases: &Phases, rows: &RowMirror) -> FullWorldSnap {
     let full = replay_delta(phases);
     let mut tracker = SlotTracker::default();
     tracker.apply(&full);
-    let scroll_node = nodes_of::<ScrollBody>(phases)[0];
+    let scroll_node = nodes_of::<ScrollPortBody>(phases)[0];
     let scroll_row_id = phases
         .nodes()
         .node(scroll_node)
@@ -1157,6 +1177,17 @@ fn capture_incremental_world(phases: &Phases, rows: &RowMirror) -> FullWorldSnap
         .get(0)
         .unwrap();
     let scroll_row = rows.get(scroll_row_id);
+    let mut bar_rows = Vec::new();
+    for bar_node in nodes_of::<ScrollBarBody>(phases) {
+        let bar_ref = phases.nodes().node(bar_node).unwrap();
+        for idx in 0..bar_ref.rows().len() {
+            if let Some(id) = bar_ref.rows().get(idx)
+                && let Some(row) = rows.try_get(id)
+            {
+                bar_rows.push(row);
+            }
+        }
+    }
     let mut palette = vec![PaletteEntry { rgba: [0.0; 4] }; 1 << 10];
     for pw in full.palette_writes() {
         let start = pw.first as usize;
@@ -1192,6 +1223,7 @@ fn capture_incremental_world(phases: &Phases, rows: &RowMirror) -> FullWorldSnap
     }
     FullWorldSnap {
         scroll_row,
+        bar_rows,
         child_offset: phases.child_offset(scroll_node),
         palette,
         quads,
@@ -1203,6 +1235,7 @@ fn capture_incremental_world(phases: &Phases, rows: &RowMirror) -> FullWorldSnap
 struct WorldParams {
     offset_y: f32,
     chassis: Option<Elevation>,
+    scrollbar: bool,
     content_h: f32,
     show_tall: bool,
     scheme: u8,
@@ -1235,6 +1268,7 @@ fn build_fresh_world(p: WorldParams) -> FullWorldSnap {
         let scroll = lease.insert_state(|cx| ScrollState::at(cx, 0.0, p.offset_y));
         let model = lease.insert_state(|cx| OracleScrollModel {
             chassis: cx.local(p.chassis),
+            scrollbar: cx.local(p.scrollbar),
             content_h: cx.local(p.content_h),
             show_tall: cx.local(p.show_tall),
         });
@@ -1263,40 +1297,55 @@ fn build_fresh_world(p: WorldParams) -> FullWorldSnap {
     capture_incremental_world(&phases, &rows)
 }
 
-const ORACLE_STEPS: [WorldParams; 7] = [
+const ORACLE_STEPS: [WorldParams; 9] = [
     WorldParams {
         offset_y: 42.3,
         chassis: Some(Elevation::Bay),
+        scrollbar: false,
         content_h: 400.0,
         show_tall: false,
         scheme: 0,
         palette: 0,
         feel: 0,
     },
-    // Mount tall direct sibling + scroll deep into it.
+    // Mount foreground scrollbar + tall direct sibling + scroll deep into it.
     WorldParams {
         offset_y: 900.0,
         chassis: Some(Elevation::Bay),
+        scrollbar: true,
         content_h: 400.0,
         show_tall: true,
         scheme: 0,
         palette: 0,
         feel: 0,
     },
-    // ONLY unmount the tall direct child (no offset/chassis/theme change): must reclamp!
+    // ONLY unmount the tall direct child (no offset/chassis/theme change): must reclamp & resize thumb!
     WorldParams {
         offset_y: 900.0,
         chassis: Some(Elevation::Bay),
+        scrollbar: true,
         content_h: 400.0,
         show_tall: false,
         scheme: 0,
         palette: 0,
         feel: 0,
     },
-    // ONLY shrink content_h (no offset/chassis/theme change): must reclamp!
+    // ONLY double content_h with scrollbar on (R2 missing oracle step): thumb shrinks cleanly!
     WorldParams {
         offset_y: 900.0,
         chassis: Some(Elevation::Bay),
+        scrollbar: true,
+        content_h: 800.0,
+        show_tall: false,
+        scheme: 0,
+        palette: 0,
+        feel: 0,
+    },
+    // ONLY shrink content_h (no offset/chassis/theme change): must reclamp & resize thumb!
+    WorldParams {
+        offset_y: 900.0,
+        chassis: Some(Elevation::Bay),
+        scrollbar: true,
         content_h: 180.0,
         show_tall: false,
         scheme: 0,
@@ -1306,15 +1355,29 @@ const ORACLE_STEPS: [WorldParams; 7] = [
     WorldParams {
         offset_y: 120.0,
         chassis: Some(Elevation::Raised),
+        scrollbar: true,
         content_h: 400.0,
         show_tall: false,
         scheme: 1,
         palette: 0,
         feel: 0,
     },
+    // Switch to ALT_FEEL (which also changes ScrollMetrics) with scrollbar on.
     WorldParams {
         offset_y: 180.75,
         chassis: Some(Elevation::Bay),
+        scrollbar: true,
+        content_h: 400.0,
+        show_tall: false,
+        scheme: 1,
+        palette: 1,
+        feel: 1,
+    },
+    // Toggle scrollbar off cleanly.
+    WorldParams {
+        offset_y: 180.75,
+        chassis: Some(Elevation::Bay),
+        scrollbar: false,
         content_h: 400.0,
         show_tall: false,
         scheme: 1,
@@ -1324,6 +1387,7 @@ const ORACLE_STEPS: [WorldParams; 7] = [
     WorldParams {
         offset_y: 0.0,
         chassis: Some(Elevation::Float),
+        scrollbar: true,
         content_h: 500.0,
         show_tall: false,
         scheme: 1,
@@ -1358,6 +1422,7 @@ fn scroll_incremental_equals_fresh_oracle() {
         let scroll = lease.insert_state(ScrollState::new);
         let model = lease.insert_state(|cx| OracleScrollModel {
             chassis: cx.local(Some(Elevation::Bay)),
+            scrollbar: cx.local(false),
             content_h: cx.local(400.0),
             show_tall: cx.local(false),
         });
@@ -1379,6 +1444,7 @@ fn scroll_incremental_equals_fresh_oracle() {
         ScrollState::set_offset(&mut phases.lease(), scroll_st, 0.0, p.offset_y);
         phases.lease().update(model_st, |m, marks| {
             m.chassis.set(marks, p.chassis);
+            m.scrollbar.set(marks, p.scrollbar);
             m.content_h.set(marks, p.content_h);
             m.show_tall.set(marks, p.show_tall);
         });
@@ -1486,7 +1552,7 @@ fn zero_size_viewport_hides_content_and_recovers_on_resize() {
     // (220, 0): collapsed height must set scroll row opacity == 0.0.
     step_frame(&mut phases, &mut delta, true);
     rows.apply(&delta);
-    let scroll_node = nodes_of::<ScrollBody>(&phases)[0];
+    let scroll_node = nodes_of::<ScrollPortBody>(&phases)[0];
     let row_id = phases
         .nodes()
         .node(scroll_node)
@@ -1631,7 +1697,7 @@ fn mount_two_child(
 fn unmount_of_tallest_child_reclamps() {
     let (mut phases, scroll_st, model_st, mut rows) =
         mount_two_child(true, true, 2_000.0, 100.0, 1_500.0);
-    let scroll_node = nodes_of::<ScrollBody>(&phases)[0];
+    let scroll_node = nodes_of::<ScrollPortBody>(&phases)[0];
     let row_id = phases
         .nodes()
         .node(scroll_node)
@@ -1681,7 +1747,7 @@ fn unmount_of_tallest_child_reclamps() {
     // Control: removing the SHORT child instead leaves extent == 2000 -> Props == 0!
     let (mut ctrl, ctrl_scroll, ctrl_model, mut ctrl_rows) =
         mount_two_child(true, true, 2_000.0, 100.0, 1_500.0);
-    let ctrl_node = nodes_of::<ScrollBody>(&ctrl)[0];
+    let ctrl_node = nodes_of::<ScrollPortBody>(&ctrl)[0];
     let ctrl_row_id = ctrl.nodes().node(ctrl_node).unwrap().rows().get(0).unwrap();
     ctrl.lease()
         .update(ctrl_model, |m, marks| m.show_short.set(marks, false));
@@ -1706,7 +1772,7 @@ fn unmount_of_tallest_child_reclamps() {
 fn content_resize_alone_reclamps() {
     let (mut phases, scroll_st, model_st, mut rows) =
         mount_two_child(true, false, 2_000.0, 0.0, 1_500.0);
-    let scroll_node = nodes_of::<ScrollBody>(&phases)[0];
+    let scroll_node = nodes_of::<ScrollPortBody>(&phases)[0];
     let row_id = phases
         .nodes()
         .node(scroll_node)
@@ -1867,7 +1933,7 @@ impl Body for StaleBodyScrollBody {
                 cx.mount(
                     Some(me),
                     At::End,
-                    MountSpec::new(NodeKind::new(11)),
+                    MountSpec::new(NodeKind::new(22)),
                     FixedBoxBody(Size::new(220.0, 100.0)),
                 )
                 .expect("mount short"),
@@ -1879,7 +1945,7 @@ impl Body for StaleBodyScrollBody {
                     cx.mount(
                         Some(me),
                         At::Start,
-                        MountSpec::new(NodeKind::new(11)),
+                        MountSpec::new(NodeKind::new(22)),
                         FixedBoxBody(Size::new(220.0, 2_000.0)),
                     )
                     .expect("mount tall"),
@@ -1958,7 +2024,7 @@ fn planted_body_field_control_caught_by_incremental_oracle() {
             let root = lease.root();
             let spec = MountSpec {
                 rows: 1,
-                ..MountSpec::new(NodeKind::new(10))
+                ..MountSpec::new(NodeKind::new(21))
                     .segment(SegmentSpec {
                         overlay: false,
                         root: true,
@@ -2014,4 +2080,573 @@ fn planted_body_field_control_caught_by_incremental_oracle() {
         "planted stale-body control must diverge from fresh on unmount"
     );
     assert_ne!(inc.child_offset(inc_node), fresh.child_offset(fresh_node));
+}
+
+// =============================================================================
+// 7. W2a-sb foreground scrollbar: thumb_follows_content_alone, wheel & click
+//    pass-through over strip (with POINTER control), and toggle mount/unmount
+// =============================================================================
+
+kui_core::state! {
+    struct BarContentModel {
+        content_h: Local<f32>,
+        scrollbar: Local<bool>,
+    }
+}
+
+#[derive(PartialEq)]
+struct BarContentScreen {
+    scroll: Option<StateId<ScrollState>>,
+    model: Option<StateId<BarContentModel>>,
+}
+
+impl Component for BarContentScreen {
+    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        let scroll = self.scroll.expect("scroll");
+        let m = rd.state(self.model.expect("model"));
+        let content_h = *rd.local(&m.content_h);
+        let scrollbar = *rd.local(&m.scrollbar);
+        // Outer 228x148 with Bay chassis (4 pt R7 inset) gives an inner port
+        // of exactly 220x140 (track_len = 136 pt under Feel::RUBBER).
+        ui.sized(SizedBox::fixed(Size::new(228.0, 148.0)), |ui| {
+            ui.scroll(
+                Scroll::new(scroll)
+                    .chassis(Elevation::Bay)
+                    .scrollbar(scrollbar),
+                |ui| {
+                    ui.add(kui_widgets::Spacer::fixed(Size::new(220.0, content_h)));
+                },
+            );
+        });
+    }
+}
+
+fn mount_bar_content(
+    content_h: f32,
+    scrollbar: bool,
+    offset_y: f32,
+    use_alt_feel: bool,
+) -> (
+    Phases,
+    Themes,
+    FeelId,
+    StateId<ScrollState>,
+    StateId<BarContentModel>,
+    RowMirror,
+) {
+    let (cfg, _) = text_config();
+    let mut phases = Phases::new(
+        cfg,
+        || {},
+        Root::new(BarContentScreen {
+            scroll: None,
+            model: None,
+        }),
+    );
+    phases.set_viewport(320, 220, 1.0);
+    let (themes, alt, scroll, model) = {
+        let mut lease = phases.lease();
+        let themes = THEME.install(&mut lease);
+        assert!(Root::<BarContentScreen>::set_look(
+            &mut lease,
+            themes.look()
+        ));
+        let alt = themes.add_feel(&mut lease, &ALT_FEEL);
+        let scroll = lease.insert_state(|cx| ScrollState::at(cx, 0.0, offset_y));
+        let model = lease.insert_state(|cx| BarContentModel {
+            content_h: cx.local(content_h),
+            scrollbar: cx.local(scrollbar),
+        });
+        let root = lease.root();
+        let comp = &mut lease
+            .body_mut::<Root<BarContentScreen>>(root)
+            .unwrap()
+            .component;
+        comp.scroll = Some(scroll);
+        comp.model = Some(model);
+        (themes, alt, scroll, model)
+    };
+    if use_alt_feel {
+        themes.set_feel(&mut phases.lease(), alt);
+    }
+    let mut delta = FrameDelta::with_capacity(CAP);
+    let mut rows = RowMirror::default();
+    step_frame(&mut phases, &mut delta, true);
+    rows.apply(&delta);
+    (phases, themes, alt, scroll, model, rows)
+}
+
+#[test]
+fn thumb_follows_content_alone() {
+    let (mut phases, themes, alt, _scroll_st, model_st, mut rows) =
+        mount_bar_content(280.0, true, 40.0, false);
+    let frame_node = nodes_of::<ScrollFrameBody>(&phases)[0];
+    let bar_node = nodes_of::<ScrollBarBody>(&phases)[0];
+
+    let (init_quads, _) = segment_records(&replay_delta(&phases), bar_node);
+    assert_eq!(init_quads.len(), 2, "vertical track + thumb quads");
+    // track_len = 140 - 4 = 136; at content_h = 280, thumb = 136 * (140/280) = 68.0.
+    let thumb_len_before = init_quads[1].rect[3] - init_quads[1].rect[1];
+    assert!((thumb_len_before - 68.0).abs() < 1e-4, "{thumb_len_before}");
+
+    // Control: writing the same content height (280 -> 280) runs nothing.
+    let mut delta = FrameDelta::with_capacity(CAP);
+    phases
+        .lease()
+        .update(model_st, |m, marks| m.content_h.set(marks, 280.0));
+    let (v_noop, f_noop) = step_frame_full(&mut phases, &mut delta, false);
+    rows.apply(&delta);
+    assert_eq!(f_noop.deferred, 0);
+    assert_eq!(lane_counts(v_noop), [0, 0, 0, 0, 0]);
+    assert!(delta.segments().is_empty());
+
+    // Double content height (280 -> 560) with nothing else changed:
+    // ScrollBar's Paint runs once, ScrollFrame's Paint does NOT run, thumb
+    // height halves (68 -> 34), deferred == 0, and incremental == fresh!
+    phases
+        .lease()
+        .update(model_st, |m, marks| m.content_h.set(marks, 560.0));
+    let (v, frame) = step_frame_full(&mut phases, &mut delta, false);
+    rows.apply(&delta);
+    assert_eq!(frame.deferred, 0);
+    assert_eq!(
+        v.lane(PAINT),
+        1,
+        "only ScrollBar paints on content resize: {v:?}"
+    );
+    assert_eq!(v.lane(PROPS), 2, "ScrollPort + ScrollBar update Props");
+    assert_eq!(delta.segments().len(), 1);
+    assert_eq!(delta.segments()[0].id.index(), bar_node.index());
+    assert!(
+        !delta
+            .segments()
+            .iter()
+            .any(|s| s.id.index() == frame_node.index()),
+        "ScrollFrame chassis must NOT repaint on content resize"
+    );
+    let (after_quads, _) = segment_records(&replay_delta(&phases), bar_node);
+    assert_eq!(after_quads.len(), 2);
+    let thumb_len_after = after_quads[1].rect[3] - after_quads[1].rect[1];
+    assert!(
+        (thumb_len_after - 0.5 * thumb_len_before).abs() < 1e-4,
+        "thumb must halve from {thumb_len_before} to {}, got {thumb_len_after}",
+        0.5 * thumb_len_before
+    );
+    let (fresh, _, _, _, _, fresh_rows) = mount_bar_content(560.0, true, 40.0, false);
+    assert_eq!(
+        capture_incremental_world(&phases, &rows),
+        capture_incremental_world(&fresh, &fresh_rows),
+        "content-only resize with scrollbar must match fresh mount"
+    );
+
+    // Growing further (560 -> 1000) clamps thumb length to Feel::RUBBER.min_thumb (24.0).
+    phases
+        .lease()
+        .update(model_st, |m, marks| m.content_h.set(marks, 1_000.0));
+    let (v_min, f_min) = step_frame_full(&mut phases, &mut delta, false);
+    rows.apply(&delta);
+    assert_eq!(f_min.deferred, 0);
+    assert_eq!(v_min.lane(PAINT), 1);
+    let (min_quads, _) = segment_records(&replay_delta(&phases), bar_node);
+    let thumb_len_min = min_quads[1].rect[3] - min_quads[1].rect[1];
+    assert!((thumb_len_min - 24.0).abs() < 1e-4, "{thumb_len_min}");
+
+    // Theme feel switch changing ScrollMetrics (ALT_FEEL: thickness=8, inset=3, min_thumb=28)
+    // updates ScrollBar geometry automatically and matches fresh!
+    themes.set_feel(&mut phases.lease(), alt);
+    step_frame(&mut phases, &mut delta, false);
+    rows.apply(&delta);
+    let (alt_quads, _) = segment_records(&replay_delta(&phases), bar_node);
+    let alt_w = alt_quads[1].rect[2] - alt_quads[1].rect[0];
+    let alt_h = alt_quads[1].rect[3] - alt_quads[1].rect[1];
+    assert!((alt_w - 8.0).abs() < 1e-4, "ALT_FEEL thickness: {alt_w}");
+    assert!((alt_h - 28.0).abs() < 1e-4, "ALT_FEEL min_thumb: {alt_h}");
+    let (fresh_alt, _, _, _, _, fresh_alt_rows) = mount_bar_content(1_000.0, true, 40.0, true);
+    assert_eq!(
+        capture_incremental_world(&phases, &rows),
+        capture_incremental_world(&fresh_alt, &fresh_alt_rows)
+    );
+    assert_eq!(phases.recheck_paint(), []);
+}
+
+#[derive(PartialEq)]
+struct StripHitScreen {
+    scroll: Option<StateId<ScrollState>>,
+    clicks: Option<StateId<ListClickState>>,
+    style: StyleId,
+}
+
+impl Component for StripHitScreen {
+    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        let scroll = self.scroll.expect("scroll");
+        let clicks = self.clicks.expect("clicks");
+        ui.sized(SizedBox::fixed(Size::new(220.0, 140.0)), |ui| {
+            ui.scroll(Scroll::new(scroll).scrollbar(true), |ui| {
+                ui.column(Flex::column(), |ui| {
+                    for row in 0..12_u32 {
+                        ui.keyed(u64::from(row), |ui| {
+                            ui.sized(SizedBox::fixed(Size::new(220.0, 35.0)), |ui| {
+                                ui.add(Button::labeled(
+                                    "Wide",
+                                    self.style,
+                                    Action::new(clicks, row, on_row_click),
+                                ));
+                            });
+                        });
+                    }
+                });
+            });
+        });
+    }
+}
+
+/// Positive control: a foreground bar sibling WITH `NodeFlags::POINTER` steals
+/// clicks over the strip, proving `ScrollBar`'s lack of `POINTER` is what keeps
+/// content underneath clickable.
+struct ClickTargetBody(StateId<ListClickState>);
+
+impl Body for ClickTargetBody {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        cx.constraints().min
+    }
+
+    fn event(
+        &mut self,
+        cx: &mut kui_core::phase::EventCx<'_>,
+        event: &kui_core::input::Event<'_>,
+    ) -> kui_core::input::Handled {
+        if matches!(event, kui_core::input::Event::Up { .. }) {
+            cx.lease()
+                .update(self.0, |m, marks| m.total_clicks.edit(marks, |n| *n += 1));
+            kui_core::input::Handled::Yes
+        } else {
+            kui_core::input::Handled::No
+        }
+    }
+}
+
+struct PointerBarBody;
+
+impl Body for PointerBarBody {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        cx.constraints().min
+    }
+}
+
+struct PointerBarControlRoot {
+    clicks: StateId<ListClickState>,
+    bar_pointer: bool,
+    button: Option<NodeId>,
+    bar: Option<NodeId>,
+}
+
+impl Body for PointerBarControlRoot {
+    fn build(&mut self, _rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+        let me = cx.node();
+        if self.button.is_none() {
+            let spec = MountSpec {
+                flags: NodeFlags::POINTER,
+                ..MountSpec::new(NodeKind::new(25))
+            };
+            self.button = Some(
+                cx.mount(Some(me), At::End, spec, ClickTargetBody(self.clicks))
+                    .expect("mount click target"),
+            );
+        }
+        if self.bar.is_none() {
+            let flags = if self.bar_pointer {
+                NodeFlags::POINTER
+            } else {
+                NodeFlags::NONE
+            };
+            let spec = MountSpec {
+                flags,
+                ..MountSpec::new(NodeKind::new(23))
+            };
+            self.bar = Some(
+                cx.mount(Some(me), At::End, spec, PointerBarBody)
+                    .expect("mount pointer bar"),
+            );
+        }
+    }
+
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        let vp = Size::new(220.0, 140.0);
+        if let Some(btn) = self.button {
+            let _ = cx.measure(btn, Constraints::tight(Size::new(220.0, 35.0)));
+        }
+        if let Some(bar) = self.bar {
+            let _ = cx.measure(bar, Constraints::tight(vp));
+        }
+        vp
+    }
+
+    fn place(&mut self, _rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
+        if let Some(btn) = self.button {
+            cx.place(btn, 0.0, 0.0);
+        }
+        if let Some(bar) = self.bar {
+            cx.place(bar, 0.0, 0.0);
+        }
+    }
+}
+
+#[test]
+fn wheel_over_the_strip_scrolls_and_content_under_strip_is_clickable() {
+    let (cfg, style) = text_config();
+    let mut phases = Phases::new(
+        cfg,
+        || {},
+        Root::new(StripHitScreen {
+            scroll: None,
+            clicks: None,
+            style,
+        }),
+    );
+    phases.set_viewport(240, 180, 1.0);
+    install_theme::<StripHitScreen>(&mut phases);
+    let (scroll_st, click_st) = {
+        let mut lease = phases.lease();
+        let scroll = lease.insert_state(ScrollState::new);
+        let clicks = lease.insert_state(|cx| ListClickState {
+            last_clicked: cx.local(None),
+            total_clicks: cx.local(0),
+            toggled_row: cx.local(None),
+        });
+        let root = lease.root();
+        let comp = &mut lease
+            .body_mut::<Root<StripHitScreen>>(root)
+            .unwrap()
+            .component;
+        comp.scroll = Some(scroll);
+        comp.clicks = Some(clicks);
+        (scroll, clicks)
+    };
+    let mut delta = FrameDelta::with_capacity(CAP);
+    let mut pending = Pending::new();
+    let mut rows = RowMirror::default();
+    step_frame(&mut phases, &mut delta, true);
+    rows.apply(&delta);
+
+    let bar_node = nodes_of::<ScrollBarBody>(&phases)[0];
+    let bar_row_y = phases
+        .nodes()
+        .node(bar_node)
+        .unwrap()
+        .rows()
+        .get(0)
+        .unwrap();
+    let buttons = nodes_of::<ButtonBody<Action<ListClickState, u32, ()>>>(&phases);
+    assert_eq!(buttons.len(), 12);
+
+    // Point squarely inside the vertical scrollbar thumb strip:
+    // track x = [220 - 2 - 6, 220 - 2] = [212, 218], thumb y = [2, 2 + 45.33].
+    let strip_pt = Point::new(215.0, 18.0);
+
+    // 1. Click directly over the scrollbar strip hits row 0's button underneath!
+    assert_eq!(phases.hit(strip_pt), Some(buttons[0]));
+    send_inputs(
+        &mut phases,
+        &mut pending,
+        &mut delta,
+        &[move_to(strip_pt), down(strip_pt), up(strip_pt)],
+    );
+    rows.apply(&delta);
+    {
+        let lease = phases.lease();
+        assert_eq!(
+            *lease.state(click_st).unwrap().last_clicked.get(&lease),
+            Some(0)
+        );
+        assert_eq!(*lease.state(click_st).unwrap().total_clicks.get(&lease), 1);
+    }
+
+    // 2. Wheel directly over the scrollbar strip scrolls ScrollFrame and moves
+    //    both ScrollPort and ScrollBar thumb in Props only (2 RowWrites)!
+    let (v, shown) = send_inputs(
+        &mut phases,
+        &mut pending,
+        &mut delta,
+        &[wheel(0.0, -70.0, WheelPhase::None)],
+    );
+    rows.apply(&delta);
+    assert!(shown);
+    assert_eq!(lane_counts(v), [0, 0, 0, 0, 2]);
+    assert_eq!(delta.rows().len(), 2);
+    assert!(delta.segments().is_empty());
+    assert_eq!(
+        ScrollState::get_offset(&phases.lease(), scroll_st),
+        [0.0, 70.0]
+    );
+    assert!(
+        rows.get(bar_row_y).affine[2][1] > 0.0,
+        "thumb row must translate down after wheel over strip"
+    );
+
+    // Clicking the same strip point now hits row 2 (content y = 70..105 -> vp y = 0..35).
+    assert_eq!(phases.hit(strip_pt), Some(buttons[2]));
+    send_inputs(&mut phases, &mut pending, &mut delta, &click(strip_pt));
+    {
+        let lease = phases.lease();
+        assert_eq!(
+            *lease.state(click_st).unwrap().last_clicked.get(&lease),
+            Some(2)
+        );
+        assert_eq!(*lease.state(click_st).unwrap().total_clicks.get(&lease), 2);
+    }
+
+    // 3. Positive control: giving the foreground bar `NodeFlags::POINTER` makes
+    //    `phases.hit(strip_pt)` land on the bar instead of the target underneath.
+    assert_pointer_bar_blocks_strip_click(strip_pt);
+}
+
+fn assert_pointer_bar_blocks_strip_click(strip_pt: Point) {
+    let run_control = |bar_pointer: bool| {
+        let (cfg2, _) = text_config();
+        let mut ctrl = Phases::new(cfg2, || {}, ());
+        ctrl.set_viewport(240, 180, 1.0);
+        let (ctrl_clicks, holder_id) = {
+            let mut lease = ctrl.lease();
+            let clicks = lease.insert_state(|cx| ListClickState {
+                last_clicked: cx.local(None),
+                total_clicks: cx.local(0),
+                toggled_row: cx.local(None),
+            });
+            let root = lease.root();
+            let holder = lease
+                .mount(
+                    Some(root),
+                    At::End,
+                    MountSpec::new(NodeKind::new(24)),
+                    PointerBarControlRoot {
+                        clicks,
+                        bar_pointer,
+                        button: None,
+                        bar: None,
+                    },
+                )
+                .expect("mount holder");
+            (clicks, holder)
+        };
+        let mut ctrl_delta = FrameDelta::with_capacity(CAP);
+        let mut ctrl_pending = Pending::new();
+        step_frame(&mut ctrl, &mut ctrl_delta, true);
+        let holder_body = ctrl.body::<PointerBarControlRoot>(holder_id).unwrap();
+        let ptr_bar_id = holder_body.bar.unwrap();
+        let ptr_btn_id = holder_body.button.unwrap();
+        let hit = ctrl.hit(strip_pt);
+        send_inputs(
+            &mut ctrl,
+            &mut ctrl_pending,
+            &mut ctrl_delta,
+            &[move_to(strip_pt), down(strip_pt), up(strip_pt)],
+        );
+        let total = {
+            let lease = ctrl.lease();
+            *lease.state(ctrl_clicks).unwrap().total_clicks.get(&lease)
+        };
+        (hit, ptr_btn_id, ptr_bar_id, total)
+    };
+    let (hit_no_ptr, btn_no_ptr, _, clicks_no_ptr) = run_control(false);
+    assert_eq!(hit_no_ptr, Some(btn_no_ptr));
+    assert_eq!(clicks_no_ptr, 1);
+
+    let (hit_ptr, btn_ptr, bar_ptr, clicks_ptr) = run_control(true);
+    assert_eq!(
+        hit_ptr,
+        Some(bar_ptr),
+        "positive control: POINTER bar must capture hit over the strip"
+    );
+    assert_ne!(hit_ptr, Some(btn_ptr));
+    assert_eq!(
+        clicks_ptr, 0,
+        "positive control: POINTER bar prevents click from reaching target"
+    );
+}
+
+#[test]
+fn scrollbar_toggle_mounts_and_unmounts_the_bar() {
+    let (mut phases, _, _, _scroll_st, model_st, mut rows) =
+        mount_bar_content(400.0, false, 60.0, false);
+    let frame_node = nodes_of::<ScrollFrameBody>(&phases)[0];
+    assert!(
+        nodes_of::<ScrollBarBody>(&phases).is_empty(),
+        "scrollbar=false mounts no ScrollBarBody"
+    );
+
+    let mut delta = FrameDelta::with_capacity(CAP);
+
+    // Toggle false -> true: ScrollBar mounts, ScrollFrame does NOT repaint,
+    // incremental == fresh, deferred == 0.
+    phases
+        .lease()
+        .update(model_st, |m, marks| m.scrollbar.set(marks, true));
+    let (_, f_on) = step_frame_full(&mut phases, &mut delta, false);
+    rows.apply(&delta);
+    assert_eq!(f_on.deferred, 0);
+    let bars = nodes_of::<ScrollBarBody>(&phases);
+    assert_eq!(bars.len(), 1);
+    let bar_node = bars[0];
+    assert!(
+        !delta
+            .segments()
+            .iter()
+            .any(|s| s.id.index() == frame_node.index()),
+        "toggling scrollbar on must NOT repaint ScrollFrame chassis"
+    );
+    let bar_ref = phases.nodes().node(bar_node).unwrap();
+    let bar_origin = bar_ref.origin_row().expect("bar origin_row");
+    let bar_row0 = bar_ref.rows().get(0).expect("bar row 0");
+    let bar_row1 = bar_ref.rows().get(1).expect("bar row 1");
+    let (fresh_on, _, _, _, _, fresh_on_rows) = mount_bar_content(400.0, true, 60.0, false);
+    assert_eq!(
+        capture_incremental_world(&phases, &rows),
+        capture_incremental_world(&fresh_on, &fresh_on_rows)
+    );
+
+    // Toggle true -> false: ScrollBar unmounts, its origin_row and both thumb
+    // rows appear in delta.removed_rows(), ScrollFrame does NOT repaint, and
+    // incremental == fresh!
+    phases
+        .lease()
+        .update(model_st, |m, marks| m.scrollbar.set(marks, false));
+    let (_, f_off) = step_frame_full(&mut phases, &mut delta, false);
+    rows.apply(&delta);
+    assert_eq!(f_off.deferred, 0);
+    assert!(nodes_of::<ScrollBarBody>(&phases).is_empty());
+    let removed = delta.removed_rows();
+    assert!(
+        removed.contains(&bar_origin),
+        "bar origin_row must be removed"
+    );
+    assert!(removed.contains(&bar_row0), "bar row(0) must be removed");
+    assert!(removed.contains(&bar_row1), "bar row(1) must be removed");
+    assert!(
+        !delta
+            .segments()
+            .iter()
+            .any(|s| s.id.index() == frame_node.index()),
+        "toggling scrollbar off must NOT repaint ScrollFrame chassis"
+    );
+    let (fresh_off, _, _, _, _, fresh_off_rows) = mount_bar_content(400.0, false, 60.0, false);
+    assert_eq!(
+        capture_incremental_world(&phases, &rows),
+        capture_incremental_world(&fresh_off, &fresh_off_rows)
+    );
+
+    // Toggle false -> true a second time: remounts cleanly and matches fresh.
+    phases
+        .lease()
+        .update(model_st, |m, marks| m.scrollbar.set(marks, true));
+    let (_, f_again) = step_frame_full(&mut phases, &mut delta, false);
+    rows.apply(&delta);
+    assert_eq!(f_again.deferred, 0);
+    assert_eq!(nodes_of::<ScrollBarBody>(&phases).len(), 1);
+    assert_eq!(
+        capture_incremental_world(&phases, &rows),
+        capture_incremental_world(&fresh_on, &fresh_on_rows)
+    );
+    assert_eq!(phases.recheck_paint(), []);
+    assert_eq!(phases.paint_stats().over_reserve, 0);
+    assert_eq!(phases.paint_stats().chunk_moves, 0);
 }
