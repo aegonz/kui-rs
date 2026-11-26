@@ -558,6 +558,22 @@ impl Encoder {
     fn moved_rows(&mut self, store: &Store, rows: &Rows) -> Result<(), Full> {
         let (layering, damage) = (&self.layering, &mut self.damage);
         let moved = rows.moved();
+        // Proof of soundness for the band-only early return: every retained
+        // run reads only its own resolved row `kui_rows[run.row]`. Whenever a
+        // moved ancestor (including an entry-less `Scroll`/`Clip` viewport)
+        // changes any retained descendant's resolved affine, opacity, or
+        // clip_box, `Rows::resolve` includes that descendant in `moved` too
+        // with `!layering.row_entries(desc).is_empty()`. Conversely, if no row
+        // in `moved` owns a retained entry, no retained run's resolved row
+        // changed (e.g. an overlay-only clip/affine row moved), so the
+        // retained target is pixel-identical and skips `group_hulls()` work.
+        if store.has_band_segments()
+            && !moved
+                .iter()
+                .any(|&row| !layering.row_entries(row).is_empty())
+        {
+            return Ok(());
+        }
         for &row in moved {
             if rows.local(row).and_then(viewport).is_some() {
                 damage.view(&rows.before(row).clip_box)?;

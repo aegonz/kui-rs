@@ -219,14 +219,21 @@ impl SegmentTable {
 
     /// The row at `index`, the table grown to hold it (counted when that
     /// passes the reservation).
+    #[inline]
     pub(crate) fn row(&mut self, index: usize) -> &mut Segment {
         if index >= self.segments.len() {
-            if index >= self.segments.capacity() {
-                self.grows += 1;
-            }
-            self.segments.resize(index + 1, Segment::default());
+            self.grow_to(index);
         }
         &mut self.segments[index]
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow_to(&mut self, index: usize) {
+        if index >= self.segments.capacity() {
+            self.grows += 1;
+        }
+        self.segments.resize(index + 1, Segment::default());
     }
 
     /// The run table, every segment's runs and garbage.
@@ -272,11 +279,18 @@ impl SegmentTable {
     /// replaced: the same slots when it had `len` before, else fresh ones
     /// (the old ones are left as garbage, still readable until the next
     /// compaction). Whether the runs moved.
+    #[inline]
     pub(crate) fn replace_runs(&mut self, index: usize, len: usize) -> bool {
-        let old = self.segments[index].runs;
-        if old.len as usize == len {
+        if self.segments[index].runs.len as usize == len {
             return false;
         }
+        self.replace_runs_slow(index, len)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn replace_runs_slow(&mut self, index: usize, len: usize) -> bool {
+        let old = self.segments[index].runs;
         self.garbage += old.len as usize;
         self.segments[index].runs = RunSpan::default();
         if self.runs.len() + len > self.runs.capacity() {

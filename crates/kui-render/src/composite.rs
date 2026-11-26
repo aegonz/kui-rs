@@ -26,8 +26,9 @@
 use kui_records::bindings::composite;
 use kui_records::wgsl::COMPOSITE_WGSL;
 
+use crate::encode::Item;
 use crate::gpu::{self, Pass};
-use crate::kinds::TARGET_FORMAT;
+use crate::kinds::{Groups, Kinds, TARGET_FORMAT};
 use crate::regions::AllocRegion;
 
 /// The composite's shader.
@@ -105,6 +106,17 @@ pub(crate) struct Layer<'a> {
     pub(crate) size: (u32, u32),
 }
 
+/// Overlay-band draws encoded into the composite pass directly after the
+/// retained layers, using the window's slabs and `Kinds` pipelines.
+pub(crate) struct Band<'a> {
+    pub(crate) items: &'a [Item],
+    pub(crate) kinds: &'a Kinds,
+    pub(crate) groups: &'a Groups,
+    /// The `FrameGlobals` viewport extent `(width, height)` the shaders'
+    /// `kui_to_clip` projects against, if already uploaded.
+    pub(crate) globals_extent: Option<(u32, u32)>,
+}
+
 /// The part of the drawable the target covers, from the top left: the
 /// smaller of the two on each axis.
 pub(crate) const fn covered(target: (u32, u32), drawable: (u32, u32)) -> [u32; 4] {
@@ -123,7 +135,8 @@ pub(crate) const fn covered(target: (u32, u32), drawable: (u32, u32)) -> [u32; 4
 
 /// Record the composite of `layers` (bottom first; one today, the
 /// retained target) onto `drawable` into `encoder`: the clear, then one
-/// triangle a layer, scissored to the part of the drawable it covers.
+/// triangle a layer, scissored to the part of the drawable it covers,
+/// followed by any active overlay-band draws in the same render pass.
 ///
 /// Only the bottom layer's pipeline is built (no blend), so a second
 /// layer is refused until the float layer's blended draw lands (one
@@ -135,6 +148,7 @@ pub(crate) fn encode(
     drawable: &wgpu::Texture,
     clear: wgpu::Color,
     timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
+    band: Option<Band<'_>>,
 ) {
     assert_eq!(layers.len(), 1, "one layer: the retained target");
     assert_eq!(
@@ -167,6 +181,25 @@ pub(crate) fn encode(
         pass.bind_at(&pipelines.composite, composite::GROUP, layer.group);
         pass.scissor(covered(layer.size, size));
         pass.triangle();
+    }
+    if let Some(band) = band
+        && !band.items.is_empty()
+    {
+        // Reset scissor from the composite layer's covered rect. Whenever
+        // `FrameGlobals.viewport` differs from the drawable size (shrinking,
+        // growing, or mixed), set the pass viewport to `ext` so band geometry
+        // projects at 1:1 device pixels matching the retained target, and clip
+        // to `covered(ext, size)` (wgpu only bounds viewport by
+        // `max_texture_dimension_2d`, not attachment size).
+        let clip = match band.globals_extent {
+            Some(ext) if ext != size && ext.0 > 0 && ext.1 > 0 => {
+                pass.viewport(ext);
+                covered(ext, size)
+            }
+            _ => [0, 0, size.0, size.1],
+        };
+        pass.scissor(clip);
+        crate::encode::draw_band(&mut pass, band.items, band.kinds, band.groups);
     }
     // The pass, made after the view, ends first; then the view, its free
     // in wgpu's region (`gpu::View`), not in the caller's (F-333). Both drop

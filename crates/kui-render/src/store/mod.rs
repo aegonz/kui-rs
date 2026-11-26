@@ -42,7 +42,7 @@ mod resync;
 mod rows;
 mod segments;
 
-use kui_records::{FrameDelta, KindId, Layer, OrderEdit, Run};
+use kui_records::{FrameDelta, KindId, Layer, OrderEdit, Run, SegmentWrite};
 
 use alloc::{KindAlloc, capacity_for};
 use budget::{Budget, Transient};
@@ -429,6 +429,60 @@ fn sort_key(&(layer, key, index): &(Layer, u64, u32)) -> (u8, u64, u32) {
     (layer as u8, key, index)
 }
 
+/// Initial reservation for overlay-band lists (`BandStore::order`,
+/// `pending_add`, `painter`), sized to cover typical active overlay/effect
+/// counts without reallocation on steady frames; allocated lazily only when a
+/// window first writes a `Layer::Overlay` segment.
+const BAND_RESERVE: usize = 256;
+
+/// Cold overlay-band (`Layer::Overlay`) tables owned by [`Store`], allocated
+/// lazily on the first overlay write so non-band windows pay zero memory and
+/// zero hot-path instruction overhead.
+struct BandStore {
+    /// Live overlay-band (`Layer::Overlay`) segments as `(key, index)`, sorted
+    /// when `order_dirty`, kept completely separate from retained layering and
+    /// damage. Maintained incrementally in `O(band)` via `pending_add` so band
+    /// changes never walk the full segment table.
+    order: Vec<(u64, u32)>,
+    /// Indices that newly entered `Layer::Overlay` since the last
+    /// [`Store::sort_band`]; drained into `order` during `sort_band` without
+    /// mutating `order` during `apply_structure` (preserving `order_at` for
+    /// `check_rekeys_with_band`).
+    pending_add: Vec<u32>,
+    painter: Vec<PRun>,
+    order_dirty: bool,
+    painter_dirty: bool,
+    addresses_dirty: bool,
+    /// `painter` was rebuilt since the window last built `band_items`.
+    list_dirty: bool,
+    /// An overlay-band segment was written, removed, moved, or reset since
+    /// the last [`Store::drawn`].
+    changed: bool,
+    /// Overlay-band keys changed by rekeys in the current `apply_structure`.
+    rekeyed: u64,
+    /// `SegmentTable::compactions` value at the last [`Store::rebuild_band`];
+    /// a mismatch triggers a rebuild so `painter[*].run` never holds stale
+    /// run-table indices after a base write compacts the table (`N1`).
+    compactions_seen: u64,
+}
+
+impl BandStore {
+    fn new() -> Self {
+        Self {
+            order: Vec::with_capacity(BAND_RESERVE),
+            pending_add: Vec::with_capacity(BAND_RESERVE),
+            painter: Vec::with_capacity(BAND_RESERVE),
+            order_dirty: false,
+            painter_dirty: false,
+            addresses_dirty: false,
+            list_dirty: false,
+            changed: false,
+            rekeyed: 0,
+            compactions_seen: 0,
+        }
+    }
+}
+
 /// The segment table, each kind's blocks, and the painter list.
 pub(crate) struct Store {
     table: SegmentTable,
@@ -437,7 +491,8 @@ pub(crate) struct Store {
     /// The pre-pack copy of a transient region, reserved at its size.
     scratch: Vec<u8>,
     budget: Budget,
-    /// Live segments as (layer, key, index), sorted when `order_dirty`.
+    /// Live retained (`Layer::Base`) segments as (layer, key, index), sorted
+    /// when `order_dirty`.
     order: Vec<(Layer, u64, u32)>,
     painter: Vec<PRun>,
     order_dirty: bool,
@@ -491,6 +546,10 @@ pub(crate) struct Store {
     max_rows: u32,
     pub(crate) resync: Resync,
     stats: StoreStats,
+    /// Live overlay-band (`Layer::Overlay`) segments (`0` on non-band windows).
+    band_live: u32,
+    /// Cold overlay-band tables, allocated lazily on the first overlay write.
+    band: Option<Box<BandStore>>,
 }
 
 impl Store {
@@ -538,7 +597,15 @@ impl Store {
                 budget_bytes: config.budget_bytes,
                 ..StoreStats::default()
             },
+            band_live: 0,
+            band: None,
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn band_mut(&mut self) -> &mut BandStore {
+        self.band.get_or_insert_with(|| Box::new(BandStore::new()))
     }
 
     /// The counters, with the gauges read now.
@@ -629,6 +696,16 @@ impl Store {
         self.table.clear();
         self.order_dirty = true;
         self.painter_dirty = true;
+        self.band_live = 0;
+        if let Some(band) = self.band.as_deref_mut() {
+            band.order.clear();
+            band.pending_add.clear();
+            band.order_dirty = true;
+            band.painter_dirty = true;
+            band.addresses_dirty = false;
+            band.changed = true;
+            band.rekeyed = 0;
+        }
         self.reset_since = true;
         self.geometry_dirty = true;
         self.vacated.clear();
@@ -672,17 +749,29 @@ impl Store {
     /// the order, the removals, the segment writes (placed), the order
     /// edits, and then the check of the rekeys once those moves are in.
     pub(crate) fn apply_structure(&mut self, delta: &FrameDelta, frame: Frame) -> Placed {
-        let rekeyed = self.write_rekeys(delta);
+        let rekeyed = if self.band_live == 0 {
+            self.write_rekeys(delta)
+        } else {
+            self.write_rekeys_with_band(delta)
+        };
         self.apply_removals(delta, frame);
         let placed = self.place(delta, frame);
         self.apply_order(delta);
-        self.check_rekeys(delta, rekeyed);
+        if self.band_live == 0 && self.band.as_deref().is_none_or(|b| b.rekeyed == 0) {
+            self.check_rekeys(delta, rekeyed);
+        } else {
+            self.check_rekeys_with_band(delta, rekeyed);
+        }
         placed
     }
 
     /// Apply a delta's removals: each removes what is live at its index
     /// with a generation not newer than its own.
     fn apply_removals(&mut self, delta: &FrameDelta, frame: Frame) {
+        if self.band_live != 0 {
+            self.apply_removals_with_band(delta, frame);
+            return;
+        }
         for id in delta.removed() {
             let index = id.index() as usize;
             let Some(segment) = self.table.get_mut(index) else {
@@ -710,13 +799,68 @@ impl Store {
         }
     }
 
+    /// Cold twin of [`Self::apply_removals`] when overlay-band segments are
+    /// live. Split out so the non-band fast path stays single-call-site and
+    /// free of band branches in its inner loop; keep both twins in sync.
+    #[cold]
+    #[inline(never)]
+    fn apply_removals_with_band(&mut self, delta: &FrameDelta, frame: Frame) {
+        for id in delta.removed() {
+            let index = id.index() as usize;
+            let Some(segment) = self.table.get_mut(index) else {
+                continue;
+            };
+            if !segment.live || segment.generation > id.generation() {
+                continue;
+            }
+            let overlay = segment.layer == Layer::Overlay;
+            let parts = std::mem::take(&mut segment.parts);
+            segment.kinds = 0;
+            for (slot, part) in parts.into_iter().enumerate() {
+                Self::release(&mut self.allocs, &mut self.transient, slot, part, frame);
+            }
+            if overlay {
+                self.band_live -= 1;
+                let band = self.band_mut();
+                band.order_dirty = true;
+                band.changed = true;
+            } else {
+                Self::vacate(
+                    &mut self.vacated,
+                    &mut self.vacated_overflow,
+                    self.table.runs_of(index),
+                );
+                self.notes.gone(self.table.runs_of(index));
+                self.geometry_dirty = true;
+                self.order_dirty = true;
+            }
+            self.table.clear_runs(index);
+            self.table.set_live(index, false);
+            self.table.rows_mut()[index].order_at = UNSORTED;
+        }
+    }
+
     /// Place a delta's segment writes: their runs, and a block (or a
     /// transient span) per kind. Transient records are copied here; retained
     /// ones by [`Self::write_records`]. Returns the records the writes
     /// placed in retained blocks.
     fn place(&mut self, delta: &FrameDelta, frame: Frame) -> Placed {
         let mut placed = Placed::default();
+        // `FrameDelta` holds at most one write per segment index, so an
+        // `Overlay -> Base` transition can only occur if an overlay segment
+        // was already live when `place` started. Hoisting this flag into a
+        // register avoids reloading `band_live` per segment, while keeping
+        // `place_runs`, `place_one::<S>`, and `place_all` single-call-site
+        // for inlining.
+        let had_band = self.band_live != 0;
         for write in delta.segments() {
+            if write.layer == Layer::Overlay {
+                self.place_overlay_segment(delta, write, frame, &mut placed);
+                continue;
+            }
+            if had_band {
+                self.drop_if_was_overlay(write.id.index() as usize);
+            }
             let runs = delta.runs_of(write);
             let mut totals = [0u32; DRAWN.len()];
             // The kinds the write keeps, and its kept runs. A write of
@@ -809,6 +953,173 @@ impl Store {
         placed
     }
 
+    /// Cold handler for `Overlay -> Base` transitions when an overlay segment
+    /// was live at the start of [`Self::place`].
+    #[cold]
+    #[inline(never)]
+    fn drop_if_was_overlay(&mut self, index: usize) {
+        if self
+            .table
+            .get(index)
+            .is_some_and(|segment| segment.live && segment.layer == Layer::Overlay)
+        {
+            self.band_live -= 1;
+            let band = self.band_mut();
+            band.order_dirty = true;
+            band.changed = true;
+            self.table.clear_runs(index);
+            self.table.set_live(index, false);
+            self.table.rows_mut()[index].order_at = UNSORTED;
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn place_overlay_segment(
+        &mut self,
+        delta: &FrameDelta,
+        write: &SegmentWrite,
+        frame: Frame,
+        placed: &mut Placed,
+    ) {
+        let index = write.id.index() as usize;
+        let runs = delta.runs_of(write);
+        let mut totals = [0u32; DRAWN.len()];
+        let mut kept_runs = 0usize;
+        for run in runs {
+            if let Some(kept) = self.tally(run) {
+                kept_runs += 1;
+                if let Kept::Draw(slot) = kept {
+                    totals[slot] += run.count;
+                }
+            }
+        }
+        let (was_live, was_overlay, old_key) = {
+            let segment = self.table.row(index);
+            (
+                segment.live,
+                segment.live && segment.layer == Layer::Overlay,
+                segment.key,
+            )
+        };
+        if !was_overlay {
+            self.band_live += 1;
+            let band = self.band_mut();
+            let grows = band.pending_add.len() == band.pending_add.capacity();
+            band.pending_add.push(index as u32);
+            self.stats.table_grows += u64::from(grows);
+        }
+        if was_live && !was_overlay {
+            // Transition from retained Base to Overlay band: remove old
+            // footprints from retained target and damage them.
+            Self::vacate(
+                &mut self.vacated,
+                &mut self.vacated_overflow,
+                self.table.runs_of(index),
+            );
+            self.notes.gone(self.table.runs_of(index));
+            self.geometry_dirty = true;
+            self.order_dirty = true;
+            self.band_mut().order_dirty = true;
+            self.table.rows_mut()[index].order_at = UNSORTED;
+        } else if !was_live || old_key != write.order_key {
+            self.table.rows_mut()[index].order_at = UNSORTED;
+            self.band_mut().order_dirty = true;
+        }
+        let segment = &mut self.table.rows_mut()[index];
+        segment.generation = write.id.generation();
+        segment.key = write.order_key;
+        segment.layer = write.layer;
+        segment.root_row = write.root_row.get();
+        segment.clip_group = write.clip_group;
+        self.table.set_live(index, true);
+        self.band_mut().changed = true;
+        let mut readdress = self.place_band_runs(index, runs, kept_runs);
+        readdress |= self.place_overlay_parts(delta, runs, index, &totals, frame, placed);
+        if readdress {
+            self.band_mut().addresses_dirty = true;
+        }
+    }
+
+    /// Cold twin of [`Self::place_all`] for overlay-band segments. Kept
+    /// separate so [`Self::place_all`] remains single-caller inlined into the
+    /// hot [`Self::place`] loop; keep both twins in sync.
+    #[cold]
+    #[inline(never)]
+    fn place_overlay_parts(
+        &mut self,
+        delta: &FrameDelta,
+        runs: &[Run],
+        index: usize,
+        totals: &[u32; DRAWN.len()],
+        frame: Frame,
+        placed: &mut Placed,
+    ) -> bool {
+        let mut readdress = false;
+        for (slot, &need) in totals.iter().enumerate() {
+            readdress |= self.place_part(index, slot, need, frame);
+        }
+        let parts = self.table.rows()[index].parts;
+        for (slot, part) in parts.iter().enumerate() {
+            if let Place::Retained(_) = part.place {
+                placed.records[slot] += totals[slot];
+                if part.fresh_for != frame.fence.open() {
+                    placed.stale[slot] += totals[slot];
+                }
+            }
+        }
+        for (slot, part) in parts.iter().enumerate() {
+            if let Place::Transient { first } = part.place {
+                self.copy_transient(delta, runs, slot, first, totals[slot]);
+            }
+        }
+        readdress
+    }
+
+    /// Cold twin of [`Self::place_runs`] for overlay-band writes: stores kept
+    /// runs without touching retained footprints, layering, or damage notes
+    /// (keeping [`Self::place_runs`] single-caller inlined in [`Self::place`];
+    /// keep both twins in sync). Returns whether any run's kind, count, or
+    /// length changed (requiring `band_painter` to refresh).
+    #[cold]
+    #[inline(never)]
+    fn place_band_runs(&mut self, index: usize, runs: &[Run], kept_runs: usize) -> bool {
+        let max_rows = self.max_rows;
+        let same_len = self.table.runs_of(index).len() == kept_runs;
+        if self.table.replace_runs(index, kept_runs) {
+            // Run-table compaction moved all live segments' run indices.
+            self.painter_dirty = true;
+            self.band_mut().painter_dirty = true;
+        }
+        if !same_len {
+            self.band_mut().painter_dirty = true;
+        }
+        let mut readdress = !same_len;
+        let slots = self.table.runs_of_mut(index);
+        let every = kept_runs == runs.len();
+        let mut at = 0;
+        for run in runs {
+            if !every && kept(run, max_rows).is_none() {
+                continue;
+            }
+            let new = RunInfo {
+                bounds: run.bounds,
+                count: run.count,
+                row: run.row,
+                pad: run.pad,
+                kind: run.kind,
+                flags: run.flags,
+                ..RunInfo::default()
+            };
+            let slot = &mut slots[at];
+            readdress |= slot.kind != new.kind || slot.count != new.count;
+            *slot = new;
+            at += 1;
+        }
+        debug_assert_eq!(at, kept_runs, "the band runs stored are the runs kept");
+        readdress
+    }
+
     /// Whether the store keeps `run`, as [`kept`] decides, with the
     /// records of a kind it does not draw, or a row past the table,
     /// counted. Each run is classified once.
@@ -867,6 +1178,7 @@ impl Store {
     /// kind's part
     /// placed, then counted, then the transient ones filled. Whether any
     /// part's place changed.
+    #[inline]
     fn place_all(
         &mut self,
         delta: &FrameDelta,
@@ -909,6 +1221,7 @@ impl Store {
     /// live segment changed its place in painter's order, so all its runs
     /// are. Whether the runs' kinds or counts changed, which moves the
     /// painter entries' addresses.
+    #[inline]
     fn place_runs(&mut self, index: usize, runs: &[Run], kept_runs: usize, moved: bool) -> bool {
         let max_rows = self.max_rows;
         let same_len = self.table.runs_of(index).len() == kept_runs;
@@ -993,6 +1306,7 @@ impl Store {
     /// Give the segment at `index` room for `need` records of the kind in
     /// `slot`: its block when the class is unchanged, else a new block, or a
     /// transient span past the budget. Whether the part's place changed.
+    #[inline]
     fn place_part(&mut self, index: usize, slot: usize, need: u32, frame: Frame) -> bool {
         let part = self.table.rows()[index].parts[slot];
         match part.place {
@@ -1075,6 +1389,9 @@ impl Store {
         self.allocs[slot].grow(wanted);
         self.transient[slot].relocate(wanted, region);
         self.addresses_all = true;
+        if let Some(band) = self.band.as_deref_mut() {
+            band.addresses_dirty = true;
+        }
         self.allocs[slot].alloc(need, frame.fence.done)
     }
 
@@ -1105,6 +1422,9 @@ impl Store {
                 self.note_grow(slot, retained + wanted, retained);
                 self.transient[slot].relocate(retained, wanted);
                 self.addresses_all = true;
+                if let Some(band) = self.band.as_deref_mut() {
+                    band.addresses_dirty = true;
+                }
             }
         }
         let region = &self.transient[slot];
@@ -1137,6 +1457,9 @@ impl Store {
             }
         }
         self.addresses_all = true;
+        if let Some(band) = self.band.as_deref_mut() {
+            band.addresses_dirty = true;
+        }
     }
 
     /// Copy a write's records of the kind in `slot` into its transient
@@ -1218,6 +1541,10 @@ impl Store {
     /// Apply a delta's order-key edits: each applies only to the live
     /// segment of its generation.
     fn apply_order(&mut self, delta: &FrameDelta) {
+        if self.band_live != 0 {
+            self.apply_order_with_band(delta);
+            return;
+        }
         for edit in delta.order_edits() {
             if let Some(segment) = self.table.get_mut(edit.id.index() as usize)
                 && segment.live
@@ -1226,6 +1553,31 @@ impl Store {
             {
                 segment.key = edit.key;
                 self.moved_in_order(edit.id.index() as usize);
+            }
+        }
+    }
+
+    /// Cold twin of [`Self::apply_order`] when overlay-band segments are live;
+    /// split to keep [`Self::apply_order`]'s non-band loop free of band
+    /// branches. Keep both twins in sync.
+    #[cold]
+    #[inline(never)]
+    fn apply_order_with_band(&mut self, delta: &FrameDelta) {
+        for edit in delta.order_edits() {
+            if let Some(segment) = self.table.get_mut(edit.id.index() as usize)
+                && segment.live
+                && segment.generation == edit.id.generation()
+                && segment.key != edit.key
+            {
+                segment.key = edit.key;
+                if segment.layer == Layer::Overlay {
+                    segment.order_at = UNSORTED;
+                    let band = self.band_mut();
+                    band.order_dirty = true;
+                    band.changed = true;
+                } else {
+                    self.moved_in_order(edit.id.index() as usize);
+                }
             }
         }
     }
@@ -1261,6 +1613,8 @@ impl Store {
     /// rekeyed and then re-recorded with that key is then a rewrite in
     /// place. How many keys changed: [`Self::check_rekeys`] takes it once
     /// the delta's removals, writes and order edits are in.
+    ///
+    /// Non-band fast path; see cold twin [`Self::write_rekeys_with_band`].
     fn write_rekeys(&mut self, delta: &FrameDelta) -> u64 {
         if self.table.live() == 0 {
             // Nothing to rekey: the store is empty, or a FULL delta just
@@ -1286,6 +1640,52 @@ impl Store {
             }
         }
         written
+    }
+
+    /// Cold twin of [`Self::write_rekeys`] when overlay-band segments are
+    /// live, updating either `self.order` or `BandStore::order` by layer so
+    /// the non-band fast path stays single-call-site and branch-free. Keep
+    /// both twins in sync.
+    #[cold]
+    #[inline(never)]
+    fn write_rekeys_with_band(&mut self, delta: &FrameDelta) -> u64 {
+        if self.table.live() == 0 {
+            if let Some(band) = self.band.as_deref_mut() {
+                band.rekeyed = 0;
+            }
+            return 0;
+        }
+        let (mut base_written, mut band_written) = (0, 0);
+        for rekey in delta.rekeys() {
+            let Some(index) = self.target(rekey) else {
+                continue;
+            };
+            let segment = &mut self.table.rows_mut()[index];
+            if segment.key == rekey.key {
+                continue;
+            }
+            segment.key = rekey.key;
+            let order_at = segment.order_at as usize;
+            if segment.layer == Layer::Overlay {
+                band_written += 1;
+                if let Some(band) = self.band.as_deref_mut()
+                    && let Some(entry) = band.order.get_mut(order_at)
+                {
+                    debug_assert_eq!(entry.1, index as u32, "order_at names its band entry");
+                    entry.0 = rekey.key;
+                }
+            } else {
+                base_written += 1;
+                if let Some(entry) = self.order.get_mut(order_at) {
+                    debug_assert_eq!(entry.2, index as u32, "order_at names its entry");
+                    entry.1 = rekey.key;
+                }
+            }
+        }
+        if let Some(band) = self.band.as_deref_mut() {
+            band.rekeyed = band_written;
+        }
+        base_written
     }
 
     /// Check the promise of the rekeys [`Self::write_rekeys`] wrote
@@ -1316,6 +1716,8 @@ impl Store {
     /// edit (marked, laid out again, and sorted with the next refresh): an
     /// inversion has a rekeyed segment in it, though not always one of the
     /// pair found.
+    ///
+    /// Non-band fast path; see cold twin [`Self::check_rekeys_with_band`].
     fn check_rekeys(&mut self, delta: &FrameDelta, written: u64) {
         if written == 0 {
             return;
@@ -1341,6 +1743,77 @@ impl Store {
         }
     }
 
+    /// Cold twin of [`Self::check_rekeys`] when overlay-band segments are live
+    /// or were rekeyed, enforcing the exact same neighbour-order invariants on
+    /// `self.order` and `BandStore::order` independently. Keep both twins in
+    /// sync.
+    #[cold]
+    #[inline(never)]
+    fn check_rekeys_with_band(&mut self, delta: &FrameDelta, base_written: u64) {
+        let band_written = self
+            .band
+            .as_deref_mut()
+            .map_or(0, |b| std::mem::take(&mut b.rekeyed));
+        if base_written == 0 && band_written == 0 {
+            return;
+        }
+        let rekeys = delta.rekeys();
+        let base_kept = base_written == 0
+            || rekeys.iter().all(|rekey| {
+                let index = rekey.id.index() as usize;
+                self.table.get(index).is_none_or(|segment| {
+                    if segment.layer == Layer::Overlay {
+                        return true;
+                    }
+                    let at = segment.order_at as usize;
+                    !self.current(at, index) || self.between_current(at)
+                })
+            });
+        let band_kept = band_written == 0
+            || rekeys.iter().all(|rekey| {
+                let index = rekey.id.index() as usize;
+                self.table.get(index).is_none_or(|segment| {
+                    if segment.layer != Layer::Overlay {
+                        return true;
+                    }
+                    let at = segment.order_at as usize;
+                    !self.current_band(at, index) || self.between_current_band(at)
+                })
+            });
+        if base_kept && band_kept {
+            self.stats.rekeys += base_written + band_written;
+        } else {
+            self.stats.rekey_fallbacks += 1;
+            if !base_kept {
+                for rekey in rekeys {
+                    let index = rekey.id.index() as usize;
+                    if self
+                        .table
+                        .get(index)
+                        .is_some_and(|segment| segment.live && segment.layer != Layer::Overlay)
+                    {
+                        self.moved_in_order(index);
+                    }
+                }
+            }
+            if !band_kept {
+                for rekey in rekeys {
+                    let index = rekey.id.index() as usize;
+                    if self
+                        .table
+                        .get(index)
+                        .is_some_and(|segment| segment.live && segment.layer == Layer::Overlay)
+                    {
+                        self.table.rows_mut()[index].order_at = UNSORTED;
+                        let band = self.band_mut();
+                        band.order_dirty = true;
+                        band.changed = true;
+                    }
+                }
+            }
+        }
+    }
+
     /// Whether the sorted order's entry at `at` exists, names `index` (any
     /// index when `None`), and is current: its segment is live and not
     /// removed, moved or placed anew since the last sort.
@@ -1353,14 +1826,16 @@ impl Store {
             && segment.live
             && segment.order_at == at as u32;
         debug_assert!(
-            !current || (segment.key, segment.layer) == (key, layer),
-            "a current entry holds its segment's key and layer"
+            !current
+                || (segment.key, segment.layer) == (key, layer) && segment.layer != Layer::Overlay,
+            "a current entry holds its retained segment's key and layer"
         );
         current
     }
 
     /// Whether the entry at `at` sorts after the nearest current entry
     /// before it and before the nearest current entry after it.
+    #[inline]
     fn between_current(&self, at: usize) -> bool {
         let here = sort_key(&self.order[at]);
         let before = (0..at).rev().find(|&q| self.current(q, None));
@@ -1369,10 +1844,45 @@ impl Store {
             && after.is_none_or(|q| here < sort_key(&self.order[q]))
     }
 
-    /// Bring the painter list up to date: sorted and walked again after a
-    /// structural change, or the entries of the segments written since
-    /// read again (those whose addresses changed noted,
-    /// [`Self::readdressed`]). What changed since the last call.
+    /// Whether the band's sorted order entry at `at` is current.
+    #[cold]
+    fn current_band(&self, at: usize, index: impl Into<Option<usize>>) -> bool {
+        let Some(band) = self.band.as_deref() else {
+            return false;
+        };
+        let Some(&(key, named)) = band.order.get(at) else {
+            return false;
+        };
+        let segment = &self.table.rows()[named as usize];
+        let current = index.into().is_none_or(|index| index == named as usize)
+            && segment.live
+            && segment.layer == Layer::Overlay
+            && segment.order_at == at as u32;
+        debug_assert!(
+            !current || segment.key == key,
+            "a current band entry holds its segment's key"
+        );
+        current
+    }
+
+    /// Whether the band entry at `at` sorts between its nearest current
+    /// neighbours.
+    #[cold]
+    fn between_current_band(&self, at: usize) -> bool {
+        let Some(band) = self.band.as_deref() else {
+            return false;
+        };
+        let here = band.order[at];
+        let before = (0..at).rev().find(|&q| self.current_band(q, None));
+        let after = (at + 1..band.order.len()).find(|&q| self.current_band(q, None));
+        before.is_none_or(|q| band.order[q] < here) && after.is_none_or(|q| here < band.order[q])
+    }
+
+    /// Bring the retained and overlay-band painter lists up to date: sorted
+    /// and walked again after a structural change, or the entries of the
+    /// segments written since read again (those whose addresses changed noted,
+    /// [`Self::readdressed`]). What changed in the retained painter list since
+    /// the last call.
     pub(crate) fn refresh(&mut self) -> PainterChanges {
         let mut changes = PainterChanges {
             reset: std::mem::take(&mut self.reset_since),
@@ -1403,12 +1913,71 @@ impl Store {
         }
         self.touched.clear();
         self.addresses_all = false;
+        if self.band.is_some() {
+            self.refresh_band();
+        }
         changes
     }
 
-    /// The painter list as the last [`Self::refresh`] left it.
+    #[cold]
+    #[inline(never)]
+    fn refresh_band(&mut self) {
+        let Some(band) = self.band.as_deref() else {
+            return;
+        };
+        let order_dirty = band.order_dirty;
+        let compactions_changed = band.compactions_seen != self.table.compactions;
+        let rebuild =
+            order_dirty || band.painter_dirty || band.addresses_dirty || compactions_changed;
+        if order_dirty {
+            self.sort_band();
+        }
+        if rebuild {
+            self.rebuild_band();
+        }
+    }
+
+    /// Count a growth of an auxiliary band draw list (`BandState::items`) in
+    /// `StoreStats::table_grows`.
+    pub(crate) fn count_table_grow(&mut self) {
+        self.stats.table_grows += 1;
+    }
+
+    /// The retained (`Layer::Base`) painter list as the last [`Self::refresh`]
+    /// left it.
     pub(crate) fn painter(&self) -> &[PRun] {
         &self.painter
+    }
+
+    /// Whether any live overlay-band segment exists (`0` on non-band windows).
+    pub(crate) const fn has_band_segments(&self) -> bool {
+        self.band_live != 0
+    }
+
+    /// Whether the overlay-band store has ever been initialized on this window.
+    pub(crate) const fn has_band_state(&self) -> bool {
+        self.band.is_some()
+    }
+
+    /// The overlay-band (`Layer::Overlay`) painter list as the last
+    /// [`Self::refresh`] left it.
+    pub(crate) fn band_painter(&self) -> &[PRun] {
+        self.band
+            .as_deref()
+            .map_or(&[], |band| band.painter.as_slice())
+    }
+
+    /// Whether `band_painter` was rebuilt since the last call (requiring the
+    /// window to rebuild its band draw list).
+    pub(crate) fn take_band_list_dirty(&mut self) -> bool {
+        self.band
+            .as_deref_mut()
+            .is_some_and(|band| std::mem::take(&mut band.list_dirty))
+    }
+
+    /// Whether any overlay-band segment changed since the last [`Self::drawn`].
+    pub(crate) fn band_changed(&self) -> bool {
+        self.band.as_deref().is_some_and(|band| band.changed)
     }
 
     /// The painter entries whose first record or count the last
@@ -1491,6 +2060,9 @@ impl Store {
         self.notes.gone.clear();
         self.notes.written.clear();
         self.notes.overflow = false;
+        if let Some(band) = self.band.as_deref_mut() {
+            band.changed = false;
+        }
     }
 
     /// Where the segment at `index`'s runs start in each kind's slab.
@@ -1537,9 +2109,20 @@ impl Store {
         self.painter_dirty = true;
         self.stats.sorts += 1;
         self.order.clear();
-        for (index, segment) in self.table.rows().iter().enumerate() {
-            if segment.live {
-                self.order.push((segment.layer, segment.key, index as u32));
+        // Hoist `band_live == 0` outside the table scan so non-band windows
+        // avoid a per-segment layer branch in the hot loop (keep both arms in
+        // sync).
+        if self.band_live == 0 {
+            for (index, segment) in self.table.rows().iter().enumerate() {
+                if segment.live {
+                    self.order.push((segment.layer, segment.key, index as u32));
+                }
+            }
+        } else {
+            for (index, segment) in self.table.rows().iter().enumerate() {
+                if segment.live && segment.layer != Layer::Overlay {
+                    self.order.push((segment.layer, segment.key, index as u32));
+                }
             }
         }
         // Unstable sort allocates nothing; the index breaks key ties.
@@ -1549,7 +2132,7 @@ impl Store {
         }
     }
 
-    /// Walk every live segment's runs in painter's order into the list.
+    /// Walk every live retained segment's runs in painter's order into the list.
     fn rebuild(&mut self) {
         self.painter_dirty = false;
         self.stats.rebuilds += 1;
@@ -1575,6 +2158,87 @@ impl Store {
                 });
             }
         }
+    }
+
+    /// Sort live overlay-band segments incrementally in `O(band)` by
+    /// `(order_key, index)`, never scanning the full segment table.
+    #[cold]
+    #[inline(never)]
+    fn sort_band(&mut self) {
+        let Some(band) = self.band.as_deref_mut() else {
+            return;
+        };
+        band.order_dirty = false;
+        band.painter_dirty = true;
+        let rows = self.table.rows_mut();
+        // Retain previously-ordered segments that are still live in Overlay,
+        // refreshing keys and marking them seen (`order_at = 0`, distinct from
+        // `UNSORTED`) so a remove+reinsert in one delta is never duplicated.
+        band.order.retain_mut(|entry| {
+            let segment = &mut rows[entry.1 as usize];
+            if segment.live && segment.layer == Layer::Overlay {
+                entry.0 = segment.key;
+                segment.order_at = 0;
+                true
+            } else {
+                false
+            }
+        });
+        for index in band.pending_add.drain(..) {
+            let segment = &mut rows[index as usize];
+            if segment.live && segment.layer == Layer::Overlay && segment.order_at == UNSORTED {
+                segment.order_at = 0;
+                let grows = band.order.len() == band.order.capacity();
+                self.stats.table_grows += u64::from(grows);
+                band.order.push((segment.key, index));
+            }
+        }
+        band.order.sort_unstable();
+        for (at, &(_, index)) in band.order.iter().enumerate() {
+            rows[index as usize].order_at = at as u32;
+        }
+        debug_assert_eq!(
+            band.order.len(),
+            self.band_live as usize,
+            "incremental band order matches live overlay segment count"
+        );
+    }
+
+    /// Walk every live overlay-band segment's runs in painter's order into
+    /// `BandStore::painter`.
+    #[cold]
+    #[inline(never)]
+    fn rebuild_band(&mut self) {
+        let Some(mut band) = self.band.take() else {
+            return;
+        };
+        band.painter_dirty = false;
+        band.addresses_dirty = false;
+        band.compactions_seen = self.table.compactions;
+        band.list_dirty = true;
+        band.painter.clear();
+        for at in 0..band.order.len() {
+            let index = band.order[at].1 as usize;
+            let bases = self.bases(index);
+            let first_entry = band.painter.len() as u32;
+            let segment = &mut self.table.rows_mut()[index];
+            segment.painter = first_entry;
+            let start = segment.runs.start;
+            let mut offsets = [0u32; DRAWN.len()];
+            for (i, run) in self.table.runs_of(index).iter().enumerate() {
+                let (slot, first, count) = entry_of(run, &bases, &mut offsets);
+                let grows = band.painter.len() == band.painter.capacity();
+                self.stats.table_grows += u64::from(grows);
+                band.painter.push(PRun {
+                    first,
+                    count,
+                    run: start + i as u32,
+                    seg: index as u32,
+                    slot,
+                });
+            }
+        }
+        self.band = Some(band);
     }
 }
 

@@ -832,6 +832,12 @@ impl Rows {
             .unwrap_or(&RowResolved::IDENTITY)
     }
 
+    /// Whether row `index`'s resolved bytes changed since the last drawn
+    /// frame (tracked while damage noting is enabled).
+    pub(crate) fn was_moved(&self, index: u32) -> bool {
+        self.noted.get(index as usize) == Some(&true)
+    }
+
     /// Whether row `index`'s local row was written or removed, or its drawn
     /// scroll offset changed, since the last drawn frame.
     pub(crate) fn rewritten(&self, index: u32) -> bool {

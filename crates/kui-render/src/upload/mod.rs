@@ -497,6 +497,18 @@ impl Uploader {
         self.lost = true;
     }
 
+    /// Note an external submission (`index`, e.g. the caller's composite pass
+    /// drawing overlay-band records from this window's slabs) so subsequent
+    /// completion checks, in-place write gates, and block retirements wait
+    /// for it.
+    pub(crate) fn note_external_submission(&mut self, index: wgpu::SubmissionIndex) {
+        self.seq += 1;
+        self.completion.submitted(self.seq, index);
+        if self.mode == Mode::InPlace {
+            self.mode = Mode::Undecided;
+        }
+    }
+
     /// Run the frame's completion check if it has not run: whether the
     /// frame writes in place.
     pub(crate) fn begin_frame(&mut self, shared: &DeviceShared) -> bool {

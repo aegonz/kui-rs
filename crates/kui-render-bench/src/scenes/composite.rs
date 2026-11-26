@@ -27,7 +27,12 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use kui_render::{DeviceOptions, DeviceShared, RetainedTarget, WindowRenderer};
+use kui_records::{
+    DeltaCapacity, FrameDelta, Layer, Paint, PropId, QuadRec, RowIndex, RowKind, RowLocal,
+    SegmentHeader, SegmentId,
+};
+use kui_render::{DeviceOptions, DeviceShared, Outcome, RetainedTarget, WindowRenderer};
+use kui_types::Color;
 
 use super::list::{ListScene, ListSize};
 use super::quads;
@@ -42,17 +47,30 @@ pub static SCENES: &[SceneEntry] = &[
         open: |cx| open(cx, Arm::Pass),
     },
     SceneEntry {
+        name: "composite/list_2k/band",
+        about: "the 2,000-row list's retained target composited with four Layer::Overlay band quads in the same render pass",
+        open: |cx| open(cx, Arm::Band),
+    },
+    SceneEntry {
         name: "composite/list_2k/copy",
         about: "the same target copied onto a COPY_DST drawable each frame, as before the composite (no pass rows)",
         open: |cx| open(cx, Arm::Copy),
     },
 ];
 
+/// Segment base index and movable row for the overlay-band bench fixtures
+/// (well above `ListScene::Rows2k`'s segments and rows).
+const BAND_SEG_BASE: u32 = 3000;
+const BAND_SEG_COUNT: u32 = 4;
+const BAND_ROW: u32 = 8;
+
 /// How a frame puts the target on the drawable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Arm {
     /// The composite pass.
     Pass,
+    /// The composite pass with active overlay-band quads drawn on top.
+    Band,
     /// The copy it replaced.
     Copy,
 }
@@ -82,15 +100,27 @@ fn open(cx: &OpenCx, arm: Arm) -> Result<Box<dyn Scene>, OpenError> {
     let shared = DeviceShared::new(&DeviceOptions::from_env())
         .map_err(|error| OpenError::NoAdapter(error.to_string()))?;
     let list = ListScene::new(ListSize::Rows2k);
-    let mut window = WindowRenderer::new(&shared, list.config());
+    let mut cfg = list.config();
+    if arm == Arm::Band {
+        cfg.max_rows = cfg.max_rows.max(16);
+        cfg.max_segments = cfg.max_segments.max(4096);
+    }
+    let mut window = WindowRenderer::new(&shared, cfg);
     let target = RetainedTarget::new(&shared, quads::TARGET.0, quads::TARGET.1);
     window.apply(&list.full());
-    window.render_full(&target);
+    if arm == Arm::Band {
+        assert_eq!(window.render(&target).outcome, Outcome::Full);
+        let band_init = build_band_init_delta();
+        window.apply(&band_init);
+        assert_eq!(window.render(&target).outcome, Outcome::IdenticalComposite);
+    } else {
+        window.render_full(&target);
+    }
     while !window.poll_completion() {
         std::thread::yield_now();
     }
     let usage = match arm {
-        Arm::Pass => wgpu::TextureUsages::RENDER_ATTACHMENT,
+        Arm::Pass | Arm::Band => wgpu::TextureUsages::RENDER_ATTACHMENT,
         Arm::Copy => wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
     };
     let drawable = drawable_texture(&shared, (drawable.width, drawable.height), usage);
@@ -106,7 +136,7 @@ fn open(cx: &OpenCx, arm: Arm) -> Result<Box<dyn Scene>, OpenError> {
 impl Scene for CompositeScene {
     fn passes(&self) -> &'static [&'static str] {
         match self.arm {
-            Arm::Pass => &["composite"],
+            Arm::Pass | Arm::Band => &["composite"],
             Arm::Copy => &[],
         }
     }
@@ -133,7 +163,7 @@ impl Scene for CompositeScene {
                 })
         };
         match self.arm {
-            Arm::Pass => self.window.composite_timed(
+            Arm::Pass | Arm::Band => self.window.composite_timed(
                 &mut encoder,
                 &self.target,
                 &self.drawable,
@@ -160,6 +190,43 @@ impl Scene for CompositeScene {
         cx.mark("encode");
         cx.submit([commands]);
     }
+}
+
+/// Mount four `Layer::Overlay` quads on their own movable affine row above the
+/// retained list scene.
+fn build_band_init_delta() -> FrameDelta {
+    let mut delta = FrameDelta::with_capacity(DeltaCapacity {
+        arena_bytes: 4096,
+        segments: 8,
+        runs: 8,
+        edits: 8,
+        ids: 8,
+    });
+    let band_prop = PropId::new(BAND_ROW, 0).expect("valid row");
+    delta.write_row(
+        band_prop,
+        RowLocal::new(Some(RowIndex::ZERO), RowKind::Affine),
+    );
+    let band_row_idx = RowIndex::new(BAND_ROW).expect("valid row index");
+    for i in 0..BAND_SEG_COUNT {
+        let x = 32.0 + (i as f32) * 140.0;
+        let rect = [x, 32.0, x + 96.0, 72.0];
+        let mut seg = delta.begin_segment(SegmentHeader {
+            id: SegmentId::new(BAND_SEG_BASE + i, 1).expect("valid seg"),
+            layer: Layer::Overlay,
+            order_key: u64::from(i + 1),
+            root_row: band_row_idx,
+            clip_group: 0,
+        });
+        let quad = QuadRec::new(
+            rect,
+            Paint::Literal(Color::rgba(40, 140, 240, 210)),
+            band_row_idx,
+        );
+        seg.push(&[quad]);
+        seg.finish();
+    }
+    delta
 }
 
 /// A drawable-sized texture in [`RetainedTarget::FORMAT`] with `usage`.
@@ -273,5 +340,148 @@ impl CompositeOnly {
                 "a composite frame completed on a lost device"
             );
         }
+    }
+}
+
+/// Overlay-band tick (`render/band_tick`, R4-4a R6).
+///
+/// Draws the 2,000-row list once into the retained target, then each frame
+/// rewrites one overlay-band quad and moves the overlay row
+/// (`Outcome::IdenticalComposite`, zero base redraw), composites target + band
+/// onto the drawable, submits, and notes the band submission.
+pub struct BandTick {
+    shared: Arc<DeviceShared>,
+    window: WindowRenderer,
+    target: RetainedTarget,
+    drawable: wgpu::Texture,
+    delta: FrameDelta,
+    tick: u32,
+    last: Option<wgpu::SubmissionIndex>,
+}
+
+impl BandTick {
+    /// Build the 2,000-row retained target plus four overlay-band segments on
+    /// `shared` and complete the initial full frame.
+    pub fn new(shared: &Arc<DeviceShared>) -> Self {
+        let list = ListScene::new(ListSize::Rows2k);
+        let mut cfg = list.config();
+        cfg.max_rows = cfg.max_rows.max(16);
+        cfg.max_segments = cfg.max_segments.max(4096);
+        let mut window = WindowRenderer::new(shared, cfg);
+        let target = RetainedTarget::new(shared, quads::TARGET.0, quads::TARGET.1);
+        window.apply(&list.full());
+        assert_eq!(window.render(&target).outcome, Outcome::Full);
+        let band_init = build_band_init_delta();
+        window.apply(&band_init);
+        let init_rep = window.render(&target);
+        assert_eq!(init_rep.outcome, Outcome::IdenticalComposite);
+        while !window.poll_completion() {
+            std::thread::yield_now();
+        }
+        let drawable = drawable_texture(
+            shared,
+            quads::TARGET,
+            wgpu::TextureUsages::RENDER_ATTACHMENT,
+        );
+        let delta = FrameDelta::with_capacity(DeltaCapacity {
+            arena_bytes: 2048,
+            segments: 4,
+            runs: 4,
+            edits: 4,
+            ids: 4,
+        });
+        Self {
+            shared: Arc::clone(shared),
+            window,
+            target,
+            drawable,
+            delta,
+            tick: 0,
+            last: None,
+        }
+    }
+
+    /// One steady band-only frame: rewrite one overlay quad, translate the
+    /// overlay row, apply + render (`IdenticalComposite`), composite, submit,
+    /// and note the band submission.
+    pub fn frame(&mut self) {
+        self.tick = self.tick.wrapping_add(1);
+        let dx = ((self.tick % 64) as f32) * 2.0;
+        let blue = 160u8.wrapping_add((self.tick & 0x3f) as u8);
+        self.delta.reset();
+        let band_prop = PropId::new(BAND_ROW, 0).expect("valid row");
+        self.delta.write_row(
+            band_prop,
+            RowLocal::new(Some(RowIndex::ZERO), RowKind::Affine).with_affine([
+                [1.0, 0.0],
+                [0.0, 1.0],
+                [dx, 0.0],
+            ]),
+        );
+        let band_row_idx = RowIndex::new(BAND_ROW).expect("valid row index");
+        let rect = [32.0, 32.0, 128.0, 72.0];
+        let mut seg = self.delta.begin_segment(SegmentHeader {
+            id: SegmentId::new(BAND_SEG_BASE, 1).expect("valid seg"),
+            layer: Layer::Overlay,
+            order_key: 1,
+            root_row: band_row_idx,
+            clip_group: 0,
+        });
+        let quad = QuadRec::new(
+            rect,
+            Paint::Literal(Color::rgba(40, 140, blue, 210)),
+            band_row_idx,
+        );
+        seg.push(&[quad]);
+        seg.finish();
+
+        self.window.apply(&self.delta);
+        let report = self.window.render(&self.target);
+        assert_eq!(
+            report.outcome,
+            Outcome::IdenticalComposite,
+            "render/band_tick must skip retained target redraw"
+        );
+        assert!(
+            self.window.has_band_work(),
+            "render/band_tick must report owed overlay-band composite"
+        );
+        let mut encoder = {
+            let _wgpu = Region::Wgpu.enter();
+            self.shared
+                .device()
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("band tick"),
+                })
+        };
+        self.window
+            .composite(&mut encoder, &self.target, &self.drawable);
+        let index = {
+            let _wgpu = Region::Wgpu.enter();
+            let commands = encoder.finish();
+            self.shared.submit(commands)
+        };
+        assert!(self.window.note_band_submission(index.clone()));
+        self.last = Some(index);
+    }
+
+    /// Blocks until the last frame's composite submission completes.
+    pub fn wait(&mut self) {
+        let _wgpu = Region::Wgpu.enter();
+        if let Some(index) = self.last.take() {
+            self.shared
+                .wait(&index, Duration::from_secs(10))
+                .unwrap_or_else(|error| panic!("a band_tick frame did not complete: {error}"));
+            assert!(
+                !self.shared.is_lost(),
+                "a band_tick frame completed on a lost device"
+            );
+        }
+    }
+
+    /// Snapshot the window's renderer counters (upload waits, free-queue waits,
+    /// staged vs in-place copies).
+    pub fn counters(&self) -> kui_render::Counters {
+        self.window.counters()
     }
 }

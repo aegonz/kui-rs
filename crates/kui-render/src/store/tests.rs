@@ -1127,9 +1127,10 @@ fn a_rekey_onto_a_neighbours_key_keeps_the_order_by_index() {
     assert_eq!(drawn_order(&store), [0, 1, 2, 4, 3]);
 }
 
-/// Overlay segments sort after every base segment, whatever their keys:
-/// a base segment rekeyed past the overlay segments' keys, and an overlay
-/// segment rekeyed below every base key, keep the order.
+/// Overlay segments live in the overlay band's painter list, apart from
+/// retained base segments, so a base segment rekeyed past overlay keys and
+/// an overlay segment rekeyed below base keys both keep their order without
+/// fallback.
 #[test]
 fn a_rekey_keeps_the_order_by_layer_before_key() {
     let mut store = Store::new(config(1024, u64::MAX));
@@ -1140,7 +1141,9 @@ fn a_rekey_keeps_the_order_by_layer_before_key() {
     write_layered(&mut delta, 3, 0, Layer::Overlay, 15, 1);
     apply(&mut store, &delta, idle(0));
     store.refresh();
-    assert_eq!(drawn_order(&store), [0, 1, 2, 3]);
+    let band_order = |s: &Store| -> Vec<u32> { s.band_painter().iter().map(|e| e.seg).collect() };
+    assert_eq!(drawn_order(&store), [0, 1]);
+    assert_eq!(band_order(&store), [2, 3]);
     let mut delta = FrameDelta::new();
     delta.rekey_keeping_order(id(1), 50);
     delta.rekey_keeping_order(id(2), 1);
@@ -1148,7 +1151,8 @@ fn a_rekey_keeps_the_order_by_layer_before_key() {
     let stats = store.stats();
     assert_eq!((stats.rekeys, stats.rekey_fallbacks), (2, 0));
     store.refresh();
-    assert_eq!(drawn_order(&store), [0, 1, 2, 3]);
+    assert_eq!(drawn_order(&store), [0, 1]);
+    assert_eq!(band_order(&store), [2, 3]);
 }
 
 /// An apply that moved a segment and was never followed by a sort: the

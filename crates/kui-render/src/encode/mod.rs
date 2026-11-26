@@ -46,7 +46,8 @@ pub(crate) use damage::{DAMAGE_AREAS, DAMAGE_SLOTS, Full, Gathered};
 pub(crate) use timer::GpuTimer;
 
 use layers::{LayerInput, LayerReport, Layering};
-use lists::{Item, Lists, Patch};
+pub(crate) use lists::Item;
+use lists::{Lists, Patch};
 
 use crate::gpu::Pass;
 use crate::kinds::{Groups, Kinds, SLOTTED};
@@ -714,4 +715,42 @@ impl Recorded {
             stats.group_switches += u64::from(self.group_switches);
         }
     }
+}
+
+/// Build merged direct (`vs_direct`) draw items for overlay-band runs in
+/// painter's order. Reuses `out`'s allocation (0 steady-frame allocations).
+///
+/// `BARRIER` (`KindId::Effect`) runs are skipped: backdrop effects require an
+/// intermediate retained-target snapshot and are not supported in the overlay
+/// band.
+pub(crate) fn build_band_items(painter: &[PRun], out: &mut Vec<Item>) {
+    out.clear();
+    for entry in painter {
+        if entry.slot == BARRIER || entry.count == 0 {
+            continue;
+        }
+        if let Some(last) = out.last_mut()
+            && last.slot == entry.slot
+            && last.first + last.count == entry.first
+        {
+            last.count += entry.count;
+            continue;
+        }
+        out.push(Item {
+            slot: entry.slot,
+            ordered: false,
+            first: entry.first,
+            count: entry.count,
+        });
+    }
+}
+
+/// Encode the overlay band's direct draws into an already-open render pass
+/// (right after the retained target composite triangle, in the same pass).
+#[cold]
+#[inline(never)]
+pub(crate) fn draw_band(pass: &mut Pass<'_>, items: &[Item], kinds: &Kinds, groups: &Groups) {
+    let mut bound = Bound::default();
+    let mut recorded = Recorded::default();
+    draw_items(pass, items, kinds, groups, 0, &mut bound, &mut recorded);
 }
