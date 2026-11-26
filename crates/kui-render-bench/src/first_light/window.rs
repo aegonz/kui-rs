@@ -105,14 +105,14 @@ use kui_frame::link_thread::{LinkControl, LinkHandle, LinkThread};
 use kui_frame::timings::{FrameStage, FrameTimings, stamp_ns, timing_epoch};
 use kui_frame::{
     ControlFlow, Landing, LinkSink, LinkTick, PaceDisplay, PacePlan, PaceReading, PaceStart, Pacer,
-    ReserveCounts, ReserveEntry, ReserveKey, ReserveReport, SlotOutcome, TickArrival,
+    ReserveCounts, ReserveEntry, ReserveKey, ReserveReport, SlotOutcome,
 };
 use kui_host::app::event_clock::{EventClock, OsInputKind};
 use kui_host::app::ui_thread::{
     UI_THREAD_EXIT_TIMEOUT, UiThread, UiThreadExit, UiThreadHandle, process_cpu_time,
     thread_cpu_time,
 };
-use kui_host::app::vsync_select::{DisplayFollower, WindowVsync, window_vsync_source};
+use kui_host::app::vsync_select::window_vsync_source;
 use kui_host::app::wake::WakeSlot;
 use kui_host::app::window_loop::{
     BuildOutcome, FrameContext, FullRenderReason, PaceNote, Present, RenderOutcome, UiCore,
@@ -367,10 +367,6 @@ impl LinkControl for CountedLink {
 
     fn set_period(&self, period: Duration) {
         self.link.set_period(period);
-    }
-
-    fn tick_arrival(&self) -> TickArrival {
-        self.link.tick_arrival()
     }
 }
 
@@ -702,8 +698,6 @@ struct Open {
     measured: bool,
     /// The window's scale, as winit last reported it.
     scale: f64,
-    /// A CoreVideo link's display follower; the view link needs none.
-    _follower: Option<DisplayFollower>,
     /// The display and screen max drawable size the frame thread was last given.
     display: Option<DisplayTarget>,
     /// The presentation the frame thread's loop was last given.
@@ -801,29 +795,28 @@ impl App {
     }
 
     /// The window's link on the process's link thread, counting its starts
-    /// and its ticks, the source's kind, and the window's display follower.
+    /// and its ticks, and the source's kind.
     fn link(
         window: &Window,
         period: Duration,
         wake: &Arc<WakeSlot>,
         bridge: &Arc<Bridge>,
         keep: bool,
-    ) -> (CountedLink, String, Option<DisplayFollower>) {
+    ) -> (CountedLink, String) {
         let sink = Arc::new(CountedSink {
             wake: Arc::clone(wake),
             bridge: Arc::clone(bridge),
         }) as Arc<dyn LinkSink>;
         // The window shows after the loop starts, before its first frame:
         // it gets the view's display link, not the grid of a hidden window.
-        let WindowVsync { source, follower } =
-            window_vsync_source(window, period, Arc::clone(&sink), true);
+        let source = window_vsync_source(window, period, Arc::clone(&sink), true);
         let kind = format!("{:?}", source.kind());
         let link = CountedLink {
             link: LinkThread::global().register(source, sink),
             bridge: Arc::clone(bridge),
             keep,
         };
-        (link, kind, follower)
+        (link, kind)
     }
 
     /// The display and max drawable size the window's loop follows: `monitor`,
@@ -939,8 +932,7 @@ impl App {
             .map_or(kui_frame::vsync::DEFAULT_PERIOD, |millihertz| {
                 Duration::from_secs_f64(1_000.0 / f64::from(millihertz))
             });
-        let (link, link_kind, follower) =
-            Self::link(&window, period, &wake, &bridge, args.keep_link);
+        let (link, link_kind) = Self::link(&window, period, &wake, &bridge, args.keep_link);
         let meta = Meta {
             window_role: if measured { "measured" } else { "load" },
             layer,
@@ -1018,7 +1010,6 @@ impl App {
             name: args.name.clone(),
             measured,
             scale,
-            _follower: follower,
             display: Some(target),
             presentation: WindowPresentation::Windowed,
             end: None,

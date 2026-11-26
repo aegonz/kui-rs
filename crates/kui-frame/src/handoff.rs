@@ -259,14 +259,13 @@ impl WakeBits {
 /// `seq` only grows. It is odd while a store is in progress and even
 /// otherwise, and an even `seq` names the store that finished last. A store
 /// claims the odd `seq` with a compare-exchange before it writes, so two
-/// storing threads never interleave their words. In production the stores
-/// come from a window's current link source, on whichever thread delivers
-/// its ticks: the view link's `kui-link-rl` run-loop thread, CoreVideo's
-/// callback thread on the CVDisplayLink fallback, or the grid's `kui-link`
-/// thread. Around a source switch two of them can briefly store into the
-/// same window, and the claim makes that overlap safe; a test that ticks a
-/// window by hand beside the process link thread does the same. A losing
-/// store spins for the length of the other, a few word stores.
+/// storing threads never interleave their words. In production one thread
+/// stores into a window: its link source's, the view link's `kui-link-rl`
+/// run-loop thread or the grid's `kui-link` thread, chosen once when the
+/// window is created. `store` takes `&self`, so the claim keeps a second
+/// writer sound all the same, as when a test ticks a window by hand beside
+/// the process link thread. A losing store spins for the length of the
+/// other, a few word stores.
 ///
 /// A take never waits: it reads `seq`, the words and `seq` again, and keeps
 /// what it read only when `seq` was even, has not moved, and names a store

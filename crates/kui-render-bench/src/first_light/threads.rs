@@ -11,8 +11,7 @@
 //!   thread, which builds, encodes and presents every frame and waits for
 //!   each start and present call);
 //! - `link`: the display link's threads ([`is_link_thread`]: kui-frame's
-//!   link thread, the view link's run loop that delivers its ticks, and
-//!   the CoreVideo link's control thread);
+//!   link thread and the view link's run loop that delivers its ticks);
 //! - `main`: the thread that took the last census (winit's main thread:
 //!   AppKit's events and the window's reads);
 //! - `metal`: threads whose name holds `metal` (any case);
@@ -48,10 +47,10 @@ use serde::Serialize;
 /// Whether a thread is one of the display link's.
 ///
 /// They are `kui-link` (kui-frame's link thread: starts, stops and
-/// deadlines), `kui-link-rl` (the run loop a view display link ticks on)
-/// and `kui-cv-ctl` (a CoreVideo link's control thread).
+/// deadlines) and `kui-link-rl` (the run loop a view display link ticks
+/// on).
 pub fn is_link_thread(name: &str) -> bool {
-    name.starts_with("kui-link") || name == "kui-cv-ctl"
+    name.starts_with("kui-link")
 }
 
 /// One thread's CPU time at a census.
@@ -712,7 +711,7 @@ mod tests {
                 thread(11, "", 60_000_000),
                 thread(12, "com.apple.NSEventThread", 3_000_000),
                 thread(13, "kui-link-rl", 6_000_000),
-                thread(14, "kui-cv-ctl", 2_000_000),
+                thread(14, "com.apple.CoreDisplay", 2_000_000),
             ],
         };
         let table = CpuTable::of(&first, &last).expect("a table");
@@ -721,10 +720,10 @@ mod tests {
         assert_eq!(table.wall_ns, 1_000_000_000);
         assert!(close(s.frame, 10.0), "{s:?}");
         assert!(close(s.main, 3.0), "{s:?}");
-        assert!(close(s.link, 1.7), "{s:?}");
+        assert!(close(s.link, 1.5), "{s:?}");
         assert!(close(s.metal, 4.0), "{s:?}");
         assert!(close(s.dispatch, 6.0), "{s:?}");
-        assert!(close(s.named, 0.3), "{s:?}");
+        assert!(close(s.named, 0.5), "{s:?}");
         assert!(close(s.process, 30.0), "{s:?}");
         assert!(close(s.exited, 30.0 - 25.0), "{s:?}");
         let order: Vec<(u64, Group)> = table.threads.iter().map(|r| (r.id, r.group)).collect();
@@ -738,7 +737,7 @@ mod tests {
                 (8, Group::Link),
                 (13, Group::Link),
                 (12, Group::Named),
-                (14, Group::Link),
+                (14, Group::Named),
             ]
         );
         assert!(CpuTable::of(&last, &first).is_none());

@@ -1,10 +1,12 @@
 //! Host time to `Instant` conversion.
 //!
-//! Display-link timestamps are host time: seconds for CADisplayLink,
-//! `mach_absolute_time` ticks for CVDisplayLink. On macOS `Instant` counts
-//! the same ticks but is opaque, so a [`HostClock`] pairs one `Instant` with
-//! one host-time reading and converts by difference. The pair is resampled
-//! every [`HostClock::RESAMPLE_AFTER`] to bound drift
+//! Display-link timestamps are host time in seconds (`CADisplayLink`'s
+//! `timestamp` and `targetTimestamp`); audio clock seams (e.g. CoreAudio
+//! `AudioTimeStamp.mHostTime`) report `mach_absolute_time` ticks in the
+//! same clock domain and convert via [`mach_ticks_to_host_ns`]. On macOS
+//! `Instant` counts the same ticks but is opaque, so a [`HostClock`] pairs
+//! one `Instant` with one host-time reading and converts by difference. The
+//! pair is resampled every [`HostClock::RESAMPLE_AFTER`] to bound drift
 //! (docs/perf/2026-09-v0-presented-time-spike.md, "Clock domain").
 #![allow(unsafe_code)]
 
@@ -105,7 +107,8 @@ pub fn secs_to_host_ns(seconds: f64) -> u64 {
     }
 }
 
-/// `mach_absolute_time` ticks (CVTimeStamp `hostTime`) to host ns.
+/// `mach_absolute_time` ticks (e.g. CoreAudio `AudioTimeStamp.mHostTime`
+/// for the `kui-audio` clock seam) to host ns in the `PresentTime` domain.
 pub fn mach_ticks_to_host_ns(ticks: u64) -> u64 {
     let (numer, denom) = timebase();
     ticks_to_ns(ticks, numer, denom)

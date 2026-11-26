@@ -8,11 +8,11 @@
 //! error, so the frame path never waits on a tokio timer: the link thread
 //! calls the window's [`LinkSink`], and the sink wakes the window.
 //!
-//! On macOS a display link does not tick from this thread: a
+//! On macOS the display link does not tick from this thread: a
 //! `ViewDisplayLink` ticks on the sibling `kui-link-rl` run loop
-//! (`LinkRunLoop`) and a `CvDisplayLink` on CoreVideo's own thread, each
-//! calling the window's [`LinkSink`] directly. `kui-link` only starts, stops
-//! and drops such a source, and still fires that window's deadlines.
+//! (`LinkRunLoop`), calling the window's [`LinkSink`] directly. `kui-link`
+//! only starts, stops and drops such a source, and still fires that
+//! window's deadlines.
 //!
 //! Precision: the thread parks on a condvar, then spins the last
 //! [`SPIN_TAIL`] to the earliest due instant with the registry unlocked.
@@ -56,7 +56,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use crate::{LinkSink, TickArrival, VsyncSource};
+use crate::{LinkSink, VsyncSource};
 
 #[cfg(target_os = "macos")]
 mod cf_loop;
@@ -99,12 +99,6 @@ pub trait LinkControl: Send {
     fn disarm_deadline(&self);
     /// The display's refresh period changed.
     fn set_period(&self, period: Duration);
-    /// When the source's ticks arrive, which the window's FrameScheduler
-    /// paces its slots by ([`crate::VsyncKind::tick_arrival`]). A link that
-    /// does not say is punctual.
-    fn tick_arrival(&self) -> TickArrival {
-        TickArrival::Punctual
-    }
 }
 
 /// A link thread. [`LinkThread::global`] is the process-wide one.
@@ -190,7 +184,6 @@ impl LinkThread {
 
     /// Drive `source` from this thread, and fire armed deadlines into `sink`.
     pub fn register(&self, source: Box<dyn VsyncSource>, sink: Arc<dyn LinkSink>) -> LinkHandle {
-        let tick_arrival = source.kind().tick_arrival();
         let mut state = lock(&self.shared.state);
         let id = state.next_id;
         state.next_id += 1;
@@ -208,7 +201,6 @@ impl LinkThread {
         LinkHandle {
             shared: Arc::clone(&self.shared),
             id,
-            tick_arrival,
         }
     }
 }
@@ -228,8 +220,6 @@ impl Drop for LinkThread {
 pub struct LinkHandle {
     shared: Arc<Shared>,
     id: u64,
-    /// The registered source's, read once: a source's kind never changes.
-    tick_arrival: TickArrival,
 }
 
 impl LinkHandle {
@@ -291,10 +281,6 @@ impl LinkControl for LinkHandle {
     fn set_period(&self, period: Duration) {
         self.update(|entry| entry.period = Some(period));
     }
-
-    fn tick_arrival(&self) -> TickArrival {
-        self.tick_arrival
-    }
 }
 
 impl Drop for LinkHandle {
@@ -308,11 +294,10 @@ fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
 }
 
 /// Aborts the process when the thread that holds it unwinds: the `kui-link`
-/// thread, and the CoreVideo control thread (`vsync::macos::cv_link`). The
-/// panic hook has already printed the panic; without this, a dev build would
-/// leave every window waiting on a dead thread, or drop every later link
-/// start and stop in silence.
-pub(crate) struct AbortOnPanic;
+/// thread. The panic hook has already printed the panic; without this, a
+/// dev build would leave every window waiting on a dead thread, or drop
+/// every later link start and stop in silence.
+struct AbortOnPanic;
 
 impl Drop for AbortOnPanic {
     fn drop(&mut self) {
@@ -553,23 +538,6 @@ mod tests {
         }
     }
 
-    /// A source that only reports its kind.
-    struct KindSource(VsyncKind);
-
-    impl VsyncSource for KindSource {
-        fn start(&mut self) {}
-
-        fn stop(&mut self) {}
-
-        fn is_running(&self) -> bool {
-            false
-        }
-
-        fn kind(&self) -> VsyncKind {
-            self.0
-        }
-    }
-
     /// Whether `done` holds within 2 s.
     fn wait_until(done: impl Fn() -> bool) -> bool {
         let end = Instant::now() + Duration::from_secs(2);
@@ -580,23 +548,6 @@ mod tests {
             std::thread::sleep(Duration::from_micros(200));
         }
         true
-    }
-
-    /// A CVDisplayLink window's scheduler learns from its registration that
-    /// its ticks arrive late. Every other source's are punctual, including
-    /// the grid that a CV link which cannot be built falls back to.
-    #[test]
-    fn a_registration_reports_its_sources_tick_arrival() {
-        let thread = LinkThread::spawn("kui-link-test-arrival");
-        let log = Arc::new(Log::default());
-        for (kind, arrival) in [
-            (VsyncKind::ViewDisplayLink, TickArrival::Punctual),
-            (VsyncKind::CvDisplayLink, TickArrival::Late),
-            (VsyncKind::DeadlineGrid, TickArrival::Punctual),
-        ] {
-            let handle = thread.register(Box::new(KindSource(kind)), log.clone());
-            assert_eq!(handle.tick_arrival(), arrival, "{kind:?}");
-        }
     }
 
     /// Each armed deadline fires exactly once, with the instant it was armed

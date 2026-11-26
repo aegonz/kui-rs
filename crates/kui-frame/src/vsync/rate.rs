@@ -21,8 +21,8 @@ pub const MAX_NATIVE_HZ: u16 = 400;
 /// The precision of a native-period reading, as a divisor of T: T/1024.
 ///
 /// Readings of one display mode (`CADisplayLink.duration`, NSScreen's
-/// `minimumRefreshInterval`, CoreVideo's nominal period) can differ at the
-/// ppm level, and link stamps sit on the 24 MHz host-time grid (41.67 ns).
+/// `minimumRefreshInterval`) can differ at the ppm level, and link stamps
+/// sit on the 24 MHz host-time grid (41.67 ns).
 /// T/1024 (8.1 µs at 120 Hz, 4.1 µs at 240 Hz) bounds both, and stays below
 /// the 0.1% step between a whole-Hz mode and its NTSC neighbour (60 and
 /// 59.94 Hz). [`RateFollower`] holds its period within it from one
