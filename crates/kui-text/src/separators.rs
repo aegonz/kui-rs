@@ -24,11 +24,22 @@ pub const fn is_unsplit_paragraph_separator(c: char) -> bool {
     matches!(c, '\u{001C}'..='\u{001E}' | '\u{0085}' | '\u{2029}')
 }
 
+/// Fast byte prefilter: every unsplit paragraph separator's UTF-8 encoding
+/// starts with a byte in `0x1C..=0x1E` (U+001C..=U+001E), `0xC2` (U+0085),
+/// or `0xE2` (U+2029). Pure ASCII text without those control bytes skips UTF-8
+/// char decoding altogether.
+#[inline]
+fn has_separator_lead_byte(text: &str) -> bool {
+    text.as_bytes()
+        .iter()
+        .any(|&b| matches!(b, 0x1C..=0x1E | 0xC2 | 0xE2))
+}
+
 /// `text` with every unsplit paragraph separator replaced by `\n`, or by a
 /// space when `single_line`. Borrows `text` when it holds none, which is
 /// the common case: no allocation.
 pub(crate) fn guard_paragraph_separators(text: &str, single_line: bool) -> Cow<'_, str> {
-    if !text.chars().any(is_unsplit_paragraph_separator) {
+    if !has_separator_lead_byte(text) || !text.chars().any(is_unsplit_paragraph_separator) {
         return Cow::Borrowed(text);
     }
     let replacement = if single_line { ' ' } else { '\n' };
@@ -48,6 +59,9 @@ pub(crate) fn guard_paragraph_separators(text: &str, single_line: bool) -> Cow<'
 /// The byte index in the guarded text of `byte_index` in `text`: each
 /// separator before it shrank to a single byte.
 pub(crate) fn guarded_byte_index(text: &str, byte_index: usize) -> usize {
+    if !has_separator_lead_byte(text) {
+        return byte_index;
+    }
     let removed: usize = text
         .char_indices()
         .take_while(|&(index, _)| index < byte_index)
@@ -105,5 +119,40 @@ mod tests {
         }
         assert_eq!(guarded_byte_index(text, text.len()), guarded.len());
         assert_eq!(guarded_byte_index("plain", 3), 3);
+    }
+
+    #[test]
+    fn byte_prefilter_never_misses_a_separator_and_borrows_false_positives() {
+        let mut buf = [0_u8; 4];
+        for cp in 0..=0x10_FFFF_u32 {
+            let Some(c) = char::from_u32(cp) else {
+                continue;
+            };
+            if is_unsplit_paragraph_separator(c) {
+                let s = c.encode_utf8(&mut buf);
+                assert!(
+                    has_separator_lead_byte(s),
+                    "prefilter missed separator {c:?} (UTF-8 {:02X?})",
+                    s.as_bytes()
+                );
+                assert!(matches!(
+                    guard_paragraph_separators(s, false),
+                    Cow::Owned(_)
+                ));
+            }
+        }
+        // Lead-byte false positives (`0xC2` e.g. NBSP/©, `0xE2` e.g. U+2028/—/€)
+        // pass the prefilter and still borrow cleanly without allocating.
+        for text in [
+            "ASCII 0123456789\n\t\r",
+            "nbsp\u{00A0}copy\u{00A9}",
+            "ls\u{2028}em\u{2014}euro\u{20AC}",
+        ] {
+            assert!(
+                matches!(guard_paragraph_separators(text, false), Cow::Borrowed(_)),
+                "{text:?} must borrow"
+            );
+            assert_eq!(guarded_byte_index(text, text.len()), text.len());
+        }
     }
 }

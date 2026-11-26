@@ -71,7 +71,7 @@ static NEXT_TAG: AtomicU32 = AtomicU32::new(1);
 /// Once `u32::MAX` tags have been handed out, rather than reuse one.
 pub(crate) fn next_tag() -> u32 {
     NEXT_TAG
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |tag| {
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |tag| {
             tag.checked_add(1)
         })
         .expect("a process makes fewer than 4 billion face tables")

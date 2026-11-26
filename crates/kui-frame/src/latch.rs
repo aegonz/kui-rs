@@ -150,13 +150,92 @@ fn scale_transition(budget: Duration, period: Duration, m: Duration) -> Duration
     ))
 }
 
+/// Fixed-capacity sliding window of `u64` samples that maintains sorted order
+/// incrementally (O(1) when full and the incoming sample equals the evicted
+/// one; O(log N + N) binary search + single shift otherwise) so order
+/// statistics (`p95`, median) read in O(1) with zero heap allocation and no
+/// full-window stack copy or re-sort.
+#[derive(Clone, Debug)]
+pub(crate) struct SortedWindow<const N: usize> {
+    ring: [u64; N],
+    sorted: [u64; N],
+    len: usize,
+    next: usize,
+}
+
+impl<const N: usize> SortedWindow<N> {
+    pub(crate) const fn new() -> Self {
+        Self {
+            ring: [0; N],
+            sorted: [0; N],
+            len: 0,
+            next: 0,
+        }
+    }
+
+    pub(crate) const fn clear(&mut self) {
+        self.len = 0;
+        self.next = 0;
+    }
+
+    pub(crate) const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Push `value`, evicting the oldest sample when full. Returns `true` if
+    /// the sorted multiset changed, or `false` when full and `value` equaled
+    /// the evicted sample.
+    #[inline]
+    pub(crate) fn push(&mut self, value: u64) -> bool {
+        if self.len == N {
+            let evicted = self.ring[self.next];
+            self.ring[self.next] = value;
+            self.next = (self.next + 1) % N;
+            if value == evicted {
+                return false;
+            }
+            let old_idx = self.sorted.partition_point(|&x| x < evicted);
+            debug_assert!(old_idx < N && self.sorted[old_idx] == evicted);
+            if value > evicted {
+                let rel = self.sorted[old_idx + 1..].partition_point(|&x| x < value);
+                let dst = old_idx + rel;
+                if dst > old_idx {
+                    self.sorted.copy_within((old_idx + 1)..=dst, old_idx);
+                }
+                self.sorted[dst] = value;
+            } else {
+                let dst = self.sorted[..old_idx].partition_point(|&x| x < value);
+                if dst < old_idx {
+                    self.sorted.copy_within(dst..old_idx, dst + 1);
+                }
+                self.sorted[dst] = value;
+            }
+            true
+        } else {
+            self.ring[self.next] = value;
+            self.next = (self.next + 1) % N;
+            let pos = self.sorted[..self.len].partition_point(|&x| x < value);
+            if pos < self.len {
+                self.sorted.copy_within(pos..self.len, pos + 1);
+            }
+            self.sorted[pos] = value;
+            self.len += 1;
+            true
+        }
+    }
+
+    /// The `index`-th smallest sample (`0 <= index < self.len()`).
+    #[inline]
+    pub(crate) const fn nth(&self, index: usize) -> u64 {
+        self.sorted[index]
+    }
+}
+
 /// Windowed p95 of the serial stage cost u+r+g (h and a are reserved, not
 /// sampled), seeded until [`MIN_STAGE_COST_SAMPLES`] samples exist. Allocation-free.
 #[derive(Clone, Debug)]
 pub struct StageCostEstimator {
-    samples_ns: [u64; STAGE_COST_WINDOW],
-    len: usize,
-    next: usize,
+    window: SortedWindow<STAGE_COST_WINDOW>,
     seed: Duration,
     p95: Duration,
 }
@@ -165,9 +244,7 @@ impl StageCostEstimator {
     /// An estimator that reports `seed` until it has enough samples.
     pub const fn new(seed: Duration) -> Self {
         Self {
-            samples_ns: [0; STAGE_COST_WINDOW],
-            len: 0,
-            next: 0,
+            window: SortedWindow::new(),
             seed,
             p95: seed,
         }
@@ -178,8 +255,7 @@ impl StageCostEstimator {
     /// changes: samples taken against another period's budgets do not
     /// predict this one's.
     pub const fn reset(&mut self, seed: Duration) {
-        self.len = 0;
-        self.next = 0;
+        self.window.clear();
         self.seed = seed;
         self.p95 = seed;
     }
@@ -189,41 +265,36 @@ impl StageCostEstimator {
     /// samples are measured costs, which m does not change.
     pub const fn reseed(&mut self, seed: Duration) {
         self.seed = seed;
-        if self.len < MIN_STAGE_COST_SAMPLES {
+        if self.window.len() < MIN_STAGE_COST_SAMPLES {
             self.p95 = seed;
         }
     }
 
     /// Record one frame's serial cost.
     pub fn record(&mut self, serial: Duration) {
-        self.samples_ns[self.next] = u64::try_from(serial.as_nanos()).unwrap_or(u64::MAX);
-        self.next = (self.next + 1) % STAGE_COST_WINDOW;
-        self.len = (self.len + 1).min(STAGE_COST_WINDOW);
-        self.recompute();
+        let sample_ns = u64::try_from(serial.as_nanos()).unwrap_or(u64::MAX);
+        if !self.window.push(sample_ns) {
+            return;
+        }
+        let len = self.window.len();
+        if len < MIN_STAGE_COST_SAMPLES {
+            self.p95 = self.seed;
+            return;
+        }
+        // Nearest rank: the ceil(0.95·n)-th smallest sample.
+        let rank = (95 * len).div_ceil(100);
+        self.p95 = Duration::from_nanos(self.window.nth(rank - 1));
     }
 
     /// Samples currently in the window.
     pub const fn sample_count(&self) -> usize {
-        self.len
+        self.window.len()
     }
 
     /// The p95 of the window, or the seed while it holds fewer than
     /// [`MIN_STAGE_COST_SAMPLES`] samples.
     pub const fn p95(&self) -> Duration {
         self.p95
-    }
-
-    fn recompute(&mut self) {
-        if self.len < MIN_STAGE_COST_SAMPLES {
-            self.p95 = self.seed;
-            return;
-        }
-        let mut sorted = self.samples_ns;
-        let window = &mut sorted[..self.len];
-        window.sort_unstable();
-        // Nearest rank: the ceil(0.95·n)-th smallest sample.
-        let rank = (95 * self.len).div_ceil(100);
-        self.p95 = Duration::from_nanos(window[rank - 1]);
     }
 }
 
@@ -519,5 +590,57 @@ mod tests {
     fn a_reserve_of_two_reference_periods_leaves_no_transition_budget() {
         let maxima = StageBudgets::transition_maxima(REFERENCE_PERIOD, 2 * REFERENCE_PERIOD);
         assert_eq!(maxima.serial(), Duration::ZERO);
+    }
+
+    #[test]
+    fn sorted_window_p95_matches_full_sort_on_unsorted_duplicate_and_reset_windows() {
+        let seed = Duration::from_millis(6);
+        let mut estimator = StageCostEstimator::new(seed);
+        let mut ring = Vec::new();
+        // Deterministic pseudo-random stream with duplicates, equal-eviction
+        // steady runs, reversals, extremes, and > 64 wrap-around.
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        for phase in 0..2_usize {
+            if phase == 1 {
+                estimator.reset(seed);
+                ring.clear();
+            }
+            for step in 0..256_usize {
+                x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                let sample_ns = if (128..192).contains(&step) && ring.len() == STAGE_COST_WINDOW {
+                    // Repeat exact evicted values to exercise the O(1) unchanged path.
+                    ring[step % STAGE_COST_WINDOW]
+                } else {
+                    match step % 9 {
+                        0 => 1_500_000,                    // heavy duplicate
+                        1 => 4_200_000,                    // duplicate near top
+                        2 => (256 - step) as u64 * 50_000, // descending trend
+                        3 => 0,                            // lower extreme
+                        4 => u64::MAX / 2,                 // upper extreme
+                        _ => 500_000 + (x >> 40) % 5_000_000,
+                    }
+                };
+                estimator.record(Duration::from_nanos(sample_ns));
+                if ring.len() < STAGE_COST_WINDOW {
+                    ring.push(sample_ns);
+                } else {
+                    ring[step % STAGE_COST_WINDOW] = sample_ns;
+                }
+                let expected = if ring.len() < MIN_STAGE_COST_SAMPLES {
+                    seed
+                } else {
+                    let mut sorted = ring.clone();
+                    sorted.sort_unstable();
+                    let rank = (95 * sorted.len()).div_ceil(100);
+                    Duration::from_nanos(sorted[rank - 1])
+                };
+                assert_eq!(
+                    estimator.p95(),
+                    expected,
+                    "phase {phase} step {step} (len {})",
+                    ring.len()
+                );
+            }
+        }
     }
 }
