@@ -325,6 +325,8 @@ impl TextSize {
 /// (ellipsis text cut to nothing, a newline alone, a blank first line with
 /// the rest past `max_lines`), in place of the half line height cosmic
 /// gives an empty line, so a label that turns empty keeps its row.
+#[allow(clippy::inline_always)]
+#[inline(always)]
 pub(super) fn measure(
     engine: &mut TextEngine,
     text: &str,
@@ -332,41 +334,65 @@ pub(super) fn measure(
     max_px: Option<u32>,
     scale: f32,
 ) -> Option<TextSize> {
-    let ((width, height), first, last) = if text.is_empty() {
-        let line = engine.line_box(style, scale)?;
-        ((0.0, line.height), Some(line.baseline), Some(line.baseline))
-    } else {
-        let shape = engine.shape(text, style, max_px, scale)?;
-        let size = shape.size();
-        let (size, first, last) = (
-            (size.width, size.height),
-            shape.first_baseline(),
-            shape.last_baseline(),
-        );
-        // Lines past `max_lines` are not drawn: only the shown ones count.
-        let glyphless = shape
-            .displayed_runs()
-            .iter()
-            .all(|run| run.located().len() == 0);
-        if glyphless {
-            let line = engine.line_box(style, scale)?;
-            // One line is the line box's exactly (no round trip through
-            // the shift); more keep their distance below the first.
-            let last = match (first, last) {
-                (Some(first), Some(last)) if last != first => last + (line.baseline - first),
-                _ => line.baseline,
-            };
-            (size, Some(line.baseline), Some(last))
-        } else {
-            (size, first, last)
-        }
-    };
+    if text.is_empty() {
+        return measure_empty(engine, style, scale);
+    }
+    let shape = engine.shape(text, style, max_px, scale)?;
+    let size = shape.size();
+    let (width, height) = (size.width, size.height);
+    let (first, last) = (shape.first_baseline(), shape.last_baseline());
+    // Lines past `max_lines` are not drawn: only the shown ones count.
+    let glyphless = shape
+        .displayed_runs()
+        .iter()
+        .all(|run| run.located().len() == 0);
+    if glyphless {
+        return measure_glyphless(engine, style, scale, width, height, first, last);
+    }
     // Glyphs are drawn on the baseline's whole pixel, truncated.
     let row = |y: f32| y.trunc() / scale;
     Some(TextSize {
         size: Size::new(width / scale, height / scale),
         first_baseline: first.map(row),
         last_baseline: last.map(row),
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn measure_empty(engine: &mut TextEngine, style: StyleId, scale: f32) -> Option<TextSize> {
+    let line = engine.line_box(style, scale)?;
+    let row = line.baseline.trunc() / scale;
+    Some(TextSize {
+        size: Size::new(0.0, line.height / scale),
+        first_baseline: Some(row),
+        last_baseline: Some(row),
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn measure_glyphless(
+    engine: &mut TextEngine,
+    style: StyleId,
+    scale: f32,
+    width: f32,
+    height: f32,
+    first: Option<f32>,
+    last: Option<f32>,
+) -> Option<TextSize> {
+    let line = engine.line_box(style, scale)?;
+    // One line is the line box's exactly (no round trip through
+    // the shift); more keep their distance below the first.
+    let last = match (first, last) {
+        (Some(first), Some(last)) if last != first => last + (line.baseline - first),
+        _ => line.baseline,
+    };
+    let row = |y: f32| y.trunc() / scale;
+    Some(TextSize {
+        size: Size::new(width / scale, height / scale),
+        first_baseline: Some(row(line.baseline)),
+        last_baseline: Some(row(last)),
     })
 }
 

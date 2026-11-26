@@ -12,9 +12,9 @@ use kui_text::StyleId;
 use crate::control::{
     PAINT_LANE, content_max_width, control_cursor, control_spec, measure_labeled, press_dy,
 };
-use crate::feel::{Finish, Part, PartDraw, State, paint_part};
+use crate::feel::{Finish, Part, PartDraw, Recipe, State, paint_part};
 use crate::kinds;
-use crate::look::{WidgetInput, WidgetProps};
+use crate::look::{Look, WidgetInput, WidgetProps};
 use crate::text::Text;
 use crate::theme::Token;
 use crate::widget::Widget;
@@ -380,23 +380,10 @@ impl<C: Click> Body for ButtonBody<C> {
         let state = self.interaction.state(button.enabled);
         let part = PartDraw::new(recipe, state, [0.0, 0.0, size.width, size.height]).ring(ring);
         let ink = paint_part(cx, look, part);
-        if let Some((ref text, style)) = button.label
+        if let Some(ref label) = button.label
             && ink != Token::Clear
         {
-            let insets = recipe.layout.insets;
-            let center_x = insets.left + 0.5 * (size.width - insets.left - insets.right);
-            let center_y = insets.top
-                + 0.5 * (size.height - insets.top - insets.bottom)
-                + press_dy(recipe, state);
-            let max_text_w = content_max_width(cx.committed_max_width(), insets, 0.0);
-            cx.text_str_within(
-                [center_x, center_y],
-                text.as_str(),
-                style,
-                max_text_w,
-                Align2::CENTER_CENTER,
-                look.paint(ink),
-            );
+            paint_button_label(cx, look, recipe, size, state, ink, label);
         }
     }
 
@@ -423,4 +410,31 @@ impl<C: Click> Body for ButtonBody<C> {
         let button = cx.widget::<Button<C>>()?;
         Some(control_cursor(button.enabled))
     }
+}
+
+/// Outlined so unlabeled buttons (`Button::new`) keep a minimal register frame
+/// in [`ButtonBody::paint`].
+#[inline(never)]
+fn paint_button_label(
+    cx: &mut PaintCx<'_>,
+    look: Look,
+    recipe: &Recipe,
+    size: Size,
+    state: State,
+    ink: Token,
+    (text, style): &(Text, StyleId),
+) {
+    let insets = recipe.layout.insets;
+    let center_x = insets.left + 0.5 * (size.width - insets.left - insets.right);
+    let center_y =
+        insets.top + 0.5 * (size.height - insets.top - insets.bottom) + press_dy(recipe, state);
+    let max_text_w = content_max_width(cx.committed_max_width(), insets, 0.0);
+    cx.text_str_within(
+        [center_x, center_y],
+        text.as_str(),
+        *style,
+        max_text_w,
+        Align2::CENTER_CENTER,
+        look.paint(ink),
+    );
 }

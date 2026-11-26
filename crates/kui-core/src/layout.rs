@@ -217,6 +217,7 @@ pub const MAX_TEXT_PX: u32 = 1 << 20;
 /// Multiplying back by the scale is not exact: at 1.75, 31 px is
 /// `17.714285` units, whose product is `30.999998`, so a label that fits
 /// would be cut.
+#[inline]
 pub fn text_px(width: f32, scale: f32) -> Option<u32> {
     if !width.is_finite() {
         return None;
