@@ -43,6 +43,11 @@ impl Paint32 {
         self.0
     }
 
+    /// Reconstruct a colour word from its raw GPU bits.
+    pub const fn from_bits(bits: u32) -> Self {
+        Self(bits)
+    }
+
     /// The colour this word means under the given encoding; `None` for a
     /// palette reference whose reserved bits are not 0.
     pub const fn decode(self, literal: bool) -> Option<Paint> {

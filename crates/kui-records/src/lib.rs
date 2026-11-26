@@ -63,7 +63,7 @@ pub use footprint::{AA_PAD_PX, Footprint, GivenBounds, SNAP_PAD_PX};
 pub use globals::FrameGlobals;
 pub use handles::{GLYPH_SLOTS, IndexTooLarge, PropId, RangeId, RowIndex, SegmentId, SlotRef};
 pub use line::{LineCap, LineRec};
-pub use quad::{QuadRec, QuadVariant};
+pub use quad::{QuadRec, QuadVariant, encode_gradient_angle};
 pub use record::{KindId, Record};
 pub use reserved::{EffectRec, GlyphRec, ImageRec, SeriesDrawRec, SpriteRec};
 pub use row::{NO_PARENT, RowKind, RowLocal, RowResolved};

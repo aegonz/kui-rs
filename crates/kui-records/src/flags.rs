@@ -40,16 +40,16 @@ pub const fn lit(index: u32) -> u32 {
 pub const QUAD_VARIANT_SHIFT: u32 = 8;
 /// Quad: the mask of the variant bits.
 pub const QUAD_VARIANT_MASK: u32 = 0b11 << QUAD_VARIANT_SHIFT;
-/// Quad (reserved): `aux` is a literal sRGB8 colour, not a palette word.
+/// Quad: `aux` is a literal sRGB8 colour, not a palette word.
 /// Read only with [`QUAD_GRADIENT`].
 pub const QUAD_AUX_LITERAL: u32 = 1 << 10;
-/// Quad (reserved): a variant-0 quad fills with a linear gradient from
-/// its fill colour to the colour in `aux` (see [`crate::QuadRec`]).
+/// Quad: a variant-0 quad fills with a linear gradient from its fill colour
+/// to the colour in `aux` (see [`crate::QuadRec`]).
 pub const QUAD_GRADIENT: u32 = 1 << 11;
-/// Quad (reserved): the gradient's angle, bits 16-25, in 1024ths of a
-/// full turn.
+/// Quad: the gradient's angle, bits 16-25, in 1024ths of a full turn
+/// (CSS convention: 0 points up, clockwise).
 pub const QUAD_GRADIENT_ANGLE_SHIFT: u32 = 16;
-/// Quad (reserved): the mask of the gradient angle bits.
+/// Quad: the mask of the gradient angle bits.
 pub const QUAD_GRADIENT_ANGLE_MASK: u32 = 0x3FF << QUAD_GRADIENT_ANGLE_SHIFT;
 
 /// Line: the cap, bits 8-9 (see [`crate::LineCap`]).

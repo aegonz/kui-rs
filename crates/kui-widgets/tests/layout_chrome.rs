@@ -585,14 +585,14 @@ fn check_surface_records(delta: &FrameDelta, surfaces: &[NodeId], look: Look) {
     let deck_q = quads_of(delta, surfaces[0]);
     assert_eq!(deck_q.len(), 1);
     assert_eq!(deck_q[0].fill_paint(), Some(look.paint(Token::Bg)));
-    assert_eq!(deck_q[0].border_w, 0.0);
+    assert_eq!(deck_q[0].border_width(), 0.0);
     assert_eq!(deck_q[0].radii_f32(), [0.0; 4]);
 
     let bay_q = quads_of(delta, surfaces[1]);
     assert_eq!(bay_q.len(), 1);
     assert_eq!(bay_q[0].fill_paint(), Some(look.paint(Token::Bay)));
     assert_eq!(bay_q[0].border_paint(), Some(look.paint(Token::PressRim)));
-    assert_eq!(bay_q[0].border_w, 1.0);
+    assert_eq!(bay_q[0].border_width(), 1.0);
     assert_eq!(bay_q[0].radii_f32(), [10.0; 4]);
 
     let raised_q = quads_of(delta, surfaces[2]);
@@ -1649,7 +1649,8 @@ impl OracleWindow {
                             }
                             canonical.extend_from_slice(&q.fill().bits().to_le_bytes());
                             canonical.extend_from_slice(&q.border().bits().to_le_bytes());
-                            canonical.extend_from_slice(&q.border_w.to_le_bytes());
+                            canonical.extend_from_slice(&q.border_bits.to_le_bytes());
+                            canonical.extend_from_slice(&q.aux.to_le_bytes());
                             canonical.extend_from_slice(&q.flags().to_le_bytes());
                             push_row(&mut canonical, kui_records::Record::row(&q));
                         }

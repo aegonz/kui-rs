@@ -234,7 +234,11 @@ fn rubber_theme_installs_and_paints_buttons_in_kui_widgets() {
     assert_eq!(neutral[1].fill_paint(), Some(look.paint(Token::KeyLift)));
     let nface = neutral.last().expect("neutral face");
     assert_eq!(nface.fill_paint(), Some(look.paint(Token::KeyFaceHi)));
-    assert_eq!(nface.border_w, 0.0, "rubber neutral border is transparent");
+    assert_eq!(
+        nface.border_width(),
+        0.0,
+        "rubber neutral border is transparent"
+    );
     assert_eq!(nface.radii_f32(), [13.0; 4]);
 
     let primary = &key_quads[1];
@@ -243,17 +247,17 @@ fn rubber_theme_installs_and_paints_buttons_in_kui_widgets() {
     let pface = primary.last().expect("primary face");
     assert_eq!(pface.fill_paint(), Some(look.paint(Token::AccentHi)));
     assert_eq!(pface.border_paint(), Some(look.paint(Token::PrimaryRim)));
-    assert_eq!(pface.border_w, 1.0);
+    assert_eq!(pface.border_width(), 1.0);
     assert_eq!(pface.radii_f32(), [13.0; 4]);
 
     let pos_face = key_quads[2].last().expect("positive face");
     assert_eq!(pos_face.fill_paint(), Some(look.paint(Token::PositiveHi)));
-    assert_eq!(pos_face.border_w, 0.0);
+    assert_eq!(pos_face.border_width(), 0.0);
     assert_eq!(pos_face.radii_f32(), [13.0; 4]);
 
     let neg_face = key_quads[3].last().expect("negative face");
     assert_eq!(neg_face.fill_paint(), Some(look.paint(Token::NegativeHi)));
-    assert_eq!(neg_face.border_w, 0.0);
+    assert_eq!(neg_face.border_width(), 0.0);
     assert_eq!(neg_face.radii_f32(), [13.0; 4]);
 
     for qs in &key_quads {

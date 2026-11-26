@@ -100,14 +100,15 @@ fn base_pad(flags_word: u32) -> f32 {
 impl QuadRec {
     /// How far a shadow reaches past its rect: the spread plus three
     /// sigma, where the Gaussian has fallen below 1/256 of its peak. 0 for
-    /// a plain rect, whose border is inset.
+    /// a plain rect (whose border is inset) and for an inset shadow (which
+    /// is clipped strictly inside its rect).
     fn reach(&self) -> f32 {
         match self.variant() {
             Some(QuadVariant::Shadow) => {
                 let (sigma, spread) = f16::unpack2(self.aux);
                 (spread + 3.0 * sigma.abs()).max(0.0)
             }
-            _ => 0.0,
+            Some(QuadVariant::Rect | QuadVariant::InsetShadow) | None => 0.0,
         }
     }
 }
@@ -285,6 +286,25 @@ mod tests {
             [0.0, 0.0, 10.0, 10.0],
             "never shrinks"
         );
+        let inner = QuadRec::inset_shadow(
+            [2.0, 4.0, 20.0, 16.0],
+            Paint::slot(1),
+            [5.0, 6.0],
+            8.0,
+            2.0,
+            R0,
+        );
+        assert_eq!(
+            inner.local_bounds(),
+            [2.0, 4.0, 20.0, 16.0],
+            "inset shadow stays strictly inside its rect"
+        );
+        assert_eq!(inner.device_pad(), AA_PAD_PX);
+        assert_eq!(
+            inner.with_common_flags(flags::PIXEL_FIXED).device_pad(),
+            AA_PAD_PX,
+            "pixel-fixed inset shadow never grows outside its rect"
+        );
     }
 
     #[test]
@@ -350,6 +370,9 @@ mod tests {
         assert_eq!(flags_of(&snapped([10.0, 10.0, 0.0, 0.0])), both);
         let bordered = snapped([0.0, 0.0, 10.0, 10.0]).with_border(Paint::slot(2), 3.0);
         assert_eq!(flags_of(&bordered), both);
+        // Square snapped gradient strips stay on the exact-run path.
+        let grad_strip = snapped([0.0, 0.0, 10.0, 10.0]).with_gradient(Paint::slot(2), 180.0);
+        assert_eq!(flags_of(&grad_strip), both);
         assert_eq!(
             flags_of(&bordered.with_common_flags(flags::PIXEL_FIXED | flags::OPAQUE)),
             both
@@ -367,7 +390,7 @@ mod tests {
             flags_of(&snapped([0.0, 0.0, f32::NAN, 10.0])),
             Run::SNAPPED_PLAIN
         );
-        // Not snapped, rounded, or a shadow: nothing.
+        // Not snapped, rounded, or a shadow (outer or inset): nothing.
         assert_eq!(flags_of(&quad([0.0, 0.0, 10.0, 10.0])), 0);
         assert_eq!(
             flags_of(&snapped([0.0, 0.0, 10.0, 10.0]).with_radii([0.0, 0.0, 0.5, 0.0])),
@@ -376,6 +399,16 @@ mod tests {
         let shadow = QuadRec::shadow([0.0, 0.0, 10.0, 10.0], Paint::slot(1), 0.0, 0.0, R0)
             .with_common_flags(flags::SNAP);
         assert_eq!(flags_of(&shadow), 0);
+        let inset_shadow = QuadRec::inset_shadow(
+            [0.0, 0.0, 10.0, 10.0],
+            Paint::slot(1),
+            [0.0, 1.0],
+            0.0,
+            0.0,
+            R0,
+        )
+        .with_common_flags(flags::SNAP);
+        assert_eq!(flags_of(&inset_shadow), 0);
         let line = LineRec::new([0.0, 3.0], [8.0, 3.0], 4.0, Paint::slot(1), R0)
             .with_common_flags(flags::SNAP);
         assert_eq!(flags_of(&line), 0);

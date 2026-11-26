@@ -58,7 +58,7 @@ macro_rules! quad_wgsl {
     radii: vec2<u32>,
     fill: u32,
     border: u32,
-    border_w: f32,
+    border_bits: u32,
     aux: u32,
     row: u32,
     flags: u32,

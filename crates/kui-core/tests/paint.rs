@@ -2584,3 +2584,131 @@ fn unmount_queues_remove_row_and_full_reemits_owned_rows() {
         "unmount must remove owned child_row {child_row:?}: {removed:?}"
     );
 }
+
+/// R2a-n: `PaintCx::fill_rrect_gradient`, `fill_rrect_gradient_bordered`, and
+/// `inset_shadow` emit exact `QuadRec` records with `SNAP`, `QUAD_GRADIENT`,
+/// `QUAD_AUX_LITERAL` handling, `QuadVariant::InsetShadow`, and cutoff stability.
+#[test]
+fn paint_cx_gradient_and_inset_shadow_records() {
+    struct Neumorphic;
+    impl Body for Neumorphic {
+        fn paint(&mut self, _rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+            let rect = [4.0, 6.0, 64.0, 36.0];
+            let radii = CornerRadii::all(10.0);
+            cx.fill_rrect_gradient(rect, radii, Paint::slot(1), Paint::slot(2), 145.0);
+            cx.fill_rrect_gradient_bordered(
+                rect,
+                radii,
+                Paint::slot(3),
+                Paint::Literal(kui_types::Color::rgb(10, 20, 30)),
+                180.0,
+                Border {
+                    paint: Paint::slot(4),
+                    width: 1.0,
+                },
+            );
+            // Non-positive border width is elided on bordered gradient.
+            cx.fill_rrect_gradient_bordered(
+                rect,
+                radii,
+                Paint::slot(5),
+                Paint::slot(6),
+                90.0,
+                Border {
+                    paint: Paint::slot(4),
+                    width: 0.0,
+                },
+            );
+            // Inset shadow with negative zero and NaN sigma normalized to +0.0.
+            cx.inset_shadow(
+                rect,
+                radii,
+                Shadow {
+                    paint: Paint::slot(7),
+                    offset: [-0.0, 1.0],
+                    sigma: f32::NAN,
+                    spread: -0.0,
+                },
+            );
+            // Blurred inset shadow with offset & spread.
+            cx.inset_shadow(
+                rect,
+                radii,
+                Shadow {
+                    paint: Paint::slot(8),
+                    offset: [5.0, 6.0],
+                    sigma: 6.5,
+                    spread: 1.0,
+                },
+            );
+        }
+    }
+
+    let mut phases = Phases::new(Config::default(), || {}, Tile::default());
+    phases.set_viewport(200, 100, 1.0);
+    let root = phases.root();
+    let spec = MountSpec {
+        reserve: RecordReserve::NONE.records(KindId::Quad, 6),
+        ..MountSpec::new(NodeKind::new(77)).segment(SegmentSpec::default())
+    };
+    let node = phases
+        .lease()
+        .mount(Some(root), At::End, spec, Neumorphic)
+        .expect("mount");
+    let mut delta = FrameDelta::with_capacity(CAP);
+    assert!(phases.frame(true, &mut delta).shown);
+    let seg_key = phases.stored_segment(node).expect("stored segment").key;
+    let seg = delta
+        .segments()
+        .iter()
+        .find(|s| s.order_key == seg_key)
+        .expect("segment");
+    let quads: Vec<QuadRec> = delta
+        .runs_of(seg)
+        .iter()
+        .filter_map(|r| delta.run_records::<QuadRec>(r))
+        .flatten()
+        .copied()
+        .collect();
+    assert_eq!(quads.len(), 5);
+
+    // 0: palette gradient, snapped, no border, no QUAD_AUX_LITERAL.
+    assert!(quads[0].is_gradient());
+    assert_eq!(quads[0].fill_paint(), Some(Paint::slot(1)));
+    assert_eq!(quads[0].gradient_end_paint(), Some(Paint::slot(2)));
+    assert_eq!(quads[0].flags() & flags::QUAD_AUX_LITERAL, 0);
+    assert_ne!(quads[0].flags() & flags::SNAP, 0);
+    assert_eq!(quads[0].border_width(), 0.0);
+    assert_eq!(
+        quads[0].gradient_angle_turn(),
+        kui_records::encode_gradient_angle(145.0)
+    );
+
+    // 1: bordered gradient with literal end colour sets QUAD_AUX_LITERAL.
+    assert!(quads[1].is_gradient());
+    assert_ne!(quads[1].flags() & flags::QUAD_AUX_LITERAL, 0);
+    assert_eq!(quads[1].border_paint(), Some(Paint::slot(4)));
+    assert_eq!(quads[1].border_width(), 1.0);
+    assert_eq!(quads[1].gradient_angle_turn(), 512);
+
+    // 2: border width 0 elided.
+    assert!(quads[2].is_gradient());
+    assert_eq!(quads[2].border_width(), 0.0);
+    assert_eq!(quads[2].gradient_angle_turn(), 256);
+
+    // 3: sigma == NaN and -0.0 normalized to +0.0, snapped.
+    assert_eq!(quads[3].variant(), Some(QuadVariant::InsetShadow));
+    assert_ne!(quads[3].flags() & flags::SNAP, 0);
+    assert_eq!(quads[3].inset_offset(), [0.0, 1.0]);
+    assert_eq!(quads[3].border_bits & 0xFFFF, 0x0000, "+0.0 f16 bits");
+    assert_eq!(quads[3].shadow_params(), (0.0, 0.0));
+    assert_eq!(quads[3].aux, 0x0000_0000, "+0.0 sigma and spread bits");
+
+    // 4: blurred inset shadow with offset & spread.
+    assert_eq!(quads[4].variant(), Some(QuadVariant::InsetShadow));
+    assert_eq!(quads[4].fill_paint(), Some(Paint::slot(8)));
+    assert_eq!(quads[4].inset_offset(), [5.0, 6.0]);
+    assert_eq!(quads[4].shadow_params(), (6.5, 1.0));
+    assert_eq!(quads[4].radii_f32(), [10.0; 4]);
+    assert!(phases.recheck_paint().is_empty());
+}

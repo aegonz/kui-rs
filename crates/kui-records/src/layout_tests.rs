@@ -100,7 +100,7 @@ fn rust_layouts() -> Vec<RustLayout> {
             radii,
             fill,
             border,
-            border_w,
+            border_bits,
             aux,
             row,
             flags
@@ -380,7 +380,7 @@ fn layout_check_catches_a_swapped_member() {
 #[test]
 fn layout_check_catches_a_changed_member_type() {
     for (from, to) in [
-        ("    border_w: f32,", "    border_w: u32,"),
+        ("    border_bits: u32,", "    border_bits: f32,"),
         ("    radii: vec2<u32>,", "    radii: vec2<f32>,"),
     ] {
         let changed = RECORDS_WGSL.replacen(from, to, 1);

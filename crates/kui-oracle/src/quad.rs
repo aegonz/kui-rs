@@ -34,8 +34,19 @@ pub(crate) enum Edge {
     Soft,
     /// On the pixel grid, no anti-aliasing: a snapped quad without radii.
     Hard,
-    /// Blurred by a Gaussian of this sigma, in device pixels.
+    /// Blurred outer shadow of this sigma, in device pixels across sides.
     Shadow(f32),
+    /// Inset shadow clipped inside the rounded rect.
+    InsetShadow {
+        /// Blur sigma in device pixels across sides (`< 0.25` draws a crisp
+        /// directional bevel catchlight).
+        sigma: f32,
+        /// Inner cutout shift along the quad's unit axes, in device pixels.
+        offset: [f32; 2],
+        /// Inner cutout inward shrink along the quad's unit axes, in device
+        /// pixels.
+        spread: f32,
+    },
 }
 
 /// A quad in device pixels: its frame and what is drawn in it.
@@ -58,10 +69,83 @@ pub(crate) struct QuadShape {
     /// The border's width; 0 is none.
     pub(crate) border: f32,
     pub(crate) edge: Edge,
+    /// CSS linear-gradient projection vector in quad-axis coordinates
+    /// (`t = (0.5 + fx * g[0] + fy * g[1]).clamp(0.0, 1.0)`), if this is a
+    /// gradient rect.
+    pub(crate) gradient: Option<[f32; 2]>,
 }
 
 fn snap(v: f32) -> f32 {
     (v + 0.5).floor()
+}
+
+/// Snap an axis-aligned quad's device box corners (halves up, hairlines kept
+/// at 1 px) and update `centre` and `half` in place.
+fn snap_box(
+    row: &RowResolved,
+    axes: [[f32; 2]; 2],
+    lo: [f32; 2],
+    hi: [f32; 2],
+    centre: &mut [f32; 2],
+    half: &mut [f32; 2],
+) {
+    let [ex, ey, t] = row.affine;
+    let [ux, uy] = axes;
+    let ext = [
+        half[0] * ux[0].abs() + half[1] * uy[0].abs(),
+        half[0] * ux[1].abs() + half[1] * uy[1].abs(),
+    ];
+    let device = |at: [f32; 2]| {
+        [
+            ex[0] * at[0] + ey[0] * at[1] + t[0],
+            ex[1] * at[0] + ey[1] * at[1] + t[1],
+        ]
+    };
+    let (low, high) = (device(lo), device(hi));
+    let mut a = [snap(low[0].min(high[0])), snap(low[1].min(high[1]))];
+    let mut b = [snap(low[0].max(high[0])), snap(low[1].max(high[1]))];
+    for axis in 0..2 {
+        if ext[axis] > 0.0 && b[axis] <= a[axis] {
+            a[axis] = centre[axis].floor();
+            b[axis] = a[axis] + 1.0;
+        }
+    }
+    *centre = [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
+    let snapped = [(b[0] - a[0]) * 0.5, (b[1] - a[1]) * 0.5];
+    *half = [
+        snapped[0] * ux[0].abs() + snapped[1] * ux[1].abs(),
+        snapped[0] * uy[0].abs() + snapped[1] * uy[1].abs(),
+    ];
+}
+
+/// The footprint cut box for a sheared outer shadow.
+fn shadow_cut_box(quad: &QuadRec, row: &RowResolved) -> [f32; 4] {
+    let [ex, ey, t] = row.affine;
+    let [x0, y0, x1, y1] = quad.local_bounds();
+    let fringe = if quad.flags() & flags::SNAP != 0 {
+        AA_PAD_PX + SNAP_PAD_PX
+    } else {
+        AA_PAD_PX
+    };
+    let pad = quad.device_pad() - fringe;
+    let (mid, span) = (
+        [(x0 + x1) * 0.5, (y0 + y1) * 0.5],
+        [(x1 - x0) * 0.5, (y1 - y0) * 0.5],
+    );
+    let at = [
+        ex[0] * mid[0] + ey[0] * mid[1] + t[0],
+        ex[1] * mid[0] + ey[1] * mid[1] + t[1],
+    ];
+    let ext = [
+        ex[0].abs() * span[0] + ey[0].abs() * span[1] + pad,
+        ex[1].abs() * span[0] + ey[1].abs() * span[1] + pad,
+    ];
+    [
+        at[0] - ext[0],
+        at[1] - ext[1],
+        at[0] + ext[0],
+        at[1] + ext[1],
+    ]
 }
 
 /// The shape `quad` draws under `row`, or `None` for one that draws
@@ -104,89 +188,68 @@ pub(crate) fn shape(quad: &QuadRec, row: &RowResolved) -> Option<QuadShape> {
         (hi[1] - lo[1]) * 0.5 * scale[1],
     ];
     let mut radii = quad.radii_f32().map(|r| r.max(0.0) * s);
-    let mut border = local(quad.border_w.max(0.0));
+    let mut border = 0.0;
     let mut edge = Edge::Soft;
     let mut cut = None;
-    if variant == QuadVariant::Shadow {
-        let (sigma, spread) = f16::unpack2(quad.aux);
-        if sine < 1.0 {
-            // The footprint's box: the record's local bounds mapped, then
-            // padded on the device by its pad less the fringe's.
-            let [x0, y0, x1, y1] = quad.local_bounds();
-            let fringe = if quad.flags() & flags::SNAP != 0 {
-                AA_PAD_PX + SNAP_PAD_PX
-            } else {
-                AA_PAD_PX
-            };
-            let pad = quad.device_pad() - fringe;
-            let (mid, span) = (
-                [(x0 + x1) * 0.5, (y0 + y1) * 0.5],
-                [(x1 - x0) * 0.5, (y1 - y0) * 0.5],
-            );
-            let at = [
-                ex[0] * mid[0] + ey[0] * mid[1] + t[0],
-                ex[1] * mid[0] + ey[1] * mid[1] + t[1],
-            ];
-            let ext = [
-                ex[0].abs() * span[0] + ey[0].abs() * span[1] + pad,
-                ex[1].abs() * span[0] + ey[1].abs() * span[1] + pad,
-            ];
-            cut = Some([
-                at[0] - ext[0],
-                at[1] - ext[1],
-                at[0] + ext[0],
-                at[1] + ext[1],
-            ]);
-        }
-        let spread = local(spread);
-        half = half.map(|h| (h + spread).max(0.0));
-        radii = radii.map(|r| if r > 0.0 { (r + spread).max(0.0) } else { 0.0 });
-        border = 0.0;
-        edge = Edge::Shadow(local(sigma.abs()) * sine);
-    } else if quad.flags() & flags::SNAP != 0 && sine == 1.0 && on_axes(axes[0]) && on_axes(axes[1])
-    {
-        // Each corner's own device position, snapped, so quads that share
-        // an edge share no pixel. The device box's half extents (a quarter
-        // turn swaps the frame's axes) tell a hairline, and the snapped box
-        // is turned back into the frame's.
-        let [ux, uy] = axes;
-        let ext = [
-            half[0] * ux[0].abs() + half[1] * uy[0].abs(),
-            half[0] * ux[1].abs() + half[1] * uy[1].abs(),
-        ];
-        let device = |at: [f32; 2]| {
-            [
-                ex[0] * at[0] + ey[0] * at[1] + t[0],
-                ex[1] * at[0] + ey[1] * at[1] + t[1],
-            ]
-        };
-        let (low, high) = (device(lo), device(hi));
-        let mut a = [snap(low[0].min(high[0])), snap(low[1].min(high[1]))];
-        let mut b = [snap(low[0].max(high[0])), snap(low[1].max(high[1]))];
-        // A hairline keeps one pixel: an axis the quad spans at all, however
-        // thinly, snaps to at least the pixel its centre lies in.
-        for axis in 0..2 {
-            if ext[axis] > 0.0 && b[axis] <= a[axis] {
-                a[axis] = centre[axis].floor();
-                b[axis] = a[axis] + 1.0;
+    let can_snap =
+        quad.flags() & flags::SNAP != 0 && sine == 1.0 && on_axes(axes[0]) && on_axes(axes[1]);
+    match variant {
+        QuadVariant::Shadow => {
+            let (sigma, spread) = f16::unpack2(quad.aux);
+            if sine < 1.0 {
+                cut = Some(shadow_cut_box(quad, row));
             }
+            let spread = local(spread);
+            half = half.map(|h| (h + spread).max(0.0));
+            radii = radii.map(|r| if r > 0.0 { (r + spread).max(0.0) } else { 0.0 });
+            edge = Edge::Shadow(local(sigma.abs()) * sine);
         }
-        centre = [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
-        let snapped = [(b[0] - a[0]) * 0.5, (b[1] - a[1]) * 0.5];
-        half = [
-            snapped[0] * ux[0].abs() + snapped[1] * ux[1].abs(),
-            snapped[0] * uy[0].abs() + snapped[1] * uy[1].abs(),
-        ];
-        if border > 0.0 {
-            border = snap(border).max(1.0);
+        QuadVariant::InsetShadow => {
+            let (sigma, spread) = quad.shadow_params();
+            let [dx, dy] = quad.inset_offset();
+            let offset = if fixed {
+                [dx, dy]
+            } else {
+                [dx * scale[0], dy * scale[1]]
+            };
+            if can_snap {
+                snap_box(row, axes, lo, hi, &mut centre, &mut half);
+            }
+            edge = Edge::InsetShadow {
+                sigma: local(sigma.abs()) * sine,
+                offset,
+                spread: local(spread),
+            };
         }
-        if radii == [0.0; 4] {
-            edge = Edge::Hard;
+        QuadVariant::Rect => {
+            let raw_w = quad.border_width();
+            border = local(if raw_w > 0.0 { raw_w } else { 0.0 });
+            if can_snap {
+                snap_box(row, axes, lo, hi, &mut centre, &mut half);
+                if border > 0.0 {
+                    border = snap(border).max(1.0);
+                }
+                if radii == [0.0; 4] {
+                    edge = Edge::Hard;
+                }
+            }
         }
     }
     if !(half[0] > 0.0 && half[1] > 0.0) {
         return None;
     }
+    let gradient = if quad.is_gradient() {
+        let theta = quad.gradient_angle_rad();
+        let (gx, gy) = (theta.sin(), -theta.cos());
+        let span = 2.0 * (gx.abs() * half[0] + gy.abs() * half[1]);
+        Some(if span > 0.0 {
+            [gx / span, gy / span]
+        } else {
+            [0.0, 0.0]
+        })
+    } else {
+        None
+    };
     Some(QuadShape {
         centre,
         axes,
@@ -196,6 +259,7 @@ pub(crate) fn shape(quad: &QuadRec, row: &RowResolved) -> Option<QuadShape> {
         radii,
         border,
         edge,
+        gradient,
     })
 }
 
@@ -247,6 +311,125 @@ impl QuadShape {
             Coverage::empty()
         };
         (outer, inner)
+    }
+
+    /// The linear-gradient stop coordinate `t in [0.0, 1.0]` at the centre of
+    /// device pixel `(x, y)`.
+    pub(crate) fn gradient_t(&self, x: i32, y: i32, grad: [f32; 2]) -> f32 {
+        let [ux, uy] = self.axes;
+        let det = ux[0] * uy[1] - ux[1] * uy[0];
+        let px = x as f32 + 0.5 - self.centre[0];
+        let py = y as f32 + 0.5 - self.centre[1];
+        let fx = (px * uy[1] - py * uy[0]) / det;
+        let fy = (ux[0] * py - ux[1] * px) / det;
+        (0.5 + fx * grad[0] + fy * grad[1]).clamp(0.0, 1.0)
+    }
+
+    /// The inset shadow's coverage: the outer rounded rect clipped against the
+    /// complement of the shifted, spread-shrunk inner cutout (blurred by
+    /// `sigma`, or crisp directional bevel when `sigma < 0.25`).
+    pub(crate) fn inset_shadow(
+        &self,
+        sigma: f32,
+        offset: [f32; 2],
+        spread: f32,
+        frame: PixelRect,
+    ) -> Coverage {
+        let area = PixelRect::touched_by(self.bounds(1.0)).outset(1);
+        let outer = rounded_rect(self.half, self.radii).map_or_else(Coverage::empty, |p| {
+            fill(&p, self.transform(), area, frame, true)
+        });
+        let out_area = outer.area();
+        if out_area.is_empty() {
+            return outer;
+        }
+        let hole_half = self.half.map(|h| (h - spread).max(0.0));
+        if !(hole_half[0] > 0.0 && hole_half[1] > 0.0) {
+            return outer;
+        }
+        let hole_radii = self
+            .radii
+            .map(|r| if r > 0.0 { (r - spread).max(0.0) } else { 0.0 });
+        let [ux, uy] = self.axes;
+        let hole_centre = [
+            self.centre[0] + ux[0] * offset[0] + uy[0] * offset[1],
+            self.centre[1] + ux[1] * offset[0] + uy[1] * offset[1],
+        ];
+        let hole_shape = Self {
+            centre: hole_centre,
+            axes: self.axes,
+            half: hole_half,
+            sine: self.sine,
+            cut: None,
+            radii: hole_radii,
+            border: 0.0,
+            edge: Edge::Shadow(sigma),
+            gradient: None,
+        };
+        let mut out = Coverage::zeroed(out_area);
+        if sigma < 0.25 {
+            let hole_cov = rounded_rect(hole_half, hole_radii).map_or_else(Coverage::empty, |p| {
+                fill(&p, hole_shape.transform(), out_area, frame, true)
+            });
+            let det = ux[0] * uy[1] - ux[1] * uy[0];
+            for y in out_area.top..out_area.bottom {
+                for x in out_area.left..out_area.right {
+                    let o = outer.at(x, y);
+                    if o <= 0.0 {
+                        continue;
+                    }
+                    let h = hole_cov.at(x, y);
+                    let value = if h >= 1.0 {
+                        0.0
+                    } else if o >= 1.0 {
+                        1.0 - h
+                    } else if h <= 0.0 {
+                        o
+                    } else {
+                        // Coincident or crossing AA edge: exact 8x8 geometric
+                        // share of (outer \ hole) inside the pixel square.
+                        const N: i32 = 8;
+                        let step = 1.0 / N as f32;
+                        let mut hits = 0u32;
+                        for j in 0..N {
+                            let py = y as f32 + (j as f32 + 0.5) * step;
+                            for i in 0..N {
+                                let px = x as f32 + (i as f32 + 0.5) * step;
+                                let dx = px - self.centre[0];
+                                let dy = py - self.centre[1];
+                                let fx = (dx * uy[1] - dy * uy[0]) / det;
+                                let fy = (ux[0] * dy - ux[1] * dx) / det;
+                                if point_in_rrect(fx, fy, self.half, self.radii)
+                                    && !point_in_rrect(
+                                        fx - offset[0],
+                                        fy - offset[1],
+                                        hole_half,
+                                        hole_radii,
+                                    )
+                                {
+                                    hits += 1;
+                                }
+                            }
+                        }
+                        hits as f32 / (N * N) as f32
+                    };
+                    out.set(x, y, value);
+                }
+            }
+            return out;
+        }
+        let hole_cov = hole_shape.shadow(sigma, frame);
+        for y in out_area.top..out_area.bottom {
+            for x in out_area.left..out_area.right {
+                let o = outer.at(x, y);
+                if o <= 0.0 {
+                    continue;
+                }
+                let value = o * (1.0 - hole_cov.at(x, y)).clamp(0.0, 1.0);
+                out.set(x, y, value);
+            }
+        }
+        out
     }
 
     /// The shadow's coverage: the shape blurred by `sigma`, averaged over
@@ -383,6 +566,27 @@ impl Coverage {
         }
         out
     }
+}
+
+/// Whether `(fx, fy)` lies inside the origin-centred rounded rect of half
+/// extents `half` and corner radii `radii`.
+fn point_in_rrect(fx: f32, fy: f32, half: [f32; 2], radii: [f32; 4]) -> bool {
+    let ax = fx.abs();
+    let ay = fy.abs();
+    if ax > half[0] || ay > half[1] {
+        return false;
+    }
+    let limit = half[0].min(half[1]).max(0.0);
+    let r = match (fx < 0.0, fy < 0.0) {
+        (true, true) => radii[0],
+        (false, true) => radii[1],
+        (false, false) => radii[2],
+        (true, false) => radii[3],
+    }
+    .clamp(0.0, limit);
+    let dx = ax - (half[0] - r);
+    let dy = ay - (half[1] - r);
+    !(dx > 0.0 && dy > 0.0 && dx * dx + dy * dy > r * r)
 }
 
 /// Whether a frame's axis lies on a device axis: with both, and a sine of
@@ -714,5 +918,62 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn gradient_t_follows_css_angle_conventions() {
+        // 180deg points down: top is t=0, bottom is t=1.
+        let down = QuadRec::new([0.0, 0.0, 40.0, 20.0], Paint::slot(1), RowIndex::ZERO)
+            .with_gradient(Paint::slot(2), 180.0);
+        let s = shape(&down, &row(1.0, 0.0, 0.0)).expect("drawn");
+        let g = s.gradient.expect("gradient");
+        assert!(s.gradient_t(20, 0, g) < 0.05);
+        assert!((s.gradient_t(20, 10, g) - 0.525).abs() < 0.05);
+        assert!(s.gradient_t(20, 19, g) > 0.95);
+
+        // 0deg points up: bottom is t=0, top is t=1.
+        let up = down.with_gradient(Paint::slot(2), 0.0);
+        let s = shape(&up, &row(1.0, 0.0, 0.0)).expect("drawn");
+        let g = s.gradient.expect("gradient");
+        assert!(s.gradient_t(20, 0, g) > 0.95);
+        assert!(s.gradient_t(20, 19, g) < 0.05);
+
+        // 90deg points right: left is t=0, right is t=1.
+        let right = down.with_gradient(Paint::slot(2), 90.0);
+        let s = shape(&right, &row(1.0, 0.0, 0.0)).expect("drawn");
+        let g = s.gradient.expect("gradient");
+        assert!(s.gradient_t(0, 10, g) < 0.05);
+        assert!(s.gradient_t(39, 10, g) > 0.95);
+    }
+
+    #[test]
+    fn inset_shadow_clips_to_rect_and_sigma_zero_draws_bevel() {
+        let bevel = QuadRec::inset_shadow(
+            [10.0, 10.0, 30.0, 20.0],
+            Paint::slot(1),
+            [0.0, 1.0],
+            0.0,
+            0.0,
+            RowIndex::ZERO,
+        )
+        .with_common_flags(flags::SNAP);
+        let s = shape(&bevel, &row(1.0, 0.0, 0.0)).expect("drawn");
+        let Edge::InsetShadow {
+            sigma,
+            offset,
+            spread,
+        } = s.edge
+        else {
+            panic!("inset shadow");
+        };
+        let cov = s.inset_shadow(sigma, offset, spread, PixelRect::frame(40, 30));
+        // Outside rect: strictly 0.
+        assert_eq!(cov.at(20, 9), 0.0);
+        assert_eq!(cov.at(9, 10), 0.0);
+        // Top 1 px strip: 1.0.
+        assert_eq!(cov.at(20, 10), 1.0);
+        // Below top strip: 0.0.
+        assert_eq!(cov.at(20, 11), 0.0);
+        assert_eq!(cov.at(20, 19), 0.0);
     }
 }
