@@ -165,9 +165,10 @@ impl Body for DividerBody {
     fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
         let divider = rd.widget::<Divider>();
         let look = divider.look;
-        // Require an installed theme without subscribing to any feel cell:
-        // scheme switches update via the palette, and feel switches skip us.
-        let _ = look.scope();
+        // Require an installed theme or sealed look without subscribing to any
+        // feel cell: scheme switches update via the palette, and feel switches
+        // skip us.
+        look.assert_themed();
         let thickness = non_negative(divider.thickness);
         if thickness <= 0.0 || divider.token == Token::Clear {
             return;

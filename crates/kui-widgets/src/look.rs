@@ -10,7 +10,8 @@
 //! window built from the same theme state binds the same handles and
 //! reads the same cells.
 
-use std::ops::Deref;
+use std::fmt;
+use std::ops::{BitOr, BitOrAssign, Deref};
 
 use kui_core::cells::Local;
 use kui_core::phase::{
@@ -22,6 +23,71 @@ use kui_types::Color;
 use crate::feel::{FINISHES, Feel, Finish, Layout, PARTS, Part, Recipe, ScrollMetrics};
 use crate::theme::{self, AccentBlock, ChromeBlock, Palette, Scheme, Token};
 use crate::themes::Themes;
+
+/// Per-layer opt-out bitflags carried on [`Look`].
+///
+/// Resolved before any frame as part of a widget's props ([`Themed`]), so
+/// toggling a mute flag on a subtree rebinds its nodes and maintains
+/// incremental-equals-fresh. Combine flags with `|` or [`Self::union`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Mute(u8);
+
+impl Mute {
+    /// No layers muted.
+    pub const NONE: Self = Self(0);
+    /// Mute transient cue effects (bursts, rings).
+    pub const EFFECTS: Self = Self(1 << 0);
+    /// Mute ambient loops (pulses, drifts).
+    pub const AMBIENT: Self = Self(1 << 1);
+    /// Mute chassis motion transitions.
+    pub const MOTION: Self = Self(1 << 2);
+    /// Mute effects, ambient loops, and motion.
+    pub const ALL: Self = Self(Self::EFFECTS.0 | Self::AMBIENT.0 | Self::MOTION.0);
+
+    /// The raw bitmask.
+    #[must_use]
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    /// Whether no layers are muted.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Whether every bit in `other` is set in `self`.
+    #[must_use]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    /// Whether any bit in `other` is set in `self`.
+    #[must_use]
+    pub const fn intersects(self, other: Self) -> bool {
+        (self.0 & other.0) != 0
+    }
+
+    /// The union of `self` and `other`.
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+}
+
+impl BitOr for Mute {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self::Output {
+        self.union(rhs)
+    }
+}
+
+impl BitOrAssign for Mute {
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
 
 /// A recipe in a scope's cell: compared by address, since a cell write
 /// compares by `PartialEq` and recipes are `'static` and interned, so one
@@ -134,38 +200,232 @@ impl Scope {
     }
 }
 
-/// A widget's look: the scope whose feel it draws, and its palette blocks.
+/// Private tagged layout for [`Look`] keeping it at most 16 bytes with safe
+/// Rust: packing `chrome`, `accent`, and `mute` alongside the 1-byte enum
+/// discriminant lets all three live in the first 8-byte word and the scope id
+/// or sealed feel pointer in the second.
+#[derive(Clone, Copy)]
+enum Source {
+    Bare {
+        chrome: ChromeBlock,
+        accent: AccentBlock,
+        mute: Mute,
+    },
+    Scope {
+        id: StateId<Scope>,
+        chrome: ChromeBlock,
+        accent: AccentBlock,
+        mute: Mute,
+    },
+    Sealed {
+        feel: &'static Feel,
+        chrome: ChromeBlock,
+        accent: AccentBlock,
+        mute: Mute,
+    },
+}
+
+/// A widget's look: where its feel comes from (a registered [`Scope`] or a
+/// compile-time [`Self::sealed`] feel), its palette blocks, and its [`Mute`]
+/// opt-out bits.
 ///
-/// The blocks are where its tokens resolve. It is about 16 bytes, carried
-/// in the widget's props ([`Themed`]), so a moved widget that changes
-/// scope is rebound and re-reads.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The blocks are where its tokens resolve. It is 16 bytes, carried in the
+/// widget's props ([`Themed`]), so a moved widget that changes scope, seal,
+/// block, or mute is rebound and re-reads.
+#[derive(Clone, Copy)]
 pub struct Look {
-    scope: Option<StateId<Scope>>,
-    chrome: ChromeBlock,
-    accent: AccentBlock,
+    source: Source,
+}
+
+#[cfg(not(debug_assertions))]
+const _: () = assert!(
+    std::mem::size_of::<Look>() <= 16,
+    "Look must remain compact (<= 16 bytes) in release builds so widget props stay lean"
+);
+#[cfg(debug_assertions)]
+const _: () = assert!(
+    std::mem::size_of::<Look>() <= 24,
+    "Look must remain compact (<= 24 bytes with debug Handle::tag)"
+);
+
+impl PartialEq for Look {
+    fn eq(&self, other: &Self) -> bool {
+        match (self.source, other.source) {
+            (
+                Source::Bare {
+                    chrome: c1,
+                    accent: a1,
+                    mute: m1,
+                },
+                Source::Bare {
+                    chrome: c2,
+                    accent: a2,
+                    mute: m2,
+                },
+            ) => c1 == c2 && a1 == a2 && m1 == m2,
+            (
+                Source::Scope {
+                    id: i1,
+                    chrome: c1,
+                    accent: a1,
+                    mute: m1,
+                },
+                Source::Scope {
+                    id: i2,
+                    chrome: c2,
+                    accent: a2,
+                    mute: m2,
+                },
+            ) => i1 == i2 && c1 == c2 && a1 == a2 && m1 == m2,
+            (
+                Source::Sealed {
+                    feel: f1,
+                    chrome: c1,
+                    accent: a1,
+                    mute: m1,
+                },
+                Source::Sealed {
+                    feel: f2,
+                    chrome: c2,
+                    accent: a2,
+                    mute: m2,
+                },
+            ) => std::ptr::eq(f1, f2) && c1 == c2 && a1 == a2 && m1 == m2,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for Look {}
+
+impl fmt::Debug for Look {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut s = f.debug_struct("Look");
+        match self.source {
+            Source::Bare { .. } => {
+                s.field("source", &"Bare");
+            }
+            Source::Scope { id, .. } => {
+                s.field("scope", &id);
+            }
+            Source::Sealed { feel, .. } => {
+                s.field("sealed", &feel.name);
+            }
+        }
+        s.field("chrome", &self.chrome())
+            .field("accent", &self.accent())
+            .field("mute", &self.muted())
+            .finish()
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn panic_bare_theme() -> ! {
+    panic!(
+        "a themed widget has no theme: install one with `Theme::install` and give the root \
+         its look with `Root::set_look`"
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn panic_sealed_scope() -> ! {
+    panic!(
+        "a sealed look has no theme scope; read recipes through `Look::recipe`, \
+         `Look::layout`, and `Look::scroll_metrics`"
+    )
 }
 
 impl Look {
     /// No theme: a view of plain components and containers works with
     /// it, and a themed widget stops, naming the missing install.
     pub const BARE: Self = Self {
-        scope: None,
-        chrome: ChromeBlock::AMBIENT,
-        accent: AccentBlock::AMBIENT,
+        source: Source::Bare {
+            chrome: ChromeBlock::AMBIENT,
+            accent: AccentBlock::AMBIENT,
+            mute: Mute::NONE,
+        },
     };
+
+    /// A sealed look no feel switch can reach: recipes, layouts, and scrollbar
+    /// metrics resolve directly from `feel` with zero scope cell reads and
+    /// zero dependency edges, needing no per-window registration.
+    ///
+    /// Its chrome and accent blocks default to ambient (sealed shape,
+    /// inherited colours); chain [`Self::with_chrome`] (including
+    /// mode-following blocks from [`Themes::fixed_chrome_pair`]) or
+    /// [`Self::with_accent`] to seal colours too.
+    ///
+    /// # Panics
+    ///
+    /// When `feel` does not fit ([`Feel::fits`]): a part over its cap would
+    /// draw past its widgets' reserves on the frame path.
+    #[must_use]
+    pub const fn sealed(feel: &'static Feel) -> Self {
+        assert!(
+            feel.fits(),
+            "a sealed feel draws past a part's cap, splits a part's layout across its finishes, \
+             or gives a focus ring a layer that is not a ring"
+        );
+        Self {
+            source: Source::Sealed {
+                feel,
+                chrome: ChromeBlock::AMBIENT,
+                accent: AccentBlock::AMBIENT,
+                mute: Mute::NONE,
+            },
+        }
+    }
+
+    /// Whether this look is sealed to a static feel ([`Self::sealed`]).
+    #[must_use]
+    pub const fn is_sealed(self) -> bool {
+        matches!(self.source, Source::Sealed { .. })
+    }
+
+    /// The static feel this look is sealed to, if any.
+    #[must_use]
+    pub const fn sealed_feel(self) -> Option<&'static Feel> {
+        match self.source {
+            Source::Sealed { feel, .. } => Some(feel),
+            Source::Bare { .. } | Source::Scope { .. } => None,
+        }
+    }
 
     /// Its scope's state.
     ///
     /// # Panics
     ///
-    /// When it is [`Self::BARE`]: no theme was installed for the window
-    /// ([`Theme::install`], [`crate::Root::set_look`]).
+    /// When it is [`Self::BARE`] (no theme installed) or [`Self::sealed`]
+    /// (sealed looks carry no scope state).
     pub fn scope(self) -> StateId<Scope> {
-        self.scope.expect(
-            "a themed widget has no theme: install one with `Theme::install` and give the root \
-             its look with `Root::set_look`",
-        )
+        match self.source {
+            Source::Scope { id, .. } => id,
+            Source::Bare { .. } => panic_bare_theme(),
+            Source::Sealed { .. } => panic_sealed_scope(),
+        }
+    }
+
+    /// Assert that a theme or sealed feel is present (panicking only for
+    /// [`Self::BARE`]) without subscribing to any scope cell.
+    #[inline]
+    pub(crate) fn assert_themed(self) {
+        if matches!(self.source, Source::Bare { .. }) {
+            panic_bare_theme();
+        }
+    }
+
+    /// Read the active feel untracked through `lease` (for event-time geometry
+    /// queries such as text-field hit-testing): returns `Some(feel)` directly
+    /// for sealed looks without touching any state table.
+    #[inline]
+    pub(crate) fn feel_untracked(self, lease: &Lease<'_>) -> Option<&'static Feel> {
+        match self.source {
+            Source::Scope { id, .. } => lease.state(id).map(|scope| scope.feel(lease)),
+            Source::Sealed { feel, .. } => Some(feel),
+            Source::Bare { .. } => panic_bare_theme(),
+        }
     }
 
     /// Its scope, read in `rd`: no edge, its cells' reads record theirs.
@@ -174,53 +434,73 @@ impl Look {
     }
 
     /// Part `part`'s recipe in finish `finish`, read in `rd`'s lane: a feel
-    /// switch that changes it re-runs that lane.
-    ///
-    /// Widgets read recipes through this method rather than [`Self::read`] so
-    /// sealed looks can resolve statically without widget edits.
+    /// switch that changes it re-runs that lane for scope looks, while a
+    /// [`Self::sealed`] look resolves directly with zero cell reads and zero
+    /// edges.
     #[inline]
     pub fn recipe<L: Lane>(self, rd: &Rd<'_, L>, part: Part, finish: Finish) -> &'static Recipe {
-        self.read(rd).recipe(rd, part, finish)
-    }
-
-    /// Part `part`'s layout, read in `rd`'s lane (Measure): equal in value to
-    /// the held feel's, not always the same static, since its cell keeps an
-    /// equal layout ([`LayoutRef`]).
-    #[inline]
-    pub fn layout<L: Lane>(self, rd: &Rd<'_, L>, part: Part) -> &'static Layout {
-        self.read(rd).layout(rd, part)
-    }
-
-    /// Scrollbar geometry metrics for the held feel, read in `rd`'s lane: a
-    /// feel switch that changes them re-runs that lane.
-    ///
-    /// Widgets read scrollbar metrics through this method rather than
-    /// [`Self::read`] so sealed looks can resolve statically without widget
-    /// edits.
-    #[inline]
-    pub fn scroll_metrics<L: Lane>(self, rd: &Rd<'_, L>) -> ScrollMetrics {
-        self.read(rd).scroll_metrics(rd)
-    }
-
-    /// The look of scope `scope` with the ambient blocks.
-    pub(crate) const fn of(scope: StateId<Scope>) -> Self {
-        Self {
-            scope: Some(scope),
-            chrome: ChromeBlock::AMBIENT,
-            accent: AccentBlock::AMBIENT,
+        match self.source {
+            Source::Scope { id, .. } => rd.state(id).recipe(rd, part, finish),
+            Source::Sealed { feel, .. } => feel.recipe(part, finish),
+            Source::Bare { .. } => panic_bare_theme(),
         }
     }
 
-    /// Its scope's state, if it has one.
-    pub(crate) const fn scope_id(self) -> Option<StateId<Scope>> {
-        self.scope
+    /// Part `part`'s layout, read in `rd`'s lane (Measure): equal in value to
+    /// the held feel's for scope looks, or resolved directly with zero cell
+    /// reads for [`Self::sealed`] looks.
+    #[inline]
+    pub fn layout<L: Lane>(self, rd: &Rd<'_, L>, part: Part) -> &'static Layout {
+        match self.source {
+            Source::Scope { id, .. } => rd.state(id).layout(rd, part),
+            Source::Sealed { feel, .. } => feel.recipe(part, Finish::Neutral).layout,
+            Source::Bare { .. } => panic_bare_theme(),
+        }
     }
 
-    /// This look with its chrome tokens resolved in `chrome` (a fixed
-    /// block from [`Themes::fixed_chrome`], or [`ChromeBlock::AMBIENT`]).
+    /// Scrollbar geometry metrics for the held feel, read in `rd`'s lane: a
+    /// feel switch that changes them re-runs that lane for scope looks, or
+    /// resolves directly with zero cell reads for [`Self::sealed`] looks.
+    #[inline]
+    pub fn scroll_metrics<L: Lane>(self, rd: &Rd<'_, L>) -> ScrollMetrics {
+        match self.source {
+            Source::Scope { id, .. } => rd.state(id).scroll_metrics(rd),
+            Source::Sealed { feel, .. } => feel.scroll_metrics(),
+            Source::Bare { .. } => panic_bare_theme(),
+        }
+    }
+
+    /// The look of scope `scope` with the ambient blocks and no mutes.
+    pub(crate) const fn of(scope: StateId<Scope>) -> Self {
+        Self {
+            source: Source::Scope {
+                id: scope,
+                chrome: ChromeBlock::AMBIENT,
+                accent: AccentBlock::AMBIENT,
+                mute: Mute::NONE,
+            },
+        }
+    }
+
+    /// Its scope's state, if it has one (`None` for [`Self::BARE`] and
+    /// [`Self::sealed`]).
+    pub(crate) const fn scope_id(self) -> Option<StateId<Scope>> {
+        match self.source {
+            Source::Scope { id, .. } => Some(id),
+            Source::Bare { .. } | Source::Sealed { .. } => None,
+        }
+    }
+
+    /// This look with its chrome tokens resolved in `chrome` (a fixed or
+    /// mode-following block from [`Themes::fixed_chrome`] /
+    /// [`Themes::fixed_chrome_pair`], or [`ChromeBlock::AMBIENT`]).
     #[must_use]
     pub const fn with_chrome(mut self, chrome: ChromeBlock) -> Self {
-        self.chrome = chrome;
+        match &mut self.source {
+            Source::Bare { chrome: c, .. }
+            | Source::Scope { chrome: c, .. }
+            | Source::Sealed { chrome: c, .. } => *c = chrome,
+        }
         self
     }
 
@@ -228,31 +508,86 @@ impl Look {
     /// block from [`Themes::fixed_accent`], or [`AccentBlock::AMBIENT`]).
     #[must_use]
     pub const fn with_accent(mut self, accent: AccentBlock) -> Self {
-        self.accent = accent;
+        match &mut self.source {
+            Source::Bare { accent: a, .. }
+            | Source::Scope { accent: a, .. }
+            | Source::Sealed { accent: a, .. } => *a = accent,
+        }
         self
     }
 
-    /// This look with the scope of `scope` (another look, from
-    /// [`Themes::add_scope`]), keeping its own blocks.
+    /// This look with `mute` added (cumulative union with existing mute bits).
     #[must_use]
-    pub const fn with_scope_of(mut self, scope: Self) -> Self {
-        self.scope = scope.scope;
+    pub const fn mute(mut self, mute: Mute) -> Self {
+        match &mut self.source {
+            Source::Bare { mute: m, .. }
+            | Source::Scope { mute: m, .. }
+            | Source::Sealed { mute: m, .. } => *m = m.union(mute),
+        }
         self
+    }
+
+    /// The opt-out [`Mute`] bits active on this look.
+    #[must_use]
+    pub const fn muted(self) -> Mute {
+        match self.source {
+            Source::Bare { mute, .. }
+            | Source::Scope { mute, .. }
+            | Source::Sealed { mute, .. } => mute,
+        }
+    }
+
+    /// This look with the feel source of `scope` (another look, from
+    /// [`Themes::add_scope`] or [`Self::sealed`]), keeping its own blocks and
+    /// mute bits.
+    #[must_use]
+    pub const fn with_scope_of(self, scope: Self) -> Self {
+        let chrome = self.chrome();
+        let accent = self.accent();
+        let mute = self.muted();
+        let source = match scope.source {
+            Source::Bare { .. } => Source::Bare {
+                chrome,
+                accent,
+                mute,
+            },
+            Source::Scope { id, .. } => Source::Scope {
+                id,
+                chrome,
+                accent,
+                mute,
+            },
+            Source::Sealed { feel, .. } => Source::Sealed {
+                feel,
+                chrome,
+                accent,
+                mute,
+            },
+        };
+        Self { source }
     }
 
     /// The block its chrome tokens resolve in.
     pub const fn chrome(self) -> ChromeBlock {
-        self.chrome
+        match self.source {
+            Source::Bare { chrome, .. }
+            | Source::Scope { chrome, .. }
+            | Source::Sealed { chrome, .. } => chrome,
+        }
     }
 
     /// The block its accent tokens resolve in.
     pub const fn accent(self) -> AccentBlock {
-        self.accent
+        match self.source {
+            Source::Bare { accent, .. }
+            | Source::Scope { accent, .. }
+            | Source::Sealed { accent, .. } => accent,
+        }
     }
 
     /// The palette slot `token` resolves to in this look's blocks.
     pub const fn paint(self, token: Token) -> Paint {
-        theme::paint(token, self.chrome, self.accent)
+        theme::paint(token, self.chrome(), self.accent())
     }
 }
 

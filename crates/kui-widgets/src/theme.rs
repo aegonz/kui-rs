@@ -407,6 +407,12 @@ impl Scheme {
         Self { name, dark, chrome }
     }
 
+    /// Whether this scheme is dark (`true`) or light (`false`).
+    #[must_use]
+    pub const fn is_dark(&self) -> bool {
+        self.dark
+    }
+
     /// `token`'s value; `None` for an accent token or [`Token::Clear`].
     pub const fn value(&self, token: Token) -> Option<Srgb> {
         if token.is_accent() || matches!(token, Token::Clear) {
