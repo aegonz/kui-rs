@@ -913,6 +913,14 @@ impl Component for CollapseScrollScreen {
     }
 }
 
+fn assert_zero_pixels(shared: &DeviceShared, target: &RetainedTarget, scale: f32, label: &str) {
+    let px = target.read_pixels(shared);
+    assert!(
+        px.iter().all(|&b| b == 0),
+        "{label} at {scale}x drew leaked or stale content pixels"
+    );
+}
+
 fn run_zero_size_viewport_gpu(scale: f32) {
     let shared = device();
     let lib = fonts();
@@ -924,8 +932,10 @@ fn run_zero_size_viewport_gpu(scale: f32) {
         ..Config::default()
     }
     .with_text(TextConfig::new(Arc::clone(&lib), declared));
-    let width = (320.0 * scale).round() as u32;
-    let height = (220.0 * scale).round() as u32;
+    let (width, height) = (
+        (320.0 * scale).round() as u32,
+        (220.0 * scale).round() as u32,
+    );
     let mut phases = Phases::new(
         cfg,
         || {},
@@ -991,11 +1001,7 @@ fn run_zero_size_viewport_gpu(scale: f32) {
 
     // 1. (220, 0) collapsed viewport draws 0 content pixels!
     step(&mut phases, &mut delta, &mut mirror, &mut renderer, true);
-    let zero_height_px = target.read_pixels(&shared);
-    assert!(
-        zero_height_px.iter().all(|&b| b == 0),
-        "(220, 0) scroll at {scale}x drew leaked content pixels"
-    );
+    assert_zero_pixels(&shared, &target, scale, "(220, 0) initial");
 
     // 2. (0, 140) collapsed viewport draws 0 content pixels!
     phases.lease().update(collapse_st, |m, marks| {
@@ -1003,11 +1009,7 @@ fn run_zero_size_viewport_gpu(scale: f32) {
         m.height.set(marks, 140.0);
     });
     step(&mut phases, &mut delta, &mut mirror, &mut renderer, false);
-    let zero_width_px = target.read_pixels(&shared);
-    assert!(
-        zero_width_px.iter().all(|&b| b == 0),
-        "(0, 140) scroll at {scale}x drew leaked content pixels"
-    );
+    assert_zero_pixels(&shared, &target, scale, "(0, 140) collapsed");
 
     // 3. Resize to (220, 140): content draws and matches oracle!
     phases.lease().update(collapse_st, |m, marks| {
@@ -1026,6 +1028,15 @@ fn run_zero_size_viewport_gpu(scale: f32) {
         restored.iter().any(|&b| b != 0),
         "recovered (220, 140) scroll must draw visible content"
     );
+
+    // 4. Collapse from visible (220, 140) back to (220, 0): retained target
+    // must erase previously drawn pixels so 0 non-zero pixels remain!
+    phases.lease().update(collapse_st, |m, marks| {
+        m.width.set(marks, 220.0);
+        m.height.set(marks, 0.0);
+    });
+    step(&mut phases, &mut delta, &mut mirror, &mut renderer, false);
+    assert_zero_pixels(&shared, &target, scale, "(220, 0) re-collapsed");
 }
 
 #[test]

@@ -26,18 +26,16 @@
 use kui_core::cells::Local;
 use kui_core::input::{Event, Handled, Point};
 use kui_core::layout::{Constraints, Size};
-use kui_core::node::{MountSpec, NodeFlags, NodeKind, RecordReserve, SegmentSpec};
+use kui_core::node::{MountSpec, NodeFlags, RecordReserve, SegmentSpec};
 use kui_core::phase::{
     Body, EventCx, Lease, MeasureCx, PaintCx, PlaceCx, PropsCx, Rd, StateCx, StateId, lane,
 };
 use kui_records::{KindId, RowIndex, RowKind, RowLocal};
 
 use crate::feel::{Finish, Part, PartDraw, State, paint_part};
+use crate::kinds;
 use crate::look::{WidgetInput, WidgetProps};
 use crate::surface::Elevation;
-
-/// The scroll container's node kind.
-const KIND: NodeKind = NodeKind::new(6);
 
 /// Largest quad cap of any optional chassis [`Elevation`].
 const CHASSIS_MAX_CAP: u32 = {
@@ -285,7 +283,7 @@ impl Scroll {
             flags,
             reserve: RESERVE,
             rows: 1,
-            ..MountSpec::new(KIND)
+            ..MountSpec::new(kinds::SCROLL)
                 .segment(SegmentSpec {
                     overlay: false,
                     root: true,
