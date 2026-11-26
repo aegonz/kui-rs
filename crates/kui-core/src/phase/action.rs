@@ -8,8 +8,11 @@
 //! code holds no lease, so no phase fires an action.
 
 use std::fmt;
+use std::time::Duration;
 
 use kui_records::{PaletteEntry, PaletteRangeError};
+
+use crate::anim::Curve;
 
 use super::{Lease, Marks, Phases, StateId};
 
@@ -124,7 +127,7 @@ impl ActionCx<'_> {
     /// Set palette slots from `first`, as [`Lease::set_palette`] does: the
     /// next frame publishes them and asks for no lane, so a reducer can
     /// switch a theme's scheme or palette (a button's click) with no
-    /// record written again.
+    /// record written again. Cancels any overlapping active palette cross-fade.
     ///
     /// # Errors
     ///
@@ -134,7 +137,24 @@ impl ActionCx<'_> {
         first: u16,
         entries: &[PaletteEntry],
     ) -> Result<(), PaletteRangeError> {
-        self.phases.tree.paint.set_palette(first, entries)
+        self.phases.set_palette_impl(first, entries)
+    }
+
+    /// Cross-fade palette slots from `first` from the current on-screen palette
+    /// values to `to` in linear premultiplied RGBA over `duration` using
+    /// `curve`, as [`Lease::fade_palette`] does.
+    ///
+    /// # Errors
+    ///
+    /// When the slots run past the palette's 2^16; nothing is written.
+    pub fn fade_palette(
+        &mut self,
+        first: u16,
+        to: &[PaletteEntry],
+        duration: Duration,
+        curve: Curve,
+    ) -> Result<(), PaletteRangeError> {
+        self.phases.fade_palette_impl(first, to, duration, curve)
     }
 }
 

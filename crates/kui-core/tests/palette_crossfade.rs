@@ -1,0 +1,576 @@
+//! Integration & zero-allocation proofs for `S-anim` palette-range cross-fades
+//! (`Lease::fade_palette`, `ActionCx::fade_palette`, core-anchored 1-period
+//! lead-in, slot-indexed mirror buffer, premultiplied linear `a + (b - a) * e`
+//! interpolation with clamped overshoot, C0 mid-flight retargeting, instant
+//! `set_palette` cancellation, `MotionMode::Off` immediate snap, unsampled
+//! `Phases::frame()` snap, >8 concurrent blocks + middle-split 0-alloc proof,
+//! and pinned `size_of::<Phases>()`).
+
+use std::time::{Duration, Instant};
+
+use kui_core::anim::{Curve, MotionMode};
+use kui_core::phase::{
+    Action, ActionCx, BUILD, Config, DemandClass, MEASURE, PAINT, PLACE, PROPS, Phases, StateId,
+    Untracked,
+};
+use kui_counters::alloc::{Counting, Snapshot};
+use kui_records::{DeltaCapacity, FrameDelta, PaletteEntry};
+
+#[global_allocator]
+static ALLOC: Counting = Counting::untagged();
+
+/// Nominal 120 Hz lead-in subtracted on first sampled frame (`8_333_333 ns`).
+const LEAD: Duration = Duration::from_nanos(8_333_333);
+
+const CAP: DeltaCapacity = DeltaCapacity {
+    arena_bytes: 128 << 10,
+    segments: 64,
+    runs: 128,
+    edits: 64,
+    ids: 128,
+};
+
+fn allocations<R>(f: impl FnOnce() -> R) -> (u64, R) {
+    let before = Snapshot::now();
+    let out = f();
+    (Snapshot::now().since(before).allocs(), out)
+}
+
+fn lane_counts(phases: &Phases, before: kui_core::visits::Visits) -> [u64; 5] {
+    let v = phases.visits().since(before);
+    [
+        v.lane(BUILD),
+        v.lane(MEASURE),
+        v.lane(PLACE),
+        v.lane(PAINT),
+        v.lane(PROPS),
+    ]
+}
+
+fn entry(rgba: [f32; 4]) -> PaletteEntry {
+    PaletteEntry { rgba }
+}
+
+fn lerp(a: PaletteEntry, b: PaletteEntry, e: f32) -> PaletteEntry {
+    let e = e.clamp(0.0, 1.0);
+    PaletteEntry {
+        rgba: [
+            a.rgba[0] + (b.rgba[0] - a.rgba[0]) * e,
+            a.rgba[1] + (b.rgba[1] - a.rgba[1]) * e,
+            a.rgba[2] + (b.rgba[2] - a.rgba[2]) * e,
+            a.rgba[3] + (b.rgba[3] - a.rgba[3]) * e,
+        ],
+    }
+}
+
+fn assert_entry_close(actual: PaletteEntry, expected: PaletteEntry, tol: f32, ctx: &str) {
+    for c in 0..4 {
+        assert!(
+            (actual.rgba[c] - expected.rgba[c]).abs() <= tol,
+            "{ctx}: channel {c} mismatch: actual={:?} expected={:?}",
+            actual.rgba,
+            expected.rgba
+        );
+    }
+}
+
+fn delta_palette_at(delta: &FrameDelta, slot: u16) -> Option<PaletteEntry> {
+    let mut found = None;
+    for write in delta.palette_writes() {
+        let start = write.first;
+        let end = start + write.count;
+        let target = u32::from(slot);
+        if target >= start && target < end {
+            found = Some(delta.palette_entries(write)[(target - start) as usize]);
+        }
+    }
+    found
+}
+
+#[test]
+fn the_counter_counts_a_planted_allocation() {
+    let (planted, ()) = allocations(|| drop(std::hint::black_box(Box::new(42_u64))));
+    assert_eq!(planted, 1);
+}
+
+#[test]
+fn premultiplied_linear_interpolation_zero_visits_and_clean_settle() {
+    let mut phases = Phases::new(Config::default(), || {}, ());
+    let mut delta = FrameDelta::with_capacity(CAP);
+    let t0 = Instant::now();
+
+    // Prime initial mirror values so baseline settles cleanly.
+    let from = [
+        entry([0.1, 0.2, 0.3, 1.0]),
+        entry([0.2, 0.1, 0.05, 0.5]),
+        entry([0.0, 0.0, 0.0, 0.0]),
+        entry([0.4, 0.4, 0.4, 1.0]),
+    ];
+    let to = [
+        entry([0.9, 0.8, 0.7, 1.0]),
+        entry([0.8, 0.4, 0.2, 1.0]),
+        entry([0.4, 0.2, 0.1, 0.5]),
+        entry([0.4, 0.4, 0.4, 1.0]), // unchanged slot stays bit-identical mid-fade (M2)
+    ];
+    phases.lease().set_palette(10, &from).unwrap();
+    phases.frame_sampled(false, t0, &mut delta);
+    delta.reset();
+    assert!(!phases.wants_frame());
+    assert_eq!(phases.pending_class(), DemandClass::None);
+    assert_eq!(phases.next_anim_deadline(t0), None);
+
+    let dur = Duration::from_millis(180);
+    phases
+        .lease()
+        .fade_palette(10, &to, dur, Curve::EASE)
+        .unwrap();
+    assert!(phases.wants_frame());
+    assert_eq!(phases.pending_class(), DemandClass::Decorative);
+    assert_eq!(phases.next_anim_deadline(t0), Some(t0));
+    assert_eq!(phases.active_animations(), 1);
+
+    // Frame 1 at `t_first` anchors `start = t_first - LEAD` (even after an idle
+    // gap!) so frame 1 already shows real progress (`e > 0`, S4 / ruling 9).
+    let t_first = t0 + Duration::from_secs(30);
+    for ms in [0_u64, 45, 90, 135, 165] {
+        let t = t_first + Duration::from_millis(ms);
+        let visits_before = phases.visits();
+        let frame = phases.frame_sampled(false, t, &mut delta);
+        assert!(frame.shown, "frame at +{ms} ms must publish palette");
+        assert_eq!(
+            lane_counts(&phases, visits_before),
+            [0, 0, 0, 0, 0],
+            "palette fade at +{ms} ms must visit zero nodes"
+        );
+        assert!(
+            delta.segments().is_empty(),
+            "palette fade at +{ms} ms must emit zero segment writes"
+        );
+        let elapsed = Duration::from_millis(ms) + LEAD;
+        let e = Curve::EASE.sample((elapsed.as_secs_f64() / dur.as_secs_f64()) as f32);
+        assert!(e > 0.0 && e < 1.0);
+        for i in 0..from.len() {
+            let got =
+                delta_palette_at(&delta, 10 + i as u16).expect("palette slot published mid-flight");
+            assert_entry_close(
+                got,
+                lerp(from[i], to[i], e),
+                1e-6,
+                &format!("t=+{ms}ms slot={i}"),
+            );
+        }
+        // M2: unchanged slot (`from[3] == to[3]`) stays bit-exact mid-fade.
+        assert_eq!(delta_palette_at(&delta, 13), Some(from[3]));
+        assert!(phases.wants_frame(), "still active at +{ms} ms");
+        assert_eq!(phases.pending_class(), DemandClass::Decorative);
+        delta.reset();
+    }
+
+    // S4: sampling at exact `elapsed == 0` (at anchored `start`) publishes
+    // nothing because the mirror already holds `from`.
+    let t_zero = t_first - LEAD;
+    let frame_zero = phases.frame_sampled(false, t_zero, &mut delta);
+    assert!(!frame_zero.shown, "elapsed == 0 must not re-publish mirror");
+    assert!(delta.palette_writes().is_empty());
+    delta.reset();
+
+    // Settle at `t_first + 180 ms`: exact bit-for-bit `to`, retires immediately.
+    let t_end = t_first + dur;
+    let visits_before = phases.visits();
+    let frame = phases.frame_sampled(false, t_end, &mut delta);
+    assert!(frame.shown);
+    assert_eq!(lane_counts(&phases, visits_before), [0, 0, 0, 0, 0]);
+    assert!(delta.segments().is_empty());
+    for (i, &expected) in to.iter().enumerate() {
+        assert_eq!(
+            delta_palette_at(&delta, 10 + i as u16),
+            Some(expected),
+            "settled slot {i} must match exact target bit-for-bit"
+        );
+    }
+    assert!(!phases.wants_frame(), "retired after settle");
+    assert_eq!(phases.pending_class(), DemandClass::None);
+    assert_eq!(phases.next_anim_deadline(t_end), None);
+    assert_eq!(phases.active_animations(), 0);
+}
+
+#[test]
+fn mid_flight_c0_retarget_exact_and_partial_overlap() {
+    let mut phases = Phases::new(Config::default(), || {}, ());
+    let mut delta = FrameDelta::with_capacity(CAP);
+    let t0 = Instant::now();
+    let a = [
+        entry([0.0, 0.0, 0.0, 1.0]),
+        entry([0.0, 0.5, 1.0, 1.0]),
+        entry([0.25, 0.25, 0.25, 1.0]),
+    ];
+    let b = [entry([1.0, 0.0, 0.0, 1.0]), entry([1.0, 0.5, 0.0, 1.0])];
+    let c = [entry([0.0, 1.0, 0.0, 1.0]), entry([0.2, 0.2, 0.2, 0.5])];
+
+    // Prime mirror with `a[0..3]`.
+    phases.lease().set_palette(20, &a).unwrap();
+    phases.frame_sampled(false, t0, &mut delta);
+    delta.reset();
+
+    let dur = Duration::from_millis(200);
+    phases
+        .lease()
+        .fade_palette(20, &b, dur, Curve::Linear)
+        .unwrap();
+
+    // Frame 1 anchors at `t0 - LEAD`, then sample at `t_mid = t0 + 100 ms`.
+    phases.frame_sampled(false, t0, &mut delta);
+    delta.reset();
+    let t_mid = t0 + Duration::from_millis(100);
+    phases.frame_sampled(false, t_mid, &mut delta);
+    let mid0 = delta_palette_at(&delta, 20).unwrap();
+    let mid1 = delta_palette_at(&delta, 21).unwrap();
+    let mid_frac = ((Duration::from_millis(100) + LEAD).as_secs_f64() / dur.as_secs_f64()) as f32;
+    assert_entry_close(mid0, lerp(a[0], b[0], mid_frac), 1e-6, "mid0");
+    assert_entry_close(mid1, lerp(a[1], b[1], mid_frac), 1e-6, "mid1");
+    delta.reset();
+
+    // Exact retarget `20..22 -> c`: `from` must capture `[mid0, mid1]` straight
+    // from the live mirror (C0 continuity — no jump back to `a` or to `b`!).
+    phases
+        .lease()
+        .fade_palette(20, &c, dur, Curve::Linear)
+        .unwrap();
+    let t_ret_1 = t_mid + LEAD;
+    phases.frame_sampled(false, t_ret_1, &mut delta);
+    let step_e = (LEAD.as_secs_f64() / dur.as_secs_f64()) as f32;
+    assert_entry_close(
+        delta_palette_at(&delta, 20).unwrap(),
+        lerp(mid0, c[0], step_e),
+        1e-6,
+        "C0 continuity at first retarget frame slot 20",
+    );
+    assert_entry_close(
+        delta_palette_at(&delta, 21).unwrap(),
+        lerp(mid1, c[1], step_e),
+        1e-6,
+        "C0 continuity at first retarget frame slot 21",
+    );
+    delta.reset();
+
+    // Advance to `t_part = t_ret_1 + 100 ms`, record live slot 21 value, then
+    // partially overlap with `21..23 -> d_to`.
+    let t_part = t_ret_1 + Duration::from_millis(100);
+    phases.frame_sampled(false, t_part, &mut delta);
+    let live21 = delta_palette_at(&delta, 21).unwrap();
+    delta.reset();
+
+    let d_to = [entry([0.0, 0.0, 1.0, 1.0]), entry([0.75, 0.75, 0.75, 1.0])];
+    phases
+        .lease()
+        .fade_palette(21, &d_to, dur, Curve::Linear)
+        .unwrap();
+    let t_part_next = t_part + LEAD;
+    phases.frame_sampled(false, t_part_next, &mut delta);
+    let s20_elapsed = Duration::from_millis(100) + LEAD + LEAD;
+    let s20_e = (s20_elapsed.as_secs_f64() / dur.as_secs_f64()) as f32;
+    assert_entry_close(
+        delta_palette_at(&delta, 20).unwrap(),
+        lerp(mid0, c[0], s20_e),
+        1e-6,
+        "untouched slot 20 keeps progressing along its original retarget",
+    );
+    assert_entry_close(
+        delta_palette_at(&delta, 21).unwrap(),
+        lerp(live21, d_to[0], step_e),
+        1e-6,
+        "partially overlapped slot 21 preserves C0 continuity from live mirror",
+    );
+    assert_entry_close(
+        delta_palette_at(&delta, 22).unwrap(),
+        lerp(a[2], d_to[1], step_e),
+        1e-6,
+        "non-overlapping slot 22 starts from mirror `a[2]`",
+    );
+    delta.reset();
+
+    // Settle all remaining fades.
+    phases.frame_sampled(false, t_part_next + dur, &mut delta);
+    assert_eq!(delta_palette_at(&delta, 20), Some(c[0]));
+    assert_eq!(delta_palette_at(&delta, 21), Some(d_to[0]));
+    assert_eq!(delta_palette_at(&delta, 22), Some(d_to[1]));
+    assert!(!phases.wants_frame());
+}
+
+#[test]
+fn instant_set_palette_cancels_overlapping_fade_without_stale_overwrite() {
+    let mut phases = Phases::new(Config::default(), || {}, ());
+    let mut delta = FrameDelta::with_capacity(CAP);
+    let t0 = Instant::now();
+    let a = [entry([0.0, 0.0, 0.0, 1.0]), entry([0.1, 0.1, 0.1, 1.0])];
+    let b = [entry([1.0, 1.0, 1.0, 1.0]), entry([0.9, 0.9, 0.9, 1.0])];
+    let explicit = [entry([0.3, 0.6, 0.9, 1.0])];
+
+    phases.lease().set_palette(5, &a).unwrap();
+    phases.frame_sampled(false, t0, &mut delta);
+    delta.reset();
+
+    let dur = Duration::from_millis(200);
+    phases
+        .lease()
+        .fade_palette(5, &b, dur, Curve::Linear)
+        .unwrap();
+    phases.frame_sampled(false, t0, &mut delta);
+    delta.reset();
+
+    // Instant write on slot 5 cancels slot 5's fade while leaving slot 6's fade active.
+    phases.lease().set_palette(5, &explicit).unwrap();
+    phases.frame_sampled(false, t0 + Duration::from_millis(100), &mut delta);
+    assert_eq!(delta_palette_at(&delta, 5), Some(explicit[0]));
+    let s6_e = ((Duration::from_millis(100) + LEAD).as_secs_f64() / dur.as_secs_f64()) as f32;
+    assert_entry_close(
+        delta_palette_at(&delta, 6).unwrap(),
+        lerp(a[1], b[1], s6_e),
+        1e-6,
+        "non-overlapping slot 6 keeps fading",
+    );
+    delta.reset();
+
+    // Later frame must NOT overwrite slot 5 with stale fade `b[0]`.
+    phases.frame_sampled(false, t0 + dur, &mut delta);
+    assert_eq!(
+        delta_palette_at(&delta, 5),
+        None,
+        "cancelled slot 5 must not be rewritten by stale fade"
+    );
+    assert_eq!(delta_palette_at(&delta, 6), Some(b[1]));
+    assert!(!phases.wants_frame());
+    delta.reset();
+
+    // Full-range instant cancellation retires immediately after 1 publish.
+    phases
+        .lease()
+        .fade_palette(5, &a, dur, Curve::Linear)
+        .unwrap();
+    assert_eq!(phases.active_animations(), 1);
+    phases.lease().set_palette(5, &b).unwrap();
+    assert_eq!(phases.active_animations(), 0);
+    phases.frame_sampled(false, t0 + dur + Duration::from_millis(20), &mut delta);
+    assert!(!phases.wants_frame());
+}
+
+#[test]
+fn zero_duration_motion_off_calm_overshoot_clamp_and_unsampled_snap() {
+    let mut phases = Phases::new(Config::default(), || {}, ());
+    let mut delta = FrameDelta::with_capacity(CAP);
+    let t0 = Instant::now();
+    let a = [entry([0.1, 0.2, 0.3, 1.0])];
+    let b = [entry([0.8, 0.7, 0.6, 1.0])];
+
+    phases.lease().set_palette(1, &a).unwrap();
+    phases.frame_sampled(false, t0, &mut delta);
+    delta.reset();
+
+    // 1. duration == 0 snaps in 1 pass and retires.
+    phases
+        .lease()
+        .fade_palette(1, &b, Duration::ZERO, Curve::EASE)
+        .unwrap();
+    assert_eq!(phases.active_animations(), 0);
+    assert!(phases.wants_frame());
+    phases.frame_sampled(false, t0, &mut delta);
+    assert_eq!(delta_palette_at(&delta, 1), Some(b[0]));
+    assert!(!phases.wants_frame());
+    delta.reset();
+
+    // 2. MotionMode::Off before registration snaps immediately.
+    phases.set_motion_mode(MotionMode::Off);
+    phases
+        .lease()
+        .fade_palette(1, &a, Duration::from_millis(180), Curve::EASE)
+        .unwrap();
+    assert_eq!(phases.active_animations(), 0);
+    phases.frame_sampled(false, t0, &mut delta);
+    assert_eq!(delta_palette_at(&delta, 1), Some(a[0]));
+    assert!(!phases.wants_frame());
+    delta.reset();
+
+    // 3. MotionMode::Calm allows Decorative palette cross-fade to run smoothly.
+    phases.set_motion_mode(MotionMode::Calm);
+    let dur = Duration::from_millis(180);
+    phases
+        .lease()
+        .fade_palette(1, &b, dur, Curve::Linear)
+        .unwrap();
+    phases.frame_sampled(false, t0, &mut delta);
+    delta.reset();
+    phases.frame_sampled(false, t0 + Duration::from_millis(90), &mut delta);
+    let mid_e = ((Duration::from_millis(90) + LEAD).as_secs_f64() / dur.as_secs_f64()) as f32;
+    assert_entry_close(
+        delta_palette_at(&delta, 1).unwrap(),
+        lerp(a[0], b[0], mid_e),
+        1e-6,
+        "Calm runs decorative fade",
+    );
+    assert!(phases.wants_frame());
+    delta.reset();
+
+    // 4. Runtime switch to MotionMode::Off mid-flight snaps mirror immediately
+    //    and retires (even if flipped back to Full before next frame, M4!).
+    phases.set_motion_mode(MotionMode::Off);
+    assert!(phases.wants_frame());
+    assert_eq!(phases.active_animations(), 0);
+    phases.set_motion_mode(MotionMode::Full);
+    phases.frame_sampled(false, t0 + Duration::from_millis(100), &mut delta);
+    assert_eq!(delta_palette_at(&delta, 1), Some(b[0]));
+    assert!(!phases.wants_frame());
+    delta.reset();
+
+    // 5. M3: an overshooting cubic Bézier (y > 1) is clamped to [0, 1] so
+    //    premultiplied channels never escape [0, alpha].
+    let overshoot = Curve::CubicBezier([0.2, 1.8, 0.8, 1.6]);
+    assert!(overshoot.sample(0.5) > 1.0, "control: curve overshoots 1.0");
+    phases
+        .lease()
+        .fade_palette(1, &[entry([1.0, 1.0, 1.0, 1.0])], dur, overshoot)
+        .unwrap();
+    phases.frame_sampled(false, t0 + Duration::from_secs(1), &mut delta);
+    delta.reset();
+    phases.frame_sampled(
+        false,
+        t0 + Duration::from_secs(1) + Duration::from_millis(90),
+        &mut delta,
+    );
+    let clamped = delta_palette_at(&delta, 1).unwrap();
+    for c in 0..4 {
+        assert!(
+            (0.0..=1.0).contains(&clamped.rgba[c]),
+            "clamped channel {c} out of [0,1]: {clamped:?}"
+        );
+    }
+    delta.reset();
+    phases.frame_sampled(false, t0 + Duration::from_secs(2), &mut delta);
+    delta.reset();
+
+    // 6. Unsampled `Phases::frame()` snaps immediately to exact `to` and retires.
+    phases
+        .lease()
+        .fade_palette(1, &a, dur, Curve::EASE)
+        .unwrap();
+    assert!(phases.wants_frame());
+    let frame = phases.frame(false, &mut delta);
+    assert!(frame.shown);
+    assert_eq!(delta_palette_at(&delta, 1), Some(a[0]));
+    assert!(!phases.wants_frame());
+    assert_eq!(phases.active_animations(), 0);
+    delta.reset();
+
+    // 7. Out-of-range error writes nothing and asks for no frame.
+    assert!(
+        phases
+            .lease()
+            .fade_palette(u16::MAX, &[b[0], a[0]], dur, Curve::EASE)
+            .is_err()
+    );
+    assert!(!phases.wants_frame());
+}
+
+kui_core::state! {
+    struct FadeMsg {
+        fired: Untracked<u32>,
+    }
+}
+
+fn fade_reducer(
+    cx: &mut ActionCx<'_>,
+    st: StateId<FadeMsg>,
+    (first, to): (u16, PaletteEntry),
+    (): (),
+) {
+    cx.fade_palette(first, &[to], Duration::from_millis(100), Curve::Linear)
+        .unwrap();
+    cx.update(st, |s, _| *s.fired.get_mut() += 1);
+}
+
+#[test]
+fn action_cx_and_many_blocks_with_middle_split_allocate_nothing() {
+    let mut phases = Phases::new(Config::default(), || {}, ());
+    let mut delta = FrameDelta::with_capacity(CAP);
+    let t0 = Instant::now();
+    let st = phases.lease().insert_state(|_| FadeMsg {
+        fired: Untracked::new(0),
+    });
+    let from = entry([0.0, 0.2, 0.4, 1.0]);
+    let to = entry([1.0, 0.8, 0.6, 1.0]);
+
+    // Pre-size palette mirror to 512 slots and warm up lazy `PaletteFades`.
+    let init = vec![from; 512];
+    phases.lease().set_palette(0, &init).unwrap();
+    phases.frame_sampled(false, t0, &mut delta);
+    delta.reset();
+
+    let warmup = Action::new(st, (1, to), fade_reducer);
+    phases.lease().fire(&warmup, ());
+    phases.frame_sampled(false, t0 + Duration::from_millis(50), &mut delta);
+    delta.reset();
+    phases.frame_sampled(false, t0 + Duration::from_millis(200), &mut delta);
+    delta.reset();
+    assert!(!phases.wants_frame());
+
+    // S6: start 14 concurrent disjoint ranges (> old INITIAL_SLOTS = 8), perform
+    // a middle split via both `set_palette` and partial `fade_palette`, retarget
+    // via `ActionCx`, step mid-fade, and settle — strictly ZERO heap allocations!
+    let t1 = t0 + Duration::from_secs(1);
+    let action_fwd = Action::new(st, (1, from), fade_reducer);
+    let action_rev = Action::new(st, (1, to), fade_reducer);
+    let block_to = [to; 16];
+    let split_to = [entry([0.5, 0.5, 0.5, 1.0]); 4];
+    let (allocs, ()) = allocations(|| {
+        phases.lease().fire(&action_fwd, ());
+        for idx in 0..14_u16 {
+            let base = 32 + idx * 24;
+            phases
+                .lease()
+                .fade_palette(base, &block_to, Duration::from_millis(180), Curve::EASE)
+                .unwrap();
+        }
+        assert_eq!(phases.active_animations(), 15);
+        phases.frame_sampled(false, t1, &mut delta);
+        delta.reset();
+
+        // Middle-split range 32..48 with an explicit `set_palette` on 36..40,
+        // and middle-split range 56..72 with a partial `fade_palette` on 60..64.
+        phases.lease().set_palette(36, &split_to).unwrap();
+        phases
+            .lease()
+            .fade_palette(60, &split_to, Duration::from_millis(120), Curve::Linear)
+            .unwrap();
+        assert_eq!(phases.active_animations(), 18);
+
+        for ms in [16_u64, 32, 50] {
+            phases.frame_sampled(false, t1 + Duration::from_millis(ms), &mut delta);
+            delta.reset();
+        }
+        phases.lease().fire(&action_rev, ());
+        for ms in [66_u64, 100, 150, 260] {
+            phases.frame_sampled(false, t1 + Duration::from_millis(ms), &mut delta);
+            delta.reset();
+        }
+    });
+    assert_eq!(
+        allocs, 0,
+        "14+ concurrent blocks, middle splits, retarget, and settle must allocate zero bytes"
+    );
+    assert!(!phases.wants_frame());
+    let lease = phases.lease();
+    assert_eq!(*lease.state(st).unwrap().fired.get(&lease), 3);
+
+    // M10: pin exact `size_of::<Phases>()` (no silent struct growth).
+    #[cfg(not(feature = "mutants"))]
+    assert_eq!(
+        std::mem::size_of::<Phases>(),
+        3352,
+        "Phases size must stay pinned at 3352 B"
+    );
+    #[cfg(feature = "mutants")]
+    assert_eq!(
+        std::mem::size_of::<Phases>(),
+        3360,
+        "Phases size under mutants feature must stay pinned at 3360 B"
+    );
+}

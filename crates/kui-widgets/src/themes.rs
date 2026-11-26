@@ -2,7 +2,9 @@
 //! scopes, and the switches between them (ADR-055). The overview is on
 //! [`Themes`], which the crate exports.
 
-use kui_core::anim::MotionMode;
+use std::time::Duration;
+
+use kui_core::anim::{Curve, MotionMode};
 use kui_core::phase::{Action, ActionCx, Lease, Marks, StateId, Untracked};
 use kui_records::{PaletteEntry, PaletteRangeError};
 use kui_types::Color;
@@ -45,6 +47,20 @@ pub trait ThemeWrite: sealed::Sealed {
         first: u16,
         entries: &[PaletteEntry],
     ) -> Result<(), PaletteRangeError>;
+
+    /// Cross-fade palette slots from `first` from the live palette mirror to
+    /// `to` over `duration` using `curve`, as [`Lease::fade_palette`] does.
+    ///
+    /// # Errors
+    ///
+    /// When the slots run past the palette's 2^16.
+    fn fade_palette(
+        &mut self,
+        first: u16,
+        to: &[PaletteEntry],
+        duration: Duration,
+        curve: Curve,
+    ) -> Result<(), PaletteRangeError>;
 }
 
 impl ThemeWrite for Lease<'_> {
@@ -63,6 +79,16 @@ impl ThemeWrite for Lease<'_> {
     ) -> Result<(), PaletteRangeError> {
         Lease::set_palette(self, first, entries)
     }
+
+    fn fade_palette(
+        &mut self,
+        first: u16,
+        to: &[PaletteEntry],
+        duration: Duration,
+        curve: Curve,
+    ) -> Result<(), PaletteRangeError> {
+        Lease::fade_palette(self, first, to, duration, curve)
+    }
 }
 
 impl ThemeWrite for ActionCx<'_> {
@@ -80,6 +106,16 @@ impl ThemeWrite for ActionCx<'_> {
         entries: &[PaletteEntry],
     ) -> Result<(), PaletteRangeError> {
         ActionCx::set_palette(self, first, entries)
+    }
+
+    fn fade_palette(
+        &mut self,
+        first: u16,
+        to: &[PaletteEntry],
+        duration: Duration,
+        curve: Curve,
+    ) -> Result<(), PaletteRangeError> {
+        ActionCx::fade_palette(self, first, to, duration, curve)
     }
 }
 
@@ -132,6 +168,9 @@ struct Registry {
     feel: FeelId,
     /// Dark/light polarity last pushed to mode-following fixed pairs.
     pairs_dark: bool,
+    /// Cross-fade duration for [`Themes::set_scheme`] / [`Themes::set_palette`]
+    /// (default [`Duration::ZERO`] for instant switches).
+    crossfade: Duration,
     /// The root's scope first.
     scopes: Vec<Scoped>,
     fixed: Vec<Fixed>,
@@ -355,6 +394,10 @@ pub struct Themes {
 }
 
 impl Themes {
+    /// Standard 180 ms scheme and palette cross-fade duration (`Curve::EASE`,
+    /// matching the prototype's `180ms ease` transition).
+    pub const SCHEME_FADE: Duration = Duration::from_millis(180);
+
     /// Install `theme` ([`Theme::install`]).
     pub(crate) fn install(theme: &Theme, lease: &mut Lease<'_>) -> Self {
         assert_fits(theme.feel());
@@ -376,6 +419,7 @@ impl Themes {
             palette: PaletteId::INSTALLED,
             feel: FeelId::INSTALLED,
             pairs_dark: scheme.is_dark(),
+            crossfade: Duration::ZERO,
             scopes: vec![Scoped {
                 id: root,
                 feel: None,
@@ -502,67 +546,141 @@ impl Themes {
         lease.motion_mode()
     }
 
-    /// Hold scheme `scheme`: write the ambient chrome and accent blocks,
-    /// each fixed accent block solved under the window's scheme, and (when
-    /// [`Scheme::is_dark`] flips) each mode-following chrome and accent pair
-    /// ([`Self::fixed_chrome_pair`], [`Self::fixed_accent_pair`]). No record
-    /// is written again and no lane runs; the window's clear colour follows
-    /// once the renderer takes it from the `Bg` slot. Returns whether it
-    /// changed anything: false for the scheme held, an id not registered, or
-    /// when the window's themes were removed (as for each switch).
+    /// Configured cross-fade duration for [`Self::set_scheme`],
+    /// [`Self::set_palette`], [`Self::scheme_action`], and
+    /// [`Self::palette_action`] (default [`Duration::ZERO`]).
+    ///
+    /// # Panics
+    ///
+    /// When the window's themes were removed.
+    pub fn crossfade(self, lease: &Lease<'_>) -> Duration {
+        self.read(lease).crossfade
+    }
+
+    /// Configure the cross-fade duration for subsequent [`Self::set_scheme`],
+    /// [`Self::set_palette`], [`Self::scheme_action`], and
+    /// [`Self::palette_action`] switches (e.g. [`Self::SCHEME_FADE`]). Pass
+    /// [`Duration::ZERO`] for instant 1-frame switches.
+    ///
+    /// # Panics
+    ///
+    /// When the window's themes were removed.
+    pub fn set_crossfade(self, w: &mut impl ThemeWrite, duration: Duration) {
+        self.with(w, |reg| {
+            reg.crossfade = duration;
+        });
+    }
+
+    /// Hold scheme `scheme`: write (or, when [`Self::crossfade`] is non-zero,
+    /// cross-fade in linear premultiplied RGBA using [`Curve::EASE`]) the
+    /// ambient chrome and accent blocks, each fixed accent block solved under
+    /// the window's scheme, and (when [`Scheme::is_dark`] flips) each
+    /// mode-following chrome and accent pair ([`Self::fixed_chrome_pair`],
+    /// [`Self::fixed_accent_pair`]). No record is written again and no lane
+    /// runs; the window's clear colour follows once the renderer takes it from
+    /// the `Bg` slot. Returns whether it changed anything: false for the scheme
+    /// held, an id not registered, or when the window's themes were removed
+    /// (as for each switch).
     pub fn set_scheme(self, w: &mut impl ThemeWrite, scheme: SchemeId) -> bool {
-        let Some((chrome, accent)) = self.try_with(w, |reg| {
+        self.apply_scheme(w, scheme, None)
+    }
+
+    /// Switch to scheme `scheme` with an explicit linear premultiplied
+    /// cross-fade over `duration` using [`Curve::EASE`]. A zero `duration`
+    /// performs an instant switch. Returns whether it changed anything.
+    pub fn switch_scheme_over(
+        self,
+        w: &mut impl ThemeWrite,
+        scheme: SchemeId,
+        duration: Duration,
+    ) -> bool {
+        self.apply_scheme(w, scheme, Some(duration))
+    }
+
+    fn apply_scheme(
+        self,
+        w: &mut impl ThemeWrite,
+        scheme: SchemeId,
+        duration_override: Option<Duration>,
+    ) -> bool {
+        let Some((chrome, accent, duration)) = self.try_with(w, |reg| {
             if usize::from(scheme.0) >= reg.schemes.len() || reg.scheme == scheme {
                 return None;
             }
+            let duration = duration_override.unwrap_or(reg.crossfade);
             reg.scheme = scheme;
             Some((
                 reg.scheme().entries(),
                 reg.accent_entries(None, AccentUnder::Window),
+                duration,
             ))
         }) else {
             return false;
         };
-        write(w, ChromeBlock::AMBIENT.base(), &chrome);
-        write(w, AccentBlock::AMBIENT.base(), &accent);
-        self.rewrite_following(w, Axis::Scheme);
+        write_or_fade(w, ChromeBlock::AMBIENT.base(), &chrome, duration);
+        write_or_fade(w, AccentBlock::AMBIENT.base(), &accent, duration);
+        self.rewrite_following(w, Axis::Scheme, duration);
         true
     }
 
-    /// Hold palette `palette`: write the ambient accent block and each
-    /// fixed accent block in the window's palette again, as
-    /// [`Self::set_scheme`] writes. Returns whether it changed anything.
+    /// Hold palette `palette`: write (or, when [`Self::crossfade`] is non-zero,
+    /// cross-fade in linear premultiplied RGBA using [`Curve::EASE`]) the
+    /// ambient accent block and each fixed accent block in the window's palette
+    /// again, as [`Self::set_scheme`] writes. Returns whether it changed
+    /// anything.
     pub fn set_palette(self, w: &mut impl ThemeWrite, palette: PaletteId) -> bool {
-        let Some(accent) = self.try_with(w, |reg| {
+        self.apply_palette(w, palette, None)
+    }
+
+    /// Switch to palette `palette` with an explicit linear premultiplied
+    /// cross-fade over `duration` using [`Curve::EASE`]. A zero `duration`
+    /// performs an instant switch. Returns whether it changed anything.
+    pub fn switch_palette_over(
+        self,
+        w: &mut impl ThemeWrite,
+        palette: PaletteId,
+        duration: Duration,
+    ) -> bool {
+        self.apply_palette(w, palette, Some(duration))
+    }
+
+    fn apply_palette(
+        self,
+        w: &mut impl ThemeWrite,
+        palette: PaletteId,
+        duration_override: Option<Duration>,
+    ) -> bool {
+        let Some((accent, duration)) = self.try_with(w, |reg| {
             if usize::from(palette.0) >= reg.palettes.len() || reg.palette == palette {
                 return None;
             }
+            let duration = duration_override.unwrap_or(reg.crossfade);
             reg.palette = palette;
-            Some(reg.accent_entries(None, AccentUnder::Window))
+            Some((reg.accent_entries(None, AccentUnder::Window), duration))
         }) else {
             return false;
         };
-        write(w, AccentBlock::AMBIENT.base(), &accent);
-        self.rewrite_following(w, Axis::Palette);
+        write_or_fade(w, AccentBlock::AMBIENT.base(), &accent, duration);
+        self.rewrite_following(w, Axis::Palette, duration);
         true
     }
 
-    /// Write each fixed block that follows the window's `axis`: computes exact
-    /// bitmasks in one registry pass, exits immediately when empty, and reads
-    /// each affected block once.
-    fn rewrite_following(self, w: &mut impl ThemeWrite, axis: Axis) {
+    /// Write (or cross-fade when `duration` is non-zero) each fixed block that
+    /// follows the window's `axis`: computes exact bitmasks in one registry
+    /// pass, exits immediately when empty, and reads each affected block once.
+    fn rewrite_following(self, w: &mut impl ThemeWrite, axis: Axis, duration: Duration) {
         let (mut chrome_mask, mut accent_mask) = self.with(w, |reg| reg.following_masks(axis));
         while chrome_mask != 0 {
             let i = chrome_mask.trailing_zeros() as usize;
             chrome_mask &= chrome_mask - 1;
             let (block, entries) = self.with(w, |reg| reg.chrome_pair_write(i));
-            write(w, block.base(), &entries);
+            write_or_fade(w, block.base(), &entries, duration);
         }
         while accent_mask != 0 {
             let i = accent_mask.trailing_zeros() as usize;
             accent_mask &= accent_mask - 1;
             let (block, entries) = self.with(w, |reg| reg.accent_block_write(i));
-            write(w, block.base(), &entries);
+            write_or_fade(w, block.base(), &entries, duration);
         }
     }
 
@@ -932,6 +1050,26 @@ fn assert_fits(feel: &Feel) {
 /// Write `entries` into the slots from `base`.
 fn write(w: &mut impl ThemeWrite, base: u16, entries: &[PaletteEntry]) {
     w.write_palette(base, entries)
+        .expect("a theme block fits below the app's slots");
+}
+
+/// Write `entries` immediately when `duration` is zero, or start a linear
+/// premultiplied cross-fade over `duration` using [`Curve::EASE`].
+#[inline]
+fn write_or_fade(w: &mut impl ThemeWrite, base: u16, entries: &[PaletteEntry], duration: Duration) {
+    if duration.is_zero() {
+        write(w, base, entries);
+    } else {
+        fade(w, base, entries, duration);
+    }
+}
+
+/// Cross-fade slots from `base` from the live palette mirror to `to` over
+/// `duration` using [`Curve::EASE`].
+#[cold]
+#[inline(never)]
+fn fade(w: &mut impl ThemeWrite, base: u16, to: &[PaletteEntry], duration: Duration) {
+    w.fade_palette(base, to, duration, Curve::EASE)
         .expect("a theme block fits below the app's slots");
 }
 

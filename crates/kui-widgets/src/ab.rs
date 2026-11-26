@@ -732,3 +732,198 @@ impl ScrollKeysLoad {
         assert!(delta.segments().is_empty(), "0 segment writes on scroll");
     }
 }
+
+/// Which `WT2` scheme cross-fade bench row [`SchemeFadeLoad`] measures (`S5`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SchemeFadeStep {
+    /// `widgets/scheme_fade_start_1k`: flips dark <-> light scheme (`180 ms`
+    /// `SCHEME_FADE`) across ambient chrome/accent + 3 following fixed blocks
+    /// (5 concurrent fades, 199 slots) and steps its first sampled frame.
+    Start,
+    /// `widgets/scheme_fade_frame_1k`: one mid-flight sampled frame advancing
+    /// those 5 concurrent fading blocks (199 slots) with 0 node visits, 0
+    /// segment writes, and 0 heap allocations.
+    Frame,
+}
+
+/// `widgets/scheme_fade_{start,frame}_1k` (`WT2 S5`): 1,000-key scheme fade load.
+///
+/// Mounts ambient chrome/accent plus 3 scheme-following fixed blocks
+/// (`fixed_chrome_pair`, `fixed_accent_pair`, and scheme-following
+/// `fixed_accent` = 5 active fading blocks, 199 slots total).
+pub struct SchemeFadeLoad {
+    phases: Phases,
+    themes: Themes,
+    light_scheme: SchemeId,
+    step_kind: SchemeFadeStep,
+    delta: FrameDelta,
+    now: Instant,
+    bg: PaletteEntry,
+    flipped: bool,
+    step: u32,
+}
+
+impl SchemeFadeLoad {
+    const FADE_BLOCKS: usize = 5;
+
+    /// Mount the 1,000-key board on `theme`, register `other_scheme` as a
+    /// light-polarity counterpart plus 3 scheme-following fixed blocks, and
+    /// warm up one full cross-fade cycle so steady frames allocate zero bytes.
+    #[must_use]
+    pub fn with_theme(step_kind: SchemeFadeStep, theme: Theme, other_scheme: Scheme) -> Self {
+        let config = Config {
+            nodes: 2 * KEYS,
+            rows: 3 * KEYS + 64,
+            ..Config::default()
+        };
+        let mut unrooted = Phases::unrooted(config, || {}, |_| {});
+        unrooted.set_viewport(VIEW.0, VIEW.1, 1.0);
+        let light = other_scheme
+            .derive("bench fade light")
+            .with_dark(false)
+            .with(Token::Bg, Srgb::hex(0xf0_ee_e8))
+            .with(Token::Bay, Srgb::hex(0xe4_e1_d9));
+        let pair_dark = theme
+            .scheme()
+            .derive("bench pair dark")
+            .with(Token::Bg, Srgb::hex(0x18_1c_24));
+        let pair_light = light
+            .derive("bench pair light")
+            .with(Token::Bg, Srgb::hex(0xe8_e5_de));
+        let alt_pal = theme
+            .palette()
+            .derive("bench alt")
+            .with(Token::Accent, Srgb::hex(0x00_99_88));
+
+        let (themes, light_scheme) = {
+            let mut lease = unrooted.lease();
+            let themes = theme.install(&mut lease);
+            let light_id = themes.add_scheme(&mut lease, light);
+            let pd = themes.add_scheme(&mut lease, pair_dark);
+            let pl = themes.add_scheme(&mut lease, pair_light);
+            let ap = themes.add_palette(&mut lease, alt_pal);
+            let _ = themes
+                .fixed_chrome_pair(&mut lease, pd, pl)
+                .expect("pair chrome fits");
+            let _ = themes
+                .fixed_accent_pair(&mut lease, None, pd, pl)
+                .expect("pair accent fits");
+            let _ = themes
+                .fixed_accent(&mut lease, Some(ap), None)
+                .expect("scheme-following accent fits");
+            let dur = match step_kind {
+                SchemeFadeStep::Start => Themes::SCHEME_FADE,
+                SchemeFadeStep::Frame => Duration::from_millis(600),
+            };
+            themes.set_crossfade(&mut lease, dur);
+            (themes, light_id)
+        };
+
+        let mut phases = unrooted.root(themes.root(Board));
+        let mut delta = FrameDelta::with_capacity(DeltaCapacity::STARTING);
+        let mut now = Instant::now();
+        phases.frame_sampled(true, now, &mut delta);
+        delta.reset();
+
+        // Warm up one complete dark -> light -> dark cycle so the lazy
+        // `PaletteFades` buffer is allocated before timed rounds begin.
+        for target in [light_scheme, SchemeId::INSTALLED] {
+            assert!(themes.set_scheme(&mut phases.lease(), target));
+            now += Duration::from_millis(16);
+            phases.frame_sampled(false, now, &mut delta);
+            delta.reset();
+            now += Duration::from_secs(1);
+            phases.frame_sampled(false, now, &mut delta);
+            delta.reset();
+        }
+        assert!(!phases.wants_frame(), "warmup fade settled");
+
+        let mut load = Self {
+            phases,
+            themes,
+            light_scheme,
+            step_kind,
+            delta,
+            now,
+            bg: theme.scheme().entries()[Token::Bg as usize],
+            flipped: false,
+            step: 0,
+        };
+        if step_kind == SchemeFadeStep::Frame {
+            load.arm_mid_fade();
+        }
+        load
+    }
+
+    fn arm_mid_fade(&mut self) {
+        self.flipped = !self.flipped;
+        let target = if self.flipped {
+            self.light_scheme
+        } else {
+            SchemeId::INSTALLED
+        };
+        assert!(self.themes.set_scheme(&mut self.phases.lease(), target));
+        self.now += Duration::from_millis(16);
+        self.phases.frame_sampled(false, self.now, &mut self.delta);
+        self.delta.reset();
+        assert_eq!(
+            self.phases.active_animations(),
+            Self::FADE_BLOCKS,
+            "all 5 scheme-following blocks fading"
+        );
+        self.step = 0;
+    }
+
+    /// Run one measured frame (`Start`: scheme switch + first sampled frame;
+    /// `Frame`: one mid-flight sampled interpolation frame).
+    ///
+    /// # Panics
+    ///
+    /// When any node runs, any segment is written, fewer than 5 fades stay
+    /// active, or `Token::Bg` fails to advance.
+    #[inline]
+    pub fn frame(&mut self) -> u64 {
+        let before = self.phases.visits();
+        match self.step_kind {
+            SchemeFadeStep::Start => {
+                self.flipped = !self.flipped;
+                let target = if self.flipped {
+                    self.light_scheme
+                } else {
+                    SchemeId::INSTALLED
+                };
+                assert!(
+                    self.themes.set_scheme(&mut self.phases.lease(), target),
+                    "every start frame flips scheme"
+                );
+                self.now += Duration::from_millis(16);
+            }
+            SchemeFadeStep::Frame => {
+                if self.step >= 5_000 {
+                    self.arm_mid_fade();
+                }
+                self.step += 1;
+                self.now += Duration::from_micros(100);
+            }
+        }
+        self.phases.frame_sampled(false, self.now, &mut self.delta);
+        let visits = self.phases.visits().since(before);
+        assert_eq!(visits.nodes_visited(), 0, "palette fade visits 0 nodes");
+        assert!(
+            self.delta.segments().is_empty(),
+            "palette fade writes 0 segments"
+        );
+        assert_eq!(
+            self.phases.active_animations(),
+            Self::FADE_BLOCKS,
+            "5 fading blocks active"
+        );
+        let writes = self.delta.palette_writes();
+        assert!(!writes.is_empty(), "palette fade publishes dirty slots");
+        let bg = self.delta.palette_entries(&writes[0])[Token::Bg as usize];
+        assert_ne!(bg, self.bg, "Token::Bg advances every fading frame");
+        self.bg = bg;
+        self.delta.reset();
+        fold(visits)
+    }
+}
