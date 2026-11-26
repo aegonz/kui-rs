@@ -1534,6 +1534,51 @@ impl PaintCx<'_> {
         self.scratch.push(&quad);
     }
 
+    /// Fill `rect` (rounded by `radii`) with a CSS linear gradient from `from`
+    /// to `to` at `angle_deg` degrees (`0` pointing up, clockwise). Edges snap
+    /// as [`Self::fill_rrect`]'s do, and square snapped gradient strips stay on
+    /// the renderer's exact-run path.
+    #[inline]
+    pub fn fill_rrect_gradient(
+        &mut self,
+        rect: [f32; 4],
+        radii: CornerRadii,
+        from: Paint,
+        to: Paint,
+        angle_deg: f32,
+    ) {
+        let quad = QuadRec::new(self.at(rect), from, self.row)
+            .with_corner_radii(radii)
+            .with_gradient(to, angle_deg)
+            .with_common_flags(flags::SNAP);
+        self.scratch.push(&quad);
+    }
+
+    /// [`Self::fill_rrect_gradient`] with an inset `border`, in one record. A
+    /// border whose width is not above 0 is left out, matching
+    /// [`Self::fill_rrect_bordered`].
+    #[inline]
+    pub fn fill_rrect_gradient_bordered(
+        &mut self,
+        rect: [f32; 4],
+        radii: CornerRadii,
+        from: Paint,
+        to: Paint,
+        angle_deg: f32,
+        border: Border,
+    ) {
+        let quad = QuadRec::new(self.at(rect), from, self.row)
+            .with_corner_radii(radii)
+            .with_gradient(to, angle_deg)
+            .with_common_flags(flags::SNAP);
+        let quad = if border.width > 0.0 {
+            quad.with_border(border.paint, border.width)
+        } else {
+            quad
+        };
+        self.scratch.push(&quad);
+    }
+
     /// Draw only `border`, inside the edge of `rect` rounded by `radii`:
     /// one record, a bordered fill whose fill is [`Paint::CLEAR`], snapped
     /// as [`Self::fill_rrect_bordered`]'s. A border whose width is not
@@ -1588,6 +1633,34 @@ impl PaintCx<'_> {
             self.row,
         )
         .with_corner_radii(radii);
+        self.scratch.push(&quad);
+    }
+
+    /// Cast an inset `shadow` strictly inside `rect`, rounded by `radii` (in
+    /// points): shifted by `shadow.offset`, thickened inward by `shadow.spread`,
+    /// and blurred by `shadow.sigma` (`<= 0` or NaN records `0`, drawing a
+    /// crisp directional bevel catchlight). Its outer clip rect snaps to
+    /// device pixels like [`Self::fill_rrect`] so it aligns cleanly inside a
+    /// snapped face without half-pixel seams.
+    #[inline]
+    pub fn inset_shadow(&mut self, rect: [f32; 4], radii: CornerRadii, shadow: Shadow) {
+        let norm_zero = |v: f32| if v == 0.0 { 0.0 } else { v };
+        let offset = [norm_zero(shadow.offset[0]), norm_zero(shadow.offset[1])];
+        let sigma = if shadow.sigma > 0.0 {
+            shadow.sigma
+        } else {
+            0.0
+        };
+        let quad = QuadRec::inset_shadow(
+            self.at(rect),
+            shadow.paint,
+            offset,
+            sigma,
+            norm_zero(shadow.spread),
+            self.row,
+        )
+        .with_corner_radii(radii)
+        .with_common_flags(flags::SNAP);
         self.scratch.push(&quad);
     }
 

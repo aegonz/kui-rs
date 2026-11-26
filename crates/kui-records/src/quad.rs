@@ -1,5 +1,5 @@
-//! The quad record: a rounded rect with a fill and an optional inset
-//! border, or a blurred shadow box.
+//! The quad record: a rounded rect with a solid or gradient fill and an
+//! optional inset border, an outer blurred shadow box, or an inset shadow.
 
 use std::mem::offset_of;
 
@@ -16,16 +16,16 @@ use crate::{f16, flags};
 /// |---|---|---|
 /// | 0 | `rect` | x0, y0, x1, y1 in the local units of the record's row |
 /// | 16 | `radii` | four f16 corner radii: `[0]` = tl, tr; `[1]` = br, bl (low half first) |
-/// | 24 | `fill` | colour word 0 |
+/// | 24 | `fill` | colour word 0 (start colour under [`flags::QUAD_GRADIENT`]) |
 /// | 28 | `border` | colour word 1 |
-/// | 32 | `border_w` | border width in local units, or device px under `PIXEL_FIXED`; 0 is no border. Inset shadow (variant 2, reserved): the offset x and y as two f16 (x low), once the word is retyped to `u32` bits; no writer packs into it yet |
-/// | 36 | `aux` | rect: 0, or under [`flags::QUAD_GRADIENT`] (reserved) the end colour word. Shadow and inset shadow: sigma and spread as two f16 (sigma low) |
+/// | 32 | `border_bits` | rect (variant 0): border width as `f32::to_bits` in local units, or device px under `PIXEL_FIXED` (`0` is no border). Inset shadow (variant 2): offset x and y as two f16 (x low) |
+/// | 36 | `aux` | rect: 0, or under [`flags::QUAD_GRADIENT`] the end colour word. Shadow and inset shadow: sigma and spread as two f16 (sigma low) |
 /// | 40 | `row` | resolved-row index |
-/// | 44 | `flags` | common bits; bits 8-9 the [`QuadVariant`]; bit 10 [`flags::QUAD_AUX_LITERAL`] and bit 11 [`flags::QUAD_GRADIENT`] (reserved); bits 16-25 the gradient angle (reserved) |
+/// | 44 | `flags` | common bits; bits 8-9 the [`QuadVariant`]; bit 10 [`flags::QUAD_AUX_LITERAL`] and bit 11 [`flags::QUAD_GRADIENT`]; bits 16-25 the gradient angle |
 ///
 /// The colour words and the flags are private: they change only through
-/// the constructors and setters, which keep each `LITn` flag in step with
-/// its word and never set a reserved bit.
+/// the constructors and setters, which keep each `LITn` / `QUAD_AUX_LITERAL`
+/// flag in step with its word and never set a reserved bit.
 ///
 /// How the renderer reads it:
 /// - The rect maps through the row: under a row that shears it is a
@@ -42,36 +42,36 @@ use crate::{f16, flags};
 ///   least 1 px on each axis it spans: a hairline under a pixel draws the
 ///   pixel its centre lies in. `SNAP` applies only under a row of
 ///   whole quarter turns; under any other turn the rect draws unsnapped.
-/// - A shadow's spread grows the rect and its non-zero radii; its sigma and
-///   spread scale as the border does and are lengths along the columns
-///   too. Under a row that shears it is the row's image of the shape
-///   blurred in the frame of the row's unit columns, and it draws only
-///   inside the box its footprint holds: a `PIXEL_FIXED` one's footprint
-///   pads by its reach times the square root of 2, which holds any turn,
-///   so under shear its acute corners, which reach up to twice as far, are
-///   cut.
+/// - **Gradient ([`flags::QUAD_GRADIENT`] on variant 0):** `fill` is the
+///   start colour and `aux` the end colour, a literal sRGB8 colour under
+///   [`flags::QUAD_AUX_LITERAL`] and a palette word otherwise. The angle is
+///   flags bits 16-25 ([`flags::QUAD_GRADIENT_ANGLE_MASK`]): `n` in
+///   `0..1024` is `n/1024` of a full turn measured as CSS measures a linear
+///   gradient's angle (`0` points up, clockwise), so `45°`, `90°`, `135°`
+///   and `180°` are exact. Square snapped gradient strips stay on the
+///   exact-run path. Every gradient is dithered by 1 sRGB LSB in the
+///   fragment shader.
+/// - **Outer shadow (variant 1):** spread grows the rect and its non-zero
+///   radii; sigma and spread scale as the border does and are lengths along
+///   the columns too. Under a row that shears it is the row's image of the
+///   shape blurred in the frame of the row's unit columns, and it draws
+///   only inside the box its footprint holds: a `PIXEL_FIXED` one's
+///   footprint pads by its reach times the square root of 2, which holds
+///   any turn, so under shear its acute corners, which reach up to twice as
+///   far, are cut.
+/// - **Inset shadow (variant 2):** cast strictly inside the rounded rect
+///   (never grows its footprint), offset by `border_bits`'s two f16
+///   (`dx` low, `dy` high), with `sigma` and `spread` in `aux` as the outer
+///   shadow has them. Positive `spread` shrinks the inner cutout (thickening
+///   the shadow inward). `sigma == 0` draws a crisp directional bevel
+///   catchlight. Storing the packed f16 pair in a `u32` field preserves
+///   bitwise equality and prevents FTZ/NaN corruption when `dy == 0`
+///   ([`crate::f16`]). The fragment shader skips the untouched interior
+///   outside the shadow's reach.
 ///
-/// Reserved meanings, drawn by no renderer yet and set by no constructor
-/// here, so no record carries them today:
-/// - **Variant 2, the inset shadow:** the shadow cast inside the rounded
-///   rect, offset by `border_w`'s two f16 (x low), with sigma and spread in
-///   `aux` as the outer shadow has them. Sigma 0 draws the 1 px directional
-///   bevel catchlight. Building it retypes `border_w` to `u32` bits (the
-///   plain border then reads them as f32), as a packed f16 pair never goes
-///   in an `f32` field ([`crate::f16`]).
+/// Reserved meaning, drawn by no renderer yet:
 /// - **Variant 3, the arc:** reserved for arcs (rings, gauges,
 ///   hold-to-actuate, reticles). Its encoding is not chosen yet.
-/// - **The gradient, a flag on variant 0** ([`flags::QUAD_GRADIENT`]), so
-///   a square snapped gradient strip stays on the exact-run path. The fill
-///   word is the start colour and `aux` the end colour, a literal sRGB8
-///   colour under [`flags::QUAD_AUX_LITERAL`] and a palette word otherwise.
-///   The angle is flags bits 16-25 ([`flags::QUAD_GRADIENT_ANGLE_MASK`]):
-///   n in 0..1024 is n/1024 of a full turn, measured as CSS measures a
-///   linear gradient's angle (0 points up, clockwise), so 45°, 90° and
-///   135° are exact. Every gradient is dithered by 1 LSB.
-/// - **Shadow early-outs:** the renderer skips the hollow part of an outer
-///   shadow and the untouched interior of an inset one. They are shader
-///   work and add no record field.
 #[repr(C, align(16))]
 #[derive(Debug, Clone, Copy, PartialEq, Default, Pod, Zeroable)]
 pub struct QuadRec {
@@ -82,14 +82,15 @@ pub struct QuadRec {
     pub radii: [u32; 2],
     pub(crate) fill: Paint32,
     pub(crate) border: Paint32,
-    /// The border width; 0 is no border. The border is inset, so it never
-    /// grows the quad's footprint. The reserved inset shadow will hold its
-    /// offset here as two f16 once the word is retyped to `u32` bits; no
-    /// writer packs into it yet.
-    pub border_w: f32,
-    /// Rect variant: 0, or a gradient's end colour word (reserved).
-    /// Shadow variant (and the reserved inset shadow): sigma (low) and
-    /// spread as f16.
+    /// Variant 0 (rect): border width as `f32::to_bits` (`0` is no border;
+    /// read via [`Self::border_width`]). The border is inset, so it never
+    /// grows the quad's footprint.
+    /// Variant 2 (inset shadow): offset `(dx, dy)` packed as two f16
+    /// (`dx` low; read via [`Self::inset_offset`]).
+    pub border_bits: u32,
+    /// Rect variant: 0, or a gradient's end colour word under
+    /// [`flags::QUAD_GRADIENT`].
+    /// Shadow and inset shadow variants: sigma (low) and spread as f16.
     pub aux: u32,
     /// The resolved-row index.
     pub(crate) row: u32,
@@ -102,7 +103,7 @@ const _: () = {
     assert!(offset_of!(QuadRec, radii) == 16);
     assert!(offset_of!(QuadRec, fill) == 24);
     assert!(offset_of!(QuadRec, border) == 28);
-    assert!(offset_of!(QuadRec, border_w) == 32);
+    assert!(offset_of!(QuadRec, border_bits) == 32);
     assert!(offset_of!(QuadRec, aux) == 36);
     assert!(offset_of!(QuadRec, row) == 40);
     assert!(offset_of!(QuadRec, flags) == 44);
@@ -110,16 +111,30 @@ const _: () = {
 
 /// What a quad draws, in its flag bits 8-9.
 ///
-/// Values 2 and 3 are reserved: 2 for the inset shadow and 3 for the arc,
-/// which [`QuadRec`]'s doc describes. [`QuadRec::variant`] reads both as
-/// `None` until a renderer draws them.
+/// Value 3 is reserved for the arc. [`QuadRec::variant`] reads it as `None`
+/// until a renderer draws it.
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum QuadVariant {
-    /// A rounded rect with a fill and an optional border.
+    /// A rounded rect with a solid or gradient fill and an optional border.
     Rect = 0,
-    /// An analytically blurred rounded box: `aux` holds sigma and spread.
+    /// An analytically blurred outer shadow box: `aux` holds sigma and spread.
     Shadow = 1,
+    /// An inset shadow clipped inside the rounded rect: `border_bits` holds
+    /// `(dx, dy)` as two f16 and `aux` holds `(sigma, spread)` as two f16.
+    InsetShadow = 2,
+}
+
+/// Encode a CSS linear-gradient angle in degrees (`0` up, clockwise) into the
+/// 10-bit `0..1024` turn representation.
+///
+/// Matches [`flags::QUAD_GRADIENT_ANGLE_MASK`]. Non-finite values encode as `0`.
+pub fn encode_gradient_angle(angle_deg: f32) -> u16 {
+    if !angle_deg.is_finite() {
+        return 0;
+    }
+    let norm = angle_deg.rem_euclid(360.0);
+    ((norm * (1024.0 / 360.0)).round() as u32 & 0x3FF) as u16
 }
 
 impl QuadRec {
@@ -130,7 +145,7 @@ impl QuadRec {
             radii: [0, 0],
             fill: fill.word(),
             border: Paint32::palette(0, 0),
-            border_w: 0.0,
+            border_bits: 0,
             aux: 0,
             row: row.get(),
             flags: fill.apply_flag(0, 0),
@@ -151,8 +166,8 @@ impl QuadRec {
         )
     }
 
-    /// A shadow box over `rect`, blurred by `sigma` and grown by `spread`
-    /// (local units, or device px under `PIXEL_FIXED`).
+    /// An outer shadow box over `rect`, blurred by `sigma` and grown by
+    /// `spread` (local units, or device px under `PIXEL_FIXED`).
     pub const fn shadow(
         rect: [f32; 4],
         color: Paint,
@@ -163,6 +178,25 @@ impl QuadRec {
         let mut quad = Self::new(rect, color, row);
         quad.aux = f16::pack2(sigma, spread);
         quad.flags |= (QuadVariant::Shadow as u32) << flags::QUAD_VARIANT_SHIFT;
+        quad
+    }
+
+    /// An inset shadow clipped inside `rect`, shifted by `offset` (`[dx, dy]`),
+    /// blurred by `sigma` (`0.0` draws a crisp directional bevel catchlight),
+    /// and thickened inward by `spread` (local units, or device px under
+    /// `PIXEL_FIXED`).
+    pub const fn inset_shadow(
+        rect: [f32; 4],
+        color: Paint,
+        offset: [f32; 2],
+        sigma: f32,
+        spread: f32,
+        row: RowIndex,
+    ) -> Self {
+        let mut quad = Self::new(rect, color, row);
+        quad.border_bits = f16::pack2(offset[0], offset[1]);
+        quad.aux = f16::pack2(sigma, spread);
+        quad.flags |= (QuadVariant::InsetShadow as u32) << flags::QUAD_VARIANT_SHIFT;
         quad
     }
 
@@ -193,9 +227,32 @@ impl QuadRec {
     /// The same quad with an inset border of `width` in `color`.
     pub const fn with_border(mut self, color: Paint, width: f32) -> Self {
         self.border = color.word();
-        self.border_w = width;
+        self.border_bits = width.to_bits();
         self.flags = color.apply_flag(self.flags, 1);
         self
+    }
+
+    /// The same variant-0 rect filled with a CSS linear gradient from its
+    /// `fill` colour to `end` at `angle_1024 / 1024` of a full turn
+    /// (`0` points up, clockwise).
+    pub const fn with_gradient_turn(mut self, end: Paint, angle_1024: u16) -> Self {
+        self.aux = end.word().bits();
+        let angle_bits = ((angle_1024 as u32) & 0x3FF) << flags::QUAD_GRADIENT_ANGLE_SHIFT;
+        let cleared = self.flags & !(flags::QUAD_AUX_LITERAL | flags::QUAD_GRADIENT_ANGLE_MASK);
+        let lit = if end.is_literal() {
+            flags::QUAD_AUX_LITERAL
+        } else {
+            0
+        };
+        self.flags = cleared | flags::QUAD_GRADIENT | lit | angle_bits;
+        self
+    }
+
+    /// The same variant-0 rect filled with a CSS linear gradient from its
+    /// `fill` colour to `end` at `angle_deg` degrees (`0` points up,
+    /// clockwise).
+    pub fn with_gradient(self, end: Paint, angle_deg: f32) -> Self {
+        self.with_gradient_turn(end, encode_gradient_angle(angle_deg))
     }
 
     /// The same quad with the common `bits` added; only
@@ -215,6 +272,27 @@ impl QuadRec {
         self.border
     }
 
+    /// The border width decoded from `border_bits` (meaningful for
+    /// [`QuadVariant::Rect`]).
+    pub const fn border_width(&self) -> f32 {
+        f32::from_bits(self.border_bits)
+    }
+
+    /// The inset shadow's `(dx, dy)` offset unpacked from `border_bits`
+    /// (meaningful for [`QuadVariant::InsetShadow`]).
+    pub const fn inset_offset(&self) -> [f32; 2] {
+        [
+            f16::to_f32(self.border_bits as u16),
+            f16::to_f32((self.border_bits >> 16) as u16),
+        ]
+    }
+
+    /// The shadow's `(sigma, spread)` unpacked from `aux` (meaningful for
+    /// [`QuadVariant::Shadow`] and [`QuadVariant::InsetShadow`]).
+    pub const fn shadow_params(&self) -> (f32, f32) {
+        f16::unpack2(self.aux)
+    }
+
     /// The flags word.
     pub const fn flags(&self) -> u32 {
         self.flags
@@ -230,6 +308,30 @@ impl QuadRec {
         self.border.decode(self.flags & flags::LIT1 != 0)
     }
 
+    /// Whether this record is a variant-0 rect with a linear gradient fill.
+    pub const fn is_gradient(&self) -> bool {
+        (self.flags & flags::QUAD_VARIANT_MASK) == 0 && (self.flags & flags::QUAD_GRADIENT) != 0
+    }
+
+    /// The gradient's end colour as paint chose it (`None` when not a
+    /// gradient or for a malformed palette word).
+    pub const fn gradient_end_paint(&self) -> Option<Paint> {
+        if !self.is_gradient() {
+            return None;
+        }
+        Paint32::from_bits(self.aux).decode(self.flags & flags::QUAD_AUX_LITERAL != 0)
+    }
+
+    /// The gradient's angle in 1024ths of a full turn (`0..1024`).
+    pub const fn gradient_angle_turn(&self) -> u16 {
+        ((self.flags & flags::QUAD_GRADIENT_ANGLE_MASK) >> flags::QUAD_GRADIENT_ANGLE_SHIFT) as u16
+    }
+
+    /// The gradient's angle in radians (CSS convention: `0` up, clockwise).
+    pub fn gradient_angle_rad(&self) -> f32 {
+        f32::from(self.gradient_angle_turn()) * (std::f32::consts::TAU / 1024.0)
+    }
+
     /// The corner radii as f32: tl, tr, br, bl.
     pub const fn radii_f32(&self) -> [f32; 4] {
         let (tl, tr) = f16::unpack2(self.radii[0]);
@@ -242,6 +344,7 @@ impl QuadRec {
         match (self.flags & flags::QUAD_VARIANT_MASK) >> flags::QUAD_VARIANT_SHIFT {
             0 => Some(QuadVariant::Rect),
             1 => Some(QuadVariant::Shadow),
+            2 => Some(QuadVariant::InsetShadow),
             _ => None,
         }
     }
@@ -261,6 +364,7 @@ mod tests {
             .with_common_flags(flags::SNAP | 0xF00);
         assert_eq!(quad.fill_paint(), Some(Paint::slot(9)));
         assert_eq!(quad.border_paint(), Some(Paint::Literal(Color::RED)));
+        assert_eq!(quad.border_width(), 2.0);
         assert_eq!(
             quad.flags(),
             flags::LIT1 | flags::SNAP,
@@ -302,7 +406,7 @@ mod tests {
     fn shadows_pack_sigma_and_spread() {
         let quad = QuadRec::shadow([0.0; 4], Paint::slot(1), 6.0, -2.0, RowIndex::ZERO);
         assert_eq!(quad.variant(), Some(QuadVariant::Shadow));
-        assert_eq!(f16::unpack2(quad.aux), (6.0, -2.0));
+        assert_eq!(quad.shadow_params(), (6.0, -2.0));
         assert_eq!(
             QuadRec {
                 flags: 3 << 8,
@@ -311,5 +415,103 @@ mod tests {
             .variant(),
             None
         );
+    }
+
+    #[test]
+    fn inset_shadows_preserve_subnormal_and_nan_like_f16_bit_patterns() {
+        // dy == 0 puts 0x0000 in the high half (exponent 0 as f32: subnormal).
+        let horizontal = QuadRec::inset_shadow(
+            [0.0, 0.0, 40.0, 20.0],
+            Paint::slot(2),
+            [1.0, 0.0],
+            0.0,
+            0.0,
+            RowIndex::ZERO,
+        );
+        assert_eq!(horizontal.variant(), Some(QuadVariant::InsetShadow));
+        assert_eq!(horizontal.border_bits, 0x0000_3c00);
+        assert_eq!(horizontal.inset_offset(), [1.0, 0.0]);
+        assert_eq!(horizontal.shadow_params(), (0.0, 0.0));
+        assert!(
+            f32::from_bits(horizontal.border_bits).is_subnormal(),
+            "control: raw bits form an f32 subnormal that f32 FTZ would corrupt"
+        );
+        assert_eq!(horizontal, horizontal);
+
+        // Positive/negative offsets and spread, including a bit pattern
+        // (dy = f16 0x7F80 -> f32 exponent 0xFF with non-zero mantissa 0x3C00)
+        // that would be an f32 NaN (breaking PartialEq if stored as f32).
+        let nan_pattern = QuadRec::inset_shadow(
+            [0.0, 0.0, 40.0, 20.0],
+            Paint::slot(3),
+            [1.0, f32::from_bits(0x7FF0_0000)],
+            4.0,
+            -1.0,
+            RowIndex::ZERO,
+        );
+        assert!(
+            f32::from_bits(nan_pattern.border_bits).is_nan(),
+            "control: raw bits form an f32 NaN"
+        );
+        assert_eq!(
+            nan_pattern, nan_pattern,
+            "u32 border_bits preserves PartialEq for every packed f16 pair"
+        );
+        let typical = QuadRec::inset_shadow(
+            [0.0, 0.0, 64.0, 32.0],
+            Paint::slot(4),
+            [5.0, -3.5],
+            6.5,
+            1.5,
+            RowIndex::ZERO,
+        );
+        assert_eq!(typical.inset_offset(), [5.0, -3.5]);
+        assert_eq!(typical.shadow_params(), (6.5, 1.5));
+    }
+
+    #[test]
+    fn gradients_encode_end_paint_literal_bit_and_10bit_css_angles() {
+        let palette = QuadRec::new([0.0, 0.0, 100.0, 40.0], Paint::slot(1), RowIndex::ZERO)
+            .with_gradient(Paint::slot(2), 180.0);
+        assert!(palette.is_gradient());
+        assert_eq!(palette.variant(), Some(QuadVariant::Rect));
+        assert_eq!(palette.fill_paint(), Some(Paint::slot(1)));
+        assert_eq!(palette.gradient_end_paint(), Some(Paint::slot(2)));
+        assert_eq!(palette.flags() & flags::QUAD_AUX_LITERAL, 0);
+        assert_eq!(palette.gradient_angle_turn(), 512);
+
+        let lit = palette.with_gradient(Paint::Literal(Color::rgb(10, 20, 30)), 135.0);
+        assert_eq!(
+            lit.gradient_end_paint(),
+            Some(Paint::Literal(Color::rgb(10, 20, 30)))
+        );
+        assert_ne!(lit.flags() & flags::QUAD_AUX_LITERAL, 0);
+        assert_eq!(lit.gradient_angle_turn(), 384);
+
+        // Overwriting a literal end colour with a palette slot clears QUAD_AUX_LITERAL.
+        let back = lit.with_gradient(Paint::slot(7), 45.0);
+        assert_eq!(back.flags() & flags::QUAD_AUX_LITERAL, 0);
+        assert_eq!(back.gradient_end_paint(), Some(Paint::slot(7)));
+        assert_eq!(back.gradient_angle_turn(), 128);
+
+        // Exact cardinal/diagonal CSS angles and wrapping.
+        for (deg, want) in [
+            (0.0, 0),
+            (45.0, 128),
+            (90.0, 256),
+            (135.0, 384),
+            (180.0, 512),
+            (270.0, 768),
+            (360.0, 0),
+            (-90.0, 768),
+            (f32::NAN, 0),
+        ] {
+            assert_eq!(encode_gradient_angle(deg), want, "{deg} deg");
+        }
+
+        // Plain rect is not a gradient.
+        let plain = QuadRec::new([0.0; 4], Paint::slot(1), RowIndex::ZERO);
+        assert!(!plain.is_gradient());
+        assert_eq!(plain.gradient_end_paint(), None);
     }
 }

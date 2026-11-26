@@ -156,12 +156,28 @@ fn draw_quad(canvas: &mut Canvas, scene: &Scene<'_>, quad: &QuadRec) {
     };
     let opacity = row.opacity;
     let fill = paint_linear(quad.fill_paint(), scene.palette);
-    if let Edge::Shadow(sigma) = shape.edge {
-        let mut coverage = shape.shadow(sigma, canvas.area());
-        coverage.clip(row.clip_box);
-        canvas.paint(&coverage, fill.map(|c| c * opacity));
-        return;
+    match shape.edge {
+        Edge::Shadow(sigma) => {
+            let mut coverage = shape.shadow(sigma, canvas.area());
+            coverage.clip(row.clip_box);
+            canvas.paint(&coverage, fill.map(|c| c * opacity));
+            return;
+        }
+        Edge::InsetShadow {
+            sigma,
+            offset,
+            spread,
+        } => {
+            let mut coverage = shape.inset_shadow(sigma, offset, spread, canvas.area());
+            coverage.clip(row.clip_box);
+            canvas.paint(&coverage, fill.map(|c| c * opacity));
+            return;
+        }
+        Edge::Soft | Edge::Hard => {}
     }
+    let fill_end = shape
+        .gradient
+        .map(|g| (g, paint_linear(quad.gradient_end_paint(), scene.palette)));
     let border = if shape.border > 0.0 {
         paint_linear(quad.border_paint(), scene.palette)
     } else {
@@ -181,10 +197,21 @@ fn draw_quad(canvas: &mut Canvas, scene: &Scene<'_>, quad: &QuadRec) {
             if inside <= 0.0 {
                 continue;
             }
+            let pixel_fill = if let Some((g, end)) = fill_end {
+                let t = shape.gradient_t(x, y, g);
+                [
+                    fill[0] + (end[0] - fill[0]) * t,
+                    fill[1] + (end[1] - fill[1]) * t,
+                    fill[2] + (end[2] - fill[2]) * t,
+                    fill[3] + (end[3] - fill[3]) * t,
+                ]
+            } else {
+                fill
+            };
             let ring = (cover - inner.at(x, y)).max(0.0);
             let over = 1.0 - border[3] * ring;
             let mut out = [0.0; 4];
-            for ((value, b), f) in out.iter_mut().zip(border).zip(fill) {
+            for ((value, b), f) in out.iter_mut().zip(border).zip(pixel_fill) {
                 *value = (b * ring + f * cover * over) * opacity * inside;
             }
             canvas.blend_premultiplied(x, y, out);

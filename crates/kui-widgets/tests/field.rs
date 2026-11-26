@@ -3060,10 +3060,10 @@ fn field_focus_ring_follows_part_field_ring_across_feel_switch() {
             .filter_map(|r| d.run_records::<QuadRec>(r))
             .flatten()
             .copied()
-            .find(|q| q.fill_paint() == Some(kui_records::Paint::CLEAR) && q.border_w > 0.0)
+            .find(|q| q.fill_paint() == Some(kui_records::Paint::CLEAR) && q.border_width() > 0.0)
     };
     let initial_ring = find_ring(&delta).expect("initial field focus ring quad");
-    assert_eq!(initial_ring.border_w, 2.0);
+    assert_eq!(initial_ring.border_width(), 2.0);
     assert_eq!(
         initial_ring.border_paint(),
         Some(themes.look().paint(Token::Accent))
@@ -3085,7 +3085,7 @@ fn field_focus_ring_follows_part_field_ring_across_feel_switch() {
     );
 
     let switched_ring = find_ring(&delta).expect("switched field focus ring quad");
-    assert_eq!(switched_ring.border_w, 3.0);
+    assert_eq!(switched_ring.border_width(), 3.0);
     assert_eq!(
         switched_ring.border_paint(),
         Some(themes.look().paint(Token::Danger))

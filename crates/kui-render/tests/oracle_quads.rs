@@ -761,3 +761,406 @@ fn painter_order_translucent() {
         },
     );
 }
+
+/// Fold a GPU-vs-CPU oracle check across 1x, 1.5x, and 2x device scales.
+fn check_three_scales(name: &str, tolerance: OracleTolerance, scenes: impl Fn(f32) -> OracleScene) {
+    let mut all = OracleReport {
+        passed: true,
+        ..OracleReport::default()
+    };
+    for scale in [1.0_f32, 1.5, 2.0] {
+        let report = scenes(scale).compare(&format!("{name} at {scale}x"), tolerance);
+        all.merge(&report);
+    }
+    println!("{name}, 1x/1.5x/2x: {all}");
+    assert!(all.passed, "{name}: {all}");
+}
+
+#[test]
+fn quad_gradient_angles_and_borders() {
+    check_three_scales(
+        "quad_gradient_angles_and_borders",
+        OracleTolerance::SDF_EDGES,
+        |scale| {
+            let mut scene = scene(260, 180, scale, 0.0, 0.0);
+            scene.rows.extend([
+                turned_row(scale, scale, 22.0, 165.0 * scale, 110.0 * scale),
+                turned_then_stretched(
+                    1.4 * scale,
+                    0.8 * scale,
+                    -18.0,
+                    215.0 * scale,
+                    115.0 * scale,
+                ),
+            ]);
+            let angles = [0.0, 45.0, 90.0, 135.0, 145.0, 155.0, 160.0, 180.0, 270.0];
+            let mut items = Vec::new();
+            for (i, &deg) in angles.iter().enumerate() {
+                let col = (i % 5) as f32;
+                let r = (i / 5) as f32;
+                let x = 6.0 + col * 50.0;
+                let y = 6.0 + r * 44.0;
+                let mut q = quad([x, y, x + 42.0, y + 34.0], Paint::slot(1))
+                    .with_gradient(Paint::slot(2), deg)
+                    .with_radii([8.0; 4])
+                    .with_common_flags(flags::SNAP);
+                if i % 2 == 1 {
+                    q = q.with_border(Paint::slot(4), 1.5);
+                }
+                items.push(Item::Quad(q));
+            }
+            // Literal end colour + translucent gradient over opaque backdrop.
+            items.push(Item::Quad(
+                quad([6.0, 102.0, 96.0, 168.0], Paint::slot(4))
+                    .with_radii([10.0; 4])
+                    .with_common_flags(flags::SNAP),
+            ));
+            items.push(Item::Quad(
+                quad(
+                    [14.0, 110.0, 88.0, 160.0],
+                    Paint::Literal(Color::rgba(30, 200, 120, 180)),
+                )
+                .with_gradient(Paint::Literal(Color::rgba(220, 40, 90, 90)), 145.0)
+                .with_radii([8.0; 4])
+                .with_border(Paint::slot(3), 2.0),
+            ));
+            // Turned and sheared gradients.
+            items.push(Item::Quad(
+                QuadRec::new([-26.0, -16.0, 26.0, 16.0], Paint::slot(1), row(1))
+                    .with_gradient(Paint::slot(2), 145.0)
+                    .with_radii([6.0; 4]),
+            ));
+            items.push(Item::Quad(
+                QuadRec::new([-20.0, -14.0, 20.0, 14.0], Paint::slot(4), row(2))
+                    .with_gradient(Paint::slot(1), 180.0)
+                    .with_radii([5.0; 4]),
+            ));
+            scene.push(items);
+            scene
+        },
+    );
+}
+
+#[test]
+fn quad_gradient_snapped_strip_exact() {
+    // Square snapped gradient strips stay on the exact-run (QUAD_HARD) path,
+    // and +-0.5 sRGB LSB dither stays within 1 code of the undithered oracle.
+    check(
+        "quad_gradient_snapped_strip_exact",
+        OracleTolerance::EXACT,
+        |scale| {
+            let mut scene = scene(160, 100, scale, 0.5, 0.5);
+            scene.push(
+                [
+                    quad([4.0, 4.0, 74.0, 42.0], Paint::slot(1))
+                        .with_gradient(Paint::slot(2), 180.0)
+                        .with_common_flags(flags::SNAP),
+                    quad([82.0, 4.0, 152.0, 42.0], Paint::slot(2))
+                        .with_gradient(Paint::slot(4), 90.0)
+                        .with_border(Paint::slot(1), 2.0)
+                        .with_common_flags(flags::SNAP),
+                    quad([10.5, 52.25, 148.0, 92.5], Paint::slot(1))
+                        .with_gradient(Paint::slot(4), 135.0)
+                        .with_common_flags(flags::SNAP),
+                ]
+                .map(Item::Quad),
+            );
+            scene
+        },
+    );
+}
+
+#[test]
+fn quad_gradient_dither_breaks_dark_banding() {
+    // A shallow dark neumorphic gradient (#1d2027 -> #17191f, Soft Rubber's
+    // RubFaceHi -> RubFaceLo) across 200 px spans only 8 sRGB blue steps.
+    // Undithered rendering produces constant horizontal scanlines (zero
+    // variation along X at any fixed Y); 1-LSB IGN dithering breaks the bands
+    // with 1-LSB variation along X at intermediate rows while staying within
+    // 1 sRGB code of the undithered CPU oracle.
+    let mut s = OracleScene::new(
+        200,
+        200,
+        root_row(1.0, 0.0, 0.0),
+        vec![
+            PaletteEntry::from_color(Color::rgb(0x14, 0x16, 0x1a)),
+            PaletteEntry::from_color(Color::rgb(0x1d, 0x20, 0x27)),
+            PaletteEntry::from_color(Color::rgb(0x17, 0x19, 0x1f)),
+        ],
+    );
+    s.push([Item::Quad(
+        QuadRec::new([0.0, 0.0, 200.0, 200.0], Paint::slot(1), RowIndex::ZERO)
+            .with_gradient(Paint::slot(2), 180.0)
+            .with_common_flags(flags::SNAP),
+    )]);
+    let gpu = s.render();
+    let report = s.compare("quad_gradient_dither_dark", OracleTolerance::EXACT);
+    assert!(
+        report.passed,
+        "dither stays within 1 LSB of oracle: {report}"
+    );
+
+    let mut dithered_rows = 0usize;
+    let mut max_row_span = 0u8;
+    let mut worst_row = (0u32, 0u8, 0u8);
+    for y in 4..196 {
+        let mut lo = 255u8;
+        let mut hi = 0u8;
+        for x in 4..196 {
+            let b = gpu.get_pixel(x, y).0[2];
+            lo = lo.min(b);
+            hi = hi.max(b);
+        }
+        let span = hi - lo;
+        if span > max_row_span {
+            max_row_span = span;
+            worst_row = (y, lo, hi);
+        }
+        if span >= 1 {
+            dithered_rows += 1;
+        }
+    }
+    assert!(
+        dithered_rows >= 40,
+        "IGN dither must break horizontal bands across dark gradient (dithered_rows={dithered_rows})"
+    );
+    assert!(
+        max_row_span <= 2,
+        "1-LSB dither must stay within +-1 sRGB step of the row value (span={max_row_span} at y={}, lo={}, hi={})",
+        worst_row.0,
+        worst_row.1,
+        worst_row.2
+    );
+}
+
+#[test]
+fn quad_inset_shadow_blurred_and_spread() {
+    // An inset shadow is clipped strictly by the outer rounded rect's sharp
+    // SDF edge, so its outer corner perimeter follows SDF_EDGES while its
+    // interior stays exact (interior tolerance 0).
+    check_three_scales(
+        "quad_inset_shadow_blurred_and_spread",
+        OracleTolerance::SDF_EDGES,
+        |scale| {
+            let mut scene = scene(280, 200, scale, 0.0, 0.0);
+            scene.rows.extend([
+                turned_row(scale, scale, 18.0, 215.0 * scale, 145.0 * scale),
+                turned_then_stretched(
+                    1.3 * scale,
+                    0.85 * scale,
+                    -15.0,
+                    125.0 * scale,
+                    150.0 * scale,
+                ),
+            ]);
+            let items = [
+                // 1. Soft Rubber pressed cushion (two inset shadows over gradient face).
+                quad([10.0, 10.0, 110.0, 62.0], Paint::slot(4))
+                    .with_radii([13.0; 4])
+                    .with_common_flags(flags::SNAP),
+                QuadRec::inset_shadow(
+                    [10.0, 10.0, 110.0, 62.0],
+                    Paint::Literal(Color::rgba(0, 0, 0, 190)),
+                    [5.0, 6.0],
+                    6.5,
+                    0.0,
+                    RowIndex::ZERO,
+                )
+                .with_radii([13.0; 4])
+                .with_common_flags(flags::SNAP),
+                QuadRec::inset_shadow(
+                    [10.0, 10.0, 110.0, 62.0],
+                    Paint::Literal(Color::rgba(255, 255, 255, 110)),
+                    [-3.5, -3.5],
+                    4.0,
+                    0.0,
+                    RowIndex::ZERO,
+                )
+                .with_radii([13.0; 4])
+                .with_common_flags(flags::SNAP),
+                // 2. Positive spread thickens inset shadow inward; negative spread thins it.
+                QuadRec::inset_shadow(
+                    [126.0, 10.0, 206.0, 62.0],
+                    Paint::slot(1),
+                    [2.0, 3.0],
+                    4.0,
+                    3.0,
+                    RowIndex::ZERO,
+                )
+                .with_radii([10.0; 4]),
+                QuadRec::inset_shadow(
+                    [216.0, 10.0, 272.0, 62.0],
+                    Paint::slot(2),
+                    [4.0, 4.0],
+                    3.0,
+                    -2.0,
+                    RowIndex::ZERO,
+                )
+                .with_radii([12.0; 4]),
+                // 3. Large spread collapsing the inner hole completely fills the outer rrect.
+                QuadRec::inset_shadow(
+                    [10.0, 76.0, 74.0, 116.0],
+                    Paint::slot(3),
+                    [0.0, 0.0],
+                    3.0,
+                    25.0,
+                    RowIndex::ZERO,
+                )
+                .with_radii([10.0; 4]),
+                // 4. Pixel-fixed inset shadow + turned and sheared rows.
+                QuadRec::inset_shadow(
+                    [10.0, 130.0, 78.0, 182.0],
+                    Paint::slot(1),
+                    [4.0, 5.0],
+                    3.5,
+                    1.0,
+                    RowIndex::ZERO,
+                )
+                .with_radii([8.0; 4])
+                .with_common_flags(flags::PIXEL_FIXED),
+                QuadRec::inset_shadow(
+                    [-30.0, -20.0, 30.0, 20.0],
+                    Paint::slot(1),
+                    [3.0, 4.0],
+                    4.0,
+                    0.0,
+                    row(1),
+                )
+                .with_radii([8.0; 4]),
+                QuadRec::inset_shadow(
+                    [-26.0, -18.0, 26.0, 18.0],
+                    Paint::slot(2),
+                    [3.0, 3.5],
+                    3.0,
+                    0.0,
+                    row(2),
+                )
+                .with_radii([6.0; 4]),
+            ];
+            scene.push(items.map(Item::Quad));
+            scene
+        },
+    );
+}
+
+#[test]
+fn quad_inset_shadow_bevel_catchlight_sigma_zero() {
+    // Sigma == 0 draws a crisp 1 px directional bevel catchlight (CNC Trough /
+    // Soft Rubber top specular rim) without side AA fringes even at unsnapped
+    // fractional coordinates and 1.5x scale. At 2x with r = 20 and pure
+    // horizontal offset, the 0.025 px arc-tangent sliver has true area
+    // 1 / 120 = 2.1 / 255 (which quad_cover hits at 2/255), whereas tiny-skia's
+    // 4-row scan converter (first sample at y = 0.125) reads 0 and classifies
+    // that boundary pixel as interior.
+    check_three_scales(
+        "quad_inset_shadow_bevel_catchlight_sigma_zero",
+        OracleTolerance {
+            interior: 2,
+            ..OracleTolerance::SDF_EDGES
+        },
+        |scale| {
+            let mut scene = scene(220, 110, scale, 0.0, 0.0);
+            let items = [
+                // Snapped rounded top bevel (dy = +1.0, sigma = 0).
+                quad([10.0, 10.0, 96.0, 46.0], Paint::slot(1))
+                    .with_radii([10.0; 4])
+                    .with_common_flags(flags::SNAP),
+                QuadRec::inset_shadow(
+                    [11.0, 11.0, 95.0, 45.0],
+                    Paint::slot(4),
+                    [0.0, 1.0],
+                    0.0,
+                    0.0,
+                    RowIndex::ZERO,
+                )
+                .with_radii([9.0; 4])
+                .with_common_flags(flags::SNAP),
+                // Unsnapped fractional rect with top bevel (verifies zero vertical side fringe).
+                QuadRec::inset_shadow(
+                    [112.3, 12.4, 206.7, 48.6],
+                    Paint::slot(4),
+                    [0.0, 1.0],
+                    0.0,
+                    0.0,
+                    RowIndex::ZERO,
+                )
+                .with_radii([8.0; 4]),
+                // Bottom-right directional catchlight (negative offset, square & rounded).
+                QuadRec::inset_shadow(
+                    [10.0, 60.0, 96.0, 96.0],
+                    Paint::slot(2),
+                    [-1.0, -1.0],
+                    0.0,
+                    0.0,
+                    RowIndex::ZERO,
+                )
+                .with_common_flags(flags::SNAP),
+                // Left bevel catchlight (dx = +1.0, dy = 0.0 -> subnormal f32 bits in border_bits!).
+                QuadRec::inset_shadow(
+                    [112.0, 60.0, 206.0, 96.0],
+                    Paint::slot(4),
+                    [1.0, 0.0],
+                    0.0,
+                    0.0,
+                    RowIndex::ZERO,
+                )
+                .with_radii([10.0; 4])
+                .with_common_flags(flags::SNAP),
+            ];
+            scene.push(items.map(Item::Quad));
+            scene
+        },
+    );
+}
+
+#[test]
+fn quad_inset_shadow_interior_early_out_is_clean() {
+    // High-contrast bright inset shadow on a large dark OLED card: the
+    // untouched interior is skipped by the early-out, with zero seam along the
+    // 4*sigma + 1 boundary and exact zero in the middle.
+    let mut s = OracleScene::new(
+        180,
+        140,
+        root_row(1.0, 0.0, 0.0),
+        vec![
+            PaletteEntry::from_color(Color::rgb(0x09, 0x0b, 0x0e)),
+            PaletteEntry::from_color(Color::rgb(0xff, 0xff, 0xff)),
+        ],
+    );
+    s.push([
+        Item::Quad(
+            QuadRec::new([0.0, 0.0, 180.0, 140.0], Paint::slot(0), RowIndex::ZERO)
+                .with_common_flags(flags::SNAP),
+        ),
+        Item::Quad(
+            QuadRec::inset_shadow(
+                [10.0, 10.0, 170.0, 130.0],
+                Paint::slot(1),
+                [4.0, 5.0],
+                4.0,
+                0.0,
+                RowIndex::ZERO,
+            )
+            .with_radii([14.0; 4])
+            .with_common_flags(flags::SNAP),
+        ),
+    ]);
+    let gpu = s.render();
+    let report = s.compare(
+        "quad_inset_shadow_interior_early_out",
+        OracleTolerance::SDF_EDGES,
+    );
+    assert!(
+        report.passed,
+        "interior early-out must be seamless: {report}"
+    );
+    // Centre pixel is deep inside the untouched interior: untouched clear ground.
+    assert_eq!(gpu.get_pixel(90, 70).0, [0x09, 0x0b, 0x0e, 0xff]);
+    // Top straight edge pixel inside the card (past the r=14 corner) is
+    // strongly lit by the inset shadow.
+    assert!(
+        gpu.get_pixel(90, 11).0[0] > 180,
+        "top edge must be lit: {:?}",
+        gpu.get_pixel(90, 11).0
+    );
+}

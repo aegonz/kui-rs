@@ -756,20 +756,29 @@ fn every_field_moves_the_records() {
                         (0..4).all(|c| qa.rect[c] != qb.rect[c]),
                         "{what}: ring growth"
                     );
-                    assert_ne!(qa.border_w, qb.border_w, "{what}: ring width");
+                    assert_ne!(qa.border_width(), qb.border_width(), "{what}: ring width");
                     assert_ne!(qa.border(), qb.border(), "{what}: ring colour");
                 }
                 Some(QuadVariant::Rect) => {
                     assert_ne!(qa.fill(), qb.fill(), "{what}: face colour");
-                    if qa.border_w > 0.0 && qb.border_w > 0.0 {
+                    if qa.border_width() > 0.0 && qb.border_width() > 0.0 {
                         // Both bordered: the colour and the width move.
                         assert_ne!(qa.border(), qb.border(), "{what}: border colour");
-                        assert_ne!(qa.border_w, qb.border_w, "{what}: border width");
+                        assert_ne!(qa.border_width(), qb.border_width(), "{what}: border width");
                     }
                     assert!(
-                        qa.border() != qb.border() || qa.border_w != qb.border_w,
+                        qa.border() != qb.border() || qa.border_width() != qb.border_width(),
                         "{what}: border"
                     );
+                }
+                Some(QuadVariant::InsetShadow) => {
+                    assert_ne!(qa.inset_offset(), qb.inset_offset(), "{what}: inset offset");
+                    assert_ne!(
+                        qa.shadow_params(),
+                        qb.shadow_params(),
+                        "{what}: inset params"
+                    );
+                    assert_ne!(qa.fill(), qb.fill(), "{what}: inset colour");
                 }
                 None => panic!("{what}: a reserved variant"),
             }

@@ -752,7 +752,7 @@ fn probe_draws_its_recipes_flat() {
         face(&neutral).border_paint(),
         Some(look.paint(Token::RaiseRim))
     );
-    assert_eq!(face(&neutral).border_w, 1.0);
+    assert_eq!(face(&neutral).border_width(), 1.0);
     assert_eq!(face(&neutral).radii_f32(), [10.0; 4]);
     let dome = w.quads(k[1]);
     assert_eq!(dome[0].fill_paint(), Some(look.paint(Token::AccentGlow)));
@@ -761,7 +761,7 @@ fn probe_draws_its_recipes_flat() {
         face(&dome).border_paint(),
         Some(look.paint(Token::PrimaryRim))
     );
-    assert_eq!(face(&dome).border_w, 1.0);
+    assert_eq!(face(&dome).border_width(), 1.0);
     let (a, b) = (w.at(k[0], 0.5, 0.5), w.at(k[1], 0.5, 0.5));
     w.send(&[move_to(a)]);
     assert_eq!(
