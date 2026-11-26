@@ -733,10 +733,10 @@ impl<Source: LabelSource> Body for LabelBody<Source> {
     fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
         let label = rd.widget::<Label<Source>>();
         let look = label.look;
-        // Require an installed theme without subscribing to any feel cell:
-        // scheme/palette switches update via the palette, and feel switches
-        // skip us entirely.
-        let _ = look.scope();
+        // Require an installed theme or sealed look without subscribing to any
+        // feel cell: scheme/palette switches update via the palette, and feel
+        // switches skip us entirely.
+        look.assert_themed();
         if label.ink == Token::Clear {
             return;
         }

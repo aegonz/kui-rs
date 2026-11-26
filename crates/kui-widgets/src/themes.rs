@@ -146,10 +146,13 @@ struct Scoped {
 /// A fixed block and what it holds, its key: no two blocks hold the same.
 #[derive(Clone, Copy)]
 enum Fixed {
-    /// A scheme's chrome, for good.
+    /// A scheme's chrome, either pinned for good (`light: None`) or
+    /// mode-following (`light: Some(light)`), holding `dark` while the
+    /// window's scheme is dark and `light` while the window's scheme is light.
     Chrome {
         block: ChromeBlock,
-        scheme: SchemeId,
+        dark: SchemeId,
+        light: Option<SchemeId>,
     },
     /// A palette's accent solved under a scheme; `None` on either axis
     /// follows the window's.
@@ -203,6 +206,22 @@ impl Registry {
             Axis::Palette => palette.is_none(),
         };
         follows.then(|| (block, self.accent_entries(palette, scheme)))
+    }
+
+    /// Fixed block `i`'s block and entries when it is a mode-following chrome
+    /// pair (`light: Some(_)`), picking `dark` or `light` from the window's
+    /// current scheme polarity.
+    fn following_chrome(&self, i: usize) -> Option<(ChromeBlock, [PaletteEntry; CHROME_TOKENS])> {
+        let Fixed::Chrome {
+            block,
+            dark,
+            light: Some(light),
+        } = self.fixed[i]
+        else {
+            return None;
+        };
+        let target = if self.scheme().is_dark() { dark } else { light };
+        Some((block, self.schemes[usize::from(target.0)].entries()))
     }
 }
 
@@ -398,26 +417,33 @@ impl Themes {
         self.read(lease).scheme().layer_background()
     }
 
-    /// Hold scheme `scheme`: write the ambient chrome and accent blocks
-    /// and each fixed accent block solved under the window's scheme
-    /// again. No record is written again and no lane runs; the window's
-    /// clear colour follows once the renderer takes it from the `Bg`
-    /// slot. Returns whether it changed anything: false for the scheme
-    /// held, an id not registered, or when the window's themes were
+    /// Hold scheme `scheme`: write the ambient chrome and accent blocks,
+    /// each fixed accent block solved under the window's scheme, and (when
+    /// [`Scheme::is_dark`] flips) each mode-following chrome pair
+    /// ([`Self::fixed_chrome_pair`]). No record is written again and no lane
+    /// runs; the window's clear colour follows once the renderer takes it from
+    /// the `Bg` slot. Returns whether it changed anything: false for the
+    /// scheme held, an id not registered, or when the window's themes were
     /// removed (as for each switch).
     pub fn set_scheme(self, w: &mut impl ThemeWrite, scheme: SchemeId) -> bool {
-        let Some((chrome, accent)) = self.try_with(w, |reg| {
+        let Some((chrome, accent, mode_flipped)) = self.try_with(w, |reg| {
             if usize::from(scheme.0) >= reg.schemes.len() || reg.scheme == scheme {
                 return None;
             }
+            let was_dark = reg.scheme().is_dark();
             reg.scheme = scheme;
-            Some((reg.scheme().entries(), reg.accent_entries(None, None)))
+            let mode_flipped = reg.scheme().is_dark() != was_dark;
+            Some((
+                reg.scheme().entries(),
+                reg.accent_entries(None, None),
+                mode_flipped,
+            ))
         }) else {
             return false;
         };
         write(w, ChromeBlock::AMBIENT.base(), &chrome);
         write(w, AccentBlock::AMBIENT.base(), &accent);
-        self.rewrite_following(w, Axis::Scheme);
+        self.rewrite_following(w, Axis::Scheme, mode_flipped);
         true
     }
 
@@ -435,16 +461,21 @@ impl Themes {
             return false;
         };
         write(w, AccentBlock::AMBIENT.base(), &accent);
-        self.rewrite_following(w, Axis::Palette);
+        self.rewrite_following(w, Axis::Palette, false);
         true
     }
 
-    /// Write each fixed accent block that follows the window's `axis`
-    /// again: one registry read and one palette write a block.
-    fn rewrite_following(self, w: &mut impl ThemeWrite, axis: Axis) {
+    /// Write each fixed block that follows the window's `axis` (and, when
+    /// `mode_flipped` is true on a scheme switch, each mode-following chrome
+    /// pair): one registry read and one palette write per affected block.
+    fn rewrite_following(self, w: &mut impl ThemeWrite, axis: Axis, mode_flipped: bool) {
         let blocks = self.with(w, |reg| reg.fixed.len());
         for i in 0..blocks {
             if let Some((block, entries)) = self.with(w, |reg| reg.following(i, axis)) {
+                write(w, block.base(), &entries);
+            } else if mode_flipped
+                && let Some((block, entries)) = self.with(w, |reg| reg.following_chrome(i))
+            {
                 write(w, block.base(), &entries);
             }
         }
@@ -551,7 +582,11 @@ impl Themes {
         let (block, entries) = self.try_with(w, |reg| {
             let held = reg.schemes.get(usize::from(scheme.0))?;
             let found = reg.fixed.iter().find_map(|fixed| match *fixed {
-                Fixed::Chrome { block, scheme: s } if s == scheme => Some(block),
+                Fixed::Chrome {
+                    block,
+                    dark,
+                    light: None,
+                } if dark == scheme => Some(block),
                 _ => None,
             });
             if let Some(block) = found {
@@ -559,8 +594,64 @@ impl Themes {
             }
             let entries = held.entries();
             let block = ChromeBlock::at(take_block(reg, CHROME_TOKENS)?);
-            reg.fixed.push(Fixed::Chrome { block, scheme });
+            reg.fixed.push(Fixed::Chrome {
+                block,
+                dark: scheme,
+                light: None,
+            });
             Some((block, Some(entries)))
+        })?;
+        if let Some(entries) = entries {
+            write(w, block.base(), &entries);
+        }
+        Some(block)
+    }
+
+    /// A mode-following chrome block holding `dark` while the window's active
+    /// scheme has `is_dark() == true` and `light` while `is_dark() == false`.
+    ///
+    /// [`Self::set_scheme`] rewrites this block's palette range only when the
+    /// window's dark/light polarity flips (palette write only, zero lanes,
+    /// zero re-records), leaving it untouched across switches between two dark
+    /// schemes or two light schemes. When `dark == light`, shares the same
+    /// block as [`Self::fixed_chrome`]. Returns `None` if either id is
+    /// unregistered, if no room remains below [`APP_SLOTS`], or if the
+    /// window's themes were removed.
+    pub fn fixed_chrome_pair(
+        self,
+        w: &mut impl ThemeWrite,
+        dark: SchemeId,
+        light: SchemeId,
+    ) -> Option<ChromeBlock> {
+        if dark == light {
+            return self.fixed_chrome(w, dark);
+        }
+        let (block, entries) = self.try_with(w, |reg| {
+            let dark_scheme = reg.schemes.get(usize::from(dark.0))?;
+            let light_scheme = reg.schemes.get(usize::from(light.0))?;
+            let found = reg.fixed.iter().find_map(|fixed| match *fixed {
+                Fixed::Chrome {
+                    block,
+                    dark: d,
+                    light: Some(l),
+                } if d == dark && l == light => Some(block),
+                _ => None,
+            });
+            if let Some(block) = found {
+                return Some((block, None));
+            }
+            let initial = if reg.scheme().is_dark() {
+                dark_scheme.entries()
+            } else {
+                light_scheme.entries()
+            };
+            let block = ChromeBlock::at(take_block(reg, CHROME_TOKENS)?);
+            reg.fixed.push(Fixed::Chrome {
+                block,
+                dark,
+                light: Some(light),
+            });
+            Some((block, Some(initial)))
         })?;
         if let Some(entries) = entries {
             write(w, block.base(), &entries);

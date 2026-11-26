@@ -9,7 +9,7 @@ use kui_core::node::{MountSpec, NodeError, NodeId};
 use kui_core::phase::{Body, Kids, Named};
 
 use crate::container::{Container, GridLayout, Laid, LaidGrid};
-use crate::look::{Look, Themed};
+use crate::look::{Look, Mute, Themed};
 use crate::scroll::{
     Scroll, ScrollBar, ScrollBarBody, ScrollFrameBody, ScrollPort, ScrollPortBody,
 };
@@ -277,6 +277,13 @@ impl<'k> Ui<'k> {
         let outer = std::mem::replace(&mut self.look, look);
         let looked = Looked(self, outer);
         scope(&mut *looked.0)
+    }
+
+    /// Run `scope` with `mute` added to the builder's current look
+    /// (`self.look(self.current_look().mute(mute), scope)`).
+    #[inline]
+    pub fn mute<R>(&mut self, mute: Mute, scope: impl FnOnce(&mut Self) -> R) -> R {
+        self.look(self.look.mute(mute), scope)
     }
 
     #[inline]

@@ -13,7 +13,7 @@ use crate::control::{
 };
 use crate::feel::{Finish, Part, PartDraw, Recipe, State, paint_part};
 use crate::kinds;
-use crate::look::{Look, WidgetInput, WidgetProps};
+use crate::look::{Look, RecipeRef, WidgetInput, WidgetProps};
 use crate::text::Text;
 use crate::theme::Token;
 use crate::widget::Widget;
@@ -285,6 +285,8 @@ pub struct Button<C = ()> {
     pub finish: Finish,
     /// Whether it takes input.
     pub enabled: bool,
+    /// Optional pinned per-instance recipe overriding subtree and app feels.
+    recipe: Option<RecipeRef>,
 }
 
 impl<C: Click> Button<C> {
@@ -295,6 +297,7 @@ impl<C: Click> Button<C> {
             label: None,
             finish: Finish::Neutral,
             enabled: true,
+            recipe: None,
         }
     }
 
@@ -307,6 +310,7 @@ impl<C: Click> Button<C> {
             label: Some((text.into(), style)),
             finish: Finish::Neutral,
             enabled: true,
+            recipe: None,
         }
     }
 
@@ -335,6 +339,35 @@ impl<C: Click> Button<C> {
     pub const fn enabled(mut self, enabled: bool) -> Self {
         self.enabled = enabled;
         self
+    }
+
+    /// Pin this button's key recipe, overriding both its subtree and window
+    /// feel (inheritance chain step 1: instance > subtree > app).
+    ///
+    /// Measure reads `recipe.layout` and Paint reads `recipe` directly with
+    /// zero scope cell reads, so feel switches on the window or subtree mark
+    /// no lane on this button.
+    ///
+    /// # Panics
+    ///
+    /// When `recipe` draws more layers in any state than [`Part::Key`]'s cap.
+    #[must_use]
+    pub const fn recipe(mut self, recipe: &'static Recipe) -> Self {
+        assert!(
+            recipe.most_layers() <= Part::Key.cap() as usize,
+            "a pinned button recipe draws past Part::Key's layer cap"
+        );
+        self.recipe = Some(RecipeRef(recipe));
+        self
+    }
+
+    /// The per-instance recipe pinned via [`Self::recipe`], if any.
+    #[must_use]
+    pub const fn pinned_recipe(&self) -> Option<&'static Recipe> {
+        match self.recipe {
+            Some(recipe) => Some(recipe.0),
+            None => None,
+        }
     }
 }
 
@@ -375,14 +408,23 @@ impl<C> ButtonBody<C> {
 impl<C: Click> Body for ButtonBody<C> {
     fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
         let button = rd.widget::<Button<C>>();
-        let layout = button.look.layout(rd, Part::Key);
+        let layout = match button.recipe {
+            Some(recipe) => recipe.0.layout,
+            None => button.look.layout(rd, Part::Key),
+        };
         measure_labeled(cx, layout, 0.0, 0.0, button.label.as_ref())
     }
 
     fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
         let button = rd.widget::<Button<C>>();
         let look = button.look;
-        let recipe = look.recipe(rd, Part::Key, button.finish);
+        let recipe = match button.recipe {
+            Some(recipe) => {
+                look.assert_themed();
+                recipe.0
+            }
+            None => look.recipe(rd, Part::Key, button.finish),
+        };
         let ring = self
             .interaction
             .ring(button.enabled)

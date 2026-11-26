@@ -25,10 +25,10 @@ use kui_counters::alloc::{Counting, Snapshot};
 use kui_records::{DeltaCapacity, FrameDelta};
 use kui_widgets::ab::{BuilderLoad, KEYS, ThemeLoad, ThemeStep};
 use kui_widgets::feel::Recipe;
-use kui_widgets::theme::Srgb;
+use kui_widgets::theme::{Scheme, Srgb};
 use kui_widgets::{
-    Component, Feel, FeelId, Finish, Look, PaletteId, Part, Root, SchemeId, Themes, Token, Ui,
-    Widget,
+    Button, Component, Feel, FeelId, Finish, Look, Mute, PaletteId, Part, Root, SchemeId, Themes,
+    Token, Ui, Widget,
 };
 
 #[global_allocator]
@@ -302,4 +302,153 @@ fn a_switch_recorded_for_a_renderer_writes_every_key() {
         load.frame_into(&mut delta);
         assert_eq!(delta.segments().len(), KEYS);
     }
+}
+
+static PINNED_BTN_KEY: Recipe = Recipe {
+    radius: kui_core::paint::CornerRadii::all(2.0),
+    ..*kui_widgets::probe::FEEL.recipe(Part::Key, Finish::Neutral)
+};
+static SEALED_ALLOC_FEEL: Feel = kui_widgets::probe::FEEL
+    .derive("sealed alloc")
+    .part(Part::Key, &PINNED_BTN_KEY);
+
+const fn make_light_scheme(name: &'static str, bg: u32) -> Scheme {
+    let mut s = kui_widgets::probe::SCHEME
+        .derive(name)
+        .with(Token::Bg, Srgb::hex(bg));
+    s.dark = false;
+    s
+}
+
+kui_core::state! {
+    struct SealAllocModel {
+        mute: Local<Mute>,
+    }
+}
+
+#[derive(PartialEq)]
+struct SealAllocScreen {
+    st: StateId<SealAllocModel>,
+    pair_look: Look,
+}
+
+impl Component for SealAllocScreen {
+    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        let mute = *rd.local(&rd.state(self.st).mute);
+        ui.column(Flex::column().gap(4.0), |ui| {
+            // Ambient button (responds to window feel switches).
+            ui.add(Button::new(()));
+            // Per-instance pinned recipe button (0 visits on feel switches).
+            ui.add(Button::new(()).recipe(&PINNED_BTN_KEY));
+            // Sealed + mode-following chrome + dynamic mute subtree.
+            ui.look(self.pair_look.mute(mute), |ui| {
+                ui.add(Button::new(()));
+            });
+        });
+    }
+}
+
+/// Steady-state feel switches with sealed subtrees and pinned button recipes,
+/// dark<->light `fixed_chrome_pair` polarity flips, and `Mute` prop toggles
+/// allocate zero heap bytes once warm.
+#[test]
+fn a_warm_sealed_pinned_and_mode_pair_switch_allocates_nothing() {
+    let (planted, ()) = allocations(|| drop(std::hint::black_box(Box::new(42_u64))));
+    assert_eq!(planted, 1, "positive control: planted Box is counted");
+
+    let config = Config {
+        nodes: 128,
+        rows: 32,
+        ..Config::default()
+    };
+    let mut unrooted = Phases::unrooted(config, || {}, |_| {});
+    unrooted.set_viewport(400, 400, 1.0);
+    let (themes, st, dark2, light1, light2, square, pair_look) = {
+        let mut lease = unrooted.lease();
+        let themes = kui_widgets::probe::THEME.install(&mut lease);
+        let dark2 = themes.add_scheme(
+            &mut lease,
+            kui_widgets::probe::SCHEME
+                .derive("dark2")
+                .with(Token::Bg, Srgb::hex(0x1a_1d_22)),
+        );
+        let light1 = themes.add_scheme(&mut lease, make_light_scheme("light1", 0xf2_f3_f5));
+        let light2 = themes.add_scheme(&mut lease, make_light_scheme("light2", 0xe8_ea_ee));
+        let pair_dark = themes.add_scheme(
+            &mut lease,
+            kui_widgets::probe::SCHEME
+                .derive("pair-dark")
+                .with(Token::Bg, Srgb::hex(0x11_13_17)),
+        );
+        let pair_light = themes.add_scheme(&mut lease, make_light_scheme("pair-light", 0xfa_fb_fc));
+        let pair_block = themes
+            .fixed_chrome_pair(&mut lease, pair_dark, pair_light)
+            .expect("pair chrome block");
+        let square = themes.add_feel(&mut lease, &SQUARE);
+        let st = lease.insert_state(|cx| SealAllocModel {
+            mute: cx.local(Mute::NONE),
+        });
+        let pair_look = Look::sealed(&SEALED_ALLOC_FEEL).with_chrome(pair_block);
+        (themes, st, dark2, light1, light2, square, pair_look)
+    };
+    let mut phases = unrooted.root(themes.root(SealAllocScreen { st, pair_look }));
+    let mut delta = FrameDelta::with_capacity(DeltaCapacity {
+        arena_bytes: 32 << 10,
+        segments: 32,
+        runs: 64,
+        edits: 32,
+        ids: 64,
+    });
+    phases.frame(true, &mut delta);
+    delta.reset();
+
+    let mut cycle = |phases: &mut Phases| -> (u64, usize) {
+        let mut painted = 0_u64;
+        let mut palette_writes = 0_usize;
+        let mut step = |phases: &mut Phases| {
+            let before = phases.visits();
+            phases.frame(false, &mut delta);
+            painted += phases.visits().since(before).lane(PAINT);
+            palette_writes += delta.palette_writes().len();
+            delta.reset();
+        };
+        assert!(themes.set_feel(&mut phases.lease(), square));
+        step(phases);
+        assert!(themes.set_feel(&mut phases.lease(), FeelId::INSTALLED));
+        step(phases);
+        assert!(themes.set_scheme(&mut phases.lease(), dark2));
+        step(phases);
+        assert!(themes.set_scheme(&mut phases.lease(), light1));
+        step(phases);
+        assert!(themes.set_scheme(&mut phases.lease(), light2));
+        step(phases);
+        assert!(themes.set_scheme(&mut phases.lease(), SchemeId::INSTALLED));
+        step(phases);
+        phases.lease().update(st, |m, marks| {
+            m.mute.set(marks, Mute::EFFECTS | Mute::MOTION)
+        });
+        step(phases);
+        phases
+            .lease()
+            .update(st, |m, marks| m.mute.set(marks, Mute::NONE));
+        step(phases);
+        (painted, palette_writes)
+    };
+
+    // Warm up caches and buffers.
+    let _ = cycle(&mut phases);
+
+    let (allocs, (painted, palette_writes)) = allocations(|| cycle(&mut phases));
+    assert_eq!(
+        allocs, 0,
+        "warm sealed/pinned/mode-pair/mute cycle allocates 0"
+    );
+    assert_eq!(
+        painted, 4,
+        "only the ambient button repaints on feel switches (1+1) and the muted button on mute toggles (1+1)"
+    );
+    assert!(
+        palette_writes >= 4,
+        "scheme switches published palette writes"
+    );
 }

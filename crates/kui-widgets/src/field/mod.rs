@@ -1208,12 +1208,8 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
 
 /// Read the active feel's `Part::Bay` insets untracked for event hit-testing.
 fn bay_insets(lease: &Lease<'_>, look: crate::Look) -> EdgeInsets {
-    lease.state(look.scope()).map_or(EdgeInsets::ZERO, |scope| {
-        scope
-            .feel(lease)
-            .recipe(Part::Bay, Finish::Neutral)
-            .layout
-            .insets
+    look.feel_untracked(lease).map_or(EdgeInsets::ZERO, |feel| {
+        feel.recipe(Part::Bay, Finish::Neutral).layout.insets
     })
 }
 
