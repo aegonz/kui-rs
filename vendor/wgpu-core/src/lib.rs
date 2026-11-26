@@ -83,11 +83,13 @@ pub mod instance;
 // KUI patch (KUI-PATCH.md): the Metal command buffers a submit recorded.
 #[cfg(all(metal, feature = "std"))]
 pub mod kui;
-// KUI patch (KUI-PATCH.md, F-214): unconditional compile-time marker proving
-// builds carry KUI's patched `wgpu-core` (PR 9958 + F-249), even on non-Metal
-// targets or when `kui-host/wgpu-frame-end` is disabled.
+// KUI patch (KUI-PATCH.md, F-214): unconditional versioned compile-time marker
+// proving builds carry the exact KUI-patched `wgpu-core` revision (PR 9958 +
+// F-249), even on non-Metal targets or when `kui-host/wgpu-frame-end` is
+// disabled. Bump this number on every change under `vendor/wgpu-core` and
+// match the `assert!` in `crates/kui-render/src/device.rs`.
 #[doc(hidden)]
-pub const KUI_WGPU_CORE_PATCH_9958: u32 = 1;
+pub const KUI_WGPU_CORE_PATCH: u32 = 2;
 pub mod limits;
 mod lock;
 pub mod pipeline;

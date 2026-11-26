@@ -11,9 +11,9 @@ third-party crates under `vendor/`:
   build counter (`F-321`, `pop-os/cosmic-text#556`). See
   [`vendor/cosmic-text/KUI-PATCH.md`](../../vendor/cosmic-text/KUI-PATCH.md).
 
-Cargo reads `[patch.crates-io]` **only from the root manifest of the workspace
-being built** — `[patch.crates-io]` in KUI's own `Cargo.toml` is ignored when
-Cargo runs in an external application workspace (such as the app).
+Cargo reads `[patch.crates-io]` **and `[profile.*]` only from the root manifest
+of the workspace being built** — both tables in KUI's own `Cargo.toml` are
+ignored when Cargo runs in an external application workspace (such as the app).
 
 ## Copy-Paste `Cargo.toml` (Local Checkout)
 
@@ -41,14 +41,36 @@ kui = { path = "../kui/crates/kui", features = ["testing"] }
 [patch.crates-io]
 wgpu-core = { path = "../kui/vendor/wgpu-core" }
 cosmic-text = { path = "../kui/vendor/cosmic-text" }
+
+# Cargo applies `[profile.*]` only from the root workspace manifest too.
+# Match KUI's root profiles so cross-crate inlining, aborting panics, and
+# dev responsiveness match KUI's own builds and benchmarks.
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
+opt-level = 3
+
+[profile.dev]
+opt-level = 1
 ```
 
-### Using a Git Dependency Instead of a Sibling Path
+Profiles, like `[patch.crates-io]`, come only from the root manifest: omitting
+`[profile.release]` gives Cargo's defaults (no LTO, 16 codegen units,
+unwinding), which stops cross-crate non-generic inlining across KUI's crates
+and differs from the configuration KUI's frame budgets and benchmarks measure.
+
+### Using a Git Dependency Instead of a Sibling Path (Untested)
+
+> **Note:** The git recipe below has not yet been exercised by KUI's automated
+> tests (which verify the sibling path recipe offline in
+> `crates/kui-render/tests/vendored_wgpu_core.rs`). Verify your resolved
+> `Cargo.lock` after adopting it.
 
 A standalone workspace can also pin KUI by git revision before `1.0` crates.io
 publication, pointing both `[dependencies]` and `[patch.crates-io]` at the
-**same** repository revision (Cargo locates `vendor/wgpu-core` and
-`vendor/cosmic-text` inside the repo):
+**same** repository revision (Cargo searches the git source for `wgpu-core` and
+`cosmic-text` under `vendor/`):
 
 ```toml
 [dependencies]
@@ -59,35 +81,50 @@ wgpu-core = { git = "https://github.com/aegonz/kui-rs", rev = "<kui-v2-sha>" }
 cosmic-text = { git = "https://github.com/aegonz/kui-rs", rev = "<kui-v2-sha>" }
 ```
 
+Include the same `[profile.release]` and `[profile.dev]` blocks in your root
+workspace manifest.
+
 ## Compile-Time Guards (Fail-Closed)
 
-Omitting either `[patch.crates-io]` entry — or letting the patched crate's
-version drift from the `wgpu` / `cosmic-text` version resolved by KUI — fails
-at compile time instead of silently linking an unpatched registry crate:
+Omitting either `[patch.crates-io]` entry — or letting a patched crate drift in
+version or patch revision from the KUI revision you depend on — fails at compile
+time instead of silently linking an unpatched or stale crate:
 
-- **Missing `wgpu-core` patch:** `kui-render` (`crates/kui-render/src/device.rs`)
-  references `wgpu::wgc::KUI_WGPU_CORE_PATCH_9958` unconditionally on every
-  platform and feature combination, even off macOS or when
-  `kui-host/wgpu-frame-end` is disabled.
-- **Missing `cosmic-text` patch:** `kui-text` calls
-  `FontSystem::set_shape_plan_limit` and `FontSystem::shape_plans_built`, which
-  do not exist on unpatched `cosmic-text 0.19.0`.
+- **Missing or stale `wgpu-core` patch:** `kui-render`
+  (`crates/kui-render/src/device.rs`) checks
+  `const _: () = assert!(wgpu::wgc::KUI_WGPU_CORE_PATCH == 2);` unconditionally
+  on every platform and feature combination, even off macOS or when
+  `kui-host/wgpu-frame-end` is disabled. `KUI_WGPU_CORE_PATCH` in
+  `vendor/wgpu-core/src/lib.rs` is bumped on every change under
+  `vendor/wgpu-core`, so both an unpatched registry copy and a stale vendor
+  revision fail to compile.
+- **Missing `cosmic-text` patch:** `kui-text` (`crates/kui-text/src/library.rs`)
+  unconditionally calls `FontSystem::set_shape_plan_limit` in non-test builds,
+  which does not exist on unpatched `cosmic-text 0.19.0` (tests also read
+  `FontSystem::shape_plans_built` under `#[cfg(test)]`).
 
-KUI's own integration tests enforce both the in-repo lockfile and an actual
-outside-workspace build with and without patches:
+KUI's integration tests cover these invariants as follows:
 
-- `crates/kui-render/tests/vendored_wgpu_core.rs`
-- `crates/kui-text/tests/vendored_cosmic_text.rs`
+- `crates/kui-render/tests/vendored_wgpu_core.rs`: enforces KUI's in-repo
+  `wgpu-core` `Cargo.lock` entry (and `KUI-PATCH.md` marker revision), AND
+  builds an outside workspace offline with sibling-path `[patch.crates-io]`
+  entries (positive check) plus negative offline checks for missing
+  `KUI_WGPU_CORE_PATCH`, wrong `KUI_WGPU_CORE_PATCH` revision (`1 != 2`), and
+  unpatched `cosmic-text` (missing `set_shape_plan_limit`).
+- `crates/kui-text/tests/vendored_cosmic_text.rs`: enforces KUI's in-repo
+  `cosmic-text` `Cargo.lock` entry and `vendor/cosmic-text/KUI-PATCH.md`
+  version match.
 
 ## Rules for Standalone KUI Workspaces Before `1.0`
 
 1. **Depend only on the `kui` facade crate.** Import `use kui::prelude::*;` in
    app code and `use kui::body::*;` when authoring custom widgets. Never write
    `use kui::*;` (`kui::core` shadows Rust's `core` crate).
-2. **Match KUI's Rust toolchain (`1.96.0`, edition `2024`, `resolver = "3"`).**
+2. **Match KUI's Rust toolchain (`1.96.0`, edition `2024`, `resolver = "3"`)
+   and root `[profile.*]` tables.**
 3. **Keep `[patch.crates-io]` pinned to the exact KUI checkout or `rev`** used
    by your `kui` dependency so Cargo never silently skips a mismatched patch
-   version.
+   version or compiles against a stale `vendor/wgpu-core` revision.
 4. **Register your own look in your workspace.** `kui-widgets` carries generic
    tokens and interpreters only — register app-specific schemes, palettes, and
    feels through `Themes` (or depend on a separate `kui-theme-*` crate), and
