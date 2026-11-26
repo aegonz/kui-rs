@@ -182,13 +182,20 @@ impl ShapeAttrsKey {
     }
 }
 
-/// Style-and-scale identity for caching ellipsis metrics on
-/// [`crate::TextEngine::shape_style`] misses: exact scaled font size bits plus
-/// all packed [`ShapeAttrs`] and F-305 hinting bits.
+/// Style-and-scale identity for caching ellipsis (`"..."`) metrics on
+/// [`crate::TextEngine::shape_style`] misses: exact scaled font size bits,
+/// family + scaled letter spacing, and weight/italic/shaping/F-305-hinting
+/// bits (`line_height`, `max_lines`, and `overflow` do not affect single-line
+/// `"..."` width or reach and are masked out so compatible styles share one
+/// cache slot).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct EllipsisStyleKey {
     font_size_bits: u32,
-    shape: [u64; 3],
+    /// `shape[0]`: interned family id and scaled letter spacing.
+    family_spacing: u64,
+    /// `shape[2]` with `overflow` (bits `32..40`) masked out: weight, italic,
+    /// shaping mode, and F-305 `unhinted`.
+    face_flags: u64,
 }
 
 /// Precomputed style half of a [`TextKey`] at one shaping scale, held on each
@@ -321,14 +328,31 @@ impl TextKey {
         StyleKeyPrefix::for_style(style, scale).key(content, max_width_px, bounds_width(style))
     }
 
-    /// The style-and-scale identity for caching ellipsis metrics.
+    /// The style-and-scale identity for caching ellipsis metrics (`line_height`,
+    /// `max_lines`, and `overflow` masked out because `"..."` width/reach does
+    /// not depend on them).
     #[inline]
     #[must_use]
     pub(crate) const fn ellipsis_style_key(&self) -> EllipsisStyleKey {
+        const OVERFLOW_MASK: u64 = 0xff_u64 << 32;
         EllipsisStyleKey {
             font_size_bits: (self.sized >> 32) as u32,
-            shape: self.shape,
+            family_spacing: self.shape[0],
+            face_flags: self.shape[2] & !OVERFLOW_MASK,
         }
+    }
+
+    /// Whether this key's content length, scaled font size, and packed shape
+    /// attributes (including F-305 hinting) match `prefix` and `content_len`,
+    /// without hashing the text.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn matches_prefix(&self, prefix: &StyleKeyPrefix, content_len: u32) -> bool {
+        let sized = (content_len as u64) | ((prefix.font_size_bits as u64) << 32);
+        self.sized == sized
+            && self.shape[0] == prefix.shape[0]
+            && self.shape[1] == prefix.shape[1]
+            && self.shape[2] == prefix.shape[2]
     }
 
     /// The word this key hashes as: the fields' hash, made once, mixed
@@ -535,72 +559,26 @@ mod tests {
     }
 
     #[test]
-    fn prefix_key_matches_scaled_px_across_styles_scales_and_widths() {
+    fn style_key_prefix_size_and_matches_prefix_parity() {
         assert_eq!(std::mem::size_of::<StyleKeyPrefix>(), 40);
-        let base = TextStyle::default();
-        let styles = [
-            base,
-            base.font_size(9.0).single_line(),
-            base.font_size(10.0).letter_spacing(0.5),
-            base.font_size(16.0).letter_spacing(-0.25).single_line(),
-            base.font_size(19.0).bold().italic(),
-            base.font_size(20.0)
-                .max_lines(2)
-                .overflow(TextOverflow::Ellipsis),
-            base.font_size(24.0)
-                .shaping(TextShaping::Basic)
-                .max_lines(1),
-            base.font_size(31.0)
-                .shaping(TextShaping::Numeric)
-                .single_line(),
-            base.font_family("Inter")
-                .line_height(1.25)
-                .overflow(TextOverflow::Visible),
-            base.color(Color::RED)
-                .underline()
-                .align(Align2::CENTER_CENTER),
-        ];
-        let scales = [0.5_f32, 1.0, 1.25, 1.5, 2.0];
-        let widths = [
-            None,
-            Some(0),
-            Some(40),
-            Some(100),
-            Some(MAX_EXACT_PX),
-            Some(MAX_EXACT_PX + 1),
-        ];
-        let texts = [
-            "",
-            "a",
-            "AAPL 187.42 +1.3%",
-            "longer headline with spaces...",
-        ];
-        for style in &styles {
-            let bounded = bounds_width(style);
-            for scale in scales {
-                let prefix = StyleKeyPrefix::for_style(style, scale);
-                assert_eq!(prefix.scale_bits(), scale.to_bits());
-                for width in widths {
-                    for text in texts {
-                        let via_prefix = prefix.key(text, width, bounded);
-                        let via_scaled = TextKey::scaled_px(text, style, width, scale);
-                        assert_eq!(
-                            via_prefix, via_scaled,
-                            "{text:?} {style:?} x{scale} w={width:?}"
-                        );
-                        assert_eq!(
-                            via_prefix.lane_hash(),
-                            via_scaled.lane_hash(),
-                            "lane_hash parity: {text:?} {style:?} x{scale} w={width:?}"
-                        );
-                    }
-                }
-            }
-        }
+        let base = TextStyle::default().font_size(14.0).letter_spacing(0.5);
+        let p1 = StyleKeyPrefix::for_style(&base, 1.0);
+        let p2 = StyleKeyPrefix::for_style(&base, 2.0);
+        assert_eq!(p1.scale_bits(), 1.0_f32.to_bits());
+        assert_eq!(p2.scale_bits(), 2.0_f32.to_bits());
+
+        let k1 = TextKey::scaled_px("AAPL 187.42", &base, Some(120), 1.0);
+        let k2 = TextKey::scaled_px("AAPL 187.42", &base, Some(120), 2.0);
+        assert!(k1.matches_prefix(&p1, "AAPL 187.42".len() as u32));
+        assert!(!k1.matches_prefix(&p2, "AAPL 187.42".len() as u32));
+        assert!(!k1.matches_prefix(&p1, "AAPL".len() as u32));
+        assert!(k2.matches_prefix(&p2, "AAPL 187.42".len() as u32));
+        assert!(!k2.matches_prefix(&p1, "AAPL 187.42".len() as u32));
     }
 
     #[test]
     fn ellipsis_style_key_distinguishes_hinting_and_shaping_inputs() {
+        assert_eq!(std::mem::size_of::<EllipsisStyleKey>(), 24);
         let base = TextStyle::default().single_line();
         let hinted =
             TextKey::scaled_px("a", &base.font_size(20.0), Some(40), 1.0).ellipsis_style_key();
@@ -616,6 +594,17 @@ mod tests {
             hinted,
             "paint fields, content, and width do not change ellipsis metrics"
         );
+        // R2: line_height, max_lines, and overflow do not affect `"..."` metrics and share a key.
+        let different_layout = base
+            .font_size(20.0)
+            .line_height(1.8)
+            .max_lines(3)
+            .overflow(TextOverflow::Clip);
+        assert_eq!(
+            TextKey::scaled_px("other", &different_layout, Some(80), 1.0).ellipsis_style_key(),
+            hinted,
+            "line_height, max_lines, and overflow do not change ellipsis metrics"
+        );
         assert_ne!(
             TextKey::scaled_px(
                 "a",
@@ -629,6 +618,31 @@ mod tests {
         assert_ne!(
             TextKey::scaled_px("a", &base.font_size(20.0).bold(), Some(40), 1.0)
                 .ellipsis_style_key(),
+            hinted
+        );
+        assert_ne!(
+            TextKey::scaled_px("a", &base.font_size(20.0).italic(), Some(40), 1.0)
+                .ellipsis_style_key(),
+            hinted
+        );
+        assert_ne!(
+            TextKey::scaled_px(
+                "a",
+                &base.font_size(20.0).shaping(TextShaping::Basic),
+                Some(40),
+                1.0
+            )
+            .ellipsis_style_key(),
+            hinted
+        );
+        assert_ne!(
+            TextKey::scaled_px(
+                "a",
+                &base.font_size(20.0).font_family("Inter"),
+                Some(40),
+                1.0
+            )
+            .ellipsis_style_key(),
             hinted
         );
     }

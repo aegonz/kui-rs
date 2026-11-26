@@ -4,11 +4,12 @@
 //! frame nor the previous active frame used, then one only inserted last
 //! frame, then one hit last frame, and in a crowded frame an O(1) drop.
 
-use std::num::NonZeroU16;
+use std::num::{NonZeroU16, NonZeroU32};
 use std::sync::Arc;
 
+use crate::face_table::next_cache_tag;
 use crate::style::TextStyle;
-use crate::text_key::WidthKey;
+use crate::text_key::{StyleKeyPrefix, WidthKey};
 use crate::{ShapedText, TextKey};
 
 /// Where a [`ShapeCache`] holds a shape: its entry's index. An entry keeps
@@ -17,13 +18,107 @@ use crate::{ShapedText, TextKey};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Slot(u32);
 
+/// An opaque handle to a cached shape in one [`TextEngine`](crate::TextEngine):
+/// a cache slot paired with its generation counter and a per-engine tag.
+///
+/// Retaining a `ShapeHandle` across measure and paint (or across frames) lets
+/// [`TextEngine::shape_with_handle`](crate::TextEngine::shape_with_handle)
+/// look up the cached [`ShapedText`] with no text hashing and no hash-table
+/// probe: one metadata check (engine tag, slot bounds, generation, style,
+/// scale, and width fit) plus one byte-slice equality check of the text,
+/// falling back seamlessly to full lookup/shaping when the slot was evicted,
+/// came from another engine, or any input changed.
+///
+/// Its fields are private; `Option<ShapeHandle>` stays 8 bytes via the
+/// generation's non-zero niche:
+///
+/// ```
+/// assert_eq!(std::mem::size_of::<kui_text::ShapeHandle>(), 8);
+/// assert_eq!(std::mem::size_of::<Option<kui_text::ShapeHandle>>(), 8);
+/// ```
+///
+/// ```compile_fail,E0616
+/// fn slot(handle: kui_text::ShapeHandle) -> u16 {
+///     handle.slot
+/// }
+/// ```
+///
+/// ```compile_fail,E0616
+/// fn engine_tag(handle: kui_text::ShapeHandle) -> u16 {
+///     handle.engine_tag
+/// }
+/// ```
+///
+/// ```compile_fail,E0616
+/// fn generation(handle: kui_text::ShapeHandle) -> std::num::NonZeroU32 {
+///     handle.generation
+/// }
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ShapeHandle {
+    /// Non-zero generation of the slot when this handle was issued; bumped on
+    /// every write/eviction overwrite (wrapping safely past 0).
+    generation: NonZeroU32,
+    /// Index into `ShapeCache::entries` (`0..=65_534`).
+    slot: u16,
+    /// Per-cache tag distinguishing engines so cross-engine handles reject in
+    /// one compare without inspecting cache entries.
+    engine_tag: u16,
+}
+
+impl ShapeHandle {
+    #[inline]
+    const fn new(slot: u32, generation: NonZeroU32, engine_tag: u16) -> Self {
+        debug_assert!(slot < u16::MAX as u32, "cache capacity is a u16");
+        Self {
+            generation,
+            slot: slot as u16,
+            engine_tag,
+        }
+    }
+}
+
+const _: () = assert!(size_of::<ShapeHandle>() == 8, "ShapeHandle is 8 bytes");
+const _: () = assert!(
+    size_of::<Option<ShapeHandle>>() == 8,
+    "Option<ShapeHandle> uses the NonZeroU32 niche"
+);
+
+/// Advance a slot's generation counter, wrapping cleanly past `0`.
+#[inline]
+const fn next_generation(generation: NonZeroU32) -> NonZeroU32 {
+    match NonZeroU32::new(generation.get().wrapping_add(1)) {
+        Some(next) => next,
+        None => NonZeroU32::MIN,
+    }
+}
+
 struct CacheEntry {
     key: TextKey,
     /// The shaped string: the key holds only its hash, so every hit
     /// compares it.
     content: Box<str>,
     shaped: Arc<ShapedText>,
+    /// Generation counter for this slot, bumped on every overwrite so stale
+    /// [`ShapeHandle`]s reject in O(1).
+    generation: NonZeroU32,
+    /// Mirror of [`Bucket::fit`] for this entry so [`ShapeHandle`] hits check
+    /// `Unbounded` width fit without touching [`ShapeTable`].
+    fit: u16,
 }
+
+impl CacheEntry {
+    /// Whether this `Unbounded` entry serves a request `px` pixels wide
+    /// (identical to `Bucket::may_serve` + `FIT_ASK` exact check).
+    #[inline]
+    fn may_serve(&self, px: u32, style: &TextStyle) -> bool {
+        let fit = self.fit;
+        u32::from(fit) <= px.min(u32::from(Bucket::FIT_ASK))
+            && (fit != Bucket::FIT_ASK || ShapeCache::check_fit_ask(&self.shaped, style, px))
+    }
+}
+
+const _: () = assert!(size_of::<CacheEntry>() == 80, "CacheEntry is 80 bytes");
 
 /// A [`ShapeTable`] bucket: its entry's index, and for an `Unbounded` entry
 /// the narrowest whole width its shape fits ([`ShapedText::min_fit_px`]), so
@@ -466,6 +561,9 @@ pub(crate) struct ShapeCache {
     /// Whether this frame already filled every slot (`this_ins + this_hit
     /// == capacity`) and counted itself in [`Self::crowded_frames`].
     crowded: bool,
+    /// Per-cache tag embedded in every issued [`ShapeHandle`] so cross-engine
+    /// handles reject in one compare without touching `entries`.
+    engine_tag: u16,
     /// The next slot the hand looks at.
     hand: u32,
     /// The slot most recently populated by `insert` (or `NO_SLOT`), checked
@@ -526,6 +624,7 @@ impl ShapeCache {
             stale_floor: Self::OLD_HIT,
             touched: false,
             crowded: false,
+            engine_tag: next_cache_tag(),
             hand: 0,
             last_inserted: Self::NO_SLOT,
             this_ins: 0,
@@ -694,6 +793,89 @@ impl ShapeCache {
         &self.entries[slot.0 as usize].shaped
     }
 
+    /// Mark `slot` hit this frame without returning its shape.
+    #[inline]
+    pub(crate) fn touch(&mut self, slot: Slot) {
+        self.visit(slot.0);
+    }
+
+    /// Build the [`ShapeHandle`] and borrow the [`Arc<ShapedText>`] for `slot`
+    /// without altering its frame stamp.
+    #[inline]
+    pub(crate) fn handle_and_shaped(&self, slot: Slot) -> (ShapeHandle, &Arc<ShapedText>) {
+        let entry = &self.entries[slot.0 as usize];
+        (
+            ShapeHandle::new(slot.0, entry.generation, self.engine_tag),
+            &entry.shaped,
+        )
+    }
+
+    /// Validate `handle` with no text hashing and no hash-table probe: one
+    /// metadata check (engine tag, slot bounds, generation, style/scale
+    /// `prefix`, and requested width lane `req_width`) plus one byte-slice
+    /// equality check of `content`.
+    #[inline]
+    pub(crate) fn matches_handle(
+        &self,
+        handle: ShapeHandle,
+        prefix: &StyleKeyPrefix,
+        req_width: WidthKey,
+        content: &str,
+        style: &TextStyle,
+    ) -> bool {
+        if handle.engine_tag != self.engine_tag {
+            return false;
+        }
+        let Some(entry) = self.entries.get(usize::from(handle.slot)) else {
+            return false;
+        };
+        if entry.generation != handle.generation {
+            return false;
+        }
+        let content_len = u32::try_from(content.len()).unwrap_or(u32::MAX);
+        if !entry.key.matches_prefix(prefix, content_len) {
+            return false;
+        }
+        let width_ok = match req_width {
+            WidthKey::Unbounded => entry.key.width() == WidthKey::Unbounded,
+            WidthKey::Px(px) => {
+                entry.key.width() == WidthKey::Px(px)
+                    || (entry.key.width() == WidthKey::Unbounded && entry.may_serve(px, style))
+            }
+        };
+        width_ok && &*entry.content == content
+    }
+
+    /// Return the shape for a `handle` just validated by [`Self::matches_handle`],
+    /// marking its slot hit in the frame clock.
+    #[inline]
+    pub(crate) fn get_validated(&mut self, handle: ShapeHandle) -> &Arc<ShapedText> {
+        let slot = usize::from(handle.slot);
+        self.visit(u32::from(handle.slot));
+        &self.entries[slot].shaped
+    }
+
+    /// Look up `handle` by `(engine_tag, slot, generation)` alone in O(1),
+    /// marking the slot hit in the frame clock on a match and returning `None`
+    /// if the handle came from another cache or was evicted/overwritten.
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn resolve_handle(&mut self, handle: ShapeHandle) -> Option<&Arc<ShapedText>> {
+        if handle.engine_tag != self.engine_tag {
+            return None;
+        }
+        let slot = usize::from(handle.slot);
+        let live = self
+            .entries
+            .get(slot)
+            .is_some_and(|entry| entry.generation == handle.generation);
+        if !live {
+            return None;
+        }
+        self.visit(u32::from(handle.slot));
+        Some(&self.entries[slot].shaped)
+    }
+
     /// Mark `slot` hit this frame, writing nothing when it already was.
     #[inline]
     fn visit(&mut self, slot: u32) {
@@ -785,16 +967,18 @@ impl ShapeCache {
                 entries[usize::from(bucket.slot)].key == target
             }) {
                 let slot = u32::from(self.table.buckets[at].slot);
-                self.table
-                    .write_at(at, target_tag, Bucket::new(slot, target, &shaped, style));
+                let bucket = Bucket::new(slot, target, &shaped, style);
+                self.table.write_at(at, target_tag, bucket);
                 let entry = &mut self.entries[slot as usize];
                 entry.content = content;
                 entry.shaped = shaped;
+                entry.generation = next_generation(entry.generation);
+                entry.fit = bucket.fit;
                 self.visit(slot);
                 return Slot(slot);
             }
         }
-        let (slot, evicting) = if self.entries.len() < self.capacity {
+        let (slot, bucket, evicting) = if self.entries.len() < self.capacity {
             if self.entries.len() == self.entries.capacity() {
                 // Doubling, but never past the capacity.
                 let room = self.capacity - self.entries.len();
@@ -802,12 +986,15 @@ impl ShapeCache {
                     .reserve_exact(self.entries.len().max(16).min(room));
             }
             let slot = self.entries.len() as u32;
+            let bucket = Bucket::new(slot, target, &shaped, style);
             self.entries.push(CacheEntry {
                 key: target,
                 content,
                 shaped,
+                generation: NonZeroU32::MIN,
+                fit: bucket.fit,
             });
-            (slot, false)
+            (slot, bucket, false)
         } else {
             let slot = self.victim();
             let old_tag = tag_of(&self.entries[slot as usize].key);
@@ -816,15 +1003,17 @@ impl ShapeCache {
             self.table.remove(old_tag, slot as u16, |moved| {
                 tag_of(&entries[usize::from(moved)].key) as usize & mask
             });
+            let bucket = Bucket::new(slot, target, &shaped, style);
             let entry = &mut self.entries[slot as usize];
             entry.key = target;
             entry.content = content;
             entry.shaped = shaped;
+            entry.generation = next_generation(entry.generation);
+            entry.fit = bucket.fit;
             self.evictions += 1;
-            (slot, true)
+            (slot, bucket, true)
         };
         self.mark_inserted(slot, evicting);
-        let bucket = Bucket::new(slot, target, &self.entries[slot as usize].shaped, style);
         if home_empty {
             debug_assert!(self.table.is_empty_at(target_home));
             self.table.write_at(target_home, target_tag, bucket);
@@ -1071,6 +1260,11 @@ impl ShapeCache {
         let keys: Vec<TextKey> = self.entries.iter().map(|entry| entry.key).collect();
         for (slot, key) in keys.iter().enumerate() {
             assert_eq!(self.slot_of(*key), Some(slot as u32), "the table finds it");
+            assert_eq!(
+                self.entries[slot].fit,
+                self.bucket_of(*key).expect("held").fit,
+                "entry.fit mirrors bucket.fit"
+            );
         }
         assert!(
             self.used.len().is_multiple_of(8) && self.used.len() - self.capacity < 8,
@@ -3068,5 +3262,96 @@ mod tests {
              the same misses in both runs: {again:?} slow in both, rehashes at {rehash_misses:?}"
         );
         println!("control: slow at the same miss in both runs: {again:?}");
+    }
+
+    /// F-381: slot generations start at 1, increment on in-place replacement
+    /// and eviction overwrite, wrap cleanly from `u32::MAX` to `1` (never 0),
+    /// and reject stale handles at both small capacity and the 65,535 limit.
+    #[test]
+    fn shape_handle_generation_bumps_on_eviction_replace_and_wraps_past_zero() {
+        let library = tuffy();
+        let style = TextStyle::default();
+        let prefix = StyleKeyPrefix::for_style(&style, 1.0);
+        let dummy = Arc::new(fresh(&library, "AAPL", &style, 1.0, None));
+        let key_of = |text: &str| TextKey::scaled_px(text, &style, None, 1.0);
+
+        let mut cache = ShapeCache::new(NonZeroU16::new(2).expect("nonzero"));
+        let s0 = cache.insert(key_of("one"), "one", &style, Arc::clone(&dummy));
+        let (h0, _) = cache.handle_and_shaped(s0);
+        assert_eq!(h0.slot, 0);
+        assert_eq!(h0.generation, NonZeroU32::MIN);
+        assert!(cache.matches_handle(h0, &prefix, WidthKey::Unbounded, "one", &style));
+        assert!(cache.resolve_handle(h0).is_some());
+
+        // In-place replacement of the same key (same byte length, simulated
+        // hash collision) bumps generation so `h0` goes stale.
+        let s0_rep = cache.insert(key_of("one"), "uno", &style, Arc::clone(&dummy));
+        assert_eq!(s0_rep, s0);
+        let (h0_rep, _) = cache.handle_and_shaped(s0_rep);
+        assert_eq!(h0_rep.slot, 0);
+        assert_eq!(h0_rep.generation.get(), 2);
+        assert!(cache.resolve_handle(h0).is_none(), "old handle rejected");
+        assert!(!cache.matches_handle(h0, &prefix, WidthKey::Unbounded, "uno", &style));
+        assert!(cache.matches_handle(h0_rep, &prefix, WidthKey::Unbounded, "uno", &style));
+
+        // Force wrap past u32::MAX on eviction of slot 0.
+        let _s1 = cache.insert(key_of("two"), "two", &style, Arc::clone(&dummy));
+        cache.begin_frame();
+        let _ = cache.get(Slot(1)); // keep slot 1 warm so slot 0 evicts
+        cache.entries[0].generation = NonZeroU32::MAX;
+        let h_max = ShapeHandle::new(0, NonZeroU32::MAX, cache.engine_tag);
+        assert!(cache.resolve_handle(h_max).is_some());
+        // Cross-engine tag mismatch rejects immediately even at the same slot & generation.
+        let foreign_tag = ShapeHandle::new(0, NonZeroU32::MAX, cache.engine_tag.wrapping_add(1));
+        assert!(
+            cache.resolve_handle(foreign_tag).is_none(),
+            "cross-engine tag must reject in resolve_handle"
+        );
+        assert!(
+            !cache.matches_handle(foreign_tag, &prefix, WidthKey::Unbounded, "uno", &style),
+            "cross-engine tag must reject in matches_handle even when text/style match"
+        );
+        cache.begin_frame();
+        let _ = cache.get(Slot(1));
+        cache.begin_frame();
+        let _ = cache.get(Slot(1));
+        let s_evict = cache.insert(key_of("three"), "three", &style, Arc::clone(&dummy));
+        assert_eq!(s_evict, Slot(0), "slot 0 evicted");
+        let (h_wrap, _) = cache.handle_and_shaped(s_evict);
+        assert_eq!(
+            h_wrap.generation,
+            NonZeroU32::MIN,
+            "generation wraps u32::MAX -> 1, never 0"
+        );
+        assert!(
+            cache.resolve_handle(h_max).is_none(),
+            "u32::MAX handle now stale"
+        );
+        assert!(cache.matches_handle(h_wrap, &prefix, WidthKey::Unbounded, "three", &style));
+
+        // Full 65,535-entry limit: slot 65,534 handle works and rejects after eviction.
+        let mut max_cache = ShapeCache::new(NonZeroU16::MAX);
+        let cap = usize::from(NonZeroU16::MAX.get());
+        let mut last_handle = None;
+        for i in 0..cap {
+            let text = format!("k{i}");
+            let slot = max_cache.insert(key_of(&text), &text, &style, Arc::clone(&dummy));
+            if i == cap - 1 {
+                last_handle = Some((text, max_cache.handle_and_shaped(slot).0));
+            }
+        }
+        let (last_text, last_h) = last_handle.expect("last handle");
+        assert_eq!(last_h.slot, u16::MAX - 1);
+        assert!(max_cache.matches_handle(last_h, &prefix, WidthKey::Unbounded, &last_text, &style));
+        // Evict one entry from the full 65,535-slot cache and confirm its old handle goes stale.
+        let old_h0 = max_cache.handle_and_shaped(Slot(0)).0;
+        max_cache.begin_frame();
+        let evicted_slot =
+            max_cache.insert(key_of("overflow"), "overflow", &style, Arc::clone(&dummy));
+        assert_eq!(evicted_slot, Slot(0));
+        assert!(max_cache.resolve_handle(old_h0).is_none());
+        let (new_h0, _) = max_cache.handle_and_shaped(evicted_slot);
+        assert_ne!(new_h0, old_h0);
+        assert!(max_cache.matches_handle(new_h0, &prefix, WidthKey::Unbounded, "overflow", &style));
     }
 }

@@ -67,6 +67,7 @@ pub use prewarm::{
 };
 pub use raster::{FaceKey, GlyphRasterizer, RasterFont, RasterImage};
 pub use raster_faces::{RasterError, RasterFaces};
+pub use shape_cache::ShapeHandle;
 pub use style::{
     FontStyle, FontWeight, ShapeAttrs, TextDecoration, TextOverflow, TextShaping, TextStyle,
 };

@@ -134,6 +134,90 @@ fn an_engine_hit_allocates_nothing() {
 }
 
 #[test]
+fn a_handle_hit_allocates_nothing() {
+    let library = FontLibrary::builder()
+        .system_fonts(SystemFonts::None)
+        .font_data(TUFFY)
+        .default_family("Tuffy")
+        .build();
+    let mut engine = TextEngine::new(&library);
+    let plain = engine.style(&TextStyle::default());
+    let label = engine.style(&TextStyle::default().single_line());
+    let texts = [
+        "AAPL 187.42",
+        "MSFT 411.20",
+        "a label that wraps at sixty pixels",
+    ];
+    let mut handles = [[None; 4]; 3];
+    let before = allocations();
+    for (i, &text) in texts.iter().enumerate() {
+        handles[i][0] = Some(
+            engine
+                .shape_with_handle(text, plain, None, 1.0, None)
+                .expect("known")
+                .0,
+        );
+        handles[i][1] = Some(
+            engine
+                .shape_with_handle(text, plain, Some(400), 1.0, None)
+                .expect("known")
+                .0,
+        );
+        handles[i][2] = Some(
+            engine
+                .shape_with_handle(text, plain, Some(60), 1.0, None)
+                .expect("known")
+                .0,
+        );
+        handles[i][3] = Some(
+            engine
+                .shape_with_handle(text, label, Some(40), 1.0, None)
+                .expect("known")
+                .0,
+        );
+    }
+    let misses = engine.shape_invocations();
+    assert!(misses >= 9, "anchor: initial warm misses ({misses})");
+    assert!(allocations() - before > 0, "anchor: misses allocate");
+
+    let before = allocations();
+    for _ in 0..1_000 {
+        for (i, &text) in texts.iter().enumerate() {
+            let (h0, s0) = engine
+                .shape_with_handle(text, plain, None, 1.0, handles[i][0])
+                .expect("known");
+            black_box(s0.width());
+            assert_eq!(Some(h0), handles[i][0]);
+            let (h1, s1) = engine
+                .shape_with_handle(text, plain, Some(400), 1.0, handles[i][1])
+                .expect("known");
+            black_box(s1.width());
+            assert_eq!(Some(h1), handles[i][1]);
+            let (h2, s2) = engine
+                .shape_with_handle(text, plain, Some(60), 1.0, handles[i][2])
+                .expect("known");
+            black_box(s2.width());
+            assert_eq!(Some(h2), handles[i][2]);
+            let (h3, s3) = engine
+                .shape_with_handle(text, label, Some(40), 1.0, handles[i][3])
+                .expect("known");
+            black_box(s3.width());
+            assert_eq!(Some(h3), handles[i][3]);
+        }
+    }
+    assert_eq!(
+        engine.shape_invocations(),
+        misses,
+        "every handle lookup hits"
+    );
+    assert_eq!(
+        allocations() - before,
+        0,
+        "allocations in 1,000 frames of ShapeHandle hits"
+    );
+}
+
+#[test]
 fn place_allocates_nothing() {
     let face = otf::Face::A;
     let library = FontLibrary::builder()
@@ -977,5 +1061,162 @@ fn full_cache_hit_costs_by_id() {
         assert_eq!(engine.shape_invocations(), made);
         assert_eq!(allocations() - before, 0);
         println!("full-cache hit (shape id), {lane}: {best:.1} ns ({count} texts)");
+    }
+}
+
+/// Same lanes as [`hit_costs_by_id`], retaining each text's [`kui_text::ShapeHandle`]
+/// and calling [`TextEngine::shape_with_handle`] (F-381). Timing, so ignored:
+/// run it in release with `--ignored --nocapture`.
+#[test]
+#[ignore = "timing: run in release with --ignored --nocapture"]
+fn hit_costs_with_handle() {
+    use std::time::Instant;
+
+    const ROUNDS: usize = 400;
+    const REPEATS: usize = 7;
+    let library = FontLibrary::builder()
+        .system_fonts(SystemFonts::None)
+        .font_data(TUFFY)
+        .default_family("Tuffy")
+        .build();
+    let plain = TextStyle::default();
+    let label = TextStyle::default().single_line();
+    let texts: Vec<String> = (0..256)
+        .map(|index| format!("PX {:.2}", 100.0 + f64::from(index) * 0.37))
+        .collect();
+    for (lane, style, width, unbounded_first) in [
+        ("no width", plain, None, false),
+        ("fits (1,000 px)", plain, Some(1_000), false),
+        ("wraps (30 px)", plain, Some(30), true),
+        ("wraps, no unbounded entry", plain, Some(30), false),
+        ("label fits (400 px)", label, Some(400), false),
+        ("label cut (40 px)", label, Some(40), true),
+    ] {
+        let mut engine = TextEngine::new(&library);
+        let id = engine.style(&style);
+        black_box(engine.shape("another text", id, None, 1.0));
+        if unbounded_first {
+            for text in &texts {
+                black_box(engine.shape(text, id, None, 1.0));
+            }
+        }
+        let shapes = engine.shape_invocations();
+        let handles: Vec<_> = texts
+            .iter()
+            .map(|text| {
+                engine
+                    .shape_with_handle(text, id, width, 1.0, None)
+                    .expect("known id")
+                    .0
+            })
+            .collect();
+        assert_eq!(engine.shape_invocations() - shapes, texts.len() as u64);
+        let shapes = engine.shape_invocations();
+        let before = allocations();
+        let mut best = f64::MAX;
+        for _ in 0..REPEATS {
+            let started = Instant::now();
+            for _ in 0..ROUNDS {
+                for (text, &handle) in texts.iter().zip(&handles) {
+                    black_box(
+                        engine
+                            .shape_with_handle(
+                                black_box(text),
+                                id,
+                                width,
+                                1.0,
+                                Some(black_box(handle)),
+                            )
+                            .expect("known id")
+                            .1
+                            .width(),
+                    );
+                }
+            }
+            let per_hit = started.elapsed().as_nanos() as f64 / (ROUNDS * texts.len()) as f64;
+            best = best.min(per_hit);
+        }
+        assert_eq!(engine.shape_invocations(), shapes);
+        assert_eq!(allocations() - before, 0);
+        println!("hit (shape handle), {lane}: {best:.1} ns");
+    }
+}
+
+/// Same lanes as [`full_cache_hit_costs_by_id`], retaining each text's
+/// [`kui_text::ShapeHandle`] and calling [`TextEngine::shape_with_handle`]
+/// (F-381). Timing, so ignored: run it in release with `--ignored --nocapture`.
+#[test]
+#[ignore = "timing: run in release with --ignored --nocapture"]
+fn full_cache_hit_costs_with_handle() {
+    use std::time::Instant;
+
+    const REPEATS: usize = 7;
+    const ROUNDS: usize = 20;
+    let library = FontLibrary::builder()
+        .system_fonts(SystemFonts::None)
+        .font_data(TUFFY)
+        .default_family("Tuffy")
+        .build();
+    let plain = TextStyle::default();
+    let label = TextStyle::default().single_line();
+    for (lane, style, width, count, unbounded_first) in [
+        ("no width", plain, None, 10_000, false),
+        ("fits (1,000 px)", plain, Some(1_000), 10_000, false),
+        ("wraps (30 px)", plain, Some(30), 5_000, true),
+        ("label cut (40 px)", label, Some(40), 5_000, true),
+    ] {
+        let texts: Vec<String> = (0..count)
+            .map(|index| format!("PX {:.2}", 100.0 + index as f64 * 0.37))
+            .collect();
+        let mut engine = TextEngine::new(&library);
+        let id = engine.style(&style);
+        if unbounded_first {
+            for text in &texts {
+                black_box(engine.shape(text, id, None, 1.0));
+            }
+        }
+        let handles: Vec<_> = texts
+            .iter()
+            .map(|text| {
+                engine
+                    .shape_with_handle(text, id, width, 1.0, None)
+                    .expect("known id")
+                    .0
+            })
+            .collect();
+        let order: Vec<(&String, _)> = (0..count)
+            .map(|index| {
+                let at = (index * 7_919) % count;
+                (&texts[at], handles[at])
+            })
+            .collect();
+        let made = engine.shape_invocations();
+        let before = allocations();
+        let mut best = f64::MAX;
+        for _ in 0..REPEATS {
+            let started = Instant::now();
+            for _ in 0..ROUNDS {
+                for &(text, handle) in &order {
+                    black_box(
+                        engine
+                            .shape_with_handle(
+                                black_box(text),
+                                id,
+                                width,
+                                1.0,
+                                Some(black_box(handle)),
+                            )
+                            .expect("known id")
+                            .1
+                            .width(),
+                    );
+                }
+            }
+            let per_hit = started.elapsed().as_nanos() as f64 / (ROUNDS * count) as f64;
+            best = best.min(per_hit);
+        }
+        assert_eq!(engine.shape_invocations(), made);
+        assert_eq!(allocations() - before, 0);
+        println!("full-cache hit (shape handle), {lane}: {best:.1} ns ({count} texts)");
     }
 }

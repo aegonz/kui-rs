@@ -12,7 +12,7 @@
 //! A miss builds a `TextBuffer` (ellipsis search, separator guard, letter
 //! spacing) and keeps the `ShapedText` made from it. Widths come in whole
 //! device pixels ([`TextEngine::shape`]), keyed in one lane
-//! ([`WidthKey::Px`](crate::text_key::WidthKey::Px)), and a fitting
+//! ([`WidthKey::Px`]), and a fitting
 //! shape is shared across widths under `Unbounded` ([`ShapedText::fits`]).
 //! There is no laid-out alias: a caller paints at the width it measured
 //! at, so it asks for the same key twice.
@@ -39,12 +39,12 @@ use crate::numeric::table::NumericTables;
 use crate::numeric::{NumericFace, NumericKey};
 use crate::prewarm::{FontSpec, PREWARM_SAMPLE, TemplateKey, template_glyphs_of};
 use crate::raster::{FaceKey, RasterFont};
-use crate::shape_cache::{ShapeCache, Slot};
+use crate::shape_cache::{ShapeCache, ShapeHandle, Slot};
 use crate::style::{TextShaping, TextStyle};
 use crate::text_buffer::{
     EllipsisContext, EllipsisMetrics, EllipsisScratch, PLACEHOLDER_METRICS, text_style_to_attrs,
 };
-use crate::text_key::{EllipsisStyleKey, StyleKeyPrefix, bounds_width};
+use crate::text_key::{EllipsisStyleKey, StyleKeyPrefix, WidthKey, bounds_width};
 use crate::{ShapedText, TextBuffer, TextKey};
 
 /// Entries a shape cache holds, until the cache is bounded by bytes.
@@ -121,10 +121,15 @@ impl ResolvedStyle {
     }
 
     #[inline]
-    fn key_for(&mut self, content: &str, max_width_px: Option<u32>, scale: f32) -> TextKey {
+    fn ensure_scale(&mut self, scale: f32) {
         if self.key_prefix.scale_bits() != scale.to_bits() {
             self.rescale(scale);
         }
+    }
+
+    #[inline]
+    fn key_for(&mut self, content: &str, max_width_px: Option<u32>, scale: f32) -> TextKey {
+        self.ensure_scale(scale);
         self.key_prefix
             .key(content, max_width_px, self.bounds_width)
     }
@@ -411,16 +416,106 @@ impl TextEngine {
         // First, so a second thread asserts in debug builds whether or not
         // the id is in the table.
         self.owner.check();
+        if id.index() >= self.styles.len() {
+            self.note_unknown_style();
+            return None;
+        }
+        let slot = self.lookup_slot(text, id, max_width_px, scale);
+        Some(self.cache.shaped(slot))
+    }
+
+    /// Look up or shape `(text, id, max_width_px, scale)` in the cache,
+    /// marking hits in the frame clock and leaving fresh inserts stamped as
+    /// inserted. Caller must have validated `id.index() < self.styles.len()`.
+    #[inline]
+    fn lookup_slot(
+        &mut self,
+        text: &str,
+        id: StyleId,
+        max_width_px: Option<u32>,
+        scale: f32,
+    ) -> Slot {
+        let resolved = &mut self.styles[id.index()];
+        let key = resolved.key_for(text, max_width_px, scale);
+        if let Some(slot) = self.cache.find(key, text, &resolved.style) {
+            self.cache.touch(slot);
+            slot
+        } else {
+            self.shape_miss_for_id(key, text, id, scale)
+        }
+    }
+
+    /// The shape of `text` in the style registered as `id`, at `max_width_px`
+    /// whole device pixels and `scale`, paired with a retained [`ShapeHandle`].
+    ///
+    /// When `handle` is `Some(h)` and still names a live cache slot in this
+    /// engine whose generation, style, scale/hinting, width fit, and exact
+    /// `text` bytes all match, this performs no text hashing and no hash-table
+    /// probe (one metadata check plus one byte-slice equality check of `text`),
+    /// marks the slot hit in the frame clock, and returns `Some((h, shaped))`.
+    /// Whenever `handle` is `None`, stale (evicted), from another engine, or
+    /// mismatched on any input, it falls back seamlessly to the normal
+    /// lookup/shaping path and returns the refreshed handle.
+    ///
+    /// Returns `None` for an `id` past the style table (counted in
+    /// [`Self::unknown_styles`]) without shaping.
+    pub fn shape_with_handle(
+        &mut self,
+        text: &str,
+        id: StyleId,
+        max_width_px: Option<u32>,
+        scale: f32,
+        handle: Option<ShapeHandle>,
+    ) -> Option<(ShapeHandle, &Arc<ShapedText>)> {
+        self.owner.check();
         let Some(resolved) = self.styles.get_mut(id.index()) else {
             self.note_unknown_style();
             return None;
         };
-        let key = resolved.key_for(text, max_width_px, scale);
-        if let Some(slot) = self.cache.find(key, text, &resolved.style) {
-            return Some(self.cache.get(slot));
+        resolved.ensure_scale(scale);
+        let req_width = WidthKey::for_px_bounded(resolved.bounds_width, max_width_px);
+        if let Some(handle) = handle
+            && self.cache.matches_handle(
+                handle,
+                &resolved.key_prefix,
+                req_width,
+                text,
+                &resolved.style,
+            )
+        {
+            return Some((handle, self.cache.get_validated(handle)));
         }
-        let slot = self.shape_miss_for_id(key, text, id, scale);
-        Some(self.cache.shaped(slot))
+        Some(self.shape_with_handle_slow(text, id, max_width_px, scale))
+    }
+
+    /// Fallback path for [`Self::shape_with_handle`] when no handle was given,
+    /// its slot was evicted, or any shaping input changed. Kept out of line so
+    /// the fast handle-hit path carries no hash-table or shaping stack frame.
+    #[inline(never)]
+    fn shape_with_handle_slow(
+        &mut self,
+        text: &str,
+        id: StyleId,
+        max_width_px: Option<u32>,
+        scale: f32,
+    ) -> (ShapeHandle, &Arc<ShapedText>) {
+        let slot = self.lookup_slot(text, id, max_width_px, scale);
+        self.cache.handle_and_shaped(slot)
+    }
+
+    /// Test-only O(1) lookup by `(engine_tag, slot, generation)` alone,
+    /// marking the slot hit in the frame clock on a match and returning `None`
+    /// once evicted, overwritten, or issued by another engine.
+    ///
+    /// Wrong-pixels hazard if exposed broadly: does not check `id`, `text`,
+    /// `max_width_px`, or `scale` (a scale change between measure and paint
+    /// would still resolve the old scale's live slot). Production callers must
+    /// use [`Self::shape_with_handle`].
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn resolve_handle(&mut self, handle: ShapeHandle) -> Option<&Arc<ShapedText>> {
+        self.owner.check();
+        self.cache.resolve_handle(handle)
     }
 
     /// The shape of `text` in `style` at `max_width_px` whole device pixels
@@ -2622,5 +2717,391 @@ pub(crate) mod tests {
         assert_eq!(std::mem::size_of::<StyleKeyPrefix>(), 40);
         assert_eq!(std::mem::size_of::<EllipsisMetrics>(), 12);
         assert_eq!(std::mem::size_of::<ResolvedStyle>(), 128);
+    }
+
+    /// F-355 R1: `ResolvedStyle::key_for` rescales its cached `key_prefix`
+    /// and clears cached `ellipsis` metrics across `A -> B -> C -> A` scale
+    /// round trips, staying bit-identical to fresh `TextKey::scaled_px`.
+    #[test]
+    fn resolved_style_key_for_rescales_across_scale_round_trips() {
+        let base = TextStyle::default();
+        let styles = [
+            base.font_size(14.0),
+            base.font_size(10.0).letter_spacing(0.5).single_line(),
+            base.font_size(20.0).single_line(),
+            base.font_size(13.0)
+                .max_lines(2)
+                .overflow(TextOverflow::Ellipsis),
+            base.font_size(16.0).bold().italic().max_lines(1),
+        ];
+        let scales = [1.0_f32, 2.0, 1.25, 0.5, 2.0, 1.0];
+        let widths = [None, Some(40), Some(200), Some(crate::MAX_EXACT_PX + 1)];
+        let texts = ["", "AAPL 187.42", "longer headline with ellipsis"];
+        let dummy_ellipsis = EllipsisMetrics {
+            width: 12.0,
+            reach: 11.5,
+            clusters: 3,
+        };
+        for style in &styles {
+            let mut resolved = ResolvedStyle::new(*style, FamilyStatus::Installed, None);
+            let mut prev_scale_bits = 1.0_f32.to_bits();
+            for &scale in &scales {
+                resolved.ellipsis = Some(dummy_ellipsis);
+                for &width in &widths {
+                    for &text in &texts {
+                        let got = resolved.key_for(text, width, scale);
+                        let want = TextKey::scaled_px(text, style, width, scale);
+                        assert_eq!(got, want, "{text:?} {style:?} x{scale} w={width:?}");
+                        assert_eq!(
+                            got.lane_hash(),
+                            want.lane_hash(),
+                            "lane_hash parity: {text:?} {style:?} x{scale} w={width:?}"
+                        );
+                    }
+                }
+                if scale.to_bits() != prev_scale_bits {
+                    assert!(
+                        resolved.ellipsis.is_none(),
+                        "scale change must clear cached ellipsis metrics"
+                    );
+                    prev_scale_bits = scale.to_bits();
+                } else {
+                    assert_eq!(
+                        resolved.ellipsis,
+                        Some(dummy_ellipsis),
+                        "same scale must preserve cached ellipsis metrics"
+                    );
+                }
+            }
+        }
+    }
+
+    /// F-381: `shape_with_handle` matches `shape(id)` and `fresh()` across
+    /// unbounded, fitting resizes (reusing the same handle), wrapping,
+    /// ellipsis cuts, scale switches (`1x <-> 2x`), F-305 hinting boundaries,
+    /// RTL text, multi-line ellipsis, paint-only style aliases, unknown
+    /// `StyleId`s, and handles from another engine.
+    #[test]
+    fn shape_with_handle_matches_shape_across_scales_widths_and_hinting() {
+        let library = bundled()
+            .font_data(TUFFY)
+            .font_data(PLEX)
+            .default_family("Tuffy")
+            .build();
+        let mut engine = TextEngine::new(&library);
+        let mut fonts = library.font_system();
+
+        let plain = TextStyle::default().font_size(14.0);
+        let plain_red = plain.color(Color::RED);
+        let label = TextStyle::default().font_size(14.0).single_line();
+
+        let plain_id = engine.style(&plain);
+        let red_id = engine.style(&plain_red);
+        let label_id = engine.style(&label);
+
+        let text = "AAPL 187.42 +1.3% extended";
+
+        // 1. Initial `None` handle -> shapes once, returns `(handle, &Arc<ShapedText>)`;
+        //    steady & fitting resizes reuse the exact handle and Arc.
+        let (h_fit, shaped) = engine
+            .shape_with_handle(text, label_id, Some(400), 1.0, None)
+            .expect("known id");
+        let kept_arc = Arc::clone(shaped);
+        let ref_fit = fresh_in(&mut fonts, text, &label, 1.0, Some(400.0));
+        assert_same_layout(&kept_arc, &ref_fit, "initial fit");
+        let made = shapes(&engine);
+        for w in [400, 350, 260, ref_fit.size.width as u32] {
+            let (h_next, s_next) = engine
+                .shape_with_handle(text, label_id, Some(w), 1.0, Some(h_fit))
+                .expect("known id");
+            assert_eq!(h_next, h_fit, "fitting width {w} reuses unbounded handle");
+            assert!(
+                Arc::ptr_eq(s_next, &kept_arc),
+                "handle hit returns the same Arc<ShapedText>"
+            );
+            assert_same_layout(s_next, &ref_fit, &format!("fit resize {w}"));
+        }
+        assert_eq!(shapes(&engine), made, "no reshapes across fitting resizes");
+
+        // 2. Shrink below fit -> falls back, cuts, and returns a distinct handle.
+        let (h_cut, cut_shaped) = engine
+            .shape_with_handle(text, label_id, Some(60), 1.0, Some(h_fit))
+            .expect("known id");
+        assert_ne!(h_cut, h_fit, "cut at 60 px gets its own bounded handle");
+        let ref_cut = fresh_in(&mut fonts, text, &label, 1.0, Some(60.0));
+        assert_same_layout(cut_shaped, &ref_cut, "cut at 60 px");
+        assert!(cut_shaped.fit.truncated);
+        // Repeat at 60 px hits the cut handle with zero extra shapes.
+        let made = shapes(&engine);
+        let (h_cut2, cut_shaped2) = engine
+            .shape_with_handle(text, label_id, Some(60), 1.0, Some(h_cut))
+            .expect("known id");
+        assert_eq!(h_cut2, h_cut);
+        assert_same_layout(cut_shaped2, &ref_cut, "repeat cut hit");
+        assert_eq!(shapes(&engine), made);
+        // Widen back from cut handle (60 px -> 400 px): falls back to `h_fit`!
+        let (h_back, back_shaped) = engine
+            .shape_with_handle(text, label_id, Some(400), 1.0, Some(h_cut))
+            .expect("known id");
+        assert_eq!(h_back, h_fit, "widening recovers the live unbounded handle");
+        assert_same_layout(back_shaped, &ref_fit, "widen back to 400 px");
+        assert_eq!(
+            shapes(&engine),
+            made,
+            "reused existing unbounded cache slot"
+        );
+
+        // 3. Scale switch `1x <-> 2x`.
+        let (h_2x, shaped_2x) = engine
+            .shape_with_handle(text, label_id, Some(400), 2.0, Some(h_fit))
+            .expect("known id");
+        assert_ne!(h_2x, h_fit, "2x scale cannot reuse 1x handle");
+        assert_same_layout(
+            shaped_2x,
+            &fresh_in(&mut fonts, text, &label, 2.0, Some(400.0)),
+            "2x scale",
+        );
+
+        // 4. Paint-only style alias shares handle; unknown `StyleId` & foreign handle fall back.
+        let (h_plain, _) = engine
+            .shape_with_handle("PaintAlias", plain_id, None, 1.0, None)
+            .expect("known");
+        let made = shapes(&engine);
+        let (h_red, _) = engine
+            .shape_with_handle("PaintAlias", red_id, None, 1.0, Some(h_plain))
+            .expect("known");
+        assert_eq!(h_red, h_plain, "paint-only color change reuses handle");
+        assert_eq!(shapes(&engine), made);
+
+        // Foreign handle from another engine (even with identical slot 0 / gen 1 / text)
+        // is rejected by engine_tag in both `resolve_handle` and `shape_with_handle`.
+        let mut other = TextEngine::new(&library);
+        let other_label = other.style(&label);
+        let (foreign_h, _) = other
+            .shape_with_handle("FOREIGN TEXT", other_label, None, 1.0, None)
+            .expect("known");
+        assert!(
+            engine.resolve_handle(foreign_h).is_none(),
+            "cross-engine handle rejected by engine_tag in resolve_handle"
+        );
+        let (safe_h, safe_s) = engine
+            .shape_with_handle(text, label_id, Some(400), 1.0, Some(foreign_h))
+            .expect("known");
+        assert_same_layout(safe_s, &ref_fit, "foreign handle falls back safely");
+        assert_eq!(safe_h, h_fit);
+        assert_ne!(safe_h, foreign_h);
+
+        // Identical text at identical slot 0 / gen 1 in a fresh engine still gets a distinct tag!
+        let mut twin = TextEngine::new(&library);
+        let twin_label = twin.style(&label);
+        let (twin_h, _) = twin
+            .shape_with_handle(text, twin_label, Some(400), 1.0, None)
+            .expect("known");
+        assert_ne!(twin_h, h_fit, "distinct engines issue distinct engine_tag");
+        assert!(
+            engine.resolve_handle(twin_h).is_none(),
+            "twin engine handle rejected by engine_tag"
+        );
+        let (local_h, _) = engine
+            .shape_with_handle(text, label_id, Some(400), 1.0, Some(twin_h))
+            .expect("known");
+        assert_eq!(
+            local_h, h_fit,
+            "foreign twin handle refreshes to local handle"
+        );
+
+        assert!(
+            engine
+                .shape_with_handle(text, StyleId::at(99), None, 1.0, Some(h_fit))
+                .is_none()
+        );
+        assert_eq!(engine.unknown_styles(), 1);
+    }
+
+    /// F-381: `shape_with_handle` preserves F-305 hinting boundaries
+    /// (`20 px @ 1x` vs `10 px @ 2x`), never shares RTL or truncated
+    /// multi-line entries across widths.
+    #[test]
+    fn shape_with_handle_enforces_hinting_rtl_and_multiline_bounds() {
+        let library = bundled()
+            .font_data(TUFFY)
+            .font_data(PLEX)
+            .default_family("Tuffy")
+            .build();
+        let mut engine = TextEngine::new(&library);
+        let mut fonts = library.font_system();
+
+        let plain = TextStyle::default().font_size(14.0);
+        let multi = TextStyle::default()
+            .font_size(13.0)
+            .max_lines(2)
+            .overflow(TextOverflow::Ellipsis);
+        let hinted20 = TextStyle::default().font_size(20.0).single_line();
+        let unhinted10 = TextStyle::default().font_size(10.0).single_line();
+        let plain_id = engine.style(&plain);
+        let multi_id = engine.style(&multi);
+        let hinted_id = engine.style(&hinted20);
+        let unhinted_id = engine.style(&unhinted10);
+
+        let (h_hint, s_hint) = engine
+            .shape_with_handle("Hinting 187.42", hinted_id, Some(120), 1.0, None)
+            .expect("known");
+        assert!(
+            s_hint
+                .displayed_runs()
+                .iter()
+                .flat_map(|r| r.located())
+                .all(|(k, _)| !k.flags().contains(CacheKeyFlags::DISABLE_HINTING))
+        );
+        let (h_unhint, s_unhint) = engine
+            .shape_with_handle("Hinting 187.42", unhinted_id, Some(120), 2.0, Some(h_hint))
+            .expect("known");
+        assert_ne!(
+            h_hint, h_unhint,
+            "F-305 hinted vs unhinted separate handles"
+        );
+        assert!(
+            s_unhint
+                .displayed_runs()
+                .iter()
+                .flat_map(|r| r.located())
+                .all(|(k, _)| k.flags().contains(CacheKeyFlags::DISABLE_HINTING))
+        );
+
+        let hebrew = "\u{5e9}\u{5dc}\u{5d5}\u{5dd}";
+        let (h_rtl_unb, _) = engine
+            .shape_with_handle(hebrew, plain_id, None, 1.0, None)
+            .expect("known");
+        let (h_rtl_300, rtl_300) = engine
+            .shape_with_handle(hebrew, plain_id, Some(300), 1.0, Some(h_rtl_unb))
+            .expect("known");
+        assert_ne!(h_rtl_300, h_rtl_unb, "RTL is never shared across widths");
+        assert_same_layout(
+            rtl_300,
+            &fresh_in(&mut fonts, hebrew, &plain, 1.0, Some(300.0)),
+            "RTL at 300 px",
+        );
+
+        let three = "one\ntwo\nthree";
+        let (h_m_unb, _) = engine
+            .shape_with_handle(three, multi_id, None, 1.0, None)
+            .expect("known");
+        let (h_m_400, m_400) = engine
+            .shape_with_handle(three, multi_id, Some(400), 1.0, Some(h_m_unb))
+            .expect("known");
+        assert_ne!(
+            h_m_400, h_m_unb,
+            "truncated multi-line never shared across widths"
+        );
+        assert_same_layout(
+            m_400,
+            &fresh_in(&mut fonts, three, &multi, 1.0, Some(400.0)),
+            "multi-line at 400 px",
+        );
+    }
+
+    /// F-381: text mutation while holding an old handle never returns stale
+    /// glyphs; cache eviction invalidates old handles cleanly; and both
+    /// `shape_with_handle` and `resolve_handle` mark slots hit in the 5-tier
+    /// clock so active handle-read entries are never evicted as cold.
+    #[test]
+    fn shape_with_handle_rejects_text_mutation_eviction_and_touches_clock() {
+        let library = tuffy();
+        let mut engine = TextEngine::new(&library);
+        let mut fonts = library.font_system();
+        let style = TextStyle::default().font_size(14.0);
+        let id = engine.style(&style);
+
+        // 1. Text mutation while holding an old handle (same length AND different length).
+        let (h_a, _) = engine
+            .shape_with_handle("AAPL 187.42", id, None, 1.0, None)
+            .expect("known");
+        let (h_same_len, s_same_len) = engine
+            .shape_with_handle("AAPL 187.43", id, None, 1.0, Some(h_a))
+            .expect("known");
+        assert_ne!(
+            h_same_len, h_a,
+            "same-length text mutation must miss handle"
+        );
+        assert_same_layout(
+            s_same_len,
+            &fresh_in(&mut fonts, "AAPL 187.43", &style, 1.0, None),
+            "same-length mutation",
+        );
+        let (h_diff_len, s_diff_len) = engine
+            .shape_with_handle("MSFT 411.20 +1%", id, None, 1.0, Some(h_a))
+            .expect("known");
+        assert_ne!(
+            h_diff_len, h_a,
+            "different-length mutation must miss handle"
+        );
+        assert_same_layout(
+            s_diff_len,
+            &fresh_in(&mut fonts, "MSFT 411.20 +1%", &style, 1.0, None),
+            "different-length mutation",
+        );
+
+        // 2. Small-cap eviction (`cap = 2`) + 5-tier clock touch via `shape_with_handle`.
+        let mut small = TextEngine::new(&library);
+        small.cache = ShapeCache::new(NonZeroU16::new(2).expect("nonzero"));
+        let sid = small.style(&style);
+        let (h1, _) = small
+            .shape_with_handle("keep-me", sid, None, 1.0, None)
+            .expect("known");
+        let (h2, _) = small
+            .shape_with_handle("evict-me", sid, None, 1.0, None)
+            .expect("known");
+        small.begin_frame();
+        // Touch `h1` via `shape_with_handle` so it is stamped hit in the current frame.
+        let (h1_hit, _) = small
+            .shape_with_handle("keep-me", sid, None, 1.0, Some(h1))
+            .expect("known");
+        assert_eq!(h1_hit, h1);
+        // Inserting a 3rd text must evict cold `h2`, keeping handle-touched `h1` alive!
+        let (h3, _) = small
+            .shape_with_handle("third", sid, None, 1.0, None)
+            .expect("known");
+        assert_eq!(small.evictions(), 1);
+        assert!(
+            small.resolve_handle(h1).is_some(),
+            "handle-touched h1 survived"
+        );
+        assert!(small.resolve_handle(h2).is_none(), "evicted h2 is stale");
+        assert!(small.resolve_handle(h3).is_some());
+
+        // Passing stale `h2` into `shape_with_handle` falls back, re-shapes, and refreshes handle.
+        let before_shapes = shapes(&small);
+        let (h2_new, s2_new) = small
+            .shape_with_handle("evict-me", sid, None, 1.0, Some(h2))
+            .expect("known");
+        assert_ne!(h2_new, h2, "refreshed handle has new generation/slot");
+        assert_same_layout(
+            s2_new,
+            &fresh_in(&mut fonts, "evict-me", &style, 1.0, None),
+            "refreshed after eviction",
+        );
+        assert_eq!(shapes(&small), before_shapes + 1, "stale handle re-shaped");
+
+        // 3. `resolve_handle` also marks the slot hit in the frame clock.
+        let mut small2 = TextEngine::new(&library);
+        small2.cache = ShapeCache::new(NonZeroU16::new(2).expect("nonzero"));
+        let sid2 = small2.style(&style);
+        let (r1, _) = small2
+            .shape_with_handle("alpha", sid2, None, 1.0, None)
+            .expect("known");
+        let (r2, _) = small2
+            .shape_with_handle("beta", sid2, None, 1.0, None)
+            .expect("known");
+        small2.begin_frame();
+        assert!(
+            small2.resolve_handle(r1).is_some(),
+            "touch r1 via resolve_handle"
+        );
+        let _ = small2.shape_with_handle("gamma", sid2, None, 1.0, None);
+        assert!(
+            small2.resolve_handle(r1).is_some(),
+            "resolve_handle kept r1 alive"
+        );
+        assert!(small2.resolve_handle(r2).is_none(), "cold r2 was evicted");
     }
 }
