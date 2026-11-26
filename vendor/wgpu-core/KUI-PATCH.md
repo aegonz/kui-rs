@@ -22,10 +22,12 @@
   build rooted in another workspace that depends on KUI's crates would get the
   unfixed registry wgpu-core unless it repeats the entry. To prevent silent
   misbuilds on any platform or feature set (F-214), `src/lib.rs` exports an
-  unconditional `#[doc(hidden)] pub const KUI_WGPU_CORE_PATCH_9958: u32 = 1;`
-  referenced by `crates/kui-render/src/device.rs`, so an outside workspace that
-  omits the `[patch.crates-io]` entry fails to compile. See
-  `docs/v2/outside-workspace.md` and
+  unconditional `#[doc(hidden)] pub const KUI_WGPU_CORE_PATCH: u32 = 2;`
+  (bumped on every change under `vendor/wgpu-core`) checked via
+  `const _: () = assert!(wgpu::wgc::KUI_WGPU_CORE_PATCH == 2);` in
+  `crates/kui-render/src/device.rs`, so an outside workspace that omits the
+  `[patch.crates-io]` entry — or pins a stale vendor revision — fails to
+  compile. See `docs/v2/outside-workspace.md` and
   `crates/kui-render/tests/vendored_wgpu_core.rs`.
 
 ## The changes
@@ -160,7 +162,7 @@ thread-local; the thread-local itself is not upstreamable.
 To check the tree against the registry:
 `diff -r ~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-core-30.0.2 vendor/wgpu-core`
 lists only `.cargo-ok`, this file, the `resource.rs` hunks, `src/kui.rs`,
-the module and `KUI_WGPU_CORE_PATCH_9958` marker lines in `src/lib.rs` and
+the module and `KUI_WGPU_CORE_PATCH` marker lines in `src/lib.rs` and
 the hunks above.
 
 ## When to remove it
