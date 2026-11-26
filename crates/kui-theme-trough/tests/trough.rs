@@ -47,6 +47,28 @@ fn near_rgb(got: [u8; 4], want: [u8; 3], tol: u8) -> bool {
     got[3] == 255 && (0..3).all(|c| got[c].abs_diff(want[c]) <= tol)
 }
 
+fn linear_to_srgb_u8(v: f32) -> u8 {
+    let c = v.clamp(0.0, 1.0);
+    let s = if c <= 0.003_130_8 {
+        12.92 * c
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    };
+    (s * 255.0).round() as u8
+}
+
+/// Expected sRGB `[r, g, b]` at vertical fraction `t` along an opaque 180-degree
+/// linear gradient interpolated in linear light (matching `kui-oracle` / `quad.wgsl`).
+fn gradient_rgb(hi: PaletteEntry, lo: PaletteEntry, t: f32) -> [u8; 3] {
+    let t = t.clamp(0.0, 1.0);
+    let inv = 1.0 - t;
+    [
+        linear_to_srgb_u8(hi.rgba[0] * inv + lo.rgba[0] * t),
+        linear_to_srgb_u8(hi.rgba[1] * inv + lo.rgba[1] * t),
+        linear_to_srgb_u8(hi.rgba[2] * inv + lo.rgba[2] * t),
+    ]
+}
+
 #[test]
 fn opaque_tokens_and_palettes_respect_opacity_classes() {
     const {
@@ -215,20 +237,31 @@ fn cloud_dark_primary_hover_contrasts_visibly_in_tokens_and_pixels() {
         },
     ];
     let (_, frame) = render_swatches(&cloud_dark, &swatches, 1.0);
+    let accent_entries = CLOUD.entries(&MACHINED_DARK);
     let cx = (PAD + BOX_W * 0.5).floor() as u32;
     let cy_idle = (PAD + BOX_H * 0.5).floor() as u32;
     let cy_hover = (PAD + (BOX_H + PAD) + BOX_H * 0.5).floor() as u32;
     let px_idle = frame.image().get_pixel(cx, cy_idle).0;
     let px_hover = frame.image().get_pixel(cx, cy_hover).0;
-    assert!(
-        near_rgb(px_idle, idle_face.rgb, 2),
-        "Cloud idle Primary pixel {px_idle:?} vs {:?}",
-        idle_face.rgb
+    let t_idle = (cy_idle as f32 + 0.5 - PAD) / BOX_H;
+    let t_hover = (cy_hover as f32 + 0.5 - (PAD + BOX_H + PAD)) / BOX_H;
+    let want_idle = gradient_rgb(
+        accent_entries[Token::AccentHi as usize - CHROME_TOKENS],
+        accent_entries[Token::AccentLo as usize - CHROME_TOKENS],
+        t_idle,
+    );
+    let want_hover = gradient_rgb(
+        accent_entries[Token::PrimaryHovHi as usize - CHROME_TOKENS],
+        accent_entries[Token::PrimaryHovLo as usize - CHROME_TOKENS],
+        t_hover,
     );
     assert!(
-        near_rgb(px_hover, hover_face.rgb, 2),
-        "Cloud hover Primary pixel {px_hover:?} vs {:?}",
-        hover_face.rgb
+        near_rgb(px_idle, want_idle, 2),
+        "Cloud idle Primary pixel {px_idle:?} vs {want_idle:?}"
+    );
+    assert!(
+        near_rgb(px_hover, want_hover, 2),
+        "Cloud hover Primary pixel {px_hover:?} vs {want_hover:?}"
     );
     assert_ne!(
         px_idle, px_hover,
@@ -588,6 +621,68 @@ fn trough_records_carry_zero_color_literals() {
     assert_no_color_literals(&delta);
 }
 
+fn assert_idle_finish_gradient_centers(
+    label: &str,
+    theme: &Theme,
+    frame: &OracleFrame,
+    scale: f32,
+) {
+    let neutral_idx = 0;
+    let primary_idx = Part::ALL.len() * State::ALL.len();
+    let pos_idx = primary_idx + State::ALL.len();
+    let neg_idx = pos_idx + State::ALL.len();
+    let center_sample = |row_idx: usize| -> ([u8; 4], f32) {
+        let top = PAD + row_idx as f32 * (BOX_H + PAD);
+        let cx = ((PAD + BOX_W * 0.5) * scale).floor() as u32;
+        let cy = ((top + BOX_H * 0.5) * scale).floor() as u32;
+        let t = ((cy as f32 + 0.5) / scale - top) / BOX_H;
+        (frame.image().get_pixel(cx, cy).0, t)
+    };
+    let chrome = theme.scheme().entries();
+    let accent = theme.palette().entries(&theme.scheme());
+    let (neutral_px, t_n) = center_sample(neutral_idx);
+    let (primary_px, t_p) = center_sample(primary_idx);
+    let (pos_px, t_pos) = center_sample(pos_idx);
+    let (neg_px, t_neg) = center_sample(neg_idx);
+    let want_neutral = gradient_rgb(
+        chrome[Token::RaiseHi as usize],
+        chrome[Token::RaiseLo as usize],
+        t_n,
+    );
+    let want_primary = gradient_rgb(
+        accent[Token::AccentHi as usize - CHROME_TOKENS],
+        accent[Token::AccentLo as usize - CHROME_TOKENS],
+        t_p,
+    );
+    let want_pos = gradient_rgb(
+        chrome[Token::PositiveHi as usize],
+        chrome[Token::PositiveLo as usize],
+        t_pos,
+    );
+    let want_neg = gradient_rgb(
+        chrome[Token::NegativeHi as usize],
+        chrome[Token::NegativeLo as usize],
+        t_neg,
+    );
+    assert!(
+        near_rgb(neutral_px, want_neutral, 2),
+        "{label} Neutral key center at scale {scale}: {neutral_px:?} vs {want_neutral:?}"
+    );
+    assert!(
+        near_rgb(primary_px, want_primary, 2),
+        "{label} Primary key center at scale {scale}: {primary_px:?} vs {want_primary:?}"
+    );
+    assert!(
+        near_rgb(pos_px, want_pos, 2),
+        "{label} Positive key center at scale {scale}: {pos_px:?} vs {want_pos:?}"
+    );
+    assert!(
+        near_rgb(neg_px, want_neg, 2),
+        "{label} Negative key center at scale {scale}: {neg_px:?} vs {want_neg:?}"
+    );
+    assert!(pos_px[1] > pos_px[0] && neg_px[0] > neg_px[1] && pos_px != neg_px);
+}
+
 #[test]
 fn oracle_pixels_across_parts_states_finishes_and_scales() {
     let mut swatches = Vec::new();
@@ -669,49 +764,9 @@ fn oracle_pixels_across_parts_states_finishes_and_scales() {
         );
 
         // Positive control 4: pin Neutral, Primary, Positive, and Negative Idle
-        // key center pixels directly against their scheme/palette token sRGB values.
-        let neutral_idx = 0;
-        let primary_idx = Part::ALL.len() * State::ALL.len();
-        let pos_idx = primary_idx + State::ALL.len();
-        let neg_idx = pos_idx + State::ALL.len();
-        let center_px = |frame: &OracleFrame, row_idx: usize| -> [u8; 4] {
-            let cx = ((PAD + BOX_W * 0.5) * scale).floor() as u32;
-            let cy = ((PAD + row_idx as f32 * (BOX_H + PAD) + BOX_H * 0.5) * scale).floor() as u32;
-            frame.image().get_pixel(cx, cy).0
-        };
-        for (label, theme, frame) in [
-            ("light", &THEME_LIGHT, &trough_light),
-            ("dark", &THEME_DARK, &trough_dark),
-        ] {
-            let scheme = theme.scheme();
-            let accent = theme.palette().block(&scheme);
-            let neutral_px = center_px(frame, neutral_idx);
-            let primary_px = center_px(frame, primary_idx);
-            let pos_px = center_px(frame, pos_idx);
-            let neg_px = center_px(frame, neg_idx);
-
-            assert!(
-                near_rgb(neutral_px, scheme.value(Token::RaiseHi).unwrap().rgb, 2),
-                "{label} Neutral key center at scale {scale}: {neutral_px:?}"
-            );
-            assert!(
-                near_rgb(
-                    primary_px,
-                    accent[Token::AccentHi as usize - CHROME_TOKENS].rgb,
-                    2
-                ),
-                "{label} Primary key center at scale {scale}: {primary_px:?}"
-            );
-            assert!(
-                near_rgb(pos_px, scheme.value(Token::PositiveHi).unwrap().rgb, 2),
-                "{label} Positive key center at scale {scale}: {pos_px:?}"
-            );
-            assert!(
-                near_rgb(neg_px, scheme.value(Token::NegativeHi).unwrap().rgb, 2),
-                "{label} Negative key center at scale {scale}: {neg_px:?}"
-            );
-            assert!(pos_px[1] > pos_px[0] && neg_px[0] > neg_px[1] && pos_px != neg_px);
-        }
+        // key center pixels directly against their 180-degree linear gradient midpoint.
+        assert_idle_finish_gradient_centers("light", &THEME_LIGHT, &trough_light, scale);
+        assert_idle_finish_gradient_centers("dark", &THEME_DARK, &trough_dark, scale);
     }
 }
 
@@ -950,5 +1005,123 @@ fn incremental_equals_fresh_across_feel_scheme_and_palette_switches() {
     assert!(
         !themes.set_palette(&mut inc.lease(), PaletteId::INSTALLED),
         "PERSIMMON interns to PaletteId::INSTALLED"
+    );
+}
+
+fn collect_quads(delta: &FrameDelta) -> Vec<QuadRec> {
+    delta
+        .segments()
+        .iter()
+        .flat_map(|s| delta.runs_of(s).iter())
+        .filter_map(|r| delta.run_records::<QuadRec>(r))
+        .flatten()
+        .copied()
+        .collect()
+}
+
+fn lum(p: [u8; 4]) -> u16 {
+    u16::from(p[0]) + u16::from(p[1]) + u16::from(p[2])
+}
+
+#[test]
+fn full_fidelity_gradients_bevel_catchlights_and_inset_cushions() {
+    use kui_records::QuadVariant;
+    use kui_widgets::feel::fidelity;
+
+    const {
+        assert!(fidelity::INNER_SHADOWS, "R2a-n enables inner shadows");
+        assert!(fidelity::GRADIENTS, "R2a-n enables linear gradients");
+    }
+
+    let swatches = [
+        Swatch {
+            part: Part::Key,
+            finish: Finish::Neutral,
+            state: State::Idle,
+            ring: false,
+        },
+        Swatch {
+            part: Part::Key,
+            finish: Finish::Neutral,
+            state: State::Pressed,
+            ring: false,
+        },
+        Swatch {
+            part: Part::Key,
+            finish: Finish::Positive,
+            state: State::Selected,
+            ring: false,
+        },
+        Swatch {
+            part: Part::Bay,
+            finish: Finish::Neutral,
+            state: State::Idle,
+            ring: false,
+        },
+    ];
+    for theme in [&THEME_LIGHT, &THEME_DARK] {
+        let (delta, frame) = render_swatches(theme, &swatches, 2.0);
+        assert_no_color_literals(&delta);
+        let quads = collect_quads(&delta);
+        assert!(quads.iter().any(QuadRec::is_gradient));
+        assert!(quads.iter().any(|q| {
+            q.variant() == Some(QuadVariant::InsetShadow)
+                && q.shadow_params().0 == 0.0
+                && q.inset_offset() == [0.0, 1.0]
+        }));
+        assert!(
+            quads
+                .iter()
+                .any(|q| q.variant() == Some(QuadVariant::InsetShadow) && q.shadow_params().0 > 0.0)
+        );
+        let top_bevel = frame
+            .image()
+            .get_pixel(
+                ((PAD + BOX_W * 0.5) * 2.0) as u32,
+                ((PAD + 1.5) * 2.0) as u32,
+            )
+            .0;
+        let low_face = frame
+            .image()
+            .get_pixel(
+                ((PAD + BOX_W * 0.5) * 2.0) as u32,
+                ((PAD + BOX_H - 3.0) * 2.0) as u32,
+            )
+            .0;
+        assert!(
+            lum(top_bevel) > lum(low_face),
+            "{}: top bevel ({top_bevel:?}) > gradient lo ({low_face:?})",
+            theme.scheme().name
+        );
+    }
+
+    let rubber_theme = Theme::new(DARK_TITANIUM, PERSIMMON, &RUBBER);
+    let (rubber_delta, rubber_frame) = render_swatches(&rubber_theme, &swatches, 2.0);
+    assert_no_color_literals(&rubber_delta);
+    let rubber_quads = collect_quads(&rubber_delta);
+    assert!(rubber_quads.iter().any(QuadRec::is_gradient));
+    assert!(
+        rubber_quads
+            .iter()
+            .any(|q| q.variant() == Some(QuadVariant::InsetShadow) && q.shadow_params().0 > 0.0)
+    );
+    let bay_y = PAD + 3.0 * (BOX_H + PAD);
+    let bay_top = rubber_frame
+        .image()
+        .get_pixel(
+            ((PAD + BOX_W * 0.5) * 2.0) as u32,
+            ((bay_y + 2.5) * 2.0) as u32,
+        )
+        .0;
+    let bay_mid = rubber_frame
+        .image()
+        .get_pixel(
+            ((PAD + BOX_W * 0.5) * 2.0) as u32,
+            ((bay_y + BOX_H * 0.65) * 2.0) as u32,
+        )
+        .0;
+    assert!(
+        lum(bay_top) < lum(bay_mid),
+        "Soft Rubber bay inset shadow must darken top rim ({bay_top:?}) vs interior ({bay_mid:?})"
     );
 }

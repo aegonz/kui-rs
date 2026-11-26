@@ -29,13 +29,13 @@ use kui_widgets::{
 
 const THEME: Theme = kui_widgets::probe::THEME;
 
-/// A key's records as drawn today, by state: outer shadows and the face
-/// (inner shadows are skipped), plus the ring when it shows.
+/// A key's records at full fidelity under `probe::FEEL`, by state: outer
+/// shadows, face, and inner shadows, plus the ring when it shows.
 fn flat_count(finish: Finish, state: State) -> usize {
     match (finish, state) {
-        (_, State::Disabled | State::Blocked) => 1,
+        (_, State::Disabled | State::Blocked) => 2,
         (Finish::Primary, State::Pressed | State::Selected) => 2,
-        (_, State::Pressed | State::Selected) => 1,
+        (_, State::Pressed | State::Selected) => 2,
         _ => 3,
     }
 }
@@ -782,13 +782,16 @@ fn probe_draws_its_recipes_flat() {
     for &n in &k {
         assert!(!w.quads(n).iter().any(literal), "{n:?} names a literal");
     }
-    // The control: a literal colour is seen.
+    // The controls: literal fill and literal gradient end colour are both seen.
     let planted = QuadRec::new(
         [0.0; 4],
         Paint::Literal(Color::rgb(1, 2, 3)),
         RowIndex::ZERO,
     );
     assert!(literal(&planted));
+    let planted_grad = QuadRec::new([0.0; 4], Paint::slot(1), RowIndex::ZERO)
+        .with_gradient(Paint::Literal(Color::rgb(4, 5, 6)), 145.0);
+    assert!(literal(&planted_grad));
 }
 
 /// The pixels kui-oracle rasterizes from the records, at 1x, 2x and 1.5x:

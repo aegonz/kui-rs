@@ -117,10 +117,10 @@ const fn recipe(
 ) -> Recipe {
     Recipe {
         radius: CornerRadii {
-            top_left: 2.0 + s,
-            top_right: 3.0 + s,
-            bottom_right: 4.0 + s,
-            bottom_left: 5.0 + s,
+            top_left: 2.0 + 2.0 * s,
+            top_right: 3.0 + 2.0 * s,
+            bottom_right: 4.0 + 2.0 * s,
+            bottom_left: 5.0 + 2.0 * s,
         },
         border_w: 0.5 + s,
         states: [
@@ -249,10 +249,10 @@ const fn recipe_n<const N: usize>(
     }
     Recipe {
         radius: CornerRadii {
-            top_left: 2.0 + s,
-            top_right: 3.0 + s,
-            bottom_right: 4.0 + s,
-            bottom_left: 5.0 + s,
+            top_left: 2.0 + 2.0 * s,
+            top_right: 3.0 + 2.0 * s,
+            bottom_right: 4.0 + 2.0 * s,
+            bottom_left: 5.0 + 2.0 * s,
         },
         border_w: 0.5 + s,
         states: [
@@ -566,17 +566,53 @@ fn expected(
                 if let Some(r) = under.take() {
                     ring_quads(r, &mut out);
                 }
-                let (Fill::Flat(from) | Fill::Gradient { from, .. }) = fill;
-                let face = QuadRec::new(rect, look.paint(from), row)
-                    .with_corner_radii(radii)
-                    .with_common_flags(flags::SNAP);
+                let face = match fill {
+                    Fill::Flat(from) => QuadRec::new(rect, look.paint(from), row),
+                    Fill::Gradient { angle, from, to } => QuadRec::new(rect, look.paint(from), row)
+                        .with_gradient(look.paint(to), angle),
+                }
+                .with_corner_radii(radii)
+                .with_common_flags(flags::SNAP);
                 out.push(if st.border == Token::Clear {
                     face
                 } else {
                     face.with_border(look.paint(st.border), recipe.border_w)
                 });
             }
-            Layer::Inner(_) => {}
+            Layer::Inner(s) => {
+                let inset = if st.border != Token::Clear && recipe.border_w > 0.0 {
+                    recipe.border_w
+                } else {
+                    0.0
+                };
+                let inner_rect = [
+                    rect[0] + inset,
+                    rect[1] + inset,
+                    rect[2] - inset,
+                    rect[3] - inset,
+                ];
+                let shrink = |v: f32| if v > 0.0 { (v - inset).max(0.0) } else { 0.0 };
+                let inner_radii = CornerRadii {
+                    top_left: shrink(radii.top_left),
+                    top_right: shrink(radii.top_right),
+                    bottom_right: shrink(radii.bottom_right),
+                    bottom_left: shrink(radii.bottom_left),
+                };
+                let sigma = if s.sigma > 0.0 { s.sigma } else { 0.0 };
+                let norm = |v: f32| if v == 0.0 { 0.0 } else { v };
+                out.push(
+                    QuadRec::inset_shadow(
+                        inner_rect,
+                        look.paint(s.token),
+                        [norm(s.dx), norm(s.dy)],
+                        sigma,
+                        norm(s.spread),
+                        row,
+                    )
+                    .with_corner_radii(inner_radii)
+                    .with_common_flags(flags::SNAP),
+                );
+            }
             Layer::Ring { grow, width, token } => {
                 out.push(ring_quad(look, rect, radii, (grow, width, token), row));
             }
@@ -622,15 +658,12 @@ fn every_record_is_the_probes() {
     for feel in [&probe_a::FEEL, &probe_b::FEEL, &probe_c::FEEL] {
         for (swatch, got, want) in drawn(feel) {
             assert_eq!(got, want, "{}: {swatch:?}", feel.name);
-            let drawn_now = match swatch.part {
-                Part::Key => 2 + 1 + usize::from(swatch.ring),
-                Part::FocusRing | Part::FieldRing | Part::Deck | Part::Bay => 1,
-                Part::Raised | Part::Float => 3,
-            };
+            let recipe = feel.recipe(swatch.part, swatch.finish);
+            let drawn_now = recipe.look(swatch.state).layers.len() + usize::from(swatch.ring);
             assert_eq!(
                 got.len(),
                 drawn_now,
-                "two outer shadows, the face, the ring"
+                "every recipe layer (outer, face, inner) plus ring"
             );
         }
     }

@@ -589,11 +589,13 @@ fn check_surface_records(delta: &FrameDelta, surfaces: &[NodeId], look: Look) {
     assert_eq!(deck_q[0].radii_f32(), [0.0; 4]);
 
     let bay_q = quads_of(delta, surfaces[1]);
-    assert_eq!(bay_q.len(), 1);
+    assert_eq!(bay_q.len(), 3, "face and two inset shadows");
     assert_eq!(bay_q[0].fill_paint(), Some(look.paint(Token::Bay)));
     assert_eq!(bay_q[0].border_paint(), Some(look.paint(Token::PressRim)));
     assert_eq!(bay_q[0].border_width(), 1.0);
     assert_eq!(bay_q[0].radii_f32(), [10.0; 4]);
+    assert_eq!(bay_q[1].variant(), Some(QuadVariant::InsetShadow));
+    assert_eq!(bay_q[2].variant(), Some(QuadVariant::InsetShadow));
 
     let raised_q = quads_of(delta, surfaces[2]);
     assert_eq!(raised_q.len(), 3, "drop, lift, face");
@@ -737,7 +739,7 @@ fn surface_elevations_records_layout_pixels_and_in_place_switching() {
 
         let dyn_node = surfaces[4];
         for (elev, want_quads) in [
-            (Elevation::Bay, 1),
+            (Elevation::Bay, 3),
             (Elevation::Raised, 3),
             (Elevation::Float, 3),
             (Elevation::Deck, 1),

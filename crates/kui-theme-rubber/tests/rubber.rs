@@ -208,11 +208,12 @@ fn rubber_theme_installs_and_paints_buttons_in_kui_widgets() {
     assert!(phases.visits().lane(PAINT) >= 4);
     assert!(!delta.segments().is_empty());
 
-    // Soft Rubber draws each key's outer shadows + flat face strictly via
-    // palette slots (zero literal colors): neutral uses ShadowDrop / KeyLift /
-    // KeyFaceHi with transparent border and radius 13; Primary uses AccentGlow
-    // / AccentHi / PrimaryRim with border width 1; Positive/Negative use their
-    // tinted faces with transparent border and radius 13.
+    // Soft Rubber draws each key's outer shadows, angled gradient face, and
+    // inset shadows strictly via palette slots (zero literal colors, including
+    // QUAD_AUX_LITERAL): neutral/positive/negative have 2 outer + 145deg
+    // gradient face + 2 inner (radius 13, transparent border); Primary has 2
+    // outer + 160deg gradient face (border width 1) + 1 inner light (shrunk by
+    // the 1 pt border).
     let look = themes.look();
     let mut key_quads: Vec<Vec<QuadRec>> = Vec::new();
     for seg in delta.segments() {
@@ -228,35 +229,83 @@ fn rubber_theme_installs_and_paints_buttons_in_kui_widgets() {
     }
     assert_eq!(key_quads.len(), 4, "all four finishes");
     let neutral = &key_quads[0];
-    assert_eq!(neutral.len(), 3);
+    assert_eq!(neutral.len(), 5, "2 outer + gradient face + 2 inner");
     assert_eq!(neutral[0].variant(), Some(QuadVariant::Shadow));
     assert_eq!(neutral[0].fill_paint(), Some(look.paint(Token::ShadowDrop)));
     assert_eq!(neutral[1].fill_paint(), Some(look.paint(Token::KeyLift)));
-    let nface = neutral.last().expect("neutral face");
+    let nface = &neutral[2];
+    assert!(
+        nface.is_gradient(),
+        "rubber neutral face draws its gradient"
+    );
     assert_eq!(nface.fill_paint(), Some(look.paint(Token::KeyFaceHi)));
+    assert_eq!(
+        nface.gradient_end_paint(),
+        Some(look.paint(Token::KeyFaceLo))
+    );
+    assert_eq!(
+        nface.gradient_angle_turn(),
+        kui_records::encode_gradient_angle(145.0)
+    );
     assert_eq!(
         nface.border_width(),
         0.0,
         "rubber neutral border is transparent"
     );
     assert_eq!(nface.radii_f32(), [13.0; 4]);
+    assert_eq!(neutral[3].variant(), Some(QuadVariant::InsetShadow));
+    assert_eq!(neutral[3].radii_f32(), [13.0; 4]);
+    assert_eq!(neutral[4].variant(), Some(QuadVariant::InsetShadow));
+    assert_eq!(neutral[4].radii_f32(), [13.0; 4]);
 
     let primary = &key_quads[1];
-    assert_eq!(primary.len(), 3);
+    assert_eq!(primary.len(), 4, "2 outer + gradient face + 1 inner");
     assert_eq!(primary[0].fill_paint(), Some(look.paint(Token::AccentGlow)));
-    let pface = primary.last().expect("primary face");
+    let pface = &primary[2];
+    assert!(
+        pface.is_gradient(),
+        "rubber primary face draws its gradient"
+    );
     assert_eq!(pface.fill_paint(), Some(look.paint(Token::AccentHi)));
+    assert_eq!(
+        pface.gradient_end_paint(),
+        Some(look.paint(Token::AccentLo))
+    );
+    assert_eq!(
+        pface.gradient_angle_turn(),
+        kui_records::encode_gradient_angle(160.0)
+    );
     assert_eq!(pface.border_paint(), Some(look.paint(Token::PrimaryRim)));
     assert_eq!(pface.border_width(), 1.0);
     assert_eq!(pface.radii_f32(), [13.0; 4]);
+    assert_eq!(primary[3].variant(), Some(QuadVariant::InsetShadow));
+    assert_eq!(
+        primary[3].radii_f32(),
+        [12.0; 4],
+        "bordered key shrinks inner shadow radius by border_w"
+    );
 
-    let pos_face = key_quads[2].last().expect("positive face");
+    let positive = &key_quads[2];
+    assert_eq!(positive.len(), 5, "2 outer + gradient face + 2 inner");
+    let pos_face = &positive[2];
+    assert!(pos_face.is_gradient());
     assert_eq!(pos_face.fill_paint(), Some(look.paint(Token::PositiveHi)));
+    assert_eq!(
+        pos_face.gradient_end_paint(),
+        Some(look.paint(Token::PositiveLo))
+    );
     assert_eq!(pos_face.border_width(), 0.0);
     assert_eq!(pos_face.radii_f32(), [13.0; 4]);
 
-    let neg_face = key_quads[3].last().expect("negative face");
+    let negative = &key_quads[3];
+    assert_eq!(negative.len(), 5, "2 outer + gradient face + 2 inner");
+    let neg_face = &negative[2];
+    assert!(neg_face.is_gradient());
     assert_eq!(neg_face.fill_paint(), Some(look.paint(Token::NegativeHi)));
+    assert_eq!(
+        neg_face.gradient_end_paint(),
+        Some(look.paint(Token::NegativeLo))
+    );
     assert_eq!(neg_face.border_width(), 0.0);
     assert_eq!(neg_face.radii_f32(), [13.0; 4]);
 
@@ -264,7 +313,8 @@ fn rubber_theme_installs_and_paints_buttons_in_kui_widgets() {
         for q in qs {
             assert!(
                 !matches!(q.fill_paint(), Some(Paint::Literal(_)))
-                    && !matches!(q.border_paint(), Some(Paint::Literal(_))),
+                    && !matches!(q.border_paint(), Some(Paint::Literal(_)))
+                    && (q.flags() & kui_records::flags::QUAD_AUX_LITERAL) == 0,
                 "Soft Rubber records must use palette slots, never literals: {q:?}"
             );
         }
