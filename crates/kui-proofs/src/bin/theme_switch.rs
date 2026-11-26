@@ -5,15 +5,15 @@
 //!
 //! ```text
 //! tools/at-owner-priority.sh \
-//!   cargo run -p kui-app --release --features metrics --example theme_switch
+//!   cargo run -p kui-proofs --release --bin theme_switch
 //! ```
 //!
-//! **Build configuration note:** Because Cargo unifies `[dev-dependencies]`
-//! across all dev targets (tests and examples), this example builds with
-//! `kui-app/metrics`, `kui-app/testing`, `kui-core/mutants`, `kui-render/testing`,
-//! and `kui-host/testing` enabled (printed on startup). That direction is
-//! pessimistic for timing (extra mutant/test branches on the Paint path), so a
-//! PASS holds conservatively for a shipping release build.
+//! **Shipping build configuration (`crates/kui-proofs`):** Because `kui-proofs`
+//! carries only normal dependencies (zero `[dev-dependencies]`), building this
+//! binary enables `kui-app/metrics` alone — with **neither `kui-core/mutants`
+//! nor any `testing` feature** (`kui-app/testing`, `kui-render/testing`,
+//! `kui-host/testing`). All five flags are printed on startup and gated by
+//! `check_valid` (`INVALID` if `mutants` or any `testing` feature is active).
 //!
 //! It drives itself and needs no one at the screen: it opens one window
 //! holding 1,000 `Button` keys (25 rows of 40, one in ten `Finish::Primary`,
@@ -57,6 +57,8 @@
 //! ## INVALID rules (exit 2 — run does not count)
 //!
 //! The run does not count when:
+//! - the binary was built with `kui-core/mutants` or any `testing` feature
+//!   enabled;
 //! - the counting allocator positive control fails (a planted `Box` is not
 //!   counted);
 //! - the window fails to present its initial frame within 5 s or reports a
@@ -75,13 +77,12 @@
 //! failed to open.
 
 #[allow(dead_code)]
-#[path = "../tests/common/theme_switch_board.rs"]
+#[path = "../board.rs"]
 mod board;
 
 use board::KEYS;
-use kui_frame::timings::{FrameOutcome, PresentedSource};
-
 use kui_counters::alloc::Counting;
+use kui_frame::timings::{FrameOutcome, PresentedSource};
 
 #[global_allocator]
 static ALLOC: Counting = Counting::tagged(kui_render::regions::current_index);
@@ -152,11 +153,14 @@ impl SwitchSample {
 /// Complete run outcome judged against the pre-registered bars.
 #[derive(Debug, Default)]
 struct Outcome {
+    mutants_enabled: bool,
+    testing_enabled: bool,
     alloc_control_ok: bool,
     visible: bool,
     native_period_ns: u64,
     timed_out: u64,
     missing_timing: u64,
+    total_replans: u64,
     idle_builds: u64,
     idle_frames: u64,
     tail_builds: u64,
@@ -176,6 +180,14 @@ fn ns_to_ms(ns: u64) -> f64 {
 /// the run counts.
 fn check_valid(outcome: &Outcome) -> bool {
     let mut valid = true;
+    if outcome.mutants_enabled {
+        println!("INVALID: proof built with kui-core/mutants enabled");
+        valid = false;
+    }
+    if outcome.testing_enabled {
+        println!("INVALID: proof built with a testing feature enabled");
+        valid = false;
+    }
     if !outcome.alloc_control_ok {
         println!("INVALID: counting allocator positive control failed");
         valid = false;
@@ -324,12 +336,13 @@ fn judge(outcome: &Outcome) -> u8 {
     println!(
         "bar one-period switch (display {period_ms:.3} ms / {hz:.2} Hz): max work {:.3} ms \
          (ui {:.3} + enc {:.3} + gpu {:.3}), missed refreshes {missed_refreshes} (replans \
-         {replanned_count}), over-period {over_period} [diag: max build+present {:.3} ms, \
-         max req->glass {:.3} ms]: {}",
+         {replanned_count}, window total {}), over-period {over_period} [diag: max build+present \
+         {:.3} ms, max req->glass {:.3} ms]: {}",
         ns_to_ms(max_work_ns),
         ns_to_ms(max_ui_ns),
         ns_to_ms(max_encode_ns),
         ns_to_ms(max_gpu_ns),
+        outcome.total_replans,
         ns_to_ms(max_b2p_ns),
         ns_to_ms(max_req_to_glass_ns),
         verdict(period_pass)
@@ -902,11 +915,17 @@ mod proof {
         }
 
         fn run(mut self) -> ! {
+            let testing_enabled = kui_app::TESTING_ENABLED
+                || kui_render::TESTING_ENABLED
+                || kui_host::TESTING_ENABLED;
             println!(
-                "build config: kui-app/metrics={}, kui-app/testing={}, kui-core/mutants={}",
-                cfg!(feature = "metrics"),
-                cfg!(feature = "testing"),
+                "build config: kui-app/metrics={}, kui-app/testing={}, kui-core/mutants={}, \
+                 kui-render/testing={}, kui-host/testing={}",
+                kui_app::METRICS_ENABLED,
+                kui_app::TESTING_ENABLED,
                 kui_core::MUTANTS_ENABLED,
+                kui_render::TESTING_ENABLED,
+                kui_host::TESTING_ENABLED,
             );
             println!(
                 "theme_switch: pre-registered bars: 1,000-key feel switch ({WARM_UP} warm-up, \
@@ -922,6 +941,8 @@ mod proof {
             let alloc_control_ok = Snapshot::now().since(before).allocs() == 1;
 
             let mut outcome = Outcome {
+                mutants_enabled: kui_core::MUTANTS_ENABLED,
+                testing_enabled,
                 alloc_control_ok,
                 ..Outcome::default()
             };
@@ -931,6 +952,7 @@ mod proof {
                     "INVALID: window presented no initial frame with drawable timing within {}s",
                     VISIBLE_TIMEOUT.as_secs()
                 );
+                outcome.total_replans = self.counts.replans();
                 let status = judge(&outcome);
                 self.close(status);
             };
@@ -957,12 +979,14 @@ mod proof {
                     Triggered::TimedOut => {
                         outcome.timed_out += 1;
                         println!("INVALID: warm-up switch {w} timed out");
+                        outcome.total_replans = self.counts.replans();
                         let status = judge(&outcome);
                         self.close(status);
                     }
                     Triggered::MissingTiming => {
                         outcome.missing_timing += 1;
                         println!("INVALID: warm-up switch {w} produced no FrameTimings record");
+                        outcome.total_replans = self.counts.replans();
                         let status = judge(&outcome);
                         self.close(status);
                     }
@@ -987,6 +1011,7 @@ mod proof {
                 let _ = self.trigger_switch(WARM_UP + MEASURED + 1, period);
                 self.backfill_gpu_costs(&mut outcome.samples);
             }
+            outcome.total_replans = self.counts.replans();
 
             Self::print_samples(&outcome.samples);
             let status = judge(&outcome);
@@ -1257,16 +1282,30 @@ mod tests {
 
     fn passing_outcome() -> Outcome {
         Outcome {
+            mutants_enabled: false,
+            testing_enabled: false,
             alloc_control_ok: true,
             visible: true,
             native_period_ns: PERIOD_120HZ,
             timed_out: 0,
             missing_timing: 0,
+            total_replans: 0,
             idle_builds: 0,
             idle_frames: 0,
             tail_builds: 0,
             tail_frames: 0,
             samples: (0..MEASURED).map(passing_sample).collect(),
+        }
+    }
+
+    #[test]
+    fn metrics_feature_is_enabled_in_kui_proofs() {
+        // `kui_core::MUTANTS_ENABLED` and `TESTING_ENABLED` are asserted false
+        // for `-p kui-proofs` builds by `dependency_gate::kui_proofs_builds_without_testing_or_mutants_and_reaches_no_facade`
+        // (and gated at runtime by `check_valid`); workspace-wide `cargo test`
+        // invocations unify `kui-app`'s dev-dependencies across members.
+        const {
+            assert!(kui_app::METRICS_ENABLED, "kui-proofs requires metrics");
         }
     }
 
@@ -1385,6 +1424,14 @@ mod tests {
 
     #[test]
     fn invalid_conditions_mark_the_run_invalid() {
+        let mut mutants = passing_outcome();
+        mutants.mutants_enabled = true;
+        assert_eq!(judge(&mutants), INVALID);
+
+        let mut testing = passing_outcome();
+        testing.testing_enabled = true;
+        assert_eq!(judge(&testing), INVALID);
+
         let mut no_alloc_ctrl = passing_outcome();
         no_alloc_ctrl.alloc_control_ok = false;
         assert_eq!(judge(&no_alloc_ctrl), INVALID);

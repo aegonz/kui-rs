@@ -74,10 +74,22 @@ impl WindowTimings {
     /// submitted frame also feeds the input-latency histograms.
     #[doc(hidden)]
     pub fn commit_frame(&self, record: FrameTimings) {
+        self.commit_frame_with_gpu(record, &[]);
+    }
+
+    /// Recorder: amend completed earlier frames from `gpu_done` and commit a
+    /// terminal frame record under a single ring lock (the window loop). A
+    /// submitted frame also feeds the input-latency histograms.
+    #[doc(hidden)]
+    pub fn commit_frame_with_gpu(
+        &self,
+        record: FrameTimings,
+        gpu_done: &[crate::graphics::gpu_completion::FrameGpuCost],
+    ) {
         if record.outcome == FrameOutcome::Submitted {
             self.input_latency.lock().record(&record);
         }
-        self.ring.commit(record);
+        self.ring.commit_with_gpu(record, gpu_done);
     }
 }
 

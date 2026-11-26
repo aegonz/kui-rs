@@ -1117,11 +1117,7 @@ where
         self.core.presented_call(&record);
         #[cfg(feature = "metrics")]
         if let Some(timings) = &self.timings {
-            for done in self.presenter.gpu_done() {
-                let gpu_ns = u64::try_from(done.cost.as_nanos()).unwrap_or(u64::MAX);
-                timings.ring().amend_gpu(done.frame_id, gpu_ns);
-            }
-            timings.commit_frame(record);
+            timings.commit_frame_with_gpu(record, self.presenter.gpu_done());
         }
         // The burst's eighth present call: the display's drawables come
         // back, after the call and before the next frame is planned (no

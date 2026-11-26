@@ -696,7 +696,9 @@ impl WindowSurface {
 
     /// Every frame whose GPU end the last present found finished, oldest
     /// first, with its GPU time (the newest is the presentation's
-    /// `gpu_newest`). Read by reference: the loop takes it only when paced.
+    /// `gpu_newest`). Read by reference: the loop takes it when paced and,
+    /// under `metrics` with a timings hub attached, to amend earlier frame
+    /// records under the commit lock.
     #[inline]
     pub fn gpu_done(&self) -> &[FrameGpuCost] {
         self.gpu_completion.done().costs()

@@ -51,12 +51,6 @@ bytemuck = { workspace = true, optional = true }
 [dev-dependencies]
 # The tests run the harness.
 kui-app = { path = ".", features = ["testing"] }
-# The theme_switch window proof example (F-397) counts steady-frame
-# allocations. Because Cargo unifies `[dev-dependencies]` across all dev
-# targets (tests and examples), building `--example theme_switch --features
-# metrics` also enables `kui-app/testing`, `kui-core/mutants`,
-# `kui-render/testing`, and `kui-host/testing`.
-kui-counters.workspace = true
 # The oracle's own tests plant bugs on the table they check. Only this
 # dev-dependency may turn `mutants` on (kui-core's `tests/dependency_gate.rs`).
 kui-core = { workspace = true, features = ["mutants"] }
@@ -82,9 +76,4 @@ objc2-foundation-03.workspace = true
 # A self-driving window proof: it reads the window's counts.
 [[example]]
 name = "covered_feed"
-required-features = ["metrics"]
-
-# A self-driving window proof of a 1,000-key feel switch (ADR-055, F-397).
-[[example]]
-name = "theme_switch"
 required-features = ["metrics"]

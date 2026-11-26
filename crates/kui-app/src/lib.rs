@@ -26,7 +26,7 @@
 //! it runs on screen (the `covered_feed` example), and
 //! `CoreWindow::attach_timings` plus `CoreWindow::set_frame_probe` expose
 //! per-frame `WindowTimings` and UI-thread build/present hooks (the
-//! `theme_switch` example).
+//! `theme_switch` proof binary in `kui-proofs`).
 //!
 //! kui-core and kui-host name no part of this crate
 //! (kui-core's `tests/dependency_gate.rs`).
@@ -46,3 +46,9 @@ pub use window::{CoreWindow, RESYNC_ASKS, Viewport, delta_capacity, renderer_con
 
 #[cfg(feature = "testing")]
 pub mod testing;
+
+/// Whether `kui-app` was built with its `metrics` feature.
+pub const METRICS_ENABLED: bool = cfg!(feature = "metrics");
+
+/// Whether `kui-app` was built with its test-only `testing` feature.
+pub const TESTING_ENABLED: bool = cfg!(feature = "testing");

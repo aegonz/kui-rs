@@ -28,3 +28,6 @@ pub mod graphics;
 pub mod input;
 pub mod metrics;
 pub mod window;
+
+/// Whether `kui-host` was built with its test-only `testing` feature.
+pub const TESTING_ENABLED: bool = cfg!(feature = "testing");
