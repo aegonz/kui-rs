@@ -49,9 +49,22 @@
 //! change occurred, at least one resolved row changed, or a Scroll row's
 //! drawn offset changed. A sub-pixel scroll that stays on the same whole
 //! device pixel leaves `version` unchanged so `Containers::update` exits in
-//! `O(1)` with zero `geom()` calls. Otherwise `Rows` accumulates the touched
-//! row indices in `geom_touched` (or marks `whole_geom` after `reset`/`lose`)
-//! until `Containers::update` consumes them via [`Rows::clear_geom_touched`].
+//! `O(1)` with zero `geom()` calls. When every dirty root is a pure
+//! translation on an existing container (`Affine`, `Scroll`, or `Clip`), no
+//! strict descendant's `RowGeom` can change (their `container`, `to_container`,
+//! `scales`, `px`, nested `viewport_foot`, and nested `scroll_step` depend
+//! only on ancestors' 2×2 linear part), so `Rows` hands `Containers::update`
+//! only the dirty root(s) rather than their descendants (`F-416` Step A).
+//! Otherwise `Rows` accumulates every touched row in `geom_touched` (or marks
+//! `whole_geom` after `reset`/`lose`) until `Containers::update` consumes them
+//! via [`Rows::clear_geom_touched`].
+//!
+//! **Contiguous ascending row uploads.** [`Rows::resolve`] marks changed rows
+//! in a pre-allocated bitset (`changed_bits`) bounded by `[changed_min_word,
+//! changed_max_word]`. [`Rows::write`] scans only that word span and emits one
+//! contiguous `sink.write` slice per run of set bits across word boundaries,
+//! so recycled out-of-DFS-order rows still coalesce into minimal mapped copies
+//! and staged `copy_buffer_to_buffer` commands (`F-416` Step B).
 
 use kui_records::{FrameDelta, RowIndex, RowKind, RowLocal, RowResolved};
 
@@ -119,7 +132,15 @@ pub(crate) struct Rows {
     chain_depth: Vec<u8>,
     /// Whether an apply since the last resolve touched row structure, a
     /// non-Scroll row, or a Scroll row field other than its translation.
-    geom_dirty: bool,
+    /// Keeps sub-pixel Scroll no-ops from bumping `version`, while ensuring
+    /// Affine/Clip translations still bump `version` even under degenerate
+    /// zero-scale or cyclic ancestors.
+    version_dirty: bool,
+    /// Whether an apply since the last resolve touched row structure, a
+    /// non-container row, or a container field other than its translation.
+    /// When `false`, pure container translations cannot change any strict
+    /// descendant's `RowGeom`, so `geom_touched` receives only `dirty_roots`.
+    descendant_geom_dirty: bool,
     /// Set during [`Self::resolve`] if any Scroll row's `scroll_drawn` bits
     /// changed.
     drawn_changed: bool,
@@ -128,9 +149,16 @@ pub(crate) struct Rows {
     geom_touched: Vec<u32>,
     in_geom_touched: Vec<bool>,
     whole_geom: bool,
-    /// The rows the last [`Self::resolve`] changed, for [`Self::write`];
-    /// reserved at the table's size, so it never grows.
-    changed: Vec<u32>,
+    /// Bitset of rows the last [`Self::resolve`] changed, for ascending
+    /// contiguous-run uploads in [`Self::write`]; pre-allocated at
+    /// `max_rows.div_ceil(64)` words so steady frames allocate nothing.
+    changed_bits: Vec<u64>,
+    /// Number of set bits currently in `changed_bits`.
+    changed_count: u32,
+    /// Inclusive bounds of non-zero words in `changed_bits` (valid when
+    /// `changed_count > 0`).
+    changed_min_word: usize,
+    changed_max_word: usize,
     /// For damage, since the last drawn frame ([`Self::drawn`]): each row
     /// whose resolved bytes changed, once, with what they were then
     /// (`before`, valid where `noted`), and whether the table was resolved
@@ -214,12 +242,16 @@ impl Rows {
             resolve_epoch: vec![0; rows],
             epoch: 0,
             chain_depth: vec![0; rows],
-            geom_dirty: true,
+            version_dirty: true,
+            descendant_geom_dirty: true,
             drawn_changed: false,
             geom_touched: Vec::with_capacity(rows),
             in_geom_touched: vec![false; rows],
             whole_geom: true,
-            changed: Vec::with_capacity(rows),
+            changed_bits: vec![0; rows.div_ceil(64)],
+            changed_count: 0,
+            changed_min_word: usize::MAX,
+            changed_max_word: 0,
             moved: Vec::with_capacity(rows),
             before: vec![RowResolved::IDENTITY; rows],
             noted: vec![false; rows],
@@ -353,6 +385,15 @@ impl Rows {
         }
     }
 
+    fn clear_changed(&mut self) {
+        if self.changed_count > 0 {
+            self.changed_bits[self.changed_min_word..=self.changed_max_word].fill(0);
+            self.changed_count = 0;
+            self.changed_min_word = usize::MAX;
+            self.changed_max_word = 0;
+        }
+    }
+
     /// Forget every local row and reset generation tracking: a FULL delta.
     pub(crate) fn reset(&mut self) {
         let end = self.high as usize;
@@ -366,7 +407,8 @@ impl Rows {
         self.clear_dirty_roots();
         self.clear_geom_touched_list();
         self.whole_geom = true;
-        self.geom_dirty = true;
+        self.version_dirty = true;
+        self.descendant_geom_dirty = true;
         self.reset_pending = true;
         self.pending = true;
     }
@@ -375,7 +417,8 @@ impl Rows {
     pub(crate) const fn lose(&mut self) {
         self.whole = true;
         self.whole_geom = true;
-        self.geom_dirty = true;
+        self.version_dirty = true;
+        self.descendant_geom_dirty = true;
         self.pending = true;
     }
 
@@ -404,7 +447,8 @@ impl Rows {
                     self.rewritten.push(index);
                 }
                 self.mark_dirty(index);
-                self.geom_dirty = true;
+                self.version_dirty = true;
+                self.descendant_geom_dirty = true;
                 self.pending = true;
             }
         }
@@ -432,10 +476,10 @@ impl Rows {
             }
             self.generation[at] = next_gen;
             self.slot_state[at] = SlotState::Live;
-            let scroll_translation_only = !replaced
-                && is_scroll(&write.row)
+            let container_translation_only = !replaced
+                && is_container(&write.row)
                 && old.is_some_and(|o| {
-                    is_scroll(&o)
+                    o.row_kind() == write.row.row_kind()
                         && o.parent() == write.row.parent()
                         && bytemuck::bytes_of(&o.params) == bytemuck::bytes_of(&write.row.params)
                         && o.clip == write.row.clip
@@ -444,8 +488,11 @@ impl Rows {
                         && bytemuck::bytes_of(&o.affine[1])
                             == bytemuck::bytes_of(&write.row.affine[1])
                 });
-            if !scroll_translation_only {
-                self.geom_dirty = true;
+            if !(container_translation_only && is_scroll(&write.row)) {
+                self.version_dirty = true;
+            }
+            if !container_translation_only {
+                self.descendant_geom_dirty = true;
             }
             let new_parent = write.row.parent().map_or(NONE, RowIndex::get);
             if self.prev_parent[at] != new_parent {
@@ -497,14 +544,14 @@ impl Rows {
 
     /// Collect the union of dirty subtrees into `self.touched` in
     /// `O(|dirty subtree|)` using an iterative DFS (cycle-safe, zero allocs).
+    /// Leaves `self.dirty_roots` intact until [`Self::resolve`] finishes
+    /// updating `geom_touched`.
     fn collect_touched(&mut self) {
         self.touched.clear();
         self.dfs_stack.clear();
         for &root in &self.dirty_roots {
-            self.in_dirty[root as usize] = false;
             self.dfs_stack.push(root);
         }
-        self.dirty_roots.clear();
         while let Some(u) = self.dfs_stack.pop() {
             let at = u as usize;
             if self.subtree_dirty[at] {
@@ -527,7 +574,7 @@ impl Rows {
     /// nothing to write open no batch (a staged one would take a region).
     pub(crate) fn resolve(&mut self) -> u64 {
         self.pending = false;
-        self.changed.clear();
+        self.clear_changed();
         self.drawn_changed = false;
         let full_table = self.whole;
         let scan_all = full_table || self.reset_pending;
@@ -547,7 +594,8 @@ impl Rows {
             self.whole_since |= full_table;
             self.whole = false;
             self.reset_pending = false;
-            self.geom_dirty = false;
+            self.version_dirty = false;
+            self.descendant_geom_dirty = false;
             self.version += 1;
             self.whole_geom = true;
             self.clear_geom_touched_list();
@@ -562,12 +610,19 @@ impl Rows {
             for &u in &self.touched {
                 self.subtree_dirty[u as usize] = false;
             }
-            let geom_changed = self.geom_dirty || !self.changed.is_empty() || self.drawn_changed;
-            self.geom_dirty = false;
+            let geom_changed = self.version_dirty || self.changed_count > 0 || self.drawn_changed;
+            let descendants_dirty = self.descendant_geom_dirty;
+            self.version_dirty = false;
+            self.descendant_geom_dirty = false;
             if geom_changed {
                 self.version += 1;
                 if !self.whole_geom {
-                    for &u in &self.touched {
+                    let rows_to_check = if descendants_dirty {
+                        self.touched.as_slice()
+                    } else {
+                        self.dirty_roots.as_slice()
+                    };
+                    for &u in rows_to_check {
                         let at = u as usize;
                         if !self.in_geom_touched[at] {
                             self.in_geom_touched[at] = true;
@@ -576,8 +631,9 @@ impl Rows {
                     }
                 }
             }
+            self.clear_dirty_roots();
         }
-        self.changed.len() as u64 * ROW_SIZE
+        u64::from(self.changed_count) * ROW_SIZE
     }
 
     /// Walk upward from `start` until an already-resolved ancestor, root, or
@@ -743,8 +799,13 @@ impl Rows {
                 self.moved.push(vat as u32);
             }
             self.resolved[vat] = row;
-            // At most once per row: within the reservation.
-            self.changed.push(vat as u32);
+            let word = vat >> 6;
+            let mask = 1u64 << (vat & 63);
+            debug_assert_eq!(self.changed_bits[word] & mask, 0);
+            self.changed_bits[word] |= mask;
+            self.changed_count += 1;
+            self.changed_min_word = self.changed_min_word.min(word);
+            self.changed_max_word = self.changed_max_word.max(word);
         }
     }
 
@@ -803,16 +864,81 @@ impl Rows {
         self.whole_since = false;
     }
 
-    /// Write the rows the last [`Self::resolve`] changed; returns the bytes.
+    /// Write the rows the last [`Self::resolve`] changed in ascending
+    /// contiguous runs; returns the bytes written.
     pub(crate) fn write(&mut self, sink: &mut dyn Sink) -> u64 {
-        for &index in &self.changed {
-            let row = &self.resolved[index as usize];
-            sink.write(u64::from(index) * ROW_SIZE, bytemuck::bytes_of(row));
+        let count = self.changed_count;
+        if count == 0 {
+            return 0;
         }
-        let bytes = self.changed.len() as u64 * ROW_SIZE;
-        self.changed.clear();
-        bytes
+        let mut run_start: Option<usize> = None;
+        let min_w = self.changed_min_word;
+        let max_w = self.changed_max_word;
+        for w in min_w..=max_w {
+            let mut bits = self.changed_bits[w];
+            self.changed_bits[w] = 0;
+            if bits == 0 {
+                if let Some(start) = run_start.take() {
+                    let end = w << 6;
+                    sink.write(
+                        start as u64 * ROW_SIZE,
+                        bytemuck::cast_slice(&self.resolved[start..end]),
+                    );
+                }
+                continue;
+            }
+            if bits == u64::MAX {
+                if run_start.is_none() {
+                    run_start = Some(w << 6);
+                }
+                continue;
+            }
+            let base = w << 6;
+            if let Some(start) = run_start {
+                let lead_ones = bits.trailing_ones() as usize;
+                let end = base + lead_ones;
+                sink.write(
+                    start as u64 * ROW_SIZE,
+                    bytemuck::cast_slice(&self.resolved[start..end]),
+                );
+                run_start = None;
+                bits &= !((1u64 << lead_ones) - 1);
+            }
+            while bits != 0 {
+                let lo = bits.trailing_zeros() as usize;
+                let len = (bits >> lo).trailing_ones() as usize;
+                let seg_start = base + lo;
+                if lo + len == 64 {
+                    run_start = Some(seg_start);
+                    break;
+                }
+                let seg_end = seg_start + len;
+                sink.write(
+                    seg_start as u64 * ROW_SIZE,
+                    bytemuck::cast_slice(&self.resolved[seg_start..seg_end]),
+                );
+                bits &= !((1u64 << (lo + len)) - 1);
+            }
+        }
+        if let Some(start) = run_start {
+            let end = ((max_w + 1) << 6).min(self.resolved.len());
+            sink.write(
+                start as u64 * ROW_SIZE,
+                bytemuck::cast_slice(&self.resolved[start..end]),
+            );
+        }
+        self.changed_count = 0;
+        self.changed_min_word = usize::MAX;
+        self.changed_max_word = 0;
+        u64::from(count) * ROW_SIZE
     }
+}
+
+fn is_container(row: &RowLocal) -> bool {
+    matches!(
+        row.row_kind(),
+        Some(RowKind::Affine | RowKind::Scroll | RowKind::Clip)
+    )
 }
 
 fn is_scroll(row: &RowLocal) -> bool {
@@ -1153,8 +1279,8 @@ mod tests {
             "-10.6 draws at -11: the scroll and its row"
         );
         assert!(rows.version > version_before);
-        assert!(rows.geom_touched().contains(&1));
-        assert!(rows.geom_touched().contains(&2));
+        // Pure Scroll translation hands only the dirty root to `Containers::update` (F-416 Step A).
+        assert_eq!(rows.geom_touched(), &[1]);
     }
 
     #[test]
@@ -1772,6 +1898,202 @@ mod tests {
         assert!(
             p50 <= 100.0,
             "resolve latency {p50:.2} ns/dirty row exceeded 100 ns (0.1 us) p50 bar"
+        );
+    }
+
+    #[test]
+    fn pure_container_translation_skips_descendant_geom_and_mixed_child_change_keeps_it() {
+        let mut rows = Rows::new(16);
+        let mut full = FrameDelta::new();
+        full.write_row(
+            prop(0, 1),
+            RowLocal::new(None, RowKind::Affine).with_affine([[2.0, 0.0], [0.0, 2.0], [0.0, 0.0]]),
+        );
+        // Nested container hierarchy: Affine(1) -> Clip(2) -> Scroll(3) -> Opacity(4) -> Affine(5).
+        full.write_row(
+            prop(1, 1),
+            RowLocal::new(Some(at(0)), RowKind::Affine).with_translation(4.0, 5.0),
+        );
+        let mut clip = RowLocal::new(Some(at(1)), RowKind::Clip).with_translation(1.0, 2.0);
+        clip.params = [0.0, 0.0, 100.0, 80.0];
+        full.write_row(prop(2, 1), clip);
+        let mut scroll = RowLocal::new(Some(at(2)), RowKind::Scroll).with_translation(0.0, -10.0);
+        scroll.params = [0.0, 0.0, 90.0, 70.0];
+        full.write_row(prop(3, 1), scroll);
+        full.write_row(prop(4, 1), RowLocal::new(Some(at(3)), RowKind::Opacity));
+        full.write_row(
+            prop(5, 1),
+            RowLocal::new(Some(at(4)), RowKind::Affine).with_translation(3.0, 4.0),
+        );
+        rows.apply(&full);
+        rows.resolve();
+        rows.clear_geom_touched();
+
+        // Pure Affine translation: hands only root 1 to geom_touched, even though all 5 rows resolve.
+        let mut delta = FrameDelta::new();
+        delta.write_row(
+            prop(1, 1),
+            RowLocal::new(Some(at(0)), RowKind::Affine).with_translation(9.0, 5.0),
+        );
+        rows.apply(&delta);
+        assert_eq!(rows.resolve(), 5 * ROW_SIZE);
+        assert_eq!(rows.geom_touched(), &[1]);
+        rows.clear_geom_touched();
+
+        // Pure Clip translation: hands only root 2.
+        delta.reset();
+        delta.write_row(prop(2, 1), clip.with_translation(6.0, 2.0));
+        rows.apply(&delta);
+        assert_eq!(rows.resolve(), 4 * ROW_SIZE);
+        assert_eq!(rows.geom_touched(), &[2]);
+        rows.clear_geom_touched();
+
+        // Pure Scroll translation crossing whole device pixel: hands only root 3.
+        delta.reset();
+        delta.write_row(prop(3, 1), scroll.with_translation(0.0, -15.0));
+        rows.apply(&delta);
+        assert_eq!(rows.resolve(), 3 * ROW_SIZE);
+        assert_eq!(rows.geom_touched(), &[3]);
+        rows.clear_geom_touched();
+
+        // Mixed container translation + descendant Opacity local change in the same frame:
+        // must include the descendant and its children in geom_touched.
+        delta.reset();
+        delta.write_row(
+            prop(1, 1),
+            RowLocal::new(Some(at(0)), RowKind::Affine).with_translation(12.0, 5.0),
+        );
+        delta.write_row(
+            prop(4, 1),
+            RowLocal::new(Some(at(3)), RowKind::Opacity).with_translation(2.0, 0.0),
+        );
+        rows.apply(&delta);
+        assert_eq!(rows.resolve(), 5 * ROW_SIZE);
+        let mut touched = rows.geom_touched().to_vec();
+        touched.sort_unstable();
+        assert_eq!(touched, vec![1, 2, 3, 4, 5]);
+        rows.clear_geom_touched();
+
+        // Container non-translation (scale) change must include the whole subtree.
+        delta.reset();
+        delta.write_row(
+            prop(1, 1),
+            RowLocal::new(Some(at(0)), RowKind::Affine).with_affine([
+                [1.5, 0.0],
+                [0.0, 1.5],
+                [12.0, 5.0],
+            ]),
+        );
+        rows.apply(&delta);
+        assert_eq!(rows.resolve(), 5 * ROW_SIZE);
+        let mut touched = rows.geom_touched().to_vec();
+        touched.sort_unstable();
+        assert_eq!(touched, vec![1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn write_emits_ascending_contiguous_runs_across_word_boundaries_and_out_of_dfs_order() {
+        struct RecordingSink {
+            spans: Vec<(u64, Vec<u8>)>,
+        }
+        impl Sink for RecordingSink {
+            fn write(&mut self, offset: u64, bytes: &[u8]) {
+                self.spans.push((offset, bytes.to_vec()));
+            }
+        }
+
+        // Build a tree with recycled / out-of-DFS-order child indices spanning
+        // 64-bit word boundaries (63->64 and 127->128).
+        let mut rows = Rows::new(260);
+        let mut setup = FrameDelta::new();
+        setup.write_row(prop(70, 1), RowLocal::new(None, RowKind::Affine));
+        // Link children in scrambled order so DFS visits them out of index order.
+        let children = [64u32, 128, 1, 63, 129, 65, 0, 127, 62];
+        for &c in &children {
+            setup.write_row(
+                prop(c, 1),
+                RowLocal::new(Some(at(70)), RowKind::Affine).with_translation(c as f32, 0.0),
+            );
+        }
+        rows.apply(&setup);
+        let initial_bytes = rows.resolve();
+        assert_eq!(initial_bytes, 260 * ROW_SIZE);
+        let mut init_sink = RecordingSink { spans: Vec::new() };
+        assert_eq!(rows.write(&mut init_sink), 260 * ROW_SIZE);
+        // Full table 0..260 spans 4 full 64-bit words + partial 5th word -> 1 single write!
+        assert_eq!(init_sink.spans.len(), 1);
+        assert_eq!(init_sink.spans[0].0, 0);
+        assert_eq!(init_sink.spans[0].1.len(), 260 * ROW_SIZE as usize);
+        assert_eq!(
+            init_sink.spans[0].1.as_slice(),
+            bytemuck::cast_slice(&rows.resolved[..260])
+        );
+
+        // Pan parent row 70: 10 rows change in scrambled DFS order, which must
+        // coalesce into exactly 4 strictly ascending contiguous runs:
+        // [0..2), [62..66), [70..71), [127..130).
+        let mut pan = FrameDelta::new();
+        pan.write_row(
+            prop(70, 1),
+            RowLocal::new(None, RowKind::Affine).with_translation(11.0, 22.0),
+        );
+        rows.apply(&pan);
+        assert_eq!(rows.resolve(), 10 * ROW_SIZE);
+        let mut sink = RecordingSink { spans: Vec::new() };
+        assert_eq!(rows.write(&mut sink), 10 * ROW_SIZE);
+        let ranges: Vec<(u64, usize)> = sink
+            .spans
+            .iter()
+            .map(|(off, b)| (*off / ROW_SIZE, b.len() / ROW_SIZE as usize))
+            .collect();
+        assert_eq!(ranges, vec![(0, 2), (62, 4), (70, 1), (127, 3)]);
+        for (off, bytes) in &sink.spans {
+            let start = (*off / ROW_SIZE) as usize;
+            let len = bytes.len() / ROW_SIZE as usize;
+            assert_eq!(
+                bytes.as_slice(),
+                bytemuck::cast_slice(&rows.resolved[start..start + len])
+            );
+        }
+        // Second write with no resolve emits nothing.
+        let mut empty = RecordingSink { spans: Vec::new() };
+        assert_eq!(rows.write(&mut empty), 0);
+        assert!(empty.spans.is_empty());
+
+        // Single contiguous multi-word run (rows 1..=135) with scrambled DFS order
+        // coalesces into 1 single sink.write spanning words 0, 1, and 2.
+        let mut rows2 = Rows::new(200);
+        let mut setup2 = FrameDelta::new();
+        setup2.write_row(prop(1, 1), RowLocal::new(None, RowKind::Affine));
+        for step in 0..134u32 {
+            // Permute 2..=135 via coprime stride so DFS order is heavily scrambled.
+            let idx = 2 + ((step * 37) % 134);
+            setup2.write_row(prop(idx, 1), RowLocal::new(Some(at(1)), RowKind::Affine));
+        }
+        rows2.apply(&setup2);
+        rows2.resolve();
+        let mut drain = RecordingSink { spans: Vec::new() };
+        rows2.write(&mut drain);
+
+        let mut pan2 = FrameDelta::new();
+        pan2.write_row(
+            prop(1, 1),
+            RowLocal::new(None, RowKind::Affine).with_translation(3.0, 4.0),
+        );
+        rows2.apply(&pan2);
+        assert_eq!(rows2.resolve(), 135 * ROW_SIZE);
+        let mut sink2 = RecordingSink { spans: Vec::new() };
+        assert_eq!(rows2.write(&mut sink2), 135 * ROW_SIZE);
+        assert_eq!(
+            sink2.spans.len(),
+            1,
+            "135 scrambled contiguous rows across 3 words must coalesce into 1 write"
+        );
+        assert_eq!(sink2.spans[0].0, ROW_SIZE);
+        assert_eq!(sink2.spans[0].1.len(), 135 * ROW_SIZE as usize);
+        assert_eq!(
+            sink2.spans[0].1.as_slice(),
+            bytemuck::cast_slice(&rows2.resolved[1..=135])
         );
     }
 }

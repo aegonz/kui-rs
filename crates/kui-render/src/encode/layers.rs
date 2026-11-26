@@ -64,9 +64,9 @@
 //! into the caches; a group's kind profile is walked whole only when an
 //! entry that held a kind's highest or lowest offset left it; and absolute
 //! layers are written only where an offset or a group's base changed.
-//! What stays in proportion to the rows each frame the rows move: the
-//! containers' geometry, read again for every row below the highest
-//! written, as the row resolver does.
+//! What stays in proportion to what changed when rows move: `Containers::update`
+//! reads only `rows.geom_touched()` (only the dirty root(s) on pure container
+//! translations, or the dirty subtree(s) on linear/structural changes).
 
 use kui_records::{RowIndex, RowKind, RowLocal, Run};
 
@@ -2115,7 +2115,7 @@ mod tests {
                 for _ in 0..ops {
                     let idx = rng.below(N as u32);
                     let u = idx as usize;
-                    match rng.below(8) {
+                    match rng.below(10) {
                         0 => {
                             if let Some(g) = live_gen[u].take() {
                                 delta.remove_row(PropId::new(idx, g).expect("id"));
@@ -2128,6 +2128,19 @@ mod tests {
                             {
                                 let frac = if rng.below(2) == 0 { -10.1 } else { -10.2 };
                                 cur.affine[2] = [0.0, frac];
+                                delta.write_row(PropId::new(idx, g).expect("id"), cur);
+                            }
+                        }
+                        2 | 3 => {
+                            // Pure container translation (Affine, Scroll, or Clip)
+                            // to hammer F-416 Step A against a full 0..high scan.
+                            if let (Some(g), Some(mut cur)) =
+                                (live_gen[u], rows.local(idx).copied())
+                                && is_container(&cur)
+                            {
+                                let tx = (rng.below(40) as f32 - 20.0) * 0.5;
+                                let ty = (rng.below(40) as f32 - 20.0) * 0.5;
+                                cur.affine[2] = [tx, ty];
                                 delta.write_row(PropId::new(idx, g).expect("id"), cur);
                             }
                         }
