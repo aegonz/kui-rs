@@ -2,7 +2,7 @@
 //! [`GlyphKey`](crate::GlyphKey) names it by, and the tag that tells one
 //! table from every other in the process.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 
 use rustc_hash::FxHashMap;
 
@@ -75,6 +75,16 @@ pub(crate) fn next_tag() -> u32 {
             tag.checked_add(1)
         })
         .expect("a process makes fewer than 4 billion face tables")
+}
+
+/// The next 16-bit tag to hand out to a [`crate::shape_cache::ShapeCache`].
+static NEXT_CACHE_TAG: AtomicU16 = AtomicU16::new(1);
+
+/// A 16-bit tag distinguishing live [`crate::shape_cache::ShapeCache`]
+/// instances in the process, taken once at cache construction (never on a
+/// frame or lookup).
+pub(crate) fn next_cache_tag() -> u16 {
+    NEXT_CACHE_TAG.fetch_add(1, Ordering::Relaxed)
 }
 
 #[cfg(test)]
