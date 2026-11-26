@@ -1946,7 +1946,6 @@ pub struct PropsCx<'a> {
     pub(crate) full: bool,
     pub(crate) own: NodeRows,
     pub(crate) origin: Option<PropId>,
-    pub(crate) size: Size,
     pub(crate) child_offset: &'a mut [f32; 2],
     pub(crate) offset_epoch: &'a mut u64,
 }
@@ -1961,17 +1960,6 @@ impl PropsCx<'_> {
     /// are parented to it.
     pub const fn origin_row(&self) -> Option<PropId> {
         self.origin
-    }
-
-    /// The node's committed logical size in points.
-    pub const fn size(&self) -> Size {
-        self.size
-    }
-
-    /// The hit-test coordinate offset currently applied to this node's
-    /// descendants (in logical points; `[0.0, 0.0]` by default).
-    pub const fn child_offset(&self) -> [f32; 2] {
-        *self.child_offset
     }
 
     /// Set the coordinate translation applied to this node's descendants
