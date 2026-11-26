@@ -47,7 +47,6 @@ pub mod testing;
 mod text_buffer;
 mod text_key;
 
-pub(crate) use buffer_cache::PositionedGlyph;
 pub use buffer_cache::{GlyphRun, ShapedText};
 pub use builder::{
     CURATED_FALLBACK_FAMILIES, CURATED_SYMBOL_FAMILIES, FONTS_THREAD, FontLibraryBuilder,

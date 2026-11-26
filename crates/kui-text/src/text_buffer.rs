@@ -241,8 +241,8 @@ impl TextBuffer {
     /// editable text is currently out of scope (tracking is used on
     /// static labels).
     ///
-    /// Tests only: an engine reads its stops from the shape it keeps
-    /// (`TextEngine::caret_stops`), and its test holds the two equal.
+    /// Tests only: callers read stops directly from the shape
+    /// ([`crate::ShapedText::caret_stops`]), and its test holds the two equal.
     #[cfg(test)]
     pub fn caret_offsets(&self, text: &str) -> Vec<f32> {
         caret_offsets_from_layout(text, &self.buffer)
@@ -735,6 +735,7 @@ fn caret_offsets_from_layout(text: &str, buffer: &Buffer) -> Vec<f32> {
 /// Push one caret stop per grapheme boundary of `text`, start and end
 /// included, reading each through `caret_x` at its byte index in the
 /// guarded text.
+#[cfg(test)]
 pub(crate) fn push_caret_stops(
     text: &str,
     out: &mut Vec<f32>,
