@@ -409,6 +409,67 @@ pub(crate) fn configure_layer(surface: &wgpu::Surface<'_>, background: Color) ->
     })
 }
 
+/// Update the window surface's `CAMetalLayer` background colour at runtime
+/// (`F-219`), inside a `CATransaction` with implicit actions disabled so a
+/// theme switch flips resize-edge colour immediately without fading.
+///
+/// `false` when the surface is not Metal.
+pub(crate) fn set_layer_background(surface: &wgpu::Surface<'_>, background: Color) -> bool {
+    with_layer(surface, |layer| {
+        paint_background(layer, background);
+    })
+}
+
+/// Convert `background` into an sRGB `NSColor` backed by `CGColor::new_srgb`.
+fn srgb_ns_color(background: Color) -> Option<Retained<AnyObject>> {
+    let [red, green, blue, alpha] = srgb_unit(background);
+    let cg_color = CGColor::new_srgb(red, green, blue, alpha);
+    let cls = AnyClass::get(c"NSColor")?;
+    // SAFETY: `+[NSColor colorWithCGColor:]` accepts a live `CGColorRef` and
+    // returns an autoreleased `NSColor` or nil.
+    unsafe { msg_send![cls, colorWithCGColor: &*cg_color] }
+}
+
+/// Update both the native `NSWindow` background colour and its content view's
+/// backing `CALayer` background colour at runtime (`F-219`).
+///
+/// Must be called on the main thread (AppKit `NSWindow`). Returns `false` if
+/// `window` is not an AppKit window or has no attached `NSWindow`.
+pub(crate) fn set_window_background(window: &winit::window::Window, background: Color) -> bool {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let Ok(handle) = window.window_handle() else {
+        return false;
+    };
+    let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+        return false;
+    };
+    let Some(ns_color) = srgb_ns_color(background) else {
+        return false;
+    };
+    // SAFETY: the borrowed handle keeps `ns_view` a live `NSView` for this
+    // call on the main thread.
+    let view: &NSObject = unsafe { appkit.ns_view.cast().as_ref() };
+    // SAFETY: `-[NSView window]` returns the enclosing `NSWindow` or nil.
+    let ns_window: Option<Retained<AnyObject>> = unsafe { msg_send![view, window] };
+    let updated_window = if let Some(ns_window) = ns_window {
+        // SAFETY: `-[NSWindow setBackgroundColor:]` takes an `NSColor *`.
+        let (): () = unsafe { msg_send![&*ns_window, setBackgroundColor: &*ns_color] };
+        true
+    } else {
+        false
+    };
+    // SAFETY: `-[NSView layer]` returns the view's root `CALayer` or nil.
+    let root: Option<Retained<CALayer>> = unsafe { msg_send![view, layer] };
+    if let Some(root) = root {
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        paint_background(&root, background);
+        CATransaction::commit();
+    }
+    updated_window
+}
+
 /// Set `layer`'s background to `background`, as an sRGB `CGColor`.
 fn paint_background(layer: &CALayer, background: Color) {
     let [red, green, blue, alpha] = srgb_unit(background);
@@ -643,6 +704,47 @@ mod tests {
         let srgb = unsafe { kCGColorSpaceSRGB };
         assert!(name.as_deref() == Some(srgb), "the background is in sRGB");
         drop(surface);
+    }
+
+    /// `set_layer_background` (F-219) updates the bare `CAMetalLayer`'s sRGB
+    /// background colour immediately with implicit actions disabled.
+    #[test]
+    fn set_layer_background_updates_srgb_without_animation() {
+        let initial = Color::rgb(12, 16, 20);
+        let updated = Color::rgba(255, 204, 102, 255);
+        let layer = metal_layer();
+        let probe = ActionProbe::new();
+        layer.setDelegate(Some(ProtocolObject::from_ref(&*probe)));
+        let (_instance, surface) = surface_on(&layer);
+        assert!(configure_layer(&surface, initial));
+
+        CATransaction::begin();
+        CATransaction::setDisableActions(false);
+        let before = probe.ivars().get();
+        assert!(set_layer_background(&surface, updated));
+        let asked = probe.ivars().get() - before;
+        let enclosing = CATransaction::disableActions();
+        CATransaction::commit();
+        layer.setDelegate(None);
+
+        assert_eq!(asked, 0, "runtime background update must not animate");
+        assert!(!enclosing, "enclosing transaction keeps its actions flag");
+        let color = layer.backgroundColor().expect("updated background colour");
+        let count = CGColor::number_of_components(Some(&color));
+        assert_eq!(count, 4);
+        // SAFETY: `components` points at `count` CGFloats owned by `color`.
+        let components =
+            unsafe { std::slice::from_raw_parts(CGColor::components(Some(&color)), count) };
+        assert_eq!(components, [1.0, 0.8, 0.4, 1.0]);
+        drop(surface);
+    }
+
+    /// `srgb_ns_color` constructs a live AppKit `NSColor` from `Color` without
+    /// opening a window.
+    #[test]
+    fn srgb_ns_color_builds_appkit_color_from_cg_color() {
+        assert!(srgb_ns_color(Color::rgb(240, 236, 228)).is_some());
+        assert!(srgb_ns_color(Color::rgb(18, 20, 24)).is_some());
     }
 
     /// The window's own layer starts at, and then follows, its view's

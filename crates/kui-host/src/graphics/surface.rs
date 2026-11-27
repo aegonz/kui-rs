@@ -235,7 +235,7 @@ pub struct WindowSurface {
     /// kept until the surface drops (macOS; `None` for a test's bare
     /// layer).
     #[cfg(target_os = "macos")]
-    _window: Option<Arc<Window>>,
+    window: Option<Arc<Window>>,
     /// The window layer's presented-time tap (macOS).
     #[cfg(target_os = "macos")]
     drawable_tap: Arc<super::metal_layer::DrawableTap>,
@@ -386,7 +386,7 @@ impl WindowSurface {
             surface,
             acquired: None,
             #[cfg(target_os = "macos")]
-            _window: window,
+            window,
             #[cfg(target_os = "macos")]
             drawable_tap,
             #[cfg(target_os = "macos")]
@@ -410,12 +410,19 @@ impl WindowSurface {
         this.configure()?;
         // The layer shows the background wherever no drawable covers it,
         // and its top-left gravity crops or reveals the last frame during a
-        // live resize instead of stretching it.
+        // live resize instead of stretching it. Match the native window's
+        // background on the main thread too so the first show never flashes
+        // AppKit's default grey/white before frame 1.
         #[cfg(target_os = "macos")]
-        if !super::metal_layer::configure_layer(&this.surface, options.background) {
-            tracing::debug!(
-                "the window surface is not Metal; its layer keeps the default background and gravity"
-            );
+        {
+            if !super::metal_layer::configure_layer(&this.surface, options.background) {
+                tracing::debug!(
+                    "the window surface is not Metal; its layer keeps the default background and gravity"
+                );
+            }
+            if let Some(window) = &this.window {
+                let _ = super::metal_layer::set_window_background(window, options.background);
+            }
         }
         #[cfg(not(target_os = "macos"))]
         let _ = options.background;
@@ -548,6 +555,25 @@ impl WindowSurface {
             return self.configure();
         }
         self.vsync_state()
+    }
+
+    /// Update the surface's runtime background colour (`F-219`).
+    ///
+    /// On macOS this updates the `CAMetalLayer`'s background colour inside a
+    /// `CATransaction` with implicit actions disabled (safe from the frame
+    /// thread under `wgpu-hal`'s layer lock). Native `NSWindow` and view
+    /// root-layer updates run on the main thread via
+    /// [`crate::app::host_calls::HostCall::Background`].
+    pub fn set_background(&mut self, color: Color) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            super::metal_layer::set_layer_background(&self.surface, color)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = color;
+            false
+        }
     }
 
     /// Configure the swapchain again with `drawables` drawables, two or
@@ -1753,6 +1779,48 @@ mod tests {
             Err(SlotOutcome::NotVsynced)
         ));
         assert!(window.take_submission().is_none());
+
+        drop(window);
+        drop(layer);
+    }
+
+    /// `F-219`: `WindowSurface::set_background` updates the bare Metal layer's
+    /// `backgroundColor` to the exact new sRGB colour at runtime without
+    /// opening a native window.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn set_background_updates_layer_color_at_runtime() {
+        use objc2_core_graphics_03::CGColor;
+
+        const TEST: &str = "set_background_updates_layer_color_at_runtime";
+
+        let _device_lock = METAL_DEVICE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(bare) = bare_surface(wgpu::TextureUsages::empty(), TEST) else {
+            return;
+        };
+        let BareSurface {
+            mut window,
+            layer,
+            _root,
+            ..
+        } = bare;
+
+        let updated = Color::rgba(255, 102, 51, 255);
+        assert!(
+            window.set_background(updated),
+            "set_background must update the Metal layer"
+        );
+        let color = layer
+            .backgroundColor()
+            .expect("Metal layer has a background colour");
+        let count = CGColor::number_of_components(Some(&color));
+        assert_eq!(count, 4);
+        // SAFETY: `components` points at `count` CGFloats owned by `color`.
+        let components =
+            unsafe { std::slice::from_raw_parts(CGColor::components(Some(&color)), count) };
+        assert_eq!(components, [1.0, 0.4, 0.2, 1.0]);
 
         drop(window);
         drop(layer);

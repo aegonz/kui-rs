@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+use kui_core::anim::MotionMode;
 use kui_core::cells::{Changes, Feed};
 use kui_core::input::{self, Input, Pending, Point, Stamp, Text, WheelPhase};
 use kui_core::node::{NodeId, NodeTable};
@@ -24,8 +25,10 @@ use kui_host::input::{
     EventTimestamp, InputEvent, KeyboardEvent, MouseButton, NamedKey, PointerGestureEvent,
     PointerSignalEvent, ScrollDelta,
 };
+use kui_host::window::{SystemAppearance, SystemColorScheme};
 use kui_records::{DeltaCapacity, FrameDelta};
 use kui_render::WindowConfig;
+use kui_types::Color;
 use winit::window::CursorIcon;
 
 use crate::drawing::{Drawable, Drawing, Drawn, Present};
@@ -124,8 +127,21 @@ pub struct CoreWindow {
     /// applied.
     ingests: u64,
     ingested: u64,
-    /// Where the cursor goes to the host, when it has one.
+    /// Where the cursor and the runtime background go to the host, when it
+    /// has one.
     host_calls: Option<Arc<HostCallCell>>,
+    /// The OS appearance and motion and power preferences, as the host last
+    /// reported them (`F-219`).
+    appearance: SystemAppearance,
+    /// The app's handlers for a change of [`Self::appearance`], composed in
+    /// registration order ([`SetupCx::on_appearance`]).
+    on_appearance: Option<AppearanceHandler>,
+    /// The window's background colour as the host shows it (`F-219`), kept
+    /// so an unchanged one makes no call.
+    background: Option<Color>,
+    /// A background colour the surface's layer has not been given yet
+    /// ([`UiCore::take_background`]).
+    pending_surface_background: Option<Color>,
     /// Present calls made (`metrics`).
     #[cfg(feature = "metrics")]
     presents: u64,
@@ -502,6 +518,105 @@ struct Cover {
 #[cfg(feature = "testing")]
 pub(crate) type Tap = dyn FnMut(&FrameDelta) + Send;
 
+/// The OS cap on a window's [`MotionMode`] (`F-219`, owner ruling N2):
+/// Reduce Motion caps it at [`MotionMode::Off`]; Low Power Mode is the same
+/// rule as mains power, no cap (the OS may lower the display's own rate).
+/// The core keeps the app's own request beside it and runs the stricter
+/// ([`Phases::set_motion_cap`]).
+const fn os_motion_cap(appearance: SystemAppearance) -> MotionMode {
+    if appearance.reduce_motion {
+        MotionMode::Off
+    } else {
+        MotionMode::Full
+    }
+}
+
+/// An app's handler for a change of the window's OS appearance (`F-219`).
+type AppearanceHandler = Box<dyn FnMut(&mut AppearanceCx<'_>) + Send>;
+
+/// Add `handler` after those `slot` holds: every handler registered runs,
+/// in registration order, so a helper never replaces the app's own.
+fn compose_appearance(
+    slot: &mut Option<AppearanceHandler>,
+    mut handler: impl FnMut(&mut AppearanceCx<'_>) + Send + 'static,
+) {
+    *slot = Some(match slot.take() {
+        Some(mut first) => Box::new(move |cx| {
+            first(cx);
+            handler(cx);
+        }),
+        None => Box::new(handler),
+    });
+}
+
+/// What an app's appearance handler works with ([`SetupCx::on_appearance`]):
+/// the window's [`Lease`] (by [`Deref`] / [`DerefMut`]), the new
+/// appearance, and the window's background to change with it.
+///
+/// It runs on the UI thread when the OS colour scheme
+/// ([`WindowEvent::ThemeChanged`]) or a motion or power preference
+/// ([`WindowEvent::SystemPreferencesChanged`]) changed, never on a steady
+/// frame.
+pub struct AppearanceCx<'w> {
+    lease: Lease<'w>,
+    appearance: SystemAppearance,
+    color_scheme_changed: bool,
+    background: Option<Color>,
+}
+
+impl<'w> Deref for AppearanceCx<'w> {
+    type Target = Lease<'w>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.lease
+    }
+}
+
+impl DerefMut for AppearanceCx<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.lease
+    }
+}
+
+impl<'w> AppearanceCx<'w> {
+    /// The window's lease, for a helper that takes one.
+    pub const fn lease(&mut self) -> &mut Lease<'w> {
+        &mut self.lease
+    }
+
+    /// The new OS appearance and motion and power preferences.
+    pub const fn appearance(&self) -> SystemAppearance {
+        self.appearance
+    }
+
+    /// The OS light or dark colour scheme.
+    pub const fn system_color_scheme(&self) -> SystemColorScheme {
+        self.appearance.color_scheme
+    }
+
+    /// Whether the colour scheme changed (`ThemeChanged`), rather than a
+    /// motion or power preference (`SystemPreferencesChanged`).
+    pub const fn color_scheme_changed(&self) -> bool {
+        self.color_scheme_changed
+    }
+
+    /// Whether the OS asks for reduced motion.
+    pub const fn reduce_motion(&self) -> bool {
+        self.appearance.reduce_motion
+    }
+
+    /// Whether the OS is in Low Power Mode.
+    pub const fn low_power(&self) -> bool {
+        self.appearance.low_power
+    }
+
+    /// Change the window's background colour (`F-219`) once the handler
+    /// returns: the native window's, and its surface layer's.
+    pub const fn set_background(&mut self, color: Color) {
+        self.background = Some(color);
+    }
+}
+
 /// What a window's setup closure works with before the first frame: its
 /// [`Lease`] (via [`Deref`] / [`DerefMut`]) and its first [`Viewport`].
 ///
@@ -510,6 +625,8 @@ pub(crate) type Tap = dyn FnMut(&FrameDelta) + Send;
 pub struct SetupCx<'w> {
     lease: Lease<'w>,
     viewport: Viewport,
+    appearance: SystemAppearance,
+    on_appearance: Option<AppearanceHandler>,
     #[cfg(feature = "metrics")]
     counts: Arc<WindowCounts>,
     #[cfg(feature = "metrics")]
@@ -532,10 +649,49 @@ impl DerefMut for SetupCx<'_> {
     }
 }
 
-impl SetupCx<'_> {
+impl<'w> SetupCx<'w> {
+    /// The window's lease, for a helper that takes one.
+    pub const fn lease(&mut self) -> &mut Lease<'w> {
+        &mut self.lease
+    }
+
     /// The window's initial viewport in device pixels and scale factor.
     pub const fn viewport(&self) -> Viewport {
         self.viewport
+    }
+
+    /// The OS appearance and motion and power preferences the window opens
+    /// with (`F-219`).
+    pub const fn appearance(&self) -> SystemAppearance {
+        self.appearance
+    }
+
+    /// The OS light or dark colour scheme the window opens with.
+    pub const fn system_color_scheme(&self) -> SystemColorScheme {
+        self.appearance.color_scheme
+    }
+
+    /// Run `handler` on the UI thread each time the OS colour scheme or a
+    /// motion or power preference changes (`F-219`). Handlers compose: each
+    /// one registered runs, in registration order. None runs on a steady
+    /// frame.
+    pub fn on_appearance(&mut self, handler: impl FnMut(&mut AppearanceCx<'_>) + Send + 'static) {
+        compose_appearance(&mut self.on_appearance, handler);
+    }
+
+    /// Run `handler` on the UI thread each time the OS light or dark colour
+    /// scheme changes (`ThemeChanged`), and not for a motion or power
+    /// preference: a scheme the app chose by hand stays through those. It
+    /// composes with [`Self::on_appearance`]'s handlers.
+    pub fn on_color_scheme(
+        &mut self,
+        mut handler: impl FnMut(&mut AppearanceCx<'_>) + Send + 'static,
+    ) {
+        self.on_appearance(move |cx| {
+            if cx.color_scheme_changed() {
+                handler(cx);
+            }
+        });
     }
 
     /// The window's counts, to read from another thread (`metrics`).
@@ -583,11 +739,33 @@ impl CoreWindow {
     /// first frame writes everything.
     ///
     /// The initial viewport is set before `root` runs, so `cx.scale()` and
-    /// `cx.text_mut()` see the real scale during setup.
+    /// `cx.text_mut()` see the real scale during setup. It opens with the
+    /// default appearance ([`Self::new_with_appearance`]).
     pub fn new<B: Body>(
         viewport: Viewport,
         wake: &Arc<WakeSlot>,
         config: Config,
+        root: impl FnOnce(&mut SetupCx<'_>) -> B,
+        drawing: Option<Drawing>,
+    ) -> Self {
+        Self::new_with_appearance(
+            viewport,
+            wake,
+            config,
+            SystemAppearance::default(),
+            root,
+            drawing,
+        )
+    }
+
+    /// [`Self::new`], opening with the OS `appearance` (`F-219`): setup
+    /// reads it ([`SetupCx::appearance`]), and Reduce Motion caps the
+    /// window's motion before setup runs, so no call in it lifts the cap.
+    pub fn new_with_appearance<B: Body>(
+        viewport: Viewport,
+        wake: &Arc<WakeSlot>,
+        config: Config,
+        appearance: SystemAppearance,
         root: impl FnOnce(&mut SetupCx<'_>) -> B,
         drawing: Option<Drawing>,
     ) -> Self {
@@ -638,25 +816,31 @@ impl CoreWindow {
             },
         );
         unrooted.set_viewport(viewport.width, viewport.height, viewport.scale);
+        unrooted.set_motion_cap(os_motion_cap(appearance));
         #[cfg(feature = "metrics")]
-        let (body, timings, probe) = {
+        let (body, on_appearance, timings, probe) = {
             let mut cx = SetupCx {
                 lease: unrooted.lease(),
                 viewport,
+                appearance,
+                on_appearance: None,
                 counts: Arc::clone(&counts),
                 timings: None,
                 probe: None,
             };
             let body = root(&mut cx);
-            (body, cx.timings, cx.probe)
+            (body, cx.on_appearance, cx.timings, cx.probe)
         };
         #[cfg(not(feature = "metrics"))]
-        let body = {
+        let (body, on_appearance) = {
             let mut cx = SetupCx {
                 lease: unrooted.lease(),
                 viewport,
+                appearance,
+                on_appearance: None,
             };
-            root(&mut cx)
+            let body = root(&mut cx);
+            (body, cx.on_appearance)
         };
         let phases = unrooted.root(body);
         Self {
@@ -680,6 +864,10 @@ impl CoreWindow {
             ingests: 0,
             ingested: 0,
             host_calls: None,
+            appearance,
+            on_appearance,
+            background: None,
+            pending_surface_background: None,
             #[cfg(feature = "metrics")]
             presents: 0,
             #[cfg(feature = "metrics")]
@@ -778,6 +966,93 @@ impl CoreWindow {
     /// open or updated by [`WindowEvent::DisplayChanged`].
     pub const fn max_drawable_px(&self) -> Option<(u32, u32)> {
         self.max_drawable_px
+    }
+
+    /// This window, opening on `color` as its background (`F-219`): the
+    /// colour its surface and native window were made with, so setting it
+    /// again makes no call.
+    #[must_use]
+    pub const fn with_background(mut self, color: Color) -> Self {
+        self.background = Some(color);
+        self
+    }
+
+    /// The window's background colour as the host shows it, if known.
+    pub const fn background(&self) -> Option<Color> {
+        self.background
+    }
+
+    /// Change the window's background colour (`F-219`): the main thread
+    /// paints the native window and its view's layer
+    /// ([`kui_host::app::host_calls::HostCall::Background`]), and the loop
+    /// the surface's layer ([`UiCore::take_background`]). An unchanged
+    /// colour makes no call.
+    pub fn set_background(&mut self, color: Color) {
+        if self.background == Some(color) {
+            return;
+        }
+        self.background = Some(color);
+        self.pending_surface_background = Some(color);
+        if let Some(calls) = &self.host_calls {
+            let mut next = HostCalls::default();
+            next.set_background(color);
+            calls.write(next);
+        }
+    }
+
+    /// The OS appearance and motion and power preferences, as the host last
+    /// reported them (`F-219`).
+    pub const fn appearance(&self) -> SystemAppearance {
+        self.appearance
+    }
+
+    /// The window's effective [`MotionMode`]: the app's request under the
+    /// OS cap.
+    pub const fn motion_mode(&self) -> MotionMode {
+        self.phases.motion_mode()
+    }
+
+    /// Run `handler` on each appearance change, after those registered
+    /// before ([`SetupCx::on_appearance`]).
+    pub fn on_appearance(&mut self, handler: impl FnMut(&mut AppearanceCx<'_>) + Send + 'static) {
+        compose_appearance(&mut self.on_appearance, handler);
+    }
+
+    /// Run `handler` on each colour-scheme change only
+    /// ([`SetupCx::on_color_scheme`]).
+    pub fn on_color_scheme(
+        &mut self,
+        mut handler: impl FnMut(&mut AppearanceCx<'_>) + Send + 'static,
+    ) {
+        self.on_appearance(move |cx| {
+            if cx.color_scheme_changed() {
+                handler(cx);
+            }
+        });
+    }
+
+    /// Run the app's appearance handlers on the new appearance, then
+    /// change the background one of them asked for.
+    #[cold]
+    #[inline(never)]
+    fn notify_appearance(&mut self, color_scheme_changed: bool) {
+        let Some(mut handler) = self.on_appearance.take() else {
+            return;
+        };
+        let background = {
+            let mut cx = AppearanceCx {
+                lease: self.phases.lease(),
+                appearance: self.appearance,
+                color_scheme_changed,
+                background: None,
+            };
+            handler(&mut cx);
+            cx.background
+        };
+        self.on_appearance = Some(handler);
+        if let Some(color) = background {
+            self.set_background(color);
+        }
     }
 
     /// This window, made while covered (`occluded`) or not: the loop's
@@ -1171,6 +1446,23 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
                     self.repaint_owed = true;
                 }
             }
+            WindowEvent::ThemeChanged { scheme } if self.appearance.color_scheme != *scheme => {
+                self.appearance.color_scheme = *scheme;
+                self.notify_appearance(true);
+                return true;
+            }
+            WindowEvent::SystemPreferencesChanged {
+                reduce_motion,
+                low_power,
+            } if self.appearance.reduce_motion != *reduce_motion
+                || self.appearance.low_power != *low_power =>
+            {
+                self.appearance.reduce_motion = *reduce_motion;
+                self.appearance.low_power = *low_power;
+                self.phases.set_motion_cap(os_motion_cap(self.appearance));
+                self.notify_appearance(false);
+                return true;
+            }
             _ => {}
         }
         false
@@ -1276,6 +1568,12 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
         if let Some(drawing) = &self.drawing {
             target.composite(drawing);
         }
+    }
+
+    /// A background colour the surface's layer has not been given yet
+    /// (`F-219`).
+    fn take_background(&mut self) -> Option<Color> {
+        self.pending_surface_background.take()
     }
 }
 

@@ -7,7 +7,10 @@ pub mod full_screen_chrome;
 pub mod id;
 pub mod presentation;
 
-pub use color_scheme::SystemColorScheme;
+pub use color_scheme::{
+    SystemAppearance, SystemColorScheme, SystemPreferencesObserver, system_low_power,
+    system_reduce_motion,
+};
 pub use full_screen_chrome::{ChromeCounts, FullScreenChrome};
 pub use id::WindowId;
 pub use presentation::WindowPresentation;

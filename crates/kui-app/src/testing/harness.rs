@@ -19,6 +19,7 @@ use kui_host::input::{
     EventTimestamp, InputEvent, Key, KeyText, KeyboardEvent, Modifiers, MouseButton, NamedKey,
     PhysicalKey, PointerGestureEvent, PointerSignalEvent, ScrollDelta,
 };
+use kui_host::window::{SystemAppearance, SystemColorScheme};
 use kui_records::FrameDelta;
 use kui_text::FontLibrary;
 use kui_types::{Color, Size};
@@ -49,6 +50,9 @@ pub struct Env {
     /// Optional window background colour, converted to `WindowConfig::clear`
     /// through the same path as [`crate::WindowOptions::background`].
     pub background: Option<Color>,
+    /// The OS appearance and motion and power preferences the window opens
+    /// with (`F-219`).
+    pub appearance: SystemAppearance,
     /// Whether the window draws with kui-render ([`Harness::pixels`]).
     pub pixels: bool,
 }
@@ -65,6 +69,11 @@ impl Env {
         period: Duration::from_nanos(8_333_333),
         max_drawable_px: Some((3024, 1964)),
         background: None,
+        appearance: SystemAppearance {
+            color_scheme: SystemColorScheme::Dark,
+            reduce_motion: false,
+            low_power: false,
+        },
         pixels: false,
     };
 
@@ -99,6 +108,39 @@ impl Env {
             background: Some(background),
             ..self
         }
+    }
+
+    /// This window opening with `appearance` (`F-219`).
+    #[must_use]
+    pub const fn with_appearance(self, appearance: SystemAppearance) -> Self {
+        Self { appearance, ..self }
+    }
+
+    /// This window opening in the OS colour scheme `color_scheme`.
+    #[must_use]
+    pub const fn with_system_color_scheme(self, color_scheme: SystemColorScheme) -> Self {
+        self.with_appearance(SystemAppearance {
+            color_scheme,
+            ..self.appearance
+        })
+    }
+
+    /// This window opening with OS Reduce Motion on or off.
+    #[must_use]
+    pub const fn with_reduce_motion(self, reduce_motion: bool) -> Self {
+        self.with_appearance(SystemAppearance {
+            reduce_motion,
+            ..self.appearance
+        })
+    }
+
+    /// This window opening with OS Low Power Mode on or off.
+    #[must_use]
+    pub const fn with_low_power(self, low_power: bool) -> Self {
+        self.with_appearance(SystemAppearance {
+            low_power,
+            ..self.appearance
+        })
     }
 }
 
@@ -286,8 +328,18 @@ impl Harness {
                 // records, counted (`GlyphStats`).
                 drawing.renderer.set_count_glyphs(true);
             }
-            let mut core = CoreWindow::new(env.viewport, wake, config, root, drawing)
-                .with_max_drawable_px(env.max_drawable_px);
+            let mut core = CoreWindow::new_with_appearance(
+                env.viewport,
+                wake,
+                config,
+                env.appearance,
+                root,
+                drawing,
+            )
+            .with_max_drawable_px(env.max_drawable_px);
+            if let Some(bg) = env.background {
+                core = core.with_background(bg);
+            }
             if let Some(tap) = tap {
                 core.tap(tap);
             }
@@ -297,7 +349,8 @@ impl Harness {
             }
             core
         })
-        .with_max_drawable_px(env.max_drawable_px);
+        .with_max_drawable_px(env.max_drawable_px)
+        .with_activity_flags(env.appearance.reduce_motion, env.appearance.low_power);
         // The harness's own hub (or one attached in `root`), never registered:
         // no report reads it.
         #[cfg(feature = "metrics")]
@@ -776,6 +829,12 @@ impl Harness {
             self.settled(),
             "the window did not settle in {SETTLE} refreshes"
         );
+    }
+
+    /// The loop's activity state: its focus, cover and OS motion and power
+    /// flags.
+    pub const fn activity(&self) -> kui_frame::ActivityState {
+        self.driver.activity()
     }
 
     /// The counts a step reads, so far.

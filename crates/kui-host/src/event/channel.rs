@@ -507,6 +507,14 @@ pub enum WindowEvent {
         scheme: SystemColorScheme,
     },
 
+    /// The operating-system motion or power preference changed (`F-219`).
+    SystemPreferencesChanged {
+        /// Whether OS "Reduce Motion" is enabled.
+        reduce_motion: bool,
+        /// Whether OS Low Power Mode is enabled.
+        low_power: bool,
+    },
+
     /// Component-level input event.
     ///
     /// This wraps all input types (mouse, keyboard, etc.) in a unified
@@ -602,7 +610,8 @@ fn window_event_coalesce_key(event: &WindowEvent) -> Option<QueueCoalesceKey> {
         | WindowEvent::Occluded { .. }
         | WindowEvent::DisplayChanged { .. }
         | WindowEvent::PresentationChanged { .. }
-        | WindowEvent::ThemeChanged { .. } => None,
+        | WindowEvent::ThemeChanged { .. }
+        | WindowEvent::SystemPreferencesChanged { .. } => None,
     }
 }
 

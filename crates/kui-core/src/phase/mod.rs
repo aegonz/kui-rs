@@ -1444,6 +1444,13 @@ impl Unrooted {
         self.0.set_viewport(width, height, scale);
     }
 
+    /// Set the OS [`MotionMode`] cap before setup runs
+    /// ([`Phases::set_motion_cap`]), so the setup's lease already reads the
+    /// effective mode and no app call made in it can lift the cap.
+    pub fn set_motion_cap(&mut self, cap: MotionMode) {
+        self.0.set_motion_cap(cap);
+    }
+
     /// Give the root node its body: the window is whole.
     #[must_use]
     pub fn root(mut self, body: impl Body) -> Phases {

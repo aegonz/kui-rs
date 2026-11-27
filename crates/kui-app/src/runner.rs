@@ -68,8 +68,11 @@ use kui_host::event::{
 };
 use kui_host::graphics::{DeviceAccess, SurfaceOptions, WindowSurface};
 use kui_host::window::WindowId as HostWindowId;
-use kui_host::window::WindowPresentation;
 use kui_host::window::display_info::{DisplayInfo, DisplayTarget, WindowDisplay};
+use kui_host::window::{
+    SystemAppearance, SystemColorScheme, SystemPreferencesObserver, WindowPresentation,
+    system_low_power, system_reduce_motion,
+};
 use kui_render::{
     DeviceOptions, DeviceShared, NoAdapter, RetainedTarget, UploadRoute, WindowConfig,
 };
@@ -365,8 +368,15 @@ where
         proxy: event_loop.create_proxy(),
         options,
         make: Some(Box::new(
-            move |viewport, wake: &Arc<WakeSlot>, config, drawing| {
-                CoreWindow::new(viewport, wake, config, root, Some(drawing))
+            move |viewport, wake: &Arc<WakeSlot>, config, appearance, drawing| {
+                CoreWindow::new_with_appearance(
+                    viewport,
+                    wake,
+                    config,
+                    appearance,
+                    root,
+                    Some(drawing),
+                )
             },
         )),
         instance,
@@ -392,6 +402,8 @@ enum Notice {
     Died,
     /// The window wrote host calls: the main thread makes them.
     Calls,
+    /// macOS posted a motion or power preference change (`F-219`).
+    SystemPreferences,
 }
 
 /// Wakes the main thread, through the event loop's proxy, to make a
@@ -406,8 +418,9 @@ impl HostCallSink for CallsSink {
 }
 
 /// Makes the window's core, on the main thread, from its viewport, its
-/// loop's wake slot, its settings and its drawing.
-type MakeCore = Box<dyn FnOnce(Viewport, &Arc<WakeSlot>, Config, Drawing) -> CoreWindow>;
+/// loop's wake slot, its settings, its opening appearance and its drawing.
+type MakeCore =
+    Box<dyn FnOnce(Viewport, &Arc<WakeSlot>, Config, SystemAppearance, Drawing) -> CoreWindow>;
 
 struct App {
     proxy: EventLoopProxy<Notice>,
@@ -436,6 +449,13 @@ struct Open {
     display: Option<DisplayTarget>,
     /// The presentation the loop was last given.
     presentation: WindowPresentation,
+    /// The OS Reduce Motion flag the loop was last given (`F-219`).
+    reduce_motion: bool,
+    /// The OS Low Power Mode flag the loop was last given (`F-219`).
+    low_power: bool,
+    /// The OS notifications for Reduce Motion and Low Power Mode, observed
+    /// while the window is open (`None` off macOS).
+    _preferences: Option<SystemPreferencesObserver>,
     /// The window's scale, as winit last reported it.
     scale: f64,
     /// The close asked the loop to end: the main thread gives up waiting
@@ -541,6 +561,7 @@ impl App {
                 .map_err(|error| OpenError::Window(Box::new(error)))?,
         );
         let scale = window.scale_factor();
+        let appearance = SystemAppearance::for_window(&window);
         // The renderer submits and polls through the device's maintain
         // lock, so the composite onto the drawable is submitted the same
         // way, and every configure runs under it: another window's submit
@@ -589,9 +610,10 @@ impl App {
         // The window's text engine is built and prewarmed here, on the main
         // thread (`Phases::new`), and `make` runs the app's setup, which
         // may use it.
-        let mut core = make(first, &wake, options.config.clone(), drawing)
+        let mut core = make(first, &wake, options.config.clone(), appearance, drawing)
             .with_occluded(occluded)
             .with_max_drawable_px(max_drawable_px)
+            .with_background(options.background)
             .with_host_calls(Arc::clone(&calls));
         if let Some(report) = core.phases().prewarm_report() {
             tracing::info!(
@@ -622,7 +644,8 @@ impl App {
             occluded,
             display,
             max_drawable_px,
-        });
+        })
+        .with_activity_flags(appearance.reduce_motion, appearance.low_power);
         let thread = window_loop
             .spawn(UiThread {
                 name: format!("kui-ui-{}", u64::from(window.id())),
@@ -634,21 +657,33 @@ impl App {
                 })),
             })
             .map_err(OpenError::UiThread)?;
+        let proxy = self.proxy.clone();
+        let preferences = SystemPreferencesObserver::new(move || {
+            let _ = proxy.send_event(Notice::SystemPreferences);
+        });
         window.set_visible(true);
         window.focus_window();
-        Ok(Open {
+        let mut open = Open {
             translator: InputTranslator::new(scale),
             window,
             events,
             thread,
             display: display_target,
             presentation: WindowPresentation::Windowed,
+            reduce_motion: appearance.reduce_motion,
+            low_power: appearance.low_power,
+            _preferences: preferences,
             scale,
             closing: None,
             refusing: false,
             calls,
             _glyphs: glyphs,
-        })
+        };
+        // A change between the read above and the observer's registration
+        // posted no notification the observer saw: read the flags once more
+        // (it sends only on a change).
+        open.follow_system_preferences();
+        Ok(open)
     }
 
     /// The UI thread ended, or the main thread gave up on it: join it or
@@ -721,6 +756,9 @@ fn host_event(
                 ),
             })
         }
+        WindowEvent::ThemeChanged(theme) => Some(HostEvent::ThemeChanged {
+            scheme: SystemColorScheme::from(theme),
+        }),
         _ => None,
     }
 }
@@ -771,14 +809,38 @@ impl Open {
         }
     }
 
-    /// Send `event` to the loop. A full channel refuses only a discrete
-    /// event behind a full queue of them (the loop drains 64 per
-    /// iteration), which a UI thread that stopped draining leaves: a
-    /// refused button or key up leaves a press held, so the first refusal
-    /// of a run is logged. A closed channel means the loop has ended.
-    fn send(&mut self, event: HostEvent) {
+    /// Read the OS Reduce Motion and Low Power Mode flags on a
+    /// `Notice::SystemPreferences` and give the loop
+    /// `SystemPreferencesChanged` when either changed (`F-219`): no cost on
+    /// any frame. The flags kept change only when the channel took the
+    /// event, so a refusal is sent again on the next notification.
+    fn follow_system_preferences(&mut self) {
+        let (reduce_motion, low_power) = (system_reduce_motion(), system_low_power());
+        let (mut last_reduce, mut last_low) = (self.reduce_motion, self.low_power);
+        if sync_system_preferences(
+            &mut last_reduce,
+            &mut last_low,
+            reduce_motion,
+            low_power,
+            |event| self.send(event),
+        ) {
+            self.reduce_motion = last_reduce;
+            self.low_power = last_low;
+        }
+    }
+
+    /// Send `event` to the loop; whether the channel took it. A full
+    /// channel refuses only a discrete event behind a full queue of them
+    /// (the loop drains 64 per iteration), which a UI thread that stopped
+    /// draining leaves: a refused button or key up leaves a press held, so
+    /// the first refusal of a run is logged. A closed channel means the
+    /// loop has ended.
+    fn send(&mut self, event: HostEvent) -> bool {
         match self.events.send(event) {
-            Ok(()) => self.refusing = false,
+            Ok(()) => {
+                self.refusing = false;
+                true
+            }
             Err(TrySendError::Full(_)) => {
                 if !std::mem::replace(&mut self.refusing, true) {
                     tracing::warn!(
@@ -786,10 +848,35 @@ impl Open {
                          thread drains it"
                     );
                 }
+                false
             }
-            Err(TrySendError::Closed(_)) => {}
+            Err(TrySendError::Closed(_)) => false,
         }
     }
+}
+
+/// Send `SystemPreferencesChanged` through `send` when either flag differs
+/// from the last one taken (`last_*`), and keep the new flags only when
+/// `send` took it. Whether it sent one that was taken.
+fn sync_system_preferences(
+    last_reduce_motion: &mut bool,
+    last_low_power: &mut bool,
+    reduce_motion: bool,
+    low_power: bool,
+    send: impl FnOnce(HostEvent) -> bool,
+) -> bool {
+    if reduce_motion == *last_reduce_motion && low_power == *last_low_power {
+        return false;
+    }
+    let taken = send(HostEvent::SystemPreferencesChanged {
+        reduce_motion,
+        low_power,
+    });
+    if taken {
+        *last_reduce_motion = reduce_motion;
+        *last_low_power = low_power;
+    }
+    taken
 }
 
 impl ApplicationHandler<Notice> for App {
@@ -858,6 +945,11 @@ impl ApplicationHandler<Notice> for App {
             Notice::Calls => {
                 if let Some(open) = &self.open {
                     open.make_calls();
+                }
+            }
+            Notice::SystemPreferences => {
+                if let Some(open) = &mut self.open {
+                    open.follow_system_preferences();
                 }
             }
             Notice::Ended | Notice::Died => {
@@ -1107,6 +1199,72 @@ mod tests {
         ] {
             assert!(one(other).is_none());
         }
+    }
+
+    /// `F-219`: winit's theme change reaches the loop as the OS colour
+    /// scheme.
+    #[test]
+    fn a_theme_change_reaches_the_loop_as_its_colour_scheme() {
+        let mut scale = 2.0;
+        let mut one = |event| host_event(&event, &mut scale, || unreachable!("no size read"));
+        assert!(matches!(
+            one(WindowEvent::ThemeChanged(winit::window::Theme::Light)),
+            Some(HostEvent::ThemeChanged {
+                scheme: SystemColorScheme::Light
+            })
+        ));
+        assert!(matches!(
+            one(WindowEvent::ThemeChanged(winit::window::Theme::Dark)),
+            Some(HostEvent::ThemeChanged {
+                scheme: SystemColorScheme::Dark
+            })
+        ));
+    }
+
+    /// `F-219`: a preference change the full channel refused leaves the
+    /// flags kept as they were, so the next notification sends it again;
+    /// an unchanged reading sends nothing.
+    #[test]
+    fn a_refused_preference_change_is_sent_again_on_the_next_notification() {
+        let (mut reduce, mut low) = (false, false);
+        assert!(!sync_system_preferences(
+            &mut reduce,
+            &mut low,
+            true,
+            false,
+            |_| false
+        ));
+        assert!(!reduce && !low, "a refusal keeps the last flags taken");
+        let mut sent = Vec::new();
+        assert!(sync_system_preferences(
+            &mut reduce,
+            &mut low,
+            true,
+            false,
+            |event| {
+                sent.push(event);
+                true
+            }
+        ));
+        assert!(reduce && !low);
+        assert!(matches!(
+            sent[..],
+            [HostEvent::SystemPreferencesChanged {
+                reduce_motion: true,
+                low_power: false
+            }]
+        ));
+        assert!(!sync_system_preferences(
+            &mut reduce,
+            &mut low,
+            true,
+            false,
+            |event| {
+                sent.push(event);
+                true
+            }
+        ));
+        assert_eq!(sent.len(), 1, "an unchanged reading sends nothing");
     }
 
     /// The renderer clears to the background as the palette holds it:
