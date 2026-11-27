@@ -5,8 +5,6 @@
 //! decodes the texel, blends premultiplied in linear light
 //! (`PREMULTIPLIED_ALPHA_BLENDING`) and encodes the result again.
 
-use std::sync::OnceLock;
-
 use image::RgbaImage;
 use kui_records::{Paint, PaletteEntry};
 
@@ -256,12 +254,10 @@ impl Canvas {
     }
 }
 
-/// An sRGB-encoded byte decoded to linear, as a texture read does.
+/// An sRGB-encoded byte decoded to linear, as a texture read does: the
+/// product's table ([`kui_types::srgb8_to_linear`]).
 pub fn decode(byte: u8) -> f32 {
-    static TABLE: OnceLock<[f32; 256]> = OnceLock::new();
-    TABLE.get_or_init(|| {
-        std::array::from_fn(|value| kui_types::srgb_to_linear(value as f32 / 255.0))
-    })[usize::from(byte)]
+    kui_types::srgb8_to_linear(byte)
 }
 
 /// A linear value encoded to an sRGB byte, as an sRGB target stores it.
@@ -284,11 +280,8 @@ pub fn unorm(value: f32) -> u8 {
 /// palette slot past `palette` is transparent.
 pub fn paint_linear(paint: Option<Paint>, palette: &[PaletteEntry]) -> [f32; 4] {
     match paint {
-        Some(Paint::Literal(color)) => {
-            let alpha = f32::from(color.a) / 255.0;
-            let channel = |c: u8| kui_types::srgb_to_linear(f32::from(c) / 255.0) * alpha;
-            [channel(color.r), channel(color.g), channel(color.b), alpha]
-        }
+        // The palette's decode, the byte table's ([`decode`]).
+        Some(Paint::Literal(color)) => PaletteEntry::from_color(color).rgba,
         Some(Paint::Palette { slot, alpha }) => {
             let entry = palette.get(usize::from(slot)).copied().unwrap_or_default();
             entry.rgba.map(|c| c * f32::from(alpha) / 255.0)

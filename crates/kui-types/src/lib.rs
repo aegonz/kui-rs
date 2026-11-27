@@ -16,11 +16,13 @@
 mod color;
 mod frame_path;
 mod geometry;
+mod srgb8;
 mod subpixel;
 mod text_edit;
 
 pub use color::{Color, srgb_to_linear};
 pub use frame_path::{FramePath, FramePathScope};
 pub use geometry::{Align, Align2, CornerRadii, EdgeInsets, Point, Rect, Size};
+pub use srgb8::srgb8_to_linear;
 pub use subpixel::{SUBPIXEL_BINS, subpixel_split};
 pub use text_edit::{EditDirection, EditUnit, MarkedClause, TextCommand, Utf16Range};

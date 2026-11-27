@@ -328,6 +328,11 @@ impl Color {
 }
 
 /// sRGB electro-optical transfer (gamma-encoded `[0,1]` → linear `[0,1]`).
+///
+/// For a fraction. A byte's `c / 255` decodes through
+/// [`crate::srgb8_to_linear`] instead: one lookup, correctly rounded,
+/// where this is off by up to 6 ULP on macOS (its input, `c / 255`, is
+/// rounded first, and the power amplifies that).
 #[inline]
 pub fn srgb_to_linear(c: f32) -> f32 {
     if c <= 0.040_448_237 {
@@ -357,6 +362,9 @@ fn linear_to_srgb(c: f32) -> f32 {
 // color-space names; renaming them would obscure the standard matrices.
 #[allow(clippy::many_single_char_names)]
 fn srgb_to_oklab(r: u8, g: u8, b: u8) -> (f32, f32, f32) {
+    // The `f32` formula, not the byte table: through the rest of this
+    // pipeline the table would move 0.01 % of mixed bytes, each at a near
+    // tie, closer to the exact result about as often as further from it.
     let lr = srgb_to_linear(r as f32 / 255.0);
     let lg = srgb_to_linear(g as f32 / 255.0);
     let lb = srgb_to_linear(b as f32 / 255.0);
