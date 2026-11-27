@@ -38,6 +38,7 @@ pub struct Shadow {
 impl Shadow {
     /// A shadow in `paint` moved by `offset`, blurred by `sigma` and grown
     /// by `spread`.
+    #[must_use]
     pub const fn new(paint: Paint, offset: [f32; 2], sigma: f32, spread: f32) -> Self {
         Self {
             paint,
