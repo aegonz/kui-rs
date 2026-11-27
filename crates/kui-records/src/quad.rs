@@ -48,9 +48,15 @@ use crate::{f16, flags};
 ///   flags bits 16-25 ([`flags::QUAD_GRADIENT_ANGLE_MASK`]): `n` in
 ///   `0..1024` is `n/1024` of a full turn measured as CSS measures a linear
 ///   gradient's angle (`0` points up, clockwise), so `45°`, `90°`, `135°`
-///   and `180°` are exact. Square snapped gradient strips stay on the
-///   exact-run path. Every gradient is dithered by 1 sRGB LSB in the
-///   fragment shader.
+///   and `180°` are exact. The direction is taken in the device-scaled
+///   frame, so under a row scaled unequally on its two axes it is not the
+///   scaled image of the local one, as CSS would draw it. The two stops
+///   are mixed as linear premultiplied colours, so in linear light: CSS
+///   and most design tools mix the sRGB-encoded values, and a
+///   mid-gradient colour can differ slightly from theirs. Square snapped
+///   gradient strips stay on the exact-run path. Every gradient is
+///   dithered by about half an sRGB code each way (never a whole one) in
+///   the fragment shader.
 /// - **Outer shadow (variant 1):** spread grows the rect and its non-zero
 ///   radii; sigma and spread scale as the border does and are lengths along
 ///   the columns too. Under a row that shears it is the row's image of the

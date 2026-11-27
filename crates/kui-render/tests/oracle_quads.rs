@@ -1400,3 +1400,108 @@ fn quad_inset_pair_matches_two_records_on_the_gpu() {
         );
     }
 }
+
+/// The sRGB encode of a linear value (IEC 61966-2-1), in codes (0 to 255).
+fn srgb_code(linear: f64) -> f64 {
+    let c = linear.clamp(0.0, 1.0);
+    255.0
+        * if c <= 0.003_130_8 {
+            c * 12.92
+        } else {
+            1.055 * c.powf(1.0 / 2.4) - 0.055
+        }
+}
+
+/// The gradient dither's bound, on the CPU over every straight colour and
+/// alpha: `quad.wgsl`'s `quad_dither_gradient` adds its noise in linear
+/// light scaled by `max(a / 12.92, 1.9 sqrt(c a))`, and the colour it gives
+/// must stay under one sRGB code from the undithered one (what
+/// `quad_gradient_dither_full_range` and the snapped-strip scenes hold the
+/// GPU to), as the form it replaced (noise added in sRGB, 6 pow) did at
+/// +-0.475 of a code; and it must still move a code by more than a third,
+/// so it still breaks the bands.
+#[test]
+fn gradient_dither_slope_form_stays_within_a_code() {
+    const DITHER: f64 = 0.95 / 255.0;
+    let mut most = 0.0_f64;
+    let mut least = f64::MAX;
+    let mut most_at = (0.0, 0.0);
+    for a_step in [255_u32, 200, 128, 64, 16] {
+        let alpha = f64::from(a_step) / 255.0;
+        // Every straight colour on a grid 16 times finer than 8-bit linear,
+        // and the knee (linear 0.0031308) and its neighbours exactly.
+        let grid = (0..=4096).map(|i| f64::from(i) / 4096.0);
+        let knee = [0.003_130_8, 0.003_13, 0.003_131_5, 0.001_66, 0.0];
+        for u in grid.chain(knee) {
+            let c = u * alpha;
+            for noise in [-0.5, 0.5] {
+                let d = noise * DITHER;
+                // As the shader computes it (premultiplied), in f64.
+                let slope = (alpha / 12.92).max(1.9 * (c * alpha).sqrt());
+                let dithered = (c + d * slope).clamp(0.0, alpha);
+                // The visible step: the straight colour's sRGB code moves by
+                // this much (an opaque ground shows the premultiplied value
+                // divided back by alpha).
+                let step = (srgb_code(dithered / alpha) - srgb_code(u)).abs();
+                assert!(
+                    step < 0.67,
+                    "noise {noise} at u {u}, alpha {alpha}: {step} of a code"
+                );
+                if step > most {
+                    most = step;
+                    most_at = (u, alpha);
+                }
+                // Away from the clamp, the dither moves the colour.
+                if u > 0.0 && u < 0.99 {
+                    least = least.min(step);
+                }
+            }
+        }
+    }
+    println!("dither slope form: {least:.3} to {most:.3} of a code (worst at {most_at:?})");
+    assert!(least > 0.35, "the dither still moves every colour: {least}");
+}
+
+/// Gradients across the whole sRGB curve, its knee (linear 0.0031308, about
+/// code 10) included, opaque and translucent over a ground, on snapped
+/// square strips: every pixel within one code of the undithered oracle
+/// (`EXACT`). The dither moves a colour by up to 0.66 of a code at the knee.
+#[test]
+fn quad_gradient_dither_full_range() {
+    check("quad_gradient_dither_full_range", OracleTolerance::EXACT, |scale| {
+        let mut s = OracleScene::new(
+            (260.0 * scale) as u32,
+            (150.0 * scale) as u32,
+            root_row(scale, 0.0, 0.0),
+            vec![
+                PaletteEntry::from_color(Color::rgb(0x14, 0x16, 0x1a)),
+                PaletteEntry::from_color(Color::rgb(0, 0, 0)),
+                PaletteEntry::from_color(Color::rgb(255, 255, 255)),
+                PaletteEntry::from_color(Color::rgb(24, 26, 30)),
+                PaletteEntry::from_color(Color::rgba(255, 255, 255, 128)),
+                PaletteEntry::from_color(Color::rgba(0, 0, 0, 128)),
+                PaletteEntry::from_color(Color::rgb(30, 90, 200)),
+            ],
+        );
+        let strip = |rect: [f32; 4], from: u16, to: u16, angle: f32| {
+            Item::Quad(
+                quad(rect, Paint::slot(from))
+                    .with_gradient(Paint::slot(to), angle)
+                    .with_common_flags(flags::SNAP),
+            )
+        };
+        s.push([
+            Item::Quad(quad([0.0, 0.0, 260.0, 150.0], Paint::slot(0)).with_common_flags(flags::SNAP)),
+            // Black to white, across and down.
+            strip([4.0, 4.0, 256.0, 34.0], 1, 2, 90.0),
+            strip([4.0, 38.0, 64.0, 146.0], 2, 1, 180.0),
+            // Black to code 24: the knee and the curve's darkest steps.
+            strip([68.0, 38.0, 256.0, 66.0], 1, 3, 90.0),
+            // Translucent white to translucent black over the ground.
+            strip([68.0, 70.0, 256.0, 104.0], 4, 5, 270.0),
+            // A colour to translucent white, on a diagonal.
+            strip([68.0, 108.0, 256.0, 146.0], 6, 4, 135.0),
+        ]);
+        s
+    });
+}

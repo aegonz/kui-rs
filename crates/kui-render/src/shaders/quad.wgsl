@@ -66,10 +66,12 @@
 //   `-offset` with the same sigma and spread, in the colour of the
 //   record's `border` word (`fill_end` here), composed over the first
 //   before the one blend (QUAD_MODE_MIRROR).
-// - Gradient (QUAD_MODE_GRADIENT on variant 0): linear premultiplied
-//   interpolation along the 10-bit CSS linear-gradient angle (`0` up,
-//   clockwise), dithered by +-0.5 sRGB LSB with interleaved gradient noise
-//   to eliminate 8-bit dark-mode banding.
+// - Gradient (QUAD_MODE_GRADIENT on variant 0): interpolation of the two
+//   linear premultiplied stops, so in linear light (CSS and most design
+//   tools interpolate sRGB-encoded values: mid-gradient colours differ
+//   slightly), along the 10-bit CSS linear-gradient angle (`0` up,
+//   clockwise), dithered by about +-0.5 of an sRGB code with interleaved
+//   gradient noise to break 8-bit dark-mode banding (quad_dither_gradient).
 //
 // Under a row that shears, a shadow is the row's image of the shape
 // blurred in the frame of the row's unit columns. Across the sides (q
@@ -430,25 +432,24 @@ fn quad_ign(pos: vec2<f32>) -> f32 {
     return fract(52.9829189 * fract(dot(floor(pos), vec2(0.06711056, 0.00583715))));
 }
 
-// Linear RGB to sRGB-encoded, matching IEC 61966-2-1.
-fn quad_linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
-    let low = c * 12.92;
-    let high = pow(max(c, vec3(0.0031308)), vec3(1.0 / 2.4)) * 1.055 - vec3(0.055);
-    return select(high, low, c <= vec3(0.0031308));
-}
+// The dither's noise, peak to peak, in sRGB units: +-0.475 of a code.
+const QUAD_DITHER: f32 = 0.95 / 255.0;
 
-// Apply +-0.5 sRGB LSB interleaved gradient noise dither to a linear
-// premultiplied gradient colour, eliminating 8-bit dark-mode banding while
-// staying within 1 sRGB code of the undithered stop interpolation.
+// Dither a linear premultiplied gradient colour by about +-0.5 of an sRGB
+// code, breaking 8-bit dark-mode banding while staying within one code of
+// the undithered interpolation. The noise is added in linear light, scaled
+// by the slope of the sRGB decode at the colour (linear per sRGB unit):
+// 1 / 12.92 below the curve's knee and 2.275 c^0.583 above it, taken as
+// max(1 / 12.92, 1.9 sqrt(c)), which is within -17 % and +38 % of it. So
+// the noise is 0.39 to 0.66 of a code each way, never a whole one, for 3
+// sqrt where converting to sRGB and back took 6 pow. Premultiplied, the
+// straight colour's slope times alpha is max(a / 12.92, 1.9 sqrt(c a)): no
+// divide. The clamp keeps the colour in [0, a], as clamping the straight
+// colour to [0, 1] did.
 fn quad_dither_gradient(c: vec4<f32>, pos: vec2<f32>) -> vec4<f32> {
-    if c.a <= 0.0 {
-        return c;
-    }
-    let unpremul = clamp(c.rgb / c.a, vec3(0.0), vec3(1.0));
-    let srgb = quad_linear_to_srgb(unpremul);
-    let d = (quad_ign(pos) - 0.5) * (0.95 / 255.0);
-    let dithered = kui_srgb_to_linear(clamp(srgb + vec3(d), vec3(0.0), vec3(1.0)));
-    return vec4(dithered * c.a, c.a);
+    let d = (quad_ign(pos) - 0.5) * QUAD_DITHER;
+    let slope = max(vec3(c.a * (1.0 / 12.92)), 1.9 * sqrt(c.rgb * c.a));
+    return vec4(clamp(c.rgb + d * slope, vec3(0.0), vec3(c.a)), c.a);
 }
 
 // The error function, to about 5e-4 (Abramowitz and Stegun 7.1.27).
