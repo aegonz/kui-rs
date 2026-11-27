@@ -3374,6 +3374,13 @@ impl AnimState {
         self.table.wants_frame(at) || self.band.wants_frame(at, occluded, ambient_paused)
     }
 
+    /// The overlay band's share of [`Self::wants_frame`].
+    pub(crate) fn band_wants_frame(&self, at: Option<Instant>) -> bool {
+        let occluded = self.table.is_occluded();
+        let ambient_paused = self.table.is_ambient_paused(at);
+        self.band.wants_frame(at, occluded, ambient_paused)
+    }
+
     pub(crate) fn pending_class(&self, at: Option<Instant>) -> DemandClass {
         let occluded = self.table.is_occluded();
         let ambient_paused = self.table.is_ambient_paused(at);

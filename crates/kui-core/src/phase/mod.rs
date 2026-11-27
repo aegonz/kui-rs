@@ -1980,6 +1980,24 @@ impl Phases {
         self.wants_frame_base() || (self.tree.has_anim_or_band() && self.anim_wants_frame(Some(at)))
     }
 
+    /// Whether the overlay band alone asks for a frame at planned time
+    /// `at`: a live one-shot, a loop due by `at`, or a change to publish.
+    /// It is [`Self::wants_frame_at`]'s band share, with no other phase
+    /// work and no other animation, so a host that draws a band-only frame
+    /// (an empty delta at the frame's time) when it is true draws no
+    /// emitter step on a frame that other work built and that shows
+    /// nothing.
+    #[inline]
+    pub fn band_wants_frame_at(&self, at: Instant) -> bool {
+        self.tree.has_band() && self.band_wants_frame(at)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn band_wants_frame(&self, at: Instant) -> bool {
+        self.tree.anim.band_wants_frame(Some(at))
+    }
+
     #[inline]
     fn wants_frame_base(&self) -> bool {
         self.semantics_owed()

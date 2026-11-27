@@ -1422,14 +1422,15 @@ impl CoreWindow {
     fn frame(&mut self, target: Instant, target_ns: u64) -> BuildOutcome {
         self.delta.target = PresentTime { host_ns: target_ns };
         // The band draws on an empty delta when an emitter is due at this
-        // frame's time (the phases' demand before they sample it), or when
-        // the frame presents an owed repaint anyway: a clean build between a
-        // slow loop's steps presents nothing.
+        // frame's time (the band's own demand before the phases sample it,
+        // not other work's), or when the frame presents an owed repaint
+        // anyway: a clean build between a slow loop's steps presents
+        // nothing, whatever else built it.
         let band_due = self
             .drawing
             .as_ref()
             .is_some_and(|drawing| drawing.renderer.has_band_emitters())
-            && (self.repaint_owed || self.phases.wants_frame_at(target));
+            && (self.repaint_owed || self.phases.band_wants_frame_at(target));
         let shown = self
             .phases
             .frame_sampled(self.full, target, &mut self.delta)
