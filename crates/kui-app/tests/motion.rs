@@ -410,6 +410,21 @@ fn a_window_past_its_resync_asks_stops_asking_with_a_loop_live() {
             (0, 0),
             "opaque {opaque}: past the cap"
         );
+        // A larger screen reallocates the target: past the cap its redraw
+        // waits for input too, as its frames would overflow.
+        harness.send(WindowEvent::DisplayChanged {
+            display: kui_frame::PaceDisplay {
+                id: 2,
+                period_ns: 8_333_333,
+                kind: kui_frame::RefreshKind::Adaptive,
+            },
+            max_drawable_px: Some((128, 128)),
+        });
+        let moved = harness.steps(12);
+        assert!(
+            moved.builds <= 1,
+            "opaque {opaque}: a reallocated target past the cap: {moved:?}"
+        );
     }
 }
 
@@ -443,6 +458,17 @@ fn past_its_resync_asks_a_held_press_keeps_its_long_press_deadline() {
         harness.armed(),
         Some(deadline),
         "the long press's deadline stays armed"
+    );
+    let builds = harness.core().builds();
+    let _ = harness.run_until(deadline + Duration::from_millis(20));
+    assert!(
+        harness.core().builds() > builds,
+        "its frame runs at the deadline"
+    );
+    assert_eq!(
+        harness.core().phases().next_deadline(),
+        None,
+        "and fires the long press"
     );
 }
 

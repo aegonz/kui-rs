@@ -155,11 +155,13 @@ pub struct CoreWindow {
     /// The window's background colour as the host shows it (`F-219`), kept
     /// so an unchanged one makes no call.
     background: Option<Color>,
-    /// A background colour the surface's layer has not been given yet
-    /// ([`UiCore::take_background`]).
+    /// A background colour the host has not been given yet: the native
+    /// window's and the surface layer's ([`UiCore::take_background`]).
     pending_surface_background: Option<Color>,
     /// The clear slot's newest colour (`F-350`), held while a palette fade
-    /// moves it: the host gets it once, when the palette stops moving.
+    /// moves it: the host gets it once, when the palette stops moving. It
+    /// waits for every live fade, the clear slot's or not
+    /// ([`Phases::palette_fading`]).
     clear_background: Option<Color>,
     /// The background setup chose ([`SetupCx::set_background`]), until the
     /// runner takes it ([`Self::take_setup_background`]).
@@ -687,6 +689,8 @@ impl<'w> SetupCx<'w> {
     /// (`F-219`): the runner paints the native window and the surface's
     /// layer with it before the window shows, so a scheme chosen here (the
     /// OS's, say) shows from the first instant, not from the first frame.
+    /// The renderer's clear colour stays its options' until a clear slot
+    /// (`WindowOptions::clear_slot`) the setup's palette writes moves it.
     pub const fn set_background(&mut self, color: Color) {
         self.background = Some(color);
     }
@@ -1044,11 +1048,11 @@ impl CoreWindow {
         Some(color)
     }
 
-    /// Change the window's background colour (`F-219`): the main thread
-    /// paints the native window and its view's layer
-    /// ([`kui_host::app::host_calls::HostCall::Background`]), and the loop
-    /// the surface's layer ([`UiCore::take_background`]). An unchanged
-    /// colour makes no call. The renderer's clear colour stays: a window
+    /// Change the window's background colour (`F-219`): when the loop next
+    /// takes it ([`UiCore::take_background`], after the frame's present call
+    /// or the event), the main thread paints the native window and its
+    /// view's layer ([`kui_host::app::host_calls::HostCall::Background`]),
+    /// and the loop the surface's layer. An unchanged colour makes no call. The renderer's clear colour stays: a window
     /// whose clear follows a palette slot (`WindowOptions::clear_slot`)
     /// changes both through the palette.
     pub fn set_background(&mut self, color: Color) {
@@ -1057,11 +1061,6 @@ impl CoreWindow {
         }
         self.background = Some(color);
         self.pending_surface_background = Some(color);
-        if let Some(calls) = &self.host_calls {
-            let mut next = HostCalls::default();
-            next.set_background(color);
-            calls.write(next);
-        }
     }
 
     /// The OS appearance and motion and power preferences, as the host last
@@ -1637,14 +1636,14 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
     }
 
     /// None while covered: a covered window does no work, and its core has
-    /// stopped its loops and its band ([`Phases::set_occluded`]). Otherwise
-    /// one frame while the renderer waits for a FULL delta, for at most
-    /// [`RESYNC_ASKS`] frames in a row, or while the target awaits its
-    /// redraw. With the device lost or the resync asks spent, only the
-    /// input's next deadline: a lost device draws nothing again and each
-    /// frame past the asks would overflow again, so no animation and no
-    /// phase work asks for one (a write, an input or an event still wakes
-    /// the window, and its frame runs what waits).
+    /// stopped its loops and its band ([`Phases::set_occluded`]). With the
+    /// device lost or the resync asks spent, only the input's next deadline:
+    /// a lost device draws nothing again and each frame past the asks would
+    /// overflow again, so no animation, no phase work and no reallocated
+    /// target asks for one (a write, an input or an event still wakes the
+    /// window, and its frame runs what waits). Otherwise one frame while the
+    /// renderer waits for a FULL delta, for at most [`RESYNC_ASKS`] frames
+    /// in a row, or while the target awaits its redraw.
     ///
     /// Otherwise one at every refresh while the phases have work at the last
     /// frame's planned time: a write deferred to the next frame, a lease's
@@ -1667,12 +1666,12 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
             return ControlFlow::Break;
         }
         self.rehover(now);
+        if self.device_lost || self.resync_run > RESYNC_ASKS {
+            return self.input_wake();
+        }
         let needs_redraw = self.drawing.as_ref().is_some_and(Drawing::needs_redraw);
         if self.resync || needs_redraw {
             return ControlFlow::Continue;
-        }
-        if self.device_lost || self.resync_run > RESYNC_ASKS {
-            return self.input_wake();
         }
         let probe = self.target.max(now);
         if self.phases.wants_frame_at(probe) {
@@ -1798,10 +1797,18 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
         }
     }
 
-    /// A background colour the surface's layer has not been given yet
-    /// (`F-219`).
+    /// A background colour the host has not been given yet (`F-219`): the
+    /// native window's goes to the main thread through the host-call cell
+    /// here, after the frame's present call (or the event), and the
+    /// surface's layer takes the colour returned.
     fn take_background(&mut self) -> Option<Color> {
-        self.pending_surface_background.take()
+        let color = self.pending_surface_background.take()?;
+        if let Some(calls) = &self.host_calls {
+            let mut next = HostCalls::default();
+            next.set_background(color);
+            calls.write(next);
+        }
+        Some(color)
     }
 }
 
