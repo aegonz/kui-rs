@@ -3,8 +3,8 @@
 //! native window and the surface's layer the same colour once; a write to
 //! another slot, or of the colour held, changes nothing; a palette fade
 //! through the slot moves the clear colour with it and gives the host its
-//! target once, when it ends; and a window with no clear slot keeps its
-//! background.
+//! target once, when it ends, even when the renderer drops the fade's last
+//! frame; and a window with no clear slot keeps its background.
 
 use std::time::Duration;
 
@@ -177,6 +177,84 @@ fn reduce_motion_mid_fade_gets_one_frame_ending_on_the_target() {
     );
     let idle = harness.steps(4);
     assert_eq!(idle.builds, 0, "then nothing builds");
+}
+
+/// A delta the renderer drops (overflowed) hands the host no colour: the
+/// frame that ends a fade holds the colour of the frame before it, a step
+/// behind, and the FULL frame after it writes the target. A clean run finds
+/// the fade's last frame; a second run overflows that frame alone.
+#[test]
+fn an_overflowed_last_fade_frame_hands_the_host_no_colour() {
+    let fade = |harness: &mut CompositeHarness| {
+        harness.edit(|lease| {
+            lease
+                .fade_palette(
+                    BG_SLOT,
+                    &[PaletteEntry::from_color(LIGHT)],
+                    Duration::from_millis(20),
+                    Curve::Linear,
+                )
+                .expect("the slot is in range");
+        });
+    };
+    let mut clean = window(true);
+    fade(&mut clean);
+    let mut before_last = DARK;
+    let mut last = None;
+    for frame in 0..12 {
+        let pixel = first_pixel(&clean);
+        let _ = clean.step();
+        if !clean.core().phases().palette_fading() {
+            before_last = pixel;
+            last = Some(frame);
+            break;
+        }
+    }
+    let last = last.expect("the fade ends");
+    assert!(
+        before_last != DARK && before_last != LIGHT,
+        "the frame before the fade's last shows a step of it: {before_last:?}"
+    );
+
+    let mut harness = window(true);
+    let layers = harness.surface_backgrounds().len();
+    fade(&mut harness);
+    for _ in 0..last {
+        let _ = harness.step();
+    }
+    assert!(harness.core().phases().palette_fading());
+    harness.core_mut().plant_overflows(1);
+    let _ = harness.step();
+    assert!(!harness.core().phases().palette_fading(), "its last frame");
+    let _ = harness.steps(4);
+    assert_eq!(
+        &harness.surface_backgrounds()[layers..],
+        &[LIGHT],
+        "the layer once, with the target, from the FULL frame"
+    );
+    assert_eq!(harness.core().background(), Some(LIGHT));
+    assert_eq!(first_pixel(&harness), LIGHT);
+}
+
+/// A background setup chooses is the surface layer's first colour, before
+/// any frame: the harness paints it as the runner does before the window
+/// shows.
+#[test]
+fn a_background_setup_chooses_is_painted_before_the_first_frame() {
+    let env = Env::PANEL
+        .with_viewport(Viewport {
+            width: 64,
+            height: 64,
+            scale: 1.0,
+        })
+        .with_max_drawable_px(Some((64, 64)))
+        .with_background(DARK);
+    let harness = CompositeHarness::with_root(env, Config::default(), |cx| {
+        cx.set_background(LIGHT);
+        Root
+    });
+    assert_eq!(harness.surface_backgrounds().first(), Some(&LIGHT));
+    assert_eq!(harness.core().background(), Some(LIGHT));
 }
 
 #[test]

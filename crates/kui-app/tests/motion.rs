@@ -430,7 +430,9 @@ fn a_window_past_its_resync_asks_stops_asking_with_a_loop_live() {
 
 /// Past its resync asks a window asks for no frame, a loop live or not, but
 /// the input's next deadline still wakes it: a press held under a
-/// `GESTURES` node keeps its long press's deadline armed.
+/// `GESTURES` node keeps its long press's deadline armed, its frame fires
+/// it, and the window is quiet after. A lost device takes the same branch;
+/// the harness has no device-loss seam, so the cap stands in for it.
 #[test]
 fn past_its_resync_asks_a_held_press_keeps_its_long_press_deadline() {
     let (mut harness, nodes) = probes(small(Env::PANEL).with_pixels(), 1);
@@ -470,6 +472,8 @@ fn past_its_resync_asks_a_held_press_keeps_its_long_press_deadline() {
         None,
         "and fires the long press"
     );
+    let quiet = harness.steps(12);
+    assert_eq!(quiet.builds, 0, "then nothing builds: {quiet:?}");
 }
 
 fn ring(life_ms: u16) -> EmitterRec {

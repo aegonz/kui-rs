@@ -85,6 +85,33 @@ fn a_window_opening_light_holds_the_light_scheme_from_its_first_frame() {
     assert!(log.lock().expect("log").is_empty(), "no change at open");
 }
 
+/// A cross-fade the app sets before following the system fades no
+/// opening: the window settles at once on the OS scheme.
+#[test]
+fn a_crossfade_set_first_does_not_fade_the_opening() {
+    let app = App::new(kui::theme_rubber::THEME).fonts(shared_font_library());
+    let harness = Harness::with_options(
+        Env::PANEL
+            .with_system_color_scheme(SystemColorScheme::Light)
+            .with_pixels(),
+        app.options(),
+        |cx| {
+            app.setup(cx, |cx| {
+                let themes = cx.themes();
+                themes.set_crossfade(cx.lease(), Themes::SCHEME_FADE);
+                let light = themes.add_scheme(cx.lease(), LIGHT);
+                cx.follow_system(SchemeId::INSTALLED, light);
+                Blank
+            })
+        },
+    );
+    assert!(
+        !harness.core().phases().palette_fading(),
+        "the opening switch is instant"
+    );
+    assert_eq!(harness.core().background(), Some(LIGHT.layer_background()));
+}
+
 #[test]
 fn the_window_switches_with_the_os_and_its_background_follows_with_no_lane_run() {
     let log = Arc::new(Mutex::new(Vec::new()));

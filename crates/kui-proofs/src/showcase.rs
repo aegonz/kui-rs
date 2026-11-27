@@ -24,6 +24,7 @@
 //! is `kui::Setup::follow_system` written against kui-app.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use kui_app::{SetupCx, SystemColorScheme, WindowOptions};
 use kui_core::anim::Curve;
@@ -170,7 +171,7 @@ impl Catalog {
 }
 
 /// Hold scheme `dark` or `light` as the OS colour scheme is, now (the
-/// window opens on its background) and on each change
+/// window opens on its background, with no fade) and on each change
 /// (`kui::Setup::follow_system`).
 pub fn follow_system(cx: &mut SetupCx<'_>, themes: Themes, dark: SchemeId, light: SchemeId) {
     let pick = move |scheme| match scheme {
@@ -178,7 +179,7 @@ pub fn follow_system(cx: &mut SetupCx<'_>, themes: Themes, dark: SchemeId, light
         SystemColorScheme::Light => light,
     };
     let now = pick(cx.system_color_scheme());
-    let _ = themes.set_scheme(cx.lease(), now);
+    let _ = themes.switch_scheme_over(cx.lease(), now, Duration::ZERO);
     let background = themes.layer_background(cx.lease());
     cx.set_background(background);
     cx.on_color_scheme(move |cx| {

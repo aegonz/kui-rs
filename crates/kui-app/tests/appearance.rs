@@ -133,12 +133,16 @@ fn appearance_handlers_compose_and_a_scheme_handler_changes_the_background() {
     harness.send(WindowEvent::ThemeChanged {
         scheme: SystemColorScheme::Light,
     });
-    harness.step();
+    let step = harness.step();
     assert_eq!(
         *log.lock().expect("log"),
         ["first Light false", "scheme Light", "second true"]
     );
     assert_eq!(harness.core().background(), Some(LIGHT_BG));
+    assert_eq!(
+        step.builds, 0,
+        "a scheme handler that only sets the background builds nothing"
+    );
     assert_eq!(
         harness.core().appearance(),
         SystemAppearance {

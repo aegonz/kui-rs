@@ -654,6 +654,10 @@ fn emitter_expires_cleanly_clears_drawable_and_idles() {
     assert_eq!(win.emitter_wake_ns(true), Some(start_ns));
     assert_eq!(win.render(&target).outcome, Outcome::Full);
     assert!(!win.has_band(), "emitter does not draw before start_ns");
+    assert!(
+        win.has_band_emitters(),
+        "a delayed emitter owes the band a frame at its start"
+    );
     let retained = target.read_pixels(&shared);
     assert!(all_pixels(&retained, base));
 
@@ -661,7 +665,7 @@ fn emitter_expires_cleanly_clears_drawable_and_idles() {
     apply_time(&mut win, start_ns + 80_000_000);
     let rep_live = win.render(&target);
     assert_eq!(rep_live.outcome, Outcome::IdenticalComposite);
-    assert!(win.has_band() && win.has_band_work());
+    assert!(win.has_band() && win.has_band_work() && win.has_band_emitters());
     assert_eq!(win.emitter_wake_ns(true), Some(0));
     let idx_live = composite_and_note(&shared, &mut win, &target, &onto);
     shared.wait(&idx_live, READ_BOUND).expect("live completes");
@@ -694,6 +698,10 @@ fn emitter_expires_cleanly_clears_drawable_and_idles() {
     assert_eq!(rep_idle.outcome, Outcome::IdenticalComposite);
     assert!(!win.has_band() && !win.has_band_work());
     assert_eq!(win.emitter_wake_ns(true), None);
+    assert!(
+        !win.has_band_emitters(),
+        "an expired and erased emitter owes no frame"
+    );
     #[cfg(feature = "testing")]
     assert_eq!(win.last_submission(), sub_before, "idle emits 0 GPU work");
 
