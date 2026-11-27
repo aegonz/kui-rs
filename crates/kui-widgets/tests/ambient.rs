@@ -1843,6 +1843,58 @@ fn mute_motion_and_a_still_feel_skip_cue_effects_and_rest_ambient() {
     assert_eq!(phases.band_stats().live_emitters, 3);
 }
 
+#[test]
+fn a_live_switch_to_the_still_twin_rests_the_drift_and_back_starts_it_like_a_fresh_build() {
+    // The still twin has the same ambient table, so only its stillness
+    // tells the switch apart: a switch that ran no Props would leave the
+    // drift playing.
+    assert!(!FEEL_DRIFT_AND_CUES.is_still() && FEEL_DRIFT_AND_CUES_STILL.is_still());
+    let t0 = Instant::now();
+    let mut delta = FrameDelta::with_capacity(CAP);
+    let (mut phases, themes, still) =
+        neutral_and_primary(&FEEL_DRIFT_AND_CUES, &FEEL_DRIFT_AND_CUES_STILL);
+    let drifting = published(&mut phases, true, t0, t0, &mut delta);
+    assert_eq!(drifting.len(), 1, "the Neutral button drifts");
+    assert_eq!(phases.band_stats().live_emitters, 1);
+
+    themes.set_feel(&mut phases.lease(), still);
+    assert!(phases.wants_frame(), "the still switch asks a frame");
+    step_ns(
+        &mut phases,
+        false,
+        t0 + Duration::from_millis(40),
+        t0,
+        NS0,
+        &mut delta,
+    );
+    assert_eq!(
+        phases.band_stats().live_emitters,
+        0,
+        "the still switch rests the drift on its frame"
+    );
+    let (mut fresh_still, _, _) =
+        neutral_and_primary(&FEEL_DRIFT_AND_CUES_STILL, &FEEL_DRIFT_AND_CUES_STILL);
+    let t1 = t0 + Duration::from_millis(40);
+    assert!(published(&mut fresh_still, true, t1, t0, &mut delta).is_empty());
+    assert_eq!(fresh_still.band_stats().live_emitters, 0);
+
+    // And back: the moving twin starts the drift again, like a fresh build.
+    let moving = {
+        let mut lease = phases.lease();
+        themes.add_feel(&mut lease, &FEEL_DRIFT_AND_CUES)
+    };
+    themes.set_feel(&mut phases.lease(), moving);
+    let t2 = t0 + Duration::from_millis(80);
+    let back = published(&mut phases, false, t2, t0, &mut delta);
+    let (mut fresh, _, _) = neutral_and_primary(&FEEL_DRIFT_AND_CUES, &FEEL_DRIFT_AND_CUES);
+    let want = published(&mut fresh, true, t2, t0, &mut delta);
+    assert_eq!(want.len(), 1);
+    assert_eq!(
+        back, want,
+        "the switch back publishes the fresh build's records"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // 15. Review S5, S6 and M6: `fits()` refuses what the band cannot honour
 // ---------------------------------------------------------------------------

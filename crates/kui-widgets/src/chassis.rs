@@ -7,6 +7,7 @@
 //! mid-flight retargeting, and `Mute::MOTION` / [`MotionMode::Off`] policy
 //! (even inside [`Look::sealed`] subtrees) stay consistent.
 
+use std::cell::Cell;
 use std::ops::{BitOr, BitOrAssign};
 use std::time::Duration;
 
@@ -23,7 +24,7 @@ use crate::fx::{
     AMBIENT_DRIFT_SLOT, AmbientKind, FxOverride, build_ambient_drift_rec, emitter_seed,
     palette_slot,
 };
-use crate::look::{Look, Mute};
+use crate::look::{FeelSource, Look, Mute};
 
 /// Paint + Props lane bits.
 const PAINT_LANE: LaneBits = LaneBits::from_bits(1 << PAINT);
@@ -208,6 +209,15 @@ impl BitOrAssign<Cue> for Cues {
 const FLAG_UNINITIALIZED: u8 = 1 << 0;
 const FLAG_FEEL_STILL: u8 = 1 << 1;
 const FLAG_HAS_DRIFT: u8 = 1 << 2;
+/// The feel last read declares an ambient effect (`!Feel::idles`).
+const FLAG_FEEL_AMBIENT: u8 = 1 << 3;
+/// Measure read a look whose feel comes from another scope or seal than
+/// the one the feel flags were read from (a look swap by rebuild: review
+/// B1, failure 3).
+const FLAG_LOOK_CHANGED: u8 = 1 << 4;
+/// The flags that send a `Props` run to [`ChassisMotion::sync_ambient_cold`].
+const AMBIENT_SYNC: u8 =
+    FLAG_UNINITIALIZED | FLAG_HAS_DRIFT | FLAG_FEEL_AMBIENT | FLAG_LOOK_CHANGED;
 
 /// Per-control transient chassis motion state owned by a control body.
 ///
@@ -215,7 +225,7 @@ const FLAG_HAS_DRIFT: u8 = 1 << 2;
 /// is currently held down, destination-state fade/ink row routing, and the last
 /// written row values so resting controls record ungrouped on `origin_row` and
 /// emit zero `Props` work and zero row writes on steady frames.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct ChassisMotion {
     size: Size,
     press: Press,
@@ -225,7 +235,12 @@ pub(crate) struct ChassisMotion {
     fade_mask: u8,
     ring_fade: bool,
     ink_fade: bool,
-    ambient_flags: u8,
+    /// A `Cell` only so `Measure` can set [`FLAG_LOOK_CHANGED`]
+    /// ([`Self::note_look`]); every other access holds `&mut self`.
+    ambient_flags: Cell<u8>,
+    /// Where the feel the flags were read from comes from
+    /// ([`Self::note_look`]).
+    feel_source: FeelSource,
     last_affine: [[f32; 2]; 3],
     last_opacity: f32,
     fx_salt: u64,
@@ -253,7 +268,8 @@ impl ChassisMotion {
             fade_mask: 0,
             ring_fade: false,
             ink_fade: false,
-            ambient_flags: FLAG_UNINITIALIZED,
+            ambient_flags: Cell::new(FLAG_UNINITIALIZED),
+            feel_source: FeelSource::Bare,
             last_affine: IDENTITY_AFFINE,
             last_opacity: 1.0,
             fx_salt: 0,
@@ -264,38 +280,78 @@ impl ChassisMotion {
     /// Whether this control currently owns a live ambient drift registration.
     #[inline]
     pub(crate) const fn has_ambient_active(&self) -> bool {
-        (self.ambient_flags & FLAG_HAS_DRIFT) != 0
+        (self.ambient_flags.get() & FLAG_HAS_DRIFT) != 0
     }
 
-    /// Whether this `Props` run takes [`Self::sync_ambient_cold`] under
-    /// `feel`, which the run read untracked (review B1: never a flag cached
-    /// from an earlier feel): the first run, a live drift (to retire or move
-    /// it), or a feel that declares any ambient effect. Also refreshes the
-    /// still flag from `feel`. Under an idle feel with no drift it is false,
-    /// so a release ease goes straight to [`Self::write_props`].
+    /// Whether this `Props` run reads the feel untracked (the cold run,
+    /// [`Self::note_feel`]): the first run, a live drift (to retire or
+    /// move it), a feel that declares any ambient effect, or a look Measure
+    /// saw change. The caller adds [`PropsCx::whole_pass`], which a feel
+    /// switch that changes the ambient table or the stillness asks
+    /// ([`crate::look::Scope::hold`]), so the cached feel flags are never
+    /// read stale (review B1). Under an idle feel with no drift it is false,
+    /// so a release ease goes straight to [`Self::write_props`] with no
+    /// state lookup.
     #[inline]
-    pub(crate) fn needs_ambient_sync(&mut self, feel: Option<&Feel>) -> bool {
-        self.set_feel_still(feel);
-        (self.ambient_flags & (FLAG_UNINITIALIZED | FLAG_HAS_DRIFT)) != 0
-            || feel.is_some_and(|f| !f.idles())
+    pub(crate) const fn needs_ambient_sync(&self) -> bool {
+        (self.ambient_flags.get() & AMBIENT_SYNC) != 0
+    }
+
+    /// Note the look the control's `Measure` read. Measure is the lane an
+    /// unequal rebind always re-runs (it reads the props) before the
+    /// frame's `Props`, and the one no feel switch that keeps the layouts
+    /// and no steady frame runs: so when a rebuild swaps in a look whose
+    /// feel comes from another scope or seal, that `Props` run reads the
+    /// new feel ([`FLAG_LOOK_CHANGED`]), and Paint and Props pay nothing
+    /// for it. A block or mute change keeps the flags: they hold only for
+    /// an idle feel with no drift, where neither shows.
+    #[inline]
+    pub(crate) fn note_look(&self, look: Look) {
+        if look.feel_source() != self.feel_source {
+            self.ambient_flags
+                .set(self.ambient_flags.get() | FLAG_LOOK_CHANGED);
+        }
     }
 
     #[inline]
     const fn initialized(&self) -> bool {
-        (self.ambient_flags & FLAG_UNINITIALIZED) == 0
+        (self.ambient_flags.get() & FLAG_UNINITIALIZED) == 0
     }
 
     #[inline]
     const fn feel_still(&self) -> bool {
-        (self.ambient_flags & FLAG_FEEL_STILL) != 0
+        (self.ambient_flags.get() & FLAG_FEEL_STILL) != 0
     }
 
+    /// Keep what a cold `Props` run read untracked: `feel`'s flags and
+    /// where `look` takes it from, which the gate trusts until a pass or a
+    /// look change ([`PropsCx::whole_pass`], [`Self::note_look`]). Returns
+    /// whether the run syncs ambient ([`Self::sync_ambient_cold`]): the
+    /// first run, a live drift (to retire or move it), or a feel that
+    /// declares any ambient effect. Otherwise the run is the warm one, so
+    /// a pass under an idle feel costs a control one feel read.
     #[inline]
-    fn set_feel_still(&mut self, feel: Option<&Feel>) {
-        if feel.is_some_and(Feel::is_still) {
-            self.ambient_flags |= FLAG_FEEL_STILL;
-        } else {
-            self.ambient_flags &= !FLAG_FEEL_STILL;
+    pub(crate) fn note_feel(&mut self, look: Look, feel: Option<&Feel>) -> bool {
+        self.set_feel_flags(feel);
+        self.feel_source = look.feel_source();
+        let flags = self.ambient_flags.get_mut();
+        *flags &= !FLAG_LOOK_CHANGED;
+        (*flags & AMBIENT_SYNC) != 0
+    }
+
+    /// Keep `feel`'s stillness and whether it declares an ambient effect,
+    /// read untracked by a cold `Props` run or an event.
+    #[inline]
+    fn set_feel_flags(&mut self, feel: Option<&Feel>) {
+        let flags = self.ambient_flags.get_mut();
+        *flags &= !(FLAG_FEEL_STILL | FLAG_FEEL_AMBIENT);
+        if let Some(feel) = feel {
+            if feel.is_still() {
+                *flags |= FLAG_FEEL_STILL;
+            }
+            if !feel.idles() {
+                *flags |= FLAG_FEEL_AMBIENT;
+            }
         }
     }
 
@@ -465,12 +521,12 @@ impl ChassisMotion {
             cx.request_paint();
         }
 
-        self.ambient_flags &= !FLAG_UNINITIALIZED;
+        *self.ambient_flags.get_mut() &= !FLAG_UNINITIALIZED;
     }
 
     /// Cold ambient effect synchronizer (`WFX2`, §3.5, §5), run by a
-    /// control's `Props` when [`Self::needs_ambient_sync`] says so, with the
-    /// feel that run read untracked:
+    /// control's `Props` when [`Self::note_feel`] says so (or under an fx
+    /// override), with the feel that run read untracked:
     /// - starts, moves or retires the state-bound [`AmbientKind::Drift`]
     ///   overlay-band loop (core stamps its start; a replay that moves only
     ///   its anchor or palette slot keeps its phase);
@@ -535,7 +591,7 @@ impl ChassisMotion {
         match build_ambient_drift_rec(amb, look, self.size, row, seed) {
             Some(rec) if cx.play_band(AMBIENT_DRIFT_SLOT, rec) => {
                 self.ambient_drift = Some(key);
-                self.ambient_flags |= FLAG_HAS_DRIFT;
+                *self.ambient_flags.get_mut() |= FLAG_HAS_DRIFT;
             }
             _ => self.retire_drift(cx),
         }
@@ -544,7 +600,7 @@ impl ChassisMotion {
     /// Retire the live drift, if any.
     fn retire_drift(&mut self, cx: &mut PropsCx<'_>) {
         if self.ambient_drift.take().is_some() {
-            self.ambient_flags &= !FLAG_HAS_DRIFT;
+            *self.ambient_flags.get_mut() &= !FLAG_HAS_DRIFT;
             cx.retire_band(AMBIENT_DRIFT_SLOT);
         }
     }
@@ -637,7 +693,7 @@ pub(crate) fn react_with(
         (feel, recipe, ring)
     };
 
-    motion.set_feel_still(feel);
+    motion.set_feel_flags(feel);
     let feel_still = motion.feel_still();
     let motion_allowed = target.enabled
         && fidelity::MOTION

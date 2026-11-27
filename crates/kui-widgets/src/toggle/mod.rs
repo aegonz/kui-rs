@@ -20,7 +20,7 @@ use kui_text::StyleId;
 use crate::button::Interaction;
 use crate::chassis::{self, ChassisMotion};
 use crate::control::{content_max_width, control_cursor, control_spec, measure_labeled, press_dy};
-use crate::feel::{Feel, Finish, Part, PartDraw, Recipe, State, paint_part, paint_part_styled};
+use crate::feel::{Finish, Part, PartDraw, Recipe, State, paint_part, paint_part_styled};
 use crate::fx::{EffectSet, FxOverride};
 use crate::kinds;
 use crate::look::{Look, Mute, Themed, WidgetInput, WidgetProps};
@@ -324,16 +324,20 @@ impl<C> ToggleBody<C> {
     #[inline(never)]
     fn props_ambient_cold(
         &mut self,
+        rd: &Rd<'_, lane::Props>,
         cx: &mut PropsCx<'_>,
         toggle: &Themed<Toggle<C>>,
-        feel: Option<&'static Feel>,
     ) {
         let look = toggle.look;
-        let target = chassis::ControlTarget::new(look, Part::Key, toggle.finish, toggle.enabled);
-        let state = toggle_state(self.interaction, toggle.enabled, toggle.checked);
-        let focused = self.interaction.ring(toggle.enabled);
-        self.motion
-            .sync_ambient_cold(cx, target, feel, toggle.fx, state, focused);
+        let feel = look.props_feel(rd, cx);
+        if self.motion.note_feel(look, feel) || toggle.fx.is_override() {
+            let target =
+                chassis::ControlTarget::new(look, Part::Key, toggle.finish, toggle.enabled);
+            let state = toggle_state(self.interaction, toggle.enabled, toggle.checked);
+            let focused = self.interaction.ring(toggle.enabled);
+            self.motion
+                .sync_ambient_cold(cx, target, feel, toggle.fx, state, focused);
+        }
         self.motion.write_props(cx, look, toggle.enabled);
     }
 }
@@ -341,6 +345,7 @@ impl<C> ToggleBody<C> {
 impl<C: OnToggle> Body for ToggleBody<C> {
     fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
         let toggle = rd.widget::<Toggle<C>>();
+        self.motion.note_look(toggle.look);
         let layout = toggle.look.layout(rd, Part::Key);
         let extra_w = if toggle.label.is_some() {
             INDICATOR_SIZE + INDICATOR_GAP
@@ -400,9 +405,8 @@ impl<C: OnToggle> Body for ToggleBody<C> {
 
     fn props(&mut self, rd: &Rd<'_, lane::Props>, cx: &mut PropsCx<'_>) {
         let toggle = rd.widget::<Toggle<C>>();
-        let feel = toggle.look.props_feel(rd, cx);
-        if cx.full() || self.motion.needs_ambient_sync(feel) || toggle.fx.is_override() {
-            self.props_ambient_cold(cx, toggle, feel);
+        if cx.whole_pass() || self.motion.needs_ambient_sync() || toggle.fx.is_override() {
+            self.props_ambient_cold(rd, cx, toggle);
             return;
         }
         self.motion.write_props(cx, toggle.look, toggle.enabled);
