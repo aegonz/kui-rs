@@ -1,6 +1,6 @@
 //! [`kui::Setup::follow_system`] (`WT2`, `F-219`, `F-350`): a window holds
-//! the scheme that matches the OS colour scheme from its first frame and
-//! switches with it, its background following the scheme's `Bg` through
+//! the scheme that matches the OS colour scheme from its first frame, opens
+//! on that scheme's background, and switches with it, its background following the scheme's `Bg` through
 //! [`kui::DEFAULT_CLEAR_SLOT`] with no lane run; a motion or power change
 //! keeps a scheme the app chose; the app's other appearance handlers run
 //! around it in registration order.
@@ -70,6 +70,11 @@ fn window(scheme: SystemColorScheme, log: &Arc<Mutex<Vec<String>>>) -> (Harness,
 fn a_window_opening_light_holds_the_light_scheme_from_its_first_frame() {
     let log = Arc::new(Mutex::new(Vec::new()));
     let (mut harness, themes, light) = window(SystemColorScheme::Light, &log);
+    assert_eq!(
+        harness.opened_on(),
+        Some(LIGHT.layer_background()),
+        "the window opens on the light background, before its first frame"
+    );
     harness.steps(2);
     assert_eq!(themes.scheme(&harness.core_mut().lease()), light);
     assert_eq!(
@@ -86,6 +91,7 @@ fn the_window_switches_with_the_os_and_its_background_follows_with_no_lane_run()
     let (mut harness, themes, light) = window(SystemColorScheme::Dark, &log);
     harness.steps(3);
     let dark_bg = kui::theme_rubber::DARK_TITANIUM.layer_background();
+    assert_eq!(harness.opened_on(), Some(dark_bg), "it opens dark");
     assert_eq!(
         themes.scheme(&harness.core_mut().lease()),
         SchemeId::INSTALLED

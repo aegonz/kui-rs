@@ -223,8 +223,9 @@ impl Setup<'_, '_> {
     }
 
     /// Hold scheme `dark` or `light` as the OS colour scheme is, now and on
-    /// each change (`WT2`, `F-219`): the theme's schemes switch (or fade,
-    /// at [`Themes::crossfade`]) with the OS, and with
+    /// each change (`WT2`, `F-219`): the window opens on the chosen
+    /// scheme's background, the theme's schemes switch (or fade, at
+    /// [`Themes::crossfade`]) with the OS, and with
     /// [`DEFAULT_CLEAR_SLOT`] so does the window's background. A motion or
     /// power change switches nothing, so a scheme the app chose since
     /// stays until the OS scheme next changes. It composes with the
@@ -237,6 +238,10 @@ impl Setup<'_, '_> {
         };
         let now = pick(self.cx.system_color_scheme());
         let _ = themes.set_scheme(self.cx.lease(), now);
+        // The window opens on the scheme's background, not the installed
+        // one's, before its first frame.
+        let background = themes.layer_background(self.cx.lease());
+        self.cx.set_background(background);
         self.cx.on_color_scheme(move |cx| {
             let next = pick(cx.system_color_scheme());
             let _ = themes.set_scheme(cx.lease(), next);

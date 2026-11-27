@@ -103,7 +103,15 @@ const LIGHT: Scheme = kui::theme_rubber::DARK_TITANIUM
 /// [`app`]'s window with the view `root` makes, its root as `App::run`
 /// builds it, and the installed theme's handle.
 fn app_window<C: Component>(root: impl FnOnce(&mut Setup<'_, '_>) -> C) -> (Harness, Themes) {
-    let app = app().fonts(shared_font_library());
+    app_window_on(app(), root)
+}
+
+/// As [`app_window`], for `app`.
+fn app_window_on<C: Component>(
+    app: App,
+    root: impl FnOnce(&mut Setup<'_, '_>) -> C,
+) -> (Harness, Themes) {
+    let app = app.fonts(shared_font_library());
     let mut themes = None;
     let harness = Harness::with_options(PIXELS_1X, app.options(), |cx| {
         app.setup(cx, |cx| {
@@ -176,8 +184,9 @@ fn after_a_scheme_switch_the_ground_shows_the_new_scheme_s_background() {
     assert_ne!(dark, light);
 
     // On App's root, where no widget draws (here, every pixel), the deck
-    // shows the new scheme's background.
-    let (mut blank, themes) = app_window(|_| Blank);
+    // shows the new scheme's background: with the clear fixed, only the
+    // deck can turn the window light.
+    let (mut blank, themes) = app_window_on(app().clear_slot(None), |_| Blank);
     assert!(pixels(&blank).iter().all(|&p| p == dark));
     switch_to_light(&mut blank, themes);
     assert!(

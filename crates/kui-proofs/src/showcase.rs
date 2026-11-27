@@ -169,8 +169,9 @@ impl Catalog {
     }
 }
 
-/// Hold scheme `dark` or `light` as the OS colour scheme is, now and on
-/// each change (`kui::Setup::follow_system`).
+/// Hold scheme `dark` or `light` as the OS colour scheme is, now (the
+/// window opens on its background) and on each change
+/// (`kui::Setup::follow_system`).
 pub fn follow_system(cx: &mut SetupCx<'_>, themes: Themes, dark: SchemeId, light: SchemeId) {
     let pick = move |scheme| match scheme {
         SystemColorScheme::Dark => dark,
@@ -178,6 +179,8 @@ pub fn follow_system(cx: &mut SetupCx<'_>, themes: Themes, dark: SchemeId, light
     };
     let now = pick(cx.system_color_scheme());
     let _ = themes.set_scheme(cx.lease(), now);
+    let background = themes.layer_background(cx.lease());
+    cx.set_background(background);
     cx.on_color_scheme(move |cx| {
         let next = pick(cx.system_color_scheme());
         let _ = themes.set_scheme(cx.lease(), next);

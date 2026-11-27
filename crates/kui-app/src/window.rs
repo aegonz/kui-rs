@@ -129,7 +129,7 @@ pub struct CoreWindow {
     /// The last build's refresh period: the presents after [`Self::target`]
     /// lie a period apart.
     period: Duration,
-    /// The device was lost, as the last frame read it (`N3`):
+    /// The device was lost, as the last frame read it:
     /// [`UiCore::next_wake`] reads this, not the device's atomic flag. A loss
     /// while idle costs one build, which finds it.
     device_lost: bool,
@@ -158,6 +158,12 @@ pub struct CoreWindow {
     /// A background colour the surface's layer has not been given yet
     /// ([`UiCore::take_background`]).
     pending_surface_background: Option<Color>,
+    /// The clear slot's newest colour (`F-350`), held while a palette fade
+    /// moves it: the host gets it once, when the palette stops moving.
+    clear_background: Option<Color>,
+    /// The background setup chose ([`SetupCx::set_background`]), until the
+    /// runner takes it ([`Self::take_setup_background`]).
+    setup_background: Option<Color>,
     /// Present calls made (`metrics`).
     #[cfg(feature = "metrics")]
     presents: u64,
@@ -538,7 +544,7 @@ struct Cover {
 #[cfg(feature = "testing")]
 pub(crate) type Tap = dyn FnMut(&FrameDelta) + Send;
 
-/// The OS cap on a window's [`MotionMode`] (`F-219`, owner ruling N2):
+/// The OS cap on a window's [`MotionMode`] (`F-219`):
 /// Reduce Motion caps it at [`MotionMode::Off`]; Low Power Mode is the same
 /// rule as mains power, no cap (the OS may lower the display's own rate).
 /// The core keeps the app's own request beside it and runs the stricter
@@ -631,7 +637,8 @@ impl<'w> AppearanceCx<'w> {
     }
 
     /// Change the window's background colour (`F-219`) once the handler
-    /// returns: the native window's, and its surface layer's.
+    /// returns: the native window's, and its surface layer's, not the
+    /// renderer's clear colour ([`CoreWindow::set_background`]).
     pub const fn set_background(&mut self, color: Color) {
         self.background = Some(color);
     }
@@ -647,6 +654,7 @@ pub struct SetupCx<'w> {
     viewport: Viewport,
     appearance: SystemAppearance,
     on_appearance: Option<AppearanceHandler>,
+    background: Option<Color>,
     #[cfg(feature = "metrics")]
     counts: Arc<WindowCounts>,
     #[cfg(feature = "metrics")]
@@ -673,6 +681,14 @@ impl<'w> SetupCx<'w> {
     /// The window's lease, for a helper that takes one.
     pub const fn lease(&mut self) -> &mut Lease<'w> {
         &mut self.lease
+    }
+
+    /// Open the window on `color` rather than its options' background
+    /// (`F-219`): the runner paints the native window and the surface's
+    /// layer with it before the window shows, so a scheme chosen here (the
+    /// OS's, say) shows from the first instant, not from the first frame.
+    pub const fn set_background(&mut self, color: Color) {
+        self.background = Some(color);
     }
 
     /// The window's initial viewport in device pixels and scale factor.
@@ -838,29 +854,31 @@ impl CoreWindow {
         unrooted.set_viewport(viewport.width, viewport.height, viewport.scale);
         unrooted.set_motion_cap(os_motion_cap(appearance));
         #[cfg(feature = "metrics")]
-        let (body, on_appearance, timings, probe) = {
+        let (body, on_appearance, setup_background, timings, probe) = {
             let mut cx = SetupCx {
                 lease: unrooted.lease(),
                 viewport,
                 appearance,
                 on_appearance: None,
+                background: None,
                 counts: Arc::clone(&counts),
                 timings: None,
                 probe: None,
             };
             let body = root(&mut cx);
-            (body, cx.on_appearance, cx.timings, cx.probe)
+            (body, cx.on_appearance, cx.background, cx.timings, cx.probe)
         };
         #[cfg(not(feature = "metrics"))]
-        let (body, on_appearance) = {
+        let (body, on_appearance, setup_background) = {
             let mut cx = SetupCx {
                 lease: unrooted.lease(),
                 viewport,
                 appearance,
                 on_appearance: None,
+                background: None,
             };
             let body = root(&mut cx);
-            (body, cx.on_appearance)
+            (body, cx.on_appearance, cx.background)
         };
         let phases = unrooted.root(body);
         let epoch = timing_epoch();
@@ -894,6 +912,8 @@ impl CoreWindow {
             on_appearance,
             background: None,
             pending_surface_background: None,
+            clear_background: None,
+            setup_background,
             #[cfg(feature = "metrics")]
             presents: 0,
             #[cfg(feature = "metrics")]
@@ -1010,11 +1030,27 @@ impl CoreWindow {
         self.background
     }
 
+    /// The background setup chose ([`SetupCx::set_background`]), once, when
+    /// it is not the one the window was made with
+    /// ([`Self::with_background`]): a runner paints the native window and
+    /// the surface's layer with it before the window shows, and it is the
+    /// window's background from then on.
+    pub fn take_setup_background(&mut self) -> Option<Color> {
+        let color = self.setup_background.take()?;
+        if self.background == Some(color) {
+            return None;
+        }
+        self.background = Some(color);
+        Some(color)
+    }
+
     /// Change the window's background colour (`F-219`): the main thread
     /// paints the native window and its view's layer
     /// ([`kui_host::app::host_calls::HostCall::Background`]), and the loop
     /// the surface's layer ([`UiCore::take_background`]). An unchanged
-    /// colour makes no call.
+    /// colour makes no call. The renderer's clear colour stays: a window
+    /// whose clear follows a palette slot (`WindowOptions::clear_slot`)
+    /// changes both through the palette.
     pub fn set_background(&mut self, color: Color) {
         if self.background == Some(color) {
             return;
@@ -1095,8 +1131,8 @@ impl CoreWindow {
         self
     }
 
-    /// Covered or not, for the dispatch, for the wakers and for the core
-    /// (`N4`): a covered core stops its loops and its band and asks for no
+    /// Covered or not, for the dispatch, for the wakers and for the core:
+    /// a covered core stops its loops and its band and asks for no
     /// one-shot frame, and an uncovered one resumes them at the next frame's
     /// planned time ([`Phases::set_occluded`]). Exposure clears the wakers'
     /// flag ordered against the writers' first marks ([`Changes::uncover`],
@@ -1214,7 +1250,8 @@ impl CoreWindow {
     }
 
     /// Frames built that showed nothing new: no retained pass, so at most
-    /// the composite of an owed repaint.
+    /// a composite, of an owed repaint or of the overlay band alone (a band
+    /// emitter's step presents with no retained pass, and counts here).
     pub const fn clean(&self) -> u64 {
         self.clean
     }
@@ -1289,9 +1326,10 @@ impl CoreWindow {
         else {
             return at;
         };
-        let period = self.period.as_nanos().max(1);
-        let grid = ahead.as_nanos().div_ceil(period) * period;
-        self.target + Duration::from_nanos(u64::try_from(grid).unwrap_or(u64::MAX))
+        let nanos = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
+        let period = nanos(self.period).max(1);
+        let grid = nanos(ahead).div_ceil(period).saturating_mul(period);
+        self.target + Duration::from_nanos(grid)
     }
 
     /// The first frame at the input's next deadline (an armed long press),
@@ -1338,9 +1376,11 @@ impl CoreWindow {
     /// ([`FrameDelta::target`]), so the overlay band's emitters draw at the
     /// time the animations sampled. A frame that shows nothing still applies
     /// and renders its empty delta when glyph rasters its slots wait for have
-    /// landed (the glyph waker's Paint wake asks for it), and when the band
-    /// draws: an emitter moves with no delta, so the empty one carries the
-    /// frame's time to the renderer, which redraws the band alone (`N11`).
+    /// landed (the glyph waker's Paint wake asks for it), and when a band
+    /// emitter is due at its time or an owed repaint presents it: an emitter
+    /// moves with no delta, so the empty one carries the frame's time to the
+    /// renderer, which redraws the band alone. A clean build between a slow
+    /// loop's steps draws no band and presents nothing.
     /// Returns whether the loop acquires and presents it
     /// ([`Present::decide`]) together with the classified render outcome
     /// ([`BuildOutcome`]): the renderer drew it (with no renderer: its delta
@@ -1351,6 +1391,15 @@ impl CoreWindow {
     /// and presents; the resize's event owed that repaint too.
     fn frame(&mut self, target: Instant, target_ns: u64) -> BuildOutcome {
         self.delta.target = PresentTime { host_ns: target_ns };
+        // The band draws on an empty delta when an emitter is due at this
+        // frame's time (the phases' demand before they sample it), or when
+        // the frame presents an owed repaint anyway: a clean build between a
+        // slow loop's steps presents nothing.
+        let band_due = self
+            .drawing
+            .as_ref()
+            .is_some_and(|drawing| drawing.renderer.has_band_emitters())
+            && (self.repaint_owed || self.phases.wants_frame_at(target));
         let shown = self
             .phases
             .frame_sampled(self.full, target, &mut self.delta)
@@ -1371,7 +1420,6 @@ impl CoreWindow {
         let mut resync = false;
         let mut rendered = None;
         let mut resized = false;
-        let mut background = None;
         if let Some(drawing) = &mut self.drawing {
             let want = (self.viewport.width.max(1), self.viewport.height.max(1));
             resized = drawing.target.size() != want;
@@ -1379,7 +1427,7 @@ impl CoreWindow {
             // delta is applied so they show.
             let landing = drawing.renderer.wants_glyph_landing();
             // The band draws: its empty delta carries the frame's time.
-            let band = !shown && drawing.renderer.has_band();
+            let band = !shown && band_due;
             debug_assert!(
                 shown || self.delta.is_empty(),
                 "a frame not shown wrote nothing: a landing or the band applies an empty delta"
@@ -1388,7 +1436,9 @@ impl CoreWindow {
                 let applied = drawing.renderer.apply(&self.delta);
                 resync = applied.resync_requested;
                 if applied.palette_bytes > 0 {
-                    background = drawing.renderer.take_clear_color_changed();
+                    if let Some(color) = drawing.renderer.take_clear_color_changed() {
+                        self.clear_background = Some(color);
+                    }
                     if let Some((slot, alpha)) = drawing.renderer.take_clear_slot_non_opaque() {
                         tracing::warn!(
                             slot,
@@ -1411,9 +1461,14 @@ impl CoreWindow {
                 }
             }
         }
-        // The clear slot's new colour is the window's background too
-        // (`F-350`).
-        if let Some(color) = background {
+        // The clear slot's colour is the window's background too (`F-350`),
+        // handed to the host once the palette stops moving: the native
+        // background shows only where no drawable covers the window, so a
+        // fade's in-between colours are never seen there.
+        if let Some(color) = self.clear_background
+            && !self.phases.palette_fading()
+        {
+            self.clear_background = None;
             self.set_background(color);
         }
         // A shown frame answers the FULL duty, unless the renderer asked
@@ -1556,10 +1611,13 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
                     self.repaint_owed = true;
                 }
             }
+            // A frame only for what the handlers or the motion cap left the
+            // phases (a scheme's fade, a snapped or resumed motion); a
+            // background alone reaches the host with no frame.
             WindowEvent::ThemeChanged { scheme } if self.appearance.color_scheme != *scheme => {
                 self.appearance.color_scheme = *scheme;
                 self.notify_appearance(true);
-                return true;
+                return self.phases.wants_frame();
             }
             WindowEvent::SystemPreferencesChanged {
                 reduce_motion,
@@ -1571,7 +1629,7 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
                 self.appearance.low_power = *low_power;
                 self.phases.set_motion_cap(os_motion_cap(self.appearance));
                 self.notify_appearance(false);
-                return true;
+                return self.phases.wants_frame();
             }
             _ => {}
         }
@@ -1582,9 +1640,11 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
     /// stopped its loops and its band ([`Phases::set_occluded`]). Otherwise
     /// one frame while the renderer waits for a FULL delta, for at most
     /// [`RESYNC_ASKS`] frames in a row, or while the target awaits its
-    /// redraw. With the device lost or the resync asks spent, one while the
-    /// phases still hold work at the last frame's time (a loop's next step
-    /// is not among it), else the input's next deadline (`N8`).
+    /// redraw. With the device lost or the resync asks spent, only the
+    /// input's next deadline: a lost device draws nothing again and each
+    /// frame past the asks would overflow again, so no animation and no
+    /// phase work asks for one (a write, an input or an event still wakes
+    /// the window, and its frame runs what waits).
     ///
     /// Otherwise one at every refresh while the phases have work at the last
     /// frame's planned time: a write deferred to the next frame, a lease's
@@ -1601,7 +1661,7 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
     /// The hover chain is kept here too, after a frame with no present (a
     /// clean build) and after a flags change that asks for no frame, so a
     /// still pointer does not wait for the next input to leave what moved
-    /// away. It reads plain fields: no atomic and no clock (`N3`).
+    /// away. It reads plain fields: no atomic and no clock.
     fn next_wake(&mut self, now: Instant) -> ControlFlow {
         if self.occluded {
             return ControlFlow::Break;
@@ -1612,11 +1672,7 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
             return ControlFlow::Continue;
         }
         if self.device_lost || self.resync_run > RESYNC_ASKS {
-            return if self.phases.wants_frame() {
-                ControlFlow::Continue
-            } else {
-                self.input_wake()
-            };
+            return self.input_wake();
         }
         let probe = self.target.max(now);
         if self.phases.wants_frame_at(probe) {
@@ -1640,7 +1696,13 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
         self.now = frame.produce.info.now;
         let target = frame.produce.info.target.max(self.target);
         self.target = target;
-        self.lead = target.saturating_duration_since(self.now);
+        // The scheduler's own lead, not the held target's: a target held
+        // past a lower one does not stretch it.
+        self.lead = frame
+            .produce
+            .info
+            .target
+            .saturating_duration_since(self.now);
         self.period = frame.produce.info.period;
         // `stamp_ns`'s count, from the epoch read at open: a paced target is
         // the pacer's own stamp back.
@@ -1723,7 +1785,7 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
     }
 
     /// The composite's submission fences the band's next slab writes when
-    /// it drew the band (R4 ask 3); a composite with no band draw notes
+    /// it drew the band (F-89); a composite with no band draw notes
     /// nothing ([`kui_render::WindowRenderer::note_band_submission`]).
     fn submitted(&mut self, _frame_id: u64, index: wgpu::SubmissionIndex) {
         if let Some(drawing) = &mut self.drawing

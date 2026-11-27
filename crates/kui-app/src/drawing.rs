@@ -140,9 +140,9 @@ pub struct Drawing {
     /// display move to a larger screen) and holds nothing until rendered.
     reallocated: bool,
     /// Reads of the device's lost flag ([`Self::lost`]), for a test's check
-    /// that only a built frame reads it (`N3`).
+    /// that only a built frame reads it.
     #[cfg(feature = "testing")]
-    lost_reads: std::sync::atomic::AtomicU64,
+    lost_reads: std::cell::Cell<u64>,
 }
 
 impl Drawing {
@@ -178,7 +178,7 @@ impl Drawing {
             target,
             reallocated: false,
             #[cfg(feature = "testing")]
-            lost_reads: std::sync::atomic::AtomicU64::new(0),
+            lost_reads: std::cell::Cell::new(0),
         }
     }
 
@@ -191,15 +191,14 @@ impl Drawing {
     /// ([`CoreWindow`](crate::CoreWindow) keeps what it read for its wakes).
     pub(crate) fn lost(&self) -> bool {
         #[cfg(feature = "testing")]
-        self.lost_reads
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.lost_reads.set(self.lost_reads.get() + 1);
         self.shared.is_lost()
     }
 
     /// Reads of the device's lost flag so far (`testing`).
     #[cfg(feature = "testing")]
-    pub fn lost_reads(&self) -> u64 {
-        self.lost_reads.load(std::sync::atomic::Ordering::Relaxed)
+    pub const fn lost_reads(&self) -> u64 {
+        self.lost_reads.get()
     }
 
     /// The retained target.

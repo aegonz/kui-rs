@@ -201,7 +201,8 @@ pub trait UiCore<T = SurfaceFrame>: Send + 'static {
 
     /// Take a pending runtime surface background colour change (`F-219`),
     /// clearing it: the loop hands it to [`Present::set_background`] after
-    /// each event and each build. By default there is none.
+    /// each event and after each frame's present call (or its build, when
+    /// it presents nothing). By default there is none.
     #[inline]
     fn take_background(&mut self) -> Option<kui_types::Color> {
         None
@@ -931,11 +932,15 @@ where
                 reduce_motion,
                 low_power,
             } => {
-                self.set_activity(ActivityState {
+                // The scheduler keeps the flags, and paces on neither: only
+                // the core's answer asks for a frame.
+                self.activity = ActivityState {
                     reduce_motion: *reduce_motion,
                     low_power: *low_power,
                     ..self.activity
-                });
+                };
+                self.scheduler
+                    .observe(SchedulerEvent::Activity(self.activity));
                 if changed {
                     self.demand(Lane::Rebuild);
                 }
@@ -1085,8 +1090,16 @@ where
 
     /// Build, acquire, encode and present one frame; a paced one (`pace`)
     /// has its present call held to the pacer's instant, and its call or
-    /// its failure goes back to the pacer.
+    /// its failure goes back to the pacer. A background colour the build
+    /// changed reaches the surface's layer after the present call, off the
+    /// frame's path, whether the frame presented or not.
     fn produce(&mut self, produce: &Produce, now: Instant, pace: Option<PaceStart>) {
+        self.produce_frame(produce, now, pace);
+        self.sync_background();
+    }
+
+    /// [`Self::produce`]'s frame.
+    fn produce_frame(&mut self, produce: &Produce, now: Instant, pace: Option<PaceStart>) {
         let frame_id = self.next_frame_id;
         self.next_frame_id += 1;
         let mut info = produce.info;
@@ -1101,7 +1114,6 @@ where
             pace,
         };
         let built = self.core.build(&context);
-        self.sync_background();
         record.render_outcome = built.render_outcome;
         if !built.present {
             // The pacer's target goes unused, and is not planned again.

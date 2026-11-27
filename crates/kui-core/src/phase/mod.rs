@@ -2086,6 +2086,15 @@ impl Phases {
         self.tree.anim.next_deadline(now)
     }
 
+    /// Whether a palette cross-fade is live, so the next frame writes the
+    /// palette again: false after the frame that wrote every fade's last
+    /// value, and after a snap.
+    #[inline]
+    #[must_use]
+    pub const fn palette_fading(&self) -> bool {
+        self.tree.anim.table.has_palette_fades()
+    }
+
     /// Current effective window [`MotionMode`] (`min(os_cap, app_mode)`).
     pub const fn motion_mode(&self) -> MotionMode {
         self.tree.motion_mode()
@@ -2114,8 +2123,8 @@ impl Phases {
     }
 
     /// Set the OS-imposed [`MotionMode`] cap: `MotionMode::Off` under
-    /// Reduce Motion, else `MotionMode::Full`. Low Power Mode caps nothing
-    /// (owner ruling N2): the OS may lower the display's own rate, and
+    /// Reduce Motion, else `MotionMode::Full`. Low Power Mode caps nothing:
+    /// the OS may lower the display's own rate, and
     /// motion follows it.
     ///
     /// The window's effective mode is always `os_cap.stricter(app_mode)`, so
