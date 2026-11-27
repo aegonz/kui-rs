@@ -276,11 +276,13 @@ impl FxPhases {
     }
 
     /// Play each key whose turn this frame is (key `i` when the frame is
-    /// `i * REPLAY_FRAMES / keys` into the cycle) as a press cue plays its
-    /// burst: through `Lease::band`, on the key's origin row, with no start.
+    /// `i * REPLAY_FRAMES / keys` into the cycle, the first frame being
+    /// 0, so key 0 bursts on it and the band has work from then on) as a
+    /// press cue plays its burst: through `Lease::band`, on the key's
+    /// origin row, with no start.
     fn play_due(&mut self) {
         let count = self.keys.len() as u64;
-        let phase = self.tick % REPLAY_FRAMES;
+        let phase = (self.tick - 1) % REPLAY_FRAMES;
         let mut lease = self.phases.lease();
         for (i, &node) in self.keys.iter().enumerate() {
             if i as u64 * REPLAY_FRAMES / count != phase {
