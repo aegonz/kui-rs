@@ -258,11 +258,13 @@ impl Shade {
     }
 
     /// Its offset, blur and spread, packed.
+    #[must_use]
     pub const fn shape(&self) -> ShadowShape {
         self.shape
     }
 
     /// Its colour.
+    #[must_use]
     pub const fn token(&self) -> Token {
         self.token
     }
@@ -270,6 +272,7 @@ impl Shade {
     /// Whether `other` is this shadow mirrored, to the record's bits: the
     /// same sigma and spread at the negated offset. Two inner shadows that
     /// are, one after the other, draw as one mirrored-pair record.
+    #[must_use]
     pub const fn mirrors(&self, other: &Self) -> bool {
         self.shape.mirrors(&other.shape)
     }
@@ -298,11 +301,13 @@ impl Corners {
     pub const ZERO: Self = Self::new(CornerRadii::ZERO);
 
     /// One radius at every corner.
+    #[must_use]
     pub const fn all(radius: f32) -> Self {
         Self::new(CornerRadii::all(radius))
     }
 
     /// `radii`, with their packed words.
+    #[must_use]
     pub const fn new(radii: CornerRadii) -> Self {
         Self {
             radii,
@@ -311,11 +316,13 @@ impl Corners {
     }
 
     /// The radii, in points.
+    #[must_use]
     pub const fn radii(&self) -> CornerRadii {
         self.radii
     }
 
     /// The radii as a quad record stores them.
+    #[must_use]
     pub const fn packed(&self) -> QuadRadii {
         self.packed
     }
