@@ -2167,7 +2167,7 @@ impl PropsCx<'_> {
     /// `slot`, matching [`crate::band::Band::play`].
     ///
     /// Both finite one-shots (`life_ms <= MAX_ONESHOT_LIFE_MS`) and looping
-    /// emitters (`life_ms == 0`) are supported. Any caller `start_ns` on `rec`
+    /// emitters ([`EmitterRec::looping`]) are supported. Any caller `start_ns` on `rec`
     /// is ignored and stamped by `kui-core` from `delta.target.host_ns` when
     /// published in this frame.
     pub fn play_band(&mut self, slot: u8, rec: EmitterRec) -> bool {

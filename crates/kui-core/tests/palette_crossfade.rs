@@ -574,3 +574,153 @@ fn action_cx_and_many_blocks_with_middle_split_allocate_nothing() {
         "Phases size under mutants feature must stay pinned at 3360 B"
     );
 }
+
+/// Drive frames the way a host does, only when the core asks, and return how
+/// many ran before it stopped asking (bounded so a wedge fails, not hangs).
+fn run_until_idle(phases: &mut Phases, delta: &mut FrameDelta, mut t: Instant) -> (u32, Instant) {
+    let mut frames = 0;
+    while frames < 1_000 && phases.wants_frame_at(t) {
+        delta.reset();
+        phases.frame_sampled(false, t, delta);
+        frames += 1;
+        t += Duration::from_nanos(8_333_333);
+    }
+    (frames, t)
+}
+
+#[test]
+fn a_palette_fade_alone_reaches_its_end_and_clears_wants_frame() {
+    // Review S4 item 1 (the wedge): with no S-anim entry and no band, the
+    // fade's frame pass must still run, or `wants_frame` stays true forever.
+    let mut phases = Phases::new(Config::default(), || {}, ());
+    let mut delta = FrameDelta::with_capacity(CAP);
+    let t0 = Instant::now();
+    let a = [entry([0.1, 0.2, 0.3, 1.0]), entry([0.0, 0.5, 0.0, 1.0])];
+    let b = [entry([0.9, 0.8, 0.7, 1.0]), entry([0.5, 0.0, 0.5, 0.5])];
+    phases.lease().set_palette(4, &a).unwrap();
+    phases.frame_sampled(false, t0, &mut delta);
+    assert!(!phases.wants_frame());
+
+    let dur = Duration::from_millis(100);
+    phases
+        .lease()
+        .fade_palette(4, &b, dur, Curve::Linear)
+        .unwrap();
+    assert_eq!(phases.active_animations(), 1);
+    let mut last = None;
+    let mut t = t0 + Duration::from_millis(16);
+    let mut frames = 0;
+    while frames < 1_000 && phases.wants_frame_at(t) {
+        delta.reset();
+        phases.frame_sampled(false, t, &mut delta);
+        if let Some(e) = delta_palette_at(&delta, 4) {
+            last = Some(e);
+        }
+        frames += 1;
+        t += Duration::from_nanos(8_333_333);
+    }
+    // 100 ms at 120 Hz with one period of lead-in: 12 frames, never 1,000.
+    assert!(
+        (11..=13).contains(&frames),
+        "a lone palette fade ran {frames} frames"
+    );
+    assert_eq!(last, Some(b[0]), "the last frame wrote the exact target");
+    assert_eq!(phases.active_animations(), 0);
+    assert!(!phases.wants_frame());
+    assert!(!phases.wants_frame_at(t));
+    assert_eq!(phases.pending_class_at(t), DemandClass::None);
+    assert_eq!(phases.next_anim_deadline(t), None);
+}
+
+#[test]
+fn reduce_motion_through_the_os_cap_snaps_a_palette_fade() {
+    // Review S4 item 3: the effective mode also changes through
+    // `set_motion_cap`, so Reduce Motion stops a cross-fade.
+    let mut phases = Phases::new(Config::default(), || {}, ());
+    let mut delta = FrameDelta::with_capacity(CAP);
+    let t0 = Instant::now();
+    let a = [entry([0.1, 0.2, 0.3, 1.0])];
+    let b = [entry([0.8, 0.7, 0.6, 1.0])];
+    phases.lease().set_palette(2, &a).unwrap();
+    phases.frame_sampled(false, t0, &mut delta);
+
+    let dur = Duration::from_millis(400);
+    phases
+        .lease()
+        .fade_palette(2, &b, dur, Curve::Linear)
+        .unwrap();
+    delta.reset();
+    phases.frame_sampled(false, t0 + Duration::from_millis(16), &mut delta);
+    let mid = delta_palette_at(&delta, 2).unwrap();
+    assert_ne!(mid, b[0]);
+    assert_eq!(phases.active_animations(), 1);
+
+    phases.set_motion_cap(MotionMode::Off);
+    assert_eq!(phases.motion_mode(), MotionMode::Off);
+    assert_eq!(phases.active_animations(), 0);
+    assert_eq!(phases.next_anim_deadline(t0), None);
+    let (frames, _) = run_until_idle(&mut phases, &mut delta, t0 + Duration::from_millis(24));
+    assert_eq!(frames, 1, "one frame publishes the snapped target");
+    assert_eq!(delta_palette_at(&delta, 2), Some(b[0]));
+
+    // Under the cap an app's Full asks nothing new: a fade snaps at once.
+    phases.set_motion_mode(MotionMode::Full);
+    assert_eq!(phases.motion_mode(), MotionMode::Off);
+    phases
+        .lease()
+        .fade_palette(2, &a, dur, Curve::Linear)
+        .unwrap();
+    assert_eq!(phases.active_animations(), 0);
+    let (frames, _) = run_until_idle(&mut phases, &mut delta, t0 + Duration::from_millis(40));
+    assert_eq!(frames, 1);
+    assert_eq!(delta_palette_at(&delta, 2), Some(a[0]));
+
+    // Lifting the cap lets cross-fades run again.
+    phases.set_motion_cap(MotionMode::Full);
+    phases
+        .lease()
+        .fade_palette(2, &b, dur, Curve::Linear)
+        .unwrap();
+    assert_eq!(phases.active_animations(), 1);
+}
+
+#[test]
+fn a_covered_window_snaps_palette_fades_and_asks_no_animation_frame() {
+    // Review S3 with S4 item 4: a covered window cannot show a cross-fade.
+    let mut phases = Phases::new(Config::default(), || {}, ());
+    let mut delta = FrameDelta::with_capacity(CAP);
+    let t0 = Instant::now();
+    let a = [entry([0.1, 0.2, 0.3, 1.0])];
+    let b = [entry([0.8, 0.7, 0.6, 1.0])];
+    phases.lease().set_palette(2, &a).unwrap();
+    phases.frame_sampled(false, t0, &mut delta);
+
+    let dur = Duration::from_millis(400);
+    phases
+        .lease()
+        .fade_palette(2, &b, dur, Curve::Linear)
+        .unwrap();
+    delta.reset();
+    phases.frame_sampled(false, t0 + Duration::from_millis(16), &mut delta);
+    assert_eq!(phases.active_animations(), 1);
+
+    phases.set_occluded(true);
+    assert_eq!(phases.active_animations(), 0);
+    assert_eq!(
+        phases.next_anim_deadline(t0 + Duration::from_millis(24)),
+        None
+    );
+    // A fade started under the cover is an instant write.
+    phases
+        .lease()
+        .fade_palette(3, &a, dur, Curve::Linear)
+        .unwrap();
+    assert_eq!(phases.active_animations(), 0);
+    assert_eq!(phases.next_anim_deadline(t0 + Duration::from_secs(5)), None);
+
+    phases.set_occluded(false);
+    let (frames, _) = run_until_idle(&mut phases, &mut delta, t0 + Duration::from_secs(10));
+    assert_eq!(frames, 1, "one frame back publishes both final values");
+    assert_eq!(delta_palette_at(&delta, 2), Some(b[0]));
+    assert_eq!(delta_palette_at(&delta, 3), Some(a[0]));
+}

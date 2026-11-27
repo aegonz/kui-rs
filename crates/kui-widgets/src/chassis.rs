@@ -475,7 +475,6 @@ pub(crate) fn react_with(
 
     let after_state = visual(*interaction);
     let node = cx.node();
-    let at = cx.now();
 
     let (recipe, ring_recipe) = {
         let lease = cx.lease();
@@ -495,7 +494,6 @@ pub(crate) fn react_with(
     let mut tcx = TransitionCx {
         cx,
         node,
-        at,
         motion_allowed,
         dirty_paint: out.changed,
         dirty_props: false,
@@ -557,7 +555,6 @@ pub(crate) fn react_with(
 struct TransitionCx<'a, 'cx> {
     cx: &'a mut EventCx<'cx>,
     node: kui_core::node::NodeId,
-    at: std::time::Instant,
     motion_allowed: bool,
     dirty_paint: bool,
     dirty_props: bool,
@@ -565,8 +562,10 @@ struct TransitionCx<'a, 'cx> {
 }
 
 impl TransitionCx<'_, '_> {
-    /// Single S-anim track-start funnel so `AC1` (core-stamped starts without
-    /// `cx.now()`) is a one-line drop when it lands.
+    /// Single S-anim track-start funnel. The core stamps the start at the
+    /// next sampled frame (review N3), so a press or hover shows its first
+    /// step on the first frame, never a jump from the event's time; `AC1`
+    /// changes only this call when it lands.
     fn start_track(&mut self, channel: u16, fallback_from: f32, to: f32, tr: Transition) {
         self.cx.lease().retarget_track(
             self.node,
@@ -574,7 +573,6 @@ impl TransitionCx<'_, '_> {
             Activity::Decorative,
             fallback_from,
             to,
-            self.at,
             Duration::from_millis(u64::from(tr.ms)),
             tr.curve.to_core(),
         );

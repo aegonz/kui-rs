@@ -767,7 +767,10 @@ impl LoopSpec {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "hot solver: plain scalars beat a per-call context struct"
+    )]
     fn next_cosine_crossing(
         &self,
         from: f32,
@@ -823,7 +826,10 @@ impl LoopSpec {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "hot solver: plain scalars beat a per-call context struct"
+    )]
     fn next_triangle_crossing(
         &self,
         from: f32,
@@ -869,7 +875,10 @@ impl LoopSpec {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "hot solver: plain scalars beat a per-call context struct"
+    )]
     fn next_sawtooth_crossing(
         &self,
         from: f32,
@@ -931,10 +940,12 @@ impl LoopSpec {
         k0: i64,
     ) -> Option<Duration> {
         dphases.sort_by(f64::total_cmp);
+        let mut tried = false;
         for &dphase in dphases.iter() {
             if !dphase.is_finite() || !(0.0..=1.0 + 1e-12).contains(&dphase) {
                 continue;
             }
+            tried = true;
             let approx = (dphase * (period_ns as f64)).ceil().max(1.0);
             let mut dt = if approx >= period_ns as f64 {
                 period_ns
@@ -981,7 +992,12 @@ impl LoopSpec {
                 ));
             }
         }
-        None
+        // Review M2: every caller has already checked that the endpoints sit
+        // in different buckets, so an in-range candidate that no nudge could
+        // verify (`acos` is ill-conditioned near a peak) is a real crossing we
+        // failed to place. Wake on the next refresh rather than sleeping until
+        // some other frame draws.
+        tried.then_some(Duration::from_nanos(1))
     }
 }
 
@@ -1155,10 +1171,96 @@ impl AnimValue {
     }
 }
 
+/// A one-shot's motion without its start (review N3): what a lease stages
+/// for the next frame to stamp.
+#[derive(Debug, Clone, Copy)]
+enum PendingShot {
+    Track {
+        from: f32,
+        to: f32,
+        duration: Duration,
+        curve: Curve,
+    },
+    Spring {
+        pos: f32,
+        vel: f32,
+        to: f32,
+        config: SpringConfig,
+    },
+}
+
+impl PendingShot {
+    /// The value and velocity it shows at its own start.
+    const fn at_start(&self) -> (f32, f32) {
+        match *self {
+            Self::Track { from, .. } => (from, 0.0),
+            Self::Spring { pos, vel, .. } => (pos, vel),
+        }
+    }
+
+    const fn target(&self) -> f32 {
+        match *self {
+            Self::Track { to, .. } | Self::Spring { to, .. } => to,
+        }
+    }
+
+    /// The motion started at `at`; `seed` (position, velocity) replaces the
+    /// staged start when the shot retargets a live motion.
+    const fn stamp(self, at: Instant, seed: Option<(f32, f32)>) -> AnimValue {
+        match self {
+            Self::Track {
+                from,
+                to,
+                duration,
+                curve,
+            } => {
+                let from = match seed {
+                    Some((pos, _)) => pos,
+                    None => from,
+                };
+                AnimValue::Track(Track::new(from, to, at, duration, curve))
+            }
+            Self::Spring {
+                pos,
+                vel,
+                to,
+                config,
+            } => {
+                let (pos, vel) = match seed {
+                    Some(seed) => seed,
+                    None => (pos, vel),
+                };
+                AnimValue::Spring(Spring::new(pos, vel, to, at, config))
+            }
+        }
+    }
+}
+
+/// The record of one staged one-shot (review N3): its key and, when it
+/// retargets a running motion, that motion, sampled at the stamping frame's
+/// time for the seed. An entry names its record by `slot`, so a record whose
+/// entry was cancelled, unmounted or registered again is skipped.
+#[derive(Debug, Clone, Copy)]
+struct Staged {
+    node: NodeId,
+    channel: u16,
+    seed: Option<AnimValue>,
+}
+
 #[derive(Debug, Clone, Copy)]
 enum AnimKind {
     OneShot {
         value: AnimValue,
+    },
+    /// A one-shot staged through a lease with no start time (review N3):
+    /// the next sampled frame's `prepare_props` stamps it with that frame's
+    /// sample time. `slot` is its record in `AnimTable::staged`; `snap`
+    /// stamps it at its end value (staged under effective `Off` or while
+    /// occluded, or covered before its frame).
+    Pending {
+        shot: PendingShot,
+        slot: u32,
+        snap: bool,
     },
     Ambient {
         phase_origin: Instant,
@@ -1191,6 +1293,11 @@ struct AnimEntry {
 /// One nominal 120 Hz refresh period (`8_333_333 ns`) subtracted when anchoring
 /// an unstamped palette fade on its first sampled frame so the very first
 /// sampled frame already shows real progress (`w-design` ruling 9 / `AC1`).
+///
+/// Fixed, not the display's period (review S4 item 5): the frame's target
+/// (`FrameDelta::target`, a `PresentTime`) carries only `host_ns`, no
+/// period, so there is nothing to read it from. `AC1` owns the one
+/// start-stamping rule with the real period.
 pub(crate) const PALETTE_FADE_LEAD: Duration = Duration::from_nanos(8_333_333);
 
 /// Header for one active, disjoint palette-range cross-fade `[first, end)`
@@ -1420,8 +1527,19 @@ pub(crate) struct AnimTable {
     unwritten_paused_rest_count: usize,
     /// Whether any ambient entry currently has `paused_rest_written == true`.
     any_paused_rest_written: bool,
-    /// Number of live `Activity::Essential` one-shots (`O(1)` class check, N8).
+    /// Number of live `Activity::Essential` one-shots, staged ones included
+    /// (`O(1)` class check, N8).
     essential_oneshot_count: usize,
+    /// Number of staged one-shots not stamped yet (review N3): each is due on
+    /// the next frame.
+    pending_count: usize,
+    /// Staged one-shots' records in staging order (review N3), stamped and
+    /// cleared by the next frame's `prepare_props`. Pre-reserved like
+    /// `entries`, so a steady frame never grows it.
+    staged: Vec<Staged>,
+    /// Set when a removal may have taken a `min` or an OR flag with it; the
+    /// caller's batch ends with one [`Self::refresh_caches`] (review S1).
+    caches_stale: bool,
     /// Earliest `start` instant across live one-shots (`None` when none live;
     /// lets delayed one-shots return `start` instead of `now`, N4).
     min_oneshot_start: Option<Instant>,
@@ -1466,6 +1584,10 @@ pub(crate) struct AnimTable {
     vis_dirty: bool,
     /// Last `Tree::offset_epoch` observed by visibility sync.
     last_vis_offset_epoch: u64,
+    /// Last planned `delta.target.host_ns` a sampled frame carried, supplied
+    /// or derived (debug builds check the two never mix: review N2).
+    #[cfg(debug_assertions)]
+    last_host_ns: u64,
 }
 
 impl AnimTable {
@@ -1474,6 +1596,9 @@ impl AnimTable {
     pub(crate) fn new(nodes: usize) -> Self {
         Self {
             entries: Vec::with_capacity(nodes.clamp(Self::INITIAL_CAP, 256)),
+            staged: Vec::with_capacity(nodes.clamp(Self::INITIAL_CAP, 256)),
+            pending_count: 0,
+            caches_stale: false,
             node_heads: vec![NONE_LINK; nodes],
             ambient_count: 0,
             visible_ambient_count: 0,
@@ -1498,6 +1623,8 @@ impl AnimTable {
             sampled_clock_origin: None,
             vis_dirty: false,
             last_vis_offset_epoch: 0,
+            #[cfg(debug_assertions)]
+            last_host_ns: 0,
         }
     }
 
@@ -1525,11 +1652,29 @@ impl AnimTable {
         sample_time: Instant,
         delta: &mut kui_records::FrameDelta,
     ) {
-        if delta.target.host_ns == 0 {
+        let supplied = delta.target.host_ns != 0;
+        if !supplied {
             let origin = *self.sampled_clock_origin.get_or_insert(sample_time);
             let elapsed_ns = sample_time.saturating_duration_since(origin).as_nanos();
             let clamped = u64::try_from(elapsed_ns).unwrap_or(u64::MAX - 1);
             delta.target.host_ns = 1u64.saturating_add(clamped);
+        }
+        // Review N2 residual: a host that supplies `host_ns` on some frames and
+        // leaves it 0 on others mixes its clock with the derived one, and
+        // stamped band one-shots then never reach their end. Until AC1 makes
+        // the frame time one required input, a debug build stops when a
+        // supplied time is behind the last one seen (a derived one follows
+        // `sample_time`, which a test may move back on purpose).
+        #[cfg(debug_assertions)]
+        {
+            debug_assert!(
+                !supplied || delta.target.host_ns >= self.last_host_ns,
+                "frame_sampled: delta.target.host_ns went back ({} after {}): a host \
+                 must supply it on every sampled frame or on none",
+                delta.target.host_ns,
+                self.last_host_ns
+            );
+            self.last_host_ns = delta.target.host_ns;
         }
     }
 
@@ -1714,59 +1859,146 @@ impl AnimTable {
         self.unwritten_paused_rest_count > 0
     }
 
+    /// Rebuild every cache from the entries: O(entries). Registration and
+    /// removal keep the caches in O(1) ([`Self::cache_add`],
+    /// [`Self::cache_sub`]); this runs where a pass already walks every entry,
+    /// or once at the end of a batch whose removal took a `min` or a flag
+    /// with it (review S1).
     fn recompute_caches(&mut self) {
-        let mut visible_ambient = 0usize;
-        let mut unwritten_paused = 0usize;
-        let mut any_paused_written = false;
-        let mut essential_oneshots = 0usize;
-        let mut min_oneshot_start: Option<Instant> = None;
-        let mut earliest: Option<Instant> = None;
-        let mut any_initial = false;
-        for entry in &self.entries {
-            match &entry.kind {
-                AnimKind::OneShot { value } => {
-                    if entry.activity == Activity::Essential {
-                        essential_oneshots += 1;
-                    }
-                    let start = value.start();
-                    min_oneshot_start = Some(match min_oneshot_start {
-                        Some(cur) => cur.min(start),
-                        None => start,
-                    });
+        self.visible_ambient_count = 0;
+        self.unwritten_paused_rest_count = 0;
+        self.any_paused_rest_written = false;
+        self.essential_oneshot_count = 0;
+        self.pending_count = 0;
+        self.min_oneshot_start = None;
+        self.next_loop_due = None;
+        self.any_loop_needs_initial = false;
+        for i in 0..self.entries.len() {
+            let entry = self.entries[i];
+            self.cache_add(&entry.kind, entry.activity);
+        }
+        self.caches_stale = false;
+    }
+
+    /// Fold one new entry into the caches. Every cache is monotone under
+    /// insert (counts go up, the start and due `min`, the flags OR), so a
+    /// registration is O(1), never a walk (review S1).
+    fn cache_add(&mut self, kind: &AnimKind, activity: Activity) {
+        match kind {
+            AnimKind::OneShot { value } => {
+                if activity == Activity::Essential {
+                    self.essential_oneshot_count += 1;
                 }
-                AnimKind::Ambient {
-                    paused_rest_written,
-                    needs_initial,
-                    next_due,
-                    culled,
-                    ..
-                } => {
-                    if *paused_rest_written {
-                        any_paused_written = true;
+                let start = value.start();
+                self.min_oneshot_start = Some(match self.min_oneshot_start {
+                    Some(cur) => cur.min(start),
+                    None => start,
+                });
+            }
+            AnimKind::Pending { .. } => {
+                if activity == Activity::Essential {
+                    self.essential_oneshot_count += 1;
+                }
+                self.pending_count += 1;
+            }
+            AnimKind::Ambient {
+                paused_rest_written,
+                needs_initial,
+                next_due,
+                culled,
+                ..
+            } => {
+                self.any_paused_rest_written |= *paused_rest_written;
+                if !*culled {
+                    self.visible_ambient_count += 1;
+                    if !*paused_rest_written {
+                        self.unwritten_paused_rest_count += 1;
                     }
-                    if !*culled {
-                        visible_ambient += 1;
-                        if !*paused_rest_written {
-                            unwritten_paused += 1;
-                        }
-                        any_initial |= *needs_initial;
-                        if let Some(d) = *next_due {
-                            earliest = Some(match earliest {
-                                Some(cur) => cur.min(d),
-                                None => d,
-                            });
-                        }
+                    self.any_loop_needs_initial |= *needs_initial;
+                    if let Some(d) = *next_due {
+                        self.next_loop_due = Some(match self.next_loop_due {
+                            Some(cur) => cur.min(d),
+                            None => d,
+                        });
                     }
                 }
             }
         }
-        self.visible_ambient_count = visible_ambient;
-        self.unwritten_paused_rest_count = unwritten_paused;
-        self.any_paused_rest_written = any_paused_written;
-        self.essential_oneshot_count = essential_oneshots;
-        self.min_oneshot_start = min_oneshot_start;
-        self.next_loop_due = earliest;
-        self.any_loop_needs_initial = any_initial;
+    }
+
+    /// Take one removed or replaced entry out of the caches: the counts go
+    /// down at once. When the entry may have held a `min` (the earliest
+    /// one-shot start, the earliest loop due) or set an OR flag, the caches
+    /// are marked stale for the batch's one [`Self::refresh_caches`]
+    /// (review S1).
+    fn cache_sub(&mut self, kind: &AnimKind, activity: Activity) {
+        let stale = match kind {
+            AnimKind::OneShot { value } => {
+                if activity == Activity::Essential {
+                    self.essential_oneshot_count -= 1;
+                }
+                self.min_oneshot_start == Some(value.start())
+            }
+            AnimKind::Pending { .. } => {
+                if activity == Activity::Essential {
+                    self.essential_oneshot_count -= 1;
+                }
+                self.pending_count -= 1;
+                false
+            }
+            AnimKind::Ambient {
+                paused_rest_written,
+                needs_initial,
+                next_due,
+                culled,
+                ..
+            } => {
+                let mut stale = *paused_rest_written;
+                if !*culled {
+                    self.visible_ambient_count -= 1;
+                    if !*paused_rest_written {
+                        self.unwritten_paused_rest_count -= 1;
+                    }
+                    stale |=
+                        *needs_initial || (next_due.is_some() && *next_due == self.next_loop_due);
+                }
+                stale
+            }
+        };
+        self.caches_stale |= stale;
+    }
+
+    /// End a batch of removals: rebuild the caches once if a removal took a
+    /// `min` or a flag with it (review S1).
+    pub(crate) fn refresh_caches(&mut self) {
+        if self.caches_stale {
+            self.recompute_caches();
+        }
+        self.debug_assert_invariants();
+    }
+
+    /// The quantum depends on the scale, so every running loop re-solves its
+    /// next step on the next frame (review S2).
+    pub(crate) fn on_scale_change(&mut self) {
+        if self.ambient_count == 0 || self.effective_mode != MotionMode::Full {
+            return;
+        }
+        for entry in &mut self.entries {
+            if let AnimKind::Ambient {
+                needs_initial,
+                next_due,
+                culled,
+                paused_rest_written,
+                ..
+            } = &mut entry.kind
+                && !*culled
+                && !*paused_rest_written
+            {
+                *needs_initial = true;
+                *next_due = None;
+            }
+        }
+        self.recompute_caches();
     }
 
     /// Update out-of-view culling for looping entries (Batch 11 point 3 / N6).
@@ -1858,6 +2090,9 @@ impl AnimTable {
                         value.snap();
                     }
                 }
+                AnimKind::Pending { snap, .. } => {
+                    *snap |= next == MotionMode::Off;
+                }
                 AnimKind::Ambient {
                     paused_rest_written,
                     needs_initial,
@@ -1891,6 +2126,15 @@ impl AnimTable {
             return false;
         }
         self.occluded = occluded;
+        if occluded && self.pending_count > 0 {
+            // A covered window draws no start frame: staged one-shots land on
+            // their end value at the next frame (review S3).
+            for entry in &mut self.entries {
+                if let AnimKind::Pending { snap, .. } = &mut entry.kind {
+                    *snap = true;
+                }
+            }
+        }
         if !occluded && self.effective_mode == MotionMode::Full {
             for entry in &mut self.entries {
                 if let AnimKind::Ambient {
@@ -2011,6 +2255,7 @@ impl AnimTable {
         if matches!(removed.kind, AnimKind::Ambient { .. }) {
             self.ambient_count -= 1;
         }
+        self.cache_sub(&removed.kind, removed.activity);
 
         // Fix back-pointers of the entry moved from the tail into `idx`.
         if idx < self.entries.len() {
@@ -2028,10 +2273,15 @@ impl AnimTable {
         removed
     }
 
+    /// Insert or replace `(node, channel)`. O(channels of `node`): the caches
+    /// update in O(1), and the replace path rebuilds them only when the
+    /// replaced entry held a `min` or a flag (review S1).
     fn upsert(&mut self, node: NodeId, channel: u16, activity: Activity, kind: AnimKind) {
         let is_ambient = matches!(kind, AnimKind::Ambient { .. });
         if let Some(idx) = self.find(node, channel) {
-            let was_ambient = matches!(self.entries[idx].kind, AnimKind::Ambient { .. });
+            let old = self.entries[idx];
+            self.cache_sub(&old.kind, old.activity);
+            let was_ambient = matches!(old.kind, AnimKind::Ambient { .. });
             self.entries[idx].activity = activity;
             self.entries[idx].kind = kind;
             if was_ambient && !is_ambient {
@@ -2042,8 +2292,8 @@ impl AnimTable {
             if is_ambient {
                 self.vis_dirty = true;
             }
-            self.recompute_caches();
-            self.debug_assert_invariants();
+            self.cache_add(&kind, activity);
+            self.refresh_caches();
             return;
         }
 
@@ -2069,7 +2319,7 @@ impl AnimTable {
             self.ambient_count += 1;
             self.vis_dirty = true;
         }
-        self.recompute_caches();
+        self.cache_add(&kind, activity);
         self.debug_assert_invariants();
     }
 
@@ -2080,6 +2330,11 @@ impl AnimTable {
             let mut visible_ambient = 0usize;
             let mut unwritten_paused = 0usize;
             let mut essential_oneshots = 0usize;
+            let mut pending = 0usize;
+            let mut min_start: Option<Instant> = None;
+            let mut loop_due: Option<Instant> = None;
+            let mut any_paused = false;
+            let mut any_initial = false;
             for (i, e) in self.entries.iter().enumerate() {
                 let idx = i as u32;
                 let nidx = e.node.index() as usize;
@@ -2099,25 +2354,63 @@ impl AnimTable {
                     );
                 }
                 match e.kind {
-                    AnimKind::OneShot { .. } => {
+                    AnimKind::OneShot { value } => {
                         if e.activity == Activity::Essential {
                             essential_oneshots += 1;
                         }
+                        let start = value.start();
+                        min_start = Some(min_start.map_or(start, |cur: Instant| cur.min(start)));
+                    }
+                    AnimKind::Pending { slot, .. } => {
+                        if e.activity == Activity::Essential {
+                            essential_oneshots += 1;
+                        }
+                        pending += 1;
+                        debug_assert!(
+                            (slot as usize) < self.staged.len()
+                                || self.current_sample_time.is_none(),
+                            "a staged one-shot lost its record"
+                        );
                     }
                     AnimKind::Ambient {
                         culled,
                         paused_rest_written,
+                        needs_initial,
+                        next_due,
                         ..
                     } => {
                         ambient += 1;
+                        any_paused |= paused_rest_written;
                         if !culled {
                             visible_ambient += 1;
                             if !paused_rest_written {
                                 unwritten_paused += 1;
                             }
+                            any_initial |= needs_initial;
+                            if let Some(d) = next_due {
+                                loop_due = Some(loop_due.map_or(d, |cur: Instant| cur.min(d)));
+                            }
                         }
                     }
                 }
+            }
+            debug_assert_eq!(self.pending_count, pending, "pending_count drifted");
+            // A batch of removals may leave the `min`s and flags stale until
+            // its one `refresh_caches`; the counts are exact throughout.
+            if !self.caches_stale {
+                debug_assert_eq!(
+                    self.min_oneshot_start, min_start,
+                    "min_oneshot_start drifted"
+                );
+                debug_assert_eq!(self.next_loop_due, loop_due, "next_loop_due drifted");
+                debug_assert_eq!(
+                    self.any_paused_rest_written, any_paused,
+                    "any_paused_rest_written drifted"
+                );
+                debug_assert_eq!(
+                    self.any_loop_needs_initial, any_initial,
+                    "any_loop_needs_initial drifted"
+                );
             }
             debug_assert_eq!(self.ambient_count, ambient, "ambient_count drifted");
             debug_assert_eq!(
@@ -2159,31 +2452,143 @@ impl AnimTable {
         );
     }
 
-    /// Retarget `(node, channel)` to `to` starting at `at`, sampling the live
-    /// track at `at` (`from = old.sample(at)`) or falling back to
-    /// `fallback_from` when no track is active on that channel.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn retarget_track(
+    /// Stage a timed one-shot on `(node, channel)` toward `to` with no start
+    /// time (review N3): the next sampled frame stamps it with that frame's
+    /// sample time, so it starts at the frame, never at the caller's time. A
+    /// live one-shot on the channel seeds it (C0: `from` is that motion
+    /// sampled at the stamping time); otherwise it starts from
+    /// `fallback_from`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the staged form of `Lease::retarget_track`'s arguments"
+    )]
+    pub(crate) fn stage_track(
         &mut self,
         node: NodeId,
         channel: u16,
         activity: Activity,
         fallback_from: f32,
         to: f32,
-        at: Instant,
         duration: Duration,
         curve: Curve,
-        scale: f32,
     ) {
-        let from = self
-            .find(node, channel)
-            .and_then(|idx| match &self.entries[idx].kind {
-                AnimKind::OneShot { value } => Some(value.sample(at, scale).0),
-                AnimKind::Ambient { .. } => None,
-            })
-            .unwrap_or(fallback_from);
-        let track = Track::new(from, to, at, duration, curve);
-        self.register_track(node, channel, activity, track);
+        self.stage(
+            node,
+            channel,
+            activity,
+            (fallback_from, 0.0),
+            |(from, _)| PendingShot::Track {
+                from,
+                to,
+                duration,
+                curve,
+            },
+        );
+    }
+
+    /// Stage a [`Spring`] on `(node, channel)` toward `to` with no start time
+    /// (review N3), seeded by the live one-shot's position and velocity at the
+    /// stamping frame (C1), or by `(fallback_pos, 0)`.
+    pub(crate) fn stage_spring(
+        &mut self,
+        node: NodeId,
+        channel: u16,
+        activity: Activity,
+        fallback_pos: f32,
+        to: f32,
+        config: SpringConfig,
+    ) {
+        self.stage(
+            node,
+            channel,
+            activity,
+            (fallback_pos, 0.0),
+            |(pos, vel)| PendingShot::Spring {
+                pos,
+                vel,
+                to,
+                config,
+            },
+        );
+    }
+
+    /// The staging both forms share. A live stamped one-shot moves into the
+    /// new record as the seed; a staged one keeps its record (and so its
+    /// seed), and the new shot starts where the staged one would have.
+    fn stage(
+        &mut self,
+        node: NodeId,
+        channel: u16,
+        activity: Activity,
+        fallback: (f32, f32),
+        shot: impl FnOnce((f32, f32)) -> PendingShot,
+    ) {
+        let snap = self.effective_mode == MotionMode::Off || self.occluded;
+        let live = self.find(node, channel).map(|idx| self.entries[idx].kind);
+        let (start, slot) = match live {
+            Some(AnimKind::Pending { shot, slot, .. }) => (shot.at_start(), slot),
+            Some(AnimKind::OneShot { value }) => {
+                (fallback, self.push_staged(node, channel, Some(value)))
+            }
+            Some(AnimKind::Ambient { .. }) | None => {
+                (fallback, self.push_staged(node, channel, None))
+            }
+        };
+        self.upsert(
+            node,
+            channel,
+            activity,
+            AnimKind::Pending {
+                shot: shot(start),
+                slot,
+                snap,
+            },
+        );
+    }
+
+    fn push_staged(&mut self, node: NodeId, channel: u16, seed: Option<AnimValue>) -> u32 {
+        let slot = u32::try_from(self.staged.len()).expect("staged one-shots fit in u32");
+        self.staged.push(Staged {
+            node,
+            channel,
+            seed,
+        });
+        slot
+    }
+
+    /// Stamp every staged one-shot with the frame's sample time `t`
+    /// (review N3). A retarget of a running motion is seeded by that motion
+    /// sampled at `t`, so the value stays continuous. With no sample time (an
+    /// unsampled [`crate::phase::Phases::frame`]) nothing is stamped: that
+    /// frame writes every one-shot's end value and retires it.
+    #[cold]
+    #[inline(never)]
+    fn stamp_staged(&mut self, sample_time: Option<Instant>, scale: f32) {
+        if let Some(t) = sample_time {
+            for i in 0..self.staged.len() {
+                let rec = self.staged[i];
+                let Some(idx) = self.find(rec.node, rec.channel) else {
+                    continue;
+                };
+                let AnimKind::Pending { shot, slot, snap } = self.entries[idx].kind else {
+                    continue;
+                };
+                if slot as usize != i {
+                    continue;
+                }
+                let mut value = shot.stamp(t, rec.seed.map(|seed| seed.sample(t, scale)));
+                if snap || self.effective_mode == MotionMode::Off {
+                    value.snap();
+                }
+                self.entries[idx].kind = AnimKind::OneShot { value };
+                self.pending_count -= 1;
+                self.min_oneshot_start = Some(match self.min_oneshot_start {
+                    Some(cur) => cur.min(t),
+                    None => t,
+                });
+            }
+        }
+        self.staged.clear();
     }
 
     /// Register an analytical [`Spring`] on `(node, channel)`.
@@ -2205,31 +2610,6 @@ impl AnimTable {
                 value: AnimValue::Spring(spring),
             },
         );
-    }
-
-    /// Retarget `(node, channel)` to `to` at `at`, preserving both position and
-    /// velocity of any live spring on that channel.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn retarget_spring(
-        &mut self,
-        node: NodeId,
-        channel: u16,
-        activity: Activity,
-        fallback_pos: f32,
-        to: f32,
-        at: Instant,
-        config: SpringConfig,
-        scale: f32,
-    ) {
-        let (pos, vel) = self
-            .find(node, channel)
-            .and_then(|idx| match &self.entries[idx].kind {
-                AnimKind::OneShot { value } => Some(value.sample(at, scale)),
-                AnimKind::Ambient { .. } => None,
-            })
-            .unwrap_or((fallback_pos, 0.0));
-        let spring = Spring::new(pos, vel, to, at, config);
-        self.register_spring(node, channel, activity, spring);
     }
 
     /// Register a looping [`Activity::Ambient`] animation on `(node, channel)`
@@ -2277,14 +2657,24 @@ impl AnimTable {
             return false;
         };
         let _ = self.remove_at(idx);
-        self.recompute_caches();
-        self.debug_assert_invariants();
+        self.refresh_caches();
         true
     }
 
-    /// Unmount hook: immediately drop every one-shot and looping registration
-    /// owned by `node` in O(channels of `node`) — one load when `node` has none.
+    /// Drop every one-shot and looping registration owned by `node` in
+    /// O(channels of `node`), one load when `node` has none, and end the batch
+    /// with [`Self::refresh_caches`].
     pub(crate) fn unmount(&mut self, node: NodeId) -> usize {
+        let removed = self.unmount_deferred(node);
+        if removed > 0 {
+            self.refresh_caches();
+        }
+        removed
+    }
+
+    /// [`Self::unmount`] without the batch's cache refresh: a subtree's
+    /// unmount calls it per node and refreshes once (review S1).
+    pub(crate) fn unmount_deferred(&mut self, node: NodeId) -> usize {
         let nidx = node.index() as usize;
         if nidx >= self.node_heads.len() || self.node_heads[nidx] == NONE_LINK {
             return 0;
@@ -2296,21 +2686,30 @@ impl AnimTable {
             let _ = self.remove_at(head);
             removed += 1;
         }
-        if removed > 0 {
-            self.recompute_caches();
-            self.debug_assert_invariants();
-        }
         removed
     }
 
+    /// Whether a one-shot is due at `at`: a staged one always (it starts at
+    /// the next frame), a stamped one once its start has come.
     fn has_due_oneshot(&self, at: Option<Instant>) -> bool {
         if !self.has_oneshots() {
             return false;
+        }
+        if self.pending_count > 0 {
+            return true;
         }
         match (self.min_oneshot_start, at) {
             (Some(min_start), Some(t)) => min_start <= t,
             _ => true,
         }
+    }
+
+    /// [`Self::has_due_oneshot`] as demand: a covered window asks for no
+    /// frame for a one-shot it cannot show (review S3). Its first frame back
+    /// writes every one-shot's value at that frame's time, and those that
+    /// ended meanwhile settle and retire in it.
+    fn oneshot_demand(&self, at: Option<Instant>) -> bool {
+        !self.occluded && self.has_due_oneshot(at)
     }
 
     /// Whether any registered animation wants a frame right now at `at`.
@@ -2320,7 +2719,7 @@ impl AnimTable {
     /// `N4`), or before a delayed one-shot's `start` time (`N4`). An active
     /// palette cross-fade wants every frame until it ends.
     pub(crate) fn wants_frame(&self, at: Option<Instant>) -> bool {
-        if self.palette_active || self.has_due_oneshot(at) {
+        if self.palette_active || self.oneshot_demand(at) {
             return true;
         }
         if self.visible_ambient_count == 0 || self.occluded {
@@ -2354,16 +2753,18 @@ impl AnimTable {
             return palette(DemandClass::None);
         }
         let mut class = DemandClass::None;
-        if self.has_due_oneshot(at) {
+        if self.oneshot_demand(at) {
             if self.essential_oneshot_count == 0 {
                 class = DemandClass::Decorative;
             } else if let Some(t) = at {
                 let mut essential_due = false;
                 for entry in &self.entries {
-                    if let AnimKind::OneShot { value } = &entry.kind
-                        && entry.activity == Activity::Essential
-                        && value.start() <= t
-                    {
+                    let due = match &entry.kind {
+                        AnimKind::OneShot { value } => value.start() <= t,
+                        AnimKind::Pending { .. } => true,
+                        AnimKind::Ambient { .. } => false,
+                    };
+                    if due && entry.activity == Activity::Essential {
                         essential_due = true;
                         break;
                     }
@@ -2412,10 +2813,13 @@ impl AnimTable {
         if self.palette_active {
             return Some(now);
         }
-        let oneshot_dl = if self.has_oneshots() {
-            Some(self.min_oneshot_start.map_or(now, |s| s.max(now)))
-        } else {
+        let oneshot_dl = if !self.has_oneshots() || self.occluded {
+            // Review S3: a covered window has no one-shot deadline.
             None
+        } else if self.pending_count > 0 {
+            Some(now)
+        } else {
+            Some(self.min_oneshot_start.map_or(now, |s| s.max(now)))
         };
         let loop_dl = if self.visible_ambient_count == 0 || self.occluded {
             None
@@ -2445,19 +2849,24 @@ impl AnimTable {
     ///   arrives (`N4`).
     /// - Unsampled `Phases::frame()` (`sample_time == None`) snaps/retires
     ///   one-shots and hides loops once (`N2b`) so untimed hosts never wedge.
+    /// - Staged one-shots (review N3) are stamped with `sample_time` first.
     /// - Culled out-of-view loops (`N6`) are skipped completely.
-    /// - When `frame_drawing` is `true` (or any due one-shot or due loop drives
-    ///   this frame), **every** visible active loop is sampled at `sample_time`
-    ///   and its next quantization-boundary deadline is recomputed from
-    ///   `sample_time`.
+    /// - Only due loops run `Props` and re-solve their next step (review S2):
+    ///   a loop's due time is the absolute time of its next quantization
+    ///   crossing and its body reads the quantized value, so before that time
+    ///   its output is bit-identical whether or not the frame draws. A loop
+    ///   with no due time never changes at this scale; an opaque `spec: None`
+    ///   loop is due every refresh. A frame with no loop due walks no loop.
     pub(crate) fn prepare_props(
         &mut self,
         sample_time: Option<Instant>,
         scale: f32,
-        frame_drawing: bool,
         mut mark_props: impl FnMut(NodeId),
     ) {
         self.current_sample_time = sample_time;
+        if !self.staged.is_empty() {
+            self.stamp_staged(sample_time, scale);
+        }
         if self.entries.is_empty() {
             self.ambient_active_this_frame = false;
             return;
@@ -2469,14 +2878,16 @@ impl AnimTable {
             self.last_user_input = Some(t);
         }
 
-        let mut active_oneshots = false;
         if self.has_due_oneshot(sample_time) {
             for entry in &self.entries {
-                if let AnimKind::OneShot { value } = &entry.kind
-                    && sample_time.is_none_or(|t| value.start() <= t)
-                {
+                let due = match &entry.kind {
+                    AnimKind::OneShot { value } => sample_time.is_none_or(|t| value.start() <= t),
+                    // Left only by an unsampled frame, which writes its end value.
+                    AnimKind::Pending { .. } => true,
+                    AnimKind::Ambient { .. } => false,
+                };
+                if due {
                     mark_props(entry.node);
-                    active_oneshots = true;
                 }
             }
         }
@@ -2552,8 +2963,7 @@ impl AnimTable {
 
         let loop_due =
             self.any_loop_needs_initial || self.next_loop_due.is_some_and(|due| now >= due);
-        let sample_all_loops = frame_drawing || active_oneshots || loop_due;
-        if !sample_all_loops {
+        if !loop_due {
             return;
         }
 
@@ -2570,6 +2980,18 @@ impl AnimTable {
             {
                 if *culled {
                     continue;
+                }
+                if !*needs_initial && spec.is_some() {
+                    match *next_due {
+                        // Not due: same quantized value, same due time.
+                        Some(due) if now < due => {
+                            earliest = Some(earliest.map_or(due, |cur: Instant| cur.min(due)));
+                            continue;
+                        }
+                        // Never changes at this scale (re-solved on a scale change).
+                        None => continue,
+                        Some(_) => {}
+                    }
                 }
                 mark_props(entry.node);
                 *needs_initial = false;
@@ -2612,6 +3034,15 @@ impl AnimTable {
                     // values, so retire them in the same pass instead of wedging `wants_frame()`.
                     None => true,
                 },
+                // A sampled frame stamped every staged one-shot in
+                // `prepare_props`; an unsampled one wrote its end value.
+                AnimKind::Pending { .. } => {
+                    debug_assert!(
+                        sample_time.is_none(),
+                        "a staged one-shot outlived its frame"
+                    );
+                    sample_time.is_none()
+                }
                 AnimKind::Ambient {
                     paused_rest_written,
                     culled,
@@ -2647,6 +3078,12 @@ impl AnimTable {
                 Some(t) => Some(value.sample(t, scale)),
                 None => Some((value.target(), 0.0)),
             },
+            // Stamped before any sampled `Props`; an unsampled frame writes
+            // the end value.
+            AnimKind::Pending { shot, .. } => match self.current_sample_time {
+                Some(_) => Some(shot.at_start()),
+                None => Some((shot.target(), 0.0)),
+            },
             AnimKind::Ambient { .. } => None,
         }
     }
@@ -2662,6 +3099,7 @@ impl AnimTable {
             AnimKind::OneShot { value } => self
                 .current_sample_time
                 .is_none_or(|t| value.is_settled(t, scale)),
+            AnimKind::Pending { .. } => self.current_sample_time.is_none(),
             AnimKind::Ambient { .. } => false,
         }
     }
@@ -2679,7 +3117,7 @@ impl AnimTable {
             AnimKind::Ambient { phase_origin, .. } => {
                 Some(now.saturating_duration_since(phase_origin))
             }
-            AnimKind::OneShot { .. } => None,
+            AnimKind::OneShot { .. } | AnimKind::Pending { .. } => None,
         }
     }
 
@@ -2776,6 +3214,7 @@ impl AnimState {
     }
 
     pub(crate) fn on_scale_change(&mut self, scale: f32) {
+        self.table.on_scale_change();
         self.band.on_scale_change(scale);
     }
 
@@ -3134,6 +3573,38 @@ mod tests {
         let dt_2x_next = slide.next_change_after(dt_2x_first, 2.0).unwrap();
         assert_eq!(dt_1x_next, Duration::from_millis(25));
         assert_eq!(dt_2x_next, Duration::from_micros(12_500));
+    }
+
+    #[test]
+    fn loop_spec_unverified_candidate_falls_back_to_next_refresh() {
+        // Review M2: a candidate the nudge cannot verify (here a whole period,
+        // which lands back in the start bucket) must not read as "never
+        // changes" while the endpoints sit in different buckets.
+        let spec = LoopSpec::new(
+            LoopWave::Cosine { from: 0.0, to: 1.0 },
+            Duration::from_secs(1),
+            PerceptualQuantum::Color8Bit,
+        );
+        let period_ns = spec.period.as_nanos();
+        let quantum = spec.quantum.resolved(1.0);
+        let k0 = bucket_f64(spec.sample_rem_f64(0, period_ns), quantum);
+        assert_eq!(
+            spec.earliest_crossing_from_dphases(&mut [1.0], 0, period_ns, quantum, k0),
+            Some(Duration::from_nanos(1))
+        );
+        // No in-range candidate is still "no crossing" (sawtooth tail, wrap
+        // handled by the caller).
+        assert_eq!(
+            spec.earliest_crossing_from_dphases(&mut [], 0, period_ns, quantum, k0),
+            None
+        );
+        assert_eq!(
+            spec.earliest_crossing_from_dphases(&mut [f64::NAN, 2.0], 0, period_ns, quantum, k0),
+            None
+        );
+        // The real solver still places the exact crossing.
+        let dt = spec.next_change_after(Duration::ZERO, 1.0).unwrap();
+        assert!(dt > Duration::from_nanos(1));
     }
 
     #[test]
