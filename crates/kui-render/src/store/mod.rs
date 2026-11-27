@@ -224,6 +224,9 @@ pub(crate) struct PRun {
     pub(crate) seg: u32,
     /// Its kind's slot in [`DRAWN`], or [`BARRIER`].
     pub(crate) slot: u8,
+    /// Every record of it draws with the slim quad pipeline
+    /// ([`Run::SLIM`]); true for the other kinds, which have one pipeline.
+    pub(crate) slim: bool,
 }
 
 /// What changed in the painter list since the encode last read it.
@@ -530,24 +533,25 @@ pub(crate) struct Placed {
     pub(crate) stale: [u32; DRAWN.len()],
 }
 
-/// A kept run's painter entry: its slot (or [`BARRIER`]), first record and
-/// count, from its segment's per-kind `bases`; `offsets` carries each
-/// kind's records so far in the segment.
+/// A kept run's painter entry: its slot (or [`BARRIER`]), first record,
+/// count and class ([`PRun::slim`]), from its segment's per-kind `bases`;
+/// `offsets` carries each kind's records so far in the segment.
 fn entry_of(
     run: &RunInfo,
     bases: &[Option<u32>; DRAWN.len()],
     offsets: &mut [u32; DRAWN.len()],
-) -> (u8, u32, u32) {
+) -> (u8, u32, u32, bool) {
+    let slim = run.kind != KindId::Quad || run.flags & Run::SLIM != 0;
     match slot(run.kind) {
         Some(slot) => {
             let offset = offsets[slot];
             offsets[slot] += run.count;
             match bases[slot] {
-                Some(base) => (slot as u8, base + offset, run.count),
-                None => (slot as u8, 0, 0),
+                Some(base) => (slot as u8, base + offset, run.count, slim),
+                None => (slot as u8, 0, 0, slim),
             }
         }
-        None => (BARRIER, 0, 0),
+        None => (BARRIER, 0, 0, true),
     }
 }
 
@@ -1784,7 +1788,11 @@ impl Store {
                 ..RunInfo::default()
             };
             let slot = &mut slots[at];
-            readdress |= slot.kind != new.kind || slot.count != new.count;
+            // A class flip ([`Run::SLIM`]) changes the entry's pipeline, as
+            // in [`Self::place_runs`].
+            readdress |= slot.kind != new.kind
+                || slot.count != new.count
+                || (slot.flags ^ new.flags) & Run::SLIM != 0;
             *slot = new;
             at += 1;
         }
@@ -1891,8 +1899,8 @@ impl Store {
     /// ([`RunInfo::same_shape`]) keeps its cached footprint and layer; any
     /// other is stale, and the footprints it had are vacated. `moved`: the
     /// live segment changed its place in painter's order, so all its runs
-    /// are. Whether the runs' kinds or counts changed, which moves the
-    /// painter entries' addresses.
+    /// are. Whether the runs' kinds, counts or classes ([`Run::SLIM`])
+    /// changed, which the painter entries read again.
     #[inline]
     fn place_runs(&mut self, index: usize, runs: &[Run], kept_runs: usize, moved: bool) -> bool {
         let max_rows = self.max_rows;
@@ -1933,9 +1941,12 @@ impl Store {
                 ..RunInfo::default()
             };
             let slot = &mut slots[at];
-            readdress |= slot.kind != new.kind || slot.count != new.count;
+            readdress |= slot.kind != new.kind
+                || slot.count != new.count
+                || (slot.flags ^ new.flags) & Run::SLIM != 0;
             if same_len && !moved && slot.same_shape(&new) {
                 slot.count = run.count;
+                slot.flags = run.flags;
             } else {
                 if same_len && !moved {
                     // A kept slot: what it overlapped is checked. A new row
@@ -2757,9 +2768,9 @@ impl Store {
         })
     }
 
-    /// Read the segment at `index`'s entries' kinds, first records and
-    /// counts again (a rewrite that keeps its run count may change a run's
-    /// kind), noting those that changed; whether any did.
+    /// Read the segment at `index`'s entries' kinds, first records, counts
+    /// and classes again (a rewrite that keeps its run count may change a
+    /// run's kind), noting those that changed; whether any did.
     fn read_addresses(&mut self, index: usize) -> bool {
         let bases = self.bases(index);
         let segment = &self.table.rows()[index];
@@ -2773,8 +2784,8 @@ impl Store {
         let mut changed = false;
         for (i, (entry, run)) in entries.iter_mut().zip(runs).enumerate() {
             let read = entry_of(run, &bases, &mut offsets);
-            if (entry.slot, entry.first, entry.count) != read {
-                (entry.slot, entry.first, entry.count) = read;
+            if (entry.slot, entry.first, entry.count, entry.slim) != read {
+                (entry.slot, entry.first, entry.count, entry.slim) = read;
                 changed = true;
                 if self.readdressed.len() < self.readdressed.capacity() {
                     self.readdressed.push((at + i) as u32);
@@ -2828,7 +2839,7 @@ impl Store {
             let start = segment.runs.start;
             let mut offsets = [0u32; DRAWN.len()];
             for (i, run) in self.table.runs_of(index).iter().enumerate() {
-                let (slot, first, count) = entry_of(run, &bases, &mut offsets);
+                let (slot, first, count, slim) = entry_of(run, &bases, &mut offsets);
                 let grows = self.painter.len() == self.painter.capacity();
                 self.stats.table_grows += u64::from(grows);
                 self.painter.push(PRun {
@@ -2837,6 +2848,7 @@ impl Store {
                     run: start + i as u32,
                     seg: index as u32,
                     slot,
+                    slim,
                 });
             }
         }
@@ -2915,12 +2927,12 @@ impl Store {
             let mut offsets = [0u32; DRAWN.len()];
             let mut emitter_offset = 0u32;
             for (i, run) in self.table.runs_of(index).iter().enumerate() {
-                let (slot, first, count) = if run.kind == KindId::Emitter {
+                let (slot, first, count, slim) = if run.kind == KindId::Emitter {
                     let offset = emitter_offset;
                     emitter_offset += run.count;
                     match emitter_base {
-                        Some(base) => (EMITTER, base + offset, run.count),
-                        None => (EMITTER, 0, 0),
+                        Some(base) => (EMITTER, base + offset, run.count, true),
+                        None => (EMITTER, 0, 0, true),
                     }
                 } else {
                     entry_of(run, &bases, &mut offsets)
@@ -2933,6 +2945,7 @@ impl Store {
                     run: start + i as u32,
                     seg: index as u32,
                     slot,
+                    slim,
                 });
             }
         }

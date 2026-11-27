@@ -413,6 +413,60 @@ fn patched_lists_draw_what_the_reference_draws() {
     );
 }
 
+/// A quad that turns from a flat fill to a gradient and back keeps its
+/// box, its run and its count: only its run's class changes
+/// (`Run::SLIM`). Its entry is read again; a full entry in a list drawn
+/// slim builds the lists again, and a slim one in a full list patches
+/// (the full pipeline draws it). Every frame draws what the reference
+/// draws, and a frame with a gradient draws full.
+#[test]
+fn a_quad_that_turns_full_or_slim_draws_right() {
+    let shared = common::shared();
+    let rect = |index: usize| {
+        let (x, y) = (
+            (index % COLUMNS) as f32 * 16.0,
+            (index / COLUMNS) as f32 * 12.0,
+        );
+        [x + INSET, y + INSET, x + 16.0 - INSET, y + 12.0 - INSET]
+    };
+    let write = |delta: &mut FrameDelta, index: usize, gradient: bool| {
+        let quad = QuadRec::new(rect(index), Paint::slot(1), RowIndex::ZERO).with_radii([2.0; 4]);
+        let quad = if gradient {
+            quad.with_gradient(Paint::slot(2), 90.0)
+        } else {
+            quad
+        };
+        let mut segment = delta.begin_segment(header(index));
+        segment.push_one(&quad);
+        segment.finish();
+    };
+    let mut gradients = vec![false; CELLS];
+    let first = full_by(CELLS, |delta, index| write(delta, index, false));
+    let mut pair = Pair::new(&shared, config(), &first);
+    let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+    let mut delta = FrameDelta::new();
+    let (mut built, mut patched) = (0u32, 0u32);
+    for frame in 1..=60 {
+        delta.reset();
+        for _ in 0..=rng.below(3) {
+            let index = rng.below(CELLS as u64) as usize;
+            gradients[index] = !gradients[index];
+            write(&mut delta, index, gradients[index]);
+        }
+        let report = pair.frame(&shared, &delta, &format!("frame {frame}"));
+        if gradients.iter().any(|&gradient| gradient) {
+            assert!(report.full_draws > 0, "frame {frame}: {report:?}");
+        }
+        if frame == 1 {
+            // The first gradient lands in the slim list: built again.
+            assert!(report.lists_built && !report.lists_patched, "{report:?}");
+        }
+        built += u32::from(report.lists_built);
+        patched += u32::from(report.lists_patched);
+    }
+    assert!(patched > 0, "{built} built, {patched} patched");
+}
+
 #[test]
 fn spare_slots_draw_nothing_in_either_kind() {
     // One kind's records fill its slab, one translucent record a grid

@@ -82,6 +82,17 @@
 // independent, which under a pixel of sigma at a sharp corner is off by
 // up to about 15 levels (measured at 18 degrees, sigma 0.32 across).
 //
+// Two pipeline sets share these functions. The full one (vs_direct,
+// vs_ordered, fs_quad) draws every quad. The slim one (vs_direct_slim,
+// vs_ordered_slim, fs_quad_slim) draws the rects with a flat fill and the
+// outer shadows, the paths the renderer had before inset shadows and
+// gradients: QuadSlimOut is its varyings, 23 scalars to QuadOut's 30, and
+// its fragment shader has neither the inset nor the gradient path, so it
+// takes fewer registers and more quads run at once. A record gives the
+// same pixels in either; the lists draw a run slim only when every record
+// of it is (kui_records::Run::SLIM), and the slim vertex shader draws any
+// other record as nothing.
+//
 // Under a row that shears, the spans across the two pairs of sides are
 // both positive at pixels past an acute corner that the quad misses, and
 // a shadow's bands reach along the slanted sides past its footprint. A
@@ -142,6 +153,37 @@ struct QuadOut {
     @location(7) @interpolate(flat) fill_end: vec4<f32>,
 }
 
+// The slim pipelines' varyings: QuadOut's, less the words only gradients
+// and inset shadows read.
+struct QuadSlimOut {
+    @builtin(position) position: vec4<f32>,
+    @location(0) @interpolate(flat) fill: vec4<f32>,
+    @location(1) @interpolate(flat) border: vec4<f32>,
+    @location(2) @interpolate(flat) frame: vec4<f32>,
+    @location(3) @interpolate(flat) extent: vec4<f32>,
+    @location(4) @interpolate(flat) radii: vec4<f32>,
+    // The border width, or the outer shadow's sigma.
+    @location(5) @interpolate(flat) width: f32,
+    // The mode (no flag bits) and the clip row, as in QuadOut.mode_clip.
+    @location(6) @interpolate(flat) mode: u32,
+    @location(7) @interpolate(flat) clip_row: u32,
+}
+
+// The slim varyings of `out`.
+fn quad_slim(out: QuadOut) -> QuadSlimOut {
+    var slim: QuadSlimOut;
+    slim.position = out.position;
+    slim.fill = out.fill;
+    slim.border = out.border;
+    slim.frame = out.frame;
+    slim.extent = out.extent;
+    slim.radii = out.radii;
+    slim.width = out.params.x;
+    slim.mode = out.mode_clip.x;
+    slim.clip_row = out.mode_clip.y;
+    return slim;
+}
+
 // The quad's pixels when it draws nothing: every corner on one point
 // outside the target.
 fn quad_nothing() -> QuadOut {
@@ -163,7 +205,7 @@ fn vs_direct(
     @builtin(vertex_index) vertex: u32,
     @builtin(instance_index) instance: u32,
 ) -> QuadOut {
-    return quad_vertex(vertex, instance);
+    return quad_vertex(vertex, instance, false);
 }
 
 @vertex
@@ -175,18 +217,41 @@ fn vs_ordered(
     if kui_skipped(record) {
         return quad_nothing();
     }
-    return quad_vertex(vertex, record);
+    return quad_vertex(vertex, record, false);
 }
 
-// Corner `vertex` of quad `record`'s strip, clipped to its row's box.
-fn quad_vertex(vertex: u32, record: u32) -> QuadOut {
+@vertex
+fn vs_direct_slim(
+    @builtin(vertex_index) vertex: u32,
+    @builtin(instance_index) instance: u32,
+) -> QuadSlimOut {
+    return quad_slim(quad_vertex(vertex, instance, true));
+}
+
+@vertex
+fn vs_ordered_slim(
+    @builtin(vertex_index) vertex: u32,
+    @builtin(instance_index) instance: u32,
+) -> QuadSlimOut {
+    let record = fetch_index(instance);
+    if kui_skipped(record) {
+        return quad_slim(quad_nothing());
+    }
+    return quad_slim(quad_vertex(vertex, record, true));
+}
+
+// Corner `vertex` of quad `record`'s strip, clipped to its row's box. Each
+// entry point passes `slim` as a constant, so the slim pipelines' vertex
+// shader has no inset or gradient path; it draws such a record as nothing.
+fn quad_vertex(vertex: u32, record: u32, slim: bool) -> QuadOut {
     let quad = kui_quads[record];
     let variant = (quad.flags & QUAD_VARIANT_MASK) >> QUAD_VARIANT_SHIFT;
     let row = kui_rows[quad.row];
     let ex = row.affine[0];
     let ey = row.affine[1];
     let scale = vec2(length(ex), length(ey));
-    if variant > 2u || !(scale.x > 0.0 && scale.y > 0.0) {
+    let gradient = variant == 0u && (quad.flags & QUAD_GRADIENT) != 0u;
+    if variant > 2u || (slim && (variant == 2u || gradient)) || !(scale.x > 0.0 && scale.y > 0.0) {
         return quad_nothing();
     }
     let ux = ex / scale.x;
@@ -261,7 +326,7 @@ fn quad_vertex(vertex: u32, record: u32) -> QuadOut {
         radii = select(vec4(0.0), max(radii + vec4(spread), vec4(0.0)), radii > vec4(0.0));
         width = abs(aux.x) * unit;
         mode = QUAD_SHADOW;
-    } else if variant == 2u {
+    } else if !slim && variant == 2u {
         let aux = unpack2x16float(quad.aux);
         let off = unpack2x16float(quad.border_bits);
         inset_offset = off * select(scale, vec2(1.0), pixel_fixed);
@@ -295,7 +360,7 @@ fn quad_vertex(vertex: u32, record: u32) -> QuadOut {
                 shadow_box = min(shadow_box, cut);
             }
             cut = shadow_box;
-        } else if mode == QUAD_INSET {
+        } else if !slim && mode == QUAD_INSET {
             shadow_box = cut;
         }
     }
@@ -355,7 +420,7 @@ fn quad_vertex(vertex: u32, record: u32) -> QuadOut {
     if mode == QUAD_SHADOW {
         out.border = vec4(shadow_box, 0.0, 0.0);
         out.params = vec4(width, 0.0, 0.0, 0.0);
-    } else if mode == QUAD_INSET {
+    } else if !slim && mode == QUAD_INSET {
         out.border = vec4(shadow_box, 0.0, 0.0);
         out.params = vec4(width, inset_offset.x, inset_offset.y, inset_spread);
         if (quad.flags & QUAD_INSET_MIRROR) != 0u {
@@ -364,7 +429,7 @@ fn quad_vertex(vertex: u32, record: u32) -> QuadOut {
         }
     } else {
         out.border = kui_paint(quad.border, (quad.flags & FLAG_LIT1) != 0u) * row.opacity;
-        if (quad.flags & QUAD_GRADIENT) != 0u {
+        if !slim && gradient {
             let turn = (quad.flags & QUAD_GRADIENT_ANGLE_MASK) >> QUAD_GRADIENT_ANGLE_SHIFT;
             let theta = f32(turn) * QUAD_GRADIENT_STEP;
             let g = vec2(sin(theta), -cos(theta));
@@ -556,30 +621,125 @@ fn fs_quad(in: QuadOut) -> @location(0) vec4<f32> {
     return quad_shade(in) * kui_clip_share(in.position.xy, in.mode_clip.y);
 }
 
+@fragment
+fn fs_quad_slim(in: QuadSlimOut) -> @location(0) vec4<f32> {
+    return quad_shade_slim(in) * kui_clip_share(in.position.xy, in.clip_row);
+}
+
 // Whether the pixel at `p` from the centre misses the device box of half
 // size `box`: its square lies past it.
 fn quad_misses(p: vec2<f32>, box: vec2<f32>) -> bool {
     return any(abs(p) >= box + vec2(0.5));
 }
 
+// A pixel in a quad's frame: `p` from the centre on the device, `q` across
+// the sides, the half distances, and the sides' unit normals.
+struct QuadPixel {
+    p: vec2<f32>,
+    q: vec2<f32>,
+    half: vec2<f32>,
+    nx: vec2<f32>,
+    ny: vec2<f32>,
+}
+
+// The pixel at `position` in the frame of `frame` and `extent` (QuadOut's).
+fn quad_pixel(position: vec2<f32>, frame: vec4<f32>, extent: vec4<f32>) -> QuadPixel {
+    var px: QuadPixel;
+    px.nx = frame.zw;
+    px.ny = extent.xy;
+    px.half = extent.zw;
+    px.p = position - frame.xy;
+    px.q = vec2(dot(px.p, px.nx), dot(px.p, px.ny));
+    return px;
+}
+
+// An outer shadow's premultiplied colour at the pixel: `fill` over its
+// coverage of blur `sigma`, cut to the device box of half size `box` when
+// that is not negative.
+fn quad_shade_shadow(
+    px: QuadPixel,
+    fill: vec4<f32>,
+    box: vec2<f32>,
+    sigma: f32,
+    radii: vec4<f32>,
+) -> vec4<f32> {
+    if box.x >= 0.0 && quad_misses(px.p, box) {
+        return vec4(0.0);
+    }
+    if sigma < 0.25 {
+        let radius = quad_radius(px.q, px.half, radii);
+        return fill * quad_cover(px.q, px.half, radius, px.nx, px.ny);
+    }
+    return fill * quad_shadow(px.q, px.half, sigma, radii);
+}
+
+// A rect's premultiplied colour at the pixel in `mode` (soft, hard or
+// sheared): `fill` (flat, or its gradient's at the pixel) inside a border
+// of `width` in `border`'s colour.
+fn quad_shade_rect(
+    px: QuadPixel,
+    fill: vec4<f32>,
+    border: vec4<f32>,
+    width: f32,
+    radii: vec4<f32>,
+    mode: u32,
+) -> vec4<f32> {
+    let q = px.q;
+    let half = px.half;
+    var outer = 1.0;
+    var inner = 1.0;
+    let inset = half - vec2(width);
+    if mode == QUAD_HARD {
+        if width <= 0.0 {
+            return fill;
+        }
+        inner = select(0.0, 1.0, all(abs(q) < inset));
+    } else {
+        if mode == QUAD_SHEARED {
+            // The device box: the unit columns are the normals turned
+            // back, and a step across is 1 / sine along.
+            let nx = px.nx;
+            let ny = px.ny;
+            let sine = abs(nx.x * ny.y - nx.y * ny.x);
+            if quad_misses(px.p, (abs(ny.yx) * half.x + abs(nx.yx) * half.y) / sine) {
+                return vec4(0.0);
+            }
+        }
+        let radius = quad_radius(q, half, radii);
+        outer = quad_cover(q, half, radius, px.nx, px.ny);
+        if width <= 0.0 {
+            return fill * outer;
+        }
+        let inner_radius = max(quad_radius(q, vec2(1.0e9), radii) - width, 0.0);
+        inner = quad_cover(q, inset, inner_radius, px.nx, px.ny);
+    }
+    // The border over the fill, both premultiplied.
+    let ring = max(outer - inner, 0.0);
+    let edge = border * ring;
+    return edge + fill * outer * (1.0 - edge.a);
+}
+
+// The slim pipelines' quad colour at the pixel, unclipped: quad_shade's
+// for a rect with a flat fill or an outer shadow.
+fn quad_shade_slim(in: QuadSlimOut) -> vec4<f32> {
+    let px = quad_pixel(in.position.xy, in.frame, in.extent);
+    if in.mode == QUAD_SHADOW {
+        return quad_shade_shadow(px, in.fill, in.border.xy, in.width, in.radii);
+    }
+    return quad_shade_rect(px, in.fill, in.border, in.width, in.radii, in.mode);
+}
+
 // The quad's premultiplied colour at the pixel, unclipped.
 fn quad_shade(in: QuadOut) -> vec4<f32> {
-    let centre = in.frame.xy;
-    let nx = in.frame.zw;
-    let ny = in.extent.xy;
-    let half = in.extent.zw;
-    let p = in.position.xy - centre;
-    let q = vec2(dot(p, nx), dot(p, ny));
+    let px = quad_pixel(in.position.xy, in.frame, in.extent);
+    let nx = px.nx;
+    let ny = px.ny;
+    let half = px.half;
+    let p = px.p;
+    let q = px.q;
     let mode = in.mode_clip.x & QUAD_MODE_MASK;
     if mode == QUAD_SHADOW {
-        if in.border.x >= 0.0 && quad_misses(p, in.border.xy) {
-            return vec4(0.0);
-        }
-        let sigma = in.params.x;
-        if sigma < 0.25 {
-            return in.fill * quad_cover(q, half, quad_radius(q, half, in.radii), nx, ny);
-        }
-        return in.fill * quad_shadow(q, half, sigma, in.radii);
+        return quad_shade_shadow(px, in.fill, in.border.xy, in.params.x, in.radii);
     }
     if mode == QUAD_INSET {
         if in.border.x >= 0.0 && quad_misses(p, in.border.xy) {
@@ -649,34 +809,5 @@ fn quad_shade(in: QuadOut) -> vec4<f32> {
         let t = clamp(0.5 + dot(q, in.params.yz), 0.0, 1.0);
         fill = quad_dither_gradient(mix(in.fill, in.fill_end, t), in.position.xy);
     }
-    var outer = 1.0;
-    var inner = 1.0;
-    let width = in.params.x;
-    let inset = half - vec2(width);
-    if mode == QUAD_HARD {
-        if width <= 0.0 {
-            return fill;
-        }
-        inner = select(0.0, 1.0, all(abs(q) < inset));
-    } else {
-        if mode == QUAD_SHEARED {
-            // The device box: the unit columns are the normals turned
-            // back, and a step across is 1 / sine along.
-            let sine = abs(nx.x * ny.y - nx.y * ny.x);
-            if quad_misses(p, (abs(ny.yx) * half.x + abs(nx.yx) * half.y) / sine) {
-                return vec4(0.0);
-            }
-        }
-        let radius = quad_radius(q, half, in.radii);
-        outer = quad_cover(q, half, radius, nx, ny);
-        if width <= 0.0 {
-            return fill * outer;
-        }
-        let inner_radius = max(quad_radius(q, vec2(1.0e9), in.radii) - width, 0.0);
-        inner = quad_cover(q, inset, inner_radius, nx, ny);
-    }
-    // The border over the fill, both premultiplied.
-    let ring = max(outer - inner, 0.0);
-    let border = in.border * ring;
-    return border + fill * outer * (1.0 - border.a);
+    return quad_shade_rect(px, fill, in.border, in.params.x, in.radii, mode);
 }

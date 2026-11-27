@@ -208,3 +208,65 @@ impl Scene for GridScene {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use kui_records::FrameDelta;
+    use kui_render::{DeviceOptions, DeviceShared, RetainedTarget, SLIM_MIN, WindowConfig};
+
+    use super::{LineGrid, NeumorphicGrid, NeumorphicKeys, Phase, QuadGrid, SceneGrid, quads};
+
+    /// Each grid scene's draws per frame, and of them the full quad
+    /// pipeline's, on its FULL frame and its first tick: with the slim
+    /// pipeline and with every quad full. The split adds no draw to any of
+    /// them: the plain grids draw slim alone, and the neumorphic pages'
+    /// slim runs (the outer shadows) sit in blocks too short to draw on
+    /// their own. `--nocapture` prints the counts.
+    type MakeGrid = fn() -> Box<dyn SceneGrid>;
+
+    #[test]
+    fn the_quad_split_adds_no_draw_to_the_grid_scenes() {
+        let shared = DeviceShared::new(&DeviceOptions::default()).expect("a GPU adapter");
+        let grids: [(&str, MakeGrid); 5] = [
+            ("quads/145k", || {
+                Box::new(QuadGrid::new(quads::GridSize::K145))
+            }),
+            ("rrect/145k", super::rounded),
+            ("lines/50k", || Box::new(LineGrid::new())),
+            ("neumorphic/1k", || Box::new(NeumorphicGrid::new())),
+            ("neumorphic_keys/1k", || Box::new(NeumorphicKeys::new())),
+        ];
+        for (name, grid) in grids {
+            let counts = [true, false].map(|slim| {
+                let mut grid = grid();
+                let config = WindowConfig {
+                    gpu_timing_frames: 0,
+                    ..grid.config()
+                };
+                let mut window = kui_render::WindowRenderer::new(&shared, config);
+                window.set_quad_split(SLIM_MIN, slim);
+                let target = RetainedTarget::new(&shared, quads::TARGET.0, quads::TARGET.1);
+                grid.prepare(&shared);
+                window.apply(&grid.full());
+                let first = window.render_full(&target);
+                let mut delta = FrameDelta::new();
+                grid.next(Phase::Tick, &mut delta);
+                window.apply(&delta);
+                let tick = window.render_full(&target);
+                [first, tick].map(|report| (report.draws, report.full_draws))
+            });
+            eprintln!(
+                "{name}: draws (full) FULL frame {:?}, tick {:?}; all full {:?}, {:?}",
+                counts[0][0], counts[0][1], counts[1][0], counts[1][1]
+            );
+            for ((draws, full), (old, _)) in counts[0].into_iter().zip(counts[1]) {
+                assert_eq!(draws, old, "{name}: the split adds no draw");
+                if matches!(name, "quads/145k" | "rrect/145k" | "lines/50k") {
+                    assert_eq!(full, 0, "{name}: a plain grid draws slim");
+                } else {
+                    assert!(full > 0, "{name}: gradients and insets draw full");
+                }
+            }
+        }
+    }
+}

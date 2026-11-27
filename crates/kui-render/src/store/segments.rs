@@ -31,7 +31,8 @@ pub(crate) struct RunInfo {
     /// Device pixels drawn past the transformed bounds.
     pub(crate) pad: f32,
     pub(crate) kind: KindId,
-    /// The recorder's run flags (`kui_records::Run::SNAPPED_PLAIN`, `WIDE`).
+    /// The recorder's run flags (`kui_records::Run::SNAPPED_PLAIN`, `WIDE`,
+    /// `SLIM`).
     pub(crate) flags: u8,
     /// The footprint the layering last computed, in its container's units.
     pub(crate) foot: [f32; 4],
@@ -71,18 +72,19 @@ impl Default for RunInfo {
 
 impl RunInfo {
     /// Whether `other` draws over the same box, row and kind, with the same
-    /// run flags, and (for a plain run that is not wide, whose exactness
-    /// reads it) is one record exactly when this is: its cached footprint,
-    /// exactness and layer still hold. (A plain quad that becomes a shadow
-    /// of no reach keeps its bounds and pad, and loses the flags; a narrow
-    /// quad split in two along its box keeps its bounds and flags, and is
-    /// exact no longer.)
+    /// run flags but [`Run::SLIM`] (which pipeline draws it, not where),
+    /// and (for a plain run that is not wide, whose exactness reads it) is
+    /// one record exactly when this is: its cached footprint, exactness and
+    /// layer still hold. (A plain quad that becomes a shadow of no reach
+    /// keeps its bounds and pad, and loses the flags; a narrow quad split
+    /// in two along its box keeps its bounds and flags, and is exact no
+    /// longer.)
     pub(crate) fn same_shape(&self, other: &Self) -> bool {
         self.bounds == other.bounds
             && self.row == other.row
             && self.pad == other.pad
             && self.kind == other.kind
-            && self.flags == other.flags
+            && (self.flags ^ other.flags) & !Run::SLIM == 0
             && (self.flags & (Run::SNAPPED_PLAIN | Run::WIDE) != Run::SNAPPED_PLAIN
                 || (self.count == 1) == (other.count == 1))
     }

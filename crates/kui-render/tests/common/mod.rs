@@ -14,7 +14,8 @@ use kui_records::{
     RowIndex, RowKind, RowLocal, RowResolved, SegmentHeader, SegmentId,
 };
 use kui_render::{
-    ApplyReport, DeviceOptions, DeviceShared, RetainedTarget, WindowConfig, WindowRenderer,
+    ApplyReport, DeviceOptions, DeviceShared, FrameReport, RetainedTarget, SLIM_MIN, WindowConfig,
+    WindowRenderer,
 };
 
 /// The Metal device, once per test binary. No adapter is a failure: these
@@ -608,17 +609,38 @@ impl OracleScene {
         read_image(&shared(), &target)
     }
 
+    /// The renderer's frame with its quads split between the slim and the
+    /// full pipeline by `slim_min` and `slim`
+    /// ([`WindowRenderer::set_quad_split`]), and the frame's report.
+    pub fn render_split(&self, slim_min: u32, slim: bool) -> (RgbaImage, FrameReport) {
+        let shared = shared();
+        let (mut window, target) = window(&shared, self.width, self.height);
+        window.set_quad_split(slim_min, slim);
+        window.apply(&self.full());
+        let report = window.render_full(&target);
+        (read_image(&shared, &target), report)
+    }
+
     /// The renderer's frame against the oracle's under `tolerance`. Prints
     /// the report (the calibration evidence with `--nocapture`), and checks
     /// that the oracle's frame is not blank, so a scene that draws nothing
-    /// cannot pass.
+    /// cannot pass. The scene is drawn twice more, every quad by the full
+    /// pipeline and every slim quad by the slim one: a record gives the
+    /// same pixels whichever pipeline draws it, so the oracle's check holds
+    /// for both.
     pub fn compare(&self, name: &str, tolerance: OracleTolerance) -> OracleReport {
         let oracle = self.oracle();
         assert!(
             oracle.image().pixels().any(|p| p.0[3] > 0),
             "{name}: the oracle's frame is blank"
         );
-        let report = oracle.compare(&self.render(), tolerance);
+        let drawn = self.render();
+        for (what, slim_min, slim) in [("all full", SLIM_MIN, false), ("slim cut out", 0, true)] {
+            let (other, _) = self.render_split(slim_min, slim);
+            let differ = differing(drawn.as_raw(), other.as_raw());
+            assert_eq!(differ, 0, "{name}: {differ} pixels differ drawn {what}");
+        }
+        let report = oracle.compare(&drawn, tolerance);
         println!("{name}: {report}");
         report
     }

@@ -577,6 +577,9 @@ pub struct FrameReport {
     pub damage_pixels: u64,
     /// Draw calls (a damaged frame's fills included).
     pub draws: u32,
+    /// Of `draws`, those by the full quad pipeline, which draws inset
+    /// shadows and gradients; the other quad draws are by the slim one.
+    pub full_draws: u32,
     /// Instances drawn: on a frame drawn whole, the order lists' spare
     /// slots included (`spare_slots`); on a frame drawn in rects, the
     /// damage lists' (which keep none).
@@ -1781,6 +1784,18 @@ impl WindowRenderer {
         self.encoder.set_direct_min(direct_min);
     }
 
+    /// How the lists split quads between the slim and the full pipeline:
+    /// a block of consecutive slim runs between full runs of one list
+    /// draws slim when it holds `slim_min` records or more
+    /// ([`crate::SLIM_MIN`] by default); `slim` off draws every quad with
+    /// the full pipeline. The next frame builds its lists again. For tests
+    /// and benches: a record gives the same pixels either way.
+    #[cfg(feature = "testing")]
+    pub fn set_quad_split(&mut self, slim_min: u32, slim: bool) {
+        self.encoder
+            .set_split(crate::encode::Split { slim_min, slim });
+    }
+
     /// Each painter entry's absolute layer, as the last frame left them
     /// (barriers 0). For tests: an incremental update must leave what a
     /// window layering from scratch computes.
@@ -2007,6 +2022,7 @@ impl WindowRenderer {
             report.encode_ns += start.elapsed().as_nanos() as u64;
         }
         report.draws = recorded.draws;
+        report.full_draws = recorded.full_draws;
         report.instances = recorded.instances;
         report.effect_barriers = recorded.barriers;
         before_submit();

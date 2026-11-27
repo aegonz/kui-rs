@@ -4,11 +4,12 @@
 
 mod common;
 
-use common::{OracleScene, quarter_turn_row, root_row, turned_row};
+use common::{OracleScene, differing, quarter_turn_row, root_row, turned_row};
 use kui_oracle::{Item, OracleReport, OracleTolerance};
 use kui_records::{
     Footprint, LineCap, LineRec, Paint, PaletteEntry, QuadRec, RowIndex, RowKind, RowLocal, flags,
 };
+use kui_render::SLIM_MIN;
 use kui_types::Color;
 
 const SCALES: [f32; 2] = [1.0, 2.0];
@@ -1405,6 +1406,106 @@ fn quad_inset_pair_matches_two_records_on_the_gpu() {
             one.get_pixel(x, y).0,
             ground.get_pixel(x, y).0
         );
+    }
+}
+
+/// A record gives the same pixels whichever quad pipeline draws it, byte
+/// for byte. The slim paths (rects soft, hard and sheared, rounded or not,
+/// bordered or not, a hairline; outer shadows blurred, sharp and
+/// pixel-fixed; a translucent rect over the others) under the root, a
+/// turned and a sheared row, drawn by the slim pipeline (every run is slim)
+/// and by the full one. Then slim records between gradient and inset ones,
+/// each its own run: with every slim block cut out to draw slim
+/// (`slim_min` 0), with the short blocks left in the full draw (the
+/// default), and all full.
+#[test]
+fn a_slim_record_draws_the_same_with_either_pipeline() {
+    for scale in SCALES {
+        let mut slim = scene(260, 200, scale, 0.0, 0.0);
+        slim.rows.extend([
+            turned_row(scale, scale, 30.0, 150.0 * scale, 10.0 * scale),
+            heavy_shear(scale, 0.5, 40.0, 110.0),
+        ]);
+        let mut items = Vec::new();
+        for index in 0..=2 {
+            let under = |rect, fill| QuadRec::new(rect, fill, row(index));
+            let shadow =
+                |rect, fill, sigma, spread| QuadRec::shadow(rect, fill, sigma, spread, row(index));
+            items.extend([
+                under([4.0, 4.0, 60.0, 40.0], Paint::slot(1)).with_radii([10.0, 2.0, 6.0, 0.0]),
+                under([10.3, 46.6, 70.1, 70.2], Paint::slot(4))
+                    .with_radii([8.0; 4])
+                    .with_border(Paint::slot(3), 3.0),
+                under([4.0, 74.0, 64.0, 77.0], Paint::slot(2))
+                    .with_border(Paint::slot(1), 1.0)
+                    .with_common_flags(flags::SNAP),
+                under([66.0, 4.0, 66.4, 60.0], Paint::slot(4)).with_common_flags(flags::SNAP),
+                shadow([70.0, 40.0, 100.0, 70.0], Paint::slot(1), 3.0, 1.0).with_radii([6.0; 4]),
+                shadow([20.0, 80.0, 50.0, 95.0], Paint::slot(2), 0.1, 0.0),
+                shadow([60.0, 80.0, 95.0, 100.0], Paint::slot(2), 2.0, 0.5)
+                    .with_common_flags(flags::PIXEL_FIXED),
+                under([30.0, 20.0, 90.0, 60.0], Paint::slot(3)).with_radii([4.0; 4]),
+            ]);
+        }
+        slim.push(items.into_iter().map(Item::Quad));
+        let (drawn, report) = slim.render_split(SLIM_MIN, true);
+        let (full, full_report) = slim.render_split(SLIM_MIN, false);
+        assert!(
+            report.draws > 0 && report.full_draws == 0,
+            "every run is slim at {scale}x: {report:?}"
+        );
+        assert_eq!(
+            full_report.full_draws, full_report.draws,
+            "slim off draws every quad full at {scale}x"
+        );
+        assert!(drawn.pixels().any(|p| p.0[3] > 0), "the scene draws");
+        let differ = differing(drawn.as_raw(), full.as_raw());
+        assert_eq!(
+            differ, 0,
+            "slim against full at {scale}x: {differ} pixels differ"
+        );
+
+        let mut mixed = scene(260, 120, scale, 0.0, 0.0);
+        let lift = Paint::Literal(Color::rgba(255, 255, 255, 70));
+        let shade = Paint::Literal(Color::rgba(0, 0, 0, 160));
+        for (at, x) in [4.0f32, 64.0, 124.0, 184.0].into_iter().enumerate() {
+            let rect = [x, 10.0, x + 52.0, 60.0];
+            let quads = [
+                QuadRec::shadow(rect, Paint::slot(1), 3.0, 1.0, RowIndex::ZERO)
+                    .with_radii([8.0; 4]),
+                quad(rect, Paint::slot(4)).with_radii([8.0; 4]),
+                quad(rect, Paint::slot(2))
+                    .with_radii([8.0; 4])
+                    .with_gradient(Paint::slot(3), 90.0 * at as f32),
+                quad([x + 6.0, 66.0, x + 46.0, 76.0], Paint::slot(3))
+                    .with_border(Paint::slot(1), 1.0),
+                QuadRec::inset_shadow_pair(rect, lift, shade, [1.5, 1.5], 1.5, 0.0, RowIndex::ZERO)
+                    .with_radii([8.0; 4]),
+                quad([x, 82.0, x + 52.0, 110.0], Paint::slot(1)).with_radii([3.0; 4]),
+            ];
+            // Each record its own run, so each run is one record's class.
+            for quad in quads {
+                mixed.push([Item::Quad(quad)]);
+            }
+        }
+        let (cut, cut_report) = mixed.render_split(0, true);
+        let (kept, kept_report) = mixed.render_split(SLIM_MIN, true);
+        let (full, _) = mixed.render_split(SLIM_MIN, false);
+        assert!(
+            cut_report.full_draws > 0 && cut_report.full_draws < cut_report.draws,
+            "the slim blocks cut out draw slim at {scale}x: {cut_report:?}"
+        );
+        assert_eq!(
+            kept_report.full_draws, kept_report.draws,
+            "short slim blocks join the full draw at {scale}x: {kept_report:?}"
+        );
+        for (what, image) in [("cut out", &cut), ("kept", &kept)] {
+            let differ = differing(image.as_raw(), full.as_raw());
+            assert_eq!(
+                differ, 0,
+                "slim blocks {what} at {scale}x: {differ} pixels differ"
+            );
+        }
     }
 }
 

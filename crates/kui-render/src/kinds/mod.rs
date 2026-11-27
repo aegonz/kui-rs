@@ -277,13 +277,36 @@ pub(crate) fn pipelines(
     kind_source: &str,
     fragment: &str,
 ) -> KindPipelines {
-    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+    let module = module(device, label, kind_source);
+    pipelines_in(
+        device,
+        &module,
+        (layout, beside_slotted),
+        label,
+        [bindings::VS_DIRECT, bindings::VS_ORDERED, fragment],
+    )
+}
+
+/// A kind's shader module: the prelude, the common functions, the
+/// anti-aliasing and `kind_source`.
+pub(crate) fn module(device: &wgpu::Device, label: &str, kind_source: &str) -> wgpu::ShaderModule {
+    device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some(label),
         source: wgpu::ShaderSource::Wgsl(shader_source(kind_source).into()),
-    });
+    })
+}
+
+/// [`pipelines`] of `module`'s entry points `[direct, ordered, fragment]`:
+/// a kind with more than one set (quads) builds each from one module.
+pub(crate) fn pipelines_in(
+    device: &wgpu::Device,
+    module: &wgpu::ShaderModule,
+    (layout, beside_slotted): (&wgpu::PipelineLayout, Option<&wgpu::PipelineLayout>),
+    label: &str,
+    [direct, ordered, fragment]: [&str; 3],
+) -> KindPipelines {
     let over = |layout: &wgpu::PipelineLayout| {
-        [bindings::VS_DIRECT, bindings::VS_ORDERED]
-            .map(|entry| pipeline(device, &module, layout, label, entry, fragment))
+        [direct, ordered].map(|entry| pipeline(device, module, layout, label, entry, fragment))
     };
     let [direct, ordered] = over(layout);
     KindPipelines {
@@ -396,7 +419,11 @@ pub(crate) struct Kinds {
     pub(crate) slotted: wgpu::BindGroupLayout,
     /// The overlay-band emitter group's layout ([`bindings::emitter::GROUP`]).
     pub(crate) emitter_layout: wgpu::BindGroupLayout,
+    /// The full quad pipelines, which draw every quad.
     pub(crate) quad: KindPipelines,
+    /// The slim quad pipelines: rects with a flat fill and outer shadows
+    /// (`kui_records::Run::SLIM`), with fewer registers and varyings.
+    pub(crate) quad_slim: KindPipelines,
     pub(crate) line: KindPipelines,
     pub(crate) glyph: KindPipelines,
     /// Closed-form overlay-band emitter pipeline (`Burst` & `Ring`, `Over` & `Add`).
@@ -432,7 +459,7 @@ impl Kinds {
             1 => (&main_only, Some(&with_slotted)),
             _ => (&with_slotted, None),
         };
-        let quad = quad::pipelines(device, over(KindId::Quad));
+        let [quad_slim, quad] = quad::pipelines(device, over(KindId::Quad));
         let line = line::pipelines(device, over(KindId::Line));
         let glyph = glyph::pipelines(device, over(KindId::Glyph));
         let fill = fill_pipeline(device, &main_only);
@@ -441,6 +468,7 @@ impl Kinds {
             slotted,
             emitter_layout,
             quad,
+            quad_slim,
             line,
             glyph,
             emitter,
@@ -460,16 +488,18 @@ impl Kinds {
     pub(crate) const SAMPLES_TEXTURES: bool = false;
 
     /// The pipeline that draws the kind in `slot` of [`DRAWN`], through the
-    /// order ring or directly, in a pass that has set the slotted group or
-    /// not (`slotted`).
+    /// order ring or directly, `full` or slim (quads; the other kinds have
+    /// one), in a pass that has set the slotted group or not (`slotted`).
     pub(crate) fn pipeline(
         &self,
         slot: usize,
         ordered: bool,
+        full: bool,
         slotted: bool,
     ) -> &wgpu::RenderPipeline {
         let kind = match DRAWN[slot] {
-            KindId::Quad => &self.quad,
+            KindId::Quad if full => &self.quad,
+            KindId::Quad => &self.quad_slim,
             KindId::Line => &self.line,
             KindId::Glyph => &self.glyph,
             kind => unreachable!("{kind:?} is not drawn"),
@@ -489,6 +519,7 @@ impl Kinds {
     pub(crate) fn groups_of(&self, pipeline: &wgpu::RenderPipeline) -> usize {
         let kinds = [
             (KindId::Quad, &self.quad),
+            (KindId::Quad, &self.quad_slim),
             (KindId::Line, &self.line),
             (KindId::Glyph, &self.glyph),
         ];
@@ -600,6 +631,7 @@ mod tests {
         let kinds = &shared.kinds;
         for (name, pipelines, slotted) in [
             ("quad", &kinds.quad, false),
+            ("quad slim", &kinds.quad_slim, false),
             ("line", &kinds.line, false),
             ("glyph", &kinds.glyph, true),
         ] {
