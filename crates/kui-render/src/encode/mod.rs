@@ -72,10 +72,13 @@ pub const DIRECT_MIN: u32 = 4096;
 /// two takes a bounded number of draws, never one a run: a list's stretch
 /// of `n` ordered records between its direct units (or the list's ends)
 /// draws at most `2n / SLIM_MIN + 1` times. A patch cuts a slim draw around
-/// an entry that turns full (slim, full, slim; a slim remainder under
-/// `SLIM_MIN` slots stays full) and joins the pieces again once it turns
-/// slim, with no slot written, so a sub-list keeps the same bound in its
-/// slots; the next build cuts slim blocks out again.
+/// an entry that turns full (slim, full, slim; a slim remainder shorter
+/// than `SLIM_MIN` records would be, with a build's most slack, stays full)
+/// and joins the pieces again once it turns slim, with no slot written. Its
+/// slim pieces hold that many slots when made, so flips keep a sub-list
+/// within the same bound in its slots; a grow may shrink a slim piece
+/// later, and a patch that finds no room for its draws builds again. The
+/// next build cuts slim blocks out again.
 /// The bench scenes `quad_mix/{small,large}/b{128,256,512,1024}` measure
 /// the split against no split.
 ///
@@ -162,6 +165,14 @@ pub struct EncodeStats {
     /// every kind with pipelines over both groups.
     #[cfg(any(test, feature = "testing"))]
     pub group_switches: u64,
+    /// Test builds only (`testing`): of `order_relayouts`, the frames whose
+    /// patch cut or joined a draw and found no room for its pieces.
+    #[cfg(any(test, feature = "testing"))]
+    pub piece_no_room: u64,
+    /// Test builds only (`testing`): the patches whose pieces followed the
+    /// entries a grow moved.
+    #[cfg(any(test, feature = "testing"))]
+    pub piece_follows: u64,
 }
 
 /// How a window encodes its draws.
@@ -424,6 +435,11 @@ impl Encoder {
             let patch = store.readdressed().map_or(Patch::Exact, |changed| {
                 self.lists.patch(store.painter(), changed, self.direct_min)
             });
+            #[cfg(any(test, feature = "testing"))]
+            {
+                self.stats.piece_no_room = u64::from(self.lists.no_room);
+                self.stats.piece_follows = u64::from(self.lists.follows);
+            }
             if patch == Patch::Done {
                 prepared.patched = true;
                 self.stats.order_patches += 1;

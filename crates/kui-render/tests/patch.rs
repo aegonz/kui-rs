@@ -12,7 +12,9 @@
 //! alone or inside a run of several records, at the default slim threshold
 //! and at one low enough that markers cut the lists, and a gradient roaming
 //! for 300 frames over a page cut in many sub-lists and over a page built
-//! with none, whose one draw the patches cut around it), spare slots drawing
+//! with none, whose one draw the patches cut around it, and a gradient held
+//! while the cells around it grow, whose pieces' bounds follow the moved
+//! entries), spare slots drawing
 //! nothing through each kind's shader, a direct unit whose count ticks (its
 //! frames build exactly, with no spare slot), and a frame with more changes
 //! than the store notes. The reference draws every quad with the full
@@ -600,11 +602,13 @@ fn a_roaming_gradient_leaves_no_sub_list_full() {
 /// exactly) again with spans and no full entry, so the page (256 cells of
 /// one quad, one of two) is one sub-list in one slim draw. Then for 300 frames a gradient roams (the
 /// cell before turns flat): at a threshold of 8 each frame cuts the draw
-/// around the gradient's quad (slim, full, slim; a remainder under 8 slots
-/// joins the full piece) and joins it again as the gradient leaves. Every
-/// frame patches, draws what the all-full reference draws, and draws one
-/// piece full: in three draws, or two when the gradient is within 8 cells
-/// of the page's start or end.
+/// around the gradient's quad (slim, full, slim; a remainder under 10
+/// slots, eight records' with a build's quarter of slack, joins the full
+/// piece) and joins it again as the gradient leaves. Every frame patches,
+/// draws what the all-full reference draws, and draws one piece full: in
+/// three draws, or two when the gradient is within 10 cells of the page's
+/// start or end. The page is one sub-list, so no two draws of one class
+/// lie side by side for the record to merge.
 #[test]
 fn a_gradient_roaming_a_plain_page_cuts_its_draw_around_it() {
     let shared = common::shared();
@@ -662,10 +666,10 @@ fn a_gradient_roaming_a_plain_page_cuts_its_draw_around_it() {
                 report.lists_patched && !report.lists_built,
                 "{what}: a class flip patches; {report:?}"
             );
-            // Eight cells or more from both ends, the gradient's quad is
-            // cut out alone (every cell's span holds a slot or more).
+            // Ten cells or more from both ends, the gradient's quad is cut
+            // out alone (every cell's span holds a slot or more).
             let index = roaming.expect("a gradient roams");
-            let inner = (8..CELLS - 8).contains(&index);
+            let inner = (10..CELLS - 10).contains(&index);
             assert!(
                 report.full_draws == 1
                     && if inner {
@@ -677,6 +681,92 @@ fn a_gradient_roaming_a_plain_page_cuts_its_draw_around_it() {
             );
         }
     }
+}
+
+/// A gradient held on a page of cells while the cells around it change
+/// (a hover held while prices tick). Each cell is one run: a flat outer
+/// quad and 0 to 3 inner ones. Frame 1 gives cell 0 an inner quad (built
+/// again with spans and no full entry: one slim draw); frame 2 gives cell
+/// 128's outer quad a gradient, which cuts the draw around its run (slim,
+/// full, slim, a threshold of 8). Then for 120 frames cells within 12 of
+/// it take other inner counts: their grows move the entries that start the
+/// full piece and the slim one after it, and the pieces' bounds follow
+/// them. Every frame draws what the all-full reference draws in three
+/// draws, one full; nearly all patch (a grow that finds no spare slot in
+/// reach builds again with spans, which cuts the same three draws).
+#[test]
+fn a_held_gradient_keeps_its_piece_while_the_cells_around_it_grow() {
+    const HELD: usize = 128;
+    let shared = common::shared();
+    let write = |delta: &mut FrameDelta, index: usize, inner: usize, gradient: bool| {
+        let [x0, y0, x1, y1] = cell(index);
+        let outer = QuadRec::new(cell(index), Paint::slot(1), RowIndex::ZERO).with_radii([2.0; 4]);
+        let mut quads = vec![if gradient {
+            outer.with_gradient(Paint::slot(2), 90.0)
+        } else {
+            outer
+        }];
+        for k in 0..inner {
+            let inset = 2.0 + k as f32;
+            let colour = Color::rgba(60 * k as u8, 220 - 60 * k as u8, 120, 210);
+            quads.push(QuadRec::new(
+                [x0 + inset, y0 + inset, x1 - inset, y1 - inset],
+                Paint::Literal(colour),
+                RowIndex::ZERO,
+            ));
+        }
+        let mut segment = delta.begin_segment(header(index));
+        segment.push(&quads);
+        segment.finish();
+    };
+    let mut inner = vec![0usize; CELLS];
+    let first = full_by(CELLS, |delta, index| write(delta, index, 0, false));
+    let mut pair = Pair::split(&shared, config(), &first, 8);
+    let mut rng = Rng(0x510e_527f_ade6_82d1);
+    let mut delta = FrameDelta::new();
+    let mut patched = 0u32;
+    for frame in 1..=122u32 {
+        delta.reset();
+        let mut written = Vec::new();
+        if frame == 1 {
+            inner[0] = 1;
+            written.push(0);
+        } else if frame == 2 {
+            written.push(HELD);
+        } else {
+            for _ in 0..=rng.below(4) {
+                let index = HELD - 12 + rng.below(25) as usize;
+                if !written.contains(&index) {
+                    // Another count: each frame moves records.
+                    inner[index] = (inner[index] + 1 + rng.below(3) as usize) % 4;
+                    written.push(index);
+                }
+            }
+        }
+        for &index in &written {
+            write(&mut delta, index, inner[index], frame > 1 && index == HELD);
+        }
+        let what = format!("frame {frame}");
+        let report = pair.frame(&shared, &delta, &what);
+        if frame == 1 {
+            assert!(
+                report.lists_built && report.draws == 1 && report.full_draws == 0,
+                "{what}: one slim draw; {report:?}"
+            );
+            continue;
+        }
+        assert!(
+            report.lists_patched != report.lists_built,
+            "{what}: patched or built; {report:?}"
+        );
+        patched += u32::from(report.lists_patched);
+        assert!(
+            report.draws == 3 && report.full_draws == 1,
+            "{what}: cell {HELD}'s piece full; {report:?}"
+        );
+    }
+    eprintln!("held: {patched} of 121 frames patched");
+    assert!(patched >= 100, "{patched} of 121 frames patched");
 }
 
 /// Grid cell `index`'s box.
