@@ -15,7 +15,10 @@
 //! removed) when it carries [`EMITTER_LOOP`], set only by
 //! [`EmitterRec::looping`]. A zero life without that bit has already
 //! expired: a computed life that rounds to 0 ms draws nothing and wakes
-//! nothing, instead of turning into a loop.
+//! nothing, instead of turning into a loop. A loop has no life, so the 16
+//! bits that hold a one-shot's life hold a loop's cycle period in
+//! milliseconds instead ([`EmitterRec::with_ambient_period_s`]), for both
+//! kinds.
 //!
 //! Colours are strictly **palette slot `u16` references** (no literal colour
 //! constructor and no `LIT0`/`LIT1` flags), so theme and palette switches
@@ -36,13 +39,19 @@ pub const MAX_BURST_PARTICLES: u16 = 64;
 /// ([`EmitterRec::looping`]).
 pub const MIN_AMBIENT_PERIOD_S: f32 = 0.05;
 
+/// [`MIN_AMBIENT_PERIOD_S`] in milliseconds, the unit a loop's period is
+/// stored in ([`EmitterRec::timing`] bits 0..16).
+pub const MIN_AMBIENT_PERIOD_MS: u16 = 50;
+
 /// Default cycle period (in seconds) for ambient looping emitters
 /// ([`EmitterRec::looping`]).
 pub const DEFAULT_AMBIENT_PERIOD_S: f32 = 1.0;
 
 /// Bit 23 of [`EmitterRec::timing`]: the record is an ambient loop.
 ///
-/// Set with `life_ms == 0` by [`EmitterRec::looping`]. It lives in `timing`,
+/// Set by [`EmitterRec::looping`], which clears the life: with the bit,
+/// `timing` bits 0..16 are the loop's period in milliseconds (`0`: the
+/// default [`DEFAULT_AMBIENT_PERIOD_S`]), never a life. It lives in `timing`,
 /// not `flags`: every bit of an emitter's `flags` is taken (kind 8-9, blend
 /// 10, shape 11, fade 12-13, ease 14-15, a palette slot of a 65,536-slot
 /// palette 16-31), while the particle count needs 7 of its byte (`0..=64`).
@@ -206,9 +215,9 @@ pub struct RingSpec {
 /// | 0 | `anchor` | `[x, y]` origin in row-local units |
 /// | 8 | `start_ns` | `u64` start timestamp in ns, split `[lo, hi]` |
 /// | 16 | `p0` | Burst: `[speed_min, speed_max, cone_angle, cone_spread]`; Ring: `[from_r, to_r, width_start, width_end]` |
-/// | 32 | `p1` | Burst: `[gravity, drag, size_start, size_end]`; Ring: `[ambient_period_s, 0, 0, 0]` |
+/// | 32 | `p1` | Burst: `[gravity, drag, size_start, size_end]`; Ring: `[0, 0, 0, 0]` |
 /// | 48 | `seed` | Burst PRNG seed (0 for Ring) |
-/// | 52 | `timing` | bits 0..16 `life_ms`, 16..23 `count`, 23 [`EMITTER_LOOP`], 24..32 `alpha` (255 = 1.0) |
+/// | 52 | `timing` | bits 0..16 `life_ms` (one-shot) or the period in ms (loop: 0 is 1 s), 16..23 `count`, 23 [`EMITTER_LOOP`], 24..32 `alpha` (255 = 1.0) |
 /// | 56 | `row` | resolved property row index |
 /// | 60 | `flags` | common bits (never `LIT0`/`LIT1`), kind/blend/shape/curves (8..16), `palette_slot` (16..32) |
 #[repr(C, align(16))]
@@ -220,12 +229,13 @@ pub struct EmitterRec {
     pub start_ns: [u32; 2],
     /// Primary geometry parameters (`Burst` speed+cone or `Ring` radii+width).
     pub p0: [f32; 4],
-    /// Secondary dynamics/sizing parameters (`Burst` gravity+drag+size or `Ring` loop period).
+    /// Secondary dynamics/sizing parameters (`Burst` gravity+drag+size;
+    /// unused by `Ring`).
     pub p1: [f32; 4],
     /// Deterministic PRNG seed (`Burst`).
     pub seed: u32,
     /// Packed `life_ms | (count << 16) | loop << 23 | (alpha << 24)`
-    /// ([`EMITTER_LOOP`]).
+    /// ([`EMITTER_LOOP`]); a loop's bits 0..16 are its period in ms.
     pub timing: u32,
     /// Resolved property row index.
     pub row: u32,
@@ -283,7 +293,7 @@ impl EmitterRec {
             anchor: spec.anchor,
             start_ns: [spec.start_ns as u32, (spec.start_ns >> 32) as u32],
             p0: [spec.from_r, spec.to_r, spec.width[0], spec.width[1]],
-            p1: [DEFAULT_AMBIENT_PERIOD_S, 0.0, 0.0, 0.0],
+            p1: [0.0; 4],
             seed: 0,
             timing: (spec.life_ms as u32) | (1u32 << 16) | (0xFF << 24),
             row: spec.row.get(),
@@ -299,10 +309,10 @@ impl EmitterRec {
 
     /// Make this an ambient loop: it cycles for ever (until its segment is
     /// removed) instead of ending after `life_ms`. Sets [`EMITTER_LOOP`] and
-    /// clears `life_ms`. A [`EmitterKind::Ring`] cycles every
-    /// [`Self::with_ambient_period_s`] (default [`DEFAULT_AMBIENT_PERIOD_S`]);
-    /// a [`EmitterKind::Burst`] every [`DEFAULT_AMBIENT_PERIOD_S`], each
-    /// particle at its own phase.
+    /// clears `life_ms`, whose bits then hold the loop's period: it cycles
+    /// every [`Self::with_ambient_period_s`] (default
+    /// [`DEFAULT_AMBIENT_PERIOD_S`]), a [`EmitterKind::Burst`]'s particles
+    /// each at its own phase.
     ///
     /// This is the only way to loop: `life_ms == 0` without the bit has
     /// already expired, so a life computed as `(secs * 1000.0) as u16` that
@@ -314,25 +324,37 @@ impl EmitterRec {
     }
 
     /// Whether this is an ambient loop ([`Self::looping`]): [`EMITTER_LOOP`]
-    /// set and `life_ms == 0`. A record with the bit and a finite life (only
-    /// a hand-built one) is a one-shot: a finite life always ends.
+    /// set. The bit alone decides: a loop's low 16 `timing` bits are its
+    /// period, never a life.
     pub const fn is_looping(&self) -> bool {
-        self.timing & EMITTER_LOOP != 0 && self.life_ms() == 0
+        self.timing & EMITTER_LOOP != 0
     }
 
-    /// Set the cycle period (seconds) of a [`EmitterKind::Ring`] made a loop
-    /// with [`Self::looping`]. Clamped to `>=` [`MIN_AMBIENT_PERIOD_S`]
-    /// (`0.05 s`).
+    /// Set the cycle period (seconds) of a loop made with [`Self::looping`]
+    /// (call it after [`Self::looping`]; a one-shot has no period and is
+    /// left as it is). Stored in whole milliseconds, clamped to
+    /// [`MIN_AMBIENT_PERIOD_S`] (`0.05 s`) .. 65.535 s; `INFINITY` keeps the
+    /// default [`DEFAULT_AMBIENT_PERIOD_S`].
+    #[must_use]
     pub const fn with_ambient_period_s(mut self, period_s: f32) -> Self {
-        if matches!(self.kind(), Some(EmitterKind::Ring)) {
-            self.p1[0] = if period_s >= MIN_AMBIENT_PERIOD_S && period_s < f32::INFINITY {
-                period_s
-            } else if period_s == f32::INFINITY {
-                DEFAULT_AMBIENT_PERIOD_S
-            } else {
-                MIN_AMBIENT_PERIOD_S
-            };
+        if !self.is_looping() {
+            return self;
         }
+        let ms = if period_s == f32::INFINITY {
+            0
+        } else if period_s >= 65.535 {
+            u16::MAX
+        } else if period_s >= MIN_AMBIENT_PERIOD_S {
+            let ms = (period_s * 1000.0 + 0.5) as u16;
+            if ms < MIN_AMBIENT_PERIOD_MS {
+                MIN_AMBIENT_PERIOD_MS
+            } else {
+                ms
+            }
+        } else {
+            MIN_AMBIENT_PERIOD_MS
+        };
+        self.timing = (self.timing & !0xFFFF) | ms as u32;
         self
     }
 
@@ -403,7 +425,11 @@ impl EmitterRec {
     /// Lifetime in milliseconds (`0` for a loop, or a record that has
     /// already expired).
     pub const fn life_ms(&self) -> u16 {
-        (self.timing & 0xFFFF) as u16
+        if self.is_looping() {
+            0
+        } else {
+            (self.timing & 0xFFFF) as u16
+        }
     }
 
     /// Lifetime in nanoseconds: `None` for a loop ([`Self::is_looping`]),
@@ -440,15 +466,15 @@ impl EmitterRec {
         }
     }
 
-    /// Loop period in seconds of a loop ([`Self::is_looping`]).
+    /// Loop period in seconds of a loop ([`Self::is_looping`]): its stored
+    /// milliseconds, or [`DEFAULT_AMBIENT_PERIOD_S`] when none was set (and
+    /// for a one-shot).
     pub const fn ambient_period_s(&self) -> f32 {
-        match self.kind() {
-            Some(EmitterKind::Ring)
-                if self.p1[0] >= MIN_AMBIENT_PERIOD_S && self.p1[0] < f32::INFINITY =>
-            {
-                self.p1[0]
-            }
-            _ => DEFAULT_AMBIENT_PERIOD_S,
+        let ms = self.timing & 0xFFFF;
+        if self.is_looping() && ms >= MIN_AMBIENT_PERIOD_MS as u32 {
+            ms as f32 / 1000.0
+        } else {
+            DEFAULT_AMBIENT_PERIOD_S
         }
     }
 
@@ -842,16 +868,100 @@ mod tests {
         assert!(looped.is_drawing_at(start));
         assert!(looped.loop_step_ns(1.0) > 0 && looped.loop_step_ns(1.0) < u64::MAX);
 
-        // A hand-built record with the bit and a finite life is a one-shot.
+        // The bit alone loops: a loop's low 16 bits are its period, never
+        // a life, so a record with the bit set by hand over a life cycles
+        // with that many milliseconds.
         let mut odd = EmitterRec::burst(BurstSpec {
             life_ms: 200,
             ..spec
         });
         odd.timing |= EMITTER_LOOP;
-        assert!(!odd.is_looping());
-        assert_eq!(odd.life_ns(), Some(200_000_000));
-        assert!(odd.is_expired_at(start + 200_000_000));
+        assert!(odd.is_looping());
+        assert_eq!(odd.life_ms(), 0);
+        assert_eq!(odd.life_ns(), None);
+        assert_eq!(odd.ambient_period_s(), 0.2);
+        assert!(!odd.is_expired_at(u64::MAX));
         assert_eq!(odd.count(), 64);
+    }
+
+    /// Review S2 (WFX2): a burst loop carries its own period, in the bits a
+    /// one-shot's life uses, so two drifts that differ only in period differ
+    /// on the GPU and in their pacing.
+    #[test]
+    fn a_loop_carries_its_period_in_milliseconds_for_both_kinds() {
+        let burst = EmitterRec::burst(BurstSpec {
+            anchor: [10.0, 10.0],
+            count: 16,
+            speed: [10.0, 20.0],
+            cone: [0.0, 1.0],
+            gravity: 4.0,
+            drag: 1.0,
+            size: [4.0, 2.0],
+            fade: EmitterCurve::Linear,
+            seed: 7,
+            palette_slot: 3,
+            blend: EmitterBlend::Add,
+            shape: EmitterShape::Disc,
+            start_ns: 0,
+            life_ms: 0,
+            row: RowIndex::ZERO,
+        })
+        .looping();
+        assert_eq!(burst.ambient_period_s(), DEFAULT_AMBIENT_PERIOD_S);
+        let slow = burst.with_ambient_period_s(2.4);
+        let fast = burst.with_ambient_period_s(1.6);
+        assert_ne!(slow, fast, "two periods give two records");
+        assert_eq!(slow.ambient_period_s(), 2.4);
+        assert_eq!(fast.ambient_period_s(), 1.6);
+        assert!(slow.is_looping() && slow.life_ms() == 0 && slow.life_ns().is_none());
+        assert_eq!(slow.count(), 16, "the period leaves the count");
+        assert_eq!(slow.alpha(), 255, "and the alpha");
+        assert!(
+            slow.loop_step_ns(1.0) > fast.loop_step_ns(1.0),
+            "the slower loop wakes less often"
+        );
+
+        // Clamps: below the floor, past 16 bits, and the default.
+        assert_eq!(
+            burst.with_ambient_period_s(0.001).ambient_period_s(),
+            MIN_AMBIENT_PERIOD_S
+        );
+        assert_eq!(
+            burst.with_ambient_period_s(f32::NAN).ambient_period_s(),
+            MIN_AMBIENT_PERIOD_S
+        );
+        assert_eq!(
+            burst.with_ambient_period_s(1.0e6).ambient_period_s(),
+            65.535
+        );
+        assert_eq!(
+            slow.with_ambient_period_s(f32::INFINITY).ambient_period_s(),
+            DEFAULT_AMBIENT_PERIOD_S
+        );
+
+        // A one-shot has no period: the call leaves its life.
+        let shot = EmitterRec::burst(BurstSpec {
+            life_ms: 300,
+            ..BurstSpec {
+                anchor: [0.0, 0.0],
+                count: 4,
+                speed: [1.0, 2.0],
+                cone: [0.0, 1.0],
+                gravity: 0.0,
+                drag: 0.0,
+                size: [2.0, 2.0],
+                fade: EmitterCurve::Linear,
+                seed: 1,
+                palette_slot: 1,
+                blend: EmitterBlend::Over,
+                shape: EmitterShape::Disc,
+                start_ns: 0,
+                life_ms: 0,
+                row: RowIndex::ZERO,
+            }
+        });
+        assert_eq!(shot.with_ambient_period_s(2.0), shot);
+        assert_eq!(shot.life_ms(), 300);
     }
 
     #[test]

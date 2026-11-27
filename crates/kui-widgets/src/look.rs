@@ -41,7 +41,9 @@ impl Mute {
     pub const EFFECTS: Self = Self(1 << 0);
     /// Mute ambient loops (pulses, drifts).
     pub const AMBIENT: Self = Self(1 << 1);
-    /// Mute chassis motion transitions.
+    /// `Still` for the subtree (design §4.3): chassis transitions flip at
+    /// once, cue effects are skipped and ambient is at rest, as under a
+    /// still feel ([`crate::Feel::still`]).
     pub const MOTION: Self = Self(1 << 2);
     /// Mute effects, ambient loops, and motion.
     pub const ALL: Self = Self(Self::EFFECTS.0 | Self::AMBIENT.0 | Self::MOTION.0);
@@ -130,11 +132,9 @@ kui_core::state! {
         layouts: Box<[Local<LayoutRef>]>,
         /// Scrollbar track/thumb geometry metrics for this feel.
         scroll: Local<ScrollMetrics>,
-        /// Generation bumped only when a feel switch changes any part's
-        /// ambient effect table (§3.5). Read in `Props` exclusively by
-        /// controls that hold a theme-inherited ambient effect.
-        ambient_gen: Local<u32>,
-        /// The feel it holds now: no phase reads it.
+        /// The feel it holds now. `Props` reads it untracked for its
+        /// effects ([`Look::props_feel`]); [`Scope::hold`]'s full `Props`
+        /// pass on an ambient change covers that read.
         held_feel: Untracked<&'static Feel>,
     }
 }
@@ -168,13 +168,6 @@ impl Scope {
         *rd.local(&self.scroll)
     }
 
-    /// Ambient-effect generation counter for this scope, read in `Props`
-    /// exclusively by controls whose resolved effect set inherits an
-    /// [`crate::fx::Ambient`] entry from the theme scope (§3.5).
-    pub fn ambient_generation<'f, L: Lane>(&'f self, rd: &Rd<'f, L>) -> u32 {
-        *rd.local(&self.ambient_gen)
-    }
-
     /// The feel it holds, read outside the phases.
     #[must_use]
     pub fn feel(&self, lease: &Lease<'_>) -> &'static Feel {
@@ -196,7 +189,6 @@ impl Scope {
                 .map(|&part| cx.local(LayoutRef(feel.recipe(part, Finish::Neutral).layout)))
                 .collect(),
             scroll: cx.local(feel.scroll_metrics()),
-            ambient_gen: cx.local(0),
             held_feel: Untracked::new(feel),
         }
     }
@@ -204,8 +196,15 @@ impl Scope {
     /// Hold `feel`: write only the cells whose recipe or layout is another
     /// ([`RecipeRef`], [`LayoutRef`]), each write marking its readers in
     /// the lanes they read it in, so Paint re-runs on the readers of a
-    /// changed recipe and Measure on those of a changed layout alone. Bumps
-    /// `ambient_gen` only when the ambient effect table differs (§3.5).
+    /// changed recipe and Measure on those of a changed layout alone. When
+    /// the ambient effect table differs (§3.5), asks the next frame for one
+    /// full `Props` pass ([`Marks::request_props_pass`]): each control's
+    /// `Props` reads the held feel untracked, so a control that gains,
+    /// changes or loses an ambient effect starts, moves or retires it in
+    /// that frame (review B1). A pass, not an edge per control: it costs
+    /// about 1 % more on the switch frame of a 2,000-key scope
+    /// (`widgets/feel_ambient_switch_2k`), where an edge would cost every
+    /// steady `Props` run (`widgets/release_ease_1k`, +1.3 %).
     pub(crate) fn hold(&mut self, marks: &mut Marks, feel: &'static Feel) {
         let prev = *self.held_feel.get_mut();
         if std::ptr::eq(prev, feel) {
@@ -220,7 +219,7 @@ impl Scope {
         }
         self.scroll.set(marks, feel.scroll_metrics());
         if !prev.same_ambient(feel) {
-            self.ambient_gen.edit(marks, |g| *g = g.wrapping_add(1));
+            marks.request_props_pass();
         }
         *self.held_feel.get_mut() = feel;
     }
@@ -459,21 +458,13 @@ impl Look {
         }
     }
 
-    /// Read the scope's ambient generation cell in `Props` (zero cell reads for
-    /// [`Self::sealed`] or [`Self::BARE`]).
+    /// The feel a control's `Props` resolves its effects in, read untracked
+    /// on every run, never cached from an earlier one (review B1): one
+    /// state lookup and no edge. A feel switch that changes any part's
+    /// ambient table asks a full `Props` pass ([`Scope::hold`]), which
+    /// covers the read; a cue-only switch re-runs nothing.
     #[inline]
-    pub(crate) fn ambient_gen(self, rd: &Rd<'_, kui_core::phase::lane::Props>) -> u32 {
-        match self.source {
-            Source::Scope { id, .. } => rd.state(id).ambient_generation(rd),
-            Source::Sealed { .. } | Source::Bare { .. } => 0,
-        }
-    }
-
-    /// Read the active feel untracked from `Props` (for `cue_on` overlay-band
-    /// effects), recording zero cell dependencies so an effects-only feel
-    /// switch never dirties `Props`.
-    #[inline]
-    pub(crate) fn try_feel_in_props(
+    pub(crate) fn props_feel(
         self,
         rd: &Rd<'_, kui_core::phase::lane::Props>,
         cx: &kui_core::phase::PropsCx<'_>,

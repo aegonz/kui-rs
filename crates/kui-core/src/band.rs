@@ -130,6 +130,20 @@ fn conservative_loop_step(rec: &EmitterRec, scale: f32) -> Option<Duration> {
     }
 }
 
+/// Whether loop `new` differs from `old` at most in its anchor, its
+/// palette slot and its start (which core owns): the same emitter moved
+/// or recoloured, which [`BandTable::play`] updates in place.
+fn moved_only(old: &EmitterRec, new: &EmitterRec) -> bool {
+    let bits = |p: [f32; 4]| p.map(f32::to_bits);
+    let place = kui_records::flags::EMITTER_PALETTE_MASK;
+    bits(old.p0) == bits(new.p0)
+        && bits(old.p1) == bits(new.p1)
+        && old.seed == new.seed
+        && old.timing == new.timing
+        && old.row == new.row
+        && old.flags & !place == new.flags & !place
+}
+
 /// Single swappable overlay-band loop-pacing policy function (mirroring
 /// `loop_next_wake_policy` in `anim.rs`): given a looping emitter's
 /// conservative perceptual step and the planned time `last_drawn_at`, returns
@@ -587,6 +601,9 @@ impl BandTable {
         occluded: bool,
     ) -> BandPlay {
         let old = self.entries[idx];
+        if old.is_ambient && is_ambient && old.stamped && moved_only(&old.rec, &rec) {
+            return self.move_loop(idx, rec, motion_mode, occluded);
+        }
         let candidate_particles = self.live_particles - old.particles + particles;
         if candidate_particles > MAX_WINDOW_PARTICLES {
             self.skipped_over_budget += 1;
@@ -625,6 +642,31 @@ impl BandTable {
         self.recompute_caches();
         self.debug_assert_invariants();
         BandPlay::Accepted { is_ambient }
+    }
+
+    /// Update the stamped loop at `idx` in place to `rec`, which differs
+    /// from it only in its anchor or palette slot ([`moved_only`]): a
+    /// resized control's drift, or one recoloured through another block.
+    /// The loop keeps its start, so its phase goes on (review S3: a
+    /// replace would restart it at age 0, and a live resize would hold it
+    /// there).
+    fn move_loop(
+        &mut self,
+        idx: usize,
+        mut rec: EmitterRec,
+        motion_mode: MotionMode,
+        occluded: bool,
+    ) -> BandPlay {
+        let entry = &mut self.entries[idx];
+        rec.set_start_time_ns(entry.rec.start_time_ns());
+        if entry.rec != rec {
+            entry.rec = rec;
+            if !occluded && (motion_mode == MotionMode::Full || self.published_ambient_visible) {
+                self.dirty = true;
+            }
+        }
+        self.debug_assert_invariants();
+        BandPlay::Accepted { is_ambient: true }
     }
 
     fn evict_and_insert_oneshot(

@@ -650,8 +650,8 @@ impl Feel {
         self.fx[part as usize][finish as usize].ambient_effect()
     }
 
-    /// Whether [`Self::still`] cleared transitions and ambient effects on this
-    /// feel.
+    /// Whether [`Self::still`] cleared transitions, cue effects and ambient
+    /// effects on this feel.
     #[must_use]
     pub const fn is_still(&self) -> bool {
         self.still
@@ -758,8 +758,9 @@ impl Feel {
         self
     }
 
-    /// This feel with all chassis transitions and ambient effects disabled
-    /// (§6.2), guaranteeing [`Self::idles`] is `true`.
+    /// This feel with all chassis transitions, cue effects and ambient effects
+    /// disabled (§4.3 `Still`, §6.2): states flip at once, cue effects are
+    /// skipped and ambient is at rest, guaranteeing [`Self::idles`] is `true`.
     #[must_use]
     pub const fn still(mut self) -> Self {
         self.still = true;

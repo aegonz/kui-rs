@@ -20,8 +20,8 @@ use kui_records::{PropId, RowIndex, RowKind, RowLocal};
 use crate::button::{Interaction, Response};
 use crate::feel::{Feel, Finish, Motion, Part, Press, Recipe, State, Sweep, Transition, fidelity};
 use crate::fx::{
-    AMBIENT_DRIFT_SLOT, Ambient, AmbientKind, Emitter, FxOverride, build_ambient_drift_rec,
-    emitter_seed, palette_slot,
+    AMBIENT_DRIFT_SLOT, AmbientKind, FxOverride, build_ambient_drift_rec, emitter_seed,
+    palette_slot,
 };
 use crate::look::{Look, Mute};
 
@@ -207,9 +207,7 @@ impl BitOrAssign<Cue> for Cues {
 
 const FLAG_UNINITIALIZED: u8 = 1 << 0;
 const FLAG_FEEL_STILL: u8 = 1 << 1;
-const FLAG_FEEL_HAS_AMBIENT: u8 = 1 << 2;
-const FLAG_HAS_DRIFT: u8 = 1 << 3;
-const AMBIENT_SYNC_MASK: u8 = FLAG_UNINITIALIZED | FLAG_FEEL_HAS_AMBIENT | FLAG_HAS_DRIFT;
+const FLAG_HAS_DRIFT: u8 = 1 << 2;
 
 /// Per-control transient chassis motion state owned by a control body.
 ///
@@ -269,13 +267,17 @@ impl ChassisMotion {
         (self.ambient_flags & FLAG_HAS_DRIFT) != 0
     }
 
-    /// Single-byte fast-path gate for [`Self::sync_ambient_cold`]: `false` on
-    /// steady frames under idle feels with no live drift so release-ease
-    /// `Props` loops tail-call [`Self::write_props`] with zero stack frame and
-    /// zero `Scope` lookups.
+    /// Whether this `Props` run takes [`Self::sync_ambient_cold`] under
+    /// `feel`, which the run read untracked (review B1: never a flag cached
+    /// from an earlier feel): the first run, a live drift (to retire or move
+    /// it), or a feel that declares any ambient effect. Also refreshes the
+    /// still flag from `feel`. Under an idle feel with no drift it is false,
+    /// so a release ease goes straight to [`Self::write_props`].
     #[inline]
-    pub(crate) const fn needs_ambient_check(&self) -> bool {
-        (self.ambient_flags & AMBIENT_SYNC_MASK) != 0
+    pub(crate) fn needs_ambient_sync(&mut self, feel: Option<&Feel>) -> bool {
+        self.set_feel_still(feel);
+        (self.ambient_flags & (FLAG_UNINITIALIZED | FLAG_HAS_DRIFT)) != 0
+            || feel.is_some_and(|f| !f.idles())
     }
 
     #[inline]
@@ -289,16 +291,11 @@ impl ChassisMotion {
     }
 
     #[inline]
-    fn set_feel_flags(&mut self, feel: Option<&Feel>) {
+    fn set_feel_still(&mut self, feel: Option<&Feel>) {
         if feel.is_some_and(Feel::is_still) {
             self.ambient_flags |= FLAG_FEEL_STILL;
         } else {
             self.ambient_flags &= !FLAG_FEEL_STILL;
-        }
-        if feel.is_some_and(|f| !f.idles()) {
-            self.ambient_flags |= FLAG_FEEL_HAS_AMBIENT;
-        } else {
-            self.ambient_flags &= !FLAG_FEEL_HAS_AMBIENT;
         }
     }
 
@@ -340,9 +337,15 @@ impl ChassisMotion {
     }
 
     /// Record the node's current logical size from `Paint` (used by `Props` to
-    /// centre `press.scale` about `(width / 2, height / 2)`).
+    /// centre `press.scale` about `(width / 2, height / 2)` and to anchor a
+    /// drift). A live drift whose size changed asks for this node's `Props`
+    /// (review S3: a resize re-runs Measure and Paint, not Props), which
+    /// moves the drift in place; with no drift this is one bit test.
     #[inline]
-    pub(crate) const fn note_size(&mut self, size: Size) {
+    pub(crate) fn note_size(&mut self, cx: &mut PaintCx<'_>, size: Size) {
+        if self.has_ambient_active() && size != self.size {
+            cx.request_props();
+        }
         self.size = size;
     }
 
@@ -465,108 +468,85 @@ impl ChassisMotion {
         self.ambient_flags &= !FLAG_UNINITIALIZED;
     }
 
-    /// Cold ambient effect synchronizer (`WFX2`, §3.5, §5):
-    /// - Refreshes cached `feel_still` / `feel_has_ambient` flags from the
-    ///   untracked `feel` read by the caller (so `&Rd` never escapes an
-    ///   `#[inline(never)]` boundary and hot release-ease `Bound::props` frames
-    ///   SROA-eliminate the temporary `Rd` copy completely).
-    /// - Returns `true` ONLY when the active binding is inherited from the
-    ///   theme scope so the caller subscribes to `Scope::ambient_gen` (zero
-    ///   cell edges for non-ambient, `.fx(...)`, or [`Look::sealed`] controls).
-    /// - Starts/restarts state-bound [`AmbientKind::Drift`] overlay-band
-    ///   emitters (`life_ms == 0`, core-stamped `start_ns: 0`), honoring
-    ///   `fidelity::EFFECTS` and `Mute::EFFECTS | Mute::AMBIENT`. Occlusion,
-    ///   out-of-view culling, `MotionMode::{Calm, Off}`, and opt-in idle
-    ///   timeout pausing are enforced by `kui-core`'s band table so flips
-    ///   hide/resume cleanly without widget cell edges.
-    /// - Keeps [`AmbientKind::Pulse`] gated off while `!fidelity::AMBIENT_PULSES`
+    /// Cold ambient effect synchronizer (`WFX2`, §3.5, §5), run by a
+    /// control's `Props` when [`Self::needs_ambient_sync`] says so, with the
+    /// feel that run read untracked:
+    /// - starts, moves or retires the state-bound [`AmbientKind::Drift`]
+    ///   overlay-band loop (core stamps its start; a replay that moves only
+    ///   its anchor or palette slot keeps its phase);
+    /// - puts ambient at rest under `fidelity::EFFECTS`, `Mute::EFFECTS`,
+    ///   `Mute::AMBIENT`, `Mute::MOTION` and a still feel (design §4.3).
+    ///   Occlusion, out-of-view culling, `MotionMode::{Calm, Off}` and the
+    ///   opt-in idle timeout are the core band's;
+    /// - skips a drift with no origin row or palette slot, and retires the
+    ///   old drift when the band refuses its replacement (review M7);
+    /// - keeps [`AmbientKind::Pulse`] off while `!fidelity::AMBIENT_PULSES`
     ///   (`w-design` ruling 10 until R5 dirty-subtree row resolve).
     #[cold]
     #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn sync_ambient_cold(
         &mut self,
         cx: &mut PropsCx<'_>,
-        look: Look,
+        target: ControlTarget,
         feel: Option<&'static Feel>,
-        part: Part,
-        finish: Finish,
         fx: FxOverride,
         state: State,
         focused: bool,
-    ) -> bool {
-        self.set_feel_flags(feel);
-        if (self.ambient_flags & (FLAG_HAS_DRIFT | FLAG_FEEL_HAS_AMBIENT)) == 0
-            && !fx.has_own_ambient()
-        {
-            return false;
-        }
-
-        let resolved = fx.resolve_ambient(feel, part, finish);
-        let theme_inherited = !matches!(fx, FxOverride::Replace(_)) && !fx.has_own_ambient();
-        let subscribe = resolved.is_some() && theme_inherited;
-
-        let ambient_allowed =
-            fidelity::EFFECTS && !look.muted().intersects(Mute::EFFECTS | Mute::AMBIENT);
-        let active = resolved.filter(|amb| ambient_allowed && amb.when.matches(state, focused));
-
-        match active {
-            Some(
-                amb @ Ambient {
-                    kind:
-                        AmbientKind::Drift {
-                            emitter,
-                            period_ms,
-                            anchor,
-                            ..
-                        },
-                    ..
-                },
-            ) => {
-                let slot_token = match *emitter {
-                    Emitter::Burst { token, .. } | Emitter::Ring { token, .. } => token,
-                };
-                let slot = palette_slot(look, slot_token).unwrap_or(0);
-                let key = (
-                    std::ptr::from_ref(amb) as usize,
-                    [self.size.width.to_bits(), self.size.height.to_bits()],
-                    slot,
-                );
-                if self.ambient_drift != Some(key) || !cx.has_band(AMBIENT_DRIFT_SLOT) {
-                    let row = cx
-                        .origin_row()
-                        .and_then(|p| RowIndex::new(p.index()).ok())
-                        .unwrap_or(RowIndex::ZERO);
-                    let seed = emitter_seed(cx.node(), AMBIENT_DRIFT_SLOT, 0);
-                    if let Some(rec) = build_ambient_drift_rec(
-                        emitter, *period_ms, *anchor, look, self.size, row, 0, seed,
-                    ) && cx.play_band(AMBIENT_DRIFT_SLOT, rec)
-                    {
-                        self.ambient_drift = Some(key);
-                        self.ambient_flags |= FLAG_HAS_DRIFT;
-                    }
-                }
-            }
-            Some(Ambient {
-                kind: AmbientKind::Pulse { .. },
-                ..
-            }) => {
+    ) {
+        let look = target.look;
+        let allowed = fidelity::EFFECTS
+            && !look
+                .muted()
+                .intersects(Mute::EFFECTS | Mute::AMBIENT | Mute::MOTION)
+            && !feel.is_some_and(Feel::is_still);
+        let active = fx
+            .resolve_ambient(feel, target.part, target.finish)
+            .filter(|amb| allowed && amb.when.matches(state, focused));
+        let Some(amb) = active else {
+            self.retire_drift(cx);
+            return;
+        };
+        let emitter = match &amb.kind {
+            AmbientKind::Drift { emitter, .. } => emitter,
+            AmbientKind::Pulse { .. } => {
                 // `AmbientKind::Pulse` stays gated off until R5 dirty-subtree
                 // row resolve (`w-design` ruling 10, `fidelity::AMBIENT_PULSES`).
                 const { assert!(!fidelity::AMBIENT_PULSES) };
-                if self.ambient_drift.take().is_some() {
-                    self.ambient_flags &= !FLAG_HAS_DRIFT;
-                    cx.retire_band(AMBIENT_DRIFT_SLOT);
-                }
+                self.retire_drift(cx);
+                return;
             }
-            None => {
-                if self.ambient_drift.take().is_some() {
-                    self.ambient_flags &= !FLAG_HAS_DRIFT;
-                    cx.retire_band(AMBIENT_DRIFT_SLOT);
-                }
-            }
+        };
+        let (Some(slot), Some(row)) = (
+            palette_slot(look, emitter.token()),
+            cx.origin_row().and_then(|p| RowIndex::new(p.index()).ok()),
+        ) else {
+            self.retire_drift(cx);
+            return;
+        };
+        let key = (
+            std::ptr::from_ref(amb) as usize,
+            [self.size.width.to_bits(), self.size.height.to_bits()],
+            slot,
+        );
+        if self.ambient_drift == Some(key) && cx.has_band(AMBIENT_DRIFT_SLOT) {
+            return;
         }
-        subscribe
+        let seed = emitter_seed(cx.node(), AMBIENT_DRIFT_SLOT, 0);
+        match build_ambient_drift_rec(amb, look, self.size, row, seed) {
+            Some(rec) if cx.play_band(AMBIENT_DRIFT_SLOT, rec) => {
+                self.ambient_drift = Some(key);
+                self.ambient_flags |= FLAG_HAS_DRIFT;
+            }
+            _ => self.retire_drift(cx),
+        }
+    }
+
+    /// Retire the live drift, if any.
+    fn retire_drift(&mut self, cx: &mut PropsCx<'_>) {
+        if self.ambient_drift.take().is_some() {
+            self.ambient_flags &= !FLAG_HAS_DRIFT;
+            cx.retire_band(AMBIENT_DRIFT_SLOT);
+        }
     }
 }
 
@@ -657,7 +637,7 @@ pub(crate) fn react_with(
         (feel, recipe, ring)
     };
 
-    motion.set_feel_flags(feel);
+    motion.set_feel_still(feel);
     let feel_still = motion.feel_still();
     let motion_allowed = target.enabled
         && fidelity::MOTION
@@ -764,12 +744,18 @@ const fn event_pointer(event: &Event<'_>) -> Option<Point> {
 }
 
 /// Cold overlay-band cue playback: resolves each raised cue untracked through
-/// `.fx` / `.fx_also` / theme `Feel`, enforces `fidelity::EFFECTS`,
-/// `Mute::EFFECTS`, and `MotionMode::Off` (including inside `Look::sealed`),
+/// `.fx` / `.fx_also` / theme `Feel`, skips every effect under
+/// `fidelity::EFFECTS`, `Mute::EFFECTS`, `Mute::MOTION`, a still feel
+/// (design §4.3) and `MotionMode::Off` (including inside `Look::sealed`),
 /// and emits closed-form records on `(node, slot)` with core-stamped starts.
+/// A node with no origin row plays nothing (it would draw at the window's
+/// origin).
 #[cold]
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the event's values react_with already holds, passed once to this cold path"
+)]
 fn play_cue_effects(
     cx: &mut EventCx<'_>,
     node: kui_core::node::NodeId,
@@ -781,44 +767,54 @@ fn play_cue_effects(
     cues: Cues,
     fx_salt: &mut u64,
 ) {
-    if !fidelity::EFFECTS
-        || target.look.muted().contains(Mute::EFFECTS)
-        || cx.lease().motion_mode() == MotionMode::Off
-    {
+    if !effects_play(target.look, feel) || cx.lease().motion_mode() == MotionMode::Off {
         return;
     }
-
-    let mut cached_row: Option<RowIndex> = None;
-    for cue in Cue::ALL {
-        if !cues.contains(cue) {
-            continue;
-        }
+    let mut row: Option<RowIndex> = None;
+    let mut bits = cues.bits();
+    while bits != 0 {
+        let cue = Cue::ALL[bits.trailing_zeros() as usize];
+        bits &= bits - 1;
         let Some(recipe) = fx.resolve(feel, target.part, target.finish, cue) else {
             continue;
         };
-        let row = *cached_row.get_or_insert_with(|| {
-            cx.lease()
-                .origin_row(node)
-                .and_then(|p| RowIndex::new(p.index()).ok())
-                .unwrap_or(RowIndex::ZERO)
-        });
+        let row = match row {
+            Some(row) => row,
+            None => {
+                let Some(found) = cx
+                    .lease()
+                    .origin_row(node)
+                    .and_then(|p| RowIndex::new(p.index()).ok())
+                else {
+                    return;
+                };
+                *row.insert(found)
+            }
+        };
         *fx_salt = fx_salt.wrapping_add(1);
         let salt = fx_salt.wrapping_mul(0x9e37_79b9_7f4a_7c15);
         let lease = cx.lease();
         let mut band = lease.band();
-        crate::fx::play_recipe(
-            recipe,
-            cue,
-            target.look,
+        let place = crate::fx::Place {
+            look: target.look,
             node,
             size,
             pointer,
             row,
-            0,
-            salt,
-            |slot, rec| band.play(node, slot, rec),
-        );
+        };
+        crate::fx::play_recipe(recipe, cue, place, salt, |slot, rec| {
+            band.play(node, slot, rec)
+        });
     }
+}
+
+/// Whether cue effects play under `look` and `feel`: `fidelity::EFFECTS`,
+/// and neither `Mute::EFFECTS`, `Mute::MOTION` nor a still feel (design
+/// §4.3: still means effects skipped). [`MotionMode::Off`] is the caller's.
+pub(crate) fn effects_play(look: Look, feel: Option<&Feel>) -> bool {
+    fidelity::EFFECTS
+        && !look.muted().intersects(Mute::EFFECTS | Mute::MOTION)
+        && !feel.is_some_and(Feel::is_still)
 }
 
 /// Shared state for applying chassis transitions within one [`react_with`] call.

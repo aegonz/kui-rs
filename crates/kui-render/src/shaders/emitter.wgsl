@@ -14,7 +14,7 @@ const EMITTER_CURVE_EASE_IN: u32 = 3u;
 const EMITTER_MODE_DISC: u32 = 0u;
 const EMITTER_MODE_SPARK: u32 = 1u;
 const EMITTER_MODE_RING: u32 = 2u;
-const EMITTER_MIN_AMBIENT_PERIOD_S: f32 = 0.05;
+const EMITTER_MIN_AMBIENT_PERIOD_MS: u32 = 50u;
 const SPARK_MIN_LEN_SCALE: f32 = 2.5;
 const SPARK_VEL_LEN_SCALE: f32 = 0.015;
 const SPARK_MAX_LEN_SCALE: f32 = 5.0;
@@ -140,18 +140,20 @@ fn vs_emitter(
     if age_s < 0.0 {
         return emitter_nothing();
     }
-    let life_ms = em.timing & 0xffffu;
+    // A one-shot's life, or a loop's period, in ms (EmitterRec::timing).
+    let low_ms = em.timing & 0xffffu;
     var t_s: f32;
     var u: f32;
-    // Only an explicit loop (EMITTER_LOOP, life 0) cycles; a zero life
-    // without the bit has expired (age_s >= 0.0 below draws nothing).
-    if life_ms == 0u && (em.timing & EMITTER_LOOP) != 0u {
-        let period = select(1.0, em.p1.x, kind == EMITTER_KIND_RING && em.p1.x >= EMITTER_MIN_AMBIENT_PERIOD_S);
+    // Only an explicit loop (EMITTER_LOOP) cycles, every `low_ms` (0: 1 s);
+    // a zero life without the bit has expired (age_s >= 0.0 below draws
+    // nothing).
+    if (em.timing & EMITTER_LOOP) != 0u {
+        let period = select(1.0, f32(low_ms) / 1000.0, low_ms >= EMITTER_MIN_AMBIENT_PERIOD_MS);
         let phase = select(0.0, emitter_hash01(em.seed, particle_idx, 2u), kind == EMITTER_KIND_BURST);
         u = fract(age_s / period + phase);
         t_s = u * period;
     } else {
-        let life_s = f32(life_ms) * 0.001;
+        let life_s = f32(low_ms) * 0.001;
         if age_s >= life_s {
             return emitter_nothing();
         }

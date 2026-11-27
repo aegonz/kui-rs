@@ -20,7 +20,13 @@
 //! the two floors (F-320), `render/empty_full/<backend>/{own,wgpu}`, a
 //! scene with no records drawn whole (a frame's fixed cost), and
 //! `render/composite_only/<backend>/{own,wgpu}`, the 2,000-row list's
-//! target composited onto a drawable with nothing drawn into it.
+//! target composited onto a drawable with nothing drawn into it; and the
+//! overlay-band effect scenes through the host's calls (WFX2 review B2),
+//! `render/fx/{burst_1,budget_full,ambient_drift_4}/<backend>/{own,wgpu}`:
+//! each frame a window's phases sampled at a planned time one 120 Hz
+//! refresh on, the band stamped and published, the delta applied and
+//! rendered, and the target and band composited. Their `own` rows count
+//! the phases' allocations (untagged) with the renderer's own.
 //!
 //! Each row draws fenced frames (each after the last has completed, so
 //! every write is in place and the counts repeat exactly) and prints one
@@ -45,6 +51,7 @@ use kui_render_bench::acceptance::{Drawn, SceneRun};
 use kui_render_bench::counters::{self, Counting, Snapshot as AllocSnapshot};
 use kui_render_bench::scenes::composite::CompositeOnly;
 use kui_render_bench::scenes::empty::EmptyScene;
+use kui_render_bench::scenes::fx::{FxKind, FxTick};
 use kui_render_bench::scenes::glyphs::{GlyphLabels, GlyphStyle};
 use kui_render_bench::scenes::lines::LineGrid;
 use kui_render_bench::scenes::list::{ListScene, ListSize, ListStyle};
@@ -205,6 +212,66 @@ fn composite_row(
     });
 }
 
+/// One effect row: `render/fx/<scene>/<backend>/<name>` over [`FxTick`]'s
+/// frames of `kind`, sampled and timed as [`composite_row`] does. The `own`
+/// row counts [`AllocRegion::None`] too: the window's phases run untagged.
+fn fx_row(
+    group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,
+    kind: FxKind,
+    region: AllocRegion,
+    name: &str,
+) {
+    let scene = kind.name().trim_start_matches("fx/");
+    let id = format!("fx/{scene}/{BACKEND}/{name}");
+    let full_id = format!("render/{id}");
+    let mut run: Option<FxTick> = None;
+    group.bench_function(id, move |b| {
+        let run = match &mut run {
+            Some(run) => run,
+            empty => {
+                let mut run = FxTick::new(shared(), kind);
+                for _ in 0..WARMUP_FRAMES {
+                    run.wait();
+                    run.frame();
+                }
+                let start = AllocSnapshot::now();
+                for _ in 0..SAMPLE_FRAMES {
+                    run.wait();
+                    run.frame();
+                }
+                let total = AllocSnapshot::now().since(start);
+                let counts = if region == AllocRegion::Own {
+                    counters::sum(total.region(AllocRegion::None), total.region(region))
+                } else {
+                    total.region(region)
+                };
+                let totals = AllocTotals {
+                    iters: SAMPLE_FRAMES,
+                    allocs: counts.allocs,
+                    deallocs: counts.deallocs,
+                    alloc_bytes: counts.alloc_bytes,
+                    dealloc_bytes: counts.dealloc_bytes,
+                };
+                eprintln!(
+                    "{}",
+                    kui_perf_schema::format_alloc_totals_line(&full_id, &totals)
+                );
+                empty.insert(run)
+            }
+        };
+        b.iter_custom(|iters| {
+            let mut elapsed = Duration::ZERO;
+            for _ in 0..iters {
+                run.wait();
+                let start = std::time::Instant::now();
+                run.frame();
+                elapsed += start.elapsed();
+            }
+            elapsed
+        });
+    });
+}
+
 const REGIONS: [(AllocRegion, &str); 2] = [(AllocRegion::Own, "own"), (AllocRegion::Wgpu, "wgpu")];
 
 fn render_alloc(c: &mut Criterion) {
@@ -282,6 +349,11 @@ fn render_alloc(c: &mut Criterion) {
             &format!("composite_only/{BACKEND}/{name}"),
             region,
         );
+    }
+    for kind in FxKind::ALL {
+        for (region, name) in REGIONS {
+            fx_row(&mut group, kind, region, name);
+        }
     }
     group.finish();
 }

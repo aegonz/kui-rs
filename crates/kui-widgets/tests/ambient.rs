@@ -1,18 +1,19 @@
 //! Integration, policy, pacing, culling, §3.5 theme-switch, and zero-allocation
 //! proofs for `WFX2` (§5 Looping Drifts, `Feel::idles()`, `Feel::still()`,
-//! `Scope::ambient_gen`, `Themes::{set_ambient_idle, ambient_idle}`, and the
+//! `Scope::hold`'s `Props` pass, `Themes::{set_ambient_idle, ambient_idle}`, and the
 //! 10:01 & 10:06 EST Owner Rulings).
 
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use kui_core::anim::{Curve, LoopSpec, LoopWave, MotionMode, PerceptualQuantum};
 use kui_core::cells::Local;
 use kui_core::input::{Button as PointerButton, Input, Modifiers, Pending, Point, Stamp};
-use kui_core::layout::{Flex, Size};
+use kui_core::layout::{Flex, Size, SizedBox};
 use kui_core::node::{MountSpec, NodeId, NodeKind};
 use kui_core::phase::{
     Action, ActionCx, BUILD, Body, Config, MEASURE, MeasureCx, PAINT, PLACE, PROPS, Phases,
-    PropsCx, Rd, StateId, lane,
+    PropsCx, Rd, StateId, TextConfig, lane,
 };
 use kui_core::slots::At;
 use kui_counters::alloc::{Counting, Snapshot};
@@ -20,6 +21,7 @@ use kui_records::{
     DeltaCapacity, EmitterKind, EmitterRec, FrameDelta, KindId, Layer, PresentTime, RowIndex,
     SegmentId,
 };
+use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextStyle};
 use kui_widgets::feel::fidelity;
 use kui_widgets::fx::{
     AMBIENT_DRIFT_SLOT, Ambient, AmbientKind, Anchor, Blend, EffectRecipe, EffectSet, Emitter,
@@ -28,8 +30,8 @@ use kui_widgets::fx::{
 use kui_widgets::probe::{FEEL as PROBE_FEEL, THEME};
 use kui_widgets::theme::Token;
 use kui_widgets::{
-    Button, ButtonBody, Component, Cue, Feel, Finish, Look, Mute, Part, Scroll, ScrollState, State,
-    Toggle, ToggleBody, Ui,
+    Button, ButtonBody, Component, Cue, CueWatch, Feel, FeelId, Finish, Look, Mute, Part, Scroll,
+    ScrollState, State, Themes, Toggle, ToggleBody, Ui,
 };
 
 #[global_allocator]
@@ -1106,21 +1108,22 @@ fn opt_in_ambient_idle_timeout_default_none_30s_pause_and_input_resume() {
 }
 
 // ---------------------------------------------------------------------------
-// 9. §3.5 Scope::ambient_gen live swap (0 edges for non-ambient / sealed / .fx)
+// 9. §3.5 live swap: an ambient table change runs one Props pass (review B1),
+//    a cue-only switch runs nothing
 // ---------------------------------------------------------------------------
 
 #[test]
-fn scope_ambient_gen_swaps_live_in_one_frame_with_zero_edges_for_non_ambient() {
+fn an_ambient_feel_switch_runs_one_props_pass_and_a_cue_only_switch_none() {
     #[derive(PartialEq)]
     struct GenScreen;
     impl Component for GenScreen {
         fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
             ui.column(Flex::column().gap(6.0), |ui| {
-                // 0: Theme-inherited Neutral button (reads Scope::ambient_gen).
+                // 0: Theme-inherited Neutral button.
                 ui.add(Button::new(()));
-                // 1: Primary button (no ambient on Primary -> 0 ambient_gen edges).
+                // 1: Primary button (no ambient on Primary in these feels).
                 ui.add(Button::new(()).primary());
-                // 2: Pinned .fx(&EffectSet::NONE) -> 0 ambient_gen edges.
+                // 2: Pinned .fx(&EffectSet::NONE): plays nothing.
                 ui.add(Button::new(()).fx(&EffectSet::NONE));
                 // 3: Sealed drifting button -> untouched by app feel switches.
                 ui.look(Look::sealed(&FEEL_DRIFT_A), |ui| {
@@ -1149,28 +1152,36 @@ fn scope_ambient_gen_swaps_live_in_one_frame_with_zero_edges_for_non_ambient() {
     let seg_id = phases.band_segment_id().unwrap();
     assert_eq!(phases.band_stats().live_emitters, 2); // button 0 (Burst) + sealed 3 (Burst)
 
-    // Switch FEEL_DRIFT_A -> FEEL_DRIFT_B: ONLY button 0 runs Props ([0, 0, 0, 0, 1])!
+    // Switch FEEL_DRIFT_A -> FEEL_DRIFT_B: the ambient table changes and no
+    // recipe, so one Props pass runs over every node and no other lane.
+    let nodes = phases.nodes().len() as u64;
     let v1 = phases.visits();
     themes.set_feel(&mut phases.lease(), drift_b);
+    assert!(phases.wants_frame(), "the asked pass wants a frame");
     let t1 = t0 + Duration::from_millis(50);
     let f1 = step_ns(&mut phases, false, t1, t0, ns0, &mut delta);
     assert!(f1.shown);
     assert_eq!(
         lane_counts(&phases, v1),
-        [0, 0, 0, 0, 1],
-        "§3.5: only theme-inherited ambient control may run Props on ambient feel switch"
+        [0, 0, 0, 0, nodes],
+        "§3.5: an ambient feel switch runs one Props pass and nothing else"
     );
     let recs = band_records_in(&delta, seg_id).unwrap();
     assert_eq!(recs.len(), 2);
     assert!(recs.iter().any(|r| r.kind() == Some(EmitterKind::Ring)));
     assert!(recs.iter().any(|r| r.kind() == Some(EmitterKind::Burst)));
+    let v1b = phases.visits();
+    let t1b = t1 + Duration::from_millis(8);
+    step_ns(&mut phases, false, t1b, t0, ns0, &mut delta);
+    assert_eq!(lane_counts(&phases, v1b), [0; 5], "the pass ran once");
 
-    // Switch FEEL_DRIFT_B -> PROBE_FEEL (idle): ONLY button 0 runs Props and retires its drift.
+    // Switch FEEL_DRIFT_B -> PROBE_FEEL (idle): one Props pass, and button 0
+    // retires its drift.
     let v2 = phases.visits();
-    themes.set_feel(&mut phases.lease(), kui_widgets::FeelId::INSTALLED);
+    themes.set_feel(&mut phases.lease(), FeelId::INSTALLED);
     let t2 = t0 + Duration::from_millis(100);
     step_ns(&mut phases, false, t2, t0, ns0, &mut delta);
-    assert_eq!(lane_counts(&phases, v2), [0, 0, 0, 0, 1]);
+    assert_eq!(lane_counts(&phases, v2), [0, 0, 0, 0, nodes]);
     assert_eq!(phases.band_stats().live_emitters, 1); // sealed button 3 remains live!
 
     // Switch PROBE_FEEL -> FEEL_CUE_ONLY (both idle): 0 lanes anywhere!
@@ -1239,7 +1250,7 @@ fn steady_ambient_drift_policy_flips_and_feel_swaps_allocate_zero_bytes() {
                 t += Duration::from_millis(16);
                 step_ns(&mut phases, false, t, t0, ns0, &mut delta);
             }
-            // Live ambient feel swap via Scope::ambient_gen.
+            // Live ambient feel swap: Scope::hold's Props pass.
             themes.set_feel(
                 &mut phases.lease(),
                 if round % 2 == 0 { drift_b } else { drift_a },
@@ -1275,4 +1286,728 @@ fn steady_ambient_drift_policy_flips_and_feel_swaps_allocate_zero_bytes() {
         ctrl >= 1,
         "Counting allocator positive control must detect heap allocation"
     );
+}
+
+// ---------------------------------------------------------------------------
+// 11. Review S2: a burst drift's period reaches its record
+// ---------------------------------------------------------------------------
+
+/// [`DRIFT_IDLE_A`] with a 2.4 s period in place of 2 s, nothing else.
+static DRIFT_IDLE_A_SLOW: Ambient = Ambient {
+    when: States::IDLE,
+    kind: AmbientKind::Drift {
+        emitter: Emitter::Burst {
+            count: 8,
+            speed: [6.0, 18.0],
+            cone: [240.0, 300.0],
+            gravity: -4.0,
+            drag: 1.0,
+            size: [6.0, 2.0],
+            fade: Curve::EaseOut,
+            token: Token::Accent,
+            blend: Blend::Add,
+            shape: Sprite::Dot,
+        },
+        period_ms: 2_400,
+        anchor: Anchor::Center,
+        reach: 48.0,
+    },
+};
+static FX_DRIFT_A_SLOW: EffectSet = EffectSet::NONE.ambient(&DRIFT_IDLE_A_SLOW);
+static FEEL_DRIFT_A_SLOW: Feel =
+    PROBE_FEEL
+        .derive("DriftASlow")
+        .fx(Part::Key, Finish::Neutral, &FX_DRIFT_A_SLOW);
+
+/// The burst drift's records under `feel`, after one full frame.
+fn drift_records_under(feel: &'static Feel) -> Vec<EmitterRec> {
+    #[derive(PartialEq)]
+    struct OneButton;
+    impl Component for OneButton {
+        fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+            ui.add(Button::new(()));
+        }
+    }
+    let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
+    let themes = {
+        let mut lease = unrooted.lease();
+        let themes = THEME.install(&mut lease);
+        let id = themes.add_feel(&mut lease, feel);
+        themes.set_feel(&mut lease, id);
+        themes
+    };
+    let mut phases = unrooted.root(themes.root(OneButton));
+    phases.set_viewport(240, 120, 1.0);
+    let mut delta = FrameDelta::with_capacity(CAP);
+    let t0 = Instant::now();
+    step_ns(&mut phases, true, t0, t0, 1_000_000_000, &mut delta);
+    let seg = phases.band_segment_id().expect("a drift plays");
+    band_records_in(&delta, seg).expect("the drift is published")
+}
+
+#[test]
+fn two_burst_drifts_with_different_periods_give_different_records() {
+    let a = drift_records_under(&FEEL_DRIFT_A);
+    let slow = drift_records_under(&FEEL_DRIFT_A_SLOW);
+    assert_eq!((a.len(), slow.len()), (1, 1));
+    assert_eq!(a[0].kind(), Some(EmitterKind::Burst));
+    assert!(a[0].is_looping() && slow[0].is_looping());
+    assert_eq!(a[0].ambient_period_s(), 2.0);
+    assert_eq!(slow[0].ambient_period_s(), 2.4);
+    assert_ne!(a[0], slow[0], "the period is part of the record");
+    // Positive control: the same feel twice gives the same record.
+    assert_eq!(a, drift_records_under(&FEEL_DRIFT_A));
+}
+
+// ---------------------------------------------------------------------------
+// 12. Review B1: a feel, a part or a look that gains ambient starts it on
+//     the next frame, with the records of a fresh build
+// ---------------------------------------------------------------------------
+
+/// The present time of the B1/S3/S4 windows' `t0` frame.
+const NS0: u64 = 7_000_000_000;
+
+/// [`FEEL_DRIFT_A`] plus a ring drift on `(Key, Primary)`.
+static FEEL_DRIFT_A_PRIMARY: Feel =
+    FEEL_DRIFT_A
+        .derive("DriftAPrimary")
+        .fx(Part::Key, Finish::Primary, &FX_DRIFT_B);
+const _: () = assert!(FEEL_DRIFT_A_PRIMARY.fits() && !FEEL_DRIFT_A_PRIMARY.idles());
+
+/// A Neutral and a Primary button, both following the window's feel.
+#[derive(PartialEq)]
+struct NeutralAndPrimary;
+impl Component for NeutralAndPrimary {
+    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        ui.column(Flex::column().gap(6.0), |ui| {
+            ui.add(Button::new(()));
+            ui.add(Button::new(()).primary());
+        });
+    }
+}
+
+/// A [`NeutralAndPrimary`] window under `first`, with `then` registered.
+fn neutral_and_primary(first: &'static Feel, then: &'static Feel) -> (Phases, Themes, FeelId) {
+    let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
+    let (themes, then) = {
+        let mut lease = unrooted.lease();
+        let themes = THEME.install(&mut lease);
+        let first = themes.add_feel(&mut lease, first);
+        let then = themes.add_feel(&mut lease, then);
+        themes.set_feel(&mut lease, first);
+        (themes, then)
+    };
+    let mut phases = unrooted.root(themes.root(NeutralAndPrimary));
+    phases.set_viewport(240, 120, 1.0);
+    (phases, themes, then)
+}
+
+/// The band records the frame at `at` publishes (none when it publishes no
+/// band), in row order.
+fn published(
+    phases: &mut Phases,
+    full: bool,
+    at: Instant,
+    t0: Instant,
+    delta: &mut FrameDelta,
+) -> Vec<EmitterRec> {
+    step_ns(phases, full, at, t0, NS0, delta);
+    let mut recs = phases
+        .band_segment_id()
+        .and_then(|seg| band_records_in(delta, seg))
+        .unwrap_or_default();
+    recs.sort_by_key(|r| r.row);
+    recs
+}
+
+/// The one record of kind `kind` in `recs`.
+fn one_of(recs: &[EmitterRec], kind: EmitterKind) -> EmitterRec {
+    let mut found = recs.iter().filter(|r| r.kind() == Some(kind));
+    let rec = *found.next().expect("a record of that kind");
+    assert!(found.next().is_none(), "one record of that kind");
+    rec
+}
+
+#[test]
+fn an_idle_to_ambient_feel_switch_starts_the_drift_in_one_frame_like_a_fresh_build() {
+    let t0 = Instant::now();
+    let t1 = t0 + Duration::from_millis(40);
+    let mut delta = FrameDelta::with_capacity(CAP);
+
+    let (mut phases, themes, drift) = neutral_and_primary(&PROBE_FEEL, &FEEL_DRIFT_A);
+    assert!(published(&mut phases, true, t0, t0, &mut delta).is_empty());
+    assert_eq!(phases.band_stats().live_emitters, 0);
+    themes.set_feel(&mut phases.lease(), drift);
+    let switched = published(&mut phases, false, t1, t0, &mut delta);
+
+    let (mut fresh, _, _) = neutral_and_primary(&FEEL_DRIFT_A, &FEEL_DRIFT_A);
+    let want = published(&mut fresh, true, t1, t0, &mut delta);
+    assert_eq!(want.len(), 1, "a fresh build drifts the Neutral button");
+    assert_eq!(
+        switched, want,
+        "the switch frame publishes the fresh build's records"
+    );
+    assert_eq!(switched[0].start_time_ns(), NS0 + 40_000_000);
+}
+
+#[test]
+fn a_primary_button_starts_its_drift_when_the_feel_gives_primary_one() {
+    let t0 = Instant::now();
+    let t1 = t0 + Duration::from_millis(40);
+    let mut delta = FrameDelta::with_capacity(CAP);
+
+    let (mut phases, themes, both) = neutral_and_primary(&FEEL_DRIFT_A, &FEEL_DRIFT_A_PRIMARY);
+    let before = published(&mut phases, true, t0, t0, &mut delta);
+    assert_eq!(before.len(), 1, "only the Neutral button drifts under A");
+    themes.set_feel(&mut phases.lease(), both);
+    let switched = published(&mut phases, false, t1, t0, &mut delta);
+
+    let (mut fresh, _, _) = neutral_and_primary(&FEEL_DRIFT_A_PRIMARY, &FEEL_DRIFT_A_PRIMARY);
+    let want = published(&mut fresh, true, t1, t0, &mut delta);
+    assert_eq!(want.len(), 2);
+    assert_eq!(
+        switched.len(),
+        2,
+        "the Primary button's ring starts on the switch frame"
+    );
+    // The Primary ring starts on the switch frame, as in a fresh build.
+    assert_eq!(
+        one_of(&switched, EmitterKind::Ring),
+        one_of(&want, EmitterKind::Ring)
+    );
+    // The Neutral drift's recipe did not change: it keeps playing from t0,
+    // where the fresh build starts it at t1. Nothing else differs.
+    let mut kept = one_of(&switched, EmitterKind::Burst);
+    let fresh_burst = one_of(&want, EmitterKind::Burst);
+    assert_eq!(kept.start_ns, before[0].start_ns);
+    assert_eq!(fresh_burst.start_time_ns(), NS0 + 40_000_000);
+    kept.start_ns = fresh_burst.start_ns;
+    assert_eq!(kept, fresh_burst);
+}
+
+kui_core::state! {
+    struct Which {
+        drifting: Local<bool>,
+    }
+}
+
+/// One button under an idle scope or a drifting one, as `Which` says.
+#[derive(PartialEq)]
+struct Swapped {
+    which: StateId<Which>,
+    idle: Look,
+    drifting: Look,
+}
+impl Component for Swapped {
+    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        let look = if *rd.local(&rd.state(self.which).drifting) {
+            self.drifting
+        } else {
+            self.idle
+        };
+        ui.look(look, |ui| {
+            ui.add(Button::new(()));
+        });
+    }
+}
+
+/// A [`Swapped`] window starting under the drifting scope or the idle one.
+fn swapped(drifting: bool) -> (Phases, StateId<Which>) {
+    let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
+    let (themes, screen) = {
+        let mut lease = unrooted.lease();
+        let themes = THEME.install(&mut lease);
+        let drift = themes.add_feel(&mut lease, &FEEL_DRIFT_A);
+        let idle = themes.add_scope(&mut lease, Some(FeelId::INSTALLED));
+        let drifting_scope = themes.add_scope(&mut lease, Some(drift));
+        let which = lease.insert_state(|cx| Which {
+            drifting: cx.local(drifting),
+        });
+        let screen = Swapped {
+            which,
+            idle,
+            drifting: drifting_scope,
+        };
+        (themes, screen)
+    };
+    let which = screen.which;
+    let mut phases = unrooted.root(themes.root(screen));
+    phases.set_viewport(240, 120, 1.0);
+    (phases, which)
+}
+
+#[test]
+fn a_look_swap_by_rebuild_starts_and_retires_the_drift_like_a_fresh_build() {
+    let t0 = Instant::now();
+    let t1 = t0 + Duration::from_millis(40);
+    let mut delta = FrameDelta::with_capacity(CAP);
+
+    let (mut phases, which) = swapped(false);
+    assert!(published(&mut phases, true, t0, t0, &mut delta).is_empty());
+    phases.lease().update(which, |w, m| {
+        w.drifting.edit(m, |v| *v = true);
+    });
+    let switched = published(&mut phases, false, t1, t0, &mut delta);
+
+    let (mut fresh, _) = swapped(true);
+    let want = published(&mut fresh, true, t1, t0, &mut delta);
+    assert_eq!(
+        want.len(),
+        1,
+        "a fresh build under the drifting scope drifts"
+    );
+    assert_eq!(
+        switched, want,
+        "the rebuild publishes the fresh build's records"
+    );
+
+    // And back: the idle scope retires the drift, like a fresh idle build.
+    phases.lease().update(which, |w, m| {
+        w.drifting.edit(m, |v| *v = false);
+    });
+    let t2 = t0 + Duration::from_millis(80);
+    step_ns(&mut phases, false, t2, t0, NS0, &mut delta);
+    assert_eq!(phases.band_stats().live_emitters, 0);
+    let (mut fresh_idle, _) = swapped(false);
+    step_ns(&mut fresh_idle, true, t2, t0, NS0, &mut delta);
+    assert_eq!(fresh_idle.band_stats().live_emitters, 0);
+}
+
+// ---------------------------------------------------------------------------
+// 13. Review S3: a drifting control's new size moves its drift's anchor and
+//     keeps its start time
+// ---------------------------------------------------------------------------
+
+kui_core::state! {
+    struct Wide {
+        wide: Local<bool>,
+    }
+}
+
+/// A config with the bundled test font and one declared 14 pt style.
+fn text_config() -> (Config, StyleId) {
+    static LIB: OnceLock<Arc<FontLibrary>> = OnceLock::new();
+    let library = Arc::clone(LIB.get_or_init(|| Arc::new(kui_text::testing::plex_sans())));
+    let mut declared = DeclaredStyles::new();
+    let style = declared.declare(&TextStyle::default().font_size(14.0).single_line());
+    (
+        Config::default().with_text(TextConfig::new(library, declared)),
+        style,
+    )
+}
+
+/// A labelled button whose label `Wide` lengthens.
+#[derive(PartialEq)]
+struct Labelled {
+    wide: StateId<Wide>,
+    style: StyleId,
+}
+impl Component for Labelled {
+    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        let text = if *rd.local(&rd.state(self.wide).wide) {
+            "A much longer label"
+        } else {
+            "Go"
+        };
+        ui.column(Flex::column(), |ui| {
+            ui.add(Button::new(()).label(text, self.style));
+        });
+    }
+}
+
+#[test]
+fn a_longer_label_moves_the_drift_anchor_and_keeps_its_start_time() {
+    let (config, style) = text_config();
+    let mut unrooted = Phases::unrooted(config, || {}, |_| {});
+    let (themes, wide) = {
+        let mut lease = unrooted.lease();
+        let themes = THEME.install(&mut lease);
+        let drift = themes.add_feel(&mut lease, &FEEL_DRIFT_A);
+        themes.set_feel(&mut lease, drift);
+        let wide = lease.insert_state(|cx| Wide {
+            wide: cx.local(false),
+        });
+        (themes, wide)
+    };
+    let mut phases = unrooted.root(themes.root(Labelled { wide, style }));
+    phases.set_viewport(320, 120, 1.0);
+    let t0 = Instant::now();
+    let mut delta = FrameDelta::with_capacity(CAP);
+    let before = published(&mut phases, true, t0, t0, &mut delta);
+    assert_eq!(before.len(), 1);
+    let btn = nodes_of::<ButtonBody<()>>(&phases)[0];
+    let w0 = phases.abs_rect(btn).unwrap()[2];
+    assert_eq!(before[0].anchor[0], 0.5 * w0);
+
+    phases.lease().update(wide, |s, m| {
+        s.wide.edit(m, |v| *v = true);
+    });
+    let t1 = t0 + Duration::from_millis(300);
+    let after = published(&mut phases, false, t1, t0, &mut delta);
+    assert_eq!(
+        after.len(),
+        1,
+        "the drift is re-published at its new anchor"
+    );
+    let w1 = phases.abs_rect(btn).unwrap()[2];
+    assert!(w1 > w0, "the longer label widens the button ({w0} -> {w1})");
+    assert_eq!(after[0].anchor[0], 0.5 * w1, "the anchor follows the size");
+    assert_eq!(
+        after[0].start_ns, before[0].start_ns,
+        "the drift keeps its phase"
+    );
+    let mut only_moved = after[0];
+    only_moved.anchor = before[0].anchor;
+    assert_eq!(only_moved, before[0], "nothing but the anchor changed");
+}
+
+/// One button in a fixed box that `Wide` widens; the button's props never
+/// change.
+#[derive(PartialEq)]
+struct Boxed {
+    wide: StateId<Wide>,
+}
+impl Component for Boxed {
+    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        let w = if *rd.local(&rd.state(self.wide).wide) {
+            160.0
+        } else {
+            80.0
+        };
+        ui.column(Flex::column(), |ui| {
+            ui.sized(SizedBox::fixed(Size::new(w, 32.0)), |ui| {
+                ui.add(Button::new(()));
+            });
+        });
+    }
+}
+
+/// A [`Boxed`] window under `feel`: its first frame's records, then the
+/// widening frame's records and `Props` visits.
+fn widen_boxed(feel: &'static Feel) -> (Vec<EmitterRec>, Vec<EmitterRec>, u64) {
+    let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
+    let (themes, wide) = {
+        let mut lease = unrooted.lease();
+        let themes = THEME.install(&mut lease);
+        let id = themes.add_feel(&mut lease, feel);
+        themes.set_feel(&mut lease, id);
+        let wide = lease.insert_state(|cx| Wide {
+            wide: cx.local(false),
+        });
+        (themes, wide)
+    };
+    let mut phases = unrooted.root(themes.root(Boxed { wide }));
+    phases.set_viewport(320, 120, 1.0);
+    let t0 = Instant::now();
+    let mut delta = FrameDelta::with_capacity(CAP);
+    let before = published(&mut phases, true, t0, t0, &mut delta);
+    let btn = nodes_of::<ButtonBody<()>>(&phases)[0];
+    assert_eq!(phases.abs_rect(btn).unwrap()[2], 80.0);
+
+    phases.lease().update(wide, |s, m| {
+        s.wide.edit(m, |v| *v = true);
+    });
+    let v = phases.visits();
+    let after = published(
+        &mut phases,
+        false,
+        t0 + Duration::from_millis(300),
+        t0,
+        &mut delta,
+    );
+    assert_eq!(phases.abs_rect(btn).unwrap()[2], 160.0);
+    (before, after, lane_counts(&phases, v)[4])
+}
+
+#[test]
+fn a_resize_alone_has_paint_ask_props_only_while_a_drift_plays() {
+    let (before, after, drift_props) = widen_boxed(&FEEL_DRIFT_A);
+    let (idle_before, idle_after, idle_props) = widen_boxed(&PROBE_FEEL);
+    assert!(idle_before.is_empty() && idle_after.is_empty());
+    assert_eq!(
+        drift_props,
+        idle_props + 1,
+        "Paint asks Props for the drifting button only"
+    );
+    assert_eq!((before.len(), after.len()), (1, 1));
+    assert_eq!(before[0].anchor, [40.0, before[0].anchor[1]]);
+    assert_eq!(after[0].anchor, [80.0, before[0].anchor[1]]);
+    assert_eq!(
+        after[0].start_ns, before[0].start_ns,
+        "the drift keeps its phase"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 14. Review S4: `Mute::MOTION` and a still feel skip cue effects and put
+//     ambient at rest (design §4.3), at the drift, the chassis cue and the
+//     `cue_on` sites
+// ---------------------------------------------------------------------------
+
+static FX_DRIFT_AND_CUES: EffectSet = EffectSet::NONE
+    .ambient(&DRIFT_IDLE_A)
+    .on(Cue::Activate, &CUE_BURST)
+    .on(Cue::App0, &CUE_BURST);
+static FEEL_DRIFT_AND_CUES: Feel =
+    PROBE_FEEL
+        .derive("DriftAndCues")
+        .fx(Part::Key, Finish::Neutral, &FX_DRIFT_AND_CUES);
+static FEEL_DRIFT_AND_CUES_STILL: Feel = FEEL_DRIFT_AND_CUES.derive("DriftAndCuesStill").still();
+const _: () = assert!(FEEL_DRIFT_AND_CUES.fits() && FEEL_DRIFT_AND_CUES_STILL.fits());
+
+kui_core::state! {
+    struct Ticks {
+        n: Local<u32>,
+    }
+}
+
+fn ticks(s: &Ticks) -> &Local<u32> {
+    &s.n
+}
+
+/// A plain button, one under `Mute::MOTION` and one under a still feel,
+/// each playing `Cue::App0` when `Ticks` moves.
+#[derive(PartialEq)]
+struct StillScreen {
+    ticks: StateId<Ticks>,
+}
+impl Component for StillScreen {
+    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        let base = ui.current_look();
+        let button = || Button::new(()).cue_on(self.ticks, ticks, Cue::App0);
+        ui.column(Flex::column().gap(6.0), |ui| {
+            ui.add(button());
+            ui.look(base.mute(Mute::MOTION), |ui| {
+                ui.add(button());
+            });
+            ui.look(Look::sealed(&FEEL_DRIFT_AND_CUES_STILL), |ui| {
+                ui.add(button());
+            });
+        });
+    }
+}
+
+#[test]
+fn mute_motion_and_a_still_feel_skip_cue_effects_and_rest_ambient() {
+    let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
+    let (themes, ticks_id) = {
+        let mut lease = unrooted.lease();
+        let themes = THEME.install(&mut lease);
+        let id = themes.add_feel(&mut lease, &FEEL_DRIFT_AND_CUES);
+        themes.set_feel(&mut lease, id);
+        let ticks_id = lease.insert_state(|cx| Ticks { n: cx.local(0) });
+        (themes, ticks_id)
+    };
+    let mut phases = unrooted.root(themes.root(StillScreen { ticks: ticks_id }));
+    phases.set_viewport(240, 300, 1.0);
+    let mut delta = FrameDelta::with_capacity(CAP);
+    let t0 = Instant::now();
+
+    // Ambient: only the plain button drifts.
+    let recs = published(&mut phases, true, t0, t0, &mut delta);
+    assert_eq!(recs.len(), 1);
+    assert_eq!(phases.band_stats().live_emitters, 1);
+    let btns = nodes_of::<ButtonBody<(), CueWatch<Ticks, u32>>>(&phases);
+    assert_eq!(btns.len(), 3);
+    let row0 = phases
+        .origin_row(btns[0])
+        .and_then(|p| RowIndex::new(p.index()).ok())
+        .map(RowIndex::get);
+    assert_eq!(Some(recs[0].row), row0);
+
+    // `cue_on`: only the plain button plays `Cue::App0`.
+    phases.lease().update(ticks_id, |s, m| {
+        s.n.edit(m, |v| *v += 1);
+    });
+    let t1 = t0 + Duration::from_millis(20);
+    let recs = published(&mut phases, false, t1, t0, &mut delta);
+    assert_eq!(phases.band_stats().live_emitters, 2);
+    assert!(!recs.is_empty());
+    assert!(recs.iter().all(|r| Some(r.row) == row0));
+
+    // The chassis's `Cue::Activate`: a click on the muted or the still
+    // button plays nothing; one on the plain button plays its burst.
+    let click = |phases: &mut Phases, btn, t| {
+        let r = phases.abs_rect(btn).unwrap();
+        let pt = Point::new(r[0] + 5.0, r[1] + 5.0);
+        feed(
+            phases,
+            t,
+            &[down(pt, t), up(pt, t), move_to(Point::new(235.0, 295.0), t)],
+        );
+    };
+    click(&mut phases, btns[1], t0 + Duration::from_millis(30));
+    click(&mut phases, btns[2], t0 + Duration::from_millis(40));
+    assert_eq!(phases.band_stats().live_emitters, 2);
+    click(&mut phases, btns[0], t0 + Duration::from_millis(50));
+    assert_eq!(phases.band_stats().live_emitters, 3);
+}
+
+// ---------------------------------------------------------------------------
+// 15. Review S5, S6 and M6: `fits()` refuses what the band cannot honour
+// ---------------------------------------------------------------------------
+
+/// A ring drift growing to `to`, within `reach`.
+const fn ring_drift(to: f32, reach: f32, ease: Curve, anchor: Anchor) -> Ambient {
+    Ambient {
+        when: States::IDLE,
+        kind: AmbientKind::Drift {
+            emitter: Emitter::Ring {
+                from: 4.0,
+                to,
+                width: [2.0, 0.5],
+                ease,
+                fade: Curve::Linear,
+                token: Token::Success,
+                blend: Blend::Over,
+            },
+            period_ms: 1_600,
+            anchor,
+            reach,
+        },
+    }
+}
+
+/// A burst cue recipe of `CUE_BURST`'s shape with `fade` and `reach`.
+const fn burst_emitter(speed: f32, fade: Curve) -> Emitter {
+    Emitter::Burst {
+        count: 16,
+        speed: [0.5 * speed, speed],
+        cone: [0.0, 360.0],
+        gravity: 0.0,
+        drag: 0.0,
+        size: [4.0, 1.0],
+        fade,
+        token: Token::Accent,
+        blend: Blend::Add,
+        shape: Sprite::Dot,
+    }
+}
+
+static BURST_WITHIN: [Emitter; 1] = [burst_emitter(100.0, Curve::EaseOut)];
+static BURST_SNAP: [Emitter; 1] = [burst_emitter(100.0, Curve::Snap)];
+static BURST_BEZIER: [Emitter; 1] = [burst_emitter(100.0, Curve::EASE)];
+
+const fn burst_cue(emitters: &'static [Emitter], reach: f32) -> EffectRecipe {
+    EffectRecipe {
+        emitters,
+        life_ms: 350,
+        anchor: Anchor::Center,
+        reach,
+    }
+}
+
+#[test]
+fn fits_refuses_a_reach_overrun_an_undrawable_curve_and_a_pointer_drift() {
+    // S5, ring drift: radius 4 -> 24 plus half its 2 pt width is 25 pt.
+    assert!(ring_drift(24.0, 25.0, Curve::EaseOut, Anchor::Center).fits());
+    assert!(
+        !ring_drift(60.0, 40.0, Curve::EaseOut, Anchor::Center).fits(),
+        "a ring past its reach is refused"
+    );
+    assert!(!ring_drift(24.0, 24.9, Curve::EaseOut, Anchor::Center).fits());
+    // S5, burst cue: 100 pt/s for 0.35 s with no drag is 35 pt, plus the
+    // 4 pt dot's 2 pt radius: 37 pt, give or take a rounding.
+    assert!(burst_cue(&BURST_WITHIN, 37.1).fits());
+    assert!(
+        !burst_cue(&BURST_WITHIN, 36.9).fits(),
+        "a burst past its reach is refused"
+    );
+    // S6: a curve the emitter cannot draw is refused, not swapped.
+    assert!(!burst_cue(&BURST_SNAP, 96.0).fits());
+    assert!(!burst_cue(&BURST_BEZIER, 96.0).fits());
+    assert!(!ring_drift(24.0, 40.0, Curve::Snap, Anchor::Center).fits());
+    assert!(!ring_drift(24.0, 40.0, Curve::EASE, Anchor::Center).fits());
+    // M6: `Props` has no pointer, so a drift cannot follow it.
+    assert!(!ring_drift(24.0, 40.0, Curve::EaseOut, Anchor::Pointer).fits());
+    // A feel holding a refused recipe does not fit either.
+    static RING_PAST_REACH: Ambient = ring_drift(60.0, 40.0, Curve::EaseOut, Anchor::Center);
+    static FX_PAST_REACH: EffectSet = EffectSet::NONE.ambient(&RING_PAST_REACH);
+    static FEEL_PAST_REACH: Feel =
+        PROBE_FEEL
+            .derive("PastReach")
+            .fx(Part::Key, Finish::Neutral, &FX_PAST_REACH);
+    assert!(!FEEL_PAST_REACH.fits());
+}
+
+// ---------------------------------------------------------------------------
+// 16. Review S1: a `when: DISABLED` drift starts on a disabled control (WM1
+//     holds no motion for it, and ambient does not read that)
+// ---------------------------------------------------------------------------
+
+static DRIFT_DISABLED: Ambient = Ambient {
+    when: States::DISABLED,
+    kind: AmbientKind::Drift {
+        emitter: Emitter::Ring {
+            from: 4.0,
+            to: 24.0,
+            width: [2.0, 0.5],
+            ease: Curve::EaseOut,
+            fade: Curve::Linear,
+            token: Token::Success,
+            blend: Blend::Over,
+        },
+        period_ms: 1_600,
+        anchor: Anchor::Center,
+        reach: 40.0,
+    },
+};
+static FX_DRIFT_DISABLED: EffectSet = EffectSet::NONE.ambient(&DRIFT_DISABLED);
+static FEEL_DRIFT_DISABLED: Feel =
+    PROBE_FEEL
+        .derive("DriftDisabled")
+        .fx(Part::Key, Finish::Neutral, &FX_DRIFT_DISABLED);
+
+#[test]
+fn a_disabled_drift_starts_on_a_disabled_control_only() {
+    #[derive(PartialEq)]
+    struct EnabledAndDisabled;
+    impl Component for EnabledAndDisabled {
+        fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+            ui.column(Flex::column().gap(6.0), |ui| {
+                ui.add(Button::new(()));
+                ui.add(Button::new(()).enabled(false));
+            });
+        }
+    }
+    let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
+    let themes = {
+        let mut lease = unrooted.lease();
+        let themes = THEME.install(&mut lease);
+        let id = themes.add_feel(&mut lease, &FEEL_DRIFT_DISABLED);
+        themes.set_feel(&mut lease, id);
+        themes
+    };
+    let mut phases = unrooted.root(themes.root(EnabledAndDisabled));
+    phases.set_viewport(240, 120, 1.0);
+    let mut delta = FrameDelta::with_capacity(CAP);
+    let t0 = Instant::now();
+    let recs = published(&mut phases, true, t0, t0, &mut delta);
+    assert_eq!(recs.len(), 1, "only the disabled button drifts");
+    let disabled = nodes_of::<ButtonBody<()>>(&phases)[1];
+    let row = phases
+        .origin_row(disabled)
+        .and_then(|p| RowIndex::new(p.index()).ok())
+        .expect("the disabled button's row");
+    assert_eq!(RowIndex::new(recs[0].row), Ok(row));
+    assert_eq!(recs[0].kind(), Some(EmitterKind::Ring));
+}
+
+// ---------------------------------------------------------------------------
+// 17. Review B1's perfcheck row: `widgets/feel_ambient_switch_2k`'s load
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_feel_ambient_switch_load_switches_and_allocates_nothing_once_warm() {
+    // Each frame asserts its visits and the drifts it starts or retires.
+    let mut load = kui_widgets::ab::FeelAmbientSwitchLoad::new();
+    for _ in 0..4 {
+        std::hint::black_box(load.frame());
+    }
+    let (allocs, ()) = allocations(|| {
+        for _ in 0..8 {
+            std::hint::black_box(load.frame());
+        }
+    });
+    assert_eq!(allocs, 0, "a warm feel-ambient switch allocates nothing");
 }

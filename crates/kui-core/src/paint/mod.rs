@@ -275,6 +275,10 @@ pub(crate) struct Scratch {
     pub(crate) bad_groups: u64,
     /// Text verb calls in Paint when the window has no text engine.
     pub(crate) textless: u64,
+    /// The nodes whose Paint asked for a `Props` run
+    /// (`PaintCx::request_props`), until the pass's boundary lists them.
+    /// Held here, behind the painter's box, so `Phases` does not grow.
+    pub(crate) props_asks: Vec<NodeId>,
 }
 
 impl Scratch {
@@ -286,6 +290,7 @@ impl Scratch {
             grows: 0,
             bad_groups: 0,
             textless: 0,
+            props_asks: Vec::new(),
         }
     }
 
