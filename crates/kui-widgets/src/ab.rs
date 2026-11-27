@@ -13,6 +13,7 @@
 //! did less stops the run instead of reading as faster. The asserts are a
 //! few compares a frame on both sides.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use kui_core::cells::Local;
@@ -20,9 +21,13 @@ use kui_core::input::{Button as Pointer, Input, Modifiers, Pending, Point, Stamp
 use kui_core::layout::{Flex, Size, SizedBox};
 use kui_core::node::{MountSpec, NodeId, NodeKind, SegmentSpec};
 use kui_core::paint::CornerRadii;
-use kui_core::phase::{Body, Config, PAINT, PROPS, PaintCx, Phases, Rd, StateId, lane};
+use kui_core::phase::{
+    Action, BUILD, Body, Config, MEASURE, Marks, PAINT, PLACE, PROPS, PaintCx, Phases, Rd,
+    SEMANTICS, StateId, TextConfig, lane,
+};
 use kui_core::visits::Visits;
 use kui_records::{DeltaCapacity, FrameDelta, PaletteEntry, RowWrite};
+use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextStyle};
 
 use crate::feel::{Curve, Feel, Finish, MOTION_MS, Part, Press, Recipe, Sweep, Transition};
 use crate::look::{Theme, WidgetProps};
@@ -428,6 +433,176 @@ impl Widget for Leaf {
 
     fn make() -> LeafBody {
         LeafBody { seen: 0 }
+    }
+}
+
+kui_core::state! {
+    /// [`RebindLoad`]'s state.
+    struct Clicks {
+        /// Read by the root's view alone: each frame's write re-runs it.
+        tick: Local<u64>,
+        /// What every button's action counts. No frame fires one.
+        clicks: Local<u64>,
+    }
+}
+
+/// The buttons' action: count a click.
+fn click(clicks: &mut Clicks, marks: &mut Marks) {
+    clicks.clicks.edit(marks, |n| *n = n.wrapping_add(1));
+}
+
+/// Every button's label: a shared payload, so a compare reads its pointer.
+const REBIND_LABEL: &str = "Go";
+
+/// What a [`RebindLoad`] frame changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RebindStep {
+    /// `widgets/rebind_1k_buttons`: nothing. Every button is named again
+    /// with equal props, and its node runs no lane.
+    Equal,
+    /// `widgets/rebind_1k_buttons_one_changed`, the control: button 0's
+    /// finish alternates between Neutral and Primary, so its node runs its
+    /// lanes again and the other 999 compare equal.
+    OneChanged,
+}
+
+/// `widgets/rebind_1k_buttons` and its control: [`KEYS`] labelled
+/// buttons, each with an [`Action::on`], in rows of 40 under a root
+/// component whose view reads a tick.
+///
+/// Per frame the tick changes, the root's view re-runs, and the builder
+/// rebinds every button: one props compare each (the label, its style,
+/// the action, the finish, the look). It is the compare path a change to
+/// widget props, actions or the builder reshapes.
+pub struct RebindLoad {
+    phases: Phases,
+    delta: FrameDelta,
+    st: StateId<Clicks>,
+    step: RebindStep,
+}
+
+impl RebindLoad {
+    /// The buttons in a 2,048-pixel square at scale 1 on the neutral
+    /// `probe` theme, their labels shaped from `fonts`, past the first
+    /// frame.
+    #[must_use]
+    pub fn new(step: RebindStep, fonts: Arc<FontLibrary>) -> Self {
+        Self::with_theme(step, fonts, probe::THEME)
+    }
+
+    /// [`Self::new`] on `theme`.
+    ///
+    /// # Panics
+    ///
+    /// When the first frame does not paint every button.
+    #[must_use]
+    pub fn with_theme(step: RebindStep, fonts: Arc<FontLibrary>, theme: Theme) -> Self {
+        let mut declared = DeclaredStyles::new();
+        let style = declared.declare(&TextStyle::default().font_size(13.0).max_lines(1));
+        let config = Config {
+            nodes: 2 * KEYS,
+            rows: 3 * KEYS + 64,
+            ..Config::default()
+        }
+        .with_text(TextConfig::new(fonts, declared));
+        let mut unrooted = Phases::unrooted(config, || {}, |_| {});
+        unrooted.set_viewport(VIEW.0, VIEW.1, 1.0);
+        let (themes, st) = {
+            let mut lease = unrooted.lease();
+            let themes = theme.install(&mut lease);
+            let st = lease.insert_state(|cx| Clicks {
+                tick: cx.local(0),
+                clicks: cx.local(0),
+            });
+            (themes, st)
+        };
+        let phases = unrooted.root(themes.root(Buttons { st, style, step }));
+        let mut load = Self {
+            phases,
+            delta: FrameDelta::with_capacity(DeltaCapacity::STARTING),
+            st,
+            step,
+        };
+        let first = run(&mut load.phases, &mut load.delta);
+        assert!(first.lane(PAINT) >= KEYS as u64, "every button painted");
+        load.delta.reset();
+        load
+    }
+
+    /// One frame: a tick, the root's view, every button rebound. Returns
+    /// what it visited, folded.
+    ///
+    /// # Panics
+    ///
+    /// When the frame did other than its step's work: the view did not
+    /// run, a node was not compared, or a button other than the changed
+    /// one ran a lane or wrote its segment.
+    #[inline]
+    pub fn frame(&mut self) -> u64 {
+        self.phases.lease().update(self.st, |clicks, marks| {
+            clicks.tick.edit(marks, |t| *t += 1)
+        });
+        let visits = run(&mut self.phases, &mut self.delta);
+        check_rebind(self.step, visits, &self.delta);
+        self.delta.reset();
+        fold(visits)
+    }
+}
+
+/// The nodes a [`RebindLoad`]'s view names: the column, its rows and the
+/// buttons.
+pub const REBIND_NODES: u64 = (1 + KEYS / ROW + KEYS) as u64;
+
+/// A [`RebindLoad`] frame's positive controls: the root's view ran and
+/// compared every node it names, and each lane visited exactly the nodes
+/// the step's change reaches. With equal props no button runs a lane; with
+/// one finish changed that button alone runs Measure (its size comes out
+/// the same, so nothing climbs), Paint and Props (its chassis rows), and
+/// writes its segment.
+fn check_rebind(step: RebindStep, visits: Visits, delta: &FrameDelta) {
+    assert_eq!(visits.compares(), REBIND_NODES, "every node is compared");
+    let lanes = [BUILD, MEASURE, PLACE, PAINT, PROPS, SEMANTICS].map(|lane| visits.lane(lane));
+    let (expected, segments) = match step {
+        RebindStep::Equal => ([1, 0, 0, 0, 0, 0], 0),
+        RebindStep::OneChanged => ([1, 1, 0, 1, 1, 0], 1),
+    };
+    assert_eq!(
+        lanes, expected,
+        "the visits of Build, Measure, Place, Paint, Props and Semantics"
+    );
+    assert_eq!(visits.nodes_visited(), expected.iter().sum::<u64>());
+    assert_eq!(delta.segments().len(), segments, "the segments written");
+}
+
+/// [`RebindLoad`]'s view.
+#[derive(PartialEq)]
+struct Buttons {
+    st: StateId<Clicks>,
+    style: StyleId,
+    step: RebindStep,
+}
+
+impl Component for Buttons {
+    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        let tick = *rd.local(&rd.state(self.st).tick);
+        let flip = self.step == RebindStep::OneChanged && tick % 2 == 1;
+        let on_click = Action::on(self.st, click);
+        ui.column(Flex::column().gap(4.0), |ui| {
+            for row in 0..KEYS / ROW {
+                ui.key(row as u64).row(Flex::row().gap(4.0), |ui| {
+                    for i in row * ROW..(row + 1) * ROW {
+                        let finish = if i == 0 && flip {
+                            Finish::Primary
+                        } else {
+                            Finish::Neutral
+                        };
+                        let button =
+                            Button::labeled(REBIND_LABEL, self.style, on_click).finish(finish);
+                        ui.key(i as u64).add(button);
+                    }
+                });
+            }
+        });
     }
 }
 

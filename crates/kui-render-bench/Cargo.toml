@@ -101,6 +101,12 @@ harness = false
 name = "core_alloc"
 harness = false
 
+# The widgets' rebind rows: 1,000 labelled buttons rebound with equal props
+# (`widgets/rebind_1k_buttons`) and its one-changed control.
+[[bench]]
+name = "widgets_alloc"
+harness = false
+
 [[bin]]
 name = "kui-first-light"
 path = "src/bin/kui-first-light.rs"
