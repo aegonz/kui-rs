@@ -245,6 +245,7 @@ fn refuses_a_window_and_bad_arguments_without_exit_code_two() {
         "quads/1k/tick",
         "quads/145k/static",
         "quads/145k/tick",
+        "quads_class_flip/145k/roam",
     ] {
         assert!(names.contains(name), "{names}");
     }
