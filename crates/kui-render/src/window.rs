@@ -2470,16 +2470,18 @@ impl WindowRenderer {
             && self.band.as_deref().is_some_and(|b| !b.items.is_empty())
     }
 
-    /// Whether the overlay band draws an emitter ([`EmitterRec`]): emitters
-    /// move with no delta, so a host applies an empty one at a frame whose
-    /// time an emitter is due at, and the band draws there alone. Static
-    /// overlay runs change only through deltas.
+    /// Whether the overlay band draws an emitter ([`EmitterRec`]) or holds
+    /// one that starts later ([`Self::emitter_wake_ns`]): emitters move with
+    /// no delta, so a host applies an empty one at a frame whose time an
+    /// emitter is due at, and the band draws there alone. Static overlay
+    /// runs change only through deltas.
     ///
     /// [`EmitterRec`]: kui_records::EmitterRec
     pub fn has_band_emitters(&self) -> bool {
         !self.lost
             && !self.store.resync.is_lost()
-            && self.band.as_deref().is_some_and(|b| b.has_emitter_items)
+            && (self.band.as_deref().is_some_and(|b| b.has_emitter_items)
+                || self.store.emitter_wake_ns(true).is_some())
     }
 
     /// Whether the overlay band requires a composite present even when

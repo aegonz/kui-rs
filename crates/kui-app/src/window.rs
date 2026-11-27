@@ -651,6 +651,11 @@ impl<'w> AppearanceCx<'w> {
 ///
 /// The window's viewport is set before the closure runs, so [`Lease::scale`]
 /// and [`Lease::text_mut`] already see the window's initial scale.
+///
+/// The runner opens a window covered, until the window server reports it
+/// visible, and a covered core snaps staged eases and palette fades and
+/// drops band one-shots not yet stamped: an animation started here does not
+/// play, and the first frame shows its end.
 pub struct SetupCx<'w> {
     lease: Lease<'w>,
     viewport: Viewport,
@@ -1052,15 +1057,41 @@ impl CoreWindow {
     /// takes it ([`UiCore::take_background`], after the frame's present call
     /// or the event), the main thread paints the native window and its
     /// view's layer ([`kui_host::app::host_calls::HostCall::Background`]),
-    /// and the loop the surface's layer. An unchanged colour makes no call. The renderer's clear colour stays: a window
-    /// whose clear follows a palette slot (`WindowOptions::clear_slot`)
-    /// changes both through the palette.
+    /// and the loop the surface's layer. An unchanged colour makes no call.
+    /// The renderer's clear colour stays: a window whose clear follows a
+    /// palette slot (`WindowOptions::clear_slot`) changes both through the
+    /// palette. A clear-slot colour still held for a fade's end is dropped:
+    /// the newest write wins.
     pub fn set_background(&mut self, color: Color) {
+        self.clear_background = None;
         if self.background == Some(color) {
             return;
         }
         self.background = Some(color);
         self.pending_surface_background = Some(color);
+    }
+
+    /// Hand the clear slot's held colour to the host once no palette fade
+    /// moves it ([`Self::set_background`]).
+    fn flush_clear_background(&mut self) {
+        if !self.phases.palette_fading()
+            && let Some(color) = self.clear_background
+        {
+            self.set_background(color);
+        }
+    }
+
+    /// Whether an appearance event's handlers and motion cap left the
+    /// phases work. With none left, a fade they ended (cancelled, or
+    /// snapped onto the value it showed) writes no palette again, so the
+    /// clear slot's held colour goes to the host now; a snap that left its
+    /// end to write hands it over after that frame.
+    fn appearance_frame(&mut self) -> bool {
+        let wants = self.phases.wants_frame();
+        if !wants {
+            self.flush_clear_background();
+        }
+        wants
     }
 
     /// The OS appearance and motion and power preferences, as the host last
@@ -1463,12 +1494,12 @@ impl CoreWindow {
         // The clear slot's colour is the window's background too (`F-350`),
         // handed to the host once the palette stops moving: the native
         // background shows only where no drawable covers the window, so a
-        // fade's in-between colours are never seen there.
-        if let Some(color) = self.clear_background
-            && !self.phases.palette_fading()
-        {
-            self.clear_background = None;
-            self.set_background(color);
+        // fade's in-between colours are never seen there. A delta the
+        // renderer did not take (overflowed, or awaiting its FULL resync)
+        // hands nothing over: its palette reached no one, and the resync's
+        // writes the slot again.
+        if !overflowed && !resync {
+            self.flush_clear_background();
         }
         // A shown frame answers the FULL duty, unless the renderer asked
         // for another; a clean one leaves it owed, and a refit or landing
@@ -1612,11 +1643,12 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
             }
             // A frame only for what the handlers or the motion cap left the
             // phases (a scheme's fade, a snapped or resumed motion); a
-            // background alone reaches the host with no frame.
+            // background alone reaches the host with no frame, as does a held
+            // clear colour whose fade they ended with nothing left to draw.
             WindowEvent::ThemeChanged { scheme } if self.appearance.color_scheme != *scheme => {
                 self.appearance.color_scheme = *scheme;
                 self.notify_appearance(true);
-                return self.phases.wants_frame();
+                return self.appearance_frame();
             }
             WindowEvent::SystemPreferencesChanged {
                 reduce_motion,
@@ -1628,7 +1660,7 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
                 self.appearance.low_power = *low_power;
                 self.phases.set_motion_cap(os_motion_cap(self.appearance));
                 self.notify_appearance(false);
-                return self.phases.wants_frame();
+                return self.appearance_frame();
             }
             _ => {}
         }

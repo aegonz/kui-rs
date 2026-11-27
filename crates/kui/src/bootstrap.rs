@@ -10,6 +10,7 @@
 
 use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use kui_app::{RendererCapacity, RunError, SetupCx, SystemColorScheme, WindowOptions};
 use kui_core::phase::Config;
@@ -17,10 +18,11 @@ use kui_text::{FontLibrary, FontLibraryBuilder, StyleId, SystemFonts, TextStyle}
 use kui_types::Size;
 use kui_widgets::{AppRoot, ChromeBlock, Component, SchemeId, Theme, Themes, Token};
 
-/// The palette slot an [`App`]'s background follows by default (`F-350`):
-/// the ambient scheme's [`Token::Bg`], so a scheme switch or fade moves the
-/// window's clear colour, its native background and its layer's with the
-/// palette, and no record is written again.
+/// The palette slot an [`App`]'s background follows by default (`F-350`).
+///
+/// It is the ambient scheme's [`Token::Bg`], so a scheme switch or fade
+/// moves the window's clear colour, its native background and its layer's
+/// with the palette, and no record is written again.
 pub const DEFAULT_CLEAR_SLOT: u16 = ChromeBlock::AMBIENT.base() + Token::Bg as u16;
 
 /// A window on `theme`, opened by [`Self::run`].
@@ -138,8 +140,9 @@ impl App {
 
     /// The palette slot the window's background follows
     /// ([`WindowOptions::clear_slot`]): [`DEFAULT_CLEAR_SLOT`], the
-    /// scheme's background, unless set. `None` keeps the theme's opening
-    /// background for the window's life, whatever scheme it holds.
+    /// scheme's background, unless set. `None` keeps the window's opening
+    /// background (the theme's, or the one [`Setup::follow_system`] opens
+    /// on) for its life, whatever scheme it holds.
     pub const fn clear_slot(mut self, slot: Option<u16>) -> Self {
         self.clear_slot = slot;
         self
@@ -224,8 +227,9 @@ impl Setup<'_, '_> {
 
     /// Hold scheme `dark` or `light` as the OS colour scheme is, now and on
     /// each change (`WT2`, `F-219`): the window opens on the chosen
-    /// scheme's background, the theme's schemes switch (or fade, at
-    /// [`Themes::crossfade`]) with the OS, and with
+    /// scheme's background (at once, whatever [`Themes::crossfade`] holds),
+    /// the theme's schemes switch (or fade, at [`Themes::crossfade`]) with
+    /// the OS, and with
     /// [`DEFAULT_CLEAR_SLOT`] so does the window's background. A motion or
     /// power change switches nothing, so a scheme the app chose since
     /// stays until the OS scheme next changes. It composes with the
@@ -237,7 +241,7 @@ impl Setup<'_, '_> {
             SystemColorScheme::Light => light,
         };
         let now = pick(self.cx.system_color_scheme());
-        let _ = themes.set_scheme(self.cx.lease(), now);
+        let _ = themes.switch_scheme_over(self.cx.lease(), now, Duration::ZERO);
         // The window opens on the scheme's background, not the installed
         // one's, before its first frame.
         let background = themes.layer_background(self.cx.lease());
