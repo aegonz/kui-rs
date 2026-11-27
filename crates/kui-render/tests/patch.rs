@@ -11,7 +11,8 @@
 //! Beside it: quads whose class flips (a flat fill to a gradient and back,
 //! alone or inside a run of several records, at the default slim threshold
 //! and at one low enough that markers cut the lists, and a gradient roaming
-//! over a page cut in many sub-lists for 300 frames), spare slots drawing
+//! for 300 frames over a page cut in many sub-lists and over a page built
+//! with none, whose one draw the patches cut around it), spare slots drawing
 //! nothing through each kind's shader, a direct unit whose count ticks (its
 //! frames build exactly, with no spare slot), and a frame with more changes
 //! than the store notes. The reference draws every quad with the full
@@ -441,9 +442,10 @@ fn patched_lists_draw_what_the_reference_draws() {
 
 /// A quad that turns from a flat fill to a gradient and back keeps its
 /// box, its run and its count: only its run's class changes
-/// (`Run::SLIM`). Its entry is read again; a sub-list's first full entry
-/// turns its draw full in place, and its last turning slim turns it slim
-/// again, so every such frame patches (none builds the lists again). At the default threshold and at 8 (markers cut the lists, and
+/// (`Run::SLIM`). Its entry is read again; one that turns full cuts its
+/// sub-list's slim draw around it, and one that turns slim joins the
+/// pieces again, so every such frame patches (none builds the lists
+/// again). At the default threshold and at 8 (markers cut the lists, and
 /// the flips land in cut sub-lists), every frame draws what the all-full
 /// reference draws, and a frame with a gradient draws full.
 #[test]
@@ -591,6 +593,90 @@ fn a_roaming_gradient_leaves_no_sub_list_full() {
     // Eight pairs keep a gradient, and the roam adds one sub-list at most.
     eprintln!("roam: at most {most} full draws");
     assert!(most <= 9, "{most}");
+}
+
+/// A gradient roams over a page built with none. Frame 1 gives a cell an
+/// inner quad, flat: a count change, which builds the lists (built
+/// exactly) again with spans and no full entry, so the page (256 cells of
+/// one quad, one of two) is one sub-list in one slim draw. Then for 300 frames a gradient roams (the
+/// cell before turns flat): at a threshold of 8 each frame cuts the draw
+/// around the gradient's quad (slim, full, slim; a remainder under 8 slots
+/// joins the full piece) and joins it again as the gradient leaves. Every
+/// frame patches, draws what the all-full reference draws, and draws one
+/// piece full: in three draws, or two when the gradient is within 8 cells
+/// of the page's start or end.
+#[test]
+fn a_gradient_roaming_a_plain_page_cuts_its_draw_around_it() {
+    let shared = common::shared();
+    let write = |delta: &mut FrameDelta, index: usize, gradient: bool| {
+        let quad = QuadRec::new(cell(index), Paint::slot(1), RowIndex::ZERO).with_radii([2.0; 4]);
+        let quad = if gradient {
+            quad.with_gradient(Paint::slot(2), 90.0)
+        } else {
+            quad
+        };
+        let mut segment = delta.begin_segment(header(index));
+        segment.push_one(&quad);
+        segment.finish();
+    };
+    let first = full_by(CELLS, |delta, index| write(delta, index, false));
+    let mut pair = Pair::split(&shared, config(), &first, 8);
+    let mut rng = Rng(0x1f83_d9ab_fb41_bd6b);
+    let mut delta = FrameDelta::new();
+    let mut roaming: Option<usize> = None;
+    for frame in 1..=301u32 {
+        delta.reset();
+        if frame == 1 {
+            // Cell 0 takes an inner quad, flat.
+            let [x0, y0, x1, y1] = cell(0);
+            let inner = [x0 + 2.0, y0 + 2.0, x1 - 2.0, y1 - 2.0];
+            let mut segment = delta.begin_segment(header(0));
+            segment.push_one(
+                &QuadRec::new(cell(0), Paint::slot(1), RowIndex::ZERO).with_radii([2.0; 4]),
+            );
+            segment.push_one(&QuadRec::new(inner, Paint::slot(2), RowIndex::ZERO));
+            segment.finish();
+        } else {
+            let before = roaming.take();
+            if let Some(index) = before {
+                write(&mut delta, index, false);
+            }
+            let index = loop {
+                let index = rng.below(CELLS as u64) as usize;
+                if Some(index) != before {
+                    break index;
+                }
+            };
+            write(&mut delta, index, true);
+            roaming = Some(index);
+        }
+        let what = format!("frame {frame}");
+        let report = pair.frame(&shared, &delta, &what);
+        if frame == 1 {
+            assert!(
+                report.lists_built && report.draws == 1 && report.full_draws == 0,
+                "{what}: one slim draw; {report:?}"
+            );
+        } else {
+            assert!(
+                report.lists_patched && !report.lists_built,
+                "{what}: a class flip patches; {report:?}"
+            );
+            // Eight cells or more from both ends, the gradient's quad is
+            // cut out alone (every cell's span holds a slot or more).
+            let index = roaming.expect("a gradient roams");
+            let inner = (8..CELLS - 8).contains(&index);
+            assert!(
+                report.full_draws == 1
+                    && if inner {
+                        report.draws == 3
+                    } else {
+                        (2..=3).contains(&report.draws)
+                    },
+                "{what}: cell {index}'s piece full; {report:?}"
+            );
+        }
+    }
 }
 
 /// Grid cell `index`'s box.

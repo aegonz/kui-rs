@@ -32,12 +32,24 @@
 //! list). So painter's order holds, and a page of short slim blocks between
 //! full ones stays one draw; a bucket with no full entry is one slim draw.
 //! A build over a painter list with no full entry (the store counts them)
-//! does none of this work: every sub-list is slim. A patch moves no entry
-//! between draws. Each sub-list counts its full entries
-//! ([`Lists::sub_full`]): a patch that gives a sub-list drawn slim its first
-//! full entry turns its draw full in place (the full pipeline draws every
-//! quad), and one that leaves it none turns it slim again, with no slot
-//! written either way. The next build cuts slim blocks out again.
+//! does none of this work: every sub-list is slim.
+//!
+//! **Pieces.** A patch moves no entry between sub-lists, but it may cut a
+//! sub-list's draw into pieces: draws over consecutive stretches of its
+//! slots, slim and full in turn. An entry that turns full in a slim piece
+//! cuts it around its span (slim before it, full over it, slim after it);
+//! a slim remainder under [`Split::slim_min`] slots stays in the full
+//! piece, as a build keeps short slim blocks in their full sub-list, and
+//! the full piece then takes in the full one beyond it. An entry that turns
+//! slim leaves its full piece: past the nearest full entries on either
+//! side, what holds none turns slim, so a piece left with none joins the
+//! slim pieces beside it, and one splits where a slim gap of `slim_min`
+//! slots opens. Each full piece holds a full entry, so a patch adds at most
+//! two draws per full piece, and its slim pieces hold `slim_min` slots or
+//! more: a sub-list draws in at most two pieces per `slim_min` of its
+//! slots, as many as a build's markers would cut. No slot is written either
+//! way, and a page built with no full entry (one sub-list per bucket) takes
+//! the same path. The next build cuts slim blocks out again.
 //!
 //! **Patching.** A build *with spans* gives each ordered entry a span of
 //! its sub-list: its first slot and a capacity of at least its records,
@@ -59,6 +71,8 @@
 //! its kind: no slack lets a patch take that entry (a direct unit may be
 //! made or broken), so the frame builds exactly ([`Patch::Exact`]).
 
+use std::ops::Range;
+
 use super::SLIM_MIN;
 use crate::kinds::DRAWN;
 use crate::store::{BARRIER, MAX_RECORDS, PRun};
@@ -67,6 +81,9 @@ const S: usize = DRAWN.len();
 
 /// [`Lists::sub_item`] of a sub-list with no draw.
 const NO_ITEM: u32 = u32::MAX;
+
+/// [`Lists::starts`] of a draw that is no sub-list's piece.
+const NO_ENTRY: u32 = u32::MAX;
 
 /// An order-list slot that draws nothing: spare room in a span. Record
 /// indices stay below [`MAX_RECORDS`], so no record is `SKIP`; bit 31 stays
@@ -254,9 +271,10 @@ struct Span {
     cap: u32,
     /// The records it holds.
     held: u32,
-    /// Its sub-list, and in the top bit ([`Span::FULL`]) whether its
-    /// sub-list counts it full ([`Lists::sub_full`]). Packed so a span stays
-    /// 16 bytes, four to a cache line, for the patch's scattered reads.
+    /// Its sub-list, and in the top bit ([`Span::FULL`]) whether it is
+    /// counted full: its class as the lists last placed it. Packed so a
+    /// span stays 16 bytes, four to a cache line, for the patch's scattered
+    /// reads.
     sub: u32,
 }
 
@@ -315,12 +333,22 @@ pub(crate) struct Lists {
     /// Per sub-list: the records it holds, and its kind's slot.
     live: Vec<u32>,
     sub_slot: Vec<u8>,
-    /// Per sub-list: its entries counted full (with spans, each noted in
+    /// Per sub-list, at build: its full entries (with spans, each noted in
     /// its span). It is drawn slim with none, else full.
     sub_full: Vec<u32>,
-    /// Per sub-list: its draw's index in [`Self::items`], or [`NO_ITEM`]
-    /// when it holds no slot.
+    /// Per sub-list: its first draw's index in [`Self::items`], or
+    /// [`NO_ITEM`] when it holds no slot. A build draws each in one piece.
     sub_item: Vec<u32>,
+    /// Built with spans, per draw: of a sub-list's piece, the painter entry
+    /// whose span starts it (a grow moves the entry, and the piece's first
+    /// slot follows it); [`NO_ENTRY`] for the others.
+    starts: Vec<u32>,
+    /// The pieces a patch cut, past one per sub-list.
+    extra: u32,
+    /// The patch grew a span while some sub-list drew in pieces.
+    moved: bool,
+    /// The patch changed an entry's class.
+    reclassed: bool,
     /// Per sub-list, while scattering with spans: records placed so far.
     filled: Vec<u32>,
     /// The slot ranges (`start..end`) the frame's patch rewrote.
@@ -437,7 +465,7 @@ impl Lists {
         } else {
             self.scatter::<false>(painter, layer)
         };
-        self.draws(max_layer, total);
+        self.draws(max_layer, total, spans);
         self.patchable = spans;
         self.held = ordered as u32;
         Ok(())
@@ -637,9 +665,14 @@ impl Lists {
             room(scratch, subs);
         }
         room(&mut self.sub_slot, subs);
-        // A draw per sub-list and per direct unit, and a barrier per epoch.
-        room(&mut self.items, subs + self.direct + self.epoch_base.len());
+        // A draw per sub-list and per direct unit, a barrier per epoch, and
+        // the pieces a patch may cut: as many as the markers a build may
+        // cut, two per `slim_min` slots (a patch's slim pieces hold that
+        // many), and never more than the entries (each piece holds one).
+        let draws = subs + self.direct + self.epoch_base.len() + markers.min(entries);
+        room(&mut self.items, draws);
         if !self.no_spans {
+            room(&mut self.starts, draws);
             room(&mut self.spans, entries);
         }
     }
@@ -832,10 +865,13 @@ impl Lists {
         total
     }
 
-    /// The draws: per epoch, per bucket, its sub-lists and units in turn
-    /// (a marker draws nothing), a barrier between epochs.
-    fn draws(&mut self, max_layer: &[u32], total: u32) {
+    /// The draws: per epoch, per bucket, its sub-lists (each in one piece)
+    /// and units in turn (a marker draws nothing), a barrier between epochs;
+    /// with `spans`, each piece's first entry.
+    fn draws(&mut self, max_layer: &[u32], total: u32, spans: bool) {
         self.items.clear();
+        self.starts.clear();
+        self.extra = 0;
         self.sub_item.clear();
         self.sub_item.resize(self.counts.len(), NO_ITEM);
         let slim_on = self.split.slim;
@@ -844,6 +880,9 @@ impl Lists {
         for (epoch, &top) in max_layer.iter().enumerate() {
             if epoch > 0 {
                 self.items.push(Item::BARRIER);
+                if spans {
+                    self.starts.push(NO_ENTRY);
+                }
             }
             for layer in 0..=top {
                 for slot in 0..S as u8 {
@@ -860,6 +899,9 @@ impl Lists {
                                 first: position,
                                 count,
                             });
+                            if spans {
+                                self.starts.push(self.owner[position as usize]);
+                            }
                             position += count;
                         }
                         if rank < self.unit_count[bucket] as usize {
@@ -873,6 +915,9 @@ impl Lists {
                                     first: unit.first,
                                     count: unit.count,
                                 });
+                                if spans {
+                                    self.starts.push(NO_ENTRY);
+                                }
                             }
                         }
                     }
@@ -942,12 +987,18 @@ impl Lists {
     /// broken). Otherwise [`Patch::Spans`] when the lists have no spans, an
     /// entry has none (it held no records, or was in a direct unit), a
     /// grow finds no spare slot in reach, a sub-list is left more than half
-    /// spare, or the changes pass the ranges the lists hold.
+    /// spare, the changes pass the ranges the lists hold, or a cut finds no
+    /// room for its draws.
+    ///
+    /// An entry whose class changed is counted again as it goes; once the
+    /// frame's moves are done, its sub-list's pieces are cut or joined
+    /// around it ([`Self::repiece`]).
     pub(crate) fn patch(&mut self, painter: &[PRun], changed: &[u32], direct_min: u32) -> Patch {
         self.dirty.clear();
         if !self.patchable {
             return Self::rebuild(painter, changed, direct_min);
         }
+        (self.moved, self.reclassed) = (false, false);
         self.gather(changed);
         // The last segment read, and its records of each kind.
         let mut segment = (u32::MAX, [0u32; S]);
@@ -962,24 +1013,47 @@ impl Lists {
                 return Self::rebuild(painter, &changed[at + 1..], direct_min);
             }
         }
-        // A grow may move an entry whose class the frame changed before its
-        // own patch counts it again; by now every changed entry is counted
-        // as it stands, and none full sits in a slim draw.
+        // The pieces follow the moves, then the classes: neither is done in
+        // the loop, whose every change pays for any call it makes (about 25
+        // instructions a changed entry on `render/quads_145k_churn`).
+        let moved = self.moved;
+        if moved {
+            self.follow();
+        }
+        if self.reclassed && self.split.slim && !self.repiece(changed) {
+            return Patch::Spans;
+        }
+        // Every changed entry is counted as it stands, each sits whole in a
+        // piece, and none full in a slim one; so do the entries a grow moved.
         debug_assert!(
             changed.iter().all(|&index| {
                 let entry = painter[index as usize];
-                self.span_of(index).is_none_or(|span| {
-                    span.full() != entry.slim
-                        && (entry.slim
-                            || self
-                                .items
-                                .get(self.sub_item[span.sub()] as usize)
-                                .is_none_or(|item| item.full))
-                })
+                self.span_of(index)
+                    .is_none_or(|span| span.full() != entry.slim && self.sits(span))
             }),
-            "a patched entry counted against its class, or full in a slim draw"
+            "a patched entry counted against its class, or not in its piece"
+        );
+        debug_assert!(
+            !moved || self.rewritten_sit(),
+            "a moved entry not in its piece"
         );
         Patch::Done
+    }
+
+    /// Every span in the rewritten ranges sits in its piece. For the debug
+    /// checks.
+    fn rewritten_sit(&self) -> bool {
+        self.dirty.iter().all(|&(start, end)| {
+            let mut at = start;
+            while at < end {
+                let span = self.spans[self.owner[at as usize] as usize];
+                if !self.sits(span) {
+                    return false;
+                }
+                at = span.pos + span.cap;
+            }
+            true
+        })
     }
 
     /// Patch entry `index`, which stands now as `entry`; false when the
@@ -992,10 +1066,13 @@ impl Lists {
         if self.sub_slot[sub] != entry.slot {
             return false;
         }
-        // Its class changed: its sub-list counts it again, and may turn
-        // full or slim in place. Most entries keep theirs.
+        // Its class changed: counted again now, and its sub-list's pieces
+        // cut or joined around it once the frame's moves are done. Most
+        // entries keep theirs.
         if span.full() == entry.slim {
-            span = self.reclass(index, span, !entry.slim);
+            span.sub ^= Span::FULL;
+            self.spans[index as usize] = span;
+            self.reclassed = true;
         }
         // Its class alone changed: the span holds its records already.
         if entry.count == span.held
@@ -1016,36 +1093,295 @@ impl Lists {
         !(spare > SPARE_FLOOR && 2 * spare > self.counts[sub])
     }
 
-    /// Count entry `index`, whose span is `span`, `full` (or slim) in its
-    /// sub-list: the sub-list's draw turns full at its first full entry
-    /// and slim again past its last, in place. The full pipeline draws
-    /// every quad and no slot moves, so painter's order holds and nothing
-    /// is uploaded. With the slim pipeline off every draw stays full. The
-    /// span as it now stands.
-    fn reclass(&mut self, index: u32, span: Span, full: bool) -> Span {
-        let sub = span.sub();
-        let span = Span {
-            sub: if full {
-                span.sub | Span::FULL
-            } else {
-                span.sub & !Span::FULL
-            },
-            ..span
-        };
-        self.spans[index as usize] = span;
-        let count = &mut self.sub_full[sub];
-        if full {
-            *count += 1;
-        } else {
-            *count -= 1;
+    /// Sub-list `sub`'s draws, its pieces: one, unless a patch cut it.
+    fn pieces(&self, sub: usize) -> Range<usize> {
+        let first = self.sub_item[sub];
+        if first == NO_ITEM {
+            return 0..0;
         }
-        // From none to one full entry, or from one to none.
-        if *count == u32::from(full)
-            && let Some(item) = self.items.get_mut(self.sub_item[sub] as usize)
+        let (first, end) = (first as usize, self.ends[sub]);
+        let mut last = first + 1;
+        while self
+            .items
+            .get(last)
+            .is_some_and(|item| item.ordered && item.first < end)
         {
-            item.full = full || !self.split.slim;
+            last += 1;
         }
-        span
+        first..last
+    }
+
+    /// Of the draws `pieces`, the one holding slot `pos`.
+    fn piece_at(&self, pieces: Range<usize>, pos: u32) -> usize {
+        pieces.start + self.items[pieces].partition_point(|item| item.first <= pos) - 1
+    }
+
+    /// The span `span` sits whole in one piece of its sub-list, a full one
+    /// when it counts full. For the debug checks.
+    fn sits(&self, span: Span) -> bool {
+        let pieces = self.pieces(span.sub());
+        if pieces.is_empty() {
+            return false;
+        }
+        let item = self.items[self.piece_at(pieces, span.pos)];
+        span.pos + span.cap <= item.first + item.count && (item.full || !span.full())
+    }
+
+    /// The pieces' first slots follow the entries that start them, which a
+    /// grow moved. A grow keeps painter's order within its sub-list, so each
+    /// piece keeps its entries and only its bounds move.
+    #[cold]
+    #[inline(never)]
+    fn follow(&mut self) {
+        for sub in 0..self.sub_item.len() {
+            let pieces = self.pieces(sub);
+            if pieces.len() < 2 {
+                continue;
+            }
+            for at in pieces.start + 1..pieces.end {
+                self.items[at].first = self.spans[self.starts[at] as usize].pos;
+            }
+            for at in pieces.clone() {
+                let next = if at + 1 < pieces.end {
+                    self.items[at + 1].first
+                } else {
+                    self.ends[sub]
+                };
+                self.items[at].count = next - self.items[at].first;
+            }
+        }
+    }
+
+    /// Each changed entry as its span now counts it: one counted full in a
+    /// slim piece cuts it ([`Self::cut`]), one counted slim in a full piece
+    /// leaves it ([`Self::join`]). The full pipeline draws every quad and no
+    /// slot moves, so painter's order holds and nothing is uploaded. False
+    /// when a cut finds no room for its draws.
+    #[cold]
+    #[inline(never)]
+    fn repiece(&mut self, changed: &[u32]) -> bool {
+        for &index in changed {
+            let Some(span) = self.span_of(index) else {
+                continue;
+            };
+            let pieces = self.pieces(span.sub());
+            if pieces.is_empty() {
+                continue;
+            }
+            let at = self.piece_at(pieces.clone(), span.pos);
+            let done = match (span.full(), self.items[at].full) {
+                (true, false) => self.cut(index, span, pieces, at),
+                (false, true) => self.join(span, pieces, at),
+                _ => true,
+            };
+            if !done {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Cut slim piece `at` of its sub-list's draws `pieces` around the span
+    /// `span` of entry `index`, which turned full: slim before it, full over
+    /// it, slim after it. A slim remainder under the threshold stays in the
+    /// full piece, as a build keeps short slim blocks in their full
+    /// sub-list, and the full piece then takes in the full one beyond it.
+    /// False when the draws have no room.
+    fn cut(&mut self, index: u32, span: Span, pieces: Range<usize>, at: usize) -> bool {
+        let least = self.split.slim_min.max(1);
+        let piece = self.items[at];
+        let (start, end) = (piece.first, piece.first + piece.count);
+        let (pos, past) = (span.pos, span.pos + span.cap);
+        let (left, right) = (pos - start < least, end - past < least);
+        let lo = if left && at > pieces.start {
+            at - 1
+        } else {
+            at
+        };
+        let hi = if right && at + 1 < pieces.end {
+            at + 2
+        } else {
+            at + 1
+        };
+        let from = if left { self.items[lo].first } else { pos };
+        let to = if right {
+            let item = self.items[hi - 1];
+            item.first + item.count
+        } else {
+            past
+        };
+        let mut new = [(piece, NO_ENTRY); 3];
+        let mut made = 0;
+        if !left {
+            new[made] = (
+                Item {
+                    count: pos - start,
+                    ..piece
+                },
+                self.starts[at],
+            );
+            made += 1;
+        }
+        new[made] = (
+            Item {
+                full: true,
+                first: from,
+                count: to - from,
+                ..piece
+            },
+            if left { self.starts[lo] } else { index },
+        );
+        made += 1;
+        if !right {
+            new[made] = (
+                Item {
+                    first: past,
+                    count: end - past,
+                    ..piece
+                },
+                self.owner[past as usize],
+            );
+            made += 1;
+        }
+        self.splice(span.sub(), lo..hi, &new[..made])
+    }
+
+    /// The span `span`, now slim, leaves full piece `at` of its sub-list's
+    /// draws `pieces`: past the nearest spans counted full on either side,
+    /// in the piece, what holds none turns slim. A piece left with none
+    /// joins the slim pieces beside it, and a gap of the threshold or more
+    /// between two splits it. A stretch to the piece's end (or start) that
+    /// holds none joins the slim piece beyond, or at the sub-list's end (or
+    /// start) is cut out once it reaches the threshold. Each walk passes
+    /// only slim spans of the piece, whose gaps the cuts keep under the
+    /// threshold. False when the draws have no room.
+    fn join(&mut self, span: Span, pieces: Range<usize>, at: usize) -> bool {
+        let least = self.split.slim_min.max(1);
+        let piece = self.items[at];
+        let (start, end) = (piece.first, piece.first + piece.count);
+        let sub = span.sub();
+        // The end of the nearest full span before it, and the start of the
+        // nearest one after it.
+        let mut before = span.pos;
+        let full_before = loop {
+            if before <= start {
+                break false;
+            }
+            let other = self.spans[self.owner[before as usize - 1] as usize];
+            if other.full() {
+                break true;
+            }
+            before = other.pos;
+        };
+        let mut after = span.pos + span.cap;
+        let full_after = loop {
+            if after >= end {
+                break false;
+            }
+            let other = self.spans[self.owner[after as usize] as usize];
+            if other.full() {
+                break true;
+            }
+            after += other.cap;
+        };
+        let (heads, tails) = (at == pieces.start, at + 1 == pieces.end);
+        let slim = |first: u32, past: u32| Item {
+            full: false,
+            first,
+            count: past - first,
+            ..piece
+        };
+        let full = |first: u32, past: u32| Item {
+            full: true,
+            first,
+            count: past - first,
+            ..piece
+        };
+        match (full_before, full_after) {
+            (false, false) => {
+                let lo = if heads { at } else { at - 1 };
+                let hi = if tails { at + 1 } else { at + 2 };
+                let (from, to) = (self.items[lo], self.items[hi - 1]);
+                let joined = slim(from.first, to.first + to.count);
+                self.splice(sub, lo..hi, &[(joined, self.starts[lo])])
+            }
+            (true, true) if after - before >= least => self.splice(
+                sub,
+                at..at + 1,
+                &[
+                    (full(start, before), self.starts[at]),
+                    (slim(before, after), self.owner[before as usize]),
+                    (full(after, end), self.owner[after as usize]),
+                ],
+            ),
+            (true, false) if !tails => {
+                // Up to its end it joins the slim piece after it.
+                self.items[at].count = before - start;
+                let next = &mut self.items[at + 1];
+                next.count += next.first - before;
+                next.first = before;
+                self.starts[at + 1] = self.owner[before as usize];
+                true
+            }
+            (true, false) if end - before >= least => self.splice(
+                sub,
+                at..at + 1,
+                &[
+                    (full(start, before), self.starts[at]),
+                    (slim(before, end), self.owner[before as usize]),
+                ],
+            ),
+            (false, true) if !heads => {
+                // From its start it joins the slim piece before it.
+                let previous = &mut self.items[at - 1];
+                previous.count = after - previous.first;
+                self.items[at] = full(after, end);
+                self.starts[at] = self.owner[after as usize];
+                true
+            }
+            (false, true) if after - start >= least => self.splice(
+                sub,
+                at..at + 1,
+                &[
+                    (slim(start, after), self.starts[at]),
+                    (full(after, end), self.owner[after as usize]),
+                ],
+            ),
+            _ => true,
+        }
+    }
+
+    /// Put the pieces `new` (each with the entry whose span starts it) in
+    /// place of draws `old` of sub-list `sub`; the later sub-lists' draws
+    /// move along. False, with nothing changed, when the draws lack the
+    /// room (none is made on the frame path).
+    fn splice(&mut self, sub: usize, old: Range<usize>, new: &[(Item, u32)]) -> bool {
+        let len = self.items.len();
+        let kept = len - old.len() + new.len();
+        if kept > self.items.capacity() || kept > self.starts.capacity() {
+            return false;
+        }
+        let tail = old.start + new.len();
+        if kept > len {
+            self.items.resize(kept, Item::BARRIER);
+            self.starts.resize(kept, NO_ENTRY);
+        }
+        self.items.copy_within(old.end..len, tail);
+        self.starts.copy_within(old.end..len, tail);
+        self.items.truncate(kept);
+        self.starts.truncate(kept);
+        for (at, &(item, start)) in new.iter().enumerate() {
+            self.items[old.start + at] = item;
+            self.starts[old.start + at] = start;
+        }
+        let grown = new.len().wrapping_sub(old.len()) as u32;
+        for later in &mut self.sub_item[sub + 1..] {
+            if *later != NO_ITEM {
+                *later = later.wrapping_add(grown);
+            }
+        }
+        self.extra = self.extra.wrapping_add(grown);
+        true
     }
 
     /// How lists that cannot take the changes `changed` are built again:
@@ -1086,19 +1422,9 @@ impl Lists {
 
     /// Give entry `index` the span `span` and write its records there
     /// (as many as fit), then spare slots; with `own`, note the span's
-    /// slots as the entry's. An entry the span counts as it stands that is
-    /// full must sit in a full draw; one a grow moves before its own patch
-    /// is checked when the patch ends ([`Self::patch`]).
+    /// slots as the entry's. That it sits in its piece is checked when the
+    /// patch ends ([`Self::patch`]): a grow's pieces follow its moves then.
     fn place(&mut self, index: u32, span: Span, entry: PRun, own: bool) {
-        debug_assert!(
-            entry.slim
-                || !span.full()
-                || self
-                    .items
-                    .get(self.sub_item[span.sub()] as usize)
-                    .is_none_or(|item| item.full),
-            "a full entry in a sub-list drawn slim"
-        );
         let (pos, cap) = (span.pos as usize, span.cap as usize);
         write_span(&mut self.order[pos..pos + cap], entry.first, entry.count);
         if own {
@@ -1133,12 +1459,12 @@ impl Lists {
             ..span
         };
         self.place(index, grown, entry, true);
-        // A moved entry whose class the frame changed keeps its span's
-        // count until its own patch, later in the frame's (every change of
-        // class is one of the frame's changes), counts it again. Counting it
-        // here as well put a second call to `reclass` in the patch loop,
-        // which then kept the lists' fields in memory: about 25
-        // instructions more a changed entry (`render/quads_145k_churn`).
+        // A moved entry whose class the frame changed keeps its span's bit
+        // until its own patch, later in the frame's (every change of class
+        // is one of the frame's changes), counts it again. The pieces of a
+        // sub-list drawn in more than one follow the moves once the loop is
+        // done ([`Self::follow`]).
+        self.moved |= self.extra > 0;
         for link in 0..self.chain.len() {
             let (next, pos, cap) = self.chain[link];
             let moved = Span {
@@ -1253,6 +1579,8 @@ impl Lists {
         self.dirty.clear();
         self.order.clear();
         self.items.clear();
+        self.starts.clear();
+        self.extra = 0;
         let slim_on = self.split.slim;
         for entry in painter {
             if entry.slot == BARRIER {
@@ -1368,6 +1696,7 @@ impl Lists {
             + bytes(&self.sub_slot)
             + bytes(&self.sub_full)
             + bytes(&self.sub_item)
+            + bytes(&self.starts)
             + bytes(&self.filled)
             + bytes(&self.dirty)
             + bytes(&self.chain)
@@ -1380,9 +1709,12 @@ fn room<T>(scratch: &mut Vec<T>, len: usize) {
 }
 
 /// The spare slots of `span`, whose entry is `entry` as it stands now: a
-/// grow may take them.
+/// grow may take them. An entry of no records keeps one, so every span
+/// holds a slot and keeps its place: a piece's bound follows the entry
+/// that starts it ([`Lists::starts`]).
 const fn spare(span: Span, entry: PRun) -> u32 {
-    span.cap.saturating_sub(entry.count)
+    span.cap
+        .saturating_sub(if entry.count > 0 { entry.count } else { 1 })
 }
 
 /// Fill a span's `slots`: `count` records from `first` (as many as fit),
@@ -1815,10 +2147,12 @@ mod tests {
 
     /// Lists built with spans and the slim pipeline on, against the
     /// painter list they were patched to: each spanned entry counted as it
-    /// stands, each sub-list's full entries counted, and its draw full
-    /// exactly while it holds one.
+    /// stands and sitting whole in one piece of its sub-list; each
+    /// sub-list's pieces side by side over its slots, slim and full in turn,
+    /// each starting at its entry's span, and each full exactly while it
+    /// holds a full entry; and the pieces past one per sub-list counted.
     fn check_classes(lists: &Lists, painter: &[PRun]) {
-        let mut full = vec![0u32; lists.sub_full.len()];
+        let mut fulls = vec![0u32; lists.items.len()];
         for (index, entry) in painter.iter().enumerate() {
             if let Some(span) = lists.span_of(index as u32) {
                 assert_eq!(
@@ -1826,15 +2160,81 @@ mod tests {
                     !entry.slim,
                     "entry {index} counted as it stands"
                 );
-                full[span.sub()] += u32::from(span.full());
+                assert!(lists.sits(span), "entry {index} sits in its piece");
+                fulls[lists.piece_at(lists.pieces(span.sub()), span.pos)] += u32::from(span.full());
             }
         }
-        assert_eq!(full, lists.sub_full, "each sub-list's full entries");
-        for (sub, &at) in lists.sub_item.iter().enumerate() {
-            if let Some(item) = lists.items.get(at as usize) {
-                assert_eq!(item.full, full[sub] > 0, "sub-list {sub}'s draw: {item:?}");
+        let mut extra = 0;
+        for sub in 0..lists.sub_item.len() {
+            let pieces = lists.pieces(sub);
+            extra += pieces.len().saturating_sub(1);
+            let mut at = lists.ends[sub] - lists.counts[sub];
+            for piece in pieces.clone() {
+                let item = lists.items[piece];
+                assert_eq!(item.first, at, "sub-list {sub}'s pieces side by side");
+                let start = lists.starts[piece];
+                assert_eq!(lists.owner[at as usize], start, "piece {piece}'s entry");
+                assert_eq!(lists.spans[start as usize].pos, at);
+                if piece > pieces.start {
+                    assert_ne!(item.full, lists.items[piece - 1].full, "in turn");
+                }
+                assert_eq!(item.full, fulls[piece] > 0, "piece {piece}: {item:?}");
+                at += item.count;
+            }
+            if !pieces.is_empty() {
+                assert_eq!(at, lists.ends[sub], "sub-list {sub}'s pieces cover it");
             }
         }
+        assert_eq!(
+            lists.extra as usize, extra,
+            "the pieces past one a sub-list"
+        );
+    }
+
+    /// The pieces sub-list `sub` draws in at its threshold, from its spans
+    /// as they count: full over each full span, and slim over each gap
+    /// between them (or to the sub-list's ends) of the threshold's slots or
+    /// more, a shorter one joining the full piece; as (full, first, slots).
+    /// What a patch keeps on a sub-list built with no full entry.
+    fn canonical(lists: &Lists, sub: usize) -> Vec<(bool, u32, u32)> {
+        let least = lists.split.slim_min.max(1);
+        let (start, end) = (lists.ends[sub] - lists.counts[sub], lists.ends[sub]);
+        // As (full, first, past).
+        let mut pieces: Vec<(bool, u32, u32)> = Vec::new();
+        let (mut at, mut cursor) = (start, start);
+        while at < end {
+            let span = lists.spans[lists.owner[at as usize] as usize];
+            let past = span.pos + span.cap;
+            if span.full() {
+                match pieces.last_mut() {
+                    Some(open) if span.pos - cursor < least => open.2 = past,
+                    None if span.pos - cursor < least => pieces.push((true, start, past)),
+                    _ => {
+                        pieces.push((false, cursor, span.pos));
+                        pieces.push((true, span.pos, past));
+                    }
+                }
+                cursor = past;
+            }
+            at = past;
+        }
+        match pieces.last_mut() {
+            None => pieces.push((false, start, end)),
+            Some(open) if end - cursor < least => open.2 = end,
+            Some(_) => pieces.push((false, cursor, end)),
+        }
+        pieces
+            .into_iter()
+            .map(|(full, first, past)| (full, first, past - first))
+            .collect()
+    }
+
+    /// Sub-list `sub`'s pieces as (full, first, slots).
+    fn pieces_of(lists: &Lists, sub: usize) -> Vec<(bool, u32, u32)> {
+        lists.items[lists.pieces(sub)]
+            .iter()
+            .map(|item| (item.full, item.first, item.count))
+            .collect()
     }
 
     #[test]
@@ -1864,8 +2264,15 @@ mod tests {
         assert_eq!(classes(&lists), [(true, false, 6)]);
     }
 
+    /// A threshold under the slim blocks of 300 records the next tests cut.
+    const AT_256: Split = Split {
+        slim_min: 256,
+        slim: true,
+    };
+
     #[test]
     fn long_slim_blocks_between_full_entries_draw_slim() {
+        // At a threshold of 256.
         let painter = [
             quad_run(0, 0, 1, false),
             // 300 slim records in two runs: a block of its own.
@@ -1883,6 +2290,7 @@ mod tests {
             .flat_map(|entry| entry.first..entry.first + entry.count)
             .collect();
         let mut lists = Lists::default();
+        lists.set_split(AT_256);
         for spans in [false, true] {
             assert_eq!(
                 lists.build_any(&painter, &[0; 7], &[0], 4096, 1 << 12, spans),
@@ -1932,7 +2340,7 @@ mod tests {
             assert_eq!(classes(&lists), [(true, true, 613)], "{split:?}");
         }
         // A block that starts the list needs no marker before it.
-        lists.set_split(Split::default());
+        lists.set_split(AT_256);
         let leading = [quad_run(0, 0, 300, true), quad_run(1, 400, 1, false)];
         assert_eq!(
             lists.build_any(&leading, &[0; 2], &[0], 4096, 1 << 12, false),
@@ -1946,7 +2354,7 @@ mod tests {
     fn direct_units_end_a_stretch_and_keep_their_class() {
         // A full entry, a long slim block, a direct unit (slim), a long
         // slim block, a full entry: the unit splits the list, and each
-        // stretch cuts its block out.
+        // stretch cuts its block out (at a threshold of 256).
         let painter = [
             quad_run(0, 0, 1, false),
             quad_run(1, 10, 300, true),
@@ -1958,6 +2366,7 @@ mod tests {
             quad_run(5, 12_000, 2000, false),
         ];
         let mut lists = Lists::default();
+        lists.set_split(AT_256);
         assert_eq!(
             lists.build_any(&painter, &[0; 7], &[0], 4096, 1 << 12, false),
             Ok(())
@@ -2191,33 +2600,42 @@ mod tests {
                 );
             }
         };
-        // Entry 3 grows into the spare slot of entry 5, moving entry 4,
-        // which the same frame turns full before its own patch: the first
-        // cut block's draw turns full in place, the second stays slim.
+        // Each cut block holds nine slots, its fifth entry's two. Entry 3
+        // grows into the spare slot of entry 5, moving entry 4, which the
+        // same frame turns full before its own patch: the first cut block's
+        // draw is cut around it (four slots before it, four after), the
+        // second stays slim.
         painter[3] = quad_run(3, 600, 2, true);
         painter[4].slim = false;
         assert_eq!(lists.patch(&painter, &[3, 4], 4096), Patch::Done);
-        assert_eq!(held(&lists), [true, true, true, false, true]);
+        assert_eq!(held(&lists), [true, false, true, false, true, false, true]);
         check(&lists, &painter);
         // The full entry alone in its sub-list turns slim: that draw turns
         // slim again.
         painter[0].slim = true;
         assert_eq!(lists.patch(&painter, &[0], 4096), Patch::Done);
-        assert_eq!(held(&lists), [false, true, true, false, true]);
+        assert_eq!(held(&lists), [false, false, true, false, true, false, true]);
         check(&lists, &painter);
-        // An entry of the second block turns full, its records kept: its
-        // draw turns full, and no slot is rewritten.
+        // An entry of the second block turns full, its records kept: the
+        // two slots before it join its full piece, the six after it draw
+        // slim, and no slot is rewritten.
         painter[12].slim = false;
         assert_eq!(lists.patch(&painter, &[12], 4096), Patch::Done);
         assert!(lists.dirty.is_empty(), "nothing to upload");
-        assert_eq!(held(&lists), [false, true, true, true, true]);
+        let cut = [false, false, true, false, true, true, false, true];
+        assert_eq!(held(&lists), cut);
         check(&lists, &painter);
-        // A second full entry there; then one of the two turns slim (the
-        // draw stays full), then the other (it turns slim).
+        // A second full entry there, three slots past the first and two
+        // from the end: the block draws full. Then the first turns slim
+        // (the six slots up to the second draw slim), then the second (the
+        // block draws slim again).
+        let whole = [false, false, true, false, true, true, true];
+        let second = [false, false, true, false, true, false, true, true];
+        let joined = [false, false, true, false, true, false, true];
         for (at, slim, wanted) in [
-            (15, false, [false, true, true, true, true]),
-            (12, true, [false, true, true, true, true]),
-            (15, true, [false, true, true, false, true]),
+            (15, false, &whole[..]),
+            (12, true, &second[..]),
+            (15, true, &joined[..]),
         ] {
             painter[at].slim = slim;
             assert_eq!(lists.patch(&painter, &[at as u32], 4096), Patch::Done);
@@ -2366,6 +2784,157 @@ mod tests {
         assert!(lists.dirty.is_empty(), "nothing to upload");
         assert_eq!(fulls(&lists), [false]);
         check_classes(&lists, &painter);
+    }
+
+    #[test]
+    fn a_hover_on_a_plain_page_draws_only_its_own_quads_full() {
+        // 2,000 one-record entries, none full, built with spans: one
+        // sub-list, one slim draw. At thresholds of 1, 16 and the default,
+        // an entry turns full (a hover) and back at the page's ends and
+        // middle; then 50 turn full at once (pressed keys) and slim again
+        // one by one. After each patch nothing is uploaded, the pieces are
+        // those the threshold gives the spans as they count, every record
+        // more than the threshold from each full entry's draws slim, and
+        // the draws are at most two more than the full pieces. Then the
+        // keys are pressed again and entries grow across the pieces'
+        // bounds.
+        const N: u32 = 2000;
+        let painter: Vec<PRun> = (0..N).map(|i| quad_run(i, 3 * i, 1, true)).collect();
+        for slim_min in [1, 16, SLIM_MIN] {
+            let mut lists = spanned();
+            lists.set_split(Split {
+                slim_min,
+                slim: true,
+            });
+            let layer = vec![0; N as usize];
+            assert_eq!(
+                lists.build_any(&painter, &layer, &[0], 4096, 1 << 13, true),
+                Ok(())
+            );
+            assert_eq!(classes(&lists), [(true, false, lists.ordered_instances())]);
+            let order = lists.order.clone();
+            let check = |lists: &Lists, painter: &[PRun], what: &str| {
+                assert!(lists.dirty.is_empty(), "{what}: nothing to upload");
+                assert_eq!(lists.order, order, "{what}: no slot written");
+                check_classes(lists, painter);
+                assert_eq!(pieces_of(lists, 0), canonical(lists, 0), "{what}");
+                let full: Vec<u32> = (0..N).filter(|&i| !painter[i as usize].slim).collect();
+                for item in lists.items.iter().filter(|item| item.full) {
+                    for at in item.first..item.first + item.count {
+                        let index = lists.owner[at as usize];
+                        assert!(
+                            full.iter().any(|&f| index.abs_diff(f) <= slim_min),
+                            "{what}: entry {index}, past {slim_min} of every full one, draws full"
+                        );
+                    }
+                }
+                let full_pieces = lists.items.iter().filter(|item| item.full).count();
+                assert!(lists.items.len() <= 2 * full_pieces + 1, "{what}");
+            };
+            let mut hovered = painter.clone();
+            for at in [0, 1, 7, N / 2, N - 2, N - 1] {
+                for slim in [false, true] {
+                    hovered[at as usize].slim = slim;
+                    assert_eq!(lists.patch(&hovered, &[at], 4096), Patch::Done);
+                    check(
+                        &lists,
+                        &hovered,
+                        &format!("{slim_min}: entry {at} slim {slim}"),
+                    );
+                }
+                assert_eq!(lists.items.len(), 1, "{slim_min}: one slim draw again");
+            }
+            // Fifty pressed keys, some within the threshold of others.
+            let mut keys: Vec<u32> = (0..50u32).map(|k| (k * k * 7 + k * 31) % N).collect();
+            keys.sort_unstable();
+            keys.dedup();
+            for &key in &keys {
+                hovered[key as usize].slim = false;
+            }
+            assert_eq!(lists.patch(&hovered, &keys, 4096), Patch::Done);
+            check(
+                &lists,
+                &hovered,
+                &format!("{slim_min}: {} keys", keys.len()),
+            );
+            let most = lists.items.len();
+            for (released, &key) in keys.iter().rev().step_by(3).chain(keys.iter()).enumerate() {
+                if hovered[key as usize].slim {
+                    continue;
+                }
+                hovered[key as usize].slim = true;
+                assert_eq!(lists.patch(&hovered, &[key], 4096), Patch::Done);
+                check(&lists, &hovered, &format!("{slim_min}: release {released}"));
+            }
+            assert_eq!(lists.items.len(), 1, "{slim_min}: one slim draw again");
+            eprintln!(
+                "threshold {slim_min}: {} keys drew in {most} draws",
+                keys.len()
+            );
+            // The keys pressed again; then, twice, every fifth key and every
+            // 37th entry take a record more, their records moved: the grows
+            // move entries across the pieces' bounds, which follow them.
+            for &key in &keys {
+                hovered[key as usize].slim = false;
+            }
+            assert_eq!(lists.patch(&hovered, &keys, 4096), Patch::Done);
+            check(&lists, &hovered, &format!("{slim_min}: keys again"));
+            let mut grown: Vec<u32> = keys.iter().step_by(5).copied().collect();
+            grown.extend((5..N).step_by(37));
+            grown.sort_unstable();
+            grown.dedup();
+            for count in [2, 3] {
+                for &at in &grown {
+                    let entry = &mut hovered[at as usize];
+                    (entry.first, entry.count) = (10_000 + 3 * at, count);
+                }
+                assert_eq!(lists.patch(&hovered, &grown, 4096), Patch::Done);
+                check_classes(&lists, &hovered);
+                check_spans(&lists, &hovered);
+                let mut exact = Lists::default();
+                exact.set_split(lists.split);
+                assert_eq!(
+                    exact.build_any(&hovered, &layer, &[0], 4096, 1 << 13, false),
+                    Ok(())
+                );
+                assert_eq!(drawn(&lists), drawn(&exact), "{slim_min}: painter's order");
+            }
+        }
+    }
+
+    #[test]
+    fn a_piece_keeps_its_bound_when_its_first_entry_empties() {
+        // Twenty one-record entries in one slim draw at a threshold of four,
+        // every fourth with a spare slot. The ninth turns full: the draw is
+        // cut around it, the slim piece after it starting at the tenth. The
+        // tenth's records go; then the ninth grows, twice, into the slots
+        // after it. The tenth keeps a slot (an entry of no records gives up
+        // all but one), so the piece it starts keeps its bound as it moves.
+        let mut painter: Vec<PRun> = (0..20).map(|i| quad_run(i, i, 1, true)).collect();
+        let mut lists = spanned();
+        lists.set_split(Split {
+            slim_min: 4,
+            slim: true,
+        });
+        assert_eq!(
+            lists.build_any(&painter, &[0; 20], &[0], 4096, 1 << 10, true),
+            Ok(())
+        );
+        let fulls =
+            |lists: &Lists| -> Vec<bool> { lists.items.iter().map(|item| item.full).collect() };
+        painter[8].slim = false;
+        assert_eq!(lists.patch(&painter, &[8], 4096), Patch::Done);
+        assert_eq!(fulls(&lists), [false, true, false]);
+        painter[9].count = 0;
+        assert_eq!(lists.patch(&painter, &[9], 4096), Patch::Done);
+        check_classes(&lists, &painter);
+        for count in [2, 3] {
+            painter[8] = quad_run(8, 100, count, false);
+            assert_eq!(lists.patch(&painter, &[8], 4096), Patch::Done);
+            check_classes(&lists, &painter);
+            check_spans(&lists, &painter);
+        }
+        assert_eq!(fulls(&lists), [false, true, false]);
     }
 
     #[test]

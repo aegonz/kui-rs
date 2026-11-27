@@ -68,9 +68,11 @@ pub const DIRECT_MIN: u32 = 4096;
 /// one list. A shorter block joins the full draw, so a page that mixes the
 /// two takes a bounded number of draws, never one a run: a list's stretch
 /// of `n` ordered records between its direct units (or the list's ends)
-/// draws at most `2n / SLIM_MIN + 1` times. A patch that gives a sub-list
-/// drawn slim a full entry draws it full in place, and slim again once it
-/// holds none; the next build cuts slim blocks out again.
+/// draws at most `2n / SLIM_MIN + 1` times. A patch cuts a slim draw around
+/// an entry that turns full (slim, full, slim; a slim remainder under
+/// `SLIM_MIN` slots stays full) and joins the pieces again once it turns
+/// slim, with no slot written, so a sub-list keeps the same bound in its
+/// slots; the next build cuts slim blocks out again.
 /// The bench scenes `quad_mix/{small,large}/b{128,256,512,1024}` measure
 /// the split against no split.
 ///
@@ -82,7 +84,12 @@ pub const DIRECT_MIN: u32 = 4096;
 ///
 /// So the split breaks even near 110 records. At B = 128 it was within
 /// noise of one full draw, and at 256 it was 24 % faster.
-pub const SLIM_MIN: u32 = 256;
+///
+/// Revision 5 (a quiet window, GPU plus CPU encode and submit, p50): the
+/// split beat no split in every round at B = 512 and 1,024 on small quads,
+/// but on large quads (about 24 x 24 px) only at 1,024 (B = 512 lost a
+/// round, 795 µs against 723 µs). So the default is 1,024.
+pub const SLIM_MIN: u32 = 1024;
 
 /// Regions of the order ring.
 pub(crate) const RING_REGIONS: usize = 3;
