@@ -1328,10 +1328,12 @@ fn quad_inset_shadow_mirrored_pairs() {
 /// code, and the pair's second colour visibly drawn.
 #[test]
 fn quad_inset_pair_matches_two_records_on_the_gpu() {
+    // Rect, offset, sigma, spread and radius.
+    type Pair = ([f32; 4], [f32; 2], f32, f32, f32);
     for scale in [1.0_f32, 1.5, 2.0] {
         let lift = Paint::Literal(Color::rgba(255, 255, 255, 70));
         let shade = Paint::Literal(Color::rgba(0, 0, 0, 160));
-        let rects: [([f32; 4], [f32; 2], f32, f32, f32); 4] = [
+        let rects: [Pair; 4] = [
             ([10.0, 10.0, 110.0, 56.0], [1.5, 1.5], 1.5, 0.0, 13.0),
             ([120.0, 10.0, 226.0, 56.0], [0.0, 1.0], 0.0, 0.0, 10.0),
             ([10.0, 66.0, 110.0, 110.0], [3.0, -2.5], 3.0, 1.0, 0.0),
@@ -1468,40 +1470,46 @@ fn gradient_dither_slope_form_stays_within_a_code() {
 /// (`EXACT`). The dither moves a colour by up to 0.66 of a code at the knee.
 #[test]
 fn quad_gradient_dither_full_range() {
-    check("quad_gradient_dither_full_range", OracleTolerance::EXACT, |scale| {
-        let mut s = OracleScene::new(
-            (260.0 * scale) as u32,
-            (150.0 * scale) as u32,
-            root_row(scale, 0.0, 0.0),
-            vec![
-                PaletteEntry::from_color(Color::rgb(0x14, 0x16, 0x1a)),
-                PaletteEntry::from_color(Color::rgb(0, 0, 0)),
-                PaletteEntry::from_color(Color::rgb(255, 255, 255)),
-                PaletteEntry::from_color(Color::rgb(24, 26, 30)),
-                PaletteEntry::from_color(Color::rgba(255, 255, 255, 128)),
-                PaletteEntry::from_color(Color::rgba(0, 0, 0, 128)),
-                PaletteEntry::from_color(Color::rgb(30, 90, 200)),
-            ],
-        );
-        let strip = |rect: [f32; 4], from: u16, to: u16, angle: f32| {
-            Item::Quad(
-                quad(rect, Paint::slot(from))
-                    .with_gradient(Paint::slot(to), angle)
-                    .with_common_flags(flags::SNAP),
-            )
-        };
-        s.push([
-            Item::Quad(quad([0.0, 0.0, 260.0, 150.0], Paint::slot(0)).with_common_flags(flags::SNAP)),
-            // Black to white, across and down.
-            strip([4.0, 4.0, 256.0, 34.0], 1, 2, 90.0),
-            strip([4.0, 38.0, 64.0, 146.0], 2, 1, 180.0),
-            // Black to code 24: the knee and the curve's darkest steps.
-            strip([68.0, 38.0, 256.0, 66.0], 1, 3, 90.0),
-            // Translucent white to translucent black over the ground.
-            strip([68.0, 70.0, 256.0, 104.0], 4, 5, 270.0),
-            // A colour to translucent white, on a diagonal.
-            strip([68.0, 108.0, 256.0, 146.0], 6, 4, 135.0),
-        ]);
-        s
-    });
+    check_three_scales(
+        "quad_gradient_dither_full_range",
+        OracleTolerance::EXACT,
+        |scale| {
+            let mut s = OracleScene::new(
+                (260.0 * scale) as u32,
+                (150.0 * scale) as u32,
+                root_row(scale, 0.0, 0.0),
+                vec![
+                    PaletteEntry::from_color(Color::rgb(0x14, 0x16, 0x1a)),
+                    PaletteEntry::from_color(Color::rgb(0, 0, 0)),
+                    PaletteEntry::from_color(Color::rgb(255, 255, 255)),
+                    PaletteEntry::from_color(Color::rgb(24, 26, 30)),
+                    PaletteEntry::from_color(Color::rgba(255, 255, 255, 128)),
+                    PaletteEntry::from_color(Color::rgba(0, 0, 0, 128)),
+                    PaletteEntry::from_color(Color::rgb(30, 90, 200)),
+                ],
+            );
+            let strip = |rect: [f32; 4], from: u16, to: u16, angle: f32| {
+                Item::Quad(
+                    quad(rect, Paint::slot(from))
+                        .with_gradient(Paint::slot(to), angle)
+                        .with_common_flags(flags::SNAP),
+                )
+            };
+            s.push([
+                Item::Quad(
+                    quad([0.0, 0.0, 260.0, 150.0], Paint::slot(0)).with_common_flags(flags::SNAP),
+                ),
+                // Black to white, across and down.
+                strip([4.0, 4.0, 256.0, 34.0], 1, 2, 90.0),
+                strip([4.0, 38.0, 64.0, 146.0], 2, 1, 180.0),
+                // Black to code 24: the knee and the curve's darkest steps.
+                strip([68.0, 38.0, 256.0, 66.0], 1, 3, 90.0),
+                // Translucent white to translucent black over the ground.
+                strip([68.0, 70.0, 256.0, 104.0], 4, 5, 270.0),
+                // A colour to translucent white, on a diagonal.
+                strip([68.0, 108.0, 256.0, 146.0], 6, 4, 135.0),
+            ]);
+            s
+        },
+    );
 }

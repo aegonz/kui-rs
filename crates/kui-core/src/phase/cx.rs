@@ -8,11 +8,11 @@ use std::marker::PhantomData;
 use std::time::{Duration, Instant};
 
 use kui_records::{
-    AA_PAD_PX, EmitterRec, FrameDelta, GivenBounds, GlyphRec, LineRec, Paint, PropId, QuadRec,
-    RowIndex, SNAP_PAD_PX, SlotRef, flags,
+    AA_PAD_PX, EmitterRec, FrameDelta, GivenBounds, GlyphRec, GradientAngle, LineRec, Paint,
+    PropId, QuadRadii, QuadRec, RowIndex, SNAP_PAD_PX, SlotRef, flags,
 };
 use kui_text::{GlyphPlace, StyleId};
-use kui_types::{Align, Align2, CornerRadii};
+use kui_types::{Align, Align2};
 
 use super::edges::Fwd;
 use super::lane::{self, Lane};
@@ -1487,16 +1487,17 @@ impl PaintCx<'_> {
     }
 
     /// Fill `rect` with `paint`, its corners rounded by `radii`, in points
-    /// ([`CornerRadii::all`] for one radius). Its edges snap to device
+    /// ([`kui_types::CornerRadii::all`] for one radius, or a [`QuadRadii`] packed
+    /// once, at compile time for a static look). Its edges snap to device
     /// pixels as [`Self::fill_rect`]'s do, so a rim or a neighbour's edge
     /// meets it on the pixel grid. A shape that moves or
     /// scales smoothly (a thumb, a knob, a dot) draws with
     /// [`Self::fill_rrect_soft`]: a snapped one steps in whole pixels, and
     /// at a fractional scale its size can change by one as it moves.
     #[inline]
-    pub fn fill_rrect(&mut self, rect: [f32; 4], radii: CornerRadii, paint: Paint) {
+    pub fn fill_rrect(&mut self, rect: [f32; 4], radii: impl Into<QuadRadii>, paint: Paint) {
         let quad = QuadRec::new(self.at(rect), paint, self.row)
-            .with_corner_radii(radii)
+            .with_quad_radii(radii.into())
             .with_common_flags(flags::SNAP);
         self.scratch.push(&quad);
     }
@@ -1504,8 +1505,8 @@ impl PaintCx<'_> {
     /// [`Self::fill_rrect`] unsnapped: its edges stay where they fall and
     /// are anti-aliased, so it moves and scales by fractions of a pixel.
     #[inline]
-    pub fn fill_rrect_soft(&mut self, rect: [f32; 4], radii: CornerRadii, paint: Paint) {
-        let quad = QuadRec::new(self.at(rect), paint, self.row).with_corner_radii(radii);
+    pub fn fill_rrect_soft(&mut self, rect: [f32; 4], radii: impl Into<QuadRadii>, paint: Paint) {
+        let quad = QuadRec::new(self.at(rect), paint, self.row).with_quad_radii(radii.into());
         self.scratch.push(&quad);
     }
 
@@ -1519,12 +1520,12 @@ impl PaintCx<'_> {
     pub fn fill_rrect_bordered(
         &mut self,
         rect: [f32; 4],
-        radii: CornerRadii,
+        radii: impl Into<QuadRadii>,
         fill: Paint,
         border: Border,
     ) {
         let quad = QuadRec::new(self.at(rect), fill, self.row)
-            .with_corner_radii(radii)
+            .with_quad_radii(radii.into())
             .with_common_flags(flags::SNAP);
         let quad = if border.width > 0.0 {
             quad.with_border(border.paint, border.width)
@@ -1535,21 +1536,25 @@ impl PaintCx<'_> {
     }
 
     /// Fill `rect` (rounded by `radii`) with a CSS linear gradient from `from`
-    /// to `to` at `angle_deg` degrees (`0` pointing up, clockwise). Edges snap
-    /// as [`Self::fill_rrect`]'s do, and square snapped gradient strips stay on
-    /// the renderer's exact-run path.
+    /// to `to` at `angle` (`0` pointing up, clockwise; a [`GradientAngle`]
+    /// encodes degrees once, at compile time for a static look). The stops
+    /// are mixed in linear light, as premultiplied linear colours: CSS and
+    /// most design tools mix sRGB-encoded values, so a mid-gradient colour
+    /// can differ slightly from theirs. Edges snap as [`Self::fill_rrect`]'s
+    /// do, and square snapped gradient strips stay on the renderer's
+    /// exact-run path.
     #[inline]
     pub fn fill_rrect_gradient(
         &mut self,
         rect: [f32; 4],
-        radii: CornerRadii,
+        radii: impl Into<QuadRadii>,
         from: Paint,
         to: Paint,
-        angle_deg: f32,
+        angle: GradientAngle,
     ) {
         let quad = QuadRec::new(self.at(rect), from, self.row)
-            .with_corner_radii(radii)
-            .with_gradient(to, angle_deg)
+            .with_quad_radii(radii.into())
+            .with_gradient_angle(to, angle)
             .with_common_flags(flags::SNAP);
         self.scratch.push(&quad);
     }
@@ -1561,15 +1566,15 @@ impl PaintCx<'_> {
     pub fn fill_rrect_gradient_bordered(
         &mut self,
         rect: [f32; 4],
-        radii: CornerRadii,
+        radii: impl Into<QuadRadii>,
         from: Paint,
         to: Paint,
-        angle_deg: f32,
+        angle: GradientAngle,
         border: Border,
     ) {
         let quad = QuadRec::new(self.at(rect), from, self.row)
-            .with_corner_radii(radii)
-            .with_gradient(to, angle_deg)
+            .with_quad_radii(radii.into())
+            .with_gradient_angle(to, angle)
             .with_common_flags(flags::SNAP);
         let quad = if border.width > 0.0 {
             quad.with_border(border.paint, border.width)
@@ -1600,7 +1605,7 @@ impl PaintCx<'_> {
     /// whole rect until it has a hollow early-out, so outline a control
     /// with it, not a large panel.
     #[inline]
-    pub fn stroke_rrect(&mut self, rect: [f32; 4], radii: CornerRadii, border: Border) {
+    pub fn stroke_rrect(&mut self, rect: [f32; 4], radii: impl Into<QuadRadii>, border: Border) {
         if border.width > 0.0 {
             self.fill_rrect_bordered(rect, radii, Paint::CLEAR, border);
         }
@@ -1608,59 +1613,38 @@ impl PaintCx<'_> {
 
     /// Cast `shadow` from `rect`, rounded by `radii` (in points): the box
     /// moved by its offset, grown by its spread and blurred by its sigma
-    /// (one not above 0, NaN included, records 0: a hard edge). It draws
-    /// where it is recorded, so a face records its shadows first.
+    /// (one not above 0, NaN included, records 0: a hard edge), all packed
+    /// in its [`kui_records::ShadowShape`]. It draws where it is recorded, so a face
+    /// records its shadows first.
     /// It does not snap: a blur has no edge to put on the grid, and it can
     /// sit up to half a pixel off a snapped face, which no blur of a
     /// pixel or more shows. A ring is a bordered fill, not a hard shadow,
     /// which would not snap.
     #[inline]
-    pub fn outer_shadow(&mut self, rect: [f32; 4], radii: CornerRadii, shadow: Shadow) {
-        let [dx, dy] = shadow.offset;
+    pub fn outer_shadow(&mut self, rect: [f32; 4], radii: impl Into<QuadRadii>, shadow: Shadow) {
+        let [dx, dy] = shadow.shape.offset();
         let [x0, y0, x1, y1] = self.at(rect);
-        // A select, not `max`: -0 and NaN record +0's bits too, so the
-        // cutoff sees one hard edge.
-        let sigma = if shadow.sigma > 0.0 {
-            shadow.sigma
-        } else {
-            0.0
-        };
-        let quad = QuadRec::shadow(
+        let quad = QuadRec::shadow_of(
             [x0 + dx, y0 + dy, x1 + dx, y1 + dy],
             shadow.paint,
-            sigma,
-            shadow.spread,
+            &shadow.shape,
             self.row,
         )
-        .with_corner_radii(radii);
+        .with_quad_radii(radii.into());
         self.scratch.push(&quad);
     }
 
     /// Cast an inset `shadow` strictly inside `rect`, rounded by `radii` (in
-    /// points): shifted by `shadow.offset`, thickened inward by `shadow.spread`,
-    /// and blurred by `shadow.sigma` (`<= 0` or NaN records `0`, drawing a
-    /// crisp directional bevel catchlight). Its outer clip rect snaps to
-    /// device pixels like [`Self::fill_rrect`] so it aligns cleanly inside a
+    /// points): shifted by its offset, thickened inward by its spread, and
+    /// blurred by its sigma (`<= 0` or NaN records `0`, drawing a crisp
+    /// directional bevel catchlight). Its outer clip rect snaps to device
+    /// pixels like [`Self::fill_rrect`] so it aligns cleanly inside a
     /// snapped face without half-pixel seams.
     #[inline]
-    pub fn inset_shadow(&mut self, rect: [f32; 4], radii: CornerRadii, shadow: Shadow) {
-        let norm_zero = |v: f32| if v == 0.0 { 0.0 } else { v };
-        let offset = [norm_zero(shadow.offset[0]), norm_zero(shadow.offset[1])];
-        let sigma = if shadow.sigma > 0.0 {
-            shadow.sigma
-        } else {
-            0.0
-        };
-        let quad = QuadRec::inset_shadow(
-            self.at(rect),
-            shadow.paint,
-            offset,
-            sigma,
-            norm_zero(shadow.spread),
-            self.row,
-        )
-        .with_corner_radii(radii)
-        .with_common_flags(flags::SNAP);
+    pub fn inset_shadow(&mut self, rect: [f32; 4], radii: impl Into<QuadRadii>, shadow: Shadow) {
+        let quad = QuadRec::inset_shadow_of(self.at(rect), shadow.paint, &shadow.shape, self.row)
+            .with_quad_radii(radii.into())
+            .with_common_flags(flags::SNAP);
         self.scratch.push(&quad);
     }
 
@@ -1668,33 +1652,24 @@ impl PaintCx<'_> {
     /// `shadow` as [`Self::inset_shadow`] casts it, and over it a second in
     /// `mirror` at the negated offset with the same sigma and spread. It
     /// draws what `inset_shadow(rect, radii, shadow)` followed by the same
-    /// call at `-shadow.offset` in `mirror` draws (a neumorphic face's lift
-    /// and shade), in one record and one blend.
+    /// call at the negated offset in `mirror` draws (a neumorphic face's
+    /// lift and shade), in one record and one blend.
     #[inline]
     pub fn inset_shadow_pair(
         &mut self,
         rect: [f32; 4],
-        radii: CornerRadii,
+        radii: impl Into<QuadRadii>,
         shadow: Shadow,
         mirror: Paint,
     ) {
-        let norm_zero = |v: f32| if v == 0.0 { 0.0 } else { v };
-        let offset = [norm_zero(shadow.offset[0]), norm_zero(shadow.offset[1])];
-        let sigma = if shadow.sigma > 0.0 {
-            shadow.sigma
-        } else {
-            0.0
-        };
-        let quad = QuadRec::inset_shadow_pair(
+        let quad = QuadRec::inset_shadow_pair_of(
             self.at(rect),
             shadow.paint,
             mirror,
-            offset,
-            sigma,
-            norm_zero(shadow.spread),
+            &shadow.shape,
             self.row,
         )
-        .with_corner_radii(radii)
+        .with_quad_radii(radii.into())
         .with_common_flags(flags::SNAP);
         self.scratch.push(&quad);
     }

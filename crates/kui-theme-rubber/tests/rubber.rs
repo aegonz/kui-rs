@@ -6,7 +6,7 @@ use kui_core::phase::{Config, PAINT, Phases, Rd, lane};
 use kui_records::{FrameDelta, KindId, Paint, QuadRec, QuadVariant};
 use kui_theme_rubber::{DARK_TITANIUM, PERSIMMON, RUBBER, RUBBER_SCROLL_METRICS, THEME};
 use kui_widgets::theme::{ALL, CHROME_TOKENS, Srgb};
-use kui_widgets::{Button, Component, Finish, Part, State, Token, Ui};
+use kui_widgets::{Button, Component, Finish, Look, Part, State, Token, Ui};
 
 #[test]
 fn opaque_tokens_are_opaque_entries() {
@@ -87,7 +87,11 @@ fn rubber_fits_and_exposes_expected_recipes_and_bundle() {
     assert_eq!(THEME.layer_background(), DARK_TITANIUM.layer_background());
     assert_eq!(RUBBER.scroll_metrics(), RUBBER_SCROLL_METRICS);
     assert_eq!(
-        RUBBER.recipe(Part::Key, Finish::Neutral).radius.top_left,
+        RUBBER
+            .recipe(Part::Key, Finish::Neutral)
+            .radius
+            .radii()
+            .top_left,
         13.0
     );
     assert_eq!(RUBBER.recipe(Part::Key, Finish::Primary).press.dy, 1.5);
@@ -118,7 +122,7 @@ fn rubber_fits_and_exposes_expected_recipes_and_bundle() {
     ] {
         let r = RUBBER.recipe(Part::Key, finish);
         assert_ne!(r, neutral, "{finish:?} must not alias Neutral");
-        assert_eq!(r.radius.top_left, 13.0);
+        assert_eq!(r.radius.radii().top_left, 13.0);
         assert_eq!(r.look(State::Idle).border, Token::Clear);
         assert_eq!(r.look(State::Idle).ink, expected_ink);
         assert_eq!(r.look(State::Idle).layers.len(), 5);
@@ -182,6 +186,28 @@ fn rubber_fits_and_exposes_expected_recipes_and_bundle() {
         .derive("Custom")
         .with(Token::Bg, Srgb::hex(0x10_12_15));
     assert_ne!(custom.layer_background(), DARK_TITANIUM.layer_background());
+}
+
+/// `quad` is an idle key's mirrored inner-shadow pair, one record: `lift`
+/// at `(1.5, 1.5)` and `shade` at `(-1.5, -1.5)` in colour word 1, sigma
+/// 1.5, radius 13.
+fn assert_inner_pair(quad: &QuadRec, look: Look, lift: Token, shade: Token) {
+    assert_eq!(quad.variant(), Some(QuadVariant::InsetShadow));
+    assert!(
+        quad.is_inset_pair(),
+        "the mirrored inner shadows draw as one"
+    );
+    assert_eq!(quad.fill_paint(), Some(look.paint(lift)));
+    assert_eq!(quad.mirror_paint(), Some(look.paint(shade)));
+    assert_eq!(quad.inset_offset(), [1.5, 1.5]);
+    assert_eq!(quad.shadow_params(), (1.5, 0.0));
+    assert_eq!(quad.radii_f32(), [13.0; 4]);
+}
+
+/// `quad` is one inner shadow, not a mirrored pair.
+fn assert_lone_inner(quad: &QuadRec) {
+    assert_eq!(quad.variant(), Some(QuadVariant::InsetShadow));
+    assert!(!quad.is_inset_pair(), "a lone inner shadow stays single");
 }
 
 #[test]
@@ -253,19 +279,7 @@ fn rubber_theme_installs_and_paints_buttons_in_kui_widgets() {
         "rubber neutral border is transparent"
     );
     assert_eq!(nface.radii_f32(), [13.0; 4]);
-    // The idle lift `(1.5, 1.5, σ1.5)` and shade `(-1.5, -1.5, σ1.5)`: one
-    // mirrored pair, the shade in colour word 1.
-    let pair = &neutral[3];
-    assert_eq!(pair.variant(), Some(QuadVariant::InsetShadow));
-    assert!(
-        pair.is_inset_pair(),
-        "the mirrored inner shadows draw as one"
-    );
-    assert_eq!(pair.fill_paint(), Some(look.paint(Token::KeyLift)));
-    assert_eq!(pair.mirror_paint(), Some(look.paint(Token::KeyShade)));
-    assert_eq!(pair.inset_offset(), [1.5, 1.5]);
-    assert_eq!(pair.shadow_params(), (1.5, 0.0));
-    assert_eq!(pair.radii_f32(), [13.0; 4]);
+    assert_inner_pair(&neutral[3], look, Token::KeyLift, Token::KeyShade);
 
     let primary = &key_quads[1];
     assert_eq!(primary.len(), 4, "2 outer + gradient face + 1 inner");
@@ -287,11 +301,7 @@ fn rubber_theme_installs_and_paints_buttons_in_kui_widgets() {
     assert_eq!(pface.border_paint(), Some(look.paint(Token::PrimaryRim)));
     assert_eq!(pface.border_width(), 1.0);
     assert_eq!(pface.radii_f32(), [13.0; 4]);
-    assert_eq!(primary[3].variant(), Some(QuadVariant::InsetShadow));
-    assert!(
-        !primary[3].is_inset_pair(),
-        "a lone inner shadow stays single"
-    );
+    assert_lone_inner(&primary[3]);
     assert_eq!(
         primary[3].radii_f32(),
         [12.0; 4],
@@ -300,14 +310,7 @@ fn rubber_theme_installs_and_paints_buttons_in_kui_widgets() {
 
     let positive = &key_quads[2];
     assert_eq!(positive.len(), 4, "2 outer + gradient face + 1 inner pair");
-    assert_eq!(
-        positive[3].fill_paint(),
-        Some(look.paint(Token::PositiveSheen))
-    );
-    assert_eq!(
-        positive[3].mirror_paint(),
-        Some(look.paint(Token::TintShade))
-    );
+    assert_inner_pair(&positive[3], look, Token::PositiveSheen, Token::TintShade);
     let pos_face = &positive[2];
     assert!(pos_face.is_gradient());
     assert_eq!(pos_face.fill_paint(), Some(look.paint(Token::PositiveHi)));
@@ -320,14 +323,7 @@ fn rubber_theme_installs_and_paints_buttons_in_kui_widgets() {
 
     let negative = &key_quads[3];
     assert_eq!(negative.len(), 4, "2 outer + gradient face + 1 inner pair");
-    assert_eq!(
-        negative[3].fill_paint(),
-        Some(look.paint(Token::NegativeSheen))
-    );
-    assert_eq!(
-        negative[3].mirror_paint(),
-        Some(look.paint(Token::TintShade))
-    );
+    assert_inner_pair(&negative[3], look, Token::NegativeSheen, Token::TintShade);
     let neg_face = &negative[2];
     assert!(neg_face.is_gradient());
     assert_eq!(neg_face.fill_paint(), Some(look.paint(Token::NegativeHi)));

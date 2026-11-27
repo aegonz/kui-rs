@@ -24,8 +24,8 @@ use kui_core::node::NodeId;
 use kui_core::paint::CornerRadii;
 use kui_records::{Paint, QuadRec, QuadVariant, Record, RowIndex, flags};
 use kui_widgets::feel::{
-    Curve, FINISHES, Fill, Layer, Layout, MOTIONS, Press, STATES, Shade, StateLook, Sweep,
-    Transition,
+    Corners, Curve, FINISHES, Fill, GradientAngle, Layer, Layout, MOTIONS, Press, STATES, Shade,
+    StateLook, Sweep, Transition,
 };
 use kui_widgets::theme::ALL;
 use kui_widgets::{
@@ -35,13 +35,7 @@ use kui_widgets::{
 /// A probe's shadow: every field moved by `s` (quarter points, so f16
 /// holds each exactly), its blur above 0.
 const fn shade(s: f32, k: f32, token: Token) -> Shade {
-    Shade {
-        dx: s + k,
-        dy: 2.0 * s - k,
-        sigma: 0.5 + s.abs() + 0.25 * k.abs(),
-        spread: s - 2.0 + 0.5 * k,
-        token,
-    }
+    Shade::new(s + k, 2.0 * s - k, 0.5 + s.abs() + 0.25 * k.abs(), token).spread(s - 2.0 + 0.5 * k)
 }
 
 /// A probe's token: the `n`th after `base`, never `Clear`.
@@ -61,7 +55,7 @@ const fn look(s: f32, base: usize, state: usize) -> [Layer; 5] {
             Fill::Flat(token(b, 2))
         } else {
             Fill::Gradient {
-                angle: 10.0 * s + k,
+                angle: GradientAngle::deg(10.0 * s + k),
                 from: token(b, 2),
                 to: token(b, 3),
             }
@@ -116,12 +110,12 @@ const fn recipe(
     clear: u8,
 ) -> Recipe {
     Recipe {
-        radius: CornerRadii {
+        radius: Corners::new(CornerRadii {
             top_left: 2.0 + 2.0 * s,
             top_right: 3.0 + 2.0 * s,
             bottom_right: 4.0 + 2.0 * s,
             bottom_left: 5.0 + 2.0 * s,
-        },
+        }),
         border_w: 0.5 + s,
         states: [
             state_look(base, layers, clear, 0),
@@ -144,7 +138,7 @@ const fn deck_look(s: f32, base: usize, state: usize) -> [Layer; 1] {
         Fill::Flat(token(b, 0))
     } else {
         Fill::Gradient {
-            angle: 15.0 * s + state as f32,
+            angle: GradientAngle::deg(15.0 * s + state as f32),
             from: token(b, 0),
             to: token(b, 1),
         }
@@ -171,7 +165,7 @@ const fn bay_look(s: f32, base: usize, state: usize) -> [Layer; 3] {
             Fill::Flat(token(b, 0))
         } else {
             Fill::Gradient {
-                angle: 12.0 * s + k,
+                angle: GradientAngle::deg(12.0 * s + k),
                 from: token(b, 0),
                 to: token(b, 1),
             }
@@ -203,7 +197,7 @@ const fn slab_look(s: f32, base: usize, state: usize) -> [Layer; 4] {
             Fill::Flat(token(b, 2))
         } else {
             Fill::Gradient {
-                angle: 10.0 * s + k,
+                angle: GradientAngle::deg(10.0 * s + k),
                 from: token(b, 2),
                 to: token(b, 3),
             }
@@ -248,12 +242,12 @@ const fn recipe_n<const N: usize>(
         }
     }
     Recipe {
-        radius: CornerRadii {
+        radius: Corners::new(CornerRadii {
             top_left: 2.0 + 2.0 * s,
             top_right: 3.0 + 2.0 * s,
             bottom_right: 4.0 + 2.0 * s,
             bottom_left: 5.0 + 2.0 * s,
-        },
+        }),
         border_w: 0.5 + s,
         states: [
             state_look_n(base, layers, clear, 0),
@@ -372,12 +366,12 @@ const fn ring_recipe(layers: &'static [Layer], s: f32, base: usize) -> Recipe {
         layers,
     };
     Recipe {
-        radius: CornerRadii {
+        radius: Corners::new(CornerRadii {
             top_left: 1.0 + s,
             top_right: 1.5 + s,
             bottom_right: 2.0 + s,
             bottom_left: 2.5 + s,
-        },
+        }),
         border_w: 0.0,
         states: [state; STATES],
         layout: &RING_LAYOUT,
@@ -516,8 +510,10 @@ fn ring_quad(
 /// it, as the paint verbs document their records: the outer shadows
 /// unsnapped, the ring a snapped clear quad bordered inward and recorded
 /// before the face when it lies outside the box (else after every layer),
-/// the face snapped, flat at its first stop and bordered unless its
-/// border is `Clear`; the inner shadows nothing yet.
+/// the face snapped, with its gradient and bordered unless its border is
+/// `Clear`; the inner shadows snapped inside the face's padding box. Its
+/// numbers are read back as the recipe gives them and packed here, so a
+/// recipe's compile-time packing is checked against them.
 fn expected(
     look: Look,
     recipe: &Recipe,
@@ -528,7 +524,7 @@ fn expected(
     ring_row: RowIndex,
 ) -> Vec<QuadRec> {
     let rect = [x, y, x + W, y + H];
-    let radii = recipe.radius;
+    let radii = recipe.radius.radii();
     let st = recipe.look(state);
     let mut out = Vec::new();
     let ring_quads = |ring: &Recipe, out: &mut Vec<QuadRec>| {
@@ -551,15 +547,18 @@ fn expected(
     for layer in st.layers {
         match *layer {
             Layer::Outer(s) => {
-                let moved = [
-                    rect[0] + s.dx,
-                    rect[1] + s.dy,
-                    rect[2] + s.dx,
-                    rect[3] + s.dy,
-                ];
+                let shape = s.shape();
+                let [dx, dy] = shape.offset();
+                let moved = [rect[0] + dx, rect[1] + dy, rect[2] + dx, rect[3] + dy];
                 out.push(
-                    QuadRec::shadow(moved, look.paint(s.token), s.sigma, s.spread, row)
-                        .with_corner_radii(radii),
+                    QuadRec::shadow(
+                        moved,
+                        look.paint(s.token()),
+                        shape.sigma(),
+                        shape.spread(),
+                        row,
+                    )
+                    .with_corner_radii(radii),
                 );
             }
             Layer::Face(fill) => {
@@ -569,7 +568,7 @@ fn expected(
                 let face = match fill {
                     Fill::Flat(from) => QuadRec::new(rect, look.paint(from), row),
                     Fill::Gradient { angle, from, to } => QuadRec::new(rect, look.paint(from), row)
-                        .with_gradient(look.paint(to), angle),
+                        .with_gradient(look.paint(to), angle.degrees()),
                 }
                 .with_corner_radii(radii)
                 .with_common_flags(flags::SNAP);
@@ -598,15 +597,21 @@ fn expected(
                     bottom_right: shrink(radii.bottom_right),
                     bottom_left: shrink(radii.bottom_left),
                 };
-                let sigma = if s.sigma > 0.0 { s.sigma } else { 0.0 };
+                let shape = s.shape();
+                let [dx, dy] = shape.offset();
+                let sigma = if shape.sigma() > 0.0 {
+                    shape.sigma()
+                } else {
+                    0.0
+                };
                 let norm = |v: f32| if v == 0.0 { 0.0 } else { v };
                 out.push(
                     QuadRec::inset_shadow(
                         inner_rect,
-                        look.paint(s.token),
-                        [norm(s.dx), norm(s.dy)],
+                        look.paint(s.token()),
+                        [norm(dx), norm(dy)],
                         sigma,
-                        norm(s.spread),
+                        norm(shape.spread()),
                         row,
                     )
                     .with_corner_radii(inner_radii)
@@ -1094,12 +1099,12 @@ fn installing_a_feel_that_fits_draws() {
 }
 
 static SQUARE: Recipe = Recipe {
-    radius: CornerRadii {
+    radius: Corners::new(CornerRadii {
         top_left: 0.0,
         top_right: 4.0,
         bottom_right: 0.0,
         bottom_left: 6.0,
-    },
+    }),
     ..with_layers(&ONE, &probe_a::LAYOUT)
 };
 static SQUARE_FEEL: Feel = table("square", [&SQUARE; FINISHES], [&R1; FINISHES]);
@@ -1137,7 +1142,7 @@ const fn with_layers(layers: &'static [Layer], layout: &'static Layout) -> Recip
         layers,
     };
     Recipe {
-        radius: CornerRadii::ZERO,
+        radius: Corners::ZERO,
         border_w: 0.0,
         states: [state; STATES],
         layout,

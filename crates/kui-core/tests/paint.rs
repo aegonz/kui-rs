@@ -6,7 +6,7 @@
 use kui_core::cells::Local;
 use kui_core::layout::Size;
 use kui_core::node::{LaneBits, MountSpec, NodeId, NodeKind, RecordReserve, SegmentSpec};
-use kui_core::paint::{Border, CornerRadii, PaintStats, Shadow};
+use kui_core::paint::{Border, CornerRadii, GradientAngle, PaintStats, Shadow};
 #[cfg(feature = "mutants")]
 use kui_core::phase::EdgeMutant;
 use kui_core::phase::{
@@ -1961,12 +1961,7 @@ const RIM: Border = Border {
     paint: Paint::slot(7),
     width: 1.0,
 };
-const DROP: Shadow = Shadow {
-    paint: Paint::slot(8),
-    offset: [4.0, 5.0],
-    sigma: 6.0,
-    spread: -1.0,
-};
+const DROP: Shadow = Shadow::new(Paint::slot(8), [4.0, 5.0], 6.0, -1.0);
 
 /// A focus ring, 2 pt wide. Soft Rubber's standalone ring sits 2 pt
 /// outside its control: [`FACE`] grown by 4 (gap plus width) at radius
@@ -2098,7 +2093,8 @@ fn the_shaped_verbs_record_at_the_node_s_base() {
     // And it passes a change: a softer shadow, then a wider ring.
     {
         let mut lease = w.phases.lease();
-        lease.body_mut::<Shaped>(node).expect("shaped").drop.sigma = 5.0;
+        let drop = &mut lease.body_mut::<Shaped>(node).expect("shaped").drop;
+        *drop = Shadow::new(drop.paint, drop.shape.offset(), 5.0, drop.shape.spread());
         lease.dirty(node, PAINT_LANE);
     }
     assert!(w.frame().shown, "a changed shadow");
@@ -2135,7 +2131,8 @@ fn a_shadow_s_sigma_not_above_zero_records_a_hard_edge() {
         let writes = w.stats().writes;
         {
             let mut lease = w.phases.lease();
-            lease.body_mut::<Shaped>(node).expect("shaped").drop.sigma = sigma;
+            let drop = &mut lease.body_mut::<Shaped>(node).expect("shaped").drop;
+            *drop = Shadow::new(drop.paint, drop.shape.offset(), sigma, drop.shape.spread());
             lease.dirty(node, PAINT_LANE);
         }
         if n == 0 {
@@ -2156,7 +2153,7 @@ struct Mold;
 impl Body for Mold {
     fn paint(&mut self, _rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
         for offset in [[4.0, 5.0], [-2.0, -2.0], [0.0, 0.0]] {
-            cx.outer_shadow(FACE, CORNERS, Shadow { offset, ..DROP });
+            cx.outer_shadow(FACE, CORNERS, Shadow::new(DROP.paint, offset, 6.0, -1.0));
         }
         cx.fill_rrect_bordered(FACE, CORNERS, Paint::slot(4), RIM);
         for slot in 1..=3 {
@@ -2595,13 +2592,19 @@ fn paint_cx_gradient_and_inset_shadow_records() {
         fn paint(&mut self, _rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
             let rect = [4.0, 6.0, 64.0, 36.0];
             let radii = CornerRadii::all(10.0);
-            cx.fill_rrect_gradient(rect, radii, Paint::slot(1), Paint::slot(2), 145.0);
+            cx.fill_rrect_gradient(
+                rect,
+                radii,
+                Paint::slot(1),
+                Paint::slot(2),
+                GradientAngle::deg(145.0),
+            );
             cx.fill_rrect_gradient_bordered(
                 rect,
                 radii,
                 Paint::slot(3),
                 Paint::Literal(kui_types::Color::rgb(10, 20, 30)),
-                180.0,
+                GradientAngle::deg(180.0),
                 Border {
                     paint: Paint::slot(4),
                     width: 1.0,
@@ -2613,7 +2616,7 @@ fn paint_cx_gradient_and_inset_shadow_records() {
                 radii,
                 Paint::slot(5),
                 Paint::slot(6),
-                90.0,
+                GradientAngle::deg(90.0),
                 Border {
                     paint: Paint::slot(4),
                     width: 0.0,
@@ -2623,23 +2626,13 @@ fn paint_cx_gradient_and_inset_shadow_records() {
             cx.inset_shadow(
                 rect,
                 radii,
-                Shadow {
-                    paint: Paint::slot(7),
-                    offset: [-0.0, 1.0],
-                    sigma: f32::NAN,
-                    spread: -0.0,
-                },
+                Shadow::new(Paint::slot(7), [-0.0, 1.0], f32::NAN, -0.0),
             );
             // Blurred inset shadow with offset & spread.
             cx.inset_shadow(
                 rect,
                 radii,
-                Shadow {
-                    paint: Paint::slot(8),
-                    offset: [5.0, 6.0],
-                    sigma: 6.5,
-                    spread: 1.0,
-                },
+                Shadow::new(Paint::slot(8), [5.0, 6.0], 6.5, 1.0),
             );
         }
     }

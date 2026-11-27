@@ -9,11 +9,11 @@
 //! (kui-widgets' `ab` module), so a switch that drew nothing new stops the
 //! run.
 
-use kui_core::paint::CornerRadii;
 use kui_records::FrameDelta;
 use kui_render::WindowConfig;
 use kui_theme_rubber::{DARK_TITANIUM, RUBBER, THEME};
 use kui_widgets::ab::{KEYS, PRIMARY_KEYS, ScrollKeysLoad, ThemeLoad, ThemeStep};
+use kui_widgets::feel::Corners;
 use kui_widgets::feel::{Feel, Finish, Part, Recipe};
 use kui_widgets::theme::{Scheme, Srgb, Token};
 
@@ -29,15 +29,15 @@ const KEY_QUADS: usize = 4;
 const PRIMARY_KEY_QUADS: usize = 4;
 
 static SWITCH_KEY: Recipe = Recipe {
-    radius: CornerRadii::all(6.0),
+    radius: Corners::all(6.0),
     ..*RUBBER.recipe(Part::Key, Finish::Neutral)
 };
 pub(crate) static SWITCH_DOME: Recipe = Recipe {
-    radius: CornerRadii::all(6.0),
+    radius: Corners::all(6.0),
     ..*RUBBER.recipe(Part::Key, Finish::Primary)
 };
 static SWITCH_RING: Recipe = Recipe {
-    radius: CornerRadii::all(6.0),
+    radius: Corners::all(6.0),
     ..*RUBBER.recipe(Part::FocusRing, Finish::Neutral)
 };
 pub(crate) static SWITCH: Feel = RUBBER

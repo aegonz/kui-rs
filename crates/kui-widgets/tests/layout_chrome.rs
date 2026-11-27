@@ -58,7 +58,7 @@ const TEAL: Palette = kui_widgets::probe::PALETTE
     .with(Token::AccentHi, Srgb::hex(0x22_bb_aa));
 
 static SHARP_RAISED: Recipe = Recipe {
-    radius: kui_core::paint::CornerRadii::all(3.0),
+    radius: kui_widgets::feel::Corners::all(3.0),
     ..*kui_widgets::probe::FEEL.recipe(Part::Raised, Finish::Neutral)
 };
 static SHARP_FEEL: Feel = kui_widgets::probe::FEEL

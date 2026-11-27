@@ -16,12 +16,12 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::feel::Corners;
 use kui_core::anim::{Activity, Curve as FxCurve};
 use kui_core::cells::Local;
 use kui_core::input::{Button as Pointer, Input, Modifiers, Pending, Point, Stamp};
 use kui_core::layout::{Flex, Size, SizedBox};
 use kui_core::node::{MountSpec, NodeId, NodeKind, SegmentSpec};
-use kui_core::paint::CornerRadii;
 use kui_core::phase::{
     Action, BUILD, Body, Config, MEASURE, Marks, PAINT, PLACE, PROPS, PaintCx, Phases, Rd,
     SEMANTICS, StateId, TextConfig, lane,
@@ -52,17 +52,17 @@ const VIEW: (u32, u32) = (2_048, 2_048);
 
 /// Probe key with squarer corners: another recipe in the same layout.
 static SWITCH_KEY: Recipe = Recipe {
-    radius: CornerRadii::all(6.0),
+    radius: Corners::all(6.0),
     ..*probe::FEEL.recipe(Part::Key, Finish::Neutral)
 };
 /// Probe Primary key with squarer corners.
 static SWITCH_DOME: Recipe = Recipe {
-    radius: CornerRadii::all(6.0),
+    radius: Corners::all(6.0),
     ..*probe::FEEL.recipe(Part::Key, Finish::Primary)
 };
 /// Probe focus ring with squarer corners.
 static SWITCH_RING: Recipe = Recipe {
-    radius: CornerRadii::all(6.0),
+    radius: Corners::all(6.0),
     ..*probe::FEEL.recipe(Part::FocusRing, Finish::Neutral)
 };
 /// Probe feel with another recipe in every part and finish, each in the same

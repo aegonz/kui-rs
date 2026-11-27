@@ -2,7 +2,7 @@
 //! tests, doctests, and `ab` benchmarks (no named product look).
 
 use crate::feel::{
-    CornerRadii, EdgeInsets, FINISHES, Feel, Fill, Layer, Layout, MOTIONS, Press, Recipe,
+    CornerRadii, Corners, EdgeInsets, FINISHES, Feel, Fill, Layer, Layout, MOTIONS, Press, Recipe,
     ScrollMetrics, Shade, Size, StateLook, Transition,
 };
 use crate::look::Theme;
@@ -140,7 +140,7 @@ const KEY_PRESSED: &[Layer] = &[
 ];
 
 static PROBE_KEY: Recipe = Recipe {
-    radius: CornerRadii::all(10.0),
+    radius: Corners::all(10.0),
     border_w: 1.0,
     states: [
         StateLook {
@@ -191,7 +191,7 @@ static PROBE_KEY: Recipe = Recipe {
 };
 
 static PROBE_PRIMARY: Recipe = Recipe {
-    radius: CornerRadii::all(10.0),
+    radius: Corners::all(10.0),
     border_w: 1.0,
     states: [
         StateLook {
