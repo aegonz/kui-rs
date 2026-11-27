@@ -55,10 +55,12 @@ fn lane_counts(phases: &Phases, before: kui_core::visits::Visits) -> [u64; 5] {
     ]
 }
 
+/// A burst; `life_ms == 0` makes it a loop (`EmitterRec::looping`, the
+/// only way to loop since R4-4 M2).
 fn burst_rec(life_ms: u16, count: u16, seed: u32) -> EmitterRec {
     // Deliberately pass a sentinel caller `start_ns` to prove core ignores it
     // and stamps `start_time_ns` from `delta.target.host_ns` at publish!
-    EmitterRec::burst(BurstSpec {
+    let rec = EmitterRec::burst(BurstSpec {
         anchor: [24.0, 32.0],
         count,
         speed: [40.0, 120.0],
@@ -74,11 +76,13 @@ fn burst_rec(life_ms: u16, count: u16, seed: u32) -> EmitterRec {
         start_ns: 0xDEAD_BEEF_CAFE_BABE,
         life_ms,
         row: RowIndex::ZERO,
-    })
+    });
+    if life_ms == 0 { rec.looping() } else { rec }
 }
 
+/// A ring; `life_ms == 0` makes it a loop, as [`burst_rec`].
 fn ring_rec(life_ms: u16, palette_slot: u16) -> EmitterRec {
-    EmitterRec::ring(RingSpec {
+    let rec = EmitterRec::ring(RingSpec {
         anchor: [60.0, 48.0],
         from_r: 4.0,
         to_r: 32.0,
@@ -90,7 +94,8 @@ fn ring_rec(life_ms: u16, palette_slot: u16) -> EmitterRec {
         start_ns: 0x1234_5678_9ABC_DEF0,
         life_ms,
         row: RowIndex::ZERO,
-    })
+    });
+    if life_ms == 0 { rec.looping() } else { rec }
 }
 
 fn stamped(mut rec: EmitterRec, host_ns: u64) -> EmitterRec {
@@ -761,6 +766,7 @@ fn motion_mode_cap_off_hides_loops_occlusion_and_perceptual_step_wakes() {
         life_ms: 0,
         row: RowIndex::ZERO,
     })
+    .looping()
     .with_alpha(12)
     .with_ambient_period_s(4.0);
 
@@ -1049,6 +1055,7 @@ fn pointer_moves_never_reset_slow_band_loop_or_force_frames() {
         life_ms: 0,
         row: RowIndex::ZERO,
     })
+    .looping()
     .with_alpha(12)
     .with_ambient_period_s(4.0);
 
@@ -1374,6 +1381,7 @@ fn band_loop_step_uses_sum_bound_and_recomputes_on_scale_change() {
         life_ms: 0,
         row: RowIndex::ZERO,
     })
+    .looping()
     .with_alpha(1)
     .with_ambient_period_s(4.0);
 
@@ -1395,4 +1403,121 @@ fn band_loop_step_uses_sum_bound_and_recomputes_on_scale_change() {
         due_2x >= Duration::from_millis(60) && due_2x <= Duration::from_millis(66),
         "N9 scale change 1x->2x must halve step to ~62.5 ms, got {due_2x:?}"
     );
+}
+
+#[test]
+fn bursts_under_a_cover_never_play_late_and_ask_no_frame() {
+    // Review S3: a covered window refuses new bursts, drops undrawn ones,
+    // reports no deadline, and its first frame back publishes no burst that
+    // the cover hid; a drawn one expires in that frame.
+    let mut phases = Phases::new(Config::default(), || {}, ());
+    phases.set_viewport(320, 240, 1.0);
+    let owner = {
+        let mut lease = phases.lease();
+        let root = lease.root();
+        lease
+            .mount(Some(root), At::End, MountSpec::new(NodeKind::new(1)), ())
+            .unwrap()
+    };
+    let mut delta = FrameDelta::with_capacity(CAP);
+    phases.frame(true, &mut delta);
+
+    let t0 = Instant::now();
+    let ns0 = 30_000_000_000_u64;
+    // Drawn before the cover.
+    assert!(phases.lease().band().play(owner, 0, burst_rec(300, 8, 1)));
+    let seg_id = phases.band_segment_id().unwrap();
+    step_frame(&mut phases, false, t0, ns0, &mut delta);
+    assert_eq!(band_records_in(&delta, seg_id).unwrap().len(), 1);
+    // Played, not yet drawn, when the cover comes.
+    assert!(phases.lease().band().play(owner, 1, burst_rec(300, 8, 2)));
+    assert_eq!(phases.band_stats().live_emitters, 2);
+
+    phases.set_occluded(true);
+    assert_eq!(
+        phases.band_stats().live_emitters,
+        1,
+        "the undrawn burst is dropped"
+    );
+    assert!(
+        !phases.lease().band().play(owner, 2, burst_rec(300, 8, 3)),
+        "a covered window refuses a burst"
+    );
+    assert_eq!(phases.band_stats().live_emitters, 1);
+    for ms in [0_u64, 16, 100, 1_000, 9_000] {
+        let t = t0 + Duration::from_millis(ms);
+        assert!(
+            !phases.wants_frame_at(t),
+            "covered window asked at +{ms} ms"
+        );
+        assert_eq!(phases.pending_class_at(t), DemandClass::None);
+        assert_eq!(phases.next_anim_deadline(t), None);
+    }
+    assert!(!phases.wants_frame());
+
+    // Uncover 10 s later: one frame removes the expired burst; none plays.
+    let t_back = t0 + Duration::from_secs(10);
+    let ns_back = ns0 + 10_000_000_000;
+    phases.set_occluded(false);
+    assert!(phases.wants_frame_at(t_back));
+    step_frame(&mut phases, false, t_back, ns_back, &mut delta);
+    assert!(
+        band_records_in(&delta, seg_id).is_none(),
+        "no emitter record is published after the cover"
+    );
+    assert_eq!(delta.removed(), &[seg_id]);
+    assert_eq!(phases.band_stats().live_emitters, 0);
+    let t_after = t_back + Duration::from_millis(16);
+    assert!(!phases.wants_frame_at(t_after));
+    assert_eq!(phases.next_anim_deadline(t_after), None);
+
+    // With nothing drawn, a burst dropped by the cover leaves nothing owed.
+    assert!(phases.lease().band().play(owner, 3, burst_rec(300, 8, 4)));
+    phases.set_occluded(true);
+    assert_eq!(phases.band_stats().live_emitters, 0);
+    assert_eq!(phases.next_anim_deadline(t_after), None);
+    phases.set_occluded(false);
+    let t_back2 = t_after + Duration::from_secs(10);
+    assert!(!phases.wants_frame_at(t_back2));
+    assert_eq!(phases.next_anim_deadline(t_back2), None);
+    step_frame(
+        &mut phases,
+        false,
+        t_back2,
+        ns_back + 10_016_000_000,
+        &mut delta,
+    );
+    assert!(band_records_in(&delta, seg_id).is_none());
+}
+
+#[test]
+fn a_zero_life_without_the_loop_bit_is_refused_as_expired() {
+    // R4-4 M2: only `EmitterRec::looping` loops; a zero life without the
+    // bit has already expired, so the band refuses it instead of looping.
+    let mut phases = Phases::new(Config::default(), || {}, ());
+    phases.set_viewport(320, 240, 1.0);
+    let owner = {
+        let mut lease = phases.lease();
+        let root = lease.root();
+        lease
+            .mount(Some(root), At::End, MountSpec::new(NodeKind::new(1)), ())
+            .unwrap()
+    };
+    let expired = EmitterRec::ring(RingSpec {
+        anchor: [10.0, 10.0],
+        from_r: 2.0,
+        to_r: 8.0,
+        width: [2.0, 1.0],
+        ease: EmitterCurve::Linear,
+        fade: EmitterCurve::Linear,
+        palette_slot: 3,
+        blend: EmitterBlend::Over,
+        start_ns: 0,
+        life_ms: 0,
+        row: RowIndex::ZERO,
+    });
+    assert!(!expired.is_looping());
+    assert!(!phases.lease().band().play(owner, 0, expired));
+    assert!(phases.lease().band().play(owner, 0, expired.looping()));
+    assert_eq!(phases.band_stats().live_emitters, 1);
 }

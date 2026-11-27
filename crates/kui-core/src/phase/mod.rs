@@ -1173,9 +1173,12 @@ impl Tree {
     #[inline(never)]
     fn unmount_anim(&mut self, gone: &[NodeId]) {
         if self.has_anim() {
+            // One cache rebuild for the whole batch, and only when a removal
+            // took a `min` or a flag with it (review S1).
             for &node in gone {
-                self.anim.table.unmount(node);
+                self.anim.table.unmount_deferred(node);
             }
+            self.anim.table.refresh_caches();
         }
         if self.has_band() {
             self.anim.band.retire_unmounted(&self.table);
@@ -1724,7 +1727,7 @@ impl Phases {
         if self.tree.has_ambient() {
             self.tree.anim.table.mark_vis_dirty();
         }
-        if rescale && self.tree.has_band() {
+        if rescale && (self.tree.has_ambient() || self.tree.has_band()) {
             self.tree.anim.on_scale_change(scale);
         }
         self.mark_roots();
@@ -1953,6 +1956,12 @@ impl Phases {
     /// (owed when it is on and the last frame ran without it or a node was
     /// mounted while it was off), or what a lease left to publish alone (a
     /// palette write, a table root's unmount or move).
+    ///
+    /// Animation demand is evaluated at the *last* sample time (review N4):
+    /// between frames it stays `false` after a loop's or a delayed one-shot's
+    /// due time passes. A host that paces animation schedules from
+    /// [`Self::next_anim_deadline`] (or asks [`Self::wants_frame_at`] with its
+    /// planned time), never from this alone.
     pub fn wants_frame(&self) -> bool {
         self.wants_frame_base() || (self.tree.has_anim_or_band() && self.anim_wants_frame(None))
     }
@@ -2129,10 +2138,19 @@ impl Phases {
     /// another Space, or fully covered).
     ///
     /// While `occluded` is `true`, all looping animations stop completely
-    /// (zero frames, zero wakes). Clearing `occluded` to `false` resumes active
-    /// loops cleanly on the next frame at the current planned time.
+    /// (zero frames, zero wakes), and no one-shot asks for a frame: a covered
+    /// window cannot show one (review S3). Overlay-band one-shots not yet
+    /// drawn are dropped and new ones refused, a staged S-anim one-shot lands
+    /// on its end value, and palette cross-fades snap to their targets.
+    /// Clearing `occluded` to `false` resumes active loops cleanly on the next
+    /// frame at the current planned time, and S-anim one-shots still live ask
+    /// for that one frame, in which those that ended meanwhile settle.
     pub fn set_occluded(&mut self, occluded: bool) {
         if self.tree.anim.set_occluded(occluded) {
+            if occluded && self.tree.anim.table.has_palette_fades() {
+                let Tree { anim, paint, .. } = &mut self.tree;
+                anim.table.snap_palette_fades(paint);
+            }
             self.tree.sync_anim_flags();
         }
     }
@@ -2517,10 +2535,9 @@ impl Phases {
             let Tree {
                 table, work, anim, ..
             } = &mut self.tree;
-            anim.table
-                .prepare_props(sample_time, scale, frame_drawing, |node| {
-                    dirty(table, work, node, PROPS);
-                });
+            anim.table.prepare_props(sample_time, scale, |node| {
+                dirty(table, work, node, PROPS);
+            });
         }
         let ran_props = if self.tree.work.is_empty(PROPS) {
             false
@@ -2572,8 +2589,8 @@ impl Phases {
 
     /// Start or C0-retarget a linear premultiplied palette-range cross-fade
     /// (`Activity::Decorative`) from the painter's live palette mirror to `to`.
-    /// Snaps immediately to `to` when `duration` is zero or [`MotionMode::Off`]
-    /// is active.
+    /// Snaps immediately to `to` when `duration` is zero, [`MotionMode::Off`]
+    /// is active, or the window is occluded (review S3).
     #[cold]
     #[inline(never)]
     pub(crate) fn fade_palette_impl(
@@ -2593,7 +2610,10 @@ impl Phases {
         if to.is_empty() {
             return Ok(());
         }
-        if duration.is_zero() || self.tree.motion_mode() == MotionMode::Off {
+        if duration.is_zero()
+            || self.tree.motion_mode() == MotionMode::Off
+            || self.tree.is_occluded()
+        {
             return self.set_palette_impl(first, to);
         }
         let Tree { anim, paint, .. } = &mut self.tree;
@@ -3984,6 +4004,10 @@ impl Lease<'_> {
 
     /// Register a closed-form one-shot [`Track`] on `(node, channel)` with
     /// `activity`. Does nothing if `node` is not mounted.
+    ///
+    /// The track keeps its own `start`: an explicit schedule. A start from
+    /// an event belongs in [`Self::retarget_track`], which the core stamps at
+    /// the frame (review N3).
     pub fn register_track(
         &mut self,
         node: NodeId,
@@ -4003,10 +4027,16 @@ impl Lease<'_> {
         true
     }
 
-    /// Retarget a one-shot [`Track`] on `(node, channel)` to `to` starting at
-    /// `at`, preserving C0 continuity (`from = old.sample(at)`) if live or
-    /// starting from `fallback_from` otherwise.
-    #[allow(clippy::too_many_arguments)]
+    /// Retarget a one-shot [`Track`] on `(node, channel)` to `to` over
+    /// `duration`. The core stamps the start (review N3): the next sampled
+    /// frame starts it at that frame's sample time, so the first frame shows
+    /// its first step, never a jump one or two periods in. A live one-shot on
+    /// the channel keeps C0 continuity (`from` is that motion sampled at the
+    /// stamping time); otherwise it starts from `fallback_from`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one call per retarget; a builder would cost the hot funnel a struct"
+    )]
     pub fn retarget_track(
         &mut self,
         node: NodeId,
@@ -4014,24 +4044,20 @@ impl Lease<'_> {
         activity: Activity,
         fallback_from: f32,
         to: f32,
-        at: Instant,
         duration: Duration,
         curve: Curve,
     ) -> bool {
         if !self.phases.tree.table.contains(node) {
             return false;
         }
-        let scale = self.phases.layout.scale;
-        self.phases.tree.anim.table.retarget_track(
+        self.phases.tree.anim.table.stage_track(
             node,
             channel,
             activity,
             fallback_from,
             to,
-            at,
             duration,
             curve,
-            scale,
         );
         self.phases.tree.sync_anim_flags();
         true
@@ -4039,6 +4065,10 @@ impl Lease<'_> {
 
     /// Register a closed-form analytical [`Spring`] on `(node, channel)` with
     /// `activity`. Does nothing if `node` is not mounted.
+    ///
+    /// The spring keeps its own start: an explicit schedule. A start from an
+    /// event belongs in [`Self::retarget_spring`], which the core stamps at
+    /// the frame (review N3).
     pub fn register_spring(
         &mut self,
         node: NodeId,
@@ -4058,10 +4088,10 @@ impl Lease<'_> {
         true
     }
 
-    /// Retarget a [`Spring`] on `(node, channel)` to `to` at `at`, preserving
-    /// both position and velocity if live or starting from `(fallback_pos, 0)`
-    /// otherwise.
-    #[allow(clippy::too_many_arguments)]
+    /// Retarget a [`Spring`] on `(node, channel)` to `to`. The core stamps
+    /// the start at the next sampled frame (review N3), preserving both
+    /// position and velocity of a live one-shot at that time, or starting from
+    /// `(fallback_pos, 0)` otherwise.
     pub fn retarget_spring(
         &mut self,
         node: NodeId,
@@ -4069,23 +4099,16 @@ impl Lease<'_> {
         activity: Activity,
         fallback_pos: f32,
         to: f32,
-        at: Instant,
         config: SpringConfig,
     ) -> bool {
         if !self.phases.tree.table.contains(node) {
             return false;
         }
-        let scale = self.phases.layout.scale;
-        self.phases.tree.anim.table.retarget_spring(
-            node,
-            channel,
-            activity,
-            fallback_pos,
-            to,
-            at,
-            config,
-            scale,
-        );
+        self.phases
+            .tree
+            .anim
+            .table
+            .stage_spring(node, channel, activity, fallback_pos, to, config);
         self.phases.tree.sync_anim_flags();
         true
     }
@@ -4111,6 +4134,12 @@ impl Lease<'_> {
     /// Register a closed-form looping animation on `(node, channel)` anchored
     /// at `phase_origin` and paced by visible change via [`LoopSpec`]. Dropped
     /// automatically when `node` unmounts.
+    ///
+    /// Out-of-view culling (`N6`, review M1) follows `node`'s layout rect
+    /// only, tested against its clipping ancestors and the viewport: a
+    /// prop-row transform (a panel slid in by an animated origin row while
+    /// its layout rect is off-screen) does not bring it into view, so its
+    /// loop rests until the layout rect itself is visible.
     pub fn register_loop(
         &mut self,
         node: NodeId,

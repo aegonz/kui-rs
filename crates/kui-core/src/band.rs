@@ -19,7 +19,7 @@
 //!   `life_ms <= MAX_ONESHOT_LIFE_MS` (1,200 ms), `count: 0 -> refused`, and
 //!   at most [`MAX_WINDOW_EMITTERS`] (64) simultaneous finite one-shots per
 //!   window (evicting the oldest finite one-shot when full). Looping emitters
-//!   (`life_ms == 0`) are open to all callers (`Lease`, `ActionCx`, `PropsCx`)
+//!   ([`EmitterRec::looping`]) are open to all callers (`Lease`, `ActionCx`, `PropsCx`)
 //!   with **no 64-slot policy cap** — capacity grows at registration only,
 //!   never on a steady frame. Total expanded GPU instances stay within
 //!   [`MAX_WINDOW_PARTICLES`] (4,096).
@@ -48,7 +48,7 @@ use crate::node::{NodeId, NodeTable};
 use crate::phase::{DemandClass, Phases};
 
 /// Maximum simultaneously active finite one-shot overlay-band emitters per
-/// window (§3.4). Looping emitters (`life_ms == 0`) have no 64-slot cap and
+/// window (§3.4). Looping emitters ([`EmitterRec::looping`]) have no 64-slot cap and
 /// grow capacity at registration only.
 pub const MAX_WINDOW_EMITTERS: usize = 64;
 
@@ -109,7 +109,7 @@ struct BandEntry {
 }
 
 /// Compute a conservative perceptual-step wake interval for a looping
-/// (`life_ms == 0`) [`EmitterRec`] at window device `scale`, delegating
+/// ([`EmitterRec::looping`]) [`EmitterRec`] at window device `scale`, delegating
 /// directly to [`EmitterRec::loop_step_ns`] so `kui-core` and `kui-render`
 /// share one perceptual-step bound (`0.25` device px geometry / `1/255` alpha,
 /// `MIN_AMBIENT_PERIOD_S`, and `EmitterShape::Spark` capsule reach).
@@ -441,7 +441,14 @@ impl BandTable {
     ///
     /// Ignores any caller `start_ns` on `rec` and stamps `start_time_ns` from
     /// `delta.target.host_ns` when first published.
-    #[allow(clippy::too_many_arguments)]
+    ///
+    /// Refuses a finite one-shot under [`MotionMode::Off`] or while
+    /// `occluded` (review S3: a covered window cannot show it, and stamping it
+    /// at the first frame back would play a stale burst in full).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the window state `play` admits against, passed by value from one call site"
+    )]
     pub(crate) fn play(
         &mut self,
         owner: NodeId,
@@ -460,8 +467,16 @@ impl BandTable {
             return BandPlay::Refused;
         }
         let life_ms = rec.life_ms();
-        let is_ambient = life_ms == 0;
-        if !is_ambient && (motion_mode == MotionMode::Off || life_ms > MAX_ONESHOT_LIFE_MS) {
+        // Only `EmitterRec::looping` loops (R4-4 M2): a zero life without
+        // the loop bit has already expired, so it is refused like any record
+        // that draws nothing.
+        let is_ambient = rec.is_looping();
+        if !is_ambient
+            && (life_ms == 0
+                || motion_mode == MotionMode::Off
+                || occluded
+                || life_ms > MAX_ONESHOT_LIFE_MS)
+        {
             return BandPlay::Refused;
         }
         // Core owns the start timestamp; clear any caller value until publish.
@@ -533,7 +548,10 @@ impl BandTable {
         BandPlay::Accepted { is_ambient }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the entry fields `play` already computed, moved in without a temporary"
+    )]
     fn replace_entry(
         &mut self,
         idx: usize,
@@ -766,9 +784,31 @@ impl BandTable {
     }
 
     /// Handle occlusion transitions: while `occluded == true`, looping
-    /// emitters stop 100% (0 frames, 0 wakes); on un-occlusion, active visible
-    /// loops resume cleanly on the first visible frame.
+    /// emitters stop 100% (0 frames, 0 wakes) and finite one-shots not yet
+    /// drawn are dropped (review S3); those already drawn expire in
+    /// `prune_expired` on the first frame back. On un-occlusion, active
+    /// visible loops resume cleanly on the first visible frame.
     pub(crate) fn on_occluded(&mut self, occluded: bool, mode: MotionMode) {
+        if occluded && self.has_unstamped {
+            let mut dropped = false;
+            let mut i = 0;
+            while i < self.entries.len() {
+                let e = self.entries[i];
+                if !e.is_ambient && !e.stamped {
+                    self.remove_at(i);
+                    dropped = true;
+                } else {
+                    i += 1;
+                }
+            }
+            if dropped {
+                if self.entries.is_empty() && !self.published {
+                    self.dirty = false;
+                }
+                self.recompute_caches();
+                self.debug_assert_invariants();
+            }
+        }
         if !occluded && mode == MotionMode::Full && self.visible_ambient_count > 0 {
             for e in &mut self.entries {
                 if e.is_ambient && !e.culled {
@@ -814,10 +854,16 @@ impl BandTable {
         occluded: bool,
         ambient_paused: bool,
     ) -> bool {
+        // Review S3: a covered window draws nothing, so the band asks for no
+        // frame; what is owed (a publish, an expiry) runs on the first frame
+        // back, which the still-live one-shots and `dirty` then ask for.
+        if occluded {
+            return false;
+        }
         if self.dirty || self.has_oneshots() {
             return true;
         }
-        if occluded || self.visible_ambient_count == 0 {
+        if self.visible_ambient_count == 0 {
             return false;
         }
         if self.unsampled_hidden || ambient_paused {
@@ -838,19 +884,16 @@ impl BandTable {
         occluded: bool,
         ambient_paused: bool,
     ) -> DemandClass {
+        if occluded {
+            return DemandClass::None;
+        }
         if self.has_oneshots() {
             return DemandClass::Decorative;
         }
         if self.dirty {
-            if !occluded
-                && self.visible_ambient_count > 0
-                && self.published == self.published_ambient_visible
-            {
-                return DemandClass::Ambient;
-            }
-            return DemandClass::Decorative;
+            return self.dirty_class();
         }
-        if occluded || self.visible_ambient_count == 0 {
+        if self.visible_ambient_count == 0 {
             return DemandClass::None;
         }
         if self.unsampled_hidden || ambient_paused {
@@ -872,6 +915,22 @@ impl BandTable {
         }
     }
 
+    /// The class of a pending publish (`dirty`) with no one-shot live
+    /// (review M6). When visible loops remain and the last publish matches
+    /// their visibility (it held nothing, or it held visible loops), the
+    /// publish only adds or updates loops: Ambient work, the loops' own class.
+    /// Otherwise it clears records the last publish drew that are not visible
+    /// loops (an expired or retired one-shot, loops since hidden, or the last
+    /// emitter gone): Decorative, the class of the one-shot work that left
+    /// them.
+    fn dirty_class(&self) -> DemandClass {
+        if self.visible_ambient_count > 0 && self.published == self.published_ambient_visible {
+            DemandClass::Ambient
+        } else {
+            DemandClass::Decorative
+        }
+    }
+
     /// Next **present** instant at which the band needs a frame (`None` when
     /// idle, occluded, or culled with no finite one-shots; `N4`, `N6`, `N11`).
     pub(crate) fn next_deadline(
@@ -881,10 +940,14 @@ impl BandTable {
         ambient_paused: bool,
         idle_hide_at: Option<Instant>,
     ) -> Option<Instant> {
+        // Review S3: no deadline under a cover, not even for one-shots.
+        if occluded {
+            return None;
+        }
         if self.dirty || self.has_oneshots() {
             return Some(now);
         }
-        if occluded || self.visible_ambient_count == 0 {
+        if self.visible_ambient_count == 0 {
             return None;
         }
         if self.unsampled_hidden || ambient_paused {
@@ -1249,13 +1312,21 @@ impl<'a> Band<'a> {
     /// Returns `true` if accepted into the window's overlay band table, or
     /// `false` if refused (unmounted `owner`, invalid/zero-instance record,
     /// finite one-shot with `life_ms > MAX_ONESHOT_LIFE_MS`, finite one-shot
-    /// under [`MotionMode::Off`], or exceeding [`MAX_WINDOW_PARTICLES`]).
+    /// under [`MotionMode::Off`] or while the window is occluded, or exceeding
+    /// [`MAX_WINDOW_PARTICLES`]).
     ///
     /// Any caller-supplied `start_ns` on `rec` is ignored; `kui-core` stamps
     /// `start_time_ns` from `delta.target.host_ns` on the first frame that
-    /// publishes the emitter. Looping emitters (`life_ms == 0`) are accepted
+    /// publishes the emitter. Looping emitters ([`EmitterRec::looping`]) are accepted
     /// with no 64-slot cap (capacity grows at registration only, never on a
     /// steady frame).
+    ///
+    /// Out-of-view culling of looping emitters (`N6`, review M1) follows
+    /// `owner`'s layout rect only, tested against its clipping ancestors and
+    /// the viewport. It ignores prop-row transforms (an owner slid in by an
+    /// animated origin row while its layout rect is off-screen stays culled)
+    /// and the emitter's reach (a ring wider than its owner disappears as
+    /// soon as the owner's rect leaves the port).
     pub fn play(&mut self, owner: NodeId, slot: u8, rec: EmitterRec) -> bool {
         self.phases.band_play(owner, slot, rec)
     }

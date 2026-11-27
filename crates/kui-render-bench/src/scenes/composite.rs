@@ -24,7 +24,9 @@
 //! [`CompositeOnly`] is the same pass arm outside the harness, for the
 //! timing check's `render/composite_only` and its allocation rows.
 //! [`BandTick`] and [`BurstTick`] are the overlay band's timing-check rows
-//! (`render/band_tick`, `fx/burst_64`).
+//! (`render/band_tick`, `fx/burst_64`). `fx/burst_64` is also a `--scene`:
+//! the same tick with its composite pass timed, so the emitter draws' GPU
+//! time has a row (the timing check reads the CPU's).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -61,7 +63,61 @@ pub static SCENES: &[SceneEntry] = &[
         about: "the same target copied onto a COPY_DST drawable each frame, as before the composite (no pass rows)",
         open: |cx| open(cx, Arm::Copy),
     },
+    SceneEntry {
+        name: "fx/burst_64",
+        about: "64 live overlay-band bursts of 64 particles each, one 120 Hz refresh of planned time a frame: the band's time uniform and the composite of the target and the emitter draws, its pass timed",
+        open: open_burst,
+    },
 ];
+
+/// `fx/burst_64` as a `--scene`: [`BurstTick`] with its composite timed.
+fn open_burst(cx: &OpenCx) -> Result<Box<dyn Scene>, OpenError> {
+    let (retained, drawable) = (cx.retained, cx.drawable);
+    if (retained.width, retained.height) != quads::TARGET
+        || (drawable.width, drawable.height) != quads::TARGET
+        || retained.format != RetainedTarget::FORMAT
+        || drawable.format != RetainedTarget::FORMAT
+    {
+        return Err(OpenError::Other(format!(
+            "fx/burst_64 draws kui-render's retained target at {} x {} onto a drawable of the \
+             same size, both {:?}",
+            quads::TARGET.0,
+            quads::TARGET.1,
+            RetainedTarget::FORMAT
+        )));
+    }
+    let shared = DeviceShared::new(&DeviceOptions::from_env())
+        .map_err(|error| OpenError::NoAdapter(error.to_string()))?;
+    Ok(Box::new(BurstScene(BurstTick::new(&shared))))
+}
+
+struct BurstScene(BurstTick);
+
+impl Scene for BurstScene {
+    fn passes(&self) -> &'static [&'static str] {
+        &["composite"]
+    }
+
+    fn device(&self) -> &wgpu::Device {
+        self.0.shared.device()
+    }
+
+    fn queue(&self) -> &wgpu::Queue {
+        self.0.shared.queue()
+    }
+
+    fn drawn_format(&self) -> Option<wgpu::TextureFormat> {
+        Some(RetainedTarget::FORMAT)
+    }
+
+    fn submits_itself(&self) -> bool {
+        true
+    }
+
+    fn frame(&mut self, cx: &mut FrameCx<'_>) {
+        self.0.tick(Some(cx));
+    }
+}
 
 /// Segment base index and movable row for the overlay-band bench fixtures
 /// (well above `ListScene::Rows2k`'s segments and rows).
@@ -575,6 +631,12 @@ impl BurstTick {
     /// When the frame redraws the retained target or owes no band
     /// composite: it measured something else.
     pub fn frame(&mut self) {
+        self.tick(None);
+    }
+
+    /// [`Self::frame`], its composite timed and its submit bracketed by
+    /// `cx` when the harness runs it (`fx/burst_64` as a `--scene`).
+    fn tick(&mut self, mut cx: Option<&mut FrameCx<'_>>) {
         self.tick += 1;
         self.delta.reset();
         self.delta.target = PresentTime {
@@ -599,13 +661,24 @@ impl BurstTick {
                     label: Some("burst tick"),
                 })
         };
+        let timestamps = cx.as_deref().and_then(|cx| cx.timestamps(0));
         self.window
-            .composite(&mut encoder, &self.target, &self.drawable);
+            .composite_timed(&mut encoder, &self.target, &self.drawable, timestamps);
+        let commands = {
+            let _wgpu = Region::Wgpu.enter();
+            encoder.finish()
+        };
+        if let Some(cx) = cx.as_deref_mut() {
+            cx.mark("encode");
+            cx.before_submit();
+        }
         let index = {
             let _wgpu = Region::Wgpu.enter();
-            let commands = encoder.finish();
             self.shared.submit(commands)
         };
+        if let Some(cx) = cx {
+            cx.after_submit(index.clone());
+        }
         assert!(self.window.note_band_submission(index.clone()));
         self.last = Some(index);
     }

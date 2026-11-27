@@ -14,7 +14,7 @@ use kui_core::anim::{
 use kui_core::cells::Local;
 use kui_core::input::{Input, Pending, Point, Stamp};
 use kui_core::layout::Size;
-use kui_core::node::{MountSpec, NodeId, NodeKind, SegmentSpec};
+use kui_core::node::{LaneBits, MountSpec, NodeId, NodeKind, SegmentSpec};
 use kui_core::phase::{
     Action, ActionCx, BUILD, Body, BuildCx, Config, DemandClass, MEASURE, MeasureCx, PAINT, PLACE,
     PROPS, Phases, PlaceCx, PropsCx, Rd, StateId, lane,
@@ -226,7 +226,6 @@ fn track_and_spring_closed_form_retarget_and_settle_to_zero_idle_frames() {
             Activity::Decorative,
             0.0,
             0.2,
-            t_mid,
             Duration::from_millis(120),
             Curve::EaseInOut,
         );
@@ -236,7 +235,6 @@ fn track_and_spring_closed_form_retarget_and_settle_to_zero_idle_frames() {
             Activity::Essential,
             0.0,
             20.0,
-            t_mid,
             SpringConfig::SNAPPY,
         );
     }
@@ -644,9 +642,15 @@ fn perceptual_step_loop_pacing_fast_native_refresh_and_other_frame_sampling() {
         "slow ±5% 2s loop should wake ~26 times in 1s (not 120): got {wakes}"
     );
 
-    // 2. When ANOTHER frame is drawn anyway (e.g. a fast one-shot on node_fast),
-    //    the slow loop MUST be sampled on that frame at its planned time!
+    // 2. Review S2: a frame drawn for another reason (a fast one-shot on
+    //    node_fast) does not re-run a loop that is not due. Its body reads
+    //    the quantized value, which holds until its due time, so what it
+    //    shows is still the full-rate reference.
     let t_other = t0 + Duration::from_secs(1) + Duration::from_millis(8);
+    let slow_due = phases
+        .next_anim_deadline(t_other)
+        .expect("the slow loop has a due time");
+    assert!(slow_due > t_other, "the slow loop is mid-plateau here");
     let runs_before = runs_slow.load(Ordering::Relaxed);
     phases.lease().register_track(
         node_fast,
@@ -655,11 +659,19 @@ fn perceptual_step_loop_pacing_fast_native_refresh_and_other_frame_sampling() {
         Track::new(0.0, 1.0, t_other, Duration::from_millis(50), Curve::Linear),
     );
     delta.reset();
-    phases.frame_sampled(false, t_other, &mut delta);
+    assert!(phases.frame_sampled(false, t_other, &mut delta).shown);
     assert_eq!(
         runs_slow.load(Ordering::Relaxed),
-        runs_before + 1,
-        "active loop must be sampled on every frame drawn for another reason"
+        runs_before,
+        "a loop that is not due does not run on a frame drawn for another reason"
+    );
+    assert_eq!(
+        phases
+            .body::<AnimRowBody>(node_slow)
+            .unwrap()
+            .last_ambient_opacity
+            .to_bits(),
+        slow_spec.sample_quantized(t_other - t0, 1.0).to_bits()
     );
     // Finish the one-shot.
     delta.reset();
@@ -1198,7 +1210,6 @@ fn dense_intrusive_index_stress_1000_nodes_and_zero_alloc_steady() {
                         Activity::Decorative,
                         0.0,
                         (i as f32) * 0.01,
-                        t,
                         Duration::from_millis(150),
                         Curve::EaseOut,
                     );
@@ -1435,51 +1446,87 @@ fn wants_frame_false_between_steps_and_delayed_oneshot_returns_start() {
     assert!((phases.body::<AnimRowBody>(node).unwrap().last_opacity - 0.5).abs() < 1e-4);
 }
 
+/// Runs the oracle twice: once waking only on the loop's deadlines, and once
+/// with every vsync drawn because another node's Props is dirty (review S2).
+/// Both must match the full-rate reference bit for bit, wake on the same
+/// slots, and run the loop node's Props only on its own wakes (plus the one
+/// FULL frame at slot 17): a drawn frame does not re-run a loop that is not
+/// due.
 fn verify_full_rate_oracle(spec: LoopSpec, start_offset: Duration, max_wakes: u32) -> u32 {
+    let quiet = run_full_rate_oracle(spec, start_offset, max_wakes, false);
+    let busy = run_full_rate_oracle(spec, start_offset, max_wakes, true);
+    assert_eq!(
+        quiet, busy,
+        "a busy window wakes the loop on other slots than a quiet one ({spec:?})"
+    );
+    quiet
+}
+
+fn run_full_rate_oracle(spec: LoopSpec, start_offset: Duration, max_wakes: u32, busy: bool) -> u32 {
     let mut phases = Phases::new(Config::default(), || {}, ());
     phases.set_viewport(320, 240, 1.0);
     let runs = Arc::new(AtomicUsize::new(0));
-    let node = {
+    let other_runs = Arc::new(AtomicUsize::new(0));
+    let (node, other) = {
         let mut lease = phases.lease();
         let root = lease.root();
-        lease
+        let node = lease
             .mount(
                 Some(root),
                 At::End,
                 anim_spec(1),
                 AnimRowBody::new(Arc::clone(&runs)),
             )
-            .unwrap()
+            .unwrap();
+        let other = lease
+            .mount(
+                Some(root),
+                At::End,
+                anim_spec(1),
+                AnimRowBody::new(Arc::clone(&other_runs)),
+            )
+            .unwrap();
+        (node, other)
     };
     let mut delta = FrameDelta::with_capacity(CAP);
     phases.frame(true, &mut delta);
 
     let t0 = Instant::now();
     phases.lease().register_loop(node, 2, t0, spec);
+    runs.store(0, Ordering::Relaxed);
+    other_runs.store(0, Ordering::Relaxed);
     let slot_120hz = Duration::from_nanos(8_333_333);
     let mut drawn_val = f32::NAN;
     let mut wakes = 0u32;
+    let mut busy_frames = 0usize;
 
     for k in 0..240_u32 {
         let t = t0 + start_offset + slot_120hz * k;
         let expected = spec.sample_quantized(start_offset + slot_120hz * k, 1.0);
-        if k == 0 || phases.next_anim_deadline(t).is_some_and(|dl| dl <= t) {
+        let due = k == 0 || phases.next_anim_deadline(t).is_some_and(|dl| dl <= t);
+        if due {
             assert!(k == 0 || phases.wants_frame_at(t));
+            wakes += 1;
+        } else {
+            assert!(!phases.wants_frame_at(t));
+        }
+        if busy {
+            phases.lease().dirty(other, LaneBits::from_bits(1 << PROPS));
+            busy_frames += 1;
+        }
+        if due || busy {
             delta.reset();
             let f = phases.frame_sampled(false, t, &mut delta);
-            assert!(f.shown || k == 0);
-            wakes += 1;
+            assert!(f.shown || k == 0 || !due);
             drawn_val = phases
                 .body::<AnimRowBody>(node)
                 .unwrap()
                 .last_ambient_opacity;
-        } else {
-            assert!(!phases.wants_frame_at(t));
         }
         assert_eq!(
             drawn_val.to_bits(),
             expected.to_bits(),
-            "N7 oracle mismatch at slot {k} (spec={spec:?}): drawn={drawn_val}, ref={expected}"
+            "N7 oracle mismatch at slot {k} (spec={spec:?}, busy={busy}): drawn={drawn_val}, ref={expected}"
         );
         // Spot-check FULL mid-plateau parity (incremental == fresh).
         if k == 17 {
@@ -1496,6 +1543,16 @@ fn verify_full_rate_oracle(spec: LoopSpec, start_offset: Duration, max_wakes: u3
         wakes <= max_wakes,
         "too many wakes for {spec:?}: got {wakes} > {max_wakes}"
     );
+    // Review S2: the loop node's Props runs on its own wakes and the FULL
+    // frame only, however many frames the window draws.
+    assert_eq!(
+        runs.load(Ordering::Relaxed),
+        wakes as usize + 1,
+        "loop Props ran off its wakes ({spec:?}, busy={busy})"
+    );
+    if busy {
+        assert_eq!(other_runs.load(Ordering::Relaxed), busy_frames + 1);
+    }
     wakes
 }
 
@@ -1764,4 +1821,223 @@ fn idle_timeout_deadline_surfaced_for_slow_or_static_loop() {
     );
     assert!(!phases.wants_frame_at(t0 + Duration::from_secs(1)));
     assert!(phases.wants_frame_at(t0 + Duration::from_secs(5)));
+}
+
+fn mount_anim_row(phases: &mut Phases, runs: &Arc<AtomicUsize>) -> NodeId {
+    let mut lease = phases.lease();
+    let root = lease.root();
+    lease
+        .mount(
+            Some(root),
+            At::End,
+            anim_spec(1),
+            AnimRowBody::new(Arc::clone(runs)),
+        )
+        .unwrap()
+}
+
+#[test]
+fn staged_retarget_starts_at_the_frame_not_at_the_caller_time() {
+    // Review N3: a retarget from an event carries no time; the next sampled
+    // frame stamps it, so the first frame shows the first step even when the
+    // frame's planned time is well after the event.
+    let mut phases = Phases::new(Config::default(), || {}, ());
+    phases.set_viewport(320, 240, 1.0);
+    let runs = Arc::new(AtomicUsize::new(0));
+    let node = mount_anim_row(&mut phases, &runs);
+    let mut delta = FrameDelta::with_capacity(CAP);
+    phases.frame(true, &mut delta);
+
+    let t_event = Instant::now();
+    assert!(phases.lease().retarget_track(
+        node,
+        0,
+        Activity::Decorative,
+        0.0,
+        1.0,
+        Duration::from_millis(100),
+        Curve::Linear,
+    ));
+    assert!(phases.lease().retarget_spring(
+        node,
+        1,
+        Activity::Essential,
+        5.0,
+        40.0,
+        SpringConfig::SNAPPY,
+    ));
+    // Staged: demand is "now", for whatever time the host asks.
+    assert_eq!(phases.active_animations(), 2);
+    assert!(phases.wants_frame_at(t_event));
+    assert_eq!(phases.pending_class_at(t_event), DemandClass::Essential);
+    assert_eq!(phases.next_anim_deadline(t_event), Some(t_event));
+
+    // The planned frame is two 120 Hz periods after the event.
+    let t_frame = t_event + Duration::from_nanos(16_666_666);
+    delta.reset();
+    assert!(phases.frame_sampled(false, t_frame, &mut delta).shown);
+    let b = phases.body::<AnimRowBody>(node).unwrap();
+    assert_eq!(b.last_sample_time, Some(t_frame));
+    assert_eq!(
+        b.last_opacity, 0.0,
+        "the track starts at the frame, not 16.7 ms in"
+    );
+    assert_eq!((b.last_tx, b.last_vel), (5.0, 0.0));
+
+    // Half way through the track, measured from the frame.
+    let t_half = t_frame + Duration::from_millis(50);
+    delta.reset();
+    phases.frame_sampled(false, t_half, &mut delta);
+    let b = phases.body::<AnimRowBody>(node).unwrap();
+    assert!(
+        (b.last_opacity - 0.5).abs() < 1e-5,
+        "half way at frame + 50 ms: {}",
+        b.last_opacity
+    );
+    let (op_half, tx_half, vel_half) = (b.last_opacity, b.last_tx, b.last_vel);
+    assert!(tx_half > 5.0 && vel_half > 0.0);
+
+    // A retarget of a running motion is seeded at the stamping frame's time
+    // (C0 for the track, C1 for the spring), however late that frame is.
+    phases.lease().retarget_track(
+        node,
+        0,
+        Activity::Decorative,
+        0.0,
+        0.0,
+        Duration::from_millis(100),
+        Curve::Linear,
+    );
+    phases
+        .lease()
+        .retarget_spring(node, 1, Activity::Essential, 0.0, 0.0, SpringConfig::SNAPPY);
+    delta.reset();
+    phases.frame_sampled(false, t_half, &mut delta);
+    let b = phases.body::<AnimRowBody>(node).unwrap();
+    assert!((b.last_opacity - op_half).abs() < 1e-5);
+    assert!((b.last_tx - tx_half).abs() < 1e-4);
+    assert!((b.last_vel - vel_half).abs() < 1e-3);
+
+    // Re-staging before any frame keeps one record and the latest target.
+    for to in [0.3_f32, 0.6] {
+        phases.lease().retarget_track(
+            node,
+            0,
+            Activity::Decorative,
+            0.0,
+            to,
+            Duration::from_millis(100),
+            Curve::Linear,
+        );
+    }
+    assert_eq!(phases.active_animations(), 2);
+    let mut t = t_half + Duration::from_millis(16);
+    for _ in 0..200 {
+        if !phases.wants_frame_at(t) {
+            break;
+        }
+        delta.reset();
+        phases.frame_sampled(false, t, &mut delta);
+        t += Duration::from_millis(16);
+    }
+    let b = phases.body::<AnimRowBody>(node).unwrap();
+    assert_eq!((b.last_opacity, b.last_tx), (0.6, 0.0));
+    assert_idle_at(&mut phases, &mut delta, t);
+}
+
+#[test]
+fn covered_window_asks_no_frame_for_oneshots_and_settles_in_one_frame_back() {
+    // Review S3: while occluded no one-shot asks for a frame or reports a
+    // deadline; the first frame back settles what ended meanwhile.
+    let mut phases = Phases::new(Config::default(), || {}, ());
+    phases.set_viewport(320, 240, 1.0);
+    let runs = Arc::new(AtomicUsize::new(0));
+    let node = mount_anim_row(&mut phases, &runs);
+    let mut delta = FrameDelta::with_capacity(CAP);
+    phases.frame(true, &mut delta);
+
+    let t0 = Instant::now();
+    phases.lease().register_track(
+        node,
+        0,
+        Activity::Essential,
+        Track::new(0.0, 1.0, t0, Duration::from_millis(200), Curve::Linear),
+    );
+    delta.reset();
+    phases.frame_sampled(false, t0, &mut delta);
+    assert!(phases.wants_frame_at(t0 + Duration::from_millis(8)));
+
+    phases.set_occluded(true);
+    // A retarget from an event while covered: staged, lands on its end.
+    assert!(phases.lease().retarget_track(
+        node,
+        1,
+        Activity::Essential,
+        0.0,
+        20.0,
+        Duration::from_millis(300),
+        Curve::Linear,
+    ));
+    for ms in [8_u64, 100, 500, 9_000] {
+        let t = t0 + Duration::from_millis(ms);
+        assert!(
+            !phases.wants_frame_at(t),
+            "covered window asked at +{ms} ms"
+        );
+        assert_eq!(phases.pending_class_at(t), DemandClass::None);
+        assert_eq!(phases.next_anim_deadline(t), None);
+    }
+    assert!(!phases.wants_frame());
+    assert_eq!(phases.active_animations(), 2);
+
+    // Uncover 10 s later: one frame, every one-shot at its end, then idle.
+    let t_back = t0 + Duration::from_secs(10);
+    let runs_before = runs.load(Ordering::Relaxed);
+    phases.set_occluded(false);
+    assert!(phases.wants_frame_at(t_back));
+    assert_eq!(phases.next_anim_deadline(t_back), Some(t_back));
+    delta.reset();
+    assert!(phases.frame_sampled(false, t_back, &mut delta).shown);
+    assert_eq!(runs.load(Ordering::Relaxed), runs_before + 1);
+    let b = phases.body::<AnimRowBody>(node).unwrap();
+    assert_eq!((b.last_opacity, b.last_tx), (1.0, 20.0));
+    assert_idle_at(&mut phases, &mut delta, t_back + Duration::from_millis(16));
+}
+
+#[test]
+fn scale_change_resolves_every_loop_step() {
+    // Review S2: a loop not due is skipped, so a scale change (the quantum
+    // depends on it) re-solves every running loop on the next frame.
+    let mut phases = Phases::new(Config::default(), || {}, ());
+    phases.set_viewport(320, 240, 1.0);
+    let runs = Arc::new(AtomicUsize::new(0));
+    let node = mount_anim_row(&mut phases, &runs);
+    let mut delta = FrameDelta::with_capacity(CAP);
+    phases.frame(true, &mut delta);
+    let t0 = Instant::now();
+    let spec = LoopSpec::new(
+        LoopWave::Cosine { from: 0.0, to: 1.0 },
+        Duration::from_secs(2),
+        PerceptualQuantum::QuarterDevicePx,
+    );
+    phases.lease().register_loop(node, 2, t0, spec);
+    delta.reset();
+    phases.frame_sampled(false, t0, &mut delta);
+    let due_1x = phases.next_anim_deadline(t0).unwrap();
+    let t = t0 + (due_1x - t0) / 4;
+    assert!(!phases.wants_frame_at(t));
+
+    phases.set_viewport(640, 480, 2.0);
+    assert!(phases.wants_frame_at(t));
+    let before = runs.load(Ordering::Relaxed);
+    delta.reset();
+    phases.frame_sampled(false, t, &mut delta);
+    assert_eq!(runs.load(Ordering::Relaxed), before + 1);
+    let due_2x = phases.next_anim_deadline(t).unwrap();
+    assert_eq!(
+        due_2x - t0,
+        spec.next_change_after(t - t0, 2.0).unwrap() + (t - t0),
+        "re-solved at the new scale from the frame's time"
+    );
+    assert!(due_2x < due_1x, "a finer quantum steps sooner");
 }
