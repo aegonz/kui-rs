@@ -100,8 +100,8 @@ impl Surface {
 
     /// A depth-0 deck surface ([`Elevation::Deck`]), drawing a flat deck quad
     /// (`Token::Bg`): the window's ground, which [`crate::AppRoot`] names under
-    /// an app's view (the window's clear colour is fixed when it opens, so it
-    /// does not follow a scheme switch), or a deck-coloured region nested
+    /// an app's view (a window's clear colour follows a scheme switch only
+    /// when the window binds a clear slot), or a deck-coloured region nested
     /// inside another surface.
     #[must_use]
     pub const fn deck() -> Self {
