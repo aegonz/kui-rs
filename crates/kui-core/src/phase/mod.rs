@@ -2524,11 +2524,15 @@ impl Phases {
         };
         let paint_had_work = !self.tree.work.is_empty(PAINT);
         let _ = self.lanes(PAINT..=PAINT, full, delta);
-        let frame_drawing = full
-            || paint_had_work
-            || !self.tree.work.is_empty(PROPS)
-            || !delta.is_empty()
-            || self.publish_waits();
+        // Only the band's publish reads it, so a frame with no band skips the
+        // publish-wait probes. A band first played in this frame's `Props`
+        // publishes through `ran_props` instead.
+        let frame_drawing = self.tree.has_band()
+            && (full
+                || paint_had_work
+                || !self.tree.work.is_empty(PROPS)
+                || !delta.is_empty()
+                || self.publish_waits());
         let scale = self.layout.scale;
         let run_anim = self.tree.has_anim();
         if run_anim {

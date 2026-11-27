@@ -2005,6 +2005,48 @@ fn covered_window_asks_no_frame_for_oneshots_and_settles_in_one_frame_back() {
 }
 
 #[test]
+fn an_unsampled_frame_lands_staged_retargets_at_their_end() {
+    // Review N3 on an untimed host: `Phases::frame` carries no sample time,
+    // so `prepare_props` lands every staged retarget snapped at its end; that
+    // frame's `Props` writes the end values and the shots retire in it.
+    let mut phases = Phases::new(Config::default(), || {}, ());
+    phases.set_viewport(320, 240, 1.0);
+    let runs = Arc::new(AtomicUsize::new(0));
+    let node = mount_anim_row(&mut phases, &runs);
+    let mut delta = FrameDelta::with_capacity(CAP);
+    phases.frame(true, &mut delta);
+
+    assert!(phases.lease().retarget_track(
+        node,
+        0,
+        Activity::Decorative,
+        0.0,
+        0.75,
+        Duration::from_millis(200),
+        Curve::Linear,
+    ));
+    assert!(phases.lease().retarget_spring(
+        node,
+        1,
+        Activity::Essential,
+        0.0,
+        12.0,
+        SpringConfig::SNAPPY,
+    ));
+    assert_eq!(phases.active_animations(), 2);
+    assert!(phases.wants_frame());
+
+    let runs_before = runs.load(Ordering::Relaxed);
+    delta.reset();
+    assert!(phases.frame(false, &mut delta).shown);
+    assert_eq!(runs.load(Ordering::Relaxed), runs_before + 1);
+    let b = phases.body::<AnimRowBody>(node).unwrap();
+    assert_eq!((b.last_opacity, b.last_tx, b.last_vel), (0.75, 12.0, 0.0));
+    assert_eq!(phases.active_animations(), 0);
+    assert!(!phases.wants_frame());
+}
+
+#[test]
 fn scale_change_resolves_every_loop_step() {
     // Review S2: a loop not due is skipped, so a scale change (the quantum
     // depends on it) re-solves every running loop on the next frame.

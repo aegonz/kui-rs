@@ -1198,12 +1198,6 @@ impl PendingShot {
         }
     }
 
-    const fn target(&self) -> f32 {
-        match *self {
-            Self::Track { to, .. } | Self::Spring { to, .. } => to,
-        }
-    }
-
     /// The motion started at `at`; `seed` (position, velocity) replaces the
     /// staged start when the shot retargets a live motion.
     const fn stamp(self, at: Instant, seed: Option<(f32, f32)>) -> AnimValue {
@@ -2561,36 +2555,48 @@ impl AnimTable {
     /// Stamp every staged one-shot with the frame's sample time `t`
     /// (review N3). A retarget of a running motion is seeded by that motion
     /// sampled at `t`, so the value stays continuous. With no sample time (an
-    /// unsampled [`crate::phase::Phases::frame`]) nothing is stamped: that
-    /// frame writes every one-shot's end value and retires it.
+    /// unsampled [`crate::phase::Phases::frame`]) each lands snapped at its
+    /// end: that frame writes every one-shot's end value and retires it, so
+    /// the start it is given is never read.
+    ///
+    /// After it no entry is [`AnimKind::Pending`], so the per-frame reads in
+    /// `Props` and [`Self::finish_props`] match only stamped one-shots.
     #[cold]
     #[inline(never)]
     fn stamp_staged(&mut self, sample_time: Option<Instant>, scale: f32) {
-        if let Some(t) = sample_time {
-            for i in 0..self.staged.len() {
-                let rec = self.staged[i];
-                let Some(idx) = self.find(rec.node, rec.channel) else {
-                    continue;
-                };
-                let AnimKind::Pending { shot, slot, snap } = self.entries[idx].kind else {
-                    continue;
-                };
-                if slot as usize != i {
-                    continue;
-                }
-                let mut value = shot.stamp(t, rec.seed.map(|seed| seed.sample(t, scale)));
-                if snap || self.effective_mode == MotionMode::Off {
-                    value.snap();
-                }
-                self.entries[idx].kind = AnimKind::OneShot { value };
-                self.pending_count -= 1;
-                self.min_oneshot_start = Some(match self.min_oneshot_start {
-                    Some(cur) => cur.min(t),
-                    None => t,
-                });
+        // An unsampled frame reads no start; an untimed host that never
+        // sampled a frame reads the clock here once.
+        let t = sample_time
+            .or(self.last_sample_time)
+            .unwrap_or_else(Instant::now);
+        for i in 0..self.staged.len() {
+            let rec = self.staged[i];
+            let Some(idx) = self.find(rec.node, rec.channel) else {
+                continue;
+            };
+            let AnimKind::Pending { shot, slot, snap } = self.entries[idx].kind else {
+                continue;
+            };
+            if slot as usize != i {
+                continue;
             }
+            let seed = match sample_time {
+                Some(_) => rec.seed.map(|seed| seed.sample(t, scale)),
+                None => None,
+            };
+            let mut value = shot.stamp(t, seed);
+            if snap || sample_time.is_none() || self.effective_mode == MotionMode::Off {
+                value.snap();
+            }
+            self.entries[idx].kind = AnimKind::OneShot { value };
+            self.pending_count -= 1;
+            self.min_oneshot_start = Some(match self.min_oneshot_start {
+                Some(cur) => cur.min(t),
+                None => t,
+            });
         }
         self.staged.clear();
+        debug_assert_eq!(self.pending_count, 0, "every staged one-shot has a record");
     }
 
     /// Register an analytical [`Spring`] on `(node, channel)`.
@@ -2694,12 +2700,11 @@ impl AnimTable {
     /// Whether a one-shot is due at `at`: a staged one always (it starts at
     /// the next frame), a stamped one once its start has come.
     fn has_due_oneshot(&self, at: Option<Instant>) -> bool {
-        if !self.has_oneshots() {
-            return false;
-        }
-        if self.pending_count > 0 {
-            return true;
-        }
+        self.has_oneshots() && (self.pending_count > 0 || self.stamped_oneshot_due(at))
+    }
+
+    /// Whether a stamped one-shot is due at `at` (an unsampled frame: all).
+    fn stamped_oneshot_due(&self, at: Option<Instant>) -> bool {
         match (self.min_oneshot_start, at) {
             (Some(min_start), Some(t)) => min_start <= t,
             _ => true,
@@ -2880,15 +2885,12 @@ impl AnimTable {
             self.last_user_input = Some(t);
         }
 
-        if self.has_due_oneshot(sample_time) {
+        // `stamp_staged` left no staged one-shot.
+        if self.has_oneshots() && self.stamped_oneshot_due(sample_time) {
             for entry in &self.entries {
-                let due = match &entry.kind {
-                    AnimKind::OneShot { value } => sample_time.is_none_or(|t| value.start() <= t),
-                    // Left only by an unsampled frame, which writes its end value.
-                    AnimKind::Pending { .. } => true,
-                    AnimKind::Ambient { .. } => false,
-                };
-                if due {
+                if let AnimKind::OneShot { value } = &entry.kind
+                    && sample_time.is_none_or(|t| value.start() <= t)
+                {
                     mark_props(entry.node);
                 }
             }
@@ -2973,7 +2975,11 @@ impl AnimTable {
     /// The due-loop walk of [`Self::prepare_props`] (review S2): mark and
     /// re-solve the visible loops that are due at `now`, keep the due time of
     /// the rest, and store the earliest as the next loop wake.
-    #[inline]
+    ///
+    /// Out of line on purpose: inlined, the loop solver's float registers
+    /// join `Phases::lanes_with_anim`'s saves, which cost every one-shot
+    /// frame 14 instructions (`widgets/release_ease_1k`, measured).
+    #[inline(never)]
     fn step_due_loops(&mut self, now: Instant, scale: f32, mark_props: &mut impl FnMut(NodeId)) {
         let mut earliest: Option<Instant> = None;
         for entry in &mut self.entries {
@@ -3026,9 +3032,10 @@ impl AnimTable {
         if self.entries.is_empty() {
             return;
         }
-        let hiding_ambient = !self.occluded
-            && (sample_time.is_none() || self.is_ambient_paused(sample_time))
-            && self.unwritten_paused_rest_count > 0;
+        // The count first: it is 0 on every frame but a pause's first.
+        let hiding_ambient = self.unwritten_paused_rest_count > 0
+            && !self.occluded
+            && (sample_time.is_none() || self.is_ambient_paused(sample_time));
         if !self.has_oneshots() && !hiding_ambient {
             return;
         }
@@ -3042,14 +3049,10 @@ impl AnimTable {
                     // values, so retire them in the same pass instead of wedging `wants_frame()`.
                     None => true,
                 },
-                // A sampled frame stamped every staged one-shot in
-                // `prepare_props`; an unsampled one wrote its end value.
+                // `prepare_props` stamped every staged one-shot.
                 AnimKind::Pending { .. } => {
-                    debug_assert!(
-                        sample_time.is_none(),
-                        "a staged one-shot outlived its frame"
-                    );
-                    sample_time.is_none()
+                    debug_assert!(false, "a staged one-shot outlived prepare_props");
+                    false
                 }
                 AnimKind::Ambient {
                     paused_rest_written,
@@ -3086,13 +3089,9 @@ impl AnimTable {
                 Some(t) => Some(value.sample(t, scale)),
                 None => Some((value.target(), 0.0)),
             },
-            // Stamped before any sampled `Props`; an unsampled frame writes
-            // the end value.
-            AnimKind::Pending { shot, .. } => match self.current_sample_time {
-                Some(_) => Some(shot.at_start()),
-                None => Some((shot.target(), 0.0)),
-            },
-            AnimKind::Ambient { .. } => None,
+            // `prepare_props` stamps every staged one-shot before `Props`,
+            // the only reader (`PropsCx`).
+            AnimKind::Pending { .. } | AnimKind::Ambient { .. } => None,
         }
     }
 
@@ -3107,8 +3106,8 @@ impl AnimTable {
             AnimKind::OneShot { value } => self
                 .current_sample_time
                 .is_none_or(|t| value.is_settled(t, scale)),
-            AnimKind::Pending { .. } => self.current_sample_time.is_none(),
-            AnimKind::Ambient { .. } => false,
+            // Never staged here: `prepare_props` stamped it before `Props`.
+            AnimKind::Pending { .. } | AnimKind::Ambient { .. } => false,
         }
     }
 
@@ -3201,14 +3200,13 @@ impl AnimState {
     }
 
     pub(crate) fn needs_frame_pass(&self) -> bool {
-        let has_idle_timeout =
-            self.table.ambient_idle_timeout().is_some() && self.table.last_user_input().is_some();
         self.table.needs_frame_pass()
             || self.band.needs_frame_pass(
                 self.table.is_occluded(),
                 self.table.effective_mode,
                 self.table.is_idle_timed_out(self.table.last_sample_time()),
-                has_idle_timeout,
+                self.table.ambient_idle_timeout().is_some()
+                    && self.table.last_user_input().is_some(),
             )
     }
 
