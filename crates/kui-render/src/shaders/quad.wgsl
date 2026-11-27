@@ -91,7 +91,11 @@
 // takes fewer registers and more quads run at once. A record gives the
 // same pixels in either; the lists draw a run slim only when every record
 // of it is (kui_records::Run::SLIM), and the slim vertex shader draws any
-// other record as nothing.
+// other record as nothing. Both outputs' positions are @invariant: the two
+// vertex shaders compute a quad's corners with the same expressions, and
+// the qualifier keeps the compiler (Metal's fast math included) from
+// computing them differently, so neighbouring slim and full draws
+// rasterize the same edges.
 //
 // Under a row that shears, the spans across the two pairs of sides are
 // both positive at pixels past an acute corner that the quad misses, and
@@ -129,7 +133,7 @@ const QUAD_AXIS_EPSILON: f32 = 1.0e-4;
 const QUAD_SHEAR_EPSILON: f32 = 2.5e-4;
 
 struct QuadOut {
-    @builtin(position) position: vec4<f32>,
+    @builtin(position) @invariant position: vec4<f32>,
     // Linear premultiplied start fill (or shadow colour), with the row's opacity.
     @location(0) @interpolate(flat) fill: vec4<f32>,
     // Rect: border colour. Shadow / sheared inset: device cut box half-size in
@@ -156,7 +160,7 @@ struct QuadOut {
 // The slim pipelines' varyings: QuadOut's, less the words only gradients
 // and inset shadows read.
 struct QuadSlimOut {
-    @builtin(position) position: vec4<f32>,
+    @builtin(position) @invariant position: vec4<f32>,
     @location(0) @interpolate(flat) fill: vec4<f32>,
     @location(1) @interpolate(flat) border: vec4<f32>,
     @location(2) @interpolate(flat) frame: vec4<f32>,

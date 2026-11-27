@@ -1097,7 +1097,7 @@ fn prepare_lists(
         uploader.grow(shared, SlabId::Order, bytes, 0);
         if uploader.buffer(SlabId::Order).size() >= bytes {
             groups.main = main_group(shared, uploader);
-            lists.ring_grown(region, store.painter());
+            lists.ring_grown(region, store.painter(), store.full_entries());
         }
     }
     let ring = if prepared.rebuilt {
@@ -1802,6 +1802,14 @@ impl WindowRenderer {
     #[cfg(feature = "testing")]
     pub fn layers(&self) -> Vec<u32> {
         self.encoder.layers().to_vec()
+    }
+
+    /// The bytes the main draw lists' scratch holds room for: it grows on a
+    /// structural frame, never on one that changes only addresses or
+    /// classes. For tests.
+    #[cfg(feature = "testing")]
+    pub fn lists_capacity(&self) -> usize {
+        self.encoder.lists_capacity()
     }
 
     /// The bytes the damage scratch (the store's notes, the boxes, the

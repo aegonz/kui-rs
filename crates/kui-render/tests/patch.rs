@@ -8,10 +8,14 @@
 //! compared, from copies queued behind it. Quads and lines both draw
 //! through the patched lists and their spare slots.
 //!
-//! Beside it: spare slots drawing nothing through each kind's shader, a
-//! direct unit whose count ticks (its frames build exactly, with no spare
-//! slot), and a frame with more changes than the store notes. Needs the
-//! Metal adapter; never skipped.
+//! Beside it: quads whose class flips (a flat fill to a gradient and back,
+//! alone or inside a run of several records, at the default slim threshold
+//! and at one low enough that markers cut the lists), spare slots drawing
+//! nothing through each kind's shader, a direct unit whose count ticks (its
+//! frames build exactly, with no spare slot), and a frame with more changes
+//! than the store notes. The reference draws every quad with the full
+//! pipeline, so a slim draw is compared with the full one's pixels. Needs
+//! the Metal adapter; never skipped.
 
 mod common;
 
@@ -23,7 +27,8 @@ use kui_records::{
     SegmentHeader, SegmentId,
 };
 use kui_render::{
-    DIRECT_MIN, DeviceShared, EncodeMode, FrameReport, RetainedTarget, WindowConfig, WindowRenderer,
+    DIRECT_MIN, DeviceShared, EncodeMode, FrameReport, RetainedTarget, SLIM_MIN, WindowConfig,
+    WindowRenderer,
 };
 use kui_types::Color;
 
@@ -240,8 +245,18 @@ fn config() -> WindowConfig {
     }
 }
 
+/// The reference window on `config`: run by run, every quad drawn with the
+/// full pipeline.
+fn reference(shared: &Arc<DeviceShared>, config: WindowConfig) -> WindowRenderer {
+    let mut window = WindowRenderer::new(shared, config);
+    window.set_encode_mode(EncodeMode::PerRun);
+    window.set_quad_split(SLIM_MIN, false);
+    window
+}
+
 /// A window drawing through its lists and the per-run reference beside
-/// it, each into its own target.
+/// it, each into its own target. The reference draws every quad with the
+/// full pipeline.
 struct Pair {
     layered: WindowRenderer,
     reference: WindowRenderer,
@@ -251,12 +266,23 @@ struct Pair {
 impl Pair {
     /// Both windows on `config`, drawing `first`.
     fn new(shared: &Arc<DeviceShared>, config: WindowConfig, first: &FrameDelta) -> Self {
+        Self::split(shared, config, first, SLIM_MIN)
+    }
+
+    /// [`Self::new`], the lists cutting out slim blocks of `slim_min`
+    /// records or more.
+    fn split(
+        shared: &Arc<DeviceShared>,
+        config: WindowConfig,
+        first: &FrameDelta,
+        slim_min: u32,
+    ) -> Self {
         let mut pair = Self {
             layered: WindowRenderer::new(shared, config),
-            reference: WindowRenderer::new(shared, config),
+            reference: reference(shared, config),
             targets: [0, 1].map(|_| RetainedTarget::new(shared, WIDTH, HEIGHT)),
         };
-        pair.reference.set_encode_mode(EncodeMode::PerRun);
+        pair.layered.set_quad_split(slim_min, true);
         pair.frame(shared, first, "the first frame");
         pair
     }
@@ -288,8 +314,7 @@ fn patched_lists_draw_what_the_reference_draws() {
         .map(|index| Segment::new(&mut rng, index))
         .collect();
     let mut layered = WindowRenderer::new(&shared, config());
-    let mut reference = WindowRenderer::new(&shared, config());
-    reference.set_encode_mode(EncodeMode::PerRun);
+    let mut reference = reference(&shared, config());
     let layered_target = RetainedTarget::new(&shared, WIDTH, HEIGHT);
     let reference_target = RetainedTarget::new(&shared, WIDTH, HEIGHT);
     let first = full(&segments);
@@ -415,22 +440,23 @@ fn patched_lists_draw_what_the_reference_draws() {
 
 /// A quad that turns from a flat fill to a gradient and back keeps its
 /// box, its run and its count: only its run's class changes
-/// (`Run::SLIM`). Its entry is read again; a full entry in a list drawn
-/// slim builds the lists again, and a slim one in a full list patches
-/// (the full pipeline draws it). Every frame draws what the reference
-/// draws, and a frame with a gradient draws full.
+/// (`Run::SLIM`). Its entry is read again; a full entry in a sub-list drawn
+/// slim turns that draw full in place, and a slim one in a full sub-list
+/// stays drawn full, so every such frame patches (none builds the lists
+/// again). At the default threshold and at 8 (markers cut the lists, and
+/// the flips land in cut sub-lists), every frame draws what the all-full
+/// reference draws, and a frame with a gradient draws full.
 #[test]
 fn a_quad_that_turns_full_or_slim_draws_right() {
+    for slim_min in [SLIM_MIN, 8] {
+        turns_full_or_slim(slim_min);
+    }
+}
+
+fn turns_full_or_slim(slim_min: u32) {
     let shared = common::shared();
-    let rect = |index: usize| {
-        let (x, y) = (
-            (index % COLUMNS) as f32 * 16.0,
-            (index / COLUMNS) as f32 * 12.0,
-        );
-        [x + INSET, y + INSET, x + 16.0 - INSET, y + 12.0 - INSET]
-    };
     let write = |delta: &mut FrameDelta, index: usize, gradient: bool| {
-        let quad = QuadRec::new(rect(index), Paint::slot(1), RowIndex::ZERO).with_radii([2.0; 4]);
+        let quad = QuadRec::new(cell(index), Paint::slot(1), RowIndex::ZERO).with_radii([2.0; 4]);
         let quad = if gradient {
             quad.with_gradient(Paint::slot(2), 90.0)
         } else {
@@ -442,10 +468,9 @@ fn a_quad_that_turns_full_or_slim_draws_right() {
     };
     let mut gradients = vec![false; CELLS];
     let first = full_by(CELLS, |delta, index| write(delta, index, false));
-    let mut pair = Pair::new(&shared, config(), &first);
+    let mut pair = Pair::split(&shared, config(), &first, slim_min);
     let mut rng = Rng(0x2545_f491_4f6c_dd1d);
     let mut delta = FrameDelta::new();
-    let (mut built, mut patched) = (0u32, 0u32);
     for frame in 1..=60 {
         delta.reset();
         for _ in 0..=rng.below(3) {
@@ -453,18 +478,151 @@ fn a_quad_that_turns_full_or_slim_draws_right() {
             gradients[index] = !gradients[index];
             write(&mut delta, index, gradients[index]);
         }
-        let report = pair.frame(&shared, &delta, &format!("frame {frame}"));
+        let what = format!("threshold {slim_min}, frame {frame}");
+        let report = pair.frame(&shared, &delta, &what);
         if gradients.iter().any(|&gradient| gradient) {
-            assert!(report.full_draws > 0, "frame {frame}: {report:?}");
+            assert!(report.full_draws > 0, "{what}: {report:?}");
         }
         if frame == 1 {
-            // The first gradient lands in the slim list: built again.
-            assert!(report.lists_built && !report.lists_patched, "{report:?}");
+            // The first frame's lists were built exactly: built again with
+            // spans.
+            assert!(report.lists_built, "{what}: {report:?}");
+        } else {
+            assert!(
+                report.lists_patched && !report.lists_built,
+                "{what}: a class flip patches; {report:?}"
+            );
         }
+    }
+}
+
+/// Grid cell `index`'s box.
+fn cell(index: usize) -> [f32; 4] {
+    let (x, y) = (
+        (index % COLUMNS) as f32 * 16.0,
+        (index / COLUMNS) as f32 * 12.0,
+    );
+    [x + INSET, y + INSET, x + 16.0 - INSET, y + 12.0 - INSET]
+}
+
+/// Cells of several quads in one run: a flat outer quad, a middle one that
+/// turns to a gradient and back, and 0 to 3 inner ones that come and go
+/// inside it. The middle record's flip turns its whole run full (the
+/// recorder folds the class over the run) with the count kept; the inner
+/// ones move the run's records and grow its span, and now and then so many
+/// cells change that the frame builds exactly (and the next with spans).
+/// At the default threshold and at 8, every frame draws what the all-full
+/// reference draws, a frame that only flips classes patches, and from the
+/// first frame on no frame grows the lists' scratch: a build on a frame
+/// that changes only addresses and classes cuts its new blocks in room
+/// made before.
+#[test]
+fn flips_inside_runs_of_several_quads_draw_right() {
+    for slim_min in [SLIM_MIN, 8] {
+        flips_inside_runs(slim_min);
+    }
+}
+
+fn flips_inside_runs(slim_min: u32) {
+    let shared = common::shared();
+    let write = |delta: &mut FrameDelta, index: usize, (gradient, inner): (bool, usize)| {
+        let [x0, y0, x1, y1] = cell(index);
+        let mut quads = vec![
+            QuadRec::new([x0, y0, x1, y1], Paint::slot(1), RowIndex::ZERO).with_radii([2.0; 4]),
+        ];
+        let middle = QuadRec::new(
+            [x0 + 1.0, y0 + 1.0, x1 - 1.0, y1 - 1.0],
+            Paint::slot(3),
+            RowIndex::ZERO,
+        );
+        quads.push(if gradient {
+            middle.with_gradient(Paint::slot(2), 45.0)
+        } else {
+            middle
+        });
+        for k in 0..inner {
+            let inset = 2.0 + k as f32 * 0.5;
+            let colour = Color::rgba(60 * k as u8, 220 - 60 * k as u8, 120, 210);
+            quads.push(QuadRec::new(
+                [x0 + inset, y0 + inset, x1 - inset, y1 - inset],
+                Paint::Literal(colour),
+                RowIndex::ZERO,
+            ));
+        }
+        let mut segment = delta.begin_segment(header(index));
+        segment.push(&quads);
+        segment.finish();
+    };
+    let mut rng = Rng(0x6a09_e667_f3bc_c908);
+    let mut cells: Vec<(bool, usize)> =
+        (0..CELLS).map(|_| (false, rng.below(4) as usize)).collect();
+    let first = full_by(CELLS, |delta, index| write(delta, index, cells[index]));
+    let config = WindowConfig {
+        max_runs: 1024,
+        ..config()
+    };
+    let mut pair = Pair::split(&shared, config, &first, slim_min);
+    let room = pair.layered.lists_capacity();
+    let mut delta = FrameDelta::new();
+    let (mut built, mut patched) = (0u32, 0u32);
+    for frame in 1..=90u32 {
+        delta.reset();
+        // Two frames in three flip classes only; the third also moves
+        // and grows a few cells' records. One in fifteen recounts more
+        // cells than the store notes (built exactly), and the next builds
+        // with spans.
+        let many = frame.is_multiple_of(15);
+        let recount = frame.is_multiple_of(3) || frame % 15 == 1;
+        let mut written = Vec::new();
+        for _ in 0..=rng.below(3) {
+            let index = rng.below(CELLS as u64) as usize;
+            if !written.contains(&index) {
+                cells[index].0 = !cells[index].0;
+                written.push(index);
+            }
+        }
+        if many {
+            // 100 cells' counts change: past the 64 changes the store
+            // notes at this window's runs.
+            let start = rng.below((CELLS - 100) as u64) as usize;
+            for (index, cell) in cells.iter_mut().enumerate().skip(start).take(100) {
+                cell.1 = (cell.1 + 1) % 4;
+                if !written.contains(&index) {
+                    written.push(index);
+                }
+            }
+        } else if recount {
+            for _ in 0..=rng.below(6) {
+                let index = rng.below(CELLS as u64) as usize;
+                cells[index].1 = rng.below(4) as usize;
+                if !written.contains(&index) {
+                    written.push(index);
+                }
+            }
+        }
+        for &index in &written {
+            write(&mut delta, index, cells[index]);
+        }
+        let what = format!("threshold {slim_min}, frame {frame}");
+        let report = pair.frame(&shared, &delta, &what);
+        if frame > 1 && !recount {
+            assert!(
+                report.lists_patched && !report.lists_built,
+                "{what}: a class flip patches; {report:?}"
+            );
+        }
+        assert_eq!(
+            pair.layered.lists_capacity(),
+            room,
+            "{what}: the lists' scratch grew; {report:?}"
+        );
         built += u32::from(report.lists_built);
         patched += u32::from(report.lists_patched);
     }
-    assert!(patched > 0, "{built} built, {patched} patched");
+    let encode = pair.layered.counters().encode;
+    eprintln!("threshold {slim_min}: {built} built, {patched} patched; {encode:?}");
+    assert!(patched > 60, "{built} built, {patched} patched");
+    assert!(built > 8, "many recounts build again: {encode:?}");
 }
 
 #[test]
