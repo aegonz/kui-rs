@@ -16,6 +16,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use kui_core::anim::Activity;
 use kui_core::cells::Local;
 use kui_core::input::{Button as Pointer, Input, Modifiers, Pending, Point, Stamp};
 use kui_core::layout::{Flex, Size, SizedBox};
@@ -29,6 +30,7 @@ use kui_core::visits::Visits;
 use kui_records::{DeltaCapacity, FrameDelta, PaletteEntry, RowWrite};
 use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextStyle};
 
+use crate::chassis::CH_PRESS;
 use crate::feel::{Curve, Feel, Finish, MOTION_MS, Part, Press, Recipe, Sweep, Transition};
 use crate::look::{Theme, WidgetProps};
 use crate::probe;
@@ -654,27 +656,51 @@ pub struct ReleaseEaseLoad {
     step: u32,
 }
 
+/// The 1,000-key board with [`EASE_FEEL`] past its first frame at the time
+/// it returns.
+fn ease_board() -> (Phases, FrameDelta, Instant) {
+    let config = Config {
+        nodes: 2 * KEYS,
+        rows: 3 * KEYS + 64,
+        ..Config::default()
+    };
+    let mut unrooted = Phases::unrooted(config, || {}, |_| {});
+    unrooted.set_viewport(VIEW.0, VIEW.1, 1.0);
+    let theme = Theme::new(probe::SCHEME, probe::PALETTE, &EASE_FEEL);
+    let themes = theme.install(&mut unrooted.lease());
+    let mut phases = unrooted.root(themes.root(Board));
+    let mut delta = FrameDelta::with_capacity(DeltaCapacity::STARTING);
+    let t0 = Instant::now();
+    phases.frame_sampled(true, t0, &mut delta);
+    delta.reset();
+    (phases, delta, t0)
+}
+
+/// Queue a press and release at `at`.
+fn tap(pending: &mut Pending, at: Point, t: Instant) {
+    let (button, modifiers, stamp) = (Pointer::Primary, Modifiers::NONE, Stamp::at(t));
+    pending.push(Input::Move { at, stamp });
+    pending.push(Input::Down {
+        button,
+        at,
+        modifiers,
+        stamp,
+    });
+    pending.push(Input::Up {
+        button,
+        at,
+        modifiers,
+        stamp,
+    });
+}
+
 impl ReleaseEaseLoad {
     /// The 1,000-key board past its first frame with key #999 mid-release.
     #[must_use]
     pub fn new() -> Self {
-        let config = Config {
-            nodes: 2 * KEYS,
-            rows: 3 * KEYS + 64,
-            ..Config::default()
-        };
-        let mut unrooted = Phases::unrooted(config, || {}, |_| {});
-        unrooted.set_viewport(VIEW.0, VIEW.1, 1.0);
-        let theme = Theme::new(probe::SCHEME, probe::PALETTE, &EASE_FEEL);
-        let themes = theme.install(&mut unrooted.lease());
-        let mut phases = unrooted.root(themes.root(Board));
-        let mut delta = FrameDelta::with_capacity(DeltaCapacity::STARTING);
-        let t0 = Instant::now();
-        phases.frame_sampled(true, t0, &mut delta);
-        delta.reset();
-
+        let (phases, delta, t0) = ease_board();
         // Pick the last mounted Button (highest row index among 1,000 keys).
-        let target = last_button(&phases);
+        let target = *buttons(&phases).last().expect("board mounts buttons");
         let target_pt = center_of(&phases, target);
         let mut load = Self {
             phases,
@@ -691,22 +717,7 @@ impl ReleaseEaseLoad {
     fn arm(&mut self) {
         self.now += Duration::from_millis(1);
         let t = self.now;
-        self.pending.push(Input::Move {
-            at: self.target_pt,
-            stamp: Stamp::at(t),
-        });
-        self.pending.push(Input::Down {
-            button: Pointer::Primary,
-            at: self.target_pt,
-            modifiers: Modifiers::NONE,
-            stamp: Stamp::at(t),
-        });
-        self.pending.push(Input::Up {
-            button: Pointer::Primary,
-            at: self.target_pt,
-            modifiers: Modifiers::NONE,
-            stamp: Stamp::at(t),
-        });
+        tap(&mut self.pending, self.target_pt, t);
         self.phases.dispatch(&mut self.pending, t);
         self.phases.frame_sampled(false, t, &mut self.delta);
         self.delta.reset();
@@ -745,20 +756,113 @@ impl Default for ReleaseEaseLoad {
     }
 }
 
-fn last_button(phases: &Phases) -> NodeId {
+/// `widgets/release_burst_1k` (perfcheck; council item 1, review S1): all
+/// 1,000 keys release in one ingest.
+///
+/// Each frame retargets every key's press ease as the chassis' release does
+/// (staged, review N3), alternately back toward rest and in again, so each
+/// retarget replaces a live shot, and the frame before stamped all 1,000
+/// with one start; the frame stamps and runs all of them.
+///
+/// Each frame asserts exactly `1,000` `Props` visits, no other lane or
+/// node, `1,000` row writes, and no segment write.
+pub struct ReleaseBurstLoad {
+    phases: Phases,
+    delta: FrameDelta,
+    keys: Vec<NodeId>,
+    now: Instant,
+    to: f32,
+}
+
+impl ReleaseBurstLoad {
+    /// The 1,000-key board with every key pressed and released once, its
+    /// release eases stamped by one frame.
+    ///
+    /// # Panics
+    ///
+    /// When the board does not mount 1,000 keys or a release does not ease.
+    #[must_use]
+    pub fn new() -> Self {
+        let (mut phases, mut delta, mut now) = ease_board();
+        let keys = buttons(&phases);
+        assert_eq!(keys.len(), KEYS, "the board mounts 1,000 keys");
+        let mut pending = Pending::new();
+        for &key in &keys {
+            now += Duration::from_micros(10);
+            tap(&mut pending, center_of(&phases, key), now);
+            phases.dispatch(&mut pending, now);
+        }
+        now += Duration::from_millis(1);
+        phases.frame_sampled(false, now, &mut delta);
+        delta.reset();
+        assert_eq!(phases.active_animations(), KEYS, "every key eases");
+        Self {
+            phases,
+            delta,
+            keys,
+            now,
+            to: 1.0,
+        }
+    }
+
+    /// One frame after a 1,000-key release burst.
+    ///
+    /// # Panics
+    ///
+    /// When the frame visits other than the 1,000 keys' `Props` lanes or
+    /// writes other than 1,000 rows and no segment.
+    #[inline]
+    pub fn frame(&mut self) -> u64 {
+        self.now += Duration::from_micros(100);
+        let release = EASE_KEY.motion[1];
+        let duration = Duration::from_millis(u64::from(release.ms));
+        let mut lease = self.phases.lease();
+        for &key in &self.keys {
+            let curve = release.curve.to_core();
+            lease.retarget_track(
+                key,
+                CH_PRESS,
+                Activity::Decorative,
+                0.0,
+                self.to,
+                duration,
+                curve,
+            );
+        }
+        self.to = 1.0 - self.to;
+        let before = self.phases.visits();
+        self.phases.frame_sampled(false, self.now, &mut self.delta);
+        let visits = self.phases.visits().since(before);
+        assert_eq!(visits.lane(PROPS), KEYS as u64, "every key runs Props");
+        assert_eq!(visits.nodes_visited(), KEYS as u64, "no other lane or node");
+        assert_eq!(self.delta.rows().len(), KEYS, "1,000 affine row writes");
+        assert!(self.delta.segments().is_empty(), "0 segment writes");
+        self.delta.reset();
+        fold(visits)
+    }
+}
+
+impl Default for ReleaseBurstLoad {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The board's buttons in mount order.
+fn buttons(phases: &Phases) -> Vec<NodeId> {
     let nodes = phases.nodes();
     let mut stack = vec![phases.root()];
-    let mut last = None;
+    let mut found = Vec::new();
     while let Some(id) = stack.pop() {
         if phases.body::<ButtonBody<()>>(id).is_some() {
-            last = Some(id);
+            found.push(id);
         }
         if let Some(children) = nodes.children(id) {
             let kids: Vec<NodeId> = children.iter().collect();
             stack.extend(kids.into_iter().rev());
         }
     }
-    last.expect("board mounts buttons")
+    found
 }
 
 fn center_of(phases: &Phases, node: NodeId) -> Point {

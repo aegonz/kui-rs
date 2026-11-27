@@ -92,6 +92,12 @@ objc2-app-kit-03 = { workspace = true, optional = true }
 criterion.workspace = true
 wgpu = { workspace = true, features = ["noop"] }
 
+# The widgets' motion row: 1,000 keys releasing in one ingest
+# (`widgets/release_burst_1k`, WFX1a).
+[[bench]]
+name = "motion_alloc"
+harness = false
+
 [[bench]]
 name = "render_alloc"
 harness = false
