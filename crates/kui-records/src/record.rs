@@ -3,7 +3,7 @@
 use bytemuck::Pod;
 
 /// Which record kind a run holds. Each kind is one storage array on the
-/// GPU and one pipeline. Ids are fixed and never reused; 7 to 15 are
+/// GPU and one pipeline. Ids are fixed and never reused; 8 to 15 are
 /// reserved for kinds not yet designed.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
