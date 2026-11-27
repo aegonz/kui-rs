@@ -136,7 +136,8 @@ impl Footprint for QuadRec {
         }
     }
 
-    /// [`Run::SLIM`] for a rect without a gradient or an outer shadow.
+    /// [`Run::SLIM`] for a quad drawn slim: a rect with no gradient, or an
+    /// outer shadow ([`flags::QUAD_FULL`] clear).
     /// [`Run::SNAPPED_PLAIN`] for a snapped rect (variant 0) whose radii are
     /// all zero bits, with [`Run::WIDE`] when its rect spans
     /// [`Run::WIDE_SPAN`] on each axis: such a quad reaches nothing past
@@ -149,9 +150,12 @@ impl Footprint for QuadRec {
         // gradient bit is a rect's alone: the setters leave a shadow
         // without it, and a record that sets it anyway draws full, which
         // draws every quad.
-        const FULL: u32 =
-            ((QuadVariant::InsetShadow as u32) << flags::QUAD_VARIANT_SHIFT) | flags::QUAD_GRADIENT;
-        let slim = u8::from(self.flags & FULL == 0) * Run::SLIM;
+        const _: () = assert!(
+            flags::QUAD_FULL & flags::QUAD_VARIANT_MASK
+                == (QuadVariant::InsetShadow as u32) << flags::QUAD_VARIANT_SHIFT,
+            "the full variant bit is an inset shadow's"
+        );
+        let slim = u8::from(self.flags & flags::QUAD_FULL == 0) * Run::SLIM;
         // Most quads are not snapped plain ones: one test, and no float work.
         if self.flags & (flags::SNAP | flags::QUAD_VARIANT_MASK) != flags::SNAP
             || self.radii != [0, 0]
