@@ -23,15 +23,20 @@
 //!
 //! [`CompositeOnly`] is the same pass arm outside the harness, for the
 //! timing check's `render/composite_only` and its allocation rows.
+//! [`BandTick`] and [`BurstTick`] are the overlay band's timing-check rows
+//! (`render/band_tick`, `fx/burst_64`).
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use kui_records::{
-    DeltaCapacity, FrameDelta, Layer, Paint, PropId, QuadRec, RowIndex, RowKind, RowLocal,
-    SegmentHeader, SegmentId,
+    BurstSpec, DeltaCapacity, DeltaFlags, EmitterBlend, EmitterCurve, EmitterRec, EmitterShape,
+    FrameDelta, Layer, Paint, PaletteEntry, PresentTime, PropId, QuadRec, RowIndex, RowKind,
+    RowLocal, SegmentHeader, SegmentId,
 };
-use kui_render::{DeviceOptions, DeviceShared, Outcome, RetainedTarget, WindowRenderer};
+use kui_render::{
+    DeviceOptions, DeviceShared, Outcome, RetainedTarget, WindowConfig, WindowRenderer,
+};
 use kui_types::Color;
 
 use super::list::{ListScene, ListSize};
@@ -484,4 +489,221 @@ impl BandTick {
     pub fn counters(&self) -> kui_render::Counters {
         self.window.counters()
     }
+}
+
+/// Live emitters in [`BurstTick`]'s overlay segment.
+const BURSTS: u32 = 64;
+/// [`BurstTick`]'s planned-time step: one refresh of a 120 Hz display.
+const TICK_NS: u64 = 8_333_333;
+/// [`BurstTick`]'s first planned time (an uptime past a minute, so the
+/// 64-bit time split is exercised).
+const BURST_T0_NS: u64 = 90_000_000_000;
+
+/// Overlay-band emitter tick (`fx/burst_64`, R4-4ab M9).
+///
+/// A backdrop quad drawn once into the retained target and one overlay
+/// segment of [`BURSTS`] one-shot bursts of 64 particles each (4,096
+/// instances), alive for the whole run. Each frame advances the planned
+/// present time one 120 Hz refresh: an apply of a delta that carries only
+/// that time (the emitter schedule's steady `O(1)` tick), a render
+/// (`Outcome::IdenticalComposite`: the band's 16-byte time uniform, no
+/// retained redraw), the composite of the target and the 64 emitter draws,
+/// the submit and the band submission's note.
+pub struct BurstTick {
+    shared: Arc<DeviceShared>,
+    window: WindowRenderer,
+    target: RetainedTarget,
+    drawable: wgpu::Texture,
+    delta: FrameDelta,
+    tick: u64,
+    last: Option<wgpu::SubmissionIndex>,
+}
+
+impl BurstTick {
+    /// Build the backdrop and the [`BURSTS`] emitters on `shared` and
+    /// complete the initial full frame.
+    ///
+    /// # Panics
+    ///
+    /// When the first frame does not draw whole or draws no band.
+    pub fn new(shared: &Arc<DeviceShared>) -> Self {
+        let config = WindowConfig {
+            max_quads: 4096,
+            max_lines: 4096,
+            max_glyphs: 4096,
+            max_rows: 16,
+            max_segments: 4096,
+            max_runs: 4096,
+            max_pending_frees: 4096,
+            ..WindowConfig::default()
+        };
+        let mut window = WindowRenderer::new(shared, config);
+        let target = RetainedTarget::new(shared, quads::TARGET.0, quads::TARGET.1);
+        window.apply(&burst_init_delta());
+        assert_eq!(window.render(&target).outcome, Outcome::Full);
+        assert!(window.has_band(), "fx/burst_64 draws its bursts");
+        while !window.poll_completion() {
+            std::thread::yield_now();
+        }
+        let drawable = drawable_texture(
+            shared,
+            quads::TARGET,
+            wgpu::TextureUsages::RENDER_ATTACHMENT,
+        );
+        Self {
+            shared: Arc::clone(shared),
+            window,
+            target,
+            drawable,
+            delta: FrameDelta::with_capacity(DeltaCapacity {
+                arena_bytes: 256,
+                segments: 1,
+                runs: 1,
+                edits: 1,
+                ids: 1,
+            }),
+            tick: 0,
+            last: None,
+        }
+    }
+
+    /// One steady emitter tick: the planned time one refresh on, apply and
+    /// render (`IdenticalComposite`), composite, submit, note.
+    ///
+    /// # Panics
+    ///
+    /// When the frame redraws the retained target or owes no band
+    /// composite: it measured something else.
+    pub fn frame(&mut self) {
+        self.tick += 1;
+        self.delta.reset();
+        self.delta.target = PresentTime {
+            host_ns: BURST_T0_NS + self.tick * TICK_NS,
+        };
+        self.window.apply(&self.delta);
+        let report = self.window.render(&self.target);
+        assert_eq!(
+            report.outcome,
+            Outcome::IdenticalComposite,
+            "fx/burst_64 must skip the retained target"
+        );
+        assert!(
+            self.window.has_band_work(),
+            "fx/burst_64 owes the emitters' composite every tick"
+        );
+        let mut encoder = {
+            let _wgpu = Region::Wgpu.enter();
+            self.shared
+                .device()
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("burst tick"),
+                })
+        };
+        self.window
+            .composite(&mut encoder, &self.target, &self.drawable);
+        let index = {
+            let _wgpu = Region::Wgpu.enter();
+            let commands = encoder.finish();
+            self.shared.submit(commands)
+        };
+        assert!(self.window.note_band_submission(index.clone()));
+        self.last = Some(index);
+    }
+
+    /// Blocks until the last frame's composite submission completes.
+    ///
+    /// # Panics
+    ///
+    /// When it does not complete in 10 s, or the device was lost.
+    pub fn wait(&mut self) {
+        let _wgpu = Region::Wgpu.enter();
+        if let Some(index) = self.last.take() {
+            self.shared
+                .wait(&index, Duration::from_secs(10))
+                .unwrap_or_else(|error| panic!("a burst tick did not complete: {error}"));
+            assert!(
+                !self.shared.is_lost(),
+                "a burst tick completed on a lost device"
+            );
+        }
+    }
+}
+
+/// [`BurstTick`]'s first frame: the root row, two palette entries, a
+/// backdrop over the target and the [`BURSTS`] bursts in one overlay
+/// segment, an 8 x 8 grid of them, alternating blend and shape. Each lives
+/// 30 s, past every tick the run draws.
+fn burst_init_delta() -> FrameDelta {
+    let mut delta = FrameDelta::new();
+    delta.flags.insert(DeltaFlags::FULL);
+    delta.target = PresentTime {
+        host_ns: BURST_T0_NS,
+    };
+    delta.write_row(
+        PropId::new(0, 0).expect("root prop"),
+        RowLocal::new(None, RowKind::Affine),
+    );
+    delta
+        .write_palette(
+            1,
+            &[
+                PaletteEntry::from_color(Color::rgb(255, 150, 60)),
+                PaletteEntry::from_color(Color::rgb(90, 200, 255)),
+            ],
+        )
+        .expect("palette write");
+    let (w, h) = (quads::TARGET.0 as f32, quads::TARGET.1 as f32);
+    let mut backdrop = delta.begin_segment(SegmentHeader {
+        id: SegmentId::new(0, 1).expect("valid seg"),
+        layer: Layer::Base,
+        order_key: 0,
+        root_row: RowIndex::ZERO,
+        clip_group: 0,
+    });
+    backdrop.push(&[QuadRec::new(
+        [0.0, 0.0, w, h],
+        Paint::Literal(Color::rgb(16, 20, 28)),
+        RowIndex::ZERO,
+    )]);
+    backdrop.finish();
+    let bursts: Vec<EmitterRec> = (0..BURSTS)
+        .map(|i| {
+            let (col, row) = (i % 8, i / 8);
+            EmitterRec::burst(BurstSpec {
+                anchor: [w * (col as f32 + 0.5) / 8.0, h * (row as f32 + 0.5) / 8.0],
+                count: 64,
+                speed: [60.0, 180.0],
+                cone: [0.0, std::f32::consts::TAU],
+                gravity: 120.0,
+                drag: 1.2,
+                size: [6.0, 2.0],
+                fade: EmitterCurve::EaseOut,
+                seed: 0x5EED_0000 + i,
+                palette_slot: 1 + (i % 2) as u16,
+                blend: if i % 2 == 0 {
+                    EmitterBlend::Over
+                } else {
+                    EmitterBlend::Add
+                },
+                shape: if i % 3 == 0 {
+                    EmitterShape::Spark
+                } else {
+                    EmitterShape::Disc
+                },
+                start_ns: BURST_T0_NS,
+                life_ms: 30_000,
+                row: RowIndex::ZERO,
+            })
+        })
+        .collect();
+    let mut seg = delta.begin_segment(SegmentHeader {
+        id: SegmentId::new(1, 1).expect("valid seg"),
+        layer: Layer::Overlay,
+        order_key: 1,
+        root_row: RowIndex::ZERO,
+        clip_group: 0,
+    });
+    seg.push(&bursts);
+    seg.finish();
+    delta
 }

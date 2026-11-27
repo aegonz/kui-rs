@@ -22,7 +22,11 @@
 //! renderer applies and draws); then the two floors (F-320): an empty
 //! scene drawn whole, a frame's fixed cost, and the composite alone onto
 //! a drawable, nothing drawn into the target. Both are mostly wgpu's, so
-//! a wgpu or vendored-patch bump shows its cost on their rows.
+//! a wgpu or vendored-patch bump shows its cost on their rows. Then the
+//! overlay band: a band-only tick (`render/band_tick`, waited and busy),
+//! and 64 live emitters ticking 60 times (`fx/burst_64`: the emitter
+//! schedule's steady tick, its time uniform and 64 emitter draws in the
+//! composite).
 //!
 //! The grid workloads moved here from kui-ab with their names, frame counts
 //! and readings, so they outlive the old core. The host's and the state
@@ -38,7 +42,7 @@ use super::measure::{Mark, Tally};
 use super::{Tool, cells, host, plant, widgets};
 use crate::acceptance::{Drawn, SceneRun};
 use crate::scenes::MakeGrid;
-use crate::scenes::composite::{BandTick, CompositeOnly};
+use crate::scenes::composite::{BandTick, BurstTick, CompositeOnly};
 use crate::scenes::empty::EmptyScene;
 use crate::scenes::glyphs::{GlyphLabels, GlyphStyle, MixedLabels};
 use crate::scenes::lines::LineGrid;
@@ -51,6 +55,8 @@ use crate::scenes::widgets::{FeelSwitch, ScrollKeys};
 const WARMUP: u64 = 60;
 /// Measured frames.
 const FRAMES: u64 = 240;
+/// Measured ticks of [`FX_BURST_64`].
+const FX_FRAMES: u64 = 60;
 
 /// The workloads: a name, its scene, the phase each frame runs, and how
 /// its frames are drawn (`render_full`, or `render`).
@@ -220,6 +226,8 @@ const BAND_TICK: &str = "render/band_tick";
 /// Back-to-back overlay-band tick without waiting between frames (exercises the
 /// staged upload path under in-flight composite submissions, `R4-4a N6`).
 const BAND_TICK_BUSY: &str = "render/band_tick_busy";
+/// 64 live overlay-band emitters ticking ([`BurstTick`], R4-4ab M9).
+const FX_BURST_64: &str = "fx/burst_64";
 
 /// `kui-render-bench ab`.
 pub const TOOL: Tool = Tool {
@@ -240,7 +248,7 @@ fn names() -> Vec<String> {
         .chain(cells::NAMES)
         .chain(widgets::NAMES)
         .chain(RUNS.iter().map(|(name, _, _, _)| *name))
-        .chain([COMPOSITE_ONLY, BAND_TICK, BAND_TICK_BUSY])
+        .chain([COMPOSITE_ONLY, BAND_TICK, BAND_TICK_BUSY, FX_BURST_64])
         .map(str::to_owned)
         .collect()
 }
@@ -275,11 +283,15 @@ fn run(selectors: &[String]) -> Vec<WorkloadRun> {
         .into_iter()
         .filter(|name| selects(selectors, name))
         .map(|name| run_band_tick(name, name == BAND_TICK));
+    let fx = std::iter::once(FX_BURST_64)
+        .filter(|name| selects(selectors, name))
+        .map(run_burst_tick);
     host.chain(cells)
         .chain(widgets)
         .chain(render)
         .chain(composite)
         .chain(band_tick)
+        .chain(fx)
         .collect()
 }
 
@@ -455,6 +467,51 @@ fn run_band_tick(name: &str, wait_between: bool) -> WorkloadRun {
     tally.into_run(name.to_owned(), TOOL.is_advisory(name))
 }
 
+/// Run [`FX_BURST_64`]: [`WARMUP`] ticks, then [`FX_FRAMES`] measured
+/// ticks, each started once the last has completed (that wait outside the
+/// measured interval, as in [`run_one`]), with one more reading spanning
+/// every measured tick and wait (F-192 Part C).
+///
+/// # Panics
+///
+/// Without a GPU adapter, when a tick does not complete in 10 s, or on a
+/// lost device.
+fn run_burst_tick(name: &str) -> WorkloadRun {
+    let shared = DeviceShared::new(&DeviceOptions::from_env())
+        .unwrap_or_else(|error| panic!("{error}: {name} needs a GPU adapter"));
+    let mut run = BurstTick::new(&shared);
+    let mut warmup = plant::Warmup::default();
+    for _ in 0..WARMUP {
+        run.wait();
+        let mark = warmup.start();
+        run.frame();
+        warmup.add(mark);
+    }
+    let mut tally = Tally::default();
+    run.wait();
+    let plant = warmup.plant(FX_FRAMES);
+    let span = CpuReading::start();
+    for frame in 0..FX_FRAMES {
+        if frame > 0 {
+            run.wait();
+        }
+        let before = Mark::start();
+        run.frame();
+        plant.frame();
+        let after = Mark::end();
+        plant.helper();
+        tally.add(before, after, 1, 1);
+    }
+    run.wait();
+    tally.span(span, CpuReading::end());
+    plant.finish();
+    assert!(
+        !shared.is_lost(),
+        "{name}: the device was lost: a hollow run"
+    );
+    tally.into_run(name.to_owned(), TOOL.is_advisory(name))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -538,7 +595,8 @@ mod tests {
                 "render/rows_4k_whole",
                 "render/composite_only",
                 "render/band_tick",
-                "render/band_tick_busy"
+                "render/band_tick_busy",
+                "fx/burst_64"
             ]
         );
         // The shaping resize alone is advisory, and it is a workload.
