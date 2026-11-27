@@ -310,6 +310,7 @@ impl<'f, L: Lane> Rd<'f, L> {
     }
 
     /// `cell`'s value; its edits re-run this reader in `L`.
+    #[must_use]
     pub fn local<'c, T>(&self, cell: &'c Local<T>) -> &'c T {
         self.record(cell.src());
         cell.value()

@@ -162,7 +162,7 @@ struct Card {
 impl Component for Card {
     fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
         VIEWS.with_borrow_mut(|views| views.push(self.n));
-        rd.local(&rd.state(self.st).inner);
+        let _ = rd.local(&rd.state(self.st).inner);
         ui.add(Leaf::id(100));
         ui.add(Leaf::id(101));
     }
@@ -321,7 +321,7 @@ impl Component for Screen {
     fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
         let st = self.st.expect("attached");
         let model = rd.state(st);
-        rd.local(&model.tick);
+        let _ = rd.local(&model.tick);
         match self.shape {
             Shape::List => {
                 let gap = *rd.local(&model.gap);

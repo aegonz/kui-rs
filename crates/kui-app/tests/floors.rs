@@ -564,7 +564,7 @@ fn alternating(rd: &Rd<'_, lane::Memo>, st: StateId<Counted>) -> u64 {
     let counted = rd.state(st);
     let count = rd.latest(&counted.count);
     if count.is_multiple_of(2) {
-        rd.local(&counted.other);
+        let _ = rd.local(&counted.other);
     }
     count % 2
 }

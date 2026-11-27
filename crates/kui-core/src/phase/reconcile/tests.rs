@@ -146,7 +146,7 @@ impl Body for List {
     fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
         let st = self.st.expect("attached");
         let items = rd.state(st);
-        rd.local(&items.tick);
+        let _ = rd.local(&items.tick);
         let list = rd.local(&items.list);
         let Self { ids, removed, .. } = self;
         ids.clear();
@@ -670,7 +670,7 @@ impl Root for Binds {
 
 impl Body for Binds {
     fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
-        rd.local(&rd.state(self.st.expect("attached")).tick);
+        let _ = rd.local(&rd.state(self.st.expect("attached")).tick);
         let always = self.always;
         self.child = cx.children(|kids| {
             if always {
@@ -1180,7 +1180,7 @@ fn name_nested(kids: &mut Kids<'_>, st: StateId<Items>, specs: &[Spec], ids: &mu
 impl Body for Nests {
     fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
         let st = self.st.expect("attached");
-        rd.local(&rd.state(st).tick);
+        let _ = rd.local(&rd.state(st).tick);
         let Self {
             spec, ids, removed, ..
         } = self;
@@ -1434,7 +1434,7 @@ impl Root for Holder {
 
 impl Body for Holder {
     fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
-        rd.local(&rd.state(self.st.expect("attached")).tick);
+        let _ = rd.local(&rd.state(self.st.expect("attached")).tick);
         let panicky = self.panicky;
         cx.children(|kids| {
             kids.child(0, panicky, || Panicky).expect("a mount");
@@ -1618,7 +1618,7 @@ impl Root for Verbs {
 impl Body for Verbs {
     fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
         let st = self.st.expect("attached");
-        rd.local(&rd.state(st).tick);
+        let _ = rd.local(&rd.state(st).tick);
         let (data, flags, glyphs) = (self.data, self.flags, self.glyphs);
         self.ids = cx.children(|kids| {
             let item = kids.child(0, 0_u64, || Item::new(st, 0)).expect("a mount");
@@ -1701,7 +1701,7 @@ impl Body for Names {
     fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
         let st = self.st.expect("attached");
         let items = rd.state(st);
-        rd.local(&items.tick);
+        let _ = rd.local(&items.tick);
         let list = rd.local(&items.list);
         let Self { outer, nested, .. } = self;
         outer.clear();
@@ -1776,7 +1776,7 @@ impl Root for NamedData {
 impl Body for NamedData {
     fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
         let st = self.st.expect("attached");
-        rd.local(&rd.state(st).tick);
+        let _ = rd.local(&rd.state(st).tick);
         let (data, props, refuse) = (self.data, self.props, self.refuse);
         let spec = MountSpec::new(NodeKind::new(0));
         let Self { named, refusal, .. } = self;

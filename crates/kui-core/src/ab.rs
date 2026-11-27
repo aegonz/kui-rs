@@ -847,7 +847,7 @@ impl Body for SiblingList {
             return;
         };
         let siblings = rd.state(st);
-        rd.local(&siblings.tick);
+        let _ = rd.local(&siblings.tick);
         let props = rd.local(&siblings.props);
         let order = rd.local(&siblings.order);
         cx.children(|kids| {
