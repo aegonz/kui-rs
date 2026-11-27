@@ -3189,6 +3189,7 @@ impl Phases {
             occluded: self.tree.is_occluded(),
             has_anim: self.tree.has_anim(),
         };
+        let whole = full || self.marks.passing();
         while let Some(node) = self.tree.work.pop(PROPS) {
             let Some(lanes) = self.tree.table.lanes_mut(node) else {
                 continue;
@@ -3231,6 +3232,7 @@ impl Phases {
                     node,
                     delta,
                     full,
+                    whole,
                     own,
                     origin,
                     child_offset: &mut child_offsets[index],

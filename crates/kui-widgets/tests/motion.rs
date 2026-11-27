@@ -1765,6 +1765,73 @@ fn held_key_releases_c0_continuously_across_feel_switch() {
     assert_eq!(mirror.get(row0).affine[0][0], 1.0);
 }
 
+/// WFX2 review B1 and S4: a switch to the still twin of the feel mid-release
+/// (same recipes, same idle ambient table, so no cell changes) rests the
+/// ease on its next frame, as `Still` asks (design §4.3): the switch runs one
+/// `Props` pass in which the button reads the feel's stillness again.
+#[test]
+fn a_switch_to_the_still_twin_mid_release_rests_the_ease_on_its_next_frame() {
+    static LINEAR_240_STILL: Feel = LINEAR_240_FEEL.derive("linear-240-still").still();
+    const _: () = assert!(LINEAR_240_STILL.fits() && LINEAR_240_STILL.idles());
+
+    let t0 = Instant::now();
+    let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
+    unrooted.set_viewport(200, 120, 2.0);
+    let theme = kui_widgets::Theme::new(probe::SCHEME, probe::PALETTE, &LINEAR_240_FEEL);
+    let (themes, still_id) = {
+        let mut lease = unrooted.lease();
+        let themes = theme.install(&mut lease);
+        let still_id = themes.add_feel(&mut lease, &LINEAR_240_STILL);
+        (themes, still_id)
+    };
+    let mut phases = unrooted.root(themes.root(SingleButton));
+    let mut delta = FrameDelta::with_capacity(DELTA);
+    let mut mirror = RowMirror::default();
+    let mut pending = Pending::new();
+    phases.frame_sampled(true, t0, &mut delta);
+    mirror.apply(&delta);
+    let btn = nodes_of::<ButtonBody<()>>(&phases)[0];
+    let row0 = phases.nodes().node(btn).unwrap().rows().get(0).unwrap();
+    let c = center_of(&phases, btn);
+
+    send_and_sample(
+        &mut phases,
+        &mut pending,
+        &mut delta,
+        &mut mirror,
+        &[move_to(c, t0), down(c, t0)],
+        t0,
+    );
+    let t_rel = t0 + Duration::from_millis(20);
+    send_and_sample(
+        &mut phases,
+        &mut pending,
+        &mut delta,
+        &mut mirror,
+        &[up(c, t_rel)],
+        t_rel,
+    );
+    sample_frame(&mut phases, &mut delta, &mut mirror, into_motion(t_rel, 60));
+    assert!(
+        (mirror.get(row0).affine[0][0] - 0.94).abs() < 1e-4,
+        "mid-release under the moving feel"
+    );
+
+    assert!(themes.set_feel(&mut phases.lease(), still_id));
+    let v = sample_frame(
+        &mut phases,
+        &mut delta,
+        &mut mirror,
+        into_motion(t_rel, 120),
+    );
+    assert!(v.lane(PROPS) >= 1, "the still switch runs Props");
+    assert_eq!(
+        mirror.get(row0).affine,
+        [[1.0, 0.0], [0.0, 1.0], [0.0, 0.0]],
+        "the still twin rests the ease at once"
+    );
+}
+
 /// R8: unmounting a control mid-transition immediately drops its S-anim tracks
 /// and clears frame demand (`active_animations() == 0`, `!wants_frame()`).
 #[test]

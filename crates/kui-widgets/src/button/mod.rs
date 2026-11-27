@@ -18,7 +18,7 @@ use kui_text::StyleId;
 use crate::chassis::{self, ChassisMotion, Cue, Cues};
 use crate::control::{content_max_width, control_cursor, control_spec, measure_labeled, press_dy};
 use crate::feel::{
-    Feel, Finish, Part, PartDraw, Recipe, State, paint_part, paint_part_styled, recipe_motion_fits,
+    Finish, Part, PartDraw, Recipe, State, paint_part, paint_part_styled, recipe_motion_fits,
 };
 use crate::fx::{EffectSet, FxOverride};
 use crate::kinds;
@@ -762,14 +762,17 @@ impl<C, W: CueTrigger> ButtonBody<C, W> {
         rd: &Rd<'_, lane::Props>,
         cx: &mut PropsCx<'_>,
         button: &Themed<Button<C, W>>,
-        feel: Option<&'static Feel>,
     ) {
         let look = button.look;
-        let target = chassis::ControlTarget::new(look, Part::Key, button.finish, button.enabled);
-        let state = self.interaction.state(button.enabled);
-        let focused = self.interaction.ring(button.enabled);
-        self.motion
-            .sync_ambient_cold(cx, target, feel, button.fx, state, focused);
+        let feel = look.props_feel(rd, cx);
+        if self.motion.note_feel(look, feel) || button.fx.is_override() {
+            let target =
+                chassis::ControlTarget::new(look, Part::Key, button.finish, button.enabled);
+            let state = self.interaction.state(button.enabled);
+            let focused = self.interaction.ring(button.enabled);
+            self.motion
+                .sync_ambient_cold(cx, target, feel, button.fx, state, focused);
+        }
         self.motion.write_props(cx, look, button.enabled);
         button
             .cue_watch
@@ -780,6 +783,7 @@ impl<C, W: CueTrigger> ButtonBody<C, W> {
 impl<C: Click, W: CueTrigger> Body for ButtonBody<C, W> {
     fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
         let button = rd.widget::<Button<C, W>>();
+        self.motion.note_look(button.look);
         let layout = match button.recipe {
             Some(recipe) => recipe.0.layout,
             None => button.look.layout(rd, Part::Key),
@@ -825,9 +829,8 @@ impl<C: Click, W: CueTrigger> Body for ButtonBody<C, W> {
 
     fn props(&mut self, rd: &Rd<'_, lane::Props>, cx: &mut PropsCx<'_>) {
         let button = rd.widget::<Button<C, W>>();
-        let feel = button.look.props_feel(rd, cx);
-        if cx.full() || self.motion.needs_ambient_sync(feel) || button.fx.is_override() {
-            self.props_ambient_cold(rd, cx, button, feel);
+        if cx.whole_pass() || self.motion.needs_ambient_sync() || button.fx.is_override() {
+            self.props_ambient_cold(rd, cx, button);
             return;
         }
         self.motion.write_props(cx, button.look, button.enabled);

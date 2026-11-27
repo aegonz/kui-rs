@@ -45,6 +45,8 @@ pub struct Marks {
     /// The next frame runs every node's `Props` once
     /// ([`Self::request_props_pass`]).
     props_pass: bool,
+    /// The frame running now runs the asked pass ([`PropsCx::whole_pass`]).
+    passing: bool,
 }
 
 impl Marks {
@@ -53,24 +55,32 @@ impl Marks {
             srcs: Vec::new(),
             run: 0,
             props_pass: false,
+            passing: false,
         }
     }
 
     /// Ask the next frame to run every node's `Props` once, as a full frame
     /// does: for a write whose effect a `Props` run reads with no edge,
     /// such as a theme scope's ambient effect table, which each control's
-    /// `Props` reads untracked (WFX2 review B1). A pass costs one `Props`
-    /// run per node, so it is for rare writes; the window wants a frame
-    /// until it runs.
+    /// `Props` reads untracked (WFX2 review B1). In that frame
+    /// [`PropsCx::whole_pass`] is true, so a body that keeps what it read
+    /// untracked reads it again. A pass costs one `Props` run per node, so
+    /// it is for rare writes; the window wants a frame until it runs.
     pub const fn request_props_pass(&mut self) {
         self.props_pass = true;
     }
 
-    /// The asked pass, taken.
+    /// The asked pass, taken: the frame that takes it runs it.
     pub(crate) const fn take_props_pass(&mut self) -> bool {
         let asked = self.props_pass;
         self.props_pass = false;
+        self.passing = asked;
         asked
+    }
+
+    /// Whether the frame running now runs an asked pass.
+    pub(crate) const fn passing(&self) -> bool {
+        self.passing
     }
 
     /// Whether a `Props` pass is asked and not yet taken.
@@ -2114,6 +2124,8 @@ pub struct PropsCx<'a> {
     pub(crate) node: NodeId,
     pub(crate) delta: &'a mut FrameDelta,
     pub(crate) full: bool,
+    /// `full`, or the frame runs an asked pass ([`Self::whole_pass`]).
+    pub(crate) whole: bool,
     pub(crate) own: NodeRows,
     pub(crate) origin: Option<PropId>,
     pub(crate) child_offset: &'a mut [f32; 2],
@@ -2348,6 +2360,15 @@ impl PropsCx<'_> {
     #[must_use]
     pub const fn full(&self) -> bool {
         self.full
+    }
+
+    /// Whether every node's `Props` runs in this frame: a FULL frame, or the
+    /// pass a write asked ([`Marks::request_props_pass`]). A body that keeps
+    /// what it read untracked (a control's feel flags) reads it again then;
+    /// [`Self::full`] alone says whether the rows must all be written.
+    #[must_use]
+    pub const fn whole_pass(&self) -> bool {
+        self.whole
     }
 
     /// The node this call runs for.

@@ -134,7 +134,8 @@ kui_core::state! {
         scroll: Local<ScrollMetrics>,
         /// The feel it holds now. `Props` reads it untracked for its
         /// effects ([`Look::props_feel`]); [`Scope::hold`]'s full `Props`
-        /// pass on an ambient change covers that read.
+        /// pass on an ambient or stillness change covers that read and the
+        /// flags controls keep from it.
         held_feel: Untracked<&'static Feel>,
     }
 }
@@ -197,14 +198,16 @@ impl Scope {
     /// ([`RecipeRef`], [`LayoutRef`]), each write marking its readers in
     /// the lanes they read it in, so Paint re-runs on the readers of a
     /// changed recipe and Measure on those of a changed layout alone. When
-    /// the ambient effect table differs (§3.5), asks the next frame for one
-    /// full `Props` pass ([`Marks::request_props_pass`]): each control's
-    /// `Props` reads the held feel untracked, so a control that gains,
-    /// changes or loses an ambient effect starts, moves or retires it in
-    /// that frame (review B1). A pass, not an edge per control: it costs
-    /// about 1 % more on the switch frame of a 2,000-key scope
-    /// (`widgets/feel_ambient_switch_2k`), where an edge would cost every
-    /// steady `Props` run (`widgets/release_ease_1k`, +1.3 %).
+    /// the ambient effect table or the stillness differs (§3.5, §4.3), asks
+    /// the next frame for one full `Props` pass
+    /// ([`Marks::request_props_pass`]): in it each control's `Props` reads
+    /// the held feel untracked again and keeps its flags, so a control that
+    /// gains, changes or loses an ambient effect, or whose feel turns still
+    /// or moving, starts, moves, rests or retires it in that frame (review
+    /// B1). A pass, not an edge per control: it costs about 1 % more on the
+    /// switch frame of a 2,000-key scope (`widgets/feel_ambient_switch_2k`),
+    /// where an edge would cost every `Props` run of a moving control
+    /// (`widgets/release_ease_1k`, +1.3 %).
     pub(crate) fn hold(&mut self, marks: &mut Marks, feel: &'static Feel) {
         let prev = *self.held_feel.get_mut();
         if std::ptr::eq(prev, feel) {
@@ -218,7 +221,7 @@ impl Scope {
             cell.set(marks, LayoutRef(feel.recipe(part, Finish::Neutral).layout));
         }
         self.scroll.set(marks, feel.scroll_metrics());
-        if !prev.same_ambient(feel) {
+        if !prev.same_ambient(feel) || prev.is_still() != feel.is_still() {
             marks.request_props_pass();
         }
         *self.held_feel.get_mut() = feel;
@@ -228,7 +231,7 @@ impl Scope {
 /// Pointer-compared static [`Feel`] reference so [`Source`] and [`Look`] can
 /// derive [`PartialEq`] and [`Eq`].
 #[derive(Clone, Copy)]
-struct FeelRef(&'static Feel);
+pub(crate) struct FeelRef(&'static Feel);
 
 impl PartialEq for FeelRef {
     fn eq(&self, other: &Self) -> bool {
@@ -261,6 +264,25 @@ enum Source {
         accent: AccentBlock,
         mute: Mute,
     },
+}
+
+/// Where a [`Look`]'s feel comes from ([`Look::feel_source`]): a scope, a
+/// sealed feel, or none.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FeelSource {
+    Bare,
+    Scope(StateId<Scope>),
+    Sealed(FeelRef),
+}
+
+impl fmt::Debug for FeelSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Bare => f.write_str("Bare"),
+            Self::Scope(id) => f.debug_tuple("Scope").field(id).finish(),
+            Self::Sealed(feel) => f.debug_tuple("Sealed").field(&feel.0.name).finish(),
+        }
+    }
 }
 
 /// A widget's look: where its feel comes from (a registered [`Scope`] or a
@@ -458,11 +480,28 @@ impl Look {
         }
     }
 
+    /// Where this look's feel comes from, without the palette blocks or
+    /// the mute bits a cold `Props` run reads anew: what a control's
+    /// Measure compares to tell a look swap that may change the feel
+    /// ([`crate::chassis::ChassisMotion::note_look`]).
+    #[inline]
+    pub(crate) const fn feel_source(self) -> FeelSource {
+        match self.source {
+            Source::Bare { .. } => FeelSource::Bare,
+            Source::Scope { id, .. } => FeelSource::Scope(id),
+            Source::Sealed { feel, .. } => FeelSource::Sealed(feel),
+        }
+    }
+
     /// The feel a control's `Props` resolves its effects in, read untracked
-    /// on every run, never cached from an earlier one (review B1): one
-    /// state lookup and no edge. A feel switch that changes any part's
-    /// ambient table asks a full `Props` pass ([`Scope::hold`]), which
-    /// covers the read; a cue-only switch re-runs nothing.
+    /// (one state lookup, no edge) by a cold run: a cue that plays, or the
+    /// ambient sync. The control keeps the flags it needs from it (whether
+    /// it declares ambient, whether it is still) and its hot gate trusts
+    /// them until they can be stale: a feel switch that changes any part's
+    /// ambient table or the stillness asks a full `Props` pass
+    /// ([`Scope::hold`]), in which every control reads the feel again, and
+    /// a look swapped by a rebuild is seen by Measure (review B1). A cue-only
+    /// switch re-runs nothing.
     #[inline]
     pub(crate) fn props_feel(
         self,
