@@ -517,6 +517,39 @@ fn action_cx_and_props_cx_play_and_retire_oneshots_and_loops() {
     assert_eq!(delta.removed(), &[seg_id]);
 }
 
+/// Review P1 (WFX1a council item 7): with no band yet, a host that leaves
+/// `host_ns` 0 gets none derived at the frame's start, so a burst first
+/// played in that frame's Props derives it when the band publishes: it is
+/// stamped and lives on, never retired as if the frame were unsampled.
+#[test]
+fn a_burst_first_played_in_props_on_a_derived_clock_is_stamped_and_lives() {
+    let mut phases = Phases::new(Config::default(), || {}, ());
+    let st = {
+        let mut lease = phases.lease();
+        let root = lease.root();
+        let st = lease.insert_state(|cx| PropsBandState { mode: cx.local(0) });
+        let spec = MountSpec::new(NodeKind::new(1)).segment(SegmentSpec {
+            overlay: false,
+            root: true,
+        });
+        lease
+            .mount(Some(root), At::End, spec, PropsBandBody { st })
+            .unwrap();
+        st
+    };
+    let mut delta = FrameDelta::with_capacity(CAP);
+    phases.frame(true, &mut delta);
+    phases.lease().update(st, |s, m| s.mode.set(m, 2));
+    delta.reset();
+    assert!(
+        phases
+            .frame_sampled(false, Instant::now(), &mut delta)
+            .shown
+    );
+    assert_ne!(delta.target.host_ns, 0, "the band's publish derived it");
+    assert_eq!(phases.band_stats().live_emitters, 1, "the burst lives");
+}
+
 #[test]
 fn oneshot_64_slot_eviction_unlimited_looping_slots_and_4096_particle_budget() {
     let mut phases = Phases::new(Config::default(), || {}, ());
