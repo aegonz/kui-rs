@@ -3,7 +3,8 @@
 //! A view that reacts to input holds an [`Action`] in its props instead of
 //! a closure, so its props still compare: an action is a reducer `fn` in
 //! one of three forms, the state it writes and a `Copy + PartialEq`
-//! message, and two are equal when all three are. A shared payload belongs
+//! message, and two are equal when the form, the `fn`, the state and the
+//! message are. A shared payload belongs
 //! in the state the handle names, not in the message. A lease fires one
 //! ([`Lease::fire`]); phase code holds no lease, so no phase fires an
 //! action.
@@ -126,7 +127,7 @@ impl<S, M, A> Action<S, M, A> {
 
 impl<S: Send + 'static, A> Action<S, (), A> {
     /// `write`, run on `state` when fired. The event's argument is ignored,
-    /// so one action fits a button (`A = ()`) and a field's submit alike.
+    /// so one write `fn` fits any event, whatever its argument.
     /// A write that needs another state or the palette takes the full form
     /// ([`Action::new`]).
     ///
@@ -145,7 +146,7 @@ impl<S: Send + 'static, A> Action<S, (), A> {
     /// let st = lease.insert_state(|cx| Counter { count: cx.local(0) });
     /// let click = Action::on(st, bump);
     /// lease.fire(&click, ());
-    /// // Any argument: a field's submit could pass its text's length.
+    /// // Any argument: it is ignored.
     /// lease.fire(&Action::on(st, bump), 7_usize);
     /// assert_eq!(*lease.state(st).unwrap().count.get(&lease), 2);
     /// assert_eq!(click, Action::on(st, bump));
@@ -362,6 +363,11 @@ mod tests {
         count.n.edit(marks, |n| *n += by);
     }
 
+    /// Takes its message away: a second message form, at another address.
+    fn sub_by(count: &mut Count, marks: &mut Marks, by: u64) {
+        count.n.edit(marks, |n| *n -= by);
+    }
+
     /// The full form of [`add_by`], with the short forms' types, so the
     /// three forms can be compared as one `Action` type.
     fn full_add_by(cx: &mut ActionCx<'_>, st: StateId<Count>, by: u64, (): ()) {
@@ -525,6 +531,7 @@ mod tests {
         let with: Action<Count, u64> = Action::with(st, 1, add_by);
         assert_eq!(with, Action::with(st, 1, add_by));
         assert_ne!(with, Action::with(st, 2, add_by), "the message");
+        assert_ne!(with, Action::with(st, 1, sub_by), "the fn");
         assert_ne!(with, Action::with(st2, 1, add_by), "the state");
         assert_ne!(
             with,
@@ -541,7 +548,8 @@ mod tests {
     }
 
     /// The form's tag makes an action 8 bytes larger than the `fn` and the
-    /// handle it held before the short forms, in debug and release alike.
+    /// handle it held before the short forms, in debug and release alike,
+    /// for a message aligned to 8 bytes or less.
     #[test]
     fn an_action_is_one_tag_larger_than_its_fn_and_handle() {
         type Before = (Reducer<Count, (), ()>, StateId<Count>);
