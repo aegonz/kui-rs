@@ -198,9 +198,11 @@ impl Run {
     /// each axis.
     pub const WIDE_SPAN: f32 = 2.0;
     /// Every record is a quad that the renderer's slim quad pipeline
-    /// draws: no inset shadow (variant 2) and no gradient fill. Rects with
-    /// a flat fill and a border, outer shadows and the reserved variant 3
-    /// are slim.
+    /// draws: a variant-0 rect without
+    /// [`QUAD_GRADIENT`](crate::flags::QUAD_GRADIENT) (a flat fill, with a
+    /// border or none) or an outer shadow without it. Inset shadows,
+    /// gradients and the reserved variant 3 are full
+    /// ([`QUAD_FULL`](crate::flags::QUAD_FULL)).
     ///
     /// A run without the flag is drawn by the full pipeline, which draws
     /// every quad, so a hand-built run that leaves it 0 is drawn right.

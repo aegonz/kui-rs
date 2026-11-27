@@ -52,6 +52,13 @@ pub const QUAD_GRADIENT: u32 = 1 << 11;
 /// offset, in colour word 1, over the first (see
 /// [`crate::QuadRec::inset_shadow_pair`]).
 pub const QUAD_INSET_MIRROR: u32 = 1 << 12;
+/// Quad: the bits that put a record in the full quad pipeline.
+///
+/// They are the variant's high bit (an inset shadow, variant 2, or the
+/// reserved variant 3) and [`QUAD_GRADIENT`]. A record with none (a flat
+/// rect, or an outer shadow) draws with the slim one (see
+/// [`crate::Run::SLIM`]).
+pub const QUAD_FULL: u32 = (0b10 << QUAD_VARIANT_SHIFT) | QUAD_GRADIENT;
 /// Quad: the gradient's angle, bits 16-25, in 1024ths of a full turn
 /// (CSS convention: 0 points up, clockwise).
 pub const QUAD_GRADIENT_ANGLE_SHIFT: u32 = 16;
