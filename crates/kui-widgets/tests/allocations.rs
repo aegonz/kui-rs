@@ -23,7 +23,7 @@ use kui_core::phase::{BUILD, Body, Config, MeasureCx, PAINT, Phases, Rd, StateId
 use kui_core::visits::Visits;
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_records::{DeltaCapacity, FrameDelta};
-use kui_widgets::ab::{BuilderLoad, KEYS, ThemeLoad, ThemeStep};
+use kui_widgets::ab::{BuilderLoad, KEYS, RebindLoad, RebindStep, ThemeLoad, ThemeStep};
 use kui_widgets::feel::Recipe;
 use kui_widgets::theme::{Scheme, Srgb};
 use kui_widgets::{
@@ -285,6 +285,27 @@ fn the_widgets_rows_allocate_nothing() {
     let (allocs, folded) = allocations(|| (0..8).map(|_| load.frame()).sum::<u64>());
     assert_eq!(allocs, 0, "the builder's equal re-run");
     assert!(folded > 0);
+}
+
+/// The perfcheck's `widgets/rebind_1k_buttons` rows (`kui_widgets::ab`)
+/// allocate nothing once warm: 1,000 labelled buttons with actions rebound
+/// equal, and the control, whose one changed button runs its lanes again.
+/// Each frame asserts its own lane counts and segment writes (no button
+/// runs a lane in the equal row; the changed one runs Measure, Paint and
+/// Props in the control), so both are checked on every frame here and in
+/// the bench.
+#[test]
+fn the_rebind_rows_allocate_nothing() {
+    let fonts = std::sync::Arc::new(kui_text::testing::plex_sans());
+    for step in [RebindStep::Equal, RebindStep::OneChanged] {
+        let mut load = RebindLoad::new(step, std::sync::Arc::clone(&fonts));
+        for _ in 0..8 {
+            load.frame();
+        }
+        let (allocs, folded) = allocations(|| (0..8).map(|_| load.frame()).sum::<u64>());
+        assert_eq!(allocs, 0, "{step:?}");
+        assert!(folded > 0, "{step:?} visited");
+    }
 }
 
 /// The feel switch's render scene records into the renderer's delta what
