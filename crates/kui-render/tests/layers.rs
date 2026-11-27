@@ -522,9 +522,12 @@ fn layered_equals_per_run_from(seed: u64) {
         counters.encode
     );
     assert!(ordered > 0 && barriers > 0, "the lists and barriers ran");
+    // The per-run reference draws side-by-side runs of one pipeline as one
+    // draw too, so the layered lists draw under four fifths of its draws
+    // (under a third before the record merged them).
     assert!(
-        draws * 3 < reference_draws,
-        "the layered lists draw far fewer: {draws} against {reference_draws}"
+        draws * 5 < reference_draws * 4,
+        "the layered lists draw fewer: {draws} against {reference_draws}"
     );
     assert_eq!(counters.encode.order_overflows, 0);
     assert_eq!(counters.store.not_drawn, 0);
@@ -774,8 +777,10 @@ fn a_quad_joined_from_two_is_exact_again() {
     let mut delta = FrameDelta::new();
     scene.write(&mut delta, 1);
     let joined = checked(&mut window, &target, &scene, &delta, "one record");
-    // The positive control: the two layerings differ.
-    assert_eq!([split, joined], [4, 5]);
+    // The positive control: the two layerings differ. Two of the split
+    // layering's four draws lie side by side in one pipeline and the
+    // record draws them as one, so it draws three.
+    assert_eq!([split, joined], [3, 5]);
 }
 
 /// Exact runs on two rows are never apart, however their bounds touch in
@@ -1026,9 +1031,11 @@ fn a_shared_edge_on_a_half_pixel_is_drawn_once() {
                 layered_target.read_pixels(&shared),
                 reference_target.read_pixels(&shared),
             );
+            // The per-run reference draws two of its six runs, side by
+            // side in one pipeline, as one draw.
             assert_eq!(
                 (report.draws, reference_report.draws),
-                (3, 6),
+                (3, 5),
                 "scale {scale} shift {dy}: the second row shares the first's layers"
             );
             assert_eq!(

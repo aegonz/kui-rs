@@ -22,7 +22,8 @@
 //! - **Record** ([`Encoder::record`]): the first pass clears the retained
 //!   target; each effect barrier ends the pass and starts one that loads
 //!   it. Each draw is one instanced 4-vertex strip, `vs_ordered` over its
-//!   span of the ring or `vs_direct` over a direct unit's records.
+//!   span of the ring or `vs_direct` over a direct unit's records; items
+//!   side by side that one pipeline draws are one draw.
 //! - **Damage** (`damage`): a frame drawn with
 //!   [`crate::WindowRenderer::render`] redraws only the rects its changes
 //!   damaged, through lists of its own in the ring's damage areas, after
@@ -44,6 +45,8 @@ pub use damage::DamageStats;
 pub(crate) use damage::{DAMAGE_AREAS, DAMAGE_SLOTS, Full, Gathered};
 
 pub(crate) use timer::GpuTimer;
+
+use std::ops::Range;
 
 use kui_records::KindId;
 use layers::{LayerInput, LayerReport, Layering};
@@ -717,6 +720,14 @@ pub(crate) struct Bound {
 /// once, before the pass's first draw of a slotted kind. From then on the
 /// pass draws every kind with pipelines over both groups, so no switch
 /// makes wgpu bind one again.
+///
+/// An item drawn by the bound pipeline whose instances follow the open
+/// draw's extends it: one draw over both reads the same instances in the
+/// same order with the same bindings and clip, so it blends as the two
+/// would. So pieces and sub-lists of one class that lie side by side (a
+/// slim piece after a cut, and the slim sub-list after it) are one draw.
+/// The open draw is encoded before a switch and when the call ends (the
+/// damage path calls once per scissored rect).
 fn draw_items(
     pass: &mut Pass<'_>,
     items: &[Item],
@@ -726,8 +737,25 @@ fn draw_items(
     bound: &mut Bound,
     recorded: &mut Recorded,
 ) {
+    let mut open: Option<Range<u32>> = None;
     for item in items {
         let key = (item.slot, item.ordered, item.full);
+        let first = if item.ordered {
+            base + item.first
+        } else {
+            item.first
+        };
+        recorded.instances += item.count;
+        if let Some(draw) = &mut open
+            && bound.pipeline == Some(key)
+            && draw.end == first
+        {
+            draw.end += item.count;
+            continue;
+        }
+        if let Some(draw) = open.take() {
+            pass.draw_strips(draw);
+        }
         if bound.pipeline != Some(key) {
             let pipeline =
                 kinds.pipeline(item.slot as usize, item.ordered, item.full, bound.slotted);
@@ -751,16 +779,13 @@ fn draw_items(
             }
             bound.pipeline = Some(key);
         }
-        let first = if item.ordered {
-            base + item.first
-        } else {
-            item.first
-        };
-        pass.draw_strips(first..first + item.count);
+        open = Some(first..first + item.count);
         recorded.draws += 1;
         recorded.full_draws +=
             u32::from(item.full && DRAWN.get(item.slot as usize) == Some(&KindId::Quad));
-        recorded.instances += item.count;
+    }
+    if let Some(draw) = open {
+        pass.draw_strips(draw);
     }
 }
 
