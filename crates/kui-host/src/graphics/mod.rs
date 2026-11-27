@@ -28,6 +28,6 @@ pub(crate) static METAL_DEVICE: std::sync::Mutex<()> = std::sync::Mutex::new(())
 
 pub use gpu_completion::{FrameGpuCost, GpuCostSample, GpuDone, GpuEndDropped, GpuEndSource};
 pub use surface::{
-    Configure, DeviceAccess, DrawablePresented, FRAME_LATENCY, Presentation, Submit, SubmitIndexed,
-    SurfaceError, SurfaceFrame, SurfaceOptions, WindowSurface,
+    Configure, DeviceAccess, DrawablePresented, FRAME_LATENCY, Presentation, Submit, SurfaceError,
+    SurfaceFrame, SurfaceOptions, WindowSurface,
 };

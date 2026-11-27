@@ -316,10 +316,15 @@ impl CopyWaits {
 
 /// Submit the copy onto the drawable as the scene's draw is submitted,
 /// under the device's maintain lock, counting its waits in `waits`.
-fn submit_copy(shared: &DeviceShared, waits: &CopyWaits, commands: wgpu::CommandBuffer) {
+fn submit_copy(
+    shared: &DeviceShared,
+    waits: &CopyWaits,
+    commands: wgpu::CommandBuffer,
+) -> wgpu::SubmissionIndex {
     let mut one = LockWaits::default();
-    shared.submit_counted(commands, &mut one);
+    let index = shared.submit_counted(commands, &mut one);
     waits.add(&one);
+    index
 }
 
 impl Bridge {
@@ -1054,7 +1059,7 @@ impl App {
         let (copy_bridge, configure_bridge) = (Arc::clone(bridge), Arc::clone(bridge));
         let access = DeviceAccess {
             submit: Box::new(move |commands| {
-                submit_copy(&submit_on, &copy_bridge.copy_waits, commands);
+                submit_copy(&submit_on, &copy_bridge.copy_waits, commands)
             }),
             configure: Box::new(move |surface, config| {
                 let mut waits = configure_bridge

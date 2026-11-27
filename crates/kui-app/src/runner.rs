@@ -542,6 +542,18 @@ fn presentation(window: &Window) -> WindowPresentation {
     }
 }
 
+/// Build the window surface's [`DeviceAccess`] on [`DeviceShared`]'s
+/// device-wide maintain lock: a submit returns its [`wgpu::SubmissionIndex`]
+/// (R4 ask 3, `S1`), which the window notes as its band submission, and a
+/// configure waits out the other windows' submits.
+fn device_access(shared: &Arc<DeviceShared>) -> DeviceAccess {
+    let (submit_on, configure_on) = (Arc::clone(shared), Arc::clone(shared));
+    DeviceAccess {
+        submit: Box::new(move |commands| submit_on.submit(commands)),
+        configure: Box::new(move |surface, config| configure_on.configure(surface, config)),
+    }
+}
+
 impl App {
     /// Make the window, its surface, channel and link, start its UI thread,
     /// and show it.
@@ -567,13 +579,7 @@ impl App {
         // way, and every configure runs under it: another window's submit
         // during a configure's wait for the device to go idle fails the
         // configure.
-        let (submit_on, configure_on) = (Arc::clone(&self.shared), Arc::clone(&self.shared));
-        let access = DeviceAccess {
-            submit: Box::new(move |commands| {
-                submit_on.submit(commands);
-            }),
-            configure: Box::new(move |surface, config| configure_on.configure(surface, config)),
-        };
+        let access = device_access(&self.shared);
         let (surface_options, renderer) = drawing_options(options);
         let surface = WindowSurface::new(
             &self.instance,
@@ -1428,5 +1434,28 @@ mod tests {
         let mut records = Vec::new();
         timings.ring().latest(4, &mut records);
         assert_eq!(records[0].outcome, FrameOutcome::Submitted);
+    }
+
+    /// R4 ask 3 (`S1`): the window's [`DeviceAccess`] submits through
+    /// [`DeviceShared`] under its maintain lock and returns each submit's
+    /// own, waitable [`wgpu::SubmissionIndex`]. Needs a device, not a window.
+    #[test]
+    fn device_access_submits_under_device_shared_and_returns_the_index() {
+        let Ok(shared) = DeviceShared::new(&DeviceOptions::default()) else {
+            return;
+        };
+        let access = device_access(&shared);
+        let encode = || {
+            shared
+                .device()
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor::default())
+                .finish()
+        };
+        let first = (access.submit)(encode());
+        let second = (access.submit)(encode());
+        assert_ne!(format!("{first:?}"), format!("{second:?}"));
+        shared
+            .wait(&second, Duration::from_secs(5))
+            .expect("the submitted index completes");
     }
 }
