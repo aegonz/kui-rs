@@ -1097,20 +1097,22 @@ fn the_cursor_reaches_the_host_once_per_change() {
     );
 }
 
-/// A background change reaches the host once, through the window's
-/// host-call cell (the native window's colour) and the loop's take (the
-/// surface layer's); the colour held writes nothing.
+/// A background change reaches the host once, when the loop takes it
+/// (after the frame's present call): through the window's host-call cell
+/// (the native window's colour) and the take's answer (the surface
+/// layer's); the colour held writes nothing.
 #[test]
 fn the_background_reaches_the_host_once_per_change() {
     let (calls, sink) = HostCallCell::counting(WindowId::next());
     let mut core = Core::with_calls(None, Some(Arc::clone(&calls)));
     let color = kui_types::Color::rgb(242, 245, 250);
     core.core.set_background(color);
-    assert_eq!((sink.wakes(), calls.take().background), (1, Some(color)));
+    assert_eq!(sink.wakes(), 0, "nothing reaches the host before the take");
     assert_eq!(UiCore::<()>::take_background(&mut core.core), Some(color));
+    assert_eq!((sink.wakes(), calls.take().background), (1, Some(color)));
     core.core.set_background(color);
-    assert_eq!(sink.wakes(), 1, "the colour held writes nothing");
     assert_eq!(UiCore::<()>::take_background(&mut core.core), None);
+    assert_eq!(sink.wakes(), 1, "the colour held writes nothing");
 }
 
 /// A steady stream of moves, one a frame, allocates nothing: the queue,

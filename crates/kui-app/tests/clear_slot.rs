@@ -12,6 +12,7 @@ use kui_app::Viewport;
 use kui_app::testing::{CompositeHarness, Env};
 use kui_core::anim::Curve;
 use kui_core::phase::{Body, Config};
+use kui_host::event::WindowEvent;
 use kui_records::PaletteEntry;
 use kui_types::Color;
 
@@ -141,6 +142,41 @@ fn a_palette_fade_through_the_clear_slot_moves_the_clear_and_sets_the_background
     assert_eq!(first_pixel(&harness), LIGHT);
     let idle = harness.steps(4);
     assert_eq!(idle.builds, 0, "the fade over, nothing builds");
+}
+
+/// Reduce Motion mid-fade snaps the fade: its event gets the one frame
+/// that writes the target, the background follows once, and the window is
+/// idle after it.
+#[test]
+fn reduce_motion_mid_fade_gets_one_frame_ending_on_the_target() {
+    let mut harness = window(true);
+    let layers = harness.surface_backgrounds().len();
+    harness.edit(|lease| {
+        lease
+            .fade_palette(
+                BG_SLOT,
+                &[PaletteEntry::from_color(LIGHT)],
+                Duration::from_millis(100),
+                Curve::Linear,
+            )
+            .expect("the slot is in range");
+    });
+    let _ = harness.steps(3);
+    assert_ne!(first_pixel(&harness), LIGHT, "mid-fade");
+    harness.send(WindowEvent::SystemPreferencesChanged {
+        reduce_motion: true,
+        low_power: false,
+    });
+    let snap = harness.step();
+    assert_eq!(snap.frames, 1, "one frame for the snap: {snap:?}");
+    assert_eq!(first_pixel(&harness), LIGHT, "it ends on the target");
+    assert_eq!(
+        &harness.surface_backgrounds()[layers..],
+        &[LIGHT],
+        "the layer once, with the target"
+    );
+    let idle = harness.steps(4);
+    assert_eq!(idle.builds, 0, "then nothing builds");
 }
 
 #[test]
