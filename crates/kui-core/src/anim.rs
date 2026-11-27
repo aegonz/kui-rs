@@ -869,6 +869,11 @@ pub(crate) struct AnimTable {
     last_sample_time: Option<Instant>,
     /// Cold lazily-allocated table of active palette-range cross-fades.
     palette_fades: Option<Box<PaletteFades>>,
+    /// Whether `palette_fades` holds an active fade: kept inline so a frame
+    /// with no fade reads one byte, never the Box (`WT2` train fix: the Box
+    /// deref on every animated frame cost `release_ease_1k` +31 instructions).
+    /// Every path that edits `palette_fades.active` updates it.
+    palette_active: bool,
 }
 
 impl AnimTable {
@@ -888,6 +893,7 @@ impl AnimTable {
             pending_sample_time: None,
             last_sample_time: None,
             palette_fades: None,
+            palette_active: false,
         }
     }
 
@@ -911,18 +917,17 @@ impl AnimTable {
         self.last_sample_time = Some(t);
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
-        self.entries.is_empty() && !self.has_palette_fades()
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.entries.is_empty() && !self.palette_active
     }
 
     pub(crate) const fn has_ambient(&self) -> bool {
         self.ambient_count > 0
     }
 
-    pub(crate) fn has_palette_fades(&self) -> bool {
-        self.palette_fades
-            .as_deref()
-            .is_some_and(|p| !p.active.is_empty())
+    #[inline]
+    pub(crate) const fn has_palette_fades(&self) -> bool {
+        self.palette_active
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -946,7 +951,9 @@ impl AnimTable {
         let fades = self
             .palette_fades
             .get_or_insert_with(|| Box::new(PaletteFades::new()));
-        fades.start_or_retarget(first, to, duration, curve, paint)
+        let queued = fades.start_or_retarget(first, to, duration, curve, paint);
+        self.palette_active = !fades.active.is_empty();
+        queued
     }
 
     /// Snap all active palette cross-fades immediately to their exact targets
@@ -959,6 +966,7 @@ impl AnimTable {
         {
             fades.snap_all(paint);
         }
+        self.palette_active = false;
     }
 
     /// Cancel or trim any active palette cross-fades overlapping
@@ -978,21 +986,24 @@ impl AnimTable {
         let req_start = u32::from(first);
         let req_end = req_start + len as u32;
         fades.remove_or_trim_overlap(req_start, req_end);
+        self.palette_active = !fades.active.is_empty();
     }
 
     /// Step all active palette cross-fades at `sample_time`, staging the
     /// interpolated (or final exact `to`) ranges into `paint` right before
-    /// `paint.publish`.
+    /// `paint.publish`. Callers test [`Self::has_palette_fades`] inline first,
+    /// so a frame with no fade never makes this call.
     #[cold]
     #[inline(never)]
     pub(crate) fn step_palette_fades(&mut self, sample_time: Option<Instant>, paint: &mut Painter) {
         let Some(fades) = self.palette_fades.as_deref_mut() else {
+            self.palette_active = false;
             return;
         };
-        if fades.active.is_empty() {
-            return;
+        if !fades.active.is_empty() {
+            fades.step(sample_time, paint);
         }
-        fades.step(sample_time, paint);
+        self.palette_active = !fades.active.is_empty();
     }
 
     pub(crate) const fn ambient_idle_timeout(&self) -> Duration {
@@ -1283,11 +1294,9 @@ impl AnimTable {
 
     /// Whether any registered animation wants a frame at `at`.
     pub(crate) fn wants_frame(&self, at: Option<Instant>) -> bool {
-        if self.has_palette_fades() {
-            return true;
-        }
+        // The palette flag is read last: an active entry answers first.
         if self.entries.is_empty() {
-            return false;
+            return self.palette_active;
         }
         let ambient_paused = self.is_ambient_paused(at);
         for entry in &self.entries {
@@ -1307,19 +1316,22 @@ impl AnimTable {
                 }
             }
         }
-        false
+        self.palette_active
     }
 
     /// Highest [`DemandClass`] demanded by currently active animations at `at`.
     pub(crate) fn pending_class(&self, at: Option<Instant>) -> DemandClass {
-        let mut class = if self.has_palette_fades() {
-            DemandClass::Decorative
-        } else {
-            DemandClass::None
+        let palette = |class: DemandClass| {
+            if self.palette_active {
+                class.max(DemandClass::Decorative)
+            } else {
+                class
+            }
         };
         if self.entries.is_empty() {
-            return class;
+            return palette(DemandClass::None);
         }
+        let mut class = DemandClass::None;
         let ambient_paused = self.is_ambient_paused(at);
         for entry in &self.entries {
             let active = match entry.kind {
@@ -1333,7 +1345,7 @@ impl AnimTable {
                 class = class.max(entry.activity.demand_class());
             }
         }
-        class
+        palette(class)
     }
 
     /// Next instant at which an animation needs a frame, given current time
@@ -1345,11 +1357,10 @@ impl AnimTable {
     /// - `None` when idle (all one-shots settled, all ambient entries paused
     ///   and at rest, or no entries registered).
     pub(crate) fn next_deadline(&self, now: Instant) -> Option<Instant> {
-        if self.has_palette_fades() {
-            return Some(now);
-        }
+        // Every entry's due instant is at least `now`, so an active palette
+        // fade's `Some(now)` is the earliest: read it after the loop.
         if self.entries.is_empty() {
-            return None;
+            return self.palette_active.then_some(now);
         }
         let ambient_paused = self.is_ambient_paused(Some(now));
         let mut earliest: Option<Instant> = None;
@@ -1382,6 +1393,9 @@ impl AnimTable {
                     None => d,
                 });
             }
+        }
+        if self.palette_active {
+            return Some(now);
         }
         earliest
     }
