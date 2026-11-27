@@ -154,30 +154,28 @@ impl Footprint for QuadRec {
                 == (QuadVariant::InsetShadow as u32) << flags::QUAD_VARIANT_SHIFT,
             "the full variant bit is an inset shadow's"
         );
-        const _: () = assert!(
-            flags::QUAD_FULL & flags::QUAD_GRADIENT != 0,
-            "a gradient draws full"
-        );
+        // The full bits a rect can carry: its variant field is 0, so these
+        // are all of `QUAD_FULL` it can have set (today the gradient bit).
+        const RECT_FULL: u32 = flags::QUAD_FULL & !flags::QUAD_VARIANT_MASK;
         let wide = || x1 - x0 >= Run::WIDE_SPAN && y1 - y0 >= Run::WIDE_SPAN;
-        // The common record first: a snapped flat rect with square corners
-        // is plain and slim, from the one mask test (its variant is 0 and
-        // it has no gradient), with no test of its own for the slim bit.
-        // Testing the slim bit first cost every record of a run about one
-        // instruction (core/paint_full, +1.39 %).
-        if self.flags & (flags::SNAP | flags::QUAD_VARIANT_MASK | flags::QUAD_GRADIENT)
-            == flags::SNAP
-            && self.radii == [0, 0]
-        {
-            return Run::SNAPPED_PLAIN | Run::SLIM | (u8::from(wide()) * Run::WIDE);
-        }
-        let slim = u8::from(self.flags & flags::QUAD_FULL == 0) * Run::SLIM;
+        // Not a snapped plain rect (rounded, or a shadow): one test, then the
+        // slim bit, and no float work.
         if self.flags & (flags::SNAP | flags::QUAD_VARIANT_MASK) != flags::SNAP
             || self.radii != [0, 0]
         {
-            return slim;
+            return u8::from(self.flags & flags::QUAD_FULL == 0) * Run::SLIM;
         }
-        // A snapped square gradient strip: plain, and full by its gradient.
-        Run::SNAPPED_PLAIN | (u8::from(wide()) * Run::WIDE)
+        // A snapped plain rect is slim unless it has a full bit. Tested as a
+        // return of its own, the flat one (a chart's bar, a table's cell)
+        // takes the slim bit as a constant: the slim bit's test made before
+        // the plain one cost every such record about one instruction
+        // (core/paint_full, +1.39 %), and so does a slim bit computed here
+        // and ORed in (+1.5 %).
+        if self.flags & RECT_FULL != 0 {
+            // A square gradient strip: plain, and full.
+            return Run::SNAPPED_PLAIN | (u8::from(wide()) * Run::WIDE);
+        }
+        Run::SNAPPED_PLAIN | Run::SLIM | (u8::from(wide()) * Run::WIDE)
     }
 }
 
@@ -448,14 +446,15 @@ mod tests {
         assert_eq!(flags_of(&line), 0);
     }
 
-    /// The plain-first [`QuadRec::run_flags`] classifies as the slim-first
-    /// formula it replaced: every combination of the flag bits a quad uses,
-    /// three gradient angles, zero and non-zero radii (-0 among them), on
-    /// wide, thin, unordered, empty and NaN rects, with the bounds the
-    /// recorder passes and with the raw rect. A plain-first test that leaves
-    /// the gradient bit out of its mask (planted) is told apart.
+    /// [`QuadRec::run_flags`], which tests the plain class before the slim
+    /// bit, classifies as the slim-first formula it replaced: every
+    /// combination of the flag bits a quad uses (all of `QUAD_FULL` among
+    /// them), three gradient angles, zero and non-zero radii (-0 among
+    /// them), on wide, thin, unordered, empty and NaN rects, with the bounds
+    /// the recorder passes and with the raw rect. A plain-first formula that
+    /// takes every snapped plain rect as slim (planted) is told apart.
     #[test]
-    fn plain_first_run_flags_match_the_slim_first_formula() {
+    fn run_flags_match_the_slim_first_formula() {
         fn slim_first(quad: &QuadRec, [x0, y0, x1, y1]: [f32; 4]) -> u8 {
             let slim = u8::from(quad.flags & flags::QUAD_FULL == 0) * Run::SLIM;
             if quad.flags & (flags::SNAP | flags::QUAD_VARIANT_MASK) != flags::SNAP
@@ -487,6 +486,12 @@ mod tests {
             flags::QUAD_GRADIENT,
             flags::QUAD_INSET_MIRROR,
         ];
+        let all = bits.iter().fold(0, |word, &bit| word | bit);
+        assert_eq!(
+            all & flags::QUAD_FULL,
+            flags::QUAD_FULL,
+            "every full bit is tried"
+        );
         let angles = [
             0,
             1 << flags::QUAD_GRADIENT_ANGLE_SHIFT,
