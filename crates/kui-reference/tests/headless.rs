@@ -206,9 +206,24 @@ fn after_a_scheme_switch_the_ground_shows_the_new_scheme_s_background() {
     );
 
     // The reference screen: the old ground shows widely before the switch
-    // and nowhere after it; the window's corner shows the new one.
+    // and nowhere after it; the window's corner shows the new one. The
+    // ground is each pixel whose 3x3 block shows the old ground: a dithered
+    // gradient face keeps its own tokens, and passes through the ground's
+    // colour a pixel at a time.
     let (mut screen, themes) = app_window(Reference::new);
-    let grounded = pixels(&screen).iter().filter(|&&p| p == dark).count();
+    let before = pixels(&screen);
+    let grounded = before.iter().filter(|&&p| p == dark).count();
+    let width = PIXELS_1X.viewport.width as usize;
+    let height = before.len() / width;
+    let ground: Vec<usize> = (0..before.len())
+        .filter(|&at| {
+            let (x, y) = (at % width, at / width);
+            (x.saturating_sub(1)..=(x + 1).min(width - 1)).all(|x| {
+                (y.saturating_sub(1)..=(y + 1).min(height - 1))
+                    .all(|y| before[y * width + x] == dark)
+            })
+        })
+        .collect();
     // 237,499 of the 1,024,000 at this commit: the gaps between the panels.
     assert!(
         grounded > 200_000,
@@ -216,8 +231,13 @@ fn after_a_scheme_switch_the_ground_shows_the_new_scheme_s_background() {
     );
     switch_to_light(&mut screen, themes);
     let after = pixels(&screen);
-    let kept = after.iter().filter(|&&p| p == dark).count();
-    assert_eq!(kept, 0, "no pixel keeps the old ground (of {grounded})");
+    let kept = ground.iter().filter(|&&at| after[at] == dark).count();
+    assert_eq!(
+        kept,
+        0,
+        "no pixel keeps the old ground (of {} ground pixels)",
+        ground.len()
+    );
     assert_eq!(after[0], light, "the window's corner shows the new ground");
 }
 
