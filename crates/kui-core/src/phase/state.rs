@@ -132,8 +132,13 @@ tracked! {
 ///
 /// Each field gets a [`Lens`](crate::phase::Lens): an associated `const fn`
 /// named as the field, taking the state's handle. It reads and writes its
-/// field; two calls give equal lenses, so a view's props that hold one
-/// still compare, and the lenses of two fields differ:
+/// field; two calls give equal lenses, from any crate and in any build, so a
+/// view's props that hold one still compare, and the lenses of two fields
+/// differ. The field's name is taken on the state: a method of that name
+/// must be renamed, and a trait function of that name is called through its
+/// trait (`Default::default()`). A field's attributes are repeated on its
+/// lens, so its docs and its `cfg` carry over; an attribute only a field
+/// takes (a derive's helper) does not compile there.
 ///
 /// ```
 /// use kui_core::cells::Local;
@@ -233,7 +238,10 @@ macro_rules! state {
         };
 
         // One lens per field, as visible as the field. Its two `fn`s are
-        // items, not closures: one address each, so two calls compare equal.
+        // items, not closures, and never inlined: an optimised build would
+        // otherwise copy a `fn` this small into each codegen unit and crate
+        // that takes its address, and two calls would compare unequal. They
+        // run only through the lens's pointers, so nothing inlined loses.
         #[allow(dead_code, reason = "a state need not name every field's lens")]
         #[allow(
             clippy::self_named_constructors,
@@ -251,9 +259,11 @@ macro_rules! state {
                 $field_vis const fn $field(
                     id: $crate::phase::StateId<Self>,
                 ) -> $crate::phase::Lens<Self, $ty> {
+                    #[inline(never)]
                     fn get(state: &$name) -> &$ty {
                         &state.$field
                     }
+                    #[inline(never)]
                     fn get_mut(state: &mut $name) -> &mut $ty {
                         &mut state.$field
                     }
@@ -675,6 +685,46 @@ mod tests {
             rows: Local<u32>,
             note: Untracked<String>,
         }
+    }
+
+    crate::state! {
+        struct Pair {
+            a: Local<u32>,
+            b: Local<u32>,
+        }
+    }
+
+    fn get_a(pair: &Pair) -> &Local<u32> {
+        &pair.a
+    }
+
+    fn mut_a(pair: &mut Pair) -> &mut Local<u32> {
+        &mut pair.a
+    }
+
+    fn mut_b(pair: &mut Pair) -> &mut Local<u32> {
+        &mut pair.b
+    }
+
+    /// Two lenses that differ only in the write `fn` differ: equality
+    /// compares both `fn`s, not the read alone.
+    #[test]
+    fn lenses_differ_by_their_write_fn() {
+        let mut phases = Phases::new(Config::default(), || {}, ());
+        let st = phases.lease().insert_state(|cx| Pair {
+            a: cx.local(0),
+            b: cx.local(0),
+        });
+        assert_eq!(Lens::new(st, get_a, mut_a), Lens::new(st, get_a, mut_a));
+        assert_ne!(Lens::new(st, get_a, mut_a), Lens::new(st, get_a, mut_b));
+    }
+
+    /// A lens is its handle and its two `fn`s, nothing more, in debug and
+    /// release alike.
+    #[test]
+    fn a_lens_is_a_handle_and_two_fns() {
+        type Parts = (StateId<Pair>, fn(&Pair) -> &u32, fn(&mut Pair) -> &mut u32);
+        assert_eq!(size_of::<Lens<Pair, u32>>(), size_of::<Parts>());
     }
 
     /// An untracked field is written through its state and read with a
