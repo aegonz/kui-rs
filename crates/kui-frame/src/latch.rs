@@ -4,6 +4,8 @@
 
 use std::time::{Duration, Instant};
 
+use crate::sorted_window::SortedWindow;
+
 /// The period the reference budgets were written at (120 Hz); see [`StageBudgets::for_period`].
 pub const REFERENCE_PERIOD: Duration = Duration::from_nanos(8_333_333);
 
@@ -148,87 +150,6 @@ fn scale_transition(budget: Duration, period: Duration, m: Duration) -> Duration
     linear.min(Duration::from_nanos(
         u64::try_from(bounded).unwrap_or(u64::MAX),
     ))
-}
-
-/// Fixed-capacity sliding window of `u64` samples that maintains sorted order
-/// incrementally (O(1) when full and the incoming sample equals the evicted
-/// one; O(log N + N) binary search + single shift otherwise) so order
-/// statistics (`p95`, median) read in O(1) with zero heap allocation and no
-/// full-window stack copy or re-sort.
-#[derive(Clone, Debug)]
-pub(crate) struct SortedWindow<const N: usize> {
-    ring: [u64; N],
-    sorted: [u64; N],
-    len: usize,
-    next: usize,
-}
-
-impl<const N: usize> SortedWindow<N> {
-    pub(crate) const fn new() -> Self {
-        Self {
-            ring: [0; N],
-            sorted: [0; N],
-            len: 0,
-            next: 0,
-        }
-    }
-
-    pub(crate) const fn clear(&mut self) {
-        self.len = 0;
-        self.next = 0;
-    }
-
-    pub(crate) const fn len(&self) -> usize {
-        self.len
-    }
-
-    /// Push `value`, evicting the oldest sample when full. Returns `true` if
-    /// the sorted multiset changed, or `false` when full and `value` equaled
-    /// the evicted sample.
-    #[inline]
-    pub(crate) fn push(&mut self, value: u64) -> bool {
-        if self.len == N {
-            let evicted = self.ring[self.next];
-            self.ring[self.next] = value;
-            self.next = (self.next + 1) % N;
-            if value == evicted {
-                return false;
-            }
-            let old_idx = self.sorted.partition_point(|&x| x < evicted);
-            debug_assert!(old_idx < N && self.sorted[old_idx] == evicted);
-            if value > evicted {
-                let rel = self.sorted[old_idx + 1..].partition_point(|&x| x < value);
-                let dst = old_idx + rel;
-                if dst > old_idx {
-                    self.sorted.copy_within((old_idx + 1)..=dst, old_idx);
-                }
-                self.sorted[dst] = value;
-            } else {
-                let dst = self.sorted[..old_idx].partition_point(|&x| x < value);
-                if dst < old_idx {
-                    self.sorted.copy_within(dst..old_idx, dst + 1);
-                }
-                self.sorted[dst] = value;
-            }
-            true
-        } else {
-            self.ring[self.next] = value;
-            self.next = (self.next + 1) % N;
-            let pos = self.sorted[..self.len].partition_point(|&x| x < value);
-            if pos < self.len {
-                self.sorted.copy_within(pos..self.len, pos + 1);
-            }
-            self.sorted[pos] = value;
-            self.len += 1;
-            true
-        }
-    }
-
-    /// The `index`-th smallest sample (`0 <= index < self.len()`).
-    #[inline]
-    pub(crate) const fn nth(&self, index: usize) -> u64 {
-        self.sorted[index]
-    }
 }
 
 /// Windowed p95 of the serial stage cost u+r+g (h and a are reserved, not

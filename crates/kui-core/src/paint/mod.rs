@@ -1503,7 +1503,8 @@ impl Painter {
     }
 }
 
-/// Byte-equal comparison of two equal-length `Block` slices.
+/// Whether two `Block` slices hold the same bytes (false when their
+/// lengths differ).
 ///
 /// Small widget chrome segments (`< 16` blocks) stay inline as a 1-block loop
 /// so differing segments exit on their first changed block with zero call
@@ -1512,20 +1513,21 @@ impl Painter {
 #[allow(clippy::inline_always)]
 #[inline(always)]
 fn blocks_equal(a: &[Block], b: &[Block]) -> bool {
-    debug_assert_eq!(a.len(), b.len());
     if a.len() >= 16 {
         return blocks_equal_simd(a, b);
     }
     a == b
 }
 
-/// 64-byte (four-block) XOR-OR SIMD comparison for larger segments (`>= 16`
-/// blocks), auto-vectorized into aligned 128-bit SIMD comparisons (~5
-/// instructions per 16-byte block on Apple Silicon) without out-of-line `bcmp`
-/// alignment overhead.
+/// [`blocks_equal`] for larger segments (`>= 16` blocks): four blocks (64
+/// bytes) at a time, XORed and ORed lane-wise, with no early exit inside a
+/// chunk, so the compiler can keep each chunk in vector registers; no
+/// out-of-line `bcmp` call. False when the lengths differ.
 #[inline(never)]
 fn blocks_equal_simd(a: &[Block], b: &[Block]) -> bool {
-    debug_assert_eq!(a.len(), b.len());
+    if a.len() != b.len() {
+        return false;
+    }
     let mut ac = a.chunks_exact(4);
     let mut bc = b.chunks_exact(4);
     for (ax, bx) in (&mut ac).zip(&mut bc) {
@@ -1643,24 +1645,47 @@ mod palette_dedup_tests {
 
     #[test]
     fn blocks_equal_matches_exact_bytes_across_small_and_large_segments() {
-        for len in [0_usize, 1, 3, 7, 15, 16, 17, 32, 64] {
+        // Every length across the inline/out-of-line split and the 4-block
+        // chunks' remainders, a bit flipped at every position and lane (so
+        // every block of a chunk, not only its first and last).
+        for len in (0_usize..=40).chain([63, 64, 65]) {
             let a: Vec<Block> = (0..len)
                 .map(|i| Block([i as u32, i as u32 ^ 0x5a5a, 0xdead_beef, !i as u32]))
                 .collect();
             let mut b = a.clone();
             assert!(blocks_equal(&a, &b), "len={len} equal");
-            for pos in [0, len / 2, len.saturating_sub(1)] {
-                if pos < len {
-                    for lane in 0..4 {
-                        b[pos].0[lane] ^= 1;
+            assert!(blocks_equal_simd(&a, &b), "len={len} equal (simd)");
+            for pos in 0..len {
+                for lane in 0..4 {
+                    for bit in [0, 31] {
+                        b[pos].0[lane] ^= 1 << bit;
                         assert!(
                             !blocks_equal(&a, &b),
-                            "len={len} pos={pos} lane={lane} must differ"
+                            "len={len} pos={pos} lane={lane} bit={bit} must differ"
                         );
-                        b[pos].0[lane] ^= 1;
+                        assert!(!blocks_equal_simd(&a, &b), "len={len} pos={pos} (simd)");
+                        b[pos].0[lane] ^= 1 << bit;
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn blocks_equal_is_false_for_unequal_lengths() {
+        let long: Vec<Block> = (0..40_u32).map(|i| Block([i; 4])).collect();
+        for (la, lb) in [
+            (20, 16),
+            (16, 20),
+            (24, 16),
+            (40, 36),
+            (17, 3),
+            (3, 17),
+            (0, 16),
+        ] {
+            let (a, b) = (&long[..la], &long[..lb]);
+            assert!(!blocks_equal(a, b), "{la} against {lb}");
+            assert!(!blocks_equal_simd(a, b), "{la} against {lb} (simd)");
         }
     }
 }

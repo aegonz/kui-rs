@@ -321,13 +321,7 @@ impl Num {
                 } else {
                     Sign::None
                 };
-                format_scaled(
-                    u128::from(v.unsigned_abs()),
-                    0,
-                    sign,
-                    self.grouped,
-                    self.percent,
-                )
+                format_scaled_u64(v.unsigned_abs(), 0, sign, self.grouped, self.percent)
             }
             Kind::Uint(v) => {
                 let sign = if self.plus && v != 0 {
@@ -335,7 +329,7 @@ impl Num {
                 } else {
                     Sign::None
                 };
-                format_scaled(u128::from(v), 0, sign, self.grouped, self.percent)
+                format_scaled_u64(v, 0, sign, self.grouped, self.percent)
             }
             Kind::Float { value, decimals } => {
                 if !value.is_finite() {
@@ -349,15 +343,31 @@ impl Num {
                 if !scaled_f.is_finite() || scaled_f >= 1e24 {
                     return placeholder();
                 }
-                let scaled = scaled_f as u128;
-                let sign = if neg && scaled != 0 {
-                    Sign::Minus
-                } else if self.plus && scaled != 0 {
-                    Sign::Plus
-                } else {
-                    Sign::None
+                let sign = |nonzero: bool| {
+                    if neg && nonzero {
+                        Sign::Minus
+                    } else if self.plus && nonzero {
+                        Sign::Plus
+                    } else {
+                        Sign::None
+                    }
                 };
-                format_scaled(scaled, decimals, sign, self.grouped, self.percent)
+                // `scaled_f` is a whole number in `0..1e24`. Below 2^64 it
+                // converts to `u64` in one instruction; only above does it
+                // pay the `u128` conversion (a library call on aarch64).
+                if scaled_f < TWO_POW_64 {
+                    let scaled = scaled_f as u64;
+                    format_scaled_u64(
+                        scaled,
+                        decimals,
+                        sign(scaled != 0),
+                        self.grouped,
+                        self.percent,
+                    )
+                } else {
+                    let scaled = scaled_f as u128;
+                    format_scaled_u128(scaled, decimals, sign(true), self.grouped, self.percent)
+                }
             }
         }
     }
@@ -379,23 +389,14 @@ const fn placeholder() -> NumBuf {
     NumBuf { bytes, len: 2 }
 }
 
-/// Format `scaled = |value| * 10^decimals` into a [`NumBuf`] without
-/// allocating.
-///
-/// Uses a `u64` two-digit-table fast path whenever `scaled <= u64::MAX` (all
-/// practical values) so aarch64 avoids per-digit `u128` division libcalls,
-/// keeping `u128` as a cold fallback for values above `u64::MAX`.
-#[inline]
-fn format_scaled(scaled: u128, decimals: u8, sign: Sign, grouped: bool, percent: bool) -> NumBuf {
-    if let Ok(v) = u64::try_from(scaled) {
-        format_scaled_u64(v, decimals, sign, grouped, percent)
-    } else {
-        format_scaled_u128(scaled, decimals, sign, grouped, percent)
-    }
-}
+/// 2^64: the first `f64` a `u64` does not hold.
+const TWO_POW_64: f64 = 18_446_744_073_709_551_616.0;
 
-/// Fast `u64` path for [`format_scaled`] emitting two digits per step from
-/// [`TWO_DIGITS`] (and three digits per comma group when `grouped`).
+/// Format `scaled = |value| * 10^decimals` into a [`NumBuf`] without
+/// allocating: the path for every `scaled` a `u64` holds (all practical
+/// values), emitting two digits per step from [`TWO_DIGITS`] (and three
+/// digits per comma group when `grouped`), so aarch64 pays no per-digit
+/// `u128` division library call. [`format_scaled_u128`] takes the rest.
 fn format_scaled_u64(
     scaled: u64,
     decimals: u8,
@@ -504,7 +505,8 @@ fn format_scaled_u64(
     }
 }
 
-/// Cold `u128` fallback for [`format_scaled`] when `scaled > u64::MAX`.
+/// Cold `u128` fallback of [`format_scaled_u64`] for `scaled > u64::MAX`,
+/// one digit per step (the tests' reference too).
 #[cold]
 #[inline(never)]
 fn format_scaled_u128(
@@ -701,9 +703,6 @@ mod tests {
                                 fast.as_str(),
                                 reference.as_str()
                             );
-                            let dispatched =
-                                format_scaled(u128::from(v), decimals, sign, grouped, percent);
-                            assert_eq!(dispatched.as_bytes(), reference.as_bytes());
                         }
                     }
                 }
@@ -732,17 +731,74 @@ mod tests {
         // > u64::MAX boundary takes the cold u128 fallback and formats cleanly.
         let just_over = u128::from(u64::MAX) + 1;
         assert_eq!(
-            format_scaled(just_over, 0, Sign::None, false, false).as_str(),
+            format_scaled_u128(just_over, 0, Sign::None, false, false).as_str(),
             "18446744073709551616"
         );
         assert_eq!(
-            format_scaled(just_over, 2, Sign::Minus, true, true).as_str(),
+            format_scaled_u128(just_over, 2, Sign::Minus, true, true).as_str(),
             "-184,467,440,737,095,516.16%"
         );
         let huge = 999_999_999_999_999_999_999_999_u128;
         assert_eq!(
-            format_scaled(huge, 4, Sign::Plus, true, false).as_str(),
+            format_scaled_u128(huge, 4, Sign::Plus, true, false).as_str(),
             "+99,999,999,999,999,999,999.9999"
         );
+    }
+
+    /// The float path's split at 2^64: the largest `f64` below it takes the
+    /// `u64` path, 2^64 itself and above take `u128`, and both agree with
+    /// the reference.
+    #[test]
+    fn the_float_path_splits_at_two_to_the_64() {
+        let below = f64::from_bits(TWO_POW_64.to_bits() - 1);
+        assert_eq!(
+            Num::fixed(below, 0).format().as_str(),
+            "18446744073709549568"
+        );
+        assert_eq!(
+            Num::fixed(TWO_POW_64, 0).format().as_str(),
+            "18446744073709551616"
+        );
+        assert_eq!(
+            Num::fixed(-TWO_POW_64, 0).grouped().format().as_str(),
+            "-18,446,744,073,709,551,616"
+        );
+        assert_eq!(
+            Num::signed(TWO_POW_64 / 100.0, 2).format().as_str(),
+            "+184467440737095516.16"
+        );
+        assert_eq!(Num::int(i64::MIN).format().as_str(), "-9223372036854775808");
+        assert_eq!(
+            Num::uint(u64::MAX).grouped().format().as_str(),
+            "18,446,744,073,709,551,615"
+        );
+    }
+
+    /// A seeded sweep of the `u64` path against the `u128` reference: 100k
+    /// values from an LCG, each shifted right by 0 to 63 bits so every digit
+    /// count comes up, under options drawn from the same stream.
+    #[test]
+    fn u64_fast_path_matches_u128_reference_on_a_seeded_sweep() {
+        let mut state = 0x853c_49e6_748f_ea9b_u64;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            state
+        };
+        for i in 0..100_000_u64 {
+            let v = next() >> (i % 64);
+            let opts = next() >> 32;
+            let decimals = (opts % u64::from(MAX_DECIMALS + 1)) as u8;
+            let sign = [Sign::None, Sign::Minus, Sign::Plus][((opts >> 8) % 3) as usize];
+            let (grouped, percent) = (opts >> 12 & 1 == 1, opts >> 13 & 1 == 1);
+            let fast = format_scaled_u64(v, decimals, sign, grouped, percent);
+            let reference = format_scaled_u128(u128::from(v), decimals, sign, grouped, percent);
+            assert_eq!(
+                fast.as_bytes(),
+                reference.as_bytes(),
+                "v={v} decimals={decimals} grouped={grouped} percent={percent}"
+            );
+        }
     }
 }

@@ -75,6 +75,7 @@ pub mod qos;
 mod reserve;
 mod scheduler;
 mod slot;
+mod sorted_window;
 mod sync;
 pub mod timings;
 pub mod vsync;
@@ -127,6 +128,7 @@ pub use scheduler::{
     COVERED_INGEST_PERIOD, Decision, FrameScheduler, InputRule, LatchPoint, PacedFrame, Presented,
     Produce, SchedulerConfig, SchedulerEvent, WaitCause,
 };
+pub use sorted_window::SortedWindow;
 pub use vsync::{DeadlineGrid, LinkSink, LinkTick, VsyncKind, VsyncSource};
 #[cfg(feature = "testing")]
 pub use vsync::{LinkScript, ScriptedLink};
