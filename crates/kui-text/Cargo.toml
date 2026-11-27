@@ -23,7 +23,7 @@ testing = []
 # `testing::wait_for_numeric_worker`. Only dev-dependencies turn it on, so
 # a bench that needs `testing` for the bundled face (kui-render-bench)
 # measures the product's hot path, with no counter in it (batch 35 S1).
-counters = []
+counters = ["testing"]
 
 [dependencies]
 kui-types.workspace = true

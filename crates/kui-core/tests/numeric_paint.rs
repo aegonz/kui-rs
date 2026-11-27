@@ -42,12 +42,12 @@ fn tuffy_library() -> Arc<FontLibrary> {
     }))
 }
 
-/// Drain `phases` (built on [`plex_library`]) until `style`'s table lands,
-/// on the load-proof worker wait (batch 35).
-fn wait_for_numeric_table(phases: &mut Phases, style: StyleId) {
+/// Drain `phases`, built on `library`, until `style`'s table lands, on the
+/// load-proof worker wait (batch 35).
+fn wait_for_numeric_table(library: &FontLibrary, phases: &mut Phases, style: StyleId) {
     let engine = phases.text_mut().expect("window has text");
     kui_text::testing::wait_for_numeric_worker(
-        &plex_library(),
+        library,
         || {
             engine.drain_numeric();
             engine.numeric(style).map(|_| ())
@@ -216,7 +216,7 @@ fn assert_numeric_matches_text_at(scale: f32, style: StyleId, styles: &DeclaredS
         (),
     );
     num_phases.set_viewport(800, 400, scale);
-    wait_for_numeric_table(&mut num_phases, style);
+    wait_for_numeric_table(&plex_library(), &mut num_phases, style);
     let num_root = num_phases.root();
     let num_leaf = num_phases
         .lease()
@@ -376,7 +376,7 @@ fn one_x_numeric_snaps_digit_pitch_and_uses_single_bin_per_digit() {
         (),
     );
     phases.set_viewport(800, 400, 1.0);
-    wait_for_numeric_table(&mut phases, style);
+    wait_for_numeric_table(&plex_library(), &mut phases, style);
     let root = phases.root();
     let leaf = phases
         .lease()
@@ -466,7 +466,7 @@ fn ticking_prices_shape_nothing_keep_stable_bounds_and_cut_off_equals() {
         (),
     );
     phases.set_viewport(800, 400, 2.0);
-    wait_for_numeric_table(&mut phases, style);
+    wait_for_numeric_table(&plex_library(), &mut phases, style);
     let root = phases.root();
     let leaf = phases
         .lease()
@@ -593,7 +593,7 @@ fn numeric_bounds_contain_every_rasterized_pixel_across_styles_and_scales() {
                 (),
             );
             phases.set_viewport(800, 400, scale);
-            wait_for_numeric_table(&mut phases, style);
+            wait_for_numeric_table(&plex_library(), &mut phases, style);
             let root = phases.root();
             let leaf = phases
                 .lease()
@@ -679,7 +679,7 @@ fn numeric_alignment_and_nonroot_offset_anchor_on_whole_device_pixels() {
                 (),
             );
             num_phases.set_viewport(800, 400, 2.0);
-            wait_for_numeric_table(&mut num_phases, style);
+            wait_for_numeric_table(&plex_library(), &mut num_phases, style);
             let root = num_phases.root();
             let holder = num_phases
                 .lease()
@@ -840,7 +840,7 @@ fn numeric_fallbacks_shape_unbounded_for_non_numeric_and_morx_faces() {
             (),
         );
         phases.set_viewport(400, 200, 2.0);
-        wait_for_numeric_table(&mut phases, tuffy_num);
+        wait_for_numeric_table(&tuffy_library(), &mut phases, tuffy_num);
         assert_eq!(
             phases.text().unwrap().numeric(tuffy_num).unwrap().accepted,
             0,
@@ -891,7 +891,7 @@ fn numeric_wrapping_rejected_byte_blank_and_unmeasured_behave_cleanly() {
         (),
     );
     phases.set_viewport(400, 200, 2.0);
-    wait_for_numeric_table(&mut phases, good_numeric);
+    wait_for_numeric_table(&plex_library(), &mut phases, good_numeric);
     let root = phases.root();
     let wrapping_leaf = phases
         .lease()
@@ -984,7 +984,7 @@ fn f398_numeric_scale_two_to_one_to_two_rekeys_same_frame_with_zero_shapes() {
         (),
     );
     phases.set_viewport(800, 400, 2.0);
-    wait_for_numeric_table(&mut phases, style);
+    wait_for_numeric_table(&plex_library(), &mut phases, style);
     let root = phases.root();
     let leaf = phases
         .lease()
@@ -1105,7 +1105,7 @@ fn memo_num_buf_backdates_sub_precision_ticks() {
         (),
     );
     phases.set_viewport(400, 200, 2.0);
-    wait_for_numeric_table(&mut phases, style);
+    wait_for_numeric_table(&plex_library(), &mut phases, style);
     let st = {
         let mut lease = phases.lease();
         let st = lease.insert_state(|cx| MemoPriceState {

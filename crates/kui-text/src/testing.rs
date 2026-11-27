@@ -47,11 +47,13 @@ pub fn hold_numeric_proof(library: &FontLibrary, barrier: Option<Arc<Barrier>>) 
 /// and starts the proof budget (about 2 minutes) only once the worker has
 /// begun proving, so a `QOS_CLASS_UTILITY` worker starved by build load
 /// never fails a test by wall clock (F-419, batch 35). It panics at once,
-/// with `what`, if the worker thread has died.
+/// with `what`, if the worker thread died before it began proving; a worker
+/// that dies mid-proof is caught by the proof budget instead.
 ///
 /// # Panics
 ///
-/// When the worker died, or did not publish within the budget.
+/// When the worker died before proving, or did not publish within the
+/// budget.
 #[cfg(feature = "counters")]
 pub fn wait_for_numeric_worker<T>(
     library: &FontLibrary,

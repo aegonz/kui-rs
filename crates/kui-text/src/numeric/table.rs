@@ -449,17 +449,21 @@ impl NumericTables {
         if !self.store.request(fonts, face, spec) {
             return false;
         }
+        // A spec declared before changes nothing: say so, so the engine's
+        // declared generation (and the window's late-prewarm re-measure)
+        // moves only for a new spec.
+        if self.declared.iter().any(|(known, _)| *known == spec) {
+            return false;
+        }
         let key = NumericKey::of(fonts, face, spec.style);
         let key_known = self.declared.iter().any(|(_, known)| *known == key);
-        if !self.declared.iter().any(|(known, _)| *known == spec) {
-            self.declared.push((spec, key));
-            if !key_known {
-                self.unique_keys += 1;
-                // Room for every declared key's table, so the frame a table
-                // lands on allocates nothing.
-                self.tables
-                    .reserve(self.unique_keys.saturating_sub(self.tables.len()));
-            }
+        self.declared.push((spec, key));
+        if !key_known {
+            self.unique_keys += 1;
+            // Room for every declared key's table, so the frame a table
+            // lands on allocates nothing.
+            self.tables
+                .reserve(self.unique_keys.saturating_sub(self.tables.len()));
         }
         // A face another engine had proved landed before this declaration:
         // the next drain reads the whole board again.
