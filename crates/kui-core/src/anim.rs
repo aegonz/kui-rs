@@ -2521,12 +2521,14 @@ impl AnimTable {
         channel: u16,
         activity: Activity,
         fallback: (f32, f32),
-        shot: impl FnOnce((f32, f32)) -> PendingShot,
+        make_shot: impl FnOnce((f32, f32)) -> PendingShot,
     ) {
         let snap = self.effective_mode == MotionMode::Off || self.occluded;
         let live = self.find(node, channel).map(|idx| self.entries[idx].kind);
         let (start, slot) = match live {
-            Some(AnimKind::Pending { shot, slot, .. }) => (shot.at_start(), slot),
+            Some(AnimKind::Pending {
+                shot: staged, slot, ..
+            }) => (staged.at_start(), slot),
             Some(AnimKind::OneShot { value }) => {
                 (fallback, self.push_staged(node, channel, Some(value)))
             }
@@ -2539,7 +2541,7 @@ impl AnimTable {
             channel,
             activity,
             AnimKind::Pending {
-                shot: shot(start),
+                shot: make_shot(start),
                 slot,
                 snap,
             },
@@ -2963,10 +2965,16 @@ impl AnimTable {
 
         let loop_due =
             self.any_loop_needs_initial || self.next_loop_due.is_some_and(|due| now >= due);
-        if !loop_due {
-            return;
+        if loop_due {
+            self.step_due_loops(now, scale, &mut mark_props);
         }
+    }
 
+    /// The due-loop walk of [`Self::prepare_props`] (review S2): mark and
+    /// re-solve the visible loops that are due at `now`, keep the due time of
+    /// the rest, and store the earliest as the next loop wake.
+    #[inline]
+    fn step_due_loops(&mut self, now: Instant, scale: f32, mark_props: &mut impl FnMut(NodeId)) {
         let mut earliest: Option<Instant> = None;
         for entry in &mut self.entries {
             if let AnimKind::Ambient {
