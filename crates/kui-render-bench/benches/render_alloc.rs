@@ -1,7 +1,10 @@
 //! The renderer's allocation rows for `cargo perfcheck`:
 //! `render/quads_{static,tick,churn}/{1k,145k}/<backend>/{own,wgpu}`
 //! (snapped flat quads; churn: 1 % of the segments change size class a
-//! frame, their draw list patched in place),
+//! frame, their draw list patched in place) and
+//! `render/quads_class_flip/145k/<backend>/{own,wgpu}` (a gradient roaming
+//! over the 145,000 flat quads, a class flip each way a frame: the quad
+//! split turns a draw full in place),
 //! `render/rrect_dense/<backend>/{own,wgpu}` (145,000 rounded quads) and
 //! `render/lines_grid/<backend>/{own,wgpu}` (50,000 chart-grid lines),
 //! both ticking: 100 single-record rewrites a frame, and the same two
@@ -287,6 +290,18 @@ fn render_alloc(c: &mut Criterion) {
                 row(&mut group, &id, grid, phase, region, Drawn::Whole);
             }
         }
+    }
+    let (size, grid) = sizes[1];
+    for (region, name) in REGIONS {
+        let id = format!("quads_class_flip/{}/{BACKEND}/{name}", size.name());
+        row(
+            &mut group,
+            &id,
+            grid,
+            Phase::ClassFlip,
+            region,
+            Drawn::Whole,
+        );
     }
     let ticking: [(&str, MakeGrid); 2] = [
         ("rrect_dense", || {

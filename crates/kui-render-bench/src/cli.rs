@@ -232,6 +232,12 @@ struct RunArgs {
     /// Refused: this binary is headless only.
     #[arg(long, hide = true)]
     window: bool,
+    /// Bench only, for the `quad_mix` scenes: the grid scenes draw with the
+    /// quad split at this threshold (0: every slim block between full ones
+    /// drawn on its own; 4294967295: none, the bucket drawn full). Unset,
+    /// at `kui_render::SLIM_MIN`. Not on the product path.
+    #[arg(long, hide = true, value_name = "K")]
+    quad_slim_min: Option<u32>,
 }
 
 fn parse_size(text: &str) -> Result<(u32, u32), String> {
@@ -309,6 +315,7 @@ fn targets(args: &RunArgs) -> (OpenCx, Targets) {
         OpenCx {
             retained: spec(args.retained),
             drawable: spec(drawable),
+            quad_slim_min: args.quad_slim_min,
         },
         Targets {
             format,
