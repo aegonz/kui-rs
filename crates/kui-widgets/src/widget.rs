@@ -237,9 +237,16 @@ impl<C: Component> AppRoot<C> {
     /// A root that shows `component` on the deck, under `themes`' root
     /// scope ([`crate::Themes::look`]).
     pub const fn new(themes: Themes, component: C) -> Self {
+        Self::with_look(component, themes.look())
+    }
+
+    /// A root on `look`, bound as [`Root::with_look`] binds one: the opt-out
+    /// bit an unapplied [`Look::unmuted`] carries is stripped, so the root
+    /// holds normalized mute bits only.
+    const fn with_look(component: C, look: Look) -> Self {
         Self {
             component,
-            look: themes.look(),
+            look: look.apply_outer_mute(Mute::NONE),
         }
     }
 
@@ -279,5 +286,54 @@ impl<C: Component> Body for AppRoot<C> {
             );
         }
         window.constrain(size)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use kui_core::phase::{Rd, lane};
+
+    use super::{AppRoot, Component, Root};
+    use crate::Ui;
+    use crate::look::{Look, Mute};
+
+    #[derive(PartialEq)]
+    struct Blank;
+
+    impl Component for Blank {
+        fn view(&self, _rd: &Rd<'_, lane::Build>, _ui: &mut Ui<'_>) {}
+    }
+
+    /// `AppRoot` binds its look as `Root::with_look` does (F-407): the
+    /// opt-out bit of an unapplied `Look::unmuted` is stripped, so the
+    /// root's look is the plain one and later compares equal to it.
+    #[test]
+    fn app_root_strips_the_outer_mute_as_root_does() {
+        let base = Look::BARE;
+        assert_ne!(base.unmuted(), base, "unmuted carries the opt-out bit");
+        // `Look`'s Debug shows the public mute bits only, so a failure here
+        // prints two equal-looking looks: the hidden opt-out bit differs.
+        assert_eq!(
+            AppRoot::with_look(Blank, base.unmuted()).look(),
+            base,
+            "the opt-out bit is stripped"
+        );
+        assert_eq!(
+            AppRoot::with_look(Blank, base.unmuted().mute(Mute::EFFECTS)).look(),
+            base.mute(Mute::EFFECTS),
+            "the opt-out bit is stripped and the local mutes stay"
+        );
+        for look in [
+            base,
+            base.unmuted(),
+            base.unmuted().mute(Mute::MOTION),
+            base.mute(Mute::ALL),
+        ] {
+            assert_eq!(
+                AppRoot::with_look(Blank, look).look(),
+                Root::with_look(Blank, look).look(),
+                "AppRoot and Root bind the same look"
+            );
+        }
     }
 }
