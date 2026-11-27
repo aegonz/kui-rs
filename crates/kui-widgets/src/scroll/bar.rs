@@ -6,11 +6,12 @@
 //! `ScrollFrame`, so neither tracks nor thumbs scroll or clip with the port's
 //! content.
 //!
-//! `Paint` reads only `ScrollState::extent` and `ScrollMetrics` (never
-//! `offset`), drawing tracks on `origin_row` and each thumb at the start of its
-//! track inside its own `RowKind::Affine` group. `Props` moves each active
-//! thumb via a single `RowWrite`, so steady scroll frames run zero Paint and
-//! upload zero record bytes.
+//! `Paint` reads only `ScrollState`'s `placed` (the extent and the scale it
+//! was placed at) and `ScrollMetrics` (never `stored_offset`), drawing tracks
+//! on `origin_row` and each thumb at the start of its track inside its own
+//! `RowKind::Affine` group. `Props` moves each active thumb via a single
+//! `RowWrite`, so steady scroll frames run zero Paint and upload zero record
+//! bytes.
 
 use kui_core::layout::Size;
 use kui_core::node::{MountSpec, NodeFlags, RecordReserve, SegmentSpec};

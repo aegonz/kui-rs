@@ -2349,3 +2349,19 @@ fn button_and_toggle_numeric_at_1x_match_fresh_after_table_lands() {
     step_frame(&mut fresh, &mut delta, true);
     assert_eq!(semantic_replay(&inc), semantic_replay(&fresh));
 }
+
+/// `Label::of`'s props hold the cell's lens, whose write `fn` a label does
+/// not use: 8 bytes more than the handle and one read `fn` they held before
+/// lenses, in debug and release alike.
+#[test]
+fn a_cell_label_is_one_fn_larger_than_before_lenses() {
+    type Cell = Local<InlineText<32>>;
+    type Before = Label<(
+        StateId<NumericNarrowState>,
+        fn(&NumericNarrowState) -> &Cell,
+    )>;
+    assert_eq!(
+        size_of::<Label<Lens<NumericNarrowState, Cell>>>(),
+        size_of::<Before>() + 8
+    );
+}

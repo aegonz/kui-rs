@@ -21,9 +21,9 @@
 //!   on top of opaque content without scrolling or being clipped by the port.
 //!
 //! Because [`ScrollBarBody::paint`] reads [`ScrollExtent`] and
-//! [`crate::feel::ScrollMetrics`] only (never `offset`), a steady scroll frame
-//! with a visible scrollbar runs **`0` Build, `0` Measure, `0` Place, `0`
-//! Paint, `2` Props (`ScrollPort` + `ScrollBar`), `0` record bytes, `2`
+//! [`crate::feel::ScrollMetrics`] only (never `stored_offset`), a steady
+//! scroll frame with a visible scrollbar runs **`0` Build, `0` Measure, `0`
+//! Place, `0` Paint, `2` Props (`ScrollPort` + `ScrollBar`), `0` record bytes, `2`
 //! `RowWrite`s (on a single-axis scroll, including under [`ScrollAxes::Both`]),
 //! and `0` heap allocations**.
 
@@ -82,8 +82,8 @@ kui_core::state! {
     /// `ScrollFrame`'s wheel handler all derive from the latest content and
     /// viewport bounds.
     ///
-    /// `offset` stores the requested logical scroll offset `[x, y]` in points
-    /// (`>= 0.0`), never rounded in app state (`F-310`): `kui-render` snaps the
+    /// `stored_offset` holds the requested logical scroll offset `[x, y]` in
+    /// points (`>= 0.0`), never rounded in app state (`F-310`): `kui-render` snaps the
     /// GPU scroll row to whole device pixels at `1x`/`2x` while preserving
     /// sub-pixel accumulation across trackpad events. [`Self::get_offset`]
     /// returns this stored offset (which may exceed the current maximum after
