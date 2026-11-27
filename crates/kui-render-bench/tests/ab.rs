@@ -21,7 +21,13 @@ fn check(runs: &[WorkloadRun], names: &[&str]) {
     let measured: Vec<&str> = runs.iter().map(|run| run.workload.as_str()).collect();
     assert_eq!(measured, names);
     for run in runs {
-        assert_eq!((run.frames, run.published), (240, 240), "{run:?}");
+        // `fx/burst_64` measures 60 emitter ticks; every other render row 240.
+        let frames = if run.workload.starts_with("fx/") {
+            60
+        } else {
+            240
+        };
+        assert_eq!((run.frames, run.published), (frames, frames), "{run:?}");
         assert!(!run.advisory, "{run:?}");
         // wgpu allocates on every frame that submits (38 times today): a count
         // of zero would mean the process counter is not counting. Sub-pixel
@@ -37,7 +43,10 @@ fn check(runs: &[WorkloadRun], names: &[&str]) {
         // measured frame (and the waits between them) on the frame thread,
         // and the process's other threads besides (the host and core runs,
         // which carry none, are checked in their own tests).
-        assert!(run.workload.starts_with("render/"), "{run:?}");
+        assert!(
+            run.workload.starts_with("render/") || run.workload.starts_with("fx/"),
+            "{run:?}"
+        );
         assert!(
             run.span_thread_instructions >= run.thread_instructions
                 && run.span_process_instructions >= run.span_thread_instructions,
@@ -88,6 +97,18 @@ fn a_render_run_reports_what_the_names_list() {
     );
 }
 
+/// The overlay band's emitter row (R4-4ab M9): 64 live emitters, 60
+/// measured ticks, each a submitted composite (wgpu allocates there), with
+/// its span read like every render row's.
+#[test]
+fn an_fx_run_reports_what_the_names_list() {
+    let _gpu = GPU
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let runs = ab::measure_workloads(&render::TOOL, &["fx/".to_owned()]).unwrap();
+    check(&runs, &["fx/burst_64"]);
+}
+
 #[test]
 fn the_binary_lists_and_measures_the_render_workloads() {
     let exe = env!("CARGO_BIN_EXE_kui-render-bench");
@@ -123,7 +144,7 @@ fn the_binary_lists_and_measures_the_render_workloads() {
          render/rows_1k_scroll_1\nrender/rows_1k_scroll_subpx\nrender/rows_1k_pan_pane\n\
          render/rows_1k_whole\nrender/rows_4k_scroll_1\nrender/rows_4k_scroll_subpx\n\
          render/rows_4k_pan_pane\nrender/rows_4k_whole\nrender/composite_only\n\
-         render/band_tick\nrender/band_tick_busy\n"
+         render/band_tick\nrender/band_tick_busy\nfx/burst_64\n"
     );
     let _gpu = GPU
         .lock()
