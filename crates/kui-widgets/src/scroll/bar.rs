@@ -80,7 +80,7 @@ impl Body for ScrollBarBody {
     fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
         let bar = rd.widget::<ScrollBar>();
         let look = bar.look;
-        let extent = *rd.local(&rd.state(bar.state).extent);
+        let extent = rd.local(&rd.state(bar.state).placed).extent;
         let metrics = look.scroll_metrics(rd);
 
         let [geom_y, geom_x] = bars(extent, bar.axes, metrics);
@@ -130,7 +130,7 @@ impl Body for ScrollBarBody {
     fn props(&mut self, rd: &Rd<'_, lane::Props>, cx: &mut PropsCx<'_>) {
         let bar = rd.widget::<ScrollBar>();
         let st = rd.state(bar.state);
-        let extent = *rd.local(&st.extent);
+        let extent = rd.local(&st.placed).extent;
         let raw = *rd.local(&st.offset);
         let metrics = bar.look.scroll_metrics(rd);
         let max = max_offset(extent, bar.axes);

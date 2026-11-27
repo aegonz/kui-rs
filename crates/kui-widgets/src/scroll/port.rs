@@ -8,7 +8,7 @@ use kui_records::{RowIndex, RowKind, RowLocal};
 
 use crate::kinds;
 
-use super::{ScrollAxes, ScrollExtent, ScrollState, clamp_offset, max_offset};
+use super::{Placed, ScrollAxes, ScrollExtent, ScrollState, clamp_offset, max_offset};
 
 /// Props of the inner [`ScrollPortBody`] node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,8 +35,9 @@ impl ScrollPort {
 
 /// Inner scroll viewport body of [`super::Scroll`].
 ///
-/// Owns the `RowKind::Scroll` child row, publishes [`ScrollExtent`] in `Place`,
-/// and updates the scroll row plus [`PropsCx::set_child_offset`] in `Props`.
+/// Owns the `RowKind::Scroll` child row, publishes [`ScrollExtent`] and the
+/// scale it was placed at in `Place`, and updates the scroll row plus
+/// [`PropsCx::set_child_offset`] in `Props`.
 pub struct ScrollPortBody(());
 
 impl ScrollPortBody {
@@ -48,6 +49,16 @@ impl ScrollPortBody {
 /// Snap a logical scroll translation to whole device pixels at `scale`,
 /// matching `kui-render`'s `Rows::resolve` (`scroll_step`) so hit-testing
 /// (`PropsCx::set_child_offset`) and painted pixels agree.
+///
+/// `scale` is the one `Place` published with the extent, not
+/// `PropsCx::scale`: `Props` does not re-run on a scale change by itself,
+/// and the published scale is what makes it.
+///
+/// Known limit: under an ancestor row that zooms (a `RowKind::Affine` with
+/// a linear part other than the identity), the renderer snaps the row on
+/// its world scale while this snaps on the window's, so the painted and
+/// hit-tested offsets can still differ there, by under half a device
+/// pixel.
 fn snap_scroll(v: f32, scale: f32) -> f32 {
     if scale.is_finite() && scale > 0.0 {
         let snapped = (v * scale).round() / scale;
@@ -103,23 +114,25 @@ impl Body for ScrollPortBody {
                 content.height.max(child_size.height),
             );
         }
-        let next_extent = ScrollExtent {
-            content,
-            viewport: cx.size(),
+        let next = Placed {
+            extent: ScrollExtent {
+                content,
+                viewport: cx.size(),
+            },
+            scale: cx.scale(),
         };
         cx.update(port.state, move |st, marks| {
-            st.extent.set(marks, next_extent);
+            st.placed.set(marks, next);
         });
     }
 
     fn props(&mut self, rd: &Rd<'_, lane::Props>, cx: &mut PropsCx<'_>) {
         let port = rd.props::<ScrollPort>();
         let st = rd.state(port.state);
-        let extent = *rd.local(&st.extent);
+        let Placed { extent, scale } = *rd.local(&st.placed);
         let raw = *rd.local(&st.offset);
         let max = max_offset(extent, port.axes);
         let [sx, sy] = clamp_offset(raw, max, port.axes);
-        let scale = cx.scale();
         let tx = snap_scroll(-sx, scale);
         let ty = snap_scroll(-sy, scale);
         if let Some(scroll_id) = cx.row(0) {

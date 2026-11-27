@@ -958,16 +958,19 @@ fn scroll_f398_scale_invariance_two_to_one_to_two_and_resize_clamping() {
     assert_eq!(snap_2x_a.scroll_row.params, [0.0, 0.0, 212.0, 142.0]);
     assert_eq!(snap_2x_a.child_offset, [0.0, -120.5]);
 
-    // Scale 2x -> 1x at the same logical size: Place runs, logical extent is
-    // unchanged, so Props does NOT needlessly re-run; Paint + slots reset!
+    // Scale 2x -> 1x at the same logical size: Place runs and publishes the
+    // new scale with the unchanged extent, so the port's Props alone re-runs
+    // and re-snaps (120.5 pt is a whole 241 px at 2x, and is drawn at 121 px
+    // at 1x); Paint + slots reset!
     phases.set_viewport(300, 250, 1.0);
     let (v_1x, _) = step_frame(&mut phases, &mut delta, false);
     assert!(delta.flags.contains(DeltaFlags::SLOTS_RESET));
     assert_eq!(
         v_1x.lane(PROPS),
-        0,
-        "unchanged logical extent runs 0 Props on scale switch"
+        1,
+        "a scale switch re-runs the scroll port's Props alone"
     );
+    assert_eq!(phases.child_offset(scroll_node), [0.0, -121.0]);
     let mut full_1x = FrameDelta::with_capacity(CAP);
     step_frame(&mut phases, &mut full_1x, true);
     tracker.apply(&full_1x);
@@ -2790,108 +2793,223 @@ fn both_axis_scrollbar_horizontal_and_vertical_thumbs_and_corner() {
     assert_eq!(phases.paint_stats().chunk_moves, 0);
 }
 
-/// Batch 23 #1 (`F-407`): `ScrollPortBody::props` snaps the scroll offset to
-/// whole device pixels at the active `scale` once and feeds that snapped offset
-/// to both the `RowKind::Scroll` row and `PropsCx::set_child_offset`, so
-/// hit-testing within `< 0.5` device px of a scrolled child boundary agrees
-/// with painted pixels at both `1x` and `2x`.
-#[test]
-fn scroll_hit_test_and_paint_agree_on_snapped_device_pixels_at_1x_and_2x() {
-    fn window_origin(phases: &Phases, mut id: NodeId) -> [f32; 2] {
-        let mut x = 0.0_f32;
-        let mut y = 0.0_f32;
-        loop {
-            let r = phases.rect(id).expect("node rect");
-            x += r[0];
-            y += r[1];
-            let Some(parent) = phases.nodes().node(id).and_then(|n| n.parent()) else {
-                break;
-            };
-            let off = phases.child_offset(parent);
-            x += off[0];
-            y += off[1];
-            id = parent;
-        }
-        [x, y]
+/// The scroll offset `kui-render` draws for a `RowKind::Scroll` row with
+/// translation `ty` under a window of `scale` (no zoomed ancestor):
+/// `Rows::resolve`'s `scroll_step`, which rounds `scale * ty` to whole
+/// device pixels and maps that back, and keeps `ty` when it is whole already.
+fn painted_scroll(scale: f32, ty: f32) -> f32 {
+    let device = scale * ty;
+    let whole = device.round();
+    if whole == device { ty } else { whole / scale }
+}
+
+/// The window origin of `id`: its rect offsets and every ancestor's
+/// `child_offset` (the hit-test's view of where it is).
+fn window_origin(phases: &Phases, mut id: NodeId) -> [f32; 2] {
+    let mut x = 0.0_f32;
+    let mut y = 0.0_f32;
+    loop {
+        let r = phases.rect(id).expect("node rect");
+        x += r[0];
+        y += r[1];
+        let Some(parent) = phases.nodes().node(id).and_then(|n| n.parent()) else {
+            break;
+        };
+        let off = phases.child_offset(parent);
+        x += off[0];
+        y += off[1];
+        id = parent;
     }
+    [x, y]
+}
 
-    // (scale, raw_offset_y, expected_snapped_ty, click_delta_from_row0_bottom_in_pts, expected_row)
-    // Every click lies strictly within `< 0.5` device px of the snapped painted
-    // boundary (`0.2` dev px at 1x, `0.2`/`0.1` dev px at 2x) on the side where
-    // an unsnapped `child_offset` would hit the wrong neighbour row.
-    let cases: &[(f32, f32, f32, f32, u32)] = &[
-        // 1x: 10.4 snaps down to 10.0 -> boundary at +20.0 (raw +19.6); click at +19.8 hits row 0.
-        (1.0, 10.4, -10.0, -0.2, 0),
-        // 1x: 10.6 snaps up to 11.0 -> boundary at +19.0 (raw +19.4); click at +19.2 hits row 1.
-        (1.0, 10.6, -11.0, 0.2, 1),
-        // 2x: 10.2 (20.4 dev px) snaps to 10.0 (20 dev px) -> boundary +20.0 (raw +19.8);
-        // click at +19.9 (0.2 dev px inside row 0) hits row 0.
-        (2.0, 10.2, -10.0, -0.1, 0),
-        // 2x: 10.4 (20.8 dev px) snaps to 10.5 (21 dev px) -> boundary +19.5 (raw +19.6);
-        // click at +19.55 (0.1 dev px inside row 1) hits row 1.
-        (2.0, 10.4, -10.5, 0.05, 1),
-    ];
+/// A [`HitListScreen`] at `scale` (400 by 320 points) scrolled to `raw_y`,
+/// after its first (FULL) frame.
+struct SnapWindow {
+    phases: Phases,
+    delta: FrameDelta,
+    rows: RowMirror,
+    clicks: StateId<ListClickState>,
+    port: NodeId,
+}
 
-    for &(scale, raw_y, expected_ty, delta_from_boundary, expected_row) in cases {
+impl SnapWindow {
+    fn new(scale: f32, raw_y: f32) -> Self {
         let (cfg, style) = text_config();
         let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
         unrooted.set_viewport((400.0 * scale) as u32, (320.0 * scale) as u32, scale);
-        let (themes, scroll_st, click_st) = {
+        let (themes, scroll_st, clicks) = {
             let mut lease = unrooted.lease();
             let themes = THEME.install(&mut lease);
             let scroll_st = lease.insert_state(|cx| ScrollState::at(cx, 0.0, raw_y));
-            let click_st = lease.insert_state(|cx| ListClickState {
+            let clicks = lease.insert_state(|cx| ListClickState {
                 last_clicked: cx.local(None),
                 total_clicks: cx.local(0),
                 toggled_row: cx.local(None),
             });
-            (themes, scroll_st, click_st)
+            (themes, scroll_st, clicks)
         };
         let mut phases = unrooted.root(themes.root(HitListScreen {
             scroll: scroll_st,
-            clicks: click_st,
+            clicks,
             style,
         }));
         let mut delta = FrameDelta::with_capacity(CAP);
         let mut rows = RowMirror::default();
         step_frame(&mut phases, &mut delta, true);
         rows.apply(&delta);
+        let port = nodes_of::<ScrollPortBody>(&phases)[0];
+        Self {
+            phases,
+            delta,
+            rows,
+            clicks,
+            port,
+        }
+    }
 
-        let port_node = nodes_of::<ScrollPortBody>(&phases)[0];
-        let port_row_id = phases
+    /// Move the window to `scale` at the same logical size, and frame (not
+    /// FULL, as a display change is not).
+    fn rescale(&mut self, scale: f32) {
+        self.phases
+            .set_viewport((400.0 * scale) as u32, (320.0 * scale) as u32, scale);
+        step_frame(&mut self.phases, &mut self.delta, false);
+        self.rows.apply(&self.delta);
+    }
+
+    /// The scroll row's y translation as written.
+    fn row_ty(&self) -> f32 {
+        let id = self
+            .phases
             .nodes()
-            .node(port_node)
+            .node(self.port)
             .unwrap()
             .rows()
             .get(0)
             .expect("scroll port row");
-        let port_row = rows.get(port_row_id);
+        let row = self.rows.get(id);
+        assert_eq!(row.affine[2][0], 0.0);
+        row.affine[2][1]
+    }
+
+    /// Assert that at `scale` the row is on whole device pixels, that the
+    /// renderer paints it where it is written, and that hit-testing uses
+    /// that same offset: all equal to `expected_ty`.
+    fn assert_agree(&self, scale: f32, expected_ty: f32, what: &str) {
+        let ty = self.row_ty();
         assert_eq!(
-            port_row.affine[2],
-            [0.0, expected_ty],
-            "scale={scale} raw_y={raw_y}: scroll row translation must snap to whole device px"
+            (scale * ty).fract(),
+            0.0,
+            "{what}: scale={scale} ty={ty}: the row must sit on whole device px"
         );
         assert_eq!(
-            phases.child_offset(port_node),
-            [0.0, expected_ty],
-            "scale={scale} raw_y={raw_y}: child_offset must match snapped scroll row"
+            ty.to_bits(),
+            expected_ty.to_bits(),
+            "{what}: scale={scale}: row ty={ty}, expected {expected_ty}"
         );
-
-        let [port_x, port_y] = window_origin(&phases, port_node);
-        let painted_boundary_y = port_y + ROW_H + expected_ty;
-        let pt = Point::new(port_x + 40.0, painted_boundary_y + delta_from_boundary);
-        let mut pending = Pending::new();
-        send_inputs(&mut phases, &mut pending, &mut delta, &click(pt));
-
-        let last = {
-            let lease = phases.lease();
-            *lease.state(click_st).unwrap().last_clicked.get(&lease)
-        };
         assert_eq!(
-            last,
-            Some(expected_row),
-            "scale={scale} raw_y={raw_y} boundary={painted_boundary_y} pt={pt:?}: \
-             hit-test must agree with painted row {expected_row}"
+            painted_scroll(scale, ty).to_bits(),
+            ty.to_bits(),
+            "{what}: scale={scale}: the renderer must paint the row as written"
+        );
+        assert_eq!(
+            self.phases.child_offset(self.port),
+            [0.0, ty],
+            "{what}: scale={scale}: child_offset must equal the painted offset"
         );
     }
+
+    /// Click `delta_from_boundary` points from the painted top edge of row
+    /// 1 (row 0's bottom) and return the row that took it.
+    fn click_near_boundary(&mut self, delta_from_boundary: f32) -> Option<u32> {
+        let painted = painted_scroll(self.phases.scale(), self.row_ty());
+        // Row 1's button, placed on the device grid (at 1.25x its 30 pt
+        // offset is 37.5 px, so it is not at 30): its window origin as
+        // hit-testing has it, with the port's `child_offset` swapped for
+        // the offset the renderer paints.
+        let button = nodes_of::<ButtonBody<Action<ListClickState, u32, ()>>>(&self.phases)[1];
+        let [x, y] = window_origin(&self.phases, button);
+        let boundary = y - self.phases.child_offset(self.port)[1] + painted;
+        let pt = Point::new(x + 40.0, boundary + delta_from_boundary);
+        let mut pending = Pending::new();
+        send_inputs(&mut self.phases, &mut pending, &mut self.delta, &click(pt));
+        let lease = self.phases.lease();
+        *lease.state(self.clicks).unwrap().last_clicked.get(&lease)
+    }
+}
+
+/// Batch 23 #1 (`F-407`): `ScrollPortBody::props` snaps the scroll offset to
+/// whole device pixels once and feeds that snapped offset to both the
+/// `RowKind::Scroll` row and `PropsCx::set_child_offset`, so hit-testing
+/// within `< 0.5` device px of a scrolled child boundary agrees with the
+/// pixels the renderer paints, at 1x, 1.25x, 1.5x and 2x.
+#[test]
+fn scroll_hit_test_and_paint_agree_on_snapped_device_pixels_at_every_scale() {
+    // (scale, raw offset, snapped device px, click from the painted row 0/1
+    // boundary in points, row expected). Every click lies under half a
+    // device px from the snapped boundary, on the side where the unsnapped
+    // offset would hit the other row.
+    let cases: &[(f32, f32, f32, f32, u32)] = &[
+        // 1x: 10.4 -> 10 px; boundary +20.0 (raw +19.6); +19.8 is row 0.
+        (1.0, 10.4, -10.0, -0.2, 0),
+        // 1x: 10.6 -> 11 px; boundary +19.0 (raw +19.4); +19.2 is row 1.
+        (1.0, 10.6, -11.0, 0.2, 1),
+        // 1.25x: 10.3 (12.875 px) -> 13 px = 10.4 pt; boundary +19.6 (raw
+        // +19.7); +19.65 (0.06 px in) is row 1.
+        (1.25, 10.3, -13.0, 0.05, 1),
+        // 1.25x: 9.9 (12.375 px) -> 12 px = 9.6 pt; boundary +20.4 (raw
+        // +20.1); +20.3 (0.125 px in) is row 0.
+        (1.25, 9.9, -12.0, -0.1, 0),
+        // 1.5x: 10.4 (15.6 px) -> 16 px = 10.667 pt; boundary +19.333 (raw
+        // +19.6); +19.45 (0.17 px in) is row 1.
+        (1.5, 10.4, -16.0, 0.116_667, 1),
+        // 1.5x: 10.2 (15.3 px) -> 15 px = 10.0 pt; boundary +20.0 (raw
+        // +19.8); +19.9 (0.15 px in) is row 0.
+        (1.5, 10.2, -15.0, -0.1, 0),
+        // 2x: 10.2 (20.4 px) -> 20 px; boundary +20.0 (raw +19.8); +19.9 is
+        // row 0.
+        (2.0, 10.2, -20.0, -0.1, 0),
+        // 2x: 10.4 (20.8 px) -> 21 px; boundary +19.5 (raw +19.6); +19.55
+        // is row 1.
+        (2.0, 10.4, -21.0, 0.05, 1),
+    ];
+    for &(scale, raw_y, device_px, delta_from_boundary, expected_row) in cases {
+        let mut window = SnapWindow::new(scale, raw_y);
+        let what = format!("raw_y={raw_y}");
+        window.assert_agree(scale, device_px / scale, &what);
+        assert_eq!(
+            window.click_near_boundary(delta_from_boundary),
+            Some(expected_row),
+            "{what} scale={scale}: hit-test must agree with painted row {expected_row}"
+        );
+    }
+}
+
+/// S1 (review of `F-407`): a scale-only change (a window moved between a 2x
+/// and a 1x display at the same logical size) re-snaps the scroll row and
+/// `child_offset` together. At 2x, 10.5 pt is 21 device px and stays 10.5;
+/// at 1x the row must move to -11 (what `round` gives, and what the
+/// renderer would paint a stale -10.5 at) and hit-testing with it.
+#[test]
+fn a_scale_only_change_re_snaps_the_scroll_row_and_child_offset_together() {
+    let mut window = SnapWindow::new(2.0, 10.5);
+    window.assert_agree(2.0, -10.5, "2x start");
+
+    window.rescale(1.0);
+    window.assert_agree(1.0, -11.0, "2x -> 1x");
+    // Painted boundary at +19 (stale hit-test: +19.5); +19.25 is row 1.
+    assert_eq!(window.click_near_boundary(0.25), Some(1), "2x -> 1x click");
+
+    window.rescale(2.0);
+    window.assert_agree(2.0, -10.5, "1x -> 2x");
+    // Painted boundary at +19.5 (stale hit-test: +19); +19.25 is row 0.
+    assert_eq!(window.click_near_boundary(-0.25), Some(0), "1x -> 2x click");
+
+    window.rescale(1.5);
+    // 10.5 pt at 1.5x is 15.75 px -> 16 px = 10.667 pt.
+    window.assert_agree(1.5, -16.0 / 1.5, "2x -> 1.5x");
+
+    window.rescale(1.25);
+    // 10.5 pt at 1.25x is 13.125 px -> 13 px = 10.4 pt.
+    window.assert_agree(1.25, -13.0 / 1.25, "1.5x -> 1.25x");
 }
