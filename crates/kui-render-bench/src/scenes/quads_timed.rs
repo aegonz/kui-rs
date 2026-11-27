@@ -2,6 +2,9 @@
 //! renderer and timed by the harness.
 //!
 //! `quads/{1k,145k}/{static,tick}` (snapped flat quads),
+//! `quads_class_flip/145k/roam` (a gradient roaming over the 145,000 flat
+//! quads, one class flip each way a frame: the page as a long hover leaves
+//! it, not only its first frames),
 //! `rrect/145k/{static,tick}` (the old renderer's recorded scene, which the
 //! 1.10x GPU bar compares against), `lines/50k/{static,tick}`,
 //! `neumorphic/1k/{static,tick}` (synthetic full-fidelity cards),
@@ -71,6 +74,11 @@ pub static SCENES: &[SceneEntry] = &[
         name: "quads/145k/tick",
         about: "R1a's 145,000 flat quads, 100 single-quad rewrites a frame",
         open: |cx| open(cx, GridSize::K145, Phase::Tick),
+    },
+    SceneEntry {
+        name: "quads_class_flip/145k/roam",
+        about: "R1a's 145,000 flat quads, a gradient roaming one quad a frame (the one before flat again): class flips only",
+        open: |cx| open(cx, GridSize::K145, Phase::ClassFlip),
     },
     SceneEntry {
         name: "rrect/145k/static",
