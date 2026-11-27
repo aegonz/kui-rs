@@ -2322,6 +2322,53 @@ mod tests {
     }
 
     #[test]
+    fn a_grow_carries_the_counts_of_the_entries_it_moves() {
+        // Six one-record entries in one list, the fourth full, with one
+        // spare slot (the last entry's): one draw, full.
+        let mut painter: Vec<PRun> = (0..6).map(|i| quad_run(i, 10 * i, 1, i != 3)).collect();
+        let mut lists = spanned();
+        lists.set_split(Split {
+            slim_min: 4,
+            slim: true,
+        });
+        assert_eq!(
+            lists.build_any(&painter, &[0; 6], &[0], 4096, 1 << 10, true),
+            Ok(())
+        );
+        assert_eq!(lists.order, [0, 10, 20, 30, 40, 50, SKIP]);
+        let fulls =
+            |lists: &Lists| -> Vec<bool> { lists.items.iter().map(|item| item.full).collect() };
+        assert_eq!(fulls(&lists), [true]);
+        check_classes(&lists, &painter);
+        // The first grows to two: the others, the full one among them, move
+        // right, each with its count.
+        painter[0].count = 2;
+        assert_eq!(lists.patch(&painter, &[0], 4096), Patch::Done);
+        assert_eq!(lists.order, [0, 1, 10, 20, 30, 40, 50]);
+        check_classes(&lists, &painter);
+        // Back to one, its span keeping the spare slot; then, in one frame,
+        // the fifth turns full and the last grows: the entries before it,
+        // the fifth counted already, move left into the spare slot.
+        painter[0].count = 1;
+        assert_eq!(lists.patch(&painter, &[0], 4096), Patch::Done);
+        painter[4].slim = false;
+        painter[5].count = 2;
+        assert_eq!(lists.patch(&painter, &[4, 5], 4096), Patch::Done);
+        assert_eq!(lists.order, [0, 10, 20, 30, 40, 50, 51]);
+        assert_eq!(fulls(&lists), [true]);
+        check_classes(&lists, &painter);
+        check_spans(&lists, &painter);
+        // Both moved full entries turn slim: the draw turns slim again, and
+        // no slot is rewritten.
+        painter[3].slim = true;
+        painter[4].slim = true;
+        assert_eq!(lists.patch(&painter, &[3, 4], 4096), Patch::Done);
+        assert!(lists.dirty.is_empty(), "nothing to upload");
+        assert_eq!(fulls(&lists), [false]);
+        check_classes(&lists, &painter);
+    }
+
+    #[test]
     fn a_build_with_no_full_entry_matches_one_that_looks() {
         // An all-slim painter list built without class work draws what a
         // build that reads each entry's class draws: the same draws, the
