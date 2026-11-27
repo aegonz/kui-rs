@@ -11,6 +11,12 @@
 //! - **`Ring`**: an expanding anti-aliased stroke ripple interpolating radius
 //!   and width over its lifetime with independent ease and fade curves.
 //!
+//! A record ends after `life_ms`, or loops for ever (until its segment is
+//! removed) when it carries [`EMITTER_LOOP`], set only by
+//! [`EmitterRec::looping`]. A zero life without that bit has already
+//! expired: a computed life that rounds to 0 ms draws nothing and wakes
+//! nothing, instead of turning into a loop.
+//!
 //! Colours are strictly **palette slot `u16` references** (no literal colour
 //! constructor and no `LIT0`/`LIT1` flags), so theme and palette switches
 //! recolour live emitters in place with zero segment rewrites. Timestamps are
@@ -26,11 +32,24 @@ use crate::handles::RowIndex;
 /// Maximum particles a single [`EmitterKind::Burst`] record expands to on the GPU.
 pub const MAX_BURST_PARTICLES: u16 = 64;
 
-/// Minimum cycle period (in seconds) for ambient looping emitters (`life_ms == 0`).
+/// Minimum cycle period (in seconds) for ambient looping emitters
+/// ([`EmitterRec::looping`]).
 pub const MIN_AMBIENT_PERIOD_S: f32 = 0.05;
 
-/// Default cycle period (in seconds) for ambient looping emitters (`life_ms == 0`).
+/// Default cycle period (in seconds) for ambient looping emitters
+/// ([`EmitterRec::looping`]).
 pub const DEFAULT_AMBIENT_PERIOD_S: f32 = 1.0;
+
+/// Bit 23 of [`EmitterRec::timing`]: the record is an ambient loop.
+///
+/// Set with `life_ms == 0` by [`EmitterRec::looping`]. It lives in `timing`,
+/// not `flags`: every bit of an emitter's `flags` is taken (kind 8-9, blend
+/// 10, shape 11, fade 12-13, ease 14-15, a palette slot of a 65,536-slot
+/// palette 16-31), while the particle count needs 7 of its byte (`0..=64`).
+pub const EMITTER_LOOP: u32 = 1 << 23;
+
+/// The particle count's bits in [`EmitterRec::timing`], after a shift by 16.
+const COUNT_MASK: u32 = 0x7F;
 
 /// Rebase epoch length (60 s in nanoseconds) for long-running ambient emitters
 /// (`s-anim-design-rules.md:16`: no global `f32` clock wrap).
@@ -144,7 +163,8 @@ pub struct BurstSpec {
     pub shape: EmitterShape,
     /// Start timestamp in nanoseconds (`u64`).
     pub start_ns: u64,
-    /// Lifetime in milliseconds (`0` = ambient looping emitter).
+    /// Lifetime in milliseconds; `0` has already expired (a loop is made
+    /// with [`EmitterRec::looping`]).
     pub life_ms: u16,
     /// Resolved property row index (emitter scrolls/clips with this row).
     pub row: RowIndex,
@@ -171,7 +191,8 @@ pub struct RingSpec {
     pub blend: EmitterBlend,
     /// Start timestamp in nanoseconds (`u64`).
     pub start_ns: u64,
-    /// Lifetime in milliseconds (`0` = ambient looping emitter).
+    /// Lifetime in milliseconds; `0` has already expired (a loop is made
+    /// with [`EmitterRec::looping`]).
     pub life_ms: u16,
     /// Resolved property row index (ring scrolls/clips with this row).
     pub row: RowIndex,
@@ -187,7 +208,7 @@ pub struct RingSpec {
 /// | 16 | `p0` | Burst: `[speed_min, speed_max, cone_angle, cone_spread]`; Ring: `[from_r, to_r, width_start, width_end]` |
 /// | 32 | `p1` | Burst: `[gravity, drag, size_start, size_end]`; Ring: `[ambient_period_s, 0, 0, 0]` |
 /// | 48 | `seed` | Burst PRNG seed (0 for Ring) |
-/// | 52 | `timing` | bits 0..16 `life_ms`, 16..24 `count`, 24..32 `alpha` (255 = 1.0) |
+/// | 52 | `timing` | bits 0..16 `life_ms`, 16..23 `count`, 23 [`EMITTER_LOOP`], 24..32 `alpha` (255 = 1.0) |
 /// | 56 | `row` | resolved property row index |
 /// | 60 | `flags` | common bits (never `LIT0`/`LIT1`), kind/blend/shape/curves (8..16), `palette_slot` (16..32) |
 #[repr(C, align(16))]
@@ -203,7 +224,8 @@ pub struct EmitterRec {
     pub p1: [f32; 4],
     /// Deterministic PRNG seed (`Burst`).
     pub seed: u32,
-    /// Packed `life_ms | (count << 16) | (alpha << 24)`.
+    /// Packed `life_ms | (count << 16) | loop << 23 | (alpha << 24)`
+    /// ([`EMITTER_LOOP`]).
     pub timing: u32,
     /// Resolved property row index.
     pub row: u32,
@@ -275,8 +297,32 @@ impl EmitterRec {
         self
     }
 
-    /// Set the cycle period (seconds) for an ambient looping [`EmitterKind::Ring`]
-    /// (`life_ms == 0`). Clamped to `>=` [`MIN_AMBIENT_PERIOD_S`] (`0.05 s`).
+    /// Make this an ambient loop: it cycles for ever (until its segment is
+    /// removed) instead of ending after `life_ms`. Sets [`EMITTER_LOOP`] and
+    /// clears `life_ms`. A [`EmitterKind::Ring`] cycles every
+    /// [`Self::with_ambient_period_s`] (default [`DEFAULT_AMBIENT_PERIOD_S`]);
+    /// a [`EmitterKind::Burst`] every [`DEFAULT_AMBIENT_PERIOD_S`], each
+    /// particle at its own phase.
+    ///
+    /// This is the only way to loop: `life_ms == 0` without the bit has
+    /// already expired, so a life computed as `(secs * 1000.0) as u16` that
+    /// rounds to 0 draws nothing instead of keeping the window awake.
+    #[must_use]
+    pub const fn looping(mut self) -> Self {
+        self.timing = (self.timing & !0xFFFF) | EMITTER_LOOP;
+        self
+    }
+
+    /// Whether this is an ambient loop ([`Self::looping`]): [`EMITTER_LOOP`]
+    /// set and `life_ms == 0`. A record with the bit and a finite life (only
+    /// a hand-built one) is a one-shot: a finite life always ends.
+    pub const fn is_looping(&self) -> bool {
+        self.timing & EMITTER_LOOP != 0 && self.life_ms() == 0
+    }
+
+    /// Set the cycle period (seconds) of a [`EmitterKind::Ring`] made a loop
+    /// with [`Self::looping`]. Clamped to `>=` [`MIN_AMBIENT_PERIOD_S`]
+    /// (`0.05 s`).
     pub const fn with_ambient_period_s(mut self, period_s: f32) -> Self {
         if matches!(self.kind(), Some(EmitterKind::Ring)) {
             self.p1[0] = if period_s >= MIN_AMBIENT_PERIOD_S && period_s < f32::INFINITY {
@@ -354,24 +400,25 @@ impl EmitterRec {
         self.start_ns = [start_ns as u32, (start_ns >> 32) as u32];
     }
 
-    /// Lifetime in milliseconds (`0` = ambient looping emitter).
+    /// Lifetime in milliseconds (`0` for a loop, or a record that has
+    /// already expired).
     pub const fn life_ms(&self) -> u16 {
         (self.timing & 0xFFFF) as u16
     }
 
-    /// Lifetime in nanoseconds (`None` for ambient looping emitters).
+    /// Lifetime in nanoseconds: `None` for a loop ([`Self::is_looping`]),
+    /// `Some(0)` for a zero life without [`EMITTER_LOOP`] (already expired).
     pub const fn life_ns(&self) -> Option<u64> {
-        let ms = self.life_ms();
-        if ms == 0 {
+        if self.is_looping() {
             None
         } else {
-            Some(ms as u64 * 1_000_000)
+            Some(self.life_ms() as u64 * 1_000_000)
         }
     }
 
     /// Stored particle count (`0..=64` for `Burst`, `1` for `Ring`).
     pub const fn count(&self) -> u16 {
-        ((self.timing >> 16) & 0xFF) as u16
+        ((self.timing >> 16) & COUNT_MASK) as u16
     }
 
     /// Number of GPU instances this emitter expands to (`0..=64` for `Burst`,
@@ -393,7 +440,7 @@ impl EmitterRec {
         }
     }
 
-    /// Loop period in seconds when `life_ms() == 0`.
+    /// Loop period in seconds of a loop ([`Self::is_looping`]).
     pub const fn ambient_period_s(&self) -> f32 {
         match self.kind() {
             Some(EmitterKind::Ring)
@@ -406,19 +453,19 @@ impl EmitterRec {
     }
 
     /// Minimum perceptual-step wake interval (nanoseconds) for an ambient
-    /// looping emitter (`life_ms() == 0`) at display `scale`, derived from the
+    /// loop ([`Self::is_looping`]) at display `scale`, derived from the
     /// faster of a `0.25` device-pixel geometry change and a `1/255` alpha
     /// change.
     ///
     /// - Returns `u64::MAX` when the emitter draws nothing (`draw_instances() == 0`,
     ///   `alpha() == 0`, zero stroke/particle size, or non-finite parameters).
-    /// - Returns `0` for finite one-shot emitters (`life_ms() > 0`), which run
-    ///   at display vsync until expiry.
+    /// - Returns `0` for one-shot emitters (not [`Self::is_looping`]), which
+    ///   run at display vsync until expiry.
     pub fn loop_step_ns(&self, scale: f32) -> u64 {
         if self.draw_instances() == 0 || self.alpha() == 0 {
             return u64::MAX;
         }
-        if self.life_ms() != 0 {
+        if !self.is_looping() {
             return 0;
         }
         let scale_dev = if scale.is_finite() && scale > 0.0 {
@@ -488,10 +535,12 @@ impl EmitterRec {
     }
 
     /// Whether this one-shot emitter has expired at `planned_ns`
-    /// (`planned_ns >= start_ns + life_ns`). Ambient emitters (`life_ms == 0`)
-    /// never expire on their own.
+    /// (`planned_ns >= start_ns + life_ns`). A zero life without
+    /// [`EMITTER_LOOP`] has expired at any `planned_ns`; a loop
+    /// ([`Self::looping`]) never expires on its own.
     pub const fn is_expired_at(&self, planned_ns: u64) -> bool {
         match self.life_ns() {
+            Some(0) => true,
             Some(life) => planned_ns >= self.start_time_ns().saturating_add(life),
             None => false,
         }
@@ -526,7 +575,7 @@ const _: () = {
 /// alignment 16), uploaded at [`crate::bindings::emitter::TIME`].
 ///
 /// Carries the exact `u64` planned time (`planned_ns = [lo, hi]`) evaluated by
-/// `emitter_age_s` on the GPU. Ambient emitters (`life_ms == 0`) are rebased
+/// `emitter_age_s` on the GPU. Ambient loops ([`EmitterRec::looping`]) are rebased
 /// in `u64` every 60 s on the CPU so `planned_ns - start_ns` stays small and
 /// never loses `f32` precision over arbitrary uptime.
 #[repr(C, align(16))]
@@ -653,6 +702,7 @@ mod tests {
             life_ms: 0,
             row: RowIndex::ZERO,
         })
+        .looping()
         .with_ambient_period_s(1.5);
 
         assert_eq!(ring.kind(), Some(EmitterKind::Ring));
@@ -662,6 +712,7 @@ mod tests {
         assert_eq!(ring.palette_slot(), 65_535);
         assert_eq!(ring.blend(), EmitterBlend::Over);
         assert_eq!(ring.life_ms(), 0);
+        assert!(ring.is_looping());
         assert_eq!(ring.life_ns(), None);
         assert_eq!(ring.ambient_period_s(), 1.5);
         assert!(!ring.is_expired_at(u64::MAX));
@@ -693,6 +744,7 @@ mod tests {
             row: RowIndex::ZERO,
         })
         .with_alpha(64)
+        .looping()
         .with_ambient_period_s(6.0);
         let slow_step = slow.loop_step_ns(1.0);
         assert!(
@@ -715,6 +767,7 @@ mod tests {
             life_ms: 0,
             row: RowIndex::ZERO,
         })
+        .looping()
         .with_ambient_period_s(0.5);
         assert_eq!(fast.loop_step_ns(1.0), 1_250_000);
         assert_eq!(fast.loop_step_ns(2.0), 625_000);
@@ -732,9 +785,73 @@ mod tests {
             start_ns: 0,
             life_ms: 0,
             row: RowIndex::ZERO,
-        });
+        })
+        .looping();
         assert_eq!(zero_w.loop_step_ns(1.0), u64::MAX);
         assert_eq!(slow.with_alpha(0).loop_step_ns(1.0), u64::MAX);
+    }
+
+    /// R4-4ab M2: only [`EmitterRec::looping`] loops. A zero life without
+    /// the bit has expired at every planned time (a recipe's life that
+    /// rounds to 0 ms draws nothing), the bit survives the other builders,
+    /// and the count's byte keeps it out of the particle count.
+    #[test]
+    fn only_the_loop_bit_loops_and_a_zero_life_has_expired() {
+        let start = 5_000_000_000_u64;
+        let spec = BurstSpec {
+            anchor: [10.0, 10.0],
+            count: 64,
+            speed: [10.0, 20.0],
+            cone: [0.0, 1.0],
+            gravity: 0.0,
+            drag: 0.0,
+            size: [4.0, 4.0],
+            fade: EmitterCurve::Linear,
+            seed: 1,
+            palette_slot: 1,
+            blend: EmitterBlend::Over,
+            shape: EmitterShape::Disc,
+            start_ns: start,
+            life_ms: 0,
+            row: RowIndex::ZERO,
+        };
+        let zero = EmitterRec::burst(spec);
+        assert!(!zero.is_looping());
+        assert_eq!(zero.life_ns(), Some(0));
+        for t in [0, start - 1, start, start + 1, u64::MAX] {
+            assert!(zero.is_expired_at(t), "a zero life has expired at {t}");
+            assert!(!zero.is_active_at(t) && !zero.is_drawing_at(t));
+        }
+        assert_eq!(zero.loop_step_ns(1.0), 0, "a zero life is no loop");
+
+        let looped = EmitterRec::burst(BurstSpec {
+            life_ms: 450,
+            ..spec
+        })
+        .looping()
+        .with_alpha(90)
+        .with_common_flags(flags::SNAP);
+        assert!(looped.is_looping());
+        assert_eq!(looped.life_ms(), 0, "looping clears the life");
+        assert_eq!(looped.life_ns(), None);
+        assert_eq!(looped.timing & EMITTER_LOOP, EMITTER_LOOP);
+        assert_eq!(looped.count(), 64, "the loop bit is not counted");
+        assert_eq!(looped.draw_instances(), 64);
+        assert_eq!(looped.alpha(), 90);
+        assert!(!looped.is_expired_at(u64::MAX));
+        assert!(looped.is_drawing_at(start));
+        assert!(looped.loop_step_ns(1.0) > 0 && looped.loop_step_ns(1.0) < u64::MAX);
+
+        // A hand-built record with the bit and a finite life is a one-shot.
+        let mut odd = EmitterRec::burst(BurstSpec {
+            life_ms: 200,
+            ..spec
+        });
+        odd.timing |= EMITTER_LOOP;
+        assert!(!odd.is_looping());
+        assert_eq!(odd.life_ns(), Some(200_000_000));
+        assert!(odd.is_expired_at(start + 200_000_000));
+        assert_eq!(odd.count(), 64);
     }
 
     #[test]

@@ -44,6 +44,7 @@ const EMITTER_EASE_SHIFT: u32 = 14u;
 const EMITTER_EASE_MASK: u32 = 0xc000u;
 const EMITTER_PALETTE_SHIFT: u32 = 16u;
 const EMITTER_PALETTE_MASK: u32 = 0xffff0000u;
+const EMITTER_LOOP: u32 = 0x800000u;
 const PAINT_SLOT_MASK: u32 = 0xffffu;
 const PAINT_ALPHA_SHIFT: u32 = 16u;
 "

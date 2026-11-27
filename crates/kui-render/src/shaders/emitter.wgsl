@@ -128,7 +128,7 @@ fn vs_emitter(
     if kind > EMITTER_KIND_RING {
         return emitter_nothing();
     }
-    let count = (em.timing >> 16u) & 0xffu;
+    let count = (em.timing >> 16u) & 0x7fu;
     if kind == EMITTER_KIND_BURST && particle_idx >= count {
         return emitter_nothing();
     }
@@ -143,7 +143,9 @@ fn vs_emitter(
     let life_ms = em.timing & 0xffffu;
     var t_s: f32;
     var u: f32;
-    if life_ms == 0u {
+    // Only an explicit loop (EMITTER_LOOP, life 0) cycles; a zero life
+    // without the bit has expired (age_s >= 0.0 below draws nothing).
+    if life_ms == 0u && (em.timing & EMITTER_LOOP) != 0u {
         let period = select(1.0, em.p1.x, kind == EMITTER_KIND_RING && em.p1.x >= EMITTER_MIN_AMBIENT_PERIOD_S);
         let phase = select(0.0, emitter_hash01(em.seed, particle_idx, 2u), kind == EMITTER_KIND_BURST);
         u = fract(age_s / period + phase);

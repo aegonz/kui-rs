@@ -288,10 +288,19 @@ fn ambient_period_ns(rec: &EmitterRec) -> u64 {
     ((f64::from(rec.ambient_period_s()) * 1_000_000_000.0).round() as u64).max(1)
 }
 
+/// Whether `rec` is a loop that puts no pixel on screen at display `scale`
+/// (alpha 0, zero size or width: [`EmitterRec::loop_step_ns`] is
+/// `u64::MAX`). The schedule scan and `build_band_items` both skip such a
+/// record with this one test: no draw item, no wake, no rebase, and no
+/// composite forced by it on a frame drawn for another reason (R4-4ab M8).
+pub(crate) fn is_invisible_loop(rec: &EmitterRec, scale: f32) -> bool {
+    rec.is_looping() && rec.loop_step_ns(scale) == u64::MAX
+}
+
 /// Earliest `planned_ns` at which [`ambient_rebased_start`] will advance an
 /// ambient emitter's `start_ns`.
 fn ambient_next_rebase_ns(rec: &EmitterRec) -> Option<u64> {
-    if rec.life_ms() != 0 || rec.draw_instances() == 0 {
+    if !rec.is_looping() || rec.draw_instances() == 0 {
         return None;
     }
     let period_ns = ambient_period_ns(rec);
@@ -302,14 +311,15 @@ fn ambient_next_rebase_ns(rec: &EmitterRec) -> Option<u64> {
     rec.start_time_ns().checked_add(threshold)
 }
 
-/// Compute the phase-preserving 60 s rebased `start_ns` for an ambient emitter
-/// (`life_ms == 0`), or `None` if no rebase is needed at `planned_ns`.
+/// Compute the phase-preserving 60 s rebased `start_ns` for an ambient loop
+/// ([`EmitterRec::is_looping`]), or `None` if no rebase is needed at
+/// `planned_ns`.
 ///
 /// Leaves at least `max(period_ns, 1 s)` of slack behind `planned_ns` so a
 /// subsequent replan that steps `planned_ns` slightly earlier never makes
 /// `planned_ns < start_ns` (which would blank the emitter).
 fn ambient_rebased_start(rec: &EmitterRec, planned_ns: u64) -> Option<u64> {
-    if rec.life_ms() != 0 || rec.draw_instances() == 0 {
+    if !rec.is_looping() || rec.draw_instances() == 0 {
         return None;
     }
     let start = rec.start_time_ns();
@@ -361,7 +371,7 @@ struct EmitterSchedule {
     evaluated_ns: u64,
     scale_bits: u32,
     any_drawing: bool,
-    /// True while a finite one-shot emitter (`life_ms > 0`) was drawing on the
+    /// True while a one-shot emitter (not a loop) was drawing on the
     /// last evaluated frame; guarantees `emitter_wake_ns` returns `Some(0)`
     /// until the post-expiry erase frame renders.
     oneshot_drawing: bool,
@@ -1382,6 +1392,9 @@ impl Store {
             .emitter_parts
             .binary_search_by_key(&(index as u32), |&(seg, _)| seg)
             .unwrap_or_else(|p| p);
+        // Counted like the other band lists' growth (cold: a new emitter
+        // segment past the list's capacity).
+        let grows = band.emitter_parts.len() == band.emitter_parts.capacity();
         band.emitter_parts.insert(pos, (index as u32, new_part));
         band.emitter_live += need;
         Self::copy_emitter_shadow(band, delta, runs, max_rows, block.first, need);
@@ -1391,6 +1404,7 @@ impl Store {
         }
         band.list_dirty = true;
         band.schedule.dirty = true;
+        self.stats.table_grows += u64::from(grows);
         true
     }
 
@@ -1579,11 +1593,14 @@ impl Store {
             let start = block.first as usize;
             let end = start + part.used as usize;
             for rec in &band.emitter_records[start..end] {
-                if rec.draw_instances() == 0 {
+                if rec.draw_instances() == 0 || is_invisible_loop(rec, scale) {
                     continue;
                 }
                 let start_ns = rec.start_time_ns();
                 match rec.life_ns() {
+                    // A zero life without the loop bit has expired whenever
+                    // it is evaluated: no draw, no wake, no transition.
+                    Some(0) => {}
                     Some(life_ns) => {
                         let end_ns = start_ns.saturating_add(life_ns);
                         if planned_ns < start_ns {
@@ -1609,10 +1626,8 @@ impl Store {
                         } else {
                             any_drawing = true;
                             let step = rec.loop_step_ns(scale);
-                            if step != u64::MAX {
-                                loop_min_step_ns =
-                                    Some(loop_min_step_ns.map_or(step, |cur| cur.min(step)));
-                            }
+                            loop_min_step_ns =
+                                Some(loop_min_step_ns.map_or(step, |cur| cur.min(step)));
                         }
                     }
                 }
@@ -1638,8 +1653,12 @@ impl Store {
     }
 
     /// Next host timestamp (nanoseconds) when overlay-band emitters need a
-    /// frame, or `None` when idle. `O(1)` read of the cached schedule.
-    pub(crate) fn emitter_wake_ns(&self, include_looping: bool) -> Option<u64> {
+    /// frame (`Some(0)`: every refresh), or `None` when idle or not
+    /// `visible`. `O(1)` read of the cached schedule.
+    pub(crate) fn emitter_wake_ns(&self, visible: bool) -> Option<u64> {
+        if !visible {
+            return None;
+        }
         let band = self.band.as_deref()?;
         if band.emitter_live == 0 {
             return None;
@@ -1650,16 +1669,12 @@ impl Store {
         } else {
             s.oneshot_future_start_ns
         };
-        let looping = if include_looping {
-            let step_wake = s
-                .loop_min_step_ns
-                .map(|step| s.evaluated_ns.saturating_add(step));
-            match (step_wake, s.loop_future_start_ns) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            }
-        } else {
-            None
+        let step_wake = s
+            .loop_min_step_ns
+            .map(|step| s.evaluated_ns.saturating_add(step));
+        let looping = match (step_wake, s.loop_future_start_ns) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
         };
         match (oneshot, looping) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -1667,7 +1682,7 @@ impl Store {
         }
     }
 
-    /// Count ambient emitters (`life_ms == 0`) whose `start_ns` lags
+    /// Count ambient loops ([`EmitterRec::is_looping`]) whose `start_ns` lags
     /// `planned_ns` past the 60 s rebase threshold.
     #[cold]
     #[inline(never)]
@@ -1694,7 +1709,7 @@ impl Store {
         count
     }
 
-    /// Rebase ambient emitters (`life_ms == 0`) in the CPU shadow, write the
+    /// Rebase ambient loops ([`EmitterRec::is_looping`]) in the CPU shadow, write the
     /// updated 64-byte records to the GPU emitter slab through `sink`, and
     /// advance the cached `next_rebase_ns` watermark.
     #[cold]

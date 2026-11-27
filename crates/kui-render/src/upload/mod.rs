@@ -220,6 +220,12 @@ pub struct UploadStats {
     pub writes_refused: u64,
     /// Completion polls that failed other than by timing out.
     pub poll_errors: u64,
+    /// Frames that began while a composite's overlay-band draws had not
+    /// been noted (`WindowRenderer::note_band_submission`): a host that
+    /// skipped the note. A debug build panics there; a release build
+    /// waits for every submission so far (counted in
+    /// [`Self::upload_waits`] too) instead of writing unfenced.
+    pub unnoted_band_waits: u64,
 }
 
 /// Where one batch of writes goes; the window's code writes through it.
@@ -578,6 +584,28 @@ impl Uploader {
         if self.mode == Mode::InPlace {
             self.mode = Mode::Undecided;
         }
+    }
+
+    /// A composite read this window's slabs in a submission the host never
+    /// noted ([`Self::note_external_submission`]): submit an empty command
+    /// buffer, which the queue orders after every submission so far (the
+    /// composite's included), note it as the window's own and wait for it
+    /// (bounded, counted). Every later in-place write and block retirement
+    /// then follows the composite's completion, as if it had been noted.
+    /// Called between frames only (the mode is undecided there).
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn fence_unnoted(&mut self, shared: &DeviceShared) {
+        self.stats.unnoted_band_waits += 1;
+        if self.lost || shared.is_lost() {
+            // A lost device runs nothing more: no composite to wait for, and
+            // no submit (wgpu would report it as an error).
+            return;
+        }
+        let encoder = gpu::encoder(shared.device());
+        let index = gpu::submit(shared, encoder, &mut self.lock);
+        self.note_external_submission(index);
+        self.wait_idle(shared);
     }
 
     /// Run the frame's completion check if it has not run: whether the

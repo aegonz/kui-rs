@@ -423,6 +423,7 @@ fn wgsl_constants_match_rust() {
         ("EMITTER_EASE_MASK", EMITTER_EASE_MASK),
         ("EMITTER_PALETTE_SHIFT", EMITTER_PALETTE_SHIFT),
         ("EMITTER_PALETTE_MASK", EMITTER_PALETTE_MASK),
+        ("EMITTER_LOOP", crate::EMITTER_LOOP),
         ("PAINT_SLOT_MASK", Paint32::SLOT_MASK),
         ("PAINT_ALPHA_SHIFT", Paint32::ALPHA_SHIFT),
         ("SLOT_REF_INDEX_MASK", SlotRef::MAX_INDEX),

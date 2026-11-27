@@ -25,8 +25,9 @@
 //! is `Send`, never shared; the [`DeviceShared`] it was made on is shared
 //! by every window of the device.
 
+use std::cell::Cell;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use kui_records::{
     DashEntry, DeltaFlags, EmitterGlobals, EmitterRec, FrameDelta, FrameGlobals, GlyphRec, LineRec,
@@ -1121,6 +1122,11 @@ enum Draw {
 const BAND_ITEMS_RESERVE: usize = 256;
 
 /// Overlay-band state owned by [`WindowRenderer`].
+///
+/// The three flags are `Cell`s, not atomics: [`WindowRenderer::composite`]
+/// sets them through `&self`, and a window is `Send` but never `Sync` (see
+/// `device.rs`: it lives on one render thread and is never shared), so a
+/// composite's steady frame pays plain stores (R4-4ab M6).
 struct BandState {
     /// Active overlay-band direct draw items (in painter's order), encoded
     /// into the composite pass directly after the retained target.
@@ -1128,14 +1134,14 @@ struct BandState {
     /// Whether the overlay band needs a composite present: either active band
     /// draws changed since the last composite, or the band became empty after
     /// a previous composite drew band pixels (one clean present clears them).
-    dirty: AtomicBool,
+    dirty: Cell<bool>,
     /// Whether the last [`WindowRenderer::composite`] encoded active
     /// overlay-band draws onto the drawable.
-    drawn_last: AtomicBool,
+    drawn_last: Cell<bool>,
     /// Whether a [`WindowRenderer::composite`] encoded overlay-band draws from
     /// this window's slabs whose submission has not yet been noted via
     /// [`WindowRenderer::note_band_submission`].
-    encoded: AtomicBool,
+    encoded: Cell<bool>,
     /// Planned timestamp used by the last `update_band` pass.
     last_planned_ns: Option<u64>,
     /// Whether `items` currently contains at least one emitter draw.
@@ -1148,9 +1154,9 @@ impl BandState {
     fn new(max_runs: u32) -> Self {
         Self {
             items: Vec::with_capacity((max_runs as usize).min(BAND_ITEMS_RESERVE)),
-            dirty: AtomicBool::new(false),
-            drawn_last: AtomicBool::new(false),
-            encoded: AtomicBool::new(false),
+            dirty: Cell::new(false),
+            drawn_last: Cell::new(false),
+            encoded: Cell::new(false),
             last_planned_ns: None,
             has_emitter_items: false,
             emitter_globals: None,
@@ -1351,13 +1357,18 @@ impl WindowRenderer {
 
     fn begin(&mut self) -> bool {
         if !self.frame_begun {
+            let unnoted = self
+                .band
+                .as_deref_mut()
+                .is_some_and(|b| *b.encoded.get_mut());
             debug_assert!(
-                self.band
-                    .as_deref_mut()
-                    .is_none_or(|b| !*b.encoded.get_mut()),
+                !unnoted,
                 "WindowRenderer::composite drew overlay band items without a matching \
                  WindowRenderer::note_band_submission call before the next frame"
             );
+            if unnoted {
+                self.fence_unnoted_band();
+            }
             self.frame_begun = true;
             let in_place = self.uploader.begin_frame(&self.shared);
             // Read after the poll: a destroyed device reports its loss there.
@@ -1368,6 +1379,22 @@ impl WindowRenderer {
             return in_place;
         }
         self.uploader.begin_frame(&self.shared)
+    }
+
+    /// The release build's answer to a host that composited overlay-band
+    /// draws and never noted the submission (a debug build panics in
+    /// [`Self::begin`] first): the frame waits for every submission so far,
+    /// the composite's included, rather than write in place under it or
+    /// retire blocks it may still read ([`UploadStats::unnoted_band_waits`]).
+    /// An un-wired host pays a wait a frame; a wired host and a window with
+    /// no band never come here.
+    #[cold]
+    #[inline(never)]
+    fn fence_unnoted_band(&mut self) {
+        if let Some(band) = self.band.as_deref_mut() {
+            *band.encoded.get_mut() = false;
+        }
+        self.uploader.fence_unnoted(&self.shared);
     }
 
     /// One zero-timeout completion check on the window's last submission,
@@ -1580,6 +1607,14 @@ impl WindowRenderer {
             Self::upload_retained_records(shared, uploader, store, delta, &placed, frame);
         if store.has_band_state() {
             apply_band_emitters(shared, uploader, store, groups, delta, frame, &mut report);
+            // The emitter clock is the delta's planned present time: a host
+            // that never writes it leaves every delayed start in the future
+            // and re-arms the same past wake each frame (R4-4ab M4).
+            debug_assert!(
+                delta.target.host_ns != 0 || !store.has_emitters(),
+                "a FrameDelta applied while overlay-band emitters live must carry its \
+                 planned present time (delta.target.host_ns)"
+            );
             if store.emitter_schedule_dirty() {
                 store.sync_emitter_schedule(*planned_time_ns, config.scale);
             }
@@ -2021,6 +2056,7 @@ impl WindowRenderer {
                 self.store.band_painter(),
                 self.store.emitter_records(),
                 planned_ns,
+                self.config.scale,
                 &mut band.items,
             );
             if band.items.capacity() > cap_before {
@@ -2232,11 +2268,24 @@ impl WindowRenderer {
     /// Update the planned presentation time when the compositor replans a
     /// frame's target present timestamp without a new [`FrameDelta`].
     ///
-    /// When live overlay-band emitters exist and no composite submission is
-    /// un-noted, immediately updates the emitter schedule, refreshes band draw
-    /// items if an emitter started or expired across the replan, and writes
-    /// the 16-byte [`EmitterGlobals`] uniform so a subsequent
-    /// [`Self::composite`] evaluates at `target`.
+    /// When live overlay-band emitters exist, immediately updates the emitter
+    /// schedule, refreshes band draw items if an emitter started or expired
+    /// across the replan, and writes the 16-byte [`EmitterGlobals`] uniform
+    /// so a subsequent [`Self::composite`] evaluates at `target`.
+    ///
+    /// Call it between [`Self::render`] and [`Self::composite`], or between
+    /// frames once the last composite is noted
+    /// ([`Self::note_band_submission`]). A replan after a composite whose
+    /// submission is not yet noted trips a `debug_assert!` (a release build
+    /// waits for every submission so far before it writes the uniform, as
+    /// [`Self::note_band_submission`] says).
+    ///
+    /// Cost: on a staged frame the uniform write goes out as a queue
+    /// submission of its own. The supported order (render, replan,
+    /// composite) is almost always staged, because the retained pass was
+    /// just submitted, so a host that replans every frame pays two
+    /// submissions a frame. If that shows in a measurement, the write can
+    /// ride the composite's encoder instead.
     pub fn note_replanned_target(&mut self, target: PresentTime) {
         let _own = AllocRegion::Own.enter();
         if target.host_ns == 0 || target.host_ns == self.planned_time_ns {
@@ -2252,13 +2301,13 @@ impl WindowRenderer {
     #[cold]
     #[inline(never)]
     fn replan_band_emitters(&mut self, planned_ns: u64) {
-        if self
-            .band
-            .as_deref_mut()
-            .is_some_and(|b| *b.encoded.get_mut())
-        {
-            return;
-        }
+        debug_assert!(
+            self.band
+                .as_deref_mut()
+                .is_none_or(|b| !*b.encoded.get_mut()),
+            "WindowRenderer::note_replanned_target after a composite whose submission was \
+             not noted: call it between render and composite, or note the composite first"
+        );
         let scale = self.config.scale;
         if self.frame_begun {
             let tick = self.store.sync_emitter_schedule(planned_ns, scale);
@@ -2279,6 +2328,7 @@ impl WindowRenderer {
                 self.store.band_painter(),
                 self.store.emitter_records(),
                 planned_ns,
+                scale,
                 &mut band.items,
             );
             if band.items.capacity() > cap_before {
@@ -2305,20 +2355,28 @@ impl WindowRenderer {
     }
 
     /// Next host timestamp (nanoseconds) when overlay-band emitters need a
-    /// frame, or `None` when idle.
+    /// frame, or `None` when idle. `Some(0)` means every refresh: a frame at
+    /// each of the display's presents, not a deadline in the past.
     ///
-    /// - Finite one-shot emitters (`life_ms > 0`): returns `Some(0)` while
-    ///   drawing (including across expiry until the post-expiry erase frame
-    ///   has rendered), `Some(start_ns)` when only delayed one-shots exist,
-    ///   and `None` once expired and erased.
-    /// - Ambient looping emitters (`life_ms == 0`): included only when
-    ///   `include_looping` is `true` (pass `false` when the window is occluded
-    ///   or hidden). Returns `Some(last_planned_ns + min_step_ns)` using each
-    ///   emitter's perceptual-step interval ([`EmitterRec::loop_step_ns`]), or
-    ///   `Some(start_ns)` when delayed.
+    /// - `visible == false` (the window is occluded, minimized or hidden):
+    ///   `None` for every emitter, one-shots included. A hidden window does
+    ///   no emitter work; the first frame after it is shown again evaluates
+    ///   at its own planned time, so a one-shot that ended meanwhile is
+    ///   erased there and one still running carries on.
+    /// - One-shot emitters: `Some(0)` while drawing (including across expiry
+    ///   until the post-expiry erase frame has rendered), `Some(start_ns)`
+    ///   when only delayed one-shots exist, and `None` once expired and
+    ///   erased. A zero life without [`EmitterRec::looping`] has expired.
+    /// - Ambient loops ([`EmitterRec::looping`]): `Some(last_planned_ns +
+    ///   min_step_ns)` using each loop's perceptual-step interval
+    ///   ([`EmitterRec::loop_step_ns`]), or `Some(start_ns)` when delayed.
     /// - Non-band windows return `None` in a single pointer check.
-    pub fn emitter_wake_ns(&self, include_looping: bool) -> Option<u64> {
-        self.store.emitter_wake_ns(include_looping)
+    ///
+    /// The schedule reads the planned time each [`FrameDelta`] carries
+    /// (`delta.target.host_ns`): a host that leaves it 0 never advances
+    /// it, and a debug build asserts on such a delta while emitters live.
+    pub fn emitter_wake_ns(&self, visible: bool) -> Option<u64> {
+        self.store.emitter_wake_ns(visible)
     }
 
     /// Whether the window currently has active overlay-band (`Layer::Overlay`)
@@ -2340,11 +2398,7 @@ impl WindowRenderer {
     /// During an awaited resync it may remain `true` for one composite pass,
     /// which encodes no band draws and clears the flag.
     pub fn has_band_work(&self) -> bool {
-        !self.lost
-            && self
-                .band
-                .as_deref()
-                .is_some_and(|b| b.dirty.load(Ordering::Relaxed))
+        !self.lost && self.band.as_deref().is_some_and(|b| b.dirty.get())
     }
 
     /// Fence subsequent in-place slab writes and block retirements against
@@ -2360,10 +2414,14 @@ impl WindowRenderer {
     /// Must be called after the frame's [`Self::render`] and [`Self::composite`]
     /// have completed (never between [`Self::apply`] and [`Self::render`]), and
     /// before the next frame begins (`apply`, `render`, `write_texture`, or
-    /// `begin_frame`): violating either trips a `debug_assert!`. If multiple
-    /// composites are submitted before the next frame, note the index of the
-    /// last submitted composite. Do not drop a command encoder after calling
-    /// [`Self::composite`] without submitting and noting it.
+    /// `begin_frame`): violating either trips a `debug_assert!`. A release
+    /// build whose next frame begins with the note missing waits there for
+    /// every submission so far instead, counted in
+    /// [`UploadStats::unnoted_band_waits`]: safe, but a stall a frame, so a
+    /// host must still note. If multiple composites are submitted before the
+    /// next frame, note the index of the last submitted composite. Submit
+    /// the composite's encoder before the next frame begins; one dropped
+    /// unsubmitted after [`Self::composite`] still costs that wait.
     pub fn note_band_submission(&mut self, index: wgpu::SubmissionIndex) -> bool {
         let _own = AllocRegion::Own.enter();
         debug_assert!(
@@ -2495,10 +2553,10 @@ impl WindowRenderer {
             band,
         );
         if track_present && let Some(b) = band_state {
-            b.drawn_last.store(has_band, Ordering::Relaxed);
-            b.dirty.store(false, Ordering::Relaxed);
+            b.drawn_last.set(has_band);
+            b.dirty.set(false);
             if has_band {
-                b.encoded.store(true, Ordering::Relaxed);
+                b.encoded.set(true);
             }
         }
     }

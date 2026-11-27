@@ -9,8 +9,9 @@
 //!   clear composite (`Outcome::IdenticalComposite`, 0 retained draws), and
 //!   return to 0 idle frames afterwards.
 //! - Identical `planned_time_ns` yields bit-identical pixels, and ambient
-//!   emitters (`life_ms == 0`) rebase every 60 s with zero phase drift over
-//!   multi-day uptimes.
+//!   loops (`EmitterRec::looping`) rebase every 60 s with zero phase drift
+//!   over multi-day uptimes; a zero life without the loop bit draws nothing
+//!   and wakes nothing.
 //! - 60 animated emitter ticks skip the retained pass and allocate 0 bytes in
 //!   `AllocRegion::Own`.
 //! - Emitter slab writes are fenced against in-flight composite submissions
@@ -765,7 +766,9 @@ fn verify_mixed_quad_and_emitter_expiry(
     );
 }
 
+/// `life_ms == 0` builds the two records as loops ([`EmitterRec::looping`]).
 fn build_ambient_and_burst_delta(w: u32, h: u32, start_ns: u64, life_ms: u16) -> FrameDelta {
+    let looped = |rec: EmitterRec| if life_ms == 0 { rec.looping() } else { rec };
     let mut delta = FrameDelta::new();
     delta.flags.insert(DeltaFlags::FULL);
     delta.write_row(root_prop(), root_row(1.0, 0.0, 0.0));
@@ -785,7 +788,7 @@ fn build_ambient_and_burst_delta(w: u32, h: u32, start_ns: u64, life_ms: u16) ->
         Layer::Overlay,
         0,
         &[
-            sample_burst(
+            looped(sample_burst(
                 [42.0, 64.0],
                 7,
                 EmitterShape::Spark,
@@ -793,15 +796,15 @@ fn build_ambient_and_burst_delta(w: u32, h: u32, start_ns: u64, life_ms: u16) ->
                 start_ns,
                 life_ms,
                 RowIndex::ZERO,
-            ),
-            sample_ring(
+            )),
+            looped(sample_ring(
                 [88.0, 64.0],
                 8,
                 EmitterBlend::Over,
                 start_ns,
                 life_ms,
                 RowIndex::ZERO,
-            )
+            ))
             .with_ambient_period_s(1.0),
         ],
     );
@@ -810,7 +813,7 @@ fn build_ambient_and_burst_delta(w: u32, h: u32, start_ns: u64, life_ms: u16) ->
 
 /// Two windows evaluated at identical `delta.target` (including 100-day uptime
 /// vs low uptime at identical age) produce bit-identical pixels, and ambient
-/// emitters (`life_ms == 0`) rebase cleanly every 60 s with zero phase drift
+/// loops ([`EmitterRec::looping`]) rebase cleanly every 60 s with zero phase drift
 /// over 10 days and without blanking if `planned_ns` steps backward after a
 /// rebase.
 #[test]
@@ -859,7 +862,7 @@ fn emitter_determinism_and_60s_ambient_rebase() {
 }
 
 fn verify_ambient_rebase_and_backward_replan(shared: &Arc<DeviceShared>, w: u32, h: u32) {
-    // Ambient looping emitter (life_ms == 0) across 10 days (864,000 exact 1s cycles).
+    // Ambient loops (`looping()`) across 10 days (864,000 exact 1s cycles).
     // Evaluate 10 ms past a 1 s cycle boundary so a 50 ms backward replan crosses
     // the cycle edge (which would blank without >= 1 s rebase slack).
     let amb_start = 10_000_000_000u64;
@@ -1174,6 +1177,45 @@ fn emitter_submission_is_fenced_and_slab_grows() {
         ) > 2000,
         "80 grown emitters drew cleanly"
     );
+
+    verify_emitter_parts_growth_is_counted(&mut win, &target, start_ns, eval_ns);
+}
+
+/// R4-4ab M9: eight more emitter segments grow the band's emitter-part list
+/// (it starts empty), and that growth is counted with the other band lists'.
+fn verify_emitter_parts_growth_is_counted(
+    win: &mut WindowRenderer,
+    target: &RetainedTarget,
+    start_ns: u64,
+    eval_ns: u64,
+) {
+    let table_before = win.counters().store.table_grows;
+    let mut more = FrameDelta::new();
+    more.target = PresentTime { host_ns: eval_ns };
+    for seg in 10..18u32 {
+        let x = 40.0 + (seg - 10) as f32 * 52.0;
+        push_emitters(
+            &mut more,
+            seg,
+            Layer::Overlay,
+            u64::from(seg),
+            &[sample_ring(
+                [x, 400.0],
+                2,
+                EmitterBlend::Over,
+                start_ns,
+                200,
+                RowIndex::ZERO,
+            )],
+        );
+    }
+    win.apply(&more);
+    let table_after = win.counters().store.table_grows;
+    assert!(
+        table_after > table_before,
+        "the emitter-part list's growth is counted ({table_before} -> {table_after})"
+    );
+    win.render(target);
 }
 
 fn srgb_u8_to_linear(c: u8) -> f32 {
@@ -1509,6 +1551,7 @@ fn emitter_wake_contract_replan_period_and_zero_safety() {
     verify_note_replanned_target_between_render_and_composite(&shared);
     verify_min_period_clamp_parity(&shared);
     verify_degenerate_emitter_safety(&shared);
+    verify_zero_life_without_loop_bit_has_expired(&shared);
 }
 
 fn verify_final_erase_wake_contract(shared: &Arc<DeviceShared>) {
@@ -1521,6 +1564,38 @@ fn verify_final_erase_wake_contract(shared: &Arc<DeviceShared>) {
     // Non-band window returns None immediately.
     assert_eq!(win.emitter_wake_ns(true), None);
     assert_eq!(win.emitter_wake_ns(false), None);
+
+    // A delayed one-shot wakes at its start while visible, never while
+    // hidden.
+    let mut delayed = FrameDelta::new();
+    delayed.flags.insert(DeltaFlags::FULL);
+    delayed.target = PresentTime {
+        host_ns: start_ns - 40_000_000,
+    };
+    delayed.write_row(root_prop(), root_row(1.0, 0.0, 0.0));
+    push_backdrop(&mut delayed, w as f32, h as f32, base);
+    push_emitters(
+        &mut delayed,
+        1,
+        Layer::Overlay,
+        0,
+        &[sample_ring(
+            [48.0, 48.0],
+            1,
+            EmitterBlend::Over,
+            start_ns,
+            200,
+            RowIndex::ZERO,
+        )],
+    );
+    win.apply(&delayed);
+    win.render(&target);
+    assert_eq!(win.emitter_wake_ns(true), Some(start_ns));
+    assert_eq!(
+        win.emitter_wake_ns(false),
+        None,
+        "a hidden window never wakes for a delayed one-shot"
+    );
 
     // Finite one-shot [10.0 s, 10.2 s): near expiry (10.192 s) -> wake Some(0)
     // until the post-expiry erase frame renders at 10.208 s, then None.
@@ -1552,7 +1627,11 @@ fn verify_final_erase_wake_contract(shared: &Arc<DeviceShared>) {
     let idx = composite_and_note(shared, &mut win, &target, &onto);
     shared.wait(&idx, READ_BOUND).expect("near-expiry draw");
     assert_eq!(win.emitter_wake_ns(true), Some(0));
-    assert_eq!(win.emitter_wake_ns(false), Some(0));
+    assert_eq!(
+        win.emitter_wake_ns(false),
+        None,
+        "a hidden window does zero work, one-shots included (R4-4ab M4)"
+    );
 
     // Even after advancing target past expiry BEFORE render, wake stays Some(0)
     // so the erase frame is guaranteed to run.
@@ -1597,6 +1676,7 @@ fn verify_occlusion_and_perceptual_loop_wake_contract(shared: &Arc<DeviceShared>
         row: RowIndex::ZERO,
     })
     .with_alpha(64)
+    .looping()
     .with_ambient_period_s(6.0);
     let mut full = FrameDelta::new();
     full.flags.insert(DeltaFlags::FULL);
@@ -1641,6 +1721,7 @@ fn verify_occlusion_and_perceptual_loop_wake_contract(shared: &Arc<DeviceShared>
         life_ms: 0,
         row: RowIndex::ZERO,
     })
+    .looping()
     .with_ambient_period_s(0.5);
     let mut fast_delta = FrameDelta::new();
     fast_delta.target = PresentTime { host_ns: t_loop1 };
@@ -1770,6 +1851,7 @@ fn verify_min_period_clamp_parity(shared: &Arc<DeviceShared>) {
             life_ms: 0,
             row: RowIndex::ZERO,
         })
+        .looping()
         .with_ambient_period_s(MIN_AMBIENT_PERIOD_S)],
     );
     win_p.apply(&delta_p);
@@ -1843,7 +1925,8 @@ fn verify_degenerate_emitter_safety(shared: &Arc<DeviceShared>) {
                 start_ns,
                 life_ms: 0,
                 row: RowIndex::ZERO,
-            }),
+            })
+            .looping(),
             EmitterRec::ring(RingSpec {
                 anchor: [f32::NAN, 48.0],
                 from_r: f32::NAN,
@@ -1856,7 +1939,18 @@ fn verify_degenerate_emitter_safety(shared: &Arc<DeviceShared>) {
                 start_ns,
                 life_ms: 0,
                 row: RowIndex::ZERO,
-            }),
+            })
+            .looping(),
+            sample_ring(
+                [48.0, 48.0],
+                1,
+                EmitterBlend::Over,
+                start_ns,
+                0,
+                RowIndex::ZERO,
+            )
+            .looping()
+            .with_alpha(0),
         ],
     );
     win_z.apply(&delta_z);
@@ -1864,8 +1958,11 @@ fn verify_degenerate_emitter_safety(shared: &Arc<DeviceShared>) {
     assert_eq!(
         win_z.emitter_wake_ns(true),
         None,
-        "zero-count / zero-width / NaN emitters must request zero wakes"
+        "zero-count / zero-width / NaN / alpha-0 emitters must request zero wakes"
     );
+    // R4-4ab M8: an invisible loop is no draw item, so a frame drawn for
+    // another reason owes no composite for it.
+    assert_eq!(win_z.band_draw_count(), 0, "invisible loops are culled");
     let idx_z = composite_and_note(shared, &mut win_z, &target_z, &onto_z);
     shared.wait(&idx_z, READ_BOUND).expect("degenerate draw");
     assert_eq!(
@@ -1876,4 +1973,129 @@ fn verify_degenerate_emitter_safety(shared: &Arc<DeviceShared>) {
         0,
         "degenerate emitters must draw zero pixels"
     );
+    let mut other = FrameDelta::new();
+    other.target = PresentTime {
+        host_ns: start_ns + 66_000_000,
+    };
+    push_backdrop(&mut other, w as f32, h as f32, Color::rgb(14, 18, 26));
+    win_z.apply(&other);
+    win_z.render(&target_z);
+    assert!(
+        !win_z.has_band_work(),
+        "a frame drawn for another reason owes no composite for invisible loops"
+    );
+}
+
+/// R4-4ab M2: a visible burst and ring whose life rounds to 0 ms, without
+/// `looping()`, have already expired: no draw item, no wake, no band work,
+/// no pixel, before or after their start. The same records made loops draw
+/// and wake (the positive control).
+fn verify_zero_life_without_loop_bit_has_expired(shared: &Arc<DeviceShared>) {
+    let (w, h) = (96u32, 96u32);
+    let base = Color::rgb(12, 18, 26);
+    let start_ns = 7_000_000_000u64;
+    let records = |looped: bool| {
+        let burst = sample_burst(
+            [32.0, 48.0],
+            1,
+            EmitterShape::Disc,
+            EmitterBlend::Over,
+            start_ns,
+            0,
+            RowIndex::ZERO,
+        );
+        let ring = sample_ring(
+            [64.0, 48.0],
+            1,
+            EmitterBlend::Over,
+            start_ns,
+            0,
+            RowIndex::ZERO,
+        );
+        if looped {
+            [burst.looping(), ring.looping()]
+        } else {
+            [burst, ring]
+        }
+    };
+    for looped in [false, true] {
+        for planned in [start_ns - 5_000_000, start_ns + 50_000_000] {
+            let (mut win, target) = common::window(shared, w, h);
+            let onto = drawable(shared, w, h);
+            let mut delta = FrameDelta::new();
+            delta.flags.insert(DeltaFlags::FULL);
+            delta.target = PresentTime { host_ns: planned };
+            delta.write_row(root_prop(), root_row(1.0, 0.0, 0.0));
+            delta
+                .write_palette(1, &[PaletteEntry::from_color(Color::rgb(255, 255, 255))])
+                .expect("palette");
+            push_backdrop(&mut delta, w as f32, h as f32, base);
+            push_emitters(&mut delta, 1, Layer::Overlay, 0, &records(looped));
+            win.apply(&delta);
+            win.render(&target);
+            let drawing = looped && planned >= start_ns;
+            let wake = win.emitter_wake_ns(true);
+            if !looped {
+                assert_eq!(wake, None, "a zero life wakes nothing (planned {planned})");
+                assert_eq!(win.band_draw_count(), 0, "a zero life is no draw item");
+                assert!(!win.has_band(), "a zero life is no band");
+            } else if drawing {
+                assert!(wake.is_some_and(|t| t > planned), "a loop wakes: {wake:?}");
+                assert_eq!(win.band_draw_count(), 2, "both loops draw");
+            } else {
+                assert_eq!(wake, Some(start_ns), "a delayed loop wakes at its start");
+            }
+            let idx = composite_and_note(shared, &mut win, &target, &onto);
+            shared.wait(&idx, READ_BOUND).expect("zero-life draw");
+            let changed = differing(&read_drawable(shared, &onto), &target.read_pixels(shared));
+            if drawing {
+                assert!(
+                    changed > 50,
+                    "positive control: the loops drew ({changed} px)"
+                );
+            } else {
+                assert_eq!(
+                    changed, 0,
+                    "nothing drew (looped {looped}, planned {planned})"
+                );
+            }
+        }
+    }
+}
+
+/// R4-4ab M4: the emitter clock is each delta's planned present time. A host
+/// that applies a delta with `target.host_ns == 0` while emitters live has
+/// not wired it, and a debug build says so at once.
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "planned present time")]
+fn a_delta_without_a_planned_time_panics_while_emitters_live() {
+    let shared = common::shared();
+    let (w, h) = (64u32, 64u32);
+    let (mut win, target) = common::window(&shared, w, h);
+    let mut full = FrameDelta::new();
+    full.flags.insert(DeltaFlags::FULL);
+    full.target = PresentTime {
+        host_ns: 1_000_000_000,
+    };
+    full.write_row(root_prop(), root_row(1.0, 0.0, 0.0));
+    push_backdrop(&mut full, w as f32, h as f32, Color::rgb(10, 10, 10));
+    push_emitters(
+        &mut full,
+        1,
+        Layer::Overlay,
+        0,
+        &[sample_ring(
+            [32.0, 32.0],
+            1,
+            EmitterBlend::Over,
+            1_000_000_000,
+            200,
+            RowIndex::ZERO,
+        )],
+    );
+    win.apply(&full);
+    win.render(&target);
+    // The next frame forgets its planned time.
+    win.apply(&FrameDelta::new());
 }
