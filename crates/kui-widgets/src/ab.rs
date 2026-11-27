@@ -396,7 +396,7 @@ struct LeafList(StateId<Leaves>);
 
 impl Component for LeafList {
     fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-        rd.local(&rd.state(self.0).tick);
+        let _ = rd.local(&rd.state(self.0).tick);
         for key in 0..LEAVES as u64 {
             ui.key(key).add(Leaf(key));
         }
@@ -473,7 +473,9 @@ pub enum RebindStep {
 /// Per frame the tick changes, the root's view re-runs, and the builder
 /// rebinds every button: one props compare each (the label, its style,
 /// the action, the finish, the look). It is the compare path a change to
-/// widget props, actions or the builder reshapes.
+/// widget props, actions or the builder reshapes. Every label is the one
+/// shared `&'static str`, so a label compare returns on its pointer: the
+/// rows time that compare, not a byte compare of distinct labels.
 pub struct RebindLoad {
     phases: Phases,
     delta: FrameDelta,

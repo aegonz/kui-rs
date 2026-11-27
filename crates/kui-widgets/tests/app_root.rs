@@ -153,3 +153,25 @@ fn a_change_the_view_reads_costs_one_deck_compare_more_than_under_a_root() {
         assert_eq!(app.rect(kids[1]), Some([0.0, 0.0, side, side]));
     }
 }
+
+/// Two top nodes of different sizes.
+#[derive(PartialEq)]
+struct Pair;
+
+impl Component for Pair {
+    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        ui.sized(SizedBox::fixed(Size::new(30.0, 60.0)), |_| {});
+        ui.sized(SizedBox::fixed(Size::new(90.0, 20.0)), |_| {});
+    }
+}
+
+#[test]
+fn every_top_node_of_the_view_is_loose_at_the_origin_over_the_deck() {
+    let (phases, _) = window(1.0, |_, themes| AppRoot::new(themes, Pair));
+    let kids = children(&phases, phases.root());
+    assert_eq!(kids.len(), 3, "the deck and the view's two nodes");
+    assert_eq!(phases.rect(kids[0]), Some([0.0, 0.0, 640.0, 400.0]));
+    assert_eq!(phases.rect(kids[1]), Some([0.0, 0.0, 30.0, 60.0]));
+    assert_eq!(phases.rect(kids[2]), Some([0.0, 0.0, 90.0, 20.0]));
+    assert_eq!(phases.rect(phases.root()), Some([0.0, 0.0, 640.0, 400.0]));
+}

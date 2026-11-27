@@ -672,7 +672,7 @@ fn a_node_that_unmounts_itself_in_build_leaves_nothing() {
     }
     impl Body for Leaver {
         fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
-            rd.local(&rd.state(self.st).locals[0]);
+            let _ = rd.local(&rd.state(self.st).locals[0]);
             let node = cx.node();
             cx.unmount(node, |_| {}).unwrap();
         }
@@ -805,11 +805,11 @@ impl Body for Between {
         let kept = &rd.state(self.kept).locals[0];
         if self.reads_gone {
             let gone = rd.state(self.gone);
-            rd.local(&gone.locals[self.around.0]);
-            rd.local(kept);
-            rd.local(&gone.locals[self.around.1]);
+            let _ = rd.local(&gone.locals[self.around.0]);
+            let _ = rd.local(kept);
+            let _ = rd.local(&gone.locals[self.around.1]);
         } else {
-            rd.local(kept);
+            let _ = rd.local(kept);
         }
     }
 }
@@ -1403,14 +1403,14 @@ impl Cutter {
 impl Body for Cutter {
     fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
         self.builds += 1;
-        rd.local(&rd.state(self.st).locals[0]);
+        let _ = rd.local(&rd.state(self.st).locals[0]);
         for node in std::mem::take(&mut self.cut) {
             cx.unmount(node, |_| {}).unwrap();
         }
     }
     fn paint(&mut self, rd: &Rd<'_, lane::Paint>, _cx: &mut PaintCx<'_>) {
         self.paints += 1;
-        rd.local(&rd.state(self.st).locals[1]);
+        let _ = rd.local(&rd.state(self.st).locals[1]);
     }
 }
 

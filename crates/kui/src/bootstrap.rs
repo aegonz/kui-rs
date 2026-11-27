@@ -36,6 +36,7 @@ use kui_widgets::{AppRoot, Component, Theme, Themes};
 ///     }
 /// }
 ///
+/// # #[cfg(feature = "default-theme")]
 /// fn main() -> Result<(), RunError> {
 ///     App::new(kui::theme_rubber::THEME)
 ///         .title("Hello")
@@ -43,6 +44,8 @@ use kui_widgets::{AppRoot, Component, Theme, Themes};
 ///         .resizable(true)
 ///         .run(|_cx| Hello)
 /// }
+/// # #[cfg(not(feature = "default-theme"))]
+/// # fn main() {}
 /// ```
 #[derive(Debug, Clone)]
 #[must_use]

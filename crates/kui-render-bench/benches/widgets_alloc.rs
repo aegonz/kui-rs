@@ -5,7 +5,9 @@
 //! button's finish alternates so its node repaints.
 //!
 //! The equal row is the compare path that a change to widget props, actions
-//! or the builder reshapes. Each frame asserts its own counts (the view ran,
+//! or the builder reshapes. All 1,000 labels are one shared `&'static str`,
+//! so each label compare returns on its pointer; the rows do not time a byte
+//! compare of distinct labels. Each frame asserts its own counts (the view ran,
 //! every node was compared, only the changed button ran a lane), so a row
 //! that did less stops instead of reading as faster.
 //!

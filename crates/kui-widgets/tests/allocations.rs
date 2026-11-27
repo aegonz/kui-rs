@@ -86,7 +86,7 @@ struct Screen(Option<StateId<Model>>);
 impl Component for Screen {
     fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
         let model = rd.state(self.0.expect("attached"));
-        rd.local(&model.tick);
+        let _ = rd.local(&model.tick);
         ui.column(Flex::column().gap(4.0), |ui| {
             ui.padding(EdgeInsets::all(8.0), |ui| {
                 ui.row(Flex::row(), |ui| {

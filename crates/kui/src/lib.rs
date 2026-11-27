@@ -154,6 +154,7 @@
 //! let _ = kui::core::phase::Phases::new(Default::default(), || {}, root);
 //!
 //! // An app's window shows it on a theme (not called here: it opens one).
+//! # #[cfg(feature = "default-theme")]
 //! fn _main() -> Result<(), RunError> {
 //!     App::new(kui::theme_rubber::THEME).run(|_cx| Screen { rows: vec![1, 2] })
 //! }

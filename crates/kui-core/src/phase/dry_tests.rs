@@ -148,7 +148,7 @@ impl List {
 impl Body for List {
     fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
         self.builds += 1;
-        rd.local(&rd.state(self.st).flags[1]);
+        let _ = rd.local(&rd.state(self.st).flags[1]);
         let node = cx.node();
         let Some(c) = cx.constraints() else {
             return;
