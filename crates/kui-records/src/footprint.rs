@@ -145,25 +145,39 @@ impl Footprint for QuadRec {
     /// in hand.
     #[inline]
     fn run_flags(&self, [x0, y0, x1, y1]: [f32; 4]) -> u8 {
-        // One test for every record. The variant's high bit is an inset
-        // shadow's (or the reserved variant's, which draws nothing). The
-        // gradient bit is a rect's alone: the setters leave a shadow
-        // without it, and a record that sets it anyway draws full, which
-        // draws every quad.
+        // The variant's high bit is an inset shadow's (or the reserved
+        // variant's, which draws nothing). The gradient bit is a rect's
+        // alone: the setters leave a shadow without it, and a record that
+        // sets it anyway draws full, which draws every quad.
         const _: () = assert!(
             flags::QUAD_FULL & flags::QUAD_VARIANT_MASK
                 == (QuadVariant::InsetShadow as u32) << flags::QUAD_VARIANT_SHIFT,
             "the full variant bit is an inset shadow's"
         );
+        const _: () = assert!(
+            flags::QUAD_FULL & flags::QUAD_GRADIENT != 0,
+            "a gradient draws full"
+        );
+        let wide = || x1 - x0 >= Run::WIDE_SPAN && y1 - y0 >= Run::WIDE_SPAN;
+        // The common record first: a snapped flat rect with square corners
+        // is plain and slim, from the one mask test (its variant is 0 and
+        // it has no gradient), with no test of its own for the slim bit.
+        // Testing the slim bit first cost every record of a run about one
+        // instruction (core/paint_full, +1.39 %).
+        if self.flags & (flags::SNAP | flags::QUAD_VARIANT_MASK | flags::QUAD_GRADIENT)
+            == flags::SNAP
+            && self.radii == [0, 0]
+        {
+            return Run::SNAPPED_PLAIN | Run::SLIM | (u8::from(wide()) * Run::WIDE);
+        }
         let slim = u8::from(self.flags & flags::QUAD_FULL == 0) * Run::SLIM;
-        // Most quads are not snapped plain ones: one test, and no float work.
         if self.flags & (flags::SNAP | flags::QUAD_VARIANT_MASK) != flags::SNAP
             || self.radii != [0, 0]
         {
             return slim;
         }
-        let wide = x1 - x0 >= Run::WIDE_SPAN && y1 - y0 >= Run::WIDE_SPAN;
-        Run::SNAPPED_PLAIN | (u8::from(wide) * Run::WIDE) | slim
+        // A snapped square gradient strip: plain, and full by its gradient.
+        Run::SNAPPED_PLAIN | (u8::from(wide()) * Run::WIDE)
     }
 }
 
@@ -432,6 +446,92 @@ mod tests {
         let line = LineRec::new([0.0, 3.0], [8.0, 3.0], 4.0, Paint::slot(1), R0)
             .with_common_flags(flags::SNAP);
         assert_eq!(flags_of(&line), 0);
+    }
+
+    /// The plain-first [`QuadRec::run_flags`] classifies as the slim-first
+    /// formula it replaced: every combination of the flag bits a quad uses,
+    /// three gradient angles, zero and non-zero radii (-0 among them), on
+    /// wide, thin, unordered, empty and NaN rects, with the bounds the
+    /// recorder passes and with the raw rect. A plain-first test that leaves
+    /// the gradient bit out of its mask (planted) is told apart.
+    #[test]
+    fn plain_first_run_flags_match_the_slim_first_formula() {
+        fn slim_first(quad: &QuadRec, [x0, y0, x1, y1]: [f32; 4]) -> u8 {
+            let slim = u8::from(quad.flags & flags::QUAD_FULL == 0) * Run::SLIM;
+            if quad.flags & (flags::SNAP | flags::QUAD_VARIANT_MASK) != flags::SNAP
+                || quad.radii != [0, 0]
+            {
+                return slim;
+            }
+            let wide = x1 - x0 >= Run::WIDE_SPAN && y1 - y0 >= Run::WIDE_SPAN;
+            Run::SNAPPED_PLAIN | (u8::from(wide) * Run::WIDE) | slim
+        }
+        fn planted(quad: &QuadRec, [x0, y0, x1, y1]: [f32; 4]) -> u8 {
+            if quad.flags & (flags::SNAP | flags::QUAD_VARIANT_MASK) == flags::SNAP
+                && quad.radii == [0, 0]
+            {
+                let wide = x1 - x0 >= Run::WIDE_SPAN && y1 - y0 >= Run::WIDE_SPAN;
+                return Run::SNAPPED_PLAIN | Run::SLIM | (u8::from(wide) * Run::WIDE);
+            }
+            u8::from(quad.flags & flags::QUAD_FULL == 0) * Run::SLIM
+        }
+        let bits = [
+            flags::SNAP,
+            flags::PIXEL_FIXED,
+            flags::LIT0,
+            flags::LIT1,
+            flags::OPAQUE,
+            1 << flags::QUAD_VARIANT_SHIFT,
+            2 << flags::QUAD_VARIANT_SHIFT,
+            flags::QUAD_AUX_LITERAL,
+            flags::QUAD_GRADIENT,
+            flags::QUAD_INSET_MIRROR,
+        ];
+        let angles = [
+            0,
+            1 << flags::QUAD_GRADIENT_ANGLE_SHIFT,
+            flags::QUAD_GRADIENT_ANGLE_MASK,
+        ];
+        let radii_set = [[0, 0], [1, 0], [0, 1 << 16], [0x8000, 0]];
+        let rects = [
+            [0.0, 0.0, 10.0, 10.0],
+            [10.0, 10.0, 0.0, 0.0],
+            [0.0, 0.0, 10.0, 1.9],
+            [0.0, 0.0, 1.0, 10.0],
+            [0.0, 0.0, 2.0, 2.0],
+            [0.0; 4],
+            [0.0, 0.0, f32::NAN, 10.0],
+        ];
+        let (mut cases, mut planted_apart) = (0, 0);
+        for set in 0_u32..1 << bits.len() {
+            let word = bits
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| set & (1 << i) != 0)
+                .fold(0, |word, (_, &bit)| word | bit);
+            for angle in angles {
+                for radii in radii_set {
+                    for rect in rects {
+                        let mut quad = QuadRec::new(rect, Paint::slot(1), R0);
+                        quad.flags = word | angle;
+                        quad.radii = radii;
+                        for bounds in [quad.local_bounds(), rect] {
+                            let want = slim_first(&quad, bounds);
+                            assert_eq!(
+                                quad.run_flags(bounds),
+                                want,
+                                "flags {:#x}, radii {radii:?}, bounds {bounds:?}",
+                                quad.flags
+                            );
+                            planted_apart += usize::from(planted(&quad, bounds) != want);
+                            cases += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 1024 * 3 * 4 * 7 * 2);
+        assert!(planted_apart > 0, "the planted formula is told apart");
     }
 
     #[test]

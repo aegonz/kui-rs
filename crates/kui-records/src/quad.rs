@@ -308,16 +308,29 @@ impl ShadowShape {
 impl QuadRec {
     /// A filled rect with square corners and no border, drawn with `row`.
     pub const fn new(rect: [f32; 4], fill: Paint, row: RowIndex) -> Self {
-        Self {
-            rect,
+        // A copy of an all-zero record with the four words that vary set
+        // after: the same bytes as a field-by-field literal, but LLVM then
+        // stores the zero words through the zero register. From the literal
+        // it pairs the zero `u32`s (`radii`, and `border` with `border_bits`)
+        // into two vector stores of one zero register, which it makes again
+        // after each call: one instruction more on every quad
+        // `PaintCx::fill_rect` records (core/paint_equal, +1.07 %).
+        const BLANK: QuadRec = QuadRec {
+            rect: [0.0; 4],
             radii: [0, 0],
-            fill: fill.word(),
+            fill: Paint32::palette(0, 0),
             border: Paint32::palette(0, 0),
             border_bits: 0,
             aux: 0,
-            row: row.get(),
-            flags: fill.apply_flag(0, 0),
-        }
+            row: 0,
+            flags: 0,
+        };
+        let mut quad = BLANK;
+        quad.rect = rect;
+        quad.fill = fill.word();
+        quad.row = row.get();
+        quad.flags = fill.apply_flag(0, 0);
+        quad
     }
 
     /// A filled `kui_types::Rect`.
@@ -664,6 +677,54 @@ mod tests {
         let refilled = quad.with_fill(Paint::Literal(Color::BLUE));
         assert_eq!(refilled.fill_paint(), Some(Paint::Literal(Color::BLUE)));
         assert_eq!(refilled.with_fill(Paint::slot(2)).flags() & flags::LIT0, 0);
+    }
+
+    /// [`QuadRec::new`] copies a blank record and sets four words (for its
+    /// codegen); its bytes are the field-by-field literal's, at run time
+    /// and in a `const`. A literal one word apart is told apart.
+    #[test]
+    fn new_writes_the_literal_bytes() {
+        let literal = |rect, fill: Paint, row: RowIndex| QuadRec {
+            rect,
+            radii: [0, 0],
+            fill: fill.word(),
+            border: Paint32::palette(0, 0),
+            border_bits: 0,
+            aux: 0,
+            row: row.get(),
+            flags: fill.apply_flag(0, 0),
+        };
+        let rects = [
+            [0.0, 0.0, 10.0, 5.0],
+            [-0.0, f32::NAN, f32::INFINITY, -3.5],
+            [0.0; 4],
+        ];
+        let fills = [
+            Paint::slot(0),
+            Paint::slot(9),
+            Paint::Literal(Color::RED),
+            Paint::Literal(Color::TRANSPARENT),
+        ];
+        let mut cases = 0;
+        for rect in rects {
+            for fill in fills {
+                for row in [RowIndex::ZERO, RowIndex::test(4)] {
+                    assert_eq!(
+                        bytemuck::bytes_of(&QuadRec::new(rect, fill, row)),
+                        bytemuck::bytes_of(&literal(rect, fill, row)),
+                        "{rect:?} {fill:?} {row:?}"
+                    );
+                    cases += 1;
+                }
+            }
+        }
+        assert_eq!(cases, 24);
+        const AT_COMPILE: QuadRec =
+            QuadRec::new([1.0, 2.0, 3.0, 4.0], Paint::slot(3), RowIndex::ZERO);
+        let at_run = literal([1.0, 2.0, 3.0, 4.0], Paint::slot(3), RowIndex::ZERO);
+        assert_eq!(bytemuck::bytes_of(&AT_COMPILE), bytemuck::bytes_of(&at_run));
+        let apart = QuadRec { aux: 1, ..at_run };
+        assert_ne!(bytemuck::bytes_of(&AT_COMPILE), bytemuck::bytes_of(&apart));
     }
 
     #[test]
