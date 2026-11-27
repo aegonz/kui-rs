@@ -43,7 +43,8 @@ mod rows;
 mod segments;
 
 use kui_records::{
-    EMITTER_REBASE_INTERVAL_NS, EmitterRec, FrameDelta, KindId, Layer, OrderEdit, Run, SegmentWrite,
+    EMITTER_REBASE_INTERVAL_NS, EmitterRec, FrameDelta, KindId, Layer, OrderEdit, QuadRec, Run,
+    SegmentWrite, flags,
 };
 
 use alloc::{KindAlloc, capacity_for};
@@ -555,6 +556,25 @@ fn entry_of(
     }
 }
 
+/// With debug assertions: a quad run flagged [`Run::SLIM`] holds only
+/// records the slim pipeline draws ([`flags::QUAD_FULL`] clear). The store
+/// copies a run's records as they are and its entry takes the run's class,
+/// so a slim draw holds only slim records.
+#[inline]
+fn debug_check_slim(delta: &FrameDelta, run: &Run) {
+    if cfg!(debug_assertions)
+        && run.flags & Run::SLIM != 0
+        && let Some(quads) = delta.run_records::<QuadRec>(run)
+    {
+        debug_assert!(
+            quads
+                .iter()
+                .all(|quad| quad.flags() & flags::QUAD_FULL == 0),
+            "a slim quad run holds a full record"
+        );
+    }
+}
+
 /// What painter's order sorts a live segment by.
 fn sort_key(&(layer, key, index): &(Layer, u64, u32)) -> (u8, u64, u32) {
     (layer as u8, key, index)
@@ -659,6 +679,9 @@ pub(crate) struct Store {
     /// when `order_dirty`.
     order: Vec<(Layer, u64, u32)>,
     painter: Vec<PRun>,
+    /// The painter entries drawn full ([`PRun::slim`] false): with none a
+    /// build of the lists does no class work.
+    full_entries: u32,
     order_dirty: bool,
     /// The painter list must be walked again.
     painter_dirty: bool,
@@ -742,6 +765,7 @@ impl Store {
             budget: Budget::new(config.budget_bytes),
             order: Vec::with_capacity(segments),
             painter: Vec::with_capacity(runs),
+            full_entries: 0,
             order_dirty: false,
             painter_dirty: false,
             addresses_all: false,
@@ -2162,6 +2186,7 @@ impl Store {
         let mut at = 0;
         for run in runs {
             if run.kind == kind && run.count > 0 && run.row < self.max_rows {
+                debug_check_slim(delta, run);
                 let start = run.offset as usize;
                 let bytes = &arena[start..start + run.count as usize * size];
                 span[at..at + bytes.len()].copy_from_slice(bytes);
@@ -2208,6 +2233,7 @@ impl Store {
             let mut at = u64::from(block.first) * size_u64;
             for run in delta.runs_of(write) {
                 if run.kind == kind && run.count > 0 && run.row < max_rows {
+                    debug_check_slim(delta, run);
                     let start = run.offset as usize;
                     let source = &arena[start..start + run.count as usize * size];
                     sink.write(at, source);
@@ -2673,6 +2699,12 @@ impl Store {
         self.band.as_deref().is_some_and(|band| band.changed)
     }
 
+    /// Of [`Self::painter`]'s entries, those drawn full ([`PRun::slim`]
+    /// false).
+    pub(crate) fn full_entries(&self) -> u32 {
+        self.full_entries
+    }
+
     /// The painter entries whose first record or count the last
     /// [`Self::refresh`] changed, when it walked no list again and noted
     /// them all.
@@ -2785,6 +2817,7 @@ impl Store {
         for (i, (entry, run)) in entries.iter_mut().zip(runs).enumerate() {
             let read = entry_of(run, &bases, &mut offsets);
             if (entry.slot, entry.first, entry.count, entry.slim) != read {
+                self.full_entries = self.full_entries + u32::from(entry.slim) - u32::from(read.3);
                 (entry.slot, entry.first, entry.count, entry.slim) = read;
                 changed = true;
                 if self.readdressed.len() < self.readdressed.capacity() {
@@ -2830,6 +2863,7 @@ impl Store {
         self.painter_dirty = false;
         self.stats.rebuilds += 1;
         self.painter.clear();
+        let mut full = 0u32;
         for at in 0..self.order.len() {
             let index = self.order[at].2 as usize;
             let bases = self.bases(index);
@@ -2840,6 +2874,7 @@ impl Store {
             let mut offsets = [0u32; DRAWN.len()];
             for (i, run) in self.table.runs_of(index).iter().enumerate() {
                 let (slot, first, count, slim) = entry_of(run, &bases, &mut offsets);
+                full += u32::from(!slim);
                 let grows = self.painter.len() == self.painter.capacity();
                 self.stats.table_grows += u64::from(grows);
                 self.painter.push(PRun {
@@ -2852,6 +2887,7 @@ impl Store {
                 });
             }
         }
+        self.full_entries = full;
     }
 
     /// Sort live overlay-band segments incrementally in `O(band)` by

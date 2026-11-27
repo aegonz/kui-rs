@@ -477,6 +477,13 @@ impl Encoder {
             + d.lists.capacity()
     }
 
+    /// The bytes the main lists' scratch holds room for. For tests that an
+    /// address-only frame grows none of it.
+    #[cfg(feature = "testing")]
+    pub(crate) fn lists_capacity(&self) -> usize {
+        self.lists.capacity()
+    }
+
     /// The damaged rects [`Self::gather`] found.
     pub(crate) fn damage_rects(&self) -> &[Rect] {
         &self.damage.rects.rects
@@ -717,6 +724,8 @@ impl Encoder {
             // hit's ends with a barrier, an epoch with no hits (its highest
             // layer 0) as one with them.
             let (mut from, mut open) = (0, 0u32);
+            // The rect's lists hold a full entry: the build does class work.
+            let mut any_full = false;
             while from < hits.len() {
                 let epoch = self.layering.epoch_of(hits[from]);
                 while open < epoch {
@@ -745,7 +754,9 @@ impl Encoder {
                         .distinct
                         .binary_search(&layers[p as usize])
                         .unwrap_or(0);
-                    damage.painter.push(painter[p as usize]);
+                    let entry = painter[p as usize];
+                    any_full |= !entry.slim;
+                    damage.painter.push(entry);
                     damage.layer.push(dense as u32);
                 }
                 damage.max_layer.push(damage.distinct.len() as u32 - 1);
@@ -767,6 +778,7 @@ impl Encoder {
                     self.direct_min,
                     room,
                     false,
+                    any_full,
                 )
                 .map_err(|_| Full::Overflow)?;
             if damage.items.len() + damage.lists.items.len() > damage.items.capacity() {

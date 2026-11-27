@@ -66,8 +66,12 @@ pub const DIRECT_MIN: u32 = 4096;
 ///
 /// That is the default, for a block of slim quad runs between full runs of
 /// one list. A shorter block joins the full draw, so a page that mixes the
-/// two takes a bounded number of draws, never one a run: a list of `n`
-/// records draws at most `2n / SLIM_MIN + 1` times.
+/// two takes a bounded number of draws, never one a run: a list's stretch
+/// of `n` ordered records between its direct units (or the list's ends)
+/// draws at most `2n / SLIM_MIN + 1` times. A patch that turns an entry
+/// full draws its sub-list full in place; the next build splits it again.
+/// The bench scenes `quad_mix/{small,large}/b{128,256,512,1024}` measure
+/// the split against no split.
 ///
 /// Measured on `rrect/145k` with every (B+1)-th quad a gradient (R2a-n S5
 /// revision 4, not a quiet window):
@@ -306,8 +310,14 @@ impl Encoder {
     }
 
     /// The ring slab now holds regions of `region_instances`, none read by
-    /// a running submission: build the lists again into it.
-    pub(crate) fn ring_grown(&mut self, region_instances: u32, painter: &[PRun]) {
+    /// a running submission: build the lists again into it, from the
+    /// painter list with `full_entries` entries drawn full.
+    pub(crate) fn ring_grown(
+        &mut self,
+        region_instances: u32,
+        painter: &[PRun],
+        full_entries: u32,
+    ) {
         self.ring.region_instances = region_instances;
         self.ring.tags = [0; RING_REGIONS];
         self.ring.current = 0;
@@ -315,13 +325,14 @@ impl Encoder {
         self.damage.ring_grown();
         self.lists.reserve(region_instances);
         self.stats.ring_grows += 1;
-        self.build(painter, false, self.spans);
+        self.build(painter, full_entries > 0, false, self.spans);
     }
 
     /// Build the lists into the current ring regions, with `spans` and
-    /// slack or exact. One that passes a region asks the ring to grow
-    /// (`may_grow`) when it can, and draws run by run for now.
-    fn build(&mut self, painter: &[PRun], may_grow: bool, spans: bool) {
+    /// slack or exact; `any_full`, the painter list may hold an entry drawn
+    /// full. One that passes a region asks the ring to grow (`may_grow`)
+    /// when it can, and draws run by run for now.
+    fn build(&mut self, painter: &[PRun], any_full: bool, may_grow: bool, spans: bool) {
         self.spans = spans;
         let built = self.lists.build(
             painter,
@@ -330,6 +341,7 @@ impl Encoder {
             self.direct_min,
             self.ring.region_instances,
             spans,
+            any_full,
         );
         if let Err(needed) = built {
             let most = u64::from(self.ring.most);
@@ -412,7 +424,7 @@ impl Encoder {
         self.stale = false;
         prepared.rebuilt = true;
         self.stats.list_builds += 1;
-        self.build(store.painter(), true, spans);
+        self.build(store.painter(), store.full_entries() > 0, true, spans);
         prepared
     }
 

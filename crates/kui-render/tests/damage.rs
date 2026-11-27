@@ -14,8 +14,8 @@ use kui_records::{
     QuadRec, RowIndex, RowKind, RowLocal, SegmentHeader, SegmentId, flags,
 };
 use kui_render::{
-    DeviceOptions, DeviceShared, EncodeMode, FrameReport, Outcome, RetainedTarget, TextureWrite,
-    WindowConfig, WindowRenderer,
+    DeviceOptions, DeviceShared, EncodeMode, FrameReport, Outcome, RetainedTarget, SLIM_MIN,
+    TextureWrite, WindowConfig, WindowRenderer,
 };
 use kui_types::Color;
 
@@ -2628,4 +2628,99 @@ fn a_row_that_becomes_a_viewport_and_back_is_redrawn_right() {
     delta.reset();
     delta.write_row(PropId::new(1, 0).expect("small"), plain);
     pair.damaged_holding(&delta, [150, 100, 180, 130], "plain again");
+}
+
+/// Damage lists with full records: a grid of cells, each one run of
+/// quads (a flat rounded outer one, a middle one that is now and then a
+/// gradient, and on some cells an inset shadow), under big translucent
+/// overlays. At a slim threshold of 0 every slim block between full entries
+/// is cut out, so an overlay's damage rect, over many cells, draws its
+/// cells' list in several slim and full draws. Frame upon frame of
+/// recoloured overlays and flipped cells is drawn in damaged rects and
+/// equals a full redraw by the full pipeline alone.
+#[test]
+fn damage_lists_with_full_records_draw_right() {
+    const COLUMNS: u32 = 12;
+    const CELLS: u32 = COLUMNS * 9;
+    const OVERLAYS: u32 = 3;
+    let cell = |index: u32, gradient: bool| -> Vec<QuadRec> {
+        let (x, y) = (
+            (index % COLUMNS) as f32 * 20.0,
+            (index / COLUMNS) as f32 * 20.0,
+        );
+        let outer = literal([x + 2.0, y + 2.0, x + 18.0, y + 18.0], BLUE, 0).with_radii([3.0; 4]);
+        let middle = literal([x + 4.0, y + 4.0, x + 16.0, y + 16.0], RED, 0);
+        let middle = if gradient {
+            middle.with_gradient(Paint::Literal(Color::rgba(250, 220, 40, 230)), 135.0)
+        } else {
+            middle
+        };
+        let mut quads = vec![outer, middle];
+        if index.is_multiple_of(5) {
+            quads.push(QuadRec::inset_shadow(
+                [x + 3.0, y + 3.0, x + 17.0, y + 17.0],
+                Paint::Literal(Color::rgba(10, 10, 20, 200)),
+                [1.5, 1.5],
+                2.0,
+                0.0,
+                RowIndex::ZERO,
+            ));
+        }
+        quads
+    };
+    let overlay = |index: u32, shade: u8| -> QuadRec {
+        let left = 15.0 + index as f32 * 70.0;
+        literal(
+            [left, 25.0, left + 90.0, 150.0],
+            Color::rgba(shade, 255 - shade, 128, 90),
+            0,
+        )
+    };
+    let mut pair = Pair::new(config(CLEAR));
+    pair.damaged.set_quad_split(0, true);
+    pair.reference.set_quad_split(SLIM_MIN, false);
+    let mut rng = Rng(0x3c6e_f372_fe94_f82b);
+    let mut gradients: Vec<bool> = (0..CELLS).map(|_| rng.below(4) == 0).collect();
+    let mut delta = FrameDelta::new();
+    delta.write_row(common::root_prop(), common::root_row(1.0, 0.0, 0.0));
+    for index in 0..CELLS {
+        write_quads(&mut delta, index, &cell(index, gradients[index as usize]));
+    }
+    for index in 0..OVERLAYS {
+        write_quads(&mut delta, CELLS + index, &[overlay(index, 40)]);
+    }
+    pair.apply(&delta);
+    assert_eq!(pair.render().outcome, Outcome::Full);
+    assert_eq!(pair.differing(), 0, "the first frame");
+    let (mut damaged, mut split) = (0u32, 0u32);
+    for frame in 1..=40u32 {
+        delta.reset();
+        if frame % 2 == 1 {
+            let index = rng.below(u64::from(OVERLAYS)) as u32;
+            write_quads(
+                &mut delta,
+                CELLS + index,
+                &[overlay(index, (frame * 37) as u8)],
+            );
+        } else {
+            for _ in 0..=rng.below(2) {
+                let index = rng.below(u64::from(CELLS)) as u32;
+                gradients[index as usize] = !gradients[index as usize];
+                write_quads(&mut delta, index, &cell(index, gradients[index as usize]));
+            }
+        }
+        pair.apply(&delta);
+        let report = pair.render();
+        let what = format!("frame {frame}");
+        if matches!(report.outcome, Outcome::Damaged(_)) {
+            damaged += 1;
+            // Under an overlay's rect the cells' list is cut: slim draws
+            // between the full ones.
+            split += u32::from(report.full_draws > 0 && report.draws > report.full_draws + 1);
+        }
+        pair.assert_reserved(&what);
+        assert_eq!(pair.differing(), 0, "{what}: {report:?}");
+    }
+    assert!(damaged > 30, "{damaged} frames drawn in rects");
+    assert!(split > 10, "{split} frames drew split damage lists");
 }
