@@ -451,11 +451,14 @@ impl ChassisMotion {
     ///
     /// Writes nothing when unchanged on non-full frames after initialization, so
     /// controls at rest emit zero row writes and release-ease frames perform
-    /// zero `Scope` state lookups.
+    /// zero `Scope` state lookups. The first run is always the cold one, which
+    /// ends it ([`Self::finish_first_run`]), so the warm run stores no flag.
     pub(crate) fn write_props(&mut self, cx: &mut PropsCx<'_>, look: Look, enabled: bool) {
         let Some(row0) = cx.row(0) else {
             return;
         };
+        // Read once: `cx` goes to calls between the three tests below.
+        let force = cx.full() || !self.initialized();
         let was_active = self.is_active();
         self.row0 = Some(row0);
         let parent = cx.origin_row().and_then(|p| RowIndex::new(p.index()).ok());
@@ -504,7 +507,7 @@ impl ChassisMotion {
             [[s, 0.0], [0.0, s], [half_w * (1.0 - s), half_h * (1.0 - s)]]
         };
 
-        if cx.full() || !self.initialized() || affine != self.last_affine {
+        if force || affine != self.last_affine {
             cx.delta().write_row(
                 row0,
                 RowLocal::new(parent, RowKind::Affine).with_affine(affine),
@@ -512,7 +515,7 @@ impl ChassisMotion {
             self.last_affine = affine;
         }
 
-        if (cx.full() || !self.initialized() || self.has_fade() || self.last_opacity != 1.0)
+        if (force || self.has_fade() || self.last_opacity != 1.0)
             && let Some(row1) = cx.row(1)
         {
             let opacity = if !enabled || muted_or_off || !self.has_fade() {
@@ -520,7 +523,7 @@ impl ChassisMotion {
             } else {
                 cx.anim_value(CH_FADE).map_or(1.0, |v| v.clamp(0.0, 1.0))
             };
-            if cx.full() || !self.initialized() || opacity != self.last_opacity {
+            if force || opacity != self.last_opacity {
                 let mut local = RowLocal::new(RowIndex::new(row0.index()).ok(), RowKind::Opacity);
                 local.opacity = opacity;
                 cx.delta().write_row(row1, local);
@@ -543,8 +546,17 @@ impl ChassisMotion {
         if was_active && !self.is_active() {
             cx.request_paint();
         }
+    }
 
-        *self.ambient_flags.get_mut() &= !FLAG_UNINITIALIZED;
+    /// End the first `Props` run, after [`Self::write_props`] wrote every row.
+    /// Only the cold run calls it: the gate sends every run before this one
+    /// cold ([`AMBIENT_SYNC`] holds [`FLAG_UNINITIALIZED`]). A node with no
+    /// row stays uninitialized, as `write_props` returns before writing.
+    #[inline]
+    pub(crate) fn finish_first_run(&mut self, cx: &PropsCx<'_>) {
+        if cx.row(0).is_some() {
+            *self.ambient_flags.get_mut() &= !FLAG_UNINITIALIZED;
+        }
     }
 
     /// Cold ambient effect synchronizer (`WFX2`, §3.5, §5), run by a

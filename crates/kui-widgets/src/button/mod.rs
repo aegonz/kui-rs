@@ -780,6 +780,7 @@ impl<C, W: CueTrigger> ButtonBody<C, W> {
                 .sync_ambient_cold(cx, target, feel, button.fx, state, focused);
         }
         self.motion.write_props(cx, look, button.enabled);
+        self.motion.finish_first_run(cx);
         button
             .cue_watch
             .poll(&mut self.cue_watch, rd, cx, look, button.finish, button.fx);
