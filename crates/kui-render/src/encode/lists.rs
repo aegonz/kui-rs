@@ -962,6 +962,23 @@ impl Lists {
                 return Self::rebuild(painter, &changed[at + 1..], direct_min);
             }
         }
+        // A grow may move an entry whose class the frame changed before its
+        // own patch counts it again; by now every changed entry is counted
+        // as it stands, and none full sits in a slim draw.
+        debug_assert!(
+            changed.iter().all(|&index| {
+                let entry = painter[index as usize];
+                self.span_of(index).is_none_or(|span| {
+                    span.full() != entry.slim
+                        && (entry.slim
+                            || self
+                                .items
+                                .get(self.sub_item[span.sub()] as usize)
+                                .is_none_or(|item| item.full))
+                })
+            }),
+            "a patched entry counted against its class, or full in a slim draw"
+        );
         Patch::Done
     }
 
@@ -1069,10 +1086,13 @@ impl Lists {
 
     /// Give entry `index` the span `span` and write its records there
     /// (as many as fit), then spare slots; with `own`, note the span's
-    /// slots as the entry's.
+    /// slots as the entry's. An entry the span counts as it stands that is
+    /// full must sit in a full draw; one a grow moves before its own patch
+    /// is checked when the patch ends ([`Self::patch`]).
     fn place(&mut self, index: u32, span: Span, entry: PRun, own: bool) {
         debug_assert!(
             entry.slim
+                || !span.full()
                 || self
                     .items
                     .get(self.sub_item[span.sub()] as usize)
@@ -1113,21 +1133,20 @@ impl Lists {
             ..span
         };
         self.place(index, grown, entry, true);
+        // A moved entry whose class the frame changed keeps its span's
+        // count until its own patch, later in the frame's (every change of
+        // class is one of the frame's changes), counts it again. Counting it
+        // here as well put a second call to `reclass` in the patch loop,
+        // which then kept the lists' fields in memory: about 25
+        // instructions more a changed entry (`render/quads_145k_churn`).
         for link in 0..self.chain.len() {
             let (next, pos, cap) = self.chain[link];
-            let mut moved = Span {
+            let moved = Span {
                 pos,
                 cap,
                 ..self.spans[next as usize]
             };
-            // A moved entry whose class the frame changed, not yet patched:
-            // it is counted again now, as its own patch would, which then
-            // finds it counted.
-            let next_entry = painter[next as usize];
-            if moved.full() == next_entry.slim {
-                moved = self.reclass(next, moved, !next_entry.slim);
-            }
-            self.place(next, moved, next_entry, true);
+            self.place(next, moved, painter[next as usize], true);
         }
         self.dirty.push(range);
         true
