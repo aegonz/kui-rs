@@ -153,7 +153,11 @@ wgpu-core = {{ path = "{vendor_wgpu}" }}
 cosmic-text = {{ path = "{vendor_cosmic}" }}
 "#
     );
-    let lib_rs = r"use kui::prelude::*;
+    // The prelude names neither `WindowOptions` nor `Config` (an app goes
+    // through `kui::App`), so the smoke crate reaches them by module path.
+    let lib_rs = r"use kui::app::WindowOptions;
+use kui::core::phase::Config;
+use kui::prelude::*;
 
 pub fn smoke() -> (WindowOptions, Config, Color) {
     (WindowOptions::default(), Config::default(), Color::BLACK)
