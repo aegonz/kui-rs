@@ -2146,6 +2146,7 @@ impl PropsCx<'_> {
     /// Normalized phase in `[0.0, 1.0)` modulo `period` computed in exact
     /// integer nanoseconds before narrowing to `f32` (zero precision loss over
     /// long uptimes), or `None` when paused/occluded or `period` is zero.
+    #[must_use]
     pub fn ambient_phase(&self, channel: u16, period: Duration) -> Option<f32> {
         self.anim()?.ambient_phase(self.node, channel, period)
     }
@@ -2153,6 +2154,7 @@ impl PropsCx<'_> {
     /// Sample the quantized closed-form [`crate::anim::LoopSpec`] value
     /// registered via [`super::Lease::register_loop`] on `(self.node(),
     /// channel)`, or `None` when paused, occluded, culled, or absent.
+    #[must_use]
     pub fn loop_value(&self, channel: u16) -> Option<f32> {
         self.anim()?
             .loop_value(self.node, channel, self.frame.scale)
