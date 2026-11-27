@@ -15,7 +15,7 @@ use kui_core::input::{
 use kui_core::layout::{Cross, EdgeInsets, Flex, Size, SizedBox};
 use kui_core::node::{MountSpec, NodeFlags, NodeId, NodeKind, SegmentSpec};
 use kui_core::phase::{
-    Action, ActionCx, BUILD, Body, Config, MEASURE, PAINT, PLACE, PROPS, PaintCx, Phases, Rd,
+    Action, ActionCx, BUILD, Body, Config, Lens, MEASURE, PAINT, PLACE, PROPS, PaintCx, Phases, Rd,
     StateId, TextConfig, lane,
 };
 use kui_core::visits::Visits;
@@ -33,9 +33,8 @@ use kui_types::Color;
 use kui_widgets::feel::{Layout, Recipe};
 use kui_widgets::theme::{CHROME_TOKENS, Srgb};
 use kui_widgets::{
-    Button, Component, Feel, FeelId, FieldLens, FieldState, Finish, Label, Palette, PaletteId,
-    Part, Root, Scheme, SchemeId, TextField, TextFieldBody, Theme, Themes, Token, Ui, Widget,
-    WidgetProps,
+    Button, Component, Feel, FeelId, FieldState, Finish, Label, Palette, PaletteId, Part, Root,
+    Scheme, SchemeId, TextField, TextFieldBody, Theme, Themes, Token, Ui, Widget, WidgetProps,
 };
 
 const THEME: Theme = kui_widgets::probe::THEME;
@@ -623,7 +622,7 @@ impl Component for FormScreen {
                 ui.row(Flex::row().cross(Cross::Baseline).gap(8.0), |ui| {
                     ui.add(Label::text("Symbol", self.style));
                     ui.add(
-                        TextField::of(st, |s| &s.primary, |s| &mut s.primary, self.style)
+                        TextField::of(FormState::primary(st), self.style)
                             .placeholder("Enter ticker")
                             .width(field_w)
                             .enabled(enabled_a)
@@ -632,7 +631,7 @@ impl Component for FormScreen {
                     );
                 });
                 ui.add(
-                    TextField::of(st, |s| &s.secondary, |s| &mut s.secondary, self.style)
+                    TextField::of(FormState::secondary(st), self.style)
                         .placeholder("Notes")
                         .width(field_w),
                 );
@@ -642,9 +641,12 @@ impl Component for FormScreen {
     }
 }
 
-type PrimaryFieldBody =
-    TextFieldBody<FieldLens<FormState>, Action<FormState, (), ()>, Action<FormState, (), ()>>;
-type SecondaryFieldBody = TextFieldBody<FieldLens<FormState>, (), ()>;
+type PrimaryFieldBody = TextFieldBody<
+    Lens<FormState, FieldState>,
+    Action<FormState, (), ()>,
+    Action<FormState, (), ()>,
+>;
+type SecondaryFieldBody = TextFieldBody<Lens<FormState, FieldState>, (), ()>;
 
 fn setup_form(scale: f32) -> (Phases, StateId<FormState>, Themes, StyleId, NodeId, NodeId) {
     let (cfg, style) = text_config();
@@ -907,12 +909,7 @@ fn enter_without_on_submit_and_non_editing_keys_bubble_to_ancestor() {
     impl Component for BubbleScreen {
         fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
             let st = self.st.unwrap();
-            ui.add(TextField::of(
-                st,
-                |s| &s.secondary,
-                |s| &mut s.secondary,
-                self.style,
-            ));
+            ui.add(TextField::of(FormState::secondary(st), self.style));
         }
     }
     struct BubblingRoot {
@@ -1888,7 +1885,7 @@ impl Component for IncScreen {
         let width = *rd.local(&m.width);
         ui.padding(EdgeInsets::all(12.0), |ui| {
             ui.add(
-                TextField::of(st, |s| &s.field, |s| &mut s.field, self.style)
+                TextField::of(IncState::field(st), self.style)
                     .placeholder("Hint")
                     .width(width)
                     .enabled(enabled),
@@ -1952,7 +1949,7 @@ fn build_inc_fresh(
     let mut mirror = OracleMirror::new(&library());
     step_frame(&mut phases, &mut delta, true);
     mirror.apply(&delta);
-    let node = nodes_of::<TextFieldBody<FieldLens<IncState>>>(&phases)[0];
+    let node = nodes_of::<TextFieldBody<Lens<IncState, FieldState>>>(&phases)[0];
     if snap.focused && snap.enabled {
         let mut pending = Pending::new();
         send_inputs(
@@ -2533,7 +2530,7 @@ impl Component for HeightFieldScreen {
         let h = *rd.local(&m.height);
         ui.sized(SizedBox::fixed(Size::new(140.0, h)), |ui| {
             ui.add(
-                TextField::of(self.st, |s| &s.field, |s| &mut s.field, self.style)
+                TextField::of(HeightFieldState::field(self.st), self.style)
                     .placeholder("Height test")
                     .width(140.0),
             );
@@ -2581,7 +2578,7 @@ fn build_height_field(
     let mut mirror = OracleMirror::new(&library());
     step_frame(&mut phases, &mut delta, true);
     mirror.apply(&delta);
-    let node = nodes_of::<TextFieldBody<FieldLens<HeightFieldState>>>(&phases)[0];
+    let node = nodes_of::<TextFieldBody<Lens<HeightFieldState, FieldState>>>(&phases)[0];
     if focused {
         let mut pending = Pending::new();
         send_inputs(
@@ -2754,18 +2751,8 @@ fn double_mounted_field_lens_panics_in_debug() {
     impl Component for DoubleLensScreen {
         fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
             ui.column(Flex::column().gap(8.0), |ui| {
-                ui.add(TextField::of(
-                    self.st,
-                    |s| &s.only,
-                    |s| &mut s.only,
-                    self.style,
-                ));
-                ui.add(TextField::of(
-                    self.st,
-                    |s| &s.only,
-                    |s| &mut s.only,
-                    self.style,
-                ));
+                ui.add(TextField::of(SharedForm::only(self.st), self.style));
+                ui.add(TextField::of(SharedForm::only(self.st), self.style));
             });
         }
     }
@@ -2942,10 +2929,8 @@ fn keyed_replace_of_field_in_one_frame_does_not_false_panic_and_place_records_ze
                 // a brand-new TextField against the same FieldState in one frame.
                 ui.key(epoch)
                     .add(TextField::new(self.standalone, self.style).width(160.0));
-                ui.key(100 + epoch).add(
-                    TextField::of(self.form, |s| &s.field, |s| &mut s.field, self.style)
-                        .width(180.0),
-                );
+                ui.key(100 + epoch)
+                    .add(TextField::of(KeyedForm::field(self.form), self.style).width(180.0));
             });
         }
     }
@@ -2972,7 +2957,7 @@ fn keyed_replace_of_field_in_one_frame_does_not_false_panic_and_place_records_ze
     step_frame(&mut phases, &mut delta, true);
 
     let first_standalone = nodes_of::<TextFieldBody<StateId<FieldState>>>(&phases)[0];
-    let first_lens = nodes_of::<TextFieldBody<FieldLens<KeyedForm>>>(&phases)[0];
+    let first_lens = nodes_of::<TextFieldBody<Lens<KeyedForm, FieldState>>>(&phases)[0];
     assert_eq!(
         phases.reads(first_standalone, PLACE).count(),
         0,
@@ -2992,7 +2977,7 @@ fn keyed_replace_of_field_in_one_frame_does_not_false_panic_and_place_records_ze
     assert_eq!(phases.recheck_paint(), []);
 
     let second_standalone = nodes_of::<TextFieldBody<StateId<FieldState>>>(&phases)[0];
-    let second_lens = nodes_of::<TextFieldBody<FieldLens<KeyedForm>>>(&phases)[0];
+    let second_lens = nodes_of::<TextFieldBody<Lens<KeyedForm, FieldState>>>(&phases)[0];
     assert_ne!(second_standalone, first_standalone);
     assert_ne!(second_lens, first_lens);
     assert_eq!(phases.reads(second_standalone, PLACE).count(), 0);

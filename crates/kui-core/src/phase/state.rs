@@ -129,6 +129,66 @@ tracked! {
 ///     struct Pair<T> { a: Local<T> }
 /// }
 /// ```
+///
+/// Each field gets a [`Lens`](crate::phase::Lens): an associated `const fn`
+/// named as the field, taking the state's handle. It reads and writes its
+/// field; two calls give equal lenses, so a view's props that hold one
+/// still compare, and the lenses of two fields differ:
+///
+/// ```
+/// use kui_core::cells::Local;
+/// use kui_core::phase::{Config, Phases};
+///
+/// kui_core::state! {
+///     pub struct Quote { pub bid: Local<f64>, pub ask: Local<f64> }
+/// }
+///
+/// let mut phases = Phases::new(Config::default(), || {}, ());
+/// let mut lease = phases.lease();
+/// let st = lease.insert_state(|cx| Quote { bid: cx.local(1.5), ask: cx.local(1.75) });
+/// let bid = Quote::bid(st);
+/// assert_eq!(bid.state(), st);
+/// let quote = lease.state(st).expect("inserted");
+/// assert_eq!(*bid.get(quote).get(&lease), 1.5);
+/// lease.update(st, |quote, marks| bid.get_mut(quote).set(marks, 1.25));
+/// assert_eq!(*lease.state(st).expect("inserted").bid.get(&lease), 1.25);
+/// assert_eq!(*lease.state(st).expect("inserted").ask.get(&lease), 1.75);
+/// assert_eq!(bid, Quote::bid(st), "two calls are equal");
+/// assert_ne!(bid, Quote::ask(st), "two fields differ");
+/// let other = lease.insert_state(|cx| Quote { bid: cx.local(0.0), ask: cx.local(0.0) });
+/// assert_ne!(bid, Quote::bid(other), "two states differ");
+/// ```
+///
+/// A lens is as visible as its field: from outside the state's module a
+/// public field's lens is named, and a private field's is not.
+///
+/// ```
+/// mod book {
+///     kui_core::state! {
+///         pub struct Book {
+///             pub rows: kui_core::cells::Local<u32>,
+///             note: kui_core::cells::Local<u32>,
+///         }
+///     }
+/// }
+/// fn rows(st: kui_core::phase::StateId<book::Book>) {
+///     let _ = book::Book::rows(st);
+/// }
+/// ```
+///
+/// ```compile_fail,E0624
+/// mod book {
+///     kui_core::state! {
+///         pub struct Book {
+///             pub rows: kui_core::cells::Local<u32>,
+///             note: kui_core::cells::Local<u32>,
+///         }
+///     }
+/// }
+/// fn note(st: kui_core::phase::StateId<book::Book>) {
+///     let _ = book::Book::note(st);
+/// }
+/// ```
 #[macro_export]
 macro_rules! state {
     (
@@ -171,7 +231,110 @@ macro_rules! state {
             const fn tracked<T: $crate::phase::Tracked>() {}
             $(tracked::<$ty>();)*
         };
+
+        // One lens per field, as visible as the field. Its two `fn`s are
+        // items, not closures: one address each, so two calls compare equal.
+        #[allow(dead_code, reason = "a state need not name every field's lens")]
+        #[allow(
+            clippy::self_named_constructors,
+            reason = "a field may share its state's name, and its lens the field's"
+        )]
+        impl $name {
+            $(
+                #[doc = ::core::concat!(
+                    "The lens of `", ::core::stringify!($field),
+                    "`: this state's handle and the two ways into the field.",
+                )]
+                #[doc = ""]
+                $(#[$field_meta])*
+                #[must_use]
+                $field_vis const fn $field(
+                    id: $crate::phase::StateId<Self>,
+                ) -> $crate::phase::Lens<Self, $ty> {
+                    fn get(state: &$name) -> &$ty {
+                        &state.$field
+                    }
+                    fn get_mut(state: &mut $name) -> &mut $ty {
+                        &mut state.$field
+                    }
+                    $crate::phase::Lens::new(id, get, get_mut)
+                }
+            )*
+        }
     };
+}
+
+/// A field of a state, as data: the state's handle and the two ways into
+/// the field.
+///
+/// [`crate::state!`] makes one per field, named as the field
+/// (`Quote::bid(st)`), so a view holds a field in its props the way it
+/// holds an [`super::Action`]: `Copy`, and equal when the handle and both
+/// `fn`s' addresses are.
+///
+/// A phase reads the field through [`super::Rd::field`]; a lease or an
+/// update projects it with [`Self::get`] and [`Self::get_mut`].
+pub struct Lens<S, T> {
+    state: StateId<S>,
+    get: fn(&S) -> &T,
+    get_mut: fn(&mut S) -> &mut T,
+}
+
+impl<S: State, T> Lens<S, T> {
+    /// The field of `state` that `get` and `get_mut` reach.
+    pub const fn new(state: StateId<S>, get: fn(&S) -> &T, get_mut: fn(&mut S) -> &mut T) -> Self {
+        Self {
+            state,
+            get,
+            get_mut,
+        }
+    }
+
+    /// The state it names a field of.
+    pub const fn state(self) -> StateId<S> {
+        self.state
+    }
+
+    /// Its field of `state`: no edge, as [`super::Rd::state`] records none.
+    pub fn get(self, state: &S) -> &T {
+        (self.get)(state)
+    }
+
+    /// Its field of `state`, to write.
+    pub fn get_mut(self, state: &mut S) -> &mut T {
+        (self.get_mut)(state)
+    }
+}
+
+impl<S, T> Clone for Lens<S, T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<S, T> Copy for Lens<S, T> {}
+
+impl<S, T> PartialEq for Lens<S, T> {
+    /// The same handle and the same two `fn`s, by address. Two `fn`s the
+    /// linker merged have identical bodies, so they are equal; the same
+    /// `fn` at two addresses only costs a rebind.
+    fn eq(&self, other: &Self) -> bool {
+        self.state == other.state
+            && std::ptr::fn_addr_eq(self.get, other.get)
+            && std::ptr::fn_addr_eq(self.get_mut, other.get_mut)
+    }
+}
+
+impl<S, T> Eq for Lens<S, T> {}
+
+impl<S, T> fmt::Debug for Lens<S, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Lens")
+            .field("state", &self.state)
+            .field("get", &(self.get as *const ()))
+            .field("get_mut", &(self.get_mut as *const ()))
+            .finish()
+    }
 }
 
 /// Plain data in a state that no phase reads: a cache, a handle, a setting.

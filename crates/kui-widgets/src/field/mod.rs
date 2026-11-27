@@ -37,7 +37,6 @@
 //! - **Zero literal colours:** every quad and glyph resolves through
 //!   [`crate::Look`] palette [`Token`]s.
 
-use std::fmt;
 use std::marker::PhantomData;
 use std::sync::Arc;
 #[cfg(debug_assertions)]
@@ -53,8 +52,8 @@ use kui_core::node::{LaneBits, MountSpec, NodeFlags, NodeKind, SegmentSpec};
 #[cfg(debug_assertions)]
 use kui_core::phase::Untracked;
 use kui_core::phase::{
-    Action, Body, CursorCx, EventCx, Lease, Marks, MeasureCx, PAINT, PaintCx, PlaceCx, PropsCx, Rd,
-    State as CoreState, StateCx, StateId, lane,
+    Action, Body, CursorCx, EventCx, Lease, Lens, Marks, MeasureCx, PAINT, PaintCx, PlaceCx,
+    PropsCx, Rd, State as CoreState, StateCx, StateId, lane,
 };
 use kui_records::{KindId, RowIndex, RowKind, RowLocal};
 use kui_text::edit::{Applied, Edit, EditBuffer, PlainLine, Selection};
@@ -329,7 +328,7 @@ kui_core::state! {
         placement: Local<FieldPlacement>,
         /// Effective clamped horizontal scroll offset written by `Paint` and
         /// read solely by `Props`.
-        shown_scroll: Local<f32>,
+        shown_scroll_x: Local<f32>,
         /// Debug-only liveness flag catching two simultaneously mounted
         /// `TextField`s sharing one `FieldState` (`Untracked` so debug and
         /// release record identical `Place` dependencies; `0` bytes in release).
@@ -345,7 +344,7 @@ impl FieldState {
         Self {
             value: cx.local(FieldValue::new()),
             placement: cx.local(FieldPlacement::default()),
-            shown_scroll: cx.local(0.0),
+            shown_scroll_x: cx.local(0.0),
             #[cfg(debug_assertions)]
             live_mount: Untracked::new(None),
         }
@@ -357,7 +356,7 @@ impl FieldState {
         Self {
             value: cx.local(FieldValue::with_text(text)),
             placement: cx.local(FieldPlacement::default()),
-            shown_scroll: cx.local(0.0),
+            shown_scroll_x: cx.local(0.0),
             #[cfg(debug_assertions)]
             live_mount: Untracked::new(None),
         }
@@ -370,7 +369,7 @@ impl FieldState {
         Self {
             value: cx.local(FieldValue::with_capacity(capacity)),
             placement: cx.local(FieldPlacement::default()),
-            shown_scroll: cx.local(0.0),
+            shown_scroll_x: cx.local(0.0),
             #[cfg(debug_assertions)]
             live_mount: Untracked::new(None),
         }
@@ -398,7 +397,7 @@ impl FieldState {
     /// row (zero before the first frame).
     #[must_use]
     pub const fn shown_scroll(&self, lease: &Lease<'_>) -> f32 {
-        *self.shown_scroll.get(lease)
+        *self.shown_scroll_x.get(lease)
     }
 
     /// Programmatically replace the field's text via [`Edit::SetText`], marking
@@ -433,71 +432,10 @@ fn tracked(v: &mut FieldValue, f: impl FnOnce(&mut FieldValue) -> Applied) -> (A
     (applied, changed)
 }
 
-/// Lens addressing one [`FieldState`] field inside an enclosing `state!`
-/// struct `S`, compared by state handle and function-pointer address
-/// ([`std::ptr::fn_addr_eq`]).
-pub struct FieldLens<S> {
-    state: StateId<S>,
-    get: fn(&S) -> &FieldState,
-    get_mut: fn(&mut S) -> &mut FieldState,
-}
-
-impl<S> FieldLens<S> {
-    /// Create a lens into `state` using immutable and mutable field accessors.
-    #[must_use]
-    pub const fn new(
-        state: StateId<S>,
-        get: fn(&S) -> &FieldState,
-        get_mut: fn(&mut S) -> &mut FieldState,
-    ) -> Self {
-        Self {
-            state,
-            get,
-            get_mut,
-        }
-    }
-
-    /// The enclosing state handle.
-    #[must_use]
-    pub const fn state(&self) -> StateId<S> {
-        self.state
-    }
-}
-
-impl<S> Clone for FieldLens<S> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<S> Copy for FieldLens<S> {}
-
-impl<S> PartialEq for FieldLens<S> {
-    fn eq(&self, other: &Self) -> bool {
-        self.state == other.state
-            && std::ptr::fn_addr_eq(self.get, other.get)
-            && std::ptr::fn_addr_eq(self.get_mut, other.get_mut)
-    }
-}
-
-impl<S> Eq for FieldLens<S> {}
-
-impl<S> fmt::Debug for FieldLens<S> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("FieldLens")
-            .field("state", &self.state)
-            .field("get", &(self.get as *const ()))
-            .field("get_mut", &(self.get_mut as *const ()))
-            .finish()
-    }
-}
-
 mod sealed {
     #[cfg(debug_assertions)]
     use super::{Arc, AtomicBool, record_live_mount};
-    use super::{
-        CoreState, FieldLens, FieldPlacement, FieldState, PaintCx, PlaceCx, Size, StateId,
-    };
+    use super::{CoreState, FieldPlacement, FieldState, Lens, PaintCx, PlaceCx, Size, StateId};
 
     pub trait FieldSourceSealed {
         fn set_placement(&self, cx: &mut PlaceCx<'_>, size: Size, scale: f32);
@@ -516,7 +454,7 @@ mod sealed {
 
         fn set_shown_scroll(&self, cx: &mut PaintCx<'_>, scroll_x: f32) {
             cx.update(*self, move |field, marks| {
-                field.shown_scroll.set(marks, scroll_x);
+                field.shown_scroll_x.set(marks, scroll_x);
             });
         }
 
@@ -528,35 +466,35 @@ mod sealed {
         }
     }
 
-    impl<S: CoreState> FieldSourceSealed for FieldLens<S> {
+    impl<S: CoreState> FieldSourceSealed for Lens<S, FieldState> {
         fn set_placement(&self, cx: &mut PlaceCx<'_>, size: Size, scale: f32) {
             let next = FieldPlacement { size, scale };
-            let get_mut = self.get_mut;
-            cx.update(self.state, move |state, marks| {
-                get_mut(state).placement.set(marks, next);
+            let lens = *self;
+            cx.update(lens.state(), move |state, marks| {
+                lens.get_mut(state).placement.set(marks, next);
             });
         }
 
         fn set_shown_scroll(&self, cx: &mut PaintCx<'_>, scroll_x: f32) {
-            let get_mut = self.get_mut;
-            cx.update(self.state, move |state, marks| {
-                get_mut(state).shown_scroll.set(marks, scroll_x);
+            let lens = *self;
+            cx.update(lens.state(), move |state, marks| {
+                lens.get_mut(state).shown_scroll_x.set(marks, scroll_x);
             });
         }
 
         #[cfg(debug_assertions)]
         fn claim_mount(&self, cx: &mut PlaceCx<'_>, live: Arc<AtomicBool>) {
-            let get_mut = self.get_mut;
-            cx.update(self.state, move |state, _marks| {
-                record_live_mount(get_mut(state), live);
+            let lens = *self;
+            cx.update(lens.state(), move |state, _marks| {
+                record_live_mount(lens.get_mut(state), live);
             });
         }
     }
 }
 
 /// How a [`TextField`] reaches its window-scoped [`FieldState`]: either a
-/// standalone [`StateId<FieldState>`] or a [`FieldLens<S>`] inside a shared
-/// form state.
+/// standalone [`StateId<FieldState>`] or the [`Lens`] of a [`FieldState`]
+/// field inside a shared form state.
 pub trait FieldSource: sealed::FieldSourceSealed + Copy + PartialEq + Send + 'static {
     /// Tracked read of the field's [`FieldState`] in lane `L`.
     fn read<'f, L: lane::Lane>(&self, rd: &Rd<'f, L>) -> &'f FieldState;
@@ -590,13 +528,14 @@ impl FieldSource for StateId<FieldState> {
     }
 }
 
-impl<S: CoreState> FieldSource for FieldLens<S> {
+impl<S: CoreState> FieldSource for Lens<S, FieldState> {
     fn read<'f, L: lane::Lane>(&self, rd: &Rd<'f, L>) -> &'f FieldState {
-        (self.get)(rd.state(self.state))
+        rd.field(*self)
     }
 
     fn get<'a>(&self, lease: &'a Lease<'_>) -> Option<&'a FieldState> {
-        lease.state(self.state).map(self.get)
+        let lens = *self;
+        lease.state(lens.state()).map(|state| lens.get(state))
     }
 
     fn update<R>(
@@ -604,8 +543,10 @@ impl<S: CoreState> FieldSource for FieldLens<S> {
         lease: &mut Lease<'_>,
         write: impl FnOnce(&mut FieldState, &mut Marks) -> R,
     ) -> Option<R> {
-        let get_mut = self.get_mut;
-        lease.update(self.state, |state, marks| write(get_mut(state), marks))
+        let lens = *self;
+        lease.update(lens.state(), |state, marks| {
+            write(lens.get_mut(state), marks)
+        })
     }
 }
 
@@ -673,16 +614,15 @@ impl TextField<StateId<FieldState>, (), ()> {
     }
 
     /// A single-line text field bound to a [`FieldState`] field inside an
-    /// enclosing `state!` struct `S`.
+    /// enclosing `state!` struct `S`, through the field's [`Lens`]
+    /// (`Form::symbol(st)`, which `state!` makes).
     #[must_use]
     pub const fn of<S: CoreState>(
-        state: StateId<S>,
-        get: fn(&S) -> &FieldState,
-        get_mut: fn(&mut S) -> &mut FieldState,
+        field: Lens<S, FieldState>,
         style: StyleId,
-    ) -> TextField<FieldLens<S>, (), ()> {
+    ) -> TextField<Lens<S, FieldState>, (), ()> {
         TextField {
-            source: FieldLens::new(state, get, get_mut),
+            source: field,
             style,
             placeholder: None,
             width: None,
@@ -1477,7 +1417,7 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Body
         let field = rd.widget::<TextField<Src, OnChg, OnSub>>();
         let state = field.source.read(rd);
         let placement = *rd.local(&state.placement);
-        let shown_scroll = *rd.local(&state.shown_scroll);
+        let shown_scroll = *rd.local(&state.shown_scroll_x);
         let insets = field.look.layout(rd, Part::Bay).insets;
         let Some(inner_row) = cx.row(0) else {
             return;

@@ -57,7 +57,7 @@
 //!     _: (Latest<u64>, LatestTx<u64>, Shared<u64>, SharedTx<u64>, ByPtr<std::sync::Arc<str>>),
 //!     _: (Memo<u32>, TextConfig, FontLibrary, FontLibraryBuilder, DeclaredStyles),
 //!     _: (StyleId, TextStyle, FontWeight, SystemFonts, Paint, PaletteEntry, Color, Point, Size),
-//!     _: (WindowOptions, RunError, Viewport, Track),
+//!     _: (WindowOptions, RunError, Viewport, Track, Lens<Counter, Local<u32>>),
 //!     _: (Divider, Elevation, FieldState, FieldValue, GridLayout, InlineText),
 //!     _: (Scroll, ScrollAxes, ScrollState, Spacer, Surface, Text, Toggle, Token, Tracks),
 //! ) {
@@ -223,7 +223,7 @@ pub mod prelude {
     // The phases' settings, the window's state, its fields that are not
     // cells, and its updates (kui-core).
     pub use kui_core::phase::{
-        Action, ActionCx, Config, Lease, Marks, Memo, StateId, TextConfig, Untracked,
+        Action, ActionCx, Config, Lease, Lens, Marks, Memo, StateId, TextConfig, Untracked,
     };
     pub use kui_core::state;
     // Colour on the GPU's side: a record's paint and a palette slot

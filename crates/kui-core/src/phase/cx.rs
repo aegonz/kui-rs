@@ -18,7 +18,7 @@ use super::edges::Fwd;
 use super::lane::{self, Lane};
 use super::measure::{self, Charge, Entry, Nest};
 use super::memo::{Env, Memo, Memos};
-use super::state::{State, States};
+use super::state::{Lens, State, States};
 use super::text::{self, TextSize, WindowText};
 use super::{Body, MEASURE, PAINT, PROPS, StateId, Tree};
 use crate::anim::{AnimTable, MotionMode};
@@ -379,6 +379,16 @@ impl<'f, L: Lane> Rd<'f, L> {
         self.states
             .get(id)
             .unwrap_or_else(|| panic!("{} read state {id:?}, which was removed", L::NAME))
+    }
+
+    /// `lens`'s field of its state, to read its cells through: no edge of
+    /// its own, as [`Self::state`] records none.
+    ///
+    /// # Panics
+    ///
+    /// When the lens's state was removed.
+    pub fn field<S: State, T>(&self, lens: Lens<S, T>) -> &'f T {
+        lens.get(self.state(lens.state()))
     }
 
     /// `memo`'s value, validated here: computed if an input changed (a

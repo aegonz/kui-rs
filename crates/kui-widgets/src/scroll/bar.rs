@@ -131,7 +131,7 @@ impl Body for ScrollBarBody {
         let bar = rd.widget::<ScrollBar>();
         let st = rd.state(bar.state);
         let extent = rd.local(&st.placed).extent;
-        let raw = *rd.local(&st.offset);
+        let raw = *rd.local(&st.stored_offset);
         let metrics = bar.look.scroll_metrics(rd);
         let max = max_offset(extent, bar.axes);
         let [sx, sy] = clamp_offset(raw, max, bar.axes);

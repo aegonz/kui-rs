@@ -145,7 +145,7 @@ pub use reconcile::ReconcileMutant;
 pub use reconcile::{AlwaysRebuild, Kids, Named};
 #[doc(hidden)]
 pub use state::__state;
-pub use state::{State, StateCx, StateId, Tracked, Untracked};
+pub use state::{Lens, State, StateCx, StateId, Tracked, Untracked};
 pub use text::{TextConfig, TextSize};
 
 use crate::anim::{Activity, AnimTable, Curve, MotionMode, Spring, SpringConfig, Track};

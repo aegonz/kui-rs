@@ -13,7 +13,7 @@ use kui_core::cells::{ByPtr, Latest, LatestTx, Local, Shared, SharedTx};
 use kui_core::layout::{Align2, Cross, Flex, Size, SizedBox};
 use kui_core::node::{MountSpec, NodeId, NodeKind, SegmentSpec};
 use kui_core::phase::{
-    BUILD, Body, Config, Lease, MEASURE, Memo, PAINT, PLACE, PaintCx, Phases, Rd, StateId,
+    BUILD, Body, Config, Lease, Lens, MEASURE, Memo, PAINT, PLACE, PaintCx, Phases, Rd, StateId,
     TextConfig, lane,
 };
 use kui_core::visits::Visits;
@@ -691,14 +691,6 @@ kui_core::state! {
     }
 }
 
-fn sel_title(s: &LeafState) -> &Local<String> {
-    &s.title
-}
-
-fn sel_alt(s: &LeafState) -> &Local<String> {
-    &s.alt_title
-}
-
 #[derive(PartialEq)]
 struct LeafScreen {
     st: Option<StateId<LeafState>>,
@@ -711,13 +703,17 @@ impl Component for LeafScreen {
         self.builds.fetch_add(1, Ordering::Relaxed);
         let st = self.st.expect("attached");
         let use_alt = *rd.local(&rd.state(st).use_alt);
-        let sel = if use_alt { sel_alt } else { sel_title };
+        let sel = if use_alt {
+            LeafState::alt_title(st)
+        } else {
+            LeafState::title(st)
+        };
         ui.column(Flex::column().gap(4.0), |ui| {
-            ui.add(Label::of(st, sel, self.styles.single));
-            ui.add(Label::of(st, |s| &s.inline_px, self.styles.numeric));
-            ui.add(Label::of(st, |s| &s.count, self.styles.numeric));
-            ui.add(Label::of(st, |s| &s.latest_px, self.styles.numeric));
-            ui.add(Label::of(st, |s| &s.shared_sym, self.styles.single));
+            ui.add(Label::of(sel, self.styles.single));
+            ui.add(Label::of(LeafState::inline_px(st), self.styles.numeric));
+            ui.add(Label::of(LeafState::count(st), self.styles.numeric));
+            ui.add(Label::of(LeafState::latest_px(st), self.styles.numeric));
+            ui.add(Label::of(LeafState::shared_sym(st), self.styles.single));
         });
     }
 }
@@ -831,9 +827,9 @@ fn label_of_reads_leaf_cells_with_zero_enclosing_build_and_fn_addr_eq() {
     assert_eq!((v.lane(BUILD), v.lane(PAINT)), (0, 1));
     assert!(v.lane(MEASURE) >= 1);
 
-    // 6. Switch selector fn pointer (sel_title -> sel_alt): fn_addr_eq sees
-    // inequality and rebinds to alt_title ("Omega"), while the 4 unchanged
-    // Label::of siblings stay skipped.
+    // 6. Switch the lens (title -> alt_title): the lenses differ by fn
+    // address, so the label rebinds to alt_title ("Omega"), while the 4
+    // unchanged Label::of siblings stay skipped.
     phases
         .lease()
         .update(st, |m, marks| m.use_alt.set(marks, true));
@@ -981,10 +977,10 @@ impl Component for NumericNarrowScreen {
         let st = self.st.expect("attached");
         ui.column(Flex::column().gap(4.0), |ui| {
             // Full-width control (loose width > figure width).
-            ui.add(Label::of(st, |s| &s.figure, self.numeric));
+            ui.add(Label::of(NumericNarrowState::figure(st), self.numeric));
             // Narrow single-line numeric ellipsis label (w-design.md:116, Fable F7).
             ui.sized(SizedBox::width(self.narrow_w), |ui| {
-                ui.add(Label::of(st, |s| &s.figure, self.numeric));
+                ui.add(Label::of(NumericNarrowState::figure(st), self.numeric));
             });
         });
     }
@@ -1038,7 +1034,7 @@ fn assert_full_numeric_table_zero_shapes(numeric: StyleId) -> f32 {
     impl Component for FullOnlyNumeric {
         fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
             let st = self.st.expect("attached");
-            ui.add(Label::of(st, |s| &s.figure, self.numeric));
+            ui.add(Label::of(NumericNarrowState::figure(st), self.numeric));
         }
     }
     let mut unrooted = Phases::unrooted(text_config(false).0, || {}, |_| {});
@@ -1067,9 +1063,8 @@ fn assert_full_numeric_table_zero_shapes(numeric: StyleId) -> f32 {
         shapes_before_first,
         "full-width numeric Label must take NumericFace table, not engine.shape"
     );
-    let full_node = nodes_of::<
-        LabelBody<kui_widgets::CellSource<NumericNarrowState, Local<InlineText<32>>>>,
-    >(&full_only)[0];
+    let full_node =
+        nodes_of::<LabelBody<Lens<NumericNarrowState, Local<InlineText<32>>>>>(&full_only)[0];
     let full_width = full_only.rect(full_node).unwrap()[2];
     let (count_before, _) = check_ink_inside_width(&delta, &tracker, full_node, 320.0);
     assert_eq!(count_before, 10);
@@ -1156,9 +1151,7 @@ fn numeric_label_takes_numeric_table_not_general_shaper() {
         "narrow numeric label must fall back to general shaper for ellipsis"
     );
 
-    let labels = nodes_of::<
-        LabelBody<kui_widgets::CellSource<NumericNarrowState, Local<InlineText<32>>>>,
-    >(&phases);
+    let labels = nodes_of::<LabelBody<Lens<NumericNarrowState, Local<InlineText<32>>>>>(&phases);
     assert_eq!(labels.len(), 2);
 
     let r_full = phases.rect(labels[0]).unwrap();
@@ -1426,7 +1419,7 @@ impl Component for ScaleScreen {
                     "Fills arrive in bursts at the open and the spread widens across levels",
                     self.styles.body,
                 ));
-                ui.add(Label::of(st, |s| &s.num, self.styles.numeric));
+                ui.add(Label::of(ScaleState::num(st), self.styles.numeric));
                 ui.add(Label::memo(memo_long, self.styles.single));
                 ui.sized(SizedBox::fixed(Size::new(150.0, 28.0)), |ui| {
                     ui.add(
@@ -1469,9 +1462,7 @@ fn build_scale_window(scale: f32) -> (Phases, Vec<NodeId>) {
     phases.frame(true, &mut delta);
     let mut nodes = Vec::new();
     nodes.extend(nodes_of::<LabelBody<Text>>(&phases));
-    nodes.extend(nodes_of::<
-        LabelBody<kui_widgets::CellSource<ScaleState, Local<InlineText<32>>>>,
-    >(&phases));
+    nodes.extend(nodes_of::<LabelBody<Lens<ScaleState, Local<InlineText<32>>>>>(&phases));
     nodes.extend(nodes_of::<LabelBody<Memo<InlineText<64>>>>(&phases));
     assert_eq!(nodes.len(), 4);
     (phases, nodes)
@@ -1593,7 +1584,7 @@ impl Component for ThemeLabelScreen {
         let memo = rd.state(st).memo;
         ui.column(Flex::column().gap(4.0), |ui| {
             ui.add(Label::text("Ambient", self.style));
-            ui.add(Label::of(st, |s| &s.cell, self.style).ink(Token::Accent));
+            ui.add(Label::of(ThemeLabelState::cell(st), self.style).ink(Token::Accent));
             ui.add(Label::memo(memo, self.style).ink(Token::Muted));
             ui.look(scoped, |ui| {
                 ui.add(Label::text("Fixed", self.style));
@@ -1835,7 +1826,7 @@ impl Component for OracleScreen {
                 );
             });
             ui.add(Label::text(shared, self.styles.single).ink(clear_ink));
-            ui.add(Label::of(st, |s| &s.cell_text, self.styles.numeric));
+            ui.add(Label::of(OracleState::cell_text(st), self.styles.numeric));
             ui.add(Label::memo(price_memo, self.styles.numeric));
         });
     }
