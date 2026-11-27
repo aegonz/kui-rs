@@ -26,7 +26,7 @@ use kui::core::node::NodeId;
 use kui::core::phase::{BUILD, MEASURE, PLACE};
 use kui::prelude::*;
 use kui::testing::{Env, Harness, Modifiers, NamedKey, Tapped, shared_font_library};
-use kui::types::srgb_to_linear;
+use kui::types::srgb8_to_linear;
 use kui_reference::{
     DECK, LIST_COUNT, Reference, WINDOW_SIZE, options_system, options_with_fonts, root,
 };
@@ -69,8 +69,8 @@ fn the_window_and_its_clear_are_the_deck() {
         DARK_TITANIUM.entries()[Token::Bg as usize],
         "DECK linear clear entry must match DARK_TITANIUM[Token::Bg]"
     );
-    let [r, g, b, _] = DECK.to_f32();
-    let deck = [r, g, b].map(|c| f64::from(srgb_to_linear(c)));
+    // The clear is the deck's bytes through the one sRGB byte table.
+    let deck = [DECK.r, DECK.g, DECK.b].map(|c| f64::from(srgb8_to_linear(c)));
     let clear = opts.renderer.clear;
     assert_eq!(
         [clear.r, clear.g, clear.b, clear.a],

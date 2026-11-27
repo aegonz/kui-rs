@@ -22,7 +22,7 @@
 //! is mixed in sRGB and baked opaque, which is exact.
 
 use kui_records::{Paint, PaletteEntry};
-use kui_types::{Color, srgb_to_linear};
+use kui_types::{Color, srgb_to_linear, srgb8_to_linear};
 
 /// A colour role and state: what a widget draws with, resolved through
 /// its [`crate::Look`]'s blocks to a palette slot.
@@ -352,10 +352,10 @@ impl Srgb {
         self.alpha >= 1.0
     }
 
-    /// Its channels in linear light, by kui-types' transfer (the
-    /// renderer's and the oracle's).
+    /// Its channels in linear light, by kui-types' byte table (the
+    /// palette's, the clear colour's and the oracle's).
     fn linear(self) -> [f32; 3] {
-        self.rgb.map(|c| srgb_to_linear(f32::from(c) / 255.0))
+        self.rgb.map(srgb8_to_linear)
     }
 }
 
