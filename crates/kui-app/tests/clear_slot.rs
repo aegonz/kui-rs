@@ -1,0 +1,140 @@
+//! A window's background following a palette slot (`F-350`): a frame that
+//! writes the slot repaints the window in the new colour and gives the
+//! native window and the surface's layer the same colour once; a write to
+//! another slot, or of the colour held, changes nothing; a palette fade
+//! through the slot moves the background with it; and a window with no
+//! clear slot keeps its background.
+
+use std::time::Duration;
+
+use kui_app::Viewport;
+use kui_app::testing::{CompositeHarness, Env};
+use kui_core::anim::Curve;
+use kui_core::phase::{Body, Config};
+use kui_records::PaletteEntry;
+use kui_types::Color;
+
+/// The slot the background follows: a theme's ambient `Bg`.
+const BG_SLOT: u16 = 1;
+const DARK: Color = Color::rgb(20, 24, 30);
+const LIGHT: Color = Color::rgb(242, 245, 250);
+
+struct Root;
+
+impl Body for Root {}
+
+/// A 64 × 64 window opening on `DARK`, with slot 1 holding `DARK`, its
+/// background following slot 1 when `follow` is set.
+fn window(follow: bool) -> CompositeHarness {
+    let env = Env::PANEL
+        .with_viewport(Viewport {
+            width: 64,
+            height: 64,
+            scale: 1.0,
+        })
+        .with_max_drawable_px(Some((64, 64)))
+        .with_background(DARK);
+    let env = if follow {
+        env.with_clear_slot(BG_SLOT)
+    } else {
+        env
+    };
+    let mut harness = CompositeHarness::with_root(env, Config::default(), |cx| {
+        cx.set_palette(BG_SLOT, &[PaletteEntry::from_color(DARK)])
+            .expect("the slot is in range");
+        Root
+    });
+    harness.steps(3);
+    harness
+}
+
+/// The composite's first pixel as sRGB bytes (the drawable is B, G, R, A).
+fn first_pixel(harness: &CompositeHarness) -> Color {
+    let pixels = harness.composited_pixels();
+    Color::rgba(pixels[2], pixels[1], pixels[0], pixels[3])
+}
+
+fn write(harness: &mut CompositeHarness, slot: u16, color: Color) {
+    harness.edit(|lease| {
+        lease
+            .set_palette(slot, &[PaletteEntry::from_color(color)])
+            .expect("the slot is in range");
+    });
+}
+
+#[test]
+fn a_write_to_the_clear_slot_repaints_and_sets_the_background_once() {
+    let mut harness = window(true);
+    assert_eq!(
+        harness.core().background(),
+        Some(DARK),
+        "the slot holds the opening colour"
+    );
+    assert_eq!(first_pixel(&harness), DARK);
+    let layers = harness.surface_backgrounds().len();
+
+    write(&mut harness, BG_SLOT, LIGHT);
+    let step = harness.step();
+    assert_eq!(step.frames, 1, "one frame repaints");
+    assert_eq!(harness.core().background(), Some(LIGHT));
+    assert_eq!(first_pixel(&harness), LIGHT, "the clear colour");
+    assert_eq!(
+        &harness.surface_backgrounds()[layers..],
+        &[LIGHT],
+        "the layer once"
+    );
+
+    write(&mut harness, 2, Color::RED);
+    harness.steps(2);
+    write(&mut harness, BG_SLOT, LIGHT);
+    harness.steps(2);
+    assert_eq!(harness.core().background(), Some(LIGHT));
+    assert_eq!(
+        harness.surface_backgrounds().len(),
+        layers + 1,
+        "another slot, or the colour held, changes nothing"
+    );
+    assert_eq!(first_pixel(&harness), LIGHT);
+}
+
+#[test]
+fn a_palette_fade_through_the_clear_slot_moves_the_background_with_it() {
+    let mut harness = window(true);
+    let layers = harness.surface_backgrounds().len();
+    harness.edit(|lease| {
+        lease
+            .fade_palette(
+                BG_SLOT,
+                &[PaletteEntry::from_color(LIGHT)],
+                Duration::from_millis(100),
+                Curve::Linear,
+            )
+            .expect("the slot is in range");
+    });
+    let step = harness.steps(16);
+    let moved = harness.surface_backgrounds().len() - layers;
+    assert!(
+        moved >= 10,
+        "a step of the fade a refresh moves the background ({moved} of {} frames)",
+        step.frames
+    );
+    assert_eq!(
+        harness.core().background(),
+        Some(LIGHT),
+        "it ends on the target"
+    );
+    assert_eq!(first_pixel(&harness), LIGHT);
+    let idle = harness.steps(4);
+    assert_eq!(idle.builds, 0, "the fade over, nothing builds");
+}
+
+#[test]
+fn a_window_with_no_clear_slot_keeps_its_background() {
+    let mut harness = window(false);
+    let layers = harness.surface_backgrounds().len();
+    write(&mut harness, BG_SLOT, LIGHT);
+    harness.steps(2);
+    assert_eq!(harness.core().background(), Some(DARK));
+    assert_eq!(harness.surface_backgrounds().len(), layers);
+    assert_eq!(first_pixel(&harness), DARK, "the clear colour stays");
+}

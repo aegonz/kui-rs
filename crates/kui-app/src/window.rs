@@ -1371,6 +1371,7 @@ impl CoreWindow {
         let mut resync = false;
         let mut rendered = None;
         let mut resized = false;
+        let mut background = None;
         if let Some(drawing) = &mut self.drawing {
             let want = (self.viewport.width.max(1), self.viewport.height.max(1));
             resized = drawing.target.size() != want;
@@ -1384,7 +1385,18 @@ impl CoreWindow {
                 "a frame not shown wrote nothing: a landing or the band applies an empty delta"
             );
             if shown || landing || band {
-                resync = drawing.renderer.apply(&self.delta).resync_requested;
+                let applied = drawing.renderer.apply(&self.delta);
+                resync = applied.resync_requested;
+                if applied.palette_bytes > 0 {
+                    background = drawing.renderer.take_clear_color_changed();
+                    if let Some((slot, alpha)) = drawing.renderer.take_clear_slot_non_opaque() {
+                        tracing::warn!(
+                            slot,
+                            alpha,
+                            "a translucent clear slot entry: the background keeps its colour"
+                        );
+                    }
+                }
             }
             // An overflowed delta skips `fit` and `render`: the retained target
             // stays at its last drawn extent so the composite scissors to valid
@@ -1398,6 +1410,11 @@ impl CoreWindow {
                     rendered = Some(drawn);
                 }
             }
+        }
+        // The clear slot's new colour is the window's background too
+        // (`F-350`).
+        if let Some(color) = background {
+            self.set_background(color);
         }
         // A shown frame answers the FULL duty, unless the renderer asked
         // for another; a clean one leaves it owed, and a refit or landing

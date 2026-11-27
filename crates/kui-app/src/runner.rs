@@ -111,6 +111,12 @@ pub struct WindowOptions {
     /// the same on the layer (straight alpha) and the opaque drawable (the
     /// premultiplied colour): KUI's windows are opaque.
     pub background: Color,
+    /// The palette slot the background follows (`F-350`), or `None` to
+    /// keep `background` for the window's life. A frame that writes the
+    /// slot sets the renderer's clear colour and the window's and its
+    /// layer's backgrounds to the entry, which must be opaque. A theme's
+    /// background is its ambient `Bg` slot, which `kui::App` binds.
+    pub clear_slot: Option<u16>,
 }
 
 impl Default for WindowOptions {
@@ -122,14 +128,16 @@ impl Default for WindowOptions {
             config: Config::default(),
             capacity: RendererCapacity::default(),
             background: Color::rgb(0, 0, 0),
+            clear_slot: None,
         }
     }
 }
 
 /// The renderer's capacities a window opens with ([`WindowOptions::capacity`]).
 ///
-/// They are kui-render's [`WindowConfig`] without its clear colour, which
-/// the window's background sets, its scale, which the window's display
+/// They are kui-render's [`WindowConfig`] without its clear colour and
+/// clear slot, which the window's background and clear slot set, its
+/// scale, which the window's display
 /// sets, and its first-use wait, which keeps kui-render's default. The
 /// fields are [`WindowConfig`]'s, documented there; the default is
 /// kui-render's.
@@ -174,6 +182,7 @@ impl Default for RendererCapacity {
             max_pending_frees,
             staging_region_bytes,
             clear: _,
+            clear_slot: _,
             gpu_timing_frames,
             scale: _,
             first_use_wait: _,
@@ -999,9 +1008,12 @@ where
 /// to hold its phases' nodes and rows, clearing to its background
 /// ([`clear_colour`]).
 fn renderer(options: &WindowOptions) -> WindowConfig {
-    let base = options
-        .capacity
-        .window_config(clear_colour(options.background));
+    let base = WindowConfig {
+        clear_slot: options.clear_slot,
+        ..options
+            .capacity
+            .window_config(clear_colour(options.background))
+    };
     renderer_config(&options.config, base)
 }
 
@@ -1313,11 +1325,17 @@ mod tests {
         assert_eq!(surface.background, background);
         assert_eq!(renderer.clear, clear_colour(background));
         assert_eq!(renderer.max_quads, 1_234, "the capacities pass through");
+        assert_eq!(renderer.clear_slot, None, "a fixed background by default");
         assert_eq!(
             renderer,
             super::renderer(&options),
             "raised to hold the window's phases (renderer_config)"
         );
+        let (_, slotted) = drawing_options(&WindowOptions {
+            clear_slot: Some(1),
+            ..options
+        });
+        assert_eq!(slotted.clear_slot, Some(1), "the clear slot passes through");
     }
 
     /// The core's viewport is the content in device pixels, at the

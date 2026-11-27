@@ -28,9 +28,10 @@
 //! and a path that starts `core::` would then mean kui-core rather than
 //! Rust's `core` crate.
 //!
-//! Its own code is [`App`] and its setup, which run at
-//! start-up; every other item is a re-export, so an app's frame costs what
-//! kui-core's and kui-app's do.
+//! Its own code is [`App`] and its setup, which run at start-up, and the
+//! handler [`Setup::follow_system`] registers, which runs on an OS colour
+//! scheme change; every other item is a re-export, so an app's frame costs
+//! what kui-core's and kui-app's do.
 //!
 //! A state, an action and its reducer, from the prelude alone (an app's
 //! lease comes from its root closure's [`Setup`]; here
@@ -63,6 +64,7 @@
 //!     _: (Memo<u32>, ActionCx<'_>, FontLibrary, FontLibraryBuilder, App, Setup<'_, '_>),
 //!     _: (StyleId, TextStyle, FontWeight, SystemFonts, Paint, Color, Point, Size),
 //!     _: (RunError, Viewport, Track, Lens<Counter, Local<u32>>, Theme, Root<Bar>),
+//!     _: (AppearanceCx<'_>, SystemAppearance, SystemColorScheme),
 //!     _: (Divider, Elevation, FieldState, FieldValue, GridLayout, InlineText, Finish),
 //!     _: (Scroll, ScrollAxes, ScrollState, Spacer, Surface, Text, Toggle, Token, Tracks),
 //!     _: (Button, Label, TextField<Lens<Counter, FieldState>>),
@@ -242,8 +244,9 @@
 
 mod bootstrap;
 
-/// A window on a theme, and what its root closure works with.
-pub use bootstrap::{App, Setup};
+/// A window on a theme, what its root closure works with, and the palette
+/// slot its background follows.
+pub use bootstrap::{App, DEFAULT_CLEAR_SLOT, Setup};
 
 pub use kui_app as app;
 pub use kui_core as core;
@@ -265,10 +268,10 @@ pub use kui_app::testing;
 /// What an app names: `use kui::prelude::*`.
 pub mod prelude {
     // The app: its window on a theme, what its root closure works with,
-    // why it failed to run, and the window's size in pixels (this crate,
-    // kui-app).
+    // why it failed to run, the window's size in pixels, and the OS
+    // appearance its handlers read (this crate, kui-app).
     pub use crate::bootstrap::{App, Setup};
-    pub use kui_app::{RunError, Viewport};
+    pub use kui_app::{AppearanceCx, RunError, SystemAppearance, SystemColorScheme, Viewport};
     // The cells an app's state is made of (kui-core).
     pub use kui_core::cells::{ByPtr, Latest, LatestTx, Local, Shared, SharedTx, Words};
     // The window's state, its fields that are not cells, and its updates
