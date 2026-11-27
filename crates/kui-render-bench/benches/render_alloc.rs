@@ -4,7 +4,10 @@
 //! frame, their draw list patched in place) and
 //! `render/quads_class_flip/145k/<backend>/{own,wgpu}` (a gradient roaming
 //! over the 145,000 flat quads, a class flip each way a frame: the quad
-//! split turns a draw full in place),
+//! split cuts a draw around it in place) and
+//! `render/quads_churn_held/145k/<backend>/{own,wgpu}` (the churn with one
+//! quad held a gradient, moved every 16 frames: the patch follows its
+//! draw's pieces most frames),
 //! `render/rrect_dense/<backend>/{own,wgpu}` (145,000 rounded quads) and
 //! `render/lines_grid/<backend>/{own,wgpu}` (50,000 chart-grid lines),
 //! both ticking: 100 single-record rewrites a frame, and the same two
@@ -292,16 +295,11 @@ fn render_alloc(c: &mut Criterion) {
         }
     }
     let (size, grid) = sizes[1];
-    for (region, name) in REGIONS {
-        let id = format!("quads_class_flip/{}/{BACKEND}/{name}", size.name());
-        row(
-            &mut group,
-            &id,
-            grid,
-            Phase::ClassFlip,
-            region,
-            Drawn::Whole,
-        );
+    for phase in [Phase::ClassFlip, Phase::ChurnHeld] {
+        for (region, name) in REGIONS {
+            let id = format!("quads_{}/{}/{BACKEND}/{name}", phase.name(), size.name());
+            row(&mut group, &id, grid, phase, region, Drawn::Whole);
+        }
     }
     let ticking: [(&str, MakeGrid); 2] = [
         ("rrect_dense", || {

@@ -23,6 +23,11 @@
 //!   made a gradient the frame before is a flat fill again, and another,
 //!   from the fixed generator, turns to a gradient (a class flip each way,
 //!   no count or box changed).
+//! - **churn_held**: churn with one quad held a gradient (a pointer resting
+//!   on a control while prices tick): the first frame turns the grid's
+//!   middle quad to a gradient, which moves to the next quad every
+//!   [`HOLD_FRAMES`] frames, while 1 % of the segments change size class
+//!   each frame, as in churn and from the same generator.
 //!
 //! [`QuadGrid::gradient_mix`] makes every (B+1)-th quad of a rounded grid a
 //! gradient: the `quad_mix` scenes, which measure the quad split's slim
@@ -45,6 +50,8 @@ pub const SCALE: f32 = 2.0;
 pub const TICK_REWRITES: usize = 100;
 /// The most copies of its quad a segment of a mixed grid draws.
 pub const MIXED_MAX: usize = 130;
+/// The frames the churn_held phase's gradient rests on one quad.
+pub const HOLD_FRAMES: u32 = 16;
 /// The rounded style's corner radius, in points (the recorded row's).
 pub const ROUNDED_RADIUS_PT: f32 = 1.0;
 const PALETTE: usize = 8;
@@ -144,6 +151,9 @@ pub enum Phase {
     /// A gradient roams over a quad grid: the last frame's gradient quad
     /// is a flat fill again and another turns to a gradient.
     ClassFlip,
+    /// Churn with one quad held a gradient, moved to the next quad every
+    /// [`HOLD_FRAMES`] frames.
+    ChurnHeld,
 }
 
 impl Phase {
@@ -168,6 +178,7 @@ impl Phase {
             Self::RowPanPane => "row_pan_pane",
             Self::RowWhole => "row_whole",
             Self::ClassFlip => "class_flip",
+            Self::ChurnHeld => "churn_held",
         }
     }
 }
@@ -183,8 +194,11 @@ pub struct QuadGrid {
     counts: Vec<u8>,
     /// Made by [`Self::mixed`].
     mixed: bool,
-    /// The class_flip phase's gradient quad, and its flat fill.
+    /// The class_flip and churn_held phases' gradient quad, and its flat
+    /// fill.
     roaming: Option<(usize, QuadRec)>,
+    /// The churn_held phase's frames so far.
+    held: u32,
     palette: Vec<PaletteEntry>,
     rng: u64,
 }
@@ -228,6 +242,7 @@ impl QuadGrid {
             counts: vec![1; quads.len()],
             mixed: false,
             roaming: None,
+            held: 0,
             quads,
             palette,
             rng: 0x2545_f491_4f6c_dd1d,
@@ -354,7 +369,10 @@ impl QuadGrid {
                     self.write(delta, index);
                 }
             }
-            Phase::Churn => {
+            Phase::Churn | Phase::ChurnHeld => {
+                if phase == Phase::ChurnHeld {
+                    self.hold(delta);
+                }
                 for _ in 0..self.churn_rewrites() {
                     let index = (self.step() % self.len() as u64) as usize;
                     self.counts[index] = if self.counts[index] == 1 { 2 } else { 1 };
@@ -380,6 +398,31 @@ impl QuadGrid {
                 self.roaming = Some((index, flat));
             }
         }
+    }
+
+    /// The churn_held phase's gradient: the grid's middle quad from the
+    /// first frame, moved to the next quad every [`HOLD_FRAMES`] frames.
+    /// The first frame builds the lists, which draw the gradient's run as
+    /// a sub-list of its own; each move then cuts a slim draw around the
+    /// new one in a patch, so most frames' patches follow the pieces (a
+    /// frame built again puts the gradient in a sub-list of its own until
+    /// the next move). The churn takes the same generator steps as churn.
+    fn hold(&mut self, delta: &mut FrameDelta) {
+        if self.held.is_multiple_of(HOLD_FRAMES) {
+            let index = match self.roaming.take() {
+                Some((index, flat)) => {
+                    self.quads[index] = flat;
+                    self.write(delta, index);
+                    (index + 1) % self.len()
+                }
+                None => self.len() / 2,
+            };
+            let flat = self.quads[index];
+            self.quads[index] = flat.with_gradient(Paint::slot(1), 90.0);
+            self.write(delta, index);
+            self.roaming = Some((index, flat));
+        }
+        self.held += 1;
     }
 
     fn mixed_count(&mut self) -> u8 {

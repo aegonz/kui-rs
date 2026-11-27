@@ -5,10 +5,12 @@
 //! the GPU, headless, with no window and no frame loop: the grids ticking
 //! (100 single-record rewrites a frame), the 145,000-quad grid churning (1 %
 //! of its segments change size class a frame: its draw list patched in
-//! place) and with a gradient roaming over it (a class flip each way a
-//! frame: the quad split's patch), and the 2,000-row list scrolling (its encode with cached
-//! layers), resizing (every footprint and layer computed again), moving a
-//! crosshair and reshaping one row (layered from what changed), and the
+//! place), the same with one quad held a gradient (moved every 16 frames:
+//! the patch's pieces followed most frames) and with a gradient roaming
+//! over it (a class flip each way a frame: the quad split's patch), and
+//! the 2,000-row list scrolling (its encode with cached layers), resizing
+//! (every footprint and layer computed again), moving a crosshair and
+//! reshaping one row (layered from what changed), and the
 //! same list with flush rows resizing (its exact runs layered
 //! apart); then the two grid ticks again, drawn with `render` (only what
 //! changed since the last picture) where the others use `render_full`,
@@ -61,7 +63,7 @@ const FX_FRAMES: u64 = 60;
 
 /// The workloads: a name, its scene, the phase each frame runs, and how
 /// its frames are drawn (`render_full`, or `render`).
-const RUNS: [(&str, MakeGrid, Phase, Drawn); 27] = [
+const RUNS: [(&str, MakeGrid, Phase, Drawn); 28] = [
     (
         "render/rrect_tick",
         || Box::new(QuadGrid::with_style(GridSize::K145, QuadStyle::Rounded)),
@@ -78,6 +80,12 @@ const RUNS: [(&str, MakeGrid, Phase, Drawn); 27] = [
         "render/quads_145k_churn",
         || Box::new(QuadGrid::new(GridSize::K145)),
         Phase::Churn,
+        Drawn::Whole,
+    ),
+    (
+        "render/quads_145k_churn_held",
+        || Box::new(QuadGrid::new(GridSize::K145)),
+        Phase::ChurnHeld,
         Drawn::Whole,
     ),
     (
@@ -577,6 +585,7 @@ mod tests {
                 "render/rrect_tick",
                 "render/lines_tick",
                 "render/quads_145k_churn",
+                "render/quads_145k_churn_held",
                 "render/quads_145k_class_flip",
                 "render/list_2k_scroll",
                 "render/list_2k_resize",

@@ -569,7 +569,8 @@ impl ListScene {
             | Phase::RowScrollSubpx
             | Phase::RowPanPane
             | Phase::RowWhole
-            | Phase::ClassFlip => {}
+            | Phase::ClassFlip
+            | Phase::ChurnHeld => {}
         }
     }
 

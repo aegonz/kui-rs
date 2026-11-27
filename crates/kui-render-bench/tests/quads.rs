@@ -69,6 +69,37 @@ fn mixed_churn_allocates_nothing() {
     assert_eq!((store.over_budget, store.not_drawn), (0, 0), "{store:?}");
 }
 
+/// The churn with a gradient held on one quad of the 145,000 at a time,
+/// moved every `HOLD_FRAMES` frames: a patch cuts the slim draw around each
+/// new one and its pieces follow the churn's grows on most frames (a frame
+/// built again draws the gradient's run as a sub-list of its own until the
+/// next move); every frame draws three times, one full, and the frames
+/// allocate nothing of their own.
+#[test]
+fn a_held_gradient_follows_the_churn() {
+    const FRAMES: u32 = 300;
+    let mut run = SceneRun::new(&shared(), GridSize::K145, 0);
+    let before = run.window().counters().encode;
+    let mut built = 0;
+    for frame in 0..FRAMES {
+        let report = run.frame(Phase::ChurnHeld).report;
+        built += u32::from(report.lists_built);
+        assert!(
+            (report.draws, report.full_draws) == (3, 1),
+            "frame {frame}: {report:?}"
+        );
+    }
+    let encode = run.window().counters().encode;
+    let follows = encode.piece_follows - before.piece_follows;
+    eprintln!("held: {follows} of {FRAMES} frames followed, {built} built");
+    assert!(
+        follows > u64::from(FRAMES * 3 / 4) && built > 1,
+        "{follows} followed, {built} built"
+    );
+    let report = run.phase(Phase::ChurnHeld, Pacing::BackToBack, 500);
+    assert_eq!(report.own_allocs, 0, "{}", report.line());
+}
+
 /// Note each segment `delta` writes: the device pixels its quads cover and
 /// its record count, by segment index.
 fn note_cover(delta: &FrameDelta, covered: &mut [f64], records: &mut [usize]) {
