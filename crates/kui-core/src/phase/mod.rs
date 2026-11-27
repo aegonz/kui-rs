@@ -3148,11 +3148,8 @@ impl Phases {
         let sampled = self.tree.is_sampled_frame();
         let has_anim = self.tree.has_anim();
         let scale = self.layout.scale;
-        let sample_time = if sampled {
-            self.tree.anim.table.current_sample_time()
-        } else {
-            None
-        };
+        let anim_time = self.tree.anim.table.current_sample_time();
+        let sample_time = if sampled { anim_time } else { None };
         while let Some(node) = self.tree.work.pop(PROPS) {
             let Some(lanes) = self.tree.table.lanes_mut(node) else {
                 continue;

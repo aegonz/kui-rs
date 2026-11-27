@@ -42,6 +42,13 @@ fn allocations<R>(f: impl FnOnce() -> R) -> (u64, R) {
     (Snapshot::now().since(before).allocs(), out)
 }
 
+fn ambient_opacity(phases: &Phases, node: NodeId) -> f32 {
+    phases
+        .body::<AnimRowBody>(node)
+        .unwrap()
+        .last_ambient_opacity
+}
+
 fn lane_counts(phases: &Phases, before: kui_core::visits::Visits) -> [u64; 5] {
     let v = phases.visits().since(before);
     [
@@ -624,10 +631,7 @@ fn perceptual_step_loop_pacing_fast_native_refresh_and_other_frame_sampling() {
         let f = phases.frame_sampled(false, t, &mut delta);
         if f.shown {
             wakes += 1;
-            let cur = phases
-                .body::<AnimRowBody>(node_slow)
-                .unwrap()
-                .last_ambient_opacity;
+            let cur = ambient_opacity(&phases, node_slow);
             if let Some(prev) = last_drawn {
                 assert!(
                     (cur - prev).abs() >= (1.0 / 255.0) - 1e-5,
@@ -666,11 +670,7 @@ fn perceptual_step_loop_pacing_fast_native_refresh_and_other_frame_sampling() {
         "a loop that is not due does not run on a frame drawn for another reason"
     );
     assert_eq!(
-        phases
-            .body::<AnimRowBody>(node_slow)
-            .unwrap()
-            .last_ambient_opacity
-            .to_bits(),
+        ambient_opacity(&phases, node_slow).to_bits(),
         slow_spec.sample_quantized(t_other - t0, 1.0).to_bits()
     );
     // Finish the one-shot.
@@ -1885,9 +1885,9 @@ fn staged_retarget_starts_at_the_frame_not_at_the_caller_time() {
     assert_eq!((b.last_tx, b.last_vel), (5.0, 0.0));
 
     // Half way through the track, measured from the frame.
-    let t_half = t_frame + Duration::from_millis(50);
+    let t_midway = t_frame + Duration::from_millis(50);
     delta.reset();
-    phases.frame_sampled(false, t_half, &mut delta);
+    phases.frame_sampled(false, t_midway, &mut delta);
     let b = phases.body::<AnimRowBody>(node).unwrap();
     assert!(
         (b.last_opacity - 0.5).abs() < 1e-5,
@@ -1912,7 +1912,7 @@ fn staged_retarget_starts_at_the_frame_not_at_the_caller_time() {
         .lease()
         .retarget_spring(node, 1, Activity::Essential, 0.0, 0.0, SpringConfig::SNAPPY);
     delta.reset();
-    phases.frame_sampled(false, t_half, &mut delta);
+    phases.frame_sampled(false, t_midway, &mut delta);
     let b = phases.body::<AnimRowBody>(node).unwrap();
     assert!((b.last_opacity - op_half).abs() < 1e-5);
     assert!((b.last_tx - tx_half).abs() < 1e-4);
@@ -1931,7 +1931,7 @@ fn staged_retarget_starts_at_the_frame_not_at_the_caller_time() {
         );
     }
     assert_eq!(phases.active_animations(), 2);
-    let mut t = t_half + Duration::from_millis(16);
+    let mut t = t_midway + Duration::from_millis(16);
     for _ in 0..200 {
         if !phases.wants_frame_at(t) {
             break;
