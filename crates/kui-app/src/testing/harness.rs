@@ -1,6 +1,7 @@
-//! [`Harness`]: a kui-core window stepped one refresh at a time.
+//! [`Harness`]: a kui-core window stepped one refresh at a time, and
+//! [`CompositeHarness`]: one that composites each frame on the GPU.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use kui_core::cells::{Latest, LatestTx, Shared, SharedTx, Words};
@@ -9,18 +10,25 @@ use kui_core::node::{LaneBits, NodeId};
 use kui_core::phase::{Body, Config, Lease};
 use kui_core::visits::Visits;
 use kui_counters::alloc::Snapshot;
+use kui_frame::link_thread::LinkControl;
+use kui_frame::{Clock, LinkSink, LinkTick, ManualClock, SlotOutcome};
 use kui_host::app::headless::HeadlessLoop;
-use kui_host::app::wake::WakeReason;
+use kui_host::app::wake::{WakeReason, WakeSlot};
+use kui_host::app::window_loop::{Iteration, Present, WindowLoop, WindowLoopParts};
 use kui_host::event::{
-    PointerMomentumEvent, PointerMomentumPhase, WheelSequenceEvent, WheelSequenceId,
-    WheelSequenceKind, WindowEvent, WindowGeometry,
+    PointerMomentumEvent, PointerMomentumPhase, QueueWaker, WheelSequenceEvent, WheelSequenceId,
+    WheelSequenceKind, WindowEvent, WindowEventTx, WindowGeometry, create_window_channel,
 };
+use kui_host::graphics::surface::{DrawablePresented, Presentation, SurfaceFrame};
+use kui_host::graphics::{FrameGpuCost, GpuCostSample};
 use kui_host::input::{
     EventTimestamp, InputEvent, Key, KeyText, KeyboardEvent, Modifiers, MouseButton, NamedKey,
     PhysicalKey, PointerGestureEvent, PointerSignalEvent, ScrollDelta,
 };
 use kui_host::window::{SystemAppearance, SystemColorScheme};
 use kui_records::FrameDelta;
+use kui_render::regions::AllocRegion;
+use kui_render::{DeviceShared, RetainedTarget};
 use kui_text::FontLibrary;
 use kui_types::{Color, Size};
 
@@ -908,5 +916,536 @@ const fn host_named_key(key: CoreNamedKey) -> NamedKey {
         CoreNamedKey::PrintScreen => NamedKey::PrintScreen,
         CoreNamedKey::Pause => NamedKey::Pause,
         CoreNamedKey::ContextMenu => NamedKey::ContextMenu,
+    }
+}
+
+/// What [`CompositeHarness`]'s link was asked.
+#[derive(Debug, Default)]
+struct CompositeLinkLog {
+    running: bool,
+    armed: Option<Instant>,
+}
+
+/// [`CompositeHarness`]'s link: it records what the loop asks of it.
+struct CompositeLink(Arc<Mutex<CompositeLinkLog>>);
+
+impl CompositeLink {
+    fn log(&self) -> std::sync::MutexGuard<'_, CompositeLinkLog> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl LinkControl for CompositeLink {
+    fn start(&self) {
+        self.log().running = true;
+    }
+
+    fn stop(&self) {
+        self.log().running = false;
+    }
+
+    fn arm_deadline(&self, at: Instant) {
+        self.log().armed = Some(at);
+    }
+
+    fn disarm_deadline(&self) {
+        self.log().armed = None;
+    }
+
+    fn set_period(&self, _period: Duration) {}
+}
+
+/// [`CompositeHarness`]'s clock, the manual one it moves.
+struct CompositeClock(Arc<ManualClock>);
+
+impl Clock for CompositeClock {
+    fn now(&self) -> Instant {
+        self.0.now()
+    }
+}
+
+/// An offscreen drawable of the retained target's format.
+fn offscreen_drawable(shared: &DeviceShared, width: u32, height: u32) -> wgpu::Texture {
+    shared.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("kui-app composite harness drawable"),
+        size: wgpu::Extent3d {
+            width: width.max(1),
+            height: height.max(1),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: RetainedTarget::FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    })
+}
+
+/// [`CompositeHarness`]'s surface: each frame is composited onto an
+/// offscreen texture through the window's own encode (`Drawable for
+/// SurfaceFrame`), submitted through [`DeviceShared::submit`], and its
+/// [`wgpu::SubmissionIndex`] handed back ([`Present::take_submission`]), as
+/// the window surface does. Each drawable's presented reading arrives one
+/// refresh after its present; the backgrounds the loop gives it are kept.
+struct OffscreenSurface {
+    shared: Arc<DeviceShared>,
+    clock: Arc<ManualClock>,
+    period: Duration,
+    drawable: wgpu::Texture,
+    last_submission: Option<wgpu::SubmissionIndex>,
+    next_drawable: u64,
+    readings: [Option<DrawablePresented>; 4],
+    backgrounds: Vec<Color>,
+}
+
+impl OffscreenSurface {
+    fn new(
+        shared: Arc<DeviceShared>,
+        clock: Arc<ManualClock>,
+        period: Duration,
+        width: u32,
+        height: u32,
+    ) -> Self {
+        let drawable = offscreen_drawable(&shared, width, height);
+        Self {
+            shared,
+            clock,
+            period,
+            drawable,
+            last_submission: None,
+            next_drawable: 1,
+            readings: [None; 4],
+            backgrounds: Vec::with_capacity(64),
+        }
+    }
+
+    /// The drawable's pixels (B, G, R, A, rows packed), once every frame so
+    /// far has drawn. It allocates and blocks.
+    fn read_pixels(&self) -> Vec<u8> {
+        let (width, height) = (self.drawable.width(), self.drawable.height());
+        let row = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let buffer = self.shared.device().create_buffer(&wgpu::BufferDescriptor {
+            label: Some("kui-app composite harness readback"),
+            size: u64::from(row) * u64::from(height),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self
+            .shared
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        encoder.copy_texture_to_buffer(
+            self.drawable.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row),
+                    rows_per_image: Some(height),
+                },
+            },
+            self.drawable.size(),
+        );
+        let index = self.shared.submit(encoder.finish());
+        let slice = buffer.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        self.shared
+            .wait(&index, Duration::from_secs(10))
+            .expect("the composite's readback completes");
+        slice
+            .get_mapped_range()
+            .expect("the readback is mapped")
+            .chunks(row as usize)
+            .take(height as usize)
+            .flat_map(|line| line[..(width * 4) as usize].iter().copied())
+            .collect()
+    }
+}
+
+impl Present for OffscreenSurface {
+    type Target = SurfaceFrame;
+
+    fn acquire(&mut self) -> Result<(), SlotOutcome> {
+        Ok(())
+    }
+
+    fn present(
+        &mut self,
+        _frame_id: Option<u64>,
+        _call_at: Option<Instant>,
+        encode: impl FnOnce(&mut SurfaceFrame),
+    ) -> Result<Presentation, SlotOutcome> {
+        self.last_submission = None;
+        let mut frame = {
+            let _wgpu = AllocRegion::Wgpu.enter();
+            let encoder =
+                self.shared
+                    .device()
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("kui-app composite harness frame"),
+                    });
+            SurfaceFrame {
+                texture: self.drawable.clone(),
+                encoder,
+            }
+        };
+        encode(&mut frame);
+        let index = {
+            let _wgpu = AllocRegion::Wgpu.enter();
+            self.shared.submit(frame.encoder.finish())
+        };
+        self.last_submission = Some(index);
+        let at = self.clock.now();
+        let drawable_id = self.next_drawable;
+        self.next_drawable += 1;
+        if let Some(slot) = self.readings.iter_mut().find(|slot| slot.is_none()) {
+            *slot = Some(DrawablePresented {
+                drawable_id,
+                at: Some(at + self.period),
+                discarded: false,
+            });
+        }
+        Ok(Presentation {
+            encoded: at,
+            submitted: at,
+            ready: at,
+            present_called: at,
+            drawable_id: Some(drawable_id),
+            gpu_cost: GpuCostSample::Unmeasured,
+            gpu_newest: None,
+        })
+    }
+
+    fn take_submission(&mut self) -> Option<wgpu::SubmissionIndex> {
+        self.last_submission.take()
+    }
+
+    fn drop_acquired(&mut self) {}
+
+    fn resize(&mut self, width: u32, height: u32) {
+        let _wgpu = AllocRegion::Wgpu.enter();
+        self.drawable = offscreen_drawable(&self.shared, width, height);
+    }
+
+    fn frame_latency(&self) -> u32 {
+        1
+    }
+
+    fn gpu_done(&self) -> &[FrameGpuCost] {
+        &[]
+    }
+
+    fn drain_presented(&mut self, mut each: impl FnMut(DrawablePresented)) {
+        let now = self.clock.now();
+        for slot in &mut self.readings {
+            if let Some(reading) = slot.filter(|r| r.at.is_some_and(|at| at <= now)) {
+                *slot = None;
+                each(reading);
+            }
+        }
+    }
+
+    fn set_background(&mut self, color: Color) {
+        self.backgrounds.push(color);
+    }
+}
+
+/// A kui-core window stepped one refresh at a time, as [`Harness`], that
+/// draws and composites every frame on the GPU, onto an offscreen texture.
+///
+/// It runs the product's `WindowLoop<CoreWindow, SurfaceFrame>`: the
+/// composite of the retained target and the overlay band
+/// ([`UiCore::encode`]), its submission, the index handed to
+/// [`UiCore::submitted`] (which fences the band), and the background the
+/// loop gives the surface. Only the surface, the link and the clock are
+/// fakes, and no window opens. The scheduler's slots time it, as an
+/// unpaced window's.
+///
+/// [`UiCore::encode`]: kui_host::app::window_loop::UiCore::encode
+/// [`UiCore::submitted`]: kui_host::app::window_loop::UiCore::submitted
+pub struct CompositeHarness {
+    clock: Arc<ManualClock>,
+    link: Arc<Mutex<CompositeLinkLog>>,
+    events: WindowEventTx,
+    window_loop: WindowLoop<CoreWindow, OffscreenSurface>,
+    period: Duration,
+    /// The vsync the clock moved to last.
+    vsync: Instant,
+}
+
+impl CompositeHarness {
+    /// A window of `env` (it always draws: [`Env::pixels`] is not read) on
+    /// `config`, its root made by `root`, stepped until it settles after
+    /// its first frame.
+    ///
+    /// # Panics
+    ///
+    /// When the window does not settle in 16 refreshes.
+    pub fn with_root<B: Body>(
+        env: Env,
+        config: Config,
+        root: impl FnOnce(&mut SetupCx<'_>) -> B,
+    ) -> Self {
+        // The frames' stamps count from the timing epoch: take it before
+        // the clock's origin.
+        kui_frame::timings::timing_epoch();
+        let origin = Instant::now();
+        let clock = Arc::new(ManualClock::new(origin));
+        let link = Arc::new(Mutex::new(CompositeLinkLog::default()));
+        let wake = WakeSlot::with_origin(origin);
+        let (events, events_rx) = create_window_channel(Arc::clone(&wake) as Arc<dyn QueueWaker>);
+        let shared = super::device();
+        let mut renderer = crate::renderer_config(&config, super::window_config());
+        if let Some(bg) = env.background {
+            renderer.clear = clear_colour(bg);
+        }
+        let mut drawing =
+            Drawing::with_max_size(&shared, renderer, env.viewport, env.max_drawable_px);
+        glyphs::wire(&mut drawing, &wake);
+        let mut core = CoreWindow::new_with_appearance(
+            env.viewport,
+            &wake,
+            config,
+            env.appearance,
+            root,
+            Some(drawing),
+        )
+        .with_max_drawable_px(env.max_drawable_px);
+        if let Some(bg) = env.background {
+            core = core.with_background(bg);
+        }
+        let presenter = OffscreenSurface::new(
+            shared,
+            Arc::clone(&clock),
+            env.period,
+            env.viewport.width,
+            env.viewport.height,
+        );
+        let window_loop = WindowLoop::with_clock(
+            WindowLoopParts {
+                core,
+                presenter,
+                wake,
+                events: events_rx,
+                link: Box::new(CompositeLink(Arc::clone(&link))),
+                period: env.period,
+                occluded: false,
+                display: None,
+                max_drawable_px: env.max_drawable_px,
+            },
+            Box::new(CompositeClock(Arc::clone(&clock))),
+        )
+        .with_activity_flags(env.appearance.reduce_motion, env.appearance.low_power);
+        let mut harness = Self {
+            clock,
+            link,
+            events,
+            window_loop,
+            period: env.period,
+            vsync: origin,
+        };
+        harness.settle();
+        harness
+    }
+
+    /// The window's core.
+    pub const fn core(&self) -> &CoreWindow {
+        self.window_loop.core()
+    }
+
+    /// The window's core, to change.
+    pub const fn core_mut(&mut self) -> &mut CoreWindow {
+        self.window_loop.core_mut()
+    }
+
+    /// The root node.
+    pub fn root(&self) -> NodeId {
+        self.core().root()
+    }
+
+    /// Frames presented onto the offscreen drawable so far.
+    pub const fn presents(&self) -> u64 {
+        self.window_loop.presenter().next_drawable - 1
+    }
+
+    /// The clock's reading.
+    pub fn now(&self) -> Instant {
+        self.clock.now()
+    }
+
+    /// The display's refresh period.
+    pub const fn period(&self) -> Duration {
+        self.period
+    }
+
+    /// The planned present time of a frame the next [`Self::step`] builds
+    /// on its tick: the vsync after the one it moves the clock to.
+    pub fn next_target(&self) -> Instant {
+        self.vsync + self.period * 2
+    }
+
+    /// Whether the loop keeps its link running.
+    pub fn link_running(&self) -> bool {
+        self.link
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .running
+    }
+
+    /// The deadline the loop armed on its link, if any.
+    pub fn armed(&self) -> Option<Instant> {
+        self.link
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .armed
+    }
+
+    /// The loop's activity state: its focus, cover and OS motion and power
+    /// flags.
+    pub const fn activity(&self) -> kui_frame::ActivityState {
+        self.window_loop.activity()
+    }
+
+    /// The backgrounds the loop gave the surface so far.
+    pub fn surface_backgrounds(&self) -> &[Color] {
+        &self.window_loop.presenter().backgrounds
+    }
+
+    /// The offscreen drawable's pixels (B, G, R, A, rows packed): the last
+    /// composite. Measurement only: it allocates and blocks.
+    pub fn composited_pixels(&self) -> Vec<u8> {
+        self.window_loop.presenter().read_pixels()
+    }
+
+    /// Send the window `event`, as the main thread does.
+    ///
+    /// # Panics
+    ///
+    /// When the window's channel refuses it.
+    pub fn send(&self, event: WindowEvent) {
+        assert!(
+            self.events.send(event).is_ok(),
+            "the window's channel refused an event"
+        );
+    }
+
+    /// Send a pointer move to (`x`, `y`), stamped with the clock's reading.
+    pub fn pointer_move(&self, x: f32, y: f32) {
+        let now = self.clock.now();
+        self.send(WindowEvent::Input(InputEvent::MouseMoved {
+            x,
+            y,
+            timestamp: EventTimestamp::new(now, now, 0),
+        }));
+    }
+
+    /// Change the window outside a frame through a lease, then wake the
+    /// loop, as a lease taken on its thread does.
+    pub fn edit<R>(&mut self, edit: impl FnOnce(&mut Lease<'_>) -> R) -> R {
+        let result = edit(&mut self.window_loop.core_mut().lease());
+        self.window_loop.wake().signal(WakeReason::REBUILD);
+        result
+    }
+
+    /// One refresh: move the clock to the next vsync, deliver the link's
+    /// tick and every deadline the loop arms before the vsync after, and
+    /// iterate the loop until it parks after each.
+    ///
+    /// # Panics
+    ///
+    /// When the loop ends, does not park, or arms deadlines without end.
+    pub fn step(&mut self) -> Step {
+        let before = self.counts();
+        let allocs = Snapshot::now();
+        self.vsync += self.period;
+        self.clock.set(self.vsync);
+        self.window_loop.wake().tick(LinkTick {
+            timestamp: self.vsync,
+            target: self.vsync + self.period,
+            period: self.period,
+            native_period: self.period,
+        });
+        self.drain_loop();
+        let next = self.vsync + self.period;
+        for _ in 0..8 {
+            let due = {
+                let mut log = self.link.lock().unwrap_or_else(PoisonError::into_inner);
+                let at = log.armed.filter(|at| *at < next);
+                if at.is_some() {
+                    log.armed = None;
+                }
+                at
+            };
+            let Some(at) = due else {
+                break;
+            };
+            self.clock.set(at.max(self.clock.now()));
+            self.window_loop.wake().deadline(at);
+            self.drain_loop();
+        }
+        let allocs = Snapshot::now().since(allocs);
+        let after = self.counts();
+        Step {
+            frames: after.frames - before.frames,
+            builds: after.builds - before.builds,
+            clean: after.clean - before.clean,
+            visits: after.visits.since(before.visits),
+            allocs,
+        }
+    }
+
+    /// `refreshes` steps, added up.
+    pub fn steps(&mut self, refreshes: u32) -> Step {
+        let mut sum = Step::default();
+        for _ in 0..refreshes {
+            sum.add(self.step());
+        }
+        sum
+    }
+
+    /// Iterate until the loop parks.
+    fn drain_loop(&mut self) {
+        for _ in 0..16 {
+            match self.window_loop.iterate() {
+                Iteration::Park => return,
+                Iteration::Again => {}
+                Iteration::End => panic!("the window loop ended"),
+            }
+        }
+        panic!("the window loop did not park");
+    }
+
+    /// Step until the window is idle: built at least once, its link stopped
+    /// and nothing armed.
+    fn settle(&mut self) {
+        for _ in 0..SETTLE {
+            self.step();
+            if self.core().builds() > 0 && !self.link_running() && self.armed().is_none() {
+                return;
+            }
+        }
+        panic!("the window did not settle in {SETTLE} refreshes");
+    }
+
+    /// The counts a step reads, so far.
+    fn counts(&self) -> Step {
+        let core = self.core();
+        Step {
+            frames: self.presents(),
+            builds: core.builds(),
+            clean: core.clean(),
+            visits: core.visits(),
+            allocs: Snapshot::default(),
+        }
+    }
+}
+
+impl std::fmt::Debug for CompositeHarness {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompositeHarness")
+            .field("core", self.core())
+            .field("presents", &self.presents())
+            .finish()
     }
 }

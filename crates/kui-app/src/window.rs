@@ -3,7 +3,7 @@
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use kui_core::anim::MotionMode;
 use kui_core::cells::{Changes, Feed};
@@ -13,9 +13,7 @@ use kui_core::phase::{Body, Config, Lease, Phases};
 use kui_core::visits::Visits;
 #[cfg(feature = "metrics")]
 use kui_frame::PaceStart;
-#[cfg(feature = "metrics")]
-use kui_frame::timings::stamp_ns;
-use kui_frame::timings::{FrameTimings, FullRenderReason, RenderOutcome};
+use kui_frame::timings::{FrameTimings, FullRenderReason, RenderOutcome, timing_epoch};
 use kui_frame::{ControlFlow, SlotOutcome};
 use kui_host::app::host_calls::{HostCallCell, HostCalls};
 use kui_host::app::wake::{WakeReason, WakeSlot};
@@ -26,7 +24,7 @@ use kui_host::input::{
     PointerSignalEvent, ScrollDelta,
 };
 use kui_host::window::{SystemAppearance, SystemColorScheme};
-use kui_records::{DeltaCapacity, FrameDelta};
+use kui_records::{DeltaCapacity, FrameDelta, PresentTime};
 use kui_render::WindowConfig;
 use kui_types::Color;
 use winit::window::CursorIcon;
@@ -117,6 +115,24 @@ pub struct CoreWindow {
     /// The last build's clock sample: the hover re-test after its present
     /// runs at it.
     now: Instant,
+    /// The process's timing epoch ([`timing_epoch`]), read once at open: a
+    /// frame's planned present time in host nanoseconds is its offset from
+    /// it, with no `OnceLock` load a frame.
+    epoch: Instant,
+    /// The last build's planned present time: the pacer's target when paced,
+    /// else the scheduler slot's, never earlier than the one before. The
+    /// build samples every animation at it and stamps its delta with it.
+    target: Instant,
+    /// The last build's lead, from its clock sample to its planned present:
+    /// a timed animation wake comes that much before the present it aims at.
+    lead: Duration,
+    /// The last build's refresh period: the presents after [`Self::target`]
+    /// lie a period apart.
+    period: Duration,
+    /// The device was lost, as the last frame read it (`N3`):
+    /// [`UiCore::next_wake`] reads this, not the device's atomic flag. A loss
+    /// while idle costs one build, which finds it.
+    device_lost: bool,
     builds: u64,
     clean: u64,
     /// Composite-only presents emitted for an overflowed delta that carried a
@@ -168,6 +184,10 @@ pub struct CoreWindow {
     /// side).
     #[cfg(feature = "testing")]
     tap: Option<Box<Tap>>,
+    /// Composites whose band draws were fenced on their submission
+    /// ([`UiCore::submitted`]).
+    #[cfg(feature = "testing")]
+    band_submissions: u64,
 }
 
 /// A window's counts, read from any thread while it runs (`metrics`).
@@ -843,6 +863,7 @@ impl CoreWindow {
             (body, cx.on_appearance)
         };
         let phases = unrooted.root(body);
+        let epoch = timing_epoch();
         Self {
             phases,
             delta,
@@ -858,6 +879,11 @@ impl CoreWindow {
             occluded: false,
             cover,
             now: Instant::now(),
+            epoch,
+            target: epoch,
+            lead: Duration::ZERO,
+            period: Duration::ZERO,
+            device_lost: false,
             builds: 0,
             clean: 0,
             overflow_resize_presents: 0,
@@ -884,6 +910,8 @@ impl CoreWindow {
             overflows: 0,
             #[cfg(feature = "testing")]
             tap: None,
+            #[cfg(feature = "testing")]
+            band_submissions: 0,
         }
     }
 
@@ -1067,14 +1095,18 @@ impl CoreWindow {
         self
     }
 
-    /// Covered or not, for the dispatch and for the wakers. Exposure
-    /// clears the wakers' flag ordered against the writers' first marks
-    /// ([`Changes::uncover`], loom's exposure model): a write that still
-    /// sees the cover set the summary first, and the exposure frame's
-    /// drain reads it. Covering needs no order: a write that misses it
-    /// wakes the window once for nothing.
+    /// Covered or not, for the dispatch, for the wakers and for the core
+    /// (`N4`): a covered core stops its loops and its band and asks for no
+    /// one-shot frame, and an uncovered one resumes them at the next frame's
+    /// planned time ([`Phases::set_occluded`]). Exposure clears the wakers'
+    /// flag ordered against the writers' first marks ([`Changes::uncover`],
+    /// loom's exposure model): a write that still sees the cover set the
+    /// summary first, and the exposure frame's drain reads it. Covering
+    /// needs no order: a write that misses it wakes the window once for
+    /// nothing.
     fn set_occluded(&mut self, occluded: bool) {
         self.occluded = occluded;
+        self.phases.set_occluded(occluded);
         if occluded {
             self.cover.covered.store(true, Ordering::Relaxed);
         } else {
@@ -1244,6 +1276,46 @@ impl CoreWindow {
         self.send_cursor();
     }
 
+    /// The first present at or after `at` on the last frame's refresh grid
+    /// (its planned present time, then a period apart): a frame built a lead
+    /// before it presents there. Waking a lead before `at` itself would
+    /// build, between two refreshes, a frame that presents a refresh before
+    /// `at` and shows nothing. `at` itself when it is not past the last
+    /// target.
+    fn present_at_or_after(&self, at: Instant) -> Instant {
+        let Some(ahead) = at
+            .checked_duration_since(self.target)
+            .filter(|ahead| !ahead.is_zero())
+        else {
+            return at;
+        };
+        let period = self.period.as_nanos().max(1);
+        let grid = ahead.as_nanos().div_ceil(period) * period;
+        self.target + Duration::from_nanos(u64::try_from(grid).unwrap_or(u64::MAX))
+    }
+
+    /// The first frame at the input's next deadline (an armed long press),
+    /// or none.
+    fn input_wake(&self) -> ControlFlow {
+        self.phases
+            .next_deadline()
+            .map_or(ControlFlow::Break, ControlFlow::WaitUntil)
+    }
+
+    /// Composites whose band draws were fenced on their submission so far
+    /// ([`UiCore::submitted`]).
+    #[cfg(feature = "testing")]
+    pub const fn band_submissions(&self) -> u64 {
+        self.band_submissions
+    }
+
+    /// The last build's planned present time (a test's check that the
+    /// frame sampled there).
+    #[cfg(feature = "testing")]
+    pub const fn planned_target(&self) -> Instant {
+        self.target
+    }
+
     /// The cursor to the host, when it changed: a lock and a wake only
     /// then.
     fn send_cursor(&mut self) {
@@ -1257,21 +1329,32 @@ impl CoreWindow {
         }
     }
 
-    /// One frame on the UI thread: the phases, then apply and render
+    /// One frame on the UI thread at its planned present time `target`
+    /// (`target_ns`, host nanoseconds): the phases, then apply and render
     /// (only what changed is drawn again).
     ///
-    /// A frame that shows nothing still applies and renders its empty delta
-    /// when glyph rasters its slots wait for have landed (the glyph waker's
-    /// Paint wake asks for it). Returns whether the loop acquires and presents
-    /// it ([`Present::decide`]) together with the classified render outcome
+    /// The phases sample every ease, palette fade and loop at `target`
+    /// ([`Phases::frame_sampled`]), and the delta carries it
+    /// ([`FrameDelta::target`]), so the overlay band's emitters draw at the
+    /// time the animations sampled. A frame that shows nothing still applies
+    /// and renders its empty delta when glyph rasters its slots wait for have
+    /// landed (the glyph waker's Paint wake asks for it), and when the band
+    /// draws: an emitter moves with no delta, so the empty one carries the
+    /// frame's time to the renderer, which redraws the band alone (`N11`).
+    /// Returns whether the loop acquires and presents it
+    /// ([`Present::decide`]) together with the classified render outcome
     /// ([`BuildOutcome`]): the renderer drew it (with no renderer: its delta
-    /// changed something, or the frame was FULL), or a repaint was owed, and
-    /// the device is not lost. A target that took a new size is drawn in this
-    /// frame whatever the delta holds (F-170): a new target is all damage to
-    /// the renderer, so the frame is drawn whole and presents; the resize's
-    /// event owed that repaint too.
-    fn frame(&mut self) -> BuildOutcome {
-        let shown = self.phases.frame(self.full, &mut self.delta).shown;
+    /// changed something, or the frame was FULL), the band owes a composite,
+    /// or a repaint was owed, and the device is not lost. A target that took
+    /// a new size is drawn in this frame whatever the delta holds (F-170): a
+    /// new target is all damage to the renderer, so the frame is drawn whole
+    /// and presents; the resize's event owed that repaint too.
+    fn frame(&mut self, target: Instant, target_ns: u64) -> BuildOutcome {
+        self.delta.target = PresentTime { host_ns: target_ns };
+        let shown = self
+            .phases
+            .frame_sampled(self.full, target, &mut self.delta)
+            .shown;
         #[cfg(feature = "testing")]
         if let Some(tap) = &mut self.tap {
             tap(&self.delta);
@@ -1294,11 +1377,13 @@ impl CoreWindow {
             // Rasters this window's slots wait for have landed: its empty
             // delta is applied so they show.
             let landing = drawing.renderer.wants_glyph_landing();
+            // The band draws: its empty delta carries the frame's time.
+            let band = !shown && drawing.renderer.has_band();
             debug_assert!(
                 shown || self.delta.is_empty(),
-                "a frame not shown wrote nothing: a landing applies an empty delta"
+                "a frame not shown wrote nothing: a landing or the band applies an empty delta"
             );
-            if shown || landing {
+            if shown || landing || band {
                 resync = drawing.renderer.apply(&self.delta).resync_requested;
             }
             // An overflowed delta skips `fit` and `render`: the retained target
@@ -1307,7 +1392,7 @@ impl CoreWindow {
             // while the next FULL resync frame draws the new layout.
             if !overflowed {
                 let refit = drawing.fit(self.viewport) | drawing.take_reallocated();
-                if shown || landing || refit {
+                if shown || landing || refit || band {
                     let drawn = drawing.renderer.render(&drawing.target);
                     resync |= drawn.awaiting_resync;
                     rendered = Some(drawn);
@@ -1329,12 +1414,20 @@ impl CoreWindow {
         // An owed repaint presents the target as it is; a new frame pays it
         // too. A lost device presents nothing, and the repaint stays owed.
         let lost = self.drawing.as_ref().is_some_and(Drawing::lost);
+        self.device_lost = lost || rendered.as_ref().is_some_and(|report| report.device_lost);
+        // The band changed, or emptied after a composite drew it: the
+        // retained target is composited again under it.
+        let band_work = !overflowed
+            && self
+                .drawing
+                .as_ref()
+                .is_some_and(|drawing| drawing.renderer.has_band_work());
         let drawn = match (&self.drawing, rendered.as_ref()) {
             (None, _) => Drawn::NoRenderer,
             (Some(_), None) => Drawn::Skipped,
             (Some(_), Some(report)) => Drawn::Rendered(report),
         };
-        let present = Present::decide(shown, drawn, self.repaint_owed, lost);
+        let present = Present::decide(shown, drawn, self.repaint_owed, band_work, lost);
         if overflowed && resized && present == Present::Composite {
             self.overflow_resize_presents += 1;
         }
@@ -1468,44 +1561,85 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
         false
     }
 
-    /// One frame while the renderer waits for a FULL delta, for at most
-    /// [`RESYNC_ASKS`] frames in a row, or while the phases have work no
-    /// wake asks for (a write deferred to the next frame, a lease's
-    /// marks, a hover handler's); else the first frame at the input's
+    /// None while covered: a covered window does no work, and its core has
+    /// stopped its loops and its band ([`Phases::set_occluded`]). Otherwise
+    /// one frame while the renderer waits for a FULL delta, for at most
+    /// [`RESYNC_ASKS`] frames in a row, or while the target awaits its
+    /// redraw. With the device lost or the resync asks spent, one while the
+    /// phases still hold work at the last frame's time (a loop's next step
+    /// is not among it), else the input's next deadline (`N8`).
+    ///
+    /// Otherwise one at every refresh while the phases have work at the last
+    /// frame's planned time: a write deferred to the next frame, a lease's
+    /// marks, a hover handler's, a live ease or palette fade, a band
+    /// one-shot. Else the first frame that presents at or after the next
+    /// animation deadline (a loop's next perceptible step, a delayed start):
+    /// it is built a lead before the first present on the refresh grid at or
+    /// after the deadline, so no frame between two refreshes presents a
+    /// refresh early and shows nothing. Else the first frame at the input's
     /// next deadline (an armed long press, which that frame's dispatch
-    /// fires), or none. The hover chain is kept here too, after a frame
-    /// with no present (a clean build) and after a flags change that asks
-    /// for no frame, so a still pointer does not wait for the next input
-    /// to leave what moved away.
+    /// fires), whichever comes first, or none: an idle window asks for
+    /// nothing.
+    ///
+    /// The hover chain is kept here too, after a frame with no present (a
+    /// clean build) and after a flags change that asks for no frame, so a
+    /// still pointer does not wait for the next input to leave what moved
+    /// away. It reads plain fields: no atomic and no clock (`N3`).
     fn next_wake(&mut self, now: Instant) -> ControlFlow {
+        if self.occluded {
+            return ControlFlow::Break;
+        }
         self.rehover(now);
         let needs_redraw = self.drawing.as_ref().is_some_and(Drawing::needs_redraw);
-        if self.resync || needs_redraw || self.phases.wants_frame() {
-            ControlFlow::Continue
-        } else if let Some(at) = self.phases.next_deadline() {
-            ControlFlow::WaitUntil(at)
-        } else {
-            ControlFlow::Break
+        if self.resync || needs_redraw {
+            return ControlFlow::Continue;
         }
+        if self.device_lost || self.resync_run > RESYNC_ASKS {
+            return if self.phases.wants_frame() {
+                ControlFlow::Continue
+            } else {
+                self.input_wake()
+            };
+        }
+        let probe = self.target.max(now);
+        if self.phases.wants_frame_at(probe) {
+            return ControlFlow::Continue;
+        }
+        let anim = match self.phases.next_anim_deadline(probe) {
+            Some(at) => match self.present_at_or_after(at).checked_sub(self.lead) {
+                Some(wake) if wake > now => ControlFlow::WaitUntil(wake),
+                _ => ControlFlow::Continue,
+            },
+            None => ControlFlow::Break,
+        };
+        anim.merge(self.input_wake())
     }
 
     /// The waiting input is dispatched at the frame's clock sample, then
-    /// the frame runs: a handler's writes show in it.
+    /// the frame runs at its planned present time, never `now`: the pacer's
+    /// target when paced, else the scheduler slot's, never earlier than the
+    /// last frame's. A handler's writes show in it.
     fn build(&mut self, frame: &FrameContext) -> BuildOutcome {
         self.now = frame.produce.info.now;
+        let target = frame.produce.info.target.max(self.target);
+        self.target = target;
+        self.lead = target.saturating_duration_since(self.now);
+        self.period = frame.produce.info.period;
+        // `stamp_ns`'s count, from the epoch read at open: a paced target is
+        // the pacer's own stamp back.
+        let target_ns = u64::try_from(target.saturating_duration_since(self.epoch).as_nanos())
+            .unwrap_or(u64::MAX)
+            .max(1);
         #[cfg(feature = "metrics")]
         let mut probe = self.probe.take();
         #[cfg(feature = "metrics")]
         if let Some(p) = &mut probe {
             let visits = self.phases.visits();
-            let target_ns = frame
-                .pace
-                .map_or_else(|| stamp_ns(frame.produce.info.target), |p| p.target_ns);
             let mut lease = self.phases.lease();
             (p.before)(&mut lease, frame.frame_id, target_ns, visits);
         }
         self.dispatch(self.now);
-        let built = self.frame();
+        let built = self.frame(target, target_ns);
         #[cfg(feature = "metrics")]
         if let Some(mut p) = probe {
             let visits = self.phases.visits();
@@ -1563,10 +1697,25 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
         self.repaint_owed = true;
     }
 
-    /// The retained target is composited onto the drawable.
+    /// The retained target, and the overlay band over it, are composited
+    /// onto the drawable.
     fn encode(&mut self, target: &mut T) {
         if let Some(drawing) = &self.drawing {
             target.composite(drawing);
+        }
+    }
+
+    /// The composite's submission fences the band's next slab writes when
+    /// it drew the band (R4 ask 3); a composite with no band draw notes
+    /// nothing ([`kui_render::WindowRenderer::note_band_submission`]).
+    fn submitted(&mut self, _frame_id: u64, index: wgpu::SubmissionIndex) {
+        if let Some(drawing) = &mut self.drawing
+            && drawing.renderer.note_band_submission(index)
+        {
+            #[cfg(feature = "testing")]
+            {
+                self.band_submissions += 1;
+            }
         }
     }
 

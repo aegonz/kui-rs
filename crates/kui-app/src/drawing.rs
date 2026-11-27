@@ -78,7 +78,9 @@ impl Present {
     /// phases showed anything (`shown`: its delta changed something, or it
     /// was FULL), what the renderer did with its records (`drawn`),
     /// whether a repaint is owed (a redraw, resize, un-occlusion or failed
-    /// acquire since the last present), and whether the device is `lost`.
+    /// acquire since the last present), whether the overlay band requires a
+    /// composite (`band_work`: [`WindowRenderer::has_band_work`]), and whether
+    /// the device is `lost`.
     ///
     /// A lost device presents nothing: its acquire would fail and owe the
     /// repaint again. Otherwise a frame is new when the renderer drew it
@@ -88,11 +90,18 @@ impl Present {
     /// composite, which drew and submitted nothing; a resync awaited after a
     /// content loss, which drew nothing) leaves the target holding the last
     /// frame's picture at its last drawn extent, and is presented only for an
-    /// owed repaint.
+    /// owed repaint or active overlay-band work (an updated band or its
+    /// one-frame clear on unmount, while the renderer is not lost or awaiting
+    /// resync).
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "pure frame-decision table inputs"
+    )]
     pub(crate) const fn decide(
         shown: bool,
         drawn: Drawn<'_>,
         repaint_owed: bool,
+        band_work: bool,
         lost: bool,
     ) -> Self {
         if lost {
@@ -107,9 +116,14 @@ impl Present {
             Drawn::Skipped => false,
             Drawn::NoRenderer => shown,
         };
+        let band = band_work
+            && !matches!(
+                drawn,
+                Drawn::Rendered(report) if report.device_lost || report.awaiting_resync
+            );
         if new {
             Self::RetainedAndComposite
-        } else if repaint_owed {
+        } else if repaint_owed || band {
             Self::Composite
         } else {
             Self::Nothing
@@ -125,6 +139,10 @@ pub struct Drawing {
     /// The backing texture was reallocated outside `fit` (for example on a
     /// display move to a larger screen) and holds nothing until rendered.
     reallocated: bool,
+    /// Reads of the device's lost flag ([`Self::lost`]), for a test's check
+    /// that only a built frame reads it (`N3`).
+    #[cfg(feature = "testing")]
+    lost_reads: std::sync::atomic::AtomicU64,
 }
 
 impl Drawing {
@@ -159,6 +177,8 @@ impl Drawing {
             renderer: WindowRenderer::new(shared, config),
             target,
             reallocated: false,
+            #[cfg(feature = "testing")]
+            lost_reads: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -167,9 +187,19 @@ impl Drawing {
         &self.renderer
     }
 
-    /// Whether the device was lost: one atomic load.
+    /// Whether the device was lost: one atomic load. A frame reads it once
+    /// ([`CoreWindow`](crate::CoreWindow) keeps what it read for its wakes).
     pub(crate) fn lost(&self) -> bool {
+        #[cfg(feature = "testing")]
+        self.lost_reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.shared.is_lost()
+    }
+
+    /// Reads of the device's lost flag so far (`testing`).
+    #[cfg(feature = "testing")]
+    pub fn lost_reads(&self) -> u64 {
+        self.lost_reads.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The retained target.
@@ -257,50 +287,58 @@ mod tests {
         let identical = report(Outcome::IdenticalComposite, false, false);
         let lost = report(Outcome::Full, true, false);
         let awaiting = report(Outcome::Full, false, true);
-        // (shown, drawn, owed, device lost) => present
-        let table: [(bool, Drawn<'_>, bool, bool, Present); 25] = [
+        // (shown, drawn, owed, band_work, device lost) => present
+        let table: [(bool, Drawn<'_>, bool, bool, bool, Present); 31] = [
             // No renderer: `shown` decides whether the frame is new.
-            (false, NoRenderer, false, false, Nothing),
-            (false, NoRenderer, true, false, Composite),
-            (true, NoRenderer, false, false, Retained),
-            (true, NoRenderer, true, false, Retained),
+            (false, NoRenderer, false, false, false, Nothing),
+            (false, NoRenderer, true, false, false, Composite),
+            (true, NoRenderer, false, false, false, Retained),
+            (true, NoRenderer, true, false, false, Retained),
             // Renderer skipped (clean build or overflowed delta carrying a
-            // resize): never new, so only an owed repaint composites the
-            // retained target at its last drawn extent.
-            (false, Skipped, false, false, Nothing),
-            (false, Skipped, true, false, Composite),
-            (true, Skipped, false, false, Nothing),
-            (true, Skipped, true, false, Composite),
-            (true, Skipped, true, true, Nothing),
+            // resize): never new, so only an owed repaint or band work
+            // composites the retained target at its last drawn extent.
+            (false, Skipped, false, false, false, Nothing),
+            (false, Skipped, true, false, false, Composite),
+            (false, Skipped, false, true, false, Composite),
+            (true, Skipped, false, false, false, Nothing),
+            (true, Skipped, true, false, false, Composite),
+            (true, Skipped, true, false, true, Nothing),
             // A whole or damaged redraw is new, owed or not.
-            (true, Rendered(&full), false, false, Retained),
-            (true, Rendered(&full), true, false, Retained),
-            (true, Rendered(&damaged), false, false, Retained),
-            (true, Rendered(&damaged), true, false, Retained),
-            // Nothing changed: no acquire unless a repaint is owed.
-            (true, Rendered(&identical), false, false, Nothing),
-            (true, Rendered(&identical), true, false, Composite),
-            // A resync awaited drew nothing: the target keeps its picture.
-            (true, Rendered(&awaiting), false, false, Nothing),
-            (true, Rendered(&awaiting), true, false, Composite),
+            (true, Rendered(&full), false, false, false, Retained),
+            (true, Rendered(&full), true, false, false, Retained),
+            (true, Rendered(&full), false, true, false, Retained),
+            (true, Rendered(&damaged), false, false, false, Retained),
+            (true, Rendered(&damaged), true, false, false, Retained),
+            // Nothing changed in retained target: present only for owed
+            // repaint or overlay-band work (R4-4).
+            (true, Rendered(&identical), false, false, false, Nothing),
+            (true, Rendered(&identical), true, false, false, Composite),
+            (true, Rendered(&identical), false, true, false, Composite),
+            // A resync awaited drew nothing: the target keeps its picture and
+            // band draws are suppressed until resync completes.
+            (true, Rendered(&awaiting), false, false, false, Nothing),
+            (true, Rendered(&awaiting), false, true, false, Nothing),
+            (true, Rendered(&awaiting), true, false, false, Composite),
             // A lost device presents nothing, owed or not, drawn or not.
-            (true, Rendered(&lost), false, true, Nothing),
-            (true, Rendered(&lost), true, true, Nothing),
-            (false, NoRenderer, true, true, Nothing),
-            (true, Rendered(&full), true, true, Nothing),
+            (true, Rendered(&lost), false, false, true, Nothing),
+            (true, Rendered(&lost), true, false, true, Nothing),
+            (true, Rendered(&identical), false, true, true, Nothing),
+            (false, NoRenderer, true, false, true, Nothing),
+            (true, Rendered(&full), true, false, true, Nothing),
             // A frame the renderer reports lost is not new, even before the
             // device's flag reads it.
-            (true, Rendered(&lost), false, false, Nothing),
-            (true, Rendered(&lost), true, false, Composite),
+            (true, Rendered(&lost), false, false, false, Nothing),
+            (true, Rendered(&lost), false, true, false, Nothing),
+            (true, Rendered(&lost), true, false, false, Composite),
             // `shown` is read only when no renderer is attached.
-            (false, Rendered(&damaged), false, false, Retained),
-            (false, Rendered(&identical), true, false, Composite),
+            (false, Rendered(&damaged), false, false, false, Retained),
+            (false, Rendered(&identical), true, false, false, Composite),
         ];
-        for (shown, drawn, owed, lost, expected) in table {
+        for (shown, drawn, owed, band_work, lost, expected) in table {
             assert_eq!(
-                Present::decide(shown, drawn, owed, lost),
+                Present::decide(shown, drawn, owed, band_work, lost),
                 expected,
-                "shown {shown}, drawn {drawn:?}, owed {owed}, lost {lost}"
+                "shown {shown}, drawn {drawn:?}, owed {owed}, band_work {band_work}, lost {lost}"
             );
         }
     }
