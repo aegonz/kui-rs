@@ -1654,6 +1654,11 @@ impl PaintCx<'_> {
     /// draws what `inset_shadow(rect, radii, shadow)` followed by the same
     /// call at the negated offset in `mirror` draws (a neumorphic face's
     /// lift and shade), in one record and one blend.
+    ///
+    /// At a pixel a clip edge covers in part, the two calls' result differs
+    /// slightly: each scales its shadow by the clip's coverage before its
+    /// blend, while the pair scales the composite once, which is the exact
+    /// coverage of the two drawn as one group.
     #[inline]
     pub fn inset_shadow_pair(
         &mut self,

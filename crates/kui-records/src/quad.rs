@@ -79,7 +79,12 @@ use crate::{f16, flags};
 ///   first at `(dx, dy)` in `fill`, the second at `(-dx, -dy)` in `border`
 ///   over it, as two inset records in that order would (a neumorphic key's
 ///   lift and shade). The fragment composes them before the one blend, so
-///   it matches the two blends to their 8-bit rounding.
+///   it matches the two blends to their 8-bit rounding. At a pixel a clip
+///   edge covers in part (coverage `k`), it is not the two records' result:
+///   the pair scales its composite by `k` once, where each record takes
+///   `k`, and the two differ by `k (1 - k) a2 (s1 - dst a1)` (`s1` and `a1`
+///   the first shadow's premultiplied colour and alpha, `a2` the second's
+///   alpha). The pair's is the exact coverage of the two drawn as a group.
 ///
 /// Reserved meaning, drawn by no renderer yet:
 /// - **Variant 3, the arc:** reserved for arcs (rings, gauges,

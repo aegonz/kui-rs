@@ -1326,6 +1326,10 @@ fn quad_inset_shadow_mirrored_pairs() {
 /// A mirrored pair draws what its two inset records draw, to the 8-bit
 /// rounding of the second blend: GPU against GPU, every pixel within one
 /// code, and the pair's second colour visibly drawn.
+///
+/// The last pair's offset ((6, -4) pt at sigma 1) is longer than half its
+/// early-out margin, so pixels deep inside one cutout lie outside the
+/// other: each shadow's skip must test its own cutout.
 #[test]
 fn quad_inset_pair_matches_two_records_on_the_gpu() {
     // Rect, offset, sigma, spread and radius.
@@ -1333,16 +1337,17 @@ fn quad_inset_pair_matches_two_records_on_the_gpu() {
     for scale in [1.0_f32, 1.5, 2.0] {
         let lift = Paint::Literal(Color::rgba(255, 255, 255, 70));
         let shade = Paint::Literal(Color::rgba(0, 0, 0, 160));
-        let rects: [Pair; 4] = [
+        let rects: [Pair; 5] = [
             ([10.0, 10.0, 110.0, 56.0], [1.5, 1.5], 1.5, 0.0, 13.0),
             ([120.0, 10.0, 226.0, 56.0], [0.0, 1.0], 0.0, 0.0, 10.0),
             ([10.0, 66.0, 110.0, 110.0], [3.0, -2.5], 3.0, 1.0, 0.0),
             ([120.5, 66.25, 226.0, 110.75], [-2.0, 2.0], 2.5, -0.5, 9.0),
+            ([10.0, 120.0, 226.0, 164.0], [6.0, -4.0], 1.0, 0.0, 8.0),
         ];
         let base = || {
-            let mut s = scene(236, 120, scale, 0.0, 0.0);
+            let mut s = scene(236, 170, scale, 0.0, 0.0);
             s.push([Item::Quad(
-                quad([4.0, 4.0, 232.0, 116.0], Paint::slot(1)).with_common_flags(flags::SNAP),
+                quad([4.0, 4.0, 232.0, 166.0], Paint::slot(1)).with_common_flags(flags::SNAP),
             )]);
             s
         };
@@ -1414,6 +1419,29 @@ fn srgb_code(linear: f64) -> f64 {
         }
 }
 
+/// `quad.wgsl`'s gradient dither constants, read from its source: the
+/// noise's width in codes (`QUAD_DITHER` is it over 255) and the factor on
+/// the slope's `sqrt`.
+fn shader_dither_constants() -> (f64, f64) {
+    const SOURCE: &str = include_str!("../src/shaders/quad.wgsl");
+    let width = SOURCE
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("const QUAD_DITHER: f32 = "))
+        .and_then(|rest| rest.strip_suffix(" / 255.0;"))
+        .and_then(|n| n.parse().ok())
+        .expect("`const QUAD_DITHER: f32 = <width> / 255.0;` in quad.wgsl");
+    let slope = SOURCE
+        .lines()
+        .find_map(|line| {
+            line.trim()
+                .strip_prefix("let slope = max(vec3(c.a * (1.0 / 12.92)), ")
+        })
+        .and_then(|rest| rest.strip_suffix(" * sqrt(c.rgb * c.a));"))
+        .and_then(|n| n.parse().ok())
+        .expect("`max(vec3(c.a * (1.0 / 12.92)), <k> * sqrt(c.rgb * c.a))` in quad.wgsl");
+    (width, slope)
+}
+
 /// The gradient dither's bound, on the CPU over every straight colour and
 /// alpha: `quad.wgsl`'s `quad_dither_gradient` adds its noise in linear
 /// light scaled by `max(a / 12.92, 1.9 sqrt(c a))`, and the colour it gives
@@ -1422,9 +1450,25 @@ fn srgb_code(linear: f64) -> f64 {
 /// GPU to), as the form it replaced (noise added in sRGB, 6 pow) did at
 /// +-0.475 of a code; and it must still move a code by more than a third,
 /// so it still breaks the bands.
+///
+/// The sweep runs on the constants the shader states, read from its
+/// source, and pins them: the GPU checks hold a pixel to one code, so a
+/// slope factor that drifts by less than that passes them unseen. Changing
+/// either constant means rerunning this sweep's bounds and the shader
+/// comment's (the slope within -17 % and +38 % of the decode's, the noise
+/// 0.39 to 0.66 of a code).
 #[test]
 fn gradient_dither_slope_form_stays_within_a_code() {
-    const DITHER: f64 = 0.95 / 255.0;
+    let (width, k) = shader_dither_constants();
+    assert!(
+        (k - 1.9).abs() < 1e-12,
+        "quad.wgsl's dither slope factor is {k}, not 1.9: recheck its bounds"
+    );
+    assert!(
+        (width - 0.95).abs() < 1e-12,
+        "quad.wgsl's dither is {width} codes wide, not 0.95: recheck its bounds"
+    );
+    let dither = width / 255.0;
     let mut most = 0.0_f64;
     let mut least = f64::MAX;
     let mut most_at = (0.0, 0.0);
@@ -1437,9 +1481,9 @@ fn gradient_dither_slope_form_stays_within_a_code() {
         for u in grid.chain(knee) {
             let c = u * alpha;
             for noise in [-0.5, 0.5] {
-                let d = noise * DITHER;
+                let d = noise * dither;
                 // As the shader computes it (premultiplied), in f64.
-                let slope = (alpha / 12.92).max(1.9 * (c * alpha).sqrt());
+                let slope = (alpha / 12.92).max(k * (c * alpha).sqrt());
                 let dithered = (c + d * slope).clamp(0.0, alpha);
                 // The visible step: the straight colour's sRGB code moves by
                 // this much (an opaque ground shows the premultiplied value
