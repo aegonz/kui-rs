@@ -119,6 +119,7 @@ impl DemoScene {
             max_pending_frees: 4096,
             staging_region_bytes: 256 << 10,
             clear: clear(),
+            clear_slot: None,
             gpu_timing_frames: 0,
             scale: 1.0,
             first_use_wait: std::time::Duration::ZERO,

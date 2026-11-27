@@ -11,17 +11,24 @@
 use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, OnceLock};
 
-use kui_app::{RendererCapacity, RunError, SetupCx, WindowOptions};
+use kui_app::{RendererCapacity, RunError, SetupCx, SystemColorScheme, WindowOptions};
 use kui_core::phase::Config;
 use kui_text::{FontLibrary, FontLibraryBuilder, StyleId, SystemFonts, TextStyle};
 use kui_types::Size;
-use kui_widgets::{AppRoot, Component, Theme, Themes};
+use kui_widgets::{AppRoot, ChromeBlock, Component, SchemeId, Theme, Themes, Token};
+
+/// The palette slot an [`App`]'s background follows by default (`F-350`):
+/// the ambient scheme's [`Token::Bg`], so a scheme switch or fade moves the
+/// window's clear colour, its native background and its layer's with the
+/// palette, and no record is written again.
+pub const DEFAULT_CLEAR_SLOT: u16 = ChromeBlock::AMBIENT.base() + Token::Bg as u16;
 
 /// A window on `theme`, opened by [`Self::run`].
 ///
 /// The theme sets the window's background, its clear colour, its palette
 /// and its text, so an app writes none of them, nor the deck node under its
-/// view ([`AppRoot`]):
+/// view ([`AppRoot`]). The background follows the scheme the window holds
+/// ([`DEFAULT_CLEAR_SLOT`], [`Self::clear_slot`]):
 ///
 /// ```no_run
 /// use kui::body::{Rd, lane};
@@ -57,6 +64,7 @@ pub struct App {
     fonts: Option<Arc<FontLibrary>>,
     styles: Vec<TextStyle>,
     config: Config,
+    clear_slot: Option<u16>,
 }
 
 impl App {
@@ -79,6 +87,7 @@ impl App {
             fonts: None,
             styles: Vec::new(),
             config,
+            clear_slot: Some(DEFAULT_CLEAR_SLOT),
         }
     }
 
@@ -127,6 +136,15 @@ impl App {
         self
     }
 
+    /// The palette slot the window's background follows
+    /// ([`WindowOptions::clear_slot`]): [`DEFAULT_CLEAR_SLOT`], the
+    /// scheme's background, unless set. `None` keeps the theme's opening
+    /// background for the window's life, whatever scheme it holds.
+    pub const fn clear_slot(mut self, slot: Option<u16>) -> Self {
+        self.clear_slot = slot;
+        self
+    }
+
     /// The id of the app's style `i` ([`Self::styles`]).
     #[must_use]
     pub const fn style_id(i: u16) -> StyleId {
@@ -150,6 +168,7 @@ impl App {
             config: self.config.clone().with_text(text),
             capacity: RendererCapacity::default(),
             background: self.theme.layer_background(),
+            clear_slot: self.clear_slot,
         }
     }
 
@@ -202,6 +221,27 @@ impl Setup<'_, '_> {
     pub const fn themes(&self) -> Themes {
         self.themes
     }
+
+    /// Hold scheme `dark` or `light` as the OS colour scheme is, now and on
+    /// each change (`WT2`, `F-219`): the theme's schemes switch (or fade,
+    /// at [`Themes::crossfade`]) with the OS, and with
+    /// [`DEFAULT_CLEAR_SLOT`] so does the window's background. A motion or
+    /// power change switches nothing, so a scheme the app chose since
+    /// stays until the OS scheme next changes. It composes with the
+    /// window's other appearance handlers, in registration order.
+    pub fn follow_system(&mut self, dark: SchemeId, light: SchemeId) {
+        let themes = self.themes;
+        let pick = move |scheme| match scheme {
+            SystemColorScheme::Dark => dark,
+            SystemColorScheme::Light => light,
+        };
+        let now = pick(self.cx.system_color_scheme());
+        let _ = themes.set_scheme(self.cx.lease(), now);
+        self.cx.on_color_scheme(move |cx| {
+            let next = pick(cx.system_color_scheme());
+            let _ = themes.set_scheme(cx.lease(), next);
+        });
+    }
 }
 
 impl<'w> Deref for Setup<'_, 'w> {
@@ -237,9 +277,9 @@ mod tests {
     use kui_app::{RendererCapacity, WindowOptions};
     use kui_text::{FontLibraryBuilder, TextStyle};
     use kui_types::Size;
-    use kui_widgets::Theme;
+    use kui_widgets::{ChromeBlock, Theme, Token};
 
-    use super::App;
+    use super::{App, DEFAULT_CLEAR_SLOT};
 
     const THEME: Theme = kui_theme_rubber::THEME;
 
@@ -266,6 +306,12 @@ mod tests {
             "control: the default background is not the theme's"
         );
         assert_eq!(options.capacity, RendererCapacity::default());
+        assert_eq!(
+            options.clear_slot,
+            Some(DEFAULT_CLEAR_SLOT),
+            "the background follows the scheme's"
+        );
+        assert_eq!(WindowOptions::default().clear_slot, None, "control");
         let text = options.config.text.expect("the window's text");
         assert!(Arc::ptr_eq(&text.fonts, &fonts), "the fonts given");
         assert!(text.styles.styles().is_empty(), "no styles but the app's");
@@ -277,6 +323,23 @@ mod tests {
             (window.title, window.size, window.resizable),
             "a window's defaults when the app sets none"
         );
+    }
+
+    /// F-350: the default slot is the ambient scheme's `Bg`, and an app
+    /// may keep its background fixed or follow another slot.
+    #[test]
+    fn the_background_follows_the_ambient_bg_slot_unless_the_app_says_otherwise() {
+        assert_eq!(
+            DEFAULT_CLEAR_SLOT,
+            ChromeBlock::AMBIENT.base() + Token::Bg as u16
+        );
+        let fixed = App::new(THEME).fonts(no_fonts()).clear_slot(None).options();
+        assert_eq!(fixed.clear_slot, None);
+        let other = App::new(THEME)
+            .fonts(no_fonts())
+            .clear_slot(Some(42))
+            .options();
+        assert_eq!(other.clear_slot, Some(42));
     }
 
     #[test]

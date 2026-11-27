@@ -352,6 +352,14 @@ fn linear_to_srgb(c: f32) -> f32 {
     }
 }
 
+/// A linear channel (clamped to `[0, 1]`) gamma-encoded to an sRGB byte:
+/// [`srgb_to_linear`]'s inverse, rounded.
+#[inline]
+#[must_use]
+pub fn linear_to_srgb_u8(linear: f32) -> u8 {
+    (linear_to_srgb(linear.clamp(0.0, 1.0)).clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
 /// Convert sRGB bytes to Oklab `(L, a, b)`.
 ///
 /// Pipeline: gamma-decode to linear sRGB, transform to the LMS cone space,
@@ -405,8 +413,11 @@ fn oklab_to_srgb(l: f32, a: f32, b: f32) -> (u8, u8, u8) {
     let lg = -1.268_438 * l + 2.609_757_4 * m - 0.341_319_38 * s;
     let lb = -0.004_196_086_3 * l - 0.703_418_6 * m + 1.707_614_7 * s;
 
-    let to_byte = |c: f32| (linear_to_srgb(c).clamp(0.0, 1.0) * 255.0).round() as u8;
-    (to_byte(lr), to_byte(lg), to_byte(lb))
+    (
+        linear_to_srgb_u8(lr),
+        linear_to_srgb_u8(lg),
+        linear_to_srgb_u8(lb),
+    )
 }
 
 impl From<[u8; 3]> for Color {
@@ -751,5 +762,18 @@ mod tests {
         let c = Color::rgba(100, 150, 200, 128);
         let arr: [u8; 4] = c.into();
         assert_eq!(arr, [100, 150, 200, 128]);
+    }
+
+    /// Both decoders' values encode back to the byte they came from.
+    #[test]
+    fn linear_to_srgb_u8_round_trips_every_byte() {
+        for byte in 0..=u8::MAX {
+            let exact = srgb_to_linear(f32::from(byte) / 255.0);
+            assert_eq!(linear_to_srgb_u8(exact), byte, "byte {byte}");
+            let table = crate::srgb8_to_linear(byte);
+            assert_eq!(linear_to_srgb_u8(table), byte, "table byte {byte}");
+        }
+        assert_eq!(linear_to_srgb_u8(-1.0), 0, "clamped below");
+        assert_eq!(linear_to_srgb_u8(2.0), 255, "clamped above");
     }
 }

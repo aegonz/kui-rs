@@ -185,24 +185,37 @@ fn after_a_scheme_switch_the_ground_shows_the_new_scheme_s_background() {
         "every pixel no widget covers shows the new background"
     );
 
-    // Control: a themed root with no deck keeps the clear colour, the old
-    // ground.
-    let options = app().fonts(shared_font_library()).options();
-    let mut bare_themes = None;
-    let mut bare = Harness::with_options(PIXELS_1X, options, |cx| {
-        let themes = THEME.install(cx);
-        bare_themes = Some(themes);
-        themes.root(Blank)
-    });
-    bare.edit(|lease| {
-        let themes = bare_themes.expect("the setup ran");
-        let light = themes.add_scheme(lease, LIGHT);
-        assert!(themes.set_scheme(lease, light));
-    });
-    bare.step();
+    // A themed root with no deck shows the new ground too: the clear
+    // colour follows the Bg slot (`F-350`). Control: with the background
+    // fixed, the clear colour, the old ground, stays.
+    let bare_window = |clear_slot| {
+        let options = app()
+            .fonts(shared_font_library())
+            .clear_slot(clear_slot)
+            .options();
+        let mut bare_themes = None;
+        let mut bare = Harness::with_options(PIXELS_1X, options, |cx| {
+            let themes = THEME.install(cx);
+            bare_themes = Some(themes);
+            themes.root(Blank)
+        });
+        switch_to_light(&mut bare, bare_themes.expect("the setup ran"));
+        bare
+    };
+    let following = bare_window(Some(kui::DEFAULT_CLEAR_SLOT));
     assert!(
-        pixels(&bare).iter().all(|&p| p == dark),
-        "control: without the deck the old clear stays"
+        pixels(&following).iter().all(|&p| p == light),
+        "the clear follows the scheme's background"
+    );
+    assert_eq!(
+        following.core().background(),
+        Some(LIGHT.layer_background()),
+        "and so does the window's"
+    );
+    let fixed = bare_window(None);
+    assert!(
+        pixels(&fixed).iter().all(|&p| p == dark),
+        "control: a fixed background keeps the old clear"
     );
 
     // The reference screen: the old ground shows widely before the switch

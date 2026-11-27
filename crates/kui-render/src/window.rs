@@ -119,6 +119,14 @@ pub struct WindowConfig {
     /// before its draws, and the composite shows past the retained target
     /// (linear, premultiplied).
     pub clear: wgpu::Color,
+    /// The palette slot whose entry [`Self::clear`] follows (`F-350`), or
+    /// `None` to keep it fixed. An apply whose palette writes cover the slot
+    /// takes the last entry written to it as the clear colour, which must be
+    /// opaque, and reports the change once
+    /// ([`WindowRenderer::take_clear_color_changed`]). A translucent entry
+    /// is a debug assertion; a release build keeps the clear colour and
+    /// reports the entry ([`WindowRenderer::take_clear_slot_non_opaque`]).
+    pub clear_slot: Option<u16>,
     /// Frames of pass timestamps kept for [`WindowRenderer::read_gpu_times`];
     /// 0 turns them off.
     pub gpu_timing_frames: u32,
@@ -158,6 +166,7 @@ impl Default for WindowConfig {
             max_pending_frees: 1 << 18,
             staging_region_bytes: 2 << 20,
             clear: wgpu::Color::TRANSPARENT,
+            clear_slot: None,
             gpu_timing_frames: 0,
             scale: 1.0,
             first_use_wait: std::time::Duration::from_micros(250),
@@ -1167,6 +1176,17 @@ impl BandState {
     }
 }
 
+/// What the last palette write to [`WindowConfig::clear_slot`] did
+/// (`F-350`), until it is taken.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ClearSlotEvent {
+    /// The clear colour changed to this opaque entry, as sRGB bytes.
+    Changed(kui_types::Color),
+    /// A release build kept the clear colour: the entry written was not
+    /// opaque.
+    NonOpaque { slot: u16, alpha: f32 },
+}
+
 /// One window's renderer.
 pub struct WindowRenderer {
     shared: Arc<DeviceShared>,
@@ -1202,6 +1222,8 @@ pub struct WindowRenderer {
     /// evaluated by closed-form overlay-band emitters; stored inline so
     /// non-band windows never allocate `BandState`.
     planned_time_ns: u64,
+    /// The last palette write to the clear slot, until it is taken.
+    clear_slot_event: Option<ClearSlotEvent>,
 }
 
 impl std::fmt::Debug for WindowRenderer {
@@ -1300,6 +1322,39 @@ impl WindowRenderer {
             whole_next: true,
             band: None,
             planned_time_ns: 0,
+            clear_slot_event: None,
+        }
+    }
+
+    /// The colour a full redraw clears to now (linear, premultiplied).
+    #[cfg(test)]
+    pub(crate) const fn clear_color(&self) -> wgpu::Color {
+        self.config.clear
+    }
+
+    /// The clear colour a palette write to [`WindowConfig::clear_slot`]
+    /// changed to since the last call, as sRGB bytes (`F-350`): the window
+    /// gives its native background the same colour.
+    pub fn take_clear_color_changed(&mut self) -> Option<kui_types::Color> {
+        match self.clear_slot_event {
+            Some(ClearSlotEvent::Changed(color)) => {
+                self.clear_slot_event = None;
+                Some(color)
+            }
+            _ => None,
+        }
+    }
+
+    /// The slot and alpha of a translucent entry written to
+    /// [`WindowConfig::clear_slot`] since the last call, which a release
+    /// build kept out of the clear colour (`F-350`).
+    pub fn take_clear_slot_non_opaque(&mut self) -> Option<(u16, f32)> {
+        match self.clear_slot_event {
+            Some(ClearSlotEvent::NonOpaque { slot, alpha }) => {
+                self.clear_slot_event = None;
+                Some((slot, alpha))
+            }
+            _ => None,
         }
     }
 
@@ -1561,6 +1616,7 @@ impl WindowRenderer {
             dashes_written,
             band,
             planned_time_ns,
+            clear_slot_event,
             ..
         } = self;
         if rebuild {
@@ -1635,6 +1691,9 @@ impl WindowRenderer {
         if palette > 0 {
             report.palette_bytes =
                 uploader.batch(shared, SlabId::Palette, |sink| write_palette(delta, sink));
+            if let Some(slot) = config.clear_slot {
+                follow_clear_slot(delta, slot, &mut config.clear, clear_slot_event);
+            }
         }
         #[cfg(any(feature = "testing", feature = "metrics"))]
         if self.count_glyphs {
@@ -2648,6 +2707,56 @@ fn write_palette(delta: &FrameDelta, sink: &mut dyn crate::upload::Sink) -> u64 
     bytes
 }
 
+/// Set `clear` to the last entry `delta` writes to palette slot `slot`,
+/// and note a change in `event` (`F-350`). A translucent entry is a debug
+/// assertion; a release build keeps `clear` and notes the entry. Cold:
+/// only an apply with palette writes reaches it.
+#[cold]
+#[inline(never)]
+fn follow_clear_slot(
+    delta: &FrameDelta,
+    slot: u16,
+    clear: &mut wgpu::Color,
+    event: &mut Option<ClearSlotEvent>,
+) {
+    let at = usize::from(slot);
+    let mut found = None;
+    for write in delta.palette_writes() {
+        let entries = delta.palette_entries(write);
+        let first = write.first as usize;
+        if let Some(entry) = at.checked_sub(first).and_then(|i| entries.get(i)) {
+            found = Some(*entry);
+        }
+    }
+    let Some(entry) = found else {
+        return;
+    };
+    let [r, g, b, alpha] = entry.rgba;
+    let opaque = (alpha - 1.0).abs() <= 1e-4;
+    debug_assert!(
+        opaque,
+        "clear slot {slot} needs an opaque palette entry, not alpha {alpha}"
+    );
+    if !opaque {
+        *event = Some(ClearSlotEvent::NonOpaque { slot, alpha });
+        return;
+    }
+    let next = wgpu::Color {
+        r: f64::from(r),
+        g: f64::from(g),
+        b: f64::from(b),
+        a: 1.0,
+    };
+    if *clear != next {
+        *clear = next;
+        *event = Some(ClearSlotEvent::Changed(kui_types::Color::rgb(
+            kui_types::linear_to_srgb_u8(r),
+            kui_types::linear_to_srgb_u8(g),
+            kui_types::linear_to_srgb_u8(b),
+        )));
+    }
+}
+
 /// `scale` when it is finite and positive, else 1.
 fn valid_scale(scale: f32) -> f32 {
     if scale.is_finite() && scale > 0.0 {
@@ -2690,5 +2799,134 @@ mod tests {
         let next = window.render(&target);
         assert_eq!(next.outcome, Outcome::Full);
         assert_eq!(next.full_reason, Some(FullReason::RowsWhole));
+    }
+
+    /// A small window whose clear colour follows palette slot 1, from
+    /// `clear`.
+    fn clear_slot_window(shared: &Arc<DeviceShared>, clear: wgpu::Color) -> WindowRenderer {
+        WindowRenderer::new(
+            shared,
+            WindowConfig {
+                max_quads: 64,
+                max_lines: 64,
+                max_rows: 16,
+                max_segments: 16,
+                staging_region_bytes: 64 << 10,
+                clear,
+                clear_slot: Some(1),
+                ..WindowConfig::default()
+            },
+        )
+    }
+
+    /// `entry` as the renderer's clear colour.
+    fn as_clear(entry: kui_records::PaletteEntry) -> wgpu::Color {
+        let [r, g, b, a] = entry.rgba.map(f64::from);
+        wgpu::Color { r, g, b, a }
+    }
+
+    /// F-350: a write to the clear slot sets the clear colour and reports
+    /// it once; a write elsewhere, or of the colour held, reports nothing;
+    /// the last write covering the slot wins; the next frame clears to it.
+    #[test]
+    fn the_clear_colour_follows_the_last_write_to_its_slot() {
+        let shared =
+            DeviceShared::new(&DeviceOptions::default()).expect("test requires a Metal adapter");
+        let dark = kui_types::Color::rgb(20, 24, 30);
+        let dark_entry = kui_records::PaletteEntry::from_color(dark);
+        let mut window = clear_slot_window(&shared, as_clear(dark_entry));
+        let target = RetainedTarget::new(&shared, 16, 16);
+
+        let mut held = FrameDelta::new();
+        held.flags.insert(DeltaFlags::FULL);
+        held.write_palette(1, &[dark_entry]).expect("palette");
+        window.apply(&held);
+        assert_eq!(window.take_clear_color_changed(), None, "the colour held");
+        let _ = window.render(&target);
+
+        let mut elsewhere = FrameDelta::new();
+        elsewhere
+            .write_palette(
+                2,
+                &[kui_records::PaletteEntry::from_color(kui_types::Color::RED)],
+            )
+            .expect("palette");
+        window.apply(&elsewhere);
+        assert_eq!(window.take_clear_color_changed(), None, "slot 2");
+        assert_eq!(window.clear_color(), as_clear(dark_entry));
+
+        let mid = kui_types::Color::rgb(100, 120, 140);
+        let light = kui_types::Color::rgb(242, 245, 250);
+        let light_entry = kui_records::PaletteEntry::from_color(light);
+        let mut two = FrameDelta::new();
+        two.write_palette(
+            0,
+            &[
+                kui_records::PaletteEntry::default(),
+                kui_records::PaletteEntry::from_color(mid),
+            ],
+        )
+        .expect("palette");
+        two.write_palette(1, &[light_entry]).expect("palette");
+        window.apply(&two);
+        assert_eq!(
+            window.take_clear_color_changed(),
+            Some(light),
+            "the last write"
+        );
+        assert_eq!(window.take_clear_color_changed(), None, "taken once");
+        assert_eq!(window.clear_color(), as_clear(light_entry));
+
+        let report = window.render(&target);
+        assert_eq!(report.outcome, Outcome::Full, "a palette write repaints");
+        let pixels = target.read_pixels(&shared);
+        assert_eq!(&pixels[0..4], &[light.b, light.g, light.r, 255]);
+    }
+
+    /// F-350: a translucent entry in the clear slot is refused.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "opaque palette entry")]
+    fn a_translucent_clear_slot_entry_is_refused() {
+        let shared =
+            DeviceShared::new(&DeviceOptions::default()).expect("test requires a Metal adapter");
+        let mut window = clear_slot_window(&shared, wgpu::Color::BLACK);
+        let mut delta = FrameDelta::new();
+        delta
+            .write_palette(
+                1,
+                &[kui_records::PaletteEntry::from_color(
+                    kui_types::Color::rgba(40, 50, 60, 128),
+                )],
+            )
+            .expect("palette");
+        window.apply(&delta);
+    }
+
+    /// F-350: a release build keeps the clear colour past a translucent
+    /// entry and reports the entry once.
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn a_release_build_keeps_the_clear_colour_past_a_translucent_entry() {
+        let shared =
+            DeviceShared::new(&DeviceOptions::default()).expect("test requires a Metal adapter");
+        let mut window = clear_slot_window(&shared, wgpu::Color::BLACK);
+        let before = window.clear_color();
+        let mut delta = FrameDelta::new();
+        delta
+            .write_palette(
+                1,
+                &[kui_records::PaletteEntry::from_color(
+                    kui_types::Color::rgba(40, 50, 60, 128),
+                )],
+            )
+            .expect("palette");
+        window.apply(&delta);
+        assert_eq!(window.clear_color(), before);
+        assert_eq!(window.take_clear_color_changed(), None);
+        let (slot, alpha) = window.take_clear_slot_non_opaque().expect("reported");
+        assert_eq!(slot, 1);
+        assert!(alpha < 0.6);
+        assert_eq!(window.take_clear_slot_non_opaque(), None);
     }
 }

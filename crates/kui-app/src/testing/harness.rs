@@ -58,6 +58,9 @@ pub struct Env {
     /// Optional window background colour, converted to `WindowConfig::clear`
     /// through the same path as [`crate::WindowOptions::background`].
     pub background: Option<Color>,
+    /// The palette slot the background follows
+    /// ([`crate::WindowOptions::clear_slot`], `F-350`).
+    pub clear_slot: Option<u16>,
     /// The OS appearance and motion and power preferences the window opens
     /// with (`F-219`).
     pub appearance: SystemAppearance,
@@ -77,6 +80,7 @@ impl Env {
         period: Duration::from_nanos(8_333_333),
         max_drawable_px: Some((3024, 1964)),
         background: None,
+        clear_slot: None,
         appearance: SystemAppearance {
             color_scheme: SystemColorScheme::Dark,
             reduce_motion: false,
@@ -114,6 +118,24 @@ impl Env {
     pub const fn with_background(self, background: Color) -> Self {
         Self {
             background: Some(background),
+            ..self
+        }
+    }
+
+    /// This window with `options`' background and clear slot.
+    const fn for_options(self, options: &WindowOptions) -> Self {
+        Self {
+            background: Some(options.background),
+            clear_slot: options.clear_slot,
+            ..self
+        }
+    }
+
+    /// This window's background following palette slot `slot` (`F-350`).
+    #[must_use]
+    pub const fn with_clear_slot(self, slot: u16) -> Self {
+        Self {
+            clear_slot: Some(slot),
             ..self
         }
     }
@@ -280,12 +302,7 @@ impl Harness {
         options: WindowOptions,
         root: impl FnOnce(&mut SetupCx<'_>) -> B,
     ) -> Self {
-        Self::make(
-            env.with_background(options.background),
-            options.config,
-            root,
-            None,
-        )
+        Self::make(env.for_options(&options), options.config, root, None)
     }
 
     /// [`Self::with_options`], with `tap` called with every frame's delta
@@ -301,7 +318,7 @@ impl Harness {
         tap: impl FnMut(&FrameDelta) + Send + 'static,
     ) -> Self {
         Self::make(
-            env.with_background(options.background),
+            env.for_options(&options),
             options.config,
             root,
             Some(Box::new(tap)),
@@ -319,6 +336,7 @@ impl Harness {
             if let Some(bg) = env.background {
                 renderer.clear = clear_colour(bg);
             }
+            renderer.clear_slot = env.clear_slot;
             Drawing::with_max_size(
                 &super::device(),
                 renderer,
@@ -743,6 +761,21 @@ impl Harness {
     /// Send the window `event`; the next step delivers it.
     pub fn send(&self, event: WindowEvent) {
         self.driver.send(event);
+    }
+
+    /// The OS colour scheme changes to `scheme`, as the main thread
+    /// reports it (`F-219`); the next step delivers it.
+    pub fn color_scheme(&self, scheme: SystemColorScheme) {
+        self.send(WindowEvent::ThemeChanged { scheme });
+    }
+
+    /// The OS Reduce Motion and Low Power Mode settings change, as the main
+    /// thread reports them (`F-219`); the next step delivers them.
+    pub fn system_preferences(&self, reduce_motion: bool, low_power: bool) {
+        self.send(WindowEvent::SystemPreferencesChanged {
+            reduce_motion,
+            low_power,
+        });
     }
 
     /// One refresh: move the clock to the next vsync, deliver the link's
@@ -1200,6 +1233,7 @@ impl CompositeHarness {
         if let Some(bg) = env.background {
             renderer.clear = clear_colour(bg);
         }
+        renderer.clear_slot = env.clear_slot;
         let mut drawing =
             Drawing::with_max_size(&shared, renderer, env.viewport, env.max_drawable_px);
         glyphs::wire(&mut drawing, &wake);

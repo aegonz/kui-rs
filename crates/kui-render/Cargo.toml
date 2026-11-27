@@ -23,6 +23,7 @@ testing = []
 [dependencies]
 bytemuck.workspace = true
 kui-records.workspace = true
+kui-types.workspace = true
 pollster.workspace = true
 wgpu.workspace = true
 
@@ -32,7 +33,6 @@ image.workspace = true
 kui-render = { path = ".", features = ["testing"] }
 # The pixel oracle the kinds are judged against.
 kui-oracle.workspace = true
-kui-types.workspace = true
 # tiny-skia, the flat-quad test's own oracle.
 resvg.workspace = true
 # The noop backend runs the degraded-route test with no GPU.
