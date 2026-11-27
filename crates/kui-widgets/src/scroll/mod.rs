@@ -58,6 +58,21 @@ pub struct ScrollExtent {
     pub viewport: Size,
 }
 
+/// What `ScrollPort`'s `Place` publishes into [`ScrollState`]: the
+/// [`ScrollExtent`], and the scale (device pixels per point) it was placed
+/// at, which `ScrollPort`'s `Props` snaps the scroll translation on.
+///
+/// The scale rides in the cell `Props` already reads, so it is a tracked
+/// input of the snap: a scale-only change (a window moved between a 2x and
+/// a 1x display at the same logical size) re-runs every node's `Place`, and
+/// this write then re-runs the snap. A steady or scrolling frame pays
+/// nothing for it (no extra read, and `Place` does not run).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub(crate) struct Placed {
+    pub(crate) extent: ScrollExtent,
+    pub(crate) scale: f32,
+}
+
 kui_core::state! {
     /// Window-scoped scroll state owned at setup (`Lease::insert_state`).
     ///
@@ -79,7 +94,7 @@ kui_core::state! {
         // Written in Place, read in Paint (ScrollBar) and Props only: kept
         // private (no `&Local` accessor) so Build/Measure cannot read it and
         // trigger deferred phase-write violations.
-        pub(crate) extent: Local<ScrollExtent>,
+        pub(crate) placed: Local<Placed>,
     }
 }
 
@@ -93,7 +108,7 @@ impl ScrollState {
     pub fn at(cx: &mut StateCx<'_, Self>, x: f32, y: f32) -> Self {
         Self {
             offset: cx.local([sanitize_offset(x), sanitize_offset(y)]),
-            extent: cx.local(ScrollExtent::default()),
+            placed: cx.local(Placed::default()),
         }
     }
 
@@ -119,7 +134,7 @@ impl ScrollState {
     pub fn extent(lease: &Lease<'_>, state: StateId<Self>) -> ScrollExtent {
         lease
             .state(state)
-            .map_or(ScrollExtent::default(), |st| *st.extent.get(lease))
+            .map_or(ScrollExtent::default(), |st| st.placed.get(lease).extent)
     }
 
     /// Read the clamped `[x, y]` logical scroll offset currently drawn for
