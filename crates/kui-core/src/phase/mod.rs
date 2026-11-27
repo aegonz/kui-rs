@@ -4229,6 +4229,7 @@ impl Lease<'_> {
     }
 
     /// `node`'s origin row when it is a segment root, or `None` otherwise.
+    #[must_use]
     pub fn origin_row(&self, node: NodeId) -> Option<kui_records::PropId> {
         self.phases.origin_row(node)
     }
