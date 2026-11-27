@@ -346,8 +346,6 @@ pub(crate) struct Lists {
     starts: Vec<u32>,
     /// The pieces a patch cut, past one per sub-list.
     extra: u32,
-    /// The patch grew a span while some sub-list drew in pieces.
-    moved: bool,
     /// The patch changed an entry's class.
     reclassed: bool,
     /// Per sub-list, while scattering with spans: records placed so far.
@@ -999,7 +997,7 @@ impl Lists {
         if !self.patchable {
             return Self::rebuild(painter, changed, direct_min);
         }
-        (self.moved, self.reclassed) = (false, false);
+        self.reclassed = false;
         self.gather(changed);
         // The last segment read, and its records of each kind.
         let mut segment = (u32::MAX, [0u32; S]);
@@ -1016,8 +1014,10 @@ impl Lists {
         }
         // The pieces follow the moves, then the classes: neither is done in
         // the loop, whose every change pays for any call it makes (about 25
-        // instructions a changed entry on `render/quads_145k_churn`).
-        let moved = self.moved;
+        // instructions a changed entry on `render/quads_145k_churn`), or for
+        // a flag a grow sets. Slots rewritten while some sub-list draws in
+        // pieces may be a grow's.
+        let moved = self.extra > 0 && !self.dirty.is_empty();
         if moved {
             self.follow();
         }
@@ -1486,12 +1486,11 @@ impl Lists {
             ..span
         };
         self.place(index, grown, entry, true);
-        // A moved entry whose class the frame changed keeps its span's bit
-        // until its own patch, later in the frame's (every change of class
-        // is one of the frame's changes), counts it again. The pieces of a
-        // sub-list drawn in more than one follow the moves once the loop is
-        // done ([`Self::follow`]).
-        self.moved |= self.extra > 0;
+        // A moved entry keeps its span's bit: one whose class the frame
+        // changed is counted again once the loop is done, as every change
+        // of class is one of the frame's changes ([`Self::reclass`]). The
+        // pieces of a sub-list drawn in more than one follow the moves then
+        // too ([`Self::follow`]).
         for link in 0..self.chain.len() {
             let (next, pos, cap) = self.chain[link];
             let moved = Span {
