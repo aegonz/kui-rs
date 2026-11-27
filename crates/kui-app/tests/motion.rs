@@ -11,8 +11,9 @@ use std::time::Duration;
 use kui_app::testing::{CompositeHarness, Env, Harness, Step};
 use kui_app::{RESYNC_ASKS, Viewport};
 use kui_core::anim::{Activity, Curve, LoopSpec, LoopWave, PerceptualQuantum};
-use kui_core::node::{MountSpec, NodeFlags, NodeId, NodeKind, SegmentSpec};
-use kui_core::phase::{Body, Config, PROPS, PropsCx, Rd, lane};
+use kui_core::input::{Event, Handled};
+use kui_core::node::{LaneBits, MountSpec, NodeFlags, NodeId, NodeKind, SegmentSpec};
+use kui_core::phase::{Body, Config, EventCx, PROPS, PropsCx, Rd, lane};
 use kui_core::slots::At;
 use kui_host::event::WindowEvent;
 use kui_records::{
@@ -521,18 +522,37 @@ fn ring_spec() -> RingSpec {
 }
 
 fn band_window() -> CompositeHarness {
+    band_window_with(Root)
+}
+
+/// [`band_window`] with `root` as its root's body.
+fn band_window_with<B: Body>(root: B) -> CompositeHarness {
     CompositeHarness::with_root(
         small(Env::PANEL).with_background(Color::rgb(16, 20, 28)),
         Config::default(),
-        |cx| {
+        move |cx| {
             cx.set_palette(
                 FX_SLOT,
                 &[PaletteEntry::from_color(Color::rgb(255, 190, 40))],
             )
             .expect("the slot is in range");
-            Root
+            root
         },
     )
+}
+
+/// A root that takes the pointer and, on each move, asks for a Props pass
+/// that writes nothing: phase work whose frame shows no change.
+struct Marker;
+
+impl Body for Marker {
+    fn event(&mut self, cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
+        if matches!(event, Event::Move { .. }) {
+            let node = cx.node();
+            cx.lease().dirty(node, LaneBits::from_bits(1 << PROPS));
+        }
+        Handled::No
+    }
 }
 
 fn retained_passes(harness: &CompositeHarness) -> u64 {
@@ -607,26 +627,47 @@ fn a_band_one_shot_plays_every_refresh_is_fenced_and_leaves_nothing_behind() {
 
 /// Input between a slow band loop's steps builds frames that present
 /// nothing: the band draws on an empty delta only when its emitter is due,
-/// so the moves add no present to the loop's own steps.
+/// so the moves add no present to the loop's own steps. That holds when a
+/// pointer handler leaves phase work whose pass writes nothing, too: the
+/// band asks for its frame on its own demand, not on other work's.
 #[test]
 fn clean_input_frames_between_a_slow_band_loops_steps_present_nothing() {
-    let mut harness = band_window();
-    let root = harness.root();
-    harness.edit(|lease| assert!(lease.band().play(root, 0, slow_ring())));
-    let alone = harness.steps(120);
-    let mut moved = Step::default();
-    for tick in 0..120_u8 {
-        harness.pointer_move(8.0 + f32::from(tick % 4), 8.0);
-        moved.add(harness.step());
+    for marking in [false, true] {
+        let mut harness = if marking {
+            band_window_with(Marker)
+        } else {
+            band_window()
+        };
+        let root = harness.root();
+        harness.edit(|lease| {
+            if marking {
+                lease
+                    .set_flags(root, NodeFlags::POINTER)
+                    .expect("the root's flags");
+            }
+            assert!(lease.band().play(root, 0, slow_ring()));
+        });
+        let alone = harness.steps(120);
+        let mut moved = Step::default();
+        for tick in 0..120_u8 {
+            harness.pointer_move(8.0 + f32::from(tick % 4), 8.0);
+            moved.add(harness.step());
+        }
+        assert!(
+            moved.builds > moved.frames + 60,
+            "marking {marking}: the moves build frames: {moved:?}"
+        );
+        if marking {
+            assert!(
+                moved.visits.lane(PROPS) >= 60,
+                "the handler's Props passes ran: {moved:?}"
+            );
+        }
+        assert!(
+            moved.frames <= alone.frames + 1,
+            "marking {marking}: only the loop's steps present: {moved:?}, alone {alone:?}"
+        );
     }
-    assert!(
-        moved.builds > moved.frames + 60,
-        "the moves build frames: {moved:?}"
-    );
-    assert!(
-        moved.frames <= alone.frames + 1,
-        "only the loop's steps present: {moved:?}, alone {alone:?}"
-    );
 }
 
 /// A slow band loop presents its few perceptible steps, a fast one every
