@@ -523,6 +523,14 @@ fn quad_shadow(q: vec2<f32>, half: vec2<f32>, blur: f32, radii: vec4<f32>) -> f3
     return value;
 }
 
+// The signed distance from `qh`, a pixel in a cutout's frame, to the
+// cutout's rounded edge: negative inside.
+fn quad_hole_sdf(qh: vec2<f32>, hole_half: vec2<f32>, hole_radii: vec4<f32>) -> f32 {
+    let r = quad_radius(qh, hole_half, hole_radii);
+    let d = abs(qh) - (hole_half - vec2(r));
+    return select(max(d.x, d.y), length(d), d.x > 0.0 && d.y > 0.0) - r;
+}
+
 // One inset shadow's coverage inside the outer coverage `outer`, at `qh`,
 // the pixel in its cutout's frame: the outer shape less the cutout, crisp
 // under a quarter pixel of sigma (a bevel catchlight) and blurred above.
@@ -588,20 +596,26 @@ fn quad_shade(in: QuadOut) -> vec4<f32> {
             in.radii > vec4(0.0),
         );
         let has_hole = hole_half.x > 0.0 && hole_half.y > 0.0;
+        // Untouched interior early-out: a shadow adds nothing (< 0.2 LSB) at
+        // a pixel deeper than `margin` inside its own cutout, so its blur is
+        // skipped there, and a pixel both shadows skip draws nothing.
+        let margin = select(1.0, 4.0 * sqrt(sigma * sigma + 1.0 / 12.0) + 1.0, sigma >= 0.25);
+        var skip_first = false;
+        var skip_second = !mirror;
         if has_hole {
-            // Untouched interior early-out: skip pixels deep enough inside the
-            // inner cutout that the shadow contribution is zero (< 0.2 LSB).
-            // A mirrored pair tests the cutout unshifted, its margin grown by
-            // the offset's length: moving a cutout changes its distance by at
-            // most that, so past it both cutouts are past their margin.
-            let q_test = select(q - offset, q, mirror);
-            let hole_r = quad_radius(q_test, hole_half, hole_radii);
-            let hd = abs(q_test) - (hole_half - vec2(hole_r));
-            let hole_sdf =
-                select(max(hd.x, hd.y), length(hd), hd.x > 0.0 && hd.y > 0.0) - hole_r;
-            let margin = select(1.0, 4.0 * sqrt(sigma * sigma + 1.0 / 12.0) + 1.0, sigma >= 0.25)
-                + select(0.0, length(offset), mirror);
-            if hole_sdf < -margin {
+            // A mirrored pair first tests the cutout unshifted, its margin
+            // grown by the offset's length: moving a cutout changes its
+            // distance by at most that, so past it both cutouts are past
+            // their margin, with one distance taken, not two.
+            if mirror && quad_hole_sdf(q, hole_half, hole_radii) < -(margin + length(offset)) {
+                return vec4(0.0);
+            }
+            skip_first = quad_hole_sdf(q - offset, hole_half, hole_radii) < -margin;
+            if mirror {
+                // The mirrored shadow's cutout sits at the negated offset.
+                skip_second = quad_hole_sdf(q + offset, hole_half, hole_radii) < -margin;
+            }
+            if skip_first && skip_second {
                 return vec4(0.0);
             }
         }
@@ -612,8 +626,12 @@ fn quad_shade(in: QuadOut) -> vec4<f32> {
         var first = outer;
         var second = outer;
         if has_hole {
-            first = quad_inset_cover(q - offset, hole_half, hole_radii, sigma, nx, ny, outer);
-            if mirror {
+            first = 0.0;
+            if !skip_first {
+                first = quad_inset_cover(q - offset, hole_half, hole_radii, sigma, nx, ny, outer);
+            }
+            second = 0.0;
+            if !skip_second {
                 second = quad_inset_cover(q + offset, hole_half, hole_radii, sigma, nx, ny, outer);
             }
         }
