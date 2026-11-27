@@ -14,8 +14,9 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use kui_records::{DeltaCapacity, FrameDelta, KindId, Paint as Fill};
+use kui_records::{DeltaCapacity, FrameDelta, KindId, Paint as Fill, PaletteEntry};
 use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextStyle};
+use kui_types::Color;
 
 use crate::cells::{Changes, Latest, LatestTx, Local, Rows, Shared, SharedTx};
 use crate::inbox::{Budget, Inbox, InboxTx, Never};
@@ -1957,6 +1958,168 @@ impl ChainTickLoad {
     pub fn shapes(&mut self) -> (u64, u64) {
         let engine = self.phases.text_mut().expect("window has text");
         (engine.shape_invocations(), engine.evictions())
+    }
+}
+
+/// Values per [`NumFormatLoad`] frame.
+pub const NUM_FORMATS: usize = 1_000;
+
+/// `core/num_format`'s frame: the number formatter alone (no window).
+///
+/// [`NUM_FORMATS`] numbers formatted through [`Num::format`]: option-chain
+/// prices at two decimals (seven in ten), grouped notionals (one in ten),
+/// signed percents (one in ten) and integer volumes (one in ten), each a
+/// new value every frame.
+pub struct NumFormatLoad {
+    sum: u64,
+}
+
+impl NumFormatLoad {
+    /// The load.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { sum: 0 }
+    }
+
+    /// Frame `k`: format every value; returns the bytes written.
+    #[inline]
+    pub fn frame(&mut self, k: u64) -> u64 {
+        let mut bytes = 0_u64;
+        for i in 0..NUM_FORMATS as u64 {
+            let step = (i * 17 + k) % 89_900;
+            let num = match i % 10 {
+                0 => Num::fixed(1_234_567.0 + step as f64 * 101.25, 2).grouped(),
+                1 => Num::signed_percent(step as f64 * 0.001 - 44.9, 2),
+                2 => Num::int(step as i64 * 1_009 - 45_000_000),
+                _ => Num::fixed(100.0 + step as f64 * 0.01, 2),
+            };
+            bytes += num.format().len() as u64;
+        }
+        self.sum = self.sum.wrapping_add(bytes);
+        bytes
+    }
+}
+
+impl Default for NumFormatLoad {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The first slot and the count a [`PaletteLoad`] frame writes: one range
+/// of 105 entries from slot 1, kui-widgets' scheme switch (both ambient
+/// blocks).
+pub const PALETTE_WRITE: (u16, usize) = (1, 105);
+
+/// `core/palette_equal`'s window and frame: an equal palette write.
+///
+/// A scheme switch that writes the palette entries the window already
+/// holds (two schemes whose chrome is the same colours), then the frame.
+/// A window of the default config with no node, so the frame is the
+/// palette's alone.
+pub struct PaletteLoad {
+    phases: Phases,
+    delta: FrameDelta,
+    entries: Vec<PaletteEntry>,
+}
+
+impl PaletteLoad {
+    /// The window, its palette written, and its first (FULL) frame.
+    ///
+    /// # Panics
+    ///
+    /// Never: the slots fit the palette.
+    #[must_use]
+    pub fn new() -> Self {
+        let mut load = Self {
+            phases: Phases::new(Config::default(), || {}, ()),
+            delta: FrameDelta::new(),
+            entries: (0..PALETTE_WRITE.1 as u8)
+                .map(|i| PaletteEntry::from_color(Color::rgba(i, 255 - i, i / 2, 255)))
+                .collect(),
+        };
+        load.write();
+        load.phases.frame(true, &mut load.delta);
+        load.delta.reset();
+        load
+    }
+
+    fn write(&mut self) {
+        self.phases
+            .lease()
+            .set_palette(PALETTE_WRITE.0, &self.entries)
+            .expect("the slots fit the palette");
+    }
+
+    /// Frame `k`: the equal write, then the frame; returns the palette
+    /// writes it published, plus one when it showed something.
+    #[inline]
+    pub fn frame(&mut self, _k: u64) -> u64 {
+        self.write();
+        let frame = self.phases.frame(false, &mut self.delta);
+        let written = self.delta.palette_writes().len() as u64 + u64::from(frame.shown);
+        self.delta.reset();
+        written
+    }
+}
+
+impl Default for PaletteLoad {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Labels per [`CaretLoad`] frame.
+pub const CARET_LABELS: usize = 100;
+
+/// `core/caret_stops`'s texts and frame: caret stops of shaped labels.
+///
+/// [`CARET_LABELS`] one-line ASCII labels (a field's text, 50 to 60
+/// characters) shaped once in IBM Plex Sans, and per frame each label's
+/// caret stops read from its shape ([`kui_text::ShapedText::caret_stops`],
+/// what a field does on each edit): the paragraph-separator guard over the
+/// text, and its byte map per grapheme. No shape and no allocation per
+/// frame.
+pub struct CaretLoad {
+    shaped: Vec<(String, Arc<kui_text::ShapedText>)>,
+    stops: Vec<f32>,
+    bytes: Vec<u32>,
+}
+
+impl CaretLoad {
+    /// Shape every label with `fonts`.
+    #[must_use]
+    pub fn new(fonts: &FontLibrary) -> Self {
+        let mut engine = kui_text::TextEngine::new(fonts);
+        let style = TextStyle::default().font_size(13.0).single_line();
+        let shaped = (0..CARET_LABELS)
+            .map(|i| {
+                let text = format!(
+                    "Order {i:04} filled: {} x AAPL @ {}.{:02} (NASDAQ, limit day)",
+                    100 + i * 7,
+                    180 + i % 20,
+                    i * 13 % 100
+                );
+                let shape = Arc::clone(engine.shape_style(&text, &style, None, 2.0));
+                (text, shape)
+            })
+            .collect();
+        Self {
+            shaped,
+            stops: Vec::with_capacity(128),
+            bytes: Vec::with_capacity(128),
+        }
+    }
+
+    /// One frame: every label's caret stops; returns the stops read.
+    #[inline]
+    pub fn frame(&mut self, _k: u64) -> u64 {
+        let mut stops = 0_u64;
+        for (text, shape) in &self.shaped {
+            shape.caret_stops(text, &mut self.stops, &mut self.bytes);
+            stops += self.stops.len() as u64;
+        }
+        stops
     }
 }
 

@@ -65,6 +65,20 @@
 //!   crosshair moves by its origin row), `equal` re-paints every chunk to
 //!   the records it holds (the cutoff writes nothing), and `full` replays
 //!   every segment, origin row and the palette.
+//! - `core/chain_tick_{pct10,pct100,sub}`: an option chain of 1,000
+//!   fixed-column numeric cells painted through `PaintCx::numeric`, each
+//!   price a `Memo<NumBuf>` of its `f64`. Per frame 10 % or all of the
+//!   prices move a cent (their memo formats, Measure and Paint run), or
+//!   all move within the cent (`sub`: every memo formats and backdates, so
+//!   nothing else runs).
+//! - `core/num_format`: the number formatter alone, 1,000 `Num::format`
+//!   calls a frame (prices, grouped notionals, signed percents, integers).
+//! - `core/palette_equal`: a palette write of 105 entries from slot 1
+//!   equal to those held (a scheme switch between two schemes of the same
+//!   chrome), then the frame, on a window with no node.
+//! - `core/caret_stops`: 100 one-line ASCII labels shaped once; per frame
+//!   each label's caret stops read from its shape, as a field does on an
+//!   edit (the paragraph-separator guard and its per-grapheme byte map).
 //!
 //! The frames themselves are `kui_core::ab`'s: base's copy of this file is
 //! built against head's `kui-core`, so it names none of the cells' API, and
@@ -79,8 +93,9 @@ use std::hint::black_box;
 use std::sync::Arc;
 
 use kui_core::ab::{
-    CellStore, CellStoreEqual, GridLoad, HitLoad, LayoutLoad, LayoutStep, PaintKind, PaintLoad,
-    ReconcileLoad, RowsLoad, TextLoad, TextStep,
+    CaretLoad, CellStore, CellStoreEqual, ChainTickArm, ChainTickLoad, GridLoad, HitLoad,
+    LayoutLoad, LayoutStep, NumFormatLoad, PaintKind, PaintLoad, PaletteLoad, ReconcileLoad,
+    RowsLoad, TextLoad, TextStep,
 };
 
 use super::compare::WorkloadRun;
@@ -144,8 +159,21 @@ const PAINTS: [(&str, PaintKind); 3] = [
     ("core/paint_full", PaintKind::Full),
 ];
 
+/// The option-chain workloads: name and arm.
+const CHAINS: [(&str, ChainTickArm); 3] = [
+    ("core/chain_tick_pct10", ChainTickArm::Pct10),
+    ("core/chain_tick_pct100", ChainTickArm::Pct100),
+    ("core/chain_tick_sub", ChainTickArm::SubPrecision),
+];
+
+/// The formatter's, the equal palette write's and the caret stops'
+/// workloads.
+const NUM_FORMAT: &str = "core/num_format";
+const PALETTE_EQUAL: &str = "core/palette_equal";
+const CARET_STOPS: &str = "core/caret_stops";
+
 /// The workloads, in report order.
-pub const NAMES: [&str; 25] = [
+pub const NAMES: [&str; 31] = [
     "core/cell_store",
     "core/cell_store_equal",
     ROWS[0].0,
@@ -171,6 +199,12 @@ pub const NAMES: [&str; 25] = [
     PAINTS[0].0,
     PAINTS[1].0,
     PAINTS[2].0,
+    CHAINS[0].0,
+    CHAINS[1].0,
+    CHAINS[2].0,
+    NUM_FORMAT,
+    PALETTE_EQUAL,
+    CARET_STOPS,
 ];
 
 /// Run the workload `name` (one of [`NAMES`]).
@@ -223,6 +257,30 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
     }
     if let Some(&(_, kind)) = PAINTS.iter().find(|workload| workload.0 == name) {
         return paint(name, advisory, kind);
+    }
+    if let Some(&(_, arm)) = CHAINS.iter().find(|workload| workload.0 == name) {
+        let mut load = ChainTickLoad::new(arm, Arc::new(kui_text::testing::plex_sans()));
+        return measure(name, advisory, |k| {
+            black_box(load.frame(k));
+        });
+    }
+    if name == NUM_FORMAT {
+        let mut load = NumFormatLoad::new();
+        return measure(name, advisory, |k| {
+            black_box(load.frame(k));
+        });
+    }
+    if name == PALETTE_EQUAL {
+        let mut load = PaletteLoad::new();
+        return measure(name, advisory, |k| {
+            black_box(load.frame(k));
+        });
+    }
+    if name == CARET_STOPS {
+        let mut load = CaretLoad::new(&kui_text::testing::plex_sans());
+        return measure(name, advisory, |k| {
+            black_box(load.frame(k));
+        });
     }
     let &(_, cells, stored) = ROWS
         .iter()
