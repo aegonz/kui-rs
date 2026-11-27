@@ -9,9 +9,10 @@
 //!   ignores any caller `start_ns` field on [`EmitterRec`] and stamps
 //!   `start_time_ns = delta.target.host_ns` on the first frame that publishes it
 //!   (no lead-in period yet; one-period lead-in arrives with `AC1`). Inside
-//!   [`Phases::frame_sampled`], if the caller left `delta.target.host_ns == 0`,
-//!   `kui-core` derives a monotonic `host_ns` from `sample_time` so S-anim and
-//!   overlay-band clocks always agree. Expiry compares
+//!   [`Phases::frame_sampled`] with a band, if the caller left
+//!   `delta.target.host_ns == 0`, `kui-core` derives a monotonic `host_ns`
+//!   from `sample_time` so S-anim and overlay-band clocks always agree (a
+//!   frame with no band derives none: nothing reads it). Expiry compares
 //!   `delta.target.host_ns >= earliest_end_ns` in O(1) on intermediate frames;
 //!   an unsampled [`Phases::frame`] retires finite one-shots and hides looping
 //!   emitters immediately so `wants_frame()` never wedges.
@@ -172,6 +173,11 @@ pub(crate) struct BandTable {
     emit_order: Vec<(u64, u32)>,
     /// Reusable publish record scratch (grown at registration only, never steady).
     emit_recs: Vec<EmitterRec>,
+    /// A `Props` body played or retired an emitter in this pass, and whether
+    /// an accepted play was ambient: kept here, so the pass reads them once,
+    /// not after every body (review P3).
+    props_touched: bool,
+    props_accepted_ambient: bool,
 }
 
 impl BandTable {
@@ -195,7 +201,23 @@ impl BandTable {
             any_loop_needs_initial: false,
             emit_order: Vec::with_capacity(MAX_WINDOW_EMITTERS),
             emit_recs: Vec::with_capacity(MAX_WINDOW_EMITTERS),
+            props_touched: false,
+            props_accepted_ambient: false,
         }
+    }
+
+    /// Record a `Props` body's accepted play or retire.
+    pub(crate) const fn note_props_touch(&mut self, ambient: bool) {
+        self.props_touched = true;
+        self.props_accepted_ambient |= ambient;
+    }
+
+    /// The pass's touch flags (touched, accepted an ambient play), cleared.
+    pub(crate) const fn take_props_touch(&mut self) -> (bool, bool) {
+        let flags = (self.props_touched, self.props_accepted_ambient);
+        self.props_touched = false;
+        self.props_accepted_ambient = false;
+        flags
     }
 
     #[inline]

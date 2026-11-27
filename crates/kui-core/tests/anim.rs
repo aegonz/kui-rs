@@ -21,7 +21,7 @@ use kui_core::phase::{
 };
 use kui_core::slots::At;
 use kui_counters::alloc::{Counting, Snapshot};
-use kui_records::{DeltaCapacity, FrameDelta, RowIndex, RowKind, RowLocal};
+use kui_records::{DeltaCapacity, FrameDelta, PresentTime, RowIndex, RowKind, RowLocal};
 
 #[global_allocator]
 static ALLOC: Counting = Counting::untagged();
@@ -246,14 +246,27 @@ fn track_and_spring_closed_form_retarget_and_settle_to_zero_idle_frames() {
         );
     }
 
+    // The next frame stamps both one period back, at `t_mid`, seeded by the
+    // values drawn there (C0, C1), and shows that period of the new motions.
+    let t_retarget = t_mid + LEAD;
     delta.reset();
-    phases.frame_sampled(false, t_mid, &mut delta);
+    phases.frame_sampled(false, t_retarget, &mut delta);
     let b_retarget = phases.body::<AnimRowBody>(node).unwrap();
-    assert!((b_retarget.last_opacity - op_mid).abs() < 1e-5);
-    assert!((b_retarget.last_tx - pos_mid).abs() < 1e-4);
-    assert!((b_retarget.last_vel - vel_mid).abs() < 1e-3);
+    let track = Track::new(
+        op_mid,
+        0.2,
+        t_mid,
+        Duration::from_millis(120),
+        Curve::EaseInOut,
+    );
+    let (tx, vel) =
+        Spring::new(pos_mid, vel_mid, 20.0, t_mid, SpringConfig::SNAPPY).sample(t_retarget, 2.0);
+    assert!((b_retarget.last_opacity - track.sample(t_retarget)).abs() < 1e-5);
+    assert!((b_retarget.last_tx - tx).abs() < 1e-3);
+    assert!((b_retarget.last_vel - vel).abs() < 1e-2);
 
-    // Step forward on 16ms grid: verify the 120ms track retires on the EXACT 8th step (128ms).
+    // Step forward on 16ms grid from its start: verify the 120ms track
+    // retires on the EXACT 8th step (128ms).
     let mut t = t_mid;
     let mut track_retired_step = None;
     for step in 1..=120_u32 {
@@ -1355,7 +1368,10 @@ fn unsampled_frame_hides_loops_without_wedging_and_resumes_on_sampled() {
     delta.reset();
     let f_res = phases.frame_sampled(false, t1, &mut delta);
     assert!(f_res.shown);
-    assert_ne!(delta.target.host_ns, 0, "N2a: frame_sampled syncs host_ns");
+    assert_eq!(
+        delta.target.host_ns, 0,
+        "N2a: only a frame with a band derives host_ns (review P1)"
+    );
     let body = phases.body::<AnimRowBody>(node).unwrap();
     assert!(body.last_ambient_active);
     assert_eq!(
@@ -1836,11 +1852,15 @@ fn mount_anim_row(phases: &mut Phases, runs: &Arc<AtomicUsize>) -> NodeId {
         .unwrap()
 }
 
+/// kui-core's `FIRST_FRAME_LEAD`: a stamped shot starts one 120 Hz period
+/// before the frame that stamps it (`w-design` ruling 9).
+const LEAD: Duration = Duration::from_nanos(8_333_333);
+
 #[test]
 fn staged_retarget_starts_at_the_frame_not_at_the_caller_time() {
     // Review N3: a retarget from an event carries no time; the next sampled
-    // frame stamps it, so the first frame shows the first step even when the
-    // frame's planned time is well after the event.
+    // frame stamps it one period back, so that frame shows the first
+    // period's step (council item 2), however late after the event it is.
     let mut phases = Phases::new(Config::default(), || {}, ());
     phases.set_viewport(320, 240, 1.0);
     let runs = Arc::new(AtomicUsize::new(0));
@@ -1878,14 +1898,19 @@ fn staged_retarget_starts_at_the_frame_not_at_the_caller_time() {
     assert!(phases.frame_sampled(false, t_frame, &mut delta).shown);
     let b = phases.body::<AnimRowBody>(node).unwrap();
     assert_eq!(b.last_sample_time, Some(t_frame));
-    assert_eq!(
-        b.last_opacity, 0.0,
-        "the track starts at the frame, not 16.7 ms in"
+    let first = LEAD.as_secs_f32() / 0.1;
+    assert!(
+        (b.last_opacity - first).abs() < 1e-5,
+        "the first frame shows one period of the track, not the old value \
+         nor 16.7 ms of it: {}",
+        b.last_opacity
     );
-    assert_eq!((b.last_tx, b.last_vel), (5.0, 0.0));
+    let spring = Spring::new(5.0, 0.0, 40.0, t_frame - LEAD, SpringConfig::SNAPPY);
+    assert_eq!((b.last_tx, b.last_vel), spring.sample(t_frame, 1.0));
+    assert!(b.last_tx > 5.0, "the spring moved on the first frame too");
 
-    // Half way through the track, measured from the frame.
-    let t_midway = t_frame + Duration::from_millis(50);
+    // Half way through the track, measured from its start.
+    let t_midway = t_frame - LEAD + Duration::from_millis(50);
     delta.reset();
     phases.frame_sampled(false, t_midway, &mut delta);
     let b = phases.body::<AnimRowBody>(node).unwrap();
@@ -1897,8 +1922,10 @@ fn staged_retarget_starts_at_the_frame_not_at_the_caller_time() {
     let (op_half, tx_half, vel_half) = (b.last_opacity, b.last_tx, b.last_vel);
     assert!(tx_half > 5.0 && vel_half > 0.0);
 
-    // A retarget of a running motion is seeded at the stamping frame's time
-    // (C0 for the track, C1 for the spring), however late that frame is.
+    // A retarget of a running motion is seeded by it at the new start (C0
+    // for the track, C1 for the spring): the frame one period later starts
+    // from the values drawn at `t_midway` and shows one period of the new
+    // motions.
     phases.lease().retarget_track(
         node,
         0,
@@ -1911,12 +1938,14 @@ fn staged_retarget_starts_at_the_frame_not_at_the_caller_time() {
     phases
         .lease()
         .retarget_spring(node, 1, Activity::Essential, 0.0, 0.0, SpringConfig::SNAPPY);
+    let t_retarget = t_midway + LEAD;
     delta.reset();
-    phases.frame_sampled(false, t_midway, &mut delta);
+    phases.frame_sampled(false, t_retarget, &mut delta);
     let b = phases.body::<AnimRowBody>(node).unwrap();
-    assert!((b.last_opacity - op_half).abs() < 1e-5);
-    assert!((b.last_tx - tx_half).abs() < 1e-4);
-    assert!((b.last_vel - vel_half).abs() < 1e-3);
+    assert!((b.last_opacity - op_half * (1.0 - first)).abs() < 1e-5);
+    let back = Spring::new(tx_half, vel_half, 0.0, t_midway, SpringConfig::SNAPPY);
+    let (tx, vel) = back.sample(t_retarget, 1.0);
+    assert!((b.last_tx - tx).abs() < 1e-3 && (b.last_vel - vel).abs() < 1e-2);
 
     // Re-staging before any frame keeps one record and the latest target.
     for to in [0.3_f32, 0.6] {
@@ -1931,7 +1960,7 @@ fn staged_retarget_starts_at_the_frame_not_at_the_caller_time() {
         );
     }
     assert_eq!(phases.active_animations(), 2);
-    let mut t = t_midway + Duration::from_millis(16);
+    let mut t = t_retarget + Duration::from_millis(16);
     for _ in 0..200 {
         if !phases.wants_frame_at(t) {
             break;
@@ -1943,6 +1972,27 @@ fn staged_retarget_starts_at_the_frame_not_at_the_caller_time() {
     let b = phases.body::<AnimRowBody>(node).unwrap();
     assert_eq!((b.last_opacity, b.last_tx), (0.6, 0.0));
     assert_idle_at(&mut phases, &mut delta, t);
+}
+
+/// Review N2 (council item 5): a host supplies `delta.target.host_ns` on
+/// every sampled frame or on none. A debug build stops at the first frame
+/// that changes the mode: here supplied, then left 0, the order whose band
+/// one-shots would never end.
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    should_panic(expected = "on every sampled frame or on none")
+)]
+fn sampled_frames_never_mix_a_supplied_and_a_derived_host_ns() {
+    let mut phases = Phases::new(Config::default(), || {}, ());
+    phases.set_viewport(320, 240, 1.0);
+    let mut delta = FrameDelta::with_capacity(CAP);
+    let t0 = Instant::now();
+    for (k, host_ns) in [(0, 5_000_000_000_000), (1, 5_000_008_333_333), (2, 0)] {
+        delta.reset();
+        delta.target = PresentTime { host_ns };
+        phases.frame_sampled(k == 0, t0 + LEAD * k, &mut delta);
+    }
 }
 
 #[test]

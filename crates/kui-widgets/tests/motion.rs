@@ -185,6 +185,15 @@ fn sample_frame(
     phases.visits().since(before)
 }
 
+/// kui-core's `FIRST_FRAME_LEAD` (`w-design` ruling 9, WFX1a council item
+/// 2): a motion starts one 120 Hz period before the frame that stamps it.
+const LEAD: Duration = Duration::from_nanos(8_333_333);
+
+/// The instant `ms` into a motion the frame at `frame` stamped.
+fn into_motion(frame: Instant, ms: u64) -> Instant {
+    frame - LEAD + Duration::from_millis(ms)
+}
+
 // ---------------------------------------------------------------------------
 // Probe feels with distinct sentinel durations & sweeps
 // ---------------------------------------------------------------------------
@@ -622,7 +631,7 @@ fn press_snaps_instantly_and_release_eases_via_sanim_with_zero_segment_writes() 
 
     // Mid-flight samples at 25%, 50%, 75%: ZERO Paint, ZERO segment writes, 1 Props row write!
     for (ms, expected_t) in [(60_u64, 0.75_f32), (120, 0.50), (180, 0.25)] {
-        let t = t_rel + Duration::from_millis(ms);
+        let t = into_motion(t_rel, ms);
         let v = sample_frame(&mut phases, &mut delta, &mut mirror, t);
         assert_eq!(v.lane(BUILD), 0);
         assert_eq!(v.lane(MEASURE), 0);
@@ -656,7 +665,7 @@ fn press_snaps_instantly_and_release_eases_via_sanim_with_zero_segment_writes() 
         .origin_row()
         .unwrap()
         .index();
-    let t_end = t_rel + Duration::from_millis(240);
+    let t_end = into_motion(t_rel, 240);
     let v_end = sample_frame(&mut phases, &mut delta, &mut mirror, t_end);
     assert_eq!(v_end.lane(PAINT), 1);
     assert_eq!(v_end.lane(PROPS), 1);
@@ -845,28 +854,33 @@ fn hover_and_focus_fades_retarget_c0_without_overflowing_caps() {
     );
     assert_eq!(phases.paint_stats().over_reserve, 0);
     assert_eq!(phases.paint_stats().chunk_moves, 0);
-    assert!((mirror.get(btn_row1).opacity - 0.0).abs() < 1e-5);
+    let first = LEAD.as_secs_f32() / 0.2;
+    assert!(
+        (mirror.get(btn_row1).opacity - first).abs() < 1e-5,
+        "the HoverIn frame already shows one period of the fade"
+    );
 
     // Mid-flight at 80 ms (40% of 200 ms linear): opacity == 0.4, Paint == 0!
-    let t_mid = t0 + Duration::from_millis(80);
+    let t_mid = into_motion(t0, 80);
     let v_mid = sample_frame(&mut phases, &mut delta, &mut mirror, t_mid);
     assert_eq!(v_mid.lane(PAINT), 0);
     assert_eq!(v_mid.lane(PROPS), 1);
     assert!((mirror.get(btn_row1).opacity - 0.4).abs() < 1e-4);
 
-    // Mid-flight HoverOut retarget at t_mid: C0 continuous from sampled 0.4 -> 1.0 over 200 ms!
+    // Mid-flight HoverOut retarget on the next frame: it starts at t_mid, C0
+    // continuous from the drawn 0.4 -> 1.0 over 200 ms, one period in!
     send_and_sample(
         &mut phases,
         &mut pending,
         &mut delta,
         &mut mirror,
         &[move_to(away, t_mid)],
-        t_mid,
+        t_mid + LEAD,
     );
     let op_retarget = mirror.get(btn_row1).opacity;
     assert!(
-        (op_retarget - 0.4).abs() < 1e-4,
-        "C0 retarget must start at sampled 0.4, got {op_retarget}"
+        (op_retarget - (0.4 + 0.6 * first)).abs() < 1e-4,
+        "C0 retarget must start at the drawn 0.4, got {op_retarget}"
     );
     sample_frame(
         &mut phases,
@@ -900,20 +914,16 @@ fn hover_and_focus_fades_retarget_c0_without_overflowing_caps() {
     );
     assert_eq!(phases.focused(), Some(btn));
     assert_eq!(phases.active_animations(), 1);
-    assert!((mirror.get(btn_row1).opacity - 0.0).abs() < 1e-5);
-    let v_ring = sample_frame(
-        &mut phases,
-        &mut delta,
-        &mut mirror,
-        t_tab + Duration::from_millis(80),
-    );
+    let ring = mirror.get(btn_row1).opacity;
+    assert!(ring > 0.0 && ring < 0.2, "one period of the ring: {ring}");
+    let v_ring = sample_frame(&mut phases, &mut delta, &mut mirror, into_motion(t_tab, 80));
     assert_eq!(v_ring.lane(PAINT), 0);
     assert!(mirror.get(btn_row1).opacity > 0.65 && mirror.get(btn_row1).opacity < 1.0);
     sample_frame(
         &mut phases,
         &mut delta,
         &mut mirror,
-        t_tab + Duration::from_millis(160),
+        into_motion(t_tab, 160),
     );
     assert!((mirror.get(btn_row1).opacity - 1.0).abs() < 1e-5);
     assert_eq!(phases.active_animations(), 0);
@@ -965,12 +975,7 @@ fn toggle_select_ink_fade_settles_and_latched_hover_does_zero_work() {
         State::Selected
     );
     // Mid-flight ink fade at +70 ms (half of 140 ms linear).
-    sample_frame(
-        &mut phases,
-        &mut delta,
-        &mut mirror,
-        t_up + Duration::from_millis(70),
-    );
+    sample_frame(&mut phases, &mut delta, &mut mirror, into_motion(t_up, 70));
     assert!((mirror.get(tog_row1).opacity - 0.5).abs() < 1e-3);
     // Settle both release (150ms) and ink (140ms) by +160 ms.
     sample_frame(
@@ -1710,23 +1715,24 @@ fn held_key_releases_c0_continuously_across_feel_switch() {
         &[up(c, t_rel)],
         t_rel,
     );
+    let first = 0.92 + 0.08 * LEAD.as_secs_f32() / 0.24;
     assert!(
-        (mirror.get(row0).affine[0][0] - 0.92).abs() < 1e-5,
-        "R6: release must not step to the new feel's 0.85 (got {})",
+        (mirror.get(row0).affine[0][0] - first).abs() < 1e-5,
+        "R6: release must start from 0.92, not step to the new feel's 0.85 (got {})",
         mirror.get(row0).affine[0][0]
     );
     sample_frame(
         &mut phases,
         &mut delta,
         &mut mirror,
-        t_rel + Duration::from_millis(120),
+        into_motion(t_rel, 120),
     );
     assert!((mirror.get(row0).affine[0][0] - 0.96).abs() < 1e-4);
     sample_frame(
         &mut phases,
         &mut delta,
         &mut mirror,
-        t_rel + Duration::from_millis(240),
+        into_motion(t_rel, 240),
     );
     assert_eq!(phases.active_animations(), 0);
     assert!((mirror.get(row0).affine[0][0] - 1.0).abs() < 1e-5);
@@ -1936,12 +1942,7 @@ fn mid_transition_theme_switch_and_concurrent_controls_settle_cleanly() {
     }
 
     // Button 0 settles at t0+240ms while buttons 1 & 2 remain in flight.
-    sample_frame(
-        &mut phases,
-        &mut delta,
-        &mut mirror,
-        t0 + Duration::from_millis(250),
-    );
+    sample_frame(&mut phases, &mut delta, &mut mirror, into_motion(t0, 250));
     assert_eq!(phases.active_animations(), 2);
     assert_eq!(mirror.get(r0s[0]).affine[0][0], 1.0);
     // Button 1 started at t0+40ms -> 210/240 elapsed at t0+250ms -> scale = 0.99.
@@ -1949,19 +1950,9 @@ fn mid_transition_theme_switch_and_concurrent_controls_settle_cleanly() {
     assert!(mirror.get(r0s[2]).affine[0][0] < 0.98);
 
     // Button 1 settles by t0+290ms; button 2 settles by t0+330ms.
-    sample_frame(
-        &mut phases,
-        &mut delta,
-        &mut mirror,
-        t0 + Duration::from_millis(290),
-    );
+    sample_frame(&mut phases, &mut delta, &mut mirror, into_motion(t0, 290));
     assert_eq!(phases.active_animations(), 1);
-    sample_frame(
-        &mut phases,
-        &mut delta,
-        &mut mirror,
-        t0 + Duration::from_millis(330),
-    );
+    sample_frame(&mut phases, &mut delta, &mut mirror, into_motion(t0, 330));
     assert_eq!(phases.active_animations(), 0);
     assert!(!phases.wants_frame());
     for &r in &r0s {

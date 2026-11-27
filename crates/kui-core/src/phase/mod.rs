@@ -150,7 +150,7 @@ pub use text::{TextConfig, TextSize};
 
 use crate::anim::{Activity, AnimState, Curve, LoopSpec, MotionMode, Spring, SpringConfig, Track};
 use crate::band::{Band, BandPlay, BandStats};
-use cx::{PropsBand, PropsFrame};
+use cx::PropsFrame;
 
 use crate::cells::{CellId, Changes, Feed, Rows};
 use crate::inbox::{Budget, Inbox};
@@ -1173,12 +1173,11 @@ impl Tree {
     #[inline(never)]
     fn unmount_anim(&mut self, gone: &[NodeId]) {
         if self.has_anim() {
-            // One cache rebuild for the whole batch, and only when a removal
-            // took a `min` or a flag with it (review S1).
+            // A `min` the batch took is rebuilt once, at the next frame
+            // (review S1).
             for &node in gone {
-                self.anim.table.unmount_deferred(node);
+                self.anim.table.unmount(node);
             }
-            self.anim.table.refresh_caches();
         }
         if self.has_band() {
             self.anim.band.retire_unmounted(&self.table);
@@ -1729,6 +1728,7 @@ impl Phases {
         }
         if rescale && (self.tree.has_ambient() || self.tree.has_band()) {
             self.tree.anim.on_scale_change(scale);
+            self.tree.sync_anim_flags();
         }
         self.mark_roots();
     }
@@ -2360,10 +2360,13 @@ impl Phases {
         sample_time: Instant,
         delta: &mut FrameDelta,
     ) -> Frame {
-        self.tree
-            .anim
-            .table
-            .sync_frame_target_ns(sample_time, delta);
+        #[cfg(debug_assertions)]
+        self.tree.anim.table.check_host_ns(delta.target.host_ns);
+        // Only the band and its renderer read it (review P1); a band first
+        // played in this frame's Props derives it when it publishes.
+        if self.tree.has_band() {
+            self.tree.anim.table.derive_host_ns(sample_time, delta);
+        }
         if self.tree.has_ambient() && self.tree.anim.is_unsampled_hidden() {
             self.tree.anim.resume_from_unsampled();
             self.tree.sync_anim_flags();
@@ -3145,15 +3148,19 @@ impl Phases {
     fn props_pass(&mut self, full: bool, delta: &mut FrameDelta, publish_band_after: bool) -> bool {
         let bit = LaneBits::from_bits(1 << PROPS);
         let mut ran = false;
-        let mut band_touched = false;
-        let mut band_accepted_ambient = false;
-        let motion_mode = self.tree.motion_mode();
-        let occluded = self.tree.is_occluded();
-        let sampled = self.tree.is_sampled_frame();
-        let has_anim = self.tree.has_anim();
-        let scale = self.layout.scale;
         let anim_time = self.tree.anim.table.current_sample_time();
-        let sample_time = if sampled { anim_time } else { None };
+        let sample_time = if self.tree.is_sampled_frame() {
+            anim_time
+        } else {
+            None
+        };
+        let props_frame = PropsFrame {
+            sample_time,
+            scale: self.layout.scale,
+            motion_mode: self.tree.motion_mode(),
+            occluded: self.tree.is_occluded(),
+            has_anim: self.tree.has_anim(),
+        };
         while let Some(node) = self.tree.work.pop(PROPS) {
             let Some(lanes) = self.tree.table.lanes_mut(node) else {
                 continue;
@@ -3192,17 +3199,6 @@ impl Phases {
                     anim,
                     ..
                 } = &mut *tree;
-                let AnimState {
-                    table: anim_table,
-                    band,
-                } = &mut **anim;
-                let props_frame = PropsFrame {
-                    sample_time,
-                    scale,
-                    motion_mode,
-                    occluded,
-                    anim: if has_anim { Some(&*anim_table) } else { None },
-                };
                 let mut cx = PropsCx {
                     node,
                     delta,
@@ -3212,12 +3208,8 @@ impl Phases {
                     child_offset: &mut child_offsets[index],
                     offset_epoch,
                     frame: &props_frame,
-                    band: PropsBand {
-                        table,
-                        band,
-                        touched: false,
-                        accepted_ambient: false,
-                    },
+                    table,
+                    anim,
                     repaint: false,
                 };
                 body.props(
@@ -3231,8 +3223,6 @@ impl Phases {
                     ),
                     &mut cx,
                 );
-                band_touched |= cx.band.touched;
-                band_accepted_ambient |= cx.band.accepted_ambient;
                 repaint = cx.repaint;
             }
             // WM1's `PropsCx::request_paint`: the node's Paint runs in the
@@ -3254,6 +3244,7 @@ impl Phases {
                 self.memo_upgrades();
             }
         }
+        let (band_touched, band_accepted_ambient) = self.tree.anim.band.take_props_touch();
         if band_touched {
             ran |= self.finish_props_band(
                 full,

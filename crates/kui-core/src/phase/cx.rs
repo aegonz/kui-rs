@@ -21,8 +21,8 @@ use super::memo::{Env, Memo, Memos};
 use super::state::{Lens, State, States};
 use super::text::{self, TextSize, WindowText};
 use super::{Body, MEASURE, PAINT, PROPS, StateId, Tree};
-use crate::anim::{AnimTable, MotionMode};
-use crate::band::{BandPlay, BandStats, BandTable};
+use crate::anim::{AnimState, AnimTable, MotionMode};
+use crate::band::{BandPlay, BandStats};
 use crate::cells::{Latest, Local, Rows, Shared, Words};
 use crate::layout::{Constraints, ParentData, Size, snap, text_px};
 use crate::node::{
@@ -2031,22 +2031,13 @@ impl PaintCx<'_> {
 }
 
 /// Loop-invariant per-frame animation context shared across all `Props` runs
-/// in a single `PROPS` pass.
-pub(crate) struct PropsFrame<'a> {
+/// in a single `PROPS` pass, built once before its loop (review P3).
+pub(crate) struct PropsFrame {
     pub(crate) sample_time: Option<Instant>,
     pub(crate) scale: f32,
     pub(crate) motion_mode: MotionMode,
     pub(crate) occluded: bool,
-    pub(crate) anim: Option<&'a AnimTable>,
-}
-
-/// Per-pass overlay-band sink allowing `Body::props` to play or retire
-/// emitters owned by the current node (e.g. ambient theme-scope updates).
-pub(crate) struct PropsBand<'a> {
-    pub(crate) table: &'a mut NodeTable,
-    pub(crate) band: &'a mut BandTable,
-    pub(crate) touched: bool,
-    pub(crate) accepted_ambient: bool,
+    pub(crate) has_anim: bool,
 }
 
 /// Props' writer: the frame's records, planned animation sample time,
@@ -2060,14 +2051,22 @@ pub struct PropsCx<'a> {
     pub(crate) origin: Option<PropId>,
     pub(crate) child_offset: &'a mut [f32; 2],
     pub(crate) offset_epoch: &'a mut u64,
-    pub(crate) frame: &'a PropsFrame<'a>,
-    pub(crate) band: PropsBand<'a>,
+    pub(crate) frame: &'a PropsFrame,
+    /// The node table (an emitter's segment) and the window's animation
+    /// tables: the one-shot reads and the overlay band's plays and retires
+    /// (which record their own touch: review P3).
+    pub(crate) table: &'a mut NodeTable,
+    pub(crate) anim: &'a mut AnimState,
     /// Set by [`Self::request_paint`]: the Props pass marks the node's Paint
     /// after the call, and the frame's post-Props Paint pass runs it.
     pub(crate) repaint: bool,
 }
 
 impl PropsCx<'_> {
+    fn anim(&self) -> Option<&AnimTable> {
+        self.frame.has_anim.then_some(&self.anim.table)
+    }
+
     /// The node's row `k`, when it has that many.
     #[must_use]
     pub fn row(&self, k: usize) -> Option<PropId> {
@@ -2111,8 +2110,7 @@ impl PropsCx<'_> {
     /// registered on `channel`.
     #[must_use]
     pub fn anim_value(&self, channel: u16) -> Option<f32> {
-        self.frame
-            .anim?
+        self.anim()?
             .sample(self.node, channel, self.frame.scale)
             .map(|(v, _)| v)
     }
@@ -2122,8 +2120,7 @@ impl PropsCx<'_> {
     /// [`Self::sample_time`]. Tracks and settled springs return `0.0`.
     #[must_use]
     pub fn anim_velocity(&self, channel: u16) -> Option<f32> {
-        self.frame
-            .anim?
+        self.anim()?
             .sample(self.node, channel, self.frame.scale)
             .map(|(_, vel)| vel)
     }
@@ -2133,8 +2130,7 @@ impl PropsCx<'_> {
     /// one-shot is registered on `channel`).
     #[must_use]
     pub fn anim_settled(&self, channel: u16) -> bool {
-        self.frame
-            .anim
+        self.anim()
             .is_none_or(|anim| anim.is_settled(self.node, channel, self.frame.scale))
     }
 
@@ -2144,22 +2140,21 @@ impl PropsCx<'_> {
     /// writes its rest state.
     #[must_use]
     pub fn ambient_elapsed(&self, channel: u16) -> Option<Duration> {
-        self.frame.anim?.ambient_elapsed(self.node, channel)
+        self.anim()?.ambient_elapsed(self.node, channel)
     }
 
     /// Normalized phase in `[0.0, 1.0)` modulo `period` computed in exact
     /// integer nanoseconds before narrowing to `f32` (zero precision loss over
     /// long uptimes), or `None` when paused/occluded or `period` is zero.
     pub fn ambient_phase(&self, channel: u16, period: Duration) -> Option<f32> {
-        self.frame.anim?.ambient_phase(self.node, channel, period)
+        self.anim()?.ambient_phase(self.node, channel, period)
     }
 
     /// Sample the quantized closed-form [`crate::anim::LoopSpec`] value
     /// registered via [`super::Lease::register_loop`] on `(self.node(),
     /// channel)`, or `None` when paused, occluded, culled, or absent.
     pub fn loop_value(&self, channel: u16) -> Option<f32> {
-        self.frame
-            .anim?
+        self.anim()?
             .loop_value(self.node, channel, self.frame.scale)
     }
 
@@ -2172,12 +2167,7 @@ impl PropsCx<'_> {
     /// published in this frame.
     pub fn play_band(&mut self, slot: u8, rec: EmitterRec) -> bool {
         let node = self.node;
-        let PropsBand {
-            table,
-            band,
-            touched,
-            accepted_ambient,
-        } = &mut self.band;
+        let (table, band) = (&mut *self.table, &mut self.anim.band);
         if !table.contains(node) {
             return false;
         }
@@ -2191,8 +2181,7 @@ impl PropsCx<'_> {
             || table.reserve_band_segment(),
         ) {
             BandPlay::Accepted { is_ambient } => {
-                *touched = true;
-                *accepted_ambient |= is_ambient;
+                band.note_props_touch(is_ambient);
                 true
             }
             BandPlay::Refused => false,
@@ -2201,18 +2190,18 @@ impl PropsCx<'_> {
 
     /// Retire the overlay-band emitter on `(self.node(), slot)`.
     pub fn retire_band(&mut self, slot: u8) -> bool {
-        let removed = self.band.band.retire(self.node, slot);
+        let removed = self.anim.band.retire(self.node, slot);
         if removed {
-            self.band.touched = true;
+            self.anim.band.note_props_touch(false);
         }
         removed
     }
 
     /// Retire every overlay-band emitter owned by `self.node()`.
     pub fn retire_own_band(&mut self) -> usize {
-        let removed = self.band.band.retire_owner(self.node);
+        let removed = self.anim.band.retire_owner(self.node);
         if removed > 0 {
-            self.band.touched = true;
+            self.anim.band.note_props_touch(false);
         }
         removed
     }
@@ -2221,13 +2210,13 @@ impl PropsCx<'_> {
     /// `(self.node(), slot)`.
     #[must_use]
     pub fn has_band(&self, slot: u8) -> bool {
-        self.band.band.contains(self.node, slot)
+        self.anim.band.contains(self.node, slot)
     }
 
     /// Current window overlay-band occupancy and budget counters.
     #[must_use]
     pub const fn band_stats(&self) -> BandStats {
-        self.band.band.stats()
+        self.anim.band.stats()
     }
 
     /// Set the coordinate translation applied to this node's descendants
