@@ -2,7 +2,7 @@
 //! (`neumorphic_keys/1k/{static,tick}`).
 //!
 //! 1,000 Neutral keys at rest under [`THEME`], on `neumorphic/1k`'s grid
-//! ([`card_rects`]), each recorded as kui-widgets' feel interpreter records
+//! (`card_rects`), each recorded as kui-widgets' feel interpreter records
 //! it: its two outer shadows, its gradient face, and its two inner shadows,
 //! which mirror each other, as one mirrored pair (4 quads a key). The
 //! layers pair by the interpreter's own rule ([`mirrored_pair`]), so a
