@@ -1664,6 +1664,41 @@ impl PaintCx<'_> {
         self.scratch.push(&quad);
     }
 
+    /// Cast a mirrored pair of inset shadows inside `rect` in one record:
+    /// `shadow` as [`Self::inset_shadow`] casts it, and over it a second in
+    /// `mirror` at the negated offset with the same sigma and spread. It
+    /// draws what `inset_shadow(rect, radii, shadow)` followed by the same
+    /// call at `-shadow.offset` in `mirror` draws (a neumorphic face's lift
+    /// and shade), in one record and one blend.
+    #[inline]
+    pub fn inset_shadow_pair(
+        &mut self,
+        rect: [f32; 4],
+        radii: CornerRadii,
+        shadow: Shadow,
+        mirror: Paint,
+    ) {
+        let norm_zero = |v: f32| if v == 0.0 { 0.0 } else { v };
+        let offset = [norm_zero(shadow.offset[0]), norm_zero(shadow.offset[1])];
+        let sigma = if shadow.sigma > 0.0 {
+            shadow.sigma
+        } else {
+            0.0
+        };
+        let quad = QuadRec::inset_shadow_pair(
+            self.at(rect),
+            shadow.paint,
+            mirror,
+            offset,
+            sigma,
+            norm_zero(shadow.spread),
+            self.row,
+        )
+        .with_corner_radii(radii)
+        .with_common_flags(flags::SNAP);
+        self.scratch.push(&quad);
+    }
+
     /// Append `record`, a kind whose extent paint gives (a glyph, a series
     /// draw), drawing within `bounds` in its row's units, grown by `pad`
     /// device pixels. The caller builds the record with the row and in the

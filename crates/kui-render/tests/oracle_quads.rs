@@ -1164,3 +1164,239 @@ fn quad_inset_shadow_interior_early_out_is_clean() {
         gpu.get_pixel(90, 11).0
     );
 }
+
+/// Inset shadows on square, snapped rects: the outer edge lies on the pixel
+/// grid, so no rounded-edge error stands in for the blur's, and the falloff
+/// is held to the outer shadows' `SHADOW` tolerance (10 levels), not the
+/// rounded edges' 63. Offsets, spreads, two sigmas, a pixel-fixed one and
+/// two mirrored pairs (the second at the negated offset, in word 1).
+#[test]
+fn quad_inset_shadow_square_snapped_holds_shadow_tolerance() {
+    check_three_scales(
+        "quad_inset_shadow_square_snapped",
+        OracleTolerance::SHADOW,
+        |scale| {
+            let mut scene = scene(260, 150, scale, 0.0, 0.0);
+            let snapped = |q: QuadRec| q.with_common_flags(flags::SNAP);
+            let items = [
+                snapped(quad([4.0, 4.0, 256.0, 146.0], Paint::slot(4))),
+                // Offset, no spread, sigma 2.
+                snapped(QuadRec::inset_shadow(
+                    [10.0, 10.0, 70.0, 60.0],
+                    Paint::Literal(Color::rgba(0, 0, 0, 200)),
+                    [2.0, 3.0],
+                    2.0,
+                    0.0,
+                    RowIndex::ZERO,
+                )),
+                // Negative offset, positive spread, sigma 1.5.
+                snapped(QuadRec::inset_shadow(
+                    [80.0, 10.0, 140.0, 60.0],
+                    Paint::slot(1),
+                    [-1.5, -1.5],
+                    1.5,
+                    1.0,
+                    RowIndex::ZERO,
+                )),
+                // Wide blur, mixed offset, negative spread.
+                snapped(QuadRec::inset_shadow(
+                    [150.0, 10.0, 250.0, 70.0],
+                    Paint::slot(3),
+                    [3.0, -2.0],
+                    4.0,
+                    -1.0,
+                    RowIndex::ZERO,
+                )),
+                // Pixel-fixed: offset, sigma and spread in device pixels.
+                snapped(
+                    QuadRec::inset_shadow(
+                        [10.0, 76.0, 70.0, 140.0],
+                        Paint::slot(1),
+                        [4.0, 2.0],
+                        3.0,
+                        1.0,
+                        RowIndex::ZERO,
+                    )
+                    .with_common_flags(flags::PIXEL_FIXED),
+                ),
+                // Soft Rubber's idle lift and shade as one mirrored pair.
+                snapped(QuadRec::inset_shadow_pair(
+                    [80.0, 76.0, 160.0, 140.0],
+                    Paint::Literal(Color::rgba(255, 255, 255, 60)),
+                    Paint::Literal(Color::rgba(0, 0, 0, 150)),
+                    [1.5, 1.5],
+                    1.5,
+                    0.0,
+                    RowIndex::ZERO,
+                )),
+                // A wider pair with spread over a translucent palette colour.
+                snapped(QuadRec::inset_shadow_pair(
+                    [170.0, 80.0, 250.0, 140.0],
+                    Paint::slot(2),
+                    Paint::slot(3),
+                    [3.0, -4.0],
+                    3.0,
+                    1.0,
+                    RowIndex::ZERO,
+                )),
+            ];
+            scene.push(items.map(Item::Quad));
+            scene
+        },
+    );
+}
+
+/// The rounded mirrored pairs a neumorphic key draws (blurred, and crisp
+/// sigma-0 bevels under a pixel), against the oracle, which paints the
+/// second shadow as a second record would.
+#[test]
+fn quad_inset_shadow_mirrored_pairs() {
+    check_three_scales(
+        "quad_inset_shadow_mirrored_pairs",
+        OracleTolerance::SDF_EDGES,
+        |scale| {
+            let mut scene = scene(240, 120, scale, 0.0, 0.0);
+            scene
+                .rows
+                .push(turned_row(scale, scale, 14.0, 190.0 * scale, 80.0 * scale));
+            let items = [
+                quad([6.0, 6.0, 234.0, 114.0], Paint::slot(4)).with_common_flags(flags::SNAP),
+                QuadRec::inset_shadow_pair(
+                    [12.0, 12.0, 112.0, 58.0],
+                    Paint::Literal(Color::rgba(255, 255, 255, 70)),
+                    Paint::Literal(Color::rgba(0, 0, 0, 160)),
+                    [1.5, 1.5],
+                    1.5,
+                    0.0,
+                    RowIndex::ZERO,
+                )
+                .with_radii([13.0; 4])
+                .with_common_flags(flags::SNAP),
+                // Crisp sigma-0 bevels on both sides.
+                QuadRec::inset_shadow_pair(
+                    [122.0, 12.0, 228.0, 58.0],
+                    Paint::slot(2),
+                    Paint::slot(1),
+                    [0.0, 1.0],
+                    0.0,
+                    0.0,
+                    RowIndex::ZERO,
+                )
+                .with_radii([10.0; 4])
+                .with_common_flags(flags::SNAP),
+                // A pair whose cutouts collapse: both fill the shape.
+                QuadRec::inset_shadow_pair(
+                    [12.0, 66.0, 60.0, 108.0],
+                    Paint::slot(3),
+                    Paint::Literal(Color::rgba(30, 200, 120, 90)),
+                    [2.0, 1.0],
+                    2.0,
+                    30.0,
+                    RowIndex::ZERO,
+                )
+                .with_radii([8.0; 4]),
+                // Unsnapped, and under a turned row.
+                QuadRec::inset_shadow_pair(
+                    [70.0, 66.0, 150.5, 108.25],
+                    Paint::slot(1),
+                    Paint::slot(2),
+                    [-2.5, 2.0],
+                    2.5,
+                    0.5,
+                    RowIndex::ZERO,
+                )
+                .with_radii([9.0, 4.0, 12.0, 0.0]),
+                QuadRec::inset_shadow_pair(
+                    [-28.0, -18.0, 28.0, 18.0],
+                    Paint::slot(2),
+                    Paint::slot(3),
+                    [2.0, 2.0],
+                    2.0,
+                    0.0,
+                    row(1),
+                )
+                .with_radii([7.0; 4]),
+            ];
+            scene.push(items.map(Item::Quad));
+            scene
+        },
+    );
+}
+
+/// A mirrored pair draws what its two inset records draw, to the 8-bit
+/// rounding of the second blend: GPU against GPU, every pixel within one
+/// code, and the pair's second colour visibly drawn.
+#[test]
+fn quad_inset_pair_matches_two_records_on_the_gpu() {
+    for scale in [1.0_f32, 1.5, 2.0] {
+        let lift = Paint::Literal(Color::rgba(255, 255, 255, 70));
+        let shade = Paint::Literal(Color::rgba(0, 0, 0, 160));
+        let rects: [([f32; 4], [f32; 2], f32, f32, f32); 4] = [
+            ([10.0, 10.0, 110.0, 56.0], [1.5, 1.5], 1.5, 0.0, 13.0),
+            ([120.0, 10.0, 226.0, 56.0], [0.0, 1.0], 0.0, 0.0, 10.0),
+            ([10.0, 66.0, 110.0, 110.0], [3.0, -2.5], 3.0, 1.0, 0.0),
+            ([120.5, 66.25, 226.0, 110.75], [-2.0, 2.0], 2.5, -0.5, 9.0),
+        ];
+        let base = || {
+            let mut s = scene(236, 120, scale, 0.0, 0.0);
+            s.push([Item::Quad(
+                quad([4.0, 4.0, 232.0, 116.0], Paint::slot(1)).with_common_flags(flags::SNAP),
+            )]);
+            s
+        };
+        let mut paired = base();
+        let mut split = base();
+        for (rect, offset, sigma, spread, radius) in rects {
+            paired.push([Item::Quad(
+                QuadRec::inset_shadow_pair(
+                    rect,
+                    lift,
+                    shade,
+                    offset,
+                    sigma,
+                    spread,
+                    RowIndex::ZERO,
+                )
+                .with_radii([radius; 4])
+                .with_common_flags(flags::SNAP),
+            )]);
+            split.push(
+                [
+                    QuadRec::inset_shadow(rect, lift, offset, sigma, spread, RowIndex::ZERO),
+                    QuadRec::inset_shadow(
+                        rect,
+                        shade,
+                        [-offset[0], -offset[1]],
+                        sigma,
+                        spread,
+                        RowIndex::ZERO,
+                    ),
+                ]
+                .map(|q| Item::Quad(q.with_radii([radius; 4]).with_common_flags(flags::SNAP))),
+            );
+        }
+        let one = paired.render();
+        let two = split.render();
+        let worst = one
+            .pixels()
+            .zip(two.pixels())
+            .flat_map(|(a, b)| a.0.iter().zip(b.0).map(|(x, y)| x.abs_diff(y)))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            worst <= 1,
+            "pair against two records at {scale}x: worst {worst}"
+        );
+        // The second shadow is drawn: the shade's cutout, moved up and left,
+        // uncovers the first key's right edge, which darkens below the plain
+        // ground (its blue channel).
+        let ground = base().render();
+        let (x, y) = ((108.5 * scale) as u32, (33.0 * scale) as u32);
+        assert!(
+            one.get_pixel(x, y).0[2] + 8 < ground.get_pixel(x, y).0[2],
+            "the shade side draws at {scale}x: {:?} vs {:?}",
+            one.get_pixel(x, y).0,
+            ground.get_pixel(x, y).0
+        );
+    }
+}

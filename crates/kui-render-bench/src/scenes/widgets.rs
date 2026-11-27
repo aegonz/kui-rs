@@ -21,8 +21,9 @@ use super::SceneGrid;
 use super::quads::{Phase, SCALE, TARGET};
 
 /// The quads a Neutral key draws at rest under Soft Rubber at full fidelity
-/// (2 outer shadows, gradient face, and 2 inner shadows).
-const KEY_QUADS: usize = 5;
+/// (2 outer shadows, gradient face, and its 2 mirrored inner shadows as one
+/// pair record).
+const KEY_QUADS: usize = 4;
 /// The quads a Primary dome draws at rest under Soft Rubber at full fidelity
 /// (2 outer shadows, gradient face, and 1 inner highlight shadow).
 const PRIMARY_KEY_QUADS: usize = 4;

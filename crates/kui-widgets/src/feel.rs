@@ -252,6 +252,16 @@ impl Shade {
         self
     }
 
+    /// Whether `other` is this shadow mirrored: the same sigma and spread
+    /// at the negated offset. Two inner shadows that are, one after the
+    /// other, draw as one mirrored-pair record.
+    pub const fn mirrors(&self, other: &Self) -> bool {
+        self.sigma == other.sigma
+            && self.spread == other.spread
+            && self.dx == -other.dx
+            && self.dy == -other.dy
+    }
+
     fn shadow(self, look: Look) -> Shadow {
         Shadow {
             paint: look.paint(self.token),
@@ -903,7 +913,9 @@ impl<'r> PartDraw<'r> {
 /// `state`'s layer list so `Sweep::Fade` never exceeds [`Part::cap`]. A ring
 /// that lies wholly outside the part is drawn just before the face, so the
 /// face covers where a snapped ring and face meet; one that reaches into the
-/// part is drawn after every layer, so the face does not hide it.
+/// part is drawn after every layer, so the face does not hide it. Two inner
+/// shadows in a row of which the second [mirrors](Shade::mirrors) the first
+/// draw as one record (a mirrored pair).
 #[inline]
 pub fn paint_part(cx: &mut PaintCx<'_>, look: Look, part: PartDraw<'_>) -> Token {
     let PartDraw {
@@ -918,14 +930,23 @@ pub fn paint_part(cx: &mut PaintCx<'_>, look: Look, part: PartDraw<'_>) -> Token
         Some(ring) if outside(ring) => (Some(ring), None),
         ring => (None, ring),
     };
-    for layer in st.layers {
+    let layers = st.layers;
+    let mut idx = 0;
+    while idx < layers.len() {
+        let layer = &layers[idx];
         if let Some(ring) = under
             && matches!(*layer, Layer::Face(_))
         {
             under = None;
             paint_ring(cx, look, ring, rect, radii);
         }
+        if let Some((shade, mirror)) = mirrored_pair(layers, idx) {
+            fidelity::inner_pair(cx, look, recipe, st.border, rect, shade, mirror);
+            idx += 2;
+            continue;
+        }
         paint_one_layer(cx, look, recipe, st, rect, radii, layer);
+        idx += 1;
     }
     if let Some(ring) = under.or(over) {
         paint_ring(cx, look, ring, rect, radii);
@@ -960,13 +981,30 @@ pub(crate) fn paint_part_styled(
         ring => (None, ring),
     };
     let ring_row = if ring_fade { fade_row } else { None };
-    for (idx, layer) in st.layers.iter().enumerate() {
-        let faded = fade_row.is_some() && idx < 8 && (fade_mask & (1u8 << idx)) != 0;
-        let target_row = if faded { fade_row } else { chassis_row };
+    let faded = |idx: usize| fade_row.is_some() && idx < 8 && (fade_mask & (1u8 << idx)) != 0;
+    let layers = st.layers;
+    let mut idx = 0;
+    while idx < layers.len() {
+        let layer = &layers[idx];
+        let target_row = if faded(idx) { fade_row } else { chassis_row };
         if matches!(*layer, Layer::Face(_))
             && let Some(ring) = under.take()
         {
             paint_ring_in(cx, ring_row, look, ring, rect, radii);
+        }
+        // A mirrored pair is one record, so both its layers ride one row.
+        if let Some((shade, mirror)) = mirrored_pair(layers, idx)
+            && faded(idx) == faded(idx + 1)
+        {
+            if let Some(row) = target_row {
+                cx.group(row, |cx| {
+                    fidelity::inner_pair(cx, look, recipe, st.border, rect, shade, mirror);
+                });
+            } else {
+                fidelity::inner_pair(cx, look, recipe, st.border, rect, shade, mirror);
+            }
+            idx += 2;
+            continue;
         }
         if let Some(row) = target_row {
             cx.group(row, |cx| {
@@ -975,6 +1013,7 @@ pub(crate) fn paint_part_styled(
         } else {
             paint_one_layer(cx, look, recipe, st, rect, radii, layer);
         }
+        idx += 1;
     }
     if let Some(ring) = under.or(over) {
         paint_ring_in(cx, ring_row, look, ring, rect, radii);
@@ -1040,6 +1079,18 @@ fn paint_one_layer(
         Layer::Ring { grow, width, token } => {
             ring_at(cx, look, rect, radii, grow, width, token);
         }
+    }
+}
+
+/// The inner shadow at `idx` and the colour of the one after it, when that
+/// one [mirrors](Shade::mirrors) it: the pair draws as one record.
+#[inline]
+fn mirrored_pair(layers: &[Layer], idx: usize) -> Option<(Shade, Token)> {
+    match (layers.get(idx), layers.get(idx + 1)) {
+        (Some(Layer::Inner(first)), Some(Layer::Inner(second))) if first.mirrors(second) => {
+            Some((*first, second.token))
+        }
+        _ => None,
     }
 }
 
@@ -1145,12 +1196,46 @@ pub mod fidelity {
         look: Look,
         recipe: &Recipe,
         border: Token,
-        [x0, y0, x1, y1]: [f32; 4],
+        rect: [f32; 4],
         shade: Shade,
     ) {
         if !INNER_SHADOWS {
             return;
         }
+        if let Some((rect, radii)) = inner_box(recipe, border, rect) {
+            cx.inset_shadow(rect, radii, shade.shadow(look));
+        }
+    }
+
+    /// Draw `shade` and its mirror in `mirror` (the inner shadow after it,
+    /// which [mirrors](Shade::mirrors) it) as one record, where
+    /// [`inner`] would draw them as two.
+    #[inline]
+    pub(crate) fn inner_pair(
+        cx: &mut PaintCx<'_>,
+        look: Look,
+        recipe: &Recipe,
+        border: Token,
+        rect: [f32; 4],
+        shade: Shade,
+        mirror: Token,
+    ) {
+        if !INNER_SHADOWS {
+            return;
+        }
+        if let Some((rect, radii)) = inner_box(recipe, border, rect) {
+            cx.inset_shadow_pair(rect, radii, shade.shadow(look), look.paint(mirror));
+        }
+    }
+
+    /// The face's padding box an inner shadow is cast in, and its radii:
+    /// the face shrunk by the border when it draws one.
+    #[inline]
+    fn inner_box(
+        recipe: &Recipe,
+        border: Token,
+        [x0, y0, x1, y1]: [f32; 4],
+    ) -> Option<([f32; 4], CornerRadii)> {
         let inset = if border != Token::Clear && recipe.border_w > 0.0 {
             recipe.border_w
         } else {
@@ -1158,7 +1243,7 @@ pub mod fidelity {
         };
         let rect = [x0 + inset, y0 + inset, x1 - inset, y1 - inset];
         if !(rect[0] < rect[2] && rect[1] < rect[3]) {
-            return;
+            return None;
         }
         let r = recipe.radius;
         let shrink = |v: f32| if v > 0.0 { (v - inset).max(0.0) } else { 0.0 };
@@ -1168,6 +1253,6 @@ pub mod fidelity {
             bottom_right: shrink(r.bottom_right),
             bottom_left: shrink(r.bottom_left),
         };
-        cx.inset_shadow(rect, radii, shade.shadow(look));
+        Some((rect, radii))
     }
 }
