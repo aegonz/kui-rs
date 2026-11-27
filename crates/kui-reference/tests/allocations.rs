@@ -16,7 +16,8 @@ use kui::testing::{
     ALLOC_WARM_UP, AllocRegion, Counting, Env, Harness, Modifiers, NamedKey, Snapshot,
     counting_allocator, shared_font_library,
 };
-use kui_reference::{DECK, Reference, format_count, options_with_fonts, root};
+use kui::widgets::AppRoot;
+use kui_reference::{Reference, app, format_count};
 
 #[global_allocator]
 static ALLOC: Counting = counting_allocator();
@@ -31,7 +32,7 @@ fn app_and_own(counts: Snapshot) -> (u64, u64) {
 #[test]
 fn steady_hover_tab_counter_scroll_typing_and_live_resize_allocate_nothing() {
     let fonts = shared_font_library();
-    let (opts, styles) = options_with_fonts(Arc::clone(&fonts));
+    let app = app().fonts(Arc::clone(&fonts));
     let env = Env::PANEL
         .with_viewport(Viewport {
             width: 1600,
@@ -39,12 +40,11 @@ fn steady_hover_tab_counter_scroll_typing_and_live_resize_allocate_nothing() {
             scale: 2.0,
         })
         .with_max_drawable_px(Some((2560, 1600)))
-        .with_background(DECK)
         .with_pixels();
-    let mut harness = Harness::with_root(env, opts.config, |cx| root(cx, styles));
+    let mut harness = Harness::with_options(env, app.options(), |cx| app.setup(cx, Reference::new));
     let screen = *harness
-        .body::<Root<Reference>>(harness.root())
-        .expect("window root is Root<Reference>")
+        .body::<AppRoot<Reference>>(harness.root())
+        .expect("window root is AppRoot<Reference>")
         .component();
     assert!(harness.start_glyphs(&fonts));
     assert!(harness.wait_for_glyphs(Duration::from_secs(5)));

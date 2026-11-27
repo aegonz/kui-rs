@@ -20,6 +20,10 @@
 //!   until the phases dispatch it (S9a);
 //! - [`paint`]: paint to records: the store, the cutoff and publish (S7).
 
+// On here though the workspace allows it (ADR-056 F-431): a value a caller
+// builds and drops by mistake is a compile error, not a silent no-op.
+#![deny(clippy::must_use_candidate)]
+
 // The frames of the timing check's `core/` workloads, which base's copy of
 // the tool calls on head's crate (not API).
 #[doc(hidden)]

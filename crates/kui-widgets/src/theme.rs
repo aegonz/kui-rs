@@ -226,6 +226,7 @@ const TRANSLUCENT: &[Token] = &[
 impl Token {
     /// Whether the token is opaque in every scheme and palette: a record
     /// filled with it may carry the `OPAQUE` hint.
+    #[must_use]
     pub const fn is_opaque(self) -> bool {
         if matches!(self, Self::Clear) {
             return false;
@@ -241,6 +242,7 @@ impl Token {
     }
 
     /// Whether it is in the accent block.
+    #[must_use]
     pub const fn is_accent(self) -> bool {
         (self as usize) >= CHROME_TOKENS && !matches!(self, Self::Clear)
     }
@@ -248,6 +250,7 @@ impl Token {
     /// The colour a translucent token's alpha is solved against: the
     /// Primary dome's face for its rims and lights, the background for
     /// the rest.
+    #[must_use]
     pub const fn backdrop(self) -> Self {
         match self {
             Self::PrimaryRim | Self::PrimaryLight => Self::AccentHi,
@@ -277,6 +280,7 @@ impl Srgb {
     };
 
     /// An opaque colour, `0xRRGGBB`.
+    #[must_use]
     pub const fn hex(rgb: u32) -> Self {
         Self {
             rgb: [(rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8],
@@ -285,6 +289,7 @@ impl Srgb {
     }
 
     /// `rgba(r, g, b, alpha)`.
+    #[must_use]
     pub const fn rgba(r: u8, g: u8, b: u8, alpha: f32) -> Self {
         Self {
             rgb: [r, g, b],
@@ -293,6 +298,7 @@ impl Srgb {
     }
 
     /// White (`rgb(255, 255, 255)`) at straight `alpha`.
+    #[must_use]
     pub const fn white(alpha: f32) -> Self {
         Self {
             rgb: [255, 255, 255],
@@ -301,6 +307,7 @@ impl Srgb {
     }
 
     /// Black (`rgb(0, 0, 0)`) at straight `alpha`.
+    #[must_use]
     pub const fn black(alpha: f32) -> Self {
         Self {
             rgb: [0, 0, 0],
@@ -310,6 +317,7 @@ impl Srgb {
 
     /// This colour at `alpha` times its own alpha: CSS's
     /// `color-mix(in srgb, c p%, transparent)`.
+    #[must_use]
     pub const fn fade(self, alpha: f32) -> Self {
         Self {
             rgb: self.rgb,
@@ -319,6 +327,7 @@ impl Srgb {
 
     /// CSS's `color-mix(in srgb, self p, base)`, with both opaque: mixed
     /// in sRGB and opaque, which matches the browser exactly.
+    #[must_use]
     pub const fn mix(self, p: f32, base: Self) -> Self {
         let mut rgb = [0; 3];
         let mut i = 0;
@@ -332,6 +341,7 @@ impl Srgb {
 
     /// CSS's `filter: brightness(k)` on an opaque colour, in sRGB,
     /// clamped.
+    #[must_use]
     pub const fn brightness(self, k: f32) -> Self {
         let mut rgb = [0; 3];
         let mut i = 0;
@@ -344,6 +354,7 @@ impl Srgb {
     }
 
     /// The colour, opaque, as kui-types has it (an app's clear colour).
+    #[must_use]
     pub const fn color(self) -> Color {
         Color::rgb(self.rgb[0], self.rgb[1], self.rgb[2])
     }
@@ -413,6 +424,7 @@ impl Scheme {
     /// # Panics
     ///
     /// When any entry is unset or breaks its token's opacity class.
+    #[must_use]
     pub const fn new(name: &'static str, dark: bool, chrome: [Srgb; CHROME_TOKENS]) -> Self {
         check_block(&chrome, 0);
         Self { name, dark, chrome }
@@ -432,6 +444,7 @@ impl Scheme {
     }
 
     /// `token`'s value; `None` for an accent token or [`Token::Clear`].
+    #[must_use]
     pub const fn value(&self, token: Token) -> Option<Srgb> {
         if token.is_accent() || matches!(token, Token::Clear) {
             None
@@ -442,12 +455,14 @@ impl Scheme {
 
     /// The window's layer background: [`Token::Bg`], for its clear colour
     /// and the layer behind every segment.
+    #[must_use]
     pub const fn layer_background(&self) -> Color {
         self.chrome[Token::Bg as usize].color()
     }
 
     /// The chrome block's palette entries, in token order, each
     /// translucent one solved against its [`Token::backdrop`].
+    #[must_use]
     pub fn entries(&self) -> [PaletteEntry; CHROME_TOKENS] {
         std::array::from_fn(|i| entry(self.chrome[i], self.chrome[token_at(i).backdrop() as usize]))
     }
@@ -455,6 +470,7 @@ impl Scheme {
     /// A scheme named `name` with this one's values, to change with
     /// [`Self::with`]: an app's variant, registered with
     /// [`crate::Themes::add_scheme`].
+    #[must_use]
     pub const fn derive(&self, name: &'static str) -> Self {
         Self { name, ..*self }
     }
@@ -503,6 +519,7 @@ impl Palette {
     ///
     /// When any entry is unset (other than [`Token::AccentPressLo`]) or breaks
     /// its token's opacity class.
+    #[must_use]
     pub const fn new(
         name: &'static str,
         dark: [Srgb; ACCENT_TOKENS],
@@ -516,6 +533,7 @@ impl Palette {
     /// A palette named `name` with this one's values, to change with
     /// [`Self::with`], [`Self::with_dark`], or [`Self::with_light`]: an app's
     /// variant, registered with [`crate::Themes::add_palette`].
+    #[must_use]
     pub const fn derive(&self, name: &'static str) -> Self {
         Self { name, ..*self }
     }
@@ -575,6 +593,7 @@ impl Palette {
     /// The accent block's values with `scheme`: selects the dark or light row
     /// by [`Scheme::is_dark`] and derives [`Token::AccentPressLo`] from
     /// `scheme`'s [`Token::PressLo`] when that slot is [`Srgb::UNSET`].
+    #[must_use]
     pub const fn block(&self, scheme: &Scheme) -> [Srgb; ACCENT_TOKENS] {
         let mut out = if scheme.is_dark() {
             self.dark
@@ -591,6 +610,7 @@ impl Palette {
 
     /// The accent block's palette entries with `scheme`, in token order,
     /// each translucent one solved against its [`Token::backdrop`].
+    #[must_use]
     pub fn entries(&self, scheme: &Scheme) -> [PaletteEntry; ACCENT_TOKENS] {
         let block = self.block(scheme);
         std::array::from_fn(|i| {
@@ -617,6 +637,7 @@ impl ChromeBlock {
     pub const AMBIENT: Self = Self(1);
 
     /// Its first slot.
+    #[must_use]
     pub const fn base(self) -> u16 {
         self.0
     }
@@ -638,6 +659,7 @@ impl AccentBlock {
     pub const AMBIENT: Self = Self(ChromeBlock::AMBIENT.0 + CHROME_TOKENS as u16);
 
     /// Its first slot.
+    #[must_use]
     pub const fn base(self) -> u16 {
         self.0
     }
@@ -695,6 +717,7 @@ pub enum TextRole {
 
 impl TextRole {
     /// Its size in points.
+    #[must_use]
     pub const fn size(self) -> f32 {
         match self {
             Self::Body => 13.0,
@@ -705,6 +728,7 @@ impl TextRole {
     }
 
     /// Whether it is monospace.
+    #[must_use]
     pub const fn mono(self) -> bool {
         matches!(self, Self::Mono | Self::Numeric)
     }

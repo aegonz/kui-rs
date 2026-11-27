@@ -54,6 +54,7 @@ pub struct Stamp {
 
 impl Stamp {
     /// An input that happened and was received at `at`.
+    #[must_use]
     pub const fn at(at: Instant) -> Self {
         Self {
             os: at,
@@ -111,11 +112,13 @@ impl Modifiers {
     pub const SUPER: Self = Self(1 << 3);
 
     /// Whether every key of `other` is held.
+    #[must_use]
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
     }
 
     /// Whether none is held.
+    #[must_use]
     pub const fn is_empty(self) -> bool {
         self.0 == 0
     }
@@ -220,6 +223,7 @@ pub enum WheelPhase {
 
 impl WheelPhase {
     /// Whether the phase ends its sequence: no momentum follows it.
+    #[must_use]
     pub const fn ends(self) -> bool {
         matches!(self, Self::MomentumEnded | Self::Cancelled)
     }
@@ -323,6 +327,7 @@ pub enum Input {
 
 impl Input {
     /// Its stamps.
+    #[must_use]
     pub const fn stamp(&self) -> Stamp {
         match *self {
             Self::Move { stamp, .. }
@@ -342,6 +347,7 @@ impl Input {
     /// change — excluding passive/synthetic `Leave`, `Cancel`, and `Blur`).
     ///
     /// Used by `Phases::dispatch` to reset the ambient idle timeout.
+    #[must_use]
     pub const fn is_user_activity(&self) -> bool {
         matches!(
             *self,
@@ -707,6 +713,7 @@ impl Pending {
     pub const TEXT: usize = 4096;
 
     /// An empty queue, at its sizes.
+    #[must_use]
     pub fn new() -> Self {
         Self {
             entries: Vec::with_capacity(Self::ENTRIES),
@@ -737,16 +744,19 @@ impl Pending {
     }
 
     /// Whether nothing waits.
+    #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.entries.is_empty() && self.moved.is_none() && self.wheel.is_none()
     }
 
     /// The inputs a dispatch would deliver now.
+    #[must_use]
     pub fn len(&self) -> usize {
         self.entries.len() + usize::from(self.moved.is_some()) + usize::from(self.wheel.is_some())
     }
 
     /// Times it grew past its sizes since it was made.
+    #[must_use]
     pub const fn growths(&self) -> u32 {
         self.growths
     }

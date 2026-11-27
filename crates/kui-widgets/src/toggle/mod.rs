@@ -202,11 +202,13 @@ pub struct ToggleBody<C> {
 
 impl<C> ToggleBody<C> {
     /// Its transient interaction state.
+    #[must_use]
     pub const fn interaction(&self) -> Interaction {
         self.interaction
     }
 
     /// The resolved visual [`State`] drawn for props `(enabled, checked)`.
+    #[must_use]
     pub const fn state(&self, enabled: bool, checked: bool) -> State {
         toggle_state(self.interaction, enabled, checked)
     }

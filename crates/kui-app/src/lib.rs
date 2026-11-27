@@ -39,7 +39,7 @@ mod window;
 pub use drawing::{Drawable, Drawing};
 #[cfg(feature = "metrics")]
 pub use kui_host::metrics::window_timings::WindowTimings;
-pub use runner::{RunError, WindowOptions, run};
+pub use runner::{OpenError, RendererCapacity, RunError, WindowOptions, run};
 #[cfg(feature = "metrics")]
 pub use window::{AfterBuildFn, AfterPresentFn, BeforeBuildFn, FrameProbe, WindowCounts};
 pub use window::{CoreWindow, RESYNC_ASKS, SetupCx, Viewport, delta_capacity, renderer_config};

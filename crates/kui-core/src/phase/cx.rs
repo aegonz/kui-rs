@@ -321,6 +321,7 @@ impl<'f, L: Lane> Rd<'f, L> {
     /// # Panics
     ///
     /// If `cell` is another window's handle.
+    #[must_use]
     pub fn latest<T: Words>(&self, cell: &Latest<T>) -> T {
         self.record(cell.id().index() as u32);
         self.rows.latest(cell)
@@ -332,6 +333,7 @@ impl<'f, L: Lane> Rd<'f, L> {
     /// # Panics
     ///
     /// If `cell` is another window's handle.
+    #[must_use]
     pub fn shared<'c, T: Send + Sync + 'static>(&'c self, cell: &'c Shared<T>) -> &'c T {
         self.record(cell.id().index() as u32);
         self.rows.shared(cell)
@@ -346,6 +348,7 @@ impl<'f, L: Lane> Rd<'f, L> {
     ///
     /// When the node was not made by a reconcile, or its props are not a
     /// `P`; in a memo's compute, which has none.
+    #[must_use]
     pub fn props<P: 'static>(&self) -> &'f P {
         let Some(props) = self.props else {
             assert!(
@@ -375,6 +378,7 @@ impl<'f, L: Lane> Rd<'f, L> {
     /// # Panics
     ///
     /// When the state was removed.
+    #[must_use]
     pub fn state<S: State>(&self, id: StateId<S>) -> &'f S {
         self.states
             .get(id)
@@ -387,6 +391,7 @@ impl<'f, L: Lane> Rd<'f, L> {
     /// # Panics
     ///
     /// When the lens's state was removed.
+    #[must_use]
     pub fn field<S: State, T>(&self, lens: Lens<S, T>) -> &'f T {
         lens.get(self.state(lens.state()))
     }
@@ -399,6 +404,7 @@ impl<'f, L: Lane> Rd<'f, L> {
     ///
     /// When the memo's state was removed, or the memo reads itself through
     /// its inputs (a cycle).
+    #[must_use]
     pub fn memo<T: 'static>(&self, memo: &Memo<T>) -> &'f T {
         let key = memo.key();
         if !self.memos.frozen_read(key) {
@@ -415,6 +421,7 @@ impl<'f, L: Lane> Rd<'f, L> {
     /// # Panics
     ///
     /// In a memo's compute, which has no node of its own.
+    #[must_use]
     pub const fn node(&self) -> NodeId {
         assert!(
             L::BIT != lane::Memo::BIT,
@@ -551,6 +558,7 @@ impl BuildCx<'_> {
     update!();
 
     /// The node table.
+    #[must_use]
     pub const fn nodes(&self) -> &NodeTable {
         &self.tree.table
     }
@@ -798,11 +806,13 @@ impl MeasureCx<'_> {
     }
 
     /// The node this call runs for.
+    #[must_use]
     pub const fn node(&self) -> NodeId {
         self.node
     }
 
     /// The constraints the node is measured under, on the device grid.
+    #[must_use]
     pub const fn constraints(&self) -> Constraints {
         self.constraints
     }
@@ -810,21 +820,25 @@ impl MeasureCx<'_> {
     /// Device pixels per logical unit. Text is measured on the grid by
     /// [`Self::text`]; another leaf that must not clip rounds its size up
     /// to the grid itself.
+    #[must_use]
     pub fn scale(&self) -> f32 {
         self.nest.layout.scale
     }
 
     /// The node table: a child's kind and flags.
+    #[must_use]
     pub const fn nodes(&self) -> &NodeTable {
         self.nest.table
     }
 
     /// The node's first child.
+    #[must_use]
     pub fn first_child(&self) -> Option<NodeId> {
         self.nest.table.children(self.node)?.first()
     }
 
     /// The sibling after `child`.
+    #[must_use]
     pub fn next_sibling(&self, child: NodeId) -> Option<NodeId> {
         self.nest.table.node(child)?.next_sibling()
     }
@@ -840,6 +854,7 @@ impl MeasureCx<'_> {
     }
 
     /// What `child` tells the node's layout ([`BuildCx::set_parent_data`]).
+    #[must_use]
     pub fn parent_data(&self, child: NodeId) -> ParentData {
         self.debug_child(child, "parent data");
         self.nest.entries[child.index() as usize].data
@@ -851,6 +866,7 @@ impl MeasureCx<'_> {
     /// # Panics
     ///
     /// In a debug build, when `child` is not the node's child.
+    #[must_use]
     pub fn committed(&self, child: NodeId) -> Option<Constraints> {
         self.debug_child(child, "committed constraints");
         self.nest.entries[child.index() as usize].committed
@@ -907,6 +923,7 @@ impl MeasureCx<'_> {
     /// # Panics
     ///
     /// In a debug build, when `child` is not the node's child.
+    #[must_use]
     pub fn baseline(&self, child: NodeId) -> Option<f32> {
         self.debug_child(child, "baseline");
         let entry = &self.nest.entries[child.index() as usize];
@@ -1181,6 +1198,7 @@ impl PlaceCx<'_> {
     update!();
 
     /// The node's committed size.
+    #[must_use]
     pub fn size(&self) -> Size {
         measure::rect_size(&self.rects[self.node.index() as usize])
     }
@@ -1190,6 +1208,7 @@ impl PlaceCx<'_> {
     /// # Panics
     ///
     /// When `child` is not the node's child.
+    #[must_use]
     pub fn child_size(&self, child: NodeId) -> Size {
         self.check_child(child, "read the size of");
         measure::rect_size(&self.rects[child.index() as usize])
@@ -1201,12 +1220,14 @@ impl PlaceCx<'_> {
     /// # Panics
     ///
     /// When `child` is not the node's child.
+    #[must_use]
     pub fn baseline(&self, child: NodeId) -> Option<f32> {
         self.check_child(child, "read the baseline of");
         self.entries[child.index() as usize].baseline
     }
 
     /// Device pixels per logical unit.
+    #[must_use]
     pub const fn scale(&self) -> f32 {
         self.scale
     }
@@ -1222,11 +1243,13 @@ impl PlaceCx<'_> {
     }
 
     /// The node's first child.
+    #[must_use]
     pub fn first_child(&self) -> Option<NodeId> {
         self.table.children(self.node)?.first()
     }
 
     /// The sibling after `child`.
+    #[must_use]
     pub fn next_sibling(&self, child: NodeId) -> Option<NodeId> {
         self.table.node(child)?.next_sibling()
     }
@@ -1339,6 +1362,7 @@ impl PaintCx<'_> {
 
     /// The node's committed size, in points: its local box is from the
     /// origin to this size.
+    #[must_use]
     pub const fn size(&self) -> Size {
         self.size
     }
@@ -1346,12 +1370,14 @@ impl PaintCx<'_> {
     /// Whether this call only re-checks the node's stored records against
     /// what it paints now (a test's `recheck_paint`): it must draw as it
     /// would, and change nothing.
+    #[must_use]
     pub const fn is_recheck(&self) -> bool {
         self.recheck
     }
 
     /// The node's row `k`, when it has that many: a segment root draws a
     /// group with it ([`Self::group`]).
+    #[must_use]
     pub fn row(&self, k: usize) -> Option<PropId> {
         self.own().get(k)
     }
@@ -1957,6 +1983,7 @@ impl PaintCx<'_> {
 
     /// Whether the node is measured. An unmeasured node's size is 0, and
     /// it draws no text.
+    #[must_use]
     pub const fn measured(&self) -> bool {
         self.committed().is_some()
     }
@@ -1970,6 +1997,7 @@ impl PaintCx<'_> {
     /// width only for a node whose last Measure run measured its text: a
     /// body that draws text it did not measure has no Paint mark when its
     /// width changes at an unchanged size.
+    #[must_use]
     pub fn text_width_px(&self) -> Option<u32> {
         self.committed()
             .and_then(|c| text_px(c.max.width, self.scale))
@@ -1981,6 +2009,7 @@ impl PaintCx<'_> {
     /// Pass `committed_max_width() - chrome_insets` to [`Self::text_str_within`]
     /// so Paint shapes at the exact same pixel width as
     /// [`MeasureCx::text_within`].
+    #[must_use]
     pub const fn committed_max_width(&self) -> f32 {
         match self.committed() {
             Some(c) => c.max.width,
@@ -2019,12 +2048,14 @@ pub struct PropsCx<'a> {
 
 impl PropsCx<'_> {
     /// The node's row `k`, when it has that many.
+    #[must_use]
     pub fn row(&self, k: usize) -> Option<PropId> {
         self.own.get(k)
     }
 
     /// The node's origin row, when it is a segment root: its group rows
     /// are parented to it.
+    #[must_use]
     pub const fn origin_row(&self) -> Option<PropId> {
         self.origin
     }
@@ -2035,17 +2066,20 @@ impl PropsCx<'_> {
     ///
     /// Animations always sample against this planned time, never
     /// `Instant::now()`.
+    #[must_use]
     pub const fn sample_time(&self) -> Option<Instant> {
         self.sample_time
     }
 
     /// Device scale factor for this window (used by spring settle thresholds
     /// `1.0 / scale`).
+    #[must_use]
     pub const fn scale(&self) -> f32 {
         self.scale
     }
 
     /// Current window [`MotionMode`].
+    #[must_use]
     pub const fn motion_mode(&self) -> MotionMode {
         self.motion_mode
     }
@@ -2054,6 +2088,7 @@ impl PropsCx<'_> {
     /// [`crate::anim::Spring`] registered on `(self.node(), channel)` at this
     /// frame's planned [`Self::sample_time`]. Returns `None` if no one-shot is
     /// registered on `channel`.
+    #[must_use]
     pub fn anim_value(&self, channel: u16) -> Option<f32> {
         self.anim?
             .sample(self.node, channel, self.scale)
@@ -2063,6 +2098,7 @@ impl PropsCx<'_> {
     /// Sample the velocity (in logical points/second) of the active one-shot
     /// animation registered on `(self.node(), channel)` at this frame's planned
     /// [`Self::sample_time`]. Tracks and settled springs return `0.0`.
+    #[must_use]
     pub fn anim_velocity(&self, channel: u16) -> Option<f32> {
         self.anim?
             .sample(self.node, channel, self.scale)
@@ -2072,6 +2108,7 @@ impl PropsCx<'_> {
     /// Whether the one-shot animation registered on `(self.node(), channel)`
     /// has settled at this frame's planned [`Self::sample_time`] (or no
     /// one-shot is registered on `channel`).
+    #[must_use]
     pub fn anim_settled(&self, channel: u16) -> bool {
         self.anim
             .is_none_or(|anim| anim.is_settled(self.node, channel, self.scale))
@@ -2082,6 +2119,7 @@ impl PropsCx<'_> {
     /// `(self.node(), channel)`, or `None` when paused (under
     /// [`MotionMode::Calm`]/[`MotionMode::Off`] or after the ambient idle
     /// timeout) so the body writes its rest state.
+    #[must_use]
     pub fn ambient_elapsed(&self, channel: u16) -> Option<Duration> {
         self.anim?.ambient_elapsed(self.node, channel)
     }
@@ -2127,11 +2165,13 @@ impl PropsCx<'_> {
     }
 
     /// Whether this frame writes everything.
+    #[must_use]
     pub const fn full(&self) -> bool {
         self.full
     }
 
     /// The node this call runs for.
+    #[must_use]
     pub const fn node(&self) -> NodeId {
         self.node
     }
@@ -2144,6 +2184,7 @@ pub struct SemanticsCx {
 
 impl SemanticsCx {
     /// The node this call runs for.
+    #[must_use]
     pub const fn node(&self) -> NodeId {
         self.node
     }

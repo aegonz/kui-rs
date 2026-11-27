@@ -80,22 +80,26 @@ impl RecordReserve {
     }
 
     /// The records' bytes, every kind together.
+    #[must_use]
     pub const fn record_bytes(self) -> u32 {
         self.record_bytes
     }
 
     /// How many runs of records.
+    #[must_use]
     pub const fn runs(self) -> u32 {
         self.runs
     }
 
     /// How many of the runs are of a kind whose extent paint gives
     /// (glyphs, series draws): each keeps its bounds beside its records.
+    #[must_use]
     pub const fn given_runs(self) -> u32 {
         self.given
     }
 
     /// How many of the records are glyphs.
+    #[must_use]
     pub const fn glyphs(self) -> u32 {
         self.glyphs
     }

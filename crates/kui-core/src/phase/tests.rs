@@ -394,7 +394,7 @@ struct MemoProps(Memo<u64>);
 
 impl Body for MemoProps {
     fn props(&mut self, rd: &Rd<'_, lane::Props>, _cx: &mut PropsCx<'_>) {
-        rd.memo(&self.0);
+        let _ = rd.memo(&self.0);
     }
 }
 

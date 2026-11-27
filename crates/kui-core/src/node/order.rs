@@ -105,11 +105,13 @@ impl NodeTable {
     }
 
     /// Whether a mount or a move waits for [`NodeTable::label_pending`].
+    #[must_use]
     pub fn labels_pending(&self) -> bool {
         !self.pending.is_empty()
     }
 
     /// What the table's labelling has done since it was made.
+    #[must_use]
     pub const fn order_stats(&self) -> OrderStats {
         self.order
     }

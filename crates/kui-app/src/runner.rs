@@ -98,9 +98,9 @@ pub struct WindowOptions {
     pub config: Config,
     /// The renderer's capacities, raised to hold `config`'s window: a
     /// segment a node, and a row each of its rows and origin rows
-    /// ([`crate::renderer_config`]). Its `clear` and `scale` are not read:
-    /// the background and the window's scale set them.
-    pub renderer: WindowConfig,
+    /// ([`crate::renderer_config`]). The renderer's clear colour is
+    /// `background`'s and its scale the window's, so neither is a field.
+    pub capacity: RendererCapacity,
     /// The colour the layer shows before the first frame and beside the
     /// last frame during a live resize, the renderer's clear colour, and
     /// what the composite shows where the retained target does not reach:
@@ -117,22 +117,127 @@ impl Default for WindowOptions {
             size: Size::new(800.0, 600.0),
             resizable: false,
             config: Config::default(),
-            renderer: WindowConfig::default(),
+            capacity: RendererCapacity::default(),
             background: Color::rgb(0, 0, 0),
         }
     }
 }
 
-/// Why [`run`] failed.
+/// The renderer's capacities a window opens with ([`WindowOptions::capacity`]).
+///
+/// They are kui-render's [`WindowConfig`] without its clear colour, which
+/// the window's background sets, its scale, which the window's display
+/// sets, and its first-use wait, which keeps kui-render's default. The
+/// fields are [`WindowConfig`]'s, documented there; the default is
+/// kui-render's.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RendererCapacity {
+    /// Quad records the quad slab retains at first.
+    pub max_quads: u32,
+    /// Line records the line slab retains at first.
+    pub max_lines: u32,
+    /// Glyph records the glyph slab retains at first.
+    pub max_glyphs: u32,
+    /// Records of each kind its transient region holds.
+    pub transient_records: u32,
+    /// Bytes of retained blocks the window may hold across kinds.
+    pub budget_bytes: u64,
+    /// Resolved rows.
+    pub max_rows: u32,
+    /// Segment indices the store reserves for.
+    pub max_segments: u32,
+    /// Runs the store reserves for.
+    pub max_runs: u32,
+    /// Freed blocks each kind can hold while a staged frame waits.
+    pub max_pending_frees: u32,
+    /// Bytes in each of the staging ring's three regions.
+    pub staging_region_bytes: u64,
+    /// Frames of pass timestamps kept; 0 turns them off.
+    pub gpu_timing_frames: u32,
+}
+
+impl Default for RendererCapacity {
+    fn default() -> Self {
+        // Named whole, so a field kui-render adds is a choice made here.
+        let WindowConfig {
+            max_quads,
+            max_lines,
+            max_glyphs,
+            transient_records,
+            budget_bytes,
+            max_rows,
+            max_segments,
+            max_runs,
+            max_pending_frees,
+            staging_region_bytes,
+            clear: _,
+            gpu_timing_frames,
+            scale: _,
+            first_use_wait: _,
+        } = WindowConfig::default();
+        Self {
+            max_quads,
+            max_lines,
+            max_glyphs,
+            transient_records,
+            budget_bytes,
+            max_rows,
+            max_segments,
+            max_runs,
+            max_pending_frees,
+            staging_region_bytes,
+            gpu_timing_frames,
+        }
+    }
+}
+
+impl RendererCapacity {
+    /// kui-render's config of these capacities, clearing to `clear`, at
+    /// kui-render's default scale and first-use wait (a window's drawing
+    /// sets its scale from its viewport).
+    fn window_config(self, clear: wgpu::Color) -> WindowConfig {
+        let Self {
+            max_quads,
+            max_lines,
+            max_glyphs,
+            transient_records,
+            budget_bytes,
+            max_rows,
+            max_segments,
+            max_runs,
+            max_pending_frees,
+            staging_region_bytes,
+            gpu_timing_frames,
+        } = self;
+        WindowConfig {
+            max_quads,
+            max_lines,
+            max_glyphs,
+            transient_records,
+            budget_bytes,
+            max_rows,
+            max_segments,
+            max_runs,
+            max_pending_frees,
+            staging_region_bytes,
+            clear,
+            gpu_timing_frames,
+            ..WindowConfig::default()
+        }
+    }
+}
+
+/// Why [`run`] failed. Each variant with a cause keeps it as its
+/// [`std::error::Error::source`].
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum RunError {
     /// The machine has no GPU device for the window.
     NoAdapter(NoAdapter),
-    /// winit made no event loop, or its loop failed.
-    EventLoop(String),
+    /// winit made no event loop, or its loop failed: winit's error.
+    EventLoop(Box<dyn std::error::Error + Send + Sync>),
     /// The window, its surface or its UI thread could not be made.
-    Open(String),
+    Open(OpenError),
     /// The window's UI thread panicked, and the window closed.
     Died,
 }
@@ -148,7 +253,48 @@ impl std::fmt::Display for RunError {
     }
 }
 
-impl std::error::Error for RunError {}
+impl std::error::Error for RunError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::NoAdapter(error) => Some(error),
+            Self::EventLoop(error) => Some(&**error),
+            Self::Open(error) => Some(error),
+            Self::Died => None,
+        }
+    }
+}
+
+/// What [`RunError::Open`] could not make. Each variant keeps its cause
+/// as its [`std::error::Error::source`].
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum OpenError {
+    /// winit made no window: winit's error.
+    Window(Box<dyn std::error::Error + Send + Sync>),
+    /// The window has no surface to present to: kui-host's error.
+    Surface(Box<dyn std::error::Error + Send + Sync>),
+    /// The window's UI thread did not start.
+    UiThread(std::io::Error),
+}
+
+impl std::fmt::Display for OpenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Window(error) => write!(f, "no window: {error}"),
+            Self::Surface(error) => write!(f, "no surface: {error}"),
+            Self::UiThread(error) => write!(f, "no UI thread: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for OpenError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Window(error) | Self::Surface(error) => Some(&**error),
+            Self::UiThread(error) => Some(error),
+        }
+    }
+}
 
 /// Open a window whose root is built by `root` and run it until it closes.
 ///
@@ -214,7 +360,7 @@ where
     }
     let event_loop = EventLoop::<Notice>::with_user_event()
         .build()
-        .map_err(|error| RunError::EventLoop(error.to_string()))?;
+        .map_err(|error| RunError::EventLoop(Box::new(error)))?;
     let mut app = App {
         proxy: event_loop.create_proxy(),
         options,
@@ -232,7 +378,7 @@ where
     };
     event_loop
         .run_app(&mut app)
-        .map_err(|error| RunError::EventLoop(error.to_string()))?;
+        .map_err(|error| RunError::EventLoop(Box::new(error)))?;
     app.result
 }
 
@@ -324,11 +470,7 @@ fn drawing_options(options: &WindowOptions) -> (SurfaceOptions, WindowConfig) {
         extra_usages: wgpu::TextureUsages::empty(),
         background: options.background,
     };
-    let config = WindowConfig {
-        clear: clear_colour(options.background),
-        ..renderer(options)
-    };
-    (surface, config)
+    (surface, renderer(options))
 }
 
 /// The geometry of a content `size` in device pixels at `scale`.
@@ -383,8 +525,7 @@ fn presentation(window: &Window) -> WindowPresentation {
 impl App {
     /// Make the window, its surface, channel and link, start its UI thread,
     /// and show it.
-    fn open(&mut self, event_loop: &ActiveEventLoop) -> Result<Open, String> {
-        let make = self.make.take().ok_or("the window opens once")?;
+    fn open(&self, event_loop: &ActiveEventLoop, make: MakeCore) -> Result<Open, OpenError> {
         let options = &self.options;
         let attributes = Window::default_attributes()
             .with_title(options.title.clone())
@@ -397,7 +538,7 @@ impl App {
         let window = Arc::new(
             event_loop
                 .create_window(attributes)
-                .map_err(|error| format!("no window: {error}"))?,
+                .map_err(|error| OpenError::Window(Box::new(error)))?,
         );
         let scale = window.scale_factor();
         // The renderer submits and polls through the device's maintain
@@ -422,7 +563,7 @@ impl App {
             surface_options,
             access,
         )
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| OpenError::Surface(Box::new(error)))?;
         let display_target = display_target(&window);
         let max_drawable_px = screen_max_drawable_px(&window, display_target);
         let display = display_target.map(|target| target.display);
@@ -492,7 +633,7 @@ impl App {
                     let _ = died.send_event(Notice::Died);
                 })),
             })
-            .map_err(|error| format!("no UI thread: {error}"))?;
+            .map_err(OpenError::UiThread)?;
         window.set_visible(true);
         window.focus_window();
         Ok(Open {
@@ -653,10 +794,14 @@ impl Open {
 
 impl ApplicationHandler<Notice> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.open.is_some() || self.make.is_none() {
+        if self.open.is_some() {
             return;
         }
-        match self.open(event_loop) {
+        // The window opens once: a later resume finds `make` taken.
+        let Some(make) = self.make.take() else {
+            return;
+        };
+        match self.open(event_loop, make) {
             Ok(open) => self.open = Some(open),
             Err(error) => {
                 self.result = Err(RunError::Open(error));
@@ -753,9 +898,13 @@ where
 }
 
 /// The renderer a window of `options` opens with: its capacities raised
-/// to hold its phases' nodes and rows.
+/// to hold its phases' nodes and rows, clearing to its background
+/// ([`clear_colour`]).
 fn renderer(options: &WindowOptions) -> WindowConfig {
-    renderer_config(&options.config, options.renderer)
+    let base = options
+        .capacity
+        .window_config(clear_colour(options.background));
+    renderer_config(&options.config, base)
 }
 
 #[cfg(test)]
@@ -807,9 +956,65 @@ mod tests {
         assert!(renderer.max_segments as usize >= config.nodes);
         assert!(renderer.max_rows as usize >= config.rows + config.nodes);
         assert!(
-            renderer.max_rows > options.renderer.max_rows,
+            renderer.max_rows > options.capacity.max_rows,
             "the defaults are raised"
         );
+    }
+
+    /// The capacities are kui-render's defaults, and a window's renderer
+    /// clears to its background whatever they are: no option names the
+    /// clear colour.
+    #[test]
+    fn the_capacities_are_kui_render_s_and_the_clear_is_the_background() {
+        let default = WindowConfig::default();
+        let config = RendererCapacity::default().window_config(default.clear);
+        assert_eq!(config, default, "kui-render's defaults, field for field");
+        let background = Color::rgb(30, 60, 90);
+        let options = WindowOptions {
+            background,
+            ..WindowOptions::default()
+        };
+        assert_eq!(renderer(&options).clear, clear_colour(background));
+        // The control: another background clears to another colour.
+        let other = WindowOptions {
+            background: Color::rgb(90, 60, 30),
+            ..WindowOptions::default()
+        };
+        assert_ne!(renderer(&other).clear, renderer(&options).clear);
+    }
+
+    /// Each error with a cause keeps it as its source, so a caller can
+    /// walk to winit's or the OS's error; only `Died` has none.
+    #[test]
+    fn run_errors_keep_their_sources() {
+        use std::error::Error as _;
+
+        let io = || std::io::Error::other("no thread");
+        let source = |error: &RunError| error.source().map(ToString::to_string);
+        let no_adapter = RunError::NoAdapter(NoAdapter::NotFound("none".to_owned()));
+        assert_eq!(source(&no_adapter), Some("NO GPU ADAPTER: none".to_owned()));
+        let event_loop = RunError::EventLoop(Box::new(io()));
+        assert_eq!(source(&event_loop), Some("no thread".to_owned()));
+        assert!(source(&RunError::Died).is_none(), "a panic has no source");
+        let not_vsynced = kui_host::graphics::SurfaceError::NotVsynced(None);
+        let surface_cause = not_vsynced.to_string();
+        for (open, cause) in [
+            (OpenError::Window(Box::new(io())), "no thread"),
+            (OpenError::Surface(Box::new(not_vsynced)), &*surface_cause),
+            (OpenError::UiThread(io()), "no thread"),
+        ] {
+            assert_eq!(
+                open.source().map(ToString::to_string).as_deref(),
+                Some(cause)
+            );
+            let run = RunError::Open(open);
+            let chained = run.source().and_then(std::error::Error::source);
+            assert_eq!(
+                chained.map(ToString::to_string).as_deref(),
+                Some(cause),
+                "{run}"
+            );
+        }
     }
 
     /// D4: a UI thread that ended in time has dropped its reference, so
@@ -932,9 +1137,9 @@ mod tests {
         let background = Color::rgb(30, 60, 90);
         let options = WindowOptions {
             background,
-            renderer: WindowConfig {
+            capacity: RendererCapacity {
                 max_quads: 1_234,
-                ..WindowConfig::default()
+                ..RendererCapacity::default()
             },
             ..WindowOptions::default()
         };
@@ -945,10 +1150,7 @@ mod tests {
         assert_eq!(renderer.clear, clear_colour(background));
         assert_eq!(renderer.max_quads, 1_234, "the capacities pass through");
         assert_eq!(
-            WindowConfig {
-                clear: options.renderer.clear,
-                ..renderer
-            },
+            renderer,
             super::renderer(&options),
             "raised to hold the window's phases (renderer_config)"
         );

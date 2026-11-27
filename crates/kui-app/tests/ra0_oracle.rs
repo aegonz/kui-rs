@@ -4,12 +4,12 @@
 //!   `Scroll` viewport's top and bottom edges against `kui_oracle` under
 //!   `OracleTolerance::EXACT` (`0/0/0`) at both `1x` and `2x`.
 //! - Verifies a 1:1 layout-and-widget mirror of `kui_reference::Reference`
-//!   (`Surface::deck`, `Surface::raised`, `Divider`, `CounterPanel`,
-//!   `FormPanel` with `GridLayout` + `TextField` + `Spacer`, and `ListPanel`
-//!   with `Scroll::new(st).chassis(Elevation::Bay)` + `1,000` keyed `ListRow`s)
-//!   against `kui_oracle` under `OracleTolerance::SDF_EDGES` (`0` interior
-//!   diff) at `1x` and `2x`, with `0` exterior pixel bleed outside the scroll
-//!   viewport.
+//!   on `kui::App`'s root (`AppRoot`'s deck, `Surface::raised`, `Divider`,
+//!   `CounterPanel`, `FormPanel` with `GridLayout` + `TextField` + `Spacer`,
+//!   and `ListPanel` with `Scroll::new(st).chassis(Elevation::Bay)` + `1,000`
+//!   keyed `ListRow`s) against `kui_oracle` under `OracleTolerance::SDF_EDGES`
+//!   (`0` interior diff) at `1x` and `2x`, with `0` exterior pixel bleed
+//!   outside the scroll viewport.
 //!   (`dependency_gate` isolates `kui-reference` from `kui-oracle` and Cargo
 //!   forbids a cyclic `kui-app -> kui-reference` dev-dependency, so `FullRa0Scene`
 //!   mirrors `kui_reference::Reference`'s exact structure, dimensions, gaps,
@@ -35,8 +35,8 @@ use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextStyle};
 use kui_theme_rubber::{DARK_TITANIUM, THEME};
 use kui_types::Color;
 use kui_widgets::{
-    Button, Component, Divider, Elevation, FieldState, GridLayout, Label, Scroll, ScrollState,
-    Spacer, Surface, Text, TextField, Token, Ui,
+    AppRoot, Button, Component, Divider, Elevation, FieldState, GridLayout, Label, Scroll,
+    ScrollState, Spacer, Surface, Text, TextField, Token, Ui,
 };
 
 const DECK: Color = DARK_TITANIUM.layer_background();
@@ -214,7 +214,7 @@ impl FullRa0Scene {
 impl Component for FullRa0Scene {
     fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
         let (form, scroll) = (self.form, self.scroll);
-        ui.surface(Surface::deck().padding(EdgeInsets::all(16.0)), |ui| {
+        ui.padding(EdgeInsets::all(16.0), |ui| {
             ui.column(Flex::column().gap(14.0).cross(Cross::Stretch), |ui| {
                 ui.add(Label::text("KUI Reference - M1", self.heading));
                 ui.add(Divider::horizontal());
@@ -464,7 +464,7 @@ fn assert_ra0_structural_parity(phases: &Phases, vp: [f32; 4]) {
         LIST_COUNT as usize + 8,
         "1:1 mirror label count must match RA0"
     );
-    // At 1280x800: deck padding 16 + left column 360 + row gap 16 + list panel
+    // At 1280x800: view padding 16 + left column 360 + row gap 16 + list panel
     // padding 14 = 406.0 pt left edge; width = 1280 - 406 - 14 - 16 = 844.0 pt.
     assert!(
         (vp[0] - 406.0).abs() <= 1.0 && ((vp[2] - vp[0]) - 844.0).abs() <= 1.0,
@@ -528,14 +528,17 @@ fn verify_full_scene_at_scale(scale: f32) {
         let scroll_st = lease.insert_state(ScrollState::new);
         (themes, form_st, scroll_st)
     };
-    let mut phases = unrooted.root(themes.root(FullRa0Scene {
-        form: form_st,
-        scroll: scroll_st,
-        heading,
-        body,
-        value,
-        caption,
-    }));
+    let mut phases = unrooted.root(AppRoot::new(
+        themes,
+        FullRa0Scene {
+            form: form_st,
+            scroll: scroll_st,
+            heading,
+            body,
+            value,
+            caption,
+        },
+    ));
 
     let mut rig = GpuRig::new(&lib, w_px, h_px, scale);
     let mut delta = FrameDelta::with_capacity(CAP);

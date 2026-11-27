@@ -198,6 +198,7 @@ impl Budget {
     };
 
     /// At most `events` events.
+    #[must_use]
     pub const fn events(events: usize) -> Self {
         Self {
             events,
@@ -207,6 +208,7 @@ impl Budget {
 
     /// Events until `deadline`, read every [`Self::CLOCK_EVERY`] events,
     /// so a drain applies at least that many.
+    #[must_use]
     pub const fn until(deadline: Instant) -> Self {
         Self {
             events: usize::MAX,
@@ -376,6 +378,7 @@ impl<T: Send> Inbox<T> {
     }
 
     /// The inbox's bit in its window's [`Changes`].
+    #[must_use]
     pub fn id(&self) -> CellId {
         self.mark.id()
     }

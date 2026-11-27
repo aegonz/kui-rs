@@ -276,6 +276,7 @@ impl<T: Send + Sync> Shared<T> {
     ///
     /// If this handle is another window's.
     #[cfg(not(all(test, loom)))]
+    #[must_use]
     pub fn get<'a>(&'a self, lease: &'a crate::phase::Lease<'_>) -> &'a T
     where
         T: 'static,
@@ -286,6 +287,7 @@ impl<T: Send + Sync> Shared<T> {
 
 impl<T> Shared<T> {
     /// The cell's bit in this handle's window's [`Changes`].
+    #[must_use]
     pub fn id(&self) -> CellId {
         self.at.id
     }

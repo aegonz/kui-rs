@@ -52,6 +52,7 @@ impl Elevation {
     pub const ALL: [Self; 4] = [Self::Deck, Self::Bay, Self::Raised, Self::Float];
 
     /// The feel [`Part`] this elevation draws from.
+    #[must_use]
     pub const fn part(self) -> Part {
         match self {
             Self::Deck => Part::Deck,

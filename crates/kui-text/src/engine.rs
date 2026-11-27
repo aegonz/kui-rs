@@ -72,8 +72,12 @@ const SCRATCH_MAX_TEXT: usize = 512;
 pub struct StyleId(u16);
 
 impl StyleId {
-    /// The id at `index` in a style table.
-    pub(crate) const fn at(index: u16) -> Self {
+    /// The id at `index` in a style table: the `index`th style a
+    /// [`DeclaredStyles`](crate::DeclaredStyles) declared, when no two of
+    /// them were equal. An index past an engine's table names no style of
+    /// that engine.
+    #[must_use]
+    pub const fn at(index: u16) -> Self {
         Self(index)
     }
 

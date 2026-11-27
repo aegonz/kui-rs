@@ -477,26 +477,31 @@ pub struct EventCx<'a> {
 
 impl<'a> EventCx<'a> {
     /// The node this call runs for.
+    #[must_use]
     pub const fn node(&self) -> NodeId {
         self.node
     }
 
     /// Its size in the last frame's layout.
+    #[must_use]
     pub const fn size(&self) -> Size {
         self.size
     }
 
     /// Its origin in the window, in the last frame's layout.
+    #[must_use]
     pub const fn origin(&self) -> Point {
         self.origin
     }
 
     /// The input's stamps.
+    #[must_use]
     pub const fn stamp(&self) -> Stamp {
         self.stamp
     }
 
     /// The dispatch's clock sample: the frame's.
+    #[must_use]
     pub const fn now(&self) -> Instant {
         self.now
     }
@@ -522,6 +527,7 @@ impl<'a> EventCx<'a> {
     /// In a debug build, when the node has props and they are not a `P`
     /// (a release build returns `None`), as [`super::Rd::props`] panics:
     /// a handler that names the wrong type would otherwise never fire.
+    #[must_use]
     pub fn props<P: 'static>(&self) -> Option<&'a P> {
         let props = self.props?;
         let typed = props.downcast_ref();
@@ -649,6 +655,7 @@ impl<'a> CursorCx<'a> {
     /// own coordinates, and no props: what the core passes a node no
     /// reconcile made. Public so a widget's tests can call its
     /// [`super::Body::cursor`] directly.
+    #[must_use]
     pub const fn new(size: Size, local: Point) -> Self {
         Self {
             size,
@@ -681,11 +688,13 @@ impl<'a> CursorCx<'a> {
     }
 
     /// The node's size, as last laid out.
+    #[must_use]
     pub const fn size(&self) -> Size {
         self.size
     }
 
     /// The pointer, in the node's own coordinates.
+    #[must_use]
     pub const fn local(&self) -> Point {
         self.local
     }
@@ -701,6 +710,7 @@ impl<'a> CursorCx<'a> {
     /// In a debug build, when the node has props and they are not a `P`
     /// (a release build returns `None`), as [`EventCx::props`] does: a
     /// query that names the wrong type would otherwise answer no cursor.
+    #[must_use]
     pub fn props<P: 'static>(&self) -> Option<&'a P> {
         let props = self.props?;
         let typed = props.downcast_ref();

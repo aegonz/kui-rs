@@ -6,8 +6,8 @@ use kui_core::layout::Size;
 use kui_core::node::{LaneBits, MountSpec, NodeId, NodeKind};
 use kui_core::phase::{BUILD, Body, BuildCx, Lease, MeasureCx, Rd, lane};
 
-use crate::Ui;
 use crate::look::{Look, Mute, WidgetProps};
+use crate::{Surface, Themes, Ui};
 
 /// A node the builder names, with this value its props.
 ///
@@ -212,5 +212,72 @@ impl<C: Component> Root<C> {
 impl<C: Component> Body for Root<C> {
     fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
         self.component.view(rd, &mut Ui::new(cx.kids(), self.look));
+    }
+}
+
+/// A window's root on its installed theme: the deck, the window's ground,
+/// under `C`'s view (`kui::App` makes one; an app does not).
+///
+/// Its Build names one deck [`Surface`] first, which draws the scheme's
+/// [`Token::Bg`](crate::Token::Bg) through the palette, then runs `C`'s
+/// view beside it. The deck alone is committed tight to the window, so it
+/// covers every pixel; the view's top nodes are laid out as under a
+/// [`Root`], loose in the window and stacked at its origin, over the deck.
+///
+/// The window's clear colour is fixed when it opens, so without the deck a
+/// scheme switch would leave the old background wherever no widget draws.
+/// The deck is a leaf whose props never change: a change the view reads
+/// re-runs this root's Build, which compares them once.
+pub struct AppRoot<C> {
+    component: C,
+    look: Look,
+}
+
+impl<C: Component> AppRoot<C> {
+    /// A root that shows `component` on the deck, under `themes`' root
+    /// scope ([`crate::Themes::look`]).
+    pub const fn new(themes: Themes, component: C) -> Self {
+        Self {
+            component,
+            look: themes.look(),
+        }
+    }
+
+    /// The component this root shows.
+    pub const fn component(&self) -> &C {
+        &self.component
+    }
+
+    /// The look its view starts from.
+    pub const fn look(&self) -> Look {
+        self.look
+    }
+}
+
+impl<C: Component> Body for AppRoot<C> {
+    fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+        let mut ui = Ui::new(cx.kids(), self.look);
+        ui.surface(Surface::deck(), |_| {});
+        self.component.view(rd, &mut ui);
+    }
+
+    /// The deck under the window's own constraints (tight to it), and every
+    /// other child loose, as the stack rule measures them.
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        let window = cx.constraints();
+        let loose = window.loosen();
+        let mut size = Size::ZERO;
+        let mut next = cx.first_child();
+        let mut under = window;
+        while let Some(child) = next {
+            next = cx.next_sibling(child);
+            let measured = cx.measure(child, under);
+            under = loose;
+            size = Size::new(
+                size.width.max(measured.width),
+                size.height.max(measured.height),
+            );
+        }
+        window.constrain(size)
     }
 }

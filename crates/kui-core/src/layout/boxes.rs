@@ -214,31 +214,37 @@ impl Default for SizedBox {
 
 impl SizedBox {
     /// From `min` to `max`.
+    #[must_use]
     pub const fn new(min: Size, max: Size) -> Self {
         Self { min, max }
     }
 
     /// Exactly `size`.
+    #[must_use]
     pub const fn fixed(size: Size) -> Self {
         Self::new(size, size)
     }
 
     /// Exactly `width` across, any height.
+    #[must_use]
     pub const fn width(width: f32) -> Self {
         Self::new(Size::new(width, 0.0), Size::new(width, f32::INFINITY))
     }
 
     /// Exactly `height` down, any width.
+    #[must_use]
     pub const fn height(height: f32) -> Self {
         Self::new(Size::new(0.0, height), Size::new(f32::INFINITY, height))
     }
 
     /// At least `min`.
+    #[must_use]
     pub const fn at_least(min: Size) -> Self {
         Self::new(min, Size::new(f32::INFINITY, f32::INFINITY))
     }
 
     /// At most `max`.
+    #[must_use]
     pub const fn at_most(max: Size) -> Self {
         Self::new(Size::ZERO, max)
     }

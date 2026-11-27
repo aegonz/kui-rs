@@ -1052,11 +1052,13 @@ impl Phases {
 
 impl Lease<'_> {
     /// Device pixels per logical unit (the window's current scale).
+    #[must_use]
     pub const fn scale(&self) -> f32 {
         self.phases.layout.scale
     }
 
     /// The window's text engine, when [`Config::text`] is set.
+    #[must_use]
     pub fn text(&self) -> Option<&TextEngine> {
         self.phases.text()
     }
@@ -1078,6 +1080,7 @@ impl MeasureCx<'_> {
 
 impl PaintCx<'_> {
     /// Device pixels per logical unit (the window's current scale).
+    #[must_use]
     pub const fn scale(&self) -> f32 {
         self.scale
     }

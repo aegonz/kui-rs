@@ -12,12 +12,14 @@
 
 use std::fmt;
 use std::ops::{BitOr, BitOrAssign, Deref};
+use std::sync::Arc;
 
 use kui_core::cells::Local;
 use kui_core::phase::{
-    CursorCx, EventCx, Lease, Marks, Rd, StateCx, StateId, Untracked, lane::Lane,
+    CursorCx, EventCx, Lease, Marks, Rd, StateCx, StateId, TextConfig, Untracked, lane::Lane,
 };
 use kui_records::Paint;
+use kui_text::{DeclaredStyles, FontLibrary, TextStyle};
 use kui_types::Color;
 
 use crate::feel::{FINISHES, Feel, Finish, Layout, PARTS, Part, Recipe, ScrollMetrics};
@@ -136,6 +138,7 @@ kui_core::state! {
 impl Scope {
     /// Part `part`'s recipe in finish `finish`, read in `rd`'s lane: a
     /// feel switch that changes it re-runs that lane.
+    #[must_use]
     pub fn recipe<'f, L: Lane>(
         &'f self,
         rd: &Rd<'f, L>,
@@ -149,17 +152,20 @@ impl Scope {
     /// Part `part`'s layout, read in `rd`'s lane (Measure): equal in value
     /// to the held feel's, not always the same static, since its cell
     /// keeps an equal layout ([`LayoutRef`]).
+    #[must_use]
     pub fn layout<'f, L: Lane>(&'f self, rd: &Rd<'f, L>, part: Part) -> &'static Layout {
         rd.local(&self.layouts[part as usize]).0
     }
 
     /// Scrollbar metrics for the held feel, read in `rd`'s lane: a feel switch
     /// that changes them re-runs that lane.
+    #[must_use]
     pub fn scroll_metrics<'f, L: Lane>(&'f self, rd: &Rd<'f, L>) -> ScrollMetrics {
         *rd.local(&self.scroll)
     }
 
     /// The feel it holds, read outside the phases.
+    #[must_use]
     pub fn feel(&self, lease: &Lease<'_>) -> &'static Feel {
         self.held_feel.get(lease)
     }
@@ -381,6 +387,7 @@ impl Look {
     /// [`Self::sealed`] look resolves directly with zero cell reads and zero
     /// edges.
     #[inline]
+    #[must_use]
     pub fn recipe<L: Lane>(self, rd: &Rd<'_, L>, part: Part, finish: Finish) -> &'static Recipe {
         match self.source {
             Source::Scope { id, .. } => rd.state(id).recipe(rd, part, finish),
@@ -393,6 +400,7 @@ impl Look {
     /// the held feel's for scope looks, or resolved directly with zero cell
     /// reads for [`Self::sealed`] looks.
     #[inline]
+    #[must_use]
     pub fn layout<L: Lane>(self, rd: &Rd<'_, L>, part: Part) -> &'static Layout {
         match self.source {
             Source::Scope { id, .. } => rd.state(id).layout(rd, part),
@@ -405,6 +413,7 @@ impl Look {
     /// feel switch that changes them re-runs that lane for scope looks, or
     /// resolves directly with zero cell reads for [`Self::sealed`] looks.
     #[inline]
+    #[must_use]
     pub fn scroll_metrics<L: Lane>(self, rd: &Rd<'_, L>) -> ScrollMetrics {
         match self.source {
             Source::Scope { id, .. } => rd.state(id).scroll_metrics(rd),
@@ -550,6 +559,7 @@ impl Look {
     }
 
     /// The block its chrome tokens resolve in.
+    #[must_use]
     pub const fn chrome(self) -> ChromeBlock {
         match self.source {
             Source::Bare { chrome, .. }
@@ -559,6 +569,7 @@ impl Look {
     }
 
     /// The block its accent tokens resolve in.
+    #[must_use]
     pub const fn accent(self) -> AccentBlock {
         match self.source {
             Source::Bare { accent, .. }
@@ -568,6 +579,7 @@ impl Look {
     }
 
     /// The palette slot `token` resolves to in this look's blocks.
+    #[must_use]
     pub const fn paint(self, token: Token) -> Paint {
         theme::paint(token, self.chrome(), self.accent())
     }
@@ -681,11 +693,34 @@ impl Theme {
     }
 
     /// The window's layer background, the scheme's [`Token::Bg`]: its
-    /// clear colour and the layer behind every segment. The app passes it
-    /// as kui-app's `WindowOptions::background` at startup, so the window
-    /// and the theme cannot drift apart.
+    /// clear colour and the layer behind every segment. `kui::App` passes
+    /// it as kui-app's `WindowOptions::background` at startup, so the
+    /// window and the theme cannot drift apart.
+    #[must_use]
     pub const fn layer_background(&self) -> Color {
         self.scheme.layer_background()
+    }
+
+    /// The window's text: `fonts`, and `styles` declared in order, so the
+    /// id of style `i` is `kui_text::StyleId::at(i)` (`kui::App::style_id`).
+    ///
+    /// # Panics
+    ///
+    /// When two of `styles` are equal: the later would take the earlier's
+    /// id, and every style after it would move.
+    #[must_use]
+    pub fn text_config(&self, fonts: Arc<FontLibrary>, styles: &[TextStyle]) -> TextConfig {
+        let mut declared = DeclaredStyles::new();
+        for (i, style) in styles.iter().enumerate() {
+            let id = declared.declare(style);
+            assert_eq!(
+                id.index(),
+                i,
+                "Theme::text_config: style {i} equals style {}: declare each style once",
+                id.index()
+            );
+        }
+        TextConfig::new(fonts, declared)
     }
 
     /// Install it in a window, once: write the chrome and accent blocks

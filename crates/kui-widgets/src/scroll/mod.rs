@@ -113,6 +113,7 @@ impl ScrollState {
     }
 
     /// The `Local<[f32; 2]>` cell holding the stored logical `[x, y]` offset.
+    #[must_use]
     pub const fn offset(&self) -> &Local<[f32; 2]> {
         &self.stored_offset
     }
@@ -123,6 +124,7 @@ impl ScrollState {
     /// After content or viewport shrinks, this retains the previously stored
     /// offset until the next wheel input or [`Self::set_offset`]. Use
     /// [`Self::shown_offset`] for the clamped offset currently drawn.
+    #[must_use]
     pub fn get_offset(lease: &Lease<'_>, state: StateId<Self>) -> [f32; 2] {
         lease
             .state(state)
@@ -131,6 +133,7 @@ impl ScrollState {
 
     /// Read the last placed [`ScrollExtent`] (content and viewport sizes in
     /// logical points) through `lease`.
+    #[must_use]
     pub fn extent(lease: &Lease<'_>, state: StateId<Self>) -> ScrollExtent {
         lease
             .state(state)
@@ -139,6 +142,7 @@ impl ScrollState {
 
     /// Read the clamped `[x, y]` logical scroll offset currently drawn for
     /// `axes`, clamping [`Self::get_offset`] to [`Self::extent`].
+    #[must_use]
     pub fn shown_offset(lease: &Lease<'_>, state: StateId<Self>, axes: ScrollAxes) -> [f32; 2] {
         let raw = Self::get_offset(lease, state);
         let max = max_offset(Self::extent(lease, state), axes);
@@ -172,11 +176,13 @@ pub enum ScrollAxes {
 
 impl ScrollAxes {
     /// Whether horizontal scrolling is enabled.
+    #[must_use]
     pub const fn scrolls_x(self) -> bool {
         matches!(self, Self::Horizontal | Self::Both)
     }
 
     /// Whether vertical scrolling is enabled.
+    #[must_use]
     pub const fn scrolls_y(self) -> bool {
         matches!(self, Self::Vertical | Self::Both)
     }

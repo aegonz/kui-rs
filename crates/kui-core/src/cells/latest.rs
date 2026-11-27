@@ -311,6 +311,7 @@ impl<T: Words> Latest<T> {
     }
 
     /// The cell's bit in this handle's window's [`Changes`].
+    #[must_use]
     pub fn id(&self) -> CellId {
         self.at.id
     }
@@ -328,6 +329,7 @@ impl<T: Words> Latest<T> {
     ///
     /// If this handle is another window's.
     #[cfg(not(all(test, loom)))]
+    #[must_use]
     pub fn get(&self, lease: &crate::phase::Lease<'_>) -> T {
         lease.rows().latest(self)
     }
