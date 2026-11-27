@@ -2179,7 +2179,7 @@ impl Phases {
             anim.prepare_props(sample_time, |node| dirty(table, work, node, PROPS));
         }
         let ran = self.lanes(PROPS..=PROPS, full, delta);
-        {
+        if self.tree.anim.has_palette_fades() {
             let Tree { anim, paint, .. } = &mut self.tree;
             anim.step_palette_fades(sample_time, paint);
         }
