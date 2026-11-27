@@ -8,10 +8,10 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use kui_app::testing::{CompositeHarness, Env, Harness};
+use kui_app::testing::{CompositeHarness, Env, Harness, Step};
 use kui_app::{RESYNC_ASKS, Viewport};
 use kui_core::anim::{Activity, Curve, LoopSpec, LoopWave, PerceptualQuantum};
-use kui_core::node::{MountSpec, NodeId, NodeKind, SegmentSpec};
+use kui_core::node::{MountSpec, NodeFlags, NodeId, NodeKind, SegmentSpec};
 use kui_core::phase::{Body, Config, PROPS, PropsCx, Rd, lane};
 use kui_core::slots::At;
 use kui_host::event::WindowEvent;
@@ -264,7 +264,7 @@ fn a_palette_fade_writes_a_step_every_refresh_and_ends_on_its_target() {
 /// value at its frame's planned time, and builds no frame that shows nothing
 /// (a wake a lead before its step, between two refreshes, would build one
 /// that presents a refresh early); a fast one presents every refresh; Low
-/// Power Mode changes neither (N2); a cancelled loop leaves the window idle.
+/// Power Mode changes neither; a cancelled loop leaves the window idle.
 #[test]
 fn a_slow_loop_presents_its_steps_only_and_a_fast_one_every_refresh() {
     for low_power in [false, true] {
@@ -320,7 +320,7 @@ fn a_slow_loop_presents_its_steps_only_and_a_fast_one_every_refresh() {
 }
 
 /// A frame drawn for something else (another node's ease, every refresh)
-/// shows the loop's full-rate value at that frame's planned time (`N7`): the
+/// shows the loop's full-rate value at that frame's planned time: the
 /// loop steps with the frames drawn anyway, never on a cadence of its own.
 #[test]
 fn a_loop_shows_its_full_rate_value_on_every_frame_drawn_anyway() {
@@ -352,7 +352,7 @@ fn a_loop_shows_its_full_rate_value_on_every_frame_drawn_anyway() {
     }
 }
 
-/// `N3`: a wake reads no device flag. Only a built frame reads the lost flag,
+/// A wake reads no device flag. Only a built frame reads the lost flag,
 /// once; the loop's wakes read the flag the frame kept.
 #[test]
 fn only_a_built_frame_reads_the_devices_lost_flag() {
@@ -378,25 +378,72 @@ fn only_a_built_frame_reads_the_devices_lost_flag() {
     );
 }
 
-/// Past its resync asks a window stops asking, a live loop or not: its
-/// frames would each overflow again.
+/// Past its resync asks a window stops asking, a live loop or not, a
+/// stepped loop or an opaque one (due at every frame): its frames would
+/// each overflow again.
 #[test]
 fn a_window_past_its_resync_asks_stops_asking_with_a_loop_live() {
+    for opaque in [false, true] {
+        let (mut harness, nodes) = probes(small(Env::PANEL).with_pixels(), 1);
+        let node = nodes[0];
+        let t0 = harness.now();
+        harness.edit(|lease| {
+            let live = if opaque {
+                lease.register_ambient(node, LOOP, t0)
+            } else {
+                lease.register_loop(node, LOOP, t0, fast_loop())
+            };
+            assert!(live);
+        });
+        let _ = harness.steps(2);
+        harness.core_mut().ask_full();
+        harness.core_mut().plant_overflows(u32::MAX);
+        let capped = harness.steps(12);
+        assert_eq!(
+            capped.builds,
+            1 + u64::from(RESYNC_ASKS),
+            "opaque {opaque}: the asks end after {RESYNC_ASKS}: {capped:?}"
+        );
+        let after = harness.steps(12);
+        assert_eq!(
+            (after.builds, after.frames),
+            (0, 0),
+            "opaque {opaque}: past the cap"
+        );
+    }
+}
+
+/// Past its resync asks a window asks for no frame, a loop live or not, but
+/// the input's next deadline still wakes it: a press held under a
+/// `GESTURES` node keeps its long press's deadline armed.
+#[test]
+fn past_its_resync_asks_a_held_press_keeps_its_long_press_deadline() {
     let (mut harness, nodes) = probes(small(Env::PANEL).with_pixels(), 1);
-    let node = nodes[0];
+    let (root, node) = (harness.root(), nodes[0]);
     let t0 = harness.now();
-    harness.edit(|lease| assert!(lease.register_loop(node, LOOP, t0, fast_loop())));
+    harness.edit(|lease| {
+        lease
+            .set_flags(root, NodeFlags::POINTER | NodeFlags::GESTURES)
+            .expect("the root's flags");
+        assert!(lease.register_loop(node, LOOP, t0, fast_loop()));
+    });
     let _ = harness.steps(2);
     harness.core_mut().ask_full();
     harness.core_mut().plant_overflows(u32::MAX);
     let capped = harness.steps(12);
+    assert_eq!(capped.builds, 1 + u64::from(RESYNC_ASKS), "{capped:?}");
+    harness.pointer_button(true, 10.0, 10.0);
+    let _ = harness.steps(2);
+    let deadline = harness
+        .core()
+        .phases()
+        .next_deadline()
+        .expect("the long press's timer");
     assert_eq!(
-        capped.builds,
-        1 + u64::from(RESYNC_ASKS),
-        "the asks end after {RESYNC_ASKS}: {capped:?}"
+        harness.armed(),
+        Some(deadline),
+        "the long press's deadline stays armed"
     );
-    let after = harness.steps(12);
-    assert_eq!((after.builds, after.frames), (0, 0));
 }
 
 fn ring(life_ms: u16) -> EmitterRec {
@@ -528,8 +575,32 @@ fn a_band_one_shot_plays_every_refresh_is_fenced_and_leaves_nothing_behind() {
     assert_eq!(upload.unnoted_band_waits, 0, "every composite was noted");
 }
 
+/// Input between a slow band loop's steps builds frames that present
+/// nothing: the band draws on an empty delta only when its emitter is due,
+/// so the moves add no present to the loop's own steps.
+#[test]
+fn clean_input_frames_between_a_slow_band_loops_steps_present_nothing() {
+    let mut harness = band_window();
+    let root = harness.root();
+    harness.edit(|lease| assert!(lease.band().play(root, 0, slow_ring())));
+    let alone = harness.steps(120);
+    let mut moved = Step::default();
+    for tick in 0..120_u8 {
+        harness.pointer_move(8.0 + f32::from(tick % 4), 8.0);
+        moved.add(harness.step());
+    }
+    assert!(
+        moved.builds > moved.frames + 60,
+        "the moves build frames: {moved:?}"
+    );
+    assert!(
+        moved.frames <= alone.frames + 1,
+        "only the loop's steps present: {moved:?}, alone {alone:?}"
+    );
+}
+
 /// A slow band loop presents its few perceptible steps, a fast one every
-/// refresh. A covered window stops it whole (`N4`): its core knows the
+/// refresh. A covered window stops it whole: its core knows the
 /// cover, refuses a band one-shot and builds nothing; uncovered, the loop
 /// plays again from the first refresh.
 #[test]

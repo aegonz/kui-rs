@@ -1,5 +1,5 @@
 //! The OS appearance through a kui-core window (`F-219`): the motion cap
-//! Reduce Motion sets and Low Power Mode does not (owner ruling N2), the cap
+//! Reduce Motion sets and Low Power Mode does not, the cap
 //! held through setup and the lease, the app's appearance and colour-scheme
 //! handlers, and the background a handler changes.
 
@@ -20,7 +20,7 @@ fn preferences(reduce_motion: bool, low_power: bool) -> WindowEvent {
     }
 }
 
-/// N2: only Reduce Motion caps motion, at `Off`. Low Power Mode is the same
+/// Only Reduce Motion caps motion, at `Off`. Low Power Mode is the same
 /// rule as mains power: the window keeps `Full`, at open and on a change.
 #[test]
 fn reduce_motion_caps_motion_off_and_low_power_mode_caps_nothing() {
@@ -50,6 +50,15 @@ fn reduce_motion_caps_motion_off_and_low_power_mode_caps_nothing() {
         "Low Power Mode alone caps nothing"
     );
     assert!(!harness.activity().reduce_motion && harness.activity().low_power);
+
+    let _ = harness.steps(3);
+    harness.send(preferences(false, false));
+    let idle = harness.steps(3);
+    assert_eq!(
+        idle.builds, 0,
+        "a Low Power change alone builds nothing: {idle:?}"
+    );
+    assert!(!harness.activity().low_power, "the loop has the flag");
 
     let reduced = Harness::new(Env::PANEL.with_reduce_motion(true), ());
     assert_eq!(reduced.core().motion_mode(), MotionMode::Off);
@@ -141,12 +150,13 @@ fn appearance_handlers_compose_and_a_scheme_handler_changes_the_background() {
 
     log.lock().expect("log").clear();
     harness.send(preferences(false, true));
-    harness.step();
+    let step = harness.step();
     assert_eq!(
         *log.lock().expect("log"),
         ["first Light true", "second false"],
         "a power change runs no scheme handler"
     );
+    assert_eq!(step.builds, 0, "handlers that write nothing build nothing");
 
     log.lock().expect("log").clear();
     let builds = harness.core().builds();

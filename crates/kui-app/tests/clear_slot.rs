@@ -2,8 +2,9 @@
 //! writes the slot repaints the window in the new colour and gives the
 //! native window and the surface's layer the same colour once; a write to
 //! another slot, or of the colour held, changes nothing; a palette fade
-//! through the slot moves the background with it; and a window with no
-//! clear slot keeps its background.
+//! through the slot moves the clear colour with it and gives the host its
+//! target once, when it ends; and a window with no clear slot keeps its
+//! background.
 
 use std::time::Duration;
 
@@ -98,7 +99,7 @@ fn a_write_to_the_clear_slot_repaints_and_sets_the_background_once() {
 }
 
 #[test]
-fn a_palette_fade_through_the_clear_slot_moves_the_background_with_it() {
+fn a_palette_fade_through_the_clear_slot_moves_the_clear_and_sets_the_background_at_its_end() {
     let mut harness = window(true);
     let layers = harness.surface_backgrounds().len();
     harness.edit(|lease| {
@@ -111,17 +112,31 @@ fn a_palette_fade_through_the_clear_slot_moves_the_background_with_it() {
             )
             .expect("the slot is in range");
     });
-    let step = harness.steps(16);
-    let moved = harness.surface_backgrounds().len() - layers;
+    let mid = harness.steps(4);
+    assert_eq!(mid.frames, 4, "a frame a refresh while the fade moves");
+    let pixel = first_pixel(&harness);
     assert!(
-        moved >= 10,
-        "a step of the fade a refresh moves the background ({moved} of {} frames)",
-        step.frames
+        pixel != DARK && pixel != LIGHT,
+        "the clear colour moves with the fade: {pixel:?}"
     );
+    assert_eq!(
+        (
+            harness.core().background(),
+            harness.surface_backgrounds().len()
+        ),
+        (Some(DARK), layers),
+        "the host's background waits for the fade's end"
+    );
+    let _ = harness.steps(16);
     assert_eq!(
         harness.core().background(),
         Some(LIGHT),
         "it ends on the target"
+    );
+    assert_eq!(
+        &harness.surface_backgrounds()[layers..],
+        &[LIGHT],
+        "the layer once, with the target colour, after the fade"
     );
     assert_eq!(first_pixel(&harness), LIGHT);
     let idle = harness.steps(4);

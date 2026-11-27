@@ -56,7 +56,7 @@ use std::time::{Duration, Instant};
 use kui_core::phase::{Body, Config};
 use kui_frame::link_thread::LinkThread;
 use kui_host::app::event_clock::EventClock;
-use kui_host::app::host_calls::{HostCallCell, HostCallSink, make_owed_host_calls};
+use kui_host::app::host_calls::{HostCallCell, HostCallSink, HostCallTarget, make_owed_host_calls};
 use kui_host::app::translate::InputTranslator;
 use kui_host::app::ui_thread::{UI_THREAD_EXIT_TIMEOUT, UiThread, UiThreadExit, UiThreadHandle};
 use kui_host::app::vsync_select::window_vsync_source;
@@ -553,7 +553,7 @@ fn presentation(window: &Window) -> WindowPresentation {
 
 /// Build the window surface's [`DeviceAccess`] on [`DeviceShared`]'s
 /// device-wide maintain lock: a submit returns its [`wgpu::SubmissionIndex`]
-/// (R4 ask 3, `S1`), which the window notes as its band submission, and a
+/// (F-89), which the window notes as its band submission, and a
 /// configure waits out the other windows' submits.
 fn device_access(shared: &Arc<DeviceShared>) -> DeviceAccess {
     let (submit_on, configure_on) = (Arc::clone(shared), Arc::clone(shared));
@@ -590,7 +590,7 @@ impl App {
         // configure.
         let access = device_access(&self.shared);
         let (surface_options, renderer) = drawing_options(options);
-        let surface = WindowSurface::new(
+        let mut surface = WindowSurface::new(
             &self.instance,
             &self.adapter,
             self.shared.device(),
@@ -630,6 +630,12 @@ impl App {
             .with_max_drawable_px(max_drawable_px)
             .with_background(options.background)
             .with_host_calls(Arc::clone(&calls));
+        // A background setup chose (the OS scheme's, say) is painted before
+        // the window shows, so it never shows its options' colour first.
+        if let Some(color) = core.take_setup_background() {
+            let _ = surface.set_background(color);
+            HostCallTarget::set_background(&*window, color);
+        }
         if let Some(report) = core.phases().prewarm_report() {
             tracing::info!(
                 styles = report.styles.len(),
@@ -1454,7 +1460,7 @@ mod tests {
         assert_eq!(records[0].outcome, FrameOutcome::Submitted);
     }
 
-    /// R4 ask 3 (`S1`): the window's [`DeviceAccess`] submits through
+    /// The window's [`DeviceAccess`] submits through
     /// [`DeviceShared`] under its maintain lock and returns each submit's
     /// own, waitable [`wgpu::SubmissionIndex`]. Needs a device, not a window.
     #[test]

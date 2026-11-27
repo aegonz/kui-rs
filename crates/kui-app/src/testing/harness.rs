@@ -183,7 +183,8 @@ pub struct Step {
     /// Frames the window built.
     pub builds: u64,
     /// Builds with no retained pass: nothing new was drawn. One presents
-    /// only for an owed repaint ([`CoreWindow::clean`]).
+    /// only for an owed repaint or a band emitter's step
+    /// ([`CoreWindow::clean`]).
     pub clean: u64,
     /// The work the builds counted.
     pub visits: Visits,
@@ -208,6 +209,8 @@ impl Step {
 pub struct Harness {
     driver: HeadlessLoop<CoreWindow>,
     env: Env,
+    /// The background the window opened on ([`Self::opened_on`]).
+    opened_on: Option<Color>,
     /// The device's raster worker, once started ([`Self::start_glyphs`]):
     /// stopped and joined after the window drops.
     glyphs: Option<GlyphWorker>,
@@ -346,6 +349,7 @@ impl Harness {
         });
         #[cfg(feature = "metrics")]
         let mut attached_timings = None;
+        let mut opened_on = env.background;
         let driver = HeadlessLoop::with_core(env.period, |wake| {
             let mut drawing = drawing;
             if let Some(drawing) = &mut drawing {
@@ -365,6 +369,10 @@ impl Harness {
             .with_max_drawable_px(env.max_drawable_px);
             if let Some(bg) = env.background {
                 core = core.with_background(bg);
+            }
+            // The runner paints it before the window shows.
+            if let Some(color) = core.take_setup_background() {
+                opened_on = Some(color);
             }
             if let Some(tap) = tap {
                 core.tap(tap);
@@ -392,6 +400,7 @@ impl Harness {
         let mut harness = Self {
             driver,
             env,
+            opened_on,
             glyphs: None,
             #[cfg(feature = "metrics")]
             timings,
@@ -878,6 +887,13 @@ impl Harness {
         self.driver.activity()
     }
 
+    /// The background the window opened on, before its first frame: the
+    /// one setup chose ([`SetupCx::set_background`]), which the runner
+    /// paints before the window shows, else the env's.
+    pub const fn opened_on(&self) -> Option<Color> {
+        self.opened_on
+    }
+
     /// The counts a step reads, so far.
     fn counts(&self) -> Step {
         let core = self.core();
@@ -1249,13 +1265,17 @@ impl CompositeHarness {
         if let Some(bg) = env.background {
             core = core.with_background(bg);
         }
-        let presenter = OffscreenSurface::new(
+        let mut presenter = OffscreenSurface::new(
             shared,
             Arc::clone(&clock),
             env.period,
             env.viewport.width,
             env.viewport.height,
         );
+        // The runner paints it before the window shows.
+        if let Some(color) = core.take_setup_background() {
+            presenter.set_background(color);
+        }
         let window_loop = WindowLoop::with_clock(
             WindowLoopParts {
                 core,
