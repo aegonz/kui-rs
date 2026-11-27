@@ -75,10 +75,24 @@
 //!
 //! Exit status: `0` on PASS, `1` on FAIL, `2` on INVALID or if the window
 //! failed to open.
+//!
+//! ## The WT2 showcase (`--showcase`)
+//!
+//! ```text
+//! cargo run -p kui-proofs --release --bin theme_switch -- --showcase
+//! ```
+//!
+//! opens the dual-theme showcase instead (`showcase.rs`): Soft Rubber
+//! following macOS Light and Dark, CNC Trough's schemes, feel and palettes,
+//! and a drifting feel, to see an ease (hover a key), a palette fade
+//! (click a scheme or a palette) and an ambient drift (click `Drift`). It
+//! runs until its window is closed and judges nothing.
 
 #[allow(dead_code)]
 #[path = "../board.rs"]
 mod board;
+#[path = "../showcase.rs"]
+mod showcase;
 
 use board::KEYS;
 use kui_counters::alloc::Counting;
@@ -96,6 +110,32 @@ const MEASURED: usize = 40;
 const PASS: u8 = 0;
 const FAIL: u8 = 1;
 const INVALID: u8 = 2;
+
+/// What the binary runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    /// The self-driving 1,000-key feel-switch proof (no arguments).
+    Proof,
+    /// The interactive WT2 showcase (`--showcase`).
+    Showcase,
+    /// The usage (`-h`, `--help`).
+    Help,
+}
+
+const USAGE: &str = "usage: theme_switch [--showcase | --help]";
+
+/// The mode `args` ask for, or the argument it does not know.
+fn parse_mode<'a>(args: impl IntoIterator<Item = &'a str>) -> Result<Mode, String> {
+    let mut mode = Mode::Proof;
+    for arg in args {
+        match arg {
+            "--showcase" => mode = Mode::Showcase,
+            "-h" | "--help" => return Ok(Mode::Help),
+            other => return Err(format!("unknown argument: {other}")),
+        }
+    }
+    Ok(mode)
+}
 
 /// One measured switch frame's timing, visits, and UI-thread allocations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -393,7 +433,23 @@ fn judge(outcome: &Outcome) -> u8 {
 
 #[cfg(target_os = "macos")]
 fn main() -> std::process::ExitCode {
-    proof::main()
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match parse_mode(args.iter().map(String::as_str)) {
+        Ok(Mode::Proof) => proof::main(),
+        Ok(Mode::Showcase) => proof::run_showcase(),
+        Ok(Mode::Help) => {
+            println!("{USAGE}");
+            println!("  (none)      the self-driving 1,000-key feel-switch window proof");
+            println!(
+                "  --showcase  the interactive dual-theme showcase (Soft Rubber and CNC Trough)"
+            );
+            std::process::ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("theme_switch: {error}\n{USAGE}");
+            std::process::ExitCode::from(INVALID)
+        }
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -1229,6 +1285,20 @@ mod proof {
         debug_assert!(code == PASS || code == FAIL || code == INVALID);
         ExitCode::from(code)
     }
+
+    /// Open the WT2 showcase and run it until its window closes.
+    pub fn run_showcase() -> ExitCode {
+        let fonts = Arc::new(
+            kui_text::FontLibraryBuilder::default()
+                .system_fonts(kui_text::SystemFonts::Curated)
+                .build(),
+        );
+        if let Err(error) = run(super::showcase::options(fonts), super::showcase::root) {
+            eprintln!("theme_switch --showcase: {error}");
+            return ExitCode::from(INVALID);
+        }
+        ExitCode::SUCCESS
+    }
 }
 
 #[cfg(test)]
@@ -1458,5 +1528,73 @@ mod tests {
         let mut incomplete = passing_outcome();
         incomplete.samples.pop();
         assert_eq!(judge(&incomplete), INVALID);
+    }
+
+    #[test]
+    fn no_argument_is_the_proof_and_showcase_or_help_pick_the_others() {
+        assert_eq!(parse_mode([]), Ok(Mode::Proof));
+        assert_eq!(parse_mode(["--showcase"]), Ok(Mode::Showcase));
+        assert_eq!(parse_mode(["--help"]), Ok(Mode::Help));
+        assert_eq!(parse_mode(["-h"]), Ok(Mode::Help));
+        assert!(parse_mode(["--showcase", "--other"]).is_err());
+    }
+
+    /// The showcase's keys switch what they name, and its drift feel
+    /// drifts the window's Primary keys at rest and not the sealed strip's.
+    #[test]
+    fn the_showcase_switches_its_theme_and_drifts_under_its_drift_feel_alone() {
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        use kui_core::phase::Phases;
+        use kui_records::{DeltaCapacity, FrameDelta, PresentTime};
+        use kui_text::FontLibraryBuilder;
+        use kui_theme_trough::{CERAMIC_FIELD, TROUGH};
+        use showcase::{Catalog, Showcase, config};
+
+        const TICK_NS: u64 = 8_333_333;
+        let fonts = Arc::new(FontLibraryBuilder::default().build());
+        let mut unrooted = Phases::unrooted(config(fonts), || {}, |_| {});
+        unrooted.set_viewport(1_640, 1_240, 2.0);
+        let catalog = Catalog::install(&mut unrooted.lease());
+        let mut phases = unrooted.root(catalog.themes.root(Showcase { catalog }));
+        let mut delta = FrameDelta::with_capacity(DeltaCapacity::STARTING);
+        let t0 = Instant::now();
+        let mut tick = 0;
+        let mut frame = |phases: &mut Phases| {
+            delta.target = PresentTime {
+                host_ns: 1_000_000_000 + tick * TICK_NS,
+            };
+            phases.frame_sampled(
+                tick == 0,
+                t0 + Duration::from_nanos(tick * TICK_NS),
+                &mut delta,
+            );
+            delta.reset();
+            tick += 1;
+            phases.lease().band().stats().live_emitters
+        };
+        assert_eq!(frame(&mut phases), 0, "Soft Rubber drifts nothing");
+        let themes = catalog.themes;
+        assert!(themes.set_feel(&mut phases.lease(), catalog.drift));
+        assert_eq!(
+            frame(&mut phases),
+            2,
+            "the finishes' and the pair's Primary keys drift; the sealed strip's does not"
+        );
+        assert!(themes.set_feel(&mut phases.lease(), catalog.trough));
+        assert_eq!(frame(&mut phases), 0, "CNC Trough drifts nothing");
+
+        assert!(themes.set_scheme(&mut phases.lease(), catalog.light));
+        assert_eq!(
+            themes.layer_background(&phases.lease()),
+            CERAMIC_FIELD.layer_background()
+        );
+        for palette in catalog.palettes {
+            let _ = themes.set_palette(&mut phases.lease(), palette);
+            assert_eq!(themes.palette(&phases.lease()), palette);
+        }
+        assert!(catalog.sealed.is_sealed());
+        assert_eq!(catalog.sealed, kui_widgets::Look::sealed(&TROUGH));
     }
 }

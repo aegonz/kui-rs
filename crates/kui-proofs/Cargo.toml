@@ -22,8 +22,11 @@ kui-core.workspace = true
 kui-counters.workspace = true
 kui-frame.workspace = true
 kui-host.workspace = true
+kui-records.workspace = true
 kui-render.workspace = true
+kui-text.workspace = true
 kui-theme-rubber.workspace = true
+kui-theme-trough.workspace = true
 kui-types.workspace = true
 kui-widgets.workspace = true
 
