@@ -15,7 +15,7 @@ use super::SceneGrid;
 use super::quads::{self, Phase, SCALE, TARGET};
 
 /// Cards in the neumorphic grid (25 rows × 40 columns = 1,000 cards).
-const CARDS: usize = 1_000;
+pub(super) const CARDS: usize = 1_000;
 /// Columns per row.
 const COLS: usize = 40;
 /// Rows.
@@ -24,7 +24,7 @@ const ROWS: usize = CARDS / COLS;
 /// shadows (blurred shadow + `sigma == 0` bevel catchlight).
 const QUADS_PER_CARD: usize = 5;
 /// Cards rewritten per `tick` frame.
-const REWRITES: usize = 100;
+pub(super) const REWRITES: usize = 100;
 
 /// 1,000 full-fidelity neumorphic cards in 1,000 segments (`5,000` quads).
 pub struct NeumorphicGrid {
@@ -32,25 +32,34 @@ pub struct NeumorphicGrid {
     frame: u64,
 }
 
+/// The 1,000 cards' rects (in points, row-major), sized to [`TARGET`] at
+/// [`SCALE`]: the grid the neumorphic scenes share.
+pub(super) fn card_rects() -> Vec<[f32; 4]> {
+    let w = TARGET.0 as f32 / SCALE;
+    let h = TARGET.1 as f32 / SCALE;
+    let pad = 12.0;
+    let gap = 6.0;
+    let cell_w = ((w - 2.0 * pad - gap * (COLS - 1) as f32) / COLS as f32).max(16.0);
+    let cell_h = ((h - 2.0 * pad - gap * (ROWS - 1) as f32) / ROWS as f32).max(16.0);
+    let mut rects = Vec::with_capacity(CARDS);
+    for r in 0..ROWS {
+        for c in 0..COLS {
+            let x0 = pad + c as f32 * (cell_w + gap);
+            let y0 = pad + r as f32 * (cell_h + gap);
+            rects.push([x0, y0, x0 + cell_w, y0 + cell_h]);
+        }
+    }
+    rects
+}
+
 impl NeumorphicGrid {
     /// The 1,000-card grid sized to [`TARGET`] at [`SCALE`].
     #[must_use]
     pub fn new() -> Self {
-        let w = TARGET.0 as f32 / SCALE;
-        let h = TARGET.1 as f32 / SCALE;
-        let pad = 12.0;
-        let gap = 6.0;
-        let cell_w = ((w - 2.0 * pad - gap * (COLS - 1) as f32) / COLS as f32).max(16.0);
-        let cell_h = ((h - 2.0 * pad - gap * (ROWS - 1) as f32) / ROWS as f32).max(16.0);
-        let mut rects = Vec::with_capacity(CARDS);
-        for r in 0..ROWS {
-            for c in 0..COLS {
-                let x0 = pad + c as f32 * (cell_w + gap);
-                let y0 = pad + r as f32 * (cell_h + gap);
-                rects.push([x0, y0, x0 + cell_w, y0 + cell_h]);
-            }
+        Self {
+            rects: card_rects(),
+            frame: 0,
         }
-        Self { rects, frame: 0 }
     }
 
     fn card_quads(&self, idx: usize, pressed: bool) -> [QuadRec; QUADS_PER_CARD] {

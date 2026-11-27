@@ -18,6 +18,7 @@ pub mod glyphs;
 pub mod lines;
 pub mod list;
 pub mod neumorphic;
+pub mod neumorphic_keys;
 pub mod quads;
 pub mod quads_timed;
 pub mod rows;
@@ -31,7 +32,8 @@ pub type MakeGrid = fn() -> Box<dyn SceneGrid>;
 /// they stand, the window it needs and each frame's delta.
 pub trait SceneGrid {
     /// The scene's family in reports and bench IDs: `quads`, `rrect`,
-    /// `lines`, `glyphs`, `ui/list` or `widgets`.
+    /// `lines`, `glyphs`, `ui/list`, `widgets`, `neumorphic` or
+    /// `neumorphic_keys`.
     fn family(&self) -> &'static str;
     /// Its size in reports: `1k`, `145k`, `50k`, `2k` or `200` (`1k` for
     /// the 1,000 keys of `widgets`).

@@ -18,10 +18,13 @@ use kui_core::phase::{
     Action, ActionCx, BUILD, Body, Config, DemandClass, MEASURE, PAINT, PLACE, PROPS, Phases, Rd,
     StateId, TextConfig, lane,
 };
-use kui_records::{DeltaCapacity, DeltaFlags, FrameDelta, GlyphRec, QuadRec, Record, RowLocal};
+use kui_records::{
+    DeltaCapacity, DeltaFlags, FrameDelta, GlyphRec, QuadRec, QuadVariant, Record, RowLocal,
+};
 use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextStyle};
 use kui_widgets::feel::{
-    Curve, Feel, Finish, MOTION_MS, Part, Press, Recipe, State, Sweep, Transition, fidelity,
+    Curve, Feel, Fill, Finish, Layer, MOTION_MS, Part, Press, Recipe, Shade, State, Sweep,
+    Transition, fidelity,
 };
 use kui_widgets::probe;
 use kui_widgets::theme::{Srgb, Token};
@@ -309,6 +312,40 @@ static FADE_FEEL: Feel = probe::FEEL
     .part(Part::Key, &FADE_KEY)
     .part(Part::FocusRing, &FADE_RING);
 const _: () = assert!(FADE_FEEL.fits());
+
+/// A hover look whose inner shadows (layers 1 and 2) are a mirrored pair.
+static SPLIT_HOVER: &[Layer] = &[
+    Layer::Face(Fill::Flat(Token::RaiseHoverHi)),
+    Layer::Inner(Shade::new(1.5, 1.5, 1.5, Token::ShadowLift)),
+    Layer::Inner(Shade::new(-1.5, -1.5, 1.5, Token::ShadowInsetDark)),
+];
+
+/// [`FADE_KEY`] with [`SPLIT_HOVER`] as its hover look, whose hover fade
+/// takes layer 1 only: the fade splits the pair.
+static SPLIT_FADE_KEY: Recipe = Recipe {
+    states: {
+        let mut states = FADE_KEY.states;
+        states[State::Hover as usize].layers = SPLIT_HOVER;
+        states
+    },
+    motion: [
+        FADE_KEY.motion[0],
+        FADE_KEY.motion[1],
+        Transition {
+            ms: 200,
+            curve: Curve::Linear,
+            sweep: Sweep::Fade(0b010),
+        },
+        FADE_KEY.motion[3],
+        FADE_KEY.motion[4],
+    ],
+    ..FADE_KEY
+};
+
+static SPLIT_FADE_FEEL: Feel = FADE_FEEL
+    .derive("split-fade-probe")
+    .part(Part::Key, &SPLIT_FADE_KEY);
+const _: () = assert!(SPLIT_FADE_FEEL.fits());
 
 static BOUNDARY_600_KEY: Recipe = Recipe {
     motion: [
@@ -799,10 +836,17 @@ impl Component for FadeScreen {
 }
 
 fn mount_fade_screen(t0: Instant) -> (Phases, RowMirror, StateId<ToggleState>, NodeId, NodeId) {
+    mount_fade_screen_in(t0, &FADE_FEEL)
+}
+
+fn mount_fade_screen_in(
+    t0: Instant,
+    feel: &'static Feel,
+) -> (Phases, RowMirror, StateId<ToggleState>, NodeId, NodeId) {
     let (cfg, style) = text_cfg();
     let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
     unrooted.set_viewport(240, 160, 2.0);
-    let theme = kui_widgets::Theme::new(probe::SCHEME, probe::PALETTE, &FADE_FEEL);
+    let theme = kui_widgets::Theme::new(probe::SCHEME, probe::PALETTE, feel);
     let (themes, st) = {
         let mut lease = unrooted.lease();
         let themes = theme.install(&mut lease);
@@ -927,6 +971,67 @@ fn hover_and_focus_fades_retarget_c0_without_overflowing_caps() {
     );
     assert!((mirror.get(btn_row1).opacity - 1.0).abs() < 1e-5);
     assert_eq!(phases.active_animations(), 0);
+}
+
+/// A fade that takes one layer of a mirrored inner pair draws the pair as
+/// two records, the faded one on the fade row and the other on the chassis
+/// row: one record rides one row, so a pair split by the fade mask must not
+/// be merged.
+#[test]
+fn a_fade_that_splits_a_mirrored_pair_draws_two_inset_records() {
+    let t0 = Instant::now();
+    let (mut phases, mut mirror, _st, btn, _tog) = mount_fade_screen_in(t0, &SPLIT_FADE_FEEL);
+    let mut delta = FrameDelta::with_capacity(DELTA);
+    let mut pending = Pending::new();
+    let fade_row = phases
+        .nodes()
+        .node(btn)
+        .unwrap()
+        .rows()
+        .get(1)
+        .unwrap()
+        .index();
+    let btn_c = center_of(&phases, btn);
+    send_and_sample(
+        &mut phases,
+        &mut pending,
+        &mut delta,
+        &mut mirror,
+        &[move_to(btn_c, t0)],
+        t0,
+    );
+    let quads: Vec<QuadRec> = delta
+        .segments()
+        .iter()
+        .filter(|s| s.id.index() == btn.index())
+        .flat_map(|s| delta.runs_of(s))
+        .filter_map(|r| delta.run_records::<QuadRec>(r))
+        .flatten()
+        .copied()
+        .collect();
+    let insets: Vec<&QuadRec> = quads
+        .iter()
+        .filter(|q| q.variant() == Some(QuadVariant::InsetShadow))
+        .collect();
+    assert_eq!(insets.len(), 2, "the split pair is two records: {insets:?}");
+    assert!(insets.iter().all(|q| !q.is_inset_pair()));
+    // Layer 0, the face, is not faded: it rides the chassis row.
+    let chassis_row = quads
+        .iter()
+        .find(|q| q.variant() == Some(QuadVariant::Rect))
+        .expect("the face")
+        .row();
+    assert_ne!(chassis_row, fade_row);
+    let lift = insets
+        .iter()
+        .find(|q| q.inset_offset() == [1.5, 1.5])
+        .expect("the faded lift");
+    let shade = insets
+        .iter()
+        .find(|q| q.inset_offset() == [-1.5, -1.5])
+        .expect("the shade");
+    assert_eq!(lift.row(), fade_row, "layer 1 fades");
+    assert_eq!(shade.row(), chassis_row, "layer 2 stays on the chassis");
 }
 
 #[test]
