@@ -11,7 +11,6 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
-use std::time::{Duration, Instant};
 
 use kui_core::layout::{Align2, Constraints, Size};
 use kui_core::node::{LaneBits, MountSpec, NodeId, NodeKind, RecordReserve, SegmentSpec};
@@ -99,15 +98,14 @@ fn wait_until_library_proved(library: &Arc<FontLibrary>, style: &TextStyle) {
     let mut probe = TextEngine::new(library);
     let id = probe.style(style);
     probe.prewarm(&[FontSpec::of(style)]);
-    let started = Instant::now();
-    while probe.numeric(id).is_none() {
-        probe.drain_numeric();
-        assert!(
-            started.elapsed() < Duration::from_mins(2),
-            "numeric proof did not finish"
-        );
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    kui_text::testing::wait_for_numeric_worker(
+        library,
+        || {
+            probe.drain_numeric();
+            probe.numeric(id).map(|_| ())
+        },
+        "numeric proof did not finish",
+    );
 }
 
 struct StaticTextLeaf {
@@ -303,6 +301,119 @@ fn one_x_numeric_landing_re_measures_and_matches_fresh_on_paint_only_frame() {
         ],
         [0, 0, 0, 0]
     );
+}
+
+/// Batch 35 `S2`: a run-time `prewarm` of a style whose face already has a
+/// table makes the style Ready with no landing. A node measured in it on the
+/// normal shaper must re-measure on the next frame (an idle window must ask
+/// for that frame), and the window must then equal a fresh build of the
+/// declared style.
+#[test]
+fn late_prewarm_of_a_proved_face_re_measures_without_a_landing() {
+    let library = fresh_plex_library();
+    let face_ts = TextStyle::default()
+        .font_size(13.0)
+        .max_lines(1)
+        .shaping(TextShaping::Numeric);
+    // The default family named outright: a different `FontSpec` (a spec keys
+    // on family, weight, style and shaping, not size) that resolves to the
+    // same face at the same weight, so to the same table key.
+    let late_ts = TextStyle::default()
+        .font_size(13.0)
+        .font_family(kui_text::testing::PLEX_SANS_FAMILY)
+        .max_lines(1)
+        .shaping(TextShaping::Numeric);
+
+    // The face's table, proved and landed in this window.
+    let mut styles = DeclaredStyles::new();
+    let face_style = styles.declare(&face_ts);
+    let mut phases = Phases::new(
+        Config {
+            nodes: 16,
+            ..Config::default()
+        }
+        .with_text(TextConfig::new(Arc::clone(&library), styles)),
+        || {},
+        (),
+    );
+    phases.set_viewport(600, 200, 1.0);
+    wait_until_library_proved(&library, &face_ts);
+    let mut delta = FrameDelta::new();
+    phases.frame(true, &mut delta);
+    assert!(
+        phases.text().unwrap().numeric(face_style).is_some(),
+        "the face's table landed"
+    );
+
+    // A numeric label in a style this window never declared: normal shaper.
+    let late_style = phases.text_mut().unwrap().style(&late_ts);
+    assert!(phases.text().unwrap().numeric(late_style).is_none());
+    let root = phases.root();
+    let node = phases
+        .lease()
+        .mount(
+            Some(root),
+            At::End,
+            seg_spec(),
+            StaticTextLeaf {
+                text: "1,234,567.89",
+                style: late_style,
+                measured_baseline: None,
+            },
+        )
+        .unwrap();
+    delta.reset();
+    phases.frame(true, &mut delta);
+    let rect_before = phases.rect(node).expect("measured on the normal shaper");
+    assert!(!phases.wants_frame());
+
+    // Run-time prewarm of the same face: Ready at once, with no landing.
+    let landed_before = phases.text().unwrap().numeric_landed_count();
+    phases
+        .text_mut()
+        .unwrap()
+        .prewarm(&[FontSpec::of(&late_ts)]);
+    assert!(
+        phases.text().unwrap().numeric(late_style).is_some(),
+        "the late style is Ready before any frame"
+    );
+    assert!(phases.wants_frame(), "a late prewarm asks for a frame");
+
+    delta.reset();
+    phases.frame(false, &mut delta);
+    assert_eq!(
+        phases.text().unwrap().numeric_landed_count(),
+        landed_before,
+        "no table landed: the face's table was already here"
+    );
+    let rect_after = phases.rect(node).expect("re-measured");
+    assert_ne!(
+        rect_after[2], rect_before[2],
+        "positive control: the 1x NumericFace width ({}) differs from the normal shaper's ({})",
+        rect_after[2], rect_before[2]
+    );
+    assert_eq!(phases.recheck_paint(), []);
+
+    let (fresh, fresh_node) = build_fresh_numeric_window(&library, &late_ts, "1,234,567.89");
+    assert_eq!(
+        phases.rect(node),
+        fresh.rect(fresh_node),
+        "incremental rect after a late prewarm must equal a fresh window"
+    );
+    assert_eq!(
+        replay_glyphs(&phases, node),
+        replay_glyphs(&fresh, fresh_node),
+        "incremental glyphs after a late prewarm must equal a fresh window"
+    );
+
+    // The next idle frame asks for nothing and runs nothing.
+    assert!(!phases.wants_frame());
+    let before = phases.visits();
+    delta.reset();
+    let idle = phases.frame(false, &mut delta);
+    let visits = phases.visits().since(before);
+    assert!(!idle.shown);
+    assert_eq!([visits.lane(MEASURE), visits.lane(PAINT)], [0, 0]);
 }
 
 /// `N1`: unmounting a waiting numeric node before its table lands prunes it
@@ -697,16 +808,14 @@ fn core_text_routes_numeric_zero_shapes_when_fitting_and_falls_back_when_narrow(
     assert_eq!(phases.recheck_paint(), []);
 }
 
-/// Wait until `wakes` reaches at least `target`, panicking on timeout.
-fn wait_for_wake(wakes: &AtomicUsize, target: usize) {
-    let started = Instant::now();
-    while wakes.load(Ordering::Acquire) < target {
-        assert!(
-            started.elapsed() < Duration::from_mins(2),
-            "window wake did not fire after numeric table publish"
-        );
-        std::thread::sleep(Duration::from_millis(1));
-    }
+/// Wait until `wakes` reaches at least `target`, panicking if `library`'s
+/// numeric worker dies or never publishes (load-proof: batch 35).
+fn wait_for_wake(library: &FontLibrary, wakes: &AtomicUsize, target: usize) {
+    kui_text::testing::wait_for_numeric_worker(
+        library,
+        || (wakes.load(Ordering::Acquire) >= target).then_some(()),
+        "window wake did not fire after numeric table publish",
+    );
 }
 
 /// `W-R1`: primary startup flow where a numeric style is declared in
@@ -795,7 +904,7 @@ fn declared_numeric_landing_wakes_idle_window_without_manual_drain() {
     wakes.store(0, Ordering::SeqCst);
     barrier.wait();
     kui_text::testing::hold_numeric_proof(&library, None);
-    wait_for_wake(&wakes, 1);
+    wait_for_wake(&library, &wakes, 1);
 
     assert!(
         phases.wants_frame(),
@@ -974,7 +1083,7 @@ fn unmount_and_unavailable_styles_keep_numeric_waiters_bounded() {
     wakes.store(0, Ordering::SeqCst);
     barrier.wait();
     kui_text::testing::hold_numeric_proof(&library, None);
-    wait_for_wake(&wakes, 1);
+    wait_for_wake(&library, &wakes, 1);
     assert!(
         !phases.wants_frame(),
         "no live numeric waiters remain so wants_frame() stays false"
@@ -1128,7 +1237,7 @@ fn dry_only_numeric_child_re_measures_parent_on_landing() {
     wakes.store(0, Ordering::SeqCst);
     barrier.wait();
     kui_text::testing::hold_numeric_proof(&library, None);
-    wait_for_wake(&wakes, 1);
+    wait_for_wake(&library, &wakes, 1);
     assert!(phases.wants_frame());
 
     delta.reset();

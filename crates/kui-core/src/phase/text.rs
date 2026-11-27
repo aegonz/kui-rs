@@ -328,8 +328,12 @@ impl WindowText {
     /// numeric style: steady windows with no waiters touch zero atomics.
     #[inline]
     pub(super) fn numeric_work_ready(&self) -> bool {
-        let late_prewarm = self.engine.numeric_declared_gen() != self.seen_declared_gen;
-        if self.numeric_waiter_count == 0 && !late_prewarm {
+        // A late `prewarm` wants a frame on its own: a style whose face
+        // already has a table turns Ready with no landing (batch 35 S2).
+        if self.engine.numeric_declared_gen() != self.seen_declared_gen {
+            return true;
+        }
+        if self.numeric_waiter_count == 0 {
             return false;
         }
         self.engine.numeric_landed_count() != self.seen_landed_count
@@ -349,18 +353,33 @@ impl WindowText {
             self.refresh_numeric_mask();
         }
         let drained = self.engine.drain_numeric();
-        let landed_now = self.engine.numeric_landed_count();
-        if drained || landed_now != self.seen_landed_count {
-            self.seen_landed_count = landed_now;
-            let late_prewarm = self.engine.numeric_declared_gen() != self.seen_declared_gen;
-            if late_prewarm {
-                self.seen_declared_gen = self.engine.numeric_declared_gen();
-            }
-            if self.numeric_waiter_count > 0 || late_prewarm {
-                self.wake_numeric_waiters(tree, late_prewarm);
-            }
+        let landed = drained || self.engine.numeric_landed_count() != self.seen_landed_count;
+        // Checked on its own, not only inside a landing (batch 35 S2): a
+        // run-time `prewarm` of a style whose face already has a table makes
+        // it Ready with no landing, and nodes measured on the normal shaper
+        // would keep that Measure while a later Paint takes the Ready branch.
+        // Both are plain loads, so a steady frame still takes no atomic.
+        let late_prewarm = self.engine.numeric_declared_gen() != self.seen_declared_gen;
+        if landed || late_prewarm {
+            self.numeric_frame_start(tree, late_prewarm);
         }
         drained
+    }
+
+    /// The landing / late-prewarm branch of [`Self::begin_frame`]: record
+    /// what was seen and mark `MEASURE | PAINT` on the waiting nodes, or on
+    /// every node after a late `prewarm` (nodes in a style that was not
+    /// declared never registered as waiters).
+    #[cold]
+    #[inline(never)]
+    fn numeric_frame_start(&mut self, tree: &mut super::Tree, late_prewarm: bool) {
+        self.seen_landed_count = self.engine.numeric_landed_count();
+        if late_prewarm {
+            self.seen_declared_gen = self.engine.numeric_declared_gen();
+        }
+        if self.numeric_waiter_count > 0 || late_prewarm {
+            self.wake_numeric_waiters(tree, late_prewarm);
+        }
     }
 
     #[cold]

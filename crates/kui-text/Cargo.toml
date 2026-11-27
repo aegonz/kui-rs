@@ -18,6 +18,12 @@ workspace = true
 # font (`kui_text::testing`), for other crates' deterministic text: the
 # headless harness (kui-app's `testing`).
 testing = []
+# Test-only counters and worker probes: the shape cache's handle hits and
+# table probes, and the numeric worker's started/alive flags behind
+# `testing::wait_for_numeric_worker`. Only dev-dependencies turn it on, so
+# a bench that needs `testing` for the bundled face (kui-render-bench)
+# measures the product's hot path, with no counter in it (batch 35 S1).
+counters = []
 
 [dependencies]
 kui-types.workspace = true

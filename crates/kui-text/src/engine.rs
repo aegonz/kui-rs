@@ -970,9 +970,9 @@ impl TextEngine {
 
     /// Validated [`ShapeHandle`] fast-path hits served by
     /// [`Self::shape_with_handle`] with no text hashing and no hash-table
-    /// probe. Available in tests and with the `testing` feature; compiled out
+    /// probe. Available in tests and with the `counters` feature; compiled out
     /// of production release builds.
-    #[cfg(any(test, feature = "testing"))]
+    #[cfg(any(test, feature = "counters"))]
     #[must_use]
     pub const fn handle_hits(&self) -> u64 {
         self.cache.handle_hits()
@@ -980,9 +980,9 @@ impl TextEngine {
 
     /// Hash-table probes performed by the shape cache's slow lookup path
     /// ([`Self::shape`], [`Self::shape_style`], or a [`Self::shape_with_handle`]
-    /// fallback). Available in tests and with the `testing` feature; compiled
+    /// fallback). Available in tests and with the `counters` feature; compiled
     /// out of production release builds.
-    #[cfg(any(test, feature = "testing"))]
+    #[cfg(any(test, feature = "counters"))]
     #[must_use]
     pub fn table_probes(&self) -> u64 {
         self.cache.table_probes()

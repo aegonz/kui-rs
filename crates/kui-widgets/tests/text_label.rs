@@ -2108,12 +2108,14 @@ fn static_numeric_label_at_1x_matches_fresh_after_table_lands() {
         let mut probe = kui_text::TextEngine::new(&lib);
         let id = probe.style(&numeric_ts);
         probe.prewarm(&[kui_text::FontSpec::of(&numeric_ts)]);
-        let started = std::time::Instant::now();
-        while probe.numeric(id).is_none() {
-            probe.drain_numeric();
-            assert!(started.elapsed() < std::time::Duration::from_mins(2));
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
+        kui_text::testing::wait_for_numeric_worker(
+            &lib,
+            || {
+                probe.drain_numeric();
+                probe.numeric(id).map(|_| ())
+            },
+            "numeric proof did not finish",
+        );
     }
     assert!(inc.text().unwrap().numeric(num_style).is_none());
 
@@ -2321,11 +2323,11 @@ fn button_and_toggle_numeric_at_1x_match_fresh_after_table_lands() {
     wakes.store(0, Ordering::SeqCst);
     barrier.wait();
     kui_text::testing::hold_numeric_proof(&lib, None);
-    let started = std::time::Instant::now();
-    while wakes.load(Ordering::Acquire) == 0 {
-        assert!(started.elapsed() < std::time::Duration::from_mins(2));
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
+    kui_text::testing::wait_for_numeric_worker(
+        &lib,
+        || (wakes.load(Ordering::Acquire) > 0).then_some(()),
+        "window wake did not fire after numeric table publish",
+    );
     assert!(
         inc.wants_frame(),
         "landed proof must wake idle Button/Toggle window"

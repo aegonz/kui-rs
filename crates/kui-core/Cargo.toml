@@ -39,7 +39,7 @@ bytemuck.workspace = true
 # The dependency gate reads `cargo metadata`.
 serde_json.workspace = true
 # The bundled face, for the text engine's tests (`tests/text.rs`).
-kui-text = { workspace = true, features = ["testing"] }
+kui-text = { workspace = true, features = ["testing", "counters"] }
 # The allocation tests (`tests/allocations.rs`, and the node table's
 # steady-size test `tests/node_table_alloc.rs`) count with KUI's counting
 # allocator.

@@ -38,3 +38,25 @@ pub fn plex_sans() -> FontLibrary {
 pub fn hold_numeric_proof(library: &FontLibrary, barrier: Option<Arc<Barrier>>) {
     library.numeric_store().hold(barrier);
 }
+
+/// Poll `ready` until it yields `Some`, in a test that waits on `library`'s
+/// background numeric proof worker (a table landing, or the window wake a
+/// publication sends).
+///
+/// It counts active 2 ms ticks, so a `SIGSTOP` quiet fence never trips it,
+/// and starts the proof budget (about 2 minutes) only once the worker has
+/// begun proving, so a `QOS_CLASS_UTILITY` worker starved by build load
+/// never fails a test by wall clock (F-419, batch 35). It panics at once,
+/// with `what`, if the worker thread has died.
+///
+/// # Panics
+///
+/// When the worker died, or did not publish within the budget.
+#[cfg(feature = "counters")]
+pub fn wait_for_numeric_worker<T>(
+    library: &FontLibrary,
+    ready: impl FnMut() -> Option<T>,
+    what: &str,
+) -> T {
+    crate::numeric::table::wait_for_worker(library, ready, what)
+}

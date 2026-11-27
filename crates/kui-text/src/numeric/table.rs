@@ -21,7 +21,7 @@
 //! (`engine_api_gate`), so all three live here.
 
 use std::sync::Arc;
-#[cfg(test)]
+#[cfg(any(test, feature = "counters"))]
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
@@ -105,11 +105,11 @@ struct Board {
     /// Whether the worker has begun proving at least one job (F-419: lets
     /// worker-path tests count their deadline from proof start rather than
     /// `QOS_CLASS_UTILITY` queue wait).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "counters"))]
     prove_started: AtomicBool,
     /// Whether the spawned worker thread is alive (F-419: lets worker-path
     /// tests fail immediately if the worker exited unexpectedly).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "counters"))]
     worker_alive: AtomicBool,
 }
 
@@ -229,23 +229,61 @@ impl NumericStore {
     }
 
     /// Whether the background worker has begun proving at least one job.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "counters"))]
     pub(crate) fn prove_started(&self) -> bool {
         self.board.prove_started.load(Ordering::Acquire)
     }
 
     /// Whether the background worker thread is currently alive.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "counters"))]
     pub(crate) fn worker_alive(&self) -> bool {
         self.board.worker_alive.load(Ordering::Acquire)
     }
 }
 
+/// Poll `ready` until it yields `Some(T)` on a worker-path test (F-419;
+/// shared with other crates' tests through
+/// `testing::wait_for_numeric_worker`, batch 35).
+///
+/// Counts active 2 ms sleep ticks (immune to `SIGSTOP` quiet fences) and only
+/// starts the proof-execution budget once the worker has actually begun
+/// proving (`NumericStore::prove_started`), so macOS `QOS_CLASS_UTILITY`
+/// queue starvation under heavy compile load never trips a false timeout.
+#[cfg(any(test, feature = "counters"))]
+pub(crate) fn wait_for_worker<T>(
+    library: &crate::FontLibrary,
+    mut ready: impl FnMut() -> Option<T>,
+    what: &str,
+) -> T {
+    const PROOF_TICKS: u32 = 60_000; // ~2 min of active un-SIGSTOPped ticks after proof start
+    const QUEUE_TICKS: u32 = 300_000; // ~10 min active backstop if a worker never starts
+    let store = library.numeric_store();
+    let mut queued_ticks = 0_u32;
+    let mut proof_ticks = 0_u32;
+    loop {
+        if let Some(value) = ready() {
+            return value;
+        }
+        assert!(
+            store.worker_alive() || store.prove_started(),
+            "{what}: numeric worker thread exited before publishing"
+        );
+        if store.prove_started() {
+            proof_ticks += 1;
+            assert!(proof_ticks < PROOF_TICKS, "{what}");
+        } else {
+            queued_ticks += 1;
+            assert!(queued_ticks < QUEUE_TICKS, "{what} (worker never started)");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
 /// Clears [`Board::worker_alive`] if the test worker exits or panics.
-#[cfg(test)]
+#[cfg(any(test, feature = "counters"))]
 struct WorkerAliveGuard(Arc<Board>);
 
-#[cfg(test)]
+#[cfg(any(test, feature = "counters"))]
 impl Drop for WorkerAliveGuard {
     fn drop(&mut self) {
         self.0.worker_alive.store(false, Ordering::Release);
@@ -261,17 +299,17 @@ fn spawn_worker(
     let (send, receive) = std::sync::mpsc::channel::<Job>();
     let worker_board = Arc::clone(board);
     let locale = locale.to_owned();
-    #[cfg(test)]
+    #[cfg(any(test, feature = "counters"))]
     board.worker_alive.store(true, Ordering::Release);
     let spawned = std::thread::Builder::new()
         .name(NUMERIC_THREAD.to_owned())
         .spawn(move || {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "counters"))]
             let _alive = WorkerAliveGuard(Arc::clone(&worker_board));
             let utility_qos = qos::set_current_thread_utility();
             let mut fonts = CosmicFontSystem::new_with_locale_and_db(locale, db);
             while let Ok(job) = receive.recv() {
-                #[cfg(test)]
+                #[cfg(any(test, feature = "counters"))]
                 worker_board.prove_started.store(true, Ordering::Release);
                 let table = prove(&mut fonts, job, utility_qos);
                 worker_board.publish(job.face, Arc::new(table));
@@ -280,7 +318,7 @@ fn spawn_worker(
     match spawned {
         Ok(_) => Some(send),
         Err(error) => {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "counters"))]
             board.worker_alive.store(false, Ordering::Release);
             tracing::warn!(%error, "no numeric worker: numerics keep the normal shaper");
             None
