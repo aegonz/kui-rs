@@ -29,7 +29,7 @@ use winit::dpi::{LogicalPosition, LogicalSize};
 use winit::window::{CursorGrabMode, CursorIcon, Window};
 
 use crate::window::WindowId;
-use kui_types::Rect;
+use kui_types::{Color, Rect};
 
 /// The host calls a window has written and the host has not taken yet.
 /// Each field is the newest value of one call, `None` when it has not
@@ -47,6 +47,8 @@ pub struct HostCalls {
     pub ime_allowed: Option<bool>,
     /// `Window::set_ime_cursor_area`: the focused text input's caret.
     pub ime_area: Option<ImeArea>,
+    /// Native window background colour (`F-219`, `NSWindow` / content layer).
+    pub background: Option<Color>,
 }
 
 impl HostCalls {
@@ -54,6 +56,11 @@ impl HostCalls {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
+    }
+
+    /// Record a pending runtime window background colour change (`F-219`).
+    pub const fn set_background(&mut self, color: Color) {
+        self.background = Some(color);
     }
 
     /// Fold `newer` in: each call it carries replaces this one's. A newer
@@ -70,12 +77,13 @@ impl HostCalls {
         } else {
             newer.ime_area.or(self.ime_area)
         };
+        self.background = newer.background.or(self.background);
     }
 
     /// The calls carried, in the order the host makes them: cursor,
-    /// visibility, grab, IME allowed, IME area. IME is allowed before its
-    /// area is set, so a field focused since the last take gets both, in
-    /// that order. An area written before IME was switched off is not
+    /// visibility, grab, IME allowed, IME area, background. IME is allowed
+    /// before its area is set, so a field focused since the last take gets
+    /// both, in that order. An area written before IME was switched off is not
     /// made: it belongs to a field that lost focus.
     pub fn in_order(self) -> impl Iterator<Item = HostCall> {
         let ime_area = self.ime_area.filter(|_| self.ime_allowed != Some(false));
@@ -85,6 +93,7 @@ impl HostCalls {
             self.grab.map(HostCall::Grab),
             self.ime_allowed.map(HostCall::ImeAllowed),
             ime_area.map(HostCall::ImeArea),
+            self.background.map(HostCall::Background),
         ]
         .into_iter()
         .flatten()
@@ -140,6 +149,8 @@ pub enum HostCall {
     ImeAllowed(bool),
     /// `Window::set_ime_cursor_area`.
     ImeArea(ImeArea),
+    /// Native window background colour (`F-219`).
+    Background(Color),
 }
 
 /// Where a [`HostCallCell`] sends its wake: in production, the host's
@@ -254,6 +265,10 @@ pub trait HostCallTarget {
     fn set_ime_allowed(&self, allowed: bool);
     /// `Window::set_ime_cursor_area`, in window logical coordinates.
     fn set_ime_cursor_area(&self, area: ImeArea);
+    /// Native window background colour (`F-219`, `NSWindow` and view layer).
+    fn set_background(&self, color: Color) {
+        let _ = color;
+    }
 }
 
 impl HostCallTarget for Window {
@@ -284,6 +299,15 @@ impl HostCallTarget for Window {
             LogicalSize::new(area.width, area.height),
         );
     }
+
+    fn set_background(&self, color: Color) {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = crate::graphics::metal_layer::set_window_background(self, color);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = color;
+    }
 }
 
 /// Host: make window `id`'s taken `calls` on `target`, in
@@ -306,6 +330,7 @@ pub fn make_host_calls(calls: HostCalls, target: &impl HostCallTarget, id: Windo
             }
             HostCall::ImeAllowed(allowed) => target.set_ime_allowed(allowed),
             HostCall::ImeArea(area) => target.set_ime_cursor_area(area),
+            HostCall::Background(color) => target.set_background(color),
         }
     }
 }
@@ -384,6 +409,10 @@ mod tests {
         fn set_ime_cursor_area(&self, area: ImeArea) {
             self.0.lock().push(HostCall::ImeArea(area));
         }
+
+        fn set_background(&self, color: Color) {
+            self.0.lock().push(HostCall::Background(color));
+        }
     }
 
     fn cursor(icon: CursorIcon) -> HostCalls {
@@ -460,12 +489,14 @@ mod tests {
 
     #[test]
     fn the_host_makes_its_calls_in_a_fixed_order() {
+        let bg = Color::rgb(240, 236, 228);
         let calls = HostCalls {
             cursor: Some(CursorIcon::Text),
             cursor_visible: Some(true),
             grab: Some(CursorGrabMode::Confined),
             ime_allowed: Some(true),
             ime_area: Some(AREA),
+            background: Some(bg),
         };
         let recorder = Recorder::default();
         make_host_calls(calls, &recorder, WindowId::next());
@@ -477,8 +508,9 @@ mod tests {
                 HostCall::Grab(CursorGrabMode::Confined),
                 HostCall::ImeAllowed(true),
                 HostCall::ImeArea(AREA),
+                HostCall::Background(bg),
             ],
-            "IME is allowed before its area is set, and a failed grab stops \
+            "IME is allowed before its area is set, background follows, and a failed grab stops \
              nothing after it"
         );
         let only_area = HostCalls {
@@ -490,6 +522,33 @@ mod tests {
             [HostCall::ImeArea(AREA)],
             "only the calls carried are made"
         );
+    }
+
+    #[test]
+    fn background_coalesces_last_write_and_runs_in_fixed_order() {
+        let (cell, sink) = HostCallCell::counting(WindowId::next());
+        let first = Color::rgb(12, 16, 20);
+        let second = Color::rgb(245, 242, 236);
+        let mut a = HostCalls::default();
+        a.set_background(first);
+        let mut b = HostCalls::default();
+        b.set_background(second);
+        cell.write(a);
+        cell.write(cursor(CursorIcon::Pointer));
+        cell.write(b);
+        assert_eq!(sink.wakes(), 1, "one wake for coalesced background writes");
+
+        let recorder = Recorder::default();
+        make_host_calls(cell.take(), &recorder, WindowId::next());
+        assert_eq!(
+            *recorder.0.lock(),
+            [
+                HostCall::Cursor(CursorIcon::Pointer),
+                HostCall::Background(second),
+            ],
+            "newest background wins and runs after cursor in fixed order"
+        );
+        assert!(cell.take().is_empty());
     }
 
     #[test]

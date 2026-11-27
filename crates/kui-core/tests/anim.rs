@@ -2133,3 +2133,30 @@ fn scale_change_resolves_every_loop_step() {
     );
     assert!(due_2x < due_1x, "a finer quantum steps sooner");
 }
+
+/// `Unrooted::set_motion_cap` (F-414b): an OS cap set before setup holds for
+/// the setup's lease, so no app call made in setup lifts it, and lifting the
+/// cap later restores the app's request.
+#[test]
+fn a_motion_cap_set_before_setup_holds_through_the_setup_lease() {
+    let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
+    unrooted.set_motion_cap(MotionMode::Off);
+    let mut lease = unrooted.lease();
+    assert_eq!(lease.motion_mode(), MotionMode::Off, "setup reads the cap");
+    lease.set_motion_mode(MotionMode::Full);
+    assert_eq!(
+        lease.motion_mode(),
+        MotionMode::Off,
+        "a setup call cannot lift the OS cap"
+    );
+    let mut phases = unrooted.root(());
+    assert_eq!(phases.motion_mode(), MotionMode::Off);
+    assert_eq!(phases.motion_cap(), MotionMode::Off);
+    assert_eq!(phases.app_motion_mode(), MotionMode::Full);
+    phases.set_motion_cap(MotionMode::Full);
+    assert_eq!(
+        phases.motion_mode(),
+        MotionMode::Full,
+        "lifting the cap restores the app's request"
+    );
+}

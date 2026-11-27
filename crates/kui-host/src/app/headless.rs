@@ -227,6 +227,20 @@ where
         self.window_loop.max_drawable_px()
     }
 
+    /// Seed the loop's initial OS motion/power activity flags (`F-219`).
+    #[must_use]
+    pub fn with_activity_flags(mut self, reduce_motion: bool, low_power: bool) -> Self {
+        self.window_loop = self
+            .window_loop
+            .with_activity_flags(reduce_motion, low_power);
+        self
+    }
+
+    /// The loop's current [`kui_frame::ActivityState`].
+    pub const fn activity(&self) -> kui_frame::ActivityState {
+        self.window_loop.activity()
+    }
+
     /// Record the loop's frames and wakes in `timings` (`metrics`).
     #[cfg(feature = "metrics")]
     #[must_use]

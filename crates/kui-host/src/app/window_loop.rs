@@ -198,6 +198,14 @@ pub trait UiCore<T = SurfaceFrame>: Send + 'static {
 
     /// The loop ends: the window closed or the host shut it down.
     fn finish(&mut self) {}
+
+    /// Take a pending runtime surface background colour change (`F-219`),
+    /// clearing it: the loop hands it to [`Present::set_background`] after
+    /// each event and each build. By default there is none.
+    #[inline]
+    fn take_background(&mut self) -> Option<kui_types::Color> {
+        None
+    }
 }
 
 /// What [`UiCore::build`] did for a frame and whether the loop should acquire
@@ -366,6 +374,12 @@ pub trait Present: Send + 'static {
 
     /// Hand each presented reading that arrived to `each`.
     fn drain_presented(&mut self, each: impl FnMut(DrawablePresented));
+
+    /// Update the surface layer's runtime background colour (`F-219`). By
+    /// default the surface has no layer to paint.
+    fn set_background(&mut self, color: kui_types::Color) {
+        let _ = color;
+    }
 }
 
 impl Present for WindowSurface {
@@ -411,6 +425,10 @@ impl Present for WindowSurface {
 
     fn drain_presented(&mut self, each: impl FnMut(DrawablePresented)) {
         Self::drain_presented(self, each);
+    }
+
+    fn set_background(&mut self, color: kui_types::Color) {
+        let _ = Self::set_background(self, color);
     }
 }
 
@@ -567,6 +585,23 @@ where
     /// or by the most recent [`WindowEvent::DisplayChanged`].
     pub const fn max_drawable_px(&self) -> Option<(u32, u32)> {
         self.max_drawable_px
+    }
+
+    /// Seed the loop's opening OS motion and power flags (`F-219`): no
+    /// event reports them before the first change.
+    #[must_use]
+    pub fn with_activity_flags(mut self, reduce_motion: bool, low_power: bool) -> Self {
+        self.set_activity(ActivityState {
+            reduce_motion,
+            low_power,
+            ..self.activity
+        });
+        self
+    }
+
+    /// The loop's current [`ActivityState`].
+    pub const fn activity(&self) -> ActivityState {
+        self.activity
     }
 
     /// Record the loop's frames in `timings` (`metrics`).
@@ -892,6 +927,19 @@ where
                     self.demand(Lane::Rebuild);
                 }
             }
+            WindowEvent::SystemPreferencesChanged {
+                reduce_motion,
+                low_power,
+            } => {
+                self.set_activity(ActivityState {
+                    reduce_motion: *reduce_motion,
+                    low_power: *low_power,
+                    ..self.activity
+                });
+                if changed {
+                    self.demand(Lane::Rebuild);
+                }
+            }
             WindowEvent::FrameIntervalChanged { interval } => {
                 let period_ns = u64::try_from(interval.as_nanos()).unwrap_or(u64::MAX);
                 match self.pacer.display() {
@@ -952,6 +1000,17 @@ where
                 let timestamp = sequence.timestamp();
                 self.input(timestamp.instant, timestamp.received, true);
             }
+        }
+        self.sync_background();
+    }
+
+    /// Hand a runtime background colour the core changed to the surface
+    /// (`F-219`): nothing when the core keeps
+    /// [`UiCore::take_background`]'s default.
+    #[inline]
+    fn sync_background(&mut self) {
+        if let Some(color) = self.core.take_background() {
+            self.presenter.set_background(color);
         }
     }
 
@@ -1042,6 +1101,7 @@ where
             pace,
         };
         let built = self.core.build(&context);
+        self.sync_background();
         record.render_outcome = built.render_outcome;
         if !built.present {
             // The pacer's target goes unused, and is not planned again.
@@ -4282,5 +4342,161 @@ mod tests {
             );
             prev_target = link_target;
         }
+    }
+
+    struct AppearanceCore {
+        pending_bg: Option<kui_types::Color>,
+        themes: Vec<crate::window::SystemColorScheme>,
+        preferences: Vec<(bool, bool)>,
+    }
+
+    impl UiCore<()> for AppearanceCore {
+        fn event(&mut self, event: &WindowEvent, _now: Instant) -> bool {
+            match event {
+                WindowEvent::ThemeChanged { scheme } => {
+                    self.themes.push(*scheme);
+                    self.pending_bg = Some(match scheme {
+                        crate::window::SystemColorScheme::Light => {
+                            kui_types::Color::rgb(244, 240, 232)
+                        }
+                        crate::window::SystemColorScheme::Dark => kui_types::Color::rgb(18, 20, 24),
+                    });
+                    true
+                }
+                WindowEvent::SystemPreferencesChanged {
+                    reduce_motion,
+                    low_power,
+                } => {
+                    self.preferences.push((*reduce_motion, *low_power));
+                    true
+                }
+                _ => false,
+            }
+        }
+
+        fn build(&mut self, _frame: &FrameContext) -> BuildOutcome {
+            BuildOutcome::PRESENT
+        }
+
+        fn encode(&mut self, _target: &mut ()) {}
+
+        fn take_background(&mut self) -> Option<kui_types::Color> {
+            self.pending_bg.take()
+        }
+    }
+
+    struct BgPresenter {
+        inner: FakePresenter,
+        backgrounds: Vec<kui_types::Color>,
+    }
+
+    impl Present for BgPresenter {
+        type Target = ();
+
+        fn acquire(&mut self) -> Result<(), SlotOutcome> {
+            self.inner.acquire()
+        }
+
+        fn present(
+            &mut self,
+            frame_id: Option<u64>,
+            call_at: Option<Instant>,
+            encode: impl FnOnce(&mut ()),
+        ) -> Result<Presentation, SlotOutcome> {
+            self.inner.present(frame_id, call_at, encode)
+        }
+
+        fn drop_acquired(&mut self) {
+            self.inner.drop_acquired();
+        }
+
+        fn resize(&mut self, width: u32, height: u32) {
+            self.inner.resize(width, height);
+        }
+
+        fn frame_latency(&self) -> u32 {
+            self.inner.frame_latency()
+        }
+
+        fn gpu_done(&self) -> &[FrameGpuCost] {
+            self.inner.gpu_done()
+        }
+
+        fn drain_presented(&mut self, each: impl FnMut(DrawablePresented)) {
+            self.inner.drain_presented(each);
+        }
+
+        fn set_background(&mut self, color: kui_types::Color) {
+            self.backgrounds.push(color);
+        }
+    }
+
+    /// `F-219`: `with_activity_flags` seeds the loop's motion and power
+    /// flags, `SystemPreferencesChanged` updates them, and a background the
+    /// core changed on an event reaches `Present::set_background` once.
+    #[test]
+    fn system_preferences_update_the_loop_activity_and_the_background_reaches_the_presenter() {
+        kui_frame::timings::timing_epoch();
+        let clock = Arc::new(ManualClock::new(Instant::now()));
+        let link = Arc::new(Mutex::new(LinkLog::default()));
+        let wake = WakeSlot::new();
+        let (events, events_rx) =
+            create_window_channel(Arc::clone(&wake) as Arc<dyn crate::event::QueueWaker>);
+        let mut window_loop = WindowLoop::with_clock(
+            WindowLoopParts {
+                core: AppearanceCore {
+                    pending_bg: None,
+                    themes: Vec::new(),
+                    preferences: Vec::new(),
+                },
+                presenter: BgPresenter {
+                    inner: empty_fake_presenter(&clock),
+                    backgrounds: Vec::new(),
+                },
+                wake: Arc::clone(&wake),
+                events: events_rx,
+                link: Box::new(FakeLink(Arc::clone(&link))),
+                period: PERIOD,
+                occluded: false,
+                display: None,
+                max_drawable_px: None,
+            },
+            Box::new(SharedClock(Arc::clone(&clock))),
+        )
+        .with_activity_flags(true, false);
+
+        assert!(window_loop.activity().reduce_motion);
+        assert!(!window_loop.activity().low_power);
+        while window_loop.iterate() == Iteration::Again {}
+        assert!(
+            window_loop.presenter().backgrounds.is_empty(),
+            "control: no background before the core changes one"
+        );
+
+        events
+            .send(WindowEvent::ThemeChanged {
+                scheme: crate::window::SystemColorScheme::Light,
+            })
+            .expect("queued");
+        events
+            .send(WindowEvent::SystemPreferencesChanged {
+                reduce_motion: false,
+                low_power: true,
+            })
+            .expect("queued");
+        clock.advance(PERIOD);
+        while window_loop.iterate() == Iteration::Again {}
+
+        assert_eq!(
+            window_loop.core().themes,
+            [crate::window::SystemColorScheme::Light]
+        );
+        assert_eq!(window_loop.core().preferences, [(false, true)]);
+        assert!(!window_loop.activity().reduce_motion);
+        assert!(window_loop.activity().low_power);
+        assert_eq!(
+            window_loop.presenter().backgrounds,
+            [kui_types::Color::rgb(244, 240, 232)]
+        );
     }
 }
