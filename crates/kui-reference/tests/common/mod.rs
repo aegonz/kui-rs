@@ -10,7 +10,9 @@ use kui::app::CoreWindow;
 use kui::core::node::{NodeFlags, NodeId, NodeKind};
 use kui::prelude::*;
 use kui::testing::{Env, Harness, Tapped, shared_font_library, tap};
-use kui_reference::{AppStyles, DECK, Reference, format_count, options_with_fonts, root};
+use kui::theme::Themes;
+use kui::widgets::AppRoot;
+use kui_reference::{Reference, app, format_count};
 
 /// Plain snapshot of `RA0`'s model and scroll state, used to seed a fresh
 /// window for incremental-equals-fresh comparisons.
@@ -152,18 +154,24 @@ pub fn locate_widgets(harness: &Harness) -> ScreenWidgets {
     }
 }
 
+/// Open [`app`]'s window headless, from its options with the bundled font
+/// and its root as `App::run` builds it (the theme installed, the screen on
+/// the deck), seeded from `snap` before frame 1 when given.
 pub fn spawn_app(
     env: Env,
     snap: Option<&AppSnapshot>,
-) -> (Harness, Reference, AppStyles, Arc<Mutex<Tapped>>) {
-    let fonts = shared_font_library();
-    let (opts, styles) = options_with_fonts(Arc::clone(&fonts));
+) -> (Harness, Reference, Themes, Arc<Mutex<Tapped>>) {
+    let app = app().fonts(shared_font_library());
     let tapped = Arc::new(Mutex::new(Tapped::default()));
-    let harness = Harness::tapped_with_root(
-        env.with_background(DECK),
-        opts.config,
+    let mut themes = None;
+    let harness = Harness::tapped_with_options(
+        env,
+        app.options(),
         |cx| {
-            let body = root(cx, styles);
+            let body = app.setup(cx, |cx| {
+                themes = Some(cx.themes());
+                Reference::new(cx)
+            });
             if let Some(s) = snap {
                 seed_snapshot(cx, *body.component(), s);
             }
@@ -172,8 +180,8 @@ pub fn spawn_app(
         tap(&tapped),
     );
     let screen = *harness
-        .body::<Root<Reference>>(harness.root())
-        .expect("window root is Root<Reference>")
+        .body::<AppRoot<Reference>>(harness.root())
+        .expect("window root is AppRoot<Reference>")
         .component();
-    (harness, screen, styles, tapped)
+    (harness, screen, themes.expect("the setup ran"), tapped)
 }

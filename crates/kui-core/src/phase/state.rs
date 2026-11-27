@@ -301,6 +301,7 @@ impl<S: State, T> Lens<S, T> {
     }
 
     /// The state it names a field of.
+    #[must_use]
     pub const fn state(self) -> StateId<S> {
         self.state
     }

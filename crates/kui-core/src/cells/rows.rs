@@ -94,6 +94,7 @@ impl Rows {
     ///
     /// If another table reads `changes`: its drain would take the bits
     /// this one needs, and this one's claims would never move.
+    #[must_use]
     pub fn new(changes: &Changes) -> Self {
         assert!(changes.attach_rows(), "a change set has one row table");
         Self {
@@ -147,6 +148,7 @@ impl Rows {
     /// # Panics
     ///
     /// If `cell` belongs to another window's [`Changes`].
+    #[must_use]
     pub fn latest<T: Words>(&self, cell: &Latest<T>) -> T {
         let at = cell.at();
         debug_assert_eq!(at.cell, Arc::as_ptr(&cell.inner).addr());
@@ -163,6 +165,7 @@ impl Rows {
     /// # Panics
     ///
     /// If `cell` belongs to another window's [`Changes`].
+    #[must_use]
     pub fn shared<'a, T: Send + Sync + 'static>(&'a self, cell: &'a Shared<T>) -> &'a T {
         let at = cell.at();
         debug_assert_eq!(at.cell, Arc::as_ptr(&cell.inner).addr());
@@ -187,6 +190,7 @@ impl Rows {
     }
 
     /// The change set this table reads.
+    #[must_use]
     pub fn changes(&self) -> &Changes {
         &self.changes
     }
@@ -460,6 +464,6 @@ mod tests {
     fn a_cell_of_another_window_is_refused() {
         let (ours, theirs) = (Changes::new(8, || {}), Changes::new(8, || {}));
         let (cell, _) = Latest::new(&theirs, 1_u8);
-        Rows::new(&ours).latest(&cell);
+        let _ = Rows::new(&ours).latest(&cell);
     }
 }

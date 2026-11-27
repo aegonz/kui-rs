@@ -71,6 +71,7 @@ pub enum Feed {
 
 impl CellId {
     /// The id as an index (below [`Changes::capacity`]).
+    #[must_use]
     pub const fn index(self) -> usize {
         self.0 as usize
     }
@@ -334,6 +335,7 @@ impl Changes {
     }
 
     /// How many cells the set can hold at once.
+    #[must_use]
     pub fn capacity(&self) -> usize {
         self.inner.words.len() * 64
     }
@@ -354,6 +356,7 @@ impl Changes {
     }
 
     /// Whether a cell changed since the last [`Self::take`].
+    #[must_use]
     pub fn is_changed(&self) -> bool {
         self.inner.summary.load(Ordering::Acquire)
     }

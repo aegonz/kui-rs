@@ -66,6 +66,7 @@ impl<'k> Ui<'k> {
     /// ([`Look::BARE`] for a view with no themed widget). It ends when it
     /// is dropped, unmounting the children it did not name.
     #[inline]
+    #[must_use]
     pub fn new(kids: Kids<'k>, look: Look) -> Self {
         Self {
             kids,
@@ -234,6 +235,7 @@ impl<'k> Ui<'k> {
     /// The key of the node last named, for the key-stability test. Not
     /// for apps.
     #[doc(hidden)]
+    #[must_use]
     pub const fn last_key(&self) -> u64 {
         self.last.0
     }
@@ -241,6 +243,7 @@ impl<'k> Ui<'k> {
     /// The call site of the node last named, for the key-stability test.
     /// Not for apps.
     #[doc(hidden)]
+    #[must_use]
     pub const fn last_site(&self) -> Option<&'static Location<'static>> {
         self.last.1
     }
@@ -248,12 +251,14 @@ impl<'k> Ui<'k> {
     /// The seed of this builder's scope, for the key-stability test. Not
     /// for apps.
     #[doc(hidden)]
+    #[must_use]
     pub const fn seed(&self) -> u64 {
         self.seed
     }
 
     /// The look the widgets it names are bound to.
     #[inline]
+    #[must_use]
     pub const fn current_look(&self) -> Look {
         self.look
     }

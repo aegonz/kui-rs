@@ -198,16 +198,19 @@ impl NodeRows {
     };
 
     /// How many rows.
+    #[must_use]
     pub const fn len(self) -> usize {
         self.len as usize
     }
 
     /// Whether there is no row.
+    #[must_use]
     pub const fn is_empty(self) -> bool {
         self.len == 0
     }
 
     /// Row `k`, or `None` past the last.
+    #[must_use]
     pub fn get(self, k: usize) -> Option<PropId> {
         if k >= self.len() {
             return None;
@@ -217,6 +220,7 @@ impl NodeRows {
     }
 
     /// Every row, in order.
+    #[must_use]
     pub fn iter(self) -> impl ExactSizeIterator<Item = PropId> + DoubleEndedIterator {
         (0..self.len()).map(move |k| self.get(k).expect("a row below len fits a PropId"))
     }

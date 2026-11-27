@@ -22,14 +22,15 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use common::{ScreenWidgets, collect_window_rects, locate_widgets, snapshot, spawn_app};
+use kui::body::{Rd, lane};
 use kui::core::node::NodeId;
 use kui::core::phase::{BUILD, MEASURE, PLACE};
 use kui::prelude::*;
 use kui::testing::{Env, Harness, Modifiers, NamedKey, Tapped, shared_font_library};
+use kui::theme::{ChromeBlock, Look, Scheme, Srgb, Themes};
 use kui::types::srgb8_to_linear;
-use kui_reference::{
-    DECK, LIST_COUNT, Reference, WINDOW_SIZE, options_system, options_with_fonts, root,
-};
+use kui::widgets::AppRoot;
+use kui_reference::{LIST_COUNT, Reference, THEME, WINDOW_SIZE, app};
 
 /// Serialize tests that start the shared GPU device's single glyph raster
 /// worker (`Harness::start_glyphs`).
@@ -53,34 +54,171 @@ fn settle_motion(harness: &mut Harness) {
     );
 }
 
+/// The window at [`WINDOW_SIZE`], 1x, drawing pixels.
+const PIXELS_1X: Env = Env::PANEL
+    .with_viewport(Viewport {
+        width: 1280,
+        height: 800,
+        scale: 1.0,
+    })
+    .with_pixels();
+
+/// A view with no node: on `App`'s root every pixel is the deck's, and
+/// under a bare root every pixel is the clear colour.
+#[derive(PartialEq)]
+struct Blank;
+
+impl Component for Blank {
+    fn view(&self, _rd: &Rd<'_, lane::Build>, _ui: &mut Ui<'_>) {}
+}
+
+/// The window's pixels, one B, G, R, A array each.
+fn pixels(harness: &Harness) -> Vec<[u8; 4]> {
+    harness
+        .pixels()
+        .chunks_exact(4)
+        .map(|p| p.try_into().expect("four channels"))
+        .collect()
+}
+
+/// `colour` as an sRGB-encoded B, G, R, A pixel.
+fn bgra(colour: Color) -> [u8; 4] {
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a channel in 0..=1 scaled to 0..=255"
+    )]
+    let byte = |c: f32| (c * 255.0).round() as u8;
+    let [r, g, b, a] = colour.to_f32();
+    [byte(b), byte(g), byte(r), byte(a)]
+}
+
+/// A light scheme on the reference's: its ground (`Token::Bg`) the colour
+/// a switch to it must show wherever no widget draws.
+const LIGHT: Scheme = kui::theme_rubber::DARK_TITANIUM
+    .derive("Light")
+    .with_dark(false)
+    .with(Token::Bg, Srgb::hex(0xF2_F1_EC));
+
+/// [`app`]'s window with the view `root` makes, its root as `App::run`
+/// builds it, and the installed theme's handle.
+fn app_window<C: Component>(root: impl FnOnce(&mut Setup<'_, '_>) -> C) -> (Harness, Themes) {
+    let app = app().fonts(shared_font_library());
+    let mut themes = None;
+    let harness = Harness::with_options(PIXELS_1X, app.options(), |cx| {
+        app.setup(cx, |cx| {
+            themes = Some(cx.themes());
+            root(cx)
+        })
+    });
+    (harness, themes.expect("the setup ran"))
+}
+
+/// Register [`LIGHT`] and switch to it, at once.
+fn switch_to_light(harness: &mut Harness, themes: Themes) {
+    harness.edit(|lease| {
+        let light = themes.add_scheme(lease, LIGHT);
+        assert!(themes.set_scheme(lease, light));
+    });
+    assert_eq!(harness.step().frames, 1, "the switch presents a frame");
+}
+
 #[test]
-fn the_window_and_its_clear_are_the_deck() {
-    let (opts, _styles) = options_system();
-    assert!(opts.resizable, "M1 window must be resizable");
-    assert_eq!(opts.size, WINDOW_SIZE);
-    assert_eq!(opts.background, DECK);
+fn the_window_s_background_its_clear_and_its_bg_slot_are_one_colour() {
+    let options = app().fonts(shared_font_library()).options();
+    assert_eq!(options.title, "KUI reference");
+    assert!(options.resizable, "M1 window must be resizable");
+    assert_eq!(options.size, WINDOW_SIZE);
+    let ground = THEME.layer_background();
     assert_eq!(
-        DECK,
-        DARK_TITANIUM.layer_background(),
-        "DECK must match DARK_TITANIUM's Token::Bg layer background"
+        options.background, ground,
+        "the window's background is the theme's"
     );
+
+    // The palette's Bg slot as the reference window wrote it is the
+    // background, linear: its bytes through the one sRGB byte table.
+    let (_, _, _, tapped) = spawn_app(PIXELS_1X, None);
+    let slot = usize::from(ChromeBlock::AMBIENT.base()) + Token::Bg as usize;
+    let written = tapped
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .drawn
+        .palette[slot];
+    let [.., a] = ground.to_f32();
+    let linear = [ground.r, ground.g, ground.b].map(srgb8_to_linear);
     assert_eq!(
-        PaletteEntry::from_color(DECK),
-        DARK_TITANIUM.entries()[Token::Bg as usize],
-        "DECK linear clear entry must match DARK_TITANIUM[Token::Bg]"
+        written.rgba,
+        [linear[0], linear[1], linear[2], a],
+        "palette slot Bg is the window's background"
     );
-    // The clear is the deck's bytes through the one sRGB byte table.
-    let deck = [DECK.r, DECK.g, DECK.b].map(|c| f64::from(srgb8_to_linear(c)));
-    let clear = opts.renderer.clear;
-    assert_eq!(
-        [clear.r, clear.g, clear.b, clear.a],
-        [deck[0], deck[1], deck[2], 1.0]
+
+    // The clear colour (a bare root on the same options, which draws
+    // nothing) is the opaque background on every pixel, and so is the deck
+    // (App's root under a view that draws nothing).
+    let bare = Harness::with_options(PIXELS_1X, options, |_| Root::new(Blank));
+    assert!(
+        pixels(&bare).iter().all(|&p| p == bgra(ground)),
+        "the clear is the background"
     );
-    let default = WindowOptions::default().renderer.clear;
-    assert_ne!(
-        [default.r, default.g, default.b, default.a],
-        [clear.r, clear.g, clear.b, clear.a]
+    let (deck, _) = app_window(|_| Blank);
+    assert!(
+        pixels(&deck).iter().all(|&p| p == bgra(ground)),
+        "the deck is the background on every pixel"
     );
+}
+
+#[test]
+fn after_a_scheme_switch_the_ground_shows_the_new_scheme_s_background() {
+    let (dark, light) = (
+        bgra(THEME.layer_background()),
+        bgra(LIGHT.layer_background()),
+    );
+    assert_ne!(dark, light);
+
+    // On App's root, where no widget draws (here, every pixel), the deck
+    // shows the new scheme's background.
+    let (mut blank, themes) = app_window(|_| Blank);
+    assert!(pixels(&blank).iter().all(|&p| p == dark));
+    switch_to_light(&mut blank, themes);
+    assert!(
+        pixels(&blank).iter().all(|&p| p == light),
+        "every pixel no widget covers shows the new background"
+    );
+
+    // Control: a themed root with no deck keeps the clear colour, the old
+    // ground.
+    let options = app().fonts(shared_font_library()).options();
+    let mut bare_themes = None;
+    let mut bare = Harness::with_options(PIXELS_1X, options, |cx| {
+        let themes = THEME.install(cx);
+        bare_themes = Some(themes);
+        themes.root(Blank)
+    });
+    bare.edit(|lease| {
+        let themes = bare_themes.expect("the setup ran");
+        let light = themes.add_scheme(lease, LIGHT);
+        assert!(themes.set_scheme(lease, light));
+    });
+    bare.step();
+    assert!(
+        pixels(&bare).iter().all(|&p| p == dark),
+        "control: without the deck the old clear stays"
+    );
+
+    // The reference screen: the old ground shows widely before the switch
+    // and nowhere after it; the window's corner shows the new one.
+    let (mut screen, themes) = app_window(Reference::new);
+    let grounded = pixels(&screen).iter().filter(|&&p| p == dark).count();
+    // 237,499 of the 1,024,000 at this commit: the gaps between the panels.
+    assert!(
+        grounded > 200_000,
+        "the ground shows widely: {grounded} pixels"
+    );
+    switch_to_light(&mut screen, themes);
+    let after = pixels(&screen);
+    let kept = after.iter().filter(|&&p| p == dark).count();
+    assert_eq!(kept, 0, "no pixel keeps the old ground (of {grounded})");
+    assert_eq!(after[0], light, "the window's corner shows the new ground");
 }
 
 #[test]
@@ -743,16 +881,13 @@ fn scroll_viewport_clips_labels_pixel_exact_at_1x_and_2x() {
 
 #[test]
 fn no_blank_window_from_root_alone() {
-    let fonts = shared_font_library();
-    let (opts, styles) = options_with_fonts(fonts);
-    let env = Env::PANEL
-        .with_viewport(Viewport {
-            width: 1280,
-            height: 800,
-            scale: 1.0,
-        })
-        .with_background(DECK);
-    let harness = Harness::with_root(env, opts.config, |cx| root(cx, styles));
+    let app = app().fonts(shared_font_library());
+    let env = Env::PANEL.with_viewport(Viewport {
+        width: 1280,
+        height: 800,
+        scale: 1.0,
+    });
+    let harness = Harness::with_options(env, app.options(), |cx| app.setup(cx, Reference::new));
     let w = locate_widgets(&harness);
     let all = collect_window_rects(&harness);
     assert!(
@@ -784,11 +919,25 @@ fn no_blank_window_from_root_alone() {
         "all 1,000 keyed ListRow children must be mounted"
     );
     let root_body = harness
-        .body::<Root<Reference>>(harness.root())
-        .expect("root is Root<Reference>");
+        .body::<AppRoot<Reference>>(harness.root())
+        .expect("root is AppRoot<Reference>");
     assert_ne!(
         root_body.look(),
         Look::BARE,
         "root must carry the installed theme look"
+    );
+    // The deck: the root's first child, a leaf covering the window.
+    let deck = nodes
+        .children(harness.root())
+        .and_then(|c| c.into_iter().next())
+        .expect("the root mounts the deck");
+    assert!(
+        nodes
+            .children(deck)
+            .is_none_or(|c| c.into_iter().next().is_none())
+    );
+    assert_eq!(
+        harness.core().phases().rect(deck),
+        Some([0.0, 0.0, 1280.0, 800.0])
     );
 }

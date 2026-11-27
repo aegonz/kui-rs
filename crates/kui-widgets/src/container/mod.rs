@@ -64,6 +64,7 @@ pub enum Tracks {
 
 impl Tracks {
     /// The tracks as a slice.
+    #[must_use]
     pub fn as_slice(&self) -> &[Track] {
         match self {
             Self::Static(slice) => slice,
@@ -72,11 +73,13 @@ impl Tracks {
     }
 
     /// Number of columns.
+    #[must_use]
     pub fn len(&self) -> usize {
         self.as_slice().len()
     }
 
     /// Whether there are no columns.
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.as_slice().is_empty()
     }
@@ -145,6 +148,7 @@ impl GridLayout {
     }
 
     /// The configured column tracks.
+    #[must_use]
     pub fn columns(&self) -> &[Track] {
         self.columns.as_slice()
     }

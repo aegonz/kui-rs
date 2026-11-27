@@ -92,6 +92,7 @@ impl ParentData {
     };
 
     /// A share of `weight`, taken whole ([`Fit::Tight`]).
+    #[must_use]
     pub const fn flex(weight: u16) -> Self {
         Self {
             flex: weight,
@@ -100,6 +101,7 @@ impl ParentData {
     }
 
     /// A share of `weight`, taken up to ([`Fit::Loose`]).
+    #[must_use]
     pub const fn loose(weight: u16) -> Self {
         Self {
             flex: weight,
@@ -128,6 +130,7 @@ impl Constraints {
     pub const UNBOUNDED: Self = Self::loose(Size::new(f32::INFINITY, f32::INFINITY));
 
     /// Exactly `size`.
+    #[must_use]
     pub const fn tight(size: Size) -> Self {
         Self {
             min: size,
@@ -136,6 +139,7 @@ impl Constraints {
     }
 
     /// Up to `max`.
+    #[must_use]
     pub const fn loose(max: Size) -> Self {
         Self {
             min: Size::ZERO,
@@ -151,11 +155,13 @@ impl Constraints {
 
     /// Whether they allow one size alone: a child under them cannot change
     /// size, so a size change below it climbs no further.
+    #[must_use]
     pub fn is_tight(self) -> bool {
         self.min == self.max
     }
 
     /// Whether `min` is finite and at most `max` on each side.
+    #[must_use]
     pub fn is_valid(self) -> bool {
         self.min.is_finite()
             && self.min.width <= self.max.width
@@ -163,6 +169,7 @@ impl Constraints {
     }
 
     /// `size` clamped to these, side by side.
+    #[must_use]
     pub fn constrain(self, size: Size) -> Size {
         Size::new(
             size.width.min(self.max.width).max(self.min.width),
@@ -183,6 +190,7 @@ impl Constraints {
 /// `value` rounded to the device grid of `scale`, in logical units:
 /// `(value · scale).round() / scale`. An infinite value is kept, and so is
 /// a NaN.
+#[must_use]
 pub fn snap(value: f32, scale: f32) -> f32 {
     if value.is_finite() {
         (value * scale).round() / scale
@@ -218,6 +226,7 @@ pub const MAX_TEXT_PX: u32 = 1 << 20;
 /// `17.714285` units, whose product is `30.999998`, so a label that fits
 /// would be cut.
 #[inline]
+#[must_use]
 pub fn text_px(width: f32, scale: f32) -> Option<u32> {
     if !width.is_finite() {
         return None;
@@ -244,6 +253,7 @@ pub fn text_px(width: f32, scale: f32) -> Option<u32> {
 ///
 /// A side that is NaN, or still infinite once clamped (an unbounded
 /// measure under an unbounded constraint), takes `c.min`'s side.
+#[must_use]
 pub fn fit(raw: Size, c: Constraints, scale: f32) -> Size {
     let side = |value: f32, min: f32, max: f32| {
         let clamped = if value.is_nan() {

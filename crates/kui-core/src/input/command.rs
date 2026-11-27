@@ -25,6 +25,7 @@ use super::{Key, Modifiers, NamedKey};
 /// ends, Control-Backspace deleting by decomposing) are not copied, and
 /// Mission Control takes Control-Left and -Right by default. Shift extends
 /// a move and does nothing to a delete, as on macOS.
+#[must_use]
 pub fn text_command(key: Key, modifiers: Modifiers) -> Option<TextCommand> {
     if modifiers.contains(Modifiers::CONTROL) {
         return None;

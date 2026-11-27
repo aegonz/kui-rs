@@ -1013,6 +1013,63 @@ fn reference_and_examples_avoid_post_mount_root_patching() {
     );
 }
 
+/// Names the reference app (its source and its tests) never writes once
+/// `kui::App` builds the window's options from the theme (F-422): the
+/// options themselves, and the palette entry a hand-written clear colour was
+/// converted through.
+const FORBIDDEN_BOOTSTRAP_NAMES: &[&str] = &["WindowOptions", "PaletteEntry"];
+
+fn find_forbidden_bootstrap_names(source: &str) -> Vec<(usize, &'static str)> {
+    let mut hits = Vec::new();
+    for (idx, line) in source.lines().enumerate() {
+        for &name in FORBIDDEN_BOOTSTRAP_NAMES {
+            if line.contains(name) {
+                hits.push((idx + 1, name));
+            }
+        }
+    }
+    hits
+}
+
+#[test]
+fn the_reference_app_names_neither_window_options_nor_palette_entries() {
+    // Positive controls: the scanner catches each name.
+    assert_eq!(
+        find_forbidden_bootstrap_names("let options = WindowOptions::default();"),
+        vec![(1, "WindowOptions")]
+    );
+    assert_eq!(
+        find_forbidden_bootstrap_names("\nPaletteEntry::from_color(DECK)"),
+        vec![(2, "PaletteEntry")]
+    );
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut files = Vec::new();
+    for dir in ["crates/kui-reference/src", "crates/kui-reference/tests"] {
+        collect_rs_files(&root.join(dir), &mut files);
+    }
+    files.sort();
+    assert!(
+        files.len() >= 5,
+        "expected >= 5 source files in kui-reference's src and tests, found {}",
+        files.len()
+    );
+
+    let mut offenders = Vec::new();
+    for file in &files {
+        let src = std::fs::read_to_string(file).expect("read source file");
+        for (line, name) in find_forbidden_bootstrap_names(&src) {
+            let rel = file.strip_prefix(&root).unwrap_or(file);
+            offenders.push(format!("{}:{line}: names `{name}`", rel.display()));
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "kui-reference builds its window by hand again (use `kui::App`):\n{}",
+        offenders.join("\n")
+    );
+}
+
 /// Case-insensitive named-look terms forbidden anywhere inside
 /// `crates/kui-widgets/src/` once named looks live in their own `kui-theme-*`
 /// crates (owner ruling 2026-11-25, R6, Batch 20 N1).

@@ -93,6 +93,7 @@ impl<T> fmt::Debug for Memo<T> {
 impl<T> Memo<T> {
     /// Its source id: what its readers' edges name, as a local's
     /// [`crate::cells::Local::src`] is.
+    #[must_use]
     pub const fn src(&self) -> u32 {
         self.src
     }

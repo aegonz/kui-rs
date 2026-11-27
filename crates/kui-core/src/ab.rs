@@ -911,12 +911,14 @@ pub const STRIP_QUADS: u32 = 43;
 
 /// The grid's lines at tick `t`: 5, then one more every 24 ticks after
 /// tick 16 (the floor's warm-up), up to [`GRID_LINES`] at tick 112.
+#[must_use]
 pub fn grid_lines(t: u64) -> u32 {
     let grown = t.saturating_sub(GROW_FROM) / 24;
     GRID_LINES.min(5 + u32::try_from(grown).unwrap_or(u32::MAX))
 }
 
 /// The strip's quads at tick `t`: 42, and [`STRIP_QUADS`] from tick 76.
+#[must_use]
 pub fn strip_quads(t: u64) -> u32 {
     STRIP_QUADS - u32::from(t < 76)
 }
@@ -1104,7 +1106,7 @@ struct Bars {
 
 impl Body for Bars {
     fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
-        rd.latest(&self.pulse);
+        let _ = rd.latest(&self.pulse);
         let last = self.live.as_ref().map(|tick| rd.latest(tick));
         for bar in 0..CHUNK_BARS {
             let height = match last {

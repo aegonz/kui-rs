@@ -86,6 +86,9 @@
 //! ```
 
 #![forbid(unsafe_code)]
+// On here though the workspace allows it (ADR-056 F-431): a value an app
+// builds and drops by mistake is a compile error, not a silent no-op.
+#![deny(clippy::must_use_candidate)]
 
 // The timing check's `widgets/` frames (kui-render-bench). Not API.
 #[cfg(any(test, feature = "testing"))]
@@ -171,4 +174,4 @@ pub use theme::{AccentBlock, ChromeBlock, Palette, Scheme, Token};
 pub use themes::{FeelId, PaletteId, SchemeId, ThemeState, ThemeWrite, Themes};
 pub use toggle::{OnToggle, Toggle, ToggleBody, toggle_state};
 pub use ui::{Next, Ui};
-pub use widget::{Component, Root, View, Widget};
+pub use widget::{AppRoot, Component, Root, View, Widget};

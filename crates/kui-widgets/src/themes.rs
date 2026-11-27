@@ -359,11 +359,12 @@ impl Registry {
 /// follow the scheme: either may be the window's.
 ///
 /// **The layer background.** It is the scheme's [`Token::Bg`]
-/// ([`Self::layer_background`]), which the app passes as kui-app's
+/// ([`Self::layer_background`]), which `kui::App` passes as kui-app's
 /// `WindowOptions::background` at startup. A scheme switch writes the
-/// palette. The window's clear colour follows the scheme once the
-/// renderer takes it from the `Bg` slot, which it does before the light
-/// scheme lands.
+/// palette. The window's clear colour is fixed at startup, so a window
+/// whose root is an [`crate::AppRoot`] draws a deck in the `Bg` slot under
+/// its view, which follows the switch; the deck can go once the renderer
+/// clears from the `Bg` slot.
 ///
 /// [`Token::Bg`]: crate::Token::Bg
 ///
@@ -435,6 +436,7 @@ impl Themes {
 
     /// The root scope's look with the ambient blocks, which [`Self::root`]
     /// or [`crate::Root::set_look`] gives the window's root.
+    #[must_use]
     pub const fn look(self) -> Look {
         Look::of(self.root)
     }
@@ -445,6 +447,7 @@ impl Themes {
     }
 
     /// The registry's state, which an [`Action`] of a switch names.
+    #[must_use]
     pub const fn state(self) -> StateId<ThemeState> {
         self.state
     }
@@ -491,6 +494,7 @@ impl Themes {
     /// # Panics
     ///
     /// When the window's themes were removed.
+    #[must_use]
     pub fn scheme(self, lease: &Lease<'_>) -> SchemeId {
         self.read(lease).scheme
     }
@@ -500,6 +504,7 @@ impl Themes {
     /// # Panics
     ///
     /// When the window's themes were removed.
+    #[must_use]
     pub fn palette(self, lease: &Lease<'_>) -> PaletteId {
         self.read(lease).palette
     }
@@ -509,6 +514,7 @@ impl Themes {
     /// # Panics
     ///
     /// When the window's themes were removed.
+    #[must_use]
     pub fn feel(self, lease: &Lease<'_>) -> FeelId {
         self.read(lease).feel
     }
@@ -521,6 +527,7 @@ impl Themes {
     /// When the window's themes were removed.
     ///
     /// [`Token::Bg`]: crate::Token::Bg
+    #[must_use]
     pub fn layer_background(self, lease: &Lease<'_>) -> Color {
         self.read(lease).scheme().layer_background()
     }
@@ -553,6 +560,7 @@ impl Themes {
     /// # Panics
     ///
     /// When the window's themes were removed.
+    #[must_use]
     pub fn crossfade(self, lease: &Lease<'_>) -> Duration {
         self.read(lease).crossfade
     }

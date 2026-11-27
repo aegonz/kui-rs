@@ -67,11 +67,13 @@ impl<T> Handle<T> {
     }
 
     /// The slot's index: dense, and below the id space's slot count.
+    #[must_use]
     pub const fn index(self) -> u32 {
         self.index
     }
 
     /// The generation of the occupant this handle names (at least 1).
+    #[must_use]
     pub const fn generation(self) -> u32 {
         self.generation.get()
     }
@@ -206,6 +208,7 @@ impl<T> Ids<T> {
     pub const MAX_SLOTS: u32 = RETIRED;
 
     /// An empty id space.
+    #[must_use]
     pub const fn new() -> Self {
         Self {
             entries: Vec::new(),
@@ -245,6 +248,7 @@ impl<T> Ids<T> {
     }
 
     /// An empty id space with room for `slots` slots before it allocates.
+    #[must_use]
     pub fn with_capacity(slots: usize) -> Self {
         Self {
             entries: Vec::with_capacity(slots),
@@ -254,6 +258,7 @@ impl<T> Ids<T> {
 
     /// Whether a lease would succeed: a slot is free, or the space has
     /// room for a new one.
+    #[must_use]
     pub fn can_lease(&self) -> bool {
         self.can_lease_below(Self::MAX_SLOTS)
     }
@@ -319,6 +324,7 @@ impl<T> Ids<T> {
 
     /// Whether `handle` names its slot's current occupant (and, in a debug
     /// build, was leased by this space).
+    #[must_use]
     pub fn contains(&self, handle: Handle<T>) -> bool {
         self.tagged(handle)
             && self
@@ -328,6 +334,7 @@ impl<T> Ids<T> {
     }
 
     /// The handle of slot `index`'s current occupant, if it has one.
+    #[must_use]
     pub fn live_at(&self, index: u32) -> Option<Handle<T>> {
         let entry = self.entries.get(index as usize)?;
         if entry.link != OCCUPIED {
@@ -341,18 +348,21 @@ impl<T> Ids<T> {
     }
 
     /// How many slots are leased.
+    #[must_use]
     pub const fn live(&self) -> u32 {
         self.live
     }
 
     /// How many slots the space holds, leased, free and retired: one more
     /// than the largest index it ever leased.
+    #[must_use]
     pub const fn slots(&self) -> u32 {
         // At most `MAX_SLOTS` entries are ever pushed.
         self.entries.len() as u32
     }
 
     /// How many slots are retired.
+    #[must_use]
     pub const fn retired(&self) -> u32 {
         self.retired
     }
@@ -392,6 +402,7 @@ impl<T> fmt::Debug for Slab<T> {
 
 impl<T> Slab<T> {
     /// An empty slab.
+    #[must_use]
     pub const fn new() -> Self {
         Self {
             ids: Ids::new(),
@@ -400,6 +411,7 @@ impl<T> Slab<T> {
     }
 
     /// An empty slab with room for `slots` values before it allocates.
+    #[must_use]
     pub fn with_capacity(slots: usize) -> Self {
         Self {
             ids: Ids::with_capacity(slots),
@@ -435,6 +447,7 @@ impl<T> Slab<T> {
     }
 
     /// The value `handle` names, or `None` when the handle is stale.
+    #[must_use]
     pub fn get(&self, handle: Handle<T>) -> Option<&T> {
         if !self.ids.contains(handle) {
             return None;
@@ -460,21 +473,25 @@ impl<T> Slab<T> {
     }
 
     /// Whether `handle` names a value in the slab.
+    #[must_use]
     pub fn contains(&self, handle: Handle<T>) -> bool {
         self.ids.contains(handle)
     }
 
     /// How many values the slab holds.
+    #[must_use]
     pub const fn len(&self) -> usize {
         self.ids.live() as usize
     }
 
     /// Whether the slab holds no value.
+    #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.ids.live() == 0
     }
 
     /// The id space's slot count (see [`Ids::slots`]).
+    #[must_use]
     pub const fn slots(&self) -> u32 {
         self.ids.slots()
     }

@@ -149,21 +149,25 @@ impl Visits {
     }
 
     /// Dry runs (not in [`Self::total`]).
+    #[must_use]
     pub const fn dry_runs(&self) -> u64 {
         self.dry_runs
     }
 
     /// Writes dry runs dropped (not in [`Self::total`]).
+    #[must_use]
     pub const fn dry_writes(&self) -> u64 {
         self.dry_writes
     }
 
     /// Layout rounds past each frame's first (not in [`Self::total`]).
+    #[must_use]
     pub const fn rounds(&self) -> u64 {
         self.rounds
     }
 
     /// Frames whose layout rounds reached the cap (not in [`Self::total`]).
+    #[must_use]
     pub const fn round_caps(&self) -> u64 {
         self.round_caps
     }
@@ -224,84 +228,100 @@ impl Visits {
     }
 
     /// Check-dirty lanes popped and skipped (not in [`Self::total`]).
+    #[must_use]
     pub const fn check_skips(&self) -> u64 {
         self.check_skips
     }
 
     /// Props a reconcile compared (not in [`Self::total`]).
+    #[must_use]
     pub const fn compares(&self) -> u64 {
         self.compares
     }
 
     /// Equal rebinds a reconcile skipped (not in [`Self::total`]).
+    #[must_use]
     pub const fn skips(&self) -> u64 {
         self.skips
     }
 
     /// Inputs dispatched (not in [`Self::total`]).
+    #[must_use]
     pub const fn dispatches(&self) -> u64 {
         self.dispatches
     }
 
     /// Hit tests run (not in [`Self::total`]).
+    #[must_use]
     pub const fn hit_tests(&self) -> u64 {
         self.hit_tests
     }
 
     /// Nodes and index boxes the hit tests tested (not in
     /// [`Self::total`]).
+    #[must_use]
     pub const fn hit_nodes(&self) -> u64 {
         self.hit_nodes
     }
 
     /// Leaves the hit indexes' builds, extensions and shifts wrote (not in
     /// [`Self::total`]).
+    #[must_use]
     pub const fn index_leaves(&self) -> u64 {
         self.index_leaves
     }
 
     /// Commits and dry queries answered by an entry (not in
     /// [`Self::total`]).
+    #[must_use]
     pub const fn layout_hits(&self) -> u64 {
         self.layout_hits
     }
 
     /// Children placed (not in [`Self::total`]).
+    #[must_use]
     pub const fn placements(&self) -> u64 {
         self.placements
     }
 
     /// Read edges written or removed (not in [`Self::total`]).
+    #[must_use]
     pub const fn edge_writes(&self) -> u64 {
         self.edge_writes
     }
 
     /// Reverse entries walked (not in [`Self::total`]).
+    #[must_use]
     pub const fn edges_walked(&self) -> u64 {
         self.edges_walked
     }
 
     /// Nodes visited for lane `lane` (modulo [`LANES`]).
+    #[must_use]
     pub const fn lane(&self, lane: u8) -> u64 {
         self.lanes[lane as usize % LANES]
     }
 
     /// Nodes visited, every lane together.
+    #[must_use]
     pub fn nodes_visited(&self) -> u64 {
         self.lanes.iter().sum()
     }
 
     /// Memo runs.
+    #[must_use]
     pub const fn memo_runs(&self) -> u64 {
         self.memo_runs
     }
 
     /// Ingest calls.
+    #[must_use]
     pub const fn ingests(&self) -> u64 {
         self.ingests
     }
 
     /// Every count together: node visits, memo runs and ingest calls.
+    #[must_use]
     pub fn total(&self) -> u64 {
         self.nodes_visited() + self.memo_runs + self.ingests
     }

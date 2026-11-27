@@ -15,7 +15,7 @@ workspace = true
 
 [features]
 default = ["default-theme"]
-# Soft Rubber default theme bundle (`kui::theme_rubber` + prelude re-exports).
+# Soft Rubber default theme bundle, as `kui::theme_rubber`.
 default-theme = ["dep:kui-theme-rubber"]
 # kui-app's headless harness, as `kui::testing`.
 testing = ["kui-app/testing"]

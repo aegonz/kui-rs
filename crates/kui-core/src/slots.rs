@@ -247,26 +247,31 @@ impl<'a> ChildSlots<'a> {
     }
 
     /// How many children.
+    #[must_use]
     pub fn len(self) -> usize {
         self.table.links.len(self.parent) as usize
     }
 
     /// Whether there is no child.
+    #[must_use]
     pub fn is_empty(self) -> bool {
         self.table.links.len(self.parent) == 0
     }
 
     /// The first child.
+    #[must_use]
     pub fn first(self) -> Option<NodeId> {
         self.table.id_of_linked(self.table.links.first(self.parent))
     }
 
     /// The last child.
+    #[must_use]
     pub fn last(self) -> Option<NodeId> {
         self.table.id_of_linked(self.table.links.last(self.parent))
     }
 
     /// The children, first to last (reversible).
+    #[must_use]
     pub fn iter(self) -> Siblings<'a> {
         Siblings {
             table: self.table,

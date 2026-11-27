@@ -192,6 +192,7 @@ impl<K: DenseKey, V: Copy + Send> LatestMap<K, V> {
     }
 
     /// The map's bit in its window's [`Changes`].
+    #[must_use]
     pub fn id(&self) -> CellId {
         self.mark.id()
     }

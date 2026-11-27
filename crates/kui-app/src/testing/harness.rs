@@ -26,7 +26,7 @@ use kui_types::{Color, Size};
 use crate::drawing::clear_colour;
 use crate::glyphs::{self, GlyphWorker};
 use crate::window::Tap;
-use crate::{CoreWindow, Drawing, SetupCx, Viewport};
+use crate::{CoreWindow, Drawing, SetupCx, Viewport, WindowOptions};
 
 /// Refreshes a new or busy harness may take to settle: its frame, two
 /// idle slots to stop the link, and the reading's arrival.
@@ -213,6 +213,49 @@ impl Harness {
         tap: impl FnMut(&FrameDelta) + Send + 'static,
     ) -> Self {
         Self::make(env, config, root, Some(Box::new(tap)))
+    }
+
+    /// The window [`crate::run`] would open with `options`, at `env`'s
+    /// size: its phases' settings and its background (the renderer's clear
+    /// colour), with the root built through `root` as [`Self::with_root`]
+    /// builds it. The title, size and resizability are a native window's
+    /// and are not read; nor are the renderer's capacities: a drawing
+    /// harness keeps its own smaller ones ([`super::window_config`]).
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::new`].
+    pub fn with_options<B: Body>(
+        env: Env,
+        options: WindowOptions,
+        root: impl FnOnce(&mut SetupCx<'_>) -> B,
+    ) -> Self {
+        Self::make(
+            env.with_background(options.background),
+            options.config,
+            root,
+            None,
+        )
+    }
+
+    /// [`Self::with_options`], with `tap` called with every frame's delta
+    /// from the first ([`CoreWindow::tap`]).
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::new`].
+    pub fn tapped_with_options<B: Body>(
+        env: Env,
+        options: WindowOptions,
+        root: impl FnOnce(&mut SetupCx<'_>) -> B,
+        tap: impl FnMut(&FrameDelta) + Send + 'static,
+    ) -> Self {
+        Self::make(
+            env.with_background(options.background),
+            options.config,
+            root,
+            Some(Box::new(tap)),
+        )
     }
 
     fn make<B: Body>(

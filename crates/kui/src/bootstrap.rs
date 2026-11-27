@@ -1,0 +1,324 @@
+//! [`App`]: one window on a theme, opened in one call (F-422).
+//!
+//! It lives in the facade because it is the one crate that sees both
+//! kui-app's [`kui_app::run`] and kui-widgets' [`Theme`]: kui-app does not
+//! depend on kui-widgets.
+//!
+//! **Cost.** All of it is start-up: the options are built once, the theme
+//! is installed once, and the window's root ([`AppRoot`]) adds one deck
+//! node that runs no lane on a steady frame.
+
+use std::ops::{Deref, DerefMut};
+use std::sync::{Arc, OnceLock};
+
+use kui_app::{RendererCapacity, RunError, SetupCx, WindowOptions};
+use kui_core::phase::Config;
+use kui_text::{FontLibrary, FontLibraryBuilder, StyleId, SystemFonts, TextStyle};
+use kui_types::Size;
+use kui_widgets::{AppRoot, Component, Theme, Themes};
+
+/// A window on `theme`, opened by [`Self::run`].
+///
+/// The theme sets the window's background, its clear colour, its palette
+/// and its text, so an app writes none of them, nor the deck node under its
+/// view ([`AppRoot`]):
+///
+/// ```no_run
+/// use kui::body::{Rd, lane};
+/// use kui::prelude::*;
+///
+/// #[derive(PartialEq)]
+/// struct Hello;
+///
+/// impl Component for Hello {
+///     fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+///         ui.add(Divider::horizontal());
+///     }
+/// }
+///
+/// fn main() -> Result<(), RunError> {
+///     App::new(kui::theme_rubber::THEME)
+///         .title("Hello")
+///         .size(640.0, 400.0)
+///         .resizable(true)
+///         .run(|_cx| Hello)
+/// }
+/// ```
+#[derive(Debug, Clone)]
+#[must_use]
+pub struct App {
+    theme: Theme,
+    title: String,
+    size: Size,
+    resizable: bool,
+    fonts: Option<Arc<FontLibrary>>,
+    styles: Vec<TextStyle>,
+    config: Config,
+}
+
+impl App {
+    /// A window on `theme`: its background, clear colour, palette and
+    /// text. Its title, size and resizability start as
+    /// [`WindowOptions::default`]'s.
+    pub fn new(theme: Theme) -> Self {
+        let WindowOptions {
+            title,
+            size,
+            resizable,
+            config,
+            ..
+        } = WindowOptions::default();
+        Self {
+            theme,
+            title,
+            size,
+            resizable,
+            fonts: None,
+            styles: Vec::new(),
+            config,
+        }
+    }
+
+    /// The window's title.
+    pub fn title(mut self, title: impl Into<String>) -> Self {
+        self.title = title.into();
+        self
+    }
+
+    /// The window's content size, in points.
+    pub fn size(mut self, width: f32, height: f32) -> Self {
+        self.size = Size::new(width, height);
+        self
+    }
+
+    /// Whether the user can resize the window.
+    pub fn resizable(mut self, yes: bool) -> Self {
+        self.resizable = yes;
+        self
+    }
+
+    /// Fonts other than the curated system set, which a window opens with
+    /// when no other is given (tests pass the bundled face).
+    pub fn fonts(mut self, fonts: Arc<FontLibrary>) -> Self {
+        self.fonts = Some(fonts);
+        self
+    }
+
+    /// The app's own text styles, in place of any given before: the id of
+    /// style `i` is [`Self::style_id`] of `i`.
+    ///
+    /// The styles are declared when the options are built
+    /// ([`Theme::text_config`]), which panics if two are equal: each is
+    /// named by its position.
+    pub fn styles(mut self, styles: &[TextStyle]) -> Self {
+        self.styles.clear();
+        self.styles.extend_from_slice(styles);
+        self
+    }
+
+    /// The phases' settings (the node and row capacities among them). The
+    /// window's text is the theme's and the app's styles, whatever text
+    /// `config` holds.
+    pub fn config(mut self, config: Config) -> Self {
+        self.config = config;
+        self
+    }
+
+    /// The id of the app's style `i` ([`Self::styles`]).
+    #[must_use]
+    pub const fn style_id(i: u16) -> StyleId {
+        StyleId::at(i)
+    }
+
+    /// The options [`Self::run`] opens its window with: for the headless
+    /// harness (`kui::testing::Harness::with_options`).
+    ///
+    /// # Panics
+    ///
+    /// When two of the app's styles are equal ([`Self::styles`]).
+    #[must_use]
+    pub fn options(&self) -> WindowOptions {
+        let fonts = self.fonts.clone().unwrap_or_else(system_fonts);
+        let text = self.theme.text_config(fonts, &self.styles);
+        WindowOptions {
+            title: self.title.clone(),
+            size: self.size,
+            resizable: self.resizable,
+            config: self.config.clone().with_text(text),
+            capacity: RendererCapacity::default(),
+            background: self.theme.layer_background(),
+        }
+    }
+
+    /// The window's root, which [`Self::run`] builds as its window opens:
+    /// the theme installed, `root` run with a [`Setup`], and its component
+    /// on the deck ([`AppRoot`]). For the headless harness, with
+    /// [`Self::options`].
+    pub fn setup<C: Component>(
+        &self,
+        cx: &mut SetupCx<'_>,
+        root: impl FnOnce(&mut Setup<'_, '_>) -> C,
+    ) -> AppRoot<C> {
+        let themes = self.theme.install(cx);
+        let component = root(&mut Setup { cx, themes });
+        AppRoot::new(themes, component)
+    }
+
+    /// Open the window and run it until it closes ([`kui_app::run`]): its
+    /// root is [`Self::setup`]'s.
+    ///
+    /// # Errors
+    ///
+    /// As [`kui_app::run`]: no GPU device, no event loop, a window that
+    /// could not be opened, or a UI thread that panicked.
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::options`].
+    pub fn run<C: Component>(
+        self,
+        root: impl FnOnce(&mut Setup<'_, '_>) -> C + 'static,
+    ) -> Result<(), RunError> {
+        let options = self.options();
+        kui_app::run(options, move |cx| self.setup(cx, root))
+    }
+}
+
+/// What an [`App`]'s root closure works with before the first frame: the
+/// window's [`SetupCx`] (and through it the window's lease) by deref, and
+/// the handle of the theme it installed.
+pub struct Setup<'a, 'w> {
+    cx: &'a mut SetupCx<'w>,
+    themes: Themes,
+}
+
+impl Setup<'_, '_> {
+    /// The installed theme's handle: it registers more schemes, palettes
+    /// and feels, and switches them.
+    #[must_use]
+    pub const fn themes(&self) -> Themes {
+        self.themes
+    }
+}
+
+impl<'w> Deref for Setup<'_, 'w> {
+    type Target = SetupCx<'w>;
+
+    fn deref(&self) -> &Self::Target {
+        self.cx
+    }
+}
+
+impl DerefMut for Setup<'_, '_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.cx
+    }
+}
+
+/// The curated system fonts, built once per process.
+fn system_fonts() -> Arc<FontLibrary> {
+    static FONTS: OnceLock<Arc<FontLibrary>> = OnceLock::new();
+    Arc::clone(FONTS.get_or_init(|| {
+        Arc::new(
+            FontLibraryBuilder::default()
+                .system_fonts(SystemFonts::Curated)
+                .build(),
+        )
+    }))
+}
+
+#[cfg(all(test, feature = "default-theme"))]
+mod tests {
+    use std::sync::Arc;
+
+    use kui_app::{RendererCapacity, WindowOptions};
+    use kui_text::{FontLibraryBuilder, TextStyle};
+    use kui_types::Size;
+    use kui_widgets::Theme;
+
+    use super::App;
+
+    const THEME: Theme = kui_theme_rubber::THEME;
+
+    fn no_fonts() -> Arc<kui_text::FontLibrary> {
+        Arc::new(FontLibraryBuilder::default().build())
+    }
+
+    #[test]
+    fn the_options_are_the_app_s_window_on_the_theme_s_background() {
+        let fonts = no_fonts();
+        let options = App::new(THEME)
+            .title("probe")
+            .size(320.0, 200.0)
+            .resizable(false)
+            .fonts(Arc::clone(&fonts))
+            .options();
+        assert_eq!(options.title, "probe");
+        assert_eq!(options.size, Size::new(320.0, 200.0));
+        assert!(!options.resizable);
+        assert_eq!(options.background, THEME.layer_background());
+        assert_ne!(
+            options.background,
+            WindowOptions::default().background,
+            "control: the default background is not the theme's"
+        );
+        assert_eq!(options.capacity, RendererCapacity::default());
+        let text = options.config.text.expect("the window's text");
+        assert!(Arc::ptr_eq(&text.fonts, &fonts), "the fonts given");
+        assert!(text.styles.styles().is_empty(), "no styles but the app's");
+
+        let defaults = App::new(THEME).options();
+        let window = WindowOptions::default();
+        assert_eq!(
+            (defaults.title, defaults.size, defaults.resizable),
+            (window.title, window.size, window.resizable),
+            "a window's defaults when the app sets none"
+        );
+    }
+
+    #[test]
+    fn style_i_is_style_id_i_and_new_styles_replace_the_old() {
+        let styles = [
+            TextStyle::default().font_size(18.0).bold(),
+            TextStyle::default().font_size(14.0),
+            TextStyle::default().font_size(12.0).max_lines(1),
+        ];
+        let options = App::new(THEME)
+            .fonts(no_fonts())
+            .styles(&[TextStyle::default().font_size(40.0)])
+            .styles(&styles)
+            .options();
+        let text = options.config.text.expect("the window's text");
+        assert_eq!(
+            text.styles.styles(),
+            &styles[..],
+            "the last styles given, in order"
+        );
+        for (i, style) in (0_u16..).zip(&styles) {
+            let id = App::style_id(i);
+            assert_eq!(id.index(), usize::from(i));
+            assert_eq!(&text.styles.styles()[id.index()], style);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "declare each style once")]
+    fn two_equal_styles_are_refused() {
+        let style = TextStyle::default().font_size(14.0);
+        let _ = App::new(THEME)
+            .fonts(no_fonts())
+            .styles(&[style, TextStyle::default(), style])
+            .options();
+    }
+
+    #[test]
+    fn the_config_given_is_kept_with_the_app_s_text() {
+        let config = kui_core::phase::Config {
+            nodes: 77,
+            ..kui_core::phase::Config::default()
+        };
+        let options = App::new(THEME).fonts(no_fonts()).config(config).options();
+        assert_eq!(options.config.nodes, 77);
+        assert!(options.config.text.is_some());
+    }
+}

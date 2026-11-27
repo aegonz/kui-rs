@@ -1,6 +1,10 @@
 //! KUI's reference app (`RA0`, M1 "first app"): written purely on the public
-//! app authoring surface through a single import (`use kui::prelude::*;`), with
-//! `kui` as its sole KUI dependency (`crates/kui-core/tests/dependency_gate.rs`).
+//! app authoring surface (`use kui::prelude::*;`, with `kui::body`'s `Rd` and
+//! `lane` for its views' signature), with `kui` as its sole KUI dependency
+//! (`crates/kui-core/tests/dependency_gate.rs`). Its whole bootstrap is
+//! [`app`]: the window, its theme and its styles in one `kui::App`, which
+//! also gives the window its background, its clear colour and the deck under
+//! the view.
 //!
 //! Screen contents (`2026-11-21-plan-amendment.md` §5):
 //! - One resizable window on the Dark Titanium / Persimmon / Soft Rubber theme
@@ -16,15 +20,11 @@
 
 use std::sync::{Arc, OnceLock};
 
+use kui::body::{Rd, lane};
 use kui::prelude::*;
 
 /// The window's theme: Dark Titanium chrome, Persimmon accent, Soft Rubber feel.
-pub const THEME: Theme = Theme::new(DARK_TITANIUM, PERSIMMON, &RUBBER);
-
-/// The deck: the window's ground, under every widget (w-design §6's
-/// elevation 0), derived directly from [`DARK_TITANIUM`]'s
-/// [`Token::Bg`] layer background.
-pub const DECK: Color = DARK_TITANIUM.layer_background();
+pub const THEME: Theme = kui::theme_rubber::THEME;
 
 /// Number of keyed label rows inside the scrolling list.
 pub const LIST_COUNT: u32 = 1_000;
@@ -54,20 +54,35 @@ pub struct AppStyles {
 }
 
 impl AppStyles {
-    /// Declare all styles needed by [`Reference`] into `styles`.
+    /// The styles' ids: style `i` of [`Self::styles`] is `App::style_id(i)`.
+    pub const IDS: Self = Self {
+        heading: App::style_id(0),
+        body: App::style_id(1),
+        value: App::style_id(2),
+        caption: App::style_id(3),
+    };
+
+    /// The styles [`app`] declares, in the order of [`Self::IDS`].
     #[must_use]
-    pub fn declare(styles: &mut DeclaredStyles) -> Self {
-        let heading = styles.declare(&TextStyle::default().font_size(18.0).bold().max_lines(1));
-        let body = styles.declare(&TextStyle::default().font_size(14.0).max_lines(1));
-        let value = styles.declare(&TextStyle::default().font_size(16.0).bold().max_lines(1));
-        let caption = styles.declare(&TextStyle::default().font_size(12.0).max_lines(1));
-        Self {
-            heading,
-            body,
-            value,
-            caption,
-        }
+    pub fn styles() -> [TextStyle; 4] {
+        [
+            TextStyle::default().font_size(18.0).bold().max_lines(1),
+            TextStyle::default().font_size(14.0).max_lines(1),
+            TextStyle::default().font_size(16.0).bold().max_lines(1),
+            TextStyle::default().font_size(12.0).max_lines(1),
+        ]
     }
+}
+
+/// The reference window: [`THEME`], its title, [`WINDOW_SIZE`], resizable,
+/// and [`AppStyles`]. `main` runs it; the headless tests open its options
+/// ([`App::options`]) with the bundled font.
+pub fn app() -> App {
+    App::new(THEME)
+        .title("KUI reference")
+        .size(WINDOW_SIZE.width, WINDOW_SIZE.height)
+        .resizable(true)
+        .styles(&AppStyles::styles())
 }
 
 state! {
@@ -158,10 +173,11 @@ pub struct Reference {
 }
 
 impl Reference {
-    /// Create the screen's window-scoped state and construct the screen over it.
+    /// Create the screen's window-scoped state and construct the screen over
+    /// it: [`app`]'s root.
     #[must_use]
-    pub fn new(lease: &mut Lease<'_>, styles: AppStyles) -> Self {
-        let app = lease.insert_state(|cx| AppState {
+    pub fn new(cx: &mut Setup<'_, '_>) -> Self {
+        let app = cx.insert_state(|cx| AppState {
             count: cx.local(0),
             count_text: cx.local(format_count(0)),
             symbol: FieldState::with_capacity(cx, FIELD_CAPACITY),
@@ -169,11 +185,11 @@ impl Reference {
             submissions: cx.local(0),
             last_submitted: cx.local(InlineText::from_str_truncating(INITIAL_SUBMITTED)),
         });
-        let scroll = lease.insert_state(ScrollState::new);
+        let scroll = cx.insert_state(ScrollState::new);
         Self {
             app,
             scroll,
-            styles,
+            styles: AppStyles::IDS,
         }
     }
 
@@ -197,7 +213,7 @@ impl Component for Reference {
             scroll,
             styles,
         } = *self;
-        ui.surface(Surface::deck().padding(EdgeInsets::all(16.0)), |ui| {
+        ui.padding(EdgeInsets::all(16.0), |ui| {
             ui.column(Flex::column().gap(14.0).cross(Cross::Stretch), |ui| {
                 ui.add(Label::text("KUI Reference - M1", styles.heading));
                 ui.add(Divider::horizontal());
@@ -362,49 +378,4 @@ impl Component for ListRow {
     fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
         ui.add(Label::text(row_label(self.index as usize), self.style));
     }
-}
-
-/// Build the window's root: install [`THEME`], create the screen's state, and
-/// wrap [`Reference`] in the themed [`Root`].
-#[must_use]
-pub fn root(cx: &mut SetupCx<'_>, styles: AppStyles) -> Root<Reference> {
-    let themes = THEME.install(cx);
-    themes.root(Reference::new(cx, styles))
-}
-
-/// Build [`WindowOptions`] and [`AppStyles`] backed by an explicit
-/// [`FontLibrary`] (bundled IBM Plex Sans in headless tests, or curated system
-/// fonts via [`options_system`]).
-#[must_use]
-pub fn options_with_fonts(fonts: Arc<FontLibrary>) -> (WindowOptions, AppStyles) {
-    let mut declared = DeclaredStyles::new();
-    let styles = AppStyles::declare(&mut declared);
-    let config = Config::default().with_text(TextConfig::new(fonts, declared));
-    let mut options = WindowOptions {
-        title: "KUI reference".to_owned(),
-        size: WINDOW_SIZE,
-        resizable: true,
-        config,
-        background: DECK,
-        ..WindowOptions::default()
-    };
-    let clear = &mut options.renderer.clear;
-    (clear.r, clear.g, clear.b, clear.a) =
-        PaletteEntry::from_color(DECK).rgba.map(f64::from).into();
-    (options, styles)
-}
-
-/// Build [`WindowOptions`] and [`AppStyles`] backed by the process-cached
-/// curated host font library (`SystemFonts::Curated`).
-#[must_use]
-pub fn options_system() -> (WindowOptions, AppStyles) {
-    static SYSTEM_FONTS: OnceLock<Arc<FontLibrary>> = OnceLock::new();
-    let fonts = SYSTEM_FONTS.get_or_init(|| {
-        Arc::new(
-            FontLibraryBuilder::default()
-                .system_fonts(SystemFonts::Curated)
-                .build(),
-        )
-    });
-    options_with_fonts(Arc::clone(fonts))
 }

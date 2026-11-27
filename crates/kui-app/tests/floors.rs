@@ -51,11 +51,11 @@ impl Body for Reader {
     fn paint(&mut self, rd: &Rd<'_, Paint>, _cx: &mut PaintCx<'_>) {
         if let Some((other, first)) = &mut self.alternate {
             if *first {
-                rd.latest(other);
+                let _ = rd.latest(other);
             }
             self.seen = rd.latest(&self.count);
             if !*first {
-                rd.latest(other);
+                let _ = rd.latest(other);
             }
             *first = !*first;
         } else {
@@ -703,7 +703,7 @@ impl Body for Row {
         if let Some((other, first)) = &self.alternate
             && first.replace(!first.get())
         {
-            rd.latest(other);
+            let _ = rd.latest(other);
         }
         if let Some(count) = &self.count {
             height += (rd.latest(count) % 4) as f32;
@@ -711,7 +711,7 @@ impl Body for Row {
         if let Some((other, first)) = &self.alternate
             && first.get()
         {
-            rd.latest(other);
+            let _ = rd.latest(other);
         }
         cx.constraints().constrain(Size::new(0.0, height))
     }

@@ -142,6 +142,7 @@ pub struct Flex {
 
 impl Flex {
     /// A row: children at the start and the top, no gap.
+    #[must_use]
     pub const fn row() -> Self {
         Self {
             axis: Axis::Row,
@@ -153,6 +154,7 @@ impl Flex {
     }
 
     /// A column: children at the top and the left, no gap.
+    #[must_use]
     pub const fn column() -> Self {
         Self {
             axis: Axis::Column,

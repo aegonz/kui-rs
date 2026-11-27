@@ -89,11 +89,13 @@ pub struct NodeKind(u16);
 
 impl NodeKind {
     /// Kind `id`.
+    #[must_use]
     pub const fn new(id: u16) -> Self {
         Self(id)
     }
 
     /// The kind's number.
+    #[must_use]
     pub const fn get(self) -> u16 {
         self.0
     }
@@ -110,21 +112,25 @@ impl LaneBits {
     pub const NONE: Self = Self(0);
 
     /// The bits `bits`.
+    #[must_use]
     pub const fn from_bits(bits: u8) -> Self {
         Self(bits)
     }
 
     /// The bits.
+    #[must_use]
     pub const fn bits(self) -> u8 {
         self.0
     }
 
     /// Whether every bit of `other` is set.
+    #[must_use]
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
     }
 
     /// Whether no bit is set.
+    #[must_use]
     pub const fn is_empty(self) -> bool {
         self.0 == 0
     }
@@ -224,21 +230,25 @@ impl NodeFlags {
     pub const AT_MOUNT: Self = Self(Self::OVERLAY.0 | Self::ORIGIN.0 | Self::PAINTS.0);
 
     /// The bits `bits`.
+    #[must_use]
     pub const fn from_bits(bits: u32) -> Self {
         Self(bits)
     }
 
     /// The bits.
+    #[must_use]
     pub const fn bits(self) -> u32 {
         self.0
     }
 
     /// Whether every bit of `other` is set.
+    #[must_use]
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
     }
 
     /// Whether no bit is set.
+    #[must_use]
     pub const fn is_empty(self) -> bool {
         self.0 == 0
     }
@@ -309,6 +319,7 @@ pub struct MountSpec {
 impl MountSpec {
     /// A node of kind `kind` with no flags, no reserve, no rows and no
     /// segment.
+    #[must_use]
     pub const fn new(kind: NodeKind) -> Self {
         Self {
             kind,
@@ -495,6 +506,7 @@ impl NodeTable {
     pub const MAX_NODES: u32 = kui_records::SegmentId::MAX_INDEX + 1;
 
     /// An empty table.
+    #[must_use]
     pub const fn new() -> Self {
         Self {
             ids: Ids::new(),
@@ -532,6 +544,7 @@ impl NodeTable {
 
     /// An empty table with room for `nodes` nodes and `rows` rows before it
     /// allocates.
+    #[must_use]
     pub fn with_capacity(nodes: usize, rows: usize) -> Self {
         Self {
             ids: Ids::with_capacity(nodes),
@@ -710,11 +723,13 @@ impl NodeTable {
     }
 
     /// Whether `id` is mounted.
+    #[must_use]
     pub fn contains(&self, id: NodeId) -> bool {
         self.ids.contains(id)
     }
 
     /// The node `id` names, or `None` when it is not mounted.
+    #[must_use]
     pub fn node(&self, id: NodeId) -> Option<NodeRef<'_>> {
         let index = self.index_of(id)?;
         Some(NodeRef {
@@ -726,11 +741,13 @@ impl NodeTable {
 
     /// The node mounted at slot `index`, if any: for work lists kept by
     /// index.
+    #[must_use]
     pub fn id_at(&self, index: u32) -> Option<NodeId> {
         self.ids.live_at(index)
     }
 
     /// The node mounted at slot `index`, or `None` when the slot is free.
+    #[must_use]
     pub fn node_at(&self, index: u32) -> Option<NodeRef<'_>> {
         let id = self.ids.live_at(index)?;
         Some(NodeRef {
@@ -741,44 +758,52 @@ impl NodeTable {
     }
 
     /// How many nodes are mounted.
+    #[must_use]
     pub const fn len(&self) -> usize {
         self.ids.live() as usize
     }
 
     /// Whether no node is mounted.
+    #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.ids.live() == 0
     }
 
     /// How many slots the table holds: with none retired, the most nodes
     /// that were ever mounted at once. Every node index is below it.
+    #[must_use]
     pub const fn slots(&self) -> u32 {
         self.ids.slots()
     }
 
     /// Slots retired after their last generation (see [`crate::handle`]).
+    #[must_use]
     pub const fn retired(&self) -> u32 {
         self.ids.retired()
     }
 
     /// The roots, in order.
+    #[must_use]
     pub const fn roots(&self) -> ChildSlots<'_> {
         ChildSlots::new(self, NIL)
     }
 
     /// `id`'s children, in order, or `None` when it is not mounted.
+    #[must_use]
     pub fn children(&self, id: NodeId) -> Option<ChildSlots<'_>> {
         Some(ChildSlots::new(self, self.index_of(id)?))
     }
 
     /// `root`'s subtree in tree order, `root` first, or `None` when it is
     /// not mounted.
+    #[must_use]
     pub fn preorder(&self, root: NodeId) -> Option<Preorder<'_>> {
         Some(Preorder::new(self, self.index_of(root)?))
     }
 
     /// `id`, its parent, and so on up to its root (nothing when `id` is not
     /// mounted): the path a key bubbles along.
+    #[must_use]
     pub fn ancestors(&self, id: NodeId) -> Ancestors<'_> {
         Ancestors {
             table: self,
@@ -871,6 +896,7 @@ impl NodeTable {
     }
 
     /// The live nodes' record reserves, summed.
+    #[must_use]
     pub const fn reserve_totals(&self) -> ReserveTotals {
         self.totals
     }
@@ -878,11 +904,13 @@ impl NodeTable {
     /// The largest reserve any node has declared since the table was made,
     /// field by field. It never shrinks, so buffers sized from it never
     /// shrink back under a node that comes and goes.
+    #[must_use]
     pub const fn largest_reserve(&self) -> RecordReserve {
         self.largest
     }
 
     /// Rows owned by live nodes.
+    #[must_use]
     pub const fn live_rows(&self) -> u32 {
         self.row_alloc.live()
     }
@@ -897,11 +925,13 @@ impl NodeTable {
     /// [`kui_records::PropId`]'s index range (2^24 rows), past which
     /// mounts and [`NodeTable::set_rows`] that need a new block fail with
     /// [`NodeError::RowsFull`].
+    #[must_use]
     pub const fn row_slots(&self) -> u32 {
         self.row_alloc.slots()
     }
 
     /// Rows in blocks retired after their last generation.
+    #[must_use]
     pub const fn retired_rows(&self) -> u32 {
         self.row_alloc.retired()
     }
@@ -1155,37 +1185,44 @@ pub struct NodeRef<'a> {
 
 impl<'a> NodeRef<'a> {
     /// Its id.
+    #[must_use]
     pub const fn id(self) -> NodeId {
         self.id
     }
 
     /// Its kind.
+    #[must_use]
     pub fn kind(self) -> NodeKind {
         self.table.kind[self.index as usize]
     }
 
     /// Its parent, or `None` for a root.
+    #[must_use]
     pub fn parent(self) -> Option<NodeId> {
         self.table
             .id_of_linked(self.table.parent[self.index as usize])
     }
 
     /// Its depth: 0 for a root.
+    #[must_use]
     pub fn depth(self) -> u16 {
         self.table.depth[self.index as usize]
     }
 
     /// Its lane bits.
+    #[must_use]
     pub fn lanes(self) -> LaneBits {
         self.table.lanes[self.index as usize]
     }
 
     /// Its flags.
+    #[must_use]
     pub fn flags(self) -> NodeFlags {
         self.table.flags[self.index as usize]
     }
 
     /// Its record reserve.
+    #[must_use]
     pub fn reserve(self) -> RecordReserve {
         self.table.reserve[self.index as usize]
     }
@@ -1193,12 +1230,14 @@ impl<'a> NodeRef<'a> {
     /// Its draw-order label, or `None` until the next
     /// [`NodeTable::label_pending`] after it was mounted or moved. Labels
     /// rise strictly along the whole table's tree order.
+    #[must_use]
     pub fn label(self) -> Option<u64> {
         let label = self.table.label[self.index as usize];
         (label != order::UNLABELLED).then_some(label)
     }
 
     /// Its rows.
+    #[must_use]
     pub fn rows(self) -> NodeRows {
         self.table
             .row_alloc
@@ -1206,6 +1245,7 @@ impl<'a> NodeRef<'a> {
     }
 
     /// Its origin row, when it is a segment root ([`NodeFlags::ORIGIN`]).
+    #[must_use]
     pub fn origin_row(self) -> Option<PropId> {
         self.table
             .row_alloc
@@ -1215,6 +1255,7 @@ impl<'a> NodeRef<'a> {
 
     /// The owned row its descendants hang from, when declared at mount
     /// ([`MountSpec::child_row`]).
+    #[must_use]
     pub fn child_row(self) -> Option<PropId> {
         let slot = self.table.child_row[self.index as usize];
         (slot != NO_CHILD_ROW).then(|| {
@@ -1225,16 +1266,19 @@ impl<'a> NodeRef<'a> {
     }
 
     /// Its children, in order.
+    #[must_use]
     pub const fn children(self) -> ChildSlots<'a> {
         ChildSlots::new(self.table, self.index)
     }
 
     /// The sibling after it.
+    #[must_use]
     pub fn next_sibling(self) -> Option<NodeId> {
         self.table.id_of_linked(self.table.links.next(self.index))
     }
 
     /// The sibling before it.
+    #[must_use]
     pub fn prev_sibling(self) -> Option<NodeId> {
         self.table.id_of_linked(self.table.links.prev(self.index))
     }

@@ -73,6 +73,7 @@ impl Part {
     /// The most records a recipe of this part may draw in one state: the
     /// largest list any state of any feel may draw. A widget reserves it at
     /// mount; [`Feel::fits`] refuses a feel over it.
+    #[must_use]
     pub const fn cap(self) -> u32 {
         match self {
             // Elevated key: two outer shadows, face, two inner shadows.
@@ -233,6 +234,7 @@ pub struct Shade {
 
 impl Shade {
     /// A shadow offset by (`dx`, `dy`) with blur `sigma`.
+    #[must_use]
     pub const fn new(dx: f32, dy: f32, sigma: f32, token: Token) -> Self {
         Self {
             dx,
@@ -244,6 +246,7 @@ impl Shade {
     }
 
     /// This shadow with spread `spread`.
+    #[must_use]
     pub const fn spread(mut self, spread: f32) -> Self {
         self.spread = spread;
         self
@@ -484,6 +487,7 @@ pub struct Recipe {
 impl Recipe {
     /// A static-appearance recipe sharing one [`StateLook`] across every
     /// state, with no press motion and instant transitions.
+    #[must_use]
     pub const fn uniform(
         radius: CornerRadii,
         border_w: f32,
@@ -502,6 +506,7 @@ impl Recipe {
 
     /// A focus-ring recipe drawing `layers` outside its control with zero
     /// radius, border, layout room, and motion.
+    #[must_use]
     pub const fn ring(layers: &'static [Layer]) -> Self {
         Self::uniform(
             CornerRadii::ZERO,
@@ -517,6 +522,7 @@ impl Recipe {
 
     /// A flat surface recipe (such as a deck) drawing `layers` with `ink`,
     /// zero radius/border, and [`Layout::NONE`].
+    #[must_use]
     pub const fn flat(layers: &'static [Layer], ink: Token) -> Self {
         Self::uniform(
             CornerRadii::ZERO,
@@ -531,11 +537,13 @@ impl Recipe {
     }
 
     /// What state `state` draws.
+    #[must_use]
     pub const fn look(&self, state: State) -> &StateLook {
         &self.states[state as usize]
     }
 
     /// The most layers any of its states draws.
+    #[must_use]
     pub const fn most_layers(&self) -> usize {
         let mut most = 0;
         let mut i = 0;
@@ -587,6 +595,7 @@ impl Feel {
     /// Theme crates should assert `const _: () = assert!(FEEL.fits());` at
     /// compile time so every recipe stays within its part's cap and finishes
     /// share one layout.
+    #[must_use]
     pub const fn new(
         name: &'static str,
         recipes: [[&'static Recipe; FINISHES]; PARTS],
@@ -599,11 +608,13 @@ impl Feel {
         }
     }
     /// Part `part`'s recipe in finish `finish`.
+    #[must_use]
     pub const fn recipe(&self, part: Part, finish: Finish) -> &'static Recipe {
         self.recipes[part as usize][finish as usize]
     }
 
     /// Scrollbar geometry metrics for this feel.
+    #[must_use]
     pub const fn scroll_metrics(&self) -> ScrollMetrics {
         self.scroll
     }
@@ -611,6 +622,7 @@ impl Feel {
     /// A feel named `name` with this one's recipes and scrollbar metrics, to
     /// change with [`Self::with`], [`Self::part`], and
     /// [`Self::with_scroll_metrics`].
+    #[must_use]
     pub const fn derive(&self, name: &'static str) -> Self {
         Self {
             name,
@@ -647,6 +659,7 @@ impl Feel {
     /// positive, and scrollbar metrics are finite and positive. A feel that
     /// does not is refused: a `const` / `static` feel asserted with `fits()`
     /// does not compile, and [`crate::Theme::install`] stops on an app's.
+    #[must_use]
     pub const fn fits(&self) -> bool {
         if !(self.scroll.thickness.is_finite()
             && self.scroll.thickness > 0.0
@@ -681,6 +694,7 @@ impl Feel {
 
 /// Whether `recipe`'s transitions stay within [`MOTION_MS`] with finite Bézier
 /// coordinates and its [`Press`] parameters are finite with positive scale.
+#[must_use]
 pub const fn recipe_motion_fits(recipe: &Recipe) -> bool {
     if !(recipe.press.scale.is_finite() && recipe.press.scale > 0.0 && recipe.press.dy.is_finite())
     {

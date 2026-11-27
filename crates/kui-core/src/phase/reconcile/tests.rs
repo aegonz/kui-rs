@@ -692,7 +692,7 @@ impl Body for Binds {
 impl<P: 'static> Body for Counts<P> {
     fn paint(&mut self, rd: &Rd<'_, lane::Paint>, _cx: &mut PaintCx<'_>) {
         self.paints += 1;
-        rd.props::<P>();
+        let _ = rd.props::<P>();
     }
 }
 
@@ -781,7 +781,7 @@ fn props_of_a_plain_node_panic() {
     struct Plain;
     impl Body for Plain {
         fn paint(&mut self, rd: &Rd<'_, lane::Paint>, _cx: &mut PaintCx<'_>) {
-            rd.props::<u64>();
+            let _ = rd.props::<u64>();
         }
     }
     let mut phases = Phases::new(Config::default(), || {}, Plain);
@@ -803,7 +803,7 @@ fn props_of_another_type_panic() {
     struct Reads32;
     impl Body for Reads32 {
         fn paint(&mut self, rd: &Rd<'_, lane::Paint>, _cx: &mut PaintCx<'_>) {
-            rd.props::<u32>();
+            let _ = rd.props::<u32>();
         }
     }
     let mut phases = Phases::new(Config::default(), || {}, Wrong);
@@ -1943,7 +1943,7 @@ impl Body for Tap {
 
     fn paint(&mut self, rd: &Rd<'_, lane::Paint>, _cx: &mut PaintCx<'_>) {
         if self.does & 1 << PAINT != 0 {
-            rd.props::<u64>();
+            let _ = rd.props::<u64>();
         }
     }
 
@@ -1960,7 +1960,7 @@ impl Body for Tap {
             _ => "other",
         };
         if self.does & Self::WRONG != 0 {
-            cx.props::<u32>();
+            let _ = cx.props::<u32>();
         }
         // Another type reads `None` in a release build; a debug one stops
         // (`a_handler_reading_another_props_type_panics`).

@@ -3339,16 +3339,19 @@ impl Lease<'_> {
     }
 
     /// The window's change set.
+    #[must_use]
     pub fn changes(&self) -> &Changes {
         self.phases.changes()
     }
 
     /// The root node.
+    #[must_use]
     pub const fn root(&self) -> NodeId {
         self.phases.root
     }
 
     /// The node table.
+    #[must_use]
     pub const fn nodes(&self) -> &NodeTable {
         &self.phases.tree.table
     }
@@ -3403,6 +3406,7 @@ impl Lease<'_> {
     }
 
     /// The state `id`.
+    #[must_use]
     pub fn state<S: Send + 'static>(&self, id: StateId<S>) -> Option<&S> {
         self.phases.states.get(id)
     }
@@ -3676,6 +3680,7 @@ impl Lease<'_> {
     }
 
     /// Current window [`MotionMode`].
+    #[must_use]
     pub const fn motion_mode(&self) -> MotionMode {
         self.phases.motion_mode()
     }
@@ -3712,6 +3717,7 @@ impl Lease<'_> {
     }
 
     /// `node`'s body, if it is a `B`.
+    #[must_use]
     pub fn body<B: Body>(&self, node: NodeId) -> Option<&B> {
         self.phases.tree.body(node)
     }

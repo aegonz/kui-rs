@@ -108,6 +108,7 @@ pub struct Interaction {
 
 impl Interaction {
     /// The state a recipe draws for it, `enabled` from the props.
+    #[must_use]
     pub const fn state(&self, enabled: bool) -> State {
         if !enabled {
             State::Disabled
@@ -121,6 +122,7 @@ impl Interaction {
     }
 
     /// Whether the focus ring shows: focused by the keyboard, and enabled.
+    #[must_use]
     pub const fn ring(&self, enabled: bool) -> bool {
         enabled && self.ring
     }
@@ -432,6 +434,7 @@ pub struct ButtonBody<C> {
 
 impl<C> ButtonBody<C> {
     /// Its interaction state.
+    #[must_use]
     pub const fn interaction(&self) -> Interaction {
         self.interaction
     }
