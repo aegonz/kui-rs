@@ -151,13 +151,13 @@ pub use container::{Container, GridLayout, Tracks};
 pub use divider::{Divider, DividerBody};
 pub use feel::{ChassisSpec, Feel, Finish, Part, PartDraw, Recipe, State, paint_part};
 pub use field::{
-    DEFAULT_FIELD_RESERVE, DEFAULT_FIELD_WIDTH, FieldAction, FieldLens, FieldSource, FieldState,
-    FieldValue, MIN_FIELD_HEIGHT, TextField, TextFieldBody,
+    DEFAULT_FIELD_RESERVE, DEFAULT_FIELD_WIDTH, FieldAction, FieldSource, FieldState, FieldValue,
+    MIN_FIELD_HEIGHT, TextField, TextFieldBody,
 };
 #[doc(hidden)]
 pub use key::key_at;
 pub use kui_core::anim::MotionMode;
-pub use label::{CellSource, DEFAULT_DYNAMIC_RESERVE, Label, LabelBody, LabelValue};
+pub use label::{DEFAULT_DYNAMIC_RESERVE, Label, LabelBody, LabelValue};
 #[doc(hidden)]
 pub use label::{LabelCell, LabelSource};
 pub use look::{LayoutRef, Look, Mute, RecipeRef, Scope, Theme, Themed, WidgetInput, WidgetProps};

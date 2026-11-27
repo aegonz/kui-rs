@@ -181,18 +181,13 @@ impl FullRa0Scene {
                             ui.grid(GridLayout::new(&FORM_COLUMNS).gap(10.0), |ui| {
                                 ui.add(Label::text("Symbol", self.caption).ink(Token::Muted));
                                 ui.add(
-                                    TextField::of(
-                                        form,
-                                        |m| &m.symbol,
-                                        |m| &mut m.symbol,
-                                        self.body,
-                                    )
-                                    .placeholder("AAPL")
-                                    .width(220.0),
+                                    TextField::of(FormModel::symbol(form), self.body)
+                                        .placeholder("AAPL")
+                                        .width(220.0),
                                 );
                                 ui.add(Label::text("Note", self.caption).ink(Token::Muted));
                                 ui.add(
-                                    TextField::of(form, |m| &m.note, |m| &mut m.note, self.body)
+                                    TextField::of(FormModel::note(form), self.body)
                                         .placeholder("Limit order")
                                         .width(220.0),
                                 );

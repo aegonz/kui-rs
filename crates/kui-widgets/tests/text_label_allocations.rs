@@ -97,11 +97,11 @@ impl Component for Screen {
         ui.column(Flex::column().gap(4.0), |ui| {
             ui.add(Label::text("Static Label", self.single));
             ui.add(Label::text(shared, self.single).ink(Token::Accent));
-            ui.add(Label::of(st, |s| &s.single_text, self.single));
+            ui.add(Label::of(Model::single_text(st), self.single));
             ui.sized(SizedBox::fixed(Size::new(140.0, 24.0)), |ui| {
-                ui.add(Label::of(st, |s| &s.cell_text, self.numeric).align(Align2::RIGHT_CENTER));
+                ui.add(Label::of(Model::cell_text(st), self.numeric).align(Align2::RIGHT_CENTER));
             });
-            ui.add(Label::of(st, |s| &s.count, self.numeric));
+            ui.add(Label::of(Model::count(st), self.numeric));
             ui.add(Label::memo(price_memo, self.numeric));
         });
     }

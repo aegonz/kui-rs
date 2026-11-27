@@ -25,7 +25,7 @@ use kui_core::input::{
 use kui_core::layout::{EdgeInsets, Flex};
 use kui_core::node::NodeId;
 use kui_core::phase::{
-    BUILD, Body, Config, MEASURE, PAINT, PLACE, Phases, Rd, StateId, TextConfig, lane,
+    BUILD, Body, Config, Lens, MEASURE, PAINT, PLACE, Phases, Rd, StateId, TextConfig, lane,
 };
 use kui_core::visits::Visits;
 use kui_counters::alloc::{Counting, Snapshot};
@@ -34,8 +34,8 @@ use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextStyle};
 use kui_widgets::feel::Recipe;
 use kui_widgets::theme::Srgb;
 use kui_widgets::{
-    Component, Feel, FeelId, FieldLens, FieldState, Finish, Palette, PaletteId, Part, Scheme,
-    SchemeId, TextField, TextFieldBody, Theme, Themes, Token, Ui,
+    Component, Feel, FeelId, FieldState, Finish, Palette, PaletteId, Part, Scheme, SchemeId,
+    TextField, TextFieldBody, Theme, Themes, Token, Ui,
 };
 
 #[global_allocator]
@@ -98,12 +98,12 @@ impl Component for AllocScreen {
         ui.padding(EdgeInsets::all(12.0), |ui| {
             ui.column(Flex::column().gap(10.0), |ui| {
                 ui.add(
-                    TextField::of(st, |s| &s.a, |s| &mut s.a, self.style)
+                    TextField::of(FormAllocState::a(st), self.style)
                         .placeholder("Field A")
                         .width(140.0),
                 );
                 ui.add(
-                    TextField::of(st, |s| &s.b, |s| &mut s.b, self.style)
+                    TextField::of(FormAllocState::b(st), self.style)
                         .placeholder("Field B")
                         .width(140.0),
                 );
@@ -331,7 +331,7 @@ fn warm_field_caret_selection_scroll_focus_and_cached_typing_allocate_nothing() 
     let (cold, _) = allocations(|| rig.frame(true));
     assert!(cold > 0, "positive control: cold first frame must allocate");
 
-    let fields = nodes_of::<TextFieldBody<FieldLens<FormAllocState>>>(&rig.phases);
+    let fields = nodes_of::<TextFieldBody<Lens<FormAllocState, FieldState>>>(&rig.phases);
     assert_eq!(fields.len(), 2);
     let b_a = bounds_of(&rig.phases, fields[0]);
     let b_b = bounds_of(&rig.phases, fields[1]);

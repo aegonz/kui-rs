@@ -125,11 +125,11 @@ kui_core::state! {
         /// Each part's recipe in each finish, by `Part` then `Finish`.
         paint: Box<[Local<RecipeRef>]>,
         /// Each part's layout, by `Part`.
-        layout: Box<[Local<LayoutRef>]>,
+        layouts: Box<[Local<LayoutRef>]>,
         /// Scrollbar track/thumb geometry metrics for this feel.
         scroll: Local<ScrollMetrics>,
         /// The feel it holds now: no phase reads it.
-        feel: Untracked<&'static Feel>,
+        held_feel: Untracked<&'static Feel>,
     }
 }
 
@@ -150,7 +150,7 @@ impl Scope {
     /// to the held feel's, not always the same static, since its cell
     /// keeps an equal layout ([`LayoutRef`]).
     pub fn layout<'f, L: Lane>(&'f self, rd: &Rd<'f, L>, part: Part) -> &'static Layout {
-        rd.local(&self.layout[part as usize]).0
+        rd.local(&self.layouts[part as usize]).0
     }
 
     /// Scrollbar metrics for the held feel, read in `rd`'s lane: a feel switch
@@ -161,7 +161,7 @@ impl Scope {
 
     /// The feel it holds, read outside the phases.
     pub fn feel(&self, lease: &Lease<'_>) -> &'static Feel {
-        self.feel.get(lease)
+        self.held_feel.get(lease)
     }
 
     /// A scope's cells holding `feel`'s recipes and layouts.
@@ -174,12 +174,12 @@ impl Scope {
                     ))
                 })
                 .collect(),
-            layout: Part::ALL
+            layouts: Part::ALL
                 .iter()
                 .map(|&part| cx.local(LayoutRef(feel.recipe(part, Finish::Neutral).layout)))
                 .collect(),
             scroll: cx.local(feel.scroll_metrics()),
-            feel: Untracked::new(feel),
+            held_feel: Untracked::new(feel),
         }
     }
 
@@ -189,18 +189,18 @@ impl Scope {
     /// changed recipe and Measure on those of a changed layout alone. The
     /// feel it holds already writes nothing and compares nothing.
     pub(crate) fn hold(&mut self, marks: &mut Marks, feel: &'static Feel) {
-        if std::ptr::eq(*self.feel.get_mut(), feel) {
+        if std::ptr::eq(*self.held_feel.get_mut(), feel) {
             return;
         }
         for (i, cell) in self.paint.iter_mut().enumerate() {
             let recipe = feel.recipe(Part::ALL[i / FINISHES], Finish::ALL[i % FINISHES]);
             cell.set(marks, RecipeRef(recipe));
         }
-        for (cell, &part) in self.layout.iter_mut().zip(&Part::ALL) {
+        for (cell, &part) in self.layouts.iter_mut().zip(&Part::ALL) {
             cell.set(marks, LayoutRef(feel.recipe(part, Finish::Neutral).layout));
         }
         self.scroll.set(marks, feel.scroll_metrics());
-        *self.feel.get_mut() = feel;
+        *self.held_feel.get_mut() = feel;
     }
 }
 

@@ -90,7 +90,7 @@ kui_core::state! {
     /// content or viewport shrinks); [`Self::shown_offset`] returns the
     /// clamped offset actually drawn.
     pub struct ScrollState {
-        pub(crate) offset: Local<[f32; 2]>,
+        pub(crate) stored_offset: Local<[f32; 2]>,
         // Written in Place, read in Paint (ScrollBar) and Props only: kept
         // private (no `&Local` accessor) so Build/Measure cannot read it and
         // trigger deferred phase-write violations.
@@ -107,14 +107,14 @@ impl ScrollState {
     /// Scroll state starting at `[x, y]` (clamped to finite non-negative points).
     pub fn at(cx: &mut StateCx<'_, Self>, x: f32, y: f32) -> Self {
         Self {
-            offset: cx.local([sanitize_offset(x), sanitize_offset(y)]),
+            stored_offset: cx.local([sanitize_offset(x), sanitize_offset(y)]),
             placed: cx.local(Placed::default()),
         }
     }
 
     /// The `Local<[f32; 2]>` cell holding the stored logical `[x, y]` offset.
     pub const fn offset(&self) -> &Local<[f32; 2]> {
-        &self.offset
+        &self.stored_offset
     }
 
     /// Read the stored (unclamped) `[x, y]` logical scroll offset through
@@ -126,7 +126,7 @@ impl ScrollState {
     pub fn get_offset(lease: &Lease<'_>, state: StateId<Self>) -> [f32; 2] {
         lease
             .state(state)
-            .map_or([0.0, 0.0], |st| *st.offset.get(lease))
+            .map_or([0.0, 0.0], |st| *st.stored_offset.get(lease))
     }
 
     /// Read the last placed [`ScrollExtent`] (content and viewport sizes in
@@ -152,7 +152,7 @@ impl ScrollState {
         let cur = Self::get_offset(lease, state);
         if next != cur {
             lease.update(state, |st, marks| {
-                st.offset.set(marks, next);
+                st.stored_offset.set(marks, next);
             });
         }
     }

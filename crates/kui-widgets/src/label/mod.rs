@@ -7,9 +7,9 @@
 //! Three constructors match the three lifetimes of text in KUI:
 //! - [`Label::text`]: prop-bound `'static` or pointer-shared [`Text`].
 //! - [`Label::of`]: reads a state cell ([`Local`], [`Latest`], [`Shared`] or
-//!   [`Memo`]) directly in Measure and Paint via a selector `fn(&S) -> &C`
-//!   compared with [`std::ptr::fn_addr_eq`], so a ticking value re-runs only
-//!   that label's Measure and Paint (`0` Builds on the enclosing component).
+//!   [`Memo`]) directly in Measure and Paint through the field's [`Lens`]
+//!   (`state!` makes one per field), so a ticking value re-runs only that
+//!   label's Measure and Paint (`0` Builds on the enclosing component).
 //! - [`Label::memo`]: reads a [`Memo<T>`] directly in Measure and Paint; when
 //!   paired with [`InlineText`], sub-precision ticks backdate in the memo and
 //!   run `0` Build, `0` Measure, and `0` Paint.
@@ -18,7 +18,6 @@
 //! feel cells (feel switches skip it), and resolves ink through the palette
 //! (scheme and palette switches update it with `0` lane runs).
 
-use std::fmt;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
@@ -26,7 +25,7 @@ use kui_core::cells::{ByPtr, Latest, Local, Shared, Words};
 use kui_core::layout::{Align, Align2, Size};
 use kui_core::node::{MountSpec, RecordReserve, SegmentSpec};
 use kui_core::numeric::{MAX_NUM_BYTES, Num, NumBuf};
-use kui_core::phase::{Body, MeasureCx, Memo, PaintCx, Rd, State, StateId, TextSize, lane};
+use kui_core::phase::{Body, Lens, MeasureCx, Memo, PaintCx, Rd, State, TextSize, lane};
 use kui_records::Paint;
 use kui_text::StyleId;
 
@@ -394,38 +393,6 @@ impl<T: LabelValue> LabelCell for Memo<T> {
     }
 }
 
-/// A leaf cell selector carried by [`Label::of`]: the state handle and a
-/// selector function pointer compared by address via [`std::ptr::fn_addr_eq`].
-pub struct CellSource<S, C> {
-    state: StateId<S>,
-    selector: fn(&S) -> &C,
-}
-
-impl<S, C> Clone for CellSource<S, C> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<S, C> Copy for CellSource<S, C> {}
-
-impl<S, C> PartialEq for CellSource<S, C> {
-    fn eq(&self, other: &Self) -> bool {
-        self.state == other.state && std::ptr::fn_addr_eq(self.selector, other.selector)
-    }
-}
-
-impl<S, C> Eq for CellSource<S, C> {}
-
-impl<S, C> fmt::Debug for CellSource<S, C> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CellSource")
-            .field("state", &self.state)
-            .field("selector", &(self.selector as *const ()))
-            .finish()
-    }
-}
-
 /// Where a [`Label`] obtains its text in Measure and Paint.
 ///
 /// Sealed: construct labels with [`Label::text`], [`Label::of`], or
@@ -476,16 +443,15 @@ impl LabelSource for Text {
     }
 }
 
-impl<S: State, C: LabelCell> sealed::Sealed for CellSource<S, C> {}
-impl<S: State, C: LabelCell> LabelSource for CellSource<S, C> {
+impl<S: State, C: LabelCell> sealed::Sealed for Lens<S, C> {}
+impl<S: State, C: LabelCell> LabelSource for Lens<S, C> {
     fn measure_source(
         &self,
         rd: &Rd<'_, lane::Measure>,
         cx: &mut MeasureCx<'_>,
         style: StyleId,
     ) -> TextSize {
-        let cell = (self.selector)(rd.state(self.state));
-        cell.measure_cell(rd, cx, style)
+        rd.field(*self).measure_cell(rd, cx, style)
     }
 
     fn paint_source(
@@ -497,8 +463,7 @@ impl<S: State, C: LabelCell> LabelSource for CellSource<S, C> {
         align: Align2,
         paint: Paint,
     ) {
-        let cell = (self.selector)(rd.state(self.state));
-        cell.paint_cell(rd, cx, at, style, align, paint);
+        rd.field(*self).paint_cell(rd, cx, at, style, align, paint);
     }
 }
 
@@ -549,7 +514,7 @@ impl<T: LabelValue> LabelSource for Memo<T> {
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Label<Source = Text> {
-    /// Text source: prop [`Text`], leaf [`CellSource`], or [`Memo`].
+    /// Text source: prop [`Text`], a cell's [`Lens`], or [`Memo`].
     pub source: Source,
     /// Declared text style id (`DeclaredStyles::declare`).
     pub style: StyleId,
@@ -581,17 +546,14 @@ impl Label<Text> {
     }
 
     /// A leaf-reading label that reads a state cell (`Local`, `Latest`,
-    /// `Shared`, or `Memo`) directly in Measure and Paint. Updates to that cell
-    /// re-run only this label's Measure and Paint (`0` Builds on the enclosing
-    /// component).
+    /// `Shared`, or `Memo`) directly in Measure and Paint, through the
+    /// cell's [`Lens`] (`AppState::count(st)`, which `state!` makes).
+    /// Updates to that cell re-run only this label's Measure and Paint (`0`
+    /// Builds on the enclosing component).
     #[must_use]
-    pub const fn of<S: State, C: LabelCell>(
-        state: StateId<S>,
-        selector: fn(&S) -> &C,
-        style: StyleId,
-    ) -> Label<CellSource<S, C>> {
+    pub const fn of<S: State, C: LabelCell>(cell: Lens<S, C>, style: StyleId) -> Label<Lens<S, C>> {
         Label {
-            source: CellSource { state, selector },
+            source: cell,
             style,
             ink: Token::Text,
             align: Align2::LEFT_TOP,

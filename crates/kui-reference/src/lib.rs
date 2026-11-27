@@ -246,7 +246,7 @@ impl Component for CounterPanel {
                             ui.add(Button::labeled("Increment", styles.body, inc));
                             ui.sized(SizedBox::fixed(Size::new(160.0, 26.0)), |ui| {
                                 ui.add(
-                                    Label::of(self.app, |s| &s.count_text, styles.value)
+                                    Label::of(AppState::count_text(self.app), styles.value)
                                         .align(Align2::LEFT_CENTER),
                                 );
                             });
@@ -282,14 +282,14 @@ impl Component for FormPanel {
                     ui.grid(GridLayout::new(&FORM_COLUMNS).gap(10.0), |ui| {
                         ui.add(Label::text("Symbol", styles.caption).ink(Token::Muted));
                         ui.add(
-                            TextField::of(self.app, |s| &s.symbol, |s| &mut s.symbol, styles.body)
+                            TextField::of(AppState::symbol(self.app), styles.body)
                                 .placeholder("AAPL")
                                 .width(220.0)
                                 .on_submit(on_submit),
                         );
                         ui.add(Label::text("Note", styles.caption).ink(Token::Muted));
                         ui.add(
-                            TextField::of(self.app, |s| &s.note, |s| &mut s.note, styles.body)
+                            TextField::of(AppState::note(self.app), styles.body)
                                 .placeholder("Limit order")
                                 .width(220.0)
                                 .on_submit(on_submit),
@@ -300,7 +300,7 @@ impl Component for FormPanel {
                         ui.add(Button::labeled("Submit", styles.body, on_submit).primary());
                         ui.flex(1).sized(SizedBox::height(20.0), |ui| {
                             ui.add(
-                                Label::of(self.app, |s| &s.last_submitted, styles.caption)
+                                Label::of(AppState::last_submitted(self.app), styles.caption)
                                     .ink(Token::Muted)
                                     .align(Align2::LEFT_CENTER),
                             );

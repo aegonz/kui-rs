@@ -130,7 +130,7 @@ impl Body for ScrollPortBody {
         let port = rd.props::<ScrollPort>();
         let st = rd.state(port.state);
         let Placed { extent, scale } = *rd.local(&st.placed);
-        let raw = *rd.local(&st.offset);
+        let raw = *rd.local(&st.stored_offset);
         let max = max_offset(extent, port.axes);
         let [sx, sy] = clamp_offset(raw, max, port.axes);
         let tx = snap_scroll(-sx, scale);
