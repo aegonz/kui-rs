@@ -278,8 +278,15 @@ pub(crate) struct Scratch {
     /// The nodes whose Paint asked for a `Props` run
     /// (`PaintCx::request_props`), until the pass's boundary lists them.
     /// Held here, behind the painter's box, so `Phases` does not grow.
+    /// Reserved for [`PROPS_ASKS`] at creation, so the first asks never
+    /// allocate inside Paint (fix-check N1); a Paint pass with more grows
+    /// it once.
     pub(crate) props_asks: Vec<NodeId>,
 }
+
+/// The `Props` asks one Paint pass holds without allocating: a drifting
+/// control's resize or a look swap it caught ([`Scratch::props_asks`]).
+const PROPS_ASKS: usize = 16;
 
 impl Scratch {
     fn new() -> Self {
@@ -290,7 +297,7 @@ impl Scratch {
             grows: 0,
             bad_groups: 0,
             textless: 0,
-            props_asks: Vec::new(),
+            props_asks: Vec::with_capacity(PROPS_ASKS),
         }
     }
 

@@ -443,7 +443,8 @@ const fn to_emitter_curve(curve: Curve) -> Option<EmitterCurve> {
 }
 
 /// [`Sprite::Spark`]'s greatest half-length over its radius (the shader's
-/// `SPARK_MAX_LEN_SCALE`).
+/// `SPARK_MAX_LEN_SCALE`, which a test keeps equal: review S5's reach bound
+/// depends on it).
 const SPARK_MAX_LEN_SCALE: f32 = 5.0;
 
 impl Emitter {
@@ -1012,4 +1013,33 @@ pub(crate) fn play_recipe(
         }
     }
     accepted
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SPARK_MAX_LEN_SCALE;
+
+    /// The reach bound's spark length cap is the emitter shader's
+    /// (fix-check N3): the shader's text declares the same value.
+    #[test]
+    fn spark_max_len_scale_matches_the_emitter_shader() {
+        const SHADER: &str = include_str!("../../kui-render/src/shaders/emitter.wgsl");
+        let literal = SHADER
+            .lines()
+            .find_map(|line| {
+                line.trim()
+                    .strip_prefix("const SPARK_MAX_LEN_SCALE: f32 = ")
+            })
+            .expect("the emitter shader declares SPARK_MAX_LEN_SCALE");
+        let shader: f32 = literal
+            .trim_end_matches(';')
+            .trim()
+            .parse()
+            .expect("a float literal");
+        assert_eq!(
+            shader.to_bits(),
+            SPARK_MAX_LEN_SCALE.to_bits(),
+            "fx.rs has {SPARK_MAX_LEN_SCALE}, emitter.wgsl has {shader}"
+        );
+    }
 }
