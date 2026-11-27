@@ -627,6 +627,12 @@ impl<C: Click, W: CueTrigger> Button<C, W> {
     /// (`Cue::App0..=Cue::App3`) whenever its value changes, running only
     /// `Props` on this button (zero Build, zero Paint).
     ///
+    /// A new watch starts from the value it first reads: a rebuild that
+    /// names another `state`, `selector` or `cue` plays nothing for a change
+    /// in that same frame (review M4). The watch is compared by the
+    /// selector's address, so two code sites naming the same selector
+    /// function may count as different watches and drop that one cue too.
+    ///
     /// # Panics
     ///
     /// When `cue` is not an application cue (`Cue::App0..=Cue::App3`).
