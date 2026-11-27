@@ -20,10 +20,10 @@ use kui_text::StyleId;
 use crate::button::Interaction;
 use crate::chassis::{self, ChassisMotion};
 use crate::control::{content_max_width, control_cursor, control_spec, measure_labeled, press_dy};
-use crate::feel::{Finish, Part, PartDraw, Recipe, State, paint_part, paint_part_styled};
+use crate::feel::{Feel, Finish, Part, PartDraw, Recipe, State, paint_part, paint_part_styled};
 use crate::fx::{EffectSet, FxOverride};
 use crate::kinds;
-use crate::look::{Look, Mute, WidgetInput, WidgetProps};
+use crate::look::{Look, Mute, Themed, WidgetInput, WidgetProps};
 use crate::text::Text;
 use crate::theme::Token;
 use crate::widget::Widget;
@@ -324,26 +324,16 @@ impl<C> ToggleBody<C> {
     #[inline(never)]
     fn props_ambient_cold(
         &mut self,
-        rd: &Rd<'_, lane::Props>,
         cx: &mut PropsCx<'_>,
-        toggle: &Toggle<C>,
-        look: Look,
+        toggle: &Themed<Toggle<C>>,
+        feel: Option<&'static Feel>,
     ) {
-        let feel = look.try_feel_in_props(rd, cx);
+        let look = toggle.look;
+        let target = chassis::ControlTarget::new(look, Part::Key, toggle.finish, toggle.enabled);
         let state = toggle_state(self.interaction, toggle.enabled, toggle.checked);
         let focused = self.interaction.ring(toggle.enabled);
-        if self.motion.sync_ambient_cold(
-            cx,
-            look,
-            feel,
-            Part::Key,
-            toggle.finish,
-            toggle.fx,
-            state,
-            focused,
-        ) {
-            let _ = look.ambient_gen(rd);
-        }
+        self.motion
+            .sync_ambient_cold(cx, target, feel, toggle.fx, state, focused);
         self.motion.write_props(cx, look, toggle.enabled);
     }
 }
@@ -373,7 +363,7 @@ impl<C: OnToggle> Body for ToggleBody<C> {
         }
         let size = cx.size();
         if !cx.is_recheck() {
-            self.motion.note_size(size);
+            self.motion.note_size(cx, size);
         }
         let state = toggle_state(self.interaction, toggle.enabled, toggle.checked);
         let insets = recipe.layout.insets;
@@ -410,8 +400,9 @@ impl<C: OnToggle> Body for ToggleBody<C> {
 
     fn props(&mut self, rd: &Rd<'_, lane::Props>, cx: &mut PropsCx<'_>) {
         let toggle = rd.widget::<Toggle<C>>();
-        if cx.full() || self.motion.needs_ambient_check() || toggle.fx.is_override() {
-            self.props_ambient_cold(rd.unpropped(), cx, toggle, toggle.look);
+        let feel = toggle.look.props_feel(rd, cx);
+        if cx.full() || self.motion.needs_ambient_sync(feel) || toggle.fx.is_override() {
+            self.props_ambient_cold(cx, toggle, feel);
             return;
         }
         self.motion.write_props(cx, toggle.look, toggle.enabled);

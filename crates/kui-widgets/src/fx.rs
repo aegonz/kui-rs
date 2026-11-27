@@ -215,8 +215,10 @@ pub struct Ambient {
 
 impl Ambient {
     /// Whether this ambient declaration satisfies all compile-time `WFX2`
-    /// invariants (non-empty `when`, finite parameters, `period_ms >= 100`,
-    /// valid emitter & reach).
+    /// invariants: a non-empty `when`, finite parameters, `period_ms >= 100`,
+    /// an emitter that fits, and a drift that stays within its `reach` over
+    /// one period ([`Emitter::extent`], review S5). A drift anchored at
+    /// [`Anchor::Pointer`] is refused: `Props` has no pointer (review M6).
     #[must_use]
     pub const fn fits(&self) -> bool {
         if self.when.is_empty() {
@@ -241,14 +243,16 @@ impl Ambient {
             AmbientKind::Drift {
                 emitter,
                 period_ms,
+                anchor,
                 reach,
-                ..
             } => {
                 period_ms >= MIN_AMBIENT_PERIOD_MS
+                    && !matches!(anchor, Anchor::Pointer)
                     && reach.is_finite()
                     && reach >= 0.0
                     && reach <= FX_REACH
                     && emitter.fits()
+                    && emitter.extent(period_ms) <= reach
             }
         }
     }
@@ -422,22 +426,22 @@ const fn curve_is_finite(curve: Curve) -> bool {
     }
 }
 
-const fn to_emitter_curve(curve: Curve) -> EmitterCurve {
+/// The emitter's form of `curve`, when it has one: the shader draws
+/// linear, ease-out and ease-in-out only, so [`Curve::Snap`] and a
+/// [`Curve::CubicBezier`] have none, and [`Emitter::fits`] refuses them
+/// (review S6: never a guess at the nearest).
+const fn to_emitter_curve(curve: Curve) -> Option<EmitterCurve> {
     match curve {
-        Curve::Linear | Curve::Snap => EmitterCurve::Linear,
-        Curve::EaseOut => EmitterCurve::EaseOut,
-        Curve::EaseInOut => EmitterCurve::EaseInOut,
-        Curve::CubicBezier([x1, y1, x2, y2]) => {
-            if x1 <= 0.45 && y2 >= 0.85 {
-                EmitterCurve::EaseOut
-            } else if y1 <= 0.15 && x2 >= 0.75 && y2 <= 0.55 {
-                EmitterCurve::EaseIn
-            } else {
-                EmitterCurve::EaseInOut
-            }
-        }
+        Curve::Linear => Some(EmitterCurve::Linear),
+        Curve::EaseOut => Some(EmitterCurve::EaseOut),
+        Curve::EaseInOut => Some(EmitterCurve::EaseInOut),
+        Curve::Snap | Curve::CubicBezier(_) => None,
     }
 }
+
+/// [`Sprite::Spark`]'s greatest half-length over its radius (the shader's
+/// `SPARK_MAX_LEN_SCALE`).
+const SPARK_MAX_LEN_SCALE: f32 = 5.0;
 
 impl Emitter {
     /// Whether this emitter satisfies all compile-time `WFX1` budgets and
@@ -474,7 +478,7 @@ impl Emitter {
                     && size[0] >= 0.0
                     && size[1] >= 0.0
                     && (size[0] > 0.0 || size[1] > 0.0)
-                    && curve_is_finite(fade)
+                    && to_emitter_curve(fade).is_some()
                     && !matches!(token, Token::Clear)
             }
             Self::Ring {
@@ -495,10 +499,52 @@ impl Emitter {
                     && width[0] >= 0.0
                     && width[1] >= 0.0
                     && (width[0] > 0.0 || width[1] > 0.0)
-                    && curve_is_finite(ease)
-                    && curve_is_finite(fade)
+                    && to_emitter_curve(ease).is_some()
+                    && to_emitter_curve(fade).is_some()
                     && !matches!(token, Token::Clear)
             }
+        }
+    }
+
+    /// A conservative bound, in logical points, on how far this emitter
+    /// draws from its anchor over its first `ms` milliseconds of age (a
+    /// one-shot's life, a drift's period): a burst particle's farthest
+    /// travel, `speed_max · min(t, 1 / drag) + ½·|gravity|·t²`, plus its
+    /// sprite's half-extent (a spark's half-length is at most five times its
+    /// radius); a ring's outer edge, `max(from, to) + max(width) / 2`. The
+    /// anchor lies within the control, so this bounds the reach outside it
+    /// (review S5). Meaningful for an emitter that [`Self::fits`].
+    #[must_use]
+    pub const fn extent(&self, ms: u16) -> f32 {
+        let t = ms as f32 * 0.001;
+        match *self {
+            Self::Burst {
+                speed,
+                gravity,
+                drag,
+                size,
+                shape,
+                ..
+            } => {
+                let moving = if drag > 0.0 { (1.0 / drag).min(t) } else { t };
+                let radius = 0.5 * size[0].max(size[1]);
+                let sprite = match shape {
+                    Sprite::Dot => radius,
+                    Sprite::Spark => radius * SPARK_MAX_LEN_SCALE,
+                };
+                speed[1] * moving + 0.5 * gravity.abs() * t * t + sprite
+            }
+            Self::Ring {
+                from, to, width, ..
+            } => from.max(to) + 0.5 * width[0].max(width[1]),
+        }
+    }
+
+    /// The palette token this emitter draws in.
+    #[must_use]
+    pub const fn token(&self) -> Token {
+        match *self {
+            Self::Burst { token, .. } | Self::Ring { token, .. } => token,
         }
     }
 
@@ -528,7 +574,8 @@ pub struct EffectRecipe {
 
 impl EffectRecipe {
     /// Whether this recipe fits within [`FX_EMITTERS`], [`FX_PARTICLES`],
-    /// [`FX_LIFE_MS`], [`FX_REACH`], and all emitter invariants.
+    /// [`FX_LIFE_MS`], [`FX_REACH`], and all emitter invariants, with every
+    /// emitter within `reach` over its life ([`Emitter::extent`], review S5).
     #[must_use]
     pub const fn fits(&self) -> bool {
         if self.emitters.is_empty() || self.emitters.len() > FX_EMITTERS {
@@ -542,7 +589,8 @@ impl EffectRecipe {
         }
         let mut i = 0;
         while i < self.emitters.len() {
-            if !self.emitters[i].fits() {
+            let emitter = &self.emitters[i];
+            if !emitter.fits() || emitter.extent(self.life_ms) > self.reach {
                 return false;
             }
             i += 1;
@@ -648,6 +696,9 @@ impl EffectSet {
     }
 
     /// Whether every cue recipe and ambient entry in this set fits for `part`.
+    /// Every part has the same budgets today, so this is [`Self::fits`]: the
+    /// part names where the set attaches, for a budget that comes to differ
+    /// by part (review M6).
     #[must_use]
     pub const fn fits_part(&self, _part: Part) -> bool {
         self.fits()
@@ -803,9 +854,9 @@ pub(crate) const fn emitter_seed(node: NodeId, slot: u8, salt: u64) -> u32 {
 }
 
 /// Build one resolved [`EmitterRec`] from a declarative [`Emitter`] and
-/// [`EffectRecipe`]. Returns `None` for invalid/clear tokens or zero lifetime.
+/// [`EffectRecipe`], for core to stamp when it publishes. Returns `None` for
+/// a clear token, a zero lifetime or a curve the emitter cannot draw.
 #[must_use]
-#[allow(clippy::too_many_arguments)]
 pub fn build_emitter_rec(
     emitter: &Emitter,
     recipe: &EffectRecipe,
@@ -813,92 +864,57 @@ pub fn build_emitter_rec(
     size: Size,
     pointer: Option<Point>,
     row: RowIndex,
-    start_ns: u64,
     seed: u32,
 ) -> Option<EmitterRec> {
     if recipe.life_ms == 0 {
         return None;
     }
     let anchor = resolve_anchor(recipe.anchor, size, pointer);
-    match *emitter {
-        Emitter::Burst {
-            count,
-            speed,
-            cone,
-            gravity,
-            drag,
-            size: p_size,
-            fade,
-            token,
-            blend,
-            shape,
-        } => {
-            let slot = palette_slot(look, token)?;
-            Some(EmitterRec::burst(BurstSpec {
-                anchor,
-                count,
-                speed,
-                cone: [cone[0].to_radians(), cone[1].to_radians()],
-                gravity,
-                drag,
-                size: p_size,
-                fade: to_emitter_curve(fade),
-                seed,
-                palette_slot: slot,
-                blend: blend.to_record(),
-                shape: shape.to_record(),
-                start_ns,
-                life_ms: recipe.life_ms,
-                row,
-            }))
-        }
-        Emitter::Ring {
-            from,
-            to,
-            width,
-            ease,
-            fade,
-            token,
-            blend,
-        } => {
-            let slot = palette_slot(look, token)?;
-            Some(EmitterRec::ring(RingSpec {
-                anchor,
-                from_r: from,
-                to_r: to,
-                width,
-                ease: to_emitter_curve(ease),
-                fade: to_emitter_curve(fade),
-                palette_slot: slot,
-                blend: blend.to_record(),
-                start_ns,
-                life_ms: recipe.life_ms,
-                row,
-            }))
-        }
-    }
+    build_rec(emitter, look, anchor, row, seed, recipe.life_ms)
 }
 
-/// Build one looping ambient [`EmitterRec`] (`life_ms == 0`) for an
-/// [`AmbientKind::Drift`]. Returns `None` for invalid/clear tokens or
-/// `period_ms < MIN_AMBIENT_PERIOD_MS`.
+/// Build the looping [`EmitterRec`] of `ambient`'s [`AmbientKind::Drift`],
+/// carrying its period, for core to stamp when it publishes. Returns `None`
+/// for a pulse, a clear token, `period_ms < MIN_AMBIENT_PERIOD_MS` or a
+/// curve the emitter cannot draw.
 #[must_use]
-#[allow(clippy::too_many_arguments)]
 pub fn build_ambient_drift_rec(
-    emitter: &Emitter,
-    period_ms: u16,
-    anchor: Anchor,
+    ambient: &Ambient,
     look: Look,
     size: Size,
     row: RowIndex,
-    start_ns: u64,
     seed: u32,
 ) -> Option<EmitterRec> {
+    let AmbientKind::Drift {
+        ref emitter,
+        period_ms,
+        anchor,
+        ..
+    } = ambient.kind
+    else {
+        return None;
+    };
     if period_ms < MIN_AMBIENT_PERIOD_MS {
         return None;
     }
-    let anchor_pt = resolve_anchor(anchor, size, None);
-    let cycle_secs = f32::from(period_ms) * 0.001;
+    let anchor = resolve_anchor(anchor, size, None);
+    let rec = build_rec(emitter, look, anchor, row, seed, 0)?;
+    Some(
+        rec.looping()
+            .with_ambient_period_s(f32::from(period_ms) * 0.001),
+    )
+}
+
+/// `emitter`'s record at local `anchor` with `life_ms` (0 for a loop, whose
+/// caller sets the loop bit and the period).
+fn build_rec(
+    emitter: &Emitter,
+    look: Look,
+    anchor: [f32; 2],
+    row: RowIndex,
+    seed: u32,
+    life_ms: u16,
+) -> Option<EmitterRec> {
     match *emitter {
         Emitter::Burst {
             count,
@@ -906,32 +922,28 @@ pub fn build_ambient_drift_rec(
             cone,
             gravity,
             drag,
-            size: p_size,
+            size,
             fade,
             token,
             blend,
             shape,
-        } => {
-            let slot = palette_slot(look, token)?;
-            Some(EmitterRec::burst(BurstSpec {
-                anchor: anchor_pt,
-                count,
-                speed,
-                cone: [cone[0].to_radians(), cone[1].to_radians()],
-                gravity,
-                drag,
-                size: p_size,
-                fade: to_emitter_curve(fade),
-                seed,
-                palette_slot: slot,
-                blend: blend.to_record(),
-                shape: shape.to_record(),
-                start_ns,
-                life_ms: 0,
-                row,
-            })
-            .looping())
-        }
+        } => Some(EmitterRec::burst(BurstSpec {
+            anchor,
+            count,
+            speed,
+            cone: [cone[0].to_radians(), cone[1].to_radians()],
+            gravity,
+            drag,
+            size,
+            fade: to_emitter_curve(fade)?,
+            seed,
+            palette_slot: palette_slot(look, token)?,
+            blend: blend.to_record(),
+            shape: shape.to_record(),
+            start_ns: 0,
+            life_ms,
+            row,
+        })),
         Emitter::Ring {
             from,
             to,
@@ -940,51 +952,55 @@ pub fn build_ambient_drift_rec(
             fade,
             token,
             blend,
-        } => {
-            let slot = palette_slot(look, token)?;
-            Some(
-                EmitterRec::ring(RingSpec {
-                    anchor: anchor_pt,
-                    from_r: from,
-                    to_r: to,
-                    width,
-                    ease: to_emitter_curve(ease),
-                    fade: to_emitter_curve(fade),
-                    palette_slot: slot,
-                    blend: blend.to_record(),
-                    start_ns,
-                    life_ms: 0,
-                    row,
-                })
-                .looping()
-                .with_ambient_period_s(cycle_secs),
-            )
-        }
+        } => Some(EmitterRec::ring(RingSpec {
+            anchor,
+            from_r: from,
+            to_r: to,
+            width,
+            ease: to_emitter_curve(ease)?,
+            fade: to_emitter_curve(fade)?,
+            palette_slot: palette_slot(look, token)?,
+            blend: blend.to_record(),
+            start_ns: 0,
+            life_ms,
+            row,
+        })),
     }
+}
+
+/// Where a cue's effect plays: the control's look, node, size, the event's
+/// pointer and the node's origin row.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Place {
+    pub(crate) look: Look,
+    pub(crate) node: NodeId,
+    pub(crate) size: Size,
+    pub(crate) pointer: Option<Point>,
+    pub(crate) row: RowIndex,
 }
 
 /// Emit every emitter of `recipe` for `cue` through `emit(slot, rec)`,
 /// returning how many emitters were accepted. Performs zero heap allocations.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn play_recipe(
     recipe: &EffectRecipe,
     cue: Cue,
-    look: Look,
-    node: NodeId,
-    size: Size,
-    pointer: Option<Point>,
-    row: RowIndex,
-    start_ns: u64,
+    place: Place,
     salt: u64,
     mut emit: impl FnMut(u8, EmitterRec) -> bool,
 ) -> usize {
     let mut accepted = 0;
     for (idx, emitter) in recipe.emitters.iter().take(FX_EMITTERS).enumerate() {
         let slot = cue_slot(cue, idx);
-        let seed = emitter_seed(node, slot, salt);
-        if let Some(rec) =
-            build_emitter_rec(emitter, recipe, look, size, pointer, row, start_ns, seed)
-            && emit(slot, rec)
+        let seed = emitter_seed(place.node, slot, salt);
+        if let Some(rec) = build_emitter_rec(
+            emitter,
+            recipe,
+            place.look,
+            place.size,
+            place.pointer,
+            place.row,
+            seed,
+        ) && emit(slot, rec)
         {
             accepted += 1;
         }

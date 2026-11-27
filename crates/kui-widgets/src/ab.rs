@@ -16,7 +16,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use kui_core::anim::Activity;
+use kui_core::anim::{Activity, Curve as FxCurve};
 use kui_core::cells::Local;
 use kui_core::input::{Button as Pointer, Input, Modifiers, Pending, Point, Stamp};
 use kui_core::layout::{Flex, Size, SizedBox};
@@ -27,11 +27,12 @@ use kui_core::phase::{
     SEMANTICS, StateId, TextConfig, lane,
 };
 use kui_core::visits::Visits;
-use kui_records::{DeltaCapacity, FrameDelta, PaletteEntry, RowWrite};
+use kui_records::{DeltaCapacity, FrameDelta, PaletteEntry, PresentTime, RowWrite};
 use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextStyle};
 
 use crate::chassis::CH_PRESS;
 use crate::feel::{Curve, Feel, Finish, MOTION_MS, Part, Press, Recipe, Sweep, Transition};
+use crate::fx::{Ambient, AmbientKind, Anchor, Blend, EffectSet, Emitter, Sprite, States};
 use crate::look::{Theme, WidgetProps};
 use crate::probe;
 use crate::theme::{ACCENT_TOKENS, CHROME_TOKENS, ChromeBlock, Scheme, Srgb, Token};
@@ -845,6 +846,202 @@ impl ReleaseBurstLoad {
 impl Default for ReleaseBurstLoad {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Keys in [`FeelAmbientSwitchLoad`]'s scope.
+pub const SWITCH_KEYS: usize = 2_000;
+/// Every this many keys, one is Primary, the finish
+/// [`AMBIENT_SWITCH_FEEL`] drifts: 50 of the 2,000.
+const SWITCH_PRIMARY_EVERY: usize = 40;
+/// The Primary keys: the drifts the ambient feel starts.
+pub const SWITCH_DRIFTS: usize = SWITCH_KEYS / SWITCH_PRIMARY_EVERY;
+
+/// [`FeelAmbientSwitchLoad`]'s drift on a Primary key at rest: eight
+/// particles a 2 s period (400 of the band's 4,096 for 50 keys).
+static SWITCH_DRIFT: Ambient = Ambient {
+    when: States::IDLE,
+    kind: AmbientKind::Drift {
+        emitter: Emitter::Burst {
+            count: 8,
+            speed: [6.0, 18.0],
+            cone: [240.0, 300.0],
+            gravity: -4.0,
+            drag: 1.0,
+            size: [6.0, 2.0],
+            fade: FxCurve::EaseOut,
+            token: Token::Accent,
+            blend: Blend::Add,
+            shape: Sprite::Dot,
+        },
+        period_ms: 2_000,
+        anchor: Anchor::Center,
+        reach: 48.0,
+    },
+};
+
+static SWITCH_DRIFT_FX: EffectSet = EffectSet::NONE.ambient(&SWITCH_DRIFT);
+
+/// The probe feel with a drift on its Primary key alone: a switch to it
+/// from the probe feel changes the ambient table and no recipe.
+static AMBIENT_SWITCH_FEEL: Feel =
+    probe::FEEL
+        .derive("bench ambient switch")
+        .fx(Part::Key, Finish::Primary, &SWITCH_DRIFT_FX);
+
+const _: () = assert!(AMBIENT_SWITCH_FEEL.fits());
+
+/// `widgets/feel_ambient_switch_2k` (perfcheck; WFX2 review B1): a scope
+/// of [`SWITCH_KEYS`] keys in rows of 40, one in forty Primary, whose feel
+/// switches each frame between the probe feel (no ambient) and
+/// [`AMBIENT_SWITCH_FEEL`] (a drift on the Primary key).
+///
+/// Each switch changes the scope's ambient table and no recipe, so no
+/// Paint or Measure runs: the switch asks one full `Props` pass
+/// (`Scope::hold`), every node's `Props` runs, and the [`SWITCH_DRIFTS`]
+/// Primary keys start their drifts (or retire them). Each frame is sampled
+/// at a planned time one 120 Hz refresh on, with `delta.target` set as the
+/// host sets it.
+///
+/// Each frame asserts one `Props` visit per mounted node and no other lane,
+/// and 50 live drifts after an ambient frame, none after an idle one.
+pub struct FeelAmbientSwitchLoad {
+    phases: Phases,
+    delta: FrameDelta,
+    /// Mounted nodes: the `Props` pass's visits.
+    nodes: u64,
+    themes: Themes,
+    ambient: FeelId,
+    flipped: bool,
+    t0: Instant,
+    tick: u64,
+}
+
+impl FeelAmbientSwitchLoad {
+    /// The 2,000-key scope under the probe feel past its first frame.
+    ///
+    /// # Panics
+    ///
+    /// When the first frame does not paint every key.
+    #[must_use]
+    pub fn new() -> Self {
+        let config = Config {
+            nodes: 2 * SWITCH_KEYS,
+            rows: 3 * SWITCH_KEYS + 64,
+            ..Config::default()
+        };
+        let mut unrooted = Phases::unrooted(config, || {}, |_| {});
+        unrooted.set_viewport(VIEW.0, VIEW.1, 1.0);
+        let (themes, ambient) = {
+            let mut lease = unrooted.lease();
+            let themes = probe::THEME.install(&mut lease);
+            let ambient = themes.add_feel(&mut lease, &AMBIENT_SWITCH_FEEL);
+            (themes, ambient)
+        };
+        let mut phases = unrooted.root(themes.root(SwitchBoard));
+        let mut delta = FrameDelta::with_capacity(DeltaCapacity::STARTING);
+        delta.target = PresentTime {
+            host_ns: SWITCH_T0_NS,
+        };
+        let t0 = Instant::now();
+        let before = phases.visits();
+        phases.frame_sampled(true, t0, &mut delta);
+        assert!(
+            phases.visits().since(before).lane(PAINT) >= SWITCH_KEYS as u64,
+            "the scope painted"
+        );
+        delta.reset();
+        let nodes = phases.nodes().len() as u64;
+        assert!(nodes > SWITCH_KEYS as u64, "the keys and their rows");
+        Self {
+            phases,
+            delta,
+            nodes,
+            themes,
+            ambient,
+            flipped: false,
+            t0,
+            tick: 0,
+        }
+    }
+
+    /// One feel switch and its frame. Returns what it visited, folded.
+    ///
+    /// # Panics
+    ///
+    /// When the frame did other than run every node's `Props` once and start
+    /// or retire the Primary keys' drifts.
+    #[inline]
+    pub fn frame(&mut self) -> u64 {
+        self.flipped = !self.flipped;
+        let feel = if self.flipped {
+            self.ambient
+        } else {
+            FeelId::INSTALLED
+        };
+        assert!(
+            self.themes.set_feel(&mut self.phases.lease(), feel),
+            "every frame switches"
+        );
+        self.tick += 1;
+        let at_ns = self.tick * TICK_NS;
+        self.delta.target = PresentTime {
+            host_ns: SWITCH_T0_NS + at_ns,
+        };
+        let before = self.phases.visits();
+        self.phases.frame_sampled(
+            false,
+            self.t0 + Duration::from_nanos(at_ns),
+            &mut self.delta,
+        );
+        let visits = self.phases.visits().since(before);
+        assert_eq!(visits.lane(PROPS), self.nodes, "a full Props pass");
+        assert_eq!(visits.nodes_visited(), self.nodes, "no other lane runs");
+        let live = self.phases.lease().band().stats().live_emitters;
+        let drifts = if self.flipped { SWITCH_DRIFTS } else { 0 };
+        assert_eq!(
+            live, drifts,
+            "the Primary keys drift under the ambient feel"
+        );
+        self.delta.reset();
+        fold(visits)
+    }
+}
+
+impl Default for FeelAmbientSwitchLoad {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// One refresh of a 120 Hz display, in nanoseconds.
+const TICK_NS: u64 = 8_333_333;
+
+/// [`FeelAmbientSwitchLoad`]'s first planned present time: a host supplies
+/// one on every sampled frame, the first included.
+const SWITCH_T0_NS: u64 = 1_000_000_000;
+
+/// [`FeelAmbientSwitchLoad`]'s scope: [`SWITCH_KEYS`] keys in 50 rows of
+/// 40, one in forty Primary, all inside the 2,048-pixel square.
+#[derive(PartialEq)]
+struct SwitchBoard;
+
+impl Component for SwitchBoard {
+    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        ui.column(Flex::column().gap(2.0), |ui| {
+            for row in 0..SWITCH_KEYS / ROW {
+                ui.key(row as u64).row(Flex::row().gap(2.0), |ui| {
+                    for i in row * ROW..(row + 1) * ROW {
+                        let finish = if i % SWITCH_PRIMARY_EVERY == 0 {
+                            Finish::Primary
+                        } else {
+                            Finish::Neutral
+                        };
+                        ui.key(i as u64).add(Button::new(()).finish(finish));
+                    }
+                });
+            }
+        });
     }
 }
 

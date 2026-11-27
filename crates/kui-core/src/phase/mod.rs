@@ -1952,10 +1952,11 @@ impl Phases {
     }
 
     /// Whether work waits that no wake will ask for: deferred lanes, a
-    /// lease's marks, lane bits, active animations, every node's Semantics
-    /// (owed when it is on and the last frame ran without it or a node was
-    /// mounted while it was off), or what a lease left to publish alone (a
-    /// palette write, a table root's unmount or move).
+    /// lease's marks (or the `Props` pass a write asked), lane bits, active
+    /// animations, every node's Semantics (owed when it is on and the last
+    /// frame ran without it or a node was mounted while it was off), or what
+    /// a lease left to publish alone (a palette write, a table root's
+    /// unmount or move).
     ///
     /// Animation demand is evaluated at the *last* sample time (review N4):
     /// between frames it stays `false` after a loop's or a delayed one-shot's
@@ -1976,7 +1977,7 @@ impl Phases {
     fn wants_frame_base(&self) -> bool {
         self.semantics_owed()
             || !self.deferred.is_empty()
-            || !self.marks.srcs().is_empty()
+            || self.marks.wait()
             || (0..LANES as u8).any(|lane| !self.tree.work.is_empty(lane))
             || self.publish_waits()
     }
@@ -2038,6 +2039,9 @@ impl Phases {
         }
         for &src in self.marks.srcs() {
             bits |= self.edges.summary(src);
+        }
+        if self.marks.props_pass_asked() {
+            bits |= 1 << PROPS;
         }
         self.changes().peek(|id| {
             bits |= match self.inboxes.of(id) {
@@ -2816,7 +2820,10 @@ impl Phases {
         self.take();
         self.propagate(None);
         let mut lanes = 0;
-        if full {
+        // A write's Props pass (`Marks::request_props_pass`) lists every
+        // node's Props, as FULL does.
+        let props_pass = self.marks.take_props_pass();
+        if full || props_pass {
             // FULL replays the painter's records; only props, which have
             // no CPU copy, are written again.
             lanes |= 1 << PROPS;
@@ -3074,10 +3081,26 @@ impl Phases {
 
     /// Apply lane `lane`'s queued writes and propagate them.
     fn boundary(&mut self, lane: u8) {
-        if !self.queue.is_empty() {
-            self.queue.apply(&mut self.states, &mut self.marks);
+        if !self.queue.is_empty() && self.queue.apply(&mut self.states, &mut self.marks) {
+            self.props_asks();
         }
         self.propagate(Some(lane));
+    }
+
+    /// List the Props of each node whose Paint asked for it
+    /// ([`PaintCx::request_props`]): it runs in this frame's Props pass,
+    /// or in the next frame's when the pass is over (the post-Props Paint).
+    #[cold]
+    #[inline(never)]
+    fn props_asks(&mut self) {
+        let Tree {
+            table, work, paint, ..
+        } = &mut self.tree;
+        for node in paint.scratch.props_asks.drain(..) {
+            if table.contains(node) {
+                dirty(table, work, node, PROPS);
+            }
+        }
     }
 
     /// Run every node listed in `lane`; returns whether any ran. Most of a

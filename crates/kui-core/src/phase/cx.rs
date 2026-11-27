@@ -39,8 +39,12 @@ use crate::visits::Visits;
 #[derive(Debug, Default)]
 pub struct Marks {
     srcs: Vec<u32>,
-    /// Where the current run began: a repeat is dropped only within it.
-    run: usize,
+    /// Where the current run began: a repeat is dropped only within it
+    /// (a `u32`, so the flag below keeps `Marks` at 32 bytes).
+    run: u32,
+    /// The next frame runs every node's `Props` once
+    /// ([`Self::request_props_pass`]).
+    props_pass: bool,
 }
 
 impl Marks {
@@ -48,21 +52,50 @@ impl Marks {
         Self {
             srcs: Vec::new(),
             run: 0,
+            props_pass: false,
         }
+    }
+
+    /// Ask the next frame to run every node's `Props` once, as a full frame
+    /// does: for a write whose effect a `Props` run reads with no edge,
+    /// such as a theme scope's ambient effect table, which each control's
+    /// `Props` reads untracked (WFX2 review B1). A pass costs one `Props`
+    /// run per node, so it is for rare writes; the window wants a frame
+    /// until it runs.
+    pub const fn request_props_pass(&mut self) {
+        self.props_pass = true;
+    }
+
+    /// The asked pass, taken.
+    pub(crate) const fn take_props_pass(&mut self) -> bool {
+        let asked = self.props_pass;
+        self.props_pass = false;
+        asked
+    }
+
+    /// Whether a `Props` pass is asked and not yet taken.
+    pub(crate) const fn props_pass_asked(&self) -> bool {
+        self.props_pass
+    }
+
+    /// Whether the marks wait for a frame: a write, or a `Props` pass.
+    pub(crate) fn wait(&self) -> bool {
+        !self.srcs.is_empty() || self.props_pass
     }
 
     /// Note `src` written; a repeat of the last one in this run is dropped
     /// (a burst of edits to one local stays one entry).
     pub(crate) fn push(&mut self, src: u32) {
-        if self.srcs.len() == self.run || self.srcs.last() != Some(&src) {
+        if self.srcs.len() == self.run as usize || self.srcs.last() != Some(&src) {
             self.srcs.push(src);
         }
     }
 
     /// Start a run, whose marks are `srcs()[returned..]` whole.
     pub(crate) fn begin(&mut self) -> usize {
-        self.run = self.srcs.len();
-        self.run
+        let from = self.srcs.len();
+        self.run = from as u32;
+        from
     }
 
     pub(crate) fn srcs(&self) -> &[u32] {
@@ -232,8 +265,6 @@ pub struct Rd<'f, L: Lane> {
     node: NodeId,
     /// A keyed child's props and the lanes that read them (`Bound`).
     props: Option<Props<'f>>,
-    /// Underlying unpropped reader (`Some` inside `Bound` via [`Self::with_props`]).
-    base: Option<&'f Rd<'f, L>>,
     lane: PhantomData<fn() -> L>,
 }
 
@@ -243,25 +274,6 @@ pub struct Rd<'f, L: Lane> {
 pub(crate) struct Props<'f> {
     value: &'f dyn Any,
     mask: &'f Cell<u8>,
-}
-
-/// Record one dependency read against `log` and `prev` without taking `&Rd`
-/// so cold-branch cell reads in `Bound::props` / `paint` never force an eager
-/// 80-byte `Rd::with_props` stack copy on the hot path.
-#[inline]
-fn record_read(log: &Log, prev: &[Fwd], src: u32) {
-    if log.last.replace(src) == src {
-        return;
-    }
-    if !log.diverged.get() {
-        let at = log.cursor.get();
-        if prev.get(at as usize).is_some_and(|fwd| fwd.src == src) {
-            log.cursor.set(at + 1);
-            return;
-        }
-        log.diverged.set(true);
-    }
-    log.tail.borrow_mut().push(src);
 }
 
 impl<'f, L: Lane> Rd<'f, L> {
@@ -281,7 +293,6 @@ impl<'f, L: Lane> Rd<'f, L> {
             log,
             node,
             props: None,
-            base: None,
             lane: PhantomData,
         }
     }
@@ -308,18 +319,8 @@ impl<'f, L: Lane> Rd<'f, L> {
             log: self.log,
             node: self.node,
             props: Some(Props { value, mask }),
-            base: Some(self),
             lane: PhantomData,
         }
-    }
-
-    /// Underlying unpropped reader for cold-path state and cell reads without
-    /// forcing `Bound::props` to materialize a local `Rd::with_props` stack
-    /// copy on the hot path.
-    #[inline]
-    #[must_use]
-    pub fn unpropped(&self) -> &Self {
-        self.base.unwrap_or(self)
     }
 
     /// Record a read of `src`: an immediate repeat is dropped, a read equal
@@ -327,7 +328,19 @@ impl<'f, L: Lane> Rd<'f, L> {
     /// joins the tail.
     #[inline]
     fn record(&self, src: u32) {
-        record_read(self.log, self.prev, src);
+        let log = self.log;
+        if log.last.replace(src) == src {
+            return;
+        }
+        if !log.diverged.get() {
+            let at = log.cursor.get();
+            if self.prev.get(at as usize).is_some_and(|fwd| fwd.src == src) {
+                log.cursor.set(at + 1);
+                return;
+            }
+            log.diverged.set(true);
+        }
+        log.tail.borrow_mut().push(src);
     }
 
     /// `cell`'s value; its edits re-run this reader in `L`.
@@ -465,7 +478,6 @@ impl<'f> Rd<'f, lane::Memo> {
             log,
             node: env.node,
             props: None,
-            base: None,
             lane: PhantomData,
         }
     }
@@ -478,6 +490,11 @@ pub(crate) struct Queue {
     kinds: Vec<(TypeId, Box<dyn Pending>)>,
     order: Vec<u16>,
 }
+
+/// `order`'s marker for a Props ask ([`PaintCx::request_props`]): no write
+/// site has this index. The ask's node waits in the painter's scratch, so a
+/// boundary with nothing queued still tests one length.
+const PROPS_ASK: u16 = u16::MAX;
 
 trait Pending: Any + Send {
     fn apply_next(&mut self, states: &mut States, marks: &mut Marks);
@@ -526,15 +543,31 @@ impl Queue {
             .downcast_mut::<Typed<S, F>>()
             .expect("a queue's type is its key");
         typed.items.push_back((id, write));
-        self.order
-            .push(u16::try_from(kind).expect("fewer than 65,536 write sites"));
+        let kind = u16::try_from(kind)
+            .ok()
+            .filter(|&kind| kind != PROPS_ASK)
+            .expect("fewer than 65,535 write sites");
+        self.order.push(kind);
     }
 
-    /// Apply every queued write, in push order.
-    pub(crate) fn apply(&mut self, states: &mut States, marks: &mut Marks) {
+    /// Note a `Props` ask for this phase's boundary (its node waits in the
+    /// painter's scratch).
+    pub(crate) fn ask_props(&mut self) {
+        self.order.push(PROPS_ASK);
+    }
+
+    /// Apply every queued write, in push order. Returns whether a `Props`
+    /// ask was among them.
+    pub(crate) fn apply(&mut self, states: &mut States, marks: &mut Marks) -> bool {
+        let mut asked = false;
         for kind in self.order.drain(..) {
-            self.kinds[kind as usize].1.apply_next(states, marks);
+            if kind == PROPS_ASK {
+                asked = true;
+            } else {
+                self.kinds[kind as usize].1.apply_next(states, marks);
+            }
         }
+        asked
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -1396,6 +1429,19 @@ impl PaintCx<'_> {
     #[must_use]
     pub const fn is_recheck(&self) -> bool {
         self.recheck
+    }
+
+    /// Ask for this node's `Props` to run after this Paint: in this frame
+    /// when Props has not run yet, else in the next. For a body whose
+    /// `Props` output follows what Paint learns, such as an overlay-band
+    /// loop anchored to the node's size (`WFX2` S3): a resize re-runs
+    /// Measure and Paint, not Props. A recheck's ask is dropped. The ask
+    /// costs one push; a frame with none pays nothing for the hook.
+    pub fn request_props(&mut self) {
+        if !self.recheck {
+            self.scratch.props_asks.push(self.node);
+            self.queue.ask_props();
+        }
     }
 
     /// The node's row `k`, when it has that many: a segment root draws a
@@ -2280,6 +2326,14 @@ impl PropsCx<'_> {
     /// Read an [`super::Untracked`] state field during `Props` for terminal
     /// side-effect lookups (such as reading a theme's effect table when playing
     /// a `cue_on` overlay-band emitter) without recording a cell dependency.
+    ///
+    /// The read holds no edge: the caller must hold another edge that
+    /// covers the value (a cell written whenever the field changes in a way
+    /// its `Props` output depends on, or a [`Marks::request_props_pass`] on
+    /// such a change, as a theme scope asks when its feel's ambient table
+    /// changes), or its output goes stale (review B1, M2). Hidden for that
+    /// reason.
+    #[doc(hidden)]
     #[must_use]
     pub const fn untracked<'u, T>(&self, field: &'u super::Untracked<T>) -> &'u T {
         field.get_ref()

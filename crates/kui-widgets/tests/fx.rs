@@ -155,14 +155,17 @@ static BURST_SPARKS: EffectRecipe = EffectRecipe {
         gravity: 300.0,
         drag: 3.0,
         size: [2.5, 0.5],
-        fade: Curve::EASE,
+        // An emitter draws the fixed curves only (review S6).
+        fade: Curve::EaseOut,
         token: Token::Accent,
         blend: Blend::Add,
         shape: Sprite::Spark,
     }],
     life_ms: 420,
     anchor: Anchor::Pointer,
-    reach: 64.0,
+    // 180 pt/s for 1/3 s, 300 pt/s² over 0.42 s and a 6.25 pt spark:
+    // 92.7 pt (review S5).
+    reach: 96.0,
 };
 
 static RING_RIPPLE: EffectRecipe = EffectRecipe {
@@ -227,9 +230,11 @@ static BLOCKED_RING: EffectRecipe = EffectRecipe {
 static FILL_BURST: EffectRecipe = EffectRecipe {
     emitters: &[Emitter::Burst {
         count: 32,
-        speed: [80.0, 200.0],
+        // 120 pt/s for 0.4 s, 120 pt/s² over 0.6 s and a 2 pt dot: 71.6 pt,
+        // within the reach (review S5).
+        speed: [60.0, 120.0],
         cone: [0.0, 360.0],
-        gravity: 240.0,
+        gravity: 120.0,
         drag: 2.5,
         size: [4.0, 1.0],
         fade: Curve::EaseOut,
@@ -970,7 +975,8 @@ fn auto_repeat_restarts_slot_in_place_without_stacking() {
 }
 
 // ---------------------------------------------------------------------------
-// 5. Mute::EFFECTS & MotionMode::Off suppression (including Look::sealed)
+// 5. Mute::EFFECTS, Mute::MOTION & MotionMode::Off suppression (including
+//    Look::sealed)
 // ---------------------------------------------------------------------------
 
 #[derive(PartialEq)]
@@ -984,7 +990,8 @@ impl Component for MuteAndSealedScreen {
             ui.look(base_look.mute(Mute::EFFECTS), |ui| {
                 ui.add(Button::new(()).fx(&BUY_FX));
             });
-            // 1: Mute::MOTION only -> effects STILL play.
+            // 1: Mute::MOTION -> Still for the subtree: effects skipped too
+            //    (design §4.3, WFX2 review S4).
             ui.look(base_look.mute(Mute::MOTION), |ui| {
                 ui.add(Button::new(()).fx(&BUY_FX));
             });
@@ -1027,13 +1034,13 @@ fn mute_effects_and_motion_mode_off_suppress_including_sealed() {
     click(&mut phases, btns[3], t0 + Duration::from_millis(10));
     assert_eq!(phases.band_stats().live_emitters, 0);
 
-    // 1: Mute::MOTION only -> BUY_FX still plays (1 emitter).
+    // 1: Mute::MOTION -> BUY_FX is skipped (0 emitters).
     click(&mut phases, btns[1], t0 + Duration::from_millis(20));
-    assert_eq!(phases.band_stats().live_emitters, 1);
+    assert_eq!(phases.band_stats().live_emitters, 0);
 
     // 2: Sealed without Mute::EFFECTS -> plays under MotionMode::Full.
     click(&mut phases, btns[2], t0 + Duration::from_millis(30));
-    assert!(phases.band_stats().live_emitters > 1);
+    assert!(phases.band_stats().live_emitters > 0);
 
     // Switch to MotionMode::Off -> clears live emitters AND suppresses sealed button!
     phases.set_motion_mode(MotionMode::Off);
@@ -1383,7 +1390,6 @@ fn zero_literal_colours_and_exact_palette_slot_resolution() {
             Size::new(60.0, 30.0),
             None,
             RowIndex::ZERO,
-            0,
             1,
         )
         .is_none()
@@ -1397,7 +1403,6 @@ fn zero_literal_colours_and_exact_palette_slot_resolution() {
         Size::new(60.0, 30.0),
         None,
         RowIndex::ZERO,
-        0,
         42,
     )
     .unwrap();
@@ -1409,7 +1414,6 @@ fn zero_literal_colours_and_exact_palette_slot_resolution() {
         Size::new(60.0, 30.0),
         None,
         RowIndex::ZERO,
-        0,
         42,
     )
     .unwrap();

@@ -18,12 +18,11 @@ use kui_text::StyleId;
 use crate::chassis::{self, ChassisMotion, Cue, Cues};
 use crate::control::{content_max_width, control_cursor, control_spec, measure_labeled, press_dy};
 use crate::feel::{
-    Finish, Part, PartDraw, Recipe, State, fidelity, paint_part, paint_part_styled,
-    recipe_motion_fits,
+    Feel, Finish, Part, PartDraw, Recipe, State, paint_part, paint_part_styled, recipe_motion_fits,
 };
 use crate::fx::{EffectSet, FxOverride};
 use crate::kinds;
-use crate::look::{Look, Mute, RecipeRef, WidgetInput, WidgetProps};
+use crate::look::{Look, Mute, RecipeRef, Themed, WidgetInput, WidgetProps};
 use crate::text::Text;
 use crate::theme::Token;
 use crate::widget::Widget;
@@ -73,15 +72,19 @@ impl<S, V> fmt::Debug for CueWatch<S, V> {
 
 /// Body-side tracking state for [`CueWatch`].
 #[doc(hidden)]
-pub struct CueWatchState<V> {
+pub struct CueWatchState<S, V> {
+    /// The watch `last` was read through: a rebuild onto another cell
+    /// starts it over (review M4).
+    watch: Option<CueWatch<S, V>>,
     last: Option<V>,
     size: Size,
     salt: u64,
 }
 
-impl<V> Default for CueWatchState<V> {
+impl<S, V> Default for CueWatchState<S, V> {
     fn default() -> Self {
         Self {
+            watch: None,
             last: None,
             size: Size::ZERO,
             salt: 0,
@@ -141,7 +144,7 @@ where
     S: CoreState + 'static,
     V: Copy + PartialEq + Send + 'static,
 {
-    type State = CueWatchState<V>;
+    type State = CueWatchState<S, V>;
 
     #[inline]
     fn note_size(state: &mut Self::State, size: Size) {
@@ -158,6 +161,10 @@ where
         fx: FxOverride,
     ) {
         let cur = *rd.local((self.selector)(rd.state(self.state)));
+        if state.watch != Some(*self) {
+            state.watch = Some(*self);
+            state.last = None;
+        }
         let Some(prev) = state.last else {
             state.last = Some(cur);
             return;
@@ -167,34 +174,28 @@ where
         }
         state.last = Some(cur);
         state.salt = state.salt.wrapping_add(1);
-        if !fidelity::EFFECTS
-            || look.muted().contains(Mute::EFFECTS)
-            || cx.motion_mode() == MotionMode::Off
-        {
+        let feel = look.props_feel(rd, cx);
+        if !chassis::effects_play(look, feel) || cx.motion_mode() == MotionMode::Off {
             return;
         }
-        let feel = look.try_feel_in_props(rd, cx);
         let Some(recipe) = fx.resolve(feel, Part::Key, finish, self.cue) else {
             return;
         };
-        let row = cx
-            .origin_row()
-            .and_then(|p| RowIndex::new(p.index()).ok())
-            .unwrap_or(RowIndex::ZERO);
+        // A node with no origin row plays nothing (review M3).
+        let Some(row) = cx.origin_row().and_then(|p| RowIndex::new(p.index()).ok()) else {
+            return;
+        };
         let salt = state.salt.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        let node = cx.node();
-        crate::fx::play_recipe(
-            recipe,
-            self.cue,
+        let place = crate::fx::Place {
             look,
-            node,
-            state.size,
-            None,
+            node: cx.node(),
+            size: state.size,
+            pointer: None,
             row,
-            0,
-            salt,
-            |slot, rec| cx.play_band(slot, rec),
-        );
+        };
+        crate::fx::play_recipe(recipe, self.cue, place, salt, |slot, rec| {
+            cx.play_band(slot, rec)
+        });
     }
 }
 
@@ -760,24 +761,15 @@ impl<C, W: CueTrigger> ButtonBody<C, W> {
         &mut self,
         rd: &Rd<'_, lane::Props>,
         cx: &mut PropsCx<'_>,
-        button: &Button<C, W>,
-        look: Look,
+        button: &Themed<Button<C, W>>,
+        feel: Option<&'static Feel>,
     ) {
-        let feel = look.try_feel_in_props(rd, cx);
+        let look = button.look;
+        let target = chassis::ControlTarget::new(look, Part::Key, button.finish, button.enabled);
         let state = self.interaction.state(button.enabled);
         let focused = self.interaction.ring(button.enabled);
-        if self.motion.sync_ambient_cold(
-            cx,
-            look,
-            feel,
-            Part::Key,
-            button.finish,
-            button.fx,
-            state,
-            focused,
-        ) {
-            let _ = look.ambient_gen(rd);
-        }
+        self.motion
+            .sync_ambient_cold(cx, target, feel, button.fx, state, focused);
         self.motion.write_props(cx, look, button.enabled);
         button
             .cue_watch
@@ -815,7 +807,7 @@ impl<C: Click, W: CueTrigger> Body for ButtonBody<C, W> {
         let size = cx.size();
         if !cx.is_recheck() {
             W::note_size(&mut self.cue_watch, size);
-            self.motion.note_size(size);
+            self.motion.note_size(cx, size);
         }
         let state = self.interaction.state(button.enabled);
         if ring.is_none() && !self.motion.is_active() {
@@ -833,14 +825,15 @@ impl<C: Click, W: CueTrigger> Body for ButtonBody<C, W> {
 
     fn props(&mut self, rd: &Rd<'_, lane::Props>, cx: &mut PropsCx<'_>) {
         let button = rd.widget::<Button<C, W>>();
-        if cx.full() || self.motion.needs_ambient_check() || button.fx.is_override() {
-            self.props_ambient_cold(rd.unpropped(), cx, button, button.look);
+        let feel = button.look.props_feel(rd, cx);
+        if cx.full() || self.motion.needs_ambient_sync(feel) || button.fx.is_override() {
+            self.props_ambient_cold(rd, cx, button, feel);
             return;
         }
         self.motion.write_props(cx, button.look, button.enabled);
         button.cue_watch.poll(
             &mut self.cue_watch,
-            rd.unpropped(),
+            rd,
             cx,
             button.look,
             button.finish,

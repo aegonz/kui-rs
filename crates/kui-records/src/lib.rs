@@ -56,7 +56,7 @@ pub use delta::{
 pub use emitter::{
     BurstSpec, DEFAULT_AMBIENT_PERIOD_S, EMITTER_LOOP, EMITTER_REBASE_INTERVAL_NS, EmitterBlend,
     EmitterCurve, EmitterGlobals, EmitterKind, EmitterRec, EmitterShape, MAX_BURST_PARTICLES,
-    MIN_AMBIENT_PERIOD_S, RingSpec,
+    MIN_AMBIENT_PERIOD_MS, MIN_AMBIENT_PERIOD_S, RingSpec,
 };
 pub use fold::{FoldBudget, FoldReport};
 pub use footprint::{AA_PAD_PX, Footprint, GivenBounds, SNAP_PAD_PX};
