@@ -891,7 +891,9 @@ pub(crate) fn build_band_items(
 
 /// Encode the overlay band's direct draws and closed-form emitter draws into
 /// an already-open render pass (right after the retained target composite
-/// triangle, in the same pass, preserving exact painter's order).
+/// triangle, in the same pass, preserving exact painter's order). Each item
+/// is its own [`draw_items`] call, which ends its open draw, so no two band
+/// items join one draw.
 #[cold]
 #[inline(never)]
 pub(crate) fn draw_band(pass: &mut Pass<'_>, items: &[Item], kinds: &Kinds, groups: &Groups) {

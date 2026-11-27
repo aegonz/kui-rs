@@ -12,10 +12,12 @@ use std::cell::Cell;
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::{busy_pass, differing, root_prop, root_row};
+use common::{OracleScene, busy_pass, differing, root_prop, root_row, to_rgba};
+use image::RgbaImage;
+use kui_oracle::OracleTolerance;
 use kui_records::{
-    DeltaFlags, FrameDelta, Layer, LineRec, Paint, PropId, QuadRec, RowIndex, RowKind, RowLocal,
-    SegmentHeader, SegmentId, flags,
+    DeltaFlags, FrameDelta, Layer, LineRec, Paint, PaletteEntry, PropId, QuadRec, RowIndex,
+    RowKind, RowLocal, SegmentHeader, SegmentId, flags,
 };
 use kui_render::regions::{AllocRegion, current_index};
 use kui_render::{DeviceShared, Outcome, RetainedTarget, WindowConfig, WindowRenderer};
@@ -1598,4 +1600,93 @@ fn band_entryless_viewport_move_and_transient_band() {
         pixel_at(&read_drawable(&shared, &onto_t), 64, 16, 16),
         [band_col.b, band_col.g, band_col.r, 255]
     );
+}
+
+/// Composite `window`'s band over `target` onto `onto` and check the
+/// drawable against `scene`'s oracle frame.
+fn check_band_against_oracle(
+    shared: &DeviceShared,
+    window: &mut WindowRenderer,
+    target: &RetainedTarget,
+    onto: &wgpu::Texture,
+    scene: &OracleScene,
+    name: &str,
+) {
+    assert!(window.has_band(), "{name}: the band holds the quads");
+    composite_and_note(shared, window, target, onto);
+    let drawn = RgbaImage::from_raw(
+        scene.width,
+        scene.height,
+        to_rgba(read_drawable(shared, onto)),
+    )
+    .expect("width x height pixels");
+    let report = scene.oracle().compare(&drawn, OracleTolerance::SDF_EDGES);
+    println!("{name}: {report}");
+    assert!(report.passed, "{name}: {report}");
+}
+
+/// A gradient quad in the overlay band draws with the full quad pipeline
+/// (R2a-n). Between two slim band quads it is a band item of its own
+/// class, and the drawable matches the oracle's frame of the same records
+/// at 1x and 2x. Then the last slim quad turns gradient with its count
+/// kept: the class flip rebuilds the band's items, and the frame matches
+/// again. A band item drawn slim fills a gradient flat.
+#[test]
+fn band_gradient_quad_draws_full_against_the_oracle() {
+    let shared = common::shared();
+    for scale in [1.0_f32, 2.0] {
+        let px = (96.0 * scale) as u32;
+        let palette = [
+            Color::rgb(20, 24, 32),
+            Color::rgb(30, 90, 200),
+            Color::rgb(250, 200, 10),
+            Color::rgba(200, 40, 160, 140),
+        ]
+        .map(PaletteEntry::from_color)
+        .to_vec();
+        let mut scene = OracleScene::new(px, px, root_row(scale, 0.0, 0.0), palette);
+        let quad = |rect, fill| QuadRec::new(rect, fill, RowIndex::ZERO);
+        let last = |gradient: bool| {
+            let rect = quad([44.0, 40.0, 90.0, 90.0], Paint::slot(3)).with_radii([10.0; 4]);
+            kui_oracle::Item::Quad(if gradient {
+                rect.with_gradient(Paint::slot(1), 30.0)
+            } else {
+                rect
+            })
+        };
+        scene.push([kui_oracle::Item::Quad(quad(
+            [0.0, 0.0, 96.0, 96.0],
+            Paint::slot(0),
+        ))]);
+        scene.push([kui_oracle::Item::Quad(
+            quad([6.0, 6.0, 50.0, 50.0], Paint::slot(1)).with_radii([6.0; 4]),
+        )]);
+        scene.push([kui_oracle::Item::Quad(
+            quad([20.0, 20.0, 80.0, 72.0], Paint::slot(1))
+                .with_gradient(Paint::slot(2), 145.0)
+                .with_radii([8.0; 4]),
+        )]);
+        scene.push([last(false)]);
+        let mut window = WindowRenderer::new(
+            &shared,
+            WindowConfig {
+                scale,
+                ..common::small_config()
+            },
+        );
+        let target = RetainedTarget::new(&shared, px, px);
+        let onto = drawable(&shared, px, px);
+        window.apply(&scene.full_with_band(1));
+        window.render(&target);
+        let name = format!("band gradient at {scale}x");
+        check_band_against_oracle(&shared, &mut window, &target, &onto, &scene, &name);
+
+        scene.segments[3] = vec![last(true)];
+        let mut flip = FrameDelta::new();
+        scene.write_segment_in(&mut flip, 3, Layer::Overlay);
+        window.apply(&flip);
+        window.render(&target);
+        let name = format!("band class flip at {scale}x");
+        check_band_against_oracle(&shared, &mut window, &target, &onto, &scene, &name);
+    }
 }

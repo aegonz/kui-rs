@@ -498,9 +498,14 @@ impl OracleScene {
     /// Write segment `index`: each stretch of records of one kind is one
     /// run, in item order.
     pub fn write_segment(&self, delta: &mut FrameDelta, index: usize) {
+        self.write_segment_in(delta, index, Layer::Base);
+    }
+
+    /// [`Self::write_segment`] in `layer`.
+    pub fn write_segment_in(&self, delta: &mut FrameDelta, index: usize, layer: Layer) {
         let header = SegmentHeader {
             id: SegmentId::new(index as u32, 0).expect("small index"),
-            layer: Layer::Base,
+            layer,
             root_row: RowIndex::ZERO,
             order_key: index as u64,
             clip_group: 0,
@@ -562,6 +567,27 @@ impl OracleScene {
         delta.flags.insert(DeltaFlags::FULL);
         for index in 0..self.segments.len() {
             self.write_segment(&mut delta, index);
+        }
+        for index in 0..self.rows.len() {
+            self.write_row(&mut delta, index);
+        }
+        delta.write_palette(0, &self.palette).expect("palette fits");
+        delta
+    }
+
+    /// [`Self::full`] with the segments from `band` on in the overlay band
+    /// ([`Layer::Overlay`]): drawn over the composite, after the others, as
+    /// the oracle draws them.
+    pub fn full_with_band(&self, band: usize) -> FrameDelta {
+        let mut delta = FrameDelta::new();
+        delta.flags.insert(DeltaFlags::FULL);
+        for index in 0..self.segments.len() {
+            let layer = if index < band {
+                Layer::Base
+            } else {
+                Layer::Overlay
+            };
+            self.write_segment_in(&mut delta, index, layer);
         }
         for index in 0..self.rows.len() {
             self.write_row(&mut delta, index);
