@@ -17,11 +17,11 @@ use crate::{f16, flags};
 /// | 0 | `rect` | x0, y0, x1, y1 in the local units of the record's row |
 /// | 16 | `radii` | four f16 corner radii: `[0]` = tl, tr; `[1]` = br, bl (low half first) |
 /// | 24 | `fill` | colour word 0 (start colour under [`flags::QUAD_GRADIENT`]) |
-/// | 28 | `border` | colour word 1 |
+/// | 28 | `border` | colour word 1: a rect's border, or under [`flags::QUAD_INSET_MIRROR`] the mirrored inset shadow's colour |
 /// | 32 | `border_bits` | rect (variant 0): border width as `f32::to_bits` in local units, or device px under `PIXEL_FIXED` (`0` is no border). Inset shadow (variant 2): offset x and y as two f16 (x low) |
 /// | 36 | `aux` | rect: 0, or under [`flags::QUAD_GRADIENT`] the end colour word. Shadow and inset shadow: sigma and spread as two f16 (sigma low) |
 /// | 40 | `row` | resolved-row index |
-/// | 44 | `flags` | common bits; bits 8-9 the [`QuadVariant`]; bit 10 [`flags::QUAD_AUX_LITERAL`] and bit 11 [`flags::QUAD_GRADIENT`]; bits 16-25 the gradient angle |
+/// | 44 | `flags` | common bits; bits 8-9 the [`QuadVariant`]; bit 10 [`flags::QUAD_AUX_LITERAL`], bit 11 [`flags::QUAD_GRADIENT`] and bit 12 [`flags::QUAD_INSET_MIRROR`]; bits 16-25 the gradient angle |
 ///
 /// The colour words and the flags are private: they change only through
 /// the constructors and setters, which keep each `LITn` / `QUAD_AUX_LITERAL`
@@ -68,6 +68,12 @@ use crate::{f16, flags};
 ///   bitwise equality and prevents FTZ/NaN corruption when `dy == 0`
 ///   ([`crate::f16`]). The fragment shader skips the untouched interior
 ///   outside the shadow's reach.
+/// - **Mirrored inset pair ([`flags::QUAD_INSET_MIRROR`] on variant 2):**
+///   one record draws two inset shadows of the same sigma and spread, the
+///   first at `(dx, dy)` in `fill`, the second at `(-dx, -dy)` in `border`
+///   over it, as two inset records in that order would (a neumorphic key's
+///   lift and shade). The fragment composes them before the one blend, so
+///   it matches the two blends to their 8-bit rounding.
 ///
 /// Reserved meaning, drawn by no renderer yet:
 /// - **Variant 3, the arc:** reserved for arcs (rings, gauges,
@@ -200,6 +206,25 @@ impl QuadRec {
         quad
     }
 
+    /// A mirrored inset pair clipped inside `rect`: [`Self::inset_shadow`]'s
+    /// shadow in `color` at `offset`, and over it a second one in `mirror`
+    /// at `-offset` with the same `sigma` and `spread`: what the two
+    /// records would draw, in one.
+    pub const fn inset_shadow_pair(
+        rect: [f32; 4],
+        color: Paint,
+        mirror: Paint,
+        offset: [f32; 2],
+        sigma: f32,
+        spread: f32,
+        row: RowIndex,
+    ) -> Self {
+        let mut quad = Self::inset_shadow(rect, color, offset, sigma, spread, row);
+        quad.border = mirror.word();
+        quad.flags = mirror.apply_flag(quad.flags, 1) | flags::QUAD_INSET_MIRROR;
+        quad
+    }
+
     /// The same quad with corner radii top-left, top-right, bottom-right
     /// and bottom-left.
     pub const fn with_radii(mut self, [tl, tr, br, bl]: [f32; 4]) -> Self {
@@ -224,8 +249,17 @@ impl QuadRec {
         self
     }
 
-    /// The same quad with an inset border of `width` in `color`.
+    /// The same variant-0 rect with an inset border of `width` in `color`.
+    /// Any other variant is returned unchanged: its `border` and
+    /// `border_bits` words hold its own fields (debug builds assert).
     pub const fn with_border(mut self, color: Paint, width: f32) -> Self {
+        debug_assert!(
+            self.flags & flags::QUAD_VARIANT_MASK == 0,
+            "with_border on a shadow record"
+        );
+        if self.flags & flags::QUAD_VARIANT_MASK != 0 {
+            return self;
+        }
         self.border = color.word();
         self.border_bits = width.to_bits();
         self.flags = color.apply_flag(self.flags, 1);
@@ -234,8 +268,16 @@ impl QuadRec {
 
     /// The same variant-0 rect filled with a CSS linear gradient from its
     /// `fill` colour to `end` at `angle_1024 / 1024` of a full turn
-    /// (`0` points up, clockwise).
+    /// (`0` points up, clockwise). Any other variant is returned unchanged:
+    /// its `aux` holds its sigma and spread (debug builds assert).
     pub const fn with_gradient_turn(mut self, end: Paint, angle_1024: u16) -> Self {
+        debug_assert!(
+            self.flags & flags::QUAD_VARIANT_MASK == 0,
+            "with_gradient_turn on a shadow record"
+        );
+        if self.flags & flags::QUAD_VARIANT_MASK != 0 {
+            return self;
+        }
         self.aux = end.word().bits();
         let angle_bits = ((angle_1024 as u32) & 0x3FF) << flags::QUAD_GRADIENT_ANGLE_SHIFT;
         let cleared = self.flags & !(flags::QUAD_AUX_LITERAL | flags::QUAD_GRADIENT_ANGLE_MASK);
@@ -320,6 +362,23 @@ impl QuadRec {
             return None;
         }
         Paint32::from_bits(self.aux).decode(self.flags & flags::QUAD_AUX_LITERAL != 0)
+    }
+
+    /// Whether this record is a mirrored inset pair
+    /// ([`Self::inset_shadow_pair`]).
+    pub const fn is_inset_pair(&self) -> bool {
+        (self.flags & flags::QUAD_VARIANT_MASK)
+            == (QuadVariant::InsetShadow as u32) << flags::QUAD_VARIANT_SHIFT
+            && (self.flags & flags::QUAD_INSET_MIRROR) != 0
+    }
+
+    /// The mirrored inset shadow's colour as paint chose it (`None` when
+    /// not a mirrored pair or for a malformed palette word).
+    pub const fn mirror_paint(&self) -> Option<Paint> {
+        if !self.is_inset_pair() {
+            return None;
+        }
+        self.border_paint()
     }
 
     /// The gradient's angle in 1024ths of a full turn (`0..1024`).
@@ -467,6 +526,95 @@ mod tests {
         );
         assert_eq!(typical.inset_offset(), [5.0, -3.5]);
         assert_eq!(typical.shadow_params(), (6.5, 1.5));
+    }
+
+    #[test]
+    fn inset_pairs_carry_the_mirror_colour_in_word_1() {
+        let single = QuadRec::inset_shadow(
+            [0.0, 0.0, 40.0, 20.0],
+            Paint::slot(2),
+            [1.5, 1.5],
+            1.5,
+            0.0,
+            RowIndex::ZERO,
+        );
+        let pair = QuadRec::inset_shadow_pair(
+            [0.0, 0.0, 40.0, 20.0],
+            Paint::slot(2),
+            Paint::Literal(Color::rgba(0, 0, 0, 90)),
+            [1.5, 1.5],
+            1.5,
+            0.0,
+            RowIndex::ZERO,
+        );
+        assert!(!single.is_inset_pair());
+        assert_eq!(single.mirror_paint(), None);
+        assert!(pair.is_inset_pair());
+        assert_eq!(pair.variant(), Some(QuadVariant::InsetShadow));
+        assert_eq!(pair.fill_paint(), Some(Paint::slot(2)));
+        assert_eq!(
+            pair.mirror_paint(),
+            Some(Paint::Literal(Color::rgba(0, 0, 0, 90)))
+        );
+        assert_eq!(pair.flags() & flags::LIT1, flags::LIT1);
+        // The pair keeps the single record's geometry words.
+        assert_eq!(pair.border_bits, single.border_bits);
+        assert_eq!(pair.aux, single.aux);
+        assert_eq!(pair.radii, single.radii);
+        assert_eq!(
+            pair.flags() & !(flags::LIT1 | flags::QUAD_INSET_MIRROR),
+            single.flags()
+        );
+        // The mirror bit means nothing on a rect.
+        let rect = QuadRec::new([0.0; 4], Paint::slot(1), RowIndex::ZERO);
+        assert!(
+            !QuadRec {
+                flags: rect.flags | flags::QUAD_INSET_MIRROR,
+                ..rect
+            }
+            .is_inset_pair()
+        );
+    }
+
+    #[test]
+    #[cfg(not(debug_assertions))]
+    fn rect_setters_leave_shadow_words_alone() {
+        let inset = QuadRec::inset_shadow(
+            [0.0, 0.0, 40.0, 20.0],
+            Paint::slot(2),
+            [1.5, -1.5],
+            1.5,
+            0.5,
+            RowIndex::ZERO,
+        );
+        assert_eq!(inset.with_border(Paint::slot(3), 2.0), inset);
+        assert_eq!(inset.with_gradient_turn(Paint::slot(3), 100), inset);
+        let shadow = QuadRec::shadow([0.0; 4], Paint::slot(1), 6.0, -2.0, RowIndex::ZERO);
+        assert_eq!(shadow.with_gradient(Paint::slot(3), 90.0), shadow);
+        assert_eq!(shadow.with_border(Paint::slot(3), 1.0), shadow);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "with_border on a shadow record")]
+    fn with_border_on_an_inset_shadow_asserts() {
+        let inset = QuadRec::inset_shadow(
+            [0.0, 0.0, 40.0, 20.0],
+            Paint::slot(2),
+            [1.5, -1.5],
+            1.5,
+            0.5,
+            RowIndex::ZERO,
+        );
+        let _ = inset.with_border(Paint::slot(3), 2.0);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "with_gradient_turn on a shadow record")]
+    fn with_gradient_on_a_shadow_asserts() {
+        let shadow = QuadRec::shadow([0.0; 4], Paint::slot(1), 6.0, -2.0, RowIndex::ZERO);
+        let _ = shadow.with_gradient(Paint::slot(3), 90.0);
     }
 
     #[test]

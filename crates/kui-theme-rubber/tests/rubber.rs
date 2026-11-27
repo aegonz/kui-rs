@@ -211,9 +211,9 @@ fn rubber_theme_installs_and_paints_buttons_in_kui_widgets() {
     // Soft Rubber draws each key's outer shadows, angled gradient face, and
     // inset shadows strictly via palette slots (zero literal colors, including
     // QUAD_AUX_LITERAL): neutral/positive/negative have 2 outer + 145deg
-    // gradient face + 2 inner (radius 13, transparent border); Primary has 2
-    // outer + 160deg gradient face (border width 1) + 1 inner light (shrunk by
-    // the 1 pt border).
+    // gradient face + their 2 mirrored inner shadows as one pair record
+    // (radius 13, transparent border); Primary has 2 outer + 160deg gradient
+    // face (border width 1) + 1 inner light (shrunk by the 1 pt border).
     let look = themes.look();
     let mut key_quads: Vec<Vec<QuadRec>> = Vec::new();
     for seg in delta.segments() {
@@ -229,7 +229,7 @@ fn rubber_theme_installs_and_paints_buttons_in_kui_widgets() {
     }
     assert_eq!(key_quads.len(), 4, "all four finishes");
     let neutral = &key_quads[0];
-    assert_eq!(neutral.len(), 5, "2 outer + gradient face + 2 inner");
+    assert_eq!(neutral.len(), 4, "2 outer + gradient face + 1 inner pair");
     assert_eq!(neutral[0].variant(), Some(QuadVariant::Shadow));
     assert_eq!(neutral[0].fill_paint(), Some(look.paint(Token::ShadowDrop)));
     assert_eq!(neutral[1].fill_paint(), Some(look.paint(Token::KeyLift)));
@@ -253,10 +253,19 @@ fn rubber_theme_installs_and_paints_buttons_in_kui_widgets() {
         "rubber neutral border is transparent"
     );
     assert_eq!(nface.radii_f32(), [13.0; 4]);
-    assert_eq!(neutral[3].variant(), Some(QuadVariant::InsetShadow));
-    assert_eq!(neutral[3].radii_f32(), [13.0; 4]);
-    assert_eq!(neutral[4].variant(), Some(QuadVariant::InsetShadow));
-    assert_eq!(neutral[4].radii_f32(), [13.0; 4]);
+    // The idle lift `(1.5, 1.5, σ1.5)` and shade `(-1.5, -1.5, σ1.5)`: one
+    // mirrored pair, the shade in colour word 1.
+    let pair = &neutral[3];
+    assert_eq!(pair.variant(), Some(QuadVariant::InsetShadow));
+    assert!(
+        pair.is_inset_pair(),
+        "the mirrored inner shadows draw as one"
+    );
+    assert_eq!(pair.fill_paint(), Some(look.paint(Token::KeyLift)));
+    assert_eq!(pair.mirror_paint(), Some(look.paint(Token::KeyShade)));
+    assert_eq!(pair.inset_offset(), [1.5, 1.5]);
+    assert_eq!(pair.shadow_params(), (1.5, 0.0));
+    assert_eq!(pair.radii_f32(), [13.0; 4]);
 
     let primary = &key_quads[1];
     assert_eq!(primary.len(), 4, "2 outer + gradient face + 1 inner");
@@ -279,6 +288,10 @@ fn rubber_theme_installs_and_paints_buttons_in_kui_widgets() {
     assert_eq!(pface.border_width(), 1.0);
     assert_eq!(pface.radii_f32(), [13.0; 4]);
     assert_eq!(primary[3].variant(), Some(QuadVariant::InsetShadow));
+    assert!(
+        !primary[3].is_inset_pair(),
+        "a lone inner shadow stays single"
+    );
     assert_eq!(
         primary[3].radii_f32(),
         [12.0; 4],
@@ -286,7 +299,15 @@ fn rubber_theme_installs_and_paints_buttons_in_kui_widgets() {
     );
 
     let positive = &key_quads[2];
-    assert_eq!(positive.len(), 5, "2 outer + gradient face + 2 inner");
+    assert_eq!(positive.len(), 4, "2 outer + gradient face + 1 inner pair");
+    assert_eq!(
+        positive[3].fill_paint(),
+        Some(look.paint(Token::PositiveSheen))
+    );
+    assert_eq!(
+        positive[3].mirror_paint(),
+        Some(look.paint(Token::TintShade))
+    );
     let pos_face = &positive[2];
     assert!(pos_face.is_gradient());
     assert_eq!(pos_face.fill_paint(), Some(look.paint(Token::PositiveHi)));
@@ -298,7 +319,15 @@ fn rubber_theme_installs_and_paints_buttons_in_kui_widgets() {
     assert_eq!(pos_face.radii_f32(), [13.0; 4]);
 
     let negative = &key_quads[3];
-    assert_eq!(negative.len(), 5, "2 outer + gradient face + 2 inner");
+    assert_eq!(negative.len(), 4, "2 outer + gradient face + 1 inner pair");
+    assert_eq!(
+        negative[3].fill_paint(),
+        Some(look.paint(Token::NegativeSheen))
+    );
+    assert_eq!(
+        negative[3].mirror_paint(),
+        Some(look.paint(Token::TintShade))
+    );
     let neg_face = &negative[2];
     assert!(neg_face.is_gradient());
     assert_eq!(neg_face.fill_paint(), Some(look.paint(Token::NegativeHi)));

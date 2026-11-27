@@ -61,7 +61,11 @@
 //   beyond the shadow's reach early-out before evaluating either coverage
 //   or the six-band erf. `sigma < 0.25` (including `sigma == 0`) draws a
 //   crisp directional bevel catchlight (`max(outer - hole, 0.0)`), avoiding
-//   double-AA edge fringes along coincident straight sides.
+//   double-AA edge fringes along coincident straight sides. Under
+//   QUAD_INSET_MIRROR the record is a mirrored pair: a second cutout at
+//   `-offset` with the same sigma and spread, in the colour of the
+//   record's `border` word (`fill_end` here), composed over the first
+//   before the one blend (QUAD_MODE_MIRROR).
 // - Gradient (QUAD_MODE_GRADIENT on variant 0): linear premultiplied
 //   interpolation along the 10-bit CSS linear-gradient angle (`0` up,
 //   clockwise), dithered by +-0.5 sRGB LSB with interleaved gradient noise
@@ -96,6 +100,9 @@ const QUAD_INSET: u32 = 4u;
 const QUAD_MODE_MASK: u32 = 7u;
 // Flag OR'd into `meta.x` when a variant-0 rect carries QUAD_GRADIENT.
 const QUAD_MODE_GRADIENT: u32 = 8u;
+// Flag OR'd into `meta.x` when a variant-2 inset shadow carries
+// QUAD_INSET_MIRROR: a mirrored pair.
+const QUAD_MODE_MIRROR: u32 = 16u;
 // 2 * PI / 1024: one step of the 10-bit gradient angle.
 const QUAD_GRADIENT_STEP: f32 = 0.006135923151542565;
 // How far off a device axis a frame's unit axis may be and still snap.
@@ -125,9 +132,11 @@ struct QuadOut {
     // Outer shadow: (sigma, 0, 0, 0).
     // Inset shadow: (sigma, offset.x, offset.y, spread), all in frame units.
     @location(5) @interpolate(flat) params: vec4<f32>,
-    // x: mode (low 3 bits) | QUAD_MODE_GRADIENT; y: clip_row or KUI_NO_CLIP.
+    // x: mode (low 3 bits) | QUAD_MODE_GRADIENT | QUAD_MODE_MIRROR; y:
+    // clip_row or KUI_NO_CLIP.
     @location(6) @interpolate(flat) mode_clip: vec2<u32>,
-    // Gradient end colour (linear premultiplied * opacity), or 0 when solid.
+    // Gradient end colour, or a mirrored inset pair's second colour (linear
+    // premultiplied * opacity); 0 otherwise.
     @location(7) @interpolate(flat) fill_end: vec4<f32>,
 }
 
@@ -206,6 +215,31 @@ fn quad_vertex(vertex: u32, record: u32) -> QuadOut {
     var inset_spread = 0.0;
     let can_snap = (quad.flags & FLAG_SNAP) != 0u && sine == 1.0 && quad_on_axes(ux)
         && quad_on_axes(uy);
+    // A rect or an inset shadow snaps; an outer shadow never does.
+    if can_snap && variant != 1u {
+        // Each corner's own device position, snapped: two quads of one row
+        // that share an edge compute it with the same expression of the
+        // same value, so they snap it to the same pixel edge and share no
+        // pixel (the layering relies on it). The device box's half extents
+        // (a quarter turn swaps the frame's axes) tell a hairline, and the
+        // snapped box is turned back into the frame's.
+        let ext = vec2(
+            dot(half, abs(vec2(ux.x, uy.x))),
+            dot(half, abs(vec2(ux.y, uy.y))),
+        );
+        let corner_lo = kui_to_device(row, lo);
+        let corner_hi = kui_to_device(row, hi);
+        var a = kui_snap(min(corner_lo, corner_hi));
+        var b = kui_snap(max(corner_lo, corner_hi));
+        // A hairline keeps one pixel: an axis the quad spans at all, however
+        // thinly, snaps to at least the pixel its centre lies in.
+        let thin = ext > vec2(0.0) & b <= a;
+        a = select(a, floor(centre), thin);
+        b = select(b, floor(centre) + vec2(1.0), thin);
+        centre = (a + b) * 0.5;
+        let snapped = (b - a) * 0.5;
+        half = vec2(dot(snapped, abs(ux)), dot(snapped, abs(uy)));
+    }
     if variant == 1u {
         let aux = unpack2x16float(quad.aux);
         let spread = aux.y * unit;
@@ -232,48 +266,10 @@ fn quad_vertex(vertex: u32, record: u32) -> QuadOut {
         inset_spread = aux.y * unit;
         width = abs(aux.x) * unit;
         mode = QUAD_INSET;
-        if can_snap {
-            let ext = vec2(
-                dot(half, abs(vec2(ux.x, uy.x))),
-                dot(half, abs(vec2(ux.y, uy.y))),
-            );
-            let corner_lo = kui_to_device(row, lo);
-            let corner_hi = kui_to_device(row, hi);
-            var a = kui_snap(min(corner_lo, corner_hi));
-            var b = kui_snap(max(corner_lo, corner_hi));
-            let thin = ext > vec2(0.0) & b <= a;
-            a = select(a, floor(centre), thin);
-            b = select(b, floor(centre) + vec2(1.0), thin);
-            centre = (a + b) * 0.5;
-            let snapped = (b - a) * 0.5;
-            half = vec2(dot(snapped, abs(ux)), dot(snapped, abs(uy)));
-        }
     } else {
         let raw_w = bitcast<f32>(quad.border_bits);
         width = select(0.0, raw_w, raw_w > 0.0) * unit;
         if can_snap {
-            // Each corner's own device position, snapped: two quads of one row
-            // that share an edge compute it with the same expression of the
-            // same value, so they snap it to the same pixel edge and share no
-            // pixel (the layering relies on it). The device box's half extents
-            // (a quarter turn swaps the frame's axes) tell a hairline, and the
-            // snapped box is turned back into the frame's.
-            let ext = vec2(
-                dot(half, abs(vec2(ux.x, uy.x))),
-                dot(half, abs(vec2(ux.y, uy.y))),
-            );
-            let corner_lo = kui_to_device(row, lo);
-            let corner_hi = kui_to_device(row, hi);
-            var a = kui_snap(min(corner_lo, corner_hi));
-            var b = kui_snap(max(corner_lo, corner_hi));
-            // A hairline keeps one pixel: an axis the quad spans at all, however
-            // thinly, snaps to at least the pixel its centre lies in.
-            let thin = ext > vec2(0.0) & b <= a;
-            a = select(a, floor(centre), thin);
-            b = select(b, floor(centre) + vec2(1.0), thin);
-            centre = (a + b) * 0.5;
-            let snapped = (b - a) * 0.5;
-            half = vec2(dot(snapped, abs(ux)), dot(snapped, abs(uy)));
             if width > 0.0 {
                 width = max(floor(width + 0.5), 1.0);
             }
@@ -360,6 +356,10 @@ fn quad_vertex(vertex: u32, record: u32) -> QuadOut {
     } else if mode == QUAD_INSET {
         out.border = vec4(shadow_box, 0.0, 0.0);
         out.params = vec4(width, inset_offset.x, inset_offset.y, inset_spread);
+        if (quad.flags & QUAD_INSET_MIRROR) != 0u {
+            out.fill_end = kui_paint(quad.border, (quad.flags & FLAG_LIT1) != 0u) * row.opacity;
+            mode |= QUAD_MODE_MIRROR;
+        }
     } else {
         out.border = kui_paint(quad.border, (quad.flags & FLAG_LIT1) != 0u) * row.opacity;
         if (quad.flags & QUAD_GRADIENT) != 0u {
@@ -522,6 +522,26 @@ fn quad_shadow(q: vec2<f32>, half: vec2<f32>, blur: f32, radii: vec4<f32>) -> f3
     return value;
 }
 
+// One inset shadow's coverage inside the outer coverage `outer`, at `qh`,
+// the pixel in its cutout's frame: the outer shape less the cutout, crisp
+// under a quarter pixel of sigma (a bevel catchlight) and blurred above.
+fn quad_inset_cover(
+    qh: vec2<f32>,
+    hole_half: vec2<f32>,
+    hole_radii: vec4<f32>,
+    sigma: f32,
+    nx: vec2<f32>,
+    ny: vec2<f32>,
+    outer: f32,
+) -> f32 {
+    if sigma < 0.25 {
+        let hole = quad_cover(qh, hole_half, quad_radius(qh, hole_half, hole_radii), nx, ny);
+        return max(outer - hole, 0.0);
+    }
+    let hole = quad_shadow(qh, hole_half, sigma, hole_radii);
+    return outer * clamp(1.0 - hole, 0.0, 1.0);
+}
+
 @fragment
 fn fs_quad(in: QuadOut) -> @location(0) vec4<f32> {
     return quad_shade(in) * kui_clip_share(in.position.xy, in.mode_clip.y);
@@ -559,7 +579,7 @@ fn quad_shade(in: QuadOut) -> vec4<f32> {
         let sigma = in.params.x;
         let offset = in.params.yz;
         let spread = in.params.w;
-        let q_hole = q - offset;
+        let mirror = (in.mode_clip.x & QUAD_MODE_MIRROR) != 0u;
         let hole_half = max(half - vec2(spread), vec2(0.0));
         let hole_radii = select(
             vec4(0.0),
@@ -570,12 +590,16 @@ fn quad_shade(in: QuadOut) -> vec4<f32> {
         if has_hole {
             // Untouched interior early-out: skip pixels deep enough inside the
             // inner cutout that the shadow contribution is zero (< 0.2 LSB).
-            let hole_r = quad_radius(q_hole, hole_half, hole_radii);
-            let hd = abs(q_hole) - (hole_half - vec2(hole_r));
+            // A mirrored pair tests the cutout unshifted, its margin grown by
+            // the offset's length: moving a cutout changes its distance by at
+            // most that, so past it both cutouts are past their margin.
+            let q_test = select(q - offset, q, mirror);
+            let hole_r = quad_radius(q_test, hole_half, hole_radii);
+            let hd = abs(q_test) - (hole_half - vec2(hole_r));
             let hole_sdf =
                 select(max(hd.x, hd.y), length(hd), hd.x > 0.0 && hd.y > 0.0) - hole_r;
-            let margin =
-                select(1.0, 4.0 * sqrt(sigma * sigma + 1.0 / 12.0) + 1.0, sigma >= 0.25);
+            let margin = select(1.0, 4.0 * sqrt(sigma * sigma + 1.0 / 12.0) + 1.0, sigma >= 0.25)
+                + select(0.0, length(offset), mirror);
             if hole_sdf < -margin {
                 return vec4(0.0);
             }
@@ -584,21 +608,22 @@ fn quad_shade(in: QuadOut) -> vec4<f32> {
         if outer <= 0.0 {
             return vec4(0.0);
         }
-        if !has_hole {
-            return in.fill * outer;
+        var first = outer;
+        var second = outer;
+        if has_hole {
+            first = quad_inset_cover(q - offset, hole_half, hole_radii, sigma, nx, ny, outer);
+            if mirror {
+                second = quad_inset_cover(q + offset, hole_half, hole_radii, sigma, nx, ny, outer);
+            }
         }
-        if sigma < 0.25 {
-            let hole = quad_cover(
-                q_hole,
-                hole_half,
-                quad_radius(q_hole, hole_half, hole_radii),
-                nx,
-                ny,
-            );
-            return in.fill * max(outer - hole, 0.0);
+        let shade = in.fill * first;
+        if !mirror {
+            return shade;
         }
-        let hole = quad_shadow(q_hole, hole_half, sigma, hole_radii);
-        return in.fill * (outer * clamp(1.0 - hole, 0.0, 1.0));
+        // The mirrored shadow over the first, both premultiplied: blended
+        // once, it is the two records' blends in order.
+        let over = in.fill_end * second;
+        return over + shade * (1.0 - over.a);
     }
     var fill = in.fill;
     if (in.mode_clip.x & QUAD_MODE_GRADIENT) != 0u {

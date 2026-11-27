@@ -171,6 +171,15 @@ fn draw_quad(canvas: &mut Canvas, scene: &Scene<'_>, quad: &QuadRec) {
             let mut coverage = shape.inset_shadow(sigma, offset, spread, canvas.area());
             coverage.clip(row.clip_box);
             canvas.paint(&coverage, fill.map(|c| c * opacity));
+            // A mirrored pair: the second shadow at the negated offset, in
+            // colour word 1, painted over the first as a second record would.
+            if quad.is_inset_pair() {
+                let mirror = paint_linear(quad.mirror_paint(), scene.palette);
+                let mut coverage =
+                    shape.inset_shadow(sigma, [-offset[0], -offset[1]], spread, canvas.area());
+                coverage.clip(row.clip_box);
+                canvas.paint(&coverage, mirror.map(|c| c * opacity));
+            }
             return;
         }
         Edge::Soft | Edge::Hard => {}

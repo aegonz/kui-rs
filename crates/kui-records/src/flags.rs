@@ -46,6 +46,12 @@ pub const QUAD_AUX_LITERAL: u32 = 1 << 10;
 /// Quad: a variant-0 quad fills with a linear gradient from its fill colour
 /// to the colour in `aux` (see [`crate::QuadRec`]).
 pub const QUAD_GRADIENT: u32 = 1 << 11;
+/// Quad: a variant-2 inset shadow draws a mirrored pair.
+///
+/// The second inset shadow has the same sigma and spread at the negated
+/// offset, in colour word 1, over the first (see
+/// [`crate::QuadRec::inset_shadow_pair`]).
+pub const QUAD_INSET_MIRROR: u32 = 1 << 12;
 /// Quad: the gradient's angle, bits 16-25, in 1024ths of a full turn
 /// (CSS convention: 0 points up, clockwise).
 pub const QUAD_GRADIENT_ANGLE_SHIFT: u32 = 16;
@@ -111,6 +117,7 @@ mod tests {
                 QUAD_VARIANT_MASK,
                 QUAD_AUX_LITERAL,
                 QUAD_GRADIENT,
+                QUAD_INSET_MIRROR,
                 QUAD_GRADIENT_ANGLE_MASK,
             ],
             &[LINE_CAP_MASK, LINE_DASH_MASK],
