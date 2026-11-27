@@ -136,6 +136,7 @@ impl Footprint for QuadRec {
         }
     }
 
+    /// [`Run::SLIM`] for any quad but an inset shadow or a gradient rect.
     /// [`Run::SNAPPED_PLAIN`] for a snapped rect (variant 0) whose radii are
     /// all zero bits, with [`Run::WIDE`] when its rect spans
     /// [`Run::WIDE_SPAN`] on each axis: such a quad reaches nothing past
@@ -143,14 +144,18 @@ impl Footprint for QuadRec {
     /// in hand.
     #[inline]
     fn run_flags(&self, [x0, y0, x1, y1]: [f32; 4]) -> u8 {
+        let variant = self.flags & flags::QUAD_VARIANT_MASK;
+        let inset = (QuadVariant::InsetShadow as u32) << flags::QUAD_VARIANT_SHIFT;
+        let gradient = variant == 0 && self.flags & flags::QUAD_GRADIENT != 0;
+        let slim = u8::from(variant != inset && !gradient) * Run::SLIM;
         // Most quads are not snapped plain ones: one test, and no float work.
         if self.flags & (flags::SNAP | flags::QUAD_VARIANT_MASK) != flags::SNAP
             || self.radii != [0, 0]
         {
-            return 0;
+            return slim;
         }
         let wide = x1 - x0 >= Run::WIDE_SPAN && y1 - y0 >= Run::WIDE_SPAN;
-        Run::SNAPPED_PLAIN | (u8::from(wide) * Run::WIDE)
+        Run::SNAPPED_PLAIN | (u8::from(wide) * Run::WIDE) | slim
     }
 }
 
@@ -363,42 +368,49 @@ mod tests {
 
     #[test]
     fn only_snapped_plain_quads_allow_run_flags() {
+        let slim = Run::SLIM;
         let both = Run::SNAPPED_PLAIN | Run::WIDE;
         let quad = |rect| QuadRec::new(rect, Paint::slot(1), R0);
         let snapped = |rect| quad(rect).with_common_flags(flags::SNAP);
         // Corners in either order; a border is inset, so it is plain.
-        assert_eq!(flags_of(&snapped([10.0, 10.0, 0.0, 0.0])), both);
+        assert_eq!(flags_of(&snapped([10.0, 10.0, 0.0, 0.0])), both | slim);
         let bordered = snapped([0.0, 0.0, 10.0, 10.0]).with_border(Paint::slot(2), 3.0);
-        assert_eq!(flags_of(&bordered), both);
-        // Square snapped gradient strips stay on the exact-run path.
+        assert_eq!(flags_of(&bordered), both | slim);
+        // Square snapped gradient strips stay on the exact-run path, but
+        // only the full pipeline draws a gradient.
         let grad_strip = snapped([0.0, 0.0, 10.0, 10.0]).with_gradient(Paint::slot(2), 180.0);
         assert_eq!(flags_of(&grad_strip), both);
         assert_eq!(
             flags_of(&bordered.with_common_flags(flags::PIXEL_FIXED | flags::OPAQUE)),
-            both
+            both | slim
         );
         // Under two units on an axis: plain, not wide.
         assert_eq!(
             flags_of(&snapped([0.0, 0.0, 10.0, 1.9])),
-            Run::SNAPPED_PLAIN
+            Run::SNAPPED_PLAIN | slim
         );
         assert_eq!(
             flags_of(&snapped([0.0, 0.0, 1.0, 10.0])),
-            Run::SNAPPED_PLAIN
+            Run::SNAPPED_PLAIN | slim
         );
         assert_eq!(
             flags_of(&snapped([0.0, 0.0, f32::NAN, 10.0])),
-            Run::SNAPPED_PLAIN
+            Run::SNAPPED_PLAIN | slim
         );
-        // Not snapped, rounded, or a shadow (outer or inset): nothing.
-        assert_eq!(flags_of(&quad([0.0, 0.0, 10.0, 10.0])), 0);
+        // Not snapped, rounded, or a shadow (outer or inset): not plain.
+        // All but the inset shadow and a gradient are slim.
+        assert_eq!(flags_of(&quad([0.0, 0.0, 10.0, 10.0])), slim);
         assert_eq!(
             flags_of(&snapped([0.0, 0.0, 10.0, 10.0]).with_radii([0.0, 0.0, 0.5, 0.0])),
-            0
+            slim
         );
+        let rounded_grad = quad([0.0, 0.0, 10.0, 10.0])
+            .with_radii([2.0; 4])
+            .with_gradient(Paint::slot(2), 90.0);
+        assert_eq!(flags_of(&rounded_grad), 0);
         let shadow = QuadRec::shadow([0.0, 0.0, 10.0, 10.0], Paint::slot(1), 0.0, 0.0, R0)
             .with_common_flags(flags::SNAP);
-        assert_eq!(flags_of(&shadow), 0);
+        assert_eq!(flags_of(&shadow), slim);
         let inset_shadow = QuadRec::inset_shadow(
             [0.0, 0.0, 10.0, 10.0],
             Paint::slot(1),

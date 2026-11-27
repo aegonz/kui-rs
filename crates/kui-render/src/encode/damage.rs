@@ -306,6 +306,13 @@ impl Damage {
         }
     }
 
+    /// Split the damage lists' buckets between the quad pipelines by
+    /// `split` from the next frame on.
+    #[cfg(feature = "testing")]
+    pub(crate) fn set_split(&mut self, split: super::Split) {
+        self.lists.set_split(split);
+    }
+
     /// The damage areas are in a new ring slab no submission reads.
     pub(crate) const fn ring_grown(&mut self) {
         self.tags = [0; DAMAGE_AREAS];

@@ -54,7 +54,7 @@ pub use atlas::{
     GlyphUnplaced,
 };
 pub use device::{DeviceOptions, DeviceShared, LockWaits, NoAdapter, upload_from_env};
-pub use encode::{DIRECT_MIN, DamageStats, EncodeMode, EncodeStats};
+pub use encode::{DIRECT_MIN, DamageStats, EncodeMode, EncodeStats, SLIM_MIN};
 #[cfg(feature = "testing")]
 pub use raster_worker::pad_raster;
 pub use raster_worker::{

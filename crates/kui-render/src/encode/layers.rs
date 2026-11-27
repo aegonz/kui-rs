@@ -2285,6 +2285,7 @@ mod tests {
             slot,
             first,
             count: 1,
+            slim: true,
         };
         let mut rows = Rows::new(N as u32);
         let mut delta = FrameDelta::new();

@@ -45,12 +45,15 @@ pub(crate) use damage::{DAMAGE_AREAS, DAMAGE_SLOTS, Full, Gathered};
 
 pub(crate) use timer::GpuTimer;
 
+use kui_records::KindId;
 use layers::{LayerInput, LayerReport, Layering};
 pub(crate) use lists::Item;
+#[cfg(feature = "testing")]
+pub(crate) use lists::Split;
 use lists::{Lists, Patch};
 
 use crate::gpu::Pass;
-use crate::kinds::{Groups, Kinds, SLOTTED};
+use crate::kinds::{DRAWN, Groups, Kinds, SLOTTED};
 use crate::store::{BARRIER, EMITTER, PRun, Rows, Store, changes_capacity};
 use crate::upload::{Fence, Sink};
 
@@ -58,6 +61,23 @@ use crate::upload::{Fence, Sink};
 /// one kind and layer at least this long draws with `vs_direct` at its
 /// block instead of through the order list.
 pub const DIRECT_MIN: u32 = 4096;
+
+/// The fewest consecutive slim quad records drawn slim between full runs.
+///
+/// That is the default, for a block of slim quad runs between full runs of
+/// one list. A shorter block joins the full draw, so a page that mixes the
+/// two takes a bounded number of draws, never one a run: a list of `n`
+/// records draws at most `2n / SLIM_MIN + 1` times.
+///
+/// Measured on `rrect/145k` with every (B+1)-th quad a gradient (R2a-n S5
+/// revision 4, not a quiet window):
+/// - a slim record takes about 4.2 ns less GPU time than a full one;
+/// - a block drawn on its own costs about 0.45 µs: its draw, the full draw
+///   it splits, and two pipeline switches.
+///
+/// So the split breaks even near 110 records. At B = 128 it was within
+/// noise of one full draw, and at 256 it was 24 % faster.
+pub const SLIM_MIN: u32 = 256;
 
 /// Regions of the order ring.
 pub(crate) const RING_REGIONS: usize = 3;
@@ -184,6 +204,8 @@ pub(crate) struct Prepared {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Recorded {
     pub(crate) draws: u32,
+    /// Of `draws`, the full quad pipeline's.
+    pub(crate) full_draws: u32,
     pub(crate) instances: u32,
     pub(crate) barriers: u32,
     /// Passes that set the slotted group.
@@ -257,6 +279,15 @@ impl Encoder {
     #[cfg(feature = "testing")]
     pub(crate) fn set_direct_min(&mut self, direct_min: u32) {
         self.direct_min = direct_min.max(1);
+        self.stale = true;
+    }
+
+    /// How the lists split buckets between the quad pipelines; the next
+    /// frame builds its lists again.
+    #[cfg(feature = "testing")]
+    pub(crate) fn set_split(&mut self, split: Split) {
+        self.lists.set_split(split);
+        self.damage.set_split(split);
         self.stale = true;
     }
 
@@ -641,14 +672,18 @@ impl Encoder {
     }
 }
 
+/// A pipeline's key: its kind's slot (or [`BARRIER`] for the fill), and
+/// whether it reads the order list and is the kind's full one.
+type PipelineKey = (u8, bool, bool);
+
 /// The pipeline key of the fill: no kind's, and it binds the main group.
-const FILL_KEY: (u8, bool) = (BARRIER, true);
+const FILL_KEY: PipelineKey = (BARRIER, true, false);
 
 /// What a pass has bound so far.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Bound {
     /// The pipeline's key; none: nor the main group.
-    pub(crate) pipeline: Option<(u8, bool)>,
+    pub(crate) pipeline: Option<PipelineKey>,
     /// The slotted group is set.
     pub(crate) slotted: bool,
     /// The bound pipeline's group count; 0: none bound (test builds).
@@ -657,10 +692,11 @@ pub(crate) struct Bound {
 }
 
 /// Encode draws of a pass, `bound` what it has bound so far. A pipeline is
-/// bound when the kind or the list read changes; the main group with the
-/// pass's first, and the slotted group once, before the pass's first draw
-/// of a slotted kind. From then on the pass draws every kind with
-/// pipelines over both groups, so no switch makes wgpu bind one again.
+/// bound when the kind, the list read or the quad pipeline (slim or full)
+/// changes; the main group with the pass's first, and the slotted group
+/// once, before the pass's first draw of a slotted kind. From then on the
+/// pass draws every kind with pipelines over both groups, so no switch
+/// makes wgpu bind one again.
 fn draw_items(
     pass: &mut Pass<'_>,
     items: &[Item],
@@ -671,9 +707,10 @@ fn draw_items(
     recorded: &mut Recorded,
 ) {
     for item in items {
-        let key = (item.slot, item.ordered);
+        let key = (item.slot, item.ordered, item.full);
         if bound.pipeline != Some(key) {
-            let pipeline = kinds.pipeline(item.slot as usize, item.ordered, bound.slotted);
+            let pipeline =
+                kinds.pipeline(item.slot as usize, item.ordered, item.full, bound.slotted);
             #[cfg(any(test, feature = "testing"))]
             {
                 let over = kinds.groups_of(pipeline);
@@ -701,6 +738,8 @@ fn draw_items(
         };
         pass.draw_strips(first..first + item.count);
         recorded.draws += 1;
+        recorded.full_draws +=
+            u32::from(item.full && DRAWN.get(item.slot as usize) == Some(&KindId::Quad));
         recorded.instances += item.count;
     }
 }
@@ -722,6 +761,11 @@ impl Recorded {
 /// not-yet-started emitters, and loops invisible at display `scale`
 /// ([`crate::store::is_invisible_loop`]), are culled on the CPU. Reuses `out`'s allocation
 /// (0 steady-frame allocations). Returns whether any emitter item was emitted.
+///
+/// A quad item draws with the full pipeline when an entry of it holds a
+/// full record ([`PRun::slim`] false), else the slim one, and side-by-side
+/// entries merge within one class only. The lists' split knob does not
+/// reach the band: a record draws the same with either pipeline.
 ///
 /// `BARRIER` (`KindId::Effect`) runs are skipped: backdrop effects require an
 /// intermediate retained-target snapshot and are not supported in the overlay
@@ -755,14 +799,19 @@ pub(crate) fn build_band_items(
                 out.push(Item {
                     slot: EMITTER,
                     ordered: false,
+                    full: false,
                     first: rec_idx << 6,
                     count: instances,
                 });
             }
             continue;
         }
+        // Its class, as the main lists take a direct unit's: a quad entry
+        // with a full record draws with the full pipeline.
+        let full = !entry.slim;
         if let Some(last) = out.last_mut()
             && last.slot == entry.slot
+            && last.full == full
             && last.first + last.count == entry.first
         {
             last.count += entry.count;
@@ -771,6 +820,7 @@ pub(crate) fn build_band_items(
         out.push(Item {
             slot: entry.slot,
             ordered: false,
+            full,
             first: entry.first,
             count: entry.count,
         });
@@ -786,7 +836,7 @@ pub(crate) fn build_band_items(
 pub(crate) fn draw_band(pass: &mut Pass<'_>, items: &[Item], kinds: &Kinds, groups: &Groups) {
     let mut bound = Bound::default();
     let mut recorded = Recorded::default();
-    let emitter_key = (EMITTER, false);
+    let emitter_key = (EMITTER, false, false);
     for item in items {
         if item.slot == EMITTER {
             if let Some(emitter_group) = groups.emitter.as_ref() {

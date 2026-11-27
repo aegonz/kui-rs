@@ -174,7 +174,7 @@ pub struct Run {
     /// Their kind.
     pub kind: KindId,
     /// What every record of the run has in common ([`Run::SNAPPED_PLAIN`],
-    /// [`Run::WIDE`]), set by the recorder from the records it copies, so
+    /// [`Run::WIDE`], [`Run::SLIM`]), set by the recorder from the records it copies, so
     /// the drawing thread never reads them. A run that extends another
     /// keeps the bits both have. The renderer trusts them: a run built by
     /// hand leaves them 0 unless every one of its records has the bit.
@@ -197,6 +197,14 @@ impl Run {
     /// The span, in local units, every record of a [`Run::WIDE`] run has on
     /// each axis.
     pub const WIDE_SPAN: f32 = 2.0;
+    /// Every record is a quad that the renderer's slim quad pipeline
+    /// draws: no inset shadow (variant 2) and no gradient fill. Rects with
+    /// a flat fill and a border, outer shadows and the reserved variant 3
+    /// are slim.
+    ///
+    /// A run without the flag is drawn by the full pipeline, which draws
+    /// every quad, so a hand-built run that leaves it 0 is drawn right.
+    pub const SLIM: u8 = 1 << 2;
 
     /// The run's length in bytes.
     pub const fn byte_len(&self) -> usize {
@@ -1662,7 +1670,8 @@ mod tests {
         };
         let wide = snapped([0.0, 0.0, 10.0, 4.0]);
         let thin = snapped([0.0, 0.0, 10.0, 1.5]);
-        let both = Run::SNAPPED_PLAIN | Run::WIDE;
+        let both = Run::SNAPPED_PLAIN | Run::WIDE | Run::SLIM;
+        let plain = Run::SNAPPED_PLAIN | Run::SLIM;
         let flags_of = |push: &dyn Fn(&mut SegmentRecorder<'_>)| {
             let mut delta = FrameDelta::new();
             let mut segment = delta.begin_segment(header(0, 0, 0));
@@ -1671,17 +1680,20 @@ mod tests {
             delta.runs().iter().map(|run| run.flags).collect::<Vec<_>>()
         };
         assert_eq!(flags_of(&|s| s.push(&[wide, wide])), [both]);
-        assert_eq!(flags_of(&|s| s.push(&[wide, thin])), [Run::SNAPPED_PLAIN]);
+        assert_eq!(flags_of(&|s| s.push(&[wide, thin])), [plain]);
         // One push at a time extends the run with the bits both have.
         assert_eq!(
             flags_of(&|s| {
                 s.push_one(&wide);
                 s.push_one(&thin);
             }),
-            [Run::SNAPPED_PLAIN]
+            [plain]
         );
         let rounded = wide.with_radii([1.0; 4]);
-        assert_eq!(flags_of(&|s| s.push(&[wide, rounded])), [0]);
+        assert_eq!(flags_of(&|s| s.push(&[wide, rounded])), [Run::SLIM]);
+        // One gradient makes the whole run full.
+        let gradient = rounded.with_gradient(Paint::slot(2), 90.0);
+        assert_eq!(flags_of(&|s| s.push(&[rounded, gradient])), [0]);
         // A line between them: three runs, the quads' own.
         let line = LineRec::new([0.0; 2], [1.0; 2], 1.0, Paint::slot(2), RowIndex::ZERO);
         assert_eq!(
@@ -1690,7 +1702,7 @@ mod tests {
                 s.push_one(&line);
                 s.push_one(&thin);
             }),
-            [both, 0, Run::SNAPPED_PLAIN]
+            [both, 0, plain]
         );
         let glyph = crate::GlyphRec::new(
             [0.0; 2],
