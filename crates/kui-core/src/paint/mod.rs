@@ -1523,6 +1523,10 @@ fn blocks_equal(a: &[Block], b: &[Block]) -> bool {
 /// bytes) at a time, XORed and ORed lane-wise, with no early exit inside a
 /// chunk, so the compiler can keep each chunk in vector registers; no
 /// out-of-line `bcmp` call. False when the lengths differ.
+///
+/// On aarch64 a chunk is two 32-byte loads a side, four `cmeq.4s` and one
+/// `umaxv`. A `bcmp` of the same bytes measured slower (`core/paint_equal`
+/// +10.6 %, `core/paint_tick` +5.8 % instructions a frame).
 #[inline(never)]
 fn blocks_equal_simd(a: &[Block], b: &[Block]) -> bool {
     if a.len() != b.len() {
@@ -1545,16 +1549,17 @@ fn blocks_equal_simd(a: &[Block], b: &[Block]) -> bool {
     ac.remainder() == bc.remainder()
 }
 
-/// Bit-exact comparison of two equal-length `PaletteEntry` slices.
+/// Whether two `PaletteEntry` slices hold the same bits (false when their
+/// lengths differ).
 ///
-/// Compares inline in 16-byte (`[u32; 4]`) strides so differing scheme switches
-/// exit immediately without paying out-of-line `bcmp` call overhead.
+/// An entry has a block's size and alignment, so this is [`blocks_equal`]
+/// over the same bytes: a scheme switch's 105 entries take the four-block
+/// loop. One entry at a time cost more than the write it skips
+/// (`core/palette_equal`: 1,544 instructions a frame, against 1,129 this
+/// way and 1,423 for the old copy).
 #[inline]
 fn palette_equal(a: &[PaletteEntry], b: &[PaletteEntry]) -> bool {
-    debug_assert_eq!(a.len(), b.len());
-    let a = bytemuck::cast_slice::<PaletteEntry, [u32; 4]>(a);
-    let b = bytemuck::cast_slice::<PaletteEntry, [u32; 4]>(b);
-    a.iter().zip(b).all(|(x, y)| x == y)
+    blocks_equal(bytemuck::cast_slice(a), bytemuck::cast_slice(b))
 }
 
 #[cfg(test)]
@@ -1686,6 +1691,32 @@ mod palette_dedup_tests {
             let (a, b) = (&long[..la], &long[..lb]);
             assert!(!blocks_equal(a, b), "{la} against {lb}");
             assert!(!blocks_equal_simd(a, b), "{la} against {lb} (simd)");
+        }
+    }
+
+    #[test]
+    fn palette_equal_sees_one_flipped_bit_in_any_entry_and_lane() {
+        for len in [1, 3, 4, 15, 16, 17, 105] {
+            let a: Vec<PaletteEntry> = (0..len)
+                .map(|i| PaletteEntry {
+                    rgba: [i as f32 / 128.0, 0.5, 0.25, 1.0],
+                })
+                .collect();
+            assert!(palette_equal(&a, &a.clone()), "{len}");
+            for i in 0..len {
+                for lane in 0..4 {
+                    let mut b = a.clone();
+                    let bits = b[i].rgba[lane].to_bits() ^ 1;
+                    b[i].rgba[lane] = f32::from_bits(bits);
+                    assert!(!palette_equal(&a, &b), "{len}: entry {i} lane {lane}");
+                }
+            }
+            // -0.0 and 0.0 are equal floats but different bits: still a write.
+            let mut zero = a.clone();
+            zero[len - 1].rgba[1] = 0.0;
+            let mut negative = zero.clone();
+            negative[len - 1].rgba[1] = -0.0;
+            assert!(!palette_equal(&zero, &negative), "{len}: -0.0");
         }
     }
 }
