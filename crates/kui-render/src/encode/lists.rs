@@ -850,8 +850,9 @@ impl Lists {
             return false;
         };
         // A full entry in a sub-list drawn slim is drawn wrong: built again.
+        // The entry's class is tested first: most are slim.
         if self.sub_slot[span.sub as usize] != entry.slot
-            || (self.sub_slim[span.sub as usize] && !entry.slim)
+            || (!entry.slim && self.sub_slim[span.sub as usize])
             || self.dirty.len() == self.dirty.capacity()
         {
             return false;
