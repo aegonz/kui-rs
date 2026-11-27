@@ -339,6 +339,7 @@ impl<C> ToggleBody<C> {
                 .sync_ambient_cold(cx, target, feel, toggle.fx, state, focused);
         }
         self.motion.write_props(cx, look, toggle.enabled);
+        self.motion.finish_first_run(cx);
     }
 }
 
