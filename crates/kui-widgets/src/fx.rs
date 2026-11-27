@@ -280,16 +280,19 @@ impl SoundId {
     pub const NONE: Self = Self(0);
 
     /// Construct a sound identifier from its numeric slot.
+    #[must_use]
     pub const fn new(id: u16) -> Self {
         Self(id)
     }
 
     /// Raw numeric identifier (`0` is [`Self::NONE`]).
+    #[must_use]
     pub const fn raw(self) -> u16 {
         self.0
     }
 
     /// Whether this sound identifier is [`Self::NONE`].
+    #[must_use]
     pub const fn is_none(self) -> bool {
         self.0 == 0
     }
@@ -854,8 +857,10 @@ pub(crate) const fn emitter_seed(node: NodeId, slot: u8, salt: u64) -> u32 {
 }
 
 /// Build one resolved [`EmitterRec`] from a declarative [`Emitter`] and
-/// [`EffectRecipe`], for core to stamp when it publishes. Returns `None` for
-/// a clear token, a zero lifetime or a curve the emitter cannot draw.
+/// [`EffectRecipe`].
+///
+/// Core stamps it when it publishes. Returns `None` for a clear token, a
+/// zero lifetime or a curve the emitter cannot draw.
 #[must_use]
 pub fn build_emitter_rec(
     emitter: &Emitter,
@@ -873,8 +878,9 @@ pub fn build_emitter_rec(
     build_rec(emitter, look, anchor, row, seed, recipe.life_ms)
 }
 
-/// Build the looping [`EmitterRec`] of `ambient`'s [`AmbientKind::Drift`],
-/// carrying its period, for core to stamp when it publishes. Returns `None`
+/// Build the looping [`EmitterRec`] of `ambient`'s [`AmbientKind::Drift`].
+///
+/// It carries its period; core stamps it when it publishes. Returns `None`
 /// for a pulse, a clear token, `period_ms < MIN_AMBIENT_PERIOD_MS` or a
 /// curve the emitter cannot draw.
 #[must_use]

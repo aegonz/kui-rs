@@ -891,9 +891,10 @@ static AMBIENT_SWITCH_FEEL: Feel =
 
 const _: () = assert!(AMBIENT_SWITCH_FEEL.fits());
 
-/// `widgets/feel_ambient_switch_2k` (perfcheck; WFX2 review B1): a scope
-/// of [`SWITCH_KEYS`] keys in rows of 40, one in forty Primary, whose feel
-/// switches each frame between the probe feel (no ambient) and
+/// `widgets/feel_ambient_switch_2k` (perfcheck; WFX2 review B1).
+///
+/// A scope of [`SWITCH_KEYS`] keys in rows of 40, one in forty Primary,
+/// whose feel switches each frame between the probe feel (no ambient) and
 /// [`AMBIENT_SWITCH_FEEL`] (a drift on the Primary key).
 ///
 /// Each switch changes the scope's ambient table and no recipe, so no

@@ -599,9 +599,9 @@ mod tests {
             starts.len() > MAX_WINDOW_EMITTERS / 2,
             "the starts are staggered, not one instant: {starts:?}"
         );
-        let stats = budget.phases.lease().band().stats();
-        assert_eq!(stats.live_particles, MAX_WINDOW_PARTICLES);
-        assert_eq!(stats.skipped_over_budget, 0);
+        let band = budget.phases.lease().band().stats();
+        assert_eq!(band.live_particles, MAX_WINDOW_PARTICLES);
+        assert_eq!(band.skipped_over_budget, 0);
 
         let mut drift = FxPhases::new(FxKind::AmbientDrift4);
         let mut recs = band_records(drift.delta());
