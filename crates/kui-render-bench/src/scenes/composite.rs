@@ -502,7 +502,7 @@ const BURST_T0_NS: u64 = 90_000_000_000;
 /// Overlay-band emitter tick (`fx/burst_64`, R4-4ab M9).
 ///
 /// A backdrop quad drawn once into the retained target and one overlay
-/// segment of [`BURSTS`] one-shot bursts of 64 particles each (4,096
+/// segment of 64 one-shot bursts (`BURSTS`) of 64 particles each (4,096
 /// instances), alive for the whole run. Each frame advances the planned
 /// present time one 120 Hz refresh: an apply of a delta that carries only
 /// that time (the emitter schedule's steady `O(1)` tick), a render
@@ -520,7 +520,7 @@ pub struct BurstTick {
 }
 
 impl BurstTick {
-    /// Build the backdrop and the [`BURSTS`] emitters on `shared` and
+    /// Build the backdrop and the 64 emitters (`BURSTS`) on `shared` and
     /// complete the initial full frame.
     ///
     /// # Panics
