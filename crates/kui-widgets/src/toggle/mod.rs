@@ -50,7 +50,7 @@ impl OnToggle for () {
     fn toggle(&self, _lease: &mut Lease<'_>) {}
 }
 
-impl<S: 'static, M: Copy + PartialEq + Send + 'static> OnToggle for Action<S, M, ()> {
+impl<S: Send + 'static, M: Copy + PartialEq + Send + 'static> OnToggle for Action<S, M, ()> {
     fn toggle(&self, lease: &mut Lease<'_>) {
         lease.fire(self, ());
     }

@@ -106,36 +106,31 @@ pub fn format_submitted(submissions: u32, symbol: &str, note: &str) -> InlineTex
     InlineText::format_truncating(format_args!("#{submissions}: {sym} / {note_str}"))
 }
 
-fn increment(cx: &mut ActionCx<'_>, st: StateId<AppState>, (): (), (): ()) {
-    let _ = cx.update(st, |app, marks| {
-        let next = app.count.edit(marks, |n| {
-            *n = n.wrapping_add(1);
-            *n
-        });
-        let _ = app.count_text.set(marks, format_count(next));
+fn increment(app: &mut AppState, marks: &mut Marks) {
+    let next = app.count.edit(marks, |n| {
+        *n = n.wrapping_add(1);
+        *n
     });
+    app.count_text.set(marks, format_count(next));
 }
 
-fn submit(cx: &mut ActionCx<'_>, st: StateId<AppState>, (): (), (): ()) {
-    let _ = cx.update(st, |app, marks| {
-        let sym: InlineText<32> = app.symbol.edit(marks, |v| {
-            let captured = InlineText::from_str_truncating(v.text());
-            let _ = v.clear();
-            captured
-        });
-        let note: InlineText<48> = app.note.edit(marks, |v| {
-            let captured = InlineText::from_str_truncating(v.text());
-            let _ = v.clear();
-            captured
-        });
-        let next = app.submissions.edit(marks, |n| {
-            *n = n.wrapping_add(1);
-            *n
-        });
-        let _ = app
-            .last_submitted
-            .set(marks, format_submitted(next, sym.as_str(), note.as_str()));
+fn submit(app: &mut AppState, marks: &mut Marks) {
+    let sym: InlineText<32> = app.symbol.edit(marks, |v| {
+        let captured = InlineText::from_str_truncating(v.text());
+        let _ = v.clear();
+        captured
     });
+    let note: InlineText<48> = app.note.edit(marks, |v| {
+        let captured = InlineText::from_str_truncating(v.text());
+        let _ = v.clear();
+        captured
+    });
+    let next = app.submissions.edit(marks, |n| {
+        *n = n.wrapping_add(1);
+        *n
+    });
+    app.last_submitted
+        .set(marks, format_submitted(next, sym.as_str(), note.as_str()));
 }
 
 /// Shared immutable labels for the 1,000 list rows, built once per process so
@@ -233,7 +228,7 @@ struct CounterPanel {
 impl Component for CounterPanel {
     fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
         let styles = self.styles;
-        let inc = Action::new(self.app, (), increment);
+        let inc = Action::on(self.app, increment);
         ui.surface(Surface::raised().padding(EdgeInsets::all(14.0)), |ui| {
             ui.column(
                 Flex::column()
@@ -275,7 +270,7 @@ impl Component for FormPanel {
     fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
         const FORM_COLUMNS: [Track; 2] = [Track::Fixed(64.0), Track::Fraction(1)];
         let styles = self.styles;
-        let on_submit = Action::new(self.app, (), submit);
+        let on_submit = Action::on(self.app, submit);
         ui.surface(Surface::raised().padding(EdgeInsets::all(14.0)), |ui| {
             ui.column(
                 Flex::column()

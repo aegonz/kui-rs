@@ -32,7 +32,7 @@ impl Click for () {
     fn click(&self, _lease: &mut Lease<'_>) {}
 }
 
-impl<S: 'static, M: Copy + PartialEq + Send + 'static> Click for Action<S, M> {
+impl<S: Send + 'static, M: Copy + PartialEq + Send + 'static> Click for Action<S, M> {
     fn click(&self, lease: &mut Lease<'_>) {
         lease.fire(self, ());
     }
