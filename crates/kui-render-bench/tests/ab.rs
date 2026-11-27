@@ -106,6 +106,8 @@ fn the_binary_lists_and_measures_the_render_workloads() {
          core/reconcile_10k_equal\ncore/reconcile_10k_one\ncore/reconcile_10k_move\n\
          core/reconcile_10k_move_down\n\
          core/paint_tick\ncore/paint_equal\ncore/paint_full\n\
+         core/chain_tick_pct10\ncore/chain_tick_pct100\ncore/chain_tick_sub\n\
+         core/num_format\ncore/palette_equal\ncore/caret_stops\n\
          widgets/feel_switch_1k\nwidgets/feel_override_1k\nwidgets/scheme_switch_1k\n\
          widgets/reconcile_10k_equal\nwidgets/release_ease_1k\n\
          widgets/scheme_fade_start_1k\nwidgets/scheme_fade_frame_1k\n\
@@ -190,6 +192,52 @@ fn the_hit_workloads_allocate_nothing_once_warm() {
             (0, 0),
             "{run:?}"
         );
+    }
+}
+
+/// The formatter's, the equal palette write's, the caret stops' and the
+/// option chain's workloads, measured through the binary as the gate does:
+/// every frame measured, none allocating once warm.
+#[test]
+fn the_formatter_palette_caret_and_chain_workloads_allocate_nothing_once_warm() {
+    let exe = env!("CARGO_BIN_EXE_kui-render-bench");
+    let output = Command::new(exe)
+        .args([
+            "ab",
+            "run",
+            "--workload",
+            "core/chain_tick_",
+            "--workload",
+            "core/num_format",
+            "--workload",
+            "core/palette_equal",
+            "--workload",
+            "core/caret_stops",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let runs: Vec<WorkloadRun> = serde_json::from_slice(&output.stdout).unwrap();
+    let measured: Vec<&str> = runs.iter().map(|run| run.workload.as_str()).collect();
+    assert_eq!(
+        measured,
+        [
+            "core/chain_tick_pct10",
+            "core/chain_tick_pct100",
+            "core/chain_tick_sub",
+            "core/num_format",
+            "core/palette_equal",
+            "core/caret_stops"
+        ]
+    );
+    for run in &runs {
+        assert_eq!((run.frames, run.published), (2_400, 2_400), "{run:?}");
+        assert!(!run.advisory && run.thread_instructions > 0, "{run:?}");
+        assert_eq!((run.allocs, run.alloc_bytes), (0, 0), "{run:?}");
     }
 }
 
