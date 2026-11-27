@@ -140,13 +140,164 @@ pub enum QuadVariant {
 /// Encode a CSS linear-gradient angle in degrees (`0` up, clockwise) into the
 /// 10-bit `0..1024` turn representation.
 ///
-/// Matches [`flags::QUAD_GRADIENT_ANGLE_MASK`]. Non-finite values encode as `0`.
-pub fn encode_gradient_angle(angle_deg: f32) -> u16 {
+/// Matches [`flags::QUAD_GRADIENT_ANGLE_MASK`]. Non-finite values encode as
+/// `0`. A `const` ([`GradientAngle::deg`]) encodes at compile time.
+pub const fn encode_gradient_angle(angle_deg: f32) -> u16 {
     if !angle_deg.is_finite() {
         return 0;
     }
-    let norm = angle_deg.rem_euclid(360.0);
+    // `rem_euclid(360.0)`, which is not a `const fn`, as std computes it.
+    let r = angle_deg % 360.0;
+    let norm = if r < 0.0 { r + 360.0 } else { r };
     ((norm * (1024.0 / 360.0)).round() as u32 & 0x3FF) as u16
+}
+
+/// A CSS linear-gradient angle as a quad record stores it: `n / 1024` of a
+/// full turn, `0` up, clockwise ([`flags::QUAD_GRADIENT_ANGLE_MASK`]).
+///
+/// Encoding degrees takes a float remainder and a round; a `const` built
+/// with [`Self::deg`] does it at compile time, so a static look's records
+/// take the bits as they are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct GradientAngle(u16);
+
+impl GradientAngle {
+    /// `degrees` encoded ([`encode_gradient_angle`]): `0` up, clockwise,
+    /// rounded to the nearest 1024th of a turn; non-finite is `0`.
+    pub const fn deg(degrees: f32) -> Self {
+        Self(encode_gradient_angle(degrees))
+    }
+
+    /// `n / 1024` of a full turn (its low 10 bits).
+    pub const fn from_turn(n: u16) -> Self {
+        Self(n & 0x3FF)
+    }
+
+    /// Its 1024ths of a full turn, `0..1024`.
+    pub const fn turn(self) -> u16 {
+        self.0
+    }
+
+    /// Its angle in degrees, as the record stores it.
+    pub fn degrees(self) -> f32 {
+        f32::from(self.0) * (360.0 / 1024.0)
+    }
+}
+
+/// A quad's corner radii as its record stores them.
+///
+/// Four f16: top-left and top-right in word 0, bottom-right and
+/// bottom-left in word 1, the first of each pair in the low half.
+///
+/// Packing four radii takes four software f16 conversions; a `const`
+/// built with [`Self::new`] or [`Self::from_corners`] does it at compile
+/// time, so a static look's records take the words as they are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct QuadRadii([u32; 2]);
+
+impl QuadRadii {
+    /// Square corners.
+    pub const ZERO: Self = Self([0, 0]);
+
+    /// Radii top-left, top-right, bottom-right and bottom-left.
+    pub const fn new([tl, tr, br, bl]: [f32; 4]) -> Self {
+        Self([f16::pack2(tl, tr), f16::pack2(br, bl)])
+    }
+
+    /// `radii`, packed.
+    pub const fn from_corners(radii: CornerRadii) -> Self {
+        Self::new([
+            radii.top_left,
+            radii.top_right,
+            radii.bottom_right,
+            radii.bottom_left,
+        ])
+    }
+
+    /// The two words, as [`QuadRec::radii`] holds them.
+    pub const fn words(self) -> [u32; 2] {
+        self.0
+    }
+
+    /// The radii as f32: tl, tr, br, bl.
+    pub const fn to_f32(self) -> [f32; 4] {
+        let (tl, tr) = f16::unpack2(self.0[0]);
+        let (br, bl) = f16::unpack2(self.0[1]);
+        [tl, tr, br, bl]
+    }
+}
+
+impl From<CornerRadii> for QuadRadii {
+    fn from(radii: CornerRadii) -> Self {
+        Self::from_corners(radii)
+    }
+}
+
+/// A shadow's geometry as a quad record stores it, normalised once.
+///
+/// It holds its offset (as f32, for an outer shadow's moved rect, and as
+/// two f16, for an inset one's `border_bits`), and its sigma and spread as
+/// two f16 (`aux`). A sigma not above 0 (NaN included) is 0, and -0 is 0,
+/// so equal shadows give equal bits.
+///
+/// Packing takes four software f16 conversions; a `const` built with
+/// [`Self::new`] does them at compile time, so a static look's shadow
+/// records take the words as they are.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShadowShape {
+    offset: [f32; 2],
+    sigma: f32,
+    spread: f32,
+    offset_bits: u32,
+    mirror_bits: u32,
+    aux: u32,
+}
+
+/// `v`, with -0 as +0.
+const fn plus_zero(v: f32) -> f32 {
+    if v == 0.0 { 0.0 } else { v }
+}
+
+impl ShadowShape {
+    /// A shadow moved by `offset` (x, y), blurred by `sigma` and grown by
+    /// `spread` (shrunk when negative), in the record's units.
+    pub const fn new(offset: [f32; 2], sigma: f32, spread: f32) -> Self {
+        let [dx, dy] = [plus_zero(offset[0]), plus_zero(offset[1])];
+        // A select, not `max`: -0 and NaN record +0's bits too.
+        let blur = if sigma > 0.0 { sigma } else { 0.0 };
+        Self {
+            offset,
+            sigma,
+            spread,
+            offset_bits: f16::pack2(dx, dy),
+            mirror_bits: f16::pack2(plus_zero(-dx), plus_zero(-dy)),
+            aux: f16::pack2(blur, plus_zero(spread)),
+        }
+    }
+
+    /// Its offset, as given.
+    pub const fn offset(&self) -> [f32; 2] {
+        self.offset
+    }
+
+    /// Its sigma, as given.
+    pub const fn sigma(&self) -> f32 {
+        self.sigma
+    }
+
+    /// Its spread, as given.
+    pub const fn spread(&self) -> f32 {
+        self.spread
+    }
+
+    /// Whether `other` is this shadow mirrored, to the record's bits: the
+    /// same sigma and spread at the negated offset. An inset shadow and its
+    /// mirror draw as one record ([`QuadRec::inset_shadow_pair_of`]).
+    pub const fn mirrors(&self, other: &Self) -> bool {
+        // Our offset negated is its offset, and the blur is the same.
+        let negated = self.mirror_bits;
+        negated == other.offset_bits && self.aux == other.aux
+    }
 }
 
 impl QuadRec {
@@ -212,6 +363,46 @@ impl QuadRec {
         quad
     }
 
+    /// An outer shadow box over `rect` (already moved by `shape`'s offset)
+    /// of `shape`'s sigma and spread, packed: no conversion.
+    pub const fn shadow_of(
+        rect: [f32; 4],
+        color: Paint,
+        shape: &ShadowShape,
+        row: RowIndex,
+    ) -> Self {
+        let mut quad = Self::new(rect, color, row);
+        quad.aux = shape.aux;
+        quad.flags |= (QuadVariant::Shadow as u32) << flags::QUAD_VARIANT_SHIFT;
+        quad
+    }
+
+    /// An inset shadow clipped inside `rect` of `shape`'s offset, sigma and
+    /// spread, packed: no conversion.
+    pub const fn inset_shadow_of(
+        rect: [f32; 4],
+        color: Paint,
+        shape: &ShadowShape,
+        row: RowIndex,
+    ) -> Self {
+        let mut quad = Self::new(rect, color, row);
+        quad.border_bits = shape.offset_bits;
+        quad.aux = shape.aux;
+        quad.flags |= (QuadVariant::InsetShadow as u32) << flags::QUAD_VARIANT_SHIFT;
+        quad
+    }
+
+    /// [`Self::inset_shadow_pair`] of `shape`, packed: no conversion.
+    pub const fn inset_shadow_pair_of(
+        rect: [f32; 4],
+        color: Paint,
+        mirror: Paint,
+        shape: &ShadowShape,
+        row: RowIndex,
+    ) -> Self {
+        Self::inset_shadow_of(rect, color, shape, row).with_mirror(mirror)
+    }
+
     /// A mirrored inset pair clipped inside `rect`: [`Self::inset_shadow`]'s
     /// shadow in `color` at `offset`, and over it a second one in `mirror`
     /// at `-offset` with the same `sigma` and `spread`: what the two
@@ -225,27 +416,41 @@ impl QuadRec {
         spread: f32,
         row: RowIndex,
     ) -> Self {
-        let mut quad = Self::inset_shadow(rect, color, offset, sigma, spread, row);
-        quad.border = mirror.word();
-        quad.flags = mirror.apply_flag(quad.flags, 1) | flags::QUAD_INSET_MIRROR;
-        quad
+        Self::inset_shadow(rect, color, offset, sigma, spread, row).with_mirror(mirror)
+    }
+
+    /// The same inset shadow drawn as a mirrored pair, the second shadow in
+    /// `mirror`. Any other variant is returned unchanged (debug builds
+    /// assert).
+    const fn with_mirror(mut self, mirror: Paint) -> Self {
+        let inset = (QuadVariant::InsetShadow as u32) << flags::QUAD_VARIANT_SHIFT;
+        debug_assert!(
+            self.flags & flags::QUAD_VARIANT_MASK == inset,
+            "a mirror on a record that is not an inset shadow"
+        );
+        if self.flags & flags::QUAD_VARIANT_MASK != inset {
+            return self;
+        }
+        self.border = mirror.word();
+        self.flags = mirror.apply_flag(self.flags, 1) | flags::QUAD_INSET_MIRROR;
+        self
     }
 
     /// The same quad with corner radii top-left, top-right, bottom-right
     /// and bottom-left.
-    pub const fn with_radii(mut self, [tl, tr, br, bl]: [f32; 4]) -> Self {
-        self.radii = [f16::pack2(tl, tr), f16::pack2(br, bl)];
-        self
+    pub const fn with_radii(self, radii: [f32; 4]) -> Self {
+        self.with_quad_radii(QuadRadii::new(radii))
     }
 
     /// The same quad with `kui_types::CornerRadii`.
     pub const fn with_corner_radii(self, radii: CornerRadii) -> Self {
-        self.with_radii([
-            radii.top_left,
-            radii.top_right,
-            radii.bottom_right,
-            radii.bottom_left,
-        ])
+        self.with_quad_radii(QuadRadii::from_corners(radii))
+    }
+
+    /// The same quad with radii already packed: no conversion.
+    pub const fn with_quad_radii(mut self, radii: QuadRadii) -> Self {
+        self.radii = radii.words();
+        self
     }
 
     /// The same quad filled with `color`.
@@ -299,8 +504,13 @@ impl QuadRec {
     /// The same variant-0 rect filled with a CSS linear gradient from its
     /// `fill` colour to `end` at `angle_deg` degrees (`0` points up,
     /// clockwise).
-    pub fn with_gradient(self, end: Paint, angle_deg: f32) -> Self {
+    pub const fn with_gradient(self, end: Paint, angle_deg: f32) -> Self {
         self.with_gradient_turn(end, encode_gradient_angle(angle_deg))
+    }
+
+    /// [`Self::with_gradient`] at an angle already encoded: no conversion.
+    pub const fn with_gradient_angle(self, end: Paint, angle: GradientAngle) -> Self {
+        self.with_gradient_turn(end, angle.turn())
     }
 
     /// The same quad with the common `bits` added; only
@@ -399,9 +609,7 @@ impl QuadRec {
 
     /// The corner radii as f32: tl, tr, br, bl.
     pub const fn radii_f32(&self) -> [f32; 4] {
-        let (tl, tr) = f16::unpack2(self.radii[0]);
-        let (br, bl) = f16::unpack2(self.radii[1]);
-        [tl, tr, br, bl]
+        QuadRadii(self.radii).to_f32()
     }
 
     /// The variant, or `None` for a reserved value.
@@ -535,6 +743,70 @@ mod tests {
     }
 
     #[test]
+    fn shadow_shapes_pack_as_the_f32_constructors_do() {
+        const LIFT: ShadowShape = ShadowShape::new([1.5, 1.5], 1.5, 0.0);
+        const SHADE: ShadowShape = ShadowShape::new([-1.5, -1.5], 1.5, 0.0);
+        let rect = [0.0, 0.0, 40.0, 20.0];
+        assert_eq!(
+            QuadRec::inset_shadow_of(rect, Paint::slot(2), &LIFT, RowIndex::ZERO),
+            QuadRec::inset_shadow(rect, Paint::slot(2), [1.5, 1.5], 1.5, 0.0, RowIndex::ZERO)
+        );
+        assert_eq!(
+            QuadRec::shadow_of(rect, Paint::slot(2), &SHADE, RowIndex::ZERO),
+            QuadRec::shadow(rect, Paint::slot(2), 1.5, 0.0, RowIndex::ZERO)
+        );
+        assert_eq!(
+            QuadRec::inset_shadow_pair_of(
+                rect,
+                Paint::slot(2),
+                Paint::slot(3),
+                &LIFT,
+                RowIndex::ZERO
+            ),
+            QuadRec::inset_shadow_pair(
+                rect,
+                Paint::slot(2),
+                Paint::slot(3),
+                [1.5, 1.5],
+                1.5,
+                0.0,
+                RowIndex::ZERO
+            )
+        );
+        assert!(LIFT.mirrors(&SHADE) && SHADE.mirrors(&LIFT));
+        assert!(!LIFT.mirrors(&LIFT));
+        // A zero component mirrors itself, whatever its sign.
+        let down = ShadowShape::new([0.0, 1.0], 0.0, 0.0);
+        assert!(down.mirrors(&ShadowShape::new([-0.0, -1.0], -1.0, -0.0)));
+        // Sigma, spread or offset off by anything: two records.
+        assert!(!LIFT.mirrors(&ShadowShape::new([-1.5, -1.5], 2.0, 0.0)));
+        assert!(!LIFT.mirrors(&ShadowShape::new([-1.5, -1.5], 1.5, 0.5)));
+        assert!(!LIFT.mirrors(&ShadowShape::new([-1.5, -1.0], 1.5, 0.0)));
+        // NaN sigma is a hard edge: 0's bits, as the verbs record it.
+        let nan = ShadowShape::new([-0.0, 1.0], f32::NAN, -0.0);
+        assert_eq!(nan.aux, f16::pack2(0.0, 0.0));
+        assert_eq!(nan.offset_bits, f16::pack2(0.0, 1.0));
+        assert_eq!(nan.offset(), [-0.0, 1.0]);
+        assert!(nan.sigma().is_nan());
+    }
+
+    #[test]
+    fn packed_radii_are_the_records_words() {
+        const KEY: QuadRadii = QuadRadii::new([13.0, 13.0, 6.5, 0.0]);
+        let quad = QuadRec::new([0.0; 4], Paint::slot(1), RowIndex::ZERO);
+        assert_eq!(
+            quad.with_quad_radii(KEY),
+            quad.with_radii([13.0, 13.0, 6.5, 0.0])
+        );
+        assert_eq!(KEY.to_f32(), [13.0, 13.0, 6.5, 0.0]);
+        assert_eq!(
+            QuadRadii::from(CornerRadii::all(2.0)),
+            QuadRadii::new([2.0; 4])
+        );
+        assert_eq!(QuadRadii::ZERO.words(), [0, 0]);
+    }
+
+    #[test]
     fn inset_pairs_carry_the_mirror_colour_in_word_1() {
         let single = QuadRec::inset_shadow(
             [0.0, 0.0, 40.0, 20.0],
@@ -662,6 +934,22 @@ mod tests {
         ] {
             assert_eq!(encode_gradient_angle(deg), want, "{deg} deg");
         }
+
+        // The const encoding is the old `rem_euclid` + `round` one, bit for
+        // bit, over a sweep of angles (negative, past a turn, fractional).
+        for i in -4000..4000 {
+            let deg = i as f32 * 0.37 + 0.011;
+            let old = (deg.rem_euclid(360.0) * (1024.0 / 360.0)).round() as u32 & 0x3FF;
+            assert_eq!(u32::from(encode_gradient_angle(deg)), old, "{deg} deg");
+        }
+        const STEEP: GradientAngle = GradientAngle::deg(145.0);
+        assert_eq!(STEEP.turn(), encode_gradient_angle(145.0));
+        assert_eq!(
+            palette.with_gradient_angle(Paint::slot(2), STEEP),
+            palette.with_gradient(Paint::slot(2), 145.0)
+        );
+        assert_eq!(GradientAngle::from_turn(1024 + 7).turn(), 7);
+        assert_eq!(GradientAngle::deg(90.0).degrees(), 90.0);
 
         // Plain rect is not a gradient.
         let plain = QuadRec::new([0.0; 4], Paint::slot(1), RowIndex::ZERO);

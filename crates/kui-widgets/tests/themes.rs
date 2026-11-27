@@ -12,10 +12,10 @@ use std::sync::Mutex;
 use common::{Contents, DELTA, Model, Spec, Window};
 use kui_core::layout::{EdgeInsets, Size};
 use kui_core::node::NodeId;
-use kui_core::paint::CornerRadii;
 use kui_core::phase::{BUILD, Config, Lease, MEASURE, PAINT, Phases, Rd, StateId, lane};
 use kui_core::visits::Visits;
 use kui_records::{FrameDelta, Paint, PaletteEntry, QuadRec};
+use kui_widgets::feel::Corners;
 use kui_widgets::feel::{Fill, Layer, Layout, STATES, StateLook};
 use kui_widgets::theme::{ACCENT_TOKENS, ALL, APP_SLOTS, CHROME_TOKENS, Srgb};
 use kui_widgets::{
@@ -28,7 +28,7 @@ const THEME: Theme = kui_widgets::probe::THEME;
 /// Soft Rubber's neutral key with squarer corners: another recipe in the
 /// same layout.
 static SQUARE_KEY: Recipe = Recipe {
-    radius: CornerRadii::all(4.0),
+    radius: Corners::all(4.0),
     ..*kui_widgets::probe::FEEL.recipe(Part::Key, Finish::Neutral)
 };
 /// Soft Rubber but its neutral key.
@@ -39,7 +39,7 @@ static SQUARE: Feel =
 
 /// Soft Rubber's neutral key with half its corners.
 static ROUND_KEY: Recipe = Recipe {
-    radius: CornerRadii::all(8.0),
+    radius: Corners::all(8.0),
     ..*kui_widgets::probe::FEEL.recipe(Part::Key, Finish::Neutral)
 };
 /// Soft Rubber but its neutral key, another way.
@@ -55,7 +55,7 @@ static SAME_ROOM: Layout = *kui_widgets::probe::FEEL
 /// SQUARE's neutral key in that room.
 static SAME_ROOM_KEY: Recipe = Recipe {
     layout: &SAME_ROOM,
-    radius: CornerRadii::all(4.0),
+    radius: Corners::all(4.0),
     ..*kui_widgets::probe::FEEL.recipe(Part::Key, Finish::Neutral)
 };
 /// SQUARE with its key room at another address.

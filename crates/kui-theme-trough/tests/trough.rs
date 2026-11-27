@@ -296,7 +296,7 @@ fn trough_fits_exposes_machined_recipes_and_differs_from_rubber_and_probe() {
 
     // CNC Trough neutral key: 10 pt radius, hairline border, 0.5 pt vertical press.
     let key = TROUGH.recipe(Part::Key, Finish::Neutral);
-    assert_eq!(key.radius.top_left, 10.0);
+    assert_eq!(key.radius.radii().top_left, 10.0);
     assert_eq!(key.border_w, 1.0);
     assert_eq!(key.look(State::Idle).border, Token::Hairline);
     assert_eq!(key.look(State::Hover).border, Token::RaiseRimHover);
@@ -324,7 +324,7 @@ fn trough_fits_exposes_machined_recipes_and_differs_from_rubber_and_probe() {
         (Finish::Negative, Token::NegativeInk),
     ] {
         let r = TROUGH.recipe(Part::Key, finish);
-        assert_eq!(r.radius.top_left, 10.0);
+        assert_eq!(r.radius.radii().top_left, 10.0);
         assert_eq!(r.border_w, 1.0);
         assert_eq!(r.look(State::Idle).border, Token::Hairline);
         assert_eq!(r.look(State::Idle).ink, expected_ink);
@@ -1026,12 +1026,6 @@ fn lum(p: [u8; 4]) -> u16 {
 #[test]
 fn full_fidelity_gradients_bevel_catchlights_and_inset_cushions() {
     use kui_records::QuadVariant;
-    use kui_widgets::feel::fidelity;
-
-    const {
-        assert!(fidelity::INNER_SHADOWS, "R2a-n enables inner shadows");
-        assert!(fidelity::GRADIENTS, "R2a-n enables linear gradients");
-    }
 
     let swatches = [
         Swatch {

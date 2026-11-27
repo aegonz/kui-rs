@@ -9,8 +9,8 @@
 #![forbid(unsafe_code)]
 
 use kui_widgets::feel::{
-    CornerRadii, Curve, EdgeInsets, FINISHES, Fill, Layer, Layout, MOTIONS, Press, Recipe,
-    ScrollMetrics, Shade, Size, StateLook, Sweep, Transition,
+    CornerRadii, Corners, Curve, EdgeInsets, FINISHES, Fill, GradientAngle, Layer, Layout, MOTIONS,
+    Press, Recipe, ScrollMetrics, Shade, Size, StateLook, Sweep, Transition,
 };
 use kui_widgets::theme::{ACCENT_TOKENS, CHROME_TOKENS, Srgb};
 use kui_widgets::{Feel, Palette, Scheme, Theme, Token};
@@ -237,7 +237,7 @@ const DOME_MOTION: [Transition; MOTIONS] = [
 /// Soft Rubber's recessed interlock: every control's disabled and blocked look.
 const INTERLOCK: &[Layer] = &[
     Layer::Face(Fill::Gradient {
-        angle: 155.0,
+        angle: GradientAngle::deg(155.0),
         from: Token::PressHi,
         to: Token::PressLo,
     }),
@@ -248,7 +248,7 @@ const INTERLOCK: &[Layer] = &[
 /// The rubber key held down: depth only.
 const KEY_PRESSED: &[Layer] = &[
     Layer::Face(Fill::Gradient {
-        angle: 145.0,
+        angle: GradientAngle::deg(145.0),
         from: Token::PressHi,
         to: Token::PressLo,
     }),
@@ -258,7 +258,7 @@ const KEY_PRESSED: &[Layer] = &[
 
 /// Soft Rubber's neutral key, radius 13, transparent 1 pt border.
 static RUBBER_KEY: Recipe = Recipe {
-    radius: CornerRadii::all(13.0),
+    radius: Corners::all(13.0),
     border_w: 1.0,
     states: [
         StateLook {
@@ -268,7 +268,7 @@ static RUBBER_KEY: Recipe = Recipe {
                 Layer::Outer(Shade::new(5.0, 6.0, 7.0, Token::ShadowDrop)),
                 Layer::Outer(Shade::new(-3.5, -3.5, 4.5, Token::KeyLift)),
                 Layer::Face(Fill::Gradient {
-                    angle: 145.0,
+                    angle: GradientAngle::deg(145.0),
                     from: Token::KeyFaceHi,
                     to: Token::KeyFaceLo,
                 }),
@@ -283,7 +283,7 @@ static RUBBER_KEY: Recipe = Recipe {
                 Layer::Outer(Shade::new(6.0, 7.0, 8.0, Token::ShadowDrop)),
                 Layer::Outer(Shade::new(-4.0, -4.0, 5.0, Token::KeyLift)),
                 Layer::Face(Fill::Gradient {
-                    angle: 145.0,
+                    angle: GradientAngle::deg(145.0),
                     from: Token::RaiseHoverHi,
                     to: Token::RaiseLo,
                 }),
@@ -326,7 +326,7 @@ const DOME_LIGHT: Shade = Shade::new(0.0, 1.0, 0.5, Token::PrimaryLight);
 const DOME_PRESSED: &[Layer] = &[
     Layer::Outer(Shade::new(0.0, 0.0, 7.0, Token::AccentGlow)),
     Layer::Face(Fill::Gradient {
-        angle: 160.0,
+        angle: GradientAngle::deg(160.0),
         from: Token::PrimaryPrsHi,
         to: Token::PrimaryPrsLo,
     }),
@@ -335,7 +335,7 @@ const DOME_PRESSED: &[Layer] = &[
 
 /// Solid Primary accent dome, radius 13 under Soft Rubber.
 static RUBBER_DOME: Recipe = Recipe {
-    radius: CornerRadii::all(13.0),
+    radius: Corners::all(13.0),
     border_w: 1.0,
     states: [
         StateLook {
@@ -345,7 +345,7 @@ static RUBBER_DOME: Recipe = Recipe {
                 Layer::Outer(DOME_GLOW),
                 Layer::Outer(DOME_DROP),
                 Layer::Face(Fill::Gradient {
-                    angle: 160.0,
+                    angle: GradientAngle::deg(160.0),
                     from: Token::AccentHi,
                     to: Token::AccentLo,
                 }),
@@ -359,7 +359,7 @@ static RUBBER_DOME: Recipe = Recipe {
                 Layer::Outer(DOME_GLOW),
                 Layer::Outer(DOME_DROP),
                 Layer::Face(Fill::Gradient {
-                    angle: 160.0,
+                    angle: GradientAngle::deg(160.0),
                     from: Token::PrimaryHovHi,
                     to: Token::PrimaryHovLo,
                 }),
@@ -397,7 +397,7 @@ static RUBBER_DOME: Recipe = Recipe {
 
 const RUBBER_POSITIVE_PRESSED: &[Layer] = &[
     Layer::Face(Fill::Gradient {
-        angle: 145.0,
+        angle: GradientAngle::deg(145.0),
         from: Token::PositivePressHi,
         to: Token::PositivePressLo,
     }),
@@ -408,7 +408,7 @@ const RUBBER_POSITIVE_PRESSED: &[Layer] = &[
 /// Soft Rubber × Smoked Emerald (`Finish::Positive`) key: radius 13, borderless
 /// pillowed chassis with emerald tint, hover glow, and sheen.
 static RUBBER_POSITIVE: Recipe = Recipe {
-    radius: CornerRadii::all(13.0),
+    radius: Corners::all(13.0),
     border_w: 1.0,
     states: [
         StateLook {
@@ -418,7 +418,7 @@ static RUBBER_POSITIVE: Recipe = Recipe {
                 Layer::Outer(Shade::new(5.0, 6.0, 7.0, Token::ShadowDrop)),
                 Layer::Outer(Shade::new(-3.5, -3.5, 4.5, Token::KeyLift)),
                 Layer::Face(Fill::Gradient {
-                    angle: 145.0,
+                    angle: GradientAngle::deg(145.0),
                     from: Token::PositiveHi,
                     to: Token::PositiveLo,
                 }),
@@ -434,7 +434,7 @@ static RUBBER_POSITIVE: Recipe = Recipe {
                 Layer::Outer(Shade::new(-4.0, -4.0, 5.0, Token::KeyLift)),
                 Layer::Outer(Shade::new(0.0, 0.0, 7.0, Token::SuccessGlow).spread(-5.0)),
                 Layer::Face(Fill::Gradient {
-                    angle: 145.0,
+                    angle: GradientAngle::deg(145.0),
                     from: Token::PositiveHoverHi,
                     to: Token::PositiveHoverLo,
                 }),
@@ -472,7 +472,7 @@ static RUBBER_POSITIVE: Recipe = Recipe {
 
 const RUBBER_NEGATIVE_PRESSED: &[Layer] = &[
     Layer::Face(Fill::Gradient {
-        angle: 145.0,
+        angle: GradientAngle::deg(145.0),
         from: Token::NegativePressHi,
         to: Token::NegativePressLo,
     }),
@@ -483,7 +483,7 @@ const RUBBER_NEGATIVE_PRESSED: &[Layer] = &[
 /// Soft Rubber × Smoked Crimson (`Finish::Negative`) key: radius 13, borderless
 /// pillowed chassis with crimson tint, hover glow, and sheen.
 static RUBBER_NEGATIVE: Recipe = Recipe {
-    radius: CornerRadii::all(13.0),
+    radius: Corners::all(13.0),
     border_w: 1.0,
     states: [
         StateLook {
@@ -493,7 +493,7 @@ static RUBBER_NEGATIVE: Recipe = Recipe {
                 Layer::Outer(Shade::new(5.0, 6.0, 7.0, Token::ShadowDrop)),
                 Layer::Outer(Shade::new(-3.5, -3.5, 4.5, Token::KeyLift)),
                 Layer::Face(Fill::Gradient {
-                    angle: 145.0,
+                    angle: GradientAngle::deg(145.0),
                     from: Token::NegativeHi,
                     to: Token::NegativeLo,
                 }),
@@ -509,7 +509,7 @@ static RUBBER_NEGATIVE: Recipe = Recipe {
                 Layer::Outer(Shade::new(-4.0, -4.0, 5.0, Token::KeyLift)),
                 Layer::Outer(Shade::new(0.0, 0.0, 7.0, Token::DangerGlow).spread(-5.0)),
                 Layer::Face(Fill::Gradient {
-                    angle: 145.0,
+                    angle: GradientAngle::deg(145.0),
                     from: Token::NegativeHoverHi,
                     to: Token::NegativeHoverLo,
                 }),
@@ -615,7 +615,7 @@ static RUBBER_RAISED: Recipe = Recipe::uniform(
             Layer::Outer(Shade::new(5.0, 7.0, 8.0, Token::ShadowDrop)),
             Layer::Outer(Shade::new(-1.5, -1.5, 2.5, Token::ShadowLift)),
             Layer::Face(Fill::Gradient {
-                angle: 145.0,
+                angle: GradientAngle::deg(145.0),
                 from: Token::RaiseHi,
                 to: Token::RaiseLo,
             }),
@@ -635,7 +635,7 @@ static RUBBER_FLOAT: Recipe = Recipe::uniform(
             Layer::Outer(Shade::new(0.0, 24.0, 25.0, Token::FloatShadowDeep).spread(-10.0)),
             Layer::Outer(Shade::new(0.0, 4.0, 6.0, Token::FloatShadowTight)),
             Layer::Face(Fill::Gradient {
-                angle: 155.0,
+                angle: GradientAngle::deg(155.0),
                 from: Token::FloatHi,
                 to: Token::FloatLo,
             }),

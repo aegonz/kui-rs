@@ -12,8 +12,8 @@
 #![forbid(unsafe_code)]
 
 use kui_widgets::feel::{
-    CornerRadii, Curve, EdgeInsets, FINISHES, Fill, Layer, Layout, MOTIONS, Press, Recipe,
-    ScrollMetrics, Shade, Size, StateLook, Sweep, Transition,
+    CornerRadii, Corners, Curve, EdgeInsets, FINISHES, Fill, GradientAngle, Layer, Layout, MOTIONS,
+    Press, Recipe, ScrollMetrics, Shade, Size, StateLook, Sweep, Transition,
 };
 use kui_widgets::theme::{ACCENT_TOKENS, CHROME_TOKENS, Srgb};
 use kui_widgets::{Feel, Palette, Scheme, Theme, Token};
@@ -484,7 +484,7 @@ const KEY_MOTION: [Transition; MOTIONS] = [
 /// Recessed solid disabled/blocked interlock (prototype lines 1791-1798).
 const INTERLOCK: &[Layer] = &[
     Layer::Face(Fill::Gradient {
-        angle: 155.0,
+        angle: GradientAngle::deg(155.0),
         from: Token::PressHi,
         to: Token::PressLo,
     }),
@@ -496,7 +496,7 @@ const INTERLOCK: &[Layer] = &[
 /// audit fix B lines 1834-1855: crisp vertical inset shadow, zero glow halo).
 const KEY_PRESSED: &[Layer] = &[
     Layer::Face(Fill::Gradient {
-        angle: 180.0,
+        angle: GradientAngle::deg(180.0),
         from: Token::PressHi,
         to: Token::PressLo,
     }),
@@ -507,7 +507,7 @@ const KEY_PRESSED: &[Layer] = &[
 /// at rest, `RaiseRimHover` on hover, `AccentRing` when latched), centered
 /// vertical drop shadow and 1 pt sigma-0 top specular chamfer.
 static TROUGH_KEY: Recipe = Recipe {
-    radius: CornerRadii::all(10.0),
+    radius: Corners::all(10.0),
     border_w: 1.0,
     states: [
         // Idle (prototype lines 1565-1572).
@@ -517,7 +517,7 @@ static TROUGH_KEY: Recipe = Recipe {
             layers: &[
                 Layer::Outer(Shade::new(0.0, 3.0, 3.5, Token::ShadowDrop)),
                 Layer::Face(Fill::Gradient {
-                    angle: 180.0,
+                    angle: GradientAngle::deg(180.0),
                     from: Token::RaiseHi,
                     to: Token::RaiseLo,
                 }),
@@ -531,7 +531,7 @@ static TROUGH_KEY: Recipe = Recipe {
             layers: &[
                 Layer::Outer(Shade::new(0.0, 3.0, 3.5, Token::ShadowDrop)),
                 Layer::Face(Fill::Gradient {
-                    angle: 180.0,
+                    angle: GradientAngle::deg(180.0),
                     from: Token::RaiseHoverHi,
                     to: Token::RaiseHoverLo,
                 }),
@@ -575,7 +575,7 @@ const PRIMARY_CHAMFER: Shade = Shade::new(0.0, 1.0, 0.0, Token::PrimaryLight);
 const PRIMARY_PRESSED: &[Layer] = &[
     Layer::Outer(Shade::new(0.0, 0.0, 5.0, Token::AccentGlow)),
     Layer::Face(Fill::Gradient {
-        angle: 180.0,
+        angle: GradientAngle::deg(180.0),
         from: Token::PrimaryPrsHi,
         to: Token::PrimaryPrsLo,
     }),
@@ -585,7 +585,7 @@ const PRIMARY_PRESSED: &[Layer] = &[
 /// CNC Trough Primary accent key: radius 10, vertical 180-degree accent
 /// gradient, 1 pt machined rim, and sigma-0 top specular chamfer.
 static TROUGH_PRIMARY: Recipe = Recipe {
-    radius: CornerRadii::all(10.0),
+    radius: Corners::all(10.0),
     border_w: 1.0,
     states: [
         StateLook {
@@ -595,7 +595,7 @@ static TROUGH_PRIMARY: Recipe = Recipe {
                 Layer::Outer(PRIMARY_GLOW),
                 Layer::Outer(PRIMARY_DROP),
                 Layer::Face(Fill::Gradient {
-                    angle: 180.0,
+                    angle: GradientAngle::deg(180.0),
                     from: Token::AccentHi,
                     to: Token::AccentLo,
                 }),
@@ -609,7 +609,7 @@ static TROUGH_PRIMARY: Recipe = Recipe {
                 Layer::Outer(PRIMARY_GLOW),
                 Layer::Outer(PRIMARY_DROP),
                 Layer::Face(Fill::Gradient {
-                    angle: 180.0,
+                    angle: GradientAngle::deg(180.0),
                     from: Token::PrimaryHovHi,
                     to: Token::PrimaryHovLo,
                 }),
@@ -646,7 +646,7 @@ const TINTED_DROP: Shade = Shade::new(0.0, 2.0, 2.5, Token::ShadowDrop);
 
 const POSITIVE_PRESSED: &[Layer] = &[
     Layer::Face(Fill::Gradient {
-        angle: 180.0,
+        angle: GradientAngle::deg(180.0),
         from: Token::PositivePressHi,
         to: Token::PositivePressLo,
     }),
@@ -657,7 +657,7 @@ const POSITIVE_PRESSED: &[Layer] = &[
 /// CNC Trough Positive (Smoked Emerald) key (prototype lines 1614-1621 and
 /// 1684-1716; bordered in CNC Trough, unlike Soft Rubber).
 static TROUGH_POSITIVE: Recipe = Recipe {
-    radius: CornerRadii::all(10.0),
+    radius: Corners::all(10.0),
     border_w: 1.0,
     states: [
         StateLook {
@@ -666,7 +666,7 @@ static TROUGH_POSITIVE: Recipe = Recipe {
             layers: &[
                 Layer::Outer(TINTED_DROP),
                 Layer::Face(Fill::Gradient {
-                    angle: 180.0,
+                    angle: GradientAngle::deg(180.0),
                     from: Token::PositiveHi,
                     to: Token::PositiveLo,
                 }),
@@ -680,7 +680,7 @@ static TROUGH_POSITIVE: Recipe = Recipe {
             layers: &[
                 Layer::Outer(TINTED_DROP),
                 Layer::Face(Fill::Gradient {
-                    angle: 180.0,
+                    angle: GradientAngle::deg(180.0),
                     from: Token::PositiveHoverHi,
                     to: Token::PositiveHoverLo,
                 }),
@@ -716,7 +716,7 @@ static TROUGH_POSITIVE: Recipe = Recipe {
 
 const NEGATIVE_PRESSED: &[Layer] = &[
     Layer::Face(Fill::Gradient {
-        angle: 180.0,
+        angle: GradientAngle::deg(180.0),
         from: Token::NegativePressHi,
         to: Token::NegativePressLo,
     }),
@@ -727,7 +727,7 @@ const NEGATIVE_PRESSED: &[Layer] = &[
 /// CNC Trough Negative (Smoked Crimson) key (prototype lines 1614-1621 and
 /// 1718-1756; bordered in CNC Trough).
 static TROUGH_NEGATIVE: Recipe = Recipe {
-    radius: CornerRadii::all(10.0),
+    radius: Corners::all(10.0),
     border_w: 1.0,
     states: [
         StateLook {
@@ -736,7 +736,7 @@ static TROUGH_NEGATIVE: Recipe = Recipe {
             layers: &[
                 Layer::Outer(TINTED_DROP),
                 Layer::Face(Fill::Gradient {
-                    angle: 180.0,
+                    angle: GradientAngle::deg(180.0),
                     from: Token::NegativeHi,
                     to: Token::NegativeLo,
                 }),
@@ -750,7 +750,7 @@ static TROUGH_NEGATIVE: Recipe = Recipe {
             layers: &[
                 Layer::Outer(TINTED_DROP),
                 Layer::Face(Fill::Gradient {
-                    angle: 180.0,
+                    angle: GradientAngle::deg(180.0),
                     from: Token::NegativeHoverHi,
                     to: Token::NegativeHoverLo,
                 }),
@@ -859,7 +859,7 @@ static TROUGH_RAISED: Recipe = Recipe::uniform(
             Layer::Outer(Shade::new(0.0, 3.0, 3.5, Token::ShadowDrop)),
             Layer::Outer(Shade::new(0.0, -1.0, 1.0, Token::ShadowLift)),
             Layer::Face(Fill::Gradient {
-                angle: 180.0,
+                angle: GradientAngle::deg(180.0),
                 from: Token::RaiseHi,
                 to: Token::RaiseLo,
             }),
@@ -881,7 +881,7 @@ static TROUGH_FLOAT: Recipe = Recipe::uniform(
             Layer::Outer(Shade::new(0.0, 24.0, 25.0, Token::FloatShadowDeep).spread(-10.0)),
             Layer::Outer(Shade::new(0.0, 4.0, 6.0, Token::FloatShadowTight)),
             Layer::Face(Fill::Gradient {
-                angle: 180.0,
+                angle: GradientAngle::deg(180.0),
                 from: Token::FloatHi,
                 to: Token::FloatLo,
             }),

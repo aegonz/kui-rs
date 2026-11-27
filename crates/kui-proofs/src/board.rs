@@ -7,9 +7,9 @@
 //! layout statics).
 
 use kui_core::layout::Flex;
-use kui_core::paint::CornerRadii;
 use kui_core::phase::{Config, Rd, lane};
 use kui_theme_rubber::RUBBER;
+use kui_widgets::feel::Corners;
 use kui_widgets::feel::Recipe;
 use kui_widgets::{Button, Component, Feel, Finish, Look, Part, Ui};
 
@@ -22,17 +22,17 @@ const PRIMARY_EVERY: usize = 10;
 
 /// Rubber's neutral key with squarer corners (same layout statics as `RUBBER`).
 static SWITCH_KEY: Recipe = Recipe {
-    radius: CornerRadii::all(6.0),
+    radius: Corners::all(6.0),
     ..*RUBBER.recipe(Part::Key, Finish::Neutral)
 };
 /// Rubber's primary dome with squarer corners.
 static SWITCH_DOME: Recipe = Recipe {
-    radius: CornerRadii::all(6.0),
+    radius: Corners::all(6.0),
     ..*RUBBER.recipe(Part::Key, Finish::Primary)
 };
 /// Rubber's focus ring with squarer corners.
 static SWITCH_RING: Recipe = Recipe {
-    radius: CornerRadii::all(6.0),
+    radius: Corners::all(6.0),
     ..*RUBBER.recipe(Part::FocusRing, Finish::Neutral)
 };
 

@@ -34,7 +34,7 @@ const DELTA: DeltaCapacity = DeltaCapacity {
 };
 
 static SHARP_RAISED: Recipe = Recipe {
-    radius: kui_core::paint::CornerRadii::all(4.0),
+    radius: kui_widgets::feel::Corners::all(4.0),
     ..*kui_widgets::probe::FEEL.recipe(Part::Raised, Finish::Neutral)
 };
 static SHARP: Feel = kui_widgets::probe::FEEL

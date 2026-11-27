@@ -8,14 +8,20 @@
 //! draw through [`paint_part`], which walks the layers over kui-core's
 //! paint verbs; no widget builds a record.
 //!
-//! **Fidelity.** Until the renderer draws gradients and inner shadows,
-//! [`paint_part`] draws a face flat at its gradient's first stop and
-//! skips inner shadows (catch-lines are sigma-0 inner shadows); outer
-//! shadows, borders and the focus ring are drawn. Until motion is played,
-//! nothing moves: every change is instant, and the press's scale (which
-//! rides the chassis row's affine, never a re-record) is not drawn. Both
-//! switches live here ([`fidelity`]); no widget changes when they turn
-//! on.
+//! **Fidelity.** [`paint_part`] draws every layer: outer shadows, the
+//! face with its gradient, inner shadows (catch-lines are sigma-0 inner
+//! shadows; two in a row that mirror each other draw as one record),
+//! borders and the focus ring. Motion's switch lives here ([`fidelity`]);
+//! the press's scale rides the chassis row's affine, never a re-record.
+//!
+//! **Record-ready.** A recipe's numbers are packed as its records store
+//! them when the recipe is built: its radii ([`Corners`]), each shadow's
+//! offset, sigma and spread ([`Shade`]) and each gradient's angle
+//! ([`GradientAngle`]). A `static` recipe is built at compile time, so
+//! paint converts nothing: it moves the rects and resolves the colours.
+//! Two cases still pack at paint: the radii of an inner shadow inside a
+//! drawn border (shrunk by the border's width, a separate field a derived
+//! recipe may change on its own) and a focus ring's grown radii.
 //!
 //! **Reserves.** Each part has a compile-time cap ([`Part::cap`]): the
 //! most records any state of any feel draws for it. A widget reserves its
@@ -26,8 +32,8 @@
 
 pub use kui_core::layout::{EdgeInsets, Size};
 use kui_core::node::{RecordReserve, SegmentSpec};
-pub use kui_core::paint::CornerRadii;
 use kui_core::paint::{Border, Shadow};
+pub use kui_core::paint::{CornerRadii, GradientAngle, QuadRadii, ShadowShape};
 use kui_core::phase::PaintCx;
 use kui_records::{KindId, PropId};
 
@@ -216,20 +222,16 @@ impl State {
     ];
 }
 
-/// A shadow, as a recipe gives it: an offset, a blur and a spread in
-/// points, and its colour.
+/// A shadow, as a recipe gives it.
+///
+/// An offset, a blur (half the CSS blur radius) and a spread (negative: it
+/// shrinks) in points, and its colour. Its geometry is packed as the
+/// record stores it when it is built ([`ShadowShape`]), so a `const` shade
+/// costs paint nothing.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Shade {
-    /// Its offset right.
-    pub dx: f32,
-    /// Its offset down.
-    pub dy: f32,
-    /// Its blur: half the CSS blur radius.
-    pub sigma: f32,
-    /// How far it grows (negative: shrinks) before the blur.
-    pub spread: f32,
-    /// Its colour.
-    pub token: Token,
+    shape: ShadowShape,
+    token: Token,
 }
 
 impl Shade {
@@ -237,38 +239,82 @@ impl Shade {
     #[must_use]
     pub const fn new(dx: f32, dy: f32, sigma: f32, token: Token) -> Self {
         Self {
-            dx,
-            dy,
-            sigma,
-            spread: 0.0,
+            shape: ShadowShape::new([dx, dy], sigma, 0.0),
             token,
         }
     }
 
     /// This shadow with spread `spread`.
     #[must_use]
-    pub const fn spread(mut self, spread: f32) -> Self {
-        self.spread = spread;
-        self
+    pub const fn spread(self, spread: f32) -> Self {
+        let shape = &self.shape;
+        Self {
+            shape: ShadowShape::new(shape.offset(), shape.sigma(), spread),
+            token: self.token,
+        }
     }
 
-    /// Whether `other` is this shadow mirrored: the same sigma and spread
-    /// at the negated offset. Two inner shadows that are, one after the
-    /// other, draw as one mirrored-pair record.
+    /// Its offset, blur and spread, packed.
+    pub const fn shape(&self) -> ShadowShape {
+        self.shape
+    }
+
+    /// Its colour.
+    pub const fn token(&self) -> Token {
+        self.token
+    }
+
+    /// Whether `other` is this shadow mirrored, to the record's bits: the
+    /// same sigma and spread at the negated offset. Two inner shadows that
+    /// are, one after the other, draw as one mirrored-pair record.
     pub const fn mirrors(&self, other: &Self) -> bool {
-        self.sigma == other.sigma
-            && self.spread == other.spread
-            && self.dx == -other.dx
-            && self.dy == -other.dy
+        self.shape.mirrors(&other.shape)
     }
 
     fn shadow(self, look: Look) -> Shadow {
         Shadow {
             paint: look.paint(self.token),
-            offset: [self.dx, self.dy],
-            sigma: self.sigma,
-            spread: self.spread,
+            shape: self.shape,
         }
+    }
+}
+
+/// A recipe's corner radii in points, with their packed words.
+///
+/// The words are as its quad records store them ([`QuadRadii`]), built
+/// with the radii, by a `const` for a static recipe, so paint packs
+/// nothing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Corners {
+    radii: CornerRadii,
+    packed: QuadRadii,
+}
+
+impl Corners {
+    /// Square corners.
+    pub const ZERO: Self = Self::new(CornerRadii::ZERO);
+
+    /// One radius at every corner.
+    pub const fn all(radius: f32) -> Self {
+        Self::new(CornerRadii::all(radius))
+    }
+
+    /// `radii`, with their packed words.
+    pub const fn new(radii: CornerRadii) -> Self {
+        Self {
+            radii,
+            packed: QuadRadii::from_corners(radii),
+        }
+    }
+
+    /// The radii, in points.
+    pub const fn radii(&self) -> CornerRadii {
+        self.radii
+    }
+
+    /// The radii as a quad record stores them.
+    pub const fn packed(&self) -> QuadRadii {
+        self.packed
     }
 }
 
@@ -277,12 +323,14 @@ impl Shade {
 pub enum Fill {
     /// One colour.
     Flat(Token),
-    /// A linear gradient at `angle` degrees (CSS's: 180 is top to
-    /// bottom), from `from` to `to`. Two stops: the end colour rides the
-    /// record's `aux` word.
+    /// A linear gradient at `angle` (CSS's: 180 degrees is top to
+    /// bottom), from `from` to `to`, mixed in linear light (CSS mixes the
+    /// sRGB-encoded values, so a mid-gradient colour can differ slightly).
+    /// Two stops: the end colour rides the record's `aux` word.
     Gradient {
-        /// Its angle, in CSS degrees.
-        angle: f32,
+        /// Its angle, encoded once ([`GradientAngle::deg`] takes CSS
+        /// degrees).
+        angle: GradientAngle,
         /// Its first stop.
         from: Token,
         /// Its last stop.
@@ -479,7 +527,7 @@ pub const MOTIONS: usize = 5;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Recipe {
     /// Its corners.
-    pub radius: CornerRadii,
+    pub radius: Corners,
     /// Its border's width, the same in every state, so a state change
     /// moves no footprint. An inner shadow's rect is the face shrunk by
     /// it.
@@ -505,7 +553,7 @@ impl Recipe {
         layout: &'static Layout,
     ) -> Self {
         Self {
-            radius,
+            radius: Corners::new(radius),
             border_w,
             states: [look; STATES],
             layout,
@@ -575,12 +623,12 @@ impl Recipe {
 /// them by pointer):
 ///
 /// ```
-/// use kui_widgets::feel::{CornerRadii, Finish, Part, Recipe};
+/// use kui_widgets::feel::{Corners, Finish, Part, Recipe};
 /// # use kui_widgets::probe::FEEL as BASE;
 /// use kui_widgets::Feel;
 ///
 /// static SQUARE_KEY: Recipe = Recipe {
-///     radius: CornerRadii::ZERO,
+///     radius: Corners::ZERO,
 ///     ..*BASE.recipe(Part::Key, Finish::Neutral)
 /// };
 /// static SQUARE: Feel = BASE.derive("Square").with(Part::Key, Finish::Neutral, &SQUARE_KEY);
@@ -938,10 +986,10 @@ pub fn paint_part(cx: &mut PaintCx<'_>, look: Look, part: PartDraw<'_>) -> Token
             && matches!(*layer, Layer::Face(_))
         {
             under = None;
-            paint_ring(cx, look, ring, rect, radii);
+            paint_ring(cx, look, ring, rect, radii.radii());
         }
         if let Some((shade, mirror)) = mirrored_pair(layers, idx) {
-            fidelity::inner_pair(cx, look, recipe, st.border, rect, shade, mirror);
+            inner_pair(cx, look, recipe, st.border, rect, shade, mirror);
             idx += 2;
             continue;
         }
@@ -949,7 +997,7 @@ pub fn paint_part(cx: &mut PaintCx<'_>, look: Look, part: PartDraw<'_>) -> Token
         idx += 1;
     }
     if let Some(ring) = under.or(over) {
-        paint_ring(cx, look, ring, rect, radii);
+        paint_ring(cx, look, ring, rect, radii.radii());
     }
     st.ink
 }
@@ -990,7 +1038,7 @@ pub(crate) fn paint_part_styled(
         if matches!(*layer, Layer::Face(_))
             && let Some(ring) = under.take()
         {
-            paint_ring_in(cx, ring_row, look, ring, rect, radii);
+            paint_ring_in(cx, ring_row, look, ring, rect, radii.radii());
         }
         // A mirrored pair is one record, so both its layers ride one row.
         if let Some((shade, mirror)) = mirrored_pair(layers, idx)
@@ -998,10 +1046,10 @@ pub(crate) fn paint_part_styled(
         {
             if let Some(row) = target_row {
                 cx.group(row, |cx| {
-                    fidelity::inner_pair(cx, look, recipe, st.border, rect, shade, mirror);
+                    inner_pair(cx, look, recipe, st.border, rect, shade, mirror);
                 });
             } else {
-                fidelity::inner_pair(cx, look, recipe, st.border, rect, shade, mirror);
+                inner_pair(cx, look, recipe, st.border, rect, shade, mirror);
             }
             idx += 2;
             continue;
@@ -1016,7 +1064,7 @@ pub(crate) fn paint_part_styled(
         idx += 1;
     }
     if let Some(ring) = under.or(over) {
-        paint_ring_in(cx, ring_row, look, ring, rect, radii);
+        paint_ring_in(cx, ring_row, look, ring, rect, radii.radii());
     }
     st.ink
 }
@@ -1029,34 +1077,24 @@ fn paint_face(
     recipe: &Recipe,
     st: &StateLook,
     rect: [f32; 4],
-    radii: CornerRadii,
+    radii: QuadRadii,
     fill: Fill,
 ) {
-    match fill {
-        Fill::Gradient { angle, from, to } if fidelity::GRADIENTS => {
-            let from = look.paint(from);
-            let to = look.paint(to);
-            if st.border == Token::Clear {
-                cx.fill_rrect_gradient(rect, radii, from, to, angle);
-            } else {
-                let border = Border {
-                    paint: look.paint(st.border),
-                    width: recipe.border_w,
-                };
-                cx.fill_rrect_gradient_bordered(rect, radii, from, to, angle, border);
-            }
+    let border = (st.border != Token::Clear).then(|| Border {
+        paint: look.paint(st.border),
+        width: recipe.border_w,
+    });
+    match (fill, border) {
+        (Fill::Gradient { angle, from, to }, None) => {
+            cx.fill_rrect_gradient(rect, radii, look.paint(from), look.paint(to), angle);
         }
-        fill => {
-            let fill = look.paint(fidelity::face(fill));
-            if st.border == Token::Clear {
-                cx.fill_rrect(rect, radii, fill);
-            } else {
-                let border = Border {
-                    paint: look.paint(st.border),
-                    width: recipe.border_w,
-                };
-                cx.fill_rrect_bordered(rect, radii, fill, border);
-            }
+        (Fill::Gradient { angle, from, to }, Some(border)) => {
+            let (from, to) = (look.paint(from), look.paint(to));
+            cx.fill_rrect_gradient_bordered(rect, radii, from, to, angle, border);
+        }
+        (Fill::Flat(token), None) => cx.fill_rrect(rect, radii, look.paint(token)),
+        (Fill::Flat(token), Some(border)) => {
+            cx.fill_rrect_bordered(rect, radii, look.paint(token), border);
         }
     }
 }
@@ -1069,17 +1107,80 @@ fn paint_one_layer(
     recipe: &Recipe,
     st: &StateLook,
     rect: [f32; 4],
-    radii: CornerRadii,
+    radii: Corners,
     layer: &Layer,
 ) {
     match *layer {
-        Layer::Outer(shade) => cx.outer_shadow(rect, radii, shade.shadow(look)),
-        Layer::Face(fill) => paint_face(cx, look, recipe, st, rect, radii, fill),
-        Layer::Inner(shade) => fidelity::inner(cx, look, recipe, st.border, rect, shade),
+        Layer::Outer(shade) => cx.outer_shadow(rect, radii.packed(), shade.shadow(look)),
+        Layer::Face(fill) => paint_face(cx, look, recipe, st, rect, radii.packed(), fill),
+        Layer::Inner(shade) => inner(cx, look, recipe, st.border, rect, shade),
         Layer::Ring { grow, width, token } => {
-            ring_at(cx, look, rect, radii, grow, width, token);
+            ring_at(cx, look, rect, radii.radii(), grow, width, token);
         }
     }
+}
+
+/// Draw an inner shadow clipped inside the face (shrunk by the recipe's
+/// border when `border != Token::Clear` and `recipe.border_w > 0.0`).
+#[inline]
+fn inner(
+    cx: &mut PaintCx<'_>,
+    look: Look,
+    recipe: &Recipe,
+    border: Token,
+    rect: [f32; 4],
+    shade: Shade,
+) {
+    if let Some((rect, radii)) = inner_box(recipe, border, rect) {
+        cx.inset_shadow(rect, radii, shade.shadow(look));
+    }
+}
+
+/// Draw `shade` and its mirror in `mirror` (the inner shadow after it,
+/// which [mirrors](Shade::mirrors) it) as one record, where [`inner`]
+/// would draw them as two.
+#[inline]
+fn inner_pair(
+    cx: &mut PaintCx<'_>,
+    look: Look,
+    recipe: &Recipe,
+    border: Token,
+    rect: [f32; 4],
+    shade: Shade,
+    mirror: Token,
+) {
+    if let Some((rect, radii)) = inner_box(recipe, border, rect) {
+        cx.inset_shadow_pair(rect, radii, shade.shadow(look), look.paint(mirror));
+    }
+}
+
+/// The face's padding box an inner shadow is cast in, and its radii: the
+/// face shrunk by the border when it draws one. Without a border they are
+/// the recipe's, packed already; a border's shrunk radii are packed here.
+#[inline]
+fn inner_box(
+    recipe: &Recipe,
+    border: Token,
+    [x0, y0, x1, y1]: [f32; 4],
+) -> Option<([f32; 4], QuadRadii)> {
+    let bordered = border != Token::Clear && recipe.border_w > 0.0;
+    if !bordered {
+        return (x0 < x1 && y0 < y1).then_some(([x0, y0, x1, y1], recipe.radius.packed()));
+    }
+    let inset = recipe.border_w;
+    let rect = [x0 + inset, y0 + inset, x1 - inset, y1 - inset];
+    if !(rect[0] < rect[2] && rect[1] < rect[3]) {
+        return None;
+    }
+    let r = recipe.radius.radii();
+    let shrink = |v: f32| if v > 0.0 { (v - inset).max(0.0) } else { 0.0 };
+    let radii = CornerRadii {
+        top_left: shrink(r.top_left),
+        top_right: shrink(r.top_right),
+        bottom_right: shrink(r.bottom_right),
+        bottom_left: shrink(r.bottom_left),
+    };
+    Some((rect, QuadRadii::from_corners(radii)))
 }
 
 /// The inner shadow at `idx` and the colour of the one after it, when that
@@ -1155,22 +1256,9 @@ fn ring_at(
     cx.stroke_rrect(rect, radii, border);
 }
 
-/// The renderer's full-fidelity flags: inner shadows, linear gradients, and
-/// chassis motion are all live (`R2a-n` + `WM1`).
+/// The renderer's fidelity switch: whether chassis motion plays (`WM1`).
+/// Gradients and inner shadows are always drawn (`R2a-n`).
 pub mod fidelity {
-    use kui_core::paint::CornerRadii;
-    use kui_core::phase::PaintCx;
-
-    use super::{Fill, Recipe, Shade};
-    use crate::look::Look;
-    use crate::theme::Token;
-
-    /// Whether inner shadows (and `sigma == 0` bevel catchlights) are drawn (`R2a-n`).
-    pub const INNER_SHADOWS: bool = true;
-
-    /// Whether faces draw their linear gradients (`R2a-n`).
-    pub const GRADIENTS: bool = true;
-
     /// Whether chassis motion transitions and press scale play (`WM1`).
     pub const MOTION: bool = true;
 
@@ -1180,79 +1268,4 @@ pub mod fidelity {
     /// Whether row-opacity ambient pulses ([`crate::fx::AmbientKind::Pulse`])
     /// play: gated off until R5 dirty-subtree row resolve (`w-design` ruling 10).
     pub const AMBIENT_PULSES: bool = false;
-
-    /// The token a flat face (or gradient fallback) fills with.
-    pub(crate) const fn face(fill: Fill) -> Token {
-        match fill {
-            Fill::Flat(token) | Fill::Gradient { from: token, .. } => token,
-        }
-    }
-
-    /// Draw an inner shadow clipped inside the face (shrunk by the recipe's
-    /// border when `border != Token::Clear` and `recipe.border_w > 0.0`).
-    #[inline]
-    pub(crate) fn inner(
-        cx: &mut PaintCx<'_>,
-        look: Look,
-        recipe: &Recipe,
-        border: Token,
-        rect: [f32; 4],
-        shade: Shade,
-    ) {
-        if !INNER_SHADOWS {
-            return;
-        }
-        if let Some((rect, radii)) = inner_box(recipe, border, rect) {
-            cx.inset_shadow(rect, radii, shade.shadow(look));
-        }
-    }
-
-    /// Draw `shade` and its mirror in `mirror` (the inner shadow after it,
-    /// which [mirrors](Shade::mirrors) it) as one record, where
-    /// [`inner`] would draw them as two.
-    #[inline]
-    pub(crate) fn inner_pair(
-        cx: &mut PaintCx<'_>,
-        look: Look,
-        recipe: &Recipe,
-        border: Token,
-        rect: [f32; 4],
-        shade: Shade,
-        mirror: Token,
-    ) {
-        if !INNER_SHADOWS {
-            return;
-        }
-        if let Some((rect, radii)) = inner_box(recipe, border, rect) {
-            cx.inset_shadow_pair(rect, radii, shade.shadow(look), look.paint(mirror));
-        }
-    }
-
-    /// The face's padding box an inner shadow is cast in, and its radii:
-    /// the face shrunk by the border when it draws one.
-    #[inline]
-    fn inner_box(
-        recipe: &Recipe,
-        border: Token,
-        [x0, y0, x1, y1]: [f32; 4],
-    ) -> Option<([f32; 4], CornerRadii)> {
-        let inset = if border != Token::Clear && recipe.border_w > 0.0 {
-            recipe.border_w
-        } else {
-            0.0
-        };
-        let rect = [x0 + inset, y0 + inset, x1 - inset, y1 - inset];
-        if !(rect[0] < rect[2] && rect[1] < rect[3]) {
-            return None;
-        }
-        let r = recipe.radius;
-        let shrink = |v: f32| if v > 0.0 { (v - inset).max(0.0) } else { 0.0 };
-        let radii = CornerRadii {
-            top_left: shrink(r.top_left),
-            top_right: shrink(r.top_right),
-            bottom_right: shrink(r.bottom_right),
-            bottom_left: shrink(r.bottom_left),
-        };
-        Some((rect, radii))
-    }
 }

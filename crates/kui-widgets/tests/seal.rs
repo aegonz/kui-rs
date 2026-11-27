@@ -20,7 +20,6 @@ use kui_core::cells::Local;
 use kui_core::input::{Button as PointerButton, Input, Modifiers, Pending, Stamp};
 use kui_core::layout::{EdgeInsets, Flex, Size, SizedBox};
 use kui_core::node::{MountSpec, NodeFlags, NodeId, NodeKind, RecordReserve, SegmentSpec};
-use kui_core::paint::CornerRadii;
 use kui_core::phase::{
     BUILD, Body, Config, MEASURE, PAINT, PLACE, PROPS, Phases, Rd, StateId, TextConfig, lane,
 };
@@ -28,6 +27,7 @@ use kui_core::state;
 use kui_core::visits::Visits;
 use kui_records::{DeltaCapacity, FrameDelta, KindId, PaletteEntry, QuadRec};
 use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextStyle};
+use kui_widgets::feel::Corners;
 use kui_widgets::feel::{
     Feel, Fill, Finish, Layer, Layout, Part, Recipe, ScrollMetrics, StateLook,
 };
@@ -76,7 +76,7 @@ static SEALED_KEY_LAYOUT: Layout = Layout {
     min: Size::new(54.0, 38.0),
 };
 static SEALED_KEY: Recipe = Recipe {
-    radius: CornerRadii::all(3.0),
+    radius: Corners::all(3.0),
     layout: &SEALED_KEY_LAYOUT,
     ..*probe::FEEL.recipe(Part::Key, Finish::Neutral)
 };
@@ -85,7 +85,7 @@ static SEALED_RAISED_LAYOUT: Layout = Layout {
     min: Size::ZERO,
 };
 static SEALED_RAISED: Recipe = Recipe {
-    radius: CornerRadii::all(5.0),
+    radius: Corners::all(5.0),
     layout: &SEALED_RAISED_LAYOUT,
     ..*probe::FEEL.recipe(Part::Raised, Finish::Neutral)
 };
@@ -94,7 +94,7 @@ static SEALED_BAY_LAYOUT: Layout = Layout {
     min: Size::ZERO,
 };
 static SEALED_BAY: Recipe = Recipe {
-    radius: CornerRadii::all(4.0),
+    radius: Corners::all(4.0),
     layout: &SEALED_BAY_LAYOUT,
     ..*probe::FEEL.recipe(Part::Bay, Finish::Neutral)
 };
@@ -121,7 +121,7 @@ static ALT_KEY_LAYOUT: Layout = Layout {
     min: Size::new(62.0, 44.0),
 };
 static ALT_KEY: Recipe = Recipe {
-    radius: CornerRadii::all(6.0),
+    radius: Corners::all(6.0),
     layout: &ALT_KEY_LAYOUT,
     ..*probe::FEEL.recipe(Part::Key, Finish::Neutral)
 };
@@ -130,7 +130,7 @@ static ALT_RAISED_LAYOUT: Layout = Layout {
     min: Size::ZERO,
 };
 static ALT_RAISED: Recipe = Recipe {
-    radius: CornerRadii::all(7.0),
+    radius: Corners::all(7.0),
     layout: &ALT_RAISED_LAYOUT,
     ..*probe::FEEL.recipe(Part::Raised, Finish::Neutral)
 };
@@ -144,7 +144,7 @@ static INST_KEY_LAYOUT_A: Layout = Layout {
     min: Size::new(72.0, 42.0),
 };
 static INST_KEY_A: Recipe = Recipe {
-    radius: CornerRadii::all(1.5),
+    radius: Corners::all(1.5),
     layout: &INST_KEY_LAYOUT_A,
     ..*probe::FEEL.recipe(Part::Key, Finish::Neutral)
 };
@@ -153,7 +153,7 @@ static INST_KEY_LAYOUT_B: Layout = Layout {
     min: Size::new(48.0, 34.0),
 };
 static INST_KEY_B: Recipe = Recipe {
-    radius: CornerRadii::all(15.0),
+    radius: Corners::all(15.0),
     layout: &INST_KEY_LAYOUT_B,
     ..*probe::FEEL.recipe(Part::Key, Finish::Neutral)
 };

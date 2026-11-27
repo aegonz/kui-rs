@@ -179,7 +179,7 @@ fn a_warm_build_allocates_nothing() {
 
 /// Soft Rubber's neutral key with squarer corners.
 static SQUARE_KEY: Recipe = Recipe {
-    radius: kui_core::paint::CornerRadii::all(4.0),
+    radius: kui_widgets::feel::Corners::all(4.0),
     ..*kui_widgets::probe::FEEL.recipe(Part::Key, Finish::Neutral)
 };
 /// Soft Rubber but its neutral key.
@@ -326,7 +326,7 @@ fn a_switch_recorded_for_a_renderer_writes_every_key() {
 }
 
 static PINNED_BTN_KEY: Recipe = Recipe {
-    radius: kui_core::paint::CornerRadii::all(2.0),
+    radius: kui_widgets::feel::Corners::all(2.0),
     ..*kui_widgets::probe::FEEL.recipe(Part::Key, Finish::Neutral)
 };
 static SEALED_ALLOC_FEEL: Feel = kui_widgets::probe::FEEL

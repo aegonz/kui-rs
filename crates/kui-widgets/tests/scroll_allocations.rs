@@ -43,7 +43,7 @@ const TEAL: Palette = kui_widgets::probe::PALETTE
     .with(Token::Accent, Srgb::hex(0x00_aa_99));
 
 static ALT_BAY: Recipe = Recipe {
-    radius: kui_core::paint::CornerRadii::all(10.0),
+    radius: kui_widgets::feel::Corners::all(10.0),
     ..*kui_widgets::probe::FEEL.recipe(Part::Bay, Finish::Neutral)
 };
 static ALT_FEEL: Feel = kui_widgets::probe::FEEL

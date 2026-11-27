@@ -338,10 +338,11 @@ pub(crate) fn clamp_offset(raw: [f32; 2], max: [f32; 2], axes: ScrollAxes) -> [f
 /// rounded corners.
 pub(crate) fn chassis_inset(recipe: &Recipe) -> f32 {
     let b = non_negative(recipe.border_w);
-    let r = non_negative(recipe.radius.top_left)
-        .max(non_negative(recipe.radius.top_right))
-        .max(non_negative(recipe.radius.bottom_right))
-        .max(non_negative(recipe.radius.bottom_left));
+    let radii = recipe.radius.radii();
+    let r = non_negative(radii.top_left)
+        .max(non_negative(radii.top_right))
+        .max(non_negative(radii.bottom_right))
+        .max(non_negative(radii.bottom_left));
     let r_in = (r - b).max(0.0);
     // At 45 degrees inside a circular corner of outer radius `r` and inner
     // radius `r_in`, an axis-aligned inner box clears the arc when
@@ -478,7 +479,7 @@ mod tests {
         assert!(d >= bay.border_w);
         // Corner of the inset port `(d, d)` lies strictly inside `Bay`'s inner
         // corner radius (`r - border_w = 9.0` centered at `(10.0, 10.0)`).
-        let r = bay.radius.top_left;
+        let r = bay.radius.radii().top_left;
         let r_in = r - bay.border_w;
         let dist_sq = (r - d).powi(2) + (r - d).powi(2);
         assert!(
