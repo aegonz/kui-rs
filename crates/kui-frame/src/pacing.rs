@@ -581,7 +581,7 @@ pub struct PaceCounts {
 pub struct PresentedGrid {
     presented_ns: Option<u64>,
     provisional_ns: Option<u64>,
-    window: crate::latch::SortedWindow<GRID_SAMPLES>,
+    window: crate::sorted_window::SortedWindow<GRID_SAMPLES>,
     period_ns: u64,
 }
 
@@ -591,7 +591,7 @@ impl PresentedGrid {
         Self {
             presented_ns: None,
             provisional_ns: None,
-            window: crate::latch::SortedWindow::new(),
+            window: crate::sorted_window::SortedWindow::new(),
             period_ns: nominal_ns,
         }
     }
@@ -607,9 +607,13 @@ impl PresentedGrid {
             if let Some(k) = (gap + period / 2).checked_div(period)
                 && (1..=GRID_MAX_GAP_PERIODS).contains(&k)
                 && gap.abs_diff(k * period) <= period / 5
-                && self.window.push((gap + k / 2) / k)
             {
-                self.period_ns = self.window.nth(self.window.len() / 2);
+                // An unchanged window (the sample equals the one it evicts)
+                // keeps the median, so the period is read only on a change.
+                let changed = self.window.push((gap + k / 2) / k);
+                if changed {
+                    self.period_ns = self.window.nth(self.window.len() / 2);
+                }
             }
         }
         self.presented_ns = Some(presented_ns);

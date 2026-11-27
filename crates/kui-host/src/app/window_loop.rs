@@ -79,8 +79,10 @@
 //! refresh frees the drawable. A sample above 4 times the window's median
 //! that arrives alone is left out (`WorkEstimate`). Cost per frame over
 //! the slot path: one decide, one reading (a scan of eight slots), one p95
-//! update of a 64-sample window (two sorts of at most 64 integers on the
-//! stack), the rest check (an instant compare and a count), and per G-time
+//! update of a 64-sample window (an insert into its sorted copy: a binary
+//! search and a shift of at most 64 integers; with a sample above the
+//! spike limit, a copy and a sort of at most 64 on the stack), the rest
+//! check (an instant compare and a count), and per G-time
 //! (about one a frame) one GPU prediction (a selection over at most 64
 //! integers and one over 8, on the stack); no lock, no allocation. Per rest on a display that wants three: two configures and
 //! one more clock read.
@@ -95,7 +97,8 @@ use kui_frame::{
     ActivityState, Clock, ControlFlow, Decision, FrameDemand, FrameScheduler, GpuTerm, JoinedCosts,
     LATCH_RESERVE, Lane, MIN_STAGE_COST_SAMPLES, PaceCounts, PaceDecision, PaceDisplay, PacePath,
     PacePlan, PaceReading, PaceStart, PacedFrame, Pacer, Presented, Produce, RenderCost,
-    STAGE_COST_WINDOW, SchedulerConfig, SchedulerEvent, SlotOutcome, StageCostJoin, SystemClock,
+    STAGE_COST_WINDOW, SchedulerConfig, SchedulerEvent, SlotOutcome, SortedWindow, StageCostJoin,
+    SystemClock,
 };
 
 use super::rest_drawables::RestDrawables;
@@ -1369,14 +1372,12 @@ const WORK_STEP_RUN: usize = 4;
 /// first 20 to 40 frames that is two frames later than a plain p95. A
 /// spike that repeats every 3 to 16 frames, in runs under four, is left
 /// out every time, and those frames call late while it lasts. Cost per
-/// sample: a copy and two sorts of at most 64 integers on the stack; no
-/// allocation.
+/// sample: an insert into the window's sorted copy (a binary search and a
+/// shift of at most 64 integers); when a sample is above the spike limit,
+/// also a copy and a sort of at most 64 on the stack; no allocation.
 #[derive(Clone, Debug)]
 struct WorkEstimate {
-    /// A ring: the oldest sample sits at `next` once the window is full.
-    samples_ns: [u64; STAGE_COST_WINDOW],
-    len: usize,
-    next: usize,
+    window: SortedWindow<STAGE_COST_WINDOW>,
     seed: Duration,
     p95: Duration,
 }
@@ -1384,9 +1385,7 @@ struct WorkEstimate {
 impl WorkEstimate {
     const fn new(seed: Duration) -> Self {
         Self {
-            samples_ns: [0; STAGE_COST_WINDOW],
-            len: 0,
-            next: 0,
+            window: SortedWindow::new(),
             seed,
             p95: seed,
         }
@@ -1397,30 +1396,30 @@ impl WorkEstimate {
     }
 
     fn record(&mut self, work: Duration) {
-        self.samples_ns[self.next] = u64::try_from(work.as_nanos()).unwrap_or(u64::MAX);
-        self.next = (self.next + 1) % STAGE_COST_WINDOW;
-        self.len = (self.len + 1).min(STAGE_COST_WINDOW);
+        self.window
+            .push(u64::try_from(work.as_nanos()).unwrap_or(u64::MAX));
         self.p95 = self.estimate().unwrap_or(self.seed);
     }
 
     /// The p95 of the window without its stalls; `None` while seeded.
     fn estimate(&self) -> Option<Duration> {
-        let len = self.len;
+        let len = self.window.len();
         if len < MIN_STAGE_COST_SAMPLES {
             return None;
         }
-        let first = if len == STAGE_COST_WINDOW {
-            self.next
-        } else {
-            0
-        };
-        let mut ordered = [0_u64; STAGE_COST_WINDOW];
-        for (i, sample) in ordered[..len].iter_mut().enumerate() {
-            *sample = self.samples_ns[(first + i) % STAGE_COST_WINDOW];
+        // Nearest rank: the ceil(0.95 n)-th smallest.
+        let rank = |n: usize| (95 * n).div_ceil(100).max(1);
+        let limit = self.window.nth(len / 2).saturating_mul(WORK_SPIKE_RATIO);
+        // No sample above the limit (the common case): none is left out,
+        // and the window's own order gives the p95.
+        if self.window.nth(len - 1) <= limit {
+            return Some(Duration::from_nanos(self.window.nth(rank(len) - 1)));
         }
-        let mut kept = ordered;
-        kept[..len].sort_unstable();
-        let limit = kept[len / 2].saturating_mul(WORK_SPIKE_RATIO);
+        let mut ordered = [0_u64; STAGE_COST_WINDOW];
+        for (slot, sample) in ordered.iter_mut().zip(self.window.oldest_first()) {
+            *slot = sample;
+        }
+        let mut kept = [0_u64; STAGE_COST_WINDOW];
         let (mut n, mut i) = (0, 0);
         while i < len {
             let spike = ordered[i] > limit;
@@ -1436,10 +1435,9 @@ impl WorkEstimate {
         }
         let kept = &mut kept[..n];
         kept.sort_unstable();
-        // Nearest rank: the ceil(0.95 n)-th smallest; half the window at
-        // least is at or under its median, so `n` is never 0.
-        let rank = (95 * n).div_ceil(100).max(1);
-        kept.get(rank - 1).map(|ns| Duration::from_nanos(*ns))
+        // Half the window at least is at or under its median, so `n` is
+        // never 0.
+        kept.get(rank(n) - 1).map(|ns| Duration::from_nanos(*ns))
     }
 }
 
@@ -2702,6 +2700,63 @@ mod tests {
         let (leads, estimate) = after_slow_frames(4, 1);
         assert_eq!(estimate, STALL_SLOW, "a step is taken");
         assert_eq!(leads, [(STALL_SLOW, STALL_WORK)], "planned on the step");
+    }
+
+    /// The estimate over its sorted window against the full algorithm
+    /// (copy the ring, sort for the median, leave out the short spike runs,
+    /// sort again) at every sample of a stream with lone stalls, short and
+    /// long spike runs, repeats and extremes.
+    #[test]
+    fn the_work_estimate_matches_a_full_sort_at_every_sample() {
+        fn reference(ring: &[u64]) -> Option<Duration> {
+            let len = ring.len();
+            if len < MIN_STAGE_COST_SAMPLES {
+                return None;
+            }
+            let mut sorted = ring.to_vec();
+            sorted.sort_unstable();
+            let limit = sorted[len / 2].saturating_mul(WORK_SPIKE_RATIO);
+            let mut kept = Vec::new();
+            let mut i = 0;
+            while i < len {
+                let spike = ring[i] > limit;
+                let run = ring[i..]
+                    .iter()
+                    .take_while(|s| (**s > limit) == spike)
+                    .count();
+                if !spike || run >= WORK_STEP_RUN {
+                    kept.extend_from_slice(&ring[i..i + run]);
+                }
+                i += run;
+            }
+            kept.sort_unstable();
+            let rank = (95 * kept.len()).div_ceil(100).max(1);
+            kept.get(rank - 1).map(|ns| Duration::from_nanos(*ns))
+        }
+        let mut work = WorkEstimate::new(PACED_WORK_SEED);
+        let mut ring: Vec<u64> = Vec::new();
+        let mut x: u64 = 0x5851_f42d_4c95_7f2d;
+        for step in 0..1_000_usize {
+            x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let sample = match step % 97 {
+                // A lone stall, a run of three, and a step of five.
+                10 | 40..=42 | 70..=74 => 30_000_000,
+                20 => u64::MAX,
+                30 => 0,
+                _ if step % 5 == 0 && ring.len() == STAGE_COST_WINDOW => ring[0],
+                _ => 1_000_000 + (x >> 44) % 400_000,
+            };
+            work.record(Duration::from_nanos(sample));
+            if ring.len() == STAGE_COST_WINDOW {
+                ring.remove(0);
+            }
+            ring.push(sample);
+            assert_eq!(
+                work.p95(),
+                reference(&ring).unwrap_or(PACED_WORK_SEED),
+                "step {step}"
+            );
+        }
     }
 
     /// The window's first build, however slow, is a lone spike: once the
