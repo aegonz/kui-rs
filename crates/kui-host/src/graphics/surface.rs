@@ -101,7 +101,7 @@ pub struct DrawablePresented {
 
 /// Submits a frame's command buffer and returns its [`wgpu::SubmissionIndex`].
 ///
-/// Installed on [`DeviceAccess`] (R4 ask 3 / F-89) so the window loop delivers
+/// Installed on [`DeviceAccess`] (F-89) so the window loop delivers
 /// the index to [`UiCore::submitted`] before [`UiCore::presented_call`].
 ///
 /// [`UiCore::submitted`]: crate::app::window_loop::UiCore::submitted
@@ -607,7 +607,7 @@ impl WindowSurface {
     }
 
     /// Take the [`wgpu::SubmissionIndex`] produced by the most recent
-    /// [`Self::present`] call (`DeviceAccess::submit`, R4 ask 3 / F-89).
+    /// [`Self::present`] call (`DeviceAccess::submit`, F-89).
     #[inline]
     pub fn take_submission(&mut self) -> Option<wgpu::SubmissionIndex> {
         self.last_submission.take()

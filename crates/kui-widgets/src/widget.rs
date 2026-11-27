@@ -224,8 +224,11 @@ impl<C: Component> Body for Root<C> {
 /// covers every pixel; the view's top nodes are laid out as under a
 /// [`Root`], loose in the window and stacked at its origin, over the deck.
 ///
-/// The window's clear colour is fixed when it opens, so without the deck a
-/// scheme switch would leave the old background wherever no widget draws.
+/// A window's clear colour follows a palette slot only when the window
+/// binds one (`WindowOptions::clear_slot`, which `kui::App` binds to the
+/// ambient `Bg`); otherwise it is fixed when the window opens, and without
+/// the deck a scheme switch would leave the old background wherever no
+/// widget draws.
 /// The deck is a leaf whose props never change: a change the view reads
 /// re-runs this root's Build, which compares them once.
 pub struct AppRoot<C> {

@@ -209,6 +209,9 @@ mod tests {
         );
     }
 
+    /// The queries answer and the observer registers and drops cleanly
+    /// with no window. Nothing here posts a notification, so its callback
+    /// is not run headless.
     #[test]
     fn system_preference_queries_and_observer_are_headless_safe() {
         let _ = system_reduce_motion();
