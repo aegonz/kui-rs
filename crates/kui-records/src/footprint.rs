@@ -136,7 +136,7 @@ impl Footprint for QuadRec {
         }
     }
 
-    /// [`Run::SLIM`] for any quad but an inset shadow or a gradient rect.
+    /// [`Run::SLIM`] for a rect without a gradient or an outer shadow.
     /// [`Run::SNAPPED_PLAIN`] for a snapped rect (variant 0) whose radii are
     /// all zero bits, with [`Run::WIDE`] when its rect spans
     /// [`Run::WIDE_SPAN`] on each axis: such a quad reaches nothing past
@@ -144,10 +144,14 @@ impl Footprint for QuadRec {
     /// in hand.
     #[inline]
     fn run_flags(&self, [x0, y0, x1, y1]: [f32; 4]) -> u8 {
-        let variant = self.flags & flags::QUAD_VARIANT_MASK;
-        let inset = (QuadVariant::InsetShadow as u32) << flags::QUAD_VARIANT_SHIFT;
-        let gradient = variant == 0 && self.flags & flags::QUAD_GRADIENT != 0;
-        let slim = u8::from(variant != inset && !gradient) * Run::SLIM;
+        // One test for every record. The variant's high bit is an inset
+        // shadow's (or the reserved variant's, which draws nothing). The
+        // gradient bit is a rect's alone: the setters leave a shadow
+        // without it, and a record that sets it anyway draws full, which
+        // draws every quad.
+        const FULL: u32 =
+            ((QuadVariant::InsetShadow as u32) << flags::QUAD_VARIANT_SHIFT) | flags::QUAD_GRADIENT;
+        let slim = u8::from(self.flags & FULL == 0) * Run::SLIM;
         // Most quads are not snapped plain ones: one test, and no float work.
         if self.flags & (flags::SNAP | flags::QUAD_VARIANT_MASK) != flags::SNAP
             || self.radii != [0, 0]
