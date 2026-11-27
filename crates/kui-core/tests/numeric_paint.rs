@@ -4,7 +4,6 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
 
 use kui_core::layout::{Align2, Constraints, Size};
 use kui_core::node::{MountSpec, NodeId, NodeKind, RecordReserve, SegmentSpec};
@@ -43,17 +42,18 @@ fn tuffy_library() -> Arc<FontLibrary> {
     }))
 }
 
+/// Drain `phases` (built on [`plex_library`]) until `style`'s table lands,
+/// on the load-proof worker wait (batch 35).
 fn wait_for_numeric_table(phases: &mut Phases, style: StyleId) {
-    let started = Instant::now();
     let engine = phases.text_mut().expect("window has text");
-    while engine.numeric(style).is_none() {
-        engine.drain_numeric();
-        assert!(
-            started.elapsed() < Duration::from_mins(2),
-            "numeric table did not land"
-        );
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    kui_text::testing::wait_for_numeric_worker(
+        &plex_library(),
+        || {
+            engine.drain_numeric();
+            engine.numeric(style).map(|_| ())
+        },
+        "numeric table did not land",
+    );
 }
 
 fn seg_spec(root: bool) -> MountSpec {

@@ -5,14 +5,13 @@
 
 use std::fmt::Write as _;
 use std::sync::{Arc, Barrier};
-use std::time::Duration;
 
 use cosmic_text::CacheKeyFlags;
 use cosmic_text::fallback::FontFallbackIter;
 use read_fonts::types::F2Dot14;
 
 use super::probe::{PROBE_STRINGS, for_each_string};
-use super::table::{NumericKey, prove_with};
+use super::table::{NumericKey, prove_with, wait_for_worker};
 use super::walk::{HARFRUST_DEFAULT_FEATURES, WalkFeatures, WalkReport, walk};
 use super::{ALL, ALPHABET, ALPHABET_LEN, FailClosed, GlyphPlace, NumericFace, alphabet_bits};
 use crate::glyph_key::NO_FACE;
@@ -64,41 +63,6 @@ fn walked(face: Face, features: &WalkFeatures) -> WalkReport {
 #[inline(never)]
 fn frame_start_check(engine: &mut TextEngine) -> bool {
     engine.drain_numeric()
-}
-
-/// Poll `ready` until it yields `Some(T)` on a worker-path test (F-419).
-///
-/// Counts active 2 ms sleep ticks (immune to `SIGSTOP` quiet fences) and only
-/// starts the proof-execution budget once the worker has actually begun
-/// proving (`NumericStore::prove_started`), so macOS `QOS_CLASS_UTILITY`
-/// queue starvation under heavy compile load never trips a false timeout.
-fn wait_for_worker<T>(
-    library: &FontLibrary,
-    mut ready: impl FnMut() -> Option<T>,
-    what: &str,
-) -> T {
-    const PROOF_TICKS: u32 = 60_000; // ~2 min of active un-SIGSTOPped ticks after proof start
-    const QUEUE_TICKS: u32 = 300_000; // ~10 min active backstop if a worker never starts
-    let store = library.numeric_store();
-    let mut queued_ticks = 0_u32;
-    let mut proof_ticks = 0_u32;
-    loop {
-        if let Some(value) = ready() {
-            return value;
-        }
-        assert!(
-            store.worker_alive() || store.prove_started(),
-            "{what}: numeric worker thread exited before publishing"
-        );
-        if store.prove_started() {
-            proof_ticks += 1;
-            assert!(proof_ticks < PROOF_TICKS, "{what}");
-        } else {
-            queued_ticks += 1;
-            assert!(queued_ticks < QUEUE_TICKS, "{what} (worker never started)");
-        }
-        std::thread::sleep(Duration::from_millis(2));
-    }
 }
 
 /// Drain `engine` until the table of `id` lands from `library`'s worker.

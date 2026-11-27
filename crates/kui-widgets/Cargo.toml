@@ -39,6 +39,6 @@ kui-counters.workspace = true
 # The key button's pixels, rasterized on the CPU (`tests/button.rs`).
 kui-oracle.workspace = true
 # Bundled deterministic font (`kui_text::testing::plex_sans`) for text tests.
-kui-text = { workspace = true, features = ["testing"] }
+kui-text = { workspace = true, features = ["testing", "counters"] }
 # Expose `probe` and `ab` in integration tests and doctests.
 kui-widgets = { path = ".", features = ["testing"] }

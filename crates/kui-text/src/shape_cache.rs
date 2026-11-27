@@ -652,11 +652,11 @@ pub(crate) struct ShapeCache {
     crowded_frames: u64,
     /// Test-only counter of validated [`ShapeHandle`] fast-path hits
     /// ([`Self::get_validated`]). Compiled out of production release builds.
-    #[cfg(any(test, feature = "testing"))]
+    #[cfg(any(test, feature = "counters"))]
     handle_hits: u64,
     /// Test-only counter of hash-table probes in [`Self::find`]. Compiled out
     /// of production release builds.
-    #[cfg(any(test, feature = "testing"))]
+    #[cfg(any(test, feature = "counters"))]
     table_probes: std::cell::Cell<u64>,
     /// Test-only counter of 8-byte word steps taken by victim scans.
     #[cfg(test)]
@@ -712,9 +712,9 @@ impl ShapeCache {
             stale_hit: 0,
             evictions: 0,
             crowded_frames: 0,
-            #[cfg(any(test, feature = "testing"))]
+            #[cfg(any(test, feature = "counters"))]
             handle_hits: 0,
-            #[cfg(any(test, feature = "testing"))]
+            #[cfg(any(test, feature = "counters"))]
             table_probes: std::cell::Cell::new(0),
             #[cfg(test)]
             scan_word_steps: std::cell::Cell::new(0),
@@ -722,13 +722,13 @@ impl ShapeCache {
     }
 
     /// Validated [`ShapeHandle`] hits served by [`Self::get_validated`].
-    #[cfg(any(test, feature = "testing"))]
+    #[cfg(any(test, feature = "counters"))]
     pub(crate) const fn handle_hits(&self) -> u64 {
         self.handle_hits
     }
 
     /// Hash-table probes executed by [`Self::find`].
-    #[cfg(any(test, feature = "testing"))]
+    #[cfg(any(test, feature = "counters"))]
     pub(crate) fn table_probes(&self) -> u64 {
         self.table_probes.get()
     }
@@ -846,7 +846,7 @@ impl ShapeCache {
     /// array on the `Unbounded` probe whenever its tier is below the shape's,
     /// and falls straight into `find_bounded` with the same table pointers.
     pub(crate) fn find(&self, key: TextKey, content: &str, style: &TextStyle) -> Option<Slot> {
-        #[cfg(any(test, feature = "testing"))]
+        #[cfg(any(test, feature = "counters"))]
         self.table_probes
             .set(self.table_probes.get().wrapping_add(1));
         let WidthKey::Px(px) = key.width() else {
@@ -959,7 +959,7 @@ impl ShapeCache {
     /// marking its slot hit in the frame clock.
     #[inline]
     pub(crate) fn get_validated(&mut self, handle: ShapeHandle) -> &Arc<ShapedText> {
-        #[cfg(any(test, feature = "testing"))]
+        #[cfg(any(test, feature = "counters"))]
         {
             self.handle_hits = self.handle_hits.wrapping_add(1);
         }
