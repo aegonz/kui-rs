@@ -68,8 +68,9 @@ pub const DIRECT_MIN: u32 = 4096;
 /// one list. A shorter block joins the full draw, so a page that mixes the
 /// two takes a bounded number of draws, never one a run: a list's stretch
 /// of `n` ordered records between its direct units (or the list's ends)
-/// draws at most `2n / SLIM_MIN + 1` times. A patch that turns an entry
-/// full draws its sub-list full in place; the next build splits it again.
+/// draws at most `2n / SLIM_MIN + 1` times. A patch that gives a sub-list
+/// drawn slim a full entry draws it full in place, and slim again once it
+/// holds none; the next build cuts slim blocks out again.
 /// The bench scenes `quad_mix/{small,large}/b{128,256,512,1024}` measure
 /// the split against no split.
 ///
