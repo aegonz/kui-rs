@@ -47,6 +47,11 @@ pub struct TargetSpec {
 pub struct OpenCx {
     pub retained: TargetSpec,
     pub drawable: TargetSpec,
+    /// Bench only: the quad split's threshold the grid scenes draw at
+    /// (`WindowRenderer::set_quad_split`, kui-render's `testing` accessor),
+    /// else [`kui_render::SLIM_MIN`]. The `quad_mix` scenes' knob.
+    #[doc(hidden)]
+    pub quad_slim_min: Option<u32>,
 }
 
 /// A fixed scene the harness times.

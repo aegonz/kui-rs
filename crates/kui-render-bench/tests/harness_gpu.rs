@@ -51,6 +51,7 @@ fn open_in(name: &str, format: wgpu::TextureFormat) -> Option<Box<dyn Scene>> {
     match (entry.open)(&OpenCx {
         retained: spec,
         drawable: spec,
+        quad_slim_min: None,
     }) {
         Ok(scene) => Some(scene),
         Err(OpenError::NoAdapter(reason)) if env_flag(NO_GPU_OK) => {

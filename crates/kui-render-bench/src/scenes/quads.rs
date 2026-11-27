@@ -19,6 +19,14 @@
 //!   copies past the first are one device pixel at the quad's corner, so
 //!   the scene covers the target about once: drawn whole, they blended
 //!   about 62 targets a frame and made the GPU, not the store, the limit.
+//! - **class_flip**: a gradient roams over the grid: each frame the quad
+//!   made a gradient the frame before is a flat fill again, and another,
+//!   from the fixed generator, turns to a gradient (a class flip each way,
+//!   no count or box changed).
+//!
+//! [`QuadGrid::gradient_mix`] makes every (B+1)-th quad of a rounded grid a
+//! gradient: the `quad_mix` scenes, which measure the quad split's slim
+//! blocks of B records between full ones.
 
 use kui_records::{
     DeltaFlags, Footprint, FrameDelta, Layer, Paint, PaletteEntry, PropId, QuadRec, RowIndex,
@@ -46,8 +54,12 @@ const PALETTE: usize = 8;
 pub enum GridSize {
     /// 40 × 25 quads.
     K1,
-    /// 500 × 290 quads.
+    /// 500 × 290 quads, about 4 × 5 device pixels each.
     K145,
+    /// 116 × 75 quads (8,700), about 24 × 24 device pixels each: the
+    /// `quad_mix` scenes' large quads. Twenty thousand of that size would
+    /// cover the target twice, so the grid holds what covers it once.
+    K9,
 }
 
 impl GridSize {
@@ -56,6 +68,7 @@ impl GridSize {
         match self {
             Self::K1 => "1k",
             Self::K145 => "145k",
+            Self::K9 => "9k",
         }
     }
 
@@ -64,6 +77,7 @@ impl GridSize {
         match self {
             Self::K1 => (40, 25),
             Self::K145 => (500, 290),
+            Self::K9 => (116, 75),
         }
     }
 }
@@ -127,6 +141,9 @@ pub enum Phase {
     RowPanPane,
     /// Row-tree scene (`super::rows`): translate root row 0 by 1 pt (2 px).
     RowWhole,
+    /// A gradient roams over a quad grid: the last frame's gradient quad
+    /// is a flat fill again and another turns to a gradient.
+    ClassFlip,
 }
 
 impl Phase {
@@ -150,6 +167,7 @@ impl Phase {
             Self::RowScrollSubpx => "row_scroll_subpx",
             Self::RowPanPane => "row_pan_pane",
             Self::RowWhole => "row_whole",
+            Self::ClassFlip => "class_flip",
         }
     }
 }
@@ -165,6 +183,8 @@ pub struct QuadGrid {
     counts: Vec<u8>,
     /// Made by [`Self::mixed`].
     mixed: bool,
+    /// The class_flip phase's gradient quad, and its flat fill.
+    roaming: Option<(usize, QuadRec)>,
     palette: Vec<PaletteEntry>,
     rng: u64,
 }
@@ -207,6 +227,7 @@ impl QuadGrid {
             style,
             counts: vec![1; quads.len()],
             mixed: false,
+            roaming: None,
             quads,
             palette,
             rng: 0x2545_f491_4f6c_dd1d,
@@ -223,6 +244,17 @@ impl QuadGrid {
         grid.mixed = true;
         for index in 0..grid.len() {
             grid.counts[index] = grid.mixed_count();
+        }
+        grid
+    }
+
+    /// The rounded grid of `size` with every (`block` + 1)-th quad a
+    /// gradient: slim blocks of `block` records between full ones, for the
+    /// `quad_mix` scenes.
+    pub fn gradient_mix(size: GridSize, block: usize) -> Self {
+        let mut grid = Self::with_style(size, QuadStyle::Rounded);
+        for quad in grid.quads.iter_mut().skip(block).step_by(block + 1) {
+            *quad = quad.with_gradient(Paint::slot(1), 90.0);
         }
         grid
     }
@@ -335,6 +367,17 @@ impl QuadGrid {
                     self.counts[index] = self.mixed_count();
                     self.write(delta, index);
                 }
+            }
+            Phase::ClassFlip => {
+                if let Some((index, flat)) = self.roaming.take() {
+                    self.quads[index] = flat;
+                    self.write(delta, index);
+                }
+                let index = (self.step() % self.len() as u64) as usize;
+                let flat = self.quads[index];
+                self.quads[index] = flat.with_gradient(Paint::slot(1), 90.0);
+                self.write(delta, index);
+                self.roaming = Some((index, flat));
             }
         }
     }

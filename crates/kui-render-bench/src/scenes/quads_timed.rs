@@ -4,9 +4,15 @@
 //! `quads/{1k,145k}/{static,tick}` (snapped flat quads),
 //! `rrect/145k/{static,tick}` (the old renderer's recorded scene, which the
 //! 1.10x GPU bar compares against), `lines/50k/{static,tick}`,
-//! `neumorphic/1k/{static,tick}` (synthetic full-fidelity cards) and
+//! `neumorphic/1k/{static,tick}` (synthetic full-fidelity cards),
 //! `neumorphic_keys/1k/{static,tick}` (resting Soft Rubber keys, their
-//! inner shadows one mirrored pair as the feel records them).
+//! inner shadows one mirrored pair as the feel records them) and
+//! `quad_mix/{small,large}/b{128,256,512,1024}` (rounded quads, every
+//! (B+1)-th a gradient: the quad split's slim blocks of B records between
+//! full ones, small on the 145,000-quad grid, large on 8,700 quads of
+//! about 24 x 24 px). The hidden `--quad-slim-min K` flag sets the split's
+//! threshold for the grid scenes (bench only): 0 draws every slim block
+//! on its own, 4294967295 none.
 //!
 //! Each scene is one [`WindowRenderer`] on its own [`DeviceShared`],
 //! drawing a [`SceneGrid`] into kui-render's retained target (3024 × 1964,
@@ -106,6 +112,46 @@ pub static SCENES: &[SceneEntry] = &[
         about: "1,000 resting Soft Rubber keys as the feel records them (4,000 quads), 100 keys recorded again a frame",
         open: |cx| open_grid(cx, Box::new(NeumorphicKeys::new()), Phase::Tick),
     },
+    SceneEntry {
+        name: "quad_mix/small/b128",
+        about: "145,000 rounded quads (about 4 x 5 px), every 129th a gradient (slim blocks of 128), empty delta; --quad-slim-min sets K",
+        open: |cx| open_mix(cx, GridSize::K145, 128),
+    },
+    SceneEntry {
+        name: "quad_mix/small/b256",
+        about: "145,000 rounded quads (about 4 x 5 px), every 257th a gradient (slim blocks of 256), empty delta; --quad-slim-min sets K",
+        open: |cx| open_mix(cx, GridSize::K145, 256),
+    },
+    SceneEntry {
+        name: "quad_mix/small/b512",
+        about: "145,000 rounded quads (about 4 x 5 px), every 513th a gradient (slim blocks of 512), empty delta; --quad-slim-min sets K",
+        open: |cx| open_mix(cx, GridSize::K145, 512),
+    },
+    SceneEntry {
+        name: "quad_mix/small/b1024",
+        about: "145,000 rounded quads (about 4 x 5 px), every 1025th a gradient (slim blocks of 1024), empty delta; --quad-slim-min sets K",
+        open: |cx| open_mix(cx, GridSize::K145, 1024),
+    },
+    SceneEntry {
+        name: "quad_mix/large/b128",
+        about: "8,700 rounded quads (about 24 x 24 px), every 129th a gradient (slim blocks of 128), empty delta; --quad-slim-min sets K",
+        open: |cx| open_mix(cx, GridSize::K9, 128),
+    },
+    SceneEntry {
+        name: "quad_mix/large/b256",
+        about: "8,700 rounded quads (about 24 x 24 px), every 257th a gradient (slim blocks of 256), empty delta; --quad-slim-min sets K",
+        open: |cx| open_mix(cx, GridSize::K9, 256),
+    },
+    SceneEntry {
+        name: "quad_mix/large/b512",
+        about: "8,700 rounded quads (about 24 x 24 px), every 513th a gradient (slim blocks of 512), empty delta; --quad-slim-min sets K",
+        open: |cx| open_mix(cx, GridSize::K9, 512),
+    },
+    SceneEntry {
+        name: "quad_mix/large/b1024",
+        about: "8,700 rounded quads (about 24 x 24 px), every 1025th a gradient (slim blocks of 1024), empty delta; --quad-slim-min sets K",
+        open: |cx| open_mix(cx, GridSize::K9, 1024),
+    },
 ];
 
 /// The rounded-quad scene's grid; the bar check states it as the scene's
@@ -129,6 +175,16 @@ fn open(cx: &OpenCx, size: GridSize, phase: Phase) -> Result<Box<dyn Scene>, Ope
     open_grid(cx, Box::new(QuadGrid::new(size)), phase)
 }
 
+/// A `quad_mix` scene: the rounded grid of `size` with every (`block` +
+/// 1)-th quad a gradient, an empty delta each frame.
+fn open_mix(cx: &OpenCx, size: GridSize, block: usize) -> Result<Box<dyn Scene>, OpenError> {
+    open_grid(
+        cx,
+        Box::new(QuadGrid::gradient_mix(size, block)),
+        Phase::Static,
+    )
+}
+
 fn open_grid(
     cx: &OpenCx,
     grid: Box<dyn SceneGrid>,
@@ -149,6 +205,9 @@ fn open_grid(
         ..grid.config()
     };
     let mut window = WindowRenderer::new(&shared, config);
+    if let Some(slim_min) = cx.quad_slim_min {
+        window.set_quad_split(slim_min, true);
+    }
     let target = RetainedTarget::new(&shared, quads::TARGET.0, quads::TARGET.1);
     grid.prepare(&shared);
     window.apply(&grid.full());
