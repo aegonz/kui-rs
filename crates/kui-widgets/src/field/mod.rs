@@ -108,7 +108,7 @@ impl FieldAction for () {
     fn fire(&self, _lease: &mut Lease<'_>) {}
 }
 
-impl<S: 'static, M: Copy + PartialEq + Send + 'static> FieldAction for Action<S, M, ()> {
+impl<S: Send + 'static, M: Copy + PartialEq + Send + 'static> FieldAction for Action<S, M, ()> {
     fn is_configured(&self) -> bool {
         true
     }
