@@ -60,8 +60,10 @@
 //! the spare slots holding [`SKIP`], which `vs_ordered` draws as nothing
 //! (the test lives in `common.wgsl`). It spreads slack over every sub-list
 //! by its records (a quarter of the instances, or what the ring region has
-//! free when that is less) and notes each slot's entry. A frame that
-//! changes only entries' first records or counts then patches the lists
+//! free when that is less), at least one slot to each sub-list of a split
+//! build while the region has room past that (a run cut out full, held
+//! while its records grow, patches), and notes each slot's entry. A frame
+//! that changes only entries' first records or counts then patches the lists
 //! ([`Lists::patch`]): an entry whose records fit its span is rewritten
 //! there; one that outgrows it takes the spare slots of the entries after
 //! it in its sub-list, which move right as far as it needs (else those of
@@ -471,10 +473,11 @@ impl Lists {
             } else {
                 0
             };
+            let room = u64::from(capacity) - ordered - slack;
             if split {
-                self.scatter_spans::<true>(painter, layer, share)
+                self.scatter_spans::<true>(painter, layer, share, room)
             } else {
-                self.scatter_spans::<false>(painter, layer, share)
+                self.scatter_spans::<false>(painter, layer, share, room)
             }
         } else if split {
             self.scatter::<true>(painter, layer)
@@ -768,14 +771,17 @@ impl Lists {
     /// [`Self::scatter`] with spans: each sub-list's slots are its records
     /// and its `share` of the slack (in 2^-32 of a slot per record), spread
     /// over its entries by their records, so spare slots fall every few
-    /// entries. Each entry's span (counting it full or slim) and each
-    /// slot's entry are noted. The slots the lists hold; each sub-list's
-    /// count becomes its slots.
+    /// entries. With `SPLIT`, a sub-list of records too few for a slot of
+    /// its share takes one while `room` (the region's slots past the
+    /// slack) lasts, in its first entry's span. Each entry's span (counting
+    /// it full or slim) and each slot's entry are noted. The slots the
+    /// lists hold; each sub-list's count becomes its slots.
     fn scatter_spans<const SPLIT: bool>(
         &mut self,
         painter: &[PRun],
         layer: &[u32],
         share: u64,
+        mut room: u64,
     ) -> u32 {
         self.offsets.clear();
         self.ends.clear();
@@ -783,7 +789,10 @@ impl Lists {
         let mut total = 0u32;
         for count in &mut self.counts {
             self.live.push(*count);
-            *count += ((u64::from(*count) * share) >> 32) as u32;
+            let part = (u64::from(*count) * share) >> 32;
+            let floor = SPLIT && part == 0 && *count > 0 && room > 0;
+            room -= u64::from(floor);
+            *count += part as u32 + u32::from(floor);
             self.offsets.push(total);
             total += *count;
             self.ends.push(total);
@@ -813,6 +822,7 @@ impl Lists {
             passed: &mut self.passed,
         };
         let (order, owner, spans) = (&mut self.order, &mut self.owner, &mut self.spans);
+        let (counts, live) = (&self.counts, &self.live);
         let (offsets, ends, filled, sub_slot, sub_full) = (
             &mut self.offsets,
             &self.ends,
@@ -845,7 +855,12 @@ impl Lists {
             let counted = SPLIT && !entry.slim;
             full += u32::from(counted);
             let count = u64::from(entry.count);
-            let extra = (((placed + count) * share) >> 32) - ((placed * share) >> 32);
+            let mut extra = (((placed + count) * share) >> 32) - ((placed * share) >> 32);
+            // The sub-list's floor slot goes to its first entry of records.
+            if SPLIT && placed == 0 && count > 0 {
+                let live = u64::from(live[sub]);
+                extra += u64::from(counts[sub]) - live - ((live * share) >> 32);
+            }
             placed += count;
             let cap = (count + extra) as usize;
             let index = index as u32;
@@ -3218,6 +3233,41 @@ mod tests {
         assert_eq!(lists.patch(&painter, &[5], 4096), Patch::Done);
         check_classes(&lists, &painter);
         assert_eq!(lists.no_room, 1);
+    }
+
+    #[test]
+    fn a_full_run_cut_out_alone_grows_in_place() {
+        // Forty one-record quads at a threshold of four, the twentieth full:
+        // a build with spans cuts it out, a sub-list of one record, too few
+        // for a slot of its share of the slack. Its floor slot lets it grow
+        // to two records in place (a hover held while its control grows),
+        // painter's order kept; with no room past the slack it has none,
+        // and the grow builds again.
+        let mut painter: Vec<PRun> = (0..40).map(|i| quad_run(i, i, 1, i != 20)).collect();
+        for (capacity, cap, patch) in [(1 << 10, 2, Patch::Done), (50, 1, Patch::Spans)] {
+            painter[20] = quad_run(20, 20, 1, false);
+            let mut lists = spanned();
+            lists.set_split(Split {
+                slim_min: 4,
+                slim: true,
+            });
+            let built = lists.build_any(&painter, &[0; 40], &[0], 4096, capacity, true);
+            assert_eq!(built, Ok(()));
+            assert!(lists.ordered_instances() <= capacity, "within {capacity}");
+            let span = lists.span_of(20).expect("its span");
+            assert_eq!((span.held, span.cap), (1, cap), "at {capacity}");
+            painter[20] = quad_run(20, 1000, 2, false);
+            assert_eq!(lists.patch(&painter, &[20], 4096), patch, "at {capacity}");
+            if patch == Patch::Done {
+                check_spans(&lists, &painter);
+                check_classes(&lists, &painter);
+                let mut exact = Lists::default();
+                exact.set_split(lists.split);
+                let built = exact.build_any(&painter, &[0; 40], &[0], 4096, capacity, false);
+                assert_eq!(built, Ok(()));
+                assert_eq!(drawn(&lists), drawn(&exact), "painter's order");
+            }
+        }
     }
 
     #[test]
