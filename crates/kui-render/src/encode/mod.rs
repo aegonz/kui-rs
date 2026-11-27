@@ -681,7 +681,10 @@ impl Encoder {
                     multiview_mask: None,
                 },
             );
-            let mut bound = Bound::default();
+            let mut bound = Bound {
+                per_run: self.mode == EncodeMode::PerRun,
+                ..Bound::default()
+            };
             if oversized {
                 pass.viewport(extent);
                 pass.scissor([0, 0, extent.0, extent.1]);
@@ -725,6 +728,9 @@ pub(crate) struct Bound {
     pub(crate) pipeline: Option<PipelineKey>,
     /// The slotted group is set.
     pub(crate) slotted: bool,
+    /// The per-run reference ([`EncodeMode::PerRun`]) draws: one draw per
+    /// item, so no item joins the open draw.
+    pub(crate) per_run: bool,
     /// The bound pipeline's group count; 0: none bound (test builds).
     #[cfg(any(test, feature = "testing"))]
     pub(crate) groups: usize,
@@ -743,7 +749,8 @@ pub(crate) struct Bound {
 /// would. So pieces and sub-lists of one class that lie side by side (a
 /// slim piece after a cut, and the slim sub-list after it) are one draw.
 /// The open draw is encoded before a switch and when the call ends (the
-/// damage path calls once per scissored rect).
+/// damage path calls once per scissored rect). The per-run reference joins
+/// none ([`Bound::per_run`]).
 fn draw_items(
     pass: &mut Pass<'_>,
     items: &[Item],
@@ -762,7 +769,8 @@ fn draw_items(
             item.first
         };
         recorded.instances += item.count;
-        if let Some(draw) = &mut open
+        if !bound.per_run
+            && let Some(draw) = &mut open
             && bound.pipeline == Some(key)
             && draw.end == first
         {
