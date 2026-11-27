@@ -308,13 +308,15 @@ impl ShadowShape {
 impl QuadRec {
     /// A filled rect with square corners and no border, drawn with `row`.
     pub const fn new(rect: [f32; 4], fill: Paint, row: RowIndex) -> Self {
-        // A copy of an all-zero record with the four words that vary set
-        // after: the same bytes as a field-by-field literal, but LLVM then
-        // stores the zero words through the zero register. From the literal
-        // it pairs the zero `u32`s (`radii`, and `border` with `border_bits`)
-        // into two vector stores of one zero register, which it makes again
-        // after each call: one instruction more on every quad
-        // `PaintCx::fill_rect` records (core/paint_equal, +1.07 %).
+        // A copy of an all-zero record with the four fields that vary set
+        // after: the same bytes as a field-by-field literal, but the pinned
+        // toolchain's LLVM then stores the zero words through the zero
+        // register. From the literal it pairs the zero `u32`s (`radii`, and
+        // `border` with `border_bits`) into two vector stores of one zero
+        // register, which it makes again after each call: one instruction
+        // more on every quad `PaintCx::fill_rect` records (core/paint_equal,
+        // +1.07 %). Nothing in the language holds this; the core/paint_equal
+        // timing row notices if a compiler change undoes it.
         const BLANK: QuadRec = QuadRec {
             rect: [0.0; 4],
             radii: [0, 0],
@@ -679,7 +681,7 @@ mod tests {
         assert_eq!(refilled.with_fill(Paint::slot(2)).flags() & flags::LIT0, 0);
     }
 
-    /// [`QuadRec::new`] copies a blank record and sets four words (for its
+    /// [`QuadRec::new`] copies a blank record and sets four fields (for its
     /// codegen); its bytes are the field-by-field literal's, at run time
     /// and in a `const`. A literal one word apart is told apart.
     #[test]
