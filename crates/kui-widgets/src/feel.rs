@@ -21,7 +21,10 @@
 //! paint converts nothing: it moves the rects and resolves the colours.
 //! Two cases still pack at paint: the radii of an inner shadow inside a
 //! drawn border (shrunk by the border's width, a separate field a derived
-//! recipe may change on its own) and a focus ring's grown radii.
+//! recipe may change on its own) and a focus ring's grown radii. The first
+//! is not rare: `kui-theme-rubber`'s Primary dome, Bay, Raised and Float
+//! all draw a border with inner shadows, so each of their inner shadows
+//! packs its radii at paint. Only its borderless Neutral key packs none.
 //!
 //! **Reserves.** Each part has a compile-time cap ([`Part::cap`]): the
 //! most records any state of any feel draws for it. A widget reserves its
@@ -1185,8 +1188,12 @@ fn inner_box(
 
 /// The inner shadow at `idx` and the colour of the one after it, when that
 /// one [mirrors](Shade::mirrors) it: the pair draws as one record.
+///
+/// This is the rule [`paint_part`] pairs layers by, public so a scene that
+/// records a part outside a window pairs as the interpreter does.
 #[inline]
-fn mirrored_pair(layers: &[Layer], idx: usize) -> Option<(Shade, Token)> {
+#[must_use]
+pub fn mirrored_pair(layers: &[Layer], idx: usize) -> Option<(Shade, Token)> {
     match (layers.get(idx), layers.get(idx + 1)) {
         (Some(Layer::Inner(first)), Some(Layer::Inner(second))) if first.mirrors(second) => {
             Some((*first, second.token))

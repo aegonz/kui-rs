@@ -3,7 +3,10 @@
 //!
 //! `quads/{1k,145k}/{static,tick}` (snapped flat quads),
 //! `rrect/145k/{static,tick}` (the old renderer's recorded scene, which the
-//! 1.10x GPU bar compares against) and `lines/50k/{static,tick}`.
+//! 1.10x GPU bar compares against), `lines/50k/{static,tick}`,
+//! `neumorphic/1k/{static,tick}` (synthetic full-fidelity cards) and
+//! `neumorphic_keys/1k/{static,tick}` (resting Soft Rubber keys, their
+//! inner shadows one mirrored pair as the feel records them).
 //!
 //! Each scene is one [`WindowRenderer`] on its own [`DeviceShared`],
 //! drawing a [`SceneGrid`] into kui-render's retained target (3024 × 1964,
@@ -36,6 +39,7 @@ use kui_render::{DeviceOptions, DeviceShared, RetainedTarget, WindowConfig, Wind
 use super::SceneGrid;
 use super::lines::LineGrid;
 use super::neumorphic::NeumorphicGrid;
+use super::neumorphic_keys::NeumorphicKeys;
 use super::quads::{self, GridSize, Phase, QuadGrid, QuadStyle};
 use crate::counters::Region;
 use crate::gpu::OpenError;
@@ -91,6 +95,16 @@ pub static SCENES: &[SceneEntry] = &[
         name: "neumorphic/1k/tick",
         about: "1,000 full-fidelity neumorphic cards (5,000 quads), 100 card rewrites a frame",
         open: |cx| open_grid(cx, Box::new(NeumorphicGrid::new()), Phase::Tick),
+    },
+    SceneEntry {
+        name: "neumorphic_keys/1k/static",
+        about: "1,000 resting Soft Rubber keys as the feel records them (4,000 quads: 2 outer, gradient face, a mirrored inner pair), empty delta",
+        open: |cx| open_grid(cx, Box::new(NeumorphicKeys::new()), Phase::Static),
+    },
+    SceneEntry {
+        name: "neumorphic_keys/1k/tick",
+        about: "1,000 resting Soft Rubber keys as the feel records them (4,000 quads), 100 keys recorded again a frame",
+        open: |cx| open_grid(cx, Box::new(NeumorphicKeys::new()), Phase::Tick),
     },
 ];
 
