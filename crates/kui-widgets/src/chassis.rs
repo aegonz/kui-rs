@@ -298,13 +298,17 @@ impl ChassisMotion {
     }
 
     /// Note the look the control's `Measure` read. Measure is the lane an
-    /// unequal rebind always re-runs (it reads the props) before the
-    /// frame's `Props`, and the one no feel switch that keeps the layouts
-    /// and no steady frame runs: so when a rebuild swaps in a look whose
-    /// feel comes from another scope or seal, that `Props` run reads the
-    /// new feel ([`FLAG_LOOK_CHANGED`]), and Paint and Props pay nothing
-    /// for it. A block or mute change keeps the flags: they hold only for
-    /// an idle feel with no drift, where neither shows.
+    /// unequal rebind re-runs (it reads the props) before the frame's
+    /// `Props` when the control is measured, and the one no feel switch
+    /// that keeps the layouts and no steady frame runs: so when a rebuild
+    /// swaps in a look whose feel comes from another scope or seal, that
+    /// `Props` run reads the new feel ([`FLAG_LOOK_CHANGED`]), and Paint
+    /// and Props pay nothing for it. A control a parent does not measure
+    /// skips Measure: its `Props` runs warm on the old flags until it is
+    /// measured again, when this sets the flag and its Paint asks for
+    /// `Props` ([`Self::note_size`], review F1). A block or mute change
+    /// keeps the flags: they hold only for an idle feel with no drift,
+    /// where neither shows.
     #[inline]
     pub(crate) fn note_look(&self, look: Look) {
         if look.feel_source() != self.feel_source {
@@ -394,15 +398,34 @@ impl ChassisMotion {
 
     /// Record the node's current logical size from `Paint` (used by `Props` to
     /// centre `press.scale` about `(width / 2, height / 2)` and to anchor a
-    /// drift). A live drift whose size changed asks for this node's `Props`
-    /// (review S3: a resize re-runs Measure and Paint, not Props), which
-    /// moves the drift in place; with no drift this is one bit test.
+    /// drift). Asks for this node's `Props` ([`Self::ask_props_cold`]) when a
+    /// live drift's size changed (review S3: a resize re-runs Measure and
+    /// Paint, not Props), which moves the drift in place, or when Measure saw
+    /// a look swap the feel flags have not caught (review F1). Otherwise this
+    /// is one mask test.
     #[inline]
     pub(crate) fn note_size(&mut self, cx: &mut PaintCx<'_>, size: Size) {
-        if self.has_ambient_active() && size != self.size {
-            cx.request_props();
+        let flags = *self.ambient_flags.get_mut();
+        if flags & (FLAG_HAS_DRIFT | FLAG_LOOK_CHANGED) != 0 {
+            self.ask_props_cold(cx, flags, size);
         }
         self.size = size;
+    }
+
+    /// [`Self::note_size`]'s ask, out of line. A look swap is asked for when
+    /// Measure saw it after the first `Props` run: a control a parent stopped
+    /// measuring keeps its flags through a rebuild that swaps its look (its
+    /// Measure is skipped, its `Props` runs warm), and when it is measured
+    /// again it is resized from 0, so this Paint runs before that frame's
+    /// `Props` (review F1). Before the first run the cold first run reads the
+    /// feel anyway, so a mount asks nothing.
+    #[cold]
+    #[inline(never)]
+    fn ask_props_cold(&self, cx: &mut PaintCx<'_>, flags: u8, size: Size) {
+        let look_swapped = flags & (FLAG_LOOK_CHANGED | FLAG_UNINITIALIZED) == FLAG_LOOK_CHANGED;
+        if look_swapped || (flags & FLAG_HAS_DRIFT != 0 && size != self.size) {
+            cx.request_props();
+        }
     }
 
     /// Destination-state layer fade mask active on `row(1)` (`0` when no fade is active).

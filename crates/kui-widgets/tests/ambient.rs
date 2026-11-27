@@ -12,8 +12,8 @@ use kui_core::input::{Button as PointerButton, Input, Modifiers, Pending, Point,
 use kui_core::layout::{Flex, Size, SizedBox};
 use kui_core::node::{MountSpec, NodeId, NodeKind};
 use kui_core::phase::{
-    Action, ActionCx, BUILD, Body, Config, MEASURE, MeasureCx, PAINT, PLACE, PROPS, Phases,
-    PropsCx, Rd, StateId, TextConfig, lane,
+    Action, ActionCx, BUILD, Body, BuildCx, Config, MEASURE, MeasureCx, PAINT, PLACE, PROPS,
+    Phases, PropsCx, Rd, StateId, TextConfig, lane,
 };
 use kui_core::slots::At;
 use kui_counters::alloc::{Counting, Snapshot};
@@ -31,7 +31,7 @@ use kui_widgets::probe::{FEEL as PROBE_FEEL, THEME};
 use kui_widgets::theme::Token;
 use kui_widgets::{
     Button, ButtonBody, Component, Cue, CueWatch, Feel, FeelId, Finish, Look, Mute, Part, Scroll,
-    ScrollState, State, Themes, Toggle, ToggleBody, Ui,
+    ScrollState, State, Themes, Toggle, ToggleBody, Ui, Widget, WidgetProps,
 };
 
 #[global_allocator]
@@ -1571,6 +1571,164 @@ fn a_look_swap_by_rebuild_starts_and_retires_the_drift_like_a_fresh_build() {
     let (mut fresh_idle, _) = swapped(false);
     step_ns(&mut fresh_idle, true, t2, t0, NS0, &mut delta);
     assert_eq!(fresh_idle.band_stats().live_emitters, 0);
+}
+
+kui_core::state! {
+    struct Shown {
+        shown: Local<bool>,
+    }
+}
+
+/// A container whose Build names one button under the idle or the drifting
+/// scope, as `Which` says, and whose Measure measures it only while `Shown`
+/// says so: hidden, the button is mounted but unmeasured (review F1).
+#[derive(PartialEq)]
+struct Hideable {
+    shown: StateId<Shown>,
+    which: StateId<Which>,
+    idle: Look,
+    drifting: Look,
+}
+struct HideableBody;
+impl Widget for Hideable {
+    type Body = HideableBody;
+    fn make() -> HideableBody {
+        HideableBody
+    }
+}
+impl Body for HideableBody {
+    fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+        let me = rd.widget::<Hideable>();
+        let look = if *rd.local(&rd.state(me.which).drifting) {
+            me.drifting
+        } else {
+            me.idle
+        };
+        Ui::new(cx.kids(), me.look).look(look, |ui| {
+            ui.add(Button::new(()));
+        });
+    }
+
+    fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        let me = rd.widget::<Hideable>();
+        let c = cx.constraints();
+        if !*rd.local(&rd.state(me.shown).shown) {
+            return c.constrain(Size::ZERO);
+        }
+        let mut size = Size::ZERO;
+        let mut next = cx.first_child();
+        while let Some(child) = next {
+            next = cx.next_sibling(child);
+            let measured = cx.measure(child, c);
+            size = Size::new(
+                size.width.max(measured.width),
+                size.height.max(measured.height),
+            );
+        }
+        c.constrain(size)
+    }
+}
+
+/// The window's screen: one [`Hideable`].
+#[derive(PartialEq)]
+struct HideableScreen(Hideable);
+impl Component for HideableScreen {
+    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        let Hideable {
+            shown,
+            which,
+            idle,
+            drifting,
+        } = self.0;
+        ui.add(Hideable {
+            shown,
+            which,
+            idle,
+            drifting,
+        });
+    }
+}
+
+/// A [`Hideable`] window, shown or hidden, under the drifting scope or the
+/// idle one.
+fn hideable(shown: bool, drifting: bool) -> (Phases, StateId<Shown>, StateId<Which>) {
+    let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
+    let (themes, screen) = {
+        let mut lease = unrooted.lease();
+        let themes = THEME.install(&mut lease);
+        let drift = themes.add_feel(&mut lease, &FEEL_DRIFT_A);
+        let idle = themes.add_scope(&mut lease, Some(FeelId::INSTALLED));
+        let drifting_scope = themes.add_scope(&mut lease, Some(drift));
+        let shown = lease.insert_state(|cx| Shown {
+            shown: cx.local(shown),
+        });
+        let which = lease.insert_state(|cx| Which {
+            drifting: cx.local(drifting),
+        });
+        let screen = HideableScreen(Hideable {
+            shown,
+            which,
+            idle,
+            drifting: drifting_scope,
+        });
+        (themes, screen)
+    };
+    let (shown, which) = (screen.0.shown, screen.0.which);
+    let mut phases = unrooted.root(themes.root(screen));
+    phases.set_viewport(240, 120, 1.0);
+    (phases, shown, which)
+}
+
+/// Review F1: a rebuild that swaps the look of a button its parent does not
+/// measure skips the button's Measure, so its `Props` runs warm on the idle
+/// scope's flags. When the parent shows it again, the frame publishes what a
+/// fresh build under the drifting scope publishes.
+#[test]
+fn a_look_swapped_while_unmeasured_starts_the_drift_when_shown_like_a_fresh_build() {
+    let t0 = Instant::now();
+    let mut delta = FrameDelta::with_capacity(CAP);
+
+    let (mut phases, shown, which) = hideable(true, false);
+    assert!(published(&mut phases, true, t0, t0, &mut delta).is_empty());
+    phases.lease().update(shown, |s, m| {
+        s.shown.edit(m, |v| *v = false);
+    });
+    step_ns(
+        &mut phases,
+        false,
+        t0 + Duration::from_millis(10),
+        t0,
+        NS0,
+        &mut delta,
+    );
+    phases.lease().update(which, |w, m| {
+        w.drifting.edit(m, |v| *v = true);
+    });
+    step_ns(
+        &mut phases,
+        false,
+        t0 + Duration::from_millis(20),
+        t0,
+        NS0,
+        &mut delta,
+    );
+    phases.lease().update(shown, |s, m| {
+        s.shown.edit(m, |v| *v = true);
+    });
+    let t1 = t0 + Duration::from_millis(40);
+    let switched = published(&mut phases, false, t1, t0, &mut delta);
+
+    let (mut fresh, _, _) = hideable(true, true);
+    let want = published(&mut fresh, true, t1, t0, &mut delta);
+    assert_eq!(
+        want.len(),
+        1,
+        "a fresh build under the drifting scope drifts"
+    );
+    assert_eq!(
+        switched, want,
+        "the show frame publishes the fresh build's records"
+    );
 }
 
 // ---------------------------------------------------------------------------
