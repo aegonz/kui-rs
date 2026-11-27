@@ -211,9 +211,10 @@ impl EmitterRec {
                 r + half_w
             }
             Some(EmitterKind::Burst) => {
-                let t = match self.life_ms() {
-                    0 => self.ambient_period_s(),
-                    ms => f32::from(ms) * 0.001,
+                let t = if self.is_looping() {
+                    self.ambient_period_s()
+                } else {
+                    f32::from(self.life_ms()) * 0.001
                 };
                 let speed = self.p0[0].abs().max(self.p0[1].abs());
                 let gravity = self.p1[0].abs();

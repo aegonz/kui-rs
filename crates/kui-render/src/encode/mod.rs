@@ -719,7 +719,8 @@ impl Recorded {
 
 /// Build merged direct (`vs_direct`) and closed-form emitter draw items for
 /// overlay-band runs in painter's order at `planned_ns`. Expired, empty, or
-/// not-yet-started emitters are culled on the CPU. Reuses `out`'s allocation
+/// not-yet-started emitters, and loops invisible at display `scale`
+/// ([`crate::store::is_invisible_loop`]), are culled on the CPU. Reuses `out`'s allocation
 /// (0 steady-frame allocations). Returns whether any emitter item was emitted.
 ///
 /// `BARRIER` (`KindId::Effect`) runs are skipped: backdrop effects require an
@@ -729,6 +730,7 @@ pub(crate) fn build_band_items(
     painter: &[PRun],
     emitters: &[kui_records::EmitterRec],
     planned_ns: u64,
+    scale: f32,
     out: &mut Vec<Item>,
 ) -> bool {
     out.clear();
@@ -742,7 +744,7 @@ pub(crate) fn build_band_items(
                 let Some(rec) = emitters.get(rec_idx as usize) else {
                     continue;
                 };
-                if !rec.is_drawing_at(planned_ns) {
+                if !rec.is_drawing_at(planned_ns) || crate::store::is_invisible_loop(rec, scale) {
                     continue;
                 }
                 let instances = rec.draw_instances();

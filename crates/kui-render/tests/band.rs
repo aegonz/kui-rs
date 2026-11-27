@@ -1299,6 +1299,86 @@ fn unnoted_band_composite_panics_on_render_only_frame() {
     win.render(&target);
 }
 
+/// A release build never runs unfenced when the host skips
+/// `note_band_submission()` (R4-4ab M1, option B): the next frame waits for
+/// every submission so far, counts it once, and the frames after a noted
+/// composite pay nothing. Run with `cargo test --release`.
+#[cfg(not(debug_assertions))]
+#[test]
+fn unnoted_band_composite_waits_in_release() {
+    let shared = common::shared();
+    let (mut win, target) = common::window(&shared, 64, 64);
+    let onto = drawable(&shared, 64, 64);
+    let mut full = FrameDelta::new();
+    full.flags.insert(DeltaFlags::FULL);
+    full.write_row(root_prop(), root_row(1.0, 0.0, 0.0));
+    push_quad_seg(
+        &mut full,
+        0,
+        Layer::Base,
+        0,
+        [0.0, 0.0, 64.0, 64.0],
+        Color::rgb(10, 20, 30),
+        RowIndex::ZERO,
+    );
+    push_quad_seg(
+        &mut full,
+        1,
+        Layer::Overlay,
+        0,
+        [8.0, 8.0, 32.0, 32.0],
+        Color::rgb(220, 40, 40),
+        RowIndex::ZERO,
+    );
+    win.apply(&full);
+    assert_eq!(win.render(&target).outcome, Outcome::Full);
+    let before = win.counters().upload;
+    assert_eq!(before.unnoted_band_waits, 0);
+
+    // Composite and submit, never note, and do not wait: the next frame's
+    // begin must.
+    let mut enc = encoder(&shared);
+    win.composite(&mut enc, &target, &onto);
+    let idx = shared.submit(enc.finish());
+    let last_before = win.last_submission();
+    let mut next = FrameDelta::new();
+    push_quad_seg(
+        &mut next,
+        1,
+        Layer::Overlay,
+        0,
+        [8.0, 8.0, 32.0, 32.0],
+        Color::rgb(40, 220, 40),
+        RowIndex::ZERO,
+    );
+    win.apply(&next);
+    let after = win.counters().upload;
+    assert_eq!(after.unnoted_band_waits, 1, "{after:?}");
+    assert_eq!(after.upload_waits, before.upload_waits + 1, "{after:?}");
+    assert_eq!(after.upload_wait_timeouts, 0, "{after:?}");
+    assert_eq!(
+        win.last_submission(),
+        last_before + 1,
+        "the fence's own empty submission stands for the composite"
+    );
+    // The wait covered the composite: it is done by now.
+    shared
+        .wait(&idx, Duration::ZERO)
+        .expect("the composite completed inside the fallback's wait");
+    win.render(&target);
+    assert!(
+        !win.note_band_submission(idx),
+        "the fallback cleared the note"
+    );
+
+    // A noted composite: the next frame pays nothing.
+    let idx = composite_and_note(&shared, &mut win, &target, &onto);
+    shared.wait(&idx, READ_BOUND).expect("composite completes");
+    win.apply(&FrameDelta::new());
+    win.render(&target);
+    assert_eq!(win.counters().upload.unnoted_band_waits, 1);
+}
+
 /// Calling `note_band_submission()` between `apply()` and `render()` of the
 /// same frame is unsupported and must panic in debug builds (`R4-4a N3`).
 #[cfg(debug_assertions)]
