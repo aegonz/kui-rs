@@ -2113,13 +2113,14 @@ impl Phases {
         self.apply_effective_motion_mode(effective);
     }
 
-    /// Set the OS-imposed [`MotionMode`] cap (e.g. `MotionMode::Off` under
-    /// Reduce Motion, `MotionMode::Calm` under Low Power, or `MotionMode::Full`
-    /// when unrestricted).
+    /// Set the OS-imposed [`MotionMode`] cap: `MotionMode::Off` under
+    /// Reduce Motion, else `MotionMode::Full`. Low Power Mode caps nothing
+    /// (owner ruling N2): the OS may lower the display's own rate, and
+    /// motion follows it.
     ///
     /// The window's effective mode is always `os_cap.stricter(app_mode)`, so
     /// app calls to [`Self::set_motion_mode`] or [`Lease::set_motion_mode`]
-    /// can never override a stricter OS accessibility/power cap.
+    /// can never override a stricter OS cap.
     pub fn set_motion_cap(&mut self, cap: MotionMode) {
         let effective = self.tree.anim.set_motion_cap(cap);
         self.apply_effective_motion_mode(effective);
