@@ -73,29 +73,35 @@ fn mixed_churn_allocates_nothing() {
 /// moved every `HOLD_FRAMES` frames: a patch cuts the slim draw around each
 /// new one and its pieces follow the churn's grows on most frames (a frame
 /// built again draws the gradient's run as a sub-list of its own until the
-/// next move); every frame draws three times, one full, and the frames
-/// allocate nothing of their own.
+/// next move, with a spare slot for its grows); every frame draws three
+/// times, one full, the lists build on the frames the plain churn's do,
+/// and the frames allocate nothing of their own.
 #[test]
 fn a_held_gradient_follows_the_churn() {
     const FRAMES: u32 = 300;
     let mut run = SceneRun::new(&shared(), GridSize::K145, 0);
     let before = run.window().counters().encode;
-    let mut built = 0;
+    let mut churn = SceneRun::new(&shared(), GridSize::K145, 0);
+    let (mut built, mut churn_built) = (Vec::new(), Vec::new());
     for frame in 0..FRAMES {
         let report = run.frame(Phase::ChurnHeld).report;
-        built += u32::from(report.lists_built);
+        if report.lists_built {
+            built.push(frame);
+        }
         assert!(
             (report.draws, report.full_draws) == (3, 1),
             "frame {frame}: {report:?}"
         );
+        if churn.frame(Phase::Churn).report.lists_built {
+            churn_built.push(frame);
+        }
     }
     let encode = run.window().counters().encode;
     let follows = encode.piece_follows - before.piece_follows;
-    eprintln!("held: {follows} of {FRAMES} frames followed, {built} built");
-    assert!(
-        follows > u64::from(FRAMES * 3 / 4) && built > 1,
-        "{follows} followed, {built} built"
-    );
+    eprintln!("held: {follows} of {FRAMES} frames followed, built at {built:?}");
+    assert!(follows > u64::from(FRAMES * 3 / 4), "{follows} followed");
+    assert!(built.len() > 1, "built at {built:?}");
+    assert_eq!(built, churn_built, "built on the churn's frames");
     let report = run.phase(Phase::ChurnHeld, Pacing::BackToBack, 500);
     assert_eq!(report.own_allocs, 0, "{}", report.line());
 }
