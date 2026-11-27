@@ -235,6 +235,10 @@ impl Changes {
 
     /// A weak wake callback that invokes the window's `wake` closure while
     /// this change set is alive and becomes a no-op once the window drops.
+    ///
+    /// Not in the loom models: loom's `Arc` has no `Weak`, and the models
+    /// don't drive the text engine's waker.
+    #[cfg(not(all(test, loom)))]
     pub(crate) fn wake_handle(&self) -> impl Fn() + Send + Sync + 'static {
         let weak = Arc::downgrade(&self.inner);
         move || {

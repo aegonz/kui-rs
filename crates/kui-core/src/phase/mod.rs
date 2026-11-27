@@ -2863,50 +2863,15 @@ impl Phases {
                     text.as_deref_mut(),
                 );
             }
-            PROPS => {
-                let (own, origin) = tree
-                    .table
-                    .node(node)
-                    .map(|node| (node.rows(), node.origin_row()))
-                    .unwrap_or_default();
-                let idx = node.index() as usize;
-                let motion_mode = tree.motion_mode();
-                let use_anim = tree.needs_anim_props();
-                let Tree {
-                    table,
-                    work,
-                    child_offsets,
-                    offset_epoch,
-                    anim,
-                    ..
-                } = &mut *tree;
-                let (sample_time, anim_ref) = if use_anim {
-                    (anim.current_sample_time(), Some(&**anim))
-                } else {
-                    (None, None)
-                };
-                let mut repaint = false;
-                body.props(
-                    &Rd::new(rows, states, memos, prev, log, node),
-                    &mut PropsCx {
-                        node,
-                        delta,
-                        full,
-                        own,
-                        origin,
-                        child_offset: &mut child_offsets[idx],
-                        offset_epoch,
-                        sample_time,
-                        scale: layout.scale,
-                        motion_mode,
-                        anim: anim_ref,
-                        repaint: &mut repaint,
-                    },
-                );
-                if repaint {
-                    dirty(table, work, node, PAINT);
-                }
-            }
+            PROPS => props_node(
+                tree,
+                &Rd::new(rows, states, memos, prev, log, node),
+                node,
+                body,
+                full,
+                delta,
+                layout.scale,
+            ),
             _ => body.semantics(
                 &Rd::new(rows, states, memos, prev, log, node),
                 &mut SemanticsCx { node },
@@ -3165,6 +3130,64 @@ fn drop_unmounted(body: Box<dyn Body>) {
 /// the store. Out of line: the pass that runs it runs every lane's
 /// nodes, and the painter's work would crowd Measure's and Place's there.
 ///
+/// One Props call. The node's own rows and origin row, its slot in the
+/// child-offset table, and, only while a fade or a spring wants it, the
+/// anim sample. A props body that changes how the node paints asks for
+/// its Paint through `repaint`.
+#[inline]
+fn props_node(
+    tree: &mut Tree,
+    rd: &Rd<'_, lane::Props>,
+    node: NodeId,
+    body: &mut dyn Body,
+    full: bool,
+    delta: &mut FrameDelta,
+    scale: f32,
+) {
+    let (own, origin) = tree
+        .table
+        .node(node)
+        .map(|node| (node.rows(), node.origin_row()))
+        .unwrap_or_default();
+    let idx = node.index() as usize;
+    let motion_mode = tree.motion_mode();
+    let use_anim = tree.needs_anim_props();
+    let Tree {
+        table,
+        work,
+        child_offsets,
+        offset_epoch,
+        anim,
+        ..
+    } = &mut *tree;
+    let (sample_time, anim_ref) = if use_anim {
+        (anim.current_sample_time(), Some(&**anim))
+    } else {
+        (None, None)
+    };
+    let mut repaint = false;
+    body.props(
+        rd,
+        &mut PropsCx {
+            node,
+            delta,
+            full,
+            own,
+            origin,
+            child_offset: &mut child_offsets[idx],
+            offset_epoch,
+            sample_time,
+            scale,
+            motion_mode,
+            anim: anim_ref,
+            repaint: &mut repaint,
+        },
+    );
+    if repaint {
+        dirty(table, work, node, PAINT);
+    }
+}
+
 /// Most Paints are of a node whose entry keeps its spot (a segment root,
 /// or a base kept at the scale): those read the entry once, and only the
 /// node's painter, its entry and its id live across the body's call, so
