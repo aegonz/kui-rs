@@ -39,6 +39,17 @@
 //!   reading, read by the pacer (the floor, the lead, the reserve). The
 //!   pacer's startup probes run in the warm-up: each measured move is one
 //!   frame.
+//! - `host/pointer_frame_deferring` and `host/paced_frame_deferring`: the
+//!   two frame rows with the UI thread's held wakes on (F-497,
+//!   `kui_types::wake_defer`), as every app with a kui-tokio outbox runs:
+//!   each frame's iteration opens a scope and drops it, and the frame's
+//!   present call returns into a flush. The stub sends nothing, so nothing
+//!   is held: these price the scope itself. The paced stub starts at its
+//!   call, so its hold has no room and the hold's flush is a skipped
+//!   branch. The bar, registered before their first run: each at most 1 %
+//!   over its plain row in the same run. The plain rows run first, with
+//!   the deferral off, and each deferring row switches it off again when
+//!   it ends (the switch is process-wide).
 //!
 //! A refresh runs on this thread from the send to the park: in a window
 //! the send is the main thread's. One measured interval covers every
@@ -53,6 +64,7 @@
 use std::time::Duration;
 
 use kui_host::app::headless::HeadlessLoop;
+use kui_types::wake_defer;
 
 use super::compare::WorkloadRun;
 use super::measure::{Mark, Tally};
@@ -67,11 +79,13 @@ const WARMUP: u64 = 600;
 const FRAMES: u64 = 2_400;
 
 /// The workloads, in report order.
-pub const NAMES: [&str; 4] = [
+pub const NAMES: [&str; 6] = [
     "host/idle_tick",
     "host/pointer_frame",
     "host/paced_idle",
     "host/paced_frame",
+    "host/pointer_frame_deferring",
+    "host/paced_frame_deferring",
 ];
 
 /// Run the workload `name` (one of [`NAMES`]).
@@ -82,11 +96,17 @@ pub const NAMES: [&str; 4] = [
 pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
     let (pointer, paced) = match name {
         "host/idle_tick" => (false, false),
-        "host/pointer_frame" => (true, false),
+        "host/pointer_frame" | "host/pointer_frame_deferring" => (true, false),
         "host/paced_idle" => (false, true),
-        "host/paced_frame" => (true, true),
+        "host/paced_frame" | "host/paced_frame_deferring" => (true, true),
         _ => panic!("no host workload is named {name}"),
     };
+    let deferring = name.ends_with("_deferring");
+    if deferring {
+        wake_defer::enable();
+        wake_defer::set_off(false);
+    }
+    let scopes = wake_defer::counts().scopes;
     let mut headless = if paced {
         HeadlessLoop::paced(PERIOD, GPU)
     } else {
@@ -118,6 +138,19 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
         name.starts_with("host/paced_"),
         "{name} runs the pacer only when it is named paced"
     );
+    // A deferring row that opened no scope would read as no cost and pass;
+    // a plain one that opened any would price the deferral twice.
+    let opened = wake_defer::counts().scopes - scopes;
+    if deferring {
+        wake_defer::set_off(true);
+        assert!(
+            opened >= WARMUP + FRAMES,
+            "{name}: {opened} scopes in {} refreshes",
+            WARMUP + FRAMES
+        );
+    } else {
+        assert_eq!(opened, 0, "{name} runs with the deferral off");
+    }
     let mut tally = Tally::default();
     tally.add(before, after, FRAMES, published);
     tally.into_run(name.to_owned(), advisory)
