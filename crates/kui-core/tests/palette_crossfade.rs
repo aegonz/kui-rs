@@ -560,9 +560,7 @@ fn action_cx_and_many_blocks_with_middle_split_allocate_nothing() {
     let lease = phases.lease();
     assert_eq!(*lease.state(st).unwrap().fired.get(&lease), 3);
 
-    // M10: pin exact `size_of::<Phases>()` (no silent struct growth). P1a
-    // moved the Build stamps into the layout entries, which dropped the
-    // tree's `built` list (24 B).
+    // M10: pin exact `size_of::<Phases>()` (no silent struct growth).
     #[cfg(not(feature = "mutants"))]
     assert_eq!(
         std::mem::size_of::<Phases>(),
