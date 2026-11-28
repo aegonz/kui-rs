@@ -7,18 +7,26 @@
 //! secure for the whole system while any count is held. [`SecureInput`]
 //! holds at most one count and gives it back when it drops, so its owner
 //! cannot leave one behind, whatever order the focus, the key window and
-//! the close come in.
+//! the close come in. A take that fails holds nothing, so it is not given
+//! back either: the count it would give back may be another holder's.
+//!
+//! Carbon's two calls are not thread safe (`CarbonEventsCore.h`): a guard
+//! is made on the main thread only ([`SecureInput::new`] takes its
+//! marker), and it is neither `Send` nor `Sync`, so it is used and dropped
+//! there.
 #![allow(unsafe_code)]
 
 use std::cell::Cell;
+
+use objc2_06::MainThreadMarker;
 
 /// One count of secure event input, held or not. Main thread only (it is
 /// neither `Send` nor `Sync`).
 pub struct SecureInput {
     held: Cell<bool>,
     /// Takes the count (`true`) or gives it back (`false`): Carbon's
-    /// calls, or a test's recorder.
-    calls: fn(bool),
+    /// calls, or a test's recorder. A take answers whether it took one.
+    calls: fn(bool) -> bool,
 }
 
 impl std::fmt::Debug for SecureInput {
@@ -29,15 +37,14 @@ impl std::fmt::Debug for SecureInput {
     }
 }
 
-impl Default for SecureInput {
-    fn default() -> Self {
+impl SecureInput {
+    /// A guard holding nothing, on the main thread.
+    pub const fn new(_mtm: MainThreadMarker) -> Self {
         Self::with_calls(carbon)
     }
-}
 
-impl SecureInput {
     /// A guard that makes `calls` (`test`).
-    const fn with_calls(calls: fn(bool)) -> Self {
+    pub(crate) const fn with_calls(calls: fn(bool) -> bool) -> Self {
         Self {
             held: Cell::new(false),
             calls,
@@ -45,10 +52,11 @@ impl SecureInput {
     }
 
     /// Hold the count when `on`, else give it back: one call only when
-    /// that changes.
+    /// that changes. A take that fails leaves nothing held, and the next
+    /// `hold(true)` tries again.
     pub fn hold(&self, on: bool) {
-        if self.held.replace(on) != on {
-            (self.calls)(on);
+        if self.held.get() != on {
+            self.held.set((self.calls)(on) && on);
         }
     }
 
@@ -70,10 +78,11 @@ unsafe extern "C" {
     fn DisableSecureEventInput() -> i32;
 }
 
-/// Carbon's call for `on`; a failure is logged.
-fn carbon(on: bool) {
-    // SAFETY: HIToolbox's functions, with no arguments; callable on any
-    // thread, here the main one.
+/// Carbon's call for `on`, and whether it succeeded; a failure is logged.
+fn carbon(on: bool) -> bool {
+    // SAFETY: HIToolbox's functions, with no arguments. They are not
+    // thread safe; the guard that calls them was made with the main
+    // thread's marker and cannot leave that thread (module doc).
     let status = unsafe {
         if on {
             EnableSecureEventInput()
@@ -84,6 +93,7 @@ fn carbon(on: bool) {
     if status != 0 {
         tracing::warn!(status, on, "secure event input call failed");
     }
+    status == 0
 }
 
 #[cfg(test)]
@@ -96,8 +106,15 @@ mod tests {
         static CALLS: RefCell<Vec<bool>> = const { RefCell::new(Vec::new()) };
     }
 
-    fn record(on: bool) {
+    fn record(on: bool) -> bool {
         CALLS.with_borrow_mut(|calls| calls.push(on));
+        true
+    }
+
+    /// A take that fails.
+    fn refuse(on: bool) -> bool {
+        CALLS.with_borrow_mut(|calls| calls.push(on));
+        !on
     }
 
     fn calls() -> Vec<bool> {
@@ -125,10 +142,25 @@ mod tests {
         assert_eq!(calls(), [], "a guard that held nothing gives nothing back");
     }
 
-    /// Every order of the text view's events (a password field focused
-    /// and left, the window made key and resigned, the view closed) leaves
-    /// the count balanced: the guard is asked for `password && key`, and
-    /// whatever the order, the calls alternate and end given back.
+    /// A take that fails holds nothing: the guard gives nothing back, not
+    /// even when it drops (the count would be another holder's), and asks
+    /// again at the next take.
+    #[test]
+    fn a_failed_take_holds_nothing() {
+        let guard = SecureInput::with_calls(refuse);
+        guard.hold(true);
+        assert!(!guard.held(), "refused");
+        guard.hold(false);
+        guard.hold(true);
+        drop(guard);
+        assert_eq!(calls(), [true, true], "two takes, nothing given back");
+    }
+
+    /// Whatever its owner asks, in any order (here a password field
+    /// focused and left, the window made key and resigned, the view
+    /// closed), the guard's calls alternate and end given back. The text
+    /// view's own rules are tested with the view
+    /// (`text_view::tests::every_order_of_mode_key_and_shut_holds_secure_input_rightly`).
     #[test]
     fn every_order_of_focus_key_and_close_balances() {
         #[derive(Clone, Copy, Debug)]

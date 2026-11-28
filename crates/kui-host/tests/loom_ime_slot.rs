@@ -5,7 +5,9 @@
 //! happens-before edge, so a buffer written while it is read fails a
 //! model. Its limits (loom's README): `SeqCst` is treated as `AcqRel`, and
 //! load buffering is not explored. The slot uses no `SeqCst` and no fence.
-//! The wake's latch, in the same source, is modelled with the slot.
+//! The wake's latch, in the same source, is modelled with the slot, and
+//! with a second producer behind it: the window's host-call cell
+//! (`src/app/host_calls.rs`), modelled with its own orderings.
 //!
 //! The crate compiles only under `cfg(loom)`. It includes the shipped
 //! source by path, so `cfg(all(test, loom))` holds in it and it takes
@@ -136,5 +138,67 @@ fn a_coalesced_wake_leaves_no_store_untaken() {
         writer.join().expect("writer");
         turn();
         assert_eq!(last, 3, "the last store was not taken");
+    });
+}
+
+/// One latch wakes the main thread for two producers: the slot's store and
+/// the window's host-call cell (the cursor), whose write sets its calls
+/// under its lock and raises its `queued` flag, waking only when the flag
+/// was clear (`HostCallCell::write`). The UI thread stores 1, writes the
+/// cursor, then stores 2; the main thread's woken turn clears the latch,
+/// then makes the owed calls (`take_if_queued`) and takes the snapshot,
+/// as the text view's wake does, twice while the UI thread runs and once
+/// after. Once both are quiet, the cursor was taken once and the last
+/// take is 2.
+#[test]
+fn one_latch_wakes_for_both_producers() {
+    loom::model(|| {
+        let (rx, mut tx) = ime_slot(0_u64);
+        let latch = Arc::new(WakeLatch::default());
+        let signalled = Arc::new(Mutex::new(false));
+        // The cell: its calls under its lock, and its flag (`SeqCst` in
+        // the shipped cell, which loom treats as `AcqRel`).
+        let calls = Arc::new(Mutex::new(None::<u8>));
+        let queued = Arc::new(AtomicBool::new(false));
+        let (arm, signal) = (Arc::clone(&latch), Arc::clone(&signalled));
+        let (cell, flag) = (Arc::clone(&calls), Arc::clone(&queued));
+        let writer = thread::spawn(move || {
+            let wake = || {
+                if arm.arm() {
+                    *signal.lock().unwrap() = true;
+                }
+            };
+            tx.store(1);
+            wake();
+            *cell.lock().unwrap() = Some(7);
+            if !flag.swap(true, Ordering::SeqCst) {
+                wake();
+            }
+            tx.store(2);
+            wake();
+        });
+        let (mut last, mut cursors) = (0, Vec::new());
+        let mut turn = || {
+            let signalled = std::mem::take(&mut *signalled.lock().unwrap());
+            if signalled {
+                latch.woken(|| {
+                    if queued.load(Ordering::SeqCst) {
+                        queued.store(false, Ordering::SeqCst);
+                        if let Some(cursor) = calls.lock().unwrap().take() {
+                            cursors.push(cursor);
+                        }
+                    }
+                    if let Some(k) = rx.take() {
+                        last = k;
+                    }
+                });
+            }
+        };
+        turn();
+        turn();
+        writer.join().expect("writer");
+        turn();
+        assert_eq!(cursors, [7], "the cursor, taken once");
+        assert_eq!(last, 2, "the last store was not taken");
     });
 }

@@ -239,9 +239,10 @@ impl ImeOverlay {
 
     /// The units of `range` that the window around the selection holds,
     /// the held inputs applied, and the range they cover; `None` when the
-    /// range does not meet the window. A substring given is a range answer.
+    /// range does not meet the window, and for a password field, whose held
+    /// inputs are as typed. A substring given is a range answer.
     pub fn substring(&mut self, range: Utf16Range) -> Option<(&[u16], Utf16Range)> {
-        let text = self.snapshot.text.as_ref()?;
+        let text = self.snapshot.text.as_ref().filter(|text| !text.secure)?;
         self.window.clear();
         self.window.extend_from_slice(text.window());
         let mut start = text.window_start;
@@ -372,17 +373,17 @@ pub enum Accessory {
     Bottom,
 }
 
-/// Where the accessory goes for `caret` in a field showing `visible`: by
-/// the caret's centre, across first (a single-line field scrolls across).
+/// Where the accessory goes for `caret` in a field showing `visible`: at
+/// the caret while the two meet, even at an edge only; else on the side
+/// the caret lies past, across first (a single-line field scrolls across).
 fn accessory(caret: Rect, visible: Rect) -> Accessory {
-    let at = caret.center();
-    if at.x < visible.origin.x {
+    if caret.max_x() < visible.origin.x {
         Accessory::Left
-    } else if at.x > visible.max_x() {
+    } else if caret.origin.x > visible.max_x() {
         Accessory::Right
-    } else if at.y < visible.origin.y {
+    } else if caret.max_y() < visible.origin.y {
         Accessory::Top
-    } else if at.y > visible.max_y() {
+    } else if caret.origin.y > visible.max_y() {
         Accessory::Bottom
     } else {
         Accessory::Caret
@@ -770,12 +771,45 @@ mod tests {
             overlay.take(snapshot);
             overlay.accessory()
         };
+        // The field shows x 10 to 110 and y 10 to 30; the caret is 1 by 10.
         assert_eq!(at(50.0, 15.0), Accessory::Caret);
         assert_eq!(at(10.0, 15.0), Accessory::Caret, "at the left edge");
-        assert_eq!(at(2.0, 15.0), Accessory::Left);
-        assert_eq!(at(120.0, 15.0), Accessory::Right);
-        assert_eq!(at(50.0, -20.0), Accessory::Top);
-        assert_eq!(at(50.0, 40.0), Accessory::Bottom);
+        assert_eq!(at(9.0, 15.0), Accessory::Caret, "touching it");
+        assert_eq!(at(8.5, 15.0), Accessory::Left);
+        assert_eq!(at(109.0, 15.0), Accessory::Caret, "at the right edge");
+        assert_eq!(at(110.0, 15.0), Accessory::Caret, "flush past it");
+        assert_eq!(at(110.5, 15.0), Accessory::Right);
+        assert_eq!(at(50.0, 0.0), Accessory::Caret, "touching the top");
+        assert_eq!(at(50.0, -0.5), Accessory::Top);
+        assert_eq!(at(50.0, 30.0), Accessory::Caret, "touching the bottom");
+        assert_eq!(at(50.0, 30.5), Accessory::Bottom);
         assert_eq!(at(2.0, 40.0), Accessory::Left, "across first");
+        assert_eq!(at(120.0, -20.0), Accessory::Right, "across first");
+    }
+
+    /// A password field answers no substring, whatever the view's mode
+    /// says: its window is bullets, but an input in flight is held as
+    /// typed, and a substring would splice it in. The same field not
+    /// secure answers both (the control).
+    #[test]
+    fn a_password_answers_no_substring() {
+        let answers = |secure: bool| {
+            let mut snapshot = field("ab", 2, 0);
+            let text = snapshot.text.as_mut().unwrap();
+            text.secure = secure;
+            let mut overlay = ImeOverlay::new();
+            overlay.take(ImeSnapshot {
+                text: Some(text.hide()),
+                ..snapshot
+            });
+            let quiet = overlay.substring(Utf16Range::new(0, 2)).is_some();
+            overlay.sent(TextEntry::fresh(1), &insert("c"));
+            let held = overlay
+                .substring(Utf16Range::new(0, 3))
+                .map(|(units, _)| String::from_utf16(units).unwrap());
+            (quiet, held)
+        };
+        assert_eq!(answers(true), (false, None));
+        assert_eq!(answers(false), (true, Some("abc".to_owned())));
     }
 }

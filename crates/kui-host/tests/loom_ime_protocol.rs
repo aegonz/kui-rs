@@ -25,7 +25,12 @@
 //! - each snapshot's barrier and `seq` never go back;
 //! - the main thread keeps no marked text for a composition the UI thread
 //!   ended, and, when nothing but its own inputs changed the field since
-//!   its last snapshot, its answers are the field's.
+//!   its last snapshot, its answers are the field's;
+//! - the mode the main thread routes by is, at every take, the one of the
+//!   field the taken snapshot answers for (`Text`, `Password` for a field
+//!   that hides its text, `Disabled` with no text focus), and a password's
+//!   snapshot carries bullets only: the mode rides in its snapshot, never
+//!   ahead of it nor behind it.
 //!
 //! The crate compiles only under `cfg(loom)`, as `loom_ime_slot.rs` does.
 //! From the workspace root:
@@ -48,7 +53,7 @@ use ime_slot::{ImeSlot, ImeSlotTx, ime_slot};
 use kui_host::app::ime_overlay::ImeOverlay;
 use kui_host::input::{ImeReplace, TextInputEvent};
 use kui_types::{
-    EditDirection, EditUnit, ImeEdit, ImePrediction, ImeSnapshot, ImeSnapshotLocal, Rect,
+    EditDirection, EditUnit, ImeEdit, ImeMode, ImePrediction, ImeSnapshot, ImeSnapshotLocal, Rect,
     TextCommand, TextEntry, Utf16Range,
 };
 use loom::sync::{Arc, Mutex};
@@ -113,6 +118,8 @@ enum Fate {
 struct Scenario {
     /// Whether each field takes text; the focus starts on the first.
     fields: &'static [bool],
+    /// The field, taking text, that hides it (a password), if any.
+    password: Option<usize>,
     /// The channel's capacity.
     capacity: usize,
     main: &'static [Step],
@@ -128,9 +135,14 @@ fn units(text: &str) -> u32 {
 }
 
 /// The main thread: the text view's numbering and marked length, its
-/// overlay, and the outbox.
+/// overlay, its mode, and the outbox.
 struct Main {
     overlay: ImeOverlay,
+    /// The mode it routes by: the last snapshot's.
+    mode: ImeMode,
+    /// The mode each owner's field takes, by owner (the field's index
+    /// plus one).
+    modes: Vec<ImeMode>,
     slot: ImeSlot,
     ring: Ring,
     capacity: usize,
@@ -150,9 +162,22 @@ struct Main {
 }
 
 impl Main {
-    fn new(slot: ImeSlot, ring: Ring, capacity: usize) -> Self {
+    fn new(slot: ImeSlot, ring: Ring, capacity: usize, scenario: &Scenario) -> Self {
+        let modes = (0..scenario.fields.len())
+            .map(|i| {
+                if !scenario.fields[i] {
+                    ImeMode::Disabled
+                } else if scenario.password == Some(i) {
+                    ImeMode::Password
+                } else {
+                    ImeMode::Text
+                }
+            })
+            .collect();
         Self {
             overlay: ImeOverlay::new(),
+            mode: ImeMode::Disabled,
+            modes,
             slot,
             ring,
             capacity,
@@ -199,8 +224,29 @@ impl Main {
             if took.discard {
                 self.marked = 0;
             }
+            // The view applies the snapshot's mode as it takes it.
+            self.mode = snapshot.mode();
+            self.check_mode(&snapshot);
         }
         self.flush();
+    }
+
+    /// The mode is the one of the field the snapshot answers for, and a
+    /// password's text left the UI thread as bullets only.
+    fn check_mode(&self, snapshot: &ImeSnapshot) {
+        let owner = usize::try_from(snapshot.owner).expect("small");
+        let wanted = owner
+            .checked_sub(1)
+            .map_or(ImeMode::Disabled, |field| self.modes[field]);
+        assert_eq!(self.mode, wanted, "the mode of {snapshot:?}");
+        if let Some(text) = &snapshot.text {
+            let bullet = |unit: &u16| *unit == ImeSnapshotLocal::BULLET;
+            if self.mode == ImeMode::Password {
+                assert!(text.window().iter().all(bullet), "shown: {snapshot:?}");
+            } else {
+                assert!(!text.window().iter().any(bullet), "hidden: {snapshot:?}");
+            }
+        }
     }
 
     /// Send what waits, oldest first, until the channel is full.
@@ -303,6 +349,8 @@ impl Main {
 struct Field {
     owner: u64,
     text: bool,
+    /// It hides its text: a password.
+    secure: bool,
     state: ImePrediction,
 }
 
@@ -321,12 +369,14 @@ struct Core {
 }
 
 impl Core {
-    fn new(tx: ImeSlotTx, ring: Ring, fields: &[bool]) -> Self {
+    fn new(tx: ImeSlotTx, ring: Ring, fields: &[bool], password: Option<usize>) -> Self {
         let fields = (1_u64..)
             .zip(fields)
-            .map(|(owner, &text)| Field {
+            .enumerate()
+            .map(|(i, (owner, &text))| Field {
                 owner,
                 text,
+                secure: password == Some(i),
                 state: ImePrediction {
                     len: 0,
                     selected: Utf16Range::empty(0),
@@ -356,7 +406,15 @@ impl Core {
             local.selected = field.state.selected;
             local.marked = field.state.marked;
             local.revision = field.state.revision;
-            local
+            // Its text, as one letter per unit, from the start.
+            let shown = usize::try_from(field.state.len)
+                .expect("small")
+                .min(ImeSnapshotLocal::WINDOW);
+            local.window_len = u8::try_from(shown).expect("short");
+            local.window[..shown].fill(u16::from(b'x'));
+            local.secure = field.secure;
+            // kui-core's text query hides a password's answer.
+            local.hide()
         });
         ImeSnapshot {
             text,
@@ -471,9 +529,9 @@ fn run(scenario: &'static Scenario) {
     loom::model(move || {
         let (slot, tx) = ime_slot(ImeSnapshot::NONE);
         let ring: Ring = Arc::new(Mutex::new(VecDeque::new()));
-        let mut core = Core::new(tx, Arc::clone(&ring), scenario.fields);
+        let mut core = Core::new(tx, Arc::clone(&ring), scenario.fields, scenario.password);
         core.publish();
-        let mut main = Main::new(slot, ring, scenario.capacity);
+        let mut main = Main::new(slot, ring, scenario.capacity, scenario);
         let ui = thread::spawn(move || {
             for &step in scenario.ui {
                 match step {
@@ -559,6 +617,7 @@ fn check(scenario: &Scenario, main: &Main, core: &Core) {
 #[test]
 fn a_mark_answers_at_once() {
     run(&Scenario {
+        password: None,
         fields: &[true],
         capacity: 8,
         main: &[
@@ -578,6 +637,7 @@ fn a_mark_answers_at_once() {
 #[test]
 fn an_owner_change_with_inputs_in_flight() {
     run(&Scenario {
+        password: None,
         fields: &[true, true],
         capacity: 8,
         main: &[
@@ -596,6 +656,7 @@ fn an_owner_change_with_inputs_in_flight() {
 #[test]
 fn a_then_b_then_a() {
     run(&Scenario {
+        password: None,
         fields: &[true, true],
         capacity: 8,
         main: &[Step::Mark("a"), Step::Mark("ab"), Step::Insert("ab")],
@@ -609,6 +670,7 @@ fn a_then_b_then_a() {
 #[test]
 fn tab_then_fresh_inserts() {
     run(&Scenario {
+        password: None,
         fields: &[true, true],
         capacity: 8,
         main: &[
@@ -629,6 +691,7 @@ fn tab_then_fresh_inserts() {
 #[test]
 fn a_fresh_composition_racing_the_discard() {
     run(&Scenario {
+        password: None,
         fields: &[true, true],
         capacity: 8,
         main: &[
@@ -648,6 +711,7 @@ fn a_fresh_composition_racing_the_discard() {
 #[test]
 fn a_program_edit_between_inserts() {
     run(&Scenario {
+        password: None,
         fields: &[true],
         capacity: 8,
         main: &[Step::Insert("a"), Step::Accent("á"), Step::Insert("b")],
@@ -660,6 +724,7 @@ fn a_program_edit_between_inserts() {
 #[test]
 fn an_accent_replaces_the_letter_in_flight() {
     run(&Scenario {
+        password: None,
         fields: &[true],
         capacity: 8,
         main: &[Step::Insert("a"), Step::Accent("á"), Step::Accent("à")],
@@ -673,6 +738,7 @@ fn an_accent_replaces_the_letter_in_flight() {
 #[test]
 fn a_command_between_two_mutations() {
     run(&Scenario {
+        password: None,
         fields: &[true],
         capacity: 8,
         main: &[
@@ -691,6 +757,7 @@ fn a_command_between_two_mutations() {
 #[test]
 fn a_focus_with_no_text_drains_the_numbers() {
     run(&Scenario {
+        password: None,
         fields: &[true, false],
         capacity: 8,
         main: &[Step::Insert("a"), Step::Mark("b"), Step::Insert("b")],
@@ -704,6 +771,7 @@ fn a_focus_with_no_text_drains_the_numbers() {
 #[test]
 fn a_partial_drain() {
     run(&Scenario {
+        password: None,
         fields: &[true],
         capacity: 8,
         main: &[
@@ -725,6 +793,7 @@ fn a_partial_drain() {
 #[test]
 fn a_full_ring_keeps_the_order() {
     run(&Scenario {
+        password: None,
         fields: &[true, true],
         capacity: 1,
         main: &[
@@ -743,6 +812,7 @@ fn a_full_ring_keeps_the_order() {
 #[test]
 fn a_tab_behind_a_waiting_input_waits_too() {
     run(&Scenario {
+        password: None,
         fields: &[true, true],
         capacity: 1,
         main: &[
@@ -753,5 +823,22 @@ fn a_tab_behind_a_waiting_input_waits_too() {
         ],
         ui: &[],
         lengths: Some(&[2, 1]),
+    });
+}
+
+/// The focus goes from a text field to a password field, then to a node
+/// that takes no text, while the main thread types and takes snapshots:
+/// whichever snapshot each take finds, the mode it routes by is that
+/// snapshot's field's, and the password's text never leaves the UI thread
+/// (the mode ordered with its snapshot).
+#[test]
+fn the_mode_rides_with_its_snapshot() {
+    run(&Scenario {
+        fields: &[true, true, false],
+        password: Some(1),
+        capacity: 8,
+        main: &[Step::Insert("a"), Step::Mark("b"), Step::Sync],
+        ui: &[Ui::Focus(1), Ui::Dispatch, Ui::Focus(2)],
+        lengths: None,
     });
 }

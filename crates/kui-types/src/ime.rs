@@ -60,6 +60,11 @@ pub struct ImeSnapshotLocal {
     /// The field hides its text (a password): the host takes its keys in
     /// [`ImeMode::Password`], and the core replaces the window's units
     /// with bullets before the answer leaves the UI thread ([`Self::hide`]).
+    /// The field reports the advances of what it draws (its bullets), so
+    /// the hidden characters' widths stay on the UI thread too. The mode
+    /// rides on the answer: a secure field that answers nothing at some
+    /// moment is [`ImeMode::Text`] for that snapshot (every input source,
+    /// no secure input), so it answers whenever it has the focus.
     pub secure: bool,
 }
 
@@ -322,6 +327,7 @@ impl ImePrediction {
 /// How the host routes the window's keys: whether the focused node takes
 /// text, and how ([`ImeSnapshot::mode`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum ImeMode {
     /// The focus takes no text: each key goes to the window whole, with
     /// its text, and the text system is off, so the Character Viewer and
@@ -378,7 +384,7 @@ impl ImeSnapshot {
     pub fn mode(&self) -> ImeMode {
         if self.owner == 0 {
             ImeMode::Disabled
-        } else if self.text.is_some_and(|text| text.secure) {
+        } else if self.text.as_ref().is_some_and(|text| text.secure) {
             ImeMode::Password
         } else {
             ImeMode::Text

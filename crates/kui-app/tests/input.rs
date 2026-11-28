@@ -1233,37 +1233,59 @@ fn a_steady_move_frame_allocates_nothing() {
     );
 }
 
-/// A cursor change wakes the main thread with no allocation: the window's
-/// cell signals the text view's wake source (an atomic latch and a run-loop
-/// source), as the runner's sink does once the view is installed. winit's
+/// A cursor change wakes the main thread with no allocation on either
+/// side: the window's cell signals a wake source (an atomic latch and a
+/// run-loop source) through a sink like the runner's once the text view is
+/// installed, and the source's callback takes the calls, as the view's
+/// does. The run loop turns after each write, outside the counted spans,
+/// and its callback clears the latch, so every write signals. winit's
 /// proxy, which it replaces, sends on a channel that allocates a block
 /// every few dozen sends: the control below counts those.
 #[cfg(target_os = "macos")]
 #[test]
 fn a_cursor_change_wakes_the_main_thread_without_allocating() {
+    use std::cell::{Cell, OnceCell};
+    use std::rc::Rc;
+
     use kui_counters::alloc::Snapshot;
     use kui_host::app::host_calls::{HostCallSink, HostCalls};
     use kui_host::window::main_wake::MainWakeSource;
+    use objc2_core_foundation_03::{CFRunLoop, kCFRunLoopDefaultMode};
 
-    /// The runner's sink once its view is installed.
+    /// The runner's sink once its view is installed: the view's wake.
     struct ViewSink(Arc<dyn ImeWake>);
     impl HostCallSink for ViewSink {
         fn queue(&self, _id: WindowId) {
             self.0.wake();
         }
     }
-    let source = MainWakeSource::new(|| {});
-    let cell = HostCallCell::new(WindowId::next(), Arc::new(ViewSink(source.wake())));
+    // The callback's takes and their allocations.
+    let taken = Rc::new(Cell::new((0_u32, 0_u64)));
+    let cell: Rc<OnceCell<Arc<HostCallCell>>> = Rc::default();
+    let (seen, held) = (Rc::clone(&taken), Rc::clone(&cell));
+    let source = MainWakeSource::new(move || {
+        let before = Snapshot::now();
+        let calls = held.get().expect("made").take();
+        let allocs = Snapshot::now().since(before).allocs();
+        std::hint::black_box(calls);
+        let (takes, total) = seen.get();
+        seen.set((takes + 1, total + allocs));
+    });
+    let sink = Arc::new(ViewSink(source.wake()));
+    let cell = Arc::clone(cell.get_or_init(|| Arc::new(HostCallCell::new(WindowId::next(), sink))));
     let icons = [Icon::Text, Icon::Pointer];
     let write = |i: usize| {
         cell.write(HostCalls {
             cursor: Some(icons[i % 2]),
             ..HostCalls::default()
         });
-        // The main thread's take, which re-arms the wake.
-        cell.take()
     };
+    // The main thread's turn: runs the source's callback once.
+    // SAFETY: CoreFoundation's constant, set before any code runs.
+    let turn = || CFRunLoop::run_in_mode(unsafe { kCFRunLoopDefaultMode }, 0.0, true);
     write(0);
+    turn();
+    assert_eq!(taken.get().0, 1, "the turn ran the take");
     let before = Snapshot::now();
     drop(std::hint::black_box(Box::new(0_u64)));
     assert_eq!(
@@ -1271,15 +1293,19 @@ fn a_cursor_change_wakes_the_main_thread_without_allocating() {
         1,
         "the counter counts"
     );
-    let before = Snapshot::now();
-    for i in 0..1_000 {
-        std::hint::black_box(write(i));
+    let mut writes = 0;
+    for i in 1..=1_000 {
+        let before = Snapshot::now();
+        write(i);
+        writes += Snapshot::now().since(before).allocs();
+        turn();
     }
     assert_eq!(
-        Snapshot::now().since(before).allocs(),
-        0,
-        "a thousand wakes"
+        (writes, taken.get()),
+        (0, (1_001, 0)),
+        "a thousand writes, each signalled and taken"
     );
+    drop(source);
     // The control: the proxy's channel send, a thousand times.
     let (tx, rx) = std::sync::mpsc::channel::<u8>();
     let before = Snapshot::now();
