@@ -18,6 +18,8 @@
 //!   [`Cue::App0`] watcher).
 //! - **Ambients**: a drift and a pulse key, mounted only while `Run
 //!   ambients` is on, so the window opens idle.
+//! - **Theme**: the five palettes (a cross-fade) and a still feel.
+//! - **Motion mode**: `Full`, `Calm` and `Off` ([`Themes::set_motion`]).
 //!
 //! `kui-proofs` may not depend on the `kui` facade, so this is written
 //! against kui-app, kui-core and kui-widgets directly.
@@ -26,7 +28,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use kui_app::{SetupCx, WindowOptions};
-use kui_core::anim::{Activity, Curve, SpringConfig};
+use kui_core::anim::{Activity, Curve, MotionMode, SpringConfig};
 use kui_core::cells::Local;
 use kui_core::input::{Event, Handled};
 use kui_core::layout::{Cross, EdgeInsets, Flex, Size, SizedBox};
@@ -38,12 +40,12 @@ use kui_core::phase::{
 };
 use kui_records::{KindId, RowIndex, RowKind, RowLocal};
 use kui_text::{FontLibrary, StyleId, TextStyle};
-use kui_theme_rubber::THEME;
-use kui_theme_trough::CERAMIC_FIELD;
+use kui_theme_rubber::{RUBBER, THEME};
+use kui_theme_trough::{CERAMIC_FIELD, CLOUD, CYAN, GLACIER, PLUM};
 use kui_widgets::{
     Ambient, AmbientKind, Anchor, Blend, Button, Click, Component, Cue, EffectRecipe, EffectSet,
-    Emitter, Finish, Label, Root, SchemeId, Sprite, State, States, Surface, Themes, Toggle, Token,
-    Ui, Widget, WidgetProps,
+    Emitter, Feel, FeelId, Finish, Label, OnToggle, PaletteId, Root, SchemeId, Sprite, State,
+    States, Surface, Themes, Toggle, Token, Ui, Widget, WidgetProps,
 };
 
 use crate::showcase::{CLEAR_SLOT, follow_system};
@@ -509,6 +511,10 @@ const _: () = assert!(DRIFT_FX.fits());
 static PULSE_FX: EffectSet = EffectSet::NONE.ambient(&PULSE);
 const _: () = assert!(PULSE_FX.fits());
 
+/// Soft Rubber, still: chassis transitions, cue effects and ambients off.
+static STILL: Feel = RUBBER.derive("Gallery Still").still();
+const _: () = assert!(STILL.fits());
+
 // ---------------------------------------------------------------------------
 // State and catalog
 // ---------------------------------------------------------------------------
@@ -522,6 +528,9 @@ kui_core::state! {
         pub ambients: Local<bool>,
         /// `Fire`'s count, which the watcher plays [`Cue::App0`] on.
         pub fired: Local<u32>,
+        /// The app's motion mode (the window runs the stricter of it and
+        /// the OS cap).
+        pub motion: Local<MotionMode>,
     }
 }
 
@@ -542,7 +551,27 @@ fn bump_fired(state: &mut GalleryState, marks: &mut Marks) {
     state.fired.edit(marks, |n| *n = n.wrapping_add(1));
 }
 
-/// The gallery's registered schemes and state.
+/// A motion key's toggle: the window's mode through [`Themes::set_motion`],
+/// and the app's choice kept for the keys to show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SetMotion {
+    /// The window's themes.
+    pub themes: Themes,
+    /// Where the app's choice is kept.
+    pub state: StateId<GalleryState>,
+    /// The mode the key picks.
+    pub mode: MotionMode,
+}
+
+impl OnToggle for SetMotion {
+    fn toggle(&self, lease: &mut Lease<'_>) {
+        self.themes.set_motion(lease, self.mode);
+        let mode = self.mode;
+        let _ = lease.update(self.state, |state, marks| state.motion.set(marks, mode));
+    }
+}
+
+/// The gallery's registered schemes, feels, palettes and state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Catalog {
     /// The window's themes.
@@ -551,6 +580,12 @@ pub struct Catalog {
     pub dark: SchemeId,
     /// Ceramic Field: the light scheme the OS follows.
     pub light: SchemeId,
+    /// Soft Rubber, the theme's own.
+    pub rubber: FeelId,
+    /// Soft Rubber, still ([`Feel::still`]).
+    pub still: FeelId,
+    /// Persimmon (the theme's own), Glacier, Plum, Cloud and Cyan.
+    pub palettes: [PaletteId; 5],
     /// What the keys change.
     pub state: StateId<GalleryState>,
 }
@@ -560,15 +595,27 @@ impl Catalog {
     pub fn install(lease: &mut Lease<'_>) -> Self {
         let themes = THEME.install(lease);
         let light = themes.add_scheme(lease, CERAMIC_FIELD);
+        let still = themes.add_feel(lease, &STILL);
+        let palettes = [
+            PaletteId::INSTALLED,
+            themes.add_palette(lease, GLACIER),
+            themes.add_palette(lease, PLUM),
+            themes.add_palette(lease, CLOUD),
+            themes.add_palette(lease, CYAN),
+        ];
         let state = lease.insert_state(|cx| GalleryState {
             toggled: cx.local(false),
             ambients: cx.local(false),
             fired: cx.local(0),
+            motion: cx.local(MotionMode::Full),
         });
         Self {
             themes,
             dark: SchemeId::INSTALLED,
             light,
+            rubber: FeelId::INSTALLED,
+            still,
+            palettes,
             state,
         }
     }
@@ -661,11 +708,16 @@ impl Component for Gallery {
                         ui.key(1).add(CurvesPanel);
                         ui.key(2).add(SpringsPanel);
                         ui.key(3).add(FollowPanel);
+                        ui.key(4).add(ThemePanel { catalog: c });
                     });
                     ui.key(2).flex(1).column(column, |ui| {
                         ui.key(5).add(ControlsPanel { state: c.state });
                         ui.key(6).add(EffectsPanel { state: c.state });
                         ui.key(7).add(AmbientsPanel { state: c.state });
+                        ui.key(8).add(MotionPanel {
+                            themes: c.themes,
+                            state: c.state,
+                        });
                     });
                 });
             });
@@ -900,6 +952,97 @@ impl Component for AmbientsPanel {
                             ui.add(Button::labeled("Drift", LABEL, ()).fx_also(&DRIFT_FX));
                             ui.add(Button::labeled("Pulse", LABEL, ()).fx_also(&PULSE_FX));
                         });
+                    }
+                });
+            },
+        );
+    }
+}
+
+/// The palettes' names, in [`Catalog::palettes`]' order.
+const PALETTES: [&str; 5] = ["Persimmon", "Glacier", "Plum", "Cloud", "Cyan"];
+
+/// Theme: palette cross-fades and the still feel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ThemePanel {
+    catalog: Catalog,
+}
+
+impl Component for ThemePanel {
+    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        let c = self.catalog;
+        let t = c.themes;
+        panel(
+            ui,
+            "Theme",
+            &[
+                "A palette key cross-fades the window's palette (Themes::SCHEME_FADE).",
+                "Still feel: the keys' eases flip at once, every cue effect (the feel's \
+                 and each key's own) is skipped,",
+                "and ambients rest; the lanes, the springs and the palette fade still \
+                 move. Rubber switches back.",
+            ],
+            |ui| {
+                keys(ui, 0, |ui| {
+                    for (key, (palette, name)) in
+                        (0_u64..).zip(c.palettes.into_iter().zip(PALETTES))
+                    {
+                        ui.key(key)
+                            .add(Button::labeled(name, LABEL, t.palette_action(palette)));
+                    }
+                });
+                keys(ui, 1, |ui| {
+                    ui.add(Button::labeled("Still feel", LABEL, t.feel_action(c.still)));
+                    ui.add(Button::labeled("Rubber", LABEL, t.feel_action(c.rubber)));
+                });
+            },
+        );
+    }
+}
+
+/// The motion modes' keys, in order.
+const MODES: [(MotionMode, &str); 3] = [
+    (MotionMode::Full, "Full"),
+    (MotionMode::Calm, "Calm"),
+    (MotionMode::Off, "Off"),
+];
+
+/// Motion mode: the window's [`MotionMode`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MotionPanel {
+    themes: Themes,
+    state: StateId<GalleryState>,
+}
+
+impl Component for MotionPanel {
+    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        let app = *rd.local(&rd.state(self.state).motion);
+        let (themes, state) = (self.themes, self.state);
+        panel(
+            ui,
+            "Motion mode (Themes::set_motion)",
+            &[
+                "Full plays everything. Calm plays eases, springs, fades and cue effects, \
+                 and rests ambients.",
+                "Off snaps every one-shot to its end at once, and skips cue effects and \
+                 ambients.",
+                "macOS Reduce Motion caps the window at Off whatever the app picks: the \
+                 stricter mode wins.",
+                "The checked key is the app's own pick.",
+            ],
+            |ui| {
+                keys(ui, 0, |ui| {
+                    for (key, (mode, name)) in (0_u64..).zip(MODES) {
+                        ui.key(key).add(Toggle::labeled(
+                            app == mode,
+                            name,
+                            LABEL,
+                            SetMotion {
+                                themes,
+                                state,
+                                mode,
+                            },
+                        ));
                     }
                 });
             },
