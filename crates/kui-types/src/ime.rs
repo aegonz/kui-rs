@@ -508,6 +508,7 @@ mod tests {
         );
         assert_eq!(ImeSnapshot::default(), ImeSnapshot::NONE);
     }
+
     /// The mode follows the snapshot: no owner routes nothing through the
     /// text system, an owner does, with or without an answer, and an owner
     /// whose answer is secure takes a password.

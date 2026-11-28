@@ -101,7 +101,9 @@
 //! **The input context** is the view's one `NSTextInputContext`, answered
 //! from `inputContext` only while the mode is not `Disabled`, so the
 //! Character Viewer and dictation do not target a chart or a button. The
-//! view activates it when the mode turns on in a key window, and when the
+//! view activates it when the mode turns on in a key window whose first
+//! responder it is (read after the change's other calls, as secure input's
+//! hold is: a run-loop turn in them may move the key window), and when the
 //! mode goes `Disabled`, or from `Text` to `Password` or back, it discards
 //! any marked text and deactivates it (then activates it again for the
 //! other kind of text, so the input source follows the new limits). A
@@ -124,25 +126,24 @@
 //! coordinates, and the accessory's placement, at the edge of the visible
 //! part on the caret's side when the caret is scrolled out of view.
 //!
-//! **Answers** come from the UI thread's snapshot of the focused field
-//! with the inputs this view sent since applied
-//! ([`crate::app::ime_overlay`]): the selected and marked ranges, a
-//! substring of the 64 units around the selection (none outside them),
-//! made straight from its UTF-16 units and carrying the field's font
-//! (whose attributes the view keeps per size), the first rect of a range (the caret's
-//! while inputs are in flight), and the character under a point. With no
-//! field answered yet, the marked range is the marked text as AppKit set
-//! it, and the rest is empty. The view takes a newer snapshot
-//! ([`TextView::sync`]) at each main-loop turn, when the UI thread wakes
-//! it ([`TextView::ime_wake`]), before a key-down, a mouse down it offers
-//! the input context, and Cmd-period, and after the input context hands
-//! back an event, never inside a text callback or while the input context
-//! has an event: a snapshot whose barrier ended the view's composition
-//! discards the marked text, any newer one invalidates the characters'
-//! rects, and one whose mode differs applies it. The same wake makes the
-//! window's owed host calls, the cursor's ([`TextHost::make_calls`]): the
-//! UI thread reaches the main thread through it, with no allocation, for
-//! both.
+//! **Answers** come from the UI thread's snapshot of the focused field with
+//! the inputs this view sent since applied ([`crate::app::ime_overlay`]):
+//! the selected and marked ranges, a substring of the 64 units around the
+//! selection (none outside them), made straight from its UTF-16 units and
+//! carrying the field's font (whose attributes the view keeps per size),
+//! the first rect of a range (the caret's while inputs are in flight), and
+//! the character under a point. With no field answered yet, the marked
+//! range is the marked text as AppKit set it, and the rest is empty. The
+//! view takes a newer snapshot ([`TextView::sync`]) at each main-loop turn,
+//! when the UI thread wakes it ([`TextView::ime_wake`]), before a key-down,
+//! a mouse down it offers the input context, and Cmd-period, and after the
+//! input context hands back an event, never inside a text callback or while
+//! the input context has an event: a snapshot whose barrier ended the
+//! view's composition discards the marked text, any newer one invalidates
+//! the characters' rects, and one whose mode differs applies it. The same
+//! wake makes the window's owed host calls, the cursor's and the
+//! background's ([`TextHost::make_calls`]): the UI thread reaches the main
+//! thread through it, with no allocation, for the snapshot and the calls.
 //!
 //! **Stamps.** A text input raised inside the view's own `keyDown:` gets
 //! the key's OS time; one raised outside (the Character Viewer,
@@ -209,8 +210,9 @@ pub type TextViewRef = Retained<TextView>;
 /// What the text view needs from the app that owns its window. Main thread
 /// only.
 pub trait TextHost {
-    /// Make the window's owed host calls (the cursor's), as the host does
-    /// at each turn, and send on the events its outbox holds.
+    /// Make the window's owed host calls (the cursor's and the
+    /// background's), as the host does at each turn, and send on the
+    /// events its outbox holds.
     fn make_calls(&self);
     /// Number `input` and send it down the window's channel: stamped with
     /// the key's OS time when it was raised inside the view's own
@@ -892,7 +894,7 @@ define_class!(
         /// A password while the mode is `Password`, else none.
         #[unsafe(method_id(contentType))]
         fn content_type(&self) -> Option<Retained<NSTextContentType>> {
-            (self.ivars().mode.get() == ImeMode::Password).then(|| {
+            (self.mode_in_force() == ImeMode::Password).then(|| {
                 // SAFETY: AppKit's constant, a static string.
                 unsafe { NSTextContentTypePassword }.retain()
             })
@@ -993,21 +995,18 @@ impl TextView {
     /// composition, so the field ended its own. Called from [`Self::sync`]
     /// only, never while the input context has an event, so never inside a
     /// text callback; the overlay already answers from the snapshot, so
-    /// queries the activation makes answer for the new owner. A shut that
-    /// comes during its AppKit calls holds nothing and activates nothing.
+    /// queries the activation makes answer for the new owner. A run-loop
+    /// turn inside its AppKit calls may shut the view or move the window's
+    /// key status, so it reads both after them: a shut that comes then
+    /// holds nothing and activates nothing, and a window that resigned key
+    /// then holds no secure input.
     fn apply_mode(&self, mode: ImeMode, ended: bool) -> bool {
         let mode = in_force(mode, self.ivars().shut.get());
         let was = self.ivars().mode.replace(mode);
         let Some(context) = self.ivars().context.get() else {
             return was != mode;
         };
-        let Some(steps) = mode_steps(was, mode, || {
-            let window = self.window();
-            let key = window.as_ref().is_some_and(|window| window.isKeyWindow());
-            let first = window
-                .is_some_and(|window| first_responder(&window) == Some(address((**self).as_ref())));
-            (key, first)
-        }) else {
+        let Some(steps) = mode_steps(was, mode) else {
             return false;
         };
         if steps.leave {
@@ -1016,7 +1015,7 @@ impl TextView {
                 context.discardMarkedText();
             }
             self.ivars().overlay.borrow_mut().discarded();
-            if marked && steps.tell && !ended {
+            if tells(steps, marked, ended) {
                 self.send(
                     cancelled(),
                     TextFrom {
@@ -1030,12 +1029,22 @@ impl TextView {
         if let Some(roman) = steps.roman {
             context.setAllowedInputSourceLocales(roman.then(roman_locales).as_deref());
         }
-        let shut = self.ivars().shut.get();
-        self.ivars().secure.hold(steps.secure && !shut);
-        if steps.activate && !shut {
+        let mode = in_force(mode, self.ivars().shut.get());
+        let (key, first) = self.key_and_first();
+        self.ivars().secure.hold(secure_wanted(mode, key));
+        if activates(mode, key, first) {
             context.activate();
         }
         true
+    }
+
+    /// Whether the window is key, and the view its first responder.
+    fn key_and_first(&self) -> (bool, bool) {
+        let window = self.window();
+        let key = window.as_ref().is_some_and(|window| window.isKeyWindow());
+        let first = window
+            .is_some_and(|window| first_responder(&window) == Some(address((**self).as_ref())));
+        (key, first)
     }
 
     /// The window became key, or resigned key: secure event input follows
@@ -1044,8 +1053,9 @@ impl TextView {
     /// first responder back if winit's view or the window holds it, and
     /// checks that its Metal layer is still on top.
     pub fn focus_changed(&self, focused: bool) {
-        let mode = in_force(self.ivars().mode.get(), self.ivars().shut.get());
-        self.ivars().secure.hold(secure_wanted(mode, focused));
+        self.ivars()
+            .secure
+            .hold(secure_wanted(self.mode_in_force(), focused));
         if focused {
             if self.reclaim() {
                 tracing::debug!("the text view takes first responder back");
@@ -1071,9 +1081,16 @@ impl TextView {
 
     /// The input context, while the mode is not `Disabled`.
     fn text_context(&self) -> Option<&Retained<NSTextInputContext>> {
-        (self.ivars().mode.get() != ImeMode::Disabled)
+        (self.mode_in_force() != ImeMode::Disabled)
             .then(|| self.ivars().context.get())
             .flatten()
+    }
+
+    /// The mode applied, or `Disabled` once shut: a shut that waits for
+    /// the input context's event, or for the take in progress, already
+    /// turns the context and the content type off ([`Self::shut`]).
+    fn mode_in_force(&self) -> ImeMode {
+        in_force(self.ivars().mode.get(), self.ivars().shut.get())
     }
 
     /// Forward a key-down to winit, which reports it: its key-up goes too.
@@ -1273,9 +1290,10 @@ impl TextView {
         answer
     }
 
-    /// Take first responder on the next main-loop turn, once.
+    /// Take first responder on the next main-loop turn, once; a shut view
+    /// takes it no more.
     fn reclaim_later(&self) {
-        if self.ivars().reclaiming.replace(true) {
+        if self.ivars().shut.get() || self.ivars().reclaiming.replace(true) {
             return;
         }
         // SAFETY: NSObject's method from NSRunLoop.h, with its signature;
@@ -1292,8 +1310,11 @@ impl TextView {
 
     /// Take first responder now if winit's view or the window holds it,
     /// and activate the input context in a key window while the mode is
-    /// not `Disabled`; whether it took it.
+    /// not `Disabled`; whether it took it. A shut view takes nothing.
     fn reclaim(&self) -> bool {
+        if self.ivars().shut.get() {
+            return false;
+        }
         let Some(window) = self.window() else {
             return false;
         };
@@ -1534,46 +1555,50 @@ fn secure_wanted(mode: ImeMode, key: bool) -> bool {
     mode == ImeMode::Password && key
 }
 
-/// What the view does as its mode changes ([`mode_steps`]), in this order.
+/// What the view does first as its mode changes ([`mode_steps`]), in this
+/// order; then it holds secure event input ([`secure_wanted`]) and
+/// activates the input context ([`activates`]) by the window as it is
+/// after these steps' AppKit calls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ModeSteps {
     /// The mode was on: discard any marked text, end the overlay's
     /// composition and deactivate the input context.
     leave: bool,
     /// And it stays on, perhaps for the same field: a discarded composition
-    /// is sent as an empty one, so the field ends its own.
+    /// is sent as an empty one, so the field ends its own ([`tells`]).
     tell: bool,
     /// Limit the input sources to the Roman ones (`Some(true)`), or lift
     /// the limit (`Some(false)`).
     roman: Option<bool>,
-    /// Hold secure event input ([`secure_wanted`]).
-    secure: bool,
-    /// Activate the input context: the mode is on, the window key and the
-    /// view first responder.
-    activate: bool,
 }
 
 /// The steps from mode `was` to `mode` (both in force), None when it did
-/// not change; `window` says whether the window is key and the view its
-/// first responder, and is asked only on a change.
-fn mode_steps(
-    was: ImeMode,
-    mode: ImeMode,
-    window: impl FnOnce() -> (bool, bool),
-) -> Option<ModeSteps> {
+/// not change.
+fn mode_steps(was: ImeMode, mode: ImeMode) -> Option<ModeSteps> {
     if was == mode {
         return None;
     }
-    let (key, first) = window();
     let (on, was_on) = (mode != ImeMode::Disabled, was != ImeMode::Disabled);
     let password = mode == ImeMode::Password;
     Some(ModeSteps {
         leave: was_on,
         tell: was_on && on,
         roman: (password != (was == ImeMode::Password)).then_some(password),
-        secure: secure_wanted(mode, key),
-        activate: on && key && first,
     })
+}
+
+/// Whether the view tells the field its composition ended as the mode
+/// changes by `steps`: the view held marked text (`marked`), the mode
+/// stays on, and the snapshot's barrier did not end the composition
+/// already (`ended`: then the field ended its own).
+const fn tells(steps: ModeSteps, marked: bool, ended: bool) -> bool {
+    marked && steps.tell && !ended
+}
+
+/// Whether the view activates the input context for `mode` (one in force):
+/// it is on, the window is key and the view its first responder.
+fn activates(mode: ImeMode, key: bool, first: bool) -> bool {
+    mode != ImeMode::Disabled && key && first
 }
 
 /// The input sources a password field allows: the Roman ones, as AppKit's
@@ -1925,6 +1950,7 @@ mod tests {
         assert_eq!(button_bit(32), 0);
         assert_eq!(button_bit(-1), 0);
     }
+
     /// The substring's attributes are made once per font size: the same
     /// size gets the same dictionary back, a new size a new one.
     #[test]
@@ -1954,38 +1980,64 @@ mod tests {
         assert_eq!(placement(Accessory::Bottom), P::OffscreenBottom);
     }
 
-    /// Each change of mode takes its own steps, whatever the window; no
-    /// change takes none and asks nothing of the window.
+    /// Each change of mode takes its own steps; no change takes none.
     #[test]
     fn each_mode_change_takes_its_steps() {
         use ImeMode::{Disabled, Password, Text};
-        // (was, mode, leave, tell, roman, secure in a key window, activate
-        // in a key window with the view first responder)
+        // (was, mode, leave, tell, roman)
         let changes = [
-            (Disabled, Text, false, false, None, false, true),
-            (Disabled, Password, false, false, Some(true), true, true),
-            (Text, Disabled, true, false, None, false, false),
-            (Text, Password, true, true, Some(true), true, true),
-            (Password, Disabled, true, false, Some(false), false, false),
-            (Password, Text, true, true, Some(false), false, true),
+            (Disabled, Text, false, false, None),
+            (Disabled, Password, false, false, Some(true)),
+            (Text, Disabled, true, false, None),
+            (Text, Password, true, true, Some(true)),
+            (Password, Disabled, true, false, Some(false)),
+            (Password, Text, true, true, Some(false)),
         ];
-        for (was, mode, leave, tell, roman, secure, activate) in changes {
-            for (key, first) in [(true, true), (true, false), (false, true), (false, false)] {
-                assert_eq!(
-                    mode_steps(was, mode, || (key, first)),
-                    Some(ModeSteps {
-                        leave,
-                        tell,
-                        roman,
-                        secure: secure && key,
-                        activate: activate && key && first,
-                    }),
-                    "{was:?} to {mode:?}, key {key}, first {first}"
-                );
-            }
+        for (was, mode, leave, tell, roman) in changes {
+            assert_eq!(
+                mode_steps(was, mode),
+                Some(ModeSteps { leave, tell, roman }),
+                "{was:?} to {mode:?}"
+            );
         }
         for mode in [Disabled, Text, Password] {
-            assert_eq!(mode_steps(mode, mode, || unreachable!("asked")), None);
+            assert_eq!(mode_steps(mode, mode), None);
+        }
+    }
+
+    /// The field is told its composition ended only when the view held
+    /// marked text, the mode stays on and the snapshot's barrier did not
+    /// end the composition already; the input context is activated only
+    /// for a mode that is on, in the key window, with the view its first
+    /// responder.
+    #[test]
+    fn the_field_is_told_and_the_context_activated_only_when_due() {
+        use ImeMode::{Disabled, Password, Text};
+        let stays_on = mode_steps(Text, Password).unwrap();
+        let turns_off = mode_steps(Password, Disabled).unwrap();
+        // (steps, marked, ended, told)
+        let tellings = [
+            (stays_on, true, false, true),
+            (stays_on, true, true, false),
+            (stays_on, false, false, false),
+            (turns_off, true, false, false),
+        ];
+        for (steps, marked, ended, told) in tellings {
+            assert_eq!(
+                tells(steps, marked, ended),
+                told,
+                "{steps:?}, marked {marked}, ended {ended}"
+            );
+        }
+        for mode in [Disabled, Text, Password] {
+            for (key, first) in [(true, true), (true, false), (false, true), (false, false)] {
+                let due = matches!((mode, key, first), (Text | Password, true, true));
+                assert_eq!(
+                    activates(mode, key, first),
+                    due,
+                    "{mode:?}, key {key}, first {first}"
+                );
+            }
         }
     }
 
@@ -2000,11 +2052,14 @@ mod tests {
 
     /// Every order of the view's events (a snapshot's mode, the window
     /// made key or resigned, the view shut outside or inside the input
-    /// context's event, and that event's return) holds secure event input
-    /// exactly while a password field has a key window and the view is not
-    /// shut, through the rules `sync`, `focus_changed`, `shut` and
-    /// `handle` apply ([`mode_steps`], [`secure_wanted`], [`in_force`]),
-    /// and leaves the count balanced.
+    /// context's event, and that event's return; and a mode whose AppKit
+    /// calls run a turn in which the window's key status moves, or the view
+    /// is shut) holds secure event input exactly while a password field has
+    /// a key window and the view is not shut, through the rules `sync`,
+    /// `focus_changed`, `shut` and `handle` apply ([`mode_steps`],
+    /// [`secure_wanted`], [`in_force`]: a mode change stores the mode
+    /// first and holds by the mode in force and the key window after its
+    /// calls, as `apply_mode` does), and leaves the count balanced.
     #[test]
     fn every_order_of_mode_key_and_shut_holds_secure_input_rightly() {
         use ImeMode::{Disabled, Password, Text};
@@ -2012,8 +2067,14 @@ mod tests {
         enum Step {
             Mode(ImeMode),
             Key(bool),
-            Shut { handling: bool },
+            Shut {
+                handling: bool,
+            },
             Return,
+            /// A mode whose AppKit calls see the window made key or resigned.
+            ModeAcrossKey(ImeMode, bool),
+            /// A mode whose AppKit calls see the view shut.
+            ModeAcrossShut(ImeMode),
         }
         let steps = [
             Step::Mode(Disabled),
@@ -2024,17 +2085,49 @@ mod tests {
             Step::Shut { handling: false },
             Step::Shut { handling: true },
             Step::Return,
+            Step::ModeAcrossKey(Disabled, true),
+            Step::ModeAcrossKey(Text, true),
+            Step::ModeAcrossKey(Password, true),
+            Step::ModeAcrossKey(Disabled, false),
+            Step::ModeAcrossKey(Text, false),
+            Step::ModeAcrossKey(Password, false),
+            Step::ModeAcrossShut(Disabled),
+            Step::ModeAcrossShut(Text),
+            Step::ModeAcrossShut(Password),
         ];
         for start in [false, true] {
             for n in 0..steps.len().pow(4) {
                 let guard = SecureInput::with_calls(record_secure);
                 let (mut mode, mut key, mut shut) = (Disabled, start, false);
-                let apply = |mode: &mut ImeMode, key: bool, shut: bool, wanted: ImeMode| {
-                    let wanted = in_force(wanted, shut);
-                    if let Some(steps) = mode_steps(*mode, wanted, || (key, true)) {
-                        guard.hold(steps.secure);
-                    }
+                // `apply_mode`: the mode stored, then its calls (`during`,
+                // which may move the key window or shut the view, and runs
+                // `focus_changed`'s or `shut`'s own hold), then the hold by
+                // the mode in force and the key window as they are after;
+                // whether it changed (with no change it makes no call).
+                let apply = |mode: &mut ImeMode,
+                             key: &mut bool,
+                             shut: &mut bool,
+                             wanted: ImeMode,
+                             during: Option<Step>| {
+                    let wanted = in_force(wanted, *shut);
+                    let changed = mode_steps(*mode, wanted).is_some();
                     *mode = wanted;
+                    if !changed {
+                        return false;
+                    }
+                    match during {
+                        Some(Step::Key(on)) => {
+                            *key = on;
+                            guard.hold(secure_wanted(in_force(*mode, *shut), *key));
+                        }
+                        Some(Step::Shut { .. }) => {
+                            *shut = true;
+                            guard.hold(false);
+                        }
+                        _ => {}
+                    }
+                    guard.hold(secure_wanted(in_force(*mode, *shut), *key));
+                    true
                 };
                 let mut order = Vec::new();
                 let mut rest = n;
@@ -2043,7 +2136,9 @@ mod tests {
                     rest /= steps.len();
                     order.push(step);
                     match step {
-                        Step::Mode(wanted) => apply(&mut mode, key, shut, wanted),
+                        Step::Mode(wanted) => {
+                            apply(&mut mode, &mut key, &mut shut, wanted, None);
+                        }
                         Step::Key(on) => {
                             key = on;
                             guard.hold(secure_wanted(in_force(mode, shut), key));
@@ -2052,13 +2147,31 @@ mod tests {
                             shut = true;
                             guard.hold(false);
                             if !handling {
-                                apply(&mut mode, key, shut, Disabled);
+                                apply(&mut mode, &mut key, &mut shut, Disabled, None);
                             }
                         }
                         Step::Return => {
                             if shut {
-                                apply(&mut mode, key, shut, Disabled);
+                                apply(&mut mode, &mut key, &mut shut, Disabled, None);
                             }
+                        }
+                        Step::ModeAcrossKey(wanted, on) => {
+                            let during = Some(Step::Key(on));
+                            // No call: the window moves after the sync.
+                            if !apply(&mut mode, &mut key, &mut shut, wanted, during) {
+                                key = on;
+                                guard.hold(secure_wanted(in_force(mode, shut), key));
+                            }
+                        }
+                        Step::ModeAcrossShut(wanted) => {
+                            let during = Some(Step::Shut { handling: false });
+                            // No call: the view is shut after the sync.
+                            if !apply(&mut mode, &mut key, &mut shut, wanted, during) {
+                                shut = true;
+                                guard.hold(false);
+                            }
+                            // The sync's tail applies the shut.
+                            apply(&mut mode, &mut key, &mut shut, Disabled, None);
                         }
                     }
                     assert_eq!(

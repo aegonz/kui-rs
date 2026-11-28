@@ -730,6 +730,7 @@ mod tests {
         assert_eq!((rect.origin.x, covered), (7.0, Utf16Range::new(0, 2)));
         assert_eq!(overlay.character_index(Point::new(8.0, 5.0)), None);
     }
+
     /// The selection's union is the snapshot's while it is measured and
     /// nothing is in flight, else the caret's; with no text focus there is
     /// none, and the accessory sits at the caret.
