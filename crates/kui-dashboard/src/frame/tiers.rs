@@ -150,8 +150,10 @@ impl Tiers {
     /// The tier of a box of `size` points at `scale`, for a tile that had
     /// tier `last` (`None`: no tier yet). It counts the thresholds the
     /// length reaches; a threshold below `last`'s is reached down to
-    /// itself less the hysteresis. A length that is not a number reaches
-    /// none.
+    /// itself less the hysteresis. A length in device pixels is taken to
+    /// the nearest whole pixel first, so a box of exactly a threshold's
+    /// pixels reaches it at any scale. A length that is not a number
+    /// reaches none.
     #[must_use]
     pub fn pick(&self, size: Size, scale: f32, last: Option<Tier>) -> Tier {
         let length = match self.axis {
@@ -163,7 +165,10 @@ impl Tiers {
         };
         let length = match self.unit {
             Unit::Points => length,
-            Unit::DevicePixels => length * scale,
+            // The grid puts the box on whole pixels; the points it is
+            // given are those pixels divided by the scale, which can
+            // come back a hair short (1020 / 1.75 · 1.75 is 1019.99994).
+            Unit::DevicePixels => (length * scale).round(),
         };
         let kept = last.map_or(0, |tier| tier.0);
         let mut tier = 0;
@@ -227,6 +232,25 @@ mod tests {
         assert_eq!(points.pick(wide(400.0), 2.0, None), Tier(0));
     }
 
+    /// A box of exactly a threshold's pixels reaches it, though its
+    /// points times the scale fall a hair short; a pixel less does not.
+    #[test]
+    fn a_box_of_a_thresholds_pixels_reaches_it_at_any_scale() {
+        let tiers = Tiers::pixels(TierAxis::Width, &[1020.0], 0.0);
+        for scale in [1.75_f32, 1.2] {
+            assert_eq!(
+                tiers.pick(wide(1020.0 / scale), scale, None),
+                Tier(1),
+                "at {scale}"
+            );
+            assert_eq!(
+                tiers.pick(wide(1019.0 / scale), scale, None),
+                Tier(0),
+                "at {scale}"
+            );
+        }
+    }
+
     /// Up at the threshold, down at the threshold less the hysteresis.
     #[test]
     fn hysteresis_lowers_only_the_thresholds_below_the_last_tier() {
@@ -259,6 +283,24 @@ mod tests {
     #[should_panic(expected = "less than the gap below each threshold")]
     fn the_hysteresis_is_less_than_each_gap() {
         let _ = Tiers::points(TierAxis::Width, &[300.0, 320.0], 20.0);
+    }
+
+    #[test]
+    #[should_panic(expected = "less than the gap below each threshold")]
+    fn the_hysteresis_is_less_than_the_first_threshold() {
+        let _ = Tiers::points(TierAxis::Width, &[10.0], 20.0);
+    }
+
+    #[test]
+    #[should_panic(expected = "a tier hysteresis is finite and not negative")]
+    fn the_hysteresis_is_not_negative() {
+        let _ = Tiers::points(TierAxis::Width, &[300.0], -1.0);
+    }
+
+    #[test]
+    #[should_panic(expected = "a tier hysteresis is finite and not negative")]
+    fn the_hysteresis_is_a_number() {
+        let _ = Tiers::pixels(TierAxis::Width, &[300.0], f32::NAN);
     }
 
     #[test]
