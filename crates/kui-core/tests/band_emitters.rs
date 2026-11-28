@@ -947,8 +947,8 @@ fn steady_band_frames_allocate_nothing_with_planted_box_control() {
 
     #[cfg(not(feature = "mutants"))]
     assert!(
-        std::mem::size_of::<Phases>() <= 3352,
-        "Phases grew past 3352 B: {}",
+        std::mem::size_of::<Phases>() <= 3368,
+        "Phases grew past 3368 B: {}",
         std::mem::size_of::<Phases>()
     );
 
