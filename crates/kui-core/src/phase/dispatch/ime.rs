@@ -226,14 +226,24 @@ impl Phases {
     }
 
     /// A text input from the host: its fate (see the module doc).
+    #[inline(never)]
     pub(super) fn text_input(
         &mut self,
         input: TextInput,
         entry: TextEntry,
-        text: &str,
+        arena: &str,
         stamp: Stamp,
         now: Instant,
     ) {
+        let text = match input {
+            TextInput::Insert { text, .. } | TextInput::Mark { text, .. } => text.of(arena),
+            TextInput::Unmark | TextInput::Command(_) => "",
+        };
+        // Typed text, a composition and a command are keyboard use; an
+        // unmark comes as often with a blur or a click.
+        if !matches!(input, TextInput::Unmark) {
+            self.input.key_modality = true;
+        }
         // An owner change before this input ends the compositions before
         // it, not one this input starts. A marked owner is asked first:
         // anything since its last answer (Escape, a command, another
@@ -281,7 +291,7 @@ impl Phases {
                 TextInput::Unmark => TextEvent::Unmark,
                 TextInput::Command(command) => TextEvent::Command(command),
             };
-            self.deliver_to_owner(owner, &Event::Text(event), stamp, now);
+            self.deliver_to_owner(owner, &Event::Text(&event), stamp, now);
             return;
         }
         if let TextInput::Insert {
@@ -326,16 +336,28 @@ impl Phases {
         self.input.ime.ask = true;
     }
 
-    /// An input reached `node`: the owner is asked at the next take. A
-    /// pointer's entering and leaving, and its moves with no button held,
-    /// change no text; a drag's moves may select.
+    /// An input reached `node`: when it is the owner, it is asked at the
+    /// next take. A pointer's entering and leaving, and its moves with no
+    /// button held, change no text; a drag's moves may select. Inlined
+    /// whole, with no call: an event to any other node costs one compare,
+    /// and its caller saves no more registers. The hover chain's enters and
+    /// leaves skip it, and its pointer events check once for the chain
+    /// ([`Phases::deliver_plain`]).
+    #[allow(
+        clippy::inline_always,
+        reason = "a call here costs every delivered event saved registers"
+    )]
+    #[inline(always)]
     pub(super) fn text_reached(&mut self, node: NodeId, event: &Event<'_>) {
+        if self.input.ime_owner != Some(node) {
+            return;
+        }
         let idle = match event {
             Event::Move { .. } => self.input.buttons == 0,
             Event::Enter | Event::Leave => true,
             _ => false,
         };
-        if self.input.ime_owner == Some(node) && !idle {
+        if !idle {
             self.input.ime.ask = true;
         }
     }
@@ -359,7 +381,7 @@ impl Phases {
             node: owner,
             origin: self.origin_of(owner),
         };
-        self.deliver(hop, &Event::Text(TextEvent::Unmark), stamp, now, false);
+        self.deliver(hop, &Event::Text(&TextEvent::Unmark), stamp, now, false);
         let ime = &mut self.input.ime;
         if let Some(expect) = &mut ime.expect {
             expect.apply(ImeEdit::Unmark);
@@ -436,10 +458,15 @@ impl Phases {
     /// An ancestor's child offset (a scroll's, set in Props) moves it with
     /// no layout move: when an offset changed and the owner's window origin
     /// is not the one last published, its rects are published again.
+    #[inline]
     pub(in crate::phase) fn text_after_frame(&mut self) {
-        let Some(owner) = self.input.ime_owner else {
-            return;
-        };
+        if let Some(owner) = self.input.ime_owner {
+            self.owner_after_frame(owner);
+        }
+    }
+
+    #[inline(never)]
+    fn owner_after_frame(&mut self, owner: NodeId) {
         let frame = self.number;
         let entries = &self.tree.entries;
         // A stale owner's slot may be another node's: the take follows the

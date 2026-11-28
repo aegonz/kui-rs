@@ -243,10 +243,21 @@ pub struct Text {
 impl Text {
     /// No text.
     pub const EMPTY: Self = Self { start: 0, len: 0 };
+
+    /// This text in `arena`, a [`Pending`]'s whole text
+    /// ([`Pending::drain_arena`]).
+    pub(crate) fn of(self, arena: &str) -> &str {
+        let start = self.start as usize;
+        &arena[start..start + self.len as usize]
+    }
 }
 
 /// One input, as it arrived.
 #[derive(Debug, Clone, Copy, PartialEq)]
+// An explicit tag, its byte first: the dispatch loop reads it with one
+// load, which measured 15 instructions a pointer frame fewer
+// (`core/pointer_1k`) than the compiler's layout, for 16 B more an entry.
+#[repr(u8)]
 pub enum Input {
     /// The pointer moved to `at`.
     Move {
@@ -341,6 +352,10 @@ pub enum Input {
         stamp: Stamp,
     },
 }
+
+// Every input waits in `Pending` by value; a variant that grows `Input`
+// past 88 bytes grows every entry there.
+const _: () = assert!(size_of::<Input>() <= 88);
 
 impl Input {
     /// Its stamps.
@@ -626,9 +641,14 @@ pub enum Event<'a> {
     },
     /// The host's text system produced text or an editing command. It goes
     /// to the focused node only, and only when that node has
-    /// [`crate::node::NodeFlags::TEXT_INPUT`]; it does not bubble.
-    Text(TextEvent<'a>),
+    /// [`crate::node::NodeFlags::TEXT_INPUT`]; it does not bubble. By
+    /// reference, so the text's payload does not widen every event.
+    Text(&'a TextEvent<'a>),
 }
+
+// Each hop of a chain gets its own copy, moved to its origin: `Text` holds
+// its payload by reference, so an event stays 32 bytes.
+const _: () = assert!(size_of::<Event<'static>>() <= 32);
 
 impl Event<'_> {
     /// This event with its position from `origin`.
@@ -796,8 +816,9 @@ pub struct Pending {
     entries: Vec<Input>,
     /// The key text.
     text: String,
-    /// The open span's newest move.
-    moved: Option<Input>,
+    /// The open span's newest move: its point and stamps, not a whole
+    /// input.
+    moved: Option<(Point, Stamp)>,
     /// The open span's wheel sum.
     wheel: Option<Input>,
     growths: u32,
@@ -893,9 +914,9 @@ impl Pending {
             return;
         }
         match input {
-            Input::Move { .. } => {
+            Input::Move { at, stamp } => {
                 if !(self.planted(Mutant::OldestMove) && self.moved.is_some()) {
-                    self.moved = Some(input);
+                    self.moved = Some((at, stamp));
                 }
             }
             Input::Wheel {
@@ -936,9 +957,20 @@ impl Pending {
         }
     }
 
-    /// Close the open span: its move, then its wheel sum.
+    /// Close the open span: its move, then its wheel sum. Inlined: each
+    /// drain closes the span first, and a call costs a pointer frame more
+    /// than the move it writes.
+    #[allow(
+        clippy::inline_always,
+        reason = "each drain's first step; a call costs more than the move it writes"
+    )]
+    #[inline(always)]
     fn close(&mut self) {
-        let (moved, wheel) = (self.moved.take(), self.wheel.take());
+        let moved = self
+            .moved
+            .take()
+            .map(|(at, stamp)| Input::Move { at, stamp });
+        let wheel = self.wheel.take();
         let (first, second) = if self.planted(Mutant::WheelFirst) {
             (wheel, moved)
         } else {
@@ -963,20 +995,26 @@ impl Pending {
     /// for any other input), and empty the queue. The open span closes
     /// first.
     pub fn drain(&mut self, mut each: impl FnMut(&Input, &str)) {
-        self.close();
-        for input in &self.entries {
+        self.drain_arena(|input, arena| {
             let text = match *input {
                 Input::Key { text, .. }
                 | Input::Text {
                     input: TextInput::Insert { text, .. } | TextInput::Mark { text, .. },
                     ..
-                } => {
-                    let start = text.start as usize;
-                    &self.text[start..start + text.len as usize]
-                }
+                } => text.of(arena),
                 _ => "",
             };
             each(input, text);
+        });
+    }
+
+    /// [`Self::drain`] with the whole arena in place of each input's text,
+    /// which the input's own [`Text`] reads: the dispatch's, so a pointer
+    /// input costs no match for a text it has none of.
+    pub(crate) fn drain_arena(&mut self, mut each: impl FnMut(&Input, &str)) {
+        self.close();
+        for input in &self.entries {
+            each(input, &self.text);
         }
         self.entries.clear();
         self.text.clear();

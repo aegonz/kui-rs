@@ -61,7 +61,7 @@ impl Body for Field {
             .push(format!("{} {line}", self.name));
         let doubled;
         let edit = match *event {
-            Event::Text(TextEvent::Insert { text, replace }) => {
+            Event::Text(&TextEvent::Insert { text, replace }) => {
                 doubled = if self.doubles {
                     text.repeat(2)
                 } else {
@@ -72,7 +72,7 @@ impl Body for Field {
                     replace,
                 })
             }
-            Event::Text(TextEvent::Mark {
+            Event::Text(&TextEvent::Mark {
                 text,
                 selected,
                 replace,
@@ -83,7 +83,7 @@ impl Body for Field {
                 replace,
             }),
             Event::Text(TextEvent::Unmark) => Some(Edit::Unmark),
-            Event::Text(TextEvent::Command(command)) => Edit::from_command(command),
+            Event::Text(&TextEvent::Command(command)) => Edit::from_command(command),
             Event::Key {
                 key: Key::Named(NamedKey::Escape),
                 ..
