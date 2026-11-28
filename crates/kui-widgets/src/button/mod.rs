@@ -904,7 +904,7 @@ fn paint_button_label(
     let center_x = insets.left + 0.5 * (size.width - insets.left - insets.right);
     let center_y =
         insets.top + 0.5 * (size.height - insets.top - insets.bottom) + press_dy(recipe, state);
-    let max_text_w = content_max_width(cx.committed_max_width(), insets, 0.0);
+    let max_text_w = content_max_width(cx.committed_max_width(), insets, 0.0, cx.scale());
     cx.text_str_within(
         [center_x, center_y],
         text.as_str(),

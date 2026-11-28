@@ -3,7 +3,7 @@
 //! with centered baseline, press vertical shift, and pointer cursor.
 
 use kui_core::input::CursorIcon;
-use kui_core::layout::{EdgeInsets, Size};
+use kui_core::layout::{EdgeInsets, Size, snap};
 use kui_core::node::{MountSpec, NodeFlags, NodeKind};
 use kui_core::phase::MeasureCx;
 use kui_text::StyleId;
@@ -41,10 +41,25 @@ pub(crate) fn control_spec(
 }
 
 /// Maximum logical width available for a control's text label inside `insets`
-/// and any extra horizontal chrome (`extra_w`, e.g. indicator pip + gap).
-pub(crate) fn content_max_width(max_width: f32, insets: EdgeInsets, extra_w: f32) -> f32 {
+/// and any extra horizontal chrome (`extra_w`, e.g. indicator pip + gap), on
+/// the device grid of `scale`.
+///
+/// A control's box is rounded to the nearest device pixel, so its content box
+/// is rounded the same way: a control held at the width it committed gives its
+/// label the room the label measured, even when its insets are off the grid
+/// (12.6 points of insets at scale 2 would otherwise leave a 90-point label
+/// 89.9 and cut it). Measure and Paint round alike, so both ask one shape.
+pub(crate) fn content_max_width(
+    max_width: f32,
+    insets: EdgeInsets,
+    extra_w: f32,
+    scale: f32,
+) -> f32 {
     if max_width.is_finite() {
-        (max_width - insets.left - insets.right - extra_w).max(0.0)
+        snap(
+            (max_width - insets.left - insets.right - extra_w).max(0.0),
+            scale,
+        )
     } else {
         f32::INFINITY
     }
@@ -83,7 +98,7 @@ fn measure_labeled_text(
     style: StyleId,
 ) -> Size {
     let insets = layout.insets;
-    let max_text_w = content_max_width(cx.constraints().max.width, insets, extra_w);
+    let max_text_w = content_max_width(cx.constraints().max.width, insets, extra_w, cx.scale());
     let measured = cx.text_within(text, style, max_text_w);
     let content_w = extra_w + measured.size.width;
     let content_h = measured.size.height.max(extra_h);
