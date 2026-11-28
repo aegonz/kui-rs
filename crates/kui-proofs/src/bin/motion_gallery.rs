@@ -31,8 +31,11 @@
 //!   below count native refreshes: on a slower slot every gap reads 2 or
 //!   more.
 //! - `late N of M`: of the `M` frames whose drawable reported its presented
-//!   time, the `N` that presented more than half a period after the refresh
-//!   their build planned (`initial_link_target`, before any replan).
+//!   time, the `N` that reached the glass more whole refreshes after the
+//!   refresh their build planned (`initial_link_target`, before any replan)
+//!   than the floor, the fewest seen so far on the display. A paced frame
+//!   lands floor·T after its target (floor 2 on a 120 Hz panel, F-449), so
+//!   this is the pacer's own judgment (its rule 4), as `f165_read` reads it.
 //! - `max produce->present`: the longest `ProduceStart -> PresentCalled`.
 //! - `no-visit`: animation frames that visited no node, with no input and
 //!   no geometry change: an ambient's steps, but also a cue effect's
@@ -78,8 +81,8 @@ use std::time::{Duration, Instant};
 
 use kui_app::{FrameProbe, SetupCx, WindowCounts, WindowTimings, run};
 use kui_counters::alloc::{Counting, Snapshot};
-use kui_frame::FrameKind;
 use kui_frame::timings::{FrameClass, FrameOutcome, FrameStage, FrameTimings, PresentedSource};
+use kui_frame::{FrameKind, refreshes_after_target};
 use kui_host::metrics::FrameTimingsRing;
 use kui_render::regions::AllocRegion;
 
@@ -254,7 +257,7 @@ impl Counts {
 struct Tally {
     /// Records with the drawable's own presented time.
     timed: u64,
-    /// Of those, presented more than half a period past the planned refresh.
+    /// Of those, late against the floor ([`Carry::late`]).
     late: u64,
     /// The newest native period seen.
     period_ns: u64,
@@ -283,6 +286,36 @@ fn no_visit(rec: &FrameTimings, seen: Option<Seen>) -> bool {
         && !rec.class.contains(FrameClass::GEOMETRY)
 }
 
+/// What folding carries from one record to the next, across scans.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Carry {
+    /// The last no-visit frame's presented time, while the records folded
+    /// since are all no-visit frames.
+    chain: Option<u64>,
+    /// The floor ([`Self::late`]) and the native period it was read at.
+    floor: Option<(i64, u64)>,
+}
+
+impl Carry {
+    /// Whether a frame that reached the glass `depth` whole refreshes after
+    /// its target ([`refreshes_after_target`]), at native period
+    /// `period_ns`, is late: whether its depth less the floor exceeds 0.
+    ///
+    /// The floor is the lowest depth seen so far at that period, this
+    /// frame's included, as `f165_read` judges a frame against the pacer's
+    /// floor after its reading (`pace_late > pace_floor`): a paced frame
+    /// lands floor·T after its target (F-449). A new period, a display
+    /// move, starts it again, as it resets the pacer's.
+    fn late(&mut self, depth: i64, period_ns: u64) -> bool {
+        let floor = match self.floor {
+            Some((floor, at)) if at == period_ns => floor.min(depth),
+            _ => depth,
+        };
+        self.floor = Some((floor, period_ns));
+        depth > floor
+    }
+}
+
 /// Refreshes from `earlier_ns` to `later_ns`, to the nearest.
 const fn refreshes(earlier_ns: u64, later_ns: u64, period_ns: u64) -> u64 {
     if period_ns == 0 {
@@ -292,10 +325,9 @@ const fn refreshes(earlier_ns: u64, later_ns: u64, period_ns: u64) -> u64 {
 }
 
 impl Tally {
-    /// Fold record `rec`, built as `seen`; `chain` is the last no-visit
-    /// frame's presented time while the records folded since are all
-    /// no-visit frames.
-    fn fold(&mut self, rec: &FrameTimings, seen: Option<Seen>, chain: &mut Option<u64>) {
+    /// Fold record `rec`, built as `seen`, after the records `carry` was
+    /// carried over.
+    fn fold(&mut self, rec: &FrameTimings, seen: Option<Seen>, carry: &mut Carry) {
         let period = rec.native_period_ns;
         if period > 0 {
             self.period_ns = period;
@@ -315,24 +347,26 @@ impl Tally {
             && rec.presented_source == PresentedSource::DrawablePresentedTime
             && rec.presented_ns > 0;
         let target = seen.map_or(rec.link_target, |s| s.target_ns);
-        let late = timed && target > 0 && rec.presented_ns > target + period / 2;
+        let late = timed
+            && refreshes_after_target(rec.presented_ns, target, period)
+                .is_some_and(|depth| carry.late(depth, period));
         self.timed += u64::from(timed);
         self.late += u64::from(late);
         if !no_visit(rec, seen) {
-            *chain = None;
+            carry.chain = None;
             return;
         }
         self.no_visit += 1;
         self.no_visit_late += u64::from(late);
         if !timed {
-            *chain = None;
+            carry.chain = None;
             return;
         }
-        if let Some(earlier) = *chain {
+        if let Some(earlier) = carry.chain {
             let gap = refreshes(earlier, rec.presented_ns, period) as usize;
             self.gaps[gap.min(GAPS - 1)] += 1;
         }
-        *chain = Some(rec.presented_ns);
+        carry.chain = Some(rec.presented_ns);
     }
 
     fn merge(&mut self, other: &Self) {
@@ -462,8 +496,8 @@ struct Folder {
     committed: u64,
     /// The records the last scan held back.
     held: usize,
-    /// See [`Tally::fold`].
-    chain: Option<u64>,
+    /// What the folded records carry to the next ([`Tally::fold`]).
+    carry: Carry,
 }
 
 impl Folder {
@@ -474,7 +508,7 @@ impl Folder {
             next: 0,
             committed: 0,
             held: 0,
-            chain: None,
+            carry: Carry::default(),
         }
     }
 
@@ -519,7 +553,7 @@ impl Folder {
             ring.latest(RING, &mut self.records);
         }
         if unreached(&self.records, self.next + 1) {
-            self.chain = None;
+            self.carry.chain = None;
         }
         let newest = self.records.last().map_or(0, |rec| rec.frame_id);
         let (mut folded, mut held) = (0, 0);
@@ -538,7 +572,7 @@ impl Folder {
                 held = self.records.len() - at;
                 break;
             }
-            tally.fold(rec, self.probe.seen(rec.frame_id), &mut self.chain);
+            tally.fold(rec, self.probe.seen(rec.frame_id), &mut self.carry);
             self.next = rec.frame_id + 1;
             folded += 1;
         }
@@ -688,8 +722,8 @@ mod tests {
         SetMotion,
     };
     use super::{
-        Allocs, Counts, Folder, FrameTimingsRing, GAPS, HOLD, Probe, Seen, Tally, hooks, line,
-        summary, tail_line,
+        Allocs, Carry, Counts, Folder, FrameTimingsRing, GAPS, HOLD, Probe, Seen, Tally, hooks,
+        line, summary, tail_line,
     };
 
     /// A 120 Hz refresh.
@@ -1328,18 +1362,18 @@ mod tests {
     #[test]
     fn a_frame_is_late_against_the_refresh_its_build_planned() {
         let mut tally = Tally::default();
-        let mut chain = None;
+        let mut carry = Carry::default();
         let t = 10 * TICK_NS;
-        // On time, and half a period late or less: on time.
-        tally.fold(&record(1, t), Some(built(t, 5)), &mut chain);
-        tally.fold(&record(2, t + TICK_NS / 2), Some(built(t, 5)), &mut chain);
+        // On time, and under half a period late: on time (the floor is 0).
+        tally.fold(&record(1, t), Some(built(t, 5)), &mut carry);
+        tally.fold(&record(2, t + TICK_NS / 2), Some(built(t, 5)), &mut carry);
         // A refresh past the planned one: late, though the ring's own
         // (replanned) target is met.
-        tally.fold(&record(3, t + TICK_NS), Some(built(t, 5)), &mut chain);
+        tally.fold(&record(3, t + TICK_NS), Some(built(t, 5)), &mut carry);
         // No drawable time: neither timed nor late.
         let mut untimed = record(4, t + 3 * TICK_NS);
         untimed.presented_source = PresentedSource::PresentCallLowerBound;
-        tally.fold(&untimed, Some(built(t, 5)), &mut chain);
+        tally.fold(&untimed, Some(built(t, 5)), &mut carry);
         assert_eq!((tally.timed, tally.late), (3, 1));
         assert_eq!(tally.no_visit, 0, "nodes were visited");
         assert_eq!(tally.max_produce_ns, 2_000_000);
@@ -1347,9 +1381,57 @@ mod tests {
         // A no-visit frame a refresh past its build's plan: late among
         // them too.
         let t5 = t + 5 * TICK_NS;
-        tally.fold(&record(5, t5), Some(built(t5 - TICK_NS, 0)), &mut chain);
+        tally.fold(&record(5, t5), Some(built(t5 - TICK_NS, 0)), &mut carry);
         assert_eq!((tally.no_visit, tally.no_visit_late), (1, 1));
         assert_eq!((tally.timed, tally.late), (4, 2));
+    }
+
+    /// F-449: a paced frame reaches the glass floor·T after its target, so
+    /// against half a period every frame read late.
+    #[test]
+    fn a_frame_is_late_only_past_the_floor_the_lowest_depth_seen() {
+        let mut tally = Tally::default();
+        let mut carry = Carry::default();
+        // Refresh `k`, and a frame `id` built for refresh `target`.
+        let at = |k: u64| (10 + k) * TICK_NS;
+        let frame = |tally: &mut Tally, carry: &mut Carry, id: u64, target: u64, glass: u64| {
+            tally.fold(&record(id, glass), Some(built(target, 5)), carry);
+        };
+        // Floor 2: four frames on time, two refreshes after their targets.
+        for k in 1..=4 {
+            frame(&mut tally, &mut carry, k, at(k), at(k + 2));
+        }
+        assert_eq!((tally.timed, tally.late), (4, 0), "at the floor: on time");
+        assert_eq!(carry.floor, Some((2, TICK_NS)));
+        // One a refresh past it: late.
+        frame(&mut tally, &mut carry, 5, at(5), at(8));
+        assert_eq!(tally.late, 1, "one late");
+        // A replanned frame: the pacer moved it to the next refresh, which it
+        // made (the ring's target), so it is late against the one its build
+        // planned.
+        let mut moved = record(6, at(9));
+        moved.link_target = at(7);
+        tally.fold(&moved, Some(built(at(6), 5)), &mut carry);
+        assert_eq!(tally.late, 2, "replanned: late");
+        frame(&mut tally, &mut carry, 7, at(8), at(10));
+        assert_eq!((tally.timed, tally.late), (7, 2));
+        assert_eq!(carry.floor, Some((2, TICK_NS)), "late frames leave it");
+        // The floor is the lowest so far: a first frame deeper than the rest
+        // is on time, and the floor drops to the next.
+        let (mut tally, mut carry) = (Tally::default(), Carry::default());
+        frame(&mut tally, &mut carry, 1, at(1), at(4));
+        frame(&mut tally, &mut carry, 2, at(2), at(4));
+        frame(&mut tally, &mut carry, 3, at(3), at(6));
+        assert_eq!((tally.timed, tally.late), (3, 1));
+        // Another period (a display move) starts it again.
+        let mut other = record(4, at(20));
+        other.native_period_ns = TICK_NS / 2;
+        tally.fold(&other, Some(built(at(19), 5)), &mut carry);
+        assert_eq!(carry.floor, Some((2, TICK_NS / 2)));
+        assert_eq!(
+            tally.late, 1,
+            "the first frame at the new period is on time"
+        );
     }
 
     #[test]
@@ -1444,27 +1526,27 @@ mod tests {
     #[test]
     fn no_visit_frames_count_their_gaps_and_any_other_frame_breaks_the_run() {
         let mut tally = Tally::default();
-        let mut chain = None;
+        let mut carry = Carry::default();
         let mut at = 100 * TICK_NS;
         let mut id = 1;
         let mut step =
-            |tally: &mut Tally, chain: &mut Option<u64>, refreshes: u64, seen: Option<Seen>| {
+            |tally: &mut Tally, carry: &mut Carry, refreshes: u64, seen: Option<Seen>| {
                 at += refreshes * TICK_NS;
                 let mut rec = record(id, at);
                 if seen != STEP {
                     rec.kind = Some(FrameKind::Input);
                     rec.input_count = 1;
                 }
-                tally.fold(&rec, seen, chain);
+                tally.fold(&rec, seen, carry);
                 id += 1;
             };
         // Steps a refresh apart, one two apart (F-446), then a frame with
         // input: the gap across it is not counted.
         for gap in [0, 1, 1, 2, 1] {
-            step(&mut tally, &mut chain, gap, STEP);
+            step(&mut tally, &mut carry, gap, STEP);
         }
-        step(&mut tally, &mut chain, 1, Some(built(0, 9)));
-        step(&mut tally, &mut chain, 2, STEP);
+        step(&mut tally, &mut carry, 1, Some(built(0, 9)));
+        step(&mut tally, &mut carry, 2, STEP);
         assert_eq!(tally.no_visit, 6);
         let mut gaps = [0; GAPS];
         gaps[1] = 3;
@@ -1526,12 +1608,12 @@ mod tests {
     #[test]
     fn a_slot_other_than_the_period_is_printed_beside_it() {
         let mut tally = Tally::default();
-        let mut chain = None;
+        let mut carry = Carry::default();
         let t = 10 * TICK_NS;
         // A half-rate slot.
         let mut rec = record(1, t);
         rec.link_timestamp = t - 2 * TICK_NS;
-        tally.fold(&rec, None, &mut chain);
+        tally.fold(&rec, None, &mut carry);
         assert_eq!(tally.slot_ns, 2 * TICK_NS);
         let mut out = String::new();
         super::body(&mut out, Counts::default(), &tally);
@@ -1543,7 +1625,7 @@ mod tests {
         let mut newer = Tally::default();
         let mut rec = record(2, t + TICK_NS);
         rec.link_timestamp = t;
-        newer.fold(&rec, None, &mut chain);
+        newer.fold(&rec, None, &mut carry);
         assert_eq!(newer.slot_ns, 0);
         tally.merge(&newer);
         assert_eq!(tally.slot_ns, 0, "the newest second's slot");
@@ -1551,7 +1633,7 @@ mod tests {
         let mut rec = record(3, t + 2 * TICK_NS);
         rec.link_timestamp = t - TICK_NS;
         rec.native_period_ns = 0;
-        tally.fold(&rec, None, &mut chain);
+        tally.fold(&rec, None, &mut carry);
         assert_eq!(tally.slot_ns, 0);
     }
 
