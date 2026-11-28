@@ -173,16 +173,20 @@ impl<'a> TextInputCx<'a> {
     ///
     /// # Panics
     ///
-    /// When the props are not a `P`.
+    /// In a debug build, when the node has props and they are not a `P`
+    /// (a release build returns `None`), as [`super::CursorCx::props`]
+    /// does: a query that names the wrong type would otherwise answer no
+    /// text.
     #[must_use]
     pub fn props<P: 'static>(&self) -> Option<&'a P> {
         let props = self.props?;
-        Some(props.downcast_ref().unwrap_or_else(|| {
-            panic!(
-                "the text query read the props as {}, which they are not",
-                std::any::type_name::<P>()
-            )
-        }))
+        let typed = props.downcast_ref();
+        debug_assert!(
+            typed.is_some(),
+            "the text query read its props as {}, which they are not",
+            std::any::type_name::<P>()
+        );
+        typed
     }
 }
 
