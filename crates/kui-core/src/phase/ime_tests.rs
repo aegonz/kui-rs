@@ -7,7 +7,7 @@ use std::sync::Arc;
 use kui_text::edit::{Edit, EditBuffer, PlainLine};
 use kui_types::{ImeSnapshot, Rect};
 
-use super::dispatch_tests::{As, PLAIN, Pad, Win, down, mv, stamp, up};
+use super::dispatch_tests::{As, PLAIN, Pad, Win, down, mv, stamp, up, wheel};
 use super::*;
 use crate::input::{
     EditDirection, EditUnit, ImeReplace, Input, Key, Modifiers, NamedKey, Point, Text, TextCommand,
@@ -760,6 +760,33 @@ fn the_owner_is_asked_only_on_a_trigger() {
     let caret = published.text.unwrap().caret;
     assert_eq!(caret.origin, Point::new(40.0, 30.0), "window coordinates");
     assert_eq!(t.w.phases.ime_asks(), asks + 1);
+}
+
+/// An event asks the owner only when it reaches it. A key the focus path
+/// takes to it asks, as a press on it does: either may move its caret with
+/// no lane dirtied (keys reach it through `deliver`, not the pointer
+/// chain's loop). A wheel over the other field, which the chain's loop
+/// takes to that field and the root, asks nothing; nor does a key with the
+/// focus on the button, which takes no text.
+#[test]
+fn an_event_asks_the_owner_only_when_it_reaches_it() {
+    let mut t = Ime::new();
+    let asks = t.w.phases.ime_asks();
+    t.w.send(&[key(Key::Named(NamedKey::ArrowLeft))]);
+    assert_eq!(t.publish(), None, "the answer is the same");
+    assert_eq!(t.w.phases.ime_asks(), asks + 1, "the key reached the owner");
+
+    t.w.send(&[mv(20.0, 70.0), wheel(1.0)]);
+    assert_eq!(t.publish(), None);
+    assert_eq!(t.w.phases.ime_asks(), asks + 1, "the wheel reached \"b\"");
+
+    t.w.send(&[down(20.0, 120.0), up(20.0, 120.0)]);
+    let _ = t.publish();
+    assert_ne!(t.w.phases.focused(), Some(t.a), "the button took the focus");
+    let asks = t.w.phases.ime_asks();
+    t.w.send(&[key(Key::Named(NamedKey::ArrowLeft))]);
+    let _ = t.publish();
+    assert_eq!(t.w.phases.ime_asks(), asks, "no owner: nothing asked");
 }
 
 /// Moving an ancestor of the owner, not the owner, asks it and publishes
