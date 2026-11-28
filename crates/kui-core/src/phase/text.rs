@@ -746,7 +746,9 @@ pub(super) fn resolve_numeric(engine: &TextEngine, id: StyleId) -> NumericStyle<
 }
 
 /// Try to measure non-empty `text` directly through TL4's landed
-/// [`NumericFace`] table within `max_px` (`None` = unbounded).
+/// [`NumericFace`] table within `max_px` (`None` = unbounded; a `Visible`
+/// style measures past it from the table, only an ellipsizing one falls
+/// back).
 ///
 /// When `style` has a declared `Pending` background proof, sets `node`'s bit
 /// in `wt.numeric_waiters` (in dry queries too, since `dirty_all` walks

@@ -401,8 +401,10 @@ impl TextStyle {
     /// another, smaller figure. Add `max_lines(1)`: it keeps the figure on
     /// one line, so one wider than its box draws past it whole (with the
     /// default `max_lines(0)` it wraps at its box), and it gives the
-    /// numeric table ([`TextShaping::Numeric`]). A later `.single_line()`
-    /// or `.overflow(TextOverflow::Ellipsis)` cuts it like any label.
+    /// numeric table ([`TextShaping::Numeric`]). It sets the overflow, so
+    /// order counts: a later `.single_line()` or
+    /// `.overflow(TextOverflow::Ellipsis)` cuts it like any label, and
+    /// `.single_line().numeric()` does not cut.
     /// `shaping(TextShaping::Numeric)` alone keeps the overflow it had.
     #[inline]
     pub fn numeric(mut self) -> Self {
@@ -502,6 +504,9 @@ mod tests {
             .numeric()
             .overflow(TextOverflow::Ellipsis);
         assert_eq!(ellipsis.shape.overflow, TextOverflow::Ellipsis);
+        // Order counts: numeric() after single_line() sets Visible again.
+        let late = TextStyle::default().single_line().numeric();
+        assert_eq!(late.shape.overflow, TextOverflow::Visible);
         // The control: the shaping verb alone keeps the default.
         let shaped = TextStyle::default().shaping(TextShaping::Numeric);
         assert_eq!(shaped.shape.overflow, TextOverflow::Ellipsis);
