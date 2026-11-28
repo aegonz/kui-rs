@@ -7,12 +7,14 @@
 //! UI thread does, and the runtime's threads at `worker_start`'s
 //! user-initiated. Headless: T5's window run is the reading of record.
 //!
-//! The consumer-wake reading prints an A/A row beside each wake row: the
-//! same loop timing an empty region, at the same quantiles, so a tail the
-//! reading thread's own preemption makes shows in both, and one the wake
-//! makes shows only in the wake's. It prints the clock's tick too (every
-//! value is a multiple of it). tokio's locks here are std's `Mutex`
-//! (`parking_lot` is not enabled).
+//! Each consumer-wake reading prints an A/A row beside its wake row: the
+//! same loop timing a spin as long as the wake's warm-up median, at the same
+//! quantiles, so a tail the reading thread's own preemption makes over a
+//! region that long shows in both, and one the wake makes shows only in the
+//! wake's. The clock's tick is a reading of its own (every value is a
+//! multiple of it). Each reading is its own test, so a quiet-run plan can
+//! run one by `--exact` name (ruling 7). tokio's locks here are std's
+//! `Mutex` (`parking_lot` is not enabled).
 //!
 //! ```text
 //! cargo test --release -p kui-tokio --test readings -- --ignored --nocapture --test-threads=1
@@ -101,9 +103,10 @@ fn clock_tick() -> u64 {
 }
 
 /// The UI thread's cost of sends that each wake a parked consumer task,
-/// `load` producer tasks sending flat out beside it, and the A/A samples
-/// (an empty region, timed the same way just before each send).
-fn wake_samples(load: usize) -> (Vec<u64>, Vec<u64>) {
+/// `load` producer tasks sending flat out beside it; the A/A samples (a
+/// spin as long as the wake's warm-up median, timed the same way just
+/// before each send); and that length, in nanoseconds.
+fn wake_samples(load: usize) -> (Vec<u64>, Vec<u64>, u64) {
     ui_qos();
     let runtime = runtime(4);
     let (mut tx, mut rx) = outbox::queue::<u64>(64);
@@ -139,11 +142,8 @@ fn wake_samples(load: usize) -> (Vec<u64>, Vec<u64>) {
             })
         })
         .collect();
-    const SAMPLES: u64 = 100_000;
-    let mut samples = Vec::with_capacity(SAMPLES as usize);
-    let mut empty = Vec::with_capacity(SAMPLES as usize);
-    for i in 0..SAMPLES {
-        // Let the consumer take the last item and park again.
+    // Let the consumer take item `i - 1` and park again.
+    let settle = |i: u64| {
         while taken.load(Ordering::Acquire) < i {
             std::hint::spin_loop();
         }
@@ -151,9 +151,28 @@ fn wake_samples(load: usize) -> (Vec<u64>, Vec<u64>) {
         while settle.elapsed() < Duration::from_micros(30) {
             std::hint::spin_loop();
         }
+    };
+    // The warm-up: its median wake is the A/A spin's length.
+    const WARM_UP: u64 = 2_000;
+    let mut warm = Vec::with_capacity(WARM_UP as usize);
+    for i in 0..WARM_UP {
+        settle(i);
         let start = Instant::now();
-        std::hint::black_box(i);
-        empty.push(start.elapsed().as_nanos() as u64);
+        let _ = tx.try_send(i);
+        warm.push(start.elapsed().as_nanos() as u64);
+    }
+    warm.sort_unstable();
+    let length = Duration::from_nanos(warm[warm.len() / 2]);
+    const SAMPLES: u64 = 100_000;
+    let mut samples = Vec::with_capacity(SAMPLES as usize);
+    let mut spins = Vec::with_capacity(SAMPLES as usize);
+    for i in WARM_UP..WARM_UP + SAMPLES {
+        settle(i);
+        let start = Instant::now();
+        while start.elapsed() < length {
+            std::hint::spin_loop();
+        }
+        spins.push(start.elapsed().as_nanos() as u64);
         let start = Instant::now();
         let _ = tx.try_send(i);
         samples.push(start.elapsed().as_nanos() as u64);
@@ -164,25 +183,40 @@ fn wake_samples(load: usize) -> (Vec<u64>, Vec<u64>) {
     for producer in producers {
         runtime.block_on(producer).expect("a producer ended");
     }
-    (samples, empty)
+    (samples, spins, length.as_nanos() as u64)
+}
+
+/// Prints the consumer-wake row at `load` producers and its A/A row.
+fn read_the_consumer_wake(load: usize) {
+    ui_qos();
+    let (mut samples, mut spins, length) = wake_samples(load);
+    println!(
+        "reading consumer wake, {load} producers flat out: {}",
+        quantiles(&mut samples, &[0.5, 0.99, 0.9999])
+    );
+    println!(
+        "reading A/A (a {length} ns spin), {load} producers flat out: {}",
+        quantiles(&mut spins, &[0.5, 0.99, 0.9999])
+    );
 }
 
 #[test]
 #[ignore = "a reading: run with --ignored --nocapture"]
-fn reading_the_consumer_wake() {
+fn reading_the_clock_tick() {
     ui_qos();
     println!("reading clock tick: {} ns", clock_tick());
-    for load in [0, 8] {
-        let (mut samples, mut empty) = wake_samples(load);
-        println!(
-            "reading consumer wake, {load} producers flat out: {}",
-            quantiles(&mut samples, &[0.5, 0.99, 0.9999])
-        );
-        println!(
-            "reading A/A (an empty region), {load} producers flat out: {}",
-            quantiles(&mut empty, &[0.5, 0.99, 0.9999])
-        );
-    }
+}
+
+#[test]
+#[ignore = "a reading: run with --ignored --nocapture"]
+fn reading_the_consumer_wake_idle() {
+    read_the_consumer_wake(0);
+}
+
+#[test]
+#[ignore = "a reading: run with --ignored --nocapture"]
+fn reading_the_consumer_wake_beside_eight_producers() {
+    read_the_consumer_wake(8);
 }
 
 /// A scope's spawn, and its drop with eight parked tasks (no grace): the UI
