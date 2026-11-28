@@ -37,6 +37,8 @@ use kui_records::{
 use crate::atlas::{GlyphStats, SlotTable};
 use crate::composite;
 use crate::device::{DeviceShared, LockWaits};
+#[cfg(any(test, feature = "readback-diagnostics"))]
+use crate::device::{Finished, RECENT};
 use crate::encode::{
     DAMAGE_AREAS, DAMAGE_SLOTS, DamageStats, EncodeStats, Encoder, Full, Gathered, GpuTimer, Item,
     Prepared, RING_REGIONS, RING_START, RingWrite,
@@ -67,6 +69,60 @@ const READBACK_BOUND: std::time::Duration = std::time::Duration::from_secs(10);
 /// How much longer a readback past [`READBACK_BOUND`] waits before it
 /// panics, so that its panic says how far behind the GPU was.
 const READBACK_LATE_BOUND: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Readbacks waited for in this process (`readback-diagnostics`): the
+/// unit tests' proof that [`Readback::read`] notes its wait.
+#[cfg(any(test, feature = "readback-diagnostics"))]
+static READBACKS: AtomicU64 = AtomicU64::new(0);
+
+/// A readback wait longer than this logs a line to stderr
+/// (`readback-diagnostics`, F-503).
+#[cfg(any(test, feature = "readback-diagnostics"))]
+const SLOW_READBACK: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Count a readback in [`READBACKS`], and log its wait when it passed
+/// [`SLOW_READBACK`] ([`slow_readback`]): straight to stderr, past libtest's
+/// capture, so a floor's output shows every slow readback of every test,
+/// passed or failed.
+#[cfg(any(test, feature = "readback-diagnostics"))]
+fn note_readback(waited: std::time::Duration) {
+    READBACKS.fetch_add(1, Ordering::Relaxed);
+    if let Some(line) = slow_readback(waited) {
+        let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
+    }
+}
+
+/// The line of a readback wait past [`SLOW_READBACK`], naming the test
+/// binary and the test (libtest names each test's thread after it); `None`
+/// for a shorter wait.
+#[cfg(any(test, feature = "readback-diagnostics"))]
+fn slow_readback(waited: std::time::Duration) -> Option<String> {
+    (waited > SLOW_READBACK).then(|| {
+        let thread = std::thread::current();
+        format!(
+            "kui-render readback waited {:.1} ms ({}, {})\n",
+            waited.as_secs_f64() * 1e3,
+            binary_name(),
+            thread.name().unwrap_or("an unnamed thread")
+        )
+    })
+}
+
+/// The running binary's name: its file's stem without cargo's `-<hash>`.
+#[cfg(any(test, feature = "readback-diagnostics"))]
+fn binary_name() -> String {
+    let exe = std::env::current_exe().unwrap_or_default();
+    let stem = exe
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    match stem.rsplit_once('-') {
+        Some((name, hash)) if hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()) => {
+            name.to_owned()
+        }
+        _ => stem,
+    }
+}
 
 /// Palette slots (the colour word's 16 slot bits).
 const PALETTE_SLOTS: u64 = 1 << 16;
@@ -488,9 +544,13 @@ impl Readback {
         let _measure = AllocRegion::Measure.enter();
         let slice = self.buffer.slice(..);
         slice.map_async(wgpu::MapMode::Read, |_| {});
+        #[cfg(any(test, feature = "readback-diagnostics"))]
+        let started = std::time::Instant::now();
         if let Err(error) = shared.wait(&self.index, READBACK_BOUND) {
             late_readback(shared, &self.index, &error);
         }
+        #[cfg(any(test, feature = "readback-diagnostics"))]
+        note_readback(started.elapsed());
         let data = slice.get_mapped_range().expect("a mapped readback");
         let mut pixels = Vec::with_capacity((self.width * self.height * 4) as usize);
         for row in data
@@ -508,6 +568,12 @@ impl Readback {
 /// wait ([`late_readback_message`]), or says the copy was still not done: a
 /// GPU running far behind, or one that never finished the copy. The wait
 /// starts after the copy's submit, so the GPU was at least that far behind.
+/// With `readback-diagnostics` (test builds only), it also says whether
+/// the GPU finished any submission in the extra wait ([`late_progress`],
+/// F-503): a GPU still finishing work is slow; one that finished none in
+/// those 30 s is stuck, or is running a single submission longer than that.
+/// That part comes last, so the panic still matches the failure
+/// classifiers.
 #[cold]
 fn late_readback(
     shared: &DeviceShared,
@@ -519,10 +585,20 @@ fn late_readback(
         "the readback copy completes: {error:?}"
     );
     let late = std::time::Instant::now();
+    #[cfg(any(test, feature = "readback-diagnostics"))]
+    let at_bound = shared.finished();
     let after = shared
         .wait(index, READBACK_LATE_BOUND)
         .map(|()| late.elapsed());
-    panic!("{}", late_readback_message(after));
+    #[cfg(not(any(test, feature = "readback-diagnostics")))]
+    let message = late_readback_message(after);
+    #[cfg(any(test, feature = "readback-diagnostics"))]
+    let message = {
+        note_readback(READBACK_BOUND + late.elapsed());
+        let progress = late_progress(at_bound, shared.finished());
+        format!("{}; {progress}", late_readback_message(after))
+    };
+    panic!("{message}");
 }
 
 /// The panic of a readback past [`READBACK_BOUND`], from how long after the
@@ -548,6 +624,30 @@ fn late_readback_message(after: Result<std::time::Duration, wgpu::PollError>) ->
         "the readback copy completes: Timeout; the copy was {state} {waited:.1} s into its \
          wait, {past:.1} s past the upload ring's {ring:.0} s wait bound (the readback's is \
          {bound:.0} s{error})"
+    )
+}
+
+/// Whether the device's newest finished submission advanced between
+/// `at_bound` and `after`, a late readback's extra wait. A ring with no
+/// finished submission at the end cannot say: newer submissions may have
+/// pushed the last finished one out.
+#[cfg(any(test, feature = "readback-diagnostics"))]
+fn late_progress(at_bound: Finished, after: Finished) -> String {
+    let finished = |at: Finished| match at.newest {
+        Some(newest) => format!("#{newest} of {}", at.submitted),
+        None => format!("none of the newest {RECENT} of {}", at.submitted),
+    };
+    let advance = match (at_bound.newest, after.newest) {
+        (Some(was), Some(now)) if now > was => format!("it advanced by {}", now - was),
+        (Some(_), Some(_)) => "it did not advance".to_owned(),
+        (None, Some(_)) => "it advanced".to_owned(),
+        (_, None) => "not seen to advance".to_owned(),
+    };
+    format!(
+        "the newest finished submission was {} at the bound and {} after the extra wait: \
+         {advance}",
+        finished(at_bound),
+        finished(after)
     )
 }
 
@@ -3010,6 +3110,69 @@ mod tests {
             late_readback_message(Err(wgpu::PollError::Timeout)),
             "the readback copy completes: Timeout; the copy was still not done 40.0 s into its \
              wait, 35.0 s past the upload ring's 5 s wait bound (the readback's is 10 s; Timeout)"
+        );
+    }
+
+    /// F-503: whether the device's newest finished submission advanced in a
+    /// late readback's extra wait.
+    #[test]
+    fn a_late_readback_says_whether_the_gpu_advanced() {
+        let at = |submitted, newest| Finished { submitted, newest };
+        assert_eq!(
+            late_progress(at(1210, Some(1203)), at(1215, Some(1208))),
+            "the newest finished submission was #1203 of 1210 at the bound and #1208 of 1215 \
+             after the extra wait: it advanced by 5"
+        );
+        assert_eq!(
+            late_progress(at(1210, Some(1203)), at(1210, Some(1203))),
+            "the newest finished submission was #1203 of 1210 at the bound and #1203 of 1210 \
+             after the extra wait: it did not advance"
+        );
+        assert_eq!(
+            late_progress(at(1300, None), at(1300, Some(1250))),
+            "the newest finished submission was none of the newest 64 of 1300 at the bound \
+             and #1250 of 1300 after the extra wait: it advanced"
+        );
+        assert_eq!(
+            late_progress(at(1300, Some(1250)), at(1400, None)),
+            "the newest finished submission was #1250 of 1300 at the bound and none of the \
+             newest 64 of 1400 after the extra wait: not seen to advance"
+        );
+        assert_eq!(
+            late_progress(at(1300, None), at(1300, None)),
+            "the newest finished submission was none of the newest 64 of 1300 at the bound \
+             and none of the newest 64 of 1300 after the extra wait: not seen to advance"
+        );
+    }
+
+    /// F-503: a readback past a second logs one line naming its binary and
+    /// test; a shorter one logs nothing.
+    #[test]
+    fn a_readback_past_a_second_logs_one_line() {
+        assert_eq!(
+            slow_readback(SLOW_READBACK),
+            None,
+            "a second is not past it"
+        );
+        assert_eq!(
+            slow_readback(std::time::Duration::from_micros(1_234_567)).as_deref(),
+            Some(
+                "kui-render readback waited 1234.6 ms (kui_render, \
+                 window::tests::a_readback_past_a_second_logs_one_line)\n"
+            )
+        );
+    }
+
+    /// F-503: a readback notes its wait (and so logs a slow one).
+    #[test]
+    fn a_readback_notes_its_wait() {
+        let shared =
+            DeviceShared::new(&DeviceOptions::default()).expect("test requires a Metal adapter");
+        let target = RetainedTarget::new(&shared, 8, 8);
+        drop(target.read_pixels(&shared));
+        assert!(
+            READBACKS.load(Ordering::Relaxed) >= 1,
+            "the readback is noted"
         );
     }
 }

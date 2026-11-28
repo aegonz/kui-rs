@@ -234,6 +234,83 @@ impl std::error::Error for NoAdapter {}
 /// The sleep between the zero-timeout polls of [`DeviceShared::wait`].
 const WAIT_STEP: Duration = Duration::from_micros(50);
 
+/// What the maintain lock guards: nothing in a build without
+/// `readback-diagnostics`, the device's newest submissions with it
+/// (`Recent`).
+#[cfg(not(any(test, feature = "readback-diagnostics")))]
+type Maintained = ();
+#[cfg(any(test, feature = "readback-diagnostics"))]
+type Maintained = Recent;
+
+/// How many of its newest submissions the device keeps ([`Recent`]).
+#[cfg(any(test, feature = "readback-diagnostics"))]
+pub(crate) const RECENT: usize = 64;
+
+/// The device's newest submissions, kept under the maintain lock so that a
+/// readback past its bound can tell whether the GPU still finishes work
+/// ([`DeviceShared::finished`], F-503). Submission `n` (counted from 1, in
+/// the order of [`DeviceShared::submit`]'s calls) sits in slot
+/// `(n - 1) % RECENT`. Only with `readback-diagnostics`, which only
+/// kui-render's dev-dependency on itself turns on (a workspace-wide test
+/// build has it in every member's tests): in a product's build and the
+/// timing check's (kui-render-bench) the lock guards nothing, and the
+/// submit is as it was.
+#[cfg(any(test, feature = "readback-diagnostics"))]
+struct Recent {
+    submitted: u64,
+    ring: [Option<wgpu::SubmissionIndex>; RECENT],
+}
+
+#[cfg(any(test, feature = "readback-diagnostics"))]
+impl Default for Recent {
+    fn default() -> Self {
+        Self {
+            submitted: 0,
+            ring: [const { None }; RECENT],
+        }
+    }
+}
+
+#[cfg(any(test, feature = "readback-diagnostics"))]
+impl Recent {
+    /// Keep `index`, the next submission's.
+    fn note(&mut self, index: &wgpu::SubmissionIndex) {
+        self.ring[(self.submitted % RECENT as u64) as usize] = Some(index.clone());
+        self.submitted += 1;
+    }
+}
+
+/// The device's submissions at one moment ([`DeviceShared::finished`]).
+#[cfg(any(test, feature = "readback-diagnostics"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Finished {
+    /// Submissions through [`DeviceShared::submit`] so far.
+    pub submitted: u64,
+    /// The number of the newest of them the GPU had finished, among the
+    /// last [`RECENT`]; `None` when it had finished none of those.
+    pub newest: Option<u64>,
+}
+
+/// The number of the newest submission `ring` holds that `done` says the
+/// GPU has finished, of `submitted` so far (slots as in [`Recent`]); `None`
+/// when it finished none of those `ring` holds. A wgpu submission is done
+/// once the device's fence value reaches it, so submissions finish in
+/// order, and the scan from the newest stops at the first that is done.
+#[cfg(any(test, feature = "readback-diagnostics"))]
+fn newest_finished<T>(
+    submitted: u64,
+    ring: &[Option<T>],
+    mut done: impl FnMut(&T) -> bool,
+) -> Option<u64> {
+    let slots = ring.len() as u64;
+    let held = submitted.min(slots);
+    (submitted - held + 1..=submitted).rev().find(|&n| {
+        ring[((n - 1) % slots) as usize]
+            .as_ref()
+            .is_some_and(&mut done)
+    })
+}
+
 /// The device, its queue, the pipelines and the upload route, shared by
 /// every window.
 ///
@@ -263,6 +340,12 @@ const WAIT_STEP: Duration = Duration::from_micros(50);
 /// submit or poll never holds the lock while blocked: [`Self::wait`] polls
 /// with a zero timeout and sleeps between polls without it.
 ///
+/// With `readback-diagnostics` (test builds only), the lock also
+/// keeps the device's newest submissions (`Recent`): a submit stores its
+/// index in a ring slot while it holds the lock, with no lock, atomic or
+/// allocation of its own. Only a readback past its bound reads the ring
+/// (`Self::finished`). Any other build guards nothing with the lock.
+///
 /// A configure holds the lock until the GPU has drained: with several
 /// windows, another window's submit or poll waits that long, and counts the
 /// wait in its own [`LockWaits`]. Configures are rare (a window's opening,
@@ -288,7 +371,7 @@ pub struct DeviceShared {
     timestamp_period: Option<f32>,
     max_texture_dimension_2d: u32,
     pub(crate) lost: Arc<AtomicBool>,
-    maintain: Mutex<()>,
+    maintain: Mutex<Maintained>,
     pub(crate) kinds: Kinds,
     pub(crate) composite: composite::Pipelines,
     pub(crate) atlas: GlyphAtlas,
@@ -396,7 +479,10 @@ impl DeviceShared {
             timestamp_period,
             max_texture_dimension_2d,
             lost,
+            #[cfg(not(any(test, feature = "readback-diagnostics")))]
             maintain: Mutex::new(()),
+            #[cfg(any(test, feature = "readback-diagnostics"))]
+            maintain: Mutex::new(Recent::default()),
             kinds,
             composite,
             atlas,
@@ -406,7 +492,7 @@ impl DeviceShared {
         Ok(Arc::new(shared))
     }
 
-    fn maintain(&self, waits: &mut LockWaits) -> MutexGuard<'_, ()> {
+    fn maintain(&self, waits: &mut LockWaits) -> MutexGuard<'_, Maintained> {
         lock_counted(&self.maintain, waits)
     }
 
@@ -416,6 +502,7 @@ impl DeviceShared {
     }
 
     /// As [`Self::submit`], counting a wait for the lock in `waits`.
+    #[cfg(not(any(test, feature = "readback-diagnostics")))]
     pub fn submit_counted(
         &self,
         commands: wgpu::CommandBuffer,
@@ -423,6 +510,21 @@ impl DeviceShared {
     ) -> wgpu::SubmissionIndex {
         let _maintain = self.maintain(waits);
         self.queue.submit(std::iter::once(commands))
+    }
+
+    /// As [`Self::submit`], counting a wait for the lock in `waits`, and
+    /// keeping the submission in the device's ring (`Recent`,
+    /// `readback-diagnostics`).
+    #[cfg(any(test, feature = "readback-diagnostics"))]
+    pub fn submit_counted(
+        &self,
+        commands: wgpu::CommandBuffer,
+        waits: &mut LockWaits,
+    ) -> wgpu::SubmissionIndex {
+        let mut recent = self.maintain(waits);
+        let index = self.queue.submit(std::iter::once(commands));
+        recent.note(&index);
+        index
     }
 
     /// `device.poll`, under the device's maintain lock. Keep any timeout
@@ -498,6 +600,26 @@ impl DeviceShared {
         }
     }
 
+    /// The device's submissions so far ([`Finished`]): how many went
+    /// through [`Self::submit`], and the newest of the last [`RECENT`] the
+    /// GPU has finished. Each check is a zero-timeout poll, under the
+    /// maintain lock: for a readback past its bound, never a frame.
+    #[cfg(any(test, feature = "readback-diagnostics"))]
+    pub(crate) fn finished(&self) -> Finished {
+        let (submitted, ring) = {
+            let recent = self.maintain(&mut LockWaits::default());
+            (recent.submitted, recent.ring.clone())
+        };
+        let newest = newest_finished(submitted, &ring, |index| {
+            self.poll(wgpu::PollType::Wait {
+                submission_index: Some(index.clone()),
+                timeout: Some(Duration::ZERO),
+            })
+            .is_ok()
+        });
+        Finished { submitted, newest }
+    }
+
     /// The device. Poll it through [`Self::poll`] or [`Self::wait`], and
     /// configure a surface on it through [`Self::configure`].
     pub fn device(&self) -> &wgpu::Device {
@@ -571,5 +693,55 @@ impl DeviceShared {
     #[cfg(feature = "testing")]
     pub fn glyph_windows_waiting(&self) -> usize {
         self.atlas.windows_waiting()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_newest_finished_submission_is_found_from_the_newest() {
+        // Submissions 1 to 6 in a ring of four: its slots hold 5, 6, 3, 4.
+        let ring = [Some(5), Some(6), Some(3), Some(4)];
+        assert_eq!(newest_finished(6, &ring, |&n| n <= 4), Some(4));
+        assert_eq!(newest_finished(6, &ring, |&n| n <= 6), Some(6));
+        assert_eq!(
+            newest_finished(6, &ring, |_| false),
+            None,
+            "none of the four it holds"
+        );
+        // Two submissions so far: the ring's last two slots are empty.
+        assert_eq!(
+            newest_finished(2, &[Some(1), Some(2), None, None], |_| true),
+            Some(2)
+        );
+        assert_eq!(newest_finished(0, &[None::<u64>; 4], |_| true), None);
+    }
+
+    #[test]
+    fn the_device_numbers_its_submissions_and_sees_them_finish() {
+        let shared =
+            DeviceShared::new(&DeviceOptions::default()).expect("test requires a Metal adapter");
+        let before = shared.finished().submitted;
+        // More than the ring holds, so its slots wrap.
+        let count = RECENT as u64 + 6;
+        let mut last = None;
+        for _ in 0..count {
+            let encoder = shared
+                .device()
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            last = Some(shared.submit(encoder.finish()));
+        }
+        shared
+            .wait(&last.expect("a submission"), Duration::from_secs(10))
+            .expect("the submissions finish");
+        assert_eq!(
+            shared.finished(),
+            Finished {
+                submitted: before + count,
+                newest: Some(before + count),
+            }
+        );
     }
 }
