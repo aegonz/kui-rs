@@ -1023,11 +1023,10 @@ impl TextView {
         crate::graphics::metal_layer::window_layer_on_top(&root)
     }
 
-    /// The input context, while the mode is not `Disabled`.
+    /// The input context, while the mode in force is not `Disabled`
+    /// (`text_on`).
     fn text_context(&self) -> Option<&Retained<NSTextInputContext>> {
-        (self.mode_in_force() != ImeMode::Disabled)
-            .then(|| self.ivars().context.get())
-            .flatten()
+        self.text_on().then(|| self.ivars().context.get()).flatten()
     }
 
     /// The mode applied, or `Disabled` once shut: a shut that waits for
@@ -1320,7 +1319,7 @@ impl TextView {
     }
 }
 
-/// The view as its mode change sees it (F-492): the state the change reads
+/// The view as its mode change sees it: the state the change reads
 /// and writes, and the calls it makes into AppKit, the window, secure event
 /// input and the field. The change itself is this trait's provided methods,
 /// written once: [`TextView`] makes the calls over AppKit, and the tests make
@@ -1374,7 +1373,8 @@ trait ModeView {
     /// new owner. A run-loop turn inside its AppKit calls may shut the view
     /// or move the window's key status, so it reads both after them: a shut
     /// that comes then holds nothing and activates nothing, and a window
-    /// that resigned key then holds no secure input.
+    /// that resigned key then holds no secure input. Its activation reads
+    /// them back too ([`Self::activate_then_check`]).
     fn apply_mode(&self, mode: ImeMode, ended: bool) -> bool {
         let mode = in_force(mode, self.is_shut());
         let was = self.mode().replace(mode);
@@ -1412,7 +1412,7 @@ trait ModeView {
         let (key, first) = self.key_and_first();
         self.hold(secure_wanted(mode, key));
         if activates(mode, key, first) {
-            self.activate();
+            self.activate_then_check();
         }
         true
     }
@@ -1440,13 +1440,16 @@ trait ModeView {
         }
     }
 
-    /// Activate the input context outside a take, then read the mode
-    /// back: a run-loop turn inside the activation may take a snapshot
-    /// that turns the text system off, or shut the view, and the context
-    /// then goes inactive again.
+    /// Activate the input context, then read the mode and the window back:
+    /// a run-loop turn inside the activation may shut the view, move the
+    /// window's key status or its first responder, or (outside a take, as
+    /// `reclaim`'s is) take a snapshot that turns the text system off, and
+    /// the context then goes inactive again. It stays active only while
+    /// [`activates`] holds.
     fn activate_then_check(&self) {
         self.activate();
-        if !self.text_on() {
+        let (key, first) = self.key_and_first();
+        if !activates(in_force(self.mode().get(), self.is_shut()), key, first) {
             self.deactivate();
         }
     }
@@ -2196,9 +2199,10 @@ mod tests {
     }
 
     /// A view for the mode change's shipped bodies ([`ModeView`]): its
-    /// state, the window's key status, secure input through a real guard,
-    /// whether the input context is active, and a log of the calls, each
-    /// with the mode in force as it was made.
+    /// state, whether it has an input context, the window's key status,
+    /// secure input through a real guard, whether the input context is
+    /// active, a log of the calls, each with the mode in force as it was
+    /// made, and the activations made when they were not due.
     struct FakeView {
         mode: Cell<ImeMode>,
         marked: Cell<usize>,
@@ -2206,12 +2210,16 @@ mod tests {
         shut: Cell<bool>,
         key: Cell<bool>,
         first: Cell<bool>,
+        context: Cell<bool>,
         secure: SecureInput,
         active: Cell<bool>,
         calls: RefCell<Vec<(Call, ImeMode)>>,
+        /// The mode in force, key status and first responder of each
+        /// activation [`activates`] refused as it was called.
+        undue: RefCell<Vec<(ImeMode, bool, bool)>>,
         told: RefCell<Vec<(TextInputEvent, TextFrom)>>,
-        /// Runs inside the next AppKit call, once.
-        turn: Cell<Option<Turn>>,
+        /// Runs once, inside the AppKit call after this many more.
+        turn: Cell<Option<(u8, Turn)>>,
     }
 
     impl FakeView {
@@ -2225,9 +2233,11 @@ mod tests {
                 shut: Cell::new(false),
                 key: Cell::new(key),
                 first: Cell::new(true),
+                context: Cell::new(true),
                 secure: SecureInput::with_calls(secure),
                 active: Cell::new(false),
                 calls: RefCell::new(Vec::new()),
+                undue: RefCell::new(Vec::new()),
                 told: RefCell::new(Vec::new()),
                 turn: Cell::new(None),
             }
@@ -2240,12 +2250,17 @@ mod tests {
         /// An AppKit call: logged, then the turn inside it, if one is due.
         fn call(&self, call: Call) {
             self.calls.borrow_mut().push((call, self.in_force()));
-            if let Some(turn) = self.turn.take() {
-                match turn {
-                    Turn::Key(on) => self.focus_changed(on),
-                    Turn::Shut { synced } => self.shut_now(synced),
-                    Turn::Snapshot(mode) => self.take_snapshot(&snapshot(mode, 0)),
+            match self.turn.get() {
+                Some((0, turn)) => {
+                    self.turn.set(None);
+                    match turn {
+                        Turn::Key(on) => self.focus_changed(on),
+                        Turn::Shut { synced } => self.shut_now(synced),
+                        Turn::Snapshot(mode) => self.take_snapshot(&snapshot(mode, 0)),
+                    }
                 }
+                Some((later, turn)) => self.turn.set(Some((later - 1, turn))),
+                None => {}
             }
         }
 
@@ -2288,7 +2303,7 @@ mod tests {
         }
 
         fn has_context(&self) -> bool {
-            true
+            self.context.get()
         }
 
         fn key_and_first(&self) -> (bool, bool) {
@@ -2319,6 +2334,10 @@ mod tests {
         }
 
         fn activate(&self) {
+            let (mode, key, first) = (self.in_force(), self.key.get(), self.first.get());
+            if !activates(mode, key, first) {
+                self.undue.borrow_mut().push((mode, key, first));
+            }
             // The context is active once the call returns, whatever ran
             // inside it.
             self.call(Call::Activate);
@@ -2413,7 +2432,12 @@ mod tests {
     /// composition (kui-core's `follow_owner`), so the tell is dead there
     /// (`TextEntry::ended_by`, kui-core's fate rule). A tell that started a
     /// composition of its own would reach the new field and replace its
-    /// selection with nothing.
+    /// selection with nothing. The tell is the shipped one; the numbering
+    /// and the delivery are restated here from kui-app's runner and
+    /// kui-core's dispatch, whose own tests are
+    /// `text_numbers_follow_the_views_composition` (kui-app) and
+    /// `a_composition_the_focus_left_is_kept_and_its_rest_dropped`
+    /// (kui-core); the fate and the edit are kui-types' shared code.
     #[test]
     fn a_mode_changes_tell_never_reaches_the_field_the_focus_moved_to() {
         let view = FakeView::new(true, |_| true);
@@ -2431,62 +2455,170 @@ mod tests {
         } else {
             TextEntry::fresh(2)
         };
-        // The UI thread took input 1, then the focus moved on.
+        // The UI thread took input 1, then the focus moved on: the other
+        // field's length once `entry` is delivered there.
         let barrier = 1;
-        let mut other = ImePrediction {
-            len: 3,
-            selected: Utf16Range::new(0, 3),
-            marked: None,
-            revision: 0,
-        };
-        if !entry.ended_by(barrier) {
-            let TextInputEvent::Mark {
-                text,
-                selected,
-                replace,
-            } = input
-            else {
-                panic!("the tell is a mark: {input:?}");
+        let delivered = |entry: TextEntry| {
+            let mut other = ImePrediction {
+                len: 3,
+                selected: Utf16Range::new(0, 3),
+                marked: None,
+                revision: 0,
             };
-            other.apply(ImeEdit::Mark {
-                units: u32::try_from(text.encode_utf16().count()).unwrap(),
-                selected: *selected,
-                replace: replace.map(|replace| replace.range),
-            });
-        }
-        assert_eq!(other.len, 3, "the tell reached the other field: {from:?}");
+            if !entry.ended_by(barrier) {
+                let TextInputEvent::Mark {
+                    text,
+                    selected,
+                    replace,
+                } = input
+                else {
+                    panic!("the tell is a mark: {input:?}");
+                };
+                other.apply(ImeEdit::Mark {
+                    units: u32::try_from(text.encode_utf16().count()).unwrap(),
+                    selected: *selected,
+                    replace: replace.map(|replace| replace.range),
+                });
+            }
+            other.len
+        };
+        assert_eq!(
+            delivered(entry),
+            3,
+            "the tell reached the other field: {from:?}"
+        );
+        // The same mark as a composition of its own would replace the
+        // selection.
+        assert_eq!(delivered(TextEntry::fresh(2)), 0);
     }
 
-    /// An activation outside a take (`reclaim`'s) whose run-loop turn
-    /// turns the text system off, by a snapshot or a shut, leaves the input
-    /// context inactive; with nothing in the turn it stays active.
+    /// An activation outside a take (`reclaim`'s, after first responder
+    /// is taken) whose run-loop turn turns the text system off (a snapshot,
+    /// a shut applied at once, or a shut that waits for the input
+    /// context's event) or resigns the window's key status leaves the
+    /// input context inactive; with nothing in the turn, or a snapshot that
+    /// keeps the text system on, it is active.
     #[test]
     fn an_activation_that_turns_the_text_system_off_is_undone() {
+        // (turn, active after, text on after)
         let cases = [
-            None,
-            Some(Turn::Snapshot(ImeMode::Disabled)),
-            Some(Turn::Shut { synced: true }),
+            (None, true, true),
+            (Some(Turn::Snapshot(ImeMode::Password)), true, true),
+            (Some(Turn::Snapshot(ImeMode::Disabled)), false, false),
+            (Some(Turn::Shut { synced: true }), false, false),
+            (Some(Turn::Shut { synced: false }), false, false),
+            (Some(Turn::Key(false)), false, true),
         ];
-        for turn in cases {
+        for (turn, active, on) in cases {
+            // As in `reclaim`, the sync before first responder activates
+            // nothing.
             let view = FakeView::new(true, |_| true);
+            view.first.set(false);
             view.take_snapshot(&snapshot(ImeMode::Text, 0));
-            view.turn.set(turn);
+            assert!(!view.active.get());
+            view.first.set(true);
+            view.turn.set(turn.map(|turn| (0, turn)));
             view.activate_then_check();
-            assert_eq!(view.active.get(), turn.is_none(), "{turn:?}");
-            assert_eq!(view.text_on(), turn.is_none(), "{turn:?}");
+            assert_eq!(view.active.get(), active, "{turn:?}");
+            assert_eq!(view.text_on(), on, "{turn:?}");
+        }
+    }
+
+    /// With no input context (before install's), a mode change stores the
+    /// mode and says whether it changed, and makes no call.
+    #[test]
+    fn with_no_input_context_a_mode_change_makes_no_call() {
+        let view = FakeView::new(true, |_| true);
+        view.context.set(false);
+        assert!(view.apply_mode(ImeMode::Text, false));
+        assert!(!view.apply_mode(ImeMode::Text, false));
+        assert_eq!(view.mode.get(), ImeMode::Text);
+        assert!(view.take_calls().is_empty());
+        assert!(!view.secure.held());
+    }
+
+    /// A mode change activates the input context only for a key window
+    /// whose first responder is the view, as the window is after the
+    /// change's other AppKit calls: here `Disabled` to `Password`, whose
+    /// Roman call runs a turn that makes the window key or resigns it.
+    #[test]
+    fn a_mode_change_activates_the_context_only_when_due() {
+        // (key, first responder, turn inside the Roman call, activated)
+        let cases = [
+            (true, true, None, true),
+            (false, true, None, false),
+            (true, false, None, false),
+            (false, true, Some(Turn::Key(true)), true),
+            (true, true, Some(Turn::Key(false)), false),
+        ];
+        for (key, first, turn, activated) in cases {
+            let view = FakeView::new(key, |_| true);
+            view.first.set(first);
+            view.turn.set(turn.map(|turn| (0, turn)));
+            view.take_snapshot(&snapshot(ImeMode::Password, 0));
+            let case = format!("{key} {first} {turn:?} {:?}", view.take_calls());
+            assert_eq!(view.active.get(), activated, "{case}");
+            assert!(view.undue.borrow().is_empty(), "{case}");
+        }
+    }
+
+    /// A composition's mode change (`Text` to `Password` with marked text)
+    /// makes four AppKit calls: discard, deactivate, Roman, activate. A
+    /// turn inside any of them that moves the window's key status or shuts
+    /// the view leaves secure input held exactly while due, makes no
+    /// activation that is not due, still tells the field once (the
+    /// composition ended either way), and, with `sync`'s tail applied,
+    /// leaves the input context active exactly while an activation is due.
+    #[test]
+    fn a_turn_inside_any_call_of_a_compositions_mode_change_is_followed() {
+        let turns = [
+            (false, Turn::Key(true)),
+            (true, Turn::Key(false)),
+            (true, Turn::Shut { synced: false }),
+        ];
+        for at in 0..4 {
+            for (key, turn) in turns {
+                let view = FakeView::new(key, |_| true);
+                view.take_snapshot(&snapshot(ImeMode::Text, 0));
+                composing(&view);
+                view.turn.set(Some((at, turn)));
+                view.take_snapshot(&snapshot(ImeMode::Password, 0));
+                // None left: the turn ran inside a call. One left: the call
+                // it waits for was not made (the window was not key).
+                let inside = view.turn.take().is_none();
+                if view.shut.get() {
+                    view.apply_mode(ImeMode::Disabled, false);
+                }
+                let case = format!("{at} {key} {turn:?} {:?}", view.take_calls());
+                assert_eq!(
+                    view.secure.held(),
+                    !view.shut.get() && view.key.get(),
+                    "{case}"
+                );
+                assert!(view.undue.borrow().is_empty(), "{case}");
+                assert_eq!(view.told.borrow().len(), 1, "{case}");
+                if inside {
+                    let (key, first) = view.key_and_first();
+                    let due = activates(view.in_force(), key, first);
+                    assert_eq!(view.active.get(), due, "{case}");
+                }
+            }
         }
     }
 
     /// Every order of the view's events (a snapshot's mode, the window
     /// made key or resigned, the view shut outside or inside the input
     /// context's event, and that event's return; and a snapshot whose take
-    /// runs a turn, inside its first AppKit call, in which the window's key
-    /// status moves or the view is shut) holds secure event input exactly
-    /// while a password field has a key window and the view is not shut,
-    /// and leaves the count balanced. The takes run the shipped
-    /// `take_snapshot` and `apply_mode` ([`ModeView`]); the rest is the
-    /// view's own rules (`sync`'s tail, `focus_changed`, `shut`). No
-    /// activation is made for a mode not in force.
+    /// runs a turn, inside its first, second, third or fourth AppKit call,
+    /// in which the window's key status moves or the view is shut) holds
+    /// secure event input exactly while a password field has a key window
+    /// and the view is not shut, and leaves the count balanced. The takes
+    /// run the shipped `take_snapshot` and `apply_mode` ([`ModeView`]); the
+    /// rest is the view's own rules (`sync`'s tail, `focus_changed`,
+    /// `shut`). No activation is made unless it is due ([`activates`]: the
+    /// mode in force on, a key window, the view its first responder, as
+    /// the call is made), and the input context is never left active once
+    /// the mode is `Disabled`.
     #[test]
     fn every_order_of_mode_key_and_shut_holds_secure_input_rightly() {
         use ImeMode::{Disabled, Password, Text};
@@ -2522,19 +2654,25 @@ mod tests {
             Step::ModeAcrossShut(Text),
             Step::ModeAcrossShut(Password),
         ];
-        let rightly = |view: &FakeView, order: &[Step]| {
+        let rightly = |view: &FakeView, at: u8, order: &[Step]| {
             assert_eq!(
                 view.secure.held(),
                 !view.shut.get() && view.mode.get() == Password && view.key.get(),
-                "{order:?}"
+                "{at} {order:?}"
             );
             let calls = view.take_calls();
             assert!(
-                !calls.contains(&(Call::Activate, Disabled)),
-                "activated while off: {order:?} {calls:?}"
+                view.undue.borrow().is_empty(),
+                "activated when not due: {at} {order:?} {calls:?} {:?}",
+                view.undue.borrow()
+            );
+            assert!(
+                !(view.active.get() && view.mode.get() == Disabled),
+                "active while off: {at} {order:?} {calls:?}"
             );
         };
-        for start in [false, true] {
+        // The AppKit call the across steps' turn runs inside.
+        for (at, start) in (0..4).flat_map(|at| [(at, false), (at, true)]) {
             for n in 0..steps.len().pow(4) {
                 let view = FakeView::new(start, record_secure);
                 let mut order = Vec::new();
@@ -2554,7 +2692,7 @@ mod tests {
                             }
                         }
                         Step::ModeAcrossKey(wanted, on) => {
-                            view.turn.set(Some(Turn::Key(on)));
+                            view.turn.set(Some((at, Turn::Key(on))));
                             view.take_snapshot(&snapshot(wanted, 0));
                             // No call: the window moves after the sync.
                             if view.turn.take().is_some() {
@@ -2562,7 +2700,7 @@ mod tests {
                             }
                         }
                         Step::ModeAcrossShut(wanted) => {
-                            view.turn.set(Some(Turn::Shut { synced: false }));
+                            view.turn.set(Some((at, Turn::Shut { synced: false })));
                             view.take_snapshot(&snapshot(wanted, 0));
                             // No call: the view is shut after the sync.
                             let after = view.turn.take().is_some();
@@ -2571,19 +2709,19 @@ mod tests {
                             }
                             // Before the sync's tail, a view shut inside
                             // the take holds nothing.
-                            rightly(&view, &order);
+                            rightly(&view, at, &order);
                             view.apply_mode(Disabled, false);
                         }
                     }
-                    rightly(&view, &order);
+                    rightly(&view, at, &order);
                 }
                 drop(view);
                 let calls = SECURE.with_borrow_mut(std::mem::take);
                 assert!(
                     calls.iter().enumerate().all(|(i, &on)| on == (i % 2 == 0)),
-                    "alternating from a take: {order:?} {calls:?}"
+                    "alternating from a take: {at} {order:?} {calls:?}"
                 );
-                assert_eq!(calls.len() % 2, 0, "balanced: {order:?} {calls:?}");
+                assert_eq!(calls.len() % 2, 0, "balanced: {at} {order:?} {calls:?}");
             }
         }
     }
