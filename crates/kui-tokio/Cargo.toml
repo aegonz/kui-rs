@@ -40,6 +40,12 @@ libc = "0.2.186"
 [dev-dependencies]
 # Multi-thread runtimes and paused time for the tests.
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
+
+# Only the tests that run outside loom use these. The loom models
+# (`tests/loom_outbox.rs`) include the outbox's source by path and name
+# neither, so a `--cfg loom` build (the floor's loom step) does not compile
+# the window, GPU and host crates the harness brings.
+[target.'cfg(not(loom))'.dev-dependencies]
 # The headless window (`Harness`) for the steady-frame and lifetime proofs.
 kui-app = { workspace = true, features = ["testing"] }
 # The counting allocator, allocations and frees by thread.
