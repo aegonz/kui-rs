@@ -20,7 +20,8 @@ use kui_types::{TextCommand, Utf16Range};
 
 use super::{KeyText, Modifiers};
 
-/// What the view knows of a text input it sends ([`crate::window::TextHost`]).
+/// What the view knows of a text input it sends
+/// ([`crate::window::text_view::TextHost`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TextFrom {
     /// Raised inside a key-down, with these modifiers held: its stamp is
