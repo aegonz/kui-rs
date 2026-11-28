@@ -11,8 +11,9 @@
 //! The renderer's rows are judged by their floor too: a row comparison 1
 //! flags on instructions is judged in comparison 2 by its floor over both
 //! comparisons' rounds, with rounds added while the floor does not
-//! replicate. `replay` judges recorded comparisons again with this build's
-//! rules.
+//! replicate; one it flags on off-thread work is judged over both
+//! comparisons' rounds by a sign test (F-445). `replay` judges recorded
+//! comparisons again with this build's rules.
 //! `scripts/v2-ab-check.sh` builds the two commits and calls `compare` once
 //! per tool; docs/perf/v2-ab-check.md says what the numbers mean.
 //!
@@ -72,12 +73,16 @@ const FLOOR_PCT: f64 = 0.75;
 /// How close, in percent of the lower, each side's two lowest readings must
 /// be for its floor to be trusted.
 const REPLICATE_PCT: f64 = 0.3;
-/// The absolute part of a render row's off-thread bar, in instructions per
-/// frame: the A/A battery's 99th percentile of the paired off-thread growth
-/// (F-192 validation 2, 2026-11-23: 30 comparisons of one build against
-/// itself, 330 readings over the render rows, signed p99 3,032 rounded up;
-/// docs/perf/v2-ab-check.md, "The floor").
-const OFF_THREAD_AA_P99: f64 = 3_032.0;
+/// The level, in percent, of the sign test that judges a render row's
+/// off-thread work over the pooled rounds (F-445): a head whose growth is at
+/// most the instruction limit fails it with a chance of at most this,
+/// whatever the rounds' noise; a head no slower than base, far less (an A/A
+/// reads above the limit in under half its rounds). Over comparison 1's 6
+/// and comparison 2's 24 rounds it fails a row when 20 of the 30 read a
+/// growth above the limit. 5 % and not 1 %: at 1 % the count let through
+/// real costs of 1.5 to 3 % on quiet rows that the old median rule refused
+/// (docs/perf/v2-ab-check.md, "The floor").
+const OFF_THREAD_ALPHA_PCT: f64 = 5.0;
 
 /// The limits every comparison uses. They are fixed in the tool, not taken
 /// from the command line: the script runs base's copy of the tool, so a PR
@@ -88,7 +93,7 @@ const LIMITS: Limits = Limits {
     bytes_per_frame: BYTES_PER_FRAME,
     floor: FLOOR_PCT / 100.0,
     replicate: REPLICATE_PCT / 100.0,
-    off_thread_floor: OFF_THREAD_AA_P99,
+    off_thread_alpha: OFF_THREAD_ALPHA_PCT / 100.0,
 };
 
 /// How many rounds each step of a comparison runs.
@@ -96,11 +101,19 @@ const LIMITS: Limits = Limits {
 struct Plan {
     /// Comparison 1. Even, so each side runs first equally often.
     first: usize,
-    /// Comparison 2 when no render row's instruction rule is in question.
+    /// Comparison 2 when no render row's instruction or off-thread rule is
+    /// in question.
     second: usize,
-    /// Comparison 2 when one is: its floor is then judged over these and
-    /// comparison 1's rounds together.
+    /// Comparison 2 when a render row's instruction rule is: its floor is
+    /// then judged over these and comparison 1's rounds together.
     floor_second: usize,
+    /// Comparison 2 when a render row's off-thread rule is (whatever else
+    /// is): its off-thread work is then judged over these and comparison 1's
+    /// rounds together, by the sign test (F-445). A count needs more rounds
+    /// than a median for the same growth: resampled from the recorded
+    /// rounds, 30 refuse a +3 % growth on `render/composite_only` 60 times in
+    /// 100 (docs/perf/v2-ab-check.md compares shorter pools).
+    off_thread_second: usize,
     /// Rounds added at a time while a floor does not replicate.
     extend: usize,
     /// The most rounds pooled; a floor that still does not replicate cannot
@@ -112,6 +125,7 @@ const PLAN: Plan = Plan {
     first: 6,
     second: 6,
     floor_second: 12,
+    off_thread_second: 24,
     extend: 6,
     max_pooled: 30,
 };
@@ -204,6 +218,11 @@ struct ReplayArgs {
     /// Workload name prefixes the planted regression applies to.
     #[arg(long = "inject-workload")]
     inject_workloads: Vec<String>,
+    /// Plant it as off-thread work: add the same share of head's frame-thread
+    /// instructions to its process total and span only, the frame thread left
+    /// as it was (F-445: the rule a render row's off-thread work answers to).
+    #[arg(long)]
+    inject_off_thread: bool,
     /// Print each comparison's whole text after its line.
     #[arg(long)]
     verbose: bool,
@@ -483,7 +502,9 @@ impl Source for Recorded {
 /// in both. A render row flagged on instructions is judged in comparison 2
 /// by its floor over comparison 1's rounds and comparison 2's together, with
 /// rounds added while the floor does not replicate (up to `plan.max_pooled`;
-/// past it the comparison could not measure). Returns the status and
+/// past it the comparison could not measure). A render row flagged on
+/// off-thread work is judged over comparison 1's rounds and comparison 2's
+/// together by the sign test ([`Stage::PooledOffThread`]). Returns the status and
 /// everything to print, its lines from the tool `name`. Rounds, reports and
 /// the history go where `record` says, as they are made.
 fn compare_command(
@@ -529,15 +550,21 @@ fn comparison(
             flagged.push(workload.clone());
         }
     }
-    let by_floor: Vec<String> = flagged
-        .iter()
-        .filter(|w| judged_by_floor(w) && first.contains(&((*w).clone(), Rule::Instructions)))
-        .cloned()
-        .collect();
-    let count = if by_floor.is_empty() {
-        plan.second
-    } else {
+    let flagged_on = |rule: Rule| -> Vec<String> {
+        flagged
+            .iter()
+            .filter(|w| judged_by_floor(w) && first.contains(&((*w).clone(), rule)))
+            .cloned()
+            .collect()
+    };
+    let by_floor = flagged_on(Rule::Instructions);
+    let off_pooled = flagged_on(Rule::OffThread);
+    let count = if !off_pooled.is_empty() {
+        plan.off_thread_second
+    } else if !by_floor.is_empty() {
         plan.floor_second
+    } else {
+        plan.second
     };
     let _ = writeln!(
         text,
@@ -572,6 +599,15 @@ fn comparison(
         second.extend(pooled.failing);
         pooled.unmeasured
     };
+    if !off_pooled.is_empty() {
+        second.extend(pool_off_thread(
+            name,
+            record,
+            [&rounds_1, &rounds_2],
+            &off_pooled,
+            text,
+        )?);
+    }
     let both: Vec<(String, Rule)> = first
         .iter()
         .filter(|pair| second.contains(pair))
@@ -609,6 +645,40 @@ fn comparison(
         "{name}: result: pass (the first comparison's failures did not repeat)"
     );
     Ok(Status::Pass)
+}
+
+/// Judge the `off_pooled` workloads' off-thread work over `rounds`
+/// (comparison 1's and 2's) pooled, by the sign test
+/// ([`Stage::PooledOffThread`]); the rules they broke.
+fn pool_off_thread(
+    name: &str,
+    record: &Record<'_>,
+    rounds: [&[Round]; 2],
+    off_pooled: &[String],
+    text: &mut String,
+) -> Result<Vec<(String, Rule)>, Status> {
+    // F-445: a noisy row's median off-thread growth reads above the limit by chance in one
+    // comparison of three (band_tick_busy); 20 of 30 rounds above it, a chance of 4.94 % at
+    // most for a head no slower than the limit.
+    let pool: Vec<Round> = rounds
+        .iter()
+        .flat_map(|rounds| select(rounds, off_pooled))
+        .collect();
+    let _ = writeln!(
+        text,
+        "== pooled off-thread: {} rounds of {}",
+        pool.len(),
+        off_pooled.join(", ")
+    );
+    let rows = judge(
+        name,
+        record,
+        &pool,
+        Stage::PooledOffThread,
+        "pooled-off-thread",
+        text,
+    )?;
+    Ok(compare::failing(&rows))
 }
 
 /// What the pooled rounds found: the rules the trusted floors broke, and the
@@ -719,7 +789,7 @@ fn take(
 }
 
 /// Judge `rounds` as `stage` reads the rules, then report and log the rows
-/// as comparison `number` (`1`, `2` or `pooled`).
+/// as comparison `number` (`1`, `2`, `pooled` or `pooled-off-thread`).
 fn judge(
     name: &str,
     record: &Record<'_>,
@@ -765,10 +835,14 @@ fn cannot_compare(name: &str, mismatch: &compare::Mismatch, text: &mut String) -
 struct Inject {
     pct: f64,
     workloads: Vec<String>,
+    /// Off the frame thread: the share goes to the process total and span alone.
+    off_thread: bool,
 }
 
 impl Inject {
-    /// Add the planted share to head's runs of the named workloads.
+    /// Add the planted share (of head's frame-thread instructions) to head's
+    /// runs of the named workloads: to the frame thread and process alike, or,
+    /// `off_thread`, to the process total and span alone.
     fn apply(&self, rounds: &mut [Round]) {
         if self.pct == 0.0 {
             return;
@@ -780,11 +854,15 @@ impl Inject {
                     continue;
                 }
                 let added = share(run.thread_instructions);
-                run.thread_instructions += added;
                 run.process_instructions += added;
+                if !self.off_thread {
+                    run.thread_instructions += added;
+                }
                 if run.span_process_instructions > 0 {
-                    run.span_thread_instructions += added;
                     run.span_process_instructions += added;
+                    if !self.off_thread {
+                        run.span_thread_instructions += added;
+                    }
                 }
             }
         }
@@ -852,9 +930,13 @@ fn replay(name: &str, args: &ReplayArgs, out: &mut dyn std::io::Write) -> Result
     if args.inject_pct > 0.0 && args.inject_workloads.is_empty() {
         bail!("--inject-pct needs --inject-workload: the workloads it applies to");
     }
+    if args.inject_off_thread && args.inject_pct == 0.0 {
+        bail!("--inject-off-thread needs --inject-pct: the share it plants");
+    }
     let inject = Inject {
         pct: args.inject_pct,
         workloads: args.inject_workloads.clone(),
+        off_thread: args.inject_off_thread,
     };
     let mut status = Status::Pass;
     for dir in &args.dirs {
@@ -1381,18 +1463,22 @@ mod tests {
         );
     }
 
+    /// A render row's run, 200,000 frame-thread instructions a frame (a render
+    /// row's size; the 1 % off-thread limit is then 2,000 a frame), with `off`
+    /// instructions in all off the frame thread.
+    fn off_thread_run(w: &str, off: u64) -> WorkloadRun {
+        let mut r = run(w, 20_000_000, 50);
+        r.process_instructions += off;
+        r
+    }
+
     #[test]
-    fn an_off_thread_flag_on_a_render_row_takes_six_rounds_and_no_pool() {
+    fn an_off_thread_flag_on_a_render_row_is_judged_over_the_pooled_rounds() {
         let dir = scratch_dir("render-off-thread");
-        // Head's frame thread is base's, 200,000 instructions a frame (a
-        // render row's size); 5 % of it moved off the thread: 10,000 a
-        // frame, over the bar (the A/A p99, 3,032 a frame).
-        let mut fake = Scripted::new(&["render/a"], |side, _, w| {
-            let mut r = run(w, 20_000_000, 50);
-            if side == Side::Head {
-                r.process_instructions += 1_000_000;
-            }
-            r
+        // 5 % of head's frame thread moved off it (10,000 a frame), every round.
+        let mut fake = Scripted::new(&["render/a"], |side, _, w| match side {
+            Side::Base => off_thread_run(w, 0),
+            Side::Head => off_thread_run(w, 1_000_000),
         });
         let (status, text) = fake.compare_in(&dir);
         assert_eq!(status, Status::Regression, "{text}");
@@ -1400,9 +1486,279 @@ mod tests {
             text.contains("kui-ab: result: FAIL in both comparisons: render/a (off-thread)"),
             "{text}"
         );
+        // Six rounds, then 24, judged together: 30 rounds, all above the bar.
+        assert_eq!(fake.calls.len(), 12 + 48, "{text}");
+        assert_eq!(read_rounds(&dir.join("rounds-2.json")).len(), 24);
+        assert!(
+            text.contains("== pooled off-thread: 30 rounds of render/a"),
+            "{text}"
+        );
+        assert!(
+            text.contains("30 of 30 rounds read an off-thread growth"),
+            "{text}"
+        );
+        assert!(dir.join("report-pooled-off-thread.txt").exists());
+        // No floor pool: the row's instructions never broke a rule.
+        assert!(!text.contains("== pooled: "), "{text}");
+        assert!(!dir.join("report-pooled.txt").exists());
+        let log = std::fs::read_to_string(dir.join("history.log")).unwrap();
+        let line = log
+            .lines()
+            .find(|line| line.contains("comparison=pooled-off-thread"))
+            .unwrap_or_else(|| panic!("{log}"));
+        assert!(line.contains("off_thread_above=30/30"), "{line}");
+        assert!(line.contains("rounds=30"), "{line}");
+    }
+
+    /// Head's off-thread growth in round `call`: 5 % of the frame thread above
+    /// base, or 5 % below it, in a fixed order: comparison 1 holds 4 above of 6
+    /// (its median is +5 %), comparison 2 13 of 24 (its median +5 % too), the
+    /// pool 17 of 30.
+    fn noisy_off(call: usize) -> i64 {
+        const ABOVE: [bool; 30] = [
+            true, false, true, true, false, true, // comparison 1
+            true, false, true, false, true, true, false, true, false, true, false,
+            true, // 7 of 12
+            false, true, true, false, true, false, true, false, true, true, false,
+            false, // 6 of 12
+        ];
+        if ABOVE[call.min(29)] {
+            1_000_000
+        } else {
+            -1_000_000
+        }
+    }
+
+    #[test]
+    fn a_noisy_off_thread_flag_the_pool_does_not_confirm_passes() {
+        let dir = scratch_dir("render-off-thread-noise");
+        // Base's own off-thread work, 10 % of its frame thread, so head can read below it.
+        let mut fake = Scripted::new(&["render/a"], |side, call, w| match side {
+            Side::Base => off_thread_run(w, 2_000_000),
+            Side::Head => off_thread_run(w, (2_000_000 + noisy_off(call)) as u64),
+        });
+        let (status, text) = fake.compare_in(&dir);
+        // Comparison 2's median alone breaks the rule again (the old rule's chance refusal);
+        // the pool's count does not.
+        assert_eq!(status, Status::Pass, "{text}");
+        assert!(
+            text.contains("kui-ab: render/a (off-thread) failed the first comparison"),
+            "{text}"
+        );
+        assert!(
+            text.contains("17 of 30 rounds read an off-thread growth"),
+            "{text}"
+        );
+        assert!(
+            text.contains("the rule fails it at 20 (a one-sided sign test at 5.00 %)"),
+            "{text}"
+        );
+        assert!(text.contains("did not repeat"), "{text}");
+    }
+
+    #[test]
+    fn a_planted_off_thread_slowdown_under_noise_is_refused() {
+        let dir = scratch_dir("render-off-thread-plant");
+        // The noise above, and 7.5 % of the frame thread planted off it: every round reads
+        // at least +2.5 %, over the 1 % limit the pool counts against.
+        let mut fake = Scripted::new(&["render/a"], |side, call, w| match side {
+            Side::Base => off_thread_run(w, 2_000_000),
+            Side::Head => off_thread_run(w, (2_000_000 + 1_500_000 + noisy_off(call)) as u64),
+        });
+        let (status, text) = fake.compare_in(&dir);
+        assert_eq!(status, Status::Regression, "{text}");
+        assert!(
+            text.contains("30 of 30 rounds read an off-thread growth"),
+            "{text}"
+        );
+        assert!(
+            text.contains("kui-ab: result: FAIL in both comparisons: render/a (off-thread)"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_real_cost_just_over_the_limit_is_flagged_and_refused() {
+        let dir = scratch_dir("render-off-thread-over-the-limit");
+        // F-333's case: +1.3 % of the frame thread, every round. F-192's allowance (3,032 a
+        // frame, 1.516 % of this row) let comparison 1 pass it; the limit flags it, and the pool
+        // refuses it.
+        let mut fake = Scripted::new(&["render/a"], |side, _, w| match side {
+            Side::Base => off_thread_run(w, 0),
+            Side::Head => off_thread_run(w, 260_000),
+        });
+        let (status, text) = fake.compare_in(&dir);
+        assert_eq!(status, Status::Regression, "{text}");
+        assert!(
+            text.contains("30 of 30 rounds read an off-thread growth above its bar (+1.000 %)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("kui-ab: result: FAIL in both comparisons: render/a (off-thread)"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_host_rows_off_thread_work_is_still_judged_on_comparison_2() {
+        let dir = scratch_dir("host-off-thread");
+        let mut fake = Scripted::new(&["host/a"], |side, _, w| match side {
+            Side::Base => off_thread_run(w, 0),
+            Side::Head => off_thread_run(w, 1_000_000),
+        });
+        let (status, text) = fake.compare_in(&dir);
+        assert_eq!(status, Status::Regression, "{text}");
+        assert!(
+            text.contains("kui-ab: result: FAIL in both comparisons: host/a (off-thread)"),
+            "{text}"
+        );
+        // Six rounds and six: no pool of either kind.
         assert_eq!(fake.calls.len(), 12 + 12, "{text}");
         assert!(!text.contains("== pooled"), "{text}");
-        assert!(!dir.join("report-pooled.txt").exists());
+    }
+
+    #[test]
+    fn a_render_row_flagged_on_both_rules_gets_both_pools() {
+        let dir = scratch_dir("render-both");
+        // Head's frame thread 2 % above base's, and 5 % of base's frame thread off it.
+        let mut fake = Scripted::new(&["render/a"], |side, _, w| match side {
+            Side::Base => off_thread_run(w, 0),
+            Side::Head => {
+                let mut r = run(w, 20_400_000, 50);
+                r.process_instructions += 1_000_000;
+                r
+            }
+        });
+        let (status, text) = fake.compare_in(&dir);
+        assert_eq!(status, Status::Regression, "{text}");
+        assert!(
+            text.contains(
+                "kui-ab: result: FAIL in both comparisons: render/a (instructions+off-thread)"
+            ),
+            "{text}"
+        );
+        assert_eq!(fake.calls.len(), 12 + 48, "{text}");
+        assert!(text.contains("== pooled: 30 rounds of render/a"), "{text}");
+        assert!(
+            text.contains("== pooled off-thread: 30 rounds of render/a"),
+            "{text}"
+        );
+    }
+
+    /// A render row's run with an unreplicated floor (base 200,000 a frame; head's round 0 the
+    /// same, every later round 3 % and more above it, 1 % more each) and head's off-thread work
+    /// `off` above base's 10 %.
+    fn floor_loose_run(side: Side, call: usize, w: &str, off: i64) -> WorkloadRun {
+        let thread = match side {
+            Side::Head if call > 0 => 20_600_000 + 200_000 * call as u64,
+            _ => 20_000_000,
+        };
+        let mut r = run(w, thread, 50);
+        r.process_instructions += match side {
+            Side::Base => 2_000_000,
+            Side::Head => (2_000_000 + off) as u64,
+        };
+        r
+    }
+
+    #[test]
+    fn an_off_thread_pool_that_passes_beside_an_unreplicated_floor_cannot_measure() {
+        // The motion gallery's case: the off-thread pool clears the row (17 of 30), so what is
+        // left is a floor that never replicates: could not measure, never a pass.
+        let dir = scratch_dir("render-off-thread-floor-loose");
+        let mut fake = Scripted::new(&["render/a"], |side, call, w| {
+            floor_loose_run(side, call, w, noisy_off(call))
+        });
+        let (status, text) = fake.compare_in(&dir);
+        assert_eq!(status, Status::CouldNotMeasure, "{text}");
+        assert!(
+            text.contains("kui-ab: render/a (instructions+off-thread) failed the first comparison"),
+            "{text}"
+        );
+        // Comparison 2's 24 rounds fill the floor pool to 30: nothing is added.
+        assert_eq!(fake.calls.len(), 2 * 30, "{text}");
+        assert!(
+            text.contains("17 of 30 rounds read an off-thread growth"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "kui-ab: result: could not measure: the floor of render/a did not replicate \
+                 within 30 rounds"
+            ),
+            "{text}"
+        );
+        // The same floor beside an off-thread cost the pool confirms is a regression.
+        let dir = scratch_dir("render-off-thread-floor-loose-cost");
+        let mut fake = Scripted::new(&["render/a"], |side, call, w| {
+            floor_loose_run(side, call, w, 1_000_000)
+        });
+        let (status, text) = fake.compare_in(&dir);
+        assert_eq!(status, Status::Regression, "{text}");
+        assert!(
+            text.contains("kui-ab: the floor of render/a did not replicate within 30 rounds"),
+            "{text}"
+        );
+        assert!(
+            text.contains("kui-ab: result: FAIL in both comparisons: render/a (off-thread)"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_host_row_beside_a_render_off_thread_flag_is_judged_on_comparison_2s_24_rounds() {
+        let dir = scratch_dir("host-beside-render-off-thread");
+        // host/a moves 5 % of its frame thread off it in every round; render/b's off-thread
+        // noise is flagged in comparison 1 and cleared by its pool (17 of 30).
+        let mut fake = Scripted::new(&["host/a", "render/b"], |side, call, w| match (side, w) {
+            (Side::Base, "host/a") => off_thread_run(w, 0),
+            (Side::Head, "host/a") => off_thread_run(w, 1_000_000),
+            (Side::Base, _) => off_thread_run(w, 2_000_000),
+            (Side::Head, _) => off_thread_run(w, (2_000_000 + noisy_off(call)) as u64),
+        });
+        let (status, text) = fake.compare_in(&dir);
+        assert_eq!(status, Status::Regression, "{text}");
+        assert_eq!(fake.calls.len(), 12 + 48, "{text}");
+        assert_eq!(read_rounds(&dir.join("rounds-2.json")).len(), 24);
+        assert!(
+            text.contains("== pooled off-thread: 30 rounds of render/b"),
+            "{text}"
+        );
+        assert!(
+            text.contains("kui-ab: result: FAIL in both comparisons: host/a (off-thread)"),
+            "{text}"
+        );
+    }
+
+    /// Head's off-thread growth in round `call`, +5 % or -5 % of the frame thread: comparison 1
+    /// holds 4 above of 6 (so it flags the row), and `above` of the 30 pooled rounds are.
+    fn counted_off(call: usize, above: usize) -> i64 {
+        const FIRST: [bool; 6] = [true, false, true, true, false, true];
+        let up = if call < 6 {
+            FIRST[call]
+        } else {
+            call - 6 < above - 4
+        };
+        if up { 1_000_000 } else { -1_000_000 }
+    }
+
+    #[test]
+    fn the_pool_fails_a_row_at_20_of_30_rounds_and_passes_it_at_19() {
+        for (above, status) in [(19, Status::Pass), (20, Status::Regression)] {
+            let dir = scratch_dir(&format!("render-off-thread-{above}-of-30"));
+            let mut fake = Scripted::new(&["render/a"], move |side, call, w| match side {
+                Side::Base => off_thread_run(w, 2_000_000),
+                Side::Head => off_thread_run(w, (2_000_000 + counted_off(call, above)) as u64),
+            });
+            let (got, text) = fake.compare_in(&dir);
+            assert_eq!(got, status, "{text}");
+            assert!(
+                text.contains(&format!(
+                    "{above} of 30 rounds read an off-thread growth above its bar"
+                )),
+                "{text}"
+            );
+        }
     }
 
     #[test]
@@ -1449,6 +1805,7 @@ mod tests {
         let none = Inject {
             pct: 0.0,
             workloads: Vec::new(),
+            off_thread: false,
         };
         let (status, text) = replay_dir("kui-ab", &dir, &none).unwrap();
         assert_eq!(
@@ -1475,12 +1832,28 @@ mod tests {
                 dirs: vec![PathBuf::from("/nonexistent")],
                 inject_pct: pct,
                 inject_workloads: workloads,
+                inject_off_thread: false,
                 verbose: false,
             };
             let mut out = Vec::new();
             assert!(replay("kui-ab", &args, &mut out).is_err(), "{pct}");
             assert!(out.is_empty(), "{pct}");
         }
+        // An off-thread plant of nothing.
+        let args = ReplayArgs {
+            dirs: vec![PathBuf::from("/nonexistent")],
+            inject_pct: 0.0,
+            inject_workloads: vec!["render/".to_owned()],
+            inject_off_thread: true,
+            verbose: false,
+        };
+        let error = replay("kui-ab", &args, &mut Vec::new())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("--inject-off-thread needs --inject-pct"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -1503,6 +1876,7 @@ mod tests {
             dirs: vec![empty.clone(), dir.clone()],
             inject_pct: 0.0,
             inject_workloads: Vec::new(),
+            inject_off_thread: false,
             verbose: false,
         };
         let mut out = Vec::new();
@@ -1537,6 +1911,7 @@ mod tests {
         let plant = Inject {
             pct: 2.0,
             workloads: vec!["render/".to_owned()],
+            off_thread: false,
         };
         let (status, text) = replay_dir("kui-ab", &dir, &plant).unwrap();
         assert_eq!(status, Status::Error, "{text}");
@@ -1580,5 +1955,83 @@ mod tests {
         );
         assert_eq!(rounds[0].head[0].thread_instructions, 1_000_000);
         assert_eq!(rounds[0].base[1].thread_instructions, 1_000_000);
+        // An off-thread plant adds to the process total alone (and the span, when recorded).
+        let off = Inject {
+            off_thread: true,
+            ..plant
+        };
+        let mut rounds = read_rounds(&dir.join("rounds-1.json"));
+        off.apply(&mut rounds);
+        let planted = &rounds[0].head[1];
+        assert_eq!(
+            (planted.thread_instructions, planted.process_instructions),
+            (1_000_000, 1_020_000)
+        );
+    }
+
+    /// A render row's run read over its whole span, as every real render row is: `thread` on
+    /// the frame thread (and the span's), and `off` more in the span's process.
+    fn span_run(w: &str, thread: u64, off: u64) -> WorkloadRun {
+        let mut r = run(w, thread, 50);
+        r.span_thread_instructions = thread;
+        r.span_process_instructions = thread + off;
+        r
+    }
+
+    #[test]
+    fn a_replay_plants_off_thread_work_in_the_span_and_the_pool_refuses_it() {
+        let dir = scratch_dir("replay-off-thread-span");
+        let mut fake = Scripted::new(&["render/a"], |_, _, w| span_run(w, 20_000_000, 2_000_000));
+        assert_eq!(fake.compare_in(&dir).0, Status::Pass);
+        let first = read_rounds(&dir.join("rounds-1.json"));
+        // An off-thread plant adds to the process and the span's process; one on the frame
+        // thread adds to both threads too, so the span's off-thread work stays.
+        let off = Inject {
+            pct: 5.0,
+            workloads: vec!["render/".to_owned()],
+            off_thread: true,
+        };
+        let on = Inject {
+            off_thread: false,
+            workloads: off.workloads.clone(),
+            ..off
+        };
+        let counts = |inject: &Inject| {
+            let mut rounds = first.clone();
+            inject.apply(&mut rounds);
+            let head = &rounds[0].head[0];
+            (
+                head.thread_instructions,
+                head.process_instructions,
+                head.span_thread_instructions,
+                head.span_process_instructions,
+            )
+        };
+        assert_eq!(
+            counts(&off),
+            (20_000_000, 21_000_000, 20_000_000, 23_000_000)
+        );
+        assert_eq!(
+            counts(&on),
+            (21_000_000, 21_000_000, 21_000_000, 23_000_000)
+        );
+        // End to end over a recorded comparison 2 of the plan's 24 rounds: comparison 1 flags
+        // the planted span, and the pool counts all 30 rounds above the limit.
+        let second: Vec<Round> = first.iter().cycle().take(24).cloned().collect();
+        std::fs::write(
+            dir.join("rounds-2.json"),
+            serde_json::to_string(&second).unwrap(),
+        )
+        .unwrap();
+        let (status, text) = replay_dir("kui-ab", &dir, &off).unwrap();
+        assert_eq!(status, Status::Regression, "{text}");
+        assert!(
+            text.contains("30 of 30 rounds read an off-thread growth"),
+            "{text}"
+        );
+        assert!(
+            text.contains("kui-ab: result: FAIL in both comparisons: render/a (off-thread)"),
+            "{text}"
+        );
     }
 }
