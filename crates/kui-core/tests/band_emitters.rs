@@ -945,7 +945,8 @@ fn steady_band_frames_allocate_nothing_with_planted_box_control() {
     );
     drop(boxed);
 
-    #[cfg(not(feature = "mutants"))]
+    // The overflow counter's count and last offender are test-only.
+    #[cfg(not(any(feature = "mutants", feature = "counters")))]
     assert!(
         std::mem::size_of::<Phases>() <= 3368,
         "Phases grew past 3368 B: {}",

@@ -6,7 +6,7 @@
 //! device-pixel tiers follow the scale, even with the box unchanged; a dry
 //! query and a refused ask; a feel with another inset moves the boxes, one
 //! with the same inset writes no row; Fit and Clip constraints and the
-//! clip row; a frame with no inner area hides its content; a tile's scroll
+//! clip row; a Fit content that fits counting no overflow; a frame with no inner area hides its content; a tile's scroll
 //! handing the wheel to the page at its end; hysteresis kept in the frame;
 //! Props that write only what changed; a warm resize of 64 frames
 //! allocating nothing; the grip; and inert handles.
@@ -17,12 +17,12 @@ use std::time::Instant;
 
 use kui_core::cells::Local;
 use kui_core::input::{CursorIcon, Input, Pending, Point, Stamp, WheelPhase};
-use kui_core::layout::{Constraints, Size, snap};
+use kui_core::layout::{Constraints, Flex, Size, SizedBox, snap};
 use kui_core::node::{LaneBits, MountSpec, NodeId, NodeKind};
 use kui_core::phase::{
     BUILD, Body, BuildCx, Config, MEASURE, MeasureCx, PAINT, PROPS, Phases, Rd, StateId, lane,
 };
-use kui_core::visits::Visits;
+use kui_core::visits::{OverflowSite, Visits};
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_dashboard::{
     Breakpoint, Breakpoints, Compact, DashState, Dashboard, GridBody, GridSpec, GripBody,
@@ -70,6 +70,8 @@ const BARE: TileKind = TileKind(6);
 const FEED: TileKind = TileKind(7);
 /// A 6×3 tile with one threshold at 900 device pixels wide.
 const SCALED: TileKind = TileKind(8);
+/// A 3×2 tile whose `Fit` content is an inflexible row far wider than it.
+const OVER: TileKind = TileKind(9);
 
 /// The probe's Raised recipe with a 3-point rim: an inset of 6 points
 /// where the probe's is 5.
@@ -132,6 +134,7 @@ impl Tiles for Bench {
                 .with_overflow(Overflow::Scroll(ScrollAxes::Vertical))
                 .with_tiers(Tiers::points(TierAxis::Width, &[300.0], 0.0)),
             SCALED => Sizing::new(6, 3).with_tiers(Tiers::pixels(TierAxis::Width, &[900.0], 0.0)),
+            OVER => Sizing::new(3, 2),
             _ => return None,
         };
         Some(sizing)
@@ -139,6 +142,12 @@ impl Tiles for Bench {
 
     fn view(&self, at: TileAt, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
         VIEWED.with(|log| log.borrow_mut().push(at));
+        if at.kind == OVER {
+            ui.row(Flex::row(), |ui| {
+                ui.sized(SizedBox::fixed(Size::new(2_000.0, 10.0)), |_| {});
+            });
+            return;
+        }
         let tall = if matches!(at.kind, LIST | FEED) {
             1_000.0
         } else {
@@ -889,6 +898,39 @@ fn a_scale_change_moves_a_pixel_tier_and_not_a_point_tier() {
     window.viewport(1_300, 800, 1.0);
     window.frame();
     assert_eq!(tiers(&window), [Some(Tier(0)), Some(Tier(1))]);
+}
+
+/// A `Fit` content that fits counts no overflow in the frames that lay
+/// it out, through a resize, at each scale and at odd pixel sizes, in a
+/// window holding only content that fits (the dashboard's page scrolls
+/// and is not counted). The control: a `Fit` content far wider than its
+/// box counts, and the row that put its child out is named.
+#[test]
+fn a_fit_content_that_fits_counts_no_overflow() {
+    for scale in [1.0_f32, 1.25, 1.75] {
+        for width in [1_000_u32, 1_037] {
+            let mut window = Window::new(width, 800, scale);
+            window.add(1, WIDE, None);
+            window.add(2, HEADED, None);
+            window.add(3, BARE, None);
+            let step = window.frame();
+            assert!(step.placements() > 0, "the control: laid out");
+            let last = window.phases.last_overflow();
+            assert_eq!(step.overflows(), 0, "{width} pt at {scale}: {last:?}");
+            window.viewport(width - 37, 761, scale);
+            let step = window.frame();
+            assert!(step.placements() > 0, "the control: laid out again");
+            let last = window.phases.last_overflow();
+            assert_eq!(step.overflows(), 0, "resized at {scale}: {last:?}");
+        }
+    }
+    let mut window = Window::new(1_000, 800, 1.0);
+    window.add(1, OVER, None);
+    assert_eq!(window.frame().overflows(), 1);
+    let last = window.phases.last_overflow().expect("named");
+    assert_eq!(last.site, OverflowSite::Place);
+    let content = window.content(window.tile(1));
+    assert_eq!(Some(last.node), window.children(content).first().copied());
 }
 
 /// Fit gives the content exactly its box and Clip at most its box; each

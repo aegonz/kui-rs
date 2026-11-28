@@ -315,6 +315,9 @@ pub(crate) struct Layout {
     /// Text verb calls in a window with no text engine
     /// ([`super::Phases::textless_measures`]).
     pub(crate) textless: u64,
+    /// The last overflow counted ([`super::Phases::last_overflow`]).
+    #[cfg(any(test, feature = "counters"))]
+    pub(crate) last_overflow: Option<crate::visits::Overflow>,
     #[cfg(feature = "mutants")]
     pub(crate) mutant: Option<LayoutMutant>,
 }
@@ -341,6 +344,8 @@ impl Layout {
             stale_sizes: false,
             scratch: String::new(),
             textless: 0,
+            #[cfg(any(test, feature = "counters"))]
+            last_overflow: None,
             #[cfg(feature = "mutants")]
             mutant: None,
         }

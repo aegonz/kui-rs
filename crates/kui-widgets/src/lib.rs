@@ -96,6 +96,7 @@
 pub mod ab;
 mod button;
 pub mod chassis;
+mod clip;
 mod container;
 mod control;
 mod divider;
@@ -136,6 +137,8 @@ pub(crate) mod kinds {
     pub(crate) const SCROLL: NodeKind = NodeKind::new(6);
     pub(crate) const SCROLL_PORT: NodeKind = NodeKind::new(8);
     pub(crate) const SCROLL_BAR: NodeKind = NodeKind::new(9);
+    pub(crate) const CLIP: NodeKind = NodeKind::new(10);
+    pub(crate) const SURFACE_CLIPPED: NodeKind = NodeKind::new(11);
 }
 
 /// Finite positive length, or `0.0`.
@@ -152,6 +155,7 @@ mod tests;
 
 pub use button::{Button, ButtonBody, Click, CueTrigger, CueWatch, Interaction, Response};
 pub use chassis::{CUES, Cue, Cues};
+pub use clip::{Clip, ClipBody};
 pub use container::{Container, GridLayout, Tracks};
 pub use divider::{Divider, DividerBody};
 pub use feel::{ChassisSpec, Feel, Finish, Part, PartDraw, Recipe, State, paint_part};
@@ -176,7 +180,10 @@ pub use scroll::{
     chassis_inset,
 };
 pub use spacer::{Spacer, SpacerBody};
-pub use surface::{Elevation, Surface, SurfaceBody};
+pub use surface::{
+    ClippedSurface, ClippedSurfaceBody, Elevation, Surface, SurfaceBody, SurfaceProps,
+    chassis_clip_box,
+};
 pub use text::{InlineText, InlineTextFull, Text};
 pub use theme::{AccentBlock, ChromeBlock, Palette, Scheme, Token};
 pub use themes::{FeelId, PaletteId, SchemeId, ThemeState, ThemeWrite, Themes};

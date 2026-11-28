@@ -10,7 +10,9 @@
 //!   crate that joins them. Among KUI crates the core reaches only the
 //!   plain data and the text engine ([`CORE_ALLOWED`]). Only a
 //!   dev-dependency turns on `kui-core`'s `mutants` feature, so no build
-//!   that ships can carry a planted bug.
+//!   that ships can carry a planted bug, and only a dev-dependency other
+//!   than kui-render-bench's turns on its `counters` (the overflow
+//!   counter), so no build that ships or measures counts.
 //! - **The facade** (F-212): `kui` depends on exactly the KUI crates it
 //!   joins and on nothing else ([`FACADE_DIRECT`] under every feature,
 //!   [`FACADE_DIRECT_DEFAULT`] by default, with `kui-tokio` only behind its
@@ -843,17 +845,18 @@ fn kui_proofs_builds_without_testing_or_mutants_and_reaches_no_facade() {
     }
 }
 
-/// Every manifest's ask for `kui-core`'s `mutants`: `(package, how)`, where
-/// `how` names the dependency kind (`normal`, `dev`, `build`) or the
-/// feature that forwards it.
-fn mutant_asks(metadata: &Value) -> Vec<(String, String)> {
+/// Every manifest's ask for `kui-core`'s feature `wanted`: `(package,
+/// how)`, where `how` names the dependency kind (`normal`, `dev`, `build`)
+/// or the feature that forwards it.
+fn core_feature_asks(metadata: &Value, wanted: &str) -> Vec<(String, String)> {
+    let forwarded = format!("/{wanted}");
     let mut asks = Vec::new();
     for package in metadata["packages"].as_array().expect("packages") {
         let name = package["name"].as_str().expect("name");
         for dep in package["dependencies"].as_array().expect("dependencies") {
             let features = dep["features"].as_array().expect("dependency features");
-            let mutants = features.iter().any(|f| f.as_str() == Some("mutants"));
-            if dep["name"].as_str() == Some("kui-core") && mutants {
+            let asked = features.iter().any(|f| f.as_str() == Some(wanted));
+            if dep["name"].as_str() == Some("kui-core") && asked {
                 let kind = dep["kind"].as_str().unwrap_or("normal");
                 asks.push((name.to_owned(), kind.to_owned()));
             }
@@ -861,7 +864,7 @@ fn mutant_asks(metadata: &Value) -> Vec<(String, String)> {
         for (feature, enables) in package["features"].as_object().expect("features") {
             let forwards = enables.as_array().expect("feature list").iter().any(|f| {
                 f.as_str()
-                    .is_some_and(|f| f.ends_with("/mutants") && f.starts_with("kui-core"))
+                    .is_some_and(|f| f.ends_with(&forwarded) && f.starts_with("kui-core"))
             });
             if forwards {
                 asks.push((name.to_owned(), format!("feature {feature}")));
@@ -876,7 +879,7 @@ fn mutant_asks(metadata: &Value) -> Vec<(String, String)> {
 /// ask, so a reading that found no ask at all would fail here.
 #[test]
 fn only_a_dev_dependency_plants_mutants() {
-    let asks = mutant_asks(metadata());
+    let asks = core_feature_asks(metadata(), "mutants");
     assert!(
         asks.contains(&("kui-app".to_owned(), "dev".to_owned())),
         "{asks:?}"
@@ -885,6 +888,27 @@ fn only_a_dev_dependency_plants_mutants() {
     assert!(
         shipped.is_empty(),
         "mutants reach a shipped build: {shipped:?}"
+    );
+}
+
+/// Only a dev-dependency asks for `counters` (the overflow counter), and
+/// never kui-render-bench's, whose benches and bin are what perfcheck and
+/// the timing check build: no build that ships or measures counts. The
+/// control: kui-dashboard's dev-dependency does ask.
+#[test]
+fn only_a_dev_dependency_counts_overflows() {
+    let asks = core_feature_asks(metadata(), "counters");
+    assert!(
+        asks.contains(&("kui-dashboard".to_owned(), "dev".to_owned())),
+        "{asks:?}"
+    );
+    let shipped: Vec<_> = asks
+        .iter()
+        .filter(|(package, how)| how != "dev" || package == "kui-render-bench")
+        .collect();
+    assert!(
+        shipped.is_empty(),
+        "the overflow counter reaches a shipped or measured build: {shipped:?}"
     );
 }
 

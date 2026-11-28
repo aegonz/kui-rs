@@ -8,12 +8,13 @@ use kui_core::layout::{
 use kui_core::node::{MountSpec, NodeError, NodeId};
 use kui_core::phase::{Body, Kids, Named};
 
+use crate::clip::{Clip, ClipBody};
 use crate::container::{Container, GridLayout, Laid, LaidGrid};
 use crate::look::{Look, Mute, Themed};
 use crate::scroll::{
     Scroll, ScrollBar, ScrollBarBody, ScrollFrameBody, ScrollPort, ScrollPortBody,
 };
-use crate::surface::{Surface, SurfaceBody};
+use crate::surface::SurfaceProps;
 use crate::widget::Widget;
 use crate::{key, kinds};
 
@@ -159,18 +160,28 @@ impl<'k> Ui<'k> {
         self.next().grid(grid, children)
     }
 
-    /// A themed [`Surface`] panel (`Deck`, `Bay`, `Raised` or `Float`)
+    /// A themed [`Surface`](crate::Surface) panel (`Deck`, `Bay`, `Raised` or `Float`)
     /// wrapping the children `children` names. Its chassis paints behind its
     /// children from the active look's feel recipes, and its children inherit
-    /// the builder's look.
+    /// the builder's look. A [`crate::ClippedSurface`]
+    /// ([`Surface::clipped`](crate::Surface::clipped)) also clips them
+    /// inside its rim.
     #[inline(always)]
     #[track_caller]
-    pub fn surface(
+    pub fn surface<S: SurfaceProps>(
         &mut self,
-        surface: Surface,
+        surface: S,
         children: impl FnOnce(&mut Ui<'_>),
     ) -> Option<NodeId> {
         self.next().surface(surface, children)
+    }
+
+    /// A [`Clip`] holding the children `children` names: laid out where it
+    /// sits, cut at its box by one `RowKind::Clip` row.
+    #[inline(always)]
+    #[track_caller]
+    pub fn clip(&mut self, children: impl FnOnce(&mut Ui<'_>)) -> Option<NodeId> {
+        self.next().clip(children)
     }
 
     /// A clipped [`Scroll`] viewport wrapping the children `children` names.
@@ -570,7 +581,11 @@ impl Next<'_, '_> {
     /// [`Ui::surface`].
     #[inline(always)]
     #[track_caller]
-    pub fn surface(self, surface: Surface, children: impl FnOnce(&mut Ui<'_>)) -> Option<NodeId> {
+    pub fn surface<S: SurfaceProps>(
+        self,
+        surface: S,
+        children: impl FnOnce(&mut Ui<'_>),
+    ) -> Option<NodeId> {
         let at = Location::caller();
         let spec = surface.spec();
         let look = self.ui.look;
@@ -581,9 +596,17 @@ impl Next<'_, '_> {
                 widget: surface,
                 look,
             },
-            SurfaceBody::new,
+            S::body,
             children,
         )
+    }
+
+    /// [`Ui::clip`].
+    #[inline(always)]
+    #[track_caller]
+    pub fn clip(self, children: impl FnOnce(&mut Ui<'_>)) -> Option<NodeId> {
+        let at = Location::caller();
+        self.nest(at, Clip::spec(), Clip, ClipBody::new, children)
     }
 
     /// Shared bind-and-nest body for container wrappers (`container`, `grid`,

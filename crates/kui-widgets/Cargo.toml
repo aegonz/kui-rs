@@ -34,6 +34,9 @@ kui-text.workspace = true
 kui-types.workspace = true
 
 [dev-dependencies]
+# The overflow counter (`Visits::overflows`) the clip and scroll tests read.
+# A dev-dependency only, so no build that ships or measures counts.
+kui-core = { workspace = true, features = ["counters"] }
 # The warm-Build allocation test (`tests/allocations.rs`).
 kui-counters.workspace = true
 # The key button's pixels, rasterized on the CPU (`tests/button.rs`).

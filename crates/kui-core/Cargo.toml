@@ -19,6 +19,13 @@ workspace = true
 # compile to nothing. Only kui-app's dev-dependency turns it on;
 # `tests/dependency_gate.rs` fails when a normal edge or a feature does.
 mutants = []
+# The overflow counter (`Visits::overflows`, `Phases::last_overflow`):
+# layout that does not fit the box it was given, counted where Place puts a
+# child and where Measure shapes text. Off, the checks and the counts
+# compile to nothing. Only dev-dependencies turn it on (kui-widgets',
+# kui-dashboard's), so no build that ships or measures pays for it;
+# `tests/dependency_gate.rs` fails when a normal edge or a feature does.
+counters = []
 
 [dependencies]
 # Node-scoped rows are `PropId`s, record reserves are sized by kind, and

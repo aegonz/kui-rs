@@ -23,6 +23,9 @@ kui-widgets.workspace = true
 kui-records.workspace = true
 
 [dev-dependencies]
+# The overflow counter (`Visits::overflows`) a `Fit` tile's test holds at
+# 0. A dev-dependency only, so no build that ships or measures counts.
+kui-core = { workspace = true, features = ["counters"] }
 # The scrolling frame's allocation count (`tests/dashboard.rs`).
 kui-counters.workspace = true
 # The neutral probe theme the page's scrollbar draws with.
