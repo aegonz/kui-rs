@@ -356,3 +356,32 @@ fn a_label_that_overflows_shapes_its_cut_once_and_reuses_it() {
         assert_eq!(label.glyphs(), middle_whole, "no cut where it fits");
     }
 }
+
+/// A numeric label is never cut: a figure wider than its box draws whole,
+/// as it does where it fits. The controls: the figure is wider than the
+/// box (asked to cut, with `.single_line()`, it draws fewer glyphs), and
+/// the box took the narrow width.
+#[test]
+fn a_numeric_label_draws_its_whole_figure() {
+    const FIGURE: &str = "1,234,567.89";
+    let numeric = label_style().numeric();
+    assert_eq!(numeric.shape.overflow, TextOverflow::Visible);
+    let mut narrow = Rig::new(&numeric, FIGURE, WIDE);
+    let mut wide = Rig::new(&numeric, FIGURE, WIDE);
+    let mut cut = Rig::new(&numeric.single_line(), FIGURE, WIDE);
+    for rig in [&mut narrow, &mut wide, &mut cut] {
+        rig.step(true, |_| {});
+    }
+    narrow.resize(CUTS[0]);
+    cut.resize(CUTS[0]);
+    let whole = wide.glyphs();
+    assert!(!whole.is_empty(), "anchor: the figure draws");
+    assert_eq!(narrow.glyphs(), whole, "the whole figure past a narrow box");
+    let short = cut.glyphs();
+    assert!(
+        short.len() < whole.len(),
+        "asked to cut, the figure draws {} of {} glyphs",
+        short.len(),
+        whole.len()
+    );
+}
