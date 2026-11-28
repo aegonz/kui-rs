@@ -30,6 +30,12 @@ mod sync;
 
 pub mod outbox;
 
+/// The readings' capture hook (F-497 bar 1): only with feature `readings`,
+/// which only the readings test enables. Not an app's API.
+#[cfg(all(feature = "readings", not(loom)))]
+#[doc(hidden)]
+pub mod readings;
+
 pub use call::{Call, Refused, Reply, Serve, Server, call};
 pub use kui_core::remote::{Failure, Remote, ReqId};
 pub use scope::{Cancel, Cancelled, Scope};

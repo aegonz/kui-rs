@@ -26,18 +26,37 @@
 //! left out and counted; the reachability line prints the held sends, the
 //! flushes that woke one, and the overflows.
 //!
+//! F-497's bar 1 (re-registered 2026-11-28, `evidence/f497-wake/bar1-council`)
+//! reads the held-ab rows: the same send, item by item in one process, with
+//! the wake held (arm 0) or the waker taken by the readings' capture hook
+//! at the top of the producer's wake (arm 1, `kui_tokio::readings`, which
+//! this test's required feature `readings` compiles in). Arm of item `i`:
+//! `(i + floor(i / 64)) mod 2`, or `floor(i / 64) mod 2` in the lap rows.
+//! Each item: wait for the consumer to take the last and park, spin 30 µs,
+//! time the spin A/A, open a scope, (hold k noop wakers), write the flag,
+//! branch on the arm, time the send, check outside the span that the send's
+//! waker arrived and was held or captured, time the wake's A/A and the wake
+//! (the flush, or the captured waker's `wake()`), close the scope, and read
+//! the hop to the consumer's start. Rows at 0 and 8 producers, with 8 and 31
+//! wakers already held, lap by lap, cold, and after a 3 ms settle; the null
+//! pairings (both arms capture, both held) for V-A; and, after the
+//! 0-producer A/B, the hold alone against an empty timed span (C5). Every
+//! `held-ab` line is one the judge (`target/f497/judge-bar1.py`) reads.
+//!
 //! ```text
-//! cargo test --release -p kui-tokio --test readings -- --ignored --nocapture --test-threads=1
+//! cargo test --release -p kui-tokio --features readings --test readings -- --ignored --nocapture --test-threads=1
 //! ```
 
+use std::fmt::Write as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::task::Waker;
 use std::time::{Duration, Instant};
 
 use kui_core::cells::Changes;
 use kui_core::inbox::{Inbox, Tail};
-use kui_tokio::{Scope, Sender, outbox};
-use kui_types::wake_defer;
+use kui_tokio::{Scope, Sender, outbox, readings};
+use kui_types::{FramePath, wake_defer};
 
 /// The reading thread's class, as a window's UI thread's.
 fn ui_qos() {
@@ -598,4 +617,738 @@ fn reading_a_burst_to_eight_parked_consumers() {
     );
     println!("reading burst of 8, rounds left out (a consumer awake): {partial}");
     drop(txs);
+}
+
+// F-497 bar 1, re-registered (evidence/f497-wake/bar1-council): the held
+// send against the same send with its waker taken by the readings' capture
+// hook (`kui_tokio::readings`), in one process, item by item.
+
+/// A cache line of its own (Apple's lines are 128 bytes): the consumer's
+/// words share no line with each other or with the reading thread's.
+#[repr(align(128))]
+struct Line<T>(T);
+
+/// The words the consumer and the producers write, each on its own line.
+struct Lines {
+    /// Items the consumer has taken.
+    taken: Line<AtomicU64>,
+    /// When the consumer started on its last item, from the row's epoch.
+    started: Line<AtomicU64>,
+    /// The core the consumer started its last item on.
+    consumer_cpu: Line<AtomicU64>,
+    /// The producers stop.
+    stop: Line<AtomicBool>,
+}
+
+/// The core this thread runs on now (macOS: no system call), or `u64::MAX`.
+fn cpu_number() -> u64 {
+    #[cfg(target_os = "macos")]
+    {
+        let mut cpu: libc::size_t = 0;
+        // SAFETY: writes one size_t through a valid pointer.
+        let status = unsafe { libc::pthread_cpu_number_np(&raw mut cpu) };
+        if status == 0 {
+            return cpu as u64;
+        }
+    }
+    u64::MAX
+}
+
+/// A core's cluster: Mac16,8 has the E cores at 0-3 and the P cores at 4-7
+/// and 8-11, four to an L2.
+const fn cluster(cpu: u64) -> u64 {
+    cpu / 4
+}
+
+/// A real conditional branch on the arm just before the timed span (A3), so
+/// the hook's branch on the flag is predicted alike in both arms: a `cbz`
+/// over a `nop`, which LLVM cannot turn into a select.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+#[allow(clippy::inline_always)]
+fn branch_on(capture: bool) {
+    // SAFETY: a branch over a `nop`: no memory, no stack, no flags.
+    unsafe {
+        std::arch::asm!(
+            "cbz {c:w}, 2f",
+            "nop",
+            "2:",
+            c = in(reg) u32::from(capture),
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+}
+
+/// Elsewhere, a branch on an opaque value.
+#[cfg(not(target_arch = "aarch64"))]
+#[inline(always)]
+#[allow(clippy::inline_always)]
+fn branch_on(capture: bool) {
+    if std::hint::black_box(capture) {
+        std::hint::black_box(1_u8);
+    } else {
+        std::hint::black_box(2_u8);
+    }
+}
+
+/// Bytes the cold variant sweeps: twice a P cluster's L2 (16 MiB).
+const SWEEP_BYTES: usize = 32 << 20;
+
+/// Touch every 128-byte line of `buffer` for writing.
+fn sweep(buffer: &mut [u8]) {
+    for line in buffer.chunks_exact_mut(128) {
+        line[0] = line[0].wrapping_add(1);
+    }
+    std::hint::black_box(buffer);
+}
+
+/// What an arm does with the waker its send hands the producer's wake.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Act {
+    /// The scope holds it, and the scope's flush wakes it.
+    Held,
+    /// The readings' capture takes it, and its own `wake()` wakes it.
+    Capture,
+}
+
+impl Act {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Held => "held",
+            Self::Capture => "capture",
+        }
+    }
+}
+
+/// Which arm, 0 or 1, item `i` belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Rule {
+    /// (i + floor(i / 64)) mod 2: item by item, swapped at each lap of the
+    /// 64 slots, so each arm visits every slot every second lap.
+    Flip,
+    /// floor(i / 64) mod 2: a lap of one arm, then a lap of the other (A3).
+    Lap,
+}
+
+impl Rule {
+    const fn arm(self, i: u64) -> usize {
+        match self {
+            Self::Flip => ((i + i / 64) % 2) as usize,
+            Self::Lap => ((i / 64) % 2) as usize,
+        }
+    }
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Flip => "flip",
+            Self::Lap => "lap",
+        }
+    }
+}
+
+/// What arms 0 and 1 do: bar 1 reads held (0) against capture (1); V-A's
+/// null check reads each against itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pairing {
+    Ab,
+    Cc,
+    Hh,
+}
+
+impl Pairing {
+    const fn acts(self) -> [Act; 2] {
+        match self {
+            Self::Ab => [Act::Held, Act::Capture],
+            Self::Cc => [Act::Capture, Act::Capture],
+            Self::Hh => [Act::Held, Act::Held],
+        }
+    }
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Ab => "AB",
+            Self::Cc => "CC",
+            Self::Hh => "HH",
+        }
+    }
+}
+
+/// One held-ab row.
+#[derive(Clone, Copy, Debug)]
+struct Row {
+    name: &'static str,
+    /// Producers sending flat out beside it.
+    load: usize,
+    settle: Duration,
+    /// Judged samples an arm: each arm's first `per_arm` after the warm-up.
+    per_arm: usize,
+    rule: Rule,
+    /// Noop wakers both arms hold, untimed, after the scope opens and before
+    /// the flag write (A2).
+    k: usize,
+    /// Both arms sweep [`SWEEP_BYTES`] between the scope's open and the
+    /// flag write (A8's cold variant, printed only).
+    cold: bool,
+    /// C5's hold-alone rounds follow the A/B (the 0-producer row).
+    hold_alone: bool,
+}
+
+/// Unjudged items before the judged ones, under the same rule.
+const AB_WARM_UP: u64 = 2_000;
+
+/// Bar 1's held-ab rows: 300,000 judged samples an arm, the 30 µs settle,
+/// item by item.
+const AB: Row = Row {
+    name: "held-ab",
+    load: 0,
+    settle: SETTLE,
+    per_arm: 300_000,
+    rule: Rule::Flip,
+    k: 0,
+    cold: false,
+    hold_alone: false,
+};
+const AB_0: Row = Row {
+    name: "held-ab-0",
+    hold_alone: true,
+    ..AB
+};
+const AB_8: Row = Row {
+    name: "held-ab-8",
+    load: 8,
+    ..AB
+};
+/// A2: 8 and 31 wakers already held (31: the last slot before overflow).
+const AB_K8: Row = Row {
+    name: "held-ab-k8",
+    per_arm: 100_000,
+    k: 8,
+    ..AB
+};
+const AB_K31: Row = Row {
+    name: "held-ab-k31",
+    k: 31,
+    ..AB_K8
+};
+/// A3: lap by lap, judged by C2 only.
+const AB_LAP_0: Row = Row {
+    name: "held-ab-lap-0",
+    per_arm: 100_000,
+    rule: Rule::Lap,
+    ..AB
+};
+const AB_LAP_8: Row = Row {
+    name: "held-ab-lap-8",
+    load: 8,
+    ..AB_LAP_0
+};
+/// Read only: A8's cold variant, and the 3 ms settle.
+const AB_COLD_0: Row = Row {
+    name: "held-ab-cold-0",
+    per_arm: 10_000,
+    cold: true,
+    ..AB
+};
+const AB_LONG: Row = Row {
+    name: "held-ab-long",
+    settle: LONG_SETTLE,
+    per_arm: 5_000,
+    ..AB
+};
+
+/// C5's rounds (A7), after the 0-producer A/B: half a timed hold of a noop
+/// waker into an open scope, half an empty timed span.
+const HOLD_ALONE_ROUNDS: usize = 200_000;
+
+/// One item's outcome.
+enum Outcome {
+    /// Its send's waker arrived and was held (held arm) or captured
+    /// (capture arm): a judged sample.
+    Judged(Sample),
+    /// No arrival: the consumer was awake. Left out, with its send's time.
+    LeftOut(u64),
+    /// An arrival the held arm did not hold or the capture arm did not
+    /// capture (A4: a FAIL of bar 1), with its send's time.
+    Mismatched(u64),
+}
+
+/// One judged sample, in nanoseconds.
+#[derive(Clone, Copy)]
+struct Sample {
+    send: u64,
+    /// The UI core and the consumer's last core were in one cluster.
+    same: bool,
+    /// The UI core changed during the span.
+    moved: bool,
+    /// The flush (held) or the captured waker's `wake()` (capture).
+    wake: u64,
+    /// The wake returned true (the flush woke something, or a captured
+    /// waker was woken).
+    woke: bool,
+    /// From the wake's start to the consumer's start.
+    hop: u64,
+    spin_aa: u64,
+    wake_aa: u64,
+}
+
+/// One arm's samples and counts.
+#[derive(Default)]
+struct ArmSamples {
+    send: Vec<u64>,
+    same: Vec<bool>,
+    slot: Vec<u8>,
+    moved: u64,
+    wake: Vec<u64>,
+    woke: u64,
+    hop: Vec<u64>,
+    spin_aa: Vec<u64>,
+    wake_aa: Vec<u64>,
+    /// Over the judged phase (judged or not): sends left out, mismatched.
+    left_out: Vec<u64>,
+    mismatched: Vec<u64>,
+}
+
+impl ArmSamples {
+    fn push(&mut self, i: u64, sample: Sample) {
+        self.send.push(sample.send);
+        self.same.push(sample.same);
+        self.slot.push((i % 64) as u8);
+        self.moved += u64::from(sample.moved);
+        self.wake.push(sample.wake);
+        self.woke += u64::from(sample.woke);
+        self.hop.push(sample.hop);
+        self.spin_aa.push(sample.spin_aa);
+        self.wake_aa.push(sample.wake_aa);
+    }
+}
+
+/// A held-ab row's per-item state, borrowed from its setup.
+struct Items<'a> {
+    tx: &'a mut outbox::Queue<u64>,
+    lines: &'a Lines,
+    epoch: Instant,
+    row: Row,
+    acts: [Act; 2],
+    /// The hook's arrivals after the last item.
+    last: [u64; 2],
+    /// The cold variant's buffer.
+    sweep: Option<Vec<u8>>,
+}
+
+impl Items<'_> {
+    /// Item `i`, by its arm's act, with A/A spins `send_length` and
+    /// `wake_length` long (bar 1's iteration, steps 1-7).
+    fn item(&mut self, i: u64, send_length: Duration, wake_length: Duration) -> Outcome {
+        let act = self.acts[self.row.rule.arm(i)];
+        wait_for(&self.lines.taken.0, i);
+        let at = Instant::now();
+        while at.elapsed() < self.row.settle {
+            std::hint::spin_loop();
+        }
+        let spin_aa = spin_for(send_length);
+        let scope = wake_defer::scope();
+        for _ in 0..self.row.k {
+            wake_defer::wake(Waker::noop().clone());
+        }
+        if let Some(buffer) = &mut self.sweep {
+            sweep(buffer);
+        }
+        let capture = act == Act::Capture;
+        readings::set_capture(capture);
+        let ui_before = cpu_number();
+        branch_on(capture);
+        let start = Instant::now();
+        let _ = self.tx.try_send(i);
+        let send = start.elapsed().as_nanos() as u64;
+        // Outside the span: where each side ran, and what the send did.
+        let ui = cpu_number();
+        let consumer = self.lines.consumer_cpu.0.load(Ordering::Relaxed);
+        let arrivals = readings::arrivals();
+        let held = wake_defer::counts().held;
+        let captured = readings::take_captured();
+        let arm = usize::from(capture);
+        let none = arrivals == self.last;
+        let one = arrivals[arm] == self.last[arm] + 1 && arrivals[1 - arm] == self.last[1 - arm];
+        self.last = arrivals;
+        let kept = match act {
+            Act::Held => held == self.row.k + 1 && captured.is_none(),
+            Act::Capture => held == self.row.k && captured.is_some(),
+        };
+        let wake_aa = spin_for(wake_length);
+        let from = Instant::now();
+        let any = match captured {
+            Some(waker) => {
+                waker.wake();
+                true
+            }
+            None => scope.flush(),
+        };
+        let wake = from.elapsed().as_nanos() as u64;
+        readings::set_capture(false);
+        drop(scope);
+        wait_for(&self.lines.taken.0, i + 1);
+        let from = (from - self.epoch).as_nanos() as u64;
+        let hop = self
+            .lines
+            .started
+            .0
+            .load(Ordering::Relaxed)
+            .saturating_sub(from);
+        if none {
+            Outcome::LeftOut(send)
+        } else if !(one && kept) {
+            Outcome::Mismatched(send)
+        } else {
+            Outcome::Judged(Sample {
+                send,
+                same: cluster(ui) == cluster(consumer),
+                moved: ui != ui_before,
+                wake,
+                woke: any,
+                hop,
+                spin_aa,
+                wake_aa,
+            })
+        }
+    }
+
+    /// The warm-up: its arm 0's median send and median wake are the A/A
+    /// spins' lengths.
+    fn warm_up(&mut self) -> (u64, u64) {
+        let (mut sends, mut wakes) = (Vec::new(), Vec::new());
+        for i in 0..AB_WARM_UP {
+            let outcome = self.item(i, Duration::ZERO, Duration::ZERO);
+            if let (Outcome::Judged(sample), 0) = (outcome, self.row.rule.arm(i)) {
+                sends.push(sample.send);
+                wakes.push(sample.wake);
+            }
+        }
+        let median = |v: &mut Vec<u64>| {
+            v.sort_unstable();
+            v.get(v.len() / 2).copied().unwrap_or_default()
+        };
+        (median(&mut sends), median(&mut wakes))
+    }
+
+    /// The judged items: each arm's first `per_arm` judged samples after the
+    /// warm-up. Returns the arms and the judged samples past a full arm.
+    fn judged(&mut self, send_length: u64, wake_length: u64) -> ([ArmSamples; 2], u64) {
+        let (send_length, wake_length) = (
+            Duration::from_nanos(send_length),
+            Duration::from_nanos(wake_length),
+        );
+        let per_arm = self.row.per_arm;
+        let mut arms: [ArmSamples; 2] = Default::default();
+        let mut unjudged = 0;
+        let mut i = AB_WARM_UP;
+        while arms.iter().any(|arm| arm.send.len() < per_arm) {
+            let arm = &mut arms[self.row.rule.arm(i)];
+            let full = arm.send.len() >= per_arm;
+            match self.item(i, send_length, wake_length) {
+                Outcome::Judged(sample) if !full => arm.push(i, sample),
+                Outcome::Judged(_) => unjudged += 1,
+                Outcome::LeftOut(send) => arm.left_out.push(send),
+                Outcome::Mismatched(send) => arm.mismatched.push(send),
+            }
+            let lost: usize = arms
+                .iter()
+                .map(|arm| arm.left_out.len() + arm.mismatched.len())
+                .sum();
+            assert!(
+                lost <= per_arm,
+                "{lost} items left out or mismatched: the arms cannot fill"
+            );
+            i += 1;
+        }
+        (arms, unjudged)
+    }
+}
+
+/// C5 (A7): rounds alternating a timed hold of a noop waker into an open
+/// scope (flushed and closed untimed) with an empty timed span. Returns
+/// the holds, the empty spans, and the holds that held nothing.
+fn hold_alone() -> (Vec<u64>, Vec<u64>, u64) {
+    let mut holds = Vec::with_capacity(HOLD_ALONE_ROUNDS / 2);
+    let mut empties = Vec::with_capacity(HOLD_ALONE_ROUNDS / 2);
+    let mut missed = 0;
+    for round in 0..HOLD_ALONE_ROUNDS {
+        if round % 2 == 0 {
+            let scope = wake_defer::scope();
+            let waker = Waker::noop().clone();
+            let start = Instant::now();
+            wake_defer::wake(waker);
+            holds.push(start.elapsed().as_nanos() as u64);
+            missed += u64::from(wake_defer::counts().held != 1);
+            scope.flush();
+            drop(scope);
+        } else {
+            let start = Instant::now();
+            empties.push(start.elapsed().as_nanos() as u64);
+        }
+    }
+    (holds, empties, missed)
+}
+
+/// A held-ab row's results.
+struct AbRun {
+    arms: [ArmSamples; 2],
+    layout: readings::Layout,
+    send_length: u64,
+    wake_length: u64,
+    /// Overflowed holds over the judged items.
+    overflowed: u64,
+    /// Judged samples past a full arm.
+    unjudged: u64,
+    hold_alone: Option<(Vec<u64>, Vec<u64>, u64)>,
+}
+
+/// One held-ab row: w-2's held setup (a 4-worker runtime with
+/// `worker_start`, one consumer task on a 64-item queue, `load` producers
+/// on an inbox, the reading thread at user-interactive QoS, marked
+/// `FramePath::Ui`), with the consumer's words on lines of their own; then,
+/// when `c5`, the hold-alone rounds.
+fn ab_samples(row: Row, pairing: Pairing, c5: bool) -> AbRun {
+    ui_qos();
+    let runtime = runtime(4);
+    let (mut tx, mut rx) = outbox::queue::<u64>(64);
+    let layout = tx.layout();
+    let epoch = Instant::now();
+    let lines = Arc::new(Lines {
+        taken: Line(AtomicU64::new(0)),
+        started: Line(AtomicU64::new(0)),
+        consumer_cpu: Line(AtomicU64::new(u64::MAX)),
+        stop: Line(AtomicBool::new(false)),
+    });
+    let consumer = {
+        let lines = Arc::clone(&lines);
+        runtime.spawn(async move {
+            while rx.recv().await.is_some() {
+                lines.consumer_cpu.0.store(cpu_number(), Ordering::Relaxed);
+                lines
+                    .started
+                    .0
+                    .store(epoch.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                lines.taken.0.fetch_add(1, Ordering::Release);
+            }
+        })
+    };
+    let changes = Changes::new(64, || {});
+    let (_inbox, feed) = Inbox::new(
+        &changes,
+        64,
+        Tail(|tail: &mut u64, new: &mut u64| {
+            *tail = *new;
+            true
+        }),
+    );
+    let producers: Vec<_> = (0..row.load)
+        .map(|_| {
+            let mut sender = Sender::new(feed.clone());
+            let lines = Arc::clone(&lines);
+            runtime.spawn(async move {
+                let mut n = 0_u64;
+                while !lines.stop.0.load(Ordering::Relaxed) {
+                    n += 1;
+                    let _ = sender.send(n).await;
+                }
+            })
+        })
+        .collect();
+    let ui = FramePath::Ui.enter();
+    let mut items = Items {
+        tx: &mut tx,
+        lines: &lines,
+        epoch,
+        row,
+        acts: pairing.acts(),
+        last: readings::arrivals(),
+        sweep: row.cold.then(|| vec![0_u8; SWEEP_BYTES]),
+    };
+    let (send_length, wake_length) = items.warm_up();
+    let before = wake_defer::counts().overflowed;
+    let (arms, unjudged) = items.judged(send_length, wake_length);
+    let overflowed = wake_defer::counts().overflowed - before;
+    let hold_alone = c5.then(hold_alone);
+    drop(ui);
+    lines.stop.0.store(true, Ordering::Relaxed);
+    drop(tx);
+    runtime.block_on(consumer).expect("the consumer ended");
+    for producer in producers {
+        runtime.block_on(producer).expect("a producer ended");
+    }
+    AbRun {
+        arms,
+        layout,
+        send_length,
+        wake_length,
+        overflowed,
+        unjudged,
+        hold_alone,
+    }
+}
+
+/// The thresholds the counts are read at, in ns (A1, A6, and the printed
+/// 2 and 5 µs): each count is of samples strictly over it.
+const OVER: [u64; 7] = [250, 500, 1_000, 2_000, 4_000, 5_000, 10_000];
+
+/// `values`' n, p50, p99, p99.99 and max, the count and sum of those under
+/// 1 µs, and the counts over each of [`OVER`]: one line for the judge.
+fn stats(values: &mut [u64]) -> String {
+    if values.is_empty() {
+        return "n=0".to_owned();
+    }
+    values.sort_unstable();
+    let at = |q: f64| values[((values.len() - 1) as f64 * q).round() as usize];
+    let (under_n, under_sum) = values
+        .iter()
+        .filter(|&&v| v < 1_000)
+        .fold((0_u64, 0_u64), |(n, sum), &v| (n + 1, sum + v));
+    let mut out = format!(
+        "n={} p50={} p99={} p9999={} max={} under1us_n={under_n} under1us_sum={under_sum}",
+        values.len(),
+        at(0.5),
+        at(0.99),
+        at(0.9999),
+        values[values.len() - 1]
+    );
+    for over in OVER {
+        let n = values.iter().filter(|&&v| v > over).count();
+        let _ = write!(out, " gt{over}={n}");
+    }
+    out
+}
+
+/// A list of nanoseconds, or `none`.
+fn list(values: &[u64]) -> String {
+    if values.is_empty() {
+        return "none".to_owned();
+    }
+    values
+        .iter()
+        .map(u64::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Prints one arm's lines.
+fn print_arm(at: &str, act: Act, arm: &mut ArmSamples) {
+    let judged = arm.send.len();
+    let (held, captured) = match act {
+        Act::Held => (judged, 0),
+        Act::Capture => (0, judged),
+    };
+    println!(
+        "{at} reach: judged={judged} held={held} captured={captured} woke={} mismatched={} \
+         left_out={} moved={}",
+        arm.woke,
+        arm.mismatched.len(),
+        arm.left_out.len(),
+        arm.moved
+    );
+    println!("{at} left-out ns: {}", list(&arm.left_out));
+    println!("{at} mismatched ns: {}", list(&arm.mismatched));
+    let (mut slot_n, mut slot_over) = ([0_u64; 64], [0_u64; 64]);
+    for (&send, &slot) in arm.send.iter().zip(&arm.slot) {
+        slot_n[slot as usize] += 1;
+        slot_over[slot as usize] += u64::from(send > 1_000);
+    }
+    println!("{at} slot n: {}", list(&slot_n));
+    println!("{at} slot gt1000: {}", list(&slot_over));
+    let split = |want: bool| -> Vec<u64> {
+        arm.send
+            .iter()
+            .zip(&arm.same)
+            .filter(|&(_, &same)| same == want)
+            .map(|(&send, _)| send)
+            .collect()
+    };
+    let (mut same, mut cross) = (split(true), split(false));
+    println!("{at} send: {}", stats(&mut arm.send));
+    println!("{at} send same: {}", stats(&mut same));
+    println!("{at} send cross: {}", stats(&mut cross));
+    println!("{at} wake: {}", stats(&mut arm.wake));
+    println!("{at} hop: {}", stats(&mut arm.hop));
+    println!("{at} spin-aa: {}", stats(&mut arm.spin_aa));
+    println!("{at} wake-aa: {}", stats(&mut arm.wake_aa));
+}
+
+/// Runs and prints one held-ab row.
+fn read_ab(row: Row, pairing: Pairing) {
+    let c5 = row.hold_alone && pairing == Pairing::Ab;
+    let mut run = ab_samples(row, pairing, c5);
+    let at = format!("held-ab {} {}", row.name, pairing.name());
+    println!(
+        "{at}: rule={} load={} settle_us={} k={} cold={} per_arm={} warm_up={AB_WARM_UP} \
+         send_length={} wake_length={} overflowed={} unjudged={}",
+        row.rule.name(),
+        row.load,
+        row.settle.as_micros(),
+        row.k,
+        u8::from(row.cold),
+        row.per_arm,
+        run.send_length,
+        run.wake_length,
+        run.overflowed,
+        run.unjudged
+    );
+    let layout = run.layout;
+    println!(
+        "{at} layout mod 128: tail={} state={} waker={} slot0={} slot_size={}",
+        layout.tail % 128,
+        layout.state % 128,
+        layout.waker % 128,
+        layout.slot0 % 128,
+        layout.slot_size
+    );
+    let acts = pairing.acts();
+    for (n, arm) in run.arms.iter_mut().enumerate() {
+        print_arm(
+            &format!("{at} arm={n} act={}", acts[n].name()),
+            acts[n],
+            arm,
+        );
+    }
+    if let Some((mut holds, mut empties, missed)) = run.hold_alone {
+        println!(
+            "{at} hold-alone hold: {} missed={missed}",
+            stats(&mut holds)
+        );
+        println!("{at} hold-alone empty: {}", stats(&mut empties));
+    }
+}
+
+/// One reading per row and pairing, each its own test so a plan runs it by
+/// `--exact` name: bar 1's rows (AB), V-A's null pairings (CC, HH), and the
+/// rows read only (the cold variant, the 3 ms settle).
+macro_rules! held_ab {
+    ($($test:ident: $row:expr, $pairing:expr;)*) => {$(
+        #[test]
+        #[ignore = "a reading: run with --ignored --nocapture"]
+        fn $test() {
+            read_ab($row, $pairing);
+        }
+    )*};
+}
+
+held_ab! {
+    reading_held_ab_0: AB_0, Pairing::Ab;
+    reading_held_ab_8: AB_8, Pairing::Ab;
+    reading_held_ab_k8: AB_K8, Pairing::Ab;
+    reading_held_ab_k31: AB_K31, Pairing::Ab;
+    reading_held_ab_lap_0: AB_LAP_0, Pairing::Ab;
+    reading_held_ab_lap_8: AB_LAP_8, Pairing::Ab;
+    reading_held_ab_cold_0: AB_COLD_0, Pairing::Ab;
+    reading_held_ab_long: AB_LONG, Pairing::Ab;
+    reading_held_cc_0: AB_0, Pairing::Cc;
+    reading_held_cc_8: AB_8, Pairing::Cc;
+    reading_held_cc_k8: AB_K8, Pairing::Cc;
+    reading_held_cc_k31: AB_K31, Pairing::Cc;
+    reading_held_cc_lap_0: AB_LAP_0, Pairing::Cc;
+    reading_held_cc_lap_8: AB_LAP_8, Pairing::Cc;
+    reading_held_hh_0: AB_0, Pairing::Hh;
+    reading_held_hh_8: AB_8, Pairing::Hh;
+    reading_held_hh_k8: AB_K8, Pairing::Hh;
+    reading_held_hh_k31: AB_K31, Pairing::Hh;
+    reading_held_hh_lap_0: AB_LAP_0, Pairing::Hh;
+    reading_held_hh_lap_8: AB_LAP_8, Pairing::Hh;
 }

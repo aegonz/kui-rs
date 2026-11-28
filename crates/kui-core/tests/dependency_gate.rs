@@ -67,7 +67,10 @@
 //!   `futures-*` crate today keep it so ([`NO_FUTURES`]). `kui-tokio`
 //!   reaches no GPU, window, host, app or widget crate, among KUI crates
 //!   only the core's closure ([`TOKIO_ALLOWED`]), and depends on exactly
-//!   [`TOKIO_DIRECT`].
+//!   [`TOKIO_DIRECT`]. Its `readings` feature (F-497 bar 1's capture hook
+//!   on the producer's wake) is asked for by nothing but its own readings
+//!   test's required-features: no dependency edge, no feature of any
+//!   package, and no other target (S2); `kui-proofs` does not enable it.
 //!
 //! Each line has a control: a walk that found nothing would fail it rather
 //! than pass.
@@ -838,6 +841,7 @@ fn kui_proofs_builds_without_testing_or_mutants_and_reaches_no_facade() {
         "kui-app feature \"testing\"",
         "kui-render feature \"testing\"",
         "kui-host feature \"testing\"",
+        "kui-tokio feature \"readings\"",
     ] {
         assert!(
             !tree.contains(forbidden),
@@ -1159,6 +1163,68 @@ fn kui_tokio_depends_on_exactly_its_list() {
         "kui-tokio's normal dependencies changed. Check each added crate against the \
          async edge's line (no GPU, window, host or app crate, and nothing that runs on \
          the frame path), then update TOKIO_DIRECT in this file"
+    );
+}
+
+/// Every ask for kui-tokio's `readings` (S2): `(package, how)`, where `how`
+/// names a dependency edge, a feature, or a target's required-features.
+fn readings_asks(metadata: &Value) -> Vec<(String, String)> {
+    let mut asks = Vec::new();
+    for package in metadata["packages"].as_array().expect("packages") {
+        let name = package["name"].as_str().expect("name");
+        for dep in package["dependencies"].as_array().expect("dependencies") {
+            let features = dep["features"].as_array().expect("dependency features");
+            if dep["name"].as_str() == Some("kui-tokio")
+                && features.iter().any(|f| f.as_str() == Some("readings"))
+            {
+                let kind = dep["kind"].as_str().unwrap_or("normal");
+                asks.push((name.to_owned(), format!("{kind} dependency")));
+            }
+        }
+        for (feature, enables) in package["features"].as_object().expect("features") {
+            let asks_for = enables.as_array().expect("feature list").iter().any(|f| {
+                f.as_str().is_some_and(|f| {
+                    f.ends_with("kui-tokio/readings")
+                        || f.ends_with("kui-tokio?/readings")
+                        || (name == "kui-tokio" && f == "readings")
+                })
+            });
+            if asks_for {
+                asks.push((name.to_owned(), format!("feature {feature}")));
+            }
+        }
+        for target in package["targets"].as_array().expect("targets") {
+            let required = target["required-features"].as_array();
+            if required.is_some_and(|r| r.iter().any(|f| f.as_str() == Some("readings"))) {
+                let target = target["name"].as_str().expect("target name");
+                asks.push((name.to_owned(), format!("target {target}")));
+            }
+        }
+    }
+    asks
+}
+
+/// kui-tokio's `readings` is asked for only by its readings test (S2). The
+/// controls: kui-tokio declares the feature with nothing behind it, and the
+/// readings test requires it, so a reading that found neither fails here.
+#[test]
+fn only_the_readings_test_asks_for_the_readings_hook() {
+    let package = metadata()["packages"]
+        .as_array()
+        .expect("packages")
+        .iter()
+        .find(|p| p["name"].as_str() == Some("kui-tokio"))
+        .expect("kui-tokio in metadata");
+    assert_eq!(
+        package["features"]["readings"].as_array().map(Vec::len),
+        Some(0),
+        "control: kui-tokio declares `readings`, enabling nothing"
+    );
+    let asks = readings_asks(metadata());
+    assert_eq!(
+        asks,
+        [("kui-tokio".to_owned(), "target readings".to_owned())],
+        "only kui-tokio's readings test may ask for its `readings` feature"
     );
 }
 
