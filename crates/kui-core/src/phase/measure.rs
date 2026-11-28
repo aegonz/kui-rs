@@ -212,16 +212,23 @@ pub(crate) enum Ask {
 /// dry-query state (only dry queries read it: the spare, and the stamp of
 /// a dry query its committed entry answered, rule 4), and the Build stamp
 /// and ask that only Build and [`MeasureCx::request_build`] read. Kept
-/// out of [`Entry`], so the entries a commit sweeps stay as small.
+/// out of [`Entry`], so the entries a commit sweeps stay as small, and in
+/// 64 bytes, as before the stamp and the ask moved in.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Dry {
     spare: Option<Spare>,
-    hit: Option<(u32, Charge)>,
-    /// When it last built: the stamp Build enters a node by.
+    /// The run a dry query was answered by the committed entry in, and
+    /// that query's charge, its level in 16 bits ([`MAX_NESTING`] fits).
+    hit: Option<(u32, NodeId, u16)>,
+    /// When it last built, the stamp Build enters a node by, and its ask.
     pub(crate) built: Built,
-    /// Its ask, while listed or retried this frame.
-    pub(crate) ask: Ask,
 }
+
+// A release build's layout; a debug `NodeId` carries a tag.
+#[cfg(all(not(debug_assertions), not(feature = "mutants")))]
+const _: () = assert!(size_of::<Dry>() == 64);
+
+const _: () = assert!(MAX_NESTING <= u16::MAX as usize);
 
 impl Dry {
     /// Forget the runs' stamps (their count wrapped), keeping the Build
@@ -285,7 +292,7 @@ pub(crate) struct Layout {
     /// Nodes whose Build read their constraints and that were committed
     /// under new ones, and nodes whose Measure asked for their Build
     /// ([`MeasureCx::request_build`], once a round, its answer in
-    /// [`Dry::ask`]): the next round's Builds (F-132), but for the refused
+    /// [`Built::ask`]): the next round's Builds (F-132), but for the refused
     /// asks, whose Measures run next frame. It grows on a frame's first
     /// requests and keeps its capacity.
     pub(crate) requests: Vec<NodeId>,
@@ -568,9 +575,9 @@ pub(crate) fn query(
     nest.layout.asked = run;
     let other = nest.dry[i]
         .hit
-        .is_some_and(|(at, by)| at == run && by.node != charge.node);
+        .is_some_and(|(at, by, _)| at == run && by != charge.node);
     if !other && nest.answers(child, c) {
-        nest.dry[i].hit = Some((run, charge));
+        nest.dry[i].hit = Some((run, charge.node, charge.level as u16));
         nest.visits.layout_hit();
         return (rect_size(&nest.rects[i]), nest.entries[i].baseline);
     }
@@ -605,8 +612,12 @@ pub(crate) fn query(
 #[inline(never)]
 fn late(nest: &mut Nest<'_>, queue: &mut Queue, node: NodeId, c: Option<Constraints>) {
     let i = node.index() as usize;
-    let Some((run, charge)) = nest.dry[i].hit else {
+    let Some((run, by, level)) = nest.dry[i].hit else {
         return;
+    };
+    let charge = Charge {
+        node: by,
+        level: usize::from(level),
     };
     let Some(committed) = nest.entries[i].committed else {
         return;
@@ -767,7 +778,7 @@ pub(crate) fn run(nest: &mut Nest<'_>, queue: &mut Queue, node: NodeId, c: Const
 }
 
 /// [`MeasureCx::request_build`] in a commit run of `node`: list it in
-/// [`Layout::requests`], its answer in [`Dry::ask`], once a round, and
+/// [`Layout::requests`], its answer in [`Built::ask`], once a round, and
 /// once a frame after a refusal. Granted while the round is not the
 /// frame's last and the node built at most once this frame: the next
 /// round is new, so the once-a-round rule (F-153) cannot refuse that
@@ -780,21 +791,17 @@ pub(crate) fn run(nest: &mut Nest<'_>, queue: &mut Queue, node: NodeId, c: Const
 pub(crate) fn request_build(nest: &mut Nest<'_>, node: NodeId) -> bool {
     let layout = &mut *nest.layout;
     let dry = &mut nest.dry[node.index() as usize];
-    let builds = if dry.built.frame == layout.frame {
-        dry.built.entry
-    } else {
-        0
-    };
+    let builds = dry.built.entries(layout.frame);
     let granted = layout.round < MAX_ROUNDS && builds < BUILDS_PER_FRAME;
     debug_assert!(
         granted || layout.round > 1,
         "a refusal needs a node that built twice or the last round, so a round past the first"
     );
     let ask = if granted { Ask::Granted } else { Ask::Refused };
-    match dry.ask {
+    match dry.built.ask {
         Ask::None => {
             layout.requests.push(node);
-            dry.ask = ask;
+            dry.built.ask = ask;
         }
         Ask::Retried => debug_assert!(!granted, "a node refused once is refused for the frame"),
         listed => debug_assert_eq!(listed, ask, "a round's asks of one node get one answer"),

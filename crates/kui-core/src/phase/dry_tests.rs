@@ -1008,41 +1008,52 @@ fn a_dry_ask_lists_nothing() {
     );
 }
 
-/// A body that asks in every Measure, and whose Build marks its Measure
-/// every time: each frame grants its asks until it has built twice and
+/// Asks in every Measure; its Build marks its own Measure every time.
+struct Always {
+    answers: Cell<[u32; 2]>,
+}
+
+impl Body for Always {
+    fn build(&mut self, _rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+        let node = cx.node();
+        cx.dirty(node, LaneBits::from_bits(1 << MEASURE));
+    }
+
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        answer(&self.answers, cx.request_build());
+        cx.constraints().constrain(Size::new(10.0, 10.0))
+    }
+}
+
+impl Lay {
+    fn always(&mut self) -> NodeId {
+        let window = self.phases.root();
+        self.mount(
+            Some(window),
+            Always {
+                answers: Cell::new([0, 0]),
+            },
+        )
+    }
+
+    fn answers(&self, node: NodeId) -> [u32; 2] {
+        self.phases
+            .body::<Always>(node)
+            .expect("mounted")
+            .answers
+            .get()
+    }
+}
+
+/// An [`Always`]: each frame grants its asks until it has built twice and
 /// refuses the next, so the frame ends with its Measure retried next frame.
 /// The first frame builds in rounds 1 and 2 (one grant); each frame after
 /// starts from the retried Measure and builds in rounds 2 and 3 (two).
 #[test]
 fn an_ask_after_two_builds_is_refused_and_retried_next_frame() {
-    struct Always {
-        answers: Cell<[u32; 2]>,
-    }
-    impl Body for Always {
-        fn build(&mut self, _rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
-            let node = cx.node();
-            cx.dirty(node, LaneBits::from_bits(1 << MEASURE));
-        }
-        fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
-            answer(&self.answers, cx.request_build());
-            cx.constraints().constrain(Size::new(10.0, 10.0))
-        }
-    }
     let mut lay = Lay::new(800);
-    let window = lay.phases.root();
-    let node = lay.mount(
-        Some(window),
-        Always {
-            answers: Cell::new([0, 0]),
-        },
-    );
-    let answers = |lay: &Lay| {
-        lay.phases
-            .body::<Always>(node)
-            .expect("mounted")
-            .answers
-            .get()
-    };
+    let node = lay.always();
+    let answers = |lay: &Lay| lay.answers(node);
     let step = lay.frame();
     assert_eq!(
         (
@@ -1153,6 +1164,104 @@ fn a_granted_ask_s_provisional_size_stands_until_its_build_s_measure() {
         (step.lane(BUILD), step.lane(MEASURE)),
         (0, 0),
         "a steady frame"
+    );
+    // Back to tier 0 under the same constraints: the parent's dry query
+    // and its commit both hit the provisional entry, with no late run, and
+    // the climb from the Build's Measure corrects the parent.
+    lay.value(2, 0.0);
+    let step = lay.frame();
+    let answers = lay
+        .phases
+        .body::<Tiered>(child)
+        .expect("mounted")
+        .answers
+        .get();
+    assert_eq!(answers, [3, 1], "granted in place");
+    assert_eq!(
+        (lay.width(child), lay.width(parent)),
+        (50.0, 50.0),
+        "tier 0's size in the frame: {step:?}"
+    );
+    assert_eq!(
+        (step.lane(BUILD), step.rounds(), lay.last.deferred),
+        (1, 1, 0)
+    );
+}
+
+/// A granted node its parent stops committing in the same pass builds in
+/// the next round, and its Measure waits: unmeasured, it is measured at
+/// the new tier when its parent commits it again.
+#[test]
+fn a_granted_node_its_parent_unmeasures_builds_and_waits() {
+    /// Its tier is value 2: while it built another, its Measure asks and,
+    /// granted, answers 0 wide; otherwise 50 wide, or 60 at tier 2.
+    struct Tiered {
+        st: StateId<World>,
+        built: f32,
+        want: Cell<f32>,
+        answers: Cell<[u32; 2]>,
+    }
+    impl Body for Tiered {
+        fn build(&mut self, _rd: &Rd<'_, lane::Build>, _cx: &mut BuildCx<'_>) {
+            self.built = self.want.get();
+        }
+        fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+            let tier = *rd.local(&rd.state(self.st).values[2]);
+            let c = cx.constraints();
+            if self.built != tier && answer(&self.answers, cx.request_build()) {
+                self.want.set(tier);
+                return c.constrain(Size::new(0.0, 10.0));
+            }
+            let width = if self.built == 2.0 { 60.0 } else { 50.0 };
+            c.constrain(Size::new(width, 10.0))
+        }
+    }
+    let mut lay = Lay::new(800);
+    let st = lay.st;
+    let window = lay.phases.root();
+    let parent = lay.mount(
+        Some(window),
+        Asker {
+            skip: true,
+            ..Asker::new(st, Commit::UpTo(1))
+        },
+    );
+    let child = lay.mount(
+        Some(parent),
+        Tiered {
+            st,
+            built: 0.0,
+            want: Cell::new(0.0),
+            answers: Cell::new([0, 0]),
+        },
+    );
+    lay.value(1, 100.0);
+    lay.frame();
+    assert_eq!(lay.width(child), 50.0);
+    lay.value(2, 2.0);
+    lay.flag(0, true);
+    let step = lay.frame();
+    fn tiered(lay: &Lay, child: NodeId) -> &Tiered {
+        lay.phases.body::<Tiered>(child).expect("mounted")
+    }
+    assert_eq!(
+        tiered(&lay, child).answers.get(),
+        [1, 0],
+        "granted in place"
+    );
+    assert_eq!(tiered(&lay, child).built, 2.0, "built in the next round");
+    assert_eq!(lay.width(child), 0.0, "and not measured: {step:?}");
+    assert_eq!(
+        (step.lane(BUILD), step.rounds(), lay.last.deferred),
+        (1, 1, 0)
+    );
+    lay.flag(0, false);
+    let step = lay.frame();
+    assert_eq!(lay.width(child), 60.0, "the new tier: {step:?}");
+    assert_eq!(
+        (step.lane(BUILD), tiered(&lay, child).answers.get()),
+        (0, [1, 0]),
+        "built already, so no ask"
     );
 }
 
@@ -1402,4 +1511,140 @@ fn a_node_refused_twice_in_a_round_is_retried_once() {
         (3, 1, 1),
         "{step:?}"
     );
+}
+
+/// An ask the last round refuses for the node's Builds, not for the round,
+/// counts no cap: a ninth round would refuse it too. A chain of rungs
+/// that stops asking reaches the last round with no Build left and writes
+/// value 3 there; a node granted in round 1 asks again only then.
+#[test]
+fn an_ask_refused_in_the_last_round_for_its_builds_counts_no_cap() {
+    /// A rung that asks while `left` is above 0; its Build mounts the
+    /// next, with one less, and writes `left` to value 3.
+    struct Chain {
+        st: StateId<World>,
+        left: u8,
+        want: Cell<bool>,
+        child: Option<NodeId>,
+    }
+    impl Chain {
+        const fn new(st: StateId<World>, left: u8) -> Self {
+            Self {
+                st,
+                left,
+                want: Cell::new(false),
+                child: None,
+            }
+        }
+    }
+    impl Body for Chain {
+        fn build(&mut self, _rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+            if self.want.get() && self.child.is_none() {
+                let node = cx.node();
+                let (st, left) = (self.st, self.left);
+                let child = cx
+                    .mount(
+                        Some(node),
+                        At::End,
+                        MountSpec::new(NodeKind::new(4)),
+                        Self::new(st, left - 1),
+                    )
+                    .expect("a mount");
+                self.child = Some(child);
+                cx.update(st, move |world, marks| {
+                    world.values[3].set(marks, f32::from(left));
+                });
+            }
+        }
+        fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+            let c = cx.constraints();
+            match cx.first_child() {
+                Some(child) => cx.measure(child, c),
+                None => {
+                    if self.left > 0 && cx.request_build() {
+                        self.want.set(true);
+                    }
+                    c.constrain(Size::new(10.0, 10.0))
+                }
+            }
+        }
+    }
+    /// Asks in its first Measure, and again when value 3 is 1.
+    struct Late {
+        st: StateId<World>,
+        builds: u32,
+        answers: Cell<[u32; 2]>,
+    }
+    impl Body for Late {
+        fn build(&mut self, _rd: &Rd<'_, lane::Build>, _cx: &mut BuildCx<'_>) {
+            self.builds += 1;
+        }
+        fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+            let value = *rd.local(&rd.state(self.st).values[3]);
+            if self.builds == 1 || value == 1.0 {
+                answer(&self.answers, cx.request_build());
+            }
+            cx.constraints().constrain(Size::new(10.0, 10.0))
+        }
+    }
+    let mut lay = Lay::new(800);
+    let st = lay.st;
+    let window = lay.phases.root();
+    let late = lay.mount(
+        Some(window),
+        Late {
+            st,
+            builds: 0,
+            answers: Cell::new([0, 0]),
+        },
+    );
+    // Its rung of `left` 1 builds in round 8, the last rung asks nothing.
+    lay.mount(Some(window), Chain::new(st, MAX_ROUNDS - 1));
+    let step = lay.frame();
+    let late = lay.phases.body::<Late>(late).expect("mounted");
+    assert_eq!(
+        (late.builds, late.answers.get()),
+        (2, [1, 1]),
+        "granted in round 1, refused in round 8"
+    );
+    assert_eq!(
+        (step.rounds(), step.round_caps(), lay.last.deferred),
+        (u64::from(MAX_ROUNDS) - 1, 0, 1),
+        "the late node's Measure, and no cap: {step:?}"
+    );
+}
+
+/// The run count's wrap forgets the runs' stamps, not the Build stamps or
+/// the asks: an [`Always`] still builds twice in a frame whose runs wrap at
+/// any of its runs. The frame count's wrap forgets the Build stamps: it is
+/// granted in the frame after, though its stamp names that frame's number.
+#[test]
+fn the_counts_wraps_keep_the_frame_s_builds() {
+    for k in 1..=4 {
+        let mut lay = Lay::new(800);
+        let node = lay.always();
+        lay.frame();
+        lay.frame();
+        lay.phases.layout.run = 0u32.wrapping_sub(k);
+        let step = lay.frame();
+        assert_eq!(
+            (step.lane(BUILD), step.rounds(), lay.last.deferred),
+            (2, 2, 1),
+            "runs wrap at the frame's run {k}: {step:?}"
+        );
+        assert_eq!(lay.answers(node), [5, 3], "runs wrap at run {k}");
+    }
+    let mut lay = Lay::new(800);
+    let node = lay.always();
+    lay.frame();
+    lay.phases.tree.dry[node.index() as usize].built.frame = 1;
+    lay.phases.number = u32::MAX;
+    let step = lay.frame();
+    assert_eq!(lay.phases.number, 1, "the frames wrapped");
+    assert_eq!(
+        (step.lane(BUILD), step.rounds(), lay.last.deferred),
+        (2, 2, 1),
+        "{step:?}"
+    );
+    assert_eq!(lay.answers(node), [3, 2]);
 }
