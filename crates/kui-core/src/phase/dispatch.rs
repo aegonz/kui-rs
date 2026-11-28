@@ -433,8 +433,12 @@ pub(super) struct InputState {
     text_focus: bool,
     /// Text inputs dropped at a focus that takes no text.
     text_dropped: u64,
-    /// The text inputs' sequence and the focused text node's answer.
-    ime: ImeState,
+    /// The focused node when it takes text, as last seen: inline, since
+    /// each delivered event and each node a pass runs compares it.
+    ime_owner: Option<NodeId>,
+    /// The text inputs' sequence and the owner's answer, boxed: only text
+    /// input and the owner's asks read them.
+    ime: Box<ImeState>,
 }
 
 impl InputState {
@@ -472,7 +476,8 @@ impl InputState {
             last_user_activity: None,
             text_focus: false,
             text_dropped: 0,
-            ime: ImeState::new(),
+            ime_owner: None,
+            ime: Box::new(ImeState::new()),
         }
     }
 }

@@ -1033,3 +1033,15 @@ fn a_command_that_ends_the_composition_drops_its_rest() {
     assert_eq!((t.w.phases.ime_dead(), t.text(t.a)), (1, "k".to_owned()));
     assert_eq!(t.publish().unwrap().barrier, t.seq - 1);
 }
+
+/// The text state lives boxed in the input state, its owner inline
+/// beside it: pinned, so the box grows only on purpose and `Phases` keeps
+/// only the pointer to it.
+#[test]
+fn the_boxed_text_state_keeps_its_size() {
+    assert_eq!(size_of::<super::dispatch::ImeState>(), 568);
+    assert_eq!(
+        size_of::<Box<super::dispatch::ImeState>>(),
+        size_of::<usize>()
+    );
+}
