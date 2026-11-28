@@ -552,6 +552,16 @@ const NOTE_AT: usize = 55;
 /// The prices a tick frame cycles through, a cent apart, so warm frames
 /// find every price's shape cached.
 const PRICES: u64 = 64;
+/// [`TextLoad::resize_cut_jump`]'s step, in device pixels a frame (modulo
+/// 1,024): odd, so 1,024 frames visit every width once, and far wider than
+/// a grapheme, so no frame lands near the last.
+const RESIZE_JUMP: u64 = 397;
+
+/// The resize's viewport width at frame `k` for a step of `stride` device
+/// pixels a frame: 800 plus `k * stride` modulo 1,024, so 800 to 1,823.
+const fn resize_width(stride: u64, k: u64) -> u32 {
+    800 + ((k % 1_024) * stride % 1_024) as u32
+}
 /// A note's text after its number: wider than the widest viewport the
 /// resize variant reaches, so every note wraps at every step.
 const NOTE: &str = "Fills arrive in bursts at the open, and the book thins out by \
@@ -641,14 +651,18 @@ pub enum TextStep {
 /// before, so every note's shape is a hit too: kui-core's share of the
 /// frame alone. [`TextLoad::resize_cut`] is the resize with each note on
 /// one line (the default overflow), wider than every width, so each new
-/// width cuts it again with an ellipsis instead of wrapping it. Then the
-/// frame runs Build to Props. A label draws its
+/// width cuts it again with an ellipsis instead of wrapping it, and
+/// [`TextLoad::resize_cut_jump`] is that cut resize stepping 397 device
+/// pixels a frame instead of one. Then the frame runs Build to Props. A label draws its
 /// text, so it declares a segment, as a program's label does; the column
 /// draws nothing and declares none, so it never paints.
 pub struct TextLoad {
     phases: Phases,
     delta: FrameDelta,
     step: TextStep,
+    /// [`TextStep::Resize`]'s step, in device pixels a frame: 1, or
+    /// [`RESIZE_JUMP`] for [`Self::resize_cut_jump`].
+    stride: u64,
     tick: StateId<Tick>,
     note: NodeId,
     name: NodeId,
@@ -662,7 +676,7 @@ impl TextLoad {
     /// Never: the table holds its nodes.
     #[must_use]
     pub fn new(step: TextStep, fonts: Arc<FontLibrary>) -> Self {
-        Self::with_notes(step, fonts, false)
+        Self::with_notes(step, fonts, false, 1)
     }
 
     /// `core/layout_text_resize_cut_1k`'s window: [`TextStep::Resize`]'s,
@@ -675,11 +689,28 @@ impl TextLoad {
     /// Never: the table holds its nodes.
     #[must_use]
     pub fn resize_cut(fonts: Arc<FontLibrary>) -> Self {
-        Self::with_notes(TextStep::Resize, fonts, true)
+        Self::with_notes(TextStep::Resize, fonts, true, 1)
     }
 
-    /// The window, each note on one line when `cut`.
-    fn with_notes(step: TextStep, fonts: Arc<FontLibrary>, cut: bool) -> Self {
+    /// `core/layout_text_resize_cut_1k`'s window stepping 397 device pixels
+    /// a frame (modulo 1,024) instead of one, after its first frame: the
+    /// timing check's `core/layout_text_resize_cut_jump_1k`. Each frame
+    /// lands on a width not seen before (397 is odd, so all 1,024 widths
+    /// come round before one repeats), far from the last, so each frame
+    /// cuts every note again whatever a cut shape could serve: what a cut
+    /// costs when it misses. A constructor, like [`Self::resize_cut`].
+    ///
+    /// # Panics
+    ///
+    /// Never: the table holds its nodes.
+    #[must_use]
+    pub fn resize_cut_jump(fonts: Arc<FontLibrary>) -> Self {
+        Self::with_notes(TextStep::Resize, fonts, true, RESIZE_JUMP)
+    }
+
+    /// The window, each note on one line when `cut`, resizing `stride`
+    /// device pixels a frame.
+    fn with_notes(step: TextStep, fonts: Arc<FontLibrary>, cut: bool, stride: u64) -> Self {
         let mut styles = DeclaredStyles::new();
         let base = TextStyle::default().font_size(13.0);
         let (line, wrap) = (styles.declare(&base.max_lines(1)), styles.declare(&base));
@@ -737,6 +768,7 @@ impl TextLoad {
                 ids: 8,
             }),
             step,
+            stride,
             tick,
             note,
             name,
@@ -756,7 +788,7 @@ impl TextLoad {
                     .update(self.tick, |state, marks| state.cents.set(marks, cents));
             }
             TextStep::Resize => {
-                let width = 800 + (k % 1_024) as u32;
+                let width = resize_width(self.stride, k);
                 self.phases.set_viewport(width, 600, 1.0);
             }
             TextStep::ResizeSeen => {
@@ -2157,8 +2189,8 @@ mod tests {
         BURST, CHAIN_CELLS, CHARTS, CHUNKS, CellStore, CellStoreEqual, ChainTickArm, ChainTickLoad,
         EQUAL, GRID_COLUMNS, GRID_ROWS, GridLoad, HitLoad, LABELS, LayoutLoad, LayoutStep,
         NOTE_EVERY, PAINT_TEXT_CHANGE_EVERY, PAINT_TEXT_LABELS, PRICES, PaintKind, PaintLoad,
-        PaintTextLoad, ReconcileLoad, RowsLoad, TICK_EVERY, TextLoad, TextStep, grid_lines,
-        strip_quads,
+        PaintTextLoad, RESIZE_JUMP, ReconcileLoad, RowsLoad, TICK_EVERY, TextLoad, TextStep,
+        grid_lines, resize_width, strip_quads,
     };
     use crate::phase::{MEASURE, PAINT, PLACE};
 
@@ -2242,6 +2274,50 @@ mod tests {
             let visits = load.phases().visits().since(before);
             assert_eq!(visits.lane(MEASURE), 2 + LABELS as u64, "frame {k}");
             assert_eq!(visits.lane(PAINT), 1 + LABELS as u64, "frame {k}");
+            assert_eq!(load.shapes(), (shapes + notes, 0), "frame {k}");
+        }
+    }
+
+    /// The jump row's widths: 397 device pixels a frame, modulo 1,024, so
+    /// the first 1,024 frames visit every width from 800 to 1,823 once
+    /// (397 is odd) and the width never moves by less than 397 pixels (or
+    /// 627 the other way). The resize's own step is one pixel, as before.
+    #[test]
+    fn the_jump_row_visits_every_width_once_far_apart() {
+        let widths: Vec<u32> = (0..1_024).map(|k| resize_width(RESIZE_JUMP, k)).collect();
+        let mut sorted = widths.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, (800..1_824).collect::<Vec<u32>>());
+        for pair in widths.windows(2) {
+            assert!(pair[0].abs_diff(pair[1]) >= 397, "{pair:?}");
+        }
+        assert_eq!(resize_width(RESIZE_JUMP, 1_024), widths[0], "round again");
+        for k in [0, 1, 2, 1_023, 1_024, 5_000] {
+            assert_eq!(resize_width(1, k), 800 + (k % 1_024) as u32, "{k}");
+        }
+    }
+
+    /// A jump frame cuts every note again: each new width is a width not
+    /// seen before, far from the last, so each of the ten notes is one new
+    /// shape on every frame, past the timing check's measured frames (60 to
+    /// 299), and the cache, which holds 10,000 shapes, evicts none. The
+    /// viewport takes the jump's widths.
+    #[test]
+    fn a_jump_frame_cuts_each_note_every_frame() {
+        let mut load = TextLoad::resize_cut_jump(fonts());
+        let notes = (LABELS / NOTE_EVERY) as u64;
+        for k in 1..300 {
+            let (shapes, _) = load.shapes();
+            assert_eq!(
+                load.frame(k),
+                load.line(),
+                "frame {k}: the note is one line"
+            );
+            assert_eq!(
+                load.phases().viewport().width,
+                resize_width(RESIZE_JUMP, k) as f32,
+                "frame {k}: the jump's width"
+            );
             assert_eq!(load.shapes(), (shapes + notes, 0), "frame {k}");
         }
     }

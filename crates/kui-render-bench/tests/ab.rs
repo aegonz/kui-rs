@@ -127,8 +127,10 @@ fn the_binary_lists_and_measures_the_render_workloads() {
          core/layout_text_resize_1k (advisory: its ten shapes a frame are about 90 % of it, and \
          allocate; core/layout_text_resize_seen_1k gates kui-core's share)\n\
          core/layout_text_resize_seen_1k\n\
-         core/layout_text_resize_cut_1k (advisory: its ten ellipsis cuts a frame are most of it, \
-         and allocate; perfcheck holds its allocations)\n\
+         core/layout_text_resize_cut_1k (advisory: its ellipsis cuts are most of it, and \
+         allocate; perfcheck holds its allocations)\n\
+         core/layout_text_resize_cut_jump_1k (advisory: its ten ellipsis cuts a frame are most of \
+         it, and allocate; perfcheck holds its allocations)\n\
          core/pointer_1k\ncore/hit_100k\ncore/hit_100k_append\ncore/hit_10k_move\n\
          core/reconcile_10k_equal\ncore/reconcile_10k_one\ncore/reconcile_10k_move\n\
          core/reconcile_10k_move_down\n\

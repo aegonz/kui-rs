@@ -257,6 +257,11 @@ pub const TOOL: Tool = Tool {
         ),
         (
             "core/layout_text_resize_cut_1k",
+            "its ellipsis cuts are most of it, and allocate; \
+             perfcheck holds its allocations",
+        ),
+        (
+            "core/layout_text_resize_cut_jump_1k",
             "its ten ellipsis cuts a frame are most of it, and allocate; \
              perfcheck holds its allocations",
         ),
@@ -566,6 +571,7 @@ mod tests {
                 "core/layout_text_resize_1k",
                 "core/layout_text_resize_seen_1k",
                 "core/layout_text_resize_cut_1k",
+                "core/layout_text_resize_cut_jump_1k",
                 "core/pointer_1k",
                 "core/hit_100k",
                 "core/hit_100k_append",
@@ -628,6 +634,7 @@ mod tests {
         let advisory = [
             "core/layout_text_resize_1k",
             "core/layout_text_resize_cut_1k",
+            "core/layout_text_resize_cut_jump_1k",
         ];
         assert_eq!(
             TOOL.advisory
