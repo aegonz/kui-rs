@@ -179,6 +179,119 @@ fn a_refused_fill_stays_the_spare_and_retry_sends_it_unchanged() {
     assert_eq!(tx.rejected(), 2);
 }
 
+/// A fill that panics after a refusal has used up the refused item: a
+/// retry then sends nothing (not the empty spare, which would publish a
+/// slot with no item).
+#[test]
+fn a_fill_that_panics_after_a_refusal_leaves_nothing_to_retry() {
+    let (mut tx, mut rx) = outbox::queue::<u32>(2);
+    assert_eq!(tx.try_send(1), Ok(()));
+    assert_eq!(tx.try_send(2), Ok(()));
+    assert_eq!(tx.try_send_with(|item| *item = 3), Err(Rejected::Full(())));
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = tx.try_send_with(|_| panic!("a fill that panics"));
+    }));
+    assert!(panicked.is_err());
+    assert_eq!(rx.try_recv(), Some(1));
+    assert_eq!(tx.retry(), Ok(()));
+    assert_eq!(rx.try_recv(), Some(2));
+    assert_eq!(rx.try_recv(), None, "a retry sent the empty spare");
+}
+
+/// A capacity whose round-up would wrap panics in every build, not only
+/// where overflow checks are on; so does one past the largest, 2^60.
+#[test]
+#[should_panic(expected = "a queue of")]
+fn a_capacity_that_wraps_panics() {
+    let _ = outbox::queue::<u8>(usize::MAX);
+}
+
+#[test]
+#[should_panic(expected = "a queue of")]
+fn a_capacity_past_the_largest_panics() {
+    let _ = outbox::queue::<u8>((1 << 60) + 1);
+}
+
+/// Two producer threads, 20,000 items each, through a queue of 64: each
+/// producer's items arrive in its own order, every one once, and the
+/// receive ends once both have dropped.
+#[test]
+fn two_producers_each_arrive_in_their_own_order() {
+    const EACH: u32 = 20_000;
+    let (tx, mut rx) = outbox::queue::<(usize, u32)>(64);
+    let producers: Vec<_> = (0..2)
+        .map(|producer| {
+            let mut tx = tx.clone();
+            std::thread::spawn(move || {
+                for n in 0..EACH {
+                    let mut item = (producer, n);
+                    loop {
+                        match tx.try_send(item) {
+                            Ok(()) => break,
+                            Err(Rejected::Full(back)) => {
+                                item = back;
+                                std::thread::yield_now();
+                            }
+                            Err(other) => panic!("refused as {other:?} by an open queue"),
+                        }
+                    }
+                }
+            })
+        })
+        .collect();
+    drop(tx);
+    let mut next = [0_u32; 2];
+    let mut cx = Context::from_waker(Waker::noop());
+    loop {
+        match rx.poll_recv(&mut cx) {
+            Poll::Ready(Some((producer, n))) => {
+                assert_eq!(n, next[producer], "producer {producer} out of order");
+                next[producer] += 1;
+            }
+            Poll::Ready(None) => break,
+            Poll::Pending => std::thread::yield_now(),
+        }
+    }
+    for producer in producers {
+        producer.join().expect("a producer");
+    }
+    assert_eq!(next, [EACH, EACH]);
+}
+
+/// A consumer's close drops the waker it armed at once, on its own thread,
+/// in both modes; and a closed newest reader is not woken by the writer's
+/// drop.
+#[test]
+fn a_close_drops_the_armed_waker_and_hears_no_more_wakes() {
+    let (tx, mut rx) = outbox::queue::<u32>(2);
+    let (count, waker) = counting();
+    let mut cx = Context::from_waker(&waker);
+    assert_eq!(rx.poll_recv(&mut cx), Poll::Pending);
+    assert!(Arc::strong_count(&count) > 2, "the arm stored no waker");
+    rx.close();
+    assert_eq!(
+        Arc::strong_count(&count),
+        2,
+        "a closed queue kept the waker"
+    );
+    drop(tx);
+    assert_eq!(wakes(&count), 0);
+
+    let (writer, mut reader) = outbox::newest(0_u32);
+    let (count, waker) = counting();
+    let mut cx = Context::from_waker(&waker);
+    assert!(reader.poll_changed(&mut cx).is_pending());
+    assert!(Arc::strong_count(&count) > 2, "the arm stored no waker");
+    assert_eq!(reader.close(), None);
+    assert_eq!(
+        Arc::strong_count(&count),
+        2,
+        "a closed reader kept the waker"
+    );
+    drop(writer);
+    assert_eq!(wakes(&count), 0, "the writer's drop woke a closed reader");
+}
+
 #[test]
 fn a_receive_in_place_leaves_the_payload_for_the_next_lap_to_fill() {
     let (mut tx, mut rx) = outbox::queue::<Vec<u8>>(2);

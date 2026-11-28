@@ -31,8 +31,8 @@
 //! first, the producer finds `REGISTERED` and wakes. Neither may be a load or a
 //! `compare_exchange`: a failed compare is only a load, and a load on both
 //! sides is store buffering (`kui-core/src/cells/marks.rs`). The source gate
-//! (`tests/source_gate.rs`) holds this file to no `compare_exchange` and no
-//! plain store.
+//! (`tests/source_gate.rs`) holds this file to no `compare_exchange`, no
+//! plain store, and no load but the `notify_by_load` mutant's.
 //!
 //! Under `cfg(loom_mutant = "...")` this file carries one deliberate bug, which
 //! the loom models (`tests/loom_outbox.rs`) must catch; no other build sets it.
@@ -63,9 +63,10 @@ pub(crate) struct WakeCell {
 }
 
 // SAFETY: the cell is reached by the consumer only while `REGISTERED` is
-// clear, and by a producer only between a `fetch_or` that found `REGISTERED`
-// without `NOTIFIED` (at most one producer an arm) and its `fetch_and`, which
-// hands the cell back with a release the consumer's next read-modify-write
+// clear (or, at its close, once `CLOSED` has locked every producer out), and
+// by a producer only between a `fetch_or` that found `REGISTERED` without
+// `NOTIFIED` (at most one producer an arm) and its `fetch_and`, which hands
+// the cell back with a release the consumer's next read-modify-write
 // acquires. A `Waker` is `Send + Sync`.
 unsafe impl Send for WakeCell {}
 // SAFETY: as above.
@@ -140,9 +141,13 @@ impl WakeCell {
         let same = mine.as_ref().is_some_and(|stored| stored.will_wake(waker));
         if seen & REGISTERED != 0 {
             if seen & NOTIFIED != 0 {
-                // A producer is moving the stored waker out, and wakes it next.
+                // A producer is moving the stored waker out, and wakes it
+                // next. A changed waker is woken here: the caller's re-check
+                // may miss that producer's item (a slot below it claimed and
+                // not yet published), and no later send wakes a waker the
+                // cell never held. A mutant skips the wake.
                 reach(Branch::ArmBusy);
-                if !same {
+                if !same && !cfg!(loom_mutant = "arm_busy_skips_wake") {
                     waker.wake_by_ref();
                 }
                 return;
@@ -162,15 +167,22 @@ impl WakeCell {
             };
             if old & REGISTERED != 0 {
                 if old & NOTIFIED != 0 {
-                    // A producer came first and is moving the waker out.
-                    reach(Branch::ArmBusy);
-                    waker.wake_by_ref();
+                    // A producer came first and is moving the waker out: as
+                    // above, the changed waker is woken here. A mutant skips
+                    // the wake.
+                    reach(Branch::ArmStealBusy);
+                    if !cfg!(loom_mutant = "steal_busy_skips_wake") {
+                        waker.wake_by_ref();
+                    }
                     return;
                 }
                 // SAFETY: as a waking producer: this `fetch_or` set `NOTIFIED`
                 // over an armed word.
-                drop(self.waker.with_mut(|cell| unsafe { (*cell).take() }));
+                let stale = self.waker.with_mut(|cell| unsafe { (*cell).take() });
+                // The cell is handed back before the stale waker's drop runs
+                // its code.
                 self.state.fetch_and(!REGISTERED, Ordering::Release);
+                drop(stale);
                 reach(Branch::ArmStole);
             }
         }
@@ -178,7 +190,9 @@ impl WakeCell {
         // SAFETY: the consumer's, until the swap below sets `REGISTERED`.
         self.waker
             .with_mut(|cell| unsafe { *cell = Some(waker.clone()) });
-        *mine = Some(waker.clone());
+        if !same {
+            *mine = Some(waker.clone());
+        }
         // Release: a producer that reads `REGISTERED` sees the waker. Acquire:
         // the re-check after it sees every publish whose notice came first.
         let old = self.state.swap(REGISTERED, Ordering::AcqRel);
@@ -190,9 +204,16 @@ impl WakeCell {
     }
 
     /// The consumer's end closes: every later notice reports
-    /// [`Notice::Closed`].
+    /// [`Notice::Closed`]. A waker still armed drops here, on the closer's
+    /// thread, not with the producers' last handle.
     pub(crate) fn close(&self) {
-        self.state.fetch_or(CLOSED, Ordering::AcqRel);
+        let old = self.state.fetch_or(CLOSED, Ordering::AcqRel);
+        if old & (REGISTERED | NOTIFIED) == REGISTERED {
+            // SAFETY: armed, and no producer has notified since the arm, so
+            // none is in the cell; every later notice finds `CLOSED` and
+            // returns before the cell, and a closed consumer never arms.
+            drop(self.waker.with_mut(|cell| unsafe { (*cell).take() }));
+        }
     }
 }
 

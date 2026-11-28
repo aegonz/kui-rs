@@ -43,8 +43,12 @@ pub(crate) enum Branch {
     CloseSkippedUnpublished,
     /// A producer found the consumer parked and woke it.
     NotifyWoke,
-    /// The consumer found a producer moving its waker out, and woke itself.
+    /// The consumer, about to arm, found a producer moving its stored waker
+    /// out.
     ArmBusy,
+    /// The consumer, taking the cell back for a new waker, found a producer
+    /// had notified since its read, and woke the new waker itself.
+    ArmStealBusy,
     /// A `Newest` set found the reader closed.
     SetRefusedClosed,
     /// A `Newest` reader's close found an unread value.

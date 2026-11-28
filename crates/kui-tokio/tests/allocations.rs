@@ -152,19 +152,26 @@ fn ten_thousand_queue_sends_in_place_allocate_and_free_nothing() {
             std::thread::yield_now();
         }
     }
-    let mut landed = 0;
+    // Every send lands: a refused one yields and goes again, so the
+    // counted region holds landed sends, wakes of the parked consumer and
+    // refusals however the worker is scheduled.
+    let mut refused = 0;
     let (allocs, frees) = counted(|| {
         for round in 0..10_000 {
-            if tx.try_send_with(fill(round)).is_ok() {
-                landed += 1;
+            while tx.try_send_with(fill(round)) == Err(Rejected::Full(())) {
+                refused += 1;
+                std::thread::yield_now();
             }
         }
     });
-    assert_eq!((allocs, frees), (0, 0), "{landed} of 10,000 sends landed");
-    assert!(landed > 0);
+    assert_eq!(
+        (allocs, frees),
+        (0, 0),
+        "10,000 sends, {refused} refusals on the way"
+    );
     drop(tx);
     let bytes = runtime.block_on(consumer).expect("the consumer ended");
-    assert_eq!(bytes, (64 + landed) * 64);
+    assert_eq!(bytes, (64 + 10_000) * 64);
 }
 
 /// The UI's newest sets, in place, after warm-up: 10,000 `set_with` and

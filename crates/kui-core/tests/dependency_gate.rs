@@ -112,13 +112,14 @@ const HOST_FORBIDDEN: &[&str] = &[
     "kui-widgets",
 ];
 
-/// The async runtime and KUI's edge onto it: only `kui-tokio` (and, in
-/// K1r, the facade's optional `tokio` feature) reaches these.
+/// The async runtime and KUI's edge onto it: only `kui-tokio` (and, once
+/// it lands, the facade's optional `tokio` feature) reaches these.
 const RUNTIME_CRATES: &[&str] = &["kui-tokio", "tokio", "tokio-util", "mio"];
 
 /// The crates that reach no tokio, `kui-tokio` or `mio`, through any
-/// feature: the core, the host, the app, the widgets, the leaves and the
-/// renderer. The app owns its runtime; KUI's frame path never sees one.
+/// feature: the core, the host, the frame clock, the app, the widgets, the
+/// looks, the leaves and the renderer. The app owns its runtime; KUI's
+/// frame path never sees one.
 const NO_RUNTIME: &[&str] = &[
     "kui-core",
     "kui-host",
@@ -128,6 +129,9 @@ const NO_RUNTIME: &[&str] = &[
     "kui-types",
     "kui-records",
     "kui-render",
+    "kui-frame",
+    "kui-theme-rubber",
+    "kui-theme-trough",
 ];
 
 /// The crates of [`NO_RUNTIME`] that also reach no `futures-*` crate. The

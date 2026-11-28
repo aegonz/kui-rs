@@ -7,6 +7,13 @@
 //! UI thread does, and the runtime's threads at `worker_start`'s
 //! user-initiated. Headless: T5's window run is the reading of record.
 //!
+//! The consumer-wake reading prints an A/A row beside each wake row: the
+//! same loop timing an empty region, at the same quantiles, so a tail the
+//! reading thread's own preemption makes shows in both, and one the wake
+//! makes shows only in the wake's. It prints the clock's tick too (every
+//! value is a multiple of it). tokio's locks here are std's `Mutex`
+//! (`parking_lot` is not enabled).
+//!
 //! ```text
 //! cargo test --release -p kui-tokio --test readings -- --ignored --nocapture --test-threads=1
 //! ```
@@ -78,9 +85,25 @@ fn reading_an_uncontended_send() {
     );
 }
 
-/// The UI thread's cost of sends that each wake a parked consumer task:
-/// `load` producer tasks send flat out beside it.
-fn wake_samples(load: usize) -> Vec<u64> {
+/// The smallest step `Instant` takes on this machine, in nanoseconds.
+fn clock_tick() -> u64 {
+    (0..10_000)
+        .map(|_| {
+            let start = Instant::now();
+            let mut now = Instant::now();
+            while now == start {
+                now = Instant::now();
+            }
+            (now - start).as_nanos() as u64
+        })
+        .min()
+        .unwrap_or_default()
+}
+
+/// The UI thread's cost of sends that each wake a parked consumer task,
+/// `load` producer tasks sending flat out beside it, and the A/A samples
+/// (an empty region, timed the same way just before each send).
+fn wake_samples(load: usize) -> (Vec<u64>, Vec<u64>) {
     ui_qos();
     let runtime = runtime(4);
     let (mut tx, mut rx) = outbox::queue::<u64>(64);
@@ -118,6 +141,7 @@ fn wake_samples(load: usize) -> Vec<u64> {
         .collect();
     const SAMPLES: u64 = 100_000;
     let mut samples = Vec::with_capacity(SAMPLES as usize);
+    let mut empty = Vec::with_capacity(SAMPLES as usize);
     for i in 0..SAMPLES {
         // Let the consumer take the last item and park again.
         while taken.load(Ordering::Acquire) < i {
@@ -128,6 +152,9 @@ fn wake_samples(load: usize) -> Vec<u64> {
             std::hint::spin_loop();
         }
         let start = Instant::now();
+        std::hint::black_box(i);
+        empty.push(start.elapsed().as_nanos() as u64);
+        let start = Instant::now();
         let _ = tx.try_send(i);
         samples.push(start.elapsed().as_nanos() as u64);
     }
@@ -137,17 +164,23 @@ fn wake_samples(load: usize) -> Vec<u64> {
     for producer in producers {
         runtime.block_on(producer).expect("a producer ended");
     }
-    samples
+    (samples, empty)
 }
 
 #[test]
 #[ignore = "a reading: run with --ignored --nocapture"]
 fn reading_the_consumer_wake() {
+    ui_qos();
+    println!("reading clock tick: {} ns", clock_tick());
     for load in [0, 8] {
-        let mut samples = wake_samples(load);
+        let (mut samples, mut empty) = wake_samples(load);
         println!(
             "reading consumer wake, {load} producers flat out: {}",
             quantiles(&mut samples, &[0.5, 0.99, 0.9999])
+        );
+        println!(
+            "reading A/A (an empty region), {load} producers flat out: {}",
+            quantiles(&mut empty, &[0.5, 0.99, 0.9999])
         );
     }
 }

@@ -26,6 +26,7 @@
 
 use std::fmt;
 use std::future::Future;
+use std::marker::PhantomData;
 use std::pin::Pin;
 use std::task::{Context, Poll, Waker};
 
@@ -51,8 +52,10 @@ struct Slots<T> {
 // front slot; the middle slot changes hands only through the index word's
 // read-modify-writes, each `AcqRel`, so whoever takes a slot has seen every
 // write to it. After the reader's close no swap succeeds, so the closer may
-// read the middle slot. Values move between the two threads and are never
-// shared, so `T: Send` is enough.
+// read the middle slot. Values move between the two threads, so `T: Send`
+// is enough here; the reader lends `&T` out of `&self`
+// ([`NewestRx::current`]), so each end carries a `PhantomData<T>` and is
+// `Sync` only when `T` is.
 unsafe impl<T: Send> Send for Slots<T> {}
 // SAFETY: as above.
 unsafe impl<T: Send> Sync for Slots<T> {}
@@ -74,14 +77,29 @@ pub struct Newest<T> {
     shared: Arc<Slots<T>>,
     back: u64,
     overwritten: u64,
+    /// `Sync` only when `T` is (see `Slots`).
+    _value: PhantomData<T>,
 }
 
-/// The reader's end: one task.
+/// The reader's end: one task. `Send` when `T` is, and `Sync` only when `T`
+/// is too, since [`Self::current`] lends a `&T` out of `&self`:
+///
+/// ```compile_fail,E0277
+/// fn shared<T: Sync>() {}
+/// shared::<kui_tokio::outbox::NewestRx<std::cell::Cell<u8>>>();
+/// ```
+///
+/// ```
+/// fn sent<T: Send>() {}
+/// sent::<kui_tokio::outbox::NewestRx<std::cell::Cell<u8>>>();
+/// ```
 pub struct NewestRx<T> {
     shared: Arc<Slots<T>>,
     front: u64,
     closed: bool,
     mine: Option<Waker>,
+    /// `Sync` only when `T` is (see `Slots`).
+    _value: PhantomData<T>,
 }
 
 /// A newest-mode slot holding `initial` as the value already read: the
@@ -102,12 +120,14 @@ pub fn newest<T: Send>(initial: T) -> (Newest<T>, NewestRx<T>) {
         shared: Arc::clone(&shared),
         back: 2,
         overwritten: 0,
+        _value: PhantomData,
     };
     let reader = NewestRx {
         shared,
         front: 0,
         closed: false,
         mine: None,
+        _value: PhantomData,
     };
     (writer, reader)
 }
@@ -309,13 +329,16 @@ impl<T> NewestRx<T> {
 
     /// Close this end: every later set is refused. Returns the value set and
     /// not yet taken, if one waits: a set racing the close is either refused
-    /// or returned here, exactly once.
+    /// or returned here, exactly once. The waker this end stored drops here,
+    /// and the writer's drop wakes nobody.
     pub fn close(&mut self) -> Option<&mut T> {
         if self.closed {
             return None;
         }
         self.closed = true;
         let old = self.shared.index.fetch_or(CLOSED, Ordering::AcqRel);
+        self.shared.wake.close();
+        self.mine = None;
         if old & FRESH == 0 {
             return None;
         }

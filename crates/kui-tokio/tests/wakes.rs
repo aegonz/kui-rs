@@ -2,8 +2,8 @@
 //! then the window's `Changes`, then its wake: at most one wake a frame,
 //! however many results land. Eight tasks store 10,000 `Latest` values and
 //! push 1,000 merged events between two frames; the window hears at most
-//! frames + 1 wakes. The control is a sink that wakes per write, which the
-//! same count fails.
+//! frames + 1 wakes, and at least one a frame. The control is the same
+//! frames with a sink that also wakes per write, which the count fails.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -33,8 +33,12 @@ const NEWEST: Tail<u64> = Tail(|tail, new| {
     true
 });
 
-#[test]
-fn results_wake_the_window_at_most_once_a_frame() {
+/// Four frames of results: eight tasks store and push between two frames,
+/// then the window takes its changes and drains. With `per_write`, each
+/// task also calls the window's wake beside every store, as a sink that
+/// wakes per write (an event-loop proxy per result) would. The wakes heard,
+/// and the frames.
+fn frames_of_results(per_write: bool) -> (usize, usize) {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()
@@ -52,9 +56,13 @@ fn results_wake_the_window_at_most_once_a_frame() {
             .into_iter()
             .map(|mut writer| {
                 let mut sender = Sender::new(tx.clone());
+                let wakes = Arc::clone(&wakes);
                 runtime.spawn(async move {
                     for n in 0..STORES / TASKS {
                         writer.store(frame * STORES + n + 1);
+                        if per_write {
+                            wakes.fetch_add(1, Ordering::SeqCst);
+                        }
                     }
                     for n in 0..PUSHES / TASKS {
                         sender.send(n).await.expect("the inbox is open");
@@ -81,30 +89,29 @@ fn results_wake_the_window_at_most_once_a_frame() {
         }
         assert!(inbox.drain(Budget::UNLIMITED, |_| {}).applied >= 1);
     }
-    let wakes = wakes.load(Ordering::SeqCst);
+    (wakes.load(Ordering::SeqCst), frames)
+}
+
+#[test]
+fn results_wake_the_window_at_most_once_a_frame() {
+    let (wakes, frames) = frames_of_results(false);
     assert!(
         wakes <= frames + 1,
         "{wakes} wakes over {frames} frames of {} results each",
         STORES + PUSHES
     );
+    // Each frame's results follow a take that emptied the change set, so
+    // each frame was woken: a sink that never wakes fails here.
+    assert!(wakes >= frames, "{wakes} wakes over {frames} frames");
 }
 
-/// The control: a sink that calls the window's wake on every write, as an
-/// event-loop proxy per result would, fails the count.
+/// The control: the same frames, with a sink that also wakes per write,
+/// fail the count.
 #[test]
 fn control_a_wake_per_write_fails_the_count() {
-    let (changes, wakes) = counted_changes();
-    let wake = {
-        let wakes = Arc::clone(&wakes);
-        move || {
-            wakes.fetch_add(1, Ordering::SeqCst);
-        }
-    };
-    let frames = 1;
-    for _ in 0..STORES {
-        wake();
-    }
-    let _ = changes.take(|_| {});
-    let wakes = wakes.load(Ordering::SeqCst);
-    assert!(wakes > frames + 1, "control: {wakes} wakes");
+    let (wakes, frames) = frames_of_results(true);
+    assert!(
+        wakes > frames + 1,
+        "control: {wakes} wakes over {frames} frames"
+    );
 }

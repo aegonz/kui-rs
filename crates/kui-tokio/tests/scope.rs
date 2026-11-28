@@ -466,4 +466,60 @@ fn a_panic_is_logged_once_and_the_siblings_run_on() {
         1,
         "a cancel logs nothing"
     );
+    // The second control: a task dropped while its thread unwinds for
+    // another reason (a caller that fails with the runtime in hand) logs
+    // nothing. In this test, not its own: the counter is global.
+    let before = errors.0.load(Ordering::SeqCst);
+    let unrelated = std::panic::catch_unwind(|| {
+        let runtime = Builder::new_current_thread().build().expect("a runtime");
+        let mut scope = Scope::new(runtime.handle());
+        let (lingering, _dropped) = crate::canary();
+        scope.spawn(|_| stuck(lingering)).expect("an open scope");
+        runtime.block_on(tokio::task::yield_now());
+        panic!("the caller fails");
+    });
+    assert!(unrelated.is_err());
+    assert_eq!(
+        errors.0.load(Ordering::SeqCst) - before,
+        0,
+        "an unrelated unwind logged a task panic"
+    );
+}
+
+/// Each poll looks at the hard token before the task's future: a task
+/// woken just as its scope ends is ended at that poll, its code not run
+/// again (tokio-util's `run_until_cancelled` polls the future first, and
+/// the task would run on once).
+#[test]
+fn a_task_woken_as_its_scope_ends_does_not_run_again() {
+    let runtime = Builder::new_current_thread().build().expect("a runtime");
+    let mut scope = Scope::new(runtime.handle());
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let started = Arc::new(AtomicBool::new(false));
+    let ran = Arc::new(AtomicBool::new(false));
+    let (canary, dropped) = canary();
+    {
+        let (notify, started, ran) = (Arc::clone(&notify), Arc::clone(&started), Arc::clone(&ran));
+        scope
+            .spawn(move |_| async move {
+                let _canary = canary;
+                started.store(true, Ordering::SeqCst);
+                notify.notified().await;
+                ran.store(true, Ordering::SeqCst);
+            })
+            .expect("an open scope");
+    }
+    runtime.block_on(async {
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+    });
+    assert!(started.load(Ordering::SeqCst), "the task parked first");
+    notify.notify_one();
+    scope.cancel();
+    runtime.block_on(ended(dropped));
+    assert!(
+        !ran.load(Ordering::SeqCst),
+        "the task ran after its scope's hard cancel"
+    );
 }
