@@ -424,6 +424,12 @@ pub struct FrameTimings {
     pub link_timestamp: u64,
     /// The frame's link target, V(k+1), as a stamp (`0` = none).
     pub link_target: u64,
+    /// A paced frame's glass estimate as a stamp (`0` = none): when the
+    /// pacer expected it on the glass ([`crate::PaceStart::glass_ns`]), the
+    /// time its animations sampled at. A rule-7 move moves it with
+    /// `link_target`, the frame keeping what it sampled. 0 off the pacer,
+    /// where a frame samples at `link_target`.
+    pub glass_ns: u64,
     /// The display's native refresh period T, in ns (`0` = none): the unit
     /// a presented time is compared with the target in. The link's slot,
     /// `link_target - link_timestamp`, can be longer (a link the OS runs
@@ -937,10 +943,10 @@ mod tests {
     /// The record is made and copied on every frame, metrics or not: its
     /// size is pinned, so a field that grows it is seen. F-451's 3-byte
     /// `pace` took it from 288 to 296 bytes (padding to its 8-byte
-    /// alignment).
+    /// alignment), F-449's `glass_ns` to 304.
     #[test]
-    fn a_frame_record_is_296_bytes() {
-        assert_eq!(size_of::<FrameTimings>(), 296);
+    fn a_frame_record_is_304_bytes() {
+        assert_eq!(size_of::<FrameTimings>(), 304);
     }
 
     /// F-451: a record carries the pacer's reading, each count clamped to

@@ -1155,7 +1155,7 @@ mod proof {
         active: Arc<Active>,
     ) -> kui_app::BeforeBuildFn {
         let mut applied_seq = 0_u64;
-        Box::new(move |lease, _frame_id, initial_target_ns, visits| {
+        Box::new(move |lease, _frame_id, initial_target_ns, _, visits| {
             let seq = shared.pending_seq.load(Ordering::Acquire);
             if seq > applied_seq && (seq as usize) <= TOTAL_SWITCHES {
                 applied_seq = seq;

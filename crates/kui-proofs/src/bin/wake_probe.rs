@@ -1105,7 +1105,7 @@ mod probe {
                 Arc::clone(&stamps),
             );
             cx.set_frame_probe(FrameProbe {
-                before: Box::new(move |_lease, frame_id, _target_ns, _visits| {
+                before: Box::new(move |_lease, frame_id, _target_ns, _sample_ns, _visits| {
                     before.building(frame_id);
                 }),
                 after: Box::new(move |frame_id, _visits, present| {

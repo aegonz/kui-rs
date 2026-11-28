@@ -17,8 +17,8 @@
 //!
 //! ```text
 //! motion_gallery: 12.0 s | built 121 shown 121 | period 8.333 ms (120.0 Hz) | late 0 of 119 \
-//!   floor 2 changes 0 unread 0 | replans 0 | max produce->present 3.12 ms | no-visit 120 late 0 \
-//!   gaps 1:118 2:1 | allocs untagged 0 own 0
+//!   floor 2 changes 0 unread 0 | glass err 0 of 119 | replans 0 | max produce->present 3.12 ms \
+//!   | no-visit 120 late 0 gaps 1:118 2:1 | allocs untagged 0 own 0
 //! ```
 //!
 //! - `built`, `shown`, `replans`: the window's frames built, presents made
@@ -46,6 +46,12 @@
 //!   pacer did not read (a window's first frames and those after a display
 //!   change, planned before its grid had an anchor), which are not judged.
 //!   A step to a deeper path reads late until the pacer's floor follows it.
+//! - `glass err E of G`: of the `G` paced frames whose drawable reported its
+//!   presented time, the `E` that reached the glass half a refresh or more
+//!   from the pacer's glass estimate (`FrameTimings::glass_ns`, F-449), the
+//!   time their animations sampled at: 0 when what each frame shows is the
+//!   instant it is seen. A frame late past its floor, or the frames while
+//!   the estimate follows a floor change (8 a refresh), read off.
 //! - `max produce->present`: the longest `ProduceStart -> PresentCalled`.
 //! - `no-visit`: animation frames that visited no node, with no input and
 //!   no geometry change: an ambient's steps, but also a cue effect's
@@ -193,7 +199,7 @@ fn hooks(probe: &Arc<Probe>) -> FrameProbe {
     let after = Arc::clone(probe);
     let presented = Arc::clone(probe);
     FrameProbe {
-        before: Box::new(move |_lease, _frame_id, target_ns, visits| {
+        before: Box::new(move |_lease, _frame_id, target_ns, _sample_ns, visits| {
             before.target_ns.store(target_ns, Ordering::Relaxed);
             before
                 .visits_before
@@ -285,6 +291,11 @@ struct Tally {
     /// Records with the drawable's own presented time that the pacer did
     /// not read: not judged.
     unread: u64,
+    /// Paced records with the drawable's own presented time and a glass
+    /// estimate.
+    glass_timed: u64,
+    /// Of those, presented half a refresh or more from the estimate.
+    glass_off: u64,
     /// The newest native period seen.
     period_ns: u64,
     /// The longest `ProduceStart -> PresentCalled`.
@@ -369,6 +380,12 @@ impl Tally {
         let late = judged.is_some_and(|(depth, floor)| depth > floor);
         self.timed += u64::from(judged.is_some());
         self.late += u64::from(late);
+        // How far the frame's sample time was from its glass (F-449).
+        let glass_err = timed
+            .then(|| refreshes_after_target(rec.presented_ns, rec.glass_ns, period))
+            .flatten();
+        self.glass_timed += u64::from(glass_err.is_some());
+        self.glass_off += u64::from(glass_err.is_some_and(|err| err != 0));
         if !no_visit(rec, seen) {
             carry.chain = None;
             return;
@@ -394,6 +411,8 @@ impl Tally {
         }
         self.floor_changes += other.floor_changes;
         self.unread += other.unread;
+        self.glass_timed += other.glass_timed;
+        self.glass_off += other.glass_off;
         if other.period_ns > 0 {
             self.period_ns = other.period_ns;
             self.slot_ns = other.slot_ns;
@@ -444,8 +463,8 @@ fn body(out: &mut String, counts: Counts, tally: &Tally) {
     }
     let _ = write!(
         out,
-        " changes {} unread {}",
-        tally.floor_changes, tally.unread
+        " changes {} unread {} | glass err {} of {}",
+        tally.floor_changes, tally.unread, tally.glass_off, tally.glass_timed
     );
     let _ = write!(
         out,
@@ -1508,6 +1527,35 @@ mod tests {
         assert_eq!((tally.timed, tally.late), (4, 0));
     }
 
+    /// F-449: a paced frame's glass error is how far from its glass
+    /// estimate it reached the glass, to the nearest refresh; an unpaced
+    /// frame has no estimate and is not counted.
+    #[test]
+    fn a_frame_off_its_glass_estimate_reads_as_a_glass_error() {
+        let mut tally = Tally::default();
+        let mut carry = Carry::default();
+        let even = TICK_NS + 1;
+        let t = 10 * even;
+        for (id, presented, glass) in [
+            (1, t, t),
+            (2, t + even / 2 - 1, t),
+            (3, t + even / 2, t),
+            (4, t + 2 * even, t + even),
+            (5, t, 0),
+        ] {
+            let mut rec = paced(record(id, presented), 2, 2);
+            rec.native_period_ns = even;
+            rec.glass_ns = glass;
+            tally.fold(&rec, Some(built(t, 5)), &mut carry);
+        }
+        assert_eq!((tally.glass_timed, tally.glass_off), (4, 2));
+        let mut untimed = paced(record(6, t + 4 * even), 2, 2);
+        untimed.glass_ns = t;
+        untimed.presented_source = PresentedSource::PresentCallLowerBound;
+        tally.fold(&untimed, Some(built(t, 5)), &mut carry);
+        assert_eq!((tally.glass_timed, tally.glass_off), (4, 2), "untimed");
+    }
+
     /// F-451: a timed frame the pacer did not read (a window's first frames,
     /// those after a display change) is not judged; an unpaced one is
     /// judged against floor 0.
@@ -1674,6 +1722,7 @@ mod tests {
             floor: Some(2),
             floor_changes: 0,
             unread: 0,
+            glass_timed: 119,
             period_ns: TICK_NS,
             max_produce_ns: 3_120_000,
             no_visit: 120,
@@ -1692,8 +1741,9 @@ mod tests {
         assert_eq!(
             line(Duration::from_secs(12), counts, &tally, allocs),
             "motion_gallery: 12.0 s | built 121 shown 121 | period 8.333 ms (120.0 Hz) \
-             | late 0 of 119 floor 2 changes 0 unread 0 | replans 0 | max produce->present \
-             3.12 ms | no-visit 120 late 0 gaps 1:118 2:1 | allocs untagged 0 own 0"
+             | late 0 of 119 floor 2 changes 0 unread 0 | glass err 0 of 119 | replans 0 \
+             | max produce->present 3.12 ms | no-visit 120 late 0 gaps 1:118 2:1 \
+             | allocs untagged 0 own 0"
         );
         assert!(
             summary(Duration::from_secs(40), counts, &tally, allocs).contains(
@@ -1719,8 +1769,8 @@ mod tests {
                 }
             ),
             "motion_gallery: 13.0 s | after the last frame | period 8.333 ms (120.0 Hz) \
-             | late 0 of 2 floor ? changes 1 unread 3 | replans 0 | max produce->present 0.00 ms \
-             | no-visit 0 late 0 gaps - | allocs untagged 3 own 0"
+             | late 0 of 2 floor ? changes 1 unread 3 | glass err 0 of 0 | replans 0 \
+             | max produce->present 0.00 ms | no-visit 0 late 0 gaps - | allocs untagged 3 own 0"
         );
     }
 
@@ -1778,7 +1828,8 @@ mod tests {
         let mut presented = hooks.presented.take().expect("a presented hook");
         let before = Snapshot::now();
         for frame_id in 1..=64 {
-            (hooks.before)(&mut lease, frame_id, 1_000 * frame_id, visits);
+            let target_ns = 1_000 * frame_id;
+            (hooks.before)(&mut lease, frame_id, target_ns, target_ns, visits);
             (hooks.after)(frame_id, visits, true);
             presented(frame_id, false);
         }

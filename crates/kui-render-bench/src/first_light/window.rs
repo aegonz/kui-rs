@@ -3072,6 +3072,7 @@ mod tests {
         let planned = |frame_id: u64, margin_ns, held| FrameContext {
             pace: Some(PaceStart {
                 target_ns: stamp_ns(at) + frame_id * 8_333_333,
+                glass_ns: stamp_ns(at) + (frame_id + 2) * 8_333_333,
                 call_ns: stamp_ns(at) + frame_id * 8_333_333 - 700_000,
                 reserve_ns: 700_000,
                 period_ns: 8_333_333,

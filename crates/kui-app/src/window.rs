@@ -121,15 +121,17 @@ pub struct CoreWindow {
     /// frame's planned present time in host nanoseconds is its offset from
     /// it, with no `OnceLock` load a frame.
     epoch: Instant,
-    /// The last build's planned present time: the pacer's target when paced,
-    /// else the scheduler slot's, never earlier than the one before. The
-    /// build samples every animation at it and stamps its delta with it.
+    /// The last build's sample time: when it is expected on the glass, the
+    /// pacer's glass estimate when paced (F-449), else the scheduler slot's
+    /// target, never earlier than the one before. The build samples every
+    /// animation at it and stamps its delta with it.
     target: Instant,
-    /// The last build's lead to its planned present: a timed animation wake
+    /// The last build's lead to its own sample time: a timed animation wake
     /// comes that much before the present it aims at. Paced, from the
-    /// build's clock sample; on the scheduler's slots, from the earlier of
-    /// its sample and its slot's L(k). After the loop dropped the grid, the
-    /// first frame's lead ([`UiCore::grid_reset`]).
+    /// build's clock sample to its sample (the pacer's glass estimate,
+    /// F-449); on the scheduler's slots, from the earlier of its sample and
+    /// its slot's L(k). After the loop dropped the grid, the first frame's
+    /// lead ([`UiCore::grid_reset`]).
     lead: Duration,
     /// The last build's refresh period: the presents after [`Self::target`]
     /// lie a period apart. Zero while no grid is known (before the first
@@ -268,14 +270,16 @@ impl WindowCounts {
 
 /// Callback run on the UI thread at the start of each frame build (`metrics`).
 ///
-/// Arguments are `(lease, frame_id, initial_target_ns, visits)`: a mutable
-/// lease on the window, the frame id, the frame's initial planned target
-/// refresh stamp in nanoseconds (before any pacer replan), and the cumulative
-/// visits before the build.
+/// Arguments are `(lease, frame_id, initial_target_ns, sample_ns, visits)`: a
+/// mutable lease on the window, the frame id, the frame's initial planned
+/// target refresh stamp in nanoseconds (before any pacer replan: the refresh
+/// a paced frame's present call is aimed at), the stamp its animations sample
+/// at (a paced frame's glass estimate, F-449; the target elsewhere; never
+/// before the last build's), and the cumulative visits before the build.
 ///
 /// Intended for measurement examples and harnesses only, not application logic.
 #[cfg(feature = "metrics")]
-pub type BeforeBuildFn = Box<dyn FnMut(&mut Lease<'_>, u64, u64, Visits) + Send>;
+pub type BeforeBuildFn = Box<dyn FnMut(&mut Lease<'_>, u64, u64, u64, Visits) + Send>;
 
 /// Callback run on the UI thread right after each frame build finishes (`metrics`).
 ///
@@ -312,7 +316,8 @@ pub struct FrameProbe {
     /// Runs on the UI thread at the start of each build, before input dispatch
     /// and `Phases::frame`, with a lease on the window (for measurement
     /// examples and harnesses only), the frame id, the initial planned target
-    /// refresh stamp in ns, and the cumulative visits before the build.
+    /// refresh stamp in ns, the stamp the build samples at, and the
+    /// cumulative visits before the build.
     pub before: BeforeBuildFn,
     /// Runs on the UI thread right after `CoreWindow::frame` finishes (phases,
     /// renderer apply and render, and delta reset), with the frame id, the
@@ -1539,7 +1544,7 @@ impl CoreWindow {
     }
 
     /// The first present at or after `at` on the last frame's refresh grid
-    /// (its planned present time, then a period apart): a frame built a lead
+    /// (its sample time, then a period apart): a frame built a lead
     /// before it presents there. Waking a lead before `at` itself would
     /// build, between two refreshes, a frame that presents a refresh before
     /// `at` and shows nothing. `at` itself when it is not past the last
@@ -1575,8 +1580,9 @@ impl CoreWindow {
         self.band_submissions
     }
 
-    /// The last build's planned present time (a test's check that the
-    /// frame sampled there).
+    /// The last build's sample time: its planned present time, the pacer's
+    /// glass estimate on a paced window (a test's check that the frame
+    /// sampled there).
     #[cfg(feature = "testing")]
     pub const fn planned_target(&self) -> Instant {
         self.target
@@ -1614,8 +1620,8 @@ impl CoreWindow {
         }
     }
 
-    /// One frame on the UI thread at its planned present time `target`
-    /// (`target_ns`, host nanoseconds): the phases, then apply and render
+    /// One frame on the UI thread at its sample time `target` (`target_ns`,
+    /// host nanoseconds; see [`Self::build`]): the phases, then apply and render
     /// (only what changed is drawn again).
     ///
     /// The phases sample every ease, palette fade and loop at `target`
@@ -1985,44 +1991,61 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
     }
 
     /// The waiting input is dispatched at the frame's clock sample, then
-    /// the frame runs at its planned present time, never `now`: the pacer's
-    /// target when paced, else the scheduler slot's, never earlier than the
-    /// last frame's. A handler's writes show in it. Then the text client's
-    /// slot is stored, with its IME mode, and the cursor goes out.
+    /// the frame runs at the time it is expected on the glass, never `now`:
+    /// on a paced window the pacer's glass estimate (`PaceStart::glass_ns`,
+    /// F-449: its target, the latch its present call is aimed at, plus the
+    /// display's floor of refreshes), else the scheduler slot's target;
+    /// never earlier than the last frame's. A handler's writes show in it.
+    /// Then the text client's slot is stored, with its IME mode, and the
+    /// cursor goes out.
+    ///
+    /// A paced window moved onto the slots (its display lost its period)
+    /// samples at the slot's target, with no floor: held at the last paced
+    /// sample, the frames stand still for up to that floor (two refreshes
+    /// on the 120 Hz panel) rather than jump back (ruling R3, 2026-11-28).
     fn build(&mut self, frame: &FrameContext) -> BuildOutcome {
-        self.now = frame.produce.info.now;
-        let target = frame.produce.info.target.max(self.target);
+        let info = &frame.produce.info;
+        self.now = info.now;
+        // From the target by addition: no clock read.
+        let sample = frame.pace.map_or(info.target, |pace| {
+            info.target + Duration::from_nanos(pace.glass_ns.saturating_sub(pace.target_ns))
+        });
+        let target = sample.max(self.target);
         self.target = target;
-        // The scheduler's own lead, not the held target's: a target held
-        // past a lower one does not stretch it. On the scheduler's slots it
-        // is at least the slot's planned lead, its target less L(k) (the
-        // estimate and the reserve, at most the slot): a frame started late
-        // in its slot (a timed wake's first fire after a grid reset, a key
-        // press) would hand its short lead to every later timed wake, each
-        // then starting too late to make its refresh (F-650). It stays
-        // within the slot, so a later wake still labels the slot of its own
-        // refresh. The `first_lead` floor is a guard: the reserve alone
-        // passes it. A paced frame keeps its own: the pacer planned it.
-        let planned = frame.produce.info.target;
+        // The lead to the frame's own sample, not the held one's: a sample
+        // held past a lower one does not stretch it. On the scheduler's
+        // slots it is at least the slot's planned lead, its target less
+        // L(k) (the estimate and the reserve, at most the slot): a frame
+        // started late in its slot (a timed wake's first fire after a grid
+        // reset, a key press) would hand its short lead to every later timed
+        // wake, each then starting too late to make its refresh (F-650). It
+        // stays within the slot, so a later wake still labels the slot of
+        // its own refresh. The `first_lead` floor is a guard: the reserve
+        // alone passes it. A paced frame keeps its own: the pacer planned it.
         self.lead = match frame.pace {
-            Some(_) => planned.saturating_duration_since(self.now),
-            None => planned
+            Some(_) => sample.saturating_duration_since(self.now),
+            None => sample
                 .saturating_duration_since(self.now.min(frame.produce.latch.at))
                 .max(FrameScheduler::first_lead()),
         };
-        self.period = frame.produce.info.period;
-        // `stamp_ns`'s count, from the epoch read at open: a paced target is
+        self.period = info.period;
+        // `stamp_ns`'s count, from the epoch read at open: a paced sample is
         // the pacer's own stamp back.
-        let target_ns = u64::try_from(target.saturating_duration_since(self.epoch).as_nanos())
-            .unwrap_or(u64::MAX)
-            .max(1);
+        let epoch = self.epoch;
+        let stamp = move |at: Instant| {
+            u64::try_from(at.saturating_duration_since(epoch).as_nanos())
+                .unwrap_or(u64::MAX)
+                .max(1)
+        };
+        let target_ns = stamp(target);
         #[cfg(feature = "metrics")]
         let mut probe = self.probe.take();
         #[cfg(feature = "metrics")]
         if let Some(p) = &mut probe {
             let visits = self.phases.visits();
+            let planned_ns = stamp(info.target);
             let mut lease = self.phases.lease();
-            (p.before)(&mut lease, frame.frame_id, target_ns, visits);
+            (p.before)(&mut lease, frame.frame_id, planned_ns, target_ns, visits);
         }
         self.dispatch(self.now);
         let built = self.frame(target, target_ns);
@@ -2328,7 +2351,7 @@ mod tests {
         let hook_replanned = Arc::clone(&seen_replanned);
 
         core.set_frame_probe(FrameProbe {
-            before: Box::new(|_, _, _, _| {}),
+            before: Box::new(|_, _, _, _, _| {}),
             after: Box::new(|_, _, _| {}),
             presented: Some(Box::new(move |frame_id, replanned| {
                 hook_frame.store(frame_id, Ordering::Relaxed);
@@ -2339,6 +2362,7 @@ mod tests {
 
         let pace = PaceStart {
             target_ns: 16_666_666,
+            glass_ns: 33_333_332,
             call_ns: 14_000_000,
             reserve_ns: 2_666_666,
             period_ns: 8_333_333,

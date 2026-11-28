@@ -215,6 +215,18 @@
 //!    on plan 2's panel such calls ran 0.3-0.6 ms late and landed (1 repeat
 //!    from 12 events), where moving them cost one each (15 from the same
 //!    12).
+//! 8. **The glass clock** ([`PaceStart::glass_ns`], F-449). The target is
+//!    the latch; an on-time frame reaches the glass `floor · T` later. Each
+//!    start carries that estimate, which the host's animations sample at,
+//!    so what a frame shows is the instant it is seen. The offset after
+//!    the target follows the floor by at most ⌈advance /
+//!    [`GLASS_SLEW_DIV`]⌉ a frame (a floor change of a refresh is taken in
+//!    8 frames, the sample clock running 7/8 to 9/8 as fast meanwhile), at
+//!    once after idle, where nothing was sampled for longer than any floor
+//!    change; it holds before a floor is read, and is kept across
+//!    [`Pacer::follow`]. The estimate never goes back. Nothing the pacer
+//!    judges reads it: targets, calls, skips and readings stay on the
+//!    target.
 //!
 //! # The wait the host must use
 //! Waiting is the host's. It waits for the instants the pacer gives
@@ -351,6 +363,17 @@ pub const HELD_DRAWABLE_WAIT: Duration = Duration::from_micros(300);
 
 const HELD_DRAWABLE_WAIT_NS: u64 = HELD_DRAWABLE_WAIT.as_nanos() as u64;
 
+/// How fast the glass offset follows the floor (F-449): each started frame
+/// moves it by at most its target's advance over the previous started
+/// frame's, divided by this and rounded up.
+///
+/// So while the offset moves, the frames' sample time advances by 7/8 to
+/// 9/8 of their targets' advance: a running ease changes speed by at most
+/// 12.5 %, no drawn value jumps, and a floor change of one refresh is taken
+/// in 8 frames (67 ms at 120 Hz). Rounded up, a refresh's change takes 8
+/// frames, not 9 (`8_333_333 / 8 · 8` is short of the period).
+pub const GLASS_SLEW_DIV: u64 = 8;
+
 /// How a display refreshes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RefreshKind {
@@ -452,8 +475,20 @@ impl PaceDisplay {
 /// A frame to start now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PaceStart {
-    /// The refresh it aims at.
+    /// The refresh its present call aims at (the latch): the frame reaches
+    /// the glass the floor's refreshes later, at [`Self::glass_ns`].
     pub target_ns: u64,
+    /// When the frame is expected on the glass, which its animations sample
+    /// at (F-449): its target plus an offset that follows the floor's
+    /// `floor · T`. A floor change moves the offset by at most
+    /// ⌈advance / [`GLASS_SLEW_DIV`]⌉ a frame, `advance` being the target's
+    /// over the previous started frame's, and a frame after idle takes the
+    /// floor's at once; before a floor is read (a new window, or a new grid
+    /// after [`Pacer::follow`]) the offset is the one it had, 0 on a new
+    /// window. It never goes back: where a new grid's target comes before
+    /// the last frame's glass, it stands there until the targets pass it.
+    /// A rule-7 move ([`Pacer::on_acquired`]) moves it with the target.
+    pub glass_ns: u64,
     /// When its present call goes: target − m. Hold the call until then.
     pub call_ns: u64,
     /// The call lead m it is scheduled with, signed (on the GPU-end plan
@@ -672,6 +707,7 @@ struct Unread {
 #[derive(Clone, Copy, Debug)]
 struct Pending {
     target_ns: u64,
+    glass_ns: u64,
     call_ns: u64,
     reserve_ns: i64,
     on_grid: bool,
@@ -709,6 +745,9 @@ struct Plan {
     /// More than (drawables + floor) refreshes after the previous target:
     /// no queue is in front of it (rule 4).
     after_idle: bool,
+    /// The floor that judgement read, which the frame's glass follows
+    /// (F-449): read once a plan.
+    floor: Option<i64>,
     lead: Lead,
     /// Planned again after a late wake: woken late again, it is planned
     /// from the wake and starts at once.
@@ -908,6 +947,67 @@ impl FloorWindow {
     }
 }
 
+/// The pacer's glass clock (F-449): where each started frame is expected on
+/// the glass ([`PaceStart::glass_ns`]), from the newest started frame's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GlassClock {
+    /// The newest started frame's glass less its target, before the `max`
+    /// that keeps the glass from going back.
+    offset_ns: u64,
+    /// The newest started frame's target; `None` before the first.
+    target_ns: Option<u64>,
+    /// The newest started frame's glass; 0 before the first.
+    glass_ns: u64,
+}
+
+impl GlassClock {
+    const fn new() -> Self {
+        Self {
+            offset_ns: 0,
+            target_ns: None,
+            glass_ns: 0,
+        }
+    }
+
+    /// The clock once a frame aimed at `target_ns` starts, `after_idle` or
+    /// not, on a grid of `period_ns` whose floor is `floor`. The offset
+    /// moves toward `floor · T` by at most ⌈advance / [`GLASS_SLEW_DIV`]⌉,
+    /// the advance being the target's over the newest started frame's (0
+    /// where it goes back); it takes `floor · T` at once on the first frame
+    /// and after idle, and holds where no floor is read. The glass is the
+    /// target plus the offset, and never before the newest started frame's.
+    /// Pure: a start commits it.
+    fn solve(&self, target_ns: u64, after_idle: bool, floor: Option<i64>, period_ns: u64) -> Self {
+        let wanted = floor.map_or(self.offset_ns, |floor| {
+            floor.max(0).unsigned_abs().saturating_mul(period_ns)
+        });
+        let offset_ns = match self.target_ns {
+            Some(last) if !after_idle => {
+                let step = target_ns.saturating_sub(last).div_ceil(GLASS_SLEW_DIV);
+                if wanted >= self.offset_ns {
+                    self.offset_ns.saturating_add(step).min(wanted)
+                } else {
+                    self.offset_ns.saturating_sub(step).max(wanted)
+                }
+            }
+            _ => wanted,
+        };
+        Self {
+            offset_ns,
+            target_ns: Some(target_ns),
+            glass_ns: target_ns.saturating_add(offset_ns).max(self.glass_ns),
+        }
+    }
+
+    /// The newest started frame moved `by` later (rule 7): its glass moves
+    /// with it, and so does the target the next frame's advance counts
+    /// from, so the move itself is no advance to slew by.
+    fn moved(&mut self, by: u64) {
+        self.target_ns = self.target_ns.map(|target| target.saturating_add(by));
+        self.glass_ns = self.glass_ns.saturating_add(by);
+    }
+}
+
 /// `at` moved by a signed `by`, saturating.
 fn add_signed(at: u64, by: i64) -> u64 {
     at.saturating_add_signed(by)
@@ -924,6 +1024,11 @@ pub struct Pacer {
     pending: Option<Pending>,
     plan: Option<Plan>,
     last_target_ns: Option<u64>,
+    /// The glass clock (F-449, [`PaceStart::glass_ns`]): the newest started
+    /// frame's offset of its glass after its target, that target, and that
+    /// glass. [`Pacer::follow`] keeps them: a new grid resets only the floor
+    /// the offset follows.
+    glass: GlassClock,
     /// Targets to skip, not yet applied to a plan.
     skip_due: u64,
     /// After a skip, readings are judged again from the frame with this
@@ -1026,6 +1131,7 @@ impl Pacer {
             pending: None,
             plan: None,
             last_target_ns: None,
+            glass: GlassClock::new(),
             skip_due: 0,
             judge_from: None,
             moved: None,
@@ -1370,8 +1476,15 @@ impl Pacer {
         if checking && let Some(check) = self.check.as_mut() {
             check.planned = true;
         }
+        self.glass = self.glass.solve(
+            plan.target_ns,
+            plan.after_idle,
+            plan.floor,
+            self.grid.period_ns(),
+        );
         let pending = Pending {
             target_ns: plan.target_ns,
+            glass_ns: self.glass.glass_ns,
             call_ns: plan.call_ns,
             reserve_ns: plan.reserve_ns,
             on_grid: plan.on_grid,
@@ -1387,6 +1500,7 @@ impl Pacer {
     const fn start_of(&self, pending: &Pending) -> PaceStart {
         PaceStart {
             target_ns: pending.target_ns,
+            glass_ns: pending.glass_ns,
             call_ns: pending.call_ns,
             reserve_ns: pending.reserve_ns,
             period_ns: self.grid.period_ns(),
@@ -1508,13 +1622,15 @@ impl Pacer {
         let on_grid = self.grid.anchor_ns().is_some();
         let target_ns = self.grid.at_or_after(need);
         let call_ns = add_signed(target_ns, -m);
+        let floor = self.window.floor();
         Plan {
             target_ns,
             start_ns: call_ns.saturating_sub(work_ns),
             call_ns,
             reserve_ns: m,
             on_grid,
-            after_idle: self.after_idle(target_ns),
+            after_idle: self.after_idle(target_ns, floor),
+            floor,
             lead,
             replanned: false,
         }
@@ -1558,14 +1674,14 @@ impl Pacer {
     }
 
     /// Whether a frame aimed at `target_ns` comes after idle: more than
-    /// (drawables + floor) refreshes after the previous target, so every
+    /// (drawables + `floor`) refreshes after the previous target, so every
     /// frame before it has reached the glass (rule 4).
-    fn after_idle(&self, target_ns: u64) -> bool {
+    fn after_idle(&self, target_ns: u64, floor: Option<i64>) -> bool {
         let Some(last) = self.last_target_ns else {
             return false;
         };
         let drawables = self.display.map_or(1, |display| display.drawables());
-        let floor = self.window.floor().unwrap_or(0).max(0).unsigned_abs();
+        let floor = floor.unwrap_or(0).max(0).unsigned_abs();
         let queue = (u64::from(drawables) + floor).saturating_mul(self.grid.period_ns());
         target_ns > last.saturating_add(queue)
     }
@@ -1579,7 +1695,8 @@ impl Pacer {
     /// further when a skip is due, and is called there, unless the
     /// [`MOVES_IN_A_ROW`] frames before it were moved. Returns the moved
     /// plan, which the host holds the call to; `None` when the frame keeps
-    /// its plan.
+    /// its plan. Its glass moves with its target, and the next frame's
+    /// glass follows on from the moved one (rule 8).
     ///
     /// A frame as late with a free drawable overran its build: it keeps
     /// its plan and is called late (counted in
@@ -1611,9 +1728,11 @@ impl Pacer {
         let due = self.skip_due;
         let targets = ((acquired_ns - pending.call_ns) / period + 1).max(due);
         pending.target_ns += targets * period;
+        pending.glass_ns += targets * period;
         pending.call_ns += targets * period;
         let pending = *pending;
         self.last_target_ns = Some(pending.target_ns);
+        self.glass.moved(targets * period);
         if due > 0 {
             if std::mem::take(&mut self.probe_due) {
                 self.probe_gap_ns = (self.probe_gap_ns * 2).min(PROBE_MAX_GAP_NS);
@@ -3380,6 +3499,7 @@ mod tests {
         sim.pacer.unread[next] = Some(old);
         sim.pacer.pending = Some(Pending {
             target_ns: old.target_ns + DELL.period_ns,
+            glass_ns: old.target_ns + 2 * DELL.period_ns,
             call_ns: old.target_ns,
             reserve_ns: old.reserve_ns,
             on_grid: true,
@@ -5153,6 +5273,7 @@ mod tests {
             let moved = pacer.on_acquired(start.call_ns - WORK / 2, start.call_ns + after_call);
             let expected = (targets > 0).then(|| PaceStart {
                 target_ns: start.target_ns + targets * t,
+                glass_ns: start.glass_ns + targets * t,
                 call_ns: start.call_ns + targets * t,
                 ..start
             });
@@ -5831,5 +5952,215 @@ mod tests {
                 ring.len()
             );
         }
+    }
+
+    /// Each started frame's glass less its target.
+    fn offsets(starts: &[PaceStart]) -> Vec<u64> {
+        starts
+            .iter()
+            .map(|start| start.glass_ns - start.target_ns)
+            .collect()
+    }
+
+    /// Rule 8's slew from frame `from` on: each frame's glass advances by
+    /// its target's advance within ⌈advance / 8⌉, and never goes back.
+    fn assert_slewed(starts: &[PaceStart], from: usize) {
+        for (i, pair) in starts[from..].windows(2).enumerate() {
+            let advance = pair[1].target_ns - pair[0].target_ns;
+            let step = pair[1]
+                .glass_ns
+                .checked_sub(pair[0].glass_ns)
+                .expect("the glass never goes back");
+            assert!(
+                step.abs_diff(advance) <= advance.div_ceil(GLASS_SLEW_DIV),
+                "frame {}: the glass moved {step} for a target's {advance}",
+                from + i + 1
+            );
+        }
+    }
+
+    /// F-449 (rule 8). The DELL's frames land a refresh after their
+    /// targets. Before the first reading the glass is the target (no floor,
+    /// the offset a new window has: 0); the first floor is followed in 8
+    /// frames a refresh of advance, within the slew; then every frame at the
+    /// floor is sampled at the instant it reaches the glass.
+    #[test]
+    fn the_glass_starts_at_the_target_and_slews_onto_the_frames_glass() {
+        let t = DELL.period_ns;
+        let mut sim = dell(600 * US);
+        sim.run(200);
+        let offsets = offsets(&sim.starts);
+        assert_eq!(offsets[0], 0, "no floor yet");
+        assert_slewed(&sim.starts, 0);
+        let first = offsets.iter().position(|&o| o > 0).expect("a floor read");
+        let reached = offsets.iter().position(|&o| o == t).expect("the floor's");
+        assert!(
+            reached - first <= 8,
+            "offset T {} frames on ({offsets:?})",
+            reached - first
+        );
+        assert!(offsets[reached..].iter().all(|&o| o == t), "{offsets:?}");
+        let depths = sim.depths(0);
+        for (id, start) in sim.starts.iter().enumerate().skip(reached) {
+            if depths[id] == 1 {
+                assert_eq!(Some(start.glass_ns), sim.frame_glass[id], "frame {id}");
+            }
+        }
+        assert!(depths[reached..].iter().filter(|&&d| d == 1).count() > 150);
+    }
+
+    /// A floor change slews the glass, both ways: the DELL's path goes a
+    /// refresh deeper, its floor rises to 2 and the offset follows to 2T,
+    /// then the path comes back, the floor falls to 1 and the offset
+    /// follows down, each frame within the slew.
+    #[test]
+    fn a_floor_change_slews_the_glass_up_and_down() {
+        let t = DELL.period_ns;
+        let mut sim = dell(600 * US);
+        sim.run(200);
+        let from = sim.starts.len() - 1;
+        sim.deadline += t;
+        sim.run(300);
+        assert_eq!(sim.pacer.floor(), Some(2));
+        assert_eq!(offsets(&sim.starts).last(), Some(&(2 * t)));
+        sim.deadline -= t;
+        sim.run(300);
+        assert_eq!(sim.pacer.floor(), Some(1));
+        let offsets = offsets(&sim.starts);
+        assert_eq!(offsets.last(), Some(&t));
+        assert!(
+            offsets[from..].iter().any(|&o| o > t && o < 2 * t),
+            "slewed"
+        );
+        assert_slewed(&sim.starts, from);
+    }
+
+    /// A frame after idle takes the floor's offset at once: nothing was
+    /// sampled for longer than the change. The frames of a stream move by
+    /// the slew.
+    #[test]
+    fn after_idle_the_glass_takes_the_floors_offset_at_once() {
+        let t = DELL.period_ns;
+        let mut sim = dell(600 * US);
+        sim.run(200);
+        // As if the floor had just been read at 1: the offset still 0.
+        let target = sim.pacer.glass.target_ns.expect("a frame");
+        sim.pacer.glass.offset_ns = 0;
+        sim.pacer.glass.glass_ns = target;
+        sim.run(1);
+        let start = *sim.starts.last().expect("a frame");
+        let advance = start.target_ns - target;
+        assert_eq!(
+            start.glass_ns - start.target_ns,
+            advance.div_ceil(GLASS_SLEW_DIV)
+        );
+        sim.pacer.glass.offset_ns = 0;
+        let (_, start) = sim.after_idle(250 * MS);
+        assert_eq!(start.glass_ns - start.target_ns, t, "at once");
+    }
+
+    /// Rule 7 moves the glass with the target, and the clock with it: a
+    /// frame moved mid-slew steps its successor's glass by its target's
+    /// advance from the moved target, within the slew. Left on the unmoved
+    /// target, the successor's advance would count the move (2T, a step of
+    /// up to T/4 more than its target's).
+    #[test]
+    fn a_moved_frame_moves_the_glass_and_the_slew_counts_from_it() {
+        let t = PANEL.period_ns;
+        let mut sim = Sim::new(PANEL, 2, 250 * US as i64, MS).with_drawables(1_100 * US);
+        sim.run(300);
+        assert_eq!(offsets(&sim.starts).last(), Some(&(2 * t)));
+        // Mid-slew: as if the floor had just been read at 2.
+        let target = sim.pacer.glass.target_ns.expect("a frame");
+        sim.pacer.glass.offset_ns = 0;
+        sim.pacer.glass.glass_ns = target;
+        let held = sim.starts.len();
+        sim.holds.push_back((sim.pacer.counts().skips, 1));
+        sim.run(20);
+        assert_eq!(sim.moved, [held + 1], "the frame after the miss moved");
+        let offsets = offsets(&sim.starts);
+        assert!(offsets[held + 1] < 2 * t, "moved mid-slew: {offsets:?}");
+        assert!(offsets[held + 1] > offsets[held], "{offsets:?}");
+        assert_slewed(&sim.starts, held);
+    }
+
+    /// The glass clock's solve: a first frame and a frame after idle take
+    /// the floor's offset; a frame with no floor holds the offset; a stream
+    /// moves it by ⌈advance / 8⌉ either way; a target before the newest
+    /// one's (a new grid after [`Pacer::follow`]) advances nothing, and the
+    /// glass stands until the targets pass it.
+    #[test]
+    fn the_glass_clock_slews_holds_and_never_goes_back() {
+        let t = PANEL.period_ns;
+        let first = GlassClock::new().solve(BASE, false, Some(2), t);
+        assert_eq!((first.offset_ns, first.glass_ns), (2 * t, BASE + 2 * t));
+        let held = first.solve(BASE + t, false, None, t);
+        assert_eq!(held.offset_ns, 2 * t, "no floor: held");
+        let down = held.solve(BASE + 2 * t, false, Some(1), t);
+        assert_eq!(down.offset_ns, 2 * t - t.div_ceil(GLASS_SLEW_DIV));
+        let skip = down.solve(BASE + 4 * t, false, Some(1), t);
+        assert_eq!(
+            skip.offset_ns,
+            down.offset_ns - (2 * t).div_ceil(GLASS_SLEW_DIV)
+        );
+        let idle = skip.solve(BASE + 100 * t, true, Some(3), t);
+        assert_eq!(idle.offset_ns, 3 * t, "after idle: at once");
+        // A new grid's first target, before the newest frame's glass.
+        let back = idle.solve(BASE + 99 * t, false, None, t);
+        assert_eq!(back.offset_ns, 3 * t, "no advance: the offset stands");
+        assert_eq!(back.glass_ns, idle.glass_ns, "the glass stands");
+        let on = back.solve(BASE + 101 * t, false, None, t);
+        assert_eq!(on.glass_ns, BASE + 104 * t, "the targets passed it");
+        let mut moved = on;
+        moved.moved(2 * t);
+        assert_eq!(moved.target_ns, Some(BASE + 103 * t));
+        assert_eq!(moved.glass_ns, BASE + 106 * t);
+    }
+
+    /// A frame that made no present call (a clean build, no drawable) keeps
+    /// the glass clock it started on: the next frame samples on from it,
+    /// at the same offset.
+    #[test]
+    fn an_abandoned_frame_keeps_the_glass_clock() {
+        let mut sim = dell(600 * US);
+        sim.run(200);
+        let abandoned = loop {
+            match sim.pacer.decide(sim.now, WORK) {
+                PaceDecision::Start(start) => break start,
+                PaceDecision::WaitUntil(at) => sim.deliver(at),
+                other => panic!("{other:?}"),
+            }
+        };
+        sim.pacer.abandon();
+        let from = sim.starts.len();
+        sim.run(10);
+        let next = sim.starts[from];
+        assert!(next.target_ns > abandoned.target_ns);
+        assert_eq!(
+            next.glass_ns - next.target_ns,
+            abandoned.glass_ns - abandoned.target_ns
+        );
+        assert_slewed(&sim.starts, from);
+    }
+
+    /// [`Pacer::follow`] resets the floor, not the glass clock: a new grid's
+    /// frames sample on from the last glass, with the offset it had until
+    /// the new grid reads a floor.
+    #[test]
+    fn a_new_display_keeps_the_glass_clock() {
+        let mut sim = dell(600 * US);
+        sim.run(200);
+        let clock = sim.pacer.glass;
+        sim.pacer.follow(LG);
+        assert_eq!(sim.pacer.glass, clock);
+        assert_eq!(sim.pacer.floor(), None);
+        let PaceDecision::Start(start) = sim.pacer.decide(sim.now, WORK) else {
+            panic!("a frame starts on the new grid")
+        };
+        assert!(start.glass_ns >= clock.glass_ns);
+        assert_eq!(
+            start.glass_ns,
+            (start.target_ns + clock.offset_ns).max(clock.glass_ns)
+        );
     }
 }
