@@ -101,11 +101,11 @@ pub const fn command(tag: isize) -> Option<CommandId> {
 /// The key equivalent and modifiers AppKit spells `shortcut` with; `None`
 /// for a key this host does not know.
 ///
-/// AppKit matches a character key's equivalent against the character the
-/// key types with Shift, as the layout has it (Shift-Cmd-Z types `Z`,
-/// Shift-Cmd-1 `!` on a US layout), and leaves Shift out of the match; it
-/// keeps Shift only for a key it marks as a function key (an arrow,
-/// Forward Delete, Home, End, Page Up and Down, F1 to F20). So a letter
+/// AppKit matches a character key's equivalent against the key-down's
+/// `charactersIgnoringModifiers`, the character it types with Shift
+/// (Shift-Cmd-Z gives `Z`, Shift-Cmd-1 `!` on a US layout), and leaves
+/// Shift out of both masks unless the key-down has the function-key flag
+/// (an arrow, Forward Delete, Home, End, Page Up and Down, F1 to F20). So a letter
 /// held with Shift is spelled in upper case, without Shift, and
 /// [`kui_types::check_bar`] refuses Shift with the other character keys,
 /// Enter and Backspace: `tests/menu_bar.rs`,
@@ -130,10 +130,11 @@ fn key_char(key: ShortcutKey) -> Option<char> {
     let named = |key| match key {
         // The Return key's; the keypad's Enter types U+0003, another key.
         NamedKey::Enter => Some('\r'),
-        // `NSDeleteCharacter`, what the Delete key types: AppKit does not
-        // match it to `NSBackspaceCharacter` (U+0008), so an item spelled
-        // that takes no key (`tests/menu_bar.rs`,
-        // `appkit_reads_shift_from_the_character`).
+        // `NSDeleteCharacter`, what a Delete key-down carries: AppKit does
+        // not match it to `NSBackspaceCharacter` (U+0008), so an item
+        // spelled that takes no such key (`tests/menu_bar.rs`,
+        // `appkit_reads_shift_from_the_character`, with a hand-made key and
+        // no window; a typed key and the glyph shown are a window proof's).
         NamedKey::Backspace => Some('\u{7F}'),
         NamedKey::Delete => Some('\u{F728}'),
         NamedKey::ArrowUp => Some('\u{F700}'),
@@ -299,25 +300,34 @@ mod mac {
         item
     }
 
-    /// Take `submenu` from the item of the main menu's menus that holds
-    /// it, if one does.
+    /// Take `submenu` from the item that holds it, in the main menu or a
+    /// menu under it at any depth, if one does: AppKit raises when a menu
+    /// that is one item's submenu is given to another. A holder outside the
+    /// main menu is not looked for: the bar owns the app's menus.
+    /// (`supermenu` would find any holder, but AppKit does not retain it,
+    /// so an item kept alive past its menu leaves it dangling.)
     fn detach(app: &NSApplication, submenu: &NSMenu) {
-        let Some(main) = app.mainMenu() else {
-            return;
-        };
-        for at in 0..main.numberOfItems() {
-            let Some(menu) = main.itemAtIndex(at).and_then(|item| item.submenu()) else {
-                continue;
-            };
-            // -1 when it is not there; `itemAtIndex:` raises out of range.
-            let found = menu.indexOfItemWithSubmenu(Some(submenu));
-            if found >= 0
-                && let Some(holder) = menu.itemAtIndex(found)
-            {
-                holder.setSubmenu(None);
-                return;
-            }
+        if let Some(main) = app.mainMenu() {
+            detach_in(&main, submenu);
         }
+    }
+
+    /// Whether `menu`, or a menu under it, held `submenu`, now taken from
+    /// it. Menus form a tree (a menu has one holder), so this ends.
+    fn detach_in(menu: &NSMenu, submenu: &NSMenu) -> bool {
+        // -1 when it is not there; `itemAtIndex:` raises out of range.
+        let found = menu.indexOfItemWithSubmenu(Some(submenu));
+        if found >= 0
+            && let Some(holder) = menu.itemAtIndex(found)
+        {
+            holder.setSubmenu(None);
+            return true;
+        }
+        (0..menu.numberOfItems()).any(|at| {
+            menu.itemAtIndex(at)
+                .and_then(|item| item.submenu())
+                .is_some_and(|under| detach_in(&under, submenu))
+        })
     }
 
     /// A menu titled `title`. AppKit finds the Edit and Window menus by
@@ -374,8 +384,8 @@ mod mac {
         }
         // AppKit keeps the Services menu it was first given. A menu that is
         // one item's submenu cannot be another's (AppKit raises), so it is
-        // taken from the main menu's item that may still hold it: winit's
-        // menu, or a bar not dropped. A dropped bar's drop freed it.
+        // taken from any item under the main menu that still holds it, as
+        // winit's menu would. A dropped bar's drop freed it.
         let services = app
             .servicesMenu()
             .unwrap_or_else(|| titled(mtm, "Services"));

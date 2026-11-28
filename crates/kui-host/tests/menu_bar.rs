@@ -487,6 +487,20 @@ mod mac {
             "Delete types NSDeleteCharacter"
         );
         assert!(!takes("\u{8}", cmd, delete()), "not NSBackspaceCharacter");
+        // A function key keeps Shift, both ways.
+        let fn_cmd = cmd | Flags::Function;
+        let left = || key("\u{F702}", "\u{F702}", fn_cmd, 123);
+        let shift_left = || key("\u{F702}", "\u{F702}", fn_cmd | Flags::Shift, 123);
+        assert!(takes("\u{F702}", cmd, left()), "Cmd-Left");
+        assert!(
+            takes("\u{F702}", shift, shift_left()),
+            "Shift-Cmd-Left, with Shift"
+        );
+        assert!(!takes("\u{F702}", cmd, shift_left()), "not without it");
+        assert!(!takes("\u{F702}", shift, left()), "nor Cmd-Left with it");
+        let forward = || key("\u{F728}", "\u{F728}", fn_cmd, 117);
+        assert!(takes("\u{F728}", cmd, forward()), "Forward Delete");
+        assert!(!takes("\u{7F}", cmd, forward()), "is not Backspace");
         let enter = key("\u{3}", "\u{3}", cmd, 76);
         assert!(!takes("\r", cmd, enter), "the keypad's Enter is not Return");
     }
@@ -529,11 +543,15 @@ mod mac {
             same(app.servicesMenu(), first_services),
             "and the first Services menu"
         );
-        // Another main menu whose app menu holds the Services menu.
-        let (other, other_app, holder) = (NSMenu::new(mtm), NSMenu::new(mtm), NSMenuItem::new(mtm));
+        // Another main menu with the Services menu two levels down, in a
+        // submenu of its app menu (winit's holds it one level down).
+        let (other, other_app, nested) = (NSMenu::new(mtm), NSMenu::new(mtm), NSMenu::new(mtm));
+        let holder = NSMenuItem::new(mtm);
         holder.setSubmenu(Some(first_services));
-        other_app.addItem(&holder);
-        let opener = NSMenuItem::new(mtm);
+        nested.addItem(&holder);
+        let (opener, nested_opener) = (NSMenuItem::new(mtm), NSMenuItem::new(mtm));
+        nested_opener.setSubmenu(Some(&nested));
+        other_app.addItem(&nested_opener);
         opener.setSubmenu(Some(&other_app));
         other.addItem(&opener);
         app.setMainMenu(Some(&other));
@@ -556,7 +574,7 @@ mod mac {
             std::ptr::eq(Retained::as_ptr(&services), first_services),
             "the first one, reused"
         );
-        drop((other, other_app, holder, opener));
+        drop((other, other_app, nested, holder, opener, nested_opener));
         drop((main, window, services));
         drop(again);
         assert!(app.mainMenu().is_none());
