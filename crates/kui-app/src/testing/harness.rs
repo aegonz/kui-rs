@@ -1402,16 +1402,21 @@ fn offscreen_drawable(shared: &DeviceShared, width: u32, height: u32) -> wgpu::T
     })
 }
 
+/// The readings [`OffscreenSurface`] keeps: a display's depth of frames
+/// and more, so a paced window up to depth 6 drops none.
+const OFFSCREEN_READINGS: usize = 8;
+
 /// [`CompositeHarness`]'s surface: each frame is composited onto an
 /// offscreen texture through the window's own encode (`Drawable for
 /// SurfaceFrame`), submitted through [`DeviceShared::submit`], and its
 /// [`wgpu::SubmissionIndex`] handed back ([`Present::take_submission`]), as
 /// the window surface does. Each drawable's presented reading arrives one
-/// refresh after its present; the backgrounds the loop gives it are kept.
-/// On a paced window ([`Env::paced`]) a present call is held to its
-/// instant and its frame reaches the glass the display's depth of
-/// refreshes after the first vsync after it, and an acquire can be held
-/// ([`CompositeHarness::hold_next_acquire`]).
+/// refresh after its present, oldest first; the backgrounds the loop
+/// gives it are kept. On a paced window ([`Env::paced`]) a present call is
+/// held to its instant and its frame reaches the glass the display's depth
+/// of refreshes after the first vsync after it, a refresh after the frame
+/// before at the soonest (one frame a refresh, in order), and an acquire
+/// can be held ([`CompositeHarness::hold_next_acquire`]).
 struct OffscreenSurface {
     shared: Arc<DeviceShared>,
     clock: Arc<ManualClock>,
@@ -1419,7 +1424,12 @@ struct OffscreenSurface {
     drawable: wgpu::Texture,
     last_submission: Option<wgpu::SubmissionIndex>,
     next_drawable: u64,
-    readings: [Option<DrawablePresented>; 4],
+    /// The readings not yet due, a ring from `head`, oldest first.
+    readings: [Option<DrawablePresented>; OFFSCREEN_READINGS],
+    head: usize,
+    len: usize,
+    /// The last paced frame's glass.
+    last_glass: Option<Instant>,
     backgrounds: Vec<Color>,
     /// On a paced window: the vsyncs' origin and the display's depth.
     paced: Option<(Instant, u32)>,
@@ -1444,7 +1454,10 @@ impl OffscreenSurface {
             drawable,
             last_submission: None,
             next_drawable: 1,
-            readings: [None; 4],
+            readings: [None; OFFSCREEN_READINGS],
+            head: 0,
+            len: 0,
+            last_glass: None,
             backgrounds: Vec::with_capacity(64),
             paced: None,
             acquire_hold: Arc::new(AtomicU64::new(0)),
@@ -1453,18 +1466,22 @@ impl OffscreenSurface {
 
     /// Where a frame whose present call was made at `at` is on the glass:
     /// paced, the display's depth of refreshes after the first vsync after
-    /// it; else a refresh after it.
-    fn glass(&self, at: Instant) -> Instant {
+    /// it (a call on a vsync latches at the next), and a refresh after the
+    /// frame before at the soonest; else a refresh after it.
+    fn glass(&mut self, at: Instant) -> Instant {
         let Some((origin, depth)) = self.paced else {
             return at + self.period;
         };
-        let period = self.period.as_nanos().max(1);
-        let vsyncs = at
-            .saturating_duration_since(origin)
-            .as_nanos()
-            .div_ceil(period);
-        let latch = u64::try_from(vsyncs * period).unwrap_or(u64::MAX);
-        origin + Duration::from_nanos(latch) + self.period * depth
+        let nanos = |span: Duration| u64::try_from(span.as_nanos()).unwrap_or(u64::MAX);
+        let period = nanos(self.period).max(1);
+        let vsyncs = nanos(at.saturating_duration_since(origin)) / period + 1;
+        let mut glass =
+            origin + Duration::from_nanos(vsyncs.saturating_mul(period)) + self.period * depth;
+        if let Some(last) = self.last_glass {
+            glass = glass.max(last + self.period);
+        }
+        self.last_glass = Some(glass);
+        glass
     }
 
     /// The drawable's pixels (B, G, R, A, rows packed), once every frame so
@@ -1555,12 +1572,13 @@ impl Present for OffscreenSurface {
         let drawable_id = self.next_drawable;
         self.next_drawable += 1;
         let glass = self.glass(at);
-        if let Some(slot) = self.readings.iter_mut().find(|slot| slot.is_none()) {
-            *slot = Some(DrawablePresented {
+        if self.len < OFFSCREEN_READINGS {
+            self.readings[(self.head + self.len) % OFFSCREEN_READINGS] = Some(DrawablePresented {
                 drawable_id,
                 at: Some(glass),
                 discarded: false,
             });
+            self.len += 1;
         }
         Ok(Presentation {
             encoded: submitted,
@@ -1592,13 +1610,19 @@ impl Present for OffscreenSurface {
         &[]
     }
 
+    /// The readings due by now, oldest first: the pacer's grid ignores a
+    /// presented time older than the last it read.
     fn drain_presented(&mut self, mut each: impl FnMut(DrawablePresented)) {
         let now = self.clock.now();
-        for slot in &mut self.readings {
-            if let Some(reading) = slot.filter(|r| r.at.is_some_and(|at| at <= now)) {
-                *slot = None;
-                each(reading);
-            }
+        while self.len > 0 {
+            let slot = &mut self.readings[self.head];
+            let Some(reading) = slot.filter(|r| r.at.is_some_and(|at| at <= now)) else {
+                return;
+            };
+            *slot = None;
+            self.head = (self.head + 1) % OFFSCREEN_READINGS;
+            self.len -= 1;
+            each(reading);
         }
     }
 
