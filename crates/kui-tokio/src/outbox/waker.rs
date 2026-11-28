@@ -4,7 +4,7 @@
 //! One `AtomicUsize` holds three bits:
 //! - `REGISTERED`: the cell holds the consumer's waker, armed;
 //! - `NOTIFIED`: a producer has notified since the consumer last armed;
-//! - `CLOSED`: the consumer's end closed (the queue only).
+//! - `CLOSED`: the consumer's end closed.
 //!
 //! **A producer**, after its publish, makes one unconditional `fetch_or(NOTIFIED)`
 //! ([`WakeCell::notify`]). The old value decides the rest: `CLOSED` goes to the
@@ -99,6 +99,9 @@ impl WakeCell {
         // it. Acquire: a producer that finds `REGISTERED` sees the waker the
         // consumer stored, and one that finds `CLOSED` sees the close.
         let old = self.state.fetch_or(NOTIFIED, Ordering::AcqRel);
+        // `CLOSED` is tested first: once the close is in the word, the cell
+        // may be the closer's (it takes an armed waker), so a producer that
+        // sees it never reaches the cell.
         if old & CLOSED != 0 {
             return Notice::Closed;
         }
