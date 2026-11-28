@@ -531,7 +531,7 @@ mod tests {
 
     /// [`ShapedText::min_fit_px`] is where [`ShapedText::fits`] turns true
     /// and stays true, at every whole width from 0 to past the shape's
-    /// widths, for unbounded shapes of one line and several, clipped and
+    /// widths, for unbounded shapes of one line and several, whole and
     /// cut, wrapping and not, tracked, right-to-left and empty.
     #[test]
     fn a_shape_fits_from_its_min_fit_px() {

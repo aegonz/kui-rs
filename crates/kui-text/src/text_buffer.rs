@@ -236,8 +236,9 @@ impl TextBuffer {
             _ => Ellipsized::Whole { shaped: false },
         };
 
-        // Single-line text should not wrap while it is being shaped. Clipping
-        // and ellipsis are handled by the style's overflow policy instead.
+        // Single-line text should not wrap while it is being shaped: the
+        // ellipsis cut is made above, and `Visible` keeps the whole line
+        // (a container that clips its children cuts what is drawn past it).
         //
         // Unconstrained is `None`, never `Some(f32::MAX)`: cosmic-text
         // anchors RTL lines at the wrap width (`start_x = line_width`), so

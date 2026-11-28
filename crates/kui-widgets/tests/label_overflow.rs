@@ -163,6 +163,8 @@ impl Rig {
     }
 
     fn resize(&mut self, width: f32) -> Cost {
+        // Made again by the view this frame, or the control below fails.
+        BOX.set(None);
         let cost = self.step(false, |rig| {
             rig.phases
                 .lease()
@@ -180,7 +182,7 @@ impl Rig {
     }
 
     /// The glyphs the window draws now.
-    fn glyphs(&self) -> usize {
+    fn glyphs(&self) -> Vec<GlyphRec> {
         let mut delta = FrameDelta::with_capacity(CAP);
         self.phases.replay(&mut delta);
         delta
@@ -188,9 +190,18 @@ impl Rig {
             .iter()
             .flat_map(|segment| delta.runs_of(segment))
             .filter_map(|run| delta.run_records::<GlyphRec>(run))
-            .map(<[GlyphRec]>::len)
-            .sum()
+            .flatten()
+            .copied()
+            .collect()
     }
+}
+
+/// Where each glyph is drawn. A glyph's slot is its rig's atlas place,
+/// numbered in the order that rig first met each glyph, so two rigs that
+/// showed different texts are compared by where they draw, and one rig by
+/// its whole records.
+fn origins(glyphs: &[GlyphRec]) -> Vec<[f32; 2]> {
+    glyphs.iter().map(|glyph| glyph.origin).collect()
 }
 
 #[test]
@@ -254,7 +265,7 @@ fn a_label_that_fits_costs_what_a_label_that_is_never_cut_does() {
 /// its warm pass cost nothing.
 fn check_fitting(rigs: &[Rig; 2], costs: &[Cost]) {
     let [label, visible] = rigs;
-    assert!(label.glyphs() > 0, "anchor: the label draws");
+    assert!(!label.glyphs().is_empty(), "anchor: the label draws");
     assert_eq!(label.glyphs(), visible.glyphs(), "both draw the whole text");
     let (first, passes) = costs.split_first().expect("a first frame");
     assert_eq!(first.shapes, 1, "the first frame shapes the label once");
@@ -283,11 +294,12 @@ fn a_label_that_overflows_shapes_its_cut_once_and_reuses_it() {
     assert_eq!(first.shapes, 1, "measure and paint share the cut");
     whole.step(true, |_| {});
     let cut = label.glyphs();
-    assert!(cut > 0, "anchor: the cut draws");
+    assert!(!cut.is_empty(), "anchor: the cut draws");
     assert!(
-        cut < whole.glyphs(),
-        "the cut draws fewer glyphs ({cut}) than the whole headline ({})",
-        whole.glyphs()
+        cut.len() < whole.glyphs().len(),
+        "the cut draws fewer glyphs ({}) than the whole headline ({})",
+        cut.len(),
+        whole.glyphs().len()
     );
     let other = "Microsoft shares slip before the open";
     // New widths and texts shape once each.
@@ -319,18 +331,28 @@ fn a_label_that_overflows_shapes_its_cut_once_and_reuses_it() {
     let middle = whole.glyphs();
     assert_eq!(label.show(MIDDLE).shapes, 1, "cut at the first width");
     let middle_cut = label.glyphs();
-    assert!(middle_cut < middle, "cut: {middle_cut} of {middle} glyphs");
+    assert!(
+        middle_cut.len() < middle.len(),
+        "cut: {} of {} glyphs",
+        middle_cut.len(),
+        middle.len()
+    );
     assert_eq!(label.resize(WIDE).shapes, 1, "whole at the wide width");
-    assert_eq!(label.glyphs(), middle, "the whole text where it fits");
+    let middle_whole = label.glyphs();
+    assert_eq!(
+        origins(&middle_whole),
+        origins(&middle),
+        "the whole text where it fits"
+    );
     assert_eq!(label.resize(CUTS[1]).shapes, 1, "a new narrow width cuts");
     assert!(
-        label.glyphs() < middle,
+        label.glyphs().len() < middle.len(),
         "no whole text where it does not fit"
     );
     for _ in 0..2 {
         assert_eq!(label.resize(CUTS[0]), Cost::NONE, "the cut is held");
         assert_eq!(label.glyphs(), middle_cut, "the same cut");
         assert_eq!(label.resize(WIDE), Cost::NONE, "the whole shape is held");
-        assert_eq!(label.glyphs(), middle, "no cut where it fits");
+        assert_eq!(label.glyphs(), middle_whole, "no cut where it fits");
     }
 }
