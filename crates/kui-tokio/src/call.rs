@@ -159,8 +159,9 @@ impl std::error::Error for Refused {}
 /// call could wait for ever.
 ///
 /// A start costs the slot's fill, one compare-and-swap of its index word,
-/// and one read-modify-write of the server's waker word (with a tokio wake
-/// when the server is parked), plus one edit of the remote. No allocation
+/// and one read-modify-write of the server's waker word (when the server is
+/// parked, its waker goes to the UI thread's deferral, or is woken at once
+/// after [`Self::direct_wake`]), plus one edit of the remote. No allocation
 /// for a plain-data body; a body that holds heap buffers allocates them
 /// each request, since the server moves it out. A start after a failure
 /// frees the failure on the UI thread ([`Remote::begin`]), once per retry.
@@ -193,6 +194,18 @@ pub fn call<Req: Send + 'static, T: Send + 'static, E: Send + 'static>(
 }
 
 impl<Req, T, E> Call<Req, T, E> {
+    /// This call's starts wake a parked server at once, inside the starting
+    /// frame, instead of off it. Use it for a user-initiated request whose
+    /// start is the latency that matters, such as an order or a cancel. The
+    /// cost and the default are as for [`crate::outbox::Queue::direct_wake`].
+    #[must_use]
+    pub fn direct_wake(self) -> Self {
+        Self {
+            slot: self.slot.direct_wake(),
+            ..self
+        }
+    }
+
     /// Start `body` unless a request is pending ([`Refused::Busy`], and
     /// nothing changed): for a login, an order, any call with a side effect.
     ///

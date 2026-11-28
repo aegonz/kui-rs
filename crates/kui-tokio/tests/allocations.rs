@@ -6,7 +6,9 @@
 //! nor do 1,000 calls of plain data, their starts and the frames that apply
 //! their pooled replies, nor 1,000 calls whose values are heap strings (each
 //! value it replaces goes back to the worker in the pooled reply); a start
-//! after a heap failure frees it once, its stated cost (K1r).
+//! after a heap failure frees it once, its stated cost (K1r). With the
+//! sends and starts inside a frame's scope (F-497), holding the wake and
+//! making it at the scope's end allocate and free nothing either.
 //! Counted by `kui-counters`' allocator for the measuring thread (other
 //! threads do not reach its counts), allocations and frees both.
 //!
@@ -15,7 +17,7 @@
 
 use std::sync::mpsc;
 use std::task::{Context, Poll, Waker};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use kui_app::testing::{Env, Harness};
 use kui_core::cells::Local;
@@ -197,6 +199,66 @@ fn ten_thousand_queue_sends_in_place_allocate_and_free_nothing() {
     assert_eq!(bytes, (64 + 10_000) * 64);
 }
 
+/// The same sends, each inside a frame's scope (F-497): a send that finds
+/// the consumer parked holds its wake, and the scope's end makes it. The
+/// hold, the scope and the wake allocate and free nothing, and some wakes
+/// were held (counted, so the row cannot pass without holding any).
+#[test]
+fn ten_thousand_queue_sends_with_held_wakes_allocate_and_free_nothing() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("a runtime");
+    let (mut tx, mut rx) = outbox::queue::<Vec<u8>>(8);
+    let consumer = runtime.spawn(async move {
+        let mut bytes = 0;
+        while let Some(len) = rx.recv_with(|payload| payload.len()).await {
+            bytes += len;
+        }
+        bytes
+    });
+    let fill = |round: u32| {
+        move |payload: &mut Vec<u8>| {
+            payload.clear();
+            payload.extend(round.to_le_bytes().iter().cycle().take(64));
+        }
+    };
+    // A lost wake leaves the queue full: fail, rather than spin forever.
+    let send = |tx: &mut outbox::Queue<Vec<u8>>, round: u32| {
+        let frame = kui_types::wake_defer::scope();
+        let until = Instant::now() + Duration::from_secs(2);
+        while tx.try_send_with(fill(round)) == Err(Rejected::Full(())) {
+            assert!(
+                Instant::now() < until,
+                "the consumer took nothing for 2 s: a held wake was lost"
+            );
+            std::thread::yield_now();
+        }
+        drop(frame);
+    };
+    for round in 0..64 {
+        send(&mut tx, round);
+    }
+    let deferred = kui_types::wake_defer::counts().deferred;
+    let (allocs, frees) = counted(|| {
+        for round in 0..10_000 {
+            send(&mut tx, round);
+            if round % 16 == 0 {
+                // Let the consumer drain and park, so sends find it parked.
+                std::thread::sleep(Duration::from_micros(200));
+            }
+        }
+    });
+    assert_eq!((allocs, frees), (0, 0), "10,000 sends with held wakes");
+    let counts = kui_types::wake_defer::counts();
+    assert!(counts.deferred > deferred, "no send's wake was held");
+    assert_eq!((counts.held, counts.overflowed), (0, 0));
+    drop(tx);
+    let bytes = runtime.block_on(consumer).expect("the consumer ended");
+    assert_eq!(bytes, (64 + 10_000) * 64);
+}
+
 /// The UI's newest sets, in place, after warm-up: 10,000 `set_with` and
 /// reads, no allocation and no free.
 #[test]
@@ -263,6 +325,34 @@ kui_core::state! {
 /// nothing on the UI thread, the frames that apply the replies included.
 #[test]
 fn a_thousand_calls_after_warm_up_allocate_and_free_nothing() {
+    let (allocs, frees, _) = plain_calls(false);
+    assert_eq!(
+        (allocs, frees),
+        (0, 0),
+        "1,000 calls allocated or freed on the UI thread"
+    );
+}
+
+/// The same 1,000 calls, each started inside a frame's scope (F-497), so
+/// the server's wake is held and made when the scope ends: the hold, the
+/// scope and its wake allocate and free nothing either. Most starts find
+/// the server parked, so their wakes are held (counted, so the row cannot
+/// pass without holding any).
+#[test]
+fn a_thousand_calls_with_held_wakes_allocate_and_free_nothing() {
+    let (allocs, frees, held) = plain_calls(true);
+    assert_eq!(
+        (allocs, frees),
+        (0, 0),
+        "1,000 calls with held wakes allocated or freed on the UI thread"
+    );
+    assert!(held > 0, "no start's wake was held");
+}
+
+/// 1,000 plain-data calls after 64 warm-up calls, each start inside a
+/// scope when `held` (a frame's, standing in): the allocations and frees
+/// on the UI thread, and the starts whose wakes were held.
+fn plain_calls(held: bool) -> (u64, u64, u64) {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
@@ -300,6 +390,7 @@ fn a_thousand_calls_after_warm_up_allocate_and_free_nothing() {
     // One call: its start and the steps until its reply is applied.
     let call = |harness: &mut Harness, n: u64| {
         let before = Snapshot::now();
+        let frame = held.then(kui_types::wake_defer::scope);
         harness.edit(|lease| {
             lease.update(st, |s, marks| {
                 s.call
@@ -308,6 +399,7 @@ fn a_thousand_calls_after_warm_up_allocate_and_free_nothing() {
                     .expect("the server is up");
             });
         });
+        drop(frame);
         let mut counts = Snapshot::now().since(before);
         let until = std::time::Instant::now() + Duration::from_secs(2);
         while !settled(harness, n) {
@@ -320,15 +412,13 @@ fn a_thousand_calls_after_warm_up_allocate_and_free_nothing() {
     for n in 1..=64 {
         call(&mut harness, n);
     }
+    let deferred = kui_types::wake_defer::counts().deferred;
     let mut total = Snapshot::default();
     for n in 65..65 + 1_000 {
         total.add(call(&mut harness, n));
     }
-    assert_eq!(
-        (total.allocs(), total.deallocs()),
-        (0, 0),
-        "1,000 calls allocated or freed on the UI thread"
-    );
+    let deferred = kui_types::wake_defer::counts().deferred - deferred;
+    (total.allocs(), total.deallocs(), deferred)
 }
 
 kui_core::state! {

@@ -21,6 +21,8 @@
 //! - B1, the wedged runtime: with the runtime's one worker held, 300 frames
 //!   each send and start, every refusal comes back in its own frame, and the
 //!   scope's drop returns at once.
+//! - F-497: a start inside a frame holds its parked server's wake until the
+//!   frame's scope ends; a call made with `direct_wake` wakes it at once.
 
 use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -67,9 +69,24 @@ where
     F: FnMut(String) -> Fut + Send + 'static,
     Fut: Future<Output = Result<String, String>> + Send + 'static,
 {
+    window_with(runtime, opts, false, handler)
+}
+
+/// [`window`], its call made with `direct_wake` when `direct`.
+fn window_with<F, Fut>(
+    runtime: &tokio::runtime::Runtime,
+    opts: Serve,
+    direct: bool,
+    handler: F,
+) -> (Harness, StateId<Search>)
+where
+    F: FnMut(String) -> Fut + Send + 'static,
+    Fut: Future<Output = Result<String, String>> + Send + 'static,
+{
     let mut harness = Harness::with_config(Env::PANEL, Config::default(), ());
     let st = harness.edit(|lease| {
         let (call, replies, server) = kui_tokio::call(lease.changes());
+        let call = if direct { call.direct_wake() } else { call };
         let mut tasks = Scope::new(runtime.handle());
         tasks
             .spawn(move |cancel| server.serve(cancel, opts, handler))
@@ -714,4 +731,48 @@ fn a_wedged_runtime_never_stalls_the_ui() {
     );
     drop(ui);
     let _ = release.send(());
+}
+
+/// F-497: a start inside the loop's frame (a scope stands in for it) holds
+/// its parked server's wake until the scope ends, so the server does not
+/// run before; a call made with `direct_wake` wakes its server inside the
+/// frame, holding nothing.
+#[test]
+fn a_start_in_a_frame_holds_the_servers_wake_unless_the_call_is_direct() {
+    let runtime = workers(1);
+    for direct in [false, true] {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&runs);
+        let (mut harness, st) = window_with(&runtime, Serve::default(), direct, move |body| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            echo(body)
+        });
+        // Let the server park on its request slot.
+        std::thread::sleep(Duration::from_millis(50));
+        let before = kui_types::wake_defer::counts();
+        let frame = kui_types::wake_defer::scope();
+        assert_eq!(try_start(&mut harness, st, "a"), Ok(ReqId::new(1)));
+        let held = kui_types::wake_defer::counts().held;
+        if direct {
+            assert_eq!(held, 0, "a direct call holds nothing");
+            let until = Instant::now() + SOON;
+            while runs.load(Ordering::SeqCst) == 0 {
+                assert!(Instant::now() < until, "the direct start never ran");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        } else {
+            assert_eq!(held, 1, "the server's wake is held");
+            std::thread::sleep(Duration::from_millis(20));
+            assert_eq!(runs.load(Ordering::SeqCst), 0, "the server is parked");
+        }
+        drop(frame);
+        assert_eq!(settled(&mut harness, st), ready(1, "a!"));
+        let after = kui_types::wake_defer::counts();
+        assert_eq!(
+            after.deferred - before.deferred,
+            u64::from(!direct),
+            "direct {direct}"
+        );
+        assert_eq!((after.held, after.overflowed), (0, 0));
+    }
 }

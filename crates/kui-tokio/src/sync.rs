@@ -9,6 +9,11 @@
 //!
 //! [`reach`] counts a race branch the models must see taken (the
 //! reachability check beside the mutants): a no-op outside the models.
+//!
+//! [`wake`] is a producer's wake of a parked consumer: through the UI
+//! thread's deferral (`kui_types::wake_defer`, F-497) unless the handle asked
+//! for a direct wake, and a plain `wake()` in the models, which model the
+//! outbox's protocol, not the host loop's scope.
 
 #[cfg(not(all(test, loom)))]
 pub(crate) use std::sync::{
@@ -58,6 +63,24 @@ pub(crate) enum Branch {
     /// The consumer, polled with a new waker while armed with another, took
     /// the cell back with a notice of its own.
     ArmStole,
+}
+
+/// Wake a parked consumer: at once when `direct`, else through this
+/// thread's deferral, which holds it while the host's loop has a scope open
+/// and wakes it at once otherwise.
+#[cfg(not(all(test, loom)))]
+pub(crate) fn wake(waker: std::task::Waker, direct: bool) {
+    if direct {
+        waker.wake();
+    } else {
+        kui_types::wake_defer::wake(waker);
+    }
+}
+
+/// The models' wake: the outbox's protocol, with no host loop.
+#[cfg(all(test, loom))]
+pub(crate) fn wake(waker: std::task::Waker, _direct: bool) {
+    waker.wake();
 }
 
 /// Count `branch` for the loom models (nothing outside them).

@@ -49,7 +49,9 @@ pub use kui_host::metrics::window_timings::WindowTimings;
 pub use kui_host::window::{SystemAppearance, SystemColorScheme};
 pub use runner::{OpenError, RendererCapacity, RunError, WindowOptions, run};
 #[cfg(feature = "metrics")]
-pub use window::{AfterBuildFn, AfterPresentFn, BeforeBuildFn, FrameProbe, WindowCounts};
+pub use window::{
+    AfterBuildFn, AfterPresentFn, BeforeBuildFn, FrameProbe, FrameRecordFn, WindowCounts,
+};
 pub use window::{
     AppearanceCx, CoreWindow, RESYNC_ASKS, SetupCx, Viewport, delta_capacity, renderer_config,
 };

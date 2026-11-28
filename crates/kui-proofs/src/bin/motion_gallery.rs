@@ -213,6 +213,7 @@ fn hooks(probe: &Arc<Probe>) -> FrameProbe {
         presented: Some(Box::new(move |_frame_id, _replanned| {
             presented.note_allocs();
         })),
+        timings: None,
     }
 }
 

@@ -188,6 +188,7 @@ fn build_test_probe(
                 .store(frame_id, Ordering::Relaxed);
             present_c.last_replanned.store(replanned, Ordering::Relaxed);
         })),
+        timings: None,
     }
 }
 

@@ -22,9 +22,19 @@
 //!
 //! **Waking the task.** A send publishes, then makes one read-modify-write of
 //! the consumer's waker word. Only the first send after the consumer parks
-//! wakes it, so a frame's sends cost at most one tokio wake a consumer. That
-//! wake runs on the sending thread: tokio's injection lock, and an unpark
-//! syscall when the worker sleeps (the one lock a send can take, and only then).
+//! wakes it, so a frame's sends need at most one tokio wake per consumer. That
+//! wake is tokio's injection lock, plus an unpark syscall when the worker
+//! sleeps. On the UI thread, while the host's loop is in a frame, the send
+//! does not make it. It hands the waker to the thread's deferral
+//! (`kui_types::wake_defer`, F-497), and the loop wakes it off the frame:
+//! inside the paced present's hold when there is room, else after the
+//! present call. So a send takes no lock and makes no syscall, and the
+//! consumer starts later by the rest of the frame's work. A handle made with
+//! `direct_wake` ([`Queue::direct_wake`], [`Newest::direct_wake`]) wakes at
+//! once instead, for a request whose start is the latency that matters (an
+//! order, a cancel). On a quiet machine that costs its frame p99 3.5 to
+//! 5.3 µs and at most 48.5 µs. Elsewhere (a runtime's worker, a thread with no
+//! loop) every wake is made at once.
 
 mod newest;
 mod queue;

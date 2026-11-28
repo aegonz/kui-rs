@@ -7,7 +7,9 @@
 //! each build saw. The password is typed as key presses into a password
 //! field (`TextField::secure`), the node that takes text: the reducer reads
 //! the real text from its value and clears it, and the value hands out no
-//! selected text.
+//! selected text. The click's start finds the server parked: its wake is
+//! held by the frame and made off it (F-497), and nothing on the window's
+//! thread wakes a task directly.
 
 mod common;
 
@@ -162,6 +164,9 @@ fn reply(harness: &mut Harness) -> &'static str {
 
 #[test]
 fn a_click_shows_pending_in_its_frame_and_the_reply_on_a_later_one() {
+    // The harness's thread is the window's UI thread: a wake made directly
+    // on it is counted (F-497).
+    let _ui = kui::types::FramePath::Ui.enter();
     // main: the app's runtime; kui-tokio never makes one.
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -238,5 +243,15 @@ fn a_click_shows_pending_in_its_frame_and_the_reply_on_a_later_one() {
         Some(&Session {
             user: "trader".to_owned()
         })
+    );
+
+    // The starts' wakes were held by their frames and made off them, and no
+    // wake was made directly on the UI thread.
+    let wakes = kui::types::wake_defer::counts();
+    assert!(wakes.deferred >= 1, "no start's wake was held: {wakes:?}");
+    assert_eq!(
+        (wakes.direct_on_ui, wakes.overflowed, wakes.held),
+        (0, 0, 0),
+        "{wakes:?}"
     );
 }
