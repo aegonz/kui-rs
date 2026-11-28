@@ -13,6 +13,12 @@
 //! With [`CONTROLS_ENV`] set to `strict` (quiet slots and A/A batteries) a
 //! wait past [`WAIT`] fails instead: on a quiet machine no wait takes that
 //! long. A wait past [`STALL`] always fails: that is a hang, not load.
+//!
+//! A wait's time is the time it was awake (F-513): wall time, each gap
+//! between two reads of its clock counted up to [`GAP`]. The train's quiet
+//! fence stops (`SIGSTOP`) every KUI build and test for a window, and on
+//! 2026-11-28 a lenient wait frozen through one failed `not done after
+//! 346.0 s` on a frame that ran in milliseconds once the process went on.
 
 use std::io::Write as _;
 use std::time::{Duration, Instant};
@@ -28,6 +34,46 @@ pub(crate) const WAIT: Duration = Duration::from_secs(5);
 
 /// The longest a GPU wait goes on under load before it fails as a hang.
 pub(crate) const STALL: Duration = Duration::from_mins(2);
+
+/// The most one gap between two reads of a wait's clock counts. A wait
+/// reads it at every yield and after every [`POLL`], so a longer gap is a
+/// freeze; load that keeps the thread off the CPU longer counts this much,
+/// so a wait under load runs longer before it fails, never shorter.
+const GAP: Duration = Duration::from_millis(250);
+
+/// The span of one device poll in [`device_idle`]: under [`GAP`], so a
+/// poll that times out counts whole and a freeze in it counts a [`GAP`].
+const POLL: Duration = Duration::from_millis(100);
+
+const _: () = assert!(POLL.as_nanos() < GAP.as_nanos());
+
+/// A wait's time awake: wall time, each gap between reads up to [`GAP`].
+struct Waited {
+    read: Instant,
+    total: Duration,
+}
+
+impl Waited {
+    fn start() -> Self {
+        Self {
+            read: Instant::now(),
+            total: Duration::ZERO,
+        }
+    }
+
+    /// The wait's time so far, the gap since the last read counted.
+    fn read(&mut self) -> Duration {
+        let now = Instant::now();
+        self.total = counted(self.total, now.saturating_duration_since(self.read));
+        self.read = now;
+        self.total
+    }
+}
+
+/// `total` with one more `gap`, which counts up to [`GAP`].
+fn counted(total: Duration, gap: Duration) -> Duration {
+    total.saturating_add(gap.min(GAP))
+}
 
 /// Whether [`CONTROLS_ENV`] asks for strict controls.
 ///
@@ -51,39 +97,39 @@ pub(crate) fn strict_controls() -> bool {
 ///
 /// Past [`STALL`], or past [`WAIT`] with strict controls.
 pub(crate) fn until(what: &str, mut done: impl FnMut() -> bool) {
-    let start = Instant::now();
+    let mut waited = Waited::start();
     while !done() {
-        overdue(what, start);
+        overdue(what, waited.read());
         std::thread::yield_now();
     }
-    note_stall(what, start);
+    note_stall(what, waited.read());
 }
 
 /// Wait until every submission on `device` has completed, polling it in
-/// spans of [`WAIT`]. `what` names the wait.
+/// spans of [`POLL`]. `what` names the wait.
 ///
 /// # Panics
 ///
 /// Past [`STALL`], or past [`WAIT`] with strict controls, or on a poll
 /// error other than a timeout.
 pub(crate) fn device_idle(device: &wgpu::Device, what: &str) {
-    let start = Instant::now();
+    let mut waited = Waited::start();
     loop {
         match device.poll(wgpu::PollType::Wait {
             submission_index: None,
-            timeout: Some(WAIT),
+            timeout: Some(POLL),
         }) {
             Ok(_) => break,
-            Err(wgpu::PollError::Timeout) => overdue(what, start),
+            Err(wgpu::PollError::Timeout) => overdue(what, waited.read()),
             Err(error) => panic!("{what}: {error}"),
         }
     }
-    note_stall(what, start);
+    note_stall(what, waited.read());
 }
 
-/// Fail a wait begun at `start` once it is past its bound.
-fn overdue(what: &str, start: Instant) {
-    check_bound(what, start.elapsed(), strict_controls);
+/// Fail a wait that has been awake `waited` once it is past its bound.
+fn overdue(what: &str, waited: Duration) {
+    check_bound(what, waited, strict_controls);
 }
 
 /// Fail a wait that has taken `waited` once it is past its bound:
@@ -105,9 +151,9 @@ fn check_bound(what: &str, waited: Duration, strict: impl FnOnce() -> bool) {
     );
 }
 
-/// Print the stall line of a wait begun at `start`, if it has one.
-fn note_stall(what: &str, start: Instant) {
-    if let Some(line) = stall_line(what, start.elapsed()) {
+/// Print the stall line of a wait awake `waited`, if it has one.
+fn note_stall(what: &str, waited: Duration) {
+    if let Some(line) = stall_line(what, waited) {
         // Past the capture: libtest captures `eprintln!`, not the handle.
         let _ = writeln!(std::io::stderr().lock(), "{line}");
     }
@@ -178,6 +224,45 @@ mod tests {
             stall_line("the frames complete", WAIT + Duration::from_millis(250)).as_deref(),
             Some("GPU-STALL(kui-host): the frames complete: done after 5.2 s (bound 5 s)")
         );
+    }
+
+    /// A gap between reads counts up to [`GAP`]: a freeze counts a gap.
+    #[test]
+    fn a_gap_counts_up_to_its_bound() {
+        let ms = Duration::from_millis;
+        assert_eq!(counted(Duration::ZERO, ms(10)), ms(10));
+        assert_eq!(counted(Duration::ZERO, GAP), GAP);
+        assert_eq!(counted(ms(1), Duration::from_secs(346)), ms(1) + GAP);
+    }
+
+    /// F-513: a lenient wait awake 4 s, then frozen for 346 s by a quiet
+    /// fence, is still under its first bound once it goes on: it neither
+    /// fails nor prints a stall line.
+    #[test]
+    fn a_wait_frozen_past_its_bounds_is_not_failed() {
+        let mut waited = Duration::ZERO;
+        for _ in 0..4_000 {
+            waited = counted(waited, Duration::from_millis(1));
+        }
+        waited = counted(waited, Duration::from_secs(346));
+        assert!(waited < WAIT, "{waited:?}");
+        check_bound("frozen", waited, || {
+            unreachable!("read only past the first bound")
+        });
+        assert_eq!(stall_line("frozen", waited), None);
+    }
+
+    /// A wait's clock counts a gap since its last read up to [`GAP`]: read
+    /// after a 30 s gap, it has counted a [`GAP`], and one more read adds
+    /// a [`GAP`] at most.
+    #[test]
+    fn a_waits_clock_counts_a_long_gap_as_a_gap() {
+        let mut waited = Waited::start();
+        waited.read = Instant::now()
+            .checked_sub(Duration::from_secs(30))
+            .expect("the clock is past 30 s");
+        assert_eq!(waited.read(), GAP);
+        assert!(waited.read() <= GAP + GAP);
     }
 
     /// The positive control, in real time (ignored: it takes 5.5 s): a

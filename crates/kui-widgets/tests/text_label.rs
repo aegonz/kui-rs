@@ -1017,12 +1017,18 @@ fn check_ink_inside_width(
     (glyphs.len(), keys)
 }
 
+/// Drain `phases`, built on [`library`], until `style`'s table lands, on
+/// the bounded worker wait (F-419; F-513: it spun with no bound).
 fn wait_for_numeric(phases: &mut Phases, style: StyleId) {
     let engine = phases.text_mut().expect("text engine");
-    while engine.numeric(style).is_none() {
-        engine.drain_numeric();
-        std::thread::yield_now();
-    }
+    kui_text::testing::wait_for_numeric_worker(
+        &library(),
+        || {
+            engine.drain_numeric();
+            engine.numeric(style).map(|_| ())
+        },
+        "numeric table did not land",
+    );
 }
 
 fn assert_full_numeric_table_zero_shapes(numeric: StyleId) -> f32 {

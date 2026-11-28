@@ -1824,6 +1824,10 @@ impl PaintTextLoad {
 /// ~6,000 glyphs total).
 const CHAIN_CELLS: usize = 1_000;
 
+/// The 2 ms sleeps [`ChainTickLoad::new`] waits for its numeric table, at
+/// most: kui-text's worker-wait backstop (F-419), about 10 minutes awake.
+const CHAIN_TABLE_TICKS: u32 = 300_000;
+
 /// Which arm of `core/chain_tick` runs each frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChainTickArm {
@@ -1911,16 +1915,21 @@ impl ChainTickLoad {
         phases.set_viewport(800, 600, 2.0);
         // Wait for TL4's background worker to publish `style`'s NumericFace so
         // steady frames measure the table fast path (0 shapes, 0 allocs).
-        let started = Instant::now();
+        // Counted in sleeps, not wall time, so a `SIGSTOP` quiet fence that
+        // freezes the process never fails it (F-513): the budget is F-419's
+        // backstop for a worker that has not started, about 10 minutes
+        // awake, since product code reads none of its worker probes.
         {
             let engine = phases.text_mut().expect("window has text");
+            let mut ticks = 0_u32;
             while engine.numeric(style).is_none() {
                 engine.drain_numeric();
+                ticks += 1;
                 assert!(
-                    started.elapsed().as_secs() < 120,
+                    ticks < CHAIN_TABLE_TICKS,
                     "numeric table did not land for ChainTickLoad"
                 );
-                std::thread::sleep(std::time::Duration::from_millis(1));
+                std::thread::sleep(std::time::Duration::from_millis(2));
             }
         }
         let col_spec = MountSpec::new(NodeKind::new(1));
