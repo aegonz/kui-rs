@@ -328,8 +328,8 @@ fn run(selectors: &[String]) -> Vec<WorkloadRun> {
 ///
 /// A frame is the scene recording its delta, then the renderer's
 /// completion check, apply, encode and submit, all on this thread. Each
-/// frame starts once the last has completed, and that wait (a spin on the
-/// completion check, whose length depends on the GPU) is outside the
+/// frame starts once the last has completed, and that wait (completion
+/// checks 50 µs apart, as long as the GPU takes; F-498) is outside the
 /// frame's measured interval: every write is in place and the counts
 /// repeat. Metal's own threads (command-buffer completion) run beside it,
 /// mostly during those waits, so one more reading spans every measured

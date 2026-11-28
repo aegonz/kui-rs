@@ -27,6 +27,11 @@ use crate::scenes::{MakeGrid, SceneGrid};
 
 /// The frame period at 120 Hz.
 pub const PERIOD: Duration = Duration::from_nanos(8_333_333);
+
+/// The sleep between [`SceneRun::wait`]'s completion checks: kui-render's
+/// own wait between zero-timeout polls (`DeviceShared::wait`, 50 µs).
+pub const WAIT_STEP: Duration = Duration::from_micros(50);
+
 /// Frames run before a phase's sample.
 pub const WARMUP: u32 = 60;
 /// Pass timestamps kept: more than a phase's frames.
@@ -474,10 +479,13 @@ impl SceneRun {
         upload.bytes_in_place + upload.bytes_staged + upload.bytes_queue_written
     }
 
-    /// Spin on zero-timeout checks until the window's last frame is done.
+    /// Zero-timeout checks until the window's last frame is done, with a
+    /// sleep of [`WAIT_STEP`] between them, as `DeviceShared::wait` does: a
+    /// spin would keep a core busy while the GPU finishes, beside the threads
+    /// the off-thread measure reads.
     pub fn wait(&mut self) {
         while !self.window.poll_completion() {
-            std::thread::yield_now();
+            std::thread::sleep(WAIT_STEP);
         }
     }
 
