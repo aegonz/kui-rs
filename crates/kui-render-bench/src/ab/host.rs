@@ -45,8 +45,10 @@
 //!   each frame's iteration opens a scope and drops it, and the frame's
 //!   present call returns into a flush. The stub sends nothing, so nothing
 //!   is held: these price the scope itself. The paced stub starts at its
-//!   call, so its hold has no room and the hold's flush is a skipped
-//!   branch. The bar, registered before their first run: each at most 1 %
+//!   call, so the headless hold, and its check for held wakes, is skipped
+//!   whole; a real paced frame pays that check in `PaceWait::until` (one
+//!   relaxed load and one thread-local access), which these rows do not
+//!   price. The bar, registered before their first run: each at most 1 %
 //!   over its plain row in the same run. The plain rows run first, with
 //!   the deferral off, and each deferring row switches it off again when
 //!   it ends (the switch is process-wide).
