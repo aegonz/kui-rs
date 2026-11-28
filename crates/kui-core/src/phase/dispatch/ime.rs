@@ -47,10 +47,11 @@
 //!
 //! **Cost.** A text input costs one compare against the barrier and a
 //! prediction step; an ask, one query and one compare; a frame, one
-//! compare per node a Place, Paint or Props pass ran (against the owner
-//! loaded once a pass), one each for the owner's Build and Measure stamps,
-//! a walk of the owner's ancestors when anything moved, and one when a
-//! child offset changed (a scroll). A steady frame with an
+//! register compare per node a Build, Place, Paint, Props or Semantics
+//! pass ran (against the owner loaded once a pass, none for Build and
+//! Semantics), one each for the owner's Build and Measure stamps, a walk
+//! of the owner's ancestors when anything moved, and one when a child
+//! offset changed (a scroll). A steady frame with an
 //! idle focused field asks, publishes and allocates nothing.
 
 use std::any::Any;
@@ -453,7 +454,7 @@ impl Phases {
 
     /// A lease took `node`'s body to change: when it is the owner, it is
     /// asked at the next take.
-    pub(in crate::phase) fn text_ran(&mut self, node: NodeId) {
+    pub(in crate::phase) fn text_leased(&mut self, node: NodeId) {
         if self.input.ime_owner == Some(node) {
             self.input.ime.ask = true;
         }
@@ -461,7 +462,7 @@ impl Phases {
 
     /// The text owner as last followed, which no pass changes: a Place,
     /// Paint or Props pass loads it once and compares each node it runs
-    /// against it ([`Self::owner_ran`]).
+    /// against it ([`Self::ask_owner`]).
     #[inline]
     pub(in crate::phase) const fn ime_owner(&self) -> Option<NodeId> {
         self.input.ime_owner
@@ -469,7 +470,7 @@ impl Phases {
 
     /// A pass ran the owner: it is asked at the next take.
     #[inline]
-    pub(in crate::phase) const fn owner_ran(&mut self) {
+    pub(in crate::phase) const fn ask_owner(&mut self) {
         self.input.ime.ask = true;
     }
 
