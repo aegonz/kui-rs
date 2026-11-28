@@ -137,6 +137,7 @@ struct FullRa0Scene {
     body: StyleId,
     value: StyleId,
     caption: StyleId,
+    field: StyleId,
 }
 
 impl FullRa0Scene {
@@ -181,13 +182,13 @@ impl FullRa0Scene {
                             ui.grid(GridLayout::new(&FORM_COLUMNS).gap(10.0), |ui| {
                                 ui.add(Label::text("Symbol", self.caption).ink(Token::Muted));
                                 ui.add(
-                                    TextField::of(FormModel::symbol(form), self.body)
+                                    TextField::of(FormModel::symbol(form), self.field)
                                         .placeholder("AAPL")
                                         .width(220.0),
                                 );
                                 ui.add(Label::text("Note", self.caption).ink(Token::Muted));
                                 ui.add(
-                                    TextField::of(FormModel::note(form), self.body)
+                                    TextField::of(FormModel::note(form), self.field)
                                         .placeholder("Limit order")
                                         .width(220.0),
                                 );
@@ -510,14 +511,11 @@ fn verify_full_scene_at_scale(scale: f32) {
     let lib = fonts();
     let mut declared = DeclaredStyles::new();
     let heading = declared.declare(&TextStyle::default().font_size(18.0).bold().max_lines(1));
-    let body = declared.declare(
-        &TextStyle::default()
-            .font_size(14.0)
-            .max_lines(1)
-            .overflow(TextOverflow::Visible),
-    );
+    let line = TextStyle::default().font_size(14.0).max_lines(1);
+    let body = declared.declare(&line);
     let value = declared.declare(&TextStyle::default().font_size(16.0).bold().max_lines(1));
     let caption = declared.declare(&TextStyle::default().font_size(12.0).max_lines(1));
+    let field = declared.declare(&line.overflow(TextOverflow::Visible));
     let cfg = Config::default().with_text(TextConfig::new(Arc::clone(&lib), declared));
     let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
     #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -542,6 +540,7 @@ fn verify_full_scene_at_scale(scale: f32) {
             body,
             value,
             caption,
+            field,
         },
     ));
 

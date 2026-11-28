@@ -106,13 +106,18 @@ impl TextDecoration {
 /// What text does when it is wider, or has more lines, than it may show.
 ///
 /// Text clips nowhere itself: a container that clips its children (a
-/// clipped surface, a tile's frame) cuts whatever is drawn past it.
+/// scroll viewport) cuts whatever is drawn past it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum TextOverflow {
-    /// Cut the text to fit and end it in an ellipsis (…): a single line at
-    /// its width, wrapping text at its last line, `max_lines`. Text that
-    /// fits is shaped and drawn as it is. Text with no line cap
-    /// (`max_lines` 0) wraps and is never cut.
+    /// Cut the text to fit and end it in an ellipsis (three periods): a
+    /// single line is cut at its width, and text capped at `max_lines`
+    /// lines is cut at the end of its last line. Text that fits is shaped
+    /// and drawn as it is. Text with no line cap (`max_lines` 0) wraps and
+    /// is never cut.
+    ///
+    /// Text is cut only at a width its layout gives it: a child of a row
+    /// with no flex factor is measured with the row's whole length, so its
+    /// line is whole; give it a flex factor (or a sized box) to bound it.
     #[default]
     Ellipsis,
     /// Never cut. A single line keeps its whole width whatever width it is
@@ -351,7 +356,10 @@ impl TextStyle {
         self
     }
 
-    /// Set maximum number of lines.
+    /// Set the most lines the text may take: 0 wraps with no cap and is
+    /// never cut, 1 is one line, more wraps up to that many. Under the
+    /// default overflow, one line is cut to its width and the last allowed
+    /// line ends in an ellipsis; [`TextOverflow::Visible`] cuts neither.
     #[inline]
     pub fn max_lines(mut self, max: u32) -> Self {
         self.shape.max_lines = max;
@@ -388,7 +396,10 @@ impl TextStyle {
     /// Shape for figures that change in place.
     ///
     /// Equivalent to `shaping(TextShaping::Numeric)`. Add `max_lines(1)`
-    /// for the numeric table ([`TextShaping::Numeric`]).
+    /// for the numeric table ([`TextShaping::Numeric`]). A one-line figure
+    /// shown through a label's text ellipsizes like any label when it is
+    /// wider than its box; add `.overflow(TextOverflow::Visible)` for a
+    /// figure that must never be cut (it then draws past its box).
     #[inline]
     pub fn numeric(mut self) -> Self {
         self.shape.shaping = TextShaping::Numeric;

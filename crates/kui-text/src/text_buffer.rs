@@ -1846,21 +1846,29 @@ mod tests {
     #[test]
     fn multi_line_ellipsis_is_no_op_when_text_fits_max_lines() {
         let mut fonts = CosmicFontSystem::new();
-        let plain = TextStyle::default().max_lines(2);
-        let ellipsized = TextStyle::default()
+        let plain = TextStyle::default()
             .max_lines(2)
-            .overflow(TextOverflow::Ellipsis);
+            .overflow(TextOverflow::Visible);
+        let ellipsized = TextStyle::default().max_lines(2);
+        assert_ne!(plain, ellipsized, "the control: two overflows");
+        assert_eq!(ellipsized.shape.overflow, TextOverflow::Ellipsis);
         let text = "Goods and Services";
 
         let baseline = TextBuffer::new(&mut fonts, text, &plain, Some(120.0));
         let constrained = TextBuffer::new(&mut fonts, text, &ellipsized, Some(120.0));
 
         // Fits within two wrapped lines: no rewrite, identical geometry.
+        assert!(!constrained.truncated());
         assert_eq!(constrained.size(), baseline.size());
         assert_eq!(
             shaped_line_count(&constrained),
             shaped_line_count(&baseline)
         );
+        // The control: text that needs more lines is cut by the default
+        // and not by `Visible`.
+        let long = "U.S. International Trade in Goods and Services balance report";
+        assert!(TextBuffer::new(&mut fonts, long, &ellipsized, Some(90.0)).truncated());
+        assert!(!TextBuffer::new(&mut fonts, long, &plain, Some(90.0)).truncated());
     }
 
     #[test]

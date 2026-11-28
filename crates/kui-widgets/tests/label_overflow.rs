@@ -5,10 +5,12 @@
 //! and reuses it while its width and text hold. Allocations are counted by
 //! kui-counters' allocator on this thread.
 
+use std::cell::Cell;
 use std::sync::{Arc, OnceLock};
 
 use kui_core::cells::Local;
 use kui_core::layout::SizedBox;
+use kui_core::node::NodeId;
 use kui_core::phase::{Config, Phases, Rd, StateId, TextConfig, lane};
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_records::{DeltaCapacity, FrameDelta, GlyphRec};
@@ -34,8 +36,12 @@ const QUOTE: &str = "AAPL 187.42";
 const FITS: [f32; 5] = [290.0, 250.0, 200.0, 160.0, 300.0];
 /// A headline wider than every width [`CUTS`] gives it.
 const HEADLINE: &str = "Apple shares close higher after the earnings call";
-/// Widths, in points, that [`HEADLINE`] does not fit at 14 pt.
+/// Widths, in points, that [`HEADLINE`] and [`MIDDLE`] do not fit at 14 pt.
 const CUTS: [f32; 2] = [60.0, 72.0];
+/// A text [`CUTS`] cut and [`WIDE`] holds whole.
+const MIDDLE: &str = "Apple shares close";
+/// A width, in points, that [`MIDDLE`] fits at 14 pt.
+const WIDE: f32 = 300.0;
 
 fn library() -> Arc<FontLibrary> {
     static LIB: OnceLock<Arc<FontLibrary>> = OnceLock::new();
@@ -60,12 +66,18 @@ struct Screen {
     style: StyleId,
 }
 
+thread_local! {
+    /// The node of the label's box, as the last view on this thread made it.
+    static BOX: Cell<Option<NodeId>> = const { Cell::new(None) };
+}
+
 impl Component for Screen {
     fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
         let width = *rd.local(&rd.state(self.st).width);
-        ui.sized(SizedBox::width(width), |ui| {
+        let held = ui.sized(SizedBox::width(width), |ui| {
             ui.add(Label::of(Model::shown(self.st), self.style));
         });
+        BOX.set(held);
     }
 }
 
@@ -101,7 +113,8 @@ impl Rig {
         }
         .with_text(TextConfig::new(library(), declared));
         let mut unrooted = Phases::unrooted(config, || {}, |_| {});
-        unrooted.set_viewport(320, 120, 2.0);
+        // 320 by 60 points: room for every width the tests give.
+        unrooted.set_viewport(640, 120, 2.0);
         let (st, themes) = {
             let mut lease = unrooted.lease();
             let themes = THEME.install(&mut lease);
@@ -150,11 +163,20 @@ impl Rig {
     }
 
     fn resize(&mut self, width: f32) -> Cost {
-        self.step(false, |rig| {
+        let cost = self.step(false, |rig| {
             rig.phases
                 .lease()
                 .update(rig.st, |m, marks| m.width.set(marks, width));
-        })
+        });
+        // The control: the label's box took the width.
+        assert_eq!(self.box_width(), width, "the box is {width} points wide");
+        cost
+    }
+
+    /// The width of the label's box, in points.
+    fn box_width(&self) -> f32 {
+        let held = BOX.get().expect("the view made the label's box");
+        self.phases.rect(held).expect("a live node")[2]
     }
 
     /// The glyphs the window draws now.
@@ -178,40 +200,63 @@ fn a_label_is_one_line_that_ellipsizes_unless_asked_not_to() {
     assert_eq!(style, label_style().single_line());
 }
 
+/// What a label that fits costs over a script of frames: the first (at
+/// the last of [`FITS`]), then twice over (the first pass shapes the texts
+/// and makes the rows, the second is warm) each width it fits, a new text
+/// and a seen one. Every resize changes the width.
+fn fitting_script(rig: &mut Rig) -> Vec<Cost> {
+    let mut costs = vec![rig.step(true, |_| {})];
+    for _ in 0..2 {
+        for width in FITS {
+            costs.push(rig.resize(width));
+        }
+        costs.push(rig.show("AAPL 187.43"));
+        costs.push(rig.resize(FITS[2]));
+        costs.push(rig.show(QUOTE));
+        costs.push(rig.resize(FITS[4]));
+    }
+    costs
+}
+
 /// A label that fits: the default overflow and `Visible` cost the same
 /// shapes and allocations on every frame (the first, a new text, a seen
-/// one, each width it fits), the warm frames nothing at all, and both
-/// draw the whole text.
+/// one, each width it fits), whichever runs first, the warm frames nothing
+/// at all, and both draw the whole text.
 #[test]
 fn a_label_that_fits_costs_what_a_label_that_is_never_cut_does() {
     let visible = label_style().overflow(TextOverflow::Visible);
     // The process's first text frame pays one-time setup (a few allocations
-    // here) whichever label runs it: a throwaway frame pays it first.
-    Rig::new(&visible, HEADLINE, FITS[0]).step(true, |_| {});
-    let mut rigs = [label_style(), visible].map(|style| Rig::new(&style, QUOTE, FITS[0]));
-    let costs = rigs.each_mut().map(|rig| {
-        let mut costs = vec![rig.step(true, |_| {})];
-        // Twice over: the first pass shapes the texts and makes the rows,
-        // the second is warm.
-        for _ in 0..2 {
-            for width in FITS {
-                costs.push(rig.resize(width));
-            }
-            costs.push(rig.show("AAPL 187.43"));
-            costs.push(rig.resize(FITS[2]));
-            costs.push(rig.show(QUOTE));
-            costs.push(rig.resize(FITS[0]));
+    // here) whichever label runs it: a throwaway frame pays it first, and
+    // the two labels run in both orders, so a first-frame cost of either
+    // style still shows.
+    Rig::new(&visible, HEADLINE, FITS[4]).step(true, |_| {});
+    for (default_first, styles) in [
+        (true, [label_style(), visible]),
+        (false, [visible, label_style()]),
+    ] {
+        let mut rigs = styles.map(|style| Rig::new(&style, QUOTE, FITS[4]));
+        let mut costs = rigs.each_mut().map(fitting_script);
+        if !default_first {
+            rigs.reverse();
+            costs.reverse();
         }
-        costs
-    });
-    assert_eq!(
-        costs[0], costs[1],
-        "the default label against a visible one"
-    );
-    let [label, visible] = &rigs;
+        assert_eq!(
+            costs[0], costs[1],
+            "the default label against a visible one (the default first: {default_first})"
+        );
+        check_fitting(&rigs, &costs[0]);
+    }
+}
+
+/// `rigs` holds the default label, then the visible one, after their
+/// scripts; `costs` is the default's. It draws what the visible one draws,
+/// it shaped once on its first frame and once more for its new text, and
+/// its warm pass cost nothing.
+fn check_fitting(rigs: &[Rig; 2], costs: &[Cost]) {
+    let [label, visible] = rigs;
     assert!(label.glyphs() > 0, "anchor: the label draws");
     assert_eq!(label.glyphs(), visible.glyphs(), "both draw the whole text");
-    let (first, passes) = costs[0].split_first().expect("a first frame");
+    let (first, passes) = costs.split_first().expect("a first frame");
     assert_eq!(first.shapes, 1, "the first frame shapes the label once");
     assert!(first.allocs > 0, "anchor: the counter sees the first frame");
     let (cold, warm) = passes.split_at(passes.len() / 2);
@@ -227,7 +272,8 @@ fn a_label_that_fits_costs_what_a_label_that_is_never_cut_does() {
 /// A label wider than its box is cut, with an ellipsis: one shape for the
 /// cut at each new width or text, none when a width and text it had come
 /// back, and nothing allocated then. The control: the same label that is
-/// never cut draws more glyphs.
+/// never cut draws more glyphs. A text cut at narrow widths and whole at a
+/// wide one keeps each shape to its own widths.
 #[test]
 fn a_label_that_overflows_shapes_its_cut_once_and_reuses_it() {
     let visible = label_style().overflow(TextOverflow::Visible);
@@ -266,4 +312,25 @@ fn a_label_that_overflows_shapes_its_cut_once_and_reuses_it() {
     label.show(HEADLINE);
     assert_eq!(label.glyphs(), cut, "the same cut as at first");
     assert_eq!(label.step(false, |_| {}), Cost::NONE, "an idle frame");
+
+    // Across the fit: a text cut at the narrow widths and whole at a wide
+    // one. Neither shape is served where the other is right.
+    whole.show(MIDDLE);
+    let middle = whole.glyphs();
+    assert_eq!(label.show(MIDDLE).shapes, 1, "cut at the first width");
+    let middle_cut = label.glyphs();
+    assert!(middle_cut < middle, "cut: {middle_cut} of {middle} glyphs");
+    assert_eq!(label.resize(WIDE).shapes, 1, "whole at the wide width");
+    assert_eq!(label.glyphs(), middle, "the whole text where it fits");
+    assert_eq!(label.resize(CUTS[1]).shapes, 1, "a new narrow width cuts");
+    assert!(
+        label.glyphs() < middle,
+        "no whole text where it does not fit"
+    );
+    for _ in 0..2 {
+        assert_eq!(label.resize(CUTS[0]), Cost::NONE, "the cut is held");
+        assert_eq!(label.glyphs(), middle_cut, "the same cut");
+        assert_eq!(label.resize(WIDE), Cost::NONE, "the whole shape is held");
+        assert_eq!(label.glyphs(), middle, "no cut where it fits");
+    }
 }
