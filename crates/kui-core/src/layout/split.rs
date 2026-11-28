@@ -1,9 +1,13 @@
 //! Whole device pixels split among slots by weight, largest remainder
 //! first.
 
-/// `value`, a length in logical units, in whole device pixels at `scale`:
-/// `value · scale` rounded to the nearest, a half away from zero, and 0
-/// for a negative or non-finite one.
+/// `value`, a length in logical units, in whole device pixels at `scale`.
+///
+/// It is `value · scale` rounded to the nearest, a half away from zero. A
+/// product that is negative or not finite (an `f32` overflow too) counts
+/// as 0, and one past `u64::MAX` as `u64::MAX`. `scale` is a display's
+/// scale, finite and positive, as `cx.scale()` gives it: the function does
+/// not check it, so the containers pay no branch for it.
 ///
 /// It is the containers' one rounding rule: [`Padding`](super::Padding)
 /// rounds each inset with it, and a flex gap, a track and an alignment's
@@ -15,10 +19,13 @@
 /// use kui_core::layout::device_px;
 ///
 /// assert_eq!(device_px(10.5, 2.0), 21);
+/// assert_eq!(device_px(0.2, 2.0), 0);
 /// assert_eq!(device_px(0.25, 2.0), 1);
 /// assert_eq!(device_px(-3.0, 1.0), 0);
 /// assert_eq!(device_px(f32::NAN, 2.0), 0);
 /// ```
+#[inline]
+#[must_use]
 pub fn device_px(value: f32, scale: f32) -> u64 {
     let pixels = (value * scale).round();
     if pixels.is_finite() && pixels > 0.0 {
@@ -229,9 +236,14 @@ mod tests {
         assert_eq!(device_px(4.0 / 3.0, 1.5), 2);
         assert_eq!(device_px(-3.0, 1.0), 0);
         assert_eq!(device_px(f32::INFINITY, 1.0), 0);
+        assert_eq!(device_px(f32::NEG_INFINITY, 1.0), 0);
         assert_eq!(device_px(f32::NAN, 1.0), 0);
-        // A half pixel rounds up.
+        assert_eq!(device_px(0.0, 2.0), 0);
+        // To the nearest: less than a half pixel rounds down, a half up.
+        assert_eq!(device_px(0.2, 2.0), 0);
+        assert_eq!(device_px(1.2, 1.0), 1);
         assert_eq!(device_px(0.25, 2.0), 1);
         assert_eq!(device_px(0.75, 2.0), 2);
+        assert_eq!(device_px(1.4, 1.5), 2);
     }
 }
