@@ -350,6 +350,11 @@ impl Visits {
     ///   move, which are Paint's and the rows';
     /// - a parent whose Place did not run in the frames read.
     ///
+    /// And one overflow can count more than once: a text measure a later
+    /// layout round commits again counts again, and so does a child a Place
+    /// puts twice. Text with no room counts even when it is empty: an empty
+    /// label still has a line's height, so a box shorter than that counts.
+    ///
     /// Only with the `counters` feature (and in kui-core's own tests).
     #[cfg(any(test, feature = "counters"))]
     #[must_use]

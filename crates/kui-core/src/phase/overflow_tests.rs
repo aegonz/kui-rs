@@ -105,19 +105,38 @@ impl Body for Leaf {
     }
 }
 
-/// A label: `text` in `style`, its size constrained, as kui-widgets'
-/// label measures; with `within`, inside that bound.
+/// Which of `MeasureCx`'s text verbs a [`Text`] measures with.
+#[derive(Debug, Clone, Copy)]
+enum Verb {
+    /// `text`.
+    Text,
+    /// `text_within` that bound.
+    Within(f32),
+    /// `text_args`, formatting the text.
+    Args,
+    /// `numeric`, of [`NUMBER`] (the text is not read).
+    Numeric,
+}
+
+/// The number a [`Verb::Numeric`] measures: a dozen digits, wider than 60
+/// points in the test styles and narrower than 400.
+const NUMBER: crate::numeric::Num = crate::numeric::Num::int(123_456_789_012);
+
+/// A label: `text` in `style`, measured with `verb`, its size
+/// constrained, as kui-widgets' label measures.
 struct Text {
     text: &'static str,
     style: StyleId,
-    within: Option<f32>,
+    verb: Verb,
 }
 
 impl Body for Text {
     fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
-        let size = match self.within {
-            Some(bound) => cx.text_within(self.text, self.style, bound),
-            None => cx.text(self.text, self.style),
+        let size = match self.verb {
+            Verb::Text => cx.text(self.text, self.style),
+            Verb::Within(bound) => cx.text_within(self.text, self.style, bound),
+            Verb::Args => cx.text_args(format_args!("{}", self.text), self.style),
+            Verb::Numeric => cx.numeric(NUMBER, self.style),
         };
         cx.constraints().constrain(size.size)
     }
@@ -340,7 +359,7 @@ fn a_visible_line_wider_than_its_box_counts_and_an_ellipsis_does_not() {
         Text {
             text: LINE,
             style,
-            within: None,
+            verb: Verb::Text,
         },
     );
     assert_eq!(window.frame(), 0, "an ellipsis fits by design");
@@ -353,7 +372,7 @@ fn a_visible_line_wider_than_its_box_counts_and_an_ellipsis_does_not() {
         Text {
             text: LINE,
             style,
-            within: None,
+            verb: Verb::Text,
         },
     );
     assert_eq!(window.frame(), 1, "the line keeps its width");
@@ -364,6 +383,40 @@ fn a_visible_line_wider_than_its_box_counts_and_an_ellipsis_does_not() {
             site: OverflowSite::Text,
         })
     );
+}
+
+/// Each text verb counts a `Visible` line wider than its box, and none
+/// counts it in a box wide enough: `text` and `text_within` share one site,
+/// `text_args` and `numeric` have their own.
+#[test]
+fn each_text_verb_counts_a_line_wider_than_its_box() {
+    const LINE: &str = "a single line far wider than its box";
+    for verb in [Verb::Text, Verb::Within(400.0), Verb::Args, Verb::Numeric] {
+        for (width, counted) in [(60.0, 1), (400.0, 0)] {
+            let mut window = Window::new(600, 100, 1.0);
+            let parent = window.mount(None, Parent::new(Size::new(width, 30.0), &[[0.0, 0.0]]));
+            let style = window.styles.visible;
+            let text = window.mount(
+                Some(parent),
+                Text {
+                    text: if width < 100.0 { LINE } else { "fits" },
+                    style,
+                    verb,
+                },
+            );
+            assert_eq!(window.frame(), counted, "{verb:?} in {width}");
+            if counted > 0 {
+                assert_eq!(
+                    window.phases.last_overflow(),
+                    Some(Overflow {
+                        node: text,
+                        site: OverflowSite::Text,
+                    }),
+                    "{verb:?}"
+                );
+            }
+        }
+    }
 }
 
 /// Wrapping text taller than its box counts; the same text in a box tall
@@ -380,7 +433,7 @@ fn a_paragraph_taller_than_its_box_counts() {
             Text {
                 text: PARAGRAPH,
                 style,
-                within: None,
+                verb: Verb::Text,
             },
         );
         assert_eq!(window.frame(), counted, "a box {height} tall");
@@ -401,7 +454,7 @@ fn a_node_squeezed_to_nothing_counts_nothing_but_a_zero_bound_does() {
             Text {
                 text: "text",
                 style,
-                within: None,
+                verb: Verb::Text,
             },
         );
     }
@@ -412,7 +465,7 @@ fn a_node_squeezed_to_nothing_counts_nothing_but_a_zero_bound_does() {
         Text {
             text: "text",
             style,
-            within: Some(0.0),
+            verb: Verb::Within(0.0),
         },
     );
     assert_eq!(window.frame(), 1);
@@ -436,7 +489,7 @@ fn a_dry_query_counts_nothing() {
         Text {
             text: "a line that fits the window",
             style,
-            within: None,
+            verb: Verb::Text,
         },
     );
     assert_eq!(window.frame(), 0);

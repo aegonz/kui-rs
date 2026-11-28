@@ -6,8 +6,9 @@
 //! device-pixel tiers follow the scale, even with the box unchanged; a dry
 //! query and a refused ask; a feel with another inset moves the boxes, one
 //! with the same inset writes no row; Fit and Clip constraints and the
-//! clip row; a Fit content that fits counting no overflow; a frame with no inner area hides its content; a tile's scroll
-//! handing the wheel to the page at its end; hysteresis kept in the frame;
+//! clip row; a Fit content that fits counting no overflow; a frame with
+//! no inner area hides its content; a tile's scroll handing the wheel to
+//! the page at its end; hysteresis kept in the frame;
 //! Props that write only what changed; a warm resize of 64 frames
 //! allocating nothing; the grip; and inert handles.
 
