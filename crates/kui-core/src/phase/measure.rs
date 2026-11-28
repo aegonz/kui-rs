@@ -35,7 +35,7 @@ use super::edges::Edges;
 use super::memo::Memos;
 use super::state::States;
 use super::text::WindowText;
-use super::{Body, MEASURE};
+use super::{BUILDS_PER_FRAME, Body, Built, MAX_ROUNDS, MEASURE};
 use crate::cells::Rows;
 
 use crate::layout::{Constraints, ParentData, Size, fit, snap};
@@ -136,6 +136,13 @@ pub(crate) struct Entry {
     /// before: its shape's lines can change at an unchanged size, so its
     /// Paint runs (taken at the frame's end of Measure).
     pub(crate) repaint: bool,
+    /// When it last built ([`Built`]): the stamp Build enters a node by,
+    /// which [`MeasureCx::request_build`] reads.
+    pub(crate) built: Built,
+    /// Its [`MeasureCx::request_build`] was refused this round, and it is
+    /// listed in [`Layout::requests`] once for that: the rounds run its
+    /// Measure next frame instead of its Build (in the entry's padding).
+    pub(crate) retry: bool,
     /// It or a node below it declared a segment
     /// ([`crate::node::NodeFlags::PAINTS`]), so a move of it re-records or
     /// re-places something: only then is the move listed for Paint
@@ -159,6 +166,8 @@ impl Entry {
         baseline: None,
         reads_constraints: false,
         repaint: false,
+        built: Built::NEVER,
+        retry: false,
         paints: false,
         #[cfg(feature = "mutants")]
         previous: None,
@@ -244,8 +253,13 @@ pub(crate) struct Layout {
     /// Their tails, back to back.
     pub(crate) tails: Vec<u32>,
     /// Nodes whose Build read their constraints and that were committed
-    /// under new ones: the next round's Builds (F-132).
+    /// under new ones, and nodes whose Measure asked for their Build
+    /// ([`MeasureCx::request_build`]): the next round's Builds (F-132),
+    /// but for the refused asks ([`Entry::retry`]), whose Measures run
+    /// next frame.
     pub(crate) requests: Vec<NodeId>,
+    /// The frame's layout round, from 1 (F-132).
+    pub(crate) round: u8,
     /// The last run that asked a dry query (0: none): only in it may a
     /// commit owe a late run (rule 4), checked on a commit's miss path.
     pub(crate) asked: u32,
@@ -282,6 +296,7 @@ impl Layout {
             commits: Vec::new(),
             tails: Vec::new(),
             requests: Vec::new(),
+            round: 1,
             asked: 0,
             deferred_measure: false,
             scratch: String::new(),
@@ -715,6 +730,39 @@ pub(crate) fn run(nest: &mut Nest<'_>, queue: &mut Queue, node: NodeId, c: Const
         nest.layout.defer(node, keep, &log.tail.borrow());
     }
     size
+}
+
+/// [`MeasureCx::request_build`] in a commit run of `node`: list its Build
+/// for the next round when that round runs it, otherwise (once) its
+/// Measure for next frame. Granted while the round is not the frame's
+/// last and the node built at most once this frame; the next round is
+/// new, so the once-a-round rule (F-153) cannot refuse it. A round's asks
+/// of one node all get the same answer: neither the round nor the node's
+/// Builds change during a Measure pass. Out of line and cold: only a body
+/// that asks reaches it.
+#[cold]
+#[inline(never)]
+pub(crate) fn request_build(nest: &mut Nest<'_>, node: NodeId) -> bool {
+    let layout = &mut *nest.layout;
+    let entry = &mut nest.entries[node.index() as usize];
+    let builds = if entry.built.frame == layout.frame {
+        entry.built.entry
+    } else {
+        0
+    };
+    if layout.round < MAX_ROUNDS && builds < BUILDS_PER_FRAME {
+        layout.requests.push(node);
+        return true;
+    }
+    debug_assert!(
+        layout.round > 1,
+        "a refusal needs a node that built twice or the last round, so a round past the first"
+    );
+    if !entry.retry {
+        entry.retry = true;
+        layout.requests.push(node);
+    }
+    false
 }
 
 /// After `parent`'s run: each child it did not commit, and was committed,

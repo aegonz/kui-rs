@@ -891,6 +891,43 @@ impl MeasureCx<'_> {
         self.nest.layout.scale
     }
 
+    /// Ask for the node's own Build to run again in this frame, in the next
+    /// layout round (F-132), so a body can choose what it builds from the
+    /// constraints it is measured under (RR1: a tile frame picks its tier
+    /// here) without reading them in its Build. True when that Build runs
+    /// this frame, before Place and Paint; the node's Measure then runs
+    /// again in that round only if something marks it, such as a mount or
+    /// an unmount under it, or its Build marking its own Measure
+    /// ([`BuildCx::dirty`]). A body that skips children this run, to
+    /// measure them after that Build, leaves them unmeasured until then.
+    ///
+    /// False, and nothing listed for this frame, in exactly these cases:
+    /// - in dry mode ([`Self::size_of`] above): a query asks nothing, and
+    ///   the commit run asks again;
+    /// - in the frame's last round ([`MAX_ROUNDS`](super::MAX_ROUNDS)):
+    ///   no round follows;
+    /// - when the node built twice this frame already, the most a node
+    ///   builds in one frame.
+    ///
+    /// On the last two the node's Measure runs again next frame, under its
+    /// committed constraints, where it can ask again (counted in
+    /// [`Frame::deferred`](super::Frame::deferred)): measure the children
+    /// as they are built now, and the change lands a frame later. Neither
+    /// can happen in a frame's first round, so an ask there is always
+    /// granted. The rounds still end: a request lists a
+    /// Build only before the last round, and the rounds stop there. A body
+    /// that asks in every Measure, whatever its Build did, keeps the
+    /// window producing frames; ask only when what the Build would name
+    /// differs from what it named.
+    ///
+    /// A body that never asks pays nothing: this is the only path to it.
+    pub fn request_build(&mut self) -> bool {
+        if self.charge.is_some() {
+            return false;
+        }
+        measure::request_build(&mut self.nest, self.node)
+    }
+
     /// The node table: a child's kind and flags.
     #[must_use]
     pub const fn nodes(&self) -> &NodeTable {
