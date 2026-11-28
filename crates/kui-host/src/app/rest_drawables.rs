@@ -422,7 +422,7 @@ mod tests {
         let mut none = RestDrawables::new();
         let mut at = Instant::now();
         burst(&mut none, &mut at, 9);
-        at += Duration::from_millis(2_000);
+        at += Duration::from_secs(2);
         let mut written = none;
         assert!(
             !none.drop_due(at) && written.before_frame(at).is_none(),
