@@ -22,9 +22,9 @@
   build rooted in another workspace that depends on KUI's crates would get the
   unfixed registry wgpu-core unless it repeats the entry. To prevent silent
   misbuilds on any platform or feature set (F-214), `src/lib.rs` exports an
-  unconditional `#[doc(hidden)] pub const KUI_WGPU_CORE_PATCH: u32 = 2;`
+  unconditional `#[doc(hidden)] pub const KUI_WGPU_CORE_PATCH: u32 = 3;`
   (bumped on every change under `vendor/wgpu-core`) checked via
-  `const _: () = assert!(wgpu::wgc::KUI_WGPU_CORE_PATCH == 2);` in
+  `const _: () = assert!(wgpu::wgc::KUI_WGPU_CORE_PATCH == 3);` in
   `crates/kui-render/src/device.rs`, so an outside workspace that omits the
   `[patch.crates-io]` entry — or pins a stale vendor revision — fails to
   compile. See `docs/v2/outside-workspace.md` and
@@ -32,9 +32,10 @@
 
 ## The changes
 
-Two changes. The plain copy and change 1 are a commit each, so `git show`
+Three changes. The plain copy and change 1 are a commit each, so `git show`
 of change 1's commit is exactly that change; change 2 is its first commit
-and the ones after it that rework it (`git log -- vendor/wgpu-core`).
+and the ones after it that rework it; change 3 is one commit, with the
+`KUI_WGPU_CORE_PATCH` bump (`git log -- vendor/wgpu-core`).
 
 ### 1. The poll-race fix (upstream PR 9958)
 
@@ -159,11 +160,104 @@ trunk and the issue tracker first):
 With both, KUI retains the buffers before its submit and needs no
 thread-local; the thread-local itself is not upstreamable.
 
-To check the tree against the registry:
+### 3. The present's own submit (F-448, upstream PR 11101)
+
+**What.** `src/present.rs`, in `Queue::present`: call
+`prepare_surface_texture_for_present` only for a drawable that was never
+initialised, or one that `pending_writes` holds. It is **gfx-rs/wgpu PR
+11101** as of its commit `ca23c2a` (open, not merged as of 2026-11-27):
+its one hunk applies to 30.0.2's `present.rs` 58 lines earlier than on
+trunk, with no fuzz, and KUI adds only a comment line marking it. The
+other path, the clear of a drawable never drawn and the transition and
+submit of a drawable `write_texture` wrote, runs as published.
+
+**Why.** The frame's own `Queue::submit` already moves the drawable to
+PRESENT in the device tracker (its "(wgpu internal) Present" barrier,
+`src/device/queue.rs`). `prepare_surface_texture_for_present` then sets it
+to PRESENT again and returns early when that yields no transition, but the
+tracker skips a same-state transition only for a backend's ordered usages
+(`skip_barrier`, `src/track/mod.rs`), and no backend orders PRESENT
+(Metal's are `INCLUSIVE | COLOR_TARGET | DEPTH_STENCIL_WRITE`). So the early
+return never fired: every present encoded an empty barrier into the pending
+writes' encoder and submitted it, inside the present call, the frame's
+latency-critical step. That is a Metal command buffer more a frame, with its
+fence signal and completion handler, and 15 allocations. The submit also
+ran outside kui-render's device maintain lock (`DeviceShared`), so it could
+fail another window's surface configure (`GpuWaitTimeout`, the note on
+change 1). Upstream tracks it as **gfx-rs/wgpu#9937** (present's wall time
+regressed in wgpu 30, from #9361, the fix for #6748).
+
+**Numbers.** KUI's probe, a scratch test kept as a diff
+(`target/f448/probe.patch` in F-448's lane), draws one triangle a frame
+into a bare `CAMetalLayer` with no window, through the window surface's
+own device, queue and submit. On the frame thread it reads each wgpu
+site's allocations and the wall time of `queue.present`, and it counts
+every Metal `commit` in the process. The figures below come from three
+interleaved runs of each shape, 4,000 frames per run. Every other frame was
+held 300 µs before its present, as a paced frame is. The machine was shared
+and loaded (2026-11-28, load average 6 to 25, other lanes building):
+
+| | Unpatched | This change |
+| --- | --- | --- |
+| Allocations at `queue.present` | 15 | 0 |
+| Allocations a frame, every site | 60 | 45 |
+| Metal command buffers a frame | 6 | 5 |
+| `queue.present`, median / p90, unpaced | 11.0 / 31.0 µs | 5.4 / 16.8 µs |
+| The same, paced | 17.9 / 49.3 µs | 11.1 / 27.2 µs |
+| Fastest frame | 2.75 µs | 1.25 µs |
+
+The wall times move with the load: single runs' medians range from 3.8 to
+13 µs. Read them as "about half". The allocations, the buffers and the
+fastest frame repeat exactly or nearly so.
+
+**The other shape.** The council proposed dropping transitions whose
+`from == to` before `pending.is_empty()` in
+`prepare_surface_texture_for_present` (closed PR #10689's change). It was
+measured beside this one. It also allocates nothing at the present and
+commits one buffer, but every present still takes the device's submission
+lock, claims a submission number it never submits, and takes the device
+tracker's and the pending writes' locks. Its fastest frame is 1.50 µs, its
+median and p90 9.2 / 17.9 µs unpaced and 19.2 / 43.4 µs paced. This shape
+is as fast or faster, handles the `write_texture`-only present, and is the
+one upstream is reviewing.
+
+**Rules it relies on.**
+- A submit that uses a drawable leaves it in PRESENT in the device tracker
+  (`Queue::submit` transitions every surface texture its command buffers
+  used), and only pending writes move it out again before the present.
+- `pending_writes` holds a drawable from a `write_texture` (and its
+  zero-fill) until the next submit takes it.
+- A drawable's initialisation status is what the clear checks: a drawable
+  that no submit or write initialised still takes the clear.
+- The frame's own submission keeps the drawable alive until its GPU work is
+  done (its trackers hold it), so the skipped path's `insert_texture` is
+  not needed for that.
+- On Metal the skipped PRESENT → PRESENT barrier encoded nothing
+  (`transition_textures` is a no-op).
+
+KUI's test, `a_drawable_written_only_by_write_texture_still_presents_its_copy`
+(`crates/kui-host/src/graphics/surface.rs`), pins the first two: three
+rendered frames' submissions are consecutive numbers, so no present between
+them submitted; then a drawable written only by `write_texture` is
+presented with no submit between, its present makes exactly one
+submission, and the drawable read back on wgpu's Metal queue after the
+device goes idle holds the written texels. Without the `pending_writes`
+check (#11101 before `ca23c2a`) that copy is still unsubmitted then, and the
+test fails on the texels. On the unpatched copy and on the other shape it
+fails on the rendered frames (submissions 1, 3, 5).
+
+**Upstream path.** Drop this change when KUI moves to a wgpu release with
+PR 11101 or another fix for #9937 (not in 30.0.2 or trunk as of
+2026-11-27). Closed PR gfx-rs/wgpu#10689 made the other shape's change, and
+was closed under the project's policy on LLM-written descriptions, not on
+its merits. Any comment KUI posts upstream must be the owner's own words.
+
+## Checking the tree
+
 `diff -r ~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-core-30.0.2 vendor/wgpu-core`
-lists only `.cargo-ok`, this file, the `resource.rs` hunks, `src/kui.rs`,
-the module and `KUI_WGPU_CORE_PATCH` marker lines in `src/lib.rs` and
-the hunks above.
+lists only `.cargo-ok`, this file, change 1's `resource.rs` hunks,
+`src/kui.rs`, the module and `KUI_WGPU_CORE_PATCH` marker lines in
+`src/lib.rs`, change 2's hunks and change 3's `present.rs` hunk.
 
 ## When to remove it
 
@@ -178,7 +272,10 @@ the hunks above.
   it the default is the sentinel, and a ring set to `FrameEnd` measures
   nothing (no sample, each frame a miss); the sentinel sources need no
   patch.
+- Change 3: when KUI moves to a wgpu release with PR 11101 or another fix
+  for #9937 (none as of 2026-11-27); KUI's test above must still pass. Until
+  then, re-apply it at every wgpu bump.
 
 Delete `vendor/wgpu-core` and the `[patch.crates-io]` entry (and the
-`exclude` line, if nothing else is vendored) only when neither change is
+`exclude` line, if nothing else is vendored) only when no change is
 needed. Then run `cargo update -p wgpu-core` (or the wgpu upgrade itself).

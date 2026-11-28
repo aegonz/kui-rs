@@ -1,7 +1,7 @@
 //! The `wgpu-core` `kui-render` builds is the patched copy in `vendor/wgpu-core`
 //! (`vendor/wgpu-core/KUI-PATCH.md`), carrying upstream's `Device::maintain`
-//! poll-race fix (gfx-rs/wgpu PR 9958) and KUI's Metal frame-end capture
-//! (F-249).
+//! poll-race fix (gfx-rs/wgpu PR 9958), KUI's Metal frame-end capture
+//! (F-249) and the present's skipped submit (gfx-rs/wgpu PR 11101, F-448).
 //!
 //! Two gates hold that invariant (F-214):
 //! 1. `the_lock_builds_the_vendored_wgpu_core`: a `wgpu` version bump that the
@@ -15,7 +15,7 @@
 //!    and `vendor/cosmic-text`, and fails to compile offline (without touching
 //!    any registry cache) when pointed at:
 //!    - an unmarked `wgpu-core` copy (missing `KUI_WGPU_CORE_PATCH`),
-//!    - a stale `wgpu-core` copy (`KUI_WGPU_CORE_PATCH == 1` instead of `2`),
+//!    - a stale `wgpu-core` copy (`KUI_WGPU_CORE_PATCH == 2` instead of `3`),
 //!    - an unpatched `cosmic-text` copy (missing `FontSystem::set_shape_plan_limit`).
 
 use std::ffi::OsString;
@@ -23,7 +23,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-const EXPECTED_WGPU_CORE_PATCH: u32 = 2;
+const EXPECTED_WGPU_CORE_PATCH: u32 = 3;
 
 /// Compile-time proof that this test binary links the exact patched `wgpu-core`
 /// revision expected by `kui-render`.
@@ -274,20 +274,20 @@ fn assert_stale_wgpu_core_refused(ctx: &OutsideCtx<'_>) {
         "src-stale",
         "outside-stale-wgpu",
         |orig, marker_line| {
-            orig.replacen(marker_line, "pub const KUI_WGPU_CORE_PATCH: u32 = 1;", 1)
+            orig.replacen(marker_line, "pub const KUI_WGPU_CORE_PATCH: u32 = 2;", 1)
         },
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         !out.status.success(),
-        "outside workspace with stale KUI_WGPU_CORE_PATCH=1 unexpectedly compiled!\nstdout:\n{}\nstderr:\n{}",
+        "outside workspace with stale KUI_WGPU_CORE_PATCH=2 unexpectedly compiled!\nstdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&out.stdout),
         stderr,
     );
     assert!(
         stderr.contains("KUI_WGPU_CORE_PATCH")
             && (stderr.contains("assertion failed") || stderr.contains("evaluation panicked")),
-        "expected stale wgpu-core build to fail the KUI_WGPU_CORE_PATCH == 2 assert, got:\n{stderr}"
+        "expected stale wgpu-core build to fail the KUI_WGPU_CORE_PATCH == 3 assert, got:\n{stderr}"
     );
 }
 
