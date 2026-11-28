@@ -72,8 +72,8 @@
 //! line too), then one `idle` line. When the window closes, one `summary`
 //! line over the whole run, which also counts the gaps over one refresh
 //! (`over 1 refresh: N`) and labels its allocations `since start`.
-//! Quitting from the menu (Cmd+Q) ends the process inside `kui_app::run`,
-//! so close the window to see it.
+//! Quitting from the menu (Cmd+Q) prints it too: `kui_app::run` returns
+//! on every way out.
 //!
 //! The hooks allocate nothing per frame: they store into atomics a reader
 //! thread folds once a second.

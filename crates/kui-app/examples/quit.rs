@@ -1,5 +1,4 @@
-//! A window that says how it ended (A2), with a minimum and a maximum
-//! size (A1).
+//! A window that says how it ended, with a minimum and a maximum size.
 //!
 //! `cargo run -p kui-app --release --example quit`
 //!
@@ -11,8 +10,10 @@
 //! inside `run` prints nothing.
 //!
 //! With `-- --quit-event`, it also sends itself a logout's quit Apple Event
-//! two seconds after it starts, from another thread, as the system does at
-//! a logout, so that path is checked without logging out.
+//! two seconds after its window opens, from another thread, as the system
+//! does at a logout, so that path is checked without logging out. It waits
+//! for the reply and prints whether it carries an error: a logout reads
+//! one as the app refusing to quit.
 
 use std::process::ExitCode;
 
@@ -26,9 +27,7 @@ struct Blank;
 impl Body for Blank {}
 
 fn main() -> ExitCode {
-    if std::env::args().any(|arg| arg == "--quit-event") {
-        send_quit_event_later(std::time::Duration::from_secs(2));
-    }
+    let quit_event = std::env::args().any(|arg| arg == "--quit-event");
     let options = WindowOptions {
         title: "kui: quit".to_owned(),
         size: Size::new(480.0, 360.0),
@@ -38,7 +37,14 @@ fn main() -> ExitCode {
         background: Color::rgb(24, 24, 28),
         ..WindowOptions::default()
     };
-    let ran = run(options, |_| Blank);
+    // `root` runs as the window opens, after the quit requests are
+    // installed.
+    let ran = run(options, move |_| {
+        if quit_event {
+            send_quit_event_later(std::time::Duration::from_secs(2));
+        }
+        Blank
+    });
     println!("run returned: {ran:?}");
     if ran.is_ok() {
         ExitCode::SUCCESS
@@ -51,41 +57,59 @@ fn main() -> ExitCode {
 /// `after`, from a thread of its own.
 #[cfg(target_os = "macos")]
 fn send_quit_event_later(after: std::time::Duration) {
-    use objc2_06::rc::Retained;
+    use objc2_06::rc::{Retained, autoreleasepool};
     use objc2_06::runtime::AnyObject;
     use objc2_06::{class, msg_send};
 
     let code = |four: &[u8; 4]| u32::from_be_bytes(*four);
     std::thread::spawn(move || {
         std::thread::sleep(after);
-        let descriptor = class!(NSAppleEventDescriptor);
-        // SAFETY: Foundation's methods with their signatures: the event
-        // codes, keyword and enum are `u32` codes, `AEReturnID` is an `i16`
-        // (-1, kAutoGenerateReturnID), `AETransactionID` an `i32` (0,
-        // kAnyTransactionID), the options an `NSUInteger` (1, kAENoReply),
-        // the timeout seconds and the error out-pointer may be null. Apple
-        // events may be sent from any thread.
-        let sent: Option<Retained<AnyObject>> = unsafe {
-            let target: Retained<AnyObject> = msg_send![descriptor, currentProcessDescriptor];
-            let event: Retained<AnyObject> = msg_send![
-                descriptor,
-                appleEventWithEventClass: code(b"aevt"),
-                eventID: code(b"quit"),
-                targetDescriptor: &*target,
-                returnID: -1_i16,
-                transactionID: 0_i32
-            ];
-            let reason: Retained<AnyObject> =
-                msg_send![descriptor, descriptorWithEnumCode: code(b"logo")];
-            let _: () = msg_send![&*event, setParamDescriptor: &*reason, forKeyword: code(b"why?")];
-            msg_send![
-                &*event,
-                sendEventWithOptions: 1_usize,
-                timeout: 5.0_f64,
-                error: std::ptr::null_mut::<*mut AnyObject>()
-            ]
-        };
-        eprintln!("quit event sent: {}", sent.is_some());
+        autoreleasepool(|_| {
+            let descriptor = class!(NSAppleEventDescriptor);
+            // The process by its id, as another process (loginwindow) names
+            // it: the event then comes through the main thread's run loop.
+            let pid = i32::try_from(std::process::id()).expect("a pid_t");
+            // SAFETY: Foundation's methods with their signatures: the pid
+            // is a `pid_t` (`i32`), the event codes, keyword and enum are
+            // `u32` codes, `AEReturnID` is an `i16` (-1,
+            // kAutoGenerateReturnID), `AETransactionID` an `i32` (0,
+            // kAnyTransactionID), the options an `NSUInteger` (3,
+            // kAEWaitReply), the timeout in seconds, and the error
+            // out-pointer may be null. Apple events may be sent from any
+            // thread.
+            let reply: Option<Retained<AnyObject>> = unsafe {
+                let target: Retained<AnyObject> =
+                    msg_send![descriptor, descriptorWithProcessIdentifier: pid];
+                let event: Retained<AnyObject> = msg_send![
+                    descriptor,
+                    appleEventWithEventClass: code(b"aevt"),
+                    eventID: code(b"quit"),
+                    targetDescriptor: &*target,
+                    returnID: -1_i16,
+                    transactionID: 0_i32
+                ];
+                let reason: Retained<AnyObject> =
+                    msg_send![descriptor, descriptorWithEnumCode: code(b"logo")];
+                let _: () =
+                    msg_send![&*event, setParamDescriptor: &*reason, forKeyword: code(b"why?")];
+                msg_send![
+                    &*event,
+                    sendEventWithOptions: 3_usize,
+                    timeout: 5.0_f64,
+                    error: std::ptr::null_mut::<*mut AnyObject>()
+                ]
+            };
+            // SAFETY: the descriptor's method: a keyword (`u32`) in, a
+            // descriptor or nil out.
+            let error: Option<Retained<AnyObject>> = reply.as_ref().and_then(|reply| unsafe {
+                msg_send![&**reply, paramDescriptorForKeyword: code(b"errn")]
+            });
+            eprintln!(
+                "quit event replied: {}, with an error: {}",
+                reply.is_some(),
+                error.is_some()
+            );
+        });
     });
 }
 

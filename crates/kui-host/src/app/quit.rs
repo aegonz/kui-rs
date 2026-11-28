@@ -1,4 +1,4 @@
-//! The OS's requests to quit, sent to the app (A2).
+//! The OS's requests to quit, sent to the app.
 //!
 //! AppKit ends a process inside `-[NSApplication terminate:]`. The app
 //! menu's Quit (⌘Q) calls it, and so does AppKit's handler for the quit
@@ -29,7 +29,9 @@
 /// Routes the OS's quit requests to a callback while it lives.
 ///
 /// Made on the main thread ([`Self::install`]); dropping it, on the main
-/// thread, puts the menu items back and removes the event handler.
+/// thread, puts the menu items back on `terminate:` and removes the event
+/// handler, leaving the quit event with none: drop it when the run has
+/// ended and the process is about to exit.
 pub struct QuitRequests {
     #[cfg(target_os = "macos")]
     mac: mac::Installed,
@@ -42,20 +44,26 @@ impl std::fmt::Debug for QuitRequests {
 }
 
 impl QuitRequests {
-    /// Send the menu's Quit and the quit Apple Event to `on_quit`, which
-    /// runs on the main thread, once per request, and must not panic (it
-    /// runs inside an Objective-C method). Install it after the main menu
-    /// is made (winit makes it as the app finishes launching, before the
-    /// first `resumed`); an item added later keeps AppKit's `terminate:`.
-    /// `None` off the main thread and off macOS.
+    /// Send the menu's Quit and the quit Apple Event to `on_quit`, once per
+    /// request; a panic in it aborts the process (it runs inside an
+    /// Objective-C method). It may drop these requests.
+    ///
+    /// Install it once the app has finished launching: AppKit sets its own
+    /// quit-event handler then, over any set before, and winit makes its
+    /// menu; the first `resumed` comes after both. A menu item added later
+    /// keeps AppKit's `terminate:`.
+    ///
+    /// `None` off the main thread, off macOS, and while other requests are
+    /// installed: the menu and the quit event are the process's, so one
+    /// `QuitRequests` holds them at a time.
     #[cfg(target_os = "macos")]
-    pub fn install(on_quit: impl Fn() + 'static) -> Option<Self> {
+    pub fn install(on_quit: impl Fn() + Send + Sync + 'static) -> Option<Self> {
         mac::Installed::new(Box::new(on_quit)).map(|mac| Self { mac })
     }
 
     /// Off macOS the OS sends no such requests here.
     #[cfg(not(target_os = "macos"))]
-    pub fn install(on_quit: impl Fn() + 'static) -> Option<Self> {
+    pub fn install(on_quit: impl Fn() + Send + Sync + 'static) -> Option<Self> {
         let _ = on_quit;
         None
     }
@@ -73,9 +81,14 @@ impl QuitRequests {
 
 #[cfg(target_os = "macos")]
 mod mac {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use objc2_06::rc::Retained;
     use objc2_06::runtime::{AnyObject, NSObjectProtocol, Sel};
-    use objc2_06::{AnyThread, DefinedClass, MainThreadMarker, define_class, msg_send, sel};
+    use objc2_06::{
+        AnyThread, DefinedClass, MainThreadMarker, Message, define_class, msg_send, sel,
+    };
     use objc2_app_kit_03::{NSApplication, NSMenu, NSMenuItem};
     use objc2_foundation_03::{NSAppleEventManager, NSObject};
 
@@ -84,15 +97,22 @@ mod mac {
     /// `kAEQuitApplication`, `'quit'`.
     pub(super) const QUIT_APPLICATION: u32 = u32::from_be_bytes(*b"quit");
 
-    /// What the target calls.
+    /// Whether an [`Installed`] holds the menu and the quit event. Read
+    /// and written on the main thread only.
+    static LIVE: AtomicBool = AtomicBool::new(false);
+
+    /// What the target calls: `Send` and `Sync`, so a call or the target's
+    /// release on another thread (the manager can dispatch from any) is
+    /// sound.
     pub(super) struct Ivars {
-        on_quit: Box<dyn Fn()>,
+        on_quit: Box<dyn Fn() + Send + Sync>,
     }
 
     define_class!(
         // SAFETY: NSObject has no subclassing requirements. The target's
         // two methods take objects they do not keep and only call its
-        // callback; its ivars are dropped with it.
+        // callback, keeping the target alive while it runs; its ivars are
+        // dropped with it.
         #[unsafe(super(NSObject))]
         #[name = "KuiQuitTarget"]
         #[ivars = Ivars]
@@ -104,24 +124,40 @@ mod mac {
             /// The menu's Quit.
             #[unsafe(method(kuiQuit:))]
             fn menu_quit(&self, _sender: Option<&AnyObject>) {
-                (self.ivars().on_quit)();
+                self.call_back();
             }
 
             /// The quit Apple Event. The reply is left as it is: no error.
             #[unsafe(method(handleQuitEvent:withReplyEvent:))]
             fn quit_event(&self, _event: Option<&AnyObject>, _reply: Option<&AnyObject>) {
-                (self.ivars().on_quit)();
+                self.call_back();
             }
         }
     );
 
     impl QuitTarget {
+        /// Call the callback. A panic in it aborts the process: unwinding
+        /// on through AppKit's and winit's frames, which the method's
+        /// `C-unwind` ABI would allow, leaves them half run.
+        ///
+        /// The target is retained until the autorelease pool around the
+        /// event drains: the callback may drop the requests that hold the
+        /// target's only strong reference (the menu and the manager keep it
+        /// unretained), and the target's ivars hold the running callback.
+        fn call_back(&self) {
+            let _ = Retained::autorelease_ptr(self.retain());
+            let on_quit = &self.ivars().on_quit;
+            if catch_unwind(AssertUnwindSafe(on_quit)).is_err() {
+                std::process::abort();
+            }
+        }
+
         /// The menu items' action.
         pub(super) fn menu_action() -> Sel {
             sel!(kuiQuit:)
         }
 
-        pub(super) fn new(on_quit: Box<dyn Fn()>) -> Retained<Self> {
+        pub(super) fn new(on_quit: Box<dyn Fn() + Send + Sync>) -> Retained<Self> {
             let this = Self::alloc().set_ivars(Ivars { on_quit });
             // SAFETY: NSObject's initializer on a fresh allocation.
             unsafe { msg_send![super(this), init] }
@@ -188,11 +224,16 @@ mod mac {
         }
     }
 
-    /// Put back the items [`retarget`] pointed at a target: `terminate:` on
-    /// the responder chain. An item whose action changed since is left.
-    pub(super) fn restore(items: &[Retained<NSMenuItem>]) {
+    /// Put back the items [`retarget`] pointed at `target`: `terminate:` on
+    /// the responder chain. An item whose action or target changed since is
+    /// left.
+    pub(super) fn restore(items: &[Retained<NSMenuItem>], target: &QuitTarget) {
+        let ours: &AnyObject = target;
         for item in items {
-            if item.action() == Some(QuitTarget::menu_action()) {
+            let aimed = item
+                .target()
+                .is_some_and(|aimed| std::ptr::eq(Retained::as_ptr(&aimed), ours));
+            if aimed && item.action() == Some(QuitTarget::menu_action()) {
                 // SAFETY: a nil target sends the action up the responder
                 // chain, to the application, which implements `terminate:`.
                 unsafe {
@@ -207,15 +248,18 @@ mod mac {
     /// after `Drop::drop` has put the items back and removed the handler,
     /// so neither the menu nor the manager is ever left pointing at it.
     pub(super) struct Installed {
-        /// Held only to keep it alive: the items and the manager keep it
-        /// unretained.
-        _target: Retained<QuitTarget>,
+        /// The items and the manager keep it unretained: this is its strong
+        /// reference.
+        target: Retained<QuitTarget>,
         pub(super) items: Vec<Retained<NSMenuItem>>,
     }
 
     impl Installed {
-        pub(super) fn new(on_quit: Box<dyn Fn()>) -> Option<Self> {
+        pub(super) fn new(on_quit: Box<dyn Fn() + Send + Sync>) -> Option<Self> {
             let mtm = MainThreadMarker::new()?;
+            if LIVE.swap(true, Ordering::Relaxed) {
+                return None;
+            }
             let target = QuitTarget::new(on_quit);
             // At most a handful of items (winit's menu has one): one
             // allocation, at install.
@@ -224,17 +268,15 @@ mod mac {
                 retarget(&menu, &target, &mut items);
             }
             target.register();
-            Some(Self {
-                _target: target,
-                items,
-            })
+            Some(Self { target, items })
         }
     }
 
     impl Drop for Installed {
         fn drop(&mut self) {
-            restore(&self.items);
+            restore(&self.items, &self.target);
             QuitTarget::unregister();
+            LIVE.store(false, Ordering::Relaxed);
         }
     }
 }
@@ -244,9 +286,11 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use objc2_06::rc::autoreleasepool;
     use objc2_06::runtime::{AnyObject, NSObjectProtocol};
     use objc2_06::{msg_send, sel};
 
+    use super::QuitRequests;
     use super::mac::{CORE_EVENT_CLASS, QUIT_APPLICATION, QuitTarget};
 
     /// A target counting its callbacks.
@@ -259,7 +303,7 @@ mod tests {
         (target, calls)
     }
 
-    /// A2: the menu's Quit and the quit Apple Event each call the callback
+    /// The menu's Quit and the quit Apple Event each call the callback
     /// once, through the selectors the menu and the manager send.
     #[test]
     fn the_menu_s_quit_and_the_quit_event_each_call_back_once() {
@@ -268,21 +312,36 @@ mod tests {
         assert!(target.respondsToSelector(sel!(handleQuitEvent:withReplyEvent:)));
         // The control: the target answers nothing else of AppKit's.
         assert!(!target.respondsToSelector(sel!(terminate:)));
-        // SAFETY: both are the target's own methods, sent with their
-        // signatures: an object (nil here) for the sender, and two
-        // descriptors (nil here) for the event and its reply.
-        unsafe {
-            let _: () = msg_send![&*target, kuiQuit: None::<&AnyObject>];
-        }
-        assert_eq!(calls.load(Ordering::Relaxed), 1, "the menu's Quit");
-        unsafe {
-            let _: () = msg_send![
-                &*target,
-                handleQuitEvent: None::<&AnyObject>,
-                withReplyEvent: None::<&AnyObject>
-            ];
-        }
-        assert_eq!(calls.load(Ordering::Relaxed), 2, "the quit event");
+        // A pool, as AppKit has around each event: each call keeps the
+        // target until it drains.
+        autoreleasepool(|_| {
+            // SAFETY: both are the target's own methods, sent with their
+            // signatures: an object (nil here) for the sender, and two
+            // descriptors (nil here) for the event and its reply.
+            unsafe {
+                let _: () = msg_send![&*target, kuiQuit: None::<&AnyObject>];
+            }
+            assert_eq!(calls.load(Ordering::Relaxed), 1, "the menu's Quit");
+            unsafe {
+                let _: () = msg_send![
+                    &*target,
+                    handleQuitEvent: None::<&AnyObject>,
+                    withReplyEvent: None::<&AnyObject>
+                ];
+            }
+            assert_eq!(calls.load(Ordering::Relaxed), 2, "the quit event");
+        });
+        drop(target);
+        assert_eq!(Arc::strong_count(&calls), 1, "the target was freed");
+    }
+
+    /// Off the main thread there is no menu to take: no requests. (A
+    /// thread of its own: libtest runs a test on the main thread when it
+    /// runs one at a time.)
+    #[test]
+    fn requests_are_installed_on_the_main_thread_only() {
+        let off_main = std::thread::spawn(|| QuitRequests::install(|| {}).is_none());
+        assert!(off_main.join().expect("the thread ran"));
     }
 
     /// The event codes are AppKit's four-character codes, big-endian.
