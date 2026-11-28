@@ -132,7 +132,9 @@ pub struct TextEntry {
 impl TextEntry {
     /// Not numbered yet: the main thread numbers it as it sends it, as an
     /// input that is part of no composition. One that reaches the UI side
-    /// unnumbered is dropped.
+    /// unnumbered is the host's bug: a debug build stops at it, and a
+    /// release build drops it, as ended by the first barrier, 0
+    /// ([`Self::ended_by`]).
     pub const UNNUMBERED: Self = Self {
         seq: 0,
         comp_start: 0,
