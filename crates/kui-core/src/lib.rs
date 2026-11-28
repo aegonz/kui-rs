@@ -18,7 +18,9 @@
 //!   grid, and its containers;
 //! - [`input`]: the input vocabulary and the queue that coalesces it
 //!   until the phases dispatch it (S9a);
-//! - [`paint`]: paint to records: the store, the cutoff and publish (S7).
+//! - [`paint`]: paint to records: the store, the cutoff and publish (S7);
+//! - [`remote`]: one request's state as plain data, which a view reads and
+//!   kui-tokio's calls drive (K1r).
 
 // On here though the workspace allows it (ADR-056 F-431): a value a caller
 // builds and drops by mistake is a compile error, not a silent no-op.
@@ -46,6 +48,7 @@ pub mod numeric;
 pub mod paint;
 #[cfg(not(all(test, loom)))]
 pub mod phase;
+pub mod remote;
 pub mod slots;
 pub mod visits;
 
