@@ -213,13 +213,17 @@ fastest frame repeat exactly or nearly so.
 **The other shape.** The council proposed dropping transitions whose
 `from == to` before `pending.is_empty()` in
 `prepare_surface_texture_for_present` (closed PR #10689's change). It was
-measured beside this one. It also allocates nothing at the present and
-commits one buffer, but every present still takes the device's submission
-lock, claims a submission number it never submits, and takes the device
-tracker's and the pending writes' locks. Its fastest frame is 1.50 µs, its
-median and p90 9.2 / 17.9 µs unpaced and 19.2 / 43.4 µs paced. This shape
-is as fast or faster, handles the `write_texture`-only present, and is the
-one upstream is reviewing.
+measured beside this one. It also allocates nothing at the present, and
+with either shape a frame commits 5 Metal command buffers instead of 6, one
+of them at the present. But every present of the other shape still runs
+`prepare_surface_texture_for_present`: it takes the snatch lock to read,
+takes `command_indices` and claims a submission number it never submits,
+and takes the device tracker's lock. Both shapes read the drawable's
+initialisation status and take the pending writes' lock once a present, and
+both take `command_indices` once for the hal present call. The other
+shape's fastest frame is 1.50 µs, its median and p90 9.2 / 17.9 µs
+unpaced and 19.2 / 43.4 µs paced. This shape is as fast or faster, handles
+the `write_texture`-only present, and is the one upstream is reviewing.
 
 **Rules it relies on.**
 - A submit that uses a drawable leaves it in PRESENT in the device tracker
