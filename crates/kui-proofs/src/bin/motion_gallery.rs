@@ -34,8 +34,11 @@
 //!   time, the `N` that reached the glass more whole refreshes after the
 //!   refresh their build planned (`initial_link_target`, before any replan)
 //!   than the floor, the fewest seen so far on the display. A paced frame
-//!   lands floor·T after its target (floor 2 on a 120 Hz panel, F-449), so
-//!   this is the pacer's own judgment (its rule 4), as `f165_read` reads it.
+//!   lands floor·T after its target (floor 2 on a 120 Hz panel, F-449).
+//!   `f165_read` judges a frame the same way, against the pacer's floor
+//!   (its rule 4), which is the fewest over the last second and can rise;
+//!   this one only falls, until another period (a display move) starts it
+//!   again.
 //! - `max produce->present`: the longest `ProduceStart -> PresentCalled`.
 //! - `no-visit`: animation frames that visited no node, with no input and
 //!   no geometry change: an ambient's steps, but also a cue effect's
