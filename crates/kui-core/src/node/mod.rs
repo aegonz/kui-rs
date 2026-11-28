@@ -173,7 +173,8 @@ impl NodeFlags {
     pub const FOCUSABLE: Self = Self(1);
     /// The node handles key events that bubble through it from the
     /// focused node, and hears each key first while it holds the pointer's
-    /// capture.
+    /// capture. A captor acts on a fresh press: it also hears the repeats
+    /// and the release of a key pressed before it took the pointer.
     pub const KEYS: Self = Self(1 << 1);
     /// The node is in the overlay band: its Paint and Props demand is the
     /// overlay class, and its segment draws in [`kui_records::Layer::Overlay`].
