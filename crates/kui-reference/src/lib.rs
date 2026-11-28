@@ -44,14 +44,16 @@ pub const INITIAL_SUBMITTED: &str = "No submissions yet";
 pub struct AppStyles {
     /// Section and screen heading (18 pt bold, single line).
     pub heading: StyleId,
-    /// Primary control, list row, and text-field body style (14 pt, one
-    /// line that is never cut, [`TextOverflow::Visible`], as a
-    /// [`TextField`] needs: it scrolls its line).
+    /// Primary control and list row style (14 pt, single line).
     pub body: StyleId,
     /// Prominent live counter readout (16 pt bold, single line).
     pub value: StyleId,
     /// Panel captions and form labels (12 pt, single line).
     pub caption: StyleId,
+    /// The text fields' style: [`Self::body`]'s size on one line that is
+    /// never cut, [`TextOverflow::Visible`], as a [`TextField`] needs (it
+    /// scrolls its line).
+    pub field: StyleId,
 }
 
 impl AppStyles {
@@ -61,19 +63,19 @@ impl AppStyles {
         body: App::style_id(1),
         value: App::style_id(2),
         caption: App::style_id(3),
+        field: App::style_id(4),
     };
 
     /// The styles [`app`] declares, in the order of [`Self::IDS`].
     #[must_use]
-    pub fn styles() -> [TextStyle; 4] {
+    pub fn styles() -> [TextStyle; 5] {
+        let body = TextStyle::default().font_size(14.0).max_lines(1);
         [
             TextStyle::default().font_size(18.0).bold().max_lines(1),
-            TextStyle::default()
-                .font_size(14.0)
-                .max_lines(1)
-                .overflow(TextOverflow::Visible),
+            body,
             TextStyle::default().font_size(16.0).bold().max_lines(1),
             TextStyle::default().font_size(12.0).max_lines(1),
+            body.overflow(TextOverflow::Visible),
         ]
     }
 }
@@ -302,14 +304,14 @@ impl Component for FormPanel {
                     ui.grid(GridLayout::new(&FORM_COLUMNS).gap(10.0), |ui| {
                         ui.add(Label::text("Symbol", styles.caption).ink(Token::Muted));
                         ui.add(
-                            TextField::of(AppState::symbol(self.app), styles.body)
+                            TextField::of(AppState::symbol(self.app), styles.field)
                                 .placeholder("AAPL")
                                 .width(220.0)
                                 .on_submit(on_submit),
                         );
                         ui.add(Label::text("Note", styles.caption).ink(Token::Muted));
                         ui.add(
-                            TextField::of(AppState::note(self.app), styles.body)
+                            TextField::of(AppState::note(self.app), styles.field)
                                 .placeholder("Limit order")
                                 .width(220.0)
                                 .on_submit(on_submit),
