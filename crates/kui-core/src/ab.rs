@@ -697,8 +697,12 @@ impl TextLoad {
     /// timing check's `core/layout_text_resize_cut_jump_1k`. Each frame
     /// lands on a width not seen before (397 is odd, so all 1,024 widths
     /// come round before one repeats), far from the last, so each frame
-    /// cuts every note again whatever a cut shape could serve: what a cut
-    /// costs when it misses. A constructor, like [`Self::resize_cut`].
+    /// cuts every note again: what a cut costs when it misses. It misses
+    /// because a node is served only its last shape, 397 or 627 pixels
+    /// away, and the cache's lookup takes the exact width; widths 49
+    /// frames apart are 3 pixels apart (49 × 397 is 1,021 modulo 1,024),
+    /// so a lookup that served a cut held at a nearby width would hit
+    /// here. A constructor, like [`Self::resize_cut`].
     ///
     /// # Panics
     ///
