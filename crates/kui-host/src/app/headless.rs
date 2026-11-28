@@ -68,6 +68,7 @@ use kui_frame::link_thread::LinkControl;
 use kui_frame::{Clock, LinkSink, LinkTick, ManualClock, PaceDisplay, RefreshKind, SlotOutcome};
 use parking_lot::Mutex;
 
+use super::pace_wait::flush_room;
 use super::stub_core::StubCore;
 use super::wake::{WakeReason, WakeSlot};
 use super::window_loop::{Iteration, Present, UiCore, WindowLoop, WindowLoopParts};
@@ -643,6 +644,13 @@ impl GpuEnds {
     ) -> (Instant, GpuCostSample, Option<FrameGpuCost>) {
         let now = match call_at {
             Some(call) if call > submitted => {
+                // The surface's hold wakes the thread's held wakes when it
+                // has room (`PaceWait::until`); so does this one, before its
+                // clock moves to the call.
+                if kui_types::wake_defer::enabled() {
+                    let left = call - submitted;
+                    kui_types::wake_defer::flush_if(|held| flush_room(left, held));
+                }
                 clock.set(call);
                 call
             }
@@ -806,10 +814,15 @@ impl Present for HeadlessSurface {
 
 #[cfg(test)]
 mod tests {
-    use kui_frame::timings::instant_from_stamp_ns;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Wake, Waker};
+
+    use kui_frame::timings::{FrameTimings, instant_from_stamp_ns};
     use kui_frame::{ControlFlow, Landing};
+    use kui_types::wake_defer;
 
     use super::*;
+    use crate::app::window_loop::{BuildOutcome, FrameContext};
 
     const PERIOD: Duration = Duration::from_micros(8_333);
 
@@ -1359,5 +1372,276 @@ mod tests {
         });
         headless.run_refresh();
         assert_eq!(headless.max_drawable_px(), Some((5120, 2880)));
+    }
+
+    // Held wakes (F-497): what the loop holds, and where it wakes it. Each
+    // test runs on its own thread, so this thread's counts are its own;
+    // `wake_defer::enable` is process-wide and sticky, which only opens the
+    // loop's scopes in the other tests here (none of them wakes a task).
+
+    /// A waker that counts its wakes.
+    struct Count(AtomicUsize);
+
+    impl Wake for Count {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn counter() -> (Arc<Count>, Waker) {
+        let count = Arc::new(Count(AtomicUsize::new(0)));
+        (Arc::clone(&count), Waker::from(count))
+    }
+
+    /// Where [`WakingCore`] sends: each a wake of its one waker through the
+    /// thread's deferral, as a send to a parked task makes.
+    #[derive(Clone, Copy, Debug, Default)]
+    struct Sends {
+        event: bool,
+        build: bool,
+        next_wake: bool,
+        /// The build unwinds after its send.
+        unwind: bool,
+    }
+
+    /// A stub whose app code sends where [`Sends`] says. `seen` holds each
+    /// send and each present call: where, the wakes held on the thread
+    /// after it, and the wakes made by then.
+    struct WakingCore {
+        inner: StubCore,
+        count: Arc<Count>,
+        waker: Waker,
+        sends: Sends,
+        seen: Vec<(&'static str, usize, usize)>,
+    }
+
+    impl WakingCore {
+        fn new() -> Self {
+            let (count, waker) = counter();
+            Self {
+                inner: StubCore::new(),
+                count,
+                waker,
+                sends: Sends::default(),
+                seen: Vec::new(),
+            }
+        }
+
+        fn woken(&self) -> usize {
+            self.count.0.load(Ordering::Relaxed)
+        }
+
+        fn note(&mut self, at: &'static str) {
+            let held = wake_defer::counts().held;
+            self.seen.push((at, held, self.woken()));
+        }
+
+        fn send(&mut self, at: &'static str) {
+            wake_defer::wake(self.waker.clone());
+            self.note(at);
+        }
+    }
+
+    impl UiCore<()> for WakingCore {
+        fn event(&mut self, event: &WindowEvent, now: Instant) -> bool {
+            if self.sends.event {
+                self.send("event");
+            }
+            UiCore::<()>::event(&mut self.inner, event, now)
+        }
+
+        fn next_wake(&mut self, now: Instant) -> ControlFlow {
+            if self.sends.next_wake {
+                self.send("next_wake");
+            }
+            UiCore::<()>::next_wake(&mut self.inner, now)
+        }
+
+        fn build(&mut self, frame: &FrameContext) -> BuildOutcome {
+            if self.sends.build {
+                self.send("build");
+            }
+            assert!(!self.sends.unwind, "a build that unwinds");
+            UiCore::<()>::build(&mut self.inner, frame)
+        }
+
+        fn encode(&mut self, target: &mut ()) {
+            UiCore::<()>::encode(&mut self.inner, target);
+        }
+
+        fn presented_call(&mut self, record: &FrameTimings) {
+            self.note("presented_call");
+            UiCore::<()>::presented_call(&mut self.inner, record);
+        }
+    }
+
+    /// An unpaced loop on a [`WakingCore`], with deferral on, its first
+    /// frame presented and its link stopped; the core then sends where
+    /// `sends` says.
+    fn waking_loop(sends: Sends) -> HeadlessLoop<WakingCore> {
+        wake_defer::enable();
+        let mut headless = HeadlessLoop::with_core(PERIOD, |_| WakingCore::new());
+        for _ in 0..8 {
+            headless.next_refresh();
+            headless.refresh();
+        }
+        assert_eq!(
+            headless.core().inner.presented_calls(),
+            1,
+            "the first frame"
+        );
+        let core = headless.core_mut();
+        core.sends = sends;
+        core.seen.clear();
+        headless
+    }
+
+    /// An idle tick runs no app code, so it opens no scope (and touches no
+    /// thread-local); an iteration that takes input opens one.
+    #[test]
+    fn an_idle_tick_opens_no_scope() {
+        let mut headless = waking_loop(Sends::default());
+        let before = wake_defer::counts().scopes;
+        for _ in 0..16 {
+            headless.next_refresh();
+            headless.refresh();
+        }
+        assert_eq!(headless.core().inner.built(), 1, "nothing was built");
+        assert_eq!(wake_defer::counts().scopes, before, "16 idle ticks");
+        headless.next_refresh();
+        headless.pointer_move(1.0, 0.0);
+        headless.refresh();
+        assert_eq!(headless.core().inner.built(), 2);
+        assert!(wake_defer::counts().scopes > before, "a frame opens one");
+    }
+
+    /// A build's send is held through the frame and woken once its present
+    /// call returns, before the frame's bookkeeping (an unpaced frame has no
+    /// hold); an event handler's send is held until its iteration ends.
+    #[test]
+    fn a_frames_held_wake_goes_out_when_its_present_call_returns() {
+        let mut headless = waking_loop(Sends {
+            build: true,
+            ..Sends::default()
+        });
+        let before = wake_defer::counts();
+        headless.next_refresh();
+        headless.pointer_move(1.0, 0.0);
+        headless.refresh();
+        assert_eq!(
+            headless.core().seen,
+            [("build", 1, 0), ("presented_call", 0, 1)],
+            "held in the build, woken by the present call's return"
+        );
+        let after = wake_defer::counts();
+        assert_eq!(after.deferred - before.deferred, 1);
+        assert_eq!(after.flushed_in_hold, before.flushed_in_hold, "no hold");
+        assert_eq!((after.held, after.overflowed), (0, 0));
+
+        let core = headless.core_mut();
+        core.sends = Sends {
+            event: true,
+            ..Sends::default()
+        };
+        core.seen.clear();
+        headless.next_refresh();
+        headless.pointer_move(2.0, 0.0);
+        headless.refresh();
+        let core = headless.core();
+        assert_eq!(core.seen[0], ("event", 1, 1), "held in the handler");
+        assert_eq!(core.woken(), 2, "woken by the iteration's end");
+        assert_eq!(wake_defer::counts().held, 0);
+    }
+
+    /// The paced surface's hold wakes what the thread holds when it has
+    /// room for it ([`flush_room`]), before its clock moves to the call,
+    /// and leaves it held when it has not.
+    #[test]
+    fn the_paced_surfaces_hold_wakes_what_is_held_when_it_has_room() {
+        wake_defer::enable();
+        let headless = HeadlessLoop::paced(PERIOD, GPU);
+        let mut surface = HeadlessSurface {
+            clock: Arc::clone(&headless.clock),
+            origin: headless.now(),
+            period: PERIOD,
+            next_drawable: 1,
+            readings: [None; READINGS],
+            gpu: Some(Box::new(GpuEnds::new(GPU))),
+        };
+        let (count, waker) = counter();
+        let open = wake_defer::scope();
+        wake_defer::wake(waker);
+        let before = wake_defer::counts();
+        // 0.5 ms: under the spin and the room.
+        let near = headless.now() + Duration::from_micros(500);
+        surface
+            .present(Some(1), Some(near), |()| {})
+            .expect("presented");
+        assert_eq!(count.0.load(Ordering::Relaxed), 0, "no room: still held");
+        assert_eq!(wake_defer::counts().held, 1);
+        // Half a refresh: room.
+        let call = headless.now() + PERIOD / 2;
+        let held = surface
+            .present(Some(2), Some(call), |()| {})
+            .expect("presented");
+        assert_eq!(held.present_called, call);
+        assert_eq!(count.0.load(Ordering::Relaxed), 1, "woken in the hold");
+        let after = wake_defer::counts();
+        assert_eq!(after.held, 0);
+        assert_eq!(after.flushed_in_hold, before.flushed_in_hold + 1);
+        drop(open);
+        assert_eq!(count.0.load(Ordering::Relaxed), 1, "and only once");
+    }
+
+    /// An iteration that unwinds still wakes what it held (the scope's drop
+    /// runs on the unwind) and leaves no scope open on the thread.
+    #[test]
+    fn an_iteration_that_unwinds_wakes_what_it_held_and_leaves_no_scope_open() {
+        let mut headless = waking_loop(Sends {
+            build: true,
+            unwind: true,
+            ..Sends::default()
+        });
+        headless.next_refresh();
+        headless.pointer_move(1.0, 0.0);
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            headless.refresh();
+        }));
+        assert!(unwound.is_err(), "the build unwound");
+        assert_eq!(headless.core().seen, [("build", 1, 0)]);
+        assert_eq!(headless.core().woken(), 1, "woken on the unwind");
+        assert_eq!(wake_defer::counts().held, 0);
+        let (count, waker) = counter();
+        wake_defer::wake(waker);
+        assert_eq!(count.0.load(Ordering::Relaxed), 1, "no scope is open");
+    }
+
+    /// The core's wake check runs app code outside the scope (an idle tick
+    /// opens none): a send there wakes at once, and on a thread marked
+    /// `FramePath::Ui` it is counted, so a test or the probe can find any.
+    #[test]
+    fn a_send_in_the_wake_check_wakes_at_once_and_is_counted_on_a_ui_thread() {
+        let _ui = kui_types::FramePath::Ui.enter();
+        let mut headless = waking_loop(Sends {
+            next_wake: true,
+            ..Sends::default()
+        });
+        let before = wake_defer::counts();
+        headless.next_refresh();
+        headless.refresh();
+        let core = headless.core();
+        assert!(!core.seen.is_empty(), "the wake check ran");
+        assert!(
+            core.seen
+                .iter()
+                .all(|&(at, held, _)| at == "next_wake" && held == 0),
+            "made at once: {:?}",
+            core.seen
+        );
+        let sends = core.seen.len();
+        assert_eq!(core.woken(), sends);
+        let after = wake_defer::counts();
+        assert_eq!(after.direct_on_ui - before.direct_on_ui, sends as u64);
+        assert_eq!(after.deferred, before.deferred);
     }
 }

@@ -25,8 +25,16 @@
 //! own conditions (its work group, a self-check, an off switch).
 //!
 //! Off macOS the sleeps are `std::thread::sleep`.
+//!
+//! **Held wakes (F-497).** The UI thread holds the task wakes its frame's
+//! sends made (`kui_types::wake_defer`). A wait with room for them wakes
+//! them first ([`flush_room`]), after its first clock read: the frame's
+//! readiness (`Waited::from`, the work estimate's end) leaves them out, and
+//! the time they take comes out of the sleep, before the present call.
 
 use std::time::{Duration, Instant};
+
+use kui_types::wake_defer;
 
 pub use kui_frame::PACE_MAX_SPIN;
 
@@ -45,10 +53,32 @@ const MAX_STRETCH: f64 = 4.0;
 /// fixed wake latency, not leeway in proportion to the sleep.
 pub const MIN_MEASURED_SLEEP: Duration = Duration::from_micros(500);
 
+/// The room a hold keeps for its held wakes, beyond the spin.
+///
+/// About ten times the worst single tokio wake read on a quiet machine
+/// (48.5 µs, K1's window `k1-wake/w-1`), so waking them cannot push the
+/// present call late.
+pub const FLUSH_ROOM: Duration = Duration::from_micros(500);
+
+/// The room each held wake adds to [`FLUSH_ROOM`]: a wake after the first
+/// finds a worker awake (8-producer p99 0.7 µs in that window).
+pub const FLUSH_ROOM_PER_WAKE: Duration = Duration::from_micros(10);
+
+/// Whether `left` of a hold has room to wake `held` held wakes first.
+///
+/// It has when more than [`PACE_MAX_SPIN`] plus [`FLUSH_ROOM`] plus
+/// [`FLUSH_ROOM_PER_WAKE`] a wake is left, so the call is still made on
+/// time. The headless surface's hold uses it too.
+#[must_use]
+pub fn flush_room(left: Duration, held: usize) -> bool {
+    let per = FLUSH_ROOM_PER_WAKE.saturating_mul(u32::try_from(held).unwrap_or(u32::MAX));
+    left > PACE_MAX_SPIN.saturating_add(FLUSH_ROOM).saturating_add(per)
+}
+
 /// What one [`PaceWait::until`] did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Waited {
-    /// When it started: its first clock read.
+    /// When it started: its first clock read, before it woke any held wake.
     pub from: Instant,
     /// How long after the deadline it returned.
     pub late: Duration,
@@ -56,6 +86,8 @@ pub struct Waited {
     pub spun: Duration,
     /// The sleeps it took.
     pub sleeps: u32,
+    /// Whether it woke held wakes before its sleep ([`flush_room`]).
+    pub flushed: bool,
 }
 
 /// A frame thread's precise wait. Owned by the thread that waits; it reads
@@ -84,8 +116,10 @@ impl PaceWait {
         }
     }
 
-    /// Return at `deadline`: sleep while more than [`PACE_MAX_SPIN`] is
-    /// left, then spin. A deadline already past returns at once.
+    /// Return at `deadline`: wake the thread's held wakes when there is room
+    /// for them ([`flush_room`]), then sleep while more than
+    /// [`PACE_MAX_SPIN`] is left, then spin. A deadline already past returns
+    /// at once.
     pub fn until(&mut self, deadline: Instant) -> Waited {
         let from = Instant::now();
         let mut waited = Waited {
@@ -93,8 +127,19 @@ impl PaceWait {
             late: Duration::ZERO,
             spun: Duration::ZERO,
             sleeps: 0,
+            flushed: false,
         };
         let mut now = from;
+        // One relaxed load when nothing defers; one thread-local access when
+        // nothing is held. A clock read only after a wake: the sleep below
+        // must start from the time the wakes took.
+        if wake_defer::enabled()
+            && let Some(left) = deadline.checked_duration_since(from)
+            && wake_defer::flush_if(|held| flush_room(left, held))
+        {
+            waited.flushed = true;
+            now = Instant::now();
+        }
         loop {
             let Some(left) = deadline
                 .checked_duration_since(now)
@@ -262,5 +307,68 @@ mod tests {
         let waited = wait.until(near);
         assert_eq!(waited.sleeps, 0);
         assert!(Instant::now() >= near);
+    }
+
+    /// The room grows by [`FLUSH_ROOM_PER_WAKE`] a held wake, past the spin
+    /// and [`FLUSH_ROOM`].
+    #[test]
+    fn the_room_for_held_wakes_grows_with_the_wakes() {
+        let base = PACE_MAX_SPIN + FLUSH_ROOM;
+        let tick = Duration::from_nanos(1);
+        assert!(!flush_room(base, 0));
+        assert!(flush_room(base + tick, 0));
+        assert!(!flush_room(base + FLUSH_ROOM_PER_WAKE * 8, 8));
+        assert!(flush_room(base + FLUSH_ROOM_PER_WAKE * 8 + tick, 8));
+        assert!(flush_room(Duration::MAX, usize::MAX), "it saturates");
+    }
+
+    /// A waker whose wake spins `spin` and notes when it started.
+    struct Slow {
+        spin: Duration,
+        at: std::sync::Mutex<Option<Instant>>,
+    }
+
+    impl std::task::Wake for Slow {
+        fn wake(self: std::sync::Arc<Self>) {
+            let start = Instant::now();
+            *self.at.lock().expect("the note") = Some(start);
+            while start.elapsed() < self.spin {
+                std::hint::spin_loop();
+            }
+        }
+    }
+
+    /// The shipped wait wakes the thread's held wakes after its first clock
+    /// read, so the frame's readiness (`Waited::from`) and its work estimate
+    /// leave them out, and only when it has room for them; the time they
+    /// take comes out of the sleep, and the call is still made at its
+    /// deadline.
+    #[test]
+    fn a_wait_with_room_wakes_what_is_held_after_its_first_clock_read() {
+        wake_defer::enable();
+        let slow = std::sync::Arc::new(Slow {
+            spin: Duration::from_millis(1),
+            at: std::sync::Mutex::new(None),
+        });
+        let woke = || *slow.at.lock().expect("the note");
+        let mut wait = PaceWait::new();
+        let open = wake_defer::scope();
+        wake_defer::wake(std::task::Waker::from(std::sync::Arc::clone(&slow)));
+        // 0.5 ms left: no room.
+        let waited = wait.until(Instant::now() + Duration::from_micros(500));
+        assert!(!waited.flushed);
+        assert_eq!((woke(), wake_defer::counts().held), (None, 1));
+        // 5 ms left: room.
+        let deadline = Instant::now() + Duration::from_millis(5);
+        let waited = wait.until(deadline);
+        assert!(Instant::now() >= deadline, "the call is not made early");
+        assert!(waited.flushed);
+        let woke = woke().expect("woken in the wait");
+        assert!(
+            waited.from <= woke,
+            "the readiness is read before the wake ({waited:?}, woke {woke:?})"
+        );
+        assert_eq!(wake_defer::counts().held, 0);
+        drop(open);
     }
 }

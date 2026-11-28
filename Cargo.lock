@@ -1337,11 +1337,13 @@ dependencies = [
  "kui-text",
  "kui-theme-rubber",
  "kui-theme-trough",
+ "kui-tokio",
  "kui-types",
  "kui-widgets",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
+ "tokio",
 ]
 
 [[package]]

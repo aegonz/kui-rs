@@ -34,6 +34,30 @@
 //! events that arrived meanwhile, and `SHUTDOWN` or a closed channel ends
 //! even a loop whose core asks for every slot.
 //!
+//! **Held wakes (F-497).** A task wake the core's app code makes (a send
+//! that finds its consumer parked) is held on this thread while the
+//! iteration's scope is open (`kui_types::wake_defer`), and woken off the
+//! frame. The UI thread never wakes a consumer inside a send, a reducer or a
+//! frame's work (`ProduceStart` to the frame's readiness); it makes the wake
+//! off the frame, inside the hold or after the present call. Held wakes go
+//! out:
+//! - inside the paced present's hold, when it has room for them
+//!   (`PaceWait::until`);
+//! - right after the present call returns;
+//! - when the scope ends with the iteration: before a park, on both early
+//!   ends, and on an unwind.
+//!
+//! The scope is a guard on `iterate`'s stack, passed down to the steps. It
+//! opens at the first step that runs app code: the event drain, a frame or
+//! an ingest. So an iteration with events pays for one whether or not its
+//! handlers sent, and an idle tick opens none. One region is left out: the
+//! core's own wake check (step 6), on an iteration with no events. The hover
+//! it re-checks there runs app handlers, and a wake they make is made at once
+//! (on a `FramePath::Ui` thread it is counted,
+//! `kui_types::wake_defer::Counts::direct_on_ui`). Wrapping the check would
+//! put a thread-local access on every idle tick. A handle made with
+//! `direct_wake` (kui-tokio) wakes at once wherever it sends.
+//!
 //! A frame: stamp `ProduceStart`; the core builds it; stamp `Published`;
 //! acquire the drawable (Fifo blocks here until the swapchain frees one)
 //! and stamp `Acquired`; the core encodes onto it; the surface finishes,
@@ -102,6 +126,7 @@ use kui_frame::{
     STAGE_COST_WINDOW, SchedulerConfig, SchedulerEvent, SlotOutcome, SortedWindow, StageCostJoin,
     SystemClock,
 };
+use kui_types::wake_defer;
 
 use super::rest_drawables::RestDrawables;
 use super::wake::{WakeReason, WakeSlot};
@@ -485,6 +510,29 @@ pub enum Iteration {
     End,
 }
 
+/// One iteration's scope for held wakes (module doc): opened by the first
+/// step that runs app code, closed (waking what it held) when the iteration
+/// drops it.
+#[derive(Debug, Default)]
+struct HeldWakes(Option<wake_defer::Scope>);
+
+impl HeldWakes {
+    /// Open the scope, unless it is open or nothing in the process defers
+    /// (one relaxed load).
+    fn open(&mut self) {
+        if self.0.is_none() && wake_defer::enabled() {
+            self.0 = Some(wake_defer::scope());
+        }
+    }
+
+    /// Wake what the scope holds now, keeping it open.
+    fn flush(&self) {
+        if let Some(scope) = &self.0 {
+            scope.flush();
+        }
+    }
+}
+
 /// A window's frame loop. See the module doc.
 pub struct WindowLoop<U, P = WindowSurface>
 where
@@ -703,8 +751,14 @@ where
         if channels.contains(WakeReason::SHUTDOWN) {
             return Iteration::End;
         }
-        if channels.contains(WakeReason::EVENT) && !self.drain_events(now) {
-            return Iteration::End;
+        // Dropped when the iteration returns, on every path: the wakes it
+        // held go out then (module doc).
+        let mut held = HeldWakes::default();
+        if channels.contains(WakeReason::EVENT) {
+            held.open();
+            if !self.drain_events(now) {
+                return Iteration::End;
+            }
         }
         self.settle_presented(now);
         self.observe_wake();
@@ -715,19 +769,20 @@ where
         self.scheduler.observe(SchedulerEvent::Registrations(flow));
         // A covered window's steps are the scheduler's alone: no pacer.
         let next = if self.paced() && !self.scheduler.activity().occluded {
-            self.paced_step(now)
+            self.paced_step(now, &mut held)
         } else {
-            self.slot_step(now)
+            self.slot_step(now, &mut held)
         };
         self.sync_link(now);
         next
     }
 
     /// Step 7 on the scheduler's slots.
-    fn slot_step(&mut self, now: Instant) -> Iteration {
+    fn slot_step(&mut self, now: Instant, held: &mut HeldWakes) -> Iteration {
         match self.scheduler.step(now) {
             Decision::Produce(produce) => {
-                self.produce(&produce, now, None);
+                held.open();
+                self.produce(&produce, now, None, held);
                 Iteration::Again
             }
             Decision::WaitUntil(at) => {
@@ -739,6 +794,7 @@ where
                 Iteration::Park
             }
             Decision::Ingest => {
+                held.open();
                 self.core.ingest(now);
                 Iteration::Again
             }
@@ -747,7 +803,7 @@ where
 
     /// Step 7 under the pacer: the frame the pending demand wants starts
     /// when the pacer says, aimed at its target refresh.
-    fn paced_step(&mut self, now: Instant) -> Iteration {
+    fn paced_step(&mut self, now: Instant, held: &mut HeldWakes) -> Iteration {
         let Some(due) = self.scheduler.paced_due(now) else {
             self.wait(None);
             return Iteration::Park;
@@ -782,7 +838,8 @@ where
                         reserve: Duration::from_nanos(start.reserve_ns.max(0).unsigned_abs()),
                     },
                 );
-                self.produce(&produce, now, Some(start));
+                held.open();
+                self.produce(&produce, now, Some(start), held);
                 Iteration::Again
             }
             PaceDecision::WaitUntil(ns) => {
@@ -797,7 +854,7 @@ where
                 Iteration::Again
             }
             // `paced` saw a display with a period.
-            PaceDecision::NoDisplay => self.slot_step(now),
+            PaceDecision::NoDisplay => self.slot_step(now, held),
         }
     }
 
@@ -1102,13 +1159,25 @@ where
     /// its failure goes back to the pacer. A background colour the build
     /// changed reaches the surface's layer after the present call, off the
     /// frame's path, whether the frame presented or not.
-    fn produce(&mut self, produce: &Produce, now: Instant, pace: Option<PaceStart>) {
-        self.produce_frame(produce, now, pace);
+    fn produce(
+        &mut self,
+        produce: &Produce,
+        now: Instant,
+        pace: Option<PaceStart>,
+        held: &HeldWakes,
+    ) {
+        self.produce_frame(produce, now, pace, held);
         self.sync_background();
     }
 
     /// [`Self::produce`]'s frame.
-    fn produce_frame(&mut self, produce: &Produce, now: Instant, pace: Option<PaceStart>) {
+    fn produce_frame(
+        &mut self,
+        produce: &Produce,
+        now: Instant,
+        pace: Option<PaceStart>,
+        held: &HeldWakes,
+    ) {
         let frame_id = self.next_frame_id;
         self.next_frame_id += 1;
         let mut info = produce.info;
@@ -1169,6 +1238,9 @@ where
                 return;
             }
         };
+        // The present call is made: what the hold did not wake goes out now,
+        // ahead of the frame's bookkeeping (no thread-local access).
+        held.flush();
         if let Some(index) = self.presenter.take_submission() {
             self.core.submitted(frame_id, index);
         }

@@ -285,6 +285,14 @@ pub type AfterBuildFn = Box<dyn FnMut(u64, Visits, bool) + Send>;
 #[cfg(feature = "metrics")]
 pub type AfterPresentFn = Box<dyn FnMut(u64, bool) + Send>;
 
+/// Callback run on the UI thread right after [`AfterPresentFn`] (`metrics`).
+///
+/// Its argument is the frame's records up to its present call: the stage
+/// stamps from `ProduceStart` to `PresentCalled`, the link slot and the
+/// target.
+#[cfg(feature = "metrics")]
+pub type FrameRecordFn = Box<dyn FnMut(&FrameTimings) + Send>;
+
 /// UI-thread callbacks invoked around [`CoreWindow`]'s frame build and present
 /// (`metrics`).
 ///
@@ -309,6 +317,9 @@ pub struct FrameProbe {
     /// hover re-testing finish), with the frame id and whether the pacer
     /// replanned the frame.
     pub presented: Option<AfterPresentFn>,
+    /// Optional callback run on the UI thread right after `presented`, with
+    /// the frame's records (a measurement's stage split).
+    pub timings: Option<FrameRecordFn>,
 }
 
 /// kui-core's cursor in winit's names.
@@ -1975,6 +1986,12 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
             let replanned = self.last_replanned_frame == Some(record.frame_id);
             presented(record.frame_id, replanned);
         }
+        #[cfg(feature = "metrics")]
+        if let Some(p) = &mut self.probe
+            && let Some(timings) = &mut p.timings
+        {
+            timings(record);
+        }
         #[cfg(not(feature = "metrics"))]
         let _ = record;
     }
@@ -2232,6 +2249,7 @@ mod tests {
                 hook_frame.store(frame_id, Ordering::Relaxed);
                 hook_replanned.store(replanned, Ordering::Relaxed);
             })),
+            timings: None,
         });
 
         let pace = PaceStart {

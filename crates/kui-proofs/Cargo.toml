@@ -27,8 +27,12 @@ kui-render.workspace = true
 kui-text.workspace = true
 kui-theme-rubber.workspace = true
 kui-theme-trough.workspace = true
+# The wake probe's outboxes and its app-owned runtime (F-497): an app's
+# requests, as the reference app makes them.
+kui-tokio.workspace = true
 kui-types.workspace = true
 kui-widgets.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2-06.workspace = true
@@ -44,4 +48,9 @@ test = true
 [[bin]]
 name = "motion_gallery"
 path = "src/bin/motion_gallery.rs"
+test = true
+
+[[bin]]
+name = "wake_probe"
+path = "src/bin/wake_probe.rs"
 test = true

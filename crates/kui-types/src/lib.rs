@@ -10,10 +10,12 @@
 //! vocabulary: an editing key's command and the UTF-16 ranges the host's
 //! text system counts in, the keys with a name ([`NamedKey`]), which key
 //! events and shortcuts share, and the menu bar's: the commands a menu
-//! sends and the bar an app declares ([`Menu`], [`check_bar`]). Layout
-//! policy is the core's (`kui-core`), not this crate's. It never depends on
-//! another KUI crate, winit or wgpu; kui-core's `tests/dependency_gate.rs`
-//! checks that and holds its direct dependencies to a reviewed list.
+//! sends and the bar an app declares ([`Menu`], [`check_bar`]). It also
+//! holds `wake_defer`, the UI thread's held task wakes (the host's loop and
+//! kui-tokio only; hidden from the docs). Layout policy is the core's
+//! (`kui-core`), not this crate's. It never depends on another KUI crate,
+//! winit or wgpu; kui-core's `tests/dependency_gate.rs` checks that and
+//! holds its direct dependencies to a reviewed list.
 
 mod color;
 mod frame_path;
@@ -24,6 +26,8 @@ mod menu;
 mod srgb8;
 mod subpixel;
 mod text_edit;
+#[doc(hidden)]
+pub mod wake_defer;
 
 pub use color::{Color, linear_to_srgb_u8, srgb_to_linear};
 pub use frame_path::{FramePath, FramePathScope};

@@ -172,9 +172,10 @@ impl<T> Ring<T> {
     }
 
     /// Send `payload` (an item in `Some`): claim, swap it into the slot,
-    /// publish, notify. On `Ok`, `payload` holds the slot's old payload (the
-    /// next spare); on a refusal it holds the item again.
-    fn send(&self, payload: &mut Option<T>) -> Result<(), Refusal> {
+    /// publish, notify (waking a parked consumer at once when `direct`). On
+    /// `Ok`, `payload` holds the slot's old payload (the next spare); on a
+    /// refusal it holds the item again.
+    fn send(&self, payload: &mut Option<T>, direct: bool) -> Result<(), Refusal> {
         let pos = self.claim()?;
         let slot = self.slot(pos);
         // SAFETY: the claim made this producer the slot's only party until
@@ -183,12 +184,12 @@ impl<T> Ring<T> {
         slot.value
             .with_mut(|value| unsafe { std::ptr::swap(value, payload) });
         let notice = if cfg!(loom_mutant = "wake_before_publish") {
-            let notice = self.wake.notify();
+            let notice = self.wake.notify(direct);
             slot.seq.store(pos + 1, PUBLISH);
             notice
         } else {
             slot.seq.store(pos + 1, PUBLISH);
-            self.wake.notify()
+            self.wake.notify(direct)
         };
         match notice {
             Notice::Open => Ok(()),
@@ -230,11 +231,14 @@ impl<T> Ring<T> {
 /// counted ([`Self::rejected`]). No lock, no allocation once payloads have
 /// reached their working size: a send is a load and a compare-and-swap of the
 /// tail word, a load and a release store of the slot's sequence, a swap of the
-/// payload, and one read-modify-write of the consumer's waker word (with a
-/// tokio wake when the consumer is parked, which takes the runtime's injection
-/// lock).
+/// payload, and one read-modify-write of the consumer's waker word. When the
+/// consumer is parked, the send also hands its waker to the UI thread's
+/// deferral, which wakes it off the frame. A handle made with
+/// [`Self::direct_wake`] wakes it at once instead.
 pub struct Queue<T> {
     ring: Arc<Ring<T>>,
+    /// This handle wakes a parked consumer at once ([`Self::direct_wake`]).
+    direct: bool,
     /// The payload the last send got back, filled by the next
     /// [`Self::try_send_with`]; after a refusal, the refused item.
     spare: Option<T>,
@@ -288,8 +292,10 @@ pub fn queue<T: Send>(capacity: usize) -> (Queue<T>, QueueRx<T>) {
         senders: AtomicUsize::new(1),
         rejected: AtomicU64::new(0),
     });
+    kui_types::wake_defer::enable();
     let tx = Queue {
         ring: Arc::clone(&ring),
+        direct: false,
         spare: None,
         refused: false,
     };
@@ -312,7 +318,7 @@ impl<T> Queue<T> {
     /// payload. [`Self::try_send_with`] reuses payloads instead.
     pub fn try_send(&mut self, item: T) -> Result<(), Rejected<T>> {
         let mut payload = Some(item);
-        match self.ring.send(&mut payload) {
+        match self.ring.send(&mut payload, self.direct) {
             Ok(()) => {
                 let older = std::mem::replace(&mut self.spare, payload);
                 self.refused = false;
@@ -359,13 +365,34 @@ impl<T> Queue<T> {
     }
 
     fn send_spare(&mut self, mut payload: Option<T>) -> Result<(), Rejected<()>> {
-        let result = self.ring.send(&mut payload);
+        let result = self.ring.send(&mut payload, self.direct);
         self.spare = payload;
         self.refused = result.is_err();
         result.map_err(|refusal| {
             self.ring.rejected.fetch_add(1, Ordering::Relaxed);
             refusal.with(())
         })
+    }
+
+    /// This handle's sends wake a parked consumer at once, inside the
+    /// sending frame, instead of off it. Use it for a user-initiated request
+    /// whose start is the latency that matters, such as an order or a cancel.
+    ///
+    /// The default is the deferral: on the UI thread, while the host's loop
+    /// is in a frame, the wake waits until the frame is out of the way. That
+    /// is inside the paced present's hold, or after the present call. It
+    /// keeps the wake out of the frame's work, but the consumer starts later
+    /// by the rest of that work (`kui_types::wake_defer`).
+    ///
+    /// A direct wake costs the frame that sends it one tokio wake: the
+    /// runtime's injection lock, plus an unpark when every worker sleeps. On a
+    /// quiet machine that read p99 3.5 to 5.3 µs and at most 48.5 µs (K1's
+    /// window `k1-wake/w-1`), and the frame pays it once per parked consumer.
+    /// Clones of this handle keep the choice.
+    #[must_use]
+    pub const fn direct_wake(mut self) -> Self {
+        self.direct = true;
+        self
     }
 
     /// The queue's capacity: the request rounded up to a power of two.
@@ -392,6 +419,7 @@ impl<T> Clone for Queue<T> {
         self.ring.senders.fetch_add(1, Ordering::Relaxed);
         Self {
             ring: Arc::clone(&self.ring),
+            direct: self.direct,
             spare: None,
             refused: false,
         }
@@ -403,7 +431,7 @@ impl<T> Drop for Queue<T> {
     /// once the queue is empty.
     fn drop(&mut self) {
         if self.ring.senders.fetch_sub(1, Ordering::AcqRel) == 1 {
-            let _ = self.ring.wake.notify();
+            let _ = self.ring.wake.notify(self.direct);
         }
     }
 }

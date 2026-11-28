@@ -71,10 +71,13 @@ impl<T> Slots<T> {
 /// A set overwrites a value the reader has not taken ([`Self::overwritten`]
 /// counts them). No lock and no allocation: [`Self::set_with`] fills the back
 /// slot in place, then one compare-and-swap of the index word and one
-/// read-modify-write of the reader's waker word (with a tokio wake when the
-/// reader is parked).
+/// read-modify-write of the reader's waker word. When the reader is parked,
+/// the set also hands its waker to the UI thread's deferral, which wakes it
+/// off the frame; [`Self::direct_wake`] wakes it at once instead.
 pub struct Newest<T> {
     shared: Arc<Slots<T>>,
+    /// This writer wakes a parked reader at once ([`Self::direct_wake`]).
+    direct: bool,
     back: u64,
     overwritten: u64,
     /// `Sync` only when `T` is (see `Slots`).
@@ -116,8 +119,10 @@ pub fn newest<T: Send>(initial: T) -> (Newest<T>, NewestRx<T>) {
         ],
         wake: WakeCell::new(),
     });
+    kui_types::wake_defer::enable();
     let writer = Newest {
         shared: Arc::clone(&shared),
+        direct: false,
         back: 2,
         overwritten: 0,
         _value: PhantomData,
@@ -204,8 +209,18 @@ impl<T> Newest<T> {
                 Err(now) => word = now,
             }
         }
-        let _ = self.shared.wake.notify();
+        let _ = self.shared.wake.notify(self.direct);
         true
+    }
+
+    /// This writer's sets wake a parked reader at once, inside the setting
+    /// frame, instead of off it: for a user-initiated request whose start is
+    /// the latency that matters. The cost and the default are as for
+    /// [`crate::outbox::Queue::direct_wake`].
+    #[must_use]
+    pub const fn direct_wake(mut self) -> Self {
+        self.direct = true;
+        self
     }
 
     /// Values set over one the reader had not taken.
@@ -225,7 +240,7 @@ impl<T> Drop for Newest<T> {
     /// value.
     fn drop(&mut self) {
         self.shared.index.fetch_or(GONE, Ordering::AcqRel);
-        let _ = self.shared.wake.notify();
+        let _ = self.shared.wake.notify(self.direct);
     }
 }
 

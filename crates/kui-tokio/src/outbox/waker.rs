@@ -39,7 +39,7 @@
 
 use std::task::Waker;
 
-use crate::sync::{AtomicUsize, Branch, Ordering, UnsafeCell, reach};
+use crate::sync::{AtomicUsize, Branch, Ordering, UnsafeCell, reach, wake};
 
 const REGISTERED: usize = 1;
 const NOTIFIED: usize = 1 << 1;
@@ -82,8 +82,9 @@ impl WakeCell {
 
     /// A producer's notice, after its publish. One unconditional
     /// read-modify-write when nobody waits; two and a wake when the consumer
-    /// is parked.
-    pub(crate) fn notify(&self) -> Notice {
+    /// is parked. The wake is made at once when `direct`, else through the
+    /// thread's deferral ([`crate::sync::wake`]).
+    pub(crate) fn notify(&self, direct: bool) -> Notice {
         // A mutant decides there is nobody to wake from a plain load, which
         // can read a value from before the consumer's arm.
         if cfg!(loom_mutant = "notify_by_load") {
@@ -112,7 +113,7 @@ impl WakeCell {
             self.release();
             reach(Branch::NotifyWoke);
             if let Some(waker) = waker {
-                waker.wake();
+                wake(waker, direct);
             }
         }
         Notice::Open
