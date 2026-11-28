@@ -35,7 +35,8 @@
 //! [`NodeFlags::FOCUSABLE`]; one that handles key events has
 //! [`NodeFlags::KEYS`]. A key goes to the focused node, then bubbles along
 //! [`NodeTable::ancestors`] to each node with [`NodeFlags::KEYS`] until one
-//! handles it; focus traversal visits the focusable nodes in tree order
+//! handles it (a `KEYS` node that holds the pointer's capture hears it
+//! first); focus traversal visits the focusable nodes in tree order
 //! ([`NodeTable::preorder`]). A focused node's id goes stale when it is
 //! unmounted, so whoever keeps the focus sees it. A node that takes
 //! pointer input has [`NodeFlags::POINTER`] (the hit rule is in
@@ -171,7 +172,8 @@ impl NodeFlags {
     /// The node can take keyboard focus; focus traversal stops on it.
     pub const FOCUSABLE: Self = Self(1);
     /// The node handles key events that bubble through it from the
-    /// focused node.
+    /// focused node, and hears each key first while it holds the pointer's
+    /// capture.
     pub const KEYS: Self = Self(1 << 1);
     /// The node is in the overlay band: its Paint and Props demand is the
     /// overlay class, and its segment draws in [`kui_records::Layer::Overlay`].

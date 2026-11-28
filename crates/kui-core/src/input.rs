@@ -605,8 +605,9 @@ pub enum Event<'a> {
     ///
     /// A node holding both when the window loses key focus hears it once.
     Cancel,
-    /// The node took key focus: keys come to it first. `by` is what moved
-    /// it there:
+    /// The node took key focus: keys come to it first, after a pointer
+    /// captor with [`crate::node::NodeFlags::KEYS`]. `by` is what moved it
+    /// there:
     /// - Tab moves it by [`FocusCause::Keyboard`], and a down (on the node
     ///   or below it) by [`FocusCause::Pointer`];
     /// - a handler's [`crate::phase::EventCx::focus`] takes the cause of
