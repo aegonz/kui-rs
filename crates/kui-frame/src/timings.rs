@@ -350,6 +350,65 @@ pub enum RenderOutcome {
     Identical,
 }
 
+/// The pacer's reading of a frame, as its record carries it
+/// ([`FrameTimings::pace`], F-451): what a readout judges the frame's
+/// lateness against.
+///
+/// A paced frame reaches the glass floor·T after its target, and the
+/// pacer counts it late only past its floor (`crate::pacing`, rule 4). A
+/// readout that took a floor from the records' own depths could not see
+/// every frame of a run land a refresh deeper than the pacer's floor; this
+/// carries the pacer's own. Three bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize)]
+pub enum PaceSample {
+    /// Not paced: the scheduler's slots (a display with no period, or a
+    /// loop built without the pacer). A readout judges it against floor 0.
+    #[default]
+    Unpaced,
+    /// Paced, with no reading of the pacer's: not yet presented, planned
+    /// before the pacer's grid had an anchor (a window's first frames, and
+    /// those after a display or rate change, `Pacer::on_reading`), a
+    /// reading the pacer gave up on, or one that came after the record left
+    /// the ring's amend scan. A readout does not judge it.
+    Unread,
+    /// The pacer's reading ([`crate::PaceReading`]), each count clamped to
+    /// `i8`.
+    Read {
+        /// Whole refreshes after its target the frame reached the glass
+        /// ([`crate::PaceReading::late`]). For a frame the pacer moved after
+        /// its build (rule 7), after the moved target: a readout that
+        /// judges from the target the build planned counts the move itself.
+        late: i8,
+        /// The pacer's floor after this reading
+        /// ([`crate::PaceReading::floor`]): the lowest glass − target, in
+        /// whole refreshes, over the last second.
+        floor: i8,
+    },
+}
+
+impl PaceSample {
+    /// The pacer's `reading`, each count clamped to `i8`.
+    pub fn read(reading: &crate::PaceReading) -> Self {
+        let clamp =
+            |count: i64| i8::try_from(count).unwrap_or(if count < 0 { i8::MIN } else { i8::MAX });
+        Self::Read {
+            late: clamp(reading.late),
+            floor: clamp(reading.floor),
+        }
+    }
+
+    /// The floor a readout judges the frame against: the pacer's after its
+    /// reading, 0 for an unpaced frame, `None` for an unread one (not
+    /// judged).
+    pub const fn judge_floor(self) -> Option<i8> {
+        match self {
+            Self::Unpaced => Some(0),
+            Self::Unread => None,
+            Self::Read { floor, .. } => Some(floor),
+        }
+    }
+}
+
 /// One frame's stage stamps, consumed input and outcome.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct FrameTimings {
@@ -405,6 +464,10 @@ pub struct FrameTimings {
     pub presented_ns: u64,
     /// Provenance of `presented_ns`.
     pub presented_source: PresentedSource,
+    /// The pacer's reading of the frame: [`PaceSample::Unread`] when a
+    /// paced frame's record is made, amended with its presented time when
+    /// the pacer reads it; [`PaceSample::Unpaced`] off the pacer.
+    pub pace: PaceSample,
     /// Terminal outcome.
     pub outcome: FrameOutcome,
     /// What the UI core's build drew into its retained target (`Full` and its
@@ -866,5 +929,44 @@ mod tests {
             size_of::<Option<RenderOutcome>>() <= 8,
             "Option<RenderOutcome> should stay compact on FrameTimings"
         );
+    }
+
+    /// F-451: a record carries the pacer's reading, each count clamped to
+    /// `i8`; a readout judges an unpaced frame against floor 0 and does not
+    /// judge an unread one.
+    #[test]
+    fn a_pace_sample_carries_the_pacers_reading_and_what_it_is_judged_against() {
+        let record = FrameTimings::new(3);
+        assert_eq!(record.pace, PaceSample::Unpaced, "off the pacer by default");
+        let reading = |late, floor| crate::PaceReading {
+            late,
+            floor,
+            landing: crate::Landing::Clean,
+            gpu_ns: None,
+            gpu_end_ns: None,
+        };
+        assert_eq!(
+            PaceSample::read(&reading(3, 2)),
+            PaceSample::Read { late: 3, floor: 2 }
+        );
+        assert_eq!(
+            PaceSample::read(&reading(-1, 0)),
+            PaceSample::Read { late: -1, floor: 0 }
+        );
+        assert_eq!(
+            PaceSample::read(&reading(1_000, -1_000)),
+            PaceSample::Read {
+                late: i8::MAX,
+                floor: i8::MIN
+            },
+            "clamped"
+        );
+        assert_eq!(PaceSample::Unpaced.judge_floor(), Some(0));
+        assert_eq!(PaceSample::Unread.judge_floor(), None);
+        assert_eq!(
+            PaceSample::Read { late: 4, floor: 2 }.judge_floor(),
+            Some(2)
+        );
+        assert!(size_of::<PaceSample>() <= 3, "three bytes on FrameTimings");
     }
 }
