@@ -118,6 +118,17 @@
 //! (about one a frame) one GPU prediction (a selection over at most 64
 //! integers and one over 8, on the stack); no lock, no allocation. Per rest on a display that wants three: two configures and
 //! one more clock read.
+//!
+//! A registration's present deadline (`ControlFlow::PresentAt`, F-446:
+//! the first frame on the glass at or after it, on the frames' sample
+//! clock) is solved by the pacer ([`Pacer::present_start`]) at every
+//! iteration while it is all the demand, with no write, before the rest
+//! check and the link see a frame due: the loop parks on the solved start
+//! with the link stopped, and the frame is decided for the deadline
+//! ([`Pacer::decide_for`]) once it starts. Its cost an iteration: two
+//! solves (the park's and the link's), each a plan with no write, at most
+//! drawables + floor glass solves to the after-idle edge and a step or
+//! two past it; no lock, no allocation, no clock read.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -130,7 +141,7 @@ pub use kui_frame::timings::{FullRenderReason, RenderOutcome};
 use kui_frame::{
     ActivityState, Clock, ControlFlow, Decision, FrameDemand, FrameScheduler, GpuTerm, JoinedCosts,
     LATCH_RESERVE, Lane, MIN_STAGE_COST_SAMPLES, PaceCounts, PaceDecision, PaceDisplay, PacePath,
-    PacePlan, PaceReading, PaceStart, PacedFrame, Pacer, Presented, Produce, RenderCost,
+    PacePlan, PaceReading, PaceStart, PacedDue, PacedFrame, Pacer, Presented, Produce, RenderCost,
     STAGE_COST_WINDOW, SchedulerConfig, SchedulerEvent, SlotOutcome, SortedWindow, StageCostJoin,
     SystemClock,
 };
@@ -156,7 +167,9 @@ pub trait UiCore<T = SurfaceFrame>: Send + 'static {
 
     /// When the core next needs a frame of its own accord (an animation, a
     /// timer): `Continue` for every slot, `WaitUntil(t)` for the first frame
-    /// at or after `t`, `Break` for none. Read on every iteration.
+    /// that starts at or after `t`, `PresentAt(t)` for the first frame on
+    /// the glass at or after `t` (on its sample clock: [`FrameContext`]),
+    /// both as `Either`, `Break` for none. Read on every iteration.
     fn next_wake(&mut self, now: Instant) -> ControlFlow {
         let _ = now;
         ControlFlow::Break
@@ -872,9 +885,11 @@ where
     }
 
     /// Step 7 under the pacer: the frame the pending demand wants starts
-    /// when the pacer says, aimed at its target refresh.
+    /// when the pacer says, aimed at its target refresh. A present deadline
+    /// is solved to its start first, with no write: the loop parks on it
+    /// before the rest check and the link see a frame due.
     fn paced_step(&mut self, now: Instant, held: &mut HeldWakes) -> Iteration {
-        let Some(due) = self.scheduler.paced_due(now) else {
+        let Some((due, present_ns)) = self.paced_start(now) else {
             self.wait(None);
             return Iteration::Park;
         };
@@ -895,7 +910,7 @@ where
         };
         let work = self.work.p95();
         let work_ns = u64::try_from(work.as_nanos()).unwrap_or(u64::MAX);
-        match self.pacer.decide(stamp_ns(now), work_ns) {
+        match self.pacer.decide_for(stamp_ns(now), work_ns, present_ns) {
             PaceDecision::Start(start) => {
                 let at = |ns| instant_from_stamp_ns(ns).unwrap_or(now);
                 let produce = self.scheduler.produce_paced(
@@ -925,6 +940,30 @@ where
             }
             // `paced` saw a display with a period.
             PaceDecision::NoDisplay => self.slot_step(now, held),
+        }
+    }
+
+    /// When the frame the pending demand wants starts on a paced loop, and
+    /// the present deadline the pacer decides it for (F-446): `now` for
+    /// immediate demand, a start deadline as it is, and a present deadline
+    /// as the pacer solves it ([`Pacer::present_start`]: no write),
+    /// unless a start deadline beside it comes first. `None` when nothing
+    /// is pending.
+    fn paced_start(&self, now: Instant) -> Option<(Instant, Option<u64>)> {
+        match self.scheduler.paced_due(now)? {
+            PacedDue::Start(at) => Some((at, None)),
+            PacedDue::Present { present, start } => {
+                let present_ns = stamp_ns(present);
+                let work_ns = u64::try_from(self.work.p95().as_nanos()).unwrap_or(u64::MAX);
+                let solved = self
+                    .pacer
+                    .present_start(stamp_ns(now), work_ns, present_ns)
+                    .map_or(now, |ns| instant_from_stamp_ns(ns).unwrap_or(now));
+                Some(match start {
+                    Some(start) if start <= solved => (start, None),
+                    _ => (solved, Some(present_ns)),
+                })
+            }
         }
     }
 
@@ -1627,7 +1666,7 @@ where
         let paced = self.paced();
         let want = if paced {
             !self.activity.occluded
-                && (self.scheduler.paced_due(now).is_some_and(|due| due <= now)
+                && (self.paced_start(now).is_some_and(|(due, _)| due <= now)
                     || self.presented.reading_due().is_some())
         } else {
             self.scheduler.wants_link()
@@ -3338,6 +3377,118 @@ mod tests {
             .expect("queued");
         rig.settle();
         assert!(!rig.link.lock().running);
+    }
+
+    /// The start the pacer solves for the present deadline `deadline` now
+    /// (F-446), with the loop's work estimate.
+    fn solved_start(rig: &Rig, deadline: Instant) -> Instant {
+        let now = stamp_ns(rig.clock.now());
+        let work = u64::try_from(rig.window_loop.work.p95().as_nanos()).expect("work");
+        at(rig
+            .window_loop
+            .pacer
+            .present_start(now, work, stamp_ns(deadline))
+            .expect("a start"))
+    }
+
+    /// The DELL's loop after a burst and a rest, its core asking for a
+    /// frame on the glass at or after `tenths` tenths of a refresh past
+    /// the 20th refresh from now. Returns the deadline.
+    fn rested_with_a_deadline(rig: &mut Rig, tenths: u32) -> Instant {
+        rig.settle();
+        paced_frames(rig, 0, 12);
+        rig.clock.advance(REST_GAP);
+        rig.settle();
+        let t = Duration::from_nanos(DELL.period_ns);
+        let deadline = rig.clock.now() + t * 20 + t * tenths / 10;
+        rig.window_loop
+            .core_mut()
+            .set_next_wake(ControlFlow::PresentAt(deadline));
+        rig.settle();
+        deadline
+    }
+
+    /// F-446: a far present deadline after a rest parks the loop on the
+    /// start the pacer solves for it, with nothing else done: no frame, no
+    /// configure of the rest's drawable drop, the link stopped with that
+    /// start armed. Fired, the frame starts there, the drop configured
+    /// before it, and it is the first frame on the glass at or after the
+    /// deadline; the loop then parks on the next frame's start.
+    #[test]
+    fn a_far_present_deadline_parks_on_its_solved_start() {
+        let t = Duration::from_nanos(DELL.period_ns);
+        for tenths in [3, 7] {
+            let mut rig = Rig::paced(DELL);
+            rig.settle();
+            let presented = rig.presented().len() + 12;
+            let deadline = rested_with_a_deadline(&mut rig, tenths);
+            let configured = rig.window_loop.presenter.drawables.len();
+            assert_eq!(rig.window_loop.presenter.drawables, [3], "no drop yet");
+            assert_eq!(rig.presented().len(), presented, "no frame");
+            let solved = solved_start(&rig, deadline);
+            assert!(solved > rig.clock.now() + t * 10, "far");
+            {
+                let log = rig.link.lock();
+                assert!(!log.running, "the link sleeps in the wait: {log:?}");
+                assert_eq!(log.armed, Some(solved));
+            }
+            rig.fire_armed();
+            rig.settle();
+            rig.window_loop.core_mut().set_next_wake(ControlFlow::Break);
+            assert_eq!(rig.presented().len(), presented + 1, "{tenths}");
+            assert_eq!(rig.window_loop.presenter.drawables[configured..], [2]);
+            let pace = rig.window_loop.core().last_pace().expect("a paced frame");
+            let glass = at(pace.glass_ns);
+            assert!(glass >= deadline && glass < deadline + t, "{tenths}");
+        }
+    }
+
+    /// F-446: input in a present deadline's wait starts its frame at once,
+    /// as input always does; the deadline, still pending, parks the loop on
+    /// its start again (after the input frame's timed read). A start
+    /// deadline beside it parks the loop on whichever comes first.
+    #[test]
+    fn input_or_an_earlier_start_deadline_comes_before_a_present_deadline() {
+        let t = Duration::from_nanos(DELL.period_ns);
+        let mut rig = Rig::paced(DELL);
+        let deadline = rested_with_a_deadline(&mut rig, 7);
+        let parked = solved_start(&rig, deadline);
+        assert_eq!(rig.link.lock().armed, Some(parked));
+        let presented = rig.presented().len();
+        let pace = rig.paced_frame(1.0);
+        assert!(at(pace.target_ns) < parked, "input's frame at once");
+        for _ in 0..4 {
+            if rig.link.lock().armed == Some(solved_start(&rig, deadline)) {
+                break;
+            }
+            rig.fire_armed();
+            rig.settle();
+        }
+        assert_eq!(rig.presented().len(), presented + 1);
+        assert_eq!(rig.link.lock().armed, Some(solved_start(&rig, deadline)));
+        let early = rig.clock.now() + t * 2;
+        rig.window_loop
+            .core_mut()
+            .set_next_wake(ControlFlow::Either {
+                start: early,
+                present: deadline,
+            });
+        rig.settle();
+        assert_eq!(rig.link.lock().armed, Some(early), "the start first");
+        let late = solved_start(&rig, deadline) + t;
+        rig.window_loop
+            .core_mut()
+            .set_next_wake(ControlFlow::Either {
+                start: late,
+                present: deadline,
+            });
+        rig.settle();
+        assert_eq!(
+            rig.link.lock().armed,
+            Some(solved_start(&rig, deadline)),
+            "the present first"
+        );
+        assert_eq!(rig.presented().len(), presented + 1, "no frame yet");
     }
 
     /// A loop that stops being paced (its display reports no fixed period)

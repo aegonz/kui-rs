@@ -1,0 +1,404 @@
+//! A present deadline (F-446, `ControlFlow::PresentAt`): a paced window's
+//! animation deadline (here a run of delayed starts) wakes the first frame
+//! on the glass at or after it, solved by the pacer at each decide from its
+//! live grid, work and lead, so no frame is built a refresh early (and
+//! shows nothing) or lands a refresh late. On the 120 Hz panel, the 165 Hz
+//! DELL and the 75 Hz LG, with the GPU time stepped mid-run so the lead
+//! moves. A frame the pacer moves after its build draws the overlay band
+//! at its moved time.
+#![cfg(feature = "metrics")]
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use kui_app::testing::{CompositeHarness, Env, Harness, Step};
+use kui_app::{FrameProbe, Viewport};
+use kui_core::anim::{Activity, Curve, Track};
+use kui_core::node::{MountSpec, NodeId, NodeKind, SegmentSpec};
+use kui_core::phase::{Body, Config, PropsCx, Rd, lane};
+use kui_core::slots::At;
+use kui_counters::alloc::Counting;
+use kui_frame::RefreshKind;
+use kui_frame::timings::{
+    FrameStage, FrameTimings, PresentedSource, instant_from_stamp_ns, stamp_ns,
+};
+use kui_records::{
+    EmitterBlend, EmitterCurve, EmitterRec, PaletteEntry, RingSpec, RowIndex, RowKind, RowLocal,
+};
+use kui_types::Color;
+
+#[global_allocator]
+static ALLOC: Counting = Counting::untagged();
+
+/// Each frame's GPU time before the step, during it, and after.
+const GPU: [Duration; 3] = [
+    Duration::from_millis(1),
+    Duration::from_millis(3),
+    Duration::from_micros(500),
+];
+
+/// The owner's displays as the pacer reads them: period, kind, floor.
+const DISPLAYS: [(&str, u64, RefreshKind, u32); 3] = [
+    ("panel", 8_333_333, RefreshKind::Adaptive, 2),
+    ("DELL", 6_057_708, RefreshKind::Fixed, 1),
+    ("LG", 13_338_291, RefreshKind::Fixed, 1),
+];
+
+/// The gaps from one delayed start to the next, in tenths of a refresh:
+/// near (inside the queue of frames before) and far (after idle), from a
+/// point 0.3 T into a refresh: each gap keeps every start 0.3 T or 0.7 T
+/// into one.
+const GAPS: [u64; 12] = [204, 26, 30, 14, 200, 16, 34, 206, 24, 36, 14, 206];
+
+/// The channel the warm-up ease runs on; the delayed starts run on the
+/// channels after it, one each.
+const EASE: u16 = 0;
+
+/// The overlay band's palette slot.
+const FX_SLOT: u16 = 3;
+
+/// A node whose Props writes the sum of its channels to its row's
+/// translation, keeping each channel's first sample time with a value
+/// above 0 (a delayed start's `Snap` shows only after its start).
+struct Probe {
+    first: [Option<u64>; 1 + GAPS.len()],
+}
+
+impl Body for Probe {
+    fn props(&mut self, _rd: &Rd<'_, lane::Props>, cx: &mut PropsCx<'_>) {
+        let parent = cx
+            .origin_row()
+            .and_then(|row| RowIndex::new(row.index()).ok());
+        let sample = cx.sample_time().map(stamp_ns);
+        let mut sum = 0.0;
+        for (channel, first) in (0_u16..).zip(&mut self.first) {
+            let Some(value) = cx.anim_value(channel) else {
+                continue;
+            };
+            sum += value;
+            if value > 0.0 && first.is_none() {
+                *first = sample;
+            }
+        }
+        if let Some(row) = cx.row(0) {
+            let local = RowLocal::new(parent, RowKind::Affine).with_translation(sum, 0.0);
+            cx.delta().write_row(row, local);
+        }
+    }
+}
+
+struct Root;
+
+impl Body for Root {}
+
+/// A small paced window of `display` holding one probe.
+fn window((_, period, kind, depth): (&str, u64, RefreshKind, u32)) -> (Harness, NodeId) {
+    let env = Env::PANEL
+        .with_viewport(Viewport {
+            width: 64,
+            height: 64,
+            scale: 1.0,
+        })
+        .with_max_drawable_px(Some((64, 64)))
+        .with_period(Duration::from_nanos(period))
+        .paced(kind, GPU[0], depth);
+    let mut node = None;
+    let harness = Harness::with_root(env, Config::default(), |cx| {
+        let root = cx.root();
+        let spec = MountSpec {
+            rows: 1,
+            ..MountSpec::new(NodeKind::new(1)).segment(SegmentSpec {
+                overlay: false,
+                root: true,
+            })
+        };
+        let probe = Probe {
+            first: [None; 1 + GAPS.len()],
+        };
+        node = cx.mount(Some(root), At::End, spec, probe).ok();
+        Root
+    });
+    (harness, node.expect("the probe mounts"))
+}
+
+/// Ease the probe's warm-up channel over `over`: the pacer reads its floor
+/// and the glass clock slews onto it.
+fn ease(harness: &mut Harness, node: NodeId, over: Duration) {
+    harness.edit(|lease| {
+        assert!(lease.retarget_track(
+            node,
+            EASE,
+            Activity::Decorative,
+            0.0,
+            100.0,
+            over,
+            Curve::Linear,
+        ));
+    });
+}
+
+/// The harness's frame records by frame, presented with the drawable's
+/// own time.
+fn timed(harness: &Harness) -> BTreeMap<u64, FrameTimings> {
+    let mut records = Vec::new();
+    harness.timings().ring().latest(usize::MAX, &mut records);
+    records
+        .into_iter()
+        .filter(|record| record.presented_source == PresentedSource::DrawablePresentedTime)
+        .map(|record| (record.frame_id, record))
+        .collect()
+}
+
+/// On each display, a run of delayed starts, near and after idle, 0.3 T
+/// and 0.7 T into a refresh, with the GPU time stepped up and back down
+/// mid-run: each start is first shown by the first frame on the glass at
+/// or after it (sampled at or after it, within a refresh), which reaches
+/// the glass at its sample. Every frame built in the run presents, and
+/// the run presents the starts' frames only. The lead the near starts are
+/// called with moves with the GPU time: the solve reads the live one.
+#[test]
+fn each_delayed_start_wakes_the_first_frame_on_the_glass_at_or_after_it() {
+    for display in DISPLAYS {
+        let (name, period, _, _) = display;
+        let t = period;
+        let (mut harness, node) = window(display);
+        ease(&mut harness, node, Duration::from_millis(400));
+        let _ = harness.steps(240);
+        let newest = timed(&harness)
+            .values()
+            .last()
+            .map(|record| record.presented_ns)
+            .expect("a presented frame");
+        let now = stamp_ns(harness.now());
+        let mut start = newest + (now.saturating_sub(newest) / t + 2) * t + 3 * t / 10;
+        let mut starts = Vec::with_capacity(GAPS.len());
+        for gap in GAPS {
+            start += gap * t / 10;
+            starts.push(start);
+        }
+        harness.edit(|lease| {
+            for (channel, &at) in (1_u16..).zip(&starts) {
+                let track = Track::new(
+                    0.0,
+                    100.0,
+                    instant_from_stamp_ns(at).expect("an instant"),
+                    Duration::from_micros(1),
+                    Curve::Snap,
+                );
+                assert!(lease.register_track(node, channel, Activity::Decorative, track));
+            }
+        });
+        // The edit's own frame.
+        let _ = harness.step();
+        // Stepped until every start shows, the GPU time 3 ms from the
+        // fifth start's frame and 0.5 ms from the ninth's.
+        let mut run = Step::default();
+        let mut gpu = 0;
+        loop {
+            let shown = harness.body::<Probe>(node).expect("a probe").first;
+            let done = shown[1..].iter().filter(|first| first.is_some()).count();
+            if done == GAPS.len() {
+                break;
+            }
+            let phase = done / 4;
+            if phase != gpu {
+                gpu = phase;
+                harness.set_gpu_time(GPU[gpu]);
+            }
+            run.add(harness.step());
+            assert!(
+                stamp_ns(harness.now()) < start + 40 * t,
+                "{name}: {done} starts shown"
+            );
+        }
+        let _ = harness.steps(8);
+        let first = harness.body::<Probe>(node).expect("a probe").first;
+        let records = timed(&harness);
+        let mut leads = Vec::with_capacity(GAPS.len());
+        for (i, (&at, shown)) in starts.iter().zip(&first[1..]).enumerate() {
+            let shown = shown.unwrap_or_else(|| panic!("{name}: start {i} shown"));
+            assert!(
+                shown >= at && shown - at < t,
+                "{name}: start {i} shown {} ns from it",
+                i128::from(shown) - i128::from(at)
+            );
+            let record = records
+                .values()
+                .find(|record| record.glass_ns == shown)
+                .unwrap_or_else(|| panic!("{name}: start {i}'s frame"));
+            assert_eq!(record.presented_ns, shown, "{name}: start {i} on its glass");
+            let call = record.stamp(FrameStage::PresentCalled).expect("called");
+            leads.push(record.link_target - call);
+        }
+        assert_eq!(
+            run.builds, run.frames,
+            "{name}: every build presents: {run:?}"
+        );
+        assert_eq!(
+            run.frames,
+            GAPS.len() as u64,
+            "{name}: the starts' frames only: {run:?}"
+        );
+        // The lead follows the GPU time, once its prediction has the 3 ms
+        // samples.
+        let (before, after) = (leads[..4].iter().max(), leads[4..].iter().max());
+        assert!(
+            after
+                .zip(before)
+                .is_some_and(|(after, before)| *after >= before + 1_000_000),
+            "{name}: the lead follows the GPU time: {leads:?}"
+        );
+    }
+}
+
+/// A steady paced frame reads the window loop's clock as often as it did
+/// before the present deadline (the count on PR B's tip, 0de32dc45, with
+/// only this counter added): a frame for `Continue` solves nothing.
+#[test]
+fn a_steady_paced_frame_reads_the_clock_as_before() {
+    let mut lines = String::new();
+    let mut counts = Vec::with_capacity(DISPLAYS.len());
+    for display in DISPLAYS {
+        let name = display.0;
+        let (mut harness, node) = window(display);
+        ease(&mut harness, node, Duration::from_secs(10));
+        let _ = harness.steps(90);
+        let reads = harness.clock_reads();
+        let steady = harness.steps(120);
+        assert_eq!(steady.frames, 120, "{name}");
+        let reads = harness.clock_reads() - reads;
+        writeln!(lines, "{name} {reads}").expect("a line written");
+        counts.push((name, reads));
+    }
+    if let Some(out) = std::env::var_os("KUI_F446_READS_OUT") {
+        std::fs::write(out, &lines).expect("the reads written");
+    }
+    for (name, reads) in counts {
+        assert_eq!(
+            reads,
+            BASE_CLOCK_READS * 120,
+            "{name}: the window loop's clock reads over 120 steady frames"
+        );
+    }
+}
+
+/// The window loop's clock reads a steady paced frame on PR B's tip
+/// (0de32dc45 with the counter alone), on every display: 600 over 120
+/// frames on each (`target/f446/reads-base.txt`).
+const BASE_CLOCK_READS: u64 = 5;
+
+/// A paced composite window with a slow overlay-band loop, and the stamp
+/// its last build sampled at.
+fn band_window() -> (CompositeHarness, Arc<AtomicU64>) {
+    let env = Env::PANEL
+        .with_viewport(Viewport {
+            width: 64,
+            height: 64,
+            scale: 1.0,
+        })
+        .with_max_drawable_px(Some((64, 64)))
+        .with_background(Color::rgb(16, 20, 28))
+        .paced(RefreshKind::Adaptive, GPU[0], 2);
+    let sampled = Arc::new(AtomicU64::new(0));
+    let into = Arc::clone(&sampled);
+    let harness = CompositeHarness::with_root(env, Config::default(), |cx| {
+        cx.set_palette(
+            FX_SLOT,
+            &[PaletteEntry::from_color(Color::rgb(255, 190, 40))],
+        )
+        .expect("the slot is in range");
+        cx.set_frame_probe(FrameProbe {
+            before: Box::new(move |_, _, _, sample_ns, _| {
+                into.store(sample_ns, Ordering::Relaxed);
+            }),
+            after: Box::new(|_, _, _| {}),
+            presented: None,
+            timings: None,
+        });
+        Root
+    });
+    (harness, sampled)
+}
+
+/// A band loop that moves half a pixel and 8 alpha steps a cycle: about 2
+/// perceptible steps a second.
+fn slow_ring() -> EmitterRec {
+    EmitterRec::ring(RingSpec {
+        anchor: [32.0, 32.0],
+        from_r: 4.0,
+        to_r: 4.5,
+        width: [4.0, 4.0],
+        ease: EmitterCurve::Linear,
+        fade: EmitterCurve::Linear,
+        palette_slot: FX_SLOT,
+        blend: EmitterBlend::Over,
+        start_ns: 0,
+        life_ms: 0,
+        row: RowIndex::ZERO,
+    })
+    .with_alpha(8)
+    .looping()
+    .with_ambient_period_s(4.0)
+}
+
+/// A paced frame the pacer moves after its build (its drawable held past
+/// its present call, pacing rule 7) draws the band's live emitters at its
+/// moved glass estimate, in the renderer's order (render, replan,
+/// composite): the renderer's next emitter wake is the loop's step after
+/// the moved time, as after every other frame it is the step after the
+/// frame's own, and the window's sample clock is raised to it. No
+/// composite goes unnoted.
+#[test]
+fn a_moved_frame_draws_the_band_at_its_moved_glass() {
+    let (mut harness, sampled) = band_window();
+    let period = harness.period();
+    let root = harness.root();
+    harness.edit(|lease| assert!(lease.band().play(root, 0, slow_ring())));
+    let _ = harness.steps(120);
+    let after_planned = |harness: &CompositeHarness| {
+        let renderer = harness
+            .core()
+            .drawing()
+            .expect("the window draws")
+            .renderer();
+        let wake = renderer
+            .emitter_wake_ns(true)
+            .expect("the loop's next step");
+        wake - stamp_ns(harness.core().planned_target())
+    };
+    let step = after_planned(&harness);
+    assert!(step > 0);
+    let counts = harness.core().counts();
+    let replans = counts.replans();
+    harness.hold_next_acquire(period * 3 / 2);
+    let mut steps = 0;
+    while counts.replans() == replans {
+        let _ = harness.step();
+        steps += 1;
+        assert!(steps < 240, "a frame is moved");
+    }
+    assert_eq!(counts.replans(), replans + 1);
+    // The moved frame was the step's last: its build sampled a refresh or
+    // more before the glass it was moved to.
+    let built = sampled.load(Ordering::Relaxed);
+    let moved = stamp_ns(harness.core().planned_target());
+    let period_ns = u64::try_from(period.as_nanos()).expect("a period");
+    assert!(
+        moved >= built + period_ns,
+        "the sample clock raised to the move: built at {built}, now {moved}"
+    );
+    assert_eq!(after_planned(&harness), step, "the band drawn at the move");
+    let run = harness.steps(120);
+    assert_eq!(run.builds, run.frames, "{run:?}");
+    let upload = harness
+        .core()
+        .drawing()
+        .expect("the window draws")
+        .renderer()
+        .counters()
+        .upload;
+    assert_eq!(upload.unnoted_band_waits, 0, "every composite was noted");
+}

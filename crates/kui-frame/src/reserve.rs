@@ -757,6 +757,75 @@ impl ReserveEntry {
         (lead, lead != want)
     }
 
+    /// This entry's plan for a frame ([`ReserveController::schedule`]),
+    /// with no write, and the recent median a warm end-lead plan keeps
+    /// (and anchors E from, when E is not anchored yet); `None` for any
+    /// other plan.
+    fn scheduled(
+        &self,
+        gpu: Option<GpuPrediction>,
+        cold: bool,
+        fixed: Option<i64>,
+    ) -> (Scheduled, Option<u64>) {
+        if !self.end_lead {
+            let lead_ns = match fixed {
+                Some(m) => m,
+                None if self.learned => self.reserve_ns,
+                None => self.ceiling_ns,
+            };
+            let scheduled = Scheduled {
+                lead_ns,
+                margin_ns: None,
+                held: false,
+                held_at_minimum: false,
+            };
+            return (scheduled, None);
+        }
+        let warm = gpu.filter(|_| self.learned && !cold);
+        let Some(GpuPrediction {
+            predicted_ns: g,
+            recent_median_ns,
+        }) = warm
+        else {
+            let lead_ns = if self.learned {
+                self.within_call_bounds(signed_nanos(PACED_RESERVE_START)).0
+            } else {
+                self.ceiling_ns
+            };
+            let scheduled = Scheduled {
+                lead_ns,
+                margin_ns: fixed.or(self.anchored.then_some(self.reserve_ns)),
+                held: true,
+                held_at_minimum: false,
+            };
+            return (scheduled, None);
+        };
+        let reserve_ns = if self.anchored {
+            self.reserve_ns
+        } else {
+            self.anchor_of(recent_median_ns)
+        };
+        let margin = fixed.unwrap_or(reserve_ns);
+        let want = margin.saturating_add(signed(g));
+        let (lead_ns, held) = self.within_call_bounds(want);
+        let scheduled = Scheduled {
+            lead_ns,
+            margin_ns: Some(margin),
+            held,
+            held_at_minimum: lead_ns > want,
+        };
+        (scheduled, Some(recent_median_ns))
+    }
+
+    /// The E a key's first warm plan anchors: [`PACED_RESERVE_START`] less
+    /// the prediction's recent median, within the bounds.
+    fn anchor_of(&self, recent_median_ns: u64) -> i64 {
+        self.bounded(
+            signed_nanos(PACED_RESERVE_START).saturating_sub(signed(recent_median_ns)),
+            0,
+        )
+    }
+
     /// `m` within [lower bound, ceiling]; the ceiling wins over a lower
     /// bound above it.
     fn bounded(&self, m: i64, floor_ns: u64) -> i64 {
@@ -1302,52 +1371,28 @@ impl ReserveController {
         fixed: Option<i64>,
     ) -> Option<Scheduled> {
         let entry = self.entries[self.current?].as_mut()?;
-        if !entry.end_lead {
-            let lead_ns = match fixed {
-                Some(m) => m,
-                None if entry.learned => entry.reserve_ns,
-                None => entry.ceiling_ns,
-            };
-            return Some(Scheduled {
-                lead_ns,
-                margin_ns: None,
-                held: false,
-                held_at_minimum: false,
-            });
+        let (scheduled, warm) = entry.scheduled(gpu, cold, fixed);
+        if let Some(recent_median_ns) = warm {
+            if !entry.anchored {
+                entry.anchored = true;
+                entry.reserve_ns = entry.anchor_of(recent_median_ns);
+            }
+            entry.recent_gpu_ns = Some(signed(recent_median_ns));
         }
-        let start = signed_nanos(PACED_RESERVE_START);
-        let warm = gpu.filter(|_| entry.learned && !cold);
-        let Some(GpuPrediction {
-            predicted_ns: g,
-            recent_median_ns,
-        }) = warm
-        else {
-            let lead_ns = if entry.learned {
-                entry.within_call_bounds(start).0
-            } else {
-                entry.ceiling_ns
-            };
-            return Some(Scheduled {
-                lead_ns,
-                margin_ns: fixed.or(entry.anchored.then_some(entry.reserve_ns)),
-                held: true,
-                held_at_minimum: false,
-            });
-        };
-        if !entry.anchored {
-            entry.anchored = true;
-            entry.reserve_ns = entry.bounded(start.saturating_sub(signed(recent_median_ns)), 0);
-        }
-        entry.recent_gpu_ns = Some(signed(recent_median_ns));
-        let margin = fixed.unwrap_or(entry.reserve_ns);
-        let want = margin.saturating_add(signed(g));
-        let (lead_ns, held) = entry.within_call_bounds(want);
-        Some(Scheduled {
-            lead_ns,
-            margin_ns: Some(margin),
-            held,
-            held_at_minimum: lead_ns > want,
-        })
+        Some(scheduled)
+    }
+
+    /// What [`Self::schedule`] returns now, with no write: E is not
+    /// anchored by it, nor the recent median kept. A pacer solving a
+    /// frame it has not started yet reads this (F-446).
+    pub fn scheduled(
+        &self,
+        gpu: Option<GpuPrediction>,
+        cold: bool,
+        fixed: Option<i64>,
+    ) -> Option<Scheduled> {
+        let entry = self.entries[self.current?].as_ref()?;
+        Some(entry.scheduled(gpu, cold, fixed).0)
     }
 
     /// The current key's ceiling (3/4 T on a paced key), signed; `None`

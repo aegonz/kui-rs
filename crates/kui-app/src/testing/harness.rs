@@ -1,6 +1,7 @@
 //! [`Harness`]: a kui-core window stepped one refresh at a time, and
 //! [`CompositeHarness`]: one that composites each frame on the GPU.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -12,7 +13,7 @@ use kui_core::time::{FrameInstant, WallAnchor, WallSource};
 use kui_core::visits::Visits;
 use kui_counters::alloc::Snapshot;
 use kui_frame::link_thread::LinkControl;
-use kui_frame::{Clock, LinkSink, LinkTick, ManualClock, RefreshKind, SlotOutcome};
+use kui_frame::{Clock, LinkSink, LinkTick, ManualClock, PaceDisplay, RefreshKind, SlotOutcome};
 use kui_host::app::headless::HeadlessLoop;
 use kui_host::app::host_calls::{HostCallCell, HostCalls};
 use kui_host::app::menu::CommandWords;
@@ -143,8 +144,8 @@ impl Env {
     /// after its present call (at most
     /// [`kui_host::app::headless::MAX_GLASS_DEPTH`]), as the real displays'
     /// frames do. A paced window samples each frame at the pacer's glass
-    /// estimate (F-449). [`Harness`] only: a [`CompositeHarness`] steps the
-    /// scheduler's slots, and refuses a paced `Env`.
+    /// estimate (F-449). A [`CompositeHarness`] paces it too, with no GPU
+    /// times (F-446).
     #[must_use]
     pub const fn paced(self, kind: RefreshKind, gpu: Duration, depth: u32) -> Self {
         Self {
@@ -1170,6 +1171,19 @@ impl Harness {
         self.core_mut().tap(move |_| clock.advance(cost));
     }
 
+    /// A paced window's frames take `gpu` on the GPU from the next present
+    /// on ([`HeadlessLoop::set_gpu_time`]).
+    pub fn set_gpu_time(&mut self, gpu: Duration) {
+        self.driver.set_gpu_time(gpu);
+    }
+
+    /// The window loop's reads of its clock so far
+    /// ([`HeadlessLoop::clock_reads`], `metrics`).
+    #[cfg(feature = "metrics")]
+    pub fn clock_reads(&self) -> u64 {
+        self.driver.clock_reads()
+    }
+
     /// The OS colour scheme changes to `scheme`, as the main thread
     /// reports it (`F-219`); the next step delivers it.
     pub fn color_scheme(&self, scheme: SystemColorScheme) {
@@ -1394,6 +1408,10 @@ fn offscreen_drawable(shared: &DeviceShared, width: u32, height: u32) -> wgpu::T
 /// [`wgpu::SubmissionIndex`] handed back ([`Present::take_submission`]), as
 /// the window surface does. Each drawable's presented reading arrives one
 /// refresh after its present; the backgrounds the loop gives it are kept.
+/// On a paced window ([`Env::paced`]) a present call is held to its
+/// instant and its frame reaches the glass the display's depth of
+/// refreshes after the first vsync after it, and an acquire can be held
+/// ([`CompositeHarness::hold_next_acquire`]).
 struct OffscreenSurface {
     shared: Arc<DeviceShared>,
     clock: Arc<ManualClock>,
@@ -1403,6 +1421,11 @@ struct OffscreenSurface {
     next_drawable: u64,
     readings: [Option<DrawablePresented>; 4],
     backgrounds: Vec<Color>,
+    /// On a paced window: the vsyncs' origin and the display's depth.
+    paced: Option<(Instant, u32)>,
+    /// How long the next acquire waits, in ns, as one does while the
+    /// compositor holds every drawable (set from the harness).
+    acquire_hold: Arc<AtomicU64>,
 }
 
 impl OffscreenSurface {
@@ -1423,7 +1446,25 @@ impl OffscreenSurface {
             next_drawable: 1,
             readings: [None; 4],
             backgrounds: Vec::with_capacity(64),
+            paced: None,
+            acquire_hold: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// Where a frame whose present call was made at `at` is on the glass:
+    /// paced, the display's depth of refreshes after the first vsync after
+    /// it; else a refresh after it.
+    fn glass(&self, at: Instant) -> Instant {
+        let Some((origin, depth)) = self.paced else {
+            return at + self.period;
+        };
+        let period = self.period.as_nanos().max(1);
+        let vsyncs = at
+            .saturating_duration_since(origin)
+            .as_nanos()
+            .div_ceil(period);
+        let latch = u64::try_from(vsyncs * period).unwrap_or(u64::MAX);
+        origin + Duration::from_nanos(latch) + self.period * depth
     }
 
     /// The drawable's pixels (B, G, R, A, rows packed), once every frame so
@@ -1473,13 +1514,17 @@ impl Present for OffscreenSurface {
     type Target = SurfaceFrame;
 
     fn acquire(&mut self) -> Result<(), SlotOutcome> {
+        let hold = self.acquire_hold.swap(0, Ordering::Relaxed);
+        if hold > 0 {
+            self.clock.advance(Duration::from_nanos(hold));
+        }
         Ok(())
     }
 
     fn present(
         &mut self,
         _frame_id: Option<u64>,
-        _call_at: Option<Instant>,
+        call_at: Option<Instant>,
         encode: impl FnOnce(&mut SurfaceFrame),
     ) -> Result<Presentation, SlotOutcome> {
         self.last_submission = None;
@@ -1502,20 +1547,25 @@ impl Present for OffscreenSurface {
             self.shared.submit(frame.encoder.finish())
         };
         self.last_submission = Some(index);
+        let submitted = self.clock.now();
+        if let Some(call) = call_at.filter(|_| self.paced.is_some()) {
+            self.clock.set(call.max(submitted));
+        }
         let at = self.clock.now();
         let drawable_id = self.next_drawable;
         self.next_drawable += 1;
+        let glass = self.glass(at);
         if let Some(slot) = self.readings.iter_mut().find(|slot| slot.is_none()) {
             *slot = Some(DrawablePresented {
                 drawable_id,
-                at: Some(at + self.period),
+                at: Some(glass),
                 discarded: false,
             });
         }
         Ok(Presentation {
-            encoded: at,
-            submitted: at,
-            ready: at,
+            encoded: submitted,
+            submitted,
+            ready: submitted,
             present_called: at,
             drawable_id: Some(drawable_id),
             gpu_cost: GpuCostSample::Unmeasured,
@@ -1566,7 +1616,7 @@ impl Present for OffscreenSurface {
 /// [`UiCore::submitted`] (which fences the band), and the background the
 /// loop gives the surface. Only the surface, the link and the clock are
 /// fakes, and no window opens. The scheduler's slots time it, as an
-/// unpaced window's.
+/// unpaced window's, or on a paced [`Env`] the pacer (with no GPU times).
 ///
 /// [`UiCore::encode`]: kui_host::app::window_loop::UiCore::encode
 /// [`UiCore::submitted`]: kui_host::app::window_loop::UiCore::submitted
@@ -1578,6 +1628,8 @@ pub struct CompositeHarness {
     period: Duration,
     /// The vsync the clock moved to last.
     vsync: Instant,
+    /// The surface's next acquire hold, in ns.
+    acquire_hold: Arc<AtomicU64>,
 }
 
 impl CompositeHarness {
@@ -1587,17 +1639,12 @@ impl CompositeHarness {
     ///
     /// # Panics
     ///
-    /// When the window does not settle in 16 refreshes, or when `env` is
-    /// paced ([`Env::paced`]): this harness steps the scheduler's slots.
+    /// When the window does not settle in 16 refreshes.
     pub fn with_root<B: Body>(
         env: Env,
         config: Config,
         root: impl FnOnce(&mut SetupCx<'_>) -> B,
     ) -> Self {
-        assert!(
-            env.paced.is_none(),
-            "a CompositeHarness steps the slots: a paced Env is Harness's"
-        );
         // The frames' stamps count from the timing epoch: take it before
         // the clock's origin.
         kui_frame::timings::timing_epoch();
@@ -1636,6 +1683,13 @@ impl CompositeHarness {
             env.viewport.width,
             env.viewport.height,
         );
+        presenter.paced = env.paced.map(|paced| (origin, paced.depth));
+        let acquire_hold = Arc::clone(&presenter.acquire_hold);
+        let display = env.paced.map(|paced| PaceDisplay {
+            id: 1,
+            period_ns: u64::try_from(env.period.as_nanos()).unwrap_or(u64::MAX),
+            kind: paced.kind,
+        });
         // The runner paints it before the window shows.
         if let Some(color) = core.take_setup_background() {
             presenter.set_background(color);
@@ -1649,7 +1703,7 @@ impl CompositeHarness {
                 link: Box::new(CompositeLink(Arc::clone(&link))),
                 period: env.period,
                 occluded: false,
-                display: None,
+                display,
                 max_drawable_px: env.max_drawable_px,
             },
             Box::new(CompositeClock(Arc::clone(&clock))),
@@ -1662,6 +1716,7 @@ impl CompositeHarness {
             window_loop,
             period: env.period,
             vsync: origin,
+            acquire_hold,
         };
         harness.settle();
         harness
@@ -1680,6 +1735,14 @@ impl CompositeHarness {
     /// The root node.
     pub fn root(&self) -> NodeId {
         self.core().root()
+    }
+
+    /// On a paced window, the next acquire waits `hold`, as one does while
+    /// the compositor holds every drawable: held past its frame's present
+    /// call, the pacer moves the frame (pacing rule 7).
+    pub fn hold_next_acquire(&self, hold: Duration) {
+        let hold = u64::try_from(hold.as_nanos()).unwrap_or(u64::MAX);
+        self.acquire_hold.store(hold, Ordering::Relaxed);
     }
 
     /// Frames presented onto the offscreen drawable so far.
@@ -1777,7 +1840,8 @@ impl CompositeHarness {
         let before = self.counts();
         let allocs = Snapshot::now();
         self.vsync += self.period;
-        self.clock.set(self.vsync);
+        // A paced present call held past the vsync keeps the clock there.
+        self.clock.set(self.vsync.max(self.clock.now()));
         self.window_loop.wake().tick(LinkTick {
             timestamp: self.vsync,
             target: self.vsync + self.period,

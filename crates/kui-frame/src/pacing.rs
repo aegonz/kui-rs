@@ -674,9 +674,23 @@ impl PresentedGrid {
     /// The first refresh at or after `need`; before the first presented
     /// time the first `need` asked anchors the grid.
     fn at_or_after(&mut self, need: u64) -> u64 {
-        let anchor = match self.presented_ns.or(self.provisional_ns) {
-            Some(anchor) => anchor,
-            None => *self.provisional_ns.insert(need),
+        self.hold_provisional(need);
+        self.target_for(need)
+    }
+
+    /// Before the first presented time, `at` anchors the grid, as the
+    /// first [`Self::at_or_after`] anchors it.
+    fn hold_provisional(&mut self, at: u64) {
+        if self.presented_ns.or(self.provisional_ns).is_none() {
+            self.provisional_ns = Some(at);
+        }
+    }
+
+    /// [`Self::at_or_after`] with no write: `need` itself before any
+    /// anchor, which the first `at_or_after` then takes.
+    fn target_for(&self, need: u64) -> u64 {
+        let Some(anchor) = self.presented_ns.or(self.provisional_ns) else {
+            return need;
         };
         let period = i128::from(self.period_ns.max(1));
         let ahead = i128::from(need) - i128::from(anchor);
@@ -999,9 +1013,7 @@ impl GlassClock {
     /// target plus the offset, and never before the newest started frame's.
     /// Pure: a start commits it.
     fn solve(&self, target_ns: u64, after_idle: bool, floor: Option<i64>, period_ns: u64) -> Self {
-        let wanted = floor.map_or(self.offset_ns, |floor| {
-            floor.max(0).unsigned_abs().saturating_mul(period_ns)
-        });
+        let wanted = self.wanted(floor, period_ns);
         let offset_ns = match self.target_ns {
             // An offset at the one wanted stays (the steady frames).
             Some(last) if !after_idle && self.offset_ns != wanted => {
@@ -1019,6 +1031,14 @@ impl GlassClock {
             target_ns: Some(target_ns),
             glass_ns: target_ns.saturating_add(offset_ns).max(self.glass_ns),
         }
+    }
+
+    /// The offset the clock moves toward: `floor · T`, or where no floor
+    /// is read, the offset it holds.
+    fn wanted(&self, floor: Option<i64>, period_ns: u64) -> u64 {
+        floor.map_or(self.offset_ns, |floor| {
+            floor.max(0).unsigned_abs().saturating_mul(period_ns)
+        })
     }
 
     /// The newest started frame moved `by` later (rule 7): its glass is
@@ -1414,15 +1434,47 @@ impl Pacer {
     /// What to do at `now_ns`, for a frame whose work from its start to
     /// its present call takes `work_ns` (the host's estimate).
     pub fn decide(&mut self, now_ns: u64, work_ns: u64) -> PaceDecision {
+        self.decide_for(now_ns, work_ns, None)
+    }
+
+    /// [`Self::decide`], for the frame a present deadline wants when one
+    /// is all the demand (`present_ns`: a frame on the glass at or after
+    /// it, F-446). That frame holds no plan: it is solved again at every
+    /// decide, aimed at the first target whose glass is at or after the
+    /// deadline ([`Self::present_start`]), and while its start is ahead
+    /// the answer is `WaitUntil` of it with no write (a plan held for
+    /// other demand is dropped). So a reading, a GPU time or a path change
+    /// in the wait moves it, and demand that leaves leaves nothing behind.
+    /// A skip, probe or rise check due is taken when it starts, as any
+    /// frame's (the refreshes its target leaves empty after the newest
+    /// started frame's count as skipped); woken late, it is planned again
+    /// and starts at once.
+    pub fn decide_for(
+        &mut self,
+        now_ns: u64,
+        work_ns: u64,
+        present_ns: Option<u64>,
+    ) -> PaceDecision {
         if self.display.is_none_or(|display| display.period_ns == 0) {
             return PaceDecision::NoDisplay;
         }
         if self.pending.is_some_and(|pending| !pending.called) {
             return PaceDecision::WaitForPresent;
         }
-        let mut plan = match self.plan {
-            Some(plan) => plan,
-            None => self.plan_at(now_ns, work_ns),
+        let (mut plan, waited) = match present_ns {
+            None => match self.plan {
+                Some(plan) => (plan, 0),
+                None => (self.plan_at(now_ns, work_ns), 0),
+            },
+            Some(present_ns) => {
+                self.plan = None;
+                let (plan, waited) = self.present_plan_of(now_ns, work_ns, present_ns);
+                let start_ns = self.present_start_of(plan, waited, now_ns, work_ns);
+                if now_ns < start_ns {
+                    return PaceDecision::WaitUntil(start_ns);
+                }
+                self.present_plan(now_ns, work_ns, present_ns)
+            }
         };
         if self.skip_due > 0 && plan.after_idle {
             // Every frame before this one reached the glass long ago: no
@@ -1449,9 +1501,10 @@ impl Pacer {
                 self.confirm_at = None;
             }
             // A reading above the floor, or a probe: this frame aims that
-            // many refreshes later, so the queue drains; readings are
-            // judged again from this frame on.
-            let shift = self.skip_due * self.grid.period_ns();
+            // many refreshes later, so the queue drains (less the
+            // refreshes a present deadline's target leaves empty already);
+            // readings are judged again from this frame on.
+            let shift = self.skip_due.saturating_sub(waited) * self.grid.period_ns();
             plan.target_ns += shift;
             plan.start_ns += shift;
             plan.call_ns += shift;
@@ -1488,7 +1541,10 @@ impl Pacer {
             // stalls, still makes every frame, on a refresh still ahead.
             self.counts.replans += 1;
             let again = plan.replanned;
-            plan = self.plan_at(now_ns, work_ns);
+            plan = match present_ns {
+                Some(present_ns) => self.present_plan(now_ns, work_ns, present_ns).0,
+                None => self.plan_at(now_ns, work_ns),
+            };
             if checking && plan.after_idle {
                 // Planned again after idle, it would say nothing of a
                 // stream's path: the check is dropped, as above.
@@ -1498,7 +1554,8 @@ impl Pacer {
             }
             plan.replanned = true;
             self.plan = Some(plan);
-            if !again && now_ns < plan.start_ns {
+            // A present deadline's holds no plan: it starts at once.
+            if !again && present_ns.is_none() && now_ns < plan.start_ns {
                 return PaceDecision::WaitUntil(plan.start_ns);
             }
         }
@@ -1528,6 +1585,22 @@ impl Pacer {
         };
         self.pending = Some(pending);
         PaceDecision::Start(self.start_of(&pending))
+    }
+
+    /// When [`Self::decide_for`] starts the frame a present deadline
+    /// `present_ns` wants, deciding at `now_ns` for `work_ns` of work:
+    /// while that is ahead, it answers `WaitUntil` of it. With no write, so
+    /// a host can park on it before anything else (F-446). `None` when it
+    /// would not plan: no display, or the started frame's present call is
+    /// not made.
+    pub fn present_start(&self, now_ns: u64, work_ns: u64, present_ns: u64) -> Option<u64> {
+        if self.display.is_none_or(|display| display.period_ns == 0)
+            || self.pending.is_some_and(|pending| !pending.called)
+        {
+            return None;
+        }
+        let (plan, waited) = self.present_plan_of(now_ns, work_ns, present_ns);
+        Some(self.present_start_of(plan, waited, now_ns, work_ns))
     }
 
     /// The start the host is given for `pending`.
@@ -1647,25 +1720,156 @@ impl Pacer {
 
     /// [`Self::plan_at`] with the lead planned warm or `cold`.
     fn plan_with(&mut self, now_ns: u64, work_ns: u64, cold: bool) -> Plan {
-        let period = self.grid.period_ns();
         let (m, lead) = self.lead(cold);
-        let mut need = add_signed(now_ns.saturating_add(work_ns), m);
-        if let Some(last) = self.last_target_ns {
-            need = need.max(last + period / 2 + 1);
-        }
-        let on_grid = self.grid.anchor_ns().is_some();
+        let need = self.need(now_ns, work_ns, m);
         let target_ns = self.grid.at_or_after(need);
+        self.plan_on(target_ns, work_ns, m, lead)
+    }
+
+    /// [`Self::plan_at`] with no write: what it would plan at `now_ns`.
+    fn plan_at_of(&self, now_ns: u64, work_ns: u64) -> Plan {
+        let plan = self.plan_of(now_ns, work_ns, false);
+        if plan.after_idle && self.plan_kind != PacePlan::Call {
+            return self.plan_of(now_ns, work_ns, true);
+        }
+        plan
+    }
+
+    /// [`Self::plan_with`] with no write.
+    fn plan_of(&self, now_ns: u64, work_ns: u64, cold: bool) -> Plan {
+        let (m, lead) = self.lead_of(cold);
+        let target_ns = self.grid.target_for(self.need(now_ns, work_ns, m));
+        self.plan_on(target_ns, work_ns, m, lead)
+    }
+
+    /// When a frame deciding at `now_ns` with a lead of `m` can reach the
+    /// glass: `now + work + m`, and more than half a period after the
+    /// previous target.
+    fn need(&self, now_ns: u64, work_ns: u64, m: i64) -> u64 {
+        let need = add_signed(now_ns.saturating_add(work_ns), m);
+        self.last_target_ns
+            .map_or(need, |last| need.max(last + self.grid.period_ns() / 2 + 1))
+    }
+
+    /// The plan of a frame aimed at `target_ns` and called `m` (planned as
+    /// `lead`) before it.
+    fn plan_on(&self, target_ns: u64, work_ns: u64, m: i64, lead: Lead) -> Plan {
         let call_ns = add_signed(target_ns, -m);
         Plan {
             target_ns,
             start_ns: call_ns.saturating_sub(work_ns),
             call_ns,
             reserve_ns: m,
-            on_grid,
+            on_grid: self.grid.anchor_ns().is_some(),
             after_idle: self.after_idle(target_ns),
             lead,
             replanned: false,
         }
+    }
+
+    /// The plan of the frame a present deadline `present_ns` wants (F-446),
+    /// deciding at `now_ns`, with no write: the first target whose glass
+    /// ([`Self::glass_on`]) is at or after the deadline, among those whose
+    /// start is still on time (no more than the start's tolerance past
+    /// `now_ns`, rule 1), led as [`Self::plan_at`] leads a frame on it
+    /// (cold after idle). Returns it with the refreshes it leaves empty
+    /// after the newest started frame's target (the first target after it
+    /// counts none), which a skip due counts as skipped: counted from that
+    /// target, not from `now_ns`, they stay the same as the wait passes,
+    /// so the start a wait parks on is the one it wakes to. O(1): at most
+    /// drawables + floor targets up to the after-idle edge, then the
+    /// candidate from the offset wanted and a step either way.
+    fn present_plan_of(&self, now_ns: u64, work_ns: u64, present_ns: u64) -> (Plan, u64) {
+        let tolerance = (work_ns / 2).max(PACE_MAX_SPIN_NS);
+        let first = self.plan_at_of(now_ns.saturating_sub(tolerance), work_ns);
+        let target_ns = self.present_target(first.target_ns, present_ns);
+        let period = self.grid.period_ns().max(1);
+        let next = self.last_target_ns.map_or(first.target_ns, |last| {
+            self.grid.target_for(last + period / 2 + 1)
+        });
+        let waited = target_ns.saturating_sub(next) / period;
+        if target_ns == first.target_ns {
+            return (first, waited);
+        }
+        let cold = self.after_idle(target_ns) && self.plan_kind != PacePlan::Call;
+        let (m, lead) = self.lead_of(cold);
+        (self.plan_on(target_ns, work_ns, m, lead), waited)
+    }
+
+    /// [`Self::present_plan_of`] for a frame that starts: the writes
+    /// [`Self::plan_at`] takes first (the reserve's warm schedule: E's
+    /// anchor on a key's first warm plan and the recent median; the grid's
+    /// provisional anchor), then the plan, which they leave as it was
+    /// solved but for a cold plan's margin, read after them as `plan_at`
+    /// reads it.
+    fn present_plan(&mut self, now_ns: u64, work_ns: u64, present_ns: u64) -> (Plan, u64) {
+        let _ = self
+            .reserve
+            .schedule(self.gpu_predicted, false, self.fixed_lead_ns);
+        let solved = self.present_plan_of(now_ns, work_ns, present_ns);
+        self.grid.hold_provisional(solved.0.target_ns);
+        solved
+    }
+
+    /// The first target at or after `first_ns` whose glass is at or after
+    /// `present_ns`. Up to the after-idle edge the glass offset slews from
+    /// the newest started frame's, so it can stand a refresh or more above
+    /// the offset an after-idle frame takes at once, and the glass can go
+    /// back across that edge: those targets (at most drawables + floor of
+    /// them) are tried in turn. From there on the glass never goes back as
+    /// the target moves on.
+    fn present_target(&self, first_ns: u64, present_ns: u64) -> u64 {
+        let floor = self.window.floor();
+        let period = self.grid.period_ns().max(1);
+        let reaches = |target_ns: u64| self.glass_on(target_ns, floor) >= present_ns;
+        let mut low = first_ns;
+        if let Some(last) = self.last_target_ns {
+            let edge = last.saturating_add(self.queue_ns(floor));
+            while low <= edge {
+                if reaches(low) {
+                    return low;
+                }
+                low += period;
+            }
+        }
+        let wanted = self.glass.wanted(floor, period);
+        let ahead = present_ns.saturating_sub(wanted).saturating_sub(low);
+        let mut target_ns = low.saturating_add(ahead.div_ceil(period).saturating_mul(period));
+        while target_ns > low && reaches(target_ns - period) {
+            target_ns -= period;
+        }
+        while !reaches(target_ns) {
+            target_ns += period;
+        }
+        target_ns
+    }
+
+    /// The glass a frame aimed at `target_ns` would take on the floor
+    /// `floor` ([`GlassClock::solve`]): what its start commits.
+    fn glass_on(&self, target_ns: u64, floor: Option<i64>) -> u64 {
+        let after_idle = self.after_idle_on(target_ns, floor);
+        self.glass
+            .solve(target_ns, after_idle, floor, self.grid.period_ns())
+            .glass_ns
+    }
+
+    /// When [`Self::decide_for`] starts `plan`, solved for a present
+    /// deadline with `waited` refreshes empty after the newest started
+    /// frame's target: on the skip due less those refreshes (none after
+    /// idle), at the ceiling for a rise check due, and never before the
+    /// started frame's call.
+    fn present_start_of(&self, mut plan: Plan, waited: u64, now_ns: u64, work_ns: u64) -> u64 {
+        if !plan.after_idle {
+            let shift = self.skip_due.saturating_sub(waited) * self.grid.period_ns();
+            plan.target_ns += shift;
+            plan.start_ns += shift;
+            plan.call_ns += shift;
+            if self.check.is_some_and(|check| !check.planned) {
+                plan = self.at_ceiling(plan, now_ns, work_ns);
+            }
+        }
+        self.pending
+            .map_or(plan.start_ns, |pending| plan.start_ns.max(pending.call_ns))
     }
 
     /// The call lead for the next frame and what it was planned from (rule
@@ -1673,14 +1877,28 @@ impl Pacer {
     /// plan's m; the one-sided plan's m + max(0, g_hat − g_ref), within the
     /// ceiling, once m is learned and the frame is warm.
     fn lead(&mut self, cold: bool) -> (i64, Lead) {
+        let scheduled = self
+            .reserve
+            .schedule(self.gpu_predicted, cold, self.fixed_lead_ns);
+        self.lead_from(scheduled, cold)
+    }
+
+    /// [`Self::lead`] with no write ([`ReserveController::scheduled`]).
+    fn lead_of(&self, cold: bool) -> (i64, Lead) {
+        let scheduled = self
+            .reserve
+            .scheduled(self.gpu_predicted, cold, self.fixed_lead_ns);
+        self.lead_from(scheduled, cold)
+    }
+
+    /// The call lead and its plan from the reserve's `scheduled`.
+    fn lead_from(&self, scheduled: Option<Scheduled>, cold: bool) -> (i64, Lead) {
         let Some(Scheduled {
             lead_ns,
             margin_ns,
             held,
             held_at_minimum,
-        }) = self
-            .reserve
-            .schedule(self.gpu_predicted, cold, self.fixed_lead_ns)
+        }) = scheduled
         else {
             return (0, Lead::default());
         };
@@ -1709,13 +1927,21 @@ impl Pacer {
     /// (drawables + floor) refreshes after the previous target, so every
     /// frame before it has reached the glass (rule 4).
     fn after_idle(&self, target_ns: u64) -> bool {
-        let Some(last) = self.last_target_ns else {
-            return false;
-        };
+        self.after_idle_on(target_ns, self.window.floor())
+    }
+
+    /// [`Self::after_idle`] on the floor `floor`.
+    fn after_idle_on(&self, target_ns: u64, floor: Option<i64>) -> bool {
+        self.last_target_ns
+            .is_some_and(|last| target_ns > last.saturating_add(self.queue_ns(floor)))
+    }
+
+    /// The deepest queue in front of a frame on the floor `floor`: drawables
+    /// + floor refreshes.
+    fn queue_ns(&self, floor: Option<i64>) -> u64 {
         let drawables = self.display.map_or(1, |display| display.drawables());
-        let floor = self.window.floor().unwrap_or(0).max(0).unsigned_abs();
-        let queue = (u64::from(drawables) + floor).saturating_mul(self.grid.period_ns());
-        target_ns > last.saturating_add(queue)
+        let floor = floor.unwrap_or(0).max(0).unsigned_abs();
+        (u64::from(drawables) + floor).saturating_mul(self.grid.period_ns())
     }
 
     /// The started frame asked for its drawable at `asked_ns` (its build
@@ -2284,6 +2510,13 @@ mod tests {
         /// the pacer in this state; `stopped` says it did.
         stop: Option<fn(&Pacer) -> bool>,
         stopped: bool,
+        /// A present deadline every decide is for (F-446,
+        /// [`Pacer::decide_for`]), and the pacer as the newest frame
+        /// started for one found it.
+        present: Option<u64>,
+        present_before: Option<Pacer>,
+        /// The waits decided for a present deadline.
+        present_waits: u64,
     }
 
     impl Sim {
@@ -2329,6 +2562,9 @@ mod tests {
                 call_late_of: None,
                 stop: None,
                 stopped: false,
+                present: None,
+                present_before: None,
+                present_waits: 0,
             }
         }
 
@@ -2438,12 +2674,20 @@ mod tests {
             Some(at)
         }
 
-        /// Run `count` more frames, or fewer if `stop` stops it.
+        /// Run `count` more frames, or fewer if `stop` stops it. With a
+        /// present deadline, each wait is checked to write nothing (but the
+        /// plan it drops) and to be the start the pure solve gives.
         fn run(&mut self, count: u64) {
             let end = self.frames + count;
             while self.frames < end && !self.stopped {
-                match self.pacer.decide(self.now, WORK) {
+                let before = self.present.map(|_| {
+                    let mut pacer = self.pacer.clone();
+                    pacer.plan = None;
+                    pacer
+                });
+                match self.pacer.decide_for(self.now, WORK, self.present) {
                     PaceDecision::Start(start) => {
+                        self.present_before = before;
                         let id = self.frames;
                         self.frames += 1;
                         self.starts.push(start);
@@ -2502,6 +2746,15 @@ mod tests {
                     }
                     PaceDecision::WaitUntil(at) => {
                         assert!(at > self.now, "a wait into the past");
+                        if let (Some(present), Some(before)) = (self.present, &before) {
+                            assert_eq!(
+                                format!("{:?}", self.pacer),
+                                format!("{before:?}"),
+                                "a present deadline's wait writes nothing"
+                            );
+                            assert_eq!(self.pacer.present_start(self.now, WORK, present), Some(at));
+                            self.present_waits += 1;
+                        }
                         self.deliver(at);
                     }
                     other => panic!("{other:?} at {}", self.now),
@@ -6306,5 +6559,316 @@ mod tests {
         assert_eq!(first.glass_ns, first.target_ns, "from offset 0");
         assert_slewed(&sim.starts, from);
         assert_eq!(offsets(&sim.starts[from..]).last(), Some(&(2 * t)));
+    }
+
+    /// F-446: the frame a registration's `PresentAt(at)` wants, as all the
+    /// demand: run until it starts (each wait checked by [`Sim::run`]).
+    fn present_frame(sim: &mut Sim, at: u64) -> PaceStart {
+        sim.present = Some(at);
+        sim.run(1);
+        sim.present = None;
+        *sim.starts.last().expect("a frame started")
+    }
+
+    /// The first target from `first` on whose glass reaches `at`, by a
+    /// linear scan: [`Pacer::present_target`]'s reference.
+    fn scanned(pacer: &Pacer, first: u64, at: u64) -> u64 {
+        let floor = pacer.window.floor();
+        let mut target = first;
+        while pacer.glass_on(target, floor) < at {
+            target += pacer.grid.period_ns();
+        }
+        target
+    }
+
+    /// F-446: the present solve's target is the first from the first
+    /// feasible one on whose glass reaches the deadline, as a linear scan
+    /// finds it: in a steady stream on each display, mid-slew from below
+    /// and above the floor's offset (from above, the glass goes back
+    /// across the after-idle edge), on a new display's grid and before any
+    /// frame; from first targets either side of the edge, for deadlines
+    /// at each glass and between, from before the first target's glass to
+    /// 30 refreshes on.
+    #[test]
+    fn the_present_target_is_the_first_whose_glass_reaches_the_deadline() {
+        let mut states = Vec::new();
+        for (display, depth, other) in [(DELL, 1, LG), (PANEL, 2, DELL), (LG, 1, PANEL)] {
+            let t = display.period_ns;
+            let mut sim = Sim::new(display, depth, 250 * US as i64, MS);
+            sim.run(200);
+            let target = sim.pacer.glass.target_ns.expect("a frame");
+            states.push(sim.pacer.clone());
+            for offset in [0, 3 * t, 5 * t / 2] {
+                let mut pacer = sim.pacer.clone();
+                pacer.glass.offset_ns = offset;
+                pacer.glass.glass_ns = target + offset;
+                states.push(pacer);
+            }
+            let mut moved = sim.pacer.clone();
+            moved.follow(other);
+            states.push(moved);
+        }
+        let mut fresh = call_pacer();
+        fresh.follow(DELL);
+        states.push(fresh);
+        let mut checked = 0;
+        for (state, pacer) in states.iter().enumerate() {
+            let t = pacer.grid.period_ns();
+            let floor = pacer.window.floor();
+            let last = pacer.last_target_ns.unwrap_or(BASE);
+            for k in 1..=8 {
+                let first = last + k * t;
+                let glass: Vec<u64> = (0..32)
+                    .map(|n| pacer.glass_on(first + n * t, floor))
+                    .collect();
+                let from = glass[0].saturating_sub(2 * t);
+                let between = (0..32 * 7).map(|n| from + n * t / 7 + 13);
+                for at in glass.iter().copied().chain(between) {
+                    assert_eq!(
+                        pacer.present_target(first, at),
+                        scanned(pacer, first, at),
+                        "state {state}: first {k}, at {at}"
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 30_000, "{checked}");
+    }
+
+    /// F-446 on each display: a present deadline 0.3 T or 0.7 T into a
+    /// refresh, near (from inside the stream's queue to 20 refreshes on)
+    /// or after a rest, starts the first frame whose glass is at or after
+    /// it: the frame lands there, within a refresh of the deadline, the
+    /// target before it would not reach the deadline, and its present call
+    /// is made m before its target, as every frame's: no latency is added.
+    #[test]
+    fn a_present_deadline_starts_the_first_frame_on_the_glass_at_or_after_it() {
+        for (name, display, depth) in [("DELL", DELL, 1), ("panel", PANEL, 2), ("LG", LG, 1)] {
+            let t = display.period_ns;
+            for rest in [false, true] {
+                for tenths in [3, 7] {
+                    for ahead in [0, 1, 2, 3, 20] {
+                        let case = format!("{name} rest {rest} {tenths}/10 ahead {ahead}");
+                        let mut sim = Sim::new(display, depth, 250 * US as i64, MS);
+                        sim.run(200);
+                        while sim.pacer.skip_due > 0 || sim.pacer.check.is_some() {
+                            sim.run(1);
+                        }
+                        let last = *sim.starts.last().expect("a frame");
+                        assert_eq!(last.glass_ns - last.target_ns, depth * t, "{case}");
+                        if rest {
+                            sim.deliver(sim.now + 250 * MS);
+                        }
+                        // The newest glass, or after a rest the first refresh
+                        // on its grid a frame started now could reach.
+                        let refresh = if rest {
+                            last.glass_ns + (sim.now + 3 * t - last.glass_ns).div_ceil(t) * t
+                        } else {
+                            last.glass_ns
+                        };
+                        let at = refresh + ahead * t + tenths * t / 10;
+                        let waits = sim.present_waits;
+                        let start = present_frame(&mut sim, at);
+                        assert!(sim.present_waits - waits <= 1, "{case}: woken to its start");
+                        let id = sim.starts.len() - 1;
+                        let before = sim.present_before.as_ref().expect("its pacer");
+                        assert!(start.glass_ns >= at, "{case}");
+                        assert!(start.glass_ns - at < t, "{case}");
+                        assert!(
+                            before.glass_on(start.target_ns - t, before.floor()) < at,
+                            "{case}: the target before reaches it"
+                        );
+                        assert_eq!(sim.frame_glass[id], Some(start.glass_ns), "{case}");
+                        assert_eq!(
+                            start.target_ns - start.call_ns,
+                            last.target_ns - last.call_ns,
+                            "{case}: m"
+                        );
+                        assert!(sim.late_calls(id).is_empty(), "{case}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// F-446: a present deadline holds no plan. Its decide drops a plan
+    /// held for other demand and writes nothing more while it waits; once
+    /// the deadline leaves, the next frame is planned as if it had never
+    /// been there.
+    #[test]
+    fn a_present_deadline_holds_nothing_while_it_waits() {
+        let t = DELL.period_ns;
+        let mut sim = dell(600 * US);
+        sim.run(200);
+        sim.deliver(sim.now + 250 * MS);
+        let untouched = sim.pacer.clone();
+        assert!(matches!(
+            sim.pacer.decide(sim.now, WORK),
+            PaceDecision::WaitUntil(_)
+        ));
+        assert!(sim.pacer.plan.is_some(), "input's plan, held");
+        let at = sim.now + 20 * t;
+        let decision = sim.pacer.decide_for(sim.now, WORK, Some(at));
+        let solved = untouched.present_start(sim.now, WORK, at);
+        assert_eq!(decision, PaceDecision::WaitUntil(solved.expect("a start")));
+        assert_eq!(format!("{:?}", sim.pacer), format!("{untouched:?}"));
+        let later = sim.now + 3 * t;
+        let mut never = untouched;
+        assert_eq!(sim.pacer.decide(later, WORK), never.decide(later, WORK));
+        assert_eq!(format!("{:?}", sim.pacer), format!("{never:?}"));
+    }
+
+    /// F-446: a skip due is taken when a present deadline's frame starts,
+    /// less the refreshes its wait passed: with two due, a deadline the
+    /// first target reaches aims two refreshes later, one a refresh on
+    /// aims one later, and one two or three on aims at its own target. In
+    /// each the skip is spent and readings are judged from the frame on.
+    /// Input in the wait takes the skip whole.
+    #[test]
+    fn a_skip_due_is_served_by_a_present_deadlines_wait() {
+        let t = DELL.period_ns;
+        for (waits, shift) in [(0, 2), (1, 1), (2, 0), (3, 0)] {
+            let mut sim = dell(600 * US);
+            sim.run(200);
+            assert_eq!(sim.pacer.skip_due, 0);
+            sim.pacer.skip_due = 2;
+            let (first, _) = sim.pacer.present_plan_of(sim.now, WORK, 0);
+            let wanted = first.target_ns + waits * t;
+            let at = sim.pacer.glass_on(wanted, sim.pacer.floor()) - t / 3;
+            let start = present_frame(&mut sim, at);
+            assert!(sim.present_waits <= 1, "waits {waits}: woken to its start");
+            assert!(!sim.pacer.after_idle(start.target_ns), "waits {waits}");
+            assert_eq!(start.target_ns, wanted + shift * t, "waits {waits}");
+            assert_eq!(sim.pacer.skip_due, 0, "waits {waits}");
+            assert_eq!(sim.pacer.judge_from, Some(start.target_ns));
+        }
+        let mut sim = dell(600 * US);
+        sim.run(200);
+        sim.pacer.skip_due = 2;
+        let (first, _) = sim.pacer.present_plan_of(sim.now, WORK, 0);
+        let at = sim
+            .pacer
+            .glass_on(first.target_ns + 3 * t, sim.pacer.floor());
+        assert!(matches!(
+            sim.pacer.decide_for(sim.now, WORK, Some(at)),
+            PaceDecision::WaitUntil(_)
+        ));
+        assert_eq!(sim.pacer.skip_due, 2, "the wait takes nothing");
+        sim.run(1);
+        let start = sim.starts.last().expect("input's frame");
+        assert_eq!(start.target_ns, first.target_ns + 2 * t, "input: whole");
+    }
+
+    /// F-446 mid-slew down: the newest frame's glass offset 3 T over a
+    /// floor of 1 (as after the floor fell), the glass of the target on the
+    /// after-idle edge still slews down from it and stands above the glass
+    /// of the next target, which takes the floor's offset at once. A
+    /// deadline between the two takes the target on the edge, which
+    /// reaches it first; a search from the floor's offset alone would aim
+    /// two refreshes later.
+    #[test]
+    fn a_present_deadline_mid_slew_takes_the_target_before_the_edge() {
+        let t = DELL.period_ns;
+        let mut sim = dell(600 * US);
+        sim.run(200);
+        let last = sim.pacer.last_target_ns.expect("a frame");
+        sim.pacer.glass.offset_ns = 3 * t;
+        sim.pacer.glass.glass_ns = last + 3 * t;
+        let floor = sim.pacer.floor();
+        assert_eq!(floor, Some(1));
+        assert_eq!(sim.pacer.queue_ns(floor), 4 * t, "three drawables + 1");
+        let edge = last + 4 * t;
+        let (on, past) = (
+            sim.pacer.glass_on(edge, floor),
+            sim.pacer.glass_on(edge + t, floor),
+        );
+        assert!(on > past, "the glass goes back across the edge");
+        let at = past + (on - past) / 2;
+        let start = present_frame(&mut sim, at);
+        assert_eq!(start.target_ns, edge);
+        assert_eq!(start.glass_ns, on);
+    }
+
+    /// F-446: a host woken late inside the start's tolerance (up to half
+    /// the work) still starts the frame on the target it waited for: the
+    /// solve counts a start that late as on time, as `decide` does. Woken
+    /// later, the frame takes the next target, which still reaches the
+    /// deadline, and waits for its start. Neither is a late wake's replan.
+    #[test]
+    fn a_present_deadline_woken_inside_the_tolerance_keeps_its_target() {
+        let t = DELL.period_ns;
+        for (late, next) in [
+            (0, false),
+            (300 * US, false),
+            (WORK / 2, false),
+            (2 * MS, true),
+        ] {
+            let mut sim = dell(600 * US);
+            sim.run(200);
+            sim.deliver(sim.now + 250 * MS);
+            let at = sim.now + 20 * t;
+            let start = sim.pacer.present_start(sim.now, WORK, at).expect("a start");
+            let (plan, _) = sim.pacer.present_plan_of(sim.now, WORK, at);
+            let replans = sim.pacer.counts().replans;
+            sim.deliver(start + late);
+            match sim.pacer.decide_for(sim.now, WORK, Some(at)) {
+                PaceDecision::Start(started) => {
+                    assert!(!next, "late {late}");
+                    assert_eq!(started.target_ns, plan.target_ns, "late {late}");
+                }
+                PaceDecision::WaitUntil(wait) => {
+                    assert!(next, "late {late}");
+                    assert_eq!(wait, start + t);
+                }
+                other => panic!("{other:?}"),
+            }
+            assert_eq!(sim.pacer.counts().replans, replans, "late {late}");
+        }
+    }
+
+    /// F-446: the wait is solved again at every decide, so what changes in
+    /// it moves the frame: a floor read at 2 in the wait, after a rest
+    /// (where the frame takes the floor's offset at once), starts the
+    /// frame a refresh earlier for the same deadline.
+    #[test]
+    fn a_floor_read_in_a_present_deadlines_wait_moves_its_frame() {
+        let t = DELL.period_ns;
+        let mut sim = dell(600 * US);
+        sim.run(200);
+        sim.deliver(sim.now + 250 * MS);
+        let at = sim.now + 20 * t;
+        let PaceDecision::WaitUntil(first) = sim.pacer.decide_for(sim.now, WORK, Some(at)) else {
+            panic!("a wait");
+        };
+        sim.pacer.raise_floor(2, sim.now);
+        let PaceDecision::WaitUntil(moved) = sim.pacer.decide_for(sim.now, WORK, Some(at)) else {
+            panic!("a wait");
+        };
+        assert_eq!(moved, first - t);
+        let start = present_frame(&mut sim, at);
+        assert_eq!(start.glass_ns - start.target_ns, 2 * t);
+        assert!(start.glass_ns >= at && start.glass_ns - at < t);
+    }
+
+    /// F-446: a rise check due is taken by a present deadline's frame, as
+    /// by any frame's: the wait is solved to the start of a call at the
+    /// ceiling, and the start plans the check, on the deadline's target
+    /// (its wait served the skip that came with the rise).
+    #[test]
+    fn a_rise_check_due_is_taken_by_a_present_deadlines_frame() {
+        let t = DELL.period_ns;
+        let mut sim = with_a_check();
+        let ceiling = sim.pacer.reserve().ceiling_ns().expect("a ceiling");
+        let (first, _) = sim.pacer.present_plan_of(sim.now, WORK, 0);
+        let wanted = first.target_ns + 2 * t;
+        let at = sim.pacer.glass_on(wanted, sim.pacer.floor()) - t / 3;
+        let solved = sim.pacer.present_start(sim.now, WORK, at).expect("a start");
+        assert_eq!(solved, add_signed(wanted, -ceiling) - WORK);
+        let start = present_frame(&mut sim, at);
+        assert!(sim.pacer.check.is_some_and(|check| check.planned));
+        assert_eq!(start.target_ns, wanted);
+        assert_eq!(start.reserve_ns, ceiling);
+        assert_eq!(start.call_ns, add_signed(wanted, -ceiling));
     }
 }

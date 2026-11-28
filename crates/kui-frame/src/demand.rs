@@ -82,9 +82,12 @@ impl From<Lane> for FrameDemand {
     }
 }
 
-/// What a frame registration wants after it fired. This is a KUI type, not
-/// `std::ops::ControlFlow`, because deadline demand (the caret toggle, a
-/// tooltip delay, an idle fade) needs `WaitUntil`.
+/// What a frame registration wants after it fired.
+///
+/// This is a KUI type, not `std::ops::ControlFlow`, because deadline demand
+/// (the caret toggle, a tooltip delay, an idle fade) needs `WaitUntil`, and
+/// a timed step on the frame clock (a slow loop's next step, a delayed
+/// start) needs `PresentAt`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ControlFlow {
     /// Fire again in the next slot.
@@ -94,22 +97,68 @@ pub enum ControlFlow {
     /// itself produces when its slot is free, or a pointer frame that starts
     /// after it in the same slot.
     WaitUntil(Instant),
+    /// Fire again in the first frame on the glass at or after this instant,
+    /// on the frame's sample clock (F-446): the first frame that samples at
+    /// or after it, so its step shows. Under a pacer that is the first
+    /// target whose glass estimate is at or after it, solved against the
+    /// live grid, work and lead as late as that frame can start; on the
+    /// slots, the first slot whose target is at or after it. A frame woken
+    /// a lead before it instead could sample a refresh early and show
+    /// nothing.
+    PresentAt(Instant),
+    /// Both deadlines of a merge (they are on different clocks, so neither
+    /// is turned into the other): the first frame that starts at or after
+    /// `start`, or that is on the glass at or after `present`, whichever
+    /// comes first.
+    Either {
+        /// The `WaitUntil` deadline.
+        start: Instant,
+        /// The `PresentAt` deadline.
+        present: Instant,
+    },
     /// Stop firing; the registration stays registered but demands nothing.
     Break,
 }
 
 impl ControlFlow {
     /// The combined want of two registrations: `Continue` wins, then the
-    /// earlier `WaitUntil`; `Break` is the identity.
+    /// earlier `WaitUntil` and the earlier `PresentAt`, both kept (as
+    /// [`Self::Either`] when there are both); `Break` is the identity.
     #[must_use]
     pub fn merge(self, other: Self) -> Self {
-        match (self, other) {
-            (Self::Continue, _) | (_, Self::Continue) => Self::Continue,
-            (Self::WaitUntil(a), Self::WaitUntil(b)) => Self::WaitUntil(a.min(b)),
-            (Self::WaitUntil(at), Self::Break) | (Self::Break, Self::WaitUntil(at)) => {
-                Self::WaitUntil(at)
-            }
-            (Self::Break, Self::Break) => Self::Break,
+        if self == Self::Continue || other == Self::Continue {
+            return Self::Continue;
+        }
+        let earlier = |a: Option<Instant>, b: Option<Instant>| match (a, b) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let start = earlier(self.start(), other.start());
+        let present = earlier(self.present(), other.present());
+        match (start, present) {
+            (Some(start), Some(present)) => Self::Either { start, present },
+            (Some(start), None) => Self::WaitUntil(start),
+            (None, Some(present)) => Self::PresentAt(present),
+            (None, None) => Self::Break,
+        }
+    }
+
+    /// The start deadline: `WaitUntil`'s, or [`Self::Either`]'s `start`.
+    #[must_use]
+    pub const fn start(self) -> Option<Instant> {
+        match self {
+            Self::WaitUntil(start) | Self::Either { start, .. } => Some(start),
+            Self::Continue | Self::PresentAt(_) | Self::Break => None,
+        }
+    }
+
+    /// The present deadline: `PresentAt`'s, or [`Self::Either`]'s
+    /// `present`.
+    #[must_use]
+    pub const fn present(self) -> Option<Instant> {
+        match self {
+            Self::PresentAt(present) | Self::Either { present, .. } => Some(present),
+            Self::Continue | Self::WaitUntil(_) | Self::Break => None,
         }
     }
 }
@@ -174,5 +223,57 @@ mod tests {
             assert_eq!(a.merge(b), want, "{a:?} merge {b:?}");
             assert_eq!(b.merge(a), want, "{b:?} merge {a:?}");
         }
+    }
+
+    /// A start deadline and a present deadline are on different clocks:
+    /// a merge keeps the earlier of each, in either order, and `Continue`
+    /// still wins.
+    #[test]
+    fn merge_keeps_the_earlier_start_and_the_earlier_present() {
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_millis(500);
+        let t2 = t0 + Duration::from_millis(900);
+        let either = |start, present| ControlFlow::Either { start, present };
+        let cases = [
+            (
+                ControlFlow::PresentAt(t1),
+                ControlFlow::Break,
+                ControlFlow::PresentAt(t1),
+            ),
+            (
+                ControlFlow::PresentAt(t2),
+                ControlFlow::PresentAt(t1),
+                ControlFlow::PresentAt(t1),
+            ),
+            (
+                ControlFlow::PresentAt(t2),
+                ControlFlow::WaitUntil(t1),
+                either(t1, t2),
+            ),
+            (
+                ControlFlow::PresentAt(t0),
+                ControlFlow::WaitUntil(t2),
+                either(t2, t0),
+            ),
+            (either(t1, t2), ControlFlow::WaitUntil(t0), either(t0, t2)),
+            (either(t1, t2), ControlFlow::PresentAt(t0), either(t1, t0)),
+            (either(t1, t2), either(t2, t1), either(t1, t1)),
+            (either(t1, t2), ControlFlow::Break, either(t1, t2)),
+            (either(t1, t2), ControlFlow::Continue, ControlFlow::Continue),
+            (
+                ControlFlow::PresentAt(t1),
+                ControlFlow::Continue,
+                ControlFlow::Continue,
+            ),
+        ];
+        for (a, b, want) in cases {
+            assert_eq!(a.merge(b), want, "{a:?} merge {b:?}");
+            assert_eq!(b.merge(a), want, "{b:?} merge {a:?}");
+        }
+        assert_eq!(either(t1, t2).start(), Some(t1));
+        assert_eq!(either(t1, t2).present(), Some(t2));
+        assert_eq!(ControlFlow::Continue.start(), None);
+        assert_eq!(ControlFlow::PresentAt(t1).start(), None);
+        assert_eq!(ControlFlow::WaitUntil(t1).present(), None);
     }
 }
