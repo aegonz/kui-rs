@@ -9,7 +9,7 @@
 use std::marker::PhantomData;
 
 use kui_core::input::{CursorIcon, Event, Handled};
-use kui_core::layout::{Align2, Size};
+use kui_core::layout::{Align2, Size, device_px};
 use kui_core::node::MountSpec;
 use kui_core::paint::CornerRadii;
 use kui_core::phase::{
@@ -19,9 +19,7 @@ use kui_text::StyleId;
 
 use crate::button::Interaction;
 use crate::chassis::{self, ChassisMotion};
-use crate::control::{
-    content_max_width, control_cursor, control_spec, device_px, measure_labeled, press_dy,
-};
+use crate::control::{content_max_width, control_cursor, control_spec, measure_labeled, press_dy};
 use crate::feel::{Finish, Part, PartDraw, Recipe, State, paint_part, paint_part_styled};
 use crate::fx::{EffectSet, FxOverride};
 use crate::kinds;

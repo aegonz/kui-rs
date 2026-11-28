@@ -1,7 +1,7 @@
 //! [`Flex`]: children in a row or a column, with Flutter's one-commit
 //! semantics.
 
-use super::split::{Shares, pixels};
+use super::split::{Shares, device_px};
 use super::{Constraints, Fit, Size};
 use crate::node::NodeId;
 use crate::phase::{Body, MeasureCx, PlaceCx, Rd, lane};
@@ -235,15 +235,15 @@ impl Flex {
         } else {
             (0.0, cross_max)
         };
-        let gap = pixels(self.gap, scale);
+        let gap = device_px(self.gap, scale);
         // The most a child has above its baseline and below it (pixels).
         let (mut above, mut below) = (0_u64, 0_u64);
         let mut line = |cx: &MeasureCx<'_>, child: NodeId, size: Size| {
             if LINE {
-                let height = pixels(size.height, scale);
+                let height = device_px(size.height, scale);
                 let up = cx
                     .baseline(child)
-                    .map_or(height, |y| pixels(y, scale).min(height));
+                    .map_or(height, |y| device_px(y, scale).min(height));
                 above = above.max(up);
                 below = below.max(height - up);
             }
@@ -270,12 +270,12 @@ impl Flex {
             }
             let size = cx.measure(child, axis.constraints((0.0, f32::INFINITY), cross));
             line(cx, child, size);
-            used += pixels(axis.main(size), scale);
+            used += device_px(axis.main(size), scale);
             thickest = thickest.max(axis.cross(size));
         }
         let gaps = gap * count.saturating_sub(1);
         if weight > 0 {
-            let free = pixels(main_max, scale).saturating_sub(used + gaps);
+            let free = device_px(main_max, scale).saturating_sub(used + gaps);
             // Equal factors split equally, a slot a child.
             let equal = uniform != Some(0);
             let mut shares = if equal {
@@ -299,7 +299,7 @@ impl Flex {
                 };
                 let size = cx.measure(child, axis.constraints(main, cross));
                 line(cx, child, size);
-                used += pixels(axis.main(size), scale);
+                used += device_px(axis.main(size), scale);
                 thickest = thickest.max(axis.cross(size));
             }
         }
@@ -322,18 +322,18 @@ impl Flex {
     fn place_as<const LINE: bool>(&self, cx: &mut PlaceCx<'_>) {
         let (scale, axis) = (cx.scale(), self.axis);
         let size = cx.size();
-        let thickness = pixels(axis.cross(size), scale);
-        let gap = pixels(self.gap, scale);
+        let thickness = device_px(axis.cross(size), scale);
+        let gap = device_px(self.gap, scale);
         // A child's pixels above its baseline (its height without one).
         let up = |cx: &PlaceCx<'_>, child: NodeId| {
-            let height = pixels(cx.child_size(child).height, scale);
+            let height = device_px(cx.child_size(child).height, scale);
             cx.baseline(child)
-                .map_or(height, |y| pixels(y, scale).min(height))
+                .map_or(height, |y| device_px(y, scale).min(height))
         };
         let (mut count, mut used, mut line) = (0_u64, 0_u64, 0_u64);
         for child in children(cx) {
             count += 1;
-            used += pixels(axis.main(cx.child_size(child)), scale);
+            used += device_px(axis.main(cx.child_size(child)), scale);
             if LINE {
                 line = line.max(up(cx, child));
             }
@@ -341,7 +341,7 @@ impl Flex {
         if count == 0 {
             return;
         }
-        let free = pixels(axis.main(size), scale).saturating_sub(used + gap * (count - 1));
+        let free = device_px(axis.main(size), scale).saturating_sub(used + gap * (count - 1));
         // The space before the first child, and the shares between two
         // (each of `weight`).
         let (lead, mut between, weight) = match self.main {
@@ -365,7 +365,7 @@ impl Flex {
         while let Some(child) = next {
             next = cx.next_sibling(child);
             let child_size = cx.child_size(child);
-            let room = thickness.saturating_sub(pixels(axis.cross(child_size), scale));
+            let room = thickness.saturating_sub(device_px(axis.cross(child_size), scale));
             let across = match self.cross {
                 Cross::Baseline if LINE => line - up(cx, child),
                 Cross::Start | Cross::Stretch | Cross::Baseline => 0,
@@ -374,7 +374,7 @@ impl Flex {
             };
             let offset = axis.size(at as f32 / scale, across as f32 / scale);
             cx.place(child, offset.width, offset.height);
-            at += pixels(axis.main(child_size), scale) + gap;
+            at += device_px(axis.main(child_size), scale) + gap;
             if next.is_some() {
                 at += between.next(weight);
             }

@@ -3,7 +3,7 @@
 //! with centered baseline, press vertical shift, and pointer cursor.
 
 use kui_core::input::CursorIcon;
-use kui_core::layout::{EdgeInsets, Size};
+use kui_core::layout::{EdgeInsets, Size, device_px};
 use kui_core::node::{MountSpec, NodeFlags, NodeKind};
 use kui_core::phase::MeasureCx;
 use kui_text::StyleId;
@@ -40,21 +40,10 @@ pub(crate) fn control_spec(
     }
 }
 
-/// `value` in whole device pixels at `scale`, rounded to the nearest, as
-/// kui-core's containers round an inset: a negative or non-finite value
-/// counts as 0.
-pub(crate) fn device_px(value: f32, scale: f32) -> u64 {
-    let pixels = (value * scale).round();
-    if pixels.is_finite() && pixels > 0.0 {
-        pixels as u64
-    } else {
-        0
-    }
-}
-
 /// A control's horizontal chrome in whole device pixels at `scale`: its
 /// left and right insets and `extra_w` (e.g. indicator pip + gap), each
-/// rounded first.
+/// rounded first with kui-core's [`device_px`], as `Padding` rounds an
+/// inset.
 pub(crate) fn chrome_px(insets: EdgeInsets, extra_w: f32, scale: f32) -> u64 {
     device_px(insets.left, scale) + device_px(insets.right, scale) + device_px(extra_w, scale)
 }
