@@ -433,8 +433,9 @@ pub struct Frame {
     /// nothing.
     pub shown: bool,
     /// Lane marks deferred to the next frame: writes into lanes already
-    /// run, second Builds of nodes in a round, and Builds past F-132's
-    /// bounds (two a node a frame, [`MAX_ROUNDS`] rounds).
+    /// run, second Builds of nodes in a round, Builds past F-132's
+    /// bounds (two a node a frame, [`MAX_ROUNDS`] rounds), and the Measures
+    /// of nodes whose [`MeasureCx::request_build`] was refused.
     pub deferred: usize,
 }
 
@@ -630,19 +631,30 @@ impl Work {
 
 /// The Builds a node may run in one frame: one a round (F-153), and one
 /// more for F-132's re-entry when its layout changed.
-const BUILDS_PER_FRAME: u8 = 2;
+pub(crate) const BUILDS_PER_FRAME: u8 = 2;
 
 /// The layout rounds a frame runs at most (F-132): Build and Measure the
 /// first time, and again while Measure requests Builds.
 pub const MAX_ROUNDS: u8 = 8;
 
 /// When a node last built: the frame's number (0: never), the round, and
-/// its entry in that frame, from 1.
+/// its entry in that frame, from 1. Kept in the node's layout entry
+/// ([`measure::Entry::built`]), where Measure's
+/// [`MeasureCx::request_build`] reads it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct Built {
-    frame: u32,
-    round: u8,
-    entry: u8,
+pub(crate) struct Built {
+    pub(crate) frame: u32,
+    pub(crate) round: u8,
+    pub(crate) entry: u8,
+}
+
+impl Built {
+    /// Never built.
+    pub(crate) const NEVER: Self = Self {
+        frame: 0,
+        round: 0,
+        entry: 0,
+    };
 }
 
 /// Packed bits in `Tree::anim_state` (1 byte inside `Tree`'s existing padding):
@@ -662,8 +674,8 @@ const ANIM_HAS_BAND: u8 = 1 << 5;
 const ANIM_OCCLUDED: u8 = 1 << 6;
 const ANIM_NEEDS_FRAME: u8 = 1 << 7;
 
-/// The node table, each node's body, rect, Build stamp and layout entry,
-/// the work lists, and the painter.
+/// The node table, each node's body, rect and layout entry (its Build
+/// stamp in it), the work lists, and the painter.
 pub(crate) struct Tree {
     table: NodeTable,
     /// Boxed: inline, its ~640 bytes (the store's free lists, the stats)
@@ -681,7 +693,6 @@ pub(crate) struct Tree {
     /// Bumped whenever any node's `child_offsets` entry changes so
     /// [`Phases::rehover`] re-tests hover at a stationary pointer.
     offset_epoch: u64,
-    built: Vec<Built>,
     entries: Vec<Entry>,
     /// Each node's dry-query state (only dry queries read it).
     dry: Vec<Dry>,
@@ -897,7 +908,6 @@ impl Tree {
             self.bodies.resize_with(index + 1, || None);
             self.rects.resize(index + 1, [0.0; 4]);
             self.child_offsets.resize(index + 1, [0.0; 2]);
-            self.built.resize(index + 1, Built::default());
             self.entries.resize(index + 1, Entry::NONE);
             self.dry.resize(index + 1, Dry::default());
             self.work.dry_used.resize(index + 1, false);
@@ -906,7 +916,6 @@ impl Tree {
         self.rects[index] = [0.0; 4];
         self.child_offsets[index] = [0.0; 2];
         // A new node in a reused slot has not built, nor been measured.
-        self.built[index] = Built::default();
         self.entries[index] = Entry::NONE;
         self.dry[index] = Dry::default();
         self.work.dry_used[index] = false;
@@ -1418,8 +1427,6 @@ pub struct Phases {
     pass: u32,
     /// The frame's number, for the Build stamps (0: never built).
     number: u32,
-    /// The frame's layout round, from 1 (F-132).
-    round: u8,
     visits: Visits,
     root: NodeId,
     input: dispatch::InputState,
@@ -1533,7 +1540,6 @@ impl Phases {
             rects: Vec::with_capacity(config.nodes),
             child_offsets: Vec::with_capacity(config.nodes),
             offset_epoch: 0,
-            built: Vec::with_capacity(config.nodes),
             entries: Vec::with_capacity(config.nodes),
             dry: Vec::with_capacity(config.nodes),
             deepest: 0,
@@ -1598,7 +1604,6 @@ impl Phases {
             deferred: Vec::new(),
             pass: 0,
             number: 0,
-            round: 1,
             visits: Visits::ZERO,
             root,
             input: dispatch::InputState::new(),
@@ -2815,16 +2820,35 @@ impl Phases {
     /// after Build's pass is deferred, so a frame with no request skips
     /// this. Past [`MAX_ROUNDS`] the requests are deferred to
     /// the next frame, and the cap is counted.
+    ///
+    /// A [`MeasureCx::request_build`] lists its node here too: granted, its
+    /// Build; refused (flagged `retry`), its Measure, deferred to the next
+    /// frame, where it can ask again. Only a round refuses one (it needs a
+    /// node that built twice this frame, or the last round), so a frame
+    /// with no request still skips this. The loop ends when no Build is
+    /// listed, or at [`MAX_ROUNDS`], whoever lists the Builds: a frame
+    /// runs at most that many rounds.
     fn rounds(&mut self, full: bool, delta: &mut FrameDelta) {
         loop {
-            let Tree { table, work, .. } = &mut self.tree;
+            let Tree {
+                table,
+                work,
+                entries,
+                ..
+            } = &mut self.tree;
             for node in self.layout.requests.drain(..) {
-                dirty(table, work, node, BUILD);
+                let entry = &mut entries[node.index() as usize];
+                if entry.retry {
+                    entry.retry = false;
+                    self.deferred.push((node, MEASURE));
+                } else {
+                    dirty(table, work, node, BUILD);
+                }
             }
             if work.is_empty(BUILD) {
                 return;
             }
-            if self.round == MAX_ROUNDS {
+            if self.layout.round == MAX_ROUNDS {
                 while let Some(node) = work.pop(BUILD) {
                     if let Some(lanes) = table.lanes_mut(node) {
                         lanes.remove(LaneBits::from_bits(1 << BUILD));
@@ -2837,7 +2861,7 @@ impl Phases {
                 self.visits.round_cap();
                 return;
             }
-            self.round += 1;
+            self.layout.round += 1;
             self.visits.round();
             self.lanes(BUILD..=MEASURE, full, delta);
         }
@@ -2847,12 +2871,12 @@ impl Phases {
     /// marks listed, the drain and ingest, a FULL frame's marks, and
     /// every node's Semantics when it is owed.
     fn begin(&mut self, full: bool) {
-        self.round = 1;
+        self.layout.round = 1;
         self.number = self.number.wrapping_add(1);
         if self.number == 0 {
             // Wrapped: no stamp may name a frame to come.
-            self.tree.built.fill(Built::default());
             for entry in &mut self.tree.entries {
+                entry.built = Built::NEVER;
                 entry.touched = 0;
                 entry.moved = 0;
             }
@@ -3383,22 +3407,23 @@ impl Phases {
     /// stops a strict debug build) or twice this frame (F-132's bound: the
     /// program did nothing wrong, so no stop).
     fn enter_build(&mut self, node: NodeId) -> bool {
-        let built = &mut self.tree.built[node.index() as usize];
+        let current = self.layout.round;
+        let built = &mut self.tree.entries[node.index() as usize].built;
         let (round, entry) = if built.frame == self.number {
             (built.round, built.entry)
         } else {
             (0, 0)
         };
-        if round != self.round && entry < BUILDS_PER_FRAME {
+        if round != current && entry < BUILDS_PER_FRAME {
             *built = Built {
                 frame: self.number,
-                round: self.round,
+                round: current,
                 entry: entry + 1,
             };
             return true;
         }
         assert!(
-            !(round == self.round && cfg!(debug_assertions) && self.config.strict_phase_writes),
+            !(round == current && cfg!(debug_assertions) && self.config.strict_phase_writes),
             "Build of {node:?} was marked again after it built in this round; it builds next \
              frame (Config::strict_phase_writes)"
         );
