@@ -668,7 +668,9 @@ fn confirmed_cut(
 /// The longest grapheme prefix of `text` that fits on one line of
 /// `max_width` with the ellipsis after it: a binary search that shapes
 /// each candidate it tries, with `flags`, writing candidates into
-/// `scratch.cut`. The ellipsis alone fits.
+/// `scratch.cut`. The ellipsis alone fits. When the last candidate tried
+/// is the cut (it fit), its shape is left in the buffer and handed back
+/// with its size.
 fn searched_cut(
     buffer: &mut Buffer,
     font_system: &mut CosmicFontSystem,
@@ -696,21 +698,30 @@ fn searched_cut(
     };
     let mut low = 0;
     let mut high = ends.len();
+    // The last candidate's size while it is the buffer's shape and the
+    // cut: a candidate that fits becomes `low`, one that does not is left
+    // in the buffer instead.
+    let mut held = None;
     while low < high {
         let mid = (low + high).div_ceil(2);
         cut.clear();
         cut.push_str(prefix(mid));
         cut.push_str(ELLIPSIS);
-        if measure_single_line_width(buffer, font_system, cut, style, flags) <= max_width {
+        let size = measure_single_line(buffer, font_system, cut, style, flags);
+        if size.width <= max_width {
             low = mid;
+            held = Some(size);
         } else {
             high = mid - 1;
+            held = None;
         }
     }
-    cut.clear();
-    cut.push_str(prefix(low));
-    cut.push_str(ELLIPSIS);
-    Ellipsized::cut()
+    if held.is_none() {
+        cut.clear();
+        cut.push_str(prefix(low));
+        cut.push_str(ELLIPSIS);
+    }
+    Ellipsized::Cut { shaped: held }
 }
 
 /// The width of `text` shaped on one line in `buffer`, which keeps the
@@ -753,8 +764,9 @@ fn visual_line_count(buffer: &Buffer) -> u32 {
 /// binary search, but with a *line-count* predicate — wrapping at
 /// `max_width` already guarantees each line fits the width, so only the
 /// line budget needs checking. Returns the text whole, with the probe's
-/// shape, when it already fits, and an empty cut when not even the
-/// ellipsis fits on one line.
+/// shape, when it already fits, the cut with its shape when the search's
+/// last candidate is the cut, and an empty cut when not even the ellipsis
+/// fits on one line.
 fn ellipsize_to_max_lines(
     buffer: &mut Buffer,
     font_system: &mut CosmicFontSystem,
@@ -821,19 +833,33 @@ fn ellipsize_to_max_lines(
     };
     let mut low = 0;
     let mut high = ends.len();
+    // Whether the last candidate is the buffer's shape and the cut, as in
+    // the single-line search.
+    let mut held = false;
 
     while low < high {
         let mid = (low + high).div_ceil(2);
         cut.clear();
         cut.push_str(prefix(mid));
         cut.push_str(ELLIPSIS);
-        if fits(buffer, font_system, cut) {
+        held = fits(buffer, font_system, cut);
+        if held {
             low = mid;
         } else {
             high = mid - 1;
         }
     }
 
+    if held {
+        // Measured as `TextBuffer::new_in` measures wrapping text.
+        return Ellipsized::Cut {
+            shaped: Some(measure_buffer(
+                buffer,
+                line_budget,
+                style.shape.letter_spacing,
+            )),
+        };
+    }
     cut.clear();
     cut.push_str(prefix(low));
     cut.push_str(ELLIPSIS);
@@ -1782,6 +1808,113 @@ mod tests {
         assert_eq!(ctx.scratch.cut, cut);
         assert_eq!((work2.texts_shaped, work2.cut_searches), (2, 0));
         assert_eq!(laid_out(&held(buffer, &style)), laid_out(&fresh));
+    }
+
+    /// A cut the binary search finds keeps its last candidate's shape when
+    /// that candidate is the cut, so the label shapes nothing after the
+    /// search; when the last candidate did not fit, the label shapes the
+    /// cut once. Over right-to-left, mixed and two-line texts at many
+    /// widths both happen, and each kept shape and size is the cut's.
+    #[test]
+    fn a_searched_cut_keeps_its_last_candidate() {
+        use crate::TextCounters;
+        let mut fonts = tuffy().font_system();
+        let single = TextStyle::default().single_line();
+        let wrapping = TextStyle::default()
+            .max_lines(2)
+            .overflow(TextOverflow::Ellipsis);
+        let flags = CacheKeyFlags::empty();
+        // Searched cuts that kept their last candidate, and that did not.
+        let mut cuts = [0_u32; 2];
+        for (style, text) in [
+            (
+                single,
+                "\u{5e9}\u{5dc}\u{5d5}\u{5dd} \u{5e2}\u{5d5}\u{5dc}\u{5dd} \u{5e9}\u{5dc}\u{5d5}\u{5dd}",
+            ),
+            (single, "mixed \u{5e9}\u{5dc}\u{5d5}\u{5dd} text"),
+            (
+                wrapping,
+                "U.S. International Trade in Goods and Services balance report",
+            ),
+        ] {
+            let visible = style.overflow(TextOverflow::Visible);
+            let lines = style.shape.max_lines;
+            let whole = TextBuffer::new(&mut fonts, text, &visible, None).width();
+            for step in 1..=24_u8 {
+                let width = (whole * f32::from(step) / 25.0).floor().max(1.0);
+                let (mut scratch, mut metrics) = (EllipsisScratch::default(), None);
+                let mut ctx = EllipsisContext {
+                    scratch: &mut scratch,
+                    metrics: &mut metrics,
+                };
+                let mut buffer = Buffer::new_empty(PLACEHOLDER_METRICS);
+                let before = TextCounters::this_thread();
+                let got = if lines == 1 {
+                    ellipsize_single_line(
+                        &mut buffer,
+                        &mut fonts,
+                        text,
+                        &style,
+                        width,
+                        flags,
+                        &mut ctx,
+                    )
+                } else {
+                    ellipsize_to_max_lines(
+                        &mut buffer,
+                        &mut fonts,
+                        text,
+                        &style,
+                        width,
+                        flags,
+                        &mut ctx,
+                    )
+                };
+                let search = TextCounters::this_thread().since(before);
+                let Ellipsized::Cut { shaped } = got else {
+                    continue;
+                };
+                let cut = scratch.cut.clone();
+                if cut.is_empty() {
+                    continue;
+                }
+                let at = format!("{text:?} at {width}");
+                if lines == 1 {
+                    assert_eq!(search.cut_searches, 1, "anchor: {at} is searched");
+                }
+                let fresh_width = (lines > 1).then_some(width);
+                let fresh = TextBuffer::new(&mut fonts, &cut, &visible, fresh_width);
+                if let Some(size) = shaped {
+                    assert_eq!(size, fresh.size(), "{at}: the kept size");
+                    assert_eq!(
+                        laid_out(&held(buffer, &style)),
+                        laid_out(&fresh),
+                        "{at}: the kept shape"
+                    );
+                }
+                // The label searches again and shapes the cut only when
+                // the search did not keep it.
+                let before = TextCounters::this_thread();
+                let label = TextBuffer::new(&mut fonts, text, &style, Some(width));
+                let shapes = TextCounters::this_thread().since(before).texts_shaped;
+                assert_eq!(
+                    shapes,
+                    search.texts_shaped + u64::from(shaped.is_none()),
+                    "{at}: the label's shapes"
+                );
+                assert_eq!(label.size(), fresh.size(), "{at}: the label's size");
+                assert_eq!(
+                    laid_out(&label),
+                    laid_out(&fresh),
+                    "{at}: the label's shape"
+                );
+                cuts[usize::from(shaped.is_none())] += 1;
+            }
+        }
+        assert!(
+            cuts[0] > 0 && cuts[1] > 0,
+            "anchor: searched cuts kept and not kept ({cuts:?})"
+        );
     }
 
     /// A shape made in a buffer an earlier shape handed back is the shape a
