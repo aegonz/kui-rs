@@ -1814,7 +1814,8 @@ mod tests {
     /// that candidate is the cut, so the label shapes nothing after the
     /// search; when the last candidate did not fit, the label shapes the
     /// cut once. Over right-to-left, mixed and two-line texts at many
-    /// widths both happen, and each kept shape and size is the cut's.
+    /// widths both happen in each search, each cut is the search's, and
+    /// each kept shape and size is the cut's.
     #[test]
     fn a_searched_cut_keeps_its_last_candidate() {
         use crate::TextCounters;
@@ -1824,8 +1825,9 @@ mod tests {
             .max_lines(2)
             .overflow(TextOverflow::Ellipsis);
         let flags = CacheKeyFlags::empty();
-        // Searched cuts that kept their last candidate, and that did not.
-        let mut cuts = [0_u32; 2];
+        // For each search (one line, several), the cuts that kept their
+        // last candidate and those that did not.
+        let mut cuts = [[0_u32; 2]; 2];
         for (style, text) in [
             (
                 single,
@@ -1882,6 +1884,7 @@ mod tests {
                 if lines == 1 {
                     assert_eq!(search.cut_searches, 1, "anchor: {at} is searched");
                 }
+                assert_is_the_cut(&mut fonts, text, &style, width, &cut);
                 let fresh_width = (lines > 1).then_some(width);
                 let fresh = TextBuffer::new(&mut fonts, &cut, &visible, fresh_width);
                 if let Some(size) = shaped {
@@ -1908,13 +1911,48 @@ mod tests {
                     laid_out(&fresh),
                     "{at}: the label's shape"
                 );
-                cuts[usize::from(shaped.is_none())] += 1;
+                cuts[usize::from(lines > 1)][usize::from(shaped.is_none())] += 1;
             }
         }
         assert!(
-            cuts[0] > 0 && cuts[1] > 0,
-            "anchor: searched cuts kept and not kept ({cuts:?})"
+            cuts.iter().flatten().all(|&count| count > 0),
+            "anchor: each search's cuts kept and not kept ({cuts:?})"
         );
+    }
+
+    /// Asserts `cut` is the cut of `text` at `width` in `style`: on one
+    /// line, the reference search's; on several, it fits the lines, and
+    /// one grapheme more does not (the binary search tried it).
+    fn assert_is_the_cut(
+        fonts: &mut CosmicFontSystem,
+        text: &str,
+        style: &TextStyle,
+        width: f32,
+        cut: &str,
+    ) {
+        let lines = style.shape.max_lines as usize;
+        if lines == 1 {
+            let expected = searched(fonts, text, style, width);
+            assert_eq!(Some(cut), expected.as_deref(), "{text:?} at {width}");
+            return;
+        }
+        let visible = style.overflow(TextOverflow::Visible);
+        let mut lines_of = |candidate: &str| {
+            let shaped = TextBuffer::new(fonts, candidate, &visible, Some(width));
+            shaped.buffer().layout_runs().count()
+        };
+        assert!(lines_of(cut) <= lines, "{text:?} at {width}: {cut:?} fits");
+        let kept = cut
+            .strip_suffix(ELLIPSIS)
+            .expect("a cut ends in the ellipsis");
+        let next = UnicodeSegmentation::graphemes(text, true).nth(kept.graphemes(true).count());
+        if let Some(next) = next {
+            let longer = format!("{kept}{next}{ELLIPSIS}");
+            assert!(
+                lines_of(&longer) > lines,
+                "{text:?} at {width}: {longer:?} does not fit"
+            );
+        }
     }
 
     /// A shape made in a buffer an earlier shape handed back is the shape a
