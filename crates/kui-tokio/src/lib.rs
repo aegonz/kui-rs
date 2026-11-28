@@ -30,7 +30,7 @@ mod sync;
 
 pub mod outbox;
 
-pub use call::{Call, Refused, Reply, Request, Serve, Server, call};
+pub use call::{Call, Refused, Reply, Serve, Server, call};
 pub use kui_core::remote::{Failure, Remote, ReqId};
 pub use scope::{Cancel, Cancelled, Scope};
 pub use send::{Ready, Sender};
