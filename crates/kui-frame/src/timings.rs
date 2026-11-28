@@ -425,10 +425,12 @@ pub struct FrameTimings {
     /// The frame's link target, V(k+1), as a stamp (`0` = none).
     pub link_target: u64,
     /// A paced frame's glass estimate as a stamp (`0` = none): when the
-    /// pacer expected it on the glass ([`crate::PaceStart::glass_ns`]), the
-    /// time its animations sampled at. A rule-7 move moves it with
-    /// `link_target`, the frame keeping what it sampled. 0 off the pacer,
-    /// where a frame samples at `link_target`.
+    /// pacer expects it on the glass ([`crate::PaceStart::glass_ns`]). Its
+    /// animations sampled there, unless a rule-7 move moved it with
+    /// `link_target` after the build: the frame sampled at the unmoved
+    /// estimate (the build's own stamp is `kui_app::FrameProbe::before`'s
+    /// sample) and shows that sample the move's refreshes early. 0 off the
+    /// pacer, where a frame samples at `link_target`.
     pub glass_ns: u64,
     /// The display's native refresh period T, in ns (`0` = none): the unit
     /// a presented time is compared with the target in. The link's slot,

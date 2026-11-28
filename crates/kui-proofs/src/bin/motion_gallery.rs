@@ -50,8 +50,13 @@
 //!   presented time, the `E` that reached the glass half a refresh or more
 //!   from the pacer's glass estimate (`FrameTimings::glass_ns`, F-449), the
 //!   time their animations sampled at: 0 when what each frame shows is the
-//!   instant it is seen. A frame late past its floor, or the frames while
-//!   the estimate follows a floor change (8 a refresh), read off.
+//!   instant it is seen. A frame late past its floor, the window's first
+//!   frames (unread, sampled at the target) and the frames while the
+//!   estimate follows a floor change (8 a refresh) read off, so the bar is
+//!   0 on the lines after the estimate has converged. A frame is judged by
+//!   the stamp its build sampled at (`FrameProbe::before`'s), so a frame
+//!   the pacer moved (its rule 7, counted under `replans`), whose record
+//!   carries the moved estimate, reads off by the move.
 //! - `max produce->present`: the longest `ProduceStart -> PresentCalled`.
 //! - `no-visit`: animation frames that visited no node, with no input and
 //!   no geometry change: an ambient's steps, but also a cue effect's
@@ -128,6 +133,7 @@ const GAPS: usize = 16;
 struct Slot {
     frame_id: AtomicU64,
     target_ns: AtomicU64,
+    sample_ns: AtomicU64,
     visited: AtomicU64,
 }
 
@@ -136,6 +142,8 @@ struct Probe {
     slots: Box<[Slot]>,
     /// The build in flight's planned refresh, before any replan.
     target_ns: AtomicU64,
+    /// The stamp the build in flight samples at (F-449).
+    sample_ns: AtomicU64,
     /// The cumulative node visits before the build in flight.
     visits_before: AtomicU64,
     /// The UI thread's cumulative allocations, as of its last hook.
@@ -148,6 +156,7 @@ impl Probe {
         Self {
             slots: (0..SLOTS).map(|_| Slot::default()).collect(),
             target_ns: AtomicU64::new(0),
+            sample_ns: AtomicU64::new(0),
             visits_before: AtomicU64::new(0),
             allocs_untagged: AtomicU64::new(0),
             allocs_own: AtomicU64::new(0),
@@ -188,6 +197,7 @@ impl Probe {
         }
         Some(Seen {
             target_ns: slot.target_ns.load(Ordering::Relaxed),
+            sample_ns: slot.sample_ns.load(Ordering::Relaxed),
             visited: slot.visited.load(Ordering::Relaxed),
         })
     }
@@ -199,8 +209,9 @@ fn hooks(probe: &Arc<Probe>) -> FrameProbe {
     let after = Arc::clone(probe);
     let presented = Arc::clone(probe);
     FrameProbe {
-        before: Box::new(move |_lease, _frame_id, target_ns, _sample_ns, visits| {
+        before: Box::new(move |_lease, _frame_id, target_ns, sample_ns, visits| {
             before.target_ns.store(target_ns, Ordering::Relaxed);
+            before.sample_ns.store(sample_ns, Ordering::Relaxed);
             before
                 .visits_before
                 .store(visits.nodes_visited(), Ordering::Relaxed);
@@ -212,6 +223,8 @@ fn hooks(probe: &Arc<Probe>) -> FrameProbe {
             let slot = after.slot(frame_id);
             slot.target_ns
                 .store(after.target_ns.load(Ordering::Relaxed), Ordering::Relaxed);
+            slot.sample_ns
+                .store(after.sample_ns.load(Ordering::Relaxed), Ordering::Relaxed);
             slot.visited.store(visited, Ordering::Relaxed);
             slot.frame_id.store(frame_id, Ordering::Release);
             after.note_allocs();
@@ -228,6 +241,9 @@ fn hooks(probe: &Arc<Probe>) -> FrameProbe {
 struct Seen {
     /// The refresh its build planned, before any replan.
     target_ns: u64,
+    /// The stamp its build sampled at (F-449): a paced frame's glass
+    /// estimate before any replan; 0 where not known.
+    sample_ns: u64,
     /// Nodes visited in its build.
     visited: u64,
 }
@@ -380,9 +396,15 @@ impl Tally {
         let late = judged.is_some_and(|(depth, floor)| depth > floor);
         self.timed += u64::from(judged.is_some());
         self.late += u64::from(late);
-        // How far the frame's sample time was from its glass (F-449).
+        // How far the frame's sample time was from its glass (F-449): the
+        // stamp its build sampled at, where the hooks kept it (a moved
+        // frame's record carries its moved estimate), on a paced frame.
+        let sample = match seen {
+            Some(seen) if rec.glass_ns > 0 && seen.sample_ns > 0 => seen.sample_ns,
+            _ => rec.glass_ns,
+        };
         let glass_err = timed
-            .then(|| refreshes_after_target(rec.presented_ns, rec.glass_ns, period))
+            .then(|| refreshes_after_target(rec.presented_ns, sample, period))
             .flatten();
         self.glass_timed += u64::from(glass_err.is_some());
         self.glass_off += u64::from(glass_err.is_some_and(|err| err != 0));
@@ -1420,12 +1442,17 @@ mod tests {
 
     const STEP: Option<Seen> = Some(Seen {
         target_ns: 0,
+        sample_ns: 0,
         visited: 0,
     });
 
     /// A build that planned refresh `target_ns` and visited `visited` nodes.
     const fn built(target_ns: u64, visited: u64) -> Seen {
-        Seen { target_ns, visited }
+        Seen {
+            target_ns,
+            sample_ns: 0,
+            visited,
+        }
     }
 
     #[test]
@@ -1554,6 +1581,37 @@ mod tests {
         untimed.presented_source = PresentedSource::PresentCallLowerBound;
         tally.fold(&untimed, Some(built(t, 5)), &mut carry);
         assert_eq!((tally.glass_timed, tally.glass_off), (4, 2), "untimed");
+    }
+
+    /// A frame the pacer moved (rule 7) carries its moved estimate, which
+    /// it reaches the glass at; it sampled at the unmoved one, which the
+    /// hooks kept, and reads off by the move. An unpaced frame (no
+    /// estimate) is not judged, whatever it sampled at.
+    #[test]
+    fn a_moved_frame_reads_off_by_what_it_sampled() {
+        let mut tally = Tally::default();
+        let mut carry = Carry::default();
+        let even = TICK_NS + 1;
+        let t = 10 * even;
+        let sampled = |target_ns, sample_ns| Seen {
+            target_ns,
+            sample_ns,
+            visited: 5,
+        };
+        let mut moved = paced(record(1, t + even), 1, 1);
+        moved.native_period_ns = even;
+        moved.glass_ns = t + even;
+        tally.fold(&moved, Some(sampled(t - even, t)), &mut carry);
+        assert_eq!((tally.glass_timed, tally.glass_off), (1, 1), "moved");
+        let mut kept = paced(record(2, t + 2 * even), 1, 1);
+        kept.native_period_ns = even;
+        kept.glass_ns = t + 2 * even;
+        tally.fold(&kept, Some(sampled(t + even, t + 2 * even)), &mut carry);
+        assert_eq!((tally.glass_timed, tally.glass_off), (2, 1), "on its glass");
+        let mut unpaced = record(3, t + 3 * even);
+        unpaced.native_period_ns = even;
+        tally.fold(&unpaced, Some(sampled(t + 3 * even, t)), &mut carry);
+        assert_eq!((tally.glass_timed, tally.glass_off), (2, 1), "unpaced");
     }
 
     /// F-451: a timed frame the pacer did not read (a window's first frames,
@@ -1829,7 +1887,7 @@ mod tests {
         let before = Snapshot::now();
         for frame_id in 1..=64 {
             let target_ns = 1_000 * frame_id;
-            (hooks.before)(&mut lease, frame_id, target_ns, target_ns, visits);
+            (hooks.before)(&mut lease, frame_id, target_ns, target_ns + 1, visits);
             (hooks.after)(frame_id, visits, true);
             presented(frame_id, false);
         }
@@ -1848,6 +1906,7 @@ mod tests {
             probe.seen(64),
             Some(Seen {
                 target_ns: 64_000,
+                sample_ns: 64_001,
                 visited: 0,
             })
         );
