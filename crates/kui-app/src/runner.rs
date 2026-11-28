@@ -1356,6 +1356,12 @@ impl ApplicationHandler<Notice> for App {
             // An event loop that has exited ignores it.
             let _ = proxy.send_event(Notice::Quit);
         });
+        if self.quit.is_none() && cfg!(target_os = "macos") {
+            tracing::warn!(
+                "quit requests not installed (another set is live): Cmd-Q and a logout will end \
+                 the process inside `run`"
+            );
+        }
         match self.open(event_loop, make) {
             Ok(open) => self.open = Some(open),
             Err(error) => {
