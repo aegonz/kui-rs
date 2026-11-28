@@ -89,7 +89,14 @@
 //! applied as the view takes it ([`TextView::sync`]), so it changes only
 //! where a snapshot is taken: never inside a text callback, nor while the
 //! input context has an event (a run-loop turn the input method's round
-//! trip runs takes nothing). The view routes by the owner it answers for.
+//! trip runs takes nothing), nor inside the view's own calls to the input
+//! context as it takes one (a run-loop turn there takes nothing either;
+//! the outer take takes what came meanwhile). It is applied before any
+//! other call the take makes, so AppKit's queries meanwhile answer by it.
+//! The view routes by the owner it answers for. A view shut before its
+//! window closes ([`TextView::shut`]) is `Disabled` from then on, applied
+//! at once, or as the input context hands back the event it has, or as the
+//! take in progress ends.
 //!
 //! **The input context** is the view's one `NSTextInputContext`, answered
 //! from `inputContext` only while the mode is not `Disabled`, so the
@@ -97,7 +104,10 @@
 //! view activates it when the mode turns on in a key window, and when the
 //! mode goes `Disabled`, or from `Text` to `Password` or back, it discards
 //! any marked text and deactivates it (then activates it again for the
-//! other kind of text, so the input source follows the new limits).
+//! other kind of text, so the input source follows the new limits). A
+//! field that keeps the focus across that change (a password shown as
+//! text) is told its composition ended, by an empty one, as Cmd-period
+//! does.
 //!
 //! **Passwords.** While the mode is `Password` the view holds macOS's
 //! secure event input whenever its window is key ([`SecureInput`]: taken
@@ -173,7 +183,7 @@ use objc2_foundation_03::{
 };
 
 use kui_types::{
-    EditDirection, EditUnit, ImeMode, Point, Rect, TextCommand, TextEntry, Utf16Range,
+    EditDirection, EditUnit, ImeMode, ImeSnapshot, Point, Rect, TextCommand, TextEntry, Utf16Range,
 };
 
 use crate::app::ime_overlay::{Accessory, ImeOverlay};
@@ -404,7 +414,8 @@ pub struct TextViewIvars {
     /// The answers: that snapshot with the inputs in flight. Borrowed only
     /// inside its own calls.
     overlay: RefCell<ImeOverlay>,
-    /// The UI thread's wake, set at install: it takes the slot's latest
+    /// The UI thread's wake, set at install: it makes the window's owed
+    /// host calls ([`TextHost::make_calls`]), then takes the slot's latest
     /// snapshot ([`TextView::sync`]).
     wake: OnceCell<MainWakeSource>,
     /// The mode the view routes by: the latest snapshot's, `Disabled` once
@@ -434,6 +445,9 @@ pub struct TextViewIvars {
     /// The input context has an event ([`TextView::handle`]): a wake then
     /// waits for its return.
     handling: Cell<bool>,
+    /// A snapshot is being taken ([`TextView::sync`]): a sync inside one of
+    /// its AppKit calls leaves the slot to it.
+    syncing: Cell<bool>,
 }
 
 const _: () = assert!(
@@ -628,11 +642,7 @@ define_class!(
                     context.discardMarkedText();
                     self.ivars().marked.set(0);
                     self.send(
-                        TextInputEvent::Mark {
-                            text: KeyText::default(),
-                            selected: Utf16Range::new(0, 0),
-                            replace: None,
-                        },
+                        cancelled(),
                         TextFrom {
                             key: None,
                             continues: true,
@@ -897,10 +907,10 @@ define_class!(
 impl TextView {
     /// Install a text view over `window`'s view, of its size and resizing
     /// with it, and make it first responder (module doc). Install it before
-    /// the window's surface, whose Metal layer must stay on top, and turn
-    /// its mode `Disabled` before the window closes: its input context does
-    /// not keep it alive. None when the window is not an AppKit window or
-    /// this is not the main thread.
+    /// the window's surface, whose Metal layer must stay on top, and
+    /// [`shut`](Self::shut) it before the window closes: its input context
+    /// does not keep it alive. None when the window is not an AppKit window
+    /// or this is not the main thread.
     pub fn install(
         window: &winit::window::Window,
         notes: KeyNotes,
@@ -926,7 +936,7 @@ impl TextView {
             wake: OnceCell::new(),
             mode: Cell::new(ImeMode::Disabled),
             shut: Cell::new(false),
-            secure: SecureInput::default(),
+            secure: SecureInput::new(mtm),
             attributes: Cell::new(None),
             marked: Cell::new(0),
             run: Cell::new(None),
@@ -935,6 +945,7 @@ impl TextView {
             reclaiming: Cell::new(false),
             asking: Cell::new(false),
             handling: Cell::new(false),
+            syncing: Cell::new(false),
         });
         // SAFETY: NSView's initializer on a fresh allocation.
         let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: winit.bounds()] };
@@ -965,66 +976,76 @@ impl TextView {
         Some(this)
     }
 
-    /// Turn the text system off for good, before the window closes: the
-    /// input context goes inactive (it does not keep its view alive), and
-    /// secure event input is given back. Later snapshots keep the mode
-    /// `Disabled`.
+    /// Turn the text system off for good, before the window closes: secure
+    /// event input is given back at once, and the input context goes
+    /// inactive (it does not keep its view alive) now or, while it has an
+    /// event or a snapshot is being taken, as that ends ([`Self::sync`]).
+    /// Later snapshots keep the mode `Disabled`.
     pub fn shut(&self) {
         self.ivars().shut.set(true);
-        self.apply_mode(ImeMode::Disabled);
+        self.ivars().secure.hold(false);
+        self.sync();
     }
 
-    /// Route keys by `mode`, the snapshot's just taken ([`ImeMode`], module
-    /// doc). Called from [`Self::sync`] only, so never inside a text
-    /// callback nor while the input context has an event; the overlay
-    /// already answers from the snapshot, so queries the activation makes
-    /// answer for the new owner.
-    fn apply_mode(&self, mode: ImeMode) {
-        let mode = if self.ivars().shut.get() {
-            ImeMode::Disabled
-        } else {
-            mode
-        };
+    /// Route keys by `mode`, the snapshot's just taken, or `Disabled` once
+    /// shut ([`ImeMode`], [`mode_steps`], module doc); whether the mode in
+    /// force changed. `ended`: the snapshot's barrier ended the view's
+    /// composition, so the field ended its own. Called from [`Self::sync`]
+    /// only, never while the input context has an event, so never inside a
+    /// text callback; the overlay already answers from the snapshot, so
+    /// queries the activation makes answer for the new owner. A shut that
+    /// comes during its AppKit calls holds nothing and activates nothing.
+    fn apply_mode(&self, mode: ImeMode, ended: bool) -> bool {
+        let mode = in_force(mode, self.ivars().shut.get());
         let was = self.ivars().mode.replace(mode);
         let Some(context) = self.ivars().context.get() else {
-            return;
+            return was != mode;
         };
-        if was == mode {
-            return;
-        }
-        if was != ImeMode::Disabled {
-            if self.ivars().marked.replace(0) > 0 {
+        let Some(steps) = mode_steps(was, mode, || {
+            let window = self.window();
+            let key = window.as_ref().is_some_and(|window| window.isKeyWindow());
+            let first = window
+                .is_some_and(|window| first_responder(&window) == Some(address((**self).as_ref())));
+            (key, first)
+        }) else {
+            return false;
+        };
+        if steps.leave {
+            let marked = self.ivars().marked.replace(0) > 0;
+            if marked {
                 context.discardMarkedText();
             }
             self.ivars().overlay.borrow_mut().discarded();
+            if marked && steps.tell && !ended {
+                self.send(
+                    cancelled(),
+                    TextFrom {
+                        key: None,
+                        continues: true,
+                    },
+                );
+            }
             context.deactivate();
         }
-        let password = mode == ImeMode::Password;
-        if password != (was == ImeMode::Password) {
-            // SAFETY: AppKit's constant, a static string.
-            let roman = unsafe { NSAllRomanInputSourcesLocaleIdentifier };
-            let locales = password.then(|| NSArray::from_slice(&[roman]));
-            context.setAllowedInputSourceLocales(locales.as_deref());
+        if let Some(roman) = steps.roman {
+            context.setAllowedInputSourceLocales(roman.then(roman_locales).as_deref());
         }
-        let key = self.window().is_some_and(|window| window.isKeyWindow());
-        self.ivars().secure.hold(password && key);
-        if mode != ImeMode::Disabled
-            && key
-            && self
-                .window()
-                .is_some_and(|window| first_responder(&window) == Some(address((**self).as_ref())))
-        {
+        let shut = self.ivars().shut.get();
+        self.ivars().secure.hold(steps.secure && !shut);
+        if steps.activate && !shut {
             context.activate();
         }
+        true
     }
 
-    /// The window became key, or resigned key: a key or a press held
-    /// across a resign keeps its release, and a key window takes first
-    /// responder back if winit's view or the window holds it, and checks
-    /// that its Metal layer is still on top.
+    /// The window became key, or resigned key: secure event input follows
+    /// (held for a password field in the key window), a key or a press
+    /// held across a resign keeps its release, and a key window takes
+    /// first responder back if winit's view or the window holds it, and
+    /// checks that its Metal layer is still on top.
     pub fn focus_changed(&self, focused: bool) {
-        let password = self.ivars().mode.get() == ImeMode::Password;
-        self.ivars().secure.hold(password && focused);
+        let mode = in_force(self.ivars().mode.get(), self.ivars().shut.get());
+        self.ivars().secure.hold(secure_wanted(mode, focused));
         if focused {
             if self.reclaim() {
                 tracing::debug!("the text view takes first responder back");
@@ -1087,7 +1108,13 @@ impl TextView {
     /// context to raise it from then, so it is a stray.
     fn send(&self, input: TextInputEvent, from: TextFrom) {
         if self.ivars().mode.get() == ImeMode::Disabled {
-            tracing::debug!(?input, "a text input with the text system off is dropped");
+            // Its kind and length only: it may be a password's.
+            let (kind, bytes) = shape(&input);
+            tracing::debug!(
+                kind,
+                bytes,
+                "a text input with the text system off is dropped"
+            );
             // No composition goes on with the text system off: the next
             // input after it comes back starts its own.
             self.ivars().marked.set(0);
@@ -1140,25 +1167,43 @@ impl TextView {
         self.ivars().handling.set(outer);
         let run = self.ivars().run.replace(outer_run);
         if !outer {
+            // Also applies a shut that came while the context had it.
             self.sync();
         }
         (took, run)
     }
 
-    /// Take the UI thread's latest snapshot: a composition its barrier
-    /// ended is discarded, a changed one asks the input method to ask for
-    /// the characters' rects again, and its mode is applied. With nothing
-    /// new it costs one
-    /// atomic load. While the input context has an event it takes nothing:
-    /// the view's `handle` takes it on the return.
+    /// Take the UI thread's latest snapshot ([`Self::take_snapshot`]),
+    /// then apply a shut. With nothing new and no shut it costs one atomic
+    /// load. While the input context has an event it takes nothing: the
+    /// view's `handle` takes it on the return. A sync inside a take's own
+    /// AppKit calls (a run-loop turn they run) takes nothing either: the
+    /// outer one takes what came meanwhile before it returns.
     pub fn sync(&self) {
-        if self.ivars().handling.get() {
+        if self.ivars().handling.get() || self.ivars().syncing.replace(true) {
             return;
         }
-        let Some(snapshot) = self.ivars().slot.take() else {
-            return;
-        };
+        while let Some(snapshot) = self.ivars().slot.take() {
+            self.take_snapshot(snapshot);
+        }
+        if self.ivars().shut.get() {
+            self.apply_mode(ImeMode::Disabled, false);
+        }
+        self.ivars().syncing.set(false);
+    }
+
+    /// Take `snapshot`: its mode is applied first, so every AppKit call
+    /// after it answers by the new mode. A mode change discards the
+    /// composition and turns the input context off, on, or both, so the
+    /// input method asks for the characters anew once it is on; with the
+    /// mode unchanged, a composition the snapshot's barrier ended is
+    /// discarded, and the input method is asked to ask for the characters'
+    /// rects again.
+    fn take_snapshot(&self, snapshot: ImeSnapshot) {
         let took = self.ivars().overlay.borrow_mut().take(snapshot);
+        if self.apply_mode(snapshot.mode(), took.discard) {
+            return;
+        }
         if took.discard {
             let marked = self.ivars().marked.replace(0) > 0;
             if let Some(context) = self.text_context().filter(|_| marked) {
@@ -1170,7 +1215,6 @@ impl TextView {
         {
             context.invalidateCharacterCoordinates();
         }
-        self.apply_mode(snapshot.mode());
     }
 
     /// While text is marked, offer a mouse down to the input context; true
@@ -1258,13 +1302,20 @@ impl TextView {
         let winit = winit.as_deref().map(|view| address(view.as_ref()));
         let lost = holder
             .is_none_or(|holder| Some(holder) == winit || holder == address((*window).as_ref()));
-        if !lost || !window.makeFirstResponder(Some(self.as_ref())) {
+        if !lost {
             return false;
         }
-        if let Some(context) = self.text_context()
-            && window.isKeyWindow()
+        // The snapshot first: its mode says whether there is a context to
+        // activate, and AppKit reads `inputContext` as the view takes first
+        // responder. Its mode, turning on here, activates nothing yet: the
+        // view is not first responder.
+        self.sync();
+        if !window.makeFirstResponder(Some(self.as_ref())) {
+            return false;
+        }
+        if window.isKeyWindow()
+            && let Some(context) = self.text_context()
         {
-            self.sync();
             context.activate();
         }
         true
@@ -1468,6 +1519,89 @@ const fn placement(accessory: Accessory) -> NSTextCursorAccessoryPlacement {
         Accessory::Top => NSTextCursorAccessoryPlacement::OffscreenTop,
         Accessory::Right => NSTextCursorAccessoryPlacement::OffscreenRight,
         Accessory::Bottom => NSTextCursorAccessoryPlacement::OffscreenBottom,
+    }
+}
+
+/// The mode the view applies for the snapshot's `mode`: that, or
+/// `Disabled` once the view is shut ([`TextView::shut`]).
+const fn in_force(mode: ImeMode, shut: bool) -> ImeMode {
+    if shut { ImeMode::Disabled } else { mode }
+}
+
+/// Whether secure event input is held for `mode` (one in force) in a
+/// window that is `key`: for a password field in the key window only.
+fn secure_wanted(mode: ImeMode, key: bool) -> bool {
+    mode == ImeMode::Password && key
+}
+
+/// What the view does as its mode changes ([`mode_steps`]), in this order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ModeSteps {
+    /// The mode was on: discard any marked text, end the overlay's
+    /// composition and deactivate the input context.
+    leave: bool,
+    /// And it stays on, perhaps for the same field: a discarded composition
+    /// is sent as an empty one, so the field ends its own.
+    tell: bool,
+    /// Limit the input sources to the Roman ones (`Some(true)`), or lift
+    /// the limit (`Some(false)`).
+    roman: Option<bool>,
+    /// Hold secure event input ([`secure_wanted`]).
+    secure: bool,
+    /// Activate the input context: the mode is on, the window key and the
+    /// view first responder.
+    activate: bool,
+}
+
+/// The steps from mode `was` to `mode` (both in force), None when it did
+/// not change; `window` says whether the window is key and the view its
+/// first responder, and is asked only on a change.
+fn mode_steps(
+    was: ImeMode,
+    mode: ImeMode,
+    window: impl FnOnce() -> (bool, bool),
+) -> Option<ModeSteps> {
+    if was == mode {
+        return None;
+    }
+    let (key, first) = window();
+    let (on, was_on) = (mode != ImeMode::Disabled, was != ImeMode::Disabled);
+    let password = mode == ImeMode::Password;
+    Some(ModeSteps {
+        leave: was_on,
+        tell: was_on && on,
+        roman: (password != (was == ImeMode::Password)).then_some(password),
+        secure: secure_wanted(mode, key),
+        activate: on && key && first,
+    })
+}
+
+/// The input sources a password field allows: the Roman ones, as AppKit's
+/// secure text field does.
+fn roman_locales() -> Retained<NSArray<NSString>> {
+    // SAFETY: AppKit's constant, an immutable string set before any code
+    // runs, of the type its header gives.
+    let roman = unsafe { NSAllRomanInputSourcesLocaleIdentifier };
+    NSArray::from_slice(&[roman])
+}
+
+/// An empty composition: it ends the one the field holds.
+fn cancelled() -> TextInputEvent {
+    TextInputEvent::Mark {
+        text: KeyText::default(),
+        selected: Utf16Range::new(0, 0),
+        replace: None,
+    }
+}
+
+/// `input`'s kind and its text's length in bytes, for a log that must not
+/// print what was typed.
+fn shape(input: &TextInputEvent) -> (&'static str, usize) {
+    match input {
+        TextInputEvent::Insert { text, .. } => ("insert", text.len()),
+        TextInputEvent::Mark { text, .. } => ("mark", text.len()),
+        TextInputEvent::Unmark => ("unmark", 0),
+        TextInputEvent::Command(_) => ("command", 0),
     }
 }
 
@@ -1818,5 +1952,167 @@ mod tests {
         assert_eq!(placement(Accessory::Top), P::OffscreenTop);
         assert_eq!(placement(Accessory::Right), P::OffscreenRight);
         assert_eq!(placement(Accessory::Bottom), P::OffscreenBottom);
+    }
+
+    /// Each change of mode takes its own steps, whatever the window; no
+    /// change takes none and asks nothing of the window.
+    #[test]
+    fn each_mode_change_takes_its_steps() {
+        use ImeMode::{Disabled, Password, Text};
+        // (was, mode, leave, tell, roman, secure in a key window, activate
+        // in a key window with the view first responder)
+        let changes = [
+            (Disabled, Text, false, false, None, false, true),
+            (Disabled, Password, false, false, Some(true), true, true),
+            (Text, Disabled, true, false, None, false, false),
+            (Text, Password, true, true, Some(true), true, true),
+            (Password, Disabled, true, false, Some(false), false, false),
+            (Password, Text, true, true, Some(false), false, true),
+        ];
+        for (was, mode, leave, tell, roman, secure, activate) in changes {
+            for (key, first) in [(true, true), (true, false), (false, true), (false, false)] {
+                assert_eq!(
+                    mode_steps(was, mode, || (key, first)),
+                    Some(ModeSteps {
+                        leave,
+                        tell,
+                        roman,
+                        secure: secure && key,
+                        activate: activate && key && first,
+                    }),
+                    "{was:?} to {mode:?}, key {key}, first {first}"
+                );
+            }
+        }
+        for mode in [Disabled, Text, Password] {
+            assert_eq!(mode_steps(mode, mode, || unreachable!("asked")), None);
+        }
+    }
+
+    thread_local! {
+        static SECURE: std::cell::RefCell<Vec<bool>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    fn record_secure(on: bool) -> bool {
+        SECURE.with_borrow_mut(|calls| calls.push(on));
+        true
+    }
+
+    /// Every order of the view's events (a snapshot's mode, the window
+    /// made key or resigned, the view shut outside or inside the input
+    /// context's event, and that event's return) holds secure event input
+    /// exactly while a password field has a key window and the view is not
+    /// shut, through the rules `sync`, `focus_changed`, `shut` and
+    /// `handle` apply ([`mode_steps`], [`secure_wanted`], [`in_force`]),
+    /// and leaves the count balanced.
+    #[test]
+    fn every_order_of_mode_key_and_shut_holds_secure_input_rightly() {
+        use ImeMode::{Disabled, Password, Text};
+        #[derive(Clone, Copy, Debug)]
+        enum Step {
+            Mode(ImeMode),
+            Key(bool),
+            Shut { handling: bool },
+            Return,
+        }
+        let steps = [
+            Step::Mode(Disabled),
+            Step::Mode(Text),
+            Step::Mode(Password),
+            Step::Key(true),
+            Step::Key(false),
+            Step::Shut { handling: false },
+            Step::Shut { handling: true },
+            Step::Return,
+        ];
+        for start in [false, true] {
+            for n in 0..steps.len().pow(4) {
+                let guard = SecureInput::with_calls(record_secure);
+                let (mut mode, mut key, mut shut) = (Disabled, start, false);
+                let apply = |mode: &mut ImeMode, key: bool, shut: bool, wanted: ImeMode| {
+                    let wanted = in_force(wanted, shut);
+                    if let Some(steps) = mode_steps(*mode, wanted, || (key, true)) {
+                        guard.hold(steps.secure);
+                    }
+                    *mode = wanted;
+                };
+                let mut order = Vec::new();
+                let mut rest = n;
+                for _ in 0..4 {
+                    let step = steps[rest % steps.len()];
+                    rest /= steps.len();
+                    order.push(step);
+                    match step {
+                        Step::Mode(wanted) => apply(&mut mode, key, shut, wanted),
+                        Step::Key(on) => {
+                            key = on;
+                            guard.hold(secure_wanted(in_force(mode, shut), key));
+                        }
+                        Step::Shut { handling } => {
+                            shut = true;
+                            guard.hold(false);
+                            if !handling {
+                                apply(&mut mode, key, shut, Disabled);
+                            }
+                        }
+                        Step::Return => {
+                            if shut {
+                                apply(&mut mode, key, shut, Disabled);
+                            }
+                        }
+                    }
+                    assert_eq!(
+                        guard.held(),
+                        !shut && mode == Password && key,
+                        "{start} {order:?}"
+                    );
+                }
+                drop(guard);
+                let made = SECURE.with_borrow_mut(std::mem::take);
+                assert!(
+                    made.iter().enumerate().all(|(i, &on)| on == (i % 2 == 0)),
+                    "alternating from a take: {order:?} {made:?}"
+                );
+                assert_eq!(made.len() % 2, 0, "balanced: {order:?} {made:?}");
+            }
+        }
+    }
+
+    /// The Roman input sources' identifier is AppKit's string, read through
+    /// the hand-declared static, in a one-element array.
+    #[test]
+    fn the_roman_locales_are_appkits_identifier() {
+        let locales = roman_locales();
+        assert_eq!(locales.count(), 1);
+        let id = locales.objectAtIndex(0);
+        // SAFETY: as in `roman_locales`.
+        let constant = unsafe { NSAllRomanInputSourcesLocaleIdentifier };
+        assert!(std::ptr::eq(&*id, constant), "the constant itself");
+        assert!(id.length() > 0);
+        println!("NSAllRomanInputSourcesLocaleIdentifier = {id}");
+    }
+
+    /// A dropped input is logged by its kind and length, never its text;
+    /// the empty composition is a mark with no text.
+    #[test]
+    fn a_dropped_inputs_log_shows_no_text() {
+        let text = KeyText::new("hunter2");
+        assert_eq!(
+            shape(&TextInputEvent::Insert {
+                text: text.clone(),
+                replace: None
+            }),
+            ("insert", 7)
+        );
+        assert_eq!(
+            shape(&TextInputEvent::Mark {
+                text,
+                selected: Utf16Range::new(0, 0),
+                replace: None
+            }),
+            ("mark", 7)
+        );
+        assert_eq!(shape(&TextInputEvent::Unmark), ("unmark", 0));
+        assert_eq!(shape(&cancelled()), ("mark", 0));
     }
 }

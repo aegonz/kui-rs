@@ -67,11 +67,14 @@ kui-widgets.workspace = true
 image.workspace = true
 
 # The covered-window proof minimizes and restores its own window through
-# AppKit on the main thread. Every package is already in Cargo.lock.
+# AppKit on the main thread, and the cursor wake's allocation test turns
+# the test thread's run loop between writes, as the main thread does
+# (`tests/input.rs`). Every package is already in Cargo.lock.
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 block2-06.workspace = true
 objc2-06.workspace = true
 objc2-app-kit-03.workspace = true
+objc2-core-foundation-03.workspace = true
 objc2-foundation-03.workspace = true
 
 # A self-driving window proof: it reads the window's counts.
