@@ -17,34 +17,44 @@
 //!
 //! ```text
 //! motion_gallery: 12.0 s | built 121 shown 121 | period 8.333 ms (120.0 Hz) | late 0 of 119 \
-//!   | replans 0 | max produce->present 3.12 ms | amb steps 120 late 0 gaps 1:118 2:1 \
+//!   | replans 0 | max produce->present 3.12 ms | no-visit 120 late 0 gaps 1:118 2:1 \
 //!   | allocs none 0 own 0
 //! ```
 //!
 //! - `built`, `shown`, `replans`: the window's frames built, presents made
 //!   and pacer replans in the second ([`kui_app::WindowCounts`]).
-//! - `period`: the display's native refresh period.
+//! - `period`: the display's native refresh period, followed by `link slot`
+//!   only when the display link's slot differs from it (a link the OS runs
+//!   below the display's rate). The gaps below count native refreshes, so
+//!   on such a link every gap reads 2 or more.
 //! - `late N of M`: of the `M` frames whose drawable reported its presented
 //!   time, the `N` that presented more than half a period after the refresh
 //!   their build planned (`initial_link_target`, before any replan).
 //! - `max produce->present`: the longest `ProduceStart -> PresentCalled`.
-//! - `amb steps`: frames built only for an ambient step: no node visited,
-//!   no input, an animation frame, no geometry change. `late` as above;
-//!   `gaps R:C` counts `C` pairs of back-to-back steps presented `R`
-//!   refreshes apart. The gallery's drift changes perceptibly every
-//!   2.6 ms, under any display's period, so it steps every refresh: in a
-//!   drift-only window every gap should be 1, and a gap of 2 or more is a
-//!   step that landed a refresh late (F-446), even when the pacer moved its
-//!   target before the build, which `late` cannot see.
+//! - `no-visit`: animation frames that visited no node, with no input and
+//!   no geometry change: an ambient's steps, but also a cue effect's
+//!   particles once its key's ease has ended, and a palette fade. `late` as
+//!   above; `gaps R:C` counts `C` pairs of back-to-back no-visit frames
+//!   presented `R` refreshes apart.
+//!
+//!   For F-446, click `Run ambients` and leave the window alone: the only
+//!   no-visit frames are then the drift's steps. The drift changes
+//!   perceptibly every 2.6 ms, under any display's period, so it steps
+//!   every refresh: every gap should be 1, and a gap of 2 or more is a step
+//!   that landed a refresh late, even when the pacer moved its target
+//!   before the build, which `late` cannot see.
 //! - `allocs`: the UI thread's allocations in `AllocRegion::None` (app,
 //!   core, widgets) and `AllocRegion::Own` (renderer) since the last line,
-//!   as of its last frame hook (the first line includes the window's
-//!   opening).
+//!   as of its last frame hook. The first line counts from the UI thread's
+//!   start, the window's opening included.
 //!
-//! When frames stop, one `idle` line; when the window closes, one `summary`
-//! line over the whole run, which also counts the ambient gaps over one
-//! refresh (`over 1 refresh: N`). Quitting from the menu (Cmd+Q) ends the
-//! process inside `kui_app::run`, so close the window to see it.
+//! When frames stop, one more line if that second still folded a held-back
+//! frame or counted an allocation, then one `idle` line. When the window
+//! closes, one `summary` line over the whole run, which also counts the
+//! gaps over one refresh (`over 1 refresh: N`) and labels its allocations
+//! `since start`.
+//! Quitting from the menu (Cmd+Q) ends the process inside `kui_app::run`,
+//! so close the window to see it.
 //!
 //! The hooks allocate nothing per frame: they store into atomics a reader
 //! thread folds once a second.
@@ -66,6 +76,7 @@ use kui_app::{FrameProbe, SetupCx, WindowCounts, WindowTimings, run};
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_frame::FrameKind;
 use kui_frame::timings::{FrameClass, FrameOutcome, FrameStage, FrameTimings, PresentedSource};
+use kui_host::metrics::FrameTimingsRing;
 use kui_render::regions::AllocRegion;
 
 #[global_allocator]
@@ -245,17 +256,21 @@ struct Tally {
     period_ns: u64,
     /// The longest `ProduceStart -> PresentCalled`.
     max_produce_ns: u64,
-    /// Frames built only for an ambient step.
-    amb: u64,
+    /// The newest display-link slot seen, when it is not the period.
+    slot_ns: u64,
+    /// Animation frames that visited no node ([`no_visit`]).
+    no_visit: u64,
     /// Of those, timed and late.
-    amb_late: u64,
-    /// Back-to-back ambient steps, by refreshes apart.
+    no_visit_late: u64,
+    /// Back-to-back no-visit frames, by refreshes apart.
     gaps: [u64; GAPS],
 }
 
-/// Whether `rec` is a frame built only for an ambient step: no node
-/// visited, no input, an animation frame, no geometry change.
-fn ambient_step(rec: &FrameTimings, seen: Option<Seen>) -> bool {
+/// Whether `rec` is an animation frame that visited no node, with no input
+/// and no geometry change: an ambient's step, or a cue effect's particles
+/// or a palette fade that no node's motion drives. The frame record does
+/// not say why the frame was built, so this cannot tell them apart.
+fn no_visit(rec: &FrameTimings, seen: Option<Seen>) -> bool {
     seen.is_some_and(|s| s.visited == 0)
         && rec.input_count == 0
         && rec.kind == Some(FrameKind::Animation)
@@ -271,12 +286,21 @@ const fn refreshes(earlier_ns: u64, later_ns: u64, period_ns: u64) -> u64 {
 }
 
 impl Tally {
-    /// Fold record `rec`, built as `seen`; `chain` is the last ambient
-    /// step's presented time while the records folded since are all steps.
+    /// Fold record `rec`, built as `seen`; `chain` is the last no-visit
+    /// frame's presented time while the records folded since are all
+    /// no-visit frames.
     fn fold(&mut self, rec: &FrameTimings, seen: Option<Seen>, chain: &mut Option<u64>) {
         let period = rec.native_period_ns;
         if period > 0 {
             self.period_ns = period;
+        }
+        if rec.link_timestamp > 0 && rec.link_target > rec.link_timestamp {
+            let slot = rec.link_target - rec.link_timestamp;
+            self.slot_ns = if slot.abs_diff(period) > period / 8 {
+                slot
+            } else {
+                0
+            };
         }
         if let Some(span) = rec.span_ns(FrameStage::ProduceStart, FrameStage::PresentCalled) {
             self.max_produce_ns = self.max_produce_ns.max(span);
@@ -288,12 +312,12 @@ impl Tally {
         let late = timed && target > 0 && rec.presented_ns > target + period / 2;
         self.timed += u64::from(timed);
         self.late += u64::from(late);
-        if !ambient_step(rec, seen) {
+        if !no_visit(rec, seen) {
             *chain = None;
             return;
         }
-        self.amb += 1;
-        self.amb_late += u64::from(late);
+        self.no_visit += 1;
+        self.no_visit_late += u64::from(late);
         if !timed {
             *chain = None;
             return;
@@ -310,18 +334,19 @@ impl Tally {
         self.late += other.late;
         if other.period_ns > 0 {
             self.period_ns = other.period_ns;
+            self.slot_ns = other.slot_ns;
         }
         self.max_produce_ns = self.max_produce_ns.max(other.max_produce_ns);
-        self.amb += other.amb;
-        self.amb_late += other.amb_late;
+        self.no_visit += other.no_visit;
+        self.no_visit_late += other.no_visit_late;
         for (gap, more) in self.gaps.iter_mut().zip(other.gaps) {
             *gap += more;
         }
     }
 
-    /// Back-to-back ambient steps more than one refresh apart: each a step
-    /// that missed the refresh after the one before (the gallery's drift
-    /// steps every refresh).
+    /// Back-to-back no-visit frames more than one refresh apart: in a
+    /// drift-only window, each a step that missed the refresh after the one
+    /// before (the gallery's drift steps every refresh).
     fn missed(&self) -> u64 {
         self.gaps[2..].iter().sum()
     }
@@ -333,7 +358,7 @@ fn ms(ns: u64) -> f64 {
 }
 
 /// The line's shared middle: period, lateness, replans, produce time,
-/// ambient steps.
+/// no-visit frames.
 fn body(out: &mut String, counts: Counts, tally: &Tally) {
     if tally.period_ns == 0 {
         out.push_str(" | period ?");
@@ -344,16 +369,19 @@ fn body(out: &mut String, counts: Counts, tally: &Tally) {
             ms(tally.period_ns),
             1e9 / tally.period_ns as f64
         );
+        if tally.slot_ns > 0 {
+            let _ = write!(out, " link slot {:.3} ms", ms(tally.slot_ns));
+        }
     }
     let _ = write!(
         out,
-        " | late {} of {} | replans {} | max produce->present {:.2} ms | amb steps {} late {} gaps",
+        " | late {} of {} | replans {} | max produce->present {:.2} ms | no-visit {} late {} gaps",
         tally.late,
         tally.timed,
         counts.replans,
         ms(tally.max_produce_ns),
-        tally.amb,
-        tally.amb_late,
+        tally.no_visit,
+        tally.no_visit_late,
     );
     let mut any = false;
     for (gap, &n) in tally.gaps.iter().enumerate().filter(|&(_, &n)| n > 0) {
@@ -397,32 +425,59 @@ fn summary(at: Duration, counts: Counts, tally: &Tally, allocs: Allocs) -> Strin
     );
     body(&mut out, counts, tally);
     let _ = write!(out, " (over 1 refresh: {})", tally.missed());
-    let _ = write!(out, " | allocs none {} own {}", allocs.none, allocs.own);
+    let _ = write!(
+        out,
+        " | allocs since start none {} own {}",
+        allocs.none, allocs.own
+    );
     out
 }
 
-/// The reader thread: folds the frame records and prints the lines.
-struct Readout {
-    counts: Arc<WindowCounts>,
-    timings: Arc<WindowTimings>,
+/// The frame records not yet folded, and what folding them needs.
+struct Folder {
     probe: Arc<Probe>,
-    stop: Arc<AtomicBool>,
     /// The ring's copy, reused.
     records: Vec<FrameTimings>,
     /// The lowest frame id not yet folded.
     next: u64,
+    /// The ring's commits as of the last scan.
+    committed: u64,
+    /// The records the last scan held back.
+    held: usize,
     /// See [`Tally::fold`].
     chain: Option<u64>,
 }
 
-impl Readout {
-    /// Fold the records not yet folded into `tally`: all of them when
-    /// `all`, else up to the first still waiting for its presented time.
-    fn scan(&mut self, tally: &mut Tally, all: bool) {
+impl Folder {
+    fn new(probe: Arc<Probe>) -> Self {
+        Self {
+            probe,
+            records: Vec::with_capacity(RING),
+            next: 0,
+            committed: 0,
+            held: 0,
+            chain: None,
+        }
+    }
+
+    /// Fold the records of `ring` not yet folded into `tally`: all of them
+    /// when `all`, else up to the first still waiting for its presented
+    /// time. It copies only the records committed since the last scan and
+    /// those it held back (plus [`HOLD`] for commits between its two reads
+    /// of the ring), so it holds the ring's lock, which the UI thread takes
+    /// every frame, for about one second's records. The records folded.
+    fn scan(&mut self, ring: &FrameTimingsRing, tally: &mut Tally, all: bool) -> usize {
+        let committed = ring.total_committed();
+        let fresh = usize::try_from(committed.saturating_sub(self.committed)).unwrap_or(RING);
+        self.committed = committed;
         self.records.clear();
-        self.timings.ring().latest(RING, &mut self.records);
+        let want = fresh
+            .saturating_add(self.held)
+            .saturating_add(HOLD as usize);
+        ring.latest(want.min(RING), &mut self.records);
         let newest = self.records.last().map_or(0, |rec| rec.frame_id);
-        for rec in &self.records {
+        let (mut folded, mut held) = (0, 0);
+        for (at, rec) in self.records.iter().enumerate() {
             if rec.frame_id < self.next {
                 continue;
             }
@@ -434,17 +489,31 @@ impl Readout {
                     PresentedSource::DrawablePresentedTime | PresentedSource::DrawableMissing
                 );
             if !ready {
+                held = self.records.len() - at;
                 break;
             }
             tally.fold(rec, self.probe.seen(rec.frame_id), &mut self.chain);
             self.next = rec.frame_id + 1;
+            folded += 1;
         }
+        self.held = held;
+        folded
     }
+}
 
+/// The reader thread: folds the frame records and prints the lines.
+struct Readout {
+    counts: Arc<WindowCounts>,
+    timings: Arc<WindowTimings>,
+    stop: Arc<AtomicBool>,
+    folder: Folder,
+}
+
+impl Readout {
     fn run(mut self) {
         let opened = Instant::now();
         let first = Counts::of(&self.counts);
-        let first_allocs = self.probe.allocs();
+        let first_allocs = self.folder.probe.allocs();
         let (mut last, mut allocs) = (first, first_allocs);
         let mut total = Tally::default();
         let mut due = opened + TICK;
@@ -462,14 +531,20 @@ impl Readout {
             last = counts;
             let busy = moved.built > 0 || moved.shown > 0;
             let mut second = Tally::default();
-            self.scan(&mut second, !busy || stopping);
+            let folded = self
+                .folder
+                .scan(self.timings.ring(), &mut second, !busy || stopping);
             total.merge(&second);
-            let now_allocs = self.probe.allocs();
+            let now_allocs = self.folder.probe.allocs();
             let allocated = now_allocs.since(allocs);
             allocs = now_allocs;
+            // A tick after the frames stop still folds the records the last
+            // busy tick held back, and the last frame's allocations.
+            if busy || folded > 0 || allocated != Allocs::default() {
+                println!("{}", line(opened.elapsed(), moved, &second, allocated));
+            }
             if busy {
                 idle = false;
-                println!("{}", line(opened.elapsed(), moved, &second, allocated));
             } else if !idle {
                 idle = true;
                 println!("{}", idle_line(opened.elapsed()));
@@ -513,11 +588,8 @@ fn main() -> ExitCode {
         let readout = Readout {
             counts: cx.counts(),
             timings: cx.attach_timings(RING),
-            probe,
             stop: reader_stop,
-            records: Vec::with_capacity(RING),
-            next: 0,
-            chain: None,
+            folder: Folder::new(probe),
         };
         match thread::Builder::new()
             .name("motion-gallery-readout".to_owned())
@@ -1172,13 +1244,13 @@ mod tests {
         untimed.presented_source = PresentedSource::PresentCallLowerBound;
         tally.fold(&untimed, Some(built(t, 5)), &mut chain);
         assert_eq!((tally.timed, tally.late), (3, 1));
-        assert_eq!(tally.amb, 0, "nodes were visited");
+        assert_eq!(tally.no_visit, 0, "nodes were visited");
         assert_eq!(tally.max_produce_ns, 2_000_000);
         assert_eq!(tally.period_ns, TICK_NS);
     }
 
     #[test]
-    fn ambient_steps_count_their_gaps_and_any_other_frame_breaks_the_run() {
+    fn no_visit_frames_count_their_gaps_and_any_other_frame_breaks_the_run() {
         let mut tally = Tally::default();
         let mut chain = None;
         let mut at = 100 * TICK_NS;
@@ -1201,14 +1273,14 @@ mod tests {
         }
         step(&mut tally, &mut chain, 1, Some(built(0, 9)));
         step(&mut tally, &mut chain, 2, STEP);
-        assert_eq!(tally.amb, 6);
+        assert_eq!(tally.no_visit, 6);
         let mut gaps = [0; GAPS];
         gaps[1] = 3;
         gaps[2] = 1;
         assert_eq!(tally.gaps, gaps);
         assert_eq!(tally.missed(), 1, "the gap past one refresh");
-        // A frame whose build the hooks did not see is not a step.
-        assert!(!super::ambient_step(&record(99, at), None));
+        // A frame whose build the hooks did not see is not one.
+        assert!(!super::no_visit(&record(99, at), None));
     }
 
     #[test]
@@ -1220,7 +1292,7 @@ mod tests {
             timed: 119,
             period_ns: TICK_NS,
             max_produce_ns: 3_120_000,
-            amb: 120,
+            no_visit: 120,
             gaps,
             ..Tally::default()
         };
@@ -1233,12 +1305,12 @@ mod tests {
         assert_eq!(
             line(Duration::from_secs(12), counts, &tally, allocs),
             "motion_gallery: 12.0 s | built 121 shown 121 | period 8.333 ms (120.0 Hz) \
-             | late 0 of 119 | replans 0 | max produce->present 3.12 ms | amb steps 120 late 0 \
+             | late 0 of 119 | replans 0 | max produce->present 3.12 ms | no-visit 120 late 0 \
              gaps 1:118 2:1 | allocs none 0 own 0"
         );
         assert!(
             summary(Duration::from_secs(40), counts, &tally, allocs)
-                .contains("gaps 1:118 2:1 (over 1 refresh: 1)")
+                .contains("gaps 1:118 2:1 (over 1 refresh: 1) | allocs since start none 0 own 0")
         );
         assert!(line(Duration::ZERO, counts, &Tally::default(), allocs).contains("period ? "));
     }
