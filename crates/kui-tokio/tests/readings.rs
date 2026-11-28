@@ -263,6 +263,23 @@ fn reading_a_scope_spawn_and_drop_with_eight_tasks() {
     );
 }
 
+/// Spin until `taken` reads `n`. A wake that was lost leaves the consumer
+/// parked: fail after 2 s, rather than spin until the window's step ends.
+fn wait_for(taken: &AtomicU64, n: u64) {
+    let until = Instant::now() + Duration::from_secs(2);
+    let mut spins = 0_u32;
+    while taken.load(Ordering::Acquire) < n {
+        std::hint::spin_loop();
+        spins = spins.wrapping_add(1);
+        if spins.is_multiple_of(4_096) {
+            assert!(
+                Instant::now() < until,
+                "the consumer never took item {n}: a wake was lost"
+            );
+        }
+    }
+}
+
 /// A spin `length` long, timed as a sample is: the A/A row's sample.
 fn spin_for(length: Duration) -> u64 {
     let start = Instant::now();
@@ -336,11 +353,7 @@ fn held_samples(load: usize, settle: Duration, samples: u64, direct: bool) -> He
             })
         })
         .collect();
-    let wait_taken = |i: u64| {
-        while taken.load(Ordering::Acquire) < i {
-            std::hint::spin_loop();
-        }
-    };
+    let wait_taken = |i: u64| wait_for(&taken, i);
     let mut rows = HeldRows::default();
     // One sample: the send, then (held) the flush, then the hop. `aa`
     // times each region's A/A spin just before it.
@@ -528,9 +541,7 @@ fn reading_a_burst_to_eight_parked_consumers() {
         .collect();
     let mut sent = 0_u64;
     let settle = |sent: u64| {
-        while taken.load(Ordering::Acquire) < sent {
-            std::hint::spin_loop();
-        }
+        wait_for(&taken, sent);
         let at = Instant::now();
         while at.elapsed() < SETTLE {
             std::hint::spin_loop();

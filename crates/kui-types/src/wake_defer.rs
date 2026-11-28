@@ -58,6 +58,8 @@ static STATE: AtomicU8 = AtomicU8::new(0);
 struct Held {
     /// A scope is open on this thread.
     active: Cell<bool>,
+    /// A drain is running: a scope opened now owns nothing.
+    draining: Cell<bool>,
     /// The held wakers: `slots[..len]`.
     len: Cell<usize>,
     slots: ManuallyDrop<[Cell<Option<Waker>>; CAPACITY]>,
@@ -72,6 +74,7 @@ impl Held {
     const fn new() -> Self {
         Self {
             active: Cell::new(false),
+            draining: Cell::new(false),
             len: Cell::new(0),
             slots: ManuallyDrop::new([const { Cell::new(None) }; CAPACITY]),
             deferred: Cell::new(0),
@@ -101,15 +104,17 @@ impl Held {
     }
 
     /// Wake every held waker, oldest first. While the drain runs the thread
-    /// holds nothing, so a wake that calls [`wake`] again wakes at once and
-    /// cannot land in a slot the drain has not reached. Afterwards the scope
-    /// state is as it was before. Returns whether any waker was woken.
+    /// holds nothing, so a wake that calls [`wake`] again wakes at once, and a
+    /// scope it opens owns nothing: neither can land in a slot the drain has
+    /// not reached. Afterwards the scope state is as it was before. Returns
+    /// whether any waker was woken.
     fn drain(&self) -> bool {
         let len = self.len.replace(0);
         if len == 0 {
             return false;
         }
         let was = self.active.replace(false);
+        self.draining.set(true);
         let mut rest = Rest {
             held: self,
             next: 0,
@@ -146,6 +151,7 @@ impl Drop for Rest<'_> {
                 waker.wake();
             }
         }
+        self.held.draining.set(false);
         self.held.active.set(self.was);
     }
 }
@@ -185,16 +191,20 @@ pub fn set_off(off: bool) {
     }
 }
 
-/// Open a scope on this thread: [`wake`] holds wakers until it drops. A
-/// scope opened while another is open on the thread owns nothing. The outer
-/// scope still holds, and only it wakes when it ends.
+/// Open a scope on this thread: [`wake`] holds wakers until it drops.
+///
+/// A scope opened while another is open on the thread owns nothing. The
+/// outer scope still holds, and only it wakes when it ends. A scope opened
+/// inside a drain (from a `wake()`) owns nothing either, and its wakes are
+/// made at once.
 pub fn scope() -> Scope {
     let held = HELD.with(|held| {
-        let outer = held.active.replace(true);
-        if !outer {
-            held.scopes.set(held.scopes.get() + 1);
+        if held.active.get() || held.draining.get() {
+            return None;
         }
-        (!outer).then_some(std::ptr::from_ref(held))
+        held.active.set(true);
+        held.scopes.set(held.scopes.get() + 1);
+        Some(std::ptr::from_ref(held))
     });
     Scope {
         held,
@@ -227,7 +237,14 @@ pub struct Counts {
     pub overflowed: u64,
     /// Wakes made at once outside a scope on a thread marked
     /// [`FramePath::Ui`]: app code the loop runs outside its scope (the
-    /// rehover in its wake check, its teardown).
+    /// rehover in its wake check, its teardown). Only wakes that come through
+    /// [`wake`] are seen (kui-tokio's outboxes and calls), not a tokio
+    /// spawn's or a cancel's.
+    ///
+    /// Counted in every build, not only with `metrics` or `testing`: the
+    /// count costs one more thread-local read, only on a wake made at once,
+    /// which pays a tokio wake (microseconds) anyway; a held wake and an idle
+    /// frame never read it. The window probe's release build asserts it.
     pub direct_on_ui: u64,
     /// Drains inside a paced present's hold ([`flush_if`]).
     pub flushed_in_hold: u64,
@@ -251,7 +268,23 @@ pub fn counts() -> Counts {
 }
 
 /// An open scope ([`scope`]). When it drops, it closes and wakes every waker
-/// it held. It stays on the thread that opened it.
+/// it held. It stays on the thread that opened it: it is neither `Send`
+/// ```compile_fail
+/// fn send<T: Send>(_: T) {}
+/// send(kui_types::wake_defer::scope());
+/// ```
+/// nor `Sync`:
+/// ```compile_fail
+/// fn share<T: Sync>(_: &T) {}
+/// share(&kui_types::wake_defer::scope());
+/// ```
+/// while the same calls with a `Send + Sync` value compile:
+/// ```
+/// fn send<T: Send>(_: T) {}
+/// fn share<T: Sync>(_: &T) {}
+/// send(kui_types::wake_defer::counts());
+/// share(&kui_types::wake_defer::counts());
+/// ```
 #[must_use = "the scope holds wakes only while it is alive"]
 #[derive(Debug)]
 pub struct Scope {
@@ -408,6 +441,44 @@ mod tests {
     impl Wake for Again {
         fn wake(self: Arc<Self>) {
             wake(self.0.clone());
+        }
+    }
+
+    /// A waker whose wake opens a scope and wakes `0` inside it.
+    struct InScope(Waker);
+
+    impl Wake for InScope {
+        fn wake(self: Arc<Self>) {
+            let _inner = scope();
+            wake(self.0.clone());
+        }
+    }
+
+    #[test]
+    fn a_scope_opened_inside_a_drain_owns_nothing() {
+        for in_hold in [false, true] {
+            let (inner, waker) = counter();
+            let (later, later_waker) = counter();
+            let mut open = Some(scope());
+            wake(Waker::from(Arc::new(InScope(waker))));
+            wake(later_waker);
+            let scopes = counts().scopes;
+            if in_hold {
+                assert!(flush_if(|_| true));
+            } else {
+                drop(open.take());
+            }
+            assert_eq!(woken(&inner), 1, "the inner scope's wake, at once");
+            assert_eq!(woken(&later), 1, "the slot after it, still woken");
+            assert_eq!(counts().held, 0);
+            assert_eq!(counts().scopes, scopes, "the inner scope is not counted");
+            if let Some(open) = open {
+                let (after, waker) = counter();
+                wake(waker);
+                assert_eq!(woken(&after), 0, "the outer scope still holds");
+                drop(open);
+                assert_eq!(woken(&after), 1);
+            }
         }
     }
 

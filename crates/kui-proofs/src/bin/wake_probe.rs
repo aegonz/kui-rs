@@ -129,9 +129,13 @@ mod probe {
     const S: Duration = Duration::from_secs(1);
 
     /// The most gos a run sends, and the frame ring's slots (a slot is
-    /// written again only this many frames later).
+    /// written again only this many frames later). The judge reads every
+    /// go's frame after both phases, so the ring holds the whole run: at
+    /// 165 Hz its 65,536 frames are 6.6 minutes, and a default run is about
+    /// 2 (the busy phase alone presents about 5,000). A wrapped slot reads
+    /// as a go whose frame did not present, so the run does not count.
     const MAX_GOS: usize = 4_096;
-    const SLOTS: usize = 4_096;
+    const SLOTS: usize = 1 << 16;
     /// The gap between two gos, idle and busy.
     const IDLE_GAP: Duration = Duration::from_millis(250);
     const BUSY_GAP: Duration = Duration::from_millis(50);
