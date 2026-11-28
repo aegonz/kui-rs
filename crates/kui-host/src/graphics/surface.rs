@@ -1760,6 +1760,9 @@ mod tests {
     ///   made exactly one submission. A poll never submits pending writes,
     ///   so a present that left the copy there (PR 11101 before `ca23c2a`)
     ///   fails on the texels.
+    /// - Then a drawable nothing wrote: its present still clears it (#6748),
+    ///   so it reads back all zero, not an earlier frame's texels, and makes
+    ///   exactly one submission.
     ///
     /// The drawable's move to the present state goes in that same
     /// submission and is a no-op on Metal: checking it needs a backend
@@ -1846,6 +1849,37 @@ mod tests {
             next,
             rendered[rendered.len() - 1] + 2,
             "the write_texture-only present made exactly one submission"
+        );
+
+        // A drawable nothing wrote: its present still clears it
+        // (gfx-rs/wgpu#6748) and makes exactly one submission. Every drawable
+        // of the layer holds an earlier frame's texels by now (black at alpha
+        // 0xff, or the copy above), so a present that skipped the clear reads
+        // non-zero.
+        assert!(
+            u64::from(window.drawables()) <= RENDERED + 1,
+            "every drawable was written before the undrawn present"
+        );
+        window.acquire().expect("an acquire on the bare layer");
+        let frame = window.acquired.take().expect("a held drawable");
+        // SAFETY: the raw texture is only retained, and read by one blit.
+        let raw = unsafe { frame.texture.as_hal::<wgpu::hal::api::Metal>() }
+            .map(|hal| objc2_06::Message::retain(hal.raw_handle()))
+            .expect("a Metal texture");
+        window.queue.present(frame);
+        let _ = window.drawable_book.presented();
+        crate::graphics::gpu_wait::device_idle(&device, "the undrawn present completes");
+        let read = read_drawable(&device, &queue, &raw);
+        assert!(
+            read.iter().all(|&byte| byte == 0),
+            "the undrawn present cleared the drawable: texel 0 reads {:?}",
+            &read[..4]
+        );
+        let last = submission_number(&queue.submit(std::iter::empty::<wgpu::CommandBuffer>()));
+        assert_eq!(
+            last,
+            next + 2,
+            "the undrawn present made exactly one submission"
         );
         drop(window);
         drop(layer);

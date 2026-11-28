@@ -236,15 +236,18 @@ one upstream is reviewing.
   (`transition_textures` is a no-op).
 
 KUI's test, `a_drawable_written_only_by_write_texture_still_presents_its_copy`
-(`crates/kui-host/src/graphics/surface.rs`), pins the first two: three
+(`crates/kui-host/src/graphics/surface.rs`), pins the first three: three
 rendered frames' submissions are consecutive numbers, so no present between
 them submitted; then a drawable written only by `write_texture` is
 presented with no submit between, its present makes exactly one
 submission, and the drawable read back on wgpu's Metal queue after the
-device goes idle holds the written texels. Without the `pending_writes`
-check (#11101 before `ca23c2a`) that copy is still unsubmitted then, and the
-test fails on the texels. On the unpatched copy and on the other shape it
-fails on the rendered frames (submissions 1, 3, 5).
+device goes idle holds the written texels; then a drawable nothing wrote is
+presented, its present makes exactly one submission, and it reads back all
+zero (the #6748 clear). Without the `pending_writes` check (#11101 before
+`ca23c2a`) that copy is still unsubmitted then, and the test fails on the
+texels. Without the initialisation check it fails on the undrawn drawable.
+On the unpatched copy and on the other shape it fails on the rendered
+frames (submissions 1, 3, 5).
 
 **Upstream path.** Drop this change when KUI moves to a wgpu release with
 PR 11101 or another fix for #9937 (not in 30.0.2 or trunk as of
