@@ -1444,6 +1444,7 @@ fn numeric_paint_harness(fallback_last: bool) -> (Harness, impl FnMut(&mut Harne
             .shaping(TextShaping::Advanced),
     );
     let fonts = Arc::new(kui_text::testing::plex_sans());
+    let library = Arc::clone(&fonts);
     let config = Config {
         nodes: LABELS + 2,
         ..Config::default()
@@ -1451,22 +1452,23 @@ fn numeric_paint_harness(fallback_last: bool) -> (Harness, impl FnMut(&mut Harne
     .with_text(TextConfig::new(fonts, styles));
     let mut harness = Harness::with_config(Env::PANEL, config, ());
     // Wait for TL4's background numeric worker to land the table before the
-    // measured steady phase begins.
-    let started = std::time::Instant::now();
+    // measured steady phase begins: on the load-proof wait (F-419), which
+    // counts the worker's progress, not wall time, so a worker starved by
+    // the machine's builds or a quiet window's fence fails no floor (F-510).
     {
         let engine = harness
             .core_mut()
             .phases_mut()
             .text_mut()
             .expect("window has text");
-        while engine.numeric(numeric_style).is_none() {
-            engine.drain_numeric();
-            assert!(
-                started.elapsed().as_secs() < 120,
-                "numeric table did not land for numeric_paint_harness"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
+        kui_text::testing::wait_for_numeric_worker(
+            &library,
+            || {
+                engine.drain_numeric();
+                engine.numeric(numeric_style).map(|_| ())
+            },
+            "numeric table did not land for numeric_paint_harness",
+        );
     }
     let (tick, tx) = harness.latest(0_u64);
     let root = harness.root();

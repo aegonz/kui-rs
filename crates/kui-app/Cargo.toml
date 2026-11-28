@@ -51,6 +51,9 @@ bytemuck = { workspace = true, optional = true }
 [dev-dependencies]
 # The tests run the harness.
 kui-app = { path = ".", features = ["testing"] }
+# The floors wait for the numeric worker on its load-proof wait
+# (`kui_text::testing::wait_for_numeric_worker`, F-510).
+kui-text = { workspace = true, features = ["testing", "counters"] }
 # The oracle's own tests plant bugs on the table they check. Only this
 # dev-dependency may turn `mutants` on (kui-core's `tests/dependency_gate.rs`).
 kui-core = { workspace = true, features = ["mutants"] }
