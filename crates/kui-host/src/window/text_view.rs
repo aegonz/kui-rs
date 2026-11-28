@@ -1190,8 +1190,8 @@ impl TextView {
         (took, run)
     }
 
-    /// Take the UI thread's latest snapshot ([`Self::take_snapshot`]),
-    /// then apply a shut. With nothing new and no shut it costs one atomic
+    /// Take the UI thread's latest snapshot (`take_snapshot`), then apply
+    /// a shut. With nothing new and no shut it costs one atomic
     /// load. While the input context has an event it takes nothing: the
     /// view's `handle` takes it on the return. A sync inside a take's own
     /// AppKit calls (a run-loop turn they run) takes nothing either: the
@@ -1201,7 +1201,7 @@ impl TextView {
             return;
         }
         while let Some(snapshot) = self.ivars().slot.take() {
-            self.take_snapshot(snapshot);
+            self.take_snapshot(&snapshot);
         }
         if self.ivars().shut.get() {
             self.apply_mode(ImeMode::Disabled, false);
@@ -1216,8 +1216,8 @@ impl TextView {
     /// mode unchanged, a composition the snapshot's barrier ended is
     /// discarded, and the input method is asked to ask for the characters'
     /// rects again.
-    fn take_snapshot(&self, snapshot: ImeSnapshot) {
-        let took = self.ivars().overlay.borrow_mut().take(snapshot);
+    fn take_snapshot(&self, snapshot: &ImeSnapshot) {
+        let took = self.ivars().overlay.borrow_mut().take(*snapshot);
         if self.apply_mode(snapshot.mode(), took.discard) {
             return;
         }
@@ -2181,12 +2181,12 @@ mod tests {
                     );
                 }
                 drop(guard);
-                let made = SECURE.with_borrow_mut(std::mem::take);
+                let calls = SECURE.with_borrow_mut(std::mem::take);
                 assert!(
-                    made.iter().enumerate().all(|(i, &on)| on == (i % 2 == 0)),
-                    "alternating from a take: {order:?} {made:?}"
+                    calls.iter().enumerate().all(|(i, &on)| on == (i % 2 == 0)),
+                    "alternating from a take: {order:?} {calls:?}"
                 );
-                assert_eq!(made.len() % 2, 0, "balanced: {order:?} {made:?}");
+                assert_eq!(calls.len() % 2, 0, "balanced: {order:?} {calls:?}");
             }
         }
     }
@@ -2200,7 +2200,10 @@ mod tests {
         let id = locales.objectAtIndex(0);
         // SAFETY: as in `roman_locales`.
         let constant = unsafe { NSAllRomanInputSourcesLocaleIdentifier };
-        assert!(std::ptr::eq(&*id, constant), "the constant itself");
+        assert!(
+            std::ptr::eq(&raw const *id, constant),
+            "the constant itself"
+        );
         assert!(id.length() > 0);
         println!("NSAllRomanInputSourcesLocaleIdentifier = {id}");
     }
