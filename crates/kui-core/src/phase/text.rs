@@ -25,7 +25,7 @@ use std::sync::Arc;
 use kui_text::{
     ALPHABET, DeclaredStyles, FontLibrary, GlyphKey, GlyphPlace, GlyphRasterizer, NumericFace,
     NumericStatus, PrewarmReport, RasterImage, ShapeHandle, ShapedText, StyleId, TextEngine,
-    TextShaping, TextStyle,
+    TextOverflow, TextShaping, TextStyle,
 };
 
 use super::{Config, Lease, MeasureCx, PaintCx, Phases};
@@ -722,8 +722,8 @@ pub(super) enum NumericOutcome<T> {
     /// Handled directly via [`NumericFace`] with zero shapes and zero allocs.
     Handled(T),
     /// Fall back to the general shaper (non-numeric/wrapping style, unlanded
-    /// table, rejected face/byte, length past `MAX_NUM_BYTES`, or wider than
-    /// `max_px`).
+    /// table, rejected face/byte, length past `MAX_NUM_BYTES`, or an
+    /// ellipsizing style wider than `max_px`: a `Visible` one draws past it).
     Fallback,
     /// `style` is past the engine's style table (already counted in
     /// `TextEngine::unknown_styles`); callers must not invoke the shaper again.
@@ -779,7 +779,11 @@ pub(super) fn try_measure_numeric(
     let Some(info) = place_numeric(table, text.as_bytes(), text_style, scale, &mut placed) else {
         return NumericMeasure::Fallback;
     };
-    if max_px.is_some_and(|limit| info.width_px > limit as f32) {
+    // A `Visible` figure draws whole past its box, from the table; only an
+    // ellipsizing one too wide for it falls back to be cut.
+    if text_style.shape.overflow == TextOverflow::Ellipsis
+        && max_px.is_some_and(|limit| info.width_px > limit as f32)
+    {
         return NumericMeasure::Fallback;
     }
     NumericMeasure::Handled {

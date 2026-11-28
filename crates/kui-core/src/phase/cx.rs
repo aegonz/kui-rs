@@ -11,7 +11,7 @@ use kui_records::{
     AA_PAD_PX, EmitterRec, FrameDelta, GivenBounds, GlyphRec, GradientAngle, LineRec, Paint,
     PropId, QuadRadii, QuadRec, RowIndex, SNAP_PAD_PX, SlotRef, flags,
 };
-use kui_text::{GlyphPlace, StyleId};
+use kui_text::{GlyphPlace, StyleId, TextOverflow};
 use kui_types::{Align, Align2};
 
 use super::edges::Fwd;
@@ -1871,7 +1871,8 @@ impl PaintCx<'_> {
     /// [`MeasureCx::text_within`] so Paint hits Measure's shape cache entry
     /// (and routes eligible single-line numeric styles through TL4's landed
     /// [`NumericFace`](kui_text::NumericFace) table with zero shapes when the
-    /// placed figure fits within `max_width`).
+    /// placed figure fits within `max_width`, or draws past it whole: a
+    /// [`TextOverflow::Visible`] style).
     ///
     /// # Panics
     ///
@@ -1982,7 +1983,11 @@ impl PaintCx<'_> {
         let Some(info) = text::place_numeric(table, bytes, text_style, scale, &mut placed) else {
             return text::NumericOutcome::Fallback;
         };
-        if limit_px.is_some_and(|limit| info.width_px > limit as f32) {
+        // A `Visible` figure draws whole past its box, from the table; only
+        // an ellipsizing one too wide for it falls back to be cut.
+        if text_style.shape.overflow == TextOverflow::Ellipsis
+            && limit_px.is_some_and(|limit| info.width_px > limit as f32)
+        {
             return text::NumericOutcome::Fallback;
         }
         if bytes.iter().all(|&b| b == b' ') {
