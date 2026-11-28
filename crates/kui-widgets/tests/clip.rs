@@ -220,10 +220,8 @@ fn a_clip_writes_its_row_at_mount_and_on_a_resize_in_that_frame() {
     let clip = rig.held();
     assert!(rig.phases.body::<ClipBody>(clip).is_some());
     let row = rig.row(clip, 0);
-    // The mount frame ran in `Rig::new`: run a full one to read the rows.
-    rig.delta.reset();
-    rig.phases.frame(true, &mut rig.delta);
-    let written = rig.written(row).expect("written on a full pass");
+    // The mount frame ran in `Rig::new`, and its delta is still the rig's.
+    let written = rig.written(row).expect("written in the mount frame");
     assert_eq!(written.kind, RowKind::Clip as u32);
     assert_eq!(written.params, [0.0, 0.0, 120.0, 80.0]);
     assert_eq!(written.opacity, 1.0);
@@ -232,6 +230,10 @@ fn a_clip_writes_its_row_at_mount_and_on_a_resize_in_that_frame() {
         rig.origin_row(clip),
         "under its origin row"
     );
+    // A full pass writes it again, the same.
+    rig.delta.reset();
+    rig.phases.frame(true, &mut rig.delta);
+    assert_eq!(rig.written(row), Some(written), "written on a full pass");
 
     assert_eq!(rig.frame(), 0);
     assert_eq!(rig.written(row), None, "nothing changed, nothing written");
@@ -334,6 +336,47 @@ fn a_clipped_surface_clips_inside_its_rim_at_each_scale() {
     }
 }
 
+/// A clipped surface writes its clip row in the mount frame and in the
+/// frame it is resized; one narrower than twice its inset clips at its
+/// middle, a box with no area, and hides what it holds.
+#[test]
+fn a_clipped_surface_follows_a_resize_and_hides_what_it_holds_when_too_small() {
+    let raised = kui_widgets::probe::FEEL.recipe(Part::Raised, Finish::Neutral);
+    let inset = snap_up(chassis_inset(raised), 1.0);
+    assert!(inset > 0.0, "the probe's raised chassis has a rim");
+    let mut rig = Rig::new(400, 1.0, Mode::Clipped, Size::new(160.0, 96.0));
+    let surface = rig.held();
+    let clip = rig.row(surface, 0);
+    let written = rig.written(clip).expect("written in the mount frame");
+    assert_eq!(written.params, [inset, inset, 160.0 - inset, 96.0 - inset]);
+
+    rig.update(|m, marks| {
+        m.width.set(marks, 120.0);
+    });
+    rig.frame();
+    let written = rig.written(clip).expect("written in the resize's frame");
+    assert_eq!(written.params, [inset, inset, 120.0 - inset, 96.0 - inset]);
+    assert_eq!(written.opacity, 1.0);
+
+    let narrow = inset;
+    rig.update(|m, marks| {
+        m.width.set(marks, narrow);
+    });
+    rig.frame();
+    assert_eq!(rig.rect(surface)[2], narrow, "the box it was given");
+    let half = 0.5 * narrow;
+    assert_eq!(
+        chassis_clip_box(raised, Size::new(narrow, 96.0), 1.0),
+        [half, inset, half, 96.0 - inset],
+        "clamped at its middle"
+    );
+    let written = rig
+        .written(clip)
+        .expect("written in the frame it lost its area");
+    assert_eq!(written.params, [0.0; 4]);
+    assert_eq!(written.opacity, 0.0, "no area: what it holds is hidden");
+}
+
 /// A feel with a thicker rim moves the clip box in the frame it is set,
 /// with the surface's size unchanged.
 #[test]
@@ -377,6 +420,14 @@ fn a_toggle_remounts_and_an_unclipped_surface_is_unchanged() {
     assert!(rig.phases.body::<ClippedSurfaceBody>(clipped).is_some());
     let node = rig.phases.nodes().node(clipped).expect("mounted");
     assert_eq!(node.child_row(), Some(rig.row(clipped, 0)));
+    let raised = kui_widgets::probe::FEEL.recipe(Part::Raised, Finish::Neutral);
+    let written = rig
+        .written(rig.row(clipped, 0))
+        .expect("its clip row, written in the remount frame");
+    assert_eq!(
+        written.params,
+        chassis_clip_box(raised, Size::new(160.0, 96.0), 1.0)
+    );
 
     rig.update(|m, marks| {
         m.mode.set(marks, Mode::Surface);

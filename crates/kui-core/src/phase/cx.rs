@@ -1307,8 +1307,10 @@ impl MeasureCx<'_> {
             self.node
         );
         let size = size.unwrap_or(TextSize::NONE);
+        // A number is shaped unbounded: it overflows when it is wider than
+        // the node's own maximum width.
         #[cfg(any(test, feature = "counters"))]
-        self.check_text(size.size, None);
+        self.check_text(size.size, text_px(self.constraints.max.width, scale));
         size
     }
 

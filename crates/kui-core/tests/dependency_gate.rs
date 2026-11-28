@@ -892,24 +892,49 @@ fn only_a_dev_dependency_plants_mutants() {
 }
 
 /// Only a dev-dependency asks for `counters` (the overflow counter), and
-/// never kui-render-bench's, whose benches and bin are what perfcheck and
-/// the timing check build: no build that ships or measures counts. The
-/// control: kui-dashboard's dev-dependency does ask.
+/// only a package with nothing to run asks: an example, a bench or a bin
+/// builds with its package's dev-dependencies, and those are what perfcheck,
+/// the timing check and window runs build. So no build that ships or
+/// measures counts. The controls: kui-dashboard's dev-dependency does ask,
+/// and kui-render-bench (benches and a bin) and kui-app (examples only)
+/// are read as runnable.
 #[test]
 fn only_a_dev_dependency_counts_overflows() {
-    let asks = core_feature_asks(metadata(), "counters");
+    let metadata = metadata();
+    let asks = core_feature_asks(metadata, "counters");
     assert!(
         asks.contains(&("kui-dashboard".to_owned(), "dev".to_owned())),
         "{asks:?}"
     );
+    let runnable = runnable_packages(metadata);
+    for package in ["kui-render-bench", "kui-app"] {
+        assert!(runnable.contains(package), "{package}: {runnable:?}");
+    }
     let shipped: Vec<_> = asks
         .iter()
-        .filter(|(package, how)| how != "dev" || package == "kui-render-bench")
+        .filter(|(package, how)| how != "dev" || runnable.contains(package.as_str()))
         .collect();
     assert!(
         shipped.is_empty(),
-        "the overflow counter reaches a shipped or measured build: {shipped:?}"
+        "the overflow counter reaches a shipped, run or measured build: {shipped:?}"
     );
+}
+
+/// The packages with an example, a bench or a bin target.
+fn runnable_packages(metadata: &Value) -> BTreeSet<String> {
+    let mut runnable = BTreeSet::new();
+    for package in metadata["packages"].as_array().expect("packages") {
+        let runs = package["targets"]
+            .as_array()
+            .expect("targets")
+            .iter()
+            .flat_map(|target| target["kind"].as_array().expect("target kinds"))
+            .any(|kind| matches!(kind.as_str(), Some("example" | "bench" | "bin")));
+        if runs {
+            runnable.insert(package["name"].as_str().expect("name").to_owned());
+        }
+    }
+    runnable
 }
 
 /// Whether `name` is a GPU or window crate, or any objc2 crate: AppKit

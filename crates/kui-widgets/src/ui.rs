@@ -160,12 +160,12 @@ impl<'k> Ui<'k> {
         self.next().grid(grid, children)
     }
 
-    /// A themed [`Surface`](crate::Surface) panel (`Deck`, `Bay`, `Raised` or `Float`)
-    /// wrapping the children `children` names. Its chassis paints behind its
-    /// children from the active look's feel recipes, and its children inherit
-    /// the builder's look. A [`crate::ClippedSurface`]
-    /// ([`Surface::clipped`](crate::Surface::clipped)) also clips them
-    /// inside its rim.
+    /// A themed [`Surface`](crate::Surface) panel (`Deck`, `Bay`, `Raised`
+    /// or `Float`) wrapping the children `children` names. Its chassis
+    /// paints behind its children from the active look's feel recipes, and
+    /// its children inherit the builder's look. A
+    /// [`crate::ClippedSurface`] ([`Surface::clipped`](crate::Surface::clipped))
+    /// also clips them inside its rim.
     #[inline(always)]
     #[track_caller]
     pub fn surface<S: SurfaceProps>(

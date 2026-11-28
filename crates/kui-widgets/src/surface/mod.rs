@@ -306,7 +306,9 @@ impl Body for ClippedSurfaceBody {
         let part = PartDraw::new(recipe, State::Idle, [0.0, 0.0, size.width, size.height]);
         let _ink = paint_part(cx, look, part);
         // Paint runs on a resize and on a feel switch (it reads the
-        // recipe), Props on neither: ask for the row's new box.
+        // recipe), Props on neither: ask for the row's new box. A recheck
+        // paints with the same recipe, size and scale, so this write leaves
+        // the box as it was.
         self.clip = chassis_clip_box(recipe, size, cx.scale());
         if self
             .written
