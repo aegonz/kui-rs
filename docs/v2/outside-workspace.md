@@ -61,12 +61,15 @@ Profiles, like `[patch.crates-io]`, come only from the root manifest: omitting
 unwinding), which stops cross-crate non-generic inlining across KUI's crates
 and differs from the configuration KUI's frame budgets and benchmarks measure.
 
-### Using a Git Dependency Instead of a Sibling Path (Untested)
+### Using a Git Dependency Instead of a Sibling Path
 
-> **Note:** The git recipe below has not yet been exercised by KUI's automated
-> tests (which verify the sibling path recipe offline in
-> `crates/kui-render/tests/vendored_wgpu_core.rs`). Verify your resolved
-> `Cargo.lock` after adopting it.
+> **Note:** This recipe has been used in practice: a private app workspace that
+> pins KUI by git revision (at `2242dbcf8`, 2026-11-28) built cleanly, and its
+> `Cargo.lock` resolved `wgpu-core` 30.0.2 and `cosmic-text` 0.19.0 from the
+> KUI git source, with no registry entries for either. KUI's automated tests
+> still check only the sibling path recipe (offline, in
+> `crates/kui-render/tests/vendored_wgpu_core.rs`), so check your resolved
+> `Cargo.lock` after you adopt it.
 
 A standalone workspace can also pin KUI by git revision before `1.0` crates.io
 publication, pointing both `[dependencies]` and `[patch.crates-io]` at the
@@ -84,6 +87,22 @@ cosmic-text = { git = "https://github.com/aegonz/kui-rs", rev = "<kui-v2-sha>" }
 
 Include the same `[profile.release]` and `[profile.dev]` blocks in your root
 workspace manifest.
+
+**A private KUI repository.** Use the SSH URL in all three entries
+(`git = "ssh://git@github.com/aegonz/kui-rs.git"`), and let Cargo fetch through
+the `git` command line, which uses your SSH agent and credentials, by adding
+this to the workspace's `.cargo/config.toml`:
+
+```toml
+[net]
+git-fetch-with-cli = true
+```
+
+**Moving to a newer KUI revision.** Change all three `rev`s together, in one
+commit. A change under `vendor/wgpu-core` bumps `KUI_WGPU_CORE_PATCH`. For
+example, F-448's present fix took it from 2 to 3. If the `wgpu-core` patch
+entry stays at the older revision while `kui` moves, the compile-time guard
+below fails the build. Bumping the three together keeps them in step.
 
 ## Compile-Time Guards (Fail-Closed)
 
