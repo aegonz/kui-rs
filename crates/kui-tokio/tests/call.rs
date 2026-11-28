@@ -5,14 +5,17 @@
 //! - A start is pending in its own frame, and settles on a later one; a
 //!   refresh keeps the last value; `try_start` refuses while pending.
 //! - A search superseded five times shows the last result, with one run in
-//!   flight at a time and never a `Full`.
+//!   flight at a time and never a `Full`: each superseded run is dropped,
+//!   never run out.
+//! - Two replies that land before the window applies either keep the newer.
 //! - `cancel` with a run in flight (and maybe one unread) leaves nothing
 //!   pending, restores the value shown, and drops the run.
 //! - A stale reply marks nothing; an applied one leaves the value it
 //!   displaced in the pooled reply.
-//! - A panicking handler answers `Lost`; a timeout `TimedOut`; a server
-//!   that has gone makes the next start fail `Closed`; a server with no
-//!   timeout needs no time driver.
+//! - A panicking handler answers `Lost`, and so does a server that ends
+//!   with a request unread; a timeout `TimedOut`; a server that has gone
+//!   makes the next start fail `Closed`; a server with no timeout needs no
+//!   time driver.
 //! - B6: removing the state drops every reply payload (no task holds one).
 //! - B1, the wedged runtime: with the runtime's one worker held, 300 frames
 //!   each send and start, every refusal comes back in its own frame, and the
@@ -219,11 +222,14 @@ fn a_search_superseded_five_times_shows_the_last_result_and_never_fails_full() {
     let runtime = workers(2);
     let counts = Arc::new((AtomicUsize::new(0), AtomicUsize::new(0)));
     let runs = Arc::clone(&counts);
+    // Only the last search ever answers: a run left to finish would hang.
     let (mut harness, st) = window(&runtime, Serve::default(), move |body| {
         let runs = Arc::clone(&runs);
         async move {
             let _live = Live::enter(&runs);
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            if body != "abcdef" {
+                std::future::pending::<()>().await;
+            }
             Ok(format!("{body}!"))
         }
     });
@@ -241,6 +247,32 @@ fn a_search_superseded_five_times_shows_the_last_result_and_never_fails_full() {
         1,
         "one run in flight at a time"
     );
+    assert_eq!(counts.0.load(Ordering::SeqCst), 0, "every run has ended");
+}
+
+/// The reply inbox holds one reply: a second that lands before the window
+/// applies the first folds into it, and the newer request's is kept, so the
+/// remote settles on the request it waits for. Unexercised (and passing)
+/// when the first reply is slower than the sleeps below.
+#[test]
+fn two_replies_before_an_apply_keep_the_newer() {
+    let runtime = workers(2);
+    let (answering, answers) = mpsc::channel();
+    let (mut harness, st) = window(&runtime, Serve::default(), move |body: String| {
+        let answering = answering.clone();
+        async move {
+            let _ = answering.send(());
+            Ok(format!("{body}!"))
+        }
+    });
+    // No step between the starts, so neither reply is applied.
+    assert_eq!(start(&mut harness, st, "a"), Ok(ReqId::new(1)));
+    answers.recv_timeout(SOON).expect("the first run");
+    std::thread::sleep(Duration::from_millis(20));
+    assert_eq!(start(&mut harness, st, "b"), Ok(ReqId::new(2)));
+    answers.recv_timeout(SOON).expect("the second run");
+    std::thread::sleep(Duration::from_millis(20));
+    assert_eq!(settled(&mut harness, st), ready(2, "b!"));
 }
 
 #[test]
@@ -364,6 +396,36 @@ fn a_panicking_handler_answers_lost_and_the_next_start_fails_closed() {
     assert_eq!(lost.error(), Some(&Failure::Lost), "{lost:?}");
     assert_eq!(try_start(&mut harness, st, "b"), Err(Refused::Closed));
     assert_eq!(found(&mut harness, st).error(), Some(&Failure::Closed));
+}
+
+/// The server's task ends before it reads the request (the runtime's one
+/// worker is held until the scope is cancelled): its drop answers `Lost`.
+#[test]
+fn a_request_unread_when_the_server_ends_is_answered_lost() {
+    let runtime = workers(1);
+    let (release, gate) = mpsc::channel::<()>();
+    let (started, worker_started) = mpsc::channel();
+    runtime.spawn(async move {
+        let _ = started.send(());
+        let _ = gate.recv();
+    });
+    worker_started
+        .recv_timeout(SOON)
+        .expect("the worker is held");
+    let (mut harness, st) = window(&runtime, Serve::default(), echo);
+    assert_eq!(try_start(&mut harness, st, "a"), Ok(ReqId::new(1)));
+    harness.edit(|lease| {
+        lease.update(st, |s, _| s.tasks.get_mut().cancel());
+    });
+    let _ = release.send(());
+    assert_eq!(
+        settled(&mut harness, st),
+        Remote::Failed {
+            req: ReqId::new(1),
+            error: Failure::Lost,
+            last: None
+        }
+    );
 }
 
 #[test]
