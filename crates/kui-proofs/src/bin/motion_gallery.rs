@@ -637,7 +637,10 @@ mod tests {
     use super::gallery::{
         APP_BURST, Catalog, Gallery, GalleryState, LaneBody, LaneKind, SPAN, SendLanes, SetMotion,
     };
-    use super::{Allocs, Counts, GAPS, Probe, Seen, Tally, hooks, line, summary};
+    use super::{
+        Allocs, Counts, Folder, FrameTimingsRing, GAPS, HOLD, Probe, Seen, Tally, hooks, line,
+        summary,
+    };
 
     /// A 120 Hz refresh.
     const TICK_NS: u64 = 8_333_333;
@@ -1070,6 +1073,15 @@ mod tests {
         }
         assert!(rig.phases.next_anim_deadline(rig.now()).is_some());
         rig.frames(30);
+        // The readout tells a drift step by its build visiting no node.
+        let before = rig.phases.visits();
+        rig.frame();
+        assert_eq!(rig.phases.band_stats().live_emitters, 1, "a drift step");
+        assert_eq!(
+            rig.phases.visits().since(before).nodes_visited(),
+            0,
+            "a drift step visits no node"
+        );
         rig.set_ambients(false);
         rig.frame();
         assert_eq!(
@@ -1156,7 +1168,7 @@ mod tests {
     }
 
     #[test]
-    fn a_still_feel_skips_every_cue_effect_but_the_lanes_and_the_palette_fade_move() {
+    fn a_still_feel_skips_cue_effects_and_rests_ambients_but_the_lanes_and_the_fade_move() {
         let mut rig = Rig::new();
         let themes = rig.catalog.themes;
         assert!(themes.set_feel(&mut rig.phases.lease(), rig.catalog.still));
@@ -1166,6 +1178,10 @@ mod tests {
         rig.frame();
         assert_eq!(played(&rig, keys[5], |_| true), 0, "no burst under Still");
         assert_eq!(rig.phases.band_stats().live_emitters, 0);
+        rig.set_ambients(true);
+        rig.frames(2);
+        assert_eq!(rig.phases.band_stats().live_emitters, 0, "the drift rests");
+        assert!(rig.idle(), "nothing waits for a frame");
         let play = rig.only::<ButtonBody<SendLanes<6>, ()>>();
         rig.click(play);
         rig.frames(10);
@@ -1247,6 +1263,59 @@ mod tests {
         assert_eq!(tally.no_visit, 0, "nodes were visited");
         assert_eq!(tally.max_produce_ns, 2_000_000);
         assert_eq!(tally.period_ns, TICK_NS);
+        // A no-visit frame a refresh past its build's plan: late among
+        // them too.
+        let t5 = t + 5 * TICK_NS;
+        tally.fold(&record(5, t5), Some(built(t5 - TICK_NS, 0)), &mut chain);
+        assert_eq!((tally.no_visit, tally.no_visit_late), (1, 1));
+        assert_eq!((tally.timed, tally.late), (4, 2));
+    }
+
+    #[test]
+    fn a_scan_folds_each_record_once_and_copies_only_what_it_has_not_folded() {
+        let ring = FrameTimingsRing::new(super::RING);
+        let mut folder = Folder::new(Arc::new(Probe::new()));
+        let at = |id: u64| 10 * TICK_NS + id * TICK_NS;
+        for id in 1..=3 {
+            ring.commit(record(id, at(id)));
+        }
+        let mut tally = Tally::default();
+        assert_eq!(folder.scan(&ring, &mut tally, false), 3);
+        assert_eq!(tally.timed, 3);
+        assert_eq!(folder.scan(&ring, &mut tally, false), 0, "none twice");
+        // Frame 4 still waits for its drawable's time, and holds 5 back.
+        let mut waiting = record(4, at(4));
+        waiting.presented_source = PresentedSource::PresentCallLowerBound;
+        ring.commit(waiting);
+        ring.commit(record(5, at(5)));
+        assert_eq!(folder.scan(&ring, &mut tally, false), 0, "held back");
+        // HOLD frames later it folds without its time, and the rest after.
+        for id in 6..=4 + HOLD {
+            ring.commit(record(id, at(id)));
+        }
+        let mut tally = Tally::default();
+        assert_eq!(folder.scan(&ring, &mut tally, false), HOLD as usize + 1);
+        assert_eq!(tally.timed, HOLD);
+        // When the window goes idle, `all` folds a record still waiting.
+        let mut waiting = record(5 + HOLD, at(5 + HOLD));
+        waiting.presented_source = PresentedSource::PresentCallLowerBound;
+        ring.commit(waiting);
+        assert_eq!(folder.scan(&ring, &mut Tally::default(), false), 0);
+        assert_eq!(folder.scan(&ring, &mut Tally::default(), true), 1);
+        // A busy ring: a scan copies the new records and the margin, not
+        // the whole ring.
+        for id in 6 + HOLD..400 {
+            ring.commit(record(id, at(id)));
+        }
+        assert_eq!(
+            folder.scan(&ring, &mut Tally::default(), false),
+            394 - HOLD as usize
+        );
+        for id in 400..402 {
+            ring.commit(record(id, at(id)));
+        }
+        assert_eq!(folder.scan(&ring, &mut Tally::default(), false), 2);
+        assert_eq!(folder.records.len(), 2 + HOLD as usize);
     }
 
     #[test]
@@ -1330,6 +1399,16 @@ mod tests {
             presented(frame_id, false);
         }
         assert_eq!(Snapshot::now().since(before).allocs(), 0);
+        // A positive control: one allocation on this thread counts, and
+        // the probe reads it at its next hook.
+        let seen = probe.allocs();
+        let before = Snapshot::now();
+        let boxed = std::hint::black_box(Box::new(7_u64));
+        assert_eq!(Snapshot::now().since(before).allocs(), 1);
+        (hooks.after)(65, visits, true);
+        let counted = probe.allocs().since(seen);
+        assert_eq!(counted.none + counted.own, 1, "the probe counts it");
+        drop(boxed);
         assert_eq!(
             probe.seen(64),
             Some(Seen {
