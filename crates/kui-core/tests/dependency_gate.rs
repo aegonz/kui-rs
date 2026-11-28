@@ -52,6 +52,14 @@
 //! - **`kui-counters`**, the counters the timing check and the allocation
 //!   tests read, has no normal dependency: whatever measures may depend on
 //!   it.
+//! - **The async edge** (k-design §6, R8, R10; ADR-049 lane K): `kui-tokio`
+//!   is the one crate that reaches tokio. The core, the host, the app, the
+//!   widgets, the leaves and the renderer reach no `kui-tokio`, `tokio`,
+//!   `tokio-util` or `mio` ([`RUNTIME_CRATES`]), and those that reach no
+//!   `futures-*` crate today keep it so ([`NO_FUTURES`]). `kui-tokio`
+//!   reaches no GPU, window, host, app or widget crate, among KUI crates
+//!   only the core's closure ([`TOKIO_ALLOWED`]), and depends on exactly
+//!   [`TOKIO_DIRECT`].
 //!
 //! Each line has a control: a walk that found nothing would fail it rather
 //! than pass.
@@ -82,6 +90,7 @@ const CORE_FORBIDDEN: &[&str] = &[
     "kui-reference",
     "kui-theme-rubber",
     "kui-theme-trough",
+    "kui-tokio",
     "kui-widgets",
 ];
 
@@ -99,7 +108,54 @@ const HOST_FORBIDDEN: &[&str] = &[
     "kui-reference",
     "kui-theme-rubber",
     "kui-theme-trough",
+    "kui-tokio",
     "kui-widgets",
+];
+
+/// The async runtime and KUI's edge onto it: only `kui-tokio` (and, in
+/// K1r, the facade's optional `tokio` feature) reaches these.
+const RUNTIME_CRATES: &[&str] = &["kui-tokio", "tokio", "tokio-util", "mio"];
+
+/// The crates that reach no tokio, `kui-tokio` or `mio`, through any
+/// feature: the core, the host, the app, the widgets, the leaves and the
+/// renderer. The app owns its runtime; KUI's frame path never sees one.
+const NO_RUNTIME: &[&str] = &[
+    "kui-core",
+    "kui-host",
+    "kui-app",
+    "kui-widgets",
+    "kui-text",
+    "kui-types",
+    "kui-records",
+    "kui-render",
+];
+
+/// The crates of [`NO_RUNTIME`] that also reach no `futures-*` crate. The
+/// host, the app and the renderer reach `futures-util` only through
+/// `js-sys` (`uuid`'s and wgpu's wasm targets), which this every-platform
+/// graph follows, so they are held to the runtime ban alone.
+const NO_FUTURES: &[&str] = &[
+    "kui-core",
+    "kui-widgets",
+    "kui-text",
+    "kui-types",
+    "kui-records",
+];
+
+/// The KUI crates `kui-tokio`'s closure may reach: the core and the crates
+/// the core may reach.
+const TOKIO_ALLOWED: &[&str] = &["kui-core", "kui-records", "kui-text", "kui-types"];
+
+/// `kui-tokio`'s direct normal dependencies: exactly these (libc on macOS,
+/// for the workers' QoS; tracing for the panic log). A change here is a
+/// review of the async edge's line.
+const TOKIO_DIRECT: &[&str] = &[
+    "kui-core",
+    "kui-types",
+    "libc",
+    "tokio",
+    "tokio-util",
+    "tracing",
 ];
 
 /// The facade's direct normal dependencies under all features (including the
@@ -921,6 +977,64 @@ fn kui_oracle_reaches_only_records_types_and_no_gpu() {
         offenders.is_empty(),
         "kui-oracle reaches crates it must never depend on (normal dependencies, \
          transitively): {offenders:?}"
+    );
+}
+
+#[test]
+fn no_frame_path_crate_reaches_the_runtime() {
+    let graph = graph();
+    for root in NO_RUNTIME {
+        assert_reaches_none(graph, root, RUNTIME_CRATES);
+    }
+    let mut futures = Vec::new();
+    for root in NO_FUTURES {
+        let names = reached(graph, root);
+        futures.extend(
+            names
+                .iter()
+                .filter(|name| name.starts_with("futures"))
+                .map(|name| format!("{root} -> {name}")),
+        );
+    }
+    assert!(
+        futures.is_empty(),
+        "crates that must stay free of futures-* reach it: {futures:?}"
+    );
+}
+
+/// The control for the line above: kui-tokio does reach every runtime crate
+/// but itself and `futures-core`, so a walk that found nothing fails here.
+#[test]
+fn kui_tokio_reaches_the_runtime_and_only_the_core_closure() {
+    let graph = graph();
+    let names = reached(graph, "kui-tokio");
+    for runtime in ["tokio", "tokio-util", "futures-core"] {
+        assert!(
+            names.contains(runtime),
+            "kui-tokio reaches no {runtime}: {names:?}"
+        );
+    }
+    let gpu = names.iter().filter(|name| gpu_or_window(name)).cloned();
+    let offenders: Vec<String> = kui_outside(graph, &names, TOKIO_ALLOWED)
+        .into_iter()
+        .chain(gpu)
+        .collect();
+    assert!(
+        offenders.is_empty(),
+        "kui-tokio reaches crates it must never depend on (normal dependencies, \
+         transitively): {offenders:?}"
+    );
+}
+
+#[test]
+fn kui_tokio_depends_on_exactly_its_list() {
+    let direct = direct(graph(), "kui-tokio");
+    let listed: BTreeSet<String> = TOKIO_DIRECT.iter().map(|&n| n.to_owned()).collect();
+    assert_eq!(
+        direct, listed,
+        "kui-tokio's normal dependencies changed. Check each added crate against the \
+         async edge's line (no GPU, window, host or app crate, and nothing that runs on \
+         the frame path), then update TOKIO_DIRECT in this file"
     );
 }
 

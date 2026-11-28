@@ -108,6 +108,11 @@ impl Snapshot {
     pub fn allocs(&self) -> u64 {
         self.0.iter().map(|counts| counts.allocs).sum()
     }
+
+    /// Frees in every region together.
+    pub fn deallocs(&self) -> u64 {
+        self.0.iter().map(|counts| counts.deallocs).sum()
+    }
 }
 
 thread_local! {

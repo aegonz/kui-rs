@@ -1,0 +1,93 @@
+//! The atomics, `Arc` and `UnsafeCell` the outbox is built on: std's in
+//! every build, loom's when the loom models compile the outbox's modules
+//! (`cfg(all(test, loom))`), as kui-core's `cells/sync.rs` does.
+//!
+//! The models (`tests/loom_outbox.rs`) include `src/sync.rs` and
+//! `src/outbox/*.rs` by path, so loom explores the shipped source. The
+//! library's own build, the one the models' crate links against, gets
+//! std's types even with `--cfg loom`.
+//!
+//! [`reach`] counts a race branch the models must see taken (the
+//! reachability check beside the mutants): a no-op outside the models.
+
+#[cfg(not(all(test, loom)))]
+pub(crate) use std::sync::{
+    Arc,
+    atomic::{AtomicU64, AtomicUsize, Ordering},
+};
+
+#[cfg(all(test, loom))]
+pub(crate) use loom::{
+    cell::UnsafeCell,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
+};
+
+#[cfg(not(all(test, loom)))]
+pub(crate) use self::plain::UnsafeCell;
+
+/// A race branch the loom models count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Branch {
+    /// A pause drain found a claimed slot below the watermark not yet
+    /// published, and waited for it.
+    DrainWaited,
+    /// A sender that saw the close took its published item back.
+    RetractWon,
+    /// A sender that saw the close found its item already taken by the
+    /// consumer's close.
+    RetractLost,
+    /// A drain after the close skipped a claimed slot not yet published.
+    CloseSkippedUnpublished,
+    /// A producer found the consumer parked and woke it.
+    NotifyWoke,
+    /// The consumer found a producer moving its waker out, and woke itself.
+    ArmBusy,
+    /// A `Newest` set found the reader closed.
+    SetRefusedClosed,
+    /// A `Newest` reader's close found an unread value.
+    CloseFoundUnread,
+    /// A receive found every sender gone with the queue empty.
+    SendersGone,
+    /// The consumer, polled with a new waker while armed with another, took
+    /// the cell back with a notice of its own.
+    ArmStole,
+}
+
+/// Count `branch` for the loom models (nothing outside them).
+#[cfg(not(all(test, loom)))]
+#[inline(always)]
+#[allow(clippy::inline_always)]
+pub(crate) const fn reach(_branch: Branch) {}
+
+/// Count `branch` for the loom models, in a std atomic loom does not see.
+#[cfg(all(test, loom))]
+pub(crate) fn reach(branch: Branch) {
+    crate::reached::count(branch);
+}
+
+#[cfg(not(all(test, loom)))]
+mod plain {
+    /// std's `UnsafeCell` with loom's closure shape: [`Self::with`] and
+    /// [`Self::with_mut`] stand for one access each.
+    #[derive(Debug)]
+    pub(crate) struct UnsafeCell<T>(std::cell::UnsafeCell<T>);
+
+    impl<T> UnsafeCell<T> {
+        pub(crate) const fn new(value: T) -> Self {
+            Self(std::cell::UnsafeCell::new(value))
+        }
+
+        /// A read through a pointer that stands for one access.
+        pub(crate) fn with<R>(&self, f: impl FnOnce(*const T) -> R) -> R {
+            f(self.0.get())
+        }
+
+        /// A write through a pointer that stands for one access.
+        pub(crate) fn with_mut<R>(&self, f: impl FnOnce(*mut T) -> R) -> R {
+            f(self.0.get())
+        }
+    }
+}
