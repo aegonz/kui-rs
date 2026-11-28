@@ -400,6 +400,12 @@ impl std::error::Error for OpenError {
 /// The OS waits for a logout's or a shutdown's quit to finish, but not for
 /// ever: an app keeps the save short.
 ///
+/// Other ends still do not return: a signal (Ctrl-C in a terminal,
+/// `kill`) ends the process where it is, and AppKit's `terminate:` ends it
+/// inside `run` when it comes from a quit request that arrives before the
+/// window opens (nothing of the app's is open yet), from a menu item added
+/// after the window opens, or from code that calls it.
+///
 /// `root` runs once on the main thread, before the window's UI thread
 /// starts, with a [`SetupCx`] holding the window's [`kui_core::phase::Lease`]
 /// and first [`Viewport`]. It can add states and flags through the lease,
@@ -1178,23 +1184,23 @@ fn host_event(
 
 /// Start ending the run, once: hide the window with `hide`, ask its UI
 /// thread to end, and set `closing` to the instant the main thread gives up
-/// waiting for it, [`UI_THREAD_EXIT_TIMEOUT`] after `now`. The UI thread's
+/// waiting for it, [`UI_THREAD_EXIT_TIMEOUT`] after `now()`. The UI thread's
 /// exit notice then ends the run, or `about_to_wait` does at that instant.
 /// Whether this call started it: a close or a quit asked again while the
-/// run is ending changes nothing.
+/// run is ending changes nothing and reads no clock.
 fn begin_close<W: ?Sized>(
     closing: &mut Option<Instant>,
     thread: &UiThreadHandle,
     window: &W,
     hide: impl FnOnce(&W),
-    now: Instant,
+    now: impl FnOnce() -> Instant,
 ) -> bool {
     if closing.is_some() {
         return false;
     }
     hide(window);
     thread.request_shutdown();
-    *closing = Some(now + UI_THREAD_EXIT_TIMEOUT);
+    *closing = Some(now() + UI_THREAD_EXIT_TIMEOUT);
     true
 }
 
@@ -1207,7 +1213,7 @@ impl Open {
             &self.thread,
             &*self.window,
             |window: &Window| window.set_visible(false),
-            Instant::now(),
+            Instant::now,
         );
     }
 
@@ -1381,7 +1387,10 @@ impl ApplicationHandler<Notice> for App {
             text.focus_changed(*focused);
         }
         open.forward(&event);
-        if matches!(event, WindowEvent::CloseRequested) {
+        // The close button asks (`CloseRequested`); a window closed without
+        // asking (`-[NSWindow close]`, by AppleScript or accessibility) is
+        // only `Destroyed`. Either ends the run.
+        if matches!(event, WindowEvent::CloseRequested | WindowEvent::Destroyed) {
             open.request_close();
         }
     }
@@ -2024,7 +2033,7 @@ mod tests {
         }
     }
 
-    /// A2: the close button, the menu's Quit and the OS's quit request all
+    /// The close button, the menu's Quit and the OS's quit request all
     /// start one close: the window hidden, the UI thread asked to end
     /// (and it ends), and the instant the main thread gives up set. Asked
     /// again while the run ends (a second ⌘Q, a quit after the close
@@ -2058,11 +2067,11 @@ mod tests {
         let hides = Cell::new(0);
         let hide = |_: &DropProbe| hides.set(hides.get() + 1);
         let (mut closing, now) = (None, Instant::now());
-        assert!(begin_close(&mut closing, &handle, &*window, hide, now));
+        assert!(begin_close(&mut closing, &handle, &*window, hide, || now));
         assert_eq!(closing, Some(now + UI_THREAD_EXIT_TIMEOUT));
         assert_eq!(hides.get(), 1, "hidden at once");
-        let later = now + Duration::from_millis(100);
-        assert!(!begin_close(&mut closing, &handle, &*window, hide, later));
+        let again = || unreachable!("a close asked again reads no clock");
+        assert!(!begin_close(&mut closing, &handle, &*window, hide, again));
         assert_eq!(closing, Some(now + UI_THREAD_EXIT_TIMEOUT), "kept");
         assert_eq!(hides.get(), 1, "hidden once");
         ended
