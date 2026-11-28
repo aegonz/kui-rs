@@ -248,6 +248,22 @@ fn field_in(
     rect: [f32; 4],
     doubles: bool,
 ) -> NodeId {
+    let spec = MountSpec {
+        flags: FIELD,
+        ..MountSpec::new(NodeKind::new(2))
+    };
+    field_with(w, parent, name, rect, doubles, spec)
+}
+
+/// [`field_in`] mounted with `spec`.
+fn field_with(
+    w: &mut Win,
+    parent: NodeId,
+    name: &'static str,
+    rect: [f32; 4],
+    doubles: bool,
+    spec: MountSpec,
+) -> NodeId {
     let body = Field {
         name,
         size: Size::new(rect[2], rect[3]),
@@ -258,10 +274,6 @@ fn field_in(
         log: Arc::clone(&w.log),
     };
     let mut lease = w.phases.lease();
-    let spec = MountSpec {
-        flags: FIELD,
-        ..MountSpec::new(NodeKind::new(2))
-    };
     let node = lease.mount(Some(parent), At::End, spec, body).unwrap();
     lease
         .body_mut::<Pad>(parent)
@@ -773,6 +785,38 @@ fn the_owner_is_asked_only_on_a_trigger() {
     let caret = published.text.unwrap().caret;
     assert_eq!(caret.origin, Point::new(40.0, 30.0), "window coordinates");
     assert_eq!(t.w.phases.ime_asks(), asks + 1);
+}
+
+/// A Build or a Paint that runs the owner asks it, as its Place and its
+/// Props do; one that runs another node asks nothing. Build is seen by its
+/// stamp after the frame, Paint by the owner its pass loaded.
+#[test]
+fn the_owners_build_and_paint_ask_it() {
+    let mut w = Win::new();
+    let root = w.root();
+    // A segment, so its Paint runs.
+    let spec = MountSpec {
+        flags: FIELD,
+        ..MountSpec::new(NodeKind::new(2)).segment(SegmentSpec::default())
+    };
+    let a = field_with(&mut w, root, "a", [10.0, 10.0, 200.0, 30.0], false, spec);
+    let b = field_with(&mut w, root, "b", [10.0, 60.0, 200.0, 30.0], false, spec);
+    w.frame();
+    w.send(&[down(20.0, 20.0), up(20.0, 20.0)]);
+    assert_eq!(w.phases.focused(), Some(a));
+    w.frame();
+    assert!(w.phases.take_ime().is_some(), "the owner changed");
+    for (node, lane, asked) in [(b, PAINT, 0), (b, BUILD, 0), (a, PAINT, 1), (a, BUILD, 1)] {
+        let before = w.phases.ime_asks();
+        w.phases.lease().dirty(node, LaneBits::from_bits(1 << lane));
+        w.frame();
+        let _ = w.phases.take_ime();
+        assert_eq!(
+            w.phases.ime_asks(),
+            before + asked,
+            "lane {lane} of {node:?}"
+        );
+    }
 }
 
 /// An event asks the owner only when it reaches it. A key the focus path

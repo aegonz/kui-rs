@@ -47,9 +47,10 @@
 //!
 //! **Cost.** A text input costs one compare against the barrier and a
 //! prediction step; an ask, one query and one compare; a frame, one
-//! compare per node a Build, Place, Paint or Props pass ran, one for the
-//! owner's Measure, a walk of the owner's ancestors when anything moved,
-//! and one when a child offset changed (a scroll). A steady frame with an
+//! compare per node a Place, Paint or Props pass ran (against the owner
+//! loaded once a pass), one each for the owner's Build and Measure stamps,
+//! a walk of the owner's ancestors when anything moved, and one when a
+//! child offset changed (a scroll). A steady frame with an
 //! idle focused field asks, publishes and allocates nothing.
 
 use std::any::Any;
@@ -450,16 +451,31 @@ impl Phases {
         }
     }
 
-    /// A pass ran `node`, or a lease took its body to change: when it is
-    /// the owner, it is asked at the next take.
+    /// A lease took `node`'s body to change: when it is the owner, it is
+    /// asked at the next take.
     pub(in crate::phase) fn text_ran(&mut self, node: NodeId) {
         if self.input.ime_owner == Some(node) {
             self.input.ime.ask = true;
         }
     }
 
-    /// After a frame: when the owner's Measure ran (one that kept its size
-    /// runs no other pass), it is asked; when it or an ancestor moved, its
+    /// The text owner as last followed, which no pass changes: a Place,
+    /// Paint or Props pass loads it once and compares each node it runs
+    /// against it ([`Self::owner_ran`]).
+    #[inline]
+    pub(in crate::phase) const fn ime_owner(&self) -> Option<NodeId> {
+        self.input.ime_owner
+    }
+
+    /// A pass ran the owner: it is asked at the next take.
+    #[inline]
+    pub(in crate::phase) const fn owner_ran(&mut self) {
+        self.input.ime.ask = true;
+    }
+
+    /// After a frame: when the owner's Build or Measure ran (by their
+    /// stamps; a Measure that kept its size runs no other pass), it is
+    /// asked; when it or an ancestor moved, its
     /// window coordinates changed, so it is asked and published again.
     /// An ancestor's child offset (a scroll's, set in Props) moves it with
     /// no layout move: when an offset changed and the owner's window origin
@@ -477,7 +493,8 @@ impl Phases {
         let entries = &self.tree.entries;
         // A stale owner's slot may be another node's: the take follows the
         // owner first, so that only asks the new one.
-        if entries[owner.index() as usize].touched == frame {
+        let index = owner.index() as usize;
+        if entries[index].touched == frame || self.tree.built[index].frame == frame {
             self.input.ime.ask = true;
         }
         if self.tree.offset_epoch != self.input.ime.offsets {
