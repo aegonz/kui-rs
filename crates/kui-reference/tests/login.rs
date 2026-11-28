@@ -8,8 +8,9 @@
 //! field (`TextField::secure`), the node that takes text: the reducer reads
 //! the real text from its value and clears it, and the value hands out no
 //! selected text. The click's start finds the server parked: its wake is
-//! held by the frame and made off it (F-497), and nothing on the window's
-//! thread wakes a task directly.
+//! held by the frame and made off it (F-497), and no outbox wake on the
+//! window's thread is made directly (the count sees kui-tokio's outboxes and
+//! calls only, not a scope's spawn or cancel).
 
 mod common;
 
@@ -246,7 +247,7 @@ fn a_click_shows_pending_in_its_frame_and_the_reply_on_a_later_one() {
     );
 
     // The starts' wakes were held by their frames and made off them, and no
-    // wake was made directly on the UI thread.
+    // outbox or call wake was made directly on the UI thread.
     let wakes = kui::types::wake_defer::counts();
     assert!(wakes.deferred >= 1, "no start's wake was held: {wakes:?}");
     assert_eq!(

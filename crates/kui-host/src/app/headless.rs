@@ -1517,7 +1517,8 @@ mod tests {
 
     /// A build's send is held through the frame and woken once its present
     /// call returns, before the frame's bookkeeping (an unpaced frame has no
-    /// hold); an event handler's send is held until its iteration ends.
+    /// hold); an event handler's send is held through the same iteration's
+    /// frame, and woken by the same flush.
     #[test]
     fn a_frames_held_wake_goes_out_when_its_present_call_returns() {
         let mut headless = waking_loop(Sends {
@@ -1547,9 +1548,11 @@ mod tests {
         headless.next_refresh();
         headless.pointer_move(2.0, 0.0);
         headless.refresh();
-        let core = headless.core();
-        assert_eq!(core.seen[0], ("event", 1, 1), "held in the handler");
-        assert_eq!(core.woken(), 2, "woken by the iteration's end");
+        assert_eq!(
+            headless.core().seen,
+            [("event", 1, 1), ("presented_call", 0, 2)],
+            "held in the handler, woken by the frame's present call's return"
+        );
         assert_eq!(wake_defer::counts().held, 0);
     }
 
@@ -1560,14 +1563,12 @@ mod tests {
     fn the_paced_surfaces_hold_wakes_what_is_held_when_it_has_room() {
         wake_defer::enable();
         let headless = HeadlessLoop::paced(PERIOD, GPU);
-        let mut surface = HeadlessSurface {
-            clock: Arc::clone(&headless.clock),
-            origin: headless.now(),
-            period: PERIOD,
-            next_drawable: 1,
-            readings: [None; READINGS],
-            gpu: Some(Box::new(GpuEnds::new(GPU))),
-        };
+        let mut surface = HeadlessSurface::new(
+            Arc::clone(&headless.clock),
+            headless.now(),
+            PERIOD,
+            Some(Box::new(GpuEnds::new(GPU))),
+        );
         let (count, waker) = counter();
         let open = wake_defer::scope();
         wake_defer::wake(waker);

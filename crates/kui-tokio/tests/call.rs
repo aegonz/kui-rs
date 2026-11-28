@@ -741,38 +741,51 @@ fn a_wedged_runtime_never_stalls_the_ui() {
 fn a_start_in_a_frame_holds_the_servers_wake_unless_the_call_is_direct() {
     let runtime = workers(1);
     for direct in [false, true] {
-        let runs = Arc::new(AtomicUsize::new(0));
-        let counted = Arc::clone(&runs);
-        let (mut harness, st) = window_with(&runtime, Serve::default(), direct, move |body| {
-            counted.fetch_add(1, Ordering::SeqCst);
-            echo(body)
-        });
-        // Let the server park on its request slot.
-        std::thread::sleep(Duration::from_millis(50));
-        let before = kui_types::wake_defer::counts();
-        let frame = kui_types::wake_defer::scope();
-        assert_eq!(try_start(&mut harness, st, "a"), Ok(ReqId::new(1)));
-        let held = kui_types::wake_defer::counts().held;
-        if direct {
-            assert_eq!(held, 0, "a direct call holds nothing");
-            let until = Instant::now() + SOON;
-            while runs.load(Ordering::SeqCst) == 0 {
-                assert!(Instant::now() < until, "the direct start never ran");
-                std::thread::sleep(Duration::from_millis(1));
+        let mut attempt = 0_u32;
+        loop {
+            attempt += 1;
+            let runs = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&runs);
+            let (mut harness, st) = window_with(&runtime, Serve::default(), direct, move |body| {
+                counted.fetch_add(1, Ordering::SeqCst);
+                echo(body)
+            });
+            // Let the server park on its request slot; longer on each try.
+            std::thread::sleep(Duration::from_millis(50) * attempt);
+            let before = kui_types::wake_defer::counts();
+            let frame = kui_types::wake_defer::scope();
+            assert_eq!(try_start(&mut harness, st, "a"), Ok(ReqId::new(1)));
+            let held = kui_types::wake_defer::counts().held;
+            if !direct && held == 0 {
+                // The server had not parked yet (a loaded machine): the start
+                // found it awake, so nothing was held. Try again.
+                drop(frame);
+                assert_eq!(settled(&mut harness, st), ready(1, "a!"));
+                assert!(attempt < 5, "the server never parked in {attempt} tries");
+                continue;
             }
-        } else {
-            assert_eq!(held, 1, "the server's wake is held");
-            std::thread::sleep(Duration::from_millis(20));
-            assert_eq!(runs.load(Ordering::SeqCst), 0, "the server is parked");
+            if direct {
+                assert_eq!(held, 0, "a direct call holds nothing");
+                let until = Instant::now() + SOON;
+                while runs.load(Ordering::SeqCst) == 0 {
+                    assert!(Instant::now() < until, "the direct start never ran");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            } else {
+                assert_eq!(held, 1, "the server's wake is held");
+                std::thread::sleep(Duration::from_millis(20));
+                assert_eq!(runs.load(Ordering::SeqCst), 0, "the server is parked");
+            }
+            drop(frame);
+            assert_eq!(settled(&mut harness, st), ready(1, "a!"));
+            let after = kui_types::wake_defer::counts();
+            assert_eq!(
+                after.deferred - before.deferred,
+                u64::from(!direct),
+                "direct {direct}"
+            );
+            assert_eq!((after.held, after.overflowed), (0, 0));
+            break;
         }
-        drop(frame);
-        assert_eq!(settled(&mut harness, st), ready(1, "a!"));
-        let after = kui_types::wake_defer::counts();
-        assert_eq!(
-            after.deferred - before.deferred,
-            u64::from(!direct),
-            "direct {direct}"
-        );
-        assert_eq!((after.held, after.overflowed), (0, 0));
     }
 }

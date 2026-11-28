@@ -1170,6 +1170,24 @@ where
         self.sync_background();
     }
 
+    /// The frame's encode and present call. Once the call is made, what the
+    /// hold did not wake goes out (F-497), before the frame's bookkeeping.
+    fn present_call(
+        &mut self,
+        frame_id: u64,
+        call_at: Option<Instant>,
+        held: &HeldWakes,
+    ) -> Result<Presentation, SlotOutcome> {
+        let core = &mut self.core;
+        let presented = self
+            .presenter
+            .present(Some(frame_id), call_at, |target| core.encode(target));
+        if presented.is_ok() {
+            held.flush();
+        }
+        presented
+    }
+
     /// [`Self::produce`]'s frame.
     fn produce_frame(
         &mut self,
@@ -1226,21 +1244,14 @@ where
             self.acquired_paced(frame_id, (published, acquired), &mut info, &mut record)
                 .unwrap_or(planned)
         });
-        let core = &mut self.core;
         let call_at = pace.and_then(|pace| instant_from_stamp_ns(pace.call_ns));
-        let presentation = match self
-            .presenter
-            .present(Some(frame_id), call_at, |target| core.encode(target))
-        {
+        let presentation = match self.present_call(frame_id, call_at, held) {
             Ok(presentation) => presentation,
             Err(outcome) => {
                 self.skipped(frame_id, outcome, &mut record);
                 return;
             }
         };
-        // The present call is made: what the hold did not wake goes out now,
-        // ahead of the frame's bookkeeping (no thread-local access).
-        held.flush();
         if let Some(index) = self.presenter.take_submission() {
             self.core.submitted(frame_id, index);
         }
