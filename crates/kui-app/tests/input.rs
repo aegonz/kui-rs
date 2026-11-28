@@ -1268,8 +1268,8 @@ fn a_cursor_change_wakes_the_main_thread_without_allocating() {
         let calls = held.get().expect("made").take();
         let allocs = Snapshot::now().since(before).allocs();
         std::hint::black_box(calls);
-        let (takes, total) = seen.get();
-        seen.set((takes + 1, total + allocs));
+        let (count, total) = seen.get();
+        seen.set((count + 1, total + allocs));
     });
     let sink = Arc::new(ViewSink(source.wake()));
     let cell = Arc::clone(cell.get_or_init(|| Arc::new(HostCallCell::new(WindowId::next(), sink))));
