@@ -12,7 +12,9 @@
 //!   dev-dependency turns on `kui-core`'s `mutants` feature, so no build
 //!   that ships can carry a planted bug.
 //! - **The facade** (F-212): `kui` depends on exactly the KUI crates it
-//!   joins and on nothing else ([`FACADE_DIRECT`]); `kui-reference`'s one
+//!   joins and on nothing else ([`FACADE_DIRECT`] under every feature,
+//!   [`FACADE_DIRECT_DEFAULT`] by default, with `kui-tokio` only behind its
+//!   `tokio` feature); `kui-reference`'s one
 //!   KUI dependency, normal and dev alike, is `kui`, and no other crate
 //!   depends on `kui` (M1 exit 1). Neither the core nor the host reaches
 //!   either.
@@ -112,8 +114,8 @@ const HOST_FORBIDDEN: &[&str] = &[
     "kui-widgets",
 ];
 
-/// The async runtime and KUI's edge onto it: only `kui-tokio` (and, once
-/// it lands, the facade's optional `tokio` feature) reaches these.
+/// The async runtime and KUI's edge onto it: only `kui-tokio`, and the
+/// facade through its optional `tokio` feature, reach these.
 const RUNTIME_CRATES: &[&str] = &["kui-tokio", "tokio", "tokio-util", "mio"];
 
 /// The crates that reach no tokio, `kui-tokio` or `mio`, through any
@@ -163,9 +165,23 @@ const TOKIO_DIRECT: &[&str] = &[
 ];
 
 /// The facade's direct normal dependencies under all features (including the
-/// default-on `default-theme` feature): exactly these, all KUI crates, since
-/// it only re-exports them.
+/// default-on `default-theme` feature and the optional `tokio`): exactly
+/// these, all KUI crates, since it only re-exports them.
 const FACADE_DIRECT: &[&str] = &[
+    "kui-app",
+    "kui-core",
+    "kui-records",
+    "kui-text",
+    "kui-theme-rubber",
+    "kui-tokio",
+    "kui-types",
+    "kui-widgets",
+];
+
+/// The facade's direct normal dependencies in its default build: every one
+/// of [`FACADE_DIRECT`] but `kui-tokio`, which only the `tokio` feature
+/// brings (k-design R8, ruling 5).
+const FACADE_DIRECT_DEFAULT: &[&str] = &[
     "kui-app",
     "kui-core",
     "kui-records",
@@ -434,7 +450,8 @@ fn the_host_reaches_no_core_crate() {
 /// kui-app, as kui-app does, so a walk that stopped short fails here.
 /// Turning off default features (`--no-default-features`) drops
 /// `kui-theme-rubber` cleanly so an app that brings its own theme does not
-/// pull in the default look.
+/// pull in the default look. Its default build reaches no `kui-tokio`, and
+/// `--features tokio` adds exactly that one.
 #[test]
 fn the_facade_depends_on_exactly_the_crates_it_joins() {
     let graph = graph();
@@ -483,10 +500,19 @@ fn the_facade_depends_on_exactly_the_crates_it_joins() {
             .map(str::to_owned)
             .collect()
     };
+    let default_listed: BTreeSet<String> = FACADE_DIRECT_DEFAULT
+        .iter()
+        .map(|&n| n.to_owned())
+        .collect();
     let with_default = tree_for(&[]);
     assert_eq!(
-        with_default, listed,
-        "control: kui default features must include kui-theme-rubber"
+        with_default, default_listed,
+        "control: kui default features must include kui-theme-rubber, and no kui-tokio"
+    );
+    let with_tokio = tree_for(&["--features", "tokio"]);
+    assert_eq!(
+        with_tokio, listed,
+        "kui --features tokio must add kui-tokio, and nothing else, to its default build"
     );
     let no_default = tree_for(&["--no-default-features"]);
     let no_default_listed: BTreeSet<String> = FACADE_DIRECT_NO_DEFAULT

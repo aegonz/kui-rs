@@ -23,6 +23,11 @@
 //!   node table's refusals of the builder, which a release build goes on
 //!   past. It turns on nothing else (kui-app's and kui-text's own
 //!   `metrics` stay off).
+//! - With the `tokio` feature, `kui::tokio` (kui-tokio): tasks on the app's
+//!   own tokio runtime that a state owns, their sends into the window's
+//!   inboxes, the outbox the UI sends to them through without waiting, and
+//!   calls, whose [`Remote`](prelude::Remote) state the prelude holds with
+//!   no feature.
 //!
 //! Glob the modules, never `kui::*`: that would bring [`core`] into scope,
 //! and a path that starts `core::` would then mean kui-core rather than
@@ -67,7 +72,7 @@
 //!     _: (AppearanceCx<'_>, SystemAppearance, SystemColorScheme),
 //!     _: (Divider, Elevation, FieldState, FieldValue, GridLayout, InlineText, Finish),
 //!     _: (Scroll, ScrollAxes, ScrollState, Spacer, Surface, Text, Toggle, Token, Tracks),
-//!     _: (Button, Label, TextField<Lens<Counter, FieldState>>),
+//!     _: (Button, Label, TextField<Lens<Counter, FieldState>>, Remote<u64, String>),
 //! ) {
 //! }
 //! # #[derive(PartialEq)] struct Bar;
@@ -262,6 +267,8 @@ pub use kui_records as records;
 pub use kui_text as text;
 #[cfg(feature = "default-theme")]
 pub use kui_theme_rubber as theme_rubber;
+#[cfg(feature = "tokio")]
+pub use kui_tokio as tokio;
 pub use kui_types as types;
 pub use kui_widgets as widgets;
 
@@ -285,6 +292,9 @@ pub mod prelude {
     // The window's state, its fields that are not cells, and its updates
     // (kui-core).
     pub use kui_core::phase::{Action, ActionCx, Lease, Lens, Marks, Memo, StateId, Untracked};
+    // One request's state, which a view reads and a call drives
+    // (kui-core; the calls are `kui::tokio`'s).
+    pub use kui_core::remote::Remote;
     pub use kui_core::state;
     // A record's paint (kui-records).
     pub use kui_records::Paint;
