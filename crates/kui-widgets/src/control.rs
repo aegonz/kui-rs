@@ -85,9 +85,10 @@ pub(crate) fn content_max_width(
 }
 
 /// Measure a control with optional text label, shaping within the content box
-/// (`constraints.max.width - insets - extra_w`) so narrow labels wrap or
-/// ellipsize cleanly without overflowing the insets or control edge, and
-/// declaring the centered first baseline.
+/// ([`content_max_width`]: the width less the insets and `extra_w`, in whole
+/// device pixels) so narrow labels wrap or ellipsize cleanly without
+/// overflowing the insets or control edge, and declaring the centered first
+/// baseline.
 #[inline]
 pub(crate) fn measure_labeled(
     cx: &mut MeasureCx<'_>,
@@ -123,6 +124,8 @@ fn measure_labeled_text(
     // them away.
     let content_w =
         (device_px(measured.size.width, scale) + chrome_px(insets, extra_w, scale)) as f32 / scale;
+    // Vertical insets are added as given: a height never cuts a one-line
+    // label.
     let content_h = measured.size.height.max(extra_h);
     let raw = Size::new(
         content_w.max(layout.min.width),

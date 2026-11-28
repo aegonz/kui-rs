@@ -1940,9 +1940,10 @@ impl PaintCx<'_> {
     }
 
     /// Emit `bytes` directly from `style`'s landed numeric table when eligible
-    /// and within `limit_px` (if `Some`); records `(self.node, style)` in
-    /// `WindowText::numeric_waiters` (when not rechecking) if an eligible
-    /// style's table has not yet landed.
+    /// and within `limit_px` (if `Some`; a `Visible` style draws past it from
+    /// the table, and only an ellipsizing one falls back). Records
+    /// `(self.node, style)` in `WindowText::numeric_waiters` (when not
+    /// rechecking) if an eligible style's table has not yet landed.
     #[inline(never)]
     fn try_emit_numeric(
         &mut self,
@@ -2180,9 +2181,12 @@ impl PaintCx<'_> {
     /// The committed `constraints.max.width` in logical points, or
     /// `f32::INFINITY` when unbounded or unmeasured.
     ///
-    /// Pass `committed_max_width() - chrome_insets` to [`Self::text_str_within`]
-    /// so Paint shapes at the exact same pixel width as
-    /// [`MeasureCx::text_within`].
+    /// Take a control's chrome away from it in whole device pixels, as
+    /// `Padding` takes its insets, and pass the rest to
+    /// [`Self::text_str_within`], so Paint shapes at the exact pixel width
+    /// [`MeasureCx::text_within`] was given: a width less unrounded insets
+    /// can fall off the grid, and [`text_px`](crate::layout::text_px) floors
+    /// it a pixel short.
     #[must_use]
     pub const fn committed_max_width(&self) -> f32 {
         match self.committed() {
