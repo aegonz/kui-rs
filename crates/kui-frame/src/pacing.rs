@@ -1925,7 +1925,11 @@ impl Pacer {
             let ahead = own.saturating_sub(low);
             low.saturating_add(ahead.div_ceil(period).saturating_mul(period))
         } else if own >= low {
-            own - (own - low) / period * period
+            // No started frame or floor on this grid: the offset holds, so
+            // a target reaches from `own` on, or from the lowest when the
+            // glass already stands at the deadline. No walk up to `own`.
+            let lowest = own - (own - low) / period * period;
+            if reaches(lowest) { lowest } else { own }
         } else {
             own.saturating_add((low - own).div_ceil(period).saturating_mul(period))
         };
@@ -6685,7 +6689,7 @@ mod tests {
     /// across the after-idle edge), on a new display's grid and before any
     /// frame; from first targets either side of the edge, for deadlines
     /// at each glass and between, from before the first target's glass to
-    /// 30 refreshes on.
+    /// 30 refreshes on, and 10 000 on.
     #[test]
     fn the_present_target_is_the_first_whose_glass_reaches_the_deadline() {
         let mut states = Vec::new();
@@ -6720,7 +6724,9 @@ mod tests {
                     .collect();
                 let from = glass[0].saturating_sub(2 * t);
                 let between = (0..32 * 7).map(|n| from + n * t / 7 + 13);
-                for at in glass.iter().copied().chain(between) {
+                // And a deadline a minute or more on.
+                let far = from + 10_000 * t + 13;
+                for at in glass.iter().copied().chain(between).chain([far]) {
                     assert_eq!(
                         pacer.present_target(first, at),
                         scanned(pacer, first, at),
@@ -7170,7 +7176,7 @@ mod tests {
             assert_eq!(start.target_ns, target, "slew {slew}");
             assert_eq!(sim.pacer.counts().dropped_after_idle, dropped + drawables);
             assert!(start.glass_ns >= at, "slew {slew}");
-            assert_eq!(sim.pacer.judge_from, Some(start.target_ns));
+            let judged = sim.pacer.judge_from;
             let landed = Some(newest + drawables * t);
             let due = sim
                 .queue
@@ -7187,6 +7193,7 @@ mod tests {
                 "queued"
             );
             assert_eq!(sim.pacer.skip_due, 0, "no second skip");
+            assert_eq!(judged, Some(start.target_ns), "judged from the frame");
         }
     }
 
