@@ -556,6 +556,8 @@ mod tests {
                 "host/pointer_frame",
                 "host/paced_idle",
                 "host/paced_frame",
+                "host/pointer_frame_deferring",
+                "host/paced_frame_deferring",
                 "core/cell_store",
                 "core/cell_store_equal",
                 "core/rows_1k_none",
