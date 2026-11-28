@@ -1452,9 +1452,10 @@ fn numeric_paint_harness(fallback_last: bool) -> (Harness, impl FnMut(&mut Harne
     .with_text(TextConfig::new(fonts, styles));
     let mut harness = Harness::with_config(Env::PANEL, config, ());
     // Wait for TL4's background numeric worker to land the table before the
-    // measured steady phase begins: on the load-proof wait (F-419), which
-    // counts the worker's progress, not wall time, so a worker starved by
-    // the machine's builds or a quiet window's fence fails no floor (F-510).
+    // measured steady phase begins, on the load-proof wait (F-419): it
+    // counts active ticks, not wall time, and starts its proof budget only
+    // once the worker has begun proving, so neither a quiet window's fence
+    // nor a worker queued behind the machine's builds fails a floor (F-510).
     {
         let engine = harness
             .core_mut()
