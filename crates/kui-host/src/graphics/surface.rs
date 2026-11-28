@@ -673,11 +673,16 @@ impl WindowSurface {
     /// drawable it acquires one first; a failed acquire returns its outcome
     /// and draws nothing.
     ///
-    /// `encode` must write the drawable. wgpu's present submits nothing
-    /// for a drawable the frame's commands wrote; for one they did not, it
-    /// submits the drawable's move to the present state itself, past
-    /// [`DeviceAccess::submit`], and so outside a renderer's device lock,
-    /// where it can fail another window's configure.
+    /// `encode` must write the drawable. wgpu's present then submits
+    /// nothing: the frame's own submit already moved the drawable to the
+    /// present state, and KUI's wgpu-core patch skips the present's own
+    /// submit (`vendor/wgpu-core/KUI-PATCH.md`, change 3). For a drawable
+    /// the frame did not write, the present still submits a clear and that
+    /// move itself, past [`DeviceAccess::submit`], and so outside a
+    /// renderer's device lock, where it can fail another window's
+    /// configure. It does the same for a drawable a `Queue::write_texture`
+    /// wrote after the frame's submit, which this path never makes: a
+    /// write made in `encode` goes with the frame's submit.
     pub fn present(
         &mut self,
         frame_id: Option<u64>,
@@ -1666,6 +1671,181 @@ mod tests {
             window.gpu_end_dropped(),
             GpuEndDropped::default(),
             "no frame missed"
+        );
+        drop(window);
+        drop(layer);
+    }
+
+    /// The submission a `wgpu::SubmissionIndex` names, read from its debug
+    /// form: wgpu gives the number no accessor.
+    #[cfg(target_os = "macos")]
+    fn submission_number(index: &wgpu::SubmissionIndex) -> u64 {
+        let text = format!("{index:?}");
+        text.chars()
+            .filter(char::is_ascii_digit)
+            .collect::<String>()
+            .parse()
+            .unwrap_or_else(|_| panic!("a submission number in {text}"))
+    }
+
+    /// `texture`'s pixels, read on `queue`'s own Metal queue by a blit into
+    /// a shared buffer. It reads what the queue committed before it, and
+    /// never submits wgpu's pending writes.
+    #[cfg(target_os = "macos")]
+    fn read_drawable(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        texture: &objc2_06::runtime::ProtocolObject<dyn objc2_metal_03::MTLTexture>,
+    ) -> Vec<u8> {
+        use objc2_metal_03::{
+            MTLBlitCommandEncoder as _, MTLBuffer as _, MTLCommandBuffer as _,
+            MTLCommandEncoder as _, MTLCommandQueue as _, MTLDevice as _, MTLOrigin,
+            MTLResourceOptions, MTLSize, MTLTexture as _,
+        };
+
+        let (width, height) = (texture.width(), texture.height());
+        let row = width * 4;
+        // SAFETY: the raw device and queue are only used to make a buffer
+        // and to encode and commit one blit; neither is destroyed.
+        let raw_device = unsafe { device.as_hal::<wgpu::hal::api::Metal>() }
+            .map(|hal| hal.raw_device().clone())
+            .expect("a Metal device");
+        // SAFETY: as above.
+        let raw_queue = unsafe { queue.as_hal::<wgpu::hal::api::Metal>() }
+            .map(|hal| objc2_06::Message::retain(hal.as_raw()))
+            .expect("a Metal queue");
+        let buffer = raw_device
+            .newBufferWithLength_options(row * height, MTLResourceOptions::StorageModeShared)
+            .expect("a readback buffer");
+        let commands = raw_queue.commandBuffer().expect("a command buffer");
+        let blit = commands.blitCommandEncoder().expect("a blit encoder");
+        // SAFETY: the copy is the texture's whole first slice and level, into
+        // a buffer of exactly that size; both outlive the wait below.
+        unsafe {
+            blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
+                texture,
+                0,
+                0,
+                MTLOrigin { x: 0, y: 0, z: 0 },
+                MTLSize {
+                    width,
+                    height,
+                    depth: 1,
+                },
+                &buffer,
+                0,
+                row,
+                row * height,
+            );
+        }
+        blit.endEncoding();
+        commands.commit();
+        commands.waitUntilCompleted();
+        // SAFETY: the blit that wrote the shared buffer has completed, and
+        // nothing else uses it.
+        unsafe { std::slice::from_raw_parts(buffer.contents().cast::<u8>().as_ptr(), row * height) }
+            .to_vec()
+    }
+
+    /// F-448 (KUI's wgpu-core patch, change 3): wgpu's present submits
+    /// nothing for a drawable the frame's own submit moved to the present
+    /// state, but still submits for one only `Queue::write_texture` wrote.
+    ///
+    /// - Three rendered frames: each frame's submission is the next number
+    ///   after the frame before's, so no present between them submitted or
+    ///   claimed a number.
+    /// - Then a drawable written only by `write_texture`, presented with no
+    ///   submit between: read back after the device goes idle, it holds
+    ///   the written texels, not the earlier frames' clear, and the present
+    ///   made exactly one submission. A poll never submits pending writes,
+    ///   so a present that left the copy there (PR 11101 before `ca23c2a`)
+    ///   fails on the texels.
+    ///
+    /// The drawable's move to the present state goes in that same
+    /// submission and is a no-op on Metal: checking it needs a backend
+    /// whose barrier changes the texture (Vulkan's layout transition, under
+    /// its validation layer). Needs a Metal device, not a window (see
+    /// [`bare_surface`]).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_drawable_written_only_by_write_texture_still_presents_its_copy() {
+        const TEST: &str = "a_drawable_written_only_by_write_texture_still_presents_its_copy";
+        const RENDERED: u64 = 3;
+
+        let _device_lock = METAL_DEVICE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(bare) = bare_surface(wgpu::TextureUsages::COPY_DST, TEST) else {
+            return;
+        };
+        let BareSurface {
+            mut window,
+            device,
+            queue,
+            layer,
+            _root,
+        } = bare;
+        assert_eq!(
+            window.format().block_copy_size(None),
+            Some(4),
+            "a 4-byte texel"
+        );
+
+        let mut rendered = Vec::new();
+        for frame in 1..=RENDERED {
+            window
+                .present(Some(frame), None, |target| {
+                    let view = target
+                        .texture
+                        .create_view(&wgpu::TextureViewDescriptor::default());
+                    drop(SyncWordDraw::pass(&mut target.encoder, &view, "cleared"));
+                })
+                .expect("a present on the bare layer");
+            rendered.push(submission_number(
+                &window.take_submission().expect("the frame's submission"),
+            ));
+            crate::graphics::gpu_wait::device_idle(&device, "the frame completes");
+        }
+        assert!(
+            rendered.windows(2).all(|pair| pair[1] == pair[0] + 1),
+            "a rendered frame's present submits nothing: {rendered:?}"
+        );
+
+        window.acquire().expect("an acquire on the bare layer");
+        let frame = window.acquired.take().expect("a held drawable");
+        // SAFETY: the raw texture is only retained, and read by one blit.
+        let raw = unsafe { frame.texture.as_hal::<wgpu::hal::api::Metal>() }
+            .map(|hal| objc2_06::Message::retain(hal.raw_handle()))
+            .expect("a Metal texture");
+        let (width, height) = (frame.texture.width(), frame.texture.height());
+        let texels: Vec<u8> = (0..width * height)
+            .flat_map(|texel| [0x5a, (texel % 251) as u8, 0xc3, 0xff])
+            .collect();
+        queue.write_texture(
+            frame.texture.as_image_copy(),
+            &texels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * 4),
+                rows_per_image: Some(height),
+            },
+            frame.texture.size(),
+        );
+        window.queue.present(frame);
+        let _ = window.drawable_book.presented();
+        crate::graphics::gpu_wait::device_idle(&device, "the present completes");
+        let read = read_drawable(&device, &queue, &raw);
+        assert!(
+            read == texels,
+            "the present submitted the write_texture copy: texel 0 reads {:?}, wrote {:?}",
+            &read[..4],
+            &texels[..4]
+        );
+        let next = submission_number(&queue.submit(std::iter::empty::<wgpu::CommandBuffer>()));
+        assert_eq!(
+            next,
+            rendered[rendered.len() - 1] + 2,
+            "the write_texture-only present made exactly one submission"
         );
         drop(window);
         drop(layer);
