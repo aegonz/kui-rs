@@ -13,22 +13,14 @@ use crate::tile::Rect;
 /// narrower than its columns gets columns of one pixel.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Geometry {
-    /// The breakpoint, by its index in the spec's.
-    pub breakpoint: u8,
-    /// Its columns.
-    pub cols: u16,
-    /// A column's width (1 at least).
-    pub col: i32,
-    /// A row's height (1 at least).
-    pub row: i32,
-    /// The gap between columns, and between rows.
-    pub gap: i32,
-    /// The margin above the first row and below the last.
-    pub margin: i32,
-    /// The first column's left edge: the margin and half the slack.
-    pub left: i32,
-    /// Device pixels per point.
-    pub scale: f32,
+    breakpoint: u8,
+    cols: u16,
+    col: i32,
+    row: i32,
+    gap: i32,
+    margin: i32,
+    left: i32,
+    scale: f32,
 }
 
 impl Geometry {
@@ -75,6 +67,56 @@ impl Geometry {
             left: margin.saturating_add(slack / 2),
             scale,
         }
+    }
+
+    /// The breakpoint, by its index in the spec's.
+    #[must_use]
+    pub const fn breakpoint(&self) -> usize {
+        self.breakpoint as usize
+    }
+
+    /// Its columns (1 at least).
+    #[must_use]
+    pub const fn cols(&self) -> u16 {
+        self.cols
+    }
+
+    /// A column's width in device pixels (1 at least).
+    #[must_use]
+    pub const fn col(&self) -> i32 {
+        self.col
+    }
+
+    /// A row's height in device pixels (1 at least).
+    #[must_use]
+    pub const fn row(&self) -> i32 {
+        self.row
+    }
+
+    /// The gap between columns, and between rows, in device pixels.
+    #[must_use]
+    pub const fn gap(&self) -> i32 {
+        self.gap
+    }
+
+    /// The margin above the first row and below the last, in device
+    /// pixels.
+    #[must_use]
+    pub const fn margin(&self) -> i32 {
+        self.margin
+    }
+
+    /// The first column's left edge, in device pixels: the margin and
+    /// half the slack.
+    #[must_use]
+    pub const fn left(&self) -> i32 {
+        self.left
+    }
+
+    /// Device pixels per point (positive and finite).
+    #[must_use]
+    pub const fn scale(&self) -> f32 {
+        self.scale
     }
 
     /// `rect`'s box from the grid's origin, in device pixels: x, y, width

@@ -477,7 +477,7 @@ fn a_full_state_keeps_each_breakpoints_arrangement() {
         window.viewport(width, 600, 1.0);
         window.frame();
         let geometry = window.geometry();
-        assert_eq!(usize::from(geometry.breakpoint), breakpoint, "at {width}");
+        assert_eq!(geometry.breakpoint(), breakpoint, "at {width}");
         let lease = window.phases.lease();
         let rects: Vec<Rect> = DashState::tiles(&lease, window.state)
             .map(|(tile, _)| {
@@ -486,7 +486,7 @@ fn a_full_state_keeps_each_breakpoints_arrangement() {
             .collect();
         assert_eq!(rects.len(), 256);
         for (i, &a) in rects.iter().enumerate() {
-            assert!(a.x + a.w <= geometry.cols, "{a:?} at {width}");
+            assert!(a.x + a.w <= geometry.cols(), "{a:?} at {width}");
             for &b in &rects[i + 1..] {
                 assert!(!overlap(a, b), "{a:?} and {b:?} at {width}");
             }
@@ -568,10 +568,10 @@ fn viewports_too_small_for_the_grid_do_not_panic() {
         window.viewport(width, height, scale);
         window.frame();
         let geometry = window.geometry();
-        assert!(geometry.col >= 1 && geometry.row >= 1, "{geometry:?}");
+        assert!(geometry.col() >= 1 && geometry.row() >= 1, "{geometry:?}");
         for px in window.tile_px() {
             assert!(
-                px[2] >= geometry.col && px[3] >= geometry.row,
+                px[2] >= geometry.col() && px[3] >= geometry.row(),
                 "{px:?} at {width}"
             );
         }
@@ -599,7 +599,7 @@ fn a_dry_query_above_the_dashboard_leaves_the_grid() {
     }
     assert_eq!(probed.geometry(), plain.geometry());
     assert_eq!(
-        probed.geometry().breakpoint,
+        probed.geometry().breakpoint(),
         0,
         "the window's, not the query's"
     );
@@ -628,7 +628,7 @@ fn a_breakpoint_switch_builds_nothing_and_moves_no_cell() {
     let step = window.frame();
     assert_eq!(step.lane(BUILD), 0, "{step:?}");
     let geometry = window.geometry();
-    assert_eq!((geometry.breakpoint, geometry.cols), (1, 8));
+    assert_eq!((geometry.breakpoint(), geometry.cols()), (1, 8));
     assert_eq!([cells(&mut window, 0), cells(&mut window, 1)], before);
     let want: Vec<[i32; 4]> = before[1]
         .iter()
@@ -639,7 +639,7 @@ fn a_breakpoint_switch_builds_nothing_and_moves_no_cell() {
     window.viewport(1_000, 600, 1.0);
     let step = window.frame();
     assert_eq!(step.lane(BUILD), 0, "{step:?}");
-    assert_eq!(window.geometry().breakpoint, 0);
+    assert_eq!(window.geometry().breakpoint(), 0);
 }
 
 /// A dashboard shown with another state publishes its geometry to that

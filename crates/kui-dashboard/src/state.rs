@@ -20,6 +20,7 @@ pub const MAX_CAPACITY: u16 = 256;
 /// The gesture under way: none, or a drag or a resize of one tile. Each
 /// call that changes the tiles ends it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum Gesture {
     /// None.
     #[default]
@@ -55,6 +56,7 @@ impl VisibleToken {
 
 /// Why a [`DashState`] call changed nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum DashError {
     /// The dashboard holds as many tiles as its capacity.
     Full,
@@ -397,7 +399,7 @@ impl DashState {
         self.model
             .get(lease)
             .geometry
-            .map_or(0, |geometry| usize::from(geometry.breakpoint))
+            .map_or(0, |geometry| geometry.breakpoint())
             .min(count - 1)
     }
 
