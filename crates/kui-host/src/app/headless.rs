@@ -117,6 +117,9 @@ where
     /// Whether the loop was built paced ([`HeadlessLoop::paced`]), so a
     /// present call can hold the clock past a vsync.
     paced: bool,
+    /// The loop's reads of its clock so far (`metrics`).
+    #[cfg(feature = "metrics")]
+    reads: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl HeadlessLoop<StubCore> {
@@ -205,6 +208,8 @@ where
         kui_frame::timings::timing_epoch();
         let origin = whole_second_after(Instant::now());
         let clock = Arc::new(ManualClock::new(origin));
+        #[cfg(feature = "metrics")]
+        let reads = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let link = Arc::new(Mutex::new(LinkLog::default()));
         let wake = WakeSlot::with_origin(origin);
         let (events, events_rx) = create_window_channel(Arc::clone(&wake) as Arc<dyn QueueWaker>);
@@ -227,7 +232,11 @@ where
                 display: paced.map(|(display, _)| display),
                 max_drawable_px: None,
             },
-            Box::new(SharedClock(Arc::clone(&clock))),
+            Box::new(SharedClock {
+                clock: Arc::clone(&clock),
+                #[cfg(feature = "metrics")]
+                reads: Arc::clone(&reads),
+            }),
         );
         Self {
             clock,
@@ -237,6 +246,8 @@ where
             period,
             vsync: origin,
             paced: paced.is_some(),
+            #[cfg(feature = "metrics")]
+            reads,
         }
     }
 
@@ -272,6 +283,23 @@ where
             "a glass depth of {depth} is over the surface's {MAX_GLASS_DEPTH}"
         );
         self.window_loop.presenter_mut().glass_depth = Some(depth);
+    }
+
+    /// From the next present on, each paced frame takes `gpu` on the GPU:
+    /// the frames already submitted keep their ends, and report the new
+    /// time when a present finds them done. The unpaced surface reports no
+    /// GPU time: nothing changes there.
+    pub fn set_gpu_time(&mut self, gpu: Duration) {
+        if let Some(ends) = self.window_loop.presenter_mut().gpu.as_deref_mut() {
+            ends.cost = gpu;
+        }
+    }
+
+    /// The loop's reads of its clock so far (`metrics`): its own, not the
+    /// fake surface's or the driver's.
+    #[cfg(feature = "metrics")]
+    pub fn clock_reads(&self) -> u64 {
+        self.reads.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Set the opening screen's maximum drawable size in device pixels.
@@ -710,12 +738,22 @@ impl LinkControl for HeadlessLink {
     fn set_period(&self, _period: Duration) {}
 }
 
-/// The driver's clock, shared with the loop and the surface.
-struct SharedClock(Arc<ManualClock>);
+/// The driver's clock, shared with the loop and the surface. With
+/// `metrics` it counts the loop's reads of it ([`HeadlessLoop::clock_reads`]),
+/// a test's check that a change adds none to a frame; the timing check's
+/// workloads build without `metrics`, so they run no count.
+struct SharedClock {
+    clock: Arc<ManualClock>,
+    #[cfg(feature = "metrics")]
+    reads: Arc<std::sync::atomic::AtomicU64>,
+}
 
 impl Clock for SharedClock {
     fn now(&self) -> Instant {
-        self.0.now()
+        #[cfg(feature = "metrics")]
+        self.reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.clock.now()
     }
 }
 

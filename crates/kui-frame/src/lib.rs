@@ -125,8 +125,8 @@ pub use reserve::{
     UNMEASURED_RESERVE_FLOOR, reserve_floor,
 };
 pub use scheduler::{
-    COVERED_INGEST_PERIOD, Decision, FrameScheduler, InputRule, LatchPoint, PacedFrame, Presented,
-    Produce, SchedulerConfig, SchedulerEvent, WaitCause,
+    COVERED_INGEST_PERIOD, Decision, FrameScheduler, InputRule, LatchPoint, PacedDue, PacedFrame,
+    Presented, Produce, SchedulerConfig, SchedulerEvent, WaitCause,
 };
 pub use sorted_window::SortedWindow;
 pub use vsync::{DeadlineGrid, LinkSink, LinkTick, VsyncKind, VsyncSource};

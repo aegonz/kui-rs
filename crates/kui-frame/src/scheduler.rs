@@ -340,6 +340,23 @@ pub struct PacedFrame {
     pub reserve: Duration,
 }
 
+/// What a paced window's pending demand wants
+/// ([`FrameScheduler::paced_due`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PacedDue {
+    /// A frame that starts at or after this instant.
+    Start(Instant),
+    /// A frame on the glass at or after `present` (a registration's
+    /// `ControlFlow::PresentAt`), which the pacer solves to a start; with
+    /// `start`, or one that starts at or after that, whichever comes first.
+    Present {
+        /// The present deadline, on the frame's sample clock.
+        present: Instant,
+        /// A start deadline pending with it.
+        start: Option<Instant>,
+    },
+}
+
 /// What a [`Decision::WaitUntil`] waits for ([`FrameScheduler::wait_cause`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WaitCause {
@@ -1013,10 +1030,36 @@ impl FrameScheduler {
         };
         match self.registrations {
             ControlFlow::Continue => consider(paced),
-            ControlFlow::WaitUntil(at) => consider(at.max(paced)),
             ControlFlow::Break => {}
+            flow => {
+                if let Some(at) = flow.start() {
+                    consider(at.max(paced));
+                }
+                if let Some(at) = flow.present() {
+                    consider(self.present_due(slot, at, paced));
+                }
+            }
         }
         due
+    }
+
+    /// When a registration's `PresentAt(at)` is due, looking from `slot`,
+    /// where registrations are due at `paced`: the first slot whose target
+    /// is at or after `at` takes it, found from the period (it may lie
+    /// slots ahead). That is `slot` itself, at `paced`, or a later slot,
+    /// from its start (its V(k) plus the entry delay), where it is the
+    /// current slot and due at its usual start or latch.
+    fn present_due(&self, slot: Slot, at: Instant, paced: Instant) -> Instant {
+        if slot.target() >= at {
+            return paced;
+        }
+        // `at` is past the slot's target, so a period before it is past
+        // the slot's begin.
+        let mut later = Anchor(slot).slot_containing(at - slot.period);
+        if later.target() < at {
+            later = later.next();
+        }
+        self.start_and_latch(later, false).0
     }
 
     fn kind(&self) -> FrameKind {
@@ -1036,23 +1079,32 @@ impl FrameScheduler {
     /// Under a pacer ([`crate::Pacer`]), which times every frame: when the
     /// pending demand wants one. `None` when nothing is pending or the
     /// window is occluded (the host steps it on [`Self::step`]: ingests,
-    /// no frame); `now` for the initial frame, a
+    /// no frame); a start at `now` for the initial frame, a
     /// geometry change, input, content demand and a registration that
-    /// continues; a registration's own deadline when that is all that is
-    /// pending. The slot grid, L(k) and the input rule play no part: the
-    /// pacer starts a frame as late as its target refresh allows, so every
-    /// frame takes the newest input there is.
-    pub fn paced_due(&self, now: Instant) -> Option<Instant> {
+    /// continues; the registrations' own deadlines when they are all that
+    /// is pending: a start deadline, or a present deadline (with the start
+    /// deadline when there are both), which the pacer solves
+    /// ([`crate::Pacer::present_start`]). The slot grid, L(k) and the
+    /// input rule play no part: the pacer starts a frame as late as its
+    /// target refresh allows, so every frame takes the newest input there
+    /// is.
+    pub fn paced_due(&self, now: Instant) -> Option<PacedDue> {
         if self.activity.occluded || !self.has_pending() {
             return None;
         }
         if self.initial || self.geometry || self.input.is_some() || !self.content.is_empty() {
-            return Some(now);
+            return Some(PacedDue::Start(now));
         }
-        match self.registrations {
-            ControlFlow::Continue => Some(now),
-            ControlFlow::WaitUntil(at) => Some(at),
-            ControlFlow::Break => None,
+        let flow = self.registrations;
+        if flow == ControlFlow::Continue {
+            return Some(PacedDue::Start(now));
+        }
+        match flow.present() {
+            Some(present) => Some(PacedDue::Present {
+                present,
+                start: flow.start(),
+            }),
+            None => flow.start().map(PacedDue::Start),
         }
     }
 
@@ -1368,7 +1420,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        COVERED_INGEST_PERIOD, Decision, FrameScheduler, InputRule, PointerCadence,
+        COVERED_INGEST_PERIOD, Decision, FrameScheduler, InputRule, PacedDue, PointerCadence,
         SchedulerConfig, SchedulerEvent, TICK_JITTER_TOLERANCE, WaitCause,
     };
     use crate::activity::ActivityState;
@@ -2002,6 +2054,66 @@ mod tests {
         );
     }
 
+    /// On the slots a present deadline is the first slot's whose target is
+    /// at or after it, found from the period also slots ahead (F-446): the
+    /// step waits for that slot's start, as a slot not yet current starts,
+    /// and its frame targets the first refresh at or after the deadline.
+    /// 0.3 T and 0.7 T into a refresh, past the next slot and inside the
+    /// current one; a start deadline beside it, earlier or later, keeps its
+    /// own frame.
+    #[test]
+    fn a_present_deadline_takes_the_first_slot_whose_target_is_at_or_after_it() {
+        for tenths in [3, 7] {
+            for (ahead, slot) in [(5_u32, 6_u32), (0, 1)] {
+                let mut s = scheduler();
+                let v = Instant::now();
+                s.observe(tick(v));
+                produce(s.step(v));
+                s.observe(SchedulerEvent::Completed { published: Some(1) });
+                s.observe(tick(v + T));
+                let at = v + T * (ahead + 1) + T * tenths / 10;
+                s.observe(SchedulerEvent::Registrations(ControlFlow::PresentAt(at)));
+                let begin = v + T * slot;
+                let now = if ahead == 0 {
+                    v + T
+                } else {
+                    // The link ticks (its grace is T/4): the frame's slot
+                    // starts that long after its V(k).
+                    let wake = begin + T / 4;
+                    assert_eq!(s.step(v + T), Decision::WaitUntil(wake), "{tenths} {ahead}");
+                    assert_eq!(s.wait_cause(v + T), Some(WaitCause::Registration));
+                    wake
+                };
+                let info = produce(s.step(now)).info;
+                assert_eq!(info.slot.0, u64::from(slot), "{tenths} {ahead}");
+                assert!(
+                    info.target >= at && info.target - info.period < at,
+                    "the first target at or after the deadline ({tenths} {ahead})"
+                );
+            }
+        }
+        // With a start deadline beside it, the earlier of the two frames
+        // comes first: a start deadline before the present one's slot.
+        let mut s = scheduler();
+        let v = Instant::now();
+        s.observe(tick(v));
+        produce(s.step(v));
+        s.observe(SchedulerEvent::Completed { published: Some(1) });
+        s.observe(tick(v + T));
+        let present = v + T * 6 + T * 3 / 10;
+        let start = v + T * 2 + T / 2;
+        s.observe(SchedulerEvent::Registrations(ControlFlow::Either {
+            start,
+            present,
+        }));
+        assert_eq!(s.step(v + T), Decision::WaitUntil(start));
+        s.observe(SchedulerEvent::Registrations(ControlFlow::Either {
+            start: present + T * 3,
+            present,
+        }));
+        assert_eq!(s.step(v + T), Decision::WaitUntil(v + T * 6 + T / 4));
+    }
+
     #[test]
     fn a_tick_after_the_link_stopped_does_not_restart_it() {
         // A source that ticks from an OS callback can deliver a tick after
@@ -2439,14 +2551,31 @@ mod tests {
     fn a_paced_frame_is_due_at_once_for_demand_and_at_a_registrations_deadline() {
         let mut s = scheduler();
         let t0 = Instant::now();
-        assert_eq!(s.paced_due(t0), Some(t0), "the initial frame");
+        let start = |at| Some(PacedDue::Start(at));
+        assert_eq!(s.paced_due(t0), start(t0), "the initial frame");
         let frame = s.produce_paced(t0, paced(t0));
         s.observe(SchedulerEvent::Completed { published: Some(1) });
         assert_eq!(frame.info.kind, FrameKind::Initial);
         assert_eq!(s.paced_due(t0), None, "nothing pending");
         let later = t0 + T * 4;
         s.observe(SchedulerEvent::Registrations(ControlFlow::WaitUntil(later)));
-        assert_eq!(s.paced_due(t0), Some(later), "the registration's deadline");
+        assert_eq!(s.paced_due(t0), start(later), "the registration's deadline");
+        // A present deadline goes to the pacer as it is, with a start
+        // deadline pending beside it.
+        let glass = t0 + T * 6;
+        s.observe(SchedulerEvent::Registrations(ControlFlow::PresentAt(glass)));
+        let present = |start| {
+            Some(PacedDue::Present {
+                present: glass,
+                start,
+            })
+        };
+        assert_eq!(s.paced_due(t0), present(None), "a present deadline");
+        s.observe(SchedulerEvent::Registrations(ControlFlow::Either {
+            start: later,
+            present: glass,
+        }));
+        assert_eq!(s.paced_due(t0), present(Some(later)), "both deadlines");
         // A fast pointer would late-latch at L(k) under `step`; paced, its
         // frame is due at once.
         for i in 1..=3 {
@@ -2458,7 +2587,11 @@ mod tests {
             });
         }
         let now = t0 + T;
-        assert_eq!(s.paced_due(now), Some(now));
+        assert_eq!(
+            s.paced_due(now),
+            start(now),
+            "input wins over the deadlines"
+        );
         s.observe(SchedulerEvent::Activity(ActivityState {
             occluded: true,
             ..ActivityState::ACTIVE
@@ -2466,7 +2599,11 @@ mod tests {
         assert_eq!(s.paced_due(now), None, "an occluded window idles");
         s.observe(SchedulerEvent::Registrations(ControlFlow::Continue));
         s.observe(SchedulerEvent::Activity(ActivityState::ACTIVE));
-        assert_eq!(s.paced_due(now), Some(now), "a registration that continues");
+        assert_eq!(
+            s.paced_due(now),
+            start(now),
+            "a registration that continues"
+        );
     }
 
     /// A paced frame takes every pending demand, carries the pacer's target,

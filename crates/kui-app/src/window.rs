@@ -11,10 +11,8 @@ use kui_core::input::{self, Input, Pending, Point, Stamp, Text, TextInput, Wheel
 use kui_core::node::{NodeId, NodeTable};
 use kui_core::phase::{Body, Config, Lease, Phases};
 use kui_core::visits::Visits;
-#[cfg(feature = "metrics")]
-use kui_frame::PaceStart;
 use kui_frame::timings::{FrameTimings, FullRenderReason, RenderOutcome, timing_epoch};
-use kui_frame::{ControlFlow, FrameScheduler, SlotOutcome, SystemClock};
+use kui_frame::{ControlFlow, PaceStart, SlotOutcome, SystemClock};
 use kui_host::app::host_calls::{HostCallCell, HostCalls};
 use kui_host::app::ime_slot::ImeSlotTx;
 use kui_host::app::wake::{WakeReason, WakeSlot};
@@ -123,21 +121,11 @@ pub struct CoreWindow {
     epoch: Instant,
     /// The last build's sample time: when it is expected on the glass, the
     /// pacer's glass estimate when paced (F-449), else the scheduler slot's
-    /// target, never earlier than the one before. The build samples every
-    /// animation at it and stamps its delta with it.
+    /// target, never earlier than the one before, and raised to the moved
+    /// estimate when the pacer moves the frame after its build
+    /// ([`UiCore::replanned`]). The build samples every animation at it and
+    /// stamps its delta with it.
     target: Instant,
-    /// The last build's lead to its own sample time: a timed animation wake
-    /// comes that much before the present it aims at. Paced, from the
-    /// build's clock sample to its sample (the pacer's glass estimate,
-    /// F-449); on the scheduler's slots, from the earlier of its sample and
-    /// its slot's L(k). After the loop dropped the grid, the first frame's
-    /// lead ([`UiCore::grid_reset`]).
-    lead: Duration,
-    /// The last build's refresh period: the presents after [`Self::target`]
-    /// lie a period apart. Zero while no grid is known (before the first
-    /// build, and from a [`UiCore::grid_reset`] to the next build): a wake
-    /// is then aimed at its own time.
-    period: Duration,
     /// The device was lost, as the last frame read it:
     /// [`UiCore::next_wake`] reads this, not the device's atomic flag. A loss
     /// while idle costs one build, which finds it.
@@ -1001,8 +989,6 @@ impl CoreWindow {
             now: Instant::now(),
             epoch,
             target: epoch,
-            lead: Duration::ZERO,
-            period: Duration::ZERO,
             device_lost: false,
             builds: 0,
             clean: 0,
@@ -1543,28 +1529,6 @@ impl CoreWindow {
         self.send_host_calls();
     }
 
-    /// The first present at or after `at` on the last frame's refresh grid
-    /// (its sample time, then a period apart): a frame built a lead
-    /// before it presents there. Waking a lead before `at` itself would
-    /// build, between two refreshes, a frame that presents a refresh before
-    /// `at` and shows nothing. `at` itself when it is not past the last
-    /// target, or with no grid known (a zero period: the pacer's first plan
-    /// on a new display aims at its own need, F-629). That frame samples
-    /// `at`, but its target is off the display's grid, so its present,
-    /// still on a vsync, can lead `at` by part of a refresh (MT-D4 §4).
-    fn present_at_or_after(&self, at: Instant) -> Instant {
-        let Some(ahead) = at
-            .checked_duration_since(self.target)
-            .filter(|ahead| !ahead.is_zero())
-        else {
-            return at;
-        };
-        let nanos = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
-        let period = nanos(self.period).max(1);
-        let grid = nanos(ahead).div_ceil(period).saturating_mul(period);
-        self.target + Duration::from_nanos(grid)
-    }
-
     /// The first frame at the input's next deadline (an armed long press),
     /// or none.
     fn input_wake(&self) -> ControlFlow {
@@ -1896,27 +1860,6 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
         false
     }
 
-    /// The loop left its refresh grid (a new display, rate or kind under the
-    /// pacer, a switch from the pacer to a display with no refresh period,
-    /// or the scheduler's slots moving under an unpaced window): until the
-    /// next build no grid is known, and a timed wake is aimed at its own
-    /// time less `lead` (the pacer's first lead on a paced display, F-629;
-    /// [`kui_frame::FrameScheduler::first_lead`] on the scheduler's slots,
-    /// F-635, F-650), so a wake parked across the change fires in one build
-    /// without an early clean build (MT-D4 §4). On a paced display it samples
-    /// the wake itself. On the slots it targets the first refresh at or after
-    /// the wake, under one slot plus the timer's lateness after it, but it
-    /// starts only `first_lead` before the wake, so a frame whose work needs
-    /// more than that refresh less its start presents a refresh later (F-446
-    /// moves that start onto the slots' L(k)); its build then stores the
-    /// slot's planned lead, so later wakes start at L(k).
-    /// The deadline is re-armed by the wake check that follows; with no
-    /// wake, none is.
-    fn grid_reset(&mut self, lead: Duration) {
-        self.lead = lead;
-        self.period = Duration::ZERO;
-    }
-
     /// None while covered: a covered window does no work, and its core has
     /// stopped its loops and its band ([`Phases::set_occluded`]). With the
     /// device lost or the resync asks spent, only the input's next deadline:
@@ -1930,17 +1873,17 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
     /// Otherwise one at every refresh while the phases have work at the last
     /// frame's planned time: a write deferred to the next frame, a lease's
     /// marks, a hover handler's, a live ease or palette fade, a band
-    /// one-shot, a Paint wake due by then. Else the first frame that
-    /// presents at or after the next animation deadline or Paint wake (a
-    /// loop's next perceptible step, a delayed start, a clock's next tick):
-    /// it is built a lead before the first present on the refresh grid at or
-    /// after the deadline, so no frame between two refreshes presents a
-    /// refresh early and shows nothing; on a new display with no frame
-    /// there yet, the pacer's first lead before the deadline itself
-    /// ([`UiCore::grid_reset`]). Else the first frame at the input's
-    /// next deadline (an armed long press, which that frame's dispatch
-    /// fires), whichever comes first, or none: an idle window asks for
-    /// nothing.
+    /// one-shot, a Paint wake due by then. Else the first frame on the glass
+    /// at or after the next animation deadline or Paint wake (a loop's next
+    /// perceptible step, a delayed start, a clock's next tick), on the
+    /// frames' sample clock (`PresentAt`, F-446): the loop solves it against
+    /// the live grid, work and lead (the pacer's, or the slots'), so the
+    /// frame that shows the step is the first that samples at or after it,
+    /// never one a refresh early that shows nothing, and a display, rate or
+    /// grid change while it waits moves it with no word to the core. Else,
+    /// or as well, the first frame at the input's next deadline (an armed
+    /// long press, which that frame's dispatch fires), whichever comes
+    /// first, or none: an idle window asks for nothing.
     ///
     /// The hover chain is kept here too, after a frame with no present (a
     /// clean build) and after a flags change that asks for no frame, so a
@@ -1976,17 +1919,11 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
         if paint.is_some_and(|at| at <= probe) {
             return ControlFlow::Continue;
         }
-        let next = match (paint, self.phases.next_anim_deadline(probe)) {
+        let anim = match (paint, self.phases.next_anim_deadline(probe)) {
             (Some(paint), Some(anim)) => Some(paint.min(anim)),
             (paint, anim) => paint.or(anim),
-        };
-        let anim = match next {
-            Some(at) => match self.present_at_or_after(at).checked_sub(self.lead) {
-                Some(wake) if wake > now => ControlFlow::WaitUntil(wake),
-                _ => ControlFlow::Continue,
-            },
-            None => ControlFlow::Break,
-        };
+        }
+        .map_or(ControlFlow::Break, ControlFlow::PresentAt);
         anim.merge(self.input_wake())
     }
 
@@ -2012,23 +1949,6 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
         });
         let target = sample.max(self.target);
         self.target = target;
-        // The lead to the frame's own sample, not the held one's: a sample
-        // held past a lower one does not stretch it. On the scheduler's
-        // slots it is at least the slot's planned lead, its target less
-        // L(k) (the estimate and the reserve, at most the slot): a frame
-        // started late in its slot (a timed wake's first fire after a grid
-        // reset, a key press) would hand its short lead to every later timed
-        // wake, each then starting too late to make its refresh (F-650). It
-        // stays within the slot, so a later wake still labels the slot of
-        // its own refresh. The `first_lead` floor is a guard: the reserve
-        // alone passes it. A paced frame keeps its own: the pacer planned it.
-        self.lead = match frame.pace {
-            Some(_) => sample.saturating_duration_since(self.now),
-            None => sample
-                .saturating_duration_since(self.now.min(frame.produce.latch.at))
-                .max(FrameScheduler::first_lead()),
-        };
-        self.period = info.period;
         // `stamp_ns`'s count, from the epoch read at open: a paced sample is
         // the pacer's own stamp back.
         let epoch = self.epoch;
@@ -2104,12 +2024,38 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
         let _ = record;
     }
 
-    /// The pacer moved this frame to a later refresh target after build.
-    #[cfg(feature = "metrics")]
-    fn replanned(&mut self, frame_id: u64, _pace: PaceStart) {
-        self.replans += 1;
-        self.last_replanned_frame = Some(frame_id);
-        self.counts.replans.store(self.replans, Ordering::Relaxed);
+    /// The pacer moved this frame to a later refresh target after its
+    /// build, before its composite (pacing rule 7): it reaches the glass at
+    /// the moved estimate (`pace.glass_ns`). The next frame samples on
+    /// from there, never before it, and live band emitters, which draw at
+    /// composite time, are drawn at it
+    /// ([`kui_render::WindowRenderer::note_replanned_target`], in the
+    /// order it asks: render, replan, composite). The retained picture
+    /// keeps what the build sampled (anim-core §1.3).
+    fn replanned(&mut self, frame_id: u64, pace: PaceStart) {
+        #[cfg(feature = "metrics")]
+        {
+            self.replans += 1;
+            self.last_replanned_frame = Some(frame_id);
+            self.counts.replans.store(self.replans, Ordering::Relaxed);
+        }
+        #[cfg(not(feature = "metrics"))]
+        let _ = frame_id;
+        // The stamp's instant, by addition: no clock read.
+        self.target = self
+            .target
+            .max(self.epoch + Duration::from_nanos(pace.glass_ns));
+        if let Some(drawing) = &mut self.drawing
+            && drawing.renderer.has_band_emitters()
+        {
+            let host_ns =
+                u64::try_from(self.target.saturating_duration_since(self.epoch).as_nanos())
+                    .unwrap_or(u64::MAX)
+                    .max(1);
+            drawing
+                .renderer
+                .note_replanned_target(PresentTime { host_ns });
+        }
     }
 
     /// The frame was drawn into the retained target but never reached the
