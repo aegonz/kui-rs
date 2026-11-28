@@ -788,9 +788,11 @@ fn the_owner_is_asked_only_on_a_trigger() {
 }
 
 /// Each pass but Semantics that runs the owner asks it, once: a pass that
-/// runs only another node asks nothing, and one that runs both, in either
-/// order, asks once. Build is seen by its stamp after the frame; Place,
-/// Paint and Props by the owner their pass loaded.
+/// runs only another node asks nothing, and one that runs both asks once.
+/// Paint and Props run the two in both orders over the table; Build and
+/// Place run them by depth and then node id, so there the owner, mounted
+/// first, runs first both times. Build is seen by its stamp after the
+/// frame; Place, Paint and Props by the owner their pass loaded.
 #[test]
 fn a_pass_asks_the_owner_only_when_it_runs_it() {
     let mut w = Win::new();

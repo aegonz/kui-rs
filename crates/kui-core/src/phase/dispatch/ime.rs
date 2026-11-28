@@ -47,12 +47,12 @@
 //!
 //! **Cost.** A text input costs one compare against the barrier and a
 //! prediction step; an ask, one query and one compare; a frame, one
-//! register compare per node a Build, Place, Paint, Props or Semantics
-//! pass ran (against the owner loaded once a pass, none for Build and
-//! Semantics), one each for the owner's Build and Measure stamps, a walk
-//! of the owner's ancestors when anything moved, and one when a child
-//! offset changed (a scroll). A steady frame with an
-//! idle focused field asks, publishes and allocates nothing.
+//! compare per node a Build, Place, Paint, Props or Semantics pass ran,
+//! against the owner loaded once a pass (none for Build and Semantics),
+//! one each for the owner's Build and Measure stamps, a walk of the
+//! owner's ancestors when anything moved, and one when a child offset
+//! changed (a scroll). A steady frame with an idle focused field asks,
+//! publishes and allocates nothing.
 
 use std::any::Any;
 use std::time::Instant;
