@@ -46,7 +46,10 @@ impl std::fmt::Debug for QuitRequests {
 impl QuitRequests {
     /// Send the menu's Quit and the quit Apple Event to `on_quit`, once per
     /// request; a panic in it aborts the process (it runs inside an
-    /// Objective-C method). It may drop these requests. It runs on the main
+    /// Objective-C method). It may drop these requests, unless a
+    /// [`MenuBar`](super::menu::MenuBar) holds them: the bar's Quit item
+    /// is running the callback, so drop the bar once it has returned (the
+    /// runner does, after the run). It runs on the main
     /// thread for the menu and for an event from another process (the
     /// Dock, a logout), and on the sending thread for an event this process
     /// dispatches to itself, so it is `Send` and `Sync`.
