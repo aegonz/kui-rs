@@ -136,13 +136,6 @@ pub(crate) struct Entry {
     /// before: its shape's lines can change at an unchanged size, so its
     /// Paint runs (taken at the frame's end of Measure).
     pub(crate) repaint: bool,
-    /// When it last built ([`Built`]): the stamp Build enters a node by,
-    /// which [`MeasureCx::request_build`] reads.
-    pub(crate) built: Built,
-    /// Its [`MeasureCx::request_build`] was refused this round, and it is
-    /// listed in [`Layout::requests`] once for that: the rounds run its
-    /// Measure next frame instead of its Build (in the entry's padding).
-    pub(crate) retry: bool,
     /// It or a node below it declared a segment
     /// ([`crate::node::NodeFlags::PAINTS`]), so a move of it re-records or
     /// re-places something: only then is the move listed for Paint
@@ -155,6 +148,11 @@ pub(crate) struct Entry {
     pub(crate) previous: Option<(Constraints, Size)>,
 }
 
+// The entries a commit sweeps: what a Measure that asks for its Build
+// keeps out of them (its stamp and ask are in `Dry`).
+#[cfg(not(feature = "mutants"))]
+const _: () = assert!(size_of::<Entry>() == 48);
+
 impl Entry {
     /// Never committed.
     pub(crate) const NONE: Self = Self {
@@ -166,8 +164,6 @@ impl Entry {
         baseline: None,
         reads_constraints: false,
         repaint: false,
-        built: Built::NEVER,
-        retry: false,
         paints: false,
         #[cfg(feature = "mutants")]
         previous: None,
@@ -193,13 +189,47 @@ pub(crate) struct Spare {
     charge: u32,
 }
 
-/// A node's dry-query state, apart from its entry (only dry queries read
-/// it): the spare, and the stamp of a dry query its committed entry
-/// answered (rule 4).
+/// What a node's [`MeasureCx::request_build`] got, listed in
+/// [`Layout::requests`] once: in a round when granted, in the frame when
+/// refused.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Ask {
+    /// No ask is listed.
+    #[default]
+    None,
+    /// Granted in this round: its Build runs in the next round, and its
+    /// Measure after it.
+    Granted,
+    /// Refused in this round: its Measure runs next frame instead.
+    Refused,
+    /// Refused in an earlier round of this frame, its Measure deferred:
+    /// every later ask in the frame is refused too (it built twice, or no
+    /// round follows) and lists nothing.
+    Retried,
+}
+
+/// A node's layout state off the commit path, apart from its entry: its
+/// dry-query state (only dry queries read it: the spare, and the stamp of
+/// a dry query its committed entry answered, rule 4), and the Build stamp
+/// and ask that only Build and [`MeasureCx::request_build`] read. Kept
+/// out of [`Entry`], so the entries a commit sweeps stay as small.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Dry {
     spare: Option<Spare>,
     hit: Option<(u32, Charge)>,
+    /// When it last built: the stamp Build enters a node by.
+    pub(crate) built: Built,
+    /// Its ask, while listed or retried this frame.
+    pub(crate) ask: Ask,
+}
+
+impl Dry {
+    /// Forget the runs' stamps (their count wrapped), keeping the Build
+    /// stamp and the ask, which count frames and rounds.
+    pub(crate) fn forget_runs(&mut self) {
+        self.spare = None;
+        self.hit = None;
+    }
 }
 
 /// A node's state at the frame's start: its size (`None`: uncommitted)
@@ -254,21 +284,24 @@ pub(crate) struct Layout {
     pub(crate) tails: Vec<u32>,
     /// Nodes whose Build read their constraints and that were committed
     /// under new ones, and nodes whose Measure asked for their Build
-    /// ([`MeasureCx::request_build`]): the next round's Builds (F-132),
-    /// but for the refused asks ([`Entry::retry`]), whose Measures run
-    /// next frame.
+    /// ([`MeasureCx::request_build`], once a round, its answer in
+    /// [`Dry::ask`]): the next round's Builds (F-132), but for the refused
+    /// asks, whose Measures run next frame. It grows on a frame's first
+    /// requests and keeps its capacity.
     pub(crate) requests: Vec<NodeId>,
     /// The frame's layout round, from 1 (F-132).
     pub(crate) round: u8,
     /// The last run that asked a dry query (0: none): only in it may a
     /// commit owe a late run (rule 4), checked on a commit's miss path.
     pub(crate) asked: u32,
-    /// A Measure mark was deferred to the next frame in this one (a
-    /// Measure reader of a write applied at or after Measure's boundary,
-    /// with strict phase writes off): until then a clean node's committed
-    /// size may be stale, so a late run may answer otherwise than its entry
-    /// did.
-    pub(crate) deferred_measure: bool,
+    /// A clean node's committed size may be stale in this frame, so a late
+    /// run may answer otherwise than its entry did: a Measure mark was
+    /// deferred to the next frame (a Measure reader of a write applied at
+    /// or after Measure's boundary, with strict phase writes off), or a
+    /// Measure's ask for its Build was granted (its size stands until that
+    /// Build's Measure, and a dry run, whose ask is refused, may measure
+    /// otherwise).
+    pub(crate) stale_sizes: bool,
     /// The bytes [`MeasureCx::text_args`] formats into: kept, so a label
     /// grows it once.
     pub(crate) scratch: String,
@@ -298,7 +331,7 @@ impl Layout {
             requests: Vec::new(),
             round: 1,
             asked: 0,
-            deferred_measure: false,
+            stale_sizes: false,
             scratch: String::new(),
             textless: 0,
             #[cfg(feature = "mutants")]
@@ -564,8 +597,9 @@ pub(crate) fn query(
 /// in this run and is about to be committed under other constraints (or,
 /// with `None`, unmeasured), run that query for real under the committed
 /// constraints first, charged as it was. Its size is the one answered,
-/// unless a Measure mark was deferred this frame (a stale entry, re-measured
-/// next frame through rule 2's walk). Out of line: a commit's path stays as
+/// unless a size may be stale this frame ([`Layout::stale_sizes`]: an entry
+/// re-measured later, next frame through rule 2's walk or in a later
+/// round). Out of line: a commit's path stays as
 /// short as before dry queries.
 #[cold]
 #[inline(never)]
@@ -586,7 +620,7 @@ fn late(nest: &mut Nest<'_>, queue: &mut Queue, node: NodeId, c: Option<Constrai
     }
     let (size, _) = dry_run(nest, queue, charge, node, committed);
     debug_assert!(
-        nest.layout.deferred_measure || size == rect_size(&nest.rects[i]),
+        nest.layout.stale_sizes || size == rect_size(&nest.rects[i]),
         "{node:?}'s late dry run under {committed:?} gave {size:?}, but its entry answered {:?}",
         rect_size(&nest.rects[i])
     );
@@ -732,37 +766,42 @@ pub(crate) fn run(nest: &mut Nest<'_>, queue: &mut Queue, node: NodeId, c: Const
     size
 }
 
-/// [`MeasureCx::request_build`] in a commit run of `node`: list its Build
-/// for the next round when that round runs it, otherwise (once) its
-/// Measure for next frame. Granted while the round is not the frame's
-/// last and the node built at most once this frame; the next round is
-/// new, so the once-a-round rule (F-153) cannot refuse it. A round's asks
-/// of one node all get the same answer: neither the round nor the node's
-/// Builds change during a Measure pass. Out of line and cold: only a body
-/// that asks reaches it.
+/// [`MeasureCx::request_build`] in a commit run of `node`: list it in
+/// [`Layout::requests`], its answer in [`Dry::ask`], once a round, and
+/// once a frame after a refusal. Granted while the round is not the
+/// frame's last and the node built at most once this frame: the next
+/// round is new, so the once-a-round rule (F-153) cannot refuse that
+/// Build. A round's asks of one node all get the same answer: neither the
+/// round nor the node's Builds change during a Measure pass; and a node
+/// refused once is refused for the rest of the frame. Out of line and
+/// cold: only a body that asks reaches it.
 #[cold]
 #[inline(never)]
 pub(crate) fn request_build(nest: &mut Nest<'_>, node: NodeId) -> bool {
     let layout = &mut *nest.layout;
-    let entry = &mut nest.entries[node.index() as usize];
-    let builds = if entry.built.frame == layout.frame {
-        entry.built.entry
+    let dry = &mut nest.dry[node.index() as usize];
+    let builds = if dry.built.frame == layout.frame {
+        dry.built.entry
     } else {
         0
     };
-    if layout.round < MAX_ROUNDS && builds < BUILDS_PER_FRAME {
-        layout.requests.push(node);
-        return true;
-    }
+    let granted = layout.round < MAX_ROUNDS && builds < BUILDS_PER_FRAME;
     debug_assert!(
-        layout.round > 1,
+        granted || layout.round > 1,
         "a refusal needs a node that built twice or the last round, so a round past the first"
     );
-    if !entry.retry {
-        entry.retry = true;
-        layout.requests.push(node);
+    let ask = if granted { Ask::Granted } else { Ask::Refused };
+    match dry.ask {
+        Ask::None => {
+            layout.requests.push(node);
+            dry.ask = ask;
+        }
+        Ask::Retried => debug_assert!(!granted, "a node refused once is refused for the frame"),
+        listed => debug_assert_eq!(listed, ask, "a round's asks of one node get one answer"),
     }
-    false
+    // The size this run commits stands until the granted Build's Measure.
+    layout.stale_sizes |= granted;
+    granted
 }
 
 /// After `parent`'s run: each child it did not commit, and was committed,

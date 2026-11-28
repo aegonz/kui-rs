@@ -825,13 +825,13 @@ fn layout_rounds_stop_at_the_cap() {
     assert_eq!(depth(&lay), 16, "the next frame goes on");
 }
 
-/// A tier picker (RR1): its Build never reads its constraints, and names
-/// one [`Row`] for each 100 units of the width its Measure picked; its
+/// A tier picker: its Build never reads its constraints, and names one
+/// [`Row`] for each 100 units of the width its Measure picked; its
 /// Measure, while its width picks another count than its Build named,
-/// skips its rows and asks for its Build ([`MeasureCx::request_build`]),
-/// keeping the pick only when granted; otherwise it commits each row
-/// tight to an even share of its width. Its Build marks its own Measure
-/// when it names another count, as a rebind alone would not.
+/// asks for its Build ([`MeasureCx::request_build`]) and, when granted,
+/// keeps the pick and skips its rows; otherwise it commits each row it
+/// has tight to an even share of its width. Its Build does not mark its
+/// own Measure: a granted Build is followed by its Measure.
 struct Picker {
     built: Option<usize>,
     want: Cell<Option<usize>>,
@@ -885,19 +885,16 @@ impl Body for Picker {
             let row = self.rows.pop().expect("a row");
             cx.unmount(row, |_| {}).expect("an unmount");
         }
-        cx.dirty(node, LaneBits::from_bits(1 << MEASURE));
     }
 
     fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
         let c = cx.constraints();
         let want = ((c.max.width / 100.0) as usize).max(1);
-        if self.built != Some(want) {
-            if answer(&self.answers, cx.request_build()) {
-                self.want.set(Some(want));
-            }
+        if self.built != Some(want) && answer(&self.answers, cx.request_build()) {
+            self.want.set(Some(want));
             return c.constrain(Size::new(c.max.width, 10.0));
         }
-        let width = (c.max.width / want as f32).floor();
+        let width = (c.max.width / self.rows.len().max(1) as f32).floor();
         let mut next = cx.first_child();
         while let Some(child) = next {
             next = cx.next_sibling(child);
@@ -913,7 +910,7 @@ impl Lay {
     }
 }
 
-/// RR1's tier path: a Measure that picks another tier asks for its Build
+/// The tier path: a Measure that picks another tier asks for its Build
 /// and gets it in the same frame, one round later, with its children
 /// measured at their real size before Place; a resize that keeps the tier
 /// runs no Build at all, since the Build never read its constraints.
@@ -991,6 +988,24 @@ fn a_dry_ask_lists_nothing() {
         (0, 0),
         "a steady frame"
     );
+    // Built at 8 now: the query's pick (3) differs, the commit's does not.
+    lay.phases
+        .lease()
+        .dirty(asker, LaneBits::from_bits(1 << MEASURE));
+    let step = lay.frame();
+    let [granted, again] = lay.picker(picker).answers.get();
+    assert_eq!(granted, 1, "the commit run did not ask");
+    assert!(again > refused, "the query asked and was refused");
+    assert_eq!(
+        (
+            step.lane(BUILD),
+            step.rounds(),
+            lay.last.deferred,
+            lay.children(picker)
+        ),
+        (0, 0, 0, 8),
+        "nothing listed: {step:?}"
+    );
 }
 
 /// A body that asks in every Measure, and whose Build marks its Measure
@@ -1053,7 +1068,92 @@ fn an_ask_after_two_builds_is_refused_and_retried_next_frame() {
             "frame {frame}: {step:?}"
         );
         assert_eq!(answers(&lay), [2 * frame - 1, frame], "frame {frame}");
+        assert!(lay.phases.wants_frame(), "the retried Measure's frame");
     }
+}
+
+/// A granted ask's run commits a provisional size, which a dry query of
+/// its parent reads before the parent commits it under other constraints:
+/// the late run then measures it dry, where its ask is refused, and gets
+/// another size, which this frame allows. And a granted Build is followed
+/// by its Measure, though it mounts nothing and marks nothing, so the
+/// frame ends at the size of the new tier.
+#[test]
+fn a_granted_ask_s_provisional_size_stands_until_its_build_s_measure() {
+    /// Its tier is value 2; while it built another, its Measure asks and,
+    /// granted, answers 0 wide; otherwise 50 wide, or 60 at tier 2.
+    struct Tiered {
+        st: StateId<World>,
+        built: f32,
+        want: Cell<f32>,
+        answers: Cell<[u32; 2]>,
+    }
+    impl Body for Tiered {
+        fn build(&mut self, _rd: &Rd<'_, lane::Build>, _cx: &mut BuildCx<'_>) {
+            self.built = self.want.get();
+        }
+        fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+            let tier = *rd.local(&rd.state(self.st).values[2]);
+            let c = cx.constraints();
+            if self.built != tier && answer(&self.answers, cx.request_build()) {
+                self.want.set(tier);
+                return c.constrain(Size::new(0.0, 10.0));
+            }
+            let width = if self.built == 2.0 { 60.0 } else { 50.0 };
+            c.constrain(Size::new(width, 10.0))
+        }
+    }
+    let mut lay = Lay::new(800);
+    let st = lay.st;
+    let window = lay.phases.root();
+    let parent = lay.mount(
+        Some(window),
+        Asker {
+            at_committed: true,
+            ..Asker::new(st, Commit::UpTo(1))
+        },
+    );
+    let child = lay.mount(
+        Some(parent),
+        Tiered {
+            st,
+            built: 0.0,
+            want: Cell::new(0.0),
+            answers: Cell::new([0, 0]),
+        },
+    );
+    lay.value(1, 100.0);
+    lay.frame();
+    assert_eq!(lay.width(child), 50.0);
+    lay.value(2, 2.0);
+    lay.value(1, 90.0);
+    let step = lay.frame();
+    let answers = lay
+        .phases
+        .body::<Tiered>(child)
+        .expect("mounted")
+        .answers
+        .get();
+    assert_eq!(
+        answers,
+        [2, 1],
+        "granted in place and under the new constraints, refused in the late run"
+    );
+    assert_eq!(
+        (lay.width(child), lay.width(parent)),
+        (60.0, 60.0),
+        "the new tier's size in the frame: {step:?}"
+    );
+    assert_eq!(
+        (step.lane(BUILD), step.rounds(), lay.last.deferred),
+        (1, 1, 0)
+    );
+    let step = lay.frame();
+    assert_eq!(
+        (step.lane(BUILD), step.lane(MEASURE)),
+        (0, 0),
+        "a steady frame"
+    );
 }
 
 /// A ladder rung: while it has no child, its Measure asks for its Build,
@@ -1105,8 +1205,8 @@ impl Body for Rung {
 }
 
 /// An ask in the frame's last round is refused: no round follows, so no
-/// Build is listed (no cap counted) and the asker's Measure runs again next
-/// frame, whose rounds go on from it.
+/// Build is listed, the cap is counted, and the asker's Measure runs again
+/// next frame, whose rounds go on from it.
 #[test]
 fn an_ask_in_the_last_round_is_refused_and_retried_next_frame() {
     let mut lay = Lay::new(800);
@@ -1123,7 +1223,7 @@ fn an_ask_in_the_last_round_is_refused_and_retried_next_frame() {
     let step = lay.frame();
     assert_eq!(
         (step.rounds(), step.round_caps(), lay.last.deferred),
-        (u64::from(MAX_ROUNDS) - 1, 0, 1),
+        (u64::from(MAX_ROUNDS) - 1, 1, 1),
         "{step:?}"
     );
     let ladder = rungs(&lay);
@@ -1144,6 +1244,91 @@ fn an_ask_in_the_last_round_is_refused_and_retried_next_frame() {
         "{step:?}"
     );
     assert_eq!(lay.last.deferred, 1, "the new last rung's ask");
+}
+
+/// A node refused in one round and asked again in each later round of
+/// the frame, its Measure marked by a write in each, is retried once: the
+/// frame defers its Measure once, beside the last rung's.
+#[test]
+fn a_node_refused_in_many_rounds_is_retried_once() {
+    /// A [`Rung`] whose Build writes value 3, one more each Build.
+    struct Writer {
+        st: StateId<World>,
+        rung: Rung,
+    }
+    impl Body for Writer {
+        fn build(&mut self, _rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+            if self.rung.want.get() && self.rung.child.is_none() {
+                let node = cx.node();
+                let st = self.st;
+                let child = cx
+                    .mount(
+                        Some(node),
+                        At::End,
+                        MountSpec::new(NodeKind::new(4)),
+                        Writer {
+                            st,
+                            rung: Rung::new(),
+                        },
+                    )
+                    .expect("a mount");
+                self.rung.child = Some(child);
+                let depth = cx.nodes().node(node).map_or(0, |node| node.depth());
+                cx.update(st, move |world, marks| {
+                    world.values[3].set(marks, f32::from(depth));
+                });
+            }
+        }
+        fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+            self.rung.measure(rd, cx)
+        }
+    }
+    /// Reads value 3 and asks in every Measure.
+    struct Reader {
+        st: StateId<World>,
+        answers: Cell<[u32; 2]>,
+    }
+    impl Body for Reader {
+        fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+            let _ = *rd.local(&rd.state(self.st).values[3]);
+            answer(&self.answers, cx.request_build());
+            cx.constraints().constrain(Size::new(10.0, 10.0))
+        }
+    }
+    let mut lay = Lay::new(800);
+    let st = lay.st;
+    let window = lay.phases.root();
+    let reader = lay.mount(
+        Some(window),
+        Reader {
+            st,
+            answers: Cell::new([0, 0]),
+        },
+    );
+    lay.mount(
+        Some(window),
+        Writer {
+            st,
+            rung: Rung::new(),
+        },
+    );
+    let step = lay.frame();
+    let [granted, refused] = lay
+        .phases
+        .body::<Reader>(reader)
+        .expect("mounted")
+        .answers
+        .get();
+    assert_eq!(
+        [granted, refused],
+        [1, u32::from(MAX_ROUNDS) - 1],
+        "granted in round 1, refused in each round after"
+    );
+    assert_eq!(
+        (step.rounds(), step.round_caps(), lay.last.deferred),
+        (u64::from(MAX_ROUNDS) - 1, 1, 2),
+        "the reader's Measure and the last rung's: {step:?}"
+    );
 }
 
 /// A refused node measured twice in one round, in place and then by its

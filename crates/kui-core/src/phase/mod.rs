@@ -30,10 +30,12 @@
 //!    a node that built in it) is deferred the same way, so nodes that
 //!    dirty each other end the frame. **Layout rounds** (F-132): while
 //!    Measure committed new constraints to nodes whose Build read them
-//!    ([`BuildCx::constraints`]), Build and Measure run again, each node
-//!    building at most twice a frame, in up to [`MAX_ROUNDS`] rounds; a
-//!    Build past either bound waits for the next frame, counted in
-//!    [`Frame::deferred`], with no stop. Before Paint, the node table
+//!    ([`BuildCx::constraints`]), or a Measure asked for its own Build
+//!    ([`MeasureCx::request_build`]), Build and Measure run again, each
+//!    node building at most twice a frame, in up to [`MAX_ROUNDS`]
+//!    rounds; a Build past either bound waits for the next frame, and a
+//!    refused ask's Measure too, counted in [`Frame::deferred`], with no
+//!    stop. Before Paint, the node table
 //!    labels the frame's mounts and moves in draw order
 //!    ([`NodeTable::label_pending`]);
 //! 5. Semantics, while assistive technology is on
@@ -168,7 +170,7 @@ use crate::visits::Visits;
 use cx::{Log, Queue};
 use edges::{Edges, Fwd, LANES, OVERLAY_PAINT, OVERLAY_PROPS, Reader};
 use hit::Change;
-use measure::{Dry, Entry, Layout, MAX_NESTING, Nest, rect_size};
+use measure::{Ask, Dry, Entry, Layout, MAX_NESTING, Nest, rect_size};
 use memo::{CHECK, Env, Memos, STALE};
 use state::{Freed, StateKey, States};
 
@@ -638,8 +640,8 @@ pub(crate) const BUILDS_PER_FRAME: u8 = 2;
 pub const MAX_ROUNDS: u8 = 8;
 
 /// When a node last built: the frame's number (0: never), the round, and
-/// its entry in that frame, from 1. Kept in the node's layout entry
-/// ([`measure::Entry::built`]), where Measure's
+/// its entry in that frame, from 1. Kept beside the node's layout entry
+/// ([`measure::Dry::built`]), where Measure's
 /// [`MeasureCx::request_build`] reads it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Built {
@@ -674,7 +676,7 @@ const ANIM_HAS_BAND: u8 = 1 << 5;
 const ANIM_OCCLUDED: u8 = 1 << 6;
 const ANIM_NEEDS_FRAME: u8 = 1 << 7;
 
-/// The node table, each node's body, rect and layout entry (its Build
+/// The node table, each node's body, rect and layout state (its Build
 /// stamp in it), the work lists, and the painter.
 pub(crate) struct Tree {
     table: NodeTable,
@@ -694,7 +696,8 @@ pub(crate) struct Tree {
     /// [`Phases::rehover`] re-tests hover at a stationary pointer.
     offset_epoch: u64,
     entries: Vec<Entry>,
-    /// Each node's dry-query state (only dry queries read it).
+    /// Each node's layout state off the commit path: its dry-query state,
+    /// its Build stamp and its ask ([`measure::Dry`]).
     dry: Vec<Dry>,
     /// The deepest depth mounted so far: the log stack's size.
     deepest: u16,
@@ -2821,34 +2824,41 @@ impl Phases {
     /// this. Past [`MAX_ROUNDS`] the requests are deferred to
     /// the next frame, and the cap is counted.
     ///
-    /// A [`MeasureCx::request_build`] lists its node here too: granted, its
-    /// Build; refused (flagged `retry`), its Measure, deferred to the next
-    /// frame, where it can ask again. Only a round refuses one (it needs a
-    /// node that built twice this frame, or the last round), so a frame
-    /// with no request still skips this. The loop ends when no Build is
-    /// listed, or at [`MAX_ROUNDS`], whoever lists the Builds: a frame
-    /// runs at most that many rounds.
+    /// A [`MeasureCx::request_build`] lists its node here too: granted,
+    /// once a round, its Build and then its Measure; refused, once a
+    /// frame, its Measure, deferred to the next frame, where it can ask
+    /// again (an ask refused in the last round counts the cap too). Only a
+    /// round refuses one (it needs a node that built twice this frame, or
+    /// the last round), so a frame with no request still skips this. The
+    /// loop ends when no Build is listed, or at [`MAX_ROUNDS`], whoever
+    /// lists the Builds: a frame runs at most that many rounds.
     fn rounds(&mut self, full: bool, delta: &mut FrameDelta) {
+        let start = self.deferred.len();
+        let mut capped = false;
         loop {
+            let last = self.layout.round == MAX_ROUNDS;
             let Tree {
-                table,
-                work,
-                entries,
-                ..
+                table, work, dry, ..
             } = &mut self.tree;
             for node in self.layout.requests.drain(..) {
-                let entry = &mut entries[node.index() as usize];
-                if entry.retry {
-                    entry.retry = false;
-                    self.deferred.push((node, MEASURE));
-                } else {
-                    dirty(table, work, node, BUILD);
+                let ask = &mut dry[node.index() as usize].ask;
+                match *ask {
+                    // F-132's request, of a node that may have been refused.
+                    Ask::None | Ask::Retried => dirty(table, work, node, BUILD),
+                    Ask::Granted => {
+                        *ask = Ask::None;
+                        dirty(table, work, node, BUILD);
+                        dirty(table, work, node, MEASURE);
+                    }
+                    Ask::Refused => {
+                        *ask = Ask::Retried;
+                        capped |= last;
+                        self.deferred.push((node, MEASURE));
+                    }
                 }
             }
-            if work.is_empty(BUILD) {
-                return;
-            }
-            if self.layout.round == MAX_ROUNDS {
+            if last && !work.is_empty(BUILD) {
+                capped = true;
                 while let Some(node) = work.pop(BUILD) {
                     if let Some(lanes) = table.lanes_mut(node) {
                         lanes.remove(LaneBits::from_bits(1 << BUILD));
@@ -2858,7 +2868,19 @@ impl Phases {
                         self.deferred.push((node, BUILD));
                     }
                 }
-                self.visits.round_cap();
+            }
+            if work.is_empty(BUILD) {
+                if capped {
+                    self.visits.round_cap();
+                }
+                // The refused asks may ask again next frame.
+                for &(node, lane) in &self.deferred[start..] {
+                    if lane == MEASURE
+                        && let Some(dry) = dry.get_mut(node.index() as usize)
+                    {
+                        dry.ask = Ask::None;
+                    }
+                }
                 return;
             }
             self.layout.round += 1;
@@ -2876,9 +2898,11 @@ impl Phases {
         if self.number == 0 {
             // Wrapped: no stamp may name a frame to come.
             for entry in &mut self.tree.entries {
-                entry.built = Built::NEVER;
                 entry.touched = 0;
                 entry.moved = 0;
+            }
+            for dry in &mut self.tree.dry {
+                dry.built = Built::NEVER;
             }
             self.tree.hits.wrapped();
             self.number = 1;
@@ -2890,7 +2914,7 @@ impl Phases {
             // Measure runs so Measure and Paint agree on 1x snapped pitch.
             let _ = text.begin_frame(&mut self.tree);
         }
-        self.layout.deferred_measure = false;
+        self.layout.stale_sizes = false;
         self.layout.touched.clear();
         self.layout.resized.clear();
         self.layout.moved.clear();
@@ -3029,7 +3053,7 @@ impl Phases {
                             lane::NAMES[current as usize],
                             lane::NAMES[lane as usize],
                         );
-                        layout.deferred_measure |= lane == MEASURE;
+                        layout.stale_sizes |= lane == MEASURE;
                         deferred.push((node, lane));
                     }
                     _ => dirty_read(table, work, node, lane),
@@ -3075,7 +3099,7 @@ impl Phases {
                     lane::NAMES[current as usize],
                     lane::NAMES[lane as usize],
                 );
-                self.layout.deferred_measure |= lane == MEASURE;
+                self.layout.stale_sizes |= lane == MEASURE;
                 self.deferred.push((node, lane));
             }
         }
@@ -3408,7 +3432,7 @@ impl Phases {
     /// program did nothing wrong, so no stop).
     fn enter_build(&mut self, node: NodeId) -> bool {
         let current = self.layout.round;
-        let built = &mut self.tree.entries[node.index() as usize].built;
+        let built = &mut self.tree.dry[node.index() as usize].built;
         let (round, entry) = if built.frame == self.number {
             (built.round, built.entry)
         } else {
@@ -3616,7 +3640,9 @@ impl Phases {
             for entry in &mut self.tree.entries {
                 entry.run = 0;
             }
-            self.tree.dry.fill(Dry::default());
+            for dry in &mut self.tree.dry {
+                dry.forget_runs();
+            }
             self.layout.asked = 0;
             self.layout.run = 1;
         }

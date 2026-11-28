@@ -675,3 +675,104 @@ fn resizing_over_widths_already_seen_allocates_nothing() {
     let engine = phases.text_mut().expect("a window with text");
     assert_eq!(engine.evictions(), 0, "no shape evicted");
 }
+
+/// A child of [`Asking`]: its Measure asks for its Build
+/// ([`MeasureCx::request_build`]) while its tier is not the one it built,
+/// or always, and counts the answers.
+struct Tiers {
+    tier: u32,
+    built: u32,
+    always: bool,
+    answers: std::cell::Cell<[u32; 2]>,
+}
+
+impl Body for Tiers {
+    fn build(&mut self, _: &Rd<'_, lane::Build>, _: &mut BuildCx<'_>) {
+        self.built = self.tier;
+    }
+
+    fn measure(&self, _: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        if self.always || self.built != self.tier {
+            let granted = cx.request_build();
+            let [yes, no] = self.answers.get();
+            self.answers.set(if granted {
+                [yes + 1, no]
+            } else {
+                [yes, no + 1]
+            });
+            if granted {
+                return Size::ZERO;
+            }
+        }
+        cx.constraints()
+            .constrain(Size::new(10.0 * (1 + self.built) as f32, 10.0))
+    }
+}
+
+/// The asking floor's root: its children committed loose to its width.
+struct Asking;
+
+impl Body for Asking {
+    fn measure(&self, _: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        let c = Constraints::loose(cx.constraints().max);
+        let mut child = cx.first_child();
+        while let Some(at) = child {
+            cx.measure(at, c);
+            child = cx.next_sibling(at);
+        }
+        cx.constraints().max
+    }
+}
+
+/// Measures that ask for their Build allocate nothing once warm: a node
+/// whose tier flips each frame (its asks granted: a second round that
+/// builds and measures it) beside one that asks in every Measure (granted
+/// until it built twice, then refused and retried next frame).
+#[test]
+fn asking_measures_allocate_nothing() {
+    let mut phases = Phases::new(Config::default(), || {}, Asking);
+    phases.set_viewport(800, 600, 1.0);
+    let mut lease = phases.lease();
+    let root = lease.root();
+    let tiers = |always| Tiers {
+        tier: 0,
+        built: 0,
+        always,
+        answers: std::cell::Cell::new([0, 0]),
+    };
+    let spec = MountSpec::new(NodeKind::new(1));
+    let flips = lease
+        .mount(Some(root), At::End, spec, tiers(false))
+        .expect("a mount");
+    let always = lease
+        .mount(Some(root), At::End, spec, tiers(true))
+        .expect("a mount");
+    let mut delta = FrameDelta::new();
+    let frame = |phases: &mut Phases, delta: &mut FrameDelta| {
+        let mut lease = phases.lease();
+        lease.body_mut::<Tiers>(flips).expect("mounted").tier ^= 1;
+        lease.dirty(flips, LaneBits::from_bits(1 << MEASURE));
+        let frame = phases.frame(false, delta);
+        delta.reset();
+        assert_eq!(frame.deferred, 1, "the always-asker's retried Measure");
+    };
+    for _ in 0..8 {
+        frame(&mut phases, &mut delta);
+    }
+    let answers =
+        |phases: &Phases, node| phases.body::<Tiers>(node).expect("mounted").answers.get();
+    let before = [answers(&phases, flips), answers(&phases, always)];
+    let measured = allocations(|| {
+        for _ in 0..1_000 {
+            frame(&mut phases, &mut delta);
+        }
+    });
+    assert_eq!(measured, 0);
+    let after = [answers(&phases, flips), answers(&phases, always)];
+    assert_eq!(after[0][0] - before[0][0], 1_000, "a granted ask a frame");
+    assert_eq!(
+        [after[1][0] - before[1][0], after[1][1] - before[1][1]],
+        [2_000, 1_000],
+        "two grants and a refusal a frame"
+    );
+}

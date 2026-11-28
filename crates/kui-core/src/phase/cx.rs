@@ -800,9 +800,10 @@ macro_rules! child_constraints {
 /// The default measure is [`Self::stack`].
 ///
 /// **Dry mode.** A dry query runs the child's measure with a writer in
-/// dry mode, which a body cannot tell apart: its measures are queries, its
-/// queued writes are dropped (and counted: the commit run repeats them),
-/// and its reads are charged to the run that asked.
+/// dry mode, which a body cannot tell apart but by
+/// [`Self::request_build`], which it refuses: its measures are queries,
+/// its queued writes are dropped (and counted: the commit run repeats
+/// them), and its reads are charged to the run that asked.
 pub struct MeasureCx<'a> {
     pub(crate) node: NodeId,
     pub(crate) constraints: Constraints,
@@ -893,34 +894,39 @@ impl MeasureCx<'_> {
 
     /// Ask for the node's own Build to run again in this frame, in the next
     /// layout round (F-132), so a body can choose what it builds from the
-    /// constraints it is measured under (RR1: a tile frame picks its tier
-    /// here) without reading them in its Build. True when that Build runs
-    /// this frame, before Place and Paint; the node's Measure then runs
-    /// again in that round only if something marks it, such as a mount or
-    /// an unmount under it, or its Build marking its own Measure
-    /// ([`BuildCx::dirty`]). A body that skips children this run, to
-    /// measure them after that Build, leaves them unmeasured until then.
+    /// constraints it is measured under, without reading them in its
+    /// Build: a container that shows another set of children at another
+    /// size. True when that Build runs this frame, in the next round, and
+    /// the node's Measure right after it, before Place and Paint. The size
+    /// this run returns stands until then: a body that is granted can
+    /// skip the children it is about to replace and return any size its
+    /// constraints allow.
     ///
-    /// False, and nothing listed for this frame, in exactly these cases:
-    /// - in dry mode ([`Self::size_of`] above): a query asks nothing, and
+    /// False, and no Build listed for this frame, in exactly these cases:
+    /// - in dry mode ([`Self::size_of`] below): a query asks nothing, and
     ///   the commit run asks again;
     /// - in the frame's last round ([`MAX_ROUNDS`](super::MAX_ROUNDS)):
     ///   no round follows;
     /// - when the node built twice this frame already, the most a node
     ///   builds in one frame.
     ///
-    /// On the last two the node's Measure runs again next frame, under its
-    /// committed constraints, where it can ask again (counted in
-    /// [`Frame::deferred`](super::Frame::deferred)): measure the children
-    /// as they are built now, and the change lands a frame later. Neither
-    /// can happen in a frame's first round, so an ask there is always
-    /// granted. The rounds still end: a request lists a
-    /// Build only before the last round, and the rounds stop there. A body
-    /// that asks in every Measure, whatever its Build did, keeps the
-    /// window producing frames; ask only when what the Build would name
-    /// differs from what it named.
+    /// On a refusal, measure the children as they are built now. On the
+    /// last two the node's Measure runs again next frame, if it is still
+    /// measured then, under its committed constraints, where it can ask
+    /// again (counted in [`Frame::deferred`](super::Frame::deferred)): the
+    /// change lands a frame later. Neither can happen in a frame's first
+    /// round, so a commit run's ask there is always granted, and a node
+    /// refused once is refused for the rest of the frame. The rounds still
+    /// end: an
+    /// ask lists a Build only before the last round, and the rounds stop
+    /// there. A body that asks in every Measure, whatever its Build did,
+    /// keeps the window producing frames; ask only when what the Build
+    /// would name differs from what it named.
     ///
-    /// A body that never asks pays nothing: this is the only path to it.
+    /// A body that never asks pays nothing, in instructions or in memory:
+    /// this is the only path to it. The first asks of a window grow its
+    /// request list once.
+    #[must_use = "false: no Build runs this frame, so measure the children as they are"]
     pub fn request_build(&mut self) -> bool {
         if self.charge.is_some() {
             return false;
