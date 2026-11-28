@@ -32,8 +32,9 @@
 //!   Paint run, and their shapes are cached), or the viewport widens by a
 //!   device pixel (every label runs, and each note is shaped at the new
 //!   width; 240 frames after 60, as each frame shapes; advisory), or over
-//!   eight widths seen before (`_seen_`: every shape a hit); then Build to
-//!   Props.
+//!   eight widths seen before (`_seen_`: every shape a hit), or with each
+//!   note on one line, cut with an ellipsis at each new width (`_cut_`; 240
+//!   frames after 60; advisory); then Build to Props.
 //! - `core/pointer_1k`: a window of 1,000 tiles that take the pointer, in
 //!   rows of 32 under one root, which keeps a hit index over them. Per
 //!   frame, one pointer move into another tile, its dispatch (the hit
@@ -132,6 +133,8 @@ const TEXT: [(&str, TextStep); 3] = [
     ("core/layout_text_resize_1k", TextStep::Resize),
     ("core/layout_text_resize_seen_1k", TextStep::ResizeSeen),
 ];
+/// The resize with each note on one line, cut at each new width.
+const TEXT_CUT: &str = "core/layout_text_resize_cut_1k";
 
 /// The hit-test workloads.
 const HITS: [&str; 4] = [
@@ -173,7 +176,7 @@ const PALETTE_EQUAL: &str = "core/palette_equal";
 const CARET_STOPS: &str = "core/caret_stops";
 
 /// The workloads, in report order.
-pub const NAMES: [&str; 31] = [
+pub const NAMES: [&str; 32] = [
     "core/cell_store",
     "core/cell_store_equal",
     ROWS[0].0,
@@ -188,6 +191,7 @@ pub const NAMES: [&str; 31] = [
     TEXT[0].0,
     TEXT[1].0,
     TEXT[2].0,
+    TEXT_CUT,
     HITS[0],
     HITS[1],
     HITS[2],
@@ -227,6 +231,9 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
     }
     if let Some(&(_, step)) = TEXT.iter().find(|workload| workload.0 == name) {
         return text(name, advisory, step);
+    }
+    if name == TEXT_CUT {
+        return text_cut(name, advisory);
     }
     if HITS.contains(&name) {
         return hits(name, advisory);
@@ -339,6 +346,15 @@ fn text(name: &str, advisory: bool, step: TextStep) -> WorkloadRun {
         TextStep::Resize => (60, 240),
     };
     measure_for(name, advisory, warmup, frames, |k| {
+        black_box(load.frame(k));
+    })
+}
+
+/// `core/layout_text_resize_cut_1k`: the resize with each note on one
+/// line, 240 frames after 60, since each frame cuts its ten notes.
+fn text_cut(name: &str, advisory: bool) -> WorkloadRun {
+    let mut load = TextLoad::resize_cut(Arc::new(kui_text::testing::plex_sans()));
+    measure_for(name, advisory, 60, 240, |k| {
         black_box(load.frame(k));
     })
 }

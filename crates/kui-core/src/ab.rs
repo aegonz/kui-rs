@@ -639,7 +639,10 @@ pub enum TextStep {
 /// runs its Paint (a new width, at an unchanged size for the one-line
 /// labels). [`TextStep::ResizeSeen`] does the same over eight widths seen
 /// before, so every note's shape is a hit too: kui-core's share of the
-/// frame alone. Then the frame runs Build to Props. A label draws its
+/// frame alone. [`TextLoad::resize_cut`] is the resize with each note on
+/// one line (the default overflow), wider than every width, so each new
+/// width cuts it again with an ellipsis instead of wrapping it. Then the
+/// frame runs Build to Props. A label draws its
 /// text, so it declares a segment, as a program's label does; the column
 /// draws nothing and declares none, so it never paints.
 pub struct TextLoad {
@@ -659,9 +662,28 @@ impl TextLoad {
     /// Never: the table holds its nodes.
     #[must_use]
     pub fn new(step: TextStep, fonts: Arc<FontLibrary>) -> Self {
+        Self::with_notes(step, fonts, false)
+    }
+
+    /// `core/layout_text_resize_cut_1k`'s window: [`TextStep::Resize`]'s,
+    /// its notes on one line, after its first frame. What a resize costs a
+    /// label that overflows. A constructor, not a step, so the timing
+    /// check's workloads from a base without it build against this module.
+    ///
+    /// # Panics
+    ///
+    /// Never: the table holds its nodes.
+    #[must_use]
+    pub fn resize_cut(fonts: Arc<FontLibrary>) -> Self {
+        Self::with_notes(TextStep::Resize, fonts, true)
+    }
+
+    /// The window, each note on one line when `cut`.
+    fn with_notes(step: TextStep, fonts: Arc<FontLibrary>, cut: bool) -> Self {
         let mut styles = DeclaredStyles::new();
         let base = TextStyle::default().font_size(13.0);
         let (line, wrap) = (styles.declare(&base.max_lines(1)), styles.declare(&base));
+        let note_style = if cut { line } else { wrap };
         let config = Config {
             nodes: 2 + LABELS,
             ..Config::default()
@@ -683,7 +705,7 @@ impl TextLoad {
             let (mut note, mut name) = (None, None);
             for index in 0..LABELS {
                 let (shows, style) = if index % NOTE_EVERY == NOTE_AT {
-                    (Shows::Note, wrap)
+                    (Shows::Note, note_style)
                 } else if index.is_multiple_of(TICK_EVERY) {
                     (Shows::Price(tick), line)
                 } else {
@@ -2188,6 +2210,35 @@ mod tests {
             let before = load.phases().visits();
             let note = load.frame(k);
             assert!(note > load.line(), "frame {k}: the note wraps");
+            let visits = load.phases().visits().since(before);
+            assert_eq!(visits.lane(MEASURE), 2 + LABELS as u64, "frame {k}");
+            assert_eq!(visits.lane(PAINT), 1 + LABELS as u64, "frame {k}");
+            assert_eq!(load.shapes(), (shapes + notes, 0), "frame {k}");
+        }
+    }
+
+    /// A cut resize frame runs the resize's Measures and Paints, and each
+    /// note, one line, is asked of the engine again at the new width (its
+    /// ellipsis search inside the one request): a one-line label that fit
+    /// would hit its unbounded shape and ask nothing, so each note is cut.
+    /// The control: the resize's own notes wrap at the same widths.
+    #[test]
+    fn a_cut_resize_frame_cuts_each_note_at_the_new_width() {
+        let mut load = TextLoad::resize_cut(fonts());
+        let mut wraps = TextLoad::new(TextStep::Resize, fonts());
+        let notes = (LABELS / NOTE_EVERY) as u64;
+        for k in [1, 2, 3, 4, 1_023] {
+            let (shapes, _) = load.shapes();
+            let before = load.phases().visits();
+            assert_eq!(
+                load.frame(k),
+                load.line(),
+                "frame {k}: the note is one line"
+            );
+            assert!(
+                wraps.frame(k) > wraps.line(),
+                "frame {k}: the control wraps"
+            );
             let visits = load.phases().visits().since(before);
             assert_eq!(visits.lane(MEASURE), 2 + LABELS as u64, "frame {k}");
             assert_eq!(visits.lane(PAINT), 1 + LABELS as u64, "frame {k}");

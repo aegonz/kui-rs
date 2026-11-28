@@ -249,11 +249,18 @@ pub const TOOL: Tool = Tool {
     name: "kui-render-bench ab",
     run_args: &["ab", "run"],
     names,
-    advisory: &[(
-        "core/layout_text_resize_1k",
-        "its ten shapes a frame are about 90 % of it, and allocate; \
-         core/layout_text_resize_seen_1k gates kui-core's share",
-    )],
+    advisory: &[
+        (
+            "core/layout_text_resize_1k",
+            "its ten shapes a frame are about 90 % of it, and allocate; \
+             core/layout_text_resize_seen_1k gates kui-core's share",
+        ),
+        (
+            "core/layout_text_resize_cut_1k",
+            "its ten ellipsis cuts a frame are most of it, and allocate; \
+             perfcheck holds its allocations",
+        ),
+    ],
     run,
 };
 
@@ -558,6 +565,7 @@ mod tests {
                 "core/layout_text_1k",
                 "core/layout_text_resize_1k",
                 "core/layout_text_resize_seen_1k",
+                "core/layout_text_resize_cut_1k",
                 "core/pointer_1k",
                 "core/hit_100k",
                 "core/hit_100k_append",
@@ -616,19 +624,21 @@ mod tests {
                 "fx/burst_64"
             ]
         );
-        // The shaping resize alone is advisory, and it is a workload.
+        // The shaping resizes alone are advisory, and they are workloads.
+        let advisory = [
+            "core/layout_text_resize_1k",
+            "core/layout_text_resize_cut_1k",
+        ];
         assert_eq!(
             TOOL.advisory
                 .iter()
                 .map(|(name, _)| *name)
                 .collect::<Vec<_>>(),
-            ["core/layout_text_resize_1k"]
+            advisory
         );
-        assert!(TOOL.is_advisory("core/layout_text_resize_1k"));
-        assert!(
-            (TOOL.names)()
-                .iter()
-                .any(|name| name == "core/layout_text_resize_1k")
-        );
+        for name in advisory {
+            assert!(TOOL.is_advisory(name));
+            assert!((TOOL.names)().iter().any(|listed| listed == name));
+        }
     }
 }

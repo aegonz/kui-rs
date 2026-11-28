@@ -102,7 +102,8 @@ harness = false
 name = "render_alloc"
 harness = false
 
-# The core's allocation row: the paint floor's desk ticking (`core/paint_tick`).
+# The core's allocation rows: the paint floor's desk ticking (`core/paint_tick`)
+# and the text window resizing with its notes cut (`core/layout_text_resize_cut_1k`).
 [[bench]]
 name = "core_alloc"
 harness = false
