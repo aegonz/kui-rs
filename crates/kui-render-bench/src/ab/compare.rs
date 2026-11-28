@@ -21,11 +21,16 @@
 //! ways (F-192 Parts B and C; docs/perf/v2-ab-check.md, "The floor"):
 //! - their instruction rule also reads the floor: each side's lowest
 //!   frame-thread instructions per frame over the rounds. Noise on a loaded
-//!   machine only adds instructions, so the lowest reading is the one
+//!   machine mostly adds instructions, so the lowest reading is the one
 //!   nearest the work, and head's floor over base's, minus one, is the floor
 //!   change. A floor is trusted only when the side's two lowest readings
-//!   agree within `Limits::replicate`. Which test the rule applies depends
-//!   on the comparison ([`Stage`]).
+//!   agree within `Limits::replicate`. Over the pooled rounds the floor is
+//!   each side's lower quartile instead (`Limits::pooled_floor_quantile`,
+//!   F-484), trusted when that reading and the next agree within the same
+//!   share: some rows' counts also dip under load (probably a cheaper path
+//!   the frame takes when the GPU keeps up, F-485), and one side's few dips
+//!   would otherwise be read as a cost or a gain. Which test the rule applies depends on the
+//!   comparison ([`Stage`]).
 //! - their off-thread rule reads each process over its whole measured span,
 //!   every frame and the waits for the GPU between them (where Metal's
 //!   threads do their work), less the frame thread over the same span, and
@@ -139,8 +144,12 @@ pub struct Limits {
     /// rule flags it (comparison 1) or fails it (the pooled rounds).
     pub floor: f64,
     /// A side's floor is trusted only when its two lowest readings agree
-    /// within this fraction of the lower.
+    /// within this fraction of the lower (over the pooled rounds, its floor
+    /// reading and the next).
     pub replicate: f64,
+    /// Over the pooled rounds, a side's floor is its reading at this share
+    /// of its rounds from the bottom: of 30, the 8th lowest (F-484).
+    pub pooled_floor_quantile: f64,
     /// The pooled off-thread sign test's level: a head whose off-thread
     /// growth is no more than the instruction limit fails it with a chance of
     /// at most this (each round's growth above the limit no likelier than
@@ -186,7 +195,8 @@ pub enum Stage {
     Second,
     /// The pooled rounds (comparison 1's and comparison 2's, and any added
     /// while a floor does not replicate): the instruction rule alone, for a
-    /// render row the floor change above the floor limit.
+    /// render row the floor change above the floor limit, each side's floor
+    /// its lower quartile (`Limits::pooled_floor_quantile`, F-484).
     Pooled,
     /// The pooled rounds of comparison 1 and comparison 2 (F-445): the
     /// off-thread rule alone, by a one-sided sign test. A row fails when at
@@ -267,12 +277,12 @@ pub struct Row {
     /// Largest ratio minus smallest.
     pub spread: f64,
     /// Each side's floor: its lowest frame-thread instructions per frame
-    /// over the rounds.
+    /// over the rounds; over the pooled rounds, its lower quartile.
     pub base_floor: f64,
     pub head_floor: f64,
     /// Head's floor over base's, minus one.
     pub floor_change: f64,
-    /// Whether each side's two lowest readings agree within
+    /// Whether each side's floor reading and the next above it agree within
     /// `Limits::replicate` (one round never does): only then is the floor
     /// change trusted.
     pub replicated: bool,
@@ -459,15 +469,27 @@ pub fn compare(rounds: &[Round], limits: Limits, stage: Stage) -> Result<Vec<Row
     Ok(rows)
 }
 
-/// The lowest of `values`, and whether the two lowest agree within `within`
-/// of the lower (never with fewer than two).
-fn floor(values: &[f64], within: f64) -> (f64, bool) {
+/// The reading `rank` places from the bottom of `values` (0 the lowest; the
+/// highest when there are fewer), and whether it and the next above it agree
+/// within `within` of it (never without a next).
+fn floor(values: &[f64], rank: usize, within: f64) -> (f64, bool) {
     let mut sorted = values.to_vec();
     sorted.sort_by(f64::total_cmp);
-    match sorted.as_slice() {
-        [] => (f64::NAN, false),
-        [only] => (*only, false),
-        [low, next, ..] => (*low, next - low <= within * low),
+    match (sorted.get(rank), sorted.get(rank + 1)) {
+        (Some(&at), Some(&next)) => (at, next - at <= within * at),
+        (Some(&at), None) => (at, false),
+        (None, _) => (sorted.last().copied().unwrap_or(f64::NAN), false),
+    }
+}
+
+/// The floor's rank among `n` readings in `stage`: the lowest, or over the
+/// pooled rounds the reading at `quantile` of them from the bottom (of 30 at
+/// a quarter, the 8th lowest: rank 7).
+fn floor_rank(n: usize, quantile: f64, stage: Stage) -> usize {
+    if stage == Stage::Pooled {
+        ((quantile * n as f64).ceil() as usize).saturating_sub(1)
+    } else {
+        0
     }
 }
 
@@ -501,12 +523,14 @@ fn row(name: &str, pairs: &[(WorkloadRun, WorkloadRun)], limits: Limits, stage: 
         - ratios.iter().copied().fold(f64::INFINITY, f64::min);
     let base_instructions = base_median(&WorkloadRun::thread_per_frame);
     let by_floor = judged_by_floor(name);
+    let rank = floor_rank(pairs.len(), limits.pooled_floor_quantile, stage);
     let side_floor = |side: fn(&(WorkloadRun, WorkloadRun)) -> &WorkloadRun| {
         floor(
             &pairs
                 .iter()
                 .map(|pair| side(pair).thread_per_frame())
                 .collect::<Vec<_>>(),
+            rank,
             limits.replicate,
         )
     };
@@ -729,8 +753,8 @@ const fn stage_note(stage: Stage) -> &'static str {
              judge both)"
         }
         Stage::Pooled => {
-            "the pooled rounds: the instruction rule alone, by the floor change (? = the floor \
-             does not replicate)"
+            "the pooled rounds: the instruction rule alone, by the floor change, each side's floor \
+             its lower quartile (? = the floor does not replicate)"
         }
         Stage::PooledOffThread => {
             "the pooled rounds: the off-thread rule alone, by a one-sided sign test: a row fails \
@@ -785,8 +809,9 @@ pub fn report(rows: &[Row], limits: Limits, rounds: usize, stage: Stage) -> Stri
         out,
         "kui-ab: {rounds} rounds; limits: frame-thread instructions +{:.2} %, off-thread \
          growth +{:.2} % of base's frame thread, allocations +{} per frame, bytes +{} per \
-         frame; render rows: floor +{:.2} % (trusted when each side's two lowest readings \
-         agree within {:.2} %), off-thread over the whole span, paired by round",
+         frame; render rows: floor +{:.2} % (each side's lowest reading, over the pooled \
+         rounds its lower quartile; trusted when it and the next agree within {:.2} %), \
+         off-thread over the whole span, paired by round",
         limits.instructions * 100.0,
         limits.instructions * 100.0,
         limits.allocs_per_frame,
@@ -952,6 +977,7 @@ pub mod tests {
         bytes_per_frame: 64.0,
         floor: 0.0075,
         replicate: 0.003,
+        pooled_floor_quantile: 0.25,
         off_thread_alpha: 0.05,
     };
 
@@ -1236,10 +1262,76 @@ pub mod tests {
 
     #[test]
     fn a_floor_is_trusted_when_its_two_lowest_readings_agree() {
-        assert_eq!(floor(&[105.0, 100.0, 100.25], 0.003), (100.0, true));
-        assert_eq!(floor(&[100.0, 100.5], 0.003), (100.0, false));
-        assert!(!floor(&[100.0], 0.003).1, "one reading never replicates");
-        assert!(floor(&[], 0.003).0.is_nan());
+        assert_eq!(floor(&[105.0, 100.0, 100.25], 0, 0.003), (100.0, true));
+        assert_eq!(floor(&[100.0, 100.5], 0, 0.003), (100.0, false));
+        assert!(!floor(&[100.0], 0, 0.003).1, "one reading never replicates");
+        assert!(floor(&[], 0, 0.003).0.is_nan());
+        // At a higher rank, the reading there and the next.
+        assert_eq!(
+            floor(&[99.0, 105.0, 100.0, 100.25], 1, 0.003),
+            (100.0, true)
+        );
+        assert_eq!(floor(&[99.0, 101.0, 100.0], 1, 0.003), (100.0, false));
+        assert_eq!(floor(&[99.0, 100.0], 1, 0.003), (100.0, false));
+    }
+
+    #[test]
+    fn the_pooled_floor_is_the_lower_quartile() {
+        assert_eq!(floor_rank(30, 0.25, Stage::Pooled), 7);
+        assert_eq!(floor_rank(18, 0.25, Stage::Pooled), 4);
+        assert_eq!(floor_rank(90, 0.25, Stage::Pooled), 22);
+        assert_eq!(floor_rank(4, 0.25, Stage::Pooled), 0);
+        assert_eq!(floor_rank(1, 0.25, Stage::Pooled), 0);
+        // Every other stage reads the lowest.
+        for stage in [Stage::First, Stage::Second, Stage::PooledOffThread] {
+            assert_eq!(floor_rank(30, 0.25, stage), 0);
+        }
+    }
+
+    /// `quads_145k_class_flip`'s shape under load (F-485, evidence/f484): most readings near
+    /// 151,600 a frame and a few about 1.1 % lower, which one side catches more often.
+    fn dipping_rounds(base_dips: usize, head_dips: usize, head_shift: f64) -> Vec<Round> {
+        (0..30_u64)
+            .map(|i| {
+                let level = |dips: usize, shift: f64| {
+                    let per_frame = if (i as usize) < dips {
+                        149_900.0
+                    } else {
+                        151_600.0 + (i % 5) as f64 * 40.0
+                    };
+                    (per_frame * (1.0 + shift) * 100.0) as u64
+                };
+                Round {
+                    base: vec![run("render/x", level(base_dips, 0.0), 50)],
+                    head: vec![run("render/x", level(head_dips, head_shift), 50)],
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_pooled_floor_reads_through_one_sides_dips_and_still_sees_a_cost() {
+        // Base dips in 4 rounds of 30, head in none: the lowest readings say +1.1 % and
+        // agree, so the lowest-reading floor would refuse an unchanged build.
+        let unchanged = &compare(&dipping_rounds(4, 0, 0.0), LIMITS, Stage::Pooled).unwrap()[0];
+        assert!(unchanged.replicated && !unchanged.fails(), "{unchanged:?}");
+        assert!(unchanged.floor_change.abs() < 0.001, "{unchanged:?}");
+        // A lone dip on one side: the lowest two would not agree (could not measure).
+        let lone = &compare(&dipping_rounds(1, 0, 0.0), LIMITS, Stage::Pooled).unwrap()[0];
+        assert!(
+            lone.replicated && !lone.unmeasured && !lone.fails(),
+            "{lone:?}"
+        );
+        // A real +1 % on head, dips and all, fails.
+        let cost = &compare(&dipping_rounds(4, 2, 0.01), LIMITS, Stage::Pooled).unwrap()[0];
+        assert!(cost.replicated && cost.fails(), "{cost:?}");
+        assert!((cost.floor_change - 0.01).abs() < 0.001, "{cost:?}");
+        // Comparison 1 still reads the lowest, so it flags the dipping row.
+        let first = &compare(&dipping_rounds(4, 0, 0.0), LIMITS, Stage::First).unwrap()[0];
+        assert!(
+            first.verdict.instructions && first.floor_change > 0.01,
+            "{first:?}"
+        );
     }
 
     #[test]
@@ -1303,11 +1395,13 @@ pub mod tests {
 
     #[test]
     fn the_pooled_report_notes_a_passing_floor_under_a_median_over_the_limit() {
-        // Ratios 1.005, 1.006 and three of 1.02: the median change is +2 %;
-        // head's floor is 10_050 per frame (+0.5 %, under the 0.75 % limit),
-        // and both sides' two lowest readings agree.
-        let base = [1_000_000; 5];
-        let head = [1_005_000, 1_006_000, 1_020_000, 1_020_000, 1_020_000];
+        // Ratios 1.005 twice, 1.006 and five of 1.02: the median change is
+        // +2 %; head's floor (its 2nd lowest of 8) is 10_050 per frame (+0.5 %,
+        // under the 0.75 % limit), and it and the next agree.
+        let base = [1_000_000; 8];
+        let head = [
+            1_005_000, 1_005_000, 1_006_000, 1_020_000, 1_020_000, 1_020_000, 1_020_000, 1_020_000,
+        ];
         let rounds = rounds_of("render/x", &base, &head);
         let rows = compare(&rounds, LIMITS, Stage::Pooled).unwrap();
         let row = &rows[0];
@@ -1324,7 +1418,7 @@ pub mod tests {
         // Only the pool's report carries it, and only for a row that passes.
         let first = compare(&rounds, LIMITS, Stage::First).unwrap();
         assert!(!report(&first, LIMITS, rounds.len(), Stage::First).contains("note:"));
-        let over = rounds_of("render/x", &base, &[1_020_000; 5]);
+        let over = rounds_of("render/x", &base, &[1_020_000; 8]);
         let failing = compare(&over, LIMITS, Stage::Pooled).unwrap();
         assert!(failing[0].fails());
         assert!(!report(&failing, LIMITS, over.len(), Stage::Pooled).contains("note:"));
