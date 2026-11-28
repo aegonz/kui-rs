@@ -1,0 +1,52 @@
+[package]
+name = "kui-tokio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "KUI's async work beside the UI: tokio tasks that feed a window's sinks, an outbox the UI sends through without waiting, and scoped tasks a state owns"
+license.workspace = true
+repository.workspace = true
+keywords = ["gui", "async", "tokio", "kui"]
+categories = ["gui", "asynchronous"]
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# The direct dependencies are held to an exact list by kui-core's
+# `tests/dependency_gate.rs` (`TOKIO_DIRECT`): a new one is a review of that
+# line. No window, GPU or host crate, and no kui-frame (its macOS block
+# brings objc2).
+[dependencies]
+# The sinks a task writes (`Inbox`, `LatestMap`, `Latest`, `Shared`) and
+# the window's change set.
+kui-core.workspace = true
+# The frame-path mark every future of this crate checks in debug.
+kui-types.workspace = true
+# The app's runtime, through a `Handle` only: spawning, the task budget and
+# the timers a grace and a close wait on. No runtime is built here.
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
+# Cancellation tokens (`sync`) and the task tracker a scope counts its
+# subtree with (`rt`).
+tokio-util = { workspace = true, features = ["rt"] }
+# The one log line a panicking task writes, on its worker.
+tracing.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# pthread QoS for the app's workers (`worker_start`), as kui-text sets its
+# own threads'. The version kui-text and kui-frame already use.
+libc = "0.2.186"
+
+[dev-dependencies]
+# Multi-thread runtimes and paused time for the tests.
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
+# The headless window (`Harness`) for the steady-frame and lifetime proofs.
+kui-app = { workspace = true, features = ["testing"] }
+# The counting allocator, allocations and frees by thread.
+kui-counters.workspace = true
+
+# The loom models of the outbox (`tests/loom_outbox.rs`), which only a
+# `RUSTFLAGS="--cfg loom"` build compiles. The version kui-core's and
+# kui-frame's models use, so the lock file gains no package.
+[target.'cfg(loom)'.dev-dependencies]
+loom = { version = "=0.7.2", features = ["checkpoint"] }

@@ -25,6 +25,7 @@ kui-oracle = { path = "crates/kui-oracle" }
 kui-records = { path = "crates/kui-records" }
 kui-render = { path = "crates/kui-render" }
 kui-text = { path = "crates/kui-text" }
+kui-tokio = { path = "crates/kui-tokio" }
 kui-theme-rubber = { path = "crates/kui-theme-rubber" }
 kui-theme-trough = { path = "crates/kui-theme-trough" }
 kui-types = { path = "crates/kui-types" }
@@ -163,6 +164,12 @@ block2-06 = { package = "block2", version = "0.6.2" }
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
 criterion = "0.8"
+# kui-tokio (lane K): the app's runtime is reached through a `Handle` only.
+# Default features off everywhere, so each user names the parts it needs
+# (`rt`, `sync`, `time`; tests add `rt-multi-thread` and `test-util`).
+tokio = { version = "1.54.1", default-features = false }
+# Cancellation tokens and the task tracker (`rt`).
+tokio-util = { version = "0.7.20", default-features = false }
 
 # Third-party packages patched for KUI. Each copy's KUI-PATCH.md says what
 # changed and when to delete its entry and the copy.
@@ -185,7 +192,7 @@ warnings = "deny"
 # the two cfgs are declared here.
 unexpected_cfgs = { level = "warn", check-cfg = [
     'cfg(loom)',
-    'cfg(loom_mutant, values("signal_skips_unpark", "relaxed_registration", "signal_skips_acquire", "signal_skips_release", "wait_checks_before_registering", "wait_skips_recheck", "signal_always_unparks", "take_skips_seq_recheck", "relaxed_word_stores", "presented_skips_seq_recheck", "presented_relaxed_values"))',
+    'cfg(loom_mutant, values("signal_skips_unpark", "relaxed_registration", "signal_skips_acquire", "signal_skips_release", "wait_checks_before_registering", "wait_skips_recheck", "signal_always_unparks", "take_skips_seq_recheck", "relaxed_word_stores", "presented_skips_seq_recheck", "presented_relaxed_values", "relaxed_seq_store", "read_before_acquire", "gate_load_separate", "wake_before_publish", "close_skips_retract", "close_skips_tail_bit", "empty_check_before_senders", "skipped_recheck", "drain_skips_wait", "notify_by_load", "wake_erases_closed", "steal_by_load", "newest_set_swaps"))',
 ] }
 
 [workspace.lints.clippy]

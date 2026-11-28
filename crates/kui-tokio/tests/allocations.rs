@@ -1,0 +1,219 @@
+//! B3 (k-design R1, R8): a steady frame with no send and no result
+//! allocates nothing and frees nothing on the UI thread, with a live scope
+//! and its tasks parked on a queue, a newest slot and an inbox; and the UI's
+//! sends, once payloads have their working size, allocate and free nothing.
+//! Counted by `kui-counters`' allocator for the measuring thread (other
+//! threads do not reach its counts), allocations and frees both.
+//!
+//! The controls: a planted `Box` is counted, its free too; a `try_send` by
+//! value frees the payload it displaces, which shows as one free.
+
+use std::sync::mpsc;
+use std::task::{Context, Poll, Waker};
+use std::time::Duration;
+
+use kui_app::testing::{Env, Harness};
+use kui_core::cells::Local;
+use kui_core::inbox::{Inbox, Never};
+use kui_core::phase::{Config, Untracked};
+use kui_counters::alloc::{Counting, Snapshot};
+use kui_tokio::outbox::{self, Rejected};
+use kui_tokio::{Scope, Sender};
+
+#[global_allocator]
+static ALLOC: Counting = Counting::untagged();
+
+/// Allocations and frees `f` makes on this thread.
+fn counted(f: impl FnOnce()) -> (u64, u64) {
+    let before = Snapshot::now();
+    f();
+    let counts = Snapshot::now().since(before);
+    (counts.allocs(), counts.deallocs())
+}
+
+#[test]
+fn control_the_counter_counts_a_planted_box_and_its_free() {
+    assert_eq!(
+        counted(|| drop(std::hint::black_box(Box::new(7_u64)))),
+        (1, 1)
+    );
+}
+
+kui_core::state! {
+    /// The state that owns the work: its scope and the UI's ends.
+    struct Work {
+        fed: Local<u64>,
+        scope: Untracked<Scope>,
+        orders: Untracked<outbox::Queue<u64>>,
+        wants: Untracked<outbox::Newest<u64>>,
+    }
+}
+
+/// 1,000 steady frames with a live scope whose three tasks are parked (a
+/// queue's consumer, a newest slot's reader, a feed holding a window inbox):
+/// no allocation and no free on the UI thread, no ingest, no build.
+#[test]
+fn steady_frames_with_parked_tasks_allocate_and_free_nothing() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("a runtime");
+    let mut harness = Harness::with_config(Env::PANEL, Config::default(), ());
+    let (inbox, tx) = Inbox::new(harness.core().changes(), 8, Never);
+    let (parked_tx, parked) = mpsc::channel();
+    harness.edit(|lease| {
+        let mut scope = Scope::new(runtime.handle());
+        let (orders, mut orders_rx) = outbox::queue::<u64>(8);
+        let (wants, mut wants_rx) = outbox::newest::<u64>(0);
+        let feed = Sender::new(tx);
+        let parked_a = parked_tx.clone();
+        scope
+            .spawn(move |_| async move {
+                let _ = parked_a.send(());
+                while orders_rx.recv().await.is_some() {}
+            })
+            .expect("an open scope");
+        let parked_b = parked_tx.clone();
+        scope
+            .spawn(move |_| async move {
+                let _ = parked_b.send(());
+                while wants_rx.changed().await.is_some() {}
+            })
+            .expect("an open scope");
+        scope
+            .spawn(move |cancel| async move {
+                let _feed = feed;
+                let _ = parked_tx.send(());
+                cancel.cancelled().await;
+            })
+            .expect("an open scope");
+        let st = lease.insert_state(|cx| Work {
+            fed: cx.local(0),
+            scope: Untracked::new(scope),
+            orders: Untracked::new(orders),
+            wants: Untracked::new(wants),
+        });
+        lease.own_inbox(inbox, st, |work: &mut Work, marks, event: &mut u64| {
+            work.fed.set(marks, *event);
+        });
+    });
+    for _ in 0..3 {
+        parked
+            .recv_timeout(Duration::from_secs(1))
+            .expect("a task started");
+    }
+    std::thread::sleep(Duration::from_millis(20));
+    harness.assert_idle(0);
+    let mut total = Snapshot::default();
+    for frame in 0..1_000 {
+        let step = harness.step();
+        assert!(
+            step.builds == 0 && step.frames == 0 && step.visits.ingests() == 0,
+            "frame {frame} did work: {step:?}"
+        );
+        total.add(step.allocs);
+    }
+    assert_eq!(
+        (total.allocs(), total.deallocs()),
+        (0, 0),
+        "1,000 steady frames allocated or freed on the UI thread"
+    );
+}
+
+/// The UI's queue sends, in place, after warm-up: 10,000 `try_send_with`
+/// into a queue a task drains with `recv_with`, which leaves each payload
+/// in its slot. No allocation and no free on the UI thread, whether a send
+/// lands, wakes the parked consumer, or is refused as `Full`.
+#[test]
+fn ten_thousand_queue_sends_in_place_allocate_and_free_nothing() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("a runtime");
+    let (mut tx, mut rx) = outbox::queue::<Vec<u8>>(8);
+    let consumer = runtime.spawn(async move {
+        let mut bytes = 0;
+        while let Some(len) = rx.recv_with(|payload| payload.len()).await {
+            bytes += len;
+        }
+        bytes
+    });
+    let fill = |round: u32| {
+        move |payload: &mut Vec<u8>| {
+            payload.clear();
+            payload.extend(round.to_le_bytes().iter().cycle().take(64));
+        }
+    };
+    // Warm-up: each of the ring's payloads, and the spare, reach 64 bytes.
+    for round in 0..64 {
+        while tx.try_send_with(fill(round)) == Err(Rejected::Full(())) {
+            std::thread::yield_now();
+        }
+    }
+    let mut landed = 0;
+    let (allocs, frees) = counted(|| {
+        for round in 0..10_000 {
+            if tx.try_send_with(fill(round)).is_ok() {
+                landed += 1;
+            }
+        }
+    });
+    assert_eq!((allocs, frees), (0, 0), "{landed} of 10,000 sends landed");
+    assert!(landed > 0);
+    drop(tx);
+    let bytes = runtime.block_on(consumer).expect("the consumer ended");
+    assert_eq!(bytes, (64 + landed) * 64);
+}
+
+/// The UI's newest sets, in place, after warm-up: 10,000 `set_with` and
+/// reads, no allocation and no free.
+#[test]
+fn ten_thousand_newest_sets_in_place_allocate_and_free_nothing() {
+    let (mut tx, mut rx) = outbox::newest::<Vec<u8>>(Vec::new());
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut round =
+        |tx: &mut outbox::Newest<Vec<u8>>, rx: &mut outbox::NewestRx<Vec<u8>>, n: u8| {
+            tx.set_with(|v| {
+                v.clear();
+                v.extend(std::iter::repeat_n(n, 64));
+            })
+            .expect("the reader is open");
+            let Poll::Ready(Some(v)) = rx.poll_changed(&mut cx) else {
+                panic!("nothing fresh");
+            };
+            assert_eq!(v.len(), 64);
+        };
+    for n in 0..8 {
+        round(&mut tx, &mut rx, n);
+    }
+    let (allocs, frees) = counted(|| {
+        for n in 0..10_000_u32 {
+            round(&mut tx, &mut rx, n as u8);
+        }
+    });
+    assert_eq!((allocs, frees), (0, 0));
+}
+
+/// The control for the frees: `try_send` by value drops the spare it
+/// replaces, a payload a send got back from its slot, and the counter sees
+/// that one free.
+#[test]
+fn control_a_send_by_value_frees_the_payload_it_displaces() {
+    let (mut tx, mut rx) = outbox::queue::<String>(2);
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut lap = |tx: &mut outbox::Queue<String>, item: String| {
+        tx.try_send(item).expect("a free slot");
+        assert!(matches!(
+            rx.poll_recv_with(&mut cx, |s| s.len()),
+            Poll::Ready(Some(_))
+        ));
+    };
+    for name in ["a", "b", "c"] {
+        lap(&mut tx, name.repeat(8));
+    }
+    let item = "d".repeat(8);
+    let (allocs, frees) = counted(|| lap(&mut tx, item));
+    assert_eq!((allocs, frees), (0, 1), "the displaced spare's free");
+}
