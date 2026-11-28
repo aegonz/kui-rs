@@ -40,3 +40,8 @@ objc2-foundation-03.workspace = true
 name = "theme_switch"
 path = "src/bin/theme_switch.rs"
 test = true
+
+[[bin]]
+name = "motion_gallery"
+path = "src/bin/motion_gallery.rs"
+test = true
