@@ -1187,6 +1187,7 @@ version = "0.32.1"
 dependencies = [
  "kui-app",
  "kui-core",
+ "kui-dashboard",
  "kui-records",
  "kui-text",
  "kui-theme-rubber",
@@ -1240,6 +1241,16 @@ dependencies = [
 [[package]]
 name = "kui-counters"
 version = "0.32.1"
+
+[[package]]
+name = "kui-dashboard"
+version = "0.32.1"
+dependencies = [
+ "kui-core",
+ "kui-counters",
+ "kui-records",
+ "kui-widgets",
+]
 
 [[package]]
 name = "kui-frame"

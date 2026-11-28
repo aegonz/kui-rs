@@ -122,7 +122,8 @@ mod ui;
 mod widget;
 
 /// Central table of [`kui_core::node::NodeKind`] values used across built-in
-/// widgets so no two widget types collide.
+/// widgets so no two widget types collide. Kinds 32-47 are kui-dashboard's
+/// (its own `kinds` table), until kinds have namespaces.
 pub(crate) mod kinds {
     use kui_core::node::NodeKind;
 

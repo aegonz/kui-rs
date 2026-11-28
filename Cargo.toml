@@ -19,6 +19,7 @@ kui = { path = "crates/kui" }
 kui-app = { path = "crates/kui-app" }
 kui-counters = { path = "crates/kui-counters" }
 kui-core = { path = "crates/kui-core" }
+kui-dashboard = { path = "crates/kui-dashboard" }
 kui-frame = { path = "crates/kui-frame" }
 kui-host = { path = "crates/kui-host" }
 kui-oracle = { path = "crates/kui-oracle" }
