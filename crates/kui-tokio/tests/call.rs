@@ -13,7 +13,8 @@
 //! - A stale reply marks nothing; an applied one leaves the value it
 //!   displaced in the pooled reply.
 //! - A panicking handler answers `Lost`, and so does a server that ends
-//!   with a request unread; a timeout `TimedOut`; a server that has gone
+//!   with a request unread, or whose superseded run panics as it drops; a
+//!   timeout `TimedOut`; a server that has gone
 //!   makes the next start fail `Closed`; a server with no timeout needs no
 //!   time driver.
 //! - B6: removing the state drops every reply payload (no task holds one).
@@ -405,6 +406,51 @@ fn a_panicking_handler_answers_lost_and_the_next_start_fails_closed() {
     assert_eq!(lost.error(), Some(&Failure::Lost), "{lost:?}");
     assert_eq!(try_start(&mut harness, st, "b"), Err(Refused::Closed));
     assert_eq!(found(&mut harness, st).error(), Some(&Failure::Closed));
+}
+
+/// Panics when dropped, unless already unwinding.
+struct Bomb;
+
+impl Drop for Bomb {
+    fn drop(&mut self) {
+        // Unwinding already, it stays quiet: a second panic would abort.
+        assert!(
+            std::thread::panicking(),
+            "the superseded run's drop panics, as asked"
+        );
+    }
+}
+
+/// A superseded run whose future panics as it drops ends the server's task
+/// after the superseding request was taken: the server's drop answers that
+/// request `Lost`, so the remote does not wait for ever.
+#[test]
+fn a_superseded_run_that_panics_as_it_drops_answers_the_new_request_lost() {
+    let runtime = workers(2);
+    let (started, run_started) = mpsc::channel();
+    let (mut harness, st) = window(&runtime, Serve::default(), move |body| {
+        let started = started.clone();
+        async move {
+            if body == "a" {
+                let _bomb = Bomb;
+                let _ = started.send(());
+                std::future::pending::<()>().await;
+            }
+            Ok(format!("{body}!"))
+        }
+    });
+    assert_eq!(start(&mut harness, st, "a"), Ok(ReqId::new(1)));
+    run_started.recv_timeout(SOON).expect("run a started");
+    assert_eq!(start(&mut harness, st, "b"), Ok(ReqId::new(2)));
+    assert_eq!(
+        settled(&mut harness, st),
+        Remote::Failed {
+            req: ReqId::new(2),
+            error: Failure::Lost,
+            last: None
+        }
+    );
+    assert_eq!(try_start(&mut harness, st, "c"), Err(Refused::Closed));
 }
 
 /// The server's task ends before it reads the request (the runtime's one

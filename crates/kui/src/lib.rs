@@ -31,7 +31,8 @@
 //!
 //! Glob the modules, never `kui::*`: that would bring [`core`] into scope,
 //! and a path that starts `core::` would then mean kui-core rather than
-//! Rust's `core` crate.
+//! Rust's `core` crate (and, with the `tokio` feature, `tokio::` would mean
+//! kui-tokio rather than the tokio crate).
 //!
 //! Its own code is [`App`] and its setup, which run at start-up, and the
 //! handler [`Setup::follow_system`] registers, which runs on an OS colour

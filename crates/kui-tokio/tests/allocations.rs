@@ -4,7 +4,9 @@
 //! request slot, beside the call's `Remote` cell; and the UI's
 //! sends, once payloads have their working size, allocate and free nothing;
 //! nor do 1,000 calls of plain data, their starts and the frames that apply
-//! their pooled replies (K1r).
+//! their pooled replies, nor 1,000 calls whose values are heap strings (each
+//! value it replaces goes back to the worker in the pooled reply); a start
+//! after a heap failure frees it once, its stated cost (K1r).
 //! Counted by `kui-counters`' allocator for the measuring thread (other
 //! threads do not reach its counts), allocations and frees both.
 //!
@@ -21,7 +23,7 @@ use kui_core::inbox::{Inbox, Never};
 use kui_core::phase::{Config, Untracked};
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_tokio::outbox::{self, Rejected};
-use kui_tokio::{Call, Remote, Scope, Sender, Serve};
+use kui_tokio::{Call, Failure, Remote, Scope, Sender, Serve};
 
 #[global_allocator]
 static ALLOC: Counting = Counting::untagged();
@@ -327,4 +329,113 @@ fn a_thousand_calls_after_warm_up_allocate_and_free_nothing() {
         (0, 0),
         "1,000 calls allocated or freed on the UI thread"
     );
+}
+
+kui_core::state! {
+    /// A quote whose value and error are heap strings.
+    struct Text {
+        text: Local<Remote<String, String>>,
+        call: Untracked<Call<u64, String, String>>,
+        scope: Untracked<Scope>,
+    }
+}
+
+/// 1,000 calls after 64 warm-up calls, whose server answers each `n` with a
+/// heap string, failing every `fail_every`-th (0: never): the allocations
+/// and frees on the UI thread, the starts and every frame until each reply
+/// is applied, and the remote the last call left.
+fn heap_calls(fail_every: u64) -> ((u64, u64), Remote<String, String>) {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("a runtime");
+    let mut harness = Harness::with_config(Env::PANEL, Config::default(), ());
+    let st = harness.edit(|lease| {
+        let (call, replies, server) = kui_tokio::call(lease.changes());
+        let mut scope = Scope::new(runtime.handle());
+        scope
+            .spawn(move |cancel| {
+                server.serve(cancel, Serve::default(), move |n: u64| async move {
+                    let text = format!("{n}: a payload well past any inline size");
+                    if fail_every != 0 && n.is_multiple_of(fail_every) {
+                        Err(text)
+                    } else {
+                        Ok(text)
+                    }
+                })
+            })
+            .expect("an open scope");
+        let st = lease.insert_state(|cx| Text {
+            text: cx.local(Remote::Idle),
+            call: Untracked::new(call),
+            scope: Untracked::new(scope),
+        });
+        lease.own_inbox(replies, st, |s: &mut Text, marks, reply| {
+            reply.apply(&mut s.text, marks);
+        });
+        st
+    });
+    let remote = |harness: &mut Harness| {
+        let lease = harness.core_mut().lease();
+        lease.state(st).expect("the state").text.get(&lease).clone()
+    };
+    let call = |harness: &mut Harness, n: u64| {
+        let before = Snapshot::now();
+        harness.edit(|lease| {
+            lease.update(st, |s, marks| {
+                s.call
+                    .get_mut()
+                    .start_with(&mut s.text, marks, |req| *req = n)
+                    .expect("the server is up");
+            });
+        });
+        let mut counts = Snapshot::now().since(before);
+        let until = std::time::Instant::now() + Duration::from_secs(2);
+        // The probe's clone is outside the counted regions.
+        while remote(harness).is_pending() {
+            assert!(std::time::Instant::now() < until, "call {n} never settled");
+            counts.add(harness.step().allocs);
+            std::thread::yield_now();
+        }
+        counts
+    };
+    for n in 1..=64 {
+        call(&mut harness, n);
+    }
+    let mut total = Snapshot::default();
+    for n in 65..65 + 1_000 {
+        total.add(call(&mut harness, n));
+    }
+    ((total.allocs(), total.deallocs()), remote(&mut harness))
+}
+
+/// The pooled reply with heap values (R3, N8.2): each value a reply
+/// replaces goes back to the worker, so 1,000 calls allocate and free
+/// nothing on the UI thread.
+#[test]
+fn a_thousand_calls_with_heap_values_allocate_and_free_nothing() {
+    let (counts, last) = heap_calls(0);
+    assert_eq!(
+        last.value().map(String::as_str),
+        Some("1064: a payload well past any inline size")
+    );
+    assert_eq!(
+        counts,
+        (0, 0),
+        "1,000 calls allocated or freed on the UI thread"
+    );
+}
+
+/// The stated cost (R13.8): a start after a failure frees the failure's
+/// heap error on the UI thread (`Remote::begin`), once per retry, and
+/// allocates nothing.
+#[test]
+fn a_start_after_a_heap_failure_frees_it_once() {
+    let (counts, last) = heap_calls(1);
+    assert!(
+        matches!(last.error(), Some(Failure::App(e)) if e.starts_with("1064:")),
+        "{last:?}"
+    );
+    assert_eq!(counts, (0, 1_000), "one free per start after a failure");
 }

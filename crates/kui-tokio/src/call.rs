@@ -28,9 +28,12 @@
 //!   A start racing that close either fails with `Closed` or is answered
 //!   `Lost`.
 //!
-//! **Secrets.** The server moves a request's body out of the slot, so no
-//! copy stays in it; an unread body that a newer start replaces drops on the
-//! UI thread. Zeroizing a body is the app's (a `Zeroizing<String>`).
+//! **Secrets.** The server moves each body it reads out of the slot, so no
+//! copy stays in it. A body it never read (superseded, or cancelled while
+//! unread) stays in the UI's end of the slot until the start after next
+//! (after a cancel, the next start) overwrites it, or the call drops: on
+//! the UI thread either way. Zeroizing a body is the app's (a
+//! `Zeroizing<String>`).
 //!
 //! **One window.** A call is bound to one window's [`Changes`] and its reply
 //! inbox.
@@ -114,8 +117,9 @@ impl<T, E> Merge<Reply<T, E>> for Newer {
     const FOLDS: bool = true;
 
     fn fold(self, tail: &mut Reply<T, E>, new: &mut Reply<T, E>) -> bool {
-        // Strictly newer: the server clears its in-flight stamp before a real
-        // reply, so its drop's `Lost` never replaces an answer.
+        // Strictly newer: a `Lost` for a request already answered (the
+        // server's drop after a panic in the answer's fill) never replaces
+        // the answer.
         if new.req > tail.req {
             std::mem::swap(tail, new);
         }
@@ -147,11 +151,17 @@ impl std::error::Error for Refused {}
 /// The UI's end of a call: no `async` method, no lock, no wait. Keep it in
 /// the state beside its remote (`Untracked<Call<..>>`).
 ///
+/// **One call, one remote.** Pass the same remote to every start and
+/// cancel: the busy check reads the remote it is given, and a cancel's
+/// marker replaces whatever request is unread, so a second remote on one
+/// call could wait for ever.
+///
 /// A start costs the slot's fill, one compare-and-swap of its index word,
 /// and one read-modify-write of the server's waker word (with a tokio wake
 /// when the server is parked), plus one edit of the remote. No allocation
 /// for a plain-data body; a body that holds heap buffers allocates them
-/// each request, since the server moves it out.
+/// each request, since the server moves it out. A start after a failure
+/// frees the failure on the UI thread ([`Remote::begin`]), once per retry.
 pub struct Call<Req, T, E> {
     slot: Newest<Request<Req>>,
     stamped: u64,
@@ -246,8 +256,8 @@ impl<Req, T, E> Call<Req, T, E> {
     }
 
     /// [`Self::start`], the body filled in place: `fill` gets a body the
-    /// server left (buffers intact), or one never read, or `Req::default()`,
-    /// and sets every field it uses.
+    /// server never read (its buffers intact), else `Req::default()` (the
+    /// server moves out every body it reads), and sets every field it uses.
     ///
     /// # Errors
     ///
@@ -412,6 +422,9 @@ impl<Req: Send, T: Send, E: Send> Server<Req, T, E> {
                             match self.requests.poll_changed(cx) {
                                 Poll::Ready(Some(request)) => {
                                     if let Some(body) = request.body.take() {
+                                        // In flight from the take: nothing
+                                        // can drop between them.
+                                        self.in_flight = Some(request.req);
                                         return Poll::Ready(Some((request.req, body)));
                                     }
                                 }
@@ -422,7 +435,6 @@ impl<Req: Send, T: Send, E: Send> Server<Req, T, E> {
                     })
                     .await;
                     let Some(taken) = taken else { return };
-                    self.in_flight = Some(taken.0);
                     taken
                 }
             };
@@ -435,6 +447,10 @@ impl<Req: Send, T: Send, E: Send> Server<Req, T, E> {
                     // `None` (the call dropped) leaves the run to finish.
                     if let Poll::Ready(Some(request)) = self.requests.poll_changed(cx) {
                         let taken = request.body.take().map(|body| (request.req, body));
+                        // In flight from the take, before the superseded
+                        // run drops: a panic in that drop answers this one
+                        // `Lost`, the request the remote waits for.
+                        self.in_flight = taken.as_ref().map(|&(req, _)| req);
                         return Poll::Ready(Run::Superseded(taken));
                     }
                     if let Poll::Ready(result) = work.as_mut().poll(cx) {
@@ -452,15 +468,14 @@ impl<Req: Send, T: Send, E: Send> Server<Req, T, E> {
             };
             match run {
                 Run::Done(result) => {
-                    // Cleared first: the drop's `Lost` must never follow an
-                    // answer to the same request.
-                    self.in_flight = None;
+                    // Cleared after the answer: a panic in its fill (a
+                    // pooled payload's drop) leaves the drop's `Lost` to
+                    // answer, and a `Lost` after an answer to the same
+                    // request folds away (`Newer` keeps strictly newer).
                     self.answer(req, result);
+                    self.in_flight = None;
                 }
-                Run::Superseded(taken) => {
-                    self.in_flight = taken.as_ref().map(|&(req, _)| req);
-                    next = taken;
-                }
+                Run::Superseded(taken) => next = taken,
             }
         }
     }
