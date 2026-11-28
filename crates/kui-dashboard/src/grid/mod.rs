@@ -12,7 +12,8 @@ use crate::kinds;
 use crate::state::DashState;
 use crate::tile::Tiles;
 
-pub use body::{GridBody, TileBody};
+pub use body::GridBody;
+pub(crate) use body::TileBody;
 pub use geom::Geometry;
 
 /// The grid inside a dashboard's page: its props are the state and the

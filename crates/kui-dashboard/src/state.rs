@@ -100,7 +100,8 @@ pub(crate) struct Member {
 /// arrangements were edited, and the geometry the grid last placed at,
 /// for the calls and handlers that work in grid space.
 pub(crate) struct Model {
-    /// Popped from the end: the lowest slot first.
+    /// Popped from the end: the lowest slot first, until a remove pushes
+    /// its slot, which is taken next.
     free: Vec<u16>,
     generations: Box<[u32]>,
     edited: [bool; Breakpoints::MAX],
@@ -254,7 +255,10 @@ impl DashState {
     }
 
     /// Remove the dashboard: every tile's scroll state, then the state
-    /// itself. Returns whether it existed.
+    /// itself. Returns whether it existed. Unmount its [`Dashboard`]
+    /// first: a grid still showing it panics on its next lane run.
+    ///
+    /// [`Dashboard`]: crate::Dashboard
     pub fn destroy(lease: &mut Lease<'_>, st: StateId<Self>) -> bool {
         let Some(state) = lease.state(st) else {
             return false;
@@ -338,8 +342,8 @@ impl DashState {
         state.extent.get(lease)[state.active(lease)]
     }
 
-    /// The geometry the grid last placed at (`None` before its first
-    /// Place).
+    /// The geometry the grid last placed this state at (`None` before
+    /// its first Place).
     #[must_use]
     pub fn geometry(lease: &Lease<'_>, st: StateId<Self>) -> Option<Geometry> {
         Self::of(lease, st).model.get(lease).geometry

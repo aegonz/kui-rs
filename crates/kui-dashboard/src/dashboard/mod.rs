@@ -19,7 +19,9 @@ use crate::tile::Tiles;
 ///
 /// It fills the space it is given, tight at its finite maximum, so a
 /// sparse dashboard still takes the pointer and the wheel below its last
-/// tile. Each dashboard owns its `state` and its `page`.
+/// tile. Give it a bounded box: on an unbounded axis (in a column or
+/// another scroll) it takes its minimum, usually 0. Each dashboard owns
+/// its `state` and its `page`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Dashboard<A> {
     /// Where the tiles are.

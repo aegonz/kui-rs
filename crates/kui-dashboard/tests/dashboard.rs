@@ -1,24 +1,26 @@
 //! The dashboard end to end, headless: tiles on whole pixels at each
 //! scale, the visits of an add and a remove, capacity and the refusals, a
+//! full state over four breakpoints, a destroyed state's scroll states, a
 //! settled dashboard's idle frame, a sparse dashboard that fills its
 //! window, viewports too small for the grid, a dry query above it, a
-//! breakpoint switch, and a 24-tile dashboard whose page scrolls with no
-//! dashboard work and no allocation.
+//! breakpoint switch, a dashboard shown with another state, and a 24-tile
+//! dashboard whose page scrolls with no dashboard work and no allocation.
 
 use std::time::Instant;
 
+use kui_core::cells::Local;
 use kui_core::input::{Input, Pending, Point, Stamp, WheelPhase};
 use kui_core::layout::{Constraints, Size};
 use kui_core::node::NodeId;
 use kui_core::phase::{
-    BUILD, Body, BuildCx, Config, MEASURE, MeasureCx, PAINT, PLACE, PROPS, Phases, Rd, StateId,
-    lane,
+    BUILD, Body, BuildCx, Config, Lease, MEASURE, MeasureCx, PAINT, PLACE, PROPS, Phases, Rd,
+    StateId, lane,
 };
 use kui_core::visits::Visits;
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_dashboard::{
-    DashError, DashState, Dashboard, DashboardBody, Geometry, GridBody, GridSpec, Overflow, Rect,
-    Sizing, TileId, TileKind, Tiles,
+    Breakpoint, Breakpoints, DashError, DashState, Dashboard, DashboardBody, Geometry, GridBody,
+    GridSpec, Overflow, Rect, Sizing, TileId, TileKind, Tiles,
 };
 use kui_records::{DeltaCapacity, FrameDelta};
 use kui_widgets::probe::THEME;
@@ -63,8 +65,34 @@ impl Component for Screen {
     }
 }
 
-/// A root that asks its dashboard's size at half its width, dry, before
-/// it lays the dashboard out in the whole window.
+kui_core::state! {
+    /// Which state a [`Switcher`] shows.
+    pub struct Which {
+        pub at: Local<StateId<DashState>>,
+    }
+}
+
+/// A screen showing one dashboard, with the state `which` names.
+#[derive(PartialEq)]
+struct Switcher {
+    which: StateId<Which>,
+    page: StateId<ScrollState>,
+}
+
+impl Component for Switcher {
+    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        let state = *rd.local(&rd.state(self.which).at);
+        ui.add(Dashboard {
+            state,
+            page: self.page,
+            tiles: Desk,
+        });
+    }
+}
+
+/// A root that lays its dashboard out in the whole window, then asks its
+/// size at half its width, dry: a grid that kept what that query measured
+/// would place its tiles by it.
 struct Probe(Dashboard<Desk>, Look);
 
 impl Body for Probe {
@@ -76,8 +104,8 @@ impl Body for Probe {
         let c = cx.constraints();
         if let Some(dashboard) = cx.first_child() {
             let half = Size::new(c.max.width / 2.0, c.max.height);
-            let _ = cx.size_of(dashboard, Constraints::loose(half));
             cx.measure(dashboard, c);
+            let _ = cx.size_of(dashboard, Constraints::loose(half));
         }
         c.max
     }
@@ -128,17 +156,29 @@ struct Window {
 
 impl Window {
     fn new(width: u32, height: u32, scale: f32, capacity: u16) -> Self {
-        Self::open(width, height, scale, capacity, |dashboard, themes| {
-            themes.root(Screen(dashboard))
-        })
+        Self::with_spec(width, height, scale, GridSpec::DEFAULT, capacity)
     }
 
+    fn with_spec(width: u32, height: u32, scale: f32, spec: GridSpec, capacity: u16) -> Self {
+        Self::open(
+            width,
+            height,
+            scale,
+            spec,
+            capacity,
+            |dashboard, themes, _| themes.root(Screen(dashboard)),
+        )
+    }
+
+    /// A window whose root `root` makes from the dashboard, the themes
+    /// and a lease for any state it needs.
     fn open<B: Body>(
         width: u32,
         height: u32,
         scale: f32,
+        spec: GridSpec,
         capacity: u16,
-        root: impl FnOnce(Dashboard<Desk>, Themes) -> B,
+        root: impl FnOnce(Dashboard<Desk>, Themes, &mut Lease<'_>) -> B,
     ) -> Self {
         let config = Config {
             nodes: 1_024,
@@ -147,14 +187,16 @@ impl Window {
         };
         let mut unrooted = Phases::unrooted(config, || {}, |_| {});
         unrooted.set_viewport(px(width, scale), px(height, scale), scale);
-        let (themes, state, page) = {
+        let (body, state, page) = {
             let mut lease = unrooted.lease();
             let themes = THEME.install(&mut lease);
-            let state = DashState::with_capacity(&mut lease, GridSpec::DEFAULT, capacity);
-            (themes, state, lease.insert_state(ScrollState::new))
+            let state = DashState::with_capacity(&mut lease, spec, capacity);
+            let page = lease.insert_state(ScrollState::new);
+            let tiles = Desk;
+            let dashboard = Dashboard { state, page, tiles };
+            (root(dashboard, themes, &mut lease), state, page)
         };
-        let tiles = Desk;
-        let phases = unrooted.root(root(Dashboard { state, page, tiles }, themes));
+        let phases = unrooted.root(body);
         Self {
             phases,
             delta: FrameDelta::with_capacity(CAP),
@@ -192,7 +234,11 @@ impl Window {
     }
 
     fn geometry(&mut self) -> Geometry {
-        DashState::geometry(&self.phases.lease(), self.state).expect("placed")
+        self.geometry_of(self.state).expect("placed")
+    }
+
+    fn geometry_of(&mut self, st: StateId<DashState>) -> Option<Geometry> {
+        DashState::geometry(&self.phases.lease(), st)
     }
 
     /// The tiles' nodes, in draw order.
@@ -226,25 +272,27 @@ impl Window {
     }
 }
 
-/// Five cards at 1000 points, scale 1 and 2: each sits on its cells, by
-/// the geometry's whole pixels, and the grid is as tall as its rows.
+/// Five cards at 1000 points at scales 1, 1.5 and 2, and at an odd width
+/// at 1.25: each sits on its cells, by the geometry's whole pixels, and
+/// the grid is as tall as its rows.
 #[test]
 fn tiles_sit_on_their_cells_in_whole_pixels() {
-    for scale in [1.0, 2.0] {
-        let mut window = Window::new(1_000, 600, scale, 16);
+    for (width, scale) in [(1_000, 1.0), (1_000, 1.5), (1_000, 2.0), (997, 1.25)] {
+        let mut window = Window::new(width, 600, scale, 16);
         for n in 1..=5 {
             window.add(n, CARD).expect("room");
         }
         window.frame();
         let geometry = window.geometry();
-        assert_eq!(geometry, Geometry::new(&GridSpec::DEFAULT, 1_000.0, scale));
+        let points = px(width, scale) as f32 / scale;
+        assert_eq!(geometry, Geometry::new(&GridSpec::DEFAULT, points, scale));
         let cells = [(0, 0), (3, 0), (6, 0), (9, 0), (0, 2)];
         let want: Vec<[i32; 4]> = cells
             .iter()
             .map(|&(x, y)| geometry.rect_px(Rect::new(x, y, 3, 2)))
             .collect();
-        assert_eq!(window.tile_px(), want, "at scale {scale}");
-        if scale == 1.0 {
+        assert_eq!(window.tile_px(), want, "{width} points at scale {scale}");
+        if (width, scale) == (1_000, 1.0) {
             assert_eq!(want[1], [12 + 3 * 82, 8, 3 * 74 + 2 * 8, 2 * 64 + 8]);
         }
         let grid = nodes_of::<GridBody<Desk>>(&window.phases)[0];
@@ -371,6 +419,83 @@ fn an_add_past_the_capacity_is_refused() {
     assert!(!DashState::destroy(&mut lease, state));
 }
 
+/// Destroying a dashboard's state removes its tiles' scroll states with
+/// it.
+#[test]
+fn a_destroyed_state_takes_its_tiles_scroll_states() {
+    let mut window = Window::new(1_000, 600, 1.0, 16);
+    let mut lease = window.phases.lease();
+    let st = DashState::with_capacity(&mut lease, GridSpec::DEFAULT, 4);
+    DashState::add(&mut lease, st, &Desk, id(1), LIST, None).expect("room");
+    DashState::add(&mut lease, st, &Desk, id(2), CARD, None).expect("room");
+    let scroll = DashState::scroll_state(&lease, st, id(1)).expect("a scrolling kind's state");
+    assert!(lease.state(scroll).is_some());
+    assert!(DashState::destroy(&mut lease, st));
+    assert!(lease.state(scroll).is_none(), "gone with its dashboard");
+}
+
+/// A full state over four breakpoints: 256 cards, a third of them removed
+/// and others added in their slots, sit on their own cells at every
+/// breakpoint, none over another and each inside the columns.
+#[test]
+fn a_full_state_keeps_each_breakpoints_arrangement() {
+    const FOUR: GridSpec = GridSpec {
+        breakpoints: Breakpoints::new(&[
+            Breakpoint {
+                cols: 12,
+                min_col: 64,
+            },
+            Breakpoint {
+                cols: 8,
+                min_col: 64,
+            },
+            Breakpoint {
+                cols: 6,
+                min_col: 64,
+            },
+            Breakpoint {
+                cols: 4,
+                min_col: 64,
+            },
+        ]),
+        ..GridSpec::DEFAULT
+    };
+    let mut window = Window::with_spec(1_000, 600, 1.0, FOUR, 256);
+    for n in 1..=256 {
+        window.add(n, CARD).expect("room");
+    }
+    assert_eq!(window.add(257, CARD), Err(DashError::Full));
+    for n in (1..=256).step_by(3) {
+        window.remove(n).expect("there");
+    }
+    for n in (1..=256).step_by(3) {
+        window.add(1_000 + n, CARD).expect("a free slot");
+    }
+    let overlap =
+        |a: Rect, b: Rect| a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+    for (breakpoint, width) in [(0, 1_000), (1, 700), (2, 500), (3, 300)] {
+        window.viewport(width, 600, 1.0);
+        window.frame();
+        let geometry = window.geometry();
+        assert_eq!(usize::from(geometry.breakpoint), breakpoint, "at {width}");
+        let lease = window.phases.lease();
+        let rects: Vec<Rect> = DashState::tiles(&lease, window.state)
+            .map(|(tile, _)| {
+                DashState::rect_at(&lease, window.state, tile, breakpoint).expect("there")
+            })
+            .collect();
+        assert_eq!(rects.len(), 256);
+        for (i, &a) in rects.iter().enumerate() {
+            assert!(a.x + a.w <= geometry.cols, "{a:?} at {width}");
+            for &b in &rects[i + 1..] {
+                assert!(!overlap(a, b), "{a:?} and {b:?} at {width}");
+            }
+        }
+        let want: Vec<[i32; 4]> = rects.iter().map(|&rect| geometry.rect_px(rect)).collect();
+        assert_eq!(window.tile_px(), want, "on their cells at {width}");
+    }
+}
+
 /// Each refusal changes nothing.
 #[test]
 fn a_bad_add_is_refused_and_changes_nothing() {
@@ -458,9 +583,14 @@ fn viewports_too_small_for_the_grid_do_not_panic() {
 #[test]
 fn a_dry_query_above_the_dashboard_leaves_the_grid() {
     let mut plain = Window::new(1_000, 600, 1.0, 16);
-    let mut probed = Window::open(1_000, 600, 1.0, 16, |dashboard, themes| {
-        Probe(dashboard, themes.look())
-    });
+    let mut probed = Window::open(
+        1_000,
+        600,
+        1.0,
+        GridSpec::DEFAULT,
+        16,
+        |dashboard, themes, _| Probe(dashboard, themes.look()),
+    );
     for window in [&mut plain, &mut probed] {
         for (n, kind) in [(1, CARD), (2, PANEL), (3, CARD), (4, LIST)] {
             window.add(n, kind).expect("room");
@@ -512,8 +642,66 @@ fn a_breakpoint_switch_builds_nothing_and_moves_no_cell() {
     assert_eq!(window.geometry().breakpoint, 0);
 }
 
+/// A dashboard shown with another state publishes its geometry to that
+/// state, even an equal one; the first keeps the geometry it was last
+/// placed at, and gets the one it is shown at when it is shown again.
+#[test]
+fn a_dashboard_shown_with_another_state_publishes_to_it() {
+    let mut made = None;
+    let mut window = Window::open(
+        1_000,
+        600,
+        1.0,
+        GridSpec::DEFAULT,
+        16,
+        |dashboard, themes, lease| {
+            let other = DashState::with_capacity(lease, GridSpec::DEFAULT, 16);
+            let which = lease.insert_state(|cx| Which {
+                at: cx.local(dashboard.state),
+            });
+            made = Some((other, which));
+            themes.root(Switcher {
+                which,
+                page: dashboard.page,
+            })
+        },
+    );
+    let (first, (other, which)) = (window.state, made.expect("made"));
+    for st in [first, other] {
+        let mut lease = window.phases.lease();
+        for n in 1..=3 {
+            DashState::add(&mut lease, st, &Desk, id(n), CARD, None).expect("room");
+        }
+    }
+    let show = |window: &mut Window, st| {
+        let mut lease = window.phases.lease();
+        lease.update(which, |which, marks| which.at.set(marks, st));
+    };
+    window.frame();
+    let wide = Geometry::new(&GridSpec::DEFAULT, 1_000.0, 1.0);
+    assert_eq!(window.geometry_of(first), Some(wide));
+    assert_eq!(window.geometry_of(other), None, "not placed yet");
+    show(&mut window, other);
+    window.frame();
+    assert_eq!(window.geometry_of(other), Some(wide), "the state shown");
+    window.viewport(700, 600, 1.0);
+    window.frame();
+    let narrow = Geometry::new(&GridSpec::DEFAULT, 700.0, 1.0);
+    assert_eq!(window.geometry_of(other), Some(narrow));
+    assert_eq!(window.geometry_of(first), Some(wide), "where it was placed");
+    show(&mut window, first);
+    window.frame();
+    assert_eq!(window.geometry_of(first), Some(narrow), "where it is shown");
+    let lease = window.phases.lease();
+    let want: Vec<[i32; 4]> = (1..=3)
+        .map(|n| narrow.rect_px(DashState::rect(&lease, first, id(n)).expect("there")))
+        .collect();
+    assert_eq!(window.tile_px(), want, "its cells at the breakpoint shown");
+}
+
 /// The lane's done bar: a 24-tile static dashboard's page scrolls with no
-/// dashboard work (only the page's port and bar Props) and no allocation.
+/// dashboard work (only the page's port and bar Props) and no allocation,
+/// over 16 frames, with the counter's control first.
 #[test]
 fn a_24_tile_dashboard_scrolls_with_no_dashboard_work() {
     let mut window = Window::new(1_000, 600, 2.0, 64);
@@ -529,20 +717,35 @@ fn a_24_tile_dashboard_scrolls_with_no_dashboard_work() {
     window.phases.dispatch(&mut window.pending, Instant::now());
     window.frame();
     for _ in 0..4 {
-        window.wheel(-20.0);
+        window.wheel(-10.0);
     }
+    // The count's control: a box made here is counted.
+    let (planted, boxed) = allocations(|| std::hint::black_box(Box::new(7_u64)));
+    drop(boxed);
+    assert_eq!(planted, 1, "the counter counts this thread");
     let before = ScrollState::get_offset(&window.phases.lease(), window.page);
-    let (allocs, step) = allocations(|| window.wheel(-20.0));
+    let mut sum = [0; 5];
+    let mut work = (0, 0);
+    let (allocs, ()) = allocations(|| {
+        for _ in 0..16 {
+            let step = window.wheel(-10.0);
+            for (total, n) in sum.iter_mut().zip(lanes(step)) {
+                *total += n;
+            }
+            work.0 += step.layout_hits();
+            work.1 += step.placements();
+        }
+    });
     let after = ScrollState::get_offset(&window.phases.lease(), window.page);
-    assert_eq!(after[1], before[1] + 20.0, "the page scrolled");
+    assert_eq!(after[1], before[1] + 160.0, "the page scrolled");
     assert_eq!(
-        lanes(step),
-        [0, 0, 0, 0, 2],
-        "the page's port and bar Props alone: {step:?}"
+        sum,
+        [0, 0, 0, 0, 32],
+        "the page's port and bar Props alone, each frame"
     );
-    assert_eq!((step.layout_hits(), step.placements()), (0, 0));
-    assert_eq!(allocs, 0, "a scrolling frame allocates nothing");
-    // The control: a scroll past the end changes nothing at all.
+    assert_eq!(work, (0, 0), "no layout");
+    assert_eq!(allocs, 0, "16 scrolling frames allocate nothing");
+    // The lanes' control: a scroll past the end changes nothing at all.
     for _ in 0..40 {
         window.wheel(-20.0);
     }

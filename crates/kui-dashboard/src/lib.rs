@@ -77,7 +77,7 @@ pub(crate) mod kinds {
 }
 
 pub use dashboard::{Dashboard, DashboardBody};
-pub use grid::{Geometry, GridBody, TileBody};
+pub use grid::{Geometry, GridBody};
 pub use spec::{Breakpoint, Breakpoints, Compact, GridSpec};
 pub use state::{DEFAULT_CAPACITY, DashError, DashState, Gesture, MAX_CAPACITY, VisibleToken};
 pub use tile::{Overflow, Rect, Sizing, TileId, TileKind, Tiles};
