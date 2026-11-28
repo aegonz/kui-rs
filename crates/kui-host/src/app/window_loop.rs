@@ -91,7 +91,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use kui_frame::link_thread::LinkControl;
-use kui_frame::timings::{FrameOutcome, FrameStage, FrameTimings, instant_from_stamp_ns, stamp_ns};
+use kui_frame::timings::{
+    FrameOutcome, FrameStage, FrameTimings, PaceSample, instant_from_stamp_ns, stamp_ns,
+};
 pub use kui_frame::timings::{FullRenderReason, RenderOutcome};
 use kui_frame::{
     ActivityState, Clock, ControlFlow, Decision, FrameDemand, FrameScheduler, GpuTerm, JoinedCosts,
@@ -660,6 +662,13 @@ where
         &self.presenter
     }
 
+    /// The surface, to change between iterations (a fake one's knobs, on a
+    /// loop driven by hand).
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) const fn presenter_mut(&mut self) -> &mut P {
+        &mut self.presenter
+    }
+
     /// Run the loop on `thread`, a frame thread of its own at
     /// user-interactive QoS.
     pub fn spawn(
@@ -1104,6 +1113,10 @@ where
         self.next_frame_id += 1;
         let mut info = produce.info;
         let mut record = FrameTimings::new(frame_id);
+        if pace.is_some() {
+            // Read when the pacer reads its presented time (F-451).
+            record.pace = PaceSample::Unread;
+        }
         record.set_stamp(FrameStage::ProduceStart, now);
         record.set_link(info.begin, info.target, info.native_period);
         record.slot_index = info.slot.0;
@@ -1329,17 +1342,24 @@ where
                 return;
             };
             core.presented(frame_id, reading.at);
-            if paced {
+            let read = if paced {
                 let read = pacer.on_reading(frame_id, reading.at.map(stamp_ns));
                 core.paced(Some(frame_id), pacer, read);
-            }
+                read
+            } else {
+                None
+            };
+            #[cfg(not(feature = "metrics"))]
+            let _ = read;
             #[cfg(feature = "metrics")]
             if let Some(timings) = timings {
                 use kui_frame::timings::DrawableReading;
                 let drawable = reading.at.map_or(DrawableReading::Missing, |at| {
                     DrawableReading::Presented(stamp_ns(at))
                 });
-                if let Some(record) = timings.ring().amend_presented(frame_id, drawable) {
+                // The pacer's reading, under the same lock (F-451).
+                let pace = read.as_ref().map(PaceSample::read);
+                if let Some(record) = timings.ring().amend_presented(frame_id, drawable, pace) {
                     timings.note_presented_glass(&record);
                 }
             }
@@ -3347,6 +3367,61 @@ mod tests {
         timings.ring().latest(8, &mut records);
         let ids: Vec<u64> = records.iter().map(|record| record.frame_id).collect();
         assert_eq!(ids, [1, 2, 3]);
+    }
+
+    /// With `metrics`, a paced frame's record carries the pacer's reading
+    /// (F-451): the first frame, planned before the grid had an anchor, is
+    /// unread; a frame the pacer moved after its build (rule 7) reads late
+    /// against its moved target.
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn a_paced_frames_record_carries_the_pacers_reading_of_it() {
+        use kui_frame::timings::PresentedSource;
+
+        use crate::metrics::window_timings::WindowTimings;
+        use crate::window::WindowId;
+
+        let timings = Arc::new(WindowTimings::new(WindowId::next(), PERIOD, 16));
+        let mut rig = Rig::with(false, Some(DELL), |window_loop| {
+            window_loop.with_timings(Arc::clone(&timings))
+        });
+        rig.settle();
+        let first = rig.window_loop.core().last_pace().expect("a paced frame");
+        rig.reading(1, at(first.target_ns));
+        let before = rig.paced_frame(1.0);
+        let t = DELL.period_ns;
+        rig.reading(2, at(before.target_ns + t));
+        rig.window_loop.presenter.slow_acquires = 1;
+        let moved = rig.paced_frame(2.0);
+        assert_eq!(rig.window_loop.core().replanned(), 1, "moved");
+        rig.reading(3, at(moved.target_ns + t));
+        rig.paced_frame(3.0);
+        let mut records = Vec::new();
+        timings.ring().latest(8, &mut records);
+        let pace = |frame_id| {
+            let record = records
+                .iter()
+                .find(|record| record.frame_id == frame_id)
+                .expect("committed");
+            assert_eq!(
+                record.presented_source,
+                PresentedSource::DrawablePresentedTime,
+                "frame {frame_id}"
+            );
+            record.pace
+        };
+        assert_eq!(pace(1), PaceSample::Unread, "planned off the grid");
+        assert_eq!(pace(2), PaceSample::Read { late: 1, floor: 1 });
+        assert_eq!(
+            pace(3),
+            PaceSample::Read { late: 1, floor: 1 },
+            "late against its moved target, 3 refreshes after its build's"
+        );
+        assert_eq!(
+            records.last().map(|record| record.pace),
+            Some(PaceSample::Unread),
+            "frame 4 is not read yet"
+        );
     }
 
     /// With `metrics`, GPU completion timings reported by a later present

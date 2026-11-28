@@ -33,11 +33,16 @@
 //!   and `gpu_ns` is Metal's `FrameTimings::gpu_cost_ns`) is at most one native
 //!   display period (`native_period_ns`), and every switch hits its initial
 //!   planned refresh with zero pacer replans: `!replanned`, and it reaches
-//!   the glass no more whole refreshes after `initial_link_target` than the
-//!   floor, the fewest over the measured switches ([`floor`]; a paced frame
-//!   lands floor·T after its target, F-449). Full `ProduceStart ->
-//!   PresentCalled` (which includes acquire wait and pacer hold) and
-//!   `req->glass` (`presented_ns - req_ns`) are printed as diagnostic context.
+//!   the glass no more whole refreshes after `initial_link_target` than its
+//!   record's floor, the pacer's after its reading of the switch
+//!   (`FrameTimings::pace`, F-451; a paced frame lands floor·T after its
+//!   target, F-449), or 0 for an unpaced switch. A step to a deeper path
+//!   reads late until the pacer's floor follows it: the switches come after
+//!   idle, where the pacer drops a pending rise check, so that can take
+//!   until the shallower readings leave its floor's second. Full
+//!   `ProduceStart -> PresentCalled` (which includes acquire wait and pacer
+//!   hold) and `req->glass` (`presented_ns - req_ns`) are printed as
+//!   diagnostic context.
 //! - **Idle draws nothing:** across every inter-switch idle gap and the 2 s
 //!   idle tail after the final switch, `0` frames are built and `0` frames
 //!   are presented.
@@ -69,8 +74,9 @@
 //!   e.g. the window became occluded) or a presented switch has no ring record;
 //! - any *presented* measured switch lacks exact drawable timing
 //!   (`outcome != Submitted`, `initial_link_target == 0`, `link_target == 0`,
-//!   or `presented_source != DrawablePresentedTime`) or Metal GPU timing
-//!   (`gpu_ns.is_none()`);
+//!   or `presented_source != DrawablePresentedTime`), Metal GPU timing
+//!   (`gpu_ns.is_none()`), or, paced, the pacer's reading
+//!   (`PaceSample::Unread`: not judged);
 //! - any measured switch's aligned request woke more than a quarter native
 //!   period late (`req_late_ns > native_period_ns / 4`);
 //! - fewer than 40 measured switches completed.
@@ -99,7 +105,7 @@ mod showcase;
 use board::KEYS;
 use kui_counters::alloc::Counting;
 use kui_frame::refreshes_after_target;
-use kui_frame::timings::{FrameOutcome, PresentedSource};
+use kui_frame::timings::{FrameOutcome, PaceSample, PresentedSource};
 
 #[global_allocator]
 static ALLOC: Counting = Counting::tagged(kui_render::regions::current_index);
@@ -166,6 +172,8 @@ struct SwitchSample {
     presented_source: PresentedSource,
     outcome: FrameOutcome,
     native_period_ns: u64,
+    /// The pacer's reading of the switch frame (F-451).
+    pace: PaceSample,
     replanned: bool,
     paint_visits: u64,
     other_visits: u64,
@@ -203,24 +211,31 @@ fn depth(s: &SwitchSample) -> Option<i64> {
     refreshes_after_target(s.presented_ns, s.initial_link_target, s.native_period_ns)
 }
 
-/// The floor the switches are judged against (F-449): the lowest [`depth`]
-/// over the presented switches. A paced frame reaches the glass floor·T
-/// after its target (floor 2 on the 120 Hz panel), and the pacer counts a
-/// frame late only past its floor (`kui_frame::pacing`, rule 4), as
-/// `f165_read` reads it. Taken over the whole run, as the judge reads after
-/// it: the pacer had read the warm-up switches before the first measured
-/// one, so that one's own depth does not set it.
-fn floor(samples: &[SwitchSample]) -> Option<i64> {
-    samples.iter().filter_map(depth).min()
+/// The floors the presented switches were judged against (F-451): the
+/// newest, and how often it changed between them. A paced frame reaches the
+/// glass floor·T after its target (floor 2 on the 120 Hz panel), and the
+/// pacer counts a frame late only past its floor (`kui_frame::pacing`, rule
+/// 4), as `f165_read` reads it.
+fn floors(samples: &[SwitchSample]) -> (Option<i8>, usize) {
+    let mut judged = samples
+        .iter()
+        .filter(|s| s.presented)
+        .filter_map(|s| s.pace.judge_floor());
+    let first = judged.next();
+    judged.fold((first, 0), |(last, changes), floor| {
+        (Some(floor), changes + usize::from(last != Some(floor)))
+    })
 }
 
 /// Whether switch `s` missed its initial planned refresh: replanned, or
-/// reaching the glass more whole refreshes after it than `floor`.
-fn missed(s: &SwitchSample, floor: Option<i64>) -> bool {
+/// reaching the glass more whole refreshes after it than its record's
+/// floor. A switch the pacer did not read is not judged here
+/// ([`check_valid`] refuses the run).
+fn missed(s: &SwitchSample) -> bool {
     s.replanned
         || depth(s)
-            .zip(floor)
-            .is_some_and(|(depth, floor)| depth > floor)
+            .zip(s.pace.judge_floor())
+            .is_some_and(|(depth, floor)| depth > i64::from(floor))
 }
 
 /// Complete run outcome judged against the pre-registered bars.
@@ -339,6 +354,17 @@ fn check_valid(outcome: &Outcome) -> bool {
         println!("INVALID: {missing_gpu} presented switches lacked Metal GPU completion timing");
         valid = false;
     }
+    let unread = outcome
+        .samples
+        .iter()
+        .filter(|s| s.presented && s.pace == PaceSample::Unread)
+        .count();
+    if unread > 0 {
+        println!(
+            "INVALID: {unread} presented switches lacked the pacer's reading (not judged, F-451)"
+        );
+        valid = false;
+    }
     valid
 }
 
@@ -363,7 +389,7 @@ fn judge(outcome: &Outcome) -> u8 {
     let mut total_settle_app_allocs = 0_u64;
     let mut total_settle_own_allocs = 0_u64;
     let mut bad_control = 0_usize;
-    let floor = floor(&outcome.samples);
+    let (floor, floor_changes) = floors(&outcome.samples);
 
     for s in &outcome.samples {
         if s.presented {
@@ -380,7 +406,7 @@ fn judge(outcome: &Outcome) -> u8 {
             if s.replanned {
                 replanned_count += 1;
             }
-            if missed(s, floor) {
+            if missed(s) {
                 missed_refreshes += 1;
             }
             if work > period {
@@ -411,8 +437,8 @@ fn judge(outcome: &Outcome) -> u8 {
     println!(
         "bar one-period switch (display {period_ms:.3} ms / {hz:.2} Hz): max work {:.3} ms \
          (ui {:.3} + enc {:.3} + gpu {:.3}), missed refreshes {missed_refreshes} (floor {floor}, \
-         replans {replanned_count}, window total {}), over-period {over_period} [diag: max \
-         build+present {:.3} ms, max req->glass {:.3} ms]: {}",
+         {floor_changes} changes, replans {replanned_count}, window total {}), over-period \
+         {over_period} [diag: max build+present {:.3} ms, max req->glass {:.3} ms]: {}",
         ns_to_ms(max_work_ns),
         ns_to_ms(max_ui_ns),
         ns_to_ms(max_encode_ns),
@@ -519,7 +545,8 @@ mod proof {
 
     use super::board::{Board, SWITCH, board_config};
     use super::{
-        FAIL, INVALID, KEYS, MEASURED, Outcome, PASS, SwitchSample, WARM_UP, judge, ns_to_ms,
+        FAIL, INVALID, KEYS, MEASURED, Outcome, PASS, PaceSample, SwitchSample, WARM_UP, judge,
+        ns_to_ms,
     };
 
     /// Window title, used to locate our own window on the main thread for close.
@@ -877,6 +904,7 @@ mod proof {
                             presented_source: rec.presented_source,
                             outcome: rec.outcome,
                             native_period_ns: rec.native_period_ns,
+                            pace: rec.pace,
                             replanned: slot.replanned.load(Ordering::Relaxed),
                             paint_visits: slot.paint_visits.load(Ordering::Relaxed),
                             other_visits: slot.other_visits.load(Ordering::Relaxed),
@@ -909,6 +937,7 @@ mod proof {
                             presented_source: PresentedSource::None,
                             outcome: FrameOutcome::Pending,
                             native_period_ns,
+                            pace: PaceSample::Unread,
                             replanned: false,
                             paint_visits: slot.paint_visits.load(Ordering::Relaxed),
                             other_visits: slot.other_visits.load(Ordering::Relaxed),
@@ -1362,6 +1391,7 @@ mod tests {
             presented_source: PresentedSource::DrawablePresentedTime,
             outcome: FrameOutcome::Submitted,
             native_period_ns: PERIOD_120HZ,
+            pace: PaceSample::Read { late: 0, floor: 0 },
             replanned: false,
             paint_visits: KEYS as u64,
             other_visits: 0,
@@ -1461,38 +1491,40 @@ mod tests {
         assert_eq!(judge(&moved_target), FAIL);
     }
 
-    /// F-449: a paced frame reaches the glass floor·T after its target, so
-    /// against half a period every switch of a window run missed.
+    /// F-449 / F-451: a paced frame reaches the glass floor·T after its
+    /// target, so against half a period every switch of a window run
+    /// missed. Each switch is judged against its own record's floor, the
+    /// pacer's after its reading.
     #[test]
-    fn switches_at_the_floor_pass_and_one_past_it_or_replanned_misses() {
-        let at_floor_2 = || {
+    fn switches_at_their_floor_pass_and_one_past_it_or_replanned_misses() {
+        let at_depth = |depth: u64, floor: i8| {
             let mut run = passing_outcome();
             for s in &mut run.samples {
-                s.presented_ns = s.initial_link_target + 2 * PERIOD_120HZ;
+                s.presented_ns = s.initial_link_target + depth * PERIOD_120HZ;
+                s.pace = PaceSample::Read {
+                    late: i8::try_from(depth).expect("a few refreshes"),
+                    floor,
+                };
             }
             run
         };
-        let misses = |run: &Outcome| {
-            let floor = floor(&run.samples);
-            run.samples.iter().filter(|s| missed(s, floor)).count()
-        };
-        let on_time = at_floor_2();
-        assert_eq!(floor(&on_time.samples), Some(2));
+        let misses = |run: &Outcome| run.samples.iter().filter(|s| missed(s)).count();
+        let on_time = at_depth(2, 2);
+        assert_eq!(floors(&on_time.samples), (Some(2), 0));
         assert_eq!(misses(&on_time), 0);
         assert_eq!(judge(&on_time), PASS, "on time at floor 2");
 
-        // One switch a refresh past the floor.
-        let mut late = at_floor_2();
-        late.samples[9].presented_ns += PERIOD_120HZ;
-        assert_eq!(misses(&late), 1);
-        assert_eq!(judge(&late), FAIL);
-        // The first one too: the floor is the whole run's.
-        let mut first = at_floor_2();
-        first.samples[0].presented_ns += PERIOD_120HZ;
-        assert_eq!(misses(&first), 1, "the first switch does not set the floor");
+        // One switch a refresh past its floor; the first one too.
+        for index in [9, 0] {
+            let mut late = at_depth(2, 2);
+            late.samples[index].presented_ns += PERIOD_120HZ;
+            assert_eq!(misses(&late), 1, "switch {index}");
+            assert_eq!(judge(&late), FAIL);
+        }
 
-        // A replanned switch that made its moved target, floor·T later.
-        let mut replanned = at_floor_2();
+        // A replanned switch that made its moved target, floor·T later: the
+        // pacer reads it on time against the moved target.
+        let mut replanned = at_depth(2, 2);
         let s = &mut replanned.samples[7];
         s.replanned = true;
         s.link_target = s.initial_link_target + PERIOD_120HZ;
@@ -1500,6 +1532,45 @@ mod tests {
         assert_eq!(depth(s), Some(3));
         assert_eq!(misses(&replanned), 1);
         assert_eq!(judge(&replanned), FAIL);
+
+        // Every switch a refresh deeper than the pacer's floor: all late,
+        // which a floor taken from the switches' own depths could not see.
+        let deep = at_depth(3, 2);
+        assert_eq!(misses(&deep), MEASURED);
+        assert_eq!(judge(&deep), FAIL);
+        // Deep where the pacer's floor is too (a run deep from its start):
+        // on time, the pacer's verdict.
+        assert_eq!(judge(&at_depth(3, 3)), PASS);
+        // The floor following a step counts its change.
+        let mut step = at_depth(3, 2);
+        for s in &mut step.samples[20..] {
+            s.pace = PaceSample::Read { late: 3, floor: 3 };
+        }
+        assert_eq!(floors(&step.samples), (Some(3), 1));
+        assert_eq!(misses(&step), 20);
+    }
+
+    /// F-451: a presented switch the pacer did not read is not judged, and
+    /// the run does not count; an unpaced switch is judged against floor 0.
+    #[test]
+    fn an_unread_switch_invalidates_the_run_and_an_unpaced_one_is_judged_against_floor_0() {
+        let mut unread = passing_outcome();
+        unread.samples[3].pace = PaceSample::Unread;
+        unread.samples[3].presented_ns += 2 * PERIOD_120HZ;
+        assert!(
+            !missed(&unread.samples[3]),
+            "two refreshes deep, not judged"
+        );
+        assert_eq!(judge(&unread), INVALID);
+
+        let mut unpaced = passing_outcome();
+        for s in &mut unpaced.samples {
+            s.pace = PaceSample::Unpaced;
+        }
+        assert_eq!(judge(&unpaced), PASS, "at their targets");
+        unpaced.samples[5].presented_ns += PERIOD_120HZ;
+        assert!(missed(&unpaced.samples[5]), "a refresh past floor 0");
+        assert_eq!(judge(&unpaced), FAIL);
     }
 
     #[test]

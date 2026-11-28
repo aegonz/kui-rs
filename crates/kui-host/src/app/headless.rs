@@ -23,7 +23,11 @@
 //! - The surface acquires at once and presents nothing. It numbers its
 //!   drawables, and each drawable's exact presented reading arrives at the
 //!   first vsync after its present call: a window that makes every
-//!   refresh. It acquires only to present, so [`HeadlessLoop::presents`]
+//!   refresh. With a glass depth ([`HeadlessLoop::with_glass_depth`]) it
+//!   arrives that many refreshes later, and never before the refresh after
+//!   the previous drawable's, as a display's queue shows one drawable a
+//!   refresh in order: the displays' floors (F-451). It acquires only to
+//!   present, so [`HeadlessLoop::presents`]
 //!   (its drawables so far) counts both. A paced frame's present call is
 //!   held to the pacer's instant: the clock moves to it, as the surface's
 //!   pace wait sleeps until it. (On the stub core a frame takes no time on
@@ -80,10 +84,15 @@ const MAX_ITERATIONS: u32 = 8;
 /// more means it re-arms without end.
 const MAX_DEADLINES: u32 = 8;
 
-/// Presented readings waiting for their vsync. The loop presents at most
-/// one frame a refresh and each reading arrives one refresh later, so one
-/// waits at a time.
-const READINGS: usize = 4;
+/// Presented readings waiting for their vsync, in present order. The loop
+/// presents at most one frame a refresh and each reading arrives one
+/// refresh later, so one waits at a time; at a glass depth of `n`, `n + 1`
+/// wait. A power of two: the ring's index wraps by a mask.
+const READINGS: usize = 8;
+
+/// Frames on the GPU a paced surface tracks: each present finds the frames
+/// before it done.
+const GPU_PENDING: usize = 4;
 
 /// A window loop on a UI core (the stub by default), a fake surface and a
 /// fake link, stepped one refresh at a time. See the module doc.
@@ -157,10 +166,22 @@ where
         gpu: Duration,
         make: impl FnOnce(&Arc<WakeSlot>) -> U,
     ) -> Self {
+        Self::paced_display_with_core(period, RefreshKind::Adaptive, gpu, make)
+    }
+
+    /// [`HeadlessLoop::paced_with_core`] on a display of `kind`: a fixed-rate
+    /// one (the 165 Hz DELL, the 75 Hz LG) or an adaptive-rate one (the
+    /// built-in panel).
+    pub fn paced_display_with_core(
+        period: Duration,
+        kind: RefreshKind,
+        gpu: Duration,
+        make: impl FnOnce(&Arc<WakeSlot>) -> U,
+    ) -> Self {
         let display = PaceDisplay {
             id: 1,
             period_ns: u64::try_from(period.as_nanos()).unwrap_or(u64::MAX),
-            kind: RefreshKind::Adaptive,
+            kind,
         };
         Self::build(period, Some((display, gpu)), make)
     }
@@ -184,14 +205,12 @@ where
         let window_loop = WindowLoop::with_clock(
             WindowLoopParts {
                 core,
-                presenter: HeadlessSurface {
-                    clock: Arc::clone(&clock),
+                presenter: HeadlessSurface::new(
+                    Arc::clone(&clock),
                     origin,
                     period,
-                    next_drawable: 1,
-                    readings: [None; READINGS],
-                    gpu: paced.map(|(_, gpu)| Box::new(GpuEnds::new(gpu))),
-                },
+                    paced.map(|(_, gpu)| Box::new(GpuEnds::new(gpu))),
+                ),
                 wake,
                 events: events_rx,
                 link: Box::new(HeadlessLink(Arc::clone(&link))),
@@ -212,6 +231,25 @@ where
             vsync: origin,
             paced: paced.is_some(),
         }
+    }
+
+    /// Each drawable reaches the glass `depth` refreshes after the first
+    /// vsync after its present call, and never before the refresh after the
+    /// previous one's: a display whose frames land `depth` refreshes behind
+    /// the ones they are called for (the 120 Hz panel's floor is 2, the DELL's
+    /// and the LG's 1), and whose queue shows one drawable a refresh in order.
+    /// A depth set below the queue's takes effect as the queue drains (a
+    /// frame the pacer skips). Without it the surface reads each drawable at
+    /// the first vsync after its call, two calls in one refresh at one vsync.
+    #[must_use]
+    pub fn with_glass_depth(mut self, depth: u32) -> Self {
+        self.set_glass_depth(depth);
+        self
+    }
+
+    /// [`Self::with_glass_depth`] from the next present on, mid-run.
+    pub fn set_glass_depth(&mut self, depth: u32) {
+        self.window_loop.presenter_mut().glass_depth = Some(depth);
     }
 
     /// Set the opening screen's maximum drawable size in device pixels.
@@ -508,15 +546,25 @@ impl Clock for SharedClock {
 }
 
 /// The fake surface: acquires at once, presents nothing, and reads each
-/// drawable presented at the first vsync after its present call.
+/// drawable presented at the first vsync after its present call, or at its
+/// glass depth behind the one before ([`HeadlessLoop::with_glass_depth`]).
 struct HeadlessSurface {
     clock: Arc<ManualClock>,
     /// The vsync grid's origin: the clock's.
     origin: Instant,
     period: Duration,
     next_drawable: u64,
-    /// Readings not yet reported; a reading with no free place is lost.
+    /// Readings not yet reported, in present order (so in presented-time
+    /// order): `readings[head..head + len]`, wrapping. A reading with no
+    /// free place is lost.
     readings: [Option<DrawablePresented>; READINGS],
+    head: usize,
+    len: usize,
+    /// The display's depth in refreshes, behind the first vsync after a
+    /// call, when one is set; `None` reads each drawable at that vsync.
+    glass_depth: Option<u32>,
+    /// The previous drawable's glass, under a glass depth.
+    last_glass: Option<Instant>,
     /// On a paced loop, its frames' GPU ends: boxed, their work out of
     /// line. The GPU cost a present returns is thus a run-time value on
     /// the unpaced surface too, as the real surface's is, and the window
@@ -532,9 +580,9 @@ struct GpuEnds {
     cost: Duration,
     /// Frames presented whose GPU end no present has found yet, with their
     /// GPU ends; a frame with no free place is never found.
-    pending: [Option<(u64, Instant)>; READINGS],
+    pending: [Option<(u64, Instant)>; GPU_PENDING],
     /// What the last present found done, oldest first: `done[..done_len]`.
-    done: [FrameGpuCost; READINGS],
+    done: [FrameGpuCost; GPU_PENDING],
     done_len: usize,
     /// Whether any present found a frame done: from then on each present's
     /// sample is fresh (its frames end on time).
@@ -545,11 +593,11 @@ impl GpuEnds {
     const fn new(cost: Duration) -> Self {
         Self {
             cost,
-            pending: [None; READINGS],
+            pending: [None; GPU_PENDING],
             done: [FrameGpuCost {
                 frame_id: 0,
                 cost: Duration::ZERO,
-            }; READINGS],
+            }; GPU_PENDING],
             done_len: 0,
             measured: false,
         }
@@ -615,6 +663,28 @@ impl GpuEnds {
 }
 
 impl HeadlessSurface {
+    /// A surface on `clock`'s vsync grid from `origin`, a refresh every
+    /// `period`, its frames' GPU ends in `gpu` on a paced loop.
+    fn new(
+        clock: Arc<ManualClock>,
+        origin: Instant,
+        period: Duration,
+        gpu: Option<Box<GpuEnds>>,
+    ) -> Self {
+        Self {
+            clock,
+            origin,
+            period,
+            next_drawable: 1,
+            readings: [None; READINGS],
+            head: 0,
+            len: 0,
+            glass_depth: None,
+            last_glass: None,
+            gpu,
+        }
+    }
+
     /// The first vsync after `at`. In `u64` nanoseconds (584 years): a
     /// 128-bit division would be a library call in every measured frame.
     fn vsync_after(&self, at: Instant) -> Instant {
@@ -630,13 +700,22 @@ impl HeadlessSurface {
     fn drawable(&mut self, called: Instant) -> u64 {
         let drawable_id = self.next_drawable;
         self.next_drawable += 1;
+        let mut glass = self.vsync_after(called);
+        if let Some(depth) = self.glass_depth {
+            glass += self.period * depth;
+            if let Some(last) = self.last_glass {
+                glass = glass.max(last + self.period);
+            }
+            self.last_glass = Some(glass);
+        }
         let reading = DrawablePresented {
             drawable_id,
-            at: Some(self.vsync_after(called)),
+            at: Some(glass),
             discarded: false,
         };
-        if let Some(slot) = self.readings.iter_mut().find(|slot| slot.is_none()) {
-            *slot = Some(reading);
+        if self.len < READINGS {
+            self.readings[(self.head + self.len) % READINGS] = Some(reading);
+            self.len += 1;
         }
         drawable_id
     }
@@ -685,13 +764,19 @@ impl Present for HeadlessSurface {
         self.gpu.as_deref().map_or(&[], GpuEnds::done)
     }
 
+    /// The readings due by now, oldest first: the pacer's grid ignores a
+    /// presented time older than the last it read.
     fn drain_presented(&mut self, mut each: impl FnMut(DrawablePresented)) {
         let now = self.clock.now();
-        for slot in &mut self.readings {
-            if let Some(reading) = slot.filter(|r| r.at.is_some_and(|at| at <= now)) {
-                *slot = None;
-                each(reading);
-            }
+        while self.len > 0 {
+            let slot = &mut self.readings[self.head];
+            let Some(reading) = slot.filter(|r| r.at.is_some_and(|at| at <= now)) else {
+                return;
+            };
+            *slot = None;
+            self.head = (self.head + 1) % READINGS;
+            self.len -= 1;
+            each(reading);
         }
     }
 }
@@ -869,14 +954,12 @@ mod tests {
     #[test]
     fn the_paced_surface_holds_the_call_and_finds_the_frames_done_by_it() {
         let mut headless = HeadlessLoop::paced(PERIOD, GPU);
-        let mut surface = HeadlessSurface {
-            clock: Arc::clone(&headless.clock),
-            origin: headless.now(),
-            period: PERIOD,
-            next_drawable: 1,
-            readings: [None; READINGS],
-            gpu: Some(Box::new(GpuEnds::new(GPU))),
-        };
+        let mut surface = HeadlessSurface::new(
+            Arc::clone(&headless.clock),
+            headless.now(),
+            PERIOD,
+            Some(Box::new(GpuEnds::new(GPU))),
+        );
         let start = headless.now();
         // Held half a refresh: its own GPU end (1 ms after its submit) has
         // come by its call, but a present never finds its own frame.
@@ -941,6 +1024,61 @@ mod tests {
         assert_eq!(headless.now(), held);
     }
 
+    /// With a glass depth each drawable reaches the glass that many
+    /// refreshes after the first vsync after its call, never before the
+    /// refresh after the one before (a display's queue shows one a refresh,
+    /// in order), and the readings come back oldest first, also after the
+    /// ring wrapped: the pacer's grid ignores an older presented time.
+    #[test]
+    fn a_glass_depth_reads_each_drawable_that_many_refreshes_late_behind_the_one_before() {
+        let clock = Arc::new(ManualClock::new(whole_second_after(Instant::now())));
+        let start = clock.now();
+        let mut surface = HeadlessSurface::new(Arc::clone(&clock), start, PERIOD, None);
+        surface.glass_depth = Some(2);
+        let present = |surface: &mut HeadlessSurface, refresh: u32| {
+            clock.set(start + PERIOD * refresh + PERIOD / 2);
+            surface.present(None, None, |()| {}).expect("presented");
+        };
+        let drain = |surface: &mut HeadlessSurface, refresh: u32| {
+            clock.set(start + PERIOD * refresh);
+            let mut glass = Vec::new();
+            surface.drain_presented(|reading| {
+                glass.push(
+                    reading
+                        .at
+                        .map(|at| (at - start).as_nanos() / PERIOD.as_nanos()),
+                );
+            });
+            glass
+        };
+        // Depth 2: called in refreshes 0 and 1, on the glass at 3 and 4.
+        present(&mut surface, 0);
+        present(&mut surface, 1);
+        // Depth 1 from refresh 2: the queue holds it behind refresh 4.
+        surface.glass_depth = Some(1);
+        present(&mut surface, 2);
+        assert_eq!(drain(&mut surface, 3), [Some(3)], "only the one due");
+        // Two refreshes skipped: the queue drains, and depth 1 shows.
+        present(&mut surface, 5);
+        present(&mut surface, 6);
+        assert_eq!(
+            drain(&mut surface, 20),
+            [Some(4), Some(5), Some(7), Some(8)],
+            "oldest first"
+        );
+        // The ring wraps: twice its size, each drained as it comes due.
+        for refresh in (20..).step_by(2).take(2 * READINGS) {
+            present(&mut surface, refresh);
+            let due = refresh + 2;
+            assert_eq!(drain(&mut surface, due), [Some(u128::from(due))]);
+        }
+        // Without a depth, two calls in one refresh read one vsync.
+        let mut flat = HeadlessSurface::new(Arc::clone(&clock), start, PERIOD, None);
+        present(&mut flat, 60);
+        present(&mut flat, 60);
+        assert_eq!(drain(&mut flat, 61), [Some(61), Some(61)]);
+    }
+
     /// The paced workloads' stub keeps no note of the pacer's readings, as
     /// the product's core keeps none.
     #[test]
@@ -967,6 +1105,152 @@ mod tests {
             .set_next_wake(ControlFlow::WaitUntil(at));
         assert_eq!(headless.run_refresh(), 1, "the frame came in this refresh");
         assert!(headless.now() >= at, "at the deadline, not at the tick");
+    }
+
+    /// A paced loop over the stub, recording its frames in `timings`, at
+    /// glass depth `depth`, warmed up: its first frame presented.
+    #[cfg(feature = "metrics")]
+    fn recorded_paced_loop(
+        depth: u32,
+        timings: &Arc<crate::metrics::window_timings::WindowTimings>,
+    ) -> HeadlessLoop {
+        let mut headless =
+            HeadlessLoop::paced_display_with_core(PERIOD, RefreshKind::Adaptive, GPU, |_| {
+                StubCore::new()
+            })
+            .with_glass_depth(depth)
+            .with_timings(Arc::clone(timings));
+        for _ in 0..8 {
+            headless.next_refresh();
+            headless.run_refresh();
+        }
+        headless
+    }
+
+    /// `n` refreshes, a pointer move each.
+    #[cfg(feature = "metrics")]
+    fn moves(headless: &mut HeadlessLoop, n: u16) {
+        for x in 0..n {
+            headless.next_refresh();
+            headless.pointer_move(f32::from(x), 0.0);
+            headless.run_refresh();
+        }
+    }
+
+    /// Frame records with the drawable's presented time, oldest first.
+    #[cfg(feature = "metrics")]
+    fn timed_records(
+        timings: &crate::metrics::window_timings::WindowTimings,
+    ) -> Vec<kui_frame::timings::FrameTimings> {
+        use kui_frame::timings::PresentedSource;
+
+        let mut records = Vec::new();
+        timings.ring().latest(1_024, &mut records);
+        records.retain(|record| record.presented_source == PresentedSource::DrawablePresentedTime);
+        records
+    }
+
+    /// The newest record's frame.
+    #[cfg(feature = "metrics")]
+    fn newest_frame(timings: &crate::metrics::window_timings::WindowTimings) -> u64 {
+        let mut records = Vec::new();
+        timings.ring().latest(1, &mut records);
+        records.last().map_or(0, |record| record.frame_id)
+    }
+
+    /// F-451: a paced frame's record carries the pacer's reading. The first
+    /// frame, planned before the grid had an anchor, is unread; at the
+    /// display's depth 2 the frames after it read late 2 at floor 2.
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn a_paced_record_carries_the_pacers_reading_at_the_displays_depth() {
+        use kui_frame::timings::PaceSample;
+
+        use crate::metrics::window_timings::WindowTimings;
+        use crate::window::WindowId;
+
+        let timings = Arc::new(WindowTimings::new(WindowId::next(), PERIOD, 1_024));
+        let mut headless = recorded_paced_loop(2, &timings);
+        moves(&mut headless, 200);
+        let records = timed_records(&timings);
+        assert!(records.len() > 150, "{} timed", records.len());
+        assert_eq!(records[0].frame_id, 1);
+        assert_eq!(records[0].pace, PaceSample::Unread, "planned off the grid");
+        let read = PaceSample::Read { late: 2, floor: 2 };
+        let steady = &records[records.len() - 100..];
+        assert!(
+            steady.iter().all(|record| record.pace == read),
+            "{:?}",
+            steady.iter().map(|record| record.pace).collect::<Vec<_>>()
+        );
+        // Unpaced, the records say so.
+        let unpaced = Arc::new(WindowTimings::new(WindowId::next(), PERIOD, 64));
+        let mut headless = HeadlessLoop::new(PERIOD).with_timings(Arc::clone(&unpaced));
+        moves(&mut headless, 16);
+        let records = timed_records(&unpaced);
+        let mut all = Vec::new();
+        unpaced.ring().latest(64, &mut all);
+        assert!(records.len() >= 12, "{} timed of {all:?}", records.len());
+        assert!(
+            records
+                .iter()
+                .all(|record| record.pace == PaceSample::Unpaced)
+        );
+    }
+
+    /// F-451: a frame that lands a refresh deeper than the pacer's floor
+    /// reads late against it, until the pacer's skip drains the queue; a
+    /// display that stays deeper reads late until the pacer's floor rises
+    /// to it, then on time.
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn a_frame_a_refresh_deeper_reads_late_against_the_pacers_floor() {
+        use kui_frame::timings::PaceSample;
+
+        use crate::metrics::window_timings::WindowTimings;
+        use crate::window::WindowId;
+
+        let timings = Arc::new(WindowTimings::new(WindowId::next(), PERIOD, 1_024));
+        let mut headless = recorded_paced_loop(2, &timings);
+        moves(&mut headless, 200);
+        let planted = newest_frame(&timings) + 1;
+        headless.set_glass_depth(3);
+        moves(&mut headless, 1);
+        headless.set_glass_depth(2);
+        moves(&mut headless, 60);
+        let after: Vec<_> = timed_records(&timings)
+            .into_iter()
+            .filter(|record| record.frame_id >= planted)
+            .map(|record| record.pace)
+            .collect();
+        let deep = PaceSample::Read { late: 3, floor: 2 };
+        let at_floor = PaceSample::Read { late: 2, floor: 2 };
+        let late = after.iter().filter(|pace| **pace == deep).count();
+        assert!((1..=4).contains(&late), "{after:?}");
+        assert!(
+            after[after.len() - 30..]
+                .iter()
+                .all(|pace| *pace == at_floor),
+            "{after:?}"
+        );
+        // Deeper for good: late against floor 2 until the floor rises.
+        let deeper = newest_frame(&timings) + 1;
+        headless.set_glass_depth(3);
+        moves(&mut headless, 400);
+        let after: Vec<_> = timed_records(&timings)
+            .into_iter()
+            .filter(|record| record.frame_id >= deeper)
+            .map(|record| record.pace)
+            .collect();
+        assert!(
+            after.contains(&deep),
+            "late before the floor rose: {after:?}"
+        );
+        let risen = PaceSample::Read { late: 3, floor: 3 };
+        assert!(
+            after[after.len() - 30..].iter().all(|pace| *pace == risen),
+            "{after:?}"
+        );
     }
 
     /// The headless driver carries the screen's opening maximum drawable size

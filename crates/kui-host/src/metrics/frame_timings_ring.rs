@@ -6,7 +6,7 @@
 //! and `amend_gpu` never allocate, and [`FrameTimingsRing::latest`] reserves
 //! its output before taking the lock.
 
-use kui_frame::timings::{DrawableReading, FrameTimings};
+use kui_frame::timings::{DrawableReading, FrameTimings, PaceSample};
 use parking_lot::Mutex;
 
 use crate::graphics::gpu_completion::FrameGpuCost;
@@ -87,23 +87,34 @@ impl FrameTimingsRing {
         None
     }
 
-    /// Apply a drawable's presented `reading` to the newest record with
-    /// `frame_id`, searching at most 32 records back (`AMEND_SCAN`).
+    /// Apply a drawable's presented `reading`, and the pacer's reading of
+    /// the frame when it read one (`pace`, F-451), to the newest record
+    /// with `frame_id`, searching at most 32 records back (`AMEND_SCAN`).
     /// Returns a copy of the amended record, or `None` when no record
-    /// matched.
+    /// matched. One lock for both.
     ///
     /// The reading arrives one to three refreshes after the record was
     /// committed with its present-call lower bound; until then a reader
-    /// sees that bound, under `PresentCallLowerBound`.
-    pub fn amend_presented(&self, frame_id: u64, reading: DrawableReading) -> Option<FrameTimings> {
+    /// sees that bound, under `PresentCallLowerBound`, and a paced record
+    /// reads [`PaceSample::Unread`].
+    pub fn amend_presented(
+        &self,
+        frame_id: u64,
+        reading: DrawableReading,
+        pace: Option<PaceSample>,
+    ) -> Option<FrameTimings> {
         let capacity = self.capacity as u64;
         let mut state = self.state.lock();
         let scan = state.committed.min(capacity).min(AMEND_SCAN as u64);
         for back in 1..=scan {
             let index = ((state.committed - back) % capacity) as usize;
-            if state.records[index].frame_id == frame_id {
-                state.records[index].apply_drawable_reading(reading);
-                return Some(state.records[index]);
+            let record = &mut state.records[index];
+            if record.frame_id == frame_id {
+                record.apply_drawable_reading(reading);
+                if let Some(pace) = pace {
+                    record.pace = pace;
+                }
+                return Some(*record);
             }
         }
         None
@@ -186,17 +197,22 @@ mod tests {
             record.set_presented_lower_bound();
             ring.commit(record);
         }
+        let read = PaceSample::Read { late: 2, floor: 2 };
         let amended = ring
-            .amend_presented(3, DrawableReading::Presented(25_000_000))
+            .amend_presented(3, DrawableReading::Presented(25_000_000), Some(read))
             .expect("frame 3 is in the ring");
         assert_eq!(
-            (amended.frame_id, amended.presented_ns),
-            (3, 25_000_000),
-            "the copy is the amended record"
+            (amended.frame_id, amended.presented_ns, amended.pace),
+            (3, 25_000_000, read),
+            "the copy is the amended record, with the pacer's reading"
         );
-        assert!(ring.amend_presented(4, DrawableReading::Missing).is_some());
         assert!(
-            ring.amend_presented(99, DrawableReading::Missing).is_none(),
+            ring.amend_presented(4, DrawableReading::Missing, None)
+                .is_some()
+        );
+        assert!(
+            ring.amend_presented(99, DrawableReading::Missing, Some(read))
+                .is_none(),
             "an unknown frame is reported, not invented"
         );
         let mut out = Vec::new();
@@ -213,6 +229,18 @@ mod tests {
             ]
         );
         assert_eq!(out[2].presented_ns, 25_000_000);
+        let paces: Vec<_> = out.iter().map(|record| record.pace).collect();
+        assert_eq!(
+            paces,
+            [
+                PaceSample::Unpaced,
+                PaceSample::Unpaced,
+                read,
+                PaceSample::Unpaced,
+                PaceSample::Unpaced,
+            ],
+            "only the reading the pacer read is amended"
+        );
         assert_eq!(
             out[3].presented_ns,
             out[3].stamps_ns[FrameStage::PresentCalled.index()]
@@ -229,11 +257,11 @@ mod tests {
         }
         let back_33 = 41 - 33;
         assert!(
-            ring.amend_presented(back_33, DrawableReading::Presented(7))
+            ring.amend_presented(back_33, DrawableReading::Presented(7), None)
                 .is_none()
         );
         assert!(
-            ring.amend_presented(41 - 32, DrawableReading::Presented(7))
+            ring.amend_presented(41 - 32, DrawableReading::Presented(7), None)
                 .is_some()
         );
         let mut out = Vec::new();
@@ -323,7 +351,7 @@ mod tests {
             ring.commit(record(frame_id));
         }
         ring.commit_with_gpu(record(10_000), &done);
-        let _ = ring.amend_presented(9_998, DrawableReading::Missing);
+        let _ = ring.amend_presented(9_998, DrawableReading::Missing, None);
         let _ = ring.amend_gpu(9_999, 430_000);
         let delta = crate::alloc_counter::thread_snapshot().delta_since(before);
         assert!(

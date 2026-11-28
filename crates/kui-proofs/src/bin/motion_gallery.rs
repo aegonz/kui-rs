@@ -17,8 +17,8 @@
 //!
 //! ```text
 //! motion_gallery: 12.0 s | built 121 shown 121 | period 8.333 ms (120.0 Hz) | late 0 of 119 \
-//!   floor 2 | replans 0 | max produce->present 3.12 ms | no-visit 120 late 0 gaps 1:118 2:1 \
-//!   | allocs untagged 0 own 0
+//!   floor 2 changes 0 unread 0 | replans 0 | max produce->present 3.12 ms | no-visit 120 late 0 \
+//!   gaps 1:118 2:1 | allocs untagged 0 own 0
 //! ```
 //!
 //! - `built`, `shown`, `replans`: the window's frames built, presents made
@@ -30,20 +30,21 @@
 //!   runs below the display's rate shows only on unpaced frames. The gaps
 //!   below count native refreshes: on a slower slot every gap reads 2 or
 //!   more.
-//! - `late N of M floor F`: of the `M` frames whose drawable reported its
-//!   presented time, the `N` that reached the glass more whole refreshes
-//!   after the
-//!   refresh their build planned (`initial_link_target`, before any replan)
-//!   than the floor: the fewest over the last 120 timed frames at the
-//!   display's period, about a second at 120 Hz. A paced frame lands
-//!   floor·T after its target (floor 2 on a 120 Hz panel, F-449).
-//!   `f165_read` judges a frame the same way, against the pacer's floor
-//!   (its rule 4), the fewest over the last second. A new period (a display
-//!   move) starts it again. The records name no display and no present
-//!   mode, so a move between displays of one rate, or into full screen,
-//!   ages out of the 120 frames instead. `F` is the floor after the line's
-//!   newest timed frame (`?` before one): a floor a refresh deeper than the
-//!   display's hides frames that are all a refresh late.
+//! - `late N of M floor F changes C unread U`: of the `M` frames whose
+//!   drawable reported its presented time and that have a floor to judge
+//!   them by, the `N` that reached the glass more whole refreshes after the
+//!   refresh their build planned (`initial_link_target`, before any
+//!   replan) than their record's floor. That is the pacer's own floor
+//!   after its reading of the frame (`FrameTimings::pace`, F-451): a paced
+//!   frame lands floor·T after its target (floor 2 on a 120 Hz panel,
+//!   F-449), and the pacer counts it late only past its floor (its rule 4),
+//!   as `f165_read` reads it. An unpaced frame is judged against floor 0.
+//!   A display move resets the pacer's floor at once. `F` is the floor of
+//!   the line's newest judged frame (`?` before one), `C` the times it
+//!   changed between judged frames, and `U` the timed paced frames the
+//!   pacer did not read (a window's first frames and those after a display
+//!   change, planned before its grid had an anchor), which are not judged.
+//!   A step to a deeper path reads late until the pacer's floor follows it.
 //! - `max produce->present`: the longest `ProduceStart -> PresentCalled`.
 //! - `no-visit`: animation frames that visited no node, with no input and
 //!   no geometry change: an ambient's steps, but also a cue effect's
@@ -107,9 +108,6 @@ const RING: usize = 1_024;
 /// The start banner's note on `allocs untagged`.
 const UNTAGGED_NOTE: &str =
     "allocs untagged: in no region; known source: wgpu on kui-host's present path (F-448)";
-/// Timed frames the floor is read over ([`Floor`]): about a second at
-/// 120 Hz, as the pacer's floor is the fewest over the last second.
-const FLOOR_FRAMES: usize = kui_frame::DEPTH_WINDOW;
 /// How often a line prints while frames present.
 const TICK: Duration = Duration::from_secs(1);
 /// A record this close to the newest waits for its presented time, unless
@@ -273,12 +271,18 @@ impl Counts {
 /// What the frame records folded so far show.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Tally {
-    /// Records with the drawable's own presented time.
+    /// Records with the drawable's own presented time and a floor to judge
+    /// them by ([`kui_frame::timings::PaceSample::judge_floor`]).
     timed: u64,
-    /// Of those, late against the floor ([`Floor`]).
+    /// Of those, late against their record's floor.
     late: u64,
-    /// The floor after the newest timed frame.
+    /// The floor of the newest judged frame.
     floor: Option<i64>,
+    /// Changes of the floor between judged frames.
+    floor_changes: u64,
+    /// Records with the drawable's own presented time that the pacer did
+    /// not read: not judged.
+    unread: u64,
     /// The newest native period seen.
     period_ns: u64,
     /// The longest `ProduceStart -> PresentCalled`.
@@ -306,69 +310,14 @@ fn no_visit(rec: &FrameTimings, seen: Option<Seen>) -> bool {
         && !rec.class.contains(FrameClass::GEOMETRY)
 }
 
-/// The floor a frame is judged late against (F-449): the fewest whole
-/// refreshes after their targets ([`refreshes_after_target`]) over the
-/// last [`FLOOR_FRAMES`] timed frames at one native period, in a fixed
-/// ring. A paced frame lands floor·T after its target; the pacer counts a
-/// frame late only past its floor, the fewest over the last second (its
-/// rule 4), and `f165_read` reads it so (`pace_late > pace_floor`). So a
-/// shallow frame (a direct scanout, a wake) lowers it for a second, not
-/// for the run, and a path that went a refresh deeper reads late for a
-/// second, then on time. A new period, a display move, starts it again,
-/// as it resets the pacer's.
-#[derive(Debug, PartialEq, Eq)]
-struct Floor {
-    depths: [i64; FLOOR_FRAMES],
-    /// Depths held, up to [`FLOOR_FRAMES`].
-    len: usize,
-    /// Where the next depth goes once the ring is full: the oldest.
-    next: usize,
-    /// The native period the depths were read at.
-    period_ns: u64,
-}
-
-impl Default for Floor {
-    fn default() -> Self {
-        Self {
-            depths: [0; FLOOR_FRAMES],
-            len: 0,
-            next: 0,
-            period_ns: 0,
-        }
-    }
-}
-
-impl Floor {
-    /// Read a frame that reached the glass `depth` refreshes after its
-    /// target at native period `period_ns`; the floor after it, its own
-    /// depth included, as the pacer's floor is after a reading.
-    fn read(&mut self, depth: i64, period_ns: u64) -> i64 {
-        if period_ns != self.period_ns {
-            *self = Self {
-                period_ns,
-                ..Self::default()
-            };
-        }
-        self.depths[self.next] = depth;
-        self.next = (self.next + 1) % FLOOR_FRAMES;
-        self.len = (self.len + 1).min(FLOOR_FRAMES);
-        self.get().unwrap_or(depth)
-    }
-
-    /// The floor, once a frame was read.
-    fn get(&self) -> Option<i64> {
-        self.depths[..self.len].iter().copied().min()
-    }
-}
-
 /// What folding carries from one record to the next, across scans.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Carry {
     /// The last no-visit frame's presented time, while the records folded
     /// since are all no-visit frames.
     chain: Option<u64>,
-    /// The floor late frames are judged against.
-    floor: Floor,
+    /// The floor of the last judged frame, to count its changes.
+    floor: Option<i64>,
 }
 
 /// Refreshes from `earlier_ns` to `later_ns`, to the nearest.
@@ -405,12 +354,18 @@ impl Tally {
         let depth = timed
             .then(|| refreshes_after_target(rec.presented_ns, target, period))
             .flatten();
-        let floor = depth.map(|depth| carry.floor.read(depth, period));
-        if floor.is_some() {
-            self.floor = floor;
+        // Judged against the pacer's floor after its reading of this frame
+        // (F-451); a frame the pacer did not read is not judged.
+        let floor = rec.pace.judge_floor().map(i64::from);
+        let judged = depth.zip(floor);
+        self.unread += u64::from(depth.is_some() && judged.is_none());
+        if let Some((_, floor)) = judged {
+            self.floor_changes += u64::from(carry.floor.is_some_and(|last| last != floor));
+            carry.floor = Some(floor);
+            self.floor = Some(floor);
         }
-        let late = depth.zip(floor).is_some_and(|(depth, floor)| depth > floor);
-        self.timed += u64::from(timed);
+        let late = judged.is_some_and(|(depth, floor)| depth > floor);
+        self.timed += u64::from(judged.is_some());
         self.late += u64::from(late);
         if !no_visit(rec, seen) {
             carry.chain = None;
@@ -435,6 +390,8 @@ impl Tally {
         if other.floor.is_some() {
             self.floor = other.floor;
         }
+        self.floor_changes += other.floor_changes;
+        self.unread += other.unread;
         if other.period_ns > 0 {
             self.period_ns = other.period_ns;
             self.slot_ns = other.slot_ns;
@@ -483,6 +440,11 @@ fn body(out: &mut String, counts: Counts, tally: &Tally) {
         }
         None => out.push('?'),
     }
+    let _ = write!(
+        out,
+        " changes {} unread {}",
+        tally.floor_changes, tally.unread
+    );
     let _ = write!(
         out,
         " | replans {} | max produce->present {:.2} ms | no-visit {} late {} gaps",
@@ -789,7 +751,7 @@ mod tests {
     use kui_core::phase::{Action, BUILD, Body, Config, MEASURE, PAINT, PLACE, PROPS, Phases};
     use kui_counters::alloc::Snapshot;
     use kui_frame::FrameKind;
-    use kui_frame::timings::{FrameOutcome, FrameStage, FrameTimings, PresentedSource};
+    use kui_frame::timings::{FrameOutcome, FrameStage, FrameTimings, PaceSample, PresentedSource};
     use kui_records::{DeltaCapacity, EmitterKind, EmitterRec, FrameDelta, PresentTime, RowIndex};
     use kui_text::FontLibraryBuilder;
     use kui_widgets::{ButtonBody, CueWatch, OnToggle, Themes, ToggleBody};
@@ -1472,100 +1434,100 @@ mod tests {
             rec.native_period_ns = even;
             tally.fold(&rec, Some(built(t, 5)), &mut carry);
         }
-        assert_eq!(carry.floor.get(), Some(0));
+        assert_eq!(tally.floor, Some(0), "unpaced records: floor 0");
         assert_eq!((tally.timed, tally.late), (3, 1), "late at exactly half");
     }
 
-    /// F-449: a paced frame reaches the glass floor·T after its target, so
-    /// against half a period every frame read late.
+    /// Record `rec` as the pacer read it: `late` refreshes after its
+    /// (moved) target, its floor `floor` after the reading.
+    fn paced(mut rec: FrameTimings, late: i8, floor: i8) -> FrameTimings {
+        rec.pace = PaceSample::Read { late, floor };
+        rec
+    }
+
+    /// F-449 / F-451: a paced frame reaches the glass floor·T after its
+    /// target, so against half a period every frame read late. It is judged
+    /// against the pacer's floor after its reading, its record's.
     #[test]
-    fn a_frame_is_late_only_past_the_floor() {
+    fn a_frame_is_late_only_past_its_records_floor() {
         let mut tally = Tally::default();
         let mut carry = Carry::default();
-        // Refresh `k`, and a frame `id` built for refresh `target`.
+        // Refresh `k`, and a frame `id` built for refresh `target`, as the
+        // pacer read it at floor `floor`.
         let at = |k: u64| (10 + k) * TICK_NS;
-        let frame = |tally: &mut Tally, carry: &mut Carry, id: u64, target: u64, glass: u64| {
-            tally.fold(&record(id, glass), Some(built(target, 5)), carry);
-        };
+        let frame =
+            |tally: &mut Tally, carry: &mut Carry, id: u64, target: u64, glass: u64, floor| {
+                let depth = i8::try_from(glass - target).expect("a few refreshes");
+                let rec = paced(record(id, at(glass)), depth, floor);
+                tally.fold(&rec, Some(built(at(target), 5)), carry);
+            };
         // Floor 2: four frames on time, two refreshes after their targets.
         for k in 1..=4 {
-            frame(&mut tally, &mut carry, k, at(k), at(k + 2));
+            frame(&mut tally, &mut carry, k, k, k + 2, 2);
         }
         assert_eq!((tally.timed, tally.late), (4, 0), "at the floor: on time");
-        assert_eq!(carry.floor.get(), Some(2));
+        assert_eq!(tally.floor, Some(2));
         // One a refresh past it: late.
-        frame(&mut tally, &mut carry, 5, at(5), at(8));
+        frame(&mut tally, &mut carry, 5, 5, 8, 2);
         assert_eq!(tally.late, 1, "one late");
         // A replanned frame: the pacer moved it to the next refresh, which it
-        // made (the ring's target), so it is late against the one its build
-        // planned.
-        let mut moved = record(6, at(9));
+        // made (the ring's target, late 2 after it), so it is late against
+        // the one its build planned.
+        let mut moved = paced(record(6, at(9)), 2, 2);
         moved.link_target = at(7);
         tally.fold(&moved, Some(built(at(6), 5)), &mut carry);
         assert_eq!(tally.late, 2, "replanned: late");
-        frame(&mut tally, &mut carry, 7, at(8), at(10));
-        assert_eq!((tally.timed, tally.late), (7, 2));
-        assert_eq!(carry.floor.get(), Some(2), "late frames leave it");
-        assert_eq!(tally.floor, Some(2), "the line's floor");
-        // The floor is after the frame's own reading: a first frame deeper
-        // than the rest is on time, and the floor drops to the next.
+        frame(&mut tally, &mut carry, 7, 8, 10, 2);
+        assert_eq!((tally.timed, tally.late, tally.floor_changes), (7, 2, 0));
+        // A path a refresh deeper: late until the pacer's floor follows it,
+        // then on time; one change.
+        frame(&mut tally, &mut carry, 8, 9, 12, 2);
+        frame(&mut tally, &mut carry, 9, 10, 13, 3);
+        frame(&mut tally, &mut carry, 10, 11, 14, 3);
+        assert_eq!(
+            (tally.late, tally.floor, tally.floor_changes),
+            (3, Some(3), 1)
+        );
+        // A run deep from its start reads on time: the pacer's floor is
+        // that depth.
         let (mut tally, mut carry) = (Tally::default(), Carry::default());
-        frame(&mut tally, &mut carry, 1, at(1), at(4));
-        frame(&mut tally, &mut carry, 2, at(2), at(4));
-        frame(&mut tally, &mut carry, 3, at(3), at(6));
-        assert_eq!((tally.timed, tally.late), (3, 1));
-        // Another period (a display move) starts it again.
-        let mut other = record(4, at(20));
-        other.native_period_ns = TICK_NS / 2;
-        tally.fold(&other, Some(built(at(19), 5)), &mut carry);
-        assert_eq!(
-            (carry.floor.get(), carry.floor.period_ns),
-            (Some(2), TICK_NS / 2)
-        );
-        assert_eq!(
-            tally.late, 1,
-            "the first frame at the new period is on time"
-        );
+        for k in 1..=4 {
+            frame(&mut tally, &mut carry, k, k, k + 3, 3);
+        }
+        assert_eq!((tally.timed, tally.late), (4, 0));
     }
 
-    /// Fable's review: one shallow frame (a direct scanout, a wake from
-    /// idle) lowers the floor only while it is among the last
-    /// [`super::FLOOR_FRAMES`] timed frames, as it lowers the pacer's for a
-    /// second.
+    /// F-451: a timed frame the pacer did not read (a window's first frames,
+    /// those after a display change) is not judged; an unpaced one is
+    /// judged against floor 0.
     #[test]
-    fn a_shallow_outlier_lowers_the_floor_only_until_it_leaves_the_window() {
+    fn an_unread_frame_is_not_judged_and_an_unpaced_one_is_judged_against_floor_0() {
         let mut tally = Tally::default();
         let mut carry = Carry::default();
-        let window = super::FLOOR_FRAMES as u64;
         let at = |k: u64| (10 + k) * TICK_NS;
-        let frame = |tally: &mut Tally, carry: &mut Carry, k: u64, depth: u64| {
-            tally.fold(&record(k, at(k + depth)), Some(built(at(k), 5)), carry);
-        };
-        for k in 1..=10 {
-            frame(&mut tally, &mut carry, k, 2);
-        }
-        // The outlier lands a refresh shallower: the floor drops to 1, and
-        // the normal frames read late while it is in the window.
-        frame(&mut tally, &mut carry, 11, 1);
-        assert_eq!((carry.floor.get(), tally.late), (Some(1), 0));
-        for k in 12..11 + window {
-            frame(&mut tally, &mut carry, k, 2);
-        }
-        assert_eq!(tally.late, window - 1, "the frames after it, in the window");
-        // Once it leaves, the floor is 2 again and they are on time.
-        for k in 11 + window..11 + 3 * window {
-            frame(&mut tally, &mut carry, k, 2);
-        }
-        assert_eq!(carry.floor.get(), Some(2));
-        assert_eq!(tally.late, window - 1, "none after it left");
-        // A path a refresh deeper reads late for the window, then on time:
-        // the floor rises.
-        let base = 11 + 3 * window;
-        for k in base..base + 2 * window {
-            frame(&mut tally, &mut carry, k, 3);
-        }
-        assert_eq!(carry.floor.get(), Some(3));
-        assert_eq!(tally.late, 2 * (window - 1));
+        let mut unread = record(1, at(3));
+        unread.pace = PaceSample::Unread;
+        tally.fold(&unread, Some(built(at(1), 5)), &mut carry);
+        assert_eq!((tally.timed, tally.late, tally.unread), (0, 0, 1));
+        assert_eq!(tally.floor, None, "no floor from it");
+        tally.fold(
+            &paced(record(2, at(4)), 2, 2),
+            Some(built(at(2), 5)),
+            &mut carry,
+        );
+        assert_eq!((tally.timed, tally.late, tally.floor), (1, 0, Some(2)));
+        // Unpaced (the slots): floor 0, so a refresh after its target is
+        // late.
+        let unpaced = record(3, at(4));
+        assert_eq!(unpaced.pace, PaceSample::Unpaced);
+        tally.fold(&unpaced, Some(built(at(3), 5)), &mut carry);
+        assert_eq!((tally.timed, tally.late, tally.floor), (2, 1, Some(0)));
+        // An untimed unread frame is neither.
+        let mut untimed = record(4, at(6));
+        untimed.pace = PaceSample::Unread;
+        untimed.presented_source = PresentedSource::PresentCallLowerBound;
+        tally.fold(&untimed, Some(built(at(4), 5)), &mut carry);
+        assert_eq!((tally.timed, tally.unread), (2, 1));
     }
 
     #[test]
@@ -1699,6 +1661,8 @@ mod tests {
         let tally = Tally {
             timed: 119,
             floor: Some(2),
+            floor_changes: 0,
+            unread: 0,
             period_ns: TICK_NS,
             max_produce_ns: 3_120_000,
             no_visit: 120,
@@ -1717,8 +1681,8 @@ mod tests {
         assert_eq!(
             line(Duration::from_secs(12), counts, &tally, allocs),
             "motion_gallery: 12.0 s | built 121 shown 121 | period 8.333 ms (120.0 Hz) \
-             | late 0 of 119 floor 2 | replans 0 | max produce->present 3.12 ms | no-visit 120 \
-             late 0 gaps 1:118 2:1 | allocs untagged 0 own 0"
+             | late 0 of 119 floor 2 changes 0 unread 0 | replans 0 | max produce->present \
+             3.12 ms | no-visit 120 late 0 gaps 1:118 2:1 | allocs untagged 0 own 0"
         );
         assert!(
             summary(Duration::from_secs(40), counts, &tally, allocs).contains(
@@ -1728,6 +1692,8 @@ mod tests {
         assert!(line(Duration::ZERO, counts, &Tally::default(), allocs).contains("period ? "));
         let after = Tally {
             timed: 2,
+            floor_changes: 1,
+            unread: 3,
             period_ns: TICK_NS,
             ..Tally::default()
         };
@@ -1742,8 +1708,8 @@ mod tests {
                 }
             ),
             "motion_gallery: 13.0 s | after the last frame | period 8.333 ms (120.0 Hz) \
-             | late 0 of 2 floor ? | replans 0 | max produce->present 0.00 ms | no-visit 0 late 0 \
-             gaps - | allocs untagged 3 own 0"
+             | late 0 of 2 floor ? changes 1 unread 3 | replans 0 | max produce->present 0.00 ms \
+             | no-visit 0 late 0 gaps - | allocs untagged 3 own 0"
         );
     }
 
