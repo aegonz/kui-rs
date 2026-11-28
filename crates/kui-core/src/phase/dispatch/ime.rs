@@ -61,8 +61,6 @@ pub(in crate::phase) struct ImeState {
     foreign: u32,
     /// Continuations of an ended composition, dropped.
     dead: u64,
-    /// The focused node when it takes text, as last seen.
-    owner: Option<NodeId>,
     /// The owner's answer at the last ask, in its own coordinates.
     answer: Option<ImeSnapshotLocal>,
     /// The answer the host's inputs since that ask predict.
@@ -87,7 +85,6 @@ impl ImeState {
             barrier: 0,
             foreign: 0,
             dead: 0,
-            owner: None,
             answer: None,
             expect: None,
             ask: false,
@@ -285,7 +282,7 @@ impl Phases {
             ime.dead += 1;
             return;
         }
-        if let Some(owner) = self.input.ime.owner {
+        if let Some(owner) = self.input.ime_owner {
             if let Some(expect) = &mut self.input.ime.expect {
                 expect.apply(input, text);
             }
@@ -349,7 +346,7 @@ impl Phases {
             Event::Enter | Event::Leave => true,
             _ => false,
         };
-        if self.input.ime.owner == Some(node) && !idle {
+        if self.input.ime_owner == Some(node) && !idle {
             self.input.ime.ask = true;
         }
     }
@@ -366,7 +363,7 @@ impl Phases {
         if self.input.ime.marked() {
             self.ask_text();
         }
-        let Some(owner) = self.input.ime.owner.filter(|_| self.input.ime.marked()) else {
+        let Some(owner) = self.input.ime_owner.filter(|_| self.input.ime.marked()) else {
             return;
         };
         let hop = Hop {
@@ -388,11 +385,11 @@ impl Phases {
     /// owner is asked for its answer, the prediction's start.
     pub(super) fn follow_owner(&mut self) {
         let owner = self.text_owner();
-        let ime = &mut self.input.ime;
-        if owner == ime.owner {
+        if owner == self.input.ime_owner {
             return;
         }
-        ime.owner = owner;
+        self.input.ime_owner = owner;
+        let ime = &mut self.input.ime;
         ime.barrier = ime.seq;
         ime.foreign = ime.foreign.wrapping_add(1);
         ime.answer = None;
@@ -404,16 +401,15 @@ impl Phases {
     /// Ask the owner for its answer, check it against the prediction, and
     /// keep it.
     fn ask_text(&mut self) {
-        let ime = &mut self.input.ime;
-        ime.ask = false;
-        let Some(owner) = ime.owner else {
+        self.input.ime.ask = false;
+        let Some(owner) = self.input.ime_owner else {
             return;
         };
         debug_assert!(
             self.tree.table.contains(owner),
             "the owner is followed before it is asked: {owner:?} is gone"
         );
-        ime.asks += 1;
+        self.input.ime.asks += 1;
         let index = owner.index() as usize;
         let answer = self.tree.bodies[index].as_ref().and_then(|body| {
             let cx = TextInputCx::new(rect_size(&self.tree.rects[index]));
@@ -440,7 +436,7 @@ impl Phases {
     /// A pass ran `node`: when it is the owner, it is asked at the next
     /// take.
     pub(in crate::phase) fn text_ran(&mut self, node: NodeId) {
-        if self.input.ime.owner == Some(node) {
+        if self.input.ime_owner == Some(node) {
             self.input.ime.ask = true;
         }
     }
@@ -452,7 +448,7 @@ impl Phases {
     /// no layout move: when an offset changed and the owner's window origin
     /// is not the one last published, its rects are published again.
     pub(in crate::phase) fn text_after_frame(&mut self) {
-        let Some(owner) = self.input.ime.owner else {
+        let Some(owner) = self.input.ime_owner else {
             return;
         };
         let frame = self.number;
@@ -499,7 +495,7 @@ impl Phases {
             return None;
         }
         let ime = &self.input.ime;
-        let (text, origin) = match (ime.answer, ime.owner) {
+        let (text, origin) = match (ime.answer, self.input.ime_owner) {
             (Some(answer), Some(owner)) => {
                 let origin = self.origin_of(owner);
                 (Some(answer.offset(origin.x, origin.y)), origin)
@@ -511,7 +507,7 @@ impl Phases {
         ime.origin = origin;
         Some(ImeSnapshot {
             text,
-            owner: ime.owner.map_or(0, pack),
+            owner: self.input.ime_owner.map_or(0, pack),
             seq: ime.seq,
             barrier: ime.barrier,
             foreign: ime.foreign,
