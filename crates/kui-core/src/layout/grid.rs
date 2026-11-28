@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 
-use super::split::{Shares, pixels};
+use super::split::{Shares, device_px};
 use super::{Constraints, Size};
 use crate::phase::{Body, MeasureCx, PlaceCx, Rd, lane};
 
@@ -88,7 +88,7 @@ impl Body for Grid {
         };
         for (width, &track) in widths.iter_mut().zip(&self.columns) {
             *width = match track {
-                Track::Fixed(fixed) => pixels(fixed, scale),
+                Track::Fixed(fixed) => device_px(fixed, scale),
                 _ => 0,
             };
         }
@@ -97,12 +97,12 @@ impl Body for Grid {
         while let Some(cell) = next {
             next = cx.next_sibling(cell);
             if asked(self.columns[column]) {
-                let width = pixels(cx.size_of(cell, ask).width, scale);
+                let width = device_px(cx.size_of(cell, ask).width, scale);
                 widths[column] = widths[column].max(width);
             }
             column = (column + 1) % n;
         }
-        let gap = pixels(self.gap, scale);
+        let gap = device_px(self.gap, scale);
         let weight = |track: &Track| match *track {
             Track::Fraction(weight) if bounded => u64::from(weight),
             _ => 0,
@@ -111,7 +111,7 @@ impl Body for Grid {
         if sum > 0 {
             let used: u64 = widths.iter().copied().fold(0_u64, u64::saturating_add);
             let gaps = gap.saturating_mul(n as u64 - 1);
-            let free = pixels(c.max.width, scale).saturating_sub(used.saturating_add(gaps));
+            let free = device_px(c.max.width, scale).saturating_sub(used.saturating_add(gaps));
             let mut shares = Shares::new(free, sum, || self.columns.iter().map(weight));
             for (width, track) in widths.iter_mut().zip(&self.columns) {
                 let weight = weight(track);
@@ -129,7 +129,7 @@ impl Body for Grid {
                 min: Size::new(width, 0.0),
                 max: Size::new(width, c.max.height),
             };
-            row = row.max(pixels(cx.measure(cell, under).height, scale));
+            row = row.max(device_px(cx.measure(cell, under).height, scale));
             column = (column + 1) % n;
             if column == 0 || next.is_none() {
                 (height, row, rows) = (height.saturating_add(row), 0, rows + 1);
@@ -149,7 +149,7 @@ impl Body for Grid {
         if n == 0 {
             return;
         }
-        let gap = pixels(self.gap, scale);
+        let gap = device_px(self.gap, scale);
         let mut top = 0_u64;
         let mut start = cx.first_child();
         while let Some(first) = start {
@@ -157,7 +157,7 @@ impl Body for Grid {
             let mut at = Some(first);
             for _ in 0..n {
                 let Some(cell) = at else { break };
-                tallest = tallest.max(pixels(cx.child_size(cell).height, scale));
+                tallest = tallest.max(device_px(cx.child_size(cell).height, scale));
                 at = cx.next_sibling(cell);
             }
             let (mut left, mut at) = (0_u64, Some(first));
@@ -165,7 +165,7 @@ impl Body for Grid {
                 let Some(cell) = at else { break };
                 cx.place(cell, left as f32 / scale, top as f32 / scale);
                 left = left
-                    .saturating_add(pixels(cx.child_size(cell).width, scale))
+                    .saturating_add(device_px(cx.child_size(cell).width, scale))
                     .saturating_add(gap);
                 at = cx.next_sibling(cell);
             }

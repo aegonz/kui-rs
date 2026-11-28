@@ -29,7 +29,8 @@
 //! [`EdgeInsets`], plain values in logical units; the containers apply
 //! them on the device grid: an aligned child starts on a whole device
 //! pixel ([`Align::Center`] puts the odd pixel before it), and each inset
-//! is rounded to whole pixels first.
+//! is rounded to whole pixels first. [`device_px`] is that rounding, for a
+//! widget that counts its own chrome as the containers do.
 
 #![forbid(unsafe_code)]
 
@@ -50,6 +51,8 @@ pub use boxes::{AlignBox, Padding, SizedBox, Stack, StackFit};
 pub use flex::{Axis, Cross, Flex, Main, MainSize};
 #[cfg(not(all(test, loom)))]
 pub use grid::{Grid, Track};
+#[cfg(not(all(test, loom)))]
+pub use split::device_px;
 // Alignment on one axis and on both, and the space inside each edge, are
 // kui-types' own, as `Size` is (w-design ruling 12's rule: one type a
 // concept), so the core, the text engine, the renderer and the host share

@@ -1,9 +1,25 @@
 //! Whole device pixels split among slots by weight, largest remainder
 //! first.
 
-/// `value`, a length on the device grid of `scale`, in whole device
-/// pixels: 0 for a negative or non-finite one.
-pub(crate) fn pixels(value: f32, scale: f32) -> u64 {
+/// `value`, a length in logical units, in whole device pixels at `scale`:
+/// `value · scale` rounded to the nearest, a half away from zero, and 0
+/// for a negative or non-finite one.
+///
+/// It is the containers' one rounding rule: [`Padding`](super::Padding)
+/// rounds each inset with it, and a flex gap, a track and an alignment's
+/// free space are counted in its pixels. A widget that counts its own
+/// chrome uses it too, so its sizes land on the pixels a container gives
+/// it.
+///
+/// ```
+/// use kui_core::layout::device_px;
+///
+/// assert_eq!(device_px(10.5, 2.0), 21);
+/// assert_eq!(device_px(0.25, 2.0), 1);
+/// assert_eq!(device_px(-3.0, 1.0), 0);
+/// assert_eq!(device_px(f32::NAN, 2.0), 0);
+/// ```
+pub fn device_px(value: f32, scale: f32) -> u64 {
     let pixels = (value * scale).round();
     if pixels.is_finite() && pixels > 0.0 {
         pixels as u64
@@ -209,9 +225,13 @@ mod tests {
 
     #[test]
     fn lengths_count_whole_device_pixels() {
-        assert_eq!(pixels(10.5, 2.0), 21);
-        assert_eq!(pixels(4.0 / 3.0, 1.5), 2);
-        assert_eq!(pixels(-3.0, 1.0), 0);
-        assert_eq!(pixels(f32::INFINITY, 1.0), 0);
+        assert_eq!(device_px(10.5, 2.0), 21);
+        assert_eq!(device_px(4.0 / 3.0, 1.5), 2);
+        assert_eq!(device_px(-3.0, 1.0), 0);
+        assert_eq!(device_px(f32::INFINITY, 1.0), 0);
+        assert_eq!(device_px(f32::NAN, 1.0), 0);
+        // A half pixel rounds up.
+        assert_eq!(device_px(0.25, 2.0), 1);
+        assert_eq!(device_px(0.75, 2.0), 2);
     }
 }

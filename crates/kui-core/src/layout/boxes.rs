@@ -8,7 +8,7 @@
 
 use kui_types::{Align, Align2, EdgeInsets};
 
-use super::split::pixels;
+use super::split::device_px;
 use super::{Constraints, Size};
 use crate::phase::{Body, MeasureCx, PlaceCx, Rd, lane};
 
@@ -27,18 +27,18 @@ const fn lead(align: Align, free: u64) -> u64 {
 /// pixels.
 fn place_aligned(cx: &mut PlaceCx<'_>, alignment: Align2) {
     let (size, scale) = (cx.size(), cx.scale());
-    let (width, height) = (pixels(size.width, scale), pixels(size.height, scale));
+    let (width, height) = (device_px(size.width, scale), device_px(size.height, scale));
     let mut next = cx.first_child();
     while let Some(child) = next {
         next = cx.next_sibling(child);
         let child_size = cx.child_size(child);
         let x = lead(
             alignment.horizontal,
-            width.saturating_sub(pixels(child_size.width, scale)),
+            width.saturating_sub(device_px(child_size.width, scale)),
         );
         let y = lead(
             alignment.vertical,
-            height.saturating_sub(pixels(child_size.height, scale)),
+            height.saturating_sub(device_px(child_size.height, scale)),
         );
         cx.place(child, x as f32 / scale, y as f32 / scale);
     }
@@ -140,7 +140,7 @@ impl Body for AlignBox {
 /// Each of `insets` (left, top, right, bottom) in whole device pixels at
 /// `scale`.
 fn inset_pixels(insets: EdgeInsets, scale: f32) -> [u64; 4] {
-    [insets.left, insets.top, insets.right, insets.bottom].map(|inset| pixels(inset, scale))
+    [insets.left, insets.top, insets.right, insets.bottom].map(|inset| device_px(inset, scale))
 }
 
 /// Its children inside [`EdgeInsets`], in logical units (Flutter's
@@ -165,7 +165,7 @@ impl Body for Padding {
         let (across, down) = (left + right, top + bottom);
         let less = |value: f32, inset: u64| {
             if value.is_finite() {
-                pixels(value, scale).saturating_sub(inset) as f32 / scale
+                device_px(value, scale).saturating_sub(inset) as f32 / scale
             } else {
                 value
             }
@@ -175,7 +175,7 @@ impl Body for Padding {
             max: Size::new(less(c.max.width, across), less(c.max.height, down)),
         };
         let size = largest(cx, inner);
-        let more = |value: f32, inset: u64| (pixels(value, scale) + inset) as f32 / scale;
+        let more = |value: f32, inset: u64| (device_px(value, scale) + inset) as f32 / scale;
         c.constrain(Size::new(more(size.width, across), more(size.height, down)))
     }
 
