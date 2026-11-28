@@ -83,8 +83,12 @@ objc2-metal-03 = { workspace = true, features = [
 [target.'cfg(loom)'.dev-dependencies]
 loom = { version = "=0.7.2", features = ["checkpoint"] }
 
-# The OS's quit requests need AppKit's main thread: the test's own
-# `main` runs on it.
+# The OS's quit requests and the menu bar need AppKit's main thread: each
+# test's own `main` runs on it.
 [[test]]
 name = "quit_requests"
+harness = false
+
+[[test]]
+name = "menu_bar"
 harness = false
