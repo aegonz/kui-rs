@@ -62,7 +62,7 @@
 //! fn _names(
 //!     _: (Latest<u64>, LatestTx<u64>, Shared<u64>, SharedTx<u64>, ByPtr<std::sync::Arc<str>>),
 //!     _: (Memo<u32>, ActionCx<'_>, FontLibrary, FontLibraryBuilder, App, Setup<'_, '_>),
-//!     _: (StyleId, TextStyle, FontWeight, SystemFonts, Paint, Color, Point, Size),
+//!     _: (StyleId, TextStyle, TextOverflow, FontWeight, SystemFonts, Paint, Color, Point, Size),
 //!     _: (RunError, Viewport, Track, Lens<Counter, Local<u32>>, Theme, Root<Bar>),
 //!     _: (AppearanceCx<'_>, SystemAppearance, SystemColorScheme),
 //!     _: (Divider, Elevation, FieldState, FieldValue, GridLayout, InlineText, Finish),
@@ -290,7 +290,7 @@ pub mod prelude {
     pub use kui_records::Paint;
     // The fonts and the styles a label is shaped in (kui-text).
     pub use kui_text::{
-        FontLibrary, FontLibraryBuilder, FontWeight, StyleId, SystemFonts, TextStyle,
+        FontLibrary, FontLibraryBuilder, FontWeight, StyleId, SystemFonts, TextOverflow, TextStyle,
     };
     // Geometry and colour (kui-types), the window's size among them.
     pub use kui_types::{Color, Point, Size};

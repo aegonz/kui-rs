@@ -27,7 +27,7 @@ use kui_records::{
 use kui_text::edit::Selection;
 use kui_text::{
     DeclaredStyles, FontLibrary, GlyphKey, GlyphRasterizer, RasterFaces, RasterImage, StyleId,
-    TextStyle,
+    TextOverflow, TextStyle,
 };
 use kui_types::Color;
 use kui_widgets::feel::{Layout, Recipe};
@@ -82,7 +82,12 @@ fn library() -> Arc<FontLibrary> {
 
 fn text_config() -> (Config, StyleId) {
     let mut declared = DeclaredStyles::new();
-    let style = declared.declare(&TextStyle::default().font_size(14.0).max_lines(1));
+    let style = declared.declare(
+        &TextStyle::default()
+            .font_size(14.0)
+            .max_lines(1)
+            .overflow(TextOverflow::Visible),
+    );
     let cfg = Config {
         nodes: 256,
         rows: 64,
@@ -2285,13 +2290,21 @@ fn mount_field_with_style(style_spec: &TextStyle) {
 }
 
 #[test]
-#[should_panic(expected = "single-line non-ellipsized")]
+#[should_panic(expected = "single-line StyleId that is never cut")]
 fn rejects_ellipsized_single_line_style_in_debug_and_release() {
     mount_field_with_style(&TextStyle::default().font_size(14.0).single_line());
 }
 
+/// A one-line style left at the default overflow ellipsizes, so a field
+/// refuses it: it must say `Visible`.
 #[test]
-#[should_panic(expected = "single-line non-ellipsized")]
+#[should_panic(expected = "single-line StyleId that is never cut")]
+fn rejects_a_one_line_style_left_at_the_default_overflow() {
+    mount_field_with_style(&TextStyle::default().font_size(14.0).max_lines(1));
+}
+
+#[test]
+#[should_panic(expected = "single-line StyleId that is never cut")]
 fn rejects_wrapping_style_in_debug_and_release() {
     mount_field_with_style(&TextStyle::default().font_size(14.0));
 }

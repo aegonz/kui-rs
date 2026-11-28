@@ -1318,7 +1318,7 @@ mod tests {
         let mut fonts = CosmicFontSystem::new();
         let style = TextStyle::default()
             .max_lines(1)
-            .overflow(TextOverflow::Clip);
+            .overflow(TextOverflow::Visible);
 
         let unconstrained =
             TextBuffer::new(&mut fonts, "Hello World This Is A Long Text", &style, None);
@@ -1421,7 +1421,7 @@ mod tests {
             assert_eq!(work.texts_shaped, 1, "{style:?}: shaped once");
             let plain = TextStyle {
                 shape: crate::ShapeAttrs {
-                    overflow: TextOverflow::Clip,
+                    overflow: TextOverflow::Visible,
                     ..style.shape
                 },
                 ..style
@@ -1436,7 +1436,7 @@ mod tests {
             );
         }
         let style = TextStyle::default().single_line();
-        let clip = style.overflow(TextOverflow::Clip);
+        let visible = style.overflow(TextOverflow::Visible);
         let hebrew = "\u{5e9}\u{5dc}\u{5d5}\u{5dd} \u{5e2}\u{5d5}\u{5dc}\u{5dd} \u{5e9}\u{5dc}\u{5d5}\u{5dd}";
         for (text, read) in [(text, true), (hebrew, false)] {
             let before = TextCounters::this_thread();
@@ -1454,7 +1454,7 @@ mod tests {
                 assert!(work.texts_shaped > 4, "{text:?}: the search probes");
             }
             let shown = cut.buffer().lines[0].text().to_string();
-            let fresh = TextBuffer::new(&mut fonts, &shown, &clip, None);
+            let fresh = TextBuffer::new(&mut fonts, &shown, &visible, None);
             assert!(!laid_out(&cut).is_empty(), "anchor: glyphs");
             assert_eq!(
                 laid_out(&cut),
@@ -1569,10 +1569,10 @@ mod tests {
         let mut searches = [0_u64; 2];
         let mut scratch = EllipsisScratch::default();
         for style in &styles {
-            let clip = style.overflow(TextOverflow::Clip);
+            let visible = style.overflow(TextOverflow::Visible);
             let mut cached = [None; 2];
             for (searching, text) in texts {
-                let whole = TextBuffer::new(&mut fonts, text, &clip, None).width();
+                let whole = TextBuffer::new(&mut fonts, text, &visible, None).width();
                 // Thirteen widths from 1 px to just past the whole text.
                 for step in 0..=12_u8 {
                     let width = 1.0 + (whole * f32::from(step) / 12.0).floor();
@@ -1605,7 +1605,7 @@ mod tests {
                             if shaped {
                                 // The buffer holds the cut's shape.
                                 let fresh =
-                                    TextBuffer::with_flags(&mut fonts, &cut, &clip, None, flags);
+                                    TextBuffer::with_flags(&mut fonts, &cut, &visible, None, flags);
                                 assert_eq!(
                                     laid_out(&held(buffer, style)),
                                     laid_out(&fresh),
@@ -1661,9 +1661,9 @@ mod tests {
             .font_size(9.0)
             .letter_spacing(-4.0)
             .single_line();
-        let clip = style.overflow(TextOverflow::Clip);
+        let visible = style.overflow(TextOverflow::Visible);
         let text = "WW";
-        let width = TextBuffer::new(&mut fonts, text, &clip, None).width() - 1.0;
+        let width = TextBuffer::new(&mut fonts, text, &visible, None).width() - 1.0;
         let mut buffer = Buffer::new_empty(PLACEHOLDER_METRICS);
         let mut scratch = EllipsisScratch::default();
         let mut metrics = None;
@@ -1689,7 +1689,7 @@ mod tests {
         assert_eq!(cut, "WW...", "anchor: the text and the ellipsis fit");
         assert_eq!(Some(cut.clone()), searched(&mut fonts, text, &style, width));
         assert_eq!((work.texts_shaped, work.cut_searches), (3, 0));
-        let fresh = TextBuffer::new(&mut fonts, &cut, &clip, None);
+        let fresh = TextBuffer::new(&mut fonts, &cut, &visible, None);
         assert_eq!(laid_out(&held(buffer, &style)), laid_out(&fresh));
         // Second call with cached ellipsis metrics skips shaping `"..."` (2 shapes).
         let mut buffer = Buffer::new_empty(PLACEHOLDER_METRICS);
@@ -1975,8 +1975,8 @@ mod tests {
         let mut cuts = 0;
         for size in [9.0, 14.0, 23.0, 31.0] {
             let label = TextStyle::default().font_size(size).single_line();
-            let clip = label.overflow(TextOverflow::Clip);
-            let whole = TextBuffer::new(&mut fonts, text, &clip, None).width();
+            let visible = label.overflow(TextOverflow::Visible);
+            let whole = TextBuffer::new(&mut fonts, text, &visible, None).width();
             for eighths in 1..8_u8 {
                 let width = (whole * f32::from(eighths) / 8.0).floor();
                 let at = format!("{size} px at {width} px");
@@ -2268,7 +2268,9 @@ mod gpu17 {
     fn each_input_shapes_as_one_line_in_a_single_line_style() {
         let mut fonts = CosmicFontSystem::new();
         for style in [
-            TextStyle::default().max_lines(1),
+            TextStyle::default()
+                .max_lines(1)
+                .overflow(TextOverflow::Visible),
             TextStyle::default().single_line(),
         ] {
             for input in inputs() {

@@ -129,8 +129,11 @@ struct Styles {
 
 fn make_styles() -> Styles {
     let mut declared = DeclaredStyles::new();
-    let body = declared.declare(&TextStyle::default().font_size(14.0).max_lines(1));
-    let bold = declared.declare(&TextStyle::default().font_size(16.0).bold().max_lines(1));
+    let line = TextStyle::default()
+        .max_lines(1)
+        .overflow(TextOverflow::Visible);
+    let body = declared.declare(&line.font_size(14.0));
+    let bold = declared.declare(&line.font_size(16.0).bold());
     let ellipsis = declared.declare(
         &TextStyle::default()
             .font_size(14.0)

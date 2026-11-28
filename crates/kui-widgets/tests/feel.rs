@@ -1172,7 +1172,7 @@ fn wt_seam_part_chassis_and_theme_getters() {
     use kui_core::node::{RecordReserve, SegmentSpec};
     use kui_core::phase::{Config, Phases, TextConfig};
     use kui_records::{DeltaCapacity, FrameDelta, KindId};
-    use kui_text::{DeclaredStyles, TextStyle};
+    use kui_text::{DeclaredStyles, TextOverflow, TextStyle};
     use kui_widgets::{Button, ChassisSpec, FieldState, TextField, Toggle, Widget};
 
     // 1. Part::chassis() owns quads, single-run reserve, rows, and segment.
@@ -1225,7 +1225,12 @@ fn wt_seam_part_chassis_and_theme_getters() {
     //    with focus rings active and assert over_reserve == 0, chunk_moves == 0,
     //    and drawn runs fit inside the folded single-run reserves.
     let mut styles = DeclaredStyles::new();
-    let style = styles.declare(&TextStyle::default().font_size(13.0).max_lines(1));
+    let style = styles.declare(
+        &TextStyle::default()
+            .font_size(13.0)
+            .max_lines(1)
+            .overflow(TextOverflow::Visible),
+    );
     let font_lib = std::sync::Arc::new(kui_text::testing::plex_sans());
     let cfg = Config {
         nodes: 128,

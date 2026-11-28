@@ -539,12 +539,16 @@ mod tests {
         let styles = [
             TextStyle::default(),
             TextStyle::default().single_line(),
-            TextStyle::default().max_lines(1),
+            TextStyle::default()
+                .max_lines(1)
+                .overflow(TextOverflow::Visible),
             TextStyle::default()
                 .max_lines(2)
                 .overflow(TextOverflow::Ellipsis),
-            TextStyle::default().max_lines(2),
-            TextStyle::default().overflow(TextOverflow::Ellipsis),
+            TextStyle::default()
+                .max_lines(2)
+                .overflow(TextOverflow::Visible),
+            TextStyle::default().overflow(TextOverflow::Visible),
             TextStyle::default()
                 .letter_spacing(1.5)
                 .max_lines(2)

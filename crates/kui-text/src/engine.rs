@@ -2054,7 +2054,9 @@ pub(crate) mod tests {
             assert!(!shaped.fit.truncated, "{text:?} is within its budget");
         }
         // Wrapping text with no ellipsis is not cut.
-        let plain = TextStyle::default().max_lines(2);
+        let plain = TextStyle::default()
+            .max_lines(2)
+            .overflow(TextOverflow::Visible);
         assert!(
             !engine
                 .shape_style("one\ntwo\nthree", &plain, None, 1.0)
@@ -2152,11 +2154,13 @@ pub(crate) mod tests {
             WidthKey::Px(80),
             "ellipsis keys on its width"
         );
-        let clip = TextStyle::default().max_lines(1);
+        let visible = TextStyle::default()
+            .max_lines(1)
+            .overflow(TextOverflow::Visible);
         assert_eq!(
-            key(&clip, Some(80)),
+            key(&visible, Some(80)),
             WidthKey::Unbounded,
-            "single-line clip text"
+            "single-line visible text"
         );
         let max = crate::text_key::MAX_EXACT_PX;
         assert_eq!(key(&style, Some(max)), WidthKey::Px(max));
@@ -2848,7 +2852,11 @@ pub(crate) mod tests {
             base.font_size(13.0)
                 .max_lines(2)
                 .overflow(TextOverflow::Ellipsis),
-            base.font_size(16.0).bold().italic().max_lines(1),
+            base.font_size(16.0)
+                .bold()
+                .italic()
+                .max_lines(1)
+                .overflow(TextOverflow::Visible),
         ];
         let scales = [1.0_f32, 2.0, 1.25, 0.5, 2.0, 1.0];
         let widths = [None, Some(40), Some(200), Some(crate::MAX_EXACT_PX + 1)];

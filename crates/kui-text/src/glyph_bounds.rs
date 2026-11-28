@@ -564,7 +564,7 @@ mod tests {
         let capped = base
             .font_size(16.0)
             .max_lines(2)
-            .overflow(TextOverflow::Clip);
+            .overflow(TextOverflow::Visible);
         let shaped = engine
             .shape_style(
                 "one two three four five six seven eight",

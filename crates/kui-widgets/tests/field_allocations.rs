@@ -30,7 +30,7 @@ use kui_core::phase::{
 use kui_core::visits::Visits;
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_records::{DeltaCapacity, FrameDelta};
-use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextStyle};
+use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextOverflow, TextStyle};
 use kui_widgets::feel::Recipe;
 use kui_widgets::theme::Srgb;
 use kui_widgets::{
@@ -192,7 +192,12 @@ struct Rig {
 impl Rig {
     fn new() -> Self {
         let mut declared = DeclaredStyles::new();
-        let style = declared.declare(&TextStyle::default().font_size(14.0).max_lines(1));
+        let style = declared.declare(
+            &TextStyle::default()
+                .font_size(14.0)
+                .max_lines(1)
+                .overflow(TextOverflow::Visible),
+        );
         let cfg = Config {
             nodes: 128,
             rows: 32,
@@ -513,7 +518,12 @@ fn assert_switches_and_unseen_string(rig: &mut Rig) {
         s
     };
     let mut twin_declared = DeclaredStyles::new();
-    let twin_style = twin_declared.declare(&TextStyle::default().font_size(14.0).max_lines(1));
+    let twin_style = twin_declared.declare(
+        &TextStyle::default()
+            .font_size(14.0)
+            .max_lines(1)
+            .overflow(TextOverflow::Visible),
+    );
     let (mut twin_engine, _) = kui_text::TextEngine::prepared(&library(), &twin_declared);
     {
         let lease = rig.phases.lease();

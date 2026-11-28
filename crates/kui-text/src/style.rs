@@ -103,15 +103,23 @@ impl TextDecoration {
     };
 }
 
-/// Text overflow behavior.
+/// What text does when it is wider, or has more lines, than it may show.
+///
+/// Text clips nowhere itself: a container that clips its children (a
+/// clipped surface, a tile's frame) cuts whatever is drawn past it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum TextOverflow {
-    /// Clip text at the boundary.
+    /// Cut the text to fit and end it in an ellipsis (…): a single line at
+    /// its width, wrapping text at its last line, `max_lines`. Text that
+    /// fits is shaped and drawn as it is. Text with no line cap
+    /// (`max_lines` 0) wraps and is never cut.
     #[default]
-    Clip,
-    /// Show ellipsis (...) when text overflows.
     Ellipsis,
-    /// Allow text to overflow its bounds.
+    /// Never cut. A single line keeps its whole width whatever width it is
+    /// given, so it draws past its box when it is wider; wrapping text
+    /// still breaks at its width and keeps its first `max_lines` lines,
+    /// with no mark where it stops. For text whose owner places it, as a
+    /// text field scrolls its line.
     Visible,
 }
 
@@ -190,7 +198,7 @@ impl Default for ShapeAttrs {
             weight: FontWeight::Normal,
             style: FontStyle::Normal,
             shaping: TextShaping::Advanced,
-            overflow: TextOverflow::Clip,
+            overflow: TextOverflow::Ellipsis,
             max_lines: 0,
             line_height: 1.4,
             letter_spacing: 0.0,
@@ -350,7 +358,9 @@ impl TextStyle {
         self
     }
 
-    /// Create a single-line style with ellipsis overflow.
+    /// A single line that ellipsizes when it is wider than its box: the
+    /// default overflow with `max_lines(1)`, and it sets the overflow back
+    /// to [`TextOverflow::Ellipsis`] if it was changed.
     #[inline]
     pub fn single_line(mut self) -> Self {
         self.shape.max_lines = 1;
@@ -444,11 +454,20 @@ mod tests {
         assert!(TextDecoration::STRIKETHROUGH.strikethrough);
     }
 
+    /// Text ellipsizes unless it is asked not to: a single-line label cut
+    /// to its box says so.
     #[test]
-    fn test_text_overflow() {
-        assert_eq!(TextOverflow::default(), TextOverflow::Clip);
-        let _ = TextOverflow::Ellipsis;
-        let _ = TextOverflow::Visible;
+    fn text_ellipsizes_by_default() {
+        assert_eq!(TextOverflow::default(), TextOverflow::Ellipsis);
+        assert_eq!(ShapeAttrs::default().overflow, TextOverflow::Ellipsis);
+        let label = TextStyle::default().max_lines(1);
+        assert_eq!(label.shape.overflow, TextOverflow::Ellipsis);
+        assert_eq!(label, TextStyle::default().single_line());
+        // The control: the mode that never cuts is still there.
+        let visible = label.overflow(TextOverflow::Visible);
+        assert_eq!(visible.shape.overflow, TextOverflow::Visible);
+        assert_ne!(visible, label);
+        assert_eq!(visible.single_line(), label, "single_line ellipsizes again");
     }
 
     #[test]
@@ -463,7 +482,7 @@ mod tests {
         assert_eq!(style.shape.line_height, 1.4);
         assert_eq!(style.shape.letter_spacing, 0.0);
         assert_eq!(style.align, Align2::LEFT_TOP);
-        assert_eq!(style.shape.overflow, TextOverflow::Clip);
+        assert_eq!(style.shape.overflow, TextOverflow::Ellipsis);
         assert_eq!(style.shape.max_lines, 0);
         assert_eq!(style.shape.shaping, TextShaping::Advanced);
     }
@@ -527,7 +546,7 @@ mod tests {
             .line_height(1.5)
             .letter_spacing(0.5)
             .align(Align2::CENTER_CENTER)
-            .overflow(TextOverflow::Ellipsis)
+            .overflow(TextOverflow::Visible)
             .max_lines(3);
 
         assert_eq!(style.font_size, 20.0);
@@ -538,7 +557,7 @@ mod tests {
         assert_eq!(style.shape.line_height, 1.5);
         assert_eq!(style.shape.letter_spacing, 0.5);
         assert_eq!(style.align, Align2::CENTER_CENTER);
-        assert_eq!(style.shape.overflow, TextOverflow::Ellipsis);
+        assert_eq!(style.shape.overflow, TextOverflow::Visible);
         assert_eq!(style.shape.max_lines, 3);
     }
 

@@ -554,19 +554,20 @@ impl<S: CoreState> FieldSource for Lens<S, FieldState> {
 ///
 /// Construct with [`TextField::new`] (standalone `StateId<FieldState>`) or
 /// [`TextField::of`] (a [`FieldState`] field inside an app form's `state!`
-/// struct). `style` must be a single-line, non-ellipsized declared [`StyleId`]
-/// (`TextStyle::default().max_lines(1)`, keeping the default
-/// [`TextOverflow::Clip`] rather than `.single_line()` which enables ellipsis
-/// truncation); this contract is enforced in both debug and release builds when
+/// struct). `style` must be a declared [`StyleId`] of one line that is never
+/// cut (`TextStyle::default().max_lines(1).overflow(TextOverflow::Visible)`:
+/// the field scrolls its line, so the default ellipsis would cut the text
+/// it edits); this contract is enforced in both debug and release builds when
 /// the field measures.
 ///
 /// ```
 /// use kui_core::phase::{Config, Phases};
-/// use kui_text::{DeclaredStyles, TextStyle};
+/// use kui_text::{DeclaredStyles, TextOverflow, TextStyle};
 /// use kui_widgets::{FieldState, TextField};
 ///
 /// let mut declared = DeclaredStyles::new();
-/// let style = declared.declare(&TextStyle::default().font_size(14.0).max_lines(1));
+/// let line = TextStyle::default().font_size(14.0).max_lines(1);
+/// let style = declared.declare(&line.overflow(TextOverflow::Visible));
 /// let mut phases = Phases::new(Config::default(), || {}, ());
 /// let field_st = phases.lease().insert_state(FieldState::new);
 ///
@@ -580,7 +581,7 @@ impl<S: CoreState> FieldSource for Lens<S, FieldState> {
 pub struct TextField<Src = StateId<FieldState>, OnChg = (), OnSub = ()> {
     /// Window-scoped editing state handle or lens.
     pub source: Src,
-    /// Declared single-line non-ellipsized text style.
+    /// Declared single-line text style that is never cut ([`TextOverflow::Visible`]).
     pub style: StyleId,
     /// Optional placeholder shown in [`Token::MutedDim`] when text is empty.
     pub placeholder: Option<Text>,
@@ -1246,8 +1247,8 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Body
             cx.text_style(field.style).is_none_or(|s| {
                 s.shape.max_lines == 1 && s.shape.overflow != TextOverflow::Ellipsis
             }),
-            "TextField requires a single-line non-ellipsized StyleId \
-             (`TextStyle::default().max_lines(1)` with `TextOverflow::Clip`, not `.single_line()`)"
+            "TextField requires a single-line StyleId that is never cut \
+             (`TextStyle::default().max_lines(1).overflow(TextOverflow::Visible)`)"
         );
         let layout = field.look.layout(rd, Part::Bay);
         let insets = layout.insets;
@@ -1667,7 +1668,12 @@ mod tests {
     fn caret_stop_cache_reuses_cached_shape_and_recomputes_on_text_or_scale_change() {
         let library = kui_text::testing::plex_sans();
         let mut declared = kui_text::DeclaredStyles::new();
-        let style = declared.declare(&kui_text::TextStyle::default().font_size(14.0).max_lines(1));
+        let style = declared.declare(
+            &kui_text::TextStyle::default()
+                .font_size(14.0)
+                .max_lines(1)
+                .overflow(TextOverflow::Visible),
+        );
         let (mut engine, _) = TextEngine::prepared(&library, &declared);
         let mut cache = CaretStopCache::new();
 

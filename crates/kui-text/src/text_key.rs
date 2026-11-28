@@ -32,7 +32,7 @@ pub(crate) const fn ellipsis_truncates(style: &TextStyle) -> bool {
 }
 
 /// Whether bounded widths for `style` key on [`WidthKey::Px`] rather than
-/// collapsing to [`WidthKey::Unbounded`] (single-line non-ellipsis text is
+/// collapsing to [`WidthKey::Unbounded`] (single-line `Visible` text is
 /// shaped unbounded).
 #[inline]
 pub(crate) const fn bounds_width(style: &TextStyle) -> bool {
@@ -60,7 +60,7 @@ impl WidthKey {
     /// The lane of an engine request at `max_width_px` whole device pixels
     /// when `bounds_width` says whether the style keys on bounded widths
     /// (`ellipsis_truncates(style) || style.shape.max_lines != 1`: single-line
-    /// non-ellipsis text is shaped unbounded). A width past [`MAX_EXACT_PX`]
+    /// `Visible` text is shaped unbounded). A width past [`MAX_EXACT_PX`]
     /// is unbounded.
     #[inline]
     pub(crate) const fn for_px_bounded(bounds_width: bool, max_width_px: Option<u32>) -> Self {
@@ -560,10 +560,13 @@ mod tests {
             WidthKey::Unbounded,
             "past the exact range"
         );
-        let single = TextStyle::default().max_lines(1);
-        assert_eq!(key("a", &single, Some(100)).width(), WidthKey::Unbounded);
-        let ellipsis = TextStyle::default().single_line();
-        assert_eq!(key("a", &ellipsis, Some(100)).width(), WidthKey::Px(100));
+        let visible = TextStyle::default()
+            .max_lines(1)
+            .overflow(TextOverflow::Visible);
+        assert_eq!(key("a", &visible, Some(100)).width(), WidthKey::Unbounded);
+        let label = TextStyle::default().max_lines(1);
+        assert_eq!(key("a", &label, Some(100)).width(), WidthKey::Px(100));
+        assert_eq!(label, TextStyle::default().single_line());
         assert_eq!(WidthKey::Px(100).shaping_width(), Some(100.0));
         assert_eq!(WidthKey::Unbounded.shaping_width(), None);
     }
@@ -609,7 +612,7 @@ mod tests {
             .font_size(20.0)
             .line_height(1.8)
             .max_lines(3)
-            .overflow(TextOverflow::Clip);
+            .overflow(TextOverflow::Visible);
         assert_eq!(
             TextKey::scaled_px("other", &different_layout, Some(80), 1.0).ellipsis_style_key(),
             hinted,
