@@ -40,16 +40,21 @@
 //!   every later event queues behind it so none overtakes it, and the main
 //!   thread sends them on at each turn, waking again after [`OUTBOX_RETRY`]
 //!   until none is left.
-//! - **Close.** The close button asks the loop to end and hides the
-//!   window. The main thread waits for the UI thread to end, for at most
+//! - **Close and quit.** The close button, the app menu's Quit (⌘Q) and
+//!   the OS's quit request (the Dock's Quit, the app switcher's ⌘Q, a
+//!   logout, a restart or a shutdown: kui-host's [`QuitRequests`]) each
+//!   ask the loop to end and hide the window, once. The main thread waits
+//!   for the UI thread to end, for at most
 //!   [`UI_THREAD_EXIT_TIMEOUT`] after the close, then drops the window and
 //!   exits the event loop. The UI thread's surface holds the window too, so
 //!   the main thread's reference is the last only once that thread has
 //!   ended: winit closes a window on the main thread and waits for it there
 //!   (D4, [`kui_host::app::ui_thread`]). A UI thread still running at the
 //!   timeout is detached, and the main thread keeps its reference for good,
-//!   so the window is never dropped elsewhere. A panic on the UI thread
-//!   closes the window, and [`run`] returns [`RunError::Died`].
+//!   so the window is never dropped elsewhere. [`run`] then returns
+//!   `Ok(())`, on every one of these paths, so the app can save before it
+//!   exits. A panic on the UI thread closes the window, and [`run`] returns
+//!   [`RunError::Died`].
 //!
 //! **Costs**, all on the main thread and none on the frame path:
 //! - per OS input event, the translator's stamp (a clock read and the
@@ -80,6 +85,7 @@ use kui_host::app::host_calls::{
     HostCallCell, HostCallSink, HostCallTarget, ImeMode, WindowCalls, make_owed_host_calls,
 };
 use kui_host::app::ime_slot::ime_slot;
+use kui_host::app::quit::QuitRequests;
 use kui_host::app::translate::InputTranslator;
 use kui_host::app::ui_thread::{UI_THREAD_EXIT_TIMEOUT, UiThread, UiThreadExit, UiThreadHandle};
 use kui_host::app::vsync_select::window_vsync_source;
@@ -384,8 +390,15 @@ impl std::error::Error for OpenError {
 ///
 /// Call it on the main thread, once per process: winit makes one event
 /// loop per process, and a second call returns [`RunError::EventLoop`].
-/// Quitting from the app's menu ends the process inside `run`, after the
-/// UI thread has been joined, so `run` does not return then.
+///
+/// It returns `Ok(())` once the window has closed, whichever way it was
+/// asked to: its close button, the app menu's Quit (⌘Q), or the OS's quit
+/// request (the Dock's Quit, the app switcher's ⌘Q, a logout, a restart or
+/// a shutdown). By then the UI thread has been joined, or detached after
+/// [`UI_THREAD_EXIT_TIMEOUT`], and the window is gone; the process exits
+/// only when the app's `main` ends, so the app saves after `run` returns.
+/// The OS waits for a logout's or a shutdown's quit to finish, but not for
+/// ever: an app keeps the save short.
 ///
 /// `root` runs once on the main thread, before the window's UI thread
 /// starts, with a [`SetupCx`] holding the window's [`kui_core::phase::Lease`]
@@ -466,6 +479,7 @@ where
         adapter,
         shared,
         clock: Rc::new(RefCell::new(EventClock::new())),
+        quit: None,
         open: None,
         result: Ok(()),
     };
@@ -487,6 +501,8 @@ enum Notice {
     Calls,
     /// macOS posted a motion or power preference change (`F-219`).
     SystemPreferences,
+    /// The app menu's Quit or the OS's quit request ([`QuitRequests`]).
+    Quit,
 }
 
 /// Wakes the main thread, through the event loop's proxy, to make a
@@ -518,6 +534,9 @@ struct App {
     /// Stamps every window's input: one per host, shared with the text
     /// view, and borrowed only while it stamps.
     clock: Rc<RefCell<EventClock>>,
+    /// The OS's quit requests, sent here as [`Notice::Quit`] from the
+    /// first resume on (`None` before it, and off macOS).
+    quit: Option<QuitRequests>,
     open: Option<Open>,
     result: Result<(), RunError>,
 }
@@ -1157,7 +1176,41 @@ fn host_event(
     }
 }
 
+/// Start ending the run, once: hide the window with `hide`, ask its UI
+/// thread to end, and set `closing` to the instant the main thread gives up
+/// waiting for it, [`UI_THREAD_EXIT_TIMEOUT`] after `now`. The UI thread's
+/// exit notice then ends the run, or `about_to_wait` does at that instant.
+/// Whether this call started it: a close or a quit asked again while the
+/// run is ending changes nothing.
+fn begin_close<W: ?Sized>(
+    closing: &mut Option<Instant>,
+    thread: &UiThreadHandle,
+    window: &W,
+    hide: impl FnOnce(&W),
+    now: Instant,
+) -> bool {
+    if closing.is_some() {
+        return false;
+    }
+    hide(window);
+    thread.request_shutdown();
+    *closing = Some(now + UI_THREAD_EXIT_TIMEOUT);
+    true
+}
+
 impl Open {
+    /// The close button, the menu's Quit or the OS's quit request: end the
+    /// run ([`begin_close`]).
+    fn request_close(&mut self) {
+        begin_close(
+            &mut self.closing,
+            &self.thread,
+            &*self.window,
+            |window: &Window| window.set_visible(false),
+            Instant::now(),
+        );
+    }
+
     /// Make the host calls the window owes, if any, then let the text view
     /// take the UI thread's latest snapshot (one atomic load with none new),
     /// and send on the events the outbox holds.
@@ -1290,6 +1343,13 @@ impl ApplicationHandler<Notice> for App {
         let Some(make) = self.make.take() else {
             return;
         };
+        // winit has made the app menu by the first resume: its Quit, and
+        // the OS's quit request, end the loop from here on.
+        let proxy = self.proxy.clone();
+        self.quit = QuitRequests::install(move || {
+            // An event loop that has exited ignores it.
+            let _ = proxy.send_event(Notice::Quit);
+        });
         match self.open(event_loop, make) {
             Ok(open) => self.open = Some(open),
             Err(error) => {
@@ -1321,12 +1381,8 @@ impl ApplicationHandler<Notice> for App {
             text.focus_changed(*focused);
         }
         open.forward(&event);
-        if matches!(event, WindowEvent::CloseRequested) && open.closing.is_none() {
-            // The UI thread's exit notice ends the run; `about_to_wait`
-            // gives up on it after the timeout.
-            open.window.set_visible(false);
-            open.thread.request_shutdown();
-            open.closing = Some(Instant::now() + UI_THREAD_EXIT_TIMEOUT);
+        if matches!(event, WindowEvent::CloseRequested) {
+            open.request_close();
         }
     }
 
@@ -1368,6 +1424,10 @@ impl ApplicationHandler<Notice> for App {
                     open.follow_system_preferences();
                 }
             }
+            Notice::Quit => match &mut self.open {
+                Some(open) => open.request_close(),
+                None => event_loop.exit(),
+            },
             Notice::Ended | Notice::Died => {
                 if notice == Notice::Died {
                     self.result = Err(RunError::Died);
@@ -1380,7 +1440,9 @@ impl ApplicationHandler<Notice> for App {
     }
 
     fn exiting(&mut self, event_loop: &ActiveEventLoop) {
-        // The app quits another way (the menu's Quit): end the loop first.
+        // The loop ends after a close (nothing is left to do), or because
+        // code outside KUI called AppKit's `terminate:`, which ends the
+        // process after this: end the window first.
         self.close(event_loop, UI_THREAD_EXIT_TIMEOUT);
     }
 }
@@ -1960,6 +2022,57 @@ mod tests {
             let attributes = window_attributes(&limited(size, min, max));
             assert!(attributes.is_ok(), "{min:?} {max:?}");
         }
+    }
+
+    /// A2: the close button, the menu's Quit and the OS's quit request all
+    /// start one close: the window hidden, the UI thread asked to end
+    /// (and it ends), and the instant the main thread gives up set. Asked
+    /// again while the run ends (a second ⌘Q, a quit after the close
+    /// button), nothing changes. The join then finds the thread ended and
+    /// the window drops on the main thread, as after any close.
+    #[test]
+    fn a_close_or_a_quit_starts_one_close_that_ends_the_ui_thread() {
+        use kui_host::app::wake::WakeReason;
+
+        let wake = WakeSlot::new();
+        let looping = Arc::clone(&wake);
+        let (ended_tx, ended) = mpsc::channel();
+        let handle = UiThread {
+            name: "kui-ui-quit-test".to_owned(),
+            on_exit: Some(Box::new(move || {
+                let _ = ended_tx.send(());
+            })),
+            on_death: None,
+        }
+        .spawn_with(Arc::clone(&wake), move || {
+            // The window loop's top: it ends at `SHUTDOWN`.
+            while !looping.take_channels().contains(WakeReason::SHUTDOWN) {
+                looping.wait();
+            }
+        })
+        .expect("spawn");
+        // The control: the thread runs until asked.
+        assert!(ended.recv_timeout(Duration::from_millis(50)).is_err());
+        let (dropped_tx, dropped) = mpsc::channel();
+        let window = Arc::new(DropProbe(dropped_tx));
+        let hides = Cell::new(0);
+        let hide = |_: &DropProbe| hides.set(hides.get() + 1);
+        let (mut closing, now) = (None, Instant::now());
+        assert!(begin_close(&mut closing, &handle, &*window, hide, now));
+        assert_eq!(closing, Some(now + UI_THREAD_EXIT_TIMEOUT));
+        assert_eq!(hides.get(), 1, "hidden at once");
+        let later = now + Duration::from_millis(100);
+        assert!(!begin_close(&mut closing, &handle, &*window, hide, later));
+        assert_eq!(closing, Some(now + UI_THREAD_EXIT_TIMEOUT), "kept");
+        assert_eq!(hides.get(), 1, "hidden once");
+        ended
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the UI thread ended at the shutdown");
+        let exit = end(handle, window, UI_THREAD_EXIT_TIMEOUT, |_| {
+            unreachable!("an ended thread's window is not hidden again")
+        });
+        assert_eq!(exit, UiThreadExit::Returned);
+        assert_eq!(dropped.try_recv(), Ok(thread::current().id()));
     }
 
     /// A resize reaches the loop in points, at the window's scale, and

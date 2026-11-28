@@ -71,6 +71,8 @@ objc2-foundation-03 = { package = "objc2-foundation", version = "0.3.2", default
     "NSProcessInfo",
     "NSRunLoop",
     "NSString",
+    # kui-host's quit requests handle the quit Apple Event (A2).
+    "NSAppleEventManager",
     # The window's Metal layer follows its view's layer by key-value
     # observing, as raw-window-metal's layer does.
     "NSDictionary",
@@ -102,6 +104,9 @@ objc2-app-kit-03 = { package = "objc2-app-kit", version = "0.3.2", default-featu
     "NSFont",
     "NSTextInputClient",
     "NSTextInputContext",
+    # kui-host's quit requests point the menu's Quit at their target (A2).
+    "NSMenu",
+    "NSMenuItem",
 ] }
 objc2-quartz-core-03 = { package = "objc2-quartz-core", version = "0.3.2", default-features = false, features = [
     "std",
