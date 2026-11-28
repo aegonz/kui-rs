@@ -681,10 +681,11 @@ mod tests {
     use kui_frame::timings::{FrameOutcome, FrameStage, FrameTimings, PresentedSource};
     use kui_records::{DeltaCapacity, EmitterKind, EmitterRec, FrameDelta, PresentTime, RowIndex};
     use kui_text::FontLibraryBuilder;
-    use kui_widgets::{ButtonBody, CueWatch, OnToggle, Themes};
+    use kui_widgets::{ButtonBody, CueWatch, OnToggle, Themes, ToggleBody};
 
     use super::gallery::{
-        APP_BURST, Catalog, Gallery, GalleryState, LaneBody, LaneKind, SPAN, SendLanes, SetMotion,
+        APP_BURST, Catalog, Gallery, GalleryState, LaneBody, LaneKind, SPAN, SendLanes, SetFeel,
+        SetMotion,
     };
     use super::{
         Allocs, Counts, Folder, FrameTimingsRing, GAPS, HOLD, Probe, Seen, Tally, hooks, line,
@@ -1246,6 +1247,30 @@ mod tests {
         let _ = themes.set_palette(&mut rig.phases.lease(), rig.catalog.palettes[1]);
         rig.frame();
         assert!(rig.phases.palette_fading(), "the palette cross-fades");
+    }
+
+    #[test]
+    fn the_feel_keys_check_the_feel_the_window_holds() {
+        let mut rig = Rig::new();
+        let keys = rig.nodes::<ToggleBody<SetFeel>>();
+        assert_eq!(keys.len(), 2, "Still feel and Rubber");
+        let (still, rubber) = (rig.catalog.still, rig.catalog.rubber);
+        // The window's feel, and the pick the keys are checked by.
+        let held = |rig: &mut Rig| {
+            let lease = rig.phases.lease();
+            let pick = *lease
+                .state(rig.catalog.state)
+                .expect("state")
+                .feel
+                .get(&lease);
+            (rig.catalog.themes.feel(&lease), pick)
+        };
+        assert_eq!(held(&mut rig), (rubber, rubber), "it opens on Rubber");
+        for (key, feel) in [(keys[0], still), (keys[1], rubber), (keys[1], rubber)] {
+            rig.click(key);
+            rig.frame();
+            assert_eq!(held(&mut rig), (feel, feel));
+        }
     }
 
     #[test]
