@@ -1385,6 +1385,68 @@ fn the_text_clients_slot_follows_the_frames_and_the_cover() {
     );
 }
 
+/// A covered window does no work, so the text client catches up at the
+/// uncover: a text input dispatched while covered is stored at its
+/// dispatch with no measured rects, and a lease's focus change while
+/// covered waits; the first frame after the uncover stores both, measured,
+/// and the IME mode goes after that store.
+#[test]
+fn the_text_client_catches_up_on_the_first_frame_after_an_uncover() {
+    let (slot, tx) = ime_slot(ImeSnapshot::NONE);
+    let main = Arc::new(MainSide {
+        cell: OnceLock::new(),
+        slot: Mutex::new(slot),
+        seen: Mutex::default(),
+    });
+    let sink = Arc::clone(&main) as Arc<dyn HostCallSink>;
+    let calls = Arc::new(HostCallCell::new(WindowId::next(), sink));
+    main.cell.set(Arc::downgrade(&calls)).unwrap();
+    let mut core = Core::with_calls(None, Some(calls)).with_ime_slot(tx);
+    let seen = || std::mem::take(&mut *main.seen.lock().unwrap());
+    let load = || main.slot.lock().unwrap().load();
+    let root = core.core.root();
+    {
+        let mut lease = core.core.lease();
+        let flags = POINTER_KEYS | NodeFlags::FOCUSABLE | NodeFlags::TEXT_INPUT;
+        lease.set_flags(root, flags).unwrap();
+        lease.focus(Some(root));
+    }
+    core.event(&moved(1.0, 1.0, core.now));
+    core.build();
+    let owner = load().owner;
+    assert_ne!(owner, 0, "the focus takes text");
+    assert_eq!(seen(), [(ImeMode::Text, owner)]);
+    core.event(&WindowEvent::Occluded { occluded: true });
+    let typed = text_input(
+        TextInputEvent::Insert {
+            text: "a".into(),
+            replace: None,
+        },
+        core.now,
+    );
+    core.event(&typed);
+    let read = load();
+    assert_eq!(
+        (read.owner, read.seq, read.geometry_ok),
+        (owner, seq_of(&typed), false),
+        "covered: the text input is stored at its dispatch, unmeasured"
+    );
+    core.core.lease().focus(None);
+    assert!(matches!(core.next_wake(), ControlFlow::Break));
+    assert_eq!(load().owner, owner, "covered: the focus change waits");
+    assert!(seen().is_empty(), "covered: no mode for it");
+    core.event(&WindowEvent::Occluded { occluded: false });
+    core.next_wake();
+    core.build();
+    let read = load();
+    assert_eq!(
+        (read.owner, read.barrier, read.geometry_ok),
+        (0, seq_of(&typed), true),
+        "the first frame after the uncover stores both, measured"
+    );
+    assert_eq!(seen(), [(ImeMode::Disabled, 0)], "the mode after the store");
+}
+
 /// Counts the wakes the UI side sends the text client.
 #[derive(Default)]
 struct Wakes(AtomicU64);
