@@ -127,6 +127,7 @@
 //! and a forward can re-enter the host's handler.
 
 use std::cell::{Cell, OnceCell, RefCell};
+use std::ptr::NonNull;
 use std::sync::Arc;
 
 use objc2_06::rc::{Retained, Weak, autoreleasepool};
@@ -1172,7 +1173,7 @@ impl TextView {
         let mut overlay = self.ivars().overlay.borrow_mut();
         let font_size = overlay.snapshot().text.map(|text| text.font_size)?;
         let (units, covered) = overlay.substring(utf16_range(range))?;
-        let string = NSString::from_str(&String::from_utf16_lossy(units));
+        let string = ns_string_of_units(units);
         set_actual(actual, covered);
         drop(overlay);
         // 0 asks for the system's default size, for a field that gave none.
@@ -1255,6 +1256,22 @@ fn modifiers_of(event: &NSEvent) -> Modifiers {
         control: flags.contains(NSEventModifierFlags::Control),
         alt: flags.contains(NSEventModifierFlags::Option),
         super_key: flags.contains(NSEventModifierFlags::Command),
+    }
+}
+
+/// `units` as an NSString, unit for unit, with no Rust string between: a
+/// surrogate pair the range cuts keeps its half, where a Rust string would
+/// turn it into U+FFFD, so the string keeps AppKit's indices.
+fn ns_string_of_units(units: &[u16]) -> Retained<NSString> {
+    // SAFETY: NSString's initializer on a fresh allocation, which copies
+    // `units.len()` UTF-16 units from a live slice (an empty slice's
+    // pointer is dangling but aligned and non-null, and none is read).
+    unsafe {
+        NSString::initWithCharacters_length(
+            NSString::alloc(),
+            NonNull::from(units).cast(),
+            units.len(),
+        )
     }
 }
 
@@ -1566,6 +1583,23 @@ mod tests {
         assert_eq!(len, 37);
         let other = NSObject::new();
         assert_eq!(string_of(other.as_ref()), (KeyText::default(), 0));
+    }
+
+    /// A substring whose range cuts a surrogate pair keeps the half it
+    /// holds: the string has the slice's units, one for one, and no
+    /// U+FFFD in place of the half. The empty cuts include one whose
+    /// pointer dangles (`&[]`), the case the helper's SAFETY note names.
+    #[test]
+    fn a_substring_cut_through_a_surrogate_pair_keeps_its_units() {
+        let units: Vec<u16> = "a\u{1F600}b".encode_utf16().collect();
+        assert_eq!(units.len(), 4, "one pair");
+        for cut in [&units[..2], &units[2..], &units[1..3], &units[..0], &[]] {
+            let string = ns_string_of_units(cut);
+            let read: Vec<u16> = (0..string.length())
+                .map(|i| string.characterAtIndex(i))
+                .collect();
+            assert_eq!(read, cut);
+        }
     }
 
     /// AppKit's ranges as UTF-16 ranges: NSNotFound saturates, a range
