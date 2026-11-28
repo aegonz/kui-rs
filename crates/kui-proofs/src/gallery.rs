@@ -19,7 +19,8 @@
 //!   [`Cue::App0`] watcher).
 //! - **Ambients**: a drift and a pulse key, mounted only while `Run
 //!   ambients` is on, so the window opens idle.
-//! - **Theme**: the five palettes (a cross-fade) and a still feel.
+//! - **Theme**: the five palettes (a cross-fade) and a still feel; the
+//!   checked feel key is the feel the window holds.
 //! - **Motion mode**: `Full`, `Calm` and `Off` ([`Themes::set_motion`]).
 //!
 //! `kui-proofs` may not depend on the `kui` facade, so this is written
@@ -555,6 +556,8 @@ kui_core::state! {
         /// The app's motion mode (the window runs the stricter of it and
         /// the OS cap).
         pub motion: Local<MotionMode>,
+        /// The feel the feel keys last held ([`SetFeel`]).
+        pub feel: Local<FeelId>,
     }
 }
 
@@ -595,6 +598,27 @@ impl OnToggle for SetMotion {
     }
 }
 
+/// A feel key's toggle: the window's feel through [`Themes::set_feel`],
+/// and the pick kept for the keys to show (no phase reads the theme
+/// registry, so a view cannot read the held feel).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SetFeel {
+    /// The window's themes.
+    pub themes: Themes,
+    /// Where the pick is kept.
+    pub state: StateId<GalleryState>,
+    /// The feel the key holds.
+    pub feel: FeelId,
+}
+
+impl OnToggle for SetFeel {
+    fn toggle(&self, lease: &mut Lease<'_>) {
+        let _ = self.themes.set_feel(lease, self.feel);
+        let feel = self.feel;
+        let _ = lease.update(self.state, |state, marks| state.feel.set(marks, feel));
+    }
+}
+
 /// The gallery's registered schemes, feels, palettes and state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Catalog {
@@ -632,6 +656,7 @@ impl Catalog {
             ambients: cx.local(false),
             fired: cx.local(0),
             motion: cx.local(MotionMode::Full),
+            feel: cx.local(FeelId::INSTALLED),
         });
         Self {
             themes,
@@ -994,9 +1019,10 @@ struct ThemePanel {
 }
 
 impl Component for ThemePanel {
-    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
         let c = self.catalog;
         let t = c.themes;
+        let held = *rd.local(&rd.state(c.state).feel);
         panel(
             ui,
             "Theme",
@@ -1006,6 +1032,7 @@ impl Component for ThemePanel {
                  and each key's own) is skipped,",
                 "and ambients rest; the lanes, the springs and the palette fade still \
                  move. Rubber switches back.",
+                "The checked feel key is the feel the window holds.",
             ],
             |ui| {
                 keys(ui, 0, |ui| {
@@ -1017,8 +1044,20 @@ impl Component for ThemePanel {
                     }
                 });
                 keys(ui, 1, |ui| {
-                    ui.add(Button::labeled("Still feel", LABEL, t.feel_action(c.still)));
-                    ui.add(Button::labeled("Rubber", LABEL, t.feel_action(c.rubber)));
+                    for (key, (feel, name)) in
+                        (0_u64..).zip([(c.still, "Still feel"), (c.rubber, "Rubber")])
+                    {
+                        ui.key(key).add(Toggle::labeled(
+                            held == feel,
+                            name,
+                            LABEL,
+                            SetFeel {
+                                themes: t,
+                                state: c.state,
+                                feel,
+                            },
+                        ));
+                    }
                 });
             },
         );
