@@ -38,7 +38,8 @@
 //!   after its reading of the frame (`FrameTimings::pace`, F-451): a paced
 //!   frame lands floor·T after its target (floor 2 on a 120 Hz panel,
 //!   F-449), and the pacer counts it late only past its floor (its rule 4),
-//!   as `f165_read` reads it. An unpaced frame is judged against floor 0.
+//!   as `f165_read` reads it. An unpaced frame (the slots: a display with no
+//!   period) is judged against floor 0, and the floor then reads 0.
 //!   A display move resets the pacer's floor at once. `F` is the floor of
 //!   the line's newest judged frame (`?` before one), `C` the times it
 //!   changed between judged frames, and `U` the timed paced frames the

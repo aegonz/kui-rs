@@ -247,6 +247,24 @@ mod tests {
         );
     }
 
+    /// F-451: the record's pacer reading serializes as its variant's name,
+    /// or an object with its two counts, for the record readers.
+    #[test]
+    fn a_records_pace_sample_serializes_by_its_variant() {
+        let mut record = record(1);
+        let pace = |record: &FrameTimings| {
+            serde_json::to_value(record).expect("a record serializes")["pace"].clone()
+        };
+        assert_eq!(pace(&record), serde_json::json!("Unpaced"));
+        record.pace = PaceSample::Unread;
+        assert_eq!(pace(&record), serde_json::json!("Unread"));
+        record.pace = PaceSample::Read { late: 3, floor: 2 };
+        assert_eq!(
+            pace(&record),
+            serde_json::json!({ "Read": { "late": 3, "floor": 2 } })
+        );
+    }
+
     #[test]
     fn amend_presented_misses_a_record_older_than_the_scan() {
         use kui_frame::timings::{DrawableReading, PresentedSource};

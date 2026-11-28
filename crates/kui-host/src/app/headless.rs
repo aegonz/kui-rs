@@ -94,6 +94,12 @@ const READINGS: usize = 8;
 /// before it done.
 const GPU_PENDING: usize = 4;
 
+/// The deepest glass depth [`HeadlessLoop::with_glass_depth`] takes.
+///
+/// At depth `n` a frame a refresh leaves `n + 1` readings waiting, and a
+/// queue the pacer has not drained yet one more, within [`READINGS`].
+pub const MAX_GLASS_DEPTH: u32 = READINGS as u32 - 2;
+
 /// A window loop on a UI core (the stub by default), a fake surface and a
 /// fake link, stepped one refresh at a time. See the module doc.
 pub struct HeadlessLoop<U = StubCore>
@@ -241,6 +247,13 @@ where
     /// A depth set below the queue's takes effect as the queue drains (a
     /// frame the pacer skips). Without it the surface reads each drawable at
     /// the first vsync after its call, two calls in one refresh at one vsync.
+    /// The surface's acquire never waits, so a queue never holds a frame's
+    /// drawable back (the pacer's rule 7 never moves a frame here).
+    ///
+    /// # Panics
+    ///
+    /// When `depth` is over [`MAX_GLASS_DEPTH`]: more readings would wait
+    /// than the surface holds, and it would drop them.
     #[must_use]
     pub fn with_glass_depth(mut self, depth: u32) -> Self {
         self.set_glass_depth(depth);
@@ -248,7 +261,15 @@ where
     }
 
     /// [`Self::with_glass_depth`] from the next present on, mid-run.
+    ///
+    /// # Panics
+    ///
+    /// When `depth` is over [`MAX_GLASS_DEPTH`].
     pub fn set_glass_depth(&mut self, depth: u32) {
+        assert!(
+            depth <= MAX_GLASS_DEPTH,
+            "a glass depth of {depth} is over the surface's {MAX_GLASS_DEPTH}"
+        );
         self.window_loop.presenter_mut().glass_depth = Some(depth);
     }
 
@@ -1186,11 +1207,15 @@ mod tests {
         // Unpaced, the records say so.
         let unpaced = Arc::new(WindowTimings::new(WindowId::next(), PERIOD, 64));
         let mut headless = HeadlessLoop::new(PERIOD).with_timings(Arc::clone(&unpaced));
+        for _ in 0..8 {
+            headless.next_refresh();
+            headless.run_refresh();
+        }
         moves(&mut headless, 16);
+        // The first frame and the first 15 moves': the 16th's reading is due
+        // at the next vsync.
         let records = timed_records(&unpaced);
-        let mut all = Vec::new();
-        unpaced.ring().latest(64, &mut all);
-        assert!(records.len() >= 12, "{} timed of {all:?}", records.len());
+        assert_eq!(records.len(), 16, "{records:?}");
         assert!(
             records
                 .iter()
@@ -1249,6 +1274,66 @@ mod tests {
         let risen = PaceSample::Read { late: 3, floor: 3 };
         assert!(
             after[after.len() - 30..].iter().all(|pace| *pace == risen),
+            "{after:?}"
+        );
+    }
+
+    /// F-451: a display change resets the pacer's grid (`follow`): the frames
+    /// planned before the new grid has an anchor are unread, and the pacer
+    /// reads the frames after them again. On a fixed-rate display, at depth
+    /// 1 (the DELL's and the LG's floor).
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn a_display_change_reads_unread_until_the_new_grid_has_an_anchor() {
+        use kui_frame::timings::PaceSample;
+
+        use crate::metrics::window_timings::WindowTimings;
+        use crate::window::WindowId;
+
+        let timings = Arc::new(WindowTimings::new(WindowId::next(), PERIOD, 1_024));
+        let mut headless =
+            HeadlessLoop::paced_display_with_core(PERIOD, RefreshKind::Fixed, GPU, |_| {
+                StubCore::new()
+            })
+            .with_glass_depth(1)
+            .with_timings(Arc::clone(&timings));
+        moves(&mut headless, 100);
+        let read = PaceSample::Read { late: 1, floor: 1 };
+        let records = timed_records(&timings);
+        assert_eq!(records[0].pace, PaceSample::Unread, "the first frame");
+        assert!(
+            records[records.len() - 30..]
+                .iter()
+                .all(|record| record.pace == read)
+        );
+        let moved = newest_frame(&timings) + 1;
+        headless.send(WindowEvent::DisplayChanged {
+            display: PaceDisplay {
+                id: 2,
+                period_ns: u64::try_from(PERIOD.as_nanos()).expect("a period"),
+                kind: RefreshKind::Fixed,
+            },
+            max_drawable_px: None,
+        });
+        moves(&mut headless, 100);
+        let after: Vec<_> = timed_records(&timings)
+            .into_iter()
+            .filter(|record| record.frame_id >= moved)
+            .map(|record| record.pace)
+            .collect();
+        let unread = after
+            .iter()
+            .take_while(|pace| **pace == PaceSample::Unread)
+            .count();
+        assert!(unread >= 1, "planned off the new grid: {after:?}");
+        assert!(
+            after[unread..]
+                .iter()
+                .all(|pace| matches!(pace, PaceSample::Read { .. })),
+            "{after:?}"
+        );
+        assert!(
+            after[after.len() - 30..].iter().all(|pace| *pace == read),
             "{after:?}"
         );
     }
