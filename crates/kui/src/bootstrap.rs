@@ -113,7 +113,8 @@ impl App {
 
     /// The smallest content size the user can resize the window to, in
     /// points ([`WindowOptions::min_size`]). The window opens at its size
-    /// raised to it.
+    /// raised to it; a window that is not [`Self::resizable`] only does
+    /// that.
     pub const fn min_size(mut self, width: f32, height: f32) -> Self {
         self.min_size = Some(Size::new(width, height));
         self

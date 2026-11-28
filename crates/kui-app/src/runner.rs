@@ -124,7 +124,10 @@ pub struct WindowOptions {
     /// points, or `None` for AppKit's own. A side may be `0.0`; one that is
     /// negative, infinite or NaN fails [`run`] ([`RunError::SizeLimits`]).
     /// AppKit keeps it in points, so a move to a display of another scale
-    /// keeps it.
+    /// keeps it. It binds the user's resizes: a window that is not
+    /// `resizable` only opens at its size raised to it, and the root still
+    /// lays out at whatever size AppKit gives (a display smaller than the
+    /// minimum gives less).
     pub min_size: Option<Size>,
     /// The largest content size the user can resize the window to, in
     /// points, or `None` for no limit. An infinite side leaves that axis
@@ -296,6 +299,7 @@ pub enum RunError {
     /// is negative or NaN, the minimum's is infinite, or the minimum is
     /// above the maximum on an axis. `run` checks them before it makes a
     /// device or a window.
+    #[non_exhaustive]
     SizeLimits {
         /// The options' minimum.
         min: Option<Size>,
@@ -313,7 +317,9 @@ impl std::fmt::Display for RunError {
             Self::Died => f.write_str("the window's UI thread panicked"),
             Self::SizeLimits { min, max } => write!(
                 f,
-                "the window's size limits cannot hold: minimum {min:?}, maximum {max:?}"
+                "the window's size limits cannot hold: minimum {}, maximum {}",
+                Limit(*min),
+                Limit(*max)
             ),
         }
     }
@@ -326,6 +332,18 @@ impl std::error::Error for RunError {
             Self::EventLoop(error) => Some(&**error),
             Self::Open(error) => Some(error),
             Self::Died | Self::SizeLimits { .. } => None,
+        }
+    }
+}
+
+/// A size limit in a message: `width x height` points, or `none`.
+struct Limit(Option<Size>);
+
+impl std::fmt::Display for Limit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some(Size { width, height }) => write!(f, "{width} x {height}"),
+            None => f.write_str("none"),
         }
     }
 }
@@ -795,7 +813,9 @@ fn window_attributes(options: &WindowOptions) -> Result<WindowAttributes, RunErr
 }
 
 /// `size` in points, for winit. An infinite side becomes `f32::MAX`,
-/// winit's own value for no maximum.
+/// winit's own value for no maximum: for the maximum, an unbounded axis.
+/// The opening size goes through it too, unchanged when finite (it is not
+/// checked: a NaN or infinite one reaches winit as it did before).
 fn points(size: Size) -> LogicalSize<f64> {
     let bounded = |side: f32| f64::from(if side.is_finite() { side } else { f32::MAX });
     LogicalSize::new(bounded(size.width), bounded(size.height))
@@ -1496,6 +1516,10 @@ mod tests {
             max: None,
         };
         assert!(source(&limits).is_none(), "the options' own fault");
+        assert_eq!(
+            limits.to_string(),
+            "the window's size limits cannot hold: minimum 10 x 10, maximum none"
+        );
         let not_vsynced = kui_host::graphics::SurfaceError::NotVsynced(None);
         let surface_cause = not_vsynced.to_string();
         for (open, cause) in [
