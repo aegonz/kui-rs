@@ -10,6 +10,14 @@
 //! - **Springs**: three [`SpringConfig`]s; `Toggle ends` retargets each
 //!   ([`Lease::retarget_spring`]), keeping its velocity mid-flight.
 //! - **Follow**: a dot that springs after the pointer's x on every move.
+//! - **Controls**: a key in each [`Finish`], a [`Toggle`], a disabled key,
+//!   and Tab focus across them (the chassis eases, Select and Deselect, the
+//!   Blocked cue, the focus-ring fade).
+//! - **Cue effects**: per-key [`Button::fx_also`] effects on Activate,
+//!   PressIn, Blocked and FocusIn, and one application cue (`Fire` and a
+//!   [`Cue::App0`] watcher).
+//! - **Ambients**: a drift and a pulse key, mounted only while `Run
+//!   ambients` is on, so the window opens idle.
 //!
 //! `kui-proofs` may not depend on the `kui` facade, so this is written
 //! against kui-app, kui-core and kui-widgets directly.
@@ -19,20 +27,23 @@ use std::time::Duration;
 
 use kui_app::{SetupCx, WindowOptions};
 use kui_core::anim::{Activity, Curve, SpringConfig};
+use kui_core::cells::Local;
 use kui_core::input::{Event, Handled};
 use kui_core::layout::{Cross, EdgeInsets, Flex, Size, SizedBox};
 use kui_core::node::{MountSpec, NodeFlags, NodeId, NodeKind, RecordReserve, SegmentSpec};
 use kui_core::paint::CornerRadii;
 use kui_core::phase::{
-    Body, BuildCx, Config, EventCx, Lease, MeasureCx, PaintCx, PropsCx, Rd, lane,
+    Action, Body, BuildCx, Config, EventCx, Lease, Marks, MeasureCx, PaintCx, PropsCx, Rd, StateId,
+    lane,
 };
 use kui_records::{KindId, RowIndex, RowKind, RowLocal};
 use kui_text::{FontLibrary, StyleId, TextStyle};
 use kui_theme_rubber::THEME;
 use kui_theme_trough::CERAMIC_FIELD;
 use kui_widgets::{
-    Button, Click, Component, Label, Root, SchemeId, Surface, Themes, Token, Ui, Widget,
-    WidgetProps,
+    Ambient, AmbientKind, Anchor, Blend, Button, Click, Component, Cue, EffectRecipe, EffectSet,
+    Emitter, Finish, Label, Root, SchemeId, Sprite, State, States, Surface, Themes, Toggle, Token,
+    Ui, Widget, WidgetProps,
 };
 
 use crate::showcase::{CLEAR_SLOT, follow_system};
@@ -349,10 +360,189 @@ fn lane_row(ui: &mut Ui<'_>, key: u64, name: &'static str, kind: LaneKind) -> Op
 }
 
 // ---------------------------------------------------------------------------
-// The catalog
+// Effects
 // ---------------------------------------------------------------------------
 
-/// The gallery's registered schemes.
+/// A burst on Activate: 24 dots in every direction.
+static BURST: EffectRecipe = EffectRecipe {
+    emitters: &[Emitter::Burst {
+        count: 24,
+        speed: [40.0, 90.0],
+        cone: [270.0, 360.0],
+        gravity: 60.0,
+        drag: 3.0,
+        size: [5.0, 1.0],
+        fade: Curve::EaseOut,
+        token: Token::Accent,
+        blend: Blend::Add,
+        shape: Sprite::Dot,
+    }],
+    life_ms: 700,
+    anchor: Anchor::Center,
+    reach: 60.0,
+};
+const _: () = assert!(BURST.fits());
+
+/// A ring on PressIn.
+static PRESS_RING: EffectRecipe = EffectRecipe {
+    emitters: &[Emitter::Ring {
+        from: 4.0,
+        to: 40.0,
+        width: [3.0, 0.5],
+        ease: Curve::EaseOut,
+        fade: Curve::EaseOut,
+        token: Token::Accent,
+        blend: Blend::Over,
+    }],
+    life_ms: 500,
+    anchor: Anchor::Center,
+    reach: 48.0,
+};
+const _: () = assert!(PRESS_RING.fits());
+
+/// Sparks on Blocked: a disabled key's press.
+static SPARKS: EffectRecipe = EffectRecipe {
+    emitters: &[Emitter::Burst {
+        count: 16,
+        speed: [60.0, 120.0],
+        cone: [270.0, 120.0],
+        gravity: 120.0,
+        drag: 4.0,
+        size: [3.0, 1.0],
+        fade: Curve::EaseOut,
+        token: Token::Danger,
+        blend: Blend::Add,
+        shape: Sprite::Spark,
+    }],
+    life_ms: 500,
+    anchor: Anchor::Center,
+    reach: 64.0,
+};
+const _: () = assert!(SPARKS.fits());
+
+/// A ring on FocusIn.
+static FOCUS_RING: EffectRecipe = EffectRecipe {
+    emitters: &[Emitter::Ring {
+        from: 2.0,
+        to: 28.0,
+        width: [2.0, 0.5],
+        ease: Curve::EaseOut,
+        fade: Curve::EaseInOut,
+        token: Token::Accent,
+        blend: Blend::Over,
+    }],
+    life_ms: 450,
+    anchor: Anchor::Center,
+    reach: 32.0,
+};
+const _: () = assert!(FOCUS_RING.fits());
+
+/// The watcher's burst on [`Cue::App0`]: 40 dots, so a test can tell it.
+pub static APP_BURST: EffectRecipe = EffectRecipe {
+    emitters: &[Emitter::Burst {
+        count: 40,
+        speed: [30.0, 80.0],
+        cone: [270.0, 360.0],
+        gravity: 0.0,
+        drag: 2.0,
+        size: [6.0, 1.0],
+        fade: Curve::EaseOut,
+        token: Token::Success,
+        blend: Blend::Add,
+        shape: Sprite::Dot,
+    }],
+    life_ms: 900,
+    anchor: Anchor::Center,
+    reach: 56.0,
+};
+const _: () = assert!(APP_BURST.fits());
+
+static BURST_FX: EffectSet = EffectSet::NONE.on(Cue::Activate, &BURST);
+const _: () = assert!(BURST_FX.fits());
+static PRESS_FX: EffectSet = EffectSet::NONE.on(Cue::PressIn, &PRESS_RING);
+const _: () = assert!(PRESS_FX.fits());
+static SPARKS_FX: EffectSet = EffectSet::NONE.on(Cue::Blocked, &SPARKS);
+const _: () = assert!(SPARKS_FX.fits());
+static FOCUS_FX: EffectSet = EffectSet::NONE.on(Cue::FocusIn, &FOCUS_RING);
+const _: () = assert!(FOCUS_FX.fits());
+static APP_FX: EffectSet = EffectSet::NONE.on(Cue::App0, &APP_BURST);
+const _: () = assert!(APP_FX.fits());
+
+/// The drift key's ambient: eight particles rising from its centre every
+/// 2 s while it rests or is hovered.
+static DRIFT: Ambient = Ambient {
+    when: States::IDLE.with(State::Hover),
+    kind: AmbientKind::Drift {
+        emitter: Emitter::Burst {
+            count: 8,
+            speed: [6.0, 18.0],
+            cone: [240.0, 300.0],
+            gravity: -4.0,
+            drag: 1.0,
+            size: [6.0, 2.0],
+            fade: Curve::EaseOut,
+            token: Token::Accent,
+            blend: Blend::Add,
+            shape: Sprite::Dot,
+        },
+        period_ms: 2_000,
+        anchor: Anchor::Center,
+        reach: 48.0,
+    },
+};
+const _: () = assert!(DRIFT.fits());
+
+/// The pulse key's ambient: an opacity breath every 1.6 s, which stays at
+/// rest while `fidelity::AMBIENT_PULSES` is off (until R5).
+static PULSE: Ambient = Ambient {
+    when: States::IDLE.with(State::Hover),
+    kind: AmbientKind::Pulse {
+        opacity: [0.55, 1.0],
+        period_ms: 1_600,
+        curve: Curve::EaseInOut,
+    },
+};
+const _: () = assert!(PULSE.fits());
+
+static DRIFT_FX: EffectSet = EffectSet::NONE.ambient(&DRIFT);
+const _: () = assert!(DRIFT_FX.fits());
+static PULSE_FX: EffectSet = EffectSet::NONE.ambient(&PULSE);
+const _: () = assert!(PULSE_FX.fits());
+
+// ---------------------------------------------------------------------------
+// State and catalog
+// ---------------------------------------------------------------------------
+
+kui_core::state! {
+    /// What the gallery's keys change.
+    pub struct GalleryState {
+        /// The Controls panel's toggle.
+        pub toggled: Local<bool>,
+        /// The ambient keys are mounted.
+        pub ambients: Local<bool>,
+        /// `Fire`'s count, which the watcher plays [`Cue::App0`] on.
+        pub fired: Local<u32>,
+    }
+}
+
+/// The watcher's selector.
+fn fired(state: &GalleryState) -> &Local<u32> {
+    &state.fired
+}
+
+fn flip_toggled(state: &mut GalleryState, marks: &mut Marks) {
+    state.toggled.edit(marks, |on| *on = !*on);
+}
+
+fn flip_ambients(state: &mut GalleryState, marks: &mut Marks) {
+    state.ambients.edit(marks, |on| *on = !*on);
+}
+
+fn bump_fired(state: &mut GalleryState, marks: &mut Marks) {
+    state.fired.edit(marks, |n| *n = n.wrapping_add(1));
+}
+
+/// The gallery's registered schemes and state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Catalog {
     /// The window's themes.
@@ -361,6 +551,8 @@ pub struct Catalog {
     pub dark: SchemeId,
     /// Ceramic Field: the light scheme the OS follows.
     pub light: SchemeId,
+    /// What the keys change.
+    pub state: StateId<GalleryState>,
 }
 
 impl Catalog {
@@ -368,10 +560,16 @@ impl Catalog {
     pub fn install(lease: &mut Lease<'_>) -> Self {
         let themes = THEME.install(lease);
         let light = themes.add_scheme(lease, CERAMIC_FIELD);
+        let state = lease.insert_state(|cx| GalleryState {
+            toggled: cx.local(false),
+            ambients: cx.local(false),
+            fired: cx.local(0),
+        });
         Self {
             themes,
             dark: SchemeId::INSTALLED,
             light,
+            state,
         }
     }
 }
@@ -408,7 +606,7 @@ pub fn root(cx: &mut SetupCx<'_>) -> Root<Gallery> {
     catalog
         .themes
         .set_crossfade(cx.lease(), Themes::SCHEME_FADE);
-    catalog.themes.root(Gallery)
+    catalog.themes.root(Gallery { catalog })
 }
 
 // ---------------------------------------------------------------------------
@@ -442,10 +640,14 @@ fn keys(ui: &mut Ui<'_>, key: u64, body: impl FnOnce(&mut Ui<'_>)) {
 
 /// The gallery's view: two columns of panels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Gallery;
+pub struct Gallery {
+    /// What its keys switch.
+    pub catalog: Catalog,
+}
 
 impl Component for Gallery {
     fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        let c = self.catalog;
         let column = Flex::column().gap(8.0).cross(Cross::Stretch);
         ui.padding(EdgeInsets::all(12.0), |ui| {
             ui.column(Flex::column().gap(8.0), |ui| {
@@ -460,7 +662,11 @@ impl Component for Gallery {
                         ui.key(2).add(SpringsPanel);
                         ui.key(3).add(FollowPanel);
                     });
-                    ui.key(2).flex(1).column(column, |_ui| {});
+                    ui.key(2).flex(1).column(column, |ui| {
+                        ui.key(5).add(ControlsPanel { state: c.state });
+                        ui.key(6).add(EffectsPanel { state: c.state });
+                        ui.key(7).add(AmbientsPanel { state: c.state });
+                    });
                 });
             });
         });
@@ -564,6 +770,138 @@ impl Component for FollowPanel {
             ],
             |ui| {
                 let _ = lane_row(ui, 0, "Pointer x", LaneKind::Follow(SpringConfig::SNAPPY));
+            },
+        );
+    }
+}
+
+/// The finishes' names, in [`Finish::ALL`]'s order.
+const FINISHES: [&str; 4] = ["Neutral", "Primary", "Positive", "Negative"];
+
+/// Controls: the chassis's own motion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ControlsPanel {
+    state: StateId<GalleryState>,
+}
+
+impl Component for ControlsPanel {
+    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        let toggled = *rd.local(&rd.state(self.state).toggled);
+        let state = self.state;
+        panel(
+            ui,
+            "Controls (Soft Rubber chassis)",
+            &[
+                "Hover and press each key: the hover and press eases. Click Toggle: \
+                 Select and Deselect.",
+                "Press Disabled: the Blocked cue. Press Tab: the focus ring fades in on \
+                 each key in turn.",
+            ],
+            |ui| {
+                keys(ui, 0, |ui| {
+                    for (key, (finish, name)) in
+                        (0_u64..).zip(Finish::ALL.into_iter().zip(FINISHES))
+                    {
+                        ui.key(key)
+                            .add(Button::labeled(name, LABEL, ()).finish(finish));
+                    }
+                    ui.key(10).add(Toggle::labeled(
+                        toggled,
+                        "Toggle",
+                        LABEL,
+                        Action::on(state, flip_toggled),
+                    ));
+                    ui.key(11)
+                        .add(Button::labeled("Disabled", LABEL, ()).enabled(false));
+                });
+            },
+        );
+    }
+}
+
+/// Cue effects: per-key effects and an application cue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct EffectsPanel {
+    state: StateId<GalleryState>,
+}
+
+impl Component for EffectsPanel {
+    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        let state = self.state;
+        panel(
+            ui,
+            "Cue effects (each key's own, Button::fx_also)",
+            &[
+                "Burst bursts on Activate, Ring rings on PressIn, the disabled Sparks \
+                 sparks on Blocked,",
+                "and Focus rings on FocusIn (Tab to it). Fire bumps a counter: Watcher \
+                 bursts on App0 each time.",
+            ],
+            |ui| {
+                keys(ui, 0, |ui| {
+                    ui.add(Button::labeled("Burst", LABEL, ()).fx_also(&BURST_FX));
+                    ui.add(Button::labeled("Ring", LABEL, ()).fx_also(&PRESS_FX));
+                    ui.add(
+                        Button::labeled("Sparks", LABEL, ())
+                            .enabled(false)
+                            .fx_also(&SPARKS_FX),
+                    );
+                    ui.add(Button::labeled("Focus", LABEL, ()).fx_also(&FOCUS_FX));
+                });
+                keys(ui, 1, |ui| {
+                    ui.add(Button::labeled("Fire", LABEL, Action::on(state, bump_fired)).primary());
+                    ui.add(
+                        Button::labeled("Watcher", LABEL, ())
+                            .fx_also(&APP_FX)
+                            .cue_on(state, fired, Cue::App0),
+                    );
+                });
+            },
+        );
+    }
+}
+
+/// A key row's height, held while the ambient keys are unmounted so the
+/// panels below keep their place.
+const KEY_ROW_H: f32 = 34.0;
+
+/// Ambients: a drift and a pulse key, mounted on demand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AmbientsPanel {
+    state: StateId<GalleryState>,
+}
+
+impl Component for AmbientsPanel {
+    fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        let on = *rd.local(&rd.state(self.state).ambients);
+        let state = self.state;
+        panel(
+            ui,
+            "Ambients",
+            &[
+                "Run ambients mounts two keys; off, they unmount and the window goes idle \
+                 (it opens off).",
+                "Drift emits a slow particle drift while it rests or is hovered.",
+                "Pulse stays still until R5 turns pulses on (fidelity::AMBIENT_PULSES is \
+                 false).",
+            ],
+            |ui| {
+                keys(ui, 0, |ui| {
+                    ui.add(Toggle::labeled(
+                        on,
+                        "Run ambients",
+                        LABEL,
+                        Action::on(state, flip_ambients),
+                    ));
+                });
+                ui.key(1).sized(SizedBox::height(KEY_ROW_H), |ui| {
+                    if on {
+                        ui.row(Flex::row().gap(6.0), |ui| {
+                            ui.add(Button::labeled("Drift", LABEL, ()).fx_also(&DRIFT_FX));
+                            ui.add(Button::labeled("Pulse", LABEL, ()).fx_also(&PULSE_FX));
+                        });
+                    }
+                });
             },
         );
     }
