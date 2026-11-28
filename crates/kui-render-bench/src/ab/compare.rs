@@ -29,8 +29,8 @@
 //!   F-484), trusted when that reading and the next agree within the same
 //!   share: some rows' counts also dip under load (probably a cheaper path
 //!   the frame takes when the GPU keeps up, F-485), and one side's few dips
-//!   would otherwise be read as a cost or a gain. Which test the rule applies depends on the
-//!   comparison ([`Stage`]).
+//!   would otherwise be read as a cost or a gain. Which test the rule
+//!   applies depends on the comparison ([`Stage`]).
 //! - their off-thread rule reads each process over its whole measured span,
 //!   every frame and the waits for the GPU between them (where Metal's
 //!   threads do their work), less the frame thread over the same span, and
@@ -148,7 +148,8 @@ pub struct Limits {
     /// reading and the next).
     pub replicate: f64,
     /// Over the pooled rounds, a side's floor is its reading at this share
-    /// of its rounds from the bottom: of 30, the 8th lowest (F-484).
+    /// of its rounds from the bottom, above 0 and below 1: at a quarter, of
+    /// 30 rounds the 8th lowest (F-484). At 1 or more no floor is trusted.
     pub pooled_floor_quantile: f64,
     /// The pooled off-thread sign test's level: a head whose off-thread
     /// growth is no more than the instruction limit fails it with a chance of
@@ -754,7 +755,8 @@ const fn stage_note(stage: Stage) -> &'static str {
         }
         Stage::Pooled => {
             "the pooled rounds: the instruction rule alone, by the floor change, each side's floor \
-             its lower quartile (? = the floor does not replicate)"
+             read higher up its rounds (the limits line says where; ? = the floor does not \
+             replicate)"
         }
         Stage::PooledOffThread => {
             "the pooled rounds: the off-thread rule alone, by a one-sided sign test: a row fails \
@@ -810,13 +812,14 @@ pub fn report(rows: &[Row], limits: Limits, rounds: usize, stage: Stage) -> Stri
         "kui-ab: {rounds} rounds; limits: frame-thread instructions +{:.2} %, off-thread \
          growth +{:.2} % of base's frame thread, allocations +{} per frame, bytes +{} per \
          frame; render rows: floor +{:.2} % (each side's lowest reading, over the pooled \
-         rounds its lower quartile; trusted when it and the next agree within {:.2} %), \
-         off-thread over the whole span, paired by round",
+         rounds its reading {:.0} % of the way up its rounds; trusted when it and the next \
+         agree within {:.2} %), off-thread over the whole span, paired by round",
         limits.instructions * 100.0,
         limits.instructions * 100.0,
         limits.allocs_per_frame,
         limits.bytes_per_frame,
         limits.floor * 100.0,
+        limits.pooled_floor_quantile * 100.0,
         limits.replicate * 100.0,
     );
     let _ = writeln!(out, "kui-ab: {}", stage_note(stage));
@@ -1331,6 +1334,22 @@ pub mod tests {
         assert!(
             first.verdict.instructions && first.floor_change > 0.01,
             "{first:?}"
+        );
+    }
+
+    /// The rule's limit (docs/perf/v2-ab-check.md, "The floor"): a low level
+    /// that holds a quarter or more of one side's rounds and fewer of the
+    /// other's still reads as the whole gap between the levels.
+    #[test]
+    fn a_low_level_past_a_quarter_of_one_sides_rounds_reads_as_a_cost() {
+        // Unchanged work, base on the low level in 10 rounds of 30 and head in 2: base's
+        // lower quartile (the 8th lowest) is on it and head's is not, each agrees with the
+        // next, and the row is refused at about +1.2 %.
+        let straddle = &compare(&dipping_rounds(10, 2, 0.0), LIMITS, Stage::Pooled).unwrap()[0];
+        assert!(straddle.replicated && straddle.fails(), "{straddle:?}");
+        assert!(
+            straddle.floor_change > 0.01 && straddle.floor_change < 0.0125,
+            "{straddle:?}"
         );
     }
 
