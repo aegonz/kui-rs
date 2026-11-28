@@ -84,12 +84,12 @@ pub mod instance;
 #[cfg(all(metal, feature = "std"))]
 pub mod kui;
 // KUI patch (KUI-PATCH.md, F-214): unconditional versioned compile-time marker
-// proving builds carry the exact KUI-patched `wgpu-core` revision (PR 9958 +
-// F-249), even on non-Metal targets or when `kui-host/wgpu-frame-end` is
-// disabled. Bump this number on every change under `vendor/wgpu-core` and
+// proving builds carry the exact KUI-patched `wgpu-core` revision (PR 9958,
+// F-249 and PR 11101 for F-448), even on non-Metal targets or when
+// `kui-host/wgpu-frame-end` is disabled. Bump this number on every change under `vendor/wgpu-core` and
 // match the `assert!` in `crates/kui-render/src/device.rs`.
 #[doc(hidden)]
-pub const KUI_WGPU_CORE_PATCH: u32 = 2;
+pub const KUI_WGPU_CORE_PATCH: u32 = 3;
 pub mod limits;
 mod lock;
 pub mod pipeline;
