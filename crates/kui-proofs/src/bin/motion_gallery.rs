@@ -667,6 +667,7 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
     use kui_core::anim::{MotionMode, Spring};
@@ -687,7 +688,7 @@ mod tests {
     };
     use super::{
         Allocs, Counts, Folder, FrameTimingsRing, GAPS, HOLD, Probe, Seen, Tally, hooks, line,
-        summary,
+        summary, tail_line,
     };
 
     /// A 120 Hz refresh.
@@ -1122,6 +1123,13 @@ mod tests {
         assert!(rig.phases.next_anim_deadline(rig.now()).is_some());
         rig.frames(30);
         // The readout tells a drift step by its build visiting no node.
+        let now = rig.now();
+        assert!(
+            rig.phases
+                .next_anim_deadline(now)
+                .is_some_and(|due| due <= now),
+            "the drift asks for this frame"
+        );
         let before = rig.phases.visits();
         rig.frame();
         assert_eq!(rig.phases.band_stats().live_emitters, 1, "a drift step");
@@ -1366,6 +1374,48 @@ mod tests {
         assert_eq!(folder.records.len(), 2 + HOLD as usize);
     }
 
+    /// A no-visit record of frame `id` a refresh after frame `id - 1`, with
+    /// its build in `probe`.
+    fn no_visit_step(ring: &FrameTimingsRing, probe: &Probe, id: u64) {
+        let slot = probe.slot(id);
+        slot.target_ns.store(0, Ordering::Relaxed);
+        slot.visited.store(0, Ordering::Relaxed);
+        slot.frame_id.store(id, Ordering::Release);
+        ring.commit(record(id, 10 * TICK_NS + id * TICK_NS));
+    }
+
+    #[test]
+    fn a_scan_misses_no_record_when_many_land_between_its_two_reads() {
+        let ring = FrameTimingsRing::new(super::RING);
+        let probe = Arc::new(Probe::new());
+        let mut folder = Folder::new(Arc::clone(&probe));
+        for id in 1..=120 {
+            no_visit_step(&ring, &probe, id);
+        }
+        let mut tally = Tally::default();
+        assert_eq!(folder.scan(&ring, &mut tally, false), 120);
+        // The scan reads the commits, then HOLD + 1 more land before it
+        // copies: past the margin.
+        let committed = ring.total_committed();
+        for id in 121..=121 + HOLD {
+            no_visit_step(&ring, &probe, id);
+        }
+        assert_eq!(
+            folder.scan_from(&ring, committed, &mut tally, false),
+            HOLD as usize + 1,
+            "every record folds"
+        );
+        assert_eq!(tally.no_visit, 121 + HOLD);
+        assert_eq!(tally.missed(), 0, "no gap from a skipped record");
+        // Records the ring overwrote before a scan break the chain.
+        for id in 122 + HOLD..122 + HOLD + super::RING as u64 + 10 {
+            no_visit_step(&ring, &probe, id);
+        }
+        let mut tally = Tally::default();
+        assert_eq!(folder.scan(&ring, &mut tally, false), super::RING);
+        assert_eq!(tally.missed(), 0, "no gap across the hole");
+    }
+
     #[test]
     fn no_visit_frames_count_their_gaps_and_any_other_frame_breaks_the_run() {
         let mut tally = Tally::default();
@@ -1430,6 +1480,54 @@ mod tests {
                 .contains("gaps 1:118 2:1 (over 1 refresh: 1) | allocs since start none 0 own 0")
         );
         assert!(line(Duration::ZERO, counts, &Tally::default(), allocs).contains("period ? "));
+        let after = Tally {
+            timed: 2,
+            period_ns: TICK_NS,
+            ..Tally::default()
+        };
+        assert_eq!(
+            tail_line(
+                Duration::from_secs(13),
+                Counts::default(),
+                &after,
+                Allocs { none: 3, own: 0 }
+            ),
+            "motion_gallery: 13.0 s | after the last frame | period 8.333 ms (120.0 Hz) \
+             | late 0 of 2 | replans 0 | max produce->present 0.00 ms | no-visit 0 late 0 gaps - \
+             | allocs none 3 own 0"
+        );
+    }
+
+    #[test]
+    fn a_slot_other_than_the_period_is_printed_beside_it() {
+        let mut tally = Tally::default();
+        let mut chain = None;
+        let t = 10 * TICK_NS;
+        // A half-rate slot.
+        let mut rec = record(1, t);
+        rec.link_timestamp = t - 2 * TICK_NS;
+        tally.fold(&rec, None, &mut chain);
+        assert_eq!(tally.slot_ns, 2 * TICK_NS);
+        let mut out = String::new();
+        super::body(&mut out, Counts::default(), &tally);
+        assert!(
+            out.starts_with(" | period 8.333 ms (120.0 Hz) slot 16.667 ms |"),
+            "{out}"
+        );
+        // A second whose newest record has a full-rate slot clears it.
+        let mut newer = Tally::default();
+        let mut rec = record(2, t + TICK_NS);
+        rec.link_timestamp = t;
+        newer.fold(&rec, None, &mut chain);
+        assert_eq!(newer.slot_ns, 0);
+        tally.merge(&newer);
+        assert_eq!(tally.slot_ns, 0, "the newest second's slot");
+        // A record without a period says nothing about the slot.
+        let mut rec = record(3, t + 2 * TICK_NS);
+        rec.link_timestamp = t - TICK_NS;
+        rec.native_period_ns = 0;
+        tally.fold(&rec, None, &mut chain);
+        assert_eq!(tally.slot_ns, 0);
     }
 
     #[test]
