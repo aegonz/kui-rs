@@ -10,9 +10,9 @@
 //!   crate that joins them. Among KUI crates the core reaches only the
 //!   plain data and the text engine ([`CORE_ALLOWED`]). Only a
 //!   dev-dependency turns on `kui-core`'s `mutants` feature, so no build
-//!   that ships can carry a planted bug, and only a dev-dependency other
-//!   than kui-render-bench's turns on its `counters` (the overflow
-//!   counter), so no build that ships or measures counts.
+//!   that ships can carry a planted bug, and only the dev-dependency of a
+//!   package with no example, bench or bin turns on its `counters` (the
+//!   overflow counter), so no build that ships, runs or measures counts.
 //! - **The facade** (F-212): `kui` depends on exactly the KUI crates it
 //!   joins and on nothing else ([`FACADE_DIRECT`] under every feature,
 //!   [`FACADE_DIRECT_DEFAULT`] by default, with `kui-tokio` only behind its
@@ -193,6 +193,7 @@ const FACADE_DIRECT: &[&str] = &[
 const FACADE_DIRECT_DEFAULT: &[&str] = &[
     "kui-app",
     "kui-core",
+    "kui-dashboard",
     "kui-records",
     "kui-text",
     "kui-theme-rubber",
