@@ -238,9 +238,9 @@ pub trait UiCore<T = SurfaceFrame>: Send + 'static {
     /// The pacer moved paced frame `frame_id` to a later target after its
     /// build, before its present call: its drawable came after the planned
     /// call (kui-frame's pacing rule 7). `pace` is the plan it is called
-    /// with. The frame was built for the planned target, so what it samples
-    /// at that target shows a refresh or more later. By default the core
-    /// keeps nothing of it.
+    /// with. The frame was built at its planned glass estimate
+    /// (`PaceStart::glass_ns`), so what it sampled there shows a refresh or
+    /// more later. By default the core keeps nothing of it.
     fn replanned(&mut self, frame_id: u64, pace: PaceStart) {
         let _ = (frame_id, pace);
     }
@@ -329,8 +329,9 @@ pub struct FrameContext {
     /// The scheduler's decision: the frame's slot, its target refresh, its
     /// budget and its latch point.
     pub produce: Produce,
-    /// A paced frame's plan: its target, present call and m on the
-    /// stamp clock. `None` on the scheduler's slots.
+    /// A paced frame's plan: its target, its glass estimate (which the
+    /// core samples at, F-449), present call and m on the stamp clock.
+    /// `None` on the scheduler's slots.
     pub pace: Option<PaceStart>,
 }
 
@@ -1498,6 +1499,7 @@ where
             info.target = target;
             info.deadline = call;
             record.set_link(info.begin, info.target, info.native_period);
+            // The moved estimate: the frame sampled at the unmoved one.
             record.glass_ns = moved.glass_ns;
         }
         self.core.replanned(frame_id, moved);
