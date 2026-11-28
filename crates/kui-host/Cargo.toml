@@ -82,3 +82,9 @@ objc2-metal-03 = { workspace = true, features = [
 # compiles. The version kui-core's and kui-frame's models use.
 [target.'cfg(loom)'.dev-dependencies]
 loom = { version = "=0.7.2", features = ["checkpoint"] }
+
+# The OS's quit requests (A2) need AppKit's main thread: the test's own
+# `main` runs on it.
+[[test]]
+name = "quit_requests"
+harness = false
