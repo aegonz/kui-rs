@@ -9,12 +9,15 @@ use crate::tile::{TileId, TileKind};
 /// How a tile's content fits its box.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Overflow {
-    /// The content is laid out in exactly the box: it must fit.
+    /// The content is laid out in exactly the box: it must fit. What does
+    /// not is cut at the frame's inner rect, and nothing reports it yet
+    /// (the text overflow counter comes with its own PR).
     #[default]
     Fit,
     /// The content is laid out within the box (at most its size, so text
     /// ellipsizes and flex shares it), and what still overflows is cut at
-    /// its edge.
+    /// the tile's inner edge: the chassis's inner rect, the header strip
+    /// included.
     Clip,
     /// The content scrolls along these axes, with a scroll state of its
     /// own, which the dashboard keeps for the tile
@@ -207,7 +210,10 @@ pub struct TileAt {
 /// dashboard is named, and each tile's content holds it.
 pub trait Tiles: Copy + PartialEq + Send + 'static {
     /// The sizing of `kind`; `None` for a kind the app does not know,
-    /// which [`crate::DashState::add`] refuses.
+    /// which [`crate::DashState::add`] refuses. Keep it pure, cheap and
+    /// constant for a kind (a `const` per kind is best): it runs in each
+    /// tile's Build, Measure and Place, read by no tracked state, so a
+    /// sizing that changed under the same `Tiles` value would not be seen.
     fn sizing(&self, kind: TileKind) -> Option<Sizing>;
 
     /// Name tile `at`'s content, built at `at.tier` and laid out in its

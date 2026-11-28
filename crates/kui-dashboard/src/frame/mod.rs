@@ -127,8 +127,8 @@ impl Boxes {
     pub(crate) fn new(width: f32, height: f32, inset: f32, header: f32, scale: f32) -> Self {
         let width = width.max(0.0);
         let height = height.max(0.0);
-        let x0 = snap(inset, scale).clamp(0.0, 0.5 * width);
-        let y0 = snap(inset, scale).clamp(0.0, 0.5 * height);
+        let x0 = snap_up(inset, scale).clamp(0.0, 0.5 * width);
+        let y0 = snap_up(inset, scale).clamp(0.0, 0.5 * height);
         let (x1, y1) = (width - x0, height - y0);
         let (w, h) = (x1 - x0, y1 - y0);
         let header = snap(header, scale).clamp(0.0, h);
@@ -141,6 +141,17 @@ impl Boxes {
             s: [x0, y1 - t, w - t, t],
             se: [x1 - t, y1 - t, t, t],
         }
+    }
+}
+
+/// `points` up to whole device pixels at `scale`, so an inset still clears
+/// the rim and corners it was made for (a hair over a whole pixel, float
+/// error, stays on it): unchanged at a scale that is not a positive number.
+fn snap_up(points: f32, scale: f32) -> f32 {
+    if scale.is_finite() && scale > 0.0 {
+        ((points * scale) - 1.0e-3).ceil() / scale
+    } else {
+        points
     }
 }
 
@@ -179,6 +190,17 @@ mod tests {
         assert_eq!(snapped.clip[0] * 1.5, 8.0);
         assert_eq!(snapped.header[3] * 1.5, 38.0);
         assert_eq!(snapped.e[2], 6.0);
+        // The inset goes up, never down: at 1.25, 5 points is 6.25 pixels,
+        // 7 (5.6 points; the nearest, 6, would cut into the rim), while
+        // 4.8 points is 6 pixels, with the float error kept on it.
+        let up = Boxes::new(200.0, 120.0, 5.0, 24.0, 1.25);
+        assert_eq!(up.clip[0] * 1.25, 7.0);
+        assert_eq!(up.clip[1] * 1.25, 7.0);
+        assert!(up.clip[0] >= 5.0);
+        assert_eq!(
+            Boxes::new(200.0, 120.0, 4.8, 24.0, 1.25).clip[0] * 1.25,
+            6.0
+        );
         // A scale that is not a number snaps nothing.
         assert_eq!(Boxes::new(200.0, 120.0, 5.0, 25.0, f32::NAN).clip[0], 5.0);
     }

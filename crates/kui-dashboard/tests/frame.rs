@@ -2,11 +2,14 @@
 //! once, at its real size, before anything paints (and the bar's two
 //! controls, a tier cell and a measure before the ask, fail it); ADR-027's
 //! 520-point switch in one frame; a resize that keeps the tier builds
-//! nothing; device-pixel tiers follow the scale; Fit and Clip constraints
-//! and the clip row; a frame with no inner area hides its content; a
-//! tile's scroll handing the wheel to the page at its end; hysteresis kept
-//! in the frame; Props that write only what changed; the grip; and inert
-//! handles.
+//! nothing; the frame's box, not the content's, picks the tier;
+//! device-pixel tiers follow the scale, even with the box unchanged; a dry
+//! query and a refused ask; a feel with another inset moves the boxes, one
+//! with the same inset writes no row; Fit and Clip constraints and the
+//! clip row; a frame with no inner area hides its content; a tile's scroll
+//! handing the wheel to the page at its end; hysteresis kept in the frame;
+//! Props that write only what changed; a warm resize of 64 frames
+//! allocating nothing; the grip; and inert handles.
 
 use std::cell::{Cell, RefCell};
 use std::thread::LocalKey;
@@ -16,19 +19,26 @@ use kui_core::cells::Local;
 use kui_core::input::{CursorIcon, Input, Pending, Point, Stamp, WheelPhase};
 use kui_core::layout::{Constraints, Size, snap};
 use kui_core::node::{LaneBits, MountSpec, NodeId, NodeKind};
-use kui_core::phase::{BUILD, Body, BuildCx, Config, MeasureCx, PROPS, Phases, Rd, StateId, lane};
+use kui_core::phase::{
+    BUILD, Body, BuildCx, Config, MEASURE, MeasureCx, PAINT, PROPS, Phases, Rd, StateId, lane,
+};
 use kui_core::visits::Visits;
+use kui_counters::alloc::{Counting, Snapshot};
 use kui_dashboard::{
     Breakpoint, Breakpoints, Compact, DashState, Dashboard, GridBody, GridSpec, GripBody,
     HandleBody, Handles, Overflow, Rect, Sizing, Tier, TierAxis, Tiers, TileAt, TileFrameBody,
     TileId, TileKind, Tiles,
 };
 use kui_records::{DeltaCapacity, FrameDelta, RowIndex, RowKind};
-use kui_widgets::probe::THEME;
+use kui_widgets::feel::{FINISHES, PARTS, STATES, StateLook};
+use kui_widgets::probe::{FEEL, THEME};
 use kui_widgets::{
-    Component, Finish, Look, Part, ScrollAxes, ScrollState, Themes, Ui, Widget, WidgetProps,
-    chassis_inset,
+    Component, Feel, Finish, Look, Part, Recipe, ScrollAxes, ScrollState, Themes, Token, Ui,
+    Widget, WidgetProps, chassis_inset,
 };
+
+#[global_allocator]
+static ALLOC: Counting = Counting::untagged();
 
 const CAP: DeltaCapacity = DeltaCapacity {
     arena_bytes: 256 << 10,
@@ -58,6 +68,51 @@ const BARE: TileKind = TileKind(6);
 /// A 4×2 tile with a 24-point header whose content scrolls, with one
 /// threshold at 300 points wide.
 const FEED: TileKind = TileKind(7);
+/// A 6×3 tile with one threshold at 900 device pixels wide.
+const SCALED: TileKind = TileKind(8);
+
+/// The probe's Raised recipe with a 3-point rim: an inset of 6 points
+/// where the probe's is 5.
+static THICK_RAISED: Recipe = Recipe {
+    border_w: 3.0,
+    ..*FEEL.recipe(Part::Raised, Finish::Neutral)
+};
+
+/// The probe's Raised recipe with another rim colour: the same inset,
+/// another look.
+static TINTED_RAISED: Recipe = {
+    let probe = *FEEL.recipe(Part::Raised, Finish::Neutral);
+    Recipe {
+        states: [StateLook {
+            border: Token::FloatRim,
+            ..probe.states[0]
+        }; STATES],
+        ..probe
+    }
+};
+
+/// The probe feel with a thicker Raised rim.
+static THICK: Feel = Feel::new("Thick", with_raised(&THICK_RAISED), FEEL.scroll_metrics());
+
+/// The probe feel with another Raised rim colour.
+static TINTED: Feel = Feel::new("Tinted", with_raised(&TINTED_RAISED), FEEL.scroll_metrics());
+
+/// The probe feel's recipes, with `raised` for every Raised finish.
+const fn with_raised(raised: &'static Recipe) -> [[&'static Recipe; FINISHES]; PARTS] {
+    let mut out = [[raised; FINISHES]; PARTS];
+    let mut p = 0;
+    while p < PARTS {
+        if p != Part::Raised as usize {
+            let mut f = 0;
+            while f < FINISHES {
+                out[p][f] = FEEL.recipe(Part::ALL[p], Finish::ALL[f]);
+                f += 1;
+            }
+        }
+        p += 1;
+    }
+    out
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Bench;
@@ -76,6 +131,7 @@ impl Tiles for Bench {
                 .with_header(24.0)
                 .with_overflow(Overflow::Scroll(ScrollAxes::Vertical))
                 .with_tiers(Tiers::points(TierAxis::Width, &[300.0], 0.0)),
+            SCALED => Sizing::new(6, 3).with_tiers(Tiers::pixels(TierAxis::Width, &[900.0], 0.0)),
             _ => return None,
         };
         Some(sizing)
@@ -130,6 +186,25 @@ thread_local! {
 
 fn take<T>(log: &'static LocalKey<RefCell<Vec<T>>>) -> Vec<T> {
     log.with(|log| std::mem::take(&mut *log.borrow_mut()))
+}
+
+/// Empty `log`, keeping its room, so a counted frame's logging allocates
+/// nothing.
+fn clear<T>(log: &'static LocalKey<RefCell<Vec<T>>>) {
+    log.with(|log| log.borrow_mut().clear());
+}
+
+/// Allocations `f` makes on this thread, and its result.
+fn allocations<R>(f: impl FnOnce() -> R) -> (u64, R) {
+    let before = Snapshot::now();
+    let out = f();
+    (Snapshot::now().since(before).allocs(), out)
+}
+
+/// `points` up to whole device pixels at `scale`, as the frame takes its
+/// inset (a hair over a whole pixel stays on it).
+fn snap_up(points: f32, scale: f32) -> f32 {
+    ((points * scale) - 1.0e-3).ceil() / scale
 }
 
 /// A leaf that logs its Measures: as wide as it may be, and `tall` points
@@ -246,6 +321,7 @@ struct Window {
     page: StateId<ScrollState>,
     /// The tiles added, in draw order.
     tiles: Vec<(u64, TileKind)>,
+    themes: Themes,
 }
 
 impl Window {
@@ -255,9 +331,26 @@ impl Window {
 
     /// A window on a grid of `spec`.
     fn open(width: u32, height: u32, scale: f32, spec: GridSpec) -> Self {
+        Self::open_with(width, height, scale, spec, 16, |dashboard, themes| {
+            themes.root(Screen(dashboard))
+        })
+    }
+
+    /// A window on a grid of `spec` for `capacity` tiles, whose root
+    /// `root` makes from the dashboard and the themes.
+    fn open_with<B: Body>(
+        width: u32,
+        height: u32,
+        scale: f32,
+        spec: GridSpec,
+        capacity: u16,
+        root: impl FnOnce(Dashboard<Bench>, Themes) -> B,
+    ) -> Self {
+        // Room for 64 tiles: each a frame, its content, a spy and three
+        // handles, and the frame's two rows.
         let config = Config {
-            nodes: 1_024,
-            rows: 256,
+            nodes: 2_048,
+            rows: 1_024,
             ..Config::default()
         };
         let mut unrooted = Phases::unrooted(config, || {}, |_| {});
@@ -265,11 +358,11 @@ impl Window {
         let (themes, state, page): (Themes, _, _) = {
             let mut lease = unrooted.lease();
             let themes = THEME.install(&mut lease);
-            let state = DashState::with_capacity(&mut lease, spec, 16);
+            let state = DashState::with_capacity(&mut lease, spec, capacity);
             (themes, state, lease.insert_state(ScrollState::new))
         };
         let tiles = Bench;
-        let phases = unrooted.root(themes.root(Screen(Dashboard { state, page, tiles })));
+        let phases = unrooted.root(root(Dashboard { state, page, tiles }, themes));
         Self {
             phases,
             delta: FrameDelta::with_capacity(CAP),
@@ -277,7 +370,16 @@ impl Window {
             state,
             page,
             tiles: Vec::new(),
+            themes,
         }
+    }
+
+    /// Hold `feel` in the window.
+    fn switch_feel(&mut self, feel: &'static Feel) {
+        let themes = self.themes;
+        let mut lease = self.phases.lease();
+        let id = themes.add_feel(&mut lease, feel);
+        assert!(themes.set_feel(&mut lease, id), "a new feel");
     }
 
     fn add(&mut self, n: u64, kind: TileKind, at: Option<Rect>) {
@@ -379,6 +481,22 @@ impl Window {
         Point::new(x, y)
     }
 
+    /// The theme's chassis inset as the frame takes it: up to whole device
+    /// pixels.
+    fn inset(&self) -> f32 {
+        let inset = INSET.with(Cell::get).expect("a spy measured");
+        assert!(inset > 0.0, "the probe theme's chassis has a rim");
+        snap_up(inset, self.phases.scale())
+    }
+
+    /// Tile `n`'s inner box, its clip row's `[x0, y0, x1, y1]`: inside the
+    /// chassis inset, the header strip included.
+    fn inner(&self, n: u64) -> [f32; 4] {
+        let Size { width, height } = self.size(self.tile(n));
+        let inset = self.inset();
+        [inset, inset, width - inset, height - inset]
+    }
+
     /// Tile `n`'s content box in its frame, `[x, y, width, height]`: inside
     /// the theme's chassis inset and below its kind's header, each on whole
     /// device pixels. The content is placed at its origin.
@@ -386,9 +504,7 @@ impl Window {
         let frame = self.tile(n);
         let scale = self.phases.scale();
         let Size { width, height } = self.size(frame);
-        let inset = INSET.with(Cell::get).expect("a spy measured");
-        assert!(inset > 0.0, "the probe theme's chassis has a rim");
-        let inset = snap(inset, scale);
+        let inset = self.inset();
         let header = snap(Bench.sizing(self.kind(n)).expect("a kind").header(), scale);
         let at = [inset, inset + header];
         let content = self.rect(self.content(frame));
@@ -440,8 +556,9 @@ impl Window {
 
     /// The bar, for tiles `tiles` after a frame whose spy log is `log`:
     /// each frame's tier is its box's; its content is committed under its
-    /// box as its overflow says; and a content measured in the frame was
-    /// measured once, at that tier, under those constraints.
+    /// box as its overflow says; a content measured in the frame was
+    /// measured once, at that tier, under those constraints; and so was a
+    /// header measured in it, under its strip.
     fn bar(&self, tiles: &[u64], log: &[Seen]) {
         for &n in tiles {
             let frame = self.tile(n);
@@ -463,6 +580,20 @@ impl Window {
             {
                 let c = (!self.scrolls(n)).then_some(due);
                 once_under(log, id(n), tier, c).unwrap_or_else(|e| panic!("tile {n}: {e}"));
+            }
+            let headers: Vec<&Seen> = log
+                .iter()
+                .filter(|seen| seen.at.id == id(n) && seen.role == Role::Header)
+                .collect();
+            if !headers.is_empty() {
+                let scale = self.phases.scale();
+                let header = Bench.sizing(self.kind(n)).expect("a kind").header();
+                let [_, _, w, _] = self.content_box(n);
+                let strip = Constraints::tight(Size::new(w, snap(header, scale))).snap(scale);
+                assert!(
+                    matches!(headers.as_slice(), [seen] if seen.at.tier == tier && seen.c == strip),
+                    "tile {n}'s header once, at {tier:?} under {strip:?}: {headers:?}"
+                );
             }
         }
     }
@@ -761,17 +892,18 @@ fn a_scale_change_moves_a_pixel_tier_and_not_a_point_tier() {
 }
 
 /// Fit gives the content exactly its box and Clip at most its box; each
-/// frame's clip row is its inner box under its lift row, and the lift row
-/// is an identity under the frame's origin.
+/// frame's clip row is its inner box (a headed kind's header strip
+/// included) under its lift row, and the lift row is an identity under
+/// the frame's origin.
 #[test]
 fn fit_and_clip_constrain_the_content_and_the_clip_row_is_the_inner_box() {
     let mut window = Window::new(1_000, 800, 1.0);
-    for (n, kind) in [(1, WIDE), (2, CLIPPED)] {
+    for (n, kind) in [(1, WIDE), (2, CLIPPED), (3, HEADED)] {
         window.add(n, kind, None);
     }
     window.frame();
-    for (n, overflow) in [(1, Overflow::Fit), (2, Overflow::Clip)] {
-        let [x, y, w, h] = window.content_box(n);
+    for (n, overflow) in [(1, Overflow::Fit), (2, Overflow::Clip), (3, Overflow::Fit)] {
+        let [_, _, w, h] = window.content_box(n);
         let size = Size::new(w, h);
         let due = match overflow {
             Overflow::Fit => Constraints::tight(size),
@@ -787,7 +919,7 @@ fn fit_and_clip_constrain_the_content_and_the_clip_row_is_the_inner_box() {
         assert_eq!(lift.kind, RowKind::Affine as u32);
         assert_eq!(lift.opacity, 1.0);
         assert_eq!(clip.kind, RowKind::Clip as u32);
-        assert_eq!(clip.params, [x, y, x + w, y + h], "the inner box");
+        assert_eq!(clip.params, window.inner(n), "the inner box");
         assert_eq!(clip.opacity, 1.0);
         // The lift hangs from the frame's origin row, the clip from the lift.
         let node = window.phases.nodes().node(window.tile(n)).expect("mounted");
@@ -797,6 +929,10 @@ fn fit_and_clip_constrain_the_content_and_the_clip_row_is_the_inner_box() {
         assert_eq!(lift.parent(), origin);
         assert_eq!(clip.parent(), node.rows().get(0).and_then(index));
     }
+    // The headed kind's clip takes in its header: it starts above the
+    // content.
+    let [_, y, _, _] = window.content_box(3);
+    assert_eq!(window.inner(3)[1], y - 24.0);
     // The clipped content is as small as it asks: no height.
     let content = window.content(window.tile(2));
     assert_eq!(window.rect(content)[3], 0.0);
@@ -983,4 +1119,278 @@ fn the_handles_are_mounted_and_inert() {
             .iter()
             .all(|&child| window.phases.body::<HandleBody>(child).is_none())
     );
+}
+
+/// The frame's box picks the tier, not the content's: a 525-point frame
+/// (on a grid of six 85-point columns and 3-point gaps) reaches 520, though
+/// its content inside the rim is 515 points wide.
+#[test]
+fn the_frames_box_picks_the_tier_not_the_contents() {
+    let six = GridSpec {
+        row: 64,
+        gap: 3,
+        margin: 0,
+        breakpoints: Breakpoints::new(&[Breakpoint {
+            cols: 6,
+            min_col: 1,
+        }]),
+        compact: Compact::Vertical,
+    };
+    let mut window = Window::open(525, 800, 1.0, six);
+    window.add(1, WIDE, None);
+    window.frame();
+    assert_eq!(window.rect(window.tile(1))[2], 525.0);
+    let [_, _, w, _] = window.content_box(1);
+    assert!(w < 520.0, "the content is {w} wide");
+    assert_eq!(window.body(window.tile(1)).tier(), Some(Tier(1)));
+    window.bar(&[1], &take(&MEASURED));
+}
+
+/// A device-pixel tier moves with the scale alone: a 6-column tile in a
+/// 1004-point window is 490 points at either scale, 490 pixels at 1 and
+/// 980 at 2, across 900. The tier and the content's Build land in the
+/// frame the scale changes.
+#[test]
+fn a_scale_alone_moves_a_pixel_tier() {
+    let mut window = Window::with(1_004, 800, 1.0, &[(1, SCALED, None)]);
+    let frame = window.tile(1);
+    assert_eq!(window.size(frame).width, 490.0);
+    assert_eq!(window.body(frame).tier(), Some(Tier(0)));
+    window.viewport(1_004, 800, 2.0);
+    let step = window.frame();
+    assert_eq!(window.size(frame).width, 490.0, "the same box in points");
+    assert_eq!(window.body(frame).tier(), Some(Tier(1)));
+    let at = TileAt {
+        id: id(1),
+        kind: SCALED,
+        tier: Tier(1),
+    };
+    assert_eq!(take(&VIEWED), [at], "the content built in that frame");
+    assert_eq!(
+        step.lane(BUILD),
+        2,
+        "the frame's and its content's: {step:?}"
+    );
+    window.bar(&[1], &take(&MEASURED));
+}
+
+/// A root that asks its dashboard's size at half its width, dry, before it
+/// lays the dashboard out in the whole window.
+struct Query(Dashboard<Bench>, Look);
+
+impl Body for Query {
+    fn build(&mut self, _rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+        Ui::new(cx.kids(), self.1).add(self.0);
+    }
+
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        let c = cx.constraints();
+        if let Some(dashboard) = cx.first_child() {
+            let half = Size::new(c.max.width / 2.0, c.max.height);
+            let _ = cx.size_of(dashboard, Constraints::tight(half));
+            cx.measure(dashboard, c);
+        }
+        c.max
+    }
+}
+
+/// A dry query at another box asks nothing and keeps nothing: with a
+/// tiered kind and one held by its hysteresis, a query at half the width
+/// before the commit at the same box builds nothing, and a later Build of
+/// each frame keeps the tier its box has.
+#[test]
+fn a_dry_query_at_another_box_keeps_no_tier() {
+    let tiles = [(1, STICKY, None), (2, WIDE, Some(Rect::new(6, 0, 6, 3)))];
+    let mut window = Window::open_with(1_300, 800, 1.0, GridSpec::DEFAULT, 16, |d, themes| {
+        Query(d, themes.look())
+    });
+    for &(n, kind, at) in &tiles {
+        window.add(n, kind, at);
+    }
+    window.frame();
+    // In the band: the sticky kind holds its wide tier, the other drops.
+    window.viewport(1_036, 800, 1.0);
+    window.frame();
+    let tiers = |window: &Window| [1, 2].map(|n| window.body(window.tile(n)).tier());
+    assert_eq!(tiers(&window), [Some(Tier(1)), Some(Tier(0))]);
+    take(&VIEWED);
+    // The query again, the commit at the same box.
+    let root = window.phases.root();
+    window
+        .phases
+        .lease()
+        .dirty(root, LaneBits::from_bits(1 << MEASURE));
+    let step = window.frame();
+    assert_eq!(step.lane(BUILD), 0, "{step:?}");
+    assert_eq!(tiers(&window), [Some(Tier(1)), Some(Tier(0))]);
+    // Each frame built again keeps its box's tier.
+    for n in [1, 2] {
+        let frame = window.tile(n);
+        window
+            .phases
+            .lease()
+            .dirty(frame, LaneBits::from_bits(1 << BUILD));
+    }
+    window.frame();
+    assert_eq!(tiers(&window), [Some(Tier(1)), Some(Tier(0))]);
+    assert!(take(&VIEWED).is_empty(), "no content built again");
+}
+
+thread_local! {
+    /// While set, the widths a [`Shifter`] lays its dashboard out at, one a
+    /// layout round.
+    static SHIFT: Cell<Option<[f32; 3]>> = const { Cell::new(None) };
+    /// The round a [`Shifter`] is at.
+    static ROUND: Cell<usize> = const { Cell::new(0) };
+}
+
+/// A root that lays its dashboard out in the window, or, while [`SHIFT`]
+/// holds three widths, at each in turn, asking for its own Build after the
+/// first two, so one frame runs three rounds.
+struct Shifter(Dashboard<Bench>, Look);
+
+impl Body for Shifter {
+    fn build(&mut self, _rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+        Ui::new(cx.kids(), self.1).add(self.0);
+    }
+
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        let c = cx.constraints();
+        let mut size = c.max;
+        if let Some(widths) = SHIFT.with(Cell::get) {
+            let round = ROUND.with(Cell::get);
+            size.width = widths[round.min(2)];
+            if round < 2 && cx.request_build() {
+                ROUND.with(|at| at.set(round + 1));
+            }
+        }
+        if let Some(dashboard) = cx.first_child() {
+            cx.measure(dashboard, Constraints::tight(size));
+        }
+        c.max
+    }
+}
+
+/// A refused ask measures the content as it is: a frame whose box crosses
+/// 520 three times in one frame builds twice, the most a node builds in a
+/// frame, and the third ask is refused. Its content is then measured at
+/// the tier it has, under the new box, not left at no size, and the new
+/// tier lands the next frame.
+#[test]
+fn a_refused_ask_measures_the_content_at_its_tier() {
+    let mut window = Window::open_with(1_000, 800, 1.0, GridSpec::DEFAULT, 16, |d, themes| {
+        Shifter(d, themes.look())
+    });
+    window.add(1, WIDE, None);
+    window.frame();
+    let frame = window.tile(1);
+    assert_eq!(window.body(frame).tier(), Some(Tier(0)));
+    take(&MEASURED);
+    take(&VIEWED);
+    SHIFT.with(|shift| shift.set(Some([1_300.0, 1_000.0, 1_300.0])));
+    ROUND.with(|round| round.set(0));
+    let root = window.phases.root();
+    window
+        .phases
+        .lease()
+        .dirty(root, LaneBits::from_bits(1 << MEASURE));
+    window.delta.reset();
+    let shifted = window.phases.frame(false, &mut window.delta);
+    SHIFT.with(|shift| shift.set(None));
+    assert!(shifted.deferred > 0, "the third ask waits a frame");
+    let tiers: Vec<Tier> = take(&VIEWED).iter().map(|at| at.tier).collect();
+    assert_eq!(tiers, [Tier(1), Tier(0)], "two Builds, the most a frame");
+    // Refused: the content at its tier, 0, under the 634-point box.
+    assert_eq!(window.size(frame).width, 634.0);
+    assert_eq!(window.body(frame).tier(), Some(Tier(0)));
+    let log = take(&MEASURED);
+    let last = log
+        .iter()
+        .rev()
+        .find(|seen| seen.role == Role::Content)
+        .expect("measured");
+    assert_eq!((last.at.tier, last.c), (Tier(0), window.due(1)));
+    let content = window.content(frame);
+    let [_, _, w, h] = window.rect(content);
+    assert!(w > 0.0 && h > 0.0, "not at no size");
+    // The next frame takes the box's tier.
+    window.frame();
+    assert_eq!(window.body(frame).tier(), Some(Tier(1)));
+    window.bar(&[1], &take(&MEASURED));
+}
+
+/// The frame's boxes follow the theme's inset: a feel whose Raised rim
+/// is 3 points (an inset of 6 where the probe's is 5) moves each content's
+/// origin, its constraints and the clip row in the frame it is held in.
+#[test]
+fn a_feel_with_another_inset_moves_the_boxes_in_its_frame() {
+    let tiles = [(1, WIDE, None), (2, HEADED, None)];
+    let mut window = Window::with(1_300, 800, 1.0, &tiles);
+    let before = [1, 2].map(|n| (window.content_box(n), window.inner(n)));
+    window.switch_feel(&THICK);
+    window.frame();
+    assert_eq!(INSET.with(Cell::get), Some(6.0), "the thick rim's inset");
+    for (i, n) in [1, 2].into_iter().enumerate() {
+        let (content, inner) = (window.content_box(n), window.inner(n));
+        assert_eq!(content[0], 6.0, "tile {n}'s content inside the new rim");
+        assert_ne!((content, inner), before[i], "tile {n} moved");
+        let clip = window.written(n)[1].expect("the clip row written");
+        assert_eq!(clip.params, inner, "tile {n}'s new inner box");
+    }
+    // Each content is committed under its new box. The spy reads the
+    // theme too, so its own Measure runs at its old box before the
+    // frame's: the last measure is under the new one.
+    let log = take(&MEASURED);
+    for n in [1, 2] {
+        let content = window.content(window.tile(n));
+        assert_eq!(window.phases.constraints(content), Some(window.due(n)));
+        let last = log
+            .iter()
+            .rev()
+            .find(|seen| seen.at.id == id(n) && seen.role == Role::Content)
+            .expect("measured");
+        assert_eq!(last.c, window.due(n), "tile {n}");
+    }
+}
+
+/// A feel with the same inset and another look repaints the frames and
+/// writes no row: a Paint whose clip box did not change asks for no Props.
+#[test]
+fn a_repaint_with_the_clip_unchanged_runs_no_props() {
+    let tiles = [(1, WIDE, None), (2, HEADED, None), (3, CLIPPED, None)];
+    let mut window = Window::with(1_300, 800, 1.0, &tiles);
+    window.switch_feel(&TINTED);
+    let step = window.frame();
+    assert!(step.lane(PAINT) >= 3, "the frames repainted: {step:?}");
+    assert_eq!(step.lane(PROPS), 0, "no Props: {step:?}");
+    assert_eq!(INSET.with(Cell::get), Some(5.0), "the same inset");
+}
+
+/// A warm resize of 64 frames allocates nothing, whether it keeps their
+/// tier or crosses it. The warm-up includes a resize each way: kui-core's
+/// Paint keeps room for 16 Props asks and grows its list on the first
+/// resize of more frames than that, once (F-519).
+#[test]
+fn a_warm_resize_of_64_frames_allocates_nothing() {
+    let mut window = Window::open_with(1_300, 800, 1.0, GridSpec::DEFAULT, 64, |d, themes| {
+        themes.root(Screen(d))
+    });
+    for n in 1..=64 {
+        window.add(n, WIDE, None);
+    }
+    window.frame();
+    for width in [1_360, 1_000, 1_300] {
+        window.viewport(width, 800, 1.0);
+        window.frame();
+    }
+    for (width, crosses) in [(1_360, false), (1_000, true)] {
+        clear(&MEASURED);
+        clear(&VIEWED);
+        window.viewport(width, 800, 1.0);
+        let (allocs, step) = allocations(|| window.frame());
+        assert_eq!(step.lane(BUILD) > 0, crosses, "at {width}: {step:?}");
+        assert_eq!(allocs, 0, "a warm resize to {width} allocates nothing");
+    }
+    let tier = window.body(window.tile(64)).tier();
+    assert_eq!(tier, Some(Tier(0)), "crossed");
 }

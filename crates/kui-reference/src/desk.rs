@@ -32,6 +32,25 @@ pub const TILES: [TileKind; 6] = [CHART, QUOTE, QUOTE, LOG, QUOTE, CHART];
 /// Each tile's header height, in points.
 const HEADER: f32 = 28.0;
 
+/// A chart: 6 by 3, its wide view from 520 points (16 points of
+/// hysteresis).
+const CHART_SIZING: Sizing = Sizing::new(6, 3)
+    .with_tiers(Tiers::points(TierAxis::Width, &[520.0], 16.0))
+    .with_header(HEADER);
+
+/// A quote: 3 by 2, clipped, with views from 200 and 260 points (8 points
+/// of hysteresis).
+const QUOTE_SIZING: Sizing = Sizing::new(3, 2)
+    .with_overflow(Overflow::Clip)
+    .with_tiers(Tiers::points(TierAxis::Width, &[200.0, 260.0], 8.0))
+    .with_header(HEADER);
+
+/// A log: 4 by 4, scrolling, with a second view from 300 points.
+const LOG_SIZING: Sizing = Sizing::new(4, 4)
+    .with_overflow(Overflow::Scroll(ScrollAxes::Vertical))
+    .with_tiers(Tiers::points(TierAxis::Width, &[300.0], 0.0))
+    .with_header(HEADER);
+
 /// The log's lines.
 const LINES: [&str; 24] = [
     "09:30:00 open",
@@ -84,17 +103,12 @@ impl Default for DeskTiles {
 
 impl Tiles for DeskTiles {
     fn sizing(&self, kind: TileKind) -> Option<Sizing> {
-        let sizing = match kind {
-            CHART => Sizing::new(6, 3).with_tiers(Tiers::points(TierAxis::Width, &[520.0], 16.0)),
-            QUOTE => Sizing::new(3, 2)
-                .with_overflow(Overflow::Clip)
-                .with_tiers(Tiers::points(TierAxis::Width, &[200.0, 260.0], 8.0)),
-            LOG => Sizing::new(4, 4)
-                .with_overflow(Overflow::Scroll(ScrollAxes::Vertical))
-                .with_tiers(Tiers::points(TierAxis::Width, &[300.0], 0.0)),
-            _ => return None,
-        };
-        Some(sizing.with_header(HEADER))
+        match kind {
+            CHART => Some(CHART_SIZING),
+            QUOTE => Some(QUOTE_SIZING),
+            LOG => Some(LOG_SIZING),
+            _ => None,
+        }
     }
 
     fn header(&self, at: TileAt, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
