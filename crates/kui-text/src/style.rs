@@ -115,9 +115,10 @@ pub enum TextOverflow {
     /// and drawn as it is. Text with no line cap (`max_lines` 0) wraps and
     /// is never cut.
     ///
-    /// Text is cut only at a width its layout gives it: a child of a row
-    /// with no flex factor is measured with the row's whole length, so its
-    /// line is whole; give it a flex factor (or a sized box) to bound it.
+    /// Text is cut only at a finite width its layout gives it: a child of a
+    /// row with no flex factor is measured with an unbounded width, so its
+    /// line stays whole; give it a flex factor (in a bounded row) or a sized
+    /// box to bound it.
     #[default]
     Ellipsis,
     /// Never cut. A single line keeps its whole width whatever width it is
