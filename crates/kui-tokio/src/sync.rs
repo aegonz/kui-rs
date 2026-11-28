@@ -72,7 +72,13 @@ pub(crate) enum Branch {
 /// With feature `readings` (the readings test only), the readings' hook
 /// runs first: it counts the arrival and, when the thread's capture flag is
 /// set, takes the waker and returns (`crate::readings`, F-497 bar 1).
+///
+/// Inlined at every call, as the waker cell's `notify` is: the release build
+/// inlines both into the send anyway, and pinning it keeps the readings
+/// build, whose hook grows this body, the same shape (S3).
 #[cfg(not(all(test, loom)))]
+#[inline(always)]
+#[allow(clippy::inline_always)]
 pub(crate) fn wake(waker: std::task::Waker, direct: bool) {
     #[cfg(all(feature = "readings", not(loom)))]
     let Some(waker) = crate::readings::capture(waker) else {

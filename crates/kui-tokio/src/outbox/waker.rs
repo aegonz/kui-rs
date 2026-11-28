@@ -94,6 +94,14 @@ impl WakeCell {
     /// read-modify-write when nobody waits; two and a wake when the consumer
     /// is parked. The wake is made at once when `direct`, else through the
     /// thread's deferral ([`crate::sync::wake`]).
+    ///
+    /// Inlined at every call: it is on every send's path, and the release
+    /// build inlines it into the queue's send anyway. Pinning that keeps a
+    /// build with the readings' hook (feature `readings`, which grows the
+    /// wake) the same shape as one without it, so bar 1 measures the code
+    /// that ships (F-497, S3).
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
     pub(crate) fn notify(&self, direct: bool) -> Notice {
         // A mutant decides there is nobody to wake from a plain load, which
         // can read a value from before the consumer's arm.

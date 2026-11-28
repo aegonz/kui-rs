@@ -86,7 +86,10 @@ impl Held {
     }
 
     /// Hold `waker` when a scope is open and a slot is free. Otherwise hand it
-    /// back, to be woken at once.
+    /// back, to be woken at once. Inlined into [`wake`], which is inlined at
+    /// every call.
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
     fn hold(&self, waker: Waker) -> Option<Waker> {
         if self.active.get() {
             let len = self.len.get();
@@ -161,6 +164,12 @@ thread_local! {
 }
 
 /// Wake `waker`, or hold it until the open scope wakes it.
+///
+/// Inlined at every call, with its hold, so a send's hold is in the send's
+/// own body: the shape does not move with the size of the caller (kui-tokio
+/// pins its wake and notify the same way, F-497 S3).
+#[inline(always)]
+#[allow(clippy::inline_always)]
 pub fn wake(waker: Waker) {
     if let Some(waker) = HELD.with(|held| held.hold(waker)) {
         waker.wake();
