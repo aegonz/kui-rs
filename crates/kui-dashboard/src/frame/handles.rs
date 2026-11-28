@@ -12,7 +12,7 @@ use crate::tiles::Handles;
 
 /// The edge a handle resizes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Edge {
+pub(crate) enum Edge {
     /// The right edge: the tile's width.
     E,
     /// The bottom edge: its height.

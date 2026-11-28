@@ -217,7 +217,9 @@ pub trait Tiles: Copy + PartialEq + Send + 'static {
     fn view(&self, at: TileAt, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>);
 
     /// Name tile `at`'s header, in the strip its kind's sizing gives
-    /// ([`Sizing::with_header`]); by default nothing.
+    /// ([`Sizing::with_header`]); by default nothing. Name one root: each
+    /// is laid out in the whole strip, at its origin, so a second would
+    /// sit on the first (put a row or a stack in it for more).
     fn header(&self, at: TileAt, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
         let _ = (at, rd, ui);
     }
