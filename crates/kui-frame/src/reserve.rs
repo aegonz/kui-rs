@@ -761,6 +761,7 @@ impl ReserveEntry {
     /// with no write, and the recent median a warm end-lead plan keeps
     /// (and anchors E from, when E is not anchored yet); `None` for any
     /// other plan.
+    #[inline]
     fn scheduled(
         &self,
         gpu: Option<GpuPrediction>,

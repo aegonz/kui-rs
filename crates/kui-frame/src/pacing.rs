@@ -1739,13 +1739,21 @@ impl Pacer {
     /// the previous target (`target_k + T` on the grid as it stands). m is
     /// the plan's call lead (rule 5); a frame planned after idle is planned
     /// again cold, at the GPU-end plan's start (the one-sided plan's m).
+    #[inline]
     fn plan_at(&mut self, now_ns: u64, work_ns: u64) -> Plan {
         let plan = self.plan_with(now_ns, work_ns, false);
         if plan.after_idle && self.plan_kind != PacePlan::Call {
-            let cold = self.plan_with(now_ns, work_ns, true);
-            return self.cold_after_idle(plan, cold, work_ns);
+            return self.plan_cold(now_ns, work_ns, plan);
         }
         plan
+    }
+
+    /// [`Self::plan_at`] for a frame after idle, `warm` its warm plan. Out
+    /// of line: a steady frame never comes here, and its plan stays small.
+    #[inline(never)]
+    fn plan_cold(&mut self, now_ns: u64, work_ns: u64, warm: Plan) -> Plan {
+        let cold = self.plan_with(now_ns, work_ns, true);
+        self.cold_after_idle(warm, cold, work_ns)
     }
 
     /// The plan of a frame after idle, given its warm plan `warm` (after
@@ -1762,6 +1770,7 @@ impl Pacer {
     }
 
     /// [`Self::plan_at`] with the lead planned warm or `cold`.
+    #[inline]
     fn plan_with(&mut self, now_ns: u64, work_ns: u64, cold: bool) -> Plan {
         let (m, lead) = self.lead(cold);
         let need = self.need(now_ns, work_ns, m);
@@ -1962,6 +1971,7 @@ impl Pacer {
     /// 5): the GPU-end plan's m' = E + g_hat from the reserve; the call-lead
     /// plan's m; the one-sided plan's m + max(0, g_hat − g_ref), within the
     /// ceiling, once m is learned and the frame is warm.
+    #[inline]
     fn lead(&mut self, cold: bool) -> (i64, Lead) {
         let scheduled = self
             .reserve
@@ -1978,6 +1988,7 @@ impl Pacer {
     }
 
     /// The call lead and its plan from the reserve's `scheduled`.
+    #[inline]
     fn lead_from(&self, scheduled: Option<Scheduled>, cold: bool) -> (i64, Lead) {
         let Some(Scheduled {
             lead_ns,

@@ -626,12 +626,7 @@ impl FrameScheduler {
                 g: gpu,
             } => self.costs.record(ui + render + gpu),
             SchedulerEvent::Completed { published } => self.on_completed(published),
-            SchedulerEvent::Registrations(flow) => {
-                self.registrations = flow;
-                if flow == ControlFlow::Continue {
-                    self.activate_link();
-                }
-            }
+            SchedulerEvent::Registrations(flow) => self.set_registrations(flow),
             SchedulerEvent::LatchReserve(m) => self.set_latch_reserve(m),
         }
     }
@@ -808,6 +803,17 @@ impl FrameScheduler {
     /// The latest presented feedback.
     pub const fn last_presented(&self) -> Option<Presented> {
         self.last_presented
+    }
+
+    /// [`SchedulerEvent::Registrations`]: what the registrations want, read
+    /// on every iteration. Inline, so the loop's own copy of the
+    /// [`ControlFlow`] is the only one.
+    #[inline]
+    pub fn set_registrations(&mut self, flow: ControlFlow) {
+        self.registrations = flow;
+        if flow == ControlFlow::Continue {
+            self.activate_link();
+        }
     }
 
     fn activate_link(&mut self) {
@@ -1089,6 +1095,7 @@ impl FrameScheduler {
     /// input rule play no part: the pacer starts a frame as late as its
     /// target refresh allows, so every frame takes the newest input there
     /// is.
+    #[inline]
     pub fn paced_due(&self, now: Instant) -> Option<PacedDue> {
         if self.activity.occluded || !self.has_pending() {
             return None;
