@@ -55,11 +55,13 @@ use crate::{Cancel, Sender};
 
 /// A request in the slot: its stamp, and its body, `None` for a cancel's
 /// marker. Its `Debug` prints the stamp only: a body may be a secret.
-pub struct Request<Req> {
+/// Crate-private until a link needs it (a public struct with public fields
+/// cannot change).
+pub(crate) struct Request<Req> {
     /// Its stamp.
-    pub req: ReqId,
+    req: ReqId,
     /// Its body; the server takes it.
-    pub body: Option<Req>,
+    body: Option<Req>,
 }
 
 impl<Req> Default for Request<Req> {

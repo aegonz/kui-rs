@@ -16,7 +16,7 @@ use kui::body::{Rd, lane};
 use kui::core::node::NodeFlags;
 use kui::prelude::*;
 use kui::testing::{Env, Harness, shared_font_library};
-use kui::tokio::{Call, Failure, Scope, Serve};
+use kui::tokio::{Call, Scope, Serve};
 use kui::widgets::AppRoot;
 use kui_reference::{AppStyles, app};
 
