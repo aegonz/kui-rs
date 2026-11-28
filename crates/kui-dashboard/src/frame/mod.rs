@@ -25,11 +25,11 @@ use crate::tiles::{TileAt, Tiles};
 
 pub use body::TileFrameBody;
 pub use grip::GripBody;
-pub use handles::{Edge, HandleBody};
+pub use handles::HandleBody;
 pub use tiers::{TierAxis, Tiers, Unit};
 
 pub(crate) use grip::Grip;
-pub(crate) use handles::Handle;
+pub(crate) use handles::{Edge, Handle};
 
 /// The frame's rows: the lift (identity until a drag lifts the tile) and
 /// the clip under it, which its children draw in.

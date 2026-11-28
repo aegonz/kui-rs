@@ -83,7 +83,7 @@ pub(crate) mod kinds {
 }
 
 pub use dashboard::{Dashboard, DashboardBody};
-pub use frame::{Edge, GripBody, HandleBody, TierAxis, Tiers, TileFrameBody, Unit};
+pub use frame::{GripBody, HandleBody, TierAxis, Tiers, TileFrameBody, Unit};
 pub use grid::{Geometry, GridBody};
 pub use spec::{Breakpoint, Breakpoints, Compact, GridSpec};
 pub use state::{DEFAULT_CAPACITY, DashError, DashState, Gesture, MAX_CAPACITY, VisibleToken};
