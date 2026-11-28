@@ -1441,7 +1441,8 @@ mod tests {
         let mut tally = Tally::default();
         let mut carry = Carry::default();
         let t = 10 * TICK_NS;
-        // On time, and under half a period late: on time (the floor is 0).
+        // On time, and just under half a period late (TICK_NS is odd): on
+        // time (the floor is 0).
         tally.fold(&record(1, t), Some(built(t, 5)), &mut carry);
         tally.fold(&record(2, t + TICK_NS / 2), Some(built(t, 5)), &mut carry);
         // A refresh past the planned one: late, though the ring's own
@@ -1461,6 +1462,18 @@ mod tests {
         tally.fold(&record(5, t5), Some(built(t5 - TICK_NS, 0)), &mut carry);
         assert_eq!((tally.no_visit, tally.no_visit_late), (1, 1));
         assert_eq!((tally.timed, tally.late), (4, 2));
+        // Exactly half a period rounds up (`refreshes_after_target` rounds
+        // halves away from zero): late against floor 0, and a nanosecond
+        // less is on time. An even period, so its half is exact.
+        let (mut tally, mut carry) = (Tally::default(), Carry::default());
+        let even = TICK_NS + 1;
+        for (id, glass) in [(6, t), (7, t + even / 2 - 1), (8, t + even / 2)] {
+            let mut rec = record(id, glass);
+            rec.native_period_ns = even;
+            tally.fold(&rec, Some(built(t, 5)), &mut carry);
+        }
+        assert_eq!(carry.floor.get(), Some(0));
+        assert_eq!((tally.timed, tally.late), (3, 1), "late at exactly half");
     }
 
     /// F-449: a paced frame reaches the glass floor·T after its target, so
