@@ -3258,8 +3258,10 @@ impl Phases {
         let bit = LaneBits::from_bits(1 << lane);
         let mut ran = false;
         // The text owner, loaded once a pass: a Place or a Paint that runs
-        // it asks it at the next take. Its Build stamp says when its Build
-        // ran (`text_after_frame`), and Semantics asks nothing.
+        // it asks it at the next take. Build and Semantics share the loop
+        // and compare each node against no owner: Build's stamp says when
+        // the owner's Build ran (`text_after_frame`), and Semantics asks
+        // nothing.
         let owner = if lane == PLACE || lane == PAINT {
             self.ime_owner()
         } else {
@@ -3304,7 +3306,7 @@ impl Phases {
             }
         }
         if owner_ran {
-            self.owner_ran();
+            self.ask_owner();
         }
         ran
     }
@@ -3418,7 +3420,7 @@ impl Phases {
             }
         }
         if owner_ran {
-            self.owner_ran();
+            self.ask_owner();
         }
         let (band_touched, band_accepted_ambient) = self.tree.anim.band.take_props_touch();
         if band_touched {
@@ -4430,7 +4432,7 @@ impl Lease<'_> {
     /// for its text answer at the next take, so a program's edit reaches
     /// the host's text client with no frame.
     pub fn body_mut<B: Body>(&mut self, node: NodeId) -> Option<&mut B> {
-        self.phases.text_ran(node);
+        self.phases.text_leased(node);
         self.phases.tree.body_mut(node)
     }
 

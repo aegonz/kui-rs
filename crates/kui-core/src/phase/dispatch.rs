@@ -526,7 +526,8 @@ pub(super) struct InputState {
     /// Text inputs dropped at a focus that takes no text.
     text_dropped: u64,
     /// The focused node when it takes text, as last seen: inline, since
-    /// each delivered event and each node a pass runs compares it.
+    /// each delivered event compares it and each Place, Paint and Props
+    /// pass loads it.
     ime_owner: Option<NodeId>,
     /// The text inputs' sequence and the owner's answer, boxed: only text
     /// input and the owner's asks read them.

@@ -787,11 +787,12 @@ fn the_owner_is_asked_only_on_a_trigger() {
     assert_eq!(t.w.phases.ime_asks(), asks + 1);
 }
 
-/// A Build or a Paint that runs the owner asks it, as its Place and its
-/// Props do; one that runs another node asks nothing. Build is seen by its
-/// stamp after the frame, Paint by the owner its pass loaded.
+/// Each pass but Semantics that runs the owner asks it, once: a pass that
+/// runs only another node asks nothing, and one that runs both, in either
+/// order, asks once. Build is seen by its stamp after the frame; Place,
+/// Paint and Props by the owner their pass loaded.
 #[test]
-fn the_owners_build_and_paint_ask_it() {
+fn a_pass_asks_the_owner_only_when_it_runs_it() {
     let mut w = Win::new();
     let root = w.root();
     // A segment, so its Paint runs.
@@ -806,16 +807,25 @@ fn the_owners_build_and_paint_ask_it() {
     assert_eq!(w.phases.focused(), Some(a));
     w.frame();
     assert!(w.phases.take_ime().is_some(), "the owner changed");
-    for (node, lane, asked) in [(b, PAINT, 0), (b, BUILD, 0), (a, PAINT, 1), (a, BUILD, 1)] {
-        let before = w.phases.ime_asks();
-        w.phases.lease().dirty(node, LaneBits::from_bits(1 << lane));
-        w.frame();
-        let _ = w.phases.take_ime();
-        assert_eq!(
-            w.phases.ime_asks(),
-            before + asked,
-            "lane {lane} of {node:?}"
-        );
+    // The nodes a frame's pass runs, dirtied in this order, and its asks.
+    let runs: [(&[NodeId], u64); 4] = [(&[b], 0), (&[a], 1), (&[a, b], 1), (&[b, a], 1)];
+    for lane in [BUILD, PLACE, PAINT, PROPS] {
+        for (nodes, asked) in runs {
+            let before = w.phases.ime_asks();
+            {
+                let mut lease = w.phases.lease();
+                for &node in nodes {
+                    lease.dirty(node, LaneBits::from_bits(1 << lane));
+                }
+            }
+            w.frame();
+            let _ = w.phases.take_ime();
+            assert_eq!(
+                w.phases.ime_asks(),
+                before + asked,
+                "lane {lane}, {nodes:?}"
+            );
+        }
     }
 }
 
