@@ -381,7 +381,10 @@ pub enum PaceSample {
         late: i8,
         /// The pacer's floor after this reading
         /// ([`crate::PaceReading::floor`]): the lowest glass − target, in
-        /// whole refreshes, over the last second.
+        /// whole refreshes, over the last second. On the reading that
+        /// raises it, the pacer counted the frame late against the floor
+        /// before; a readout judging against this one reads that frame on
+        /// time, as `f165_read` does (`pace_late > pace_floor`).
         floor: i8,
     },
 }
@@ -929,6 +932,15 @@ mod tests {
             size_of::<Option<RenderOutcome>>() <= 8,
             "Option<RenderOutcome> should stay compact on FrameTimings"
         );
+    }
+
+    /// The record is made and copied on every frame, metrics or not: its
+    /// size is pinned, so a field that grows it is seen. F-451's 3-byte
+    /// `pace` took it from 288 to 296 bytes (padding to its 8-byte
+    /// alignment).
+    #[test]
+    fn a_frame_record_is_296_bytes() {
+        assert_eq!(size_of::<FrameTimings>(), 296);
     }
 
     /// F-451: a record carries the pacer's reading, each count clamped to
