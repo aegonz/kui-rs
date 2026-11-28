@@ -12,7 +12,8 @@
 //! - **Follow**: a dot that springs after the pointer's x on every move.
 //! - **Controls**: a key in each [`Finish`], a [`Toggle`], a disabled key,
 //!   and Tab focus across them (the chassis eases, Select and Deselect, the
-//!   Blocked cue, the focus-ring fade).
+//!   focus-ring fade). The disabled key's press shows nothing: Soft Rubber
+//!   gives the Blocked cue neither a transition nor an effect.
 //! - **Cue effects**: per-key [`Button::fx_also`] effects on Activate,
 //!   PressIn, Blocked and FocusIn, and one application cue (`Fire` and a
 //!   [`Cue::App0`] watcher).
@@ -869,8 +870,9 @@ impl Component for ControlsPanel {
             &[
                 "Hover and press each key: the hover and press eases. Click Toggle: \
                  Select and Deselect.",
-                "Press Disabled: the Blocked cue. Press Tab: the focus ring fades in on \
-                 each key in turn.",
+                "Press Tab: the focus ring fades in on each key in turn.",
+                "Press Disabled: nothing moves, as Soft Rubber gives the Blocked cue no \
+                 motion (Sparks gives it one).",
             ],
             |ui| {
                 keys(ui, 0, |ui| {
