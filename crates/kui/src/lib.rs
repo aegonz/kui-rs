@@ -15,8 +15,9 @@
 //!   table and the phases), [`app`] (kui-app: the window on screen and
 //!   its options), [`types`] (kui-types: geometry and colour), [`records`]
 //!   (kui-records: what a frame draws), [`text`] (kui-text: fonts and
-//!   shaping) and [`widgets`] (kui-widgets: the view builder, components
-//!   and the containers).
+//!   shaping), [`widgets`] (kui-widgets: the view builder, components
+//!   and the containers) and [`dashboard`] (kui-dashboard: a snap grid of
+//!   tiles in a scrolling page).
 //! - With the `testing` feature, `kui::testing`: kui-app's headless
 //!   harness, a window stepped one refresh at a time on a scripted clock.
 //! - With the `metrics` feature, `kui::widgets::metrics`: the count of the
@@ -265,6 +266,7 @@ pub use bootstrap::{App, DEFAULT_CLEAR_SLOT, Setup};
 
 pub use kui_app as app;
 pub use kui_core as core;
+pub use kui_dashboard as dashboard;
 pub use kui_records as records;
 pub use kui_text as text;
 #[cfg(feature = "default-theme")]

@@ -24,6 +24,10 @@
 //!   host reaches it; `kui-app` names it only as a dev-dependency (for
 //!   end-to-end M1 widget tests and the headless `theme_switch` proof),
 //!   never as a normal or build dependency.
+//! - **The dashboard** (ADR-058): `kui-dashboard`'s closure reaches the
+//!   widgets and the core's closure ([`DASHBOARD_ALLOWED`]), no theme crate
+//!   (it names no look) and no GPU or window crate; neither the widgets nor
+//!   the core reach it.
 //! - **The window proofs** (`kui-proofs`, F-397): an unpublishable
 //!   workspace crate with normal dependencies only (zero dev-dependencies)
 //!   that builds on-screen window proofs (`theme_switch`) against
@@ -88,6 +92,7 @@ const CORE_FORBIDDEN: &[&str] = &[
     "objc2-metal",
     "kui-app",
     "kui",
+    "kui-dashboard",
     "kui-proofs",
     "kui-reference",
     "kui-theme-rubber",
@@ -106,6 +111,7 @@ const HOST_FORBIDDEN: &[&str] = &[
     "kui-core",
     "kui-app",
     "kui",
+    "kui-dashboard",
     "kui-proofs",
     "kui-reference",
     "kui-theme-rubber",
@@ -170,6 +176,7 @@ const TOKIO_DIRECT: &[&str] = &[
 const FACADE_DIRECT: &[&str] = &[
     "kui-app",
     "kui-core",
+    "kui-dashboard",
     "kui-records",
     "kui-text",
     "kui-theme-rubber",
@@ -196,6 +203,7 @@ const FACADE_DIRECT_DEFAULT: &[&str] = &[
 const FACADE_DIRECT_NO_DEFAULT: &[&str] = &[
     "kui-app",
     "kui-core",
+    "kui-dashboard",
     "kui-records",
     "kui-text",
     "kui-types",
@@ -205,6 +213,16 @@ const FACADE_DIRECT_NO_DEFAULT: &[&str] = &[
 /// The KUI crates `kui-widgets`' closure may reach: the core and the
 /// crates the core may reach.
 const WIDGETS_ALLOWED: &[&str] = &["kui-core", "kui-records", "kui-text", "kui-types"];
+
+/// The KUI crates `kui-dashboard`'s closure may reach: the widgets and the
+/// core's closure. It names no look, so no theme crate.
+const DASHBOARD_ALLOWED: &[&str] = &[
+    "kui-core",
+    "kui-records",
+    "kui-text",
+    "kui-types",
+    "kui-widgets",
+];
 
 /// The KUI crates `kui-theme-rubber`'s closure may reach: widgets and the core
 /// closure (never GPU, host, app, or facade).
@@ -439,6 +457,32 @@ fn the_widgets_reach_the_core_and_nothing_the_core_may_not() {
     assert!(names.contains("kui-core"), "{names:?}");
     let offenders = kui_outside(graph, &names, WIDGETS_ALLOWED);
     assert!(offenders.is_empty(), "kui-widgets reaches {offenders:?}");
+}
+
+/// The dashboard reaches no window, GPU or host crate, no theme crate and
+/// no KUI crate outside the widgets and the core's closure; and neither
+/// the widgets nor the core reach it. The control: it does reach the
+/// widgets and the core.
+#[test]
+fn the_dashboard_reaches_the_widgets_and_nothing_above_them() {
+    let graph = graph();
+    let names = reached(graph, "kui-dashboard");
+    assert!(
+        names.contains("kui-widgets") && names.contains("kui-core"),
+        "control: {names:?}"
+    );
+    let gpu: Vec<&String> = names.iter().filter(|n| gpu_or_window(n)).collect();
+    let above: Vec<&str> = CORE_FORBIDDEN
+        .iter()
+        .copied()
+        .filter(|&c| c != "kui-widgets" && c != "kui-dashboard" && names.contains(c))
+        .collect();
+    let outside = kui_outside(graph, &names, DASHBOARD_ALLOWED);
+    assert!(
+        gpu.is_empty() && above.is_empty() && outside.is_empty(),
+        "kui-dashboard reaches gpu={gpu:?} above={above:?} outside={outside:?}"
+    );
+    assert!(!reached(graph, "kui-widgets").contains("kui-dashboard"));
 }
 
 #[test]
