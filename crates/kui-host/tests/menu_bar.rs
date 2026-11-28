@@ -15,7 +15,7 @@
 //!   their actions as AppKit's menus send them: Cmd-Z `undo:`, Shift-Cmd-Z
 //!   `redo:` and not `undo:`, Cmd-C `copy:`, each of the app's chords (a
 //!   character, named keys, a function key) `kuiCommand:` from its item,
-//!   with its tag, Return and Delete with Shift too, and Cmd-Q the quit
+//!   with its tag, Enter and Backspace with Shift too, and Cmd-Q the quit
 //!   callback; an unbound chord is left to the window, and so is a
 //!   function key's chord with Shift added;
 //! - an item its receiver refuses, or that no responder answers, is
@@ -79,7 +79,7 @@ mod mac {
         Menu::new(
             "View",
             &[Item::new("Show Grid", GRID)
-                .function(5, PRIMARY.with(Modifiers::ALT))
+                .function(6, PRIMARY.with(Modifiers::ALT))
                 .checkable()],
         ),
         Menu::Window,
@@ -292,7 +292,7 @@ mod mac {
                 "Select All | selectAll: | cmd+\"a\" | 0".to_owned(),
             ],
             &[format!(
-                "Show Grid | kuiCommand: | opt+cmd+\"\\u{{f708}}\" | {}",
+                "Show Grid | kuiCommand: | opt+cmd+\"\\u{{f709}}\" | {}",
                 tag(GRID)
             )],
             &[
@@ -375,7 +375,7 @@ mod mac {
     fn chords_reach_their_actions(main: &NSMenu, calls: &AtomicUsize) {
         let cmd = Flags::Command;
         let shift = cmd | Flags::Shift;
-        let f5 = cmd | Flags::Option | Flags::Function;
+        let f6 = cmd | Flags::Option | Flags::Function;
         let chords = [
             ("z", "z", cmd, 6, ("undo:", 0)),
             ("z", "Z", shift, 6, ("redo:", 0)),
@@ -387,7 +387,7 @@ mod mac {
             ("\r", "\r", shift, 36, ("kuiCommand:", tag(SEND))),
             ("\u{7F}", "\u{7F}", cmd, 51, ("kuiCommand:", tag(REMOVE))),
             ("\u{7F}", "\u{7F}", shift, 51, ("kuiCommand:", tag(REMOVE))),
-            ("\u{F708}", "\u{F708}", f5, 96, ("kuiCommand:", tag(GRID))),
+            ("\u{F709}", "\u{F709}", f6, 97, ("kuiCommand:", tag(GRID))),
         ];
         for (characters, shifted, flags, code, action) in chords {
             let taken = main.performKeyEquivalent(&key(characters, shifted, flags, code));
@@ -400,7 +400,7 @@ mod mac {
             // Export is Shift-Cmd-E alone.
             ("e", "e", cmd, 14),
             // A function key keeps Shift: Show Grid is not Shift's.
-            ("\u{F708}", "\u{F708}", f5 | Flags::Shift, 96),
+            ("\u{F709}", "\u{F709}", f6 | Flags::Shift, 97),
         ];
         for (characters, shifted, flags, code) in unbound {
             let taken = main.performKeyEquivalent(&key(characters, shifted, flags, code));

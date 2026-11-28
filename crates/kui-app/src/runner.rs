@@ -44,8 +44,8 @@
 //!   until none is left.
 //! - **The menu bar** (macOS). winit's own menu is off: at the first
 //!   resume the main thread builds kui-host's [`MenuBar`] from
-//!   [`WindowOptions::menu_bar`], which [`run`] checks before it makes
-//!   anything, and keeps it until the run ends.
+//!   [`WindowOptions::menu_bar`], a bar checked when it was made, and
+//!   keeps it until the run ends.
 //! - **Close and quit.** The close button, the app menu's Quit (⌘Q) and
 //!   the OS's quit request (the Dock's Quit, the app switcher's ⌘Q, a
 //!   logout, a restart or a shutdown: kui-host's [`QuitRequests`]) each
@@ -114,7 +114,7 @@ use kui_host::window::{
 use kui_render::{
     DeviceOptions, DeviceShared, NoAdapter, RetainedTarget, UploadRoute, WindowConfig,
 };
-use kui_types::{CheckedBar, Color, ImeSnapshot, Menu, MenuError, Size};
+use kui_types::{CheckedBar, Color, ImeSnapshot, Menu, Size, assert_bar};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalSize};
 use winit::event::{StartCause, WindowEvent};
@@ -171,13 +171,14 @@ pub struct WindowOptions {
     /// background is its ambient `Bg` slot, which `kui::App` binds.
     pub clear_slot: Option<u16>,
     /// The menu bar, the process's: [`DEFAULT_MENU_BAR`] by default. A
-    /// bar that breaks a rule of [`check_bar`](kui_types::check_bar) fails [`run`]
-    /// ([`RunError::Menu`]). Until the text view answers Edit's actions
-    /// and `kuiCommand:`, an Edit menu's items and the app's own items are
-    /// greyed and still take their chords: a field never gets Cmd-A, Cmd-C,
-    /// Cmd-V, Cmd-X or Cmd-Z as keys, and an app's item runs nothing (see
-    /// [`DEFAULT_MENU_BAR`]).
-    pub menu_bar: &'static [Menu],
+    /// bar is checked when it is made: [`assert_bar`] in a `const` fails
+    /// the build on a bar that breaks a rule, and [`CheckedBar::new`]
+    /// returns the rule. Until the text view answers Edit's actions and
+    /// `kuiCommand:`, an Edit menu's items and the app's own items are
+    /// greyed and still take their chords: a field never gets Cmd-A,
+    /// Cmd-C, Cmd-V, Cmd-X, Cmd-Z or Shift-Cmd-Z as keys, and an app's item
+    /// runs nothing (see [`DEFAULT_MENU_BAR`]).
+    pub menu_bar: CheckedBar,
 }
 
 /// The menu bar a window opens with by default: the app menu and Window.
@@ -186,8 +187,8 @@ pub struct WindowOptions {
 /// answers Edit's actions. Until then AppKit would grey every Edit item,
 /// and a greyed item's menu still takes its chord (kui-host's
 /// `tests/menu_bar.rs`, `chords_reach_their_actions`), so Cmd-A, Cmd-C,
-/// Cmd-V, Cmd-X and Cmd-Z would never reach a field as keys.
-pub const DEFAULT_MENU_BAR: &[Menu] = &[Menu::app(&[]), Menu::Window];
+/// Cmd-V, Cmd-X, Cmd-Z and Shift-Cmd-Z would never reach a field as keys.
+pub const DEFAULT_MENU_BAR: CheckedBar = assert_bar(&[Menu::app(&[]), Menu::Window]);
 
 impl Default for WindowOptions {
     fn default() -> Self {
@@ -337,10 +338,6 @@ pub enum RunError {
         /// The options' maximum.
         max: Option<Size>,
     },
-    /// The options' menu bar breaks a rule ([`WindowOptions::menu_bar`]):
-    /// the first it breaks. `run` checks it before it makes a device or a
-    /// window.
-    Menu(MenuError),
 }
 
 impl std::fmt::Display for RunError {
@@ -356,7 +353,6 @@ impl std::fmt::Display for RunError {
                 Limit(*min),
                 Limit(*max)
             ),
-            Self::Menu(error) => write!(f, "the menu bar breaks a rule: {error}"),
         }
     }
 }
@@ -367,7 +363,6 @@ impl std::error::Error for RunError {
             Self::NoAdapter(error) => Some(error),
             Self::EventLoop(error) => Some(&**error),
             Self::Open(error) => Some(error),
-            Self::Menu(error) => Some(error),
             Self::Died | Self::SizeLimits { .. } => None,
         }
     }
@@ -446,16 +441,14 @@ impl std::error::Error for OpenError {
 ///
 /// # Errors
 ///
-/// Size limits that cannot hold, a menu bar that breaks a rule, no GPU
-/// device, no event loop, a window that could not be opened, or a UI
-/// thread that panicked ([`RunError`]).
+/// Size limits that cannot hold, no GPU device, no event loop, a window
+/// that could not be opened, or a UI thread that panicked ([`RunError`]).
 pub fn run<B, R>(options: WindowOptions, root: R) -> Result<(), RunError>
 where
     B: Body,
     R: FnOnce(&mut SetupCx<'_>) -> B + 'static,
 {
     let attributes = window_attributes(&options)?;
-    let bar = CheckedBar::new(options.menu_bar).map_err(RunError::Menu)?;
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: if cfg!(target_os = "macos") {
             wgpu::Backends::METAL
@@ -510,7 +503,6 @@ where
         proxy: event_loop.create_proxy(),
         attributes,
         options,
-        bar,
         make: Some(Box::new(
             move |viewport, wake: &Arc<WakeSlot>, config, appearance, drawing| {
                 CoreWindow::new_with_appearance(
@@ -608,8 +600,6 @@ struct App {
     /// The window's attributes, from `options` ([`window_attributes`]).
     attributes: WindowAttributes,
     options: WindowOptions,
-    /// `options.menu_bar`, checked before anything opens.
-    bar: CheckedBar,
     /// Taken when the window opens.
     make: Option<MakeCore>,
     instance: wgpu::Instance,
@@ -1430,7 +1420,7 @@ impl ApplicationHandler<Notice> for App {
             // An event loop that has exited ignores it.
             let _ = proxy.send_event(Notice::Quit);
         });
-        self.menu = quit.map(|quit| MenuBar::install(&self.bar, quit));
+        self.menu = quit.map(|quit| MenuBar::install(&self.options.menu_bar, quit));
         if self.menu.is_none() && cfg!(target_os = "macos") {
             tracing::warn!(
                 "quit requests not installed (another set is live): no menu bar, and a logout \
@@ -1578,7 +1568,7 @@ mod tests {
 
     use kui_host::event::WindowEventRx;
     use kui_host::input::{EventTimestamp, Key, KeyboardEvent, Modifiers, NamedKey, PhysicalKey};
-    use kui_types::{TextCommand, check_bar};
+    use kui_types::TextCommand;
 
     use super::*;
 
@@ -1671,15 +1661,6 @@ mod tests {
         assert_eq!(
             limits.to_string(),
             "the window's size limits cannot hold: minimum 10 x 10, maximum none"
-        );
-        let menu = RunError::Menu(check_bar(&[]).expect_err("an empty bar"));
-        assert_eq!(
-            source(&menu).as_deref(),
-            Some("menu 0: the app menu must be the bar's first menu, and its only one")
-        );
-        assert!(
-            menu.to_string()
-                .starts_with("the menu bar breaks a rule: menu 0: ")
         );
         let not_vsynced = kui_host::graphics::SurfaceError::NotVsynced(None);
         let surface_cause = not_vsynced.to_string();
@@ -2074,34 +2055,14 @@ mod tests {
         );
     }
 
-    /// A bar that breaks a rule fails the run with the rule, before any
-    /// device, event loop or window, as limits that cannot hold do; the
-    /// limits are checked first.
+    /// The options hold a bar checked when it was made: the default, the
+    /// app menu and Window, as the program builds; a bar that breaks a rule
+    /// is never a `CheckedBar`, so `run` has none to check.
     #[test]
-    fn a_bar_that_breaks_a_rule_fails_the_run() {
-        struct Nothing;
-        impl Body for Nothing {}
-        const NO_APP_MENU: &[Menu] = &[Menu::Edit];
+    fn the_options_hold_a_checked_bar() {
         assert_eq!(WindowOptions::default().menu_bar, DEFAULT_MENU_BAR);
-        assert!(
-            check_bar(DEFAULT_MENU_BAR).is_ok(),
-            "the default keeps the rules"
-        );
-        let options = WindowOptions {
-            menu_bar: NO_APP_MENU,
-            ..WindowOptions::default()
-        };
-        let ran = run(options.clone(), |_| Nothing);
-        assert!(
-            matches!(ran, Err(RunError::Menu(error)) if error == check_bar(NO_APP_MENU).unwrap_err()),
-            "{ran:?}"
-        );
-        let both = WindowOptions {
-            min_size: Some(Size::new(f32::NAN, 1.0)),
-            ..options
-        };
-        let ran = run(both, |_| Nothing);
-        assert!(matches!(ran, Err(RunError::SizeLimits { .. })), "{ran:?}");
+        assert_eq!(DEFAULT_MENU_BAR.menus(), [Menu::app(&[]), Menu::Window]);
+        assert!(CheckedBar::new(&[Menu::Edit]).is_err());
     }
 
     /// A1: limits that cannot hold fail the run with both limits, before
