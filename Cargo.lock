@@ -1190,6 +1190,7 @@ dependencies = [
  "kui-records",
  "kui-text",
  "kui-theme-rubber",
+ "kui-tokio",
  "kui-types",
  "kui-widgets",
 ]
@@ -1345,6 +1346,7 @@ name = "kui-reference"
 version = "0.32.1"
 dependencies = [
  "kui",
+ "tokio",
 ]
 
 [[package]]

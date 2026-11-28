@@ -19,5 +19,8 @@ workspace = true
 kui.workspace = true
 
 [dev-dependencies]
-# The tests run kui-app's harness through `kui::testing`.
-kui = { workspace = true, features = ["testing"] }
+# The tests run kui-app's harness through `kui::testing`, and the login
+# proof calls through `kui::tokio`.
+kui = { workspace = true, features = ["testing", "tokio"] }
+# The login proof's runtime, which the app owns and KUI never builds.
+tokio = { workspace = true, features = ["rt-multi-thread", "time"] }

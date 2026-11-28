@@ -22,6 +22,10 @@ testing = ["kui-app/testing"]
 # kui-widgets' count of the node table's refusals, as
 # `kui::widgets::metrics`.
 metrics = ["kui-widgets/metrics"]
+# KUI's async edge on the app's tokio runtime, as `kui::tokio` (kui-tokio:
+# scoped tasks, the async send, the outbox and calls). Off by default: an
+# app without async work builds no tokio.
+tokio = ["dep:kui-tokio"]
 
 # Exactly these KUI crates (kui-core's `tests/dependency_gate.rs`).
 [dependencies]
@@ -30,5 +34,6 @@ kui-core.workspace = true
 kui-records.workspace = true
 kui-text.workspace = true
 kui-theme-rubber = { workspace = true, optional = true }
+kui-tokio = { workspace = true, optional = true }
 kui-types.workspace = true
 kui-widgets.workspace = true
