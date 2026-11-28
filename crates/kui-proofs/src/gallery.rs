@@ -556,7 +556,7 @@ kui_core::state! {
         /// The app's motion mode (the window runs the stricter of it and
         /// the OS cap).
         pub motion: Local<MotionMode>,
-        /// The feel the feel keys last held ([`SetFeel`]).
+        /// The feel the window held after the last feel key ([`SetFeel`]).
         pub feel: Local<FeelId>,
     }
 }
@@ -599,8 +599,9 @@ impl OnToggle for SetMotion {
 }
 
 /// A feel key's toggle: the window's feel through [`Themes::set_feel`],
-/// and the pick kept for the keys to show (no phase reads the theme
-/// registry, so a view cannot read the held feel).
+/// and the feel the window then holds kept for the keys to show (no phase
+/// reads the theme registry, so a view cannot read the held feel). The
+/// held feel, not the pick: a refused pick leaves the keys as they were.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SetFeel {
     /// The window's themes.
@@ -614,8 +615,8 @@ pub struct SetFeel {
 impl OnToggle for SetFeel {
     fn toggle(&self, lease: &mut Lease<'_>) {
         let _ = self.themes.set_feel(lease, self.feel);
-        let feel = self.feel;
-        let _ = lease.update(self.state, |state, marks| state.feel.set(marks, feel));
+        let held = self.themes.feel(lease);
+        let _ = lease.update(self.state, |state, marks| state.feel.set(marks, held));
     }
 }
 
