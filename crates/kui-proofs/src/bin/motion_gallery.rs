@@ -23,10 +23,13 @@
 //!
 //! - `built`, `shown`, `replans`: the window's frames built, presents made
 //!   and pacer replans in the second ([`kui_app::WindowCounts`]).
-//! - `period`: the display's native refresh period, followed by `link slot`
-//!   only when the display link's slot differs from it (a link the OS runs
-//!   below the display's rate). The gaps below count native refreshes, so
-//!   on such a link every gap reads 2 or more.
+//! - `period`: the display's native refresh period, followed by `slot` only
+//!   when the frames' slot (`link_target - link_timestamp`) differs from it
+//!   by more than an eighth. The slot is the display link's on an unpaced
+//!   frame and the pacer's grid period on a paced one, so a link the OS
+//!   runs below the display's rate shows only on unpaced frames. The gaps
+//!   below count native refreshes: on a slower slot every gap reads 2 or
+//!   more.
 //! - `late N of M`: of the `M` frames whose drawable reported its presented
 //!   time, the `N` that presented more than half a period after the refresh
 //!   their build planned (`initial_link_target`, before any replan).
@@ -48,11 +51,12 @@
 //!   as of its last frame hook. The first line counts from the UI thread's
 //!   start, the window's opening included.
 //!
-//! When frames stop, one more line if that second still folded a held-back
-//! frame or counted an allocation, then one `idle` line. When the window
-//! closes, one `summary` line over the whole run, which also counts the
-//! gaps over one refresh (`over 1 refresh: N`) and labels its allocations
-//! `since start`.
+//! When frames stop, an `after the last frame` line if that second still
+//! folded a held-back frame or counted an allocation (a `presented` hook
+//! can land after the last build was counted, so one can follow the `idle`
+//! line too), then one `idle` line. When the window closes, one `summary`
+//! line over the whole run, which also counts the gaps over one refresh
+//! (`over 1 refresh: N`) and labels its allocations `since start`.
 //! Quitting from the menu (Cmd+Q) ends the process inside `kui_app::run`,
 //! so close the window to see it.
 //!
@@ -256,7 +260,9 @@ struct Tally {
     period_ns: u64,
     /// The longest `ProduceStart -> PresentCalled`.
     max_produce_ns: u64,
-    /// The newest display-link slot seen, when it is not the period.
+    /// The newest frame slot seen (`link_target - link_timestamp`: the
+    /// display link's on an unpaced frame, the pacer's grid period on a
+    /// paced one), when it is not the period; else 0.
     slot_ns: u64,
     /// Animation frames that visited no node ([`no_visit`]).
     no_visit: u64,
@@ -294,7 +300,7 @@ impl Tally {
         if period > 0 {
             self.period_ns = period;
         }
-        if rec.link_timestamp > 0 && rec.link_target > rec.link_timestamp {
+        if period > 0 && rec.link_timestamp > 0 && rec.link_target > rec.link_timestamp {
             let slot = rec.link_target - rec.link_timestamp;
             self.slot_ns = if slot.abs_diff(period) > period / 8 {
                 slot
@@ -370,7 +376,7 @@ fn body(out: &mut String, counts: Counts, tally: &Tally) {
             1e9 / tally.period_ns as f64
         );
         if tally.slot_ns > 0 {
-            let _ = write!(out, " link slot {:.3} ms", ms(tally.slot_ns));
+            let _ = write!(out, " slot {:.3} ms", ms(tally.slot_ns));
         }
     }
     let _ = write!(
@@ -401,6 +407,18 @@ fn line(at: Duration, counts: Counts, tally: &Tally, allocs: Allocs) -> String {
         at.as_secs_f64(),
         counts.built,
         counts.shown
+    );
+    body(&mut out, counts, tally);
+    let _ = write!(out, " | allocs none {} own {}", allocs.none, allocs.own);
+    out
+}
+
+/// The line for what a tick folded after the frames stopped: the records
+/// the last busy tick held back, and the last frame's allocations.
+fn tail_line(at: Duration, counts: Counts, tally: &Tally, allocs: Allocs) -> String {
+    let mut out = format!(
+        "motion_gallery: {:.1} s | after the last frame",
+        at.as_secs_f64()
     );
     body(&mut out, counts, tally);
     let _ = write!(out, " | allocs none {} own {}", allocs.none, allocs.own);
@@ -462,19 +480,47 @@ impl Folder {
 
     /// Fold the records of `ring` not yet folded into `tally`: all of them
     /// when `all`, else up to the first still waiting for its presented
-    /// time. It copies only the records committed since the last scan and
-    /// those it held back (plus [`HOLD`] for commits between its two reads
-    /// of the ring), so it holds the ring's lock, which the UI thread takes
-    /// every frame, for about one second's records. The records folded.
+    /// time. The records folded.
+    ///
+    /// It copies the records committed since the last scan, those it held
+    /// back, and [`HOLD`] more for commits landing between its two reads of
+    /// the ring, so it holds the ring's lock, which the UI thread takes
+    /// every frame, for about one second's records. When more than that
+    /// landed, the copy does not reach back to a folded record, and it
+    /// copies the whole ring. Records the ring overwrote before they were
+    /// folded break the gap chain, so a hole never reads as a late step.
     fn scan(&mut self, ring: &FrameTimingsRing, tally: &mut Tally, all: bool) -> usize {
         let committed = ring.total_committed();
+        self.scan_from(ring, committed, tally, all)
+    }
+
+    /// [`Self::scan`], with the ring's commits read as `committed` (more
+    /// may have landed since).
+    fn scan_from(
+        &mut self,
+        ring: &FrameTimingsRing,
+        committed: u64,
+        tally: &mut Tally,
+        all: bool,
+    ) -> usize {
         let fresh = usize::try_from(committed.saturating_sub(self.committed)).unwrap_or(RING);
         self.committed = committed;
         self.records.clear();
         let want = fresh
             .saturating_add(self.held)
-            .saturating_add(HOLD as usize);
-        ring.latest(want.min(RING), &mut self.records);
+            .saturating_add(HOLD as usize)
+            .min(RING);
+        ring.latest(want, &mut self.records);
+        let unreached = |records: &[FrameTimings], next: u64| {
+            next > 0 && records.first().is_some_and(|rec| rec.frame_id >= next)
+        };
+        if self.records.len() == want && want < RING && unreached(&self.records, self.next) {
+            self.records.clear();
+            ring.latest(RING, &mut self.records);
+        }
+        if unreached(&self.records, self.next + 1) {
+            self.chain = None;
+        }
         let newest = self.records.last().map_or(0, |rec| rec.frame_id);
         let (mut folded, mut held) = (0, 0);
         for (at, rec) in self.records.iter().enumerate() {
@@ -540,8 +586,10 @@ impl Readout {
             allocs = now_allocs;
             // A tick after the frames stop still folds the records the last
             // busy tick held back, and the last frame's allocations.
-            if busy || folded > 0 || allocated != Allocs::default() {
+            if busy {
                 println!("{}", line(opened.elapsed(), moved, &second, allocated));
+            } else if folded > 0 || allocated != Allocs::default() {
+                println!("{}", tail_line(opened.elapsed(), moved, &second, allocated));
             }
             if busy {
                 idle = false;
