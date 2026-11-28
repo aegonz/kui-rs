@@ -311,6 +311,7 @@ impl Pair {
 
 #[test]
 fn patched_lists_draw_what_the_reference_draws() {
+    common::busy_group();
     let shared = common::shared();
     let busy = common::busy_pipeline(&shared, BUSY_ITERATIONS);
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);

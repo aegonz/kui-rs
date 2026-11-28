@@ -242,6 +242,7 @@ fn scroll_subpx_does_zero_geom_calls_and_uploads_zero_rows() {
 
 #[test]
 fn staged_out_of_dfs_rows_coalesce_into_single_upload_copy() {
+    common::busy_group();
     let shared = common::shared();
     let busy = common::busy_pipeline(&shared, 20_000);
     let (w, h) = (256u32, 256u32);

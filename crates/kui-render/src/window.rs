@@ -64,6 +64,10 @@ const RECORD_SIZES: [u64; DRAWN.len()] = [
 /// The longest a measurement readback waits for the GPU.
 const READBACK_BOUND: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// How much longer a readback past [`READBACK_BOUND`] waits before it
+/// panics, so that its panic says how far behind the GPU was.
+const READBACK_LATE_BOUND: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Palette slots (the colour word's 16 slot bits).
 const PALETTE_SLOTS: u64 = 1 << 16;
 
@@ -484,9 +488,9 @@ impl Readback {
         let _measure = AllocRegion::Measure.enter();
         let slice = self.buffer.slice(..);
         slice.map_async(wgpu::MapMode::Read, |_| {});
-        shared
-            .wait(&self.index, READBACK_BOUND)
-            .expect("the readback copy completes");
+        if let Err(error) = shared.wait(&self.index, READBACK_BOUND) {
+            late_readback(shared, &self.index, &error);
+        }
         let data = slice.get_mapped_range().expect("a mapped readback");
         let mut pixels = Vec::with_capacity((self.width * self.height * 4) as usize);
         for row in data
@@ -497,6 +501,54 @@ impl Readback {
         }
         pixels
     }
+}
+
+/// A readback whose wait failed: panic. A wait past [`READBACK_BOUND`] first
+/// waits up to [`READBACK_LATE_BOUND`] more, and the panic gives the whole
+/// wait ([`late_readback_message`]), or says the copy was still not done: a
+/// GPU running far behind, or one that never finished the copy. The wait
+/// starts after the copy's submit, so the GPU was at least that far behind.
+#[cold]
+fn late_readback(
+    shared: &DeviceShared,
+    index: &wgpu::SubmissionIndex,
+    error: &wgpu::PollError,
+) -> ! {
+    assert!(
+        matches!(error, wgpu::PollError::Timeout),
+        "the readback copy completes: {error:?}"
+    );
+    let late = std::time::Instant::now();
+    let after = shared
+        .wait(index, READBACK_LATE_BOUND)
+        .map(|()| late.elapsed());
+    panic!("{}", late_readback_message(after));
+}
+
+/// The panic of a readback past [`READBACK_BOUND`], from how long after the
+/// bound its copy was done, or the error of the wait that gave up
+/// [`READBACK_LATE_BOUND`] later. It gives the whole wait against the upload
+/// ring's [`WAIT_BOUND`](crate::upload::WAIT_BOUND): a GPU further behind than
+/// that also made the ring reuse regions the GPU may still have read. It
+/// starts as the bound's panic did before (`the readback copy completes:
+/// Timeout`), the text failure classifiers match.
+fn late_readback_message(after: Result<std::time::Duration, wgpu::PollError>) -> String {
+    let bound = READBACK_BOUND.as_secs_f64();
+    let ring = crate::upload::WAIT_BOUND.as_secs_f64();
+    let (state, waited, error) = match after {
+        Ok(late) => ("done", bound + late.as_secs_f64(), String::new()),
+        Err(error) => (
+            "still not done",
+            bound + READBACK_LATE_BOUND.as_secs_f64(),
+            format!("; {error:?}"),
+        ),
+    };
+    let past = waited - ring;
+    format!(
+        "the readback copy completes: Timeout; the copy was {state} {waited:.1} s into its \
+         wait, {past:.1} s past the upload ring's {ring:.0} s wait bound (the readback's is \
+         {bound:.0} s{error})"
+    )
 }
 
 /// What one [`WindowRenderer::apply`] did.
@@ -2942,5 +2994,22 @@ mod tests {
         assert_eq!(slot, 1);
         assert!(alpha < 0.6);
         assert_eq!(window.take_clear_slot_non_opaque(), None);
+    }
+
+    /// A late readback's panic keeps the bound's own text first and says
+    /// how far behind the GPU was against the upload ring's wait bound, or
+    /// that it never finished the copy.
+    #[test]
+    fn a_late_readback_says_how_far_behind_the_gpu_was() {
+        assert_eq!(
+            late_readback_message(Ok(std::time::Duration::from_millis(3_240))),
+            "the readback copy completes: Timeout; the copy was done 13.2 s into its wait, \
+             8.2 s past the upload ring's 5 s wait bound (the readback's is 10 s)"
+        );
+        assert_eq!(
+            late_readback_message(Err(wgpu::PollError::Timeout)),
+            "the readback copy completes: Timeout; the copy was still not done 40.0 s into its \
+             wait, 35.0 s past the upload ring's 5 s wait bound (the readback's is 10 s; Timeout)"
+        );
     }
 }

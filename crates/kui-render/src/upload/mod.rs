@@ -28,7 +28,8 @@ use std::time::{Duration, Instant};
 
 use completion::Completion;
 use mapped::{MappedSlab, MappedWindow};
-use staged::{StagingRing, WAIT_BOUND};
+use staged::StagingRing;
+pub(crate) use staged::WAIT_BOUND;
 
 use crate::device::{DeviceShared, LockWaits};
 use crate::gpu;

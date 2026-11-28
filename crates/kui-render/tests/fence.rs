@@ -44,6 +44,7 @@ fn all_pixels(pixels: &[u8], color: Color) -> bool {
 
 #[test]
 fn fence_blocks_in_place_write_when_gpu_busy() {
+    common::busy_group();
     let shared = common::shared();
     let busy = common::busy_pipeline(&shared, BUSY_ITERATIONS);
     let (mut window, target) = common::window(&shared, SIZE, SIZE);
@@ -207,6 +208,7 @@ fn two_quads(keys: [u64; 2]) -> Mirror {
 /// own target, and each target holds its own frame's order.
 #[test]
 fn order_list_never_lands_in_a_running_frame() {
+    common::busy_group();
     let shared = common::shared();
     let busy = common::busy_pipeline(&shared, BUSY_ITERATIONS);
     let orders = [[1, 0], [0, 1]];

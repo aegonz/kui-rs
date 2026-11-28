@@ -668,6 +668,7 @@ fn band_only_tick_skips_retained_pass_and_allocates_nothing() {
 ///   overflowing the free queue.
 #[test]
 fn band_submission_is_fenced() {
+    common::busy_group();
     let shared = common::shared();
     const SIZE: u32 = 1024;
     let busy = common::busy_pipeline(&shared, BUSY_ITERATIONS);
@@ -675,8 +676,7 @@ fn band_submission_is_fenced() {
     let busy_target = RetainedTarget::new(&shared, SIZE, SIZE);
 
     let base_color = Color::rgb(15, 25, 45);
-    let old = Color::rgb(220, 20, 60);
-    let new = Color::rgb(10, 200, 120);
+    let (old, new) = (Color::rgb(220, 20, 60), Color::rgb(10, 200, 120));
 
     // Non-band window: `note_band_submission` returns `false` with zero work.
     let (mut plain_win, plain_target) = common::window(&shared, 64, 64);
