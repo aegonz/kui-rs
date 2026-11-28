@@ -2124,12 +2124,15 @@ pub(crate) mod tests {
         let wraps = engine.style(&single.max_lines(0));
         let id = engine.style(&single);
         assert_eq!(engine.wrapping_numeric_styles(), 1);
-        let started = std::time::Instant::now();
-        while engine.numeric(id).is_none() {
-            engine.drain_numeric();
-            assert!(started.elapsed().as_secs() < 120, "no numeric table landed");
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
+        // The load-proof wait (F-419, F-510): no wall-clock bound.
+        crate::numeric::table::wait_for_worker(
+            &library,
+            || {
+                engine.drain_numeric();
+                engine.numeric(id).map(|_| ())
+            },
+            "no numeric table landed",
+        );
         assert!(
             engine.numeric(wraps).is_none(),
             "a style that can wrap is shaped"
