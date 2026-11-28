@@ -682,6 +682,19 @@ fn the_barrier_rises_at_an_unmark_the_ui_side_made() {
     assert_eq!((published.barrier, published.foreign), (start, foreign + 1));
 }
 
+/// A text query that reads its props as another type stops a debug build,
+/// as a cursor query does; a release build answers `None`.
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    should_panic(expected = "the text query read its props as")
+)]
+fn a_text_query_of_the_wrong_props_type_stops_a_debug_build() {
+    let props = 5_u32;
+    let cx = TextInputCx::new(Size::new(10.0, 10.0));
+    assert_eq!(cx.with_props(&props).props::<String>(), None);
+}
+
 /// The owner is asked only on a trigger: steady frames, a pointer moving
 /// over it, a frame that moved something off its path and its Semantics
 /// ask nothing and publish nothing; another pass that ran it (its Place,
