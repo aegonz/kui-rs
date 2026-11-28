@@ -802,6 +802,12 @@ const SUSPECT_READINGS: u8 = 3;
 /// newest (no display reading does it; a test can) is kept exact by reading
 /// the floor from the ring, as before, until that put's predecessor has left
 /// the ring; the queue is then rebuilt from it.
+///
+/// The floor only changes with a push or a clear, so each push reads it
+/// once and keeps it: the five or so reads between two readings (the
+/// plan's after-idle edge, the start's glass, the reading's own judgement)
+/// are a load each (F-449), and the ring is scanned once a push, not once a
+/// read.
 #[derive(Clone, Debug)]
 struct FloorWindow {
     at: [u64; FLOOR_SLOTS],
@@ -815,6 +821,9 @@ struct FloorWindow {
     /// Puts left before the ring's times run forward again; while above 0,
     /// the floor is read from the ring.
     scan_puts: usize,
+    /// The floor as of the newest push ([`Self::read`]); `None` while the
+    /// window is empty.
+    floor: Option<i8>,
 }
 
 const _: () = assert!(
@@ -833,6 +842,7 @@ impl FloorWindow {
             head: 0,
             held: 0,
             scan_puts: 0,
+            floor: None,
         }
     }
 
@@ -842,6 +852,7 @@ impl FloorWindow {
         self.head = 0;
         self.held = 0;
         self.scan_puts = 0;
+        self.floor = None;
     }
 
     /// A reading `late` at `at`. A reading more than [`FLOOR_SPAN`] after
@@ -858,6 +869,7 @@ impl FloorWindow {
             self.put(at, floor);
         }
         self.put(at, late);
+        self.floor = self.read();
     }
 
     fn put(&mut self, at: u64, late: i64) {
@@ -926,13 +938,23 @@ impl FloorWindow {
         self.at[(self.next + FLOOR_SLOTS - 1) % FLOOR_SLOTS]
     }
 
-    /// The lowest lateness within [`FLOOR_SPAN`] of the newest reading.
-    fn floor(&self) -> Option<i64> {
+    /// The lowest lateness within [`FLOOR_SPAN`] of the newest reading, as
+    /// the newest push read it.
+    const fn floor(&self) -> Option<i64> {
+        match self.floor {
+            Some(floor) => Some(floor as i64),
+            None => None,
+        }
+    }
+
+    /// The floor, read from the window: the queue's front, or the ring
+    /// while `scan_puts` is above 0.
+    fn read(&self) -> Option<i8> {
         if self.len == 0 {
             return None;
         }
         if self.scan_puts == 0 {
-            return Some(i64::from(self.late[usize::from(self.queue[self.head])]));
+            return Some(self.late[usize::from(self.queue[self.head])]);
         }
         let newest = self.newest();
         let mut lowest = i8::MAX;
@@ -942,7 +964,7 @@ impl FloorWindow {
                 lowest = lowest.min(self.late[slot]);
             }
         }
-        Some(i64::from(lowest))
+        Some(lowest)
     }
 }
 
@@ -981,7 +1003,8 @@ impl GlassClock {
             floor.max(0).unsigned_abs().saturating_mul(period_ns)
         });
         let offset_ns = match self.target_ns {
-            Some(last) if !after_idle => {
+            // An offset at the one wanted stays (the steady frames).
+            Some(last) if !after_idle && self.offset_ns != wanted => {
                 let step = target_ns.saturating_sub(last).div_ceil(GLASS_SLEW_DIV);
                 if wanted >= self.offset_ns {
                     self.offset_ns.saturating_add(step).min(wanted)
@@ -1485,9 +1508,8 @@ impl Pacer {
             check.planned = true;
         }
         // The floor as of the start, not of the plan: a reading in the
-        // plan's wait is followed by this frame. A plain-field read, O(1)
-        // but for the `FLOOR_SLOTS` readings after a back-in-time one,
-        // where it scans the window.
+        // plan's wait is followed by this frame. A load: the window keeps
+        // the floor its newest push read.
         self.glass = self.glass.solve(
             plan.target_ns,
             plan.after_idle,
@@ -2114,7 +2136,7 @@ impl Pacer {
     }
 
     /// The floor, `None` before the first reading on the presented grid.
-    pub fn floor(&self) -> Option<i64> {
+    pub const fn floor(&self) -> Option<i64> {
         self.window.floor()
     }
 
@@ -4523,6 +4545,8 @@ mod tests {
                     window.clear();
                     scan.len = 0;
                     scan.next = 0;
+                    // The kept floor goes with the readings (F-449).
+                    assert_eq!(window.floor(), None, "cleared, run {run}");
                     cleared += 1;
                 }
                 let late = match next(40) {
