@@ -66,6 +66,12 @@ impl Modifiers {
         Self(self.0 | other.0)
     }
 
+    /// These modifiers without `other`'s.
+    #[must_use]
+    pub const fn without(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+
     /// Whether every modifier in `other` is held.
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
@@ -93,16 +99,66 @@ impl BitOr for Modifiers {
 #[non_exhaustive]
 pub enum ShortcutKey {
     /// A character, in lower case. A shifted letter is the same letter with
-    /// [`Modifiers::SHIFT`]: AppKit reads an upper-case key equivalent as
-    /// Shift held, so an upper-case character is refused. A character from
-    /// the private-use block AppKit spells its function, arrow and editing
-    /// keys with (U+F700 to U+F8FF) is refused too: those keys are named
-    /// here. Which key types a punctuation mark or a digit's shifted form
-    /// depends on the keyboard layout, so `'?'` and `'/'` with Shift are
-    /// two chords to [`check_bar`] though they are one key on a US layout.
+    /// [`Modifiers::SHIFT`], so an upper-case character is refused. Shift
+    /// is held only with a letter from `a` to `z`: AppKit matches a
+    /// character key by the character typed and ignores Shift in the
+    /// modifiers, and what another key types with Shift depends on the
+    /// keyboard layout, so a bar writes that character instead (`'?'`, not
+    /// `'/'` with Shift). A character from the private-use block AppKit
+    /// spells its function, arrow and editing keys with (U+F700 to U+F8FF)
+    /// is refused too: those keys are named here.
     Char(char),
     /// A function key, F1 to F20.
     Function(u8),
+    /// A key with no character of its own.
+    Named(NamedKey),
+}
+
+/// A shortcut's key that types no character.
+///
+/// The text system binds some of them with the command key in every text
+/// field (Cmd-Left, Cmd-Right, Cmd-Up and Cmd-Down move to a line's or the
+/// text's ends, Cmd-Delete deletes to the line's start), and a menu item
+/// that holds such a chord takes it from every field. New keys may be
+/// added, so a match outside this crate needs a wildcard arm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum NamedKey {
+    /// Return. Not with Shift: AppKit reads a Return held with Shift as
+    /// the Return without it.
+    Return,
+    /// Delete, the key that deletes backwards. Not with Shift, as Return.
+    Delete,
+    /// Forward Delete.
+    ForwardDelete,
+    /// Left arrow.
+    Left,
+    /// Right arrow.
+    Right,
+    /// Up arrow.
+    Up,
+    /// Down arrow.
+    Down,
+    /// Home.
+    Home,
+    /// End.
+    End,
+    /// Page Up.
+    PageUp,
+    /// Page Down.
+    PageDown,
+}
+
+impl ShortcutKey {
+    /// Whether `self` and `other` are the same key (`==` in a `const`).
+    pub const fn same(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Char(a), Self::Char(b)) => a == b,
+            (Self::Function(a), Self::Function(b)) => a == b,
+            (Self::Named(a), Self::Named(b)) => a as u8 == b as u8,
+            _ => false,
+        }
+    }
 }
 
 /// A key and the modifiers held with it.
@@ -123,6 +179,11 @@ impl Shortcut {
     /// The character `c` with `modifiers`.
     pub const fn char(c: char, modifiers: Modifiers) -> Self {
         Self::new(ShortcutKey::Char(c), modifiers)
+    }
+
+    /// Whether `self` and `other` are the same chord (`==` in a `const`).
+    pub const fn same(self, other: Self) -> bool {
+        self.key.same(other.key) && self.modifiers.0 == other.modifiers.0
     }
 }
 
@@ -169,6 +230,13 @@ impl Item {
     #[must_use]
     pub const fn function(self, n: u8, modifiers: Modifiers) -> Self {
         self.with_shortcut(Shortcut::new(ShortcutKey::Function(n), modifiers))
+    }
+
+    /// With the shortcut `key` and `modifiers` ([`Modifiers::PRIMARY`] at
+    /// least).
+    #[must_use]
+    pub const fn named(self, key: NamedKey, modifiers: Modifiers) -> Self {
+        self.with_shortcut(Shortcut::new(ShortcutKey::Named(key), modifiers))
     }
 
     /// With `shortcut`.
@@ -394,6 +462,10 @@ pub enum MenuRule {
     Repeated,
     /// A menu or an item has no title (or one of only spaces).
     Untitled,
+    /// One of the app's menus is titled Edit or Window (in any case, spaces
+    /// around it ignored) while that built-in menu is in the bar: AppKit
+    /// finds the built-in menus by their titles to add its own items.
+    BuiltInTitle,
     /// A separator has a shortcut, a gate or a check.
     SeparatorHolds,
     /// An id another item already has.
@@ -405,6 +477,10 @@ pub enum MenuRule {
     /// A shortcut's character is a control character or one of AppKit's
     /// private-use key characters, or its function key is not F1 to F20.
     BadKey,
+    /// A shortcut holds Shift with a key other than a letter from `a` to
+    /// `z`, a function key or a named key but Return and Delete: AppKit
+    /// could not tell it from the chord without Shift.
+    ShiftedKey,
     /// A shortcut the platform keeps ([`RESERVED_CHORDS`]).
     Reserved,
     /// A shortcut another item, or a built-in item, already holds.
@@ -433,11 +509,18 @@ impl fmt::Display for MenuError {
             MenuRule::AppMenuFirst => "the app menu must be the bar's first menu, and its only one",
             MenuRule::Repeated => "the Edit and Window menus may each appear once",
             MenuRule::Untitled => "a menu or an item needs a title",
+            MenuRule::BuiltInTitle => {
+                "an app's menu may not take the title of a built-in menu the bar holds"
+            }
             MenuRule::SeparatorHolds => "a separator takes no shortcut, gate or check",
             MenuRule::SameId => "another item already has this id",
             MenuRule::NoPrimary => "a shortcut must hold the primary modifier",
             MenuRule::UpperCase => "a shortcut's character must be lower case (add SHIFT instead)",
             MenuRule::BadKey => "a shortcut's key must be a printable character or F1 to F20",
+            MenuRule::ShiftedKey => {
+                "Shift goes with a letter, a function key or a named key but Return and Delete \
+                 (write the shifted character instead)"
+            }
             MenuRule::Reserved => "the platform keeps this shortcut",
             MenuRule::SameChord => "another item already holds this shortcut",
             MenuRule::TooManyGated => "a bar may gate at most 64 items",
@@ -458,17 +541,33 @@ impl core::error::Error for MenuError {}
 ///
 /// The rules, in the order each menu and then each of its items is checked:
 /// the app menu comes first and only once; Edit and Window at most once
-/// each; every menu of the app's has a title. A separator holds nothing;
-/// every other item has a title and an id no earlier item has; its
-/// shortcut, if any, holds [`Modifiers::PRIMARY`], so the host can offer
-/// every chord the bar owns to its menus first; a shortcut's character is
-/// lower case and printable, and a function key is F1 to F20; no item takes
-/// a [`RESERVED_CHORDS`] one; no two items, the built-in ones of the menus
+/// each; every menu of the app's has a title, and not Edit's or Window's
+/// while that menu is in the bar. A separator holds nothing; every other
+/// item has a title and an id no earlier item has; its shortcut, if any,
+/// holds [`Modifiers::PRIMARY`], so the host can offer every chord the bar
+/// owns to its menus first; a shortcut's character is lower case and
+/// printable, and a function key is F1 to F20; Shift goes only with a
+/// letter from `a` to `z`, a function key or a named key but Return and
+/// Delete; no item takes a
+/// [`RESERVED_CHORDS`] one; no two items, the built-in ones of the menus
 /// present included, share a shortcut; at most [`CommandIndex::MAX`] items
 /// are gated and as many checkable. The error is the first menu or item, in
 /// the bar's order, that breaks a rule, with the first rule it breaks in
 /// this order.
-pub fn check_bar(bar: &[Menu]) -> Result<CommandIndex, MenuError> {
+///
+/// It is a `const fn`, so a bar declared as a constant can be checked as
+/// the program builds:
+///
+/// ```
+/// use kui_types::{CommandIndex, STANDARD_BAR, check_bar};
+///
+/// const INDEX: CommandIndex = match check_bar(STANDARD_BAR) {
+///     Ok(index) => index,
+///     Err(_) => panic!("the bar breaks a rule"),
+/// };
+/// assert!(INDEX.gated().is_empty());
+/// ```
+pub const fn check_bar(bar: &[Menu]) -> Result<CommandIndex, MenuError> {
     if bar.is_empty() {
         return Err(MenuError {
             menu: 0,
@@ -477,93 +576,267 @@ pub fn check_bar(bar: &[Menu]) -> Result<CommandIndex, MenuError> {
         });
     }
     let mut index = CommandIndex::EMPTY;
-    for (m, menu) in bar.iter().enumerate() {
-        let at = |item, rule| MenuError {
-            menu: m,
-            item,
-            rule,
-        };
-        let first = matches!(menu, Menu::App(_));
-        if first != (m == 0) {
-            return Err(at(None, MenuRule::AppMenuFirst));
+    let mut m = 0;
+    while m < bar.len() {
+        if let Some(rule) = menu_rule(bar, m) {
+            return Err(MenuError {
+                menu: m,
+                item: None,
+                rule,
+            });
         }
-        if matches!(menu, Menu::Edit | Menu::Window) && bar[..m].contains(menu) {
-            return Err(at(None, MenuRule::Repeated));
-        }
-        if let Menu::Own { title, .. } = menu
-            && title.trim().is_empty()
-        {
-            return Err(at(None, MenuRule::Untitled));
-        }
-        for (i, item) in menu.items().iter().enumerate() {
-            if let Some(rule) = item_rule(bar, m, i, item) {
-                return Err(at(Some(i), rule));
+        let items = bar[m].items();
+        let mut i = 0;
+        while i < items.len() {
+            let item = &items[i];
+            let rule = match item_rule(bar, m, i, item) {
+                Some(rule) => Some(rule),
+                None => index.add(item),
+            };
+            if let Some(rule) = rule {
+                return Err(MenuError {
+                    menu: m,
+                    item: Some(i),
+                    rule,
+                });
             }
-            // A separator is never gated or checkable (refused above).
-            let Some(id) = item.id else { continue };
-            if item.gated {
-                if usize::from(index.gated_len) == CommandIndex::MAX {
-                    return Err(at(Some(i), MenuRule::TooManyGated));
-                }
-                index.gated[usize::from(index.gated_len)] = id;
-                index.gated_len += 1;
-            }
-            if item.checkable {
-                if usize::from(index.checkable_len) == CommandIndex::MAX {
-                    return Err(at(Some(i), MenuRule::TooManyCheckable));
-                }
-                index.checkable[usize::from(index.checkable_len)] = id;
-                index.checkable_len += 1;
-            }
+            i += 1;
         }
+        m += 1;
     }
     Ok(index)
 }
 
-/// The private-use characters AppKit spells its function, arrow and editing
-/// keys with.
-const APPKIT_KEYS: core::ops::RangeInclusive<char> = '\u{F700}'..='\u{F8FF}';
+impl CommandIndex {
+    /// Index `item` if it is gated or checkable; the rule it breaks if
+    /// either list is full.
+    const fn add(&mut self, item: &Item) -> Option<MenuRule> {
+        // A separator is never gated or checkable (refused before this).
+        let Some(id) = item.id else { return None };
+        if item.gated {
+            if self.gated_len as usize == Self::MAX {
+                return Some(MenuRule::TooManyGated);
+            }
+            self.gated[self.gated_len as usize] = id;
+            self.gated_len += 1;
+        }
+        if item.checkable {
+            if self.checkable_len as usize == Self::MAX {
+                return Some(MenuRule::TooManyCheckable);
+            }
+            self.checkable[self.checkable_len as usize] = id;
+            self.checkable_len += 1;
+        }
+        None
+    }
+}
+
+/// The first rule `bar[m]` itself breaks.
+const fn menu_rule(bar: &[Menu], m: usize) -> Option<MenuRule> {
+    let menu = &bar[m];
+    if matches!(menu, Menu::App(_)) != (m == 0) {
+        return Some(MenuRule::AppMenuFirst);
+    }
+    match *menu {
+        Menu::Edit | Menu::Window => {
+            let mut n = 0;
+            while n < m {
+                if bar[n].same_built_in(menu) {
+                    return Some(MenuRule::Repeated);
+                }
+                n += 1;
+            }
+            None
+        }
+        Menu::Own { title, .. } => {
+            if blank(title) {
+                return Some(MenuRule::Untitled);
+            }
+            let title = title.trim_ascii();
+            let edit = title.eq_ignore_ascii_case("Edit") && holds(bar, &Menu::Edit);
+            let window = title.eq_ignore_ascii_case("Window") && holds(bar, &Menu::Window);
+            if edit || window {
+                Some(MenuRule::BuiltInTitle)
+            } else {
+                None
+            }
+        }
+        Menu::App(_) => None,
+    }
+}
+
+impl Menu {
+    /// Whether `self` and `other` are the same built-in Edit or Window menu.
+    const fn same_built_in(&self, other: &Self) -> bool {
+        matches!(
+            (self, other),
+            (Self::Edit, Self::Edit) | (Self::Window, Self::Window)
+        )
+    }
+}
+
+/// Whether `bar` holds the built-in `menu`.
+const fn holds(bar: &[Menu], menu: &Menu) -> bool {
+    let mut n = 0;
+    while n < bar.len() {
+        if bar[n].same_built_in(menu) {
+            return true;
+        }
+        n += 1;
+    }
+    false
+}
+
+/// Whether `text` is empty or only white space, as [`str::trim`] reads it.
+const fn blank(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        let (c, len) = decode(bytes, at);
+        if !c.is_whitespace() {
+            return false;
+        }
+        at += len;
+    }
+    true
+}
+
+/// The character that starts at byte `at` of the UTF-8 `bytes`, and its
+/// length in bytes.
+const fn decode(bytes: &[u8], at: usize) -> (char, usize) {
+    let first = bytes[at] as u32;
+    let (len, mut code) = match first {
+        0x00..=0x7F => (1, first),
+        0xC0..=0xDF => (2, first & 0x1F),
+        0xE0..=0xEF => (3, first & 0x0F),
+        _ => (4, first & 0x07),
+    };
+    let mut i = 1;
+    while i < len {
+        code = (code << 6) | (bytes[at + i] as u32 & 0x3F);
+        i += 1;
+    }
+    match char::from_u32(code) {
+        Some(c) => (c, len),
+        None => (char::REPLACEMENT_CHARACTER, len),
+    }
+}
+
+/// What an earlier item is looked for by.
+#[derive(Clone, Copy)]
+enum Probe {
+    /// An item with this id.
+    Id(CommandId),
+    /// An item holding this chord.
+    Chord(Shortcut),
+}
+
+/// Whether an item before the `i`th of `bar[m]`, in the bar's order,
+/// matches `probe`.
+const fn earlier(bar: &[Menu], m: usize, i: usize, probe: Probe) -> bool {
+    let mut n = 0;
+    while n <= m {
+        let items = bar[n].items();
+        let end = if n == m { i } else { items.len() };
+        let mut j = 0;
+        while j < end {
+            let found = match (probe, items[j].id, items[j].shortcut) {
+                (Probe::Id(id), Some(other), _) => other.0 == id.0,
+                (Probe::Chord(chord), _, Some(other)) => other.same(chord),
+                _ => false,
+            };
+            if found {
+                return true;
+            }
+            j += 1;
+        }
+        n += 1;
+    }
+    false
+}
+
+/// Whether `chords` holds `chord`.
+const fn listed(chords: &[Shortcut], chord: Shortcut) -> bool {
+    let mut n = 0;
+    while n < chords.len() {
+        if chords[n].same(chord) {
+            return true;
+        }
+        n += 1;
+    }
+    false
+}
 
 /// The first rule `item`, the `i`th of `bar[m]`, breaks.
-fn item_rule(bar: &[Menu], m: usize, i: usize, item: &Item) -> Option<MenuRule> {
-    if item.is_separator() {
+const fn item_rule(bar: &[Menu], m: usize, i: usize, item: &Item) -> Option<MenuRule> {
+    let Some(id) = item.id else {
         let holds = item.shortcut.is_some() || item.gated || item.checkable;
-        return holds.then_some(MenuRule::SeparatorHolds);
-    }
-    if item.title.trim().is_empty() {
+        return if holds {
+            Some(MenuRule::SeparatorHolds)
+        } else {
+            None
+        };
+    };
+    if blank(item.title) {
         return Some(MenuRule::Untitled);
     }
-    // The items before this one, in the bar's order.
-    let mut earlier = bar[..m]
-        .iter()
-        .flat_map(Menu::items)
-        .chain(&bar[m].items()[..i]);
-    if earlier
-        .clone()
-        .any(|other| other.id.is_some() && other.id == item.id)
-    {
+    if earlier(bar, m, i, Probe::Id(id)) {
         return Some(MenuRule::SameId);
     }
-    let shortcut = item.shortcut?;
+    let Some(shortcut) = item.shortcut else {
+        return None;
+    };
     if !shortcut.modifiers.contains(Modifiers::PRIMARY) {
         return Some(MenuRule::NoPrimary);
     }
     match shortcut.key {
         ShortcutKey::Char(c) if c.is_uppercase() => return Some(MenuRule::UpperCase),
-        ShortcutKey::Char(c) if c.is_control() || APPKIT_KEYS.contains(&c) => {
-            return Some(MenuRule::BadKey);
-        }
-        ShortcutKey::Function(n) if !(1..=20).contains(&n) => return Some(MenuRule::BadKey),
+        ShortcutKey::Char(c) if is_control(c) || is_appkit_key(c) => return Some(MenuRule::BadKey),
+        ShortcutKey::Function(0 | 21..) => return Some(MenuRule::BadKey),
         _ => {}
     }
-    if RESERVED_CHORDS.contains(&shortcut) {
+    if shortcut.modifiers.contains(Modifiers::SHIFT) && !takes_shift(shortcut.key) {
+        return Some(MenuRule::ShiftedKey);
+    }
+    if listed(RESERVED_CHORDS, shortcut) {
         return Some(MenuRule::Reserved);
     }
-    let built_in = bar
-        .iter()
-        .any(|menu| menu.built_in_chords().contains(&shortcut));
-    let taken = earlier.any(|other| other.shortcut == Some(shortcut));
-    (built_in || taken).then_some(MenuRule::SameChord)
+    let mut n = 0;
+    while n < bar.len() {
+        if listed(bar[n].built_in_chords(), shortcut) {
+            return Some(MenuRule::SameChord);
+        }
+        n += 1;
+    }
+    if earlier(bar, m, i, Probe::Chord(shortcut)) {
+        Some(MenuRule::SameChord)
+    } else {
+        None
+    }
+}
+
+/// Whether AppKit tells `key` held with Shift from `key` alone: a letter
+/// from `a` to `z` (it spells the chord with the upper case), and a key it
+/// marks as a function key (it reads Shift from the modifiers then).
+const fn takes_shift(key: ShortcutKey) -> bool {
+    match key {
+        ShortcutKey::Char(c) => c.is_ascii_lowercase(),
+        ShortcutKey::Function(_) => true,
+        ShortcutKey::Named(NamedKey::Return | NamedKey::Delete) => false,
+        ShortcutKey::Named(_) => true,
+    }
+}
+
+/// Whether `c` is a control character, as [`char::is_control`] reads it
+/// (Unicode's `Cc`).
+const fn is_control(c: char) -> bool {
+    matches!(c, '\0'..='\u{1F}' | '\u{7F}'..='\u{9F}')
+}
+
+/// Whether `c` is one of the private-use characters AppKit spells its
+/// function, arrow and editing keys with.
+const fn is_appkit_key(c: char) -> bool {
+    matches!(c, '\u{F700}'..='\u{F8FF}')
 }
 
 #[cfg(test)]
@@ -621,6 +894,8 @@ mod tests {
             "the control: a subset is not the set"
         );
         assert_eq!(both.bits(), 0b11);
+        assert_eq!(both.without(Modifiers::SHIFT), PRIMARY);
+        assert_eq!(PRIMARY.without(Modifiers::SHIFT), PRIMARY, "not held");
         assert_eq!(Modifiers::default(), Modifiers::NONE);
     }
 
@@ -701,6 +976,106 @@ mod tests {
             refused(&[Menu::app(items)], 0, Some(0), MenuRule::SeparatorHolds);
         }
         assert!(check_bar(&[Menu::app(&[Item::SEPARATOR, Item::SEPARATOR])]).is_ok());
+        // White space beyond ASCII is blank too; letters beyond it are not.
+        refused(
+            &[Menu::app(&[]), Menu::new("\u{3000}\u{A0}", &[])],
+            1,
+            None,
+            MenuRule::Untitled,
+        );
+        assert!(check_bar(&[Menu::app(&[]), Menu::new("Réglages", &[])]).is_ok());
+        assert!(check_bar(&[Menu::app(&[]), Menu::new("\u{3000}表示", &[])]).is_ok());
+    }
+
+    #[test]
+    fn an_app_s_menu_may_not_take_a_built_in_menu_s_title() {
+        for (title, built_in) in [
+            ("Edit", Menu::Edit),
+            ("edit", Menu::Edit),
+            (" Edit ", Menu::Edit),
+            ("Window", Menu::Window),
+            ("WINDOW", Menu::Window),
+        ] {
+            let mine = Menu::new(title, &[]);
+            refused(
+                &[Menu::app(&[]), built_in, mine],
+                2,
+                None,
+                MenuRule::BuiltInTitle,
+            );
+            refused(
+                &[Menu::app(&[]), mine, built_in],
+                1,
+                None,
+                MenuRule::BuiltInTitle,
+            );
+            assert!(
+                check_bar(&[Menu::app(&[]), mine]).is_ok(),
+                "the control: free without {built_in:?}"
+            );
+        }
+        // The other built-in menu's presence does not matter.
+        assert!(check_bar(&[Menu::app(&[]), Menu::Window, Menu::new("Edit", &[])]).is_ok());
+        assert!(check_bar(&[Menu::app(&[]), Menu::Edit, Menu::new("Editor", &[])]).is_ok());
+    }
+
+    #[test]
+    fn named_keys_are_keys_of_their_own() {
+        let keys = [
+            ShortcutKey::Named(NamedKey::Return),
+            ShortcutKey::Named(NamedKey::Delete),
+            ShortcutKey::Named(NamedKey::PageDown),
+            ShortcutKey::Char('r'),
+            ShortcutKey::Function(5),
+        ];
+        // `same` is `==`, for keys and for chords.
+        for a in keys {
+            for b in keys {
+                assert_eq!(a.same(b), a == b, "{a:?} {b:?}");
+                let (x, y) = (Shortcut::new(a, PRIMARY), Shortcut::new(b, PRIMARY));
+                assert_eq!(x.same(y), x == y);
+            }
+            let shifted = Shortcut::new(a, PRIMARY | Modifiers::SHIFT);
+            assert!(
+                !Shortcut::new(a, PRIMARY).same(shifted),
+                "the modifiers count"
+            );
+        }
+        let item = Item::new("Send", CommandId(10));
+        let one = |item: Item| -> Vec<Menu> { vec![Menu::app(Box::leak(Box::new([item])))] };
+        assert!(check_bar(&one(item.named(NamedKey::Return, PRIMARY))).is_ok());
+        refused(
+            &one(item.named(NamedKey::Return, Modifiers::SHIFT)),
+            0,
+            Some(0),
+            MenuRule::NoPrimary,
+        );
+        let twice: &'static [Item] = const {
+            &[
+                Item::new("Send", CommandId(10)).named(NamedKey::Return, PRIMARY),
+                Item::new("Post", CommandId(11)).named(NamedKey::Return, PRIMARY),
+            ]
+        };
+        refused(&[Menu::app(twice)], 0, Some(1), MenuRule::SameChord);
+        // Return the key and the carriage return as a character are two
+        // things: the character is refused.
+        refused(&one(item.key('\r', PRIMARY)), 0, Some(0), MenuRule::BadKey);
+    }
+
+    /// A bar declared as a constant is checked as the program builds.
+    #[test]
+    fn a_bar_is_checked_in_a_const() {
+        const INDEX: CommandIndex = match check_bar(APP_BAR) {
+            Ok(index) => index,
+            Err(_) => panic!("the app's bar keeps the rules"),
+        };
+        const BROKEN: Option<MenuError> = match check_bar(&[Menu::Edit]) {
+            Ok(_) => None,
+            Err(error) => Some(error),
+        };
+        assert_eq!(Ok(INDEX), check_bar(APP_BAR));
+        assert_eq!(INDEX.checkable(), &[GRID, FLATTEN]);
+        assert_eq!(BROKEN.map(|error| error.rule), Some(MenuRule::AppMenuFirst));
     }
 
     #[test]
@@ -753,9 +1128,25 @@ mod tests {
             Some(0),
             MenuRule::BadKey,
         );
+        // Shift only where AppKit can tell it apart.
+        let shifted = PRIMARY | Modifiers::SHIFT;
+        for bad in [
+            item.key('/', shifted),
+            item.key('1', shifted),
+            item.key('é', shifted),
+            item.key(' ', shifted),
+            item.named(NamedKey::Return, shifted),
+            item.named(NamedKey::Delete, shifted),
+        ] {
+            refused(&one(bad), 0, Some(0), MenuRule::ShiftedKey);
+        }
         for good in [
             item.key('r', PRIMARY),
-            item.key('r', PRIMARY | Modifiers::SHIFT),
+            item.key('r', shifted),
+            item.key('?', PRIMARY),
+            item.function(5, shifted),
+            item.named(NamedKey::Left, shifted),
+            item.named(NamedKey::ForwardDelete, shifted),
             item.key('1', PRIMARY),
             item.key('é', PRIMARY),
             item.key('\u{F6FF}', PRIMARY),
