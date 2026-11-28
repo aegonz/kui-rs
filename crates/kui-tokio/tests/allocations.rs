@@ -1,6 +1,7 @@
 //! B3 (k-design R1, R8): a steady frame with no send and no result
 //! allocates nothing and frees nothing on the UI thread, with a live scope
-//! and its tasks parked on a queue, a newest slot and an inbox; and the UI's
+//! and its tasks parked on a queue, a newest slot, an inbox and a call's
+//! request slot, beside the call's `Remote` cell; and the UI's
 //! sends, once payloads have their working size, allocate and free nothing;
 //! nor do 1,000 calls of plain data, their starts and the frames that apply
 //! their pooled replies (K1r).
@@ -45,14 +46,17 @@ kui_core::state! {
     /// The state that owns the work: its scope and the UI's ends.
     struct Work {
         fed: Local<u64>,
+        quote: Local<Remote<u64, ()>>,
         scope: Untracked<Scope>,
         orders: Untracked<outbox::Queue<u64>>,
         wants: Untracked<outbox::Newest<u64>>,
+        call: Untracked<Call<u64, u64, ()>>,
     }
 }
 
-/// 1,000 steady frames with a live scope whose three tasks are parked (a
-/// queue's consumer, a newest slot's reader, a feed holding a window inbox):
+/// 1,000 steady frames with a live scope whose four tasks are parked (a
+/// queue's consumer, a newest slot's reader, a feed holding a window inbox,
+/// a call's server), beside the call's `Remote` cell and its reply inbox:
 /// no allocation and no free on the UI thread, no ingest, no build.
 #[test]
 fn steady_frames_with_parked_tasks_allocate_and_free_nothing() {
@@ -68,6 +72,7 @@ fn steady_frames_with_parked_tasks_allocate_and_free_nothing() {
         let mut scope = Scope::new(runtime.handle());
         let (orders, mut orders_rx) = outbox::queue::<u64>(8);
         let (wants, mut wants_rx) = outbox::newest::<u64>(0);
+        let (call, replies, server) = kui_tokio::call(lease.changes());
         let feed = Sender::new(tx);
         let parked_a = parked_tx.clone();
         scope
@@ -83,6 +88,15 @@ fn steady_frames_with_parked_tasks_allocate_and_free_nothing() {
                 while wants_rx.changed().await.is_some() {}
             })
             .expect("an open scope");
+        let parked_c = parked_tx.clone();
+        scope
+            .spawn(move |cancel| async move {
+                let _ = parked_c.send(());
+                server
+                    .serve(cancel, Serve::default(), |n: u64| async move { Ok(n) })
+                    .await;
+            })
+            .expect("an open scope");
         scope
             .spawn(move |cancel| async move {
                 let _feed = feed;
@@ -92,15 +106,20 @@ fn steady_frames_with_parked_tasks_allocate_and_free_nothing() {
             .expect("an open scope");
         let st = lease.insert_state(|cx| Work {
             fed: cx.local(0),
+            quote: cx.local(Remote::Idle),
             scope: Untracked::new(scope),
             orders: Untracked::new(orders),
             wants: Untracked::new(wants),
+            call: Untracked::new(call),
         });
         lease.own_inbox(inbox, st, |work: &mut Work, marks, event: &mut u64| {
             work.fed.set(marks, *event);
         });
+        lease.own_inbox(replies, st, |work: &mut Work, marks, reply| {
+            reply.apply(&mut work.quote, marks);
+        });
     });
-    for _ in 0..3 {
+    for _ in 0..4 {
         parked
             .recv_timeout(Duration::from_secs(1))
             .expect("a task started");
