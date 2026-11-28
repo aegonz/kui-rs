@@ -13,9 +13,14 @@
 //! two seconds after its window opens, from another thread, as the system
 //! does at a logout, so that path is checked without logging out. It waits
 //! for the reply and prints whether it carries an error: a logout reads
-//! one as the app refusing to quit.
+//! one as the app refusing to quit. A window closed before then sends
+//! nothing.
 
 use std::process::ExitCode;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
 
 use kui_app::{WindowOptions, run};
 use kui_core::phase::Body;
@@ -38,13 +43,25 @@ fn main() -> ExitCode {
         ..WindowOptions::default()
     };
     // `root` runs as the window opens, after the quit requests are
-    // installed.
+    // installed. The sender waits on `stop`, which is dropped once `run`
+    // has returned: a wait not yet over then ends with nothing sent.
+    let (stop, stopped) = channel::<()>();
+    let sender = Arc::new(Mutex::new(None));
+    let started = Arc::clone(&sender);
     let ran = run(options, move |_| {
         if quit_event {
-            send_quit_event_later(std::time::Duration::from_secs(2));
+            let thread = send_quit_event_later(Duration::from_secs(2), stopped);
+            *started.lock().expect("not poisoned") = Some(thread);
         }
         Blank
     });
+    drop(stop);
+    // The sender prints the reply; wait for it (its send times out after
+    // 5 s) so the line is not lost to the process ending.
+    let thread = sender.lock().expect("not poisoned").take();
+    if let Some(thread) = thread {
+        let _ = thread.join();
+    }
     println!("run returned: {ran:?}");
     if ran.is_ok() {
         ExitCode::SUCCESS
@@ -54,16 +71,19 @@ fn main() -> ExitCode {
 }
 
 /// Send this process `'aevt'`/`'quit'` with a logout's reason after
-/// `after`, from a thread of its own.
+/// `after`, unless `stopped` hangs up first, from a thread of its own,
+/// which it returns.
 #[cfg(target_os = "macos")]
-fn send_quit_event_later(after: std::time::Duration) {
+fn send_quit_event_later(after: Duration, stopped: Receiver<()>) -> JoinHandle<()> {
     use objc2_06::rc::{Retained, autoreleasepool};
     use objc2_06::runtime::AnyObject;
     use objc2_06::{class, msg_send};
 
     let code = |four: &[u8; 4]| u32::from_be_bytes(*four);
     std::thread::spawn(move || {
-        std::thread::sleep(after);
+        if !matches!(stopped.recv_timeout(after), Err(RecvTimeoutError::Timeout)) {
+            return;
+        }
         autoreleasepool(|_| {
             let descriptor = class!(NSAppleEventDescriptor);
             // The process by its id, as another process (loginwindow) names
@@ -110,11 +130,11 @@ fn send_quit_event_later(after: std::time::Duration) {
                 error.is_some()
             );
         });
-    });
+    })
 }
 
-/// Off macOS there is no Apple Event to send.
+/// Off macOS there is no Apple Event to send: the thread says so.
 #[cfg(not(target_os = "macos"))]
-fn send_quit_event_later(_after: std::time::Duration) {
-    eprintln!("--quit-event: macOS only");
+fn send_quit_event_later(_after: Duration, _stopped: Receiver<()>) -> JoinHandle<()> {
+    std::thread::spawn(|| eprintln!("--quit-event: macOS only"))
 }

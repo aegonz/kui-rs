@@ -6,17 +6,18 @@
 //! It checks, through `QuitRequests`' public API:
 //! - with no main menu, the quit event is still handled, and a second
 //!   install while one is live is refused and leaves the first working;
-//! - the menu's Quit items (every item whose action is `terminate:`, in a
-//!   submenu too) are enabled and send their action to the requests'
-//!   target, and other items keep theirs;
+//! - the menu's Quit items (every item that sends `terminate:` to the
+//!   application, in a submenu too) are enabled and send their action to
+//!   the requests' target, and other items, one sending `terminate:` to
+//!   another object among them, keep theirs;
 //! - a quit Apple Event dispatched through Foundation's manager reaches the
 //!   callback and leaves no error in the reply, and an event of another id
 //!   does not reach it;
 //! - dropping the requests puts the items back on `terminate:` (not an item
 //!   whose action or target changed since) and removes the handler
 //!   (AppKit's is not put back: the process is about to exit);
-//! - a callback that drops its own requests runs to its end: the target
-//!   lives until the event's autorelease pool drains.
+//! - a callback that drops its own requests runs to its end, and is
+//!   dropped as its call returns, inside an autorelease pool or not.
 
 #[cfg(target_os = "macos")]
 fn main() {
@@ -39,7 +40,7 @@ mod mac {
     use objc2_06::rc::Retained;
     use objc2_06::rc::autoreleasepool;
     use objc2_06::runtime::{AnyClass, AnyObject, Sel};
-    use objc2_06::{MainThreadMarker, class, msg_send, sel};
+    use objc2_06::{ClassType, MainThreadMarker, class, define_class, msg_send, sel};
     use objc2_app_kit_03::{NSApplication, NSMenu, NSMenuItem};
     use objc2_foundation_03::{NSAppleEventManager, NSObject, NSString};
 
@@ -145,9 +146,9 @@ mod mac {
         (error, has_error(&reply))
     }
 
-    /// A reply holding an error, as a handler that refuses writes it.
-    fn refusing_reply() -> Retained<AnyObject> {
-        let reply = apple_event(b"ansr");
+    /// Write an error into `reply`, as a handler that refuses its event
+    /// does.
+    fn refuse(reply: &AnyObject) {
         // SAFETY: the descriptor's methods, with their signatures: an
         // `i32` in and a descriptor out; a descriptor and a keyword (a
         // `u32` code) in, nothing out.
@@ -155,12 +156,56 @@ mod mac {
             let code: Retained<AnyObject> =
                 msg_send![class!(NSAppleEventDescriptor), descriptorWithInt32: -128_i32];
             let () = msg_send![
-                &*reply,
+                reply,
                 setParamDescriptor: &*code,
                 forKeyword: u32::from_be_bytes(*b"errn")
             ];
         }
-        reply
+    }
+
+    define_class!(
+        // SAFETY: NSObject has no subclassing requirements; the one method
+        // writes into the reply it is given and keeps nothing.
+        #[unsafe(super(NSObject))]
+        #[name = "KuiTestRefuser"]
+        struct Refuser;
+
+        impl Refuser {
+            /// An event handler that refuses its event.
+            #[unsafe(method(refuseEvent:withReplyEvent:))]
+            fn refuse_event(&self, _event: Option<&AnyObject>, reply: Option<&AnyObject>) {
+                if let Some(reply) = reply {
+                    refuse(reply);
+                }
+            }
+        }
+    );
+
+    /// Dispatch `'aevt'`/`'kuiy'` to a handler that refuses it, as
+    /// [`dispatch`] does the others.
+    fn dispatch_refused() -> (i16, bool) {
+        // SAFETY: `new` on an NSObject subclass with no ivars.
+        let refuser: Retained<AnyObject> = unsafe { msg_send![Refuser::class(), new] };
+        let manager = NSAppleEventManager::sharedAppleEventManager();
+        let (class, id) = (u32::from_be_bytes(*b"aevt"), u32::from_be_bytes(*b"kuiy"));
+        // SAFETY: the manager's methods with their signatures (a handler
+        // whose method takes the event and the reply, `u32` codes); the
+        // handler is removed before it drops.
+        unsafe {
+            let () = msg_send![
+                &*manager,
+                setEventHandler: &*refuser,
+                andSelector: sel!(refuseEvent:withReplyEvent:),
+                forEventClass: class,
+                andEventID: id
+            ];
+        }
+        let got = dispatch(b"kuiy");
+        // SAFETY: as above.
+        unsafe {
+            let () = msg_send![&*manager, removeEventHandlerForEventClass: class, andEventID: id];
+        }
+        got
     }
 
     /// Whether `item` sends `action` up the responder chain (no target).
@@ -174,20 +219,34 @@ mod mac {
         autoreleasepool(|_| one_at_a_time_and_no_menu(&app));
         println!("test quit_requests::one_at_a_time_and_no_menu ... ok");
         // winit's menu: an app menu whose last item quits; here with a
-        // second Quit one submenu further down, and an item that must stay.
+        // second Quit one submenu further down, and items that must stay:
+        // Hide, and one sending `terminate:` to an object of its own (it
+        // outlives the menus, which keep it unretained).
+        let other = NSObject::new();
+        let elsewhere: &AnyObject = &other;
         let hide = item(mtm, "Hide", sel!(hide:));
+        let foreign = item(mtm, "Quit elsewhere", sel!(terminate:));
+        // SAFETY: AppKit's setter; the item is never chosen.
+        unsafe { foreign.setTarget(Some(elsewhere)) };
         let quit = item(mtm, "Quit", sel!(terminate:));
         let nested_quit = item(mtm, "Quit too", sel!(terminate:));
         let nested = menu(mtm, &[&nested_quit]);
-        let app_menu = menu(mtm, &[&hide, &opening(mtm, &nested), &quit]);
+        let app_menu = menu(mtm, &[&hide, &opening(mtm, &nested), &foreign, &quit]);
         let bar = menu(mtm, &[&opening(mtm, &app_menu)]);
         app.setMainMenu(Some(&bar));
 
         let calls = Arc::new(AtomicUsize::new(0));
         // A pool around the requests' life, as AppKit has around each
-        // event, so no autoreleased reference to the target outlives the
-        // drop checked below.
-        autoreleasepool(|_| check(&app, &app_menu, &calls, [&hide, &quit, &nested_quit]));
+        // event.
+        autoreleasepool(|_| {
+            check(
+                &app,
+                [&app_menu, &nested],
+                &calls,
+                [&hide, &foreign, &quit, &nested_quit],
+                elsewhere,
+            );
+        });
         assert_eq!(Arc::strong_count(&calls), 1, "the callback was dropped");
         println!("test quit_requests::dropping_puts_the_menu_back_and_removes_the_handler ... ok");
 
@@ -258,7 +317,7 @@ mod mac {
         static HELD: RefCell<Option<QuitRequests>> = const { RefCell::new(None) };
     }
 
-    /// Set when the callback below is dropped, with its target.
+    /// Set when the callback below is dropped.
     static FREED: AtomicBool = AtomicBool::new(false);
 
     /// Sets [`FREED`] when it drops.
@@ -283,8 +342,7 @@ mod mac {
     }
 
     /// A callback that drops its own requests runs to its end, however it
-    /// is reached: the target that holds it lives until the event's pool
-    /// drains.
+    /// is reached, and is dropped as its call returns: no pool holds it.
     fn a_callback_may_drop_its_requests(app: &NSApplication, quit: &NSMenuItem) {
         // SAFETY: AppKit's getter, on the main thread; no menu changes meanwhile.
         let app_menu = unsafe { quit.menu() }.expect("the Quit item is in the app menu");
@@ -299,12 +357,12 @@ mod mac {
             FREED.store(false, Ordering::Relaxed);
             let freed = Freed;
             let requests = QuitRequests::install(move || {
-                // Held by the callback, so it drops with the target.
+                // Held by the callback, so it drops with it.
                 std::hint::black_box(&freed);
                 HELD.with(|held| drop(held.borrow_mut().take()));
                 assert!(
                     !FREED.load(Ordering::Relaxed),
-                    "the callback outlived its target"
+                    "the callback was dropped while it ran"
                 );
             })
             .expect("installed");
@@ -322,25 +380,35 @@ mod mac {
                     "the callback dropped them"
                 );
                 assert!(
-                    !FREED.load(Ordering::Relaxed),
-                    "the pool still holds the target"
+                    FREED.load(Ordering::Relaxed),
+                    "dropped as its call returned, before the pool drains"
                 );
             });
-            assert!(FREED.load(Ordering::Relaxed), "freed once the pool drained");
         }
         assert_eq!(dispatch(b"quit").0, NOT_HANDLED, "the handler is gone");
         assert!(sends(quit, sel!(terminate:)), "the Quit item is put back");
     }
 
-    /// Install the requests over `app_menu`, of `hide`, `quit` and
-    /// `nested_quit`, drive them, and drop them.
+    /// Whether `item` sends `terminate:` to `elsewhere`.
+    fn quits_elsewhere(item: &NSMenuItem, elsewhere: &AnyObject) -> bool {
+        item.action() == Some(sel!(terminate:))
+            && item
+                .target()
+                .is_some_and(|aimed| std::ptr::eq(Retained::as_ptr(&aimed), elsewhere))
+    }
+
+    /// Install the requests over the app menu and its submenu, of `hide`,
+    /// `foreign` (aimed at `elsewhere`), `quit` and `nested_quit`, drive
+    /// them, and drop them.
     fn check(
         app: &NSApplication,
-        app_menu: &NSMenu,
+        menus: [&NSMenu; 2],
         calls: &Arc<AtomicUsize>,
-        items: [&NSMenuItem; 3],
+        items: [&NSMenuItem; 4],
+        elsewhere: &AnyObject,
     ) {
-        let [hide, quit, nested_quit] = items;
+        let [app_menu, nested] = menus;
+        let [hide, foreign, quit, nested_quit] = items;
         let counted = Arc::clone(calls);
         let requests = QuitRequests::install(move || {
             counted.fetch_add(1, Ordering::Relaxed);
@@ -354,8 +422,19 @@ mod mac {
             2,
             "both Quit items, the nested one too"
         );
-        // AppKit enables an item whose target answers its action.
+        // AppKit enables an item whose target answers its action, and
+        // disables one whose target does not (the control, in a menu of its
+        // own).
         app_menu.update();
+        nested.update();
+        let mtm = MainThreadMarker::new().expect("the main thread");
+        let lacking = item(mtm, "Lacking", sel!(kuiQuit:));
+        // SAFETY: AppKit's setter; `elsewhere` outlives the item's menu,
+        // and the item is never chosen.
+        unsafe { lacking.setTarget(Some(elsewhere)) };
+        let alone = menu(mtm, &[&lacking]);
+        alone.update();
+        assert!(!lacking.isEnabled(), "the control: a target that lacks it");
         for quit in [quit, nested_quit] {
             assert!(quit.isEnabled(), "a Quit item is enabled");
             assert!(quit.target().is_some(), "a Quit item has the target");
@@ -374,6 +453,10 @@ mod mac {
             sends(hide, sel!(hide:)),
             "the control: Hide keeps its action"
         );
+        assert!(
+            quits_elsewhere(foreign, elsewhere),
+            "an item aimed at another object is that object's"
+        );
         println!("test quit_requests::the_menu_s_quit_items_call_back ... ok");
 
         // The quit Apple Event: handled, with no error in the reply (a
@@ -383,7 +466,7 @@ mod mac {
         assert_eq!(count(), before + 1);
         // The controls: the reply check sees an error a handler writes, and
         // an event of another id is not the target's.
-        assert!(has_error(&refusing_reply()), "an error in a reply is seen");
+        assert_eq!(dispatch_refused(), (0, true), "a refusal is seen");
         assert_eq!(dispatch(b"kuix"), (NOT_HANDLED, false));
         assert_eq!(count(), before + 1);
         println!("test quit_requests::the_quit_event_calls_back ... ok");
@@ -394,6 +477,7 @@ mod mac {
         assert!(sends(quit, sel!(terminate:)), "the Quit item is put back");
         assert!(sends(nested_quit, sel!(terminate:)));
         assert!(sends(hide, sel!(hide:)));
+        assert!(quits_elsewhere(foreign, elsewhere));
         let before = count();
         assert_eq!(dispatch(b"quit").0, NOT_HANDLED, "the handler is removed");
         assert_eq!(count(), before);
