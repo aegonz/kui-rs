@@ -948,10 +948,12 @@ impl ShapeCache {
         }
         match req_width {
             WidthKey::Unbounded => entry.key.width() == WidthKey::Unbounded,
-            WidthKey::Px(px) => {
-                entry.key.width() == WidthKey::Px(px)
-                    || (entry.key.width() == WidthKey::Unbounded && entry.may_serve(px, style))
-            }
+            // A fitting single line, the common case, is held under
+            // `Unbounded` and passes on its fit alone: only an `Unbounded`
+            // entry has a fit (`Bucket::new` gives every other `FIT_NONE`,
+            // which serves no width), so the width compare is left for a
+            // shape held at its own width, a cut.
+            WidthKey::Px(px) => entry.may_serve(px, style) || entry.key.width() == WidthKey::Px(px),
         }
     }
 
