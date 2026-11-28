@@ -2172,6 +2172,41 @@ mod tests {
     }
 
     #[test]
+    fn a_continue_registration_restarts_a_stopped_link() {
+        // An animation that starts with no write (the registrations' own
+        // wish turning to `Continue`) restarts the link, through the loop's
+        // setter and through the event alike; a deadline does not.
+        for by_event in [false, true] {
+            let mut s = scheduler();
+            let v = Instant::now();
+            s.observe(tick(v));
+            produce(s.step(v));
+            s.observe(SchedulerEvent::Completed { published: Some(1) });
+            for n in 1..=3 {
+                s.observe(tick(v + T * n));
+            }
+            assert!(!s.wants_link(), "2 idle slots stop the link");
+            let set = |s: &mut FrameScheduler, flow: ControlFlow| {
+                if by_event {
+                    s.observe(SchedulerEvent::Registrations(flow));
+                } else {
+                    s.set_registrations(flow);
+                }
+            };
+            set(&mut s, ControlFlow::WaitUntil(v + T * 9));
+            assert!(
+                !s.wants_link(),
+                "a deadline restarted it (event: {by_event})"
+            );
+            set(&mut s, ControlFlow::Continue);
+            assert!(
+                s.wants_link(),
+                "`Continue` left it stopped (event: {by_event})"
+            );
+        }
+    }
+
+    #[test]
     fn a_period_change_on_a_stopped_link_keeps_the_produced_slot() {
         // A caret blinks on a stopped link (WaitUntil registrations do not
         // restart it), so its frames take extrapolated slots. A new period
