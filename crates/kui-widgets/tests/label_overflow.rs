@@ -479,13 +479,15 @@ kui_core::state! {
 
 thread_local! {
     /// The view's nodes, as the last view on this thread made them: the
-    /// control at its own width, the one held at a width, and a plain label.
-    static CONTROLS: Cell<[Option<NodeId>; 3]> = const { Cell::new([None; 3]) };
+    /// control at its own width, the one held at a width, a plain label, and
+    /// the label in a `Padding` of the control's insets.
+    static CONTROLS: Cell<[Option<NodeId>; 4]> = const { Cell::new([None; 4]) };
 }
 
 /// A control at its own width (a row's child with no flex factor), the
-/// same control in a box of the width its model sets, and the label alone,
-/// all at the window's left edge.
+/// same control in a box of the width its model sets, the label alone, and
+/// the label in a `Padding` of the control's insets at its own width, all at
+/// the window's left edge.
 #[derive(PartialEq)]
 struct Controls {
     st: StateId<Held>,
@@ -502,16 +504,34 @@ impl Controls {
             Control::Toggle => ui.add(Toggle::labeled(true, ORDER, self.style, ())),
         }
     }
+
+    /// The insets the control's chrome counts.
+    fn insets(&self) -> EdgeInsets {
+        match self.control {
+            Control::Button(recipe) => recipe.layout.insets,
+            Control::Toggle => {
+                kui_widgets::probe::FEEL
+                    .recipe(Part::Key, Finish::Neutral)
+                    .layout
+                    .insets
+            }
+        }
+    }
 }
 
 impl Component for Controls {
     fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
         let width = *rd.local(&rd.state(self.st).width);
-        let mut nodes = [None; 3];
+        let mut nodes = [None; 4];
         ui.column(Flex::column(), |ui| {
             ui.row(Flex::row(), |ui| nodes[0] = self.add(ui));
             ui.sized(SizedBox::width(width), |ui| nodes[1] = self.add(ui));
             nodes[2] = ui.add(Label::text(ORDER, self.style));
+            ui.row(Flex::row(), |ui| {
+                nodes[3] = ui.padding(self.insets(), |ui| {
+                    ui.add(Label::text(ORDER, self.style));
+                });
+            });
         });
         CONTROLS.set(nodes);
     }
@@ -558,9 +578,10 @@ fn relative(glyphs: &[GlyphRec], scale: f32) -> Vec<(SlotRef, [i32; 2])> {
 /// A control held at exactly its own width draws its whole label: buttons
 /// whose insets are off the grid or come to a half pixel, and a toggle, at
 /// six scales (at 1.2 the toggle's 12-point inset and pip are off the
-/// grid). The width it committed loose leaves its label the room the label
-/// measured, and a toggle's label starts at its inset and pip in whole
-/// pixels. The controls: the loose control draws a glyph for each
+/// grid). The width it committed loose is its label's in a `Padding` of its
+/// insets (a toggle's pip and gap besides), so its chrome rounds as kui-core's
+/// containers round, and leaves its label the room the label measured; a
+/// toggle's label starts at its inset and pip in whole pixels. The controls: the loose control draws a glyph for each
 /// character, the held one took each width, and a device pixel less cuts
 /// the label (its glyphs change or move against each other).
 #[test]
@@ -599,7 +620,7 @@ fn held_at_its_own_width(control: Control, scale: f32) {
     let mut delta = FrameDelta::with_capacity(CAP);
     let mut frame = |phases: &mut Phases, width: Option<f32>| {
         // Made again by the view this frame, or the controls below fail.
-        CONTROLS.set([None; 3]);
+        CONTROLS.set([None; 4]);
         if let Some(width) = width {
             phases
                 .lease()
@@ -617,8 +638,21 @@ fn held_at_its_own_width(control: Control, scale: f32) {
         }
         nodes
     };
-    let [loose, _, plain] = frame(&mut phases, None);
+    let [loose, _, plain, padded] = frame(&mut phases, None);
     let own = phases.rect(loose).expect("a live node")[2];
+    // The control counts its chrome as kui-core's `Padding` rounds its
+    // insets: its width is the padded label's, and a toggle's its pip and the
+    // gap after it besides (6 points each), in whole pixels.
+    let padded = phases.rect(padded).expect("a live node")[2];
+    let pip = match control {
+        Control::Toggle => (12.0 * scale).round(),
+        Control::Button(_) => 0.0,
+    };
+    assert_eq!(
+        (own * scale).round(),
+        (padded * scale).round() + pip,
+        "the {control:?} counts its chrome as Padding rounds its insets, at {scale}"
+    );
     let whole = glyphs_of(&phases, loose);
     assert_eq!(
         whole.len(),
@@ -640,13 +674,13 @@ fn held_at_its_own_width(control: Control, scale: f32) {
             "the toggle's label starts at its inset and pip, in pixels, at {scale}"
         );
     }
-    let [_, held, _] = frame(&mut phases, Some(own));
+    let [_, held, ..] = frame(&mut phases, Some(own));
     assert_eq!(
         origins(&glyphs_of(&phases, held)),
         origins(&whole),
         "held at its own width ({own} points), the {control:?}'s label is whole at {scale}"
     );
-    let [_, held, _] = frame(&mut phases, Some(own - 1.0 / scale));
+    let [_, held, ..] = frame(&mut phases, Some(own - 1.0 / scale));
     assert_ne!(
         relative(&glyphs_of(&phases, held), scale),
         relative(&whole, scale),
