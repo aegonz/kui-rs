@@ -12,7 +12,9 @@ use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use kui_app::{RendererCapacity, RunError, SetupCx, SystemColorScheme, WindowOptions};
+use kui_app::{
+    DEFAULT_MENU_BAR, RendererCapacity, RunError, SetupCx, SystemColorScheme, WindowOptions,
+};
 use kui_core::phase::Config;
 use kui_text::{FontLibrary, FontLibraryBuilder, StyleId, SystemFonts, TextStyle};
 use kui_types::Size;
@@ -197,6 +199,7 @@ impl App {
             capacity: RendererCapacity::default(),
             background: self.theme.layer_background(),
             clear_slot: self.clear_slot,
+            menu_bar: DEFAULT_MENU_BAR,
         }
     }
 

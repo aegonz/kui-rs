@@ -42,6 +42,10 @@
 //!   every later event queues behind it so none overtakes it, and the main
 //!   thread sends them on at each turn, waking again after [`OUTBOX_RETRY`]
 //!   until none is left.
+//! - **The menu bar** (macOS). winit's own menu is off: at the first
+//!   resume the main thread builds kui-host's [`MenuBar`] from
+//!   [`WindowOptions::menu_bar`], which [`run`] checks before it makes
+//!   anything, and keeps it until the run ends.
 //! - **Close and quit.** The close button, the app menu's Quit (⌘Q) and
 //!   the OS's quit request (the Dock's Quit, the app switcher's ⌘Q, a
 //!   logout, a restart or a shutdown: kui-host's [`QuitRequests`]) each
@@ -87,6 +91,7 @@ use kui_host::app::host_calls::{
     HostCallCell, HostCallSink, HostCallTarget, WindowCalls, make_owed_host_calls,
 };
 use kui_host::app::ime_slot::{ImeWake, ime_slot};
+use kui_host::app::menu::MenuBar;
 use kui_host::app::quit::QuitRequests;
 use kui_host::app::translate::InputTranslator;
 use kui_host::app::ui_thread::{UI_THREAD_EXIT_TIMEOUT, UiThread, UiThreadExit, UiThreadHandle};
@@ -109,7 +114,7 @@ use kui_host::window::{
 use kui_render::{
     DeviceOptions, DeviceShared, NoAdapter, RetainedTarget, UploadRoute, WindowConfig,
 };
-use kui_types::{Color, ImeSnapshot, Size};
+use kui_types::{Color, ImeSnapshot, Menu, MenuError, Size, check_bar};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalSize};
 use winit::event::{StartCause, WindowEvent};
@@ -165,7 +170,20 @@ pub struct WindowOptions {
     /// layer's backgrounds to the entry, which must be opaque. A theme's
     /// background is its ambient `Bg` slot, which `kui::App` binds.
     pub clear_slot: Option<u16>,
+    /// The menu bar, the process's: [`DEFAULT_MENU_BAR`] by default. A
+    /// bar that breaks a rule of [`check_bar`] fails [`run`]
+    /// ([`RunError::Menu`]).
+    pub menu_bar: &'static [Menu],
 }
+
+/// The menu bar a window opens with by default: the app menu and Window.
+///
+/// [`kui_types::STANDARD_BAR`]'s Edit menu joins it once the text view
+/// answers Edit's actions. Until then AppKit would grey every Edit item,
+/// and a greyed item's menu still takes its chord (kui-host's
+/// `tests/menu_bar.rs`, `chords_reach_their_actions`), so Cmd-A, Cmd-C,
+/// Cmd-V, Cmd-X and Cmd-Z would never reach a field as keys.
+pub const DEFAULT_MENU_BAR: &[Menu] = &[Menu::app(&[]), Menu::Window];
 
 impl Default for WindowOptions {
     fn default() -> Self {
@@ -179,6 +197,7 @@ impl Default for WindowOptions {
             capacity: RendererCapacity::default(),
             background: Color::rgb(0, 0, 0),
             clear_slot: None,
+            menu_bar: DEFAULT_MENU_BAR,
         }
     }
 }
@@ -314,6 +333,10 @@ pub enum RunError {
         /// The options' maximum.
         max: Option<Size>,
     },
+    /// The options' menu bar breaks a rule ([`WindowOptions::menu_bar`]):
+    /// the first it breaks. `run` checks it before it makes a device or a
+    /// window.
+    Menu(MenuError),
 }
 
 impl std::fmt::Display for RunError {
@@ -329,6 +352,7 @@ impl std::fmt::Display for RunError {
                 Limit(*min),
                 Limit(*max)
             ),
+            Self::Menu(error) => write!(f, "the menu bar breaks a rule: {error}"),
         }
     }
 }
@@ -339,6 +363,7 @@ impl std::error::Error for RunError {
             Self::NoAdapter(error) => Some(error),
             Self::EventLoop(error) => Some(&**error),
             Self::Open(error) => Some(error),
+            Self::Menu(error) => Some(error),
             Self::Died | Self::SizeLimits { .. } => None,
         }
     }
@@ -405,8 +430,8 @@ impl std::error::Error for OpenError {
 /// Other ends still do not return: a signal (Ctrl-C in a terminal,
 /// `kill`) ends the process where it is, and AppKit's `terminate:` ends it
 /// inside `run` when it comes from a quit request that arrives before the
-/// window opens (nothing of the app's is open yet), from a menu item added
-/// after the window opens, or from code that calls it.
+/// window opens (nothing of the app's is open yet), from a menu item KUI
+/// did not build, or from code that calls it.
 ///
 /// `root` runs once on the main thread, before the window's UI thread
 /// starts, with a [`SetupCx`] holding the window's [`kui_core::phase::Lease`]
@@ -417,14 +442,16 @@ impl std::error::Error for OpenError {
 ///
 /// # Errors
 ///
-/// Size limits that cannot hold, no GPU device, no event loop, a window
-/// that could not be opened, or a UI thread that panicked ([`RunError`]).
+/// Size limits that cannot hold, a menu bar that breaks a rule, no GPU
+/// device, no event loop, a window that could not be opened, or a UI
+/// thread that panicked ([`RunError`]).
 pub fn run<B, R>(options: WindowOptions, root: R) -> Result<(), RunError>
 where
     B: Body,
     R: FnOnce(&mut SetupCx<'_>) -> B + 'static,
 {
     let attributes = window_attributes(&options)?;
+    check_bar(options.menu_bar).map_err(RunError::Menu)?;
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: if cfg!(target_os = "macos") {
             wgpu::Backends::METAL
@@ -464,7 +491,11 @@ where
             "the mapped upload route on a GPU that is not integrated: the route is measured on unified memory only"
         );
     }
-    let event_loop = EventLoop::<Notice>::with_user_event()
+    let mut builder = EventLoop::<Notice>::with_user_event();
+    // kui-host's menu bar is the process's only menu (`App::resumed`).
+    #[cfg(target_os = "macos")]
+    winit::platform::macos::EventLoopBuilderExtMacOS::with_default_menu(&mut builder, false);
+    let event_loop = builder
         .build()
         .map_err(|error| RunError::EventLoop(Box::new(error)))?;
     let mut app = App {
@@ -487,7 +518,7 @@ where
         adapter,
         shared,
         clock: Rc::new(RefCell::new(EventClock::new())),
-        quit: None,
+        menu: None,
         open: None,
         result: Ok(()),
     };
@@ -509,7 +540,7 @@ enum Notice {
     Calls,
     /// macOS posted a motion or power preference change (`F-219`).
     SystemPreferences,
-    /// The app menu's Quit or the OS's quit request ([`QuitRequests`]).
+    /// The menu bar's Quit or the OS's quit request ([`QuitRequests`]).
     Quit,
 }
 
@@ -576,9 +607,10 @@ struct App {
     /// Stamps every window's input: one per host, shared with the text
     /// view, and borrowed only while it stamps.
     clock: Rc<RefCell<EventClock>>,
-    /// The OS's quit requests, sent here as [`Notice::Quit`] from the
-    /// first resume on (`None` before it, and off macOS).
-    quit: Option<QuitRequests>,
+    /// The menu bar, with the OS's quit requests, which it sends here as
+    /// [`Notice::Quit`], from the first resume on (`None` before it, and
+    /// off macOS).
+    menu: Option<MenuBar>,
     open: Option<Open>,
     result: Result<(), RunError>,
 }
@@ -1380,17 +1412,18 @@ impl ApplicationHandler<Notice> for App {
         let Some(make) = self.make.take() else {
             return;
         };
-        // winit has made the app menu by the first resume: its Quit, and
-        // the OS's quit request, end the loop from here on.
+        // The app has finished launching by the first resume: the bar's
+        // Quit, and the OS's quit request, end the loop from here on.
         let proxy = self.proxy.clone();
-        self.quit = QuitRequests::install(move || {
+        let quit = QuitRequests::install(move || {
             // An event loop that has exited ignores it.
             let _ = proxy.send_event(Notice::Quit);
         });
-        if self.quit.is_none() && cfg!(target_os = "macos") {
+        self.menu = quit.map(|quit| MenuBar::install(self.options.menu_bar, quit));
+        if self.menu.is_none() && cfg!(target_os = "macos") {
             tracing::warn!(
-                "quit requests not installed (another set is live): Cmd-Q and a logout will end \
-                 the process inside `run`"
+                "quit requests not installed (another set is live): no menu bar, and a logout \
+                 will end the process inside `run`"
             );
         }
         match self.open(event_loop, make) {
@@ -1627,6 +1660,15 @@ mod tests {
         assert_eq!(
             limits.to_string(),
             "the window's size limits cannot hold: minimum 10 x 10, maximum none"
+        );
+        let menu = RunError::Menu(check_bar(&[]).expect_err("an empty bar"));
+        assert_eq!(
+            source(&menu).as_deref(),
+            Some("menu 0: the app menu must be the bar's first menu, and its only one")
+        );
+        assert!(
+            menu.to_string()
+                .starts_with("the menu bar breaks a rule: menu 0: ")
         );
         let not_vsynced = kui_host::graphics::SurfaceError::NotVsynced(None);
         let surface_cause = not_vsynced.to_string();
@@ -2019,6 +2061,36 @@ mod tests {
             (None, None),
             "no limits by default"
         );
+    }
+
+    /// A4: a bar that breaks a rule fails the run with the rule, before any
+    /// device, event loop or window, as limits that cannot hold do; the
+    /// limits are checked first.
+    #[test]
+    fn a_bar_that_breaks_a_rule_fails_the_run() {
+        struct Nothing;
+        impl Body for Nothing {}
+        const NO_APP_MENU: &[Menu] = &[Menu::Edit];
+        assert_eq!(WindowOptions::default().menu_bar, DEFAULT_MENU_BAR);
+        assert!(
+            check_bar(DEFAULT_MENU_BAR).is_ok(),
+            "the default keeps the rules"
+        );
+        let options = WindowOptions {
+            menu_bar: NO_APP_MENU,
+            ..WindowOptions::default()
+        };
+        let ran = run(options.clone(), |_| Nothing);
+        assert!(
+            matches!(ran, Err(RunError::Menu(error)) if error == check_bar(NO_APP_MENU).unwrap_err()),
+            "{ran:?}"
+        );
+        let both = WindowOptions {
+            min_size: Some(Size::new(f32::NAN, 1.0)),
+            ..options
+        };
+        let ran = run(both, |_| Nothing);
+        assert!(matches!(ran, Err(RunError::SizeLimits { .. })), "{ran:?}");
     }
 
     /// A1: limits that cannot hold fail the run with both limits, before

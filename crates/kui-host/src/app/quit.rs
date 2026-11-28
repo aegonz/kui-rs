@@ -7,9 +7,9 @@
 //! its event loop, so it cannot save what it holds (ADR-057 §1:
 //! `kui-persist` flushes at exit). [`QuitRequests`] sends both to a
 //! callback instead, and the runner ends its own loop and returns.
-//! - **The menu's Quit.** Every item of the main menu, and of its submenus,
-//!   that sends `terminate:` to the application sends `kuiQuit:` to the
-//!   requests' target instead.
+//! - **The menu's Quit.** The menu bar ([`super::menu::MenuBar`]), which
+//!   holds the requests, points its Quit item at their target's
+//!   `kuiQuit:`.
 //! - **The quit Apple Event** (`'aevt'`/`'quit'`). The target handles it in
 //!   AppKit's place and replies with no error, so a logout or a shutdown
 //!   goes on: the system waits for the process to exit, which it does once
@@ -22,16 +22,16 @@
 //! `terminate:` itself (no KUI code does) still ends the process there,
 //! after winit's `applicationWillTerminate:` has ended the loop.
 //!
-//! **Cost.** One walk of the menu and one handler registration at install
-//! and the reverse at drop, on the main thread; per request, one lock to
-//! clone the callback and the callback. None on the frame path.
+//! **Cost.** One handler registration at install and its removal at drop,
+//! on the main thread; per request, one lock to clone the callback and the
+//! callback. None on the frame path.
 
 /// Routes the OS's quit requests to a callback while it lives.
 ///
 /// Made on the main thread ([`Self::install`]); dropping it, on the main
-/// thread, puts the menu items back on `terminate:` and removes the event
-/// handler, leaving the quit event with none: drop it when the run has
-/// ended and the process is about to exit.
+/// thread, removes the event handler, leaving the quit event with none:
+/// drop it when the run has ended and the process is about to exit. A menu
+/// item aimed at its target sends nothing once it is gone.
 pub struct QuitRequests {
     #[cfg(target_os = "macos")]
     mac: mac::Installed,
@@ -52,13 +52,12 @@ impl QuitRequests {
     /// dispatches to itself, so it is `Send` and `Sync`.
     ///
     /// Install it once the app has finished launching: AppKit sets its own
-    /// quit-event handler then, over any set before, and winit makes its
-    /// menu; the first `resumed` comes after both. A menu item added later
-    /// keeps AppKit's `terminate:`.
+    /// quit-event handler then, over any set before; the first `resumed`
+    /// comes after.
     ///
     /// `None` off the main thread, off macOS, and while other requests are
-    /// installed: the menu and the quit event are the process's, so one
-    /// `QuitRequests` holds them at a time.
+    /// installed: the quit event is the process's, so one `QuitRequests`
+    /// holds it at a time.
     #[cfg(target_os = "macos")]
     pub fn install(on_quit: impl Fn() + Send + Sync + 'static) -> Option<Self> {
         mac::Installed::new(std::sync::Arc::new(on_quit)).map(|mac| Self { mac })
@@ -70,15 +69,26 @@ impl QuitRequests {
         let _ = on_quit;
         None
     }
+}
 
-    /// The menu items that send their Quit here.
-    pub fn menu_items(&self) -> usize {
-        #[cfg(target_os = "macos")]
-        {
-            self.mac.items.len()
-        }
-        #[cfg(not(target_os = "macos"))]
-        0
+#[cfg(target_os = "macos")]
+impl QuitRequests {
+    /// The target and action a menu's Quit item sends, while these
+    /// requests live. The target is never released, so an item may keep it
+    /// unretained.
+    pub(crate) fn quit_item(
+        &self,
+    ) -> (
+        &'static objc2_06::runtime::AnyObject,
+        objc2_06::runtime::Sel,
+    ) {
+        let target: &'static objc2_06::runtime::AnyObject = mac::QuitTarget::shared();
+        (target, mac::QuitTarget::menu_action())
+    }
+
+    /// The main thread, which the requests were made on.
+    pub(crate) fn main_thread(&self) -> objc2_06::MainThreadMarker {
+        self.mac.main
     }
 }
 
@@ -90,7 +100,6 @@ mod mac {
     use objc2_06::rc::Retained;
     use objc2_06::runtime::{AnyObject, NSObjectProtocol, Sel};
     use objc2_06::{AnyThread, MainThreadMarker, define_class, msg_send, sel};
-    use objc2_app_kit_03::{NSApplication, NSMenu, NSMenuItem};
     use objc2_foundation_03::{NSAppleEventManager, NSObject};
 
     /// `kCoreEventClass`, `'aevt'`.
@@ -221,64 +230,11 @@ mod mac {
         }
     }
 
-    /// Point every item of `menu` (and of its submenus) that sends
-    /// `terminate:` to the application (no target, or `app`) at `target`'s
-    /// `kuiQuit:`, and push it to `items`. An item aimed at another object
-    /// is that object's.
-    fn retarget(
-        menu: &NSMenu,
-        app: &AnyObject,
-        target: &QuitTarget,
-        items: &mut Vec<Retained<NSMenuItem>>,
-    ) {
-        for index in 0..menu.numberOfItems() {
-            let Some(item) = menu.itemAtIndex(index) else {
-                continue;
-            };
-            let to_app = item
-                .target()
-                .is_none_or(|aimed| std::ptr::eq(Retained::as_ptr(&aimed), app));
-            if to_app && item.action() == Some(sel!(terminate:)) {
-                // SAFETY: the target implements the action; the item keeps
-                // it unretained, and it is never released.
-                let target: &AnyObject = target;
-                unsafe {
-                    item.setTarget(Some(target));
-                    item.setAction(Some(QuitTarget::menu_action()));
-                }
-                items.push(item.clone());
-            }
-            if let Some(submenu) = item.submenu() {
-                retarget(&submenu, app, target, items);
-            }
-        }
-    }
-
-    /// Put back the items [`retarget`] pointed at `target`: `terminate:` on
-    /// the responder chain. An item whose action or target changed since is
-    /// left.
-    fn restore(items: &[Retained<NSMenuItem>], target: &QuitTarget) {
-        let ours: &AnyObject = target;
-        for item in items {
-            let aimed = item
-                .target()
-                .is_some_and(|aimed| std::ptr::eq(Retained::as_ptr(&aimed), ours));
-            if aimed && item.action() == Some(QuitTarget::menu_action()) {
-                // SAFETY: a nil target sends the action up the responder
-                // chain, to the application, which implements `terminate:`.
-                unsafe {
-                    item.setAction(Some(sel!(terminate:)));
-                    item.setTarget(None);
-                }
-            }
-        }
-    }
-
-    /// The live callback's hold on the menu's Quit items and the quit
-    /// event. Its drop puts the items back, removes the handler and drops
-    /// the callback (once no request is running it).
+    /// The live callback's hold on the quit event. Its drop removes the
+    /// handler and drops the callback (once no request is running it).
     pub(super) struct Installed {
-        pub(super) items: Vec<Retained<NSMenuItem>>,
+        /// The thread it was made on, which also keeps it there.
+        pub(super) main: MainThreadMarker,
     }
 
     impl Installed {
@@ -293,22 +249,14 @@ mod mac {
             }
             // Made as soon as the slot is claimed, so an unwind from here on
             // frees it again.
-            let mut this = Self { items: Vec::new() };
-            let target = QuitTarget::shared();
-            // At most a handful of items (winit's menu has one): one
-            // allocation, at install.
-            let app = NSApplication::sharedApplication(mtm);
-            if let Some(menu) = app.mainMenu() {
-                retarget(&menu, &app, target, &mut this.items);
-            }
-            target.register();
+            let this = Self { main: mtm };
+            QuitTarget::shared().register();
             Some(this)
         }
     }
 
     impl Drop for Installed {
         fn drop(&mut self) {
-            restore(&self.items, QuitTarget::shared());
             QuitTarget::unregister();
             // Taken under the lock and dropped after it.
             let on_quit = ACTIVE.lock().unwrap_or_else(PoisonError::into_inner).take();
