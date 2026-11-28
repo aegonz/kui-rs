@@ -12,6 +12,8 @@
 //!   the task, never a thread.
 //! - [`outbox`]: the UI sends to a task without waiting (a queue, or one
 //!   newest-wins slot).
+//! - [`call`]: a request the UI starts and a task answers, its state a
+//!   [`Remote`] the view reads (K1r).
 //! - [`worker_start`]: the runtime's `on_thread_start`, which runs its
 //!   workers at user-initiated QoS on macOS.
 //!
@@ -20,6 +22,7 @@
 //! A future kui-tokio hands out asserts in debug that it is not polled on a
 //! frame-path thread.
 
+mod call;
 mod qos;
 mod scope;
 mod send;
@@ -27,6 +30,8 @@ mod sync;
 
 pub mod outbox;
 
+pub use call::{Call, Refused, Reply, Request, Serve, Server, call};
+pub use kui_core::remote::{Failure, Remote, ReqId};
 pub use scope::{Cancel, Cancelled, Scope};
 pub use send::{Ready, Sender};
 

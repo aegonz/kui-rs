@@ -1,0 +1,600 @@
+//! Calls (k-design §6's `Remote` and `Call` rows, R3, R8, R13.5), each in a
+//! headless window (`Harness`) whose state owns the remote, the call, the
+//! reply inbox and the scope that serves it, on a real multi-thread runtime.
+//!
+//! - A start is pending in its own frame, and settles on a later one; a
+//!   refresh keeps the last value; `try_start` refuses while pending.
+//! - A search superseded five times shows the last result, with one run in
+//!   flight at a time and never a `Full`.
+//! - `cancel` with a run in flight (and maybe one unread) leaves nothing
+//!   pending, restores the value shown, and drops the run.
+//! - A stale reply marks nothing; an applied one leaves the value it
+//!   displaced in the pooled reply.
+//! - A panicking handler answers `Lost`; a timeout `TimedOut`; a server
+//!   that has gone makes the next start fail `Closed`; a server with no
+//!   timeout needs no time driver.
+//! - B6: removing the state drops every reply payload (no task holds one).
+//! - B1, the wedged runtime: with the runtime's one worker held, 300 frames
+//!   each send and start, every refusal comes back in its own frame, and the
+//!   scope's drop returns at once.
+
+use std::future::Future;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
+
+use kui_app::testing::{Env, Harness};
+use kui_core::cells::Local;
+use kui_core::phase::{Config, StateId, Untracked};
+use kui_tokio::outbox::{self, Rejected};
+use kui_tokio::{Call, Failure, Refused, Remote, Reply, ReqId, Scope, Serve};
+use kui_types::FramePath;
+
+const SOON: Duration = Duration::from_secs(2);
+
+type Found = Remote<String, String>;
+
+kui_core::state! {
+    /// A search box's state: the remote a view reads, its call and the
+    /// scope that serves it.
+    struct Search {
+        found: Local<Found>,
+        call: Untracked<Call<String, String, String>>,
+        tasks: Untracked<Scope>,
+    }
+}
+
+fn workers(n: usize) -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(n)
+        .on_thread_start(kui_tokio::worker_start)
+        .enable_all()
+        .build()
+        .expect("a runtime")
+}
+
+/// A window whose `Search` state serves `handler` on `runtime`.
+fn window<F, Fut>(
+    runtime: &tokio::runtime::Runtime,
+    opts: Serve,
+    handler: F,
+) -> (Harness, StateId<Search>)
+where
+    F: FnMut(String) -> Fut + Send + 'static,
+    Fut: Future<Output = Result<String, String>> + Send + 'static,
+{
+    let mut harness = Harness::with_config(Env::PANEL, Config::default(), ());
+    let st = harness.edit(|lease| {
+        let (call, replies, server) = kui_tokio::call(lease.changes());
+        let mut tasks = Scope::new(runtime.handle());
+        tasks
+            .spawn(move |cancel| server.serve(cancel, opts, handler))
+            .expect("an open scope");
+        let st = lease.insert_state(|cx| Search {
+            found: cx.local(Remote::Idle),
+            call: Untracked::new(call),
+            tasks: Untracked::new(tasks),
+        });
+        lease.own_inbox(replies, st, |s: &mut Search, marks, reply| {
+            reply.apply(&mut s.found, marks);
+        });
+        st
+    });
+    harness.step();
+    (harness, st)
+}
+
+/// An echo, `body!`.
+async fn echo(body: String) -> Result<String, String> {
+    Ok(format!("{body}!"))
+}
+
+fn start(harness: &mut Harness, st: StateId<Search>, body: &str) -> Result<ReqId, Refused> {
+    harness
+        .edit(|lease| {
+            lease.update(st, |s, marks| {
+                s.call.get_mut().start(&mut s.found, marks, body.to_owned())
+            })
+        })
+        .expect("the state")
+}
+
+fn try_start(harness: &mut Harness, st: StateId<Search>, body: &str) -> Result<ReqId, Refused> {
+    harness
+        .edit(|lease| {
+            lease.update(st, |s, marks| {
+                s.call
+                    .get_mut()
+                    .try_start(&mut s.found, marks, body.to_owned())
+            })
+        })
+        .expect("the state")
+}
+
+fn found(harness: &mut Harness, st: StateId<Search>) -> Found {
+    let lease = harness.core_mut().lease();
+    lease
+        .state(st)
+        .expect("the state")
+        .found
+        .get(&lease)
+        .clone()
+}
+
+/// Step the window until its remote is not pending.
+fn settled(harness: &mut Harness, st: StateId<Search>) -> Found {
+    let until = Instant::now() + SOON;
+    loop {
+        harness.step();
+        let now = found(harness, st);
+        if !now.is_pending() {
+            return now;
+        }
+        assert!(Instant::now() < until, "still pending: {now:?}");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn ready(req: u64, value: &str) -> Found {
+    Remote::Ready {
+        req: ReqId::new(req),
+        value: value.to_owned(),
+    }
+}
+
+/// Sends `()` when dropped: a run's future, or a payload, has gone.
+struct Canary(mpsc::Sender<()>);
+
+impl Drop for Canary {
+    fn drop(&mut self) {
+        let _ = self.0.send(());
+    }
+}
+
+#[test]
+fn a_start_is_pending_in_its_frame_and_settles_on_a_later_one() {
+    let runtime = workers(2);
+    let (mut harness, st) = window(&runtime, Serve::default(), echo);
+    assert_eq!(try_start(&mut harness, st, "a"), Ok(ReqId::new(1)));
+    assert_eq!(
+        found(&mut harness, st),
+        Remote::Pending {
+            req: ReqId::new(1),
+            last: None
+        },
+        "pending in the frame that started it"
+    );
+    assert_eq!(settled(&mut harness, st), ready(1, "a!"));
+    // A refresh keeps the value shown until the new one lands.
+    assert_eq!(try_start(&mut harness, st, "b"), Ok(ReqId::new(2)));
+    assert_eq!(
+        found(&mut harness, st).value().map(String::as_str),
+        Some("a!")
+    );
+    assert_eq!(settled(&mut harness, st), ready(2, "b!"));
+}
+
+#[test]
+fn try_start_refuses_while_a_request_is_pending() {
+    let runtime = workers(2);
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let open = Arc::clone(&gate);
+    let (mut harness, st) = window(&runtime, Serve::default(), move |body| {
+        let gate = Arc::clone(&gate);
+        async move {
+            let _permit = gate.acquire().await.expect("an open gate");
+            Ok(format!("{body}!"))
+        }
+    });
+    assert_eq!(try_start(&mut harness, st, "a"), Ok(ReqId::new(1)));
+    assert_eq!(try_start(&mut harness, st, "b"), Err(Refused::Busy));
+    assert_eq!(
+        found(&mut harness, st).pending(),
+        Some(ReqId::new(1)),
+        "a refusal changes nothing"
+    );
+    open.add_permits(1);
+    assert_eq!(settled(&mut harness, st), ready(1, "a!"));
+}
+
+/// A run's guard: counts the runs alive at once, and the most there were.
+struct Live(Arc<(AtomicUsize, AtomicUsize)>);
+
+impl Live {
+    fn enter(counts: &Arc<(AtomicUsize, AtomicUsize)>) -> Self {
+        let now = counts.0.fetch_add(1, Ordering::SeqCst) + 1;
+        counts.1.fetch_max(now, Ordering::SeqCst);
+        Self(Arc::clone(counts))
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.0.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn a_search_superseded_five_times_shows_the_last_result_and_never_fails_full() {
+    let runtime = workers(2);
+    let counts = Arc::new((AtomicUsize::new(0), AtomicUsize::new(0)));
+    let runs = Arc::clone(&counts);
+    let (mut harness, st) = window(&runtime, Serve::default(), move |body| {
+        let runs = Arc::clone(&runs);
+        async move {
+            let _live = Live::enter(&runs);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            Ok(format!("{body}!"))
+        }
+    });
+    for (n, typed) in ["a", "ab", "abc", "abcd", "abcde", "abcdef"]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(start(&mut harness, st, typed), Ok(ReqId::new(n as u64 + 1)));
+        harness.step();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(settled(&mut harness, st), ready(6, "abcdef!"));
+    assert_eq!(
+        counts.1.load(Ordering::SeqCst),
+        1,
+        "one run in flight at a time"
+    );
+}
+
+#[test]
+fn cancel_drops_the_run_in_flight_and_restores_the_value_shown() {
+    let runtime = workers(2);
+    let (started, runs) = mpsc::channel();
+    let (dropped, drops) = mpsc::channel();
+    let (mut harness, st) = window(&runtime, Serve::default(), move |body| {
+        let started = started.clone();
+        let canary = Canary(dropped.clone());
+        async move {
+            if body == "slow" {
+                let _canary = canary;
+                let _ = started.send(());
+                std::future::pending::<()>().await;
+            }
+            Ok(format!("{body}!"))
+        }
+    });
+    assert_eq!(try_start(&mut harness, st, "x"), Ok(ReqId::new(1)));
+    assert_eq!(settled(&mut harness, st), ready(1, "x!"));
+    while drops.try_recv().is_ok() {}
+    assert_eq!(start(&mut harness, st, "slow"), Ok(ReqId::new(2)));
+    runs.recv_timeout(SOON).expect("the slow run started");
+    // One in flight, and a second set beside it (unread, or taken).
+    assert_eq!(start(&mut harness, st, "slow"), Ok(ReqId::new(3)));
+    harness.edit(|lease| {
+        lease.update(st, |s, marks| s.call.get_mut().cancel(&mut s.found, marks));
+    });
+    assert_eq!(
+        found(&mut harness, st),
+        ready(3, "x!"),
+        "nothing pending, the value shown kept"
+    );
+    drops
+        .recv_timeout(SOON)
+        .expect("the run in flight was dropped");
+    for _ in 0..20 {
+        harness.step();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(
+        found(&mut harness, st),
+        ready(3, "x!"),
+        "no late reply landed"
+    );
+    // The server serves on.
+    assert_eq!(try_start(&mut harness, st, "y"), Ok(ReqId::new(4)));
+    assert_eq!(settled(&mut harness, st), ready(4, "y!"));
+}
+
+kui_core::state! {
+    /// A remote alone, for the reply's apply.
+    struct Only { found: Local<Found> }
+}
+
+#[test]
+fn a_stale_reply_marks_nothing_and_an_applied_one_keeps_what_it_displaced() {
+    let mut harness = Harness::with_config(Env::PANEL, Config::default(), ());
+    let st = harness.edit(|lease| {
+        lease.insert_state(|cx| Only {
+            found: cx.local(ready(1, "old")),
+        })
+    });
+    let revision = |harness: &mut Harness| {
+        let lease = harness.core_mut().lease();
+        lease.state(st).expect("the state").found.revision(&lease)
+    };
+    harness.edit(|lease| {
+        lease.update(st, |s, marks| {
+            s.found.edit(marks, |r| r.begin(ReqId::new(2)))
+        });
+    });
+    let before = revision(&mut harness);
+    let mut stale = Reply {
+        req: ReqId::new(1),
+        result: Some(Ok("late".to_owned())),
+    };
+    let applied =
+        harness.edit(|lease| lease.update(st, |s, marks| stale.apply(&mut s.found, marks)));
+    assert_eq!(applied, Some(false));
+    assert_eq!(
+        revision(&mut harness),
+        before,
+        "a stale reply marks nothing"
+    );
+    assert_eq!(
+        stale.result,
+        Some(Ok("late".to_owned())),
+        "and keeps its result"
+    );
+    let mut fresh = Reply {
+        req: ReqId::new(2),
+        result: Some(Ok("new".to_owned())),
+    };
+    let applied =
+        harness.edit(|lease| lease.update(st, |s, marks| fresh.apply(&mut s.found, marks)));
+    assert_eq!(applied, Some(true));
+    assert_eq!(revision(&mut harness), before.wrapping_add(1));
+    assert_eq!(
+        fresh.result,
+        Some(Ok("old".to_owned())),
+        "the displaced value stays in the pooled reply"
+    );
+    let lease = harness.core_mut().lease();
+    assert_eq!(
+        lease.state(st).expect("the state").found.get(&lease),
+        &ready(2, "new")
+    );
+}
+
+#[test]
+fn a_panicking_handler_answers_lost_and_the_next_start_fails_closed() {
+    let runtime = workers(2);
+    let (mut harness, st) = window(&runtime, Serve::default(), |body: String| async move {
+        assert!(body != "panic", "the handler panics, as asked");
+        Ok(body)
+    });
+    assert_eq!(try_start(&mut harness, st, "panic"), Ok(ReqId::new(1)));
+    let lost = settled(&mut harness, st);
+    assert_eq!(lost.error(), Some(&Failure::Lost), "{lost:?}");
+    assert_eq!(try_start(&mut harness, st, "b"), Err(Refused::Closed));
+    assert_eq!(found(&mut harness, st).error(), Some(&Failure::Closed));
+}
+
+#[test]
+fn no_answer_within_the_timeout_fails_timed_out_and_the_server_serves_on() {
+    let runtime = workers(2);
+    let opts = Serve::default().timeout(Duration::from_millis(50));
+    let (mut harness, st) = window(&runtime, opts, |body: String| async move {
+        if body == "never" {
+            std::future::pending::<()>().await;
+        }
+        Ok(format!("{body}!"))
+    });
+    assert_eq!(try_start(&mut harness, st, "never"), Ok(ReqId::new(1)));
+    assert_eq!(settled(&mut harness, st).error(), Some(&Failure::TimedOut));
+    assert_eq!(try_start(&mut harness, st, "b"), Ok(ReqId::new(2)));
+    assert_eq!(settled(&mut harness, st), ready(2, "b!"));
+}
+
+/// F11: a server with no timeout runs on a runtime with no time driver.
+#[test]
+fn a_server_with_no_timeout_needs_no_time_driver() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .build()
+        .expect("a runtime with no driver");
+    let (mut harness, st) = window(&runtime, Serve::default(), echo);
+    assert_eq!(try_start(&mut harness, st, "a"), Ok(ReqId::new(1)));
+    assert_eq!(settled(&mut harness, st), ready(1, "a!"));
+}
+
+#[test]
+fn a_server_that_has_gone_fails_the_next_start_closed() {
+    let runtime = workers(2);
+    let (mut harness, st) = window(&runtime, Serve::default(), echo);
+    assert_eq!(try_start(&mut harness, st, "a"), Ok(ReqId::new(1)));
+    assert_eq!(settled(&mut harness, st), ready(1, "a!"));
+    harness.edit(|lease| {
+        lease.update(st, |s, _| s.tasks.get_mut().cancel());
+    });
+    let until = Instant::now() + SOON;
+    while harness.edit(|lease| {
+        let s = lease.state(st).expect("the state");
+        s.tasks.get(lease).live()
+    }) > 0
+    {
+        assert!(Instant::now() < until, "the server's task lived on");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(try_start(&mut harness, st, "b"), Err(Refused::Closed));
+    assert_eq!(
+        found(&mut harness, st),
+        Remote::Failed {
+            req: ReqId::new(2),
+            error: Failure::Closed,
+            last: Some("a!".to_owned())
+        }
+    );
+}
+
+/// A reply payload that counts its drops.
+struct Counted {
+    _canary: Canary,
+}
+
+kui_core::state! {
+    /// A remote whose values count their drops.
+    struct Counting {
+        got: Local<Remote<Counted, ()>>,
+        call: Untracked<Call<u32, Counted, ()>>,
+        tasks: Untracked<Scope>,
+    }
+}
+
+/// B6: after `remove_state`, every reply payload made has dropped: the
+/// remote's, the pooled replies', and the server's spare, so no task holds
+/// a reply or an inbox end.
+#[test]
+fn removing_the_state_drops_every_reply_payload() {
+    let runtime = workers(2);
+    let made = Arc::new(AtomicUsize::new(0));
+    let (dropped, drops) = mpsc::channel();
+    let mut harness = Harness::with_config(Env::PANEL, Config::default(), ());
+    let st = harness.edit(|lease| {
+        let (call, replies, server) = kui_tokio::call(lease.changes());
+        let mut tasks = Scope::new(runtime.handle());
+        let made = Arc::clone(&made);
+        tasks
+            .spawn(move |cancel| {
+                server.serve(cancel, Serve::default(), move |n: u32| {
+                    made.fetch_add(1, Ordering::SeqCst);
+                    let value = Counted {
+                        _canary: Canary(dropped.clone()),
+                    };
+                    async move {
+                        if n == 0 {
+                            std::future::pending::<()>().await;
+                        }
+                        Ok(value)
+                    }
+                })
+            })
+            .expect("an open scope");
+        let st = lease.insert_state(|cx| Counting {
+            got: cx.local(Remote::Idle),
+            call: Untracked::new(call),
+            tasks: Untracked::new(tasks),
+        });
+        lease.own_inbox(replies, st, |s: &mut Counting, marks, reply| {
+            reply.apply(&mut s.got, marks);
+        });
+        st
+    });
+    let pending = |harness: &mut Harness| {
+        let lease = harness.core_mut().lease();
+        lease
+            .state(st)
+            .expect("the state")
+            .got
+            .get(&lease)
+            .is_pending()
+    };
+    // Five answered (each displacing the last), then one in flight.
+    for n in 1..=6_u32 {
+        let body = if n == 6 { 0 } else { n };
+        harness.edit(|lease| {
+            lease.update(st, |s, marks| {
+                s.call
+                    .get_mut()
+                    .try_start(&mut s.got, marks, body)
+                    .expect("sent");
+            });
+        });
+        let until = Instant::now() + SOON;
+        while n < 6 && pending(&mut harness) {
+            assert!(Instant::now() < until, "request {n} still pending");
+            harness.step();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    let until = Instant::now() + SOON;
+    while made.load(Ordering::SeqCst) < 6 {
+        assert!(Instant::now() < until, "the last run never started");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    harness.edit(|lease| assert!(lease.remove_state(st)));
+    for n in 0..6 {
+        drops
+            .recv_timeout(SOON)
+            .unwrap_or_else(|_| panic!("only {n} of 6 payloads dropped"));
+    }
+}
+
+kui_core::state! {
+    /// The wedged runtime's state: an order queue and a call beside it.
+    struct Wedged {
+        found: Local<Found>,
+        orders: Untracked<outbox::Queue<u32>>,
+        call: Untracked<Call<String, String, String>>,
+        tasks: Untracked<Scope>,
+    }
+}
+
+/// B1 (R8): the runtime's one worker is held, so no task runs. 300 frames
+/// on a thread marked `Ui`, each sending an order and starting a call: the
+/// first four orders land and the rest are refused `Full`, the first start
+/// is pending and the rest are refused `Busy`, each in its own frame; every
+/// step returns, and removing the state returns at once.
+#[test]
+fn a_wedged_runtime_never_stalls_the_ui() {
+    let runtime = workers(1);
+    let (release, gate) = mpsc::channel::<()>();
+    let (started, worker_started) = mpsc::channel();
+    runtime.spawn(async move {
+        let _ = started.send(());
+        let _ = gate.recv();
+    });
+    worker_started
+        .recv_timeout(SOON)
+        .expect("the worker is held");
+    let mut harness = Harness::with_config(Env::PANEL, Config::default(), ());
+    let st = harness.edit(|lease| {
+        let (call, replies, server) = kui_tokio::call(lease.changes());
+        let (orders, mut orders_rx) = outbox::queue::<u32>(4);
+        let mut tasks = Scope::new(runtime.handle());
+        tasks
+            .spawn(move |cancel| server.serve(cancel, Serve::default(), echo))
+            .expect("an open scope");
+        tasks
+            .spawn(move |_| async move { while orders_rx.recv().await.is_some() {} })
+            .expect("an open scope");
+        let st = lease.insert_state(|cx| Wedged {
+            found: cx.local(Remote::Idle),
+            orders: Untracked::new(orders),
+            call: Untracked::new(call),
+            tasks: Untracked::new(tasks),
+        });
+        lease.own_inbox(replies, st, |s: &mut Wedged, marks, reply| {
+            reply.apply(&mut s.found, marks);
+        });
+        st
+    });
+    let ui = FramePath::Ui.enter();
+    for frame in 0..300_u32 {
+        let (sent, started) = harness
+            .edit(|lease| {
+                lease.update(st, |s, marks| {
+                    let sent = s.orders.get_mut().try_send(frame);
+                    let started = s.call.get_mut().try_start(&mut s.found, marks, "q".into());
+                    (sent, started)
+                })
+            })
+            .expect("the state");
+        if frame < 4 {
+            assert_eq!(sent, Ok(()), "frame {frame}");
+        } else {
+            assert_eq!(sent, Err(Rejected::Full(frame)), "frame {frame}");
+        }
+        if frame == 0 {
+            assert_eq!(started, Ok(ReqId::new(1)));
+        } else {
+            assert_eq!(started, Err(Refused::Busy), "frame {frame}");
+        }
+        harness.step();
+    }
+    let removed = Instant::now();
+    harness.edit(|lease| assert!(lease.remove_state(st)));
+    assert!(
+        removed.elapsed() < Duration::from_millis(100),
+        "removing the state waited: {:?}",
+        removed.elapsed()
+    );
+    drop(ui);
+    let _ = release.send(());
+}
