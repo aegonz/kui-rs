@@ -1367,7 +1367,7 @@ fn a_repaint_with_the_clip_unchanged_runs_no_props() {
 }
 
 /// A warm resize of 64 frames allocates nothing, whether it keeps their
-/// tier or crosses it. The warm-up includes a resize each way: kui-core's
+/// tier or crosses it, down or up. The warm-up includes a resize each way: kui-core's
 /// Paint keeps room for 16 Props asks and grows its list on the first
 /// resize of more frames than that, once (F-519).
 #[test]
@@ -1383,7 +1383,7 @@ fn a_warm_resize_of_64_frames_allocates_nothing() {
         window.viewport(width, 800, 1.0);
         window.frame();
     }
-    for (width, crosses) in [(1_360, false), (1_000, true)] {
+    for (width, crosses) in [(1_360, false), (1_000, true), (1_300, true)] {
         clear(&MEASURED);
         clear(&VIEWED);
         window.viewport(width, 800, 1.0);
@@ -1392,5 +1392,5 @@ fn a_warm_resize_of_64_frames_allocates_nothing() {
         assert_eq!(allocs, 0, "a warm resize to {width} allocates nothing");
     }
     let tier = window.body(window.tile(64)).tier();
-    assert_eq!(tier, Some(Tier(0)), "crossed");
+    assert_eq!(tier, Some(Tier(1)), "crossed down and back up");
 }
