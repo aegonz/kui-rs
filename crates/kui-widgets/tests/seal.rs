@@ -26,7 +26,7 @@ use kui_core::phase::{
 use kui_core::state;
 use kui_core::visits::Visits;
 use kui_records::{DeltaCapacity, FrameDelta, KindId, PaletteEntry, QuadRec};
-use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextStyle};
+use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextOverflow, TextStyle};
 use kui_widgets::feel::Corners;
 use kui_widgets::feel::{
     Feel, Fill, Finish, Layer, Layout, Part, Recipe, ScrollMetrics, StateLook,
@@ -54,7 +54,12 @@ fn font_library() -> Arc<FontLibrary> {
 
 fn text_cfg() -> (Config, StyleId) {
     let mut declared = DeclaredStyles::new();
-    let style = declared.declare(&TextStyle::default().font_size(14.0).max_lines(1));
+    let style = declared.declare(
+        &TextStyle::default()
+            .font_size(14.0)
+            .max_lines(1)
+            .overflow(TextOverflow::Visible),
+    );
     let cfg = Config {
         nodes: 256,
         rows: 64,

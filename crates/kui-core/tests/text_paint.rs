@@ -47,12 +47,14 @@ fn declared_styles() -> (DeclaredStyles, Vec<StyleId>) {
     let mut declared = DeclaredStyles::new();
     let ids = [
         base,
-        base.max_lines(1),
+        base.max_lines(1).overflow(TextOverflow::Visible),
         base.single_line().overflow(TextOverflow::Ellipsis),
-        base.max_lines(1).shaping(TextShaping::Numeric),
+        base.max_lines(1)
+            .overflow(TextOverflow::Visible)
+            .shaping(TextShaping::Numeric),
         base.italic(),
         base.line_height(0.8),
-        base.max_lines(2).overflow(TextOverflow::Clip),
+        base.max_lines(2).overflow(TextOverflow::Visible),
     ]
     .iter()
     .map(|style| declared.declare(style))

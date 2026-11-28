@@ -44,8 +44,9 @@ pub const INITIAL_SUBMITTED: &str = "No submissions yet";
 pub struct AppStyles {
     /// Section and screen heading (18 pt bold, single line).
     pub heading: StyleId,
-    /// Primary control, list row, and text-field body style (14 pt, single
-    /// line, non-ellipsized so [`TextField`] clips horizontally cleanly).
+    /// Primary control, list row, and text-field body style (14 pt, one
+    /// line that is never cut, [`TextOverflow::Visible`], as a
+    /// [`TextField`] needs: it scrolls its line).
     pub body: StyleId,
     /// Prominent live counter readout (16 pt bold, single line).
     pub value: StyleId,
@@ -67,7 +68,10 @@ impl AppStyles {
     pub fn styles() -> [TextStyle; 4] {
         [
             TextStyle::default().font_size(18.0).bold().max_lines(1),
-            TextStyle::default().font_size(14.0).max_lines(1),
+            TextStyle::default()
+                .font_size(14.0)
+                .max_lines(1)
+                .overflow(TextOverflow::Visible),
             TextStyle::default().font_size(16.0).bold().max_lines(1),
             TextStyle::default().font_size(12.0).max_lines(1),
         ]

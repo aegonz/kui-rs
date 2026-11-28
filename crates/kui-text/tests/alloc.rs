@@ -363,7 +363,7 @@ fn miss_costs() {
                 .shape(&texts[0], id, width, 1.0)
                 .expect("a known id")
                 .size();
-            let uncut = style.overflow(TextOverflow::Clip);
+            let uncut = style.overflow(TextOverflow::Visible);
             let whole = engine.shape_style(&texts[0], &uncut, width, 1.0).size();
             assert_eq!(size != whole, cut, "{name}: cut as the kind says");
             let line = engine.shape_style("A", &plain, None, 1.0).height();
@@ -446,7 +446,7 @@ fn a_miss_reuses_the_engines_buffer() {
         allocated
     };
     let fitting = misses_style(1, &label, Some(400));
-    let unlabelled = misses_style(2, &label.overflow(TextOverflow::Clip), Some(400));
+    let unlabelled = misses_style(2, &label.overflow(TextOverflow::Visible), Some(400));
     assert!(fitting > 0, "anchor: the counter sees the misses");
     assert_eq!(fitting, unlabelled, "a fitting label shapes once");
     let plain = misses_style(3, &TextStyle::default(), None);

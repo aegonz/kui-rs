@@ -31,7 +31,7 @@ use kui_oracle::OracleTolerance;
 use kui_records::{DeltaCapacity, FrameDelta, PaletteEntry};
 use kui_render::{DeviceOptions, DeviceShared, RetainedTarget, WindowConfig, WindowRenderer};
 use kui_text::testing::plex_sans;
-use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextStyle};
+use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextOverflow, TextStyle};
 use kui_theme_rubber::{DARK_TITANIUM, THEME};
 use kui_types::Color;
 use kui_widgets::{
@@ -510,7 +510,12 @@ fn verify_full_scene_at_scale(scale: f32) {
     let lib = fonts();
     let mut declared = DeclaredStyles::new();
     let heading = declared.declare(&TextStyle::default().font_size(18.0).bold().max_lines(1));
-    let body = declared.declare(&TextStyle::default().font_size(14.0).max_lines(1));
+    let body = declared.declare(
+        &TextStyle::default()
+            .font_size(14.0)
+            .max_lines(1)
+            .overflow(TextOverflow::Visible),
+    );
     let value = declared.declare(&TextStyle::default().font_size(16.0).bold().max_lines(1));
     let caption = declared.declare(&TextStyle::default().font_size(12.0).max_lines(1));
     let cfg = Config::default().with_text(TextConfig::new(Arc::clone(&lib), declared));

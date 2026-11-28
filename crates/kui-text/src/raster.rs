@@ -675,7 +675,7 @@ mod tests {
         let capped = TextStyle::default()
             .font_size(16.0)
             .max_lines(2)
-            .overflow(TextOverflow::Clip);
+            .overflow(TextOverflow::Visible);
         let shaped = engine.shape_style(text, &capped, Some(40), 1.0).clone();
         assert!(
             shaped.glyph_runs().len() > 2,

@@ -31,7 +31,7 @@ fn library() -> Arc<FontLibrary> {
 
 /// The declared styles, by index.
 const WRAP: usize = 0;
-/// One line, clipped.
+/// One line, never cut (`Visible`).
 const LINE: usize = 1;
 const CUT: usize = 2;
 const BIG: usize = 3;
@@ -45,12 +45,14 @@ fn declared() -> (DeclaredStyles, Vec<StyleId>) {
     let mut declared = DeclaredStyles::new();
     let ids = [
         base,
-        base.max_lines(1),
+        base.max_lines(1).overflow(TextOverflow::Visible),
         base.single_line().overflow(TextOverflow::Ellipsis),
         TextStyle::default().font_size(21.0),
         base.letter_spacing(-0.6),
-        base.max_lines(2),
-        base.letter_spacing(-0.6).max_lines(2),
+        base.max_lines(2).overflow(TextOverflow::Visible),
+        base.letter_spacing(-0.6)
+            .max_lines(2)
+            .overflow(TextOverflow::Visible),
     ]
     .iter()
     .map(|style| declared.declare(style))
@@ -294,7 +296,7 @@ const LONG: &str = "Fast prices drawn in a few short lines";
 /// style, at fractional scales, with a min width that makes the rect
 /// wider than the text but narrower than its limit, and with lines hidden
 /// or right to left: paint asks at Measure's pixels, not the rect's.
-/// Single-line clip text ignores its width: that case is a control.
+/// Single-line `Visible` text ignores its width: that case is a control.
 #[test]
 fn measure_then_paint_shapes_a_new_string_once() {
     let cases: [(&str, usize, f32, f32); 8] = [

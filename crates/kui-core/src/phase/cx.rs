@@ -1022,7 +1022,9 @@ impl MeasureCx<'_> {
     /// Paint shapes at the same pixels
     /// ([`PaintCx::text_width_px`]), so the shape Measure made is the one it
     /// draws. The style decides what the width does: wrapping text breaks
-    /// at it, ellipsis text is cut to it, other single-line text ignores
+    /// at it, a single line is cut to it and ends in an ellipsis (the
+    /// default overflow), and a single line in
+    /// [`TextOverflow::Visible`](kui_text::TextOverflow::Visible) ignores
     /// it.
     ///
     /// Empty text is one line high with the style's baseline, so a label
