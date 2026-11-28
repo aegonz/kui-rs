@@ -89,19 +89,23 @@
 //! flags for it, the focus's own and whether the last input that tells
 //! was a key press, set as each input is dispatched.
 //!
-//! **Keys.** A key goes to the focused node, then up its ancestors to
-//! each node with [`NodeFlags::KEYS`], until one handles it. With no
-//! focus, it goes to the last root with `KEYS`, so a tooltip root does not
-//! silence the main root's keys and a modal root takes them by carrying
-//! it. An unhandled Tab, or Shift-Tab, moves the focus to the next, or
-//! previous, `FOCUSABLE` node in tree order within the focused node's
-//! root, passing a node laid out at zero size (a node mounted since the
-//! last frame, not laid out yet, is a stop; only the node's own size
-//! counts, not its ancestors'), wrapping once (with no focus: the first,
-//! or last, in the last root with `KEYS`, or else in the window's first
-//! root). So a modal root
-//! keeps the focus that is in it. That is O(the root's nodes), on that
-//! key's frame only.
+//! **Keys** take the key route, as any event that goes their way will. A
+//! key goes first to the captor, when it has [`NodeFlags::KEYS`], so Esc
+//! mid-drag reaches the drag's captor wherever the focus is; a captor
+//! passes on what it does not handle (a body's default). Unless the captor
+//! handled it, it goes on to the focused node, then up its ancestors to
+//! each node with `KEYS`, until one handles it, passing the captor over: a
+//! node hears a key once. With no focus, it goes to the last root with
+//! `KEYS` (unless that is the captor), so a tooltip root does not silence
+//! the main root's keys and a modal root takes them by carrying it. A key's
+//! handler neither takes nor gives back the pointer. An unhandled Tab, or
+//! Shift-Tab, moves the focus to the next, or previous, `FOCUSABLE` node in
+//! tree order within the focused node's root, passing a node laid out at
+//! zero size (a node mounted since the last frame, not laid out yet, is a
+//! stop; only the node's own size counts, not its ancestors'), wrapping
+//! once (with no focus: the first, or last, in the last root with `KEYS`,
+//! or else in the window's first root). So a modal root keeps the focus
+//! that is in it. That is O(the root's nodes), on that key's frame only.
 //!
 //! **Gestures.** They follow the first button of a press, on its target,
 //! by the OS's stamps, and bubble up the target's `POINTER` ancestors as
@@ -196,15 +200,18 @@
 //! **Cost.** A frame with no input and no deadline due dispatches nothing.
 //! Input with no press and no focus asked passes over the deadline and the
 //! focus checks. The cursor costs a call per `CURSOR` node asked, at most
-//! the chain's depth, per dispatch and per re-test, and once more per
-//! frame that rebound any `CURSOR` node to unequal props, hovered or not
-//! (a rebind costs a flags read until one sets the flag); with no captor
-//! and no `CURSOR` node on the chain, none. A key or button press stores
-//! one flag for the ring's advice, and a key's press or release scans the
-//! keys held, at most 8, kept inline. Nothing here allocates once the
-//! chain, the scan's path, the focus and gesture paths and the index's
-//! stack have held as many entries as they hold now; the chain and the
-//! paths hold 64 from the start, and the stack 256.
+//! the chain's depth, per dispatch and per re-test, and once more per frame
+//! that rebound any `CURSOR` node to unequal props, hovered or not (a
+//! rebind costs a flags read until one sets the flag); with no captor and
+//! no `CURSOR` node on the chain, none. A key or button press stores one
+//! flag for the ring's advice, and a key's press or release scans the keys
+//! held, at most 8, kept inline. A key reads the captor's flags when there
+//! is one, and with a `KEYS` captor walks its ancestors once for its
+//! origin; each hop of the focus path compares its node with the captor.
+//! Nothing here allocates once the chain, the scan's path, the focus and
+//! gesture paths and the index's stack have held as many entries as they
+//! hold now; the chain and the paths hold 64 from the start, and the stack
+//! 256.
 
 use std::any::Any;
 use std::time::{Duration, Instant};
@@ -713,7 +720,9 @@ impl<'a> EventCx<'a> {
     /// Take the pointer: its moves and ups come to this node, in its own
     /// coordinates, until the last button is up, [`Self::release`], or the
     /// node unmounts. Only the handler of a down, a drag's start or a long
-    /// press takes it; elsewhere it does nothing.
+    /// press takes it; elsewhere it does nothing. A node with
+    /// [`NodeFlags::KEYS`] hears each key first while it holds it, before
+    /// the focus (so a drag can take Esc).
     ///
     /// Taking it ends a phased scroll in progress, this node's own too:
     /// the node that scroll reached hears a zero-delta
@@ -732,7 +741,7 @@ impl<'a> EventCx<'a> {
 
     /// Give the pointer back, when this node holds it: in a handler for a
     /// move, a button or a wheel the captor gets. A gesture's handler
-    /// (a drag's start, a long press, a click) cannot.
+    /// (a drag's start, a long press, a click) cannot, nor a key's.
     pub const fn release(&mut self) {
         self.ask = Ask::Release;
     }
@@ -2114,10 +2123,8 @@ impl Phases {
         self.input.hover.clear();
     }
 
-    /// A key: to the focused node, then up its ancestors with `KEYS` until
-    /// one handles it; with no focus, to the last root with `KEYS`.
-    /// Returns the node that handled it. A press other than a modifier's
-    /// is keyboard use.
+    /// A key, along the key route ([`Self::key_route`]); returns the node
+    /// that handled it. A press other than a modifier's is keyboard use.
     fn key(&mut self, event: &Event<'_>, stamp: Stamp, now: Instant) -> Option<NodeId> {
         if let Event::Key {
             key, pressed: true, ..
@@ -2126,11 +2133,33 @@ impl Phases {
         {
             self.input.key_modality = true;
         }
+        self.key_route(event, stamp, now)
+    }
+
+    /// The key route, which a key takes and any event that goes the keys'
+    /// way (a menu's command, once it is an input): first to the captor
+    /// when it has `KEYS`; unless it handled the event, to the focused
+    /// node, then up its ancestors with `KEYS` until one handles it,
+    /// passing the captor; with no focus, to the last root with `KEYS`
+    /// unless that is the captor. A captor that does not handle the event
+    /// (a body's default) passes it on. Returns the node that handled it.
+    fn key_route(&mut self, event: &Event<'_>, stamp: Stamp, now: Instant) -> Option<NodeId> {
+        let captor =
+            (self.input.captor).filter(|&node| has(&self.tree.table, node, NodeFlags::KEYS));
+        if let Some(node) = captor {
+            let hop = Hop {
+                node,
+                origin: self.origin_of(node),
+            };
+            if self.deliver(hop, event, stamp, now, false).0 == Handled::Yes {
+                return Some(node);
+            }
+        }
         if let Some(focus) = self.input.focus {
             self.fill_focus_path(focus);
             self.input.path.clone_from(&self.input.focus_path);
-            self.along(NodeFlags::KEYS, event, stamp, now, false).by
-        } else if let Some(node) = self.key_root() {
+            self.keys_along(captor, event, stamp, now)
+        } else if let Some(node) = self.key_root().filter(|&node| Some(node) != captor) {
             let hop = Hop {
                 node,
                 origin: Point::ZERO,
@@ -2140,6 +2169,31 @@ impl Phases {
         } else {
             None
         }
+    }
+
+    /// An event on the key route along the focus path: to its first node,
+    /// then to each later one with `KEYS`, until one handles it, passing
+    /// `heard` (the captor, which heard it first). Returns the node that
+    /// handled it.
+    fn keys_along(
+        &mut self,
+        heard: Option<NodeId>,
+        event: &Event<'_>,
+        stamp: Stamp,
+        now: Instant,
+    ) -> Option<NodeId> {
+        for i in 0..self.input.path.len() {
+            let hop = self.input.path[i];
+            if Some(hop.node) == heard
+                || (i > 0 && !has(&self.tree.table, hop.node, NodeFlags::KEYS))
+            {
+                continue;
+            }
+            if self.deliver(hop, event, stamp, now, false).0 == Handled::Yes {
+                return Some(hop.node);
+            }
+        }
+        None
     }
 
     /// How many keys are held, and the room their list has (inline, so

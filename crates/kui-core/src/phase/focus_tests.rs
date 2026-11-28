@@ -1,7 +1,7 @@
 //! Focus and keys: a down's focus, the focus events' order, keys up the
-//! focus path and past a tooltip root, Tab's one lap within a root, the
-//! fallback when the focused node unmounts, a handler's
-//! [`EventCx::focus`], and the cause each `FocusGained` names.
+//! focus path and past a tooltip root, a `KEYS` captor's keys first, Tab's
+//! one lap within a root, the fallback when the focused node unmounts, a
+//! handler's [`EventCx::focus`], and the cause each `FocusGained` names.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -449,6 +449,233 @@ fn the_blur_cancels_each_node_holding_a_key() {
         }
         assert!(w.send(&rest).is_empty(), "pointer: {pointer}");
     }
+}
+
+/// A grip under the root at `[200, 200, 50, 50]` that captures the
+/// pointer at a drag's start and handles only Esc, with `KEYS` when
+/// `keys`, beside a field at the window's corner. Returns both.
+fn grip_and_field(w: &mut Win, keys: bool) -> (NodeId, NodeId) {
+    let root = w.root();
+    let field = w.add(root, "field", [0.0, 0.0, 100.0, 30.0], field());
+    let flags = if keys { KEYS | POINTER } else { POINTER };
+    let grip = w.add(root, "grip", [200.0, 200.0, 50.0, 50.0], how(flags, false));
+    let mut lease = w.phases.lease();
+    let pad = lease.body_mut::<Pad>(grip).unwrap();
+    pad.drags = true;
+    pad.only = "key Named(Escape)";
+    (grip, field)
+}
+
+/// A node with `KEYS` that holds the pointer's capture hears a key before
+/// the focus, wherever the focus is: Esc mid-drag reaches the grip that
+/// captured the drag, at its origin, and stops there when the grip handles
+/// it, so the field that has the focus hears nothing; a key the grip
+/// passes goes on to the focus. Once the capture ends, keys go to the
+/// focus first again. Control: a captor without `KEYS` hears no key.
+#[test]
+fn a_keys_captor_hears_a_key_before_the_focus() {
+    let esc = Key::Named(NamedKey::Escape);
+    let a = Key::Character('a');
+    for keys in [true, false] {
+        let mut w = Win::new();
+        let (grip, field) = grip_and_field(&mut w, keys);
+        w.frame();
+        click(&mut w, 10.0, 10.0);
+        w.send(&[down(210.0, 210.0), mv(230.0, 210.0)]);
+        assert_eq!(
+            (w.phases.focused(), w.phases.captor()),
+            (Some(field), Some(grip)),
+            "keys: {keys}"
+        );
+        let (esc_log, a_log) = (
+            press(&mut w, esc, Modifiers::NONE),
+            press(&mut w, a, Modifiers::NONE),
+        );
+        if keys {
+            assert_eq!(esc_log, [r#"grip key Named(Escape) "" @200 200"#]);
+            assert_eq!(
+                a_log,
+                [
+                    r#"grip key Character('a') "a" @200 200"#,
+                    r#"field key Character('a') "a" @0 0"#
+                ]
+            );
+        } else {
+            assert_eq!(esc_log, [r#"field key Named(Escape) "" @0 0"#]);
+            assert_eq!(a_log, [r#"field key Character('a') "a" @0 0"#]);
+        }
+        w.send(&[up(230.0, 210.0)]);
+        assert_eq!(w.phases.captor(), None, "keys: {keys}");
+        assert_eq!(
+            press(&mut w, esc, Modifiers::NONE),
+            [r#"field key Named(Escape) "" @0 0"#],
+            "keys: {keys}"
+        );
+    }
+}
+
+/// A `KEYS` captor on the focus path hears a key first and once: a panel
+/// that captured the press on a focused field in it hears the key before
+/// the field, and the key goes on up past the panel to the root; after the
+/// up, the field hears it first again. A captor that is the focus hears it
+/// once, then its `KEYS` ancestors.
+#[test]
+fn a_keys_captor_on_the_focus_path_hears_a_key_once() {
+    let mut w = Win::new();
+    let root = w.root();
+    w.phases.lease().set_flags(root, KEYS).unwrap();
+    let panel = w.add(
+        root,
+        "panel",
+        [100.0, 100.0, 500.0, 500.0],
+        As {
+            flags: KEYS | POINTER,
+            captures: true,
+            ..PLAIN
+        },
+    );
+    let field = w.add(panel, "field", [20.0, 20.0, 100.0, 30.0], field());
+    let knob = w.add(
+        panel,
+        "knob",
+        [200.0, 20.0, 50.0, 50.0],
+        how(FOCUSABLE | KEYS | POINTER, false),
+    );
+    {
+        let mut lease = w.phases.lease();
+        let pad = lease.body_mut::<Pad>(knob).unwrap();
+        pad.captures_on = "down";
+        pad.only = "down";
+    }
+    w.frame();
+    let a = Key::Character('a');
+    let line = |name: &str, at: &str| format!(r#"{name} key Character('a') "a" @{at}"#);
+    w.send(&[down(130.0, 130.0)]);
+    assert_eq!(
+        (w.phases.focused(), w.phases.captor()),
+        (Some(field), Some(panel))
+    );
+    assert_eq!(
+        press(&mut w, a, Modifiers::NONE),
+        [
+            line("panel", "100 100"),
+            line("field", "120 120"),
+            line("root", "0 0")
+        ]
+    );
+    w.send(&[up(130.0, 130.0)]);
+    assert_eq!(
+        press(&mut w, a, Modifiers::NONE),
+        [
+            line("field", "120 120"),
+            line("panel", "100 100"),
+            line("root", "0 0")
+        ]
+    );
+    w.send(&[down(310.0, 130.0)]);
+    assert_eq!(
+        (w.phases.focused(), w.phases.captor()),
+        (Some(knob), Some(knob))
+    );
+    assert_eq!(
+        press(&mut w, a, Modifiers::NONE),
+        [
+            line("knob", "300 120"),
+            line("panel", "100 100"),
+            line("root", "0 0")
+        ]
+    );
+}
+
+/// With no focus, a `KEYS` captor hears a key before the last root with
+/// `KEYS`, and once when it is that root; with no captor, the root hears
+/// it as before.
+#[test]
+fn with_no_focus_a_keys_captor_hears_a_key_before_the_key_root() {
+    let mut w = Win::new();
+    let root = w.root();
+    w.phases.lease().set_flags(root, KEYS | POINTER).unwrap();
+    w.phases.lease().body_mut::<Pad>(root).unwrap().captures_on = "down";
+    let grip = w.add(
+        root,
+        "grip",
+        [50.0, 50.0, 100.0, 100.0],
+        how(KEYS | POINTER, false),
+    );
+    {
+        let mut lease = w.phases.lease();
+        let pad = lease.body_mut::<Pad>(grip).unwrap();
+        pad.captures_on = "down";
+        pad.only = "down";
+    }
+    w.add(root, "plain", [500.0, 500.0, 100.0, 100.0], TAKES);
+    w.frame();
+    let a = Key::Character('a');
+    let line = |name: &str, at: &str| format!(r#"{name} key Character('a') "a" @{at}"#);
+    w.send(&[down(60.0, 60.0)]);
+    assert_eq!((w.phases.focused(), w.phases.captor()), (None, Some(grip)));
+    assert_eq!(
+        press(&mut w, a, Modifiers::NONE),
+        [line("grip", "50 50"), line("root", "0 0")]
+    );
+    w.send(&[up(60.0, 60.0), down(510.0, 510.0)]);
+    assert_eq!(w.phases.captor(), Some(root));
+    assert_eq!(press(&mut w, a, Modifiers::NONE), [line("root", "0 0")]);
+    w.send(&[up(510.0, 510.0)]);
+    assert_eq!(w.phases.captor(), None);
+    assert_eq!(press(&mut w, a, Modifiers::NONE), [line("root", "0 0")]);
+}
+
+/// A captor's key handler does not give the pointer back: a grip that
+/// asks to on Esc still holds it after, and the next move comes to it.
+#[test]
+fn a_keys_captors_key_handler_keeps_the_capture() {
+    let esc = Key::Named(NamedKey::Escape);
+    let mut w = Win::new();
+    let root = w.root();
+    w.add(root, "field", [0.0, 0.0, 100.0, 30.0], field());
+    let grip = w.add(
+        root,
+        "grip",
+        [200.0, 200.0, 50.0, 50.0],
+        how(KEYS | POINTER, true),
+    );
+    {
+        let mut lease = w.phases.lease();
+        let pad = lease.body_mut::<Pad>(grip).unwrap();
+        pad.drags = true;
+        pad.releases_on = "key";
+    }
+    w.frame();
+    click(&mut w, 10.0, 10.0);
+    w.send(&[down(210.0, 210.0), mv(230.0, 210.0)]);
+    assert_eq!(w.phases.captor(), Some(grip));
+    assert_eq!(
+        press(&mut w, esc, Modifiers::NONE),
+        [r#"grip key Named(Escape) "" @200 200"#]
+    );
+    assert_eq!(w.phases.captor(), Some(grip));
+    assert_eq!(w.send(&[mv(240.0, 210.0)]), ["grip move 40 10"]);
+}
+
+/// A `KEYS` captor that handled a key's press holds the key: its release
+/// comes to the captor first while it captures, and a blur cancels the
+/// captor once, for the pointer's capture and the key both, and swallows
+/// the key's release.
+#[test]
+fn a_keys_captor_holds_the_key_it_handled() {
+    let esc = Key::Named(NamedKey::Escape);
+    let line = r#"grip key Named(Escape) "" @200 200"#;
+    let mut w = Win::new();
+    grip_and_field(&mut w, true);
+    w.frame();
+    click(&mut w, 10.0, 10.0);
+    w.send(&[down(210.0, 210.0), mv(230.0, 210.0)]);
+    let press_and_release = [key_at(esc, true, false), key_at(esc, false, false)];
+    assert_eq!(w.send(&press_and_release), [line, line]);
+    assert_eq!(w.send(&[key_at(esc, true, false)]), [line]);
+    assert_eq!(w.send(&[Input::Blur { stamp: stamp() }]), ["grip cancel"]);
+    assert!(w.send(&[key_at(esc, false, false)]).is_empty());
 }
 
 /// An unhandled Tab moves the focus to the next `FOCUSABLE` node in tree
