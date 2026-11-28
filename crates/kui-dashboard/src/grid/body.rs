@@ -64,7 +64,7 @@ impl<A: Tiles> Body for GridBody<A> {
         let spec = rd.local(&state.spec);
         let max = cx.constraints().max.width;
         let geometry = Geometry::new(spec, max, cx.scale());
-        let breakpoint = usize::from(geometry.breakpoint);
+        let breakpoint = geometry.breakpoint();
         let spans = rd.local(&state.spans);
         let capacity = spans.len() / Breakpoints::MAX;
         let mut next = cx.first_child();
@@ -89,7 +89,7 @@ impl<A: Tiles> Body for GridBody<A> {
         let id = rd.widget::<DashGrid<A>>().state;
         let state = rd.state(id);
         let geometry = Geometry::new(rd.local(&state.spec), cx.size().width, cx.scale());
-        let breakpoint = usize::from(geometry.breakpoint);
+        let breakpoint = geometry.breakpoint();
         let cells = rd.local(&state.cells);
         let capacity = cells.len() / Breakpoints::MAX;
         let mut next = cx.first_child();
