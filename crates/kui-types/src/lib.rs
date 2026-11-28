@@ -6,17 +6,19 @@
 //! with no behaviour beyond their own arithmetic, plus `FramePath`, the
 //! thread mark that says which half of a frame the calling thread runs and
 //! that the cold-path counters read, the subpixel rule a glyph's raster
-//! key and its draw share ([`subpixel_split`]), and text editing's
+//! key and its draw share ([`subpixel_split`]), text editing's
 //! vocabulary: an editing key's command and the UTF-16 ranges the host's
-//! text system counts in. Layout policy is the core's (`kui-core`), not
-//! this crate's. It never depends on another KUI crate, winit or wgpu;
-//! kui-core's `tests/dependency_gate.rs` checks that and holds its direct
-//! dependencies to a reviewed list.
+//! text system counts in, and the menu bar's: the commands a menu sends
+//! and the bar an app declares ([`Menu`], [`check_bar`]). Layout policy is
+//! the core's (`kui-core`), not this crate's. It never depends on another
+//! KUI crate, winit or wgpu; kui-core's `tests/dependency_gate.rs` checks
+//! that and holds its direct dependencies to a reviewed list.
 
 mod color;
 mod frame_path;
 mod geometry;
 mod ime;
+mod menu;
 mod srgb8;
 mod subpixel;
 mod text_edit;
@@ -25,6 +27,10 @@ pub use color::{Color, linear_to_srgb_u8, srgb_to_linear};
 pub use frame_path::{FramePath, FramePathScope};
 pub use geometry::{Align, Align2, CornerRadii, EdgeInsets, Point, Rect, Size};
 pub use ime::{ImeEdit, ImePrediction, ImeReplace, ImeSnapshot, ImeSnapshotLocal, TextEntry};
+pub use menu::{
+    Command, CommandId, CommandIndex, Item, Menu, MenuError, MenuRule, Modifiers, RESERVED_CHORDS,
+    STANDARD_BAR, Shortcut, ShortcutKey, check_bar,
+};
 pub use srgb8::srgb8_to_linear;
 pub use subpixel::{SUBPIXEL_BINS, subpixel_split};
 pub use text_edit::{EditDirection, EditUnit, MarkedClause, TextCommand, Utf16Range};
