@@ -43,7 +43,10 @@
 //!   a frame at 120 Hz (4.17 ms). Above it, the number goes to the manager
 //!   before the merge.
 //! - **Lateness**: the margin's p1 on go frames, on, at most 100 µs below
-//!   off's, idle and busy.
+//!   off's, idle and busy. With 100 idle gos an arm the p1 is the second
+//!   smallest margin, so the bar catches a systematic shift; a rare call
+//!   made late by a wake blocked in the hold is read from the minimum,
+//!   printed on the same line (the manager's note on Fable's P-6).
 //!
 //! The run counts only when every go started, every go's frame presented,
 //! the inbox never refused a go, and the counts match the arms: on, each
@@ -583,11 +586,13 @@ mod probe {
                 );
                 println!(
                     "wake_probe lateness {}: margin p1 on {:.3} ms, off {:.3} ms (on at most \
-                     {} us below): {}",
+                     {} us below; min on {:.3} ms, off {:.3} ms, read not judged): {}",
                     phase.name,
                     ms(on.margin_p1),
                     ms(off.margin_p1),
                     read::LATENESS_NS / 1_000,
+                    ms(on.margin_min),
+                    ms(off.margin_min),
                     if lateness { "PASS" } else { "FAIL" }
                 );
                 passed &= bar_2 && lateness;
