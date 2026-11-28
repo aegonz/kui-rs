@@ -417,6 +417,34 @@ mod tests {
                 );
             }
         }
+        // Before a display, after a short burst that left the layer at its
+        // rest count, and in full screen (Neon, F-446 round 2).
+        let mut none = RestDrawables::new();
+        let mut at = Instant::now();
+        burst(&mut none, &mut at, 9);
+        at += Duration::from_millis(2_000);
+        let mut written = none;
+        assert!(
+            !none.drop_due(at) && written.before_frame(at).is_none(),
+            "no display"
+        );
+        for full_screen in [false, true] {
+            let mut rest = RestDrawables::new();
+            rest.follow(3, DELL_PERIOD);
+            let _ = rest.set_full_screen(full_screen);
+            let mut at = Instant::now();
+            for (calls, gap_ms) in [(9, 2_000), (3, 2_000), (3, 40), (9, 2_000)] {
+                burst(&mut rest, &mut at, calls);
+                at += Duration::from_millis(gap_ms);
+                let due = rest.drop_due(at);
+                let mut written = rest;
+                let case = format!("full screen {full_screen}, {calls} calls, gap {gap_ms} ms");
+                assert_eq!(due, written.before_frame(at).is_some(), "{case}");
+                if calls == 3 && gap_ms == 2_000 {
+                    assert!(!due, "{case}: at its rest count already");
+                }
+            }
+        }
     }
 
     /// A gap up to the grid's longest is no rest; one past it is.

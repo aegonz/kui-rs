@@ -128,11 +128,12 @@
 //! ([`Pacer::decide_for`]) once it starts. After a rest whose drawable
 //! drop is due, it wakes a configure's allowance early and takes the drop
 //! outside the frame's lead. Its cost: two solves an iteration while it
-//! waits (the park's and the link's), and four on the iteration that
-//! starts it (the park's, `decide_for`'s check and its plan, the link's),
-//! each a plan with no write, at most drawables + floor glass solves to
-//! the after-idle edge and a step or two past it, and a few reads of the
-//! floor; no lock, no allocation, no clock read.
+//! waits (the park's and the link's), three on the early wake (the
+//! park's, `decide_for`'s check, the link's), and four on the iteration
+//! that starts it (the park's, `decide_for`'s check and its plan, the
+//! link's), each a plan with no write, at most drawables + floor glass
+//! solves to the after-idle edge and a step or two past it, and a few
+//! reads of the floor; no lock, no allocation, no clock read.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -3473,7 +3474,11 @@ mod tests {
             rig.settle();
             assert_eq!(rig.window_loop.presenter.drawables[configured..], [2]);
             assert_eq!(rig.presented().len(), presented, "no frame yet");
-            assert_eq!(rig.link.lock().armed, Some(solved), "{tenths}");
+            {
+                let log = rig.link.lock();
+                assert!(!log.running, "the link sleeps through the configure");
+                assert_eq!(log.armed, Some(solved), "{tenths}");
+            }
             rig.fire_armed();
             rig.settle();
             rig.window_loop.core_mut().set_next_wake(ControlFlow::Break);
