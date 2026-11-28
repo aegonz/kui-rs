@@ -333,10 +333,13 @@ pub(crate) fn clamp_offset(raw: [f32; 2], max: [f32; 2], axes: ScrollAxes) -> [f
     ]
 }
 
-/// Axis-aligned inset (in logical points) that keeps the scroll port and
-/// scrollbar strictly inside both a chassis recipe's rim (`border_w`) and its
-/// rounded corners.
-pub(crate) fn chassis_inset(recipe: &Recipe) -> f32 {
+/// The inset, in points, that keeps what a chassis holds inside its rim.
+///
+/// An axis-aligned box inset by it clears both the recipe's rim
+/// (`border_w`) and its rounded corners: a scroll's port and scrollbar,
+/// and a dashboard tile's content, sit inside it.
+#[must_use]
+pub fn chassis_inset(recipe: &Recipe) -> f32 {
     let b = non_negative(recipe.border_w);
     let radii = recipe.radius.radii();
     let r = non_negative(radii.top_left)

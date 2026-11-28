@@ -9,7 +9,8 @@ use kui_widgets::ScrollState;
 use crate::grid::Geometry;
 use crate::pack::first_fit;
 use crate::spec::{Breakpoints, GridSpec};
-use crate::tile::{Overflow, Rect, Sizing, TileId, TileKind, Tiles};
+use crate::tile::{Rect, TileId, TileKind};
+use crate::tiles::{Overflow, Sizing, Tiles};
 
 /// The tiles a [`DashState`] holds unless it is given another capacity.
 pub const DEFAULT_CAPACITY: u16 = 64;

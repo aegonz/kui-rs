@@ -20,7 +20,7 @@
 //!
 //! ```
 //! use kui_core::phase::{Config, Phases, lane, Rd};
-//! use kui_dashboard::{DashState, Dashboard, GridSpec, Sizing, TileId, TileKind, Tiles};
+//! use kui_dashboard::{DashState, Dashboard, GridSpec, Sizing, TileAt, TileId, TileKind, Tiles};
 //! use kui_widgets::{Component, Root, ScrollState, Ui};
 //!
 //! /// The app's tiles: one kind, three columns by two rows.
@@ -31,6 +31,8 @@
 //!     fn sizing(&self, kind: TileKind) -> Option<Sizing> {
 //!         (kind == TileKind(0)).then(|| Sizing::new(3, 2))
 //!     }
+//!
+//!     fn view(&self, _at: TileAt, _rd: &Rd<'_, lane::Build>, _ui: &mut Ui<'_>) {}
 //! }
 //!
 //! #[derive(PartialEq)]
@@ -60,11 +62,13 @@
 #![deny(clippy::must_use_candidate)]
 
 mod dashboard;
+mod frame;
 mod grid;
 mod pack;
 mod spec;
 mod state;
 mod tile;
+mod tiles;
 
 /// The node kinds kui-dashboard mounts: the range 32-47, reserved beside
 /// kui-widgets' own table until kinds have namespaces.
@@ -73,11 +77,15 @@ pub(crate) mod kinds {
 
     pub(crate) const DASHBOARD: NodeKind = NodeKind::new(32);
     pub(crate) const GRID: NodeKind = NodeKind::new(33);
-    pub(crate) const TILE: NodeKind = NodeKind::new(34);
+    pub(crate) const FRAME: NodeKind = NodeKind::new(34);
+    pub(crate) const GRIP: NodeKind = NodeKind::new(35);
+    pub(crate) const HANDLE: NodeKind = NodeKind::new(36);
 }
 
 pub use dashboard::{Dashboard, DashboardBody};
+pub use frame::{Edge, GripBody, HandleBody, TierAxis, Tiers, TileFrameBody, Unit};
 pub use grid::{Geometry, GridBody};
 pub use spec::{Breakpoint, Breakpoints, Compact, GridSpec};
 pub use state::{DEFAULT_CAPACITY, DashError, DashState, Gesture, MAX_CAPACITY, VisibleToken};
-pub use tile::{Overflow, Rect, Sizing, TileId, TileKind, Tiles};
+pub use tile::{Rect, TileId, TileKind};
+pub use tiles::{DragFrom, Handles, Overflow, Sizing, Tier, TileAt, Tiles};

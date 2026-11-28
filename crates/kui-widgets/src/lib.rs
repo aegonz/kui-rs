@@ -173,6 +173,7 @@ pub use label::{LabelCell, LabelSource};
 pub use look::{LayoutRef, Look, Mute, RecipeRef, Scope, Theme, Themed, WidgetInput, WidgetProps};
 pub use scroll::{
     Scroll, ScrollAxes, ScrollBarBody, ScrollExtent, ScrollFrameBody, ScrollPortBody, ScrollState,
+    chassis_inset,
 };
 pub use spacer::{Spacer, SpacerBody};
 pub use surface::{Elevation, Surface, SurfaceBody};

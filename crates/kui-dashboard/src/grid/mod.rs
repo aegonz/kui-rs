@@ -10,10 +10,9 @@ use kui_widgets::Widget;
 
 use crate::kinds;
 use crate::state::DashState;
-use crate::tile::Tiles;
+use crate::tiles::Tiles;
 
 pub use body::GridBody;
-pub(crate) use body::TileBody;
 pub use geom::Geometry;
 
 /// The grid inside a dashboard's page: its props are the state and the
@@ -33,21 +32,5 @@ impl<A: Tiles> Widget for DashGrid<A> {
 
     fn make() -> GridBody<A> {
         GridBody::new()
-    }
-}
-
-/// A tile's node, keyed by its id: the grid sizes and places it.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Tile;
-
-impl Widget for Tile {
-    type Body = TileBody;
-
-    fn spec(&self) -> MountSpec {
-        MountSpec::new(kinds::TILE)
-    }
-
-    fn make() -> TileBody {
-        TileBody
     }
 }
