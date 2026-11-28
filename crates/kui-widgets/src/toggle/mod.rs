@@ -464,7 +464,7 @@ fn paint_toggle_label(
     let insets = recipe.layout.insets;
     let chrome_w = INDICATOR_SIZE + INDICATOR_GAP;
     let text_x = insets.left + chrome_w;
-    let max_text_w = content_max_width(cx.committed_max_width(), insets, chrome_w);
+    let max_text_w = content_max_width(cx.committed_max_width(), insets, chrome_w, cx.scale());
     cx.text_str_within(
         [text_x, center_y],
         text.as_str(),
