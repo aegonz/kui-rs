@@ -4,11 +4,13 @@
 //!
 //! - **Curves**: one lane per [`Curve`]; `Play` sends every dot to the other
 //!   end over [`TRAVEL`], and again mid-flight sends it back. Each lane is a
-//!   [`Lane`] that starts its own track ([`Lease::retarget_track`]) on its
-//!   own channel and moves its dot by a prop row in Props: no rebuild and
-//!   no Paint per step.
+//!   [`Lane`] whose dot runs on its own channel: `Play` flips the curves'
+//!   end flag, which each lane's Props reads for where its dot rests, and
+//!   retargets each lane's track ([`Lease::retarget_track`]). Props moves
+//!   the dot by a prop row: no rebuild and no Paint per step.
 //! - **Springs**: three [`SpringConfig`]s; `Toggle ends` retargets each
-//!   ([`Lease::retarget_spring`]), keeping its velocity mid-flight.
+//!   ([`Lease::retarget_spring`]) the same way, keeping its velocity
+//!   mid-flight.
 //! - **Follow**: a dot that springs after the pointer's x on every move.
 //! - **Controls**: a key in each [`Finish`], a [`Toggle`], a disabled key,
 //!   and Tab focus across them (the chassis eases, Select and Deselect, the
@@ -146,11 +148,33 @@ impl LaneKind {
     }
 }
 
+/// Which key's lanes a lane is among: the end flag its dot rests by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Group {
+    /// The curve lanes, sent by `Play`.
+    Curves,
+    /// The spring lanes, sent by `Toggle ends`.
+    Springs,
+}
+
+/// Where a curve or spring lane reads its end flag: group `group`'s in
+/// state `state` ([`GalleryState::at_end`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ends {
+    /// The gallery's state.
+    pub state: StateId<GalleryState>,
+    /// The lane's group.
+    pub group: Group,
+}
+
 /// One lane: a dot on a track, moved by its own one-shot.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Lane {
     /// What moves the dot.
     pub kind: LaneKind,
+    /// The end flag a curve or spring lane's dot rests by; `None` on the
+    /// follow strip, which rests where the pointer last sent it.
+    pub ends: Option<Ends>,
 }
 
 impl Widget for Lane {
@@ -177,14 +201,15 @@ impl Widget for Lane {
     }
 }
 
-/// A lane's body: where its dot is bound and where it was last drawn.
+/// A lane's body: where its dot rests and where it was last drawn.
 #[derive(Debug)]
 pub struct LaneBody {
-    /// The props' kind, kept at Build so a key's click can read it.
+    /// The props' kind, kept at Build.
     kind: Option<LaneKind>,
-    /// Bound for the far end.
-    at_end: bool,
-    /// The value the dot rests at when no one-shot runs.
+    /// The props' end flag, kept at Build.
+    ends: Option<Ends>,
+    /// The value the dot rests at when no one-shot runs: its end flag's
+    /// end, or on the follow strip where the pointer last sent it.
     target: f32,
     /// The value Props last wrote.
     value: f32,
@@ -200,7 +225,7 @@ impl LaneBody {
     const fn new() -> Self {
         Self {
             kind: None,
-            at_end: false,
+            ends: None,
             target: 0.0,
             value: 0.0,
             velocity: 0.0,
@@ -227,41 +252,13 @@ impl LaneBody {
     pub const fn kind(&self) -> Option<LaneKind> {
         self.kind
     }
-
-    /// Send lane `node`'s dot to its other end: a track or a spring on its
-    /// own channel, which the core stamps at the next sampled frame and
-    /// which keeps the motion running there continuous (a track's value, a
-    /// spring's value and velocity). `false` when `node` is no built lane,
-    /// or a follow strip.
-    pub fn send(lease: &mut Lease<'_>, node: NodeId) -> bool {
-        let Some(body) = lease.body_mut::<Self>(node) else {
-            return false;
-        };
-        let Some(kind) = body.kind else {
-            return false;
-        };
-        if matches!(kind, LaneKind::Follow(_)) {
-            return false;
-        }
-        body.at_end = !body.at_end;
-        let to = if body.at_end { kind.end() } else { 0.0 };
-        body.target = to;
-        let from = body.value;
-        match kind {
-            LaneKind::Curve(curve) => {
-                lease.retarget_track(node, CH_DOT, Activity::Decorative, from, to, TRAVEL, curve)
-            }
-            LaneKind::Spring(config) => {
-                lease.retarget_spring(node, CH_DOT, Activity::Decorative, from, to, config)
-            }
-            LaneKind::Follow(_) => false,
-        }
-    }
 }
 
 impl Body for LaneBody {
     fn build(&mut self, rd: &Rd<'_, lane::Build>, _cx: &mut BuildCx<'_>) {
-        self.kind = Some(rd.widget::<Lane>().widget.kind);
+        let lane = rd.widget::<Lane>().widget;
+        self.kind = Some(lane.kind);
+        self.ends = lane.ends;
     }
 
     fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
@@ -324,10 +321,16 @@ impl Body for LaneBody {
         }
     }
 
-    fn props(&mut self, _rd: &Rd<'_, lane::Props>, cx: &mut PropsCx<'_>) {
+    fn props(&mut self, rd: &Rd<'_, lane::Props>, cx: &mut PropsCx<'_>) {
         let Some(kind) = self.kind else {
             return;
         };
+        // Read here, the flag's flip re-runs Props: the dot rests at its
+        // new end once the key's one-shot has run.
+        if let Some(ends) = self.ends {
+            let at_end = *rd.local(rd.state(ends.state).at_end(ends.group));
+            self.target = if at_end { kind.end() } else { 0.0 };
+        }
         self.value = cx.anim_value(CH_DOT).unwrap_or(self.target);
         self.velocity = cx.anim_velocity(CH_DOT).unwrap_or(0.0);
         let Some(row) = cx.row(0) else {
@@ -356,32 +359,69 @@ impl Body for LaneBody {
     }
 }
 
-/// A key's click that sends lanes `lanes` to their other ends
-/// ([`LaneBody::send`]). The lanes are named by node: no action or Props
-/// can start another node's one-shot, so the key carries them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A key's click that sends group `group`'s lanes to their other ends.
+///
+/// It flips the group's end flag ([`GalleryState::at_end`]), which each
+/// lane's Props reads for where its dot rests, and retargets each lane's
+/// dot on its own channel ([`Lease::retarget_track`],
+/// [`Lease::retarget_spring`]) from the end it rested at. The core stamps
+/// the start at the next sampled frame and keeps a motion still running
+/// continuous: a track's value, a spring's value and velocity. The lanes
+/// are named by node, with their kinds: no Props can start a one-shot, so
+/// the key carries them.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SendLanes<const N: usize> {
     /// The lanes, as their row mounted them.
     pub lanes: [Option<NodeId>; N],
+    /// Their kinds, in the same order.
+    pub kinds: [LaneKind; N],
+    /// Their end flag.
+    pub ends: Ends,
 }
 
 impl<const N: usize> Click for SendLanes<N> {
     fn click(&self, lease: &mut Lease<'_>) {
-        for node in self.lanes.into_iter().flatten() {
-            let _ = LaneBody::send(lease, node);
+        let group = self.ends.group;
+        let Some(at_end) = lease.update(self.ends.state, |state, marks| {
+            state.at_end_mut(group).edit(marks, |at_end| {
+                *at_end = !*at_end;
+                *at_end
+            })
+        }) else {
+            return;
+        };
+        for (node, kind) in self.lanes.into_iter().zip(self.kinds) {
+            let Some(node) = node else {
+                continue;
+            };
+            let (from, to) = if at_end {
+                (0.0, kind.end())
+            } else {
+                (kind.end(), 0.0)
+            };
+            let activity = Activity::Decorative;
+            let _ = match kind {
+                LaneKind::Curve(curve) => {
+                    lease.retarget_track(node, CH_DOT, activity, from, to, TRAVEL, curve)
+                }
+                LaneKind::Spring(config) => {
+                    lease.retarget_spring(node, CH_DOT, activity, from, to, config)
+                }
+                LaneKind::Follow(_) => false,
+            };
         }
     }
 }
 
 /// A lane named `name`, keyed `key` among its siblings; its node.
-fn lane_row(ui: &mut Ui<'_>, key: u64, name: &'static str, kind: LaneKind) -> Option<NodeId> {
+fn lane_row(ui: &mut Ui<'_>, key: u64, name: &'static str, lane: Lane) -> Option<NodeId> {
     let mut node = None;
     ui.key(key)
         .row(Flex::row().gap(8.0).cross(Cross::Center), |ui| {
             ui.sized(SizedBox::width(NAME_W), |ui| {
                 ui.add(Label::text(name, CAPTION).ink(Token::Muted));
             });
-            node = ui.flex(1).add(Lane { kind });
+            node = ui.flex(1).add(lane);
         });
     node
 }
@@ -558,6 +598,28 @@ kui_core::state! {
         pub motion: Local<MotionMode>,
         /// The feel the window held after the last feel key ([`SetFeel`]).
         pub feel: Local<FeelId>,
+        /// The curve lanes rest at their far end ([`SendLanes`]).
+        pub curves_at_end: Local<bool>,
+        /// The spring lanes rest at their far end.
+        pub springs_at_end: Local<bool>,
+    }
+}
+
+impl GalleryState {
+    /// Group `group`'s end flag: its lanes rest at their far end.
+    pub const fn at_end(&self, group: Group) -> &Local<bool> {
+        match group {
+            Group::Curves => &self.curves_at_end,
+            Group::Springs => &self.springs_at_end,
+        }
+    }
+
+    /// [`Self::at_end`], to write.
+    pub const fn at_end_mut(&mut self, group: Group) -> &mut Local<bool> {
+        match group {
+            Group::Curves => &mut self.curves_at_end,
+            Group::Springs => &mut self.springs_at_end,
+        }
     }
 }
 
@@ -658,6 +720,8 @@ impl Catalog {
             fired: cx.local(0),
             motion: cx.local(MotionMode::Full),
             feel: cx.local(FeelId::INSTALLED),
+            curves_at_end: cx.local(false),
+            springs_at_end: cx.local(false),
         });
         Self {
             themes,
@@ -755,8 +819,8 @@ impl Component for Gallery {
                 ));
                 ui.row(Flex::row().gap(12.0), |ui| {
                     ui.key(1).flex(1).column(column, |ui| {
-                        ui.key(1).add(CurvesPanel);
-                        ui.key(2).add(SpringsPanel);
+                        ui.key(1).add(CurvesPanel { state: c.state });
+                        ui.key(2).add(SpringsPanel { state: c.state });
                         ui.key(3).add(FollowPanel);
                         ui.key(4).add(ThemePanel { catalog: c });
                     });
@@ -801,7 +865,9 @@ const SPRINGS: [(SpringConfig, &str); 3] = [
 
 /// Curves: one lane per curve and `Play`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct CurvesPanel;
+struct CurvesPanel {
+    state: StateId<GalleryState>,
+}
 
 impl Component for CurvesPanel {
     fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
@@ -811,18 +877,28 @@ impl Component for CurvesPanel {
             &[
                 "Play sends every dot to the other end over 900 ms; press it again \
                  mid-flight to send them back.",
-                "Each lane starts its own track (Lease::retarget_track) and moves its dot \
-                 by a prop row in Props.",
+                "Play retargets each lane's own track (Lease::retarget_track); its dot \
+                 moves by a prop row in Props.",
                 "Look for: Snap jumps at once, Linear moves evenly, the bezier passes the \
                  end and comes back.",
             ],
             |ui| {
+                let ends = Ends {
+                    state: self.state,
+                    group: Group::Curves,
+                };
+                let kinds = CURVES.map(|(curve, _)| LaneKind::Curve(curve));
                 let mut lanes = [None; CURVES.len()];
                 for (key, (slot, (curve, name))) in (0_u64..).zip(lanes.iter_mut().zip(CURVES)) {
-                    *slot = lane_row(ui, key, name, LaneKind::Curve(curve));
+                    let lane = Lane {
+                        kind: LaneKind::Curve(curve),
+                        ends: Some(ends),
+                    };
+                    *slot = lane_row(ui, key, name, lane);
                 }
+                let send = SendLanes { lanes, kinds, ends };
                 keys(ui, 50, |ui| {
-                    ui.add(Button::labeled("Play", LABEL, SendLanes { lanes }).primary());
+                    ui.add(Button::labeled("Play", LABEL, send).primary());
                 });
             },
         );
@@ -831,7 +907,9 @@ impl Component for CurvesPanel {
 
 /// Springs: one lane per spring and `Toggle ends`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct SpringsPanel;
+struct SpringsPanel {
+    state: StateId<GalleryState>,
+}
 
 impl Component for SpringsPanel {
     fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
@@ -845,12 +923,22 @@ impl Component for SpringsPanel {
                  spring rings past its end.",
             ],
             |ui| {
+                let ends = Ends {
+                    state: self.state,
+                    group: Group::Springs,
+                };
+                let kinds = SPRINGS.map(|(config, _)| LaneKind::Spring(config));
                 let mut lanes = [None; SPRINGS.len()];
                 for (key, (slot, (config, name))) in (0_u64..).zip(lanes.iter_mut().zip(SPRINGS)) {
-                    *slot = lane_row(ui, key, name, LaneKind::Spring(config));
+                    let lane = Lane {
+                        kind: LaneKind::Spring(config),
+                        ends: Some(ends),
+                    };
+                    *slot = lane_row(ui, key, name, lane);
                 }
+                let send = SendLanes { lanes, kinds, ends };
                 keys(ui, 50, |ui| {
-                    ui.add(Button::labeled("Toggle ends", LABEL, SendLanes { lanes }).primary());
+                    ui.add(Button::labeled("Toggle ends", LABEL, send).primary());
                 });
             },
         );
@@ -871,7 +959,11 @@ impl Component for FollowPanel {
                toward the pointer's x.",
             ],
             |ui| {
-                let _ = lane_row(ui, 0, "Pointer x", LaneKind::Follow(SpringConfig::SNAPPY));
+                let lane = Lane {
+                    kind: LaneKind::Follow(SpringConfig::SNAPPY),
+                    ends: None,
+                };
+                let _ = lane_row(ui, 0, "Pointer x", lane);
             },
         );
     }
