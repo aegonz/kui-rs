@@ -17,16 +17,35 @@
 #![allow(unsafe_code)]
 
 use std::cell::Cell;
+use std::marker::PhantomData;
 
 use objc2_06::MainThreadMarker;
 
-/// One count of secure event input, held or not. Main thread only (it is
-/// neither `Send` nor `Sync`).
+/// One count of secure event input, held or not. Main thread only: it is
+/// neither `Send` nor `Sync`.
+///
+/// ```compile_fail
+/// fn sent<T: Send>() {}
+/// sent::<kui_host::window::secure_input::SecureInput>();
+/// ```
+///
+/// ```compile_fail
+/// fn shared<T: Sync>() {}
+/// shared::<kui_host::window::secure_input::SecureInput>();
+/// ```
+///
+/// The path both checks name is the type's:
+///
+/// ```
+/// let _: Option<kui_host::window::secure_input::SecureInput> = None;
+/// ```
 pub struct SecureInput {
     held: Cell<bool>,
     /// Takes the count (`true`) or gives it back (`false`): Carbon's
     /// calls, or a test's recorder. A take answers whether it took one.
     calls: fn(bool) -> bool,
+    /// Keeps it on the thread that made it: `Cell` alone is `Send`.
+    _main: PhantomData<*const ()>,
 }
 
 impl std::fmt::Debug for SecureInput {
@@ -48,6 +67,7 @@ impl SecureInput {
         Self {
             held: Cell::new(false),
             calls,
+            _main: PhantomData,
         }
     }
 

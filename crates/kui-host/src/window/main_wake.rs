@@ -8,12 +8,12 @@
 //! included).
 //!
 //! The UI thread signals the text view's wake after it stores a snapshot
-//! the view must act on, and after it writes a cursor change into the
-//! window's host-call cell (the view's callback makes the owed calls, then
-//! takes the snapshot). It replaces winit's `EventLoopProxy` for both,
-//! whose `mpsc` send allocates a block every few dozen messages: a signal
-//! allocates nothing, and one that finds the latch set costs one atomic
-//! swap.
+//! the view must act on, and after it writes a cursor or background change
+//! into the window's host-call cell (the view's callback makes the owed
+//! calls, then takes the snapshot). It replaces winit's `EventLoopProxy`
+//! for both, whose `mpsc` send allocates a block every few dozen messages:
+//! a signal allocates nothing, and one that finds the latch set costs one
+//! atomic swap.
 //!
 //! **Order.** The signal arms the latch after the store it announces; the
 //! callback clears it before it reads, so a store made after the read
@@ -256,6 +256,7 @@ mod tests {
         assert!(slot.borrow().is_none(), "dropped by the callback");
         assert!(gone.get(), "and freed after it");
     }
+
     /// What a wake costs the thread that signals it, against winit's
     /// proxy, which it replaces: a channel send, then the same signal and
     /// run-loop wake. Run by hand (`--ignored --nocapture`); it prints the

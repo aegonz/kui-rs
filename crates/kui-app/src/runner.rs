@@ -22,13 +22,14 @@
 //!   window's [`CoreWindow`] dispatches the waiting input at each frame's
 //!   produce point, runs the phases and draws into its retained target,
 //!   and the encode composites that target onto the drawable.
-//! - **Host calls.** The window writes a changed cursor into its
-//!   [`HostCallCell`], which wakes the main thread without waiting for it:
-//!   through the text view's wake source, which allocates nothing, or the
-//!   event loop's proxy for a window with no text view. The main thread
-//!   makes the owed calls on its window at the start of each turn, before
-//!   each window event, and at the wake. Whether the focus takes text (the
-//!   IME mode) is no host call: it rides in the text client's snapshot.
+//! - **Host calls.** The window writes a changed cursor or background
+//!   into its [`HostCallCell`], which wakes the main thread without
+//!   waiting for it: through the text view's wake source, which allocates
+//!   nothing, or the event loop's proxy for a window with no text view.
+//!   The main thread makes the owed calls on its window at the start of
+//!   each turn, before each window event, and at the wake. Whether the
+//!   focus takes text (the IME mode) is no host call: it rides in the text
+//!   client's snapshot.
 //! - **Text** (macOS). kui-host's [`TextView`] covers winit's view and,
 //!   while the focus takes text, routes each key through AppKit's text
 //!   system. The text, compositions and commands it produces go down the
@@ -67,8 +68,8 @@
 //! - per main-thread wake while the window is full screen, and per resize,
 //!   one read of winit's full-screen state;
 //! - per turn and per window event, one atomic load for the host calls,
-//!   and per changed cursor a lock and the call itself; with events
-//!   waiting in the outbox, a send each;
+//!   and per changed cursor or background a lock and the call itself;
+//!   with events waiting in the outbox, a send each;
 //! - the text view's costs (kui-host's `window::text_view`): per pointer
 //!   event one forward, and per key with the focus on text one
 //!   `handleEvent:` and a send per text callback.
@@ -608,7 +609,7 @@ struct Open {
     /// The close asked the loop to end: the main thread gives up waiting
     /// for the UI thread at this instant.
     closing: Option<Instant>,
-    /// The host calls the window writes (its cursor).
+    /// The host calls the window writes (its cursor and background).
     calls: Arc<HostCallCell>,
     /// The device's raster worker, for a window with text: stopped as the
     /// window closes, after its UI thread.
@@ -1135,7 +1136,9 @@ impl App {
         if let Some(open) = self.open.take() {
             if let Some(text) = &open.text {
                 // The input context goes inactive before its view can go:
-                // it does not keep its view alive.
+                // it does not keep its view alive. A close inside the input
+                // context's event deactivates it as that event returns,
+                // while the view is still on the stack.
                 text.shut();
             }
             let Open { window, thread, .. } = open;

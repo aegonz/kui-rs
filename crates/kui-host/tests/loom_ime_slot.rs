@@ -142,22 +142,27 @@ fn a_coalesced_wake_leaves_no_store_untaken() {
 }
 
 /// One latch wakes the main thread for two producers: the slot's store and
-/// the window's host-call cell (the cursor), whose write sets its calls
+/// the window's host-call cell (the cursor), whose write merges its calls
 /// under its lock and raises its `queued` flag, waking only when the flag
 /// was clear (`HostCallCell::write`). The UI thread stores 1, writes the
-/// cursor, then stores 2; the main thread's woken turn clears the latch,
-/// then makes the owed calls (`take_if_queued`) and takes the snapshot,
-/// as the text view's wake does, twice while the UI thread runs and once
-/// after. Once both are quiet, the cursor was taken once and the last
-/// take is 2.
+/// cursor 7, stores 2, then writes the cursor 8, which a write still owed
+/// coalesces into (no wake of its own). Each main-thread turn makes the
+/// owed calls (`take_if_queued`) and takes the snapshot with no latch
+/// cleared, as the host does at every run-loop turn; a signalled one then
+/// runs the wake's callback, which clears the latch and does both again.
+/// It turns twice while the UI thread runs (the run loop turns for any
+/// event then), and once after only if the wake signalled it (the run
+/// loop sleeps otherwise). Once both are quiet, the newest cursor is the
+/// last taken, none twice, and the last take is 2.
 #[test]
 fn one_latch_wakes_for_both_producers() {
     loom::model(|| {
         let (rx, mut tx) = ime_slot(0_u64);
         let latch = Arc::new(WakeLatch::default());
         let signalled = Arc::new(Mutex::new(false));
-        // The cell: its calls under its lock, and its flag (`SeqCst` in
-        // the shipped cell, which loom treats as `AcqRel`).
+        // The cell: its calls under its lock (a later cursor replaces an
+        // earlier one), and its flag (`SeqCst` in the shipped cell, which
+        // loom treats as `AcqRel`).
         let calls = Arc::new(Mutex::new(None::<u8>));
         let queued = Arc::new(AtomicBool::new(false));
         let (arm, signal) = (Arc::clone(&latch), Arc::clone(&signalled));
@@ -168,37 +173,49 @@ fn one_latch_wakes_for_both_producers() {
                     *signal.lock().unwrap() = true;
                 }
             };
+            let write = |cursor| {
+                *cell.lock().unwrap() = Some(cursor);
+                if !flag.swap(true, Ordering::SeqCst) {
+                    wake();
+                }
+            };
             tx.store(1);
             wake();
-            *cell.lock().unwrap() = Some(7);
-            if !flag.swap(true, Ordering::SeqCst) {
-                wake();
-            }
+            write(7);
             tx.store(2);
             wake();
+            write(8);
         });
         let (mut last, mut cursors) = (0, Vec::new());
-        let mut turn = || {
-            let signalled = std::mem::take(&mut *signalled.lock().unwrap());
-            if signalled {
-                latch.woken(|| {
-                    if queued.load(Ordering::SeqCst) {
-                        queued.store(false, Ordering::SeqCst);
-                        if let Some(cursor) = calls.lock().unwrap().take() {
-                            cursors.push(cursor);
-                        }
-                    }
-                    if let Some(k) = rx.take() {
-                        last = k;
-                    }
-                });
+        let take = |cursors: &mut Vec<u8>, last: &mut u64| {
+            if queued.load(Ordering::SeqCst) {
+                queued.store(false, Ordering::SeqCst);
+                if let Some(cursor) = calls.lock().unwrap().take() {
+                    cursors.push(cursor);
+                }
+            }
+            if let Some(k) = rx.take() {
+                *last = k;
             }
         };
-        turn();
-        turn();
+        let turn = |cursors: &mut Vec<u8>, last: &mut u64, woken_only: bool| {
+            let signalled = std::mem::take(&mut *signalled.lock().unwrap());
+            if woken_only && !signalled {
+                return;
+            }
+            take(cursors, last);
+            if signalled {
+                latch.woken(|| take(cursors, last));
+            }
+        };
+        turn(&mut cursors, &mut last, false);
+        turn(&mut cursors, &mut last, false);
         writer.join().expect("writer");
-        turn();
-        assert_eq!(cursors, [7], "the cursor, taken once");
+        turn(&mut cursors, &mut last, true);
+        assert!(
+            cursors == [8] || cursors == [7, 8],
+            "the newest cursor last, none twice: {cursors:?}"
+        );
         assert_eq!(last, 2, "the last store was not taken");
     });
 }

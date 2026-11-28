@@ -24,13 +24,25 @@
 //!   overlay holds exactly the inputs no snapshot includes or folded;
 //! - each snapshot's barrier and `seq` never go back;
 //! - the main thread keeps no marked text for a composition the UI thread
-//!   ended, and, when nothing but its own inputs changed the field since
+//!   ended, at rest it holds marked text exactly while the focused field
+//!   does, and, when nothing but its own inputs changed the field since
 //!   its last snapshot, its answers are the field's;
 //! - the mode the main thread routes by is, at every take, the one of the
 //!   field the taken snapshot answers for (`Text`, `Password` for a field
 //!   that hides its text, `Disabled` with no text focus), and a password's
-//!   snapshot carries bullets only: the mode rides in its snapshot, never
-//!   ahead of it nor behind it.
+//!   snapshot carries bullets only and answers no substring: the mode
+//!   rides in its snapshot, never ahead of it nor behind it.
+//!
+//! The main side takes each snapshot as the text view's `take_snapshot`
+//! and `apply_mode` do: a mode change from one that takes text drops the
+//! marked text, and, when the text system stays on and the snapshot's
+//! barrier did not end the composition, tells the field with an empty
+//! mark that continues it (a field turning secure mid-composition, or a
+//! focus moving between a text and a password field); with the mode
+//! unchanged, a composition the barrier ended is dropped. With the mode
+//! `Disabled` it keeps no composition, as the view's send does; a text
+//! step then stands for the key the view sends in its place (the UI
+//! side's `Fate::Key`), so it is still numbered and sent.
 //!
 //! The crate compiles only under `cfg(loom)`, as `loom_ime_slot.rs` does.
 //! From the workspace root:
@@ -91,6 +103,8 @@ enum Ui {
     Focus(usize),
     /// A program sets the focused field's text.
     SetText,
+    /// The focused field starts or stops hiding its text.
+    Secure(bool),
 }
 
 /// One message down the channel.
@@ -141,8 +155,8 @@ struct Main {
     /// The mode it routes by: the last snapshot's.
     mode: ImeMode,
     /// The mode each owner's field takes, by owner (the field's index
-    /// plus one).
-    modes: Vec<ImeMode>,
+    /// plus one); `None` for a field taking text that may hide it.
+    modes: Vec<Option<ImeMode>>,
     slot: ImeSlot,
     ring: Ring,
     capacity: usize,
@@ -163,14 +177,17 @@ struct Main {
 
 impl Main {
     fn new(slot: ImeSlot, ring: Ring, capacity: usize, scenario: &Scenario) -> Self {
+        let toggles = scenario.ui.iter().any(|ui| matches!(ui, Ui::Secure(_)));
         let modes = (0..scenario.fields.len())
             .map(|i| {
                 if !scenario.fields[i] {
-                    ImeMode::Disabled
+                    Some(ImeMode::Disabled)
+                } else if toggles {
+                    None
                 } else if scenario.password == Some(i) {
-                    ImeMode::Password
+                    Some(ImeMode::Password)
                 } else {
-                    ImeMode::Text
+                    Some(ImeMode::Text)
                 }
             })
             .collect();
@@ -191,8 +208,9 @@ impl Main {
         }
     }
 
-    /// The text view's sync: take the latest snapshot, discard the marked
-    /// text its barrier ended; then the turn's flush of the outbox.
+    /// The text view's sync: take the latest snapshot and apply its mode
+    /// (module doc), or with the mode unchanged discard the marked text
+    /// its barrier ended; then the turn's flush of the outbox.
     fn sync(&mut self) {
         if let Some(snapshot) = self.slot.take() {
             let last = *self.overlay.snapshot();
@@ -221,24 +239,49 @@ impl Main {
                 self.inflight.len(),
                 "the overlay's fold"
             );
-            if took.discard {
-                self.marked = 0;
-            }
             // The view applies the snapshot's mode as it takes it.
-            self.mode = snapshot.mode();
+            let was = std::mem::replace(&mut self.mode, snapshot.mode());
+            if was == self.mode {
+                if took.discard {
+                    self.marked = 0;
+                }
+            } else if was != ImeMode::Disabled {
+                let marked = std::mem::take(&mut self.marked) > 0;
+                self.overlay.discarded();
+                if marked && self.mode != ImeMode::Disabled && !took.discard {
+                    // `cancelled()`: an empty mark ends the field's
+                    // composition.
+                    let input = TextInputEvent::Mark {
+                        text: "".into(),
+                        selected: Utf16Range::new(0, 0),
+                        replace: None,
+                    };
+                    self.number(input, true);
+                }
+            }
             self.check_mode(&snapshot);
         }
         self.flush();
     }
 
-    /// The mode is the one of the field the snapshot answers for, and a
-    /// password's text left the UI thread as bullets only.
-    fn check_mode(&self, snapshot: &ImeSnapshot) {
+    /// The mode is the one of the field the snapshot answers for (on, for
+    /// a field that may hide its text), and a password's text left the UI
+    /// thread as bullets only, and answers no substring.
+    fn check_mode(&mut self, snapshot: &ImeSnapshot) {
         let owner = usize::try_from(snapshot.owner).expect("small");
         let wanted = owner
             .checked_sub(1)
-            .map_or(ImeMode::Disabled, |field| self.modes[field]);
-        assert_eq!(self.mode, wanted, "the mode of {snapshot:?}");
+            .map_or(Some(ImeMode::Disabled), |field| self.modes[field]);
+        match wanted {
+            Some(wanted) => assert_eq!(self.mode, wanted, "the mode of {snapshot:?}"),
+            None => assert_ne!(self.mode, ImeMode::Disabled, "the mode of {snapshot:?}"),
+        }
+        if self.mode == ImeMode::Password {
+            assert!(
+                self.overlay.substring(Utf16Range::new(0, 1)).is_none(),
+                "a password's substring: {snapshot:?}"
+            );
+        }
         if let Some(text) = &snapshot.text {
             let bullet = |unit: &u16| *unit == ImeSnapshotLocal::BULLET;
             if self.mode == ImeMode::Password {
@@ -275,18 +318,26 @@ impl Main {
         self.outbox.push_back(msg);
     }
 
-    /// Number `input` as the view and the runner do, hold it, and send it
-    /// behind anything waiting.
+    /// Send `input` as the text system raised it: it continues the
+    /// composition while text is marked.
     fn send(&mut self, input: TextInputEvent) {
+        let continues = self.marked > 0;
+        self.number(input, continues);
+    }
+
+    /// Number `input` as the view and the runner do (`continues`: the
+    /// view's `TextFrom`), hold it, and send it behind anything waiting.
+    /// With the mode `Disabled` no composition goes on (module doc).
+    fn number(&mut self, input: TextInputEvent, continues: bool) {
         let entry = if matches!(input, TextInputEvent::Command(_)) {
             self.last += 1;
             TextEntry::fresh(self.last)
         } else {
             let now = match &input {
-                TextInputEvent::Mark { text, .. } => units(text),
+                TextInputEvent::Mark { text, .. } if self.mode != ImeMode::Disabled => units(text),
                 _ => 0,
             };
-            let continues = std::mem::replace(&mut self.marked, now) > 0;
+            self.marked = now;
             self.last += 1;
             if !(continues && self.comp_start != 0) {
                 self.comp_start = self.last;
@@ -296,6 +347,9 @@ impl Main {
             entry
         };
         self.overlay.sent(entry, &input);
+        if self.mode == ImeMode::Disabled {
+            self.overlay.discarded();
+        }
         self.post(Msg::Text(entry, input));
     }
 
@@ -431,6 +485,13 @@ impl Core {
         self.tx.store(snapshot);
     }
 
+    /// The focused field starts or stops hiding its text; its composition
+    /// goes on until the main thread's empty mark ends it.
+    fn secure(&mut self, on: bool) {
+        self.fields[self.focus].secure = on;
+        self.publish();
+    }
+
     /// A focus change: the old field's marked text is kept (the UI side's
     /// unmark), and every composition started so far is over.
     fn focus(&mut self, to: usize) {
@@ -540,6 +601,7 @@ fn run(scenario: &'static Scenario) {
                     }
                     Ui::Focus(to) => core.focus(to),
                     Ui::SetText => core.set_text(),
+                    Ui::Secure(on) => core.secure(on),
                 }
             }
             core
@@ -548,7 +610,10 @@ fn run(scenario: &'static Scenario) {
             main.step(step);
         }
         let mut core = ui.join().unwrap();
-        // Both sides finish: the outbox drains as the UI thread does.
+        // Both sides finish: the main thread takes the last snapshot (whose
+        // mode may send an empty mark), and the outbox drains as the UI
+        // thread does.
+        main.sync();
         loop {
             main.flush();
             if !core.dispatch() && main.outbox.is_empty() {
@@ -606,6 +671,11 @@ fn check(scenario: &Scenario, main: &Main, core: &Core) {
             "marked text kept past its end"
         );
     }
+    assert_eq!(
+        main.marked > 0,
+        core.fields[core.focus].state.marked.is_some(),
+        "at rest, text is marked on both sides or neither"
+    );
     if let Some(lengths) = scenario.lengths {
         let got: Vec<u32> = core.fields.iter().map(|field| field.state.len).collect();
         assert_eq!(got, lengths, "the fields' lengths");
@@ -839,6 +909,23 @@ fn the_mode_rides_with_its_snapshot() {
         capacity: 8,
         main: &[Step::Insert("a"), Step::Mark("b"), Step::Sync],
         ui: &[Ui::Focus(1), Ui::Dispatch, Ui::Focus(2)],
+        lengths: None,
+    });
+}
+
+/// The focused field turns secure while a composition is marked: whichever
+/// snapshot each take finds, the main thread drops its marked text and
+/// tells the field with an empty mark that continues the composition, so
+/// at rest neither side holds marked text; a composition that starts after
+/// the field turned secure stays marked on both.
+#[test]
+fn a_field_turning_secure_mid_composition() {
+    run(&Scenario {
+        fields: &[true],
+        password: None,
+        capacity: 8,
+        main: &[Step::Mark("a"), Step::Sync],
+        ui: &[Ui::Dispatch, Ui::Secure(true), Ui::Dispatch],
         lengths: None,
     });
 }
