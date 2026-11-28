@@ -543,3 +543,730 @@ fn main() -> ExitCode {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use kui_core::anim::{MotionMode, Spring};
+    use kui_core::input::{
+        Button as PointerButton, Input, Key, Modifiers, NamedKey, Pending, Point, Stamp,
+    };
+    use kui_core::node::NodeId;
+    use kui_core::phase::{Action, BUILD, Body, Config, MEASURE, PAINT, PLACE, PROPS, Phases};
+    use kui_counters::alloc::Snapshot;
+    use kui_frame::FrameKind;
+    use kui_frame::timings::{FrameOutcome, FrameStage, FrameTimings, PresentedSource};
+    use kui_records::{DeltaCapacity, EmitterKind, EmitterRec, FrameDelta, PresentTime, RowIndex};
+    use kui_text::FontLibraryBuilder;
+    use kui_widgets::{ButtonBody, CueWatch, OnToggle, Themes};
+
+    use super::gallery::{
+        APP_BURST, Catalog, Gallery, GalleryState, LaneBody, LaneKind, SPAN, SendLanes, SetMotion,
+    };
+    use super::{Allocs, Counts, GAPS, Probe, Seen, Tally, hooks, line, summary};
+
+    /// A 120 Hz refresh.
+    const TICK_NS: u64 = 8_333_333;
+    /// kui-core's `FIRST_FRAME_LEAD` (`anim.rs`): a one-shot staged before
+    /// a sampled frame starts this long before the frame's sample time.
+    const LEAD: Duration = Duration::from_nanos(8_333_333);
+    const SCALE: f32 = 2.0;
+
+    /// The gallery, mounted headless at 1280 x 800 points, one frame a tick.
+    struct Rig {
+        phases: Phases,
+        delta: FrameDelta,
+        t0: Instant,
+        /// The next frame's tick.
+        tick: u64,
+        catalog: Catalog,
+    }
+
+    impl Rig {
+        fn new() -> Self {
+            let fonts = Arc::new(FontLibraryBuilder::default().build());
+            let mut unrooted = Phases::unrooted(super::gallery::config(fonts), || {}, |_| {});
+            unrooted.set_viewport(2_560, 1_600, SCALE);
+            // As `gallery::root`, but for following the OS scheme.
+            let catalog = Catalog::install(&mut unrooted.lease());
+            catalog
+                .themes
+                .set_crossfade(&mut unrooted.lease(), Themes::SCHEME_FADE);
+            let phases = unrooted.root(catalog.themes.root(Gallery { catalog }));
+            let mut rig = Self {
+                phases,
+                delta: FrameDelta::with_capacity(DeltaCapacity::STARTING),
+                t0: Instant::now(),
+                tick: 0,
+                catalog,
+            };
+            rig.frame();
+            rig
+        }
+
+        fn at(&self, tick: u64) -> Instant {
+            self.t0 + Duration::from_nanos(tick * TICK_NS)
+        }
+
+        /// The next frame's sample time.
+        fn now(&self) -> Instant {
+            self.at(self.tick)
+        }
+
+        /// One frame at the next tick (the first one full).
+        fn frame(&mut self) {
+            self.delta.reset();
+            self.delta.target = PresentTime {
+                host_ns: 1_000_000_000 + self.tick * TICK_NS,
+            };
+            let at = self.now();
+            let _ = self
+                .phases
+                .frame_sampled(self.tick == 0, at, &mut self.delta);
+            self.tick += 1;
+        }
+
+        fn frames(&mut self, n: u64) {
+            for _ in 0..n {
+                self.frame();
+            }
+        }
+
+        /// The nodes whose body is a `B`, in preorder.
+        fn nodes<B: Body>(&self) -> Vec<NodeId> {
+            let mut out = Vec::new();
+            let mut stack = vec![self.phases.root()];
+            while let Some(id) = stack.pop() {
+                if self.phases.body::<B>(id).is_some() {
+                    out.push(id);
+                }
+                if let Some(children) = self.phases.nodes().children(id) {
+                    let mut kids: Vec<_> = children.into_iter().collect();
+                    kids.reverse();
+                    stack.extend(kids);
+                }
+            }
+            out
+        }
+
+        /// The one node whose body is a `B`.
+        fn only<B: Body>(&self) -> NodeId {
+            let nodes = self.nodes::<B>();
+            assert_eq!(nodes.len(), 1, "one {}", std::any::type_name::<B>());
+            nodes[0]
+        }
+
+        /// Press and release `node` at its centre, then move the pointer
+        /// off every control, before the next frame.
+        fn click(&mut self, node: NodeId) {
+            let r = self.phases.abs_rect(node).expect("mounted");
+            let at = Point::new(r[0] + 0.5 * r[2], r[1] + 0.5 * r[3]);
+            let stamp = Stamp::at(self.now());
+            let mut pending = Pending::default();
+            pending.push(Input::Down {
+                button: PointerButton::Primary,
+                at,
+                modifiers: Modifiers::NONE,
+                stamp,
+            });
+            pending.push(Input::Up {
+                button: PointerButton::Primary,
+                at,
+                modifiers: Modifiers::NONE,
+                stamp,
+            });
+            pending.push(Input::Move {
+                at: Point::new(4.0, 4.0),
+                stamp,
+            });
+            let now = self.now();
+            self.phases.dispatch(&mut pending, now);
+        }
+
+        fn lane(&self, node: NodeId) -> &LaneBody {
+            self.phases.body::<LaneBody>(node).expect("a lane")
+        }
+
+        fn value(&self, node: NodeId) -> f32 {
+            self.lane(node).value()
+        }
+
+        /// Nothing waits for a frame, now or at any later time.
+        fn idle(&self) -> bool {
+            !self.phases.wants_frame() && self.phases.next_anim_deadline(self.now()).is_none()
+        }
+
+        /// The overlay band's records the last frame published.
+        fn band(&self) -> Vec<EmitterRec> {
+            let Some(id) = self.phases.band_segment_id() else {
+                return Vec::new();
+            };
+            let mut out = Vec::new();
+            for segment in self.delta.segments().iter().filter(|s| s.id == id) {
+                for run in self.delta.runs_of(segment) {
+                    if let Some(records) = self.delta.run_records::<EmitterRec>(run) {
+                        out.extend_from_slice(records);
+                    }
+                }
+            }
+            out
+        }
+
+        fn row_of(&self, node: NodeId) -> Option<u32> {
+            self.phases
+                .origin_row(node)
+                .and_then(|p| RowIndex::new(p.index()).ok())
+                .map(RowIndex::get)
+        }
+
+        fn set_motion(&mut self, mode: MotionMode) {
+            let key = SetMotion {
+                themes: self.catalog.themes,
+                state: self.catalog.state,
+                mode,
+            };
+            key.toggle(&mut self.phases.lease());
+        }
+
+        fn set_ambients(&mut self, on: bool) {
+            let _ = self
+                .phases
+                .lease()
+                .update(self.catalog.state, |s, m| s.ambients.set(m, on));
+        }
+
+        /// The lanes: six curves, three springs, the follow strip.
+        fn lanes(&self) -> Vec<NodeId> {
+            let lanes = self.nodes::<LaneBody>();
+            assert_eq!(lanes.len(), 10);
+            lanes
+        }
+    }
+
+    #[test]
+    fn the_window_opens_idle_and_fits_1280_by_800() {
+        let mut rig = Rig::new();
+        rig.frame();
+        assert!(rig.idle(), "nothing moves at open");
+        assert_eq!(rig.phases.band_stats().live_emitters, 0);
+        let mut stack = vec![rig.phases.root()];
+        let mut seen = 0;
+        while let Some(id) = stack.pop() {
+            let r = rig.phases.abs_rect(id).expect("mounted");
+            assert!(
+                r[0] >= 0.0 && r[1] >= 0.0 && r[0] + r[2] <= 1_280.5 && r[1] + r[3] <= 800.5,
+                "node {id:?} at {r:?} lies outside 1280 x 800"
+            );
+            seen += 1;
+            if let Some(children) = rig.phases.nodes().children(id) {
+                stack.extend(children);
+            }
+        }
+        assert!(seen > 100, "{seen} nodes");
+    }
+
+    #[test]
+    fn play_starts_a_track_on_every_curve_lane_and_ends_each_after_900_ms() {
+        let mut rig = Rig::new();
+        let lanes = rig.lanes();
+        let curves = &lanes[..6];
+        let play = rig.only::<ButtonBody<SendLanes<6>, ()>>();
+        rig.click(play);
+        // The frame about to run stamps every track a lead before it.
+        let start = rig.now() - LEAD;
+        rig.frame();
+        for &lane in curves {
+            assert!(rig.value(lane) > 0.0, "every curve lane started");
+        }
+        assert!(rig.phases.next_anim_deadline(rig.now()).is_some());
+        // 450 ms in: Snap is at its end, Linear about half way. A step
+        // builds and lays out nothing; once Play's own press ease has
+        // ended (with its one Paint back onto its origin row,
+        // `chassis.rs` `write_props`), a step runs the six lanes' Props
+        // and nothing else.
+        while rig.at(rig.tick - 1) - start < Duration::from_micros(449_990) {
+            let before = rig.phases.visits();
+            rig.frame();
+            let ran = rig.phases.visits().since(before);
+            for lane in [BUILD, MEASURE, PLACE] {
+                assert_eq!(ran.lane(lane), 0, "lane {lane} ran");
+            }
+            if rig.at(rig.tick - 1) - start > Duration::from_millis(250) {
+                assert_eq!(ran.lane(PAINT), 0, "a step paints nothing");
+                assert!(ran.lane(PROPS) <= 6, "the lanes' Props alone");
+            }
+        }
+        let at = (rig.at(rig.tick - 1) - start).as_secs_f32() / 0.9;
+        assert!((rig.value(curves[0]) - at).abs() < 1e-3, "Linear at {at}");
+        assert!((rig.value(curves[0]) - 0.5).abs() < 0.01);
+        assert_eq!(rig.value(curves[5]), 1.0, "Snap");
+        assert!(rig.value(curves[1]) > rig.value(curves[0]), "EaseOut leads");
+        // Past 900 ms every dot is at its end, and the window rests.
+        while rig.at(rig.tick - 1) - start < super::gallery::TRAVEL {
+            rig.frame();
+        }
+        for &lane in curves {
+            assert_eq!(rig.value(lane), 1.0, "at the end");
+        }
+        rig.frame();
+        assert!(rig.idle());
+    }
+
+    /// Finding: a Snap track is at its end from its first frame, but it is
+    /// settled only after its duration (`Track::is_settled`,
+    /// `kui-core/src/anim.rs`), so the Snap lane's Props runs every frame
+    /// for 900 ms writing nothing new.
+    #[test]
+    #[ignore = "finding: a Snap track keeps its node's Props running for its whole duration"]
+    fn a_snap_lane_rests_once_it_is_at_its_end() {
+        let mut rig = Rig::new();
+        let play = rig.only::<ButtonBody<SendLanes<6>, ()>>();
+        rig.click(play);
+        rig.frames(40);
+        let before = rig.phases.visits();
+        rig.frame();
+        let ran = rig.phases.visits().since(before);
+        assert_eq!(ran.lane(PROPS), 5, "the five lanes still moving, not Snap");
+    }
+
+    #[test]
+    fn play_again_mid_flight_sends_the_curves_back_from_where_they_are() {
+        let mut rig = Rig::new();
+        let lanes = rig.lanes();
+        let play = rig.only::<ButtonBody<SendLanes<6>, ()>>();
+        rig.click(play);
+        rig.frames(30);
+        let linear = rig.value(lanes[0]);
+        assert!(linear > 0.2 && linear < 0.5, "{linear}");
+        rig.click(play);
+        rig.frame();
+        let back = rig.value(lanes[0]);
+        assert!(
+            back < linear && linear - back < 0.02,
+            "{linear} then {back}"
+        );
+        rig.frame();
+        assert!(rig.value(lanes[0]) < back, "heading back");
+    }
+
+    #[test]
+    fn toggle_ends_mid_flight_keeps_each_springs_velocity() {
+        let mut rig = Rig::new();
+        let lanes = rig.lanes();
+        let springs = &lanes[6..9];
+        let toggle = rig.only::<ButtonBody<SendLanes<3>, ()>>();
+        rig.click(toggle);
+        let first = rig.now() - LEAD;
+        rig.frames(12);
+        rig.click(toggle);
+        let turn = rig.now() - LEAD;
+        let sample = rig.now();
+        rig.frame();
+        for &lane in springs {
+            let Some(LaneKind::Spring(config)) = rig.lane(lane).kind() else {
+                panic!("a spring lane");
+            };
+            let (pos, vel) = Spring::new(0.0, 0.0, SPAN, first, config).sample(turn, SCALE);
+            assert!(vel > 100.0, "mid-flight toward the far end: {vel}");
+            let kept = Spring::new(pos, vel, 0.0, turn, config).sample(sample, SCALE);
+            let dropped = Spring::new(pos, 0.0, 0.0, turn, config).sample(sample, SCALE);
+            assert!(
+                (kept.0 - dropped.0).abs() > 1.0,
+                "a kept velocity and a dropped one differ"
+            );
+            let body = rig.lane(lane);
+            assert!(
+                (body.value() - kept.0).abs() < 0.05,
+                "position {} for {:?}",
+                body.value(),
+                kept
+            );
+            assert!(
+                (body.velocity() - kept.1).abs() < 0.5,
+                "velocity {} for {:?}",
+                body.velocity(),
+                kept
+            );
+        }
+    }
+
+    #[test]
+    fn off_snaps_a_curve_lane_in_flight_to_its_end_on_the_next_frame() {
+        let mut rig = Rig::new();
+        let lanes = rig.lanes();
+        let play = rig.only::<ButtonBody<SendLanes<6>, ()>>();
+        rig.click(play);
+        rig.frames(10);
+        let linear = rig.value(lanes[0]);
+        assert!(linear > 0.0 && linear < 0.2, "{linear}");
+        rig.set_motion(MotionMode::Off);
+        rig.frame();
+        for &lane in &lanes[..6] {
+            assert_eq!(rig.value(lane), 1.0, "snapped to its end");
+        }
+        assert_eq!(rig.phases.motion_mode(), MotionMode::Off);
+        rig.frame();
+        assert!(rig.idle());
+    }
+
+    #[test]
+    fn calm_keeps_an_ease_playing_and_rests_the_drift() {
+        let mut rig = Rig::new();
+        rig.set_ambients(true);
+        rig.frame();
+        assert_eq!(rig.phases.band_stats().live_emitters, 1, "the drift plays");
+        assert!(rig.phases.next_anim_deadline(rig.now()).is_some());
+        rig.set_motion(MotionMode::Calm);
+        let lanes = rig.lanes();
+        let play = rig.only::<ButtonBody<SendLanes<6>, ()>>();
+        rig.click(play);
+        rig.frames(20);
+        let a = rig.value(lanes[0]);
+        rig.frame();
+        let b = rig.value(lanes[0]);
+        assert!(0.0 < a && a < b && b < 1.0, "the ease plays: {a} then {b}");
+        rig.frames(110);
+        assert_eq!(rig.value(lanes[0]), 1.0);
+        assert_eq!(
+            rig.phases.band_stats().live_emitters,
+            1,
+            "the drift is still registered"
+        );
+        assert!(rig.idle(), "and rests: no frame is due");
+    }
+
+    #[test]
+    fn fire_plays_app0_on_the_watcher_alone() {
+        let mut rig = Rig::new();
+        let fire = rig.only::<ButtonBody<Action<GalleryState, ()>, ()>>();
+        let watcher = rig.only::<ButtonBody<(), CueWatch<GalleryState, u32>>>();
+        let (fire_row, watcher_row) = (rig.row_of(fire), rig.row_of(watcher));
+        assert!(watcher_row.is_some() && fire_row != watcher_row);
+        for shot in 1..=2_u32 {
+            rig.click(fire);
+            rig.frame();
+            let fired = {
+                let lease = rig.phases.lease();
+                *lease
+                    .state(rig.catalog.state)
+                    .expect("state")
+                    .fired
+                    .get(&lease)
+            };
+            assert_eq!(fired, shot);
+            let band = rig.band();
+            let bursts: Vec<_> = band
+                .iter()
+                .filter(|r| r.count() == 40 && r.life_ms() == APP_BURST.life_ms)
+                .collect();
+            assert_eq!(bursts.len(), 1, "one App0 burst: {band:?}");
+            assert_eq!(Some(bursts[0].row), watcher_row, "on the watcher");
+            assert!(
+                band.iter()
+                    .all(|r| Some(r.row) == watcher_row || Some(r.row) == fire_row),
+                "nothing else played"
+            );
+            rig.frames(120);
+        }
+    }
+
+    #[test]
+    fn run_ambients_mounts_a_drift_and_off_empties_the_band_and_idles() {
+        let mut rig = Rig::new();
+        rig.set_ambients(true);
+        rig.frame();
+        let stats = rig.phases.band_stats();
+        assert_eq!(
+            stats.live_emitters, 1,
+            "the drift's band item, and no pulse"
+        );
+        let loops: Vec<_> = rig
+            .band()
+            .into_iter()
+            .filter(EmitterRec::is_looping)
+            .collect();
+        assert_eq!(loops.len(), 1);
+        // The readout's `gaps` read a gap past one refresh as a late step:
+        // the drift must change perceptibly within a 240 Hz refresh.
+        for scale in [1.0, SCALE] {
+            assert!(
+                loops[0].loop_step_ns(scale) < 4_166_666,
+                "the drift steps every refresh"
+            );
+        }
+        assert!(rig.phases.next_anim_deadline(rig.now()).is_some());
+        rig.frames(30);
+        rig.set_ambients(false);
+        rig.frame();
+        assert_eq!(
+            rig.phases.band_stats().live_emitters,
+            0,
+            "the band is empty"
+        );
+        rig.frame();
+        assert!(rig.idle(), "the window goes idle");
+    }
+
+    /// The records the last frame published on `node`'s row that `pick`
+    /// takes.
+    fn played(rig: &Rig, node: NodeId, pick: impl Fn(&EmitterRec) -> bool) -> usize {
+        let row = rig.row_of(node);
+        rig.band()
+            .iter()
+            .filter(|r| Some(r.row) == row && pick(r))
+            .count()
+    }
+
+    fn is_burst(count: u16, life_ms: u16) -> impl Fn(&EmitterRec) -> bool {
+        move |r| {
+            r.kind() == Some(EmitterKind::Burst) && r.count() == count && r.life_ms() == life_ms
+        }
+    }
+
+    fn is_ring(life_ms: u16) -> impl Fn(&EmitterRec) -> bool {
+        move |r| r.kind() == Some(EmitterKind::Ring) && r.life_ms() == life_ms
+    }
+
+    /// Press Tab (down and up) before the next frame.
+    fn tab(rig: &mut Rig) {
+        let stamp = Stamp::at(rig.now());
+        let mut pending = Pending::default();
+        for pressed in [true, false] {
+            let text = pending.text("");
+            pending.push(Input::Key {
+                key: Key::Named(NamedKey::Tab),
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+                text,
+                stamp,
+            });
+        }
+        let now = rig.now();
+        rig.phases.dispatch(&mut pending, now);
+    }
+
+    #[test]
+    fn each_keys_own_effect_plays_on_its_cue() {
+        let mut rig = Rig::new();
+        // The Controls panel's four finishes and Disabled, then Burst,
+        // Ring, Sparks and Focus.
+        let keys = rig.nodes::<ButtonBody<(), ()>>();
+        assert_eq!(keys.len(), 9);
+        let [burst_key, ring_key, sparks_key, focus_key] = [keys[5], keys[6], keys[7], keys[8]];
+        rig.click(burst_key);
+        rig.frame();
+        assert_eq!(
+            played(&rig, burst_key, is_burst(24, 700)),
+            1,
+            "Activate: a burst"
+        );
+        rig.click(ring_key);
+        rig.frame();
+        assert_eq!(played(&rig, ring_key, is_ring(500)), 1, "PressIn: a ring");
+        rig.click(sparks_key);
+        rig.frame();
+        assert_eq!(
+            played(&rig, sparks_key, is_burst(16, 500)),
+            1,
+            "Blocked: sparks"
+        );
+        let mut tabs = 0;
+        while rig.phases.focused() != Some(focus_key) {
+            assert!(tabs < 64, "Tab reaches the Focus key");
+            tab(&mut rig);
+            rig.frame();
+            tabs += 1;
+        }
+        assert_eq!(played(&rig, focus_key, is_ring(450)), 1, "FocusIn: a ring");
+    }
+
+    #[test]
+    fn a_still_feel_skips_every_cue_effect_but_the_lanes_and_the_palette_fade_move() {
+        let mut rig = Rig::new();
+        let themes = rig.catalog.themes;
+        assert!(themes.set_feel(&mut rig.phases.lease(), rig.catalog.still));
+        rig.frames(2);
+        let keys = rig.nodes::<ButtonBody<(), ()>>();
+        rig.click(keys[5]);
+        rig.frame();
+        assert_eq!(played(&rig, keys[5], |_| true), 0, "no burst under Still");
+        assert_eq!(rig.phases.band_stats().live_emitters, 0);
+        let play = rig.only::<ButtonBody<SendLanes<6>, ()>>();
+        rig.click(play);
+        rig.frames(10);
+        let linear = rig.lanes()[0];
+        assert!(rig.value(linear) > 0.0, "the lanes move");
+        let _ = themes.set_palette(&mut rig.phases.lease(), rig.catalog.palettes[1]);
+        rig.frame();
+        assert!(rig.phases.palette_fading(), "the palette cross-fades");
+    }
+
+    #[test]
+    fn the_follow_dot_springs_after_the_pointer() {
+        let mut rig = Rig::new();
+        let strip = rig.lanes()[9];
+        let r = rig.phases.abs_rect(strip).expect("mounted");
+        let to = |share: f32| Point::new(r[0] + share * r[2], r[1] + 0.5 * r[3]);
+        for share in [0.75, 0.25] {
+            let mut pending = Pending::default();
+            pending.push(Input::Move {
+                at: to(share),
+                stamp: Stamp::at(rig.now()),
+            });
+            let now = rig.now();
+            rig.phases.dispatch(&mut pending, now);
+            rig.frames(90);
+            let want = share * r[2] - 6.0;
+            assert!(
+                (rig.value(strip) - want).abs() < 0.5,
+                "at {} for {want}",
+                rig.value(strip)
+            );
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // The readout
+    // -----------------------------------------------------------------------
+
+    /// A timed record of frame `id`, presented at `presented_ns`.
+    fn record(id: u64, presented_ns: u64) -> FrameTimings {
+        let mut rec = FrameTimings::new(id);
+        rec.native_period_ns = TICK_NS;
+        rec.link_target = presented_ns;
+        rec.presented_ns = presented_ns;
+        rec.presented_source = PresentedSource::DrawablePresentedTime;
+        rec.outcome = FrameOutcome::Submitted;
+        rec.kind = Some(FrameKind::Animation);
+        rec.stamps_ns[FrameStage::ProduceStart.index()] = presented_ns - 3_000_000;
+        rec.stamps_ns[FrameStage::PresentCalled.index()] = presented_ns - 1_000_000;
+        rec
+    }
+
+    const STEP: Option<Seen> = Some(Seen {
+        target_ns: 0,
+        visited: 0,
+    });
+
+    /// A build that planned refresh `target_ns` and visited `visited` nodes.
+    const fn built(target_ns: u64, visited: u64) -> Seen {
+        Seen { target_ns, visited }
+    }
+
+    #[test]
+    fn a_frame_is_late_against_the_refresh_its_build_planned() {
+        let mut tally = Tally::default();
+        let mut chain = None;
+        let t = 10 * TICK_NS;
+        // On time, and half a period late or less: on time.
+        tally.fold(&record(1, t), Some(built(t, 5)), &mut chain);
+        tally.fold(&record(2, t + TICK_NS / 2), Some(built(t, 5)), &mut chain);
+        // A refresh past the planned one: late, though the ring's own
+        // (replanned) target is met.
+        tally.fold(&record(3, t + TICK_NS), Some(built(t, 5)), &mut chain);
+        // No drawable time: neither timed nor late.
+        let mut untimed = record(4, t + 3 * TICK_NS);
+        untimed.presented_source = PresentedSource::PresentCallLowerBound;
+        tally.fold(&untimed, Some(built(t, 5)), &mut chain);
+        assert_eq!((tally.timed, tally.late), (3, 1));
+        assert_eq!(tally.amb, 0, "nodes were visited");
+        assert_eq!(tally.max_produce_ns, 2_000_000);
+        assert_eq!(tally.period_ns, TICK_NS);
+    }
+
+    #[test]
+    fn ambient_steps_count_their_gaps_and_any_other_frame_breaks_the_run() {
+        let mut tally = Tally::default();
+        let mut chain = None;
+        let mut at = 100 * TICK_NS;
+        let mut id = 1;
+        let mut step =
+            |tally: &mut Tally, chain: &mut Option<u64>, refreshes: u64, seen: Option<Seen>| {
+                at += refreshes * TICK_NS;
+                let mut rec = record(id, at);
+                if seen != STEP {
+                    rec.kind = Some(FrameKind::Input);
+                    rec.input_count = 1;
+                }
+                tally.fold(&rec, seen, chain);
+                id += 1;
+            };
+        // Steps a refresh apart, one two apart (F-446), then a frame with
+        // input: the gap across it is not counted.
+        for gap in [0, 1, 1, 2, 1] {
+            step(&mut tally, &mut chain, gap, STEP);
+        }
+        step(&mut tally, &mut chain, 1, Some(built(0, 9)));
+        step(&mut tally, &mut chain, 2, STEP);
+        assert_eq!(tally.amb, 6);
+        let mut gaps = [0; GAPS];
+        gaps[1] = 3;
+        gaps[2] = 1;
+        assert_eq!(tally.gaps, gaps);
+        assert_eq!(tally.missed(), 1, "the gap past one refresh");
+        // A frame whose build the hooks did not see is not a step.
+        assert!(!super::ambient_step(&record(99, at), None));
+    }
+
+    #[test]
+    fn the_lines_name_every_reading() {
+        let mut gaps = [0; GAPS];
+        gaps[1] = 118;
+        gaps[2] = 1;
+        let tally = Tally {
+            timed: 119,
+            period_ns: TICK_NS,
+            max_produce_ns: 3_120_000,
+            amb: 120,
+            gaps,
+            ..Tally::default()
+        };
+        let counts = Counts {
+            built: 121,
+            shown: 121,
+            replans: 0,
+        };
+        let allocs = Allocs { none: 0, own: 0 };
+        assert_eq!(
+            line(Duration::from_secs(12), counts, &tally, allocs),
+            "motion_gallery: 12.0 s | built 121 shown 121 | period 8.333 ms (120.0 Hz) \
+             | late 0 of 119 | replans 0 | max produce->present 3.12 ms | amb steps 120 late 0 \
+             gaps 1:118 2:1 | allocs none 0 own 0"
+        );
+        assert!(
+            summary(Duration::from_secs(40), counts, &tally, allocs)
+                .contains("gaps 1:118 2:1 (over 1 refresh: 1)")
+        );
+        assert!(line(Duration::ZERO, counts, &Tally::default(), allocs).contains("period ? "));
+    }
+
+    #[test]
+    fn the_hooks_allocate_nothing() {
+        let probe = Arc::new(Probe::new());
+        let mut hooks = hooks(&probe);
+        let mut phases = Phases::new(Config::default(), || {}, ());
+        let visits = phases.visits();
+        let mut lease = phases.lease();
+        let mut presented = hooks.presented.take().expect("a presented hook");
+        let before = Snapshot::now();
+        for frame_id in 1..=64 {
+            (hooks.before)(&mut lease, frame_id, 1_000 * frame_id, visits);
+            (hooks.after)(frame_id, visits, true);
+            presented(frame_id, false);
+        }
+        assert_eq!(Snapshot::now().since(before).allocs(), 0);
+        assert_eq!(
+            probe.seen(64),
+            Some(Seen {
+                target_ns: 64_000,
+                visited: 0,
+            })
+        );
+        assert_eq!(probe.seen(SLOTS_PLUS_64), None, "a slot holds one frame");
+    }
+
+    const SLOTS_PLUS_64: u64 = super::SLOTS as u64 + 64;
+}

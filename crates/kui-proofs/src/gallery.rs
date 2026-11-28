@@ -186,6 +186,8 @@ pub struct LaneBody {
     target: f32,
     /// The value Props last wrote.
     value: f32,
+    /// The velocity Props last read (units per second).
+    velocity: f32,
     /// The size Paint last drew at.
     size: Size,
     /// The row Props last wrote.
@@ -199,9 +201,29 @@ impl LaneBody {
             at_end: false,
             target: 0.0,
             value: 0.0,
+            velocity: 0.0,
             size: Size::ZERO,
             written: None,
         }
+    }
+
+    /// The value Props last wrote: 0 to 1 on a curve lane, 0 to [`SPAN`]
+    /// on a spring lane, points on the follow strip.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub const fn value(&self) -> f32 {
+        self.value
+    }
+
+    /// The velocity Props last read, in units per second.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub const fn velocity(&self) -> f32 {
+        self.velocity
+    }
+
+    /// The lane's kind, once built.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub const fn kind(&self) -> Option<LaneKind> {
+        self.kind
     }
 
     /// Send lane `node`'s dot to its other end: a track or a spring on its
@@ -305,6 +327,7 @@ impl Body for LaneBody {
             return;
         };
         self.value = cx.anim_value(CH_DOT).unwrap_or(self.target);
+        self.velocity = cx.anim_velocity(CH_DOT).unwrap_or(0.0);
         let Some(row) = cx.row(0) else {
             return;
         };
