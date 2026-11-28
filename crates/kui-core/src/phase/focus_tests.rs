@@ -658,6 +658,78 @@ fn a_keys_captors_key_handler_keeps_the_capture() {
     assert_eq!(w.send(&[mv(240.0, 210.0)]), ["grip move 40 10"]);
 }
 
+/// A `KEYS` captor whose handler unmounts the focus's popup and passes the
+/// key: the key goes on up the path the focus had, to its live `KEYS`
+/// ancestors, and the focus falls to the deepest live `FOCUSABLE` node on
+/// that path.
+#[test]
+fn a_keys_captor_that_unmounts_the_focus_keeps_its_path() {
+    let esc = Key::Named(NamedKey::Escape);
+    let mut w = Win::new();
+    let root = w.root();
+    let card = w.add(
+        root,
+        "card",
+        [100.0, 100.0, 500.0, 500.0],
+        how(FOCUSABLE | KEYS, false),
+    );
+    let popup = w.add(card, "popup", [10.0, 10.0, 300.0, 300.0], PLAIN);
+    let fd = w.add(popup, "field", [10.0, 10.0, 100.0, 30.0], field());
+    let grip = w.add(
+        root,
+        "grip",
+        [700.0, 100.0, 50.0, 50.0],
+        how(KEYS | POINTER, false),
+    );
+    {
+        let mut lease = w.phases.lease();
+        let pad = lease.body_mut::<Pad>(grip).unwrap();
+        pad.drags = true;
+        pad.unmounts_on = ("key Named(Escape)", Some(popup));
+    }
+    w.frame();
+    click(&mut w, 125.0, 125.0);
+    w.send(&[down(710.0, 110.0), mv(730.0, 110.0)]);
+    assert_eq!(
+        (w.phases.focused(), w.phases.captor()),
+        (Some(fd), Some(grip))
+    );
+    assert_eq!(
+        press(&mut w, esc, Modifiers::NONE),
+        [
+            r#"grip key Named(Escape) "" @700 100"#,
+            r#"card key Named(Escape) "" @100 100"#
+        ]
+    );
+    w.frame();
+    w.phases.rehover(w.now);
+    assert_eq!(w.phases.focused(), Some(card));
+}
+
+/// A `KEYS` captor that unmounts itself on the key it handles holds the
+/// pointer no longer: the next key goes to the focus.
+#[test]
+fn a_keys_captor_that_unmounts_itself_lets_the_focus_hear_keys() {
+    let esc = Key::Named(NamedKey::Escape);
+    let mut w = Win::new();
+    let (grip, field) = grip_and_field(&mut w, true);
+    w.phases.lease().body_mut::<Pad>(grip).unwrap().unmounts_on = ("key Named(Escape)", Some(grip));
+    w.frame();
+    click(&mut w, 10.0, 10.0);
+    w.send(&[down(210.0, 210.0), mv(230.0, 210.0)]);
+    assert_eq!(
+        press(&mut w, esc, Modifiers::NONE),
+        [r#"grip key Named(Escape) "" @200 200"#]
+    );
+    w.send(&[mv(240.0, 210.0)]);
+    assert_eq!(w.phases.captor(), None);
+    assert_eq!(w.phases.focused(), Some(field));
+    assert_eq!(
+        press(&mut w, esc, Modifiers::NONE),
+        [r#"field key Named(Escape) "" @0 0"#]
+    );
+}
+
 /// A `KEYS` captor that handled a key's press holds the key: its release
 /// comes to the captor first while it captures, and a blur cancels the
 /// captor once, for the pointer's capture and the key both, and swallows

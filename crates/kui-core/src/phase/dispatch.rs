@@ -1294,8 +1294,8 @@ impl Phases {
     }
 
     /// A key input ([`Input::Key`]): swallowed when it is the rest of a
-    /// press a blur cancelled; else to the focus, held by the node that
-    /// handled its press, and an unhandled Tab moves the focus.
+    /// press a blur cancelled; else along the key route, held by the node
+    /// that handled its press, and an unhandled Tab moves the focus.
     #[inline(never)]
     fn key_input(&mut self, input: &Input, arena: &str, stamp: Stamp, now: Instant) {
         let Input::Key {
@@ -2146,6 +2146,12 @@ impl Phases {
     fn key_route(&mut self, event: &Event<'_>, stamp: Stamp, now: Instant) -> Option<NodeId> {
         let captor =
             (self.input.captor).filter(|&node| has(&self.tree.table, node, NodeFlags::KEYS));
+        // The focus's path is filled before the captor's handler runs: that
+        // may unmount the focus, and the rest of the route and the focus's
+        // fallback (`check_live`) then read the path the focus had.
+        if let Some(focus) = self.input.focus {
+            self.fill_focus_path(focus);
+        }
         if let Some(node) = captor {
             let hop = Hop {
                 node,
@@ -2155,8 +2161,7 @@ impl Phases {
                 return Some(node);
             }
         }
-        if let Some(focus) = self.input.focus {
-            self.fill_focus_path(focus);
+        if self.input.focus.is_some() {
             self.input.path.clone_from(&self.input.focus_path);
             self.keys_along(captor, event, stamp, now)
         } else if let Some(node) = self.key_root().filter(|&node| Some(node) != captor) {

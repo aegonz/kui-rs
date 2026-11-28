@@ -364,12 +364,12 @@ pub trait Body: Any + Send + 'static {
     fn semantics(&mut self, rd: &Rd<'_, lane::Semantics>, cx: &mut SemanticsCx) {}
     /// Input: `event`, at the produce point, before the frame. A node gets
     /// pointer events only with [`NodeFlags::POINTER`], and key events
-    /// when it has the focus or, with [`NodeFlags::KEYS`], when it holds
-    /// the pointer's capture (first, then), is on the focus's path, or is
-    /// the last root with `KEYS` while nothing has the focus. An unhandled
-    /// event bubbles to the next ancestor that takes it; the writes are a
-    /// lease's ([`EventCx::update`]), so they show in this frame. A
-    /// reconcile's child reads its props with [`EventCx::props`].
+    /// when it has the focus or, with [`NodeFlags::KEYS`], first when it
+    /// holds the pointer's capture, then when it is on the focus's path, or
+    /// when it is the last root with `KEYS` while nothing has the focus. An
+    /// unhandled event bubbles to the next ancestor that takes it; the
+    /// writes are a lease's ([`EventCx::update`]), so they show in this
+    /// frame. A reconcile's child reads its props with [`EventCx::props`].
     fn event(&mut self, cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
         Handled::No
     }
