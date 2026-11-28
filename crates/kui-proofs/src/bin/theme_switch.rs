@@ -32,8 +32,10 @@
 //!   is `ProduceStart -> Published`, `encode_ns` is `Acquired -> Submitted`,
 //!   and `gpu_ns` is Metal's `FrameTimings::gpu_cost_ns`) is at most one native
 //!   display period (`native_period_ns`), and every switch hits its initial
-//!   planned refresh with zero pacer replans (`!replanned && presented_ns <=
-//!   initial_link_target + native_period_ns / 2`). Full `ProduceStart ->
+//!   planned refresh with zero pacer replans: `!replanned`, and it reaches
+//!   the glass no more whole refreshes after `initial_link_target` than the
+//!   floor, the fewest over the measured switches ([`floor`]; a paced frame
+//!   lands floor·T after its target, F-449). Full `ProduceStart ->
 //!   PresentCalled` (which includes acquire wait and pacer hold) and
 //!   `req->glass` (`presented_ns - req_ns`) are printed as diagnostic context.
 //! - **Idle draws nothing:** across every inter-switch idle gap and the 2 s
@@ -96,6 +98,7 @@ mod showcase;
 
 use board::KEYS;
 use kui_counters::alloc::Counting;
+use kui_frame::refreshes_after_target;
 use kui_frame::timings::{FrameOutcome, PresentedSource};
 
 #[global_allocator]
@@ -188,6 +191,36 @@ impl SwitchSample {
             .saturating_add(self.encode_ns)
             .saturating_add(gpu)
     }
+}
+
+/// Whole refreshes from switch `s`'s initial planned target to its glass
+/// ([`refreshes_after_target`]); `None` when it did not present or has no
+/// reading.
+fn depth(s: &SwitchSample) -> Option<i64> {
+    if !s.presented {
+        return None;
+    }
+    refreshes_after_target(s.presented_ns, s.initial_link_target, s.native_period_ns)
+}
+
+/// The floor the switches are judged against (F-449): the lowest [`depth`]
+/// over the presented switches. A paced frame reaches the glass floor·T
+/// after its target (floor 2 on the 120 Hz panel), and the pacer counts a
+/// frame late only past its floor (`kui_frame::pacing`, rule 4), as
+/// `f165_read` reads it. Taken over the whole run, as the judge reads after
+/// it: the pacer had read the warm-up switches before the first measured
+/// one, so that one's own depth does not set it.
+fn floor(samples: &[SwitchSample]) -> Option<i64> {
+    samples.iter().filter_map(depth).min()
+}
+
+/// Whether switch `s` missed its initial planned refresh: replanned, or
+/// reaching the glass more whole refreshes after it than `floor`.
+fn missed(s: &SwitchSample, floor: Option<i64>) -> bool {
+    s.replanned
+        || depth(s)
+            .zip(floor)
+            .is_some_and(|(depth, floor)| depth > floor)
 }
 
 /// Complete run outcome judged against the pre-registered bars.
@@ -330,6 +363,7 @@ fn judge(outcome: &Outcome) -> u8 {
     let mut total_settle_app_allocs = 0_u64;
     let mut total_settle_own_allocs = 0_u64;
     let mut bad_control = 0_usize;
+    let floor = floor(&outcome.samples);
 
     for s in &outcome.samples {
         if s.presented {
@@ -346,7 +380,7 @@ fn judge(outcome: &Outcome) -> u8 {
             if s.replanned {
                 replanned_count += 1;
             }
-            if s.replanned || s.presented_ns > s.initial_link_target.saturating_add(period / 2) {
+            if missed(s, floor) {
                 missed_refreshes += 1;
             }
             if work > period {
@@ -373,11 +407,12 @@ fn judge(outcome: &Outcome) -> u8 {
         && presented_count == outcome.samples.len()
         && missed_refreshes == 0
         && over_period == 0;
+    let floor = floor.map_or_else(|| "?".to_owned(), |floor| floor.to_string());
     println!(
         "bar one-period switch (display {period_ms:.3} ms / {hz:.2} Hz): max work {:.3} ms \
-         (ui {:.3} + enc {:.3} + gpu {:.3}), missed refreshes {missed_refreshes} (replans \
-         {replanned_count}, window total {}), over-period {over_period} [diag: max build+present \
-         {:.3} ms, max req->glass {:.3} ms]: {}",
+         (ui {:.3} + enc {:.3} + gpu {:.3}), missed refreshes {missed_refreshes} (floor {floor}, \
+         replans {replanned_count}, window total {}), over-period {over_period} [diag: max \
+         build+present {:.3} ms, max req->glass {:.3} ms]: {}",
         ns_to_ms(max_work_ns),
         ns_to_ms(max_ui_ns),
         ns_to_ms(max_encode_ns),
@@ -1424,6 +1459,47 @@ mod tests {
         moved_target.samples[8].link_target = moved;
         moved_target.samples[8].presented_ns = moved;
         assert_eq!(judge(&moved_target), FAIL);
+    }
+
+    /// F-449: a paced frame reaches the glass floor·T after its target, so
+    /// against half a period every switch of a window run missed.
+    #[test]
+    fn switches_at_the_floor_pass_and_one_past_it_or_replanned_misses() {
+        let at_floor_2 = || {
+            let mut run = passing_outcome();
+            for s in &mut run.samples {
+                s.presented_ns = s.initial_link_target + 2 * PERIOD_120HZ;
+            }
+            run
+        };
+        let misses = |run: &Outcome| {
+            let floor = floor(&run.samples);
+            run.samples.iter().filter(|s| missed(s, floor)).count()
+        };
+        let on_time = at_floor_2();
+        assert_eq!(floor(&on_time.samples), Some(2));
+        assert_eq!(misses(&on_time), 0);
+        assert_eq!(judge(&on_time), PASS, "on time at floor 2");
+
+        // One switch a refresh past the floor.
+        let mut late = at_floor_2();
+        late.samples[9].presented_ns += PERIOD_120HZ;
+        assert_eq!(misses(&late), 1);
+        assert_eq!(judge(&late), FAIL);
+        // The first one too: the floor is the whole run's.
+        let mut first = at_floor_2();
+        first.samples[0].presented_ns += PERIOD_120HZ;
+        assert_eq!(misses(&first), 1, "the first switch does not set the floor");
+
+        // A replanned switch that made its moved target, floor·T later.
+        let mut replanned = at_floor_2();
+        let s = &mut replanned.samples[7];
+        s.replanned = true;
+        s.link_target = s.initial_link_target + PERIOD_120HZ;
+        s.presented_ns = s.link_target + 2 * PERIOD_120HZ;
+        assert_eq!(depth(s), Some(3));
+        assert_eq!(misses(&replanned), 1);
+        assert_eq!(judge(&replanned), FAIL);
     }
 
     #[test]
