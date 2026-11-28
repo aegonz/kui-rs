@@ -278,26 +278,30 @@ fn two_replies_before_an_apply_keep_the_newer() {
 #[test]
 fn cancel_drops_the_run_in_flight_and_restores_the_value_shown() {
     let runtime = workers(2);
-    let (started, runs) = mpsc::channel();
-    let (dropped, drops) = mpsc::channel();
+    let counts = Arc::new((AtomicUsize::new(0), AtomicUsize::new(0)));
+    let runs = Arc::clone(&counts);
+    let (started, run_started) = mpsc::channel();
     let (mut harness, st) = window(&runtime, Serve::default(), move |body| {
+        let runs = Arc::clone(&runs);
         let started = started.clone();
-        let canary = Canary(dropped.clone());
         async move {
             if body == "slow" {
-                let _canary = canary;
+                let _live = Live::enter(&runs);
                 let _ = started.send(());
                 std::future::pending::<()>().await;
             }
             Ok(format!("{body}!"))
         }
     });
+    let alive = || counts.0.load(Ordering::SeqCst);
     assert_eq!(try_start(&mut harness, st, "x"), Ok(ReqId::new(1)));
     assert_eq!(settled(&mut harness, st), ready(1, "x!"));
-    while drops.try_recv().is_ok() {}
     assert_eq!(start(&mut harness, st, "slow"), Ok(ReqId::new(2)));
-    runs.recv_timeout(SOON).expect("the slow run started");
-    // One in flight, and a second set beside it (unread, or taken).
+    run_started
+        .recv_timeout(SOON)
+        .expect("the slow run started");
+    // One in flight, and a second set beside it: unread at the cancel, or
+    // taken (it then supersedes the first, and runs until the cancel).
     assert_eq!(start(&mut harness, st, "slow"), Ok(ReqId::new(3)));
     harness.edit(|lease| {
         lease.update(st, |s, marks| s.call.get_mut().cancel(&mut s.found, marks));
@@ -307,13 +311,18 @@ fn cancel_drops_the_run_in_flight_and_restores_the_value_shown() {
         ready(3, "x!"),
         "nothing pending, the value shown kept"
     );
-    drops
-        .recv_timeout(SOON)
-        .expect("the run in flight was dropped");
+    let until = Instant::now() + SOON;
+    while alive() > 0 {
+        assert!(Instant::now() < until, "a run outlived the cancel");
+        std::thread::sleep(Duration::from_millis(1));
+    }
     for _ in 0..20 {
         harness.step();
         std::thread::sleep(Duration::from_millis(1));
     }
+    // A run that took request 3 just as the cancel landed has entered by
+    // now: none may be alive.
+    assert_eq!(alive(), 0, "every run the server started has dropped");
     assert_eq!(
         found(&mut harness, st),
         ready(3, "x!"),
