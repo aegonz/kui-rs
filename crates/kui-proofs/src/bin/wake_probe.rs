@@ -6,7 +6,7 @@
 //!
 //! It drives itself and needs no one at the screen: it opens a window,
 //! runs an idle phase and a busy phase, prints its tables, closes the window
-//! and exits. With the defaults the run takes about 2 minutes.
+//! and exits. With the defaults the run takes about 8 minutes.
 //!
 //! A driver thread pushes a "go" into a window inbox. Its handler runs on the
 //! UI thread inside the frame's build: it changes the scene (so the frame
@@ -22,7 +22,10 @@
 //! - **direct**: deferral on, the send through an outbox made with
 //!   `direct_wake`, which wakes at once.
 //!
-//! The phases:
+//! The phases, each started once the window has presented `SETTLE_FRAMES`
+//! (5) frames of its own (idle: one per feed tick; busy: the feed's), never
+//! on the window's first builds (w-2's first go landed on the window's
+//! second build, which made no present call):
 //! - **idle**: one go every 250 ms, so each is the first frame after a rest;
 //! - **busy**: a feed at 240 Hz keeps frames at the display's rate, with 8
 //!   producer tasks sending flat out on the runtime's 4 workers, and a go
@@ -43,8 +46,10 @@
 //!   a frame at 120 Hz (4.17 ms). Above it, the number goes to the manager
 //!   before the merge.
 //! - **Lateness**: the margin's p1 on go frames, on, at most 100 µs below
-//!   off's, idle and busy. With 100 idle gos an arm the p1 is the second
-//!   smallest margin, so the bar catches a systematic shift; a rare call
+//!   off's, idle and busy. With 510 gos an arm in each phase (the defaults,
+//!   registered before w-3) the p1 is the sixth smallest margin, five frames
+//!   below it (w-2's 100 rested it on one frame), so the bar catches a
+//!   systematic shift, not one or two slow frames; a rare call
 //!   made late by a wake blocked in the hold is read from the minimum,
 //!   printed on the same line (the manager's note on Fable's P-6).
 //!
@@ -52,10 +57,16 @@
 //! the inbox never refused a go, and the counts match the arms: on, each
 //! go's frame held one wake and made none directly; off, it held none and
 //! made one directly; direct, neither. Nothing else woke a task directly on
-//! the UI thread.
+//! the UI thread. And each phase settled: idle, each settle frame presented
+//! within 1 s of its tick; busy, the feed presented `SETTLE_FRAMES` frames in
+//! its 1 s. Every go's line says whether its handler ran inside a build
+//! (`in_build`: 0 means the go was ingested outside one, and its `frame` is
+//! an earlier frame's); a go whose frame did not present also says what that
+//! frame's build said, and the window's ingest-only steps from its push to
+//! its start.
 //!
 //! Environment: `WAKE_PROBE_IDLE_GOS` and `WAKE_PROBE_BUSY_GOS` (defaults
-//! 300 and 600, each rounded down to a whole number of rotations), and
+//! 1530 and 1530, each rounded down to a whole number of rotations), and
 //! `WAKE_PROBE_OUT`, a file for one line per go.
 //!
 //! Exit status: 0 when both bars pass, 1 when one is above its bar, 2 when
@@ -134,9 +145,11 @@ mod probe {
     /// The most gos a run sends, and the frame ring's slots (a slot is
     /// written again only this many frames later). The judge reads every
     /// go's frame after both phases, so the ring holds the whole run: at
-    /// 165 Hz its 65,536 frames are 6.6 minutes, and a default run is about
-    /// 2 (the busy phase alone presents about 5,000). A wrapped slot reads
-    /// as a go whose frame did not present, so the run does not count.
+    /// 165 Hz its 65,536 frames are 6.6 minutes of continuous frames. A
+    /// default run presents about 14,000: the idle phase one a go (1,530),
+    /// the busy phase's 78 s at the display's rate (about 12,900 at 165 Hz).
+    /// A wrapped slot reads as a go whose frame did not present, so the run
+    /// does not count.
     const MAX_GOS: usize = 4_096;
     const SLOTS: usize = 1 << 16;
     /// The gap between two gos, idle and busy.
@@ -148,6 +161,14 @@ mod probe {
     const WORKERS: usize = 4;
     /// How long a go has to start before it counts as lost.
     const START_TIMEOUT: Duration = Duration::from_secs(1);
+    /// The frames the window presents before each phase's first go (F-497
+    /// w-2: its first go landed on the window's second build, which made
+    /// no present call).
+    const SETTLE_FRAMES: u64 = 5;
+    /// The gos an arm registered before w-3 for each phase (the manager's
+    /// ruling on the lateness bar: its p1 rests on at least five frames).
+    /// A run asked for fewer prints a warning before it starts.
+    const REGISTERED_ARM: usize = 510;
 
     /// The exit statuses.
     const PASS: u8 = 0;
@@ -214,10 +235,28 @@ mod probe {
         started: Box<[AtomicU64]>,
         /// The frame whose build handled the go.
         frame_of: Box<[AtomicU64]>,
+        /// By go: 1 when its handler ran inside a build (between the
+        /// probe's `before` and `after`), 0 when outside one (an ingest
+        /// while covered, say), so `frame_of` names an earlier frame.
+        in_build: Box<[AtomicU64]>,
+        /// By go: the window's ingest-only steps at its push and once it
+        /// started (w-2's go 0: was its frame skipped, or the go ingested?).
+        /// The count is published at the end of its step, so an off or
+        /// direct go (woken inside the step) can read one low at its start:
+        /// `in_build` is the signal, and the next go's push count the
+        /// settled one.
+        ingests_pushed: Box<[AtomicU64]>,
+        ingests_started: Box<[AtomicU64]>,
         /// The frame building now (the probe's `before`), and the counts
         /// at its start.
         building: AtomicU64,
+        /// Whether a build is running now: set by `before`, cleared by
+        /// `after`.
+        in_build_now: AtomicBool,
         at_build: Held,
+        /// By frame slot: what the probe's `after` saw, `frame_id << 1`
+        /// with the low bit set when the build said the frame presents.
+        built: Box<[AtomicU64]>,
         /// By frame slot: the frame id (written last), its stage stamps,
         /// its target, and what its frame did with held wakes.
         frame_id: Box<[AtomicU64]>,
@@ -248,8 +287,13 @@ mod probe {
                 send_ns: atomics(MAX_GOS),
                 started: atomics(MAX_GOS),
                 frame_of: atomics(MAX_GOS),
+                in_build: atomics(MAX_GOS),
+                ingests_pushed: atomics(MAX_GOS),
+                ingests_started: atomics(MAX_GOS),
                 building: AtomicU64::new(0),
+                in_build_now: AtomicBool::new(false),
                 at_build: Held::default(),
+                built: atomics(SLOTS),
                 frame_id: atomics(SLOTS),
                 stages: atomics(SLOTS * STAGES.len()),
                 target: atomics(SLOTS),
@@ -265,6 +309,14 @@ mod probe {
         fn building(&self, frame_id: u64) {
             self.at_build.note();
             self.building.store(frame_id, Ordering::Relaxed);
+            self.in_build_now.store(true, Ordering::Relaxed);
+        }
+
+        /// The probe's `after`: frame `frame_id`'s build is done, and says
+        /// whether the frame presents.
+        fn built(&self, frame_id: u64, present: bool) {
+            self.in_build_now.store(false, Ordering::Relaxed);
+            self.built[slot(frame_id)].store(frame_id << 1 | u64::from(present), Ordering::Relaxed);
         }
 
         /// The probe's `timings`: frame `record` made its present call.
@@ -322,6 +374,10 @@ mod probe {
         let stamps: &Stamps = probe.stamps.get_mut();
         let i = go.seq as usize;
         stamps.frame_of[i].store(stamps.building.load(Ordering::Relaxed), Ordering::Relaxed);
+        stamps.in_build[i].store(
+            u64::from(stamps.in_build_now.load(Ordering::Relaxed)),
+            Ordering::Relaxed,
+        );
         let queue = if go.arm == Arm::Direct {
             probe.direct.get_mut()
         } else {
@@ -417,17 +473,37 @@ mod probe {
         next: usize,
         refused: u64,
         lost: u64,
+        /// The feed's value for the settle frames' ticks.
+        settle_ticks: u64,
     }
 
     impl Driver {
         fn run(mut self) -> ! {
+            let (idle_gos, busy_gos) = (
+                gos("WAKE_PROBE_IDLE_GOS", 1_530),
+                gos("WAKE_PROBE_BUSY_GOS", 1_530),
+            );
             println!(
                 "wake_probe: bars registered before the run: bar 2, send->start p99 on minus \
                  off at most {:.2} ms, idle and busy; lateness, the margin's p1 on at most \
-                 {} us below off's",
+                 {} us below off's; {SETTLE_FRAMES} frames presented before each phase",
                 ms(read::BAR_2_NS),
                 read::LATENESS_NS / 1_000
             );
+            for (phase, n) in [("idle", idle_gos), ("busy", busy_gos)] {
+                let arm = n / ARMS.len();
+                let p1 = ((arm.saturating_sub(1) as f64) * 0.01).round() as usize;
+                println!(
+                    "wake_probe sample {phase}: {n} gos, {arm} an arm; the margin's p1 is the \
+                     smallest but {p1}"
+                );
+                if arm < REGISTERED_ARM {
+                    println!(
+                        "WARNING: {phase}: {arm} gos an arm, under the {REGISTERED_ARM} \
+                         registered before w-3"
+                    );
+                }
+            }
             let opened = Instant::now();
             while self.counts.frames() == 0 {
                 if opened.elapsed() > 10 * S {
@@ -437,11 +513,35 @@ mod probe {
                 thread::sleep(MS);
             }
             thread::sleep(S);
-            let idle = self.phase("idle", gos("WAKE_PROBE_IDLE_GOS", 300), IDLE_GAP);
-            let busy = self.busy(gos("WAKE_PROBE_BUSY_GOS", 600));
+            self.settle();
+            let idle = self.phase("idle", idle_gos, IDLE_GAP);
+            let busy = self.busy(busy_gos);
             wake_defer::set_off(false);
             let status = self.judge(&[idle, busy]);
             self.close(status)
+        }
+
+        /// Present [`SETTLE_FRAMES`] frames before the idle phase's first go,
+        /// each from a feed tick: w-2's first go landed on the window's
+        /// second build, which made no present call, so the phase starts
+        /// only once the window has presented a few frames of its own (the
+        /// busy phase's come from its feed). A settle frame is any present
+        /// after the tick, not provably the tick's own.
+        fn settle(&mut self) {
+            for _ in 0..SETTLE_FRAMES {
+                let frames = self.counts.frames();
+                self.settle_ticks += 1;
+                let _ = self.feed.try_push(self.settle_ticks);
+                let asked = Instant::now();
+                while self.counts.frames() == frames {
+                    if asked.elapsed() > S {
+                        println!("INVALID: idle: a settle frame did not present in 1 s");
+                        self.close(INVALID);
+                    }
+                    thread::sleep(Duration::from_micros(200));
+                }
+                thread::sleep(20 * MS);
+            }
         }
 
         /// The busy phase: the feed and the producers, then the gos.
@@ -486,7 +586,15 @@ mod probe {
                     })
                     .expect("the feed thread")
             };
+            let fed_from = self.counts.frames();
             thread::sleep(S);
+            // The feed presents frames of its own: the phase starts once
+            // it has presented the settle frames since the feed began.
+            let settled = self.counts.frames() - fed_from;
+            if settled < SETTLE_FRAMES {
+                println!("INVALID: busy: the feed presented {settled} frames in 1 s");
+                self.close(INVALID);
+            }
             let phase = self.phase("busy", gos, BUSY_GAP);
             stop.store(true, Ordering::Relaxed);
             let _ = feed.join();
@@ -514,6 +622,7 @@ mod probe {
                     seq: u32::try_from(i).expect("under MAX_GOS"),
                     arm,
                 };
+                self.stamps.ingests_pushed[i].store(self.counts.ingests(), Ordering::Relaxed);
                 self.stamps.pushed[i].store(now_ns(), Ordering::Relaxed);
                 match self.gos.try_push(go) {
                     Ok(()) => {}
@@ -534,6 +643,7 @@ mod probe {
                     }
                     thread::sleep(Duration::from_micros(200));
                 }
+                self.stamps.ingests_started[i].store(self.counts.ingests(), Ordering::Relaxed);
             }
             println!("phase {name}: {gos} gos sent");
             Phase {
@@ -657,13 +767,31 @@ mod probe {
                 let _ = write!(
                     out,
                     "{} {} {i} pushed={pushed} sent={sent} started={started} send_ns={} \
-                     frame={frame}",
+                     frame={frame} in_build={}",
                     phase.name,
                     arm.name(),
-                    get(&s.send_ns, i)
+                    get(&s.send_ns, i),
+                    get(&s.in_build, i)
                 );
                 if frame == 0 || get(&s.frame_id, slot) != frame {
-                    let _ = writeln!(out, " presented=false");
+                    // Why, read with `in_build`: inside a build, `nothing`
+                    // is a clean build, and `presents` with no present call
+                    // a failed acquire or present; outside one (an ingest),
+                    // `frame` and what its build said are an earlier frame's.
+                    let built = get(&s.built, slot);
+                    let said = if built >> 1 != frame {
+                        "unknown"
+                    } else if built & 1 == 1 {
+                        "presents"
+                    } else {
+                        "nothing"
+                    };
+                    let _ = writeln!(
+                        out,
+                        " presented=false build_said={said} ingests={}..{}",
+                        get(&s.ingests_pushed, i),
+                        get(&s.ingests_started, i)
+                    );
                     continue;
                 }
                 rows.presented += 1;
@@ -880,12 +1008,18 @@ mod probe {
             let (direct, direct_rx) = outbox::queue::<Go>(64);
             handle.spawn(consume(held_rx, Arc::clone(&stamps)));
             handle.spawn(consume(direct_rx, Arc::clone(&stamps)));
-            let (before, presented) = (Arc::clone(&stamps), Arc::clone(&stamps));
+            let (before, after, presented) = (
+                Arc::clone(&stamps),
+                Arc::clone(&stamps),
+                Arc::clone(&stamps),
+            );
             cx.set_frame_probe(FrameProbe {
                 before: Box::new(move |_lease, frame_id, _target_ns, _visits| {
                     before.building(frame_id);
                 }),
-                after: Box::new(|_, _, _| {}),
+                after: Box::new(move |frame_id, _visits, present| {
+                    after.built(frame_id, present);
+                }),
                 presented: None,
                 timings: Some(Box::new(move |record: &FrameTimings| {
                     presented.presented(record);
@@ -912,6 +1046,7 @@ mod probe {
                 next: 0,
                 refused: 0,
                 lost: 0,
+                settle_ticks: 0,
             };
             thread::Builder::new()
                 .name("wake-probe".to_owned())
