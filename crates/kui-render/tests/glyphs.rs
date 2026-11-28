@@ -1715,6 +1715,7 @@ fn a_new_glyph_damages_its_run_and_a_late_landing_redraws_whole() {
 
 #[test]
 fn a_slot_reassigned_while_the_gpu_draws_the_frame_before_is_staged() {
+    common::busy_group();
     // Frame n keeps the GPU busy, then shows raster 0 in slot 0. Frame n+1
     // assigns the slot to raster 1, at the next generation, while frame n
     // still runs: the slot entry's write is staged, so frame n still draws

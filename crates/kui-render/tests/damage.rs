@@ -6,7 +6,9 @@
 
 mod common;
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 use common::{Rng, differing};
 use kui_records::{
@@ -924,9 +926,15 @@ fn a_damage_area_overflow_redraws_whole() {
         overflowed = damaged.counters().damage.overflows;
     }
     reference.render_full(&b);
+    // A GPU stalled past the upload path's bound reuses a staging region it
+    // may still read, and asks for a FULL delta this test never sends: the
+    // count says whether a mismatch is that stall.
     assert_eq!(
         differing(&a.read_pixels(&shared), &b.read_pixels(&shared)),
-        0
+        0,
+        "upload wait timeouts: {} in the damaged window, {} in the reference",
+        damaged.counters().upload.upload_wait_timeouts,
+        reference.counters().upload.upload_wait_timeouts
     );
     assert!(overflowed > 0, "the small area overflowed");
 }
@@ -2196,6 +2204,93 @@ fn a_lost_picture_is_redrawn_whole() {
     assert_eq!(pair.differing(), 0, "after the switches");
 }
 
+/// The GPU group (F-480): while a test that draws busy passes runs alone, no
+/// other test takes the shared device, so none of their readbacks waits
+/// behind its passes in the device's one queue.
+#[test]
+fn a_test_on_the_shared_device_waits_for_a_busy_test_to_end() {
+    let (taken, alone) = std::sync::mpsc::channel();
+    let ended = Arc::new(AtomicBool::new(false));
+    let busy = {
+        let ended = Arc::clone(&ended);
+        std::thread::spawn(move || {
+            common::busy_group();
+            taken.send(()).expect("the test waits");
+            std::thread::sleep(Duration::from_millis(300));
+            ended.store(true, Ordering::Release);
+        })
+    };
+    alone.recv().expect("the busy test took the group");
+    let other = {
+        let ended = Arc::clone(&ended);
+        std::thread::spawn(move || {
+            drop(common::shared());
+            ended.load(Ordering::Acquire)
+        })
+    };
+    busy.join().expect("the busy test");
+    assert!(
+        other.join().expect("the other test"),
+        "a test took the shared device while a busy test ran"
+    );
+}
+
+/// The GPU group (F-480): a test that draws busy passes waits until the tests
+/// already on the shared device end.
+#[test]
+fn a_busy_test_waits_for_the_tests_on_the_shared_device() {
+    let (taken, shared) = std::sync::mpsc::channel();
+    let ended = Arc::new(AtomicBool::new(false));
+    let other = {
+        let ended = Arc::clone(&ended);
+        std::thread::spawn(move || {
+            drop(common::shared());
+            taken.send(()).expect("the test waits");
+            std::thread::sleep(Duration::from_millis(300));
+            ended.store(true, Ordering::Release);
+        })
+    };
+    shared
+        .recv()
+        .expect("the other test took the shared device");
+    let busy = {
+        let ended = Arc::clone(&ended);
+        std::thread::spawn(move || {
+            common::busy_group();
+            ended.load(Ordering::Acquire)
+        })
+    };
+    other.join().expect("the other test");
+    assert!(
+        busy.join().expect("the busy test"),
+        "a busy test ran beside a test on the shared device"
+    );
+}
+
+/// A test cannot take the GPU group alone once it holds the shared device:
+/// it would wait for itself.
+#[test]
+#[should_panic(expected = "call common::busy_group() first in the test")]
+fn a_busy_group_taken_after_the_shared_device_panics() {
+    drop(common::shared());
+    common::busy_group();
+}
+
+/// A long busy pass outside the GPU group panics.
+#[test]
+#[should_panic(expected = "outside the GPU group")]
+fn a_long_busy_pass_outside_the_gpu_group_panics() {
+    let shared = common::shared();
+    drop(common::busy_pipeline(&shared, common::BUSY_ALONE_FROM));
+}
+
+/// A lighter busy pass needs no GPU group: its pipeline is built outside it.
+#[test]
+fn a_light_busy_pass_needs_no_gpu_group() {
+    let shared = common::shared();
+    drop(common::busy_pipeline(&shared, common::BUSY_ALONE_FROM - 1));
+}
+
 /// Keeps the GPU busy: a pass long enough to outlast the next few frames,
 /// so the window's next submission waits behind it.
 fn keep_busy(shared: &DeviceShared) {
@@ -2220,6 +2315,7 @@ fn wait_done(window: &mut WindowRenderer) {
 /// submits.
 #[test]
 fn a_block_freed_by_an_identical_frame_is_retired_without_a_later_submit() {
+    common::busy_group();
     let shared = common::shared();
     let mut pair = Pair::new(config(CLEAR));
     let mut delta = one_quad(0, [20.0, 20.0, 60.0, 50.0]);
@@ -2290,6 +2386,7 @@ fn whole_write(texture: &wgpu::Texture) -> TextureWrite<'_> {
 /// behind a busy pass, so a fresh check finds it running and stages.
 #[test]
 fn a_frame_awaiting_a_resync_ends_its_frame() {
+    common::busy_group();
     let shared = common::shared();
     let mut pair = Pair::new(config(CLEAR));
     pair.apply(&one_quad(0, [20.0, 20.0, 60.0, 50.0]));
@@ -2404,6 +2501,7 @@ fn a_texture_write_no_kind_samples_damages_nothing() {
 /// picture is a full redraw's.
 #[test]
 fn a_damage_area_still_read_is_staged() {
+    common::busy_group();
     let shared = common::shared();
     let mut pair = Pair::new(config(CLEAR));
     let mut delta = one_quad(0, [20.0, 20.0, 60.0, 50.0]);
@@ -2457,6 +2555,7 @@ fn a_damage_area_still_read_is_staged() {
 /// them (a loaded machine) is tried again.
 #[test]
 fn a_list_staged_by_a_frame_that_does_not_read_it_is_not_written_under_its_copy() {
+    common::busy_group();
     for drawn in [true, false] {
         let armed = (0..4).any(|_| list_staged_then_patched(drawn));
         assert!(armed, "drawn {drawn}: the GPU never held the writes staged");

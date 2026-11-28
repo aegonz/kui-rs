@@ -1075,6 +1075,7 @@ fn emitter_60_ticks_skip_retained_pass_and_allocate_nothing() {
 /// writing more than the initial 64-record emitter slab grows the slab cleanly.
 #[test]
 fn emitter_submission_is_fenced_and_slab_grows() {
+    common::busy_group();
     let shared = common::shared();
     const SIZE: u32 = 512;
     let busy = common::busy_pipeline(&shared, BUSY_ITERATIONS);

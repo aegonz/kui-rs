@@ -61,6 +61,7 @@ fn busy_frame(
 /// the running frame draws from.
 #[test]
 fn a_freed_block_waits_for_the_frame_that_reads_it() {
+    common::busy_group();
     let shared = common::shared();
     let busy = common::busy_pipeline(&shared, BUSY_ITERATIONS);
     let (mut window, target) = common::window(&shared, SIZE, SIZE);
@@ -124,6 +125,7 @@ fn random_quads(rng: &mut Rng, count: usize) -> Vec<QuadRec> {
 /// whole at every check.
 #[test]
 fn size_class_moves_are_correct() {
+    common::busy_group();
     const SEGMENTS: usize = 64;
     const OPS: u32 = 100_000;
     // About 150 KB of records a frame, inside one 256 KB staging region.
@@ -375,6 +377,7 @@ fn two_windows_submit_and_poll_under_the_lock() {
 /// busy.
 #[test]
 fn another_windows_heavy_frame_never_makes_a_window_stage() {
+    common::busy_group();
     let shared = common::shared();
     let (mut a, a_target) = common::window(&shared, 64, 64);
     let (mut b, b_target) = common::window(&shared, SIZE, SIZE);
@@ -471,6 +474,7 @@ fn texels(rng: &mut Rng, width: u32, height: u32) -> Vec<u8> {
 /// is refused and counted. On the degraded route they are queue writes.
 #[test]
 fn texture_writes_take_the_staging_ring() {
+    common::busy_group();
     let shared = common::shared();
     let busy = common::busy_pipeline(&shared, BUSY_ITERATIONS);
     let (mut window, target) = common::window(&shared, SIZE, SIZE);
@@ -604,6 +608,7 @@ fn idle(window: &mut WindowRenderer) {
 /// refused.
 #[test]
 fn a_staged_frame_flushes_rather_than_waits() {
+    common::busy_group();
     let shared = common::shared();
     let busy = common::busy_pipeline(&shared, BUSY_ITERATIONS);
     let (mut window, target) = common::window(&shared, SIZE, SIZE);
@@ -712,6 +717,7 @@ fn a_staged_frame_flushes_rather_than_waits() {
 /// the next picture is right.
 #[test]
 fn a_staged_write_larger_than_a_region_waits_for_the_gpu() {
+    common::busy_group();
     let shared = common::shared();
     let busy = common::busy_pipeline(&shared, BUSY_ITERATIONS);
     let (mut window, target) = common::window(&shared, SIZE, SIZE);
@@ -759,6 +765,7 @@ fn a_staged_write_larger_than_a_region_waits_for_the_gpu() {
 /// back-pressure, counted as a ring wait, apart from the upload waits.
 #[test]
 fn a_fresh_only_frame_never_waits() {
+    common::busy_group();
     let shared = common::shared();
     // Each busy frame outlasts the CPU's next few frames.
     let busy = common::busy_pipeline(&shared, 4 * BUSY_ITERATIONS);
@@ -837,6 +844,7 @@ fn a_fresh_only_frame_never_waits() {
 /// the next one shows only the new segment.
 #[test]
 fn two_applies_on_one_staged_frame() {
+    common::busy_group();
     let shared = common::shared();
     let busy = common::busy_pipeline(&shared, BUSY_ITERATIONS);
     let (old, new) = (Color::rgb(220, 20, 60), Color::rgb(0, 255, 0));
@@ -869,6 +877,7 @@ fn two_applies_on_one_staged_frame() {
 /// holds waits for the GPU first, counted on its own, and draws right.
 #[test]
 fn a_full_free_queue_waits_and_is_counted() {
+    common::busy_group();
     let shared = common::shared();
     let busy = common::busy_pipeline(&shared, BUSY_ITERATIONS);
     let mut rng = Rng(9);
@@ -912,6 +921,7 @@ fn a_full_free_queue_waits_and_is_counted() {
 /// fresh window's with no budget.
 #[test]
 fn transient_regions_pack_on_the_gpu() {
+    common::busy_group();
     let shared = common::shared();
     let busy = common::busy_pipeline(&shared, BUSY_ITERATIONS);
     let config = WindowConfig {

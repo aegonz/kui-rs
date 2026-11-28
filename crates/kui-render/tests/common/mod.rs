@@ -3,7 +3,8 @@
 
 #![allow(dead_code)]
 
-use std::sync::{Arc, OnceLock};
+use std::cell::RefCell;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use image::RgbaImage;
 use kui_oracle::{
@@ -18,11 +19,135 @@ use kui_render::{
     WindowRenderer,
 };
 
-/// The Metal device, once per test binary. No adapter is a failure: these
-/// tests are never skipped.
+/// The binary's GPU group (F-480). The shared device has one in-order
+/// queue, so a busy pass one test submits holds up every later submission
+/// of every other test, readbacks included. A test that draws a busy pass
+/// first takes the group alone ([`busy_group`]); every other test takes it
+/// shared, in [`shared`]. A test keeps its hold until its thread ends
+/// (libtest runs each test on a thread of its own); passes a failed busy test
+/// left queued can still run after it.
+///
+/// The group removes that queueing inside one binary only. A readback still
+/// waits behind other processes' GPU work: on loaded floors `layers`, which
+/// draws no busy pass, timed out too (F-480), and the merge gate re-runs such
+/// a failure.
+///
+/// The group prefers its shared holders: a test that wants it alone waits
+/// until no test holds it, and a test that wants it shared waits only while
+/// one runs alone, never behind one still waiting. With std's `RwLock`, which
+/// makes new readers wait behind a waiting writer, the damage binary's two
+/// runs beside a loaded floor took 17 and 32 s, against 11 and 15 s with
+/// this group.
+///
+/// A test that wants the group alone waits at most until the tests holding it
+/// shared end: the binary's tests are finite and none of them waits for a
+/// busy test (the longest such wait measured was 13 s). Every wait is in
+/// [`shared`] or [`busy_group`], never inside a readback's or the upload
+/// ring's wait, so it never counts against their bounds. The wait has no
+/// bound of its own: a clock bound would read a test run stopped for minutes
+/// (SIGSTOP, a debugger) as a hang.
+static GROUP: Group = Group {
+    holds: Mutex::new(Holds {
+        shared: 0,
+        alone: false,
+    }),
+    changed: Condvar::new(),
+};
+
+/// The fewest iterations of a busy pass ([`busy_pipeline`]) that make its
+/// test run alone in the GPU group, whatever the size of its target.
+/// Lighter passes (`damage_equals_full_redraw`'s 1,000,
+/// `incremental_equals_fresh`'s 200) stage a frame now and then over
+/// thousands of frames; running those tests alone would serialize the
+/// binary's longest tests.
+pub const BUSY_ALONE_FROM: u32 = 20_000;
+
+/// A reader-preferring group of tests: [`GROUP`].
+struct Group {
+    holds: Mutex<Holds>,
+    changed: Condvar,
+}
+
+/// Who holds the [`Group`].
+struct Holds {
+    /// Tests holding it shared.
+    shared: u32,
+    /// Whether a test holds it alone.
+    alone: bool,
+}
+
+impl Group {
+    fn holds(&self) -> MutexGuard<'_, Holds> {
+        self.holds.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Wait until the calling test can hold the group `alone` (no test holds
+    /// it) or shared (no test holds it alone), and take it.
+    fn take(&self, alone: bool) -> Hold {
+        let mut holds = self.holds();
+        while holds.alone || (alone && holds.shared > 0) {
+            holds = self
+                .changed
+                .wait(holds)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        if alone {
+            holds.alone = true;
+        } else {
+            holds.shared += 1;
+        }
+        Hold { alone }
+    }
+}
+
+/// The calling test's hold on [`GROUP`], given back when its thread ends.
+struct Hold {
+    alone: bool,
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        let mut holds = GROUP.holds();
+        if self.alone {
+            holds.alone = false;
+        } else {
+            holds.shared -= 1;
+        }
+        drop(holds);
+        GROUP.changed.notify_all();
+    }
+}
+
+thread_local! {
+    static HOLD: RefCell<Option<Hold>> = const { RefCell::new(None) };
+}
+
+/// The Metal device, once per test binary, held shared in the GPU group
+/// ([`GROUP`]) unless the calling test runs alone. No adapter is a failure:
+/// these tests are never skipped.
 pub fn shared() -> Arc<DeviceShared> {
+    HOLD.with_borrow_mut(|hold| {
+        if hold.is_none() {
+            *hold = Some(GROUP.take(false));
+        }
+    });
     static SHARED: OnceLock<Arc<DeviceShared>> = OnceLock::new();
     Arc::clone(SHARED.get_or_init(|| device(&DeviceOptions::default())))
+}
+
+/// Run the calling test alone in the binary's GPU group ([`GROUP`]): no
+/// other test takes the shared device until it ends. Called first in every
+/// test that draws a busy pass ([`busy_pipeline`] checks), before anything
+/// takes the shared device: a test that holds the group shared cannot then
+/// hold it alone.
+pub fn busy_group() {
+    HOLD.with_borrow_mut(|hold| match hold {
+        Some(Hold { alone: true }) => {}
+        Some(Hold { alone: false }) => {
+            panic!("call common::busy_group() first in the test, before it takes the shared device")
+        }
+        None => *hold = Some(GROUP.take(true)),
+    });
 }
 
 /// A device with `options`; panics without an adapter.
@@ -350,7 +475,15 @@ pub fn assert_cut(name: &str, open: &RgbaImage, cut: &RgbaImage, clip: [f32; 4],
 /// A full-screen pass whose fragments spin `iterations` times, to keep the
 /// GPU busy. Drawn into a frame's own target ahead of its draws, Metal
 /// runs the frame's pass after it; the frame's clear hides its pixels.
+/// A pass of [`BUSY_ALONE_FROM`] iterations or more only in a test that runs
+/// alone in the GPU group ([`busy_group`]).
 pub fn busy_pipeline(shared: &DeviceShared, iterations: u32) -> wgpu::RenderPipeline {
+    assert!(
+        iterations < BUSY_ALONE_FROM
+            || HOLD.with_borrow(|hold| matches!(hold, Some(Hold { alone: true }))),
+        "a busy pass of {iterations} iterations outside the GPU group: call \
+         common::busy_group() first in the test"
+    );
     let source = format!(
         "
 @vertex
