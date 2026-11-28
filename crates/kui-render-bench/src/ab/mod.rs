@@ -12,8 +12,8 @@
 //! flags on instructions is judged in comparison 2 by its floor (each side's
 //! lower quartile, F-484) over both comparisons' rounds, with rounds added
 //! while the floor does not replicate; one it flags on off-thread work is
-//! judged over both comparisons' rounds by a sign test (F-445). `replay` judges recorded
-//! comparisons again with this build's rules.
+//! judged over both comparisons' rounds by a sign test (F-445). `replay`
+//! judges recorded comparisons again with this build's rules.
 //! `scripts/v2-ab-check.sh` builds the two commits and calls `compare` once
 //! per tool; docs/perf/v2-ab-check.md says what the numbers mean.
 //!
@@ -77,14 +77,16 @@ const REPLICATE_PCT: f64 = 0.3;
 /// Over the pooled rounds, each side's floor is its reading this share of
 /// its rounds from the bottom, its lower quartile (F-484): under load some
 /// rows' frame-thread counts dip as well as climb (`quads_145k_class_flip`
-/// reads about 1.1 % lower in a few rounds, often on one side only), and
-/// the lowest reading then read an unchanged build as a cost or could not
-/// measure it. Resampled from the recorded A/As and unchanged gates, the
-/// quartile refused none of class_flip's unchanged gates (the lowest: 3 to
-/// 6 %, and 23 to 28 % could not measure) and 0.2 to 0.5 % of
-/// band_tick_busy's (the lowest: 0.1 to 0.7 %, and 22 to 25 % could not
-/// measure), and refused a planted +1 % on them in 68 to 98 gates of 100
-/// (docs/perf/v2-ab-check.md, "The floor").
+/// has a level 1.5 % low that one side often catches and the other not),
+/// and the lowest reading then read an unchanged build as a cost or could
+/// not measure it. Resampled from the recorded A/As and unchanged gates,
+/// the quartile refused under 0.1 % of class_flip's unchanged gates (the
+/// lowest: 3 to 4 %, and 27 to 28 % could not measure) and 0.2 to 0.4 % of
+/// band_tick_busy's (the lowest: 0.1 to 0.2 %, and 24 to 25 % could not
+/// measure), and refused a planted +1 % on them in 70 to 98 gates of 100.
+/// A low level that holds a quarter or more of one side's rounds and fewer
+/// of the other's still reads as the whole gap; the recorded rounds never
+/// put it there (docs/perf/v2-ab-check.md, "The floor").
 const POOLED_FLOOR_QUANTILE: f64 = 0.25;
 /// The level, in percent, of the sign test that judges a render row's
 /// off-thread work over the pooled rounds (F-445): a head whose growth is at
@@ -119,7 +121,11 @@ struct Plan {
     /// in question.
     second: usize,
     /// Comparison 2 when a render row's instruction rule is: its floor is
-    /// then judged over these and comparison 1's rounds together.
+    /// then judged over these and comparison 1's rounds together. 24, as for
+    /// the off-thread rule, so the pool is first judged at 30 (F-484): at 18
+    /// its lower quartile is the 5th reading, which comparison 1's six rounds
+    /// alone can set (`quads_145k_class_flip` dips in up to 5 of them), and
+    /// a quiet row's quartile is noisier there than its lowest reading.
     floor_second: usize,
     /// Comparison 2 when a render row's off-thread rule is (whatever else
     /// is): its off-thread work is then judged over these and comparison 1's
@@ -131,15 +137,17 @@ struct Plan {
     /// Rounds added at a time while a floor does not replicate.
     extend: usize,
     /// The most rounds pooled; a floor that still does not replicate cannot
-    /// be measured. 90 (F-484), about a minute more for a short row: the
-    /// lower quartile rarely needs them, and a gate that cannot measure fails.
+    /// be measured. 90 (F-484): the lower quartile rarely needs them, and a
+    /// gate that cannot measure fails. Each added round runs every row the
+    /// pool holds, so they cost about a minute for one short row and far
+    /// more when many rows are flagged.
     max_pooled: usize,
 }
 
 const PLAN: Plan = Plan {
     first: 6,
     second: 6,
-    floor_second: 12,
+    floor_second: 24,
     off_thread_second: 24,
     extend: 6,
     max_pooled: 90,
@@ -648,10 +656,11 @@ fn comparison(
         let _ = writeln!(
             text,
             "{name}: result: could not measure: the floor of {} did not replicate within {} \
-             rounds (each side's lower-quartile reading and the next must agree within \
-             {REPLICATE_PCT:.2} %); rerun when the machine is quiet",
+             rounds (each side's floor reading, {:.0} % of the way up its rounds, and the next \
+             must agree within {REPLICATE_PCT:.2} %); rerun when the machine is quiet",
             unmeasured.join(", "),
-            plan.max_pooled
+            plan.max_pooled,
+            POOLED_FLOOR_QUANTILE * 100.0,
         );
         return Ok(Status::CouldNotMeasure);
     }
@@ -731,11 +740,12 @@ fn pool(
         let more = plan.extend.min(plan.max_pooled - pool.len());
         let _ = writeln!(
             text,
-            "{name}: the floor of {} does not replicate over {} rounds (each side's \
-             lower-quartile reading and the next must agree within {REPLICATE_PCT:.2} %); adding \
-             {more}",
+            "{name}: the floor of {} does not replicate over {} rounds (each side's floor \
+             reading, {:.0} % of the way up its rounds, and the next must agree within \
+             {REPLICATE_PCT:.2} %); adding {more}",
             loose.join(", "),
             pool.len(),
+            POOLED_FLOOR_QUANTILE * 100.0,
         );
         let extra = take(
             name,
@@ -1355,16 +1365,16 @@ mod tests {
             text.contains("kui-ab: result: FAIL in both comparisons: render/a (instructions)"),
             "{text}"
         );
-        // Six rounds of both, then twelve of render/a, whose floor
-        // replicates at once: 18 pooled.
-        assert_eq!(fake.calls.len(), 12 + 24, "{text}");
+        // Six rounds of both, then 24 of render/a, whose floor replicates
+        // at once: 30 pooled.
+        assert_eq!(fake.calls.len(), 12 + 48, "{text}");
         assert!(
             fake.calls[12..]
                 .iter()
                 .all(|(_, w)| w == &vec!["render/a".to_owned()])
         );
-        assert_eq!(read_rounds(&dir.join("rounds-2.json")).len(), 12);
-        assert!(text.contains("== pooled: 18 rounds of render/a"), "{text}");
+        assert_eq!(read_rounds(&dir.join("rounds-2.json")).len(), 24);
+        assert!(text.contains("== pooled: 30 rounds of render/a"), "{text}");
         assert!(dir.join("report-pooled.txt").exists());
         assert!(!dir.join("rounds-added.json").exists());
         let log = std::fs::read_to_string(dir.join("history.log")).unwrap();
@@ -1374,8 +1384,42 @@ mod tests {
             "two rows, one, then the pool's: {log}"
         );
         assert!(
-            log.contains("comparison=pooled workload=render/a") && log.contains("rounds=18"),
+            log.contains("comparison=pooled workload=render/a") && log.contains("rounds=30"),
             "{log}"
+        );
+    }
+
+    #[test]
+    fn an_unchanged_row_whose_base_dips_in_comparison_1_passes_over_the_pooled_rounds() {
+        let dir = scratch_dir("floor-dips");
+        // Base reads 1.1 % low in 4 of comparison 1's 6 rounds and never after, head never:
+        // comparison 1's lowest readings flag the row, and the pool's lower quartile
+        // (POOLED_FLOOR_QUANTILE: the 8th lowest of 30) reads through the dips and passes it.
+        let mut fake = Scripted::new(&["render/a"], |side, call, w| match side {
+            Side::Base if call < 4 => run(w, 989_000, 50),
+            _ => run(w, 1_000_000 + (call % 5) as u64 * 200, 50),
+        });
+        let (status, text) = fake.compare_in(&dir);
+        assert_eq!(status, Status::Pass, "{text}");
+        assert!(
+            text.contains("running a second over them (24 rounds)"),
+            "{text}"
+        );
+        assert!(text.contains("== pooled: 30 rounds of render/a"), "{text}");
+        assert!(!text.contains("; adding"), "{text}");
+        assert_eq!(fake.calls.len(), 2 * 30, "{text}");
+        // The same rounds with head 1 % dearer throughout: refused.
+        let dir = scratch_dir("floor-dips-cost");
+        let mut fake = Scripted::new(&["render/a"], |side, call, w| match side {
+            Side::Base if call < 4 => run(w, 989_000, 50),
+            Side::Base => run(w, 1_000_000 + (call % 5) as u64 * 200, 50),
+            Side::Head => run(w, (1_000_000 + (call % 5) as u64 * 200) * 101 / 100, 50),
+        });
+        let (status, text) = fake.compare_in(&dir);
+        assert_eq!(status, Status::Regression, "{text}");
+        assert!(
+            text.contains("kui-ab: result: FAIL in both comparisons: render/a (instructions)"),
+            "{text}"
         );
     }
 
@@ -1393,15 +1437,19 @@ mod tests {
         assert_eq!(
             fake.calls.len(),
             2 * 90,
-            "6, 12, then 6 at a time up to 90: {text}"
+            "6, 24, then 6 at a time up to 90: {text}"
         );
-        assert_eq!(text.matches("; adding 6").count(), 12, "{text}");
+        assert_eq!(text.matches("; adding 6").count(), 10, "{text}");
         assert!(
             text.contains("kui-ab: result: could not measure: the floor of render/a"),
             "{text}"
         );
         assert!(text.contains("rerun when the machine is quiet"), "{text}");
-        assert_eq!(read_rounds(&dir.join("rounds-added.json")).len(), 72);
+        assert!(
+            text.contains("each side's floor reading, 25 % of the way up its rounds, and the next"),
+            "{text}"
+        );
+        assert_eq!(read_rounds(&dir.join("rounds-added.json")).len(), 60);
         // The pooled report and the history say "not measured", never FAIL,
         // for the floor the gate did not judge.
         let pooled = std::fs::read_to_string(dir.join("report-pooled.txt")).unwrap();
@@ -1427,15 +1475,19 @@ mod tests {
         let dir = scratch_dir("floor-late");
         let mut fake = Scripted::new(&["render/a"], |side, call, w| match side {
             Side::Base => run(w, 1_000_000, 50),
-            // Loose over the first 18 rounds; then head's floor repeats.
-            Side::Head if call < 18 => run(w, 1_020_000 + 10_000 * call as u64, 50),
+            // Each head reading 10,000 above the last over the first 30
+            // rounds, then 1_020_000 again: head's lower quartile is loose at
+            // 30 (its 8th lowest, 1_090_000, and the 9th 0.9 % apart) and at
+            // 36 (the 9th, 1_040_000), and trusted at 42 (the 11th, among
+            // thirteen at 1_020_000).
+            Side::Head if call < 30 => run(w, 1_020_000 + 10_000 * call as u64, 50),
             Side::Head => run(w, 1_020_000, 50),
         });
         let (status, text) = fake.compare_in(&dir);
         assert_eq!(status, Status::Regression, "{text}");
-        assert_eq!(fake.calls.len(), 2 * 24, "{text}");
-        assert_eq!(text.matches("; adding 6").count(), 1, "{text}");
-        assert!(text.contains("== pooled: 24 rounds of render/a"), "{text}");
+        assert_eq!(fake.calls.len(), 2 * 42, "{text}");
+        assert_eq!(text.matches("; adding 6").count(), 2, "{text}");
+        assert!(text.contains("== pooled: 42 rounds of render/a"), "{text}");
     }
 
     #[test]
@@ -1950,7 +2002,7 @@ mod tests {
         let (status, text) = replay_dir("kui-ab", &dir, &plant).unwrap();
         let line = replay_line(&dir, status, &text);
         assert!(
-            line.ends_with(" [short pool: comparison 2: 4 of 12 rounds]"),
+            line.ends_with(" [short pool: comparison 2: 4 of 24 rounds]"),
             "{line}"
         );
         std::fs::remove_file(dir.join("rounds-2.json")).unwrap();
