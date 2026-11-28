@@ -1340,9 +1340,9 @@ where
         self.next_frame_id += 1;
         let mut info = produce.info;
         let mut record = FrameTimings::new(frame_id);
-        if pace.is_some() {
+        if let Some(pace) = pace {
             // Read when the pacer reads its presented time (F-451).
-            record.pace = PaceSample::Unread;
+            (record.pace, record.glass_ns) = (PaceSample::Unread, pace.glass_ns);
         }
         record.set_stamp(FrameStage::ProduceStart, now);
         record.set_link(info.begin, info.target, info.native_period);
@@ -1498,6 +1498,7 @@ where
             info.target = target;
             info.deadline = call;
             record.set_link(info.begin, info.target, info.native_period);
+            record.glass_ns = moved.glass_ns;
         }
         self.core.replanned(frame_id, moved);
         Some(moved)
@@ -3867,6 +3868,20 @@ mod tests {
             Some(PaceSample::Unread),
             "frame 4 is not read yet"
         );
+        // F-449: each record carries its frame's glass estimate, the moved
+        // frame's moved with its target.
+        let glass = |frame_id| {
+            records
+                .iter()
+                .find(|record| record.frame_id == frame_id)
+                .map(|record| record.glass_ns)
+        };
+        assert_eq!(glass(1), Some(first.glass_ns));
+        assert_eq!(glass(2), Some(before.glass_ns));
+        assert_eq!(glass(3), Some(moved.glass_ns), "moved");
+        // Frame 2's reading gave the floor: frame 3 slews toward it.
+        assert_eq!(before.glass_ns, before.target_ns, "no floor yet");
+        assert!(moved.glass_ns > moved.target_ns, "{moved:?}");
     }
 
     /// With `metrics`, GPU completion timings reported by a later present

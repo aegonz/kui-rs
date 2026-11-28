@@ -135,7 +135,7 @@ fn build_test_probe(
     let mut applied = 0_u64;
 
     kui_app::FrameProbe {
-        before: Box::new(move |lease, _frame_id, initial_target_ns, visits| {
+        before: Box::new(move |lease, _frame_id, initial_target_ns, _, visits| {
             let seq = before_c.pending.load(Ordering::Acquire);
             if seq > applied {
                 applied = seq;

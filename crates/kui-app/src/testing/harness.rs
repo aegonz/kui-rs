@@ -142,7 +142,8 @@ impl Env {
     /// GPU and reaching the glass `depth` refreshes after the first vsync
     /// after its present call (at most
     /// [`kui_host::app::headless::MAX_GLASS_DEPTH`]), as the real displays'
-    /// frames do. [`Harness`] only: a [`CompositeHarness`] steps the
+    /// frames do. A paced window samples each frame at the pacer's glass
+    /// estimate (F-449). [`Harness`] only: a [`CompositeHarness`] steps the
     /// scheduler's slots, and refuses a paced `Env`.
     #[must_use]
     pub const fn paced(self, kind: RefreshKind, gpu: Duration, depth: u32) -> Self {

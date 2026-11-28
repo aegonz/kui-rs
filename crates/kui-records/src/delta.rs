@@ -26,9 +26,11 @@ pub const ARENA_BUDGET_BYTES: usize = 4 << 20;
 /// "None" in the delta's private index.
 const NONE: u32 = u32::MAX;
 
-/// The target present time of a delta, in host-clock nanoseconds: the
-/// refresh the frame is built for. The drawing thread reads no clock;
-/// animation curves are sampled here.
+/// The target present time of a delta, in host-clock nanoseconds.
+///
+/// The time the frame is expected on the glass: on a paced window the
+/// pacer's estimate, its target refresh plus the display's floor. The
+/// drawing thread reads no clock; animation curves are sampled here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
 pub struct PresentTime {
     /// Host-clock nanoseconds.
@@ -557,7 +559,7 @@ impl SlotIndex {
 pub struct FrameDelta {
     /// The window's publication sequence; the newest delta has the highest.
     pub seq: u64,
-    /// The refresh this frame is built for.
+    /// The time this frame is expected on the glass ([`PresentTime`]).
     pub target: PresentTime,
     /// Whole-delta flags. Writing the palette sets
     /// [`DeltaFlags::PALETTE`], and [`FrameDelta::reset_slots`] sets
