@@ -14,6 +14,7 @@ mod handles;
 mod overflow;
 mod tiers;
 
+use kui_core::layout::snap_up;
 use kui_core::node::{MountSpec, NodeFlags, RecordReserve, SegmentSpec};
 use kui_core::phase::{Rd, StateId, lane};
 use kui_records::KindId;
@@ -141,17 +142,6 @@ impl Boxes {
             s: [x0, y1 - t, w - t, t],
             se: [x1 - t, y1 - t, t, t],
         }
-    }
-}
-
-/// `points` up to whole device pixels at `scale`, so an inset still clears
-/// the rim and corners it was made for (a hair over a whole pixel, float
-/// error, stays on it): unchanged at a scale that is not a positive number.
-fn snap_up(points: f32, scale: f32) -> f32 {
-    if scale.is_finite() && scale > 0.0 {
-        ((points * scale) - 1.0e-3).ceil() / scale
-    } else {
-        points
     }
 }
 

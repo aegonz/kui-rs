@@ -9,9 +9,13 @@ use crate::tile::{TileId, TileKind};
 /// How a tile's content fits its box.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Overflow {
-    /// The content is laid out in exactly the box: it must fit. What does
-    /// not is cut at the frame's inner rect, and nothing reports it yet
-    /// (the text overflow counter comes with its own PR).
+    /// The content is laid out in exactly the box: it must fit, and its
+    /// tiers do the work. What does not is cut at the frame's inner rect
+    /// and counted by kui-core's overflow counter (its `counters` feature,
+    /// `Visits::overflows`): a test of a `Fit` kind holds it at 0 over
+    /// the frames that lay the content out. A count of 0 proves no placed
+    /// child left its parent and no text exceeded its bound; text an
+    /// ellipsis cut, and a leaf that clamps itself, are not counted.
     #[default]
     Fit,
     /// The content is laid out within the box (at most its size, so text

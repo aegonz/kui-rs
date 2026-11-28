@@ -1644,6 +1644,15 @@ impl Phases {
         self.visits
     }
 
+    /// The last overflow the window counted ([`Visits::overflows`]): the
+    /// node and the site, so a test that expected none can name it. Only
+    /// with the `counters` feature (and in kui-core's own tests).
+    #[cfg(any(test, feature = "counters"))]
+    #[must_use]
+    pub const fn last_overflow(&self) -> Option<crate::visits::Overflow> {
+        self.layout.last_overflow
+    }
+
     /// `node`'s body, if it is a `B`.
     pub fn body<B: Body>(&self, node: NodeId) -> Option<&B> {
         self.tree.body(node)
@@ -3507,21 +3516,36 @@ impl Phases {
                 entries,
                 ..
             } = &mut *tree;
+            let mut cx = PlaceCx {
+                node,
+                queue,
+                table,
+                rects,
+                entries,
+                moved: &mut layout.moved,
+                paint_moved: &mut layout.paint_moved,
+                visits,
+                scale: layout.scale,
+                frame: layout.frame,
+                #[cfg(any(test, feature = "counters"))]
+                overflowed: 0,
+                #[cfg(any(test, feature = "counters"))]
+                scrolls: false,
+            };
             body.place(
                 &Rd::new(rows, states, memos, edges.fwd(node, lane), log, node),
-                &mut PlaceCx {
-                    node,
-                    queue,
-                    table,
-                    rects,
-                    entries,
-                    moved: &mut layout.moved,
-                    paint_moved: &mut layout.paint_moved,
-                    visits,
-                    scale: layout.scale,
-                    frame: layout.frame,
-                },
+                &mut cx,
             );
+            // Counted once the Place is done, so a node may declare that it
+            // scrolls its children before or after it places them.
+            #[cfg(any(test, feature = "counters"))]
+            if cx.overflowed > 0 && !cx.scrolls {
+                cx.visits.overflow(u64::from(cx.overflowed));
+                layout.last_overflow = Some(crate::visits::Overflow {
+                    node,
+                    site: crate::visits::OverflowSite::Place,
+                });
+            }
             return;
         }
         let prev = edges.fwd(node, lane);
@@ -4469,5 +4493,7 @@ mod ime_tests;
 mod layout_tests;
 #[cfg(all(test, not(loom)))]
 mod memo_tests;
+#[cfg(all(test, not(loom)))]
+mod overflow_tests;
 #[cfg(all(test, not(loom)))]
 mod tests;

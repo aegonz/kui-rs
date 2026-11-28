@@ -21,6 +21,10 @@
 //! (`compares`) and the rebinds it found equal and skipped (`skips`); and
 //! the check-dirty lanes whose memos stayed equal, popped and skipped
 //! (`check_skips`).
+//!
+//! With the `counters` feature (and in kui-core's own tests), also the
+//! layout that did not fit the box it was given (`overflows`, and the last
+//! one, `Overflow`). Off, the count and its checks do not exist.
 
 #![forbid(unsafe_code)]
 
@@ -50,6 +54,36 @@ pub struct Visits {
     rounds: u64,
     round_caps: u64,
     check_skips: u64,
+    #[cfg(any(test, feature = "counters"))]
+    overflows: u64,
+}
+
+/// Where an overflow was counted ([`Visits::overflows`]).
+#[cfg(any(test, feature = "counters"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OverflowSite {
+    /// A Place put a child with area outside its own box, in whole device
+    /// pixels: an inflexible flex child past the row's end, an aligned
+    /// child larger than its box. A node that scrolls its children
+    /// ([`crate::phase::PlaceCx::scrolls`]) is not checked.
+    Place,
+    /// A commit run's Measure shaped text wider than the whole device
+    /// pixels it was bound to, or taller than the node's finite maximum
+    /// height: a [`Visible`](kui_text::TextOverflow::Visible) line in a
+    /// narrow box, a word too long to break, a paragraph taller than its
+    /// box. A node squeezed to no pixels on either side is not checked.
+    Text,
+}
+
+/// The last overflow a window counted ([`crate::phase::Phases::last_overflow`]).
+#[cfg(any(test, feature = "counters"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Overflow {
+    /// For [`OverflowSite::Place`] the parent whose Place put a child out;
+    /// for [`OverflowSite::Text`] the node that measured the text.
+    pub node: crate::node::NodeId,
+    /// Where it was counted.
+    pub site: OverflowSite,
 }
 
 impl Visits {
@@ -73,6 +107,8 @@ impl Visits {
         rounds: 0,
         round_caps: 0,
         check_skips: 0,
+        #[cfg(any(test, feature = "counters"))]
+        overflows: 0,
     };
 
     /// One node visited for lane `lane`: bit `lane` of [`LaneBits`]. A
@@ -189,6 +225,12 @@ impl Visits {
         self.placements += 1;
     }
 
+    /// `count` overflows.
+    #[cfg(any(test, feature = "counters"))]
+    pub(crate) const fn overflow(&mut self, count: u64) {
+        self.overflows += count;
+    }
+
     /// One input dispatched.
     #[inline]
     pub const fn dispatch(&mut self) {
@@ -289,6 +331,32 @@ impl Visits {
         self.placements
     }
 
+    /// Layout that did not fit the box it was given (not in
+    /// [`Self::total`]): each child a Place put outside its parent's box,
+    /// and each commit run's text larger than its bound ([`OverflowSite`]).
+    /// Clipping does not excuse one: a child a clip cuts still did not fit.
+    ///
+    /// It counts events: a Place runs when its node's layout changed, so a
+    /// test reads the count over the frames that laid the content out
+    /// ([`Self::since`]), and [`crate::phase::Phases::last_overflow`] names
+    /// the last node. A count of 0 proves that no placed child left its
+    /// parent and no committed text exceeded its node's bound, and nothing
+    /// more. It does not see:
+    /// - text an ellipsis cut to fit, which fits by design;
+    /// - a leaf that clamps its own size below what it needs (a control
+    ///   squeezed below its insets and text, a surface below its minimum),
+    ///   or text cut by a control's inner box on the vertical axis;
+    /// - ink past a node's box (shadows, rims, focus rings) or a row's
+    ///   move, which are Paint's and the rows';
+    /// - a parent whose Place did not run in the frames read.
+    ///
+    /// Only with the `counters` feature (and in kui-core's own tests).
+    #[cfg(any(test, feature = "counters"))]
+    #[must_use]
+    pub const fn overflows(&self) -> u64 {
+        self.overflows
+    }
+
     /// Read edges written or removed (not in [`Self::total`]).
     #[must_use]
     pub const fn edge_writes(&self) -> u64 {
@@ -353,6 +421,8 @@ impl Visits {
             rounds: self.rounds - before.rounds,
             round_caps: self.round_caps - before.round_caps,
             check_skips: self.check_skips - before.check_skips,
+            #[cfg(any(test, feature = "counters"))]
+            overflows: self.overflows - before.overflows,
         }
     }
 
@@ -378,6 +448,8 @@ impl Visits {
             rounds: self.rounds + other.rounds,
             round_caps: self.round_caps + other.round_caps,
             check_skips: self.check_skips + other.check_skips,
+            #[cfg(any(test, feature = "counters"))]
+            overflows: self.overflows + other.overflows,
         }
     }
 }

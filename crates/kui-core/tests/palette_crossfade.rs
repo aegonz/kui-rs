@@ -560,14 +560,15 @@ fn action_cx_and_many_blocks_with_middle_split_allocate_nothing() {
     let lease = phases.lease();
     assert_eq!(*lease.state(st).unwrap().fired.get(&lease), 3);
 
-    // M10: pin exact `size_of::<Phases>()` (no silent struct growth).
-    #[cfg(not(feature = "mutants"))]
+    // M10: pin exact `size_of::<Phases>()` (no silent struct growth). The
+    // overflow counter's count and last offender are test-only.
+    #[cfg(not(any(feature = "mutants", feature = "counters")))]
     assert_eq!(
         std::mem::size_of::<Phases>(),
         3368,
         "Phases size must stay pinned at 3368 B"
     );
-    #[cfg(feature = "mutants")]
+    #[cfg(all(feature = "mutants", not(feature = "counters")))]
     assert_eq!(
         std::mem::size_of::<Phases>(),
         3376,

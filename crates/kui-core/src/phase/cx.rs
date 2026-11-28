@@ -1146,7 +1146,7 @@ impl MeasureCx<'_> {
         let Some(wt) = self.nest.text.as_deref_mut() else {
             return self.textless_measure();
         };
-        Self::finish_text_measure(
+        let size = Self::finish_text_measure(
             self.node,
             text::measure(
                 wt,
@@ -1159,7 +1159,38 @@ impl MeasureCx<'_> {
                 scale,
             ),
             style,
-        )
+        );
+        #[cfg(any(test, feature = "counters"))]
+        self.check_text(size.size, width);
+        size
+    }
+
+    /// Count text that measured `size` at `width` whole device pixels (none:
+    /// unbounded) when it is wider than them, or taller than the node's
+    /// finite maximum height, in whole device pixels: in a commit run only
+    /// (a dry run is a query), and not for a node squeezed to no pixels on
+    /// either side, whose children Place does not count either.
+    #[cfg(any(test, feature = "counters"))]
+    #[inline(never)]
+    fn check_text(&mut self, size: Size, width: Option<u32>) {
+        if self.charge.is_some() {
+            return;
+        }
+        let scale = self.nest.layout.scale;
+        let px = |v: f32| (v * scale).round();
+        let max = self.constraints.max;
+        if px(max.width) <= 0.0 || px(max.height) <= 0.0 {
+            return;
+        }
+        let wide = width.is_some_and(|w| px(size.width) > w as f32);
+        let tall = max.height.is_finite() && px(size.height) > px(max.height);
+        if wide || tall {
+            self.nest.visits.overflow(1);
+            self.nest.layout.last_overflow = Some(crate::visits::Overflow {
+                node: self.node,
+                site: crate::visits::OverflowSite::Text,
+            });
+        }
     }
 
     #[allow(clippy::inline_always)]
@@ -1210,7 +1241,7 @@ impl MeasureCx<'_> {
             return self.textless_measure();
         };
         let text = literal.unwrap_or(self.nest.layout.scratch.as_str());
-        Self::finish_text_measure(
+        let size = Self::finish_text_measure(
             self.node,
             text::measure(
                 wt,
@@ -1223,7 +1254,10 @@ impl MeasureCx<'_> {
                 scale,
             ),
             style,
-        )
+        );
+        #[cfg(any(test, feature = "counters"))]
+        self.check_text(size.size, width);
+        size
     }
 
     /// Measure `v` formatted as a numeric value in `style` at the window's
@@ -1272,7 +1306,10 @@ impl MeasureCx<'_> {
             "{:?} measured numeric text in {style:?}, which the window's engine does not know",
             self.node
         );
-        size.unwrap_or(TextSize::NONE)
+        let size = size.unwrap_or(TextSize::NONE);
+        #[cfg(any(test, feature = "counters"))]
+        self.check_text(size.size, None);
+        size
     }
 
     /// The stack rule, every body's default measure: each child is
@@ -1307,10 +1344,51 @@ pub struct PlaceCx<'a> {
     pub(crate) visits: &'a mut Visits,
     pub(crate) scale: f32,
     pub(crate) frame: u32,
+    /// Children this Place put outside the node's box, counted when it
+    /// returns (`Visits::overflows`).
+    #[cfg(any(test, feature = "counters"))]
+    pub(crate) overflowed: u32,
+    /// The node scrolls its children ([`Self::scrolls`]).
+    #[cfg(any(test, feature = "counters"))]
+    pub(crate) scrolls: bool,
 }
 
 impl PlaceCx<'_> {
     update!();
+
+    /// Say that the node scrolls its children, so a child larger than it,
+    /// or placed past its edge, is content to scroll to, not an overflow
+    /// (`Visits::overflows`): its placements in this Place are not
+    /// counted, whether it says so before or after it places them. A
+    /// scroll port calls it; a node that only clips does not, since what a
+    /// clip cuts did not fit. Without the `counters` feature it does
+    /// nothing.
+    #[inline]
+    pub const fn scrolls(&mut self) {
+        #[cfg(any(test, feature = "counters"))]
+        {
+            self.scrolls = true;
+        }
+    }
+
+    /// Count `child` (at `index`, placed at `x`, `y` on the grid) when it
+    /// has area and its box is not inside the node's, in whole device
+    /// pixels: offsets and committed sizes are on the grid already, so a
+    /// box that fits in device pixels never counts from rounding.
+    #[cfg(any(test, feature = "counters"))]
+    fn check_overflow(&mut self, index: usize, x: f32, y: f32) {
+        let px = |v: f32| (v * self.scale).round();
+        let [_, _, w, h] = self.rects[index];
+        let (w, h) = (px(w), px(h));
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        let [_, _, width, height] = self.rects[self.node.index() as usize];
+        let (x, y) = (px(x), px(y));
+        if x < 0.0 || y < 0.0 || x + w > px(width) || y + h > px(height) {
+            self.overflowed += 1;
+        }
+    }
 
     /// The node's committed size.
     #[must_use]
@@ -1398,6 +1476,8 @@ impl PlaceCx<'_> {
         };
         let (x, y) = (finite(x), finite(y));
         self.visits.placement();
+        #[cfg(any(test, feature = "counters"))]
+        self.check_overflow(i, x, y);
         let rect = &mut self.rects[i];
         if rect[0] != x || rect[1] != y {
             rect[0] = x;

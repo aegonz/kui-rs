@@ -208,6 +208,22 @@ pub fn snap_size(size: Size, scale: f32) -> Size {
     Size::new(snap(size.width, scale), snap(size.height, scale))
 }
 
+/// `value` rounded up to the device grid of `scale`, in logical units.
+///
+/// It is the fewest whole device pixels that hold the value, so an inset
+/// made to clear a rim still clears it on the grid (a clip box inside a
+/// chassis). A product a hair over a whole pixel (float error, a
+/// thousandth of one) stays on it. An infinite value is kept, and so is a
+/// NaN; so is any value at a scale that is not finite and positive.
+#[must_use]
+pub fn snap_up(value: f32, scale: f32) -> f32 {
+    if value.is_finite() && scale.is_finite() && scale > 0.0 {
+        ((value * scale) - 1.0e-3).ceil() / scale
+    } else {
+        value
+    }
+}
+
 /// The widest text width, in device pixels, [`text_px`] hands the text
 /// engine: past it a width is no width.
 pub const MAX_TEXT_PX: u32 = 1 << 20;
@@ -295,6 +311,13 @@ mod tests {
         }
         // A whole logical unit is not a whole device pixel at 1.5.
         assert_eq!(snap(1.0, 1.5), 4.0 / 3.0);
+        // Up: 5 points at 1.25 is 6.25 pixels, so 7; 4.8 points is 6 pixels
+        // and a hair, which stays 6; a whole pixel stays.
+        assert_eq!((snap_up(5.0, 1.25) * 1.25).round(), 7.0);
+        assert_eq!((snap_up(4.8, 1.25) * 1.25).round(), 6.0);
+        assert_eq!(snap_up(3.0, 2.0), 3.0);
+        assert_eq!(snap_up(f32::INFINITY, 2.0), f32::INFINITY);
+        assert_eq!(snap_up(3.3, 0.0), 3.3, "no grid at scale 0");
         assert_eq!(snap(-0.2, 1.0), 0.0, "-0.0 equals 0.0");
     }
 

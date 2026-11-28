@@ -103,6 +103,9 @@ impl Body for ScrollPortBody {
 
     fn place(&mut self, rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
         let port = rd.props::<ScrollPort>();
+        // Content larger than the port is what it scrolls to, not an
+        // overflow.
+        cx.scrolls();
         let mut content = Size::ZERO;
         let mut next = cx.first_child();
         while let Some(child) = next {
