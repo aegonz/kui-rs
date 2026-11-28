@@ -12,6 +12,10 @@
 //!   and cut with an ellipsis at each new width. What a resize costs a
 //!   label that overflows: each cut is a new shape, so it allocates, and
 //!   the row holds how much.
+//! - `core/layout_text_resize_cut_jump_1k`, its twin stepping 397 device
+//!   pixels a frame (`kui_core::ab::TextLoad::resize_cut_jump`), to a width
+//!   far from the last and not seen before, so every frame cuts every
+//!   note: what a cut allocates when it misses.
 //!
 //! Each row prints one `[alloc-totals]` record over a fixed sample of
 //! frames after a warm-up (past the desk's growth; past the text window's
@@ -22,10 +26,12 @@ use std::hint::black_box;
 use std::sync::Arc;
 use std::time::Duration;
 
-use criterion::{Criterion, criterion_group, criterion_main};
+use criterion::measurement::WallTime;
+use criterion::{BenchmarkGroup, Criterion, criterion_group, criterion_main};
 use kui_core::ab::{PaintKind, PaintLoad, TextLoad};
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_perf_schema::AllocTotals;
+use kui_text::FontLibrary;
 
 #[global_allocator]
 static ALLOC: Counting = Counting::untagged();
@@ -81,21 +87,40 @@ fn core_alloc(c: &mut Criterion) {
             black_box(load.frame(*k))
         });
     });
+    text_row(
+        &mut group,
+        "layout_text_resize_cut_1k",
+        TextLoad::resize_cut,
+    );
+    text_row(
+        &mut group,
+        "layout_text_resize_cut_jump_1k",
+        TextLoad::resize_cut_jump,
+    );
+    group.finish();
+}
+
+/// The text window row `core/<id>`, `make`'s window: its counts over
+/// [`SAMPLE_FRAMES`] frames after [`TEXT_WARMUP`], then one frame timed.
+fn text_row(
+    group: &mut BenchmarkGroup<'_, WallTime>,
+    id: &str,
+    make: fn(Arc<FontLibrary>) -> TextLoad,
+) {
+    let row = format!("core/{id}");
+    // Made on the first call: listing the row builds nothing.
     let mut text: Option<(TextLoad, u64)> = None;
-    group.bench_function("layout_text_resize_cut_1k", move |b| {
+    group.bench_function(id, move |b| {
         let (load, k) = match &mut text {
             Some(load) => load,
             empty => {
-                let mut load = TextLoad::resize_cut(Arc::new(kui_text::testing::plex_sans()));
+                let mut load = make(Arc::new(kui_text::testing::plex_sans()));
                 let totals = sample(TEXT_WARMUP, |k| {
                     black_box(load.frame(k));
                 });
                 eprintln!(
                     "{}",
-                    kui_perf_schema::format_alloc_totals_line(
-                        "core/layout_text_resize_cut_1k",
-                        &totals
-                    )
+                    kui_perf_schema::format_alloc_totals_line(&row, &totals)
                 );
                 empty.insert((load, TEXT_WARMUP + SAMPLE_FRAMES))
             }
@@ -105,7 +130,6 @@ fn core_alloc(c: &mut Criterion) {
             black_box(load.frame(*k))
         });
     });
-    group.finish();
 }
 
 criterion_group!(

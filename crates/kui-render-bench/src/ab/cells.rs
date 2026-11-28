@@ -34,7 +34,10 @@
 //!   width; 240 frames after 60, as each frame shapes; advisory), or over
 //!   eight widths seen before (`_seen_`: every shape a hit), or with each
 //!   note on one line, cut with an ellipsis at each new width (`_cut_`; 240
-//!   frames after 60; advisory); then Build to Props.
+//!   frames after 60; advisory), or that cut resize stepping 397 device
+//!   pixels a frame, to a width far from the last and not seen before
+//!   (`_cut_jump_`: every frame cuts every note; 240 frames after 60;
+//!   advisory); then Build to Props.
 //! - `core/pointer_1k`: a window of 1,000 tiles that take the pointer, in
 //!   rows of 32 under one root, which keeps a hit index over them. Per
 //!   frame, one pointer move into another tile, its dispatch (the hit
@@ -98,6 +101,7 @@ use kui_core::ab::{
     LayoutLoad, LayoutStep, NumFormatLoad, PaintKind, PaintLoad, PaletteLoad, ReconcileLoad,
     RowsLoad, TextLoad, TextStep,
 };
+use kui_text::FontLibrary;
 
 use super::compare::WorkloadRun;
 use super::measure::{Mark, Tally};
@@ -135,6 +139,15 @@ const TEXT: [(&str, TextStep); 3] = [
 ];
 /// The resize with each note on one line, cut at each new width.
 const TEXT_CUT: &str = "core/layout_text_resize_cut_1k";
+/// The cut resize stepping 397 device pixels a frame: every frame cuts.
+const TEXT_CUT_JUMP: &str = "core/layout_text_resize_cut_jump_1k";
+/// A text window's constructor.
+type MakeText = fn(Arc<FontLibrary>) -> TextLoad;
+/// The cut resizes: name and window.
+const TEXT_CUTS: [(&str, MakeText); 2] = [
+    (TEXT_CUT, TextLoad::resize_cut),
+    (TEXT_CUT_JUMP, TextLoad::resize_cut_jump),
+];
 
 /// The hit-test workloads.
 const HITS: [&str; 4] = [
@@ -176,7 +189,7 @@ const PALETTE_EQUAL: &str = "core/palette_equal";
 const CARET_STOPS: &str = "core/caret_stops";
 
 /// The workloads, in report order.
-pub const NAMES: [&str; 32] = [
+pub const NAMES: [&str; 33] = [
     "core/cell_store",
     "core/cell_store_equal",
     ROWS[0].0,
@@ -191,7 +204,8 @@ pub const NAMES: [&str; 32] = [
     TEXT[0].0,
     TEXT[1].0,
     TEXT[2].0,
-    TEXT_CUT,
+    TEXT_CUTS[0].0,
+    TEXT_CUTS[1].0,
     HITS[0],
     HITS[1],
     HITS[2],
@@ -232,8 +246,8 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
     if let Some(&(_, step)) = TEXT.iter().find(|workload| workload.0 == name) {
         return text(name, advisory, step);
     }
-    if name == TEXT_CUT {
-        return text_cut(name, advisory);
+    if let Some(&(_, make)) = TEXT_CUTS.iter().find(|workload| workload.0 == name) {
+        return text_cut(name, advisory, make);
     }
     if HITS.contains(&name) {
         return hits(name, advisory);
@@ -350,10 +364,11 @@ fn text(name: &str, advisory: bool, step: TextStep) -> WorkloadRun {
     })
 }
 
-/// `core/layout_text_resize_cut_1k`: the resize with each note on one
-/// line, 240 frames after 60, since each frame cuts its ten notes.
-fn text_cut(name: &str, advisory: bool) -> WorkloadRun {
-    let mut load = TextLoad::resize_cut(Arc::new(kui_text::testing::plex_sans()));
+/// `core/layout_text_resize_cut_1k` and `core/layout_text_resize_cut_jump_1k`:
+/// the resize with each note on one line, from `make`, 240 frames after 60,
+/// since its frames cut notes.
+fn text_cut(name: &str, advisory: bool, make: MakeText) -> WorkloadRun {
+    let mut load = make(Arc::new(kui_text::testing::plex_sans()));
     measure_for(name, advisory, 60, 240, |k| {
         black_box(load.frame(k));
     })
@@ -410,4 +425,27 @@ fn measure_for(
     let mut tally = Tally::default();
     tally.add(before, after, frames, frames);
     tally.into_run(name.to_owned(), advisory)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::{NAMES, TEXT_CUT, TEXT_CUT_JUMP, TEXT_CUTS};
+
+    /// Each cut resize's name runs its own window: the cut row steps one
+    /// device pixel a frame and the jump row 397, so their first frame
+    /// after the window's own reads 801 and 1,197 pixels wide.
+    #[test]
+    fn each_cut_resize_runs_its_own_window() {
+        let fonts = Arc::new(kui_text::testing::plex_sans());
+        let mut widths = Vec::new();
+        for (name, make) in TEXT_CUTS {
+            assert!(NAMES.contains(&name), "{name} is listed");
+            let mut load = make(Arc::clone(&fonts));
+            load.frame(1);
+            widths.push((name, load.phases().viewport().width));
+        }
+        assert_eq!(widths, [(TEXT_CUT, 801.0), (TEXT_CUT_JUMP, 1_197.0)]);
+    }
 }

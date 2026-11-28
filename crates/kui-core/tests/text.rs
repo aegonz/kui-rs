@@ -246,7 +246,9 @@ fn start_up_costs() {
 /// cycles 10,240 note shapes besides its 990 one-line labels, more than
 /// the cache holds: the row that shows what the cache's eviction keeps.
 /// The cutting load (`resize_cut`, its notes on one line) cycles as many
-/// cuts. The counts are exact, the same in every run, so the test asserts
+/// cuts, and so does its twin stepping 397 pixels a frame
+/// (`resize_cut_jump`), which visits the same 1,024 widths in another
+/// order. The counts are exact, the same in every run, so the test asserts
 /// them: the labels are never made again once warm (10 shapes a frame are
 /// the notes, all evicted again), and the other loads make none. Long, so
 /// ignored: run it in release with `--ignored --nocapture`.
@@ -277,6 +279,11 @@ fn the_text_loads_shapes_once_warm() {
         (
             "layout_text_resize_cut_1k",
             || TextLoad::resize_cut(library()),
+            cycles,
+        ),
+        (
+            "layout_text_resize_cut_jump_1k",
+            || TextLoad::resize_cut_jump(library()),
             cycles,
         ),
     ] {
