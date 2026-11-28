@@ -12,13 +12,13 @@
 //!
 //! ## The readout
 //!
-//! A `build config:` line first, then, while frames present, one line a
-//! second:
+//! A `build config:` line and a note on `allocs untagged` first, then,
+//! while frames present, one line a second:
 //!
 //! ```text
 //! motion_gallery: 12.0 s | built 121 shown 121 | period 8.333 ms (120.0 Hz) | late 0 of 119 \
 //!   | replans 0 | max produce->present 3.12 ms | no-visit 120 late 0 gaps 1:118 2:1 \
-//!   | allocs none 0 own 0
+//!   | allocs untagged 0 own 0
 //! ```
 //!
 //! - `built`, `shown`, `replans`: the window's frames built, presents made
@@ -52,10 +52,12 @@
 //!   every refresh: every gap should be 1, and a gap of 2 or more is a step
 //!   that landed a refresh late, even when the pacer moved its target
 //!   before the build, which `late` cannot see.
-//! - `allocs`: the UI thread's allocations in `AllocRegion::None` (app,
-//!   core, widgets) and `AllocRegion::Own` (renderer) since the last line,
-//!   as of its last frame hook. The first line counts from the UI thread's
-//!   start, the window's opening included.
+//! - `allocs`: the UI thread's allocations since the last line, as of its
+//!   last frame hook: `untagged` in no region (`AllocRegion::None`): the
+//!   app, core and widgets, and wgpu's calls on kui-host's present path,
+//!   the known source of a steady frame's (F-448); `own` in
+//!   `AllocRegion::Own` (the renderer). The first line counts from the UI
+//!   thread's start, the window's opening included.
 //!
 //! When frames stop, an `after the last frame` line if that second still
 //! folded a held-back frame or counted an allocation (a `presented` hook
@@ -97,6 +99,9 @@ static ALLOC: Counting = Counting::tagged(kui_render::regions::current_index);
 const SLOTS: usize = 4_096;
 /// The timings ring's capacity: over four seconds at 240 Hz.
 const RING: usize = 1_024;
+/// The start banner's note on `allocs untagged`.
+const UNTAGGED_NOTE: &str =
+    "allocs untagged: in no region; known source: wgpu on kui-host's present path (F-448)";
 /// How often a line prints while frames present.
 const TICK: Duration = Duration::from_secs(1);
 /// A record this close to the newest waits for its presented time, unless
@@ -121,7 +126,7 @@ struct Probe {
     /// The cumulative node visits before the build in flight.
     visits_before: AtomicU64,
     /// The UI thread's cumulative allocations, as of its last hook.
-    allocs_none: AtomicU64,
+    allocs_untagged: AtomicU64,
     allocs_own: AtomicU64,
 }
 
@@ -131,7 +136,7 @@ impl Probe {
             slots: (0..SLOTS).map(|_| Slot::default()).collect(),
             target_ns: AtomicU64::new(0),
             visits_before: AtomicU64::new(0),
-            allocs_none: AtomicU64::new(0),
+            allocs_untagged: AtomicU64::new(0),
             allocs_own: AtomicU64::new(0),
         }
     }
@@ -144,7 +149,7 @@ impl Probe {
     /// allocation, no lock).
     fn note_allocs(&self) {
         let now = Snapshot::now();
-        self.allocs_none.store(
+        self.allocs_untagged.store(
             now.region(AllocRegion::None as usize).allocs,
             Ordering::Relaxed,
         );
@@ -156,7 +161,7 @@ impl Probe {
 
     fn allocs(&self) -> Allocs {
         Allocs {
-            none: self.allocs_none.load(Ordering::Relaxed),
+            untagged: self.allocs_untagged.load(Ordering::Relaxed),
             own: self.allocs_own.load(Ordering::Relaxed),
         }
     }
@@ -216,14 +221,16 @@ struct Seen {
 /// The UI thread's allocation counts.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Allocs {
-    none: u64,
+    /// In no region ([`AllocRegion::None`]): see [`UNTAGGED_NOTE`].
+    untagged: u64,
+    /// In [`AllocRegion::Own`].
     own: u64,
 }
 
 impl Allocs {
     const fn since(self, earlier: Self) -> Self {
         Self {
-            none: self.none.saturating_sub(earlier.none),
+            untagged: self.untagged.saturating_sub(earlier.untagged),
             own: self.own.saturating_sub(earlier.own),
         }
     }
@@ -446,7 +453,11 @@ fn line(at: Duration, counts: Counts, tally: &Tally, allocs: Allocs) -> String {
         counts.shown
     );
     body(&mut out, counts, tally);
-    let _ = write!(out, " | allocs none {} own {}", allocs.none, allocs.own);
+    let _ = write!(
+        out,
+        " | allocs untagged {} own {}",
+        allocs.untagged, allocs.own
+    );
     out
 }
 
@@ -458,7 +469,11 @@ fn tail_line(at: Duration, counts: Counts, tally: &Tally, allocs: Allocs) -> Str
         at.as_secs_f64()
     );
     body(&mut out, counts, tally);
-    let _ = write!(out, " | allocs none {} own {}", allocs.none, allocs.own);
+    let _ = write!(
+        out,
+        " | allocs untagged {} own {}",
+        allocs.untagged, allocs.own
+    );
     out
 }
 
@@ -482,8 +497,8 @@ fn summary(at: Duration, counts: Counts, tally: &Tally, allocs: Allocs) -> Strin
     let _ = write!(out, " (over 1 refresh: {})", tally.missed());
     let _ = write!(
         out,
-        " | allocs since start none {} own {}",
-        allocs.none, allocs.own
+        " | allocs since start untagged {} own {}",
+        allocs.untagged, allocs.own
     );
     out
 }
@@ -659,6 +674,7 @@ fn main() -> ExitCode {
         kui_core::MUTANTS_ENABLED,
         testing,
     );
+    println!("{UNTAGGED_NOTE}");
     let fonts = Arc::new(
         kui_text::FontLibraryBuilder::default()
             .system_fonts(kui_text::SystemFonts::Curated)
@@ -1578,16 +1594,20 @@ mod tests {
             shown: 121,
             replans: 0,
         };
-        let allocs = Allocs { none: 0, own: 0 };
+        let allocs = Allocs {
+            untagged: 0,
+            own: 0,
+        };
         assert_eq!(
             line(Duration::from_secs(12), counts, &tally, allocs),
             "motion_gallery: 12.0 s | built 121 shown 121 | period 8.333 ms (120.0 Hz) \
              | late 0 of 119 | replans 0 | max produce->present 3.12 ms | no-visit 120 late 0 \
-             gaps 1:118 2:1 | allocs none 0 own 0"
+             gaps 1:118 2:1 | allocs untagged 0 own 0"
         );
         assert!(
-            summary(Duration::from_secs(40), counts, &tally, allocs)
-                .contains("gaps 1:118 2:1 (over 1 refresh: 1) | allocs since start none 0 own 0")
+            summary(Duration::from_secs(40), counts, &tally, allocs).contains(
+                "gaps 1:118 2:1 (over 1 refresh: 1) | allocs since start untagged 0 own 0"
+            )
         );
         assert!(line(Duration::ZERO, counts, &Tally::default(), allocs).contains("period ? "));
         let after = Tally {
@@ -1600,11 +1620,26 @@ mod tests {
                 Duration::from_secs(13),
                 Counts::default(),
                 &after,
-                Allocs { none: 3, own: 0 }
+                Allocs {
+                    untagged: 3,
+                    own: 0
+                }
             ),
             "motion_gallery: 13.0 s | after the last frame | period 8.333 ms (120.0 Hz) \
              | late 0 of 2 | replans 0 | max produce->present 0.00 ms | no-visit 0 late 0 gaps - \
-             | allocs none 3 own 0"
+             | allocs untagged 3 own 0"
+        );
+    }
+
+    #[test]
+    fn the_start_banner_names_the_untagged_allocations_known_source_in_one_short_line() {
+        let note = super::UNTAGGED_NOTE;
+        assert!(note.starts_with("allocs untagged: "));
+        assert!(note.contains("wgpu") && note.contains("present path") && note.contains("F-448"));
+        assert!(
+            !note.contains('\n') && note.len() <= 100,
+            "{} chars",
+            note.len()
         );
     }
 
@@ -1663,7 +1698,7 @@ mod tests {
         assert_eq!(Snapshot::now().since(before).allocs(), 1);
         (hooks.after)(65, visits, true);
         let counted = probe.allocs().since(seen);
-        assert_eq!(counted.none + counted.own, 1, "the probe counts it");
+        assert_eq!(counted.untagged + counted.own, 1, "the probe counts it");
         drop(boxed);
         assert_eq!(
             probe.seen(64),
