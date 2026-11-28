@@ -9,14 +9,14 @@ use std::cell::Cell;
 use std::sync::{Arc, OnceLock};
 
 use kui_core::cells::Local;
-use kui_core::layout::{EdgeInsets, Flex, Size, SizedBox};
+use kui_core::layout::{EdgeInsets, Flex, Size, SizedBox, snap};
 use kui_core::node::NodeId;
 use kui_core::phase::{Config, Phases, Rd, StateId, TextConfig, lane};
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_records::{DeltaCapacity, FrameDelta, GlyphRec};
 use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextOverflow, TextStyle};
 use kui_widgets::feel::Layout;
-use kui_widgets::{Button, Component, Finish, InlineText, Label, Part, Recipe, Theme, Ui};
+use kui_widgets::{Button, Component, Finish, InlineText, Label, Part, Recipe, Theme, Toggle, Ui};
 
 #[global_allocator]
 static ALLOC: Counting = Counting::untagged();
@@ -425,19 +425,40 @@ fn a_numeric_label_draws_its_whole_figure() {
     }
 }
 
-/// A button whose insets are off every test scale's device grid, with no
-/// least size, so its width is its label's plus the insets.
-static INSET: Layout = Layout {
+/// Insets off the device grid of every test scale, and insets whose two
+/// sides come to a half pixel at 1.25 and 1.75 (10 points is 12.5 and 17.5
+/// pixels), with no least size, so a button's width is its label's plus
+/// the insets. Rounded once after the label's width is added, the second
+/// let a label a pixel too wide for its box at 1.75 draw into the inset
+/// uncut.
+static INSET_OFF: Layout = Layout {
     insets: EdgeInsets::all(6.3),
     min: Size::ZERO,
 };
-static INSET_KEY: Recipe = Recipe {
-    layout: &INSET,
+static INSET_HALF: Layout = Layout {
+    insets: EdgeInsets::all(5.0),
+    min: Size::ZERO,
+};
+static KEY_OFF: Recipe = Recipe {
+    layout: &INSET_OFF,
+    ..*kui_widgets::probe::FEEL.recipe(Part::Key, Finish::Neutral)
+};
+static KEY_HALF: Recipe = Recipe {
+    layout: &INSET_HALF,
     ..*kui_widgets::probe::FEEL.recipe(Part::Key, Finish::Neutral)
 };
 
-/// The buttons' label: a glyph a character, its spaces too.
+/// The controls' label: a glyph a character, its spaces too.
 const ORDER: &str = "Buy 100 AAPL";
+
+/// Which control the guard holds.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Control {
+    /// A button in this recipe.
+    Button(&'static Recipe),
+    /// A toggle in the theme's recipe (its insets and its pip and gap).
+    Toggle,
+}
 
 kui_core::state! {
     struct Held {
@@ -446,29 +467,40 @@ kui_core::state! {
 }
 
 thread_local! {
-    /// The two buttons' nodes, as the last view on this thread made them:
+    /// The two controls' nodes, as the last view on this thread made them:
     /// the one at its own width, and the one held at a width.
-    static BUTTONS: Cell<[Option<NodeId>; 2]> = const { Cell::new([None, None]) };
+    static CONTROLS: Cell<[Option<NodeId>; 2]> = const { Cell::new([None, None]) };
 }
 
-/// A button at its own width (a row's child with no flex factor), and the
-/// same button in a box of the width its model sets.
+/// A control at its own width (a row's child with no flex factor), and the
+/// same control in a box of the width its model sets.
 #[derive(PartialEq)]
-struct Buttons {
+struct Controls {
     st: StateId<Held>,
     style: StyleId,
+    control: Control,
 }
 
-impl Component for Buttons {
+impl Controls {
+    fn add(&self, ui: &mut Ui<'_>) -> Option<NodeId> {
+        match self.control {
+            Control::Button(recipe) => {
+                ui.add(Button::labeled(ORDER, self.style, ()).recipe(recipe))
+            }
+            Control::Toggle => ui.add(Toggle::labeled(true, ORDER, self.style, ())),
+        }
+    }
+}
+
+impl Component for Controls {
     fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
         let width = *rd.local(&rd.state(self.st).width);
-        let button = || Button::labeled(ORDER, self.style, ()).recipe(&INSET_KEY);
         let mut held = [None, None];
         ui.column(Flex::column(), |ui| {
-            ui.row(Flex::row(), |ui| held[0] = ui.add(button()));
-            ui.sized(SizedBox::width(width), |ui| held[1] = ui.add(button()));
+            ui.row(Flex::row(), |ui| held[0] = self.add(ui));
+            ui.sized(SizedBox::width(width), |ui| held[1] = self.add(ui));
         });
-        BUTTONS.set(held);
+        CONTROLS.set(held);
     }
 }
 
@@ -480,7 +512,7 @@ fn glyphs_of(phases: &Phases, node: NodeId) -> Vec<GlyphRec> {
         .segments()
         .iter()
         .find(|segment| segment.id.index() == node.index())
-        .expect("the button's segment");
+        .expect("the control's segment");
     delta
         .runs_of(segment)
         .iter()
@@ -490,69 +522,94 @@ fn glyphs_of(phases: &Phases, node: NodeId) -> Vec<GlyphRec> {
         .collect()
 }
 
-/// A button held at exactly its own width draws its whole label, at
-/// scales whose grid its insets are off: the width it committed loose
-/// leaves its label the room the label measured. The controls: the loose
-/// button draws a glyph for each character, the held one took the width,
-/// and a device pixel less cuts the label (it draws other glyphs).
+/// Where each glyph is drawn from the first: a centred label a pixel
+/// narrower moves whole, so only a cut changes these.
+fn relative(glyphs: &[GlyphRec]) -> Vec<[f32; 2]> {
+    let first = glyphs.first().map_or([0.0; 2], |glyph| glyph.origin);
+    glyphs
+        .iter()
+        .map(|glyph| [glyph.origin[0] - first[0], glyph.origin[1] - first[1]])
+        .collect()
+}
+
+/// A control held at exactly its own width draws its whole label: buttons
+/// whose insets are off the grid or come to a half pixel, and a toggle, at
+/// five scales. The width it committed loose leaves its label the room the
+/// label measured. The controls: the loose control draws a glyph for each
+/// character, the held one took each width, and a device pixel less cuts
+/// the label (its glyphs move against each other).
 #[test]
-fn a_button_held_at_its_own_width_draws_its_whole_label() {
-    for scale in [1.0_f32, 1.25, 1.5, 2.0] {
-        let mut declared = DeclaredStyles::new();
-        let style = declared.declare(&label_style());
-        let config = Config {
-            nodes: 64,
-            rows: 32,
-            ..Config::default()
+fn a_control_held_at_its_own_width_draws_its_whole_label() {
+    for control in [
+        Control::Button(&KEY_OFF),
+        Control::Button(&KEY_HALF),
+        Control::Toggle,
+    ] {
+        for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
+            held_at_its_own_width(control, scale);
         }
-        .with_text(TextConfig::new(library(), declared));
-        let mut unrooted = Phases::unrooted(config, || {}, |_| {});
-        unrooted.set_viewport(800, 240, scale);
-        let (st, themes) = {
-            let mut lease = unrooted.lease();
-            let themes = THEME.install(&mut lease);
-            let st = lease.insert_state(|cx| Held {
-                width: cx.local(300.0),
-            });
-            (st, themes)
-        };
-        let mut phases = unrooted.root(themes.root(Buttons { st, style }));
-        let mut delta = FrameDelta::with_capacity(CAP);
-        let mut frame = |phases: &mut Phases, width: Option<f32>| {
-            if let Some(width) = width {
-                phases
-                    .lease()
-                    .update(st, |held, marks| held.width.set(marks, width));
-            }
-            delta.reset();
-            phases.frame(width.is_none(), &mut delta);
-            BUTTONS.get().map(|node| node.expect("a button"))
-        };
-        let [loose, _] = frame(&mut phases, None);
-        let own = phases.rect(loose).expect("a live node")[2];
-        let whole = glyphs_of(&phases, loose);
-        assert_eq!(
-            whole.len(),
-            ORDER.len(),
-            "anchor at {scale}: the loose button's whole label"
-        );
-        let [_, held] = frame(&mut phases, Some(own));
-        assert_eq!(
-            phases.rect(held).expect("a live node")[2],
-            own,
-            "the held button took the loose one's width at {scale}"
-        );
-        assert_eq!(
-            origins(&glyphs_of(&phases, held)),
-            origins(&whole),
-            "held at its own width ({own} points), the label is whole at {scale}"
-        );
-        let [_, held] = frame(&mut phases, Some(own - 1.0 / scale));
-        let cut = glyphs_of(&phases, held);
-        assert_ne!(
-            origins(&cut),
-            origins(&whole),
-            "a device pixel less cuts the label at {scale}"
-        );
     }
+}
+
+fn held_at_its_own_width(control: Control, scale: f32) {
+    let mut declared = DeclaredStyles::new();
+    let style = declared.declare(&label_style());
+    let config = Config {
+        nodes: 64,
+        rows: 32,
+        ..Config::default()
+    }
+    .with_text(TextConfig::new(library(), declared));
+    let mut unrooted = Phases::unrooted(config, || {}, |_| {});
+    unrooted.set_viewport(800, 240, scale);
+    let (st, themes) = {
+        let mut lease = unrooted.lease();
+        let themes = THEME.install(&mut lease);
+        let st = lease.insert_state(|cx| Held {
+            width: cx.local(300.0),
+        });
+        (st, themes)
+    };
+    let mut phases = unrooted.root(themes.root(Controls { st, style, control }));
+    let mut delta = FrameDelta::with_capacity(CAP);
+    let mut frame = |phases: &mut Phases, width: Option<f32>| {
+        // Made again by the view this frame, or the controls below fail.
+        CONTROLS.set([None, None]);
+        if let Some(width) = width {
+            phases
+                .lease()
+                .update(st, |held, marks| held.width.set(marks, width));
+        }
+        delta.reset();
+        phases.frame(width.is_none(), &mut delta);
+        let nodes = CONTROLS.get().map(|node| node.expect("a control"));
+        if let Some(width) = width {
+            assert_eq!(
+                phases.rect(nodes[1]).expect("a live node")[2],
+                snap(width, scale),
+                "control: the held {control:?} took {width} points at {scale}"
+            );
+        }
+        nodes
+    };
+    let [loose, _] = frame(&mut phases, None);
+    let own = phases.rect(loose).expect("a live node")[2];
+    let whole = glyphs_of(&phases, loose);
+    assert_eq!(
+        whole.len(),
+        ORDER.len(),
+        "anchor: the loose {control:?}'s whole label at {scale}"
+    );
+    let [_, held] = frame(&mut phases, Some(own));
+    assert_eq!(
+        origins(&glyphs_of(&phases, held)),
+        origins(&whole),
+        "held at its own width ({own} points), the {control:?}'s label is whole at {scale}"
+    );
+    let [_, held] = frame(&mut phases, Some(own - 1.0 / scale));
+    assert_ne!(
+        relative(&glyphs_of(&phases, held)),
+        relative(&whole),
+        "a device pixel less cuts the {control:?}'s label at {scale}"
+    );
 }
