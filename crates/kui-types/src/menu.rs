@@ -98,15 +98,14 @@ impl BitOr for Modifiers {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ShortcutKey {
-    /// A character, in lower case. A shifted letter is the same letter with
-    /// [`Modifiers::SHIFT`], so an upper-case character is refused. Shift
-    /// is held only with a letter from `a` to `z`: AppKit matches a
-    /// character key by the character typed and ignores Shift in the
-    /// modifiers, and what another key types with Shift depends on the
-    /// keyboard layout, so a bar writes that character instead (`'?'`, not
-    /// `'/'` with Shift). A character from the private-use block AppKit
-    /// spells its function, arrow and editing keys with (U+F700 to U+F8FF)
-    /// is refused too: those keys are named here.
+    /// A character. A letter from `a` to `z` held with Shift is that letter
+    /// with [`Modifiers::SHIFT`], so `'A'` to `'Z'` are refused. Shift is
+    /// held only with those letters: AppKit matches a character key by the
+    /// character the key types with Shift, as the keyboard layout has it,
+    /// and leaves Shift out of the match, so a bar writes that character
+    /// instead (`'!'`, not `'1'` with Shift). A character from the
+    /// private-use block AppKit spells its function, arrow and editing keys
+    /// with (U+F700 to U+F8FF) is refused too: those keys are named here.
     Char(char),
     /// A function key, F1 to F20.
     Function(u8),
@@ -118,27 +117,32 @@ pub enum ShortcutKey {
 ///
 /// The text system binds some of them with the command key in every text
 /// field (Cmd-Left, Cmd-Right, Cmd-Up and Cmd-Down move to a line's or the
-/// text's ends, Cmd-Delete deletes to the line's start), and a menu item
-/// that holds such a chord takes it from every field. New keys may be
-/// added, so a match outside this crate needs a wildcard arm.
+/// text's ends, with Shift they select to there, and Cmd-Backspace deletes to
+/// the line's start), and a menu item that holds such a chord takes it from
+/// every field, even while it is greyed: AppKit's menu takes a greyed
+/// item's chord and runs nothing. New keys may be added, so a match outside
+/// this crate needs a wildcard arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum NamedKey {
-    /// Return. Not with Shift: AppKit reads a Return held with Shift as
-    /// the Return without it.
-    Return,
-    /// Delete, the key that deletes backwards. Not with Shift, as Return.
+    /// Enter, the main keyboard's Return key. Not with Shift: AppKit
+    /// matches a Return held with Shift to the Return without it. The
+    /// keypad's Enter is another key: it types U+0003, which a Return
+    /// chord does not take.
+    Enter,
+    /// Backspace, the key that deletes backward (the Delete key on a Mac).
+    /// Not with Shift, as Enter.
+    Backspace,
+    /// Delete, the key that deletes forward (Forward Delete on a Mac).
     Delete,
-    /// Forward Delete.
-    ForwardDelete,
     /// Left arrow.
-    Left,
+    ArrowLeft,
     /// Right arrow.
-    Right,
+    ArrowRight,
     /// Up arrow.
-    Up,
+    ArrowUp,
     /// Down arrow.
-    Down,
+    ArrowDown,
     /// Home.
     Home,
     /// End.
@@ -318,6 +322,28 @@ pub enum Menu {
 }
 
 impl Menu {
+    /// The app menu's built-in chords: Hide, Hide Others and Quit, in
+    /// that order, so a host takes each by its place.
+    pub const APP_CHORDS: [Shortcut; 3] = [
+        Shortcut::char('h', PRIMARY),
+        Shortcut::char('h', PRIMARY.with(Modifiers::ALT)),
+        Shortcut::char('q', PRIMARY),
+    ];
+
+    /// Edit's: Undo, Redo, Cut, Copy, Paste and Select All, in that order.
+    pub const EDIT_CHORDS: [Shortcut; 6] = [
+        Shortcut::char('z', PRIMARY),
+        Shortcut::char('z', PRIMARY.with(Modifiers::SHIFT)),
+        Shortcut::char('x', PRIMARY),
+        Shortcut::char('c', PRIMARY),
+        Shortcut::char('v', PRIMARY),
+        Shortcut::char('a', PRIMARY),
+    ];
+
+    /// Window's: Minimize and Close, in that order.
+    pub const WINDOW_CHORDS: [Shortcut; 2] =
+        [Shortcut::char('m', PRIMARY), Shortcut::char('w', PRIMARY)];
+
     /// The app menu, with `items` after About.
     pub const fn app(items: &'static [Item]) -> Self {
         Self::App(items)
@@ -343,38 +369,23 @@ impl Menu {
     /// these.
     pub const fn built_in_chords(&self) -> &'static [Shortcut] {
         match *self {
-            Self::App(_) => &APP_CHORDS,
-            Self::Edit => &EDIT_CHORDS,
-            Self::Window => &WINDOW_CHORDS,
+            Self::App(_) => &Self::APP_CHORDS,
+            Self::Edit => &Self::EDIT_CHORDS,
+            Self::Window => &Self::WINDOW_CHORDS,
             Self::Own { .. } => &[],
         }
     }
 }
 
 /// The bar with only the built-in menus: the app menu, Edit and Window.
+///
+/// On macOS an Edit item no responder answers is greyed, and AppKit's menu
+/// still takes its chord and runs nothing, so until a host's text view
+/// answers Edit's actions this bar takes Cmd-A, Cmd-C, Cmd-V, Cmd-X and
+/// Cmd-Z from every field.
 pub const STANDARD_BAR: &[Menu] = &[Menu::app(&[]), Menu::Edit, Menu::Window];
 
 const PRIMARY: Modifiers = Modifiers::PRIMARY;
-
-/// Hide, Hide Others and Quit.
-const APP_CHORDS: [Shortcut; 3] = [
-    Shortcut::char('h', PRIMARY),
-    Shortcut::char('h', PRIMARY.with(Modifiers::ALT)),
-    Shortcut::char('q', PRIMARY),
-];
-
-/// Undo, Redo, Cut, Copy, Paste and Select All.
-const EDIT_CHORDS: [Shortcut; 6] = [
-    Shortcut::char('z', PRIMARY),
-    Shortcut::char('z', PRIMARY.with(Modifiers::SHIFT)),
-    Shortcut::char('x', PRIMARY),
-    Shortcut::char('c', PRIMARY),
-    Shortcut::char('v', PRIMARY),
-    Shortcut::char('a', PRIMARY),
-];
-
-/// Minimize and Close.
-const WINDOW_CHORDS: [Shortcut; 2] = [Shortcut::char('m', PRIMARY), Shortcut::char('w', PRIMARY)];
 
 /// Chords the platform keeps whatever the bar holds.
 ///
@@ -382,7 +393,9 @@ const WINDOW_CHORDS: [Shortcut; 2] = [Shortcut::char('m', PRIMARY), Shortcut::ch
 /// screen) and Control-Cmd-Space (the character viewer). The system's hot
 /// keys take Cmd-Space and Option-Cmd-Space (search and the input source),
 /// Control-Cmd-Q (lock the screen), Shift-Cmd-Q (log out) and Cmd-grave
-/// (the app's next window) before any app sees them.
+/// (the app's next window) before any app sees them. macOS keeps Cmd-?
+/// (Shift-Cmd-/ on a US layout) to show the Help menu: after the first one
+/// the window server sends, a menu holding it no longer takes it.
 pub const RESERVED_CHORDS: &[Shortcut] = &[
     Shortcut::char('.', PRIMARY),
     Shortcut::char('f', PRIMARY.with(Modifiers::META)),
@@ -392,6 +405,7 @@ pub const RESERVED_CHORDS: &[Shortcut] = &[
     Shortcut::char('q', PRIMARY.with(Modifiers::META)),
     Shortcut::char('q', PRIMARY.with(Modifiers::SHIFT)),
     Shortcut::char('`', PRIMARY),
+    Shortcut::char('?', PRIMARY),
 ];
 
 /// The app's items it may disable and check at run time, each by its
@@ -418,30 +432,38 @@ impl CommandIndex {
     };
 
     /// The gated items' ids, in the bar's order.
-    pub fn gated(&self) -> &[CommandId] {
-        &self.gated[..usize::from(self.gated_len)]
+    pub const fn gated(&self) -> &[CommandId] {
+        self.gated.split_at(self.gated_len as usize).0
     }
 
     /// The checkable items' ids, in the bar's order.
-    pub fn checkable(&self) -> &[CommandId] {
-        &self.checkable[..usize::from(self.checkable_len)]
+    pub const fn checkable(&self) -> &[CommandId] {
+        self.checkable.split_at(self.checkable_len as usize).0
     }
 
-    /// `id`'s bit among the gated items; `None` if it is not gated.
-    pub fn gated_bit(&self, id: CommandId) -> Option<u32> {
+    /// `id`'s bit among the gated items; `None` if it is not gated. A
+    /// `const fn`, so a bar declared as a constant names its bits as the
+    /// program builds.
+    pub const fn gated_bit(&self, id: CommandId) -> Option<u32> {
         Self::bit(self.gated(), id)
     }
 
     /// `id`'s bit among the checkable items; `None` if it is not
     /// checkable.
-    pub fn checkable_bit(&self, id: CommandId) -> Option<u32> {
+    pub const fn checkable_bit(&self, id: CommandId) -> Option<u32> {
         Self::bit(self.checkable(), id)
     }
 
-    fn bit(ids: &[CommandId], id: CommandId) -> Option<u32> {
-        ids.iter()
-            .position(|&each| each == id)
-            .and_then(|place| u32::try_from(place).ok())
+    const fn bit(ids: &[CommandId], id: CommandId) -> Option<u32> {
+        let mut place = 0;
+        while place < ids.len() {
+            if ids[place].0 == id.0 {
+                // At most `MAX`, 64, ids: the place fits.
+                return Some(place as u32);
+            }
+            place += 1;
+        }
+        None
     }
 }
 
@@ -462,9 +484,10 @@ pub enum MenuRule {
     Repeated,
     /// A menu or an item has no title (or one of only spaces).
     Untitled,
-    /// One of the app's menus is titled Edit or Window (in any case, spaces
-    /// around it ignored) while that built-in menu is in the bar: AppKit
-    /// finds the built-in menus by their titles to add its own items.
+    /// One of the app's menus is titled Edit or Window (in any ASCII case,
+    /// white space around it ignored as [`str::trim`] reads it) while that
+    /// built-in menu is in the bar: AppKit finds the built-in menus by
+    /// their titles to add its own items.
     BuiltInTitle,
     /// A separator has a shortcut, a gate or a check.
     SeparatorHolds,
@@ -472,13 +495,14 @@ pub enum MenuRule {
     SameId,
     /// A shortcut does not hold [`Modifiers::PRIMARY`].
     NoPrimary,
-    /// A shortcut's character is upper case.
+    /// A shortcut's character is a letter from `A` to `Z`: it is written
+    /// in lower case, with Shift.
     UpperCase,
     /// A shortcut's character is a control character or one of AppKit's
     /// private-use key characters, or its function key is not F1 to F20.
     BadKey,
     /// A shortcut holds Shift with a key other than a letter from `a` to
-    /// `z`, a function key or a named key but Return and Delete: AppKit
+    /// `z`, a function key or a named key but Enter and Backspace: AppKit
     /// could not tell it from the chord without Shift.
     ShiftedKey,
     /// A shortcut the platform keeps ([`RESERVED_CHORDS`]).
@@ -503,38 +527,107 @@ pub struct MenuError {
     pub rule: MenuRule,
 }
 
-impl fmt::Display for MenuError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let rule = match self.rule {
-            MenuRule::AppMenuFirst => "the app menu must be the bar's first menu, and its only one",
-            MenuRule::Repeated => "the Edit and Window menus may each appear once",
-            MenuRule::Untitled => "a menu or an item needs a title",
-            MenuRule::BuiltInTitle => {
+impl MenuRule {
+    /// What the rule asks, as [`MenuError`]'s `Display` says it; a
+    /// `const fn`, so [`assert_bar`] can fail a build with it.
+    pub const fn message(self) -> &'static str {
+        match self {
+            Self::AppMenuFirst => "the app menu must be the bar's first menu, and its only one",
+            Self::Repeated => "the Edit and Window menus may each appear once",
+            Self::Untitled => "a menu or an item needs a title",
+            Self::BuiltInTitle => {
                 "an app's menu may not take the title of a built-in menu the bar holds"
             }
-            MenuRule::SeparatorHolds => "a separator takes no shortcut, gate or check",
-            MenuRule::SameId => "another item already has this id",
-            MenuRule::NoPrimary => "a shortcut must hold the primary modifier",
-            MenuRule::UpperCase => "a shortcut's character must be lower case (add SHIFT instead)",
-            MenuRule::BadKey => "a shortcut's key must be a printable character or F1 to F20",
-            MenuRule::ShiftedKey => {
-                "Shift goes with a letter, a function key or a named key but Return and Delete \
-                 (write the shifted character instead)"
+            Self::SeparatorHolds => "a separator takes no shortcut, gate or check",
+            Self::SameId => "another item already has this id",
+            Self::NoPrimary => "a shortcut must hold the primary modifier",
+            Self::UpperCase => {
+                "a shortcut's letter from A to Z is written in lower case (add SHIFT instead)"
             }
-            MenuRule::Reserved => "the platform keeps this shortcut",
-            MenuRule::SameChord => "another item already holds this shortcut",
-            MenuRule::TooManyGated => "a bar may gate at most 64 items",
-            MenuRule::TooManyCheckable => "a bar may make at most 64 items checkable",
-        };
+            Self::BadKey => {
+                "a shortcut's key must be a printable character (none of AppKit's U+F700 to \
+             U+F8FF), F1 to F20, or a named key"
+            }
+            Self::ShiftedKey => {
+                "Shift goes with a letter from a to z, a function key, or a named key but Enter \
+             and Backspace (for another character key, write the character Shift types)"
+            }
+            Self::Reserved => "the platform keeps this shortcut",
+            Self::SameChord => "another item already holds this shortcut",
+            Self::TooManyGated => "a bar may gate at most 64 items",
+            Self::TooManyCheckable => "a bar may make at most 64 items checkable",
+        }
+    }
+}
+
+impl fmt::Display for MenuError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "menu {}", self.menu)?;
         if let Some(item) = self.item {
             write!(f, ", item {item}")?;
         }
-        write!(f, ": {rule}")
+        write!(f, ": {}", self.rule.message())
     }
 }
 
 impl core::error::Error for MenuError {}
+
+/// A bar that keeps the rules, with its index: what a host installs. Only
+/// [`CheckedBar::new`] and [`assert_bar`] make one, so a host cannot be
+/// handed a bar [`check_bar`] has not passed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheckedBar {
+    menus: &'static [Menu],
+    index: CommandIndex,
+}
+
+impl CheckedBar {
+    /// `bar`, if it keeps the rules; the first rule it breaks if not
+    /// ([`check_bar`]).
+    pub const fn new(bar: &'static [Menu]) -> Result<Self, MenuError> {
+        match check_bar(bar) {
+            Ok(index) => Ok(Self { menus: bar, index }),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Its menus, in order.
+    pub const fn menus(&self) -> &'static [Menu] {
+        self.menus
+    }
+
+    /// Its gated and checkable items.
+    pub const fn index(&self) -> &CommandIndex {
+        &self.index
+    }
+}
+
+/// `bar`, checked: in a `const`, a bar that breaks a rule fails the build
+/// with the rule's [`message`](MenuRule::message).
+///
+/// ```
+/// use kui_types::{CheckedBar, STANDARD_BAR, assert_bar};
+///
+/// const BAR: CheckedBar = assert_bar(STANDARD_BAR);
+/// assert_eq!(BAR.menus().len(), 3);
+/// ```
+///
+/// ```compile_fail
+/// use kui_types::{CheckedBar, Menu, assert_bar};
+///
+/// // Edit before the app menu.
+/// const BAR: CheckedBar = assert_bar(&[Menu::Edit]);
+/// ```
+///
+/// # Panics
+///
+/// If `bar` breaks a rule (at build time when it runs in a `const`).
+pub const fn assert_bar(bar: &'static [Menu]) -> CheckedBar {
+    match CheckedBar::new(bar) {
+        Ok(checked) => checked,
+        Err(error) => panic!("{}", error.rule.message()),
+    }
+}
 
 /// Check that `bar` keeps the rules a host relies on, and index its gated
 /// and checkable items.
@@ -545,10 +638,13 @@ impl core::error::Error for MenuError {}
 /// while that menu is in the bar. A separator holds nothing; every other
 /// item has a title and an id no earlier item has; its shortcut, if any,
 /// holds [`Modifiers::PRIMARY`], so the host can offer every chord the bar
-/// owns to its menus first; a shortcut's character is lower case and
-/// printable, and a function key is F1 to F20; Shift goes only with a
-/// letter from `a` to `z`, a function key or a named key but Return and
-/// Delete; no item takes a
+/// owns to its menus first; a shortcut's character is printable, not a
+/// letter from `A` to `Z`, and none of AppKit's private-use key characters
+/// (U+F700 to U+F8FF, which [`NamedKey`] names), and a function key is F1
+/// to F20;
+/// Shift goes only with a
+/// letter from `a` to `z`, a function key or a named key but Enter and
+/// Backspace; no item takes a
 /// [`RESERVED_CHORDS`] one; no two items, the built-in ones of the menus
 /// present included, share a shortcut; at most [`CommandIndex::MAX`] items
 /// are gated and as many checkable. The error is the first menu or item, in
@@ -652,9 +748,9 @@ const fn menu_rule(bar: &[Menu], m: usize) -> Option<MenuRule> {
             if blank(title) {
                 return Some(MenuRule::Untitled);
             }
-            let title = title.trim_ascii();
-            let edit = title.eq_ignore_ascii_case("Edit") && holds(bar, &Menu::Edit);
-            let window = title.eq_ignore_ascii_case("Window") && holds(bar, &Menu::Window);
+            let title = trimmed(title);
+            let edit = title.eq_ignore_ascii_case(b"Edit") && holds(bar, &Menu::Edit);
+            let window = title.eq_ignore_ascii_case(b"Window") && holds(bar, &Menu::Window);
             if edit || window {
                 Some(MenuRule::BuiltInTitle)
             } else {
@@ -689,16 +785,29 @@ const fn holds(bar: &[Menu], menu: &Menu) -> bool {
 
 /// Whether `text` is empty or only white space, as [`str::trim`] reads it.
 const fn blank(text: &str) -> bool {
+    trimmed(text).is_empty()
+}
+
+/// `text`'s bytes without the white space before and after it, as
+/// [`str::trim`] reads white space.
+const fn trimmed(text: &str) -> &[u8] {
     let bytes = text.as_bytes();
-    let mut at = 0;
+    let (mut at, mut start, mut end) = (0, bytes.len(), 0);
     while at < bytes.len() {
         let (c, len) = decode(bytes, at);
         if !c.is_whitespace() {
-            return false;
+            // `end` is 0 until the first character that is not white space.
+            if end == 0 {
+                start = at;
+            }
+            end = at + len;
         }
         at += len;
     }
-    true
+    if end == 0 {
+        return &[];
+    }
+    bytes.split_at(end).0.split_at(start).1
 }
 
 /// The character that starts at byte `at` of the UTF-8 `bytes`, and its
@@ -790,7 +899,7 @@ const fn item_rule(bar: &[Menu], m: usize, i: usize, item: &Item) -> Option<Menu
         return Some(MenuRule::NoPrimary);
     }
     match shortcut.key {
-        ShortcutKey::Char(c) if c.is_uppercase() => return Some(MenuRule::UpperCase),
+        ShortcutKey::Char(c) if c.is_ascii_uppercase() => return Some(MenuRule::UpperCase),
         ShortcutKey::Char(c) if is_control(c) || is_appkit_key(c) => return Some(MenuRule::BadKey),
         ShortcutKey::Function(0 | 21..) => return Some(MenuRule::BadKey),
         _ => {}
@@ -815,15 +924,27 @@ const fn item_rule(bar: &[Menu], m: usize, i: usize, item: &Item) -> Option<Menu
     }
 }
 
-/// Whether AppKit tells `key` held with Shift from `key` alone: a letter
-/// from `a` to `z` (it spells the chord with the upper case), and a key it
-/// marks as a function key (it reads Shift from the modifiers then).
+/// Whether AppKit tells `key` held with Shift from `key` alone. It leaves
+/// Shift out when it matches a character key, Enter or Backspace, and keeps
+/// it for a key it marks as a function key (the other named keys and F1 to
+/// F20); a letter from `a` to `z` with Shift is spelled in upper case.
 const fn takes_shift(key: ShortcutKey) -> bool {
     match key {
         ShortcutKey::Char(c) => c.is_ascii_lowercase(),
         ShortcutKey::Function(_) => true,
-        ShortcutKey::Named(NamedKey::Return | NamedKey::Delete) => false,
-        ShortcutKey::Named(_) => true,
+        ShortcutKey::Named(NamedKey::Enter | NamedKey::Backspace) => false,
+        // Every other key by name, so a key added later is decided here.
+        ShortcutKey::Named(
+            NamedKey::Delete
+            | NamedKey::ArrowLeft
+            | NamedKey::ArrowRight
+            | NamedKey::ArrowUp
+            | NamedKey::ArrowDown
+            | NamedKey::Home
+            | NamedKey::End
+            | NamedKey::PageUp
+            | NamedKey::PageDown,
+        ) => true,
     }
 }
 
@@ -911,6 +1032,28 @@ mod tests {
         assert_eq!(index.gated_bit(GRID), None, "not gated");
         assert_eq!(index.gated_bit(SETTINGS), None);
         assert_eq!(CommandIndex::default(), CommandIndex::EMPTY);
+        // In a const: the bar checked, and its bits named, as it builds.
+        const BAR: CheckedBar = assert_bar(APP_BAR);
+        const FLATTEN_BIT: Option<u32> = BAR.index().checkable_bit(FLATTEN);
+        assert_eq!(FLATTEN_BIT, Some(1));
+        assert_eq!(BAR.menus(), APP_BAR);
+        assert_eq!(CheckedBar::new(APP_BAR), Ok(BAR));
+        assert_eq!(*BAR.index(), index);
+    }
+
+    #[test]
+    fn a_bar_that_breaks_a_rule_is_not_checked() {
+        let error = CheckedBar::new(&[Menu::Edit]).expect_err("Edit first");
+        assert_eq!(error.rule, MenuRule::AppMenuFirst);
+        let payload =
+            std::panic::catch_unwind(|| assert_bar(&[Menu::Edit])).expect_err("it panics");
+        let message = payload
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| payload.downcast_ref::<&str>().copied())
+            .unwrap_or_default();
+        assert_eq!(message, MenuRule::AppMenuFirst.message());
+        assert_eq!(error.to_string(), format!("menu 0: {message}"));
     }
 
     #[test]
@@ -993,6 +1136,9 @@ mod tests {
             ("Edit", Menu::Edit),
             ("edit", Menu::Edit),
             (" Edit ", Menu::Edit),
+            // White space beyond ASCII is trimmed as `blank` reads it.
+            ("\u{A0}Edit\u{3000}", Menu::Edit),
+            ("\u{B}Window", Menu::Window),
             ("Window", Menu::Window),
             ("WINDOW", Menu::Window),
         ] {
@@ -1017,13 +1163,27 @@ mod tests {
         // The other built-in menu's presence does not matter.
         assert!(check_bar(&[Menu::app(&[]), Menu::Window, Menu::new("Edit", &[])]).is_ok());
         assert!(check_bar(&[Menu::app(&[]), Menu::Edit, Menu::new("Editor", &[])]).is_ok());
+        // A character of four bytes is not white space: not blank, not Edit.
+        assert!(check_bar(&[Menu::app(&[]), Menu::Edit, Menu::new("\u{1F4C8}Edit", &[])]).is_ok());
+        assert!(check_bar(&[Menu::app(&[]), Menu::new("\u{3000}\u{1F4C8}", &[])]).is_ok());
+        const {
+            assert!(
+                !blank("\u{3000}\u{1F4C8}\u{3000}"),
+                "four bytes decoded in a const"
+            )
+        };
+        assert_eq!(
+            trimmed("\u{3000}\u{1F4C8} x\u{A0}"),
+            "\u{1F4C8} x".as_bytes()
+        );
+        assert_eq!(trimmed(" \u{3000} "), b"");
     }
 
     #[test]
     fn named_keys_are_keys_of_their_own() {
         let keys = [
-            ShortcutKey::Named(NamedKey::Return),
-            ShortcutKey::Named(NamedKey::Delete),
+            ShortcutKey::Named(NamedKey::Enter),
+            ShortcutKey::Named(NamedKey::Backspace),
             ShortcutKey::Named(NamedKey::PageDown),
             ShortcutKey::Char('r'),
             ShortcutKey::Function(5),
@@ -1043,23 +1203,64 @@ mod tests {
         }
         let item = Item::new("Send", CommandId(10));
         let one = |item: Item| -> Vec<Menu> { vec![Menu::app(Box::leak(Box::new([item])))] };
-        assert!(check_bar(&one(item.named(NamedKey::Return, PRIMARY))).is_ok());
+        assert!(check_bar(&one(item.named(NamedKey::Enter, PRIMARY))).is_ok());
         refused(
-            &one(item.named(NamedKey::Return, Modifiers::SHIFT)),
+            &one(item.named(NamedKey::Enter, Modifiers::SHIFT)),
             0,
             Some(0),
             MenuRule::NoPrimary,
         );
         let twice: &'static [Item] = const {
             &[
-                Item::new("Send", CommandId(10)).named(NamedKey::Return, PRIMARY),
-                Item::new("Post", CommandId(11)).named(NamedKey::Return, PRIMARY),
+                Item::new("Send", CommandId(10)).named(NamedKey::Enter, PRIMARY),
+                Item::new("Post", CommandId(11)).named(NamedKey::Enter, PRIMARY),
             ]
         };
         refused(&[Menu::app(twice)], 0, Some(1), MenuRule::SameChord);
-        // Return the key and the carriage return as a character are two
+        // Enter the key and the carriage return as a character are two
         // things: the character is refused.
         refused(&one(item.key('\r', PRIMARY)), 0, Some(0), MenuRule::BadKey);
+        // Every key by name: alone, with Shift where it takes Shift, and
+        // all in one bar, each a chord of its own.
+        let all = [
+            (NamedKey::Enter, false),
+            (NamedKey::Backspace, false),
+            (NamedKey::Delete, true),
+            (NamedKey::ArrowLeft, true),
+            (NamedKey::ArrowRight, true),
+            (NamedKey::ArrowUp, true),
+            (NamedKey::ArrowDown, true),
+            (NamedKey::Home, true),
+            (NamedKey::End, true),
+            (NamedKey::PageUp, true),
+            (NamedKey::PageDown, true),
+        ];
+        let shifted = PRIMARY | Modifiers::SHIFT;
+        let mut each = Vec::new();
+        for (n, (key, takes)) in all.into_iter().enumerate() {
+            assert!(check_bar(&one(item.named(key, PRIMARY))).is_ok(), "{key:?}");
+            let with_shift = check_bar(&one(item.named(key, shifted)));
+            if takes {
+                assert!(with_shift.is_ok(), "{key:?} with Shift");
+            } else {
+                refused(
+                    &one(item.named(key, shifted)),
+                    0,
+                    Some(0),
+                    MenuRule::ShiftedKey,
+                );
+            }
+            let id = |k: usize| CommandId(u16::try_from(k).expect("a few ids"));
+            each.push(Item::new("Key", id(2 * n)).named(key, PRIMARY));
+            if takes {
+                each.push(Item::new("Key", id(2 * n + 1)).named(key, shifted));
+            }
+        }
+        let each: &'static [Item] = Box::leak(each.into_boxed_slice());
+        assert!(
+            check_bar(&[Menu::app(each)]).is_ok(),
+            "no two named chords are one"
+        );
     }
 
     /// A bar declared as a constant is checked as the program builds.
@@ -1101,12 +1302,29 @@ mod tests {
             MenuRule::UpperCase,
         );
         refused(
-            &one(item.key('É', PRIMARY)),
+            &one(item.key('A', PRIMARY)),
             0,
             Some(0),
             MenuRule::UpperCase,
         );
-        refused(&one(item.key('\t', PRIMARY)), 0, Some(0), MenuRule::BadKey);
+        refused(
+            &one(item.key('Z', PRIMARY)),
+            0,
+            Some(0),
+            MenuRule::UpperCase,
+        );
+        // Control characters, as `char::is_control` reads them (Unicode's
+        // Cc): both ends of C0, DEL (AppKit's NSDeleteCharacter) and both
+        // ends of C1.
+        for control in ['\t', '\0', '\u{1F}', '\u{7F}', '\u{80}', '\u{9F}'] {
+            assert!(control.is_control());
+            refused(
+                &one(item.key(control, PRIMARY)),
+                0,
+                Some(0),
+                MenuRule::BadKey,
+            );
+        }
         // AppKit's own spelling of F1, and the block's two ends.
         for appkit in ['\u{F704}', '\u{F700}', '\u{F8FF}'] {
             refused(
@@ -1135,26 +1353,34 @@ mod tests {
             item.key('1', shifted),
             item.key('é', shifted),
             item.key(' ', shifted),
-            item.named(NamedKey::Return, shifted),
-            item.named(NamedKey::Delete, shifted),
+            item.named(NamedKey::Enter, shifted),
+            item.named(NamedKey::Backspace, shifted),
         ] {
             refused(&one(bad), 0, Some(0), MenuRule::ShiftedKey);
         }
         for good in [
             item.key('r', PRIMARY),
             item.key('r', shifted),
-            item.key('?', PRIMARY),
+            item.key('!', PRIMARY),
+            // Upper case past ASCII is the character Shift types, as '!'
+            // is, and the letters' neighbours are plain characters.
+            item.key('É', PRIMARY),
+            item.key('@', PRIMARY),
+            item.key('[', PRIMARY),
             item.function(5, shifted),
-            item.named(NamedKey::Left, shifted),
-            item.named(NamedKey::ForwardDelete, shifted),
+            item.named(NamedKey::ArrowLeft, shifted),
+            item.named(NamedKey::Delete, shifted),
             item.key('1', PRIMARY),
             item.key('é', PRIMARY),
             item.key('\u{F6FF}', PRIMARY),
+            item.key('\u{F900}', PRIMARY),
             item.function(1, PRIMARY),
             item.function(20, PRIMARY | Modifiers::ALT),
         ] {
             assert!(check_bar(&one(good)).is_ok(), "{good:?}");
         }
+        // Cmd-? is the Help menu's.
+        refused(&one(item.key('?', PRIMARY)), 0, Some(0), MenuRule::Reserved);
     }
 
     #[test]
