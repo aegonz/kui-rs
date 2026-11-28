@@ -19,6 +19,13 @@ workspace = true
 metrics = []
 # Test-only entry points, such as `WindowRenderer::simulate_content_loss`.
 testing = []
+# Turned on only by kui-render's dev-dependency on itself below (so a
+# workspace-wide test build has it in every member's tests); no other crate
+# turns it on, so the timing check's build (kui-render-bench) and a
+# product's measure what ships. A late readback's panic says whether the GPU
+# still finished work (the device keeps its newest submissions under the
+# maintain lock), and a readback past a second logs a line to stderr (F-503).
+readback-diagnostics = []
 
 [dependencies]
 bytemuck.workspace = true
@@ -30,7 +37,7 @@ wgpu.workspace = true
 [dev-dependencies]
 image.workspace = true
 # The integration tests use the test-only entry points.
-kui-render = { path = ".", features = ["testing"] }
+kui-render = { path = ".", features = ["testing", "readback-diagnostics"] }
 # The pixel oracle the kinds are judged against.
 kui-oracle.workspace = true
 # tiny-skia, the flat-quad test's own oracle.
