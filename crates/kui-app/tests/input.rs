@@ -173,7 +173,7 @@ impl Body for Board {
                 });
             }
             Event::Down { .. } if self.captures => cx.capture(),
-            Event::Key { text, .. } | Event::Text(TextEvent::Insert { text, .. }) => {
+            Event::Key { text, .. } | Event::Text(&TextEvent::Insert { text, .. }) => {
                 self.typed += text.len();
                 self.edits += u32::from(!text.is_empty());
             }

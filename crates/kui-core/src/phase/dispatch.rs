@@ -217,7 +217,7 @@ use super::measure::rect_size;
 use super::{Lease, Marks, Phases, StateId, Tree};
 use crate::input::{
     Button, CursorIcon, Event, FocusCause, Handled, Input, Key, Modifiers, NamedKey, Pending,
-    Point, Stamp, TextInput, WheelPhase,
+    Point, Stamp, WheelPhase,
 };
 use crate::layout::Size;
 use crate::node::{NodeFlags, NodeId, NodeTable};
@@ -894,9 +894,9 @@ impl Phases {
             return;
         }
         let mut user_active = false;
-        pending.drain(|input, text| {
+        pending.drain_arena(|input, arena| {
             user_active |= input.is_user_activity();
-            self.one(input, text, now);
+            self.one(input, arena, now);
         });
         if user_active {
             self.input.last_user_activity = Some(now);
@@ -1073,8 +1073,9 @@ impl Phases {
         self.input.next.last().map(|hop| hop.node)
     }
 
-    /// One input, then the focus asked for during it.
-    fn one(&mut self, input: &Input, text: &str, now: Instant) {
+    /// One input, then the focus asked for during it; its text is in
+    /// `arena`, the queue's whole text.
+    fn one(&mut self, input: &Input, arena: &str, now: Instant) {
         debug_assert!(self.settled(), "a focus ask or a press unarmed");
         self.visits.dispatch();
         let stamp = input.stamp();
@@ -1082,16 +1083,7 @@ impl Phases {
         if self.input.armed {
             self.fire_due(stamp.os, now);
         }
-        match *input {
-            // Typed text, a composition and a command are keyboard use;
-            // an unmark comes as often with a blur or a click.
-            Input::Text { input, .. } if !matches!(input, TextInput::Unmark) => {
-                self.input.key_modality = true;
-            }
-            Input::Down { .. } => self.input.key_modality = false,
-            _ => {}
-        }
-        self.deliver_input(input, text, stamp, now);
+        self.deliver_input(input, arena, stamp, now);
         if self.input.armed {
             self.take_asked(stamp, now);
         }
@@ -1138,8 +1130,8 @@ impl Phases {
         self.input.armed = true;
     }
 
-    /// One input's delivery.
-    fn deliver_input(&mut self, input: &Input, text: &str, stamp: Stamp, now: Instant) {
+    /// One input's delivery, its text in `arena`.
+    fn deliver_input(&mut self, input: &Input, arena: &str, stamp: Stamp, now: Instant) {
         match *input {
             Input::Move { at, .. } => {
                 self.input.pointer = Some(at);
@@ -1153,6 +1145,9 @@ impl Phases {
                 modifiers,
                 ..
             } => {
+                // A press is pointer use; a key's is keyboard use (`key`),
+                // as is the text system's input (`text_input`).
+                self.input.key_modality = false;
                 self.input.pointer = Some(at);
                 let bit = button.bit();
                 let first = self.input.buttons == 0;
@@ -1218,47 +1213,65 @@ impl Phases {
                 self.cancel(stamp, now);
                 self.end_latch(stamp, now);
             }
-            Input::Blur { .. } => {
-                let reached = if self.input.buttons != 0 || self.input.captor.is_some() {
-                    self.cancel(stamp, now)
-                } else {
-                    [None; 3]
-                };
-                self.cancel_keys(reached, stamp, now);
-                self.unmark_owner(stamp, now);
-            }
-            Input::Key {
-                key,
-                pressed,
-                repeat,
-                modifiers,
-                command,
-                ..
-            } => {
-                if self.swallowed(key, pressed, repeat) {
-                    return;
-                }
-                let event = Event::Key {
-                    key,
-                    pressed,
-                    repeat,
-                    modifiers,
-                    text,
-                    command,
-                };
-                let by = self.key(&event, stamp, now);
-                self.hold(key, pressed, repeat, by);
-                let back = modifiers == Modifiers::SHIFT;
-                if by.is_none()
-                    && pressed
-                    && key == Key::Named(NamedKey::Tab)
-                    && (back || modifiers.is_empty())
-                {
-                    self.tab(back, stamp, now);
-                }
-            }
-            Input::Text { input, entry, .. } => self.text_input(input, entry, text, stamp, now),
+            Input::Blur { .. } => self.blur_input(stamp, now),
+            Input::Key { .. } => self.key_input(input, arena, stamp, now),
+            Input::Text { input, entry, .. } => self.text_input(input, entry, arena, stamp, now),
             Input::Modifiers { .. } => {}
+        }
+    }
+
+    /// The window lost key focus: the press in progress, the keys held
+    /// and the owner's composition end. Out of line, like the key's and
+    /// the text's arms, so the pointer's arms keep a small frame.
+    #[inline(never)]
+    fn blur_input(&mut self, stamp: Stamp, now: Instant) {
+        let reached = if self.input.buttons != 0 || self.input.captor.is_some() {
+            self.cancel(stamp, now)
+        } else {
+            [None; 3]
+        };
+        self.cancel_keys(reached, stamp, now);
+        self.unmark_owner(stamp, now);
+    }
+
+    /// A key input ([`Input::Key`]): swallowed when it is the rest of a
+    /// press a blur cancelled; else to the focus, held by the node that
+    /// handled its press, and an unhandled Tab moves the focus.
+    #[inline(never)]
+    fn key_input(&mut self, input: &Input, arena: &str, stamp: Stamp, now: Instant) {
+        let Input::Key {
+            key,
+            pressed,
+            repeat,
+            modifiers,
+            text,
+            command,
+            ..
+        } = *input
+        else {
+            return;
+        };
+        let text = text.of(arena);
+        if self.swallowed(key, pressed, repeat) {
+            return;
+        }
+        let event = Event::Key {
+            key,
+            pressed,
+            repeat,
+            modifiers,
+            text,
+            command,
+        };
+        let by = self.key(&event, stamp, now);
+        self.hold(key, pressed, repeat, by);
+        let back = modifiers == Modifiers::SHIFT;
+        if by.is_none()
+            && pressed
+            && key == Key::Named(NamedKey::Tab)
+            && (back || modifiers.is_empty())
+        {
+            self.tab(back, stamp, now);
         }
     }
 
@@ -1297,18 +1310,57 @@ impl Phases {
             target,
             ..Outcome::default()
         };
-        for i in (0..self.input.hover.len()).rev() {
-            let hop = self.input.hover[i];
-            let (handled, ask) = self.deliver(hop, event, stamp, now, down);
-            if ask == Ask::Capture {
-                out.capture = Some(hop.node);
+        // The owner check once for the chain, not per node: a move with no
+        // button held changes no text, and neither the owner nor the
+        // buttons change while the handlers run (a focus they ask for
+        // moves after the input). Two loops, so the one with no check pays
+        // nothing per node.
+        if self.input.ime_owner.is_some()
+            && !(matches!(event, Event::Move { .. }) && self.input.buttons == 0)
+        {
+            for i in (0..self.input.hover.len()).rev() {
+                let hop = self.input.hover[i];
+                self.text_reached(hop.node, event);
+                if self.chain_hop(hop, event, stamp, now, down, &mut out) {
+                    break;
+                }
             }
-            if handled == Handled::Yes {
-                out.by = Some(hop.node);
-                break;
+        } else {
+            for i in (0..self.input.hover.len()).rev() {
+                let hop = self.input.hover[i];
+                if self.chain_hop(hop, event, stamp, now, down, &mut out) {
+                    break;
+                }
             }
         }
         out
+    }
+
+    /// The chain's delivery to one node, into `out`: whether the node
+    /// handled the event, which ends the delivery.
+    #[allow(
+        clippy::inline_always,
+        reason = "both chain loops in `pointer_event` keep their one call"
+    )]
+    #[inline(always)]
+    fn chain_hop(
+        &mut self,
+        hop: Hop,
+        event: &Event<'_>,
+        stamp: Stamp,
+        now: Instant,
+        down: bool,
+        out: &mut Outcome,
+    ) -> bool {
+        let (handled, ask) = self.deliver_plain(hop, event, stamp, now, down);
+        if ask == Ask::Capture {
+            out.capture = Some(hop.node);
+        }
+        if handled == Handled::Yes {
+            out.by = Some(hop.node);
+            return true;
+        }
+        false
     }
 
     /// Apply what the handlers asked of the pointer.
@@ -1317,52 +1369,60 @@ impl Phases {
             && self.input.buttons != 0
             && self.tree.table.contains(node)
         {
-            // A capture that begins ends the scroll in progress, whoever
-            // took it; a captor that captures again begins nothing.
-            let mut live = true;
-            if self.input.captor != Some(node)
-                && matches!(self.input.latch, Latch::To(_) | Latch::Begun { .. })
-            {
-                self.end_latch(stamp, now);
-                // The cancel's handlers may have unmounted the node.
-                live = self.tree.table.contains(node);
-            }
-            if live && let Some(old) = self.input.captor.replace(node).filter(|&old| old != node) {
-                // Its up goes to the new captor: the press is over for it,
-                // a later cancel of the press passes it over, and the press
-                // is the new captor's (its gestures go on from there, a drag
-                // after a long press starts there, and the old target's
-                // unmount no longer cancels it).
-                let input = &mut self.input;
-                for by in [
-                    &mut input.pressed_by,
-                    &mut input.long_by,
-                    &mut input.drag_by,
-                ] {
-                    if *by == Some(old) {
-                        *by = None;
-                    }
-                }
-                if input.press.is_some() {
-                    input.press = Some(node);
-                }
-                if let Some(gesture) = &mut input.gesture {
-                    gesture.target = node;
-                }
-                let hop = Hop {
-                    node: old,
-                    origin: self.origin_of(old),
-                };
-                self.deliver(hop, &Event::Cancel, stamp, now, false);
-                // The cancel's handlers may have unmounted the new captor,
-                // whose press is then over: the rest of it is swallowed.
-                if !self.tree.table.contains(node) {
-                    self.cancel(stamp, now);
-                }
-            }
+            self.take_capture(node, stamp, now);
         }
         if out.release {
             self.end_capture(stamp, now);
+        }
+    }
+
+    /// `node`, mounted, asked for the capture with a button held. Out of
+    /// line: a move asks for none.
+    #[cold]
+    #[inline(never)]
+    fn take_capture(&mut self, node: NodeId, stamp: Stamp, now: Instant) {
+        // A capture that begins ends the scroll in progress, whoever
+        // took it; a captor that captures again begins nothing.
+        let mut live = true;
+        if self.input.captor != Some(node)
+            && matches!(self.input.latch, Latch::To(_) | Latch::Begun { .. })
+        {
+            self.end_latch(stamp, now);
+            // The cancel's handlers may have unmounted the node.
+            live = self.tree.table.contains(node);
+        }
+        if live && let Some(old) = self.input.captor.replace(node).filter(|&old| old != node) {
+            // Its up goes to the new captor: the press is over for it,
+            // a later cancel of the press passes it over, and the press
+            // is the new captor's (its gestures go on from there, a drag
+            // after a long press starts there, and the old target's
+            // unmount no longer cancels it).
+            let input = &mut self.input;
+            for by in [
+                &mut input.pressed_by,
+                &mut input.long_by,
+                &mut input.drag_by,
+            ] {
+                if *by == Some(old) {
+                    *by = None;
+                }
+            }
+            if input.press.is_some() {
+                input.press = Some(node);
+            }
+            if let Some(gesture) = &mut input.gesture {
+                gesture.target = node;
+            }
+            let hop = Hop {
+                node: old,
+                origin: self.origin_of(old),
+            };
+            self.deliver(hop, &Event::Cancel, stamp, now, false);
+            // The cancel's handlers may have unmounted the new captor,
+            // whose press is then over: the rest of it is swallowed.
+            if !self.tree.table.contains(node) {
+                self.cancel(stamp, now);
+            }
         }
     }
 
@@ -1727,7 +1787,10 @@ impl Phases {
     }
 
     /// A press's first down on `target`: its click count, and its long
-    /// press armed when a node on the hover chain has `GESTURES`.
+    /// press armed when a node on the hover chain has `GESTURES`. Out of
+    /// line: once per press, and its deadline math kept out of the
+    /// dispatch loop the moves run through.
+    #[inline(never)]
     fn arm(&mut self, button: Button, at: Point, target: Option<NodeId>, stamp: Stamp) {
         (self.input.long_by, self.input.drag_by) = (None, None);
         self.input.armed = true;
@@ -1928,13 +1991,14 @@ impl Phases {
             .zip(&self.input.next)
             .take_while(|(old, new)| old.node == new.node)
             .count();
+        // An enter and a leave change no text: no owner check.
         for i in (common..self.input.hover.len()).rev() {
             let hop = self.input.hover[i];
-            self.deliver(hop, &Event::Leave, stamp, now, false);
+            self.deliver_plain(hop, &Event::Leave, stamp, now, false);
         }
         for i in common..self.input.next.len() {
             let hop = self.input.next[i];
-            self.deliver(hop, &Event::Enter, stamp, now, false);
+            self.deliver_plain(hop, &Event::Enter, stamp, now, false);
         }
         std::mem::swap(&mut self.input.hover, &mut self.input.next);
         self.input.asks = self.input.next_asks;
@@ -1985,9 +2049,10 @@ impl Phases {
 
     /// `Leave` to the whole chain, deepest first, and empty it.
     fn leave_all(&mut self, stamp: Stamp, now: Instant) {
+        // A leave changes no text: no owner check.
         for i in (0..self.input.hover.len()).rev() {
             let hop = self.input.hover[i];
-            self.deliver(hop, &Event::Leave, stamp, now, false);
+            self.deliver_plain(hop, &Event::Leave, stamp, now, false);
         }
         self.input.hover.clear();
     }
@@ -2224,10 +2289,27 @@ impl Phases {
             })
     }
 
+    /// [`Self::deliver_plain`], noting first when `event` reaches the text
+    /// owner (`ime`'s `text_reached`).
+    #[inline]
+    fn deliver(
+        &mut self,
+        hop: Hop,
+        event: &Event<'_>,
+        stamp: Stamp,
+        now: Instant,
+        down: bool,
+    ) -> (Handled, Ask) {
+        self.text_reached(hop.node, event);
+        self.deliver_plain(hop, event, stamp, now, down)
+    }
+
     /// Run `hop`'s handler for `event`, moved to its origin: whether it
     /// handled it and what it asked. A node not mounted, or whose body is
-    /// running, gets nothing.
-    fn deliver(
+    /// running, gets nothing. With no check for the text owner: for an
+    /// event that changes no text (a pointer's enter and leave), or when
+    /// the caller checked ([`Self::deliver`]).
+    fn deliver_plain(
         &mut self,
         hop: Hop,
         event: &Event<'_>,
@@ -2238,7 +2320,6 @@ impl Phases {
         if !self.tree.table.contains(hop.node) {
             return (Handled::No, Ask::Nothing);
         }
-        self.text_reached(hop.node, event);
         let index = hop.node.index() as usize;
         let Some(mut body) = self.tree.bodies[index].take() else {
             return (Handled::No, Ask::Nothing);
