@@ -233,10 +233,16 @@ fn place_allocates_nothing() {
         .max_lines(1);
     engine.prewarm(&[FontSpec::of(&style)]);
     let id = engine.style(&style);
-    let started = std::time::Instant::now();
+    // Counted in 2 ms sleeps, not wall time, so a `SIGSTOP` quiet fence
+    // never fails it (F-513). An integration test reads none of the
+    // worker's probes (they need `counters`), so the budget is F-419's
+    // backstop for a worker that has not started: about 10 minutes awake.
+    const TABLE_TICKS: u32 = 300_000;
+    let mut ticks = 0_u32;
     while engine.numeric(id).is_none() {
         engine.drain_numeric();
-        assert!(started.elapsed().as_secs() < 120, "no numeric table landed");
+        ticks += 1;
+        assert!(ticks < TABLE_TICKS, "no numeric table landed");
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
     let prices: Vec<String> = (0..1_000)

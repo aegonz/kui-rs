@@ -1793,14 +1793,7 @@ mod tests {
         let mut ring = GpuCompletion::new(&queue);
         ring.set_source(GpuEndSource::Sentinel);
         let _ = ring.after_present(None, GpuCompletion::submit_returned());
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while !ring.settled() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the sentinel completes"
-            );
-            std::thread::yield_now();
-        }
+        crate::graphics::gpu_wait::until("the sentinel completes", || ring.settled());
         let sample = ring.after_present(Some(1), GpuCompletion::submit_returned());
         assert!(matches!(sample, GpuCostSample::Fresh(_)), "{sample:?}");
         assert_eq!(ring.newest_tagged(), None, "no frame named");

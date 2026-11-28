@@ -15,6 +15,12 @@
 //! wait past [`WAIT`] fails instead: on a quiet machine no wait takes that
 //! long. A wait past [`STALL`] always fails: that is a hang, not load.
 //!
+//! A wait's time is the time it was awake (F-513, as kui-host's): wall
+//! time, each gap between two reads of its clock counted up to [`GAP`].
+//! The train's quiet fence stops (`SIGSTOP`) every KUI build and test for a
+//! window, and on 2026-11-28 a kui-host wait frozen through one failed
+//! `not done after 346.0 s` on a frame that ran in milliseconds.
+//!
 //! Only waits go through here. A timing check that load makes unfit to
 //! judge keeps its `INCONCLUSIVE` result (`tests/harness_gpu.rs`), and the
 //! timing workloads' own waits (`scenes::composite`, the harness) are not
@@ -43,6 +49,49 @@ pub const WAIT: Duration = Duration::from_secs(5);
 /// hang.
 pub const STALL: Duration = Duration::from_mins(2);
 
+/// The most one gap between two reads of a wait's clock counts.
+///
+/// A wait reads it after every [`POLL`], so a longer gap is a freeze; load
+/// that keeps the thread off the CPU longer counts this much, so a wait
+/// under load runs longer before it fails, never shorter.
+pub const GAP: Duration = Duration::from_millis(250);
+
+/// The span of one wait on the submission in [`submission`].
+///
+/// Under [`GAP`], so a span that times out counts whole and a freeze in it
+/// counts a [`GAP`].
+pub const POLL: Duration = Duration::from_millis(100);
+
+const _: () = assert!(POLL.as_nanos() < GAP.as_nanos());
+
+/// A wait's time awake: wall time, each gap between reads up to [`GAP`].
+struct Waited {
+    read: Instant,
+    total: Duration,
+}
+
+impl Waited {
+    fn start() -> Self {
+        Self {
+            read: Instant::now(),
+            total: Duration::ZERO,
+        }
+    }
+
+    /// The wait's time so far, the gap since the last read counted.
+    fn read(&mut self) -> Duration {
+        let now = Instant::now();
+        self.total = counted(self.total, now.saturating_duration_since(self.read));
+        self.read = now;
+        self.total
+    }
+}
+
+/// `total` with one more `gap`, which counts up to [`GAP`].
+fn counted(total: Duration, gap: Duration) -> Duration {
+    total.saturating_add(gap.min(GAP))
+}
+
 /// Whether [`CONTROLS_ENV`] asks for strict controls.
 ///
 /// # Panics
@@ -61,7 +110,7 @@ pub fn strict_controls() -> bool {
 
 /// Wait until submission `index` on `shared` is done.
 ///
-/// It waits in spans of [`WAIT`] ([`DeviceShared::wait`], which polls
+/// It waits in spans of [`POLL`] ([`DeviceShared::wait`], which polls
 /// without holding up other windows). `what` names the wait in its failure
 /// and its stall line.
 ///
@@ -70,15 +119,15 @@ pub fn strict_controls() -> bool {
 /// Past [`STALL`], or past [`WAIT`] with strict controls, or on a poll
 /// error other than a timeout (a lost device).
 pub fn submission(shared: &DeviceShared, index: &wgpu::SubmissionIndex, what: &str) {
-    let start = Instant::now();
+    let mut waited = Waited::start();
     loop {
-        match shared.wait(index, WAIT) {
+        match shared.wait(index, POLL) {
             Ok(()) => break,
-            Err(wgpu::PollError::Timeout) => check_bound(what, start.elapsed(), strict_controls),
+            Err(wgpu::PollError::Timeout) => check_bound(what, waited.read(), strict_controls),
             Err(error) => panic!("{what}: {error}"),
         }
     }
-    if let Some(line) = stall_line(what, start.elapsed()) {
+    if let Some(line) = stall_line(what, waited.read()) {
         // Past the capture: libtest captures `eprintln!`, not the handle.
         let _ = writeln!(std::io::stderr().lock(), "{line}");
     }
@@ -172,5 +221,44 @@ mod tests {
             stall_line("the copy completes", WAIT + Duration::from_millis(250)).as_deref(),
             Some("GPU-STALL(kui-render-bench): the copy completes: done after 5.2 s (bound 5 s)")
         );
+    }
+
+    /// A gap between reads counts up to [`GAP`]: a freeze counts a gap.
+    #[test]
+    fn a_gap_counts_up_to_its_bound() {
+        let ms = Duration::from_millis;
+        assert_eq!(counted(Duration::ZERO, ms(10)), ms(10));
+        assert_eq!(counted(Duration::ZERO, GAP), GAP);
+        assert_eq!(counted(ms(1), Duration::from_secs(346)), ms(1) + GAP);
+    }
+
+    /// F-513: a lenient wait awake 4 s, then frozen for 346 s by a quiet
+    /// fence, is still under its first bound once it goes on: it neither
+    /// fails nor prints a stall line.
+    #[test]
+    fn a_wait_frozen_past_its_bounds_is_not_failed() {
+        let mut waited = Duration::ZERO;
+        for _ in 0..40 {
+            waited = counted(waited, POLL);
+        }
+        waited = counted(waited, Duration::from_secs(346));
+        assert!(waited < WAIT, "{waited:?}");
+        check_bound("frozen", waited, || {
+            unreachable!("read only past the first bound")
+        });
+        assert_eq!(stall_line("frozen", waited), None);
+    }
+
+    /// A wait's clock counts a gap since its last read up to [`GAP`]: read
+    /// after a 30 s gap, it has counted a [`GAP`], and one more read adds
+    /// a [`GAP`] at most.
+    #[test]
+    fn a_waits_clock_counts_a_long_gap_as_a_gap() {
+        let mut waited = Waited::start();
+        waited.read = Instant::now()
+            .checked_sub(Duration::from_secs(30))
+            .expect("the clock is past 30 s");
+        assert_eq!(waited.read(), GAP);
+        assert!(waited.read() <= GAP + GAP);
     }
 }

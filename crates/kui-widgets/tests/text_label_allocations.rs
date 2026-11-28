@@ -201,13 +201,19 @@ impl Rig {
 
     fn warm_up(&mut self) {
         // Wait for the background NumericFace table to land and pre-warm slots
-        // for the numeric alphabet digits.
+        // for the numeric alphabet digits, on the bounded worker wait (F-419;
+        // F-513: it spun with no bound).
         {
             let engine = self.phases.text_mut().expect("text engine");
-            while engine.numeric(self.numeric).is_none() {
-                engine.drain_numeric();
-                std::thread::yield_now();
-            }
+            let numeric = self.numeric;
+            kui_text::testing::wait_for_numeric_worker(
+                &library(),
+                || {
+                    engine.drain_numeric();
+                    engine.numeric(numeric).map(|_| ())
+                },
+                "numeric table did not land",
+            );
         }
         // Warm both steady vocabularies into TextEngine's shape cache & LocalSlots.
         self.phases.lease().update(self.st, |m, marks| {
