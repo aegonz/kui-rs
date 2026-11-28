@@ -1033,7 +1033,7 @@ impl TextView {
     /// ended is discarded, and a changed one asks the input method to ask
     /// for the characters' rects again. With nothing new it costs one
     /// atomic load. While the input context has an event it takes nothing:
-    /// [`TextView::handle`] takes it on the return.
+    /// the view's `handle` takes it on the return.
     pub fn sync(&self) {
         if self.ivars().handling.get() {
             return;
