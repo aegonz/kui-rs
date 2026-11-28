@@ -3,7 +3,7 @@
 //! with centered baseline, press vertical shift, and pointer cursor.
 
 use kui_core::input::CursorIcon;
-use kui_core::layout::{EdgeInsets, Size, snap};
+use kui_core::layout::{EdgeInsets, Size};
 use kui_core::node::{MountSpec, NodeFlags, NodeKind};
 use kui_core::phase::MeasureCx;
 use kui_text::StyleId;
@@ -40,15 +40,36 @@ pub(crate) fn control_spec(
     }
 }
 
+/// `value` in whole device pixels at `scale`, rounded to the nearest, as
+/// kui-core's containers round an inset: a negative or non-finite value
+/// counts as 0.
+pub(crate) fn device_px(value: f32, scale: f32) -> u64 {
+    let pixels = (value * scale).round();
+    if pixels.is_finite() && pixels > 0.0 {
+        pixels as u64
+    } else {
+        0
+    }
+}
+
+/// A control's horizontal chrome in whole device pixels at `scale`: its
+/// left and right insets and `extra_w` (e.g. indicator pip + gap), each
+/// rounded first.
+pub(crate) fn chrome_px(insets: EdgeInsets, extra_w: f32, scale: f32) -> u64 {
+    device_px(insets.left, scale) + device_px(insets.right, scale) + device_px(extra_w, scale)
+}
+
 /// Maximum logical width available for a control's text label inside `insets`
-/// and any extra horizontal chrome (`extra_w`, e.g. indicator pip + gap), on
-/// the device grid of `scale`.
+/// and any extra horizontal chrome (`extra_w`), in whole device pixels at
+/// `scale`.
 ///
-/// A control's box is rounded to the nearest device pixel, so its content box
-/// is rounded the same way: a control held at the width it committed gives its
-/// label the room the label measured, even when its insets are off the grid
-/// (12.6 points of insets at scale 2 would otherwise leave a 90-point label
-/// 89.9 and cut it). Measure and Paint round alike, so both ask one shape.
+/// As kui-core's `Padding` does, each inset is rounded to whole device pixels
+/// first ([`chrome_px`]), and the content box is the width's pixels less the
+/// chrome's. A control's width is its label's pixels plus the same chrome
+/// ([`measure_labeled`]), so a control held at the width it committed gives
+/// its label exactly the room it measured, at every scale and inset, and a
+/// device pixel less cuts it. Measure and Paint take the box alike, so both
+/// ask one shape.
 pub(crate) fn content_max_width(
     max_width: f32,
     insets: EdgeInsets,
@@ -56,10 +77,8 @@ pub(crate) fn content_max_width(
     scale: f32,
 ) -> f32 {
     if max_width.is_finite() {
-        snap(
-            (max_width - insets.left - insets.right - extra_w).max(0.0),
-            scale,
-        )
+        // On the grid, so `text_px` gives back these pixels exactly.
+        device_px(max_width, scale).saturating_sub(chrome_px(insets, extra_w, scale)) as f32 / scale
     } else {
         f32::INFINITY
     }
@@ -97,13 +116,16 @@ fn measure_labeled_text(
     text: &str,
     style: StyleId,
 ) -> Size {
-    let insets = layout.insets;
-    let max_text_w = content_max_width(cx.constraints().max.width, insets, extra_w, cx.scale());
+    let (insets, scale) = (layout.insets, cx.scale());
+    let max_text_w = content_max_width(cx.constraints().max.width, insets, extra_w, scale);
     let measured = cx.text_within(text, style, max_text_w);
-    let content_w = extra_w + measured.size.width;
+    // The label's pixels plus the chrome's, as `content_max_width` takes
+    // them away.
+    let content_w =
+        (device_px(measured.size.width, scale) + chrome_px(insets, extra_w, scale)) as f32 / scale;
     let content_h = measured.size.height.max(extra_h);
     let raw = Size::new(
-        (content_w + insets.left + insets.right).max(layout.min.width),
+        content_w.max(layout.min.width),
         (content_h + insets.top + insets.bottom).max(layout.min.height),
     );
     let size = cx.constraints().constrain(raw);

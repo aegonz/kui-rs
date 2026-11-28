@@ -19,7 +19,9 @@ use kui_text::StyleId;
 
 use crate::button::Interaction;
 use crate::chassis::{self, ChassisMotion};
-use crate::control::{content_max_width, control_cursor, control_spec, measure_labeled, press_dy};
+use crate::control::{
+    content_max_width, control_cursor, control_spec, device_px, measure_labeled, press_dy,
+};
 use crate::feel::{Finish, Part, PartDraw, Recipe, State, paint_part, paint_part_styled};
 use crate::fx::{EffectSet, FxOverride};
 use crate::kinds;
@@ -461,10 +463,12 @@ fn paint_toggle_label(
     ink: Token,
     (text, style): &(Text, StyleId),
 ) {
-    let insets = recipe.layout.insets;
+    let (insets, scale) = (recipe.layout.insets, cx.scale());
     let chrome_w = INDICATOR_SIZE + INDICATOR_GAP;
-    let text_x = insets.left + chrome_w;
-    let max_text_w = content_max_width(cx.committed_max_width(), insets, chrome_w, cx.scale());
+    // In whole device pixels, as Measure counts the chrome: the label starts
+    // where its content box does.
+    let text_x = (device_px(insets.left, scale) + device_px(chrome_w, scale)) as f32 / scale;
+    let max_text_w = content_max_width(cx.committed_max_width(), insets, chrome_w, scale);
     cx.text_str_within(
         [text_x, center_y],
         text.as_str(),
