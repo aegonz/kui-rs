@@ -32,6 +32,14 @@ tokio-util = { workspace = true, features = ["rt"] }
 # The one log line a panicking task writes, on its worker.
 tracing.workspace = true
 
+[features]
+# The readings' capture hook (F-497 bar 1): a thread-local flag at the top
+# of a producer's wake that takes the waker in place of the hold, and the
+# queue's line addresses (`kui_tokio::readings`). Only the readings test
+# enables it, through its required-features; no crate may ask for it
+# (kui-core's `dependency_gate`, S2).
+readings = []
+
 [target.'cfg(target_os = "macos")'.dependencies]
 # pthread QoS for the app's workers (`worker_start`), as kui-text sets its
 # own threads'. The version kui-text and kui-frame already use.
@@ -56,3 +64,10 @@ kui-counters.workspace = true
 # kui-frame's models use, so the lock file gains no package.
 [target.'cfg(loom)'.dev-dependencies]
 loom = { version = "=0.7.2", features = ["checkpoint"] }
+
+# The readings (k-design §6, F-497): built only with the capture hook, which
+# nothing else enables.
+[[test]]
+name = "readings"
+path = "tests/readings.rs"
+required-features = ["readings"]

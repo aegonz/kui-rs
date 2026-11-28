@@ -413,6 +413,24 @@ impl<T> Queue<T> {
     }
 }
 
+#[cfg(all(feature = "readings", not(loom)))]
+impl<T> Queue<T> {
+    /// Where this queue's words sit, for the readings' layout line (F-497
+    /// bar 1; feature `readings` only). It reads no word: call it outside
+    /// any timed span all the same.
+    #[doc(hidden)]
+    pub fn layout(&self) -> crate::readings::Layout {
+        let (state, waker) = self.ring.wake.addresses();
+        crate::readings::Layout {
+            tail: std::ptr::from_ref(&self.ring.tail).addr(),
+            state,
+            waker,
+            slot0: std::ptr::from_ref(&self.ring.slots[0].seq).addr(),
+            slot_size: std::mem::size_of::<Slot<T>>(),
+        }
+    }
+}
+
 impl<T> Clone for Queue<T> {
     /// Another handle on the same queue, with no spare.
     fn clone(&self) -> Self {

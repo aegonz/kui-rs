@@ -8,14 +8,16 @@
 //! value it replaces goes back to the worker in the pooled reply); a start
 //! after a heap failure frees it once, its stated cost (K1r). With the
 //! sends and starts inside a frame's scope (F-497), holding the wake and
-//! making it at the scope's end allocate and free nothing either.
+//! making it at the scope's end allocate and free nothing either, nor does
+//! a scope that fills all 32 hold slots and overflows (bar 3, A11).
 //! Counted by `kui-counters`' allocator for the measuring thread (other
 //! threads do not reach its counts), allocations and frees both.
 //!
 //! The controls: a planted `Box` is counted, its free too; a `try_send` by
 //! value frees the payload it displaces, which shows as one free.
 
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, mpsc};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
@@ -257,6 +259,75 @@ fn ten_thousand_queue_sends_with_held_wakes_allocate_and_free_nothing() {
     drop(tx);
     let bytes = runtime.block_on(consumer).expect("the consumer ended");
     assert_eq!(bytes, (64 + 10_000) * 64);
+}
+
+/// A frame whose scope fills all of the thread's hold slots and overflows
+/// (bar 3, A11): 33 sends inside one scope, each to its own parked
+/// consumer, so 32 are held and the 33rd wakes at once; the scope's end
+/// wakes the 32. The holds, the overflow's wake and the 32 wakes allocate
+/// and free nothing. Rounds whose consumers were all parked are counted, so
+/// the row cannot pass without filling the slots.
+#[test]
+fn a_scope_that_fills_every_hold_slot_and_overflows_allocates_and_frees_nothing() {
+    const QUEUES: usize = kui_types::wake_defer::CAPACITY + 1;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("a runtime");
+    let taken = Arc::new(AtomicU64::new(0));
+    let mut txs: Vec<_> = (0..QUEUES)
+        .map(|_| {
+            let (tx, mut rx) = outbox::queue::<u64>(8);
+            let taken = Arc::clone(&taken);
+            runtime.spawn(async move {
+                while rx.recv().await.is_some() {
+                    taken.fetch_add(1, Ordering::Release);
+                }
+            });
+            tx
+        })
+        .collect();
+    // Every consumer has taken what was sent and parked: a lost wake fails.
+    let parked = |sent: u64| {
+        let until = Instant::now() + Duration::from_secs(2);
+        while taken.load(Ordering::Acquire) < sent {
+            assert!(Instant::now() < until, "a consumer was never woken");
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    // One frame: a send to every queue inside one scope. Returns the
+    // wakers held before the scope's end and the wakes that overflowed.
+    let frame = |txs: &mut [outbox::Queue<u64>], sent: &mut u64| {
+        let overflowed = kui_types::wake_defer::counts().overflowed;
+        let scope = kui_types::wake_defer::scope();
+        for tx in txs.iter_mut() {
+            assert!(tx.try_send(*sent).is_ok(), "a queue had room");
+            *sent += 1;
+        }
+        let counts = kui_types::wake_defer::counts();
+        drop(scope);
+        (counts.held, counts.overflowed - overflowed)
+    };
+    let mut sent = 0;
+    for _ in 0..4 {
+        parked(sent);
+        frame(&mut txs, &mut sent);
+    }
+    let mut full = 0;
+    let (allocs, frees) = counted(|| {
+        for _ in 0..50 {
+            parked(sent);
+            let (held, overflowed) = frame(&mut txs, &mut sent);
+            full += u64::from(held == kui_types::wake_defer::CAPACITY && overflowed == 1);
+        }
+        parked(sent);
+    });
+    assert_eq!((allocs, frees), (0, 0), "50 frames that fill every slot");
+    assert!(full > 0, "no frame filled all 32 slots and overflowed");
+    assert_eq!(kui_types::wake_defer::counts().held, 0);
+    drop(txs);
 }
 
 /// The UI's newest sets, in place, after warm-up: 10,000 `set_with` and

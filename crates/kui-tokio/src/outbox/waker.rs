@@ -80,6 +80,16 @@ impl WakeCell {
         }
     }
 
+    /// The addresses of the word and of the cell, for the readings' layout
+    /// line (feature `readings` only). Neither is read.
+    #[cfg(all(feature = "readings", not(loom)))]
+    pub(crate) fn addresses(&self) -> (usize, usize) {
+        (
+            std::ptr::from_ref(&self.state).addr(),
+            self.waker.with(<*const Option<Waker>>::addr),
+        )
+    }
+
     /// A producer's notice, after its publish. One unconditional
     /// read-modify-write when nobody waits; two and a wake when the consumer
     /// is parked. The wake is made at once when `direct`, else through the

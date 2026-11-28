@@ -68,8 +68,16 @@ pub(crate) enum Branch {
 /// Wake a parked consumer: at once when `direct`, else through this
 /// thread's deferral, which holds it while the host's loop has a scope open
 /// and wakes it at once otherwise.
+///
+/// With feature `readings` (the readings test only), the readings' hook
+/// runs first: it counts the arrival and, when the thread's capture flag is
+/// set, takes the waker and returns (`crate::readings`, F-497 bar 1).
 #[cfg(not(all(test, loom)))]
 pub(crate) fn wake(waker: std::task::Waker, direct: bool) {
+    #[cfg(all(feature = "readings", not(loom)))]
+    let Some(waker) = crate::readings::capture(waker) else {
+        return;
+    };
     if direct {
         waker.wake();
     } else {
