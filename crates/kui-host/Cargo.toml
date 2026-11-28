@@ -74,8 +74,9 @@ objc2-metal-03 = { workspace = true, features = [
     "MTLRenderPipeline",
     "MTLTexture",
 ] }
-# The loom model of the text client's snapshot slot (`tests/loom_ime_slot.rs`),
-# which only a `RUSTFLAGS="--cfg loom"` build compiles. The version kui-core's
-# and kui-frame's models use.
+# The loom models of the text client, its snapshot slot
+# (`tests/loom_ime_slot.rs`) and its protocol between the threads
+# (`tests/loom_ime_protocol.rs`), which only a `RUSTFLAGS="--cfg loom"` build
+# compiles. The version kui-core's and kui-frame's models use.
 [target.'cfg(loom)'.dev-dependencies]
 loom = { version = "=0.7.2", features = ["checkpoint"] }
