@@ -17,7 +17,7 @@
 //!
 //! ```text
 //! motion_gallery: 12.0 s | built 121 shown 121 | period 8.333 ms (120.0 Hz) | late 0 of 119 \
-//!   | replans 0 | max produce->present 3.12 ms | no-visit 120 late 0 gaps 1:118 2:1 \
+//!   floor 2 | replans 0 | max produce->present 3.12 ms | no-visit 120 late 0 gaps 1:118 2:1 \
 //!   | allocs untagged 0 own 0
 //! ```
 //!
@@ -30,8 +30,9 @@
 //!   runs below the display's rate shows only on unpaced frames. The gaps
 //!   below count native refreshes: on a slower slot every gap reads 2 or
 //!   more.
-//! - `late N of M`: of the `M` frames whose drawable reported its presented
-//!   time, the `N` that reached the glass more whole refreshes after the
+//! - `late N of M floor F`: of the `M` frames whose drawable reported its
+//!   presented time, the `N` that reached the glass more whole refreshes
+//!   after the
 //!   refresh their build planned (`initial_link_target`, before any replan)
 //!   than the floor: the fewest over the last 120 timed frames at the
 //!   display's period, about a second at 120 Hz. A paced frame lands
@@ -40,7 +41,9 @@
 //!   (its rule 4), the fewest over the last second. A new period (a display
 //!   move) starts it again. The records name no display and no present
 //!   mode, so a move between displays of one rate, or into full screen,
-//!   ages out of the 120 frames instead.
+//!   ages out of the 120 frames instead. `F` is the floor after the line's
+//!   newest timed frame (`?` before one): a floor a refresh deeper than the
+//!   display's hides frames that are all a refresh late.
 //! - `max produce->present`: the longest `ProduceStart -> PresentCalled`.
 //! - `no-visit`: animation frames that visited no node, with no input and
 //!   no geometry change: an ambient's steps, but also a cue effect's
@@ -274,6 +277,8 @@ struct Tally {
     timed: u64,
     /// Of those, late against the floor ([`Floor`]).
     late: u64,
+    /// The floor after the newest timed frame.
+    floor: Option<i64>,
     /// The newest native period seen.
     period_ns: u64,
     /// The longest `ProduceStart -> PresentCalled`.
@@ -397,9 +402,14 @@ impl Tally {
             && rec.presented_source == PresentedSource::DrawablePresentedTime
             && rec.presented_ns > 0;
         let target = seen.map_or(rec.link_target, |s| s.target_ns);
-        let late = timed
-            && refreshes_after_target(rec.presented_ns, target, period)
-                .is_some_and(|depth| depth > carry.floor.read(depth, period));
+        let depth = timed
+            .then(|| refreshes_after_target(rec.presented_ns, target, period))
+            .flatten();
+        let floor = depth.map(|depth| carry.floor.read(depth, period));
+        if floor.is_some() {
+            self.floor = floor;
+        }
+        let late = depth.zip(floor).is_some_and(|(depth, floor)| depth > floor);
         self.timed += u64::from(timed);
         self.late += u64::from(late);
         if !no_visit(rec, seen) {
@@ -422,6 +432,9 @@ impl Tally {
     fn merge(&mut self, other: &Self) {
         self.timed += other.timed;
         self.late += other.late;
+        if other.floor.is_some() {
+            self.floor = other.floor;
+        }
         if other.period_ns > 0 {
             self.period_ns = other.period_ns;
             self.slot_ns = other.slot_ns;
@@ -463,11 +476,16 @@ fn body(out: &mut String, counts: Counts, tally: &Tally) {
             let _ = write!(out, " slot {:.3} ms", ms(tally.slot_ns));
         }
     }
+    let _ = write!(out, " | late {} of {} floor ", tally.late, tally.timed);
+    match tally.floor {
+        Some(floor) => {
+            let _ = write!(out, "{floor}");
+        }
+        None => out.push('?'),
+    }
     let _ = write!(
         out,
-        " | late {} of {} | replans {} | max produce->present {:.2} ms | no-visit {} late {} gaps",
-        tally.late,
-        tally.timed,
+        " | replans {} | max produce->present {:.2} ms | no-visit {} late {} gaps",
         counts.replans,
         ms(tally.max_produce_ns),
         tally.no_visit,
@@ -1475,6 +1493,7 @@ mod tests {
         frame(&mut tally, &mut carry, 7, at(8), at(10));
         assert_eq!((tally.timed, tally.late), (7, 2));
         assert_eq!(carry.floor.get(), Some(2), "late frames leave it");
+        assert_eq!(tally.floor, Some(2), "the line's floor");
         // The floor is after the frame's own reading: a first frame deeper
         // than the rest is on time, and the floor drops to the next.
         let (mut tally, mut carry) = (Tally::default(), Carry::default());
@@ -1666,6 +1685,7 @@ mod tests {
         gaps[2] = 1;
         let tally = Tally {
             timed: 119,
+            floor: Some(2),
             period_ns: TICK_NS,
             max_produce_ns: 3_120_000,
             no_visit: 120,
@@ -1684,8 +1704,8 @@ mod tests {
         assert_eq!(
             line(Duration::from_secs(12), counts, &tally, allocs),
             "motion_gallery: 12.0 s | built 121 shown 121 | period 8.333 ms (120.0 Hz) \
-             | late 0 of 119 | replans 0 | max produce->present 3.12 ms | no-visit 120 late 0 \
-             gaps 1:118 2:1 | allocs untagged 0 own 0"
+             | late 0 of 119 floor 2 | replans 0 | max produce->present 3.12 ms | no-visit 120 \
+             late 0 gaps 1:118 2:1 | allocs untagged 0 own 0"
         );
         assert!(
             summary(Duration::from_secs(40), counts, &tally, allocs).contains(
@@ -1709,8 +1729,8 @@ mod tests {
                 }
             ),
             "motion_gallery: 13.0 s | after the last frame | period 8.333 ms (120.0 Hz) \
-             | late 0 of 2 | replans 0 | max produce->present 0.00 ms | no-visit 0 late 0 gaps - \
-             | allocs untagged 3 own 0"
+             | late 0 of 2 floor ? | replans 0 | max produce->present 0.00 ms | no-visit 0 late 0 \
+             gaps - | allocs untagged 3 own 0"
         );
     }
 
