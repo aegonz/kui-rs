@@ -1460,10 +1460,12 @@ impl CoreWindow {
     /// with no frame to follow: then the slot is stored here, before the
     /// IME mode reaches the host. With no frame waiting, the last frame's
     /// layout is current, so its rects are measured (at an uncover too).
-    /// With one waiting, that frame stores it.
+    /// With one waiting, that frame stores it. A covered window never gets
+    /// here ([`Self::next_wake`] stops first): a change while covered waits
+    /// for the uncover.
     fn rehover(&mut self, now: Instant) {
         self.phases.rehover(now);
-        let store = self.occluded || !(self.resync || self.phases.wants_frame());
+        let store = !(self.resync || self.phases.wants_frame());
         if store {
             self.publish_ime();
         }
