@@ -640,7 +640,8 @@ pub(crate) const BUILDS_PER_FRAME: u8 = 2;
 pub const MAX_ROUNDS: u8 = 8;
 
 /// When a node last built: the frame's number (0: never), the round, and
-/// its entry in that frame, from 1. Kept beside the node's layout entry
+/// its entry in that frame, from 1; and its Measure's ask, in the stamp's
+/// padding. Kept beside the node's layout entry
 /// ([`measure::Dry::built`]), where Measure's
 /// [`MeasureCx::request_build`] reads it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -648,15 +649,23 @@ pub(crate) struct Built {
     pub(crate) frame: u32,
     pub(crate) round: u8,
     pub(crate) entry: u8,
+    /// Its ask, while listed or retried this frame.
+    pub(crate) ask: Ask,
 }
 
 impl Built {
-    /// Never built.
-    pub(crate) const NEVER: Self = Self {
-        frame: 0,
-        round: 0,
-        entry: 0,
-    };
+    /// Its Builds in frame `frame`.
+    pub(crate) const fn entries(&self, frame: u32) -> u8 {
+        if self.frame == frame { self.entry } else { 0 }
+    }
+
+    /// Forget the frame's stamp (the frame count wrapped), keeping the
+    /// ask, which counts rounds.
+    pub(crate) const fn forget_frames(&mut self) {
+        self.frame = 0;
+        self.round = 0;
+        self.entry = 0;
+    }
 }
 
 /// Packed bits in `Tree::anim_state` (1 byte inside `Tree`'s existing padding):
@@ -2827,7 +2836,8 @@ impl Phases {
     /// A [`MeasureCx::request_build`] lists its node here too: granted,
     /// once a round, its Build and then its Measure; refused, once a
     /// frame, its Measure, deferred to the next frame, where it can ask
-    /// again (an ask refused in the last round counts the cap too). Only a
+    /// again (an ask the last round refused counts the cap too, unless its
+    /// node had built twice, which no ninth round would change). Only a
     /// round refuses one (it needs a node that built twice this frame, or
     /// the last round), so a frame with no request still skips this. The
     /// loop ends when no Build is listed, or at [`MAX_ROUNDS`], whoever
@@ -2841,18 +2851,19 @@ impl Phases {
                 table, work, dry, ..
             } = &mut self.tree;
             for node in self.layout.requests.drain(..) {
-                let ask = &mut dry[node.index() as usize].ask;
-                match *ask {
+                let built = &mut dry[node.index() as usize].built;
+                match built.ask {
                     // F-132's request, of a node that may have been refused.
                     Ask::None | Ask::Retried => dirty(table, work, node, BUILD),
                     Ask::Granted => {
-                        *ask = Ask::None;
+                        built.ask = Ask::None;
                         dirty(table, work, node, BUILD);
                         dirty(table, work, node, MEASURE);
                     }
                     Ask::Refused => {
-                        *ask = Ask::Retried;
-                        capped |= last;
+                        built.ask = Ask::Retried;
+                        // The cap, when the round refused it, not its Builds.
+                        capped |= last && built.entries(self.number) < BUILDS_PER_FRAME;
                         self.deferred.push((node, MEASURE));
                     }
                 }
@@ -2878,7 +2889,7 @@ impl Phases {
                     if lane == MEASURE
                         && let Some(dry) = dry.get_mut(node.index() as usize)
                     {
-                        dry.ask = Ask::None;
+                        dry.built.ask = Ask::None;
                     }
                 }
                 return;
@@ -2902,7 +2913,7 @@ impl Phases {
                 entry.moved = 0;
             }
             for dry in &mut self.tree.dry {
-                dry.built = Built::NEVER;
+                dry.built.forget_frames();
             }
             self.tree.hits.wrapped();
             self.number = 1;
@@ -3439,11 +3450,9 @@ impl Phases {
             (0, 0)
         };
         if round != current && entry < BUILDS_PER_FRAME {
-            *built = Built {
-                frame: self.number,
-                round: current,
-                entry: entry + 1,
-            };
+            built.frame = self.number;
+            built.round = current;
+            built.entry = entry + 1;
             return true;
         }
         assert!(

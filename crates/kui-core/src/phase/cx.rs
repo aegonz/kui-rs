@@ -897,9 +897,11 @@ impl MeasureCx<'_> {
     /// constraints it is measured under, without reading them in its
     /// Build: a container that shows another set of children at another
     /// size. True when that Build runs this frame, in the next round, and
-    /// the node's Measure right after it, before Place and Paint. The size
-    /// this run returns stands until then: a body that is granted can
-    /// skip the children it is about to replace and return any size its
+    /// the node's Measure right after it, before Place and Paint, unless
+    /// the node is unmounted or not measured by then (an ancestor's Build
+    /// removes it, or its parent no longer commits it). The size this run
+    /// returns stands until then: a body that is granted can skip the
+    /// children it is about to replace and return any size its
     /// constraints allow.
     ///
     /// False, and no Build listed for this frame, in exactly these cases:
@@ -916,16 +918,18 @@ impl MeasureCx<'_> {
     /// again (counted in [`Frame::deferred`](super::Frame::deferred)): the
     /// change lands a frame later. Neither can happen in a frame's first
     /// round, so a commit run's ask there is always granted, and a node
-    /// refused once is refused for the rest of the frame. The rounds still
-    /// end: an
-    /// ask lists a Build only before the last round, and the rounds stop
-    /// there. A body that asks in every Measure, whatever its Build did,
-    /// keeps the window producing frames; ask only when what the Build
-    /// would name differs from what it named.
+    /// refused in a commit run is refused for the rest of the frame. The
+    /// rounds still end: an ask lists a Build only before the last round,
+    /// and the rounds stop there. A body that asks in every Measure,
+    /// whatever its Build did, keeps the window producing frames; ask only
+    /// when what the Build would name differs from what it named.
     ///
-    /// A body that never asks pays nothing, in instructions or in memory:
-    /// this is the only path to it. The first asks of a window grow its
-    /// request list once.
+    /// A body that never asks pays nothing, in instructions or in memory
+    /// (the Build stamp and the ask fit in the 64 bytes a node's dry-query
+    /// state took before): this is the only path to it. Asks grow a
+    /// window's request list until it holds the most asks of one round,
+    /// and refusals its deferred list the same way; both keep their
+    /// capacity.
     #[must_use = "false: no Build runs this frame, so measure the children as they are"]
     pub fn request_build(&mut self) -> bool {
         if self.charge.is_some() {

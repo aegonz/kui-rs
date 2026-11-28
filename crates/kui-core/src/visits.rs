@@ -143,7 +143,8 @@ impl Visits {
     }
 
     /// One frame whose rounds reached the cap with work left: a Build
-    /// listed, or an ask for one refused in the last round.
+    /// listed, or an ask for one refused in the last round because it was
+    /// the last.
     #[inline]
     pub const fn round_cap(&mut self) {
         self.round_caps += 1;
@@ -169,7 +170,8 @@ impl Visits {
 
     /// Frames whose layout rounds reached the cap with work left for the
     /// next frame: a Build listed, or a Measure's ask for its Build refused
-    /// in the last round (not in [`Self::total`]).
+    /// in the last round because it was the last, of a node that had not
+    /// built twice (not in [`Self::total`]).
     #[must_use]
     pub const fn round_caps(&self) -> u64 {
         self.round_caps
