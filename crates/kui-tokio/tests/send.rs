@@ -188,6 +188,55 @@ fn a_dropped_send_with_keeps_its_event_for_retry() {
     assert_eq!(got, [1, 2]);
 }
 
+/// `send_with` on a full inbox waits, and the drain lets it push its
+/// filled event; on an inbox that closes while it waits, it returns
+/// `Closed`.
+#[test]
+fn a_send_with_waits_for_the_drain_and_sees_the_close() {
+    let changes = Changes::new(8, || {});
+    let (mut inbox, tx) = Inbox::<u32>::new(&changes, 1, Never);
+    let mut sender = Sender::new(tx);
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(sender.try_send(1).is_ok());
+    let mut got = Vec::new();
+    {
+        let mut send = pin!(sender.send_with(|event| *event = 2));
+        assert_eq!(send.as_mut().poll(&mut cx), Poll::Pending);
+        inbox.drain(Budget::UNLIMITED, |event| got.push(*event));
+        assert_eq!(send.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
+    }
+    inbox.drain(Budget::UNLIMITED, |event| got.push(*event));
+    assert_eq!(got, [1, 2]);
+    assert!(sender.try_send(3).is_ok());
+    let mut send = pin!(sender.send_with(|event| *event = 4));
+    assert_eq!(send.as_mut().poll(&mut cx), Poll::Pending);
+    drop(inbox);
+    assert_eq!(send.as_mut().poll(&mut cx), Poll::Ready(Err(Closed(()))));
+}
+
+/// A fill that panics after a refusal has used up the refused event: a
+/// retry then pushes nothing, not a default in its place.
+#[test]
+fn a_fill_that_panics_after_a_refusal_leaves_nothing_to_retry() {
+    let changes = Changes::new(8, || {});
+    let (mut inbox, tx) = Inbox::<u32>::new(&changes, 1, Never);
+    let mut sender = Sender::new(tx);
+    assert!(sender.try_send(1).is_ok());
+    assert_eq!(
+        sender.try_send_with(|event| *event = 2),
+        Err(TryPushError::Full(()))
+    );
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = sender.try_send_with(|_| panic!("a fill that panics"));
+    }));
+    assert!(panicked.is_err());
+    let mut got = Vec::new();
+    inbox.drain(Budget::UNLIMITED, |event| got.push(*event));
+    assert_eq!(sender.retry(), Ok(()));
+    inbox.drain(Budget::UNLIMITED, |event| got.push(*event));
+    assert_eq!(got, [1], "a retry pushed a default for the panicked fill");
+}
+
 /// `ready` waits for space without taking anything, and the drain wakes it.
 #[test]
 fn ready_waits_for_the_drain() {

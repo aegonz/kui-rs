@@ -39,11 +39,15 @@ impl<T: Send, M: Merge<T>> Sender<T, M> {
 
     /// Push an event filled in place without waiting (the inbox's
     /// `try_push_with`). On a refusal the filled event stays this sender's
-    /// spare, for [`Self::retry`]; a later `*_with` send fills it again.
+    /// spare, for [`Self::retry`]; a later `*_with` send fills it again. A
+    /// fill that panics leaves nothing refused.
     pub fn try_send_with(&mut self, fill: impl FnOnce(&mut T)) -> Result<(), TryPushError<()>>
     where
         T: Default,
     {
+        // Cleared before the fill: a fill that panics has used up the
+        // refused event, and a retry must not push the default in its place.
+        self.refused = false;
         let pushed = self.tx.try_push_with(fill);
         self.refused = pushed.is_err();
         pushed
@@ -104,9 +108,13 @@ impl<T: Send, M: Merge<T>> Sender<T, M> {
     }
 
     /// Push an event filled in place, waiting while the inbox is full; as
-    /// [`Self::send`], and cancel-safe: the filled event stays this
-    /// sender's spare while it waits, so a dropped send loses nothing a
-    /// [`Self::retry`] could not push.
+    /// [`Self::send`]. Cancel-safe once it has filled: dropped while it
+    /// waits for space, the filled event stays this sender's spare, and
+    /// [`Self::retry`] pushes it. `fill` runs at the first try, after the
+    /// budget's yield, so a `send_with` dropped before that (unpolled, or at
+    /// the yield) never runs it. Inside a `select!`, wait with
+    /// [`Self::ready`], then push with [`Self::try_send_with`] and
+    /// [`Self::retry`].
     pub async fn send_with(&mut self, fill: impl FnOnce(&mut T) + Send) -> Result<(), Closed<()>>
     where
         T: Default,

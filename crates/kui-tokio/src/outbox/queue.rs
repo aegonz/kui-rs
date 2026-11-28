@@ -38,6 +38,7 @@
 //! the loom models (`tests/loom_outbox.rs`) must catch; no other build sets it.
 
 use std::fmt;
+use std::marker::PhantomData;
 use std::task::{Context, Poll, Waker};
 
 use super::Rejected;
@@ -106,7 +107,9 @@ struct Ring<T> {
 // then the consumer, or the one side that retires it on the close path, each
 // after an acquire of that store; then the next lap's producer, after an
 // acquire of the consumer's release of `pos + capacity`. Payloads move
-// between threads and are never shared, so `T: Send` is enough.
+// between threads and are never shared, so `T: Send` is enough. (`Queue`'s
+// spare ties its `Sync` to `T`'s; `QueueRx` carries a `PhantomData<T>` so a
+// later `&self` accessor cannot make it `Sync` for a `!Sync` item.)
 unsafe impl<T: Send> Send for Ring<T> {}
 // SAFETY: as above.
 unsafe impl<T: Send> Sync for Ring<T> {}
@@ -252,6 +255,8 @@ pub struct QueueRx<T> {
     drained: usize,
     /// The waker this end last stored.
     mine: Option<Waker>,
+    /// `Sync` only when `T` is (see `Ring`).
+    _value: PhantomData<T>,
 }
 
 /// A queue of at least `capacity` items (rounded up to a power of two, and
@@ -259,10 +264,16 @@ pub struct QueueRx<T> {
 ///
 /// # Panics
 ///
-/// If `capacity` rounds past 2^61.
+/// If `capacity` rounds past 2^60.
 pub fn queue<T: Send>(capacity: usize) -> (Queue<T>, QueueRx<T>) {
-    let capacity = capacity.max(2).next_power_of_two() as u64;
-    assert!(capacity <= POS / 2, "a queue of {capacity} items");
+    // Checked: an unchecked round-up past `usize`'s top bit wraps to 0 in
+    // release.
+    let capacity = capacity
+        .max(2)
+        .checked_next_power_of_two()
+        .map(|rounded| rounded as u64)
+        .filter(|&rounded| rounded <= POS / 2)
+        .unwrap_or_else(|| panic!("a queue of {capacity} items"));
     let slots = (0..capacity)
         .map(|pos| Slot {
             seq: AtomicU64::new(pos),
@@ -289,6 +300,7 @@ pub fn queue<T: Send>(capacity: usize) -> (Queue<T>, QueueRx<T>) {
         closed_at: None,
         drained: 0,
         mine: None,
+        _value: PhantomData,
     };
     (tx, rx)
 }
@@ -318,7 +330,8 @@ impl<T> Queue<T> {
     /// earlier send got back, with the buffers the consumer's
     /// [`QueueRx::recv_with`] left in it, or `T::default()`), and fills
     /// every field it uses. The fill runs before the claim, so a panic in
-    /// it leaves the queue untouched.
+    /// it leaves the queue untouched, and nothing refused for
+    /// [`Self::retry`] (the spare it was filling is gone).
     ///
     /// On a refusal the filled item stays the spare: [`Self::retry`] sends
     /// it again unchanged, and a later `try_send_with` fills it again (a
@@ -328,6 +341,9 @@ impl<T> Queue<T> {
         T: Default,
     {
         let mut item = self.spare.take().unwrap_or_default();
+        // Cleared before the fill: a fill that panics has used up the
+        // refused item, and a retry must not send the empty spare.
+        self.refused = false;
         fill(&mut item);
         self.send_spare(Some(item))
     }
@@ -609,6 +625,7 @@ impl<T> QueueRx<T> {
         };
         self.closed_at = Some(old & POS);
         self.ring.wake.close();
+        self.mine = None;
     }
 
     /// Whether this end has closed.

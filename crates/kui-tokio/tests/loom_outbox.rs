@@ -68,6 +68,12 @@
 //!   the cell back on its plain read of the word, so a producer that has
 //!   notified since and the consumer are both in the cell (loom reports the
 //!   cell's concurrent access).
+//! - `arm_busy_skips_wake` (waker.rs): a consumer polled with a new waker
+//!   while a producer is moving the stored one out does not wake the new
+//!   one, so when its re-check misses that producer's item it parks with no
+//!   wake coming.
+//! - `steal_busy_skips_wake` (waker.rs): the same, where the producer
+//!   notified between the consumer's read and its steal.
 //! - `newest_set_swaps` (newest.rs): a set swaps the index word instead of
 //!   its compare-and-swap, which erases the reader's `CLOSED`, so a set after
 //!   the close is neither refused nor seen by it.
@@ -105,7 +111,7 @@ const fn off_frame_path() {}
 mod reached {
     use super::{Branch, Cell};
 
-    const BRANCHES: usize = 10;
+    const BRANCHES: usize = 11;
 
     thread_local! {
         static COUNTS: Cell<[u64; BRANCHES]> = const { Cell::new([0; BRANCHES]) };
@@ -371,7 +377,7 @@ fn close_and_drain(rx: &mut QueueRx<u32>) -> Vec<u32> {
 
 /// The close race (R13.1, R13.2): two producers each send one item while
 /// the consumer closes and drains. Every item has exactly one owner, and a
-/// send never reports `Full` against a closed queue.
+/// send the close came before is refused as `Closed`, never `Full`.
 #[test]
 fn queue_close_race_gives_each_item_one_owner() {
     reached::reset();
@@ -483,38 +489,44 @@ fn queue_pause_drains_every_item_accepted_before_it() {
 #[test]
 fn queue_pause_resume_pause_keeps_each_watermark() {
     reached::reset();
-    loom::model(|| {
-        let (mut tx, mut rx) = outbox::queue::<u32>(4);
-        let consumer = thread::spawn(move || {
-            let waker = parker();
-            let mut drained = Vec::new();
-            for round in 0..2 {
-                if round > 0 {
-                    rx.resume();
+    for first in BOTH {
+        loom::model(move || {
+            let (mut tx, mut rx) = outbox::queue::<u32>(4);
+            let consumer = thread::spawn(move || {
+                let waker = parker();
+                let mut drained = Vec::new();
+                for round in 0..2 {
+                    if round > 0 {
+                        rx.resume();
+                    }
+                    rx.pause();
+                    wait(&waker, |cx| {
+                        rx.poll_drain_paused(cx, |item| drained.push(item))
+                    });
                 }
-                rx.pause();
-                wait(&waker, |cx| {
-                    rx.poll_drain_paused(cx, |item| drained.push(item))
-                });
+                (drained, rx)
+            });
+            if let First::Consumer = first {
+                thread::yield_now();
             }
-            (drained, rx)
+            let sent = send_each(&mut tx, &[1, 2]);
+            let (drained, mut rx) = consumer.join().expect("consumer");
+            let accepted: Vec<u32> = (1..=2)
+                .zip(&sent)
+                .filter(|(_, result)| result.is_ok())
+                .map(|(item, _)| item)
+                .collect();
+            for result in &sent {
+                assert!(
+                    matches!(result, Ok(()) | Err(Rejected::Paused(_))),
+                    "a send refused as {result:?}"
+                );
+            }
+            assert_eq!(drained, accepted, "sent {sent:?}");
+            assert_eq!(rx.try_recv(), None, "the paused queue still holds an item");
         });
-        let sent = send_each(&mut tx, &[1, 2]);
-        let (drained, mut rx) = consumer.join().expect("consumer");
-        let accepted: Vec<u32> = (1..=2)
-            .zip(&sent)
-            .filter(|(_, result)| result.is_ok())
-            .map(|(item, _)| item)
-            .collect();
-        for result in &sent {
-            assert!(
-                matches!(result, Ok(()) | Err(Rejected::Paused(_))),
-                "a send refused as {result:?}"
-            );
-        }
-        assert_eq!(drained, accepted, "sent {sent:?}");
-        assert_eq!(rx.try_recv(), None, "the paused queue still holds an item");
-    });
+    }
+    reached::assert_all(&[Branch::DrainWaited]);
 }
 
 /// A consumer polled with a new waker while armed with another (a wait
@@ -544,6 +556,67 @@ fn queue_a_changed_waker_is_the_one_woken() {
         });
     }
     reached::assert_all(&[Branch::ArmStole]);
+}
+
+/// As [`wait`], but a wake yields before the next poll, as a tokio task
+/// that woke itself goes behind the runnable ones: a consumer that keeps
+/// waking itself while a producer is mid-wake would otherwise spin past
+/// loom's preemption bound. The yield follows the park because loom 0.7.2's
+/// yield drops an unpark the thread has not parked on yet (`set_yield` in
+/// `rt/thread.rs`). It comes after the poll, so the poll's own races are
+/// explored as in every other model.
+fn wait_yielding<R>(waker: &Waker, mut poll: impl FnMut(&mut Context<'_>) -> Poll<R>) -> R {
+    let mut cx = Context::from_waker(waker);
+    loop {
+        if let Poll::Ready(value) = poll(&mut cx) {
+            return value;
+        }
+        thread::park();
+        thread::yield_now();
+    }
+}
+
+/// A consumer polled with a new waker while a producer is moving the stored
+/// one out (`WakeCell::arm`'s two self-wakes). Producer A claims the head
+/// and is slow to publish; producer B publishes the next slot and is
+/// mid-wake on the consumer's first, no-op, waker. The consumer's re-check
+/// waits at the head, so it misses B's item, and A's later publish finds
+/// `NOTIFIED` and wakes nobody: only the consumer's own wake of its new
+/// waker keeps it from parking for ever. Both items arrive.
+#[test]
+fn queue_a_changed_waker_mid_wake_wakes_itself() {
+    reached::reset();
+    for first in BOTH {
+        loom::model(move || {
+            let (mut a, mut rx) = outbox::queue::<u32>(2);
+            let mut b = a.clone();
+            let consumer = thread::spawn(move || {
+                let mut got = Vec::new();
+                if let Poll::Ready(item) = rx.poll_recv(&mut Context::from_waker(Waker::noop())) {
+                    got.push(item.expect("an open queue"));
+                }
+                let waker = parker();
+                while got.len() < 2 {
+                    let item = wait_yielding(&waker, |cx| rx.poll_recv(cx));
+                    got.push(item.expect("an open queue"));
+                }
+                got
+            });
+            let a = thread::spawn(move || {
+                assert_eq!(a.try_send(1), Ok(()));
+                a
+            });
+            if let First::Consumer = first {
+                thread::yield_now();
+            }
+            assert_eq!(b.try_send(2), Ok(()));
+            let mut got = consumer.join().expect("consumer");
+            drop(a.join().expect("producer a"));
+            got.sort_unstable();
+            assert_eq!(got, [1, 2]);
+        });
+    }
+    reached::assert_all(&[Branch::ArmBusy, Branch::ArmStealBusy]);
 }
 
 /// Receive a newest slot's values until its writer drops: each value read.

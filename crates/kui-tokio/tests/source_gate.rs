@@ -1,13 +1,16 @@
 //! The source gate (k-design §6 B3, B7, R13.4), on kui-tokio's own source:
 //! - **No lock and no runtime of its own.** `src/` names no `Mutex`,
-//!   `RwLock` or `Condvar`, calls no `block_on`, and builds no runtime
-//!   (`Runtime::new`, `Builder::new_`).
+//!   `RwLock`, `Condvar`, `OnceLock` or `Barrier`, calls no `.lock(`,
+//!   `thread::park` or `block_on`, and builds no runtime (`Runtime::new`,
+//!   `Builder::new_`).
 //! - **No blocking push.** Only `send.rs` holds a window inbox's producer
 //!   end, and it never calls the inbox's blocking `push` or `push_with`.
 //! - **The lost-wake pair stays two read-modify-writes** (R13.4).
-//!   `outbox/waker.rs` has no `compare_exchange` and no plain `store`: a
-//!   failed compare-and-swap is only a load, which loom cannot see as one, so
-//!   this rule is checked here, not by a mutant.
+//!   `outbox/waker.rs` has no `compare_exchange`, no plain `store`, and no
+//!   plain `load` but the `notify_by_load` mutant's (the line right under its
+//!   `cfg!`). A failed compare-and-swap is only a load, which loom cannot see
+//!   as one, and the floor builds the loom models without running them, so
+//!   this rule is checked here.
 //!
 //! Comments are left out of the scan (a doc may name what the code must
 //! not do). Each rule has a planted control: the same scan over a line that
@@ -61,6 +64,10 @@ const LOCKS_AND_RUNTIMES: &[&str] = &[
     "Mutex",
     "RwLock",
     "Condvar",
+    "OnceLock",
+    "Barrier",
+    ".lock(",
+    "thread::park",
     "block_on",
     "Runtime::new",
     "Builder::new_",
@@ -69,6 +76,25 @@ const LOCKS_AND_RUNTIMES: &[&str] = &[
 const BLOCKING_PUSH: &[&str] = &[".push(", ".push_with("];
 
 const WAKER_LOADS: &[&str] = &["compare_exchange", ".store("];
+
+/// The one mutant whose plain load `waker.rs` may hold.
+const LOAD_MUTANT: &str = "cfg!(loom_mutant = \"notify_by_load\")";
+
+/// The lines of `source` with a plain `.load(` whose code line above is not
+/// the `notify_by_load` mutant's `cfg!`.
+fn unguarded_loads(source: &str) -> Vec<String> {
+    let lines: Vec<(usize, &str)> = code(source).collect();
+    lines
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, line))| line.contains(".load("))
+        .filter(|(i, _)| {
+            i.checked_sub(1)
+                .is_none_or(|above| !lines[above].1.contains(LOAD_MUTANT))
+        })
+        .map(|(_, (n, line))| format!("{n}: a plain load in `{}`", line.trim()))
+        .collect()
+}
 
 #[test]
 fn no_source_file_takes_a_lock_or_builds_a_runtime() {
@@ -119,8 +145,40 @@ fn the_waker_word_has_no_compare_and_no_plain_store() {
         code(&waker).any(|(_, line)| line.contains("fetch_or(NOTIFIED")),
         "control: the scan reads the waker's code"
     );
-    let hits = findings(&waker, WAKER_LOADS);
+    let mut hits = findings(&waker, WAKER_LOADS);
+    hits.extend(unguarded_loads(&waker));
     assert!(hits.is_empty(), "outbox/waker.rs:\n{}", hits.join("\n"));
+    assert_eq!(
+        code(&waker)
+            .filter(|(_, line)| line.contains(".load("))
+            .count(),
+        1,
+        "control: the scan sees the mutant's one load"
+    );
+}
+
+/// The load rule's controls: a plain load is found, and the mutant's is
+/// not.
+#[test]
+fn control_the_load_scan_finds_a_plain_load_and_spares_the_mutants() {
+    let plain = "    let seen = self.state.load(Ordering::Acquire);";
+    assert_eq!(unguarded_loads(plain).len(), 1, "missed: {plain}");
+    let other_mutant =
+        format!("        if cfg!(loom_mutant = \"wake_before_publish\") {{\n{plain}");
+    assert_eq!(
+        unguarded_loads(&other_mutant).len(),
+        1,
+        "another mutant's cfg spared a load"
+    );
+    let guarded = format!("        if {LOAD_MUTANT} {{\n{plain}");
+    assert!(
+        unguarded_loads(&guarded).is_empty(),
+        "the mutant's load counted"
+    );
+    assert!(
+        unguarded_loads(&format!("    // {}", plain.trim())).is_empty(),
+        "a comment counted"
+    );
 }
 
 /// The planted controls: each rule's scan finds a line that breaks it, and
@@ -137,6 +195,12 @@ fn control_each_scan_finds_a_planted_line() {
             LOCKS_AND_RUNTIMES,
             "    let rt = tokio::runtime::Builder::new_current_thread();",
         ),
+        (LOCKS_AND_RUNTIMES, "    let guard = self.state.lock();"),
+        (
+            LOCKS_AND_RUNTIMES,
+            "    static ONCE: OnceLock<u8> = OnceLock::new();",
+        ),
+        (LOCKS_AND_RUNTIMES, "    std::thread::park();"),
         (BLOCKING_PUSH, "        self.tx.push(event)?;"),
         (BLOCKING_PUSH, "        self.tx.push_with(fill)?;"),
         (

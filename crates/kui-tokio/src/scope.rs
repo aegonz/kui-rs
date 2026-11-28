@@ -5,22 +5,26 @@
 //! hard token, a tokio-util `TaskTracker`, the app's runtime `Handle` and a
 //! grace. A child's tokens are child tokens of its parent's.
 //!
-//! **A task** runs under its scope's hard token (`run_until_cancelled`), spawned
-//! through the scope's tracker, and holds a token of every ancestor's tracker.
+//! **A task** runs under its scope's hard token, spawned through the scope's
+//! tracker, and holds a token of every ancestor's tracker. Each poll looks at
+//! the hard token before the task's future (tokio-util's `run_until_cancelled`
+//! polls the future first), so a task woken by the hard cancel ends at that
+//! poll without running its own code again.
 //! So a scope's soft cancel reaches its whole subtree, its hard cancel ends the
 //! whole subtree, and its tracker counts the whole subtree ([`Scope::live`],
 //! [`Scope::close`]), whether or not a child's `Scope` value is still alive. The
 //! `JoinHandle` drops at once: nothing joins, and nothing is polled on the UI
 //! thread.
 //!
-//! **The drop** (the owning state's drop, on the UI thread) cancels the soft
-//! token. With no grace, or nothing live in the subtree, it cancels the hard
-//! token at once; otherwise it spawns one reaper, outside every tracker, which
+//! **The drop** (the owning state's drop, on the UI thread) ends the scope.
+//! With no grace, or nothing live in the subtree, it cancels the hard token,
+//! then the soft one: a task's one wake is the hard cancel's. Otherwise it
+//! cancels the soft token and spawns one reaper, outside every tracker, which
 //! cancels the hard token at the grace, or sooner once the subtree has ended or
 //! an ancestor's hard token is cancelled. It never joins or waits.
 //!
 //! **Panics** are caught by tokio (under unwind) and logged once, on the
-//! worker. Under the workspace's release profile (`panic = "abort"`) a panic
+//! worker, by the poll that panicked. Under the workspace's release profile (`panic = "abort"`) a panic
 //! ends the process: every recovery claim here holds under unwind only.
 //!
 //! A grace, and [`Scope::close`]'s bound, use the runtime's timers: build the
@@ -28,7 +32,9 @@
 
 use std::fmt;
 use std::future::Future;
+use std::pin::pin;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
 use tokio::runtime::Handle;
@@ -75,16 +81,34 @@ impl Ancestors {
     }
 }
 
-/// Logs a task's panic once, when tokio drops the task's future while it
-/// unwinds (on the worker).
+/// Logs a task's panic once: made before each poll of the task's future and
+/// forgotten after it, so it drops only when that poll unwinds (on the
+/// worker). A task dropped while its thread unwinds for another reason logs
+/// nothing. No cost on a poll that returns.
 struct PanicLog;
 
 impl Drop for PanicLog {
     fn drop(&mut self) {
-        if std::thread::panicking() {
-            tracing::error!(target: "kui_tokio", "a scoped task panicked; its scope's other tasks run on");
-        }
+        tracing::error!(target: "kui_tokio", "a scoped task panicked; its scope's other tasks run on");
     }
+}
+
+/// Run `future` until `hard` is cancelled, looking at `hard` first on every
+/// poll: a task the hard cancel woke ends without polling its future again
+/// (`CancellationToken::run_until_cancelled` is biased the other way).
+async fn run_under(hard: CancellationToken, future: impl Future<Output = ()>) {
+    let mut cancelled = pin!(hard.cancelled_owned());
+    let mut future = pin!(future);
+    std::future::poll_fn(|cx| {
+        if cancelled.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(());
+        }
+        let log = PanicLog;
+        let polled = future.as_mut().poll(cx);
+        std::mem::forget(log);
+        polled
+    })
+    .await;
 }
 
 /// The scope a task runs in has been cancelled: the task was dropped
@@ -255,9 +279,10 @@ impl Scope {
         let ancestors = Ancestors::of(&self.node);
         drop(self.node.tracker.spawn_on(
             async move {
+                // Dropped after the future: the ancestors count the task
+                // until its own values have dropped.
                 let _ancestors = ancestors;
-                let _log = PanicLog;
-                hard.run_until_cancelled_owned(future).await;
+                run_under(hard, future).await;
             },
             &self.handle,
         ));
@@ -301,24 +326,29 @@ impl Scope {
             return;
         }
         self.ended = true;
-        self.soft.cancel();
         if self.grace.is_zero() || self.node.tracker.is_empty() {
+            // Hard first: a task's next poll ends it without running its
+            // code (see `run_under`), and the soft cancel's wake finds it
+            // already woken.
             self.hard.cancel();
+            self.soft.cancel();
             return;
         }
+        self.soft.cancel();
         let tracker = self.node.tracker.clone();
         tracker.close();
         let hard = self.hard.clone();
         let grace = self.grace;
         // The reaper, outside every tracker: neither `live` nor a close
-        // counts it. Its drop guard ends the subtree however it ends (the
-        // grace, the subtree's end, an ancestor's hard cancel, a panic, the
-        // runtime's shutdown).
+        // counts it. Its drop guard, made here and not in the future, ends
+        // the subtree however the reaper ends (the grace, the subtree's end,
+        // an ancestor's hard cancel, a panic, the runtime's shutdown, or a
+        // drop before its first poll).
+        let end = self.hard.clone().drop_guard();
         drop(self.handle.spawn(async move {
-            let end = hard.clone().drop_guard();
+            let _end = end;
             hard.run_until_cancelled(tokio::time::timeout(grace, tracker.wait()))
                 .await;
-            drop(end);
         }));
     }
 }
