@@ -394,16 +394,19 @@ impl TextStyle {
         self
     }
 
-    /// Shape for figures that change in place.
+    /// Shape for figures that change in place, and never cut them.
     ///
-    /// Equivalent to `shaping(TextShaping::Numeric)`. Add `max_lines(1)`
-    /// for the numeric table ([`TextShaping::Numeric`]). A one-line figure
-    /// shown through a label's text ellipsizes like any label when it is
-    /// wider than its box; add `.overflow(TextOverflow::Visible)` for a
-    /// figure that must never be cut (it then draws past its box).
+    /// Sets `shaping(TextShaping::Numeric)` and
+    /// `overflow(TextOverflow::Visible)`: a figure cut short reads as
+    /// another, smaller figure, so one wider than its box draws past it
+    /// whole. Add `max_lines(1)` for the numeric table
+    /// ([`TextShaping::Numeric`]); a later `.single_line()` or
+    /// `.overflow(TextOverflow::Ellipsis)` cuts it like any label.
+    /// `shaping(TextShaping::Numeric)` alone keeps the overflow it had.
     #[inline]
     pub fn numeric(mut self) -> Self {
         self.shape.shaping = TextShaping::Numeric;
+        self.shape.overflow = TextOverflow::Visible;
         self
     }
 }
@@ -480,6 +483,28 @@ mod tests {
         assert_eq!(visible.shape.overflow, TextOverflow::Visible);
         assert_ne!(visible, label);
         assert_eq!(visible.single_line(), label, "single_line ellipsizes again");
+    }
+
+    #[test]
+    fn a_numeric_style_is_never_cut_unless_asked() {
+        let figure = TextStyle::default().numeric();
+        assert_eq!(figure.shape.shaping, TextShaping::Numeric);
+        assert_eq!(figure.shape.overflow, TextOverflow::Visible);
+        let one_line = TextStyle::default().max_lines(1).numeric();
+        assert_eq!(one_line.shape.overflow, TextOverflow::Visible);
+        assert_eq!(one_line, TextStyle::default().numeric().max_lines(1));
+        // Asked: a later single_line or Ellipsis cuts it.
+        let cut = TextStyle::default().numeric().single_line();
+        assert_eq!(cut.shape.overflow, TextOverflow::Ellipsis);
+        assert_eq!(cut.shape.shaping, TextShaping::Numeric);
+        let ellipsis = TextStyle::default()
+            .numeric()
+            .overflow(TextOverflow::Ellipsis);
+        assert_eq!(ellipsis.shape.overflow, TextOverflow::Ellipsis);
+        // The control: the shaping verb alone keeps the default.
+        let shaped = TextStyle::default().shaping(TextShaping::Numeric);
+        assert_eq!(shaped.shape.overflow, TextOverflow::Ellipsis);
+        assert_ne!(shaped, figure);
     }
 
     #[test]
