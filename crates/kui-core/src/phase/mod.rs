@@ -3257,6 +3257,15 @@ impl Phases {
         }
         let bit = LaneBits::from_bits(1 << lane);
         let mut ran = false;
+        // The text owner, loaded once a pass: a Place or a Paint that runs
+        // it asks it at the next take. Its Build stamp says when its Build
+        // ran (`text_after_frame`), and Semantics asks nothing.
+        let owner = if lane == PLACE || lane == PAINT {
+            self.ime_owner()
+        } else {
+            None
+        };
+        let mut owner_ran = false;
         while let Some(node) = self.tree.work.pop(lane) {
             let Some(lanes) = self.tree.table.lanes_mut(node) else {
                 continue;
@@ -3277,9 +3286,7 @@ impl Phases {
             };
             self.visits.node(lane);
             ran = true;
-            if lane != SEMANTICS {
-                self.text_ran(node);
-            }
+            owner_ran |= owner == Some(node);
             self.levels[0].reset();
             self.run(lane, node, &mut *body);
             let computed = self.memos.computed();
@@ -3295,6 +3302,9 @@ impl Phases {
             if computed {
                 self.memo_upgrades();
             }
+        }
+        if owner_ran {
+            self.owner_ran();
         }
         ran
     }
@@ -3319,6 +3329,9 @@ impl Phases {
             has_anim: self.tree.has_anim(),
         };
         let whole = full || self.marks.passing();
+        // The text owner, loaded once a pass: a Props that runs it asks it.
+        let owner = self.ime_owner();
+        let mut owner_ran = false;
         while let Some(node) = self.tree.work.pop(PROPS) {
             let Some(lanes) = self.tree.table.lanes_mut(node) else {
                 continue;
@@ -3333,7 +3346,7 @@ impl Phases {
             };
             self.visits.node(PROPS);
             ran = true;
-            self.text_ran(node);
+            owner_ran |= owner == Some(node);
             self.levels[0].reset();
             let repaint;
             {
@@ -3403,6 +3416,9 @@ impl Phases {
             if computed {
                 self.memo_upgrades();
             }
+        }
+        if owner_ran {
+            self.owner_ran();
         }
         let (band_touched, band_accepted_ambient) = self.tree.anim.band.take_props_touch();
         if band_touched {
