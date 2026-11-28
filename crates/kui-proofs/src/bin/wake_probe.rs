@@ -60,10 +60,16 @@
 //! the UI thread. And each phase settled: idle, each settle frame presented
 //! within 1 s of its tick; busy, the feed presented `SETTLE_FRAMES` frames in
 //! its 1 s. Every go's line says whether its handler ran inside a build
-//! (`in_build`: 0 means the go was ingested outside one, and its `frame` is
-//! an earlier frame's); a go whose frame did not present also says what that
-//! frame's build said, and the window's ingest-only steps from its push to
-//! its start.
+//! (`in_build`). A go counts as presented only when its handler ran inside
+//! a build (`in_build=1`) and that frame made its present call. A go handled
+//! outside a build (`in_build=0`: the window was covered, minimized or on
+//! another Space, so its `frame` is an earlier frame's) stops the probe at
+//! once with exit 2, naming the phase and the go; keep the screen clear and
+//! run it again. The window's level and compositing are left as they are,
+//! so what is read is what an app gets. A go whose frame did not present
+//! also says what that frame's build said (`covered` when outside a build)
+//! and the window's ingest-only steps from its push to its start, and is
+//! left out of every spread; each phase prints its ingest-only steps.
 //!
 //! Environment: `WAKE_PROBE_IDLE_GOS` and `WAKE_PROBE_BUSY_GOS` (defaults
 //! 1530 and 1530, each rounded down to a whole number of rotations), and
@@ -609,6 +615,7 @@ mod probe {
         fn phase(&mut self, name: &'static str, gos: usize, gap: Duration) -> Phase {
             let from = self.next;
             let gos = gos.min(MAX_GOS - from);
+            let ingests = self.counts.ingests();
             let mut at = Instant::now() + gap;
             for k in 0..gos {
                 let arm = ARMS[k % ARMS.len()];
@@ -644,8 +651,26 @@ mod probe {
                     thread::sleep(Duration::from_micros(200));
                 }
                 self.stamps.ingests_started[i].store(self.counts.ingests(), Ordering::Relaxed);
+                // A go handled outside a build: the window was covered,
+                // minimized or on another Space. The run cannot count, so
+                // stop now rather than after the whole run. (The start's
+                // acquire sees the handler's `in_build`: the handler's send
+                // published after it.)
+                if self.stamps.started[i].load(Ordering::Acquire) != 0
+                    && self.stamps.in_build[i].load(Ordering::Relaxed) == 0
+                {
+                    println!(
+                        "INVALID: {name}: go {i} (go {k} of the phase) was handled outside a \
+                         build (in_build=0): the window was covered; keep the screen clear and \
+                         run again"
+                    );
+                    self.close(INVALID);
+                }
             }
-            println!("phase {name}: {gos} gos sent");
+            println!(
+                "phase {name}: {gos} gos sent; {} ingest-only steps",
+                self.counts.ingests() - ingests
+            );
             Phase {
                 name,
                 from,
@@ -757,29 +782,33 @@ mod probe {
                 if started == 0 || sent == 0 {
                     continue;
                 }
+                rows.started += 1;
                 let signed = |to: u64, from: u64| to.cast_signed() - from.cast_signed();
-                push_send.push(signed(sent, pushed));
-                send_start.push(signed(started, sent));
-                push_start.push(signed(started, pushed));
-                send_ns.push(get(&s.send_ns, i).cast_signed());
                 let frame = get(&s.frame_of, i);
+                let in_build = get(&s.in_build, i);
                 let slot = slot(frame);
                 let _ = write!(
                     out,
                     "{} {} {i} pushed={pushed} sent={sent} started={started} send_ns={} \
-                     frame={frame} in_build={}",
+                     frame={frame} in_build={in_build}",
                     phase.name,
                     arm.name(),
                     get(&s.send_ns, i),
-                    get(&s.in_build, i)
                 );
-                if frame == 0 || get(&s.frame_id, slot) != frame {
-                    // Why, read with `in_build`: inside a build, `nothing`
+                // Presented only when its handler ran inside a build and
+                // that build's frame made its present call. A go handled
+                // outside a build (in_build=0: an ingest, or an event
+                // while the window was covered) carries the last built
+                // frame's id, whose stages and counts are not its own. A
+                // go that did not present is left out of every spread.
+                if frame == 0 || in_build != 1 || get(&s.frame_id, slot) != frame {
+                    // Why: outside a build, `covered`; inside one, `nothing`
                     // is a clean build, and `presents` with no present call
-                    // a failed acquire or present; outside one (an ingest),
-                    // `frame` and what its build said are an earlier frame's.
+                    // a failed acquire or present.
                     let built = get(&s.built, slot);
-                    let said = if built >> 1 != frame {
+                    let said = if in_build != 1 {
+                        "covered"
+                    } else if built >> 1 != frame {
                         "unknown"
                     } else if built & 1 == 1 {
                         "presents"
@@ -795,6 +824,10 @@ mod probe {
                     continue;
                 }
                 rows.presented += 1;
+                push_send.push(signed(sent, pushed));
+                send_start.push(signed(started, sent));
+                push_start.push(signed(started, pushed));
+                send_ns.push(get(&s.send_ns, i).cast_signed());
                 let stage = |k: usize| get(&s.stages, slot * STAGES.len() + k);
                 for (k, span) in spans.iter_mut().enumerate() {
                     span.push(signed(stage(k + 1), stage(k)));
@@ -824,7 +857,6 @@ mod probe {
                     stage(4)
                 );
             }
-            rows.started = send_start.len();
             rows.push_send = Spread::of(&mut push_send);
             rows.send_start = Spread::of(&mut send_start);
             rows.push_start = Spread::of(&mut push_start);
