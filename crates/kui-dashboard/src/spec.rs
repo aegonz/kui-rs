@@ -91,7 +91,8 @@ impl Breakpoints {
 /// How tiles settle when one moves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Compact {
-    /// Each tile rises until it meets another (gravity).
+    /// Each tile rises until it meets another (gravity), once a move
+    /// settles: nothing applies it yet, so a remove leaves its hole.
     #[default]
     Vertical,
     /// Tiles stay where they were put.

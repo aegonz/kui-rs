@@ -4,7 +4,7 @@
 use std::marker::PhantomData;
 
 use kui_core::layout::{Constraints, Size};
-use kui_core::phase::{Body, BuildCx, MeasureCx, PlaceCx, Rd, lane};
+use kui_core::phase::{Body, BuildCx, MeasureCx, PlaceCx, Rd, StateId, lane};
 use kui_widgets::{Ui, WidgetProps};
 
 use super::{DashGrid, Geometry, Tile};
@@ -23,15 +23,17 @@ use crate::tile::{Rect, Tiles};
 ///   grid as it was.
 /// - **Place** works the geometry out again from the size it was given,
 ///   puts each tile on its cells, and publishes the geometry when it
-///   changed, for the calls and handlers that work in grid space.
+///   changed or the grid shows another state, for the calls and handlers
+///   that work in grid space.
 ///
 /// Each reads one part of the state: Build the tiles, Measure the spans
 /// and the rows, Place the cells.
 pub struct GridBody<A> {
     /// The tiles' slots in child order, as Build named them.
     order: Vec<u16>,
-    /// The geometry last published.
-    published: Option<Geometry>,
+    /// The state and the geometry last published to it: a state the grid
+    /// is rebound to gets its geometry, even an equal one.
+    published: Option<(StateId<DashState>, Geometry)>,
     tiles: PhantomData<fn() -> A>,
 }
 
@@ -98,8 +100,8 @@ impl<A: Tiles> Body for GridBody<A> {
             let [xpx, ypx, _, _] = geometry.rect_px(Rect::new(x, y, 1, 1));
             cx.place(child, geometry.points(xpx), geometry.points(ypx));
         }
-        if self.published != Some(geometry) {
-            self.published = Some(geometry);
+        if self.published != Some((id, geometry)) {
+            self.published = Some((id, geometry));
             // Untracked: the write marks nothing.
             cx.update(id, move |state: &mut DashState, _marks| {
                 state.model.get_mut().geometry = Some(geometry);
@@ -109,7 +111,7 @@ impl<A: Tiles> Body for GridBody<A> {
 }
 
 /// A tile's body: the grid sizes it to its cells.
-pub struct TileBody;
+pub(crate) struct TileBody;
 
 impl Body for TileBody {
     fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
