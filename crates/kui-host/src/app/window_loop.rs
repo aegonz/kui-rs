@@ -850,7 +850,7 @@ where
             self.demand(Lane::Paint);
         }
         let flow = self.core.next_wake(now);
-        self.scheduler.observe(SchedulerEvent::Registrations(flow));
+        self.scheduler.set_registrations(flow);
         // A covered window's steps are the scheduler's alone: no pacer.
         let next = if self.paced() && !self.scheduler.activity().occluded {
             self.paced_step(now, &mut held)
@@ -965,21 +965,34 @@ where
     /// as the pacer solves it ([`Pacer::present_start`]: no write),
     /// unless a start deadline beside it comes first. `None` when nothing
     /// is pending.
+    #[inline]
     fn paced_start(&self, now: Instant) -> Option<(Instant, Option<u64>)> {
         match self.scheduler.paced_due(now)? {
             PacedDue::Start(at) => Some((at, None)),
-            PacedDue::Present { present, start } => {
-                let present_ns = stamp_ns(present);
-                let work_ns = u64::try_from(self.work.p95().as_nanos()).unwrap_or(u64::MAX);
-                let solved = self
-                    .pacer
-                    .present_start(stamp_ns(now), work_ns, present_ns)
-                    .map_or(now, |ns| instant_from_stamp_ns(ns).unwrap_or(now));
-                Some(match start {
-                    Some(start) if start <= solved => (start, None),
-                    _ => (solved, Some(present_ns)),
-                })
-            }
+            PacedDue::Present { present, start } => Some(self.present_due(now, present, start)),
+        }
+    }
+
+    /// [`Self::paced_start`] for a present deadline `present`, with a
+    /// start deadline `start` beside it or not. Out of line: the steady
+    /// frames (input, content, `Continue`) never come here, and their path
+    /// stays small.
+    #[inline(never)]
+    fn present_due(
+        &self,
+        now: Instant,
+        present: Instant,
+        start: Option<Instant>,
+    ) -> (Instant, Option<u64>) {
+        let present_ns = stamp_ns(present);
+        let work_ns = u64::try_from(self.work.p95().as_nanos()).unwrap_or(u64::MAX);
+        let solved = self
+            .pacer
+            .present_start(stamp_ns(now), work_ns, present_ns)
+            .map_or(now, |ns| instant_from_stamp_ns(ns).unwrap_or(now));
+        match start {
+            Some(start) if start <= solved => (start, None),
+            _ => (solved, Some(present_ns)),
         }
     }
 
