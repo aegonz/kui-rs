@@ -126,20 +126,26 @@ impl ControlFlow {
     /// [`Self::Either`] when there are both); `Break` is the identity.
     #[must_use]
     pub fn merge(self, other: Self) -> Self {
-        if self == Self::Continue || other == Self::Continue {
-            return Self::Continue;
-        }
-        let earlier = |a: Option<Instant>, b: Option<Instant>| match (a, b) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
-        let start = earlier(self.start(), other.start());
-        let present = earlier(self.present(), other.present());
-        match (start, present) {
-            (Some(start), Some(present)) => Self::Either { start, present },
-            (Some(start), None) => Self::WaitUntil(start),
-            (None, Some(present)) => Self::PresentAt(present),
-            (None, None) => Self::Break,
+        match (self, other) {
+            (Self::Continue, _) | (_, Self::Continue) => Self::Continue,
+            (flow, Self::Break) | (Self::Break, flow) => flow,
+            (Self::WaitUntil(a), Self::WaitUntil(b)) => Self::WaitUntil(a.min(b)),
+            (Self::PresentAt(a), Self::PresentAt(b)) => Self::PresentAt(a.min(b)),
+            (a, b) => {
+                let earlier = |a: Option<Instant>, b: Option<Instant>| match (a, b) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
+                match (
+                    earlier(a.start(), b.start()),
+                    earlier(a.present(), b.present()),
+                ) {
+                    (Some(start), Some(present)) => Self::Either { start, present },
+                    (Some(start), None) => Self::WaitUntil(start),
+                    (None, Some(present)) => Self::PresentAt(present),
+                    (None, None) => Self::Break,
+                }
+            }
         }
     }
 

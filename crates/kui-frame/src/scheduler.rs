@@ -365,7 +365,8 @@ pub enum WaitCause {
     /// The next slot's start plus the entry delay: the backup for a tick
     /// that has not come.
     Backup,
-    /// A registration's own `ControlFlow::WaitUntil` deadline.
+    /// A registration's own deadline: a `ControlFlow::WaitUntil`, or the
+    /// slot a `ControlFlow::PresentAt` (or `Either`'s) takes.
     Registration,
     /// A covered window's next ingest-only step, on its timer.
     Ingest,
@@ -2058,13 +2059,14 @@ mod tests {
     /// at or after it, found from the period also slots ahead (F-446): the
     /// step waits for that slot's start, as a slot not yet current starts,
     /// and its frame targets the first refresh at or after the deadline.
-    /// 0.3 T and 0.7 T into a refresh, past the next slot and inside the
-    /// current one; a start deadline beside it, earlier or later, keeps its
-    /// own frame.
+    /// 0.3 T and 0.7 T into a refresh and on one (the slot's target
+    /// itself), slots ahead, in the next slot and inside the current one,
+    /// and past a current slot already consumed; a start deadline beside
+    /// it, earlier or later, keeps its own frame.
     #[test]
     fn a_present_deadline_takes_the_first_slot_whose_target_is_at_or_after_it() {
-        for tenths in [3, 7] {
-            for (ahead, slot) in [(5_u32, 6_u32), (0, 1)] {
+        for tenths in [3, 7, 10] {
+            for (ahead, slot) in [(5_u32, 6_u32), (1, 2), (0, 1)] {
                 let mut s = scheduler();
                 let v = Instant::now();
                 s.observe(tick(v));
@@ -2091,6 +2093,29 @@ mod tests {
                     "the first target at or after the deadline ({tenths} {ahead})"
                 );
             }
+        }
+        // The current slot consumed by a frame: a deadline past its target
+        // takes the next slot, from its start.
+        for tenths in [3, 7, 10] {
+            let mut s = scheduler();
+            let v = Instant::now();
+            s.observe(tick(v));
+            produce(s.step(v));
+            s.observe(SchedulerEvent::Completed { published: Some(1) });
+            s.observe(tick(v + T));
+            s.observe(SchedulerEvent::Registrations(ControlFlow::Continue));
+            assert_eq!(produce(s.step(v + T)).info.slot.0, 1);
+            s.observe(SchedulerEvent::Completed { published: Some(2) });
+            let at = v + T * 2 + T * tenths / 10;
+            s.observe(SchedulerEvent::Registrations(ControlFlow::PresentAt(at)));
+            let wake = v + T * 2 + T / 4;
+            assert_eq!(s.step(v + T + T / 8), Decision::WaitUntil(wake), "{tenths}");
+            let info = produce(s.step(wake)).info;
+            assert_eq!(info.slot.0, 2, "{tenths}");
+            assert!(
+                info.target >= at && info.target - info.period < at,
+                "{tenths}"
+            );
         }
         // With a start deadline beside it, the earlier of the two frames
         // comes first: a start deadline before the present one's slot.

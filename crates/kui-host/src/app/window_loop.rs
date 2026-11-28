@@ -125,10 +125,14 @@
 //! iteration while it is all the demand, with no write, before the rest
 //! check and the link see a frame due: the loop parks on the solved start
 //! with the link stopped, and the frame is decided for the deadline
-//! ([`Pacer::decide_for`]) once it starts. Its cost an iteration: two
-//! solves (the park's and the link's), each a plan with no write, at most
-//! drawables + floor glass solves to the after-idle edge and a step or
-//! two past it; no lock, no allocation, no clock read.
+//! ([`Pacer::decide_for`]) once it starts. After a rest whose drawable
+//! drop is due, it wakes a configure's allowance early and takes the drop
+//! outside the frame's lead. Its cost: two solves an iteration while it
+//! waits (the park's and the link's), and four on the iteration that
+//! starts it (the park's, `decide_for`'s check and its plan, the link's),
+//! each a plan with no write, at most drawables + floor glass solves to
+//! the after-idle edge and a step or two past it, and a few reads of the
+//! floor; no lock, no allocation, no clock read.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -893,8 +897,19 @@ where
             self.wait(None);
             return Iteration::Park;
         };
-        if due > now {
-            self.wait(Some(due));
+        // A present deadline's frame after a rest wakes the configure's
+        // allowance early when the rest's drawable drop is due, and takes
+        // the drop then: solved again on the clock read after it, it waits
+        // for its own start, as a plain frame is planned after the drop.
+        let wake = match present_ns {
+            Some(_) => due
+                .checked_sub(REST_CONFIGURE_ALLOWANCE)
+                .filter(|&early| self.rest.drop_due(early))
+                .unwrap_or(due),
+            None => due,
+        };
+        if wake > now {
+            self.wait(Some(wake));
             return Iteration::Park;
         }
         // After a rest the layer takes fewer drawables (F-142). It is
@@ -1696,6 +1711,12 @@ where
 /// The GPU's time assumed for a frame when nothing was measured yet: an
 /// estimate for a real frame, well under the GPU budget from 60 to 240 Hz.
 const UNMEASURED_GPU_COST: Duration = Duration::from_micros(500);
+
+/// How much before a present deadline's start the loop wakes when a rest's
+/// drawable drop is due, to configure it outside the frame's lead (F-446):
+/// the drops before a build ran 0.120-0.124 ms at p50, at most 0.135 ms
+/// (`rest_drawables`).
+const REST_CONFIGURE_ALLOWANCE: Duration = Duration::from_micros(250);
 
 /// Where the late latch takes a presented frame's GPU term g from
 /// (G-time), by the sample at its present.
@@ -3391,6 +3412,19 @@ mod tests {
             .expect("a start"))
     }
 
+    /// Where the loop parks for a present deadline: its solved start, or,
+    /// when a rest's drawable drop is due by then, the configure's
+    /// allowance before it.
+    fn parked_on(rig: &Rig, deadline: Instant) -> Instant {
+        let solved = solved_start(rig, deadline);
+        let early = solved - REST_CONFIGURE_ALLOWANCE;
+        if rig.window_loop.rest.drop_due(early) {
+            early
+        } else {
+            solved
+        }
+    }
+
     /// The DELL's loop after a burst and a rest, its core asking for a
     /// frame on the glass at or after `tenths` tenths of a refresh past
     /// the 20th refresh from now. Returns the deadline.
@@ -3410,15 +3444,18 @@ mod tests {
 
     /// F-446: a far present deadline after a rest parks the loop on the
     /// start the pacer solves for it, with nothing else done: no frame, no
-    /// configure of the rest's drawable drop, the link stopped with that
-    /// start armed. Fired, the frame starts there, the drop configured
-    /// before it, and it is the first frame on the glass at or after the
-    /// deadline; the loop then parks on the next frame's start.
+    /// configure of the rest's drawable drop, the link stopped, armed the
+    /// configure's allowance before that start (the drop is due). Fired,
+    /// the drop is configured (here in 0.12 ms, as measured) and the loop
+    /// parks on the start itself; fired again, the frame starts there, on
+    /// time, and it is the first frame on the glass at or after the
+    /// deadline.
     #[test]
     fn a_far_present_deadline_parks_on_its_solved_start() {
         let t = Duration::from_nanos(DELL.period_ns);
         for tenths in [3, 7] {
             let mut rig = Rig::paced(DELL);
+            rig.window_loop.presenter.configure = Duration::from_micros(120);
             rig.settle();
             let presented = rig.presented().len() + 12;
             let deadline = rested_with_a_deadline(&mut rig, tenths);
@@ -3430,13 +3467,22 @@ mod tests {
             {
                 let log = rig.link.lock();
                 assert!(!log.running, "the link sleeps in the wait: {log:?}");
-                assert_eq!(log.armed, Some(solved));
+                assert_eq!(log.armed, Some(solved - REST_CONFIGURE_ALLOWANCE));
             }
+            rig.fire_armed();
+            rig.settle();
+            assert_eq!(rig.window_loop.presenter.drawables[configured..], [2]);
+            assert_eq!(rig.presented().len(), presented, "no frame yet");
+            assert_eq!(rig.link.lock().armed, Some(solved), "{tenths}");
             rig.fire_armed();
             rig.settle();
             rig.window_loop.core_mut().set_next_wake(ControlFlow::Break);
             assert_eq!(rig.presented().len(), presented + 1, "{tenths}");
-            assert_eq!(rig.window_loop.presenter.drawables[configured..], [2]);
+            assert_eq!(
+                rig.window_loop.presenter.submits.last(),
+                Some(&solved),
+                "on time"
+            );
             let pace = rig.window_loop.core().last_pace().expect("a paced frame");
             let glass = at(pace.glass_ns);
             assert!(glass >= deadline && glass < deadline + t, "{tenths}");
@@ -3446,13 +3492,16 @@ mod tests {
     /// F-446: input in a present deadline's wait starts its frame at once,
     /// as input always does; the deadline, still pending, parks the loop on
     /// its start again (after the input frame's timed read). A start
-    /// deadline beside it parks the loop on whichever comes first.
+    /// deadline beside it parks the loop on whichever comes first, and
+    /// fired, each starts its own frame: the present deadline's on the
+    /// first glass at or after it, the start deadline's a plain frame,
+    /// after which the present deadline parks the loop again.
     #[test]
     fn input_or_an_earlier_start_deadline_comes_before_a_present_deadline() {
         let t = Duration::from_nanos(DELL.period_ns);
         let mut rig = Rig::paced(DELL);
         let deadline = rested_with_a_deadline(&mut rig, 7);
-        let parked = solved_start(&rig, deadline);
+        let parked = parked_on(&rig, deadline);
         assert_eq!(rig.link.lock().armed, Some(parked));
         let presented = rig.presented().len();
         let pace = rig.paced_frame(1.0);
@@ -3489,6 +3538,48 @@ mod tests {
             "the present first"
         );
         assert_eq!(rig.presented().len(), presented + 1, "no frame yet");
+        // Fired, the present deadline's frame: the first on the glass at or
+        // after it.
+        rig.fire_armed();
+        rig.settle();
+        assert_eq!(rig.presented().len(), presented + 2);
+        let pace = rig.window_loop.core().last_pace().expect("a paced frame");
+        let glass = at(pace.glass_ns);
+        assert!(glass >= deadline && glass < deadline + t, "the present's");
+        // An earlier start deadline fired: a plain frame, aimed from its
+        // start; the present deadline, still pending, parks the loop again.
+        let soon = rig.clock.now() + t * 2;
+        let far = rig.clock.now() + t * 30;
+        rig.window_loop
+            .core_mut()
+            .set_next_wake(ControlFlow::Either {
+                start: soon,
+                present: far,
+            });
+        rig.settle();
+        assert_eq!(rig.link.lock().armed, Some(soon));
+        rig.fire_armed();
+        rig.settle();
+        assert_eq!(rig.presented().len(), presented + 3);
+        let pace = rig.window_loop.core().last_pace().expect("a paced frame");
+        assert!(
+            at(pace.glass_ns) < soon + t * 4,
+            "the start's, aimed from it"
+        );
+        rig.window_loop
+            .core_mut()
+            .set_next_wake(ControlFlow::PresentAt(far));
+        rig.settle();
+        // The frame's readings first (as after the input frame above).
+        for _ in 0..4 {
+            if rig.link.lock().armed == Some(parked_on(&rig, far)) {
+                break;
+            }
+            rig.fire_armed();
+            rig.settle();
+        }
+        assert_eq!(rig.presented().len(), presented + 3, "no frame in the wait");
+        assert_eq!(rig.link.lock().armed, Some(parked_on(&rig, far)));
     }
 
     /// A loop that stops being paced (its display reports no fixed period)

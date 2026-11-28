@@ -227,6 +227,21 @@ impl RestDrawables {
         None
     }
 
+    /// Whether [`Self::before_frame`] at `now` would configure a drop,
+    /// with no write: a host parks a frame's start early enough to take
+    /// the configure before it (F-446).
+    pub fn drop_due(&self, now: Instant) -> bool {
+        let Some(last) = self.last_call else {
+            return false;
+        };
+        let gap_ns =
+            u64::try_from(now.saturating_duration_since(last).as_nanos()).unwrap_or(u64::MAX);
+        gap_ns > self.base_idle_ns
+            && self.steady != 0
+            && gap_ns > self.drop_threshold_ns.min(self.max_hold_ns)
+            && self.layer != self.rest()
+    }
+
     /// A present call returned at `called`: the count to configure now,
     /// straight after it (the burst's [`RISE_AFTER_CALLS`]-th call).
     pub fn called(&mut self, called: Instant) -> Option<u32> {
@@ -376,6 +391,32 @@ mod tests {
         assert_eq!(rest.layer, 3);
         at += REST;
         assert_eq!(burst(&mut rest, &mut at, 9), [(0, 2, false), (7, 3, true)]);
+    }
+
+    /// `drop_due` says, with no write, whether `before_frame` at the same
+    /// time configures a drop: across gaps from none to past the longest
+    /// held rest, after a first burst and after short rests that raise the
+    /// learned threshold, on a display that wants three and on one that
+    /// wants two (which never drops).
+    #[test]
+    fn drop_due_is_before_frames_drop_without_the_write() {
+        for steady in [3, 2] {
+            let mut rest = RestDrawables::new();
+            rest.follow(steady, DELL_PERIOD);
+            let mut at = Instant::now();
+            assert!(!rest.drop_due(at), "no call yet");
+            for gap_ms in [0, 40, 49, 60, 120, 400, 900, 2_000, 30, 3_000] {
+                burst(&mut rest, &mut at, 9);
+                at += Duration::from_millis(gap_ms);
+                let due = rest.drop_due(at);
+                let mut written = rest;
+                assert_eq!(
+                    due,
+                    written.before_frame(at).is_some(),
+                    "steady {steady} gap {gap_ms} ms"
+                );
+            }
+        }
     }
 
     /// A gap up to the grid's longest is no rest; one past it is.
