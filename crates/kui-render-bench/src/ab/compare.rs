@@ -30,8 +30,23 @@
 //!   every frame and the waits for the GPU between them (where Metal's
 //!   threads do their work), less the frame thread over the same span, and
 //!   pairs the sides by round: the growth is the median over rounds of head
-//!   minus base. Its bar is the larger of the instruction limit times base's
-//!   frame thread and `Limits::off_thread_floor`.
+//!   minus base, against the instruction limit. Comparison 1 only flags a
+//!   row whose growth is above the limit; the pooled rounds judge it by a
+//!   one-sided sign test ([`Stage::PooledOffThread`], F-445): it fails only
+//!   when so many of the rounds read a growth above the limit that a head
+//!   whose median growth in a round is no more than the limit would do so
+//!   with a chance of at most `Limits::off_thread_alpha` (each round above it
+//!   with a chance of at most a half, the rounds independent given their
+//!   order). The count needs no model of the rounds' noise, so the bar
+//!   carries no allowance for it. Metal's threads make a row's off-thread
+//!   count swing from one round to the next: by 8 % of its frame thread
+//!   (one standard deviation) for `render/band_tick_busy`, whose frames are
+//!   submitted back to back, over 174 recorded rounds. A median then needs
+//!   an allowance (F-192 set one from an A/A battery, 3,032 instructions a
+//!   frame), and still refused an A/A of that row about one time in twelve;
+//!   on a quiet row the same allowance let real costs through: F-333's
+//!   composite wait, which spun where base slept, read about 2.3 % of the
+//!   frame thread under a 2.38 % bar.
 //!
 //! The host's and the core's rows are judged as before in every stage.
 
@@ -126,9 +141,11 @@ pub struct Limits {
     /// A side's floor is trusted only when its two lowest readings agree
     /// within this fraction of the lower.
     pub replicate: f64,
-    /// Instructions per frame: the absolute part of a render row's
-    /// off-thread bar.
-    pub off_thread_floor: f64,
+    /// The pooled off-thread sign test's level: a head whose off-thread
+    /// growth is no more than the instruction limit fails it with a chance of
+    /// at most this (each round's growth above the limit no likelier than
+    /// not).
+    pub off_thread_alpha: f64,
 }
 
 /// One round: every workload once on each side.
@@ -156,8 +173,8 @@ pub fn select(rounds: &[Round], workloads: &[String]) -> Vec<Round> {
 }
 
 /// Which comparison a judgement is for. It sets how a render row's
-/// instruction rule reads; the host's and the core's rows read the same in
-/// every stage.
+/// instruction and off-thread rules read; the host's and the core's rows
+/// read the same in every stage (a pooled stage judges its one rule).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage {
     /// Comparison 1: a render row's instruction rule breaks when the change
@@ -165,12 +182,17 @@ pub enum Stage {
     /// limit (so it goes to comparison 2).
     First,
     /// Comparison 2's own rounds: every rule but a render row's
-    /// instructions, which the pooled rounds judge.
+    /// instructions and off-thread work, which the pooled rounds judge.
     Second,
     /// The pooled rounds (comparison 1's and comparison 2's, and any added
     /// while a floor does not replicate): the instruction rule alone, for a
     /// render row the floor change above the floor limit.
     Pooled,
+    /// The pooled rounds of comparison 1 and comparison 2 (F-445): the
+    /// off-thread rule alone, by a one-sided sign test. A row fails when at
+    /// least [`sign_test_needed`] of its rounds read a growth above the
+    /// instruction limit (no allowance for noise: the count is that).
+    PooledOffThread,
 }
 
 /// A rule a workload can break.
@@ -269,6 +291,12 @@ pub struct Row {
     /// frame-thread instructions per frame: the difference of the medians,
     /// or for a render row the median of the rounds' differences.
     pub off_thread_change: f64,
+    /// The bar that growth is held to, as the same fraction.
+    pub off_thread_bar: f64,
+    /// Rounds whose own growth (head minus base, per frame) is above the
+    /// bar, and the count at which [`Stage::PooledOffThread`] fails the row.
+    pub off_thread_above: usize,
+    pub off_thread_needed: usize,
     pub base_allocs: f64,
     pub head_allocs: f64,
     pub base_alloc_bytes: f64,
@@ -493,21 +521,31 @@ fn row(name: &str, pairs: &[(WorkloadRun, WorkloadRun)], limits: Limits, stage: 
     let instructions = match (by_floor, stage) {
         (false, _) => change > limits.instructions,
         (true, Stage::First) => change > limits.instructions || floor_change > limits.floor,
-        (true, Stage::Second) => false,
+        (true, Stage::Second | Stage::PooledOffThread) => false,
         (true, Stage::Pooled) => floor_change > limits.floor && base_replicated && head_replicated,
     };
-    let verdict = if stage == Stage::Pooled {
-        Verdict {
+    let needed = sign_test_needed(pairs.len(), limits.off_thread_alpha);
+    let verdict = match stage {
+        Stage::Pooled => Verdict {
             instructions,
             ..Verdict::default()
-        }
-    } else {
-        Verdict {
+        },
+        Stage::PooledOffThread => Verdict {
+            // The driver pools render rows alone; any other row keeps its median rule.
+            off_thread: if by_floor {
+                off.above >= needed
+            } else {
+                off.change > off.bar
+            },
+            ..Verdict::default()
+        },
+        Stage::First | Stage::Second => Verdict {
             instructions,
-            off_thread: off.change > off.bar,
+            // A render row's off-thread work in comparison 2 is judged over the pooled rounds.
+            off_thread: !(by_floor && stage == Stage::Second) && off.change > off.bar,
             allocations: head_allocs - base_allocs > limits.allocs_per_frame,
             bytes: head_alloc_bytes - base_alloc_bytes > limits.bytes_per_frame,
-        }
+        },
     };
     let min = |values: Vec<f64>| values.into_iter().fold(f64::INFINITY, f64::min);
     Row {
@@ -528,6 +566,9 @@ fn row(name: &str, pairs: &[(WorkloadRun, WorkloadRun)], limits: Limits, stage: 
         base_off_thread: off.base,
         head_off_thread: off.head,
         off_thread_change: off.change,
+        off_thread_bar: off.bar,
+        off_thread_above: off.above,
+        off_thread_needed: needed,
         base_allocs,
         head_allocs,
         base_alloc_bytes,
@@ -544,20 +585,21 @@ fn row(name: &str, pairs: &[(WorkloadRun, WorkloadRun)], limits: Limits, stage: 
 }
 
 /// A row's off-thread reading: each side's median per frame, head's growth
-/// as a fraction of base's frame thread, and the bar that growth must not
-/// pass.
+/// as a fraction of base's frame thread, the bar that growth must not pass,
+/// and how many rounds' own growth is above it.
 struct OffThread {
     base: f64,
     head: f64,
     change: f64,
     bar: f64,
+    above: usize,
 }
 
 /// For a render row (`by_floor`), over the whole span when both sides of a
 /// round read it, and paired by round: the growth is the median of the
-/// rounds' differences, and the bar is at least `off_thread_floor`. For any
-/// other row, from the frames' own brackets: the difference of the sides'
-/// medians, against the instruction limit.
+/// rounds' differences. For any other row, from the frames' own brackets:
+/// the difference of the sides' medians. Both against the instruction
+/// limit; a render row's noise is the pooled sign test's business.
 fn off_thread(
     by_floor: bool,
     pairs: &[(WorkloadRun, WorkloadRun)],
@@ -579,24 +621,70 @@ fn off_thread(
         .collect();
     let base = median(&readings.iter().map(|(b, _)| *b).collect::<Vec<_>>());
     let head = median(&readings.iter().map(|(_, h)| *h).collect::<Vec<_>>());
-    if by_floor {
-        let growth = median(&readings.iter().map(|(b, h)| h - b).collect::<Vec<_>>());
-        OffThread {
-            base,
-            head,
-            change: growth / base_instructions,
-            bar: limits
-                .instructions
-                .max(limits.off_thread_floor / base_instructions),
-        }
+    let change = if by_floor {
+        median(&readings.iter().map(|(b, h)| h - b).collect::<Vec<_>>()) / base_instructions
     } else {
-        OffThread {
-            base,
-            head,
-            change: (head - base) / base_instructions,
-            bar: limits.instructions,
+        (head - base) / base_instructions
+    };
+    let bar = limits.instructions;
+    let above = readings
+        .iter()
+        .filter(|(b, h)| (h - b) / base_instructions > bar)
+        .count();
+    OffThread {
+        base,
+        head,
+        change,
+        bar,
+        above,
+    }
+}
+
+/// The most rounds [`upper_tail`] takes: P(Bin(n, 1/2) = 0) = 2^-n is still a
+/// normal `f64` there. A pool holds at most a few dozen rounds.
+pub const MAX_TAIL_ROUNDS: usize = 1_000;
+
+/// The chance that at least `k` of `n` fair coin flips land heads:
+/// P(Bin(n, 1/2) >= k).
+///
+/// # Panics
+///
+/// When `n` is above [`MAX_TAIL_ROUNDS`].
+pub fn upper_tail(n: usize, k: usize) -> f64 {
+    assert!(
+        n <= MAX_TAIL_ROUNDS,
+        "a sign test over {n} rounds (at most {MAX_TAIL_ROUNDS})"
+    );
+    if k > n {
+        return 0.0;
+    }
+    // P(Bin(n, 1/2) = j), each from the last: exact to rounding, no integer overflow.
+    let mut term = 0.5f64.powi(n as i32);
+    let mut sum = 0.0;
+    for j in 0..=n {
+        if j > 0 {
+            term = term * (n - j + 1) as f64 / j as f64;
+        }
+        if j >= k {
+            sum += term;
         }
     }
+    sum.min(1.0)
+}
+
+/// The fewest of `n` rounds above the bar that fail a row at level `alpha`.
+///
+/// It is the one-sided sign test's count: the smallest `k` with
+/// P(Bin(n, 1/2) >= k) <= `alpha`, or `n + 1` (never) when even all `n`
+/// would not be that unlikely.
+///
+/// # Panics
+///
+/// When `n` is above [`MAX_TAIL_ROUNDS`], as [`upper_tail`] does.
+pub fn sign_test_needed(n: usize, alpha: f64) -> usize {
+    (0..=n)
+        .find(|&k| upper_tail(n, k) <= alpha)
+        .unwrap_or(n + 1)
 }
 
 /// The median; the mean of the middle two for an even count.
@@ -637,11 +725,55 @@ const fn stage_note(stage: Stage) -> &'static str {
             "render rows: the instruction rule also breaks on a floor change above the floor limit"
         }
         Stage::Second => {
-            "render rows: every rule but instructions (the pooled rounds judge it by the floor)"
+            "render rows: every rule but instructions and off-thread work (the pooled rounds \
+             judge both)"
         }
         Stage::Pooled => {
             "the pooled rounds: the instruction rule alone, by the floor change (? = the floor \
              does not replicate)"
+        }
+        Stage::PooledOffThread => {
+            "the pooled rounds: the off-thread rule alone, by a one-sided sign test: a row fails \
+             when enough of its rounds read a growth above the instruction limit"
+        }
+    }
+}
+
+/// The pooled stages' notes: the sign test's count per row, or a render
+/// row's median change the floor pool shows and does not judge.
+fn pooled_notes(out: &mut String, rows: &[Row], limits: Limits, stage: Stage) {
+    if stage == Stage::PooledOffThread {
+        let alpha = limits.off_thread_alpha * 100.0;
+        // The count is a render row's rule; any other row keeps its median rule here.
+        for row in rows.iter().filter(|row| row.by_floor) {
+            let _ = writeln!(
+                out,
+                "note: {}: {} of {} rounds read an off-thread growth above its bar ({:+.3} %); the \
+                 rule fails it at {} (a one-sided sign test at {alpha:.2} %); median growth {:+.3} %",
+                row.workload,
+                row.off_thread_above,
+                row.rounds,
+                row.off_thread_bar * 100.0,
+                row.off_thread_needed,
+                row.off_thread_change * 100.0,
+            );
+        }
+    }
+    if stage == Stage::Pooled {
+        // The pooled rounds judge a render row by its floor alone (F-192): a
+        // median change above the limit is shown, not judged.
+        for row in rows.iter().filter(|row| {
+            row.by_floor && !row.unmeasured && !row.fails() && row.change > limits.instructions
+        }) {
+            let _ = writeln!(
+                out,
+                "note: {}'s median change over the pooled rounds is {:+.3} %, above the \
+                 {:.2} % limit; its floor ({:+.3} %) is what the pooled rounds judge, and it passes",
+                row.workload,
+                row.change * 100.0,
+                limits.instructions * 100.0,
+                row.floor_change * 100.0,
+            );
         }
     }
 }
@@ -654,15 +786,13 @@ pub fn report(rows: &[Row], limits: Limits, rounds: usize, stage: Stage) -> Stri
         "kui-ab: {rounds} rounds; limits: frame-thread instructions +{:.2} %, off-thread \
          growth +{:.2} % of base's frame thread, allocations +{} per frame, bytes +{} per \
          frame; render rows: floor +{:.2} % (trusted when each side's two lowest readings \
-         agree within {:.2} %), off-thread over the whole span, paired by round, bar at least \
-         {:.0} instructions per frame",
+         agree within {:.2} %), off-thread over the whole span, paired by round",
         limits.instructions * 100.0,
         limits.instructions * 100.0,
         limits.allocs_per_frame,
         limits.bytes_per_frame,
         limits.floor * 100.0,
         limits.replicate * 100.0,
-        limits.off_thread_floor,
     );
     let _ = writeln!(out, "kui-ab: {}", stage_note(stage));
     let _ = writeln!(
@@ -705,23 +835,7 @@ pub fn report(rows: &[Row], limits: Limits, rounds: usize, stage: Stage) -> Stri
             verdict_cell(row),
         );
     }
-    if stage == Stage::Pooled {
-        // The pooled rounds judge a render row by its floor alone (F-192): a
-        // median change above the limit is shown, not judged.
-        for row in rows.iter().filter(|row| {
-            row.by_floor && !row.unmeasured && !row.fails() && row.change > limits.instructions
-        }) {
-            let _ = writeln!(
-                out,
-                "note: {}'s median change over the pooled rounds is {:+.3} %, above the \
-                 {:.2} % limit; its floor ({:+.3} %) is what the pooled rounds judge, and it passes",
-                row.workload,
-                row.change * 100.0,
-                limits.instructions * 100.0,
-                row.floor_change * 100.0,
-            );
-        }
-    }
+    pooled_notes(&mut out, rows, limits, stage);
     let unmeasured: Vec<&str> = rows
         .iter()
         .filter(|row| row.unmeasured)
@@ -795,7 +909,7 @@ pub fn log_lines(rows: &[Row], context: &str) -> String {
             "{context} workload={} frames={} published={}>{} base_instr={:.0} head_instr={:.0} \
              change={:+.3}% spread={:.3}% off_thread={:+.3}% allocs={:.2}>{:.2} \
              bytes={:.0}>{:.0} rounds={} floor={:+.3}% floors={:.0}>{:.0} replicated={} \
-             by_floor={} gates={} verdict={}",
+             by_floor={} gates={} off_thread_above={}/{} verdict={}",
             row.workload,
             row.frames,
             row.base_published,
@@ -816,6 +930,8 @@ pub fn log_lines(rows: &[Row], context: &str) -> String {
             row.replicated,
             row.by_floor,
             row.gates,
+            row.off_thread_above,
+            row.rounds,
             if row.unmeasured {
                 "not-measured".to_owned()
             } else {
@@ -836,7 +952,7 @@ pub mod tests {
         bytes_per_frame: 64.0,
         floor: 0.0075,
         replicate: 0.003,
-        off_thread_floor: 0.0,
+        off_thread_alpha: 0.05,
     };
 
     /// A run of 100 frames: `instructions` on the frame thread, as many
@@ -1241,12 +1357,6 @@ pub mod tests {
             round.head[0].workload = "host/x".to_owned();
         }
         assert!(!compare(&host, LIMITS, Stage::First).unwrap()[0].fails());
-        // The bar is at least `off_thread_floor` per frame: 3_000 is 30 %.
-        let high = Limits {
-            off_thread_floor: 3_000.0,
-            ..LIMITS
-        };
-        assert!(!compare(&rounds, high, Stage::First).unwrap()[0].fails());
         // Paired by round: round 3's off-thread work is high on both sides,
         // round 2's only on head. The rounds' differences are 100, 9_100
         // and 100 per frame (median 100, 1 %: on the limit), where the
@@ -1273,6 +1383,430 @@ pub mod tests {
         }
         let row = &compare(&old, LIMITS, Stage::First).unwrap()[0];
         assert!((row.off_thread_change - 0.01).abs() < 1e-12, "{row:?}");
+    }
+
+    #[test]
+    fn the_sign_test_needs_the_fewest_rounds_whose_tail_is_within_the_level() {
+        // P(Bin(18, 1/2) >= 15) = (816 + 153 + 18 + 1) / 2^18; >= 14 adds C(18, 14) = 3,060.
+        assert!((upper_tail(18, 15) - 988.0 / 262_144.0).abs() < 1e-15);
+        assert!((upper_tail(18, 14) - 4_048.0 / 262_144.0).abs() < 1e-15);
+        assert_eq!(upper_tail(18, 0), 1.0);
+        assert_eq!(upper_tail(18, 19), 0.0);
+        assert_eq!(sign_test_needed(18, 0.01), 15);
+        // The pools a comparison can hold: 6 + 24 (the plan), 6 + 12 and 6 + 6 (archives from
+        // before F-445), and larger ones.
+        assert_eq!(sign_test_needed(12, 0.01), 11);
+        assert_eq!(sign_test_needed(24, 0.01), 19);
+        assert_eq!(sign_test_needed(30, 0.01), 22);
+        // Six rounds can never reach 1 % (2^-6 is 1.56 %): the test never fails them.
+        assert_eq!(sign_test_needed(6, 0.01), 7);
+        // The gate's level, 5 %: P(Bin(30, 1/2) >= 20) = 4.94 %, and >= 19 is 10.0 %.
+        assert_eq!(sign_test_needed(30, 0.05), 20);
+        assert!((upper_tail(30, 20) - 0.049_368).abs() < 1e-6);
+        assert_eq!(sign_test_needed(18, 0.05), 13);
+        assert_eq!(sign_test_needed(12, 0.05), 10);
+        for alpha in [0.01, 0.05] {
+            for n in 1..=40 {
+                let k = sign_test_needed(n, alpha);
+                assert!(k > n || upper_tail(n, k) <= alpha, "n {n} k {k}");
+                assert!(
+                    k == 0 || upper_tail(n, k - 1) > alpha,
+                    "n {n} k {k}: not the smallest"
+                );
+            }
+        }
+        // Pools far past where C(n, j) overflows a u128 (n near 124) stay exact to rounding:
+        // for an even n, P(>= n/2) + P(>= n/2 + 1) = 1 by symmetry.
+        for n in [126, 200, MAX_TAIL_ROUNDS] {
+            assert!((upper_tail(n, 0) - 1.0).abs() < 1e-12, "n {n}");
+            let halves = upper_tail(n, n / 2) + upper_tail(n, n / 2 + 1);
+            assert!((halves - 1.0).abs() < 1e-12, "n {n}: {halves}");
+            assert!(upper_tail(n, n) > 0.0, "n {n}: 2^-n underflowed");
+        }
+        // P(Bin(200, 1/2) >= 113) = 3.84 %, and >= 112 is 5.18 %.
+        assert_eq!(sign_test_needed(200, 0.05), 113);
+        assert!((upper_tail(200, 113) - 0.038_418_816).abs() < 1e-9);
+    }
+
+    #[test]
+    #[should_panic(expected = "a sign test over 1001 rounds")]
+    fn the_sign_test_refuses_a_pool_past_its_range() {
+        upper_tail(MAX_TAIL_ROUNDS + 1, 0);
+    }
+
+    /// Rounds of the render row `render/x`: base's frame thread 1,000,000 over 100 frames
+    /// (10,000 a frame), and head's off-thread growth over the span `growth[i]` percent of it
+    /// in round i.
+    fn growth_rounds(growth: &[f64]) -> Vec<Round> {
+        growth
+            .iter()
+            .map(|&pct| {
+                let span = |off: u64| {
+                    let mut r = run("render/x", 1_000_000, 50);
+                    r.span_thread_instructions = 1_000_000;
+                    r.span_process_instructions = 1_000_000 + off;
+                    r
+                };
+                let base_off = 500_000;
+                let added = (1_000_000.0 * pct / 100.0) as i64;
+                Round {
+                    base: vec![span(base_off)],
+                    head: vec![span((base_off as i64 + added) as u64)],
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_pooled_off_thread_rule_counts_the_rounds_above_the_bar() {
+        // A 1 % bar; 12 of 18 rounds at +3 %, 6 at -40 %: not enough rounds above it (13 at
+        // the gate's 5 %).
+        let mut growth = vec![3.0; 12];
+        growth.extend([-40.0; 6]);
+        let row = &compare(&growth_rounds(&growth), LIMITS, Stage::PooledOffThread).unwrap()[0];
+        assert_eq!(
+            (row.off_thread_above, row.off_thread_needed),
+            (12, 13),
+            "{row:?}"
+        );
+        assert!(!row.fails(), "{row:?}");
+        assert!(
+            row.off_thread_change > row.off_thread_bar,
+            "its median is over the bar"
+        );
+        // One round more above the bar fails it, on off-thread work alone.
+        growth[12] = 3.0;
+        let row = &compare(&growth_rounds(&growth), LIMITS, Stage::PooledOffThread).unwrap()[0];
+        assert_eq!(row.off_thread_above, 13);
+        assert_eq!(row.verdict.label(), "FAIL off-thread");
+        // A growth on the bar is not above it.
+        let on = &compare(&growth_rounds(&[1.0; 18]), LIMITS, Stage::PooledOffThread).unwrap()[0];
+        assert_eq!(on.off_thread_above, 0, "{on:?}");
+        // The pool judges nothing else: a row twice as slow on its frame thread passes it.
+        let mut slow = growth_rounds(&[0.0; 18]);
+        for round in &mut slow {
+            round.head[0].thread_instructions *= 2;
+            round.head[0].allocs += 1_000;
+        }
+        assert!(!compare(&slow, LIMITS, Stage::PooledOffThread).unwrap()[0].fails());
+        let text = report(
+            &compare(&growth_rounds(&growth), LIMITS, Stage::PooledOffThread).unwrap(),
+            LIMITS,
+            18,
+            Stage::PooledOffThread,
+        );
+        assert!(
+            text.contains(
+                "note: render/x: 13 of 18 rounds read an off-thread growth above its bar (+1.000 \
+                 %); the rule fails it at 13 (a one-sided sign test at 5.00 %)"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("result: FAIL (1 of 1 workloads): render/x (off-thread)"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_render_rows_off_thread_bar_is_the_limit_in_every_stage() {
+        // F-333's case, a real cost under the allowance F-192 gave one median: +1.3 % on a row of
+        // 10,000 instructions a frame (F-192's 3,032 would have been 30 %). Comparison 1 flags
+        // it and the pool counts every round above the limit.
+        let rounds = growth_rounds(&[1.3; 18]);
+        let first = &compare(&rounds, LIMITS, Stage::First).unwrap()[0];
+        assert!((first.off_thread_bar - 0.01).abs() < 1e-12, "{first:?}");
+        assert_eq!(first.verdict.label(), "FAIL off-thread");
+        let pooled = &compare(&rounds, LIMITS, Stage::PooledOffThread).unwrap()[0];
+        assert!((pooled.off_thread_bar - 0.01).abs() < 1e-12, "{pooled:?}");
+        assert_eq!(pooled.off_thread_above, 18, "{pooled:?}");
+        assert_eq!(pooled.verdict.label(), "FAIL off-thread");
+        // A head at the limit passes the pool, however wide the noise around it.
+        let mut noisy = vec![1.0 + 15.0; 9];
+        noisy.extend([1.0 - 15.0; 9]);
+        let row = &compare(&growth_rounds(&noisy), LIMITS, Stage::PooledOffThread).unwrap()[0];
+        assert_eq!(row.off_thread_above, 9, "{row:?}");
+        assert!(!row.fails(), "{row:?}");
+    }
+
+    #[test]
+    fn comparison_2_leaves_a_render_rows_off_thread_work_to_the_pool() {
+        let rounds = growth_rounds(&[20.0; 6]);
+        assert_eq!(
+            compare(&rounds, LIMITS, Stage::First).unwrap()[0]
+                .verdict
+                .label(),
+            "FAIL off-thread"
+        );
+        let second = &compare(&rounds, LIMITS, Stage::Second).unwrap()[0];
+        assert!(!second.fails(), "{second:?}");
+        assert!(
+            (second.off_thread_change - 0.2).abs() < 1e-12,
+            "still read: {second:?}"
+        );
+        // A host row's off-thread work is judged on comparison 2's own rounds, as before.
+        assert_eq!(
+            compare(&as_host(rounds), LIMITS, Stage::Second).unwrap()[0]
+                .verdict
+                .label(),
+            "FAIL off-thread"
+        );
+    }
+
+    /// `rounds` of `render/x` as the host row `host/x`, its off-thread work the same.
+    fn as_host(mut rounds: Vec<Round>) -> Vec<Round> {
+        for round in &mut rounds {
+            for side in [&mut round.base, &mut round.head] {
+                side[0].workload = "host/x".to_owned();
+                side[0].process_instructions = side[0].span_process_instructions
+                    - side[0].span_thread_instructions
+                    + side[0].thread_instructions;
+            }
+        }
+        rounds
+    }
+
+    #[test]
+    fn the_pooled_off_thread_stage_counts_render_rows_alone() {
+        // 10 of 18 rounds at +3 % and 8 at -40 %: the median is +3 %, the count 10 of 13.
+        let mut growth = vec![3.0; 10];
+        growth.extend([-40.0; 8]);
+        let render = &compare(&growth_rounds(&growth), LIMITS, Stage::PooledOffThread).unwrap()[0];
+        assert_eq!(render.off_thread_above, 10, "{render:?}");
+        assert!(!render.fails(), "{render:?}");
+        // A host row handed to the stage keeps its median rule, and the report notes no count
+        // for it.
+        let rows = compare(
+            &as_host(growth_rounds(&growth)),
+            LIMITS,
+            Stage::PooledOffThread,
+        )
+        .unwrap();
+        assert_eq!(rows[0].verdict.label(), "FAIL off-thread", "{:?}", rows[0]);
+        let text = report(&rows, LIMITS, 18, Stage::PooledOffThread);
+        assert!(!text.contains("rounds read an off-thread growth"), "{text}");
+    }
+
+    /// `render/band_tick_busy` in the motion gallery's timing check of 2026-11-28 06:47 UTC
+    /// (base 2242dbcf, head 6e3da752: a kui-proofs-only diff, so the bench's inputs were the
+    /// same): comparison 1's 6 rounds and comparison 2's 12, 240 frames each, as (base frame
+    /// thread, base span thread, base span process, head frame thread, head span thread, head
+    /// span process).
+    const GALLERY_BAND_TICK_BUSY: [(u64, u64, u64, u64, u64, u64); 18] = [
+        (
+            64_405_241,
+            68_360_227,
+            160_050_608,
+            64_649_347,
+            68_764_691,
+            165_973_255,
+        ),
+        (
+            64_642_325,
+            68_539_249,
+            163_908_690,
+            65_537_007,
+            69_408_458,
+            160_699_029,
+        ),
+        (
+            64_291_110,
+            68_170_217,
+            168_423_733,
+            64_680_219,
+            68_417_218,
+            170_773_340,
+        ),
+        (
+            63_955_132,
+            67_848_211,
+            162_867_578,
+            65_204_730,
+            69_093_567,
+            164_935_852,
+        ),
+        (
+            65_519_404,
+            69_416_361,
+            164_994_186,
+            64_699_860,
+            68_612_563,
+            165_270_518,
+        ),
+        (
+            64_350_409,
+            68_259_005,
+            160_543_922,
+            64_434_983,
+            68_360_756,
+            157_189_093,
+        ),
+        (
+            63_089_484,
+            67_058_190,
+            156_984_443,
+            63_188_308,
+            67_139_260,
+            157_312_901,
+        ),
+        (
+            62_823_291,
+            66_782_024,
+            156_727_870,
+            63_195_405,
+            67_150_320,
+            157_566_664,
+        ),
+        (
+            63_109_789,
+            67_046_311,
+            157_515_207,
+            63_946_591,
+            67_986_277,
+            160_710_959,
+        ),
+        (
+            63_589_109,
+            67_717_755,
+            158_766_928,
+            63_742_415,
+            67_750_058,
+            160_312_706,
+        ),
+        (
+            63_823_997,
+            67_876_348,
+            161_650_027,
+            63_973_254,
+            68_035_126,
+            161_171_670,
+        ),
+        (
+            63_567_030,
+            67_656_709,
+            154_843_991,
+            63_573_995,
+            67_581_606,
+            166_569_019,
+        ),
+        (
+            63_549_152,
+            67_570_113,
+            156_774_793,
+            63_449_619,
+            67_487_128,
+            150_230_577,
+        ),
+        (
+            63_026_343,
+            67_147_666,
+            153_726_538,
+            63_613_439,
+            67_723_332,
+            157_299_482,
+        ),
+        (
+            63_645_128,
+            67_668_554,
+            159_772_936,
+            63_363_477,
+            67_405_113,
+            148_712_798,
+        ),
+        (
+            63_776_375,
+            67_835_928,
+            156_208_071,
+            63_466_439,
+            67_535_918,
+            161_043_828,
+        ),
+        (
+            63_433_896,
+            67_532_415,
+            159_766_137,
+            62_768_518,
+            66_856_624,
+            159_934_868,
+        ),
+        (
+            63_168_560,
+            67_292_504,
+            154_523_952,
+            62_867_419,
+            66_909_228,
+            158_754_455,
+        ),
+    ];
+
+    fn gallery_rounds() -> Vec<Round> {
+        let side = |thread: u64, span_thread: u64, span_process: u64| WorkloadRun {
+            workload: "render/band_tick_busy".to_owned(),
+            frames: 240,
+            published: 240,
+            advisory: false,
+            process_instructions: thread,
+            thread_instructions: thread,
+            process_cycles: 1,
+            thread_cycles: 1,
+            allocs: 16_065,
+            alloc_bytes: 3_809_090,
+            wall_ns: 1,
+            span_process_instructions: span_process,
+            span_thread_instructions: span_thread,
+        };
+        GALLERY_BAND_TICK_BUSY
+            .iter()
+            .map(|&(bt, bst, bsp, ht, hst, hsp)| Round {
+                base: vec![side(bt, bst, bsp)],
+                head: vec![side(ht, hst, hsp)],
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_gallerys_chance_refusal_passes_the_pooled_off_thread_rule() {
+        let limits = LIMITS;
+        let rounds = gallery_rounds();
+        // As the train read it: comparison 1 flags the row's off-thread work (+1.478 %, then
+        // against a +1.130 % bar, now against the 1 % limit; its floor too, +0.750 %, which the
+        // floor pool left unmeasured), and comparison 2's own 12 rounds, read the old way, broke
+        // the rule again (+1.857 %).
+        let first = &compare(&rounds[..6], limits, Stage::First).unwrap()[0];
+        assert!(
+            (first.off_thread_change * 100.0 - 1.478).abs() < 0.001,
+            "{first:?}"
+        );
+        assert_eq!(first.verdict.label(), "FAIL instructions+off-thread");
+        let second_alone = &compare(&rounds[6..], limits, Stage::First).unwrap()[0];
+        assert!((second_alone.off_thread_change * 100.0 - 1.857).abs() < 0.001);
+        assert!(second_alone.verdict.off_thread);
+        // The pool's median, +1.51 %, is over the bar too: pooling alone would refuse it.
+        let pooled = &compare(&rounds, limits, Stage::PooledOffThread).unwrap()[0];
+        assert!(
+            (pooled.off_thread_change * 100.0 - 1.513).abs() < 0.001,
+            "{pooled:?}"
+        );
+        assert!(pooled.off_thread_change > pooled.off_thread_bar);
+        // Only 11 of the 18 rounds read a growth above the limit, where the rule needs 13 (the
+        // gate now pools 30 rounds, and needs 20; the gallery's comparison recorded 18).
+        assert_eq!(
+            (pooled.off_thread_above, pooled.off_thread_needed),
+            (11, 13)
+        );
+        assert!(!pooled.fails(), "{pooled:?}");
+        // A planted +12 % of the frame thread on every head round (about 31,800 instructions a
+        // frame, every round's span) is refused: 17 of the 18 rounds read above the limit.
+        let mut planted = rounds;
+        for round in &mut planted {
+            let head = &mut round.head[0];
+            head.span_process_instructions += head.thread_instructions * 12 / 100;
+        }
+        let row = &compare(&planted, limits, Stage::PooledOffThread).unwrap()[0];
+        assert_eq!(
+            (row.off_thread_above, row.verdict.label().as_str()),
+            (17, "FAIL off-thread")
+        );
     }
 
     #[test]
