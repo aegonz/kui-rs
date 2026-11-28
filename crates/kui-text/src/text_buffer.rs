@@ -279,6 +279,14 @@ impl TextBuffer {
         let size = measured.unwrap_or_else(|| {
             measure_buffer(&buffer, style.shape.max_lines, style.shape.letter_spacing)
         });
+        // Debug builds measure again, so every test that cuts or fits a
+        // label checks the size the search handed back.
+        debug_assert!(
+            measured.is_none_or(|size| {
+                size == measure_buffer(&buffer, style.shape.max_lines, style.shape.letter_spacing)
+            }),
+            "the search's size is its shape's"
+        );
 
         Self {
             buffer,
@@ -1432,10 +1440,12 @@ mod tests {
         let wrapping = TextStyle::default()
             .max_lines(2)
             .overflow(TextOverflow::Ellipsis);
-        // 117 px wide in one line: two lines at 80.
+        // 117 px wide in one line: two lines at 80. Spaced, its size counts
+        // the spacing.
         for (style, width, lines) in [
             (TextStyle::default().single_line(), 400.0, 1),
             (wrapping, 80.0, 2),
+            (wrapping.max_lines(3).letter_spacing(1.5), 80.0, 2),
         ] {
             let before = TextCounters::this_thread();
             let buffer = TextBuffer::new(&mut fonts, text, &style, Some(width));
@@ -1623,6 +1633,22 @@ mod tests {
                         scratch: &mut scratch,
                         metrics: &mut cached[flag_slot],
                     };
+                    // The buffer holds `shown`'s shape, and `size` is its
+                    // measure.
+                    let holds = |fonts: &mut CosmicFontSystem,
+                                 buffer: Buffer,
+                                 shown: &str,
+                                 size: Size,
+                                 what: &str| {
+                        let fresh = TextBuffer::with_flags(fonts, shown, &visible, None, flags);
+                        let at = format!("{text:?} at {width} in {style:?}: the {what}");
+                        assert_eq!(size, fresh.size(), "{at}'s size");
+                        assert_eq!(
+                            laid_out(&held(buffer, style)),
+                            laid_out(&fresh),
+                            "{at}'s shape"
+                        );
+                    };
                     let got = match ellipsize_single_line(
                         &mut buffer,
                         &mut fonts,
@@ -1634,15 +1660,7 @@ mod tests {
                     ) {
                         Ellipsized::Whole { shaped } => {
                             if let Some(size) = shaped {
-                                // The buffer holds the text's shape, and
-                                // `size` is its measure.
-                                let fresh =
-                                    TextBuffer::with_flags(&mut fonts, text, &visible, None, flags);
-                                assert_eq!(
-                                    size,
-                                    fresh.size(),
-                                    "{text:?} at {width} in {style:?}: the probe's size is the text's"
-                                );
+                                holds(&mut fonts, buffer, text, size, "probe");
                                 measured[0] += 1;
                             }
                             None
@@ -1650,20 +1668,7 @@ mod tests {
                         Ellipsized::Cut { shaped } => {
                             let cut = ctx.scratch.cut.clone();
                             if let Some(size) = shaped {
-                                // The buffer holds the cut's shape, and
-                                // `size` is its measure.
-                                let fresh =
-                                    TextBuffer::with_flags(&mut fonts, &cut, &visible, None, flags);
-                                assert_eq!(
-                                    size,
-                                    fresh.size(),
-                                    "{text:?} at {width} in {style:?}: the held size is the cut's"
-                                );
-                                assert_eq!(
-                                    laid_out(&held(buffer, style)),
-                                    laid_out(&fresh),
-                                    "{text:?} at {width} in {style:?}: the held shape is the cut's"
-                                );
+                                holds(&mut fonts, buffer, &cut, size, "held cut");
                                 measured[1] += 1;
                             }
                             Some(cut)
@@ -1740,7 +1745,7 @@ mod tests {
             &mut ctx,
         );
         let work = TextCounters::this_thread().since(before);
-        let Ellipsized::Cut { shaped: Some(_) } = cut else {
+        let Ellipsized::Cut { shaped: Some(size) } = cut else {
             panic!("a cut read from the shape");
         };
         let cut = ctx.scratch.cut.clone();
@@ -1748,6 +1753,7 @@ mod tests {
         assert_eq!(Some(cut.clone()), searched(&mut fonts, text, &style, width));
         assert_eq!((work.texts_shaped, work.cut_searches), (3, 0));
         let fresh = TextBuffer::new(&mut fonts, &cut, &visible, None);
+        assert_eq!(size, fresh.size(), "the cut's size");
         assert_eq!(laid_out(&held(buffer, &style)), laid_out(&fresh));
         // Second call with cached ellipsis metrics skips shaping `"..."` (2 shapes).
         let mut buffer = Buffer::new_empty(PLACEHOLDER_METRICS);
@@ -1766,7 +1772,13 @@ mod tests {
             &mut ctx,
         );
         let work2 = TextCounters::this_thread().since(before);
-        assert!(matches!(cut2, Ellipsized::Cut { shaped: Some(_) }));
+        let Ellipsized::Cut {
+            shaped: Some(size2),
+        } = cut2
+        else {
+            panic!("the second cut read from the shape");
+        };
+        assert_eq!(size2, fresh.size(), "the second cut's size");
         assert_eq!(ctx.scratch.cut, cut);
         assert_eq!((work2.texts_shaped, work2.cut_searches), (2, 0));
         assert_eq!(laid_out(&held(buffer, &style)), laid_out(&fresh));
