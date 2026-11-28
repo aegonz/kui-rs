@@ -3267,7 +3267,6 @@ impl Phases {
         } else {
             None
         };
-        let mut owner_ran = false;
         while let Some(node) = self.tree.work.pop(lane) {
             let Some(lanes) = self.tree.table.lanes_mut(node) else {
                 continue;
@@ -3288,7 +3287,9 @@ impl Phases {
             };
             self.visits.node(lane);
             ran = true;
-            owner_ran |= owner == Some(node);
+            if owner == Some(node) {
+                self.ask_owner();
+            }
             self.levels[0].reset();
             self.run(lane, node, &mut *body);
             let computed = self.memos.computed();
@@ -3304,9 +3305,6 @@ impl Phases {
             if computed {
                 self.memo_upgrades();
             }
-        }
-        if owner_ran {
-            self.ask_owner();
         }
         ran
     }
@@ -3333,7 +3331,6 @@ impl Phases {
         let whole = full || self.marks.passing();
         // The text owner, loaded once a pass: a Props that runs it asks it.
         let owner = self.ime_owner();
-        let mut owner_ran = false;
         while let Some(node) = self.tree.work.pop(PROPS) {
             let Some(lanes) = self.tree.table.lanes_mut(node) else {
                 continue;
@@ -3348,7 +3345,9 @@ impl Phases {
             };
             self.visits.node(PROPS);
             ran = true;
-            owner_ran |= owner == Some(node);
+            if owner == Some(node) {
+                self.ask_owner();
+            }
             self.levels[0].reset();
             let repaint;
             {
@@ -3418,9 +3417,6 @@ impl Phases {
             if computed {
                 self.memo_upgrades();
             }
-        }
-        if owner_ran {
-            self.ask_owner();
         }
         let (band_touched, band_accepted_ambient) = self.tree.anim.band.take_props_touch();
         if band_touched {
