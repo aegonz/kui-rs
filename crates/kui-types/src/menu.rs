@@ -160,7 +160,8 @@ impl ShortcutKey {
             (Self::Char(a), Self::Char(b)) => a == b,
             (Self::Function(a), Self::Function(b)) => a == b,
             (Self::Named(a), Self::Named(b)) => a as u8 == b as u8,
-            _ => false,
+            // Every key by name, so a key added later is decided here.
+            (Self::Char(_) | Self::Function(_) | Self::Named(_), _) => false,
         }
     }
 }
@@ -250,7 +251,8 @@ impl Item {
         self
     }
 
-    /// The app may disable it at run time; it starts enabled.
+    /// The app may disable it at run time; it starts enabled. A disabled
+    /// item still takes its shortcut on macOS and runs nothing.
     #[must_use]
     pub const fn gated(mut self) -> Self {
         self.gated = true;
@@ -381,21 +383,29 @@ impl Menu {
 ///
 /// On macOS an Edit item no responder answers is greyed, and AppKit's menu
 /// still takes its chord and runs nothing, so until a host's text view
-/// answers Edit's actions this bar takes Cmd-A, Cmd-C, Cmd-V, Cmd-X and
-/// Cmd-Z from every field.
+/// answers Edit's actions this bar takes Cmd-A, Cmd-C, Cmd-V, Cmd-X, Cmd-Z
+/// and Shift-Cmd-Z from every field.
 pub const STANDARD_BAR: &[Menu] = &[Menu::app(&[]), Menu::Edit, Menu::Window];
 
 const PRIMARY: Modifiers = Modifiers::PRIMARY;
 
-/// Chords the platform keeps whatever the bar holds.
+/// Chords the platform keeps whatever the bar holds: macOS's default
+/// shortcuts that hold Command, not every shortcut a user can set.
 ///
 /// The view and AppKit keep Cmd-period (cancel), Control-Cmd-F (full
 /// screen) and Control-Cmd-Space (the character viewer). The system's hot
-/// keys take Cmd-Space and Option-Cmd-Space (search and the input source),
-/// Control-Cmd-Q (lock the screen), Shift-Cmd-Q (log out) and Cmd-grave
-/// (the app's next window) before any app sees them. macOS keeps Cmd-?
-/// (Shift-Cmd-/ on a US layout) to show the Help menu: after the first one
-/// the window server sends, a menu holding it no longer takes it.
+/// keys take these before any app sees them: Cmd-Space and Option-Cmd-Space
+/// (Spotlight and the Finder's search window), Control-Cmd-Q (lock the
+/// screen), Shift-Cmd-Q and Option-Shift-Cmd-Q (log out), Cmd-grave (the
+/// app's next window) and Option-Cmd-grave (the window drawer; reserved
+/// defensively, not yet confirmed on a Mac), Cmd-F5 and Option-Cmd-F5
+/// (VoiceOver and the accessibility shortcuts), Option-Cmd-D (hide the
+/// Dock), and the screenshots' Shift-Cmd-3, 4 and 5 and Control-Shift-Cmd-3
+/// and 4. A bar writes a digit held with Shift as the character Shift
+/// types, so on a US layout those are Cmd-#, Cmd-$ and Cmd-%, and
+/// Control-Cmd-# and Control-Cmd-$. macOS keeps Cmd-? (Shift-Cmd-/ on a US
+/// layout) to show the Help menu: after the first one the window server
+/// sends, a menu holding it no longer takes it.
 pub const RESERVED_CHORDS: &[Shortcut] = &[
     Shortcut::char('.', PRIMARY),
     Shortcut::char('f', PRIMARY.with(Modifiers::META)),
@@ -404,7 +414,18 @@ pub const RESERVED_CHORDS: &[Shortcut] = &[
     Shortcut::char(' ', PRIMARY.with(Modifiers::ALT)),
     Shortcut::char('q', PRIMARY.with(Modifiers::META)),
     Shortcut::char('q', PRIMARY.with(Modifiers::SHIFT)),
+    Shortcut::char('q', PRIMARY.with(Modifiers::SHIFT).with(Modifiers::ALT)),
     Shortcut::char('`', PRIMARY),
+    // Reserved defensively; not confirmed on this Mac.
+    Shortcut::char('`', PRIMARY.with(Modifiers::ALT)),
+    Shortcut::new(ShortcutKey::Function(5), PRIMARY),
+    Shortcut::new(ShortcutKey::Function(5), PRIMARY.with(Modifiers::ALT)),
+    Shortcut::char('d', PRIMARY.with(Modifiers::ALT)),
+    Shortcut::char('#', PRIMARY),
+    Shortcut::char('$', PRIMARY),
+    Shortcut::char('%', PRIMARY),
+    Shortcut::char('#', PRIMARY.with(Modifiers::META)),
+    Shortcut::char('$', PRIMARY.with(Modifiers::META)),
     Shortcut::char('?', PRIMARY),
 ];
 
@@ -482,7 +503,7 @@ pub enum MenuRule {
     AppMenuFirst,
     /// The Edit or the Window menu appears twice.
     Repeated,
-    /// A menu or an item has no title (or one of only spaces).
+    /// A menu or an item has no title (or one of only white space).
     Untitled,
     /// One of the app's menus is titled Edit or Window (in any ASCII case,
     /// white space around it ignored as [`str::trim`] reads it) while that
@@ -545,8 +566,8 @@ impl MenuRule {
                 "a shortcut's letter from A to Z is written in lower case (add SHIFT instead)"
             }
             Self::BadKey => {
-                "a shortcut's key must be a printable character (none of AppKit's U+F700 to \
-             U+F8FF), F1 to F20, or a named key"
+                "a shortcut's key must be F1 to F20, a named key, or a character that is neither a \
+             control character nor one of AppKit's U+F700 to U+F8FF"
             }
             Self::ShiftedKey => {
                 "Shift goes with a letter from a to z, a function key, or a named key but Enter \
@@ -638,18 +659,16 @@ pub const fn assert_bar(bar: &'static [Menu]) -> CheckedBar {
 /// while that menu is in the bar. A separator holds nothing; every other
 /// item has a title and an id no earlier item has; its shortcut, if any,
 /// holds [`Modifiers::PRIMARY`], so the host can offer every chord the bar
-/// owns to its menus first; a shortcut's character is printable, not a
-/// letter from `A` to `Z`, and none of AppKit's private-use key characters
-/// (U+F700 to U+F8FF, which [`NamedKey`] names), and a function key is F1
-/// to F20;
-/// Shift goes only with a
-/// letter from `a` to `z`, a function key or a named key but Enter and
-/// Backspace; no item takes a
-/// [`RESERVED_CHORDS`] one; no two items, the built-in ones of the menus
-/// present included, share a shortcut; at most [`CommandIndex::MAX`] items
-/// are gated and as many checkable. The error is the first menu or item, in
-/// the bar's order, that breaks a rule, with the first rule it breaks in
-/// this order.
+/// owns to its menus first; a shortcut's character is not a control
+/// character, not a letter from `A` to `Z`, and none of AppKit's
+/// private-use key characters (U+F700 to U+F8FF, which [`NamedKey`] names),
+/// and a function key is F1 to F20; Shift goes only with a letter from `a`
+/// to `z`, a function key or a named key but Enter and Backspace; no item
+/// takes a [`RESERVED_CHORDS`] one; no two items, the built-in ones of the
+/// menus present included, share a shortcut; at most [`CommandIndex::MAX`]
+/// items are gated and as many checkable. The error is the first menu or
+/// item, in the bar's order, that breaks a rule, with the first rule it
+/// breaks in this order.
 ///
 /// It is a `const fn`, so a bar declared as a constant can be checked as
 /// the program builds:
@@ -981,7 +1000,7 @@ mod tests {
                     .checkable(),
                 Item::SEPARATOR,
                 Item::new("Flatten All", FLATTEN)
-                    .function(5, PRIMARY)
+                    .function(6, PRIMARY)
                     .gated()
                     .checkable(),
             ],
@@ -1280,7 +1299,7 @@ mod tests {
     }
 
     #[test]
-    fn a_shortcut_holds_primary_and_a_printable_lower_case_key() {
+    fn a_shortcut_holds_primary_and_a_lower_case_key() {
         let one = |item: Item| -> Vec<Menu> { vec![Menu::app(Box::leak(Box::new([item])))] };
         let item = Item::new("Refresh", SETTINGS);
         refused(
@@ -1340,12 +1359,14 @@ mod tests {
             Some(0),
             MenuRule::BadKey,
         );
-        refused(
-            &one(item.function(21, PRIMARY)),
-            0,
-            Some(0),
-            MenuRule::BadKey,
-        );
+        for past in [21, 22, u8::MAX] {
+            refused(
+                &one(item.function(past, PRIMARY)),
+                0,
+                Some(0),
+                MenuRule::BadKey,
+            );
+        }
         // Shift only where AppKit can tell it apart.
         let shifted = PRIMARY | Modifiers::SHIFT;
         for bad in [
@@ -1432,34 +1453,38 @@ mod tests {
             Some(0),
             MenuRule::SameChord,
         );
-        // Function keys: the same key twice is one chord; F5 and '5' are two.
-        let f5: &'static [Item] = const {
+        // Function keys: the same key twice is one chord; F6 and '6' are
+        // two, and so are F6 and F7.
+        let f6: &'static [Item] = const {
             &[
-                Item::new("Refresh", CommandId(10)).function(5, PRIMARY),
-                Item::new("Reload", CommandId(11)).function(5, PRIMARY),
+                Item::new("Refresh", CommandId(10)).function(6, PRIMARY),
+                Item::new("Reload", CommandId(11)).function(6, PRIMARY),
             ]
         };
         refused(
-            &[Menu::app(&[]), Menu::new("View", f5)],
+            &[Menu::app(&[]), Menu::new("View", f6)],
             1,
             Some(1),
             MenuRule::SameChord,
         );
-        let five: &'static [Item] = const {
+        let six: &'static [Item] = const {
             &[
-                Item::new("Refresh", CommandId(10)).function(5, PRIMARY),
-                Item::new("Fifth", CommandId(11)).key('5', PRIMARY),
+                Item::new("Refresh", CommandId(10)).function(6, PRIMARY),
+                Item::new("Sixth", CommandId(11)).key('6', PRIMARY),
+                Item::new("Reload", CommandId(12)).function(7, PRIMARY),
             ]
         };
-        assert!(check_bar(&[Menu::app(&[]), Menu::new("View", five)]).is_ok());
-        // The control: Shift makes another chord.
-        let shifted: &'static [Item] = const {
+        assert!(check_bar(&[Menu::app(&[]), Menu::new("View", six)]).is_ok());
+        // The controls: Shift, Option and Control each make another chord.
+        let held: &'static [Item] = const {
             &[
                 Item::new("Buy", CommandId(10)).key('b', PRIMARY),
                 Item::new("Sell", CommandId(11)).key('b', PRIMARY.with(Modifiers::SHIFT)),
+                Item::new("Bid", CommandId(12)).key('b', PRIMARY.with(Modifiers::ALT)),
+                Item::new("Ask", CommandId(13)).key('b', PRIMARY.with(Modifiers::META)),
             ]
         };
-        assert!(check_bar(&[Menu::app(&[]), Menu::new("Trade", shifted)]).is_ok());
+        assert!(check_bar(&[Menu::app(&[]), Menu::new("Trade", held)]).is_ok());
     }
 
     /// Every built-in item's chord, by its menu.
@@ -1610,11 +1635,61 @@ mod tests {
 
     #[test]
     fn the_platform_s_chords_are_reserved() {
-        for &chord in RESERVED_CHORDS {
-            let items: &'static [Item] = Box::leak(Box::new([
-                Item::new("Mine", CommandId(10)).with_shortcut(chord)
-            ]));
-            refused(&[Menu::app(items)], 0, Some(0), MenuRule::Reserved);
+        let item = Item::new("Mine", CommandId(10));
+        let one = |item: Item| -> Vec<Menu> { vec![Menu::app(Box::leak(Box::new([item])))] };
+        let (shift, alt, control) = (
+            PRIMARY.with(Modifiers::SHIFT),
+            PRIMARY.with(Modifiers::ALT),
+            PRIMARY.with(Modifiers::META),
+        );
+        // Each as an app would write it.
+        let platform = [
+            item.key('.', PRIMARY),
+            item.key('f', control),
+            item.key(' ', control),
+            item.key(' ', PRIMARY),
+            item.key(' ', alt),
+            item.key('q', control),
+            item.key('q', shift),
+            item.key('q', shift.with(Modifiers::ALT)),
+            item.key('`', PRIMARY),
+            item.key('`', alt),
+            // VoiceOver, and the accessibility shortcuts.
+            item.function(5, PRIMARY),
+            item.function(5, alt),
+            // The Dock.
+            item.key('d', alt),
+            // The screenshots: Shift-Cmd-3, 4 and 5 and Control-Shift-Cmd-3
+            // and 4 on a US layout.
+            item.key('#', PRIMARY),
+            item.key('$', PRIMARY),
+            item.key('%', PRIMARY),
+            item.key('#', control),
+            item.key('$', control),
+            item.key('?', PRIMARY),
+        ];
+        for mine in platform {
+            refused(&one(mine), 0, Some(0), MenuRule::Reserved);
+        }
+        // Exactly these.
+        let chords: Vec<Shortcut> = platform
+            .iter()
+            .map(|item| item.shortcut.expect("a chord"))
+            .collect();
+        assert_eq!(RESERVED_CHORDS, chords.as_slice());
+        // The controls: their neighbours are the app's.
+        for free in [
+            item.key('f', PRIMARY),
+            item.key('d', PRIMARY),
+            item.key('3', PRIMARY),
+            item.key('$', alt),
+            item.key('%', control),
+            item.key('q', alt),
+            item.function(5, shift),
+            item.function(6, PRIMARY),
+            item.function(6, alt),
+        ] {
+            assert!(check_bar(&one(free)).is_ok(), "{free:?}");
         }
     }
 
