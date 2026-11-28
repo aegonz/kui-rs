@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use kui_core::cells::Changes;
 use kui_core::inbox::{Inbox, Never};
-use kui_tokio::{Scope, Sender, outbox};
+use kui_tokio::{Cancel, Scope, Sender, Serve, outbox};
 use kui_types::FramePath;
 
 /// One kui-tokio future, polled once.
@@ -74,7 +74,25 @@ const FUTURES: &[(&str, Poll)] = &[
         let scope = Scope::new(handle);
         poll_once(scope.close(Duration::ZERO));
     }),
+    ("Server::serve", |handle| {
+        let changes = Changes::new(8, || {});
+        let (_call, _replies, server) = kui_tokio::call::<u32, u32, ()>(&changes);
+        poll_once(server.serve(a_cancel(handle), Serve::default(), |n| async move { Ok(n) }));
+    }),
 ];
+
+/// A scope's `Cancel`, from a task it spawned.
+fn a_cancel(handle: &tokio::runtime::Handle) -> Cancel {
+    let mut scope = Scope::new(handle);
+    let (cancel_tx, cancel_rx) = std::sync::mpsc::channel();
+    scope
+        .spawn(move |cancel| {
+            let _ = cancel_tx.send(cancel);
+            async {}
+        })
+        .expect("an open scope");
+    cancel_rx.recv().expect("the task's cancel")
+}
 
 /// Poll each future on a thread marked `path` (or none), and report each
 /// one's panic message.

@@ -1,7 +1,9 @@
 //! B3 (k-design R1, R8): a steady frame with no send and no result
 //! allocates nothing and frees nothing on the UI thread, with a live scope
 //! and its tasks parked on a queue, a newest slot and an inbox; and the UI's
-//! sends, once payloads have their working size, allocate and free nothing.
+//! sends, once payloads have their working size, allocate and free nothing;
+//! nor do 1,000 calls of plain data, their starts and the frames that apply
+//! their pooled replies (K1r).
 //! Counted by `kui-counters`' allocator for the measuring thread (other
 //! threads do not reach its counts), allocations and frees both.
 //!
@@ -18,7 +20,7 @@ use kui_core::inbox::{Inbox, Never};
 use kui_core::phase::{Config, Untracked};
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_tokio::outbox::{self, Rejected};
-use kui_tokio::{Scope, Sender};
+use kui_tokio::{Call, Remote, Scope, Sender, Serve};
 
 #[global_allocator]
 static ALLOC: Counting = Counting::untagged();
@@ -223,4 +225,87 @@ fn control_a_send_by_value_frees_the_payload_it_displaces() {
     let item = "d".repeat(8);
     let (allocs, frees) = counted(|| lap(&mut tx, item));
     assert_eq!((allocs, frees), (0, 1), "the displaced spare's free");
+}
+
+kui_core::state! {
+    /// A quote a call fetches: plain data each way.
+    struct Quote {
+        price: Local<Remote<u64, ()>>,
+        call: Untracked<Call<u64, u64, ()>>,
+        scope: Untracked<Scope>,
+    }
+}
+
+/// The reply path, pooled (k-design §6 B3, R3): after warm-up, 1,000 calls
+/// of plain data, each started in place (`start_with`, a wake of the parked
+/// server) and answered through the one-reply inbox, allocate and free
+/// nothing on the UI thread, the frames that apply the replies included.
+#[test]
+fn a_thousand_calls_after_warm_up_allocate_and_free_nothing() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("a runtime");
+    let mut harness = Harness::with_config(Env::PANEL, Config::default(), ());
+    let st = harness.edit(|lease| {
+        let (call, replies, server) = kui_tokio::call(lease.changes());
+        let mut scope = Scope::new(runtime.handle());
+        scope
+            .spawn(move |cancel| {
+                server.serve(cancel, Serve::default(), |n: u64| async move { Ok(n * 2) })
+            })
+            .expect("an open scope");
+        let st = lease.insert_state(|cx| Quote {
+            price: cx.local(Remote::Idle),
+            call: Untracked::new(call),
+            scope: Untracked::new(scope),
+        });
+        lease.own_inbox(replies, st, |s: &mut Quote, marks, reply| {
+            reply.apply(&mut s.price, marks);
+        });
+        st
+    });
+    let settled = |harness: &mut Harness, n: u64| {
+        let lease = harness.core_mut().lease();
+        lease
+            .state(st)
+            .expect("the state")
+            .price
+            .get(&lease)
+            .value()
+            == Some(&(n * 2))
+    };
+    // One call: its start and the steps until its reply is applied.
+    let call = |harness: &mut Harness, n: u64| {
+        let before = Snapshot::now();
+        harness.edit(|lease| {
+            lease.update(st, |s, marks| {
+                s.call
+                    .get_mut()
+                    .start_with(&mut s.price, marks, |req| *req = n)
+                    .expect("the server is up");
+            });
+        });
+        let mut counts = Snapshot::now().since(before);
+        let until = std::time::Instant::now() + Duration::from_secs(2);
+        while !settled(harness, n) {
+            assert!(std::time::Instant::now() < until, "call {n} never settled");
+            counts.add(harness.step().allocs);
+            std::thread::yield_now();
+        }
+        counts
+    };
+    for n in 1..=64 {
+        call(&mut harness, n);
+    }
+    let mut total = Snapshot::default();
+    for n in 65..65 + 1_000 {
+        total.add(call(&mut harness, n));
+    }
+    assert_eq!(
+        (total.allocs(), total.deallocs()),
+        (0, 0),
+        "1,000 calls allocated or freed on the UI thread"
+    );
 }
