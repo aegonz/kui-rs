@@ -4,20 +4,28 @@
 //! test harness (`harness = false`): `main` is the process's main thread.
 //! It makes the shared application but never runs it and opens no window.
 //! It checks, through `MenuBar`'s public API and AppKit's:
+//! - how AppKit matches a key, which the host's spelling rests on: a
+//!   character key by the character it types with Shift, Shift left out
+//!   (`z` with the Shift mask takes Cmd-Z, not Shift-Cmd-Z), and the
+//!   Delete key by `NSDeleteCharacter`, not `NSBackspaceCharacter`;
 //! - every item's title, action, key equivalent and modifiers, tag and
 //!   target, in the bar's order; the Window and Services menus are the
 //!   application's; window tabbing is off;
-//! - key-downs reach their actions as AppKit's menus send them: Cmd-Z
-//!   `undo:`, Shift-Cmd-Z `redo:` and not `undo:`, Cmd-C `copy:`, each of
-//!   the app's chords (a character, a named key, a function key)
-//!   `kuiCommand:` from its item, with its tag, and Cmd-Q the quit
-//!   callback; an unbound chord is left to the window;
+//! - key-downs, with the characters the window server gives them, reach
+//!   their actions as AppKit's menus send them: Cmd-Z `undo:`, Shift-Cmd-Z
+//!   `redo:` and not `undo:`, Cmd-C `copy:`, each of the app's chords (a
+//!   character, named keys, a function key) `kuiCommand:` from its item,
+//!   with its tag, Return and Delete with Shift too, and Cmd-Q the quit
+//!   callback; an unbound chord is left to the window, and so is a
+//!   function key's chord with Shift added;
 //! - an item its receiver refuses, or that no responder answers, is
 //!   greyed, and the menu still takes its chord and runs nothing: the
 //!   chord never reaches the window as a key;
 //! - dropping the bar leaves the application no main menu, clears Quit's
-//!   target and drops the quit requests, and a bar built again is the
-//!   application's, its Window and Services menus too.
+//!   target and drops the quit requests; AppKit keeps the last Window menu
+//!   and its first Services menu, and a bar built again is the
+//!   application's, its Window menu too, and reuses that Services menu,
+//!   taking it from another menu's item that still holds it.
 
 #[cfg(target_os = "macos")]
 fn main() {
@@ -37,7 +45,7 @@ mod mac {
 
     use kui_host::app::menu::{MenuBar, command, tag};
     use kui_host::app::quit::QuitRequests;
-    use kui_types::{CommandId, Item, Menu, Modifiers, NamedKey, check_bar};
+    use kui_types::{CheckedBar, CommandId, Item, Menu, Modifiers, NamedKey, assert_bar};
     use objc2_06::rc::{Retained, autoreleasepool};
     use objc2_06::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
     use objc2_06::{ClassType, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
@@ -52,10 +60,11 @@ mod mac {
     const EXPORT: CommandId = CommandId(7);
     const SEND: CommandId = CommandId(8);
     const GRID: CommandId = CommandId(9);
+    const REMOVE: CommandId = CommandId(10);
 
     /// An app's bar: an item in the app menu, a File menu before Edit, and
-    /// a View menu between Edit and Window.
-    const BAR: &[Menu] = &[
+    /// a View menu between Edit and Window. The anchor: it keeps the rules.
+    const BAR: CheckedBar = assert_bar(&[
         Menu::app(&[Item::new("Settings…", SETTINGS).key(',', PRIMARY)]),
         Menu::new(
             "File",
@@ -63,6 +72,7 @@ mod mac {
                 Item::new("Export", EXPORT).key('e', PRIMARY.with(Modifiers::SHIFT)),
                 Item::SEPARATOR,
                 Item::new("Send", SEND).named(NamedKey::Enter, PRIMARY),
+                Item::new("Remove", REMOVE).named(NamedKey::Backspace, PRIMARY),
             ],
         ),
         Menu::Edit,
@@ -73,7 +83,7 @@ mod mac {
                 .checkable()],
         ),
         Menu::Window,
-    ];
+    ]);
 
     thread_local! {
         /// The actions the receiver ran: each one's selector and its
@@ -142,10 +152,8 @@ mod mac {
     pub(super) fn run() {
         let mtm = MainThreadMarker::new().expect("the test's main is the main thread");
         let app = NSApplication::sharedApplication(mtm);
-        assert!(
-            check_bar(BAR).is_ok(),
-            "the anchor: the bar keeps the rules"
-        );
+        autoreleasepool(|_| appkit_reads_shift_from_the_character(mtm, &app));
+        println!("test menu_bar::appkit_reads_shift_from_the_character ... ok");
         let calls = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&calls);
         let quit = QuitRequests::install(move || {
@@ -154,7 +162,7 @@ mod mac {
         .expect("installed on the main thread");
         // The control for tabbing: on before the bar.
         NSWindow::setAllowsAutomaticWindowTabbing(true, mtm);
-        let bar = MenuBar::install(BAR, quit);
+        let bar = MenuBar::install(&BAR, quit);
         let main = app.mainMenu().expect("the bar is the main menu");
 
         autoreleasepool(|_| the_bar_is_built_in_order(&app, &main));
@@ -176,12 +184,13 @@ mod mac {
         println!("test menu_bar::items_with_no_responder_are_greyed ... ok");
 
         let quit_item = item(&submenu(&main, 0), 10);
+        let first_services = app.servicesMenu().expect("the bar's Services menu");
         drop(main);
         drop(bar);
-        dropping_the_bar_clears_the_menus(&app, &quit_item);
+        dropping_the_bar_clears_the_menus(mtm, &app, &quit_item, &first_services);
         assert_eq!(Arc::strong_count(&calls), 1, "the callback was dropped");
         println!("test menu_bar::dropping_the_bar_clears_the_menus ... ok");
-        println!("test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out");
+        println!("test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out");
     }
 
     /// The `at`th item of `menu`.
@@ -271,6 +280,7 @@ mod mac {
                 format!("Export | kuiCommand: | cmd+\"E\" | {}", tag(EXPORT)),
                 "---".to_owned(),
                 format!("Send | kuiCommand: | cmd+\"\\r\" | {}", tag(SEND)),
+                format!("Remove | kuiCommand: | cmd+\"\\u{{7f}}\" | {}", tag(REMOVE)),
             ],
             &[
                 "Undo | undo: | cmd+\"z\" | 0".to_owned(),
@@ -326,16 +336,20 @@ mod mac {
         assert!(answers, "the target takes the quit action");
     }
 
-    /// A key-down typing `characters` with `flags`, as AppKit makes one, a
-    /// second after the last.
-    fn key(characters: &str, flags: Flags, code: u16) -> Retained<NSEvent> {
-        let characters = NSString::from_str(characters);
+    /// A key-down with `flags` that types `characters`, and `shifted` with
+    /// Shift applied, as the window server makes one on a US layout
+    /// (Shift-Cmd-Z types `z`, and `Z` with Shift), a second after the
+    /// last. AppKit does not take a key it made itself from a
+    /// `CGEventCreateKeyboardEvent` here, with no window, so the test makes
+    /// its keys with the characters those carry.
+    fn key(characters: &str, shifted: &str, flags: Flags, code: u16) -> Retained<NSEvent> {
+        let (characters, shifted) = (NSString::from_str(characters), NSString::from_str(shifted));
         let time = TIME.get() + 1.0;
         TIME.set(time);
         // SAFETY: NSEvent's class method, with its signature: the event's
         // type, a point, its modifiers, a time, a window number, an unused
-        // context (nil), its characters with and without the modifiers
-        // (the same here), whether it repeats and its key code.
+        // context (nil), its characters with and without the modifiers,
+        // whether it repeats and its key code.
         let event: Option<Retained<NSEvent>> = unsafe {
             msg_send![
                 NSEvent::class(),
@@ -346,7 +360,7 @@ mod mac {
                 windowNumber: 0_isize,
                 context: None::<&AnyObject>,
                 characters: &*characters,
-                charactersIgnoringModifiers: &*characters,
+                charactersIgnoringModifiers: &*shifted,
                 isARepeat: false,
                 keyCode: code
             ]
@@ -354,43 +368,127 @@ mod mac {
         event.expect("a key event")
     }
 
-    /// Each chord reaches its own action, once; one no item holds reaches
-    /// none; an item its receiver refuses leaves its chord to the window.
+    /// Each chord reaches its own action, once, typed as the window server
+    /// types it: Enter and Backspace leave Shift out, a function key keeps
+    /// it. One no item holds reaches none; an item its receiver refuses is
+    /// taken and runs nothing.
     fn chords_reach_their_actions(main: &NSMenu, calls: &AtomicUsize) {
         let cmd = Flags::Command;
+        let shift = cmd | Flags::Shift;
+        let f5 = cmd | Flags::Option | Flags::Function;
         let chords = [
-            ("z", cmd, 6, ("undo:", 0)),
-            ("Z", cmd | Flags::Shift, 6, ("redo:", 0)),
-            ("c", cmd, 8, ("copy:", 0)),
-            (",", cmd, 43, ("kuiCommand:", tag(SETTINGS))),
-            ("E", cmd | Flags::Shift, 14, ("kuiCommand:", tag(EXPORT))),
-            ("\r", cmd, 36, ("kuiCommand:", tag(SEND))),
-            (
-                "\u{F708}",
-                cmd | Flags::Option | Flags::Function,
-                96,
-                ("kuiCommand:", tag(GRID)),
-            ),
+            ("z", "z", cmd, 6, ("undo:", 0)),
+            ("z", "Z", shift, 6, ("redo:", 0)),
+            ("c", "c", cmd, 8, ("copy:", 0)),
+            (",", ",", cmd, 43, ("kuiCommand:", tag(SETTINGS))),
+            ("e", "E", shift, 14, ("kuiCommand:", tag(EXPORT))),
+            ("\r", "\r", cmd, 36, ("kuiCommand:", tag(SEND))),
+            // Shift left out: Cmd-Return takes Shift-Cmd-Return too.
+            ("\r", "\r", shift, 36, ("kuiCommand:", tag(SEND))),
+            ("\u{7F}", "\u{7F}", cmd, 51, ("kuiCommand:", tag(REMOVE))),
+            ("\u{7F}", "\u{7F}", shift, 51, ("kuiCommand:", tag(REMOVE))),
+            ("\u{F708}", "\u{F708}", f5, 96, ("kuiCommand:", tag(GRID))),
         ];
-        for (characters, flags, code, action) in chords {
-            let taken = main.performKeyEquivalent(&key(characters, flags, code));
-            assert!(taken, "{characters:?} is taken");
-            assert_eq!(ran(), [action], "{characters:?}");
+        for (characters, shifted, flags, code, action) in chords {
+            let taken = main.performKeyEquivalent(&key(characters, shifted, flags, code));
+            let typed = format!("{}{shifted:?}", modifiers(flags));
+            assert!(taken, "{typed} is taken");
+            assert_eq!(ran(), [action], "{typed}");
         }
-        assert!(!main.performKeyEquivalent(&key("k", cmd, 40)), "unbound");
+        let unbound = [
+            ("k", "k", cmd, 40),
+            // Export is Shift-Cmd-E alone.
+            ("e", "e", cmd, 14),
+            // A function key keeps Shift: Show Grid is not Shift's.
+            ("\u{F708}", "\u{F708}", f5 | Flags::Shift, 96),
+        ];
+        for (characters, shifted, flags, code) in unbound {
+            let taken = main.performKeyEquivalent(&key(characters, shifted, flags, code));
+            assert!(!taken, "{}{shifted:?} is unbound", modifiers(flags));
+        }
         assert!(ran().is_empty(), "the control: nothing ran");
         // A greyed item still takes its chord: it never reaches the window.
         VALID.set(false);
         for (characters, code) in [("c", 8), (",", 43)] {
-            let taken = main.performKeyEquivalent(&key(characters, cmd, code));
+            let taken = main.performKeyEquivalent(&key(characters, characters, cmd, code));
             assert!(taken, "{characters:?}: a refused item takes its chord");
         }
         assert!(ran().is_empty(), "a refused item runs nothing");
         VALID.set(true);
         assert_eq!(calls.load(Ordering::Relaxed), 0);
-        assert!(main.performKeyEquivalent(&key("q", cmd, 12)), "Quit");
+        assert!(main.performKeyEquivalent(&key("q", "q", cmd, 12)), "Quit");
         assert_eq!(calls.load(Ordering::Relaxed), 1, "Cmd-Q calls back once");
         assert!(ran().is_empty(), "Quit goes to its target only");
+    }
+
+    /// Whether a main menu of one item, `equivalent` with `mask`, takes
+    /// `event`.
+    fn one_item_takes(
+        mtm: MainThreadMarker,
+        app: &NSApplication,
+        equivalent: &str,
+        mask: Flags,
+        event: &NSEvent,
+    ) -> bool {
+        // SAFETY: AppKit's initializer: a title, an action taking a sender
+        // (with no target the item is greyed and still takes its chord)
+        // and a key equivalent, all non-nil.
+        let item = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                mtm.alloc(),
+                &NSString::from_str("Probe"),
+                Some(sel!(probe:)),
+                &NSString::from_str(equivalent),
+            )
+        };
+        item.setKeyEquivalentModifierMask(mask);
+        let (main, menu, opener) = (NSMenu::new(mtm), NSMenu::new(mtm), NSMenuItem::new(mtm));
+        menu.addItem(&item);
+        opener.setSubmenu(Some(&menu));
+        main.addItem(&opener);
+        app.setMainMenu(Some(&main));
+        let taken = main.performKeyEquivalent(event);
+        app.setMainMenu(None);
+        taken
+    }
+
+    /// The matching the host's spelling rests on (`key_equivalent`):
+    /// AppKit matches a character key by the character the key types with
+    /// Shift and leaves Shift out, and the Delete key types
+    /// `NSDeleteCharacter`, which an item spelled `NSBackspaceCharacter`
+    /// does not take.
+    fn appkit_reads_shift_from_the_character(mtm: MainThreadMarker, app: &NSApplication) {
+        let (cmd, shift) = (Flags::Command, Flags::Command | Flags::Shift);
+        let takes = |equivalent, mask, event: Retained<NSEvent>| {
+            one_item_takes(mtm, app, equivalent, mask, &event)
+        };
+        let cmd_z = || key("z", "z", cmd, 6);
+        let shift_cmd_z = || key("z", "Z", shift, 6);
+        assert!(takes("z", cmd, cmd_z()), "the control");
+        assert!(takes("Z", cmd, shift_cmd_z()), "Shift-Cmd-Z types Z");
+        assert!(!takes("Z", cmd, cmd_z()), "and Cmd-Z does not");
+        assert!(
+            !takes("z", shift, shift_cmd_z()),
+            "z with Shift is not Shift-Cmd-Z"
+        );
+        assert!(
+            takes("z", shift, cmd_z()),
+            "but Cmd-Z: its Shift is left out"
+        );
+        let shift_cmd_1 = || key("1", "!", shift, 18);
+        assert!(takes("!", cmd, shift_cmd_1()), "Shift-Cmd-1 types !");
+        assert!(
+            !takes("1", shift, shift_cmd_1()),
+            "1 with Shift never fires"
+        );
+        let delete = || key("\u{7F}", "\u{7F}", cmd, 51);
+        assert!(
+            takes("\u{7F}", cmd, delete()),
+            "Delete types NSDeleteCharacter"
+        );
+        assert!(!takes("\u{8}", cmd, delete()), "not NSBackspaceCharacter");
+        let enter = key("\u{3}", "\u{3}", cmd, 76);
+        assert!(!takes("\r", cmd, enter), "the keypad's Enter is not Return");
     }
 
     /// With no responder for its action, an item is greyed, and its chord
@@ -404,30 +502,61 @@ mod mac {
         assert!(!item(&app_menu, 2).isEnabled(), "Settings…, with none");
         assert!(item(&app_menu, 0).isEnabled(), "the control: About");
         assert!(item(&app_menu, 10).isEnabled(), "Quit, on its target");
-        let copy = key("c", Flags::Command, 8);
+        let copy = key("c", "c", Flags::Command, 8);
         assert!(main.performKeyEquivalent(&copy), "Cmd-C is still taken");
         assert!(ran().is_empty(), "and runs nothing");
     }
 
     /// Dropped, the bar leaves no main menu, its Quit sends nothing, and
-    /// its quit requests are gone; a bar built again is the application's,
-    /// its Window and Services menus too (AppKit keeps the last ones it was
-    /// given until then).
-    fn dropping_the_bar_clears_the_menus(app: &NSApplication, quit_item: &NSMenuItem) {
+    /// its quit requests are gone; AppKit keeps the last Window menu and
+    /// its first Services menu. A bar built again is the application's, its
+    /// Window menu too, and reuses that Services menu, even while another
+    /// menu's item still holds it (as winit's menu would).
+    fn dropping_the_bar_clears_the_menus(
+        mtm: MainThreadMarker,
+        app: &NSApplication,
+        quit_item: &NSMenuItem,
+        first_services: &NSMenu,
+    ) {
         assert!(app.mainMenu().is_none(), "no main menu");
         assert!(quit_item.target().is_none() && quit_item.action().is_none());
-        let old_window = app.windowsMenu();
-        let quit = QuitRequests::install(|| {}).expect("the bar's requests are gone");
-        let again = MenuBar::install(BAR, quit);
-        let main = app.mainMenu().expect("built again");
         let same = |a: Option<Retained<NSMenu>>, b: &NSMenu| {
             a.is_some_and(|a| std::ptr::eq(Retained::as_ptr(&a), b))
         };
+        let old_window = app.windowsMenu();
+        assert!(old_window.is_some(), "AppKit keeps the last Window menu");
+        assert!(
+            same(app.servicesMenu(), first_services),
+            "and the first Services menu"
+        );
+        // Another main menu whose app menu holds the Services menu.
+        let (other, other_app, holder) = (NSMenu::new(mtm), NSMenu::new(mtm), NSMenuItem::new(mtm));
+        holder.setSubmenu(Some(first_services));
+        other_app.addItem(&holder);
+        let opener = NSMenuItem::new(mtm);
+        opener.setSubmenu(Some(&other_app));
+        other.addItem(&opener);
+        app.setMainMenu(Some(&other));
+        let quit = QuitRequests::install(|| {}).expect("the bar's requests are gone");
+        let again = MenuBar::install(&BAR, quit);
+        assert!(
+            holder.submenu().is_none(),
+            "taken from the other menu's item"
+        );
+        let main = app.mainMenu().expect("built again");
         let window = submenu(&main, 4);
         assert!(same(app.windowsMenu(), &window), "the new Window menu");
         assert!(!same(old_window, &window), "the control: not the old one");
         let services = item(&submenu(&main, 0), 4).submenu().expect("a submenu");
-        assert!(same(app.servicesMenu(), &services), "the new Services menu");
+        assert!(
+            same(app.servicesMenu(), &services),
+            "the application's Services menu"
+        );
+        assert!(
+            std::ptr::eq(Retained::as_ptr(&services), first_services),
+            "the first one, reused"
+        );
+        drop((other, other_app, holder, opener));
         drop((main, window, services));
         drop(again);
         assert!(app.mainMenu().is_none());

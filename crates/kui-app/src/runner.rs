@@ -114,7 +114,7 @@ use kui_host::window::{
 use kui_render::{
     DeviceOptions, DeviceShared, NoAdapter, RetainedTarget, UploadRoute, WindowConfig,
 };
-use kui_types::{Color, ImeSnapshot, Menu, MenuError, Size, check_bar};
+use kui_types::{CheckedBar, Color, ImeSnapshot, Menu, MenuError, Size};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalSize};
 use winit::event::{StartCause, WindowEvent};
@@ -171,8 +171,12 @@ pub struct WindowOptions {
     /// background is its ambient `Bg` slot, which `kui::App` binds.
     pub clear_slot: Option<u16>,
     /// The menu bar, the process's: [`DEFAULT_MENU_BAR`] by default. A
-    /// bar that breaks a rule of [`check_bar`] fails [`run`]
-    /// ([`RunError::Menu`]).
+    /// bar that breaks a rule of [`check_bar`](kui_types::check_bar) fails [`run`]
+    /// ([`RunError::Menu`]). Until the text view answers Edit's actions
+    /// and `kuiCommand:`, an Edit menu's items and the app's own items are
+    /// greyed and still take their chords: a field never gets Cmd-A, Cmd-C,
+    /// Cmd-V, Cmd-X or Cmd-Z as keys, and an app's item runs nothing (see
+    /// [`DEFAULT_MENU_BAR`]).
     pub menu_bar: &'static [Menu],
 }
 
@@ -451,7 +455,7 @@ where
     R: FnOnce(&mut SetupCx<'_>) -> B + 'static,
 {
     let attributes = window_attributes(&options)?;
-    check_bar(options.menu_bar).map_err(RunError::Menu)?;
+    let bar = CheckedBar::new(options.menu_bar).map_err(RunError::Menu)?;
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: if cfg!(target_os = "macos") {
             wgpu::Backends::METAL
@@ -491,6 +495,10 @@ where
             "the mapped upload route on a GPU that is not integrated: the route is measured on unified memory only"
         );
     }
+    #[cfg_attr(
+        not(target_os = "macos"),
+        expect(unused_mut, reason = "set only on macOS")
+    )]
     let mut builder = EventLoop::<Notice>::with_user_event();
     // kui-host's menu bar is the process's only menu (`App::resumed`).
     #[cfg(target_os = "macos")]
@@ -502,6 +510,7 @@ where
         proxy: event_loop.create_proxy(),
         attributes,
         options,
+        bar,
         make: Some(Box::new(
             move |viewport, wake: &Arc<WakeSlot>, config, appearance, drawing| {
                 CoreWindow::new_with_appearance(
@@ -599,6 +608,8 @@ struct App {
     /// The window's attributes, from `options` ([`window_attributes`]).
     attributes: WindowAttributes,
     options: WindowOptions,
+    /// `options.menu_bar`, checked before anything opens.
+    bar: CheckedBar,
     /// Taken when the window opens.
     make: Option<MakeCore>,
     instance: wgpu::Instance,
@@ -1419,7 +1430,7 @@ impl ApplicationHandler<Notice> for App {
             // An event loop that has exited ignores it.
             let _ = proxy.send_event(Notice::Quit);
         });
-        self.menu = quit.map(|quit| MenuBar::install(self.options.menu_bar, quit));
+        self.menu = quit.map(|quit| MenuBar::install(&self.bar, quit));
         if self.menu.is_none() && cfg!(target_os = "macos") {
             tracing::warn!(
                 "quit requests not installed (another set is live): no menu bar, and a logout \
@@ -1567,7 +1578,7 @@ mod tests {
 
     use kui_host::event::WindowEventRx;
     use kui_host::input::{EventTimestamp, Key, KeyboardEvent, Modifiers, NamedKey, PhysicalKey};
-    use kui_types::TextCommand;
+    use kui_types::{TextCommand, check_bar};
 
     use super::*;
 
@@ -2063,7 +2074,7 @@ mod tests {
         );
     }
 
-    /// A4: a bar that breaks a rule fails the run with the rule, before any
+    /// A bar that breaks a rule fails the run with the rule, before any
     /// device, event loop or window, as limits that cannot hold do; the
     /// limits are checked first.
     #[test]

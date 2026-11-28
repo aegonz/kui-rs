@@ -1,8 +1,9 @@
 //! The menu bar, built from the bar an app declares.
 //!
 //! [`MenuBar::install`] builds the native menus once, on the main thread,
-//! from a bar [`kui_types::check_bar`] accepts, and makes them the
-//! application's: its main menu, its Window menu and its Services menu.
+//! from a [`CheckedBar`], one [`kui_types::check_bar`] accepts, and makes
+//! them the application's: its main menu, its Window menu and its Services
+//! menu.
 //! The runner turns winit's own menu off, so this is the only one.
 //! - **The app menu:** About, the app's own items, Services, Hide (Cmd-H),
 //!   Hide Others (Option-Cmd-H), Show All and Quit (Cmd-Q).
@@ -12,20 +13,23 @@
 //!   Front; AppKit adds the window list.
 //! - **The app's menus,** where the bar lists them.
 //!
-//! The built-in items hold exactly the chords [`Menu::built_in_chords`]
+//! The built-in items hold exactly the chords
+//! [`Menu::built_in_chords`](kui_types::Menu::built_in_chords)
 //! lists, the ones the bar's rules keep free.
 //!
 //! **Where an item's action goes.** Every item but Quit has no target, so
 //! AppKit sends its action along the responder chain: the key window's
-//! first responder and its window, the main window's, then the
-//! application and its delegate. So a key panel's field editor takes Cut,
+//! first responder, the window and its delegate, the same for the main
+//! window, then the application and its delegate. So a key panel's field
+//! editor takes Cut,
 //! Copy and Paste. An app's item sends `kuiCommand:` with its [`tag`]. An
 //! item no responder answers, or whose responder refuses it
 //! (`validateMenuItem:`), is greyed, and the menu still takes its chord and
 //! sends nothing: the chord never reaches the window as a key
 //! (`tests/menu_bar.rs`, `chords_reach_their_actions`). Quit sends
-//! `kuiQuit:` to the [`QuitRequests`]' target, which the bar owns: no item
-//! sends AppKit's `terminate:`.
+//! `kuiQuit:` to the [`QuitRequests`]' target, the process's, which
+//! outlives every bar (the bar owns the requests): no item sends AppKit's
+//! `terminate:`.
 //!
 //! **The app's name,** in About, Hide and Quit, is the bundle's
 //! `CFBundleDisplayName`, else its `CFBundleName`, else the process's name.
@@ -35,7 +39,7 @@
 //! **Cost.** Building it allocates (about 30 items and their strings), once
 //! at start; dropping it releases them. Nothing per frame.
 
-use kui_types::{CommandId, Menu, Modifiers, NamedKey, Shortcut, ShortcutKey};
+use kui_types::{CheckedBar, CommandId, Modifiers, NamedKey, Shortcut, ShortcutKey};
 
 use super::quit::QuitRequests;
 
@@ -68,15 +72,13 @@ impl std::fmt::Debug for MenuBar {
 }
 
 impl MenuBar {
-    /// Build `bar`, which must keep [`kui_types::check_bar`]'s rules, and
-    /// make it the application's menus, its Quit sending to `quit`'s
-    /// target. One bar at a time: the menus are the process's. Requests
-    /// exist only on the main thread, so this runs there.
-    pub fn install(bar: &[Menu], quit: QuitRequests) -> Self {
-        debug_assert!(kui_types::check_bar(bar).is_ok(), "the bar breaks a rule");
+    /// Build `bar` and make it the application's menus, its Quit sending
+    /// to `quit`'s target. One bar at a time: the menus are the process's.
+    /// Requests exist only on the main thread, so this runs there.
+    pub fn install(bar: &CheckedBar, quit: QuitRequests) -> Self {
         Self {
             #[cfg(target_os = "macos")]
-            _menus: mac::Built::new(bar, &quit),
+            _menus: mac::Built::new(bar.menus(), &quit),
             quit,
         }
     }
@@ -99,12 +101,17 @@ pub const fn command(tag: isize) -> Option<CommandId> {
 /// The key equivalent and modifiers AppKit spells `shortcut` with; `None`
 /// for a key this host does not know.
 ///
-/// AppKit ignores Shift in the modifiers of a character key and reads it
-/// from the character's case, so a letter held with Shift is spelled in
-/// upper case, without Shift: `tests/menu_bar.rs` presses Redo's
-/// Shift-Cmd-Z, which AppKit does not take when it is spelled `z` with the
-/// Shift mask.
-/// [`kui_types::check_bar`] refuses Shift with the other character keys.
+/// AppKit matches a character key's equivalent against the character the
+/// key types with Shift, as the layout has it (Shift-Cmd-Z types `Z`,
+/// Shift-Cmd-1 `!` on a US layout), and leaves Shift out of the match; it
+/// keeps Shift only for a key it marks as a function key (an arrow,
+/// Forward Delete, Home, End, Page Up and Down, F1 to F20). So a letter
+/// held with Shift is spelled in upper case, without Shift, and
+/// [`kui_types::check_bar`] refuses Shift with the other character keys,
+/// Enter and Backspace: `tests/menu_bar.rs`,
+/// `appkit_reads_shift_from_the_character`, shows `z` with the Shift mask
+/// taking Cmd-Z and not Shift-Cmd-Z, and `chords_reach_their_actions` a
+/// bar's Cmd-Return taking Shift-Cmd-Return.
 pub fn key_equivalent(shortcut: Shortcut) -> Option<(char, Modifiers)> {
     let Shortcut { key, modifiers } = shortcut;
     match key {
@@ -121,10 +128,13 @@ fn key_char(key: ShortcutKey) -> Option<char> {
     /// AppKit's `NSF1FunctionKey`; F2 to F35 follow it.
     const F1: u32 = 0xF704;
     let named = |key| match key {
+        // The Return key's; the keypad's Enter types U+0003, another key.
         NamedKey::Enter => Some('\r'),
-        // `NSBackspaceCharacter`: AppKit matches the Delete key's
-        // `NSDeleteCharacter` to it, and shows the key's symbol.
-        NamedKey::Backspace => Some('\u{8}'),
+        // `NSDeleteCharacter`, what the Delete key types: AppKit does not
+        // match it to `NSBackspaceCharacter` (U+0008), so an item spelled
+        // that takes no key (`tests/menu_bar.rs`,
+        // `appkit_reads_shift_from_the_character`).
+        NamedKey::Backspace => Some('\u{7F}'),
         NamedKey::Delete => Some('\u{F728}'),
         NamedKey::ArrowUp => Some('\u{F700}'),
         NamedKey::ArrowDown => Some('\u{F701}'),
@@ -192,7 +202,9 @@ mod mac {
             let (mut quit, mut services) = (None, None);
             for menu in bar {
                 let (title, submenu) = match *menu {
-                    Menu::App(items) => {
+                    // Only the first: `check_bar` allows one, and a second
+                    // would find the Services menu in the first.
+                    Menu::App(items) if quit.is_none() => {
                         let built = app_menu(mtm, &app, &name, items, (target, action));
                         quit = Some(built.quit);
                         services = Some(built.services);
@@ -226,7 +238,8 @@ mod mac {
     impl Drop for Built {
         fn drop(&mut self) {
             if let Some(quit) = &self.quit {
-                // SAFETY: an item with no action sends nothing.
+                // SAFETY: nil is always a valid target and action: the item
+                // then sends nothing, and keeps no pointer to clear later.
                 unsafe {
                     quit.setTarget(None);
                     quit.setAction(None);
@@ -266,8 +279,12 @@ mod mac {
     ) -> Retained<NSMenuItem> {
         let spelled = shortcut.and_then(key_equivalent);
         let key = spelled.map_or_else(String::new, |(c, _)| String::from(c));
-        // SAFETY: AppKit's initializer. With no target, AppKit sends the
-        // action to a responder that implements it, or greys the item.
+        // SAFETY: AppKit's initializer, with a fresh allocation and non-nil
+        // title and key strings. Every action passed here is an action
+        // method taking the sender and returning nothing: AppKit's own, and
+        // `kuiCommand:` and `kuiQuit:`, which this crate's receivers
+        // implement so. With no target, AppKit sends the action to a
+        // responder that implements it, or greys the item.
         let item = unsafe {
             NSMenuItem::initWithTitle_action_keyEquivalent(
                 mtm.alloc(),
@@ -280,6 +297,27 @@ mod mac {
             item.setKeyEquivalentModifierMask(modifier_mask(modifiers));
         }
         item
+    }
+
+    /// Take `submenu` from the item of the main menu's menus that holds
+    /// it, if one does.
+    fn detach(app: &NSApplication, submenu: &NSMenu) {
+        let Some(main) = app.mainMenu() else {
+            return;
+        };
+        for at in 0..main.numberOfItems() {
+            let Some(menu) = main.itemAtIndex(at).and_then(|item| item.submenu()) else {
+                continue;
+            };
+            // -1 when it is not there; `itemAtIndex:` raises out of range.
+            let found = menu.indexOfItemWithSubmenu(Some(submenu));
+            if found >= 0
+                && let Some(holder) = menu.itemAtIndex(found)
+            {
+                holder.setSubmenu(None);
+                return;
+            }
+        }
     }
 
     /// A menu titled `title`. AppKit finds the Edit and Window menus by
@@ -320,9 +358,7 @@ mod mac {
         items: &[Item],
         quit: (&AnyObject, Sel),
     ) -> AppMenu {
-        let [hide, hide_others, quit_chord] = Menu::app(&[]).built_in_chords() else {
-            unreachable!("the app menu's built-in chords are Hide, Hide Others and Quit")
-        };
+        let [hide, hide_others, quit_chord] = Menu::APP_CHORDS;
         let menu = titled(mtm, name);
         let about = format!("About {name}");
         menu.addItem(&item(
@@ -336,23 +372,26 @@ mod mac {
             add_own(mtm, &menu, items);
             menu.addItem(&NSMenuItem::separatorItem(mtm));
         }
-        // AppKit keeps the Services menu it was first given (an earlier
-        // bar's drop freed it).
+        // AppKit keeps the Services menu it was first given. A menu that is
+        // one item's submenu cannot be another's (AppKit raises), so it is
+        // taken from the main menu's item that may still hold it: winit's
+        // menu, or a bar not dropped. A dropped bar's drop freed it.
         let services = app
             .servicesMenu()
             .unwrap_or_else(|| titled(mtm, "Services"));
+        detach(app, &services);
         let opener = item(mtm, "Services", None, None);
         opener.setSubmenu(Some(&services));
         menu.addItem(&opener);
         app.setServicesMenu(Some(&services));
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         let hide_title = format!("Hide {name}");
-        menu.addItem(&item(mtm, &hide_title, Some(sel!(hide:)), Some(*hide)));
+        menu.addItem(&item(mtm, &hide_title, Some(sel!(hide:)), Some(hide)));
         menu.addItem(&item(
             mtm,
             "Hide Others",
             Some(sel!(hideOtherApplications:)),
-            Some(*hide_others),
+            Some(hide_others),
         ));
         menu.addItem(&item(
             mtm,
@@ -363,7 +402,7 @@ mod mac {
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         let quit_title = format!("Quit {name}");
         let (target, action) = quit;
-        let quit_item = item(mtm, &quit_title, Some(action), Some(*quit_chord));
+        let quit_item = item(mtm, &quit_title, Some(action), Some(quit_chord));
         // SAFETY: the target implements the action and is never released;
         // the item keeps it unretained.
         unsafe { quit_item.setTarget(Some(target)) };
@@ -377,39 +416,35 @@ mod mac {
 
     /// The Edit menu.
     fn edit_menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
-        let [undo, redo, cut, copy, paste, select_all] = Menu::Edit.built_in_chords() else {
-            unreachable!("Edit's built-in chords are its six items'")
-        };
+        let [undo, redo, cut, copy, paste, select_all] = Menu::EDIT_CHORDS;
         let menu = titled(mtm, "Edit");
-        menu.addItem(&item(mtm, "Undo", Some(sel!(undo:)), Some(*undo)));
-        menu.addItem(&item(mtm, "Redo", Some(sel!(redo:)), Some(*redo)));
+        menu.addItem(&item(mtm, "Undo", Some(sel!(undo:)), Some(undo)));
+        menu.addItem(&item(mtm, "Redo", Some(sel!(redo:)), Some(redo)));
         menu.addItem(&NSMenuItem::separatorItem(mtm));
-        menu.addItem(&item(mtm, "Cut", Some(sel!(cut:)), Some(*cut)));
-        menu.addItem(&item(mtm, "Copy", Some(sel!(copy:)), Some(*copy)));
-        menu.addItem(&item(mtm, "Paste", Some(sel!(paste:)), Some(*paste)));
+        menu.addItem(&item(mtm, "Cut", Some(sel!(cut:)), Some(cut)));
+        menu.addItem(&item(mtm, "Copy", Some(sel!(copy:)), Some(copy)));
+        menu.addItem(&item(mtm, "Paste", Some(sel!(paste:)), Some(paste)));
         menu.addItem(&item(
             mtm,
             "Select All",
             Some(sel!(selectAll:)),
-            Some(*select_all),
+            Some(select_all),
         ));
         menu
     }
 
     /// The Window menu.
     fn window_menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
-        let [minimize, close] = Menu::Window.built_in_chords() else {
-            unreachable!("Window's built-in chords are Minimize's and Close's")
-        };
+        let [minimize, close] = Menu::WINDOW_CHORDS;
         let menu = titled(mtm, "Window");
         menu.addItem(&item(
             mtm,
             "Minimize",
             Some(sel!(performMiniaturize:)),
-            Some(*minimize),
+            Some(minimize),
         ));
         menu.addItem(&item(mtm, "Zoom", Some(sel!(performZoom:)), None));
-        menu.addItem(&item(mtm, "Close", Some(sel!(performClose:)), Some(*close)));
+        menu.addItem(&item(mtm, "Close", Some(sel!(performClose:)), Some(close)));
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         menu.addItem(&item(
             mtm,
@@ -465,7 +500,7 @@ mod tests {
         assert_eq!(spelled(ShortcutKey::Function(21)), None, "past F20");
         for (key, code) in [
             (NamedKey::Enter, 0x0D),
-            (NamedKey::Backspace, 0x08),
+            (NamedKey::Backspace, 0x7F),
             (NamedKey::Delete, 0xF728),
             (NamedKey::ArrowUp, 0xF700),
             (NamedKey::ArrowDown, 0xF701),
