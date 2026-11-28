@@ -398,10 +398,11 @@ impl TextStyle {
     ///
     /// Sets `shaping(TextShaping::Numeric)` and
     /// `overflow(TextOverflow::Visible)`: a figure cut short reads as
-    /// another, smaller figure, so one wider than its box draws past it
-    /// whole. Add `max_lines(1)` for the numeric table
-    /// ([`TextShaping::Numeric`]); a later `.single_line()` or
-    /// `.overflow(TextOverflow::Ellipsis)` cuts it like any label.
+    /// another, smaller figure. Add `max_lines(1)`: it keeps the figure on
+    /// one line, so one wider than its box draws past it whole (with the
+    /// default `max_lines(0)` it wraps at its box), and it gives the
+    /// numeric table ([`TextShaping::Numeric`]). A later `.single_line()`
+    /// or `.overflow(TextOverflow::Ellipsis)` cuts it like any label.
     /// `shaping(TextShaping::Numeric)` alone keeps the overflow it had.
     #[inline]
     pub fn numeric(mut self) -> Self {

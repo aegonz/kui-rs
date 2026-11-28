@@ -87,6 +87,7 @@ struct Rig {
     phases: Phases,
     delta: FrameDelta,
     st: StateId<Model>,
+    style: StyleId,
 }
 
 /// What one frame cost: shapes and allocations.
@@ -105,6 +106,10 @@ impl Cost {
 
 impl Rig {
     fn new(style: &TextStyle, shown: &str, width: f32) -> Self {
+        Self::at_scale(style, shown, width, 2.0)
+    }
+
+    fn at_scale(style: &TextStyle, shown: &str, width: f32, scale: f32) -> Self {
         let mut declared = DeclaredStyles::new();
         let style = declared.declare(style);
         let config = Config {
@@ -115,7 +120,7 @@ impl Rig {
         .with_text(TextConfig::new(library(), declared));
         let mut unrooted = Phases::unrooted(config, || {}, |_| {});
         // 320 by 60 points: room for every width the tests give.
-        unrooted.set_viewport(640, 120, 2.0);
+        unrooted.set_viewport((320.0 * scale) as u32, (60.0 * scale) as u32, scale);
         let (st, themes) = {
             let mut lease = unrooted.lease();
             let themes = THEME.install(&mut lease);
@@ -130,7 +135,20 @@ impl Rig {
             phases,
             delta: FrameDelta::with_capacity(CAP),
             st,
+            style,
         }
+    }
+
+    /// The first frame, once the style's numeric table has landed, so the
+    /// label draws from it from the start.
+    fn land_numeric(&mut self) {
+        let style = self.style;
+        let engine = self.phases.text_mut().expect("a text engine");
+        while engine.numeric(style).is_none() {
+            engine.drain_numeric();
+            std::thread::yield_now();
+        }
+        self.step(true, |_| {});
     }
 
     fn shapes(&self) -> u64 {
@@ -358,33 +376,53 @@ fn a_label_that_overflows_shapes_its_cut_once_and_reuses_it() {
     }
 }
 
-/// A numeric label is never cut: a figure wider than its box draws whole,
-/// as it does where it fits. The controls: the figure is wider than the
-/// box (asked to cut, with `.single_line()`, it draws fewer glyphs), and
-/// the box took the narrow width.
+/// A numeric label is never cut: a figure wider than its box draws whole
+/// from the numeric table, as it does where it fits, at a scale whose
+/// digit pitch the table snaps (1) and one it does not (2), and a new
+/// figure there shapes and allocates nothing. The controls: the table
+/// landed, the box took the narrow width, and the figure is wider than
+/// the box (asked to cut, with `.single_line()`, it draws fewer glyphs).
 #[test]
 fn a_numeric_label_draws_its_whole_figure() {
-    const FIGURE: &str = "1,234,567.89";
+    // Its digits are the first figure's, so the second needs no new glyph.
+    const FIGURES: [&str; 2] = ["1,234,567.89", "9,876,543.21"];
     let numeric = label_style().numeric();
     assert_eq!(numeric.shape.overflow, TextOverflow::Visible);
-    let mut narrow = Rig::new(&numeric, FIGURE, WIDE);
-    let mut wide = Rig::new(&numeric, FIGURE, WIDE);
-    let mut cut = Rig::new(&numeric.single_line(), FIGURE, WIDE);
-    for rig in [&mut narrow, &mut wide, &mut cut] {
-        rig.step(true, |_| {});
+    for scale in [1.0, 2.0] {
+        let mut narrow = Rig::at_scale(&numeric, FIGURES[0], WIDE, scale);
+        let mut wide = Rig::at_scale(&numeric, FIGURES[0], WIDE, scale);
+        let mut cut = Rig::at_scale(&numeric.single_line(), FIGURES[0], WIDE, scale);
+        for rig in [&mut narrow, &mut wide, &mut cut] {
+            rig.land_numeric();
+        }
+        narrow.resize(CUTS[0]);
+        cut.resize(CUTS[0]);
+        for (k, figure) in FIGURES.into_iter().enumerate() {
+            if k > 0 {
+                assert_eq!(
+                    narrow.show(figure),
+                    Cost::NONE,
+                    "a new figure past a narrow box at {scale}: from the table"
+                );
+                assert_eq!(wide.show(figure), Cost::NONE, "control: the table landed");
+                cut.show(figure);
+            }
+            let whole = wide.glyphs();
+            assert!(!whole.is_empty(), "anchor at {scale}: the figure draws");
+            assert_eq!(
+                narrow.glyphs(),
+                whole,
+                "the whole {figure} past a narrow box at {scale}"
+            );
+            let short = cut.glyphs();
+            assert!(
+                short.len() < whole.len(),
+                "asked to cut at {scale}, {figure} draws {} of {} glyphs",
+                short.len(),
+                whole.len()
+            );
+        }
     }
-    narrow.resize(CUTS[0]);
-    cut.resize(CUTS[0]);
-    let whole = wide.glyphs();
-    assert!(!whole.is_empty(), "anchor: the figure draws");
-    assert_eq!(narrow.glyphs(), whole, "the whole figure past a narrow box");
-    let short = cut.glyphs();
-    assert!(
-        short.len() < whole.len(),
-        "asked to cut, the figure draws {} of {} glyphs",
-        short.len(),
-        whole.len()
-    );
 }
 
 /// A button whose insets are off every test scale's device grid, with no
