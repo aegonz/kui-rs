@@ -62,6 +62,8 @@ pub struct App {
     theme: Theme,
     title: String,
     size: Size,
+    min_size: Option<Size>,
+    max_size: Option<Size>,
     resizable: bool,
     fonts: Option<Arc<FontLibrary>>,
     styles: Vec<TextStyle>,
@@ -71,12 +73,14 @@ pub struct App {
 
 impl App {
     /// A window on `theme`: its background, clear colour, palette and
-    /// text. Its title, size and resizability start as
+    /// text. Its title, size, size limits and resizability start as
     /// [`WindowOptions::default`]'s.
     pub fn new(theme: Theme) -> Self {
         let WindowOptions {
             title,
             size,
+            min_size,
+            max_size,
             resizable,
             config,
             ..
@@ -85,6 +89,8 @@ impl App {
             theme,
             title,
             size,
+            min_size,
+            max_size,
             resizable,
             fonts: None,
             styles: Vec::new(),
@@ -102,6 +108,22 @@ impl App {
     /// The window's content size, in points.
     pub fn size(mut self, width: f32, height: f32) -> Self {
         self.size = Size::new(width, height);
+        self
+    }
+
+    /// The smallest content size the user can resize the window to, in
+    /// points ([`WindowOptions::min_size`]). The window opens at its size
+    /// raised to it.
+    pub const fn min_size(mut self, width: f32, height: f32) -> Self {
+        self.min_size = Some(Size::new(width, height));
+        self
+    }
+
+    /// The largest content size the user can resize the window to, in
+    /// points ([`WindowOptions::max_size`]). The window opens at its size
+    /// lowered to it.
+    pub const fn max_size(mut self, width: f32, height: f32) -> Self {
+        self.max_size = Some(Size::new(width, height));
         self
     }
 
@@ -167,6 +189,8 @@ impl App {
         WindowOptions {
             title: self.title.clone(),
             size: self.size,
+            min_size: self.min_size,
+            max_size: self.max_size,
             resizable: self.resizable,
             config: self.config.clone().with_text(text),
             capacity: RendererCapacity::default(),
@@ -331,6 +355,33 @@ mod tests {
             (defaults.title, defaults.size, defaults.resizable),
             (window.title, window.size, window.resizable),
             "a window's defaults when the app sets none"
+        );
+        assert_eq!(
+            (defaults.min_size, defaults.max_size),
+            (window.min_size, window.max_size),
+            "no size limits when the app sets none"
+        );
+    }
+
+    /// A1: the app's size limits reach the window's options as given (the
+    /// runner clamps the size into them).
+    #[test]
+    fn the_size_limits_reach_the_options() {
+        let options = App::new(THEME)
+            .fonts(no_fonts())
+            .min_size(480.0, 320.0)
+            .max_size(1600.0, 1200.0)
+            .options();
+        assert_eq!(options.min_size, Some(Size::new(480.0, 320.0)));
+        assert_eq!(options.max_size, Some(Size::new(1600.0, 1200.0)));
+        let floor = App::new(THEME)
+            .fonts(no_fonts())
+            .min_size(480.0, 320.0)
+            .options();
+        assert_eq!(
+            (floor.min_size, floor.max_size),
+            (Some(Size::new(480.0, 320.0)), None),
+            "control: a minimum alone sets no maximum"
         );
     }
 
