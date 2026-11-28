@@ -117,8 +117,20 @@ use crate::window::{CoreWindow, SetupCx, Viewport, renderer_config};
 pub struct WindowOptions {
     /// The window's title.
     pub title: String,
-    /// The content's size, in points.
+    /// The content's size, in points. The window opens at it clamped into
+    /// `min_size` and `max_size`.
     pub size: Size,
+    /// The smallest content size the user can resize the window to, in
+    /// points, or `None` for AppKit's own. A side may be `0.0`; one that is
+    /// negative, infinite or NaN fails [`run`] ([`RunError::SizeLimits`]).
+    /// AppKit keeps it in points, so a move to a display of another scale
+    /// keeps it.
+    pub min_size: Option<Size>,
+    /// The largest content size the user can resize the window to, in
+    /// points, or `None` for no limit. An infinite side leaves that axis
+    /// unbounded; one that is negative or NaN, or below `min_size`'s, fails
+    /// [`run`] ([`RunError::SizeLimits`]). Kept in points, as `min_size`.
+    pub max_size: Option<Size>,
     /// Whether the user can resize the window (off by default). A
     /// `CoreWindow`'s retained target follows each resize (F-170).
     pub resizable: bool,
@@ -149,26 +161,14 @@ impl Default for WindowOptions {
         Self {
             title: "kui".to_owned(),
             size: Size::new(800.0, 600.0),
+            min_size: None,
+            max_size: None,
             resizable: false,
             config: Config::default(),
             capacity: RendererCapacity::default(),
             background: Color::rgb(0, 0, 0),
             clear_slot: None,
         }
-    }
-}
-
-impl WindowOptions {
-    /// winit's attributes for the window: hidden until its loop starts.
-    fn attributes(&self) -> WindowAttributes {
-        Window::default_attributes()
-            .with_title(self.title.clone())
-            .with_visible(false)
-            .with_resizable(self.resizable)
-            .with_inner_size(LogicalSize::new(
-                f64::from(self.size.width),
-                f64::from(self.size.height),
-            ))
     }
 }
 
@@ -291,6 +291,17 @@ pub enum RunError {
     Open(OpenError),
     /// The window's UI thread panicked, and the window closed.
     Died,
+    /// The options' size limits cannot hold
+    /// ([`WindowOptions::min_size`], [`WindowOptions::max_size`]): a side
+    /// is negative or NaN, the minimum's is infinite, or the minimum is
+    /// above the maximum on an axis. `run` checks them before it makes a
+    /// device or a window.
+    SizeLimits {
+        /// The options' minimum.
+        min: Option<Size>,
+        /// The options' maximum.
+        max: Option<Size>,
+    },
 }
 
 impl std::fmt::Display for RunError {
@@ -300,6 +311,10 @@ impl std::fmt::Display for RunError {
             Self::EventLoop(error) => write!(f, "the event loop failed: {error}"),
             Self::Open(error) => write!(f, "the window did not open: {error}"),
             Self::Died => f.write_str("the window's UI thread panicked"),
+            Self::SizeLimits { min, max } => write!(
+                f,
+                "the window's size limits cannot hold: minimum {min:?}, maximum {max:?}"
+            ),
         }
     }
 }
@@ -310,7 +325,7 @@ impl std::error::Error for RunError {
             Self::NoAdapter(error) => Some(error),
             Self::EventLoop(error) => Some(&**error),
             Self::Open(error) => Some(error),
-            Self::Died => None,
+            Self::Died | Self::SizeLimits { .. } => None,
         }
     }
 }
@@ -363,13 +378,14 @@ impl std::error::Error for OpenError {
 ///
 /// # Errors
 ///
-/// No GPU device, no event loop, a window that could not be opened, or a
-/// UI thread that panicked ([`RunError`]).
+/// Size limits that cannot hold, no GPU device, no event loop, a window
+/// that could not be opened, or a UI thread that panicked ([`RunError`]).
 pub fn run<B, R>(options: WindowOptions, root: R) -> Result<(), RunError>
 where
     B: Body,
     R: FnOnce(&mut SetupCx<'_>) -> B + 'static,
 {
+    let attributes = window_attributes(&options)?;
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: if cfg!(target_os = "macos") {
             wgpu::Backends::METAL
@@ -414,6 +430,7 @@ where
         .map_err(|error| RunError::EventLoop(Box::new(error)))?;
     let mut app = App {
         proxy: event_loop.create_proxy(),
+        attributes,
         options,
         make: Some(Box::new(
             move |viewport, wake: &Arc<WakeSlot>, config, appearance, drawing| {
@@ -472,6 +489,8 @@ type MakeCore =
 
 struct App {
     proxy: EventLoopProxy<Notice>,
+    /// The window's attributes, from `options` ([`window_attributes`]).
+    attributes: WindowAttributes,
     options: WindowOptions,
     /// Taken when the window opens.
     make: Option<MakeCore>,
@@ -731,6 +750,57 @@ impl TextHost for MainText {
     }
 }
 
+/// The window's attributes for `options`: hidden until its loop starts,
+/// its title and resizability, and its content size clamped into its
+/// limits, all in points. winit hands AppKit points as they are (a
+/// logical size converts at no scale), and AppKit keeps the limits in
+/// points through a scale change.
+///
+/// # Errors
+///
+/// [`RunError::SizeLimits`] when the limits cannot hold.
+fn window_attributes(options: &WindowOptions) -> Result<WindowAttributes, RunError> {
+    let WindowOptions {
+        size,
+        min_size: min,
+        max_size: max,
+        ..
+    } = *options;
+    // A side below zero, or NaN, is no size; an infinite minimum no window
+    // can meet.
+    let refused = |side: f32| side.is_nan() || side < 0.0;
+    let bad_min =
+        min.is_some_and(|min| refused(min.width) || refused(min.height) || !min.is_finite());
+    let bad_max = max.is_some_and(|max| refused(max.width) || refused(max.height));
+    let crossed = matches!((min, max), (Some(min), Some(max))
+        if min.width > max.width || min.height > max.height);
+    if bad_min || bad_max || crossed {
+        return Err(RunError::SizeLimits { min, max });
+    }
+    let size = max.map_or(size, |max| size.min(max));
+    let size = min.map_or(size, |min| size.max(min));
+    let attributes = Window::default_attributes()
+        .with_title(options.title.clone())
+        .with_visible(false)
+        .with_resizable(options.resizable)
+        .with_inner_size(points(size));
+    let attributes = match min {
+        Some(min) => attributes.with_min_inner_size(points(min)),
+        None => attributes,
+    };
+    Ok(match max {
+        Some(max) => attributes.with_max_inner_size(points(max)),
+        None => attributes,
+    })
+}
+
+/// `size` in points, for winit. An infinite side becomes `f32::MAX`,
+/// winit's own value for no maximum.
+fn points(size: Size) -> LogicalSize<f64> {
+    let bounded = |side: f32| f64::from(if side.is_finite() { side } else { f32::MAX });
+    LogicalSize::new(bounded(size.width), bounded(size.height))
+}
+
 /// The viewport of a content `size` in device pixels at `scale`.
 fn viewport(size: PhysicalSize<u32>, scale: f64) -> Viewport {
     Viewport {
@@ -825,7 +895,7 @@ impl App {
         let options = &self.options;
         let window = Arc::new(
             event_loop
-                .create_window(options.attributes())
+                .create_window(self.attributes.clone())
                 .map_err(|error| OpenError::Window(Box::new(error)))?,
         );
         let scale = window.scale_factor();
@@ -1421,6 +1491,11 @@ mod tests {
         let event_loop = RunError::EventLoop(Box::new(io()));
         assert_eq!(source(&event_loop), Some("no thread".to_owned()));
         assert!(source(&RunError::Died).is_none(), "a panic has no source");
+        let limits = RunError::SizeLimits {
+            min: Some(Size::new(10.0, 10.0)),
+            max: None,
+        };
+        assert!(source(&limits).is_none(), "the options' own fault");
         let not_vsynced = kui_host::graphics::SurfaceError::NotVsynced(None);
         let surface_cause = not_vsynced.to_string();
         for (open, cause) in [
@@ -1706,6 +1781,161 @@ mod tests {
             Err(mpsc::TryRecvError::Empty),
             "the window was not dropped on the UI thread"
         );
+    }
+
+    /// The options with size `size` and limits `min` and `max`.
+    fn limited(size: Size, min: Option<Size>, max: Option<Size>) -> WindowOptions {
+        WindowOptions {
+            size,
+            min_size: min,
+            max_size: max,
+            ..WindowOptions::default()
+        }
+    }
+
+    /// The content size winit is given for `options`, in points.
+    fn opening_size(options: &WindowOptions) -> Option<winit::dpi::Size> {
+        window_attributes(options)
+            .expect("limits that hold")
+            .inner_size
+    }
+
+    /// A logical size of `width` by `height` points, as winit holds one.
+    fn logical(width: f64, height: f64) -> winit::dpi::Size {
+        winit::dpi::Size::Logical(LogicalSize::new(width, height))
+    }
+
+    /// A1: the window opens at its size clamped into its limits, axis by
+    /// axis; a size inside them, or with none, opens as it is.
+    #[test]
+    fn the_size_opens_clamped_into_its_limits() {
+        let (min, max) = (Size::new(400.0, 300.0), Size::new(1200.0, 900.0));
+        let at = |size| opening_size(&limited(size, Some(min), Some(max)));
+        assert_eq!(
+            at(Size::new(100.0, 50.0)),
+            Some(logical(400.0, 300.0)),
+            "raised"
+        );
+        assert_eq!(
+            at(Size::new(2000.0, 1000.0)),
+            Some(logical(1200.0, 900.0)),
+            "lowered"
+        );
+        assert_eq!(
+            at(Size::new(100.0, 1000.0)),
+            Some(logical(400.0, 900.0)),
+            "each axis on its own"
+        );
+        // The control: a size inside the limits, and one with none, open
+        // as they are.
+        assert_eq!(at(Size::new(640.0, 480.0)), Some(logical(640.0, 480.0)));
+        let free = limited(Size::new(100.0, 50.0), None, None);
+        assert_eq!(opening_size(&free), Some(logical(100.0, 50.0)));
+        let floor = limited(Size::new(100.0, 50.0), Some(min), None);
+        assert_eq!(
+            opening_size(&floor),
+            Some(logical(400.0, 300.0)),
+            "a minimum alone"
+        );
+        let ceiling = limited(Size::new(2000.0, 50.0), None, Some(max));
+        assert_eq!(
+            opening_size(&ceiling),
+            Some(logical(1200.0, 50.0)),
+            "a maximum alone"
+        );
+    }
+
+    /// A1: the limits reach winit in points with the rest of the window's
+    /// attributes, so the scale a display gives them is no scale at all:
+    /// AppKit keeps them in points through a scale change. A side without
+    /// a bound is `f32::MAX`, winit's own value for no maximum.
+    #[test]
+    fn the_limits_reach_winit_in_points_with_the_window_s_attributes() {
+        let options = WindowOptions {
+            title: "limits".to_owned(),
+            resizable: true,
+            ..limited(
+                Size::new(800.0, 600.0),
+                Some(Size::new(480.0, 320.0)),
+                Some(Size::new(f32::INFINITY, 1000.0)),
+            )
+        };
+        let attributes = window_attributes(&options).expect("limits that hold");
+        assert_eq!(attributes.min_inner_size, Some(logical(480.0, 320.0)));
+        assert_eq!(
+            attributes.max_inner_size,
+            Some(logical(f64::from(f32::MAX), 1000.0)),
+            "an infinite side is unbounded"
+        );
+        assert_eq!(attributes.title, "limits");
+        assert!(attributes.resizable);
+        assert!(!attributes.visible, "hidden until the loop starts");
+        for limit in [attributes.min_inner_size, attributes.max_inner_size] {
+            let limit = limit.expect("a limit");
+            assert_eq!(
+                limit.to_logical::<f64>(1.0),
+                limit.to_logical::<f64>(2.0),
+                "the same points at any scale"
+            );
+        }
+        // The control: a size in device pixels would move with the scale.
+        let pixels = winit::dpi::Size::Physical(PhysicalSize::new(960, 640));
+        assert_ne!(pixels.to_logical::<f64>(1.0), pixels.to_logical::<f64>(2.0));
+        let none = window_attributes(&WindowOptions::default()).expect("no limits");
+        assert_eq!(
+            (none.min_inner_size, none.max_inner_size),
+            (None, None),
+            "no limits by default"
+        );
+    }
+
+    /// A1: limits that cannot hold fail the run with both limits, before
+    /// any device or window; equal limits, a zero minimum and an infinite
+    /// maximum hold.
+    #[test]
+    fn limits_that_cannot_hold_fail_the_run() {
+        let size = Size::new(800.0, 600.0);
+        let refused = [
+            (Some(Size::new(500.0, 100.0)), Some(Size::new(400.0, 900.0))),
+            (Some(Size::new(100.0, 500.0)), Some(Size::new(900.0, 400.0))),
+            (Some(Size::new(f32::NAN, 100.0)), None),
+            (None, Some(Size::new(400.0, f32::NAN))),
+            (Some(Size::new(-1.0, 100.0)), None),
+            (None, Some(Size::new(400.0, -1.0))),
+            (Some(Size::new(f32::INFINITY, 100.0)), None),
+        ];
+        for (min, max) in refused {
+            let error = window_attributes(&limited(size, min, max)).err();
+            assert!(
+                matches!(
+                    error,
+                    Some(RunError::SizeLimits { min: m, max: x })
+                        if format!("{:?}", (m, x)) == format!("{:?}", (min, max))
+                ),
+                "{min:?} {max:?}: {error:?}"
+            );
+        }
+        // `run` checks them first: it makes no device, no event loop (which
+        // a test thread could not make) and no window.
+        struct Nothing;
+        impl Body for Nothing {}
+        let (min, max) = refused[0];
+        let ran = run(limited(size, min, max), |_| Nothing);
+        assert!(matches!(ran, Err(RunError::SizeLimits { .. })), "{ran:?}");
+        // The control: limits that hold.
+        let held = [
+            (Some(size), Some(size)),
+            (Some(Size::ZERO), None),
+            (None, Some(Size::INFINITY)),
+            (
+                Some(Size::new(0.0, 600.0)),
+                Some(Size::new(f32::INFINITY, 600.0)),
+            ),
+        ];
+        for (min, max) in held {
+            let attributes = window_attributes(&limited(size, min, max));
+            assert!(attributes.is_ok(), "{min:?} {max:?}");
+        }
     }
 
     /// A resize reaches the loop in points, at the window's scale, and
