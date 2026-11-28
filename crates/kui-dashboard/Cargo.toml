@@ -16,13 +16,14 @@ workspace = true
 [dependencies]
 # The layout lanes the grid runs in, its state and its node kinds.
 kui-core.workspace = true
-# The view builder, the page `Scroll` and a tile's own scroll state.
+# The view builder, the page `Scroll`, a tile's own scroll state and its
+# chassis.
 kui-widgets.workspace = true
+# The tile frame's lift and clip rows, and its chassis's record reserve.
+kui-records.workspace = true
 
 [dev-dependencies]
 # The scrolling frame's allocation count (`tests/dashboard.rs`).
 kui-counters.workspace = true
-# The frame delta a test frame writes.
-kui-records.workspace = true
 # The neutral probe theme the page's scrollbar draws with.
 kui-widgets = { workspace = true, features = ["testing"] }

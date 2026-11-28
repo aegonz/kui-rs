@@ -17,6 +17,12 @@
 //!   driven by wheel and trackpad momentum (`Scroll`);
 //! - `Tab` / `Shift+Tab` focus traversal across Increment -> Symbol -> Note ->
 //!   Submit.
+//!
+//! [`desk`] is a second screen: a dashboard of three tile kinds that switch
+//! tiers as the window resizes (`cargo run -p kui-reference --example
+//! dashboard`).
+
+pub mod desk;
 
 use std::sync::{Arc, OnceLock};
 

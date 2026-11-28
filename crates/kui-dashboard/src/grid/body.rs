@@ -7,15 +7,17 @@ use kui_core::layout::{Constraints, Size};
 use kui_core::phase::{Body, BuildCx, MeasureCx, PlaceCx, Rd, StateId, lane};
 use kui_widgets::{Ui, WidgetProps};
 
-use super::{DashGrid, Geometry, Tile};
+use super::{DashGrid, Geometry};
+use crate::frame::TileFrame;
 use crate::spec::Breakpoints;
 use crate::state::{DashState, at};
-use crate::tile::{Rect, Tiles};
+use crate::tile::Rect;
+use crate::tiles::Tiles;
 
 /// The grid's body.
 ///
-/// - **Build** reads the tiles and names a node for each, keyed by its id,
-///   in draw order; it never reads its constraints, so a resize builds
+/// - **Build** reads the tiles and names a frame for each, keyed by its
+///   id, in draw order; it never reads its constraints, so a resize builds
 ///   nothing.
 /// - **Measure** works the geometry out from its constraints and the
 ///   scale, measures each tile tight to its box, and is as tall as the
@@ -55,7 +57,12 @@ impl<A: Tiles> Body for GridBody<A> {
         self.order.extend(members.iter().map(|member| member.slot));
         let mut ui = Ui::new(cx.kids(), grid.look);
         for member in members {
-            ui.key(member.id.get()).add(Tile);
+            ui.key(member.id.get()).add(TileFrame {
+                tiles: grid.tiles,
+                id: member.id,
+                kind: member.kind,
+                scroll: member.scroll,
+            });
         }
     }
 
@@ -107,14 +114,5 @@ impl<A: Tiles> Body for GridBody<A> {
                 state.model.get_mut().geometry = Some(geometry);
             });
         }
-    }
-}
-
-/// A tile's body: the grid sizes it to its cells.
-pub(crate) struct TileBody;
-
-impl Body for TileBody {
-    fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
-        cx.constraints().min
     }
 }

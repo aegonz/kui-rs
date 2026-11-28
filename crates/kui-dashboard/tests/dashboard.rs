@@ -20,7 +20,7 @@ use kui_core::visits::Visits;
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_dashboard::{
     Breakpoint, Breakpoints, DashError, DashState, Dashboard, DashboardBody, Geometry, GridBody,
-    GridSpec, Overflow, Rect, Sizing, TileId, TileKind, Tiles,
+    GridSpec, Overflow, Rect, Sizing, TileAt, TileId, TileKind, Tiles,
 };
 use kui_records::{DeltaCapacity, FrameDelta};
 use kui_widgets::probe::THEME;
@@ -54,6 +54,8 @@ impl Tiles for Desk {
             _ => None,
         }
     }
+
+    fn view(&self, _at: TileAt, _rd: &Rd<'_, lane::Build>, _ui: &mut Ui<'_>) {}
 }
 
 #[derive(PartialEq)]
@@ -180,9 +182,11 @@ impl Window {
         capacity: u16,
         root: impl FnOnce(Dashboard<Desk>, Themes, &mut Lease<'_>) -> B,
     ) -> Self {
+        // Room for a full state: each tile is a frame, its content and its
+        // three handles, and the frame's two rows.
         let config = Config {
-            nodes: 1_024,
-            rows: 256,
+            nodes: 2_048,
+            rows: 1_024,
             ..Config::default()
         };
         let mut unrooted = Phases::unrooted(config, || {}, |_| {});
@@ -306,8 +310,10 @@ fn tiles_sit_on_their_cells_in_whole_pixels() {
     }
 }
 
-/// An add builds the grid and mounts the new tile, and every other tile's
-/// entry answers its Measure. One that fills a hole leaves the page alone;
+/// An add builds the grid and mounts the new tile (its frame builds twice:
+/// at mount it has no tier, and its Measure asks for the Build that names
+/// its content and handles), and every other tile's entry answers its
+/// Measure. One that fills a hole leaves the page alone;
 /// one that adds rows measures the page's port too, whose run commits the
 /// grid again from its entry. A remove builds and measures the grid, and
 /// the others hit. A scrolling kind's own scroll state goes with its tile.
@@ -321,12 +327,14 @@ fn an_add_or_a_remove_builds_the_grid_once_and_hits_the_other_tiles() {
     // Rows 0-1 hold four cards and rows 2-3 three: the eighth fills the hole.
     assert_eq!(window.add(8, CARD), Ok(Rect::new(9, 2, 3, 2)));
     let step = window.frame();
-    // Build, Measure and Place: the grid and the new tile; the new tile's
-    // first Props; the grid places its 8 tiles.
-    assert_eq!(lanes(step), [2, 2, 2, 0, 1], "{step:?}");
+    // Build: the grid, the new frame twice, its content and 3 handles.
+    // Measure: the same nodes. Place: each once. The new frame paints its
+    // chassis, and the mount marks the Props of the 5 new nodes. The grid
+    // places its 8 tiles and the new frame its 4 children.
+    assert_eq!(lanes(step), [7, 7, 6, 1, 5], "{step:?}");
     assert_eq!(
         (step.layout_hits(), step.placements()),
-        (7, 8),
+        (7, 12),
         "the other tiles hit: {step:?}"
     );
     // A list below them: two more rows.
@@ -336,12 +344,18 @@ fn an_add_or_a_remove_builds_the_grid_once_and_hits_the_other_tiles() {
     let spans = [1, 2].map(|bp| DashState::rect_at(&lease, window.state, id(9), bp).map(|r| r.w));
     assert_eq!(spans, [Some(3), Some(1)]);
     let step = window.frame();
-    // And the page: the port's Measure, whose run hits the grid, its Place
-    // and Props, and the bar's Paint and Props.
-    assert_eq!(lanes(step), [2, 3, 3, 1, 3], "{step:?}");
+    // The new tile is 8 nodes, its content in a scroll (frame, port and
+    // bar): 10 Builds with the grid and the second frame Build, 10
+    // Measures with them, 9 Places, 4 Paints (the tile frame and its
+    // scroll's three segments), and each node's first Props. And the page:
+    // the port's Measure, whose run hits the grid, its Place and Props,
+    // and the bar's Paint and Props. The placements: 9 tiles, the frame's
+    // 4 children, the tile scroll's port, bar and content, and the page's
+    // grid.
+    assert_eq!(lanes(step), [10, 11, 10, 5, 10], "{step:?}");
     assert_eq!(
         (step.layout_hits(), step.placements()),
-        (9, 10),
+        (9, 17),
         "the other tiles and the grid hit: {step:?}"
     );
     let scroll = DashState::scroll_state(&window.phases.lease(), window.state, id(9))

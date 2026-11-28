@@ -11,7 +11,7 @@ use kui_widgets::{Scroll, ScrollState, Ui, Widget, WidgetProps};
 use crate::grid::DashGrid;
 use crate::kinds;
 use crate::state::DashState;
-use crate::tile::Tiles;
+use crate::tiles::Tiles;
 
 /// A dashboard: the tiles of `state`, laid out on its grid, in a page that
 /// scrolls vertically with `page`, under an overlay scrollbar (it takes no

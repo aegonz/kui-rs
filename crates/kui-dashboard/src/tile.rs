@@ -2,8 +2,6 @@
 
 use std::num::NonZeroU64;
 
-use kui_widgets::ScrollAxes;
-
 /// A tile's id: unique in its dashboard, chosen by the app, which keeps
 /// it across runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -26,8 +24,8 @@ impl TileId {
     }
 }
 
-/// What a tile shows, numbered by the app: its [`Tiles`] gives the kind's
-/// [`Sizing`].
+/// What a tile shows, numbered by the app: its [`crate::Tiles`] gives the kind's
+/// [`crate::Sizing`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TileKind(pub u32);
 
@@ -82,77 +80,6 @@ impl Rect {
     }
 }
 
-/// How a tile's content fits its box.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Overflow {
-    /// The content is laid out within the box and fits it.
-    #[default]
-    Fit,
-    /// The content is laid out within the box, and what still overflows
-    /// is cut at its edge.
-    Clip,
-    /// The content scrolls along these axes, with a scroll state of its
-    /// own, which the dashboard keeps for the tile
-    /// ([`crate::DashState::scroll_state`]).
-    Scroll(ScrollAxes),
-}
-
-/// A tile kind's sizing: the span it is added with, and how its content
-/// fits.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Sizing {
-    span: [u16; 2],
-    overflow: Overflow,
-}
-
-impl Sizing {
-    /// A kind added `w` columns wide and `h` rows tall at the widest
-    /// breakpoint (a narrower one scales the width to its columns), whose
-    /// content fits its box.
-    ///
-    /// # Panics
-    ///
-    /// When `w` or `h` is 0.
-    #[must_use]
-    pub const fn new(w: u16, h: u16) -> Self {
-        assert!(w >= 1 && h >= 1, "a tile spans one cell at least");
-        Self {
-            span: [w, h],
-            overflow: Overflow::Fit,
-        }
-    }
-
-    /// With its content fitting its box as `overflow` says.
-    #[must_use]
-    pub const fn with_overflow(mut self, overflow: Overflow) -> Self {
-        self.overflow = overflow;
-        self
-    }
-
-    /// The span it is added with at the widest breakpoint: columns, rows.
-    #[must_use]
-    pub const fn span(&self) -> [u16; 2] {
-        self.span
-    }
-
-    /// How its content fits its box.
-    #[must_use]
-    pub const fn overflow(&self) -> Overflow {
-        self.overflow
-    }
-}
-
-/// The app's tiles: what each kind is, for the dashboard to size it.
-///
-/// A small `Copy` value (a unit struct, or a handle to the app's tables):
-/// it is part of the [`crate::Dashboard`]'s props, compared whenever the
-/// dashboard is named.
-pub trait Tiles: Copy + PartialEq + Send + 'static {
-    /// The sizing of `kind`; `None` for a kind the app does not know,
-    /// which [`crate::DashState::add`] refuses.
-    fn sizing(&self, kind: TileKind) -> Option<Sizing>;
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -166,11 +93,5 @@ mod tests {
         assert!(!a.overlaps(Rect::new(1, 1, 0, 0)), "an empty rect");
         let edge = Rect::new(u16::MAX, u16::MAX, u16::MAX, u16::MAX);
         assert_eq!((edge.right(), edge.bottom()), (131_070, 131_070));
-    }
-
-    #[test]
-    #[should_panic(expected = "a tile spans one cell at least")]
-    fn a_sizing_spans_a_cell_at_least() {
-        let _ = Sizing::new(0, 2);
     }
 }
