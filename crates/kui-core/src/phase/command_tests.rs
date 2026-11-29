@@ -1,6 +1,7 @@
 //! A menu's commands ([`Input::Command`]): the key route, a `KEYS`
 //! captor first, Select All as the text command at a focus that takes
-//! text, and the beep a command nothing handles owes.
+//! text and on up when it passes, the focus a handler takes, and the beep
+//! a command nothing handles owes.
 
 use super::dispatch_tests::{As, PLAIN, Pad, Win, down, mv, stamp, up};
 use super::*;
@@ -66,6 +67,7 @@ fn a_command_goes_where_a_key_goes_and_one_nothing_handles_beeps() {
             undo("0 0", "root")
         ]
     );
+    assert!(w.phases.take_beep(), "nothing handled it");
     let app = command(Command::App(CommandId(7)));
     w.send(&[app, app]);
     assert!(w.phases.take_beep(), "nothing handled them");
@@ -137,11 +139,12 @@ fn a_keys_captor_hears_a_command_before_the_focus() {
     }
 }
 
-/// Select All reaches a focus that takes text as the text command its
-/// Command-A key brings, and goes no further: the panel around it, which
-/// handles everything, hears nothing, and a field that does not handle it
-/// owes a beep. Any other command reaches the field as the command and
-/// goes on up. A focus that takes no text gets Select All as the command.
+/// Select All reaches a focus that takes text as the text command, and
+/// one the field does not handle goes on up as the command, as its
+/// Command-A key does: the panel around it hears it, and nothing beeps
+/// until the panel passes it too. Any other command reaches the field as
+/// the command and goes on up. A focus that takes no text gets Select All
+/// as the command.
 #[test]
 fn select_all_reaches_a_text_focus_as_its_text_command() {
     for text in [true, false] {
@@ -156,27 +159,70 @@ fn select_all_reaches_a_text_focus_as_its_text_command() {
         w.add(panel, "field", [10.0, 20.0, 200.0, 30.0], how(flags, false));
         w.frame();
         click(&mut w, 120.0, 130.0);
-        let all = w.send(&[command(Command::SelectAll)]);
-        if text {
-            assert_eq!(all, ["field text Command(SelectAll) @110 120"]);
-            assert!(w.phases.take_beep(), "the field did not handle it");
+        let at_field = if text {
+            "field text Command(SelectAll) @110 120"
         } else {
-            assert_eq!(
-                all,
-                [
-                    "field command SelectAll @110 120",
-                    "panel command SelectAll @100 100"
-                ]
-            );
-            assert!(!w.phases.take_beep());
-        }
+            "field command SelectAll @110 120"
+        };
+        let all = [at_field, "panel command SelectAll @100 100"];
+        assert_eq!(w.send(&[command(Command::SelectAll)]), all, "text: {text}");
+        assert!(!w.phases.take_beep(), "the panel handled it");
         assert_eq!(
             w.send(&[command(Command::Undo)]),
             ["field command Undo @110 120", "panel command Undo @100 100"],
             "text: {text}"
         );
+        w.phases.lease().body_mut::<Pad>(panel).unwrap().handles = false;
+        assert_eq!(w.send(&[command(Command::SelectAll)]), all);
+        assert!(w.phases.take_beep(), "nothing handled it");
         assert_eq!(w.phases.text_dropped(), 0);
     }
+}
+
+/// A text focus that passes Select All sends it on as the key route does:
+/// past an ancestor without `KEYS` (which would handle it), and past the
+/// `KEYS` captor around it that heard it first, to the next ancestor with
+/// `KEYS`.
+#[test]
+fn select_all_a_text_focus_passes_goes_on_past_the_captor() {
+    let mut w = Win::new();
+    let root = w.root();
+    {
+        let mut lease = w.phases.lease();
+        lease.set_flags(root, KEYS).unwrap();
+        lease.body_mut::<Pad>(root).unwrap().handles = true;
+    }
+    let panel = w.add(
+        root,
+        "panel",
+        [0.0, 0.0, 400.0, 300.0],
+        how(KEYS | POINTER, false),
+    );
+    w.phases.lease().body_mut::<Pad>(panel).unwrap().drags = true;
+    let group = w.add(
+        panel,
+        "group",
+        [10.0, 10.0, 300.0, 200.0],
+        how(NodeFlags::NONE, true),
+    );
+    let text = field().flags | NodeFlags::TEXT_INPUT;
+    let field = w.add(group, "field", [10.0, 10.0, 100.0, 30.0], how(text, false));
+    w.frame();
+    click(&mut w, 25.0, 25.0);
+    w.send(&[down(300.0, 250.0), mv(330.0, 250.0)]);
+    assert_eq!(
+        (w.phases.focused(), w.phases.captor()),
+        (Some(field), Some(panel))
+    );
+    assert_eq!(
+        w.send(&[command(Command::SelectAll)]),
+        [
+            "panel command SelectAll @0 0",
+            "field text Command(SelectAll) @20 20",
+            "root command SelectAll @0 0"
+        ]
+    );
+    assert!(!w.phases.take_beep());
 }
 
 /// At a focus that takes text, a `KEYS` captor that is not the focus hears
@@ -249,7 +295,8 @@ fn a_keys_captor_hears_select_all_before_a_text_focus() {
 /// the text command. A `KEYS` captor whose handler unmounts the text focus
 /// and passes Select All on leaves the rest of the key route to hear it as
 /// the command, as at a focus that takes no text: the panel around the
-/// field handles it, and nothing beeps.
+/// field handles it, and nothing beeps. Either way the route reads the
+/// path the focus has when the command comes, after the panel moved.
 #[test]
 fn select_all_past_a_captor_without_keys_or_one_that_takes_the_text_away() {
     for keys in [false, true] {
@@ -273,29 +320,63 @@ fn select_all_past_a_captor_without_keys_or_one_that_takes_the_text_away() {
             (w.phases.focused(), w.phases.captor()),
             (Some(field), Some(grip))
         );
+        {
+            let mut lease = w.phases.lease();
+            lease.body_mut::<Pad>(root).unwrap().kids[0] = [5.0, 5.0];
+            lease.dirty(root, LaneBits::from_bits(1 << PLACE));
+        }
+        w.frame();
         let log = w.send(&[command(Command::SelectAll)]);
         if keys {
             assert_eq!(
                 log,
                 [
                     "grip command SelectAll @200 200",
-                    "panel command SelectAll @0 0"
+                    "panel command SelectAll @5 5"
                 ]
             );
         } else {
-            assert_eq!(log, ["field text Command(SelectAll) @10 10"]);
+            assert_eq!(log, ["field text Command(SelectAll) @15 15"]);
         }
         assert!(!w.phases.take_beep(), "keys: {keys}");
     }
 }
 
-/// A command is the user's activity, and carries its stamps.
+/// A command leaves the key modality alone: a click in the menu is not a
+/// key, so a program's focus after it stays hidden, as the pointer left
+/// it. A focus a command's handler takes is the keyboard's all the same,
+/// and shows the ring, as one a key's handler takes.
 #[test]
-fn a_command_is_user_activity_with_its_stamps() {
-    let input = command(Command::Paste);
-    assert!(input.is_user_activity());
-    let Input::Command { stamp, .. } = input else {
-        unreachable!()
-    };
-    assert_eq!(input.stamp(), stamp);
+fn a_focus_a_commands_handler_takes_shows_the_ring() {
+    let mut w = Win::new();
+    let root = w.root();
+    let field = w.add(root, "field", [0.0, 0.0, 100.0, 30.0], field());
+    {
+        let mut lease = w.phases.lease();
+        lease.set_flags(root, KEYS | FOCUSABLE).unwrap();
+        let pad = lease.body_mut::<Pad>(root).unwrap();
+        pad.handles = true;
+        pad.asks_on = "command App";
+    }
+    w.frame();
+    click(&mut w, 10.0, 10.0);
+    w.take();
+    let app = Command::App(CommandId(1));
+    assert_eq!(
+        Win::only(&w.send(&[command(app)]), "gained"),
+        ["root gained Keyboard visible @0 0"]
+    );
+    assert_eq!(w.phases.focused(), Some(root));
+    w.phases.lease().focus(Some(field));
+    assert_eq!(
+        Win::only(&w.send(&[]), "gained"),
+        ["field gained Program hidden @0 0"],
+        "the modality is the pointer's still"
+    );
+}
+
+/// A command is the user's activity.
+#[test]
+fn a_command_is_user_activity() {
+    assert!(command(Command::Paste).is_user_activity());
 }

@@ -1183,7 +1183,8 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
     /// layout while the user types). Cut, Copy and Paste wait for the
     /// clipboard and pass on. The field has no `TEXT_INPUT`, so Select All
     /// comes as this command; a field with it gets the text command
-    /// instead, and must answer it handled or the window beeps.
+    /// instead, and one it does not handle goes on to its ancestors as
+    /// this command, as its Command-A key would.
     fn handle_command(
         &mut self,
         cx: &mut EventCx<'_>,

@@ -495,7 +495,8 @@ pub enum TextEvent<'a> {
     /// Apply the editing command. A command that came with a key rides on
     /// that key's [`Event::Key`] instead. A menu's Select All comes as this
     /// too ([`Event::Command`]); for it alone the answer counts: one the
-    /// owner did not handle makes the window beep.
+    /// owner did not handle goes on to its ancestors as the command, and
+    /// makes the window beep when none of them handles it either.
     Command(TextCommand),
 }
 
@@ -677,8 +678,9 @@ pub enum Event<'a> {
     /// to the focused node only, and only when that node has
     /// [`crate::node::NodeFlags::TEXT_INPUT`]; it does not bubble. Its
     /// answer is not read, except for a menu's Select All
-    /// ([`TextEvent::Command`]), which beeps when not handled. By
-    /// reference, so the text's payload does not widen every event.
+    /// ([`TextEvent::Command`]): one not handled goes on up as
+    /// [`Event::Command`]. By reference, so the text's payload does not
+    /// widen every event.
     Text(&'a TextEvent<'a>),
     /// A menu item, or its shortcut, asks `0` of the window. It goes the
     /// way a key goes: to a captor with
@@ -686,10 +688,13 @@ pub enum Event<'a> {
     /// ancestors with `KEYS` until one handles it, or with no focus the
     /// last root with `KEYS`. A focus that takes text gets Select All as
     /// the text command, [`TextEvent::Command`] with
-    /// [`TextCommand::SelectAll`], as its Command-A key brings it, so a
-    /// field handles one form, and no node past the field hears it. One no
-    /// node handles, that text command included, makes the window beep
-    /// ([`crate::phase::Phases::take_beep`]).
+    /// [`TextCommand::SelectAll`], so a field handles one form; when it
+    /// does not handle it, its ancestors with `KEYS` hear it as this
+    /// command, as the Command-A key goes on to them. One no node handles
+    /// makes the window beep ([`crate::phase::Phases::take_beep`]). A
+    /// command leaves the key modality alone (a click in the menu is not a
+    /// key), but a focus its handler takes is a keyboard focus, which
+    /// shows the ring ([`Event::FocusGained`]).
     Command(Command),
 }
 
