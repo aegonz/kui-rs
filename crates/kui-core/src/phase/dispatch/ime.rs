@@ -337,10 +337,10 @@ impl Phases {
 
     /// A text command no text input carries (a menu's Select All) to the
     /// owner, as a text input's command goes, but with no number: the
-    /// barrier, which ends the host's own inputs, never drops it. A marked
-    /// owner is asked first, as for a text input, and the prediction does
-    /// not apply it, so a change it makes raises `foreign`. Returns the
-    /// owner when it handled it.
+    /// barrier, which ends the host's own inputs, never drops it, and with
+    /// no fate to settle, the owner is not asked before it (the ask after
+    /// it sees any change). The prediction does not apply it, so a change
+    /// it makes raises `foreign`. Returns the owner when it handled it.
     pub(super) fn owner_command(
         &mut self,
         command: TextCommand,
@@ -348,9 +348,6 @@ impl Phases {
         now: Instant,
     ) -> Option<NodeId> {
         self.follow_owner();
-        if self.input.ime.marked() {
-            self.ask_text();
-        }
         let owner = self.input.ime_owner?;
         let event = TextEvent::Command(command);
         let handled = self.deliver_to_owner(owner, &Event::Text(&event), stamp, now);

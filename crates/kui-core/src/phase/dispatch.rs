@@ -191,6 +191,15 @@
 //! host. The pointer leaving the window keeps it: the host shows the
 //! window's cursor only over the window.
 //!
+//! **Commands.** A menu's command ([`Input::Command`]) takes the key
+//! route, with none of a key's holding or swallowing and no focus-ring
+//! advice: a click in the menu is not a key. A focus that takes text gets
+//! Select All as the text command its Command-A key brings, after a `KEYS`
+//! captor that is not the focus, which hears it as the command first; if
+//! that captor's handler takes the text away from the focus, the rest of
+//! the key route hears it as the command. A command no node handles owes
+//! the host one beep ([`Phases::take_beep`]), however many there were.
+//!
 //! **Text input.** Text and editing commands from the host's text system
 //! ([`Input::Text`]) go to the focused node when it has
 //! [`NodeFlags::TEXT_INPUT`], and no further; each one's fate, the barrier
@@ -1356,11 +1365,8 @@ impl Phases {
     #[inline(never)]
     fn command_input(&mut self, command: Command, stamp: Stamp, now: Instant) {
         let event = Event::Command(command);
-        let owner = self.text_owner();
-        let by = match (command, owner) {
-            (Command::SelectAll, Some(owner)) => self
-                .captor_first(owner, &event, stamp, now)
-                .or_else(|| self.owner_command(TextCommand::SelectAll, stamp, now)),
+        let by = match (command, self.text_owner()) {
+            (Command::SelectAll, Some(owner)) => self.select_all(owner, &event, stamp, now),
             _ => self.key_route(&event, stamp, now),
         };
         if by.is_none() {
@@ -1368,25 +1374,29 @@ impl Phases {
         }
     }
 
-    /// `event` to the captor, when it takes keys and is not `owner`: the
-    /// key route's first step. Returns the captor when it handled it.
-    fn captor_first(
+    /// Select All (`event`) at `owner`, the focus, which takes text: to the
+    /// key route's captor when it takes keys and is not `owner`, then the
+    /// owner's text command. When the captor's handler took the text away
+    /// from the focus (unmounted it, or took its `TEXT_INPUT`), the rest of
+    /// the key route hears `event`, as for a focus that takes none. Returns
+    /// the node that handled it.
+    fn select_all(
         &mut self,
         owner: NodeId,
         event: &Event<'_>,
         stamp: Stamp,
         now: Instant,
     ) -> Option<NodeId> {
-        let captor = self
-            .input
-            .captor
-            .filter(|&node| node != owner && has(&self.tree.table, node, NodeFlags::KEYS))?;
+        let captor = self.key_captor().filter(|&node| node != owner);
         self.fill_focus_path(owner);
-        let hop = Hop {
-            node: captor,
-            origin: self.origin_of(captor),
-        };
-        (self.deliver(hop, event, stamp, now, false).0 == Handled::Yes).then_some(captor)
+        if self.to_captor(captor, event, stamp, now) {
+            return captor;
+        }
+        if self.text_owner() == Some(owner) {
+            self.owner_command(TextCommand::SelectAll, stamp, now)
+        } else {
+            self.past_captor(captor, event, stamp, now)
+        }
     }
 
     /// A pointer event at `at`: to the captor, or else to the hit target
@@ -2191,34 +2201,64 @@ impl Phases {
     }
 
     /// The key route, which a key takes and any event that goes the keys'
-    /// way (a menu's command, once it is an input): first to the captor
+    /// way (a menu's command): first to the captor
     /// when it has `KEYS`; unless it handled the event, to the focused
     /// node, then up its ancestors with `KEYS` until one handles it,
     /// passing the captor; with no focus, to the last root with `KEYS`
     /// unless that is the captor. A captor that does not handle the event
     /// (a body's default) passes it on. Returns the node that handled it.
     fn key_route(&mut self, event: &Event<'_>, stamp: Stamp, now: Instant) -> Option<NodeId> {
-        let captor =
-            (self.input.captor).filter(|&node| has(&self.tree.table, node, NodeFlags::KEYS));
+        let captor = self.key_captor();
         // The focus's path is filled before the captor's handler runs: that
         // may unmount the focus, and the rest of the route and the focus's
         // fallback (`check_live`) then read the path the focus had.
         if let Some(focus) = self.input.focus {
             self.fill_focus_path(focus);
         }
-        if let Some(node) = captor {
+        if self.to_captor(captor, event, stamp, now) {
+            return captor;
+        }
+        self.past_captor(captor, event, stamp, now)
+    }
+
+    /// The captor, when it takes keys.
+    fn key_captor(&self) -> Option<NodeId> {
+        (self.input.captor).filter(|&node| has(&self.tree.table, node, NodeFlags::KEYS))
+    }
+
+    /// `event` to `captor`, when there is one, at its origin: whether it
+    /// handled it.
+    fn to_captor(
+        &mut self,
+        captor: Option<NodeId>,
+        event: &Event<'_>,
+        stamp: Stamp,
+        now: Instant,
+    ) -> bool {
+        captor.is_some_and(|node| {
             let hop = Hop {
                 node,
                 origin: self.origin_of(node),
             };
-            if self.deliver(hop, event, stamp, now, false).0 == Handled::Yes {
-                return Some(node);
-            }
-        }
+            self.deliver(hop, event, stamp, now, false).0 == Handled::Yes
+        })
+    }
+
+    /// The key route after the captor (`heard`, which passed `event` on):
+    /// the focus path filled before the captor's handler ran, or with no
+    /// focus the last root with `KEYS` unless that is the captor. Returns
+    /// the node that handled it.
+    fn past_captor(
+        &mut self,
+        heard: Option<NodeId>,
+        event: &Event<'_>,
+        stamp: Stamp,
+        now: Instant,
+    ) -> Option<NodeId> {
         if self.input.focus.is_some() {
             self.input.path.clone_from(&self.input.focus_path);
-            self.keys_along(captor, event, stamp, now)
-        } else if let Some(node) = self.key_root().filter(|&node| Some(node) != captor) {
+            self.keys_along(heard, event, stamp, now)
+        } else if let Some(node) = self.key_root().filter(|&node| Some(node) != heard) {
             let hop = Hop {
                 node,
                 origin: Point::ZERO,

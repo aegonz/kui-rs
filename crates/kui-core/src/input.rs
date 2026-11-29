@@ -493,7 +493,9 @@ pub enum TextEvent<'a> {
     /// Keep the composition's text as typed and end the composition.
     Unmark,
     /// Apply the editing command. A command that came with a key rides on
-    /// that key's [`Event::Key`] instead.
+    /// that key's [`Event::Key`] instead. A menu's Select All comes as this
+    /// too ([`Event::Command`]); for it alone the answer counts: one the
+    /// owner did not handle makes the window beep.
     Command(TextCommand),
 }
 
@@ -673,7 +675,9 @@ pub enum Event<'a> {
     },
     /// The host's text system produced text or an editing command. It goes
     /// to the focused node only, and only when that node has
-    /// [`crate::node::NodeFlags::TEXT_INPUT`]; it does not bubble. By
+    /// [`crate::node::NodeFlags::TEXT_INPUT`]; it does not bubble. Its
+    /// answer is not read, except for a menu's Select All
+    /// ([`TextEvent::Command`]), which beeps when not handled. By
     /// reference, so the text's payload does not widen every event.
     Text(&'a TextEvent<'a>),
     /// A menu item, or its shortcut, asks `0` of the window. It goes the
@@ -682,8 +686,9 @@ pub enum Event<'a> {
     /// ancestors with `KEYS` until one handles it, or with no focus the
     /// last root with `KEYS`. A focus that takes text gets Select All as
     /// the text command ([`TextEvent::Command`]`(`[`TextCommand::SelectAll`]`)`),
-    /// as its Command-A key brings it, so a field handles one form. One no
-    /// node handles makes the window beep ([`crate::phase::Phases::take_beep`]).
+    /// as its Command-A key brings it, so a field handles one form, and no
+    /// node past the field hears it. One no node handles, that text command
+    /// included, makes the window beep ([`crate::phase::Phases::take_beep`]).
     Command(Command),
 }
 

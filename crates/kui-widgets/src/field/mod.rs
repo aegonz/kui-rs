@@ -1181,7 +1181,9 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
     /// its Command-A key, and Undo and Redo taken with no history yet, so
     /// they never reach an ancestor (a dashboard's root would undo its
     /// layout while the user types). Cut, Copy and Paste wait for the
-    /// clipboard and pass on.
+    /// clipboard and pass on. The field has no `TEXT_INPUT`, so Select All
+    /// comes as this command; a field with it gets the text command
+    /// instead, and must answer it handled or the window beeps.
     fn handle_command(
         &mut self,
         cx: &mut EventCx<'_>,

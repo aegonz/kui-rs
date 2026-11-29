@@ -7,8 +7,8 @@
 //! and Backspace with Command. Command-A selects all here too, for a
 //! window whose bar has no Edit menu and for the headless harness: on
 //! macOS it is Edit's Select All, and a bar with Edit takes the chord and
-//! sends [`super::Command::SelectAll`] instead, which reaches a field as
-//! this same command.
+//! sends [`super::Command::SelectAll`] instead, which reaches a focus that
+//! takes text as this same command.
 //!
 //! Once the host's text view picks a key's command from AppKit, which
 //! honours the user's own bindings, [`super::Event::Key`] carries it. This

@@ -1052,6 +1052,7 @@ fn enter_without_on_submit_and_non_editing_keys_bubble_to_ancestor() {
         let lease = phases.lease();
         assert_eq!(*lease.state(st).unwrap().bubbled_keys.get(&lease), 6);
     }
+    assert!(!phases.take_beep(), "the field answered them");
     send_inputs(
         &mut phases,
         &mut pending,
@@ -1067,6 +1068,20 @@ fn enter_without_on_submit_and_non_editing_keys_bubble_to_ancestor() {
         assert_eq!(*lease.state(st).unwrap().bubbled_keys.get(&lease), 9);
         assert_eq!(lease.state(st).unwrap().secondary.text(&lease), "hello");
     }
+    assert!(!phases.take_beep(), "the root answered them");
+    // With a root that takes no keys, nothing answers a Copy: one beep.
+    {
+        let mut lease = phases.lease();
+        let root = lease.root();
+        lease.set_flags(root, NodeFlags::NONE).unwrap();
+    }
+    send_inputs(
+        &mut phases,
+        &mut pending,
+        &mut delta,
+        &[command(Command::Copy)],
+    );
+    assert!(phases.take_beep());
     assert_eq!(phases.recheck_paint(), []);
 }
 
@@ -1432,6 +1447,12 @@ fn assert_disabled_interlock(
     let text_before_disabled = primary_text(phases, st);
     type_str(phases, pending, delta, "IGNORED");
     assert_eq!(primary_text(phases, st), text_before_disabled);
+    // So is a menu's Select All: it selects nothing, and nothing answers it.
+    let selection = primary_sel(phases, st);
+    assert!(!phases.take_beep(), "none owed before it");
+    send_inputs(phases, pending, delta, &[command(Command::SelectAll)]);
+    assert_eq!(primary_sel(phases, st), selection);
+    assert!(phases.take_beep(), "the disabled field passed it on");
 
     // Move focus away to f2 via Tab (f1 is out of Tab order!), then click disabled f1:
     // clicking disabled f1 cannot re-focus it, resets OS cursor from Text -> Default, and edits nothing.

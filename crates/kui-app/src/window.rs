@@ -1424,7 +1424,7 @@ impl CoreWindow {
             self.publish_ime();
             self.wake_ime();
         }
-        self.send_cursor();
+        self.send_host_calls();
     }
 
     /// What the host's text client answers from, into its slot when it
@@ -1474,7 +1474,7 @@ impl CoreWindow {
             self.publish_ime();
         }
         self.wake_ime();
-        self.send_cursor();
+        self.send_host_calls();
     }
 
     /// The first present at or after `at` on the last frame's refresh grid
@@ -1520,7 +1520,7 @@ impl CoreWindow {
 
     /// The cursor to the host, when it changed, and the beep a command
     /// nothing handled owes: a lock and a wake only then.
-    fn send_cursor(&mut self) {
+    fn send_host_calls(&mut self) {
         let calls = HostCalls {
             cursor: self.phases.take_cursor().map(cursor),
             beep: self.phases.take_beep(),
@@ -1891,7 +1891,7 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
         self.dispatch(self.now);
         let built = self.frame(target, target_ns);
         self.publish_ime();
-        self.send_cursor();
+        self.send_host_calls();
         if !built.present {
             self.wake_ime();
         }
