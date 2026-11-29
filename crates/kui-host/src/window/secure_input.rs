@@ -147,7 +147,7 @@ mod tests {
     fn the_guard_holds_one_count_at_most() {
         let guard = SecureInput::with_calls(record);
         guard.hold(false);
-        assert_eq!(calls(), [], "nothing held, nothing to give back");
+        assert!(calls().is_empty(), "nothing held, nothing to give back");
         guard.hold(true);
         guard.hold(true);
         assert!(guard.held());
@@ -159,7 +159,10 @@ mod tests {
         drop(guard);
         assert_eq!(calls(), [true, false], "a drop gives it back");
         drop(SecureInput::with_calls(record));
-        assert_eq!(calls(), [], "a guard that held nothing gives nothing back");
+        assert!(
+            calls().is_empty(),
+            "a guard that held nothing gives nothing back"
+        );
     }
 
     /// A take that fails holds nothing: the guard gives nothing back, not
