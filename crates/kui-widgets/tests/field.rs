@@ -9,8 +9,8 @@ use std::time::Instant;
 
 use kui_core::cells::Local;
 use kui_core::input::{
-    Button as Pointer, CursorIcon, Event, Handled, Input, Key, Modifiers, NamedKey, Pending, Point,
-    Stamp, Text as InputText,
+    Button as Pointer, Command, CursorIcon, Event, Handled, Input, Key, Modifiers, NamedKey,
+    Pending, Point, Stamp, Text as InputText,
 };
 use kui_core::layout::{Cross, EdgeInsets, Flex, Size, SizedBox};
 use kui_core::node::{MountSpec, NodeFlags, NodeId, NodeKind, SegmentSpec};
@@ -154,6 +154,14 @@ fn up(at: Point) -> Input {
         button: Pointer::Primary,
         at,
         modifiers: Modifiers::NONE,
+        stamp: Stamp::at(Instant::now()),
+    }
+}
+
+/// A menu's `command`, as the host sends one.
+fn command(command: Command) -> Input {
+    Input::Command {
+        command,
         stamp: Stamp::at(Instant::now()),
     }
 }
@@ -830,13 +838,26 @@ fn typing_latin_editing_commands_selection_actions_and_tab_focus() {
 
     let cmd_a = char_key(&mut pending, 'a', Modifiers::SUPER, "");
     send_inputs(&mut phases, &mut pending, &mut delta, &[cmd_a]);
-    assert_eq!(
-        primary_sel(&mut phases, st),
-        Selection {
-            anchor: 0,
-            head: full_len
-        }
+    let all = Selection {
+        anchor: 0,
+        head: full_len,
+    };
+    assert_eq!(primary_sel(&mut phases, st), all);
+    // Edit's Select All, a menu's command, selects as Cmd-A does.
+    send_inputs(
+        &mut phases,
+        &mut pending,
+        &mut delta,
+        &key_tap(NamedKey::ArrowRight, Modifiers::SUPER),
     );
+    assert_eq!(primary_sel(&mut phases, st), Selection::caret(full_len));
+    send_inputs(
+        &mut phases,
+        &mut pending,
+        &mut delta,
+        &[command(Command::SelectAll)],
+    );
+    assert_eq!(primary_sel(&mut phases, st), all, "as its Command-A key");
 
     // Cmd-Backspace deletes to start of line (or deletes selection).
     type_str(&mut phases, &mut pending, &mut delta, "alpha beta");
@@ -944,7 +965,7 @@ fn enter_without_on_submit_and_non_editing_keys_bubble_to_ancestor() {
             self.inner.place(rd, cx);
         }
         fn event(&mut self, cx: &mut kui_core::phase::EventCx<'_>, event: &Event<'_>) -> Handled {
-            if let Event::Key { pressed: true, .. } = *event
+            if let Event::Key { pressed: true, .. } | Event::Command(_) = *event
                 && let Some(st) = self.st
             {
                 cx.update(st, |m, marks| m.bubbled_keys.edit(marks, |n| *n += 1));
@@ -1016,6 +1037,34 @@ fn enter_without_on_submit_and_non_editing_keys_bubble_to_ancestor() {
     {
         let lease = phases.lease();
         assert_eq!(*lease.state(st).unwrap().bubbled_keys.get(&lease), 6);
+        assert_eq!(lease.state(st).unwrap().secondary.text(&lease), "hello");
+    }
+    // A menu's Undo and Redo stop at the field, which has no history yet,
+    // so the root (a dashboard's, which would undo its layout) never hears
+    // them; Cut, Copy and Paste wait for the clipboard and bubble.
+    send_inputs(
+        &mut phases,
+        &mut pending,
+        &mut delta,
+        &[command(Command::Undo), command(Command::Redo)],
+    );
+    {
+        let lease = phases.lease();
+        assert_eq!(*lease.state(st).unwrap().bubbled_keys.get(&lease), 6);
+    }
+    send_inputs(
+        &mut phases,
+        &mut pending,
+        &mut delta,
+        &[
+            command(Command::Cut),
+            command(Command::Copy),
+            command(Command::Paste),
+        ],
+    );
+    {
+        let lease = phases.lease();
+        assert_eq!(*lease.state(st).unwrap().bubbled_keys.get(&lease), 9);
         assert_eq!(lease.state(st).unwrap().secondary.text(&lease), "hello");
     }
     assert_eq!(phases.recheck_paint(), []);

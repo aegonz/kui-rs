@@ -1256,6 +1256,34 @@ fn a_command_that_ends_the_composition_drops_its_rest() {
     assert_eq!(t.publish().unwrap().barrier, t.seq - 1);
 }
 
+/// A menu's Select All while the owner is marked: the owner gets the text
+/// command, as from its Command-A key, with no number of its own, so the
+/// barrier never drops it. The owner's edit ends the composition, which
+/// the next publish shows with no text input after it: the barrier rises
+/// to the last text input, and the change the core did not predict raises
+/// `foreign`. The composition's rest is then dropped.
+#[test]
+fn a_menus_select_all_ends_the_composition_and_drops_its_rest() {
+    let mut t = Ime::new();
+    let k = t.fresh(mark, "k");
+    let start = t.seq;
+    t.w.send(&[k]);
+    let foreign = t.publish().unwrap().foreign;
+    let all = Input::Command {
+        command: crate::input::Command::SelectAll,
+        stamp: stamp(),
+    };
+    assert_eq!(t.w.send(&[all]), ["a text Command(SelectAll)".to_owned()]);
+    assert!(!t.w.phases.take_beep(), "the owner handled it");
+    let published = t.publish().unwrap();
+    assert_eq!((published.barrier, published.seq), (start, t.seq));
+    assert_eq!(published.foreign, foreign.wrapping_add(1));
+    assert_eq!(published.text.and_then(|text| text.marked), None);
+    let ka = t.continues(mark, "ka", start);
+    assert!(t.w.send(&[ka]).is_empty());
+    assert_eq!((t.w.phases.ime_dead(), t.text(t.a)), (1, "k".to_owned()));
+}
+
 /// The text state lives boxed in the input state, its owner inline
 /// beside it: pinned, so the box grows only on purpose and `Phases` keeps
 /// only the pointer to it.

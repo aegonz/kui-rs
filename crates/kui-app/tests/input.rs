@@ -137,6 +137,7 @@ fn short(event: &Event<'_>) -> String {
             ..
         } => format!("key {key:?} {text:?} {command:?}"),
         Event::Text(text) => format!("text {text:?}"),
+        Event::Command(command) => format!("command {command:?}"),
     }
 }
 
@@ -1194,6 +1195,63 @@ fn the_cursor_reaches_the_host_once_per_change() {
         (2, Some(Icon::Pointer)),
         "the board's, once the tip moved away"
     );
+}
+
+/// A menu's command reaches the core in order with the keys around it,
+/// and one no node handles owes the host one beep through the window's
+/// host-call cell, taken after the dispatch; one the root handles owes
+/// none.
+#[test]
+fn a_command_nothing_handles_beeps_once() {
+    let log = Log::default();
+    let (calls, sink) = HostCallCell::counting(WindowId::next());
+    let mut core = Core::with_calls(Some(&log), Some(Arc::clone(&calls)));
+    core.build();
+    log.lock().unwrap().clear();
+    let command = |command, at| {
+        WindowEvent::Input(InputEvent::Command {
+            command,
+            timestamp: timestamp(at),
+        })
+    };
+    core.event(&command(kui_types::Command::Undo, core.now));
+    core.event(&key("x", core.now));
+    core.build();
+    assert_eq!(
+        *log.lock().unwrap(),
+        ["board command Undo", "board key Named(Enter) \"x\""],
+        "in the order sent"
+    );
+    assert_eq!(sink.wakes(), 0, "the root handled it: no beep");
+    let root = core.core.root();
+    core.core
+        .lease()
+        .set_flags(root, NodeFlags::POINTER)
+        .unwrap();
+    core.event(&command(kui_types::Command::Copy, core.now));
+    core.event(&command(kui_types::Command::Paste, core.now));
+    core.build();
+    assert_eq!(
+        (sink.wakes(), calls.take().beep),
+        (1, true),
+        "one beep for both"
+    );
+    core.build();
+    assert!(!calls.take().beep, "none owed after the take");
+}
+
+/// The harness sends a menu's command as the host's view does, so a test
+/// drives one with no menu.
+#[test]
+fn the_harness_sends_a_command() {
+    let log = Log::default();
+    let mut harness = Harness::new(Env::PANEL, Board::new());
+    harness.edit(|lease| setup(lease, Some(&log)));
+    harness.steps(2);
+    log.lock().unwrap().clear();
+    harness.command(kui_types::Command::Redo);
+    harness.steps(1);
+    assert_eq!(*log.lock().unwrap(), ["board command Redo"]);
 }
 
 /// A background change reaches the host once, when the loop takes it

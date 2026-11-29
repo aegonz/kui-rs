@@ -44,8 +44,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use kui_core::cells::Local;
 use kui_core::input::{
-    Button as PointerButton, CursorIcon, Event, Handled, Key, Modifiers, NamedKey, Point,
-    text_command,
+    Button as PointerButton, Command, CursorIcon, Event, Handled, Key, Modifiers, NamedKey, Point,
+    TextCommand, text_command,
 };
 use kui_core::layout::{Align2, EdgeInsets, Size, snap};
 use kui_core::node::{LaneBits, MountSpec, NodeFlags, NodeKind, SegmentSpec};
@@ -1176,6 +1176,34 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
             Handled::No
         }
     }
+
+    /// Handle a menu's command while the field is enabled: Select All as
+    /// its Command-A key, and Undo and Redo taken with no history yet, so
+    /// they never reach an ancestor (a dashboard's root would undo its
+    /// layout while the user types). Cut, Copy and Paste wait for the
+    /// clipboard and pass on.
+    fn handle_command(
+        &mut self,
+        cx: &mut EventCx<'_>,
+        source: Src,
+        style: StyleId,
+        insets: EdgeInsets,
+        command: Command,
+    ) -> Handled
+    where
+        Src: FieldSource,
+    {
+        match command {
+            Command::SelectAll => {
+                if let Some(edit) = Edit::from_command(TextCommand::SelectAll) {
+                    let _ = self.apply_edit_and_scroll(cx, source, style, insets, edit);
+                }
+                Handled::Yes
+            }
+            Command::Undo | Command::Redo => Handled::Yes,
+            _ => Handled::No,
+        }
+    }
 }
 
 /// Read the active feel's `Part::Bay` insets untracked for event hit-testing.
@@ -1539,6 +1567,9 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Body
                 cx, source, style, insets, on_change, on_submit, key, repeat, modifiers, text,
                 command,
             ),
+            Event::Command(command) if enabled => {
+                self.handle_command(cx, source, style, insets, command)
+            }
             _ => Handled::No,
         };
 

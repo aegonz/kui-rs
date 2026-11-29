@@ -61,7 +61,9 @@ use kui_types::{ImeEdit, ImePrediction, ImeSnapshot, ImeSnapshotLocal, Point, Si
 
 use super::super::measure::rect_size;
 use super::{Hop, Phases, has};
-use crate::input::{Event, Key, NamedKey, Stamp, TextEntry, TextEvent, TextInput};
+use crate::input::{
+    Event, Handled, Key, NamedKey, Stamp, TextCommand, TextEntry, TextEvent, TextInput,
+};
 use crate::node::{NodeFlags, NodeId};
 
 /// The sequence's state ([`Phases::take_ime`]).
@@ -225,7 +227,7 @@ fn pack(node: NodeId) -> u64 {
 
 impl Phases {
     /// The focused node when it takes text.
-    fn text_owner(&self) -> Option<NodeId> {
+    pub(super) fn text_owner(&self) -> Option<NodeId> {
         self.input
             .focus
             .filter(|&node| has(&self.tree.table, node, NodeFlags::TEXT_INPUT))
@@ -333,13 +335,44 @@ impl Phases {
         self.input.text_dropped += 1;
     }
 
-    /// `event` to the owner, which must be asked again.
-    fn deliver_to_owner(&mut self, owner: NodeId, event: &Event<'_>, stamp: Stamp, now: Instant) {
-        self.fill_focus_path(owner);
-        if let Some(&hop) = self.input.focus_path.first() {
-            self.deliver(hop, event, stamp, now, false);
+    /// A text command no text input carries (a menu's Select All) to the
+    /// owner, as a text input's command goes, but with no number: the
+    /// barrier, which ends the host's own inputs, never drops it. A marked
+    /// owner is asked first, as for a text input, and the prediction does
+    /// not apply it, so a change it makes raises `foreign`. Returns the
+    /// owner when it handled it.
+    pub(super) fn owner_command(
+        &mut self,
+        command: TextCommand,
+        stamp: Stamp,
+        now: Instant,
+    ) -> Option<NodeId> {
+        self.follow_owner();
+        if self.input.ime.marked() {
+            self.ask_text();
         }
+        let owner = self.input.ime_owner?;
+        let event = TextEvent::Command(command);
+        let handled = self.deliver_to_owner(owner, &Event::Text(&event), stamp, now);
+        (handled == Handled::Yes).then_some(owner)
+    }
+
+    /// `event` to the owner, which must be asked again: whether it handled
+    /// it.
+    fn deliver_to_owner(
+        &mut self,
+        owner: NodeId,
+        event: &Event<'_>,
+        stamp: Stamp,
+        now: Instant,
+    ) -> Handled {
+        self.fill_focus_path(owner);
+        let handled = match self.input.focus_path.first() {
+            Some(&hop) => self.deliver(hop, event, stamp, now, false).0,
+            None => Handled::No,
+        };
         self.input.ime.ask = true;
+        handled
     }
 
     /// An input reached `node`: when it is the owner, it is asked at the

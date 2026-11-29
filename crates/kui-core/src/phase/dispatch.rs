@@ -225,8 +225,8 @@ use super::hit::{Cursor, STACK};
 use super::measure::rect_size;
 use super::{Lease, Marks, Phases, StateId, Tree};
 use crate::input::{
-    Button, CursorIcon, Event, FocusCause, Handled, Input, Key, Modifiers, NamedKey, Pending,
-    Point, ScanCode, Stamp, WheelPhase,
+    Button, Command, CursorIcon, Event, FocusCause, Handled, Input, Key, Modifiers, NamedKey,
+    Pending, Point, ScanCode, Stamp, TextCommand, WheelPhase,
 };
 use crate::layout::Size;
 use crate::node::{NodeFlags, NodeId, NodeTable};
@@ -525,6 +525,8 @@ pub(super) struct InputState {
     pub(super) last_user_activity: Option<Instant>,
     /// Text inputs dropped at a focus that takes no text.
     text_dropped: u64,
+    /// A command no node handled since the last take: the window beeps.
+    beep: bool,
     /// The focused node when it takes text, as last seen: inline, since
     /// each delivered event compares it and each Place, Paint and Props
     /// pass loads it.
@@ -569,6 +571,7 @@ impl InputState {
             key_modality: false,
             last_user_activity: None,
             text_dropped: 0,
+            beep: false,
             ime_owner: None,
             ime: Box::new(ImeState::new()),
         }
@@ -1043,6 +1046,13 @@ impl Phases {
         self.input.text_dropped
     }
 
+    /// Whether a menu's command reached no node that handled it since the
+    /// last take ([`Event::Command`]): the host then beeps, once however
+    /// many there were, as a Mac app does for a command nothing answers.
+    pub const fn take_beep(&mut self) -> bool {
+        std::mem::replace(&mut self.input.beep, false)
+    }
+
     /// When the input needs a dispatch of its own: an armed long press's
     /// deadline. A frame whose `now` reaches it fires it.
     pub fn next_deadline(&self) -> Option<Instant> {
@@ -1277,6 +1287,7 @@ impl Phases {
             Input::Key { .. } => self.key_input(input, arena, stamp, now),
             Input::Text { input, entry, .. } => self.text_input(input, entry, arena, stamp, now),
             Input::Modifiers { .. } => {}
+            Input::Command { command, .. } => self.command_input(command, stamp, now),
         }
     }
 
@@ -1334,6 +1345,48 @@ impl Phases {
         {
             self.tab(back, stamp, now);
         }
+    }
+
+    /// A menu's command ([`Input::Command`]): along the key route, as a
+    /// key goes. A focus that takes text gets Select All as the text
+    /// command, after a captor that is not the focus, which hears it as
+    /// the command first. One no node handles owes the host a beep. A
+    /// command says nothing of the focus ring's advice: a shortcut raises
+    /// one, and so does a click in the menu.
+    #[inline(never)]
+    fn command_input(&mut self, command: Command, stamp: Stamp, now: Instant) {
+        let event = Event::Command(command);
+        let owner = self.text_owner();
+        let by = match (command, owner) {
+            (Command::SelectAll, Some(owner)) => self
+                .captor_first(owner, &event, stamp, now)
+                .or_else(|| self.owner_command(TextCommand::SelectAll, stamp, now)),
+            _ => self.key_route(&event, stamp, now),
+        };
+        if by.is_none() {
+            self.input.beep = true;
+        }
+    }
+
+    /// `event` to the captor, when it takes keys and is not `owner`: the
+    /// key route's first step. Returns the captor when it handled it.
+    fn captor_first(
+        &mut self,
+        owner: NodeId,
+        event: &Event<'_>,
+        stamp: Stamp,
+        now: Instant,
+    ) -> Option<NodeId> {
+        let captor = self
+            .input
+            .captor
+            .filter(|&node| node != owner && has(&self.tree.table, node, NodeFlags::KEYS))?;
+        self.fill_focus_path(owner);
+        let hop = Hop {
+            node: captor,
+            origin: self.origin_of(captor),
+        };
+        (self.deliver(hop, event, stamp, now, false).0 == Handled::Yes).then_some(captor)
     }
 
     /// A pointer event at `at`: to the captor, or else to the hit target
