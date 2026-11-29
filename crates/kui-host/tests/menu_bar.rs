@@ -6,8 +6,13 @@
 //! It checks, through `MenuBar`'s public API and AppKit's:
 //! - how AppKit matches a key, which the host's spelling rests on: a
 //!   character key by the character it types with Shift, Shift left out
-//!   (`z` with the Shift mask takes Cmd-Z, not Shift-Cmd-Z), and the
-//!   Delete key by `NSDeleteCharacter`, not `NSBackspaceCharacter`;
+//!   (`z` with the Shift mask takes Cmd-Z, not Shift-Cmd-Z), and a typed
+//!   Delete key, which carries `NSDeleteCharacter`, by its key code: it
+//!   reaches an item spelled `NSBackspaceCharacter`, never one spelled
+//!   `NSDeleteCharacter`, and keeps Shift. A Delete key is typed here as
+//!   AppKit makes one from a `CGEvent`, as the window server's are; one
+//!   made by hand with U+007F's characters matches the other way, and the
+//!   A4 R2-1 window proof (2026-11-28) shows a typed one does not;
 //! - every item's title, action, key equivalent and modifiers, tag and
 //!   target, in the bar's order; the Window and Services menus are the
 //!   application's; window tabbing is off;
@@ -15,12 +20,15 @@
 //!   their actions as AppKit's menus send them: Cmd-Z `undo:`, Shift-Cmd-Z
 //!   `redo:` and not `undo:`, Cmd-C `copy:`, each of the app's chords (a
 //!   character, named keys, a function key) `kuiCommand:` from its item,
-//!   with its tag, Enter and Backspace with Shift too, and Cmd-Q the quit
-//!   callback; an unbound chord is left to the window, and so is a
-//!   function key's chord with Shift added;
+//!   with its tag, Enter with Shift too, and Cmd-Q the quit callback; an
+//!   unbound chord is left to the window, and so is a function key's or
+//!   the Delete key's chord with Shift added;
 //! - an item its receiver refuses, or that no responder answers, is
-//!   greyed, and the menu still takes its chord and runs nothing: the
-//!   chord never reaches the window as a key;
+//!   greyed and runs nothing. The menu takes a key made by hand with the
+//!   chord's characters, and passes by a key AppKit makes from a
+//!   `CGEvent` (a character key, the Delete key), which would go on to the
+//!   window; which of the two a typed chord does is a window run's to
+//!   show;
 //! - dropping the bar leaves the application no main menu, clears Quit's
 //!   target and drops the quit requests; AppKit keeps the last Window menu
 //!   and its first Services menu, and a bar built again is the
@@ -53,6 +61,7 @@ mod mac {
         NSApplication, NSApplicationDelegate, NSEvent, NSEventModifierFlags as Flags, NSEventType,
         NSMenu, NSMenuItem, NSWindow,
     };
+    use objc2_core_graphics_03::{CGEvent, CGEventFlags};
     use objc2_foundation_03::{NSObject, NSPoint, NSProcessInfo, NSString};
 
     const PRIMARY: Modifiers = Modifiers::PRIMARY;
@@ -280,7 +289,7 @@ mod mac {
                 format!("Export | kuiCommand: | cmd+\"E\" | {}", tag(EXPORT)),
                 "---".to_owned(),
                 format!("Send | kuiCommand: | cmd+\"\\r\" | {}", tag(SEND)),
-                format!("Remove | kuiCommand: | cmd+\"\\u{{7f}}\" | {}", tag(REMOVE)),
+                format!("Remove | kuiCommand: | cmd+\"\\u{{8}}\" | {}", tag(REMOVE)),
             ],
             &[
                 "Undo | undo: | cmd+\"z\" | 0".to_owned(),
@@ -339,9 +348,8 @@ mod mac {
     /// A key-down with `flags` that types `characters`, and `shifted` with
     /// Shift applied, as the window server makes one on a US layout
     /// (Shift-Cmd-Z types `z`, and `Z` with Shift), a second after the
-    /// last. AppKit does not take a key it made itself from a
-    /// `CGEventCreateKeyboardEvent` here, with no window, so the test makes
-    /// its keys with the characters those carry.
+    /// last. AppKit matches such a key by its characters, as it does a
+    /// typed one for every key but Delete ([`typed`]).
     fn key(characters: &str, shifted: &str, flags: Flags, code: u16) -> Retained<NSEvent> {
         let (characters, shifted) = (NSString::from_str(characters), NSString::from_str(shifted));
         let time = TIME.get() + 1.0;
@@ -368,10 +376,23 @@ mod mac {
         event.expect("a key event")
     }
 
+    /// The key-down the key with `code` makes with `flags`, as AppKit makes
+    /// one from the window server's `CGEvent`: its characters are the
+    /// keyboard layout's, so a check spells its item from them for a
+    /// character key, and AppKit reads the key code too, which it needs for
+    /// the Delete key (code 51, U+007F) and Forward Delete (117, U+F728).
+    /// Each check makes its own: one a menu has passed by may keep missing.
+    fn typed(code: u16, flags: CGEventFlags) -> Retained<NSEvent> {
+        let event = CGEvent::new_keyboard_event(None, code, true).expect("a key event");
+        CGEvent::set_flags(Some(&event), flags);
+        NSEvent::eventWithCGEvent(&event).expect("AppKit's key event")
+    }
+
     /// Each chord reaches its own action, once, typed as the window server
-    /// types it: Enter and Backspace leave Shift out, a function key keeps
-    /// it. One no item holds reaches none; an item its receiver refuses is
-    /// taken and runs nothing.
+    /// types it: Enter leaves Shift out, a function key and the Delete key
+    /// keep it. One no item holds reaches none; an item its receiver
+    /// refuses runs nothing, and takes a key made by hand but not a typed
+    /// Delete key.
     fn chords_reach_their_actions(main: &NSMenu, calls: &AtomicUsize) {
         let cmd = Flags::Command;
         let shift = cmd | Flags::Shift;
@@ -385,8 +406,6 @@ mod mac {
             ("\r", "\r", cmd, 36, ("kuiCommand:", tag(SEND))),
             // Shift left out: Cmd-Return takes Shift-Cmd-Return too.
             ("\r", "\r", shift, 36, ("kuiCommand:", tag(SEND))),
-            ("\u{7F}", "\u{7F}", cmd, 51, ("kuiCommand:", tag(REMOVE))),
-            ("\u{7F}", "\u{7F}", shift, 51, ("kuiCommand:", tag(REMOVE))),
             ("\u{F709}", "\u{F709}", f6, 97, ("kuiCommand:", tag(GRID))),
         ];
         for (characters, shifted, flags, code, action) in chords {
@@ -395,6 +414,16 @@ mod mac {
             assert!(taken, "{typed} is taken");
             assert_eq!(ran(), [action], "{typed}");
         }
+        // The Delete key, typed: Remove, spelled `NSBackspaceCharacter`,
+        // takes Cmd-Delete, and Shift is kept.
+        let delete = typed(51, CGEventFlags::MaskCommand);
+        assert!(main.performKeyEquivalent(&delete), "Cmd-Delete is taken");
+        assert_eq!(ran(), [("kuiCommand:", tag(REMOVE))], "by Remove");
+        let shift_delete = typed(51, CGEventFlags::MaskCommand | CGEventFlags::MaskShift);
+        assert!(
+            !main.performKeyEquivalent(&shift_delete),
+            "Shift-Cmd-Delete is unbound"
+        );
         let unbound = [
             ("k", "k", cmd, 40),
             // Export is Shift-Cmd-E alone.
@@ -407,13 +436,22 @@ mod mac {
             assert!(!taken, "{}{shifted:?} is unbound", modifiers(flags));
         }
         assert!(ran().is_empty(), "the control: nothing ran");
-        // A greyed item still takes its chord: it never reaches the window.
+        // A refused item takes a key made by hand with its chord's
+        // characters, and runs nothing.
         VALID.set(false);
         for (characters, code) in [("c", 8), (",", 43)] {
             let taken = main.performKeyEquivalent(&key(characters, characters, cmd, code));
             assert!(taken, "{characters:?}: a refused item takes its chord");
         }
         assert!(ran().is_empty(), "a refused item runs nothing");
+        // A refused Remove takes no typed Cmd-Delete, as a greyed item takes
+        // no typed key (`appkit_reads_shift_from_the_character`): the menu
+        // leaves it for the window's key handling.
+        assert!(
+            !main.performKeyEquivalent(&typed(51, CGEventFlags::MaskCommand)),
+            "a refused Remove takes no typed Cmd-Delete"
+        );
+        assert!(ran().is_empty(), "nor runs anything");
         VALID.set(true);
         assert_eq!(calls.load(Ordering::Relaxed), 0);
         assert!(main.performKeyEquivalent(&key("q", "q", cmd, 12)), "Quit");
@@ -422,26 +460,35 @@ mod mac {
     }
 
     /// Whether a main menu of one item, `equivalent` with `mask`, takes
-    /// `event`.
+    /// `event`: an item greyed, or with `receiver`, one that runs when it is
+    /// taken, unless the receiver refuses it ([`VALID`]).
     fn one_item_takes(
         mtm: MainThreadMarker,
         app: &NSApplication,
-        equivalent: &str,
-        mask: Flags,
+        (equivalent, mask): (&str, Flags),
+        receiver: Option<&Receiver>,
         event: &NSEvent,
     ) -> bool {
+        let action = if receiver.is_some() {
+            sel!(kuiCommand:)
+        } else {
+            sel!(probe:)
+        };
         // SAFETY: AppKit's initializer: a title, an action taking a sender
-        // (with no target the item is greyed and still takes its chord)
-        // and a key equivalent, all non-nil.
+        // (with no target the item is greyed, and still takes a chord
+        // matched by its characters) and a key equivalent, all non-nil.
         let item = unsafe {
             NSMenuItem::initWithTitle_action_keyEquivalent(
                 mtm.alloc(),
                 &NSString::from_str("Probe"),
-                Some(sel!(probe:)),
+                Some(action),
                 &NSString::from_str(equivalent),
             )
         };
         item.setKeyEquivalentModifierMask(mask);
+        // SAFETY: an item's target is weak, so the item never holds
+        // `receiver` past its life.
+        unsafe { item.setTarget(receiver.map(|receiver| -> &AnyObject { receiver })) };
         let (main, menu, opener) = (NSMenu::new(mtm), NSMenu::new(mtm), NSMenuItem::new(mtm));
         menu.addItem(&item);
         opener.setSubmenu(Some(&menu));
@@ -449,18 +496,28 @@ mod mac {
         app.setMainMenu(Some(&main));
         let taken = main.performKeyEquivalent(event);
         app.setMainMenu(None);
+        let runs = taken && receiver.is_some() && VALID.get();
+        assert_eq!(ran().len(), usize::from(runs), "the item ran if it runs");
         taken
     }
 
     /// The matching the host's spelling rests on (`key_equivalent`):
     /// AppKit matches a character key by the character the key types with
-    /// Shift and leaves Shift out, and the Delete key types
-    /// `NSDeleteCharacter`, which an item spelled `NSBackspaceCharacter`
-    /// does not take.
+    /// Shift and leaves Shift out, and a typed Delete key by its key code,
+    /// as the item spelled `NSBackspaceCharacter`, keeping Shift; a typed
+    /// key passes a greyed item by.
     fn appkit_reads_shift_from_the_character(mtm: MainThreadMarker, app: &NSApplication) {
         let (cmd, shift) = (Flags::Command, Flags::Command | Flags::Shift);
         let takes = |equivalent, mask, event: Retained<NSEvent>| {
-            one_item_takes(mtm, app, equivalent, mask, &event)
+            one_item_takes(mtm, app, (equivalent, mask), None, &event)
+        };
+        // SAFETY: `new` on an NSObject subclass with no ivars, on the main
+        // thread.
+        let receiver: Retained<Receiver> = unsafe { msg_send![mtm.alloc::<Receiver>(), init] };
+        // A typed Delete key reaches an item that runs (a greyed one does
+        // not take it, unlike a chord matched by its characters).
+        let runs = |equivalent, mask, event: Retained<NSEvent>| {
+            one_item_takes(mtm, app, (equivalent, mask), Some(&receiver), &event)
         };
         let cmd_z = || key("z", "z", cmd, 6);
         let shift_cmd_z = || key("z", "Z", shift, 6);
@@ -481,12 +538,53 @@ mod mac {
             !takes("1", shift, shift_cmd_1()),
             "1 with Shift never fires"
         );
-        let delete = || key("\u{7F}", "\u{7F}", cmd, 51);
-        assert!(
-            takes("\u{7F}", cmd, delete()),
-            "Delete types NSDeleteCharacter"
+        // The Delete key, typed, carries `NSDeleteCharacter` and is matched
+        // by its key code: an item spelled `NSBackspaceCharacter` takes it,
+        // one spelled `NSDeleteCharacter` does not, and Shift is kept; a
+        // greyed item does not take it. A key made by hand with its
+        // characters matches the other way, so it does not stand in for a
+        // typed one (the A4 R2-1 window proof shows the typed matching).
+        let typed_cmd = CGEventFlags::MaskCommand;
+        let typed_shift = typed_cmd | CGEventFlags::MaskShift;
+        let delete = || typed(51, typed_cmd);
+        assert_eq!(
+            delete().characters().map(|c| c.to_string()),
+            Some("\u{7F}".to_owned()),
+            "a typed Delete carries NSDeleteCharacter"
         );
-        assert!(!takes("\u{8}", cmd, delete()), "not NSBackspaceCharacter");
+        assert!(
+            runs("\u{8}", cmd, delete()),
+            "NSBackspaceCharacter takes it"
+        );
+        assert!(!runs("\u{7F}", cmd, delete()), "NSDeleteCharacter does not");
+        assert!(runs("\u{8}", shift, typed(51, typed_shift)), "Shift kept");
+        assert!(!runs("\u{8}", cmd, typed(51, typed_shift)), "both ways");
+        assert!(!runs("\u{8}", shift, delete()), "and the other");
+        assert!(!takes("\u{8}", cmd, delete()), "a greyed item does not");
+        let by_hand = || key("\u{7F}", "\u{7F}", cmd, 51);
+        assert!(takes("\u{7F}", cmd, by_hand()), "by hand: the characters");
+        assert!(!takes("\u{8}", cmd, by_hand()), "by hand: not the key code");
+        // A typed character key too runs an enabled item and passes by a
+        // greyed or refused one, which a key made by hand with its
+        // characters does not. The item is spelled what the key types, so
+        // the rows hold on any layout.
+        let typed_c = || typed(8, typed_cmd);
+        let c = typed_c()
+            .charactersIgnoringModifiers()
+            .map(|c| c.to_string());
+        let c = c.as_deref().expect("key code 8 types a character");
+        assert!(runs(c, cmd, typed_c()), "a typed character key");
+        assert!(
+            !takes(c, cmd, typed_c()),
+            "a greyed item takes no typed key"
+        );
+        VALID.set(false);
+        assert!(!runs(c, cmd, typed_c()), "nor a refused one");
+        VALID.set(true);
+        assert!(
+            takes(c, cmd, key(c, c, cmd, 8)),
+            "by hand, a greyed one does"
+        );
         // A function key keeps Shift, both ways.
         let fn_cmd = cmd | Flags::Function;
         let left = || key("\u{F702}", "\u{F702}", fn_cmd, 123);
@@ -501,13 +599,20 @@ mod mac {
         let forward = || key("\u{F728}", "\u{F728}", fn_cmd, 117);
         assert!(takes("\u{F728}", cmd, forward()), "Forward Delete");
         assert!(!takes("\u{7F}", cmd, forward()), "is not Backspace");
+        let typed_forward = || typed(117, typed_cmd | CGEventFlags::MaskSecondaryFn);
+        assert!(runs("\u{F728}", cmd, typed_forward()), "typed too");
+        assert!(!runs("\u{8}", cmd, typed_forward()), "and is not Backspace");
+        assert!(
+            !runs("\u{F728}", cmd, delete()),
+            "and Delete is not Forward Delete"
+        );
         let enter = key("\u{3}", "\u{3}", cmd, 76);
         assert!(!takes("\r", cmd, enter), "the keypad's Enter is not Return");
     }
 
-    /// With no responder for its action, an item is greyed, and its chord
-    /// is taken and runs nothing; the application's own actions stay
-    /// enabled.
+    /// With no responder for its action, an item is greyed, and its chord,
+    /// made by hand, is taken and runs nothing; the application's own
+    /// actions stay enabled.
     fn items_with_no_responder_are_greyed(main: &NSMenu) {
         let (app_menu, edit) = (submenu(main, 0), submenu(main, 2));
         app_menu.update();
@@ -517,7 +622,10 @@ mod mac {
         assert!(item(&app_menu, 0).isEnabled(), "the control: About");
         assert!(item(&app_menu, 10).isEnabled(), "Quit, on its target");
         let copy = key("c", "c", Flags::Command, 8);
-        assert!(main.performKeyEquivalent(&copy), "Cmd-C is still taken");
+        assert!(
+            main.performKeyEquivalent(&copy),
+            "Cmd-C made by hand is still taken"
+        );
         assert!(ran().is_empty(), "and runs nothing");
     }
 

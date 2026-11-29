@@ -175,19 +175,19 @@ pub struct WindowOptions {
     /// the build on a bar that breaks a rule, and [`CheckedBar::new`]
     /// returns the rule. Until the text view answers Edit's actions and
     /// `kuiCommand:`, an Edit menu's items and the app's own items are
-    /// greyed and still take their chords: a field never gets Cmd-A,
-    /// Cmd-C, Cmd-V, Cmd-X, Cmd-Z or Shift-Cmd-Z as keys, and an app's item
-    /// runs nothing (see [`DEFAULT_MENU_BAR`]).
+    /// greyed and run nothing; whether their chords then reach a field as
+    /// keys is still to be shown in a window (see [`DEFAULT_MENU_BAR`]).
     pub menu_bar: CheckedBar,
 }
 
 /// The menu bar a window opens with by default: the app menu and Window.
 ///
 /// [`kui_types::STANDARD_BAR`]'s Edit menu joins it once the text view
-/// answers Edit's actions. Until then AppKit would grey every Edit item,
-/// and a greyed item's menu still takes its chord (kui-host's
-/// `tests/menu_bar.rs`, `chords_reach_their_actions`), so Cmd-A, Cmd-C,
-/// Cmd-V, Cmd-X, Cmd-Z and Shift-Cmd-Z would never reach a field as keys.
+/// answers Edit's actions. Until then AppKit would grey every Edit item, so
+/// Cmd-A, Cmd-C, Cmd-V, Cmd-X, Cmd-Z and Shift-Cmd-Z would run nothing, and
+/// would not reach a field as keys either if a greyed item takes its chord.
+/// Headless, AppKit's menu takes a key made by hand and passes by one made
+/// from a `CGEvent` (kui-host's `tests/menu_bar.rs`); a window run decides.
 pub const DEFAULT_MENU_BAR: CheckedBar = assert_bar(&[Menu::app(&[]), Menu::Window]);
 
 impl Default for WindowOptions {

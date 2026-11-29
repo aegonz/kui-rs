@@ -119,9 +119,11 @@ pub enum ShortcutKey {
 /// field (Cmd-Left, Cmd-Right, Cmd-Up and Cmd-Down move to a line's or the
 /// text's ends, with Shift they select to there, and Cmd-Backspace deletes to
 /// the line's start), and a menu item that holds such a chord takes it from
-/// every field, even while it is greyed: AppKit's menu takes a greyed
-/// item's chord and runs nothing. New keys may be added, so a match outside
-/// this crate needs a wildcard arm.
+/// every field while it is enabled. Whether a greyed one does too is a
+/// window run's to show: headless, AppKit's menu passes a typed key by a
+/// greyed item and takes one made by hand (kui-host's `tests/menu_bar.rs`).
+/// New keys may be added, so a match outside this crate needs a wildcard
+/// arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum NamedKey {
@@ -131,7 +133,8 @@ pub enum NamedKey {
     /// chord does not take.
     Enter,
     /// Backspace, the key that deletes backward (the Delete key on a Mac).
-    /// Not with Shift, as Enter.
+    /// Not with Shift yet: AppKit keeps Shift for it headless, but no window
+    /// has shown Shift-Cmd-Delete reaching its own item.
     Backspace,
     /// Delete, the key that deletes forward (Forward Delete on a Mac).
     Delete,
@@ -252,7 +255,8 @@ impl Item {
     }
 
     /// The app may disable it at run time; it starts enabled. A disabled
-    /// item still takes its shortcut on macOS and runs nothing.
+    /// item runs nothing on macOS; whether its shortcut then reaches the
+    /// focused view as a key is still to be shown in a window.
     #[must_use]
     pub const fn gated(mut self) -> Self {
         self.gated = true;
@@ -381,10 +385,11 @@ impl Menu {
 
 /// The bar with only the built-in menus: the app menu, Edit and Window.
 ///
-/// On macOS an Edit item no responder answers is greyed, and AppKit's menu
-/// still takes its chord and runs nothing, so until a host's text view
-/// answers Edit's actions this bar takes Cmd-A, Cmd-C, Cmd-V, Cmd-X, Cmd-Z
-/// and Shift-Cmd-Z from every field.
+/// On macOS an Edit item no responder answers is greyed and runs nothing,
+/// so until a host's text view answers Edit's actions this bar's Cmd-A,
+/// Cmd-C, Cmd-V, Cmd-X, Cmd-Z and Shift-Cmd-Z do nothing, unless a greyed
+/// item leaves its chord to the field as a key, which a window run is
+/// still to show.
 pub const STANDARD_BAR: &[Menu] = &[Menu::app(&[]), Menu::Edit, Menu::Window];
 
 const PRIMARY: Modifiers = Modifiers::PRIMARY;
@@ -524,7 +529,8 @@ pub enum MenuRule {
     BadKey,
     /// A shortcut holds Shift with a key other than a letter from `a` to
     /// `z`, a function key or a named key but Enter and Backspace: AppKit
-    /// could not tell it from the chord without Shift.
+    /// could not tell it from the chord without Shift, or, for Backspace, no
+    /// window has shown yet that it can.
     ShiftedKey,
     /// A shortcut the platform keeps ([`RESERVED_CHORDS`]).
     Reserved,
@@ -943,10 +949,13 @@ const fn item_rule(bar: &[Menu], m: usize, i: usize, item: &Item) -> Option<Menu
     }
 }
 
-/// Whether AppKit tells `key` held with Shift from `key` alone. It leaves
-/// Shift out when it matches a character key, Enter or Backspace, and keeps
-/// it for a key it marks as a function key (the other named keys and F1 to
-/// F20); a letter from `a` to `z` with Shift is spelled in upper case.
+/// Whether a bar may hold `key` with Shift: whether AppKit tells it from
+/// `key` alone. It leaves Shift out when it matches a character key or
+/// Enter, and keeps it for a key it marks as a function key (the other
+/// named keys and F1 to F20); a letter from `a` to `z` with Shift is
+/// spelled in upper case. Backspace is refused too, though AppKit keeps
+/// Shift for a typed Delete key headless (kui-host's `tests/menu_bar.rs`),
+/// until a window shows Shift-Cmd-Delete reaching its own item.
 const fn takes_shift(key: ShortcutKey) -> bool {
     match key {
         ShortcutKey::Char(c) => c.is_ascii_lowercase(),

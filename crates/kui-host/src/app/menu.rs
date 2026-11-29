@@ -24,9 +24,11 @@
 //! editor takes Cut,
 //! Copy and Paste. An app's item sends `kuiCommand:` with its [`tag`]. An
 //! item no responder answers, or whose responder refuses it
-//! (`validateMenuItem:`), is greyed, and the menu still takes its chord and
-//! sends nothing: the chord never reaches the window as a key
-//! (`tests/menu_bar.rs`, `chords_reach_their_actions`). Quit sends
+//! (`validateMenuItem:`), is greyed and sends nothing. Whether the menu
+//! still takes its chord is a window run's to show: headless it takes a key
+//! made by hand with the chord's characters and passes by one AppKit makes
+//! from a `CGEvent`, as it makes the window server's, which would go on to
+//! the window as a key (`tests/menu_bar.rs`). Quit sends
 //! `kuiQuit:` to the [`QuitRequests`]' target, the process's, which
 //! outlives every bar (the bar owns the requests): no item sends AppKit's
 //! `terminate:`.
@@ -105,10 +107,11 @@ pub const fn command(tag: isize) -> Option<CommandId> {
 /// `charactersIgnoringModifiers`, the character it types with Shift
 /// (Shift-Cmd-Z gives `Z`, Shift-Cmd-1 `!` on a US layout), and leaves
 /// Shift out of both masks unless the key-down has the function-key flag
-/// (an arrow, Forward Delete, Home, End, Page Up and Down, F1 to F20). So a letter
-/// held with Shift is spelled in upper case, without Shift, and
-/// [`kui_types::check_bar`] refuses Shift with the other character keys,
-/// Enter and Backspace: `tests/menu_bar.rs`,
+/// (an arrow, Forward Delete, Home, End, Page Up and Down, F1 to F20) or
+/// is the Delete key. So a letter held with Shift is spelled in upper
+/// case, without Shift, and [`kui_types::check_bar`] refuses Shift with the
+/// other character keys and Enter, and with Backspace until a window shows
+/// Shift-Cmd-Delete reaching its own item: `tests/menu_bar.rs`,
 /// `appkit_reads_shift_from_the_character`, shows `z` with the Shift mask
 /// taking Cmd-Z and not Shift-Cmd-Z, and `chords_reach_their_actions` a
 /// bar's Cmd-Return taking Shift-Cmd-Return.
@@ -130,12 +133,15 @@ fn key_char(key: ShortcutKey) -> Option<char> {
     let named = |key| match key {
         // The Return key's; the keypad's Enter types U+0003, another key.
         NamedKey::Enter => Some('\r'),
-        // `NSDeleteCharacter`, what a Delete key-down carries: AppKit does
-        // not match it to `NSBackspaceCharacter` (U+0008), so an item
-        // spelled that takes no such key (`tests/menu_bar.rs`,
-        // `appkit_reads_shift_from_the_character`, with a hand-made key and
-        // no window; a typed key and the glyph shown are a window proof's).
-        NamedKey::Backspace => Some('\u{7F}'),
+        // `NSBackspaceCharacter`. A typed Delete key-down carries
+        // `NSDeleteCharacter` (U+007F), and AppKit matches it, by its key
+        // code, to an item spelled U+0008, never to one spelled U+007F; the
+        // menu shows U+0008 as the backspace glyph and U+007F as the
+        // forward-delete one. Shown in a window (the A4 R2-1 proof,
+        // 2026-11-28) and in `tests/menu_bar.rs` with keys AppKit makes from
+        // a `CGEvent`, as the window server's are; a key made by hand with
+        // U+007F's characters matches the other way and is not a typed one.
+        NamedKey::Backspace => Some('\u{8}'),
         NamedKey::Delete => Some('\u{F728}'),
         NamedKey::ArrowUp => Some('\u{F700}'),
         NamedKey::ArrowDown => Some('\u{F701}'),
@@ -510,7 +516,7 @@ mod tests {
         assert_eq!(spelled(ShortcutKey::Function(21)), None, "past F20");
         for (key, code) in [
             (NamedKey::Enter, 0x0D),
-            (NamedKey::Backspace, 0x7F),
+            (NamedKey::Backspace, 0x08),
             (NamedKey::Delete, 0xF728),
             (NamedKey::ArrowUp, 0xF700),
             (NamedKey::ArrowDown, 0xF701),
