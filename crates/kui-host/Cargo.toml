@@ -76,6 +76,16 @@ objc2-metal-03 = { workspace = true, features = [
     "MTLTexture",
     "MTLTypes",
 ] }
+# A key-down AppKit makes from a `CGEvent`, as the window server's are:
+# a typed Delete key matches a menu item by its key code
+# (`tests/menu_bar.rs`). Both packages are in Cargo.lock already; these add
+# features, no package.
+objc2-app-kit-03 = { workspace = true, features = ["objc2-core-graphics"] }
+objc2-core-graphics-03 = { workspace = true, features = [
+    "CGEvent",
+    "CGEventTypes",
+    "CGRemoteOperation",
+] }
 # The loom models of the text client, its snapshot slot
 # (`tests/loom_ime_slot.rs`) and its protocol between the threads
 # (`tests/loom_ime_protocol.rs`), which only a `RUSTFLAGS="--cfg loom"` build
