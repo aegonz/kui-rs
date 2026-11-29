@@ -685,10 +685,11 @@ pub enum Event<'a> {
     /// [`crate::node::NodeFlags::KEYS`], then the focused node and up its
     /// ancestors with `KEYS` until one handles it, or with no focus the
     /// last root with `KEYS`. A focus that takes text gets Select All as
-    /// the text command ([`TextEvent::Command`]`(`[`TextCommand::SelectAll`]`)`),
-    /// as its Command-A key brings it, so a field handles one form, and no
-    /// node past the field hears it. One no node handles, that text command
-    /// included, makes the window beep ([`crate::phase::Phases::take_beep`]).
+    /// the text command, [`TextEvent::Command`] with
+    /// [`TextCommand::SelectAll`], as its Command-A key brings it, so a
+    /// field handles one form, and no node past the field hears it. One no
+    /// node handles, that text command included, makes the window beep
+    /// ([`crate::phase::Phases::take_beep`]).
     Command(Command),
 }
 
