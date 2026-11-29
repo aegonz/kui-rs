@@ -245,6 +245,50 @@ fn a_keys_captor_hears_select_all_before_a_text_focus() {
     );
 }
 
+/// A captor without `KEYS` hears no Select All, and the text focus gets
+/// the text command. A `KEYS` captor whose handler unmounts the text focus
+/// and passes Select All on leaves the rest of the key route to hear it as
+/// the command, as at a focus that takes no text: the panel around the
+/// field handles it, and nothing beeps.
+#[test]
+fn select_all_past_a_captor_without_keys_or_one_that_takes_the_text_away() {
+    for keys in [false, true] {
+        let mut w = Win::new();
+        let root = w.root();
+        let panel = w.add(root, "panel", [0.0, 0.0, 150.0, 100.0], how(KEYS, true));
+        let text = field().flags | NodeFlags::TEXT_INPUT;
+        let field = w.add(panel, "field", [10.0, 10.0, 100.0, 30.0], how(text, true));
+        let flags = if keys { KEYS | POINTER } else { POINTER };
+        let grip = w.add(root, "grip", [200.0, 200.0, 50.0, 50.0], how(flags, false));
+        {
+            let mut lease = w.phases.lease();
+            let pad = lease.body_mut::<Pad>(grip).unwrap();
+            pad.drags = true;
+            pad.unmounts_on = ("command SelectAll", Some(field));
+        }
+        w.frame();
+        click(&mut w, 20.0, 20.0);
+        w.send(&[down(210.0, 210.0), mv(230.0, 210.0)]);
+        assert_eq!(
+            (w.phases.focused(), w.phases.captor()),
+            (Some(field), Some(grip))
+        );
+        let log = w.send(&[command(Command::SelectAll)]);
+        if keys {
+            assert_eq!(
+                log,
+                [
+                    "grip command SelectAll @200 200",
+                    "panel command SelectAll @0 0"
+                ]
+            );
+        } else {
+            assert_eq!(log, ["field text Command(SelectAll) @10 10"]);
+        }
+        assert!(!w.phases.take_beep(), "keys: {keys}");
+    }
+}
+
 /// A command is the user's activity, and carries its stamps.
 #[test]
 fn a_command_is_user_activity_with_its_stamps() {

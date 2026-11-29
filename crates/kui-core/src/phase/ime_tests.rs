@@ -10,8 +10,8 @@ use kui_types::{ImeMode, ImeSnapshot, Rect};
 use super::dispatch_tests::{As, PLAIN, Pad, Win, down, mv, stamp, up, wheel};
 use super::*;
 use crate::input::{
-    EditDirection, EditUnit, ImeReplace, Input, Key, Modifiers, NamedKey, Point, Text, TextCommand,
-    TextEntry, TextEvent, TextInput, Utf16Range,
+    Command, EditDirection, EditUnit, ImeReplace, Input, Key, Modifiers, NamedKey, Point, Text,
+    TextCommand, TextEntry, TextEvent, TextInput, Utf16Range,
 };
 use crate::slots::At;
 
@@ -22,8 +22,9 @@ const FIELD: NodeFlags = NodeFlags::from_bits(
         | NodeFlags::TEXT_INPUT.bits(),
 );
 
-/// A text field: it applies what it is sent to its buffer, Escape unmarks
-/// it, and a down puts the caret at the start. Every text event, key, down
+/// A text field: it applies what it is sent to its buffer, Escape and a
+/// menu's Undo unmark it (as an Undo that ends the composition would), and
+/// a down puts the caret at the start. Every text event, key, command, down
 /// and focus event is a line in the window's log, as "name what".
 struct Field {
     name: &'static str,
@@ -53,6 +54,7 @@ impl Body for Field {
                 text,
                 ..
             } => format!("key {key:?} {text:?}"),
+            Event::Command(command) => format!("command {command:?}"),
             Event::Down { .. } => "down".to_owned(),
             Event::FocusGained { .. } => "gained".to_owned(),
             Event::FocusLost => "lost".to_owned(),
@@ -90,7 +92,8 @@ impl Body for Field {
             Event::Key {
                 key: Key::Named(NamedKey::Escape),
                 ..
-            } => Some(Edit::Unmark),
+            }
+            | Event::Command(Command::Undo) => Some(Edit::Unmark),
             Event::Down { .. } => Some(Edit::SetSelection { anchor: 0, head: 0 }),
             _ => None,
         };
@@ -1256,12 +1259,20 @@ fn a_command_that_ends_the_composition_drops_its_rest() {
     assert_eq!(t.publish().unwrap().barrier, t.seq - 1);
 }
 
+/// A menu's command, as the host sends it.
+fn menu(command: Command) -> Input {
+    Input::Command {
+        command,
+        stamp: stamp(),
+    }
+}
+
 /// A menu's Select All while the owner is marked: the owner gets the text
 /// command, as from its Command-A key, with no number of its own, so the
 /// barrier never drops it. The owner's edit ends the composition, which
 /// the next publish shows with no text input after it: the barrier rises
 /// to the last text input, and the change the core did not predict raises
-/// `foreign`. The composition's rest is then dropped.
+/// `foreign`. The composition's rest is then dropped, and a new one lives.
 #[test]
 fn a_menus_select_all_ends_the_composition_and_drops_its_rest() {
     let mut t = Ime::new();
@@ -1269,10 +1280,7 @@ fn a_menus_select_all_ends_the_composition_and_drops_its_rest() {
     let start = t.seq;
     t.w.send(&[k]);
     let foreign = t.publish().unwrap().foreign;
-    let all = Input::Command {
-        command: crate::input::Command::SelectAll,
-        stamp: stamp(),
-    };
+    let all = menu(Command::SelectAll);
     assert_eq!(t.w.send(&[all]), ["a text Command(SelectAll)".to_owned()]);
     assert!(!t.w.phases.take_beep(), "the owner handled it");
     let published = t.publish().unwrap();
@@ -1282,6 +1290,64 @@ fn a_menus_select_all_ends_the_composition_and_drops_its_rest() {
     let ka = t.continues(mark, "ka", start);
     assert!(t.w.send(&[ka]).is_empty());
     assert_eq!((t.w.phases.ime_dead(), t.text(t.a)), (1, "k".to_owned()));
+    let x = t.fresh(mark, "x");
+    assert_eq!(t.w.send(&[x]), [marked("a", "x")], "a new composition");
+    assert_eq!((t.w.phases.ime_dead(), t.text(t.a)), (1, "x".to_owned()));
+}
+
+/// The same with the composition's rest in the same dispatch, no publish
+/// between: the rest's own question to the marked owner sees the mark
+/// gone, and the rest is dropped.
+#[test]
+fn a_menus_select_all_drops_the_rest_of_the_same_dispatch() {
+    let mut t = Ime::new();
+    let k = t.fresh(mark, "k");
+    let start = t.seq;
+    let ka = t.continues(mark, "ka", start);
+    assert_eq!(
+        t.w.send(&[k, menu(Command::SelectAll), ka]),
+        [marked("a", "k"), "a text Command(SelectAll)".to_owned()]
+    );
+    assert_eq!((t.w.phases.ime_dead(), t.text(t.a)), (1, "k".to_owned()));
+    assert_eq!(t.publish().unwrap().barrier, t.seq - 1);
+}
+
+/// At an owner with nothing marked, a menu's Select All changes the
+/// selection the core did not predict: `foreign` rises, so a replacement
+/// range the host read before it is refused.
+#[test]
+fn a_menus_select_all_at_an_unmarked_owner_is_foreign() {
+    let mut t = Ime::new();
+    let ab = t.fresh(insert, "ab");
+    t.w.send(&[ab]);
+    let before = t.publish().unwrap();
+    t.w.send(&[menu(Command::SelectAll)]);
+    let after = t.publish().unwrap();
+    assert_eq!(after.foreign, before.foreign.wrapping_add(1));
+    let selected = after.text.map(|text| text.selected);
+    assert_eq!(selected, Some(Utf16Range { start: 0, end: 2 }));
+    assert_eq!(after.barrier, before.barrier, "nothing was marked");
+}
+
+/// Any other command that reaches the owner and ends its composition (an
+/// Undo, once a field keeps a history) is seen by the next question, as a
+/// key's change is: the barrier rises and the composition's rest is
+/// dropped.
+#[test]
+fn a_menu_command_that_ends_the_composition_is_seen() {
+    let mut t = Ime::new();
+    let k = t.fresh(mark, "k");
+    let start = t.seq;
+    t.w.send(&[k]);
+    t.publish().unwrap();
+    assert_eq!(t.w.send(&[menu(Command::Undo)]), ["a command Undo"]);
+    assert!(!t.w.phases.take_beep());
+    let published = t.publish().unwrap();
+    assert_eq!(published.barrier, t.seq);
+    assert_eq!(published.text.and_then(|text| text.marked), None);
+    let ka = t.continues(mark, "ka", start);
+    assert!(t.w.send(&[ka]).is_empty());
+    assert_eq!(t.w.phases.ime_dead(), 1);
 }
 
 /// The text state lives boxed in the input state, its owner inline
