@@ -843,21 +843,7 @@ fn typing_latin_editing_commands_selection_actions_and_tab_focus() {
         head: full_len,
     };
     assert_eq!(primary_sel(&mut phases, st), all);
-    // Edit's Select All, a menu's command, selects as Cmd-A does.
-    send_inputs(
-        &mut phases,
-        &mut pending,
-        &mut delta,
-        &key_tap(NamedKey::ArrowRight, Modifiers::SUPER),
-    );
-    assert_eq!(primary_sel(&mut phases, st), Selection::caret(full_len));
-    send_inputs(
-        &mut phases,
-        &mut pending,
-        &mut delta,
-        &[command(Command::SelectAll)],
-    );
-    assert_eq!(primary_sel(&mut phases, st), all, "as its Command-A key");
+    assert_menu_select_all(&mut phases, &mut pending, &mut delta, st, all);
 
     // Cmd-Backspace deletes to start of line (or deletes selection).
     type_str(&mut phases, &mut pending, &mut delta, "alpha beta");
@@ -1039,50 +1025,60 @@ fn enter_without_on_submit_and_non_editing_keys_bubble_to_ancestor() {
         assert_eq!(*lease.state(st).unwrap().bubbled_keys.get(&lease), 6);
         assert_eq!(lease.state(st).unwrap().secondary.text(&lease), "hello");
     }
-    // A menu's Undo and Redo stop at the field, which has no history yet,
-    // so the root (a dashboard's, which would undo its layout) never hears
-    // them; Cut, Copy and Paste wait for the clipboard and bubble.
-    send_inputs(
-        &mut phases,
-        &mut pending,
-        &mut delta,
-        &[command(Command::Undo), command(Command::Redo)],
-    );
-    {
+    assert_menu_commands_at_the_field(&mut phases, &mut pending, &mut delta, st);
+    assert_eq!(phases.recheck_paint(), []);
+}
+
+/// Edit's Select All, a menu's command, selects as Command-A does (`all`),
+/// from a caret at the end.
+fn assert_menu_select_all(
+    phases: &mut Phases,
+    pending: &mut Pending,
+    delta: &mut FrameDelta,
+    st: StateId<FormState>,
+    all: Selection,
+) {
+    let right = key_tap(NamedKey::ArrowRight, Modifiers::SUPER);
+    send_inputs(phases, pending, delta, &right);
+    assert_eq!(primary_sel(phases, st), Selection::caret(all.head));
+    send_inputs(phases, pending, delta, &[command(Command::SelectAll)]);
+    assert_eq!(primary_sel(phases, st), all, "as its Command-A key");
+}
+
+/// A menu's Undo and Redo stop at the focused field, which has no history
+/// yet, so the root (a dashboard's, which would undo its layout) never
+/// hears them; Cut, Copy and Paste wait for the clipboard and bubble to
+/// the root, which counts them. With a root that takes no keys, nothing
+/// answers a Copy: one beep.
+fn assert_menu_commands_at_the_field(
+    phases: &mut Phases,
+    pending: &mut Pending,
+    delta: &mut FrameDelta,
+    st: StateId<FormState>,
+) {
+    let bubbled = |phases: &mut Phases| {
         let lease = phases.lease();
-        assert_eq!(*lease.state(st).unwrap().bubbled_keys.get(&lease), 6);
-    }
+        *lease.state(st).unwrap().bubbled_keys.get(&lease)
+    };
+    let undo_redo = [command(Command::Undo), command(Command::Redo)];
+    send_inputs(phases, pending, delta, &undo_redo);
+    assert_eq!(bubbled(phases), 6);
     assert!(!phases.take_beep(), "the field answered them");
-    send_inputs(
-        &mut phases,
-        &mut pending,
-        &mut delta,
-        &[
-            command(Command::Cut),
-            command(Command::Copy),
-            command(Command::Paste),
-        ],
-    );
+    let clipboard = [Command::Cut, Command::Copy, Command::Paste].map(command);
+    send_inputs(phases, pending, delta, &clipboard);
+    assert_eq!(bubbled(phases), 9);
     {
         let lease = phases.lease();
-        assert_eq!(*lease.state(st).unwrap().bubbled_keys.get(&lease), 9);
         assert_eq!(lease.state(st).unwrap().secondary.text(&lease), "hello");
     }
     assert!(!phases.take_beep(), "the root answered them");
-    // With a root that takes no keys, nothing answers a Copy: one beep.
     {
         let mut lease = phases.lease();
         let root = lease.root();
         lease.set_flags(root, NodeFlags::NONE).unwrap();
     }
-    send_inputs(
-        &mut phases,
-        &mut pending,
-        &mut delta,
-        &[command(Command::Copy)],
-    );
+    send_inputs(phases, pending, delta, &[command(Command::Copy)]);
     assert!(phases.take_beep());
-    assert_eq!(phases.recheck_paint(), []);
 }
 
 fn assert_pointer_clicks_and_drag_at_scale(scale: f32) {

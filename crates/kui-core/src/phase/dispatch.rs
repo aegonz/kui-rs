@@ -1389,7 +1389,7 @@ impl Phases {
     ) -> Option<NodeId> {
         let captor = self.key_captor().filter(|&node| node != owner);
         self.fill_focus_path(owner);
-        if self.to_captor(captor, event, stamp, now) {
+        if self.captor_handles(captor, event, stamp, now) {
             return captor;
         }
         if self.text_owner() == Some(owner) {
@@ -2215,7 +2215,7 @@ impl Phases {
         if let Some(focus) = self.input.focus {
             self.fill_focus_path(focus);
         }
-        if self.to_captor(captor, event, stamp, now) {
+        if self.captor_handles(captor, event, stamp, now) {
             return captor;
         }
         self.past_captor(captor, event, stamp, now)
@@ -2228,7 +2228,7 @@ impl Phases {
 
     /// `event` to `captor`, when there is one, at its origin: whether it
     /// handled it.
-    fn to_captor(
+    fn captor_handles(
         &mut self,
         captor: Option<NodeId>,
         event: &Event<'_>,
