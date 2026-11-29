@@ -261,6 +261,17 @@ pub enum InputEvent {
         /// Event timestamp.
         timestamp: EventTimestamp,
     },
+
+    /// A menu item, or its shortcut, raised `command` for the window. It
+    /// takes no number: the window's channel keeps it in order with the
+    /// keys around it.
+    Command {
+        /// What it asks.
+        command: kui_types::Command,
+        /// Event timestamp: the key's OS time when a shortcut raised it,
+        /// else its receipt.
+        timestamp: EventTimestamp,
+    },
 }
 
 impl InputEvent {
@@ -293,7 +304,8 @@ impl InputEvent {
             | Self::Text { timestamp, .. }
             | Self::WindowFocusGained { timestamp }
             | Self::WindowFocusLost { timestamp }
-            | Self::FileDropped { timestamp, .. } => *timestamp,
+            | Self::FileDropped { timestamp, .. }
+            | Self::Command { timestamp, .. } => *timestamp,
         }
     }
 }

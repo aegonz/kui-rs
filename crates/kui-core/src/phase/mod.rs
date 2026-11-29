@@ -4490,6 +4490,8 @@ impl Lease<'_> {
 }
 
 #[cfg(all(test, not(loom)))]
+mod command_tests;
+#[cfg(all(test, not(loom)))]
 mod cursor_tests;
 #[cfg(all(test, not(loom)))]
 mod dispatch_tests;

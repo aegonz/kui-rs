@@ -30,7 +30,7 @@ use kui_records::FrameDelta;
 use kui_render::regions::AllocRegion;
 use kui_render::{DeviceShared, RetainedTarget};
 use kui_text::FontLibrary;
-use kui_types::{Color, Size};
+use kui_types::{Color, Command, Size};
 
 use crate::drawing::clear_colour;
 use crate::glyphs::{self, GlyphWorker};
@@ -743,6 +743,17 @@ impl Harness {
                 modifiers: host_mods,
             },
             timestamp,
+        }));
+    }
+
+    /// Send a menu's `command`, as the host's view sends one when an item
+    /// or its shortcut raises it, so a test drives Undo, Paste or an app's
+    /// item with no menu.
+    pub fn command(&self, command: Command) {
+        let now = self.now();
+        self.send(WindowEvent::Input(InputEvent::Command {
+            command,
+            timestamp: EventTimestamp::new(now, now, 0),
         }));
     }
 

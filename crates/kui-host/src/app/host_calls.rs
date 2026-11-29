@@ -1,5 +1,6 @@
-//! Fire-and-forget host calls: cursor, cursor visibility, pointer grab and
-//! the window's background colour.
+//! Fire-and-forget host calls: cursor, cursor visibility, pointer grab,
+//! the window's background colour, and the beep for a command nothing
+//! answered.
 //!
 //! The text view's mode is not one: it rides in the text client's snapshot
 //! (`kui_types::ImeSnapshot::mode`), with the answer it goes with.
@@ -48,6 +49,9 @@ pub struct HostCalls {
     pub grab: Option<CursorGrabMode>,
     /// Native window background colour (`F-219`, `NSWindow` / content layer).
     pub background: Option<Color>,
+    /// The system beep: a menu's command reached no node that handled it.
+    /// Beeps owed between two takes sound once.
+    pub beep: bool,
 }
 
 impl HostCalls {
@@ -68,16 +72,18 @@ impl HostCalls {
         self.cursor_visible = newer.cursor_visible.or(self.cursor_visible);
         self.grab = newer.grab.or(self.grab);
         self.background = newer.background.or(self.background);
+        self.beep |= newer.beep;
     }
 
     /// The calls carried, in the order the host makes them: the cursor's
-    /// three, then the background.
+    /// three, the background, then the beep.
     pub fn in_order(self) -> impl Iterator<Item = HostCall> {
         [
             self.cursor.map(HostCall::Cursor),
             self.cursor_visible.map(HostCall::CursorVisible),
             self.grab.map(HostCall::Grab),
             self.background.map(HostCall::Background),
+            self.beep.then_some(HostCall::Beep),
         ]
         .into_iter()
         .flatten()
@@ -95,6 +101,8 @@ pub enum HostCall {
     Grab(CursorGrabMode),
     /// Native window background colour (`F-219`).
     Background(Color),
+    /// The system beep.
+    Beep,
 }
 
 /// Where a [`HostCallCell`] sends its wake: in production the window's
@@ -210,6 +218,8 @@ pub trait HostCallTarget {
     fn set_background(&self, color: Color) {
         let _ = color;
     }
+    /// The system beep (macOS: `NSBeep`).
+    fn beep(&self) {}
 }
 
 /// A winit window as the host calls' target.
@@ -240,6 +250,13 @@ impl HostCallTarget for WindowCalls<'_> {
         #[cfg(not(target_os = "macos"))]
         let _ = color;
     }
+
+    fn beep(&self) {
+        // The host makes its calls on the main thread, where AppKit's beep
+        // is called; it plays the user's alert sound and returns at once.
+        #[cfg(target_os = "macos")]
+        objc2_app_kit_03::NSBeep();
+    }
 }
 
 /// Host: make window `id`'s taken `calls` on `target`, in
@@ -261,6 +278,7 @@ pub fn make_host_calls(calls: HostCalls, target: &impl HostCallTarget, id: Windo
                 }
             }
             HostCall::Background(color) => target.set_background(color),
+            HostCall::Beep => target.beep(),
         }
     }
 }
@@ -334,6 +352,10 @@ mod tests {
 
         fn set_background(&self, color: Color) {
             self.0.lock().push(HostCall::Background(color));
+        }
+
+        fn beep(&self) {
+            self.0.lock().push(HostCall::Beep);
         }
     }
 
@@ -410,6 +432,7 @@ mod tests {
             cursor_visible: Some(true),
             grab: Some(CursorGrabMode::Confined),
             background: Some(bg),
+            beep: true,
         };
         let recorder = Recorder::default();
         make_host_calls(calls, &recorder, WindowId::next());
@@ -420,9 +443,10 @@ mod tests {
                 HostCall::CursorVisible(true),
                 HostCall::Grab(CursorGrabMode::Confined),
                 HostCall::Background(bg),
+                HostCall::Beep,
             ],
-            "background follows the cursor's calls, and a failed grab stops \
-             nothing after it"
+            "background follows the cursor's calls, the beep comes last, and \
+             a failed grab stops nothing after it"
         );
         let only_visible = HostCalls {
             cursor_visible: Some(false),
@@ -460,6 +484,26 @@ mod tests {
             "newest background wins and runs after cursor in fixed order"
         );
         assert!(cell.take().is_empty());
+    }
+
+    /// Beeps written between two takes sound once, and a newer write that
+    /// carries none keeps the one owed; an empty take owes none.
+    #[test]
+    fn beeps_owed_between_takes_sound_once() {
+        let (cell, sink) = HostCallCell::counting(WindowId::next());
+        let beep = HostCalls {
+            beep: true,
+            ..HostCalls::default()
+        };
+        cell.write(beep);
+        cell.write(beep);
+        cell.write(cursor(CursorIcon::Pointer));
+        assert_eq!(sink.wakes(), 1, "one wake for the drain");
+        assert_eq!(
+            cell.take().in_order().collect::<Vec<_>>(),
+            [HostCall::Cursor(CursorIcon::Pointer), HostCall::Beep],
+        );
+        assert!(cell.take().is_empty(), "the beep was taken");
     }
 
     /// The cursor hidden and shown again within one drain: the newest

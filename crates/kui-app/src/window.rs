@@ -509,6 +509,10 @@ fn translate(event: &InputEvent, pending: &mut Pending) -> bool {
         InputEvent::WindowFocusLost { timestamp } => Input::Blur {
             stamp: stamp(timestamp),
         },
+        InputEvent::Command { command, timestamp } => Input::Command {
+            command: *command,
+            stamp: stamp(timestamp),
+        },
         InputEvent::Text {
             input,
             entry,
@@ -1514,11 +1518,12 @@ impl CoreWindow {
         self.target
     }
 
-    /// The cursor to the host, when it changed: a lock and a wake only
-    /// then.
+    /// The cursor to the host, when it changed, and the beep a command
+    /// nothing handled owes: a lock and a wake only then.
     fn send_cursor(&mut self) {
         let calls = HostCalls {
             cursor: self.phases.take_cursor().map(cursor),
+            beep: self.phases.take_beep(),
             ..HostCalls::default()
         };
         if let Some(cell) = &self.host_calls {

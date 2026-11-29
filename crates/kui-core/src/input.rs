@@ -42,6 +42,10 @@ pub use kui_types::{
     Utf16Range,
 };
 
+/// What a menu item, or its shortcut, asks of a window
+/// ([`Input::Command`], [`Event::Command`]).
+pub use kui_types::{Command, CommandId};
+
 pub use command::text_command;
 
 mod command;
@@ -365,6 +369,16 @@ pub enum Input {
         /// Its stamps.
         stamp: Stamp,
     },
+    /// A menu item, or its shortcut, raised `command` ([`Event::Command`]).
+    /// It takes no number: the host's channel keeps it in order with the
+    /// keys around it.
+    Command {
+        /// What it asks.
+        command: Command,
+        /// Its stamps: the key's when a shortcut raised it, else its
+        /// receipt.
+        stamp: Stamp,
+    },
 }
 
 // Every input waits in `Pending` by value; a variant that grows `Input`
@@ -385,14 +399,15 @@ impl Input {
             | Self::Blur { stamp }
             | Self::Key { stamp, .. }
             | Self::Text { stamp, .. }
-            | Self::Modifiers { stamp, .. } => stamp,
+            | Self::Modifiers { stamp, .. }
+            | Self::Command { stamp, .. } => stamp,
         }
     }
 
     /// Whether this input represents active non-synthetic user interaction
     /// (pointer move/press/release/wheel, key press/release, the text system's
-    /// text, composition or command for a key the focus's text took, or
-    /// modifier change — excluding passive/synthetic `Leave`, `Cancel`,
+    /// text, composition or command for a key the focus's text took, a
+    /// menu's command, or modifier change — excluding passive/synthetic `Leave`, `Cancel`,
     /// `Blur`, and the text system's unmark, which a blur or a click
     /// elsewhere ends a composition with).
     ///
@@ -409,6 +424,7 @@ impl Input {
                     | Self::Wheel { .. }
                     | Self::Key { .. }
                     | Self::Modifiers { .. }
+                    | Self::Command { .. }
             ),
         }
     }
@@ -660,6 +676,15 @@ pub enum Event<'a> {
     /// [`crate::node::NodeFlags::TEXT_INPUT`]; it does not bubble. By
     /// reference, so the text's payload does not widen every event.
     Text(&'a TextEvent<'a>),
+    /// A menu item, or its shortcut, asks `0` of the window. It goes the
+    /// way a key goes: to a captor with
+    /// [`crate::node::NodeFlags::KEYS`], then the focused node and up its
+    /// ancestors with `KEYS` until one handles it, or with no focus the
+    /// last root with `KEYS`. A focus that takes text gets Select All as
+    /// the text command ([`TextEvent::Command`]`(`[`TextCommand::SelectAll`]`)`),
+    /// as its Command-A key brings it, so a field handles one form. One no
+    /// node handles makes the window beep ([`crate::phase::Phases::take_beep`]).
+    Command(Command),
 }
 
 // Each hop of a chain gets its own copy, moved to its origin: `Text` holds
@@ -739,7 +764,7 @@ impl Event<'_> {
     /// ([`crate::phase::EventCx::focus`]).
     pub(crate) const fn cause(&self) -> FocusCause {
         match self {
-            Self::Key { .. } | Self::Text(_) => FocusCause::Keyboard,
+            Self::Key { .. } | Self::Text(_) | Self::Command(_) => FocusCause::Keyboard,
             Self::Move { .. }
             | Self::Down { .. }
             | Self::Up { .. }
