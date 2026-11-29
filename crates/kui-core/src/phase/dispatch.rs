@@ -192,13 +192,17 @@
 //! window's cursor only over the window.
 //!
 //! **Commands.** A menu's command ([`Input::Command`]) takes the key
-//! route, with none of a key's holding or swallowing and no focus-ring
-//! advice: a click in the menu is not a key. A focus that takes text gets
-//! Select All as the text command its Command-A key brings, after a `KEYS`
-//! captor that is not the focus, which hears it as the command first; if
-//! that captor's handler takes the text away from the focus, the rest of
-//! the key route hears it as the command. A command no node handles owes
-//! the host one beep ([`Phases::take_beep`]), however many there were.
+//! route, with none of a key's holding or swallowing. It leaves the key
+//! modality alone (a click in the menu is not a key), but a focus its
+//! handler takes is a keyboard focus, which shows the ring
+//! ([`Event::FocusGained`]). A focus that takes text gets Select All as
+//! the text command, after a `KEYS` captor that is not the focus, which
+//! hears it as the command first; when the focus does not handle it, its
+//! ancestors with `KEYS` hear it as the command, as the Command-A key goes
+//! on to them. If that captor's handler takes the text away from the
+//! focus, the rest of the key route hears it as the command. A command no
+//! node handles owes the host one beep ([`Phases::take_beep`]), however
+//! many there were.
 //!
 //! **Text input.** Text and editing commands from the host's text system
 //! ([`Input::Text`]) go to the focused node when it has
@@ -1360,8 +1364,9 @@ impl Phases {
     /// key goes. A focus that takes text gets Select All as the text
     /// command, after a captor that is not the focus, which hears it as
     /// the command first. One no node handles owes the host a beep. A
-    /// command says nothing of the focus ring's advice: a shortcut raises
-    /// one, and so does a click in the menu.
+    /// command leaves the key modality as it was, shortcut or click in the
+    /// menu; a focus its handler takes is the keyboard's
+    /// ([`Event::cause`]).
     #[inline(never)]
     fn command_input(&mut self, command: Command, stamp: Stamp, now: Instant) {
         let event = Event::Command(command);
@@ -1376,10 +1381,12 @@ impl Phases {
 
     /// Select All (`event`) at `owner`, the focus, which takes text: to the
     /// key route's captor when it takes keys and is not `owner`, then the
-    /// owner's text command. When the captor's handler took the text away
-    /// from the focus (unmounted it, or took its `TEXT_INPUT`), the rest of
-    /// the key route hears `event`, as for a focus that takes none. Returns
-    /// the node that handled it.
+    /// owner's text command, then, when the owner did not handle it, the
+    /// owner's ancestors with `KEYS` (passing the captor) as `event`, as
+    /// the Command-A key goes on. When the captor's handler took the text
+    /// away from the focus (unmounted it, or took its `TEXT_INPUT`), the
+    /// rest of the key route hears `event`, as for a focus that takes none.
+    /// Returns the node that handled it.
     fn select_all(
         &mut self,
         owner: NodeId,
@@ -1388,15 +1395,25 @@ impl Phases {
         now: Instant,
     ) -> Option<NodeId> {
         let captor = self.key_captor().filter(|&node| node != owner);
-        self.fill_focus_path(owner);
+        // As on the key route, the path is filled before the captor's
+        // handler runs. With no captor the owner's delivery fills it.
+        if captor.is_some() {
+            self.fill_focus_path(owner);
+        }
         if self.captor_handles(captor, event, stamp, now) {
             return captor;
         }
-        if self.text_owner() == Some(owner) {
-            self.owner_command(TextCommand::SelectAll, stamp, now)
-        } else {
-            self.past_captor(captor, event, stamp, now)
+        if self.text_owner() != Some(owner) {
+            return self.past_captor(captor, event, stamp, now);
         }
+        // The owner's delivery filled the focus path before its handler
+        // ran (`deliver_to_owner`), and a handler's focus ask waits for the
+        // dispatch's end, so the path is still the owner's.
+        self.owner_command(TextCommand::SelectAll, stamp, now)
+            .or_else(|| {
+                self.input.path.clone_from(&self.input.focus_path);
+                self.keys_along(1, captor, event, stamp, now)
+            })
     }
 
     /// A pointer event at `at`: to the captor, or else to the hit target
@@ -2257,7 +2274,7 @@ impl Phases {
     ) -> Option<NodeId> {
         if self.input.focus.is_some() {
             self.input.path.clone_from(&self.input.focus_path);
-            self.keys_along(heard, event, stamp, now)
+            self.keys_along(0, heard, event, stamp, now)
         } else if let Some(node) = self.key_root().filter(|&node| Some(node) != heard) {
             let hop = Hop {
                 node,
@@ -2270,18 +2287,19 @@ impl Phases {
         }
     }
 
-    /// An event on the key route along the focus path: to its first node,
-    /// then to each later one with `KEYS`, until one handles it, passing
-    /// `heard` (the captor, which heard it first). Returns the node that
-    /// handled it.
+    /// An event on the key route along the focus path from its node
+    /// `from`: to its first node (when `from` is 0), then to each later one
+    /// with `KEYS`, until one handles it, passing `heard` (the captor,
+    /// which heard it first). Returns the node that handled it.
     fn keys_along(
         &mut self,
+        from: usize,
         heard: Option<NodeId>,
         event: &Event<'_>,
         stamp: Stamp,
         now: Instant,
     ) -> Option<NodeId> {
-        for i in 0..self.input.path.len() {
+        for i in from..self.input.path.len() {
             let hop = self.input.path[i];
             if Some(hop.node) == heard
                 || (i > 0 && !has(&self.tree.table, hop.node, NodeFlags::KEYS))

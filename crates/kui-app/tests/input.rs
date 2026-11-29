@@ -84,6 +84,8 @@ struct Board {
     edits: u32,
     /// It answers the text query with its typed length.
     answers: bool,
+    /// The menu commands it heard, and the last one's stamps.
+    commands: (u32, Option<Stamp>),
 }
 
 impl Board {
@@ -99,6 +101,7 @@ impl Board {
             typed: 0,
             edits: 0,
             answers: false,
+            commands: (0, None),
         }
     }
 }
@@ -179,6 +182,7 @@ impl Body for Board {
                 self.typed += text.len();
                 self.edits += u32::from(!text.is_empty());
             }
+            Event::Command(_) => self.commands = (self.commands.0 + 1, Some(cx.stamp())),
             _ => {}
         }
         Handled::Yes
@@ -1240,6 +1244,26 @@ fn a_command_nothing_handles_beeps_once() {
     assert!(!calls.take().beep, "none owed after the take");
 }
 
+/// A menu's command reaches its handler with the OS's time for it, not
+/// the time the main thread received it, as a key does.
+#[test]
+fn a_command_keeps_its_os_time() {
+    let mut core = Core::new(None);
+    let os = core.now;
+    let received = os + Duration::from_millis(3);
+    core.event(&WindowEvent::Input(InputEvent::Command {
+        command: kui_types::Command::Undo,
+        timestamp: EventTimestamp::new(os, received, 0),
+    }));
+    core.build();
+    let root = core.core.root();
+    let mut lease = core.core.lease();
+    assert_eq!(
+        lease.body_mut::<Board>(root).unwrap().commands,
+        (1, Some(Stamp { os, received }))
+    );
+}
+
 /// The harness sends a menu's command as the host's view does, so a test
 /// drives one with no menu.
 #[test]
@@ -1459,6 +1483,35 @@ fn a_typed_key_frame_allocates_nothing() {
     assert!(
         typed >= 64 * 34,
         "every frame's keys reached the board: {typed}"
+    );
+}
+
+/// A frame of menu commands to the focused board allocates nothing: a
+/// command is a copy along the key route's buffers, which it reuses.
+#[test]
+fn a_command_frame_allocates_nothing() {
+    let mut harness = Harness::new(Env::PANEL, Board::new());
+    harness.edit(|lease| {
+        setup(lease, None);
+        let root = lease.root();
+        lease
+            .set_flags(root, POINTER_KEYS | NodeFlags::FOCUSABLE)
+            .unwrap();
+        lease.focus(Some(root));
+    });
+    harness.steps(4);
+    let mut x = 0.0;
+    harness.assert_no_allocs(64, |harness| {
+        x += 1.0;
+        // The move's write gives each tick its frame.
+        harness.pointer_move(x, 7.0);
+        harness.command(kui_types::Command::Undo);
+        harness.command(kui_types::Command::App(kui_types::CommandId(1)));
+    });
+    let (commands, _) = harness.body::<Board>(harness.root()).unwrap().commands;
+    assert!(
+        commands >= 2 * 64,
+        "every frame's commands reached the board: {commands}"
     );
 }
 

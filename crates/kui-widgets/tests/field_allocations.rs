@@ -20,7 +20,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use kui_core::input::{
-    Button as Pointer, Input, Key, Modifiers, NamedKey, Pending, Point, Stamp, Text as InputText,
+    Button as Pointer, Command, Input, Key, Modifiers, NamedKey, Pending, Point, Stamp,
+    Text as InputText,
 };
 use kui_core::layout::{EdgeInsets, Flex};
 use kui_core::node::NodeId;
@@ -415,6 +416,15 @@ fn warm_field_caret_selection_scroll_focus_and_cached_typing_allocate_nothing() 
                     stamp: Stamp::at(Instant::now()),
                 },
             ],
+        ),
+        (
+            "menu Select All and Undo",
+            [Command::SelectAll, Command::Undo]
+                .map(|command| Input::Command {
+                    command,
+                    stamp: Stamp::at(Instant::now()),
+                })
+                .to_vec(),
         ),
         (
             "tab focus to field B",

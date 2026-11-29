@@ -4,11 +4,14 @@
 //! table for the keys a single-line Latin field needs: Left and Right,
 //! alone, with Option (a word) or Command (the line), and with Shift to
 //! extend; Home and End; Backspace and Fn-Delete, alone and with Option,
-//! and Backspace with Command. Command-A selects all here too, for a
-//! window whose bar has no Edit menu and for the headless harness: on
-//! macOS it is Edit's Select All, and a bar with Edit takes the chord and
-//! sends [`super::Command::SelectAll`] instead, which reaches a focus that
-//! takes text as this same command.
+//! and Backspace with Command. Command-A selects all here too: for a
+//! window whose bar has no Edit menu, for the headless harness, and
+//! whenever Edit's Select All is greyed (as before the text view is the
+//! first responder), since a greyed item leaves its chord to the window.
+//! An enabled Select All takes the chord and sends
+//! [`super::Command::SelectAll`] instead, which a focus that takes text
+//! gets as this same command and any other focus as
+//! [`super::Event::Command`].
 //!
 //! Once the host's text view picks a key's command from AppKit, which
 //! honours the user's own bindings, [`super::Event::Key`] carries it. This
