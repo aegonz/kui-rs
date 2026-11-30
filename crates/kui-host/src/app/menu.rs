@@ -22,8 +22,9 @@
 //! first responder, the window and its delegate, the same for the main
 //! window, then the application and its delegate. A KUI window's first
 //! responder is its text view, which answers Edit's items, the app's
-//! items and the window's Minimize and Close
-//! ([`crate::window::text_view`]); a key panel's field editor takes Cut,
+//! items, the window's Minimize and Close, and the Enter Full Screen item
+//! AppKit adds (`toggleFullScreen:`) ([`crate::window::text_view`]); a
+//! key panel's field editor takes Cut,
 //! Copy and Paste. An app's item sends `kuiCommand:` with its [`tag`]. An
 //! item no responder answers, or whose responder refuses it
 //! (`validateMenuItem:`), is greyed and sends nothing, and the menu does
