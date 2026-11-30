@@ -1097,6 +1097,33 @@ impl TextView {
         // SAFETY: the borrowed handle keeps `ns_view` a live NSView for this
         // call.
         let winit: &NSView = unsafe { appkit.ns_view.cast().as_ref() };
+        Some(Self::install_over(winit, notes, host, slot, mtm))
+    }
+
+    /// A text view over `winit`, as [`Self::install`] makes it over a
+    /// window's view, for tests that run AppKit headless on the main
+    /// thread: over a view in no window, it never takes first responder,
+    /// so it answers only what is sent to it.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn install_headless(
+        winit: &NSView,
+        notes: KeyNotes,
+        host: Box<dyn TextHost>,
+        slot: ImeSlot,
+    ) -> Option<TextViewRef> {
+        let mtm = MainThreadMarker::new()?;
+        Some(Self::install_over(winit, notes, host, slot, mtm))
+    }
+
+    /// [`Self::install`]'s body, over winit's view.
+    fn install_over(
+        winit: &NSView,
+        notes: KeyNotes,
+        host: Box<dyn TextHost>,
+        slot: ImeSlot,
+        mtm: MainThreadMarker,
+    ) -> TextViewRef {
         let this = Self::alloc(mtm).set_ivars(TextViewIvars {
             winit: Weak::new(winit),
             context: OnceCell::new(),
@@ -1146,7 +1173,7 @@ impl TextView {
             window.setInitialFirstResponder(Some(&this));
         }
         this.reclaim();
-        Some(this)
+        this
     }
 
     /// Turn the text system off for good, before the window closes: secure
