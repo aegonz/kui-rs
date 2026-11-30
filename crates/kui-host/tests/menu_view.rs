@@ -1,0 +1,368 @@
+//! The text view answers the menu bar as kui-host builds it: which items
+//! it greys and what it sends, with keys typed as AppKit makes them from a
+//! `CGEvent`, as the window server's are.
+//!
+//! AppKit's menus and views are main-thread objects, so this test runs
+//! without the test harness (`harness = false`): `main` is the process's
+//! main thread. It makes the shared application but never runs it and
+//! opens no window. The view is installed over a view in no window
+//! (`TextView::install_headless`), so no item reaches it along the
+//! responder chain: the test aims the items the view answers at it, and
+//! AppKit then asks the view to validate them and sends it their actions,
+//! as it does the key window's first responder. A key is typed by its key
+//! code, found on this machine's layout, so the checks hold on any layout.
+//! No check sends an action the view refuses, so none beeps. It checks:
+//! - with Edit in the bar and a field with no selection, Cut and Copy are
+//!   greyed and a typed Cmd-C passes the menu by, to go on to the window
+//!   as a key; with a selection the same key sends Copy;
+//! - each Edit chord sends its command once, in a field and with none,
+//!   unstamped by a key (no key-down is current headless);
+//! - while a field, a password field too, has the focus, Remove
+//!   (Cmd-Backspace) is greyed and a typed Cmd-Delete passes the menu by;
+//!   with no field it sends Remove's command; Keep (Cmd-K) sends its own
+//!   in both;
+//! - a password field greys Cut and Copy, even with a selection, and
+//!   leaves Paste on;
+//! - the window's Minimize and Close are greyed in a view with no window;
+//! - a shut view greys every item it answers and sends nothing.
+
+#[cfg(target_os = "macos")]
+fn main() {
+    mac::run();
+}
+
+#[cfg(not(target_os = "macos"))]
+fn main() {
+    println!("test result: ok. 0 passed; 0 failed; 0 ignored (macOS only)");
+}
+
+#[cfg(target_os = "macos")]
+mod mac {
+    use std::cell::{Cell, RefCell};
+
+    use kui_host::app::ime_slot::{ImeSlotTx, ime_slot};
+    use kui_host::app::menu::MenuBar;
+    use kui_host::app::quit::QuitRequests;
+    use kui_host::input::{KeyNotes, TextFrom, TextInputEvent};
+    use kui_host::window::text_view::{TextHost, TextView, TextViewRef};
+    use kui_types::{
+        CheckedBar, Command, CommandId, ImeMode, ImeSnapshot, ImeSnapshotLocal, Item, Menu,
+        Modifiers, NamedKey, Rect, TextEntry, Utf16Range, assert_bar,
+    };
+    use objc2_06::rc::{Retained, autoreleasepool};
+    use objc2_06::runtime::AnyObject;
+    use objc2_06::{MainThreadMarker, msg_send};
+    use objc2_app_kit_03::{NSApplication, NSEvent, NSMenu, NSView};
+    use objc2_core_graphics_03::{CGEvent, CGEventFlags};
+
+    const PRIMARY: Modifiers = Modifiers::PRIMARY;
+    const REMOVE: CommandId = CommandId(1);
+    const KEEP: CommandId = CommandId(2);
+
+    /// An app's bar with Edit: Remove, whose chord a field types, and
+    /// Keep, the control, before Edit.
+    const BAR: CheckedBar = assert_bar(&[
+        Menu::app(&[]),
+        Menu::new(
+            "Back",
+            &[
+                Item::new("Remove", REMOVE).named(NamedKey::Backspace, PRIMARY),
+                Item::new("Keep", KEEP).key('k', PRIMARY),
+            ],
+        ),
+        Menu::Edit,
+        Menu::Window,
+    ]);
+
+    thread_local! {
+        /// The commands the view sent, each with whether a key stamped it.
+        static SENT: RefCell<Vec<(Command, bool)>> = const { RefCell::new(Vec::new()) };
+        /// The text inputs the view sent.
+        static TOLD: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// What the view sent since the last call.
+    fn sent() -> Vec<(Command, bool)> {
+        SENT.with(|sent| std::mem::take(&mut *sent.borrow_mut()))
+    }
+
+    /// The window's side, noting what the view sends.
+    struct Host;
+
+    impl TextHost for Host {
+        fn make_calls(&self) {}
+
+        fn send(&self, _: TextInputEvent, _: TextFrom) -> TextEntry {
+            let seq = TOLD.get() + 1;
+            TOLD.set(seq);
+            TextEntry::fresh(seq)
+        }
+
+        fn command(&self, command: Command, key: bool) {
+            SENT.with(|sent| sent.borrow_mut().push((command, key)));
+        }
+    }
+
+    /// The bar, the view aimed at by its items, the view's slot, and the
+    /// keys the checks type.
+    struct Fixture {
+        main: Retained<NSMenu>,
+        view: TextViewRef,
+        tx: ImeSlotTx,
+        keys: Keys,
+    }
+
+    impl Fixture {
+        /// Whether the menu takes the key with `code` typed with Command.
+        fn cmd(&self, code: u16) -> bool {
+            self.main
+                .performKeyEquivalent(&typed(code, CGEventFlags::MaskCommand))
+        }
+
+        /// The view's focus: a field in `mode` (none for `Disabled`), with
+        /// one unit selected when `selected`, taken as the view takes a
+        /// snapshot.
+        fn focus(&mut self, mode: ImeMode, selected: bool) {
+            let text = (mode != ImeMode::Disabled).then(|| {
+                let mut local = ImeSnapshotLocal::empty(Rect::ZERO);
+                local.secure = mode == ImeMode::Password;
+                if selected {
+                    local.utf16_len = 1;
+                    local.selected = Utf16Range::new(0, 1);
+                }
+                local.hide()
+            });
+            self.tx.store(ImeSnapshot {
+                owner: u64::from(text.is_some()),
+                text,
+                ..ImeSnapshot::NONE
+            });
+            self.view.sync();
+        }
+    }
+
+    pub(super) fn run() {
+        let mtm = MainThreadMarker::new().expect("the test's main is the main thread");
+        let app = NSApplication::sharedApplication(mtm);
+        let quit = QuitRequests::install(|| {}).expect("installed on the main thread");
+        let bar = MenuBar::install(&BAR, quit);
+        let root = NSView::new(mtm);
+        let (slot, tx) = ime_slot(ImeSnapshot::NONE);
+        let mut t = Fixture {
+            main: app.mainMenu().expect("the bar is the main menu"),
+            view: TextView::install_headless(&root, KeyNotes::new(), Box::new(Host), slot)
+                .expect("on the main thread"),
+            tx,
+            keys: Keys::find(),
+        };
+        aim(&t.main, &t.view);
+        let checks: [(&str, fn(&mut Fixture)); 6] = [
+            (
+                "a_greyed_copy_leaves_a_typed_cmd_c_to_the_window",
+                a_greyed_copy_leaves_a_typed_cmd_c_to_the_window,
+            ),
+            (
+                "each_edit_chord_sends_its_command",
+                each_edit_chord_sends_its_command,
+            ),
+            (
+                "remove_is_greyed_while_a_field_has_the_focus",
+                remove_is_greyed_while_a_field_has_the_focus,
+            ),
+            (
+                "a_password_field_greys_cut_and_copy",
+                a_password_field_greys_cut_and_copy,
+            ),
+            (
+                "the_window_s_items_are_greyed_with_no_window",
+                the_window_s_items_are_greyed_with_no_window,
+            ),
+            // Last: it shuts the view.
+            ("a_shut_view_greys_every_item", a_shut_view_greys_every_item),
+        ];
+        for (name, check) in checks {
+            autoreleasepool(|_| check(&mut t));
+            assert!(sent().is_empty(), "{name}: every command read");
+            println!("test menu_view::{name} ... ok");
+        }
+        drop(t);
+        drop(root);
+        drop(bar);
+        println!(
+            "test result: ok. {} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out",
+            checks.len()
+        );
+    }
+
+    /// A field with no selection greys Cut and Copy, and the menu
+    /// passes a typed Cmd-C by, to go on to the window as a key; the same
+    /// key sends Copy with a selection.
+    fn a_greyed_copy_leaves_a_typed_cmd_c_to_the_window(t: &mut Fixture) {
+        t.focus(ImeMode::Text, false);
+        assert!(!t.cmd(t.keys.c), "Copy greyed");
+        assert!(!t.cmd(t.keys.x), "Cut greyed");
+        assert!(sent().is_empty(), "nothing sent");
+        // The control: the same key, with a selection.
+        t.focus(ImeMode::Text, true);
+        assert!(t.cmd(t.keys.c), "Copy on");
+        assert_eq!(sent(), [(Command::Copy, false)]);
+    }
+
+    /// Each Edit chord sends its command once, in a field and with none.
+    fn each_edit_chord_sends_its_command(t: &mut Fixture) {
+        let Keys { a, c, v, x, z, .. } = t.keys;
+        let shift_cmd = CGEventFlags::MaskCommand | CGEventFlags::MaskShift;
+        for mode in [ImeMode::Text, ImeMode::Disabled] {
+            t.focus(mode, true);
+            let redo = t.main.performKeyEquivalent(&typed(z, shift_cmd));
+            assert!(redo, "{mode:?}: Redo taken");
+            assert_eq!(sent(), [(Command::Redo, false)], "{mode:?}");
+            for (code, command) in [
+                (z, Command::Undo),
+                (x, Command::Cut),
+                (c, Command::Copy),
+                (v, Command::Paste),
+                (a, Command::SelectAll),
+            ] {
+                assert!(t.cmd(code), "{mode:?}: {command:?} taken");
+                assert_eq!(sent(), [(command, false)], "{mode:?}: {command:?} once");
+            }
+        }
+    }
+
+    /// While a field has the focus, Remove is greyed and the menu
+    /// passes a typed Cmd-Delete by; with no field it sends Remove's
+    /// command. Keep sends its own in both.
+    fn remove_is_greyed_while_a_field_has_the_focus(t: &mut Fixture) {
+        let Keys { delete, k, .. } = t.keys;
+        for mode in [ImeMode::Text, ImeMode::Password] {
+            t.focus(mode, false);
+            assert!(!t.cmd(delete), "{mode:?}: Remove greyed");
+            assert!(t.cmd(k), "{mode:?}: Keep on");
+            assert_eq!(sent(), [(Command::App(KEEP), false)], "{mode:?}");
+        }
+        t.focus(ImeMode::Disabled, false);
+        assert!(t.cmd(delete), "Remove on");
+        assert!(t.cmd(k), "Keep on");
+        assert_eq!(
+            sent(),
+            [(Command::App(REMOVE), false), (Command::App(KEEP), false)]
+        );
+    }
+
+    /// A password field greys Cut and Copy, even with a selection, and
+    /// leaves Paste on.
+    fn a_password_field_greys_cut_and_copy(t: &mut Fixture) {
+        t.focus(ImeMode::Password, true);
+        assert!(!t.cmd(t.keys.c), "Copy greyed");
+        assert!(!t.cmd(t.keys.x), "Cut greyed");
+        assert!(t.cmd(t.keys.v), "Paste on");
+        assert_eq!(sent(), [(Command::Paste, false)]);
+    }
+
+    /// Minimize and Close follow the window, and the view has none.
+    fn the_window_s_items_are_greyed_with_no_window(t: &mut Fixture) {
+        t.focus(ImeMode::Disabled, false);
+        assert!(!t.cmd(t.keys.m), "Minimize greyed");
+        assert!(!t.cmd(t.keys.w), "Close greyed");
+    }
+
+    /// A shut view greys every item it answers.
+    fn a_shut_view_greys_every_item(t: &mut Fixture) {
+        t.focus(ImeMode::Text, true);
+        t.view.shut();
+        let Keys {
+            a,
+            c,
+            k,
+            v,
+            z,
+            delete,
+            ..
+        } = t.keys;
+        for code in [z, c, v, a, k, delete] {
+            assert!(!t.cmd(code), "key {code} greyed");
+        }
+    }
+
+    /// Aim each item whose action the view answers at the view.
+    fn aim(main: &NSMenu, view: &TextViewRef) {
+        let target: &AnyObject = view;
+        let mut aimed = 0;
+        for at in 0..main.numberOfItems() {
+            let menu = main
+                .itemAtIndex(at)
+                .and_then(|item| item.submenu())
+                .expect("a menu of the bar");
+            for at in 0..menu.numberOfItems() {
+                let item = menu.itemAtIndex(at).expect("an item there");
+                let Some(action) = item.action() else {
+                    continue;
+                };
+                // SAFETY: NSObject's method, with its signature: a selector
+                // in, a `BOOL` out.
+                let answers: bool = unsafe { msg_send![target, respondsToSelector: action] };
+                if answers {
+                    // SAFETY: an item's target is weak, so the item never
+                    // holds the view past its life.
+                    unsafe { item.setTarget(Some(target)) };
+                    aimed += 1;
+                }
+            }
+        }
+        // Remove, Keep, the six Edit items, Minimize and Close.
+        assert_eq!(aimed, 10, "the items the view answers");
+    }
+
+    /// The key codes of the keys the checks type, on this machine's
+    /// layout.
+    #[derive(Clone, Copy)]
+    struct Keys {
+        a: u16,
+        c: u16,
+        k: u16,
+        m: u16,
+        v: u16,
+        w: u16,
+        x: u16,
+        z: u16,
+        delete: u16,
+    }
+
+    impl Keys {
+        /// Each key's code: the one whose typed key-down carries its
+        /// character with Command held.
+        fn find() -> Self {
+            let code = |character: &str| {
+                (0..=50)
+                    .find(|&code| {
+                        typed(code, CGEventFlags::MaskCommand)
+                            .charactersIgnoringModifiers()
+                            .is_some_and(|typed| typed.to_string() == character)
+                    })
+                    .unwrap_or_else(|| panic!("no key types {character:?} on this layout"))
+            };
+            Self {
+                a: code("a"),
+                c: code("c"),
+                k: code("k"),
+                m: code("m"),
+                v: code("v"),
+                w: code("w"),
+                x: code("x"),
+                z: code("z"),
+                // The Delete key is the same key on every layout.
+                delete: 51,
+            }
+        }
+    }
+
+    /// The key-down the key with `code` makes with `flags`, as AppKit makes
+    /// one from the window server's `CGEvent` (kui-host's
+    /// `tests/menu_bar.rs`): a menu passes such a key by a greyed item.
+    fn typed(code: u16, flags: CGEventFlags) -> Retained<NSEvent> {
+        let event = CGEvent::new_keyboard_event(None, code, true).expect("a key event");
+        CGEvent::set_flags(Some(&event), flags);
+        NSEvent::eventWithCGEvent(&event).expect("AppKit's key event")
+    }
+}
