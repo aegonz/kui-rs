@@ -769,12 +769,28 @@ impl EditBuffer {
         }
     }
 
-    /// `text` as this buffer takes it: a single line's breaks as spaces.
+    /// `text` as this buffer takes it: a single line's breaks as spaces
+    /// (CR LF as one). One pass into one allocation: a space is never
+    /// longer than the break it stands for, so the copy never outgrows
+    /// `text`'s length.
     fn normalized<'t>(&self, text: &'t str) -> Cow<'t, str> {
         if !self.single_line || !text.contains(is_break) {
             return Cow::Borrowed(text);
         }
-        Cow::Owned(text.replace("\r\n", " ").replace(is_break, " "))
+        let mut folded = String::with_capacity(text.len());
+        let mut rest = text;
+        while let Some((at, c)) = rest.char_indices().find(|&(_, c)| is_break(c)) {
+            folded.push_str(&rest[..at]);
+            folded.push(' ');
+            let after = &rest[at + c.len_utf8()..];
+            rest = if c == '\r' {
+                after.strip_prefix('\n').unwrap_or(after)
+            } else {
+                after
+            };
+        }
+        folded.push_str(rest);
+        Cow::Owned(folded)
     }
 
     /// Replace `range` with `with`, keeping the UTF-16 length and the
