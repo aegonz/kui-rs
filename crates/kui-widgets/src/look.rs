@@ -16,7 +16,8 @@ use std::sync::Arc;
 
 use kui_core::cells::Local;
 use kui_core::phase::{
-    CursorCx, EventCx, Lease, Marks, Rd, StateCx, StateId, TextConfig, Untracked, lane::Lane,
+    CursorCx, EventCx, Lease, Marks, Rd, StateCx, StateId, TextConfig, TextInputCx, Untracked,
+    lane::Lane,
 };
 use kui_records::Paint;
 use kui_text::{DeclaredStyles, FontLibrary, TextStyle};
@@ -693,7 +694,7 @@ impl<'f, L: Lane> WidgetProps<'f> for Rd<'f, L> {
     }
 }
 
-/// A widget's props, read in a handler or the cursor query.
+/// A widget's props, read in a handler, the cursor query or the text query.
 pub trait WidgetInput<'a> {
     /// The node's widget `W` and its look, untracked; `None` for a node a
     /// reconcile did not make (and, in a release build, props of another
@@ -708,6 +709,14 @@ impl<'a> WidgetInput<'a> for EventCx<'a> {
 }
 
 impl<'a> WidgetInput<'a> for CursorCx<'a> {
+    fn widget<W: 'static>(&self) -> Option<&'a Themed<W>> {
+        self.props::<Themed<W>>()
+    }
+}
+
+/// The text query's props ([`kui_core::phase::Body::text_input`]): a text
+/// field reads whether it is a password field from them.
+impl<'a> WidgetInput<'a> for TextInputCx<'a> {
     fn widget<W: 'static>(&self) -> Option<&'a Themed<W>> {
         self.props::<Themed<W>>()
     }

@@ -36,7 +36,17 @@
 //!   compute zero stop passes.
 //! - **Zero literal colours:** every quad and glyph resolves through
 //!   [`crate::Look`] palette [`Token`]s.
+//! - **Password fields ([`TextField::secure`]):** the field draws one bullet
+//!   (U+2022) per `char` of its text, from a buffer the body reuses, and
+//!   shapes only the bullets, so the text never reaches the text engine. The
+//!   caret stops are the bullets' with each byte offset replaced by the
+//!   text's own at that bullet, so the caret, the selection and the clicks
+//!   land on bullet edges while the selection stays in the text's bytes. It
+//!   takes text from the host's text system ([`NodeFlags::TEXT_INPUT`]) and
+//!   answers secure, with bullets in its window, so the host holds secure
+//!   event input and limits the input sources (S9 T2c-1).
 
+use std::fmt;
 use std::marker::PhantomData;
 use std::sync::Arc;
 #[cfg(debug_assertions)]
@@ -44,8 +54,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use kui_core::cells::Local;
 use kui_core::input::{
-    Button as PointerButton, Command, CursorIcon, Event, Handled, Key, Modifiers, NamedKey, Point,
-    TextCommand, text_command,
+    Button as PointerButton, Command, CursorIcon, Event, Handled, ImeSnapshotLocal, Key, Modifiers,
+    NamedKey, Point, TextCommand, TextEvent, text_command,
 };
 use kui_core::layout::{Align2, EdgeInsets, Size, snap};
 use kui_core::node::{LaneBits, MountSpec, NodeFlags, NodeKind, SegmentSpec};
@@ -53,11 +63,12 @@ use kui_core::node::{LaneBits, MountSpec, NodeFlags, NodeKind, SegmentSpec};
 use kui_core::phase::Untracked;
 use kui_core::phase::{
     Action, Body, CursorCx, EventCx, Lease, Lens, Marks, MeasureCx, PAINT, PaintCx, PlaceCx,
-    PropsCx, Rd, State as CoreState, StateCx, StateId, lane,
+    PropsCx, Rd, State as CoreState, StateCx, StateId, TextInputCx, lane,
 };
 use kui_records::{KindId, RowIndex, RowKind, RowLocal};
 use kui_text::edit::{Applied, Edit, EditBuffer, PlainLine, Selection};
 use kui_text::{ShapedText, StyleId, TextEngine, TextOverflow};
+use kui_types::Rect;
 
 use crate::feel::{Finish, Part, PartDraw, State, paint_part};
 use crate::look::{WidgetInput, WidgetProps};
@@ -87,6 +98,15 @@ pub const DEFAULT_FIELD_RESERVE: u32 = 256;
 
 /// Caret thickness in logical points (`1 pt`, snapped to at least `1 px`).
 const CARET_WIDTH_PT: f32 = 1.0;
+
+/// What a password field draws for each `char` of its text: the bullet the
+/// core puts in a secure answer's window ([`ImeSnapshotLocal::BULLET`]).
+const BULLET: char = '\u{2022}';
+const _: () = assert!(BULLET as u32 == ImeSnapshotLocal::BULLET as u32);
+
+/// The bullets a password field's buffers hold room for at first, so
+/// passwords up to that many `char`s never grow them.
+const MASK_RESERVE: usize = 64;
 
 /// An action callback for [`TextField::on_change`] or [`TextField::on_submit`]:
 /// either an [`Action`] (with no argument), an `Option<A>`, or nothing (`()`).
@@ -134,10 +154,33 @@ impl<A: FieldAction> FieldAction for Option<A> {
 ///
 /// Stored inside [`FieldState`] (`Local<FieldValue>`), so editing state lives
 /// in window-scoped cells and fresh builds match incremental builds.
-#[derive(Debug, Clone)]
+///
+/// A password field's value is secure ([`Self::is_secure`]): it hands out no
+/// selected text and its `Debug` hides the text, while [`Self::text`] still
+/// reads the real text, which is what the app signs in with.
+#[derive(Clone)]
 pub struct FieldValue {
     buffer: EditBuffer,
     scroll_x: f32,
+    /// A password field ([`TextField::secure`]) last laid this value out.
+    secure: bool,
+    /// Edits that changed the text, wrapping: the count a password field's
+    /// answer to the host's text system starts its revision from.
+    edits: u32,
+}
+
+impl fmt::Debug for FieldValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut out = f.debug_struct("FieldValue");
+        if self.secure {
+            out.field("buffer", &format_args!("<hidden>"));
+        } else {
+            out.field("buffer", &self.buffer);
+        }
+        out.field("scroll_x", &self.scroll_x)
+            .field("secure", &self.secure)
+            .finish()
+    }
 }
 
 impl Default for FieldValue {
@@ -166,6 +209,8 @@ impl FieldValue {
         Self {
             buffer: EditBuffer::new(true),
             scroll_x: 0.0,
+            secure: false,
+            edits: 0,
         }
     }
 
@@ -175,6 +220,8 @@ impl FieldValue {
         Self {
             buffer: EditBuffer::with_text(text, true),
             scroll_x: 0.0,
+            secure: false,
+            edits: 0,
         }
     }
 
@@ -186,13 +233,26 @@ impl FieldValue {
         Self {
             buffer: EditBuffer::with_capacity(capacity, true),
             scroll_x: 0.0,
+            secure: false,
+            edits: 0,
         }
     }
 
-    /// The current UTF-8 text.
+    /// The current UTF-8 text: the real text, a password field's too.
     #[must_use]
     pub fn text(&self) -> &str {
         self.buffer.text()
+    }
+
+    /// Whether a password field ([`TextField::secure`]) holds this value: it
+    /// was secure when the field last laid out, which it does at mount and
+    /// whenever its props change, so the value follows the field's `secure`
+    /// from its first frame. A secure value hands out no selected text
+    /// ([`Self::selected_text`]) and its `Debug` prints `<hidden>` for the
+    /// text.
+    #[must_use]
+    pub const fn is_secure(&self) -> bool {
+        self.secure
     }
 
     /// Whether the text is empty.
@@ -214,9 +274,19 @@ impl FieldValue {
     }
 
     /// The currently selected slice (empty when the selection is a caret).
+    ///
+    /// Empty for a secure value ([`Self::is_secure`]), whatever is selected:
+    /// a password's text is never handed out to be copied or cut. The Edit
+    /// menu's Cut and Copy, and the clipboard's wiring, take the field's
+    /// text from here and refuse a secure field outright (Cut deletes
+    /// nothing either).
     #[must_use]
     pub fn selected_text(&self) -> &str {
-        self.buffer.selected_text()
+        if self.secure {
+            ""
+        } else {
+            self.buffer.selected_text()
+        }
     }
 
     /// Requested horizontal scroll offset in logical points (`>= 0.0`).
@@ -234,7 +304,9 @@ impl FieldValue {
         self.scroll_x = canonical_scroll(scroll_x);
     }
 
-    /// Read-only access to the underlying [`EditBuffer`].
+    /// Read-only access to the underlying [`EditBuffer`], which holds the
+    /// real text of a secure value too: clipboard code reads
+    /// [`Self::selected_text`], never the buffer's.
     #[must_use]
     pub const fn buffer(&self) -> &EditBuffer {
         &self.buffer
@@ -243,6 +315,9 @@ impl FieldValue {
     /// Apply an [`Edit`] against [`PlainLine`].
     pub fn apply(&mut self, edit: Edit<'_>) -> Applied {
         let applied = self.buffer.apply(edit, &PlainLine);
+        if applied.text {
+            self.edits = self.edits.wrapping_add(1);
+        }
         if self.buffer.text().is_empty() {
             self.scroll_x = 0.0;
         }
@@ -435,20 +510,37 @@ fn tracked(v: &mut FieldValue, f: impl FnOnce(&mut FieldValue) -> Applied) -> (A
 mod sealed {
     #[cfg(debug_assertions)]
     use super::{Arc, AtomicBool, record_live_mount};
-    use super::{CoreState, FieldPlacement, FieldState, Lens, PaintCx, PlaceCx, Size, StateId};
+    use super::{
+        CoreState, FieldPlacement, FieldState, Lens, Marks, PaintCx, PlaceCx, Size, StateId,
+    };
 
     pub trait FieldSourceSealed {
-        fn set_placement(&self, cx: &mut PlaceCx<'_>, size: Size, scale: f32);
+        /// Write what Place laid out, and whether the field is a password
+        /// field into its value ([`super::FieldValue::is_secure`]), in one
+        /// queued write.
+        fn set_placement(&self, cx: &mut PlaceCx<'_>, size: Size, scale: f32, secure: bool);
         fn set_shown_scroll(&self, cx: &mut PaintCx<'_>, scroll_x: f32);
         #[cfg(debug_assertions)]
         fn claim_mount(&self, cx: &mut PlaceCx<'_>, live: Arc<AtomicBool>);
     }
 
+    /// Set `field`'s value secure or not without marking its readers: no
+    /// lane draws or lays out by it (the field draws by its own props), so
+    /// a Build that reads the value is not run again, and Place defers
+    /// nothing.
+    fn set_secure(field: &mut FieldState, marks: &mut Marks, secure: bool) {
+        field.value.edit_if(marks, |value| {
+            value.secure = secure;
+            ((), false)
+        });
+    }
+
     impl FieldSourceSealed for StateId<FieldState> {
-        fn set_placement(&self, cx: &mut PlaceCx<'_>, size: Size, scale: f32) {
+        fn set_placement(&self, cx: &mut PlaceCx<'_>, size: Size, scale: f32, secure: bool) {
             let next = FieldPlacement { size, scale };
             cx.update(*self, move |field, marks| {
                 field.placement.set(marks, next);
+                set_secure(field, marks, secure);
             });
         }
 
@@ -467,11 +559,13 @@ mod sealed {
     }
 
     impl<S: CoreState> FieldSourceSealed for Lens<S, FieldState> {
-        fn set_placement(&self, cx: &mut PlaceCx<'_>, size: Size, scale: f32) {
+        fn set_placement(&self, cx: &mut PlaceCx<'_>, size: Size, scale: f32, secure: bool) {
             let next = FieldPlacement { size, scale };
             let lens = *self;
             cx.update(lens.state(), move |state, marks| {
-                lens.get_mut(state).placement.set(marks, next);
+                let field = lens.get_mut(state);
+                field.placement.set(marks, next);
+                set_secure(field, marks, secure);
             });
         }
 
@@ -576,6 +670,7 @@ impl<S: CoreState> FieldSource for Lens<S, FieldState> {
 ///     .width(180.0);
 /// assert!(field.enabled);
 /// assert_eq!(field.width, Some(180.0));
+/// assert!(!field.secure);
 /// ```
 #[derive(Debug, Clone, PartialEq)]
 pub struct TextField<Src = StateId<FieldState>, OnChg = (), OnSub = ()> {
@@ -591,6 +686,8 @@ pub struct TextField<Src = StateId<FieldState>, OnChg = (), OnSub = ()> {
     pub enabled: bool,
     /// Glyph count reserved in the node's segment (`RecordReserve::glyph_run`).
     pub reserve_glyphs: u32,
+    /// A password field: see [`TextField::secure`].
+    pub secure: bool,
     /// Action fired whenever user input changes the field's text.
     pub on_change: OnChg,
     /// Action fired on bare Enter (`!repeat`); when unconfigured (`()`), Enter
@@ -609,6 +706,7 @@ impl TextField<StateId<FieldState>, (), ()> {
             width: None,
             enabled: true,
             reserve_glyphs: DEFAULT_FIELD_RESERVE,
+            secure: false,
             on_change: (),
             on_submit: (),
         }
@@ -629,6 +727,7 @@ impl TextField<StateId<FieldState>, (), ()> {
             width: None,
             enabled: true,
             reserve_glyphs: DEFAULT_FIELD_RESERVE,
+            secure: false,
             on_change: (),
             on_submit: (),
         }
@@ -664,6 +763,47 @@ impl<Src, OnChg, OnSub> TextField<Src, OnChg, OnSub> {
         self
     }
 
+    /// Make the field a password field (`true`), or a plain one again
+    /// (`false`, a "show password" toggle).
+    ///
+    /// A password field:
+    /// - draws one bullet (U+2022) per `char` of its text, never the text,
+    ///   and shapes only the bullets; the caret, the selection and a click
+    ///   land on the bullets' edges. The placeholder still shows as given;
+    /// - takes text from the host's text system ([`NodeFlags::TEXT_INPUT`])
+    ///   and answers it secure, with bullets for its text, so on macOS the
+    ///   window holds secure event input while the field has the focus, the
+    ///   input sources are limited to the Roman ones, and the host answers
+    ///   the input method no text;
+    /// - marks its value secure ([`FieldValue::is_secure`]): the value hands
+    ///   out no selected text, so Cut and Copy have nothing to take, and its
+    ///   `Debug` hides the text. [`FieldValue::text`] still reads the real
+    ///   text: it is what the app signs in with;
+    /// - keeps no edit history (the field keeps none yet; an undo history
+    ///   added later must skip a secure field).
+    ///
+    /// ```
+    /// use kui_core::phase::{Config, Phases};
+    /// use kui_text::{DeclaredStyles, TextOverflow, TextStyle};
+    /// use kui_widgets::{FieldState, TextField};
+    ///
+    /// let mut declared = DeclaredStyles::new();
+    /// let line = TextStyle::default().font_size(14.0).max_lines(1);
+    /// let style = declared.declare(&line.overflow(TextOverflow::Visible));
+    /// let mut phases = Phases::new(Config::default(), || {}, ());
+    /// let password = phases.lease().insert_state(FieldState::new);
+    ///
+    /// let field = TextField::new(password, style)
+    ///     .placeholder("Password")
+    ///     .secure(true);
+    /// assert!(field.secure);
+    /// ```
+    #[must_use]
+    pub const fn secure(mut self, secure: bool) -> Self {
+        self.secure = secure;
+        self
+    }
+
     /// Fire `on_change` whenever user input modifies the text.
     #[must_use]
     pub fn on_change<C: FieldAction>(self, on_change: C) -> TextField<Src, C, OnSub> {
@@ -674,6 +814,7 @@ impl<Src, OnChg, OnSub> TextField<Src, OnChg, OnSub> {
             width: self.width,
             enabled: self.enabled,
             reserve_glyphs: self.reserve_glyphs,
+            secure: self.secure,
             on_change,
             on_submit: self.on_submit,
         }
@@ -690,6 +831,7 @@ impl<Src, OnChg, OnSub> TextField<Src, OnChg, OnSub> {
             width: self.width,
             enabled: self.enabled,
             reserve_glyphs: self.reserve_glyphs,
+            secure: self.secure,
             on_change: self.on_change,
             on_submit,
         }
@@ -702,10 +844,18 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Widget
     type Body = TextFieldBody<Src, OnChg, OnSub>;
 
     fn spec(&self) -> MountSpec {
-        let flags = if self.enabled {
-            NodeFlags::POINTER | NodeFlags::CURSOR | NodeFlags::FOCUSABLE
-        } else {
-            NodeFlags::POINTER | NodeFlags::CURSOR
+        // A password field takes text from the host's text system, so its
+        // answer (secure) reaches the host; a plain one takes keys, as W3a
+        // shipped it, until W3 gives every field the text system.
+        let flags = match (self.enabled, self.secure) {
+            (true, true) => {
+                NodeFlags::POINTER
+                    | NodeFlags::CURSOR
+                    | NodeFlags::FOCUSABLE
+                    | NodeFlags::TEXT_INPUT
+            }
+            (true, false) => NodeFlags::POINTER | NodeFlags::CURSOR | NodeFlags::FOCUSABLE,
+            (false, _) => NodeFlags::POINTER | NodeFlags::CURSOR,
         };
         let placeholder_len = self
             .placeholder
@@ -739,8 +889,13 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Widget
             dragging: false,
             focused: false,
             taken: false,
+            secure: false,
             stops_cache: CaretStopCache::new(),
             scratch_text: String::new(),
+            bullets: String::new(),
+            bounds: Vec::new(),
+            answer: None,
+            host_noops: 0,
             #[cfg(debug_assertions)]
             mount_guard: None,
             marker: PhantomData,
@@ -759,6 +914,9 @@ struct CaretStopCache {
     text_w: f32,
     line_h: f32,
     monotone: bool,
+    /// `bytes` were last remapped from a password field's bullets to its
+    /// text's offsets ([`Self::remap`]): only a masked ensure may reuse them.
+    masked: bool,
     stops: Vec<f32>,
     bytes: Vec<u32>,
     #[cfg(test)]
@@ -772,6 +930,7 @@ impl CaretStopCache {
             text_w: 0.0,
             line_h: 0.0,
             monotone: true,
+            masked: false,
             stops: Vec::new(),
             bytes: Vec::new(),
             #[cfg(test)]
@@ -792,13 +951,16 @@ impl CaretStopCache {
     /// Ensure `stops` and `bytes` hold the caret stops for `(text, style, scale)`,
     /// returning `(text_width_pt, line_height_pt)`. Skips recomputation (and
     /// skips `Arc::clone`) whenever `engine.shape` returns the cached shape at
-    /// the same scale.
+    /// the same scale, and the cache was last `masked` as this call is: a
+    /// password field (`masked`) remaps `bytes` after every call
+    /// ([`Self::remap`]), so a plain field never reuses its offsets.
     fn ensure(
         &mut self,
         engine: &mut TextEngine,
         text: &str,
         style: StyleId,
         scale: f32,
+        masked: bool,
     ) -> (f32, f32) {
         if text.is_empty() {
             let line_h = engine
@@ -823,6 +985,7 @@ impl CaretStopCache {
 
         if let Some((cached, cached_scale)) = &self.of
             && *cached_scale == scale_bits
+            && self.masked == masked
             && Arc::ptr_eq(cached, shaped)
         {
             return (self.text_w, self.line_h);
@@ -852,12 +1015,30 @@ impl CaretStopCache {
         self.monotone = self.stops.windows(2).all(|w| w[0] <= w[1]);
         self.text_w = text_w;
         self.line_h = line_h;
+        self.masked = masked;
         self.of = Some((shaped_arc, scale_bits));
         #[cfg(test)]
         {
             self.recomputes = self.recomputes.wrapping_add(1);
         }
         (text_w, line_h)
+    }
+
+    /// Replace the stops' byte offsets, the bullets' own after a masked
+    /// [`Self::ensure`], by the text's (`bounds`, from [`mask`]): one stop
+    /// per bullet edge, each the text's offset at that bullet. `O(n)`, no
+    /// allocation. A shape that did not give one stop per bullet edge (no
+    /// text engine) maps stop `k` to bullet edge `k`, clamped.
+    fn remap(&mut self, bounds: &[u32]) {
+        if self.bytes.len() == bounds.len() {
+            self.bytes.copy_from_slice(bounds);
+        } else {
+            let last = bounds.len().saturating_sub(1);
+            for (k, byte) in self.bytes.iter_mut().enumerate() {
+                *byte = bounds.get(k.min(last)).copied().unwrap_or(0);
+            }
+        }
+        self.masked = true;
     }
 
     /// Device-pixel x coordinate of UTF-8 byte offset `target_byte`: `O(1)` for
@@ -923,6 +1104,153 @@ impl CaretStopCache {
     }
 }
 
+/// `u32` of a length or an offset, saturating (text past 4 GiB).
+fn to_u32(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
+/// A password field's drawn text: one [`BULLET`] per `char` of `text` into
+/// `bullets`, and the byte offset in `text` of each bullet edge into
+/// `bounds` (`chars + 1` of them, `0` to `text.len()`). `O(n)`; both are
+/// reused, and grow (to at least [`MASK_RESERVE`] bullets) only when the
+/// text outgrows them, so a steady frame allocates nothing.
+fn mask(text: &str, bullets: &mut String, bounds: &mut Vec<u32>) {
+    bounds.clear();
+    // `text.len() + 1` bounds the edges whatever the characters' widths.
+    let edges = text.len() + 1;
+    if bounds.capacity() < edges {
+        bounds.reserve(edges.next_power_of_two().max(MASK_RESERVE + 1));
+    }
+    bounds.extend(text.char_indices().map(|(at, _)| to_u32(at)));
+    bounds.push(to_u32(text.len()));
+    let want = (bounds.len() - 1) * BULLET.len_utf8();
+    if bullets.len() > want {
+        bullets.truncate(want);
+    } else if bullets.len() < want {
+        if bullets.capacity() < want {
+            let target = want
+                .next_power_of_two()
+                .max(MASK_RESERVE * BULLET.len_utf8());
+            bullets.reserve(target - bullets.len());
+        }
+        while bullets.len() < want {
+            bullets.push(BULLET);
+        }
+    }
+}
+
+/// A password field's answer before it has painted: secure, empty, with
+/// bullets in its window.
+fn empty_answer() -> ImeSnapshotLocal {
+    ImeSnapshotLocal {
+        window: [ImeSnapshotLocal::BULLET; ImeSnapshotLocal::WINDOW],
+        secure: true,
+        ..ImeSnapshotLocal::empty(Rect::ZERO)
+    }
+}
+
+/// A password field's answer's text part, from `value`: the length, the
+/// selection and the marked text in UTF-16 units, and the revision, the
+/// value's edits that changed its text plus the host's inserts and marks
+/// that changed nothing (`host_noops`), so each insert and mark the host
+/// sends counts one, as the core predicts.
+fn answer_text(answer: &mut ImeSnapshotLocal, value: &FieldValue, host_noops: u32) {
+    let buffer = value.buffer();
+    answer.utf16_len = to_u32(buffer.utf16_len());
+    answer.selected = buffer.utf16_range(buffer.selection().range());
+    answer.marked = buffer.marked().map(|marked| buffer.utf16_range(marked));
+    answer.revision = value.edits.wrapping_add(host_noops);
+    answer.secure = true;
+}
+
+/// Where Paint laid a password field's text out, in the field's own
+/// coordinates (logical points).
+#[derive(Clone, Copy)]
+struct AnswerGeometry {
+    /// The inner content rect: left, top, right, bottom.
+    inner: [f32; 4],
+    /// The text band's top and bottom.
+    band: [f32; 2],
+    /// The scroll drawn onto the inner row.
+    scroll: f32,
+    /// Device pixels per point.
+    scale: f32,
+    /// The caret's left edge and width, as painted.
+    caret: [f32; 2],
+    /// The style's font size.
+    font_size: f32,
+}
+
+/// A password field's answer's geometry, after [`answer_text`]: the caret,
+/// the selection's start and visible union, the visible part, and the
+/// window around the marked text's start, else the selection's start, with
+/// a bullet for each of its UTF-16 units and the x of each unit boundary,
+/// the bullets' edges (a unit inside a surrogate pair takes its character's
+/// start). `stops` holds the bullets' stops with the text's byte offsets
+/// ([`CaretStopCache::remap`]).
+fn answer_geometry(
+    answer: &mut ImeSnapshotLocal,
+    value: &FieldValue,
+    stops: &CaretStopCache,
+    geo: AnswerGeometry,
+) {
+    let [left, top, right, bottom] = geo.inner;
+    let [band_top, band_bottom] = geo.band;
+    let band_h = (band_bottom - band_top).max(0.0);
+    let x_of = |byte: usize| left + stops.stop_px_for_byte(byte) / geo.scale - geo.scroll;
+    let [caret_x, caret_w] = geo.caret;
+    let caret = Rect::from_xywh(caret_x, band_top, caret_w, band_h);
+    let range = value.selection().range();
+    answer.caret = caret;
+    answer.selection_start = Rect::from_xywh(
+        x_of(range.start).clamp(left, right.max(left)),
+        band_top,
+        caret_w,
+        band_h,
+    );
+    answer.selection_union = if range.is_empty() {
+        caret
+    } else {
+        let (a, b) = (x_of(range.start), x_of(range.end));
+        let lo = a.min(b).clamp(left, right.max(left));
+        let hi = a.max(b).clamp(lo, right.max(lo));
+        Rect::from_xywh(lo, band_top, hi - lo, band_h)
+    };
+    answer.visible = Rect::from_xywh(left, top, (right - left).max(0.0), (bottom - top).max(0.0));
+    answer.font_size = geo.font_size;
+
+    let cap = ImeSnapshotLocal::WINDOW as u32;
+    let anchor = answer
+        .marked
+        .map_or(answer.selected.start, |marked| marked.start);
+    let start = anchor.saturating_sub(cap / 2);
+    let end = start.saturating_add(cap).min(answer.utf16_len);
+    let start = end.saturating_sub(cap).min(start);
+    answer.window_start = start;
+    answer.window_len = u8::try_from(end - start).unwrap_or(u8::MAX);
+    answer.window = [ImeSnapshotLocal::BULLET; ImeSnapshotLocal::WINDOW];
+
+    let buffer = value.buffer();
+    let text = buffer.text();
+    let mut byte = buffer.byte_offset(start as usize);
+    let mut unit = to_u32(buffer.utf16_offset(byte));
+    for c in text[byte..].chars() {
+        if unit > end {
+            break;
+        }
+        let x = x_of(byte);
+        let units = to_u32(c.len_utf16());
+        for at in unit.max(start)..unit.saturating_add(units).min(end + 1) {
+            answer.advances[(at - start) as usize] = x;
+        }
+        unit = unit.saturating_add(units);
+        byte += c.len_utf8();
+    }
+    if (start..=end).contains(&unit) {
+        answer.advances[(unit - start) as usize] = x_of(byte);
+    }
+}
+
 /// [`TextField`]'s body: transient pointer/focus state and cached caret stops
 /// (`0` steady allocations; cross-lane layout and scroll values live in
 /// [`FieldState`]).
@@ -932,10 +1260,24 @@ pub struct TextFieldBody<Src, OnChg = (), OnSub = ()> {
     focused: bool,
     /// Disabled, it took a primary down and swallows the matching up.
     taken: bool,
+    /// The props' [`TextField::secure`], as the handler in progress read it.
+    secure: bool,
     stops_cache: CaretStopCache,
     /// Reusable text scratch for disjoint borrow of state & `TextEngine` in
-    /// `event` (allocates at most on growth, `0` allocs on steady frames).
+    /// `event` (allocates at most on growth, `0` allocs on steady frames). A
+    /// password field never copies its text here.
     scratch_text: String,
+    /// A password field's drawn text, its bullets ([`mask`]).
+    bullets: String,
+    /// The text's byte offset at each bullet edge ([`mask`]).
+    bounds: Vec<u32>,
+    /// A password field's answer to the host's text system: its text part
+    /// refreshed after each edit, its geometry in Paint. Boxed (about half a
+    /// kilobyte) and made the first time the field paints or edits as a
+    /// password field.
+    answer: Option<Box<ImeSnapshotLocal>>,
+    /// The host's inserts and marks that changed no text ([`answer_text`]).
+    host_noops: u32,
     /// Debug-only guard claiming exclusive mount ownership of the bound
     /// [`FieldState`], released on unmount or rebind (`0` bytes in release).
     #[cfg(debug_assertions)]
@@ -962,7 +1304,9 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
 
     /// Apply `edit` to `source`, marking `FieldState::value` only if the buffer
     /// actually changed, and recompute horizontal auto-scroll against the live
-    /// text engine.
+    /// text engine. `host`: the edit is an insert or a mark the host's text
+    /// system sent, which counts one in a password field's answer even when
+    /// it changed nothing.
     fn apply_edit_and_scroll(
         &mut self,
         cx: &mut EventCx<'_>,
@@ -970,6 +1314,7 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
         style: StyleId,
         insets: EdgeInsets,
         edit: Edit<'_>,
+        host: bool,
     ) -> Applied
     where
         Src: FieldSource,
@@ -986,11 +1331,67 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
                     .edit_if(marks, |v| tracked(v, |v| v.apply(edit)))
             })
             .unwrap_or_default();
+        if host && !applied.text {
+            self.host_noops = self.host_noops.wrapping_add(1);
+        }
 
         if applied.text || applied.selection || applied.marked {
             self.sync_scroll_after_event(cx.lease(), source, style, inner_w, scale);
         }
+        if self.secure {
+            // The text part of the answer now, so a take with no frame
+            // between (a covered window) still sees this edit.
+            let lease: &Lease<'_> = cx.lease();
+            if let Some(field) = source.get(lease) {
+                self.refresh_answer(field.get(lease));
+            }
+        }
         applied
+    }
+
+    /// A password field's answer's text part, from `value` now ([`answer_text`]);
+    /// the answer is made the first time.
+    fn refresh_answer(&mut self, value: &FieldValue) {
+        let answer = self.answer.get_or_insert_with(|| Box::new(empty_answer()));
+        answer_text(answer, value, self.host_noops);
+    }
+
+    /// Paint's caret stops: shape what the field draws, its `text` or (a
+    /// password field, `secure`) its bullets, and remap a password field's
+    /// stops to its text's bytes. Returns `(text_width_pt, line_height_pt,
+    /// font_size)`, the font size (for the answer) only for a password field;
+    /// `inner_h` is the line height with no text engine.
+    fn paint_stops(
+        &mut self,
+        engine: Option<&mut TextEngine>,
+        text: &str,
+        style: StyleId,
+        scale: f32,
+        secure: bool,
+        inner_h: f32,
+    ) -> (f32, f32, f32) {
+        if secure {
+            mask(text, &mut self.bullets, &mut self.bounds);
+        }
+        let mut font_size = 0.0;
+        let (text_w, line_h) = match engine {
+            Some(engine) if secure => {
+                font_size = engine
+                    .text_style(style)
+                    .map_or(0.0, |style| style.font_size);
+                self.stops_cache
+                    .ensure(engine, &self.bullets, style, scale, true)
+            }
+            Some(engine) => self.stops_cache.ensure(engine, text, style, scale, false),
+            None => {
+                self.stops_cache.reset_empty();
+                (0.0, inner_h)
+            }
+        };
+        if secure {
+            self.stops_cache.remap(&self.bounds);
+        }
+        (text_w, line_h, font_size)
     }
 
     /// Recompute `scroll_x` from the live text engine after a key edit and
@@ -1021,7 +1422,9 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
 
     /// Refresh `self.stops_cache` from `source`'s current text via `lease`'s
     /// text engine (copying bytes into reusable `self.scratch_text` so state
-    /// and engine borrows stay disjoint with `0` warm allocations). Returns
+    /// and engine borrows stay disjoint with `0` warm allocations; a password
+    /// field copies nothing: it masks the text into its bullets and edges
+    /// first, and shapes the bullets). Returns
     /// `(text_width_pt, selection, scroll_x)`.
     fn ensure_stops_from_lease(
         &mut self,
@@ -1033,25 +1436,35 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
     where
         Src: FieldSource,
     {
+        let secure = self.secure;
         let (sel, old_scroll) = {
             let state = source.get(lease)?;
             let val = state.get(lease);
-            self.scratch_text.clear();
             let text = val.text();
-            if self.scratch_text.capacity() < text.len() {
-                let target = text
-                    .len()
-                    .next_power_of_two()
-                    .max(DEFAULT_FIELD_RESERVE as usize);
-                self.scratch_text.reserve(target);
+            self.scratch_text.clear();
+            if secure {
+                mask(text, &mut self.bullets, &mut self.bounds);
+            } else {
+                if self.scratch_text.capacity() < text.len() {
+                    let target = text
+                        .len()
+                        .next_power_of_two()
+                        .max(DEFAULT_FIELD_RESERVE as usize);
+                    self.scratch_text.reserve(target);
+                }
+                self.scratch_text.push_str(text);
             }
-            self.scratch_text.push_str(text);
             (val.selection(), val.scroll_x())
+        };
+        let drawn = if secure {
+            &self.bullets
+        } else {
+            &self.scratch_text
         };
         let text_w = match lease.text_mut() {
             Some(engine) => {
                 self.stops_cache
-                    .ensure(engine, &self.scratch_text, style, scale)
+                    .ensure(engine, drawn, style, scale, secure)
                     .0
             }
             None => {
@@ -1059,6 +1472,9 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
                 0.0
             }
         };
+        if secure {
+            self.stops_cache.remap(&self.bounds);
+        }
         Some((text_w, sel, old_scroll))
     }
 
@@ -1139,7 +1555,7 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
         OnSub: FieldAction,
     {
         if let Some(edit) = resolve_command_edit(key, modifiers, command) {
-            let applied = self.apply_edit_and_scroll(cx, source, style, insets, edit);
+            let applied = self.apply_edit_and_scroll(cx, source, style, insets, edit, false);
             if applied.text {
                 on_change.fire(cx.lease());
             }
@@ -1167,6 +1583,7 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
                     text,
                     replace: None,
                 },
+                false,
             );
             if applied.text {
                 on_change.fire(cx.lease());
@@ -1199,13 +1616,58 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
         match command {
             Command::SelectAll => {
                 if let Some(edit) = Edit::from_command(TextCommand::SelectAll) {
-                    let _ = self.apply_edit_and_scroll(cx, source, style, insets, edit);
+                    let _ = self.apply_edit_and_scroll(cx, source, style, insets, edit, false);
                 }
                 Handled::Yes
             }
             Command::Undo | Command::Redo => Handled::Yes,
             _ => Handled::No,
         }
+    }
+
+    /// Apply a text input from the host's text system, which reaches only a
+    /// field that takes text ([`NodeFlags::TEXT_INPUT`]: a password field):
+    /// an insert, a composition step (a dead key's accent), its end, or a
+    /// command. A command this field does not know is not handled.
+    fn handle_text(
+        &mut self,
+        cx: &mut EventCx<'_>,
+        source: Src,
+        style: StyleId,
+        insets: EdgeInsets,
+        on_change: OnChg,
+        input: &TextEvent<'_>,
+    ) -> Handled
+    where
+        Src: FieldSource,
+        OnChg: FieldAction,
+    {
+        let (edit, host) = match *input {
+            TextEvent::Insert { text, replace } => (Some(Edit::Insert { text, replace }), true),
+            TextEvent::Mark {
+                text,
+                selected,
+                replace,
+            } => (
+                Some(Edit::SetMarked {
+                    text,
+                    selected,
+                    clauses: &[],
+                    replace,
+                }),
+                true,
+            ),
+            TextEvent::Unmark => (Some(Edit::Unmark), false),
+            TextEvent::Command(command) => (Edit::from_command(command), false),
+        };
+        let Some(edit) = edit else {
+            return Handled::No;
+        };
+        let applied = self.apply_edit_and_scroll(cx, source, style, insets, edit, host);
+        if applied.text {
+            on_change.fire(cx.lease());
+        }
+        Handled::Yes
     }
 }
 
@@ -1323,7 +1785,9 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Body
                 self.mount_guard = Some(MountGuard { key, live });
             }
         }
-        field.source.set_placement(cx, cx.size(), cx.scale());
+        field
+            .source
+            .set_placement(cx, cx.size(), cx.scale(), field.secure);
     }
 
     fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
@@ -1349,6 +1813,10 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Body
         let [left, top, right, bottom] = inner_clip_rect(size, insets, scale);
         let inner_w = (right - left).max(0.0);
         let inner_h = (bottom - top).max(0.0);
+        let secure = field.secure;
+        if secure {
+            self.refresh_answer(value);
+        }
         if inner_w <= 0.0 || inner_h <= 0.0 {
             if !cx.is_recheck() {
                 field.source.set_shown_scroll(cx, 0.0);
@@ -1358,13 +1826,8 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Body
 
         let text = value.text();
         let selection = value.selection();
-        let (text_w, line_h) = match cx.text_mut() {
-            Some(engine) => self.stops_cache.ensure(engine, text, field.style, scale),
-            None => {
-                self.stops_cache.reset_empty();
-                (0.0, inner_h)
-            }
-        };
+        let (text_w, line_h, font_size) =
+            self.paint_stops(cx.text_mut(), text, field.style, scale, secure, inner_h);
 
         let caret_dev = self.stops_cache.stop_px_for_byte(selection.head);
         let caret_pt = caret_dev / scale;
@@ -1392,30 +1855,47 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Body
             None
         };
 
-        let caret_rect = if focused {
-            let caret_w_px = (CARET_WIDTH_PT * scale).round().max(1.0);
-            let scroll_px = (eff_scroll_x * scale).round();
-            let inner_w_px = (inner_w * scale).round();
-            let max_caret_px = (scroll_px + inner_w_px - caret_w_px).max(scroll_px);
-            let caret_left_px = caret_dev.round().clamp(scroll_px, max_caret_px);
-            Some([
+        let caret_w_px = (CARET_WIDTH_PT * scale).round().max(1.0);
+        let scroll_px = (eff_scroll_x * scale).round();
+        let inner_w_px = (inner_w * scale).round();
+        let max_caret_px = (scroll_px + inner_w_px - caret_w_px).max(scroll_px);
+        let caret_left_px = caret_dev.round().clamp(scroll_px, max_caret_px);
+        let caret_rect = focused.then(|| {
+            [
                 left + caret_left_px / scale,
                 band_top,
                 left + (caret_left_px + caret_w_px) / scale,
                 band_bottom,
-            ])
-        } else {
-            None
-        };
+            ]
+        });
+
+        if secure && let Some(answer) = self.answer.as_deref_mut() {
+            // The caret as painted, moved from the scrolled inner row into
+            // the field's own coordinates.
+            let geometry = AnswerGeometry {
+                inner: [left, top, right, bottom],
+                band: [band_top, band_bottom],
+                scroll: eff_scroll_x,
+                scale,
+                caret: [
+                    left + caret_left_px / scale - eff_scroll_x,
+                    caret_w_px / scale,
+                ],
+                font_size,
+            };
+            answer_geometry(answer, value, &self.stops_cache, geometry);
+        }
 
         let Some(inner_row) = cx.row(0) else {
             return;
         };
+        // A password field draws its bullets, never its text.
+        let drawn: &str = if secure { &self.bullets } else { text };
         cx.group(inner_row, |cx| {
             if let Some(rect) = sel_rect {
                 cx.fill_rect(rect, look.paint(Token::AccentSoft));
             }
-            if !text.is_empty() {
+            if !drawn.is_empty() {
                 let ink = if field.enabled {
                     Token::TextStrong
                 } else {
@@ -1423,7 +1903,7 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Body
                 };
                 cx.text_str(
                     [left, center_y],
-                    text,
+                    drawn,
                     field.style,
                     Align2::LEFT_CENTER,
                     look.paint(ink),
@@ -1472,6 +1952,7 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Body
             field.on_submit,
             field.look,
         );
+        self.secure = field.secure;
         let size = cx.size();
         let insets = bay_insets(cx.lease(), look);
 
@@ -1573,6 +2054,9 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Body
             Event::Command(command) if enabled => {
                 self.handle_command(cx, source, style, insets, command)
             }
+            Event::Text(input) if enabled => {
+                self.handle_text(cx, source, style, insets, on_change, input)
+            }
             _ => Handled::No,
         };
 
@@ -1588,6 +2072,25 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Body
     fn cursor(&self, cx: &CursorCx<'_>) -> Option<CursorIcon> {
         let field = cx.widget::<TextField<Src, OnChg, OnSub>>()?;
         field.enabled.then_some(CursorIcon::Text)
+    }
+
+    /// A password field's answer: secure, with a bullet for each UTF-16
+    /// unit of its window and the bullets' edges for its boundaries, so the
+    /// host takes its keys as a password's ([`kui_types::ImeMode::Password`])
+    /// and its text never leaves the field (the core hides any secure
+    /// answer again, [`ImeSnapshotLocal::hide`]). It answers whenever it is
+    /// asked, painted or not: a secure field that answered nothing would
+    /// turn the host's secure input off. A plain field takes no text
+    /// ([`NodeFlags::TEXT_INPUT`] is a password field's), so it answers
+    /// nothing.
+    fn text_input(&self, cx: &TextInputCx<'_>) -> Option<ImeSnapshotLocal> {
+        let field = cx.widget::<TextField<Src, OnChg, OnSub>>()?;
+        if !field.secure {
+            return None;
+        }
+        let mut answer = self.answer.as_deref().copied().unwrap_or_else(empty_answer);
+        answer.secure = true;
+        Some(answer)
     }
 }
 
@@ -1712,7 +2215,7 @@ mod tests {
         let mut cache = CaretStopCache::new();
 
         let text = "café über ß e\u{301}x";
-        let (w1, h1) = cache.ensure(&mut engine, text, style, 2.0);
+        let (w1, h1) = cache.ensure(&mut engine, text, style, 2.0, false);
         assert!(w1 > 0.0 && h1 > 0.0);
         assert_eq!(
             cache.recomputes, 1,
@@ -1720,7 +2223,7 @@ mod tests {
         );
 
         // Repeated ensures on the exact same text and scale hit Arc::ptr_eq.
-        let (w2, h2) = cache.ensure(&mut engine, text, style, 2.0);
+        let (w2, h2) = cache.ensure(&mut engine, text, style, 2.0, false);
         assert_eq!((w2, h2), (w1, h1));
         assert_eq!(
             cache.recomputes, 1,
@@ -1729,26 +2232,132 @@ mod tests {
 
         // Editing text invalidates cache once, then subsequent ensures reuse it.
         let edited = "café über ß e\u{301}x!";
-        let (w3, _) = cache.ensure(&mut engine, edited, style, 2.0);
+        let (w3, _) = cache.ensure(&mut engine, edited, style, 2.0, false);
         assert!(w3 > w1);
         assert_eq!(cache.recomputes, 2, "edited text recomputes stops once");
-        let _ = cache.ensure(&mut engine, edited, style, 2.0);
+        let _ = cache.ensure(&mut engine, edited, style, 2.0, false);
         assert_eq!(
             cache.recomputes, 2,
             "subsequent ensure on edited text reuses cached stops"
         );
 
         // Scale change invalidates cache once.
-        let _ = cache.ensure(&mut engine, edited, style, 1.0);
+        let _ = cache.ensure(&mut engine, edited, style, 1.0, false);
         assert_eq!(cache.recomputes, 3, "scale change recomputes stops once");
-        let _ = cache.ensure(&mut engine, edited, style, 1.0);
+        let _ = cache.ensure(&mut engine, edited, style, 1.0, false);
         assert_eq!(cache.recomputes, 3);
 
         // Clearing to empty resets stops without counting as a shaped pass.
-        let (w_empty, _) = cache.ensure(&mut engine, "", style, 1.0);
+        let (w_empty, _) = cache.ensure(&mut engine, "", style, 1.0, false);
         assert_eq!(w_empty, 0.0);
         assert_eq!(cache.recomputes, 3);
         assert_eq!(cache.stops, vec![0.0]);
         assert_eq!(cache.bytes, vec![0]);
+    }
+
+    /// One bullet per `char`, and the text's byte offset at each bullet
+    /// edge; a shorter text reuses both buffers without growing them.
+    #[test]
+    fn mask_puts_a_bullet_per_char_and_keeps_the_texts_edges() {
+        let (mut bullets, mut bounds) = (String::new(), Vec::new());
+        mask("a\u{e9}\u{1f600}b", &mut bullets, &mut bounds);
+        assert_eq!(bullets, "\u{2022}\u{2022}\u{2022}\u{2022}");
+        assert_eq!(bounds, [0, 1, 3, 7, 8]);
+        let caps = (bullets.capacity(), bounds.capacity());
+        assert!(caps.0 >= MASK_RESERVE * 3 && caps.1 > MASK_RESERVE);
+
+        mask("e\u{301}x", &mut bullets, &mut bounds);
+        assert_eq!(bullets, "\u{2022}\u{2022}\u{2022}");
+        assert_eq!(bounds, [0, 1, 3, 4]);
+        mask("", &mut bullets, &mut bounds);
+        assert_eq!((bullets.as_str(), bounds.as_slice()), ("", &[0][..]));
+        assert_eq!((bullets.capacity(), bounds.capacity()), caps);
+    }
+
+    /// A password's stops are its bullets' with the text's byte offsets: a
+    /// caret at a byte sits on its bullet's edge and a hit on an edge gives
+    /// the text's byte. A text of as many chars reuses the shape and only
+    /// remaps; a plain ensure of the same bullets never reuses the remapped
+    /// offsets (positive control: it reads the bullets' own).
+    #[test]
+    fn masked_stops_carry_the_texts_bytes_and_a_plain_ensure_never_reuses_them() {
+        let library = kui_text::testing::plex_sans();
+        let mut declared = kui_text::DeclaredStyles::new();
+        let style = declared.declare(
+            &kui_text::TextStyle::default()
+                .font_size(14.0)
+                .max_lines(1)
+                .overflow(TextOverflow::Visible),
+        );
+        let (mut engine, _) = TextEngine::prepared(&library, &declared);
+        let mut cache = CaretStopCache::new();
+        let (mut bullets, mut bounds) = (String::new(), Vec::new());
+
+        mask("a\u{e9}\u{1f600}b", &mut bullets, &mut bounds);
+        let _ = cache.ensure(&mut engine, &bullets, style, 2.0, true);
+        cache.remap(&bounds);
+        assert_eq!(cache.recomputes, 1);
+        assert_eq!(cache.bytes, [0, 1, 3, 7, 8]);
+        assert_eq!(cache.stops.len(), 5);
+        assert!(
+            cache.stops.windows(2).all(|w| w[0] < w[1]),
+            "{:?}",
+            cache.stops
+        );
+        let stops = cache.stops.clone();
+        for (k, &byte) in bounds.iter().enumerate() {
+            assert_eq!(cache.stop_px_for_byte(byte as usize), stops[k], "edge {k}");
+            assert_eq!(cache.byte_for_stop_px(stops[k]), byte as usize, "edge {k}");
+        }
+
+        // As many chars, other widths: the bullets' shape is reused.
+        mask("abcd", &mut bullets, &mut bounds);
+        let _ = cache.ensure(&mut engine, &bullets, style, 2.0, true);
+        cache.remap(&bounds);
+        assert_eq!(cache.recomputes, 1, "same bullets: no stop pass");
+        assert_eq!(cache.bytes, [0, 1, 2, 3, 4]);
+        assert_eq!(cache.stops, stops);
+
+        // A plain field drawing the same four bullets reads their offsets.
+        let _ = cache.ensure(&mut engine, &bullets, style, 2.0, false);
+        assert_eq!(cache.recomputes, 2);
+        assert_eq!(cache.bytes, [0, 3, 6, 9, 12]);
+        // And back: masked again recomputes, then remaps.
+        let _ = cache.ensure(&mut engine, &bullets, style, 2.0, true);
+        cache.remap(&bounds);
+        assert_eq!(cache.recomputes, 3);
+        assert_eq!(cache.bytes, [0, 1, 2, 3, 4]);
+    }
+
+    /// A secure value hands out no selected text and hides its text from
+    /// `Debug`; the plain value does both (positive control). Its text is
+    /// the real one either way, and each edit that changed the text counts.
+    #[test]
+    fn a_secure_value_refuses_its_selection_and_hides_from_debug() {
+        let mut value = FieldValue::with_text("hunter2");
+        let _ = value.apply(Edit::SelectAll);
+        assert_eq!(value.selected_text(), "hunter2");
+        assert!(format!("{value:?}").contains("hunter2"));
+
+        value.secure = true;
+        assert!(value.is_secure());
+        assert_eq!(value.selected_text(), "");
+        assert_eq!(value.text(), "hunter2");
+        assert_eq!(value.selection().range(), 0..7);
+        let shown = format!("{value:?}");
+        assert!(
+            !shown.contains("hunter2") && shown.contains("<hidden>"),
+            "{shown}"
+        );
+
+        let before = value.edits;
+        let _ = value.apply(Edit::Move {
+            dir: kui_core::input::EditDirection::Right,
+            unit: kui_core::input::EditUnit::Grapheme,
+            extend: false,
+        });
+        assert_eq!(value.edits, before, "a move changes no text");
+        let _ = value.set_text("hunter3");
+        assert_eq!(value.edits, before.wrapping_add(1));
     }
 }

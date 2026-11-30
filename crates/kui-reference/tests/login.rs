@@ -4,7 +4,10 @@
 //! pending in the frame that handles the click; the server's reply shows on
 //! a later frame, failed for a wrong password and ready for the right one.
 //! The view reads the remote, so each change rebuilds it, and it logs what
-//! each build saw.
+//! each build saw. The password is typed into a password field
+//! (`TextField::secure`): it takes text from the host's text system and
+//! draws bullets, the reducer reads the real text from its value and clears
+//! it, and the value hands out no selected text.
 
 mod common;
 
@@ -13,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use common::collect_window_rects;
 use kui::body::{Rd, lane};
+use kui::core::input::Modifiers;
 use kui::core::node::NodeFlags;
 use kui::prelude::*;
 use kui::testing::{Env, Harness, shared_font_library};
@@ -36,19 +40,24 @@ struct Credentials {
 }
 
 state! {
-    /// The login screen's state: the session a view reads, the password the
-    /// form holds, the call that signs in and the tasks that serve it.
+    /// The login screen's state: the session a view reads, the password
+    /// field's state, the call that signs in and the tasks that serve it.
     struct Login {
         session: Local<Remote<Session, AuthError>>,
-        password: Untracked<String>,
+        password: FieldState,
         auth: Untracked<Call<Credentials, Session, AuthError>>,
         tasks: Untracked<Scope>,
     }
 }
 
-/// The Sign In button's reducer, on the UI thread at the produce point.
+/// The Sign In button's reducer, on the UI thread at the produce point: it
+/// takes the password's real text from the field's value and clears it.
 fn sign_in(login: &mut Login, marks: &mut Marks) {
-    let password = login.password.get_mut().clone();
+    let password = login.password.edit(marks, |value| {
+        let password = value.text().to_owned();
+        let _ = value.clear();
+        password
+    });
     let credentials = Credentials {
         user: "trader".to_owned(),
         password,
@@ -82,9 +91,38 @@ impl Component for LoginView {
         SEEN.lock().expect("the log").push(shown);
         let sign_in = Action::on(self.st, sign_in);
         ui.padding(EdgeInsets::all(16.0), |ui| {
-            ui.add(Button::labeled("Sign In", AppStyles::IDS.body, sign_in));
+            ui.column(Flex::column().gap(12.0), |ui| {
+                ui.add(
+                    TextField::of(Login::password(self.st), AppStyles::IDS.field)
+                        .placeholder("Password")
+                        .secure(true),
+                );
+                ui.add(Button::labeled("Sign In", AppStyles::IDS.body, sign_in));
+            });
         });
     }
+}
+
+/// Click the password field, type `password` into it, and check what the
+/// field holds: the real text in a secure value that hands out no
+/// selection, in a node that takes text.
+fn type_password(harness: &mut Harness, st: StateId<Login>, password: &str) {
+    let (_, _, _, field) = collect_window_rects(harness)
+        .into_iter()
+        .find(|(_, _, flags, _)| flags.contains(NodeFlags::TEXT_INPUT))
+        .expect("the password field takes text");
+    let (x, y) = field.center();
+    harness.pointer_click(x, y);
+    harness.step();
+    harness.key_text(password);
+    harness.key_char('a', Modifiers::SUPER);
+    harness.step();
+    let lease = harness.core_mut().lease();
+    let value = lease.state(st).expect("the state").password.get(&lease);
+    assert_eq!(value.text(), password, "the value is the real text");
+    assert!(value.is_secure());
+    assert_eq!(value.selection().range(), 0..password.len());
+    assert_eq!(value.selected_text(), "", "a password is never handed out");
 }
 
 /// Click Sign In: the step that delivers the click builds a frame that
@@ -92,7 +130,9 @@ impl Component for LoginView {
 fn click_sign_in(harness: &mut Harness) {
     let (_, _, _, button) = collect_window_rects(harness)
         .into_iter()
-        .find(|(_, _, flags, _)| flags.contains(NodeFlags::FOCUSABLE))
+        .find(|(_, _, flags, _)| {
+            flags.contains(NodeFlags::FOCUSABLE) && !flags.contains(NodeFlags::TEXT_INPUT)
+        })
         .expect("the Sign In button");
     let (x, y) = button.center();
     let before = seen().len();
@@ -151,7 +191,7 @@ fn a_click_shows_pending_in_its_frame_and_the_reply_on_a_later_one() {
                 .expect("an open scope");
             let st = cx.insert_state(|c| Login {
                 session: c.local(Remote::Idle),
-                password: Untracked::new(String::new()),
+                password: FieldState::new(c),
                 auth: Untracked::new(auth),
                 tasks: Untracked::new(tasks),
             });
@@ -169,28 +209,26 @@ fn a_click_shows_pending_in_its_frame_and_the_reply_on_a_later_one() {
     harness.steps(2);
     assert_eq!(seen().last(), Some(&"idle"));
 
-    // A wrong password: pending in the click's frame, then failed.
-    harness.edit(|lease| {
-        lease
-            .update(st, |s, _| *s.password.get_mut() = "guess".to_owned())
-            .expect("the state");
-    });
-    harness.steps(1);
+    // A wrong password: pending in the click's frame, then failed; the
+    // field was cleared when it was sent.
+    type_password(&mut harness, st, "guess");
     click_sign_in(&mut harness);
     assert_eq!(reply(&mut harness), "failed");
     {
         let lease = harness.core_mut().lease();
-        let session = lease.state(st).expect("the state").session.get(&lease);
-        assert_eq!(session.error(), Some(&Failure::App(AuthError::Denied)));
+        let login = lease.state(st).expect("the state");
+        assert_eq!(
+            login.session.get(&lease).error(),
+            Some(&Failure::App(AuthError::Denied))
+        );
+        assert!(
+            login.password.get(&lease).is_empty(),
+            "the field was cleared"
+        );
     }
 
     // The right one: pending, then ready with the session.
-    harness.edit(|lease| {
-        lease
-            .update(st, |s, _| *s.password.get_mut() = "secret".to_owned())
-            .expect("the state");
-    });
-    harness.steps(1);
+    type_password(&mut harness, st, "secret");
     click_sign_in(&mut harness);
     assert_eq!(reply(&mut harness), "ready");
     let lease = harness.core_mut().lease();
