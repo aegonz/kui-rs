@@ -3,8 +3,10 @@
 //! command nothing answers.
 //!
 //! `cargo build -p kui-app --example menu_edit`, a dev build, so the
-//! host's debug line for each beep, with its time, is not compiled out;
-//! run the binary from a bundle.
+//! host's debug lines for each beep and each search of the menu, with
+//! their times, are not compiled out; run the binary from a bundle. It
+//! prints `beep timing: on` and `menu search timing: on` at start: with
+//! either `off`, its numbers below cannot be read.
 //!
 //! The window is empty. Its root has the key focus from the start and
 //! takes text, as a field does, so the text view's mode is `Text`. The bar
@@ -19,8 +21,8 @@
 //! up, with the text command it carries), `text` (a text input or text
 //! command), `command` (a menu's command). The modifiers' own key lines
 //! (`Named(Super)`, `Named(Shift)`) are not part of any reading. The
-//! host's warnings, and its debug line for each beep, go to stderr. Read,
-//! in order:
+//! host's warnings, and its debug lines for each beep and each search of
+//! the menu the view makes, go to stderr. Read, in order:
 //! 1. Type `abc`, then Cmd-A, Cmd-C, Cmd-X, Cmd-V, Cmd-Z and Shift-Cmd-Z.
 //!    Each chord prints one `command` line (`text command SelectAll` for
 //!    Cmd-A) and no `key` line for its letter, down or up, and its Edit
@@ -42,7 +44,18 @@
 //! 6. Cmd-P (password on), then Cmd-C and Cmd-X: a beep each, once for a
 //!    held chord, and no `command` line; Cmd-V prints `command Paste`.
 //!    Cmd-P again.
-//! 7. Cmd-M minimizes the window (restore it from the Dock), and Cmd-W
+//! 7. Type one letter (the field's selection empties), open Edit: Copy is
+//!    greyed. Close it, then Cmd-C: `command Copy` and no `key` line (the
+//!    view's offer takes the chord, as Copy answers yes while offered).
+//! 8. Hold Cmd-Left for 2 s: a `key down Named(ArrowLeft)` line per press
+//!    and repeat, with its text command, and on stderr one `the menu's
+//!    key-equivalent search returned micros=... taken=false` line for each.
+//!    Note the usual micros: over about 20 means a per-bar prefilter of
+//!    the bar's key equivalents later.
+//! 9. Ctrl-Cmd-F enters full screen; the Window menu's item then reads
+//!    "Exit Full Screen". Cmd-M there beeps, once even when held, and
+//!    minimizes nothing. Ctrl-Cmd-F leaves full screen.
+//! 10. Cmd-M minimizes the window (restore it from the Dock), and Cmd-W
 //!    closes it, which ends the run.
 
 use std::fmt::{self, Write as _};
@@ -241,7 +254,8 @@ impl Body for Field {
     }
 }
 
-/// The host's warnings and errors, and its beep's debug line, on stderr.
+/// The host's warnings and errors, and the debug lines of its beep and
+/// its text view (each search of the menu), on stderr.
 struct Stderr;
 
 /// An event's fields as ` message key=value`.
@@ -258,10 +272,14 @@ impl tracing::field::Visit for Fields {
 }
 
 impl tracing::Subscriber for Stderr {
+    /// Events, and the hints the host's timed calls ask with
+    /// `tracing::enabled!` before they read a clock (a hint's metadata is
+    /// neither a span's nor an event's): anything but a span.
     fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
-        metadata.is_event()
+        !metadata.is_span()
             && (*metadata.level() <= tracing::Level::WARN
-                || metadata.target().ends_with("host_calls"))
+                || metadata.target().ends_with("host_calls")
+                || metadata.target().ends_with("text_view"))
     }
 
     fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
@@ -287,6 +305,11 @@ impl tracing::Subscriber for Stderr {
 fn main() -> ExitCode {
     let _ = tracing::subscriber::set_global_default(Stderr);
     println!("menu_edit: pid {}", std::process::id());
+    let on = |armed: bool| if armed { "on" } else { "off" };
+    let beep = tracing::enabled!(target: "kui_host::app::host_calls", tracing::Level::DEBUG);
+    let search = tracing::enabled!(target: "kui_host::window::text_view", tracing::Level::DEBUG);
+    println!("beep timing: {}", on(beep));
+    println!("menu search timing: {}", on(search));
     let options = WindowOptions {
         title: "kui: menu edit".to_owned(),
         size: Size::new(480.0, 240.0),
