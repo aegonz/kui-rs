@@ -102,3 +102,10 @@ harness = false
 [[test]]
 name = "menu_bar"
 harness = false
+
+# The text view answering that bar installs it over a view in no window
+# (`TextView::install_headless`, a test hook).
+[[test]]
+name = "menu_view"
+harness = false
+required-features = ["testing"]
