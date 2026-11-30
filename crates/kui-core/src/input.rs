@@ -708,7 +708,9 @@ pub enum Event<'a> {
     /// handler waits on the pasteboard. A Cut or a Copy puts its text on
     /// the clipboard through the lease
     /// ([`crate::phase::Lease::write_clipboard`]), which the host writes
-    /// on its own thread. A node that owns a command it cannot do (a Copy
+    /// on its own thread, at the latest just before its next Paste's read.
+    /// A Paste whose read comes before this thread has dispatched an
+    /// earlier Cut or Copy (it was busy) reads the pasteboard as it was. A node that owns a command it cannot do (a Copy
     /// with nothing selected) handles it all the same, so it goes no
     /// further, and asks for the beep ([`crate::phase::Lease::beep`]).
     Command {

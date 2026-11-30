@@ -88,16 +88,19 @@ impl HostCalls {
         self.background = Some(color);
     }
 
-    /// Fold `newer` in: each call it carries replaces this one's.
-    pub fn merge(&mut self, newer: Self) {
+    /// Fold `newer` in: each call it carries replaces this one's. Returns
+    /// the clipboard text it replaced, so the caller frees it outside its
+    /// lock.
+    #[must_use = "the replaced copy is the caller's to drop, outside any lock"]
+    pub fn merge(&mut self, newer: Self) -> Option<String> {
         self.cursor = newer.cursor.or(self.cursor);
         self.cursor_visible = newer.cursor_visible.or(self.cursor_visible);
         self.grab = newer.grab.or(self.grab);
         self.background = newer.background.or(self.background);
-        if newer.clipboard.is_some() {
-            self.clipboard = newer.clipboard;
-        }
         self.beep |= newer.beep;
+        newer
+            .clipboard
+            .and_then(|copy| self.clipboard.replace(copy))
     }
 
     /// The calls carried, in the order the host makes them: the cursor's
@@ -173,7 +176,10 @@ impl HostCallCell {
         if calls.is_empty() {
             return;
         }
-        self.calls.lock().merge(calls);
+        // The guard drops at the end of this statement; a copy the merge
+        // replaced is freed after it, outside the lock.
+        let replaced = self.calls.lock().merge(calls);
+        drop(replaced);
         // SeqCst: the host clears the flag before it locks, so a take that
         // missed this merge is ordered before this swap by the lock, and the
         // swap sees the flag cleared.

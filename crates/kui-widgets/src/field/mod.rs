@@ -1758,10 +1758,11 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
     ///   the selection; a single-line field turns its line breaks into
     ///   spaces.
     ///
-    /// With nothing to copy (an empty selection, or a password's, which
-    /// shows none) or nothing to paste, the field beeps (`Lease::beep`) and
-    /// changes nothing. The selection is copied into the field's reused
-    /// buffer first, so the copy allocates only the text it hands the host.
+    /// With nothing to paste the field beeps (`Lease::beep`) and changes
+    /// nothing, the composition included; with nothing to copy (an empty
+    /// selection, or a password's, which shows none) it beeps and keeps the
+    /// text. The selection is copied into the field's reused buffer first,
+    /// so the copy allocates only the text it hands the host.
     #[expect(
         clippy::too_many_arguments,
         reason = "the command arm passes the widget's own fields, as the key-down arm does"
@@ -1779,6 +1780,10 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
         Src: FieldSource,
         OnChg: FieldAction,
     {
+        if command == Command::Paste && text.is_empty() {
+            cx.lease().beep();
+            return;
+        }
         let mut changed = false;
         if command != Command::Copy {
             changed |= self
@@ -1786,17 +1791,13 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
                 .text;
         }
         if command == Command::Paste {
-            if text.is_empty() {
-                cx.lease().beep();
-            } else {
-                let paste = Edit::Insert {
-                    text,
-                    replace: None,
-                };
-                changed |= self
-                    .apply_edit_and_scroll(cx, source, style, insets, paste, false)
-                    .text;
-            }
+            let paste = Edit::Insert {
+                text,
+                replace: None,
+            };
+            changed |= self
+                .apply_edit_and_scroll(cx, source, style, insets, paste, false)
+                .text;
         } else {
             self.scratch_text.clear();
             {
