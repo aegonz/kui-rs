@@ -20,15 +20,17 @@
 //! **Where an item's action goes.** Every item but Quit has no target, so
 //! AppKit sends its action along the responder chain: the key window's
 //! first responder, the window and its delegate, the same for the main
-//! window, then the application and its delegate. So a key panel's field
-//! editor takes Cut,
+//! window, then the application and its delegate. A KUI window's first
+//! responder is its text view, which answers Edit's items, the app's
+//! items and the window's Minimize and Close
+//! ([`crate::window::text_view`]); a key panel's field editor takes Cut,
 //! Copy and Paste. An app's item sends `kuiCommand:` with its [`tag`]. An
 //! item no responder answers, or whose responder refuses it
-//! (`validateMenuItem:`), is greyed and sends nothing. Whether the menu
-//! still takes its chord is a window run's to show: headless it takes a key
-//! made by hand with the chord's characters and passes by one AppKit makes
-//! from a `CGEvent`, as it makes the window server's, which would go on to
-//! the window as a key (`tests/menu_bar.rs`). Quit sends
+//! (`validateMenuItem:`), is greyed and sends nothing, and the menu does
+//! not take its typed chord, which goes on to the window as a key (as a
+//! window run showed, 2026-11-28). Headless, the menu passes by a key AppKit makes
+//! from a `CGEvent`, as it makes the window server's, and takes one made
+//! by hand with the chord's characters (`tests/menu_bar.rs`). Quit sends
 //! `kuiQuit:` to the [`QuitRequests`]' target, the process's, which
 //! outlives every bar (the bar owns the requests): no item sends AppKit's
 //! `terminate:`.

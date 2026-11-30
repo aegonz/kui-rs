@@ -224,16 +224,6 @@ pub const fn act(action: MenuAction, state: ActState) -> Act {
     }
 }
 
-/// The app's command an item's `tag` names: tags count from 1, since an
-/// item's tag is 0 unless set, so tag `n` names `CommandId(n - 1)`.
-pub const fn tag_command(tag: isize) -> Option<CommandId> {
-    match tag {
-        // 1 to 65536: the id fits a u16.
-        1..=0x1_0000 => Some(CommandId((tag - 1) as u16)),
-        _ => None,
-    }
-}
-
 /// Whether the view offers a key-down to the menu itself: Command is held
 /// (every chord the bar holds has it), the view's window is key (a key
 /// panel's field editor keeps its own Copy and Paste), no offer is in
@@ -284,18 +274,6 @@ mod tests {
             handling: false,
             app: Some(CommandId(4)),
             window: true,
-        }
-    }
-
-    /// A tag names the command one below it; 0, an item's default, and
-    /// tags past the ids name none.
-    #[test]
-    fn a_tag_names_its_command() {
-        assert_eq!(tag_command(1), Some(CommandId(0)));
-        assert_eq!(tag_command(42), Some(CommandId(41)));
-        assert_eq!(tag_command(0x1_0000), Some(CommandId(u16::MAX)));
-        for none in [0, -1, 0x1_0001, isize::MAX, isize::MIN] {
-            assert_eq!(tag_command(none), None, "{none}");
         }
     }
 

@@ -114,7 +114,7 @@ use kui_host::window::{
 use kui_render::{
     DeviceOptions, DeviceShared, NoAdapter, RetainedTarget, UploadRoute, WindowConfig,
 };
-use kui_types::{CheckedBar, Color, Command, ImeSnapshot, Menu, Size, assert_bar};
+use kui_types::{CheckedBar, Color, Command, ImeSnapshot, Size, assert_bar};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalSize};
 use winit::event::{StartCause, WindowEvent};
@@ -173,22 +173,24 @@ pub struct WindowOptions {
     /// The menu bar, the process's: [`DEFAULT_MENU_BAR`] by default. A
     /// bar is checked when it is made: [`assert_bar`] in a `const` fails
     /// the build on a bar that breaks a rule, and [`CheckedBar::new`]
-    /// returns the rule. Until the text view answers Edit's actions and
-    /// `kuiCommand:`, an Edit menu's items and the app's own items are
-    /// greyed and run nothing; whether their chords then reach a field as
-    /// keys is still to be shown in a window (see [`DEFAULT_MENU_BAR`]).
+    /// returns the rule. The key window's text view answers the Edit
+    /// menu's items and the app's own items: each sends its command down
+    /// the window's key route ([`kui_core::input::Event::Command`]), and
+    /// an item the view greys leaves its typed chord to the window as a
+    /// key (kui-host's `window::text_view` and `tests/menu_view.rs`).
     pub menu_bar: CheckedBar,
 }
 
-/// The menu bar a window opens with by default: the app menu and Window.
+/// The menu bar a window opens with by default,
+/// [`kui_types::STANDARD_BAR`]: the app menu, Edit and Window.
 ///
-/// [`kui_types::STANDARD_BAR`]'s Edit menu joins it once the text view
-/// answers Edit's actions. Until then AppKit would grey every Edit item, so
-/// Cmd-A, Cmd-C, Cmd-V, Cmd-X, Cmd-Z and Shift-Cmd-Z would run nothing, and
-/// would not reach a field as keys either if a greyed item takes its chord.
-/// Headless, AppKit's menu takes a key made by hand and passes by one made
-/// from a `CGEvent` (kui-host's `tests/menu_bar.rs`); a window run decides.
-pub const DEFAULT_MENU_BAR: CheckedBar = assert_bar(&[Menu::app(&[]), Menu::Window]);
+/// The key window's text view answers Edit's items, so Cmd-A, Cmd-C,
+/// Cmd-V, Cmd-X, Cmd-Z and Shift-Cmd-Z send Select All, Copy, Paste, Cut,
+/// Undo and Redo to the window's focus. Cut and Copy are greyed in a
+/// password field, and in a field with no selection outside the view's own
+/// offer of a chord; a greyed item leaves its typed chord to the window as
+/// a key, as a window run showed (2026-11-28).
+pub const DEFAULT_MENU_BAR: CheckedBar = assert_bar(kui_types::STANDARD_BAR);
 
 impl Default for WindowOptions {
     fn default() -> Self {
@@ -1582,7 +1584,7 @@ mod tests {
 
     use kui_host::event::WindowEventRx;
     use kui_host::input::{EventTimestamp, Key, KeyboardEvent, Modifiers, NamedKey, PhysicalKey};
-    use kui_types::TextCommand;
+    use kui_types::{Menu, TextCommand};
 
     use super::*;
 
@@ -2171,12 +2173,15 @@ mod tests {
     }
 
     /// The options hold a bar checked when it was made: the default, the
-    /// app menu and Window, as the program builds; a bar that breaks a rule
-    /// is never a `CheckedBar`, so `run` has none to check.
+    /// app menu, Edit and Window, as the program builds; a bar that breaks
+    /// a rule is never a `CheckedBar`, so `run` has none to check.
     #[test]
     fn the_options_hold_a_checked_bar() {
         assert_eq!(WindowOptions::default().menu_bar, DEFAULT_MENU_BAR);
-        assert_eq!(DEFAULT_MENU_BAR.menus(), [Menu::app(&[]), Menu::Window]);
+        assert_eq!(
+            DEFAULT_MENU_BAR.menus(),
+            [Menu::app(&[]), Menu::Edit, Menu::Window]
+        );
         assert!(CheckedBar::new(&[Menu::Edit]).is_err());
     }
 
