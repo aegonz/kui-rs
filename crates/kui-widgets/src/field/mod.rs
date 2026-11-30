@@ -41,10 +41,12 @@
 //!   shapes only the bullets, so the text never reaches the text engine. The
 //!   caret stops are the bullets' with each byte offset replaced by the
 //!   text's own at that bullet, so the caret, the selection and the clicks
-//!   land on bullet edges while the selection stays in the text's bytes. It
-//!   takes text from the host's text system ([`NodeFlags::TEXT_INPUT`]) and
+//!   land on bullet edges while the selection stays in the text's bytes.
+//!   Word moves and deletes cross the whole text, as if it were one word,
+//!   so the caret never shows where the password's words end. It takes
+//!   text from the host's text system ([`NodeFlags::TEXT_INPUT`]) and
 //!   answers secure, with bullets in its window, so the host holds secure
-//!   event input and limits the input sources (S9 T2c-1).
+//!   event input and limits the input sources.
 
 use std::fmt;
 use std::marker::PhantomData;
@@ -54,8 +56,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use kui_core::cells::Local;
 use kui_core::input::{
-    Button as PointerButton, Command, CursorIcon, Event, Handled, ImeSnapshotLocal, Key, Modifiers,
-    NamedKey, Point, TextCommand, TextEvent, text_command,
+    Button as PointerButton, Command, CursorIcon, EditUnit, Event, Handled, ImeSnapshotLocal, Key,
+    Modifiers, NamedKey, Point, TextCommand, TextEvent, text_command,
 };
 use kui_core::layout::{Align2, EdgeInsets, Size, snap};
 use kui_core::node::{LaneBits, MountSpec, NodeFlags, NodeKind, SegmentSpec};
@@ -244,12 +246,15 @@ impl FieldValue {
         self.buffer.text()
     }
 
-    /// Whether a password field ([`TextField::secure`]) holds this value: it
-    /// was secure when the field last laid out, which it does at mount and
-    /// whenever its props change, so the value follows the field's `secure`
-    /// from its first frame. A secure value hands out no selected text
-    /// ([`Self::selected_text`]) and its `Debug` prints `<hidden>` for the
-    /// text.
+    /// Whether a password field ([`TextField::secure`]) holds this value.
+    /// The field writes it at each Place, which runs at mount and whenever
+    /// its props change, so it is `false` until the field's first Place
+    /// and follows the field's `secure` from its first frame on. The write
+    /// marks no reader: a Build that shows something by `is_secure` is not
+    /// run again when it changes, so a view reads its own flag, the one it
+    /// passes to [`TextField::secure`]. A secure value hands out no
+    /// selected text ([`Self::selected_text`]) and its `Debug` prints
+    /// `<hidden>` for the text.
     #[must_use]
     pub const fn is_secure(&self) -> bool {
         self.secure
@@ -770,6 +775,9 @@ impl<Src, OnChg, OnSub> TextField<Src, OnChg, OnSub> {
     /// - draws one bullet (U+2022) per `char` of its text, never the text,
     ///   and shapes only the bullets; the caret, the selection and a click
     ///   land on the bullets' edges. The placeholder still shows as given;
+    /// - moves and deletes by word (Option-Arrow, Option-Backspace) to the
+    ///   text's edge, as if the password were one word, so the caret never
+    ///   shows where its words end;
     /// - takes text from the host's text system ([`NodeFlags::TEXT_INPUT`])
     ///   and answers it secure, with bullets for its text, so on macOS the
     ///   window holds secure event input while the field has the focus, the
@@ -845,8 +853,8 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Widget
 
     fn spec(&self) -> MountSpec {
         // A password field takes text from the host's text system, so its
-        // answer (secure) reaches the host; a plain one takes keys, as W3a
-        // shipped it, until W3 gives every field the text system.
+        // answer (secure) reaches the host; a plain one takes keys only,
+        // for now: it does not take text from the host's text system yet.
         let flags = match (self.enabled, self.secure) {
             (true, true) => {
                 NodeFlags::POINTER
@@ -1139,6 +1147,41 @@ fn mask(text: &str, bullets: &mut String, bounds: &mut Vec<u32>) {
     }
 }
 
+/// A password field's edit: a move or a delete by word goes to the line's
+/// edge, the whole text's in a single-line field, as if the password were
+/// one word, so the caret never shows where its words end. Any other edit
+/// is unchanged.
+const fn one_word(edit: Edit<'_>) -> Edit<'_> {
+    match edit {
+        Edit::Move {
+            dir,
+            unit: EditUnit::Word,
+            extend,
+        } => Edit::Move {
+            dir,
+            unit: EditUnit::Line,
+            extend,
+        },
+        Edit::Delete {
+            dir,
+            unit: EditUnit::Word,
+        } => Edit::Delete {
+            dir,
+            unit: EditUnit::Line,
+        },
+        edit => edit,
+    }
+}
+
+/// Let go of `scratch`, the copy of its text a plain field made for its
+/// caret stops: a password field keeps none (after a "hide password"
+/// toggle the copy would outlive its use). One compare when there is none.
+fn let_go(scratch: &mut String) {
+    if scratch.capacity() != 0 {
+        *scratch = String::new();
+    }
+}
+
 /// A password field's answer before it has painted: secure, empty, with
 /// bullets in its window.
 fn empty_answer() -> ImeSnapshotLocal {
@@ -1323,6 +1366,7 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
         let scale = cx.lease().scale();
         let [clip_x0, _, clip_x1, _] = inner_clip_rect(size, insets, scale);
         let inner_w = (clip_x1 - clip_x0).max(0.0);
+        let edit = if self.secure { one_word(edit) } else { edit };
 
         let applied = source
             .update(cx.lease(), |field, marks| {
@@ -1371,6 +1415,7 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
         inner_h: f32,
     ) -> (f32, f32, f32) {
         if secure {
+            let_go(&mut self.scratch_text);
             mask(text, &mut self.bullets, &mut self.bounds);
         }
         let mut font_size = 0.0;
@@ -1441,10 +1486,11 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
             let state = source.get(lease)?;
             let val = state.get(lease);
             let text = val.text();
-            self.scratch_text.clear();
             if secure {
+                let_go(&mut self.scratch_text);
                 mask(text, &mut self.bullets, &mut self.bounds);
             } else {
+                self.scratch_text.clear();
                 if self.scratch_text.capacity() < text.len() {
                     let target = text
                         .len()
@@ -1527,6 +1573,15 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
                     v.set_scroll_x(new_scroll);
                 });
             });
+            if self.secure {
+                // The selection ends any composition: the answer says so
+                // now, so a composition's continuation later in this
+                // dispatch is dropped, as `apply_edit_and_scroll` does.
+                let lease: &Lease<'_> = lease;
+                if let Some(field) = source.get(lease) {
+                    self.refresh_answer(field.get(lease));
+                }
+            }
         }
     }
 
@@ -2327,6 +2382,48 @@ mod tests {
         cache.remap(&bounds);
         assert_eq!(cache.recomputes, 3);
         assert_eq!(cache.bytes, [0, 1, 2, 3, 4]);
+    }
+
+    /// A password field's paint lets go of the copy of its text that a
+    /// plain field's event left in the scratch (a "hide password" toggle),
+    /// and draws bullets; a plain paint keeps the scratch (positive
+    /// control).
+    /// Word moves and deletes become line ones in a password field only.
+    #[test]
+    fn a_password_field_keeps_no_copy_of_its_text_and_moves_by_one_word() {
+        use kui_core::input::EditDirection;
+
+        let mut declared = kui_text::DeclaredStyles::new();
+        let style = declared.declare(
+            &kui_text::TextStyle::default()
+                .font_size(14.0)
+                .max_lines(1)
+                .overflow(TextOverflow::Visible),
+        );
+        let mut body = <TextField<StateId<FieldState>> as Widget>::make();
+        body.scratch_text.push_str("hunter2");
+        let _ = body.paint_stops(None, "hunter2", style, 2.0, false, 10.0);
+        assert_eq!(body.scratch_text, "hunter2", "positive control");
+        let _ = body.paint_stops(None, "hunter2", style, 2.0, true, 10.0);
+        assert_eq!(body.scratch_text.capacity(), 0);
+        assert_eq!(body.bullets, "\u{2022}".repeat(7));
+
+        let dir = EditDirection::Left;
+        let word = Edit::Move {
+            dir,
+            unit: EditUnit::Word,
+            extend: true,
+        };
+        let line = Edit::Move {
+            dir,
+            unit: EditUnit::Line,
+            extend: true,
+        };
+        assert_eq!(one_word(word), line);
+        let delete = |unit| Edit::Delete { dir, unit };
+        assert_eq!(one_word(delete(EditUnit::Word)), delete(EditUnit::Line));
+        let grapheme = delete(EditUnit::Grapheme);
+        assert_eq!(one_word(grapheme), grapheme, "a grapheme stays one");
     }
 
     /// A secure value hands out no selected text and hides its text from

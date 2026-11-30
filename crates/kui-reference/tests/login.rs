@@ -4,10 +4,10 @@
 //! pending in the frame that handles the click; the server's reply shows on
 //! a later frame, failed for a wrong password and ready for the right one.
 //! The view reads the remote, so each change rebuilds it, and it logs what
-//! each build saw. The password is typed into a password field
-//! (`TextField::secure`): it takes text from the host's text system and
-//! draws bullets, the reducer reads the real text from its value and clears
-//! it, and the value hands out no selected text.
+//! each build saw. The password is typed as key presses into a password
+//! field (`TextField::secure`), the node that takes text: the reducer reads
+//! the real text from its value and clears it, and the value hands out no
+//! selected text.
 
 mod common;
 
