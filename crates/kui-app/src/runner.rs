@@ -114,7 +114,7 @@ use kui_host::window::{
 use kui_render::{
     DeviceOptions, DeviceShared, NoAdapter, RetainedTarget, UploadRoute, WindowConfig,
 };
-use kui_types::{CheckedBar, Color, ImeSnapshot, Menu, Size, assert_bar};
+use kui_types::{CheckedBar, Color, Command, ImeSnapshot, Menu, Size, assert_bar};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalSize};
 use winit::event::{StartCause, WindowEvent};
@@ -856,6 +856,20 @@ impl TextHost for MainText {
             timestamp,
         }));
         entry
+    }
+
+    fn command(&self, command: Command, key: bool) {
+        // As `send`'s: the borrow ends before the send.
+        let timestamp = {
+            let mut clock = self.clock.borrow_mut();
+            if key {
+                clock.stamp(OsInputKind::Key)
+            } else {
+                clock.receipt()
+            }
+        };
+        self.outbox
+            .send(HostEvent::Input(InputEvent::Command { command, timestamp }));
     }
 }
 

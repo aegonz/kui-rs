@@ -2,7 +2,8 @@
 //!
 //! Also the system's chrome over a full-screen window and (macOS) the text
 //! view that routes the window's keys through the text system, with the
-//! wake the UI thread reaches it by.
+//! wake the UI thread reaches it by, and the rules by which that view
+//! answers the menu bar ([`menu_actions`]).
 
 pub mod color_scheme;
 pub mod display_info;
@@ -10,6 +11,7 @@ pub mod full_screen_chrome;
 pub mod id;
 #[cfg(target_os = "macos")]
 pub mod main_wake;
+pub mod menu_actions;
 pub mod presentation;
 #[cfg(target_os = "macos")]
 pub mod secure_input;
@@ -38,6 +40,8 @@ pub mod text_view {
         /// Number `input`, send it down the window's channel, and return
         /// its number.
         fn send(&self, input: TextInputEvent, from: TextFrom) -> TextEntry;
+        /// Send `command` down the window's channel.
+        fn command(&self, command: kui_types::Command, key: bool);
     }
 
     impl TextView {
