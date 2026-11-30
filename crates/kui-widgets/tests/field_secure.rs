@@ -900,8 +900,9 @@ fn word_moves_and_deletes_treat_a_password_as_one_word() {
 /// A click in a password field during a composition (a dead key's accent)
 /// ends it at once: the field's answer loses the mark in the click's own
 /// dispatch, so the composition's continuation in that batch is dropped,
-/// not typed where the click put the caret. With no click between, the
-/// continuation composes (the positive control).
+/// not typed where the click put the caret. A click on the caret's own
+/// place, right of the last bullet, ends it too, though it moves nothing.
+/// With no click between, the continuation composes (the positive control).
 #[test]
 fn a_click_ends_a_composition_within_its_dispatch() {
     let mut rig = Rig::new(true, "ab");
@@ -939,6 +940,31 @@ fn a_click_ends_a_composition_within_its_dispatch() {
     assert_eq!(value.selection().range(), 0..0, "the caret at the click");
     assert!(value.buffer().marked().is_none());
     assert_eq!(rig.phases.ime_dead(), dead + 1);
+
+    rig.send(&tap(NamedKey::End, Modifiers::NONE));
+    let entry = rig.fresh();
+    let start = rig.seq;
+    let accent = rig.mark("\u{b4}", entry);
+    rig.send(&[accent]);
+    let _ = rig.take();
+    let marked = rig.value();
+    assert!(marked.buffer().marked().is_some());
+    let end = marked.text().len();
+    assert_eq!(marked.selection().range(), end..end);
+    let [_, _, x1, _] = bounds_of(&rig.phases, rig.password);
+    let [down, up] = click(Point::new(x1 - 2.0, rig.center_of(rig.password).y));
+    let seq = rig.next_seq();
+    let e = rig.insert("\u{e9}", TextEntry::continues(seq, start));
+    rig.send(&[down, up, e]);
+    let value = rig.value();
+    assert_eq!(
+        value.text(),
+        "ab\u{e9}\u{b4}\u{b4}",
+        "a click on the caret's place drops the continuation too"
+    );
+    assert_eq!(value.selection().range(), end..end, "the caret stays");
+    assert!(value.buffer().marked().is_none());
+    assert_eq!(rig.phases.ime_dead(), dead + 2);
 }
 
 /// The x of each answer boundary in a long password, relative to the
@@ -991,8 +1017,8 @@ fn a_long_passwords_window_follows_the_caret_and_may_start_inside_a_pair() {
 }
 
 /// Enter in a password field fires `on_submit` and changes no text: the
-/// login screen signs in from it. Shift-Enter does not (the positive
-/// control that the count follows Enter alone).
+/// login screen signs in from it. Shift-Enter does not (the control that
+/// the count follows Enter alone, not any Enter press).
 #[test]
 fn enter_in_a_password_field_submits() {
     let mut rig = Rig::new(true, "hunter2");
@@ -1002,7 +1028,7 @@ fn enter_in_a_password_field_submits() {
     assert_eq!(rig.value().text(), "hunter2");
     assert_eq!(rig.changes(), 0);
     rig.send(&tap(NamedKey::Enter, Modifiers::SHIFT));
-    assert_eq!(rig.submits(), 1, "positive control");
+    assert_eq!(rig.submits(), 1, "Shift-Enter does not submit");
 }
 
 /// A disabled password field takes no text and still draws bullets, never

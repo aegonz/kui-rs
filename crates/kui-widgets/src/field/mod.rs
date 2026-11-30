@@ -1563,7 +1563,16 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
         let new_sel = Selection { anchor, head };
         let new_caret_x = self.stops_cache.stop_px_for_byte(head) / scale;
         let new_scroll = keep_caret_visible(eff_scroll, new_caret_x, text_w, inner_w);
-        if new_sel != sel || new_scroll.to_bits() != old_scroll.to_bits() {
+        // Only a password field composes (it alone takes text from the
+        // host's text system): a click ends its composition even on the
+        // caret's own place, where it moves nothing.
+        let marked = self.secure && {
+            let lease: &Lease<'_> = lease;
+            source
+                .get(lease)
+                .is_some_and(|field| field.get(lease).buffer().marked().is_some())
+        };
+        if marked || new_sel != sel || new_scroll.to_bits() != old_scroll.to_bits() {
             let _ = source.update(lease, |field, marks| {
                 field.value.edit(marks, |v| {
                     let _ = v.apply(Edit::SetSelection {
@@ -1870,6 +1879,8 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Body
         let inner_h = (bottom - top).max(0.0);
         let secure = field.secure;
         if secure {
+            // Here too, for a field with no area, where `paint_stops` does not run.
+            let_go(&mut self.scratch_text);
             self.refresh_answer(value);
         }
         if inner_w <= 0.0 || inner_h <= 0.0 {
@@ -2388,7 +2399,9 @@ mod tests {
     /// plain field's event left in the scratch (a "hide password" toggle),
     /// and draws bullets; a plain paint keeps the scratch (positive
     /// control).
-    /// Word moves and deletes become line ones in a password field only.
+    ///
+    /// `one_word` turns a word move or delete into a line one and leaves a
+    /// grapheme one alone.
     #[test]
     fn a_password_field_keeps_no_copy_of_its_text_and_moves_by_one_word() {
         use kui_core::input::EditDirection;
