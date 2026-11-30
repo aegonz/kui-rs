@@ -1684,8 +1684,9 @@ impl kui_widgets::Component for NoteView {
 
 /// A paste over a text field's bound but under the host's ceiling, sent
 /// through the window's translate as the host sends it: refused, with one
-/// beep and no change; a small paste after it lands; the pending arena,
-/// which copied the refused text, grew at most once.
+/// beep and no change; a small paste after it lands. The pending arena,
+/// which copied the refused text (longer than its first room), grew once
+/// for it and kept that room for a second paste as long.
 #[test]
 fn a_paste_past_the_fields_bound_is_refused_through_the_window() {
     type NoteField =
@@ -1732,7 +1733,10 @@ fn a_paste_past_the_fields_bound_is_refused_through_the_window() {
     };
     let _ = harness.take_host_calls();
     let growths = harness.core_mut().pending_mut().growths();
-    let over = "o".repeat(kui_widgets::DEFAULT_FIELD_MAX_BYTES + 1);
+    // Past the field's bound and the arena's first room, so the copy grows
+    // the arena once.
+    let over =
+        "o".repeat(kui_widgets::DEFAULT_FIELD_MAX_BYTES.max(kui_core::input::Pending::TEXT) + 1);
     assert!(
         over.len() < kui_types::PASTE_CEILING,
         "under the host's ceiling"
@@ -1741,12 +1745,16 @@ fn a_paste_past_the_fields_bound_is_refused_through_the_window() {
     harness.steps(1);
     assert!(harness.take_host_calls().beep, "refused, with a beep");
     assert_eq!(text(&mut harness), "", "no change");
+    let grew = |harness: &mut Harness| harness.core_mut().pending_mut().growths() - growths;
+    assert_eq!(grew(&mut harness), 1, "the arena grew once for it");
+    harness.paste(&over);
+    harness.steps(1);
+    assert!(harness.take_host_calls().beep, "refused again");
+    assert_eq!(grew(&mut harness), 1, "and kept its room");
     harness.paste("small");
     harness.steps(1);
     assert!(!harness.take_host_calls().beep, "the control lands");
     assert_eq!(text(&mut harness), "small");
-    let grew = harness.core_mut().pending_mut().growths() - growths;
-    assert!(grew <= 1, "the arena grew {grew} times");
 }
 
 /// A Paste's mark survives the window's translate. Through the window
@@ -1871,7 +1879,8 @@ fn a_copy_frame_allocates_only_its_text() {
         }
         let step = harness.step();
         assert_eq!(step.builds, 1, "each tick builds");
-        // The host's take, outside the count, as the main thread's is.
+        // The host's take, inside the count: it allocates nothing (the
+        // window keeps the text it shares).
         drop(harness.take_host_calls());
     };
     for _ in 0..8 {

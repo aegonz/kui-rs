@@ -282,8 +282,8 @@ pub trait TextHost {
     /// the events its outbox holds. Returns the number of the window's last
     /// clipboard write the host has taken
     /// (`crate::app::host_calls::HostCallCell::clipboard_taken`), read
-    /// after the calls: the mark a Paste read next carries. 0 when the
-    /// window is gone.
+    /// after the calls: the mark a Paste read next carries; the last number
+    /// taken also when the window is gone.
     fn make_calls(&self) -> u32;
     /// Number `input` and send it down the window's channel: stamped with
     /// the key's OS time when it was raised inside the view's own
@@ -548,6 +548,9 @@ pub struct TextViewIvars {
     /// The keys whose press the menu took: their repeats are dropped
     /// ([`KeySet::menu_drops`]).
     menu_taken: Cell<KeySet>,
+    /// A Paste was refused at the host's ceiling in the press held now
+    /// ([`MenuView::ceiling_refused`]).
+    ceiling_refused: Cell<bool>,
     /// The key-down the view is offering to the menu, while it offers one
     /// ([`MenuView::offer`]).
     offered: Cell<Option<KeyDown>>,
@@ -1176,6 +1179,7 @@ impl TextView {
             run: Cell::new(None),
             stopped: Cell::new(KeySet::default()),
             menu_taken: Cell::new(KeySet::default()),
+            ceiling_refused: Cell::new(false),
             offered: Cell::new(None),
             taken: Cell::new(0),
             reclaiming: Cell::new(false),
@@ -1242,6 +1246,7 @@ impl TextView {
         } else {
             self.ivars().stopped.set(KeySet::default());
             self.ivars().menu_taken.set(KeySet::default());
+            self.ivars().ceiling_refused.set(false);
             self.ivars().taken.set(0);
         }
     }
@@ -1819,6 +1824,10 @@ trait MenuView: ModeView {
     fn stopped(&self) -> &Cell<KeySet>;
     /// The keys whose press the menu took.
     fn menu_taken(&self) -> &Cell<KeySet>;
+    /// A Paste was refused at the host's ceiling ([`PASTE_CEILING`]) in
+    /// the press held now: its repeats are refused with no read, until a
+    /// fresh press ([`Self::act`]).
+    fn ceiling_refused(&self) -> &Cell<bool>;
     /// The input context has an event.
     fn handling(&self) -> bool;
     /// Take the UI thread's latest snapshot ([`TextView::sync`]).
@@ -1897,7 +1906,9 @@ trait MenuView: ModeView {
     /// not reached the host yet. A pasteboard with no text refuses it, as
     /// an item that cannot act: a beep (not for a repeat), no command, and
     /// the composition left alone; so does a text longer than
-    /// [`kui_types::PASTE_CEILING`], whose size is logged.
+    /// [`kui_types::PASTE_CEILING`], whose size is logged for the press,
+    /// and the repeats of a press refused so are refused with no owed calls
+    /// and no read ([`Self::ceiling_refused`]).
     fn act(&self, action: MenuAction, app: Option<CommandId>, window: bool) -> Act {
         let key = self.offered().take().or_else(|| self.current_key());
         self.latest();
@@ -1923,18 +1934,30 @@ trait MenuView: ModeView {
             ..
         } = act
         {
-            seen = self.owed_calls();
-            match self.read_clipboard() {
-                Some(pasted) if pasted.len() > PASTE_CEILING => {
-                    tracing::warn!(
-                        bytes = pasted.len(),
-                        ceiling = PASTE_CEILING,
-                        "a paste past the host's ceiling was refused"
-                    );
-                    act = Act::Refuse;
+            if !repeat {
+                self.ceiling_refused().set(false);
+            }
+            if self.ceiling_refused().get() {
+                // The held press was refused at the ceiling: its repeats
+                // are too, with no owed calls and no read.
+                act = Act::Refuse;
+            } else {
+                seen = self.owed_calls();
+                match self.read_clipboard() {
+                    Some(pasted) if pasted.len() > PASTE_CEILING => {
+                        if !repeat {
+                            tracing::warn!(
+                                bytes = pasted.len(),
+                                ceiling = PASTE_CEILING,
+                                "a paste past the host's ceiling was refused"
+                            );
+                        }
+                        self.ceiling_refused().set(true);
+                        act = Act::Refuse;
+                    }
+                    Some(pasted) => text = pasted,
+                    None => act = Act::Refuse,
                 }
-                Some(pasted) => text = pasted,
-                None => act = Act::Refuse,
             }
         }
         match act {
@@ -2095,6 +2118,10 @@ impl MenuView for TextView {
 
     fn menu_taken(&self) -> &Cell<KeySet> {
         &self.ivars().menu_taken
+    }
+
+    fn ceiling_refused(&self) -> &Cell<bool> {
+        &self.ivars().ceiling_refused
     }
 
     fn handling(&self) -> bool {
@@ -2875,6 +2902,7 @@ mod tests {
         offered: Cell<Option<KeyDown>>,
         stopped: Cell<KeySet>,
         menu_taken: Cell<KeySet>,
+        ceiling_refused: Cell<bool>,
         /// The input context has an event.
         handling: Cell<bool>,
         /// What the slot holds: the next `latest` takes it, outside the
@@ -2921,6 +2949,7 @@ mod tests {
                 offered: Cell::new(None),
                 stopped: Cell::new(KeySet::default()),
                 menu_taken: Cell::new(KeySet::default()),
+                ceiling_refused: Cell::new(false),
                 handling: Cell::new(false),
                 pending: Cell::new(None),
                 current: Cell::new(None),
@@ -3048,6 +3077,10 @@ mod tests {
 
         fn menu_taken(&self) -> &Cell<KeySet> {
             &self.menu_taken
+        }
+
+        fn ceiling_refused(&self) -> &Cell<bool> {
+            &self.ceiling_refused
         }
 
         fn handling(&self) -> bool {
@@ -3825,7 +3858,9 @@ mod tests {
 
     /// A pasteboard text longer than the host's ceiling is refused as one
     /// with none: a beep (not for a repeat), no command and the composition
-    /// left alone. A text of exactly the ceiling is sent whole.
+    /// left alone. The held press's repeats are refused with no owed calls
+    /// and no read, and a fresh press reads again. A text of exactly the
+    /// ceiling is sent whole, and a repeat of that press reads again.
     #[test]
     fn a_paste_past_the_ceiling_is_refused_at_the_host() {
         use Call::{Beep, Calls, Command as Sent, Discard, Read, Tell};
@@ -3836,11 +3871,20 @@ mod tests {
         assert_eq!(view.act(MenuAction::Paste, None, false), Act::Refuse);
         assert_eq!(paste_calls(&view), [Calls, Read, Beep]);
         view.current.set(Some(key(true)));
-        assert_eq!(view.act(MenuAction::Paste, None, false), Act::Refuse);
-        assert_eq!(paste_calls(&view), [Calls, Read], "a repeat beeps not");
+        for _ in 0..2 {
+            assert_eq!(view.act(MenuAction::Paste, None, false), Act::Refuse);
+            let calls = paste_calls(&view);
+            assert!(
+                calls.is_empty(),
+                "a repeat: no beep, calls or read {calls:?}"
+            );
+        }
         assert!(view.sent.borrow().is_empty() && view.pasted.borrow().is_empty());
         assert!(view.told.borrow().is_empty());
         assert_eq!(view.marked.get(), 1, "the composition is left alone");
+        view.current.set(Some(key(false)));
+        assert_eq!(view.act(MenuAction::Paste, None, false), Act::Refuse);
+        assert_eq!(paste_calls(&view), [Calls, Read, Beep], "a fresh press");
         view.hold(Some(&"x".repeat(PASTE_CEILING)));
         view.current.set(Some(key(false)));
         assert!(matches!(
@@ -3852,6 +3896,13 @@ mod tests {
             [Calls, Read, Discard, Tell, Sent(Command::Paste, Some(at()))]
         );
         assert_eq!(view.pasted.borrow()[0].len(), PASTE_CEILING, "whole");
+        view.current.set(Some(key(true)));
+        view.act(MenuAction::Paste, None, false);
+        assert_eq!(
+            paste_calls(&view),
+            [Calls, Read, Sent(Command::Paste, Some(at()))],
+            "the control: a repeat of a press that pasted reads"
+        );
     }
 
     /// While the input context has an event the view never calls into it

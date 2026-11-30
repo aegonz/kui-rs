@@ -67,8 +67,9 @@ pub struct HostCalls {
     /// The text is shared with the window, which keeps it until a Paste
     /// that saw this write.
     pub clipboard: Option<(u32, Arc<str>)>,
-    /// The system beep: a menu's command reached no node that handled it.
-    /// Beeps owed between two takes sound once.
+    /// The system beep: a menu's command no node handled, or a node asked
+    /// for it (`kui_core::phase::Lease::beep`). Beeps owed between two
+    /// takes sound once.
     pub beep: bool,
 }
 
@@ -352,8 +353,10 @@ impl HostCallTarget for WindowCalls<'_> {
 
 /// Main thread: put `text` on `clipboard`. A write that fails is logged;
 /// the pasteboard keeps what it held. Each write's time goes to the debug
-/// log, as [`read_clipboard`]'s does.
-pub fn write_clipboard(clipboard: &dyn ClipboardService, text: &str) {
+/// log, as [`read_clipboard`]'s does. Crate-only: a write goes through
+/// the window's host calls ([`HostCallTarget::write_clipboard`]), which
+/// keep its number for the Paste after it.
+pub(crate) fn write_clipboard(clipboard: &dyn ClipboardService, text: &str) {
     let start = tracing::enabled!(tracing::Level::DEBUG).then(std::time::Instant::now);
     let written = clipboard.write_text(text);
     if let Some(start) = start {

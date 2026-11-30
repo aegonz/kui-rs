@@ -1456,6 +1456,66 @@ fn a_paste_past_the_fields_bound_beeps_and_changes_nothing() {
     assert_eq!(bubbled(&mut phases, st), 0);
 }
 
+/// A Paste or a Cut during a composition whose input method selected part
+/// of it (a clause it was converting) commits it as typed, with the caret
+/// at its end: the paste lands after the composition and replaces
+/// nothing, and the cut finds nothing selected. So the bound counts no
+/// selection then: a paste that would fit only in place of the clause is
+/// refused, and the composition stays.
+#[test]
+fn a_paste_during_a_composition_lands_after_it() {
+    let (mut phases, st, mut pending, mut delta) = bounded_form(16);
+    let (p, d) = (&mut pending, &mut delta);
+    let compose = |phases: &mut Phases| {
+        set_primary(phases, st, "ab");
+        edit_primary(phases, st, Edit::SetSelection { anchor: 2, head: 2 });
+        edit_primary(
+            phases,
+            st,
+            Edit::SetMarked {
+                text: "kana",
+                selected: Utf16Range::new(0, 2),
+                clauses: &[],
+                replace: None,
+            },
+        );
+        let clause = Selection { anchor: 2, head: 4 };
+        assert_eq!(primary_sel(phases, st), clause, "the clause is selected");
+    };
+    compose(&mut phases);
+    let x = paste(&phases, p, "X");
+    send_inputs(&mut phases, p, d, &[x]);
+    assert_eq!(
+        primary_text(&mut phases, st),
+        "abkanaX",
+        "after it, as typed"
+    );
+    assert_eq!(primary_sel(&mut phases, st), Selection::caret(7));
+    assert!(!primary_marked(&mut phases, st), "committed");
+    assert!(!phases.take_beep());
+    // 6 bytes and 11 pasted: 17, refused; in place of the clause 15 would
+    // have fit.
+    compose(&mut phases);
+    let eleven = paste(&phases, p, "0123456789a");
+    send_inputs(&mut phases, p, d, &[eleven]);
+    assert_eq!(primary_text(&mut phases, st), "abkana", "17 bytes: refused");
+    assert!(phases.take_beep());
+    assert!(primary_marked(&mut phases, st), "the composition stays");
+    let ten = paste(&phases, p, "0123456789");
+    send_inputs(&mut phases, p, d, &[ten]);
+    assert_eq!(
+        primary_text(&mut phases, st),
+        "abkana0123456789",
+        "the control: 16 bytes land"
+    );
+    compose(&mut phases);
+    send_inputs(&mut phases, p, d, &[command(Command::Cut)]);
+    assert_eq!(primary_text(&mut phases, st), "abkana", "as typed");
+    assert!(!primary_marked(&mut phases, st), "committed");
+    assert!(phases.take_beep(), "nothing selected to cut");
+    assert_eq!(phases.take_clipboard(), None);
+}
+
 /// The bound counts what a paste leaves: the field's text less the
 /// selection the paste replaces, plus the paste. At the bound with 10
 /// bytes selected, an 11-byte paste is refused and a 10-byte one lands. A
