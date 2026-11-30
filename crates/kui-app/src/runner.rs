@@ -103,7 +103,7 @@ use kui_host::event::{
     create_window_channel,
 };
 use kui_host::graphics::{DeviceAccess, SurfaceOptions, WindowSurface};
-use kui_host::input::{InputEvent, TextEntry, TextFrom, TextInputEvent};
+use kui_host::input::{InputEvent, KeyTime, TextEntry, TextFrom, TextInputEvent};
 use kui_host::window::WindowId as HostWindowId;
 use kui_host::window::display_info::{DisplayInfo, DisplayTarget, WindowDisplay};
 use kui_host::window::text_view::{TextHost, TextView, TextViewRef};
@@ -841,15 +841,15 @@ impl TextHost for MainText {
     }
 
     fn send(&self, input: TextInputEvent, from: TextFrom) -> TextEntry {
-        // The borrow ends before the send. The stamp reads the current
-        // event, a property read that cannot call back into the view or
-        // winit.
+        // The borrow ends before the send. The stamp takes the key-down's
+        // time the view holds, else reads the current event, a property
+        // read that cannot call back into the view or winit.
         let timestamp = {
             let mut clock = self.clock.borrow_mut();
-            if from.key.is_some() {
-                clock.stamp(OsInputKind::Ime)
-            } else {
-                clock.receipt()
+            match (from.at, from.key) {
+                (Some(at), _) => clock.stamp_key(OsInputKind::Ime, at),
+                (None, Some(_)) => clock.stamp(OsInputKind::Ime),
+                (None, None) => clock.receipt(),
             }
         };
         let entry = self.numbers.entry(&input, from.continues);
@@ -862,14 +862,14 @@ impl TextHost for MainText {
         entry
     }
 
-    fn command(&self, command: Command, key: bool) {
-        // As `send`'s: the borrow ends before the send.
+    fn command(&self, command: Command, key: Option<KeyTime>) {
+        // As `send`'s: the borrow ends before the send. No current event is
+        // read: the view hands over the key-down's time.
         let timestamp = {
             let mut clock = self.clock.borrow_mut();
-            if key {
-                clock.stamp(OsInputKind::Key)
-            } else {
-                clock.receipt()
+            match key {
+                Some(at) => clock.stamp_key(OsInputKind::Key, at),
+                None => clock.receipt(),
             }
         };
         self.outbox
@@ -1862,12 +1862,27 @@ mod tests {
 
     /// The view's command goes down the channel as it is, in order, and
     /// takes no number: the next text input is still the first. With no
-    /// key-down current it is stamped at its receipt. A warm send allocates
-    /// nothing, stamped either way.
+    /// key-down (a click) it is stamped at its receipt; with one, at the
+    /// key's OS time the view hands over, and so is the commit's unmark
+    /// before it, with no current event read (this runs off the main
+    /// thread, where there is none). A warm send allocates nothing, stamped
+    /// either way.
     #[cfg(feature = "testing")]
     #[test]
     fn a_view_command_takes_no_number_and_allocates_nothing() {
         use kui_counters::alloc::Snapshot;
+        /// The OS time of a key-down `ago` before now.
+        fn key_at(ago: Duration) -> KeyTime {
+            #[cfg(target_os = "macos")]
+            let now = kui_frame::vsync::macos::host_time::host_now_ns() as f64 / 1e9;
+            #[cfg(not(target_os = "macos"))]
+            let now = 1.0;
+            KeyTime::from_secs(now - ago.as_secs_f64())
+        }
+        /// How long before its receipt a stamp is.
+        fn early(stamp: &kui_host::input::EventTimestamp) -> Duration {
+            stamp.received.saturating_duration_since(stamp.instant)
+        }
         let (events, mut rx) = create_window_channel(WakeSlot::new() as Arc<dyn QueueWaker>);
         let (calls, _) = HostCallCell::counting(HostWindowId::next());
         let host = MainText {
@@ -1878,13 +1893,23 @@ mod tests {
             numbers: Rc::new(TextNumbers::default()),
         };
         let before = Instant::now();
-        host.command(Command::Copy, false);
-        host.command(Command::App(kui_types::CommandId(4)), true);
+        host.command(Command::Copy, None);
+        let key = key_at(Duration::from_millis(5));
+        let commit = TextFrom {
+            key: None,
+            at: Some(key),
+            continues: true,
+        };
+        let unmark = host.send(TextInputEvent::Unmark, commit);
+        host.command(Command::App(kui_types::CommandId(4)), Some(key));
         let got: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
         let [
             HostEvent::Input(InputEvent::Command {
                 command: Command::Copy,
                 timestamp: first,
+            }),
+            HostEvent::Input(InputEvent::Text {
+                timestamp: commit, ..
             }),
             HostEvent::Input(InputEvent::Command {
                 command: Command::App(kui_types::CommandId(4)),
@@ -1893,19 +1918,32 @@ mod tests {
         ] = got.as_slice()
         else {
             panic!(
-                "the two commands, in order: {:?}",
+                "the two commands and the unmark, in order: {:?}",
                 got.iter().map(kind).collect::<Vec<_>>()
             );
         };
         assert!(first.received >= before && second.received >= first.received);
         assert_eq!(first.instant, first.received, "no key-down: its receipt");
+        if cfg!(target_os = "macos") {
+            for (stamp, what) in [(commit, "the unmark"), (second, "the command")] {
+                let early = early(stamp);
+                assert!(
+                    early >= Duration::from_millis(4) && early < Duration::from_millis(100),
+                    "{what}: the key's OS time, {early:?} before its receipt"
+                );
+            }
+            assert_eq!(
+                second.instant, commit.instant,
+                "the command keeps the key's time after the unmark"
+            );
+        }
         assert_eq!(
             host.numbers.next(false),
             TextEntry {
-                seq: 1,
-                comp_start: 1
+                seq: unmark.seq + 1,
+                comp_start: unmark.seq + 1
             },
-            "no number taken"
+            "the commands took no number"
         );
         let planted = Snapshot::now();
         drop(std::hint::black_box(Box::new(0_u64)));
@@ -1916,8 +1954,8 @@ mod tests {
         );
         let before = Snapshot::now();
         for _ in 0..64 {
-            host.command(Command::Paste, false);
-            host.command(Command::Undo, true);
+            host.command(Command::Paste, None);
+            host.command(Command::Undo, Some(key));
             while rx.try_recv().is_ok() {}
         }
         let made = Snapshot::now().since(before).allocs();

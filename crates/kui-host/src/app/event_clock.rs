@@ -26,7 +26,7 @@
 
 use std::time::{Duration, Instant};
 
-use crate::input::EventTimestamp;
+use crate::input::{EventTimestamp, KeyTime};
 
 /// The oldest an OS event time may be, relative to its receipt, before the
 /// clock uses the receipt instead (estimate: far above AppKit's dispatch
@@ -135,18 +135,38 @@ impl EventClock {
 
     /// Stamp the input winit is delivering now.
     pub fn stamp(&mut self, kind: OsInputKind) -> EventTimestamp {
+        #[cfg(target_os = "macos")]
+        let os = current_event();
+        #[cfg(not(target_os = "macos"))]
+        let os = None;
+        self.stamp_os(kind, os)
+    }
+
+    /// Stamp input that a key-down raised whose OS time the caller holds
+    /// (the text view keeps the key-down it offers to the menu): as
+    /// [`Self::stamp`] with that key-down current, but reading no current
+    /// event. `kind` is checked against a key-down.
+    pub fn stamp_key(&mut self, kind: OsInputKind, at: KeyTime) -> EventTimestamp {
+        let os = OsEvent {
+            ns_event_type: KEY_DOWN,
+            timestamp_s: at.secs(),
+        };
+        self.stamp_os(kind, Some(os))
+    }
+
+    /// [`Self::stamp_with`] at the receipt, with the host clock's mapping.
+    fn stamp_os(&mut self, kind: OsInputKind, os: Option<OsEvent>) -> EventTimestamp {
         let received = Instant::now();
         #[cfg(target_os = "macos")]
         {
             use kui_frame::vsync::macos::host_time::secs_to_host_ns;
-            let os = current_event();
             let host = self.host_clock(received);
             self.stamp_with(kind, os, received, |seconds| {
                 host.to_instant(secs_to_host_ns(seconds))
             })
         }
         #[cfg(not(target_os = "macos"))]
-        self.stamp_with(kind, None, received, |_| received)
+        self.stamp_with(kind, os, received, |_| received)
     }
 
     /// Stamp input with no OS event behind it (a focus change) with its
@@ -552,5 +572,34 @@ mod tests {
     fn off_the_main_thread_there_is_no_current_event() {
         // Test threads are never the process's main thread.
         assert_eq!(super::current_event(), None);
+    }
+
+    /// A key-down's time the caller holds stamps as the current event's
+    /// would, off the main thread too: 5 ms before now reads 5 ms before
+    /// the receipt. A time that is none falls back to the receipt, and the
+    /// order bound holds across both.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_held_key_time_stamps_with_no_current_event() {
+        use kui_frame::vsync::macos::host_time::host_now_ns;
+
+        use crate::input::KeyTime;
+        let _os = counting_os_stamps();
+        let mut clock = EventClock::new();
+        let at = KeyTime::from_secs(host_now_ns() as f64 / 1e9 - 0.005);
+        let stamp = clock.stamp_key(OsInputKind::Key, at);
+        let early = stamp.received.saturating_duration_since(stamp.instant);
+        assert!(
+            early >= Duration::from_millis(4) && early < Duration::from_millis(100),
+            "the key's OS time, {early:?} before its receipt"
+        );
+        let none = clock.stamp_key(OsInputKind::Ime, KeyTime::from_secs(f64::NAN));
+        assert_eq!(none.instant, none.received, "no time: the receipt");
+        assert_eq!(KeyTime::from_secs(-1.0), KeyTime::default());
+        let pointer = clock.stamp_key(OsInputKind::Pointer, at);
+        assert_eq!(
+            pointer.instant, pointer.received,
+            "a key-down backs no pointer input"
+        );
     }
 }

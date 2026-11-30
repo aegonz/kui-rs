@@ -40,8 +40,9 @@ pub mod text_view {
         /// Number `input`, send it down the window's channel, and return
         /// its number.
         fn send(&self, input: TextInputEvent, from: TextFrom) -> TextEntry;
-        /// Send `command` down the window's channel.
-        fn command(&self, command: kui_types::Command, key: bool);
+        /// Send `command` down the window's channel, stamped with the time
+        /// of the key-down that raised it.
+        fn command(&self, command: kui_types::Command, key: Option<crate::input::KeyTime>);
     }
 
     impl TextView {

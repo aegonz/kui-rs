@@ -10,15 +10,22 @@
 //! responder chain: the test aims the items the view answers at it, and
 //! AppKit then asks the view to validate them and sends it their actions,
 //! as it does the key window's first responder. The view is in no key
-//! window, so it never offers a chord to the menu itself: these checks are
+//! window, so it never offers a chord to the menu itself: most checks are
 //! the menu's own search, which a key window's view runs only after its
 //! offer declined (in a key window Cut and Copy answer yes as they are
-//! offered, so their chords are taken). A key is typed by its key code,
-//! found on this machine's layout, so the checks hold on any layout.
-//! No check sends an action the view refuses, so none beeps. It checks:
+//! offered, so their chords are taken). Two run the view's offer through
+//! its testing hook (`TextView::offer_as_key`), which takes the window as
+//! key. A key is typed by its key code, found on this machine's layout, so
+//! the checks hold on any layout. No check sends an action the view
+//! refuses, so none beeps. It checks:
 //! - with Edit in the bar and a field with no selection, Cut and Copy are
-//!   greyed and a typed Cmd-C passes the menu by, to go on to the window
-//!   as a key; with a selection the same key sends Copy;
+//!   greyed and the menu's own search passes a typed Cmd-C by; with a
+//!   selection the same key sends Copy;
+//! - the view's offer of that Cmd-C takes it and sends Copy, stamped with
+//!   the key's time, and the menu passes it by again once the offer is
+//!   over; Remove stays declined inside the offer;
+//! - the offer takes the latest snapshot first: a field the focus left,
+//!   stored but not taken, lets it take Cmd-Delete for Remove;
 //! - each Edit chord sends its command once, in a field and with none,
 //!   unstamped by a key (no key-down is current headless);
 //! - while a field, a password field too, has the focus, Remove
@@ -47,7 +54,7 @@ mod mac {
     use kui_host::app::ime_slot::{ImeSlotTx, ime_slot};
     use kui_host::app::menu::MenuBar;
     use kui_host::app::quit::QuitRequests;
-    use kui_host::input::{KeyNotes, TextFrom, TextInputEvent};
+    use kui_host::input::{KeyNotes, KeyTime, TextFrom, TextInputEvent};
     use kui_host::window::text_view::{TextHost, TextView, TextViewRef};
     use kui_types::{
         CheckedBar, Command, CommandId, ImeMode, ImeSnapshot, ImeSnapshotLocal, Item, Menu,
@@ -102,8 +109,8 @@ mod mac {
             TextEntry::fresh(seq)
         }
 
-        fn command(&self, command: Command, key: bool) {
-            SENT.with(|sent| sent.borrow_mut().push((command, key)));
+        fn command(&self, command: Command, key: Option<KeyTime>) {
+            SENT.with(|sent| sent.borrow_mut().push((command, key.is_some())));
         }
     }
 
@@ -121,6 +128,14 @@ mod mac {
         fn cmd(&self, code: u16) -> bool {
             self.main
                 .performKeyEquivalent(&typed(code, CGEventFlags::MaskCommand))
+        }
+
+        /// Whether the view's offer to the menu takes the key with `code`
+        /// typed with Command, as `performKeyEquivalent:` offers it in a key
+        /// window.
+        fn offer(&self, code: u16) -> bool {
+            self.view
+                .offer_as_key(&typed(code, CGEventFlags::MaskCommand))
         }
 
         /// The view's focus: a field in `mode` (none for `Disabled`), with
@@ -163,10 +178,18 @@ mod mac {
             keys: Keys::find(),
         };
         aim(&t.main, &t.view);
-        let checks: [Check; 6] = [
+        let checks: [Check; 8] = [
             (
-                "a_greyed_copy_leaves_a_typed_cmd_c_to_the_window",
-                a_greyed_copy_leaves_a_typed_cmd_c_to_the_window,
+                "the_menu_passes_a_greyed_copys_typed_chord_by",
+                the_menu_passes_a_greyed_copys_typed_chord_by,
+            ),
+            (
+                "the_views_offer_takes_a_greyed_copy_and_ends",
+                the_views_offer_takes_a_greyed_copy_and_ends,
+            ),
+            (
+                "the_views_offer_takes_the_latest_snapshot_first",
+                the_views_offer_takes_the_latest_snapshot_first,
             ),
             (
                 "each_edit_chord_sends_its_command",
@@ -201,10 +224,10 @@ mod mac {
         );
     }
 
-    /// A field with no selection greys Cut and Copy, and the menu
-    /// passes a typed Cmd-C by, to go on to the window as a key; the same
-    /// key sends Copy with a selection.
-    fn a_greyed_copy_leaves_a_typed_cmd_c_to_the_window(t: &mut Fixture) {
+    /// A field with no selection greys Cut and Copy, and the menu's own
+    /// search passes a typed Cmd-C by (in a key window the view's offer
+    /// took it first); the same key sends Copy with a selection.
+    fn the_menu_passes_a_greyed_copys_typed_chord_by(t: &mut Fixture) {
         t.focus(ImeMode::Text, false);
         assert!(!t.cmd(t.keys.c), "Copy greyed");
         assert!(!t.cmd(t.keys.x), "Cut greyed");
@@ -213,6 +236,33 @@ mod mac {
         t.focus(ImeMode::Text, true);
         assert!(t.cmd(t.keys.c), "Copy on");
         assert_eq!(sent(), [(Command::Copy, false)]);
+    }
+
+    /// The view's offer, against the real menu: in a field with no
+    /// selection the menu passes a typed Cmd-C by, the offer of the same
+    /// key takes it (Copy answers yes while offered) and sends Copy stamped
+    /// with the key's time, and the menu passes it by again once the offer
+    /// is over. Remove, whose chord a field types, stays declined inside
+    /// the offer.
+    fn the_views_offer_takes_a_greyed_copy_and_ends(t: &mut Fixture) {
+        t.focus(ImeMode::Text, false);
+        assert!(!t.cmd(t.keys.c), "Copy greyed");
+        assert!(t.offer(t.keys.c), "the offer takes it");
+        assert_eq!(sent(), [(Command::Copy, true)], "stamped by its key");
+        assert!(!t.cmd(t.keys.c), "greyed again after the offer");
+        assert!(!t.offer(t.keys.delete), "Remove declined inside the offer");
+        assert!(sent().is_empty(), "nothing sent");
+    }
+
+    /// The view's offer takes the latest snapshot before it asks the menu
+    /// (ruling (b)): a field the focus left, stored but not taken, ungreys
+    /// Remove, and the offer takes Command-Delete.
+    fn the_views_offer_takes_the_latest_snapshot_first(t: &mut Fixture) {
+        t.focus(ImeMode::Text, false);
+        assert!(!t.offer(t.keys.delete), "Remove greyed in a field");
+        t.tx.store(ImeSnapshot::NONE);
+        assert!(t.offer(t.keys.delete), "the offer took the snapshot");
+        assert_eq!(sent(), [(Command::App(REMOVE), true)]);
     }
 
     /// Each Edit chord sends its command once, in a field and with none.

@@ -14,6 +14,7 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
+use std::time::Duration;
 
 pub use kui_types::ImeReplace;
 pub use kui_types::TextEntry;
@@ -29,8 +30,33 @@ pub struct TextFrom {
     /// the key's OS time, and at a focus that takes no text an insert goes
     /// as that key.
     pub key: Option<Modifiers>,
+    /// The OS time of the key-down that raised it, when the view holds it
+    /// (the commit a menu chord makes before its command): the stamp takes
+    /// it and reads no current event.
+    pub at: Option<KeyTime>,
     /// It continues the composition the view held marked before it.
     pub continues: bool,
+}
+
+/// A key-down's OS time: its `NSEvent.timestamp`, seconds since boot on
+/// `CACurrentMediaTime`'s clock, as the host's event clock reads it.
+/// Zero when the time given was none (negative, NaN or out of range): the
+/// clock refuses it and stamps the receipt instead.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct KeyTime(Duration);
+
+impl KeyTime {
+    /// The time `seconds` since boot.
+    #[must_use]
+    pub fn from_secs(seconds: f64) -> Self {
+        Self(Duration::try_from_secs_f64(seconds).unwrap_or(Duration::ZERO))
+    }
+
+    /// The seconds since boot.
+    #[must_use]
+    pub const fn secs(self) -> f64 {
+        self.0.as_secs_f64()
+    }
 }
 
 /// What the host's text system produced for the focused text input.
