@@ -221,6 +221,26 @@ fn an_insert_replaces_the_selection_and_snaps_past_a_joined_mark() {
     );
 }
 
+/// A single line's one-pass folding gives what two replaces give (CR LF
+/// first, then each break), at the edges of a CR LF too.
+#[test]
+fn a_single_lines_breaks_fold_as_two_replaces_do() {
+    for typed_text in [
+        "\r\r\n",
+        "\r\n\n",
+        "\n\r",
+        "\r\n\r\n",
+        "a\r",
+        "\r\na",
+        "\u{2029}\r\n\u{85}",
+        "é\rè\r\nê\u{2028}",
+    ] {
+        let mut buffer = EditBuffer::new(true);
+        let _ = apply(&mut buffer, insert(typed_text));
+        assert_eq!(buffer.text(), typed(typed_text, true), "{typed_text:?}");
+    }
+}
+
 /// A single-line buffer turns every line and paragraph break into one
 /// space; a multi-line one keeps them.
 #[test]
