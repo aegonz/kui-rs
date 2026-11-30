@@ -385,11 +385,10 @@ impl Menu {
 
 /// The bar with only the built-in menus: the app menu, Edit and Window.
 ///
-/// On macOS an Edit item no responder answers is greyed and runs nothing,
-/// so until a host's text view answers Edit's actions this bar's Cmd-A,
-/// Cmd-C, Cmd-V, Cmd-X, Cmd-Z and Shift-Cmd-Z do nothing, unless a greyed
-/// item leaves its chord to the field as a key, which a window run is
-/// still to show.
+/// On macOS the key window's text view answers Edit's items, so this
+/// bar's Cmd-A, Cmd-C, Cmd-V, Cmd-X, Cmd-Z and Shift-Cmd-Z send their
+/// commands to the window's focus; an item the view greys (Cut and Copy
+/// in a password field) leaves its typed chord to the window as a key.
 pub const STANDARD_BAR: &[Menu] = &[Menu::app(&[]), Menu::Edit, Menu::Window];
 
 const PRIMARY: Modifiers = Modifiers::PRIMARY;

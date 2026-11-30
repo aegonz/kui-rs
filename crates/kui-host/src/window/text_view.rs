@@ -1938,13 +1938,14 @@ impl MenuView for TextView {
 }
 
 /// The app's item `sender` is, when it is one of the bar's: a menu item
-/// that sends `kuiCommand:` with a tag naming its command.
+/// that sends `kuiCommand:` with a tag naming its command
+/// ([`crate::app::menu::tag`]).
 fn bar_item(sender: Option<&AnyObject>) -> Option<CommandId> {
     let item = sender?.downcast_ref::<NSMenuItem>()?;
     if item.action() != Some(sel!(kuiCommand:)) {
         return None;
     }
-    menu_actions::tag_command(item.tag())
+    crate::app::menu::command(item.tag())
 }
 
 /// Whether `item`'s chord is one a text field types
