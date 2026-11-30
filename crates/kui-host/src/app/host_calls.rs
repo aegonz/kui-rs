@@ -253,10 +253,25 @@ impl HostCallTarget for WindowCalls<'_> {
 
     fn beep(&self) {
         // The host makes its calls on the main thread, where AppKit's beep
-        // is called; it plays the user's alert sound and returns at once.
+        // is called.
         #[cfg(target_os = "macos")]
-        objc2_app_kit_03::NSBeep();
+        system_beep();
     }
+}
+
+/// Main thread (macOS): the user's alert sound, through AppKit's `NSBeep`,
+/// for a command nothing answered and for a menu item the text view
+/// refuses. How long the call takes on the main thread is not measured
+/// headless (sound needs a window and ears): each call's time goes to the
+/// debug log, read in a window run with a build that keeps debug events.
+#[cfg(target_os = "macos")]
+pub(crate) fn system_beep() {
+    let start = std::time::Instant::now();
+    objc2_app_kit_03::NSBeep();
+    tracing::debug!(
+        micros = start.elapsed().as_micros(),
+        "the system beep returned"
+    );
 }
 
 /// Host: make window `id`'s taken `calls` on `target`, in
