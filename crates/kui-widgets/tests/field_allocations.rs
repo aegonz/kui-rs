@@ -939,10 +939,12 @@ fn paste_steps(rig: &mut Rig, texts: &[String], select: bool) -> (Steps, u64) {
 /// step selects all and pastes into the focused field, each text new so
 /// each is shaped fresh, timed as its arena copy and dispatch (the
 /// window's translate and the core's dispatch) plus the frame after it,
-/// summed per step; the parts are printed apart. Rows: 4, 8 and 16 KiB,
-/// 100 kB and 1 MiB into field A (no bound); 8 KiB of CJK and emoji, with
-/// the bundled face alone and with the host's curated fallback faces; one
-/// typed key into a field holding 8,192 bytes; and a refused paste of
+/// summed per step; the parts are printed apart. Rows: 2, 4, 8 and 16 KiB,
+/// 100 kB and 1 MiB into field A (no bound); CJK and emoji at twice the
+/// default bound and at it, with the bundled face alone and with the
+/// host's curated fallback faces (the bound is the largest power of two
+/// at which the curated row passes); one typed key into a field holding the
+/// default bound's bytes; and a refused paste of
 /// exactly `PASTE_CEILING` bytes (no Select All) into field B (the
 /// default bound). It asserts the rule at the default bound on the Latin
 /// row (the longest step at most half the 165 Hz period, 3.03 ms) and the
@@ -964,6 +966,7 @@ fn a_paste_steps_against_the_frame_budget() {
         lease.state(rig.st).unwrap().a.text(&lease).to_owned()
     };
     for (name, bytes, count) in [
+        ("2 KiB", 2 << 10, 100),
         ("4 KiB", 4 << 10, 100),
         ("8 KiB", 8 << 10, 100),
         ("16 KiB", 16 << 10, 100),
@@ -990,20 +993,6 @@ fn a_paste_steps_against_the_frame_budget() {
             );
         }
     }
-    let wide = texts(WIDE, DEFAULT_FIELD_MAX_BYTES, 100);
-    let (steps, shaped) = paste_steps(&mut rig, &wide, true);
-    let [.., longest] = report("8 KiB CJK and emoji, bundled face", &steps);
-    println!(
-        "8 KiB CJK and emoji, bundled face: shapes {shaped}; the library holds {} face \
-         (IBM Plex Sans, no host font), which has no CJK or emoji glyph: they shape as \
-         its missing glyph; rule 3: {}",
-        library().face_count(),
-        if longest <= BUDGET_US {
-            "passes"
-        } else {
-            "fails"
-        },
-    );
     let host = Arc::new(
         FontLibrary::builder()
             .font_data(kui_text::testing::PLEX_SANS)
@@ -1012,20 +1001,38 @@ fn a_paste_steps_against_the_frame_budget() {
     );
     let faces = host.face_count();
     let (mut wide_rig, _) = warm_rig_with(host);
-    let (steps, shaped) = paste_steps(&mut wide_rig, &wide, true);
-    let [.., longest] = report("8 KiB CJK and emoji, curated host faces", &steps);
-    println!(
-        "8 KiB CJK and emoji, curated host faces: shapes {shaped}; the library holds {faces} \
-         faces (IBM Plex Sans and the host's curated fallback list, Apple Color Emoji and \
-         the CJK families among them); rule 3: {}",
+    let verdict = |longest: f64| {
         if longest <= BUDGET_US {
             "passes"
         } else {
-            "fails: halve N"
-        },
-    );
-    // One typed key at the end of 8,192 bytes, each step its key's down
-    // and up.
+            "fails"
+        }
+    };
+    // At twice the bound (over the budget), then at it: the first curated
+    // row also pays for loading the fallback faces in its first step.
+    for bytes in [2 * DEFAULT_FIELD_MAX_BYTES, DEFAULT_FIELD_MAX_BYTES] {
+        let name = format!("{} KiB CJK and emoji", bytes >> 10);
+        let wide = texts(WIDE, bytes, 100);
+        let (steps, shaped) = paste_steps(&mut rig, &wide, true);
+        let [.., longest] = report(&format!("{name}, bundled face"), &steps);
+        println!(
+            "{name}, bundled face: shapes {shaped}; the library holds {} face (IBM Plex \
+             Sans, no host font), which has no CJK or emoji glyph: they shape as its \
+             missing glyph; rule 3: {}",
+            library().face_count(),
+            verdict(longest),
+        );
+        let (steps, shaped) = paste_steps(&mut wide_rig, &wide, true);
+        let [.., longest] = report(&format!("{name}, curated host faces"), &steps);
+        println!(
+            "{name}, curated host faces: shapes {shaped}; the library holds {faces} faces \
+             (IBM Plex Sans and the host's curated fallback list, Apple Color Emoji and the \
+             CJK families among them); rule 3: {}",
+            verdict(longest),
+        );
+    }
+    // One typed key at the end of the default bound's bytes, each step
+    // its key's down and up.
     let held = texts(LATIN, DEFAULT_FIELD_MAX_BYTES, 1).remove(0);
     rig.phases.lease().update(rig.st, |m, marks| {
         let _ = m.a.set_text(marks, &held);
@@ -1059,7 +1066,10 @@ fn a_paste_steps_against_the_frame_budget() {
             split.elapsed().as_secs_f64() * 1e6,
         ));
     }
-    report("a typed key into 8192 B", &steps);
+    report(
+        &format!("a typed key into {DEFAULT_FIELD_MAX_BYTES} B"),
+        &steps,
+    );
     assert_eq!(field_a(&mut rig).len(), DEFAULT_FIELD_MAX_BYTES + 50);
     // A refused paste of exactly the host's ceiling into field B, at its
     // caret: the arena's copy, a length check and a beep.
