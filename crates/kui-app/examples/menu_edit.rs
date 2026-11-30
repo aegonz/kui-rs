@@ -1,0 +1,299 @@
+//! A window proof, not an example to keep: the Edit menu's chords reaching
+//! a field, Remove greyed while a field has the focus, and the beep for a
+//! command nothing answers (A4 PR 4).
+//!
+//! `cargo build -p kui-app --example menu_edit`, a dev build, so the
+//! host's debug line for each beep, with its time, is not compiled out;
+//! run the binary from a bundle.
+//!
+//! The window is empty. Its root has the key focus from the start and
+//! takes text, as a field does, so the text view's mode is `Text`. The bar
+//! holds the app menu, a Field menu, Edit and Window:
+//! - **Field:** Remove (Cmd-Backspace) and Keep (Cmd-K), the control;
+//!   Text (Cmd-T) turns the root's text input off and on; Password
+//!   (Cmd-P) makes its text a password's and back; Unanswered (Cmd-U)
+//!   sends a command the root passes, so the window beeps.
+//!
+//! The root prints each input it takes on stdout, numbered, with the
+//! milliseconds since start: `key` (a key-down that reached the window),
+//! `text` (a text input or text command), `command` (a menu's command).
+//! The host's warnings, and its debug line for each beep, go to stderr.
+//! Read, in order:
+//! 1. Type `abc`, then Cmd-A, Cmd-C, Cmd-X, Cmd-V, Cmd-Z and Shift-Cmd-Z.
+//!    Each chord prints one `command` line (`text command SelectAll` for
+//!    Cmd-A) and no `key` line, and each Edit menu title flashes.
+//! 2. Cmd-Delete prints a `text command` line (the field's delete to the
+//!    line's start) and no `command App(CommandId(1))`: Remove is greyed
+//!    while the field has the focus. Open the Field menu: Remove is greyed,
+//!    Keep is not. Cmd-K prints `command App(CommandId(2))`.
+//! 3. Cmd-T (text off), then Cmd-Delete: `command App(CommandId(1))`, and
+//!    Remove is on in the Field menu. Cmd-T again.
+//! 4. Cmd-U: a `command App(CommandId(5))` line and a beep, with the
+//!    host's `the system beep returned micros=...` line on stderr. Note
+//!    the first beep's time and a few later ones'; then turn on System
+//!    Settings > Accessibility > Audio > "Flash the screen when an alert
+//!    sound occurs" and press Cmd-U again a few times.
+//! 5. Cmd-P (password on), then Cmd-C and Cmd-X: a beep each, once for a
+//!    held chord, and no `command` line; Cmd-V prints `command Paste`.
+//!    Cmd-P again.
+//!
+//! Then quit with Cmd-Q.
+
+use std::fmt::{self, Write as _};
+use std::process::ExitCode;
+use std::time::Instant;
+
+use kui_app::{WindowOptions, run};
+use kui_core::input::{Command, Event, Handled, Modifiers, TextEvent};
+use kui_core::node::NodeFlags;
+use kui_core::phase::{Body, EventCx, Lease, TextInputCx};
+use kui_types::{
+    CheckedBar, Color, CommandId, ImeSnapshotLocal, Item, Menu, NamedKey, Point, Rect, Size,
+    Utf16Range, assert_bar,
+};
+
+const REMOVE: CommandId = CommandId(1);
+const KEEP: CommandId = CommandId(2);
+const TEXT: CommandId = CommandId(3);
+const PASSWORD: CommandId = CommandId(4);
+const UNANSWERED: CommandId = CommandId(5);
+
+const PRIMARY: kui_types::Modifiers = kui_types::Modifiers::PRIMARY;
+
+/// The app menu, Field, Edit and Window.
+const BAR: CheckedBar = assert_bar(&[
+    Menu::app(&[]),
+    Menu::new(
+        "Field",
+        &[
+            Item::new("Remove", REMOVE).named(NamedKey::Backspace, PRIMARY),
+            Item::new("Keep", KEEP).key('k', PRIMARY),
+            Item::SEPARATOR,
+            Item::new("Text", TEXT).key('t', PRIMARY),
+            Item::new("Password", PASSWORD).key('p', PRIMARY),
+            Item::new("Unanswered", UNANSWERED).key('u', PRIMARY),
+        ],
+    ),
+    Menu::Edit,
+    Menu::Window,
+]);
+
+/// The root's flags with its text input off.
+const FLAGS: NodeFlags = NodeFlags::from_bits(NodeFlags::KEYS.bits() | NodeFlags::FOCUSABLE.bits());
+
+/// The window's root: a field with no text of its own, which logs what it
+/// takes.
+struct Field {
+    /// Whether it takes text.
+    text: bool,
+    /// Whether its text is a password's.
+    password: bool,
+    /// Whether its one unit is selected, after Select All.
+    selected: bool,
+    /// Its edit count, for its answer.
+    revision: u32,
+    /// The log's start.
+    start: Instant,
+    /// The log's next line number.
+    line: u64,
+}
+
+impl Field {
+    /// Give the root the keys and the text, and focus it.
+    fn new(lease: &mut Lease<'_>) -> Self {
+        let root = lease.root();
+        lease
+            .set_flags(root, FLAGS | NodeFlags::TEXT_INPUT)
+            .expect("the root's flags");
+        lease.focus(Some(root));
+        Self {
+            text: true,
+            password: false,
+            selected: false,
+            revision: 0,
+            start: Instant::now(),
+            line: 1,
+        }
+    }
+
+    fn log(&mut self, what: fmt::Arguments<'_>) {
+        let ms = self.start.elapsed().as_secs_f64() * 1000.0;
+        println!("#{} +{ms:.0}ms {what}", self.line);
+        self.line += 1;
+    }
+
+    /// A change to the field's text or selection.
+    fn edited(&mut self, selected: bool) {
+        self.selected = selected;
+        self.revision = self.revision.wrapping_add(1);
+    }
+}
+
+/// `modifiers` as `shift+ctrl+alt+cmd`, or `-`.
+fn mods(modifiers: Modifiers) -> String {
+    let names = [
+        (Modifiers::SHIFT, "shift"),
+        (Modifiers::CONTROL, "ctrl"),
+        (Modifiers::ALT, "alt"),
+        (Modifiers::SUPER, "cmd"),
+    ];
+    let held: Vec<&str> = names
+        .into_iter()
+        .filter(|&(bit, _)| modifiers.contains(bit))
+        .map(|(_, name)| name)
+        .collect();
+    if held.is_empty() {
+        "-".to_owned()
+    } else {
+        held.join("+")
+    }
+}
+
+impl Body for Field {
+    fn event(&mut self, cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
+        match *event {
+            Event::Key {
+                key,
+                pressed: true,
+                repeat,
+                modifiers,
+                ..
+            } => {
+                self.log(format_args!(
+                    "key down {key:?} mods {} repeat {repeat}",
+                    mods(modifiers)
+                ));
+            }
+            Event::Text(input) => match input {
+                TextEvent::Insert { text, .. } => {
+                    self.log(format_args!("text insert {text:?}"));
+                    self.edited(false);
+                }
+                TextEvent::Mark { text, .. } => self.log(format_args!("text mark {text:?}")),
+                TextEvent::Unmark => self.log(format_args!("text unmark")),
+                TextEvent::Command(command) => {
+                    self.log(format_args!("text command {command:?}"));
+                    self.edited(matches!(command, kui_types::TextCommand::SelectAll));
+                }
+            },
+            Event::Command(command) => {
+                self.log(format_args!("command {command:?}"));
+                match command {
+                    Command::App(TEXT) => {
+                        self.text = !self.text;
+                        let flags = if self.text {
+                            FLAGS | NodeFlags::TEXT_INPUT
+                        } else {
+                            FLAGS
+                        };
+                        let node = cx.node();
+                        cx.lease().set_flags(node, flags).expect("the root's flags");
+                        let on = if self.text { "on" } else { "off" };
+                        self.log(format_args!("text input {on}"));
+                    }
+                    Command::App(PASSWORD) => {
+                        self.password = !self.password;
+                        self.edited(false);
+                        let on = if self.password { "on" } else { "off" };
+                        self.log(format_args!("password {on}"));
+                    }
+                    // Passed on: no node handles it, so the window beeps.
+                    Command::App(UNANSWERED) => return Handled::No,
+                    _ => {}
+                }
+            }
+            Event::FocusGained { by, visible } => {
+                self.log(format_args!("focus gained by {by:?} visible {visible}"));
+            }
+            Event::FocusLost => self.log(format_args!("focus lost")),
+            _ => return Handled::No,
+        }
+        Handled::Yes
+    }
+
+    /// One unit of text, selected after Select All, a password's while
+    /// Password is on.
+    fn text_input(&self, cx: &TextInputCx<'_>) -> Option<ImeSnapshotLocal> {
+        let caret = Rect::new(Point::new(0.0, 0.0), Size::new(1.0, cx.size().height));
+        let mut answer = ImeSnapshotLocal {
+            utf16_len: 1,
+            selected: if self.selected {
+                Utf16Range::new(0, 1)
+            } else {
+                Utf16Range::empty(1)
+            },
+            revision: self.revision,
+            secure: self.password,
+            ..ImeSnapshotLocal::empty(caret)
+        };
+        if self.password {
+            answer = answer.hide();
+        }
+        Some(answer)
+    }
+}
+
+/// The host's warnings and errors, and its beep's debug line, on stderr.
+struct Stderr;
+
+/// An event's fields as ` message key=value`.
+struct Fields(String);
+
+impl tracing::field::Visit for Fields {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn fmt::Debug) {
+        let _ = if field.name() == "message" {
+            write!(self.0, " {value:?}")
+        } else {
+            write!(self.0, " {}={value:?}", field.name())
+        };
+    }
+}
+
+impl tracing::Subscriber for Stderr {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.is_event()
+            && (*metadata.level() <= tracing::Level::WARN
+                || metadata.target().ends_with("host_calls"))
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut fields = Fields(String::new());
+        event.record(&mut fields);
+        let metadata = event.metadata();
+        eprintln!("{} {}:{}", metadata.level(), metadata.target(), fields.0);
+    }
+
+    fn enter(&self, _: &tracing::span::Id) {}
+
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+fn main() -> ExitCode {
+    let _ = tracing::subscriber::set_global_default(Stderr);
+    println!("menu_edit: pid {}", std::process::id());
+    let options = WindowOptions {
+        title: "kui: menu edit".to_owned(),
+        size: Size::new(480.0, 240.0),
+        background: Color::rgb(24, 24, 28),
+        menu_bar: BAR,
+        ..WindowOptions::default()
+    };
+    match run(options, |lease| Field::new(lease)) {
+        Ok(()) => {
+            println!("menu_edit: closed");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("menu_edit: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
