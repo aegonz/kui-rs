@@ -55,9 +55,11 @@ pub enum Command {
 /// at most 1 % of the fastest display period in KUI's native-refresh
 /// contract (165 Hz: 60 us) at its median. The copy measured 33-42 us per
 /// MiB (kui-host `tests/pasteboard_read.rs`, three runs), and a refused
-/// paste of this length costs one dispatch and frame of at most 60 us at
-/// the median (kui-widgets `field_allocations`,
-/// `a_paste_steps_against_the_frame_budget`).
+/// paste of this length costs one dispatch and frame of 13-14 us at the
+/// median on a quiet machine (kui-widgets `field_allocations`,
+/// `a_paste_steps_against_the_frame_budget`, which asserts 60 us). With
+/// other builds running the same row measured 14-88 us, so the 60 us does
+/// not always hold under load.
 pub const PASTE_CEILING: usize = 1 << 20;
 
 /// The modifier keys a shortcut holds, named for what they do on every
