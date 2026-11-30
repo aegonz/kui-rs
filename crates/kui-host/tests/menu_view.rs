@@ -108,8 +108,9 @@ mod mac {
     const MARK: u32 = 7;
 
     /// Each Paste the view sent since the last look carried [`MARK`], and
-    /// the view had the host make its owed calls once for it, before the
-    /// read; no other command made any.
+    /// the view had the host make its owed calls once for it; no other
+    /// command made any. That the calls come before the read, the view's
+    /// unit tests pin.
     fn pasted_after_the_owed_calls(what: &str, pastes: u32) {
         let seen = PASTE_SEEN.take();
         let calls = CALLS.replace(0);

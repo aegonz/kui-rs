@@ -856,7 +856,10 @@ impl<Src, OnChg, OnSub> TextField<Src, OnChg, OnSub> {
     /// beeps (not for a held chord's repeat). It is never cut short. In a
     /// window the host commits a composition before it sends any Paste it
     /// read, so a refused paste there still ends the composition: the
-    /// field leaves alone only what reached it.
+    /// field leaves alone only what reached it. That commit keeps the input
+    /// method's selection, as its prediction does (kui-types
+    /// `ImeEdit::Unmark`), so a clause the input method had selected is the
+    /// selection the paste replaces, and counts as one.
     ///
     /// It counts the UTF-8 bytes of the text as pasted, before a single
     /// line's breaks fold. It is a performance bound, not a validation
@@ -1850,12 +1853,16 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
     /// else, so a refused paste is never folded, copied or shaped. In a
     /// window the host commits a composition before it sends any Paste it
     /// read, so a refused paste there still ends the composition: the
-    /// field leaves alone only what reached it. With
-    /// nothing to copy (an empty selection, or a password's, which shows
-    /// none) it beeps and keeps the text. None of the three beeps sounds
-    /// for a held chord's `repeat`: the press beeped. The selection is
-    /// copied into the field's reused buffer first, so the copy allocates
-    /// only the text it hands the host.
+    /// field leaves alone only what reached it. That commit keeps the input
+    /// method's selection, as its prediction does (kui-types
+    /// `ImeEdit::Unmark`), so in a window a clause the input method had
+    /// selected is still what a Paste replaces and a Cut cuts: the field's
+    /// own commit, in the list above, applies only to a composition that
+    /// reaches it marked. With nothing to copy (an empty selection, or a
+    /// password's, which shows none) it beeps and keeps the text. None of
+    /// the three beeps sounds for a held chord's `repeat`: the press beeped.
+    /// The selection is copied into the field's reused buffer first, so the
+    /// copy allocates only the text it hands the host.
     #[expect(
         clippy::too_many_arguments,
         reason = "the command arm passes the widget's own fields, as the key-down arm does"
@@ -1904,7 +1911,7 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
             // A composition commits as typed, with the caret at its end:
             // the input method's selection inside it (a clause it was
             // converting) goes, so the paste lands, and the cut looks,
-            // after it. A selection unmarks first.
+            // after it. `Edit::SetSelection` unmarks first.
             let end = {
                 let lease = cx.lease();
                 source

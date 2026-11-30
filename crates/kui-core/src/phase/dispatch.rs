@@ -1440,8 +1440,9 @@ impl Phases {
     /// carries the window's kept text in place of the read, or is refused
     /// as the host refuses a read when that text is longer than
     /// [`kui_types::PASTE_CEILING`] (a beep, not for a repeat; the text is
-    /// kept); one that saw the last write carries its read, and releases
-    /// the kept text once the host has it ([`Event::Command`]).
+    /// kept; the host's commit of a composition has happened, since the
+    /// host sent the Paste); one that saw the last write carries its read,
+    /// and releases the kept text once the host has it ([`Event::Command`]).
     #[inline(never)]
     fn command_input(
         &mut self,
