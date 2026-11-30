@@ -1662,10 +1662,11 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
     /// its Command-A key, and Undo and Redo taken with no history yet, so
     /// they never reach an ancestor (a dashboard's root would undo its
     /// layout while the user types). Cut, Copy and Paste wait for the
-    /// clipboard and pass on. The field has no `TEXT_INPUT`, so Select All
-    /// comes as this command; a field with it gets the text command
-    /// instead, and one it does not handle goes on to its ancestors as
-    /// this command, as its Command-A key would.
+    /// clipboard and pass on. A plain field has no `TEXT_INPUT`, so Select
+    /// All comes as this command; a password field has it and gets the text
+    /// command instead ([`Self::handle_text`]), and one it does not handle
+    /// goes on to its ancestors as this command, as its Command-A key
+    /// would.
     fn handle_command(
         &mut self,
         cx: &mut EventCx<'_>,
