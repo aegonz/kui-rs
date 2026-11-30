@@ -495,7 +495,7 @@ impl Phases {
         // A stale owner's slot may be another node's: the take follows the
         // owner first, so that only asks the new one.
         let index = owner.index() as usize;
-        if entries[index].touched == frame || self.tree.built[index].frame == frame {
+        if entries[index].touched == frame || self.tree.dry[index].built.frame == frame {
             self.input.ime.ask = true;
         }
         if self.tree.offset_epoch != self.input.ime.offsets {
