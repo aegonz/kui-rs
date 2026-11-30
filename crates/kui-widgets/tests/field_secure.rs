@@ -12,7 +12,18 @@
 //! - turning `secure` off and on again follows the props: the flag, the
 //!   value's refusal to hand out its selection, its `Debug`, the mode;
 //! - a warm password field allocates nothing on caret moves, selection,
-//!   clicks, typing, host inserts and the take.
+//!   clicks, typing, host inserts and the take;
+//! - word moves and deletes treat a password as one word, so the caret
+//!   never shows where its words end;
+//! - a click during a composition ends it in the same dispatch, so the
+//!   composition's continuation in that batch is dropped;
+//! - a password longer than the answer's window gets a window around the
+//!   caret, which may start inside a surrogate pair;
+//! - Enter submits, and a disabled password field still draws bullets.
+//!
+//! The tests type mostly through keys (`Rig::type_keys`), the path a
+//! plain field takes too; the host's text-system path is covered by its
+//! inserts, marks and commands in the tests that send them.
 
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
@@ -87,7 +98,9 @@ kui_core::state! {
         user: FieldState,
         password: FieldState,
         secure: Local<bool>,
+        enabled: Local<bool>,
         changes: Local<u32>,
+        submits: Local<u32>,
     }
 }
 
@@ -95,8 +108,13 @@ fn changed(cx: &mut ActionCx<'_>, st: StateId<Login>, (): (), (): ()) {
     cx.update(st, |m, marks| m.changes.edit(marks, |n| *n += 1));
 }
 
-type PasswordField = TextField<Lens<Login, FieldState>, Action<Login, (), ()>, ()>;
-type PasswordBody = TextFieldBody<Lens<Login, FieldState>, Action<Login, (), ()>, ()>;
+fn submitted(cx: &mut ActionCx<'_>, st: StateId<Login>, (): (), (): ()) {
+    cx.update(st, |m, marks| m.submits.edit(marks, |n| *n += 1));
+}
+
+type OnLogin = Action<Login, (), ()>;
+type PasswordField = TextField<Lens<Login, FieldState>, OnLogin, OnLogin>;
+type PasswordBody = TextFieldBody<Lens<Login, FieldState>, OnLogin, OnLogin>;
 type UserBody = TextFieldBody<Lens<Login, FieldState>, (), ()>;
 
 fn password_field(st: StateId<Login>, style: StyleId, secure: bool) -> PasswordField {
@@ -105,6 +123,7 @@ fn password_field(st: StateId<Login>, style: StyleId, secure: bool) -> PasswordF
         .width(220.0)
         .secure(secure)
         .on_change(Action::new(st, (), changed))
+        .on_submit(Action::new(st, (), submitted))
 }
 
 #[derive(PartialEq)]
@@ -118,6 +137,7 @@ impl Component for LoginScreen {
         let st = self.st.expect("attached");
         let m = rd.state(st);
         let secure = *rd.local(&m.secure);
+        let enabled = *rd.local(&m.enabled);
         // Build reads the password's value: Place's write of `secure` into
         // it must neither run Build again nor defer (`Rig::frame`).
         let _empty = m.password.read(rd).is_empty();
@@ -128,7 +148,7 @@ impl Component for LoginScreen {
                         .placeholder("User")
                         .width(220.0),
                 );
-                ui.add(password_field(st, self.style, secure));
+                ui.add(password_field(st, self.style, secure).enabled(enabled));
             });
         });
     }
@@ -254,7 +274,9 @@ impl Rig {
                     user: FieldState::with_text(cx, "alice"),
                     password,
                     secure: cx.local(secure),
+                    enabled: cx.local(true),
                     changes: cx.local(0),
+                    submits: cx.local(0),
                 }
             });
             (themes, st)
@@ -409,10 +431,30 @@ impl Rig {
         *lease.state(self.st).unwrap().changes.get(&lease)
     }
 
+    fn submits(&mut self) -> u32 {
+        let lease = self.phases.lease();
+        *lease.state(self.st).unwrap().submits.get(&lease)
+    }
+
     fn set_secure(&mut self, secure: bool) {
         self.phases
             .lease()
             .update(self.st, |m, marks| m.secure.set(marks, secure));
+        self.frame();
+    }
+
+    fn set_enabled(&mut self, enabled: bool) {
+        self.phases
+            .lease()
+            .update(self.st, |m, marks| m.enabled.set(marks, enabled));
+        self.frame();
+    }
+
+    /// The program sets the password's text, as a form does.
+    fn set_password(&mut self, text: &str) {
+        self.phases.lease().update(self.st, |m, marks| {
+            let _ = m.password.set_text(marks, text);
+        });
         self.frame();
     }
 
@@ -804,4 +846,188 @@ fn a_warm_password_field_allocates_nothing() {
     let (longer, ()) = allocations(|| rig.type_keys("xyz"));
     assert!(longer > 0, "shaping new bullets allocates");
     assert_eq!(rig.value().text(), "abcqxyz");
+}
+
+/// Option-Left and -Right, Shift-Option-Left, Option-Backspace and
+/// Option-Delete treat a password as one word, so the caret never shows
+/// where its words end; the host's word command too. The same field made
+/// plain stops at the word's edge (the positive control).
+#[test]
+fn word_moves_and_deletes_treat_a_password_as_one_word() {
+    let mut rig = Rig::new(true, "ab cd");
+    rig.focus(rig.password);
+    rig.send(&tap(NamedKey::End, Modifiers::NONE));
+    rig.send(&tap(NamedKey::ArrowLeft, Modifiers::ALT));
+    assert_eq!(rig.value().selection().range(), 0..0, "Option-Left");
+    rig.send(&tap(NamedKey::ArrowRight, Modifiers::ALT));
+    assert_eq!(rig.value().selection().range(), 5..5, "Option-Right");
+    rig.send(&tap(NamedKey::ArrowLeft, Modifiers::ALT | Modifiers::SHIFT));
+    assert_eq!(rig.value().selection().range(), 0..5, "Shift-Option-Left");
+    rig.send(&tap(NamedKey::End, Modifiers::NONE));
+    let word_left = rig.command(TextCommand::Move {
+        dir: EditDirection::Left,
+        unit: EditUnit::Word,
+        extend: false,
+    });
+    rig.send(&[word_left]);
+    assert_eq!(
+        rig.value().selection().range(),
+        0..0,
+        "the host's word move"
+    );
+    rig.send(&tap(NamedKey::Delete, Modifiers::ALT));
+    assert_eq!(rig.value().text(), "", "Option-Delete takes the whole text");
+    rig.set_password("ab cd");
+    rig.send(&tap(NamedKey::End, Modifiers::NONE));
+    rig.send(&tap(NamedKey::Backspace, Modifiers::ALT));
+    assert_eq!(
+        rig.value().text(),
+        "",
+        "Option-Backspace takes the whole text"
+    );
+
+    // Positive control: the plain field stops at the word's edge.
+    rig.set_password("ab cd");
+    rig.set_secure(false);
+    rig.send(&tap(NamedKey::End, Modifiers::NONE));
+    rig.send(&tap(NamedKey::ArrowLeft, Modifiers::ALT));
+    assert_eq!(rig.value().selection().range(), 3..3);
+    rig.send(&tap(NamedKey::End, Modifiers::NONE));
+    rig.send(&tap(NamedKey::Backspace, Modifiers::ALT));
+    assert_eq!(rig.value().text(), "ab ");
+}
+
+/// A click in a password field during a composition (a dead key's accent)
+/// ends it at once: the field's answer loses the mark in the click's own
+/// dispatch, so the composition's continuation in that batch is dropped,
+/// not typed where the click put the caret. With no click between, the
+/// continuation composes (the positive control).
+#[test]
+fn a_click_ends_a_composition_within_its_dispatch() {
+    let mut rig = Rig::new(true, "ab");
+    rig.focus(rig.password);
+    rig.send(&tap(NamedKey::End, Modifiers::NONE));
+
+    let entry = rig.fresh();
+    let start = rig.seq;
+    let accent = rig.mark("\u{b4}", entry);
+    rig.send(&[accent]);
+    let _ = rig.take();
+    let seq = rig.next_seq();
+    let e = rig.insert("\u{e9}", TextEntry::continues(seq, start));
+    rig.send(&[e]);
+    assert_eq!(rig.value().text(), "ab\u{e9}", "positive control");
+    let dead = rig.phases.ime_dead();
+
+    let entry = rig.fresh();
+    let start = rig.seq;
+    let accent = rig.mark("\u{b4}", entry);
+    rig.send(&[accent]);
+    let _ = rig.take();
+    assert!(rig.value().buffer().marked().is_some());
+    let [x0, ..] = bounds_of(&rig.phases, rig.password);
+    let [down, up] = click(Point::new(x0 + 2.0, rig.center_of(rig.password).y));
+    let seq = rig.next_seq();
+    let e = rig.insert("\u{e9}", TextEntry::continues(seq, start));
+    rig.send(&[down, up, e]);
+    let value = rig.value();
+    assert_eq!(
+        value.text(),
+        "ab\u{e9}\u{b4}",
+        "the accent stays as typed and its continuation is dropped"
+    );
+    assert_eq!(value.selection().range(), 0..0, "the caret at the click");
+    assert!(value.buffer().marked().is_none());
+    assert_eq!(rig.phases.ime_dead(), dead + 1);
+}
+
+/// The x of each answer boundary in a long password, relative to the
+/// window's first, against the bullets' `stops`: unit `u` sits on bullet
+/// edge `edge(u)`.
+fn check_window(answer: &ImeSnapshotLocal, stops: &[f32], edge: impl Fn(u32) -> usize) {
+    let got = answer.advances();
+    assert_eq!(got.len(), usize::from(answer.window_len) + 1);
+    let first = stops[edge(answer.window_start)];
+    for (k, &x) in got.iter().enumerate() {
+        let unit = answer.window_start + k as u32;
+        let want = (stops[edge(unit)] - first) / SCALE;
+        assert!(
+            near(x - got[0], want),
+            "unit {unit}: {} against {want}",
+            x - got[0]
+        );
+    }
+}
+
+/// A password of 70 UTF-16 units, "😀" at units 5 and 6: with the caret at
+/// the end, the answer's window is the last 64 units, starting on the low
+/// surrogate, whose boundary takes the character's start; at Home it is the
+/// first 64. Every boundary is its bullet's edge.
+#[test]
+fn a_long_passwords_window_follows_the_caret_and_may_start_inside_a_pair() {
+    let password = format!("aaaaa\u{1F600}{}", "b".repeat(63));
+    let mut rig = Rig::new(true, &password);
+    rig.focus(rig.password);
+    let stops = rig.stops(&bullets(69));
+    assert_eq!(stops.len(), 70);
+    let edge = |unit: u32| match unit {
+        0..=5 => unit as usize,
+        6 => 5,
+        _ => unit as usize - 1,
+    };
+
+    rig.send(&tap(NamedKey::End, Modifiers::NONE));
+    let answer = rig.take().text.expect("the password field answers");
+    assert_eq!(answer.utf16_len, 70);
+    assert_eq!(answer.selected, Utf16Range::empty(70));
+    assert_eq!((answer.window_start, answer.window_len), (6, 64));
+    assert_eq!(answer.window(), [ImeSnapshotLocal::BULLET; 64]);
+    check_window(&answer, &stops, edge);
+
+    rig.send(&tap(NamedKey::Home, Modifiers::NONE));
+    let answer = rig.take().text.unwrap();
+    assert_eq!((answer.window_start, answer.window_len), (0, 64));
+    check_window(&answer, &stops, edge);
+}
+
+/// Enter in a password field fires `on_submit` and changes no text: the
+/// login screen signs in from it. Shift-Enter does not (the positive
+/// control that the count follows Enter alone).
+#[test]
+fn enter_in_a_password_field_submits() {
+    let mut rig = Rig::new(true, "hunter2");
+    rig.focus(rig.password);
+    rig.send(&tap(NamedKey::Enter, Modifiers::NONE));
+    assert_eq!(rig.submits(), 1);
+    assert_eq!(rig.value().text(), "hunter2");
+    assert_eq!(rig.changes(), 0);
+    rig.send(&tap(NamedKey::Enter, Modifiers::SHIFT));
+    assert_eq!(rig.submits(), 1, "positive control");
+}
+
+/// A disabled password field takes no text and still draws bullets, never
+/// its text: a password the program sets shows as bullets. Enabled again,
+/// it takes text (the positive control).
+#[test]
+fn a_disabled_password_field_still_draws_bullets() {
+    let mut rig = Rig::new(true, "");
+    rig.set_enabled(false);
+    let flags = rig.flags(rig.password);
+    assert!(!flags.contains(NodeFlags::TEXT_INPUT) && !flags.contains(NodeFlags::FOCUSABLE));
+    rig.set_password("hunter2");
+    assert!(rig.value().is_secure());
+    assert_eq!(rig.shaped(&bullets(7)), (true, 2), "the field drew bullets");
+    let mut prefix = String::new();
+    for ch in "hunter2".chars() {
+        prefix.push(ch);
+        assert!(
+            !rig.shaped(&prefix).0,
+            "the password's text {prefix:?} reached the text engine"
+        );
+    }
+    rig.set_enabled(true);
+    assert!(
+        rig.flags(rig.password).contains(NodeFlags::TEXT_INPUT),
+        "positive control"
+    );
 }
