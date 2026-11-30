@@ -583,8 +583,14 @@ mod tests {
     fn a_held_key_time_stamps_with_no_current_event() {
         use kui_frame::vsync::macos::host_time::host_now_ns;
 
-        use crate::input::KeyTime;
+        use crate::input::{EventTimestamp, KeyTime};
         let _os = counting_os_stamps();
+        // With `metrics` (the workspace's runs unify it on), an OS time
+        // before the FrameTimings epoch is raised to it, and the first
+        // stamp made pins the epoch. Pin it first, then wait past the key's
+        // 5 ms offset, so the key's time is after it in a fresh process.
+        let _ = EventTimestamp::now();
+        std::thread::sleep(Duration::from_millis(10));
         let mut clock = EventClock::new();
         let at = KeyTime::from_secs(host_now_ns() as f64 / 1e9 - 0.005);
         let stamp = clock.stamp_key(OsInputKind::Key, at);
