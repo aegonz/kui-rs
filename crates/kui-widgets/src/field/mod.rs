@@ -98,7 +98,7 @@ pub const MIN_FIELD_HEIGHT: f32 = 30.0;
 /// `chunk_moves == 0`.
 pub const DEFAULT_FIELD_RESERVE: u32 = 256;
 
-/// Default [`TextField::max_bytes`]: a paste may leave at most 8 KiB in a
+/// Default [`TextField::max_bytes`]: a paste may leave at most 2 KiB in a
 /// field.
 ///
 /// The rule for it: it is the largest power of two `L` that, on the
@@ -106,20 +106,27 @@ pub const DEFAULT_FIELD_RESERVE: u32 = 256;
 /// All and a paste of `L` bytes, timed as its dispatch plus the frame
 /// after it, at most half the period of the fastest display in KUI's
 /// native-refresh contract (165 Hz: 6.06 ms, so 3.03 ms) at its longest
-/// step, in each of two runs. The field's cost grows with its whole text:
-/// each edit copies and reshapes it, and each repaint emits every glyph.
+/// step, in each of two runs. Then `L` bytes of CJK and emoji, shaped with
+/// the host's fallback faces, take the same check; while their longest
+/// step is over it, `L` halves. The field's cost grows with its whole
+/// text: each edit copies and reshapes it, and each repaint emits every
+/// glyph.
 ///
-/// The numbers it came from: pastes of 10,240 bytes took 2.71-3.33 ms at
-/// their longest step and 2.28-2.43 ms at p90, and the cost is about linear
-/// to 1 MB (100 kB: a 20.4-20.9 ms dispatch; 1 MB: 219-231 ms, plus a
-/// 13-16 ms frame). Scaled, 8 KiB comes to about 2.7 ms and passes; 16 KiB
-/// comes to about 3.7-3.9 ms at p90 and fails. The ignored measurement
+/// The numbers it came from, two runs of the ignored measurement
 /// `a_paste_steps_against_the_frame_budget` (kui-widgets'
-/// `field_allocations` tests) asserts the rule at this value.
+/// `field_allocations` tests): Latin pastes of 8 KiB took 1.81-1.86 ms at
+/// their longest step and 16 KiB 3.56-3.75 ms, so the Latin rule gives
+/// 8 KiB. CJK and emoji with the host's faces took 6.2-6.5 ms at the median
+/// at 8 KiB, 3.3-3.5 ms at p90 at 4 KiB (4.2-4.4 ms at the longest step)
+/// and 1.8-2.1 ms at the longest step at 2 KiB, so the bound halved twice,
+/// to 2 KiB.
+/// The cost is about linear to 1 MiB (100 kB: a 19-20 ms dispatch; 1 MiB:
+/// 214-216 ms, plus a 14-18 ms frame). The measurement asserts the Latin
+/// rule at this value.
 ///
 /// Re-derive it when the field gains complex scripts, when a faster display
 /// joins the contract, or when edit-bounded shaping (F-550) lands.
-pub const DEFAULT_FIELD_MAX_BYTES: usize = 8 * 1024;
+pub const DEFAULT_FIELD_MAX_BYTES: usize = 2 * 1024;
 
 /// Caret thickness in logical points (`1 pt`, snapped to at least `1 px`).
 const CARET_WIDTH_PT: f32 = 1.0;
