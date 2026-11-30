@@ -56,7 +56,7 @@
 //!    "Exit Full Screen". Cmd-M there beeps, once even when held, and
 //!    minimizes nothing. Ctrl-Cmd-F leaves full screen.
 //! 10. Cmd-M minimizes the window (restore it from the Dock), and Cmd-W
-//!    closes it, which ends the run.
+//!     closes it, which ends the run.
 
 use std::fmt::{self, Write as _};
 use std::process::ExitCode;
