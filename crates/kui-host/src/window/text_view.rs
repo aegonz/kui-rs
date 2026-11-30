@@ -1826,7 +1826,8 @@ trait MenuView: ModeView {
     fn menu_taken(&self) -> &Cell<KeySet>;
     /// A Paste was refused at the host's ceiling ([`PASTE_CEILING`]) in
     /// the press held now: its repeats are refused with no read, until a
-    /// fresh press ([`Self::act`]).
+    /// fresh press of any key, the menu's ([`Self::act`]) or a typed one
+    /// ([`Self::menu_repeat`]), or until the window resigns key.
     fn ceiling_refused(&self) -> &Cell<bool>;
     /// The input context has an event.
     fn handling(&self) -> bool;
@@ -1908,7 +1909,7 @@ trait MenuView: ModeView {
     /// the composition left alone; so does a text longer than
     /// [`kui_types::PASTE_CEILING`], whose size is logged for the press,
     /// and the repeats of a press refused so are refused with no owed calls
-    /// and no read ([`Self::ceiling_refused`]).
+    /// and no read, until a fresh press ([`Self::ceiling_refused`]).
     fn act(&self, action: MenuAction, app: Option<CommandId>, window: bool) -> Act {
         let key = self.offered().take().or_else(|| self.current_key());
         self.latest();
@@ -1925,6 +1926,11 @@ trait MenuView: ModeView {
             window,
         };
         let mut act = menu_actions::act(action, state);
+        // A fresh press ends the hold a ceiling refusal was made in,
+        // whatever its command.
+        if !repeat {
+            self.ceiling_refused().set(false);
+        }
         // A Paste's text, read before the commit: a pasteboard with no text
         // refuses it with the composition left alone.
         let mut text = String::new();
@@ -1934,9 +1940,6 @@ trait MenuView: ModeView {
             ..
         } = act
         {
-            if !repeat {
-                self.ceiling_refused().set(false);
-            }
             if self.ceiling_refused().get() {
                 // The held press was refused at the ceiling: its repeats
                 // are too, with no owed calls and no read.
@@ -2034,8 +2037,13 @@ trait MenuView: ModeView {
     }
 
     /// Whether a key-down of `code` that reached `keyDown:` is dropped, as
-    /// a repeat of a press the menu took ([`KeySet::menu_drops`]).
+    /// a repeat of a press the menu took ([`KeySet::menu_drops`]). A fresh
+    /// press ends the hold a ceiling refusal was made in
+    /// ([`Self::ceiling_refused`]).
     fn menu_repeat(&self, code: u16, repeat: bool) -> bool {
+        if !repeat {
+            self.ceiling_refused().set(false);
+        }
         let mut taken = self.menu_taken().get();
         let drops = taken.menu_drops(code, repeat);
         self.menu_taken().set(taken);
@@ -3860,7 +3868,9 @@ mod tests {
     /// with none: a beep (not for a repeat), no command and the composition
     /// left alone. The held press's repeats are refused with no owed calls
     /// and no read, and a fresh press reads again. A text of exactly the
-    /// ceiling is sent whole, and a repeat of that press reads again.
+    /// ceiling is sent whole, and a repeat of that press reads again. Any
+    /// fresh press ends a refused hold, not only a Paste's: the menu's
+    /// (a Copy) and a typed one.
     #[test]
     fn a_paste_past_the_ceiling_is_refused_at_the_host() {
         use Call::{Beep, Calls, Command as Sent, Discard, Read, Tell};
@@ -3903,6 +3913,18 @@ mod tests {
             [Calls, Read, Sent(Command::Paste, Some(at()))],
             "the control: a repeat of a press that pasted reads"
         );
+        view.hold(Some(&"x".repeat(PASTE_CEILING + 1)));
+        view.current.set(Some(key(false)));
+        assert_eq!(view.act(MenuAction::Paste, None, false), Act::Refuse);
+        assert_eq!(paste_calls(&view), [Calls, Read, Beep], "refused again");
+        view.act(MenuAction::Copy, None, false);
+        let _ = view.take_calls();
+        view.current.set(Some(key(true)));
+        assert_eq!(view.act(MenuAction::Paste, None, false), Act::Refuse);
+        assert_eq!(paste_calls(&view), [Calls, Read], "after a fresh Copy");
+        assert!(!view.menu_repeat(9, false), "a typed press is not dropped");
+        assert_eq!(view.act(MenuAction::Paste, None, false), Act::Refuse);
+        assert_eq!(paste_calls(&view), [Calls, Read], "after a typed press");
     }
 
     /// While the input context has an event the view never calls into it
