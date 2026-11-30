@@ -464,6 +464,10 @@ fn wheel(event: &WindowEvent) -> Option<Input> {
 /// Push the pointer or key input `event` carries into `pending`, in
 /// kui-core's vocabulary; false for any other event (the wheel's are
 /// [`wheel`]'s).
+#[expect(
+    clippy::too_many_lines,
+    reason = "one arm per host input, each in the core's vocabulary"
+)]
 fn translate(event: &InputEvent, pending: &mut Pending) -> bool {
     let input = match event {
         InputEvent::MouseMoved { x, y, timestamp } => Input::Move {
@@ -509,8 +513,13 @@ fn translate(event: &InputEvent, pending: &mut Pending) -> bool {
         InputEvent::WindowFocusLost { timestamp } => Input::Blur {
             stamp: stamp(timestamp),
         },
-        InputEvent::Command { command, timestamp } => Input::Command {
+        InputEvent::Command {
+            command,
+            text,
+            timestamp,
+        } => Input::Command {
             command: *command,
+            text: pending.text(text),
             stamp: stamp(timestamp),
         },
         InputEvent::Text {
@@ -1518,11 +1527,14 @@ impl CoreWindow {
         self.target
     }
 
-    /// The cursor to the host, when it changed, and the beep a command
-    /// nothing handled owes: a lock and a wake only then.
+    /// The cursor to the host, when it changed, the text a Copy or a Cut
+    /// puts on the pasteboard (moved, not copied), and the beep a command
+    /// nothing handled owes: a lock and a wake only then. The pasteboard
+    /// is written on the main thread, so this thread never waits on it.
     fn send_host_calls(&mut self) {
         let calls = HostCalls {
             cursor: self.phases.take_cursor().map(cursor),
+            clipboard: self.phases.take_clipboard(),
             beep: self.phases.take_beep(),
             ..HostCalls::default()
         };

@@ -9,8 +9,11 @@
 //! - [`SystemClipboardService`] — OS-backed via `arboard` (always compiled,
 //!   no feature flag), which an app opens when it wants the real one.
 //!
-//! Nothing calls them yet: the text-input suite (W3) will reach them
-//! through the host.
+//! The Edit menu's Cut, Copy and Paste reach the app's one service on the
+//! main thread: a Paste's read in the text view, before it sends the
+//! command ([`super::host_calls::read_clipboard`]), and a Cut's or a Copy's
+//! write as a host call ([`super::host_calls::write_clipboard`]). The
+//! thread that builds frames never calls it.
 //!
 //! # Why a trait, not a concrete `Arboard` wrapper
 //!

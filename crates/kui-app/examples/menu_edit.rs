@@ -1,15 +1,21 @@
 //! A window proof, not an example to keep: the Edit menu's chords reaching
-//! a field, Remove greyed while a field has the focus, and the beep for a
-//! command nothing answers.
+//! a field, Remove greyed while a field has the focus, the beep for a
+//! command nothing answers, and Cut, Copy and Paste through the system
+//! pasteboard.
 //!
 //! `cargo build -p kui-app --example menu_edit`, a dev build, so the
-//! host's debug lines for each beep and each search of the menu, with
-//! their times, are not compiled out; run the binary from a bundle. It
-//! prints `beep timing: on` and `menu search timing: on` at start: with
-//! either `off`, its numbers below cannot be read.
+//! host's debug lines for each beep, each pasteboard read and write and
+//! each search of the menu, with their times, are not compiled out; run
+//! the binary from a bundle. It prints `beep timing: on` and `menu search
+//! timing: on` at start: with either `off`, its numbers below cannot be
+//! read.
 //!
 //! The window is empty. Its root has the key focus from the start and
-//! takes text, as a field does, so the text view's mode is `Text`. The bar
+//! takes text, as a field does, so the text view's mode is `Text`. It
+//! keeps a field's clipboard rules: Cut and Copy beep with nothing
+//! selected or with a password's text (`refused: beep`), else put
+//! `menu_edit copy #N` on the pasteboard (`copied ...`); a Paste prints
+//! the text it carries. The bar
 //! holds the app menu, a Field menu, Edit and Window:
 //! - **Field:** Remove (Cmd-Backspace) and Keep (Cmd-K), the control;
 //!   Text (Cmd-T) turns the root's text input off and on; Password
@@ -19,7 +25,8 @@
 //! The root prints each input it takes on stdout, numbered, with the
 //! milliseconds since start: `key` (a key that reached the window, down or
 //! up, with the text command it carries), `text` (a text input or text
-//! command), `command` (a menu's command). The modifiers' own key lines
+//! command), `command` (a menu's command, with a Paste's text: its bytes
+//! and first 24 characters). The modifiers' own key lines
 //! (`Named(Super)`, `Named(Shift)`) are not part of any reading. The
 //! host's warnings, and its debug lines for each beep and each search of
 //! the menu the view makes, go to stderr. Read, in order:
@@ -42,11 +49,12 @@
 //!    Settings > Accessibility > Audio > "Flash the screen when an alert
 //!    sound occurs" and press Cmd-U again a few times.
 //! 6. Cmd-P (password on), then Cmd-C and Cmd-X: a beep each, once for a
-//!    held chord, and no `command` line; Cmd-V prints `command Paste`.
-//!    Cmd-P again.
+//!    held chord, and no `command` line; Cmd-V prints `command Paste` with
+//!    the pasteboard's text. Cmd-P again.
 //! 7. Type one letter (the field's selection empties), open Edit: Copy is
-//!    greyed. Close it, then Cmd-C: `command Copy` and no `key` line (the
-//!    view's offer takes the chord, as Copy answers yes while offered).
+//!    greyed. Close it, then Cmd-C: `command Copy`, `refused: beep` and a
+//!    beep, and no `key` line (the view's offer takes the chord, as Copy
+//!    answers yes while offered; the root, as a field, refuses it).
 //! 8. Hold Cmd-Left for 2 s: a `key down Named(ArrowLeft)` line per press
 //!    and repeat, with its text command, and on stderr one `the menu's
 //!    key-equivalent search returned micros=... taken=false` line for each.
@@ -55,7 +63,29 @@
 //! 9. Ctrl-Cmd-F enters full screen; the Window menu's item then reads
 //!    "Exit Full Screen". Cmd-M there beeps, once even when held, and
 //!    minimizes nothing. Ctrl-Cmd-F leaves full screen.
-//! 10. Cmd-M minimizes the window (restore it from the Dock), and Cmd-W
+//! 10. Cmd-A, Cmd-C: `command Copy` and `copied "menu_edit copy #N"`,
+//!     and on stderr `the pasteboard write returned micros=... bytes=...`.
+//!     TextEdit's Cmd-V pastes that text. Then Cmd-V here: `command Paste
+//!     text ... bytes "menu_edit copy #N"`, and on stderr `the pasteboard
+//!     read returned micros=... bytes=...`. Note the first read's micros
+//!     and a few later ones'. Copy in TextEdit, Cmd-V here: note whether
+//!     macOS asks to allow pasting from another app (the view reads inside
+//!     the Paste's own key or menu action, as AppKit's views do). Cmd-A,
+//!     Cmd-X: `copied`, as Copy's.
+//! 11. In a terminal, `head -c 1000000 /dev/zero | tr '\0' k | pbcopy`
+//!     (1 MB of text), then Cmd-V here: one `command Paste` line with
+//!     1000000 bytes, and the read's micros. Hold Cmd-V for a second: one
+//!     line per repeat, the window still drawing and taking keys between
+//!     them. Note the micros.
+//! 12. Copy text in an app that promises it lazily (a range of cells in
+//!     Numbers, or text copied on an iPhone or another Mac with Universal
+//!     Clipboard), then Cmd-V here: note the read's micros, the main
+//!     thread's wait for the providing app.
+//! 13. Copy an image (Cmd-C on an open image in Preview), then Cmd-V
+//!     here: a beep, no `command` line, and a read with `bytes=0` on
+//!     stderr (no text to paste, so the view refuses the Paste before it
+//!     sends it).
+//! 14. Cmd-M minimizes the window (restore it from the Dock), and Cmd-W
 //!     closes it, which ends the run.
 
 use std::fmt::{self, Write as _};
@@ -197,9 +227,33 @@ impl Body for Field {
                     self.edited(matches!(command, kui_types::TextCommand::SelectAll));
                 }
             },
-            Event::Command(command) => {
-                self.log(format_args!("command {command:?}"));
+            Event::Command { command, text } => {
+                if text.is_empty() {
+                    self.log(format_args!("command {command:?}"));
+                } else {
+                    let start: String = text.chars().take(24).collect();
+                    self.log(format_args!(
+                        "command {command:?} text {} bytes {start:?}",
+                        text.len()
+                    ));
+                }
                 match command {
+                    // A field's rules: nothing to copy with nothing
+                    // selected or a password's text, so it beeps; it
+                    // handles the command all the same.
+                    Command::Cut | Command::Copy if !self.selected || self.password => {
+                        cx.lease().beep();
+                        self.log(format_args!("refused: beep"));
+                    }
+                    Command::Cut | Command::Copy => {
+                        let copied = format!("menu_edit copy #{}", self.line);
+                        cx.lease().write_clipboard(&copied);
+                        self.log(format_args!("copied {copied:?}"));
+                        if command == Command::Cut {
+                            self.edited(false);
+                        }
+                    }
+                    Command::Paste => self.edited(false),
                     Command::App(TEXT) => {
                         self.text = !self.text;
                         let flags = if self.text {

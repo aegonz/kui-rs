@@ -119,7 +119,8 @@ fn short(event: &Event<'_>) -> String {
             ..
         } => format!("key {key:?} {text:?} {command:?}"),
         Event::Text(text) => format!("text {text:?}"),
-        Event::Command(command) => format!("command {command:?}"),
+        Event::Command { command, text: "" } => format!("command {command:?}"),
+        Event::Command { command, text } => format!("command {command:?} {text:?}"),
     }
 }
 
@@ -151,7 +152,7 @@ impl Body for Pad {
         let line = match event {
             Event::Key { .. }
             | Event::Text(_)
-            | Event::Command(_)
+            | Event::Command { .. }
             | Event::FocusGained { .. }
             | Event::FocusLost => {
                 let at = cx.origin();

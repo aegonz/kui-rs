@@ -286,10 +286,15 @@ pub trait TextHost {
     /// `keyDown:` (`from.key`), else with its receipt. Returns its number.
     fn send(&self, input: TextInputEvent, from: TextFrom) -> TextEntry;
     /// Send `command`, which a menu item or its chord raised, down the
-    /// window's channel: stamped with `key`, the OS time of the key-down
-    /// that raised it, else with its receipt (a menu click). It takes no
-    /// number: the channel keeps it in order with the inputs around it.
-    fn command(&self, command: Command, key: Option<KeyTime>);
+    /// window's channel, with `text`, a Paste's (empty for any other):
+    /// stamped with `key`, the OS time of the key-down that raised it, else
+    /// with its receipt (a menu click). It takes no number: the channel
+    /// keeps it in order with the inputs around it.
+    fn command(&self, command: Command, text: String, key: Option<KeyTime>);
+    /// The text on the pasteboard, for a Paste, read here on the main
+    /// thread (`crate::app::host_calls::read_clipboard`); `None` when it
+    /// holds none or the app opened no pasteboard.
+    fn read_clipboard(&self) -> Option<String>;
 }
 
 /// The editing command AppKit's action `selector` stands for.
@@ -1805,9 +1810,11 @@ trait MenuView: ModeView {
     /// The key-down AppKit is dispatching, if it is dispatching one
     /// (`NSApp.currentEvent`).
     fn current_key(&self) -> Option<KeyDown>;
-    /// Send `command` down the window's channel, stamped with `key`
-    /// ([`TextHost::command`]).
-    fn command(&self, command: Command, key: Option<KeyTime>);
+    /// Send `command` down the window's channel with `text`, stamped with
+    /// `key` ([`TextHost::command`]).
+    fn command(&self, command: Command, text: String, key: Option<KeyTime>);
+    /// The text on the pasteboard ([`TextHost::read_clipboard`]).
+    fn read_clipboard(&self) -> Option<String>;
     /// Sound the system's beep.
     fn beep(&self);
 
@@ -1849,6 +1856,12 @@ trait MenuView: ModeView {
     /// the view's offer declined, or a click) the one AppKit is
     /// dispatching, if any. The commit's unmark and the command both carry
     /// its OS time, so they keep it, in order.
+    ///
+    /// A Paste reads the pasteboard here, on the main thread, before
+    /// anything else: the window's thread never waits on the pasteboard,
+    /// and the text goes down the channel with the command. A pasteboard
+    /// with no text refuses it, as an item that cannot act: a beep (not for
+    /// a repeat), no command, and the composition left alone.
     fn act(&self, action: MenuAction, app: Option<CommandId>, window: bool) -> Act {
         let key = self.offered().take().or_else(|| self.current_key());
         self.latest();
@@ -1864,7 +1877,20 @@ trait MenuView: ModeView {
             app,
             window,
         };
-        let act = menu_actions::act(action, state);
+        let mut act = menu_actions::act(action, state);
+        // A Paste's text, read before the commit: a pasteboard with no text
+        // refuses it with the composition left alone.
+        let mut text = String::new();
+        if let Act::Send {
+            command: Command::Paste,
+            ..
+        } = act
+        {
+            match self.read_clipboard() {
+                Some(pasted) => text = pasted,
+                None => act = Act::Refuse,
+            }
+        }
         match act {
             Act::Refuse if !repeat => self.beep(),
             Act::Send { command, commit } => {
@@ -1883,7 +1909,7 @@ trait MenuView: ModeView {
                         },
                     );
                 }
-                self.command(command, at);
+                self.command(command, text, at);
             }
             Act::Refuse | Act::Nothing | Act::Window => {}
         }
@@ -2040,10 +2066,14 @@ impl MenuView for TextView {
             .map(|event| key_down(&event))
     }
 
-    fn command(&self, command: Command, key: Option<KeyTime>) {
+    fn command(&self, command: Command, text: String, key: Option<KeyTime>) {
         if let Some(host) = self.ivars().host.get() {
-            host.command(command, key);
+            host.command(command, text, key);
         }
+    }
+
+    fn read_clipboard(&self) -> Option<String> {
+        self.ivars().host.get()?.read_clipboard()
     }
 
     fn beep(&self) {
@@ -2738,8 +2768,10 @@ mod tests {
         Activate,
         Invalidate,
         /// A menu command sent down the channel, and the key-down time
-        /// that stamps it.
+        /// that stamps it; a Paste's text goes to `FakeView::pasted`.
         Command(Command, Option<KeyTime>),
+        /// The pasteboard read, for a Paste.
+        Read,
         /// The system beep.
         Beep,
     }
@@ -2791,6 +2823,10 @@ mod tests {
         pending: Cell<Option<ImeSnapshot>>,
         /// The key-down AppKit is dispatching.
         current: Cell<Option<KeyDown>>,
+        /// The text the pasteboard holds, if any.
+        pasteboard: Cell<Option<&'static str>>,
+        /// The text each Paste sent carried, in order.
+        pasted: RefCell<Vec<String>>,
     }
 
     impl FakeView {
@@ -2817,6 +2853,8 @@ mod tests {
                 handling: Cell::new(false),
                 pending: Cell::new(None),
                 current: Cell::new(None),
+                pasteboard: Cell::new(Some("pasted")),
+                pasted: RefCell::new(Vec::new()),
             }
         }
 
@@ -2961,11 +2999,22 @@ mod tests {
             self.current.get()
         }
 
-        fn command(&self, command: Command, key: Option<KeyTime>) {
+        fn command(&self, command: Command, text: String, key: Option<KeyTime>) {
             // A channel send: no turn runs inside it.
             self.calls
                 .borrow_mut()
                 .push((Call::Command(command, key), self.in_force()));
+            if command == Command::Paste {
+                self.pasted.borrow_mut().push(text);
+            } else {
+                assert!(text.is_empty(), "{command:?} carries no text");
+            }
+        }
+
+        fn read_clipboard(&self) -> Option<String> {
+            // The pasteboard server: no turn runs inside it.
+            self.calls.borrow_mut().push((Call::Read, self.in_force()));
+            self.pasteboard.get().map(str::to_owned)
         }
 
         fn beep(&self) {
@@ -3415,8 +3464,9 @@ mod tests {
         view
     }
 
-    /// The commit's and the menu's calls since the last look: the marked
-    /// text discarded, a tell, a command and a beep, in order.
+    /// The commit's and the menu's calls since the last look: the
+    /// pasteboard read, the marked text discarded, a tell, a command and a
+    /// beep, in order.
     fn menu_calls(view: &FakeView) -> Vec<Call> {
         view.take_calls()
             .into_iter()
@@ -3424,7 +3474,7 @@ mod tests {
             .filter(|call| {
                 matches!(
                     call,
-                    Call::Discard | Call::Tell | Call::Command(..) | Call::Beep
+                    Call::Read | Call::Discard | Call::Tell | Call::Command(..) | Call::Beep
                 )
             })
             .collect()
@@ -3478,11 +3528,12 @@ mod tests {
     /// Cut, Paste and Select All commit a composition before their
     /// command, in this order: the input context's marked text discarded,
     /// an unmark that continues the composition, then the command; the
-    /// view holds no marked text after. Undo, Redo, Copy and an app's item
-    /// send their command and leave the composition alone.
+    /// view holds no marked text after. A Paste reads the pasteboard before
+    /// all of it. Undo, Redo, Copy and an app's item send their command and
+    /// leave the composition alone.
     #[test]
     fn an_editing_command_commits_the_composition_before_it() {
-        use Call::{Command as Sent, Discard, Tell};
+        use Call::{Command as Sent, Discard, Read, Tell};
         for (action, command) in [
             (MenuAction::Cut, Command::Cut),
             (MenuAction::Paste, Command::Paste),
@@ -3499,9 +3550,14 @@ mod tests {
                 },
                 "{action:?}"
             );
+            let read: &[Call] = if command == Command::Paste {
+                &[Read]
+            } else {
+                &[]
+            };
             assert_eq!(
                 menu_calls(&view),
-                [Discard, Tell, Sent(command, None)],
+                [read, &[Discard, Tell, Sent(command, None)][..]].concat(),
                 "{action:?}"
             );
             assert_eq!(*view.told.borrow(), [commit()], "{action:?}");
@@ -3523,7 +3579,62 @@ mod tests {
         // The control: with nothing marked, nothing is committed.
         let view = menu_view(ImeMode::Text);
         view.act(MenuAction::Paste, None, false);
-        assert_eq!(menu_calls(&view), [Sent(Command::Paste, None)]);
+        assert_eq!(menu_calls(&view), [Read, Sent(Command::Paste, None)]);
+    }
+
+    /// A Paste reads the pasteboard on the main thread, before the commit,
+    /// and its text goes down the channel with the command, in every mode
+    /// (a list may take a paste). A pasteboard with no text refuses it: a
+    /// beep (none for a held chord's repeat), no command, and the
+    /// composition left alone. No other action reads the pasteboard.
+    #[test]
+    fn a_paste_carries_the_text_read_before_the_commit() {
+        use Call::{Beep, Command as Sent, Discard, Read, Tell};
+        for mode in [ImeMode::Disabled, ImeMode::Text, ImeMode::Password] {
+            let view = menu_view(mode);
+            view.pasteboard.set(Some("a\nb"));
+            view.act(MenuAction::Paste, None, false);
+            assert_eq!(
+                menu_calls(&view),
+                [Read, Sent(Command::Paste, None)],
+                "{mode:?}"
+            );
+            assert_eq!(*view.pasted.borrow(), ["a\nb"], "{mode:?}");
+        }
+        let view = menu_view(ImeMode::Text);
+        composing(&view);
+        view.pasteboard.set(None);
+        for (current, beeps) in [
+            (Some(key(false)), true),
+            (Some(key(true)), false),
+            (None, true),
+        ] {
+            view.current.set(current);
+            assert_eq!(view.act(MenuAction::Paste, None, false), Act::Refuse);
+            let calls: &[Call] = if beeps { &[Read, Beep] } else { &[Read] };
+            assert_eq!(menu_calls(&view), calls, "{current:?}");
+        }
+        assert_eq!(view.marked.get(), 1, "the composition is left alone");
+        assert!(view.told.borrow().is_empty() && view.pasted.borrow().is_empty());
+        // The control: text on the pasteboard commits, then sends it.
+        view.pasteboard.set(Some("x"));
+        view.current.set(Some(key(false)));
+        view.act(MenuAction::Paste, None, false);
+        assert_eq!(
+            menu_calls(&view),
+            [Read, Discard, Tell, Sent(Command::Paste, Some(at()))]
+        );
+        assert_eq!(*view.pasted.borrow(), ["x"]);
+        for action in [
+            MenuAction::Undo,
+            MenuAction::Redo,
+            MenuAction::Cut,
+            MenuAction::Copy,
+            MenuAction::SelectAll,
+        ] {
+            view.act(action, None, false);
+            assert!(!menu_calls(&view).contains(&Read), "{action:?}");
+        }
     }
 
     /// While the input context has an event the view never calls into it
@@ -3536,7 +3647,10 @@ mod tests {
         view.handling.set(true);
         view.pending.set(Some(snapshot(ImeMode::Password, 0)));
         view.act(MenuAction::Paste, None, false);
-        assert_eq!(menu_calls(&view), [Call::Command(Command::Paste, None)]);
+        assert_eq!(
+            menu_calls(&view),
+            [Call::Read, Call::Command(Command::Paste, None)]
+        );
         assert!(view.told.borrow().is_empty());
         assert_eq!(view.marked.get(), 1);
         assert!(view.pending.take().is_some(), "no snapshot taken");
@@ -3575,7 +3689,7 @@ mod tests {
     /// stamped by the key that raised it.
     #[test]
     fn a_password_field_beeps_for_cut_and_copy_once_per_press() {
-        use Call::{Beep, Command as Sent, Discard, Tell};
+        use Call::{Beep, Command as Sent, Discard, Read, Tell};
         let view = menu_view(ImeMode::Password);
         composing(&view);
         for action in [MenuAction::Cut, MenuAction::Copy] {
@@ -3595,7 +3709,7 @@ mod tests {
         view.act(MenuAction::Paste, None, false);
         assert_eq!(
             menu_calls(&view),
-            [Discard, Tell, Sent(Command::Paste, Some(at()))]
+            [Read, Discard, Tell, Sent(Command::Paste, Some(at()))]
         );
     }
 
@@ -3651,7 +3765,7 @@ mod tests {
         view.act(MenuAction::Paste, None, false);
         assert_eq!(
             menu_calls(&view),
-            [Discard, Tell, Sent(Command::Paste, Some(at()))]
+            [Call::Read, Discard, Tell, Sent(Command::Paste, Some(at()))]
         );
         assert_eq!(
             view.told.take(),
@@ -3881,15 +3995,18 @@ mod tests {
 
     /// A menu command, the validation of each item, an offer and a
     /// key-down's check of the menu's presses allocate nothing on the main
-    /// thread (the fake's own log has room set aside). The view's AppKit
-    /// calls and the host's send are outside this count: the host's send is
-    /// kui-app's `a_view_command_takes_no_number_and_allocates_nothing`.
+    /// thread (the fake's own log has room set aside) but a Paste's text,
+    /// which the pasteboard's read makes (here the fake's): one allocation
+    /// per Paste, moved on to the channel. The view's AppKit calls and the
+    /// host's send are outside this count: the host's send is kui-app's
+    /// `a_view_command_takes_no_number_and_allocates_nothing`.
     #[test]
-    fn menu_actions_allocate_nothing() {
+    fn menu_actions_allocate_nothing_but_the_paste() {
         let view = menu_view(ImeMode::Text);
         view.take_snapshot(&selecting());
         view.calls.borrow_mut().reserve(256);
         view.told.borrow_mut().reserve(64);
+        view.pasted.borrow_mut().reserve(64);
         let before = crate::alloc_counter::thread_snapshot();
         drop(std::hint::black_box(Box::new(0_u64)));
         let planted = crate::alloc_counter::thread_snapshot().delta_since(before);
@@ -3912,7 +4029,12 @@ mod tests {
             view.menu_repeat(8, false);
         }
         let delta = crate::alloc_counter::thread_snapshot().delta_since(before);
-        assert!(delta.is_zero(), "the menu's work allocated: {delta:?}");
+        assert_eq!(
+            (delta.allocs, delta.deallocs, delta.alloc_bytes),
+            (8, 0, 8 * "pasted".len()),
+            "the menu's work allocated past the pastes' text: {delta:?}"
+        );
         assert!(view.told.borrow().len() >= 8, "the commits ran");
+        assert_eq!(view.pasted.borrow().len(), 8, "each Paste carried its text");
     }
 }

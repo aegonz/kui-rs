@@ -109,10 +109,27 @@ mod mac {
             TextEntry::fresh(seq)
         }
 
-        fn command(&self, command: Command, key: Option<KeyTime>) {
+        fn command(&self, command: Command, text: String, key: Option<KeyTime>) {
+            // A Paste carries what the pasteboard read gave; no other
+            // command carries text.
+            let expected = if command == Command::Paste {
+                PASTED
+            } else {
+                ""
+            };
+            assert_eq!(text, expected, "{command:?}'s text");
             SENT.with(|sent| sent.borrow_mut().push((command, key.is_some())));
         }
+
+        /// The window's pasteboard, not the system's: the test never
+        /// touches the owner's.
+        fn read_clipboard(&self) -> Option<String> {
+            Some(PASTED.to_owned())
+        }
     }
+
+    /// What the host's pasteboard holds.
+    const PASTED: &str = "pasted";
 
     /// The bar, the view aimed at by its items, the view's slot, and the
     /// keys the checks type.

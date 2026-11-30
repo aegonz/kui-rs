@@ -1,11 +1,14 @@
 //! A menu's commands ([`Input::Command`]): the key route, a `KEYS`
 //! captor first, Select All as the text command at a focus that takes
-//! text and on up when it passes, the focus a handler takes, and the beep
-//! a command nothing handles owes.
+//! text and on up when it passes, the focus a handler takes, the beep a
+//! command nothing handles owes, a Paste's text, and the clipboard and
+//! beep a node asks of the host.
 
-use super::dispatch_tests::{As, PLAIN, Pad, Win, down, mv, stamp, up};
+use std::sync::Arc;
+
+use super::dispatch_tests::{As, Log, PLAIN, Pad, Win, down, mv, stamp, up};
 use super::*;
-use crate::input::{Command, CommandId, Input};
+use crate::input::{Command, CommandId, Input, Pending, Text};
 
 const FOCUSABLE: NodeFlags = NodeFlags::FOCUSABLE;
 const KEYS: NodeFlags = NodeFlags::KEYS;
@@ -32,6 +35,7 @@ fn click(w: &mut Win, x: f32, y: f32) -> Vec<String> {
 fn command(command: Command) -> Input {
     Input::Command {
         command,
+        text: Text::EMPTY,
         stamp: stamp(),
     }
 }
@@ -379,4 +383,137 @@ fn a_focus_a_commands_handler_takes_shows_the_ring() {
 #[test]
 fn a_command_is_user_activity() {
     assert!(command(Command::Paste).is_user_activity());
+}
+
+/// A Paste, with `text` in the queue's arena as the host's sends it.
+fn paste(w: &mut Win, text: &str) -> Input {
+    Input::Command {
+        command: Command::Paste,
+        text: w.pending.text(text),
+        stamp: stamp(),
+    }
+}
+
+/// A Paste carries its text along the key route, to the focus and up its
+/// ancestors with `KEYS`, each hearing the same text, line breaks and all;
+/// a command sent after it in the same batch carries none. A paste longer
+/// than the queue's text room grows it once, and the next one as long
+/// does not.
+#[test]
+fn a_paste_carries_its_text_along_the_key_route() {
+    let mut w = Win::new();
+    let root = w.root();
+    let panel = w.add(root, "panel", [100.0, 100.0, 400.0, 200.0], how(KEYS, true));
+    w.add(panel, "field", [10.0, 20.0, 200.0, 30.0], field());
+    w.frame();
+    click(&mut w, 120.0, 130.0);
+    let pasted = paste(&mut w, "a\nb");
+    assert_eq!(
+        w.send(&[pasted, command(Command::Undo)]),
+        [
+            r#"field command Paste "a\nb" @110 120"#,
+            r#"panel command Paste "a\nb" @100 100"#,
+            "field command Undo @110 120",
+            "panel command Undo @100 100",
+        ]
+    );
+    assert!(!w.phases.take_beep(), "the panel handled both");
+    let over = "x".repeat(Pending::TEXT + 1);
+    let grown = w.pending.growths();
+    for _ in 0..2 {
+        let pasted = paste(&mut w, &over);
+        let log = w.send(&[pasted]);
+        assert_eq!(log.len(), 2, "the field and the panel heard it");
+        assert!(log[0].contains(&over), "the whole text: {}", log[0].len());
+    }
+    assert_eq!(w.pending.growths(), grown + 1, "grown once, then kept");
+}
+
+/// A field that owns the clipboard's commands: a Copy puts its `text` on
+/// the clipboard, a Paste with text keeps it, and a Paste with nothing in
+/// it, which it cannot do, asks for the beep; it handles each, so none
+/// goes on to its ancestors.
+struct Clip {
+    text: &'static str,
+    pasted: Log,
+}
+
+impl Body for Clip {
+    fn event(&mut self, cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
+        match *event {
+            Event::Command {
+                command: Command::Copy,
+                ..
+            } => cx.lease().write_clipboard(self.text),
+            Event::Command {
+                command: Command::Paste,
+                text: "",
+            } => cx.lease().beep(),
+            Event::Command {
+                command: Command::Paste,
+                text,
+            } => self.pasted.lock().unwrap().push(text.to_owned()),
+            _ => return Handled::No,
+        }
+        Handled::Yes
+    }
+}
+
+/// A node's Copy reaches the host as the clipboard's text, the last write
+/// before a take winning, and is taken once; a node's ask for the beep
+/// reaches it as one beep, and a command the node handles goes no further
+/// (the root, which takes keys, hears none of them). With no write since
+/// the last take there is no text, and a Paste the node takes asks for no
+/// beep.
+#[test]
+fn a_node_writes_the_clipboard_and_asks_for_the_beep() {
+    let mut w = Win::new();
+    let root = w.root();
+    w.phases.lease().set_flags(root, KEYS).unwrap();
+    let pasted = Log::default();
+    let clip = {
+        let mut lease = w.phases.lease();
+        let spec = MountSpec {
+            flags: FOCUSABLE,
+            ..MountSpec::new(NodeKind::new(2))
+        };
+        let clip = Clip {
+            text: "copied",
+            pasted: Arc::clone(&pasted),
+        };
+        let node = lease.mount(Some(root), At::End, spec, clip).unwrap();
+        lease.body_mut::<Pad>(root).unwrap().kids.push([0.0, 0.0]);
+        lease.focus(Some(node));
+        node
+    };
+    w.frame();
+    // A lease's focus is taken before the next input.
+    w.send(&[]);
+    assert_eq!(w.phases.focused(), Some(clip));
+    assert_eq!(w.phases.take_clipboard(), None, "the control: none yet");
+    assert!(w.send(&[command(Command::Copy)]).is_empty(), "none went on");
+    assert_eq!(w.phases.take_clipboard().as_deref(), Some("copied"));
+    assert_eq!(w.phases.take_clipboard(), None, "taken once");
+    assert!(!w.phases.take_beep(), "the node handled the Copy");
+    {
+        let mut lease = w.phases.lease();
+        lease.write_clipboard("first");
+        lease.write_clipboard("last");
+    }
+    assert_eq!(w.phases.take_clipboard().as_deref(), Some("last"));
+
+    let empty = paste(&mut w, "");
+    assert!(w.send(&[empty]).is_empty(), "none went on");
+    assert!(w.phases.take_beep(), "the node asked for the beep");
+    let full = paste(&mut w, "pasted");
+    assert!(w.send(&[full]).is_empty());
+    assert!(
+        !w.phases.take_beep(),
+        "the control: no beep for a paste taken"
+    );
+    assert_eq!(*pasted.lock().unwrap(), ["pasted"]);
+    w.phases.lease().beep();
+    w.phases.lease().beep();
+    assert!(w.phases.take_beep(), "a lease's ask");
+    assert!(!w.phases.take_beep(), "two asks, one beep");
 }

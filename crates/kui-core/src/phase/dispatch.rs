@@ -202,7 +202,13 @@
 //! on to them. If that captor's handler takes the text away from the
 //! focus, the rest of the key route hears it as the command. A command no
 //! node handles owes the host one beep ([`Phases::take_beep`]), however
-//! many there were.
+//! many there were, as does a node's ask ([`Lease::beep`]): a field that
+//! owns a Copy with nothing selected handles it, so it goes no further,
+//! and beeps. A Paste carries the text the host read from the pasteboard
+//! before it sent it, and a Cut's or a Copy's text goes to the host
+//! through the lease ([`Lease::write_clipboard`], taken with
+//! [`Phases::take_clipboard`]): the pasteboard is the host's alone, so
+//! the thread that builds frames never waits on it.
 //!
 //! **Text input.** Text and editing commands from the host's text system
 //! ([`Input::Text`]) go to the focused node when it has
@@ -538,8 +544,12 @@ pub(super) struct InputState {
     pub(super) last_user_activity: Option<Instant>,
     /// Text inputs dropped at a focus that takes no text.
     text_dropped: u64,
-    /// A command no node handled since the last take: the window beeps.
+    /// A command no node handled, or a node asked for the beep, since the
+    /// last take: the window beeps.
     beep: bool,
+    /// A node put text on the clipboard since the last take, kept in
+    /// [`ImeState::clipboard`]: the take reads the box only when it is set.
+    copied: bool,
     /// The focused node when it takes text, as last seen: inline, since
     /// each delivered event compares it and each Place, Paint and Props
     /// pass loads it.
@@ -585,9 +595,39 @@ impl InputState {
             last_user_activity: None,
             text_dropped: 0,
             beep: false,
+            copied: false,
             ime_owner: None,
             ime: Box::new(ImeState::new()),
         }
+    }
+}
+
+/// The clipboard and the beep: what a node asks of the host that has no
+/// answer to wait for.
+impl Lease<'_> {
+    /// Put `text` on the clipboard, as the Edit menu's Cut and Copy do: the
+    /// host writes it to the pasteboard on its own thread, after this
+    /// dispatch or frame, so nothing here waits on the pasteboard. The last
+    /// write before the host takes it wins. It copies `text` (one
+    /// allocation, the clipboard's own, unless a write since the last take
+    /// left room).
+    pub fn write_clipboard(&mut self, text: &str) {
+        self.phases.input.copied = true;
+        match &mut self.phases.input.ime.clipboard {
+            Some(owed) => {
+                owed.clear();
+                owed.push_str(text);
+            }
+            owed @ None => *owed = Some(text.to_owned()),
+        }
+    }
+
+    /// Ask the host for the system beep: what the user asked cannot be
+    /// done (a Copy with nothing selected). Beeps asked, and commands no
+    /// node handled, between two of the host's takes sound once
+    /// ([`Phases::take_beep`]).
+    pub const fn beep(&mut self) {
+        self.phases.input.beep = true;
     }
 }
 
@@ -1059,11 +1099,25 @@ impl Phases {
         self.input.text_dropped
     }
 
-    /// Whether a menu's command reached no node that handled it since the
-    /// last take ([`Event::Command`]): the host then beeps, once however
-    /// many there were, as a Mac app does for a command nothing answers.
+    /// Whether a menu's command reached no node that handled it, or a
+    /// node asked for the beep ([`Lease::beep`]), since the last take
+    /// ([`Event::Command`]): the host then beeps, once however many there
+    /// were, as a Mac app does for a command nothing answers.
     pub const fn take_beep(&mut self) -> bool {
         std::mem::replace(&mut self.input.beep, false)
+    }
+
+    /// The text a node put on the clipboard since the last take
+    /// ([`Lease::write_clipboard`]), the last write winning: the host
+    /// writes it to the pasteboard on its own thread. Taken with its
+    /// allocation, which the next write makes again. With nothing written
+    /// it reads one flag, not the boxed text state.
+    pub fn take_clipboard(&mut self) -> Option<String> {
+        if std::mem::replace(&mut self.input.copied, false) {
+            self.input.ime.clipboard.take()
+        } else {
+            None
+        }
     }
 
     /// When the input needs a dispatch of its own: an armed long press's
@@ -1300,7 +1354,9 @@ impl Phases {
             Input::Key { .. } => self.key_input(input, arena, stamp, now),
             Input::Text { input, entry, .. } => self.text_input(input, entry, arena, stamp, now),
             Input::Modifiers { .. } => {}
-            Input::Command { command, .. } => self.command_input(command, stamp, now),
+            Input::Command { command, text, .. } => {
+                self.command_input(command, text.of(arena), stamp, now);
+            }
         }
     }
 
@@ -1368,8 +1424,8 @@ impl Phases {
     /// menu; a focus its handler takes is the keyboard's
     /// ([`Event::cause`]).
     #[inline(never)]
-    fn command_input(&mut self, command: Command, stamp: Stamp, now: Instant) {
-        let event = Event::Command(command);
+    fn command_input(&mut self, command: Command, text: &str, stamp: Stamp, now: Instant) {
+        let event = Event::Command { command, text };
         let by = match (command, self.text_owner()) {
             (Command::SelectAll, Some(owner)) => self.select_all(owner, &event, stamp, now),
             _ => self.key_route(&event, stamp, now),

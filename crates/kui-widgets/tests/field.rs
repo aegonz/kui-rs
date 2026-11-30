@@ -9,8 +9,8 @@ use std::time::Instant;
 
 use kui_core::cells::Local;
 use kui_core::input::{
-    Button as Pointer, Command, CursorIcon, Event, Handled, Input, Key, Modifiers, NamedKey,
-    Pending, Point, Stamp, Text as InputText,
+    Button as Pointer, Command, CommandId, CursorIcon, Event, Handled, Input, Key, Modifiers,
+    NamedKey, Pending, Point, Stamp, Text as InputText,
 };
 use kui_core::layout::{Cross, EdgeInsets, Flex, Size, SizedBox};
 use kui_core::node::{MountSpec, NodeFlags, NodeId, NodeKind, SegmentSpec};
@@ -24,12 +24,12 @@ use kui_records::{
     DashEntry, DeltaCapacity, DeltaFlags, FrameDelta, GlyphKeyBits, GlyphRec, LineRec, Paint,
     Paint32, PaletteEntry, QuadRec, RowKind, RowLocal, RowResolved, SlotRef, flags,
 };
-use kui_text::edit::Selection;
+use kui_text::edit::{Edit, Selection};
 use kui_text::{
     DeclaredStyles, FontLibrary, GlyphKey, GlyphRasterizer, RasterFaces, RasterImage, StyleId,
     TextOverflow, TextStyle,
 };
-use kui_types::Color;
+use kui_types::{Color, Utf16Range};
 use kui_widgets::feel::{Layout, Recipe};
 use kui_widgets::theme::{CHROME_TOKENS, Srgb};
 use kui_widgets::{
@@ -162,6 +162,16 @@ fn up(at: Point) -> Input {
 fn command(command: Command) -> Input {
     Input::Command {
         command,
+        text: InputText::EMPTY,
+        stamp: Stamp::at(Instant::now()),
+    }
+}
+
+/// A Paste of `text`, as the host sends one after it read the pasteboard.
+fn paste(pending: &mut Pending, text: &str) -> Input {
+    Input::Command {
+        command: Command::Paste,
+        text: pending.text(text),
         stamp: Stamp::at(Instant::now()),
     }
 }
@@ -951,7 +961,7 @@ fn enter_without_on_submit_and_non_editing_keys_bubble_to_ancestor() {
             self.inner.place(rd, cx);
         }
         fn event(&mut self, cx: &mut kui_core::phase::EventCx<'_>, event: &Event<'_>) -> Handled {
-            if let Event::Key { pressed: true, .. } | Event::Command(_) = *event
+            if let Event::Key { pressed: true, .. } | Event::Command { .. } = *event
                 && let Some(st) = self.st
             {
                 cx.update(st, |m, marks| m.bubbled_keys.edit(marks, |n| *n += 1));
@@ -1047,9 +1057,11 @@ fn assert_menu_select_all(
 
 /// A menu's Undo and Redo stop at the focused field, which has no history
 /// yet, so the root (a dashboard's, which would undo its layout) never
-/// hears them; Cut, Copy and Paste wait for the clipboard and bubble to
-/// the root, which counts them. With a root that takes no keys, nothing
-/// answers a Copy: one beep.
+/// hears them; so do Cut, Copy and Paste (semantics-2), which the field
+/// answers on the pasteboard even when it can do nothing: with no
+/// selection Cut and Copy beep and copy nothing, and so does a Paste with
+/// no text, and the root hears none of them. An app's command goes on to
+/// the root; with a root that takes no keys, nothing answers it: one beep.
 fn assert_menu_commands_at_the_field(
     phases: &mut Phases,
     pending: &mut Pending,
@@ -1062,24 +1074,138 @@ fn assert_menu_commands_at_the_field(
     };
     let undo_redo = [command(Command::Undo), command(Command::Redo)];
     send_inputs(phases, pending, delta, &undo_redo);
-    // The count is the check: the root answers every command, so no beep
-    // is owed here whatever the field does.
     assert_eq!(bubbled(phases), 6, "the field answered them");
-    let clipboard = [Command::Cut, Command::Copy, Command::Paste].map(command);
+    let empty = paste(pending, "");
+    let clipboard = [command(Command::Cut), command(Command::Copy), empty];
     send_inputs(phases, pending, delta, &clipboard);
-    assert_eq!(bubbled(phases), 9);
-    {
-        let lease = phases.lease();
-        assert_eq!(lease.state(st).unwrap().secondary.text(&lease), "hello");
-    }
-    assert!(!phases.take_beep(), "the root answered them");
+    assert_eq!(bubbled(phases), 6, "the field answered them too");
+    assert!(phases.take_beep(), "nothing selected, nothing to paste");
+    assert_eq!(phases.take_clipboard(), None, "nothing copied");
+    assert_eq!(secondary_text(phases, st), "hello");
+    send_inputs(
+        phases,
+        pending,
+        delta,
+        &[command(Command::App(CommandId(7)))],
+    );
+    assert_eq!(bubbled(phases), 7, "the control: an app's command bubbles");
+    assert!(!phases.take_beep(), "the root answered it");
     {
         let mut lease = phases.lease();
         let root = lease.root();
         lease.set_flags(root, NodeFlags::NONE).unwrap();
     }
-    send_inputs(phases, pending, delta, &[command(Command::Copy)]);
-    assert!(phases.take_beep());
+    send_inputs(
+        phases,
+        pending,
+        delta,
+        &[command(Command::App(CommandId(7)))],
+    );
+    assert!(phases.take_beep(), "nothing answered it");
+}
+
+/// The focused, enabled field answers Cut, Copy and Paste on the
+/// pasteboard: Copy puts the selection there; Cut puts it there and deletes
+/// it; Paste puts the host's text in place of the selection, its line
+/// breaks as spaces. Cut and Paste change the text (`on_change`), Copy does
+/// not. Cut and Copy with nothing selected, and a Paste with no text,
+/// beep and change nothing. A Paste commits a composition first, so the
+/// composed text stays and the paste goes after it. A disabled field
+/// passes them on, and here nothing answers them.
+#[test]
+fn the_field_cuts_copies_and_pastes() {
+    let (mut phases, st, _themes, _style, f1, _f2) = setup_form(1.0);
+    let mut pending = Pending::new();
+    let mut delta = FrameDelta::with_capacity(CAP);
+    let (p, d) = (&mut pending, &mut delta);
+    let center = center_of(&phases, f1);
+    send_inputs(&mut phases, p, d, &click(center));
+    assert_eq!(phases.focused(), Some(f1));
+    type_str(&mut phases, p, d, "abc");
+    let changes = |phases: &mut Phases| {
+        let lease = phases.lease();
+        *lease.state(st).unwrap().changes_a.get(&lease)
+    };
+    let typed = changes(&mut phases);
+    let (copy, cut, all) = (
+        command(Command::Copy),
+        command(Command::Cut),
+        command(Command::SelectAll),
+    );
+    send_inputs(&mut phases, p, d, &[copy]);
+    assert!(phases.take_beep(), "a caret: nothing to copy");
+    assert_eq!(phases.take_clipboard(), None);
+    send_inputs(&mut phases, p, d, &[all, copy]);
+    assert_eq!(phases.take_clipboard().as_deref(), Some("abc"));
+    assert!(!phases.take_beep());
+    assert_eq!(
+        (primary_text(&mut phases, st), changes(&mut phases)),
+        ("abc".to_owned(), typed),
+        "a copy changes nothing"
+    );
+    send_inputs(&mut phases, p, d, &[cut]);
+    assert_eq!(phases.take_clipboard().as_deref(), Some("abc"));
+    assert_eq!(
+        (primary_text(&mut phases, st), changes(&mut phases)),
+        (String::new(), typed + 1),
+        "a cut deletes it"
+    );
+    let lines = paste(p, "x\ny\r\nz");
+    send_inputs(&mut phases, p, d, &[lines]);
+    assert_eq!(
+        primary_text(&mut phases, st),
+        "x y z",
+        "line breaks as spaces"
+    );
+    assert_eq!(primary_sel(&mut phases, st), Selection::caret(5));
+    assert_eq!(changes(&mut phases), typed + 2);
+    let empty = paste(p, "");
+    send_inputs(&mut phases, p, d, &[empty]);
+    assert!(phases.take_beep(), "nothing to paste");
+    assert_eq!(
+        (primary_text(&mut phases, st), changes(&mut phases)),
+        ("x y z".to_owned(), typed + 2)
+    );
+    let over = paste(p, "q");
+    send_inputs(&mut phases, p, d, &[all, over]);
+    assert_eq!(
+        primary_text(&mut phases, st),
+        "q",
+        "in place of the selection"
+    );
+    assert!(!phases.take_beep() && phases.take_clipboard().is_none());
+    // An input method's composition, as a field with text input holds one.
+    phases.lease().update(st, |m, marks| {
+        m.primary.edit(marks, |v| {
+            v.apply(Edit::SetMarked {
+                text: "ka",
+                selected: Utf16Range::empty(2),
+                clauses: &[],
+                replace: None,
+            })
+        })
+    });
+    let after = paste(p, "X");
+    send_inputs(&mut phases, p, d, &[after]);
+    assert_eq!(
+        primary_text(&mut phases, st),
+        "qkaX",
+        "the composition stays, as typed"
+    );
+    {
+        let lease = phases.lease();
+        let value = lease.state(st).unwrap().primary.get(&lease);
+        assert_eq!(value.buffer().marked(), None, "committed");
+    }
+    phases
+        .lease()
+        .update(st, |m, marks| m.enabled_a.set(marks, false));
+    step_frame(&mut phases, d, false);
+    let late = paste(p, "Z");
+    send_inputs(&mut phases, p, d, &[all, cut, late]);
+    assert_eq!(primary_text(&mut phases, st), "qkaX", "disabled: unchanged");
+    assert_eq!(phases.take_clipboard(), None, "nothing copied");
+    assert!(phases.take_beep(), "passed on, and nothing answered");
 }
 
 fn assert_pointer_clicks_and_drag_at_scale(scale: f32) {

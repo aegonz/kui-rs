@@ -92,6 +92,11 @@ pub(in crate::phase) struct ImeState {
     origin: Point,
     /// The asks made.
     asks: u64,
+    /// The text a node put on the clipboard since the host's last take
+    /// ([`super::super::Lease::write_clipboard`]), the last write winning.
+    /// Here, boxed, since only a Cut or a Copy writes it; the flag that it
+    /// is owed is inline.
+    pub(super) clipboard: Option<String>,
 }
 
 impl ImeState {
@@ -108,6 +113,7 @@ impl ImeState {
             offsets: 0,
             origin: Point::ZERO,
             asks: 0,
+            clipboard: None,
         }
     }
 

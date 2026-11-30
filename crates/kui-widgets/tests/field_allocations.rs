@@ -11,6 +11,9 @@
 //!   text, typing/Backspace into pre-reserved `FieldState::with_capacity` on
 //!   already-shaped strings, warm viewport resize, and warm scheme/palette/feel
 //!   switches;
+//! - a menu Paste into the focused field `0` (its text comes in the pending
+//!   arena), and a Cut or a Copy `1`, the clipboard's copy of its text, with
+//!   a planted allocation in a Paste's count as its control;
 //! - typing a brand-new unseen string reports its allocation count and adds
 //!   `0` allocations beyond a twin bare `TextEngine::shape` miss on the same
 //!   string, with `Pending::growths() == 0`, `over_reserve == 0`, and
@@ -422,6 +425,7 @@ fn warm_field_caret_selection_scroll_focus_and_cached_typing_allocate_nothing() 
             [Command::SelectAll, Command::Undo]
                 .map(|command| Input::Command {
                     command,
+                    text: InputText::EMPTY,
                     stamp: Stamp::at(Instant::now()),
                 })
                 .to_vec(),
@@ -579,4 +583,144 @@ fn assert_switches_and_unseen_string(rig: &mut Rig) {
             expected_unseen.as_str()
         );
     }
+}
+
+/// A menu `command` for the focused field, with `text` (a Paste's) kept in
+/// the pending arena, as the window's translation keeps it.
+fn menu(rig: &mut Rig, command: Command, text: &str) -> Input {
+    Input::Command {
+        command,
+        text: rig.pending.text(text),
+        stamp: Stamp::at(Instant::now()),
+    }
+}
+
+#[test]
+fn a_fields_cut_and_copy_allocate_only_their_text_and_a_paste_nothing() {
+    const PASTED: &str = "Order-0123456789";
+    let mut rig = Rig::new();
+    rig.frame(true);
+    let fields = nodes_of::<TextFieldBody<Lens<FormAllocState, FieldState>>>(&rig.phases);
+    let b_a = bounds_of(&rig.phases, fields[0]);
+    let b_b = bounds_of(&rig.phases, fields[1]);
+    let left_a = Point::new(b_a[0] + 18.0, 0.5 * (b_a[1] + b_a[3]));
+    let right_a = Point::new(b_a[2] - 12.0, 0.5 * (b_a[1] + b_a[3]));
+    let mid_b = Point::new(0.5 * (b_b[0] + b_b[2]), 0.5 * (b_b[1] + b_b[3]));
+    rig.warm_up(left_a, right_a, mid_b, Point::new(300.0, 170.0));
+
+    // Select All, Cut; Paste; Select All, Copy: each count with its own
+    // frame, and the host's take of the clipboard outside it, as the main
+    // thread's is.
+    let round = |rig: &mut Rig, plant: bool| {
+        let (cut, ()) = allocations(|| {
+            let inputs = [
+                menu(rig, Command::SelectAll, ""),
+                menu(rig, Command::Cut, ""),
+            ];
+            rig.send(&inputs);
+        });
+        assert_eq!(rig.phases.take_clipboard().as_deref(), Some(PASTED));
+        let (paste, ()) = allocations(|| {
+            let paste = menu(rig, Command::Paste, PASTED);
+            rig.send(&[paste]);
+            if plant {
+                drop(std::hint::black_box(Box::new(7_u64)));
+            }
+        });
+        let (copy, ()) = allocations(|| {
+            let inputs = [
+                menu(rig, Command::SelectAll, ""),
+                menu(rig, Command::Copy, ""),
+            ];
+            rig.send(&inputs);
+        });
+        assert_eq!(rig.phases.take_clipboard().as_deref(), Some(PASTED));
+        [cut, paste, copy]
+    };
+    let inputs = [
+        menu(&mut rig, Command::SelectAll, ""),
+        menu(&mut rig, Command::Paste, PASTED),
+    ];
+    rig.send(&inputs);
+    for _ in 0..4 {
+        round(&mut rig, false);
+    }
+    assert_eq!(round(&mut rig, true), [1, 1, 1], "the planted control");
+    for _ in 0..16 {
+        assert_eq!(round(&mut rig, false), [1, 0, 1], "cut, paste, copy");
+    }
+    assert_eq!(rig.pending.growths(), 0);
+    assert!(!rig.phases.take_beep(), "nothing refused");
+    let lease = rig.phases.lease();
+    assert_eq!(lease.state(rig.st).unwrap().a.text(&lease), PASTED);
+}
+
+/// The design's measure of a Paste on the thread that builds frames (open
+/// question 11): the longest of 100 steps that each select all and paste
+/// 10 kB into the focused field, the dispatch and the frame after it
+/// timed apart, each text new, so each is shaped fresh; 100 steps of a
+/// 16-byte paste are the control. The pasteboard is read on the main thread before
+/// this, so nothing here waits on it. A measurement, run by hand:
+/// `cargo test -p kui-widgets --test field_allocations -- --ignored
+/// --nocapture`.
+#[test]
+#[ignore = "a measurement, run by hand with --ignored --nocapture"]
+fn a_10_kb_pastes_longest_step() {
+    let mut rig = Rig::new();
+    rig.frame(true);
+    let fields = nodes_of::<TextFieldBody<Lens<FormAllocState, FieldState>>>(&rig.phases);
+    let b_a = bounds_of(&rig.phases, fields[0]);
+    let b_b = bounds_of(&rig.phases, fields[1]);
+    let left_a = Point::new(b_a[0] + 18.0, 0.5 * (b_a[1] + b_a[3]));
+    let right_a = Point::new(b_a[2] - 12.0, 0.5 * (b_a[1] + b_a[3]));
+    let mid_b = Point::new(0.5 * (b_b[0] + b_b[2]), 0.5 * (b_b[1] + b_b[3]));
+    rig.warm_up(left_a, right_a, mid_b, Point::new(300.0, 170.0));
+    let mut report = |name: &str, bytes: usize| {
+        let texts: Vec<String> = (0..100)
+            .map(|i| {
+                let mut text = format!("{i:03} ");
+                while text.len() < bytes {
+                    text.push_str("Order-0123456789 ");
+                }
+                text.truncate(bytes);
+                text
+            })
+            .collect();
+        let (mut dispatches, mut frames) = (Vec::new(), Vec::new());
+        let shapes = rig.phases.text().unwrap().shape_invocations();
+        for text in &texts {
+            let start = Instant::now();
+            let inputs = [
+                menu(&mut rig, Command::SelectAll, ""),
+                menu(&mut rig, Command::Paste, text),
+            ];
+            for input in inputs {
+                rig.pending.push(input);
+            }
+            rig.phases.dispatch(&mut rig.pending, Instant::now());
+            let dispatched = Instant::now();
+            rig.frame(false);
+            dispatches.push((dispatched - start).as_secs_f64() * 1e6);
+            frames.push(dispatched.elapsed().as_secs_f64() * 1e6);
+        }
+        for (part, mut steps) in [("dispatch", dispatches), ("frame", frames)] {
+            let first = steps[0];
+            steps.sort_by(f64::total_cmp);
+            println!(
+                "{name} ({bytes} B pastes), 100 steps' {part}: first {first:.0} us, \
+                 median {:.0} us, p90 {:.0} us, longest {:.0} us",
+                steps[50], steps[90], steps[99],
+            );
+        }
+        println!(
+            "{name}: shapes {}, pending arena growths {}",
+            rig.phases.text().unwrap().shape_invocations() - shapes,
+            rig.pending.growths()
+        );
+        let lease = rig.phases.lease();
+        let pasted = lease.state(rig.st).unwrap().a.text(&lease).len();
+        assert_eq!(pasted, bytes, "the last paste is the field's text");
+    };
+    report("control", 16);
+    report("10 kB", 10 << 10);
 }
