@@ -1760,6 +1760,7 @@ mod tests {
                 ..
             }) => format!("release {key:?}"),
             HostEvent::Input(InputEvent::MouseMoved { x, .. }) => format!("move {x}"),
+            HostEvent::Input(InputEvent::Command { command, .. }) => format!("command {command:?}"),
             HostEvent::Occluded { occluded } => format!("occluded {occluded}"),
             _ => "other".to_owned(),
         }
@@ -1817,6 +1818,106 @@ mod tests {
             typed: None,
             timestamp: now(),
         })
+    }
+
+    /// A menu's command from the text view.
+    fn command(command: Command) -> HostEvent {
+        HostEvent::Input(InputEvent::Command {
+            command,
+            timestamp: now(),
+        })
+    }
+
+    /// A menu's command is kept as a key is: one the full channel refuses
+    /// waits for room, one sent while events wait queues behind them even
+    /// when the channel has room by then, so "type, paste, type" arrives in
+    /// that order, and past the outbox's cap a command still waits where a
+    /// pointer move is dropped.
+    #[test]
+    fn a_command_is_never_dropped_and_never_overtakes() {
+        let (events, mut rx, room) = full_channel();
+        let outbox = Outbox::new(events);
+        assert!(outbox.send(text(1)), "a refused text input waits");
+        rx.try_recv().expect("a filler");
+        assert!(outbox.send(command(Command::Paste)), "queued, not sent");
+        outbox.send(text(2));
+        assert_eq!(
+            received(&outbox, &mut rx, room - 1),
+            ["text 1", "command Paste", "text 2"]
+        );
+        let (events, _rx, _) = full_channel();
+        let outbox = Outbox::new(events);
+        for _ in 0..OUTBOX_MAX {
+            assert!(outbox.send(HostEvent::Occluded { occluded: true }));
+        }
+        assert!(!outbox.send(pointer_move(1.0)), "the control: dropped");
+        assert!(outbox.send(command(Command::Copy)), "past the cap, kept");
+        let last = outbox.waiting.borrow().back().map(kind);
+        assert_eq!(last.as_deref(), Some("command Copy"));
+    }
+
+    /// The view's command goes down the channel as it is, in order, and
+    /// takes no number: the next text input is still the first. With no
+    /// key-down current it is stamped at its receipt. A warm send allocates
+    /// nothing, stamped either way.
+    #[cfg(feature = "testing")]
+    #[test]
+    fn a_view_command_takes_no_number_and_allocates_nothing() {
+        use kui_counters::alloc::Snapshot;
+        let (events, mut rx) = create_window_channel(WakeSlot::new() as Arc<dyn QueueWaker>);
+        let (calls, _) = HostCallCell::counting(HostWindowId::next());
+        let host = MainText {
+            window: Weak::new(),
+            calls,
+            outbox: Rc::new(Outbox::new(events)),
+            clock: Rc::new(RefCell::new(EventClock::new())),
+            numbers: Rc::new(TextNumbers::default()),
+        };
+        let before = Instant::now();
+        host.command(Command::Copy, false);
+        host.command(Command::App(kui_types::CommandId(4)), true);
+        let got: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        let [
+            HostEvent::Input(InputEvent::Command {
+                command: Command::Copy,
+                timestamp: first,
+            }),
+            HostEvent::Input(InputEvent::Command {
+                command: Command::App(kui_types::CommandId(4)),
+                timestamp: second,
+            }),
+        ] = got.as_slice()
+        else {
+            panic!(
+                "the two commands, in order: {:?}",
+                got.iter().map(kind).collect::<Vec<_>>()
+            );
+        };
+        assert!(first.received >= before && second.received >= first.received);
+        assert_eq!(first.instant, first.received, "no key-down: its receipt");
+        assert_eq!(
+            host.numbers.next(false),
+            TextEntry {
+                seq: 1,
+                comp_start: 1
+            },
+            "no number taken"
+        );
+        let planted = Snapshot::now();
+        drop(std::hint::black_box(Box::new(0_u64)));
+        assert_eq!(
+            Snapshot::now().since(planted).allocs(),
+            1,
+            "the counter counts"
+        );
+        let before = Snapshot::now();
+        for _ in 0..64 {
+            host.command(Command::Paste, false);
+            host.command(Command::Undo, true);
+            while rx.try_recv().is_ok() {}
+        }
+        let made = Snapshot::now().since(before).allocs();
+        assert_eq!(made, 0, "a warm command send allocated {made} times");
     }
 
     /// A key-up the full channel refuses waits for room and arrives, so no

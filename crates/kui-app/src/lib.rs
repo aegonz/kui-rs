@@ -31,6 +31,11 @@
 //! kui-core and kui-host name no part of this crate
 //! (kui-core's `tests/dependency_gate.rs`).
 
+// The lib tests' allocation checks count each thread's allocations.
+#[cfg(all(test, feature = "testing"))]
+#[global_allocator]
+static TEST_ALLOCATOR: kui_counters::alloc::Counting = kui_counters::alloc::Counting::untagged();
+
 mod drawing;
 mod glyphs;
 mod runner;

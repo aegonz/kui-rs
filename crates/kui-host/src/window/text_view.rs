@@ -222,8 +222,8 @@ use objc2_06::{
     AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel,
 };
 use objc2_app_kit_03::{
-    NSApplication, NSAutoresizingMaskOptions, NSBeep, NSEvent, NSEventModifierFlags, NSEventType,
-    NSFont, NSFontAttributeName, NSMenuItem, NSMenuItemValidation, NSResponder, NSTextContent,
+    NSApplication, NSAutoresizingMaskOptions, NSEvent, NSEventModifierFlags, NSEventType, NSFont,
+    NSFontAttributeName, NSMenuItem, NSMenuItemValidation, NSResponder, NSTextContent,
     NSTextContentType, NSTextContentTypePassword, NSTextCursorAccessoryPlacement,
     NSTextInputClient, NSTextInputContext, NSView, NSWindow,
 };
@@ -452,22 +452,10 @@ impl KeySet {
         held
     }
 
-    /// The menu took a key-down of `code`, with `self` the stopped keys and
-    /// `taken` the keys whose press the menu took: a first press becomes
-    /// the menu's, so its key-up is dropped and its repeats too; a repeat
-    /// leaves the press with the side that took it (winit's keeps its
-    /// release).
-    pub const fn menu_took(&mut self, taken: &mut Self, code: u16, repeat: bool) {
-        if !repeat {
-            self.insert(code);
-            taken.insert(code);
-        }
-    }
-
     /// A key-down of `code` reached `keyDown:`, with `self` the keys whose
-    /// press the menu took: whether it is dropped, as a repeat of one of
-    /// them. A fresh press of the key is no longer the menu's, whatever
-    /// route it then takes.
+    /// press the menu took ([`TextViewIvars::menu_taken`]): whether it is
+    /// dropped, as a repeat of one of them. A fresh press of the key is no
+    /// longer the menu's, whatever route it then takes.
     pub const fn menu_drops(&mut self, code: u16, repeat: bool) -> bool {
         if repeat {
             self.contains(code)
@@ -1826,8 +1814,11 @@ trait MenuView: ModeView {
     /// Offer a key-down of `code` to the menu, which `menu` asks
     /// ([`menu_actions::offers`]); whether the menu took it. `command`:
     /// Command is held; `window_key`: the view's window is key. The offer
-    /// ends on every way out of `menu`. A key-down the menu took is the
-    /// menu's ([`KeySet::menu_took`]).
+    /// ends on every way out of `menu`. A first press the menu took is the
+    /// menu's: its key-up is dropped (`stopped`), and so are its repeats
+    /// (`menu_taken`, [`Self::menu_repeat`]). A repeat it took leaves the
+    /// press with the side that took its first key-down, so a press winit
+    /// reported keeps its release.
     fn offer(
         &self,
         code: u16,
@@ -1843,11 +1834,12 @@ trait MenuView: ModeView {
             let _offer = Offering::start(self.offering());
             menu()
         };
-        if taken {
-            let (mut stopped, mut menu_taken) = (self.stopped().get(), self.menu_taken().get());
-            stopped.menu_took(&mut menu_taken, code, repeat);
-            self.stopped().set(stopped);
-            self.menu_taken().set(menu_taken);
+        if taken && !repeat {
+            for keys in [self.stopped(), self.menu_taken()] {
+                let mut held = keys.get();
+                held.insert(code);
+                keys.set(held);
+            }
         }
         taken
     }
@@ -1914,7 +1906,7 @@ impl MenuView for TextView {
     }
 
     fn beep(&self) {
-        NSBeep();
+        crate::app::host_calls::system_beep();
     }
 }
 
@@ -2603,6 +2595,11 @@ mod tests {
         Roman(bool),
         Activate,
         Invalidate,
+        /// A menu command sent down the channel, and whether a key-down
+        /// stamped it.
+        Command(Command, bool),
+        /// The system beep.
+        Beep,
     }
 
     /// What a run-loop turn inside the fake's next AppKit call does.
@@ -2641,6 +2638,17 @@ mod tests {
         told: RefCell<Vec<(TextInputEvent, TextFrom)>>,
         /// Runs once, inside the AppKit call after this many more.
         turn: Cell<Option<(u8, Turn)>>,
+        // The menu's side ([`MenuView`]).
+        offering: Cell<bool>,
+        stopped: Cell<KeySet>,
+        menu_taken: Cell<KeySet>,
+        /// The input context has an event.
+        handling: Cell<bool>,
+        /// What the slot holds: the next `latest` takes it, outside the
+        /// input context's event.
+        pending: Cell<Option<ImeSnapshot>>,
+        /// The key-down AppKit is dispatching: whether it repeats.
+        current: Cell<Option<bool>>,
     }
 
     impl FakeView {
@@ -2661,6 +2669,12 @@ mod tests {
                 undue: RefCell::new(Vec::new()),
                 told: RefCell::new(Vec::new()),
                 turn: Cell::new(None),
+                offering: Cell::new(false),
+                stopped: Cell::new(KeySet::default()),
+                menu_taken: Cell::new(KeySet::default()),
+                handling: Cell::new(false),
+                pending: Cell::new(None),
+                current: Cell::new(None),
             }
         }
 
@@ -2767,6 +2781,53 @@ mod tests {
 
         fn invalidate_rects(&self) {
             self.call(Call::Invalidate);
+        }
+    }
+
+    impl MenuView for FakeView {
+        fn offering(&self) -> &Cell<bool> {
+            &self.offering
+        }
+
+        fn stopped(&self) -> &Cell<KeySet> {
+            &self.stopped
+        }
+
+        fn menu_taken(&self) -> &Cell<KeySet> {
+            &self.menu_taken
+        }
+
+        fn handling(&self) -> bool {
+            self.handling.get()
+        }
+
+        /// `TextView::sync`'s: nothing while the input context has an
+        /// event; else the slot's snapshot, then a shut.
+        fn latest(&self) {
+            if self.handling.get() {
+                return;
+            }
+            if let Some(snapshot) = self.pending.take() {
+                self.take_snapshot(&snapshot);
+            }
+            if self.shut.get() {
+                self.apply_mode(ImeMode::Disabled, false);
+            }
+        }
+
+        fn current_key(&self) -> Option<bool> {
+            self.current.get()
+        }
+
+        fn command(&self, command: Command, key: bool) {
+            // A channel send: no turn runs inside it.
+            self.calls
+                .borrow_mut()
+                .push((Call::Command(command, key), self.in_force()));
+        }
+
+        fn beep(&self) {
+            self.calls.borrow_mut().push((Call::Beep, self.in_force()));
         }
     }
 
@@ -3186,5 +3247,380 @@ mod tests {
         );
         assert_eq!(shape(&TextInputEvent::Unmark), ("unmark", 0));
         assert_eq!(shape(&cancelled()), ("mark", 0));
+    }
+
+    /// Every action the view answers for the menu bar.
+    const MENU_ACTIONS: [MenuAction; 10] = [
+        MenuAction::Undo,
+        MenuAction::Redo,
+        MenuAction::Cut,
+        MenuAction::Copy,
+        MenuAction::Paste,
+        MenuAction::SelectAll,
+        MenuAction::App,
+        MenuAction::Minimize,
+        MenuAction::Close,
+        MenuAction::FullScreen,
+    ];
+
+    /// A view in a key window whose first responder it is, in `mode`, its
+    /// snapshot taken and the calls that made cleared.
+    fn menu_view(mode: ImeMode) -> FakeView {
+        let view = FakeView::new(true, |_| true);
+        view.take_snapshot(&snapshot(mode, 0));
+        view.take_calls();
+        view
+    }
+
+    /// The commit's and the menu's calls since the last look: the marked
+    /// text discarded, a tell, a command and a beep, in order.
+    fn menu_calls(view: &FakeView) -> Vec<Call> {
+        view.take_calls()
+            .into_iter()
+            .map(|(call, _)| call)
+            .filter(|call| {
+                matches!(
+                    call,
+                    Call::Discard | Call::Tell | Call::Command(..) | Call::Beep
+                )
+            })
+            .collect()
+    }
+
+    /// The commit's unmark: it continues the composition it ends.
+    fn commit() -> (TextInputEvent, TextFrom) {
+        (
+            TextInputEvent::Unmark,
+            TextFrom {
+                key: None,
+                continues: true,
+            },
+        )
+    }
+
+    /// A field's snapshot in `Text` with its one unit selected.
+    fn selecting() -> ImeSnapshot {
+        let mut selected = snapshot(ImeMode::Text, 0);
+        if let Some(text) = &mut selected.text {
+            text.utf16_len = 1;
+            text.selected = Utf16Range::new(0, 1);
+        }
+        selected
+    }
+
+    /// Cut, Paste and Select All commit a composition before their
+    /// command, in this order: the input context's marked text discarded,
+    /// an unmark that continues the composition, then the command; the
+    /// view holds no marked text after. Undo, Redo, Copy and an app's item
+    /// send their command and leave the composition alone.
+    #[test]
+    fn an_editing_command_commits_the_composition_before_it() {
+        use Call::{Command as Sent, Discard, Tell};
+        for (action, command) in [
+            (MenuAction::Cut, Command::Cut),
+            (MenuAction::Paste, Command::Paste),
+            (MenuAction::SelectAll, Command::SelectAll),
+        ] {
+            let view = menu_view(ImeMode::Text);
+            composing(&view);
+            let act = view.act(action, None, false);
+            assert_eq!(
+                act,
+                Act::Send {
+                    command,
+                    commit: true
+                },
+                "{action:?}"
+            );
+            assert_eq!(
+                menu_calls(&view),
+                [Discard, Tell, Sent(command, false)],
+                "{action:?}"
+            );
+            assert_eq!(*view.told.borrow(), [commit()], "{action:?}");
+            assert_eq!(view.marked.get(), 0, "{action:?}");
+        }
+        for (action, command) in [
+            (MenuAction::Undo, Command::Undo),
+            (MenuAction::Redo, Command::Redo),
+            (MenuAction::Copy, Command::Copy),
+            (MenuAction::App, Command::App(CommandId(3))),
+        ] {
+            let view = menu_view(ImeMode::Text);
+            composing(&view);
+            view.act(action, Some(CommandId(3)), false);
+            assert_eq!(menu_calls(&view), [Sent(command, false)], "{action:?}");
+            assert!(view.told.borrow().is_empty(), "{action:?}");
+            assert_eq!(view.marked.get(), 1, "{action:?}: still composing");
+        }
+        // The control: with nothing marked, nothing is committed.
+        let view = menu_view(ImeMode::Text);
+        view.act(MenuAction::Paste, None, false);
+        assert_eq!(menu_calls(&view), [Sent(Command::Paste, false)]);
+    }
+
+    /// While the input context has an event the view never calls into it
+    /// and takes no snapshot: an editing command goes alone, and the UI
+    /// thread ends the composition as the command reaches the field.
+    #[test]
+    fn inside_the_input_contexts_event_a_command_goes_alone() {
+        let view = menu_view(ImeMode::Text);
+        composing(&view);
+        view.handling.set(true);
+        view.pending.set(Some(snapshot(ImeMode::Password, 0)));
+        view.act(MenuAction::Paste, None, false);
+        assert_eq!(menu_calls(&view), [Call::Command(Command::Paste, false)]);
+        assert!(view.told.borrow().is_empty());
+        assert_eq!(view.marked.get(), 1);
+        assert!(view.pending.take().is_some(), "no snapshot taken");
+    }
+
+    /// An action takes the latest snapshot before it reads the state: Copy
+    /// in a field that has turned secure beeps and sends nothing; Paste in
+    /// a field the focus has left commits nothing (the mode change ended
+    /// the composition).
+    #[test]
+    fn an_action_reads_the_state_after_the_latest_snapshot() {
+        let view = menu_view(ImeMode::Text);
+        view.act(MenuAction::Copy, None, false);
+        assert_eq!(
+            menu_calls(&view),
+            [Call::Command(Command::Copy, false)],
+            "the control"
+        );
+        view.pending.set(Some(snapshot(ImeMode::Password, 0)));
+        assert_eq!(view.act(MenuAction::Copy, None, false), Act::Refuse);
+        assert_eq!(menu_calls(&view), [Call::Beep]);
+        let view = menu_view(ImeMode::Text);
+        composing(&view);
+        view.pending.set(Some(snapshot(ImeMode::Disabled, 0)));
+        view.act(MenuAction::Paste, None, false);
+        assert!(
+            !menu_calls(&view).contains(&Call::Tell),
+            "no commit: the mode change ended the composition"
+        );
+        assert!(view.told.borrow().is_empty());
+    }
+
+    /// In a password field Cut and Copy send nothing and beep once per
+    /// press: a repeat of the chord is silent and a menu click beeps. The
+    /// composition is left alone, and Paste goes on after the commit,
+    /// stamped by the key that raised it.
+    #[test]
+    fn a_password_field_beeps_for_cut_and_copy_once_per_press() {
+        use Call::{Beep, Command as Sent, Discard, Tell};
+        let view = menu_view(ImeMode::Password);
+        composing(&view);
+        for action in [MenuAction::Cut, MenuAction::Copy] {
+            for (current, beeps) in [(Some(false), true), (Some(true), false), (None, true)] {
+                view.current.set(current);
+                assert_eq!(view.act(action, None, false), Act::Refuse);
+                let calls: &[Call] = if beeps { &[Beep] } else { &[] };
+                assert_eq!(menu_calls(&view), calls, "{action:?} {current:?}");
+            }
+        }
+        assert_eq!(view.marked.get(), 1, "left alone");
+        view.current.set(Some(false));
+        view.act(MenuAction::Paste, None, false);
+        assert_eq!(
+            menu_calls(&view),
+            [Discard, Tell, Sent(Command::Paste, true)]
+        );
+    }
+
+    /// A shut view sends nothing, beeps for nothing and enables none of its
+    /// items, offered or not; an app's action from no item of the bar does
+    /// nothing; a window's action goes on when the window can do it and
+    /// beeps when it cannot.
+    #[test]
+    fn a_shut_view_no_item_and_a_window_that_cannot() {
+        let view = menu_view(ImeMode::Text);
+        composing(&view);
+        view.shut.set(true);
+        for action in MENU_ACTIONS {
+            assert_eq!(view.act(action, Some(CommandId(1)), true), Act::Nothing);
+            assert!(!view.validate(action, false, true), "{action:?}");
+            view.offering.set(true);
+            assert!(!view.validate(action, false, true), "{action:?} offered");
+        }
+        let calls = menu_calls(&view);
+        assert!(
+            !calls
+                .iter()
+                .any(|call| matches!(call, Call::Command(..) | Call::Beep)),
+            "{calls:?}"
+        );
+        let view = menu_view(ImeMode::Text);
+        assert_eq!(view.act(MenuAction::App, None, false), Act::Nothing);
+        assert!(menu_calls(&view).is_empty(), "no item of the bar");
+        for action in [
+            MenuAction::Minimize,
+            MenuAction::Close,
+            MenuAction::FullScreen,
+        ] {
+            assert_eq!(view.act(action, None, true), Act::Window, "{action:?}");
+            assert!(menu_calls(&view).is_empty(), "{action:?}");
+            assert_eq!(view.act(action, None, false), Act::Refuse, "{action:?}");
+            assert_eq!(menu_calls(&view), [Call::Beep], "{action:?}");
+        }
+    }
+
+    /// Validation reads the mode and the selection the view holds and
+    /// takes no snapshot. In a field Cut and Copy follow the selection,
+    /// and an app's item whose chord a field types is greyed; in a password
+    /// field Cut and Copy are greyed; with no text focus both are enabled;
+    /// the window's items take the window's answer.
+    #[test]
+    fn validation_reads_what_the_view_holds_and_takes_no_snapshot() {
+        use MenuAction::{App, Copy, Cut, Minimize, Paste};
+        let view = menu_view(ImeMode::Text);
+        assert!(!view.validate(Copy, false, false), "nothing selected");
+        view.take_snapshot(&selecting());
+        assert!(view.validate(Cut, false, false) && view.validate(Copy, false, false));
+        view.pending.set(Some(snapshot(ImeMode::Password, 0)));
+        assert!(view.validate(Copy, false, false), "by the mode it holds");
+        assert!(view.pending.take().is_some(), "no snapshot taken");
+        assert!(
+            !view.validate(App, true, false),
+            "Command-Delete in a field"
+        );
+        assert!(view.validate(App, false, false), "the control");
+        let view = menu_view(ImeMode::Password);
+        view.take_snapshot(&{
+            let mut secure = selecting();
+            if let Some(text) = &mut secure.text {
+                text.secure = true;
+            }
+            secure
+        });
+        assert!(!view.validate(Copy, false, false), "a password, selected");
+        assert!(view.validate(Paste, false, false));
+        assert!(!view.validate(App, true, false));
+        let view = menu_view(ImeMode::Disabled);
+        assert!(view.validate(Copy, false, false), "a list copies");
+        assert!(view.validate(App, true, false), "no field: Command-Delete");
+        assert!(!view.validate(Minimize, false, false));
+        assert!(view.validate(Minimize, false, true), "the window's answer");
+    }
+
+    /// The view offers a chord to the menu only with Command held, in its
+    /// key window, one offer at a time, while not shut. Inside the offer an
+    /// item whose action checks again as it runs is enabled (a password's
+    /// Copy); the action ends the offer before it runs; the offer ends on
+    /// every way out of the menu's call, a panic included. A first press
+    /// the menu took has its key-up dropped and its repeats too, until a
+    /// fresh press of the key; a repeat the menu took leaves the press with
+    /// winit, and a chord the menu declined stays winit's.
+    #[test]
+    fn an_offer_validates_as_one_and_stops_what_the_menu_took() {
+        const C: u16 = 8;
+        const V: u16 = 9;
+        let view = menu_view(ImeMode::Password);
+        assert!(
+            !view.validate(MenuAction::Copy, false, false),
+            "greyed outside an offer"
+        );
+        let taken = view.offer(C, false, true, true, || {
+            assert!(view.offering.get(), "offering");
+            assert!(view.validate(MenuAction::Copy, false, false), "yes inside");
+            let nested = view.offer(C, false, true, true, || -> bool {
+                panic!("no offer inside an offer")
+            });
+            assert!(!nested);
+            view.current.set(Some(false));
+            assert_eq!(view.act(MenuAction::Copy, None, false), Act::Refuse);
+            assert!(!view.offering.get(), "the action ended the offer");
+            true
+        });
+        assert!(taken);
+        assert!(!view.offering.get(), "over");
+        assert_eq!(menu_calls(&view), [Call::Beep]);
+        assert!(view.stopped.get().contains(C), "its key-up is dropped");
+        assert!(view.menu_repeat(C, true), "a repeat is dropped");
+        assert!(view.menu_repeat(C, true), "and the next");
+        assert!(!view.menu_repeat(C, false), "a fresh press is not");
+        assert!(!view.menu_repeat(C, true), "nor its repeats");
+        // A repeat the menu took: winit reported the press, and keeps its
+        // release; a declined chord is winit's too.
+        assert!(view.offer(V, true, true, true, || true));
+        assert!(!view.stopped.get().contains(V) && !view.menu_taken.get().contains(V));
+        assert!(!view.offer(V, false, true, true, || false));
+        assert!(!view.stopped.get().contains(V) && !view.menu_taken.get().contains(V));
+        // Not offered: no Command, a window that is not key, a shut view.
+        let asked = Cell::new(0);
+        let menu = || {
+            asked.set(asked.get() + 1);
+            true
+        };
+        assert!(!view.offer(V, false, false, true, menu));
+        assert!(!view.offer(V, false, true, false, menu));
+        view.shut.set(true);
+        assert!(!view.offer(V, false, true, true, menu));
+        assert_eq!(asked.get(), 0, "the menu was never asked");
+        view.shut.set(false);
+        // A menu call that unwinds ends the offer.
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            view.offer(V, false, true, true, || -> bool {
+                panic!("the menu unwinds")
+            })
+        }));
+        assert!(unwound.is_err());
+        assert!(!view.offering.get(), "ended on the way out");
+        assert!(view.offer(V, false, true, true, || true), "offered again");
+    }
+
+    /// The menu's presses ([`KeySet::menu_drops`]): a repeat of one is
+    /// dropped, in every mode, until a fresh press of its key, which is no
+    /// longer the menu's (also after a release that never came); a typed
+    /// key's repeats, never the menu's, still reach the text system.
+    #[test]
+    fn a_menu_press_drops_its_repeats_until_a_fresh_press() {
+        let mut taken = KeySet::default();
+        taken.insert(8);
+        assert!(taken.menu_drops(8, true), "a repeat of the menu's press");
+        assert!(taken.menu_drops(8, true), "and the next");
+        assert!(!taken.menu_drops(4, true), "a typed key's repeat goes on");
+        assert!(!taken.menu_drops(8, false), "a fresh press takes it back");
+        assert!(!taken.menu_drops(8, true), "and repeats again");
+        assert_eq!(taken, KeySet::default());
+        taken.insert(200);
+        assert!(!taken.menu_drops(200, true), "past the codes");
+    }
+
+    /// A menu command, the validation of each item, an offer and a
+    /// key-down's check of the menu's presses allocate nothing on the main
+    /// thread (the fake's own log has room set aside). The view's AppKit
+    /// calls and the host's send are outside this count: the host's send is
+    /// kui-app's `a_view_command_takes_no_number_and_allocates_nothing`.
+    #[test]
+    fn menu_actions_allocate_nothing() {
+        let view = menu_view(ImeMode::Text);
+        view.take_snapshot(&selecting());
+        view.calls.borrow_mut().reserve(256);
+        view.told.borrow_mut().reserve(64);
+        let before = crate::alloc_counter::thread_snapshot();
+        drop(std::hint::black_box(Box::new(0_u64)));
+        let planted = crate::alloc_counter::thread_snapshot().delta_since(before);
+        assert_eq!(planted.allocs, 1, "the counter counts");
+        let before = crate::alloc_counter::thread_snapshot();
+        for _ in 0..8 {
+            view.marked.set(1);
+            view.current.set(Some(false));
+            view.act(MenuAction::Paste, None, false);
+            view.act(MenuAction::Undo, None, false);
+            view.act(MenuAction::App, Some(CommandId(2)), false);
+            for action in MENU_ACTIONS {
+                std::hint::black_box(view.validate(action, true, true));
+            }
+            view.offer(8, false, true, true, || {
+                view.act(MenuAction::Copy, None, false);
+                true
+            });
+            view.menu_repeat(8, true);
+            view.menu_repeat(8, false);
+        }
+        let delta = crate::alloc_counter::thread_snapshot().delta_since(before);
+        assert!(delta.is_zero(), "the menu's work allocated: {delta:?}");
+        assert!(view.told.borrow().len() >= 8, "the commits ran");
     }
 }

@@ -197,7 +197,9 @@ pub const fn act(action: MenuAction, state: ActState) -> Act {
         return Act::Nothing;
     }
     match action {
-        MenuAction::Cut | MenuAction::Copy if matches!(state.mode, ImeMode::Password) => Act::Refuse,
+        MenuAction::Cut | MenuAction::Copy if matches!(state.mode, ImeMode::Password) => {
+            Act::Refuse
+        }
         MenuAction::App => match state.app {
             Some(id) => Act::Send {
                 command: Command::App(id),
