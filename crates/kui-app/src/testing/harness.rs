@@ -755,25 +755,45 @@ impl Harness {
     }
 
     /// Send a menu's `command`, as the host's view sends one when an item
-    /// or its shortcut raises it, so a test drives Undo, Copy or an app's
-    /// item with no menu. A Paste sent here carries no text: [`Self::paste`]
-    /// sends one as the host does.
+    /// or its shortcut raises it (a click: no repeat), so a test drives
+    /// Undo, Copy or an app's item with no menu. A Paste sent here carries
+    /// no text and the mark 0: while the window keeps the text of a
+    /// clipboard write (from the write until a Paste that saw it), it
+    /// pastes that text, as a read made before any write was taken would,
+    /// and else nothing. [`Self::paste`] sends one as the host does.
     pub fn command(&self, command: Command) {
-        self.command_with(command, String::new());
+        self.command_with(command, String::new(), 0);
     }
 
     /// Send a Paste of `text`, as the host's view sends one after it read
-    /// `text` from the pasteboard on the main thread.
+    /// `text` from the pasteboard on the main thread: its mark is the
+    /// number of the window's last clipboard write dispatched so far
+    /// (`kui_core::phase::Phases::clipboard_writes`), as from a host that
+    /// had taken every write the window handed over before its read. A Cut
+    /// or a Copy sent before it and not yet stepped is newer than the
+    /// mark, so the window pastes the cut or copied text, as it does for a
+    /// read that came before the write reached the pasteboard.
     pub fn paste(&self, text: &str) {
-        self.command_with(Command::Paste, text.to_owned());
+        let seen = self.core().phases().clipboard_writes();
+        self.paste_seen(text, seen);
     }
 
-    /// Send `command` with `text`, stamped now.
-    fn command_with(&self, command: Command, text: String) {
+    /// Send a Paste of `text` whose host had taken the window's clipboard
+    /// writes up to number `seen` when it read the pasteboard
+    /// ([`kui_host::input::InputEvent::Command`]'s `seen`).
+    pub fn paste_seen(&self, text: &str, seen: u32) {
+        self.command_with(Command::Paste, text.to_owned(), seen);
+    }
+
+    /// Send `command` with `text` and the mark `seen`, stamped now; no
+    /// repeat.
+    fn command_with(&self, command: Command, text: String, seen: u32) {
         let now = self.now();
         self.send(WindowEvent::Input(InputEvent::Command {
             command,
             text,
+            seen,
+            repeat: false,
             timestamp: EventTimestamp::new(now, now, 0),
         }));
     }

@@ -160,8 +160,8 @@ pub use container::{Container, GridLayout, Tracks};
 pub use divider::{Divider, DividerBody};
 pub use feel::{ChassisSpec, Feel, Finish, Part, PartDraw, Recipe, State, paint_part};
 pub use field::{
-    DEFAULT_FIELD_RESERVE, DEFAULT_FIELD_WIDTH, FieldAction, FieldSource, FieldState, FieldValue,
-    MIN_FIELD_HEIGHT, TextField, TextFieldBody,
+    DEFAULT_FIELD_MAX_BYTES, DEFAULT_FIELD_RESERVE, DEFAULT_FIELD_WIDTH, FieldAction, FieldSource,
+    FieldState, FieldValue, MIN_FIELD_HEIGHT, TextField, TextFieldBody,
 };
 pub use fx::{
     AMBIENT_DRIFT_SLOT, Ambient, AmbientKind, Anchor, Blend, EffectRecipe, EffectSet, Emitter,

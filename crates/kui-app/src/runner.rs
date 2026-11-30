@@ -853,7 +853,7 @@ struct MainText {
 }
 
 impl TextHost for MainText {
-    fn make_calls(&self) {
+    fn make_calls(&self) -> u32 {
         if let Some(window) = self.window.upgrade() {
             let target = WindowCalls {
                 window: &window,
@@ -862,6 +862,9 @@ impl TextHost for MainText {
             make_owed_host_calls([(&*self.calls, &target)]);
         }
         self.outbox.flush();
+        // Read after the calls, also with the window gone: the mark the
+        // next Paste carries.
+        self.calls.clipboard_taken()
     }
 
     fn send(&self, input: TextInputEvent, from: TextFrom) -> TextEntry {
@@ -886,7 +889,14 @@ impl TextHost for MainText {
         entry
     }
 
-    fn command(&self, command: Command, text: String, key: Option<KeyTime>) {
+    fn command(
+        &self,
+        command: Command,
+        text: String,
+        seen: u32,
+        repeat: bool,
+        key: Option<KeyTime>,
+    ) {
         // As `send`'s: the borrow ends before the send. No current event is
         // read: the view hands over the key-down's time.
         let timestamp = {
@@ -899,6 +909,8 @@ impl TextHost for MainText {
         self.outbox.send(HostEvent::Input(InputEvent::Command {
             command,
             text,
+            seen,
+            repeat,
             timestamp,
         }));
     }
@@ -1866,6 +1878,8 @@ mod tests {
         HostEvent::Input(InputEvent::Command {
             command,
             text: String::new(),
+            seen: 0,
+            repeat: false,
             timestamp: now(),
         })
     }
@@ -1950,9 +1964,11 @@ mod tests {
         host.command(
             Command::App(kui_types::CommandId(4)),
             String::new(),
+            0,
+            false,
             Some(key),
         );
-        host.command(Command::Copy, String::new(), None);
+        host.command(Command::Copy, String::new(), 0, false, None);
         let got: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
         let [
             HostEvent::Input(InputEvent::Text {
@@ -2010,8 +2026,8 @@ mod tests {
         );
         let before = Snapshot::now();
         for _ in 0..64 {
-            host.command(Command::Undo, String::new(), Some(key));
-            host.command(Command::SelectAll, String::new(), None);
+            host.command(Command::Undo, String::new(), 0, true, Some(key));
+            host.command(Command::SelectAll, String::new(), 0, false, None);
             while rx.try_recv().is_ok() {}
         }
         let made = Snapshot::now().since(before).allocs();
@@ -2020,18 +2036,22 @@ mod tests {
 
     /// A Paste reads the pasteboard on the main thread: none with no
     /// pasteboard or an empty one, else its text, which goes down the
-    /// channel with the command, line breaks and all. Sending a Paste whose
-    /// text is read allocates nothing more: the text moves into the event.
+    /// channel with the command, line breaks and all, with the mark the
+    /// owed calls returned (the number of the last clipboard write taken,
+    /// also with the window gone) and its repeat flag. Sending a Paste
+    /// whose text is read allocates nothing more: the text moves into the
+    /// event.
     #[cfg(feature = "testing")]
     #[test]
     fn a_paste_reads_the_pasteboard_and_carries_its_text() {
         use kui_counters::alloc::Snapshot;
         use kui_host::app::clipboard::MemoryClipboardService;
+        use kui_host::app::host_calls::HostCalls;
         let (events, mut rx) = create_window_channel(WakeSlot::new() as Arc<dyn QueueWaker>);
         let (calls, _) = HostCallCell::counting(HostWindowId::next());
         let mut host = MainText {
             window: Weak::new(),
-            calls,
+            calls: Arc::clone(&calls),
             outbox: Rc::new(Outbox::new(events)),
             clock: Rc::new(RefCell::new(EventClock::new())),
             numbers: Rc::new(TextNumbers::default()),
@@ -2044,14 +2064,24 @@ mod tests {
         clipboard
             .write_text("a\nb")
             .expect("the memory board takes it");
+        assert_eq!(host.make_calls(), 0, "no write taken yet");
+        calls.write(HostCalls {
+            clipboard: Some((3, Arc::from("copied"))),
+            ..HostCalls::default()
+        });
+        let _ = calls.take();
+        let seen = host.make_calls();
+        assert_eq!(seen, 3, "the window gone: the last number taken");
         let text = host.read_clipboard().expect("its text");
-        host.command(Command::Paste, text, None);
+        host.command(Command::Paste, text, seen, true, None);
         match rx.try_recv() {
             Ok(HostEvent::Input(InputEvent::Command {
                 command: Command::Paste,
                 text,
+                seen,
+                repeat,
                 ..
-            })) => assert_eq!(text, "a\nb"),
+            })) => assert_eq!((text.as_str(), seen, repeat), ("a\nb", 3, true)),
             other => panic!("the paste: {:?}", other.as_ref().map(kind)),
         }
         let texts: Vec<String> = (0..64).map(|at| format!("pasted {at}")).collect();
@@ -2064,7 +2094,7 @@ mod tests {
         );
         let before = Snapshot::now();
         for text in texts {
-            host.command(Command::Paste, text, None);
+            host.command(Command::Paste, text, 3, false, None);
             while rx.try_recv().is_ok() {}
         }
         let made = Snapshot::now().since(before).allocs();

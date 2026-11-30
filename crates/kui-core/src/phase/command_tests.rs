@@ -1,8 +1,9 @@
 //! A menu's commands ([`Input::Command`]): the key route, a `KEYS`
 //! captor first, Select All as the text command at a focus that takes
 //! text and on up when it passes, the focus a handler takes, the beep a
-//! command nothing handles owes, a Paste's text, and the clipboard and
-//! beep a node asks of the host.
+//! command nothing handles owes (not for a repeat), a Paste's text, the
+//! clipboard and beep a node asks of the host, and a Paste that never
+//! overtakes the window's own clipboard write.
 
 use std::sync::Arc;
 
@@ -36,6 +37,19 @@ fn command(command: Command) -> Input {
     Input::Command {
         command,
         text: Text::EMPTY,
+        seen: 0,
+        repeat: false,
+        stamp: stamp(),
+    }
+}
+
+/// `command`'s repeat, as a held chord sends it.
+fn repeated(command: Command) -> Input {
+    Input::Command {
+        command,
+        text: Text::EMPTY,
+        seen: 0,
+        repeat: true,
         stamp: stamp(),
     }
 }
@@ -385,11 +399,21 @@ fn a_command_is_user_activity() {
     assert!(command(Command::Paste).is_user_activity());
 }
 
-/// A Paste, with `text` in the queue's arena as the host's sends it.
+/// A Paste, with `text` in the queue's arena as the host's sends it: from
+/// a host that took every clipboard write the window handed over.
 fn paste(w: &mut Win, text: &str) -> Input {
+    let seen = w.phases.clipboard_writes();
+    paste_seen(w, text, seen)
+}
+
+/// A Paste of `text` whose host had taken the window's clipboard writes
+/// up to number `seen` when it read the pasteboard.
+fn paste_seen(w: &mut Win, text: &str, seen: u32) -> Input {
     Input::Command {
         command: Command::Paste,
         text: w.pending.text(text),
+        seen,
+        repeat: false,
         stamp: stamp(),
     }
 }
@@ -430,17 +454,28 @@ fn a_paste_carries_its_text_along_the_key_route() {
 }
 
 /// A field that owns the clipboard's commands: a Copy puts its `text` on
-/// the clipboard, a Paste with text keeps it, and a Paste with nothing in
-/// it, which it cannot do, asks for the beep; it handles each, so none
-/// goes on to its ancestors.
+/// the clipboard (with no text, it has nothing to copy and asks for the
+/// beep, writing nothing), a Paste with text keeps it, and a Paste with
+/// nothing in it, which it cannot do, asks for the beep; it handles each,
+/// so none goes on to its ancestors. A press on it writes `click`, when
+/// set, as a link's "copy address" would.
 struct Clip {
     text: &'static str,
+    click: Option<&'static str>,
     pasted: Log,
 }
 
 impl Body for Clip {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, _cx: &mut MeasureCx<'_>) -> Size {
+        Size::new(100.0, 100.0)
+    }
+
     fn event(&mut self, cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
         match *event {
+            Event::Command {
+                command: Command::Copy,
+                ..
+            } if self.text.is_empty() => cx.lease().beep(),
             Event::Command {
                 command: Command::Copy,
                 ..
@@ -448,25 +483,27 @@ impl Body for Clip {
             Event::Command {
                 command: Command::Paste,
                 text: "",
+                ..
             } => cx.lease().beep(),
             Event::Command {
                 command: Command::Paste,
                 text,
+                ..
             } => self.pasted.lock().unwrap().push(text.to_owned()),
+            Event::Down { .. } => match self.click {
+                Some(text) => cx.lease().write_clipboard(text),
+                None => return Handled::No,
+            },
             _ => return Handled::No,
         }
         Handled::Yes
     }
 }
 
-/// A node's Copy reaches the host as the clipboard's text, the last write
-/// before a take winning, and is taken once; a node's ask for the beep
-/// reaches it as one beep, and a command the node handles goes no further
-/// (the root, which takes keys, hears none of them). With no write since
-/// the last take there is no text, and a Paste the node takes asks for no
-/// beep.
-#[test]
-fn a_node_writes_the_clipboard_and_asks_for_the_beep() {
+/// A window whose root takes keys, with a [`Clip`] copying `text` (and
+/// writing `click` when pressed) over its whole first 100 x 100 points,
+/// focused; its pastes' log.
+fn clip_window(text: &'static str, click: Option<&'static str>) -> (Win, NodeId, Log) {
     let mut w = Win::new();
     let root = w.root();
     w.phases.lease().set_flags(root, KEYS).unwrap();
@@ -474,11 +511,12 @@ fn a_node_writes_the_clipboard_and_asks_for_the_beep() {
     let clip = {
         let mut lease = w.phases.lease();
         let spec = MountSpec {
-            flags: FOCUSABLE,
+            flags: FOCUSABLE | POINTER,
             ..MountSpec::new(NodeKind::new(2))
         };
         let clip = Clip {
-            text: "copied",
+            text,
+            click,
             pasted: Arc::clone(&pasted),
         };
         let node = lease.mount(Some(root), At::End, spec, clip).unwrap();
@@ -490,9 +528,26 @@ fn a_node_writes_the_clipboard_and_asks_for_the_beep() {
     // A lease's focus is taken before the next input.
     w.send(&[]);
     assert_eq!(w.phases.focused(), Some(clip));
+    (w, clip, pasted)
+}
+
+/// The text each Paste delivered, taken from `log`.
+fn pastes(log: &Log) -> Vec<String> {
+    std::mem::take(&mut *log.lock().unwrap())
+}
+
+/// A node's Copy reaches the host as the clipboard's text, the last write
+/// before a take winning, and is taken once; a node's ask for the beep
+/// reaches it as one beep, and a command the node handles goes no further
+/// (the root, which takes keys, hears none of them). With no write since
+/// the last take there is no text, and a Paste the node takes asks for no
+/// beep.
+#[test]
+fn a_node_writes_the_clipboard_and_asks_for_the_beep() {
+    let (mut w, _clip, pasted) = clip_window("copied", None);
     assert_eq!(w.phases.take_clipboard(), None, "the control: none yet");
     assert!(w.send(&[command(Command::Copy)]).is_empty(), "none went on");
-    assert_eq!(w.phases.take_clipboard().as_deref(), Some("copied"));
+    assert_eq!(w.phases.take_clipboard(), Some((1, Arc::from("copied"))));
     assert_eq!(w.phases.take_clipboard(), None, "taken once");
     assert!(!w.phases.take_beep(), "the node handled the Copy");
     {
@@ -500,7 +555,7 @@ fn a_node_writes_the_clipboard_and_asks_for_the_beep() {
         lease.write_clipboard("first");
         lease.write_clipboard("last");
     }
-    assert_eq!(w.phases.take_clipboard().as_deref(), Some("last"));
+    assert_eq!(w.phases.take_clipboard(), Some((3, Arc::from("last"))));
 
     let empty = paste(&mut w, "");
     assert!(w.send(&[empty]).is_empty(), "none went on");
@@ -516,4 +571,134 @@ fn a_node_writes_the_clipboard_and_asks_for_the_beep() {
     w.phases.lease().beep();
     assert!(w.phases.take_beep(), "a lease's ask");
     assert!(!w.phases.take_beep(), "two asks, one beep");
+}
+
+/// A Copy, then a Paste whose host read the pasteboard before this Copy
+/// reached it (in one dispatch, as two chords within one produce point
+/// arrive), pastes the copy, not the stale read.
+#[test]
+fn a_paste_read_before_an_undispatched_copy_pastes_the_copy() {
+    let (mut w, _clip, pasted) = clip_window("copied", None);
+    let stale = paste_seen(&mut w, "stale", 0);
+    w.send(&[command(Command::Copy), stale]);
+    assert_eq!(pastes(&pasted), ["copied"]);
+    assert_eq!(w.phases.take_clipboard(), Some((1, Arc::from("copied"))));
+}
+
+/// A Paste whose host had taken the window's last write pastes what it
+/// read: another app's copy made after it.
+#[test]
+fn a_paste_that_saw_the_last_write_pastes_its_read() {
+    let (mut w, _clip, pasted) = clip_window("copied", None);
+    w.send(&[command(Command::Copy)]);
+    assert_eq!(w.phases.take_clipboard(), Some((1, Arc::from("copied"))));
+    let read = paste_seen(&mut w, "other app", 1);
+    w.send(&[read]);
+    assert_eq!(pastes(&pasted), ["other app"]);
+}
+
+/// The number moves at the write, not at the host's take: a Copy, then a
+/// Paste stamped with the count before it and no take between, pastes the
+/// copy.
+#[test]
+fn the_number_moves_at_the_write_not_the_take() {
+    let (mut w, _clip, pasted) = clip_window("copied", None);
+    w.send(&[command(Command::Copy)]);
+    assert!(w.phases.take_clipboard().is_some());
+    let before = w.phases.clipboard_writes();
+    w.send(&[command(Command::Copy)]);
+    assert_eq!(w.phases.clipboard_writes(), before.wrapping_add(1));
+    let read = paste_seen(&mut w, "stale", before);
+    w.send(&[read]);
+    assert_eq!(pastes(&pasted), ["copied"]);
+}
+
+/// A Copy that writes nothing moves no number: one no node handles, and
+/// one whose node has nothing to copy and beeps. The Paste after each
+/// pastes its read, and each owes the beep.
+#[test]
+fn a_copy_that_writes_nothing_moves_no_number() {
+    let (mut w, clip, pasted) = clip_window("copied", None);
+    w.send(&[command(Command::Copy)]);
+    assert!(w.phases.take_clipboard().is_some());
+    let count = w.phases.clipboard_writes();
+    w.phases.lease().focus(None);
+    w.send(&[command(Command::Copy)]);
+    assert!(w.phases.take_beep(), "nothing handled it");
+    w.phases.lease().focus(Some(clip));
+    let read = paste_seen(&mut w, "read", count);
+    w.send(&[read]);
+    assert_eq!(pastes(&pasted), ["read"]);
+    assert_eq!(w.phases.clipboard_writes(), count);
+
+    let (mut w, _clip, pasted) = clip_window("", None);
+    let count = w.phases.clipboard_writes();
+    let read = paste_seen(&mut w, "read", count);
+    w.send(&[command(Command::Copy), read]);
+    assert!(w.phases.take_beep(), "nothing to copy");
+    assert_eq!(pastes(&pasted), ["read"]);
+    assert_eq!(w.phases.clipboard_writes(), count);
+    assert_eq!(w.phases.take_clipboard(), None);
+}
+
+/// Two writes before one take go as the newest, with its number; a Paste
+/// that saw only the first pastes the second, and one that saw the second
+/// pastes its read.
+#[test]
+fn writes_in_one_dispatch_take_as_the_newest() {
+    let (mut w, _clip, pasted) = clip_window("copied", None);
+    {
+        let mut lease = w.phases.lease();
+        lease.write_clipboard("a");
+        lease.write_clipboard("b");
+    }
+    assert_eq!(w.phases.take_clipboard(), Some((2, Arc::from("b"))));
+    let behind = paste_seen(&mut w, "a", 1);
+    w.send(&[behind]);
+    let level = paste_seen(&mut w, "x", 2);
+    w.send(&[level]);
+    assert_eq!(pastes(&pasted), ["b", "x"]);
+}
+
+/// A write from any handler orders before a Paste: a press that writes,
+/// then a Paste read before it, in one dispatch, pastes the press's text.
+#[test]
+fn a_write_from_a_click_orders_before_a_paste() {
+    let (mut w, _clip, pasted) = clip_window("copied", Some("link"));
+    let stale = paste_seen(&mut w, "stale", 0);
+    w.send(&[down(50.0, 50.0), up(50.0, 50.0), stale]);
+    assert_eq!(pastes(&pasted), ["link"]);
+}
+
+/// A Paste that saw the last write releases the window's copy once the
+/// host's is gone; a stale one does not.
+#[test]
+fn a_matched_paste_releases_the_kept_text() {
+    let (mut w, _clip, pasted) = clip_window("copied", None);
+    w.send(&[command(Command::Copy)]);
+    let (number, taken) = w.phases.take_clipboard().unwrap();
+    let kept = Arc::downgrade(&taken);
+    drop(taken);
+    let stale = paste_seen(&mut w, "stale", number.wrapping_sub(1));
+    w.send(&[stale]);
+    assert!(kept.upgrade().is_some(), "a stale Paste keeps it");
+    let matched = paste_seen(&mut w, "read", number);
+    w.send(&[matched]);
+    assert!(kept.upgrade().is_none(), "a matched Paste releases it");
+    assert_eq!(pastes(&pasted), ["copied", "read"]);
+}
+
+/// A held chord's repeat that nothing handles owes no beep; its press
+/// does.
+#[test]
+fn an_unhandled_repeat_does_not_beep() {
+    let mut w = Win::new();
+    let root = w.root();
+    w.phases.lease().set_flags(root, KEYS).unwrap();
+    w.frame();
+    let app = Command::App(CommandId(3));
+    w.send(&[repeated(app)]);
+    assert!(!w.phases.take_beep(), "a repeat");
+    w.send(&[command(app)]);
+    assert!(w.phases.take_beep(), "the control: its press");
 }

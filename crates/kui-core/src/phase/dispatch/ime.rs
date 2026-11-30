@@ -55,6 +55,7 @@
 //! publishes and allocates nothing.
 
 use std::any::Any;
+use std::sync::Arc;
 use std::time::Instant;
 
 use kui_types::{ImeEdit, ImePrediction, ImeSnapshot, ImeSnapshotLocal, Point, Size, Utf16Range};
@@ -92,11 +93,17 @@ pub(in crate::phase) struct ImeState {
     origin: Point,
     /// The asks made.
     asks: u64,
-    /// The text a node put on the clipboard since the host's last take
-    /// ([`super::super::Lease::write_clipboard`]), the last write winning.
-    /// Here, boxed, since only a Cut or a Copy writes it; the flag that it
-    /// is owed is inline.
-    pub(super) clipboard: Option<String>,
+    /// The window's last clipboard write
+    /// ([`super::super::Lease::write_clipboard`]), which the window keeps
+    /// until a Paste that saw it, or the next write: a Paste whose host
+    /// read the pasteboard before the write reached it pastes this
+    /// instead. Here, boxed, since only a write or a Paste reads it; the
+    /// flag that the host is owed it is inline.
+    pub(super) clipboard: Option<Arc<str>>,
+    /// The window's clipboard writes, wrapping: the last one's number
+    /// ([`Phases::clipboard_writes`]). Not `seq`, which numbers text
+    /// inputs.
+    pub(super) clipboard_writes: u32,
 }
 
 impl ImeState {
@@ -114,6 +121,7 @@ impl ImeState {
             origin: Point::ZERO,
             asks: 0,
             clipboard: None,
+            clipboard_writes: 0,
         }
     }
 

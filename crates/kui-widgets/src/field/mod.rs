@@ -98,6 +98,29 @@ pub const MIN_FIELD_HEIGHT: f32 = 30.0;
 /// `chunk_moves == 0`.
 pub const DEFAULT_FIELD_RESERVE: u32 = 256;
 
+/// Default [`TextField::max_bytes`]: a paste may leave at most 8 KiB in a
+/// field.
+///
+/// The rule for it: it is the largest power of two `L` that, on the
+/// reference machine and with the field's script (Latin), keeps a Select
+/// All and a paste of `L` bytes, timed as its dispatch plus the frame
+/// after it, at most half the period of the fastest display in KUI's
+/// native-refresh contract (165 Hz: 6.06 ms, so 3.03 ms) at its longest
+/// step, in each of two runs. The field's cost grows with its whole text:
+/// each edit copies and reshapes it, and each repaint emits every glyph.
+///
+/// The numbers it came from: pastes of 10,240 bytes took 2.71-3.33 ms at
+/// their longest step and 2.28-2.43 ms at p90, and the cost is about linear
+/// to 1 MB (100 kB: a 20.4-20.9 ms dispatch; 1 MB: 219-231 ms, plus a
+/// 13-16 ms frame). Scaled, 8 KiB comes to about 2.7 ms and passes; 16 KiB
+/// comes to about 3.7-3.9 ms at p90 and fails. The ignored measurement
+/// `a_paste_steps_against_the_frame_budget` (kui-widgets'
+/// `field_allocations` tests) asserts the rule at this value.
+///
+/// Re-derive it when the field gains complex scripts, when a faster display
+/// joins the contract, or when edit-bounded shaping (F-550) lands.
+pub const DEFAULT_FIELD_MAX_BYTES: usize = 8 * 1024;
+
 /// Caret thickness in logical points (`1 pt`, snapped to at least `1 px`).
 const CARET_WIDTH_PT: f32 = 1.0;
 
@@ -693,6 +716,9 @@ pub struct TextField<Src = StateId<FieldState>, OnChg = (), OnSub = ()> {
     pub reserve_glyphs: u32,
     /// A password field: see [`TextField::secure`].
     pub secure: bool,
+    /// The most bytes a paste may leave in the field: see
+    /// [`TextField::max_bytes`].
+    pub max_bytes: usize,
     /// Action fired whenever user input changes the field's text.
     pub on_change: OnChg,
     /// Action fired on bare Enter (`!repeat`); when unconfigured (`()`), Enter
@@ -712,6 +738,7 @@ impl TextField<StateId<FieldState>, (), ()> {
             enabled: true,
             reserve_glyphs: DEFAULT_FIELD_RESERVE,
             secure: false,
+            max_bytes: DEFAULT_FIELD_MAX_BYTES,
             on_change: (),
             on_submit: (),
         }
@@ -733,6 +760,7 @@ impl TextField<StateId<FieldState>, (), ()> {
             enabled: true,
             reserve_glyphs: DEFAULT_FIELD_RESERVE,
             secure: false,
+            max_bytes: DEFAULT_FIELD_MAX_BYTES,
             on_change: (),
             on_submit: (),
         }
@@ -812,6 +840,43 @@ impl<Src, OnChg, OnSub> TextField<Src, OnChg, OnSub> {
         self
     }
 
+    /// The most bytes a paste may leave in the field (default
+    /// [`DEFAULT_FIELD_MAX_BYTES`]; `usize::MAX` lifts the bound). A paste
+    /// whose text, with the field's text less the selection it replaces,
+    /// comes to more is refused whole, before anything else: it changes
+    /// nothing (text, selection, composition, scroll), fires no
+    /// `on_change` and beeps (not for a held chord's repeat). It is never
+    /// cut short.
+    ///
+    /// It counts the UTF-8 bytes of the text as pasted, before a single
+    /// line's breaks fold. It is a performance bound, not a validation
+    /// rule: on the reference machine each edit costs about 0.2 ms per kB
+    /// of field text, and each repaint about 15 µs per kB. It bounds pastes
+    /// only: typed text, input-method text and the program's own
+    /// [`FieldState::set_text`] are not checked (F-551), so a field can
+    /// hold more, and then refuses any paste that does not replace enough
+    /// of it.
+    ///
+    /// ```
+    /// use kui_core::phase::{Config, Phases};
+    /// use kui_text::{DeclaredStyles, TextStyle};
+    /// use kui_widgets::{DEFAULT_FIELD_MAX_BYTES, FieldState, TextField};
+    ///
+    /// let mut declared = DeclaredStyles::new();
+    /// let style = declared.declare(&TextStyle::default().max_lines(1));
+    /// let mut phases = Phases::new(Config::default(), || {}, ());
+    /// let note = phases.lease().insert_state(FieldState::new);
+    ///
+    /// assert_eq!(TextField::new(note, style).max_bytes, DEFAULT_FIELD_MAX_BYTES);
+    /// let log = TextField::new(note, style).max_bytes(usize::MAX);
+    /// assert_eq!(log.max_bytes, usize::MAX);
+    /// ```
+    #[must_use]
+    pub const fn max_bytes(mut self, bytes: usize) -> Self {
+        self.max_bytes = bytes;
+        self
+    }
+
     /// Fire `on_change` whenever user input modifies the text.
     #[must_use]
     pub fn on_change<C: FieldAction>(self, on_change: C) -> TextField<Src, C, OnSub> {
@@ -823,6 +888,7 @@ impl<Src, OnChg, OnSub> TextField<Src, OnChg, OnSub> {
             enabled: self.enabled,
             reserve_glyphs: self.reserve_glyphs,
             secure: self.secure,
+            max_bytes: self.max_bytes,
             on_change,
             on_submit: self.on_submit,
         }
@@ -840,6 +906,7 @@ impl<Src, OnChg, OnSub> TextField<Src, OnChg, OnSub> {
             enabled: self.enabled,
             reserve_glyphs: self.reserve_glyphs,
             secure: self.secure,
+            max_bytes: self.max_bytes,
             on_change: self.on_change,
             on_submit,
         }
@@ -1666,7 +1733,8 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
     /// Select All comes as this command; a password field has it and gets
     /// the text command instead ([`Self::handle_text`]), and one it does not
     /// handle goes on to its ancestors as this command, as its Command-A key
-    /// would.
+    /// would. `repeat`: a held chord's repeat raised it; `max_bytes`: the
+    /// field's paste bound ([`TextField::max_bytes`]).
     #[expect(
         clippy::too_many_arguments,
         reason = "the command arm passes the widget's own fields, as the key-down arm does"
@@ -1680,6 +1748,8 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
         on_change: OnChg,
         command: Command,
         text: &str,
+        repeat: bool,
+        max_bytes: usize,
     ) -> Handled
     where
         Src: FieldSource,
@@ -1694,7 +1764,9 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
             }
             Command::Undo | Command::Redo => Handled::Yes,
             Command::Cut | Command::Copy | Command::Paste => {
-                self.handle_clipboard(cx, source, style, insets, on_change, command, text);
+                self.handle_clipboard(
+                    cx, source, style, insets, on_change, command, text, repeat, max_bytes,
+                );
                 Handled::Yes
             }
             // An app's item, or a command added after this field.
@@ -1758,11 +1830,17 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
     ///   the selection; a single-line field turns its line breaks into
     ///   spaces.
     ///
-    /// With nothing to paste the field beeps (`Lease::beep`) and changes
-    /// nothing, the composition included; with nothing to copy (an empty
-    /// selection, or a password's, which shows none) it beeps and keeps the
-    /// text. The selection is copied into the field's reused buffer first,
-    /// so the copy allocates only the text it hands the host.
+    /// With nothing to paste, or a paste that would leave more than
+    /// `max_bytes` in the field ([`TextField::max_bytes`]: the field's text
+    /// less the selection the paste replaces, plus the text as pasted), the
+    /// field beeps (`Lease::beep`) and changes nothing, the composition
+    /// included: the check reads two lengths and comes before anything
+    /// else, so a refused paste is never folded, copied or shaped. With
+    /// nothing to copy (an empty selection, or a password's, which shows
+    /// none) it beeps and keeps the text. None of the three beeps sounds
+    /// for a held chord's `repeat`: the press beeped. The selection is
+    /// copied into the field's reused buffer first, so the copy allocates
+    /// only the text it hands the host.
     #[expect(
         clippy::too_many_arguments,
         reason = "the command arm passes the widget's own fields, as the key-down arm does"
@@ -1776,13 +1854,30 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
         on_change: OnChg,
         command: Command,
         text: &str,
+        repeat: bool,
+        max_bytes: usize,
     ) where
         Src: FieldSource,
         OnChg: FieldAction,
     {
-        if command == Command::Paste && text.is_empty() {
-            cx.lease().beep();
-            return;
+        if command == Command::Paste {
+            let refused = text.is_empty() || {
+                let lease = cx.lease();
+                source.get(lease).is_some_and(|state| {
+                    let value = state.get(lease);
+                    // Summed, never `max - (len - sel)`: a field over its
+                    // bound (the program's own text) cannot underflow it.
+                    (value.text().len() - value.selection().range().len())
+                        .saturating_add(text.len())
+                        > max_bytes
+                })
+            };
+            if refused {
+                if !repeat {
+                    cx.lease().beep();
+                }
+                return;
+            }
         }
         let mut changed = false;
         if command != Command::Copy {
@@ -1807,7 +1902,9 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
                 }
             }
             if self.scratch_text.is_empty() {
-                cx.lease().beep();
+                if !repeat {
+                    cx.lease().beep();
+                }
             } else {
                 cx.lease().write_clipboard(&self.scratch_text);
                 if command == Command::Cut {
@@ -2106,13 +2203,14 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Body
         let Some(field) = cx.widget::<TextField<Src, OnChg, OnSub>>() else {
             return Handled::No;
         };
-        let (source, style, enabled, on_change, on_submit, look) = (
+        let (source, style, enabled, on_change, on_submit, look, max_bytes) = (
             field.source,
             field.style,
             field.enabled,
             field.on_change,
             field.on_submit,
             field.look,
+            field.max_bytes,
         );
         self.secure = field.secure;
         let size = cx.size();
@@ -2213,9 +2311,13 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Body
                 cx, source, style, insets, on_change, on_submit, key, repeat, modifiers, text,
                 command,
             ),
-            Event::Command { command, text } if enabled => {
-                self.handle_command(cx, source, style, insets, on_change, command, text)
-            }
+            Event::Command {
+                command,
+                text,
+                repeat,
+            } if enabled => self.handle_command(
+                cx, source, style, insets, on_change, command, text, repeat, max_bytes,
+            ),
             Event::Text(input) if enabled => {
                 self.handle_text(cx, source, style, insets, on_change, input)
             }

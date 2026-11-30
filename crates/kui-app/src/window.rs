@@ -516,10 +516,14 @@ fn translate(event: &InputEvent, pending: &mut Pending) -> bool {
         InputEvent::Command {
             command,
             text,
+            seen,
+            repeat,
             timestamp,
         } => Input::Command {
             command: *command,
             text: pending.text(text),
+            seen: *seen,
+            repeat: *repeat,
             stamp: stamp(timestamp),
         },
         InputEvent::Text {
@@ -1528,9 +1532,11 @@ impl CoreWindow {
     }
 
     /// The cursor to the host, when it changed, the text a Copy or a Cut
-    /// puts on the pasteboard (moved, not copied), and the beep a command
-    /// nothing handled owes: a lock and a wake only then. The pasteboard
-    /// is written on the main thread, so this thread never waits on it.
+    /// puts on the pasteboard with its write's number (shared with the
+    /// window, which keeps it for a Paste read before it reached the host,
+    /// not copied), and the beep a command nothing handled owes: a lock and
+    /// a wake only then. The pasteboard is written on the main thread, so
+    /// this thread never waits on it.
     fn send_host_calls(&mut self) {
         let calls = HostCalls {
             cursor: self.phases.take_cursor().map(cursor),

@@ -21,8 +21,16 @@
 //! write the newer, as two copies the main thread made in turn would
 //! leave it. The pasteboard is written on the main thread, so the thread
 //! that builds frames never waits on it (the pasteboard server, or an app
-//! that holds a lazy promise); the text moves into the cell, which costs
-//! no copy of it.
+//! that holds a lazy promise); the text rides into the cell as a shared
+//! reference to the window's own copy, which costs no copy of it.
+//!
+//! Each clipboard write carries its number from the window
+//! (`kui_core::phase::Phases::clipboard_writes`). The cell records the
+//! number of the last one the host took ([`HostCallCell::clipboard_taken`]);
+//! the text view stamps a Paste with it, read after the calls it owed and
+//! before the pasteboard, so the window can tell a Paste whose read came
+//! before its own Cut or Copy reached the pasteboard, and paste its copy
+//! instead.
 //!
 //! The host re-arms the latch first, then takes. A write that lands after
 //! the take finds the cell clean and wakes the host again; one that lands
@@ -30,9 +38,7 @@
 //! decides whether a wake is owed.
 
 use std::sync::Arc;
-#[cfg(any(test, feature = "testing"))]
-use std::sync::atomic::AtomicU32;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use parking_lot::Mutex;
 use winit::window::{CursorGrabMode, CursorIcon, Window};
@@ -55,9 +61,12 @@ pub struct HostCalls {
     pub grab: Option<CursorGrabMode>,
     /// Native window background colour (`F-219`, `NSWindow` / content layer).
     pub background: Option<Color>,
-    /// The text to put on the pasteboard: a Copy's or a Cut's
-    /// (`kui_core::phase::Lease::write_clipboard`).
-    pub clipboard: Option<String>,
+    /// The text to put on the pasteboard, a Copy's or a Cut's
+    /// (`kui_core::phase::Lease::write_clipboard`), with the number of the
+    /// window's write that made it (`kui_core::phase::Phases::take_clipboard`).
+    /// The text is shared with the window, which keeps it until a Paste
+    /// that saw this write.
+    pub clipboard: Option<(u32, Arc<str>)>,
     /// The system beep: a menu's command reached no node that handled it.
     /// Beeps owed between two takes sound once.
     pub beep: bool,
@@ -89,10 +98,10 @@ impl HostCalls {
     }
 
     /// Fold `newer` in: each call it carries replaces this one's. Returns
-    /// the clipboard text it replaced, so the caller frees it outside its
+    /// the clipboard entry it replaced, so the caller frees it outside its
     /// lock.
     #[must_use = "the replaced copy is the caller's to drop, outside any lock"]
-    pub fn merge(&mut self, newer: Self) -> Option<String> {
+    pub fn merge(&mut self, newer: Self) -> Option<(u32, Arc<str>)> {
         self.cursor = newer.cursor.or(self.cursor);
         self.cursor_visible = newer.cursor_visible.or(self.cursor_visible);
         self.grab = newer.grab.or(self.grab);
@@ -130,8 +139,9 @@ pub enum HostCall {
     Grab(CursorGrabMode),
     /// Native window background colour (`F-219`).
     Background(Color),
-    /// Put this text on the pasteboard.
-    Clipboard(String),
+    /// Put this text on the pasteboard: the window's write with this
+    /// number.
+    Clipboard((u32, Arc<str>)),
     /// The system beep.
     Beep,
 }
@@ -154,6 +164,12 @@ pub struct HostCallCell {
     /// Whether a wake is owed and not yet answered: set by the write that
     /// found the cell clean, cleared by the host before it takes.
     queued: AtomicBool,
+    /// The number of the last clipboard write a take carried
+    /// ([`Self::clipboard_taken`]). Written by `take` and read by
+    /// `clipboard_taken` on the thread that makes the window's host calls
+    /// (the main thread in an app; a test's own thread in the harness and
+    /// the tests), so `Relaxed`.
+    clipboard_taken: AtomicU32,
     sink: Arc<dyn HostCallSink>,
 }
 
@@ -164,6 +180,7 @@ impl HostCallCell {
             id,
             calls: Mutex::new(HostCalls::default()),
             queued: AtomicBool::new(false),
+            clipboard_taken: AtomicU32::new(0),
             sink,
         }
     }
@@ -188,10 +205,32 @@ impl HostCallCell {
         }
     }
 
-    /// Host: re-arm, then take every call written so far.
+    /// Host: re-arm, then take every call written so far, recording the
+    /// number of the clipboard write it carries, if any
+    /// ([`Self::clipboard_taken`]).
     pub fn take(&self) -> HostCalls {
         self.queued.store(false, Ordering::SeqCst);
-        std::mem::take(&mut *self.calls.lock())
+        // The guard drops at the end of this statement: the record is made
+        // outside the lock.
+        let calls = std::mem::take(&mut *self.calls.lock());
+        if let Some((number, _)) = &calls.clipboard {
+            // Relaxed: the thread that takes is the one that reads it.
+            self.clipboard_taken.store(*number, Ordering::Relaxed);
+        }
+        calls
+    }
+
+    /// Host: the number of the window's last clipboard write a take carried
+    /// (0 before any). A Paste carries it, sampled after the host made the
+    /// calls it owed and before it read the pasteboard: the window then
+    /// knows which of its writes the read could have seen. A take records
+    /// it whether or not the write then reached the pasteboard (a target
+    /// with none drops it, and a refused write is logged), as the window
+    /// cannot do better than the host's attempt. Read it on the thread
+    /// that takes (the main thread in an app).
+    pub fn clipboard_taken(&self) -> u32 {
+        // Relaxed: written by `take`, on the thread that reads it.
+        self.clipboard_taken.load(Ordering::Relaxed)
     }
 
     /// Host: [`Self::take`] when a wake is owed, else nothing, without
@@ -398,7 +437,7 @@ pub fn make_host_calls(calls: HostCalls, target: &impl HostCallTarget, id: Windo
                 }
             }
             HostCall::Background(color) => target.set_background(color),
-            HostCall::Clipboard(text) => target.write_clipboard(&text),
+            HostCall::Clipboard((_, text)) => target.write_clipboard(&text),
             HostCall::Beep => target.beep(),
         }
     }
@@ -475,8 +514,11 @@ mod tests {
             self.0.lock().push(HostCall::Background(color));
         }
 
+        /// The target sees the text only, so the log's number is 0.
         fn write_clipboard(&self, text: &str) {
-            self.0.lock().push(HostCall::Clipboard(text.to_owned()));
+            self.0
+                .lock()
+                .push(HostCall::Clipboard((0, Arc::from(text))));
         }
 
         fn beep(&self) {
@@ -557,7 +599,7 @@ mod tests {
             cursor_visible: Some(true),
             grab: Some(CursorGrabMode::Confined),
             background: Some(bg),
-            clipboard: Some("copied".to_owned()),
+            clipboard: Some((1, Arc::from("copied"))),
             beep: true,
         };
         let recorder = Recorder::default();
@@ -569,7 +611,7 @@ mod tests {
                 HostCall::CursorVisible(true),
                 HostCall::Grab(CursorGrabMode::Confined),
                 HostCall::Background(bg),
-                HostCall::Clipboard("copied".to_owned()),
+                HostCall::Clipboard((0, Arc::from("copied"))),
                 HostCall::Beep,
             ],
             "background follows the cursor's calls, then the pasteboard, the \
@@ -639,9 +681,9 @@ mod tests {
     #[test]
     fn the_newest_copy_wins_within_one_drain() {
         let (cell, sink) = HostCallCell::counting(WindowId::next());
-        for text in ["first", "last"] {
+        for (number, text) in [(1, "first"), (2, "last")] {
             cell.write(HostCalls {
-                clipboard: Some(text.to_owned()),
+                clipboard: Some((number, Arc::from(text))),
                 ..HostCalls::default()
             });
         }
@@ -653,10 +695,59 @@ mod tests {
             *recorder.0.lock(),
             [
                 HostCall::Cursor(CursorIcon::Pointer),
-                HostCall::Clipboard("last".to_owned()),
+                HostCall::Clipboard((0, Arc::from("last"))),
             ],
         );
         assert!(cell.take().is_empty(), "the copy was taken");
+    }
+
+    /// A target with no pasteboard: it drops the text, as `WindowCalls`
+    /// with none does.
+    struct NoPasteboard;
+
+    impl HostCallTarget for NoPasteboard {
+        fn set_cursor(&self, _icon: CursorIcon) {}
+
+        fn set_cursor_visible(&self, _visible: bool) {}
+
+        fn set_cursor_grab(
+            &self,
+            _mode: CursorGrabMode,
+        ) -> Result<(), winit::error::ExternalError> {
+            Ok(())
+        }
+    }
+
+    fn copy(number: u32, text: &str) -> HostCalls {
+        HostCalls {
+            clipboard: Some((number, Arc::from(text))),
+            ..HostCalls::default()
+        }
+    }
+
+    /// The cell records the number of the last clipboard write a take
+    /// carried: a merge keeps the newer and hands back the older, a take
+    /// with no clipboard call keeps the record, and making the calls,
+    /// whatever the target does with them, does not move it.
+    #[test]
+    fn the_cell_records_the_last_clipboard_number_taken() {
+        let mut merged = copy(1, "a");
+        assert_eq!(merged.merge(copy(2, "b")), Some((1, Arc::from("a"))));
+        assert_eq!(merged.clipboard, Some((2, Arc::from("b"))));
+        let (cell, _sink) = HostCallCell::counting(WindowId::next());
+        assert_eq!(cell.clipboard_taken(), 0, "none taken yet");
+        cell.write(copy(1, "a"));
+        cell.write(copy(2, "b"));
+        assert_eq!(cell.clipboard_taken(), 0, "a write records nothing");
+        let calls = cell.take();
+        assert_eq!(cell.clipboard_taken(), 2, "the take records the newest");
+        cell.write(cursor(CursorIcon::Pointer));
+        let later = cell.take();
+        assert_eq!(cell.clipboard_taken(), 2, "a take with no copy keeps it");
+        make_host_calls(calls.clone(), &Recorder::default(), WindowId::next());
+        make_host_calls(calls, &NoPasteboard, WindowId::next());
+        make_host_calls(later, &Recorder::default(), WindowId::next());
+        assert_eq!(cell.clipboard_taken(), 2, "making the calls moves nothing");
     }
 
     /// The pasteboard's read and write through the service, as the host

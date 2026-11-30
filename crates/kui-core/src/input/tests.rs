@@ -210,6 +210,37 @@ fn growth_past_the_sizes_is_counted() {
     assert_eq!(pending.growths(), 2);
 }
 
+/// A text that would take the arena past its limit is not kept, and its
+/// input arrives with no text, counted, with no panic; the texts kept
+/// before it, up to the limit exactly, arrive whole (the 4 GB limit's
+/// seam, at 32 bytes).
+#[test]
+fn a_text_past_the_arenas_limit_arrives_empty() {
+    let mut pending = Pending::new();
+    let paste = |text| Input::Command {
+        command: Command::Paste,
+        text,
+        seen: 0,
+        repeat: false,
+        stamp: stamp(),
+    };
+    let ten = pending.text_within("0123456789", 32);
+    pending.push(paste(ten));
+    let rest = "r".repeat(22);
+    let full = pending.text_within(&rest, 32);
+    pending.push(paste(full));
+    assert_eq!(pending.dropped(), 0, "32 bytes in all: at the limit");
+    let over = pending.text_within("x", 32);
+    assert_eq!(over, Text::EMPTY);
+    assert_eq!(pending.dropped(), 1);
+    assert_eq!(pending.text.len(), 32, "nothing pushed past the limit");
+    pending.push(paste(over));
+    let mut texts = Vec::new();
+    pending.drain(|_, text| texts.push(text.to_owned()));
+    assert_eq!(texts, ["0123456789", rest.as_str(), ""]);
+    assert_eq!(pending.text("y").len, 1, "the limit's 4 GB in production");
+}
+
 #[test]
 fn other_buttons_hold_apart_bits() {
     let bits = [0, 1, 2].map(|id| Button::Other(id).bit());

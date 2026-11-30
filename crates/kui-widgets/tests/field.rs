@@ -33,8 +33,9 @@ use kui_types::{Color, Utf16Range};
 use kui_widgets::feel::{Layout, Recipe};
 use kui_widgets::theme::{CHROME_TOKENS, Srgb};
 use kui_widgets::{
-    Button, Component, Feel, FeelId, FieldState, Finish, Label, Palette, PaletteId, Part, Root,
-    Scheme, SchemeId, TextField, TextFieldBody, Theme, Themes, Token, Ui, Widget, WidgetProps,
+    Button, Component, DEFAULT_FIELD_MAX_BYTES, Feel, FeelId, FieldState, Finish, Label, Palette,
+    PaletteId, Part, Root, Scheme, SchemeId, TextField, TextFieldBody, Theme, Themes, Token, Ui,
+    Widget, WidgetProps,
 };
 
 const THEME: Theme = kui_widgets::probe::THEME;
@@ -158,20 +159,42 @@ fn up(at: Point) -> Input {
     }
 }
 
-/// A menu's `command`, as the host sends one.
+/// A menu's `command`, as the host sends one from a click.
 fn command(command: Command) -> Input {
     Input::Command {
         command,
         text: InputText::EMPTY,
+        seen: 0,
+        repeat: false,
         stamp: Stamp::at(Instant::now()),
     }
 }
 
-/// A Paste of `text`, as the host sends one after it read the pasteboard.
-fn paste(pending: &mut Pending, text: &str) -> Input {
+/// `command` from a held chord's key repeat.
+fn repeated(command: Command) -> Input {
+    Input::Command {
+        command,
+        text: InputText::EMPTY,
+        seen: 0,
+        repeat: true,
+        stamp: Stamp::at(Instant::now()),
+    }
+}
+
+/// A Paste of `text`, as the host sends one after it read the pasteboard,
+/// having taken every clipboard write `phases` made so far.
+fn paste(phases: &Phases, pending: &mut Pending, text: &str) -> Input {
+    paste_with(pending, text, phases.clipboard_writes(), false)
+}
+
+/// A Paste of `text` read when the host had taken the window's clipboard
+/// writes up to `seen`, from a held chord's repeat when `repeat`.
+fn paste_with(pending: &mut Pending, text: &str, seen: u32, repeat: bool) -> Input {
     Input::Command {
         command: Command::Paste,
         text: pending.text(text),
+        seen,
+        repeat,
         stamp: Stamp::at(Instant::now()),
     }
 }
@@ -621,6 +644,8 @@ kui_core::state! {
         submits_a: Local<u32>,
         bubbled_keys: Local<u32>,
         field_width: Local<f32>,
+        /// The primary field's paste bound ([`TextField::max_bytes`]).
+        max_a: Local<usize>,
     }
 }
 
@@ -644,6 +669,7 @@ impl Component for FormScreen {
         let m = rd.state(st);
         let enabled_a = *rd.local(&m.enabled_a);
         let field_w = *rd.local(&m.field_width);
+        let max_a = *rd.local(&m.max_a);
         // Also read `primary.value` in Build to verify `Place`'s private
         // `placement` cell write never triggers `strict_phase_writes` when Build
         // depends on `value`!
@@ -657,6 +683,7 @@ impl Component for FormScreen {
                             .placeholder("Enter ticker")
                             .width(field_w)
                             .enabled(enabled_a)
+                            .max_bytes(max_a)
                             .on_change(Action::new(st, (), on_change_a))
                             .on_submit(Action::new(st, (), on_submit_a)),
                     );
@@ -694,6 +721,7 @@ fn setup_form(scale: f32) -> (Phases, StateId<FormState>, Themes, StyleId, NodeI
             submits_a: cx.local(0),
             bubbled_keys: cx.local(0),
             field_width: cx.local(180.0),
+            max_a: cx.local(DEFAULT_FIELD_MAX_BYTES),
         });
         (themes, st)
     };
@@ -993,6 +1021,7 @@ fn enter_without_on_submit_and_non_editing_keys_bubble_to_ancestor() {
             submits_a: cx.local(0),
             bubbled_keys: cx.local(0),
             field_width: cx.local(180.0),
+            max_a: cx.local(DEFAULT_FIELD_MAX_BYTES),
         });
         let r = lease.body_mut::<BubblingRoot>(root).unwrap();
         r.inner = Root::with_look(
@@ -1075,7 +1104,7 @@ fn assert_menu_commands_at_the_field(
     let undo_redo = [command(Command::Undo), command(Command::Redo)];
     send_inputs(phases, pending, delta, &undo_redo);
     assert_eq!(bubbled(phases), 6, "the field answered them");
-    let empty = paste(pending, "");
+    let empty = paste(phases, pending, "");
     let clipboard = [command(Command::Cut), command(Command::Copy), empty];
     send_inputs(phases, pending, delta, &clipboard);
     assert_eq!(bubbled(phases), 6, "the field answered them too");
@@ -1137,7 +1166,7 @@ fn the_field_cuts_copies_and_pastes() {
     assert!(phases.take_beep(), "a caret: nothing to copy");
     assert_eq!(phases.take_clipboard(), None);
     send_inputs(&mut phases, p, d, &[all, copy]);
-    assert_eq!(phases.take_clipboard().as_deref(), Some("abc"));
+    assert_eq!(phases.take_clipboard(), Some((1, Arc::from("abc"))));
     assert!(!phases.take_beep());
     assert_eq!(
         (primary_text(&mut phases, st), changes(&mut phases)),
@@ -1145,13 +1174,13 @@ fn the_field_cuts_copies_and_pastes() {
         "a copy changes nothing"
     );
     send_inputs(&mut phases, p, d, &[cut]);
-    assert_eq!(phases.take_clipboard().as_deref(), Some("abc"));
+    assert_eq!(phases.take_clipboard(), Some((2, Arc::from("abc"))));
     assert_eq!(
         (primary_text(&mut phases, st), changes(&mut phases)),
         (String::new(), typed + 1),
         "a cut deletes it"
     );
-    let lines = paste(p, "x\ny\r\nz");
+    let lines = paste(&phases, p, "x\ny\r\nz");
     send_inputs(&mut phases, p, d, &[lines]);
     assert_eq!(
         primary_text(&mut phases, st),
@@ -1160,14 +1189,14 @@ fn the_field_cuts_copies_and_pastes() {
     );
     assert_eq!(primary_sel(&mut phases, st), Selection::caret(5));
     assert_eq!(changes(&mut phases), typed + 2);
-    let empty = paste(p, "");
+    let empty = paste(&phases, p, "");
     send_inputs(&mut phases, p, d, &[empty]);
     assert!(phases.take_beep(), "nothing to paste");
     assert_eq!(
         (primary_text(&mut phases, st), changes(&mut phases)),
         ("x y z".to_owned(), typed + 2)
     );
-    let over = paste(p, "q");
+    let over = paste(&phases, p, "q");
     send_inputs(&mut phases, p, d, &[all, over]);
     assert_eq!(
         primary_text(&mut phases, st),
@@ -1186,7 +1215,7 @@ fn the_field_cuts_copies_and_pastes() {
             })
         })
     });
-    let after = paste(p, "X");
+    let after = paste(&phases, p, "X");
     send_inputs(&mut phases, p, d, &[after]);
     assert_eq!(
         primary_text(&mut phases, st),
@@ -1214,7 +1243,7 @@ fn the_field_cuts_copies_and_pastes() {
     // A Paste with nothing in it leaves the composition alone, as the
     // host's refusal does.
     mark(&mut phases);
-    let empty = paste(p, "");
+    let empty = paste(&phases, p, "");
     send_inputs(&mut phases, p, d, &[empty]);
     assert!(phases.take_beep(), "nothing to paste");
     assert!(marked(&mut phases), "left alone");
@@ -1229,7 +1258,7 @@ fn the_field_cuts_copies_and_pastes() {
         .lease()
         .update(st, |m, marks| m.enabled_a.set(marks, false));
     step_frame(&mut phases, d, false);
-    let late = paste(p, "Z");
+    let late = paste(&phases, p, "Z");
     send_inputs(&mut phases, p, d, &[all, cut, late]);
     assert_eq!(
         primary_text(&mut phases, st),
@@ -1238,6 +1267,368 @@ fn the_field_cuts_copies_and_pastes() {
     );
     assert_eq!(phases.take_clipboard(), None, "nothing copied");
     assert!(phases.take_beep(), "passed on, and nothing answered");
+}
+
+/// The form under a root that takes keys and counts the menu commands
+/// that reach it (`bubbled_keys`): a command the field answers never does.
+struct CountingRoot {
+    inner: Root<FormScreen>,
+    st: StateId<FormState>,
+}
+
+impl Body for CountingRoot {
+    fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut kui_core::phase::BuildCx<'_>) {
+        self.inner.build(rd, cx);
+    }
+
+    fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut kui_core::phase::MeasureCx<'_>) -> Size {
+        self.inner.measure(rd, cx)
+    }
+
+    fn place(&mut self, rd: &Rd<'_, lane::Place>, cx: &mut kui_core::phase::PlaceCx<'_>) {
+        self.inner.place(rd, cx);
+    }
+
+    fn event(&mut self, cx: &mut kui_core::phase::EventCx<'_>, event: &Event<'_>) -> Handled {
+        if let Event::Command { .. } = *event {
+            cx.update(self.st, |m, marks| m.bubbled_keys.edit(marks, |n| *n += 1));
+            return Handled::Yes;
+        }
+        Handled::No
+    }
+}
+
+/// The form under a [`CountingRoot`], its primary field bounded at `max`
+/// bytes and focused.
+fn bounded_form(max: usize) -> (Phases, StateId<FormState>, Pending, FrameDelta) {
+    let (cfg, style) = text_config();
+    let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
+    unrooted.set_viewport(480, 260, 1.0);
+    let (themes, st) = {
+        let mut lease = unrooted.lease();
+        let themes = THEME.install(&mut lease);
+        let st = lease.insert_state(|cx| FormState {
+            primary: FieldState::new(cx),
+            secondary: FieldState::new(cx),
+            enabled_a: cx.local(true),
+            changes_a: cx.local(0),
+            submits_a: cx.local(0),
+            bubbled_keys: cx.local(0),
+            field_width: cx.local(180.0),
+            max_a: cx.local(max),
+        });
+        (themes, st)
+    };
+    let screen = FormScreen {
+        st: Some(st),
+        style,
+    };
+    let mut phases = unrooted.root(CountingRoot {
+        inner: Root::with_look(screen, themes.look()),
+        st,
+    });
+    {
+        let mut lease = phases.lease();
+        let root = lease.root();
+        lease.set_flags(root, NodeFlags::KEYS).unwrap();
+    }
+    let (mut pending, mut delta) = (Pending::new(), FrameDelta::with_capacity(CAP));
+    step_frame(&mut phases, &mut delta, true);
+    let field = nodes_of::<PrimaryFieldBody>(&phases)[0];
+    let center = center_of(&phases, field);
+    send_inputs(&mut phases, &mut pending, &mut delta, &click(center));
+    assert_eq!(phases.focused(), Some(field));
+    (phases, st, pending, delta)
+}
+
+/// Put `text` in the primary field, as the program does.
+fn set_primary(phases: &mut Phases, st: StateId<FormState>, text: &str) {
+    phases.lease().update(st, |m, marks| {
+        let _ = m.primary.set_text(marks, text);
+    });
+}
+
+/// Apply `edit` to the primary field's value, as the program does.
+fn edit_primary(phases: &mut Phases, st: StateId<FormState>, edit: Edit<'_>) {
+    phases.lease().update(st, |m, marks| {
+        let _ = m.primary.edit(marks, |v| v.apply(edit));
+    });
+}
+
+/// The primary field's changes (`on_change`) so far.
+fn changes_a(phases: &mut Phases, st: StateId<FormState>) -> u32 {
+    let lease = phases.lease();
+    *lease.state(st).unwrap().changes_a.get(&lease)
+}
+
+/// The commands that reached the [`CountingRoot`].
+fn bubbled(phases: &mut Phases, st: StateId<FormState>) -> u32 {
+    let lease = phases.lease();
+    *lease.state(st).unwrap().bubbled_keys.get(&lease)
+}
+
+/// Whether the primary field holds a marked composition.
+fn primary_marked(phases: &mut Phases, st: StateId<FormState>) -> bool {
+    let lease = phases.lease();
+    let value = lease.state(st).unwrap().primary.get(&lease);
+    value.buffer().marked().is_some()
+}
+
+/// A Cut, then a Paste whose host read the pasteboard before the cut
+/// reached it, all in one step: the window pastes its own cut, so the
+/// field's text comes back as it began, and the host is still handed the
+/// cut, with its write's number. A Paste after the step pastes its read.
+#[test]
+fn a_cut_then_a_paste_read_before_it_puts_the_cut_back() {
+    let (mut phases, st, mut pending, mut delta) = bounded_form(DEFAULT_FIELD_MAX_BYTES);
+    let (p, d) = (&mut pending, &mut delta);
+    set_primary(&mut phases, st, "Order-0123");
+    let before = changes_a(&mut phases, st);
+    let stale = paste_with(p, "stale", phases.clipboard_writes(), false);
+    let (all, cut) = (command(Command::SelectAll), command(Command::Cut));
+    send_inputs(&mut phases, p, d, &[all, cut, stale]);
+    assert_eq!(primary_text(&mut phases, st), "Order-0123", "put back");
+    assert_eq!(changes_a(&mut phases, st) - before, 2, "the cut, the paste");
+    assert_eq!(phases.take_clipboard(), Some((1, Arc::from("Order-0123"))));
+    let other = paste(&phases, p, "other");
+    send_inputs(&mut phases, p, d, &[all, other]);
+    assert_eq!(
+        primary_text(&mut phases, st),
+        "other",
+        "the control: its read"
+    );
+}
+
+/// A paste that would leave more than the field's bound (16 bytes here) is
+/// refused before anything else: the text, the selection and a marked
+/// composition stay, no change fires, it beeps and stops at the field.
+/// One that leaves exactly the bound lands. The bound counts the bytes as
+/// pasted: one whose line breaks would fold to fit is refused.
+#[test]
+fn a_paste_past_the_fields_bound_beeps_and_changes_nothing() {
+    let (mut phases, st, mut pending, mut delta) = bounded_form(16);
+    let (p, d) = (&mut pending, &mut delta);
+    set_primary(&mut phases, st, "ab");
+    edit_primary(&mut phases, st, Edit::SetSelection { anchor: 2, head: 2 });
+    edit_primary(
+        &mut phases,
+        st,
+        Edit::SetMarked {
+            text: "c",
+            selected: Utf16Range::empty(1),
+            clauses: &[],
+            replace: None,
+        },
+    );
+    let at = primary_sel(&mut phases, st);
+    assert_eq!(
+        (primary_text(&mut phases, st), at),
+        ("abc".to_owned(), Selection::caret(3))
+    );
+    assert!(primary_marked(&mut phases, st));
+    let before = changes_a(&mut phases, st);
+    let over = paste(&phases, p, "0123456789abcd");
+    send_inputs(&mut phases, p, d, &[over]);
+    assert_eq!(primary_text(&mut phases, st), "abc", "14 bytes: refused");
+    assert_eq!(primary_sel(&mut phases, st), at);
+    assert!(primary_marked(&mut phases, st), "the composition stays");
+    assert_eq!(changes_a(&mut phases, st), before, "no change fired");
+    assert!(phases.take_beep(), "it beeps");
+    assert_eq!(bubbled(&mut phases, st), 0, "and stops at the field");
+    let fits = paste(&phases, p, "0123456789abc");
+    send_inputs(&mut phases, p, d, &[fits]);
+    assert_eq!(primary_text(&mut phases, st), "abc0123456789abc");
+    assert_eq!(
+        changes_a(&mut phases, st),
+        before + 1,
+        "13 bytes: one change"
+    );
+    assert!(!phases.take_beep());
+    let raw = paste(&phases, p, "abcdefg\r\nhijk\r\nlm");
+    send_inputs(&mut phases, p, d, &[command(Command::SelectAll), raw]);
+    assert_eq!(
+        primary_text(&mut phases, st),
+        "abc0123456789abc",
+        "17 bytes as pasted, 15 folded: refused"
+    );
+    assert_eq!(changes_a(&mut phases, st), before + 1);
+    assert!(phases.take_beep());
+    assert_eq!(bubbled(&mut phases, st), 0);
+}
+
+/// The bound counts what a paste leaves: the field's text less the
+/// selection the paste replaces, plus the paste. At the bound with 10
+/// bytes selected, an 11-byte paste is refused and a 10-byte one lands. A
+/// held Cmd-V's pile-up stops at the bound: after a paste of the default
+/// bound into an empty field, a second at the caret is refused.
+#[test]
+fn a_paste_counts_the_selection_it_replaces() {
+    let (mut phases, st, mut pending, mut delta) = bounded_form(16);
+    let (p, d) = (&mut pending, &mut delta);
+    set_primary(&mut phases, st, "0123456789abcdef");
+    let ten = Selection {
+        anchor: 3,
+        head: 13,
+    };
+    edit_primary(
+        &mut phases,
+        st,
+        Edit::SetSelection {
+            anchor: ten.anchor,
+            head: ten.head,
+        },
+    );
+    let eleven = paste(&phases, p, "ABCDEFGHIJK");
+    send_inputs(&mut phases, p, d, &[eleven]);
+    assert_eq!(primary_text(&mut phases, st), "0123456789abcdef");
+    assert_eq!(primary_sel(&mut phases, st), ten, "11 bytes: refused");
+    assert!(phases.take_beep());
+    let fits = paste(&phases, p, "ABCDEFGHIJ");
+    send_inputs(&mut phases, p, d, &[fits]);
+    assert_eq!(primary_text(&mut phases, st), "012ABCDEFGHIJdef", "10 land");
+    assert!(!phases.take_beep());
+    phases
+        .lease()
+        .update(st, |m, marks| m.max_a.set(marks, DEFAULT_FIELD_MAX_BYTES));
+    set_primary(&mut phases, st, "");
+    step_frame(&mut phases, d, false);
+    let block = "x".repeat(DEFAULT_FIELD_MAX_BYTES);
+    let first = paste(&phases, p, &block);
+    send_inputs(&mut phases, p, d, &[first]);
+    let len = |phases: &mut Phases| primary_text(phases, st).len();
+    assert_eq!(len(&mut phases), DEFAULT_FIELD_MAX_BYTES, "the first lands");
+    assert!(!phases.take_beep());
+    let second = paste(&phases, p, &block);
+    send_inputs(&mut phases, p, d, &[second]);
+    assert_eq!(
+        len(&mut phases),
+        DEFAULT_FIELD_MAX_BYTES,
+        "the second: refused"
+    );
+    assert!(phases.take_beep());
+}
+
+/// The program's own text is not bounded, so a field can hold more than
+/// its bound: it refuses a paste at its caret without panicking, and takes
+/// one that replaces enough of it.
+#[test]
+fn a_field_over_its_bound_refuses_a_paste_without_panicking() {
+    let (mut phases, st, mut pending, mut delta) = bounded_form(16);
+    let (p, d) = (&mut pending, &mut delta);
+    let held = "y".repeat(21);
+    set_primary(&mut phases, st, &held);
+    assert_eq!(
+        primary_text(&mut phases, st),
+        held,
+        "set text is not bounded"
+    );
+    let one = paste(&phases, p, "z");
+    send_inputs(&mut phases, p, d, &[one]);
+    assert_eq!(primary_text(&mut phases, st), held, "refused");
+    assert!(phases.take_beep());
+    let three = paste(&phases, p, "abc");
+    send_inputs(&mut phases, p, d, &[command(Command::SelectAll), three]);
+    assert_eq!(primary_text(&mut phases, st), "abc", "replacing all of it");
+    assert!(!phases.take_beep());
+}
+
+/// A held Cmd-V past the bound beeps once, for its press: its repeats are
+/// refused in silence. So are an empty paste's repeats, and a held Cmd-C's
+/// with nothing selected.
+#[test]
+fn a_held_paste_past_the_bound_beeps_once() {
+    let (mut phases, st, mut pending, mut delta) = bounded_form(16);
+    let (p, d) = (&mut pending, &mut delta);
+    set_primary(&mut phases, st, "abc");
+    let seen = phases.clipboard_writes();
+    for text in ["0123456789abcd", ""] {
+        let press = paste_with(p, text, seen, false);
+        send_inputs(&mut phases, p, d, &[press]);
+        assert!(phases.take_beep(), "{text:?}: the press beeps");
+        for _ in 0..2 {
+            let held = paste_with(p, text, seen, true);
+            send_inputs(&mut phases, p, d, &[held]);
+            assert!(!phases.take_beep(), "{text:?}: a repeat does not");
+        }
+    }
+    send_inputs(&mut phases, p, d, &[command(Command::Copy)]);
+    assert!(phases.take_beep(), "nothing selected: the press beeps");
+    for _ in 0..2 {
+        send_inputs(&mut phases, p, d, &[repeated(Command::Copy)]);
+        assert!(!phases.take_beep(), "a repeat does not");
+    }
+    assert_eq!(primary_text(&mut phases, st), "abc");
+    assert_eq!(phases.take_clipboard(), None);
+    assert_eq!(bubbled(&mut phases, st), 0);
+}
+
+/// A field made with [`TextField::new`], bounded at `max` when given, in a
+/// window of its own and focused.
+#[derive(PartialEq)]
+struct PlainScreen {
+    st: StateId<FieldState>,
+    style: StyleId,
+    max: Option<usize>,
+}
+
+impl Component for PlainScreen {
+    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        let field = TextField::new(self.st, self.style).width(180.0);
+        ui.add(match self.max {
+            Some(max) => field.max_bytes(max),
+            None => field,
+        });
+    }
+}
+
+fn plain_field(max: Option<usize>) -> (Phases, StateId<FieldState>, Pending, FrameDelta) {
+    let (cfg, style) = text_config();
+    let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
+    unrooted.set_viewport(320, 120, 1.0);
+    let (themes, st) = {
+        let mut lease = unrooted.lease();
+        let themes = THEME.install(&mut lease);
+        (themes, lease.insert_state(FieldState::new))
+    };
+    let mut phases = unrooted.root(themes.root(PlainScreen { st, style, max }));
+    let (mut pending, mut delta) = (Pending::new(), FrameDelta::with_capacity(CAP));
+    step_frame(&mut phases, &mut delta, true);
+    let field = nodes_of::<TextFieldBody<StateId<FieldState>>>(&phases)[0];
+    let center = center_of(&phases, field);
+    send_inputs(&mut phases, &mut pending, &mut delta, &click(center));
+    assert_eq!(phases.focused(), Some(field));
+    (phases, st, pending, delta)
+}
+
+/// A plain field takes the default bound: that many bytes land in an empty
+/// field and one more is refused. `usize::MAX` lifts it, and a field's own
+/// bound rules, not the default.
+#[test]
+fn a_plain_field_takes_the_default_bound() {
+    let len = |phases: &mut Phases, st: StateId<FieldState>| {
+        let lease = phases.lease();
+        lease.state(st).unwrap().text(&lease).len()
+    };
+    let rows = [
+        (None, DEFAULT_FIELD_MAX_BYTES, DEFAULT_FIELD_MAX_BYTES + 1),
+        (Some(usize::MAX), 4 * DEFAULT_FIELD_MAX_BYTES, usize::MAX),
+        (Some(16), 16, 17),
+    ];
+    for (max, takes, refuses) in rows {
+        let (mut phases, st, mut pending, mut delta) = plain_field(max);
+        let (p, d) = (&mut pending, &mut delta);
+        let fits = paste(&phases, p, &"d".repeat(takes));
+        send_inputs(&mut phases, p, d, &[fits]);
+        assert_eq!(len(&mut phases, st), takes, "{max:?}: {takes} land");
+        assert!(!phases.take_beep(), "{max:?}");
+        if refuses == usize::MAX {
+            continue;
+        }
+        let over = paste(&phases, p, &"e".repeat(refuses));
+        send_inputs(&mut phases, p, d, &[command(Command::SelectAll), over]);
+        assert_eq!(len(&mut phases, st), takes, "{max:?}: {refuses} refused");
+        assert!(phases.take_beep(), "{max:?}");
+    }
 }
 
 fn assert_pointer_clicks_and_drag_at_scale(scale: f32) {

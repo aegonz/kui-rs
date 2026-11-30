@@ -1267,6 +1267,8 @@ fn menu(command: Command) -> Input {
     Input::Command {
         command,
         text: crate::input::Text::EMPTY,
+        seen: 0,
+        repeat: false,
         stamp: stamp(),
     }
 }

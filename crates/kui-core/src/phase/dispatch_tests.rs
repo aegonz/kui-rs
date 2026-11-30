@@ -119,8 +119,17 @@ fn short(event: &Event<'_>) -> String {
             ..
         } => format!("key {key:?} {text:?} {command:?}"),
         Event::Text(text) => format!("text {text:?}"),
-        Event::Command { command, text: "" } => format!("command {command:?}"),
-        Event::Command { command, text } => format!("command {command:?} {text:?}"),
+        Event::Command {
+            command,
+            text: "",
+            repeat: false,
+        } => format!("command {command:?}"),
+        Event::Command {
+            command,
+            text,
+            repeat: false,
+        } => format!("command {command:?} {text:?}"),
+        Event::Command { command, text, .. } => format!("command {command:?} {text:?} repeat"),
     }
 }
 

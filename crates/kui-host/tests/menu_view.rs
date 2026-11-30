@@ -101,7 +101,9 @@ mod mac {
     struct Host;
 
     impl TextHost for Host {
-        fn make_calls(&self) {}
+        fn make_calls(&self) -> u32 {
+            0
+        }
 
         fn send(&self, _: TextInputEvent, _: TextFrom) -> TextEntry {
             let seq = TOLD.get() + 1;
@@ -109,9 +111,18 @@ mod mac {
             TextEntry::fresh(seq)
         }
 
-        fn command(&self, command: Command, text: String, key: Option<KeyTime>) {
-            // A Paste carries what the pasteboard read gave; no other
-            // command carries text.
+        fn command(
+            &self,
+            command: Command,
+            text: String,
+            seen: u32,
+            _repeat: bool,
+            key: Option<KeyTime>,
+        ) {
+            // A Paste carries what the pasteboard read gave, and the mark
+            // `make_calls` returned (no write taken here); no other command
+            // carries text.
+            assert_eq!(seen, 0, "{command:?}'s mark");
             let expected = if command == Command::Paste {
                 PASTED
             } else {

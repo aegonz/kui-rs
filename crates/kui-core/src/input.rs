@@ -25,7 +25,11 @@
 //! [`Pending::TEXT`] bytes of text (keys', the text system's and a Paste's)
 //! before it allocates. Past them it grows, and counts each growth
 //! ([`Pending::growths`]); it keeps what it grew to, so a paste of more
-//! than that grows it once, and a later one of that size does not.
+//! than that grows it once, and a later one of that size does not. A
+//! Paste's text is at most [`kui_types::PASTE_CEILING`] bytes, so the
+//! arena keeps at most what one drain's texts summed to. Text that would
+//! take the arena past 4 GB is not kept: its input arrives with no text
+//! ([`Pending::dropped`]).
 
 #![forbid(unsafe_code)]
 
@@ -382,6 +386,16 @@ pub enum Input {
         /// host read from the pasteboard on its own thread; empty for any
         /// other command.
         text: Text,
+        /// A Paste's: the number of this window's last clipboard write the
+        /// host had taken when it read the pasteboard
+        /// ([`crate::phase::Phases::clipboard_writes`]). A host that sends
+        /// a Paste stamps it from its host-call cell after it made the
+        /// window's owed calls and before it read; 0 for every other
+        /// command. The dispatch pastes the window's own later write in
+        /// place of the read when this falls behind ([`Event::Command`]).
+        seen: u32,
+        /// A held chord's repeat; false for its press and for a menu click.
+        repeat: bool,
         /// Its stamps: the key's when a shortcut raised it, else its
         /// receipt.
         stamp: Stamp,
@@ -709,16 +723,35 @@ pub enum Event<'a> {
     /// the clipboard through the lease
     /// ([`crate::phase::Lease::write_clipboard`]), which the host writes
     /// on its own thread, at the latest just before its next Paste's read.
-    /// A Paste whose read comes before this thread has dispatched an
-    /// earlier Cut or Copy (it was busy) reads the pasteboard as it was.
-    /// A node that owns a command it cannot do (a Copy with nothing
-    /// selected) handles it all the same, so it goes no further, and asks
-    /// for the beep ([`crate::phase::Lease::beep`]).
+    /// A Paste pastes the newest text in this window's order: when the
+    /// host's read came before this thread dispatched an earlier write,
+    /// the Paste carries that write's text in place of the read. That
+    /// happens whenever the Paste follows the write within one produce
+    /// point, not only when this thread is busy. The window keeps its last
+    /// written text until a Paste that saw it, or the next write. The
+    /// order's limits: a Paste the host refuses because the pasteboard
+    /// holds no text beeps, even while a write is on its way (F-548);
+    /// another app's copy made while this window's Cut or Copy was not yet
+    /// dispatched is not pasted, and the late write replaces it on the
+    /// pasteboard (F-547); and the order holds within one window only
+    /// (F-546).
+    ///
+    /// A Paste's text is at most [`kui_types::PASTE_CEILING`] bytes: the
+    /// host refuses a larger one as it refuses an empty pasteboard. A
+    /// handler whose work grows with the text bounds it itself (a text
+    /// field refuses a paste past its `max_bytes`). A node that owns a
+    /// command it cannot do (a Copy with nothing selected) handles it all
+    /// the same, so it goes no further, and asks for the beep
+    /// ([`crate::phase::Lease::beep`]) when `repeat` is false: a held
+    /// chord's refusal beeps once.
     Command {
         /// What it asks.
         command: Command,
         /// The text it carries: a Paste's; empty for any other command.
         text: &'a str,
+        /// A held chord's repeat; false for its press and for a menu
+        /// click.
+        repeat: bool,
     },
 }
 
@@ -898,6 +931,7 @@ pub struct Pending {
     /// The open span's wheel sum.
     wheel: Option<Input>,
     growths: u32,
+    dropped: u32,
     #[cfg(feature = "mutants")]
     mutant: Option<PendingMutant>,
 }
@@ -923,6 +957,7 @@ impl Pending {
             moved: None,
             wheel: None,
             growths: 0,
+            dropped: 0,
             #[cfg(feature = "mutants")]
             mutant: None,
         }
@@ -963,25 +998,46 @@ impl Pending {
         self.growths
     }
 
+    /// Times a text was not kept, since it was made: the text held would
+    /// have passed 4 GB ([`Self::text`]).
+    #[must_use]
+    pub const fn dropped(&self) -> u32 {
+        self.dropped
+    }
+
     /// Keep `text` for a key, a text input or a command (a Paste's) about
-    /// to be pushed.
-    ///
-    /// # Panics
-    ///
-    /// When the text held would pass 4 GB.
+    /// to be pushed. A text that would take what the queue holds past
+    /// 4 GB is not kept: it counts in [`Self::dropped`] and its input
+    /// arrives with no text (an empty Paste, which a field refuses).
     pub fn text(&mut self, text: &str) -> Text {
+        self.text_within(text, u32::MAX as usize)
+    }
+
+    /// [`Self::text`], with `limit` bytes in place of 4 GB: the tests'
+    /// seam.
+    pub(crate) fn text_within(&mut self, text: &str, limit: usize) -> Text {
         if text.is_empty() {
+            return Text::EMPTY;
+        }
+        if self.text.len() + text.len() > limit {
+            self.dropped += 1;
             return Text::EMPTY;
         }
         if self.text.len() + text.len() > self.text.capacity() {
             self.growths += 1;
         }
-        let start = u32::try_from(self.text.len()).expect("key text under 4 GB");
+        // Both fit in `u32`: the check above keeps the arena within
+        // `limit`, which is at most `u32::MAX`.
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "the limit check keeps the arena under u32::MAX bytes"
+        )]
+        let text_ref = Text {
+            start: self.text.len() as u32,
+            len: text.len() as u32,
+        };
         self.text.push_str(text);
-        Text {
-            start,
-            len: u32::try_from(text.len()).expect("key text under 4 GB"),
-        }
+        text_ref
     }
 
     /// Queue `input`, coalescing it (see the module doc).
