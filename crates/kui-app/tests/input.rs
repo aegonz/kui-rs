@@ -2,8 +2,9 @@
 //! coalesced, dispatched at the produce point, the paced park, the
 //! occluded rules, the hover re-test after the present, the long press's
 //! one frame, the cursor's host call, winit's wheel through the host's
-//! translator, and the allocation floors of steady move, gesture and
-//! typed-key frames.
+//! translator, a menu's commands with the pasteboard's text and the beep,
+//! and the allocation floors of steady move, gesture, typed-key, command
+//! and copy frames.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -86,6 +87,10 @@ struct Board {
     answers: bool,
     /// The menu commands it heard, and the last one's stamps.
     commands: (u32, Option<Stamp>),
+    /// What a Copy puts on the pasteboard, when it copies.
+    copies: Option<&'static str>,
+    /// The bytes of text the Pastes it heard carried.
+    pasted: usize,
 }
 
 impl Board {
@@ -102,6 +107,8 @@ impl Board {
             edits: 0,
             answers: false,
             commands: (0, None),
+            copies: None,
+            pasted: 0,
         }
     }
 }
@@ -140,7 +147,8 @@ fn short(event: &Event<'_>) -> String {
             ..
         } => format!("key {key:?} {text:?} {command:?}"),
         Event::Text(text) => format!("text {text:?}"),
-        Event::Command(command) => format!("command {command:?}"),
+        Event::Command { command, text: "" } => format!("command {command:?}"),
+        Event::Command { command, text } => format!("command {command:?} {text:?}"),
     }
 }
 
@@ -182,7 +190,13 @@ impl Body for Board {
                 self.typed += text.len();
                 self.edits += u32::from(!text.is_empty());
             }
-            Event::Command(_) => self.commands = (self.commands.0 + 1, Some(cx.stamp())),
+            Event::Command { command, text } => {
+                self.commands = (self.commands.0 + 1, Some(cx.stamp()));
+                self.pasted += text.len();
+                if let (kui_types::Command::Copy, Some(copied)) = (command, self.copies) {
+                    cx.lease().write_clipboard(copied);
+                }
+            }
             _ => {}
         }
         Handled::Yes
@@ -1215,6 +1229,7 @@ fn a_command_nothing_handles_beeps_once() {
     let command = |command, at| {
         WindowEvent::Input(InputEvent::Command {
             command,
+            text: String::new(),
             timestamp: timestamp(at),
         })
     };
@@ -1253,6 +1268,7 @@ fn a_command_keeps_its_os_time() {
     let received = os + Duration::from_millis(3);
     core.event(&WindowEvent::Input(InputEvent::Command {
         command: kui_types::Command::Undo,
+        text: String::new(),
         timestamp: EventTimestamp::new(os, received, 0),
     }));
     core.build();
@@ -1276,6 +1292,76 @@ fn the_harness_sends_a_command() {
     harness.command(kui_types::Command::Redo);
     harness.steps(1);
     assert_eq!(*log.lock().unwrap(), ["board command Redo"]);
+}
+
+/// A Paste reaches the focus with the text the host read from the
+/// pasteboard, line breaks and all, through the window's channel and the
+/// pending arena; any other command carries none.
+#[test]
+fn a_paste_reaches_the_focus_with_its_text() {
+    let log = Log::default();
+    let mut harness = Harness::new(Env::PANEL, Board::new());
+    harness.edit(|lease| setup(lease, Some(&log)));
+    harness.steps(2);
+    log.lock().unwrap().clear();
+    harness.paste("a\nb");
+    harness.command(kui_types::Command::Undo);
+    harness.steps(1);
+    assert_eq!(
+        *log.lock().unwrap(),
+        ["board command Paste \"a\\nb\"", "board command Undo"]
+    );
+}
+
+/// The harness sees what the host would be asked (F-543): a command
+/// nothing answers owes one beep, however many there were, and one the
+/// root answers owes none; a node's Copy owes the pasteboard its text,
+/// the newest of two, once.
+#[test]
+fn the_harness_sees_the_beep_and_the_copy() {
+    let mut harness = Harness::new(Env::PANEL, Board::new());
+    harness.edit(|lease| setup(lease, None));
+    harness.steps(2);
+    let _ = harness.take_host_calls();
+    harness.command(kui_types::Command::Undo);
+    harness.steps(1);
+    assert!(
+        !harness.take_host_calls().beep,
+        "the root answered: no beep"
+    );
+    harness.edit(|lease| {
+        let root = lease.root();
+        lease.set_flags(root, NodeFlags::POINTER).unwrap();
+    });
+    harness.command(kui_types::Command::Copy);
+    harness.command(kui_types::Command::Paste);
+    harness.steps(1);
+    let calls = harness.take_host_calls();
+    assert!(calls.beep, "nothing answered");
+    assert_eq!(calls.clipboard, None, "nothing copied");
+    harness.steps(1);
+    assert!(!harness.take_host_calls().beep, "one beep for both");
+    harness.edit(|lease| {
+        let root = lease.root();
+        lease
+            .set_flags(root, POINTER_KEYS | NodeFlags::FOCUSABLE)
+            .unwrap();
+        lease.focus(Some(root));
+        lease.body_mut::<Board>(root).unwrap().copies = Some("first");
+    });
+    harness.steps(1);
+    harness.command(kui_types::Command::Copy);
+    harness.steps(1);
+    harness.edit(|lease| {
+        let root = lease.root();
+        lease.body_mut::<Board>(root).unwrap().copies = Some("last");
+    });
+    harness.command(kui_types::Command::Copy);
+    harness.steps(1);
+    let calls = harness.take_host_calls();
+    assert_eq!(calls.clipboard.as_deref(), Some("last"), "the newer copy");
+    assert!(!calls.beep, "answered");
+    assert!(harness.take_host_calls().is_empty(), "taken once");
 }
 
 /// A background change reaches the host once, when the loop takes it
@@ -1487,7 +1573,9 @@ fn a_typed_key_frame_allocates_nothing() {
 }
 
 /// A frame of menu commands to the focused board allocates nothing: a
-/// command is a copy along the key route's buffers, which it reuses.
+/// command is a copy along the key route's buffers, which it reuses. So
+/// is a Paste whose text the host already read (its event is made before
+/// the count): the text goes into the pending arena's kept room.
 #[test]
 fn a_command_frame_allocates_nothing() {
     let mut harness = Harness::new(Env::PANEL, Board::new());
@@ -1501,18 +1589,85 @@ fn a_command_frame_allocates_nothing() {
     });
     harness.steps(4);
     let mut x = 0.0;
+    let mut pastes: Vec<WindowEvent> = (0..128).map(|_| paste("pasted\ntext")).collect();
     harness.assert_no_allocs(64, |harness| {
         x += 1.0;
         // The move's write gives each tick its frame.
         harness.pointer_move(x, 7.0);
         harness.command(kui_types::Command::Undo);
         harness.command(kui_types::Command::App(kui_types::CommandId(1)));
+        harness.send(pastes.pop().expect("one paste a tick"));
     });
-    let (commands, _) = harness.body::<Board>(harness.root()).unwrap().commands;
+    let board = harness.body::<Board>(harness.root()).unwrap();
     assert!(
-        commands >= 2 * 64,
-        "every frame's commands reached the board: {commands}"
+        board.commands.0 >= 3 * 64,
+        "every frame's commands reached the board: {}",
+        board.commands.0
     );
+    assert!(
+        board.pasted >= 64 * 11,
+        "the pastes' text: {}",
+        board.pasted
+    );
+}
+
+/// A Paste of `text`, as the host sends one after reading the pasteboard.
+fn paste(text: &str) -> WindowEvent {
+    WindowEvent::Input(InputEvent::Command {
+        command: kui_types::Command::Paste,
+        text: text.to_owned(),
+        timestamp: timestamp(Instant::now()),
+    })
+}
+
+/// A frame with a node's Copy allocates the copied text once, and nothing
+/// more: the lease keeps it, the frame moves it into the host-call cell,
+/// and the cell's take hands it over. The other frames allocate nothing.
+#[test]
+fn a_copy_frame_allocates_only_its_text() {
+    use kui_counters::alloc::Snapshot;
+    let mut harness = Harness::new(Env::PANEL, Board::new());
+    harness.edit(|lease| {
+        setup(lease, None);
+        let root = lease.root();
+        lease
+            .set_flags(root, POINTER_KEYS | NodeFlags::FOCUSABLE)
+            .unwrap();
+        lease.focus(Some(root));
+        lease.body_mut::<Board>(root).unwrap().copies = Some("copied");
+    });
+    harness.steps(4);
+    let mut x = 0.0;
+    let mut frame = |harness: &mut Harness, copy: bool| {
+        x += 1.0;
+        harness.pointer_move(x, 7.0);
+        if copy {
+            harness.command(kui_types::Command::Copy);
+        }
+        let step = harness.step();
+        assert_eq!(step.builds, 1, "each tick builds");
+        // The host's take, outside the count, as the main thread's is.
+        drop(harness.take_host_calls());
+    };
+    for _ in 0..8 {
+        frame(&mut harness, true);
+    }
+    let planted = Snapshot::now();
+    drop(std::hint::black_box(Box::new(0_u64)));
+    assert_eq!(
+        Snapshot::now().since(planted).allocs(),
+        1,
+        "the counter counts"
+    );
+    let mut allocs = Vec::new();
+    for copy in [true, false].repeat(32) {
+        let before = Snapshot::now();
+        frame(&mut harness, copy);
+        allocs.push((copy, Snapshot::now().since(before).allocs()));
+    }
+    for (copy, made) in allocs {
+        assert_eq!(made, u64::from(copy), "a frame with copy {copy}");
+    }
 }
 
 /// A text input from the host, numbered as the runner numbers them: in

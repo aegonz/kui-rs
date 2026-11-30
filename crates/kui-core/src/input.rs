@@ -22,8 +22,10 @@
 //! one move and one wheel between barriers, each with one hit test.
 //!
 //! **Sizes.** [`Pending`] holds [`Pending::ENTRIES`] inputs and
-//! [`Pending::TEXT`] bytes of key text before it allocates. Past them it
-//! grows, and counts each growth ([`Pending::growths`]).
+//! [`Pending::TEXT`] bytes of text (keys', the text system's and a Paste's)
+//! before it allocates. Past them it grows, and counts each growth
+//! ([`Pending::growths`]); it keeps what it grew to, so a paste of more
+//! than that grows it once, and a later one of that size does not.
 
 #![forbid(unsafe_code)]
 
@@ -248,7 +250,8 @@ impl WheelPhase {
     }
 }
 
-/// Key text kept in a [`Pending`]'s arena.
+/// Text kept in a [`Pending`]'s arena: a key's, the text system's, or a
+/// Paste's.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct Text {
     start: u32,
@@ -375,6 +378,10 @@ pub enum Input {
     Command {
         /// What it asks.
         command: Command,
+        /// The text it carries ([`Pending::text`]): a Paste's, which the
+        /// host read from the pasteboard on its own thread; empty for any
+        /// other command.
+        text: Text,
         /// Its stamps: the key's when a shortcut raised it, else its
         /// receipt.
         stamp: Stamp,
@@ -682,7 +689,7 @@ pub enum Event<'a> {
     /// [`Event::Command`]. By reference, so the text's payload does not
     /// widen every event.
     Text(&'a TextEvent<'a>),
-    /// A menu item, or its shortcut, asks `0` of the window. It goes the
+    /// A menu item, or its shortcut, asks `command` of the window. It goes the
     /// way a key goes: to a captor with
     /// [`crate::node::NodeFlags::KEYS`], then the focused node and up its
     /// ancestors with `KEYS` until one handles it, or with no focus the
@@ -695,7 +702,21 @@ pub enum Event<'a> {
     /// command leaves the key modality alone (a click in the menu is not a
     /// key), but a focus its handler takes is a keyboard focus, which
     /// shows the ring ([`Event::FocusGained`]).
-    Command(Command),
+    ///
+    /// **The clipboard.** A Paste carries the pasteboard's text, which the
+    /// host read on its own thread before it sent the command, so no
+    /// handler waits on the pasteboard. A Cut or a Copy puts its text on
+    /// the clipboard through the lease
+    /// ([`crate::phase::Lease::write_clipboard`]), which the host writes
+    /// on its own thread. A node that owns a command it cannot do (a Copy
+    /// with nothing selected) handles it all the same, so it goes no
+    /// further, and asks for the beep ([`crate::phase::Lease::beep`]).
+    Command {
+        /// What it asks.
+        command: Command,
+        /// The text it carries: a Paste's; empty for any other command.
+        text: &'a str,
+    },
 }
 
 // Each hop of a chain gets its own copy, moved to its origin: `Text` holds
@@ -775,7 +796,7 @@ impl Event<'_> {
     /// ([`crate::phase::EventCx::focus`]).
     pub(crate) const fn cause(&self) -> FocusCause {
         match self {
-            Self::Key { .. } | Self::Text(_) | Self::Command(_) => FocusCause::Keyboard,
+            Self::Key { .. } | Self::Text(_) | Self::Command { .. } => FocusCause::Keyboard,
             Self::Move { .. }
             | Self::Down { .. }
             | Self::Up { .. }
@@ -939,7 +960,8 @@ impl Pending {
         self.growths
     }
 
-    /// Keep `text` for a key input about to be pushed.
+    /// Keep `text` for a key, a text input or a command (a Paste's) about
+    /// to be pushed.
     ///
     /// # Panics
     ///
@@ -1043,13 +1065,14 @@ impl Pending {
         self.entries.push(input);
     }
 
-    /// Hand each input waiting to `each` in order, with its key text (empty
-    /// for any other input), and empty the queue. The open span closes
-    /// first.
+    /// Hand each input waiting to `each` in order, with its text (a key's,
+    /// a text input's or a command's; empty for any other input), and
+    /// empty the queue. The open span closes first.
     pub fn drain(&mut self, mut each: impl FnMut(&Input, &str)) {
         self.drain_arena(|input, arena| {
             let text = match *input {
                 Input::Key { text, .. }
+                | Input::Command { text, .. }
                 | Input::Text {
                     input: TextInput::Insert { text, .. } | TextInput::Mark { text, .. },
                     ..

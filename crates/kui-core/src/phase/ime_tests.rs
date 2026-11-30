@@ -54,7 +54,7 @@ impl Body for Field {
                 text,
                 ..
             } => format!("key {key:?} {text:?}"),
-            Event::Command(command) => format!("command {command:?}"),
+            Event::Command { command, .. } => format!("command {command:?}"),
             Event::Down { .. } => "down".to_owned(),
             Event::FocusGained { .. } => "gained".to_owned(),
             Event::FocusLost => "lost".to_owned(),
@@ -93,7 +93,10 @@ impl Body for Field {
                 key: Key::Named(NamedKey::Escape),
                 ..
             }
-            | Event::Command(Command::Undo) => Some(Edit::Unmark),
+            | Event::Command {
+                command: Command::Undo,
+                ..
+            } => Some(Edit::Unmark),
             Event::Down { .. } => Some(Edit::SetSelection { anchor: 0, head: 0 }),
             _ => None,
         };
@@ -1263,6 +1266,7 @@ fn a_command_that_ends_the_composition_drops_its_rest() {
 fn menu(command: Command) -> Input {
     Input::Command {
         command,
+        text: crate::input::Text::EMPTY,
         stamp: stamp(),
     }
 }
@@ -1352,10 +1356,11 @@ fn a_menu_command_that_ends_the_composition_is_seen() {
 
 /// The text state lives boxed in the input state, its owner inline
 /// beside it: pinned, so the box grows only on purpose and `Phases` keeps
-/// only the pointer to it.
+/// only the pointer to it. The clipboard's text owed grew it by its 24 B
+/// (`Option<String>`), so that `Phases` did not grow.
 #[test]
 fn the_boxed_text_state_keeps_its_size() {
-    assert_eq!(size_of::<super::dispatch::ImeState>(), 576);
+    assert_eq!(size_of::<super::dispatch::ImeState>(), 600);
     assert_eq!(
         size_of::<Box<super::dispatch::ImeState>>(),
         size_of::<usize>()

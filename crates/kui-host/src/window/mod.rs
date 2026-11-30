@@ -40,9 +40,16 @@ pub mod text_view {
         /// Number `input`, send it down the window's channel, and return
         /// its number.
         fn send(&self, input: TextInputEvent, from: TextFrom) -> TextEntry;
-        /// Send `command` down the window's channel, stamped with the time
-        /// of the key-down that raised it.
-        fn command(&self, command: kui_types::Command, key: Option<crate::input::KeyTime>);
+        /// Send `command` down the window's channel, with a Paste's text,
+        /// stamped with the time of the key-down that raised it.
+        fn command(
+            &self,
+            command: kui_types::Command,
+            text: String,
+            key: Option<crate::input::KeyTime>,
+        );
+        /// The text on the pasteboard, for a Paste.
+        fn read_clipboard(&self) -> Option<String>;
     }
 
     impl TextView {

@@ -268,6 +268,11 @@ pub enum InputEvent {
     Command {
         /// What it asks.
         command: kui_types::Command,
+        /// The text it carries: a Paste's, which the host read from the
+        /// pasteboard on the main thread before it sent the command, so the
+        /// window's thread never waits on the pasteboard; empty (no
+        /// allocation) for any other command.
+        text: String,
         /// Event timestamp: the key's OS time when a shortcut raised it,
         /// else its receipt.
         timestamp: EventTimestamp,

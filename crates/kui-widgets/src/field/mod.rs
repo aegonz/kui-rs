@@ -56,8 +56,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use kui_core::cells::Local;
 use kui_core::input::{
-    Button as PointerButton, Command, CursorIcon, EditUnit, Event, Handled, ImeSnapshotLocal, Key,
-    Modifiers, NamedKey, Point, TextCommand, TextEvent, text_command,
+    Button as PointerButton, Command, CursorIcon, EditDirection, EditUnit, Event, Handled,
+    ImeSnapshotLocal, Key, Modifiers, NamedKey, Point, TextCommand, TextEvent, text_command,
 };
 use kui_core::layout::{Align2, EdgeInsets, Size, snap};
 use kui_core::node::{LaneBits, MountSpec, NodeFlags, NodeKind, SegmentSpec};
@@ -1659,24 +1659,31 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
     }
 
     /// Handle a menu's command while the field is enabled: Select All as
-    /// its Command-A key, and Undo and Redo taken with no history yet, so
-    /// they never reach an ancestor (a dashboard's root would undo its
-    /// layout while the user types). Cut, Copy and Paste wait for the
-    /// clipboard and pass on. A plain field has no `TEXT_INPUT`, so Select
-    /// All comes as this command; a password field has it and gets the text
-    /// command instead ([`Self::handle_text`]), and one it does not handle
-    /// goes on to its ancestors as this command, as its Command-A key
+    /// its Command-A key; Undo and Redo taken with no history yet, so they
+    /// never reach an ancestor (a dashboard's root would undo its layout
+    /// while the user types); and Cut, Copy and Paste on the pasteboard
+    /// ([`Self::handle_clipboard`]). A plain field has no `TEXT_INPUT`, so
+    /// Select All comes as this command; a password field has it and gets
+    /// the text command instead ([`Self::handle_text`]), and one it does not
+    /// handle goes on to its ancestors as this command, as its Command-A key
     /// would.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the command arm passes the widget's own fields, as the key-down arm does"
+    )]
     fn handle_command(
         &mut self,
         cx: &mut EventCx<'_>,
         source: Src,
         style: StyleId,
         insets: EdgeInsets,
+        on_change: OnChg,
         command: Command,
+        text: &str,
     ) -> Handled
     where
         Src: FieldSource,
+        OnChg: FieldAction,
     {
         match command {
             Command::SelectAll => {
@@ -1686,6 +1693,11 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
                 Handled::Yes
             }
             Command::Undo | Command::Redo => Handled::Yes,
+            Command::Cut | Command::Copy | Command::Paste => {
+                self.handle_clipboard(cx, source, style, insets, on_change, command, text);
+                Handled::Yes
+            }
+            // An app's item, or a command added after this field.
             _ => Handled::No,
         }
     }
@@ -1733,6 +1745,84 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
             on_change.fire(cx.lease());
         }
         Handled::Yes
+    }
+
+    /// Cut, Copy and Paste, which the field answers whatever happens, so
+    /// none reaches an ancestor:
+    /// - Copy puts the selection on the pasteboard
+    ///   (`Lease::write_clipboard`) and leaves a composition alone.
+    /// - Cut commits a composition first (an input method's marked text
+    ///   stays as typed), then copies the selection and deletes it.
+    /// - Paste commits a composition first, then puts `text` (the
+    ///   pasteboard's, which the host read on the main thread) in place of
+    ///   the selection; a single-line field turns its line breaks into
+    ///   spaces.
+    ///
+    /// With nothing to copy (an empty selection, or a password's, which
+    /// shows none) or nothing to paste, the field beeps (`Lease::beep`) and
+    /// changes nothing. The selection is copied into the field's reused
+    /// buffer first, so the copy allocates only the text it hands the host.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the command arm passes the widget's own fields, as the key-down arm does"
+    )]
+    fn handle_clipboard(
+        &mut self,
+        cx: &mut EventCx<'_>,
+        source: Src,
+        style: StyleId,
+        insets: EdgeInsets,
+        on_change: OnChg,
+        command: Command,
+        text: &str,
+    ) where
+        Src: FieldSource,
+        OnChg: FieldAction,
+    {
+        let mut changed = false;
+        if command != Command::Copy {
+            changed |= self
+                .apply_edit_and_scroll(cx, source, style, insets, Edit::Unmark, false)
+                .text;
+        }
+        if command == Command::Paste {
+            if text.is_empty() {
+                cx.lease().beep();
+            } else {
+                let paste = Edit::Insert {
+                    text,
+                    replace: None,
+                };
+                changed |= self
+                    .apply_edit_and_scroll(cx, source, style, insets, paste, false)
+                    .text;
+            }
+        } else {
+            self.scratch_text.clear();
+            {
+                let lease = cx.lease();
+                if let Some(state) = source.get(lease) {
+                    self.scratch_text.push_str(state.get(lease).selected_text());
+                }
+            }
+            if self.scratch_text.is_empty() {
+                cx.lease().beep();
+            } else {
+                cx.lease().write_clipboard(&self.scratch_text);
+                if command == Command::Cut {
+                    let delete = Edit::Delete {
+                        dir: EditDirection::Backward,
+                        unit: EditUnit::Grapheme,
+                    };
+                    changed |= self
+                        .apply_edit_and_scroll(cx, source, style, insets, delete, false)
+                        .text;
+                }
+            }
+        }
+        if changed {
+            on_change.fire(cx.lease());
+        }
     }
 }
 
@@ -2122,8 +2212,8 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Body
                 cx, source, style, insets, on_change, on_submit, key, repeat, modifiers, text,
                 command,
             ),
-            Event::Command(command) if enabled => {
-                self.handle_command(cx, source, style, insets, command)
+            Event::Command { command, text } if enabled => {
+                self.handle_command(cx, source, style, insets, on_change, command, text)
             }
             Event::Text(input) if enabled => {
                 self.handle_text(cx, source, style, insets, on_change, input)

@@ -86,9 +86,10 @@ use std::time::{Duration, Instant};
 
 use kui_core::phase::{Body, Config};
 use kui_frame::link_thread::LinkThread;
+use kui_host::app::clipboard::{ClipboardService, SystemClipboardService};
 use kui_host::app::event_clock::{EventClock, OsInputKind};
 use kui_host::app::host_calls::{
-    HostCallCell, HostCallSink, HostCallTarget, WindowCalls, make_owed_host_calls,
+    HostCallCell, HostCallSink, HostCallTarget, WindowCalls, make_owed_host_calls, read_clipboard,
 };
 use kui_host::app::ime_slot::{ImeWake, ime_slot};
 use kui_host::app::menu::MenuBar;
@@ -524,6 +525,7 @@ where
         shared,
         clock: Rc::new(RefCell::new(EventClock::new())),
         menu: None,
+        clipboard: system_clipboard(),
         open: None,
         result: Ok(()),
     };
@@ -616,8 +618,23 @@ struct App {
     /// [`Notice::Quit`], from the first resume on (`None` before it, and
     /// off macOS).
     menu: Option<MenuBar>,
+    /// The system pasteboard, which Paste reads and Copy and Cut write, on
+    /// this thread ([`system_clipboard`]).
+    clipboard: Option<Arc<dyn ClipboardService>>,
     open: Option<Open>,
     result: Result<(), RunError>,
+}
+
+/// The system pasteboard, or `None` (logged) when there is none: a Paste
+/// then beeps, and a Copy is dropped.
+fn system_clipboard() -> Option<Arc<dyn ClipboardService>> {
+    match SystemClipboardService::new() {
+        Ok(clipboard) => Some(Arc::new(clipboard)),
+        Err(error) => {
+            tracing::warn!(%error, "no system pasteboard: Paste, Copy and Cut do nothing");
+            None
+        }
+    }
 }
 
 /// The open window.
@@ -646,8 +663,11 @@ struct Open {
     /// The close asked the loop to end: the main thread gives up waiting
     /// for the UI thread at this instant.
     closing: Option<Instant>,
-    /// The host calls the window writes (its cursor and background).
+    /// The host calls the window writes (its cursor, background, beep and
+    /// copies).
     calls: Arc<HostCallCell>,
+    /// The pasteboard the window's copies go to.
+    clipboard: Option<Arc<dyn ClipboardService>>,
     /// The device's raster worker, for a window with text: stopped as the
     /// window closes, after its UI thread.
     _glyphs: Option<GlyphWorker>,
@@ -820,8 +840,8 @@ impl Outbox {
     }
 }
 
-/// The app's side of the text view: the window's host calls, its channel
-/// and the host's clock.
+/// The app's side of the text view: the window's host calls, its channel,
+/// the host's clock and the pasteboard.
 struct MainText {
     /// The window, which the view does not keep alive.
     window: Weak<Window>,
@@ -829,12 +849,16 @@ struct MainText {
     outbox: Rc<Outbox>,
     clock: Rc<RefCell<EventClock>>,
     numbers: Rc<TextNumbers>,
+    clipboard: Option<Arc<dyn ClipboardService>>,
 }
 
 impl TextHost for MainText {
     fn make_calls(&self) {
         if let Some(window) = self.window.upgrade() {
-            let target = WindowCalls { window: &window };
+            let target = WindowCalls {
+                window: &window,
+                clipboard: self.clipboard.as_deref(),
+            };
             make_owed_host_calls([(&*self.calls, &target)]);
         }
         self.outbox.flush();
@@ -862,7 +886,7 @@ impl TextHost for MainText {
         entry
     }
 
-    fn command(&self, command: Command, key: Option<KeyTime>) {
+    fn command(&self, command: Command, text: String, key: Option<KeyTime>) {
         // As `send`'s: the borrow ends before the send. No current event is
         // read: the view hands over the key-down's time.
         let timestamp = {
@@ -872,8 +896,15 @@ impl TextHost for MainText {
                 None => clock.receipt(),
             }
         };
-        self.outbox
-            .send(HostEvent::Input(InputEvent::Command { command, timestamp }));
+        self.outbox.send(HostEvent::Input(InputEvent::Command {
+            command,
+            text,
+            timestamp,
+        }));
+    }
+
+    fn read_clipboard(&self) -> Option<String> {
+        self.clipboard.as_deref().and_then(read_clipboard)
     }
 }
 
@@ -1047,6 +1078,7 @@ impl App {
                 outbox: Rc::clone(&outbox),
                 clock: Rc::clone(&self.clock),
                 numbers: Rc::clone(&numbers),
+                clipboard: self.clipboard.clone(),
             }),
             ime,
         );
@@ -1106,7 +1138,10 @@ impl App {
         // the window shows, so it never shows its options' colour first.
         if let Some(color) = core.take_setup_background() {
             let _ = surface.set_background(color);
-            let target = WindowCalls { window: &window };
+            let target = WindowCalls {
+                window: &window,
+                clipboard: None,
+            };
             HostCallTarget::set_background(&target, color);
         }
         if let Some(report) = core.phases().prewarm_report() {
@@ -1170,6 +1205,7 @@ impl App {
             scale,
             closing: None,
             calls,
+            clipboard: self.clipboard.clone(),
             _glyphs: glyphs,
             text,
             numbers,
@@ -1306,6 +1342,7 @@ impl Open {
     fn make_calls(&self) {
         let target = WindowCalls {
             window: &self.window,
+            clipboard: self.clipboard.as_deref(),
         };
         make_owed_host_calls([(&*self.calls, &target)]);
         if let Some(text) = &self.text {
@@ -1828,6 +1865,7 @@ mod tests {
     fn command(command: Command) -> HostEvent {
         HostEvent::Input(InputEvent::Command {
             command,
+            text: String::new(),
             timestamp: now(),
         })
     }
@@ -1891,6 +1929,7 @@ mod tests {
             outbox: Rc::new(Outbox::new(events)),
             clock: Rc::new(RefCell::new(EventClock::new())),
             numbers: Rc::new(TextNumbers::default()),
+            clipboard: None,
         };
         // With `metrics` (the workspace's runs unify it on), an OS time
         // before the FrameTimings epoch is raised to it, and the first
@@ -1908,8 +1947,12 @@ mod tests {
             continues: true,
         };
         let unmark = host.send(TextInputEvent::Unmark, commit);
-        host.command(Command::App(kui_types::CommandId(4)), Some(key));
-        host.command(Command::Copy, None);
+        host.command(
+            Command::App(kui_types::CommandId(4)),
+            String::new(),
+            Some(key),
+        );
+        host.command(Command::Copy, String::new(), None);
         let got: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
         let [
             HostEvent::Input(InputEvent::Text {
@@ -1918,10 +1961,12 @@ mod tests {
             HostEvent::Input(InputEvent::Command {
                 command: Command::App(kui_types::CommandId(4)),
                 timestamp: second,
+                ..
             }),
             HostEvent::Input(InputEvent::Command {
                 command: Command::Copy,
                 timestamp: first,
+                ..
             }),
         ] = got.as_slice()
         else {
@@ -1965,12 +2010,68 @@ mod tests {
         );
         let before = Snapshot::now();
         for _ in 0..64 {
-            host.command(Command::Paste, None);
-            host.command(Command::Undo, Some(key));
+            host.command(Command::Undo, String::new(), Some(key));
+            host.command(Command::SelectAll, String::new(), None);
             while rx.try_recv().is_ok() {}
         }
         let made = Snapshot::now().since(before).allocs();
         assert_eq!(made, 0, "a warm command send allocated {made} times");
+    }
+
+    /// A Paste reads the pasteboard on the main thread: none with no
+    /// pasteboard or an empty one, else its text, which goes down the
+    /// channel with the command, line breaks and all. Sending a Paste whose
+    /// text is read allocates nothing more: the text moves into the event.
+    #[cfg(feature = "testing")]
+    #[test]
+    fn a_paste_reads_the_pasteboard_and_carries_its_text() {
+        use kui_counters::alloc::Snapshot;
+        use kui_host::app::clipboard::MemoryClipboardService;
+        let (events, mut rx) = create_window_channel(WakeSlot::new() as Arc<dyn QueueWaker>);
+        let (calls, _) = HostCallCell::counting(HostWindowId::next());
+        let mut host = MainText {
+            window: Weak::new(),
+            calls,
+            outbox: Rc::new(Outbox::new(events)),
+            clock: Rc::new(RefCell::new(EventClock::new())),
+            numbers: Rc::new(TextNumbers::default()),
+            clipboard: None,
+        };
+        assert_eq!(host.read_clipboard(), None, "no pasteboard");
+        let clipboard = Arc::new(MemoryClipboardService::new());
+        host.clipboard = Some(Arc::clone(&clipboard) as Arc<dyn ClipboardService>);
+        assert_eq!(host.read_clipboard(), None, "an empty pasteboard");
+        clipboard
+            .write_text("a\nb")
+            .expect("the memory board takes it");
+        let text = host.read_clipboard().expect("its text");
+        host.command(Command::Paste, text, None);
+        match rx.try_recv() {
+            Ok(HostEvent::Input(InputEvent::Command {
+                command: Command::Paste,
+                text,
+                ..
+            })) => assert_eq!(text, "a\nb"),
+            other => panic!("the paste: {:?}", other.as_ref().map(kind)),
+        }
+        let texts: Vec<String> = (0..64).map(|at| format!("pasted {at}")).collect();
+        let planted = Snapshot::now();
+        drop(std::hint::black_box(Box::new(0_u64)));
+        assert_eq!(
+            Snapshot::now().since(planted).allocs(),
+            1,
+            "the counter counts"
+        );
+        let before = Snapshot::now();
+        for text in texts {
+            host.command(Command::Paste, text, None);
+            while rx.try_recv().is_ok() {}
+        }
+        let made = Snapshot::now().since(before).allocs();
+        assert_eq!(
+            made, 0,
+            "a paste's send allocated {made} times past its text"
+        );
     }
 
     /// A key-up the full channel refuses waits for room and arrives, so no

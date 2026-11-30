@@ -13,6 +13,7 @@ use kui_counters::alloc::Snapshot;
 use kui_frame::link_thread::LinkControl;
 use kui_frame::{Clock, LinkSink, LinkTick, ManualClock, SlotOutcome};
 use kui_host::app::headless::HeadlessLoop;
+use kui_host::app::host_calls::{HostCallCell, HostCalls};
 use kui_host::app::wake::{WakeReason, WakeSlot};
 use kui_host::app::window_loop::{Iteration, Present, WindowLoop, WindowLoopParts};
 use kui_host::event::{
@@ -209,6 +210,9 @@ impl Step {
 pub struct Harness {
     driver: HeadlessLoop<CoreWindow>,
     env: Env,
+    /// The host calls the window writes, as a runner's cell takes them
+    /// ([`Self::take_host_calls`]).
+    host_calls: Arc<HostCallCell>,
     /// The background the window opened on ([`Self::opened_on`]).
     opened_on: Option<Color>,
     /// The device's raster worker, once started ([`Self::start_glyphs`]):
@@ -242,7 +246,8 @@ impl Harness {
 
     /// [`Self::with_config`], with the window passed through `attach`
     /// before its first frame (a host's slot or cell, as a runner attaches
-    /// them).
+    /// them). A host-call cell attached here replaces the harness's own,
+    /// which then takes nothing ([`Self::take_host_calls`]).
     ///
     /// # Panics
     ///
@@ -376,6 +381,7 @@ impl Harness {
         #[cfg(feature = "metrics")]
         let mut attached_timings = None;
         let mut opened_on = env.background;
+        let (host_calls, _wakes) = HostCallCell::counting(kui_host::window::WindowId::next());
         let driver = HeadlessLoop::with_core(env.period, |wake| {
             let mut drawing = drawing;
             if let Some(drawing) = &mut drawing {
@@ -392,7 +398,8 @@ impl Harness {
                 root,
                 drawing,
             )
-            .with_max_drawable_px(env.max_drawable_px);
+            .with_max_drawable_px(env.max_drawable_px)
+            .with_host_calls(Arc::clone(&host_calls));
             if let Some(bg) = env.background {
                 core = core.with_background(bg);
             }
@@ -426,6 +433,7 @@ impl Harness {
         let mut harness = Self {
             driver,
             env,
+            host_calls,
             opened_on,
             glyphs: None,
             #[cfg(feature = "metrics")]
@@ -747,14 +755,36 @@ impl Harness {
     }
 
     /// Send a menu's `command`, as the host's view sends one when an item
-    /// or its shortcut raises it, so a test drives Undo, Paste or an app's
-    /// item with no menu.
+    /// or its shortcut raises it, so a test drives Undo, Copy or an app's
+    /// item with no menu. A Paste sent here carries no text: [`Self::paste`]
+    /// sends one as the host does.
     pub fn command(&self, command: Command) {
+        self.command_with(command, String::new());
+    }
+
+    /// Send a Paste of `text`, as the host's view sends one after it read
+    /// `text` from the pasteboard on the main thread.
+    pub fn paste(&self, text: &str) {
+        self.command_with(Command::Paste, text.to_owned());
+    }
+
+    /// Send `command` with `text`, stamped now.
+    fn command_with(&self, command: Command, text: String) {
         let now = self.now();
         self.send(WindowEvent::Input(InputEvent::Command {
             command,
+            text,
             timestamp: EventTimestamp::new(now, now, 0),
         }));
+    }
+
+    /// The host calls the window wrote since the last take, as a runner's
+    /// main thread takes them: its cursor and background, the text a Copy
+    /// or a Cut puts on the pasteboard, and the beep a command nothing
+    /// answered owes. Empty when a test attached its own cell
+    /// ([`Self::with_attached`]).
+    pub fn take_host_calls(&self) -> HostCalls {
+        self.host_calls.take()
     }
 
     /// Resize the window to `(width_px, height_px)` device pixels at the

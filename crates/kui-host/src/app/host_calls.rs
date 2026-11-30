@@ -1,6 +1,6 @@
 //! Fire-and-forget host calls: cursor, cursor visibility, pointer grab,
-//! the window's background colour, and the beep for a command nothing
-//! answered.
+//! the window's background colour, the text a Copy or a Cut puts on the
+//! pasteboard, and the beep for a command nothing answered.
 //!
 //! The text view's mode is not one: it rides in the text client's snapshot
 //! (`kui_types::ImeSnapshot::mode`), with the answer it goes with.
@@ -17,7 +17,12 @@
 //! in [`HostCalls::in_order`]'s order ([`make_host_calls`]). The calls are
 //! state: only the newest value of each matters, so the cell never fills,
 //! and a call written while the main thread is busy is made late, with the
-//! newest value.
+//! newest value. So with the pasteboard: two copies between two takes
+//! write the newer, as two copies the main thread made in turn would
+//! leave it. The pasteboard is written on the main thread, so the thread
+//! that builds frames never waits on it (the pasteboard server, or an app
+//! that holds a lazy promise); the text moves into the cell, which costs
+//! no copy of it.
 //!
 //! The host re-arms the latch first, then takes. A write that lands after
 //! the take finds the cell clean and wakes the host again; one that lands
@@ -32,13 +37,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use parking_lot::Mutex;
 use winit::window::{CursorGrabMode, CursorIcon, Window};
 
+use crate::app::clipboard::{ClipboardError, ClipboardService};
 use crate::window::WindowId;
 use kui_types::Color;
 
 /// The host calls a window has written and the host has not taken yet.
 /// Each field is the newest value of one call, `None` when it has not
 /// changed since the last take.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HostCalls {
     /// `Window::set_cursor`.
     pub cursor: Option<CursorIcon>,
@@ -49,6 +55,9 @@ pub struct HostCalls {
     pub grab: Option<CursorGrabMode>,
     /// Native window background colour (`F-219`, `NSWindow` / content layer).
     pub background: Option<Color>,
+    /// The text to put on the pasteboard: a Copy's or a Cut's
+    /// (`kui_core::phase::Lease::write_clipboard`).
+    pub clipboard: Option<String>,
     /// The system beep: a menu's command reached no node that handled it.
     /// Beeps owed between two takes sound once.
     pub beep: bool,
@@ -58,7 +67,20 @@ impl HostCalls {
     /// Whether no call is carried.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        *self == Self::default()
+        let Self {
+            cursor,
+            cursor_visible,
+            grab,
+            background,
+            clipboard,
+            beep,
+        } = self;
+        cursor.is_none()
+            && cursor_visible.is_none()
+            && grab.is_none()
+            && background.is_none()
+            && clipboard.is_none()
+            && !beep
     }
 
     /// Record a pending runtime window background colour change (`F-219`).
@@ -72,17 +94,21 @@ impl HostCalls {
         self.cursor_visible = newer.cursor_visible.or(self.cursor_visible);
         self.grab = newer.grab.or(self.grab);
         self.background = newer.background.or(self.background);
+        if newer.clipboard.is_some() {
+            self.clipboard = newer.clipboard;
+        }
         self.beep |= newer.beep;
     }
 
     /// The calls carried, in the order the host makes them: the cursor's
-    /// three, the background, then the beep.
+    /// three, the background, the pasteboard, then the beep.
     pub fn in_order(self) -> impl Iterator<Item = HostCall> {
         [
             self.cursor.map(HostCall::Cursor),
             self.cursor_visible.map(HostCall::CursorVisible),
             self.grab.map(HostCall::Grab),
             self.background.map(HostCall::Background),
+            self.clipboard.map(HostCall::Clipboard),
             self.beep.then_some(HostCall::Beep),
         ]
         .into_iter()
@@ -91,7 +117,7 @@ impl HostCalls {
 }
 
 /// One call the host makes on a window ([`HostCalls::in_order`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostCall {
     /// `Window::set_cursor`.
     Cursor(CursorIcon),
@@ -101,6 +127,8 @@ pub enum HostCall {
     Grab(CursorGrabMode),
     /// Native window background colour (`F-219`).
     Background(Color),
+    /// Put this text on the pasteboard.
+    Clipboard(String),
     /// The system beep.
     Beep,
 }
@@ -218,15 +246,23 @@ pub trait HostCallTarget {
     fn set_background(&self, color: Color) {
         let _ = color;
     }
+    /// Put `text` on the pasteboard.
+    fn write_clipboard(&self, text: &str) {
+        let _ = text;
+    }
     /// The system beep (macOS: `NSBeep`).
     fn beep(&self) {}
 }
 
-/// A winit window as the host calls' target.
+/// A winit window as the host calls' target, with the pasteboard its
+/// Copy and Cut write.
 #[derive(Clone, Copy)]
 pub struct WindowCalls<'a> {
     /// The window.
     pub window: &'a Window,
+    /// The pasteboard, when the app has one: with none, a copy is dropped
+    /// (and logged).
+    pub clipboard: Option<&'a dyn ClipboardService>,
 }
 
 impl HostCallTarget for WindowCalls<'_> {
@@ -251,11 +287,69 @@ impl HostCallTarget for WindowCalls<'_> {
         let _ = color;
     }
 
+    fn write_clipboard(&self, text: &str) {
+        match self.clipboard {
+            Some(clipboard) => write_clipboard(clipboard, text),
+            None => tracing::warn!(
+                bytes = text.len(),
+                "a copy had no pasteboard to go to: the app opened none"
+            ),
+        }
+    }
+
     fn beep(&self) {
         // The host makes its calls on the main thread, where AppKit's beep
         // is called.
         #[cfg(target_os = "macos")]
         system_beep();
+    }
+}
+
+/// Main thread: put `text` on `clipboard`. A write that fails is logged;
+/// the pasteboard keeps what it held. Each write's time goes to the debug
+/// log, as [`read_clipboard`]'s does.
+pub fn write_clipboard(clipboard: &dyn ClipboardService, text: &str) {
+    let start = tracing::enabled!(tracing::Level::DEBUG).then(std::time::Instant::now);
+    let written = clipboard.write_text(text);
+    if let Some(start) = start {
+        tracing::debug!(
+            micros = start.elapsed().as_micros(),
+            bytes = text.len(),
+            "the pasteboard write returned"
+        );
+    }
+    if let Err(error) = written {
+        tracing::warn!(%error, bytes = text.len(), "the pasteboard refused a copy");
+    }
+}
+
+/// Main thread: the text on `clipboard`, for a Paste.
+///
+/// `None` when it holds none (empty, another type only, or unavailable).
+/// The read waits on the
+/// pasteboard server, and on the app that put the text there when that
+/// app promised it lazily: the main thread waits, never the thread that
+/// builds frames, and a frame the display link raises meanwhile is still
+/// built (the link ticks on its own thread). Each read's time goes to the
+/// debug log, read in a window run with a build that keeps debug events;
+/// a build that compiles them out reads no clock.
+pub fn read_clipboard(clipboard: &dyn ClipboardService) -> Option<String> {
+    let start = tracing::enabled!(tracing::Level::DEBUG).then(std::time::Instant::now);
+    let read = clipboard.read_text();
+    if let Some(start) = start {
+        tracing::debug!(
+            micros = start.elapsed().as_micros(),
+            bytes = read.as_ref().map_or(0, String::len),
+            "the pasteboard read returned"
+        );
+    }
+    match read {
+        Ok(text) if !text.is_empty() => Some(text),
+        Ok(_) | Err(ClipboardError::Empty | ClipboardError::WrongType) => None,
+        Err(error) => {
+            tracing::warn!(%error, "the pasteboard could not be read");
+            None
+        }
     }
 }
 
@@ -298,6 +392,7 @@ pub fn make_host_calls(calls: HostCalls, target: &impl HostCallTarget, id: Windo
                 }
             }
             HostCall::Background(color) => target.set_background(color),
+            HostCall::Clipboard(text) => target.write_clipboard(&text),
             HostCall::Beep => target.beep(),
         }
     }
@@ -372,6 +467,10 @@ mod tests {
 
         fn set_background(&self, color: Color) {
             self.0.lock().push(HostCall::Background(color));
+        }
+
+        fn write_clipboard(&self, text: &str) {
+            self.0.lock().push(HostCall::Clipboard(text.to_owned()));
         }
 
         fn beep(&self) {
@@ -452,6 +551,7 @@ mod tests {
             cursor_visible: Some(true),
             grab: Some(CursorGrabMode::Confined),
             background: Some(bg),
+            clipboard: Some("copied".to_owned()),
             beep: true,
         };
         let recorder = Recorder::default();
@@ -463,10 +563,11 @@ mod tests {
                 HostCall::CursorVisible(true),
                 HostCall::Grab(CursorGrabMode::Confined),
                 HostCall::Background(bg),
+                HostCall::Clipboard("copied".to_owned()),
                 HostCall::Beep,
             ],
-            "background follows the cursor's calls, the beep comes last, and \
-             a failed grab stops nothing after it"
+            "background follows the cursor's calls, then the pasteboard, the \
+             beep comes last, and a failed grab stops nothing after it"
         );
         let only_visible = HostCalls {
             cursor_visible: Some(false),
@@ -515,7 +616,7 @@ mod tests {
             beep: true,
             ..HostCalls::default()
         };
-        cell.write(beep);
+        cell.write(beep.clone());
         cell.write(beep);
         cell.write(cursor(CursorIcon::Pointer));
         assert_eq!(sink.wakes(), 1, "one wake for the drain");
@@ -524,6 +625,55 @@ mod tests {
             [HostCall::Cursor(CursorIcon::Pointer), HostCall::Beep],
         );
         assert!(cell.take().is_empty(), "the beep was taken");
+    }
+
+    /// Two copies within one drain: the pasteboard gets the newer, once, as
+    /// two copies the main thread made in turn would leave it; a newer write
+    /// that carries none keeps it, and a take empties it.
+    #[test]
+    fn the_newest_copy_wins_within_one_drain() {
+        let (cell, sink) = HostCallCell::counting(WindowId::next());
+        for text in ["first", "last"] {
+            cell.write(HostCalls {
+                clipboard: Some(text.to_owned()),
+                ..HostCalls::default()
+            });
+        }
+        cell.write(cursor(CursorIcon::Pointer));
+        assert_eq!(sink.wakes(), 1, "one wake for the drain");
+        let recorder = Recorder::default();
+        make_host_calls(cell.take(), &recorder, WindowId::next());
+        assert_eq!(
+            *recorder.0.lock(),
+            [
+                HostCall::Cursor(CursorIcon::Pointer),
+                HostCall::Clipboard("last".to_owned()),
+            ],
+        );
+        assert!(cell.take().is_empty(), "the copy was taken");
+    }
+
+    /// The pasteboard's read and write through the service, as the host
+    /// makes them: a read of nothing, or of another type, is no text, and
+    /// so is an empty string.
+    #[test]
+    fn the_pasteboard_reads_text_only() {
+        use crate::app::clipboard::{ClipboardImage, MemoryClipboardService};
+        let clipboard = MemoryClipboardService::new();
+        assert_eq!(read_clipboard(&clipboard), None, "empty");
+        write_clipboard(&clipboard, "copied");
+        assert_eq!(read_clipboard(&clipboard).as_deref(), Some("copied"));
+        write_clipboard(&clipboard, "");
+        assert_eq!(read_clipboard(&clipboard), None, "an empty string");
+        let image = ClipboardImage {
+            width: 1,
+            height: 1,
+            bytes: Arc::from(vec![0_u8; 4]),
+        };
+        clipboard
+            .write_image(&image)
+            .expect("the memory board takes it");
+        assert_eq!(read_clipboard(&clipboard), None, "an image only");
     }
 
     /// The cursor hidden and shown again within one drain: the newest
