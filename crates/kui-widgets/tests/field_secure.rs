@@ -30,7 +30,7 @@ use std::time::Instant;
 
 use kui_core::cells::Local;
 use kui_core::input::{
-    Button as Pointer, EditDirection, EditUnit, ImeSnapshot, ImeSnapshotLocal, Input, Key,
+    Button as Pointer, Command, EditDirection, EditUnit, ImeSnapshot, ImeSnapshotLocal, Input, Key,
     Modifiers, NamedKey, Pending, Point, Stamp, Text as InputText, TextCommand, TextEntry,
     TextInput, Utf16Range,
 };
@@ -415,6 +415,16 @@ impl Rig {
         }
     }
 
+    /// A menu's `command` for the focused field, with a Paste's `text` in
+    /// the pending arena, as the window's translation keeps it.
+    fn menu(&mut self, command: Command, text: &str) -> Input {
+        Input::Command {
+            command,
+            text: self.pending.text(text),
+            stamp: now(),
+        }
+    }
+
     /// What the next take publishes, the owner asked again.
     fn take(&mut self) -> ImeSnapshot {
         self.phases.owe_ime();
@@ -769,6 +779,44 @@ fn toggling_secure_off_and_on_follows_the_props() {
     assert!(!format!("{value:?}").contains("hunter2"));
     assert_eq!(rig.shaped(&bullets(7)), (true, 2), "bullets again");
     assert_eq!(rig.take().mode(), ImeMode::Password);
+}
+
+/// A password field's Cut and Copy beep, put nothing on the clipboard and
+/// leave the text as it was (its selection is never handed out); its Paste
+/// inserts. The same field with secure off copies and cuts (the positive
+/// control).
+#[test]
+fn a_password_field_refuses_cut_and_copy_and_takes_a_paste() {
+    let mut rig = Rig::new(true, "hunter2");
+    rig.focus(rig.password);
+    let _ = rig.phases.take_beep();
+    for command in [Command::Copy, Command::Cut] {
+        rig.select_all();
+        let input = rig.menu(command, "");
+        rig.send(&[input]);
+        assert!(rig.phases.take_beep(), "{command:?} beeps");
+        assert_eq!(rig.phases.take_clipboard(), None, "{command:?}");
+        assert_eq!(rig.value().text(), "hunter2", "{command:?}");
+    }
+    let changes = rig.changes();
+    rig.select_all();
+    let paste = rig.menu(Command::Paste, "swordfish");
+    rig.send(&[paste]);
+    assert!(!rig.phases.take_beep(), "a paste is taken");
+    assert_eq!(rig.value().text(), "swordfish");
+    assert_eq!(rig.changes(), changes + 1, "one change");
+    assert_eq!(rig.phases.take_clipboard(), None);
+
+    rig.set_secure(false);
+    rig.select_all();
+    let copy = rig.menu(Command::Copy, "");
+    rig.send(&[copy]);
+    assert!(!rig.phases.take_beep(), "positive control");
+    assert_eq!(rig.phases.take_clipboard().as_deref(), Some("swordfish"));
+    let cut = rig.menu(Command::Cut, "");
+    rig.send(&[cut]);
+    assert_eq!(rig.phases.take_clipboard().as_deref(), Some("swordfish"));
+    assert_eq!(rig.value().text(), "", "positive control: a cut deletes");
 }
 
 /// One warm interaction: its name and what it does to the rig.
