@@ -947,8 +947,10 @@ fn paste_steps(rig: &mut Rig, texts: &[String], select: bool) -> (Steps, u64) {
 /// default bound's bytes; and a refused paste of
 /// exactly `PASTE_CEILING` bytes (no Select All) into field B (the
 /// default bound). It asserts the rule at the default bound on the Latin
-/// row (the longest step at most half the 165 Hz period, 3.03 ms) and the
-/// refused row's median at most 60 µs (1 % of that period) with no shape.
+/// row and on the curated CJK and emoji row (the longest step at most half
+/// the 165 Hz period, 3.03 ms), and the refused row's median at most 60 µs
+/// (1 % of that period) with no shape; that last holds on a quiet machine
+/// (13-14 µs there) and can fail under other builds (27-88 µs).
 /// The pasteboard is read on the main thread before any of this, so
 /// nothing here waits on it. A measurement, run by hand, twice:
 /// `cargo test -p kui-widgets --test field_allocations -- --ignored
@@ -1023,13 +1025,20 @@ fn a_paste_steps_against_the_frame_budget() {
             verdict(longest),
         );
         let (steps, shaped) = paste_steps(&mut wide_rig, &wide, true);
-        let [.., longest] = report(&format!("{name}, curated host faces"), &steps);
+        let [_, p90, longest] = report(&format!("{name}, curated host faces"), &steps);
         println!(
             "{name}, curated host faces: shapes {shaped}; the library holds {faces} faces \
              (IBM Plex Sans and the host's curated fallback list, Apple Color Emoji and the \
              CJK families among them); rule 3: {}",
             verdict(longest),
         );
+        if bytes == DEFAULT_FIELD_MAX_BYTES {
+            assert!(
+                longest <= BUDGET_US,
+                "the CJK and emoji row at the default bound: longest {longest:.0} us \
+                 (p90 {p90:.0} us)"
+            );
+        }
     }
     // One typed key at the end of the default bound's bytes, each step
     // its key's down and up.
