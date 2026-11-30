@@ -87,7 +87,7 @@ struct Board {
     answers: bool,
     /// The menu commands it heard, and the last one's stamps.
     commands: (u32, Option<Stamp>),
-    /// What a Copy puts on the pasteboard, when it copies.
+    /// What a Copy or a Cut puts on the pasteboard, when it copies.
     copies: Option<&'static str>,
     /// The bytes of text the Pastes it heard carried.
     pasted: usize,
@@ -147,8 +147,21 @@ fn short(event: &Event<'_>) -> String {
             ..
         } => format!("key {key:?} {text:?} {command:?}"),
         Event::Text(text) => format!("text {text:?}"),
-        Event::Command { command, text: "" } => format!("command {command:?}"),
-        Event::Command { command, text } => format!("command {command:?} {text:?}"),
+        Event::Command {
+            command,
+            text: "",
+            repeat: false,
+        } => format!("command {command:?}"),
+        Event::Command {
+            command,
+            text,
+            repeat: false,
+        } => format!("command {command:?} {text:?}"),
+        Event::Command {
+            command,
+            text,
+            repeat: true,
+        } => format!("command {command:?} {text:?} repeat"),
     }
 }
 
@@ -190,10 +203,12 @@ impl Body for Board {
                 self.typed += text.len();
                 self.edits += u32::from(!text.is_empty());
             }
-            Event::Command { command, text } => {
+            Event::Command { command, text, .. } => {
                 self.commands = (self.commands.0 + 1, Some(cx.stamp()));
                 self.pasted += text.len();
-                if let (kui_types::Command::Copy, Some(copied)) = (command, self.copies) {
+                if let (kui_types::Command::Copy | kui_types::Command::Cut, Some(copied)) =
+                    (command, self.copies)
+                {
                     cx.lease().write_clipboard(copied);
                 }
             }
@@ -1230,6 +1245,8 @@ fn a_command_nothing_handles_beeps_once() {
         WindowEvent::Input(InputEvent::Command {
             command,
             text: String::new(),
+            seen: 0,
+            repeat: false,
             timestamp: timestamp(at),
         })
     };
@@ -1269,6 +1286,8 @@ fn a_command_keeps_its_os_time() {
     core.event(&WindowEvent::Input(InputEvent::Command {
         command: kui_types::Command::Undo,
         text: String::new(),
+        seen: 0,
+        repeat: false,
         timestamp: EventTimestamp::new(os, received, 0),
     }));
     core.build();
@@ -1369,7 +1388,11 @@ fn the_harness_sees_the_beep_and_the_copy() {
     harness.command(kui_types::Command::Copy);
     harness.steps(1);
     let calls = harness.take_host_calls();
-    assert_eq!(calls.clipboard.as_deref(), Some("last"), "the newer copy");
+    assert_eq!(
+        calls.clipboard,
+        Some((2, Arc::from("last"))),
+        "the newer copy, the window's second write"
+    );
     assert!(!calls.beep, "answered");
     assert!(harness.take_host_calls().is_empty(), "taken once");
 }
@@ -1621,18 +1644,210 @@ fn a_command_frame_allocates_nothing() {
     );
 }
 
-/// A Paste of `text`, as the host sends one after reading the pasteboard.
+/// A Paste of `text`, as the host sends one after reading the pasteboard,
+/// with no clipboard write of the window's taken.
 fn paste(text: &str) -> WindowEvent {
+    paste_event(text, 0, false)
+}
+
+/// A Paste of `text` read when the host had taken the window's clipboard
+/// writes up to `seen`, from a held chord's key repeat when `repeat`.
+fn paste_event(text: &str, seen: u32, repeat: bool) -> WindowEvent {
     WindowEvent::Input(InputEvent::Command {
         command: kui_types::Command::Paste,
         text: text.to_owned(),
+        seen,
+        repeat,
         timestamp: timestamp(Instant::now()),
     })
 }
 
+kui_core::state! {
+    /// A form of one field, for the paste bound through the window.
+    struct Note {
+        text: kui_widgets::FieldState,
+    }
+}
+
+/// One text field of the default paste bound.
+#[derive(PartialEq)]
+struct NoteView {
+    st: StateId<Note>,
+    style: kui_text::StyleId,
+}
+
+impl kui_widgets::Component for NoteView {
+    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut kui_widgets::Ui<'_>) {
+        ui.add(kui_widgets::TextField::of(Note::text(self.st), self.style).width(180.0));
+    }
+}
+
+/// A paste over a text field's bound but under the host's ceiling, sent
+/// through the window's translate as the host sends it: refused, with one
+/// beep and no change; a small paste after it lands; the pending arena,
+/// which copied the refused text, grew at most once.
+#[test]
+fn a_paste_past_the_fields_bound_is_refused_through_the_window() {
+    type NoteField =
+        kui_widgets::TextFieldBody<kui_core::phase::Lens<Note, kui_widgets::FieldState>>;
+    let mut declared = kui_text::DeclaredStyles::new();
+    let style = declared.declare(
+        &kui_text::TextStyle::default()
+            .font_size(14.0)
+            .max_lines(1)
+            .overflow(kui_text::TextOverflow::Visible),
+    );
+    let fonts = kui_app::testing::shared_font_library();
+    let cfg = Config::default().with_text(kui_core::phase::TextConfig::new(fonts, declared));
+    let mut made = None;
+    let mut harness = Harness::with_root(Env::PANEL, cfg, |cx| {
+        let themes = kui_theme_rubber::THEME.install(cx);
+        let st = cx.insert_state(|c| Note {
+            text: kui_widgets::FieldState::new(c),
+        });
+        made = Some(st);
+        themes.root(NoteView { st, style })
+    });
+    let st = made.expect("the form");
+    harness.steps(2);
+    let field = {
+        let phases = harness.core().phases();
+        let mut stack = vec![phases.root()];
+        let mut found = None;
+        while let Some(node) = stack.pop() {
+            if phases.body::<NoteField>(node).is_some() {
+                found = Some(node);
+            }
+            stack.extend(phases.nodes().children(node).expect("mounted").iter());
+        }
+        found.expect("the field")
+    };
+    harness.edit(|lease| lease.focus(Some(field)));
+    harness.steps(1);
+    let text = |harness: &mut Harness| {
+        harness.edit(|lease| {
+            let lease = &*lease;
+            lease.state(st).unwrap().text.text(lease).to_owned()
+        })
+    };
+    let _ = harness.take_host_calls();
+    let growths = harness.core_mut().pending_mut().growths();
+    let over = "o".repeat(kui_widgets::DEFAULT_FIELD_MAX_BYTES + 1);
+    assert!(
+        over.len() < kui_types::PASTE_CEILING,
+        "under the host's ceiling"
+    );
+    harness.paste(&over);
+    harness.steps(1);
+    assert!(harness.take_host_calls().beep, "refused, with a beep");
+    assert_eq!(text(&mut harness), "", "no change");
+    harness.paste("small");
+    harness.steps(1);
+    assert!(!harness.take_host_calls().beep, "the control lands");
+    assert_eq!(text(&mut harness), "small");
+    let grew = harness.core_mut().pending_mut().growths() - growths;
+    assert!(grew <= 1, "the arena grew {grew} times");
+}
+
+/// A Paste's mark survives the window's translate. Through the window
+/// core, with one frame: a Cut, then a Paste read before the cut reached
+/// the pasteboard (mark 0), delivers the cut text, so a field that cut
+/// its text gets it back as it began; the host calls taken after carry
+/// the cut with its write's number. A Paste that saw it (mark 1) delivers
+/// its own read.
+#[test]
+fn seen_survives_the_window_translate() {
+    let log = Log::default();
+    let (calls, _sink) = HostCallCell::counting(WindowId::next());
+    let mut core = Core::with_calls(Some(&log), Some(Arc::clone(&calls)));
+    {
+        let mut lease = core.core.lease();
+        let root = lease.root();
+        lease.body_mut::<Board>(root).unwrap().copies = Some("cut text");
+    }
+    core.build();
+    let _ = calls.take();
+    log.lock().unwrap().clear();
+    core.event(&WindowEvent::Input(InputEvent::Command {
+        command: kui_types::Command::Cut,
+        text: String::new(),
+        seen: 0,
+        repeat: false,
+        timestamp: timestamp(core.now),
+    }));
+    core.event(&paste_event("old text", 0, false));
+    core.build();
+    assert_eq!(
+        *log.lock().unwrap(),
+        ["board command Cut", "board command Paste \"cut text\""]
+    );
+    assert_eq!(calls.take().clipboard, Some((1, Arc::from("cut text"))));
+    log.lock().unwrap().clear();
+    core.event(&paste_event("other", 1, false));
+    core.build();
+    assert_eq!(*log.lock().unwrap(), ["board command Paste \"other\""]);
+}
+
+/// The harness stamps a Paste as a host that took every write the window
+/// had dispatched: a Copy stepped before it is behind its read, so the
+/// read lands; a Cut sent in the same step is not, so the cut text comes
+/// back.
+#[test]
+fn the_harness_stamps_a_paste_with_the_writes_dispatched() {
+    let log = Log::default();
+    let mut harness = Harness::new(Env::PANEL, Board::new());
+    harness.edit(|lease| {
+        setup(lease, Some(&log));
+        let root = lease.root();
+        lease.body_mut::<Board>(root).unwrap().copies = Some("y");
+    });
+    harness.steps(2);
+    log.lock().unwrap().clear();
+    harness.command(kui_types::Command::Copy);
+    harness.steps(1);
+    harness.paste("x");
+    harness.steps(1);
+    assert_eq!(
+        *log.lock().unwrap(),
+        ["board command Copy", "board command Paste \"x\""]
+    );
+    log.lock().unwrap().clear();
+    harness.command(kui_types::Command::Cut);
+    harness.paste("stale");
+    harness.steps(1);
+    assert_eq!(
+        *log.lock().unwrap(),
+        ["board command Cut", "board command Paste \"y\""],
+        "the cut text comes back"
+    );
+}
+
+/// A held chord's Paste reaches the focus as a repeat, and a menu click's
+/// as none, through the window's translate.
+#[test]
+fn a_held_paste_arrives_as_a_repeat() {
+    let log = Log::default();
+    let mut harness = Harness::new(Env::PANEL, Board::new());
+    harness.edit(|lease| setup(lease, Some(&log)));
+    harness.steps(2);
+    log.lock().unwrap().clear();
+    harness.send(paste_event("t", 0, true));
+    harness.send(paste_event("t", 0, false));
+    harness.steps(1);
+    assert_eq!(
+        *log.lock().unwrap(),
+        [
+            "board command Paste \"t\" repeat",
+            "board command Paste \"t\""
+        ]
+    );
+}
+
 /// A frame with a node's Copy allocates the copied text once, and nothing
-/// more: the lease keeps it, the frame moves it into the host-call cell,
-/// and the cell's take hands it over. The other frames allocate nothing.
+/// more: the lease makes it shared (the window keeps it for a Paste read
+/// before it reached the host), the frame hands the host-call cell a
+/// second reference, and the cell's take hands that over. The other frames
+/// allocate nothing.
 #[test]
 fn a_copy_frame_allocates_only_its_text() {
     use kui_counters::alloc::Snapshot;

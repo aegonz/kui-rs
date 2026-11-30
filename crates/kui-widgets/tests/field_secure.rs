@@ -416,11 +416,24 @@ impl Rig {
     }
 
     /// A menu's `command` for the focused field, with a Paste's `text` in
-    /// the pending arena, as the window's translation keeps it.
+    /// the pending arena, as the window's translation keeps it, and its
+    /// mark from a host that took every clipboard write made so far.
     fn menu(&mut self, command: Command, text: &str) -> Input {
+        let seen = if command == Command::Paste {
+            self.phases.clipboard_writes()
+        } else {
+            0
+        };
+        self.menu_seen(command, text, seen)
+    }
+
+    /// [`Self::menu`] with the mark `seen`.
+    fn menu_seen(&mut self, command: Command, text: &str, seen: u32) -> Input {
         Input::Command {
             command,
             text: self.pending.text(text),
+            seen,
+            repeat: false,
             stamp: now(),
         }
     }
@@ -783,7 +796,9 @@ fn toggling_secure_off_and_on_follows_the_props() {
 
 /// A password field's Cut and Copy beep, put nothing on the clipboard and
 /// leave the text as it was (its selection is never handed out); its Paste
-/// inserts. The same field with secure off copies and cuts (the positive
+/// inserts. A refused Copy writes nothing, so it moves no write number: a
+/// Paste read after the window's last write pastes its read, not that
+/// write. The same field with secure off copies and cuts (the positive
 /// control).
 #[test]
 fn a_password_field_refuses_cut_and_copy_and_takes_a_paste() {
@@ -807,15 +822,28 @@ fn a_password_field_refuses_cut_and_copy_and_takes_a_paste() {
     assert_eq!(rig.changes(), changes + 1, "one change");
     assert_eq!(rig.phases.take_clipboard(), None);
 
+    // A write the host took (number 1), which the window keeps.
+    rig.phases.lease().write_clipboard("earlier");
+    assert_eq!(rig.phases.take_clipboard(), Some((1, Arc::from("earlier"))));
+    let seen = rig.phases.clipboard_writes();
+    rig.select_all();
+    let copy = rig.menu(Command::Copy, "");
+    let read = rig.menu_seen(Command::Paste, "read", seen);
+    rig.send(&[copy, read]);
+    assert!(rig.phases.take_beep(), "the Copy beeps");
+    assert_eq!(rig.phases.clipboard_writes(), seen, "it moved no number");
+    assert_eq!(rig.phases.take_clipboard(), None, "it asked no write");
+    assert_eq!(rig.value().text(), "read", "the Paste pastes its read");
+
     rig.set_secure(false);
     rig.select_all();
     let copy = rig.menu(Command::Copy, "");
     rig.send(&[copy]);
     assert!(!rig.phases.take_beep(), "positive control");
-    assert_eq!(rig.phases.take_clipboard().as_deref(), Some("swordfish"));
+    assert_eq!(rig.phases.take_clipboard(), Some((2, Arc::from("read"))));
     let cut = rig.menu(Command::Cut, "");
     rig.send(&[cut]);
-    assert_eq!(rig.phases.take_clipboard().as_deref(), Some("swordfish"));
+    assert_eq!(rig.phases.take_clipboard(), Some((3, Arc::from("read"))));
     assert_eq!(rig.value().text(), "", "positive control: a cut deletes");
 }
 

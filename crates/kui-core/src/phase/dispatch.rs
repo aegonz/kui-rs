@@ -233,6 +233,7 @@
 //! 256.
 
 use std::any::Any;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 mod ime;
@@ -608,18 +609,17 @@ impl Lease<'_> {
     /// Put `text` on the clipboard, as the Edit menu's Cut and Copy do: the
     /// host writes it to the pasteboard on its own thread, after this
     /// dispatch or frame, so nothing here waits on the pasteboard. The last
-    /// write before the host takes it wins. It copies `text` (one
-    /// allocation, the clipboard's own, unless a write since the last take
-    /// left room).
+    /// write before the host takes it wins. Each write moves the window's
+    /// count of them ([`Phases::clipboard_writes`]), and the window keeps
+    /// the text until a Paste that saw it, or the next write, so a Paste
+    /// the host read before this write reached it pastes this text
+    /// ([`crate::input::Event::Command`]). It copies `text` once (one
+    /// allocation), and frees the text the last write kept.
     pub fn write_clipboard(&mut self, text: &str) {
+        let ime = &mut self.phases.input.ime;
+        ime.clipboard_writes = ime.clipboard_writes.wrapping_add(1);
+        ime.clipboard = Some(Arc::from(text));
         self.phases.input.copied = true;
-        match &mut self.phases.input.ime.clipboard {
-            Some(owed) => {
-                owed.clear();
-                owed.push_str(text);
-            }
-            owed @ None => *owed = Some(text.to_owned()),
-        }
     }
 
     /// Ask the host for the system beep: what the user asked cannot be
@@ -1108,16 +1108,30 @@ impl Phases {
     }
 
     /// The text a node put on the clipboard since the last take
-    /// ([`Lease::write_clipboard`]), the last write winning: the host
-    /// writes it to the pasteboard on its own thread. Taken with its
-    /// allocation, which the next write makes again. With nothing written
-    /// it reads one flag, not the boxed text state.
-    pub fn take_clipboard(&mut self) -> Option<String> {
+    /// ([`Lease::write_clipboard`]), the last write winning, with that
+    /// write's number ([`Self::clipboard_writes`]): the host writes it to
+    /// the pasteboard on its own thread and records the number, which its
+    /// next Paste carries back as `seen`
+    /// ([`crate::input::Input::Command`]). The window keeps its own
+    /// reference to the text; the take clones it (no copy). With nothing
+    /// written it reads one flag, not the boxed text state.
+    pub fn take_clipboard(&mut self) -> Option<(u32, Arc<str>)> {
         if std::mem::replace(&mut self.input.copied, false) {
-            self.input.ime.clipboard.take()
+            let ime = &self.input.ime;
+            ime.clipboard
+                .as_ref()
+                .map(|text| (ime.clipboard_writes, Arc::clone(text)))
         } else {
             None
         }
+    }
+
+    /// The number of the window's last clipboard write, wrapping
+    /// ([`Lease::write_clipboard`]); 0 before the first. A host that took
+    /// every write the window handed over stamps a Paste with it.
+    #[must_use]
+    pub fn clipboard_writes(&self) -> u32 {
+        self.input.ime.clipboard_writes
     }
 
     /// When the input needs a dispatch of its own: an armed long press's
@@ -1354,9 +1368,13 @@ impl Phases {
             Input::Key { .. } => self.key_input(input, arena, stamp, now),
             Input::Text { input, entry, .. } => self.text_input(input, entry, arena, stamp, now),
             Input::Modifiers { .. } => {}
-            Input::Command { command, text, .. } => {
-                self.command_input(command, text.of(arena), stamp, now);
-            }
+            Input::Command {
+                command,
+                text,
+                seen,
+                repeat,
+                ..
+            } => self.command_input(command, text.of(arena), seen, repeat, stamp, now),
         }
     }
 
@@ -1417,20 +1435,64 @@ impl Phases {
     }
 
     /// A menu's command ([`Input::Command`]): along the key route, as a
-    /// key goes. A focus that takes text gets Select All as the text
-    /// command, after a captor that is not the focus, which hears it as
-    /// the command first. One no node handles owes the host a beep. A
+    /// key goes. A Paste whose host read the pasteboard before a clipboard
+    /// write of this window reached it (`seen` behind the window's count)
+    /// carries the window's kept text in place of the read; one that saw
+    /// the last write carries its read, and releases the kept text once
+    /// the host has it ([`Event::Command`]).
+    #[inline(never)]
+    fn command_input(
+        &mut self,
+        command: Command,
+        text: &str,
+        seen: u32,
+        repeat: bool,
+        stamp: Stamp,
+        now: Instant,
+    ) {
+        if command == Command::Paste {
+            if seen != self.input.ime.clipboard_writes {
+                if let Some(kept) = self.input.ime.clipboard.clone() {
+                    self.route_command(command, &kept, repeat, stamp, now);
+                    return;
+                }
+            } else if !self.input.copied {
+                // The host has the last write: the window's copy goes,
+                // freed after the delivery.
+                let released = self.input.ime.clipboard.take();
+                self.route_command(command, text, repeat, stamp, now);
+                drop(released);
+                return;
+            }
+        }
+        self.route_command(command, text, repeat, stamp, now);
+    }
+
+    /// `command` along the key route, as a key goes. A focus that takes
+    /// text gets Select All as the text command, after a captor that is
+    /// not the focus, which hears it as the command first. One no node
+    /// handles owes the host a beep, unless it is a held chord's repeat. A
     /// command leaves the key modality as it was, shortcut or click in the
     /// menu; a focus its handler takes is the keyboard's
     /// ([`Event::cause`]).
-    #[inline(never)]
-    fn command_input(&mut self, command: Command, text: &str, stamp: Stamp, now: Instant) {
-        let event = Event::Command { command, text };
+    fn route_command(
+        &mut self,
+        command: Command,
+        text: &str,
+        repeat: bool,
+        stamp: Stamp,
+        now: Instant,
+    ) {
+        let event = Event::Command {
+            command,
+            text,
+            repeat,
+        };
         let by = match (command, self.text_owner()) {
             (Command::SelectAll, Some(owner)) => self.select_all(owner, &event, stamp, now),
             _ => self.key_route(&event, stamp, now),
         };
-        if by.is_none() {
+        if by.is_none() && !repeat {
             self.input.beep = true;
         }
     }

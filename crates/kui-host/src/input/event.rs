@@ -273,6 +273,16 @@ pub enum InputEvent {
         /// window's thread never waits on the pasteboard; empty (no
         /// allocation) for any other command.
         text: String,
+        /// A Paste's mark of order: the number of the window's last
+        /// clipboard write the host had taken
+        /// ([`crate::app::host_calls::HostCallCell::clipboard_taken`]) when it read
+        /// the pasteboard, sampled after it ran the calls it owed and
+        /// before the read. The window pastes its own last write instead
+        /// when this is behind it. 0 for any other command.
+        seen: u32,
+        /// The command came from a held chord's key repeat; false for a
+        /// click on a menu item and for the chord's press.
+        repeat: bool,
         /// Event timestamp: the key's OS time when a shortcut raised it,
         /// else its receipt.
         timestamp: EventTimestamp,

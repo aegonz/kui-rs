@@ -31,7 +31,8 @@ pub use ime::{
 };
 pub use menu::{
     CheckedBar, Command, CommandId, CommandIndex, Item, Menu, MenuError, MenuRule, Modifiers,
-    NamedKey, RESERVED_CHORDS, STANDARD_BAR, Shortcut, ShortcutKey, assert_bar, check_bar,
+    NamedKey, PASTE_CEILING, RESERVED_CHORDS, STANDARD_BAR, Shortcut, ShortcutKey, assert_bar,
+    check_bar,
 };
 pub use srgb8::srgb8_to_linear;
 pub use subpixel::{SUBPIXEL_BINS, subpixel_split};

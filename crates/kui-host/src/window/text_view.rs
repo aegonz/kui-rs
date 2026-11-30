@@ -247,8 +247,8 @@ use objc2_foundation_03::{
 };
 
 use kui_types::{
-    Command, CommandId, EditDirection, EditUnit, ImeMode, ImeSnapshot, Point, Rect, TextCommand,
-    TextEntry, Utf16Range,
+    Command, CommandId, EditDirection, EditUnit, ImeMode, ImeSnapshot, PASTE_CEILING, Point, Rect,
+    TextCommand, TextEntry, Utf16Range,
 };
 
 use crate::app::ime_overlay::{Accessory, ImeOverlay};
@@ -277,10 +277,14 @@ pub type TextViewRef = Retained<TextView>;
 /// What the text view needs from the app that owns its window. Main thread
 /// only.
 pub trait TextHost {
-    /// Make the window's owed host calls (the cursor's and the
-    /// background's), as the host does at each turn, and send on the
-    /// events its outbox holds.
-    fn make_calls(&self);
+    /// Make the window's owed host calls (the cursor's, the background's
+    /// and the pasteboard's), as the host does at each turn, and send on
+    /// the events its outbox holds. Returns the number of the window's last
+    /// clipboard write the host has taken
+    /// (`crate::app::host_calls::HostCallCell::clipboard_taken`), read
+    /// after the calls: the mark a Paste read next carries. 0 when the
+    /// window is gone.
+    fn make_calls(&self) -> u32;
     /// Number `input` and send it down the window's channel: stamped with
     /// the key's OS time when it was raised inside the view's own
     /// `keyDown:` (`from.key`), else with its receipt. Returns its number.
@@ -290,7 +294,20 @@ pub trait TextHost {
     /// stamped with `key`, the OS time of the key-down that raised it, else
     /// with its receipt (a menu click). It takes no number: the channel
     /// keeps it in order with the inputs around it.
-    fn command(&self, command: Command, text: String, key: Option<KeyTime>);
+    ///
+    /// `seen`: a Paste's mark of order, the number [`Self::make_calls`]
+    /// returned before the pasteboard was read (0 for any other command);
+    /// the window pastes its own last write instead when the read came
+    /// before it. `repeat`: a held chord's key repeat raised it (false for
+    /// a click and for the press), so a refusal owes no beep.
+    fn command(
+        &self,
+        command: Command,
+        text: String,
+        seen: u32,
+        repeat: bool,
+        key: Option<KeyTime>,
+    );
     /// The text on the pasteboard, for a Paste, read here on the main
     /// thread (`crate::app::host_calls::read_clipboard`); `None` when it
     /// holds none or the app opened no pasteboard.
@@ -1181,7 +1198,7 @@ impl TextView {
         let view = Weak::from_retained(&this);
         let _ = this.ivars().wake.set(MainWakeSource::new(move || {
             if let Some(view) = view.load() {
-                view.make_calls();
+                let _ = view.make_calls();
                 view.sync();
             }
         }));
@@ -1563,11 +1580,10 @@ impl TextView {
         })
     }
 
-    /// The owed host calls ([`TextHost::make_calls`]).
-    fn make_calls(&self) {
-        if let Some(host) = self.ivars().host.get() {
-            host.make_calls();
-        }
+    /// The owed host calls ([`TextHost::make_calls`]); the number of the
+    /// last clipboard write taken, 0 with no host.
+    fn make_calls(&self) -> u32 {
+        self.ivars().host.get().map_or(0, |host| host.make_calls())
     }
 
     /// `rect`, in this view's coordinates, on the screen; as it is with no
@@ -1810,15 +1826,24 @@ trait MenuView: ModeView {
     /// The key-down AppKit is dispatching, if it is dispatching one
     /// (`NSApp.currentEvent`).
     fn current_key(&self) -> Option<KeyDown>;
-    /// Send `command` down the window's channel with `text`, stamped with
-    /// `key` ([`TextHost::command`]).
-    fn command(&self, command: Command, text: String, key: Option<KeyTime>);
+    /// Send `command` down the window's channel with `text`, a Paste's
+    /// mark `seen` and whether a key `repeat` raised it, stamped with `key`
+    /// ([`TextHost::command`]).
+    fn command(
+        &self,
+        command: Command,
+        text: String,
+        seen: u32,
+        repeat: bool,
+        key: Option<KeyTime>,
+    );
     /// The text on the pasteboard ([`TextHost::read_clipboard`]).
     fn read_clipboard(&self) -> Option<String>;
     /// Make the window's owed host calls ([`TextHost::make_calls`]), so a
     /// Cut or a Copy the window's thread has handed over reaches the
-    /// pasteboard before a Paste reads it.
-    fn owed_calls(&self);
+    /// pasteboard before a Paste reads it. Returns the number of the last
+    /// clipboard write the host has taken, read after the calls.
+    fn owed_calls(&self) -> u32;
     /// Sound the system's beep.
     fn beep(&self);
 
@@ -1866,9 +1891,13 @@ trait MenuView: ModeView {
     /// and the text goes down the channel with the command. The window's
     /// owed host calls are made first, so a Cut or a Copy its thread has
     /// handed over is on the pasteboard before the read (one atomic load
-    /// when none is owed). A pasteboard with no text refuses it, as an item
-    /// that cannot act: a beep (not for a repeat), no command, and the
-    /// composition left alone.
+    /// when none is owed), and the number of the last write the host took
+    /// is sampled then, between the calls and the read: the Paste carries
+    /// it (`seen`), so the window pastes its own newer write when one had
+    /// not reached the host yet. A pasteboard with no text refuses it, as
+    /// an item that cannot act: a beep (not for a repeat), no command, and
+    /// the composition left alone; so does a text longer than
+    /// [`kui_types::PASTE_CEILING`], whose size is logged.
     fn act(&self, action: MenuAction, app: Option<CommandId>, window: bool) -> Act {
         let key = self.offered().take().or_else(|| self.current_key());
         self.latest();
@@ -1888,13 +1917,22 @@ trait MenuView: ModeView {
         // A Paste's text, read before the commit: a pasteboard with no text
         // refuses it with the composition left alone.
         let mut text = String::new();
+        let mut seen = 0;
         if let Act::Send {
             command: Command::Paste,
             ..
         } = act
         {
-            self.owed_calls();
+            seen = self.owed_calls();
             match self.read_clipboard() {
+                Some(pasted) if pasted.len() > PASTE_CEILING => {
+                    tracing::warn!(
+                        bytes = pasted.len(),
+                        ceiling = PASTE_CEILING,
+                        "a paste past the host's ceiling was refused"
+                    );
+                    act = Act::Refuse;
+                }
                 Some(pasted) => text = pasted,
                 None => act = Act::Refuse,
             }
@@ -1917,7 +1955,7 @@ trait MenuView: ModeView {
                         },
                     );
                 }
-                self.command(command, text, at);
+                self.command(command, text, seen, repeat, at);
             }
             Act::Refuse | Act::Nothing | Act::Window => {}
         }
@@ -2074,9 +2112,16 @@ impl MenuView for TextView {
             .map(|event| key_down(&event))
     }
 
-    fn command(&self, command: Command, text: String, key: Option<KeyTime>) {
+    fn command(
+        &self,
+        command: Command,
+        text: String,
+        seen: u32,
+        repeat: bool,
+        key: Option<KeyTime>,
+    ) {
         if let Some(host) = self.ivars().host.get() {
-            host.command(command, text, key);
+            host.command(command, text, seen, repeat, key);
         }
     }
 
@@ -2084,8 +2129,8 @@ impl MenuView for TextView {
         self.ivars().host.get()?.read_clipboard()
     }
 
-    fn owed_calls(&self) {
-        self.make_calls();
+    fn owed_calls(&self) -> u32 {
+        self.make_calls()
     }
 
     fn beep(&self) {
@@ -2838,12 +2883,24 @@ mod tests {
         /// The key-down AppKit is dispatching.
         current: Cell<Option<KeyDown>>,
         /// The text the pasteboard holds, if any.
-        pasteboard: Cell<Option<&'static str>>,
+        pasteboard: RefCell<Option<String>>,
         /// The text each Paste sent carried, in order.
         pasted: RefCell<Vec<String>>,
+        /// The host's number of the last clipboard write taken
+        /// (`HostCallCell::clipboard_taken`): the owed calls move it on by
+        /// one, and so does the read, so a mark sampled anywhere but
+        /// between the two shows.
+        taken: Cell<u32>,
+        /// Each command sent, with its mark and its repeat flag, in order.
+        sent: RefCell<Vec<(Command, u32, bool)>>,
     }
 
     impl FakeView {
+        /// Put `text` on the pasteboard, or empty it.
+        fn hold(&self, text: Option<&str>) {
+            *self.pasteboard.borrow_mut() = text.map(str::to_owned);
+        }
+
         /// In a window that is `key`, the view its first responder, the
         /// mode `Disabled`; secure input makes `secure`'s calls.
         fn new(key: bool, secure: fn(bool) -> bool) -> Self {
@@ -2867,8 +2924,10 @@ mod tests {
                 handling: Cell::new(false),
                 pending: Cell::new(None),
                 current: Cell::new(None),
-                pasteboard: Cell::new(Some("pasted")),
+                pasteboard: RefCell::new(Some("pasted".to_owned())),
                 pasted: RefCell::new(Vec::new()),
+                taken: Cell::new(0),
+                sent: RefCell::new(Vec::new()),
             }
         }
 
@@ -3013,11 +3072,19 @@ mod tests {
             self.current.get()
         }
 
-        fn command(&self, command: Command, text: String, key: Option<KeyTime>) {
+        fn command(
+            &self,
+            command: Command,
+            text: String,
+            seen: u32,
+            repeat: bool,
+            key: Option<KeyTime>,
+        ) {
             // A channel send: no turn runs inside it.
             self.calls
                 .borrow_mut()
                 .push((Call::Command(command, key), self.in_force()));
+            self.sent.borrow_mut().push((command, seen, repeat));
             if command == Command::Paste {
                 self.pasted.borrow_mut().push(text);
             } else {
@@ -3028,12 +3095,15 @@ mod tests {
         fn read_clipboard(&self) -> Option<String> {
             // The pasteboard server: no turn runs inside it.
             self.calls.borrow_mut().push((Call::Read, self.in_force()));
-            self.pasteboard.get().map(str::to_owned)
+            self.taken.set(self.taken.get() + 1);
+            self.pasteboard.borrow().clone()
         }
 
-        fn owed_calls(&self) {
+        fn owed_calls(&self) -> u32 {
             // The host's calls on the window: no turn runs inside them.
             self.calls.borrow_mut().push((Call::Calls, self.in_force()));
+            self.taken.set(self.taken.get() + 1);
+            self.taken.get()
         }
 
         fn beep(&self) {
@@ -3611,7 +3681,7 @@ mod tests {
         use Call::{Beep, Command as Sent, Discard, Read, Tell};
         for mode in [ImeMode::Disabled, ImeMode::Text, ImeMode::Password] {
             let view = menu_view(mode);
-            view.pasteboard.set(Some("a\nb"));
+            view.hold(Some("a\nb"));
             view.act(MenuAction::Paste, None, false);
             assert_eq!(
                 menu_calls(&view),
@@ -3622,7 +3692,7 @@ mod tests {
         }
         let view = menu_view(ImeMode::Text);
         composing(&view);
-        view.pasteboard.set(None);
+        view.hold(None);
         for (current, beeps) in [
             (Some(key(false)), true),
             (Some(key(true)), false),
@@ -3636,7 +3706,7 @@ mod tests {
         assert_eq!(view.marked.get(), 1, "the composition is left alone");
         assert!(view.told.borrow().is_empty() && view.pasted.borrow().is_empty());
         // The control: text on the pasteboard commits, then sends it.
-        view.pasteboard.set(Some("x"));
+        view.hold(Some("x"));
         view.current.set(Some(key(false)));
         view.act(MenuAction::Paste, None, false);
         assert_eq!(
@@ -3671,7 +3741,7 @@ mod tests {
         let view = menu_view(ImeMode::Text);
         composing(&view);
         for pasteboard in [Some("x"), None] {
-            view.pasteboard.set(pasteboard);
+            view.hold(pasteboard);
             view.act(MenuAction::Paste, None, false);
             assert_eq!(order(&view), [Call::Calls, Call::Read], "{pasteboard:?}");
         }
@@ -3685,6 +3755,103 @@ mod tests {
             view.act(action, None, false);
             assert!(order(&view).is_empty(), "{action:?}");
         }
+    }
+
+    /// The owed calls, the read, the commit, the command and the beep a
+    /// menu action makes, in order.
+    fn paste_calls(view: &FakeView) -> Vec<Call> {
+        view.take_calls()
+            .into_iter()
+            .map(|(call, _)| call)
+            .filter(|call| {
+                matches!(
+                    call,
+                    Call::Calls
+                        | Call::Read
+                        | Call::Discard
+                        | Call::Tell
+                        | Call::Command(..)
+                        | Call::Beep
+                )
+            })
+            .collect()
+    }
+
+    /// A Paste carries the number of the last clipboard write the host
+    /// took, sampled after the owed calls and before the read (the fake's
+    /// calls move it to 1, its read to 2): the window then knows which of
+    /// its writes the read could have seen. A refused Paste sends nothing;
+    /// a held chord's repeat says so; every other command carries 0.
+    #[test]
+    fn a_paste_carries_the_number_read_after_the_owed_calls() {
+        use Call::{Calls, Command as Sent, Read};
+        let view = menu_view(ImeMode::Text);
+        view.act(MenuAction::Paste, None, false);
+        assert_eq!(
+            paste_calls(&view),
+            [Calls, Read, Sent(Command::Paste, None)]
+        );
+        assert_eq!(view.taken.get(), 2, "the read came after the sample");
+        assert_eq!(view.sent.take(), [(Command::Paste, 1, false)]);
+        view.hold(None);
+        view.taken.set(0);
+        assert_eq!(view.act(MenuAction::Paste, None, false), Act::Refuse);
+        assert!(view.sent.take().is_empty(), "a refused Paste sends nothing");
+        view.hold(Some("x"));
+        view.taken.set(0);
+        view.current.set(Some(key(true)));
+        view.act(MenuAction::Paste, None, false);
+        assert_eq!(view.sent.take(), [(Command::Paste, 1, true)], "a repeat");
+        view.current.set(None);
+        view.taken.set(0);
+        for action in [
+            MenuAction::Undo,
+            MenuAction::Redo,
+            MenuAction::Cut,
+            MenuAction::Copy,
+            MenuAction::SelectAll,
+            MenuAction::App,
+        ] {
+            view.take_snapshot(&selecting());
+            view.act(action, Some(CommandId(2)), false);
+            let sent = view.sent.take();
+            assert_eq!(sent.len(), 1, "{action:?}");
+            assert_eq!(sent[0].1, 0, "{action:?} carries no mark");
+            assert!(!sent[0].2, "{action:?}: a click is no repeat");
+        }
+        let _ = view.take_calls();
+        assert_eq!(view.taken.get(), 0, "no other action makes the calls");
+    }
+
+    /// A pasteboard text longer than the host's ceiling is refused as one
+    /// with none: a beep (not for a repeat), no command and the composition
+    /// left alone. A text of exactly the ceiling is sent whole.
+    #[test]
+    fn a_paste_past_the_ceiling_is_refused_at_the_host() {
+        use Call::{Beep, Calls, Command as Sent, Discard, Read, Tell};
+        let view = menu_view(ImeMode::Text);
+        composing(&view);
+        view.hold(Some(&"x".repeat(PASTE_CEILING + 1)));
+        view.current.set(Some(key(false)));
+        assert_eq!(view.act(MenuAction::Paste, None, false), Act::Refuse);
+        assert_eq!(paste_calls(&view), [Calls, Read, Beep]);
+        view.current.set(Some(key(true)));
+        assert_eq!(view.act(MenuAction::Paste, None, false), Act::Refuse);
+        assert_eq!(paste_calls(&view), [Calls, Read], "a repeat beeps not");
+        assert!(view.sent.borrow().is_empty() && view.pasted.borrow().is_empty());
+        assert!(view.told.borrow().is_empty());
+        assert_eq!(view.marked.get(), 1, "the composition is left alone");
+        view.hold(Some(&"x".repeat(PASTE_CEILING)));
+        view.current.set(Some(key(false)));
+        assert!(matches!(
+            view.act(MenuAction::Paste, None, false),
+            Act::Send { .. }
+        ));
+        assert_eq!(
+            paste_calls(&view),
+            [Calls, Read, Discard, Tell, Sent(Command::Paste, Some(at()))]
+        );
+        assert_eq!(view.pasted.borrow()[0].len(), PASTE_CEILING, "whole");
     }
 
     /// While the input context has an event the view never calls into it
@@ -4057,6 +4224,7 @@ mod tests {
         view.calls.borrow_mut().reserve(256);
         view.told.borrow_mut().reserve(64);
         view.pasted.borrow_mut().reserve(64);
+        view.sent.borrow_mut().reserve(256);
         let before = crate::alloc_counter::thread_snapshot();
         drop(std::hint::black_box(Box::new(0_u64)));
         let planted = crate::alloc_counter::thread_snapshot().delta_since(before);

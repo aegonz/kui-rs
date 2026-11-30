@@ -40,6 +40,26 @@ pub enum Command {
     App(CommandId),
 }
 
+/// The longest text a host sends with a Paste, in bytes: it refuses a
+/// longer pasteboard text as it refuses an empty one (a beep, nothing
+/// sent), and sends one of exactly this length.
+///
+/// It exists only because the window's thread copies a Paste's text into
+/// its input queue's arena (kui-app's `translate`), and the arena keeps
+/// what it grew to (kui-core's `Pending`). It is not a widget's limit, and
+/// the host never learns a widget's limit: a handler whose work grows with
+/// the text bounds it itself (kui-widgets' `TextField::max_bytes`). F-549
+/// (a Paste's text moved into the queue, not copied) deletes it.
+///
+/// Its value follows one rule: the arena's copy of a text this long costs
+/// at most 1 % of the fastest display period in KUI's native-refresh
+/// contract (165 Hz: 60 us) at its median. The copy measured 33-42 us per
+/// MiB (kui-host `tests/pasteboard_read.rs`, three runs), and a refused
+/// paste of this length costs one dispatch and frame of at most 60 us at
+/// the median (kui-widgets `field_allocations`,
+/// `a_paste_steps_against_the_frame_budget`).
+pub const PASTE_CEILING: usize = 1 << 20;
+
 /// The modifier keys a shortcut holds, named for what they do on every
 /// platform.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]

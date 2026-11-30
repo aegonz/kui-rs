@@ -35,17 +35,21 @@ pub mod text_view {
 
     /// What a text view needs from the app that owns its window.
     pub trait TextHost {
-        /// Make the window's owed host calls.
-        fn make_calls(&self);
+        /// Make the window's owed host calls; the number of the last
+        /// clipboard write the host has taken.
+        fn make_calls(&self) -> u32;
         /// Number `input`, send it down the window's channel, and return
         /// its number.
         fn send(&self, input: TextInputEvent, from: TextFrom) -> TextEntry;
-        /// Send `command` down the window's channel, with a Paste's text,
-        /// stamped with the time of the key-down that raised it.
+        /// Send `command` down the window's channel, with a Paste's text
+        /// and mark, and whether a key repeat raised it, stamped with the
+        /// time of the key-down that raised it.
         fn command(
             &self,
             command: kui_types::Command,
             text: String,
+            seen: u32,
+            repeat: bool,
             key: Option<crate::input::KeyTime>,
         );
         /// The text on the pasteboard, for a Paste.

@@ -14,8 +14,15 @@
 //! - a warm menu Paste with no line break into the focused field `0` (its
 //!   text comes in the pending arena), one with line breaks `1` (kui-text's
 //!   copy with the breaks as spaces), and a Cut or a Copy `1`, the
-//!   clipboard's copy of its text, with a planted allocation in a Paste's
-//!   count as its control;
+//!   clipboard's shared copy of its text, which the window keeps for a
+//!   Paste read before it, with a planted allocation in a Paste's count as
+//!   its control;
+//! - the clipboard's order: a Paste that saw the window's last write `0`,
+//!   one read before it (which pastes the window's kept copy) `0`, and two
+//!   writes in one dispatch `2`, each with a planted control;
+//! - a paste past a default field's bound (64 KiB, with line breaks) `0`
+//!   allocations and `0` shapes: it is refused before it is folded or
+//!   copied;
 //! - typing a brand-new unseen string reports its allocation count and adds
 //!   `0` allocations beyond a twin bare `TextEngine::shape` miss on the same
 //!   string, with `Pending::growths() == 0`, `over_reserve == 0`, and
@@ -37,11 +44,12 @@ use kui_core::visits::Visits;
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_records::{DeltaCapacity, FrameDelta};
 use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextOverflow, TextStyle};
+use kui_types::PASTE_CEILING;
 use kui_widgets::feel::Recipe;
 use kui_widgets::theme::Srgb;
 use kui_widgets::{
-    Component, Feel, FeelId, FieldState, Finish, Palette, PaletteId, Part, Scheme, SchemeId,
-    TextField, TextFieldBody, Theme, Themes, Token, Ui,
+    Component, DEFAULT_FIELD_MAX_BYTES, Feel, FeelId, FieldState, Finish, Palette, PaletteId, Part,
+    Scheme, SchemeId, TextField, TextFieldBody, Theme, Themes, Token, Ui,
 };
 
 #[global_allocator]
@@ -103,10 +111,13 @@ impl Component for AllocScreen {
         let st = self.st.expect("attached");
         ui.padding(EdgeInsets::all(12.0), |ui| {
             ui.column(Flex::column().gap(10.0), |ui| {
+                // A takes any paste (the measurement's long rows); B keeps
+                // the default bound (the refused rows).
                 ui.add(
                     TextField::of(FormAllocState::a(st), self.style)
                         .placeholder("Field A")
-                        .width(140.0),
+                        .width(140.0)
+                        .max_bytes(usize::MAX),
                 );
                 ui.add(
                     TextField::of(FormAllocState::b(st), self.style)
@@ -197,6 +208,11 @@ struct Rig {
 
 impl Rig {
     fn new() -> Self {
+        Self::with_fonts(library())
+    }
+
+    /// A rig whose text shapes with `fonts`.
+    fn with_fonts(fonts: Arc<FontLibrary>) -> Self {
         let mut declared = DeclaredStyles::new();
         let style = declared.declare(
             &TextStyle::default()
@@ -209,7 +225,7 @@ impl Rig {
             rows: 32,
             ..Config::default()
         }
-        .with_text(TextConfig::new(library(), declared));
+        .with_text(TextConfig::new(fonts, declared));
         let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
         unrooted.set_viewport(320, 180, 2.0);
         let (st, themes, slate, teal, alt) = {
@@ -428,6 +444,8 @@ fn warm_field_caret_selection_scroll_focus_and_cached_typing_allocate_nothing() 
                 .map(|command| Input::Command {
                     command,
                     text: InputText::EMPTY,
+                    seen: 0,
+                    repeat: false,
                     stamp: Stamp::at(Instant::now()),
                 })
                 .to_vec(),
@@ -588,13 +606,51 @@ fn assert_switches_and_unseen_string(rig: &mut Rig) {
 }
 
 /// A menu `command` for the focused field, with `text` (a Paste's) kept in
-/// the pending arena, as the window's translation keeps it.
+/// the pending arena, as the window's translation keeps it; a Paste's mark
+/// from a host that took every clipboard write made so far.
 fn menu(rig: &mut Rig, command: Command, text: &str) -> Input {
+    let seen = if command == Command::Paste {
+        rig.phases.clipboard_writes()
+    } else {
+        0
+    };
+    menu_seen(rig, command, text, seen)
+}
+
+/// [`menu`] with the mark `seen`.
+fn menu_seen(rig: &mut Rig, command: Command, text: &str, seen: u32) -> Input {
     Input::Command {
         command,
         text: rig.pending.text(text),
+        seen,
+        repeat: false,
         stamp: Stamp::at(Instant::now()),
     }
+}
+
+/// A rig past its cold frame and warmed up, field A focused; field B's
+/// middle.
+fn warm_rig() -> (Rig, Point) {
+    warm_rig_with(library())
+}
+
+/// [`warm_rig`], its text shaped with `fonts`.
+fn warm_rig_with(fonts: Arc<FontLibrary>) -> (Rig, Point) {
+    let mut rig = Rig::with_fonts(fonts);
+    rig.frame(true);
+    let fields = nodes_of::<TextFieldBody<Lens<FormAllocState, FieldState>>>(&rig.phases);
+    let b_a = bounds_of(&rig.phases, fields[0]);
+    let b_b = bounds_of(&rig.phases, fields[1]);
+    let left_a = Point::new(b_a[0] + 18.0, 0.5 * (b_a[1] + b_a[3]));
+    let right_a = Point::new(b_a[2] - 12.0, 0.5 * (b_a[1] + b_a[3]));
+    let mid_b = Point::new(0.5 * (b_b[0] + b_b[2]), 0.5 * (b_b[1] + b_b[3]));
+    rig.warm_up(left_a, right_a, mid_b, Point::new(300.0, 170.0));
+    (rig, mid_b)
+}
+
+/// The text the host's take of the clipboard carries, if any.
+fn taken(rig: &mut Rig) -> Option<Arc<str>> {
+    rig.phases.take_clipboard().map(|(_, text)| text)
 }
 
 #[test]
@@ -621,7 +677,7 @@ fn a_fields_cut_and_copy_allocate_only_their_text_and_a_paste_nothing() {
             ];
             rig.send(&inputs);
         });
-        assert_eq!(rig.phases.take_clipboard().as_deref(), Some(PASTED));
+        assert_eq!(taken(rig).as_deref(), Some(PASTED));
         let (paste, ()) = allocations(|| {
             let paste = menu(rig, Command::Paste, PASTED);
             rig.send(&[paste]);
@@ -636,7 +692,7 @@ fn a_fields_cut_and_copy_allocate_only_their_text_and_a_paste_nothing() {
             ];
             rig.send(&inputs);
         });
-        assert_eq!(rig.phases.take_clipboard().as_deref(), Some(PASTED));
+        assert_eq!(taken(rig).as_deref(), Some(PASTED));
         [cut, paste, copy]
     };
     let inputs = [
@@ -682,77 +738,338 @@ fn a_fields_cut_and_copy_allocate_only_their_text_and_a_paste_nothing() {
     );
 }
 
-/// The design's measure of a Paste on the thread that builds frames (open
-/// question 11): the longest of 100 steps that each select all and paste
-/// 10 kB into the focused field, the dispatch and the frame after it
-/// timed apart, each text new, so each is shaped fresh; 100 steps of a
-/// 16-byte paste are the control, and 20 of 100 kB and 5 of 1 MB show how
-/// the step grows with the paste. The pasteboard is read on the main thread before
-/// this, so nothing here waits on it. A measurement, run by hand:
+/// The clipboard's order costs only its writes, each count with a
+/// planted allocation as its control: a Copy allocates once (the shared
+/// text the window keeps for a Paste read before it), a Paste read before
+/// it nothing (it pastes the window's kept text, shared), a Paste that saw
+/// it nothing (and lets the window's copy go), and two writes in one
+/// dispatch twice.
+#[test]
+fn the_clipboards_order_costs_only_its_writes() {
+    const PASTED: &str = "Order-0123456789";
+    let (mut rig, _) = warm_rig();
+    let inputs = [
+        menu(&mut rig, Command::SelectAll, ""),
+        menu(&mut rig, Command::Paste, PASTED),
+    ];
+    rig.send(&inputs);
+    let copy = |rig: &mut Rig| {
+        let inputs = [
+            menu(rig, Command::SelectAll, ""),
+            menu(rig, Command::Copy, ""),
+        ];
+        rig.send(&inputs);
+    };
+    let stale = |rig: &mut Rig| {
+        let seen = rig.phases.clipboard_writes().wrapping_sub(1);
+        let inputs = [
+            menu(rig, Command::SelectAll, ""),
+            menu_seen(rig, Command::Paste, "read before it", seen),
+        ];
+        rig.send(&inputs);
+    };
+    let matched = |rig: &mut Rig| {
+        let inputs = [
+            menu(rig, Command::SelectAll, ""),
+            menu(rig, Command::Paste, PASTED),
+        ];
+        rig.send(&inputs);
+    };
+    let twice = |rig: &mut Rig| {
+        let inputs = [
+            menu(rig, Command::SelectAll, ""),
+            menu(rig, Command::Copy, ""),
+            menu(rig, Command::Copy, ""),
+        ];
+        rig.send(&inputs);
+    };
+    let round = |rig: &mut Rig, plant: bool| {
+        let steps: [&dyn Fn(&mut Rig); 4] = [&copy, &stale, &matched, &twice];
+        let mut counts = [0; 4];
+        for (at, step) in steps.into_iter().enumerate() {
+            counts[at] = allocations(|| {
+                step(rig);
+                if plant {
+                    drop(std::hint::black_box(Box::new(7_u64)));
+                }
+            })
+            .0;
+            // The host's take, outside the count, as the main thread's is.
+            drop(taken(rig));
+            let lease = rig.phases.lease();
+            assert_eq!(lease.state(rig.st).unwrap().a.text(&lease), PASTED);
+        }
+        counts
+    };
+    for _ in 0..4 {
+        round(&mut rig, false);
+    }
+    assert_eq!(round(&mut rig, true), [2, 1, 1, 3], "the planted control");
+    for _ in 0..16 {
+        assert_eq!(
+            round(&mut rig, false),
+            [1, 0, 0, 2],
+            "copy, a paste read before it, one that saw it, two copies"
+        );
+    }
+    assert_eq!(rig.pending.growths(), 0);
+    assert!(!rig.phases.take_beep(), "nothing refused");
+}
+
+/// A paste past a default field's bound costs the window's thread nothing
+/// past its arena copy: with the field warm and the arena grown, a 64 KiB
+/// paste with CR LF, LF and U+2028 breaks into field B (the default bound)
+/// allocates nothing and shapes nothing across its dispatch and the frame
+/// after it, a planted allocation its control. It is refused before its
+/// breaks fold, so it is never copied.
+#[test]
+fn a_refused_paste_allocates_and_shapes_nothing() {
+    let (mut rig, mid_b) = warm_rig();
+    rig.send(&[move_to(mid_b), down(mid_b), up(mid_b)]);
+    let mut big = String::new();
+    while big.len() < 64 << 10 {
+        big.push_str("Order-0123\r\nline two\nline three\u{2028}");
+    }
+    let held = {
+        let lease = rig.phases.lease();
+        lease.state(rig.st).unwrap().b.text(&lease).to_owned()
+    };
+    let refused = |rig: &mut Rig, plant: bool| {
+        let first_shape = rig.phases.text().unwrap().shape_invocations();
+        let (allocs, ()) = allocations(|| {
+            let paste = menu(rig, Command::Paste, &big);
+            rig.send(&[paste]);
+            if plant {
+                drop(std::hint::black_box(Box::new(7_u64)));
+            }
+        });
+        assert!(rig.phases.take_beep(), "refused");
+        let shaped = rig.phases.text().unwrap().shape_invocations() - first_shape;
+        (allocs, shaped)
+    };
+    for _ in 0..4 {
+        refused(&mut rig, false);
+    }
+    assert_eq!(refused(&mut rig, true), (1, 0), "the planted control");
+    for _ in 0..16 {
+        assert_eq!(refused(&mut rig, false), (0, 0), "allocations, shapes");
+    }
+    let lease = rig.phases.lease();
+    assert_eq!(lease.state(rig.st).unwrap().b.text(&lease), held);
+}
+
+/// Steps' times in µs, each its arena copy and dispatch, then its frame.
+type Steps = Vec<(f64, f64)>;
+
+/// Print `steps`' parts and sums; the sums' median, p90 and longest.
+fn report(name: &str, steps: &Steps) -> [f64; 3] {
+    let count = steps.len();
+    let at = |mut v: Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        [v[count / 2], v[count * 9 / 10], v[count - 1]]
+    };
+    let parts = [
+        (
+            "copy+dispatch",
+            steps.iter().map(|s| s.0).collect::<Vec<_>>(),
+        ),
+        ("frame", steps.iter().map(|s| s.1).collect()),
+        ("sum", steps.iter().map(|s| s.0 + s.1).collect()),
+    ];
+    let mut sums = [0.0; 3];
+    for (part, values) in parts {
+        let first = values[0];
+        let [median, p90, longest] = at(values);
+        println!(
+            "{name}, {count} steps' {part}: first {first:.0} us, median {median:.0} us, \
+             p90 {p90:.0} us, longest {longest:.0} us"
+        );
+        sums = [median, p90, longest];
+    }
+    sums
+}
+
+/// `count` texts of `bytes` bytes each, from `unit` repeated after a
+/// number that makes each new (cut at a char boundary at or under `bytes`).
+fn texts(unit: &str, bytes: usize, count: usize) -> Vec<String> {
+    (0..count)
+        .map(|i| {
+            let mut text = format!("{i:03} ");
+            while text.len() < bytes {
+                text.push_str(unit);
+            }
+            let mut end = bytes;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text.truncate(end);
+            text
+        })
+        .collect()
+}
+
+/// Paste each of `texts` into the focused field, after a Select All when
+/// `select`, one step each: the arena copy and dispatch, then the frame,
+/// timed apart. Returns the steps and the shapes they made.
+fn paste_steps(rig: &mut Rig, texts: &[String], select: bool) -> (Steps, u64) {
+    let first_shape = rig.phases.text().unwrap().shape_invocations();
+    let mut steps = Vec::with_capacity(texts.len());
+    for text in texts {
+        let start = Instant::now();
+        if select {
+            let all = menu(rig, Command::SelectAll, "");
+            rig.pending.push(all);
+        }
+        let paste = menu(rig, Command::Paste, text);
+        rig.pending.push(paste);
+        rig.phases.dispatch(&mut rig.pending, Instant::now());
+        let split = Instant::now();
+        rig.frame(false);
+        steps.push((
+            (split - start).as_secs_f64() * 1e6,
+            split.elapsed().as_secs_f64() * 1e6,
+        ));
+    }
+    let shaped = rig.phases.text().unwrap().shape_invocations() - first_shape;
+    (steps, shaped)
+}
+
+/// The design's measure of a Paste on the thread that builds frames,
+/// against the frame budget: the rule for `DEFAULT_FIELD_MAX_BYTES`. Each
+/// step selects all and pastes into the focused field, each text new so
+/// each is shaped fresh, timed as its arena copy and dispatch (the
+/// window's translate and the core's dispatch) plus the frame after it,
+/// summed per step; the parts are printed apart. Rows: 4, 8 and 16 KiB,
+/// 100 kB and 1 MiB into field A (no bound); 8 KiB of CJK and emoji, with
+/// the bundled face alone and with the host's curated fallback faces; one
+/// typed key into a field holding 8,192 bytes; and a refused paste of
+/// exactly `PASTE_CEILING` bytes (no Select All) into field B (the
+/// default bound). It asserts the rule at the default bound on the Latin
+/// row (the longest step at most half the 165 Hz period, 3.03 ms) and the
+/// refused row's median at most 60 µs (1 % of that period) with no shape.
+/// The pasteboard is read on the main thread before any of this, so
+/// nothing here waits on it. A measurement, run by hand, twice:
 /// `cargo test -p kui-widgets --test field_allocations -- --ignored
 /// --nocapture`.
 #[test]
 #[ignore = "a measurement, run by hand with --ignored --nocapture"]
-fn a_10_kb_pastes_longest_step() {
-    let mut rig = Rig::new();
-    rig.frame(true);
-    let fields = nodes_of::<TextFieldBody<Lens<FormAllocState, FieldState>>>(&rig.phases);
-    let b_a = bounds_of(&rig.phases, fields[0]);
-    let b_b = bounds_of(&rig.phases, fields[1]);
-    let left_a = Point::new(b_a[0] + 18.0, 0.5 * (b_a[1] + b_a[3]));
-    let right_a = Point::new(b_a[2] - 12.0, 0.5 * (b_a[1] + b_a[3]));
-    let mid_b = Point::new(0.5 * (b_b[0] + b_b[2]), 0.5 * (b_b[1] + b_b[3]));
-    rig.warm_up(left_a, right_a, mid_b, Point::new(300.0, 170.0));
-    let mut report = |name: &str, bytes: usize, count: usize| {
-        let texts: Vec<String> = (0..count)
-            .map(|i| {
-                let mut text = format!("{i:03} ");
-                while text.len() < bytes {
-                    text.push_str("Order-0123456789 ");
-                }
-                text.truncate(bytes);
-                text
-            })
-            .collect();
-        let (mut dispatches, mut frames) = (Vec::new(), Vec::new());
-        let shapes = rig.phases.text().unwrap().shape_invocations();
-        for text in &texts {
-            let start = Instant::now();
-            let inputs = [
-                menu(&mut rig, Command::SelectAll, ""),
-                menu(&mut rig, Command::Paste, text),
-            ];
-            for input in inputs {
-                rig.pending.push(input);
-            }
-            rig.phases.dispatch(&mut rig.pending, Instant::now());
-            let split = Instant::now();
-            rig.frame(false);
-            dispatches.push((split - start).as_secs_f64() * 1e6);
-            frames.push(split.elapsed().as_secs_f64() * 1e6);
-        }
-        for (part, mut steps) in [("dispatch", dispatches), ("frame", frames)] {
-            let first = steps[0];
-            steps.sort_by(f64::total_cmp);
-            println!(
-                "{name} ({bytes} B pastes), {count} steps' {part}: first {first:.0} us, \
-                 median {:.0} us, p90 {:.0} us, longest {:.0} us",
-                steps[count / 2],
-                steps[count * 9 / 10],
-                steps[count - 1],
+#[allow(clippy::too_many_lines, reason = "one row per paste size")]
+fn a_paste_steps_against_the_frame_budget() {
+    const BUDGET_US: f64 = 1e6 / 165.0 / 2.0;
+    const LATIN: &str = "Order-0123456789 ";
+    const WIDE: &str = "注文番号 東京 😀🚀 ";
+    let (mut rig, mid_b) = warm_rig();
+    let field_a = |rig: &mut Rig| {
+        let lease = rig.phases.lease();
+        lease.state(rig.st).unwrap().a.text(&lease).to_owned()
+    };
+    for (name, bytes, count) in [
+        ("4 KiB", 4 << 10, 100),
+        ("8 KiB", 8 << 10, 100),
+        ("16 KiB", 16 << 10, 100),
+        ("100 kB", 100 << 10, 20),
+        ("1 MiB", 1 << 20, 5),
+    ] {
+        let growths = rig.pending.growths();
+        let (steps, shaped) = paste_steps(&mut rig, &texts(LATIN, bytes, count), true);
+        let [_, p90, longest] = report(&format!("{name} ({bytes} B pastes)"), &steps);
+        println!(
+            "{name}: shapes {shaped}, arena growths {}, rule 3 (longest <= {BUDGET_US:.0} us): {}",
+            rig.pending.growths() - growths,
+            if longest <= BUDGET_US {
+                "passes"
+            } else {
+                "fails"
+            },
+        );
+        assert_eq!(field_a(&mut rig).len(), bytes, "the last paste is the text");
+        if bytes == DEFAULT_FIELD_MAX_BYTES {
+            assert!(
+                longest <= BUDGET_US,
+                "rule 3 at the default bound: longest {longest:.0} us (p90 {p90:.0} us)"
             );
         }
-        println!(
-            "{name}: shapes {}, pending arena growths {}",
-            rig.phases.text().unwrap().shape_invocations() - shapes,
-            rig.pending.growths()
-        );
-        let lease = rig.phases.lease();
-        let pasted = lease.state(rig.st).unwrap().a.text(&lease).len();
-        assert_eq!(pasted, bytes, "the last paste is the field's text");
-    };
-    report("control", 16, 100);
-    report("10 kB", 10 << 10, 100);
-    report("100 kB", 100 << 10, 20);
-    report("1 MB", 1 << 20, 5);
+    }
+    let wide = texts(WIDE, DEFAULT_FIELD_MAX_BYTES, 100);
+    let (steps, shaped) = paste_steps(&mut rig, &wide, true);
+    let [.., longest] = report("8 KiB CJK and emoji, bundled face", &steps);
+    println!(
+        "8 KiB CJK and emoji, bundled face: shapes {shaped}; the library holds {} face \
+         (IBM Plex Sans, no host font), which has no CJK or emoji glyph: they shape as \
+         its missing glyph; rule 3: {}",
+        library().face_count(),
+        if longest <= BUDGET_US {
+            "passes"
+        } else {
+            "fails"
+        },
+    );
+    let host = Arc::new(
+        FontLibrary::builder()
+            .font_data(kui_text::testing::PLEX_SANS)
+            .default_family(kui_text::testing::PLEX_SANS_FAMILY)
+            .build(),
+    );
+    let faces = host.face_count();
+    let (mut wide_rig, _) = warm_rig_with(host);
+    let (steps, shaped) = paste_steps(&mut wide_rig, &wide, true);
+    let [.., longest] = report("8 KiB CJK and emoji, curated host faces", &steps);
+    println!(
+        "8 KiB CJK and emoji, curated host faces: shapes {shaped}; the library holds {faces} \
+         faces (IBM Plex Sans and the host's curated fallback list, Apple Color Emoji and \
+         the CJK families among them); rule 3: {}",
+        if longest <= BUDGET_US {
+            "passes"
+        } else {
+            "fails: halve N"
+        },
+    );
+    // One typed key at the end of 8,192 bytes, each step its key's down
+    // and up.
+    let held = texts(LATIN, DEFAULT_FIELD_MAX_BYTES, 1).remove(0);
+    rig.phases.lease().update(rig.st, |m, marks| {
+        let _ = m.a.set_text(marks, &held);
+    });
+    rig.send(&[
+        key(NamedKey::End, Modifiers::NONE, true),
+        key(NamedKey::End, Modifiers::NONE, false),
+    ]);
+    let mut steps = Vec::new();
+    for ch in ('a'..='z').cycle().take(50) {
+        let start = Instant::now();
+        let mut buf = [0_u8; 4];
+        let text = rig.pending.text(ch.encode_utf8(&mut buf));
+        for (pressed, text) in [(true, text), (false, InputText::EMPTY)] {
+            rig.pending.push(Input::Key {
+                key: Key::Character(ch),
+                scancode: None,
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+                text,
+                command: None,
+                stamp: Stamp::at(Instant::now()),
+            });
+        }
+        rig.phases.dispatch(&mut rig.pending, Instant::now());
+        let split = Instant::now();
+        rig.frame(false);
+        steps.push((
+            (split - start).as_secs_f64() * 1e6,
+            split.elapsed().as_secs_f64() * 1e6,
+        ));
+    }
+    report("a typed key into 8192 B", &steps);
+    assert_eq!(field_a(&mut rig).len(), DEFAULT_FIELD_MAX_BYTES + 50);
+    // A refused paste of exactly the host's ceiling into field B, at its
+    // caret: the arena's copy, a length check and a beep.
+    rig.send(&[move_to(mid_b), down(mid_b), up(mid_b)]);
+    let _ = rig.phases.take_beep();
+    let ceiling = vec!["x".repeat(PASTE_CEILING); 20];
+    let (steps, shaped) = paste_steps(&mut rig, &ceiling, false);
+    let [median, ..] = report("a refused PASTE_CEILING paste", &steps);
+    println!("a refused PASTE_CEILING paste: shapes {shaped}");
+    assert!(rig.phases.take_beep(), "refused");
+    assert_eq!(shaped, 0, "a refused paste shapes nothing");
+    assert!(median <= 60.0, "the refused row's median: {median:.0} us");
 }

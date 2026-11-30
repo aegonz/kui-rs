@@ -227,23 +227,31 @@ impl Body for Field {
                     self.edited(matches!(command, kui_types::TextCommand::SelectAll));
                 }
             },
-            Event::Command { command, text } => {
+            Event::Command {
+                command,
+                text,
+                repeat,
+            } => {
+                let held = if repeat { " (repeat)" } else { "" };
                 if text.is_empty() {
-                    self.log(format_args!("command {command:?}"));
+                    self.log(format_args!("command {command:?}{held}"));
                 } else {
                     let start: String = text.chars().take(24).collect();
                     self.log(format_args!(
-                        "command {command:?} text {} bytes {start:?}",
+                        "command {command:?}{held} text {} bytes {start:?}",
                         text.len()
                     ));
                 }
                 match command {
                     // A field's rules: nothing to copy with nothing
-                    // selected or a password's text, so it beeps; it
-                    // handles the command all the same.
+                    // selected or a password's text, so it beeps (on the
+                    // press, not a held chord's repeats); it handles the
+                    // command all the same.
                     Command::Cut | Command::Copy if !self.selected || self.password => {
-                        cx.lease().beep();
-                        self.log(format_args!("refused: beep"));
+                        if !repeat {
+                            cx.lease().beep();
+                            self.log(format_args!("refused: beep"));
+                        }
                     }
                     Command::Cut | Command::Copy => {
                         let copied = format!("menu_edit copy #{}", self.line);
