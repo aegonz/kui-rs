@@ -263,9 +263,14 @@ impl HostCallTarget for WindowCalls<'_> {
 /// for a command nothing answered and for a menu item the text view
 /// refuses. How long the call takes on the main thread is not measured
 /// headless (sound needs a window and ears): each call's time goes to the
-/// debug log, read in a window run with a build that keeps debug events.
+/// debug log, read in a window run with a build that keeps debug events;
+/// a build that compiles them out (release) reads no clock.
 #[cfg(target_os = "macos")]
 pub(crate) fn system_beep() {
+    if !tracing::enabled!(tracing::Level::DEBUG) {
+        objc2_app_kit_03::NSBeep();
+        return;
+    }
     let start = std::time::Instant::now();
     objc2_app_kit_03::NSBeep();
     tracing::debug!(

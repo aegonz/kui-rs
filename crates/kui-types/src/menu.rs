@@ -387,8 +387,9 @@ impl Menu {
 ///
 /// On macOS the key window's text view answers Edit's items, so this
 /// bar's Cmd-A, Cmd-C, Cmd-V, Cmd-X, Cmd-Z and Shift-Cmd-Z send their
-/// commands to the window's focus; an item the view greys (Cut and Copy
-/// in a password field) leaves its typed chord to the window as a key.
+/// commands to the window's focus. Cut and Copy show greyed in the menu in
+/// a password field and in a field with no selection, yet the view still
+/// takes their typed chords: a password field's Cut and Copy beep.
 pub const STANDARD_BAR: &[Menu] = &[Menu::app(&[]), Menu::Edit, Menu::Window];
 
 const PRIMARY: Modifiers = Modifiers::PRIMARY;
