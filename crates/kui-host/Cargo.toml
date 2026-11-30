@@ -80,7 +80,14 @@ objc2-metal-03 = { workspace = true, features = [
 # a typed Delete key matches a menu item by its key code
 # (`tests/menu_bar.rs`). Both packages are in Cargo.lock already; these add
 # features, no package.
-objc2-app-kit-03 = { workspace = true, features = ["objc2-core-graphics"] }
+# The pasteboard's read and write times (`tests/pasteboard_read.rs`), on a
+# pasteboard of the test's own; arboard builds these parts of the same
+# package.
+objc2-app-kit-03 = { workspace = true, features = [
+    "objc2-core-graphics",
+    "NSPasteboard",
+    "NSPasteboardItem",
+] }
 objc2-core-graphics-03 = { workspace = true, features = [
     "CGEvent",
     "CGEventTypes",
