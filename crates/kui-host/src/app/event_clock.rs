@@ -590,7 +590,7 @@ mod tests {
         let stamp = clock.stamp_key(OsInputKind::Key, at);
         let early = stamp.received.saturating_duration_since(stamp.instant);
         assert!(
-            early >= Duration::from_millis(4) && early < Duration::from_millis(100),
+            early >= Duration::from_millis(4) && early <= MAX_OS_EVENT_AGE,
             "the key's OS time, {early:?} before its receipt"
         );
         let none = clock.stamp_key(OsInputKind::Ime, KeyTime::from_secs(f64::NAN));

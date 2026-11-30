@@ -1928,10 +1928,12 @@ mod tests {
         assert!(first.received >= second.received);
         assert_eq!(first.instant, first.received, "no key-down: its receipt");
         if cfg!(target_os = "macos") {
+            // At most the oldest OS time the clock takes (kui-host's
+            // `MAX_OS_EVENT_AGE`, 250 ms), so only a stall past it fails.
             for (stamp, what) in [(commit, "the unmark"), (second, "the command")] {
                 let early = early(stamp);
                 assert!(
-                    early >= Duration::from_millis(4) && early < Duration::from_millis(100),
+                    early >= Duration::from_millis(4) && early <= Duration::from_millis(250),
                     "{what}: the key's OS time, {early:?} before its receipt"
                 );
             }
