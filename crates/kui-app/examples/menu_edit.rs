@@ -1,6 +1,6 @@
 //! A window proof, not an example to keep: the Edit menu's chords reaching
 //! a field, Remove greyed while a field has the focus, and the beep for a
-//! command nothing answers (A4 PR 4).
+//! command nothing answers.
 //!
 //! `cargo build -p kui-app --example menu_edit`, a dev build, so the
 //! host's debug line for each beep, with its time, is not compiled out;
@@ -15,29 +15,35 @@
 //!   sends a command the root passes, so the window beeps.
 //!
 //! The root prints each input it takes on stdout, numbered, with the
-//! milliseconds since start: `key` (a key-down that reached the window),
-//! `text` (a text input or text command), `command` (a menu's command).
-//! The host's warnings, and its debug line for each beep, go to stderr.
-//! Read, in order:
+//! milliseconds since start: `key` (a key that reached the window, down or
+//! up, with the text command it carries), `text` (a text input or text
+//! command), `command` (a menu's command). The modifiers' own key lines
+//! (`Named(Super)`, `Named(Shift)`) are not part of any reading. The
+//! host's warnings, and its debug line for each beep, go to stderr. Read,
+//! in order:
 //! 1. Type `abc`, then Cmd-A, Cmd-C, Cmd-X, Cmd-V, Cmd-Z and Shift-Cmd-Z.
 //!    Each chord prints one `command` line (`text command SelectAll` for
-//!    Cmd-A) and no `key` line, and each Edit menu title flashes.
-//! 2. Cmd-Delete prints a `text command` line (the field's delete to the
-//!    line's start) and no `command App(CommandId(1))`: Remove is greyed
-//!    while the field has the focus. Open the Field menu: Remove is greyed,
-//!    Keep is not. Cmd-K prints `command App(CommandId(2))`.
-//! 3. Cmd-T (text off), then Cmd-Delete: `command App(CommandId(1))`, and
+//!    Cmd-A) and no `key` line for its letter, down or up, and its Edit
+//!    menu title flashes.
+//! 2. Cmd-A, then hold Cmd-C for a second and let go of Command first,
+//!    then of C: `command Copy` lines, and no `key` line for `c`.
+//! 3. Cmd-Delete prints a `key down Named(Backspace)` line with the
+//!    field's delete to the line's start as its command, and no
+//!    `command App(CommandId(1))`: Remove is greyed while the field has the
+//!    focus. Open the Field menu: Remove is greyed, Keep is not. Cmd-K
+//!    prints `command App(CommandId(2))`; held for a second, still one.
+//! 4. Cmd-T (text off), then Cmd-Delete: `command App(CommandId(1))`, and
 //!    Remove is on in the Field menu. Cmd-T again.
-//! 4. Cmd-U: a `command App(CommandId(5))` line and a beep, with the
+//! 5. Cmd-U: a `command App(CommandId(5))` line and a beep, with the
 //!    host's `the system beep returned micros=...` line on stderr. Note
 //!    the first beep's time and a few later ones'; then turn on System
 //!    Settings > Accessibility > Audio > "Flash the screen when an alert
 //!    sound occurs" and press Cmd-U again a few times.
-//! 5. Cmd-P (password on), then Cmd-C and Cmd-X: a beep each, once for a
+//! 6. Cmd-P (password on), then Cmd-C and Cmd-X: a beep each, once for a
 //!    held chord, and no `command` line; Cmd-V prints `command Paste`.
 //!    Cmd-P again.
-//!
-//! Then quit with Cmd-Q.
+//! 7. Cmd-M minimizes the window (restore it from the Dock), and Cmd-W
+//!    closes it, which ends the run.
 
 use std::fmt::{self, Write as _};
 use std::process::ExitCode;
@@ -154,13 +160,15 @@ impl Body for Field {
         match *event {
             Event::Key {
                 key,
-                pressed: true,
+                pressed,
                 repeat,
                 modifiers,
+                command,
                 ..
             } => {
+                let way = if pressed { "down" } else { "up" };
                 self.log(format_args!(
-                    "key down {key:?} mods {} repeat {repeat}",
+                    "key {way} {key:?} mods {} repeat {repeat} command {command:?}",
                     mods(modifiers)
                 ));
             }

@@ -158,6 +158,8 @@ pub struct ActState {
     pub marked: bool,
     /// The input context has an event: the view does not call it.
     pub handling: bool,
+    /// A repeat of a held chord raised the action.
+    pub repeat: bool,
     /// The app's item the sender names: an item of the bar that sends
     /// `kuiCommand:`, by its tag.
     pub app: Option<CommandId>,
@@ -168,8 +170,8 @@ pub struct ActState {
 /// What the view does for an action ([`act`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Act {
-    /// Nothing: the view is shut, or an app's action came from no item of
-    /// the bar.
+    /// Nothing: the view is shut, an app's action came from no item of the
+    /// bar, or a held chord repeated an app's item.
     Nothing,
     /// Beep: what the item asks cannot be done.
     Refuse,
@@ -191,7 +193,11 @@ pub enum Act {
 /// A composition is committed only by an action that edits
 /// ([`MenuAction::commits`]), and never while the input context has an
 /// event, which the view never calls into: the UI thread then ends the
-/// composition itself as the command reaches the field.
+/// composition itself as the command reaches the field. An app's item
+/// sends one command per press: a held chord's repeats send nothing, so a
+/// held shortcut never repeats an app's action (an order, a delete), and a
+/// press that began as typing in a field never runs one after the focus
+/// leaves the field. The Edit and window items repeat, as AppKit's do.
 pub const fn act(action: MenuAction, state: ActState) -> Act {
     if state.shut {
         return Act::Nothing;
@@ -200,6 +206,7 @@ pub const fn act(action: MenuAction, state: ActState) -> Act {
         MenuAction::Cut | MenuAction::Copy if matches!(state.mode, ImeMode::Password) => {
             Act::Refuse
         }
+        MenuAction::App if state.repeat => Act::Nothing,
         MenuAction::App => match state.app {
             Some(id) => Act::Send {
                 command: Command::App(id),
@@ -224,21 +231,37 @@ pub const fn act(action: MenuAction, state: ActState) -> Act {
     }
 }
 
-/// Whether the view offers a key-down to the menu itself: Command is held
-/// (every chord the bar holds has it), the view's window is key (a key
-/// panel's field editor keeps its own Copy and Paste), no offer is in
-/// progress, and the view is not shut.
-pub const fn offers(command: bool, window_key: bool, offering: bool, shut: bool) -> bool {
-    command && window_key && !offering && !shut
+/// What the view holds as a key-down reaches `performKeyEquivalent:`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OfferState {
+    /// Command is held: every chord the bar holds has it.
+    pub command: bool,
+    /// The view's window is key: a key panel's field editor keeps its own
+    /// Copy and Paste.
+    pub window_key: bool,
+    /// An offer is in progress: no offer inside an offer.
+    pub offering: bool,
+    /// The view is shut.
+    pub shut: bool,
 }
 
-/// Whether an item's chord, its key equivalent `key` (one UTF-16 unit, as
-/// AppKit spells it) with `command`, `option` and `control` as its mask
-/// holds them, is one a text field types: Command with Delete (delete to
-/// the line's start) or with an arrow (to the line's or the text's ends),
-/// with or without Shift (extending the selection). AppKit's standard key
-/// bindings give these the editing actions a field reads; the keys are
-/// AppKit's `NSBackspaceCharacter` and `NSUpArrowFunctionKey` to
+/// Whether the view offers a key-down to the menu itself.
+///
+/// Only one with Command held, in a key window, outside an offer, while
+/// the view is not shut ([`OfferState`]).
+pub const fn offers(state: OfferState) -> bool {
+    state.command && state.window_key && !state.offering && !state.shut
+}
+
+/// Whether an item's chord is one a text field types.
+///
+/// The chord is its key equivalent `key` (one UTF-16 unit, as AppKit
+/// spells it) with `command`, `option` and `control` as its mask holds
+/// them. A field types Command with Delete (delete to the line's start) or
+/// with an arrow (to the line's or the text's ends), with or without Shift
+/// (extending the selection): AppKit's standard key bindings give these
+/// the editing actions a field reads. The keys are AppKit's
+/// `NSBackspaceCharacter` and `NSUpArrowFunctionKey` to
 /// `NSRightArrowFunctionKey`, the same on every layout.
 pub const fn types_in_text(key: u16, command: bool, option: bool, control: bool) -> bool {
     matches!(key, 0x08 | 0xF700..=0xF703) && command && !option && !control
@@ -272,6 +295,7 @@ mod tests {
             shut: false,
             marked: false,
             handling: false,
+            repeat: false,
             app: Some(CommandId(4)),
             window: true,
         }
@@ -505,15 +529,64 @@ mod tests {
         }
     }
 
+    /// A held chord's repeat sends nothing for an app's item, in any mode,
+    /// and repeats every Edit and window action.
+    #[test]
+    fn an_apps_item_runs_once_per_press() {
+        for mode in [Disabled, Text, Password] {
+            let repeat = ActState {
+                repeat: true,
+                ..acting(mode)
+            };
+            assert_eq!(act(App, repeat), Act::Nothing, "{mode:?}");
+            for action in ALL {
+                if action != App {
+                    let press = act(action, acting(mode));
+                    assert_eq!(act(action, repeat), press, "{mode:?} {action:?}");
+                }
+            }
+        }
+        // The control: a press sends.
+        assert_eq!(
+            act(App, acting(Text)),
+            Act::Send {
+                command: Command::App(CommandId(4)),
+                commit: false
+            }
+        );
+    }
+
     /// A key-down is offered only with Command held, in a key window, with
     /// no offer in progress, by a view that is not shut.
     #[test]
     fn only_a_command_chord_in_the_key_window_is_offered() {
-        assert!(offers(true, true, false, false));
-        assert!(!offers(false, true, false, false), "typing pays nothing");
-        assert!(!offers(true, false, false, false), "a key panel's");
-        assert!(!offers(true, true, true, false), "no re-entry");
-        assert!(!offers(true, true, false, true), "shut");
+        let chord = OfferState {
+            command: true,
+            window_key: true,
+            offering: false,
+            shut: false,
+        };
+        assert!(offers(chord));
+        let typing = OfferState {
+            command: false,
+            ..chord
+        };
+        assert!(!offers(typing), "typing pays nothing");
+        let panel = OfferState {
+            window_key: false,
+            ..chord
+        };
+        assert!(!offers(panel), "a key panel's");
+        let nested = OfferState {
+            offering: true,
+            ..chord
+        };
+        assert!(!offers(nested), "no re-entry");
+        let shut = OfferState {
+            shut: true,
+            ..chord
+        };
+        assert!(!offers(shut), "shut");
     }
 
     /// Command with Delete or an arrow, Shift or not, is a text chord;

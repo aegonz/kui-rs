@@ -175,9 +175,11 @@ pub struct WindowOptions {
     /// the build on a bar that breaks a rule, and [`CheckedBar::new`]
     /// returns the rule. The key window's text view answers the Edit
     /// menu's items and the app's own items: each sends its command down
-    /// the window's key route ([`kui_core::input::Event::Command`]), and
-    /// an item the view greys leaves its typed chord to the window as a
-    /// key (kui-host's `window::text_view` and `tests/menu_view.rs`).
+    /// the window's key route ([`kui_core::input::Event::Command`]), an
+    /// app's item once per press. An app's item whose chord a field types
+    /// (Command with Delete or an arrow) is greyed while a field has the
+    /// focus and leaves that chord to the field as a key (kui-host's
+    /// `window::text_view` and `tests/menu_view.rs`).
     pub menu_bar: CheckedBar,
 }
 
@@ -186,10 +188,10 @@ pub struct WindowOptions {
 ///
 /// The key window's text view answers Edit's items, so Cmd-A, Cmd-C,
 /// Cmd-V, Cmd-X, Cmd-Z and Shift-Cmd-Z send Select All, Copy, Paste, Cut,
-/// Undo and Redo to the window's focus. Cut and Copy are greyed in a
-/// password field, and in a field with no selection outside the view's own
-/// offer of a chord; a greyed item leaves its typed chord to the window as
-/// a key, as a window run showed (2026-11-28).
+/// Undo and Redo to the window's focus. Cut and Copy show greyed in the
+/// menu in a password field and in a field with no selection, yet the
+/// view still takes their typed chords (a password field's beep), so none
+/// of these chords reaches a field as a key.
 pub const DEFAULT_MENU_BAR: CheckedBar = assert_bar(kui_types::STANDARD_BAR);
 
 impl Default for WindowOptions {

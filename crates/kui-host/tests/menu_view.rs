@@ -9,8 +9,12 @@
 //! (`TextView::install_headless`), so no item reaches it along the
 //! responder chain: the test aims the items the view answers at it, and
 //! AppKit then asks the view to validate them and sends it their actions,
-//! as it does the key window's first responder. A key is typed by its key
-//! code, found on this machine's layout, so the checks hold on any layout.
+//! as it does the key window's first responder. The view is in no key
+//! window, so it never offers a chord to the menu itself: these checks are
+//! the menu's own search, which a key window's view runs only after its
+//! offer declined (in a key window Cut and Copy answer yes as they are
+//! offered, so their chords are taken). A key is typed by its key code,
+//! found on this machine's layout, so the checks hold on any layout.
 //! No check sends an action the view refuses, so none beeps. It checks:
 //! - with Edit in the bar and a field with no selection, Cut and Copy are
 //!   greyed and a typed Cmd-C passes the menu by, to go on to the window
@@ -141,6 +145,9 @@ mod mac {
         }
     }
 
+    /// A check, by its name.
+    type Check = (&'static str, fn(&mut Fixture));
+
     pub(super) fn run() {
         let mtm = MainThreadMarker::new().expect("the test's main is the main thread");
         let app = NSApplication::sharedApplication(mtm);
@@ -156,7 +163,7 @@ mod mac {
             keys: Keys::find(),
         };
         aim(&t.main, &t.view);
-        let checks: [(&str, fn(&mut Fixture)); 6] = [
+        let checks: [Check; 6] = [
             (
                 "a_greyed_copy_leaves_a_typed_cmd_c_to_the_window",
                 a_greyed_copy_leaves_a_typed_cmd_c_to_the_window,

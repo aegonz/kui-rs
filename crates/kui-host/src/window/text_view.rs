@@ -100,10 +100,13 @@
 //!   while the input context has an event, which the view never calls
 //!   into: the UI thread then ends the composition as the command reaches
 //!   the field. Undo, Redo, Copy and an app's item leave a composition
-//!   alone. The window's actions go on to the window when it can do them.
-//!   What cannot be done (Cut and Copy in a password field, a window that
-//!   cannot do what its item asks) beeps, once for a held chord, and a
-//!   shut view does nothing.
+//!   alone. An app's item sends one command per press: a held chord's
+//!   repeats send nothing, so a held shortcut never repeats an app's action
+//!   (the Edit and window items repeat, as AppKit's do). The window's
+//!   actions go on to the window when it can do them. What cannot be done
+//!   (Cut and Copy in a password field, a window that cannot do what its
+//!   item asks) beeps, once for a held chord, and a shut view does
+//!   nothing.
 //! - **Validation** (`validateMenuItem:`) reads the mode and the field's
 //!   selection the view already holds and takes no snapshot, so it never
 //!   switches the input context from inside a menu's tracking. Cut and Copy
@@ -113,8 +116,9 @@
 //!   take the window's own answer.
 //! - **Chords.** A key-down with Command reaches this view's
 //!   `performKeyEquivalent:` before the menu (AppKit offers it to the key
-//!   window's views first), and in a key window the view offers it to the
-//!   main menu itself, once (no offer inside an offer). While it offers,
+//!   window's views first), and in a key window the view takes the latest
+//!   snapshot, as `keyDown:` does, then offers it to the main menu itself,
+//!   once (no offer inside an offer). While it offers,
 //!   the items whose actions check again as they run answer yes: Cut and
 //!   Copy in a field (the selection the view holds lags the UI thread's),
 //!   a password field's (whose action beeps) and the window's. A chord the
@@ -122,7 +126,9 @@
 //!   and so are its repeats, by a second set apart from the stopped keys
 //!   (whose repeats a typed key keeps for the text system); a fresh press
 //!   of the key, or the window resigning key, ends it. A greyed item takes
-//!   no typed chord, so that chord goes on to `keyDown:` as a key.
+//!   no typed chord, so that chord goes on to `keyDown:` as a key: in a key
+//!   window that is an app's item whose chord a field types, while a field
+//!   has the focus, and any item of a shut view.
 //!
 //! **The mode** is the latest snapshot's ([`kui_types::ImeSnapshot::mode`]),
 //! applied as the view takes it ([`TextView::sync`]), so it changes only
@@ -199,9 +205,10 @@
 //!   method's process with an input method on), and per text callback one
 //!   channel send; a forwarded key adds one note;
 //! - per key-down, in `performKeyEquivalent:`: a type and a flag test, and
-//!   with Command held the window's key test and one more search of the
-//!   menu when the menu declines it (AppKit searches it again after the
-//!   view);
+//!   with Command held the window's key test, the snapshot check (one
+//!   atomic load when nothing is new; `keyDown:` then finds nothing new)
+//!   and one more search of the menu when the menu declines it (AppKit
+//!   searches it again after the view);
 //! - per menu action: the snapshot check, one clock read and one channel
 //!   send, and per validation the mode and the prediction's selection; no
 //!   allocation.
@@ -241,7 +248,7 @@ use crate::app::ime_overlay::{Accessory, ImeOverlay};
 use crate::app::ime_slot::{ImeSlot, ImeWake};
 use crate::input::{ImeReplace, KeyNote, KeyNotes, KeyText, Modifiers, TextFrom, TextInputEvent};
 use crate::window::main_wake::MainWakeSource;
-use crate::window::menu_actions::{self, Act, ActState, ItemState, MenuAction};
+use crate::window::menu_actions::{self, Act, ActState, ItemState, MenuAction, OfferState};
 use crate::window::secure_input::SecureInput;
 
 /// The substring's attributes: the field's font.
@@ -453,7 +460,7 @@ impl KeySet {
     }
 
     /// A key-down of `code` reached `keyDown:`, with `self` the keys whose
-    /// press the menu took ([`TextViewIvars::menu_taken`]): whether it is
+    /// press the menu took (the view's `menu_taken`): whether it is
     /// dropped, as a repeat of one of them. A fresh press of the key is no
     /// longer the menu's, whatever route it then takes.
     pub const fn menu_drops(&mut self, code: u16, repeat: bool) -> bool {
@@ -821,13 +828,19 @@ define_class!(
         }
 
         /// A key-down with Command in the key window: offered to the menu
-        /// first (module doc). Any other goes as NSView's does.
+        /// first, after the latest snapshot (module doc). Any other goes as
+        /// NSView's does.
         #[unsafe(method(performKeyEquivalent:))]
         fn perform_key_equivalent(&self, event: &NSEvent) -> bool {
             let chord = event.r#type() == NSEventType::KeyDown
                 && event.modifierFlags().contains(NSEventModifierFlags::Command);
             let taken = chord && {
                 let key = self.window().is_some_and(|window| window.isKeyWindow());
+                if key {
+                    // As `keyDown:` does: the menu validates by the focus
+                    // the UI thread last published.
+                    self.sync();
+                }
                 self.offer(event.keyCode(), event.isARepeat(), true, key, || {
                     let app = NSApplication::sharedApplication(MainThreadMarker::from(self));
                     app.mainMenu()
@@ -1810,6 +1823,7 @@ trait MenuView: ModeView {
             shut,
             marked: self.marked().get() > 0,
             handling: self.handling(),
+            repeat: key == Some(true),
             app,
             window,
         };
@@ -1845,7 +1859,10 @@ trait MenuView: ModeView {
     /// menu's: its key-up is dropped (`stopped`), and so are its repeats
     /// (`menu_taken`, [`Self::menu_repeat`]). A repeat it took leaves the
     /// press with the side that took its first key-down, so a press winit
-    /// reported keeps its release.
+    /// reported keeps its release. An action that made the window resign
+    /// key (Minimize, Hide) cleared both sets before they are set here:
+    /// the bits then wait on a window that is not key, and fail open (a
+    /// fresh press of the key clears them).
     fn offer(
         &self,
         code: u16,
@@ -1854,7 +1871,13 @@ trait MenuView: ModeView {
         window_key: bool,
         menu: impl FnOnce() -> bool,
     ) -> bool {
-        if !menu_actions::offers(command, window_key, self.offering().get(), self.is_shut()) {
+        let state = OfferState {
+            command,
+            window_key,
+            offering: self.offering().get(),
+            shut: self.is_shut(),
+        };
+        if !menu_actions::offers(state) {
             return false;
         }
         let taken = {
@@ -3454,6 +3477,32 @@ mod tests {
             menu_calls(&view),
             [Discard, Tell, Sent(Command::Paste, true)]
         );
+    }
+
+    /// An app's item sends one command per press: a held chord's repeat
+    /// sends nothing and beeps for nothing, in a field or not, while an
+    /// Edit item's repeat sends again.
+    #[test]
+    fn an_apps_item_runs_once_per_press() {
+        use Call::Command as Sent;
+        for mode in [ImeMode::Disabled, ImeMode::Text] {
+            let view = menu_view(mode);
+            let remove = Some(CommandId(1));
+            view.current.set(Some(false));
+            assert!(matches!(
+                view.act(MenuAction::App, remove, false),
+                Act::Send { .. }
+            ));
+            assert_eq!(menu_calls(&view), [Sent(Command::App(CommandId(1)), true)]);
+            view.current.set(Some(true));
+            assert_eq!(view.act(MenuAction::App, remove, false), Act::Nothing);
+            assert!(
+                menu_calls(&view).is_empty(),
+                "{mode:?}: a repeat sends nothing"
+            );
+            view.act(MenuAction::Undo, None, false);
+            assert_eq!(menu_calls(&view), [Sent(Command::Undo, true)], "{mode:?}");
+        }
     }
 
     /// A shut view sends nothing, beeps for nothing and enables none of its
