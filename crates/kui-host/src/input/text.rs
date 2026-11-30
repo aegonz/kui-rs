@@ -38,10 +38,12 @@ pub struct TextFrom {
     pub continues: bool,
 }
 
-/// A key-down's OS time: its `NSEvent.timestamp`, seconds since boot on
-/// `CACurrentMediaTime`'s clock, as the host's event clock reads it.
-/// Zero when the time given was none (negative, NaN or out of range): the
-/// clock refuses it and stamps the receipt instead.
+/// A key-down's OS time.
+///
+/// Its `NSEvent.timestamp`: seconds since boot on `CACurrentMediaTime`'s
+/// clock, as the host's event clock reads it. Zero when the time given was
+/// none (negative, NaN or out of range): the clock refuses it and stamps
+/// the receipt instead.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct KeyTime(Duration);
 

@@ -1892,8 +1892,9 @@ mod tests {
             clock: Rc::new(RefCell::new(EventClock::new())),
             numbers: Rc::new(TextNumbers::default()),
         };
+        // The keyed sends first: a stamp is never before the one sent
+        // before it, so a receipt sent first would raise the key's time.
         let before = Instant::now();
-        host.command(Command::Copy, None);
         let key = key_at(Duration::from_millis(5));
         let commit = TextFrom {
             key: None,
@@ -1902,12 +1903,9 @@ mod tests {
         };
         let unmark = host.send(TextInputEvent::Unmark, commit);
         host.command(Command::App(kui_types::CommandId(4)), Some(key));
+        host.command(Command::Copy, None);
         let got: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
         let [
-            HostEvent::Input(InputEvent::Command {
-                command: Command::Copy,
-                timestamp: first,
-            }),
             HostEvent::Input(InputEvent::Text {
                 timestamp: commit, ..
             }),
@@ -1915,14 +1913,19 @@ mod tests {
                 command: Command::App(kui_types::CommandId(4)),
                 timestamp: second,
             }),
+            HostEvent::Input(InputEvent::Command {
+                command: Command::Copy,
+                timestamp: first,
+            }),
         ] = got.as_slice()
         else {
             panic!(
-                "the two commands and the unmark, in order: {:?}",
+                "the unmark and the two commands, in order: {:?}",
                 got.iter().map(kind).collect::<Vec<_>>()
             );
         };
-        assert!(first.received >= before && second.received >= first.received);
+        assert!(commit.received >= before && second.received >= commit.received);
+        assert!(first.received >= second.received);
         assert_eq!(first.instant, first.received, "no key-down: its receipt");
         if cfg!(target_os = "macos") {
             for (stamp, what) in [(commit, "the unmark"), (second, "the command")] {

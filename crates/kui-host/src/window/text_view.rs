@@ -3448,8 +3448,8 @@ mod tests {
     }
 
     /// The key-down AppKit is dispatching: a repeat or a first press.
-    fn key(repeat: bool) -> Option<KeyDown> {
-        Some(KeyDown { repeat, at: at() })
+    fn key(repeat: bool) -> KeyDown {
+        KeyDown { repeat, at: at() }
     }
 
     /// The OS time of the key-down the view offers ([`offered`]).
@@ -3579,7 +3579,11 @@ mod tests {
         let view = menu_view(ImeMode::Password);
         composing(&view);
         for action in [MenuAction::Cut, MenuAction::Copy] {
-            for (current, beeps) in [(key(false), true), (key(true), false), (None, true)] {
+            for (current, beeps) in [
+                (Some(key(false)), true),
+                (Some(key(true)), false),
+                (None, true),
+            ] {
                 view.current.set(current);
                 assert_eq!(view.act(action, None, false), Act::Refuse);
                 let calls: &[Call] = if beeps { &[Beep] } else { &[] };
@@ -3587,7 +3591,7 @@ mod tests {
             }
         }
         assert_eq!(view.marked.get(), 1, "left alone");
-        view.current.set(key(false));
+        view.current.set(Some(key(false)));
         view.act(MenuAction::Paste, None, false);
         assert_eq!(
             menu_calls(&view),
@@ -3604,7 +3608,7 @@ mod tests {
         for mode in [ImeMode::Disabled, ImeMode::Text] {
             let view = menu_view(mode);
             let remove = Some(CommandId(1));
-            view.current.set(key(false));
+            view.current.set(Some(key(false)));
             assert!(matches!(
                 view.act(MenuAction::App, remove, false),
                 Act::Send { .. }
@@ -3613,7 +3617,7 @@ mod tests {
                 menu_calls(&view),
                 [Sent(Command::App(CommandId(1)), Some(at()))]
             );
-            view.current.set(key(true));
+            view.current.set(Some(key(true)));
             assert_eq!(view.act(MenuAction::App, remove, false), Act::Nothing);
             assert!(
                 menu_calls(&view).is_empty(),
@@ -3643,7 +3647,7 @@ mod tests {
         };
         let view = menu_view(ImeMode::Text);
         composing(&view);
-        view.current.set(key(false));
+        view.current.set(Some(key(false)));
         view.act(MenuAction::Paste, None, false);
         assert_eq!(
             menu_calls(&view),
@@ -3812,7 +3816,7 @@ mod tests {
                 panic!("no offer inside an offer")
             });
             assert!(!nested);
-            view.current.set(key(false));
+            view.current.set(Some(key(false)));
             assert_eq!(view.act(MenuAction::Copy, None, false), Act::Refuse);
             assert!(view.offered.get().is_none(), "the action ended the offer");
             true
@@ -3893,7 +3897,7 @@ mod tests {
         let before = crate::alloc_counter::thread_snapshot();
         for _ in 0..8 {
             view.marked.set(1);
-            view.current.set(key(false));
+            view.current.set(Some(key(false)));
             view.act(MenuAction::Paste, None, false);
             view.act(MenuAction::Undo, None, false);
             view.act(MenuAction::App, Some(CommandId(2)), false);
