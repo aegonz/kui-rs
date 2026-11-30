@@ -1437,9 +1437,11 @@ impl Phases {
     /// A menu's command ([`Input::Command`]): along the key route, as a
     /// key goes. A Paste whose host read the pasteboard before a clipboard
     /// write of this window reached it (`seen` behind the window's count)
-    /// carries the window's kept text in place of the read; one that saw
-    /// the last write carries its read, and releases the kept text once
-    /// the host has it ([`Event::Command`]).
+    /// carries the window's kept text in place of the read, or is refused
+    /// as the host refuses a read when that text is longer than
+    /// [`kui_types::PASTE_CEILING`] (a beep, not for a repeat; the text is
+    /// kept); one that saw the last write carries its read, and releases
+    /// the kept text once the host has it ([`Event::Command`]).
     #[inline(never)]
     fn command_input(
         &mut self,
@@ -1453,6 +1455,13 @@ impl Phases {
         if command == Command::Paste {
             if seen != self.input.ime.clipboard_writes {
                 if let Some(kept) = self.input.ime.clipboard.clone() {
+                    if kept.len() > kui_types::PASTE_CEILING {
+                        // As the host refuses it once it takes the write.
+                        if !repeat {
+                            self.input.beep = true;
+                        }
+                        return;
+                    }
                     self.route_command(command, &kept, repeat, stamp, now);
                     return;
                 }

@@ -722,22 +722,26 @@ pub enum Event<'a> {
     /// handler waits on the pasteboard. A Cut or a Copy puts its text on
     /// the clipboard through the lease
     /// ([`crate::phase::Lease::write_clipboard`]), which the host writes
-    /// on its own thread, at the latest just before its next Paste's read.
+    /// on its own thread once this thread hands it over; a Paste read
+    /// before that carries this window's text instead (below).
     /// A Paste pastes the newest text in this window's order: when the
     /// host's read came before this thread dispatched an earlier write,
     /// the Paste carries that write's text in place of the read. That
     /// happens whenever the Paste follows the write within one produce
     /// point, not only when this thread is busy. The window keeps its last
     /// written text until a Paste that saw it, or the next write. The
-    /// order's limits: a Paste the host refuses because the pasteboard
-    /// holds no text beeps, even while a write is on its way (F-548);
+    /// order's limits: a Paste the host refuses (the pasteboard holds no
+    /// text, or more than [`kui_types::PASTE_CEILING`] bytes) beeps, even
+    /// while a write is on its way (F-548);
     /// another app's copy made while this window's Cut or Copy was not yet
     /// dispatched is not pasted, and the late write replaces it on the
     /// pasteboard (F-547); and the order holds within one window only
     /// (F-546).
     ///
-    /// A Paste's text is at most [`kui_types::PASTE_CEILING`] bytes: the
-    /// host refuses a larger one as it refuses an empty pasteboard. A
+    /// A Paste's text, read or this window's own, is at most
+    /// [`kui_types::PASTE_CEILING`] bytes: the host refuses a larger read
+    /// as it refuses an empty pasteboard, and the window refuses its own
+    /// larger write the same way, with a beep, not for a repeat. A
     /// handler whose work grows with the text bounds it itself (a text
     /// field refuses a paste past its `max_bytes`). A node that owns a
     /// command it cannot do (a Copy with nothing selected) handles it all

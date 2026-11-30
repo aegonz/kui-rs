@@ -40,9 +40,12 @@ pub enum Command {
     App(CommandId),
 }
 
-/// The longest text a host sends with a Paste, in bytes: it refuses a
-/// longer pasteboard text as it refuses an empty one (a beep, nothing
-/// sent), and sends one of exactly this length.
+/// The longest text a Paste carries, in bytes.
+///
+/// A host refuses a longer pasteboard text as it refuses an empty one (a
+/// beep, nothing sent), and sends one of exactly this length. A window that
+/// pastes its own kept clipboard write in place of the host's read
+/// (kui-core's `Event::Command`) refuses a longer one the same way.
 ///
 /// It exists only because the window's thread copies a Paste's text into
 /// its input queue's arena (kui-app's `translate`), and the arena keeps
@@ -59,7 +62,11 @@ pub enum Command {
 /// median on a quiet machine (kui-widgets `field_allocations`,
 /// `a_paste_steps_against_the_frame_budget`, which asserts 60 us). With
 /// other builds running the same row measured 14-88 us, so the 60 us does
-/// not always hold under load.
+/// not always hold under load. The row is warm: the arena has already
+/// grown to this length, and the host's text is freed outside the timed
+/// span. A real Paste also frees the host's text on the window's thread,
+/// and a window's first long paste grows the arena once; neither is in
+/// those numbers.
 pub const PASTE_CEILING: usize = 1 << 20;
 
 /// The modifier keys a shortcut holds, named for what they do on every

@@ -1358,8 +1358,9 @@ fn a_menu_command_that_ends_the_composition_is_seen() {
 
 /// The text state lives boxed in the input state, its owner inline
 /// beside it: pinned, so the box grows only on purpose and `Phases` keeps
-/// only the pointer to it. The clipboard's text owed grew it by its 24 B
-/// (`Option<String>`), so that `Phases` did not grow.
+/// only the pointer to it. The clipboard's kept write
+/// (`Option<Arc<str>>`, 16 B) and the write count (4 B) replaced the 24 B
+/// `Option<String>`, so the size stays 600 B and `Phases` does not grow.
 #[test]
 fn the_boxed_text_state_keeps_its_size() {
     assert_eq!(size_of::<super::dispatch::ImeState>(), 600);

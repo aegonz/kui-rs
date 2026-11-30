@@ -585,6 +585,44 @@ fn a_paste_read_before_an_undispatched_copy_pastes_the_copy() {
     assert_eq!(w.phases.take_clipboard(), Some((1, Arc::from("copied"))));
 }
 
+/// A Paste that carries the window's kept write in place of its read is
+/// held to the host's ceiling, as the host's read of that write would be:
+/// a write longer than [`kui_types::PASTE_CEILING`] reaches no handler,
+/// beeps (not for a repeat) and stays kept; one of exactly the ceiling is
+/// delivered whole.
+#[test]
+fn a_substituted_paste_past_the_ceiling_is_refused() {
+    let ceiling = kui_types::PASTE_CEILING;
+    let lengths = |log: &Log| pastes(log).iter().map(String::len).collect::<Vec<_>>();
+    let (mut w, _clip, pasted) = clip_window("copied", None);
+    w.phases.lease().write_clipboard(&"x".repeat(ceiling + 1));
+    let stale = paste_seen(&mut w, "read", 0);
+    assert!(w.send(&[stale]).is_empty(), "none went on");
+    assert!(lengths(&pasted).is_empty(), "no handler got it");
+    assert!(w.phases.take_beep(), "refused, as the host's read would be");
+    let kept = w.phases.take_clipboard().map(|(n, text)| (n, text.len()));
+    assert_eq!(kept, Some((1, ceiling + 1)), "still kept, for the host");
+    let held = Input::Command {
+        command: Command::Paste,
+        text: w.pending.text("read"),
+        seen: 0,
+        repeat: true,
+        stamp: stamp(),
+    };
+    w.send(&[held]);
+    assert!(lengths(&pasted).is_empty());
+    assert!(!w.phases.take_beep(), "a repeat's refusal is silent");
+    w.phases.lease().write_clipboard(&"y".repeat(ceiling));
+    let stale = paste_seen(&mut w, "read", 0);
+    w.send(&[stale]);
+    assert_eq!(
+        lengths(&pasted),
+        [ceiling],
+        "the control: the ceiling's own"
+    );
+    assert!(!w.phases.take_beep());
+}
+
 /// A Paste whose host had taken the window's last write pastes what it
 /// read: another app's copy made after it.
 #[test]

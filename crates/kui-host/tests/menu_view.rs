@@ -27,13 +27,15 @@
 //! - the offer takes the latest snapshot first: a field the focus left,
 //!   stored but not taken, lets it take Cmd-Delete for Remove;
 //! - each Edit chord sends its command once, in a field and with none,
-//!   unstamped by a key (no key-down is current headless);
+//!   unstamped by a key (no key-down is current headless); a Paste has
+//!   the host make the window's owed calls once and carries the number
+//!   they returned, and no other command has any made;
 //! - while a field, a password field too, has the focus, Remove
 //!   (Cmd-Backspace) is greyed and a typed Cmd-Delete passes the menu by;
 //!   with no field it sends Remove's command; Keep (Cmd-K) sends its own
 //!   in both;
 //! - a password field greys Cut and Copy, even with a selection, and
-//!   leaves Paste on;
+//!   leaves Paste on, which carries the owed calls' number too;
 //! - the window's Minimize and Close are greyed in a view with no window;
 //! - a shut view greys every item it answers and sends nothing.
 
@@ -90,6 +92,10 @@ mod mac {
         static SENT: RefCell<Vec<(Command, bool)>> = const { RefCell::new(Vec::new()) };
         /// The text inputs the view sent.
         static TOLD: Cell<u64> = const { Cell::new(0) };
+        /// The owed calls the view had the host make.
+        static CALLS: Cell<u32> = const { Cell::new(0) };
+        /// The mark the last Paste carried.
+        static PASTE_SEEN: Cell<Option<u32>> = const { Cell::new(None) };
     }
 
     /// What the view sent since the last call.
@@ -97,12 +103,31 @@ mod mac {
         SENT.with(|sent| std::mem::take(&mut *sent.borrow_mut()))
     }
 
+    /// The number of the last clipboard write the host says it took: not 0,
+    /// so a Paste that carries it carries what `make_calls` returned.
+    const MARK: u32 = 7;
+
+    /// Each Paste the view sent since the last look carried [`MARK`], and
+    /// the view had the host make its owed calls once for it, before the
+    /// read; no other command made any.
+    fn pasted_after_the_owed_calls(what: &str, pastes: u32) {
+        let seen = PASTE_SEEN.take();
+        let calls = CALLS.replace(0);
+        if pastes == 0 {
+            assert_eq!((seen, calls), (None, 0), "{what}: no Paste, no calls");
+        } else {
+            assert_eq!(seen, Some(MARK), "{what}: the Paste's mark");
+            assert_eq!(calls, pastes, "{what}: one make_calls per Paste");
+        }
+    }
+
     /// The window's side, noting what the view sends.
     struct Host;
 
     impl TextHost for Host {
         fn make_calls(&self) -> u32 {
-            0
+            CALLS.set(CALLS.get() + 1);
+            MARK
         }
 
         fn send(&self, _: TextInputEvent, _: TextFrom) -> TextEntry {
@@ -120,12 +145,13 @@ mod mac {
             key: Option<KeyTime>,
         ) {
             // A Paste carries what the pasteboard read gave, and the mark
-            // `make_calls` returned (no write taken here); no other command
-            // carries text.
-            assert_eq!(seen, 0, "{command:?}'s mark");
+            // `make_calls` returned, which the check reads; no other command
+            // carries text or a mark.
             let expected = if command == Command::Paste {
+                PASTE_SEEN.set(Some(seen));
                 PASTED
             } else {
+                assert_eq!(seen, 0, "{command:?}'s mark");
                 ""
             };
             assert_eq!(text, expected, "{command:?}'s text");
@@ -241,6 +267,7 @@ mod mac {
         for (name, check) in checks {
             autoreleasepool(|_| check(&mut t));
             assert!(sent().is_empty(), "{name}: every command read");
+            pasted_after_the_owed_calls(name, 0);
             println!("test menu_view::{name} ... ok");
         }
         drop(t);
@@ -302,6 +329,7 @@ mod mac {
             let redo = t.main.performKeyEquivalent(&typed(z, shift_cmd));
             assert!(redo, "{mode:?}: Redo taken");
             assert_eq!(sent(), [(Command::Redo, false)], "{mode:?}");
+            pasted_after_the_owed_calls("Redo", 0);
             for (code, command) in [
                 (z, Command::Undo),
                 (x, Command::Cut),
@@ -311,6 +339,8 @@ mod mac {
             ] {
                 assert!(t.cmd(code), "{mode:?}: {command:?} taken");
                 assert_eq!(sent(), [(command, false)], "{mode:?}: {command:?} once");
+                let pastes = u32::from(command == Command::Paste);
+                pasted_after_the_owed_calls(&format!("{mode:?}: {command:?}"), pastes);
             }
         }
     }
@@ -343,6 +373,7 @@ mod mac {
         assert!(!t.cmd(t.keys.x), "Cut greyed");
         assert!(t.cmd(t.keys.v), "Paste on");
         assert_eq!(sent(), [(Command::Paste, false)]);
+        pasted_after_the_owed_calls("a password's Paste", 1);
     }
 
     /// Minimize and Close follow the window, and the view has none.

@@ -121,8 +121,8 @@ pub const DEFAULT_FIELD_RESERVE: u32 = 256;
 /// and 1.8-2.1 ms at the longest step at 2 KiB, so the bound halved twice,
 /// to 2 KiB.
 /// The cost is about linear to 1 MiB (100 kB: a 19-20 ms dispatch; 1 MiB:
-/// 214-216 ms, plus a 14-18 ms frame). The measurement asserts the Latin
-/// rule at this value.
+/// 214-216 ms, plus a 14-18 ms frame). The measurement asserts the rule at
+/// this value on the Latin row and on the curated CJK and emoji row.
 ///
 /// Re-derive it when the field gains complex scripts, when a faster display
 /// joins the contract, or when edit-bounded shaping (F-550) lands.
@@ -849,11 +849,14 @@ impl<Src, OnChg, OnSub> TextField<Src, OnChg, OnSub> {
 
     /// The most bytes a paste may leave in the field (default
     /// [`DEFAULT_FIELD_MAX_BYTES`]; `usize::MAX` lifts the bound). A paste
-    /// whose text, with the field's text less the selection it replaces,
-    /// comes to more is refused whole, before anything else: it changes
-    /// nothing (text, selection, composition, scroll), fires no
-    /// `on_change` and beeps (not for a held chord's repeat). It is never
-    /// cut short.
+    /// whose text, with the field's text less the selection it replaces
+    /// (none during a composition, which the paste lands after), comes to
+    /// more is refused whole, before anything else: it changes nothing
+    /// (text, selection, composition, scroll), fires no `on_change` and
+    /// beeps (not for a held chord's repeat). It is never cut short. In a
+    /// window the host commits a composition before it sends any Paste it
+    /// read, so a refused paste there still ends the composition: the
+    /// field leaves alone only what reached it.
     ///
     /// It counts the UTF-8 bytes of the text as pasted, before a single
     /// line's breaks fold. It is a performance bound, not a validation
@@ -1831,18 +1834,23 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
     /// - Copy puts the selection on the pasteboard
     ///   (`Lease::write_clipboard`) and leaves a composition alone.
     /// - Cut commits a composition first (an input method's marked text
-    ///   stays as typed), then copies the selection and deletes it.
-    /// - Paste commits a composition first, then puts `text` (the
-    ///   pasteboard's, which the host read on the main thread) in place of
-    ///   the selection; a single-line field turns its line breaks into
-    ///   spaces.
+    ///   stays as typed, and the caret goes to its end: a clause the input
+    ///   method selected in it is not cut), then copies the selection and
+    ///   deletes it.
+    /// - Paste commits a composition first, the same way, then puts `text`
+    ///   (the pasteboard's, which the host read on the main thread) in
+    ///   place of the selection, so during a composition after it; a
+    ///   single-line field turns its line breaks into spaces.
     ///
     /// With nothing to paste, or a paste that would leave more than
     /// `max_bytes` in the field ([`TextField::max_bytes`]: the field's text
     /// less the selection the paste replaces, plus the text as pasted), the
     /// field beeps (`Lease::beep`) and changes nothing, the composition
     /// included: the check reads two lengths and comes before anything
-    /// else, so a refused paste is never folded, copied or shaped. With
+    /// else, so a refused paste is never folded, copied or shaped. In a
+    /// window the host commits a composition before it sends any Paste it
+    /// read, so a refused paste there still ends the composition: the
+    /// field leaves alone only what reached it. With
     /// nothing to copy (an empty selection, or a password's, which shows
     /// none) it beeps and keeps the text. None of the three beeps sounds
     /// for a held chord's `repeat`: the press beeped. The selection is
@@ -1872,11 +1880,16 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
                 let lease = cx.lease();
                 source.get(lease).is_some_and(|state| {
                     let value = state.get(lease);
+                    // During a composition the paste lands after it (below)
+                    // and replaces nothing.
+                    let replaced = if value.buffer().marked().is_some() {
+                        0
+                    } else {
+                        value.selection().range().len()
+                    };
                     // Summed, never `max - (len - sel)`: a field over its
                     // bound (the program's own text) cannot underflow it.
-                    (value.text().len() - value.selection().range().len())
-                        .saturating_add(text.len())
-                        > max_bytes
+                    (value.text().len() - replaced).saturating_add(text.len()) > max_bytes
                 })
             };
             if refused {
@@ -1888,8 +1901,23 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
         }
         let mut changed = false;
         if command != Command::Copy {
+            // A composition commits as typed, with the caret at its end:
+            // the input method's selection inside it (a clause it was
+            // converting) goes, so the paste lands, and the cut looks,
+            // after it. A selection unmarks first.
+            let end = {
+                let lease = cx.lease();
+                source
+                    .get(lease)
+                    .and_then(|state| state.get(lease).buffer().marked())
+                    .map(|marked| marked.end)
+            };
+            let commit = end.map_or(Edit::Unmark, |end| Edit::SetSelection {
+                anchor: end,
+                head: end,
+            });
             changed |= self
-                .apply_edit_and_scroll(cx, source, style, insets, Edit::Unmark, false)
+                .apply_edit_and_scroll(cx, source, style, insets, commit, false)
                 .text;
         }
         if command == Command::Paste {
