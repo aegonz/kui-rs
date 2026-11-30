@@ -11,9 +11,11 @@
 //!   text, typing/Backspace into pre-reserved `FieldState::with_capacity` on
 //!   already-shaped strings, warm viewport resize, and warm scheme/palette/feel
 //!   switches;
-//! - a menu Paste into the focused field `0` (its text comes in the pending
-//!   arena), and a Cut or a Copy `1`, the clipboard's copy of its text, with
-//!   a planted allocation in a Paste's count as its control;
+//! - a warm menu Paste with no line break into the focused field `0` (its
+//!   text comes in the pending arena), one with line breaks `1` (kui-text's
+//!   copy with the breaks as spaces), and a Cut or a Copy `1`, the
+//!   clipboard's copy of its text, with a planted allocation in a Paste's
+//!   count as its control;
 //! - typing a brand-new unseen string reports its allocation count and adds
 //!   `0` allocations beyond a twin bare `TextEngine::shape` miss on the same
 //!   string, with `Pending::growths() == 0`, `over_reserve == 0`, and
@@ -651,15 +653,41 @@ fn a_fields_cut_and_copy_allocate_only_their_text_and_a_paste_nothing() {
     }
     assert_eq!(rig.pending.growths(), 0);
     assert!(!rig.phases.take_beep(), "nothing refused");
+    {
+        let lease = rig.phases.lease();
+        assert_eq!(lease.state(rig.st).unwrap().a.text(&lease), PASTED);
+    }
+    // With line breaks, the single line's copy with the breaks as spaces
+    // (kui-text's `EditBuffer::normalized`): one allocation, warm.
+    let broken = |rig: &mut Rig| {
+        allocations(|| {
+            let inputs = [
+                menu(rig, Command::SelectAll, ""),
+                menu(rig, Command::Paste, "Order-01\n2345\r\n6789"),
+            ];
+            rig.send(&inputs);
+        })
+        .0
+    };
+    for _ in 0..4 {
+        broken(&mut rig);
+    }
+    for _ in 0..8 {
+        assert_eq!(broken(&mut rig), 1, "a paste with line breaks");
+    }
     let lease = rig.phases.lease();
-    assert_eq!(lease.state(rig.st).unwrap().a.text(&lease), PASTED);
+    assert_eq!(
+        lease.state(rig.st).unwrap().a.text(&lease),
+        "Order-01 2345 6789"
+    );
 }
 
 /// The design's measure of a Paste on the thread that builds frames (open
 /// question 11): the longest of 100 steps that each select all and paste
 /// 10 kB into the focused field, the dispatch and the frame after it
 /// timed apart, each text new, so each is shaped fresh; 100 steps of a
-/// 16-byte paste are the control. The pasteboard is read on the main thread before
+/// 16-byte paste are the control, and 20 of 100 kB and 5 of 1 MB show how
+/// the step grows with the paste. The pasteboard is read on the main thread before
 /// this, so nothing here waits on it. A measurement, run by hand:
 /// `cargo test -p kui-widgets --test field_allocations -- --ignored
 /// --nocapture`.
@@ -675,8 +703,8 @@ fn a_10_kb_pastes_longest_step() {
     let right_a = Point::new(b_a[2] - 12.0, 0.5 * (b_a[1] + b_a[3]));
     let mid_b = Point::new(0.5 * (b_b[0] + b_b[2]), 0.5 * (b_b[1] + b_b[3]));
     rig.warm_up(left_a, right_a, mid_b, Point::new(300.0, 170.0));
-    let mut report = |name: &str, bytes: usize| {
-        let texts: Vec<String> = (0..100)
+    let mut report = |name: &str, bytes: usize, count: usize| {
+        let texts: Vec<String> = (0..count)
             .map(|i| {
                 let mut text = format!("{i:03} ");
                 while text.len() < bytes {
@@ -698,18 +726,20 @@ fn a_10_kb_pastes_longest_step() {
                 rig.pending.push(input);
             }
             rig.phases.dispatch(&mut rig.pending, Instant::now());
-            let dispatched = Instant::now();
+            let split = Instant::now();
             rig.frame(false);
-            dispatches.push((dispatched - start).as_secs_f64() * 1e6);
-            frames.push(dispatched.elapsed().as_secs_f64() * 1e6);
+            dispatches.push((split - start).as_secs_f64() * 1e6);
+            frames.push(split.elapsed().as_secs_f64() * 1e6);
         }
         for (part, mut steps) in [("dispatch", dispatches), ("frame", frames)] {
             let first = steps[0];
             steps.sort_by(f64::total_cmp);
             println!(
-                "{name} ({bytes} B pastes), 100 steps' {part}: first {first:.0} us, \
+                "{name} ({bytes} B pastes), {count} steps' {part}: first {first:.0} us, \
                  median {:.0} us, p90 {:.0} us, longest {:.0} us",
-                steps[50], steps[90], steps[99],
+                steps[count / 2],
+                steps[count * 9 / 10],
+                steps[count - 1],
             );
         }
         println!(
@@ -721,6 +751,8 @@ fn a_10_kb_pastes_longest_step() {
         let pasted = lease.state(rig.st).unwrap().a.text(&lease).len();
         assert_eq!(pasted, bytes, "the last paste is the field's text");
     };
-    report("control", 16);
-    report("10 kB", 10 << 10);
+    report("control", 16, 100);
+    report("10 kB", 10 << 10, 100);
+    report("100 kB", 100 << 10, 20);
+    report("1 MB", 1 << 20, 5);
 }

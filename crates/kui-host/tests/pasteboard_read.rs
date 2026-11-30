@@ -9,9 +9,12 @@
 //! copies the first one's plain text into a `String`. For each payload it
 //! times the first read and the later ones, each split into the
 //! pasteboard's answer (the items and the string) and the copy, and one
-//! write. Its process wrote the text, so no other app is asked for it:
-//! what an app that promises its text lazily adds is not measured here
-//! (that is a window run's, `kui-app`'s `menu_edit` example).
+//! write. A proxy for the app's read: it calls `NSPasteboard` itself, not
+//! through `SystemClipboardService` (arboard and its mutex), and its text
+//! is ASCII, the cheapest to copy. Its process wrote the text, so no
+//! other app is asked for it: what an app that promises its text lazily
+//! adds is not measured here (that is a window run's, `kui-app`'s
+//! `menu_edit` example).
 
 #![cfg(target_os = "macos")]
 

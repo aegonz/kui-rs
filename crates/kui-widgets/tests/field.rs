@@ -1057,7 +1057,7 @@ fn assert_menu_select_all(
 
 /// A menu's Undo and Redo stop at the focused field, which has no history
 /// yet, so the root (a dashboard's, which would undo its layout) never
-/// hears them; so do Cut, Copy and Paste (semantics-2), which the field
+/// hears them; so do Cut, Copy and Paste, which the field
 /// answers on the pasteboard even when it can do nothing: with no
 /// selection Cut and Copy beep and copy nothing, and so does a Paste with
 /// no text, and the root hears none of them. An app's command goes on to
@@ -1109,9 +1109,10 @@ fn assert_menu_commands_at_the_field(
 /// it; Paste puts the host's text in place of the selection, its line
 /// breaks as spaces. Cut and Paste change the text (`on_change`), Copy does
 /// not. Cut and Copy with nothing selected, and a Paste with no text,
-/// beep and change nothing. A Paste commits a composition first, so the
-/// composed text stays and the paste goes after it. A disabled field
-/// passes them on, and here nothing answers them.
+/// beep and change nothing. A Paste and a Cut commit a composition first,
+/// so the composed text stays and the paste goes after it; a Paste with no
+/// text leaves the composition alone. A disabled field passes them on, and
+/// here nothing answers them.
 #[test]
 fn the_field_cuts_copies_and_pastes() {
     let (mut phases, st, _themes, _style, f1, _f2) = setup_form(1.0);
@@ -1192,18 +1193,49 @@ fn the_field_cuts_copies_and_pastes() {
         "qkaX",
         "the composition stays, as typed"
     );
-    {
+    let marked = |phases: &mut Phases| {
         let lease = phases.lease();
         let value = lease.state(st).unwrap().primary.get(&lease);
-        assert_eq!(value.buffer().marked(), None, "committed");
-    }
+        value.buffer().marked().is_some()
+    };
+    assert!(!marked(&mut phases), "committed");
+    let mark = |phases: &mut Phases| {
+        phases.lease().update(st, |m, marks| {
+            m.primary.edit(marks, |v| {
+                v.apply(Edit::SetMarked {
+                    text: "mo",
+                    selected: Utf16Range::empty(2),
+                    clauses: &[],
+                    replace: None,
+                })
+            })
+        });
+    };
+    // A Paste with nothing in it leaves the composition alone, as the
+    // host's refusal does.
+    mark(&mut phases);
+    let empty = paste(p, "");
+    send_inputs(&mut phases, p, d, &[empty]);
+    assert!(phases.take_beep(), "nothing to paste");
+    assert!(marked(&mut phases), "left alone");
+    // A Cut commits the composition too; with only a caret after it,
+    // there is nothing to cut.
+    send_inputs(&mut phases, p, d, &[cut]);
+    assert!(!marked(&mut phases), "committed");
+    assert!(phases.take_beep(), "nothing to cut");
+    assert_eq!(phases.take_clipboard(), None);
+    assert_eq!(primary_text(&mut phases, st), "qkaXmo", "as typed");
     phases
         .lease()
         .update(st, |m, marks| m.enabled_a.set(marks, false));
     step_frame(&mut phases, d, false);
     let late = paste(p, "Z");
     send_inputs(&mut phases, p, d, &[all, cut, late]);
-    assert_eq!(primary_text(&mut phases, st), "qkaX", "disabled: unchanged");
+    assert_eq!(
+        primary_text(&mut phases, st),
+        "qkaXmo",
+        "disabled: unchanged"
+    );
     assert_eq!(phases.take_clipboard(), None, "nothing copied");
     assert!(phases.take_beep(), "passed on, and nothing answered");
 }

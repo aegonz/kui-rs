@@ -1296,7 +1296,8 @@ fn the_harness_sends_a_command() {
 
 /// A Paste reaches the focus with the text the host read from the
 /// pasteboard, line breaks and all, through the window's channel and the
-/// pending arena; any other command carries none.
+/// pending arena; any other command carries none. A paste longer than the
+/// arena's room arrives whole.
 #[test]
 fn a_paste_reaches_the_focus_with_its_text() {
     let log = Log::default();
@@ -1310,6 +1311,15 @@ fn a_paste_reaches_the_focus_with_its_text() {
     assert_eq!(
         *log.lock().unwrap(),
         ["board command Paste \"a\\nb\"", "board command Undo"]
+    );
+    log.lock().unwrap().clear();
+    let oversize = "y".repeat(kui_core::input::Pending::TEXT + 1);
+    harness.paste(&oversize);
+    harness.steps(1);
+    assert_eq!(
+        *log.lock().unwrap(),
+        [format!("board command Paste {oversize:?}")],
+        "the whole text"
     );
 }
 

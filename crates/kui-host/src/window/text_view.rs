@@ -1815,6 +1815,10 @@ trait MenuView: ModeView {
     fn command(&self, command: Command, text: String, key: Option<KeyTime>);
     /// The text on the pasteboard ([`TextHost::read_clipboard`]).
     fn read_clipboard(&self) -> Option<String>;
+    /// Make the window's owed host calls ([`TextHost::make_calls`]), so a
+    /// Cut or a Copy the window's thread has handed over reaches the
+    /// pasteboard before a Paste reads it.
+    fn owed_calls(&self);
     /// Sound the system's beep.
     fn beep(&self);
 
@@ -1859,9 +1863,12 @@ trait MenuView: ModeView {
     ///
     /// A Paste reads the pasteboard here, on the main thread, before
     /// anything else: the window's thread never waits on the pasteboard,
-    /// and the text goes down the channel with the command. A pasteboard
-    /// with no text refuses it, as an item that cannot act: a beep (not for
-    /// a repeat), no command, and the composition left alone.
+    /// and the text goes down the channel with the command. The window's
+    /// owed host calls are made first, so a Cut or a Copy its thread has
+    /// handed over is on the pasteboard before the read (one atomic load
+    /// when none is owed). A pasteboard with no text refuses it, as an item
+    /// that cannot act: a beep (not for a repeat), no command, and the
+    /// composition left alone.
     fn act(&self, action: MenuAction, app: Option<CommandId>, window: bool) -> Act {
         let key = self.offered().take().or_else(|| self.current_key());
         self.latest();
@@ -1886,6 +1893,7 @@ trait MenuView: ModeView {
             ..
         } = act
         {
+            self.owed_calls();
             match self.read_clipboard() {
                 Some(pasted) => text = pasted,
                 None => act = Act::Refuse,
@@ -2074,6 +2082,10 @@ impl MenuView for TextView {
 
     fn read_clipboard(&self) -> Option<String> {
         self.ivars().host.get()?.read_clipboard()
+    }
+
+    fn owed_calls(&self) {
+        self.make_calls();
     }
 
     fn beep(&self) {
@@ -2772,6 +2784,8 @@ mod tests {
         Command(Command, Option<KeyTime>),
         /// The pasteboard read, for a Paste.
         Read,
+        /// The window's owed host calls made (a Cut's or a Copy's write).
+        Calls,
         /// The system beep.
         Beep,
     }
@@ -3015,6 +3029,11 @@ mod tests {
             // The pasteboard server: no turn runs inside it.
             self.calls.borrow_mut().push((Call::Read, self.in_force()));
             self.pasteboard.get().map(str::to_owned)
+        }
+
+        fn owed_calls(&self) {
+            // The host's calls on the window: no turn runs inside them.
+            self.calls.borrow_mut().push((Call::Calls, self.in_force()));
         }
 
         fn beep(&self) {
@@ -3634,6 +3653,37 @@ mod tests {
         ] {
             view.act(action, None, false);
             assert!(!menu_calls(&view).contains(&Read), "{action:?}");
+        }
+    }
+
+    /// A Paste makes the window's owed host calls just before its read, so
+    /// a Copy the window's thread handed over is on the pasteboard first;
+    /// a refused Paste too. No other action makes them.
+    #[test]
+    fn a_paste_makes_the_owed_calls_before_its_read() {
+        let order = |view: &FakeView| -> Vec<Call> {
+            view.take_calls()
+                .into_iter()
+                .map(|(call, _)| call)
+                .filter(|call| matches!(call, Call::Calls | Call::Read))
+                .collect()
+        };
+        let view = menu_view(ImeMode::Text);
+        composing(&view);
+        for pasteboard in [Some("x"), None] {
+            view.pasteboard.set(pasteboard);
+            view.act(MenuAction::Paste, None, false);
+            assert_eq!(order(&view), [Call::Calls, Call::Read], "{pasteboard:?}");
+        }
+        for action in [
+            MenuAction::Undo,
+            MenuAction::Redo,
+            MenuAction::Cut,
+            MenuAction::Copy,
+            MenuAction::SelectAll,
+        ] {
+            view.act(action, None, false);
+            assert!(order(&view).is_empty(), "{action:?}");
         }
     }
 
