@@ -85,6 +85,45 @@
 //! key-down current (by a menu item or an accessibility action), it does
 //! nothing: winit's own handler reads a key code.
 //!
+//! **The menu bar** (the rules are [`crate::window::menu_actions`]'s).
+//! AppKit sends the actions of the Edit menu's items (`undo:`, `redo:`,
+//! `cut:`, `copy:`, `paste:`, `selectAll:`), of the app's own items
+//! (`kuiCommand:`, which names the item by its tag) and of the window's
+//! Minimize, Close and full screen to the first responder, this view.
+//! - **An Edit action or an app's item** takes the latest snapshot, then
+//!   sends its command down the window's channel ([`TextHost::command`]),
+//!   stamped with the key's OS time when a chord raised it. Cut, Paste and
+//!   Select All commit a composition first, as Cmd-period cancels one: the
+//!   input context's marked text is discarded (which calls nothing back),
+//!   then an unmark that continues the composition is sent, so the field
+//!   keeps the text as typed and the next key starts a new composition. Not
+//!   while the input context has an event, which the view never calls
+//!   into: the UI thread then ends the composition as the command reaches
+//!   the field. Undo, Redo, Copy and an app's item leave a composition
+//!   alone. The window's actions go on to the window when it can do them.
+//!   What cannot be done (Cut and Copy in a password field, a window that
+//!   cannot do what its item asks) beeps, once for a held chord, and a
+//!   shut view does nothing.
+//! - **Validation** (`validateMenuItem:`) reads the mode and the field's
+//!   selection the view already holds and takes no snapshot, so it never
+//!   switches the input context from inside a menu's tracking. Cut and Copy
+//!   follow the selection in a field and are greyed in a password field;
+//!   an app's item whose chord a text field types (Command with Delete or
+//!   an arrow) is greyed while a field has the focus; the window's items
+//!   take the window's own answer.
+//! - **Chords.** A key-down with Command reaches this view's
+//!   `performKeyEquivalent:` before the menu (AppKit offers it to the key
+//!   window's views first), and in a key window the view offers it to the
+//!   main menu itself, once (no offer inside an offer). While it offers,
+//!   the items whose actions check again as they run answer yes: Cut and
+//!   Copy in a field (the selection the view holds lags the UI thread's),
+//!   a password field's (whose action beeps) and the window's. A chord the
+//!   menu took is stopped: its key-up is dropped, as a stopped press's is,
+//!   and so are its repeats, by a second set apart from the stopped keys
+//!   (whose repeats a typed key keeps for the text system); a fresh press
+//!   of the key, or the window resigning key, ends it. A greyed item takes
+//!   no typed chord, so that chord goes on to `keyDown:` as a key.
+//!
 //! **The mode** is the latest snapshot's ([`kui_types::ImeSnapshot::mode`]),
 //! applied as the view takes it ([`TextView::sync`]), so it changes only
 //! where a snapshot is taken: never inside a text callback, nor while the
@@ -158,7 +197,14 @@
 //!   check and the forward;
 //! - per key with text focus: one `handleEvent:` (a round trip to the input
 //!   method's process with an input method on), and per text callback one
-//!   channel send; a forwarded key adds one note.
+//!   channel send; a forwarded key adds one note;
+//! - per key-down, in `performKeyEquivalent:`: a type and a flag test, and
+//!   with Command held the window's key test and one more search of the
+//!   menu when the menu declines it (AppKit searches it again after the
+//!   view);
+//! - per menu action: the snapshot check, one clock read and one channel
+//!   send, and per validation the mode and the prediction's selection; no
+//!   allocation.
 //!
 //! **Invariant.** The view holds no borrow across a call that can call back
 //! into it or into winit: its state is in `Cell`s, the overlay, the key
@@ -176,9 +222,10 @@ use objc2_06::{
     AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel,
 };
 use objc2_app_kit_03::{
-    NSAutoresizingMaskOptions, NSEvent, NSEventModifierFlags, NSEventType, NSFont,
-    NSFontAttributeName, NSResponder, NSTextContent, NSTextContentType, NSTextContentTypePassword,
-    NSTextCursorAccessoryPlacement, NSTextInputClient, NSTextInputContext, NSView, NSWindow,
+    NSApplication, NSAutoresizingMaskOptions, NSBeep, NSEvent, NSEventModifierFlags, NSEventType,
+    NSFont, NSFontAttributeName, NSMenuItem, NSMenuItemValidation, NSResponder, NSTextContent,
+    NSTextContentType, NSTextContentTypePassword, NSTextCursorAccessoryPlacement,
+    NSTextInputClient, NSTextInputContext, NSView, NSWindow,
 };
 use objc2_foundation_03::{
     NSArray, NSAttributedString, NSAttributedStringKey, NSDictionary, NSNotFound, NSPoint, NSRange,
@@ -186,13 +233,15 @@ use objc2_foundation_03::{
 };
 
 use kui_types::{
-    EditDirection, EditUnit, ImeMode, ImeSnapshot, Point, Rect, TextCommand, TextEntry, Utf16Range,
+    Command, CommandId, EditDirection, EditUnit, ImeMode, ImeSnapshot, Point, Rect, TextCommand,
+    TextEntry, Utf16Range,
 };
 
 use crate::app::ime_overlay::{Accessory, ImeOverlay};
 use crate::app::ime_slot::{ImeSlot, ImeWake};
 use crate::input::{ImeReplace, KeyNote, KeyNotes, KeyText, Modifiers, TextFrom, TextInputEvent};
 use crate::window::main_wake::MainWakeSource;
+use crate::window::menu_actions::{self, Act, ActState, ItemState, MenuAction};
 use crate::window::secure_input::SecureInput;
 
 /// The substring's attributes: the field's font.
@@ -220,6 +269,11 @@ pub trait TextHost {
     /// the key's OS time when it was raised inside the view's own
     /// `keyDown:` (`from.key`), else with its receipt. Returns its number.
     fn send(&self, input: TextInputEvent, from: TextFrom) -> TextEntry;
+    /// Send `command`, which a menu item or its chord raised, down the
+    /// window's channel: stamped with the key's OS time when a key-down
+    /// raised it (`key`), else with its receipt. It takes no number: the
+    /// channel keeps it in order with the inputs around it.
+    fn command(&self, command: Command, key: bool);
 }
 
 /// The editing command AppKit's action `selector` stands for.
@@ -397,6 +451,31 @@ impl KeySet {
         self.0[word] &= !bit;
         held
     }
+
+    /// The menu took a key-down of `code`, with `self` the stopped keys and
+    /// `taken` the keys whose press the menu took: a first press becomes
+    /// the menu's, so its key-up is dropped and its repeats too; a repeat
+    /// leaves the press with the side that took it (winit's keeps its
+    /// release).
+    pub const fn menu_took(&mut self, taken: &mut Self, code: u16, repeat: bool) {
+        if !repeat {
+            self.insert(code);
+            taken.insert(code);
+        }
+    }
+
+    /// A key-down of `code` reached `keyDown:`, with `self` the keys whose
+    /// press the menu took: whether it is dropped, as a repeat of one of
+    /// them. A fresh press of the key is no longer the menu's, whatever
+    /// route it then takes.
+    pub const fn menu_drops(&mut self, code: u16, repeat: bool) -> bool {
+        if repeat {
+            self.contains(code)
+        } else {
+            self.remove(code);
+            false
+        }
+    }
 }
 
 /// The text view's state: `Cell`s only, so no borrow can be held across a
@@ -440,6 +519,11 @@ pub struct TextViewIvars {
     run: Cell<Option<KeyRun>>,
     /// The keys whose key-ups are dropped.
     stopped: Cell<KeySet>,
+    /// The keys whose press the menu took: their repeats are dropped
+    /// ([`KeySet::menu_drops`]).
+    menu_taken: Cell<KeySet>,
+    /// The view is offering a key-down to the menu ([`MenuView::offer`]).
+    offering: Cell<bool>,
     /// The mouse buttons whose press the input context took, by number.
     taken: Cell<u32>,
     /// A take-back of first responder is scheduled.
@@ -594,9 +678,12 @@ define_class!(
 
         #[unsafe(method(keyDown:))]
         fn key_down(&self, event: &NSEvent) {
-            self.sync();
             let code = event.keyCode();
             let repeat = event.isARepeat();
+            if self.menu_repeat(code, repeat) {
+                return;
+            }
+            self.sync();
             let Some(context) = self.text_context().cloned() else {
                 if !self.ivars().stopped.get().drops(code, repeat) {
                     self.forward_key_down(code, event);
@@ -744,9 +831,101 @@ define_class!(
         fn pressure_change_with_event(&self, event: &NSEvent) {
             forward!(self, pressureChangeWithEvent: event);
         }
+
+        /// A key-down with Command in the key window: offered to the menu
+        /// first (module doc). Any other goes as NSView's does.
+        #[unsafe(method(performKeyEquivalent:))]
+        fn perform_key_equivalent(&self, event: &NSEvent) -> bool {
+            let chord = event.r#type() == NSEventType::KeyDown
+                && event.modifierFlags().contains(NSEventModifierFlags::Command);
+            let taken = chord && {
+                let key = self.window().is_some_and(|window| window.isKeyWindow());
+                self.offer(event.keyCode(), event.isARepeat(), true, key, || {
+                    let app = NSApplication::sharedApplication(MainThreadMarker::from(self));
+                    app.mainMenu()
+                        .is_some_and(|menu| menu.performKeyEquivalent(event))
+                })
+            };
+            // SAFETY: NSView's method, with its signature.
+            taken || unsafe { msg_send![super(self), performKeyEquivalent: event] }
+        }
+
+        #[unsafe(method(undo:))]
+        fn undo_action(&self, _sender: Option<&AnyObject>) {
+            self.act(MenuAction::Undo, None, false);
+        }
+
+        #[unsafe(method(redo:))]
+        fn redo_action(&self, _sender: Option<&AnyObject>) {
+            self.act(MenuAction::Redo, None, false);
+        }
+
+        #[unsafe(method(cut:))]
+        fn cut_action(&self, _sender: Option<&AnyObject>) {
+            self.act(MenuAction::Cut, None, false);
+        }
+
+        #[unsafe(method(copy:))]
+        fn copy_action(&self, _sender: Option<&AnyObject>) {
+            self.act(MenuAction::Copy, None, false);
+        }
+
+        #[unsafe(method(paste:))]
+        fn paste_action(&self, _sender: Option<&AnyObject>) {
+            self.act(MenuAction::Paste, None, false);
+        }
+
+        #[unsafe(method(selectAll:))]
+        fn select_all_action(&self, _sender: Option<&AnyObject>) {
+            self.act(MenuAction::SelectAll, None, false);
+        }
+
+        /// One of the app's own items: only from an item of the bar, which
+        /// sends this action with a tag naming the item ([`bar_item`]).
+        #[unsafe(method(kuiCommand:))]
+        fn app_action(&self, sender: Option<&AnyObject>) {
+            self.act(MenuAction::App, bar_item(sender), false);
+        }
+
+        #[unsafe(method(performMiniaturize:))]
+        fn minimize_action(&self, sender: Option<&AnyObject>) {
+            self.window_action(MenuAction::Minimize, sender);
+        }
+
+        #[unsafe(method(performClose:))]
+        fn close_action(&self, sender: Option<&AnyObject>) {
+            self.window_action(MenuAction::Close, sender);
+        }
+
+        #[unsafe(method(toggleFullScreen:))]
+        fn full_screen_action(&self, sender: Option<&AnyObject>) {
+            self.window_action(MenuAction::FullScreen, sender);
+        }
     }
 
     unsafe impl NSObjectProtocol for TextView {}
+
+    // SAFETY: NSMenuItemValidation's method, with its signature.
+    unsafe impl NSMenuItemValidation for TextView {
+        /// Whether the item that sends one of the view's actions is
+        /// enabled, from what the view holds (module doc); an item whose
+        /// action is not the view's is answered as if the view did not
+        /// answer.
+        #[unsafe(method(validateMenuItem:))]
+        fn validate_menu_item(&self, item: &NSMenuItem) -> bool {
+            let action = item
+                .action()
+                .and_then(|action| MenuAction::of_selector(action.name().to_bytes()));
+            action.is_none_or(|action| {
+                let text_chord = action == MenuAction::App && item_types_in_text(item);
+                let window = action.is_window()
+                    && self
+                        .window()
+                        .is_some_and(|window| window.validateMenuItem(item));
+                self.validate(action, text_chord, window)
+            })
+        }
+    }
 
     unsafe impl NSTextInputClient for TextView {
         #[unsafe(method(insertText:replacementRange:))]
@@ -945,6 +1124,8 @@ impl TextView {
             marked: Cell::new(0),
             run: Cell::new(None),
             stopped: Cell::new(KeySet::default()),
+            menu_taken: Cell::new(KeySet::default()),
+            offering: Cell::new(false),
             taken: Cell::new(0),
             reclaiming: Cell::new(false),
             asking: Cell::new(false),
@@ -1009,6 +1190,7 @@ impl TextView {
             }
         } else {
             self.ivars().stopped.set(KeySet::default());
+            self.ivars().menu_taken.set(KeySet::default());
             self.ivars().taken.set(0);
         }
     }
@@ -1021,6 +1203,29 @@ impl TextView {
             return false;
         };
         crate::graphics::metal_layer::window_layer_on_top(&root)
+    }
+
+    /// One of the window's actions, from `sender`: passed on to the window
+    /// when it can do what the sender asks (its own validation of the
+    /// item says so), else a beep ([`MenuView::act`]).
+    fn window_action(&self, action: MenuAction, sender: Option<&AnyObject>) {
+        self.ivars().offering.set(false);
+        let window = self.window();
+        let item = sender.and_then(AnyObject::downcast_ref::<NSMenuItem>);
+        let can = window
+            .as_deref()
+            .is_some_and(|window| item.is_none_or(|item| window.validateMenuItem(item)));
+        if self.act(action, None, can) != Act::Window {
+            return;
+        }
+        if let Some(window) = window {
+            match action {
+                MenuAction::Minimize => window.performMiniaturize(sender),
+                MenuAction::Close => window.performClose(sender),
+                MenuAction::FullScreen => window.toggleFullScreen(sender),
+                _ => {}
+            }
+        }
     }
 
     /// The input context, while the mode in force is not `Disabled`
@@ -1521,6 +1726,222 @@ impl ModeView for TextView {
             context.invalidateCharacterCoordinates();
         }
     }
+}
+
+/// The view as its menu actions see it ([`menu_actions`]): the state they
+/// read and write, and the calls they make. The actions themselves are this
+/// trait's provided methods, written once: [`TextView`] makes the calls over
+/// AppKit and the window's channel, and the tests make them with a fake
+/// whose menu calls back into them as AppKit's does, so they run the
+/// shipped bodies in the shipped order. Static dispatch only.
+trait MenuView: ModeView {
+    /// An offer to the menu is in progress ([`Self::offer`]).
+    fn offering(&self) -> &Cell<bool>;
+    /// The keys whose key-ups are dropped.
+    fn stopped(&self) -> &Cell<KeySet>;
+    /// The keys whose press the menu took.
+    fn menu_taken(&self) -> &Cell<KeySet>;
+    /// The input context has an event.
+    fn handling(&self) -> bool;
+    /// Take the UI thread's latest snapshot ([`TextView::sync`]).
+    fn latest(&self);
+    /// The key-down AppKit is dispatching, if it is dispatching one:
+    /// whether it repeats.
+    fn current_key(&self) -> Option<bool>;
+    /// Send `command` down the window's channel ([`TextHost::command`]).
+    fn command(&self, command: Command, key: bool);
+    /// Sound the system's beep.
+    fn beep(&self);
+
+    /// Whether the item that sends `action` is enabled
+    /// ([`menu_actions::enabled`]): by the mode and the selection the view
+    /// holds, with no snapshot taken. `text_chord`: the item's chord is one
+    /// a text field types; `window`: the window's own answer.
+    fn validate(&self, action: MenuAction, text_chord: bool, window: bool) -> bool {
+        let shut = self.is_shut();
+        let mode = in_force(self.mode().get(), shut);
+        let selection = matches!(action, MenuAction::Cut | MenuAction::Copy)
+            && mode == ImeMode::Text
+            && self
+                .overlay()
+                .borrow()
+                .prediction()
+                .is_some_and(|prediction| !prediction.selected.is_empty());
+        let state = ItemState {
+            mode,
+            shut,
+            selection,
+            offering: self.offering().get(),
+            text_chord,
+            window,
+        };
+        menu_actions::enabled(action, state)
+    }
+
+    /// Run `action` ([`menu_actions::act`]), `app` the app's item its
+    /// sender names and `window` whether the window can do it: the offer
+    /// ends first, so a loop the action runs never validates as one, then
+    /// the latest snapshot is taken, then the state is checked; a refusal
+    /// beeps (not for a repeat), and a command commits the composition
+    /// first when it edits. Returns what was decided; the caller passes a
+    /// window's action on.
+    fn act(&self, action: MenuAction, app: Option<CommandId>, window: bool) -> Act {
+        self.offering().set(false);
+        self.latest();
+        let key = self.current_key();
+        let shut = self.is_shut();
+        let state = ActState {
+            mode: in_force(self.mode().get(), shut),
+            shut,
+            marked: self.marked().get() > 0,
+            handling: self.handling(),
+            app,
+            window,
+        };
+        let act = menu_actions::act(action, state);
+        match act {
+            Act::Refuse if key != Some(true) => self.beep(),
+            Act::Send { command, commit } => {
+                if commit {
+                    // As Cmd-period's cancel, but the text stays: discarding
+                    // calls nothing back, and the unmark continues the
+                    // composition it ends.
+                    self.discard_marked();
+                    self.marked().set(0);
+                    self.tell(
+                        TextInputEvent::Unmark,
+                        TextFrom {
+                            key: None,
+                            continues: true,
+                        },
+                    );
+                }
+                self.command(command, key.is_some());
+            }
+            Act::Refuse | Act::Nothing | Act::Window => {}
+        }
+        act
+    }
+
+    /// Offer a key-down of `code` to the menu, which `menu` asks
+    /// ([`menu_actions::offers`]); whether the menu took it. `command`:
+    /// Command is held; `window_key`: the view's window is key. The offer
+    /// ends on every way out of `menu`. A key-down the menu took is the
+    /// menu's ([`KeySet::menu_took`]).
+    fn offer(
+        &self,
+        code: u16,
+        repeat: bool,
+        command: bool,
+        window_key: bool,
+        menu: impl FnOnce() -> bool,
+    ) -> bool {
+        if !menu_actions::offers(command, window_key, self.offering().get(), self.is_shut()) {
+            return false;
+        }
+        let taken = {
+            let _offer = Offering::start(self.offering());
+            menu()
+        };
+        if taken {
+            let (mut stopped, mut menu_taken) = (self.stopped().get(), self.menu_taken().get());
+            stopped.menu_took(&mut menu_taken, code, repeat);
+            self.stopped().set(stopped);
+            self.menu_taken().set(menu_taken);
+        }
+        taken
+    }
+
+    /// Whether a key-down of `code` that reached `keyDown:` is dropped, as
+    /// a repeat of a press the menu took ([`KeySet::menu_drops`]).
+    fn menu_repeat(&self, code: u16, repeat: bool) -> bool {
+        let mut taken = self.menu_taken().get();
+        let drops = taken.menu_drops(code, repeat);
+        self.menu_taken().set(taken);
+        drops
+    }
+}
+
+/// An offer to the menu in progress: it ends as this drops, so on every way
+/// out of the menu's call.
+struct Offering<'a>(&'a Cell<bool>);
+
+impl<'a> Offering<'a> {
+    fn start(offering: &'a Cell<bool>) -> Self {
+        offering.set(true);
+        Self(offering)
+    }
+}
+
+impl Drop for Offering<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+
+impl MenuView for TextView {
+    fn offering(&self) -> &Cell<bool> {
+        &self.ivars().offering
+    }
+
+    fn stopped(&self) -> &Cell<KeySet> {
+        &self.ivars().stopped
+    }
+
+    fn menu_taken(&self) -> &Cell<KeySet> {
+        &self.ivars().menu_taken
+    }
+
+    fn handling(&self) -> bool {
+        self.ivars().handling.get()
+    }
+
+    fn latest(&self) {
+        self.sync();
+    }
+
+    fn current_key(&self) -> Option<bool> {
+        NSApplication::sharedApplication(MainThreadMarker::from(self))
+            .currentEvent()
+            .filter(|event| event.r#type() == NSEventType::KeyDown)
+            .map(|event| event.isARepeat())
+    }
+
+    fn command(&self, command: Command, key: bool) {
+        if let Some(host) = self.ivars().host.get() {
+            host.command(command, key);
+        }
+    }
+
+    fn beep(&self) {
+        NSBeep();
+    }
+}
+
+/// The app's item `sender` is, when it is one of the bar's: a menu item
+/// that sends `kuiCommand:` with a tag naming its command.
+fn bar_item(sender: Option<&AnyObject>) -> Option<CommandId> {
+    let item = sender?.downcast_ref::<NSMenuItem>()?;
+    if item.action() != Some(sel!(kuiCommand:)) {
+        return None;
+    }
+    menu_actions::tag_command(item.tag())
+}
+
+/// Whether `item`'s chord is one a text field types
+/// ([`menu_actions::types_in_text`]).
+fn item_types_in_text(item: &NSMenuItem) -> bool {
+    let key = item.keyEquivalent();
+    if key.length() != 1 {
+        return false;
+    }
+    let mask = item.keyEquivalentModifierMask();
+    menu_actions::types_in_text(
+        key.characterAtIndex(0),
+        mask.contains(NSEventModifierFlags::Command),
+        mask.contains(NSEventModifierFlags::Option),
+        mask.contains(NSEventModifierFlags::Control),
+    )
 }
 
 /// The substring's attributes at `font_size`: the field's font, made once
