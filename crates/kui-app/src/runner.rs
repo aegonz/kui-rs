@@ -1892,6 +1892,12 @@ mod tests {
             clock: Rc::new(RefCell::new(EventClock::new())),
             numbers: Rc::new(TextNumbers::default()),
         };
+        // With `metrics` (the workspace's runs unify it on), an OS time
+        // before the FrameTimings epoch is raised to it, and the first
+        // stamp made pins the epoch. Pin it first, then wait past the key's
+        // 5 ms offset, so the key's time is after it in a fresh process.
+        let _ = kui_host::input::EventTimestamp::now();
+        std::thread::sleep(Duration::from_millis(10));
         // The keyed sends first: a stamp is never before the one sent
         // before it, so a receipt sent first would raise the key's time.
         let before = Instant::now();
