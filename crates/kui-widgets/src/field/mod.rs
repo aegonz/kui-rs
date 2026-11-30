@@ -2007,6 +2007,10 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Body
         cx.delta().write_row(inner_row, row);
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one match arm per event kind, each a short dispatch to a helper"
+    )]
     fn event(&mut self, cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
         let Some(field) = cx.widget::<TextField<Src, OnChg, OnSub>>() else {
             return Handled::No;
