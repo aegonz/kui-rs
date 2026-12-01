@@ -2065,7 +2065,8 @@ mod tests {
     /// reaches the core named as the menu's shortcut with its number names
     /// it: winit's key, the host's key event and the core's name one key,
     /// kui-types' `NamedKey`, which the shortcut names too. The control:
-    /// F1 to F12, which were named before.
+    /// F1 to F12, which were named before. The menu's named keys and the
+    /// space bar pair the same way.
     #[test]
     fn a_function_key_event_names_its_menu_shortcut_key() {
         use winit::keyboard::{Key as WinitKey, NamedKey as W};
@@ -2096,6 +2097,25 @@ mod tests {
             let event = kui_host::input::Key::from(WinitKey::Named(winit));
             let shortcut = kui_types::ShortcutKey::Function(n).named_key();
             assert_eq!(Some(key(&event)), shortcut.map(input::Key::Named), "F{n}");
+        }
+        use kui_types::{NamedKey as N, ShortcutKey};
+        for (winit, shortcut) in [
+            (W::Enter, ShortcutKey::Named(N::Enter)),
+            (W::Backspace, ShortcutKey::Named(N::Backspace)),
+            (W::Delete, ShortcutKey::Named(N::Delete)),
+            (W::ArrowLeft, ShortcutKey::Named(N::ArrowLeft)),
+            (W::ArrowRight, ShortcutKey::Named(N::ArrowRight)),
+            (W::ArrowUp, ShortcutKey::Named(N::ArrowUp)),
+            (W::ArrowDown, ShortcutKey::Named(N::ArrowDown)),
+            (W::Home, ShortcutKey::Named(N::Home)),
+            (W::End, ShortcutKey::Named(N::End)),
+            (W::PageUp, ShortcutKey::Named(N::PageUp)),
+            (W::PageDown, ShortcutKey::Named(N::PageDown)),
+            (W::Space, ShortcutKey::Char(' ')),
+        ] {
+            let event = kui_host::input::Key::from(WinitKey::Named(winit));
+            let named = shortcut.named_key().map(input::Key::Named);
+            assert_eq!(Some(key(&event)), named, "{winit:?}");
         }
     }
 

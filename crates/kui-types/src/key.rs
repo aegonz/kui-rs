@@ -30,7 +30,8 @@ pub enum NamedKey {
     Shift,
     /// Super: Command on a Mac, the Windows key on a PC.
     Super,
-    /// Enter, the main keyboard's Return key.
+    /// Enter: the main keyboard's Return key, or the keypad's Enter (a
+    /// menu shortcut's Enter is Return's alone, [`crate::ShortcutKey::Named`]).
     Enter,
     /// Tab.
     Tab,
