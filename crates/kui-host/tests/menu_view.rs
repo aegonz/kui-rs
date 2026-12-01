@@ -75,9 +75,30 @@
 //!   Forward Delete (U+007F) reach the offer;
 //! - with debug events on, a chord the view declined logs its whole
 //!   dispatch as it reaches `keyDown:` (the view's part and AppKit's own
-//!   search after it, which add up), passed by or, with the prefilter
-//!   switched off, searched; a chord the offer took, and a different
-//!   key-down, log none;
+//!   search after it, which add up, the view's part at least its pass or
+//!   search line's time), passed by, passed by and skipped, or, with the
+//!   prefilter switched off, searched; a chord the offer took, and a
+//!   different key-down, log none;
+//! - the main menu skips its own search of a key-down the view passed by
+//!   on fixed keys (Cmd-Left and its repeat, Cmd-Right, Cmd-Delete in a
+//!   field): neither the view nor the main menu searches, and the key
+//!   reaches `keyDown:`; a held chord is still taken, the view's own search
+//!   running through the main menu's override;
+//! - the mark answers only the key-down the view passed by: a fresh
+//!   key-down of the same chord is searched until the view passes it, a
+//!   mark nobody took skips no later key-down, and `keyDown:` and the
+//!   view's next `performKeyEquivalent:` drop it;
+//! - no mark for a chord the view searched (taken or declined) or did not
+//!   offer, nor for a letter chord (Cmd-J), nor for a key-down whose string
+//!   is empty or two units (those are searched);
+//! - the dev switch: off, the view and the main menu both search; table,
+//!   only the main menu; shadow, the main menu still searches, and warns
+//!   when it took a chord the skip would have lost (a delegate set on a
+//!   walked menu after its walk, which the skip does lose);
+//! - a menu whose delegate answers for its items, and a menu with no
+//!   delegate that adds its item as a search updates it, open the table:
+//!   their fixed-key chord is searched and taken, never skipped;
+//! - the app becoming active walks the menu again after the next search;
 //! - a shut view greys every item it answers and sends nothing.
 
 #[cfg(target_os = "macos")]
@@ -99,6 +120,7 @@ mod mac {
 
     use kui_host::app::ime_slot::{ImeSlotTx, ime_slot};
     use kui_host::app::menu::{CommandWords, ItemTag, MenuBar};
+    use kui_host::app::menu_chords::{self, Mode};
     use kui_host::app::quit::QuitRequests;
     use kui_host::input::{KeyNotes, KeyTime, TextFrom, TextInputEvent};
     use kui_host::window::text_view::{TextHost, TextView, TextViewRef, menu_searches};
@@ -110,11 +132,12 @@ mod mac {
     use objc2_06::runtime::{AnyObject, NSObject};
     use objc2_06::{ClassType, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
     use objc2_app_kit_03::{
-        NSApplication, NSControlStateValueOff, NSControlStateValueOn, NSEvent,
-        NSEventModifierFlags, NSMenu, NSMenuItem, NSResponder, NSView,
+        NSApplication, NSApplicationDidBecomeActiveNotification, NSControlStateValueOff,
+        NSControlStateValueOn, NSEvent, NSEventModifierFlags, NSMenu, NSMenuItem, NSResponder,
+        NSView,
     };
     use objc2_core_graphics_03::{CGEvent, CGEventField, CGEventFlags};
-    use objc2_foundation_03::NSString;
+    use objc2_foundation_03::{NSNotificationCenter, NSString};
 
     const PRIMARY: Modifiers = Modifiers::PRIMARY;
     const REMOVE: CommandId = CommandId(1);
@@ -170,6 +193,8 @@ mod mac {
         static SYSTEM: Cell<u32> = const { Cell::new(0) };
         /// The key-downs the view forwarded to the root (winit's view).
         static FORWARDED: Cell<u32> = const { Cell::new(0) };
+        /// [`System`]'s receiver, for the menus that fill themselves.
+        static SYSTEM_TARGET: Cell<*mut AnyObject> = const { Cell::new(std::ptr::null_mut()) };
     }
 
     define_class!(
@@ -199,6 +224,83 @@ mod mac {
             #[unsafe(method(systemAction:))]
             fn system_action(&self, _sender: Option<&AnyObject>) {
                 SYSTEM.set(SYSTEM.get() + 1);
+            }
+        }
+    );
+
+    define_class!(
+        /// A menu's delegate that answers for its items in a search, as a
+        /// menu its delegate fills does: Cmd-Down runs `systemAction:` on
+        /// [`System`].
+        #[unsafe(super(NSObject))]
+        #[thread_kind = MainThreadOnly]
+        struct Answering;
+
+        impl Answering {
+            #[unsafe(method(menuHasKeyEquivalent:forEvent:target:action:))]
+            fn has_key_equivalent(
+                &self,
+                _menu: &NSMenu,
+                event: &NSEvent,
+                target: *mut *mut AnyObject,
+                // A `SEL *`: objc2 encodes no pointer to a selector, so its
+                // address as a word.
+                action: *mut usize,
+            ) -> bool {
+                let down = event
+                    .modifierFlags()
+                    .contains(NSEventModifierFlags::Command)
+                    && event
+                        .charactersIgnoringModifiers()
+                        .is_some_and(|chars| chars.to_string() == "\u{f701}");
+                if down {
+                    // SAFETY: AppKit's out-parameters, valid for the call;
+                    // the target outlives the menu (the fixture keeps it).
+                    unsafe {
+                        *target = SYSTEM_TARGET.get();
+                        action
+                            .cast::<objc2_06::runtime::Sel>()
+                            .write(sel!(systemAction:));
+                    }
+                }
+                down
+            }
+        }
+    );
+
+    define_class!(
+        /// A menu with no delegate that fills itself as a search updates
+        /// it: its one item, Cmd-Down, added at the first `update`, runs
+        /// `systemAction:` on [`System`].
+        #[unsafe(super(NSMenu, NSObject))]
+        #[thread_kind = MainThreadOnly]
+        struct LazyMenu;
+
+        impl LazyMenu {
+            #[unsafe(method(update))]
+            fn update(&self) {
+                if self.numberOfItems() == 0 {
+                    let mtm = MainThreadMarker::from(self);
+                    // SAFETY: AppKit's initializer, with a fresh allocation
+                    // and non-nil strings; `systemAction:` is an action
+                    // method of the target's, taking the sender and
+                    // returning nothing.
+                    let item = unsafe {
+                        NSMenuItem::initWithTitle_action_keyEquivalent(
+                            mtm.alloc(),
+                            &NSString::from_str("Lazy"),
+                            Some(sel!(systemAction:)),
+                            &NSString::from_str("\u{f701}"),
+                        )
+                    };
+                    item.setKeyEquivalentModifierMask(NSEventModifierFlags::Command);
+                    // SAFETY: an item's target is weak; the fixture keeps
+                    // the target past the item's life.
+                    unsafe { item.setTarget(SYSTEM_TARGET.get().as_ref()) };
+                    self.addItem(&item);
+                }
+                // SAFETY: NSMenu's method, with its signature.
+                let () = unsafe { msg_send![super(self), update] };
             }
         }
     );
@@ -413,6 +515,29 @@ mod mac {
             (taken, menu_searches() - before)
         }
 
+        /// `event`'s dispatch ([`Self::dispatch`]), counted: whether the
+        /// menu took it, the view's searches for it, and the main menu's own
+        /// searches for it (the view's, which runs through the main menu's
+        /// override, included); a skipped search counts none.
+        fn dispatch_counted(&self, event: &NSEvent) -> (bool, u32, u32) {
+            let (view, main) = (menu_searches(), menu_chords::main_searches());
+            let taken = self.dispatch(event);
+            (
+                taken,
+                menu_searches() - view,
+                menu_chords::main_searches() - main,
+            )
+        }
+
+        /// The main menu's own search of `event`, as AppKit asks it after
+        /// the view: whether it took it, and whether it searched (0 when it
+        /// skipped).
+        fn main_counted(&self, event: &NSEvent) -> (bool, u32) {
+            let main = menu_chords::main_searches();
+            let taken = self.main.performKeyEquivalent(event);
+            (taken, menu_chords::main_searches() - main)
+        }
+
         /// `event`'s dispatch as AppKit runs a Command key-down's in a key
         /// window: the view's `performKeyEquivalent:` (its offer), then,
         /// declined, the main menu's own search, then, declined too, the
@@ -441,6 +566,15 @@ mod mac {
             assert_eq!(aim(&self.main, &self.view), aimed, "the items aimed");
         }
 
+        /// The bar's Window menu.
+        fn window_menu(&self) -> Retained<NSMenu> {
+            (0..self.main.numberOfItems())
+                .filter_map(|at| self.main.itemAtIndex(at))
+                .find(|item| item.title().to_string() == "Window")
+                .and_then(|item| item.submenu())
+                .expect("the bar's Window menu")
+        }
+
         /// Add to the bar's Window menu, as AppKit adds its own, an item
         /// outside the bar on Control-Cmd-F (older macOS's Enter Full
         /// Screen), sending `systemAction:` to [`System`].
@@ -462,11 +596,7 @@ mod mac {
             localize: bool,
         ) -> (Retained<NSMenu>, Retained<NSMenuItem>) {
             let mtm = MainThreadMarker::new().expect("the main thread");
-            let window = (0..self.main.numberOfItems())
-                .filter_map(|at| self.main.itemAtIndex(at))
-                .find(|item| item.title().to_string() == "Window")
-                .and_then(|item| item.submenu())
-                .expect("the bar's Window menu");
+            let window = self.window_menu();
             // SAFETY: AppKit's initializer, with a fresh allocation and
             // non-nil strings; `systemAction:` is an action method of the
             // target's, taking the sender and returning nothing.
@@ -536,7 +666,10 @@ mod mac {
         };
         // Arm, Remove, Keep, the six Edit items, Minimize and Close.
         assert_eq!(aim(&t.main, &t.view), 11, "the items the view answers");
-        let checks: [Check; 21] = [
+        SYSTEM_TARGET.set(Retained::as_ptr(&t.system).cast_mut().cast());
+        // Release builds' mode, whatever the shell set.
+        menu_chords::set_mode(Mode::Skip);
+        let checks: [Check; 30] = [
             (
                 "the_menu_passes_a_greyed_copys_typed_chord_by",
                 the_menu_passes_a_greyed_copys_typed_chord_by,
@@ -607,6 +740,39 @@ mod mac {
                 a_declined_chord_s_whole_dispatch_is_logged,
             ),
             (
+                "a_passed_fixed_key_skips_every_search",
+                a_passed_fixed_key_skips_every_search,
+            ),
+            (
+                "a_mark_answers_only_its_own_key_down",
+                a_mark_answers_only_its_own_key_down,
+            ),
+            (
+                "no_mark_for_a_searched_or_unoffered_chord",
+                no_mark_for_a_searched_or_unoffered_chord,
+            ),
+            (
+                "a_letter_chord_is_never_skipped",
+                a_letter_chord_is_never_skipped,
+            ),
+            ("the_dev_switch_s_four_modes", the_dev_switch_s_four_modes),
+            (
+                "shadow_mode_reads_a_chord_the_skip_would_lose",
+                shadow_mode_reads_a_chord_the_skip_would_lose,
+            ),
+            (
+                "a_delegate_menu_s_fixed_key_is_searched",
+                a_delegate_menu_s_fixed_key_is_searched,
+            ),
+            (
+                "a_menu_filled_in_update_is_searched",
+                a_menu_filled_in_update_is_searched,
+            ),
+            (
+                "activation_walks_the_menu_again",
+                activation_walks_the_menu_again,
+            ),
+            (
                 "a_click_obeys_the_words_not_the_open_menu",
                 a_click_obeys_the_words_not_the_open_menu,
             ),
@@ -623,6 +789,11 @@ mod mac {
             pasted_after_the_owed_calls(name, 0);
             assert!(took().is_empty(), "{name}: every press told read");
             assert_eq!(SYSTEM.get(), 0, "{name}: every system action read");
+            assert_eq!(
+                menu_chords::mode(),
+                Mode::Skip,
+                "{name}: the switch put back"
+            );
             println!("test menu_view::{name} ... ok");
         }
         drop(t);
@@ -1230,12 +1401,16 @@ mod mac {
     /// With debug events on, a chord the view declined logs, as the same
     /// key-down reaches `keyDown:`, its whole dispatch from
     /// `performKeyEquivalent:`'s entry: the view's part and AppKit's own
-    /// search after it add up to it. Cmd-J, which no item holds, is passed
-    /// by (`how=Passed(Unheld)`); with the prefilter switched off (the A
-    /// arm of the window's A/B) the view searches it (`how=Searched`). Cmd-K,
-    /// which the offer takes, logs none, and neither does a key-down other
-    /// than the one declined. Each declined key-down still reaches winit's
-    /// view.
+    /// search after it add up to it, and the view's part is at least the
+    /// time its own pass line or search line gives (the line's write is
+    /// left out of both and given apart, `log_micros`). Cmd-J, which no
+    /// item holds, is passed by (`how=Passed(Unheld)`) and searched by the
+    /// main menu (`skipped=false`: a letter); Cmd-Left is passed by and
+    /// skipped (`skipped=true`); with the prefilter switched off (the A arm
+    /// of the window's A/B) the view searches Cmd-J (`how=Searched`).
+    /// Cmd-K, which the offer takes, logs none, and neither does a key-down
+    /// other than the one declined. Each declined key-down still reaches
+    /// winit's view.
     fn a_declined_chord_s_whole_dispatch_is_logged(t: &mut Fixture) {
         let Keys { j, k, left, .. } = t.keys;
         let cmd = CGEventFlags::MaskCommand;
@@ -1245,14 +1420,21 @@ mod mac {
         assert_eq!(sent().len(), 1);
         assert_eq!(took().len(), 1);
         let forwarded = FORWARDED.get();
-        let lines = captured(tracing::Level::DEBUG, || {
-            let before = menu_searches();
+        let before = menu_searches();
+        let passed = captured(tracing::Level::DEBUG, || {
             assert!(!t.dispatch(&typed(j, cmd)), "Cmd-J passed by");
-            assert_eq!(menu_searches(), before, "no search by the view");
-            kui_host::app::menu_chords::set_prefilter(false);
+        });
+        let skipped = captured(tracing::Level::DEBUG, || {
+            assert!(!t.dispatch(&typed(left, cmd)), "Cmd-Left passed by");
+        });
+        assert_eq!(menu_searches(), before, "no search by the view");
+        menu_chords::set_mode(Mode::Off);
+        let searched = captured(tracing::Level::DEBUG, || {
             assert!(!t.dispatch(&typed(j, cmd)), "Cmd-J searched");
-            kui_host::app::menu_chords::set_prefilter(true);
-            assert_eq!(menu_searches(), before + 1, "one search, prefilter off");
+        });
+        menu_chords::set_mode(Mode::Skip);
+        assert_eq!(menu_searches(), before + 1, "one search, prefilter off");
+        let others = captured(tracing::Level::DEBUG, || {
             assert!(t.dispatch(&typed(k, cmd)), "Cmd-K taken");
             // A key-down other than the one declined: Cmd-J declined, then
             // Cmd-Left's `keyDown:` alone.
@@ -1266,31 +1448,515 @@ mod mac {
         assert_eq!(took().len(), 1);
         assert_eq!(
             FORWARDED.get() - forwarded,
-            3,
+            4,
             "each declined key-down forwarded"
         );
-        let dispatches: Vec<_> = lines
-            .iter()
-            .filter(|line| line.contains("a chord the view declined reached keyDown:"))
-            .collect();
+        let dispatches = |lines: &[String]| -> Vec<String> {
+            lines
+                .iter()
+                .filter(|line| line.contains("a chord the view declined reached keyDown:"))
+                .cloned()
+                .collect()
+        };
         assert_eq!(
-            dispatches.len(),
-            2,
-            "one line per declined chord: {lines:?}"
+            dispatches(&others),
+            Vec::<String>::new(),
+            "one line per declined chord: {others:?}"
         );
-        for (line, how) in dispatches.iter().zip(["Passed(Unheld)", "Searched"]) {
-            assert!(line.contains(&format!(" how={how}")), "{how}: {line:?}");
-            assert!(
-                line.contains(" chars=j") && line.contains(" offers=1"),
-                "{line:?}"
-            );
+        for (lines, how, skip, chars, own) in [
+            (
+                &passed,
+                "Passed(Unheld)",
+                false,
+                "j",
+                "the menu prefilter passed a chord by",
+            ),
+            (
+                &skipped,
+                "Passed(Unheld)",
+                true,
+                "\u{f702}",
+                "the menu prefilter passed a chord by",
+            ),
+            (
+                &searched,
+                "Searched",
+                false,
+                "j",
+                "the menu's key-equivalent search returned",
+            ),
+        ] {
+            let found = dispatches(lines);
+            assert_eq!(found.len(), 1, "one line per declined chord: {lines:?}");
+            let line = &found[0];
+            for field in [
+                format!(" how={how}"),
+                format!(" skipped={skip}"),
+                format!(" chars={chars}"),
+                " offers=1".to_owned(),
+            ] {
+                assert!(line.contains(&field), "{field:?} in {line:?}");
+            }
             let whole = field(line, "dispatch_micros");
             let parts = field(line, "view_micros") + field(line, "after_view_micros");
             assert!(
                 parts <= whole && parts + 1 >= whole,
                 "{how}: the parts add up to {parts} us, the dispatch took {whole} us: {line:?}"
             );
+            let _ = field(line, "log_micros");
+            let own: Vec<_> = lines.iter().filter(|line| line.contains(own)).collect();
+            assert_eq!(own.len(), 1, "{how}: the view's own line: {lines:?}");
+            assert!(
+                field(line, "view_micros") >= field(own[0], "micros"),
+                "{how}: the view's part covers its own line's time: {line:?} {own:?}"
+            );
         }
+    }
+
+    /// The main menu skips its own search of a key-down the view passed by
+    /// on fixed keys (F-564): Cmd-Left, its repeat and Cmd-Right, which no
+    /// item holds, make no search by the view or by the main menu, and
+    /// each reaches `keyDown:` (winit's view), with `skipped=true` on its
+    /// dispatch line; Cmd-Delete in a field (Remove greyed there) is passed
+    /// by and skipped too. A held chord is still taken: Cmd-K and Remove's
+    /// Cmd-Delete with no field, each searched once by the view, and that
+    /// search runs through the main menu's own override (the bar's root is
+    /// `KuiMainMenu`).
+    fn a_passed_fixed_key_skips_every_search(t: &mut Fixture) {
+        let Keys {
+            delete,
+            k,
+            left,
+            right,
+            ..
+        } = t.keys;
+        let cmd = CGEventFlags::MaskCommand;
+        t.focus(ImeMode::Disabled, false);
+        WORDS.publish(u64::MAX, 0);
+        assert!(t.offer(k), "walked");
+        assert_eq!(sent().len(), 1);
+        assert_eq!(took().len(), 1);
+        let main: &AnyObject = &t.main;
+        assert_eq!(
+            main.class().name().to_str(),
+            Ok("KuiMainMenu"),
+            "the bar's root"
+        );
+        let forwarded = FORWARDED.get();
+        let lines = captured(tracing::Level::DEBUG, || {
+            assert_eq!(
+                t.dispatch_counted(&typed(left, cmd)),
+                (false, 0, 0),
+                "Cmd-Left: no search"
+            );
+            assert_eq!(
+                t.dispatch_counted(&repeated(left, cmd)),
+                (false, 0, 0),
+                "its repeat"
+            );
+            assert_eq!(
+                t.dispatch_counted(&typed(right, cmd)),
+                (false, 0, 0),
+                "Cmd-Right"
+            );
+        });
+        assert_eq!(FORWARDED.get() - forwarded, 3, "each reached keyDown:");
+        let dispatches: Vec<_> = lines
+            .iter()
+            .filter(|line| line.contains("a chord the view declined reached keyDown:"))
+            .collect();
+        assert_eq!(dispatches.len(), 3, "{lines:?}");
+        for line in dispatches {
+            assert!(
+                line.contains(" how=Passed(Unheld)") && line.contains(" skipped=true"),
+                "{line:?}"
+            );
+        }
+        assert!(!menu_chords::marked(), "each mark taken");
+        // Cmd-Delete in a field: Remove, a text chord, is greyed there.
+        t.focus(ImeMode::Text, false);
+        let delete_down = typed(delete, cmd);
+        assert_eq!(
+            t.offer_event(&delete_down),
+            (false, 0),
+            "Cmd-Delete passed by"
+        );
+        assert_eq!(t.main_counted(&delete_down), (false, 0), "and skipped");
+        t.focus(ImeMode::Disabled, false);
+        assert_eq!(
+            t.dispatch_counted(&typed(k, cmd)),
+            (true, 1, 1),
+            "Keep: the view's search, through the main menu"
+        );
+        assert_eq!(sent(), [(Command::App(KEEP), true)]);
+        assert_eq!(took().len(), 1);
+        assert_eq!(
+            t.dispatch_counted(&typed(delete, cmd)),
+            (true, 1, 1),
+            "Remove, no field: held, searched, taken"
+        );
+        assert_eq!(sent(), [(Command::App(REMOVE), true)]);
+        assert_eq!(took().len(), 1);
+    }
+
+    /// The mark answers only the key-down the view passed by, by pointer:
+    /// a fresh key-down of the same chord reaching the main menu is
+    /// searched until the view passes it; a mark the main menu never took
+    /// (another responder took its key-down) skips no later key-down;
+    /// `keyDown:` and the view's `performKeyEquivalent:` for another
+    /// key-down (here a key with no Command) drop it, so the same key-down
+    /// asked again after either is searched; and the same key-down entering
+    /// the view again (as another window's view, which does not offer it)
+    /// keeps it.
+    fn a_mark_answers_only_its_own_key_down(t: &mut Fixture) {
+        let Keys { k, left, .. } = t.keys;
+        let cmd = CGEventFlags::MaskCommand;
+        t.focus(ImeMode::Disabled, false);
+        WORDS.publish(u64::MAX, 0);
+        assert!(t.offer(k), "walked");
+        assert_eq!(sent().len(), 1);
+        assert_eq!(took().len(), 1);
+        let first = typed(left, cmd);
+        assert_eq!(t.offer_event(&first), (false, 0), "passed by");
+        assert!(menu_chords::marked(), "marked");
+        let fresh = typed(left, cmd);
+        assert_eq!(
+            t.main_counted(&fresh),
+            (false, 1),
+            "a fresh key-down: searched"
+        );
+        assert_eq!(t.offer_event(&fresh), (false, 0), "the view passes it by");
+        assert_eq!(
+            t.main_counted(&first),
+            (false, 1),
+            "the first: its mark replaced"
+        );
+        assert_eq!(t.main_counted(&fresh), (false, 0), "the fresh one: skipped");
+        assert!(!menu_chords::marked(), "taken");
+        let elsewhere = typed(left, cmd);
+        assert_eq!(t.offer_event(&elsewhere), (false, 0));
+        assert!(menu_chords::marked(), "a mark the main menu never took");
+        assert_eq!(
+            t.main_counted(&typed(left, cmd)),
+            (false, 1),
+            "the next key-down: searched"
+        );
+        let view: &AnyObject = &t.view;
+        // SAFETY: the view's responder method: an event in, nothing out.
+        let () = unsafe { msg_send![view, keyDown: &*elsewhere] };
+        assert!(!menu_chords::marked(), "keyDown: dropped the mark");
+        assert_eq!(
+            t.main_counted(&elsewhere),
+            (false, 1),
+            "searched after keyDown:"
+        );
+        let held = typed(left, cmd);
+        assert_eq!(t.offer_event(&held), (false, 0));
+        // SAFETY: the view's method: an event in, a `BOOL` out.
+        let again: bool = unsafe { msg_send![view, performKeyEquivalent: &*held] };
+        assert!(!again, "not offered: headless, the window is not key");
+        assert!(
+            menu_chords::marked(),
+            "the same key-down entering again: the mark kept"
+        );
+        assert_eq!(t.main_counted(&held), (false, 0), "and skipped");
+        let held = typed(left, cmd);
+        assert_eq!(t.offer_event(&held), (false, 0));
+        assert!(menu_chords::marked());
+        assert!(
+            !t.view.offer_as_key(&typed(left, CGEventFlags::empty())),
+            "a key with no Command"
+        );
+        assert!(
+            !menu_chords::marked(),
+            "the view's performKeyEquivalent: dropped the mark"
+        );
+        assert_eq!(t.main_counted(&held), (false, 1), "searched after it");
+    }
+
+    /// No mark for a chord the view searched, taken (Remove's Cmd-Delete
+    /// with no field) or declined (an item outside the bar on Cmd-Up with
+    /// no action, greyed, so held but declined), nor for one it did not
+    /// offer (its window is not key: headless, it is in none). AppKit's own
+    /// search of each still runs.
+    fn no_mark_for_a_searched_or_unoffered_chord(t: &mut Fixture) {
+        let Keys {
+            delete,
+            k,
+            left,
+            up,
+            ..
+        } = t.keys;
+        let cmd = CGEventFlags::MaskCommand;
+        t.focus(ImeMode::Disabled, false);
+        WORDS.publish(u64::MAX, 0);
+        assert!(t.offer(k), "walked");
+        assert_eq!(sent().len(), 1);
+        assert_eq!(took().len(), 1);
+        assert_eq!(t.offer_counted(delete, cmd), (true, 1), "Remove");
+        assert_eq!(sent(), [(Command::App(REMOVE), true)]);
+        assert_eq!(took().len(), 1);
+        assert!(!menu_chords::marked(), "searched and taken: no mark");
+        let (window, greyed) = t.add_item("\u{f700}", NSEventModifierFlags::Command, false);
+        // SAFETY: no action: AppKit greys the item, which then sends nothing.
+        unsafe { greyed.setAction(None) };
+        let up_down = typed(up, cmd);
+        assert_eq!(
+            t.offer_event(&up_down),
+            (false, 1),
+            "Cmd-Up: held, declined"
+        );
+        assert!(!menu_chords::marked(), "searched and declined: no mark");
+        assert_eq!(
+            t.main_counted(&up_down),
+            (false, 1),
+            "AppKit's own search runs"
+        );
+        window.removeItem(&greyed);
+        let unoffered = typed(left, cmd);
+        let view: &AnyObject = &t.view;
+        // SAFETY: the view's method: an event in, a `BOOL` out.
+        let taken: bool = unsafe { msg_send![view, performKeyEquivalent: &*unoffered] };
+        assert!(!taken, "not offered");
+        assert!(!menu_chords::marked(), "not offered: no mark");
+        assert_eq!(t.main_counted(&unoffered), (false, 1), "searched");
+        // Cmd-Up stays held until the next walk: a fresh bar.
+        t.install(&BAR, 11);
+    }
+
+    /// A chord the view passes by on a letter (Cmd-J) is never skipped:
+    /// AppKit's own search after the view runs. A key-down whose string is
+    /// empty (a dead key) or two units, with a fixed key in the other, is
+    /// searched by the view and never marked.
+    fn a_letter_chord_is_never_skipped(t: &mut Fixture) {
+        let Keys { j, k, left, .. } = t.keys;
+        let cmd = CGEventFlags::MaskCommand;
+        t.focus(ImeMode::Disabled, false);
+        WORDS.publish(u64::MAX, 0);
+        assert!(t.offer(k), "walked");
+        assert_eq!(sent().len(), 1);
+        assert_eq!(took().len(), 1);
+        let lines = captured(tracing::Level::DEBUG, || {
+            assert_eq!(
+                t.dispatch_counted(&typed(j, cmd)),
+                (false, 0, 1),
+                "Cmd-J: passed by, AppKit's own search runs"
+            );
+        });
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("reached keyDown:") && line.contains(" skipped=false")),
+            "{lines:?}"
+        );
+        let arrow = "\u{f702}";
+        for (typed_chars, ignoring) in [("", arrow), (arrow, ""), ("\u{f702}\u{f702}", arrow)] {
+            let event = strung(typed_chars, ignoring, left, NSEventModifierFlags::Command);
+            let (_, searches) = t.offer_event(&event);
+            assert_eq!(
+                searches, 1,
+                "{typed_chars:?} typed, {ignoring:?} ignoring modifiers: searched"
+            );
+            assert!(
+                !menu_chords::marked(),
+                "{typed_chars:?}, {ignoring:?}: no mark"
+            );
+            // AppKit's matcher may take a key-down made by hand with an
+            // empty string (by its key code): read and drop what it did.
+            sent();
+            took();
+            SYSTEM.set(0);
+        }
+    }
+
+    /// The dev switch (dev builds only): off, the view searches Cmd-Left and
+    /// so does the main menu after it; table, only the main menu searches;
+    /// shadow, the main menu still searches the key-down it would skip
+    /// (and the mark is taken); skip, nobody searches.
+    fn the_dev_switch_s_four_modes(t: &mut Fixture) {
+        let Keys { k, left, .. } = t.keys;
+        let cmd = CGEventFlags::MaskCommand;
+        t.focus(ImeMode::Disabled, false);
+        WORDS.publish(u64::MAX, 0);
+        assert!(t.offer(k), "walked");
+        assert_eq!(sent().len(), 1);
+        assert_eq!(took().len(), 1);
+        for (mode, searches) in [
+            (Mode::Off, (1, 2)),
+            (Mode::Table, (0, 1)),
+            (Mode::Shadow, (0, 1)),
+            (Mode::Skip, (0, 0)),
+        ] {
+            menu_chords::set_mode(mode);
+            let counted = t.dispatch_counted(&typed(left, cmd));
+            menu_chords::set_mode(Mode::Skip);
+            assert_eq!(
+                counted,
+                (false, searches.0, searches.1),
+                "{mode:?}: the view's and the main menu's searches"
+            );
+            assert!(!menu_chords::marked(), "{mode:?}: no mark left");
+        }
+    }
+
+    /// Shadow mode reads a chord the skip would lose. A delegate set on the
+    /// walked Window menu after its walk (no notice is posted for it)
+    /// answers for Cmd-Down, which the table does not hold: the view passes
+    /// it by on fixed keys. In shadow mode the main menu still searches it,
+    /// the delegate's action runs, and one warning names the chord. In
+    /// skip mode the same chord is lost: the residual shadow mode is there
+    /// to find.
+    fn shadow_mode_reads_a_chord_the_skip_would_lose(t: &mut Fixture) {
+        let Keys { down, k, .. } = t.keys;
+        let cmd = CGEventFlags::MaskCommand;
+        let mtm = MainThreadMarker::new().expect("the main thread");
+        t.focus(ImeMode::Disabled, false);
+        WORDS.publish(u64::MAX, 0);
+        assert!(t.offer(k), "walked");
+        assert_eq!(sent().len(), 1);
+        assert_eq!(took().len(), 1);
+        let window = t.window_menu();
+        // SAFETY: NSObject's initializer on a fresh allocation.
+        let delegate: Retained<Answering> = unsafe { msg_send![Answering::alloc(mtm), init] };
+        // SAFETY: NSMenu's setter: an object (the delegate, held weakly and
+        // kept by this check past its use) in, nothing out.
+        let () = unsafe { msg_send![&*window, setDelegate: &*delegate] };
+        menu_chords::set_mode(Mode::Shadow);
+        let lines = captured(tracing::Level::WARN, || {
+            let counted = t.dispatch_counted(&typed(down, cmd));
+            menu_chords::set_mode(Mode::Skip);
+            assert_eq!(
+                counted,
+                (true, 0, 1),
+                "shadow: the main menu's search took it"
+            );
+        });
+        assert_eq!(SYSTEM.replace(0), 1, "the delegate's action ran once");
+        assert!(took().is_empty(), "not the view's offer");
+        assert_eq!(lines.len(), 1, "one warning: {lines:?}");
+        assert!(
+            lines[0].contains("the skip would have lost") && lines[0].contains(" chars=\u{f701}"),
+            "{lines:?}"
+        );
+        assert_eq!(
+            t.dispatch_counted(&typed(down, cmd)),
+            (false, 0, 0),
+            "skip: the same chord lost"
+        );
+        assert_eq!(SYSTEM.get(), 0);
+        // SAFETY: NSMenu's setter: nil in, nothing out.
+        let () = unsafe { msg_send![&*window, setDelegate: std::ptr::null::<AnyObject>()] };
+        drop(delegate);
+    }
+
+    /// A menu whose delegate answers for its items (m2, F-564 council)
+    /// opens the table as it is added: its fixed-key chord (Cmd-Down) is
+    /// searched by the view and taken, never passed by and skipped.
+    fn a_delegate_menu_s_fixed_key_is_searched(t: &mut Fixture) {
+        let Keys { down, k, .. } = t.keys;
+        let cmd = CGEventFlags::MaskCommand;
+        let mtm = MainThreadMarker::new().expect("the main thread");
+        t.focus(ImeMode::Disabled, false);
+        WORDS.publish(u64::MAX, 0);
+        assert!(t.offer(k), "walked");
+        assert_eq!(sent().len(), 1);
+        assert_eq!(took().len(), 1);
+        // SAFETY: NSObject's initializer on a fresh allocation.
+        let delegate: Retained<Answering> = unsafe { msg_send![Answering::alloc(mtm), init] };
+        let filled = NSMenu::new(mtm);
+        // SAFETY: NSMenu's setter: the delegate (held weakly, kept by this
+        // check past the menu's use) in, nothing out.
+        let () = unsafe { msg_send![&*filled, setDelegate: &*delegate] };
+        let opener = NSMenuItem::new(mtm);
+        opener.setTitle(&NSString::from_str("Filled"));
+        opener.setSubmenu(Some(&filled));
+        t.main.addItem(&opener);
+        for press in ["first", "second"] {
+            assert_eq!(
+                t.dispatch_counted(&typed(down, cmd)),
+                (true, 1, 1),
+                "{press} Cmd-Down: searched by the view, taken"
+            );
+            assert_eq!(SYSTEM.replace(0), 1, "{press}: its action ran once");
+            assert_eq!(took().len(), 1, "{press}: the press told");
+            let (_, open) = menu_chords::state();
+            assert!(open, "{press}: the table is open");
+        }
+        t.main.removeItem(&opener);
+        drop(delegate);
+        t.install(&BAR, 11);
+    }
+
+    /// A menu with no delegate that fills itself as a search updates it
+    /// (an `NSMenu` subclass adding its item in `update`; the skeptic's
+    /// 2.1) opens the table as it is added: before any search it has no
+    /// item, and its fixed-key chord (Cmd-Down) is searched by the view,
+    /// and so added and taken, never passed by and skipped. Headless,
+    /// AppKit's search updates the menu only for a key-down made by hand
+    /// (`keyEventWithType:...`, with an arrow's Function and keypad
+    /// flags), not for one made from a `CGEvent` (probed 2026-12-01), so
+    /// the check types the hand-made one, where the fill happens.
+    fn a_menu_filled_in_update_is_searched(t: &mut Fixture) {
+        let Keys { down, k, .. } = t.keys;
+        let mtm = MainThreadMarker::new().expect("the main thread");
+        t.focus(ImeMode::Disabled, false);
+        WORDS.publish(u64::MAX, 0);
+        assert!(t.offer(k), "walked");
+        assert_eq!(sent().len(), 1);
+        assert_eq!(took().len(), 1);
+        // SAFETY: NSMenu's initializer on a fresh allocation of the
+        // subclass, which adds no ivars.
+        let lazy: Retained<LazyMenu> = unsafe { msg_send![LazyMenu::alloc(mtm), init] };
+        let opener = NSMenuItem::new(mtm);
+        opener.setTitle(&NSString::from_str("Lazy"));
+        opener.setSubmenu(Some(&lazy));
+        t.main.addItem(&opener);
+        assert_eq!(lazy.numberOfItems(), 0, "no item before a search");
+        let arrow = NSEventModifierFlags::Command
+            | NSEventModifierFlags::Function
+            | NSEventModifierFlags::NumericPad;
+        for press in ["first", "second"] {
+            let event = strung("\u{f701}", "\u{f701}", down, arrow);
+            assert_eq!(
+                t.dispatch_counted(&event),
+                (true, 1, 1),
+                "{press} Cmd-Down: searched by the view, taken"
+            );
+            assert_eq!(SYSTEM.replace(0), 1, "{press}: its action ran once");
+            assert_eq!(took().len(), 1, "{press}: the press told");
+        }
+        assert_eq!(lazy.numberOfItems(), 1, "filled by the search");
+        t.main.removeItem(&opener);
+        t.install(&BAR, 11);
+    }
+
+    /// The app becoming active (`NSApplicationDidBecomeActiveNotification`)
+    /// walks the menu again after the next search: Cmd-Left, passed by
+    /// before, is searched once (no mark), then passed by again.
+    fn activation_walks_the_menu_again(t: &mut Fixture) {
+        let Keys { k, left, .. } = t.keys;
+        let cmd = CGEventFlags::MaskCommand;
+        let mtm = MainThreadMarker::new().expect("the main thread");
+        t.focus(ImeMode::Disabled, false);
+        WORDS.publish(u64::MAX, 0);
+        assert!(t.offer(k), "walked");
+        assert_eq!(sent().len(), 1);
+        assert_eq!(took().len(), 1);
+        assert_eq!(t.offer_counted(left, cmd), (false, 0), "passed by");
+        let app = NSApplication::sharedApplication(mtm);
+        // SAFETY: AppKit's immutable notification name; the object is the
+        // application, as AppKit posts it.
+        unsafe {
+            NSNotificationCenter::defaultCenter()
+                .postNotificationName_object(NSApplicationDidBecomeActiveNotification, Some(&app));
+        }
+        assert_eq!(
+            t.offer_counted(left, cmd),
+            (false, 1),
+            "after activation: searched, then walked"
+        );
+        assert!(!menu_chords::marked(), "a primed chord: no mark");
+        assert_eq!(t.offer_counted(left, cmd), (false, 0), "passed by again");
     }
 
     /// The one search line in `lines`.
@@ -1406,6 +2072,9 @@ mod mac {
         seven: u16,
         delete: u16,
         left: u16,
+        right: u16,
+        down: u16,
+        up: u16,
     }
 
     /// The Forward Delete key's code, the same on every layout.
@@ -1436,10 +2105,13 @@ mod mac {
                 x: code("x"),
                 z: code("z"),
                 seven: code("7"),
-                // The Delete key and the Left arrow are the same keys on
-                // every layout.
+                // The Delete key and the arrows are the same keys on every
+                // layout.
                 delete: 51,
                 left: 123,
+                right: 124,
+                down: 125,
+                up: 126,
             }
         }
     }

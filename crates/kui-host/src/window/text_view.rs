@@ -129,9 +129,12 @@
 //!   live menu holds, the items AppKit and the user add included
 //!   ([`crate::app::menu_chords`], F-564), and not for one held only by an
 //!   app's item it would validate off; a chord passed by goes on as one
-//!   the menu declined (AppKit's own search after the view still sees
-//!   it). While it offers,
-//!   the items whose actions check again as they run answer yes: Cut and
+//!   the menu declined. On fixed keys (Cmd-Left, Cmd-Delete) the view
+//!   marks that key-down, and the main menu skips its own search of it;
+//!   any other passed chord AppKit's own search after the view still
+//!   sees. The view drops the mark as its `keyDown:` is entered, or its
+//!   `performKeyEquivalent:` for another key-down. While it offers, the
+//!   items whose actions check again as they run answer yes: Cut and
 //!   Copy in a field (the selection the view holds lags the UI thread's),
 //!   a password field's (whose action beeps) and the window's. A chord the
 //!   menu took is stopped: its key-up is dropped, as a stopped press's is,
@@ -224,20 +227,24 @@
 //! - per key with text focus: one `handleEvent:` (a round trip to the input
 //!   method's process with an input method on), and per text callback one
 //!   channel send; a forwarded key adds one note;
-//! - per key-down, in `performKeyEquivalent:`: a type and a flag test, and
-//!   with Command held the window's key test, the snapshot check (one
+//! - per key-down, in `performKeyEquivalent:`: the mark's thread-local
+//!   take and pointer compare, a type and a flag test, and with Command
+//!   held the window's key test, the snapshot check (one
 //!   atomic load when nothing is new; `keyDown:` then finds nothing new),
 //!   the live menu's chord table ([`crate::app::menu_chords`]: about 1 us
 //!   headless, no allocation), and a search of the menu only for a chord
 //!   its items could take, its time logged at debug level (a chord the
-//!   view passes by, or one the menu declines, AppKit searches again after
-//!   the view, and pays that search's cost; with debug events on, the
-//!   chord's whole dispatch, to its `keyDown:`, is logged there); when the
+//!   view passes by on a letter, digit or symbol, or one the menu
+//!   declines, AppKit searches again after the view, and pays that
+//!   search's cost; one passed by on fixed keys is marked, one retain, and
+//!   AppKit's main menu skips it; with debug events on, the chord's whole
+//!   dispatch, to its `keyDown:`, is logged there); when the
 //!   menu takes it, one clock read and one channel send (the press it
-//!   took); a new main menu is walked after its first search (about 90 us
-//!   headless);
-//! - per key-down in `keyDown:`: one `Cell` take (the declined chord's
-//!   stamp, `None` with debug events off);
+//!   took); a new main menu is walked after its first search, and again
+//!   after the app becomes active (about 90 us headless);
+//! - per key-down in `keyDown:`: the mark's thread-local take and one
+//!   `Cell` take (the declined chord's stamp, `None` with debug events
+//!   off);
 //! - per menu action: the snapshot check, one clock read and one channel
 //!   send, and no read of the current event inside an offer (the offered
 //!   key-down is kept), one outside it; a refusal asks for the alert
@@ -283,7 +290,7 @@ use kui_types::{
 use crate::app::ime_overlay::{Accessory, ImeOverlay};
 use crate::app::ime_slot::{ImeSlot, ImeWake};
 use crate::app::menu::{CommandWords, ItemTag};
-use crate::app::menu_chords::{self, Gate, Pass};
+use crate::app::menu_chords::{self, Gate, Gated, Pass};
 use crate::input::{
     ImeReplace, KeyNote, KeyNotes, KeyText, KeyTime, Modifiers, TextFrom, TextInputEvent,
 };
@@ -758,6 +765,8 @@ define_class!(
 
         #[unsafe(method(keyDown:))]
         fn key_down(&self, event: &NSEvent) {
+            // The main menu has had its turn: no mark outlives it.
+            menu_chords::clear();
             self.reached(event);
             self.route_key_down(
                 event.keyCode(),
@@ -1344,21 +1353,30 @@ impl TextView {
     /// `performKeyEquivalent:`'s own part: a key-down with Command is
     /// offered to the main menu ([`Self::offer_chord`]), `window_key`
     /// saying whether the view's window is key; whether the menu took it.
+    /// Any key-down first drops the mark an earlier one left for the main
+    /// menu ([`menu_chords::clear_stale`]), so a mark answers only the
+    /// key-down that set it; the same key-down entering again (here, or
+    /// another window's view) keeps it.
     ///
     /// With debug events on, a chord the view declines is stamped from
-    /// here (the method's entry) to its return, and kept until the same
-    /// key-down reaches `keyDown:` ([`Self::reached`]), which logs its whole
-    /// dispatch: the view's part and AppKit's after it (its own search of
-    /// the menu among it). A second call for the same key-down keeps the
-    /// first's entry and counts the calls.
+    /// here (the method's entry) to its return, less the time the view
+    /// spent writing its own debug lines (the pass line, the search line),
+    /// and kept until the same key-down reaches `keyDown:`
+    /// ([`Self::reached`]), which logs its whole dispatch: the view's part
+    /// and AppKit's after it (its own search of the menu among it, unless
+    /// skipped). A second call for the same key-down keeps the first's
+    /// entry and counts the calls.
     fn key_equivalent(&self, event: &NSEvent, window_key: impl FnOnce() -> bool) -> bool {
+        menu_chords::clear_stale(event);
         if !chord(event) {
             return false;
         }
         let entry = tracing::enabled!(tracing::Level::DEBUG).then(uptime);
         let how = Cell::new(How::Unoffered);
-        let taken = self.offer_chord(event, window_key(), entry, &how);
+        let logging = Cell::new(0.0);
+        let taken = self.offer_chord(event, window_key(), entry, &how, &logging);
         if let Some(entry) = entry {
+            let left = uptime();
             let key = DeclinedKey::of(event);
             let earlier = self
                 .ivars()
@@ -1368,9 +1386,11 @@ impl TextView {
             self.ivars().declined.set((!taken).then(|| Declined {
                 key,
                 entry: earlier.map_or(entry, |earlier| earlier.entry.min(entry)),
-                left: uptime(),
+                left,
+                logged: earlier.map_or(0.0, |earlier| earlier.logged) + logging.get(),
                 how: how.get(),
                 offers: earlier.map_or(1, |earlier| earlier.offers.saturating_add(1)),
+                skips: menu_chords::skipped(),
             }));
         }
         taken
@@ -1380,12 +1400,16 @@ impl TextView {
     /// declined ([`Self::key_equivalent`]) as `event`, the same key-down,
     /// reaches `keyDown:`: from `performKeyEquivalent:`'s entry to here
     /// (`dispatch_micros`), the view's part (`view_micros`) and AppKit's
-    /// after it (`after_view_micros`: its own search of the menu, the
-    /// window's dispatch), how the view declined it (`how`: passed by for
-    /// its reason, searched, or not offered), the chord's characters,
-    /// whether it repeats and the view's calls for it (`offers`). A chord
-    /// AppKit's own search took never reaches `keyDown:`: no line. With
-    /// debug events off, one `Cell` take.
+    /// after it (`after_view_micros`: its own search of the menu unless
+    /// skipped, the window's dispatch), how the view declined it (`how`:
+    /// passed by for its reason, searched, or not offered), whether the
+    /// main menu skipped its search of it (`skipped`), the chord's
+    /// characters, whether it repeats and the view's calls for it
+    /// (`offers`). The view's own debug lines (its pass line or search
+    /// line) are timed apart (`log_micros`) and left out of
+    /// `dispatch_micros` and `view_micros`, so an arm that writes a longer
+    /// line is not charged for it. A chord AppKit's own search took never
+    /// reaches `keyDown:`: no line. With debug events off, one `Cell` take.
     fn reached(&self, event: &NSEvent) {
         let Some(declined) = self.ivars().declined.take() else {
             return;
@@ -1398,11 +1422,14 @@ impl TextView {
             .charactersIgnoringModifiers()
             .map(|chars| chars.to_string())
             .unwrap_or_default();
+        let unlogged = declined.entry + declined.logged;
         tracing::debug!(
-            dispatch_micros = micros(declined.entry, now),
-            view_micros = micros(declined.entry, declined.left),
+            dispatch_micros = micros(unlogged, now),
+            view_micros = micros(unlogged, declined.left),
             after_view_micros = micros(declined.left, now),
+            log_micros = micros(0.0, declined.logged),
             how = tracing::field::debug(declined.how),
+            skipped = menu_chords::skipped() != declined.skips,
             chars = chars.as_str(),
             repeat = event.isARepeat(),
             offers = declined.offers,
@@ -1413,14 +1440,18 @@ impl TextView {
     /// Offer the Command key-down `event` to the main menu
     /// ([`MenuView::offer`]), `window_key` whether the view's window is
     /// key; whether the menu took it. `how` is told what the view did when
-    /// it offered: passed the chord by, or searched the menu.
+    /// it offered: passed the chord by, or searched the menu; `logging`
+    /// gains the seconds the view spent writing its own debug lines.
     ///
     /// The menu is searched only for a chord its live items could take
-    /// ([`menu_chords::gate`], F-564; unless the prefilter is off,
-    /// [`menu_chords::prefilter`]): one no item holds, or held only by one
-    /// of the app's items the view validates off (route item 9), is passed
-    /// by with no search, and AppKit's own search after the view still
-    /// sees it. A new main menu is searched, then walked
+    /// ([`menu_chords::gate`], F-564; unless the dev switch turned the
+    /// prefilter off, [`menu_chords::prefilter`]): one no item holds, or
+    /// held only by one of the app's items the view validates off (route
+    /// item 9), is passed by with no search. A passed chord whose two
+    /// strings are fixed keys (Cmd-Left, Cmd-Delete) is marked
+    /// ([`menu_chords::pass`]), here and only here, so the main menu skips
+    /// its own search of it too; any other passed chord AppKit's own search
+    /// after the view still sees. A new main menu is searched, then walked
     /// ([`menu_chords::walked`]). With debug events on, a passed-by chord
     /// logs one line with the view's time for it, from `start`
     /// (`performKeyEquivalent:`'s entry).
@@ -1430,18 +1461,22 @@ impl TextView {
         window_key: bool,
         start: Option<f64>,
         how: &Cell<How>,
+        logging: &Cell<f64>,
     ) -> bool {
         self.offer(event.keyCode(), key_down(event), true, window_key, || {
             let app = NSApplication::sharedApplication(MainThreadMarker::from(self));
             let Some(menu) = app.mainMenu() else {
                 return false;
             };
-            let gate = if menu_chords::prefilter() {
+            let Gated { gate, fixed } = if menu_chords::prefilter() {
                 menu_chords::gate(&menu, event, |tag, text_chord| {
                     self.validate(MenuAction::App, Some(tag), text_chord, false)
                 })
             } else {
-                Gate::Search
+                Gated {
+                    gate: Gate::Search,
+                    fixed: false,
+                }
             };
             how.set(match gate {
                 Gate::Pass(why) => How::Passed(why),
@@ -1449,12 +1484,17 @@ impl TextView {
             });
             match gate {
                 Gate::Pass(why) => {
-                    passed_by(event, why, start);
+                    // The offer runs only in the key window; said again
+                    // here, where the mark is set.
+                    if fixed && window_key {
+                        menu_chords::pass(event);
+                    }
+                    passed_by(event, why, start, logging);
                     false
                 }
-                Gate::Search => search_menu(&menu, event, &self.ivars().search, false),
+                Gate::Search => search_menu(&menu, event, &self.ivars().search, false, logging),
                 Gate::Prime => {
-                    let taken = search_menu(&menu, event, &self.ivars().search, true);
+                    let taken = search_menu(&menu, event, &self.ivars().search, true, logging);
                     menu_chords::walked(&menu);
                     taken
                 }
@@ -2452,10 +2492,17 @@ struct Declined {
     entry: f64,
     /// The view's return to AppKit (the last).
     left: f64,
+    /// The seconds the view spent writing its own debug lines for it, left
+    /// out of its part ([`TextView::reached`]).
+    logged: f64,
     /// How the view declined it.
     how: How,
     /// The view's `performKeyEquivalent:` calls for it.
     offers: u8,
+    /// The main menu's skips so far as the view returned
+    /// ([`menu_chords::skipped`]): one more by `keyDown:` means the main
+    /// menu skipped its search of this key-down.
+    skips: u32,
 }
 
 /// A key-down as `performKeyEquivalent:` and `keyDown:` both see it: its
@@ -2582,6 +2629,7 @@ fn search_menu(
     event: &NSEvent,
     probe: &Cell<Option<SearchProbe>>,
     prime: bool,
+    logging: &Cell<f64>,
 ) -> bool {
     #[cfg(feature = "testing")]
     SEARCHES.set(SEARCHES.get().wrapping_add(1));
@@ -2624,6 +2672,7 @@ fn search_menu(
         item = action.as_ref().and_then(|action| action.item.as_deref()),
         "the menu's key-equivalent search returned"
     );
+    logging.set(logging.get() + (uptime() - end));
     taken
 }
 
@@ -2645,12 +2694,14 @@ thread_local! {
 /// search for `why` ([`menu_chords::gate`]): the view's time for it from
 /// `start` (`performKeyEquivalent:`'s entry; `None` with debug events
 /// off), the chord's characters with no modifiers but Shift (`chars`) and
-/// as its modifiers type them (`typed`), and whether it repeats.
-fn passed_by(event: &NSEvent, why: Pass, start: Option<f64>) {
+/// as its modifiers type them (`typed`), and whether it repeats. `logging`
+/// gains the line's own time.
+fn passed_by(event: &NSEvent, why: Pass, start: Option<f64>, logging: &Cell<f64>) {
     let Some(start) = start else {
         return;
     };
-    let micros = micros(start, uptime());
+    let at = uptime();
+    let micros = micros(start, at);
     let text = |chars: Option<Retained<NSString>>| {
         chars.map(|chars| chars.to_string()).unwrap_or_default()
     };
@@ -2664,6 +2715,7 @@ fn passed_by(event: &NSEvent, why: Pass, start: Option<f64>) {
         repeat = event.isARepeat(),
         "the menu prefilter passed a chord by"
     );
+    logging.set(logging.get() + (uptime() - at));
 }
 
 impl MenuView for TextView {
