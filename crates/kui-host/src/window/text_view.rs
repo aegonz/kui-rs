@@ -719,29 +719,23 @@ define_class!(
 
         #[unsafe(method(keyDown:))]
         fn key_down(&self, event: &NSEvent) {
-            let code = event.keyCode();
-            let repeat = event.isARepeat();
-            if self.menu_repeat(code, repeat) {
-                return;
-            }
-            self.sync();
-            let Some(context) = self.text_context().cloned() else {
-                if !self.ivars().stopped.get().drops(code, repeat) {
-                    self.forward_key_down(code, event);
-                }
-                return;
-            };
-            let fresh = KeyRun::new(code, modifiers_of(event));
-            let (taken, run) = self.handle(&context, event, Some(fresh));
-            let run = run.unwrap_or(fresh);
-            match run.route(taken) {
-                Route::Noted(note) => {
-                    self.ivars().notes.push(note);
-                    self.forward_key_down(code, event);
-                }
-                Route::Whole => self.forward_key_down(code, event),
-                Route::Stop => self.stop(code, repeat),
-            }
+            self.route_key_down(
+                event.keyCode(),
+                event.isARepeat(),
+                modifiers_of(event),
+                |run| match self.text_context().cloned() {
+                    Some(context) => self.handle(&context, event, Some(run)),
+                    // Not reached: the route hands a key over only while
+                    // the context answers.
+                    None => (false, None),
+                },
+                |note| {
+                    if let Some(note) = note {
+                        self.ivars().notes.push(note);
+                    }
+                    forward!(self, keyDown: event);
+                },
+            );
         }
 
         #[unsafe(method(keyUp:))]
@@ -1325,14 +1319,6 @@ impl TextView {
     /// turns the context and the content type off ([`Self::shut`]).
     fn mode_in_force(&self) -> ImeMode {
         in_force(self.ivars().mode.get(), self.ivars().shut.get())
-    }
-
-    /// Forward a key-down to winit, which reports it: its key-up goes too.
-    fn forward_key_down(&self, code: u16, event: &NSEvent) {
-        let mut stopped = self.ivars().stopped.get();
-        stopped.remove(code);
-        self.ivars().stopped.set(stopped);
-        forward!(self, keyDown: event);
     }
 
     /// The text system used a key-down of `code` ([`KeySet::used`]).
@@ -2071,6 +2057,54 @@ trait MenuView: ModeView {
         let drops = taken.menu_drops(code, repeat);
         self.menu_taken().set(taken);
         drops
+    }
+
+    /// Route a key-down of `code` that reached `keyDown:`, with `modifiers`
+    /// held (module doc, "A key-down"). A repeat of a press the menu took
+    /// is dropped ([`Self::menu_repeat`]). Then, after the latest snapshot,
+    /// with no text focus the key goes to winit whole, unless it repeats a
+    /// press the text system used; otherwise `hand` gives it to the input
+    /// context with a fresh run and returns whether the context took it and
+    /// the run as it came back, and the run's route ([`KeyRun::route`])
+    /// sends it on with its note, whole, or nowhere: the text system used
+    /// it, and its key-up is dropped ([`KeySet::used`]). `forward` hands it
+    /// to winit's `keyDown:`, with the note when there is one; a forwarded
+    /// press is winit's, and its key-up goes too.
+    fn route_key_down(
+        &self,
+        code: u16,
+        repeat: bool,
+        modifiers: Modifiers,
+        hand: impl FnOnce(KeyRun) -> (bool, Option<KeyRun>),
+        forward: impl FnOnce(Option<KeyNote>),
+    ) {
+        if self.menu_repeat(code, repeat) {
+            return;
+        }
+        self.latest();
+        let forward = |note| {
+            let mut stopped = self.stopped().get();
+            stopped.remove(code);
+            self.stopped().set(stopped);
+            forward(note);
+        };
+        if !self.text_on() {
+            if !self.stopped().get().drops(code, repeat) {
+                forward(None);
+            }
+            return;
+        }
+        let fresh = KeyRun::new(code, modifiers);
+        let (taken, run) = hand(fresh);
+        match run.unwrap_or(fresh).route(taken) {
+            Route::Noted(note) => forward(Some(note)),
+            Route::Whole => forward(None),
+            Route::Stop => {
+                let mut stopped = self.stopped().get();
+                stopped.used(code, repeat);
+                self.stopped().set(stopped);
+            }
+        }
     }
 }
 
@@ -4350,6 +4384,69 @@ mod tests {
         view.current.set(None);
         assert_eq!(view.act(MenuAction::Minimize, None, false), Act::Refuse);
         assert_eq!(menu_calls(&view), [Beep], "nothing told");
+    }
+
+    /// A composition's host half (module doc, "A key-down", steps 3 and
+    /// 4): while text is marked, a key-down without Command goes to the
+    /// input context, which takes it into the composition, and no further:
+    /// winit gets no key event, and the key-up is dropped. A Command chord
+    /// the menu takes meanwhile still arrives as its command, stamped with
+    /// its key's time, and the press is told. Today's routing, pinned so a
+    /// change to it shows; what the core does with such a key is not
+    /// pinned here. The controls: with no text focus the same key goes to
+    /// winit whole, and a key the context neither takes nor calls back for
+    /// goes whole too.
+    #[test]
+    fn a_key_during_a_composition_goes_to_the_input_context_alone() {
+        use Call::{Command as Sent, Took};
+        const A: u16 = 0;
+        let view = menu_view(ImeMode::Text);
+        composing(&view);
+        let handed = Cell::new(0);
+        let forwarded = RefCell::new(Vec::new());
+        let route = |view: &FakeView, took: bool, calls_back: bool| {
+            view.route_key_down(
+                A,
+                false,
+                Modifiers::default(),
+                |mut run| {
+                    handed.set(handed.get() + 1);
+                    if calls_back {
+                        // The context's `setMarkedText:` for the key.
+                        run.text();
+                    }
+                    (took, Some(run))
+                },
+                |note| forwarded.borrow_mut().push(note),
+            );
+        };
+        route(&view, true, true);
+        assert_eq!(handed.take(), 1, "the input context had the key");
+        let sent = forwarded.take();
+        assert!(sent.is_empty(), "no key event: {sent:?}");
+        assert!(view.stopped.get().contains(A), "its key-up is dropped");
+        assert_eq!(view.marked.get(), 1, "the composition goes on");
+        assert!(view.offer(8, offered(false), true, true, || {
+            assert!(matches!(
+                view.act(MenuAction::Copy, None, false),
+                Act::Send { .. }
+            ));
+            true
+        }));
+        let at = offered_at();
+        assert_eq!(
+            menu_calls(&view),
+            [Sent(Command::Copy, Some(at)), Took(at)],
+            "the chord's command, then the press"
+        );
+        assert_eq!(view.marked.get(), 1, "a Copy leaves the composition");
+        route(&view, false, false);
+        assert_eq!(handed.take(), 1);
+        assert_eq!(forwarded.take(), [None], "the control: a key it passed");
+        let off = menu_view(ImeMode::Disabled);
+        route(&off, true, true);
+        assert_eq!(handed.take(), 0, "no text focus: no input context");
+        assert_eq!(forwarded.take(), [None], "the control: whole to winit");
     }
 
     /// The menu's presses ([`KeySet::menu_drops`]): a repeat of one is
