@@ -133,7 +133,8 @@
 //!   marks that key-down, and the main menu skips its own search of it;
 //!   any other passed chord AppKit's own search after the view still
 //!   sees. The view drops the mark as its `keyDown:` is entered, or its
-//!   `performKeyEquivalent:` for another key-down. While it offers, the
+//!   `performKeyEquivalent:` for another key-down, and before its own
+//!   search of the menu, which is never skipped. While it offers, the
 //!   items whose actions check again as they run answer yes: Cut and
 //!   Copy in a field (the selection the view holds lags the UI thread's),
 //!   a password field's (whose action beeps) and the window's. A chord the
@@ -1356,7 +1357,8 @@ impl TextView {
     /// Any key-down first drops the mark an earlier one left for the main
     /// menu ([`menu_chords::clear_stale`]), so a mark answers only the
     /// key-down that set it; the same key-down entering again (here, or
-    /// another window's view) keeps it.
+    /// another window's view) keeps it, unless the view now searches it
+    /// ([`Self::offer_chord`]: its own search is never skipped).
     ///
     /// With debug events on, a chord the view declines is stamped from
     /// here (the method's entry) to its return, less the time the view
@@ -1451,10 +1453,12 @@ impl TextView {
     /// strings are fixed keys (Cmd-Left, Cmd-Delete) is marked
     /// ([`menu_chords::pass`]), here and only here, so the main menu skips
     /// its own search of it too; any other passed chord AppKit's own search
-    /// after the view still sees. A new main menu is searched, then walked
-    /// ([`menu_chords::walked`]). With debug events on, a passed-by chord
-    /// logs one line with the view's time for it, from `start`
-    /// (`performKeyEquivalent:`'s entry).
+    /// after the view still sees. A chord the view searches first drops
+    /// any mark ([`menu_chords::clear`]), so the view's own search, which
+    /// runs through the main menu's override, is never skipped. A new main
+    /// menu is searched, then walked ([`menu_chords::walked`]). With debug
+    /// events on, a passed-by chord logs one line with the view's time for
+    /// it, from `start` (`performKeyEquivalent:`'s entry).
     fn offer_chord(
         &self,
         event: &NSEvent,
@@ -1492,8 +1496,15 @@ impl TextView {
                     passed_by(event, why, start, logging);
                     false
                 }
-                Gate::Search => search_menu(&menu, event, &self.ivars().search, false, logging),
+                // The view's own search is never skipped: a mark the same
+                // key-down left at an earlier entry, when the gate passed
+                // it by, is dropped first (council c1, C1).
+                Gate::Search => {
+                    menu_chords::clear();
+                    search_menu(&menu, event, &self.ivars().search, false, logging)
+                }
                 Gate::Prime => {
+                    menu_chords::clear();
                     let taken = search_menu(&menu, event, &self.ivars().search, true, logging);
                     menu_chords::walked(&menu);
                     taken

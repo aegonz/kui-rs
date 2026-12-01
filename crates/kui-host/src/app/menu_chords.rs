@@ -768,7 +768,10 @@ mod mac {
     /// The view's `keyDown:` calls it as it is entered: the main menu has
     /// had its turn, so a mark no main-menu search took (the main menu was
     /// not asked) answers no later key-down and holds no event past its
-    /// own dispatch. A thread-local take; a release when a mark was left.
+    /// own dispatch. The view also calls it before its own search of the
+    /// menu ([`Gate::Search`], [`Gate::Prime`]), so that search is never
+    /// skipped, whatever an earlier entry of the same key-down marked. A
+    /// thread-local take; a release when a mark was left.
     pub fn clear() {
         let _ = LIVE.try_with(|live| drop(live.mark.take()));
     }
@@ -781,8 +784,10 @@ mod mac {
     /// key-down. The same key-down entering another window's view (AppKit
     /// offers a key equivalent to its other windows after the key window)
     /// keeps its mark: that view does not offer it, and the main menu
-    /// still skips it. A thread-local take, a pointer compare and, unless
-    /// it matches, a release.
+    /// still skips it. Should the key view's gate search the same key-down
+    /// at a later entry (the table changed in between), the view drops the
+    /// mark before that search ([`clear`]). A thread-local take, a pointer
+    /// compare and, unless it matches, a release.
     pub fn clear_stale(event: &NSEvent) {
         let _ = LIVE.try_with(|live| {
             let mark = live.mark.take();
