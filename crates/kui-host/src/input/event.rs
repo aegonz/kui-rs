@@ -296,7 +296,10 @@ pub enum InputEvent {
     /// reaches the window as a key, and nor does a first press's key-up. It
     /// takes no number: the channel keeps it in order.
     MenuTook {
-        /// Event timestamp: the key-down's OS time.
+        /// Event timestamp: the key-down's OS time, or its receipt when
+        /// the item held the main thread past the clock's age bound, since
+        /// the press is told after the item ran (a [`Self::Command`] of the
+        /// same press is stamped before it, so it can keep the key's time).
         timestamp: EventTimestamp,
     },
 }
