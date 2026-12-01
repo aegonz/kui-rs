@@ -230,15 +230,31 @@ impl CommandWords {
         self.checked.store(checked, Ordering::Relaxed);
     }
 
-    /// Whether the item `tag` names is enabled (an item that is not gated
-    /// always is), and whether it shows a check mark (`None` when it is not
-    /// checkable): one load of each word it needs.
-    pub fn item(&self, tag: ItemTag) -> (bool, Option<bool>) {
-        let bit = |word: &AtomicU64, bit: u32| word.load(Ordering::Relaxed) >> bit & 1 == 1;
-        let enabled = tag.gated.is_none_or(|place| bit(&self.enabled, place));
-        let checked = tag.checkable.map(|place| bit(&self.checked, place));
-        (enabled, checked)
+    /// Whether the item `tag` names is enabled: one load of the enabled
+    /// word for a gated item, none for one that is not gated (always
+    /// enabled).
+    pub fn enabled(&self, tag: ItemTag) -> bool {
+        tag.gated.is_none_or(|place| bit(&self.enabled, place))
     }
+
+    /// Whether the item `tag` names shows a check mark: one load of the
+    /// checked word for a checkable item; `None`, and no load, for one that
+    /// is not checkable.
+    pub fn checked(&self, tag: ItemTag) -> Option<bool> {
+        tag.checkable.map(|place| bit(&self.checked, place))
+    }
+
+    /// Both answers for the item `tag` names, [`Self::enabled`] and
+    /// [`Self::checked`]: one load of each word it needs. The text view
+    /// reads each where it needs it, so a validation loads each word once.
+    pub fn item(&self, tag: ItemTag) -> (bool, Option<bool>) {
+        (self.enabled(tag), self.checked(tag))
+    }
+}
+
+/// Bit `place` of `word`, one relaxed load.
+fn bit(word: &AtomicU64, place: u32) -> bool {
+    word.load(Ordering::Relaxed) >> place & 1 == 1
 }
 
 impl Default for CommandWords {
@@ -736,6 +752,12 @@ mod tests {
             "its neighbours"
         );
         assert_eq!(words.item(tag(None, None)), (true, None), "neither");
+        let both = tag(Some(5), Some(9));
+        assert_eq!(
+            (words.enabled(both), words.checked(both)),
+            words.item(both),
+            "each answer alone"
+        );
         words.publish(0, u64::MAX);
         assert_eq!(
             words.item(tag(None, Some(0))),

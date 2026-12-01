@@ -232,8 +232,8 @@
 //!   main thread, in the key's dispatch (timed at debug level); an app's
 //!   item's action reads its enabled bit (relaxed loads); per validation
 //!   the mode and the prediction's selection and, for an app's item, its
-//!   bits in the window's menu words (relaxed loads; a checkable item's
-//!   state is set); no allocation.
+//!   bits in the window's menu words (one relaxed load of each word it
+//!   needs; a checkable item's state is set); no allocation.
 //!
 //! **Invariant.** The view holds no borrow across a call that can call back
 //! into it or into winit: its state is in `Cell`s, the overlay, the key
@@ -1987,10 +1987,8 @@ trait MenuView: ModeView {
                 .borrow()
                 .prediction()
                 .is_some_and(|prediction| !prediction.selected.is_empty());
-        let app_enabled = match (app, self.commands()) {
-            (Some(tag), Some(words)) => words.item(tag).0,
-            _ => true,
-        };
+        let app_enabled =
+            app.is_none_or(|tag| self.commands().is_none_or(|words| words.enabled(tag)));
         let state = ItemState {
             mode,
             shut,
@@ -2005,20 +2003,24 @@ trait MenuView: ModeView {
 
     /// The check mark the app's item `app` shows, by the checked bit the
     /// window published for it; `None` for an item that is not checkable,
-    /// whose state the view leaves alone.
+    /// whose state the view leaves alone. One relaxed load of the checked
+    /// word for a checkable item, none for any other; with
+    /// [`Self::validate`]'s load of the enabled word, a validation loads
+    /// each word at most once (PR 5 route item 5).
     fn check_mark(&self, app: Option<ItemTag>) -> Option<bool> {
-        self.commands()?.item(app?).1
+        let tag = app.filter(|tag| tag.checkable.is_some())?;
+        self.commands()?.checked(tag)
     }
 
     /// The command the app's item `app` sends as its action runs: `None`
     /// for no item of the bar, and for an item the window disabled after
     /// the menu validated it (a menu left open across the change), so a
-    /// click obeys the enabled bit as a typed chord does. A relaxed load of
-    /// each word that holds one of the item's bits.
+    /// click obeys the enabled bit as a typed chord does. One relaxed load
+    /// of the enabled word for a gated item, none for any other.
     fn sendable(&self, app: Option<ItemTag>) -> Option<CommandId> {
         let tag = app?;
         self.commands()
-            .is_none_or(|words| words.item(tag).0)
+            .is_none_or(|words| words.enabled(tag))
             .then_some(tag.id)
     }
 
