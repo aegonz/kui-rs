@@ -37,9 +37,10 @@ use crate::visits::Visits;
 use super::commands::CommandBits;
 
 /// The sources written since the last propagation, on the UI thread: a
-/// local's edit pushes its id here ([`Local::edit`]). It also carries the
-/// window's menu words, so an ingest's apply can enable and check the app's
-/// items ([`Self::set_command_enabled`]).
+/// local's edit pushes its id here ([`Local::edit`]).
+///
+/// It also carries the window's menu words, so an ingest's apply can enable
+/// and check the app's items ([`Self::set_command_enabled`]).
 #[derive(Debug)]
 pub struct Marks {
     srcs: Vec<u32>,
