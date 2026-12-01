@@ -659,10 +659,17 @@ mod probe {
                 if self.stamps.started[i].load(Ordering::Acquire) != 0
                     && self.stamps.in_build[i].load(Ordering::Relaxed) == 0
                 {
+                    // The ingest counts as the go's line in the go file
+                    // has them (at the push and at the start), and the
+                    // phase's ingest-only steps so far, as its summary
+                    // line would have printed them.
                     println!(
                         "INVALID: {name}: go {i} (go {k} of the phase) was handled outside a \
-                         build (in_build=0): the window was covered; keep the screen clear and \
-                         run again"
+                         build (in_build=0, ingests={}..{}; {} ingest-only steps in the phase so \
+                         far): the window was covered; keep the screen clear and run again",
+                        self.stamps.ingests_pushed[i].load(Ordering::Relaxed),
+                        self.stamps.ingests_started[i].load(Ordering::Relaxed),
+                        self.counts.ingests() - ingests
                     );
                     self.close(INVALID);
                 }
