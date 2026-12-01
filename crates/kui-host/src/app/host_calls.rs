@@ -331,7 +331,8 @@ pub trait HostCallTarget {
     fn write_clipboard(&self, text: &str) {
         let _ = text;
     }
-    /// The system beep (macOS: `NSBeep`).
+    /// The system beep (macOS: the user's alert sound, played off the main
+    /// thread).
     fn beep(&self) {}
 }
 
@@ -379,8 +380,8 @@ impl HostCallTarget for WindowCalls<'_> {
     }
 
     fn beep(&self) {
-        // The host makes its calls on the main thread, where AppKit's beep
-        // is called.
+        // The host makes its calls on the main thread; the sound plays on
+        // the alert's own thread.
         #[cfg(target_os = "macos")]
         system_beep();
     }
@@ -436,22 +437,27 @@ pub fn read_clipboard(clipboard: &dyn ClipboardService) -> Option<String> {
     }
 }
 
-/// Main thread (macOS): the user's alert sound, through AppKit's `NSBeep`,
-/// for a command nothing answered and for a menu item the text view
-/// refuses. How long the call takes on the main thread is not measured
-/// headless (sound needs a window and ears): each call's time goes to the
-/// debug log, read in a window run with a build that keeps debug events;
-/// a build that compiles them out (release) reads no clock.
+/// Main thread (macOS): the user's alert sound, for a command nothing
+/// answered and for a menu item the text view refuses: one play, on the
+/// alert's own thread ([`crate::app::alert`], F-565), the call AppKit's
+/// `NSBeep` makes. The main thread only hands it over, and returns without
+/// waiting for the sound. Each call's main-thread time goes to the debug
+/// log (`handed_off` says whether the play left the main thread), and the
+/// play's own time to a second line from the alert's thread; read them in
+/// a window run with a build that keeps debug events. A build that
+/// compiles them out (release) reads no clock.
 #[cfg(target_os = "macos")]
 pub(crate) fn system_beep() {
+    let alert = crate::app::alert::system();
     if !tracing::enabled!(tracing::Level::DEBUG) {
-        objc2_app_kit_03::NSBeep();
+        alert.ask();
         return;
     }
     let start = std::time::Instant::now();
-    objc2_app_kit_03::NSBeep();
+    let handed_off = alert.ask();
     tracing::debug!(
         micros = start.elapsed().as_micros(),
+        handed_off,
         "the system beep returned"
     );
 }

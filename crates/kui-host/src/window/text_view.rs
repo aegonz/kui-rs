@@ -228,8 +228,9 @@
 //!   press it took);
 //! - per menu action: the snapshot check, one clock read and one channel
 //!   send, and no read of the current event inside an offer (the offered
-//!   key-down is kept), one outside it; a refusal calls `NSBeep` on the
-//!   main thread, in the key's dispatch (timed at debug level); an app's
+//!   key-down is kept), one outside it; a refusal asks for the alert
+//!   sound in the key's dispatch, which only hands its play to the
+//!   alert's thread (`app::alert`, timed at debug level); an app's
 //!   item's action reads its enabled bit (relaxed loads); per validation
 //!   the mode and the prediction's selection and, for an app's item, its
 //!   bits in the window's menu words (one relaxed load of each word it
