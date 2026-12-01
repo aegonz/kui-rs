@@ -52,6 +52,10 @@ pub use kui_types::{
 /// ([`Input::Command`], [`Event::Command`]).
 pub use kui_types::{Command, CommandId};
 
+/// A key with a name ([`Key::Named`]): kui-types' one, which the host's
+/// key events and a menu's shortcuts name too.
+pub use kui_types::NamedKey;
+
 pub use command::text_command;
 
 mod command;
@@ -173,49 +177,6 @@ pub enum Key {
 /// and those two then pair as one key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ScanCode(pub u32);
-
-/// A key with a name.
-#[allow(missing_docs)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum NamedKey {
-    Alt,
-    CapsLock,
-    Control,
-    Shift,
-    Super,
-    Enter,
-    Tab,
-    Space,
-    ArrowUp,
-    ArrowDown,
-    ArrowLeft,
-    ArrowRight,
-    Home,
-    End,
-    PageUp,
-    PageDown,
-    Backspace,
-    Delete,
-    Insert,
-    Escape,
-    F1,
-    F2,
-    F3,
-    F4,
-    F5,
-    F6,
-    F7,
-    F8,
-    F9,
-    F10,
-    F11,
-    F12,
-    NumLock,
-    ScrollLock,
-    PrintScreen,
-    Pause,
-    ContextMenu,
-}
 
 /// A wheel's or trackpad scroll's phase. Discrete wheel clicks have none.
 ///

@@ -107,7 +107,7 @@ impl From<winit::keyboard::PhysicalKey> for PhysicalKey {
 /// |----------|----------|----------|
 /// | Characters | `a`-`z`, `0`-`9`, symbols | Text input |
 /// | Named | Enter, Escape, Tab | Commands, navigation |
-/// | Function | F1-F12 | Shortcuts |
+/// | Function | F1-F20 | Shortcuts |
 /// | Navigation | Arrows, Home, End | Cursor movement |
 /// | Modifiers | Shift, Ctrl, Alt | Key combinations |
 ///
@@ -166,124 +166,9 @@ impl fmt::Display for Key {
     }
 }
 
-/// Named keys that don't produce visible characters.
-///
-/// This enum covers all standard non-character keys found on modern
-/// keyboards. Keys are grouped by function for easier understanding.
-///
-/// # Navigation Keys
-///
-/// ```text
-/// ┌──────┬──────┬──────┐
-/// │ Home │  ↑   │ PgUp │
-/// ├──────┼──────┼──────┤
-/// │  ←   │      │  →   │
-/// ├──────┼──────┼──────┤
-/// │ End  │  ↓   │ PgDn │
-/// └──────┴──────┴──────┘
-/// ```
-///
-/// # Modifier Keys
-///
-/// Modifier keys change the meaning of other keys when held:
-///
-/// - **Shift**: Uppercase letters, alternate symbols
-/// - **Control**: Keyboard shortcuts (Ctrl+C, Ctrl+V)
-/// - **Alt**: Application menus, alternate functions
-/// - **Super/Meta**: OS-level shortcuts (Windows key, Command key)
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum NamedKey {
-    /// A named key winit reported but kui does not classify yet.
-    Unidentified,
-
-    // === Modifier Keys ===
-    /// The Alt key (Option on macOS).
-    Alt,
-    /// The Caps Lock key.
-    CapsLock,
-    /// The Control key.
-    Control,
-    /// The Shift key.
-    Shift,
-    /// The Super/Meta key (Windows key, Command key on macOS).
-    Super,
-
-    // === Whitespace Keys ===
-    /// The Enter/Return key.
-    Enter,
-    /// The Tab key.
-    Tab,
-    /// The Space bar.
-    Space,
-
-    // === Navigation Keys ===
-    /// The up arrow key.
-    ArrowUp,
-    /// The down arrow key.
-    ArrowDown,
-    /// The left arrow key.
-    ArrowLeft,
-    /// The right arrow key.
-    ArrowRight,
-    /// The Home key.
-    Home,
-    /// The End key.
-    End,
-    /// The Page Up key.
-    PageUp,
-    /// The Page Down key.
-    PageDown,
-
-    // === Editing Keys ===
-    /// The Backspace key.
-    Backspace,
-    /// The Delete key.
-    Delete,
-    /// The Insert key.
-    Insert,
-
-    // === Function Keys ===
-    /// The Escape key.
-    Escape,
-    /// Function key F1.
-    F1,
-    /// Function key F2.
-    F2,
-    /// Function key F3.
-    F3,
-    /// Function key F4.
-    F4,
-    /// Function key F5.
-    F5,
-    /// Function key F6.
-    F6,
-    /// Function key F7.
-    F7,
-    /// Function key F8.
-    F8,
-    /// Function key F9.
-    F9,
-    /// Function key F10.
-    F10,
-    /// Function key F11.
-    F11,
-    /// Function key F12.
-    F12,
-
-    // === Lock Keys ===
-    /// The Num Lock key.
-    NumLock,
-    /// The Scroll Lock key.
-    ScrollLock,
-
-    // === Misc Keys ===
-    /// The Print Screen key.
-    PrintScreen,
-    /// The Pause/Break key.
-    Pause,
-    /// The Context Menu key (usually between right Alt and Ctrl).
-    ContextMenu,
-}
+/// A key with a name ([`Key::Named`]): kui-types' one, which the core's
+/// key events and a menu's shortcuts name too.
+pub use kui_types::NamedKey;
 
 /// Tracks which modifier keys are currently held down.
 ///
@@ -531,80 +416,79 @@ impl From<winit::keyboard::Key> for Key {
                     Key::Unidentified
                 }
             }
-            WinitKey::Named(named) => {
-                let named = NamedKey::from(named);
-                if named == NamedKey::Unidentified {
-                    Key::Unidentified
-                } else {
-                    Key::Named(named)
-                }
-            }
+            WinitKey::Named(named) => named_key(named).map_or(Key::Unidentified, Key::Named),
             _ => Key::Unidentified,
         }
     }
 }
 
-/// Converts a winit named key to a kui `NamedKey`.
-impl From<winit::keyboard::NamedKey> for NamedKey {
-    fn from(key: winit::keyboard::NamedKey) -> Self {
-        use winit::keyboard::NamedKey as WinitNamed;
+/// The kui name of winit's named key `key`; `None` for one kui does not
+/// name, which must never masquerade as another (Escape, say).
+pub(crate) const fn named_key(key: winit::keyboard::NamedKey) -> Option<NamedKey> {
+    use winit::keyboard::NamedKey as WinitNamed;
 
-        match key {
-            // Modifiers
-            WinitNamed::Alt => NamedKey::Alt,
-            WinitNamed::CapsLock => NamedKey::CapsLock,
-            WinitNamed::Control => NamedKey::Control,
-            WinitNamed::Shift => NamedKey::Shift,
-            WinitNamed::Super => NamedKey::Super,
+    Some(match key {
+        // Modifiers
+        WinitNamed::Alt => NamedKey::Alt,
+        WinitNamed::CapsLock => NamedKey::CapsLock,
+        WinitNamed::Control => NamedKey::Control,
+        WinitNamed::Shift => NamedKey::Shift,
+        WinitNamed::Super => NamedKey::Super,
 
-            // Whitespace
-            WinitNamed::Enter => NamedKey::Enter,
-            WinitNamed::Tab => NamedKey::Tab,
-            WinitNamed::Space => NamedKey::Space,
+        // Whitespace
+        WinitNamed::Enter => NamedKey::Enter,
+        WinitNamed::Tab => NamedKey::Tab,
+        WinitNamed::Space => NamedKey::Space,
 
-            // Navigation
-            WinitNamed::ArrowUp => NamedKey::ArrowUp,
-            WinitNamed::ArrowDown => NamedKey::ArrowDown,
-            WinitNamed::ArrowLeft => NamedKey::ArrowLeft,
-            WinitNamed::ArrowRight => NamedKey::ArrowRight,
-            WinitNamed::Home => NamedKey::Home,
-            WinitNamed::End => NamedKey::End,
-            WinitNamed::PageUp => NamedKey::PageUp,
-            WinitNamed::PageDown => NamedKey::PageDown,
+        // Navigation
+        WinitNamed::ArrowUp => NamedKey::ArrowUp,
+        WinitNamed::ArrowDown => NamedKey::ArrowDown,
+        WinitNamed::ArrowLeft => NamedKey::ArrowLeft,
+        WinitNamed::ArrowRight => NamedKey::ArrowRight,
+        WinitNamed::Home => NamedKey::Home,
+        WinitNamed::End => NamedKey::End,
+        WinitNamed::PageUp => NamedKey::PageUp,
+        WinitNamed::PageDown => NamedKey::PageDown,
 
-            // Editing
-            WinitNamed::Backspace => NamedKey::Backspace,
-            WinitNamed::Delete => NamedKey::Delete,
-            WinitNamed::Insert => NamedKey::Insert,
+        // Editing
+        WinitNamed::Backspace => NamedKey::Backspace,
+        WinitNamed::Delete => NamedKey::Delete,
+        WinitNamed::Insert => NamedKey::Insert,
 
-            // Function keys
-            WinitNamed::Escape => NamedKey::Escape,
-            WinitNamed::F1 => NamedKey::F1,
-            WinitNamed::F2 => NamedKey::F2,
-            WinitNamed::F3 => NamedKey::F3,
-            WinitNamed::F4 => NamedKey::F4,
-            WinitNamed::F5 => NamedKey::F5,
-            WinitNamed::F6 => NamedKey::F6,
-            WinitNamed::F7 => NamedKey::F7,
-            WinitNamed::F8 => NamedKey::F8,
-            WinitNamed::F9 => NamedKey::F9,
-            WinitNamed::F10 => NamedKey::F10,
-            WinitNamed::F11 => NamedKey::F11,
-            WinitNamed::F12 => NamedKey::F12,
+        // Function keys
+        WinitNamed::Escape => NamedKey::Escape,
+        WinitNamed::F1 => NamedKey::F1,
+        WinitNamed::F2 => NamedKey::F2,
+        WinitNamed::F3 => NamedKey::F3,
+        WinitNamed::F4 => NamedKey::F4,
+        WinitNamed::F5 => NamedKey::F5,
+        WinitNamed::F6 => NamedKey::F6,
+        WinitNamed::F7 => NamedKey::F7,
+        WinitNamed::F8 => NamedKey::F8,
+        WinitNamed::F9 => NamedKey::F9,
+        WinitNamed::F10 => NamedKey::F10,
+        WinitNamed::F11 => NamedKey::F11,
+        WinitNamed::F12 => NamedKey::F12,
+        WinitNamed::F13 => NamedKey::F13,
+        WinitNamed::F14 => NamedKey::F14,
+        WinitNamed::F15 => NamedKey::F15,
+        WinitNamed::F16 => NamedKey::F16,
+        WinitNamed::F17 => NamedKey::F17,
+        WinitNamed::F18 => NamedKey::F18,
+        WinitNamed::F19 => NamedKey::F19,
+        WinitNamed::F20 => NamedKey::F20,
 
-            // Lock keys
-            WinitNamed::NumLock => NamedKey::NumLock,
-            WinitNamed::ScrollLock => NamedKey::ScrollLock,
+        // Lock keys
+        WinitNamed::NumLock => NamedKey::NumLock,
+        WinitNamed::ScrollLock => NamedKey::ScrollLock,
 
-            // Misc
-            WinitNamed::PrintScreen => NamedKey::PrintScreen,
-            WinitNamed::Pause => NamedKey::Pause,
-            WinitNamed::ContextMenu => NamedKey::ContextMenu,
+        // Misc
+        WinitNamed::PrintScreen => NamedKey::PrintScreen,
+        WinitNamed::Pause => NamedKey::Pause,
+        WinitNamed::ContextMenu => NamedKey::ContextMenu,
 
-            // Keep unknown named keys distinct; they must never masquerade as Escape.
-            _ => NamedKey::Unidentified,
-        }
-    }
+        _ => return None,
+    })
 }
 
 #[cfg(test)]

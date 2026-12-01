@@ -11,6 +11,8 @@
 use core::fmt;
 use core::ops::BitOr;
 
+use crate::NamedKey;
+
 /// One of an app's own commands, as its items name it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct CommandId(pub u16);
@@ -138,54 +140,39 @@ pub enum ShortcutKey {
     Char(char),
     /// A function key, F1 to F20.
     Function(u8),
-    /// A key with no character of its own.
+    /// A key by its name: Enter, Backspace, Delete, an arrow, Home, End,
+    /// Page Up or Page Down; a bar refuses another ([`MenuRule::BadKey`];
+    /// a function key is [`Self::Function`]).
+    ///
+    /// Not Enter with Shift: AppKit matches a Return held with Shift to the
+    /// Return without it, and the keypad's Enter is another key (it types
+    /// U+0003, which a Return chord does not take). Not Backspace with
+    /// Shift yet: AppKit keeps Shift for it headless, but no window has
+    /// shown Shift-Cmd-Delete reaching its own item.
+    ///
+    /// The text system binds some of them with the command key in every
+    /// text field (Cmd-Left, Cmd-Right, Cmd-Up and Cmd-Down move to a
+    /// line's or the text's ends, with Shift they select to there, and
+    /// Cmd-Backspace deletes to the line's start), and a menu item that
+    /// holds such a chord takes it from every field while it is enabled.
+    /// Whether a greyed one does too is a window run's to show: headless,
+    /// AppKit's menu passes a typed key by a greyed item and takes one made
+    /// by hand (kui-host's `tests/menu_bar.rs`).
     Named(NamedKey),
 }
 
-/// A shortcut's key that types no character.
-///
-/// The text system binds some of them with the command key in every text
-/// field (Cmd-Left, Cmd-Right, Cmd-Up and Cmd-Down move to a line's or the
-/// text's ends, with Shift they select to there, and Cmd-Backspace deletes to
-/// the line's start), and a menu item that holds such a chord takes it from
-/// every field while it is enabled. Whether a greyed one does too is a
-/// window run's to show: headless, AppKit's menu passes a typed key by a
-/// greyed item and takes one made by hand (kui-host's `tests/menu_bar.rs`).
-/// New keys may be added, so a match outside this crate needs a wildcard
-/// arm.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum NamedKey {
-    /// Enter, the main keyboard's Return key. Not with Shift: AppKit
-    /// matches a Return held with Shift to the Return without it. The
-    /// keypad's Enter is another key: it types U+0003, which a Return
-    /// chord does not take.
-    Enter,
-    /// Backspace, the key that deletes backward (the Delete key on a Mac).
-    /// Not with Shift yet: AppKit keeps Shift for it headless, but no window
-    /// has shown Shift-Cmd-Delete reaching its own item.
-    Backspace,
-    /// Delete, the key that deletes forward (Forward Delete on a Mac).
-    Delete,
-    /// Left arrow.
-    ArrowLeft,
-    /// Right arrow.
-    ArrowRight,
-    /// Up arrow.
-    ArrowUp,
-    /// Down arrow.
-    ArrowDown,
-    /// Home.
-    Home,
-    /// End.
-    End,
-    /// Page Up.
-    PageUp,
-    /// Page Down.
-    PageDown,
-}
-
 impl ShortcutKey {
+    /// The key it is by name, as a key event names it: a function key's
+    /// ([`NamedKey::function`]) or the named key itself; `None` for a
+    /// character, or a function key past F20.
+    pub const fn named_key(self) -> Option<NamedKey> {
+        match self {
+            Self::Char(_) => None,
+            Self::Function(n) => NamedKey::function(n),
+            Self::Named(key) => Some(key),
+        }
+    }
+
     /// Whether `self` and `other` are the same key (`==` in a `const`).
     pub const fn same(self, other: Self) -> bool {
         match (self, other) {
@@ -601,8 +588,9 @@ impl MenuRule {
                 "a shortcut's letter from A to Z is written in lower case (add SHIFT instead)"
             }
             Self::BadKey => {
-                "a shortcut's key must be F1 to F20, a named key, or a character that is neither a \
-             control character nor one of AppKit's U+F700 to U+F8FF"
+                "a shortcut's key must be F1 to F20 (by number), Enter, Backspace, Delete, an \
+             arrow, Home, End, Page Up, Page Down, or a character that is neither a control \
+             character nor one of AppKit's U+F700 to U+F8FF"
             }
             Self::ShiftedKey => {
                 "Shift goes with a letter from a to z, a function key, or a named key but Enter \
@@ -697,7 +685,8 @@ pub const fn assert_bar(bar: &'static [Menu]) -> CheckedBar {
 /// owns to its menus first; a shortcut's character is not a control
 /// character, not a letter from `A` to `Z`, and none of AppKit's
 /// private-use key characters (U+F700 to U+F8FF, which [`NamedKey`] names),
-/// and a function key is F1 to F20; Shift goes only with a letter from `a`
+/// a function key is F1 to F20 by its number, and a named key is one a
+/// menu takes ([`ShortcutKey::Named`]); Shift goes only with a letter from `a`
 /// to `z`, a function key or a named key but Enter and Backspace; no item
 /// takes a [`RESERVED_CHORDS`] one; no two items, the built-in ones of the
 /// menus present included, share a shortcut; at most [`CommandIndex::MAX`]
@@ -956,6 +945,7 @@ const fn item_rule(bar: &[Menu], m: usize, i: usize, item: &Item) -> Option<Menu
         ShortcutKey::Char(c) if c.is_ascii_uppercase() => return Some(MenuRule::UpperCase),
         ShortcutKey::Char(c) if is_control(c) || is_appkit_key(c) => return Some(MenuRule::BadKey),
         ShortcutKey::Function(0 | 21..) => return Some(MenuRule::BadKey),
+        ShortcutKey::Named(key) if !menu_key(key) => return Some(MenuRule::BadKey),
         _ => {}
     }
     if shortcut.modifiers.contains(Modifiers::SHIFT) && !takes_shift(shortcut.key) {
@@ -990,18 +980,64 @@ const fn takes_shift(key: ShortcutKey) -> bool {
         ShortcutKey::Char(c) => c.is_ascii_lowercase(),
         ShortcutKey::Function(_) => true,
         ShortcutKey::Named(NamedKey::Enter | NamedKey::Backspace) => false,
-        // Every other key by name, so a key added later is decided here.
-        ShortcutKey::Named(
-            NamedKey::Delete
-            | NamedKey::ArrowLeft
-            | NamedKey::ArrowRight
-            | NamedKey::ArrowUp
-            | NamedKey::ArrowDown
-            | NamedKey::Home
-            | NamedKey::End
-            | NamedKey::PageUp
-            | NamedKey::PageDown,
-        ) => true,
+        // The menu's other named keys ([`menu_key`]); a bar refuses the
+        // rest before this.
+        ShortcutKey::Named(key) => menu_key(key),
+    }
+}
+
+/// Whether a menu item's shortcut can name `key` ([`ShortcutKey::Named`]):
+/// AppKit spells it as a key equivalent, and kui-host does. A function key
+/// goes by its number ([`ShortcutKey::Function`]), so a chord has one
+/// spelling and two items cannot hold it under two.
+const fn menu_key(key: NamedKey) -> bool {
+    // Every key by name, so a key added later is decided here.
+    match key {
+        NamedKey::Enter
+        | NamedKey::Backspace
+        | NamedKey::Delete
+        | NamedKey::ArrowLeft
+        | NamedKey::ArrowRight
+        | NamedKey::ArrowUp
+        | NamedKey::ArrowDown
+        | NamedKey::Home
+        | NamedKey::End
+        | NamedKey::PageUp
+        | NamedKey::PageDown => true,
+        NamedKey::Alt
+        | NamedKey::CapsLock
+        | NamedKey::Control
+        | NamedKey::Shift
+        | NamedKey::Super
+        | NamedKey::Tab
+        | NamedKey::Space
+        | NamedKey::Insert
+        | NamedKey::Escape
+        | NamedKey::F1
+        | NamedKey::F2
+        | NamedKey::F3
+        | NamedKey::F4
+        | NamedKey::F5
+        | NamedKey::F6
+        | NamedKey::F7
+        | NamedKey::F8
+        | NamedKey::F9
+        | NamedKey::F10
+        | NamedKey::F11
+        | NamedKey::F12
+        | NamedKey::F13
+        | NamedKey::F14
+        | NamedKey::F15
+        | NamedKey::F16
+        | NamedKey::F17
+        | NamedKey::F18
+        | NamedKey::F19
+        | NamedKey::F20
+        | NamedKey::NumLock
+        | NamedKey::ScrollLock
+        | NamedKey::PrintScreen
+        | NamedKey::Pause
+        | NamedKey::ContextMenu => false,
     }
 }
 
@@ -1334,6 +1370,60 @@ mod tests {
         assert_eq!(Ok(INDEX), check_bar(APP_BAR));
         assert_eq!(INDEX.checkable(), &[GRID, FLATTEN]);
         assert_eq!(BROKEN.map(|error| error.rule), Some(MenuRule::AppMenuFirst));
+    }
+
+    /// A bar takes only the named keys a menu spells (Enter, Backspace,
+    /// Delete, the arrows, Home, End, Page Up and Page Down, each taken in
+    /// `named_keys_are_keys_of_their_own`): every other key the one
+    /// `NamedKey` names is refused, and a function key by its name too, as
+    /// it goes by its number.
+    #[test]
+    fn a_bar_refuses_a_named_key_a_menu_does_not_take() {
+        let one = |item: Item| -> Vec<Menu> { vec![Menu::app(Box::leak(Box::new([item])))] };
+        let item = Item::new("Act", CommandId(10));
+        for key in [
+            NamedKey::Alt,
+            NamedKey::CapsLock,
+            NamedKey::Control,
+            NamedKey::Shift,
+            NamedKey::Super,
+            NamedKey::Tab,
+            NamedKey::Space,
+            NamedKey::Insert,
+            NamedKey::Escape,
+            NamedKey::F1,
+            NamedKey::F5,
+            NamedKey::F12,
+            NamedKey::F13,
+            NamedKey::F20,
+            NamedKey::NumLock,
+            NamedKey::ScrollLock,
+            NamedKey::PrintScreen,
+            NamedKey::Pause,
+            NamedKey::ContextMenu,
+        ] {
+            refused(&one(item.named(key, PRIMARY)), 0, Some(0), MenuRule::BadKey);
+        }
+        // The control: the same function keys by their numbers (but F5,
+        // whose Cmd chord the platform keeps).
+        for n in [1, 12, 13, 20] {
+            assert!(check_bar(&one(item.function(n, PRIMARY))).is_ok(), "F{n}");
+        }
+    }
+
+    /// A shortcut's key names the key a key event names: a function key's
+    /// number its F-name, a named key itself, a character nothing.
+    #[test]
+    fn a_shortcut_key_names_its_key_as_a_key_event_does() {
+        for (n, key) in (1..=20).zip(NamedKey::FUNCTION) {
+            assert_eq!(ShortcutKey::Function(n).named_key(), Some(key));
+        }
+        assert_eq!(ShortcutKey::Function(13).named_key(), Some(NamedKey::F13));
+        assert_eq!(ShortcutKey::Function(0).named_key(), None, "no F0");
+        assert_eq!(ShortcutKey::Function(21).named_key(), None, "past F20");
+        let home = ShortcutKey::Named(NamedKey::Home);
+        assert_eq!(home.named_key(), Some(NamedKey::Home));
+        assert_eq!(ShortcutKey::Char('r').named_key(), None);
     }
 
     #[test]
