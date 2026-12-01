@@ -163,10 +163,12 @@ pub enum ShortcutKey {
 
 impl ShortcutKey {
     /// The key it is by name, as a key event names it: a function key's
-    /// ([`NamedKey::function`]) or the named key itself; `None` for a
+    /// ([`NamedKey::function`]), the named key itself, and Space for `' '`
+    /// (a chord takes the space bar as its character); `None` for another
     /// character, or a function key past F20.
     pub const fn named_key(self) -> Option<NamedKey> {
         match self {
+            Self::Char(' ') => Some(NamedKey::Space),
             Self::Char(_) => None,
             Self::Function(n) => NamedKey::function(n),
             Self::Named(key) => Some(key),
@@ -945,7 +947,7 @@ const fn item_rule(bar: &[Menu], m: usize, i: usize, item: &Item) -> Option<Menu
         ShortcutKey::Char(c) if c.is_ascii_uppercase() => return Some(MenuRule::UpperCase),
         ShortcutKey::Char(c) if is_control(c) || is_appkit_key(c) => return Some(MenuRule::BadKey),
         ShortcutKey::Function(0 | 21..) => return Some(MenuRule::BadKey),
-        ShortcutKey::Named(key) if !menu_key(key) => return Some(MenuRule::BadKey),
+        ShortcutKey::Named(key) if menu_key(key).is_none() => return Some(MenuRule::BadKey),
         _ => {}
     }
     if shortcut.modifiers.contains(Modifiers::SHIFT) && !takes_shift(shortcut.key) {
@@ -979,23 +981,24 @@ const fn takes_shift(key: ShortcutKey) -> bool {
     match key {
         ShortcutKey::Char(c) => c.is_ascii_lowercase(),
         ShortcutKey::Function(_) => true,
-        ShortcutKey::Named(NamedKey::Enter | NamedKey::Backspace) => false,
-        // The menu's other named keys ([`menu_key`]); a bar refuses the
-        // rest before this.
-        ShortcutKey::Named(key) => menu_key(key),
+        // Decided with the key ([`menu_key`]); a bar refuses a key a menu
+        // does not take before this.
+        ShortcutKey::Named(key) => matches!(menu_key(key), Some(true)),
     }
 }
 
-/// Whether a menu item's shortcut can name `key` ([`ShortcutKey::Named`]):
-/// AppKit spells it as a key equivalent, and kui-host does. A function key
-/// goes by its number ([`ShortcutKey::Function`]), so a chord has one
+/// Whether a menu item's shortcut can name `key` ([`ShortcutKey::Named`]),
+/// and if so whether with Shift: `Some(takes_shift)` for a key AppKit
+/// spells as a key equivalent, as kui-host does ([`takes_shift`] says why
+/// Enter and Backspace go without Shift), `None` for another. A function
+/// key goes by its number ([`ShortcutKey::Function`]), so a chord has one
 /// spelling and two items cannot hold it under two.
-const fn menu_key(key: NamedKey) -> bool {
-    // Every key by name, so a key added later is decided here.
+const fn menu_key(key: NamedKey) -> Option<bool> {
+    // Every key by name, so a key added later is decided here, and its
+    // Shift with it.
     match key {
-        NamedKey::Enter
-        | NamedKey::Backspace
-        | NamedKey::Delete
+        NamedKey::Enter | NamedKey::Backspace => Some(false),
+        NamedKey::Delete
         | NamedKey::ArrowLeft
         | NamedKey::ArrowRight
         | NamedKey::ArrowUp
@@ -1003,7 +1006,7 @@ const fn menu_key(key: NamedKey) -> bool {
         | NamedKey::Home
         | NamedKey::End
         | NamedKey::PageUp
-        | NamedKey::PageDown => true,
+        | NamedKey::PageDown => Some(true),
         NamedKey::Alt
         | NamedKey::CapsLock
         | NamedKey::Control
@@ -1037,7 +1040,7 @@ const fn menu_key(key: NamedKey) -> bool {
         | NamedKey::ScrollLock
         | NamedKey::PrintScreen
         | NamedKey::Pause
-        | NamedKey::ContextMenu => false,
+        | NamedKey::ContextMenu => None,
     }
 }
 
@@ -1391,17 +1394,15 @@ mod tests {
             NamedKey::Space,
             NamedKey::Insert,
             NamedKey::Escape,
-            NamedKey::F1,
-            NamedKey::F5,
-            NamedKey::F12,
-            NamedKey::F13,
-            NamedKey::F20,
             NamedKey::NumLock,
             NamedKey::ScrollLock,
             NamedKey::PrintScreen,
             NamedKey::Pause,
             NamedKey::ContextMenu,
-        ] {
+        ]
+        .into_iter()
+        .chain(NamedKey::FUNCTION)
+        {
             refused(&one(item.named(key, PRIMARY)), 0, Some(0), MenuRule::BadKey);
         }
         // The control: the same function keys by their numbers (but F5,
@@ -1412,7 +1413,8 @@ mod tests {
     }
 
     /// A shortcut's key names the key a key event names: a function key's
-    /// number its F-name, a named key itself, a character nothing.
+    /// number its F-name, a named key itself, the space character Space,
+    /// another character nothing.
     #[test]
     fn a_shortcut_key_names_its_key_as_a_key_event_does() {
         for (n, key) in (1..=20).zip(NamedKey::FUNCTION) {
@@ -1423,6 +1425,7 @@ mod tests {
         assert_eq!(ShortcutKey::Function(21).named_key(), None, "past F20");
         let home = ShortcutKey::Named(NamedKey::Home);
         assert_eq!(home.named_key(), Some(NamedKey::Home));
+        assert_eq!(ShortcutKey::Char(' ').named_key(), Some(NamedKey::Space));
         assert_eq!(ShortcutKey::Char('r').named_key(), None);
     }
 
