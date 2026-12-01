@@ -646,30 +646,9 @@ mod mac {
     /// A check, by its name.
     type Check = (&'static str, fn(&mut Fixture));
 
-    pub(super) fn run() {
-        let mtm = MainThreadMarker::new().expect("the test's main is the main thread");
-        let app = NSApplication::sharedApplication(mtm);
-        let quit = QuitRequests::install(|| {}).expect("installed on the main thread");
-        let bar = MenuBar::install(&BAR, quit);
-        // SAFETY: NSView's initializer on a fresh allocation.
-        let root: Retained<Root> = unsafe { msg_send![Root::alloc(mtm), init] };
-        let (slot, tx) = ime_slot(ImeSnapshot::NONE);
-        let mut t = Fixture {
-            main: app.mainMenu().expect("the bar is the main menu"),
-            view: TextView::install_headless(&root, KeyNotes::new(), Box::new(Host), slot)
-                .expect("on the main thread"),
-            tx,
-            keys: Keys::find(),
-            bar: Some(bar),
-            // SAFETY: NSObject's initializer on a fresh allocation.
-            system: unsafe { msg_send![System::alloc(mtm), init] },
-        };
-        // Arm, Remove, Keep, the six Edit items, Minimize and Close.
-        assert_eq!(aim(&t.main, &t.view), 11, "the items the view answers");
-        SYSTEM_TARGET.set(Retained::as_ptr(&t.system).cast_mut().cast());
-        // Release builds' mode, whatever the shell set.
-        menu_chords::set_mode(Mode::Skip);
-        let checks: [Check; 30] = [
+    /// The checks, run in this order on one fixture.
+    fn checks() -> [Check; 30] {
+        [
             (
                 "the_menu_passes_a_greyed_copys_typed_chord_by",
                 the_menu_passes_a_greyed_copys_typed_chord_by,
@@ -782,7 +761,33 @@ mod mac {
             ),
             // Last: it shuts the view.
             ("a_shut_view_greys_every_item", a_shut_view_greys_every_item),
-        ];
+        ]
+    }
+
+    pub(super) fn run() {
+        let mtm = MainThreadMarker::new().expect("the test's main is the main thread");
+        let app = NSApplication::sharedApplication(mtm);
+        let quit = QuitRequests::install(|| {}).expect("installed on the main thread");
+        let bar = MenuBar::install(&BAR, quit);
+        // SAFETY: NSView's initializer on a fresh allocation.
+        let root: Retained<Root> = unsafe { msg_send![Root::alloc(mtm), init] };
+        let (slot, tx) = ime_slot(ImeSnapshot::NONE);
+        let mut t = Fixture {
+            main: app.mainMenu().expect("the bar is the main menu"),
+            view: TextView::install_headless(&root, KeyNotes::new(), Box::new(Host), slot)
+                .expect("on the main thread"),
+            tx,
+            keys: Keys::find(),
+            bar: Some(bar),
+            // SAFETY: NSObject's initializer on a fresh allocation.
+            system: unsafe { msg_send![System::alloc(mtm), init] },
+        };
+        // Arm, Remove, Keep, the six Edit items, Minimize and Close.
+        assert_eq!(aim(&t.main, &t.view), 11, "the items the view answers");
+        SYSTEM_TARGET.set(Retained::as_ptr(&t.system).cast_mut().cast());
+        // Release builds' mode, whatever the shell set.
+        menu_chords::set_mode(Mode::Skip);
+        let checks = checks();
         for (name, check) in checks {
             autoreleasepool(|_| check(&mut t));
             assert!(sent().is_empty(), "{name}: every command read");
