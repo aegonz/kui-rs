@@ -399,6 +399,32 @@ fn a_command_is_user_activity() {
     assert!(command(Command::Paste).is_user_activity());
 }
 
+/// A press the host's menu took ([`Input::MenuTook`]) reaches no node, the
+/// focus and a root with `KEYS` included, and owes no beep, where the
+/// command its item sent before it goes along the key route. It is the
+/// user's activity, as the command is.
+#[test]
+fn a_press_the_menu_took_reaches_no_node() {
+    let mut w = Win::new();
+    let root = w.root();
+    w.phases.lease().set_flags(root, KEYS).unwrap();
+    w.add(root, "field", [20.0, 20.0, 100.0, 30.0], field());
+    w.frame();
+    let took = Input::MenuTook { stamp: stamp() };
+    assert_eq!(w.phases.last_user_input(), None, "the control: none yet");
+    assert!(w.send(&[took]).is_empty(), "no focus: the root hears none");
+    assert_eq!(w.phases.last_user_input(), Some(w.now), "the user's");
+    click(&mut w, 30.0, 30.0);
+    assert_eq!(
+        w.send(&[command(Command::Undo), took]),
+        ["field command Undo @20 20", "root command Undo @0 0"],
+        "the control: the command goes along the key route"
+    );
+    assert!(w.phases.take_beep(), "the command's: nothing handled it");
+    assert!(w.send(&[took, took]).is_empty(), "the focus hears none");
+    assert!(!w.phases.take_beep(), "and none owes a beep");
+}
+
 /// A Paste, with `text` in the queue's arena as the host's sends it: from
 /// a host that took every clipboard write the window handed over.
 fn paste(w: &mut Win, text: &str) -> Input {
