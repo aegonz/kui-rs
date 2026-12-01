@@ -117,12 +117,15 @@
 //! menu after its walk (no notice is posted for it; KUI's bar sets none).
 //! A user's App Shortcut on a fixed key is not rare: since macOS 15 the
 //! Window menu holds tiling items (Move & Resize), which users bind to
-//! arrow chords. One set before launch is in its item's key equivalent as
-//! the menu is walked. One set in System Settings while the app runs is
-//! read by the walk after the switch back, if AppKit has re-read it by
-//! then: when AppKit re-reads App Shortcuts, and whether it posts a menu
-//! notice for them, is not known (the F-564 window plan reads it). The dev
-//! builds' shadow mode reads whether any of these happens.
+//! arrow chords. One set before launch should be in its item's key
+//! equivalent as the menu is walked. Headless, a user key equivalent given
+//! as a launch argument (`NSUserKeyEquivalents`) is, as the F-564
+//! council's skeptic read; one set in System Settings is not read yet. One
+//! set in System Settings while the app runs is read by the walk after the
+//! switch back, if AppKit has re-read it by then: when AppKit re-reads App
+//! Shortcuts, and whether it posts a menu notice for them, is not known.
+//! The F-564 window run's App Shortcut step reads both. The dev builds'
+//! shadow mode reads whether any of these happens.
 //!
 //! **Services.** The Services menu lists only the services the responder
 //! chain can send to, and AppKit fills it inside a search. Today the text
@@ -161,7 +164,7 @@
 //! mark). Per key-down, at the view's `keyDown:` entry, a thread-local
 //! take of the mark; at its `performKeyEquivalent:` entry and per
 //! main-menu search, a take and a pointer compare. No allocation. About
-//! 1 us headless (2026-12-01, `target/f564/DESIGN.md`). A walk (about
+//! 1 us headless (2026-12-01, the F-564 design's measure). A walk (about
 //! 90 us headless, with the Services and Window menus AppKit fills) runs
 //! after a search, only when the menu changed or the app became active.
 
