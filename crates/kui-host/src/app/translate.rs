@@ -350,7 +350,7 @@ impl InputTranslator {
                 };
                 let note = self.noted(*physical_key, pressed);
                 let timestamp = clock.stamp(OsInputKind::Key);
-                let key = Key::from(logical_key.clone());
+                let key = Key::from(logical_key);
                 let physical_key = PhysicalKey::from(*physical_key);
                 let text = text.as_deref();
                 let event = self.key(key, physical_key, pressed, *repeat, text, note, timestamp);

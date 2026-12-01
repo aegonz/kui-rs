@@ -41,6 +41,12 @@
 //!   leaves Paste on, which carries the owed calls' number too;
 //! - the window's menu words grey an app's gated item, whose typed chord
 //!   the menu then passes by, and set a checkable item's check mark;
+//! - a click on an item the words disabled after the menu validated it (a
+//!   menu left open across the change) sends nothing, and the same click
+//!   while they enable it sends its command;
+//! - the app menu's own item, after About, carries its places in its tag,
+//!   shows its hint after its title with no key equivalent, is greyed by
+//!   the words and sends its command when on;
 //! - the window's Minimize and Close are greyed in a view with no window;
 //! - with debug events on, a search's debug line carries its stamps (the
 //!   key-down to the search, the search to the action, the action, and
@@ -66,7 +72,7 @@ mod mac {
     use std::sync::{Arc, Mutex};
 
     use kui_host::app::ime_slot::{ImeSlotTx, ime_slot};
-    use kui_host::app::menu::{CommandWords, MenuBar};
+    use kui_host::app::menu::{CommandWords, ItemTag, MenuBar};
     use kui_host::app::quit::QuitRequests;
     use kui_host::input::{KeyNotes, KeyTime, TextFrom, TextInputEvent};
     use kui_host::window::text_view::{TextHost, TextView, TextViewRef};
@@ -76,7 +82,7 @@ mod mac {
     };
     use objc2_06::rc::{Retained, autoreleasepool};
     use objc2_06::runtime::AnyObject;
-    use objc2_06::{MainThreadMarker, msg_send};
+    use objc2_06::{MainThreadMarker, msg_send, sel};
     use objc2_app_kit_03::{
         NSApplication, NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSMenu, NSMenuItem,
         NSView,
@@ -86,12 +92,13 @@ mod mac {
     const PRIMARY: Modifiers = Modifiers::PRIMARY;
     const REMOVE: CommandId = CommandId(1);
     const KEEP: CommandId = CommandId(2);
+    const ARM: CommandId = CommandId(3);
 
-    /// An app's bar with Edit: Remove, whose chord a field types, and
-    /// Keep, the control, gated and checkable (bit 0 of each word), before
-    /// Edit.
+    /// An app's bar with Edit: in the app menu Arm, gated and hinted; then
+    /// Remove, whose chord a field types, and Keep, the control, gated and
+    /// checkable, before Edit.
     const BAR: CheckedBar = assert_bar(&[
-        Menu::app(&[]),
+        Menu::app(&[Item::new("Arm", ARM).hint("A").gated()]),
         Menu::new(
             "Back",
             &[
@@ -123,6 +130,22 @@ mod mac {
 
     /// The window's menu words, as its UI thread publishes them.
     static WORDS: CommandWords = CommandWords::new();
+
+    /// Item `id`'s bit in the enabled word, placed by the bar.
+    const fn on(id: CommandId) -> u64 {
+        match BAR.index().gated_bit(id) {
+            Some(bit) => 1 << bit,
+            None => panic!("not a gated item"),
+        }
+    }
+
+    /// Item `id`'s bit in the checked word, placed by the bar.
+    const fn mark(id: CommandId) -> u64 {
+        match BAR.index().checkable_bit(id) {
+            Some(bit) => 1 << bit,
+            None => panic!("not a checkable item"),
+        }
+    }
 
     /// What the view sent since the last call.
     fn sent() -> Vec<(Command, bool)> {
@@ -334,7 +357,7 @@ mod mac {
             keys: Keys::find(),
         };
         aim(&t.main, &t.view);
-        let checks: [Check; 10] = [
+        let checks: [Check; 12] = [
             (
                 "the_menu_passes_a_greyed_copys_typed_chord_by",
                 the_menu_passes_a_greyed_copys_typed_chord_by,
@@ -370,6 +393,14 @@ mod mac {
             (
                 "a_search_logs_its_stamps_with_debug_events_on",
                 a_search_logs_its_stamps_with_debug_events_on,
+            ),
+            (
+                "a_click_obeys_the_words_not_the_open_menu",
+                a_click_obeys_the_words_not_the_open_menu,
+            ),
+            (
+                "the_app_menu_places_greys_and_hints_its_item",
+                the_app_menu_places_greys_and_hints_its_item,
             ),
             // Last: it shuts the view.
             ("a_shut_view_greys_every_item", a_shut_view_greys_every_item),
@@ -516,7 +547,7 @@ mod mac {
         t.focus(ImeMode::Disabled, false);
         let (back, keep) = keep_item(&t.main);
         assert_eq!(keep.state(), NSControlStateValueOff, "no mark at first");
-        WORDS.publish(!1, 1);
+        WORDS.publish(!on(KEEP), mark(KEEP));
         assert!(!t.cmd(k), "Keep greyed: Cmd-K passed by");
         assert!(!t.offer(k), "and the offer declines it");
         assert!(sent().is_empty(), "nothing sent");
@@ -537,12 +568,70 @@ mod mac {
         assert_eq!(keep.state(), NSControlStateValueOff, "unchecked");
     }
 
+    /// A click on Keep after the window's words disabled it, with the menu
+    /// still showing the look it validated (a menu left open across the
+    /// change), sends nothing: `kuiCommand:` reads the enabled bit as it
+    /// runs. The control: the same click, the words enabling Keep, sends
+    /// its command, unstamped by a key.
+    fn a_click_obeys_the_words_not_the_open_menu(t: &mut Fixture) {
+        t.focus(ImeMode::Disabled, false);
+        let (back, keep) = keep_item(&t.main);
+        back.update();
+        assert!(keep.isEnabled(), "the menu validated Keep on");
+        click(&t.view, &keep);
+        assert_eq!(sent(), [(Command::App(KEEP), false)], "a click sends");
+        WORDS.publish(!on(KEEP), 0);
+        assert!(keep.isEnabled(), "the open menu still shows Keep on");
+        click(&t.view, &keep);
+        assert!(sent().is_empty(), "nothing sent");
+        WORDS.publish(u64::MAX, 0);
+    }
+
+    /// The app menu's own item, Arm, after About and its separator: its
+    /// tag names its command and its place among the gated items (it is
+    /// not checkable), its title carries its hint, it has no key
+    /// equivalent and sends `kuiCommand:`. The window's words grey it as
+    /// the menu validates it; on, a click sends its command.
+    fn the_app_menu_places_greys_and_hints_its_item(t: &mut Fixture) {
+        t.focus(ImeMode::Disabled, false);
+        let app_menu = submenu(&t.main, 0);
+        let arm = app_menu.itemAtIndex(2).expect("the app menu's third item");
+        assert_eq!(
+            arm.title().to_string(),
+            "Arm (A)",
+            "the hint after the title"
+        );
+        assert_eq!(arm.keyEquivalent().to_string(), "", "a hint is no key");
+        assert_eq!(arm.action(), Some(sel!(kuiCommand:)));
+        let tag = ItemTag::from_tag(arm.tag()).expect("a bar item's tag");
+        assert_eq!(
+            tag,
+            ItemTag {
+                id: ARM,
+                gated: BAR.index().gated_bit(ARM),
+                checkable: None,
+            }
+        );
+        WORDS.publish(!on(ARM), 0);
+        app_menu.update();
+        assert!(!arm.isEnabled(), "greyed as the menu shows it");
+        WORDS.publish(u64::MAX, 0);
+        app_menu.update();
+        assert!(arm.isEnabled(), "on");
+        click(&t.view, &arm);
+        assert_eq!(sent(), [(Command::App(ARM), false)], "a click sends");
+    }
+
+    /// The bar's menu at `at`.
+    fn submenu(main: &NSMenu, at: isize) -> Retained<NSMenu> {
+        main.itemAtIndex(at)
+            .and_then(|item| item.submenu())
+            .unwrap_or_else(|| panic!("the bar's menu {at}"))
+    }
+
     /// The bar's Back menu and its Keep item, the second.
     fn keep_item(main: &NSMenu) -> (Retained<NSMenu>, Retained<NSMenuItem>) {
-        let back = main
-            .itemAtIndex(1)
-            .and_then(|item| item.submenu())
-            .expect("the Back menu");
+        let back = submenu(main, 1);
         let keep = back.itemAtIndex(1).expect("Back's second item");
         assert_eq!(keep.title().to_string(), "Keep");
         (back, keep)
@@ -624,6 +713,16 @@ mod mac {
         assert!(lines.is_empty(), "debug events off: no line: {lines:?}");
     }
 
+    /// A click on `item`, as AppKit runs one: its action, `kuiCommand:`,
+    /// sent to the view with the item as its sender.
+    fn click(view: &TextViewRef, item: &NSMenuItem) {
+        let target: &AnyObject = view;
+        let sender: &AnyObject = item;
+        // SAFETY: the view's action method, with its signature: an object
+        // in, nothing out.
+        let () = unsafe { msg_send![target, kuiCommand: sender] };
+    }
+
     /// A shut view greys every item it answers.
     fn a_shut_view_greys_every_item(t: &mut Fixture) {
         t.focus(ImeMode::Text, true);
@@ -667,8 +766,8 @@ mod mac {
                 }
             }
         }
-        // Remove, Keep, the six Edit items, Minimize and Close.
-        assert_eq!(aimed, 10, "the items the view answers");
+        // Arm, Remove, Keep, the six Edit items, Minimize and Close.
+        assert_eq!(aimed, 11, "the items the view answers");
     }
 
     /// The key codes of the keys the checks type, on this machine's
