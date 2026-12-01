@@ -87,6 +87,12 @@ impl Lease<'_> {
     /// (one compare, then two atomic stores); a write that changes nothing
     /// hands over nothing.
     ///
+    /// Until then the menu matches presses against the old words, and
+    /// commands already waiting in the window are still delivered: a press
+    /// the menu took before the hand-over reaches its handler after this
+    /// call, so a handler that must not run while its item is disabled
+    /// checks its own state.
+    ///
     /// The bits are per window, and the menu shows the key window's.
     ///
     /// # Panics

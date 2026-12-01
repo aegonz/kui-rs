@@ -115,8 +115,11 @@
 //!   switches the input context from inside a menu's tracking. Cut and Copy
 //!   follow the selection in a field and are greyed in a password field;
 //!   an app's item whose chord a text field types (Command with Delete or
-//!   an arrow) is greyed while a field has the focus; the window's items
-//!   take the window's own answer.
+//!   an arrow) is greyed while a field has the focus; an app's item the
+//!   window disabled is greyed, and a checkable one shows the window's
+//!   check mark, both read from the window's menu words
+//!   ([`TextHost::commands`]); the window's items take the window's own
+//!   answer.
 //! - **Chords.** A key-down with Command reaches this view's
 //!   `performKeyEquivalent:` before the menu (AppKit offers it to the key
 //!   window's views first), and in a key window the view takes the latest
@@ -135,8 +138,11 @@
 //!   item did: one that refused, a window's action, an app item's repeat
 //!   and AppKit's own items send no command. A greyed item takes
 //!   no typed chord, so that chord goes on to `keyDown:` as a key: in a key
-//!   window that is an app's item whose chord a field types, while a field
-//!   has the focus, and any item of a shut view.
+//!   window that is an app's item the window disabled (while the view
+//!   offers too), an app's item whose chord a field types, while a field
+//!   has the focus, and any item of a shut view. An app's item the window
+//!   disabled after the menu validated it (a menu left open across the
+//!   change) sends nothing when clicked.
 //!
 //! **The mode** is the latest snapshot's ([`kui_types::ImeSnapshot::mode`]),
 //! applied as the view takes it ([`TextView::sync`]), so it changes only
@@ -223,8 +229,11 @@
 //! - per menu action: the snapshot check, one clock read and one channel
 //!   send, and no read of the current event inside an offer (the offered
 //!   key-down is kept), one outside it; a refusal calls `NSBeep` on the
-//!   main thread, in the key's dispatch (timed at debug level); per
-//!   validation the mode and the prediction's selection; no allocation.
+//!   main thread, in the key's dispatch (timed at debug level); an app's
+//!   item's action reads its enabled bit (relaxed loads); per validation
+//!   the mode and the prediction's selection and, for an app's item, its
+//!   bits in the window's menu words (relaxed loads; a checkable item's
+//!   state is set); no allocation.
 //!
 //! **Invariant.** The view holds no borrow across a call that can call back
 //! into it or into winit: its state is in `Cell`s, the overlay, the key
@@ -327,7 +336,8 @@ pub trait TextHost {
     /// command. It takes no number.
     fn menu_took(&self, at: KeyTime);
     /// The window's menu words, which the window publishes and the view
-    /// reads as AppKit validates an app's item
+    /// reads as AppKit validates an app's item and as the item's action
+    /// runs, so a click on a menu left open across a change obeys them
     /// (`crate::app::host_calls::HostCallCell::commands`).
     fn commands(&self) -> &CommandWords;
 }
@@ -1918,7 +1928,8 @@ trait MenuView: ModeView {
     /// The command the app's item `app` sends as its action runs: `None`
     /// for no item of the bar, and for an item the window disabled after
     /// the menu validated it (a menu left open across the change), so a
-    /// click obeys the enabled bit as a typed chord does. One load.
+    /// click obeys the enabled bit as a typed chord does. A relaxed load of
+    /// each word that holds one of the item's bits.
     fn sendable(&self, app: Option<ItemTag>) -> Option<CommandId> {
         let tag = app?;
         self.commands()
