@@ -11,6 +11,11 @@
 //! and scale. Nothing in wgpu-hal writes the properties `configure_layer`
 //! sets.
 //!
+//! Its `zPosition` (1.0, `WINDOW_LAYER_Z`) puts it over the view layer's
+//! other sublayers, whatever their order: AppKit adds a subview's layer
+//! (the text view's) to the view's layer when it builds or rebuilds that
+//! view's layer tree, and can put it after this one.
+//!
 //! With a [`DrawableTap`], which every KUI window's layer has, the layer
 //! adds one presented handler to each drawable it hands out and notes the
 //! drawable's id; the handler writes the drawable's presented time into the
@@ -268,6 +273,9 @@ impl WindowLayer {
         });
         // SAFETY: CAMetalLayer's initializer on a fresh allocation.
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };
+        // Set before it joins the tree, so it is never drawn under a
+        // sibling.
+        this.setZPosition(WINDOW_LAYER_Z);
         root.addSublayer(&this);
         // Observed rather than autoresized, as raw-window-metal does: on
         // macOS 14 and later an autoresizing mask can leave fractional
@@ -331,14 +339,37 @@ impl WindowLayer {
     }
 }
 
-/// Whether the last sublayer of `root`, a view's layer, is a window's Metal
-/// layer: nothing composites over it. Main thread.
+/// A window layer's `zPosition`: over its siblings' (0 unless set), so it
+/// composites over them in any sublayer order (module doc).
+pub(crate) const WINDOW_LAYER_Z: f64 = 1.0;
+
+/// Whether a window's Metal layer is a sublayer of `root`, a view's layer,
+/// and nothing composites over it: no sibling has a higher `zPosition`, or
+/// an equal one and comes after it. Main thread.
 pub(crate) fn window_layer_on_top(root: &CALayer) -> bool {
     // SAFETY: `sublayers` is a plain property read.
-    let sublayers = unsafe { root.sublayers() };
-    sublayers
-        .and_then(|sublayers| sublayers.lastObject())
-        .is_some_and(|last| last.isKindOfClass(WindowLayer::class()))
+    let Some(sublayers) = (unsafe { root.sublayers() }) else {
+        return false;
+    };
+    // The highest `zPosition` before the window layer, then its own.
+    let mut before = f64::NEG_INFINITY;
+    let mut window = None;
+    for index in 0..sublayers.count() {
+        let layer = sublayers.objectAtIndex(index);
+        let z = layer.zPosition();
+        match window {
+            None if layer.isKindOfClass(WindowLayer::class()) => {
+                if before > z {
+                    return false;
+                }
+                window = Some(z);
+            }
+            None => before = before.max(z),
+            Some(window) if z >= window => return false,
+            Some(_) => {}
+        }
+    }
+    window.is_some()
 }
 
 /// A surface on the window's own layer, made and added under the view's
@@ -828,19 +859,30 @@ mod tests {
         assert_eq!(layer.bounds().size, CGSize::new(300.0, 200.0));
     }
 
-    /// The window layer is on top while it is the view layer's last
-    /// sublayer: not with no sublayer or a plain one, and no more once a
-    /// layer goes over it.
+    /// The window layer is on top while no sibling composites over it: not
+    /// with no sublayer or a plain one; on top added last, and still with a
+    /// plain layer added after it, as AppKit adds a subview's; no more once
+    /// a layer of its `zPosition` comes after it, or a higher one before.
     #[test]
     fn the_window_layer_is_on_top_until_a_layer_goes_over_it() {
         let root = CALayer::new();
         assert!(!window_layer_on_top(&root), "no sublayer");
         root.addSublayer(&CALayer::new());
         assert!(!window_layer_on_top(&root), "a plain layer");
-        let _layer = WindowLayer::new(&root, None);
+        let layer = WindowLayer::new(&root, None);
         assert!(window_layer_on_top(&root), "added last");
         root.addSublayer(&CALayer::new());
-        assert!(!window_layer_on_top(&root), "a layer over it");
+        assert!(window_layer_on_top(&root), "a plain layer added after it");
+        let equal = CALayer::new();
+        equal.setZPosition(layer.zPosition());
+        root.addSublayer(&equal);
+        assert!(!window_layer_on_top(&root), "an equal one after it");
+        equal.removeFromSuperlayer();
+        assert!(window_layer_on_top(&root), "the control: it went");
+        let higher = CALayer::new();
+        higher.setZPosition(layer.zPosition() + 1.0);
+        root.insertSublayer_atIndex(&higher, 0);
+        assert!(!window_layer_on_top(&root), "a higher one before it");
     }
 
     /// Either layer can go first: the window layer stops observing a view

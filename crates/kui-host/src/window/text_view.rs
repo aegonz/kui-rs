@@ -7,13 +7,13 @@
 //!
 //! **The view.** [`TextView`] is a subview of winit's view, of its size and
 //! resizing with it. It draws nothing (`wantsUpdateLayer` with an empty
-//! `updateLayer`), and is installed before the window's Metal layer is
-//! added, so that layer stays the last sublayer of winit's view's layer
-//! ([`TextView::layers_in_order`] checks). It answers as winit's view
-//! does: it accepts first responder and the first mouse, is flipped, wants
-//! Ctrl-Tab's key-down (`_wantsKeyDownForEvent:`) and has no touch bar.
-//! It is not an accessibility element: hit tests and the focused element
-//! are winit's view's.
+//! `updateLayer`), and the window's Metal layer composites over its layer
+//! by `zPosition`, wherever AppKit puts that layer among the sublayers of
+//! winit's view's layer ([`TextView::layers_in_order`] checks). It answers
+//! as winit's view does: it accepts first responder and the first mouse,
+//! is flipped, wants Ctrl-Tab's key-down (`_wantsKeyDownForEvent:`) and
+//! has no touch bar. It is not an accessibility element: hit tests and the
+//! focused element are winit's view's.
 //!
 //! **Pointer events** hit this view, which covers winit's, so it forwards
 //! each one to winit's view: the button downs, ups and drags, moves (AppKit
@@ -1258,9 +1258,9 @@ impl TextView {
         }
     }
 
-    /// Whether the window's Metal layer is the last sublayer of winit's
-    /// view's layer, above this view's (module doc). Check it once the
-    /// surface is made.
+    /// Whether the window's Metal layer composites over every other
+    /// sublayer of winit's view's layer, this view's among them (module
+    /// doc). Check it once the surface is made.
     pub fn layers_in_order(&self) -> bool {
         let Some(root) = self.ivars().winit.load().and_then(|winit| winit.layer()) else {
             return false;

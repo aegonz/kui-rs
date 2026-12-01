@@ -1087,7 +1087,8 @@ impl App {
         let numbers = Rc::new(TextNumbers::default());
         let (ime, ime_tx) = ime_slot(ImeSnapshot::NONE);
         // The text view goes over winit's view before the surface adds its
-        // Metal layer, which so stays on top.
+        // Metal layer, which composites over the text view's layer by its
+        // `zPosition`, wherever AppKit later puts that layer.
         let text = TextView::install(
             &window,
             translator.key_notes(),
