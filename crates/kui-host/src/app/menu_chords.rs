@@ -281,16 +281,20 @@ const fn chord_key(unit: u16, mods: ChordMods) -> u32 {
 /// `unit` is a key the same on every layout and input source, that no
 /// localized key equivalent, text service or layout residual lands on in
 /// practice. These are the arrows and AppKit's other function keys (F1 to
-/// F35, Home, End, Page Up and Down, Forward Delete), Delete and Backspace,
-/// Return and the keypad's Enter, Tab and Shift-Tab's backtab, and Escape:
-/// all of the table's fixed class (`Class::Fixed`). Space and the other
-/// control characters are left out: Control-Cmd-Space types NUL and Space,
-/// the chord of Emoji & Symbols, an item AppKit puts in the Edit menu
-/// itself and keys from the system's hot keys.
+/// F35, Home, End, Page Up and Down, Forward Delete; U+F700 to U+F747,
+/// `NSUpArrowFunctionKey` to `NSModeSwitchFunctionKey`), Delete and
+/// Backspace, Return and the keypad's Enter, Tab and Shift-Tab's backtab,
+/// and Escape: all of the table's fixed class (`Class::Fixed`). Space and
+/// the other control characters are left out: Control-Cmd-Space types NUL
+/// and Space, the chord of Emoji & Symbols, an item AppKit puts in the Edit
+/// menu itself and keys from the system's hot keys. So is the rest of
+/// Apple's private-use area past the function keys (U+F748 to U+F8FF):
+/// those are characters a layout types (U+F8FF is the Apple logo), not
+/// keys.
 pub const fn skippable(unit: u16) -> bool {
     matches!(
         unit,
-        0x03 | 0x08 | 0x09 | 0x0D | 0x19 | 0x1B | 0x7F | 0xF700..=0xF8FF
+        0x03 | 0x08 | 0x09 | 0x0D | 0x19 | 0x1B | 0x7F | 0xF700..=0xF747
     )
 }
 
@@ -1368,7 +1372,8 @@ mod tests {
     /// layout), and only the ones the contract names: the arrows and the
     /// other function keys, Delete, Backspace, Return, the keypad's Enter,
     /// Tab, backtab and Escape. No letter, digit, symbol, Space, NUL or
-    /// other control character, and nothing outside ASCII.
+    /// other control character, nothing else outside ASCII, and none of the
+    /// private-use characters past AppKit's function keys.
     #[test]
     fn only_fixed_keys_are_skippable() {
         for unit in 0..=u16::MAX {
@@ -1381,8 +1386,11 @@ mod tests {
         ] {
             assert!(skippable(unit), "{unit:#06x}");
         }
-        for unit in [0xF704, 0xF728, 0xF729, 0xF72B, 0xF72C, 0xF72D, 0xF8FF] {
+        for unit in [0xF704, 0xF728, 0xF729, 0xF72B, 0xF72C, 0xF72D, 0xF747] {
             assert!(skippable(unit), "a function key {unit:#06x}");
+        }
+        for unit in [0xF748, 0xF800, 0xF8FF] {
+            assert!(!skippable(unit), "past AppKit's function keys {unit:#06x}");
         }
         for c in [
             'a', 'j', 'Z', '7', ',', '`', ' ', '\0', '\u{0A}', '\u{1C}', 'é', '∆',
