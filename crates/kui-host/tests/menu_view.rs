@@ -1621,13 +1621,16 @@ mod mac {
     /// The view's own debug lines (its pass line, its search line) are
     /// timed apart (`log_micros`) and left out of `view_micros` and
     /// `dispatch_micros` (c1's bias fix; review-opus n1): with each line
-    /// made to take 2 ms, a passed Cmd-Left and, with the prefilter
-    /// switched off, a searched Cmd-J each log at least 2 ms in
-    /// `log_micros` and less than 2 ms in the other two.
+    /// made to take 20 ms, a passed Cmd-Left and, with the prefilter
+    /// switched off, a searched Cmd-J each log at least 20 ms in
+    /// `log_micros` and less than 20 ms in the other two. 20 ms, not 2:
+    /// the view's own part is 40-200 us headless, so a stall of about
+    /// 2 ms no longer fails the check, only one near 20 ms (council c1
+    /// recheck, review-opus N5).
     fn the_view_s_log_lines_are_left_out_of_its_part(t: &mut Fixture) {
         let Keys { j, k, left, .. } = t.keys;
         let cmd = CGEventFlags::MaskCommand;
-        let slow = Duration::from_millis(2);
+        let slow = Duration::from_millis(20);
         t.focus(ImeMode::Disabled, false);
         WORDS.publish(u64::MAX, 0);
         assert!(t.offer(k), "walked");
@@ -1643,7 +1646,7 @@ mod mac {
         });
         menu_chords::set_mode(Mode::Skip);
         SLOW_LINE.set(None);
-        let slow = u64::try_from(slow.as_micros()).expect("2 ms in us");
+        let slow = u64::try_from(slow.as_micros()).expect("20 ms in us");
         for (what, lines) in [("passed", &passed), ("searched", &searched)] {
             let found: Vec<_> = lines
                 .iter()
