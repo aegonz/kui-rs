@@ -1859,7 +1859,8 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
     /// The hover chain is kept here too, after a frame with no present (a
     /// clean build) and after a flags change that asks for no frame, so a
     /// still pointer does not wait for the next input to leave what moved
-    /// away. It reads plain fields: no atomic and no clock.
+    /// away. It reads plain fields: no clock, and no atomic but the menu
+    /// words' two stores after a step that changed them.
     ///
     /// Covered, the step that ran before (an ingest's apply, an event's
     /// handler) builds no frame: its menu words go out here

@@ -130,7 +130,18 @@ impl ItemTag {
     }
 
     /// The tag the native item carries.
+    ///
+    /// # Panics
+    ///
+    /// In a debug build, for a place past [`CommandIndex::MAX`]'s (a tag
+    /// made by hand; [`Self::of`] never makes one).
     pub const fn tag(self) -> isize {
+        const PLACES: u32 = CommandIndex::MAX as u32;
+        debug_assert!(
+            matches!(self.gated, None | Some(0..PLACES))
+                && matches!(self.checkable, None | Some(0..PLACES)),
+            "an item's place is below 64"
+        );
         const fn place(bit: Option<u32>) -> isize {
             match bit {
                 Some(bit) => bit as isize + 1,
@@ -684,6 +695,20 @@ mod tests {
         ] {
             assert_eq!(ItemTag::from_tag(bad), None, "{bad:#x}");
         }
+    }
+
+    /// A place past the bar's 64 is refused as the tag is made, in a debug
+    /// build (63 is the control, in `a_tag_names_its_item`).
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "an item's place is below 64")]
+    fn a_place_past_64_is_refused() {
+        let _ = ItemTag {
+            id: CommandId(1),
+            gated: None,
+            checkable: Some(64),
+        }
+        .tag();
     }
 
     /// The window's words answer for each item by its places: an item that

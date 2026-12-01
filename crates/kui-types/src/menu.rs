@@ -276,8 +276,9 @@ impl Item {
     }
 
     /// The app may disable it at run time; it starts enabled. A disabled
-    /// item is greyed and runs nothing, and on macOS its typed chord goes
-    /// on to the window as a key-down (a window run showed, 2026-11-28).
+    /// item is greyed and sends nothing, a click on a menu left open across
+    /// the change included, and on macOS its typed chord goes on to the
+    /// window as a key-down (a window run showed, 2026-11-28).
     #[must_use]
     pub const fn gated(mut self) -> Self {
         self.gated = true;

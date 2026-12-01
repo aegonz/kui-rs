@@ -436,9 +436,11 @@ mod mac {
 
     /// The window's words reach AppKit through the view: with Keep's
     /// enabled bit clear, the menu greys Keep and passes its typed Cmd-K by,
-    /// and with its checked bit set, Keep shows a check mark once the menu
-    /// validates it. Remove, not gated, keeps its answer. The words back as
-    /// they started, Keep sends again and shows no mark.
+    /// on its own search and on the key window's offer alike, so the chord
+    /// goes on to the window as a key-down; with its checked bit set, Keep
+    /// shows a check mark once the menu validates it. Remove, not gated,
+    /// keeps its answer. The words back as they started, Keep sends again,
+    /// offered too, and shows no mark.
     fn the_window_s_words_grey_and_check_an_item(t: &mut Fixture) {
         let Keys { delete, k, .. } = t.keys;
         t.focus(ImeMode::Disabled, false);
@@ -446,6 +448,9 @@ mod mac {
         assert_eq!(keep.state(), NSControlStateValueOff, "no mark at first");
         WORDS.publish(!1, 1);
         assert!(!t.cmd(k), "Keep greyed: Cmd-K passed by");
+        assert!(!t.offer(k), "and the offer declines it");
+        assert!(sent().is_empty(), "nothing sent");
+        assert!(took().is_empty(), "a declined press is not told");
         assert!(t.cmd(delete), "Remove on");
         assert_eq!(sent(), [(Command::App(REMOVE), false)]);
         back.update();
@@ -454,6 +459,9 @@ mod mac {
         WORDS.publish(u64::MAX, 0);
         assert!(t.cmd(k), "Keep on again");
         assert_eq!(sent(), [(Command::App(KEEP), false)]);
+        assert!(t.offer(k), "the offer takes it");
+        assert_eq!(sent(), [(Command::App(KEEP), true)]);
+        assert_eq!(took().len(), 1, "the press told");
         back.update();
         assert!(keep.isEnabled());
         assert_eq!(keep.state(), NSControlStateValueOff, "unchecked");

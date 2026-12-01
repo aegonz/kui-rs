@@ -561,8 +561,8 @@ fn action_cx_and_many_blocks_with_middle_split_allocate_nothing() {
     assert_eq!(*lease.state(st).unwrap().fired.get(&lease), 3);
 
     // M10: pin exact `size_of::<Phases>()` (no silent struct growth). The
-    // overflow counter's count and last offender are test-only. PR 5 added
-    // the window's menu words (`Marks`' 32 B) and its bar (`Config`'s 8 B).
+    // overflow counter's count and last offender are test-only. The
+    // window's menu words take 32 B of `Marks`, and its bar 8 B of `Config`.
     #[cfg(not(any(feature = "mutants", feature = "counters")))]
     assert_eq!(
         std::mem::size_of::<Phases>(),

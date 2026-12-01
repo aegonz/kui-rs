@@ -83,6 +83,18 @@ fn a_change_is_taken_once() {
     lease.set_command_enabled(LIVE, true);
     lease.set_command_checked(LIVE, false);
     assert_eq!(phases.take_command_words(), Some(FIRST), "back");
+    phases.lease().set_command_checked(GRID, true);
+    assert_eq!(
+        phases.take_command_words(),
+        Some((u64::MAX, 0b1)),
+        "a check alone"
+    );
+    phases.lease().set_command_enabled(BUY, false);
+    assert_eq!(
+        phases.take_command_words(),
+        Some((u64::MAX & !0b1, 0b1)),
+        "an enable alone"
+    );
 }
 
 /// A `Props` body writes the words as its frame runs, and an ingest's apply
