@@ -23,9 +23,12 @@
 //!   `direct_wake`, which wakes at once.
 //!
 //! The phases, each started once the window has presented `SETTLE_FRAMES`
-//! (5) frames of its own (idle: one per feed tick; busy: the feed's), never
-//! on the window's first builds (w-2's first go landed on the window's
-//! second build, which made no present call):
+//! (5) frames of its own (idle: one per feed tick; busy: the feed's). The
+//! settle frames are harmless, but they are not the fix for w-2's one
+//! unpresented go (and w-3-2's): that was go 0, which wrote the scene's
+//! starting value, 0, so its build changed nothing and made no present
+//! call. The scene now starts at `SCENE_START`, which no go writes. The
+//! phases:
 //! - **idle**: one go every 250 ms, so each is the first frame after a rest;
 //! - **busy**: a feed at 240 Hz keeps frames at the display's rate, with 8
 //!   producer tasks sending flat out on the runtime's 4 workers, and a go
@@ -167,10 +170,16 @@ mod probe {
     const WORKERS: usize = 4;
     /// How long a go has to start before it counts as lost.
     const START_TIMEOUT: Duration = Duration::from_secs(1);
-    /// The frames the window presents before each phase's first go (F-497
-    /// w-2: its first go landed on the window's second build, which made
-    /// no present call).
+    /// The frames the window presents before each phase's first go. They
+    /// are harmless, and they are not the fix for w-2's unpresented go: that
+    /// was go 0 writing the scene's starting value (see [`SCENE_START`]).
     const SETTLE_FRAMES: u64 = 5;
+    /// The scene's starting value. No go writes it (a go writes its seq,
+    /// a `u32`), so every go changes the scene and its frame presents, go 0
+    /// included. w-2 and w-3-2 started the scene at 0, and go 0 wrote 0
+    /// again: `Local::set` marks nothing on an equal value, so go 0's build
+    /// changed nothing and made no present call (F-497 w-3, Amendment G).
+    pub(super) const SCENE_START: u64 = u64::MAX;
     /// The gos an arm registered before w-3 for each phase (the manager's
     /// ruling on the lateness bar: its p1 rests on at least five frames).
     /// A run asked for fewer prints a warning before it starts.
@@ -374,7 +383,9 @@ mod probe {
     }
 
     /// The go's handler, on the UI thread in the frame's build: change the
-    /// scene, then send the go to its consumer.
+    /// scene to the go's seq, then send the go to its consumer. The scene
+    /// starts at [`SCENE_START`], which no seq equals, so every go changes
+    /// it and its frame presents, go 0 included.
     fn on_go(probe: &mut Probe, marks: &mut kui_core::phase::Marks, go: &mut Go) {
         probe.scene.set(marks, u64::from(go.seq));
         let stamps: &Stamps = probe.stamps.get_mut();
@@ -528,11 +539,12 @@ mod probe {
         }
 
         /// Present [`SETTLE_FRAMES`] frames before the idle phase's first go,
-        /// each from a feed tick: w-2's first go landed on the window's
-        /// second build, which made no present call, so the phase starts
-        /// only once the window has presented a few frames of its own (the
-        /// busy phase's come from its feed). A settle frame is any present
-        /// after the tick, not provably the tick's own.
+        /// each from a feed tick, so the phase starts only once the window
+        /// has presented a few frames of its own (the busy phase's come from
+        /// its feed). They change `tick`, not `scene`: they are harmless, but
+        /// they were never the fix for w-2's unpresented go 0 (see
+        /// [`SCENE_START`]). A settle frame is any present after the tick,
+        /// not provably the tick's own.
         fn settle(&mut self) {
             for _ in 0..SETTLE_FRAMES {
                 let frames = self.counts.frames();
@@ -1067,7 +1079,7 @@ mod probe {
             let counts = cx.counts();
             let state_stamps = Arc::clone(&stamps);
             let st = cx.insert_state(|cx| Probe {
-                scene: cx.local(0),
+                scene: cx.local(SCENE_START),
                 tick: cx.local(0),
                 held: Untracked::new(held),
                 direct: Untracked::new(direct.direct_wake()),
@@ -1128,5 +1140,15 @@ mod tests {
         assert!(read::lateness(1_000_000, 1_050_000));
         assert!(read::lateness(900_000, 1_000_000));
         assert!(!read::lateness(899_999, 1_000_000));
+    }
+
+    /// A go writes its seq, a `u32`, into the scene: a start above every
+    /// seq means every go changes the scene, so go 0's frame presents too
+    /// (F-497 w-3, Amendment G).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_scene_starts_where_no_go_writes() {
+        let highest_seq = u64::from(u32::MAX);
+        assert!(super::probe::SCENE_START > highest_seq);
     }
 }
