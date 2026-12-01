@@ -3,7 +3,8 @@
 //! The loop ([`window_loop::WindowLoop`]) and its UI-core seam, the frame
 //! thread, the wake slot, the frame thread's wait for the pacer's present
 //! call ([`pace_wait`]), the drawables after a rest ([`rest_drawables`]),
-//! host calls, the clipboard, the menu bar ([`menu`]), the OS's quit
+//! host calls and the alert sound they ask for (`alert`, macOS, played off
+//! the main thread), the clipboard, the menu bar ([`menu`]), the OS's quit
 //! requests ([`quit`]), the event clock, the input translator
 //! ([`translate`]), the text client's snapshot slot ([`ime_slot`]) and its
 //! answers on the main thread ([`ime_overlay`]), and vsync-source
@@ -11,6 +12,8 @@
 //! With `testing`, the stub core and a driver that steps the loop with no
 //! window (`headless`).
 
+#[cfg(target_os = "macos")]
+pub(crate) mod alert;
 pub mod clipboard;
 #[doc(hidden)]
 pub mod event_clock;

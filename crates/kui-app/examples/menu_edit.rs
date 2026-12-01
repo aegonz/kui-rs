@@ -55,10 +55,13 @@
 //! 4. Cmd-T (text off), then Cmd-Delete: `command App(CommandId(1))`, and
 //!    Remove is on in the Field menu. Cmd-T again.
 //! 5. Cmd-U: a `command App(CommandId(5))` line and a beep, with the
-//!    host's `the system beep returned micros=...` line on stderr. Note
-//!    the first beep's time and a few later ones'; then turn on System
-//!    Settings > Accessibility > Audio > "Flash the screen when an alert
-//!    sound occurs" and press Cmd-U again a few times.
+//!    host's `the system beep returned micros=... handed_off=true` line on
+//!    stderr (the main thread's part, F-565: under 10 us) and the alert
+//!    thread's `the alert sound's call returned micros=...` line (the play
+//!    itself, off the main thread). Note the first beep's times and a few
+//!    later ones'; then turn on System Settings > Accessibility > Audio >
+//!    "Flash the screen when an alert sound occurs" and press Cmd-U again a
+//!    few times: the screen flashes with each beep.
 //! 6. Cmd-P (password on), then Cmd-C and Cmd-X: a beep each, once for a
 //!    held chord, and no `command` line; Cmd-V prints `command Paste` with
 //!    the pasteboard's text. Cmd-P again.
@@ -389,8 +392,9 @@ impl Body for Field {
     }
 }
 
-/// The host's warnings and errors, and the debug lines of its beep and
-/// its text view (each search of the menu), on stderr.
+/// The host's warnings and errors, and the debug lines of its beep (the
+/// main thread's part and the alert thread's play) and its text view (each
+/// search of the menu), on stderr.
 struct Stderr;
 
 /// An event's fields as ` message key=value`.
@@ -414,6 +418,7 @@ impl tracing::Subscriber for Stderr {
         !metadata.is_span()
             && (*metadata.level() <= tracing::Level::WARN
                 || metadata.target().ends_with("host_calls")
+                || metadata.target().ends_with("::alert")
                 || metadata.target().ends_with("text_view"))
     }
 
