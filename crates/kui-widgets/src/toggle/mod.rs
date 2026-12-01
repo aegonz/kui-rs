@@ -307,11 +307,17 @@ impl<C> ToggleBody<C> {
         }
 
         if let Some(ref label) = toggle.label {
-            if ink_fade && let Some(fade) = fade_row {
-                // F-579: a hover's or a release's ink cross-fade. The label in
-                // `under` stays at full opacity under the one in `over`, which
-                // rides `row(1)`, so the label never thins or jumps.
-                let (under, over) = self.motion.ink_pair();
+            // F-579: a hover's or a release's ink cross-fade. The label in
+            // `under` stays at full opacity under the one in `over`, which
+            // rides `row(1)`, so the label never thins or jumps. A live ink
+            // the cross-fade does not head for (a rebind or a feel switch
+            // mid-ease) draws alone, at once.
+            let pair = if ink_fade {
+                self.motion.ink_pair_for(ink)
+            } else {
+                None
+            };
+            if let (Some((under, over)), Some(fade)) = (pair, fade_row) {
                 if under != Token::Clear && under != over {
                     if let Some(row) = chassis_row {
                         cx.group(row, |cx| {
@@ -327,7 +333,11 @@ impl<C> ToggleBody<C> {
                     });
                 }
             } else if ink != Token::Clear {
-                let label_row = if ink_fade { fade_row } else { chassis_row };
+                let label_row = if pair.is_some() {
+                    fade_row
+                } else {
+                    chassis_row
+                };
                 if let Some(row) = label_row {
                     cx.group(row, |cx| {
                         paint_toggle_label(cx, look, recipe, center_y, ink, label);
