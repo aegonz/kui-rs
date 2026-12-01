@@ -462,6 +462,21 @@ static REBIND_NEW_IDLE_FEEL: Feel = TINT_FEEL.derive("rebind-new-idle-probe").wi
 );
 const _: () = assert!(REBIND_NEW_IDLE_FEEL.fits());
 
+/// A tinted key whose hover draws no label (`Clear` ink).
+static HOVER_CLEAR_KEY: Recipe = Recipe {
+    states: {
+        let mut states = TINT_KEY.states;
+        states[State::Hover as usize].ink = Token::Clear;
+        states
+    },
+    ..TINT_KEY
+};
+
+static HOVER_CLEAR_FEEL: Feel = TINT_FEEL
+    .derive("hover-clear-probe")
+    .part(Part::Key, &HOVER_CLEAR_KEY);
+const _: () = assert!(HOVER_CLEAR_FEEL.fits());
+
 /// Soft Rubber's two-ink key: hover and pressed share one ink, idle has
 /// another; the release eases the scale over 300 ms, longer than the ink.
 static TWO_INK_KEY: Recipe = Recipe {
@@ -2311,6 +2326,13 @@ fn a_change_after_a_rebind_mid_ease_starts_from_the_live_ink() {
         );
         sample_frame(&mut phases, &mut delta, &mut mirror, t2 + ms(300));
         assert_eq!(phases.active_animations(), 0);
+        let rest = segment_glyphs_of(&delta, btn);
+        assert!(!rest.is_empty(), "settle: the key repaints at rest");
+        assert!(
+            rest.iter()
+                .all(|g| g.row() != btn_row1 && g.color() == idle_in[0].color()),
+            "out: the ink that faded in is the primary idle ink"
+        );
     }
 }
 
@@ -2361,6 +2383,56 @@ fn a_third_ink_before_the_cross_fades_first_frame_starts_from_its_under_ink() {
     assert!(idle_in.iter().all(|g| g.color() != pressed_ink));
     sample_frame(&mut phases, &mut delta, &mut mirror, t1 + ms(300));
     assert_eq!(phases.active_animations(), 0);
+    let rest = segment_glyphs_of(&delta, btn);
+    assert!(!rest.is_empty(), "settle: the key repaints at rest");
+    assert!(
+        rest.iter()
+            .all(|g| g.row() != btn_row1 && g.color() == idle_in[0].color()),
+        "flick off: the ink that faded in is the idle ink"
+    );
+}
+
+/// F-579 (final check): an eased change to a `Clear` ink (no label) flips:
+/// the label goes in the change's own frame, never lingering at full
+/// opacity for the ease and then dropping. The change back from `Clear`
+/// flips too.
+#[test]
+fn an_ink_change_to_or_from_clear_flips() {
+    let t0 = Instant::now();
+    let (mut phases, mut mirror, _st, btn, _tog) = mount_fade_screen_in(t0, &HOVER_CLEAR_FEEL);
+    let mut delta = FrameDelta::with_capacity(DELTA);
+    let mut pending = Pending::new();
+    let btn_row1 = row1_index(&phases, btn);
+    let btn_c = center_of(&phases, btn);
+    let away = Point::new(220.0, 140.0);
+    let ms = Duration::from_millis;
+
+    send_and_sample(
+        &mut phases,
+        &mut pending,
+        &mut delta,
+        &mut mirror,
+        &[move_to(btn_c, t0)],
+        t0,
+    );
+    assert!(
+        segment_glyphs_of(&delta, btn).is_empty(),
+        "hover: no label at once"
+    );
+    assert_eq!(phases.active_animations(), 0, "hover: no ink track");
+    let t1 = t0 + ms(40);
+    send_and_sample(
+        &mut phases,
+        &mut pending,
+        &mut delta,
+        &mut mirror,
+        &[move_to(away, t1)],
+        t1,
+    );
+    let back = segment_glyphs_of(&delta, btn);
+    assert!(!back.is_empty(), "out: the label at once");
+    assert!(back.iter().all(|g| g.row() != btn_row1), "out: off row(1)");
+    assert_eq!(phases.active_animations(), 0, "out: no ink track");
 }
 
 fn enter_down(t: Instant) -> Input {

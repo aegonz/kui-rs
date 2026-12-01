@@ -1116,8 +1116,9 @@ impl TransitionCx<'_, '_> {
     /// `under` ink. Any other change while a cross-fade runs (a third ink,
     /// or a track shared with a layer or ring fade) starts a fresh one from
     /// the running pair's ink that shows most, so the label steps by at most
-    /// half the old blend; where that ink is `to` already, it flips. With no
-    /// ease allowed (motion off, muted, an instant `Motion::Ink`), it flips.
+    /// half the old blend; where that ink is `to` already, it flips. A change
+    /// from or to `Clear` flips. With no ease allowed (motion off, muted, an
+    /// instant `Motion::Ink`), it flips.
     fn apply_ink(&mut self, motion: &mut ChassisMotion, recipe: &Recipe, from: Token, to: Token) {
         let ink_tr = recipe.motion[Motion::Ink as usize];
         if self.motion_allowed && ink_tr.ms > 0 && matches!(ink_tr.sweep, Sweep::Ink) {
@@ -1145,7 +1146,10 @@ impl TransitionCx<'_, '_> {
                 }
             }
             let under = if live { motion.nearer_ink() } else { from };
-            if under == to || under == Token::Clear {
+            // Nothing to cross-fade from or to (a `Clear` ink draws no
+            // label): the change flips, so a label never lingers at full
+            // opacity for the ease and then drops.
+            if under == to || under == Token::Clear || to == Token::Clear {
                 self.flip_ink(motion);
                 return;
             }
