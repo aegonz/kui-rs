@@ -1864,7 +1864,7 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
     ///
     /// Covered, the step that ran before (an ingest's apply, an event's
     /// handler) builds no frame: its menu words go out here
-    /// ([`Self::publish_commands`]). Uncovered, the hover's re-test sends
+    /// (`publish_commands`). Uncovered, the hover's re-test sends
     /// them.
     fn next_wake(&mut self, now: Instant) -> ControlFlow {
         if self.occluded {

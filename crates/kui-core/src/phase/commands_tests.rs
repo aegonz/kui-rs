@@ -75,7 +75,7 @@ fn a_change_is_taken_once() {
     lease.set_command_checked(LIVE, true);
     assert_eq!(
         phases.take_command_words(),
-        Some((u64::MAX & !0b10, 0b10)),
+        Some((!0b10, 0b10)),
         "Live's bits, the second of each"
     );
     assert_eq!(phases.take_command_words(), None, "taken");
@@ -92,7 +92,7 @@ fn a_change_is_taken_once() {
     phases.lease().set_command_enabled(BUY, false);
     assert_eq!(
         phases.take_command_words(),
-        Some((u64::MAX & !0b1, 0b1)),
+        Some((!0b1, 0b1)),
         "an enable alone"
     );
 }
@@ -113,7 +113,7 @@ fn props_and_an_ingest_write_the_words() {
     frame(&mut phases);
     assert_eq!(
         phases.take_command_words(),
-        Some((u64::MAX & !0b1, 0b1)),
+        Some((!0b1, 0b1)),
         "the first frame's Props"
     );
     let mut lease = phases.lease();
@@ -137,7 +137,7 @@ fn props_and_an_ingest_write_the_words() {
     assert_eq!(phases.ingest(), 1, "a covered window's ingest");
     assert_eq!(
         phases.take_command_words(),
-        Some((u64::MAX & !0b10, 0b1)),
+        Some((!0b10, 0b1)),
         "Live disabled and unchecked by the apply, with no frame"
     );
     tx.push(true).expect("room");

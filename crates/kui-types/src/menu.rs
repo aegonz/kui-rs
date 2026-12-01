@@ -433,10 +433,12 @@ pub const STANDARD_BAR: &[Menu] = &[Menu::app(&[]), Menu::Edit, Menu::Window];
 const PRIMARY: Modifiers = Modifiers::PRIMARY;
 
 /// Chords this platform keeps whatever the bar holds, which [`check_bar`]
-/// refuses ([`MenuRule::Reserved`]): its default shortcuts that hold the
-/// primary modifier, not every shortcut a user can set. The list is the
-/// build target's. This is macOS's; a target with no list yet keeps none,
-/// and each host adds its own as it lands.
+/// refuses ([`MenuRule::Reserved`]).
+///
+/// They are its default shortcuts that hold the primary modifier, not every
+/// shortcut a user can set. The list is the build target's: this is
+/// macOS's, a target with no list yet keeps none, and each host adds its
+/// own as it lands.
 ///
 /// On macOS the view and AppKit keep Cmd-period (cancel), Control-Cmd-F (full
 /// screen) and Control-Cmd-Space (the character viewer). The system's hot

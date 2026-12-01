@@ -99,9 +99,11 @@ impl MenuBar {
 }
 
 /// An app's item as its native item's tag names it: the command it sends,
-/// and its places among the bar's gated and checkable items, the bits the
-/// window keeps for it ([`CommandWords`]). The bar puts them in the tag
-/// as it builds the item, so the view reads an item's bits with no lookup.
+/// and its places among the bar's gated and checkable items.
+///
+/// The places are the bits the window keeps for it ([`CommandWords`]). The
+/// bar puts them in the tag as it builds the item, so the view reads an
+/// item's bits with no lookup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ItemTag {
     /// The command the item sends.
@@ -155,24 +157,22 @@ impl ItemTag {
 
     /// The app's item `tag` names, if it names one.
     pub const fn from_tag(tag: isize) -> Option<Self> {
-        const fn place(field: isize) -> Option<Option<u32>> {
+        // A field holds 0 for no place, or the place plus one, at most
+        // `MAX`, 64: the place fits.
+        const FIELD_MAX: isize = CommandIndex::MAX as isize;
+        const fn place(field: isize) -> Option<u32> {
             match field {
-                0 => Some(None),
-                // At most `MAX`, 64: the place fits.
-                1..=64 => Some(Some(field as u32 - 1)),
+                1..=FIELD_MAX => Some(field as u32 - 1),
                 _ => None,
             }
         }
-        if tag >> (ID_BITS + 2 * PLACE_BITS) != 0 {
+        let gated = tag >> ID_BITS & PLACE_MASK;
+        let checkable = tag >> (ID_BITS + PLACE_BITS) & PLACE_MASK;
+        if tag >> (ID_BITS + 2 * PLACE_BITS) != 0 || gated > FIELD_MAX || checkable > FIELD_MAX {
             return None;
         }
+        let (gated, checkable) = (place(gated), place(checkable));
         let id = tag & ((1 << ID_BITS) - 1);
-        let (Some(gated), Some(checkable)) = (
-            place(tag >> ID_BITS & PLACE_MASK),
-            place(tag >> (ID_BITS + PLACE_BITS) & PLACE_MASK),
-        ) else {
-            return None;
-        };
         match id {
             1..=0x1_0000 => Some(Self {
                 id: CommandId((id - 1) as u16),
@@ -194,11 +194,12 @@ pub fn shown_title(item: &Item) -> Cow<'static, str> {
     }
 }
 
-/// A window's enabled and checked words for the app's items, which the
-/// window publishes when they change (kui-core's
-/// `Phases::take_command_words`) and its text view reads as AppKit
-/// validates an item: one load of each word the item needs, never a lock
-/// or a wait. Bit `i` of the enabled word is the bar's gated item `i`,
+/// A window's enabled and checked words for the app's items: one load of
+/// each word an item needs, never a lock or a wait.
+///
+/// The window publishes them when they change (kui-core's
+/// `Phases::take_command_words`) and its text view reads them as AppKit
+/// validates an item. Bit `i` of the enabled word is the bar's gated item `i`,
 /// bit `i` of the checked word its checkable item `i` ([`ItemTag`]). A
 /// window has its own (in its [`super::host_calls::HostCallCell`]), and
 /// the menu shows the key window's.
