@@ -72,9 +72,14 @@
 //! 8. Hold Cmd-Left for 2 s: a `key down Named(ArrowLeft)` line per press
 //!    and repeat, with its text command, and on stderr one `the menu
 //!    prefilter passed a chord by micros=... why=Unheld` line for each and
-//!    no search of the menu (no item holds the chord, F-564). Note the
-//!    usual micros: the bar is under 20. Cmd-Delete passes by too, with
-//!    `why=Disabled` (Remove is greyed while the field has the focus).
+//!    no search of the menu (no item holds the chord, F-564), then one `a
+//!    chord the view declined reached keyDown: dispatch_micros=...` line:
+//!    the key-down's whole dispatch, AppKit's own search of the menu after
+//!    the view included (`after_view_micros`). Note the usual
+//!    `dispatch_micros`, and again with `KUI_MENU_PREFILTER=off` set (the
+//!    view then searches, `how=Searched`): the prefilter's saving is the
+//!    difference. Cmd-Delete passes by too, with `why=Disabled` (Remove is
+//!    greyed while the field has the focus).
 //! 9. Globe-F (Fn-F) enters full screen (Ctrl-Cmd-F on macOS versions
 //!    before it; the bar keeps that chord reserved); the Window menu's item
 //!    then reads "Exit Full Screen". Cmd-M there beeps, once even when

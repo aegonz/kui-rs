@@ -231,9 +231,13 @@
 //!   headless, no allocation), and a search of the menu only for a chord
 //!   its items could take, its time logged at debug level (a chord the
 //!   view passes by, or one the menu declines, AppKit searches again after
-//!   the view); when the menu takes it, one clock read and one channel
-//!   send (the press it took); a new main menu is walked after its first
-//!   search (about 90 us headless);
+//!   the view, and pays that search's cost; with debug events on, the
+//!   chord's whole dispatch, to its `keyDown:`, is logged there); when the
+//!   menu takes it, one clock read and one channel send (the press it
+//!   took); a new main menu is walked after its first search (about 90 us
+//!   headless);
+//! - per key-down in `keyDown:`: one `Cell` take (the declined chord's
+//!   stamp, `None` with debug events off);
 //! - per menu action: the snapshot check, one clock read and one channel
 //!   send, and no read of the current event inside an offer (the offered
 //!   key-down is kept), one outside it; a refusal asks for the alert
@@ -608,6 +612,10 @@ pub struct TextViewIvars {
     /// The menu search running now, with its stamps, while debug events
     /// are on ([`search_menu`]); `None` otherwise.
     search: Cell<Option<SearchProbe>>,
+    /// The last Command key-down the view declined in
+    /// `performKeyEquivalent:`, stamped while debug events are on, until
+    /// it reaches `keyDown:` ([`TextView::reached`]); `None` otherwise.
+    declined: Cell<Option<Declined>>,
 }
 
 const _: () = assert!(
@@ -750,6 +758,7 @@ define_class!(
 
         #[unsafe(method(keyDown:))]
         fn key_down(&self, event: &NSEvent) {
+            self.reached(event);
             self.route_key_down(
                 event.keyCode(),
                 event.isARepeat(),
@@ -904,11 +913,9 @@ define_class!(
         /// NSView's does.
         #[unsafe(method(performKeyEquivalent:))]
         fn perform_key_equivalent(&self, event: &NSEvent) -> bool {
-            let taken = chord(event)
-                && self.offer_chord(
-                    event,
-                    self.window().is_some_and(|window| window.isKeyWindow()),
-                );
+            let taken = self.key_equivalent(event, || {
+                self.window().is_some_and(|window| window.isKeyWindow())
+            });
             // SAFETY: NSView's method, with its signature.
             taken || unsafe { msg_send![super(self), performKeyEquivalent: event] }
         }
@@ -1258,6 +1265,7 @@ impl TextView {
             handling: Cell::new(false),
             syncing: Cell::new(false),
             search: Cell::new(None),
+            declined: Cell::new(None),
         });
         // SAFETY: NSView's initializer on a fresh allocation.
         let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: winit.bounds()] };
@@ -1333,26 +1341,111 @@ impl TextView {
         crate::graphics::metal_layer::window_layer_on_top(&root)
     }
 
+    /// `performKeyEquivalent:`'s own part: a key-down with Command is
+    /// offered to the main menu ([`Self::offer_chord`]), `window_key`
+    /// saying whether the view's window is key; whether the menu took it.
+    ///
+    /// With debug events on, a chord the view declines is stamped from
+    /// here (the method's entry) to its return, and kept until the same
+    /// key-down reaches `keyDown:` ([`Self::reached`]), which logs its whole
+    /// dispatch: the view's part and AppKit's after it (its own search of
+    /// the menu among it). A second call for the same key-down keeps the
+    /// first's entry and counts the calls.
+    fn key_equivalent(&self, event: &NSEvent, window_key: impl FnOnce() -> bool) -> bool {
+        if !chord(event) {
+            return false;
+        }
+        let entry = tracing::enabled!(tracing::Level::DEBUG).then(uptime);
+        let how = Cell::new(How::Unoffered);
+        let taken = self.offer_chord(event, window_key(), entry, &how);
+        if let Some(entry) = entry {
+            let key = DeclinedKey::of(event);
+            let earlier = self
+                .ivars()
+                .declined
+                .get()
+                .filter(|declined| declined.key == key);
+            self.ivars().declined.set((!taken).then(|| Declined {
+                key,
+                entry: earlier.map_or(entry, |earlier| earlier.entry.min(entry)),
+                left: uptime(),
+                how: how.get(),
+                offers: earlier.map_or(1, |earlier| earlier.offers.saturating_add(1)),
+            }));
+        }
+        taken
+    }
+
+    /// Log, with debug events on, the whole dispatch of a chord the view
+    /// declined ([`Self::key_equivalent`]) as `event`, the same key-down,
+    /// reaches `keyDown:`: from `performKeyEquivalent:`'s entry to here
+    /// (`dispatch_micros`), the view's part (`view_micros`) and AppKit's
+    /// after it (`after_view_micros`: its own search of the menu, the
+    /// window's dispatch), how the view declined it (`how`: passed by for
+    /// its reason, searched, or not offered), the chord's characters,
+    /// whether it repeats and the view's calls for it (`offers`). A chord
+    /// AppKit's own search took never reaches `keyDown:`: no line. With
+    /// debug events off, one `Cell` take.
+    fn reached(&self, event: &NSEvent) {
+        let Some(declined) = self.ivars().declined.take() else {
+            return;
+        };
+        let now = uptime();
+        if declined.key != DeclinedKey::of(event) {
+            return;
+        }
+        let chars = event
+            .charactersIgnoringModifiers()
+            .map(|chars| chars.to_string())
+            .unwrap_or_default();
+        tracing::debug!(
+            dispatch_micros = micros(declined.entry, now),
+            view_micros = micros(declined.entry, declined.left),
+            after_view_micros = micros(declined.left, now),
+            how = tracing::field::debug(declined.how),
+            chars = chars.as_str(),
+            repeat = event.isARepeat(),
+            offers = declined.offers,
+            "a chord the view declined reached keyDown:"
+        );
+    }
+
     /// Offer the Command key-down `event` to the main menu
     /// ([`MenuView::offer`]), `window_key` whether the view's window is
-    /// key; whether the menu took it.
+    /// key; whether the menu took it. `how` is told what the view did when
+    /// it offered: passed the chord by, or searched the menu.
     ///
     /// The menu is searched only for a chord its live items could take
-    /// ([`menu_chords::gate`], F-564): one no item holds, or held only by
-    /// one of the app's items the view validates off (route item 9), is
-    /// passed by with no search, and AppKit's own search after the view
-    /// still sees it. A new main menu is searched, then walked
+    /// ([`menu_chords::gate`], F-564; unless the prefilter is off,
+    /// [`menu_chords::prefilter`]): one no item holds, or held only by one
+    /// of the app's items the view validates off (route item 9), is passed
+    /// by with no search, and AppKit's own search after the view still
+    /// sees it. A new main menu is searched, then walked
     /// ([`menu_chords::walked`]). With debug events on, a passed-by chord
-    /// logs one line with the view's time for it, from here.
-    fn offer_chord(&self, event: &NSEvent, window_key: bool) -> bool {
-        let start = tracing::enabled!(tracing::Level::DEBUG).then(uptime);
+    /// logs one line with the view's time for it, from `start`
+    /// (`performKeyEquivalent:`'s entry).
+    fn offer_chord(
+        &self,
+        event: &NSEvent,
+        window_key: bool,
+        start: Option<f64>,
+        how: &Cell<How>,
+    ) -> bool {
         self.offer(event.keyCode(), key_down(event), true, window_key, || {
             let app = NSApplication::sharedApplication(MainThreadMarker::from(self));
             let Some(menu) = app.mainMenu() else {
                 return false;
             };
-            let gate = menu_chords::gate(&menu, event, |tag, text_chord| {
-                self.validate(MenuAction::App, Some(tag), text_chord, false)
+            let gate = if menu_chords::prefilter() {
+                menu_chords::gate(&menu, event, |tag, text_chord| {
+                    self.validate(MenuAction::App, Some(tag), text_chord, false)
+                })
+            } else {
+                Gate::Search
+            };
+            how.set(match gate {
+                Gate::Pass(why) => How::Passed(why),
+                Gate::Search | Gate::Prime => How::Searched,
             });
             match gate {
                 Gate::Pass(why) => {
@@ -1441,7 +1534,7 @@ impl TextView {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn offer_as_key(&self, event: &NSEvent) -> bool {
-        chord(event) && self.offer_chord(event, true)
+        self.key_equivalent(event, || true)
     }
 
     /// One of the window's actions, from `sender`: passed on to the window
@@ -2347,6 +2440,54 @@ fn chord(event: &NSEvent) -> bool {
             .contains(NSEventModifierFlags::Command)
 }
 
+/// A Command key-down the view declined, stamped for its whole dispatch's
+/// debug line ([`TextView::reached`]), in seconds on the key-down's own
+/// clock.
+#[derive(Clone, Copy, Debug)]
+struct Declined {
+    /// The key-down.
+    key: DeclinedKey,
+    /// `performKeyEquivalent:`'s entry (the first, when AppKit called it
+    /// more than once for the key-down).
+    entry: f64,
+    /// The view's return to AppKit (the last).
+    left: f64,
+    /// How the view declined it.
+    how: How,
+    /// The view's `performKeyEquivalent:` calls for it.
+    offers: u8,
+}
+
+/// A key-down as `performKeyEquivalent:` and `keyDown:` both see it: its
+/// key code, whether it repeats, and its OS time's bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DeclinedKey {
+    code: u16,
+    repeat: bool,
+    time: u64,
+}
+
+impl DeclinedKey {
+    fn of(event: &NSEvent) -> Self {
+        Self {
+            code: event.keyCode(),
+            repeat: event.isARepeat(),
+            time: event.timestamp().to_bits(),
+        }
+    }
+}
+
+/// How the view declined a chord ([`Declined`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum How {
+    /// Passed by with no search ([`menu_chords::gate`]).
+    Passed(Pass),
+    /// Searched; the menu declined it.
+    Searched,
+    /// Not offered (not the key window, or inside an offer).
+    Unoffered,
+}
+
 /// A menu search running, for its debug line ([`search_menu`]): the first
 /// of the view's actions it ran, stamped, and the view's validations of
 /// its items.
@@ -2502,21 +2643,24 @@ thread_local! {
 
 /// Log, with debug events on, a chord `event` the view passed by with no
 /// search for `why` ([`menu_chords::gate`]): the view's time for it from
-/// `start` (its offer's start; `None` with debug events off), the chord's
-/// characters and whether it repeats.
+/// `start` (`performKeyEquivalent:`'s entry; `None` with debug events
+/// off), the chord's characters with no modifiers but Shift (`chars`) and
+/// as its modifiers type them (`typed`), and whether it repeats.
 fn passed_by(event: &NSEvent, why: Pass, start: Option<f64>) {
     let Some(start) = start else {
         return;
     };
     let micros = micros(start, uptime());
-    let chars = event
-        .charactersIgnoringModifiers()
-        .map(|chars| chars.to_string())
-        .unwrap_or_default();
+    let text = |chars: Option<Retained<NSString>>| {
+        chars.map(|chars| chars.to_string()).unwrap_or_default()
+    };
+    let chars = text(event.charactersIgnoringModifiers());
+    let typed = text(event.characters());
     tracing::debug!(
         micros,
         why = tracing::field::debug(why),
         chars = chars.as_str(),
+        typed = typed.as_str(),
         repeat = event.isARepeat(),
         "the menu prefilter passed a chord by"
     );
