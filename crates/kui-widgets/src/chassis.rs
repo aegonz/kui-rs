@@ -241,9 +241,13 @@ pub(crate) struct ChassisMotion {
     /// `ink_over` rides `row(1)`, whose opacity is `CH_FADE`. An ease runs
     /// `CH_FADE` to 1.0; a reversal mid-ease turns it back to 0.0 and keeps
     /// both inks, so the label never jumps and never fades from transparent.
+    /// `ink_to` is the ink the track heads for (`ink_over` at 1.0,
+    /// `ink_under` at 0.0); Paint draws the pair only while the live ink is
+    /// that one, else the live ink alone (a rebind or a feel switch mid-ease).
     /// Read only while `ink_fade` is set.
     ink_under: Token,
     ink_over: Token,
+    ink_to: Token,
     /// A `Cell` only so `Measure` can set [`FLAG_LOOK_CHANGED`]
     /// ([`Self::note_look`]); every other access holds `&mut self`.
     ambient_flags: Cell<u8>,
@@ -279,6 +283,7 @@ impl ChassisMotion {
             ink_fade: false,
             ink_under: Token::Clear,
             ink_over: Token::Clear,
+            ink_to: Token::Clear,
             ambient_flags: Cell::new(FLAG_UNINITIALIZED),
             feel_source: FeelSource::Bare,
             last_affine: IDENTITY_AFFINE,
@@ -457,12 +462,25 @@ impl ChassisMotion {
         self.ink_fade
     }
 
-    /// The running ink cross-fade's `(under, over)` inks (F-579): a control
-    /// draws its label in `under` off `row(1)` and in `over` on `row(1)`.
-    /// Meaningful only while [`Self::ink_fade`] is set.
+    /// The running ink cross-fade's `(under, over)` inks when the control's
+    /// live ink is the one it heads for (F-579): the control draws its label
+    /// in `under` off `row(1)` and in `over` on `row(1)`. `None` when no ink
+    /// cross-fade runs, or when the live ink left the pair (a rebind or a
+    /// feel switch mid-ease): the control then draws the live ink alone.
     #[inline]
-    pub(crate) const fn ink_pair(&self) -> (Token, Token) {
-        (self.ink_under, self.ink_over)
+    pub(crate) fn ink_pair_for(&self, ink: Token) -> Option<(Token, Token)> {
+        (self.ink_fade && ink == self.ink_to).then_some((self.ink_under, self.ink_over))
+    }
+
+    /// The ink of a running cross-fade that shows most now: `ink_over` from
+    /// half way (`last_opacity` is `row(1)`'s last written opacity).
+    #[inline]
+    fn nearer_ink(&self) -> Token {
+        if self.last_opacity >= 0.5 {
+            self.ink_over
+        } else {
+            self.ink_under
+        }
     }
 
     /// Write the chassis affine row (`row(0)`) and fade/ink opacity row (`row(1)`)
@@ -479,6 +497,7 @@ impl ChassisMotion {
         // Read once: `cx` goes to calls between the three tests below.
         let force = cx.full() || !self.initialized();
         let was_active = self.is_active();
+        let had_fade = self.has_fade();
         self.row0 = Some(row0);
         let parent = cx.origin_row().and_then(|p| RowIndex::new(p.index()).ok());
         let muted_or_off = !fidelity::MOTION
@@ -565,8 +584,11 @@ impl ChassisMotion {
 
         // Transitioning active -> resting requests one same-frame Paint so
         // records return from `row(0)`/`row(1)` onto ungrouped `origin_row`
-        // (`P1`, restoring byte-for-byte `incremental == fresh` parity).
-        if was_active && !self.is_active() {
+        // (`P1`, restoring byte-for-byte `incremental == fresh` parity). A
+        // fade that settles while the release scale still eases repaints
+        // too: an ink cross-fade turned back to 0.0 must take its label off
+        // `row(1)`, now opaque, in this frame (F-579).
+        if (was_active && !self.is_active()) || (had_fade && !self.has_fade()) {
             cx.request_paint();
         }
     }
@@ -766,6 +788,7 @@ pub(crate) fn react_with(
         dirty_paint: out.changed,
         dirty_props: false,
         started_fade_this_event: false,
+        ink_dropped: false,
     };
 
     if (out.changed || out.cues.contains(Cue::FocusIn) || matches!(event, Event::FocusLost))
@@ -941,6 +964,9 @@ struct TransitionCx<'a, 'cx> {
     dirty_paint: bool,
     dirty_props: bool,
     started_fade_this_event: bool,
+    /// A layer fade of this event cancelled a running ink cross-fade
+    /// (F-579): an ink ease later in the event starts from its nearer ink.
+    ink_dropped: bool,
 }
 
 impl TransitionCx<'_, '_> {
@@ -1024,6 +1050,7 @@ impl TransitionCx<'_, '_> {
         match tr.sweep {
             Sweep::Fade(mask) if mask != 0 => {
                 if !self.started_fade_this_event && (motion.ring_fade || motion.ink_fade) {
+                    self.ink_dropped |= motion.ink_fade;
                     motion.ring_fade = false;
                     motion.ink_fade = false;
                     self.cx.lease().cancel_animation(self.node, CH_FADE);
@@ -1034,19 +1061,10 @@ impl TransitionCx<'_, '_> {
                 self.dirty_paint = true;
                 self.dirty_props = true;
             }
-            Sweep::Ink => {
-                if !self.started_fade_this_event && (motion.fade_mask != 0 || motion.ring_fade) {
-                    motion.fade_mask = 0;
-                    motion.ring_fade = false;
-                    self.cx.lease().cancel_animation(self.node, CH_FADE);
-                }
-                motion.ink_fade = true;
-                self.started_fade_this_event = true;
-                self.start_track(CH_FADE, 0.0, 1.0, tr);
-                self.dirty_paint = true;
-                self.dirty_props = true;
-            }
-            Sweep::Flip | Sweep::Fade(_) | Sweep::Scale => {}
+            // The label's ink has one owner, `react_ink` with `Motion::Ink`
+            // (F-579): a hover's or a select's `Sweep::Ink` eases nothing
+            // here, so it never arms an ink fade without its two inks.
+            Sweep::Ink | Sweep::Flip | Sweep::Fade(_) | Sweep::Scale => {}
         }
     }
 
@@ -1085,8 +1103,11 @@ impl TransitionCx<'_, '_> {
     /// A change back to either ink of a cross-fade still running and alone
     /// on `CH_FADE` (a pointer crossing a key inside the ease) retargets its
     /// track, C0, toward that ink: 1.0 for its `over` ink, 0.0 for its
-    /// `under` ink. A change to a third ink starts a fresh cross-fade from
-    /// `from`.
+    /// `under` ink. Any other change while a cross-fade runs (a third ink,
+    /// or a track shared with a layer or ring fade) starts a fresh one from
+    /// the running pair's ink that shows most, so the label steps by at most
+    /// half the old blend; where that ink is `to` already, it flips. With no
+    /// ease allowed (motion off, muted, an instant `Motion::Ink`), it flips.
     fn apply_ink(&mut self, motion: &mut ChassisMotion, recipe: &Recipe, from: Token, to: Token) {
         let ink_tr = recipe.motion[Motion::Ink as usize];
         if self.motion_allowed && ink_tr.ms > 0 && matches!(ink_tr.sweep, Sweep::Ink) {
@@ -1100,11 +1121,24 @@ impl TransitionCx<'_, '_> {
                     None
                 };
                 if let Some(target) = back {
+                    motion.ink_to = to;
                     self.started_fade_this_event = true;
                     self.start_track(CH_FADE, 1.0, target, ink_tr);
+                    self.dirty_paint = true;
                     self.dirty_props = true;
                     return;
                 }
+            }
+            let under = if motion.ink_fade || self.ink_dropped {
+                motion.nearer_ink()
+            } else {
+                from
+            };
+            if under == to || under == Token::Clear {
+                self.flip_ink(motion);
+                return;
+            }
+            if motion.ink_fade && alone {
                 self.cx.lease().cancel_animation(self.node, CH_FADE);
             }
             if !self.started_fade_this_event && (motion.fade_mask != 0 || motion.ring_fade) {
@@ -1113,25 +1147,29 @@ impl TransitionCx<'_, '_> {
                 self.cx.lease().cancel_animation(self.node, CH_FADE);
             }
             motion.ink_fade = true;
-            motion.ink_under = from;
+            motion.ink_under = under;
             motion.ink_over = to;
+            motion.ink_to = to;
             self.started_fade_this_event = true;
             self.start_track(CH_FADE, 0.0, 1.0, ink_tr);
             self.dirty_paint = true;
             self.dirty_props = true;
+        } else {
+            self.flip_ink(motion);
         }
     }
 
     /// An ink change caused by a press-in or a select lands in its own frame
     /// (F-579). An ink ease still running is dropped, so the label leaves
     /// `row(1)` and shows the new ink at full opacity. A layer or ring fade
-    /// sharing `CH_FADE` keeps its track.
+    /// sharing `CH_FADE` keeps its track; with neither, the track is the ink
+    /// ease's alone and goes with it.
     fn flip_ink(&mut self, motion: &mut ChassisMotion) {
         if !motion.ink_fade {
             return;
         }
         motion.ink_fade = false;
-        if !self.started_fade_this_event && motion.fade_mask == 0 && !motion.ring_fade {
+        if motion.fade_mask == 0 && !motion.ring_fade {
             self.cx.lease().cancel_animation(self.node, CH_FADE);
         }
         if motion.last_opacity != 1.0 {

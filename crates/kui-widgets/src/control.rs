@@ -28,9 +28,16 @@ pub(crate) fn control_spec(
         NodeFlags::POINTER | NodeFlags::CURSOR
     };
     let base_reserve = chassis.with_extra_quads(extra_quads);
+    // A label reserves two glyph runs: an ink cross-fade (F-579) draws it
+    // twice, under on the chassis row and over on `row(1)`, so a hover or a
+    // release never draws past the reserve or moves the control's chunk.
+    // Unconditional: a feel or theme switch can ease the ink with no remount.
     let reserve = match label {
         None => base_reserve,
-        Some((text, _)) => base_reserve.glyph_run(u32::try_from(text.len()).unwrap_or(u32::MAX)),
+        Some((text, _)) => {
+            let glyphs = u32::try_from(text.len()).unwrap_or(u32::MAX);
+            base_reserve.glyph_run(glyphs).glyph_run(glyphs)
+        }
     };
     MountSpec {
         flags,
