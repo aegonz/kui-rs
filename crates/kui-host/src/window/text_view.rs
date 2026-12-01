@@ -244,6 +244,7 @@
 use std::cell::{Cell, OnceCell, RefCell};
 use std::ptr::NonNull;
 use std::sync::Arc;
+use std::time::Duration;
 
 use objc2_06::rc::{Retained, Weak, autoreleasepool};
 use objc2_06::runtime::{AnyObject, NSObjectProtocol, ProtocolObject, Sel};
@@ -257,8 +258,8 @@ use objc2_app_kit_03::{
     NSTextCursorAccessoryPlacement, NSTextInputClient, NSTextInputContext, NSView, NSWindow,
 };
 use objc2_foundation_03::{
-    NSArray, NSAttributedString, NSAttributedStringKey, NSDictionary, NSNotFound, NSPoint, NSRange,
-    NSRect, NSSize, NSString, NSUInteger,
+    NSArray, NSAttributedString, NSAttributedStringKey, NSDictionary, NSNotFound, NSPoint,
+    NSProcessInfo, NSRange, NSRect, NSSize, NSString, NSUInteger,
 };
 
 use kui_types::{
@@ -594,6 +595,9 @@ pub struct TextViewIvars {
     /// A snapshot is being taken ([`TextView::sync`]): a sync inside one of
     /// its AppKit calls leaves the slot to it.
     syncing: Cell<bool>,
+    /// The menu search running now, with its stamps, while debug events
+    /// are on ([`search_menu`]); `None` otherwise.
+    search: Cell<Option<SearchProbe>>,
 }
 
 const _: () = assert!(
@@ -900,33 +904,45 @@ define_class!(
         }
 
         #[unsafe(method(undo:))]
-        fn undo_action(&self, _sender: Option<&AnyObject>) {
-            self.act(MenuAction::Undo, None, false);
+        fn undo_action(&self, sender: Option<&AnyObject>) {
+            self.stamped("undo:", sender, || {
+                self.act(MenuAction::Undo, None, false)
+            });
         }
 
         #[unsafe(method(redo:))]
-        fn redo_action(&self, _sender: Option<&AnyObject>) {
-            self.act(MenuAction::Redo, None, false);
+        fn redo_action(&self, sender: Option<&AnyObject>) {
+            self.stamped("redo:", sender, || {
+                self.act(MenuAction::Redo, None, false)
+            });
         }
 
         #[unsafe(method(cut:))]
-        fn cut_action(&self, _sender: Option<&AnyObject>) {
-            self.act(MenuAction::Cut, None, false);
+        fn cut_action(&self, sender: Option<&AnyObject>) {
+            self.stamped("cut:", sender, || {
+                self.act(MenuAction::Cut, None, false)
+            });
         }
 
         #[unsafe(method(copy:))]
-        fn copy_action(&self, _sender: Option<&AnyObject>) {
-            self.act(MenuAction::Copy, None, false);
+        fn copy_action(&self, sender: Option<&AnyObject>) {
+            self.stamped("copy:", sender, || {
+                self.act(MenuAction::Copy, None, false)
+            });
         }
 
         #[unsafe(method(paste:))]
-        fn paste_action(&self, _sender: Option<&AnyObject>) {
-            self.act(MenuAction::Paste, None, false);
+        fn paste_action(&self, sender: Option<&AnyObject>) {
+            self.stamped("paste:", sender, || {
+                self.act(MenuAction::Paste, None, false)
+            });
         }
 
         #[unsafe(method(selectAll:))]
-        fn select_all_action(&self, _sender: Option<&AnyObject>) {
-            self.act(MenuAction::SelectAll, None, false);
+        fn select_all_action(&self, sender: Option<&AnyObject>) {
+            self.stamped("selectAll:", sender, || {
+                self.act(MenuAction::SelectAll, None, false)
+            });
         }
 
         /// One of the app's own items: only from an item of the bar, which
@@ -934,22 +950,30 @@ define_class!(
         /// only while the window keeps it enabled ([`MenuView::sendable`]).
         #[unsafe(method(kuiCommand:))]
         fn app_action(&self, sender: Option<&AnyObject>) {
-            self.act(MenuAction::App, self.sendable(bar_item(sender)), false);
+            self.stamped("kuiCommand:", sender, || {
+                self.act(MenuAction::App, self.sendable(bar_item(sender)), false)
+            });
         }
 
         #[unsafe(method(performMiniaturize:))]
         fn minimize_action(&self, sender: Option<&AnyObject>) {
-            self.window_action(MenuAction::Minimize, sender);
+            self.stamped("performMiniaturize:", sender, || {
+                self.window_action(MenuAction::Minimize, sender)
+            });
         }
 
         #[unsafe(method(performClose:))]
         fn close_action(&self, sender: Option<&AnyObject>) {
-            self.window_action(MenuAction::Close, sender);
+            self.stamped("performClose:", sender, || {
+                self.window_action(MenuAction::Close, sender)
+            });
         }
 
         #[unsafe(method(toggleFullScreen:))]
         fn full_screen_action(&self, sender: Option<&AnyObject>) {
-            self.window_action(MenuAction::FullScreen, sender);
+            self.stamped("toggleFullScreen:", sender, || {
+                self.window_action(MenuAction::FullScreen, sender)
+            });
         }
     }
 
@@ -963,26 +987,28 @@ define_class!(
         /// answer.
         #[unsafe(method(validateMenuItem:))]
         fn validate_menu_item(&self, item: &NSMenuItem) -> bool {
-            let action = item
-                .action()
-                .and_then(|action| MenuAction::of_selector(action.name().to_bytes()));
-            action.is_none_or(|action| {
-                let app = (action == MenuAction::App)
-                    .then(|| ItemTag::from_tag(item.tag()))
-                    .flatten();
-                let text_chord = action == MenuAction::App && item_types_in_text(item);
-                let window = action.is_window()
-                    && self
-                        .window()
-                        .is_some_and(|window| window.validateMenuItem(item));
-                if let Some(checked) = self.check_mark(app) {
-                    item.setState(if checked {
-                        NSControlStateValueOn
-                    } else {
-                        NSControlStateValueOff
-                    });
-                }
-                self.validate(action, app, text_chord, window)
+            self.timed_validation(|| {
+                let action = item
+                    .action()
+                    .and_then(|action| MenuAction::of_selector(action.name().to_bytes()));
+                action.is_none_or(|action| {
+                    let app = (action == MenuAction::App)
+                        .then(|| ItemTag::from_tag(item.tag()))
+                        .flatten();
+                    let text_chord = action == MenuAction::App && item_types_in_text(item);
+                    let window = action.is_window()
+                        && self
+                            .window()
+                            .is_some_and(|window| window.validateMenuItem(item));
+                    if let Some(checked) = self.check_mark(app) {
+                        item.setState(if checked {
+                            NSControlStateValueOn
+                        } else {
+                            NSControlStateValueOff
+                        });
+                    }
+                    self.validate(action, app, text_chord, window)
+                })
             })
         }
     }
@@ -1219,6 +1245,7 @@ impl TextView {
             asking: Cell::new(false),
             handling: Cell::new(false),
             syncing: Cell::new(false),
+            search: Cell::new(None),
         });
         // SAFETY: NSView's initializer on a fresh allocation.
         let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: winit.bounds()] };
@@ -1300,8 +1327,64 @@ impl TextView {
     fn offer_chord(&self, event: &NSEvent, window_key: bool) -> bool {
         self.offer(event.keyCode(), key_down(event), true, window_key, || {
             let app = NSApplication::sharedApplication(MainThreadMarker::from(self));
-            app.mainMenu().is_some_and(|menu| search_menu(&menu, event))
+            app.mainMenu()
+                .is_some_and(|menu| search_menu(&menu, event, &self.ivars().search))
         })
+    }
+
+    /// Run the view's action `selector` for `sender`, stamped for the menu
+    /// search's debug line when it runs inside one ([`search_menu`]): its
+    /// start and end, what the view decided (a held app chord's swallowed
+    /// repeat decides `Nothing`), and the item's title. The first action of
+    /// a search is kept. With debug events off, `run` alone: no clock read.
+    fn stamped(
+        &self,
+        selector: &'static str,
+        sender: Option<&AnyObject>,
+        run: impl FnOnce() -> Act,
+    ) {
+        if !tracing::enabled!(tracing::Level::DEBUG) {
+            run();
+            return;
+        }
+        let Some(mut probe) = self.ivars().search.take() else {
+            run();
+            return;
+        };
+        let at = uptime();
+        let act = run();
+        if probe.action.is_none() {
+            let item = sender
+                .and_then(AnyObject::downcast_ref::<NSMenuItem>)
+                .map(|item| item.title().to_string());
+            probe.action = Some(ActionStamp {
+                at,
+                end: uptime(),
+                selector,
+                act,
+                item,
+            });
+        }
+        self.ivars().search.set(Some(probe));
+    }
+
+    /// Run the view's validation of a menu item, counted and timed for the
+    /// menu search's debug line when it runs inside one ([`search_menu`]),
+    /// so the line tells the view's own time before an action from
+    /// AppKit's. With debug events off, `run` alone: no clock read.
+    fn timed_validation(&self, run: impl FnOnce() -> bool) -> bool {
+        if !tracing::enabled!(tracing::Level::DEBUG) {
+            return run();
+        }
+        let Some(mut probe) = self.ivars().search.take() else {
+            return run();
+        };
+        let at = uptime();
+        let valid = run();
+        probe.validations = probe.validations.saturating_add(1);
+        probe.validating += uptime() - at;
+        self.ivars().search.set(Some(probe));
+        valid
     }
 
     /// `performKeyEquivalent:`'s offer, with the view's window taken as
@@ -1317,14 +1400,15 @@ impl TextView {
     /// when it can do what the sender asks (its own validation of the
     /// item says so), else a beep ([`MenuView::act`], which ends an offer
     /// before the window acts).
-    fn window_action(&self, action: MenuAction, sender: Option<&AnyObject>) {
+    fn window_action(&self, action: MenuAction, sender: Option<&AnyObject>) -> Act {
         let window = self.window();
         let item = sender.and_then(AnyObject::downcast_ref::<NSMenuItem>);
         let can = window
             .as_deref()
             .is_some_and(|window| item.is_none_or(|item| window.validateMenuItem(item)));
-        if self.act(action, None, can) != Act::Window {
-            return;
+        let act = self.act(action, None, can);
+        if act != Act::Window {
+            return act;
         }
         if let Some(window) = window {
             match action {
@@ -1334,6 +1418,7 @@ impl TextView {
                 _ => {}
             }
         }
+        act
     }
 
     /// The input context, while the mode in force is not `Disabled`
@@ -2211,21 +2296,103 @@ fn chord(event: &NSEvent) -> bool {
             .contains(NSEventModifierFlags::Command)
 }
 
+/// A menu search running, for its debug line ([`search_menu`]): the first
+/// of the view's actions it ran, stamped, and the view's validations of
+/// its items.
+#[derive(Debug, Default)]
+struct SearchProbe {
+    /// The first of the view's actions the search ran.
+    action: Option<ActionStamp>,
+    /// How many of its items the view validated during the search.
+    validations: u32,
+    /// The time those validations took, in seconds.
+    validating: f64,
+}
+
+/// One of the view's actions inside a menu search ([`TextView::stamped`]),
+/// in seconds since boot on the key-down's own clock
+/// (`NSEvent.timestamp`'s).
+#[derive(Debug)]
+struct ActionStamp {
+    /// Its start.
+    at: f64,
+    /// Its end.
+    end: f64,
+    /// Its selector.
+    selector: &'static str,
+    /// What the view decided.
+    act: Act,
+    /// The title of the item that sent it, when a menu item did.
+    item: Option<String>,
+}
+
+/// Now, in seconds since boot on the key-down's clock: `systemUptime`
+/// reads the clock `NSEvent.timestamp` is on (the event clock's test,
+/// `system_uptime_and_media_time_share_one_clock`).
+fn uptime() -> f64 {
+    NSProcessInfo::processInfo().systemUptime()
+}
+
+/// Whole microseconds from `from` to `to`, seconds on one clock; 0 when
+/// `to` is earlier.
+fn micros(from: f64, to: f64) -> u64 {
+    Duration::try_from_secs_f64(to - from).map_or(0, |span| {
+        u64::try_from(span.as_micros()).unwrap_or(u64::MAX)
+    })
+}
+
 /// `menu`'s search for `event`'s item: whether it took the key. A chord it
 /// declines (Cmd with an arrow or Delete in a field, each repeat too) pays
-/// this search and AppKit's own after the view. Each search's time goes to
-/// the debug log, as the beep's does
-/// ([`crate::app::host_calls::system_beep`]); a build that compiles debug
-/// events out reads no clock.
-fn search_menu(menu: &NSMenu, event: &NSEvent) -> bool {
+/// this search and AppKit's own after the view.
+///
+/// With debug events on, one debug line per search, as the beep's
+/// ([`crate::app::host_calls::system_beep`]): the search's time (`micros`),
+/// whether it took the key, the chord's characters, whether the key-down
+/// is a held key's repeat, and in microseconds from the key-down to the
+/// search (`key_to_search`), from the search to the first of the view's
+/// actions it ran (`search_to_action`), that action's own time
+/// (`action_micros`) and from its end to the search's return
+/// (`action_to_return`), with the action's selector, what the view decided
+/// (`act`) and its item's title. It also counts the view's validations of
+/// the menu's items during the search (`validations`) and gives their
+/// total time (`validate_micros`): the view's own share of the search
+/// beside its action. A held app chord's repeat runs the action, which
+/// decides `Nothing`, so its line shows AppKit's own time around an action
+/// that does no work. A build that compiles debug events out (release)
+/// reads no clock and stamps nothing.
+fn search_menu(menu: &NSMenu, event: &NSEvent, probe: &Cell<Option<SearchProbe>>) -> bool {
     if !tracing::enabled!(tracing::Level::DEBUG) {
         return menu.performKeyEquivalent(event);
     }
-    let start = std::time::Instant::now();
+    let start = uptime();
+    probe.set(Some(SearchProbe::default()));
     let taken = menu.performKeyEquivalent(event);
+    let end = uptime();
+    let SearchProbe {
+        action,
+        validations,
+        validating,
+    } = probe.take().unwrap_or_default();
+    let chars = event
+        .charactersIgnoringModifiers()
+        .map(|chars| chars.to_string())
+        .unwrap_or_default();
     tracing::debug!(
-        micros = start.elapsed().as_micros(),
+        micros = micros(start, end),
         taken,
+        chars = chars.as_str(),
+        repeat = event.isARepeat(),
+        key_to_search = micros(event.timestamp(), start),
+        validations,
+        validate_micros = micros(0.0, validating),
+        search_to_action = action.as_ref().map(|action| micros(start, action.at)),
+        action_micros = action.as_ref().map(|action| micros(action.at, action.end)),
+        action_to_return = action.as_ref().map(|action| micros(action.end, end)),
+        action = action.as_ref().map(|action| action.selector),
+        act = action
+            .as_ref()
+            .map(|action| tracing::field::debug(action.act)),
+        item = action.as_ref().and_then(|action| action.item.as_deref()),
         "the menu's key-equivalent search returned"
     );
     taken
