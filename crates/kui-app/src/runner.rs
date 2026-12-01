@@ -918,6 +918,13 @@ impl TextHost for MainText {
     fn read_clipboard(&self) -> Option<String> {
         self.clipboard.as_deref().and_then(read_clipboard)
     }
+
+    fn menu_took(&self, at: KeyTime) {
+        // As `command`'s: the key-down's time, the borrow ended first.
+        let timestamp = self.clock.borrow_mut().stamp_key(OsInputKind::Key, at);
+        self.outbox
+            .send(HostEvent::Input(InputEvent::MenuTook { timestamp }));
+    }
 }
 
 /// The window's attributes for `options`: hidden until its loop starts,
@@ -1814,6 +1821,7 @@ mod tests {
             }) => format!("release {key:?}"),
             HostEvent::Input(InputEvent::MouseMoved { x, .. }) => format!("move {x}"),
             HostEvent::Input(InputEvent::Command { command, .. }) => format!("command {command:?}"),
+            HostEvent::Input(InputEvent::MenuTook { .. }) => "menu took".to_owned(),
             HostEvent::Occluded { occluded } => format!("occluded {occluded}"),
             _ => "other".to_owned(),
         }
@@ -1915,10 +1923,11 @@ mod tests {
     /// The view's command goes down the channel as it is, in order, and
     /// takes no number: the next text input is still the first. With no
     /// key-down (a click) it is stamped at its receipt; with one, at the
-    /// key's OS time the view hands over, and so is the commit's unmark
-    /// before it, with no current event read (this runs off the main
-    /// thread, where there is none). A warm send allocates nothing, stamped
-    /// either way.
+    /// key's OS time the view hands over, and so are the commit's unmark
+    /// before it and the press the menu took after it, with no current
+    /// event read (this runs off the main thread, where there is none). The
+    /// press takes no number either. A warm send allocates nothing, stamped
+    /// either way, and nor does a warm press.
     #[cfg(feature = "testing")]
     #[test]
     fn a_view_command_takes_no_number_and_allocates_nothing() {
@@ -1968,6 +1977,7 @@ mod tests {
             false,
             Some(key),
         );
+        host.menu_took(key);
         host.command(Command::Copy, String::new(), 0, false, None);
         let got: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
         let [
@@ -1979,6 +1989,7 @@ mod tests {
                 timestamp: second,
                 ..
             }),
+            HostEvent::Input(InputEvent::MenuTook { timestamp: took }),
             HostEvent::Input(InputEvent::Command {
                 command: Command::Copy,
                 timestamp: first,
@@ -1987,17 +1998,21 @@ mod tests {
         ] = got.as_slice()
         else {
             panic!(
-                "the unmark and the two commands, in order: {:?}",
+                "the unmark, the command, the press and the click's command, in order: {:?}",
                 got.iter().map(kind).collect::<Vec<_>>()
             );
         };
         assert!(commit.received >= before && second.received >= commit.received);
-        assert!(first.received >= second.received);
+        assert!(took.received >= second.received && first.received >= took.received);
         assert_eq!(first.instant, first.received, "no key-down: its receipt");
         if cfg!(target_os = "macos") {
             // At most the oldest OS time the clock takes (kui-host's
             // `MAX_OS_EVENT_AGE`, 250 ms), so only a stall past it fails.
-            for (stamp, what) in [(commit, "the unmark"), (second, "the command")] {
+            for (stamp, what) in [
+                (commit, "the unmark"),
+                (second, "the command"),
+                (took, "the press"),
+            ] {
                 let early = early(stamp);
                 assert!(
                     early >= Duration::from_millis(4) && early <= Duration::from_millis(250),
@@ -2005,8 +2020,9 @@ mod tests {
                 );
             }
             assert_eq!(
-                second.instant, commit.instant,
-                "the command keeps the key's time after the unmark"
+                (second.instant, took.instant),
+                (commit.instant, commit.instant),
+                "the command and the press keep the key's time after the unmark"
             );
         }
         assert_eq!(
@@ -2015,7 +2031,7 @@ mod tests {
                 seq: unmark.seq + 1,
                 comp_start: unmark.seq + 1
             },
-            "the commands took no number"
+            "the commands and the press took no number"
         );
         let planted = Snapshot::now();
         drop(std::hint::black_box(Box::new(0_u64)));
@@ -2027,6 +2043,7 @@ mod tests {
         let before = Snapshot::now();
         for _ in 0..64 {
             host.command(Command::Undo, String::new(), 0, true, Some(key));
+            host.menu_took(key);
             host.command(Command::SelectAll, String::new(), 0, false, None);
             while rx.try_recv().is_ok() {}
         }

@@ -22,10 +22,13 @@
 //!   greyed and the menu's own search passes a typed Cmd-C by; with a
 //!   selection the same key sends Copy;
 //! - the view's offer of that Cmd-C takes it and sends Copy, stamped with
-//!   the key's time, and the menu passes it by again once the offer is
-//!   over; Remove stays declined inside the offer;
+//!   the key's time, then tells the window the menu took the press, with
+//!   the same time, and the menu passes it by again once the offer is
+//!   over; Remove stays declined inside the offer, and that press is not
+//!   told; nor is a press the menu's own search took;
 //! - the offer takes the latest snapshot first: a field the focus left,
-//!   stored but not taken, lets it take Cmd-Delete for Remove;
+//!   stored but not taken, lets it take Cmd-Delete for Remove, and the
+//!   press is told;
 //! - each Edit chord sends its command once, in a field and with none,
 //!   unstamped by a key (no key-down is current headless); a Paste has
 //!   the host make the window's owed calls once and carries the number
@@ -96,6 +99,10 @@ mod mac {
         static CALLS: Cell<u32> = const { Cell::new(0) };
         /// The mark the last Paste carried.
         static PASTE_SEEN: Cell<Option<u32>> = const { Cell::new(None) };
+        /// The key time of the last command a key stamped.
+        static KEYED: Cell<Option<KeyTime>> = const { Cell::new(None) };
+        /// The presses the menu took, each by its key-down's time.
+        static TOOK: RefCell<Vec<KeyTime>> = const { RefCell::new(Vec::new()) };
     }
 
     /// What the view sent since the last call.
@@ -120,6 +127,11 @@ mod mac {
             assert_eq!(seen, Some(MARK), "{what}: the Paste's mark");
             assert_eq!(calls, pastes, "{what}: one make_calls per Paste");
         }
+    }
+
+    /// The presses the view told the menu took since the last call.
+    fn took() -> Vec<KeyTime> {
+        TOOK.with(|took| std::mem::take(&mut *took.borrow_mut()))
     }
 
     /// The window's side, noting what the view sends.
@@ -156,7 +168,14 @@ mod mac {
                 ""
             };
             assert_eq!(text, expected, "{command:?}'s text");
+            if key.is_some() {
+                KEYED.set(key);
+            }
             SENT.with(|sent| sent.borrow_mut().push((command, key.is_some())));
+        }
+
+        fn menu_took(&self, at: KeyTime) {
+            TOOK.with(|took| took.borrow_mut().push(at));
         }
 
         /// The window's pasteboard, not the system's: the test never
@@ -269,6 +288,7 @@ mod mac {
             autoreleasepool(|_| check(&mut t));
             assert!(sent().is_empty(), "{name}: every command read");
             pasted_after_the_owed_calls(name, 0);
+            assert!(took().is_empty(), "{name}: every press told read");
             println!("test menu_view::{name} ... ok");
         }
         drop(t);
@@ -296,18 +316,27 @@ mod mac {
 
     /// The view's offer, against the real menu: in a field with no
     /// selection the menu passes a typed Cmd-C by, the offer of the same
-    /// key takes it (Copy answers yes while offered) and sends Copy stamped
-    /// with the key's time, and the menu passes it by again once the offer
+    /// key takes it (Copy answers yes while offered), sends Copy stamped
+    /// with the key's time and tells the window the menu took the press,
+    /// with the same time, and the menu passes it by again once the offer
     /// is over. Remove, whose chord a field types, stays declined inside
-    /// the offer.
+    /// the offer, and that press is not told. A press the menu's own search
+    /// took, with no offer, is not told either.
     fn the_views_offer_takes_a_greyed_copy_and_ends(t: &mut Fixture) {
         t.focus(ImeMode::Text, false);
         assert!(!t.cmd(t.keys.c), "Copy greyed");
         assert!(t.offer(t.keys.c), "the offer takes it");
         assert_eq!(sent(), [(Command::Copy, true)], "stamped by its key");
+        let keyed = KEYED.take().expect("the Copy's key time");
+        assert_eq!(took(), [keyed], "the press told, with the Copy's time");
         assert!(!t.cmd(t.keys.c), "greyed again after the offer");
         assert!(!t.offer(t.keys.delete), "Remove declined inside the offer");
         assert!(sent().is_empty(), "nothing sent");
+        assert!(took().is_empty(), "a declined press is not told");
+        t.focus(ImeMode::Text, true);
+        assert!(t.cmd(t.keys.c), "the menu's own search takes Copy");
+        assert_eq!(sent(), [(Command::Copy, false)]);
+        assert!(took().is_empty(), "no offer: nothing told");
     }
 
     /// The view's offer takes the latest snapshot before it asks the menu
@@ -319,6 +348,7 @@ mod mac {
         t.tx.store(ImeSnapshot::NONE);
         assert!(t.offer(t.keys.delete), "the offer took the snapshot");
         assert_eq!(sent(), [(Command::App(REMOVE), true)]);
+        assert_eq!(took().len(), 1, "the press told");
     }
 
     /// Each Edit chord sends its command once, in a field and with none.

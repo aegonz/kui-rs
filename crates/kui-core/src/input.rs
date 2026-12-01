@@ -400,6 +400,17 @@ pub enum Input {
         /// receipt.
         stamp: Stamp,
     },
+    /// The host's menu took a key press, whatever its item did with it:
+    /// sent a [`Self::Command`] (just before this), refused it, ran a
+    /// window's action, sent nothing for a repeat, or ran one of the OS's
+    /// own items (Hide Others, Quit), which send no command. Every press it
+    /// takes, repeats included. The press never arrives as a
+    /// [`Self::Key`], and nor does a first press's release. No node
+    /// receives it; it is the user's activity ([`Self::is_user_activity`]).
+    MenuTook {
+        /// Its stamps: the key-down's.
+        stamp: Stamp,
+    },
 }
 
 // Every input waits in `Pending` by value; a variant that grows `Input`
@@ -421,14 +432,16 @@ impl Input {
             | Self::Key { stamp, .. }
             | Self::Text { stamp, .. }
             | Self::Modifiers { stamp, .. }
-            | Self::Command { stamp, .. } => stamp,
+            | Self::Command { stamp, .. }
+            | Self::MenuTook { stamp } => stamp,
         }
     }
 
     /// Whether this input represents active non-synthetic user interaction
     /// (pointer move/press/release/wheel, key press/release, the text system's
     /// text, composition or command for a key the focus's text took, a
-    /// menu's command, or modifier change — excluding passive/synthetic `Leave`, `Cancel`,
+    /// menu's command, a press the menu took, or modifier change —
+    /// excluding passive/synthetic `Leave`, `Cancel`,
     /// `Blur`, and the text system's unmark, which a blur or a click
     /// elsewhere ends a composition with).
     ///
@@ -446,6 +459,7 @@ impl Input {
                     | Self::Key { .. }
                     | Self::Modifiers { .. }
                     | Self::Command { .. }
+                    | Self::MenuTook { .. }
             ),
         }
     }

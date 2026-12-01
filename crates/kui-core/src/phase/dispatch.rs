@@ -1367,7 +1367,7 @@ impl Phases {
             Input::Blur { .. } => self.blur_input(stamp, now),
             Input::Key { .. } => self.key_input(input, arena, stamp, now),
             Input::Text { input, entry, .. } => self.text_input(input, entry, arena, stamp, now),
-            Input::Modifiers { .. } => {}
+            Input::Modifiers { .. } | Input::MenuTook { .. } => {}
             Input::Command {
                 command,
                 text,

@@ -287,6 +287,18 @@ pub enum InputEvent {
         /// else its receipt.
         timestamp: EventTimestamp,
     },
+
+    /// The menu took a key press for the window, whatever its item did
+    /// with it: sent a [`Self::Command`] (just before this), refused it,
+    /// passed a window's action on, sent nothing for a repeat, or ran one
+    /// of AppKit's own items (Hide Others, Quit), whose actions never reach
+    /// the window. Every press it takes, repeats included. The press never
+    /// reaches the window as a key, and nor does a first press's key-up. It
+    /// takes no number: the channel keeps it in order.
+    MenuTook {
+        /// Event timestamp: the key-down's OS time.
+        timestamp: EventTimestamp,
+    },
 }
 
 impl InputEvent {
@@ -320,7 +332,8 @@ impl InputEvent {
             | Self::WindowFocusGained { timestamp }
             | Self::WindowFocusLost { timestamp }
             | Self::FileDropped { timestamp, .. }
-            | Self::Command { timestamp, .. } => *timestamp,
+            | Self::Command { timestamp, .. }
+            | Self::MenuTook { timestamp } => *timestamp,
         }
     }
 }

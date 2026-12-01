@@ -526,6 +526,9 @@ fn translate(event: &InputEvent, pending: &mut Pending) -> bool {
             repeat: *repeat,
             stamp: stamp(timestamp),
         },
+        InputEvent::MenuTook { timestamp } => Input::MenuTook {
+            stamp: stamp(timestamp),
+        },
         InputEvent::Text {
             input,
             entry,
@@ -2041,6 +2044,31 @@ mod tests {
             awaiting_resync,
             ..FrameReport::default()
         }
+    }
+
+    /// A press the menu took reaches the core's queue with the stamps the
+    /// host gave it, the key-down's OS time first, in order after the
+    /// command its item sent.
+    #[test]
+    fn translate_keeps_a_press_the_menu_took() {
+        let mut pending = Pending::new();
+        let os = Instant::now();
+        let received = os + Duration::from_millis(2);
+        let timestamp = EventTimestamp::new(os, received, 0);
+        let command = InputEvent::Command {
+            command: kui_types::Command::Undo,
+            text: String::new(),
+            seen: 0,
+            repeat: false,
+            timestamp,
+        };
+        assert!(translate(&command, &mut pending), "the control");
+        assert!(translate(&InputEvent::MenuTook { timestamp }, &mut pending));
+        let mut got = Vec::new();
+        pending.drain(|input, _| got.push(*input));
+        let stamp = Stamp { os, received };
+        assert!(matches!(got[0], Input::Command { stamp: at, .. } if at == stamp));
+        assert_eq!(got[1..], [Input::MenuTook { stamp }]);
     }
 
     #[test]

@@ -129,7 +129,11 @@
 //!   menu took is stopped: its key-up is dropped, as a stopped press's is,
 //!   and so are its repeats, by a second set apart from the stopped keys
 //!   (whose repeats a typed key keeps for the text system); a fresh press
-//!   of the key, or the window resigning key, ends it. A greyed item takes
+//!   of the key, or the window resigning key, ends it. Every press the
+//!   menu took, repeats included, also goes down the window's channel
+//!   (`InputEvent::MenuTook`), stamped with the key's time, whatever its
+//!   item did: one that refused, a window's action, an app item's repeat
+//!   and AppKit's own items send no command. A greyed item takes
 //!   no typed chord, so that chord goes on to `keyDown:` as a key: in a key
 //!   window that is an app's item whose chord a field types, while a field
 //!   has the focus, and any item of a shut view.
@@ -214,6 +218,8 @@
 //!   atomic load when nothing is new; `keyDown:` then finds nothing new)
 //!   and one more search of the menu when the menu declines it (AppKit
 //!   searches it again after the view), its time logged at debug level;
+//!   when the menu takes it, one clock read and one channel send (the
+//!   press it took);
 //! - per menu action: the snapshot check, one clock read and one channel
 //!   send, and no read of the current event inside an offer (the offered
 //!   key-down is kept), one outside it; a refusal calls `NSBeep` on the
@@ -312,6 +318,11 @@ pub trait TextHost {
     /// thread (`crate::app::host_calls::read_clipboard`); `None` when it
     /// holds none or the app opened no pasteboard.
     fn read_clipboard(&self) -> Option<String>;
+    /// Tell the window, down its channel, that the menu took the key press
+    /// whose key-down came at `at`, its OS time, which stamps it
+    /// ([`crate::input::InputEvent::MenuTook`]): whatever its item did,
+    /// also when it sent no command. It takes no number.
+    fn menu_took(&self, at: KeyTime);
 }
 
 /// The editing command AppKit's action `selector` stands for.
@@ -1856,6 +1867,9 @@ trait MenuView: ModeView {
     fn owed_calls(&self) -> u32;
     /// Sound the system's beep.
     fn beep(&self);
+    /// Tell the window the menu took the press of the key-down at `at`
+    /// ([`TextHost::menu_took`]).
+    fn menu_took(&self, at: KeyTime);
 
     /// Whether the item that sends `action` is enabled
     /// ([`menu_actions::enabled`]): by the mode and the selection the view
@@ -1994,8 +2008,13 @@ trait MenuView: ModeView {
     /// the latest snapshot is taken first, as `keyDown:` takes it: the
     /// menu validates by the focus the UI thread last published. The
     /// offer keeps `key` for the action it runs ([`Self::act`]) and ends on
-    /// every way out of `menu`. A first press the menu took is the
-    /// menu's: its key-up is dropped (`stopped`), and so are its repeats
+    /// every way out of `menu`. Every press the menu took, repeats
+    /// included, is told to the window with the key-down's time
+    /// ([`Self::menu_took`]), after whatever its item did: an item that
+    /// refused, a window's action, an app item's repeat and AppKit's own
+    /// items (Hide Others, Quit) send no command, and the window would
+    /// otherwise never learn of the press. A first press the menu took is
+    /// the menu's: its key-up is dropped (`stopped`), and so are its repeats
     /// (`menu_taken`, [`Self::menu_repeat`]). A repeat it took leaves the
     /// press with the side that took its first key-down, so a press winit
     /// reported keeps its release. An action that made the window resign
@@ -2026,14 +2045,18 @@ trait MenuView: ModeView {
             let _offer = Offering::start(self.offered(), key);
             menu()
         };
-        if taken && !key.repeat {
+        if !taken {
+            return false;
+        }
+        self.menu_took(key.at);
+        if !key.repeat {
             for keys in [self.stopped(), self.menu_taken()] {
                 let mut held = keys.get();
                 held.insert(code);
                 keys.set(held);
             }
         }
-        taken
+        true
     }
 
     /// Whether a key-down of `code` that reached `keyDown:` is dropped, as
@@ -2170,6 +2193,12 @@ impl MenuView for TextView {
 
     fn beep(&self) {
         crate::app::host_calls::system_beep();
+    }
+
+    fn menu_took(&self, at: KeyTime) {
+        if let Some(host) = self.ivars().host.get() {
+            host.menu_took(at);
+        }
     }
 }
 
@@ -2868,6 +2897,9 @@ mod tests {
         Calls,
         /// The system beep.
         Beep,
+        /// A press the menu took, told down the channel with its key-down's
+        /// time.
+        Took(KeyTime),
     }
 
     /// What a run-loop turn inside the fake's next AppKit call does.
@@ -3149,6 +3181,13 @@ mod tests {
 
         fn beep(&self) {
             self.calls.borrow_mut().push((Call::Beep, self.in_force()));
+        }
+
+        fn menu_took(&self, at: KeyTime) {
+            // A channel send: no turn runs inside it.
+            self.calls
+                .borrow_mut()
+                .push((Call::Took(at), self.in_force()));
         }
     }
 
@@ -3595,8 +3634,8 @@ mod tests {
     }
 
     /// The commit's and the menu's calls since the last look: the
-    /// pasteboard read, the marked text discarded, a tell, a command and a
-    /// beep, in order.
+    /// pasteboard read, the marked text discarded, a tell, a command, a
+    /// beep and a press the menu took, in order.
     fn menu_calls(view: &FakeView) -> Vec<Call> {
         view.take_calls()
             .into_iter()
@@ -3604,7 +3643,12 @@ mod tests {
             .filter(|call| {
                 matches!(
                     call,
-                    Call::Read | Call::Discard | Call::Tell | Call::Command(..) | Call::Beep
+                    Call::Read
+                        | Call::Discard
+                        | Call::Tell
+                        | Call::Command(..)
+                        | Call::Beep
+                        | Call::Took(_)
                 )
             })
             .collect()
@@ -4040,10 +4084,11 @@ mod tests {
     /// an offer the offered key-down's, kept as the offer started (not the
     /// current event's, which is not read), outside one the current
     /// event's; a click carries none. The offered key's repeat flag rules
-    /// an app's item, and the action ends the offer.
+    /// an app's item, and the action ends the offer. The press the menu
+    /// took is told after the command, with the same time.
     #[test]
     fn a_chords_commit_and_command_carry_its_key_time() {
-        use Call::{Command as Sent, Discard, Tell};
+        use Call::{Command as Sent, Discard, Tell, Took};
         let stamped = |at| TextFrom {
             key: None,
             at,
@@ -4071,7 +4116,12 @@ mod tests {
         assert!(taken);
         assert_eq!(
             menu_calls(&view),
-            [Discard, Tell, Sent(Command::SelectAll, Some(offered_at()))],
+            [
+                Discard,
+                Tell,
+                Sent(Command::SelectAll, Some(offered_at())),
+                Took(offered_at())
+            ],
             "the offered key's time, not the current event's"
         );
         assert_eq!(
@@ -4086,7 +4136,7 @@ mod tests {
             );
             true
         });
-        assert!(menu_calls(&view).is_empty());
+        assert_eq!(menu_calls(&view), [Took(offered_at())], "no command");
         // The control: a click, with no key-down current, carries no time.
         view.current.set(None);
         composing(&view);
@@ -4227,7 +4277,7 @@ mod tests {
         });
         assert!(taken);
         assert!(view.offered.get().is_none(), "over");
-        assert_eq!(menu_calls(&view), [Call::Beep]);
+        assert_eq!(menu_calls(&view), [Call::Beep, Call::Took(offered_at())]);
         assert!(view.stopped.get().contains(C), "its key-up is dropped");
         assert!(view.menu_repeat(C, true), "a repeat is dropped");
         assert!(view.menu_repeat(C, true), "and the next");
@@ -4263,6 +4313,43 @@ mod tests {
             view.offer(V, offered(false), true, true, || true),
             "offered again"
         );
+    }
+
+    /// Every press the menu takes is told to the window once, with the
+    /// offered key-down's time, whatever its item did: a password field's
+    /// Copy that beeps, a Minimize the window runs, an app item's repeat
+    /// that sends nothing, and an item whose action never reaches the view
+    /// (AppKit's own, as Hide Others). A press the menu declined, and an
+    /// action outside an offer (a click), tell nothing.
+    #[test]
+    fn every_press_the_menu_takes_is_told_once() {
+        use Call::{Beep, Took};
+        let at = offered_at();
+        let password = menu_view(ImeMode::Password);
+        assert!(password.offer(8, offered(false), true, true, || {
+            assert_eq!(password.act(MenuAction::Copy, None, false), Act::Refuse);
+            true
+        }));
+        assert_eq!(menu_calls(&password), [Beep, Took(at)], "a password's Copy");
+        let view = menu_view(ImeMode::Text);
+        assert!(view.offer(46, offered(false), true, true, || {
+            assert_eq!(view.act(MenuAction::Minimize, None, true), Act::Window);
+            true
+        }));
+        assert_eq!(menu_calls(&view), [Took(at)], "a Minimize that runs");
+        assert!(view.offer(40, offered(true), true, true, || {
+            let remove = Some(CommandId(1));
+            assert_eq!(view.act(MenuAction::App, remove, false), Act::Nothing);
+            true
+        }));
+        assert_eq!(menu_calls(&view), [Took(at)], "an app item's repeat");
+        assert!(view.offer(4, offered(false), true, true, || true));
+        assert_eq!(menu_calls(&view), [Took(at)], "AppKit's own item");
+        // The controls: a press the menu declined, and a click's action.
+        assert!(!view.offer(4, offered(false), true, true, || false));
+        view.current.set(None);
+        assert_eq!(view.act(MenuAction::Minimize, None, false), Act::Refuse);
+        assert_eq!(menu_calls(&view), [Beep], "nothing told");
     }
 
     /// The menu's presses ([`KeySet::menu_drops`]): a repeat of one is
