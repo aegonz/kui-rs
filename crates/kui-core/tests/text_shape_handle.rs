@@ -1063,8 +1063,8 @@ fn steady_text_frames_allocate_nothing_with_planted_box_control() {
     // The overflow counter's count and last offender are test-only.
     #[cfg(not(any(feature = "mutants", feature = "counters")))]
     assert!(
-        std::mem::size_of::<Phases>() <= 3368,
-        "Phases grew past 3368 B: {}",
+        std::mem::size_of::<Phases>() <= 3408,
+        "Phases grew past 3408 B: {}",
         std::mem::size_of::<Phases>()
     );
 

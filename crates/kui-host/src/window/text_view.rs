@@ -242,10 +242,10 @@ use objc2_06::{
     AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel,
 };
 use objc2_app_kit_03::{
-    NSApplication, NSAutoresizingMaskOptions, NSEvent, NSEventModifierFlags, NSEventType, NSFont,
-    NSFontAttributeName, NSMenu, NSMenuItem, NSMenuItemValidation, NSResponder, NSTextContent,
-    NSTextContentType, NSTextContentTypePassword, NSTextCursorAccessoryPlacement,
-    NSTextInputClient, NSTextInputContext, NSView, NSWindow,
+    NSApplication, NSAutoresizingMaskOptions, NSControlStateValueOff, NSControlStateValueOn,
+    NSEvent, NSEventModifierFlags, NSEventType, NSFont, NSFontAttributeName, NSMenu, NSMenuItem,
+    NSMenuItemValidation, NSResponder, NSTextContent, NSTextContentType, NSTextContentTypePassword,
+    NSTextCursorAccessoryPlacement, NSTextInputClient, NSTextInputContext, NSView, NSWindow,
 };
 use objc2_foundation_03::{
     NSArray, NSAttributedString, NSAttributedStringKey, NSDictionary, NSNotFound, NSPoint, NSRange,
@@ -259,6 +259,7 @@ use kui_types::{
 
 use crate::app::ime_overlay::{Accessory, ImeOverlay};
 use crate::app::ime_slot::{ImeSlot, ImeWake};
+use crate::app::menu::{CommandWords, ItemTag};
 use crate::input::{
     ImeReplace, KeyNote, KeyNotes, KeyText, KeyTime, Modifiers, TextFrom, TextInputEvent,
 };
@@ -325,6 +326,10 @@ pub trait TextHost {
     /// its receipt instead): whatever its item did, also when it sent no
     /// command. It takes no number.
     fn menu_took(&self, at: KeyTime);
+    /// The window's menu words, which the window publishes and the view
+    /// reads as AppKit validates an app's item
+    /// (`crate::app::host_calls::HostCallCell::commands`).
+    fn commands(&self) -> &CommandWords;
 }
 
 /// The editing command AppKit's action `selector` stands for.
@@ -951,12 +956,22 @@ define_class!(
                 .action()
                 .and_then(|action| MenuAction::of_selector(action.name().to_bytes()));
             action.is_none_or(|action| {
+                let app = (action == MenuAction::App)
+                    .then(|| ItemTag::from_tag(item.tag()))
+                    .flatten();
                 let text_chord = action == MenuAction::App && item_types_in_text(item);
                 let window = action.is_window()
                     && self
                         .window()
                         .is_some_and(|window| window.validateMenuItem(item));
-                self.validate(action, text_chord, window)
+                if let Some(checked) = self.check_mark(app) {
+                    item.setState(if checked {
+                        NSControlStateValueOn
+                    } else {
+                        NSControlStateValueOff
+                    });
+                }
+                self.validate(action, app, text_chord, window)
             })
         }
     }
@@ -1851,12 +1866,22 @@ trait MenuView: ModeView {
     /// Tell the window the menu took the press of the key-down at `at`
     /// ([`TextHost::menu_took`]).
     fn menu_took(&self, at: KeyTime);
+    /// The window's menu words ([`TextHost::commands`]); none before the
+    /// host is set.
+    fn commands(&self) -> Option<&CommandWords>;
 
     /// Whether the item that sends `action` is enabled
     /// ([`menu_actions::enabled`]): by the mode and the selection the view
-    /// holds, with no snapshot taken. `text_chord`: the item's chord is one
-    /// a text field types; `window`: the window's own answer.
-    fn validate(&self, action: MenuAction, text_chord: bool, window: bool) -> bool {
+    /// holds, with no snapshot taken, and for an app's item `app`, by the
+    /// enabled bit the window published for it. `text_chord`: the item's
+    /// chord is one a text field types; `window`: the window's own answer.
+    fn validate(
+        &self,
+        action: MenuAction,
+        app: Option<ItemTag>,
+        text_chord: bool,
+        window: bool,
+    ) -> bool {
         let shut = self.is_shut();
         let mode = in_force(self.mode().get(), shut);
         let selection = matches!(action, MenuAction::Cut | MenuAction::Copy)
@@ -1866,6 +1891,10 @@ trait MenuView: ModeView {
                 .borrow()
                 .prediction()
                 .is_some_and(|prediction| !prediction.selected.is_empty());
+        let app_enabled = match (app, self.commands()) {
+            (Some(tag), Some(words)) => words.item(tag).0,
+            _ => true,
+        };
         let state = ItemState {
             mode,
             shut,
@@ -1873,8 +1902,16 @@ trait MenuView: ModeView {
             offering: self.offered().get().is_some(),
             text_chord,
             window,
+            app_enabled,
         };
         menu_actions::enabled(action, state)
+    }
+
+    /// The check mark the app's item `app` shows, by the checked bit the
+    /// window published for it; `None` for an item that is not checkable,
+    /// whose state the view leaves alone.
+    fn check_mark(&self, app: Option<ItemTag>) -> Option<bool> {
+        self.commands()?.item(app?).1
     }
 
     /// Run `action` ([`menu_actions::act`]), `app` the app's item its
@@ -2233,17 +2270,20 @@ impl MenuView for TextView {
             host.menu_took(at);
         }
     }
+
+    fn commands(&self) -> Option<&CommandWords> {
+        self.ivars().host.get().map(|host| host.commands())
+    }
 }
 
 /// The app's item `sender` is, when it is one of the bar's: a menu item
-/// that sends `kuiCommand:` with a tag naming its command
-/// ([`crate::app::menu::tag`]).
+/// that sends `kuiCommand:` with a tag naming its command ([`ItemTag`]).
 fn bar_item(sender: Option<&AnyObject>) -> Option<CommandId> {
     let item = sender?.downcast_ref::<NSMenuItem>()?;
     if item.action() != Some(sel!(kuiCommand:)) {
         return None;
     }
-    crate::app::menu::command(item.tag())
+    ItemTag::from_tag(item.tag()).map(|tag| tag.id)
 }
 
 /// Whether `item`'s chord is one a text field types
@@ -2994,6 +3034,8 @@ mod tests {
         taken: Cell<u32>,
         /// Each command sent, with its mark and its repeat flag, in order.
         sent: RefCell<Vec<(Command, u32, bool)>>,
+        /// The window's menu words.
+        words: CommandWords,
     }
 
     impl FakeView {
@@ -3030,6 +3072,7 @@ mod tests {
                 pasted: RefCell::new(Vec::new()),
                 taken: Cell::new(0),
                 sent: RefCell::new(Vec::new()),
+                words: CommandWords::new(),
             }
         }
 
@@ -3221,6 +3264,10 @@ mod tests {
             self.calls
                 .borrow_mut()
                 .push((Call::Took(at), self.in_force()));
+        }
+
+        fn commands(&self) -> Option<&CommandWords> {
+            Some(&self.words)
         }
     }
 
@@ -4185,7 +4232,7 @@ mod tests {
     #[test]
     fn an_offer_takes_the_latest_snapshot_first() {
         let view = menu_view(ImeMode::Text);
-        let remove = |view: &FakeView| view.validate(MenuAction::App, true, false);
+        let remove = |view: &FakeView| view.validate(MenuAction::App, None, true, false);
         assert!(!remove(&view), "greyed while the field has the focus");
         view.pending.set(Some(snapshot(ImeMode::Disabled, 0)));
         for (command, window_key) in [(false, true), (true, false)] {
@@ -4215,9 +4262,12 @@ mod tests {
         view.shut.set(true);
         for action in MENU_ACTIONS {
             assert_eq!(view.act(action, Some(CommandId(1)), true), Act::Nothing);
-            assert!(!view.validate(action, false, true), "{action:?}");
+            assert!(!view.validate(action, None, false, true), "{action:?}");
             view.offered.set(Some(offered(false)));
-            assert!(!view.validate(action, false, true), "{action:?} offered");
+            assert!(
+                !view.validate(action, None, false, true),
+                "{action:?} offered"
+            );
         }
         let calls = menu_calls(&view);
         assert!(
@@ -4250,17 +4300,20 @@ mod tests {
     fn validation_reads_what_the_view_holds_and_takes_no_snapshot() {
         use MenuAction::{App, Copy, Cut, Minimize, Paste};
         let view = menu_view(ImeMode::Text);
-        assert!(!view.validate(Copy, false, false), "nothing selected");
+        assert!(!view.validate(Copy, None, false, false), "nothing selected");
         view.take_snapshot(&selecting());
-        assert!(view.validate(Cut, false, false) && view.validate(Copy, false, false));
+        assert!(view.validate(Cut, None, false, false) && view.validate(Copy, None, false, false));
         view.pending.set(Some(snapshot(ImeMode::Password, 0)));
-        assert!(view.validate(Copy, false, false), "by the mode it holds");
+        assert!(
+            view.validate(Copy, None, false, false),
+            "by the mode it holds"
+        );
         assert!(view.pending.take().is_some(), "no snapshot taken");
         assert!(
-            !view.validate(App, true, false),
+            !view.validate(App, None, true, false),
             "Command-Delete in a field"
         );
-        assert!(view.validate(App, false, false), "the control");
+        assert!(view.validate(App, None, false, false), "the control");
         let view = menu_view(ImeMode::Password);
         view.take_snapshot(&{
             let mut secure = selecting();
@@ -4269,14 +4322,73 @@ mod tests {
             }
             secure
         });
-        assert!(!view.validate(Copy, false, false), "a password, selected");
-        assert!(view.validate(Paste, false, false));
-        assert!(!view.validate(App, true, false));
+        assert!(
+            !view.validate(Copy, None, false, false),
+            "a password, selected"
+        );
+        assert!(view.validate(Paste, None, false, false));
+        assert!(!view.validate(App, None, true, false));
         let view = menu_view(ImeMode::Disabled);
-        assert!(view.validate(Copy, false, false), "a list copies");
-        assert!(view.validate(App, true, false), "no field: Command-Delete");
-        assert!(!view.validate(Minimize, false, false));
-        assert!(view.validate(Minimize, false, true), "the window's answer");
+        assert!(view.validate(Copy, None, false, false), "a list copies");
+        assert!(
+            view.validate(App, None, true, false),
+            "no field: Command-Delete"
+        );
+        assert!(!view.validate(Minimize, None, false, false));
+        assert!(
+            view.validate(Minimize, None, false, true),
+            "the window's answer"
+        );
+    }
+
+    /// An app's item answers by the bits the window published for it, at
+    /// the places its tag names: a gated item the window disabled is greyed,
+    /// while offered too (its typed chord goes on to the window as a
+    /// key-down), and enabling it ungreys it; a checkable item shows the
+    /// window's check mark; an item neither gated nor checkable keeps its
+    /// answer and gets no mark; a field's chord stays greyed in a field
+    /// whatever the bits say.
+    #[test]
+    fn an_app_item_answers_by_the_window_s_words() {
+        use MenuAction::App;
+        let tag = |gated, checkable| {
+            Some(ItemTag {
+                id: CommandId(1),
+                gated,
+                checkable,
+            })
+        };
+        let (gated, checkable, plain) = (tag(Some(3), None), tag(None, Some(5)), tag(None, None));
+        let view = menu_view(ImeMode::Disabled);
+        assert!(view.validate(App, gated, false, false), "enabled at first");
+        assert_eq!(
+            view.check_mark(checkable),
+            Some(false),
+            "unchecked at first"
+        );
+        view.words.publish(!(1 << 3), 1 << 5);
+        assert!(!view.validate(App, gated, false, false), "disabled");
+        view.offered.set(Some(offered(false)));
+        assert!(
+            !view.validate(App, gated, false, false),
+            "disabled, offered"
+        );
+        view.offered.set(None);
+        assert!(
+            view.validate(App, tag(Some(4), None), false, false),
+            "its neighbour"
+        );
+        assert_eq!(view.check_mark(checkable), Some(true), "checked");
+        assert!(view.validate(App, checkable, false, false), "not gated");
+        assert_eq!(view.check_mark(gated), None, "not checkable: no mark");
+        assert!(view.validate(App, plain, false, false));
+        assert_eq!(view.check_mark(plain), None);
+        assert_eq!(view.check_mark(None), None, "no item of the bar");
+        view.words.publish(u64::MAX, 0);
+        assert!(view.validate(App, gated, false, false), "enabled again");
+        assert_eq!(view.check_mark(checkable), Some(false), "unchecked again");
+        let view = menu_view(ImeMode::Text);
+        assert!(!view.validate(App, gated, true, false), "a field's chord");
     }
 
     /// The view offers a chord to the menu only with Command held, in its
@@ -4293,12 +4405,15 @@ mod tests {
         const V: u16 = 9;
         let view = menu_view(ImeMode::Password);
         assert!(
-            !view.validate(MenuAction::Copy, false, false),
+            !view.validate(MenuAction::Copy, None, false, false),
             "greyed outside an offer"
         );
         let taken = view.offer(C, offered(false), true, true, || {
             assert!(view.offered.get().is_some(), "offering");
-            assert!(view.validate(MenuAction::Copy, false, false), "yes inside");
+            assert!(
+                view.validate(MenuAction::Copy, None, false, false),
+                "yes inside"
+            );
             let nested = view.offer(C, offered(false), true, true, || -> bool {
                 panic!("no offer inside an offer")
             });
@@ -4530,7 +4645,7 @@ mod tests {
             view.act(MenuAction::Undo, None, false);
             view.act(MenuAction::App, Some(CommandId(2)), false);
             for action in MENU_ACTIONS {
-                std::hint::black_box(view.validate(action, true, true));
+                std::hint::black_box(view.validate(action, None, true, true));
             }
             view.offer(8, offered(false), true, true, || {
                 view.act(MenuAction::Copy, None, false);

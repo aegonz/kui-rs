@@ -16,7 +16,9 @@ workspace = true
 # `kui` is its one KUI dependency, normal and dev (M1 exit 1, kui-core's
 # `tests/dependency_gate.rs`).
 [dependencies]
-kui.workspace = true
+# The facade's reserved `table` and `actions` features, empty until MT-12
+# and MT-27 fill them.
+kui = { workspace = true, features = ["table", "actions"] }
 
 [dev-dependencies]
 # The tests run kui-app's harness through `kui::testing`, and the login

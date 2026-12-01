@@ -1067,8 +1067,11 @@ impl CoreWindow {
     /// time it changes (after a dispatch, a frame and a hover re-test), and
     /// its background colour after the frame's present call. A runner
     /// passes its window's cell; without one the cursor stays with the
-    /// phases ([`Phases::take_cursor`]). The IME mode (whether the focus
-    /// takes text) is no host call: it rides in the text client's
+    /// phases ([`Phases::take_cursor`]). The window's menu words (the app's
+    /// items it enables and checks, [`Lease::set_command_enabled`]) go to
+    /// the cell's [`HostCallCell::commands`] at the end of each step that
+    /// changed them, a covered window's too. The IME mode (whether the
+    /// focus takes text) is no host call: it rides in the text client's
     /// snapshot ([`Self::with_ime_slot`]).
     #[must_use]
     pub fn with_host_calls(mut self, calls: Arc<HostCallCell>) -> Self {
@@ -1529,7 +1532,8 @@ impl CoreWindow {
     /// window, which keeps it for a Paste read before it reached the host,
     /// not copied), and the beep a command nothing handled owes: a lock and
     /// a wake only then. The pasteboard is written on the main thread, so
-    /// this thread never waits on it.
+    /// this thread never waits on it. Then the menu words, when they
+    /// changed ([`Self::publish_commands`]).
     fn send_host_calls(&mut self) {
         let calls = HostCalls {
             cursor: self.phases.take_cursor().map(cursor),
@@ -1539,6 +1543,19 @@ impl CoreWindow {
         };
         if let Some(cell) = &self.host_calls {
             cell.write(calls);
+        }
+        self.publish_commands();
+    }
+
+    /// The window's menu words to the host's menu when a write changed
+    /// them ([`Phases::take_command_words`]): one compare, then two relaxed
+    /// stores. No wake: the menu reads them as it opens and as it matches a
+    /// chord. Without a host-call cell they stay with the phases.
+    fn publish_commands(&mut self) {
+        if let Some(cell) = &self.host_calls
+            && let Some((enabled, checked)) = self.phases.take_command_words()
+        {
+            cell.commands().publish(enabled, checked);
         }
     }
 
@@ -1843,8 +1860,14 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
     /// clean build) and after a flags change that asks for no frame, so a
     /// still pointer does not wait for the next input to leave what moved
     /// away. It reads plain fields: no atomic and no clock.
+    ///
+    /// Covered, the step that ran before (an ingest's apply, an event's
+    /// handler) builds no frame: its menu words go out here
+    /// ([`Self::publish_commands`]). Uncovered, the hover's re-test sends
+    /// them.
     fn next_wake(&mut self, now: Instant) -> ControlFlow {
         if self.occluded {
+            self.publish_commands();
             return ControlFlow::Break;
         }
         self.rehover(now);

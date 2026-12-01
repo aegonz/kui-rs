@@ -95,7 +95,7 @@ use std::time::Instant;
 use kui_app::{WindowOptions, run};
 use kui_core::input::{Command, Event, Handled, Modifiers, TextEvent};
 use kui_core::node::NodeFlags;
-use kui_core::phase::{Body, EventCx, Lease, TextInputCx};
+use kui_core::phase::{Body, Config, EventCx, Lease, TextInputCx};
 use kui_types::{
     CheckedBar, Color, CommandId, ImeSnapshotLocal, Item, Menu, NamedKey, Point, Rect, Size,
     Utf16Range, assert_bar,
@@ -376,7 +376,10 @@ fn main() -> ExitCode {
         title: "kui: menu edit".to_owned(),
         size: Size::new(480.0, 240.0),
         background: Color::rgb(24, 24, 28),
-        menu_bar: BAR,
+        config: Config {
+            menu_bar: &BAR,
+            ..Config::default()
+        },
         ..WindowOptions::default()
     };
     match run(options, |lease| Field::new(lease)) {

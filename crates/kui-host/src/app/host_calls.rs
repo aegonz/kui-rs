@@ -36,6 +36,11 @@
 //! the take finds the cell clean and wakes the host again; one that lands
 //! before it is in the take. The lock orders the calls themselves; the `queued` flag only
 //! decides whether a wake is owed.
+//!
+//! The cell also holds the window's menu words ([`HostCallCell::commands`]):
+//! not a call, but the state the window's text view reads when AppKit
+//! validates an app's item. The window stores them when they change, with
+//! no lock and no wake.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -44,6 +49,7 @@ use parking_lot::Mutex;
 use winit::window::{CursorGrabMode, CursorIcon, Window};
 
 use crate::app::clipboard::{ClipboardError, ClipboardService};
+use crate::app::menu::CommandWords;
 use crate::window::WindowId;
 use kui_types::Color;
 
@@ -147,6 +153,26 @@ pub enum HostCall {
     Beep,
 }
 
+/// How hard the process keeps working while the user is not looking at it:
+/// whether the OS may slow its timers and park it (App Nap on macOS).
+///
+/// It is process-wide, and the newest write wins. Off by default, so the
+/// OS saves power as usual. The host gives it effect later (MT-26b, on
+/// macOS through `beginActivityWithOptions:`); until then an app's setting
+/// is stored and has none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ProcessActivity {
+    /// The OS may slow and park the process as it likes.
+    #[default]
+    Off,
+    /// The process keeps its timers while hidden: it serves live data the
+    /// user acts on (orders working, alerts set).
+    Live,
+    /// As [`Self::Live`], and the OS also keeps its timers' latency low.
+    LatencyCritical,
+}
+
 /// Where a [`HostCallCell`] sends its wake: in production the window's
 /// main-thread wake source, or the host's event-loop proxy for a window
 /// with none; either wakes the run loop without waiting.
@@ -171,6 +197,8 @@ pub struct HostCallCell {
     /// (the main thread in an app; a test's own thread in the harness and
     /// the tests), so `Relaxed`.
     clipboard_taken: AtomicU32,
+    /// The window's menu words ([`Self::commands`]).
+    commands: CommandWords,
     sink: Arc<dyn HostCallSink>,
 }
 
@@ -182,8 +210,15 @@ impl HostCallCell {
             calls: Mutex::new(HostCalls::default()),
             queued: AtomicBool::new(false),
             clipboard_taken: AtomicU32::new(0),
+            commands: CommandWords::new(),
             sink,
         }
+    }
+
+    /// The window's menu words: the window stores them as they change, its
+    /// text view reads them as AppKit validates an app's item.
+    pub const fn commands(&self) -> &CommandWords {
+        &self.commands
     }
 
     /// UI thread: fold `calls` into the cell and, when the cell was clean,

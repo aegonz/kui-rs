@@ -14,8 +14,10 @@
 //!   made by hand with U+007F's characters matches the other way, and the
 //!   A4 R2-1 window proof (2026-11-28) shows a typed one does not;
 //! - every item's title, action, key equivalent and modifiers, tag and
-//!   target, in the bar's order; the Window and Services menus are the
-//!   application's; window tabbing is off;
+//!   target, in the bar's order; an item's hint shows after its title,
+//!   "Buy (B)", with no key equivalent; a tag names its item's places
+//!   among the gated and checkable items; the Window and Services menus are
+//!   the application's; window tabbing is off;
 //! - key-downs, with the characters the window server gives them, reach
 //!   their actions as AppKit's menus send them: Cmd-Z `undo:`, Shift-Cmd-Z
 //!   `redo:` and not `undo:`, Cmd-C `copy:`, each of the app's chords (a
@@ -51,7 +53,7 @@ mod mac {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use kui_host::app::menu::{MenuBar, command, tag};
+    use kui_host::app::menu::{ItemTag, MenuBar};
     use kui_host::app::quit::QuitRequests;
     use kui_types::{CheckedBar, CommandId, Item, Menu, Modifiers, NamedKey, assert_bar};
     use objc2_06::rc::{Retained, autoreleasepool};
@@ -70,6 +72,7 @@ mod mac {
     const SEND: CommandId = CommandId(8);
     const GRID: CommandId = CommandId(9);
     const REMOVE: CommandId = CommandId(10);
+    const BUY: CommandId = CommandId(11);
 
     /// An app's bar: an item in the app menu, a File menu before Edit, and
     /// a View menu between Edit and Window. The anchor: it keeps the rules.
@@ -87,9 +90,12 @@ mod mac {
         Menu::Edit,
         Menu::new(
             "View",
-            &[Item::new("Show Grid", GRID)
-                .function(6, PRIMARY.with(Modifiers::ALT))
-                .checkable()],
+            &[
+                Item::new("Show Grid", GRID)
+                    .function(6, PRIMARY.with(Modifiers::ALT))
+                    .checkable(),
+                Item::new("Buy", BUY).hint("B").gated(),
+            ],
         ),
         Menu::Window,
     ]);
@@ -226,6 +232,16 @@ mod mac {
         .collect()
     }
 
+    /// The tag the bar gives its item `id` ([`ItemTag`]).
+    fn tag(id: CommandId) -> isize {
+        ItemTag::of(id, BAR.index()).tag()
+    }
+
+    /// The command a tag names.
+    fn command(tag: isize) -> Option<CommandId> {
+        ItemTag::from_tag(tag).map(|tag| tag.id)
+    }
+
     /// Each of `menu`'s items: its title, action, key equivalent with its
     /// modifiers, tag, and whether it has a target; `---` for a separator.
     fn described(menu: &NSMenu) -> Vec<String> {
@@ -300,10 +316,14 @@ mod mac {
                 "Paste | paste: | cmd+\"v\" | 0".to_owned(),
                 "Select All | selectAll: | cmd+\"a\" | 0".to_owned(),
             ],
-            &[format!(
-                "Show Grid | kuiCommand: | opt+cmd+\"\\u{{f709}}\" | {}",
-                tag(GRID)
-            )],
+            &[
+                format!(
+                    "Show Grid | kuiCommand: | opt+cmd+\"\\u{{f709}}\" | {}",
+                    tag(GRID)
+                ),
+                // A hint is shown, never a key equivalent.
+                format!("Buy (B) | kuiCommand: |  | {}", tag(BUY)),
+            ],
             &[
                 "Minimize | performMiniaturize: | cmd+\"m\" | 0".to_owned(),
                 "Zoom | performZoom: |  | 0".to_owned(),
@@ -327,6 +347,14 @@ mod mac {
         // The tags name their items.
         assert_eq!(command(item(&submenu(main, 0), 2).tag()), Some(SETTINGS));
         assert_eq!(command(item(&submenu(main, 3), 0).tag()), Some(GRID));
+        // And their places: Show Grid the first checkable item, Buy the
+        // first gated one.
+        let places = |at| {
+            let tag = ItemTag::from_tag(item(&submenu(main, 3), at).tag()).expect("a tag");
+            (tag.gated, tag.checkable)
+        };
+        assert_eq!(places(0), (None, Some(0)));
+        assert_eq!(places(1), (Some(0), None));
         let same = |a: Option<Retained<NSMenu>>, b: &NSMenu| {
             a.is_some_and(|a| std::ptr::eq(Retained::as_ptr(&a), b))
         };

@@ -221,6 +221,7 @@ pub struct Item {
     shortcut: Option<Shortcut>,
     gated: bool,
     checkable: bool,
+    hint: Option<&'static str>,
 }
 
 impl Item {
@@ -231,6 +232,7 @@ impl Item {
         shortcut: None,
         gated: false,
         checkable: false,
+        hint: None,
     };
 
     /// An item titled `title` that sends [`Command::App`] with `id`.
@@ -241,6 +243,7 @@ impl Item {
             shortcut: None,
             gated: false,
             checkable: false,
+            hint: None,
         }
     }
 
@@ -273,8 +276,8 @@ impl Item {
     }
 
     /// The app may disable it at run time; it starts enabled. A disabled
-    /// item runs nothing on macOS; whether its shortcut then reaches the
-    /// focused view as a key is still to be shown in a window.
+    /// item is greyed and runs nothing, and on macOS its typed chord goes
+    /// on to the window as a key-down (a window run showed, 2026-11-28).
     #[must_use]
     pub const fn gated(mut self) -> Self {
         self.gated = true;
@@ -286,6 +289,17 @@ impl Item {
     #[must_use]
     pub const fn checkable(mut self) -> Self {
         self.checkable = true;
+        self
+    }
+
+    /// With `text` shown after its title in parentheses, "Buy (B)": the
+    /// key a hotkey outside the menu answers, for display only. It is never
+    /// the item's key equivalent, so it holds no chord and no rule compares
+    /// it with another item's; a hotkey the app remaps later leaves it as
+    /// declared.
+    #[must_use]
+    pub const fn hint(mut self, text: &'static str) -> Self {
+        self.hint = Some(text);
         self
     }
 
@@ -317,6 +331,11 @@ impl Item {
     /// Whether the app may check it.
     pub const fn is_checkable(&self) -> bool {
         self.checkable
+    }
+
+    /// The text shown after its title ([`Self::hint`]).
+    pub const fn hint_text(&self) -> Option<&'static str> {
+        self.hint
     }
 }
 
@@ -412,10 +431,13 @@ pub const STANDARD_BAR: &[Menu] = &[Menu::app(&[]), Menu::Edit, Menu::Window];
 
 const PRIMARY: Modifiers = Modifiers::PRIMARY;
 
-/// Chords the platform keeps whatever the bar holds: macOS's default
-/// shortcuts that hold Command, not every shortcut a user can set.
+/// Chords this platform keeps whatever the bar holds, which [`check_bar`]
+/// refuses ([`MenuRule::Reserved`]): its default shortcuts that hold the
+/// primary modifier, not every shortcut a user can set. The list is the
+/// build target's. This is macOS's; a target with no list yet keeps none,
+/// and each host adds its own as it lands.
 ///
-/// The view and AppKit keep Cmd-period (cancel), Control-Cmd-F (full
+/// On macOS the view and AppKit keep Cmd-period (cancel), Control-Cmd-F (full
 /// screen) and Control-Cmd-Space (the character viewer). The system's hot
 /// keys take these before any app sees them: Cmd-Space and Option-Cmd-Space
 /// (Spotlight and the Finder's search window), Control-Cmd-Q (lock the
@@ -429,6 +451,7 @@ const PRIMARY: Modifiers = Modifiers::PRIMARY;
 /// Control-Cmd-# and Control-Cmd-$. macOS keeps Cmd-? (Shift-Cmd-/ on a US
 /// layout) to show the Help menu: after the first one the window server
 /// sends, a menu holding it no longer takes it.
+#[cfg(target_os = "macos")]
 pub const RESERVED_CHORDS: &[Shortcut] = &[
     Shortcut::char('.', PRIMARY),
     Shortcut::char('f', PRIMARY.with(Modifiers::META)),
@@ -452,8 +475,17 @@ pub const RESERVED_CHORDS: &[Shortcut] = &[
     Shortcut::char('?', PRIMARY),
 ];
 
+/// Chords this platform keeps whatever the bar holds: none known on this
+/// target yet. macOS's list is the only one so far.
+#[cfg(not(target_os = "macos"))]
+pub const RESERVED_CHORDS: &[Shortcut] = &[];
+
 /// The app's items it may disable and check at run time, each by its
 /// place: the bit a window keeps for it.
+///
+/// The bits are per window, and the menu shows the key window's. With
+/// more than one window (W9), each window's own writer sets its bits from
+/// state every window reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CommandIndex {
     gated: [CommandId; CommandIndex::MAX],
@@ -526,14 +558,15 @@ pub enum MenuRule {
     AppMenuFirst,
     /// The Edit or the Window menu appears twice.
     Repeated,
-    /// A menu or an item has no title (or one of only white space).
+    /// A menu or an item has no title (or one of only white space), or an
+    /// item's hint is empty or only white space.
     Untitled,
     /// One of the app's menus is titled Edit or Window (in any ASCII case,
     /// white space around it ignored as [`str::trim`] reads it) while that
     /// built-in menu is in the bar: AppKit finds the built-in menus by
     /// their titles to add its own items.
     BuiltInTitle,
-    /// A separator has a shortcut, a gate or a check.
+    /// A separator has a shortcut, a gate, a check or a hint.
     SeparatorHolds,
     /// An id another item already has.
     SameId,
@@ -550,7 +583,7 @@ pub enum MenuRule {
     /// could not tell it from the chord without Shift, or, for Backspace, no
     /// window has shown yet that it can.
     ShiftedKey,
-    /// A shortcut the platform keeps ([`RESERVED_CHORDS`]).
+    /// A shortcut this platform keeps ([`RESERVED_CHORDS`]).
     Reserved,
     /// A shortcut another item, or a built-in item, already holds.
     SameChord,
@@ -579,11 +612,11 @@ impl MenuRule {
         match self {
             Self::AppMenuFirst => "the app menu must be the bar's first menu, and its only one",
             Self::Repeated => "the Edit and Window menus may each appear once",
-            Self::Untitled => "a menu or an item needs a title",
+            Self::Untitled => "a menu or an item needs a title, and a hint some text",
             Self::BuiltInTitle => {
                 "an app's menu may not take the title of a built-in menu the bar holds"
             }
-            Self::SeparatorHolds => "a separator takes no shortcut, gate or check",
+            Self::SeparatorHolds => "a separator takes no shortcut, gate, check or hint",
             Self::SameId => "another item already has this id",
             Self::NoPrimary => "a shortcut must hold the primary modifier",
             Self::UpperCase => {
@@ -598,7 +631,7 @@ impl MenuRule {
                 "Shift goes with a letter from a to z, a function key, or a named key but Enter \
              and Backspace (for another character key, write the character Shift types)"
             }
-            Self::Reserved => "the platform keeps this shortcut",
+            Self::Reserved => "this platform keeps this shortcut",
             Self::SameChord => "another item already holds this shortcut",
             Self::TooManyGated => "a bar may gate at most 64 items",
             Self::TooManyCheckable => "a bar may make at most 64 items checkable",
@@ -628,6 +661,10 @@ pub struct CheckedBar {
 }
 
 impl CheckedBar {
+    /// [`STANDARD_BAR`], checked: the bar a window has unless its app
+    /// declares one.
+    pub const STANDARD: Self = assert_bar(STANDARD_BAR);
+
     /// `bar`, if it keeps the rules; the first rule it breaks if not
     /// ([`check_bar`]).
     pub const fn new(bar: &'static [Menu]) -> Result<Self, MenuError> {
@@ -682,7 +719,8 @@ pub const fn assert_bar(bar: &'static [Menu]) -> CheckedBar {
 /// the app menu comes first and only once; Edit and Window at most once
 /// each; every menu of the app's has a title, and not Edit's or Window's
 /// while that menu is in the bar. A separator holds nothing; every other
-/// item has a title and an id no earlier item has; its shortcut, if any,
+/// item has a title, a hint (if any) that is not blank, and an id no
+/// earlier item has; its shortcut, if any,
 /// holds [`Modifiers::PRIMARY`], so the host can offer every chord the bar
 /// owns to its menus first; a shortcut's character is not a control
 /// character, not a letter from `A` to `Z`, and none of AppKit's
@@ -690,7 +728,7 @@ pub const fn assert_bar(bar: &'static [Menu]) -> CheckedBar {
 /// a function key is F1 to F20 by its number, and a named key is one a
 /// menu takes ([`ShortcutKey::Named`]); Shift goes only with a letter from `a`
 /// to `z`, a function key or a named key but Enter and Backspace; no item
-/// takes a [`RESERVED_CHORDS`] one; no two items, the built-in ones of the
+/// takes one this platform keeps ([`RESERVED_CHORDS`]); no two items, the built-in ones of the
 /// menus present included, share a shortcut; at most [`CommandIndex::MAX`]
 /// items are gated and as many checkable. The error is the first menu or
 /// item, in the bar's order, that breaks a rule, with the first rule it
@@ -924,7 +962,7 @@ const fn listed(chords: &[Shortcut], chord: Shortcut) -> bool {
 /// The first rule `item`, the `i`th of `bar[m]`, breaks.
 const fn item_rule(bar: &[Menu], m: usize, i: usize, item: &Item) -> Option<MenuRule> {
     let Some(id) = item.id else {
-        let holds = item.shortcut.is_some() || item.gated || item.checkable;
+        let holds = item.shortcut.is_some() || item.gated || item.checkable || item.hint.is_some();
         return if holds {
             Some(MenuRule::SeparatorHolds)
         } else {
@@ -932,6 +970,11 @@ const fn item_rule(bar: &[Menu], m: usize, i: usize, item: &Item) -> Option<Menu
         };
     };
     if blank(item.title) {
+        return Some(MenuRule::Untitled);
+    }
+    if let Some(hint) = item.hint
+        && blank(hint)
+    {
         return Some(MenuRule::Untitled);
     }
     if earlier(bar, m, i, Probe::Id(id)) {
@@ -1135,6 +1178,44 @@ mod tests {
         assert_eq!(BAR.menus(), APP_BAR);
         assert_eq!(CheckedBar::new(APP_BAR), Ok(BAR));
         assert_eq!(*BAR.index(), index);
+        // The bar a window has by default.
+        assert_eq!(CheckedBar::STANDARD.menus(), STANDARD_BAR);
+        assert_eq!(*CheckedBar::STANDARD.index(), CommandIndex::EMPTY);
+    }
+
+    /// A hint is shown, never pressed: it rides on the item beside its
+    /// title, two items may show the same one, with a shortcut or without,
+    /// a separator holds none, and a blank one is refused as a blank title
+    /// is.
+    #[test]
+    fn a_hint_is_for_display_only() {
+        let buy = Item::new("Buy", CommandId(10)).hint("B");
+        assert_eq!(buy.hint_text(), Some("B"));
+        assert_eq!(buy.title(), "Buy", "the title stays its own");
+        assert_eq!(buy.shortcut(), None, "a hint is no shortcut");
+        assert_eq!(Item::new("Sell", CommandId(11)).hint_text(), None);
+        let shown: &'static [Item] = const {
+            &[
+                Item::new("Buy", CommandId(10)).hint("B"),
+                Item::new("Buy More", CommandId(11))
+                    .hint("B")
+                    .key('b', PRIMARY),
+            ]
+        };
+        assert!(
+            check_bar(&[Menu::app(shown)]).is_ok(),
+            "the same hint twice"
+        );
+        refused(
+            &[Menu::app(const { &[Item::SEPARATOR.hint("B")] })],
+            0,
+            Some(0),
+            MenuRule::SeparatorHolds,
+        );
+        for blank in ["", " \u{3000}"] {
+            let items: &'static [Item] = Box::leak(Box::new([buy.hint(blank)]));
+            refused(&[Menu::app(items)], 0, Some(0), MenuRule::Untitled);
+        }
     }
 
     #[test]
@@ -1531,7 +1612,8 @@ mod tests {
         ] {
             assert!(check_bar(&one(good)).is_ok(), "{good:?}");
         }
-        // Cmd-? is the Help menu's.
+        // Cmd-? is the Help menu's on macOS.
+        #[cfg(target_os = "macos")]
         refused(&one(item.key('?', PRIMARY)), 0, Some(0), MenuRule::Reserved);
     }
 
@@ -1704,13 +1786,15 @@ mod tests {
             MenuRule::SameId,
         );
         // A reserved chord two items hold is reported as reserved, at the
-        // first.
+        // first (macOS's Cmd-period).
+        #[cfg(target_os = "macos")]
         let reserved: &'static [Item] = const {
             &[
                 Item::new("Stop", CommandId(10)).key('.', PRIMARY),
                 Item::new("Halt", CommandId(11)).key('.', PRIMARY),
             ]
         };
+        #[cfg(target_os = "macos")]
         refused(
             &[Menu::app(&[]), Menu::new("Trade", reserved)],
             1,
@@ -1765,6 +1849,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn the_platform_s_chords_are_reserved() {
         let item = Item::new("Mine", CommandId(10));
         let one = |item: Item| -> Vec<Menu> { vec![Menu::app(Box::leak(Box::new([item])))] };
