@@ -524,7 +524,7 @@ impl Rig {
     }
 }
 
-/// The field draws and shapes one bullet per `char`, never the text or any
+/// The field draws and shapes one bullet per grapheme, never the text or any
 /// prefix of it, while the value the app reads is the real text; the plain
 /// field beside it shapes its own text (the probe's positive control).
 #[test]
@@ -630,6 +630,57 @@ fn caret_selection_and_clicks_follow_the_bullets_in_a_multibyte_password() {
             rig.value().selection().range(),
             byte..byte,
             "click on edge {k}"
+        );
+    }
+}
+
+/// In "e\u{301}🇺🇸x" (an e with a combining accent, a flag of two regional
+/// indicators, an x: 3, 8 and 1 bytes; 2, 4 and 1 UTF-16 units) the field
+/// draws three bullets, one per grapheme, not one per `char` (five); the
+/// caret steps over each grapheme whole, and the answer gives a UTF-16 unit
+/// inside a grapheme its grapheme's start edge.
+#[test]
+fn a_password_draws_one_bullet_per_grapheme() {
+    let password = "e\u{301}\u{1F1FA}\u{1F1F8}x";
+    let edges = [0, 3, 11, 12];
+    let mut rig = Rig::new(true, password);
+    rig.focus(rig.password);
+    rig.send(&tap(NamedKey::Home, Modifiers::NONE));
+    assert!(rig.shaped(&bullets(3)).0, "three bullets drawn");
+    assert!(!rig.shaped(&bullets(5)).0, "no bullet per char");
+    let stops = rig.stops(&bullets(3));
+    assert_eq!(stops.len(), 4, "one stop per bullet edge");
+
+    let first = rig.take().text.expect("the password field answers");
+    let left = first.visible.origin.x;
+    for (k, &byte) in edges.iter().enumerate() {
+        let value = rig.value();
+        assert_eq!(value.selection().range(), byte..byte, "caret at edge {k}");
+        let answer = rig.take().text.expect("the password field answers");
+        assert!(
+            near(answer.caret.origin.x - left, stops[k].round() / SCALE),
+            "edge {k}: caret {} against the bullet edge {}",
+            answer.caret.origin.x - left,
+            stops[k].round() / SCALE
+        );
+        rig.send(&tap(NamedKey::ArrowRight, Modifiers::NONE));
+    }
+
+    // The window holds the seven units: the accent's boundary is the e's
+    // bullet's start edge, and each of the flag's four units the flag's.
+    let answer = rig.take().text.unwrap();
+    assert_eq!(answer.utf16_len, 7);
+    assert_eq!((answer.window_start, answer.window_len), (0, 7));
+    let expected = [
+        stops[0], stops[0], stops[1], stops[1], stops[1], stops[1], stops[2], stops[3],
+    ];
+    let got: Vec<f32> = answer.advances().iter().map(|x| x - left).collect();
+    assert_eq!(got.len(), expected.len());
+    for (unit, (&x, &stop)) in got.iter().zip(&expected).enumerate() {
+        assert!(
+            near(x, stop / SCALE),
+            "boundary {unit}: {x} against {}",
+            stop / SCALE
         );
     }
 }

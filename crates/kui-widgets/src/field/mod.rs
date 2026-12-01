@@ -37,7 +37,8 @@
 //! - **Zero literal colours:** every quad and glyph resolves through
 //!   [`crate::Look`] palette [`Token`]s.
 //! - **Password fields ([`TextField::secure`]):** the field draws one bullet
-//!   (U+2022) per `char` of its text, from a buffer the body reuses, and
+//!   (U+2022) per grapheme of its text (a letter with its accents, a flag or
+//!   an emoji sequence is one), from a buffer the body reuses, and
 //!   shapes only the bullets, so the text never reaches the text engine. The
 //!   caret stops are the bullets' with each byte offset replaced by the
 //!   text's own at that bullet, so the caret, the selection and the clicks
@@ -68,7 +69,7 @@ use kui_core::phase::{
     PropsCx, Rd, State as CoreState, StateCx, StateId, TextInputCx, lane,
 };
 use kui_records::{KindId, RowIndex, RowKind, RowLocal};
-use kui_text::edit::{Applied, Edit, EditBuffer, PlainLine, Selection};
+use kui_text::edit::{Applied, Edit, EditBuffer, PlainLine, Selection, grapheme_starts};
 use kui_text::{ShapedText, StyleId, TextEngine, TextOverflow};
 use kui_types::Rect;
 
@@ -131,13 +132,13 @@ pub const DEFAULT_FIELD_MAX_BYTES: usize = 2 * 1024;
 /// Caret thickness in logical points (`1 pt`, snapped to at least `1 px`).
 const CARET_WIDTH_PT: f32 = 1.0;
 
-/// What a password field draws for each `char` of its text: the bullet the
-/// core puts in a secure answer's window ([`ImeSnapshotLocal::BULLET`]).
+/// What a password field draws for each grapheme of its text: the bullet
+/// the core puts in a secure answer's window ([`ImeSnapshotLocal::BULLET`]).
 const BULLET: char = '\u{2022}';
 const _: () = assert!(BULLET as u32 == ImeSnapshotLocal::BULLET as u32);
 
-/// The bullets a password field's buffers hold room for at first, so
-/// passwords up to that many `char`s never grow them.
+/// The bullets a password field's buffers hold room for at first, so a
+/// password of up to that many bytes never grows them.
 const MASK_RESERVE: usize = 64;
 
 /// An action callback for [`TextField::on_change`] or [`TextField::on_submit`]:
@@ -807,7 +808,8 @@ impl<Src, OnChg, OnSub> TextField<Src, OnChg, OnSub> {
     /// (`false`, a "show password" toggle).
     ///
     /// A password field:
-    /// - draws one bullet (U+2022) per `char` of its text, never the text,
+    /// - draws one bullet (U+2022) per grapheme of its text (a letter with
+    ///   its accents, a flag or an emoji sequence is one), never the text,
     ///   and shapes only the bullets; the caret, the selection and a click
     ///   land on the bullets' edges. The placeholder still shows as given;
     /// - moves and deletes by word (Option-Arrow, Option-Backspace) to the
@@ -1197,9 +1199,10 @@ fn to_u32(n: usize) -> u32 {
     u32::try_from(n).unwrap_or(u32::MAX)
 }
 
-/// A password field's drawn text: one [`BULLET`] per `char` of `text` into
-/// `bullets`, and the byte offset in `text` of each bullet edge into
-/// `bounds` (`chars + 1` of them, `0` to `text.len()`). `O(n)`; both are
+/// A password field's drawn text: one [`BULLET`] per grapheme of `text`
+/// ([`grapheme_starts`]) into `bullets`, and the byte offset in `text` of
+/// each bullet edge into `bounds` (`graphemes + 1` of them, `0` to
+/// `text.len()`): the grapheme boundaries the caret sits on. `O(n)`; both are
 /// reused, and grow (to at least [`MASK_RESERVE`] bullets) only when the
 /// text outgrows them, so a steady frame allocates nothing.
 fn mask(text: &str, bullets: &mut String, bounds: &mut Vec<u32>) {
@@ -1209,7 +1212,7 @@ fn mask(text: &str, bullets: &mut String, bounds: &mut Vec<u32>) {
     if bounds.capacity() < edges {
         bounds.reserve(edges.next_power_of_two().max(MASK_RESERVE + 1));
     }
-    bounds.extend(text.char_indices().map(|(at, _)| to_u32(at)));
+    bounds.extend(grapheme_starts(text).map(to_u32));
     bounds.push(to_u32(text.len()));
     let want = (bounds.len() - 1) * BULLET.len_utf8();
     if bullets.len() > want {
@@ -1307,9 +1310,9 @@ struct AnswerGeometry {
 /// A password field's answer's geometry, after [`answer_text`]: the caret,
 /// the selection's start and visible union, the visible part, and the
 /// window around the marked text's start, else the selection's start, with
-/// a bullet for each of its UTF-16 units and the x of each unit boundary,
-/// the bullets' edges (a unit inside a surrogate pair takes its character's
-/// start). `stops` holds the bullets' stops with the text's byte offsets
+/// a bullet for each of its UTF-16 units (the host's text system counts
+/// units, not graphemes) and the x of each unit boundary, the drawn
+/// bullets' edges: a unit inside a grapheme takes its grapheme's start. `stops` holds the bullets' stops with the text's byte offsets
 /// ([`CaretStopCache::remap`]).
 fn answer_geometry(
     answer: &mut ImeSnapshotLocal,
@@ -2561,10 +2564,12 @@ mod tests {
         assert_eq!(cache.bytes, vec![0]);
     }
 
-    /// One bullet per `char`, and the text's byte offset at each bullet
-    /// edge; a shorter text reuses both buffers without growing them.
+    /// One bullet per grapheme, and the text's byte offset at each bullet
+    /// edge: a letter and its combining accent, a flag (two regional
+    /// indicators) and an emoji joined by zero-width joiners are one bullet
+    /// each. A shorter text reuses both buffers without growing them.
     #[test]
-    fn mask_puts_a_bullet_per_char_and_keeps_the_texts_edges() {
+    fn mask_puts_a_bullet_per_grapheme_and_keeps_the_texts_edges() {
         let (mut bullets, mut bounds) = (String::new(), Vec::new());
         mask("a\u{e9}\u{1f600}b", &mut bullets, &mut bounds);
         assert_eq!(bullets, "\u{2022}\u{2022}\u{2022}\u{2022}");
@@ -2573,8 +2578,18 @@ mod tests {
         assert!(caps.0 >= MASK_RESERVE * 3 && caps.1 > MASK_RESERVE);
 
         mask("e\u{301}x", &mut bullets, &mut bounds);
-        assert_eq!(bullets, "\u{2022}\u{2022}\u{2022}");
-        assert_eq!(bounds, [0, 1, 3, 4]);
+        assert_eq!(bullets, "\u{2022}\u{2022}", "e and its accent, then x");
+        assert_eq!(bounds, [0, 3, 4]);
+        mask("\u{1f1fa}\u{1f1f8}!", &mut bullets, &mut bounds);
+        assert_eq!(bullets, "\u{2022}\u{2022}", "a flag, then !");
+        assert_eq!(bounds, [0, 8, 9]);
+        mask(
+            "\u{1f469}\u{200d}\u{1f469}\u{200d}\u{1f467}",
+            &mut bullets,
+            &mut bounds,
+        );
+        assert_eq!(bullets, "\u{2022}", "a family, one emoji sequence");
+        assert_eq!(bounds, [0, 18]);
         mask("", &mut bullets, &mut bounds);
         assert_eq!((bullets.as_str(), bounds.as_slice()), ("", &[0][..]));
         assert_eq!((bullets.capacity(), bounds.capacity()), caps);
@@ -2582,7 +2597,7 @@ mod tests {
 
     /// A password's stops are its bullets' with the text's byte offsets: a
     /// caret at a byte sits on its bullet's edge and a hit on an edge gives
-    /// the text's byte. A text of as many chars reuses the shape and only
+    /// the text's byte. A text of as many graphemes reuses the shape and only
     /// remaps; a plain ensure of the same bullets never reuses the remapped
     /// offsets (positive control: it reads the bullets' own).
     #[test]
@@ -2616,7 +2631,7 @@ mod tests {
             assert_eq!(cache.byte_for_stop_px(stops[k]), byte as usize, "edge {k}");
         }
 
-        // As many chars, other widths: the bullets' shape is reused.
+        // As many graphemes, other widths: the bullets' shape is reused.
         mask("abcd", &mut bullets, &mut bounds);
         let _ = cache.ensure(&mut engine, &bullets, style, 2.0, true);
         cache.remap(&bounds);
@@ -2633,6 +2648,42 @@ mod tests {
         cache.remap(&bounds);
         assert_eq!(cache.recomputes, 3);
         assert_eq!(cache.bytes, [0, 1, 2, 3, 4]);
+    }
+
+    /// A password's caret never lands inside a grapheme: a click on any
+    /// bullet edge gives a grapheme boundary of the text, and a byte inside
+    /// a grapheme (the accent after its letter, a flag's second indicator)
+    /// draws at its grapheme's start edge.
+    #[test]
+    fn a_password_caret_never_lands_inside_a_grapheme() {
+        let library = kui_text::testing::plex_sans();
+        let mut declared = kui_text::DeclaredStyles::new();
+        let style = declared.declare(
+            &kui_text::TextStyle::default()
+                .font_size(14.0)
+                .max_lines(1)
+                .overflow(TextOverflow::Visible),
+        );
+        let (mut engine, _) = TextEngine::prepared(&library, &declared);
+        let mut cache = CaretStopCache::new();
+        let (mut bullets, mut bounds) = (String::new(), Vec::new());
+        let text = "e\u{301}\u{1f1fa}\u{1f1f8}x";
+
+        mask(text, &mut bullets, &mut bounds);
+        let _ = cache.ensure(&mut engine, &bullets, style, 2.0, true);
+        cache.remap(&bounds);
+        assert_eq!(cache.bytes, [0, 3, 11, 12]);
+        assert_eq!(cache.stops.len(), 4, "three bullets' edges");
+        for &stop in &cache.stops {
+            let byte = cache.byte_for_stop_px(stop);
+            assert!(bounds.contains(&to_u32(byte)), "{byte} from {stop}");
+        }
+        assert_eq!(cache.stop_px_for_byte(1), cache.stops[0], "the accent");
+        assert_eq!(
+            cache.stop_px_for_byte(7),
+            cache.stops[1],
+            "the flag's second half"
+        );
     }
 
     /// A password field's paint lets go of the copy of its text that a

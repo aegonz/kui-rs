@@ -4,7 +4,7 @@ use kui_types::{EditDirection, EditUnit, MarkedClause, TextCommand, Utf16Range};
 
 use super::{
     Applied, CaretMap, Composition, Edit, EditBehavior, EditBuffer, PlainLine, Selection,
-    is_grapheme_boundary,
+    grapheme_starts, is_grapheme_boundary,
 };
 
 use EditDirection::{Backward, Forward, Left, Right};
@@ -1528,6 +1528,33 @@ fn random_edits_keep_every_invariant() {
             check(&buffer, &mut rng, &context);
             check_applied(&before, &buffer, applied, edit, &context);
             check_text(&before, &buffer, edit, &context);
+        }
+    }
+}
+
+/// One start per extended grapheme cluster (a letter and its combining
+/// accent, a flag, an emoji joined by zero-width joiners, a CR LF are one
+/// each), and the starts are exactly the buffer's grapheme boundaries
+/// short of the text's end.
+#[test]
+fn grapheme_starts_are_the_buffers_boundaries() {
+    let cases: [(&str, &[usize]); 6] = [
+        ("", &[]),
+        ("a\u{e9}\u{1f600}b", &[0, 1, 3, 7]),
+        ("e\u{301}x", &[0, 3]),
+        ("\u{1f1fa}\u{1f1f8}!", &[0, 8]),
+        ("\u{1f469}\u{200d}\u{1f469}\u{200d}\u{1f467}", &[0]),
+        ("a\r\nb", &[0, 1, 3]),
+    ];
+    for (text, starts) in cases {
+        let got: Vec<usize> = grapheme_starts(text).collect();
+        assert_eq!(got, starts, "{text:?}");
+        for at in (0..text.len()).filter(|&at| text.is_char_boundary(at)) {
+            assert_eq!(
+                is_grapheme_boundary(text, at),
+                got.contains(&at),
+                "{text:?} at {at}"
+            );
         }
     }
 }
