@@ -97,6 +97,24 @@ fn a_change_is_taken_once() {
     );
 }
 
+/// The words read as they stand, written or not, and the read takes
+/// nothing: the take after it still carries a change, once.
+#[test]
+fn a_read_takes_nothing() {
+    let mut phases = Phases::new(config(), || {}, ());
+    assert_eq!(phases.command_words(), FIRST, "as they start");
+    assert_eq!(phases.take_command_words(), Some(FIRST), "the first take");
+    let mut lease = phases.lease();
+    lease.set_command_enabled(LIVE, false);
+    lease.set_command_checked(GRID, true);
+    let written = (!0b10, 0b1);
+    assert_eq!(phases.command_words(), written, "as written");
+    assert_eq!(phases.command_words(), written, "read again");
+    assert_eq!(phases.take_command_words(), Some(written), "still taken");
+    assert_eq!(phases.take_command_words(), None, "once");
+    assert_eq!(phases.command_words(), written, "a take changes nothing");
+}
+
 /// A `Props` body writes the words as its frame runs, and an ingest's apply
 /// as it drains, covered with no frame too.
 #[test]

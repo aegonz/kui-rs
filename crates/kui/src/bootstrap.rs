@@ -71,7 +71,8 @@ pub struct App {
     styles: Vec<TextStyle>,
     config: Config,
     clear_slot: Option<u16>,
-    menu_bar: &'static CheckedBar,
+    /// The bar [`Self::menu_bar`] set; `None` keeps `config`'s.
+    menu_bar: Option<&'static CheckedBar>,
     process_activity: ProcessActivity,
 }
 
@@ -91,7 +92,7 @@ impl App {
             ..
         } = WindowOptions::default();
         Self {
-            menu_bar: config.menu_bar,
+            menu_bar: None,
             process_activity,
             theme,
             title,
@@ -162,8 +163,8 @@ impl App {
 
     /// The phases' settings (the node and row capacities among them). The
     /// window's text is the theme's and the app's styles, whatever text
-    /// `config` holds, and its menu bar [`Self::menu_bar`]'s, whatever bar
-    /// `config` holds.
+    /// `config` holds. Its menu bar is `config`'s unless the app set one
+    /// with [`Self::menu_bar`], before or after this.
     pub fn config(mut self, config: Config) -> Self {
         self.config = config;
         self
@@ -180,7 +181,8 @@ impl App {
     }
 
     /// The app's menu bar, the process's, in place of the standard one
-    /// ([`CheckedBar::STANDARD`]: the app menu, Edit and Window). A bar is
+    /// ([`CheckedBar::STANDARD`]: the app menu, Edit and Window) and of the
+    /// one a [`Self::config`] holds, whichever is set first. A bar is
     /// checked when it is made: [`kui_types::assert_bar`] in a `const`
     /// fails the build on one that breaks a rule. An app's item sends its
     /// [`Command::App`](kui_types::Command::App) down the key window's key
@@ -191,7 +193,7 @@ impl App {
     /// [`Lease::set_command_checked`](kui_core::phase::Lease::set_command_checked).
     /// The bits are per window: the menu shows the key window's.
     pub const fn menu_bar(mut self, bar: &'static CheckedBar) -> Self {
-        self.menu_bar = bar;
+        self.menu_bar = Some(bar);
         self
     }
 
@@ -227,7 +229,7 @@ impl App {
             max_size: self.max_size,
             resizable: self.resizable,
             config: Config {
-                menu_bar: self.menu_bar,
+                menu_bar: self.menu_bar.unwrap_or(self.config.menu_bar),
                 ..self.config.clone().with_text(text)
             },
             capacity: RendererCapacity::default(),
@@ -403,7 +405,8 @@ mod tests {
     }
 
     /// The app's menu bar and its process activity reach the window's
-    /// options: the bar whatever bar a later `config` holds. The standard
+    /// options: the bar whatever bar a later `config` holds, and a bar
+    /// given only through `config` when the app sets none. The standard
     /// bar and no activity when the app sets neither.
     #[test]
     fn the_menu_bar_and_the_activity_reach_the_options() {
@@ -422,6 +425,22 @@ mod tests {
             .options();
         assert_eq!(*options.config.menu_bar, BAR, "the app's bar");
         assert_eq!(options.process_activity, ProcessActivity::LatencyCritical);
+        let config = Config {
+            menu_bar: &BAR,
+            ..Config::default()
+        };
+        let through_config = App::new(THEME).fonts(no_fonts()).config(config).options();
+        assert_eq!(*through_config.config.menu_bar, BAR, "the config's bar");
+        let both = App::new(THEME)
+            .fonts(no_fonts())
+            .config(through_config.config)
+            .menu_bar(&CheckedBar::STANDARD)
+            .options();
+        assert_eq!(
+            *both.config.menu_bar,
+            CheckedBar::STANDARD,
+            "the app's over it"
+        );
         let defaults = App::new(THEME).fonts(no_fonts()).options();
         assert_eq!(*defaults.config.menu_bar, CheckedBar::STANDARD);
         assert_eq!(defaults.process_activity, ProcessActivity::Off);

@@ -399,26 +399,29 @@ pub enum KeyboardEvent {
     },
 }
 
-/// Converts a winit logical key to a kui `Key`.
+/// Converts a winit logical key to a kui `Key`: a character string to its
+/// first character, a named key to kui's name for it, and anything else
+/// (an empty string, a key kui does not name, a dead or unidentified key)
+/// to [`Key::Unidentified`].
 ///
-/// This handles the conversion from winit's key representation to our
-/// simplified `Key` enum, mapping named keys and character keys appropriately.
-impl From<winit::keyboard::Key> for Key {
-    fn from(key: winit::keyboard::Key) -> Self {
+/// It reads the key by reference, so the translator converts a key event's
+/// key without cloning its string.
+impl From<&winit::keyboard::Key> for Key {
+    fn from(key: &winit::keyboard::Key) -> Self {
         use winit::keyboard::Key as WinitKey;
 
         match key {
-            WinitKey::Character(s) => {
-                // Get the first character from the string
-                if let Some(c) = s.chars().next() {
-                    Key::Character(c)
-                } else {
-                    Key::Unidentified
-                }
-            }
-            WinitKey::Named(named) => named_key(named).map_or(Key::Unidentified, Key::Named),
+            WinitKey::Character(s) => s.chars().next().map_or(Key::Unidentified, Key::Character),
+            WinitKey::Named(named) => named_key(*named).map_or(Key::Unidentified, Key::Named),
             _ => Key::Unidentified,
         }
+    }
+}
+
+/// Converts an owned winit logical key as the borrowed one does.
+impl From<winit::keyboard::Key> for Key {
+    fn from(key: winit::keyboard::Key) -> Self {
+        Self::from(&key)
     }
 }
 

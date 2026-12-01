@@ -1069,12 +1069,17 @@ impl CoreWindow {
     /// passes its window's cell; without one the cursor stays with the
     /// phases ([`Phases::take_cursor`]). The window's menu words (the app's
     /// items it enables and checks, [`Lease::set_command_enabled`]) go to
-    /// the cell's [`HostCallCell::commands`] at the end of each step that
-    /// changed them, a covered window's too. The IME mode (whether the
-    /// focus takes text) is no host call: it rides in the text client's
-    /// snapshot ([`Self::with_ime_slot`]).
+    /// the cell's [`HostCallCell::commands`] here, as they stand
+    /// ([`Phases::command_words`]), so the host's menu shows the setup's
+    /// before the window's first step (a runner attaches its cell after the
+    /// app's setup and before the UI thread starts), then at the end of
+    /// each step that changed them, a covered window's too. The IME mode
+    /// (whether the focus takes text) is no host call: it rides in the text
+    /// client's snapshot ([`Self::with_ime_slot`]).
     #[must_use]
     pub fn with_host_calls(mut self, calls: Arc<HostCallCell>) -> Self {
+        let (enabled, checked) = self.phases.command_words();
+        calls.commands().publish(enabled, checked);
         self.host_calls = Some(calls);
         self
     }

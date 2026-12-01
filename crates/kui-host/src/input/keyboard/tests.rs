@@ -152,6 +152,73 @@ fn key_from_winit_dead() {
     assert_eq!(key, Key::Unidentified);
 }
 
+/// A borrowed key converts as the owned one does: a short (inline) and a
+/// long (heap) character string, an empty one, a named key, a key kui does
+/// not name, an unidentified and a dead key. The translator reads a key
+/// event's key by reference, so no `SmolStr` is cloned per key.
+#[test]
+fn key_from_a_borrowed_winit_key_matches_the_owned_one() {
+    use winit::keyboard::{Key as WinitKey, NamedKey as WinitNamed, NativeKey};
+
+    let long = "ü".repeat(16);
+    assert!(long.len() > 23, "past SmolStr's inline buffer");
+    let keys = [
+        WinitKey::Character("a".into()),
+        WinitKey::Character(long.as_str().into()),
+        WinitKey::Character("".into()),
+        WinitKey::Named(WinitNamed::Enter),
+        WinitKey::Named(WinitNamed::F14),
+        WinitKey::Named(WinitNamed::Hyper),
+        WinitKey::Unidentified(NativeKey::Unidentified),
+        WinitKey::Dead(Some('`')),
+    ];
+    let want = [
+        Key::Character('a'),
+        Key::Character('ü'),
+        Key::Unidentified,
+        Key::Named(NamedKey::Enter),
+        Key::Named(NamedKey::F14),
+        Key::Unidentified,
+        Key::Unidentified,
+        Key::Unidentified,
+    ];
+    for (key, want) in keys.iter().zip(want) {
+        assert_eq!(Key::from(key), want, "{key:?} by reference");
+        assert_eq!(Key::from(key.clone()), want, "{key:?} owned");
+    }
+}
+
+/// Converting a key allocates nothing, a long (shared) string's too.
+/// Cloning winit's key allocates nothing either: a long string is shared
+/// by a reference count, so no allocation count tells a borrowed
+/// conversion from a cloned one, and that the translator clones no key is
+/// read off its code (F-561).
+#[test]
+fn a_key_converts_with_no_allocation() {
+    use winit::keyboard::{Key as WinitKey, SmolStr};
+
+    let keys = [
+        WinitKey::Character(SmolStr::new_inline("a")),
+        WinitKey::Character(SmolStr::new("a key's text longer than 23 bytes")),
+    ];
+    let WinitKey::Character(long) = &keys[1] else {
+        unreachable!("a character key")
+    };
+    assert!(long.is_heap_allocated(), "a shared string");
+    let before = crate::alloc_counter::thread_snapshot();
+    for key in &keys {
+        assert_eq!(Key::from(key), Key::Character('a'));
+    }
+    let borrowed = crate::alloc_counter::thread_snapshot().delta_since(before);
+    assert!(borrowed.is_zero(), "a conversion allocated: {borrowed:?}");
+    let before = crate::alloc_counter::thread_snapshot();
+    for key in &keys {
+        assert_eq!(Key::from(key.clone()), Key::Character('a'));
+    }
+    let cloned = crate::alloc_counter::thread_snapshot().delta_since(before);
+    assert!(cloned.is_zero(), "a clone allocated: {cloned:?}");
+}
+
 // Tests for named_key
 /// Every key winit names that kui names keeps its name, F13 to F20 (what a
 /// macro pad sends) among them, as a key event's key too.

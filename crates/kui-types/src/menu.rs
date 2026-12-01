@@ -1494,9 +1494,9 @@ mod tests {
         {
             refused(&one(item.named(key, PRIMARY)), 0, Some(0), MenuRule::BadKey);
         }
-        // The control: the same function keys by their numbers (but F5,
-        // whose Cmd chord the platform keeps).
-        for n in [1, 12, 13, 20] {
+        // The control: the same function keys by their numbers, but F5,
+        // whose Cmd chord the platform keeps.
+        for n in (1..=20).filter(|&n| n != 5) {
             assert!(check_bar(&one(item.function(n, PRIMARY))).is_ok(), "F{n}");
         }
     }

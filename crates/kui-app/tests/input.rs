@@ -1513,6 +1513,37 @@ fn the_menu_words_reach_the_host_visible_and_covered() {
     assert_eq!(harness.presents(), presents, "no frame while covered");
 }
 
+/// A host's cell takes the window's menu words as it is attached, before
+/// the window's first step (a runner attaches its cell after the app's
+/// setup and before the UI thread starts): a setup's grey shows at once.
+/// The control: the cell, before it is attached, holds the defaults.
+#[test]
+fn a_cell_takes_the_menu_words_as_it_is_attached() {
+    let config = Config {
+        menu_bar: &TRADE_BAR,
+        ..Config::default()
+    };
+    let (calls, _sink) = HostCallCell::counting(WindowId::next());
+    let held = Arc::clone(&calls);
+    let item = move |id| held.commands().item(ItemTag::of(id, TRADE_BAR.index()));
+    let harness = Harness::with_attached(Env::PANEL, config, (), |mut core: CoreWindow| {
+        let mut lease = core.phases_mut().lease();
+        lease.set_command_enabled(BUY, false);
+        lease.set_command_checked(LIVE, true);
+        assert_eq!(item(BUY), (true, None), "a new cell's defaults");
+        let core = core.with_host_calls(calls);
+        assert_eq!(item(BUY), (false, None), "the setup's grey, attached");
+        assert_eq!(item(LIVE), (true, Some(true)), "and its check");
+        core
+    });
+    assert_eq!(item(BUY), (false, None), "after the first step");
+    assert_eq!(
+        menu_item(&harness, BUY),
+        (true, None),
+        "not the harness's cell"
+    );
+}
+
 /// A background change reaches the host once, when the loop takes it
 /// (after the frame's present call): through the window's host-call cell
 /// (the native window's colour) and the take's answer (the surface

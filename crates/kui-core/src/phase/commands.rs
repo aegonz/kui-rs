@@ -48,7 +48,7 @@ impl CommandBits {
         let bit = self.bar.index().gated_bit(id);
         debug_assert!(
             bit.is_some(),
-            "set_command_enabled: {id:?} is not a gated item of the window's menu bar"
+            "set_command_enabled: {id:?} is not a gated item of the window's Config::menu_bar"
         );
         if let Some(bit) = bit {
             self.dirty |= set_bit(&mut self.enabled, bit, enabled);
@@ -59,7 +59,7 @@ impl CommandBits {
         let bit = self.bar.index().checkable_bit(id);
         debug_assert!(
             bit.is_some(),
-            "set_command_checked: {id:?} is not a checkable item of the window's menu bar"
+            "set_command_checked: {id:?} is not a checkable item of the window's Config::menu_bar"
         );
         if let Some(bit) = bit {
             self.dirty |= set_bit(&mut self.checked, bit, checked);
@@ -176,5 +176,15 @@ impl Phases {
         } else {
             None
         }
+    }
+
+    /// The window's menu words as they stand, enabled then checked, read
+    /// without taking them: the next [`Self::take_command_words`] answers
+    /// as it would have. A window gives them to a host's cell as it is
+    /// attached, so the host's menu shows the setup's words before the
+    /// window's first step.
+    pub const fn command_words(&self) -> (u64, u64) {
+        let bits = &self.marks.commands;
+        (bits.enabled, bits.checked)
     }
 }

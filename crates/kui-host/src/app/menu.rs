@@ -792,60 +792,14 @@ mod tests {
     }
 
     /// The host spells exactly the named keys a bar takes: every key the
-    /// one `NamedKey` names, alone with the primary modifier, has a key
-    /// equivalent here when kui-types' check takes it, and none when it
-    /// refuses it.
+    /// one `NamedKey` names ([`NamedKey::ALL`], so a key added later is
+    /// here too), alone with the primary modifier, has a key equivalent
+    /// here when kui-types' check takes it, and none when it refuses it.
     #[test]
     fn the_host_spells_the_named_keys_a_bar_takes() {
         let primary = Modifiers::PRIMARY;
         let item = Item::new("Act", CommandId(10));
-        for key in [
-            NamedKey::Alt,
-            NamedKey::CapsLock,
-            NamedKey::Control,
-            NamedKey::Shift,
-            NamedKey::Super,
-            NamedKey::Enter,
-            NamedKey::Tab,
-            NamedKey::Space,
-            NamedKey::ArrowUp,
-            NamedKey::ArrowDown,
-            NamedKey::ArrowLeft,
-            NamedKey::ArrowRight,
-            NamedKey::Home,
-            NamedKey::End,
-            NamedKey::PageUp,
-            NamedKey::PageDown,
-            NamedKey::Backspace,
-            NamedKey::Delete,
-            NamedKey::Insert,
-            NamedKey::Escape,
-            NamedKey::F1,
-            NamedKey::F2,
-            NamedKey::F3,
-            NamedKey::F4,
-            NamedKey::F5,
-            NamedKey::F6,
-            NamedKey::F7,
-            NamedKey::F8,
-            NamedKey::F9,
-            NamedKey::F10,
-            NamedKey::F11,
-            NamedKey::F12,
-            NamedKey::F13,
-            NamedKey::F14,
-            NamedKey::F15,
-            NamedKey::F16,
-            NamedKey::F17,
-            NamedKey::F18,
-            NamedKey::F19,
-            NamedKey::F20,
-            NamedKey::NumLock,
-            NamedKey::ScrollLock,
-            NamedKey::PrintScreen,
-            NamedKey::Pause,
-            NamedKey::ContextMenu,
-        ] {
+        for &key in NamedKey::ALL {
             let bar = [Menu::app(Box::leak(Box::new([item.named(key, primary)])))];
             let spelled = key_equivalent(Shortcut::new(ShortcutKey::Named(key), primary));
             assert_eq!(check_bar(&bar).is_ok(), spelled.is_some(), "{key:?}");
