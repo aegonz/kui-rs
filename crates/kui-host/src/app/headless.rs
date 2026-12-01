@@ -1406,13 +1406,15 @@ mod tests {
 
     /// A stub whose app code sends where [`Sends`] says. `seen` holds each
     /// send and each present call: where, the wakes held on the thread
-    /// after it, and the wakes made by then.
+    /// after it, and the wakes made by then. `presents` holds what each
+    /// build returned: whether its frame presents.
     struct WakingCore {
         inner: StubCore,
         count: Arc<Count>,
         waker: Waker,
         sends: Sends,
         seen: Vec<(&'static str, usize, usize)>,
+        presents: Vec<bool>,
     }
 
     impl WakingCore {
@@ -1424,6 +1426,7 @@ mod tests {
                 waker,
                 sends: Sends::default(),
                 seen: Vec::new(),
+                presents: Vec::new(),
             }
         }
 
@@ -1462,7 +1465,9 @@ mod tests {
                 self.send("build");
             }
             assert!(!self.sends.unwind, "a build that unwinds");
-            UiCore::<()>::build(&mut self.inner, frame)
+            let built = UiCore::<()>::build(&mut self.inner, frame);
+            self.presents.push(built.present);
+            built
         }
 
         fn encode(&mut self, target: &mut ()) {
@@ -1479,8 +1484,18 @@ mod tests {
     /// frame presented and its link stopped; the core then sends where
     /// `sends` says.
     fn waking_loop(sends: Sends) -> HeadlessLoop<WakingCore> {
+        waking_loop_on(false, sends)
+    }
+
+    /// [`waking_loop`], paced (`paced`, on an adaptive-rate display, as
+    /// [`HeadlessLoop::paced`]) or on the scheduler's slots.
+    fn waking_loop_on(paced: bool, sends: Sends) -> HeadlessLoop<WakingCore> {
         wake_defer::enable();
-        let mut headless = HeadlessLoop::with_core(PERIOD, |_| WakingCore::new());
+        let mut headless = if paced {
+            HeadlessLoop::paced_with_core(PERIOD, GPU, |_| WakingCore::new())
+        } else {
+            HeadlessLoop::with_core(PERIOD, |_| WakingCore::new())
+        };
         for _ in 0..8 {
             headless.next_refresh();
             headless.refresh();
@@ -1493,7 +1508,105 @@ mod tests {
         let core = headless.core_mut();
         core.sends = sends;
         core.seen.clear();
+        core.presents.clear();
         headless
+    }
+
+    /// [`HeadlessLoop::refresh`], one iteration at a time: `each` sees the
+    /// loop as each iteration returns, with what it returned.
+    fn refresh_by_iteration<U: UiCore<()>>(
+        headless: &mut HeadlessLoop<U>,
+        mut each: impl FnMut(&HeadlessLoop<U>, Iteration),
+    ) {
+        let (vsync, period) = (headless.vsync, headless.period);
+        headless.window_loop.wake().tick(LinkTick {
+            timestamp: vsync,
+            target: vsync + period,
+            period,
+            native_period: period,
+        });
+        let next = vsync + period;
+        let mut deadlines = 0;
+        loop {
+            let mut iterations = 0;
+            loop {
+                iterations += 1;
+                assert!(iterations <= MAX_ITERATIONS, "the loop did not park");
+                let iteration = headless.window_loop.iterate();
+                each(headless, iteration);
+                match iteration {
+                    Iteration::Park => break,
+                    Iteration::Again => {}
+                    Iteration::End => panic!("the window loop ended"),
+                }
+            }
+            let Some(at) = headless.take_armed_before(next) else {
+                return;
+            };
+            deadlines += 1;
+            assert!(deadlines <= MAX_DEADLINES, "deadlines without end");
+            headless.clock.set(at.max(headless.clock.now()));
+            headless.window_loop.wake().deadline(at);
+        }
+    }
+
+    /// k-design Amendment G.6's product guard: a build that sends to a
+    /// parked task and then has nothing to present (a clean frame, as the
+    /// window probe's go 0 built) makes no present call, so neither the
+    /// hold nor the call's return wakes what it held. The iteration's
+    /// scope does, when it ends: the wake is made by the time the iteration
+    /// that built returns, with nothing left held and none flushed in a
+    /// hold, on the scheduler's slots and paced alike.
+    #[test]
+    fn a_clean_builds_held_wake_is_made_by_the_time_its_iteration_returns() {
+        for paced in [false, true] {
+            let mut headless = waking_loop_on(
+                paced,
+                Sends {
+                    build: true,
+                    ..Sends::default()
+                },
+            );
+            headless.core_mut().inner.set_clean(true);
+            let before = wake_defer::counts();
+            let calls = headless.core().inner.presented_calls();
+            headless.next_refresh();
+            headless.pointer_move(1.0, 0.0);
+            // At the return of the iteration that built: (wakes made, wakes
+            // held on the thread, wakes flushed in a hold).
+            let mut at_return = None;
+            refresh_by_iteration(&mut headless, |headless, _| {
+                if at_return.is_none() && !headless.core().presents.is_empty() {
+                    let counts = wake_defer::counts();
+                    at_return = Some((
+                        headless.core().woken(),
+                        counts.held,
+                        counts.flushed_in_hold - before.flushed_in_hold,
+                    ));
+                }
+            });
+            let core = headless.core();
+            assert_eq!(core.presents, [false], "paced {paced}: one clean build");
+            assert_eq!(
+                core.seen,
+                [("build", 1, 0)],
+                "paced {paced}: held in the build, and no present call"
+            );
+            assert_eq!(core.inner.presented_calls(), calls, "paced {paced}");
+            assert_eq!(
+                at_return,
+                Some((1, 0, 0)),
+                "paced {paced}: made by the iteration's return, none held, none in a hold"
+            );
+            let after = wake_defer::counts();
+            assert_eq!(after.deferred - before.deferred, 1, "paced {paced}");
+            assert_eq!(
+                (after.held, after.overflowed, after.flushed_in_hold),
+                (0, before.overflowed, before.flushed_in_hold),
+                "paced {paced}"
+            );
+            assert_eq!(core.woken(), 1, "paced {paced}: made once");
+        }
     }
 
     /// An idle tick runs no app code, so it opens no scope (and touches no
