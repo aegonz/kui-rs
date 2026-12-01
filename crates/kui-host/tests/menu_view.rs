@@ -55,6 +55,16 @@
 //!   characters, the action, what the view decided and the item's title, a
 //!   held app chord's swallowed repeat's too, and an Edit chord's offer
 //!   (Copy); with them off, no line;
+//! - the view searches the menu only for a chord its live items could take
+//!   (F-564): a chord no item holds is passed by with no search, held or
+//!   repeated, and so is one held only by an app's item the view validates
+//!   off (the window disabled it, or a field types its chord); a bar's
+//!   chord still fires;
+//! - a chord AppKit adds to the live menu (an item outside the bar, as
+//!   Enter Full Screen's Control-Cmd-F on older macOS) reaches the view's
+//!   offer once added, and an item there as the menu is walked does too;
+//!   a new bar is walked again: its chords are searched, the old bar's are
+//!   passed by;
 //! - a shut view greys every item it answers and sends nothing.
 
 #[cfg(target_os = "macos")]
@@ -78,24 +88,26 @@ mod mac {
     use kui_host::app::menu::{CommandWords, ItemTag, MenuBar};
     use kui_host::app::quit::QuitRequests;
     use kui_host::input::{KeyNotes, KeyTime, TextFrom, TextInputEvent};
-    use kui_host::window::text_view::{TextHost, TextView, TextViewRef};
+    use kui_host::window::text_view::{TextHost, TextView, TextViewRef, menu_searches};
     use kui_types::{
         CheckedBar, Command, CommandId, ImeMode, ImeSnapshot, ImeSnapshotLocal, Item, Menu,
         Modifiers, NamedKey, Rect, TextEntry, Utf16Range, assert_bar,
     };
     use objc2_06::rc::{Retained, autoreleasepool};
-    use objc2_06::runtime::AnyObject;
-    use objc2_06::{MainThreadMarker, msg_send, sel};
+    use objc2_06::runtime::{AnyObject, NSObject};
+    use objc2_06::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
     use objc2_app_kit_03::{
-        NSApplication, NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSMenu, NSMenuItem,
-        NSView,
+        NSApplication, NSControlStateValueOff, NSControlStateValueOn, NSEvent,
+        NSEventModifierFlags, NSMenu, NSMenuItem, NSView,
     };
     use objc2_core_graphics_03::{CGEvent, CGEventField, CGEventFlags};
+    use objc2_foundation_03::NSString;
 
     const PRIMARY: Modifiers = Modifiers::PRIMARY;
     const REMOVE: CommandId = CommandId(1);
     const KEEP: CommandId = CommandId(2);
     const ARM: CommandId = CommandId(3);
+    const FETCH: CommandId = CommandId(4);
 
     /// An app's bar with Edit: in the app menu Arm, gated and hinted; then
     /// Remove, whose chord a field types, and Keep, the control, gated and
@@ -116,6 +128,15 @@ mod mac {
         Menu::Window,
     ]);
 
+    /// A second bar, which replaces the first for one check: Fetch on
+    /// Cmd-J, and no Keep.
+    const BAR2: CheckedBar = assert_bar(&[
+        Menu::app(&[]),
+        Menu::new("Get", &[Item::new("Fetch", FETCH).key('j', PRIMARY)]),
+        Menu::Edit,
+        Menu::Window,
+    ]);
+
     thread_local! {
         /// The commands the view sent, each with whether a key stamped it.
         static SENT: RefCell<Vec<(Command, bool)>> = const { RefCell::new(Vec::new()) };
@@ -132,7 +153,24 @@ mod mac {
         /// A delay the host's `command` waits, inside the view's action, so
         /// the action's stamp has a known length.
         static SLOW: Cell<Option<Duration>> = const { Cell::new(None) };
+        /// The actions AppKit's own item (an item outside the bar) ran.
+        static SYSTEM: Cell<u32> = const { Cell::new(0) };
     }
+
+    define_class!(
+        /// The receiver of an item AppKit adds outside the bar, as Enter
+        /// Full Screen's or a service's: it counts its actions.
+        #[unsafe(super(NSObject))]
+        #[thread_kind = MainThreadOnly]
+        struct System;
+
+        impl System {
+            #[unsafe(method(systemAction:))]
+            fn system_action(&self, _sender: Option<&AnyObject>) {
+                SYSTEM.set(SYSTEM.get() + 1);
+            }
+        }
+    );
 
     /// The window's menu words, as its UI thread publishes them.
     static WORDS: CommandWords = CommandWords::new();
@@ -309,6 +347,10 @@ mod mac {
         view: TextViewRef,
         tx: ImeSlotTx,
         keys: Keys,
+        /// The installed bar: one check replaces it, then puts it back.
+        bar: Option<MenuBar>,
+        /// AppKit's own item's receiver.
+        system: Retained<System>,
     }
 
     impl Fixture {
@@ -324,6 +366,59 @@ mod mac {
         fn offer(&self, code: u16) -> bool {
             self.view
                 .offer_as_key(&typed(code, CGEventFlags::MaskCommand))
+        }
+
+        /// Whether the view's offer takes the key with `code` typed with
+        /// `flags`, and how many times the view searched the menu for it.
+        fn offer_counted(&self, code: u16, flags: CGEventFlags) -> (bool, u32) {
+            let before = menu_searches();
+            let taken = self.view.offer_as_key(&typed(code, flags));
+            (taken, menu_searches() - before)
+        }
+
+        /// Install `bar` in place of the one installed, its items the view
+        /// answers aimed at it (`aimed` of them).
+        fn install(&mut self, bar: &CheckedBar, aimed: usize) {
+            let mtm = MainThreadMarker::new().expect("the main thread");
+            drop(self.bar.take());
+            let quit = QuitRequests::install(|| {}).expect("the old bar's requests are gone");
+            self.bar = Some(MenuBar::install(bar, quit));
+            self.main = NSApplication::sharedApplication(mtm)
+                .mainMenu()
+                .expect("the bar is the main menu");
+            assert_eq!(aim(&self.main, &self.view), aimed, "the items aimed");
+        }
+
+        /// Add to the bar's Window menu, as AppKit adds its own, an item
+        /// outside the bar on Control-Cmd-F (older macOS's Enter Full
+        /// Screen), sending `systemAction:` to [`System`].
+        fn add_system_item(&self) -> (Retained<NSMenu>, Retained<NSMenuItem>) {
+            let mtm = MainThreadMarker::new().expect("the main thread");
+            let window = (0..self.main.numberOfItems())
+                .filter_map(|at| self.main.itemAtIndex(at))
+                .find(|item| item.title().to_string() == "Window")
+                .and_then(|item| item.submenu())
+                .expect("the bar's Window menu");
+            // SAFETY: AppKit's initializer, with a fresh allocation and
+            // non-nil strings; `systemAction:` is an action method of the
+            // target's, taking the sender and returning nothing.
+            let item = unsafe {
+                NSMenuItem::initWithTitle_action_keyEquivalent(
+                    mtm.alloc(),
+                    &NSString::from_str("Enter Full Screen"),
+                    Some(sel!(systemAction:)),
+                    &NSString::from_str("f"),
+                )
+            };
+            item.setKeyEquivalentModifierMask(
+                NSEventModifierFlags::Command | NSEventModifierFlags::Control,
+            );
+            let target: &AnyObject = &self.system;
+            // SAFETY: an item's target is weak; the fixture keeps the target
+            // past the item's life.
+            unsafe { item.setTarget(Some(target)) };
+            window.addItem(&item);
+            (window, item)
         }
 
         /// The view's focus: a field in `mode` (none for `Disabled`), with
@@ -364,9 +459,13 @@ mod mac {
                 .expect("on the main thread"),
             tx,
             keys: Keys::find(),
+            bar: Some(bar),
+            // SAFETY: NSObject's initializer on a fresh allocation.
+            system: unsafe { msg_send![System::alloc(mtm), init] },
         };
-        aim(&t.main, &t.view);
-        let checks: [Check; 13] = [
+        // Arm, Remove, Keep, the six Edit items, Minimize and Close.
+        assert_eq!(aim(&t.main, &t.view), 11, "the items the view answers");
+        let checks: [Check; 17] = [
             (
                 "the_menu_passes_a_greyed_copys_typed_chord_by",
                 the_menu_passes_a_greyed_copys_typed_chord_by,
@@ -408,6 +507,19 @@ mod mac {
                 an_edit_chord_s_offer_logs_its_stamps,
             ),
             (
+                "the_view_passes_by_a_chord_no_item_holds",
+                the_view_passes_by_a_chord_no_item_holds,
+            ),
+            (
+                "the_view_passes_by_a_disabled_item_s_chord",
+                the_view_passes_by_a_disabled_item_s_chord,
+            ),
+            (
+                "a_chord_appkit_adds_reaches_the_offer",
+                a_chord_appkit_adds_reaches_the_offer,
+            ),
+            ("a_new_bar_is_walked_again", a_new_bar_is_walked_again),
+            (
                 "a_click_obeys_the_words_not_the_open_menu",
                 a_click_obeys_the_words_not_the_open_menu,
             ),
@@ -423,11 +535,11 @@ mod mac {
             assert!(sent().is_empty(), "{name}: every command read");
             pasted_after_the_owed_calls(name, 0);
             assert!(took().is_empty(), "{name}: every press told read");
+            assert_eq!(SYSTEM.get(), 0, "{name}: every system action read");
             println!("test menu_view::{name} ... ok");
         }
         drop(t);
         drop(root);
-        drop(bar);
         println!(
             "test result: ok. {} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out",
             checks.len()
@@ -769,6 +881,142 @@ mod mac {
         spans_add_up("Copy", line);
     }
 
+    /// The view searches the menu only for a chord its live items could
+    /// take (F-564): Cmd-Left in a field and Cmd-J, which no item holds,
+    /// are passed by with no search, the arrow's held repeat too, and with
+    /// debug events on each logs the view's time for it; the bar's Cmd-K
+    /// (the control) is searched once and taken. The first offer of a new
+    /// menu searches it, then walks it: the passes come after it.
+    fn the_view_passes_by_a_chord_no_item_holds(t: &mut Fixture) {
+        let Keys { j, k, left, .. } = t.keys;
+        t.focus(ImeMode::Disabled, false);
+        let cmd = CGEventFlags::MaskCommand;
+        // Walked by now (an earlier check offered), or walked by this one.
+        assert!(t.offer(k), "Keep taken");
+        assert_eq!(sent(), [(Command::App(KEEP), true)]);
+        assert_eq!(took().len(), 1);
+        let (held, open) = kui_host::app::menu_chords::state();
+        assert!(held >= 11 && !open, "the bar's chords held: {held}, {open}");
+        t.focus(ImeMode::Text, false);
+        let lines = captured(tracing::Level::DEBUG, || {
+            assert_eq!(t.offer_counted(left, cmd), (false, 0), "Cmd-Left");
+            let repeat = repeated(left, cmd);
+            let before = menu_searches();
+            assert!(!t.view.offer_as_key(&repeat), "its repeat");
+            assert_eq!(menu_searches(), before, "its repeat: no search");
+            assert_eq!(t.offer_counted(j, cmd), (false, 0), "Cmd-J");
+        });
+        let passes: Vec<_> = lines
+            .iter()
+            .filter(|line| line.contains("the menu prefilter passed a chord by"))
+            .collect();
+        assert_eq!(passes.len(), 3, "one line per pass: {lines:?}");
+        for (line, repeat) in passes.iter().zip([false, true, false]) {
+            for field in [" micros=", " why=Unheld", " chars="] {
+                assert!(line.contains(field), "{field:?} in {line:?}");
+            }
+            assert!(line.contains(&format!(" repeat={repeat}")), "{line:?}");
+        }
+        assert!(passes[2].contains(" chars=j"), "{passes:?}");
+        assert!(sent().is_empty(), "nothing sent");
+        assert!(took().is_empty(), "nothing told");
+        t.focus(ImeMode::Disabled, false);
+        assert_eq!(t.offer_counted(k, cmd), (true, 1), "the control");
+        assert_eq!(sent(), [(Command::App(KEEP), true)]);
+        assert_eq!(took().len(), 1);
+    }
+
+    /// A chord held only by an app's item the view validates off is passed
+    /// by with no search (PR 5 route item 9): Keep while the window's words
+    /// disable it, and Remove (Cmd-Delete) while a field has the focus. The
+    /// words are read as each key-down comes, so the same chords are
+    /// searched and taken once Keep is on again and no field has the
+    /// focus.
+    fn the_view_passes_by_a_disabled_item_s_chord(t: &mut Fixture) {
+        let Keys { delete, k, .. } = t.keys;
+        let cmd = CGEventFlags::MaskCommand;
+        t.focus(ImeMode::Disabled, false);
+        assert!(t.offer(k), "walked");
+        assert_eq!(sent().len(), 1);
+        assert_eq!(took().len(), 1);
+        WORDS.publish(!on(KEEP), 0);
+        let lines = captured(tracing::Level::DEBUG, || {
+            assert_eq!(t.offer_counted(k, cmd), (false, 0), "Keep off");
+        });
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("passed a chord by") && line.contains(" why=Disabled")),
+            "{lines:?}"
+        );
+        WORDS.publish(u64::MAX, 0);
+        assert_eq!(t.offer_counted(k, cmd), (true, 1), "Keep on again");
+        assert_eq!(sent(), [(Command::App(KEEP), true)]);
+        assert_eq!(took().len(), 1);
+        for mode in [ImeMode::Text, ImeMode::Password] {
+            t.focus(mode, false);
+            assert_eq!(t.offer_counted(delete, cmd), (false, 0), "{mode:?}");
+        }
+        t.focus(ImeMode::Disabled, false);
+        assert_eq!(t.offer_counted(delete, cmd), (true, 1), "no field");
+        assert_eq!(sent(), [(Command::App(REMOVE), true)]);
+        assert_eq!(took().len(), 1);
+    }
+
+    /// A chord AppKit adds to the live menu after it was walked (an item
+    /// outside the bar, Control-Cmd-F as older macOS's Enter Full Screen;
+    /// the bar reserves the chord) reaches the view's offer, which takes
+    /// it: its action runs and the press is told. Before the item is
+    /// added, the chord is passed by with no search. Once it is removed
+    /// the chord is still searched (a removal never makes a chord passed
+    /// by until the menu is walked again), and declined.
+    fn a_chord_appkit_adds_reaches_the_offer(t: &mut Fixture) {
+        let Keys { f, k, .. } = t.keys;
+        let ctrl_cmd = CGEventFlags::MaskCommand | CGEventFlags::MaskControl;
+        t.focus(ImeMode::Disabled, false);
+        assert!(t.offer(k), "walked");
+        assert_eq!(sent().len(), 1);
+        assert_eq!(took().len(), 1);
+        assert_eq!(t.offer_counted(f, ctrl_cmd), (false, 0), "not yet added");
+        let (window, item) = t.add_system_item();
+        assert_eq!(t.offer_counted(f, ctrl_cmd), (true, 1), "added: taken");
+        assert_eq!(SYSTEM.replace(0), 1, "its action ran once");
+        assert_eq!(took().len(), 1, "the press told");
+        assert!(sent().is_empty(), "the view sent nothing");
+        window.removeItem(&item);
+        assert_eq!(t.offer_counted(f, ctrl_cmd), (false, 1), "removed");
+        assert_eq!(SYSTEM.get(), 0);
+    }
+
+    /// A new bar is walked again: its first offer searches it, then its
+    /// own chord (Fetch's Cmd-J) is taken, the old bar's Keep (Cmd-K) is
+    /// passed by with no search, and an item AppKit added to it before the
+    /// walk (Control-Cmd-F) reaches the offer. The first bar, put back, is
+    /// walked again too.
+    fn a_new_bar_is_walked_again(t: &mut Fixture) {
+        let Keys { f, j, k, .. } = t.keys;
+        let cmd = CGEventFlags::MaskCommand;
+        t.focus(ImeMode::Disabled, false);
+        // Fetch, the six Edit items, Minimize and Close.
+        t.install(&BAR2, 9);
+        let (window, item) = t.add_system_item();
+        assert_eq!(t.offer_counted(j, cmd), (true, 1), "Fetch, walked after");
+        assert_eq!(sent(), [(Command::App(FETCH), true)]);
+        assert_eq!(took().len(), 1);
+        assert_eq!(t.offer_counted(k, cmd), (false, 0), "Keep is gone");
+        let ctrl_cmd = cmd | CGEventFlags::MaskControl;
+        assert_eq!(t.offer_counted(f, ctrl_cmd), (true, 1), "AppKit's item");
+        assert_eq!(SYSTEM.replace(0), 1);
+        assert_eq!(took().len(), 1);
+        window.removeItem(&item);
+        t.install(&BAR, 11);
+        assert_eq!(t.offer_counted(j, cmd), (false, 1), "searched, then walked");
+        assert_eq!(t.offer_counted(j, cmd), (false, 0), "Fetch is gone");
+        assert_eq!(t.offer_counted(k, cmd), (true, 1), "Keep is back");
+        assert_eq!(sent(), [(Command::App(KEEP), true)]);
+        assert_eq!(took().len(), 1);
+    }
+
     /// The one search line in `lines`.
     fn search_line(lines: &[String]) -> &str {
         let searches: Vec<_> = lines
@@ -836,8 +1084,9 @@ mod mac {
         }
     }
 
-    /// Aim each item whose action the view answers at the view.
-    fn aim(main: &NSMenu, view: &TextViewRef) {
+    /// Aim each item whose action the view answers at the view; how many
+    /// were.
+    fn aim(main: &NSMenu, view: &TextViewRef) -> usize {
         let target: &AnyObject = view;
         let mut aimed = 0;
         for at in 0..main.numberOfItems() {
@@ -861,8 +1110,7 @@ mod mac {
                 }
             }
         }
-        // Arm, Remove, Keep, the six Edit items, Minimize and Close.
-        assert_eq!(aimed, 11, "the items the view answers");
+        aimed
     }
 
     /// The key codes of the keys the checks type, on this machine's
@@ -871,6 +1119,8 @@ mod mac {
     struct Keys {
         a: u16,
         c: u16,
+        f: u16,
+        j: u16,
         k: u16,
         m: u16,
         v: u16,
@@ -878,6 +1128,7 @@ mod mac {
         x: u16,
         z: u16,
         delete: u16,
+        left: u16,
     }
 
     impl Keys {
@@ -896,14 +1147,18 @@ mod mac {
             Self {
                 a: code("a"),
                 c: code("c"),
+                f: code("f"),
+                j: code("j"),
                 k: code("k"),
                 m: code("m"),
                 v: code("v"),
                 w: code("w"),
                 x: code("x"),
                 z: code("z"),
-                // The Delete key is the same key on every layout.
+                // The Delete key and the Left arrow are the same keys on
+                // every layout.
                 delete: 51,
+                left: 123,
             }
         }
     }
