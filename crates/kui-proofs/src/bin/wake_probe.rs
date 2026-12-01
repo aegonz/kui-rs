@@ -9,8 +9,9 @@
 //! and exits. With the defaults the run takes about 8 minutes.
 //!
 //! A driver thread pushes a "go" into a window inbox. Its handler runs on the
-//! UI thread inside the frame's build: it changes the scene (so the frame
-//! presents) and sends the go to a consumer task parked on the runtime. Each
+//! UI thread inside the frame's build: it changes the scene, and with it
+//! what the scene paints (so the frame presents: see the phases below), and
+//! sends the go to a consumer task parked on the runtime. Each
 //! go is stamped three times: the push, the handler's send, and the
 //! consumer's start. The arms rotate go by go, so drift hits all three
 //! alike:
@@ -25,10 +26,15 @@
 //! The phases, each started once the window has presented `SETTLE_FRAMES`
 //! (5) frames of its own (idle: one per feed tick; busy: the feed's). The
 //! settle frames are harmless, but they are not the fix for w-2's one
-//! unpresented go (and w-3-2's): that was go 0, which wrote the scene's
-//! starting value, 0, so its build changed nothing and made no present
-//! call. The scene now starts at `SCENE_START`, which no go writes. The
-//! phases:
+//! unpresented go (and w-3-2's). That was go 0. A go's frame presents only
+//! when the go changes what the scene paints (`read::painted`: the scene
+//! modulo 400), not just the scene's value: `Local::set` marks nothing on
+//! an equal value, and the paint cutoff drops records equal to the stored
+//! ones. The scene started at 0, go 0 wrote 0 again, and its build
+//! presented nothing. The scene now starts at `read::SCENE_START`
+//! (`u64::MAX`, which paints 15), so go 0 paints 0 over 15 and each later
+//! go paints `seq % 400` over `(seq - 1) % 400`. A test walks every seq
+//! under `MAX_GOS`. The phases:
 //! - **idle**: one go every 250 ms, so each is the first frame after a rest;
 //! - **busy**: a feed at 240 Hz keeps frames at the display's rate, with 8
 //!   producer tasks sending flat out on the runtime's 4 workers, and a go
@@ -118,6 +124,37 @@ mod read {
     pub const fn lateness(on_p1: i64, off_p1: i64) -> bool {
         on_p1 >= off_p1 - LATENESS_NS
     }
+
+    /// The most gos a run sends: every go's seq is under it.
+    pub const MAX_GOS: usize = 4_096;
+
+    /// The scene's starting value: what the go bar paints from before go 0.
+    ///
+    /// A go's frame presents only when the go changes what the scene
+    /// paints ([`painted`]), not just the scene's value. `Local::set` marks
+    /// nothing on an equal value, and the paint cutoff (kui-core's
+    /// `cut_off`) drops a node's records when they equal the stored ones,
+    /// so a build that paints the same bar presents nothing. A go writes
+    /// its seq into the scene ([`scene_of`]). w-2 and w-3-2 started the
+    /// scene at 0, so go 0 painted 0 over 0 and its frame did not present
+    /// (F-497 w-3, Amendment G). `u64::MAX` paints 15: go 0 paints 0 over
+    /// it, and each later go `seq % 400` over `(seq - 1) % 400`, which
+    /// always differ. Any start that paints 0 (0, or a multiple of 400
+    /// however large) repeats the fault. The tests walk every seq under
+    /// [`MAX_GOS`].
+    pub const SCENE_START: u64 = u64::MAX;
+
+    /// The scene go `seq` writes.
+    pub const fn scene_of(seq: u32) -> u64 {
+        seq as u64
+    }
+
+    /// What a bar paints for `value`: its width past the bar's base, in
+    /// px, under 400 (so exact as an `f32`). The go bar paints the scene,
+    /// the feed's bar the tick.
+    pub const fn painted(value: u64) -> u64 {
+        value % 400
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -159,7 +196,7 @@ mod probe {
     /// the busy phase's 78 s at the display's rate (about 12,900 at 165 Hz).
     /// A wrapped slot reads as a go whose frame did not present, so the run
     /// does not count.
-    const MAX_GOS: usize = 4_096;
+    const MAX_GOS: usize = read::MAX_GOS;
     const SLOTS: usize = 1 << 16;
     /// The gap between two gos, idle and busy.
     const IDLE_GAP: Duration = Duration::from_millis(250);
@@ -172,14 +209,9 @@ mod probe {
     const START_TIMEOUT: Duration = Duration::from_secs(1);
     /// The frames the window presents before each phase's first go. They
     /// are harmless, and they are not the fix for w-2's unpresented go: that
-    /// was go 0 writing the scene's starting value (see [`SCENE_START`]).
+    /// was go 0 painting what the scene's starting value painted (see
+    /// [`read::SCENE_START`]).
     const SETTLE_FRAMES: u64 = 5;
-    /// The scene's starting value. No go writes it (a go writes its seq,
-    /// a `u32`), so every go changes the scene and its frame presents, go 0
-    /// included. w-2 and w-3-2 started the scene at 0, and go 0 wrote 0
-    /// again: `Local::set` marks nothing on an equal value, so go 0's build
-    /// changed nothing and made no present call (F-497 w-3, Amendment G).
-    pub(super) const SCENE_START: u64 = u64::MAX;
     /// The gos an arm registered before w-3 for each phase (the manager's
     /// ruling on the lateness bar: its p1 rests on at least five frames).
     /// A run asked for fewer prints a warning before it starts.
@@ -255,7 +287,10 @@ mod probe {
         /// while covered, say), so `frame_of` names an earlier frame.
         in_build: Box<[AtomicU64]>,
         /// By go: the window's ingest-only steps at its push and once it
-        /// started (w-2's go 0: was its frame skipped, or the go ingested?).
+        /// started, read for a go whose frame did not present. (w-2's and
+        /// w-3-2's go 0 was neither skipped nor ingested: it was handled in
+        /// a build, `in_build=1`, that painted what was already stored, so
+        /// the build said `nothing`; see [`read::SCENE_START`].)
         /// The count is published at the end of its step, so an off or
         /// direct go (woken inside the step) can read one low at its start:
         /// `in_build` is the signal, and the next go's push count the
@@ -373,7 +408,9 @@ mod probe {
 
     kui_core::state! {
         struct Probe {
-            /// The last go's seq and the feed's tick: each change repaints.
+            /// The scene (the last go's seq, [`read::SCENE_START`] before
+            /// go 0) and the feed's tick. Each change paints the view again;
+            /// its frame presents only when what it paints changes.
             scene: Local<u64>,
             tick: Local<u64>,
             held: Untracked<Queue<Go>>,
@@ -383,11 +420,14 @@ mod probe {
     }
 
     /// The go's handler, on the UI thread in the frame's build: change the
-    /// scene to the go's seq, then send the go to its consumer. The scene
-    /// starts at [`SCENE_START`], which no seq equals, so every go changes
-    /// it and its frame presents, go 0 included.
+    /// scene to the go's seq, then send the go to its consumer. The frame
+    /// presents only when the go changes what the scene paints
+    /// ([`read::painted`]), not just its value. The scene starts at
+    /// [`read::SCENE_START`], which paints 15, so go 0 paints 0 over it and
+    /// every later go `seq % 400` over `(seq - 1) % 400`: each go's frame
+    /// presents, go 0 included.
     fn on_go(probe: &mut Probe, marks: &mut kui_core::phase::Marks, go: &mut Go) {
-        probe.scene.set(marks, u64::from(go.seq));
+        probe.scene.set(marks, read::scene_of(go.seq));
         let stamps: &Stamps = probe.stamps.get_mut();
         let i = go.seq as usize;
         stamps.frame_of[i].store(stamps.building.load(Ordering::Relaxed), Ordering::Relaxed);
@@ -416,7 +456,7 @@ mod probe {
     }
 
     /// The scene: a bar whose width follows the last go and one that
-    /// follows the feed.
+    /// follows the feed, each [`read::painted`] from its value.
     struct View {
         st: StateId<Probe>,
     }
@@ -426,7 +466,7 @@ mod probe {
             let state = rd.state(self.st);
             let scene = *rd.local(&state.scene);
             let tick = *rd.local(&state.tick);
-            let (go, feed) = ((scene % 400) as f32, (tick % 400) as f32);
+            let (go, feed) = (read::painted(scene) as f32, read::painted(tick) as f32);
             cx.fill_rect(
                 [20.0, 40.0, 40.0 + go, 80.0],
                 Paint::Literal(Color::rgb(90, 200, 120)),
@@ -543,8 +583,8 @@ mod probe {
         /// has presented a few frames of its own (the busy phase's come from
         /// its feed). They change `tick`, not `scene`: they are harmless, but
         /// they were never the fix for w-2's unpresented go 0 (see
-        /// [`SCENE_START`]). A settle frame is any present after the tick,
-        /// not provably the tick's own.
+        /// [`read::SCENE_START`]). A settle frame is any present after the
+        /// tick, not provably the tick's own.
         fn settle(&mut self) {
             for _ in 0..SETTLE_FRAMES {
                 let frames = self.counts.frames();
@@ -1079,7 +1119,7 @@ mod probe {
             let counts = cx.counts();
             let state_stamps = Arc::clone(&stamps);
             let st = cx.insert_state(|cx| Probe {
-                scene: cx.local(SCENE_START),
+                scene: cx.local(read::SCENE_START),
                 tick: cx.local(0),
                 held: Untracked::new(held),
                 direct: Untracked::new(direct.direct_wake()),
@@ -1142,13 +1182,41 @@ mod tests {
         assert!(!read::lateness(899_999, 1_000_000));
     }
 
-    /// A go writes its seq, a `u32`, into the scene: a start above every
-    /// seq means every go changes the scene, so go 0's frame presents too
-    /// (F-497 w-3, Amendment G).
-    #[cfg(target_os = "macos")]
+    /// The first go whose painted value equals the one before it, with the
+    /// scene started at `start` (whose painted value comes before go 0's),
+    /// over every seq a run can send; `None` when every go changes it.
+    fn first_go_painting_the_same(start: u64) -> Option<usize> {
+        let mut before = read::painted(start);
+        for seq in 0..read::MAX_GOS {
+            let now = read::painted(read::scene_of(u32::try_from(seq).expect("a u32 seq")));
+            if now == before {
+                return Some(seq);
+            }
+            before = now;
+        }
+        None
+    }
+
+    /// A go's frame presents only when the go changes what the scene
+    /// paints, `scene % 400`, not just the scene's value: `Local::set`
+    /// marks nothing on an equal value, and the paint cutoff drops records
+    /// equal to the stored ones. So from the start value on, every go
+    /// under `MAX_GOS`, go 0 included, must paint a value other than the
+    /// one before it (F-497 w-3, Amendment G.6). The start is also above
+    /// every seq, so no go writes it.
     #[test]
-    fn the_scene_starts_where_no_go_writes() {
-        let highest_seq = u64::from(u32::MAX);
-        assert!(super::probe::SCENE_START > highest_seq);
+    fn every_go_changes_what_the_scene_paints() {
+        assert_eq!(read::painted(read::SCENE_START), 15);
+        assert_eq!(first_go_painting_the_same(read::SCENE_START), None);
+        assert!(read::SCENE_START > read::scene_of(u32::MAX));
+    }
+
+    /// The walk has teeth: a start that paints 0, as go 0 does, fails at
+    /// go 0, however far above every seq it is.
+    #[test]
+    fn a_start_that_paints_like_go_0_fails_at_go_0() {
+        for start in [0, 400 << 32, u64::MAX - 15] {
+            assert_eq!(first_go_painting_the_same(start), Some(0), "start {start}");
+        }
     }
 }
