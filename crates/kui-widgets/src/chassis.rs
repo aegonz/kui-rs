@@ -504,11 +504,7 @@ impl ChassisMotion {
         // Read once: `cx` goes to calls between the three tests below.
         let force = cx.full() || !self.initialized();
         let was_active = self.is_active();
-        let had_fade = self.has_fade();
         self.row0 = Some(row0);
-        // This run samples `CH_FADE`: from here `last_opacity` is the
-        // cross-fade's (or `row(1)` opacity equals it already).
-        self.ink_unsampled = false;
         let parent = cx.origin_row().and_then(|p| RowIndex::new(p.index()).ok());
         let muted_or_off = !fidelity::MOTION
             || self.feel_still()
@@ -563,43 +559,67 @@ impl ChassisMotion {
             self.last_affine = affine;
         }
 
-        // A fade that settles this frame writes the resting opacity: an ink
-        // cross-fade turned back settles at 0.0 (F-579), and its label leaves
-        // `row(1)` in the same-frame Paint requested below.
-        let fade_settled = self.has_fade() && cx.anim_settled(CH_FADE);
-        if (force || self.has_fade() || self.last_opacity != 1.0)
+        // A fade runs on `CH_FADE`: all of its work stays in this branch, so
+        // a frame with no fade (a release ease alone) pays one test here.
+        let mut fade_ended = false;
+        if self.has_fade() {
+            // This run samples `CH_FADE`: from here `last_opacity` is the
+            // cross-fade's (or `row(1)` opacity equals it already).
+            self.ink_unsampled = false;
+            // A fade that settles this frame writes the resting opacity: an
+            // ink cross-fade turned back settles at 0.0 (F-579), and its
+            // label leaves `row(1)` in the same-frame Paint requested below.
+            let resting = muted_or_off || cx.anim_settled(CH_FADE);
+            if let Some(row1) = cx.row(1) {
+                let opacity = if resting {
+                    1.0
+                } else {
+                    cx.anim_value(CH_FADE).map_or(1.0, |v| v.clamp(0.0, 1.0))
+                };
+                self.write_opacity(cx, row0, row1, opacity, force);
+            }
+            // Clear fade routing flags as soon as `CH_FADE` settles so later
+            // unrelated fades never re-route stale layers or labels onto
+            // `row(1)` and subsequent repaints return to the ungrouped fast
+            // path (`R1`).
+            if resting {
+                self.fade_mask = 0;
+                self.ring_fade = false;
+                self.ink_fade = false;
+                fade_ended = true;
+            }
+        } else if (force || self.last_opacity != 1.0)
             && let Some(row1) = cx.row(1)
         {
-            let opacity = if !enabled || muted_or_off || !self.has_fade() || fade_settled {
-                1.0
-            } else {
-                cx.anim_value(CH_FADE).map_or(1.0, |v| v.clamp(0.0, 1.0))
-            };
-            if force || opacity != self.last_opacity {
-                let mut local = RowLocal::new(RowIndex::new(row0.index()).ok(), RowKind::Opacity);
-                local.opacity = opacity;
-                cx.delta().write_row(row1, local);
-                self.last_opacity = opacity;
-            }
-        }
-
-        // Clear fade routing flags as soon as `CH_FADE` settles so later
-        // unrelated fades never re-route stale layers or labels onto `row(1)`
-        // and subsequent repaints return to the ungrouped fast path (`R1`).
-        if self.has_fade() && (!enabled || muted_or_off || fade_settled) {
-            self.fade_mask = 0;
-            self.ring_fade = false;
-            self.ink_fade = false;
+            self.write_opacity(cx, row0, row1, 1.0, force);
         }
 
         // Transitioning active -> resting requests one same-frame Paint so
         // records return from `row(0)`/`row(1)` onto ungrouped `origin_row`
         // (`P1`, restoring byte-for-byte `incremental == fresh` parity). A
-        // fade that settles while the release scale still eases repaints
-        // too: an ink cross-fade turned back to 0.0 must take its label off
+        // fade that ends while the release scale still eases repaints too:
+        // an ink cross-fade turned back to 0.0 must take its label off
         // `row(1)`, now opaque, in this frame (F-579).
-        if (was_active && !self.is_active()) || (had_fade && !self.has_fade()) {
+        if fade_ended || (was_active && !self.is_active()) {
             cx.request_paint();
+        }
+    }
+
+    /// Write `row(1)`'s opacity when it changed (or on a forced run).
+    #[inline]
+    fn write_opacity(
+        &mut self,
+        cx: &mut PropsCx<'_>,
+        row0: PropId,
+        row1: PropId,
+        opacity: f32,
+        force: bool,
+    ) {
+        if force || opacity != self.last_opacity {
+            let mut local = RowLocal::new(RowIndex::new(row0.index()).ok(), RowKind::Opacity);
+            local.opacity = opacity;
+            cx.delta().write_row(row1, local);
+            self.last_opacity = opacity;
         }
     }
 
