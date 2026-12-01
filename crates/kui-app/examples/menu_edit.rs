@@ -71,9 +71,10 @@
 //!    key-equivalent search returned micros=... taken=false` line for each.
 //!    Note the usual micros: over about 20 means a per-bar prefilter of
 //!    the bar's key equivalents later.
-//! 9. Ctrl-Cmd-F enters full screen; the Window menu's item then reads
-//!    "Exit Full Screen". Cmd-M there beeps, once even when held, and
-//!    minimizes nothing. Ctrl-Cmd-F leaves full screen.
+//! 9. Globe-F (Fn-F) enters full screen (Ctrl-Cmd-F on macOS versions
+//!    before it; the bar keeps that chord reserved); the Window menu's item
+//!    then reads "Exit Full Screen". Cmd-M there beeps, once even when
+//!    held, and minimizes nothing. The same key leaves full screen.
 //! 10. Cmd-A, Cmd-C: `command Copy` and `copied "menu_edit copy #N"`,
 //!     and on stderr `the pasteboard write returned micros=... bytes=...`.
 //!     TextEdit's Cmd-V pastes that text. Then Cmd-V here: `command Paste
