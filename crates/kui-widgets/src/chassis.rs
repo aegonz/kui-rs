@@ -25,6 +25,7 @@ use crate::fx::{
     palette_slot,
 };
 use crate::look::{FeelSource, Look, Mute};
+use crate::theme::Token;
 
 /// Paint + Props lane bits.
 const PAINT_LANE: LaneBits = LaneBits::from_bits(1 << PAINT);
@@ -235,6 +236,14 @@ pub(crate) struct ChassisMotion {
     fade_mask: u8,
     ring_fade: bool,
     ink_fade: bool,
+    /// The two inks of a hover's or a release's ink cross-fade (F-579): the
+    /// label in `ink_under` stays under at full opacity and the label in
+    /// `ink_over` rides `row(1)`, whose opacity is `CH_FADE`. An ease runs
+    /// `CH_FADE` to 1.0; a reversal mid-ease turns it back to 0.0 and keeps
+    /// both inks, so the label never jumps and never fades from transparent.
+    /// Read only while `ink_fade` is set.
+    ink_under: Token,
+    ink_over: Token,
     /// A `Cell` only so `Measure` can set [`FLAG_LOOK_CHANGED`]
     /// ([`Self::note_look`]); every other access holds `&mut self`.
     ambient_flags: Cell<u8>,
@@ -268,6 +277,8 @@ impl ChassisMotion {
             fade_mask: 0,
             ring_fade: false,
             ink_fade: false,
+            ink_under: Token::Clear,
+            ink_over: Token::Clear,
             ambient_flags: Cell::new(FLAG_UNINITIALIZED),
             feel_source: FeelSource::Bare,
             last_affine: IDENTITY_AFFINE,
@@ -446,6 +457,14 @@ impl ChassisMotion {
         self.ink_fade
     }
 
+    /// The running ink cross-fade's `(under, over)` inks (F-579): a control
+    /// draws its label in `under` off `row(1)` and in `over` on `row(1)`.
+    /// Meaningful only while [`Self::ink_fade`] is set.
+    #[inline]
+    pub(crate) const fn ink_pair(&self) -> (Token, Token) {
+        (self.ink_under, self.ink_over)
+    }
+
     /// Write the chassis affine row (`row(0)`) and fade/ink opacity row (`row(1)`)
     /// from `S-anim`'s sampled planned-time values during `Body::props`.
     ///
@@ -515,10 +534,14 @@ impl ChassisMotion {
             self.last_affine = affine;
         }
 
+        // A fade that settles this frame writes the resting opacity: an ink
+        // cross-fade turned back settles at 0.0 (F-579), and its label leaves
+        // `row(1)` in the same-frame Paint requested below.
+        let fade_settled = self.has_fade() && cx.anim_settled(CH_FADE);
         if (force || self.has_fade() || self.last_opacity != 1.0)
             && let Some(row1) = cx.row(1)
         {
-            let opacity = if !enabled || muted_or_off || !self.has_fade() {
+            let opacity = if !enabled || muted_or_off || !self.has_fade() || fade_settled {
                 1.0
             } else {
                 cx.anim_value(CH_FADE).map_or(1.0, |v| v.clamp(0.0, 1.0))
@@ -534,7 +557,7 @@ impl ChassisMotion {
         // Clear fade routing flags as soon as `CH_FADE` settles so later
         // unrelated fades never re-route stale layers or labels onto `row(1)`
         // and subsequent repaints return to the ungrouped fast path (`R1`).
-        if self.has_fade() && (!enabled || muted_or_off || cx.anim_settled(CH_FADE)) {
+        if self.has_fade() && (!enabled || muted_or_off || fade_settled) {
             self.fade_mask = 0;
             self.ring_fade = false;
             self.ink_fade = false;
@@ -771,12 +794,14 @@ pub(crate) fn react_with(
         if out.cues.contains(Cue::Select) || out.cues.contains(Cue::Deselect) {
             tcx.apply_visual(motion, recipe.motion[Motion::Select as usize]);
         }
-        let ink_changed = recipe.look(before_state).ink != recipe.look(after_state).ink
+        let ink_from = recipe.look(before_state).ink;
+        let ink_to = recipe.look(after_state).ink;
+        if ink_from != ink_to
             || (spec.checked.is_some()
                 && out.activate
-                && recipe.look(State::Idle).ink != recipe.look(State::Selected).ink);
-        if ink_changed {
-            tcx.apply_ink(motion, recipe);
+                && recipe.look(State::Idle).ink != recipe.look(State::Selected).ink)
+        {
+            tcx.react_ink(motion, recipe, out.cues, ink_from, ink_to);
         }
     }
 
@@ -1025,21 +1050,94 @@ impl TransitionCx<'_, '_> {
         }
     }
 
-    /// Start or retarget an ink-settle fade on `CH_FADE` when the visual ink token changed.
-    fn apply_ink(&mut self, motion: &mut ChassisMotion, recipe: &Recipe) {
+    /// An ink change takes the motion of its cause (F-579, owner 2026-12-01).
+    /// A press-in or a select changes the ink in the change's own frame, so
+    /// a press confirms at once; a hover or a release eases it as a
+    /// cross-fade from the ink it leaves, never from transparent. Any other
+    /// cause flips. The click fires on release whatever the ink does.
+    fn react_ink(
+        &mut self,
+        motion: &mut ChassisMotion,
+        recipe: &Recipe,
+        cues: Cues,
+        from: Token,
+        to: Token,
+    ) {
+        let flips = cues.contains(Cue::PressIn)
+            || cues.contains(Cue::Select)
+            || cues.contains(Cue::Deselect);
+        let eases = !flips
+            && from != to
+            && (cues.contains(Cue::Release)
+                || cues.contains(Cue::HoverIn)
+                || cues.contains(Cue::HoverOut));
+        if eases {
+            self.apply_ink(motion, recipe, from, to);
+        } else {
+            self.flip_ink(motion);
+        }
+    }
+
+    /// Start or turn a hover's or a release's ink cross-fade on `CH_FADE`
+    /// (F-579): the label in `from` stays under the one in `to`, which fades
+    /// in on `row(1)`.
+    ///
+    /// A change back to either ink of a cross-fade still running and alone
+    /// on `CH_FADE` (a pointer crossing a key inside the ease) retargets its
+    /// track, C0, toward that ink: 1.0 for its `over` ink, 0.0 for its
+    /// `under` ink. A change to a third ink starts a fresh cross-fade from
+    /// `from`.
+    fn apply_ink(&mut self, motion: &mut ChassisMotion, recipe: &Recipe, from: Token, to: Token) {
         let ink_tr = recipe.motion[Motion::Ink as usize];
         if self.motion_allowed && ink_tr.ms > 0 && matches!(ink_tr.sweep, Sweep::Ink) {
+            let alone = !self.started_fade_this_event && motion.fade_mask == 0 && !motion.ring_fade;
+            if motion.ink_fade && alone {
+                let back = if to == motion.ink_over {
+                    Some(1.0)
+                } else if to == motion.ink_under {
+                    Some(0.0)
+                } else {
+                    None
+                };
+                if let Some(target) = back {
+                    self.started_fade_this_event = true;
+                    self.start_track(CH_FADE, 1.0, target, ink_tr);
+                    self.dirty_props = true;
+                    return;
+                }
+                self.cx.lease().cancel_animation(self.node, CH_FADE);
+            }
             if !self.started_fade_this_event && (motion.fade_mask != 0 || motion.ring_fade) {
                 motion.fade_mask = 0;
                 motion.ring_fade = false;
                 self.cx.lease().cancel_animation(self.node, CH_FADE);
             }
             motion.ink_fade = true;
+            motion.ink_under = from;
+            motion.ink_over = to;
             self.started_fade_this_event = true;
             self.start_track(CH_FADE, 0.0, 1.0, ink_tr);
             self.dirty_paint = true;
             self.dirty_props = true;
         }
+    }
+
+    /// An ink change caused by a press-in or a select lands in its own frame
+    /// (F-579). An ink ease still running is dropped, so the label leaves
+    /// `row(1)` and shows the new ink at full opacity. A layer or ring fade
+    /// sharing `CH_FADE` keeps its track.
+    fn flip_ink(&mut self, motion: &mut ChassisMotion) {
+        if !motion.ink_fade {
+            return;
+        }
+        motion.ink_fade = false;
+        if !self.started_fade_this_event && motion.fade_mask == 0 && !motion.ring_fade {
+            self.cx.lease().cancel_animation(self.node, CH_FADE);
+        }
+        if motion.last_opacity != 1.0 {
+            self.dirty_props = true;
+        }
+        self.dirty_paint = true;
     }
 
     /// Start or retarget `Part::FocusRing`'s focus-in fade on `CH_FADE`.

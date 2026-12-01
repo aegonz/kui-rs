@@ -747,16 +747,35 @@ impl<C, W: CueTrigger> ButtonBody<C, W> {
         let ink_fade = !muted && self.motion.ink_fade();
         let fade_row = cx.row(1);
         let ink = paint_part_styled(cx, look, part, chassis_row, fade_row, fade_mask, ring_fade);
-        if let Some(ref label) = button.label
-            && ink != Token::Clear
-        {
-            let label_row = if ink_fade { fade_row } else { chassis_row };
-            if let Some(row) = label_row {
-                cx.group(row, |cx| {
+        if let Some(ref label) = button.label {
+            if ink_fade && let Some(fade) = fade_row {
+                // F-579: a hover's or a release's ink cross-fade. The label in
+                // `under` stays at full opacity under the one in `over`, which
+                // rides `row(1)`, so the label never thins or jumps.
+                let (under, over) = self.motion.ink_pair();
+                if under != Token::Clear && under != over {
+                    if let Some(row) = chassis_row {
+                        cx.group(row, |cx| {
+                            paint_button_label(cx, look, recipe, size, state, under, label);
+                        });
+                    } else {
+                        paint_button_label(cx, look, recipe, size, state, under, label);
+                    }
+                }
+                if over != Token::Clear {
+                    cx.group(fade, |cx| {
+                        paint_button_label(cx, look, recipe, size, state, over, label);
+                    });
+                }
+            } else if ink != Token::Clear {
+                let label_row = if ink_fade { fade_row } else { chassis_row };
+                if let Some(row) = label_row {
+                    cx.group(row, |cx| {
+                        paint_button_label(cx, look, recipe, size, state, ink, label);
+                    });
+                } else {
                     paint_button_label(cx, look, recipe, size, state, ink, label);
-                });
-            } else {
-                paint_button_label(cx, look, recipe, size, state, ink, label);
+                }
             }
         }
     }
