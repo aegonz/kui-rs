@@ -963,6 +963,17 @@ fn ceil_char(text: &str, at: usize) -> usize {
     at
 }
 
+/// Where each of `text`'s extended grapheme clusters starts, as a byte
+/// offset, in order.
+///
+/// These are the boundaries an [`EditBuffer`]'s selection sits on, all but
+/// `text.len()`. A letter and its combining accents, a flag and an emoji
+/// sequence are one cluster each. One pass with no shaping and no
+/// allocation: a password field draws one bullet per cluster from it.
+pub fn grapheme_starts(text: &str) -> impl Iterator<Item = usize> + '_ {
+    text.grapheme_indices(true).map(|(at, _)| at)
+}
+
 fn is_grapheme_boundary(text: &str, at: usize) -> bool {
     GraphemeCursor::new(at, text.len(), true)
         .is_boundary(text, 0)
