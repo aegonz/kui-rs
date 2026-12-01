@@ -55,7 +55,10 @@ pub struct ImeSnapshotLocal {
     /// the marked text's start, else the selection's start.
     pub window: [u16; Self::WINDOW],
     /// The x of each boundary in the window, the one after its last unit
-    /// included: `window_len + 1` of them.
+    /// included: `window_len + 1` of them. A boundary inside a grapheme (a
+    /// surrogate pair's, a letter's before its accent) takes the grapheme's
+    /// start x, as a password field's do, so a point over the grapheme
+    /// names its last unit (kui-host's `character_index`).
     pub advances: [f32; Self::WINDOW + 1],
     /// The field hides its text (a password): the host takes its keys in
     /// [`ImeMode::Password`], and the core replaces the window's units

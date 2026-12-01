@@ -546,7 +546,7 @@ fn a_password_field_shapes_bullets_never_its_text_and_its_value_is_real() {
         "each key and the host's insert fired on_change"
     );
 
-    let drawn = bullets(password.chars().count());
+    let drawn = bullets(9);
     assert_eq!(
         rig.shaped(&drawn),
         (true, 2),

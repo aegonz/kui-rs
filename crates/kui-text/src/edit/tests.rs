@@ -1535,16 +1535,34 @@ fn random_edits_keep_every_invariant() {
 /// One start per extended grapheme cluster (a letter and its combining
 /// accent, a flag, an emoji joined by zero-width joiners, a CR LF are one
 /// each), and the starts are exactly the buffer's grapheme boundaries
-/// short of the text's end.
+/// short of the text's end. Three rows are clusters only the extended
+/// rules make (a spacing mark, a prepend, a conjunct): legacy clusters
+/// split each.
 #[test]
 fn grapheme_starts_are_the_buffers_boundaries() {
-    let cases: [(&str, &[usize]); 6] = [
+    let cases: [(&str, &[usize]); 14] = [
         ("", &[]),
         ("a\u{e9}\u{1f600}b", &[0, 1, 3, 7]),
         ("e\u{301}x", &[0, 3]),
         ("\u{1f1fa}\u{1f1f8}!", &[0, 8]),
         ("\u{1f469}\u{200d}\u{1f469}\u{200d}\u{1f467}", &[0]),
         ("a\r\nb", &[0, 1, 3]),
+        // Extended only: Thai SARA AM, a spacing mark, joins the letter
+        // before it; the Arabic number sign, a prepend, the digit after
+        // it; KA, VIRAMA and SSA are one conjunct.
+        ("a\u{e33}", &[0]),
+        ("\u{600}1", &[0]),
+        ("\u{915}\u{94d}\u{937}", &[0]),
+        // Three regional indicators are a flag and one alone; a lone one
+        // is its own.
+        ("\u{1f1fa}\u{1f1f8}\u{1f1eb}", &[0, 8]),
+        ("\u{1f1fa}a", &[0, 4]),
+        // A skin tone joins its emoji; Hangul L, V and T are one syllable;
+        // a trailing zero-width joiner joins what it follows, not what
+        // comes next.
+        ("\u{1f44d}\u{1f3fd}", &[0]),
+        ("\u{1100}\u{1161}\u{11a8}", &[0]),
+        ("\u{1f469}\u{200d}!", &[0, 7]),
     ];
     for (text, starts) in cases {
         let got: Vec<usize> = grapheme_starts(text).collect();
