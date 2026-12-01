@@ -114,9 +114,15 @@
 //! refresh adds it; a layout whose Command layer AppKit matches by a
 //! character neither of the key-down's strings carries. On a fixed key the
 //! same misses would lose the chord, as would a delegate set on a walked
-//! menu after its walk (no notice is posted for it): KUI's bar sets none,
-//! and a user's Services or App Shortcut on a fixed key is rare. The dev
-//! builds' shadow mode reads whether any happens.
+//! menu after its walk (no notice is posted for it; KUI's bar sets none).
+//! A user's App Shortcut on a fixed key is not rare: since macOS 15 the
+//! Window menu holds tiling items (Move & Resize), which users bind to
+//! arrow chords. One set before launch is in its item's key equivalent as
+//! the menu is walked. One set in System Settings while the app runs is
+//! read by the walk after the switch back, if AppKit has re-read it by
+//! then: when AppKit re-reads App Shortcuts, and whether it posts a menu
+//! notice for them, is not known (the F-564 window plan reads it). The dev
+//! builds' shadow mode reads whether any of these happens.
 //!
 //! **Services.** The Services menu lists only the services the responder
 //! chain can send to, and AppKit fills it inside a search. Today the text
