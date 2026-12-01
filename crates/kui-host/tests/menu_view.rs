@@ -78,7 +78,9 @@
 //!   search after it, which add up, the view's part at least its pass or
 //!   search line's time), passed by, passed by and skipped, or, with the
 //!   prefilter switched off, searched; a chord the offer took, and a
-//!   different key-down, log none;
+//!   different key-down, log none; the view's own pass and search lines
+//!   are timed apart (`log_micros`) and left out of its part and of the
+//!   whole (each line made to take 2 ms);
 //! - the main menu skips its own search of a key-down the view passed by
 //!   on fixed keys (Cmd-Left and its repeat, Cmd-Right, Cmd-Delete in a
 //!   field): neither the view nor the main menu searches, and the key
@@ -88,6 +90,10 @@
 //!   key-down of the same chord is searched until the view passes it, a
 //!   mark nobody took skips no later key-down, and `keyDown:` and the
 //!   view's next `performKeyEquivalent:` drop it;
+//! - the view's own search is never skipped: a mark the same key-down
+//!   left at an earlier entry is dropped before the view searches it
+//!   (the focus left the field, or the app became active, between the
+//!   entries), and the search runs through the main menu;
 //! - no mark for a chord the view searched (taken or declined) or did not
 //!   offer, nor for a letter chord (Cmd-J), nor for a key-down whose string
 //!   is empty or two units (those are searched);
@@ -101,7 +107,10 @@
 //!   walked menu after its walk, which the skip does lose);
 //! - a menu whose delegate answers for its items, and a menu with no
 //!   delegate that adds its item as a search updates it, open the table:
-//!   their fixed-key chord is searched and taken, never skipped;
+//!   their fixed-key chord is searched and taken, never skipped; so do a
+//!   menu whose class overrides only `numberOfItems`, `itemArray` or
+//!   `itemAtIndex:`, and the main menu's own delegate: an unheld fixed
+//!   chord is then searched by the view and the main menu;
 //! - the app becoming active walks the menu again after the next search;
 //! - a shut view greys every item it answers and sends nothing.
 
@@ -199,6 +208,9 @@ mod mac {
         static FORWARDED: Cell<u32> = const { Cell::new(0) };
         /// [`System`]'s receiver, for the menus that fill themselves.
         static SYSTEM_TARGET: Cell<*mut AnyObject> = const { Cell::new(std::ptr::null_mut()) };
+        /// A delay each line [`captured`] keeps waits, so a debug line's
+        /// own time has a known length.
+        static SLOW_LINE: Cell<Option<Duration>> = const { Cell::new(None) };
     }
 
     define_class!(
@@ -309,6 +321,69 @@ mod mac {
         }
     );
 
+    define_class!(
+        /// A menu whose class overrides `numberOfItems` alone, calling
+        /// `NSMenu`'s: a method a search may read or fill the items by.
+        #[unsafe(super(NSMenu, NSObject))]
+        #[thread_kind = MainThreadOnly]
+        struct CountingMenu;
+
+        impl CountingMenu {
+            #[unsafe(method(numberOfItems))]
+            fn number_of_items(&self) -> isize {
+                // SAFETY: NSMenu's method, with its signature.
+                unsafe { msg_send![super(self), numberOfItems] }
+            }
+        }
+    );
+
+    define_class!(
+        /// A menu whose class overrides `itemArray` alone, calling
+        /// `NSMenu`'s.
+        #[unsafe(super(NSMenu, NSObject))]
+        #[thread_kind = MainThreadOnly]
+        struct ArrayMenu;
+
+        impl ArrayMenu {
+            #[unsafe(method_id(itemArray))]
+            fn item_array(&self) -> Retained<AnyObject> {
+                // SAFETY: NSMenu's method, with its signature: its items'
+                // array out.
+                unsafe { msg_send![super(self), itemArray] }
+            }
+        }
+    );
+
+    define_class!(
+        /// A menu whose class overrides `itemAtIndex:` alone, calling
+        /// `NSMenu`'s.
+        #[unsafe(super(NSMenu, NSObject))]
+        #[thread_kind = MainThreadOnly]
+        struct IndexMenu;
+
+        impl IndexMenu {
+            #[unsafe(method_id(itemAtIndex:))]
+            fn item_at_index(&self, index: isize) -> Option<Retained<NSMenuItem>> {
+                // SAFETY: NSMenu's method, with its signature: an index in,
+                // the item there (or nil) out.
+                unsafe { msg_send![super(self), itemAtIndex: index] }
+            }
+        }
+    );
+
+    define_class!(
+        /// A menu's delegate that hears only `menuNeedsUpdate:`, as a menu
+        /// its delegate fills before each search does; it adds nothing.
+        #[unsafe(super(NSObject))]
+        #[thread_kind = MainThreadOnly]
+        struct Updating;
+
+        impl Updating {
+            #[unsafe(method(menuNeedsUpdate:))]
+            fn menu_needs_update(&self, _menu: &NSMenu) {}
+        }
+    );
+
     /// The window's menu words, as its UI thread publishes them.
     static WORDS: CommandWords = CommandWords::new();
 
@@ -393,6 +468,9 @@ mod mac {
         fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
 
         fn event(&self, event: &tracing::Event<'_>) {
+            if let Some(delay) = SLOW_LINE.get() {
+                std::thread::sleep(delay);
+            }
             let mut line = String::new();
             event.record(&mut Fields(&mut line));
             self.lines.lock().expect("no panic held it").push(line);
@@ -650,127 +728,138 @@ mod mac {
     /// A check, by its name.
     type Check = (&'static str, fn(&mut Fixture));
 
-    /// The checks, run in this order on one fixture.
-    fn checks() -> [Check; 31] {
-        [
-            (
-                "the_menu_passes_a_greyed_copys_typed_chord_by",
-                the_menu_passes_a_greyed_copys_typed_chord_by,
-            ),
-            (
-                "the_views_offer_takes_a_greyed_copy_and_ends",
-                the_views_offer_takes_a_greyed_copy_and_ends,
-            ),
-            (
-                "the_views_offer_takes_the_latest_snapshot_first",
-                the_views_offer_takes_the_latest_snapshot_first,
-            ),
-            (
-                "each_edit_chord_sends_its_command",
-                each_edit_chord_sends_its_command,
-            ),
-            (
-                "remove_is_greyed_while_a_field_has_the_focus",
-                remove_is_greyed_while_a_field_has_the_focus,
-            ),
-            (
-                "a_password_field_greys_cut_and_copy",
-                a_password_field_greys_cut_and_copy,
-            ),
-            (
-                "the_window_s_items_are_greyed_with_no_window",
-                the_window_s_items_are_greyed_with_no_window,
-            ),
-            (
-                "the_window_s_words_grey_and_check_an_item",
-                the_window_s_words_grey_and_check_an_item,
-            ),
-            (
-                "a_search_logs_its_stamps_with_debug_events_on",
-                a_search_logs_its_stamps_with_debug_events_on,
-            ),
-            (
-                "an_edit_chord_s_offer_logs_its_stamps",
-                an_edit_chord_s_offer_logs_its_stamps,
-            ),
-            (
-                "the_view_passes_by_a_chord_no_item_holds",
-                the_view_passes_by_a_chord_no_item_holds,
-            ),
-            (
-                "the_view_passes_by_a_disabled_item_s_chord",
-                the_view_passes_by_a_disabled_item_s_chord,
-            ),
-            (
-                "a_chord_appkit_adds_reaches_the_offer",
-                a_chord_appkit_adds_reaches_the_offer,
-            ),
-            ("a_new_bar_is_walked_again", a_new_bar_is_walked_again),
-            (
-                "a_key_equivalent_set_after_the_walk_reaches_the_offer",
-                a_key_equivalent_set_after_the_walk_reaches_the_offer,
-            ),
-            (
-                "a_menu_outside_the_bar_leaves_the_table_shut",
-                a_menu_outside_the_bar_leaves_the_table_shut,
-            ),
-            (
-                "the_view_searches_a_chord_either_string_holds",
-                the_view_searches_a_chord_either_string_holds,
-            ),
-            (
-                "a_declined_chord_s_whole_dispatch_is_logged",
-                a_declined_chord_s_whole_dispatch_is_logged,
-            ),
-            (
-                "a_passed_fixed_key_skips_every_search",
-                a_passed_fixed_key_skips_every_search,
-            ),
-            (
-                "a_mark_answers_only_its_own_key_down",
-                a_mark_answers_only_its_own_key_down,
-            ),
-            (
-                "no_mark_for_a_searched_or_unoffered_chord",
-                no_mark_for_a_searched_or_unoffered_chord,
-            ),
-            (
-                "a_letter_chord_is_never_skipped",
-                a_letter_chord_is_never_skipped,
-            ),
-            (
-                "a_fixed_key_in_one_string_is_never_skipped",
-                a_fixed_key_in_one_string_is_never_skipped,
-            ),
-            ("the_dev_switch_s_four_modes", the_dev_switch_s_four_modes),
-            (
-                "shadow_mode_reads_a_chord_the_skip_would_lose",
-                shadow_mode_reads_a_chord_the_skip_would_lose,
-            ),
-            (
-                "a_delegate_menu_s_fixed_key_is_searched",
-                a_delegate_menu_s_fixed_key_is_searched,
-            ),
-            (
-                "a_menu_filled_in_update_is_searched",
-                a_menu_filled_in_update_is_searched,
-            ),
-            (
-                "activation_walks_the_menu_again",
-                activation_walks_the_menu_again,
-            ),
-            (
-                "a_click_obeys_the_words_not_the_open_menu",
-                a_click_obeys_the_words_not_the_open_menu,
-            ),
-            (
-                "the_app_menu_places_greys_and_hints_its_item",
-                the_app_menu_places_greys_and_hints_its_item,
-            ),
-            // Last: it shuts the view.
-            ("a_shut_view_greys_every_item", a_shut_view_greys_every_item),
-        ]
-    }
+    /// The checks, run in this order on one fixture: a constant, since as a
+    /// function the list alone is longer than clippy's line cap.
+    const CHECKS: [Check; 34] = [
+        (
+            "the_menu_passes_a_greyed_copys_typed_chord_by",
+            the_menu_passes_a_greyed_copys_typed_chord_by,
+        ),
+        (
+            "the_views_offer_takes_a_greyed_copy_and_ends",
+            the_views_offer_takes_a_greyed_copy_and_ends,
+        ),
+        (
+            "the_views_offer_takes_the_latest_snapshot_first",
+            the_views_offer_takes_the_latest_snapshot_first,
+        ),
+        (
+            "each_edit_chord_sends_its_command",
+            each_edit_chord_sends_its_command,
+        ),
+        (
+            "remove_is_greyed_while_a_field_has_the_focus",
+            remove_is_greyed_while_a_field_has_the_focus,
+        ),
+        (
+            "a_password_field_greys_cut_and_copy",
+            a_password_field_greys_cut_and_copy,
+        ),
+        (
+            "the_window_s_items_are_greyed_with_no_window",
+            the_window_s_items_are_greyed_with_no_window,
+        ),
+        (
+            "the_window_s_words_grey_and_check_an_item",
+            the_window_s_words_grey_and_check_an_item,
+        ),
+        (
+            "a_search_logs_its_stamps_with_debug_events_on",
+            a_search_logs_its_stamps_with_debug_events_on,
+        ),
+        (
+            "an_edit_chord_s_offer_logs_its_stamps",
+            an_edit_chord_s_offer_logs_its_stamps,
+        ),
+        (
+            "the_view_passes_by_a_chord_no_item_holds",
+            the_view_passes_by_a_chord_no_item_holds,
+        ),
+        (
+            "the_view_passes_by_a_disabled_item_s_chord",
+            the_view_passes_by_a_disabled_item_s_chord,
+        ),
+        (
+            "a_chord_appkit_adds_reaches_the_offer",
+            a_chord_appkit_adds_reaches_the_offer,
+        ),
+        ("a_new_bar_is_walked_again", a_new_bar_is_walked_again),
+        (
+            "a_key_equivalent_set_after_the_walk_reaches_the_offer",
+            a_key_equivalent_set_after_the_walk_reaches_the_offer,
+        ),
+        (
+            "a_menu_outside_the_bar_leaves_the_table_shut",
+            a_menu_outside_the_bar_leaves_the_table_shut,
+        ),
+        (
+            "the_view_searches_a_chord_either_string_holds",
+            the_view_searches_a_chord_either_string_holds,
+        ),
+        (
+            "a_declined_chord_s_whole_dispatch_is_logged",
+            a_declined_chord_s_whole_dispatch_is_logged,
+        ),
+        (
+            "the_view_s_log_lines_are_left_out_of_its_part",
+            the_view_s_log_lines_are_left_out_of_its_part,
+        ),
+        (
+            "a_passed_fixed_key_skips_every_search",
+            a_passed_fixed_key_skips_every_search,
+        ),
+        (
+            "a_mark_answers_only_its_own_key_down",
+            a_mark_answers_only_its_own_key_down,
+        ),
+        (
+            "the_view_s_own_search_is_never_skipped",
+            the_view_s_own_search_is_never_skipped,
+        ),
+        (
+            "no_mark_for_a_searched_or_unoffered_chord",
+            no_mark_for_a_searched_or_unoffered_chord,
+        ),
+        (
+            "a_letter_chord_is_never_skipped",
+            a_letter_chord_is_never_skipped,
+        ),
+        (
+            "a_fixed_key_in_one_string_is_never_skipped",
+            a_fixed_key_in_one_string_is_never_skipped,
+        ),
+        ("the_dev_switch_s_four_modes", the_dev_switch_s_four_modes),
+        (
+            "shadow_mode_reads_a_chord_the_skip_would_lose",
+            shadow_mode_reads_a_chord_the_skip_would_lose,
+        ),
+        (
+            "a_delegate_menu_s_fixed_key_is_searched",
+            a_delegate_menu_s_fixed_key_is_searched,
+        ),
+        (
+            "a_menu_filled_in_update_is_searched",
+            a_menu_filled_in_update_is_searched,
+        ),
+        (
+            "an_override_or_the_root_s_delegate_opens_the_table",
+            an_override_or_the_root_s_delegate_opens_the_table,
+        ),
+        (
+            "activation_walks_the_menu_again",
+            activation_walks_the_menu_again,
+        ),
+        (
+            "a_click_obeys_the_words_not_the_open_menu",
+            a_click_obeys_the_words_not_the_open_menu,
+        ),
+        (
+            "the_app_menu_places_greys_and_hints_its_item",
+            the_app_menu_places_greys_and_hints_its_item,
+        ),
+        // Last: it shuts the view.
+        ("a_shut_view_greys_every_item", a_shut_view_greys_every_item),
+    ];
 
     pub(super) fn run() {
         let mtm = MainThreadMarker::new().expect("the test's main is the main thread");
@@ -795,8 +884,7 @@ mod mac {
         SYSTEM_TARGET.set(Retained::as_ptr(&t.system).cast_mut().cast());
         // Release builds' mode, whatever the shell set.
         menu_chords::set_mode(Mode::Skip);
-        let checks = checks();
-        for (name, check) in checks {
+        for (name, check) in CHECKS {
             autoreleasepool(|_| check(&mut t));
             assert!(sent().is_empty(), "{name}: every command read");
             pasted_after_the_owed_calls(name, 0);
@@ -813,7 +901,7 @@ mod mac {
         drop(root);
         println!(
             "test result: ok. {} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out",
-            checks.len()
+            CHECKS.len()
         );
     }
 
@@ -1526,6 +1614,52 @@ mod mac {
         }
     }
 
+    /// The view's own debug lines (its pass line, its search line) are
+    /// timed apart (`log_micros`) and left out of `view_micros` and
+    /// `dispatch_micros` (c1's bias fix; review-opus n1): with each line
+    /// made to take 2 ms, a passed Cmd-Left and, with the prefilter
+    /// switched off, a searched Cmd-J each log at least 2 ms in
+    /// `log_micros` and less than 2 ms in the other two.
+    fn the_view_s_log_lines_are_left_out_of_its_part(t: &mut Fixture) {
+        let Keys { j, k, left, .. } = t.keys;
+        let cmd = CGEventFlags::MaskCommand;
+        let slow = Duration::from_millis(2);
+        t.focus(ImeMode::Disabled, false);
+        WORDS.publish(u64::MAX, 0);
+        assert!(t.offer(k), "walked");
+        assert_eq!(sent().len(), 1);
+        assert_eq!(took().len(), 1);
+        SLOW_LINE.set(Some(slow));
+        let passed = captured(tracing::Level::DEBUG, || {
+            assert!(!t.dispatch(&typed(left, cmd)), "Cmd-Left passed by");
+        });
+        menu_chords::set_mode(Mode::Off);
+        let searched = captured(tracing::Level::DEBUG, || {
+            assert!(!t.dispatch(&typed(j, cmd)), "Cmd-J searched");
+        });
+        menu_chords::set_mode(Mode::Skip);
+        SLOW_LINE.set(None);
+        let slow = u64::try_from(slow.as_micros()).expect("2 ms in us");
+        for (what, lines) in [("passed", &passed), ("searched", &searched)] {
+            let found: Vec<_> = lines
+                .iter()
+                .filter(|line| line.contains("a chord the view declined reached keyDown:"))
+                .collect();
+            assert_eq!(found.len(), 1, "{what}: one dispatch line: {lines:?}");
+            let line = found[0];
+            assert!(
+                field(line, "log_micros") >= slow,
+                "{what}: the view's line's time in log_micros: {line:?}"
+            );
+            for part in ["view_micros", "dispatch_micros"] {
+                assert!(
+                    field(line, part) < slow,
+                    "{what}: the view's line's time not in {part}: {line:?}"
+                );
+            }
+        }
+    }
+
     /// The main menu skips its own search of a key-down the view passed by
     /// on fixed keys (F-564): Cmd-Left, its repeat and Cmd-Right, which no
     /// item holds, make no search by the view or by the main menu, and
@@ -1685,6 +1819,73 @@ mod mac {
             "the view's performKeyEquivalent: dropped the mark"
         );
         assert_eq!(t.main_counted(&held), (false, 1), "searched after it");
+    }
+
+    /// The view's own search of a key-down is never skipped (council c1,
+    /// C1): a mark the same key-down left at an earlier entry, when the
+    /// view passed it by, is dropped before the view searches it.
+    /// Cmd-Delete in a field is passed by (Remove greyed there) and
+    /// marked; the focus leaves the field; the same key-down entering the
+    /// view again (its mark kept, as for another window's view) is
+    /// searched through the main menu and taken by Remove. Cmd-Left,
+    /// passed by and marked, entering again after the app became active,
+    /// primes: its search runs through the main menu, then the walk.
+    fn the_view_s_own_search_is_never_skipped(t: &mut Fixture) {
+        let Keys {
+            delete, k, left, ..
+        } = t.keys;
+        let cmd = CGEventFlags::MaskCommand;
+        let mtm = MainThreadMarker::new().expect("the main thread");
+        t.focus(ImeMode::Disabled, false);
+        WORDS.publish(u64::MAX, 0);
+        assert!(t.offer(k), "walked");
+        assert_eq!(sent().len(), 1);
+        assert_eq!(took().len(), 1);
+        t.focus(ImeMode::Text, false);
+        let first = typed(delete, cmd);
+        assert_eq!(
+            t.offer_event(&first),
+            (false, 0),
+            "Cmd-Delete in a field: passed by"
+        );
+        assert!(menu_chords::marked(), "Cmd-Delete marked");
+        t.focus(ImeMode::Disabled, false);
+        let main = menu_chords::main_searches();
+        assert_eq!(
+            t.offer_event(&first),
+            (true, 1),
+            "the same key-down, no field: the view's search takes it"
+        );
+        assert_eq!(
+            menu_chords::main_searches() - main,
+            1,
+            "the view's search ran through the main menu, not skipped"
+        );
+        assert_eq!(sent(), [(Command::App(REMOVE), true)]);
+        assert_eq!(took().len(), 1, "the press told");
+        assert!(!menu_chords::marked(), "no mark left");
+        let second = typed(left, cmd);
+        assert_eq!(t.offer_event(&second), (false, 0), "Cmd-Left: passed by");
+        assert!(menu_chords::marked(), "Cmd-Left marked");
+        let app = NSApplication::sharedApplication(mtm);
+        // SAFETY: AppKit's immutable notification name; the object is the
+        // application, as AppKit posts it.
+        unsafe {
+            NSNotificationCenter::defaultCenter()
+                .postNotificationName_object(NSApplicationDidBecomeActiveNotification, Some(&app));
+        }
+        let main = menu_chords::main_searches();
+        assert_eq!(
+            t.offer_event(&second),
+            (false, 1),
+            "the same key-down after activation: primed"
+        );
+        assert_eq!(
+            menu_chords::main_searches() - main,
+            1,
+            "the priming search ran through the main menu, not skipped"
+        );
+        assert!(!menu_chords::marked(), "no mark left");
     }
 
     /// No mark for a chord the view searched, taken (Remove's Cmd-Delete
@@ -1982,6 +2183,101 @@ mod mac {
         assert_eq!(lazy.numberOfItems(), 1, "filled by the search");
         t.main.removeItem(&opener);
         t.install(&BAR, 11);
+    }
+
+    /// A menu whose class overrides only `numberOfItems`, only `itemArray`
+    /// or only `itemAtIndex:` (each calling `NSMenu`'s), added to the bar,
+    /// and a delegate set on the main menu itself (one that hears only
+    /// `menuNeedsUpdate:`; no notice is posted for it, so the app becomes
+    /// active to have the menu walked again) each open the table
+    /// (review-opus n3): a search may read or fill the menu's items
+    /// through either, so the walk cannot know them. Cmd-Left, which no
+    /// item holds, passed by and skipped before, is then searched by the
+    /// view and by the main menu, press after press: nothing is skipped.
+    fn an_override_or_the_root_s_delegate_opens_the_table(t: &mut Fixture) {
+        let mtm = MainThreadMarker::new().expect("the main thread");
+        // SAFETY: NSMenu's initializer on fresh allocations of the
+        // subclasses, which add no ivars.
+        let (counting, array, index): (
+            Retained<CountingMenu>,
+            Retained<ArrayMenu>,
+            Retained<IndexMenu>,
+        ) = unsafe {
+            (
+                msg_send![CountingMenu::alloc(mtm), init],
+                msg_send![ArrayMenu::alloc(mtm), init],
+                msg_send![IndexMenu::alloc(mtm), init],
+            )
+        };
+        for (what, menu) in [
+            ("numberOfItems", Retained::into_super(counting)),
+            ("itemArray", Retained::into_super(array)),
+            ("itemAtIndex:", Retained::into_super(index)),
+        ] {
+            walked_and_skipping(t, what);
+            let opener = NSMenuItem::new(mtm);
+            opener.setTitle(&NSString::from_str(what));
+            opener.setSubmenu(Some(&menu));
+            t.main.addItem(&opener);
+            nothing_skipped(t, &format!("a menu overriding {what} alone"));
+            t.main.removeItem(&opener);
+            t.install(&BAR, 11);
+        }
+        walked_and_skipping(t, "the main menu's delegate");
+        // SAFETY: NSObject's initializer on a fresh allocation.
+        let delegate: Retained<Updating> = unsafe { msg_send![Updating::alloc(mtm), init] };
+        // SAFETY: NSMenu's setter: the delegate (held weakly, kept by this
+        // check past the menu's use) in, nothing out.
+        let () = unsafe { msg_send![&*t.main, setDelegate: &*delegate] };
+        let app = NSApplication::sharedApplication(mtm);
+        // SAFETY: AppKit's immutable notification name; the object is the
+        // application, as AppKit posts it.
+        unsafe {
+            NSNotificationCenter::defaultCenter()
+                .postNotificationName_object(NSApplicationDidBecomeActiveNotification, Some(&app));
+        }
+        nothing_skipped(t, "the main menu's delegate");
+        // SAFETY: NSMenu's setter: nil in, nothing out.
+        let () = unsafe { msg_send![&*t.main, setDelegate: std::ptr::null::<AnyObject>()] };
+        drop(delegate);
+        t.install(&BAR, 11);
+    }
+
+    /// The menu walked (Cmd-K primes it, or is taken) and Cmd-Left, which
+    /// no item holds, passed by and skipped: the control for `what`.
+    fn walked_and_skipping(t: &mut Fixture, what: &str) {
+        let Keys { k, left, .. } = t.keys;
+        let cmd = CGEventFlags::MaskCommand;
+        t.focus(ImeMode::Disabled, false);
+        WORDS.publish(u64::MAX, 0);
+        assert!(t.offer(k), "{what}: walked");
+        assert_eq!(sent().len(), 1);
+        assert_eq!(took().len(), 1);
+        assert_eq!(
+            t.dispatch_counted(&typed(left, cmd)),
+            (false, 0, 0),
+            "{what}, before: Cmd-Left passed by and skipped"
+        );
+        assert!(!menu_chords::state().1, "{what}, before: the table is shut");
+    }
+
+    /// Cmd-Left, which no item holds, is searched by the view and then by
+    /// the main menu, twice (the first press may prime), and the table is
+    /// open: `what` skips nothing.
+    fn nothing_skipped(t: &Fixture, what: &str) {
+        let cmd = CGEventFlags::MaskCommand;
+        for press in ["first", "second"] {
+            assert_eq!(
+                t.dispatch_counted(&typed(t.keys.left, cmd)),
+                (false, 1, 2),
+                "{what}, {press} Cmd-Left: searched by the view and the main menu"
+            );
+            assert!(
+                menu_chords::state().1,
+                "{what}, {press} Cmd-Left: the table is open"
+            );
+            assert!(!menu_chords::marked(), "{what}, {press}: no mark");
+        }
     }
 
     /// The app becoming active (`NSApplicationDidBecomeActiveNotification`)
