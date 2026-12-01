@@ -591,6 +591,16 @@ pub enum WindowEvent {
     },
 }
 
+// Every event waits in its window's channel by value, and the channel sets
+// aside room for `WINDOW_EVENT_CHANNEL_CAPACITY` of them as it is made; a
+// variant that grows `WindowEvent` past its pin grows every slot there.
+// `metrics` adds what the host knew of the OS event time to every stamp
+// (`EventTimestamp`, 40 bytes without it, 64 with it).
+#[cfg(not(feature = "metrics"))]
+const _: () = assert!(size_of::<WindowEvent>() <= 112);
+#[cfg(feature = "metrics")]
+const _: () = assert!(size_of::<WindowEvent>() <= 136);
+
 /// Sender half of a per-window event channel.
 ///
 /// Held by the main thread. Sending is non-blocking and bounded, and an
