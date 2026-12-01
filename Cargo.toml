@@ -114,9 +114,6 @@ objc2-app-kit-03 = { package = "objc2-app-kit", version = "0.3.2", default-featu
     "NSCell",
     # A password field's content type (`NSTextContentTypePassword`).
     "NSTextContent",
-    # The beep for a menu command nothing answered (`NSBeep`, kui-host
-    # `app/host_calls.rs`).
-    "NSGraphics",
 ] }
 objc2-quartz-core-03 = { package = "objc2-quartz-core", version = "0.3.2", default-features = false, features = [
     "std",
