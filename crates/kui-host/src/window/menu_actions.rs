@@ -166,7 +166,10 @@ pub struct ActState {
     /// A repeat of a held chord raised the action.
     pub repeat: bool,
     /// The app's item the sender names: an item of the bar that sends
-    /// `kuiCommand:`, by its tag.
+    /// `kuiCommand:`, by its tag, while the window has it enabled; `None`
+    /// for a sender that is no item of the bar, and for an item the window
+    /// disabled after the menu validated it (a menu left open across the
+    /// change).
     pub app: Option<CommandId>,
     /// The window can do what its item asks.
     pub window: bool,
@@ -176,7 +179,8 @@ pub struct ActState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Act {
     /// Nothing: the view is shut, an app's action came from no item of the
-    /// bar, or a held chord repeated an app's item.
+    /// bar or from an item the window disabled, or a held chord repeated an
+    /// app's item.
     Nothing,
     /// Beep: what the item asks cannot be done.
     Refuse,
