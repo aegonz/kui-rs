@@ -730,7 +730,7 @@ mod mac {
 
     /// The checks, run in this order on one fixture: a constant, since as a
     /// function the list alone is longer than clippy's line cap.
-    const CHECKS: [Check; 34] = [
+    const CHECKS: [Check; 35] = [
         (
             "the_menu_passes_a_greyed_copys_typed_chord_by",
             the_menu_passes_a_greyed_copys_typed_chord_by,
@@ -803,6 +803,10 @@ mod mac {
         (
             "the_view_s_log_lines_are_left_out_of_its_part",
             the_view_s_log_lines_are_left_out_of_its_part,
+        ),
+        (
+            "each_line_names_its_modifiers",
+            each_line_names_its_modifiers,
         ),
         (
             "a_passed_fixed_key_skips_every_search",
@@ -1658,6 +1662,54 @@ mod mac {
                 );
             }
         }
+    }
+
+    /// Each of the view's three debug lines (its pass line, its search line
+    /// and the whole dispatch's line) names the chord's modifiers (`mods`;
+    /// council c1, review-opus N3), so two chords on one key read apart:
+    /// Ctrl-Cmd-Left (`cmd+ctrl`, the window run's App Shortcut) is not
+    /// Cmd-Left (`cmd`), though both have the characters U+F702. Passed by
+    /// (the prefilter on), each chord logs a pass line and a dispatch line;
+    /// searched (the prefilter off, the A arm), a search line and a
+    /// dispatch line. Opt-Shift-Cmd-Left names the other two modifiers.
+    fn each_line_names_its_modifiers(t: &mut Fixture) {
+        let Keys { k, left, .. } = t.keys;
+        let cmd = CGEventFlags::MaskCommand;
+        let ctrl_cmd = cmd | CGEventFlags::MaskControl;
+        let opt_shift_cmd = cmd | CGEventFlags::MaskAlternate | CGEventFlags::MaskShift;
+        t.focus(ImeMode::Disabled, false);
+        WORDS.publish(u64::MAX, 0);
+        assert!(t.offer(k), "walked");
+        assert_eq!(sent().len(), 1);
+        assert_eq!(took().len(), 1);
+        let forwarded = FORWARDED.get();
+        let chords = [
+            (left, cmd, "cmd"),
+            (left, ctrl_cmd, "cmd+ctrl"),
+            (left, opt_shift_cmd, "cmd+opt+shift"),
+        ];
+        for (mode, own) in [
+            (Mode::Skip, "the menu prefilter passed a chord by"),
+            (Mode::Off, "the menu's key-equivalent search returned"),
+        ] {
+            menu_chords::set_mode(mode);
+            for (code, flags, mods) in chords {
+                let lines = captured(tracing::Level::DEBUG, || {
+                    assert!(!t.dispatch(&typed(code, flags)), "{mode:?} {mods}");
+                });
+                for kind in [own, "a chord the view declined reached keyDown:"] {
+                    let found: Vec<_> = lines.iter().filter(|line| line.contains(kind)).collect();
+                    assert_eq!(found.len(), 1, "{mode:?} {mods}: one {kind:?}: {lines:?}");
+                    assert!(
+                        found[0].contains(&format!(" mods={mods} ")),
+                        "{mode:?}: {kind:?} names {mods}: {:?}",
+                        found[0]
+                    );
+                }
+            }
+        }
+        menu_chords::set_mode(Mode::Skip);
+        assert_eq!(FORWARDED.get() - forwarded, 6, "each chord forwarded");
     }
 
     /// The main menu skips its own search of a key-down the view passed by

@@ -1406,8 +1406,8 @@ impl TextView {
     /// skipped, the window's dispatch), how the view declined it (`how`:
     /// passed by for its reason, searched, or not offered), whether the
     /// main menu skipped its search of it (`skipped`), the chord's
-    /// characters, whether it repeats and the view's calls for it
-    /// (`offers`). The view's own debug lines (its pass line or search
+    /// characters and modifiers (`mods`, [`mods`]), whether it repeats and
+    /// the view's calls for it (`offers`). The view's own debug lines (its pass line or search
     /// line) are timed apart (`log_micros`) and left out of
     /// `dispatch_micros` and `view_micros`, so an arm that writes a longer
     /// line is not charged for it. A chord AppKit's own search took never
@@ -1433,6 +1433,7 @@ impl TextView {
             how = tracing::field::debug(declined.how),
             skipped = menu_chords::skipped() != declined.skips,
             chars = chars.as_str(),
+            mods = mods(event),
             repeat = event.isARepeat(),
             offers = declined.offers,
             "a chord the view declined reached keyDown:"
@@ -2614,6 +2615,40 @@ fn micros(from: f64, to: f64) -> u64 {
     })
 }
 
+/// The modifiers `event` was typed with, for the view's debug lines
+/// (`mods`): `cmd`, `ctrl`, `opt` and `shift`, in that order, joined by
+/// `+`, or `none`. Two chords on one key read apart: Ctrl-Cmd-Left is
+/// `cmd+ctrl`, Cmd-Left `cmd`, though their characters are the same
+/// (council c1, review-opus N3). The function and keypad flags AppKit
+/// sets on every arrow are left out. A table lookup, no allocation; read
+/// only inside a debug line, which a release build compiles out.
+fn mods(event: &NSEvent) -> &'static str {
+    const NAMES: [&str; 16] = [
+        "none",
+        "cmd",
+        "ctrl",
+        "cmd+ctrl",
+        "opt",
+        "cmd+opt",
+        "ctrl+opt",
+        "cmd+ctrl+opt",
+        "shift",
+        "cmd+shift",
+        "ctrl+shift",
+        "cmd+ctrl+shift",
+        "opt+shift",
+        "cmd+opt+shift",
+        "ctrl+opt+shift",
+        "cmd+ctrl+opt+shift",
+    ];
+    let flags = event.modifierFlags();
+    let bit = |flag: NSEventModifierFlags, at: u32| usize::from(flags.contains(flag)) << at;
+    NAMES[bit(NSEventModifierFlags::Command, 0)
+        | bit(NSEventModifierFlags::Control, 1)
+        | bit(NSEventModifierFlags::Option, 2)
+        | bit(NSEventModifierFlags::Shift, 3)]
+}
+
 /// `menu`'s search for `event`'s item: whether it took the key. The view
 /// searches only a chord the menu's items could take
 /// ([`menu_chords::gate`]); `prime`: the menu is walked after this search
@@ -2621,10 +2656,11 @@ fn micros(from: f64, to: f64) -> u64 {
 ///
 /// With debug events on, one debug line per search, as the beep's
 /// ([`crate::app::host_calls::system_beep`]): the search's time (`micros`),
-/// whether it took the key, the chord's characters, whether the key-down
-/// is a held key's repeat, and in microseconds from the key-down to the
-/// search (`key_to_search`), from the search to the first of the view's
-/// actions it ran (`search_to_action`), that action's own time
+/// whether it took the key, the chord's characters and modifiers (`mods`,
+/// [`mods`]), whether the key-down is a held key's repeat, and in
+/// microseconds from the key-down to the search (`key_to_search`), from
+/// the search to the first of the view's actions it ran
+/// (`search_to_action`), that action's own time
 /// (`action_micros`) and from its end to the search's return
 /// (`action_to_return`), with the action's selector, what the view decided
 /// (`act`) and its item's title. It also counts the view's validations of
@@ -2666,6 +2702,7 @@ fn search_menu(
         micros = micros(start, end),
         taken,
         chars = chars.as_str(),
+        mods = mods(event),
         repeat = event.isARepeat(),
         key_to_search = micros(event.timestamp(), start),
         validations,
@@ -2705,8 +2742,8 @@ thread_local! {
 /// search for `why` ([`menu_chords::gate`]): the view's time for it from
 /// `start` (`performKeyEquivalent:`'s entry; `None` with debug events
 /// off), the chord's characters with no modifiers but Shift (`chars`) and
-/// as its modifiers type them (`typed`), and whether it repeats. `logging`
-/// gains the line's own time.
+/// as its modifiers type them (`typed`), its modifiers (`mods`, [`mods`])
+/// and whether it repeats. `logging` gains the line's own time.
 fn passed_by(event: &NSEvent, why: Pass, start: Option<f64>, logging: &Cell<f64>) {
     let Some(start) = start else {
         return;
@@ -2723,6 +2760,7 @@ fn passed_by(event: &NSEvent, why: Pass, start: Option<f64>, logging: &Cell<f64>
         why = tracing::field::debug(why),
         chars = chars.as_str(),
         typed = typed.as_str(),
+        mods = mods(event),
         repeat = event.isARepeat(),
         "the menu prefilter passed a chord by"
     );
