@@ -445,16 +445,24 @@ const PRIMARY: Modifiers = Modifiers::PRIMARY;
 /// macOS's, a target with no list yet keeps none, and each host adds its
 /// own as it lands.
 ///
-/// On macOS the view and AppKit keep Cmd-period (cancel), Control-Cmd-F (full
-/// screen) and Control-Cmd-Space (the character viewer). The system's hot
-/// keys take these before any app sees them: Cmd-Space and Option-Cmd-Space
-/// (Spotlight and the Finder's search window), Control-Cmd-Q (lock the
-/// screen), Shift-Cmd-Q and Option-Shift-Cmd-Q (log out), Cmd-grave (the
-/// app's next window) and Option-Cmd-grave (the window drawer; reserved
-/// defensively, not yet confirmed on a Mac), Cmd-F5 and Option-Cmd-F5
-/// (VoiceOver and the accessibility shortcuts), Option-Cmd-D (hide the
-/// Dock), and the screenshots' Shift-Cmd-3, 4 and 5 and Control-Shift-Cmd-3
-/// and 4. A bar writes a digit held with Shift as the character Shift
+/// On macOS the view and AppKit keep Cmd-period (cancel), Control-Cmd-F and
+/// Control-Cmd-Space (the character viewer). Control-Cmd-F stays reserved
+/// though it is no longer the full-screen key where Enter Full Screen is
+/// bound to Globe-F (the owner's macOS, where Control-Cmd-F reaches the
+/// window as a key; window proofs w-1 and w-2, 2026-11-30): earlier macOS
+/// versions KUI supports may still bind Enter Full Screen to Control-Cmd-F,
+/// and an app's chord there would clash with it (F-576, ADR-060's
+/// 2026-12-01 amendment). The Globe-F binding has no Command, so no bar
+/// chord can take it.
+///
+/// The system's hot keys take these before any app sees them: Cmd-Space
+/// and Option-Cmd-Space (Spotlight and the Finder's search window),
+/// Control-Cmd-Q (lock the screen), Shift-Cmd-Q and Option-Shift-Cmd-Q
+/// (log out), Cmd-grave (the app's next window) and Option-Cmd-grave (the
+/// window drawer; reserved defensively, not yet confirmed on a Mac), Cmd-F5
+/// and Option-Cmd-F5 (VoiceOver and the accessibility shortcuts),
+/// Option-Cmd-D (hide the Dock), and the screenshots' Shift-Cmd-3, 4 and 5
+/// and Control-Shift-Cmd-3 and 4. A bar writes a digit held with Shift as the character Shift
 /// types, so on a US layout those are Cmd-#, Cmd-$ and Cmd-%, and
 /// Control-Cmd-# and Control-Cmd-$. macOS keeps Cmd-? (Shift-Cmd-/ on a US
 /// layout) to show the Help menu: after the first one the window server
@@ -462,6 +470,7 @@ const PRIMARY: Modifiers = Modifiers::PRIMARY;
 #[cfg(target_os = "macos")]
 pub const RESERVED_CHORDS: &[Shortcut] = &[
     Shortcut::char('.', PRIMARY),
+    // Enter Full Screen on macOS versions before Globe-F (see above).
     Shortcut::char('f', PRIMARY.with(Modifiers::META)),
     Shortcut::char(' ', PRIMARY.with(Modifiers::META)),
     Shortcut::char(' ', PRIMARY),
