@@ -20,7 +20,11 @@
 //! - **Field:** Remove (Cmd-Backspace) and Keep (Cmd-K), the control;
 //!   Text (Cmd-T) turns the root's text input off and on; Password
 //!   (Cmd-P) makes its text a password's and back; Unanswered (Cmd-U)
-//!   sends a command the root passes, so the window beeps.
+//!   sends a command the root passes, so the window beeps; Live (Cmd-L),
+//!   gated and checkable, which a feed thread flips every 3 s through an
+//!   inbox the window owns (stdout `tick N +...ms Live enabled .. checked
+//!   ..`: enabled on even ticks, checked on ticks 2 and 3 of every four);
+//!   Buy, shown "Buy (B)", a hint with no key equivalent.
 //!
 //! The root prints each input it takes on stdout, numbered, with the
 //! milliseconds since start: `key` (a key that reached the window, down or
@@ -29,7 +33,14 @@
 //! and first 24 characters). The modifiers' own key lines
 //! (`Named(Super)`, `Named(Shift)`) are not part of any reading. The
 //! host's warnings, and its debug lines for each beep and each search of
-//! the menu the view makes, go to stderr. Read, in order:
+//! the menu the view makes, go to stderr. A search's line also gives, in
+//! microseconds, the key-down's own time to the search's start
+//! (`key_to_search`), the view's validations of the menu's items during
+//! the search (`validations`, `validate_micros`) and, when the search ran
+//! one of the view's actions, the search's start to that action
+//! (`search_to_action`), the action's own time (`action_micros`) and its
+//! end to the search's return (`action_to_return`), with its selector,
+//! what the view decided (`act`) and the item's title. Read, in order:
 //! 1. Type `abc`, then Cmd-A, Cmd-C, Cmd-X, Cmd-V, Cmd-Z and Shift-Cmd-Z.
 //!    Each chord prints one `command` line (`text command SelectAll` for
 //!    Cmd-A) and no `key` line for its letter, down or up, and its Edit
@@ -85,17 +96,29 @@
 //!     here: a beep, no `command` line, and a read with `bytes=0` on
 //!     stderr (no text to paste, so the view refuses the Paste before it
 //!     sends it).
-//! 14. Cmd-M minimizes the window (restore it from the Dock), and Cmd-W
+//! 14. Live and Buy (the window's run-time menu bits, and a hint): after
+//!     a tick with `enabled true`, Cmd-L prints `command
+//!     App(CommandId(6))`; after one with `enabled false`, a `key down`
+//!     line for `l` and no `command` line. Open the Field menu after each
+//!     of four ticks: Live is greyed on odd ticks and has a check mark on
+//!     ticks 2 and 3 of every four. Open it just after an `enabled true`
+//!     tick, keep it open past the next tick, then click Live: no
+//!     `command` line (a click on a menu left open across the change sends
+//!     nothing). Buy reads "Buy (B)" with no key equivalent beside it; a
+//!     click prints `command App(CommandId(7))`, and Cmd-B prints a `key
+//!     down` line for `b` and no `command` line.
+//! 15. Cmd-M minimizes the window (restore it from the Dock), and Cmd-W
 //!     closes it, which ends the run.
 
 use std::fmt::{self, Write as _};
 use std::process::ExitCode;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use kui_app::{WindowOptions, run};
+use kui_core::inbox::{Inbox, Never};
 use kui_core::input::{Command, Event, Handled, Modifiers, TextEvent};
 use kui_core::node::NodeFlags;
-use kui_core::phase::{Body, Config, EventCx, Lease, TextInputCx};
+use kui_core::phase::{Body, Config, EventCx, Lease, Marks, TextInputCx};
 use kui_types::{
     CheckedBar, Color, CommandId, ImeSnapshotLocal, Item, Menu, NamedKey, Point, Rect, Size,
     Utf16Range, assert_bar,
@@ -106,6 +129,8 @@ const KEEP: CommandId = CommandId(2);
 const TEXT: CommandId = CommandId(3);
 const PASSWORD: CommandId = CommandId(4);
 const UNANSWERED: CommandId = CommandId(5);
+const LIVE: CommandId = CommandId(6);
+const BUY: CommandId = CommandId(7);
 
 const PRIMARY: kui_types::Modifiers = kui_types::Modifiers::PRIMARY;
 
@@ -121,11 +146,58 @@ const BAR: CheckedBar = assert_bar(&[
             Item::new("Text", TEXT).key('t', PRIMARY),
             Item::new("Password", PASSWORD).key('p', PRIMARY),
             Item::new("Unanswered", UNANSWERED).key('u', PRIMARY),
+            Item::SEPARATOR,
+            Item::new("Live", LIVE)
+                .key('l', PRIMARY)
+                .gated()
+                .checkable(),
+            Item::new("Buy", BUY).hint("B"),
         ],
     ),
     Menu::Edit,
     Menu::Window,
 ]);
+
+/// How often the feed flips Live.
+const TICK: Duration = Duration::from_secs(3);
+
+/// The feed's state: when it started, for its lines.
+struct Feed {
+    start: Instant,
+}
+
+/// Tick `n` of the feed, applied as the window ingests it, covered too:
+/// Live is enabled on even ticks and checked on the second half of every
+/// four.
+fn tick(feed: &mut Feed, marks: &mut Marks, n: &mut u32) {
+    let enabled = n.is_multiple_of(2);
+    let checked = *n / 2 % 2 == 1;
+    marks.set_command_enabled(LIVE, enabled);
+    marks.set_command_checked(LIVE, checked);
+    let ms = feed.start.elapsed().as_secs_f64() * 1000.0;
+    println!("tick {n} +{ms:.0}ms Live enabled {enabled} checked {checked}");
+}
+
+/// A thread that flips Live every [`TICK`] through an inbox the window
+/// owns, until the window closes.
+fn feed(lease: &mut Lease<'_>) {
+    let (inbox, ticks) = Inbox::new(lease.changes(), 4, Never);
+    let st = lease.insert_state(|_| Feed {
+        start: Instant::now(),
+    });
+    lease.own_inbox(inbox, st, tick);
+    std::thread::Builder::new()
+        .name("menu-edit-feed".to_owned())
+        .spawn(move || {
+            for n in 1_u32.. {
+                std::thread::sleep(TICK);
+                if ticks.push(n).is_err() {
+                    break;
+                }
+            }
+        })
+        .expect("the feed's thread");
+}
 
 /// The root's flags with its text input off.
 const FLAGS: NodeFlags = NodeFlags::from_bits(NodeFlags::KEYS.bits() | NodeFlags::FOCUSABLE.bits());
@@ -382,7 +454,10 @@ fn main() -> ExitCode {
         },
         ..WindowOptions::default()
     };
-    match run(options, |lease| Field::new(lease)) {
+    match run(options, |lease| {
+        feed(lease);
+        Field::new(lease)
+    }) {
         Ok(()) => {
             println!("menu_edit: closed");
             ExitCode::SUCCESS

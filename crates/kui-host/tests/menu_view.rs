@@ -42,6 +42,11 @@
 //! - the window's menu words grey an app's gated item, whose typed chord
 //!   the menu then passes by, and set a checkable item's check mark;
 //! - the window's Minimize and Close are greyed in a view with no window;
+//! - with debug events on, a search's debug line carries its stamps (the
+//!   key-down to the search, the search to the action, the action, and
+//!   the action to the return), the view's validations, the chord's
+//!   characters, the action, what the view decided and the item's title, a
+//!   held app chord's swallowed repeat's too; with them off, no line;
 //! - a shut view greys every item it answers and sends nothing.
 
 #[cfg(target_os = "macos")]
@@ -57,6 +62,8 @@ fn main() {
 #[cfg(target_os = "macos")]
 mod mac {
     use std::cell::{Cell, RefCell};
+    use std::fmt::{self, Write as _};
+    use std::sync::{Arc, Mutex};
 
     use kui_host::app::ime_slot::{ImeSlotTx, ime_slot};
     use kui_host::app::menu::{CommandWords, MenuBar};
@@ -74,7 +81,7 @@ mod mac {
         NSApplication, NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSMenu, NSMenuItem,
         NSView,
     };
-    use objc2_core_graphics_03::{CGEvent, CGEventFlags};
+    use objc2_core_graphics_03::{CGEvent, CGEventField, CGEventFlags};
 
     const PRIMARY: Modifiers = Modifiers::PRIMARY;
     const REMOVE: CommandId = CommandId(1);
@@ -144,6 +151,65 @@ mod mac {
     /// The presses the view told the menu took since the last call.
     fn took() -> Vec<KeyTime> {
         TOOK.with(|took| std::mem::take(&mut *took.borrow_mut()))
+    }
+
+    /// The events at `level` and above while `run` runs, each as its
+    /// fields, ` name=value` apiece.
+    fn captured(level: tracing::Level, run: impl FnOnce()) -> Vec<String> {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let capture = Capture {
+            level,
+            lines: Arc::clone(&lines),
+        };
+        tracing::subscriber::with_default(capture, run);
+        std::mem::take(&mut *lines.lock().expect("no panic held it"))
+    }
+
+    /// A subscriber that keeps each event's fields, for [`captured`].
+    struct Capture {
+        level: tracing::Level,
+        lines: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl tracing::Subscriber for Capture {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            *metadata.level() <= self.level
+        }
+
+        fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
+            Some(tracing::level_filters::LevelFilter::from_level(self.level))
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut line = String::new();
+            event.record(&mut Fields(&mut line));
+            self.lines.lock().expect("no panic held it").push(line);
+        }
+
+        fn enter(&self, _: &tracing::span::Id) {}
+
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// An event's fields, written ` name=value` apiece.
+    struct Fields<'a>(&'a mut String);
+
+    impl tracing::field::Visit for Fields<'_> {
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            let _ = write!(self.0, " {}={value}", field.name());
+        }
+
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn fmt::Debug) {
+            let _ = write!(self.0, " {}={value:?}", field.name());
+        }
     }
 
     /// The window's side, noting what the view sends.
@@ -268,7 +334,7 @@ mod mac {
             keys: Keys::find(),
         };
         aim(&t.main, &t.view);
-        let checks: [Check; 9] = [
+        let checks: [Check; 10] = [
             (
                 "the_menu_passes_a_greyed_copys_typed_chord_by",
                 the_menu_passes_a_greyed_copys_typed_chord_by,
@@ -300,6 +366,10 @@ mod mac {
             (
                 "the_window_s_words_grey_and_check_an_item",
                 the_window_s_words_grey_and_check_an_item,
+            ),
+            (
+                "a_search_logs_its_stamps_with_debug_events_on",
+                a_search_logs_its_stamps_with_debug_events_on,
             ),
             // Last: it shuts the view.
             ("a_shut_view_greys_every_item", a_shut_view_greys_every_item),
@@ -478,6 +548,82 @@ mod mac {
         (back, keep)
     }
 
+    /// With debug events on, the view's offer of Cmd-K logs one line for
+    /// its search, with the stamps between the key-down, the search, the
+    /// action and the return, the view's validations of the menu's items
+    /// (Keep's at least), the chord's characters, the action Keep sent,
+    /// what the view decided and Keep's title. A held Cmd-K's repeat,
+    /// which the menu takes and the view swallows, logs its line too, with
+    /// the action that decided `Nothing`. With debug events off (the
+    /// control) the same press logs nothing, and the view stamps nothing:
+    /// its stamps and clock reads sit behind the same check as the line,
+    /// which a release build compiles out.
+    fn a_search_logs_its_stamps_with_debug_events_on(t: &mut Fixture) {
+        let k = t.keys.k;
+        t.focus(ImeMode::Disabled, false);
+        let lines = captured(tracing::Level::DEBUG, || {
+            assert!(t.offer(k), "the offer takes Cmd-K");
+        });
+        assert_eq!(sent(), [(Command::App(KEEP), true)]);
+        assert_eq!(took().len(), 1, "the press told");
+        let searches: Vec<_> = lines
+            .iter()
+            .filter(|line| line.contains("the menu's key-equivalent search returned"))
+            .collect();
+        assert_eq!(searches.len(), 1, "one line per search: {lines:?}");
+        let line = searches[0];
+        for field in [
+            " micros=",
+            " taken=true",
+            " chars=k",
+            " repeat=false",
+            " key_to_search=",
+            " validations=",
+            " validate_micros=",
+            " search_to_action=",
+            " action_micros=",
+            " action_to_return=",
+            " action=kuiCommand:",
+            " act=Send { command: App(CommandId(2)), commit: false }",
+            " item=Keep",
+        ] {
+            assert!(line.contains(field), "{field:?} in {line:?}");
+        }
+        assert!(
+            !line.contains(" validations=0 "),
+            "the search validated Keep: {line:?}"
+        );
+        let lines = captured(tracing::Level::DEBUG, || {
+            let repeat = repeated(k, CGEventFlags::MaskCommand);
+            assert!(t.view.offer_as_key(&repeat), "the menu takes the repeat");
+        });
+        assert_eq!(sent(), [], "a held app chord's repeat sends nothing");
+        assert_eq!(took().len(), 1, "the repeat told");
+        let searches: Vec<_> = lines
+            .iter()
+            .filter(|line| line.contains("the menu's key-equivalent search returned"))
+            .collect();
+        assert_eq!(searches.len(), 1, "the repeat's search: {lines:?}");
+        for field in [
+            " taken=true",
+            " repeat=true",
+            " search_to_action=",
+            " action_micros=",
+            " action_to_return=",
+            " action=kuiCommand:",
+            " act=Nothing",
+            " item=Keep",
+        ] {
+            assert!(searches[0].contains(field), "{field:?} in {searches:?}");
+        }
+        let lines = captured(tracing::Level::INFO, || {
+            assert!(t.offer(k), "the offer takes Cmd-K");
+        });
+        assert_eq!(sent(), [(Command::App(KEEP), true)]);
+        assert_eq!(took().len(), 1, "the press told");
+        assert!(lines.is_empty(), "debug events off: no line: {lines:?}");
+    }
+
     /// A shut view greys every item it answers.
     fn a_shut_view_greys_every_item(t: &mut Fixture) {
         t.focus(ImeMode::Text, true);
@@ -572,8 +718,24 @@ mod mac {
     /// one from the window server's `CGEvent` (kui-host's
     /// `tests/menu_bar.rs`): a menu passes such a key by a greyed item.
     fn typed(code: u16, flags: CGEventFlags) -> Retained<NSEvent> {
+        key_down(code, flags, false)
+    }
+
+    /// A held key's repeat of the key with `code`, typed with `flags`.
+    fn repeated(code: u16, flags: CGEventFlags) -> Retained<NSEvent> {
+        key_down(code, flags, true)
+    }
+
+    /// A key-down of the key with `code` typed with `flags`, a held key's
+    /// repeat when `repeat`.
+    fn key_down(code: u16, flags: CGEventFlags, repeat: bool) -> Retained<NSEvent> {
         let event = CGEvent::new_keyboard_event(None, code, true).expect("a key event");
         CGEvent::set_flags(Some(&event), flags);
+        CGEvent::set_integer_value_field(
+            Some(&event),
+            CGEventField::KeyboardEventAutorepeat,
+            i64::from(repeat),
+        );
         NSEvent::eventWithCGEvent(&event).expect("AppKit's key event")
     }
 }
