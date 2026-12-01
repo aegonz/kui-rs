@@ -91,6 +91,10 @@
 //! - no mark for a chord the view searched (taken or declined) or did not
 //!   offer, nor for a letter chord (Cmd-J), nor for a key-down whose string
 //!   is empty or two units (those are searched);
+//! - a key-down the view passes by with a fixed key in one of its strings
+//!   only (Control-Cmd-M types Return but is `m` with no modifiers; a
+//!   layout's arrow on a letter key, or a letter on an arrow key) is never
+//!   marked, and the main menu searches it: the skip needs both strings;
 //! - the dev switch: off, the view and the main menu both search; table,
 //!   only the main menu; shadow, the main menu still searches, and warns
 //!   when it took a chord the skip would have lost (a delegate set on a
@@ -647,7 +651,7 @@ mod mac {
     type Check = (&'static str, fn(&mut Fixture));
 
     /// The checks, run in this order on one fixture.
-    fn checks() -> [Check; 30] {
+    fn checks() -> [Check; 31] {
         [
             (
                 "the_menu_passes_a_greyed_copys_typed_chord_by",
@@ -733,6 +737,10 @@ mod mac {
             (
                 "a_letter_chord_is_never_skipped",
                 a_letter_chord_is_never_skipped,
+            ),
+            (
+                "a_fixed_key_in_one_string_is_never_skipped",
+                a_fixed_key_in_one_string_is_never_skipped,
             ),
             ("the_dev_switch_s_four_modes", the_dev_switch_s_four_modes),
             (
@@ -1771,6 +1779,47 @@ mod mac {
             sent();
             took();
             SYSTEM.set(0);
+        }
+    }
+
+    /// The skip needs a fixed key in both of a key-down's strings, as the
+    /// gate reads them (`fixed_keys(ignoring, typed)`), end to end: a
+    /// key-down the view passes by with a fixed key in one string only is
+    /// never marked, and the main menu searches it. Control-Cmd-M types
+    /// Return (U+000D) but is `m` with no modifiers, as Control-Cmd-C, H,
+    /// I, Y and [ type other fixed characters; a layout may type an arrow
+    /// on a letter key, or a letter on an arrow key. Were the gate to read
+    /// one string twice, or either string alone, AppKit's own search of
+    /// such a chord would be skipped (council c1, B1).
+    fn a_fixed_key_in_one_string_is_never_skipped(t: &mut Fixture) {
+        let Keys { j, k, m, left, .. } = t.keys;
+        let cmd = NSEventModifierFlags::Command;
+        t.focus(ImeMode::Disabled, false);
+        WORDS.publish(u64::MAX, 0);
+        assert!(t.offer(k), "walked");
+        assert_eq!(sent().len(), 1);
+        assert_eq!(took().len(), 1);
+        let arrow = "\u{f702}";
+        for (typed_chars, ignoring, code, flags) in [
+            ("\r", "m", m, cmd | NSEventModifierFlags::Control),
+            (arrow, "j", j, cmd),
+            ("j", arrow, left, cmd),
+        ] {
+            let event = strung(typed_chars, ignoring, code, flags);
+            assert_eq!(
+                t.offer_event(&event),
+                (false, 0),
+                "{typed_chars:?} typed, {ignoring:?} ignoring modifiers: passed by"
+            );
+            assert!(
+                !menu_chords::marked(),
+                "{typed_chars:?} typed, {ignoring:?} ignoring modifiers: one fixed string, no mark"
+            );
+            assert_eq!(
+                t.main_counted(&event),
+                (false, 1),
+                "{typed_chars:?} typed, {ignoring:?} ignoring modifiers: the main menu searches"
+            );
         }
     }
 
