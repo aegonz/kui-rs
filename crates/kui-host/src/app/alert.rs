@@ -1,32 +1,43 @@
-//! The user's alert sound, played off the main thread (macOS, F-565).
+//! The user's alert sound, played off the main thread (macOS; F-565 in
+//! `docs/v2/plan/followups.md`).
 //!
 //! AppKit's `NSBeep` cost 97-180 us of the main thread per call in a window
 //! (w-1, w-2), 1.6-4 ms for the first. With its default alert type it does
 //! one thing: `AudioServicesPlayAlertSound(kSystemSoundID_UserPreferredAlert)`,
 //! which is `AudioServicesPlayAlertSoundWithCompletion` with no completion
-//! (read from the running system's code; `target/f565/DESIGN.md` of the
-//! F-565 branch). The time is AudioToolbox's client work before its
-//! asynchronous send to the system sound server, so calling it directly on
-//! the main thread saves nothing (116-126 us headless).
+//! (read from the running system's code, macOS 27.2). The time is
+//! AudioToolbox's client work before its asynchronous XPC send to the
+//! system sound server, so calling it directly on the main thread saves
+//! nothing (116-126 us headless).
 //!
-//! So the host makes that same call on a thread of its own, `kui-alert`, at
-//! user-initiated QoS ([`Alert`]): the main thread adds one to the plays
-//! owed and unparks the thread (about 3 us headless, half a GCD queue's
-//! submit), and the call's first-time connection set-up lands on that
-//! thread too. The sound server still picks the sound, the alert volume,
-//! the output device and Do Not Disturb, and asks AudioToolbox to flash the
-//! screen when the user turned "Flash the screen when an alert sound occurs"
-//! on: the call is the one `NSBeep` makes, and AudioToolbox draws the flash
-//! on its own connection's queue, whichever thread asked for the sound. One
-//! play per ask, in order, as `NSBeep` played one per call; nothing here
-//! coalesces a burst (the host's merge of the beeps owed between two takes,
+//! So the host makes that same call on a thread of its own, `kui-alert`
+//! ([`Alert`]): the main thread adds one to the plays owed and unparks the
+//! thread (about 3 us headless, half a GCD queue's submit), and the call's
+//! first-time connection set-up lands on that thread too. The thread runs
+//! at user-initiated QoS, the class `kui_frame::qos` gives worker threads a
+//! user waits on that run no frame: below the main thread and the frame
+//! threads (user-interactive), so a play never competes with a frame. The
+//! header documents no thread rule for the call; that it is safe off the
+//! main thread is read from its code (its client state is under
+//! AudioToolbox's own locks), not documented.
+//!
+//! What the user hears and sees is meant to stay as `NSBeep` gave it: the
+//! call is the one `NSBeep` makes, so the sound server, not this code,
+//! picks the sound, the alert volume and the output device and applies Do
+//! Not Disturb, and AudioToolbox draws the "Flash the screen when an alert
+//! sound occurs" flash on its own connection's queue, whichever thread
+//! asked. That parity is read from the code `NSBeep` runs, not heard or
+//! seen: the window check F-565 owes is its proof. One play per ask, in
+//! order, as `NSBeep` played one per call; nothing here coalesces a burst
+//! (the host's merge of the beeps owed between two takes,
 //! `HostCalls::merge`, is unchanged). The thread is made on the first beep
 //! and parks between beeps: no work and no wake-ups while idle.
 //!
 //! The sound is a seam ([`AlertSound`]), so tests count plays without a
-//! sound. When the OS refuses the thread (`std::thread::Builder::spawn`
-//! fails), the play runs on the caller's thread, as `NSBeep` did: a beep is
-//! never lost.
+//! sound; in this crate's tests the C call itself is a recorder, so they
+//! reach `system_beep` and the sound ID without a beep. When the OS refuses
+//! the thread (`std::thread::Builder::spawn` fails), the play runs on the
+//! caller's thread, as `NSBeep` did: a beep is never lost.
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
@@ -34,16 +45,26 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread::{self, Thread};
 use std::time::Instant;
 
+use objc2_06::rc::autoreleasepool;
+
 /// `kSystemSoundID_UserPreferredAlert` (`AudioToolbox/AudioServices.h`):
 /// the alert sound the user chose in System Settings.
 const USER_PREFERRED_ALERT: u32 = 0x1000;
 
+// The C call that plays an alert sound: AudioToolbox's in an app; in this
+// crate's tests a recorder that plays nothing (`tests::record_alert_sound`),
+// and AudioToolbox is not linked.
+#[cfg(not(test))]
 #[link(name = "AudioToolbox", kind = "framework")]
 unsafe extern "C" {
     /// Plays `sound` "with alert sound behavior" (`AudioServices.h`, macOS
     /// 10.11+); `completion` is a nullable block, NULL here.
     fn AudioServicesPlayAlertSoundWithCompletion(sound: u32, completion: *const c_void);
 }
+#[cfg(not(test))]
+use AudioServicesPlayAlertSoundWithCompletion as play_alert_sound;
+#[cfg(test)]
+use tests::record_alert_sound as play_alert_sound;
 
 /// What plays one alert sound: the user's alert in an app ([`UserAlert`]),
 /// a counter in tests. The alert's thread calls it.
@@ -59,11 +80,17 @@ pub(crate) struct UserAlert;
 
 impl AlertSound for UserAlert {
     fn play(&self) {
-        // SAFETY: a plain C call with a system sound ID and a NULL block,
-        // which the header allows (`inCompletionBlock` is `__nullable`).
-        // AudioToolbox keeps its client state under its own lock, and the
-        // alert's thread makes one call at a time.
-        unsafe { AudioServicesPlayAlertSoundWithCompletion(USER_PREFERRED_ALERT, std::ptr::null()) }
+        // The alert's thread has no autorelease pool of its own: this one
+        // drains what the call autoreleases there, AudioToolbox's one-time
+        // client set-up on the first play included.
+        autoreleasepool(|_| {
+            // SAFETY: a plain C call with a system sound ID and a NULL
+            // block, which the header allows (`inCompletionBlock` is
+            // `__nullable`). AudioToolbox keeps its client state under its
+            // own locks (read from its code; the header says nothing about
+            // threads), and the alert's thread makes one call at a time.
+            unsafe { play_alert_sound(USER_PREFERRED_ALERT, std::ptr::null()) }
+        });
     }
 }
 
@@ -109,11 +136,29 @@ impl<S: AlertSound> Alert<S> {
             self.play();
             return false;
         };
-        // Release: the thread's swap (Acquire) sees the ask. A play owed
-        // while the thread plays is taken by its next swap, before it parks.
+        // Count, then wake. Release: the thread's swap (Acquire) sees the
+        // ask. Woken before the count, the thread could swap nothing owed
+        // and park again, and the play would wait for the next ask (a lost
+        // wake-up); `an_ask_counts_before_it_wakes` pins the order. A play
+        // owed while the thread plays is taken by its next swap, before it
+        // parks.
         self.owed.fetch_add(1, Ordering::Release);
-        thread.unpark();
+        self.wake(thread);
         true
+    }
+
+    /// Wake the alert's thread: an ask's last step, after its count. In
+    /// this crate's tests it also notes, on the asking thread, the plays
+    /// owed at the wake (one thread-local write), so a test can read the
+    /// order.
+    #[cfg_attr(
+        not(test),
+        expect(clippy::unused_self, reason = "the tests' probe reads the count")
+    )]
+    fn wake(&self, thread: &Thread) {
+        #[cfg(test)]
+        tests::note_wake(self.owed.load(Ordering::Relaxed));
+        thread.unpark();
     }
 
     /// The alert's thread, parked until a play is owed; `None` (logged)
@@ -134,10 +179,12 @@ impl<S: AlertSound> Alert<S> {
     /// The thread's loop: take every play owed, play each, park when none
     /// is. A spurious unpark finds nothing owed and parks again.
     fn serve(&self) {
-        // Below the main thread and the frame threads (user-interactive),
-        // above utility: the play never competes with a frame and is not
-        // late under load. A failure leaves the default class; the sound
-        // still plays.
+        // User-initiated, `kui_frame::qos`'s class for a worker that runs
+        // no frame: below the main thread and the frame threads
+        // (user-interactive), above utility, so the play never competes
+        // with a frame and is not late under load. A failure leaves the
+        // default class; the sound still plays.
+        // `the_alert_thread_plays_at_user_initiated_qos` reads it.
         let _ = kui_frame::qos::set_current_thread_user_initiated();
         loop {
             let owed = self.owed.swap(0, Ordering::Acquire);
@@ -191,6 +238,7 @@ pub(crate) fn system() -> &'static Alert<UserAlert> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::sync::Mutex;
     use std::sync::mpsc::{self, Receiver, Sender};
     use std::thread::ThreadId;
@@ -200,6 +248,35 @@ mod tests {
 
     /// How long a test waits for a play at most.
     const LIMIT: Duration = Duration::from_secs(5);
+
+    thread_local! {
+        /// The wakes this thread's asks made, and the plays owed at the
+        /// last one ([`Alert::wake`]'s probe).
+        static WAKES: Cell<(u32, u32)> = const { Cell::new((0, 0)) };
+    }
+
+    /// [`Alert::wake`]'s probe, on the asking thread: count the wake and
+    /// keep the plays owed at it.
+    pub(super) fn note_wake(owed: u32) {
+        WAKES.set((WAKES.get().0 + 1, owed));
+    }
+
+    /// The sound IDs [`UserAlert`] asked for in this crate's tests, each
+    /// with whether its completion block was NULL.
+    static ALERT_SOUNDS: Mutex<Vec<(u32, bool)>> = Mutex::new(Vec::new());
+
+    /// `AudioServicesPlayAlertSoundWithCompletion` in this crate's tests:
+    /// records the call and plays nothing.
+    ///
+    /// # Safety
+    ///
+    /// None needed: `completion` is only compared with NULL.
+    pub(super) unsafe extern "C" fn record_alert_sound(sound: u32, completion: *const c_void) {
+        ALERT_SOUNDS
+            .lock()
+            .unwrap()
+            .push((sound, completion.is_null()));
+    }
 
     /// Counts its plays and sends the thread each ran on. No sound.
     struct Counting {
@@ -328,12 +405,99 @@ mod tests {
         assert_eq!(ran_on.try_iter().count(), 5);
     }
 
+    /// An ask counts the play before it wakes the thread. Woken first, the
+    /// thread could find nothing owed, park again and leave the play until
+    /// the next ask: a lost wake-up that timing alone rarely shows. Here
+    /// the thread is held inside a play, so it cannot take the count, and
+    /// the wake's probe reads the plays owed at the wake: no race decides
+    /// the result.
+    #[test]
+    fn an_ask_counts_before_it_wakes() {
+        let (open, gate) = mpsc::channel();
+        let (ran_on, _) = mpsc::channel();
+        let alert: &'static Alert<Gated> = Box::leak(Box::new(Alert::new(Gated {
+            gate: Mutex::new(gate),
+            ran_on,
+        })));
+        // The first ask makes the thread, which takes the count and holds
+        // in the play until the gate opens.
+        assert!(alert.ask());
+        let deadline = Instant::now() + LIMIT;
+        while alert.owed.load(Ordering::Acquire) != 0 {
+            assert!(Instant::now() < deadline, "the thread took the first ask");
+            thread::sleep(Duration::from_millis(1));
+        }
+        let (wakes, _) = WAKES.get();
+        assert!(alert.ask());
+        assert_eq!(
+            WAKES.get(),
+            (wakes + 1, 1),
+            "one wake, with the play already owed at it"
+        );
+        open.send(()).unwrap();
+        open.send(()).unwrap();
+        assert_eq!(alert.wait_played(2, LIMIT), 2, "both asks played");
+    }
+
+    /// Sends, on each play, whether its thread runs at user-initiated QoS.
+    /// No sound.
+    struct Classed(Sender<bool>);
+
+    impl AlertSound for Classed {
+        fn play(&self) {
+            let _ = self
+                .0
+                .send(kui_frame::qos::current_thread_is_user_initiated());
+        }
+    }
+
+    /// The alert's thread plays at user-initiated QoS, `kui_frame::qos`'s
+    /// class for a worker that runs no frame: below the main thread's.
+    #[test]
+    fn the_alert_thread_plays_at_user_initiated_qos() {
+        // The asker runs at the main thread's class, so a thread that kept
+        // its maker's class would read user-interactive, not user-initiated.
+        kui_frame::qos::set_current_thread_user_interactive().expect("the main thread's class");
+        let (tx, classes) = mpsc::channel();
+        let alert: &'static Alert<Classed> = Box::leak(Box::new(Alert::new(Classed(tx))));
+        assert!(alert.ask());
+        assert_eq!(
+            classes.recv_timeout(LIMIT),
+            Ok(true),
+            "the play ran at user-initiated QoS"
+        );
+    }
+
+    /// `system_beep`, the host's one production caller, asks the process's
+    /// alert once, and the play is the user's alert sound,
+    /// `kSystemSoundID_UserPreferredAlert` (0x1000 in `AudioServices.h`),
+    /// with no completion block. The C call is the tests' recorder, so no
+    /// sound plays; this is the one test that uses the process's alert.
+    #[test]
+    fn system_beep_asks_once_for_the_users_alert() {
+        let alert = system();
+        let played = alert.played.load(Ordering::Acquire);
+        let (wakes, _) = WAKES.get();
+        crate::app::host_calls::system_beep();
+        assert_eq!(WAKES.get().0, wakes + 1, "one beep, one ask");
+        assert!(
+            alert.wait_played(played + 1, LIMIT) > played,
+            "the ask was played"
+        );
+        let sounds = ALERT_SOUNDS.lock().unwrap().clone();
+        assert!(
+            !sounds.is_empty() && sounds.iter().all(|&sound| sound == (0x1000, true)),
+            "the play is kSystemSoundID_UserPreferredAlert with no completion: {sounds:x?}"
+        );
+    }
+
     /// The main thread's cost of an ask, with a silent sound: a
     /// measurement, run by hand
     /// (`cargo test -p kui-host --lib alert::tests::ask_timing -- --ignored --nocapture`).
     /// No sound plays. The test's thread asks at user-interactive QoS, the
     /// main thread's class in an app (at the default class it may run on an
-    /// efficiency core and read slower).
+    /// efficiency core and read slower). A test build adds the wake's probe
+    /// (one thread-local write) to each ask.
     #[test]
     #[ignore = "a measurement, run by hand with --ignored --nocapture"]
     fn ask_timing() {
