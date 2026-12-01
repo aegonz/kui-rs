@@ -987,7 +987,7 @@ define_class!(
         /// answer.
         #[unsafe(method(validateMenuItem:))]
         fn validate_menu_item(&self, item: &NSMenuItem) -> bool {
-            self.timed_validation(|| {
+            self.timed_validation(|set_states| {
                 let action = item
                     .action()
                     .and_then(|action| MenuAction::of_selector(action.name().to_bytes()));
@@ -1001,10 +1001,12 @@ define_class!(
                             .window()
                             .is_some_and(|window| window.validateMenuItem(item));
                     if let Some(checked) = self.check_mark(app) {
-                        item.setState(if checked {
-                            NSControlStateValueOn
-                        } else {
-                            NSControlStateValueOff
+                        set_states.set(|| {
+                            item.setState(if checked {
+                                NSControlStateValueOn
+                            } else {
+                                NSControlStateValueOff
+                            });
                         });
                     }
                     self.validate(action, app, text_chord, window)
@@ -1334,9 +1336,11 @@ impl TextView {
 
     /// Run the view's action `selector` for `sender`, stamped for the menu
     /// search's debug line when it runs inside one ([`search_menu`]): its
-    /// start and end, what the view decided (a held app chord's swallowed
-    /// repeat decides `Nothing`), and the item's title. The first action of
-    /// a search is kept. With debug events off, `run` alone: no clock read.
+    /// start and end (read right after `run`, so the title's read is in
+    /// the span after the action), what the view decided (a held app
+    /// chord's swallowed repeat decides `Nothing`), and the item's title.
+    /// The first action of a search is kept. With debug events off, `run`
+    /// alone: no clock read.
     fn stamped(
         &self,
         selector: &'static str,
@@ -1353,13 +1357,14 @@ impl TextView {
         };
         let at = uptime();
         let act = run();
+        let end = uptime();
         if probe.action.is_none() {
             let item = sender
                 .and_then(AnyObject::downcast_ref::<NSMenuItem>)
                 .map(|item| item.title().to_string());
             probe.action = Some(ActionStamp {
                 at,
-                end: uptime(),
+                end,
                 selector,
                 act,
                 item,
@@ -1370,19 +1375,27 @@ impl TextView {
 
     /// Run the view's validation of a menu item, counted and timed for the
     /// menu search's debug line when it runs inside one ([`search_menu`]),
-    /// so the line tells the view's own time before an action from
-    /// AppKit's. With debug events off, `run` alone: no clock read.
-    fn timed_validation(&self, run: impl FnOnce() -> bool) -> bool {
+    /// so the line tells the view's own time from AppKit's. `run` is handed
+    /// the stamp for a check mark's `setState:` ([`SetStates::set`]), so
+    /// the line also tells that call's share (PR 5 route item 10). With
+    /// debug events off, `run` alone: no clock read.
+    fn timed_validation(&self, run: impl FnOnce(&SetStates) -> bool) -> bool {
+        let unstamped = SetStates(Cell::new(None));
         if !tracing::enabled!(tracing::Level::DEBUG) {
-            return run();
+            return run(&unstamped);
         }
         let Some(mut probe) = self.ivars().search.take() else {
-            return run();
+            return run(&unstamped);
         };
+        let set_states = SetStates(Cell::new(Some((0, 0.0))));
         let at = uptime();
-        let valid = run();
+        let valid = run(&set_states);
         probe.validations = probe.validations.saturating_add(1);
         probe.validating += uptime() - at;
+        if let Some((count, time)) = set_states.0.get() {
+            probe.set_states = probe.set_states.saturating_add(count);
+            probe.setting += time;
+        }
         self.ivars().search.set(Some(probe));
         valid
     }
@@ -1399,7 +1412,8 @@ impl TextView {
     /// One of the window's actions, from `sender`: passed on to the window
     /// when it can do what the sender asks (its own validation of the
     /// item says so), else a beep ([`MenuView::act`], which ends an offer
-    /// before the window acts).
+    /// before the window acts). Returns what the view decided, which
+    /// [`Self::stamped`] keeps for the menu search's debug line.
     fn window_action(&self, action: MenuAction, sender: Option<&AnyObject>) -> Act {
         let window = self.window();
         let item = sender.and_then(AnyObject::downcast_ref::<NSMenuItem>);
@@ -2309,6 +2323,29 @@ struct SearchProbe {
     validations: u32,
     /// The time those validations took, in seconds.
     validating: f64,
+    /// How many check marks those validations set (`setState:`).
+    set_states: u32,
+    /// The time those `setState:` calls took, in seconds, inside
+    /// `validating`.
+    setting: f64,
+}
+
+/// A validation's stamp for its check mark's `setState:`
+/// ([`TextView::timed_validation`]): the calls made and their time in
+/// seconds, while a search is stamped; `None` otherwise (no clock read).
+struct SetStates(Cell<Option<(u32, f64)>>);
+
+impl SetStates {
+    /// Make the `setState:` call `set`, timed when stamped.
+    fn set(&self, set: impl FnOnce()) {
+        let Some((count, time)) = self.0.get() else {
+            set();
+            return;
+        };
+        let at = uptime();
+        set();
+        self.0.set(Some((count + 1, time + (uptime() - at))));
+    }
 }
 
 /// One of the view's actions inside a menu search ([`TextView::stamped`]),
@@ -2358,10 +2395,11 @@ fn micros(from: f64, to: f64) -> u64 {
 /// (`act`) and its item's title. It also counts the view's validations of
 /// the menu's items during the search (`validations`) and gives their
 /// total time (`validate_micros`): the view's own share of the search
-/// beside its action. A held app chord's repeat runs the action, which
-/// decides `Nothing`, so its line shows AppKit's own time around an action
-/// that does no work. A build that compiles debug events out (release)
-/// reads no clock and stamps nothing.
+/// beside its action, and of that, the check marks' `setState:` calls
+/// (`set_states`, `set_state_micros`). A held app chord's repeat runs the
+/// action, which decides `Nothing`, so its line shows AppKit's own time
+/// around an action that does no work. A build that compiles debug events
+/// out (release) reads no clock and stamps nothing.
 fn search_menu(menu: &NSMenu, event: &NSEvent, probe: &Cell<Option<SearchProbe>>) -> bool {
     if !tracing::enabled!(tracing::Level::DEBUG) {
         return menu.performKeyEquivalent(event);
@@ -2374,6 +2412,8 @@ fn search_menu(menu: &NSMenu, event: &NSEvent, probe: &Cell<Option<SearchProbe>>
         action,
         validations,
         validating,
+        set_states,
+        setting,
     } = probe.take().unwrap_or_default();
     let chars = event
         .charactersIgnoringModifiers()
@@ -2387,6 +2427,8 @@ fn search_menu(menu: &NSMenu, event: &NSEvent, probe: &Cell<Option<SearchProbe>>
         key_to_search = micros(event.timestamp(), start),
         validations,
         validate_micros = micros(0.0, validating),
+        set_states,
+        set_state_micros = micros(0.0, setting),
         search_to_action = action.as_ref().map(|action| micros(start, action.at)),
         action_micros = action.as_ref().map(|action| micros(action.at, action.end)),
         action_to_return = action.as_ref().map(|action| micros(action.end, end)),

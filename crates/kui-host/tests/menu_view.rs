@@ -50,9 +50,11 @@
 //! - the window's Minimize and Close are greyed in a view with no window;
 //! - with debug events on, a search's debug line carries its stamps (the
 //!   key-down to the search, the search to the action, the action, and
-//!   the action to the return), the view's validations, the chord's
+//!   the action to the return), which add up to the search's time, the
+//!   view's validations and the check marks they set, the chord's
 //!   characters, the action, what the view decided and the item's title, a
-//!   held app chord's swallowed repeat's too; with them off, no line;
+//!   held app chord's swallowed repeat's too, and an Edit chord's offer
+//!   (Copy); with them off, no line;
 //! - a shut view greys every item it answers and sends nothing.
 
 #[cfg(target_os = "macos")]
@@ -70,6 +72,7 @@ mod mac {
     use std::cell::{Cell, RefCell};
     use std::fmt::{self, Write as _};
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     use kui_host::app::ime_slot::{ImeSlotTx, ime_slot};
     use kui_host::app::menu::{CommandWords, ItemTag, MenuBar};
@@ -126,6 +129,9 @@ mod mac {
         static KEYED: Cell<Option<KeyTime>> = const { Cell::new(None) };
         /// The presses the menu took, each by its key-down's time.
         static TOOK: RefCell<Vec<KeyTime>> = const { RefCell::new(Vec::new()) };
+        /// A delay the host's `command` waits, inside the view's action, so
+        /// the action's stamp has a known length.
+        static SLOW: Cell<Option<Duration>> = const { Cell::new(None) };
     }
 
     /// The window's menu words, as its UI thread publishes them.
@@ -272,6 +278,9 @@ mod mac {
             if key.is_some() {
                 KEYED.set(key);
             }
+            if let Some(delay) = SLOW.get() {
+                std::thread::sleep(delay);
+            }
             SENT.with(|sent| sent.borrow_mut().push((command, key.is_some())));
         }
 
@@ -357,7 +366,7 @@ mod mac {
             keys: Keys::find(),
         };
         aim(&t.main, &t.view);
-        let checks: [Check; 12] = [
+        let checks: [Check; 13] = [
             (
                 "the_menu_passes_a_greyed_copys_typed_chord_by",
                 the_menu_passes_a_greyed_copys_typed_chord_by,
@@ -393,6 +402,10 @@ mod mac {
             (
                 "a_search_logs_its_stamps_with_debug_events_on",
                 a_search_logs_its_stamps_with_debug_events_on,
+            ),
+            (
+                "an_edit_chord_s_offer_logs_its_stamps",
+                an_edit_chord_s_offer_logs_its_stamps,
             ),
             (
                 "a_click_obeys_the_words_not_the_open_menu",
@@ -639,28 +652,29 @@ mod mac {
 
     /// With debug events on, the view's offer of Cmd-K logs one line for
     /// its search, with the stamps between the key-down, the search, the
-    /// action and the return, the view's validations of the menu's items
-    /// (Keep's at least), the chord's characters, the action Keep sent,
-    /// what the view decided and Keep's title. A held Cmd-K's repeat,
-    /// which the menu takes and the view swallows, logs its line too, with
-    /// the action that decided `Nothing`. With debug events off (the
-    /// control) the same press logs nothing, and the view stamps nothing:
-    /// its stamps and clock reads sit behind the same check as the line,
-    /// which a release build compiles out.
+    /// action and the return, which add up to the search's time (the
+    /// action held 2 ms by the host, so a span read across the wrong pair
+    /// shows), the view's validations of the menu's items (Keep's at
+    /// least) and the check marks they set (Keep's, checkable: PR 5 route
+    /// item 10), the chord's characters, the action Keep sent, what the
+    /// view decided and Keep's title. A held Cmd-K's repeat, which the menu
+    /// takes and the view swallows, logs its line too, with the action that
+    /// decided `Nothing`, its spans adding up too. With debug events off
+    /// (the control) the same press logs no line. That the view then
+    /// stamps nothing is not checked here: its stamps and clock reads sit
+    /// behind the same check as the line, which a release build compiles
+    /// out.
     fn a_search_logs_its_stamps_with_debug_events_on(t: &mut Fixture) {
         let k = t.keys.k;
         t.focus(ImeMode::Disabled, false);
+        SLOW.set(Some(Duration::from_millis(2)));
         let lines = captured(tracing::Level::DEBUG, || {
             assert!(t.offer(k), "the offer takes Cmd-K");
         });
+        SLOW.set(None);
         assert_eq!(sent(), [(Command::App(KEEP), true)]);
         assert_eq!(took().len(), 1, "the press told");
-        let searches: Vec<_> = lines
-            .iter()
-            .filter(|line| line.contains("the menu's key-equivalent search returned"))
-            .collect();
-        assert_eq!(searches.len(), 1, "one line per search: {lines:?}");
-        let line = searches[0];
+        let line = search_line(&lines);
         for field in [
             " micros=",
             " taken=true",
@@ -669,6 +683,8 @@ mod mac {
             " key_to_search=",
             " validations=",
             " validate_micros=",
+            " set_states=",
+            " set_state_micros=",
             " search_to_action=",
             " action_micros=",
             " action_to_return=",
@@ -682,17 +698,26 @@ mod mac {
             !line.contains(" validations=0 "),
             "the search validated Keep: {line:?}"
         );
+        assert!(
+            field(line, "set_states") >= 1,
+            "Keep's check mark set: {line:?}"
+        );
+        assert!(
+            field(line, "set_state_micros") <= field(line, "validate_micros"),
+            "setState: inside the validations: {line:?}"
+        );
+        assert!(
+            field(line, "action_micros") >= 2000,
+            "the host's 2 ms inside the action: {line:?}"
+        );
+        spans_add_up("the press", line);
         let lines = captured(tracing::Level::DEBUG, || {
             let repeat = repeated(k, CGEventFlags::MaskCommand);
             assert!(t.view.offer_as_key(&repeat), "the menu takes the repeat");
         });
         assert_eq!(sent(), [], "a held app chord's repeat sends nothing");
         assert_eq!(took().len(), 1, "the repeat told");
-        let searches: Vec<_> = lines
-            .iter()
-            .filter(|line| line.contains("the menu's key-equivalent search returned"))
-            .collect();
-        assert_eq!(searches.len(), 1, "the repeat's search: {lines:?}");
+        let line = search_line(&lines);
         for field in [
             " taken=true",
             " repeat=true",
@@ -703,14 +728,84 @@ mod mac {
             " act=Nothing",
             " item=Keep",
         ] {
-            assert!(searches[0].contains(field), "{field:?} in {searches:?}");
+            assert!(line.contains(field), "{field:?} in {line:?}");
         }
+        spans_add_up("the repeat", line);
         let lines = captured(tracing::Level::INFO, || {
             assert!(t.offer(k), "the offer takes Cmd-K");
         });
         assert_eq!(sent(), [(Command::App(KEEP), true)]);
         assert_eq!(took().len(), 1, "the press told");
         assert!(lines.is_empty(), "debug events off: no line: {lines:?}");
+    }
+
+    /// An Edit chord's offer logs its stamps too (F-563's re-check): Cmd-C
+    /// with a selection in a field is taken by Copy, which the view sends,
+    /// and the search's line names `copy:`, the Send and the three spans,
+    /// which add up to the search's time. Copy is not checkable: no check
+    /// mark set.
+    fn an_edit_chord_s_offer_logs_its_stamps(t: &mut Fixture) {
+        t.focus(ImeMode::Text, true);
+        let lines = captured(tracing::Level::DEBUG, || {
+            assert!(t.offer(t.keys.c), "the offer takes Cmd-C");
+        });
+        assert_eq!(sent(), [(Command::Copy, true)], "stamped by its key");
+        assert_eq!(took().len(), 1, "the press told");
+        let line = search_line(&lines);
+        for field in [
+            " taken=true",
+            " chars=c",
+            " repeat=false",
+            " set_states=0",
+            " search_to_action=",
+            " action_micros=",
+            " action_to_return=",
+            " action=copy:",
+            " act=Send { command: Copy, commit: false }",
+            " item=Copy",
+        ] {
+            assert!(line.contains(field), "{field:?} in {line:?}");
+        }
+        spans_add_up("Copy", line);
+    }
+
+    /// The one search line in `lines`.
+    fn search_line(lines: &[String]) -> &str {
+        let searches: Vec<_> = lines
+            .iter()
+            .filter(|line| line.contains("the menu's key-equivalent search returned"))
+            .collect();
+        assert_eq!(searches.len(), 1, "one line per search: {lines:?}");
+        searches[0]
+    }
+
+    /// The whole number `name` holds in a debug line.
+    fn field(line: &str, name: &str) -> u64 {
+        let key = format!(" {name}=");
+        let at = line
+            .find(&key)
+            .unwrap_or_else(|| panic!("{key:?} in {line:?}"))
+            + key.len();
+        let digits: String = line[at..]
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        digits
+            .parse()
+            .unwrap_or_else(|_| panic!("{name} is a number in {line:?}"))
+    }
+
+    /// The search's three spans in `line` add up to its time, less at most
+    /// 3 us (each span rounds down) and more by at most 1 us.
+    fn spans_add_up(what: &str, line: &str) {
+        let total = field(line, "micros");
+        let spans = field(line, "search_to_action")
+            + field(line, "action_micros")
+            + field(line, "action_to_return");
+        assert!(
+            spans + 3 >= total && spans <= total + 1,
+            "{what}: the spans add up to {spans} us, the search took {total} us: {line:?}"
+        );
     }
 
     /// A click on `item`, as AppKit runs one: its action, `kuiCommand:`,
