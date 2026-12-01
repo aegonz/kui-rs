@@ -26,15 +26,22 @@
 //! with Command.
 //!
 //! **Superset, never subset.** Every rule leans to a search:
+//! - a typed chord is looked up by both its characters: those with no
+//!   modifiers but Shift (`charactersIgnoringModifiers`) and those its
+//!   modifiers type (`characters`), and passed by only when both miss.
+//!   AppKit may match either: a layout that changes letters under Command
+//!   (Dvorak - QWERTY Command types `c` where it otherwise types `j`), and a
+//!   digit held with Shift that an item names as the digit;
 //! - Shift and the function and keypad flags are ignored, on both sides;
-//!   letters fold to lower case, the Delete key's U+007F to the Backspace
-//!   U+0008 AppKit matches it to, the keypad's Enter to Return, Shift-Tab
-//!   to Tab, and each mirrored pair (the arrows Left and Right, `[]`,
-//!   `{}`, `()`, `<>`) to one, so a right-to-left layout's mirroring is
-//!   covered;
-//! - a typed character outside ASCII (a non-Latin layout, a dead key, a
-//!   layout's own letters) is searched: AppKit may match it through another
-//!   layout;
+//!   letters fold to lower case, the Delete key's U+007F, the Backspace
+//!   U+0008 AppKit matches it to and the Forward Delete key's U+F728 (which
+//!   an item names as U+007F) to one, the keypad's Enter to Return,
+//!   Shift-Tab to Tab, and each mirrored pair (the arrows Left and Right,
+//!   `[]`, `{}`, `()`, `<>`) to one, so a right-to-left layout's mirroring
+//!   is covered;
+//! - a typed character outside ASCII in either string (a non-Latin layout,
+//!   a dead key, a layout's own letters, most letters with Option) is
+//!   searched: AppKit may match it through another layout;
 //! - while the menu holds a key equivalent other than a letter or a
 //!   layout-independent key (a digit, punctuation, a character outside
 //!   ASCII) that AppKit may localize to the layout
@@ -48,6 +55,11 @@
 //!   `numberOfItemsInMenu:`, `menuNeedsUpdate:`), opens the table: every
 //!   chord is searched.
 //!
+//! A bar with one digit or punctuation chord (Cmd-comma for Settings,
+//! Cmd-1 to 9) makes every letter chord searched: only the fixed keys
+//! (the arrows, Delete, Return, Tab, Escape, Space, the function keys) are
+//! then passed by. The walk's debug line says so (`wild`).
+//!
 //! **When it is rebuilt:** walked again after a search whenever the main
 //! menu is not the one walked (a new bar, the first key-down), or when a
 //! change could not be merged. The first search of a new menu comes before
@@ -57,7 +69,18 @@
 //! merges the added or changed item (and its submenu) into the table, so
 //! a key equivalent AppKit or the user adds or changes is held from that
 //! moment. A removed item's chord stays held (searched, never wrongly
-//! skipped) until the next walk.
+//! skipped) until the next walk. The observer hears every menu of the
+//! process, context and pop-up menus too: a merge that would open the
+//! table or make it wild walks the main menu again instead (after the
+//! next search), so a menu outside the bar cannot turn the prefilter off
+//! for the session.
+//!
+//! **Residuals** (a chord the view passes by that AppKit's own search
+//! still takes, without the view's offer: no snapshot first, no
+//! `MenuTook`, no stopped key-up; nothing is dropped): a Services
+//! shortcut assigned in System Settings while the app runs, until its
+//! first press's refresh adds it; a layout whose Command layer AppKit
+//! matches by a character neither of the key-down's strings carries.
 //!
 //! **Disabled items (PR 5 route item 9).** A chord held only by one of the
 //! app's items that the view would validate off (the window's enabled bit
@@ -65,9 +88,9 @@
 //! skipped too: AppKit would grey the item and decline it.
 //!
 //! **Cost, per Command key-down offered** (main thread): the main menu's
-//! read and the walked menu's weak load (two retains), the key-down's
-//! characters and flags (four messages), a relaxed load, a borrow and a
-//! binary search of a few dozen chords; for a held app item, its
+//! read and the walked menu's weak load (two retains), the key-down's two
+//! strings and flags (six messages), two relaxed loads, a borrow and up to
+//! two binary searches of a few dozen chords; for a held app item, its
 //! validation (relaxed loads). No allocation. About 1 us headless
 //! (2026-12-01, `target/f564/DESIGN.md`). A walk (about 90 us headless,
 //! with the Services and Window menus AppKit fills) runs after a search,
@@ -160,9 +183,11 @@ const fn class(unit: u16) -> Class {
 pub const fn fold(unit: u16) -> u16 {
     match unit {
         0x41..=0x5A => unit + 0x20,
-        // NSDeleteCharacter, which a typed Delete carries, to the
-        // NSBackspaceCharacter AppKit matches it to.
-        0x7F => 0x08,
+        // NSDeleteCharacter, which a typed Delete carries and AppKit
+        // matches to an item's NSBackspaceCharacter, and
+        // NSDeleteFunctionKey, which a typed Forward Delete carries and
+        // AppKit matches to an item's NSDeleteCharacter: all three as one.
+        0x7F | 0xF728 => 0x08,
         // The keypad's Enter to Return; Shift-Tab's backtab to Tab.
         0x03 => 0x0D,
         0x19 => 0x09,
@@ -247,6 +272,29 @@ impl ChordTable {
         Found::None
     }
 
+    /// What holds the typed chord whose key-down carries `ignoring` (its
+    /// characters with no modifiers but Shift) and `typed` (the characters
+    /// its modifiers type), each when it is one unit (`None` otherwise),
+    /// under `mods`: a chord is unheld only when both miss, and held by
+    /// one app item only when nothing else holds either.
+    pub fn find_typed(&self, ignoring: Option<u16>, typed: Option<u16>, mods: ChordMods) -> Found {
+        match (self.find(ignoring, mods), self.find(typed, mods)) {
+            (Found::Unknown, _) | (_, Found::Unknown) => Found::Unknown,
+            (Found::None, Found::None) => Found::None,
+            (Found::Held(holder), Found::None) | (Found::None, Found::Held(holder)) => {
+                Found::Held(holder)
+            }
+            (Found::Held(one), Found::Held(other)) => {
+                Found::Held(if one == other { one } else { Holder::Other })
+            }
+        }
+    }
+
+    /// Whether every typed character key is searched ([`Self::add`]).
+    pub const fn is_wild(&self) -> bool {
+        self.wild
+    }
+
     /// The number of chords held.
     pub const fn len(&self) -> usize {
         self.entries.len()
@@ -296,16 +344,16 @@ pub fn decide(found: Found, on: impl FnOnce(ItemTag, bool) -> bool) -> Gate {
     }
 }
 
-#[cfg(all(target_os = "macos", feature = "testing"))]
-pub use mac::state;
 #[cfg(target_os = "macos")]
-pub use mac::{gate, walked};
+pub use mac::{gate, prefilter, walked};
+#[cfg(all(target_os = "macos", feature = "testing"))]
+pub use mac::{set_prefilter, state};
 
 #[cfg(target_os = "macos")]
 mod mac {
     use std::cell::{Cell, OnceCell, RefCell};
     use std::ptr::NonNull;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
     use block2_06::RcBlock;
     use objc2_06::rc::{Retained, Weak};
@@ -315,7 +363,9 @@ mod mac {
         NSEvent, NSEventModifierFlags, NSMenu, NSMenuDidAddItemNotification,
         NSMenuDidChangeItemNotification, NSMenuItem,
     };
-    use objc2_foundation_03::{NSNotification, NSNotificationCenter, NSNumber, ns_string};
+    use objc2_foundation_03::{
+        NSNotification, NSNotificationCenter, NSNumber, NSString, ns_string,
+    };
 
     use super::{ChordMods, ChordTable, Gate, Holder, ItemTag, decide};
     use crate::window::menu_actions::types_in_text;
@@ -352,9 +402,44 @@ mod mac {
     /// not the table's to trust): walk again.
     static CHANGED_OFF_MAIN: AtomicBool = AtomicBool::new(false);
 
+    /// The prefilter's switch ([`prefilter`]): not read yet, on, or off.
+    static PREFILTER: AtomicU8 = AtomicU8::new(UNREAD);
+    const UNREAD: u8 = 0;
+    const ON: u8 = 1;
+    const OFF: u8 = 2;
+
+    /// Whether the view asks the table before it searches the menu.
+    ///
+    /// On unless `KUI_MENU_PREFILTER=off` is set as the process starts
+    /// (read at the first Command key-down), so one build reads a chord's
+    /// whole dispatch with the prefilter and without it (F-564's window
+    /// A/B). Off, the view searches the menu for every chord it offers, as before
+    /// F-564, and nothing is walked. One relaxed load once read.
+    pub fn prefilter() -> bool {
+        match PREFILTER.load(Ordering::Relaxed) {
+            ON => true,
+            OFF => false,
+            _ => {
+                let on = std::env::var_os("KUI_MENU_PREFILTER").is_none_or(|value| value != "off");
+                PREFILTER.store(if on { ON } else { OFF }, Ordering::Relaxed);
+                tracing::debug!(on, "the menu prefilter's switch (KUI_MENU_PREFILTER)");
+                on
+            }
+        }
+    }
+
+    /// Turn the prefilter on or off, for tests ([`prefilter`]).
+    #[cfg(feature = "testing")]
+    pub fn set_prefilter(on: bool) {
+        PREFILTER.store(if on { ON } else { OFF }, Ordering::Relaxed);
+    }
+
     /// What the view does with `event`, a key-down with Command it offers
-    /// to `menu`, the main menu ([`Gate`]). `on` validates an app item as
-    /// the view would.
+    /// to `menu`, the main menu ([`Gate`]).
+    ///
+    /// The chord is looked up by both its strings
+    /// ([`ChordTable::find_typed`]). `on` validates an app item as the view
+    /// would.
     pub fn gate(menu: &NSMenu, event: &NSEvent, on: impl FnOnce(ItemTag, bool) -> bool) -> Gate {
         let flags = event.modifierFlags();
         let mods = ChordMods::new(
@@ -362,10 +447,13 @@ mod mac {
             flags.contains(NSEventModifierFlags::Option),
             flags.contains(NSEventModifierFlags::Control),
         );
-        let unit = event
-            .charactersIgnoringModifiers()
-            .filter(|chars| chars.length() == 1)
-            .map(|chars| chars.characterAtIndex(0));
+        let one = |chars: Option<Retained<NSString>>| {
+            chars
+                .filter(|chars| chars.length() == 1)
+                .map(|chars| chars.characterAtIndex(0))
+        };
+        let ignoring = one(event.charactersIgnoringModifiers());
+        let typed = one(event.characters());
         let found = LIVE.with(|live| {
             let current = live
                 .walked
@@ -377,7 +465,11 @@ mod mac {
                 || live.dirty.get()
                 || CHANGED_OFF_MAIN.load(Ordering::Relaxed)
                 || live.walking.get();
-            (!stale).then(|| live.table.try_borrow().map(|table| table.find(unit, mods)))
+            (!stale).then(|| {
+                live.table
+                    .try_borrow()
+                    .map(|table| table.find_typed(ignoring, typed, mods))
+            })
         });
         match found {
             Some(Ok(found)) => decide(found, on),
@@ -389,19 +481,21 @@ mod mac {
     ///
     /// The table holds its chords from now on, and an observer merges each
     /// item added or changed later. With debug events on, one line: the
-    /// chords held, whether the table is open, and the walk's time.
+    /// chords held, whether the table is open, whether it is wild (every
+    /// typed character key searched: [`ChordTable::add`]), and the walk's
+    /// time.
     pub fn walked(menu: &NSMenu) {
         let start = tracing::enabled!(tracing::Level::DEBUG).then(std::time::Instant::now);
-        let (held, open) = LIVE.with(|live| {
+        let (held, open, wild) = LIVE.with(|live| {
             if live.walking.replace(true) {
-                return (0, false);
+                return (0, false, false);
             }
             live.dirty.set(false);
             CHANGED_OFF_MAIN.store(false, Ordering::Relaxed);
             observe(live);
             let mut table = ChordTable::new();
             walk(menu, &mut table, 0);
-            let state = (table.len(), table.is_open());
+            let state = (table.len(), table.is_open(), table.is_wild());
             if let Ok(mut held) = live.table.try_borrow_mut() {
                 *held = table;
                 *live.walked.borrow_mut() = Some(Weak::new(menu));
@@ -415,6 +509,7 @@ mod mac {
             tracing::debug!(
                 held,
                 open,
+                wild,
                 micros = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX),
                 "the menu prefilter walked the main menu"
             );
@@ -520,7 +615,10 @@ mod mac {
 
     /// A menu added or changed the item its notification `note` names:
     /// merge it into the table, or walk again after the next search when
-    /// that cannot be done.
+    /// that cannot be done, or when the merge opened the table or made it
+    /// wild (the menu may be outside the bar: the walk rebuilds from the
+    /// main menu alone). The main thread's table torn down (the process
+    /// exiting), nothing.
     fn changed(note: &NSNotification) {
         if MainThreadMarker::new().is_none() {
             CHANGED_OFF_MAIN.store(true, Ordering::Relaxed);
@@ -540,12 +638,21 @@ mod mac {
                     .then(|| menu.itemAtIndex(index))
                     .flatten()
             });
-        LIVE.with(|live| {
+        let _ = LIVE.try_with(|live| {
             let merged = item.is_some_and(|item| {
                 !live.walking.get()
                     && live.table.try_borrow_mut().is_ok_and(|mut table| {
+                        let before = (table.is_open(), table.is_wild());
                         hold(&item, &mut table, 0);
-                        true
+                        let after = (table.is_open(), table.is_wild());
+                        if after != before {
+                            tracing::debug!(
+                                open = after.0,
+                                wild = after.1,
+                                "a merged menu item opened the menu prefilter's table: walk again"
+                            );
+                        }
+                        after == before
                     })
             });
             if !merged {
@@ -647,6 +754,78 @@ mod tests {
             assert_eq!(fold(a as u16), fold(b as u16), "{a}{b}");
         }
         assert_ne!(fold('a' as u16), fold('b' as u16));
+    }
+
+    /// Forward Delete, which an item names as U+007F (Apple's spelling)
+    /// and a typed key-down carries as U+F728, folds with Delete and
+    /// Backspace: an item on either is held for all three typed keys.
+    #[test]
+    fn forward_delete_folds_with_delete() {
+        let mut table = ChordTable::new();
+        table.add(&[0x7F], CTRL_CMD, Holder::Other, true);
+        let fd = Some(0xF728);
+        assert_eq!(
+            table.find_typed(fd, fd, CTRL_CMD),
+            Found::Held(Holder::Other)
+        );
+        assert_eq!(table.find(Some(0x7F), CTRL_CMD), Found::Held(Holder::Other));
+        let mut forward = ChordTable::new();
+        forward.add(&[0xF728], CMD, app(1), false);
+        assert_eq!(forward.find(Some(0x7F), CMD), Found::Held(app(1)));
+        assert_eq!(fold(0x7F), fold(0xF728));
+        assert_eq!(fold(0x08), fold(0xF728));
+        assert_ne!(fold(0xF728), fold(0xF702), "an arrow stays apart");
+    }
+
+    /// A typed chord is looked up by both its strings and passed by only
+    /// when both miss: a layout that types `c` under Command where it
+    /// otherwise types `j` (Dvorak - QWERTY Command) finds Copy's Cmd-C, a
+    /// digit held with Shift (`3` typed, `#` ignoring modifiers) finds an
+    /// item named by the digit, either string outside ASCII or not one unit
+    /// is searched, and two holders make the chord anyone's.
+    #[test]
+    fn the_typed_characters_are_looked_up_too() {
+        let mut table = ChordTable::new();
+        table.add(&['c' as u16], CMD, Holder::Other, true);
+        table.add(&['3' as u16], CTRL_CMD, app(1), false);
+        table.add(&['k' as u16], CMD, app(2), true);
+        assert_eq!(
+            table.find_typed(unit('j'), unit('c'), CMD),
+            Found::Held(Holder::Other),
+            "Dvorak - QWERTY Command"
+        );
+        assert_eq!(
+            table.find_typed(unit('#'), unit('3'), CTRL_CMD),
+            Found::Held(app(1)),
+            "a digit held with Shift"
+        );
+        assert_eq!(table.find_typed(unit('j'), unit('j'), CMD), Found::None);
+        assert_eq!(
+            table.find_typed(unit('j'), Some(0x0A), CTRL_CMD),
+            Found::None,
+            "Control's character, both unheld"
+        );
+        assert_eq!(
+            table.find_typed(unit('j'), unit('∆'), OPT_CMD),
+            Found::Unknown
+        );
+        assert_eq!(table.find_typed(unit('j'), None, CMD), Found::Unknown);
+        assert_eq!(table.find_typed(None, unit('j'), CMD), Found::Unknown);
+        assert_eq!(
+            table.find_typed(unit('k'), unit('k'), CMD),
+            Found::Held(app(2)),
+            "one holder twice"
+        );
+        assert_eq!(
+            table.find_typed(unit('k'), unit('c'), CMD),
+            Found::Held(Holder::Other),
+            "two holders"
+        );
+        assert_eq!(
+            table.find_typed(Some(0xF702), Some(0xF702), CMD),
+            Found::None,
+            "an arrow"
+        );
     }
 
     /// A typed character outside ASCII, or none (a dead key), is searched:
