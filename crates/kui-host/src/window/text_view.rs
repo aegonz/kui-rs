@@ -1407,11 +1407,12 @@ impl TextView {
     /// passed by for its reason, searched, or not offered), whether the
     /// main menu skipped its search of it (`skipped`), the chord's
     /// characters and modifiers (`mods`, [`mods`]), whether it repeats and
-    /// the view's calls for it (`offers`). The view's own debug lines (its pass line or search
-    /// line) are timed apart (`log_micros`) and left out of
-    /// `dispatch_micros` and `view_micros`, so an arm that writes a longer
-    /// line is not charged for it. A chord AppKit's own search took never
-    /// reaches `keyDown:`: no line. With debug events off, one `Cell` take.
+    /// the view's calls for it (`offers`). The view's own debug lines (its
+    /// pass line or search line) are timed apart (`log_micros`) and left
+    /// out of `dispatch_micros` and `view_micros`, so an arm that writes a
+    /// longer line is not charged for it. A chord AppKit's own search took
+    /// never reaches `keyDown:`: no line. With debug events off, one `Cell`
+    /// take.
     fn reached(&self, event: &NSEvent) {
         let Some(declined) = self.ivars().declined.take() else {
             return;
@@ -2623,6 +2624,14 @@ fn micros(from: f64, to: f64) -> u64 {
 /// sets on every arrow are left out. A table lookup, no allocation; read
 /// only inside a debug line, which a release build compiles out.
 fn mods(event: &NSEvent) -> &'static str {
+    mods_of(event.modifierFlags())
+}
+
+/// [`mods`]' table, indexed by `flags`' Command, Control, Option and Shift
+/// bits (index bits 0 to 3). Each entry names its own bits in that order
+/// (`each_mods_name_is_built_from_its_bits` checks all 16). Every other
+/// flag is left out.
+fn mods_of(flags: NSEventModifierFlags) -> &'static str {
     const NAMES: [&str; 16] = [
         "none",
         "cmd",
@@ -2641,7 +2650,6 @@ fn mods(event: &NSEvent) -> &'static str {
         "ctrl+opt+shift",
         "cmd+ctrl+opt+shift",
     ];
-    let flags = event.modifierFlags();
     let bit = |flag: NSEventModifierFlags, at: u32| usize::from(flags.contains(flag)) << at;
     NAMES[bit(NSEventModifierFlags::Command, 0)
         | bit(NSEventModifierFlags::Control, 1)
@@ -5231,5 +5239,46 @@ mod tests {
         );
         assert!(view.told.borrow().len() >= 8, "the commits ran");
         assert_eq!(view.pasted.borrow().len(), 8, "each Paste carried its text");
+    }
+
+    /// Each of the 16 names in `mods_of`'s table is built here from its
+    /// index's bits (Command 0, Control 1, Option 2, Shift 3, joined by `+`
+    /// in that order, `none` for none) and read back through `mods_of`,
+    /// with and without the flags it leaves out. The view's check
+    /// (`each_line_names_its_modifiers`) reads only three of the names, so
+    /// a misnamed entry among the other 13 passed it (council c1 re-check
+    /// 3, N1).
+    #[test]
+    fn each_mods_name_is_built_from_its_bits() {
+        let bits = [
+            (NSEventModifierFlags::Command, "cmd"),
+            (NSEventModifierFlags::Control, "ctrl"),
+            (NSEventModifierFlags::Option, "opt"),
+            (NSEventModifierFlags::Shift, "shift"),
+        ];
+        let left_out = NSEventModifierFlags::Function
+            | NSEventModifierFlags::NumericPad
+            | NSEventModifierFlags::CapsLock;
+        for index in 0..16_usize {
+            let mut flags = NSEventModifierFlags::empty();
+            let mut names = Vec::new();
+            for (at, (flag, name)) in bits.into_iter().enumerate() {
+                if index & (1 << at) != 0 {
+                    flags |= flag;
+                    names.push(name);
+                }
+            }
+            let expected = if names.is_empty() {
+                "none".to_owned()
+            } else {
+                names.join("+")
+            };
+            assert_eq!(mods_of(flags), expected, "entry {index}");
+            assert_eq!(
+                mods_of(flags | left_out),
+                expected,
+                "entry {index}, with the function, keypad and Caps Lock flags"
+            );
+        }
     }
 }
