@@ -320,8 +320,10 @@ pub trait TextHost {
     fn read_clipboard(&self) -> Option<String>;
     /// Tell the window, down its channel, that the menu took the key press
     /// whose key-down came at `at`, its OS time, which stamps it
-    /// ([`crate::input::InputEvent::MenuTook`]): whatever its item did,
-    /// also when it sent no command. It takes no number.
+    /// ([`crate::input::InputEvent::MenuTook`]; told after the item ran, so
+    /// an item that held the main thread past the clock's age bound gets
+    /// its receipt instead): whatever its item did, also when it sent no
+    /// command. It takes no number.
     fn menu_took(&self, at: KeyTime);
 }
 
@@ -722,7 +724,7 @@ define_class!(
             self.route_key_down(
                 event.keyCode(),
                 event.isARepeat(),
-                modifiers_of(event),
+                || modifiers_of(event),
                 |run| match self.text_context().cloned() {
                     Some(context) => self.handle(&context, event, Some(run)),
                     // Not reached: the route hands a key over only while
@@ -1319,13 +1321,6 @@ impl TextView {
     /// turns the context and the content type off ([`Self::shut`]).
     fn mode_in_force(&self) -> ImeMode {
         in_force(self.ivars().mode.get(), self.ivars().shut.get())
-    }
-
-    /// The text system used a key-down of `code` ([`KeySet::used`]).
-    fn stop(&self, code: u16, repeat: bool) {
-        let mut stopped = self.ivars().stopped.get();
-        stopped.used(code, repeat);
-        self.ivars().stopped.set(stopped);
     }
 
     /// A text callback: recorded on the key-down that raised it, if any,
@@ -2059,8 +2054,9 @@ trait MenuView: ModeView {
         drops
     }
 
-    /// Route a key-down of `code` that reached `keyDown:`, with `modifiers`
-    /// held (module doc, "A key-down"). A repeat of a press the menu took
+    /// Route a key-down of `code` that reached `keyDown:`, `modifiers`
+    /// reading the ones held, which only a key handed to the input context
+    /// needs (module doc, "A key-down"). A repeat of a press the menu took
     /// is dropped ([`Self::menu_repeat`]). Then, after the latest snapshot,
     /// with no text focus the key goes to winit whole, unless it repeats a
     /// press the text system used; otherwise `hand` gives it to the input
@@ -2074,7 +2070,7 @@ trait MenuView: ModeView {
         &self,
         code: u16,
         repeat: bool,
-        modifiers: Modifiers,
+        modifiers: impl FnOnce() -> Modifiers,
         hand: impl FnOnce(KeyRun) -> (bool, Option<KeyRun>),
         forward: impl FnOnce(Option<KeyNote>),
     ) {
@@ -2094,17 +2090,20 @@ trait MenuView: ModeView {
             }
             return;
         }
-        let fresh = KeyRun::new(code, modifiers);
+        let fresh = KeyRun::new(code, modifiers());
         let (taken, run) = hand(fresh);
         match run.unwrap_or(fresh).route(taken) {
             Route::Noted(note) => forward(Some(note)),
             Route::Whole => forward(None),
-            Route::Stop => {
-                let mut stopped = self.stopped().get();
-                stopped.used(code, repeat);
-                self.stopped().set(stopped);
-            }
+            Route::Stop => self.stop(code, repeat),
         }
+    }
+
+    /// The text system used a key-down of `code` ([`KeySet::used`]).
+    fn stop(&self, code: u16, repeat: bool) {
+        let mut stopped = self.stopped().get();
+        stopped.used(code, repeat);
+        self.stopped().set(stopped);
     }
 }
 
@@ -4393,9 +4392,13 @@ mod tests {
     /// the menu takes meanwhile still arrives as its command, stamped with
     /// its key's time, and the press is told. Today's routing, pinned so a
     /// change to it shows; what the core does with such a key is not
-    /// pinned here. The controls: with no text focus the same key goes to
-    /// winit whole, and a key the context neither takes nor calls back for
-    /// goes whole too.
+    /// pinned here. The route's other ways, each pinned: a key the context
+    /// neither takes nor calls back for goes to winit whole and is winit's
+    /// (its key-up goes too); one that raised a selector goes on with its
+    /// note; a repeat of the press the menu took goes nowhere; with no text
+    /// focus a key goes to winit whole, but a repeat of a press the text
+    /// system used is dropped. The modifier flags are read only for a key
+    /// handed to the input context.
     #[test]
     fn a_key_during_a_composition_goes_to_the_input_context_alone() {
         use Call::{Command as Sent, Took};
@@ -4403,24 +4406,35 @@ mod tests {
         let view = menu_view(ImeMode::Text);
         composing(&view);
         let handed = Cell::new(0);
+        let read = Cell::new(0);
         let forwarded = RefCell::new(Vec::new());
-        let route = |view: &FakeView, took: bool, calls_back: bool| {
+        // How the input context answers the key: it takes it, a text
+        // callback runs (`setMarkedText:` for it), a selector is recorded.
+        let route = |view: &FakeView, code: u16, repeat: bool, answer: (bool, bool, bool)| {
+            let (took, calls_back, selects) = answer;
             view.route_key_down(
-                A,
-                false,
-                Modifiers::default(),
+                code,
+                repeat,
+                || {
+                    read.set(read.get() + 1);
+                    Modifiers::default()
+                },
                 |mut run| {
                     handed.set(handed.get() + 1);
                     if calls_back {
-                        // The context's `setMarkedText:` for the key.
                         run.text();
+                    }
+                    if selects {
+                        assert!(run.selector(None));
                     }
                     (took, Some(run))
                 },
                 |note| forwarded.borrow_mut().push(note),
             );
         };
-        route(&view, true, true);
+        let composes = (true, true, false);
+        let passes = (false, false, false);
+        route(&view, A, false, composes);
         assert_eq!(handed.take(), 1, "the input context had the key");
         let sent = forwarded.take();
         assert!(sent.is_empty(), "no key event: {sent:?}");
@@ -4440,13 +4454,35 @@ mod tests {
             "the chord's command, then the press"
         );
         assert_eq!(view.marked.get(), 1, "a Copy leaves the composition");
-        route(&view, false, false);
+        route(&view, A, false, passes);
         assert_eq!(handed.take(), 1);
         assert_eq!(forwarded.take(), [None], "the control: a key it passed");
+        assert!(
+            !view.stopped.get().contains(A),
+            "winit's: it keeps its key-up"
+        );
+        route(&view, A, false, (true, false, true));
+        assert_eq!(handed.take(), 1);
+        let noted = Some(KeyNote::new(u32::from(A)));
+        assert_eq!(forwarded.take(), [noted], "a selector: on with its note");
+        // A repeat of the press the menu took (the Cmd-C above) goes nowhere.
+        route(&view, 8, true, composes);
+        assert_eq!(handed.take(), 0, "the menu's repeat: not handed");
+        assert!(forwarded.take().is_empty(), "the menu's repeat: not sent");
         let off = menu_view(ImeMode::Disabled);
-        route(&off, true, true);
+        route(&off, A, false, composes);
         assert_eq!(handed.take(), 0, "no text focus: no input context");
         assert_eq!(forwarded.take(), [None], "the control: whole to winit");
+        // With no text focus, a repeat of a press the text system used is
+        // dropped, and a repeat of one it did not use goes on.
+        off.stop(A, false);
+        route(&off, A, true, composes);
+        assert!(forwarded.take().is_empty(), "a used press's repeat");
+        route(&off, A + 1, true, composes);
+        assert_eq!(forwarded.take(), [None], "the control: another key's");
+        // The modifier flags are read for each of the three keys handed
+        // over, and for no other.
+        assert_eq!(read.get(), 3, "the modifiers, read only when handed");
     }
 
     /// The menu's presses ([`KeySet::menu_drops`]): a repeat of one is

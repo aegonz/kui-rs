@@ -408,7 +408,9 @@ pub enum Input {
     /// [`Self::Key`], and nor does a first press's release. No node
     /// receives it; it is the user's activity ([`Self::is_user_activity`]).
     MenuTook {
-        /// Its stamps: the key-down's.
+        /// Its stamps: the key-down's, or its receipt when the host's item
+        /// ran longer than the host's clock trusts an OS time (a later
+        /// stamp, never an earlier one).
         stamp: Stamp,
     },
 }
