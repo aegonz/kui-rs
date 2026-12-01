@@ -101,7 +101,8 @@ impl Part {
     /// Interactive parts ([`Self::Key`]) include [`Self::FocusRing`] in their
     /// base reserve, mount as segment roots (`segment.root = true`), and own
     /// 2 chassis rows (`row(0)` affine for `press.scale` / release return,
-    /// `row(1)` opacity for destination-state `Fade` / `Ink` transitions).
+    /// `row(1)` opacity for destination-state `Fade` transitions and the
+    /// label ink's cross-fade).
     #[must_use]
     pub const fn chassis(self) -> ChassisSpec {
         let quads = match self {
@@ -489,7 +490,9 @@ pub enum Sweep {
     Fade(u8),
     /// The row's scale eases back from the press.
     Scale,
-    /// The ink eases.
+    /// The label's ink cross-fades: the old ink stays under while the new
+    /// one fades in. Only [`Motion::Ink`] eases the ink; on any other
+    /// motion this sweep eases nothing (the ink flips).
     Ink,
 }
 
@@ -524,7 +527,9 @@ pub enum Motion {
     Release,
     /// The pointer coming over or leaving.
     Hover,
-    /// The ink changing.
+    /// The ink changing: the label ink's one owner. With
+    /// [`Sweep::Ink`] and a duration, a hover's or a release's ink change
+    /// cross-fades; a press-in's or a select's flips in its own frame.
     Ink,
     /// Becoming selected or not.
     Select,

@@ -38,8 +38,9 @@ const IDENTITY_AFFINE: [[f32; 2]; 3] = [[1.0, 0.0], [0.0, 1.0], [0.0, 0.0]];
 /// `1.0` = fully pressed (`press.scale`), `0.0` = resting (`1.0`).
 pub(crate) const CH_PRESS: u16 = 0;
 
-/// S-anim channel driving opacity fades (`Sweep::Fade`, focus ring, or
-/// `Sweep::Ink`) on `row(1)` (`0.0` -> `1.0`, strictly one channel per row).
+/// S-anim channel driving opacity fades (`Sweep::Fade`, focus ring, or the
+/// label ink's cross-fade under `Motion::Ink`) on `row(1)` (`0.0` -> `1.0`,
+/// strictly one channel per row).
 pub(crate) const CH_FADE: u16 = 1;
 
 /// Number of [`Cue`] variants.
@@ -248,6 +249,10 @@ pub(crate) struct ChassisMotion {
     ink_under: Token,
     ink_over: Token,
     ink_to: Token,
+    /// A cross-fade started since the last Props run: no frame has sampled
+    /// its track yet, so `row(1)` still shows `ink_under` alone whatever
+    /// `last_opacity` says (F-579 review).
+    ink_unsampled: bool,
     /// A `Cell` only so `Measure` can set [`FLAG_LOOK_CHANGED`]
     /// ([`Self::note_look`]); every other access holds `&mut self`.
     ambient_flags: Cell<u8>,
@@ -284,6 +289,7 @@ impl ChassisMotion {
             ink_under: Token::Clear,
             ink_over: Token::Clear,
             ink_to: Token::Clear,
+            ink_unsampled: false,
             ambient_flags: Cell::new(FLAG_UNINITIALIZED),
             feel_source: FeelSource::Bare,
             last_affine: IDENTITY_AFFINE,
@@ -473,10 +479,11 @@ impl ChassisMotion {
     }
 
     /// The ink of a running cross-fade that shows most now: `ink_over` from
-    /// half way (`last_opacity` is `row(1)`'s last written opacity).
+    /// half way (`last_opacity` is `row(1)`'s last written opacity), and
+    /// `ink_under` before a frame has sampled the cross-fade at all.
     #[inline]
     fn nearer_ink(&self) -> Token {
-        if self.last_opacity >= 0.5 {
+        if !self.ink_unsampled && self.last_opacity >= 0.5 {
             self.ink_over
         } else {
             self.ink_under
@@ -499,6 +506,9 @@ impl ChassisMotion {
         let was_active = self.is_active();
         let had_fade = self.has_fade();
         self.row0 = Some(row0);
+        // This run samples `CH_FADE`: from here `last_opacity` is the
+        // cross-fade's (or `row(1)` opacity equals it already).
+        self.ink_unsampled = false;
         let parent = cx.origin_row().and_then(|p| RowIndex::new(p.index()).ok());
         let muted_or_off = !fidelity::MOTION
             || self.feel_still()
@@ -1112,7 +1122,12 @@ impl TransitionCx<'_, '_> {
         let ink_tr = recipe.motion[Motion::Ink as usize];
         if self.motion_allowed && ink_tr.ms > 0 && matches!(ink_tr.sweep, Sweep::Ink) {
             let alone = !self.started_fade_this_event && motion.fade_mask == 0 && !motion.ring_fade;
-            if motion.ink_fade && alone {
+            // The pair is what the label shows only while the ink this event
+            // leaves is the one the track heads for: after a rebind or a feel
+            // switch mid-ease, Paint draws the live ink alone, so the change
+            // starts from that ink, never from the stale pair.
+            let live = (motion.ink_fade || self.ink_dropped) && from == motion.ink_to;
+            if motion.ink_fade && alone && live {
                 let back = if to == motion.ink_over {
                     Some(1.0)
                 } else if to == motion.ink_under {
@@ -1129,11 +1144,7 @@ impl TransitionCx<'_, '_> {
                     return;
                 }
             }
-            let under = if motion.ink_fade || self.ink_dropped {
-                motion.nearer_ink()
-            } else {
-                from
-            };
+            let under = if live { motion.nearer_ink() } else { from };
             if under == to || under == Token::Clear {
                 self.flip_ink(motion);
                 return;
@@ -1150,6 +1161,7 @@ impl TransitionCx<'_, '_> {
             motion.ink_under = under;
             motion.ink_over = to;
             motion.ink_to = to;
+            motion.ink_unsampled = true;
             self.started_fade_this_event = true;
             self.start_track(CH_FADE, 0.0, 1.0, ink_tr);
             self.dirty_paint = true;

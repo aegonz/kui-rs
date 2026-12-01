@@ -423,6 +423,45 @@ static TINT5_FEEL: Feel = TINT_FEEL
     );
 const _: () = assert!(TINT5_FEEL.fits());
 
+/// A primary key with a hover ink of its own (neither the neutral key's
+/// idle `TextStrong` nor its hover `Text`) and the neutral key's idle ink: a
+/// rebind mid-hover-ease to it leaves the cross-fade's pair stale, and a
+/// pointer leaving then heads back to the pair's `under` ink.
+static REBIND_SAME_IDLE_KEY: Recipe = Recipe {
+    states: {
+        let mut states = TINT_KEY.states;
+        states[State::Hover as usize].ink = Token::Muted;
+        states
+    },
+    ..TINT_KEY
+};
+
+/// A primary key whose idle and hover inks both differ from the neutral
+/// key's: a pointer leaving after a rebind mid-ease is a third ink.
+static REBIND_NEW_IDLE_KEY: Recipe = Recipe {
+    states: {
+        let mut states = TINT_KEY.states;
+        states[State::Idle as usize].ink = Token::MutedDim;
+        states[State::Hover as usize].ink = Token::Muted;
+        states
+    },
+    ..TINT_KEY
+};
+
+static REBIND_SAME_IDLE_FEEL: Feel = TINT_FEEL.derive("rebind-same-idle-probe").with(
+    Part::Key,
+    Finish::Primary,
+    &REBIND_SAME_IDLE_KEY,
+);
+const _: () = assert!(REBIND_SAME_IDLE_FEEL.fits());
+
+static REBIND_NEW_IDLE_FEEL: Feel = TINT_FEEL.derive("rebind-new-idle-probe").with(
+    Part::Key,
+    Finish::Primary,
+    &REBIND_NEW_IDLE_KEY,
+);
+const _: () = assert!(REBIND_NEW_IDLE_FEEL.fits());
+
 /// Soft Rubber's two-ink key: hover and pressed share one ink, idle has
 /// another; the release eases the scale over 300 ms, longer than the ink.
 static TWO_INK_KEY: Recipe = Recipe {
@@ -2203,6 +2242,125 @@ fn a_third_ink_early_in_a_cross_fade_starts_from_the_ink_that_shows_most() {
         under.iter().all(|g| g.color() == pressed_ink),
         "out: from the pressed ink, which shows most"
     );
+}
+
+/// F-579 (second review): after a rebind mid-ease, the next eased ink
+/// change starts from the ink the label shows (the live ink, drawn alone),
+/// never from the stale pair. Hovered, the neutral key eases to its hover
+/// ink; 40 ms in it is rebound to a primary key with a hover ink of its own;
+/// the pointer leaves 20 ms later, inside the ease. With the idle ink shared
+/// (the leave heads to the pair's `under` ink) and with a new idle ink (a
+/// third ink), the label cross-fades from the rebound hover ink and the
+/// stale hover ink never shows again.
+#[test]
+fn a_change_after_a_rebind_mid_ease_starts_from_the_live_ink() {
+    for feel in [&REBIND_SAME_IDLE_FEEL, &REBIND_NEW_IDLE_FEEL] {
+        let t0 = Instant::now();
+        let (mut phases, mut mirror, st, btn) = mount_ink_screen(t0, feel, "Sell");
+        let mut delta = FrameDelta::with_capacity(DELTA);
+        let mut pending = Pending::new();
+        let btn_row1 = row1_index(&phases, btn);
+        let btn_c = center_of(&phases, btn);
+        let away = Point::new(220.0, 140.0);
+        let ms = Duration::from_millis;
+
+        send_and_sample(
+            &mut phases,
+            &mut pending,
+            &mut delta,
+            &mut mirror,
+            &[move_to(btn_c, t0)],
+            t0,
+        );
+        let (hover_in, _) = split_row1(&delta, btn, btn_row1);
+        assert!(!hover_in.is_empty(), "hover: the ink eases");
+        let stale = hover_in[0].color();
+        let t1 = t0 + ms(40);
+        phases
+            .lease()
+            .update(st, |s, marks| s.checked.edit(marks, |c| *c = true));
+        sample_frame(&mut phases, &mut delta, &mut mirror, t1);
+        let rebound = segment_glyphs_of(&delta, btn);
+        assert!(!rebound.is_empty(), "rebind: the key repaints");
+        assert!(rebound.iter().all(|g| g.row() != btn_row1));
+        let live = rebound[0].color();
+        assert_ne!(live, stale, "rebind: a hover ink of its own");
+        let t2 = t1 + ms(20);
+        send_and_sample(
+            &mut phases,
+            &mut pending,
+            &mut delta,
+            &mut mirror,
+            &[move_to(away, t2)],
+            t2,
+        );
+        let (idle_in, under) = split_row1(&delta, btn, btn_row1);
+        assert!(
+            !idle_in.is_empty() && under.len() == idle_in.len(),
+            "out: a cross-fade of two labels"
+        );
+        assert!(
+            under.iter().all(|g| g.color() == live),
+            "out: from the rebound hover ink the label showed"
+        );
+        assert!(
+            idle_in
+                .iter()
+                .all(|g| g.color() != live && g.color() != stale),
+            "out: to the primary idle ink"
+        );
+        sample_frame(&mut phases, &mut delta, &mut mirror, t2 + ms(300));
+        assert_eq!(phases.active_animations(), 0);
+    }
+}
+
+/// F-579 (second review): a third ink that lands before a frame has sampled
+/// the running cross-fade starts from the ink the label still shows, its
+/// `under` ink. A pressed key is let go and the pointer leaves in the same
+/// frame (a quick flick off): the release would ease from the pressed ink to
+/// the hover ink, which never showed, so the leave cross-fades from the
+/// pressed ink to the idle ink.
+#[test]
+fn a_third_ink_before_the_cross_fades_first_frame_starts_from_its_under_ink() {
+    let t0 = Instant::now();
+    let (mut phases, mut mirror, _st, btn, _tog) = mount_fade_screen_in(t0, &TINT_FEEL);
+    let mut delta = FrameDelta::with_capacity(DELTA);
+    let mut pending = Pending::new();
+    let btn_row1 = row1_index(&phases, btn);
+    let btn_c = center_of(&phases, btn);
+    let away = Point::new(220.0, 140.0);
+    let ms = Duration::from_millis;
+
+    send_and_sample(
+        &mut phases,
+        &mut pending,
+        &mut delta,
+        &mut mirror,
+        &[move_to(btn_c, t0), down(btn_c, t0)],
+        t0,
+    );
+    let pressed_ink = segment_glyphs_of(&delta, btn)[0].color();
+    let t1 = t0 + ms(20);
+    send_and_sample(
+        &mut phases,
+        &mut pending,
+        &mut delta,
+        &mut mirror,
+        &[up(btn_c, t1), move_to(away, t1)],
+        t1,
+    );
+    let (idle_in, under) = split_row1(&delta, btn, btn_row1);
+    assert!(
+        !idle_in.is_empty() && under.len() == idle_in.len(),
+        "flick off: a cross-fade of two labels"
+    );
+    assert!(
+        under.iter().all(|g| g.color() == pressed_ink),
+        "flick off: from the pressed ink the label showed"
+    );
+    assert!(idle_in.iter().all(|g| g.color() != pressed_ink));
+    sample_frame(&mut phases, &mut delta, &mut mirror, t1 + ms(300));
+    assert_eq!(phases.active_animations(), 0);
 }
 
 fn enter_down(t: Instant) -> Input {
