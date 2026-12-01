@@ -70,10 +70,11 @@
 //!    beep, and no `key` line (the view's offer takes the chord, as Copy
 //!    answers yes while offered; the root, as a field, refuses it).
 //! 8. Hold Cmd-Left for 2 s: a `key down Named(ArrowLeft)` line per press
-//!    and repeat, with its text command, and on stderr one `the menu's
-//!    key-equivalent search returned micros=... taken=false` line for each.
-//!    Note the usual micros: over about 20 means a per-bar prefilter of
-//!    the bar's key equivalents later.
+//!    and repeat, with its text command, and on stderr one `the menu
+//!    prefilter passed a chord by micros=... why=Unheld` line for each and
+//!    no search of the menu (no item holds the chord, F-564). Note the
+//!    usual micros: the bar is under 20. Cmd-Delete passes by too, with
+//!    `why=Disabled` (Remove is greyed while the field has the focus).
 //! 9. Globe-F (Fn-F) enters full screen (Ctrl-Cmd-F on macOS versions
 //!    before it; the bar keeps that chord reserved); the Window menu's item
 //!    then reads "Exit Full Screen". Cmd-M there beeps, once even when
