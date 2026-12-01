@@ -1,18 +1,38 @@
 //! The chords the live main menu holds, so the text view asks the menu
-//! only about a key-down it could take (F-564).
+//! only about a key-down it could take, and the main menu skips its own
+//! search of a fixed key the view passed by (F-564).
 //!
 //! A Command key-down reaches the key window's text view before the menu,
 //! and the view offers it to the main menu itself
-//! ([`crate::window::text_view`]). AppKit's search of the menu
-//! (`NSMenu.performKeyEquivalent:`) cost 64-68 us in a window for a chord
-//! no item takes (Cmd-Left in a field, each of its repeats too), and AppKit
-//! searches the menu again after the view declines. The view first asks
-//! this table, and skips its own search when no item of the live menu can
-//! take the chord. AppKit's own search after the view is untouched, so a
-//! chord the table misses still reaches the menu: the table only decides
-//! whether the view's offer (which takes the latest snapshot first, keeps
-//! the key-down for the action and tells the window the menu took the
-//! press) or AppKit's own search takes it.
+//! ([`crate::window::text_view`]); when the view declines, AppKit searches
+//! the main menu again. A fresh key-down's first search is the dear one:
+//! 64-68 us in a window for a chord no item takes (Cmd-Left in a field,
+//! each of its repeats too), 24-25 us headless, where a second search of
+//! the same key-down costs about 0.6 us. Skipping only the view's search
+//! saves nothing (AppKit's then becomes the first, measured headless), so
+//! both halves go:
+//! - the view first asks this table, and skips its own search when no item
+//!   of the live menu can take the chord ([`gate`]);
+//! - when the view in the key window passed a chord by whose two strings
+//!   are both fixed keys ([`skippable`]: the arrows and AppKit's other
+//!   function keys, Delete, Backspace, Return, Tab, Escape), it marks that
+//!   key-down ([`pass`]), and the main menu (`KuiMainMenu`,
+//!   [`crate::app::menu`]) answers no for it with no search ([`skips`]).
+//!
+//! Everything else AppKit does for the key-down still runs: the Apple
+//! menu's search, the other windows, menu-bar navigation, status items,
+//! symbolic hot keys (after the main menu), the window's `sendEvent:`, the
+//! view's `keyDown:` and input methods.
+//!
+//! **The contract.** A skipped key-down is not searched later, by anyone:
+//! a table miss on a skipped chord loses the chord. So the skip is limited
+//! to the fixed keys, the same on every layout and in every input source,
+//! where the table is exact and no text service, localized key equivalent
+//! or layout residual lands in practice. A chord the view passes by on a
+//! letter, a digit, a symbol or Space is never skipped: AppKit's own search
+//! after the view still sees it, and a table miss there is searched late
+//! (the residuals below), never lost. Widening the skip needs its own data
+//! (shadow mode, below) and the Services rule below.
 //!
 //! **What is cached:** a set of chords, each a folded key-equivalent unit
 //! with the item's Command, Option and Control bits, built by walking the
@@ -31,7 +51,8 @@
 //!   modifiers type (`characters`), and passed by only when both miss.
 //!   AppKit may match either: a layout that changes letters under Command
 //!   (Dvorak - QWERTY Command types `c` where it otherwise types `j`), and a
-//!   digit held with Shift that an item names as the digit;
+//!   digit held with Shift that an item names as the digit; a string that
+//!   is empty (a dead key) or longer than one unit is searched;
 //! - Shift and the function and keypad flags are ignored, on both sides;
 //!   letters fold to lower case, the Delete key's U+007F, the Backspace
 //!   U+0008 AppKit matches it to and the Forward Delete key's U+F728 (which
@@ -50,10 +71,16 @@
 //!   knowable here. Only the layout-independent keys (the arrows, Delete,
 //!   Return, Tab, Escape, Space, the function keys) stay exact. AppKit's
 //!   standard bar holds letters only;
-//! - a key equivalent of more than one unit, or a menu whose delegate
-//!   answers for its items (`menuHasKeyEquivalent:...`,
-//!   `numberOfItemsInMenu:`, `menuNeedsUpdate:`), opens the table: every
-//!   chord is searched.
+//! - a key equivalent of more than one unit, or a menu that fills itself
+//!   inside a search, opens the table: every chord is searched. A menu
+//!   fills itself when its delegate answers for its items
+//!   (`menuHasKeyEquivalent:...`, `numberOfItemsInMenu:`,
+//!   `menuNeedsUpdate:`) or its class overrides one of `NSMenu`'s methods a
+//!   search calls to read or fill its items (`update`, `numberOfItems`,
+//!   `itemArray`, `itemAtIndex:`, and below the main menu
+//!   `performKeyEquivalent:`): its items as walked may not be all a search
+//!   sees, and an item it adds there on a fixed key would otherwise be
+//!   skipped, so lost.
 //!
 //! A bar with one digit or punctuation chord (Cmd-comma for Settings,
 //! Cmd-1 to 9) makes every letter chord searched: only the fixed keys
@@ -61,10 +88,14 @@
 //! then passed by. The walk's debug line says so (`wild`).
 //!
 //! **When it is rebuilt:** walked again after a search whenever the main
-//! menu is not the one walked (a new bar, the first key-down), or when a
-//! change could not be merged. The first search of a new menu comes before
-//! its walk: AppKit fills the Services and Window menus lazily, at the
-//! first search. Between walks, an observer of every menu's
+//! menu is not the one walked (a new bar, the first key-down), when a
+//! change could not be merged, and after the app becomes active
+//! (`NSApplicationDidBecomeActiveNotification`): a Services shortcut or an
+//! App Shortcut can only be changed in another app (System Settings), so
+//! the first Command chord after a switch back searches the menu, which
+//! refreshes Services, and walks it again. The first search of a new menu
+//! comes before its walk: AppKit fills the Services and Window menus
+//! lazily, at the first search. Between walks, an observer of every menu's
 //! `NSMenuDidAddItemNotification` and `NSMenuDidChangeItemNotification`
 //! merges the added or changed item (and its submenu) into the table, so
 //! a key equivalent AppKit or the user adds or changes is held from that
@@ -75,26 +106,58 @@
 //! next search), so a menu outside the bar cannot turn the prefilter off
 //! for the session.
 //!
-//! **Residuals** (a chord the view passes by that AppKit's own search
-//! still takes, without the view's offer: no snapshot first, no
-//! `MenuTook`, no stopped key-up; nothing is dropped): a Services
-//! shortcut assigned in System Settings while the app runs, until its
-//! first press's refresh adds it; a layout whose Command layer AppKit
-//! matches by a character neither of the key-down's strings carries.
+//! **Residuals.** A chord the view passes by on a letter, a digit or a
+//! symbol that AppKit's own search still takes, without the view's offer
+//! (no snapshot first, no `MenuTook`, no stopped key-up; nothing is
+//! dropped): a Services shortcut that appears while the app stays in front
+//! (a service installed in the background), until its first press's
+//! refresh adds it; a layout whose Command layer AppKit matches by a
+//! character neither of the key-down's strings carries. On a fixed key the
+//! same misses would lose the chord, as would a delegate set on a walked
+//! menu after its walk (no notice is posted for it): KUI's bar sets none,
+//! and a user's Services or App Shortcut on a fixed key is rare. The dev
+//! builds' shadow mode reads whether any happens.
+//!
+//! **Services.** The Services menu lists only the services the responder
+//! chain can send to, and AppKit fills it inside a search. Today the text
+//! view sends no type (nothing in KUI answers
+//! `validRequestorForSendType:returnType:`), so the list does not move with
+//! the selection. Once the text field supports Services, a text service
+//! appears with a selection, inside a search, and its shortcuts are
+//! letters: were the skip ever widened to letters, a passed chord would
+//! skip the very search that adds the service, and its shortcut would be
+//! lost until some other search ran with the same selection (the
+//! activation walk does not help: the app never left the front). So before
+//! the skip covers letters, Services support must mark the table stale on
+//! each selection change, or letters must stay searched.
 //!
 //! **Disabled items (PR 5 route item 9).** A chord held only by one of the
 //! app's items that the view would validate off (the window's enabled bit
 //! clear, or a chord a text field types while a field has the focus) is
-//! skipped too: AppKit would grey the item and decline it.
+//! passed by too: AppKit would grey the item and decline it. On a fixed
+//! key (Cmd-Delete in a field) the main menu skips it as well.
+//!
+//! **The dev switch** ([`mode`]; dev builds only, `cfg(debug_assertions)`):
+//! `KUI_DEV_MENU_PREFILTER` ([`MODE_VAR`]), read once, as the bar is
+//! installed: `off` (no table and no skip: origin/v2's dispatch, the view
+//! searches every chord it offers and nothing is walked), `table` (the
+//! table alone: AppKit's own search always runs), `skip` (the table and
+//! the skip: release builds' behaviour, and the default) or `shadow` (as
+//! `skip`, but the main menu still searches a key-down it would skip, and
+//! logs a warning when that search took the chord: a chord `skip` would
+//! have lost). Release builds have no switch and always skip.
 //!
 //! **Cost, per Command key-down offered** (main thread): the main menu's
 //! read and the walked menu's weak load (two retains), the key-down's two
 //! strings and flags (six messages), two relaxed loads, a borrow and up to
 //! two binary searches of a few dozen chords; for a held app item, its
-//! validation (relaxed loads). No allocation. About 1 us headless
-//! (2026-12-01, `target/f564/DESIGN.md`). A walk (about 90 us headless,
-//! with the Services and Window menus AppKit fills) runs after a search,
-//! only when the menu changed.
+//! validation (relaxed loads); for a passed fixed key, one retain (the
+//! mark). Per key-down, at the view's `keyDown:` entry, a thread-local
+//! take of the mark; at its `performKeyEquivalent:` entry and per
+//! main-menu search, a take and a pointer compare. No allocation. About
+//! 1 us headless (2026-12-01, `target/f564/DESIGN.md`). A walk (about
+//! 90 us headless, with the Services and Window menus AppKit fills) runs
+//! after a search, only when the menu changed or the app became active.
 
 use super::menu::ItemTag;
 
@@ -204,6 +267,34 @@ pub const fn fold(unit: u16) -> u16 {
 /// The table's key for `unit` under `mods`.
 const fn chord_key(unit: u16, mods: ChordMods) -> u32 {
     (fold(unit) as u32) << 3 | mods.0 as u32
+}
+
+/// Whether the main menu may skip its search of a key-down carrying `unit`.
+///
+/// The view passed the key-down by (module doc, "The contract"), and
+/// `unit` is a key the same on every layout and input source, that no
+/// localized key equivalent, text service or layout residual lands on in
+/// practice. These are the arrows and AppKit's other function keys (F1 to
+/// F35, Home, End, Page Up and Down, Forward Delete), Delete and Backspace,
+/// Return and the keypad's Enter, Tab and Shift-Tab's backtab, and Escape:
+/// all of the table's fixed class (`Class::Fixed`). Space and the other
+/// control characters are left out: Control-Cmd-Space types NUL and Space,
+/// the chord of Emoji & Symbols, an item AppKit puts in the Edit menu
+/// itself and keys from the system's hot keys.
+pub const fn skippable(unit: u16) -> bool {
+    matches!(
+        unit,
+        0x03 | 0x08 | 0x09 | 0x0D | 0x19 | 0x1B | 0x7F | 0xF700..=0xF8FF
+    )
+}
+
+/// Whether both of a key-down's strings are one [`skippable`] unit each.
+///
+/// The strings are `ignoring` (its characters with no modifiers but Shift)
+/// and `typed` (those its modifiers type). A chord passed by on them may be
+/// skipped by the main menu too.
+pub const fn fixed_keys(ignoring: Option<u16>, typed: Option<u16>) -> bool {
+    matches!((ignoring, typed), (Some(ignoring), Some(typed)) if skippable(ignoring) && skippable(typed))
 }
 
 impl ChordTable {
@@ -327,6 +418,16 @@ pub enum Pass {
     Disabled,
 }
 
+/// What the gate says of an offered key-down ([`gate`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gated {
+    /// What the view does with it.
+    pub gate: Gate,
+    /// Both of its strings are fixed keys ([`fixed_keys`]): passed by, the
+    /// view marks it for the main menu to skip ([`pass`]).
+    pub fixed: bool,
+}
+
 /// The gate's answer for `found`: `on` says whether the view would
 /// validate an app item on, given its tag and whether a text field types
 /// its chord.
@@ -344,30 +445,188 @@ pub fn decide(found: Found, on: impl FnOnce(ItemTag, bool) -> bool) -> Gate {
     }
 }
 
+/// The prefilter's mode ([`mode`], module doc's "The dev switch").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Mode {
+    /// No table and no skip: the view searches the menu for every chord it
+    /// offers and nothing is walked (origin/v2's dispatch). Dev builds only.
+    Off = 0,
+    /// The table alone: the view passes an unheld chord by, and AppKit's
+    /// own search after it always runs. Dev builds only.
+    Table = 1,
+    /// The table, and the main menu skips its own search of a fixed key the
+    /// view passed by. Release builds' only mode.
+    Skip = 2,
+    /// As [`Self::Skip`], but the main menu still searches a key-down it
+    /// would skip, and warns when that search took the chord. Dev builds
+    /// only.
+    Shadow = 3,
+}
+
+impl Mode {
+    /// Whether the view asks the table before it searches.
+    pub const fn prefilters(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    /// Whether the view marks a passed fixed key for the main menu.
+    pub const fn marks(self) -> bool {
+        matches!(self, Self::Skip | Self::Shadow)
+    }
+
+    /// The mode a switch value names: `off`, `table`, `skip` or `shadow`.
+    pub fn named(value: &str) -> Option<Self> {
+        [Self::Off, Self::Table, Self::Skip, Self::Shadow]
+            .into_iter()
+            .find(|mode| mode.name() == value)
+    }
+
+    /// The mode's switch value.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Table => "table",
+            Self::Skip => "skip",
+            Self::Shadow => "shadow",
+        }
+    }
+}
+
+/// The dev switch's environment variable: `off`, `table`, `skip` (the
+/// default) or `shadow` ([`Mode`]). Read in dev builds only.
+pub const MODE_VAR: &str = "KUI_DEV_MENU_PREFILTER";
+
+/// The prefilter's mode. Release builds: [`Mode::Skip`], a constant. Dev
+/// builds: [`MODE_VAR`], read once ([`read_switch`]), [`Mode::Skip`] when
+/// unset. One relaxed load once read.
+#[inline]
+pub fn mode() -> Mode {
+    #[cfg(not(any(debug_assertions, feature = "testing")))]
+    {
+        Mode::Skip
+    }
+    #[cfg(any(debug_assertions, feature = "testing"))]
+    {
+        switch::mode()
+    }
+}
+
+/// Whether the view asks the table before it searches ([`Mode::prefilters`]).
+#[inline]
+pub fn prefilter() -> bool {
+    mode().prefilters()
+}
+
+/// Read the dev switch now, unless it was read or set already: the bar
+/// reads it as it is installed, so no key-down pays the read. Release
+/// builds: nothing.
+#[inline]
+pub fn read_switch() {
+    #[cfg(any(debug_assertions, feature = "testing"))]
+    let _ = switch::mode();
+}
+
+/// Set the mode, for tests ([`mode`]).
+#[cfg(feature = "testing")]
+pub fn set_mode(mode: Mode) {
+    switch::set(mode);
+}
+
+/// The dev switch's store: unread, or a [`Mode`] as its `u8`.
+#[cfg(any(debug_assertions, feature = "testing"))]
+mod switch {
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    use super::Mode;
+
+    static MODE: AtomicU8 = AtomicU8::new(UNREAD);
+    const UNREAD: u8 = u8::MAX;
+
+    /// The mode, read on the first call.
+    pub fn mode() -> Mode {
+        match MODE.load(Ordering::Relaxed) {
+            0 => Mode::Off,
+            1 => Mode::Table,
+            3 => Mode::Shadow,
+            UNREAD => {
+                let read = read();
+                match MODE.compare_exchange(
+                    UNREAD,
+                    read as u8,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => read,
+                    Err(_) => mode(),
+                }
+            }
+            _ => Mode::Skip,
+        }
+    }
+
+    /// The switch's value: [`super::MODE_VAR`] in a dev build, `skip` when
+    /// unset or unknown (a warning names the values); `skip` in a release
+    /// build with the testing hooks.
+    fn read() -> Mode {
+        #[cfg(debug_assertions)]
+        {
+            let value = std::env::var(super::MODE_VAR).ok();
+            let mode = value.as_deref().map_or(Some(Mode::Skip), Mode::named);
+            let Some(mode) = mode else {
+                tracing::warn!(
+                    value = value.as_deref().unwrap_or_default(),
+                    "{} takes off, table, skip or shadow: skip",
+                    super::MODE_VAR
+                );
+                return Mode::Skip;
+            };
+            tracing::debug!(
+                mode = mode.name(),
+                "the menu prefilter's switch ({})",
+                super::MODE_VAR
+            );
+            mode
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            Mode::Skip
+        }
+    }
+
+    /// Set the mode, for tests.
+    #[cfg(feature = "testing")]
+    pub fn set(mode: Mode) {
+        MODE.store(mode as u8, Ordering::Relaxed);
+    }
+}
+
 #[cfg(target_os = "macos")]
-pub use mac::{gate, prefilter, walked};
+pub use mac::{clear, clear_stale, gate, main_menu_search, pass, skipped, skips, walked};
 #[cfg(all(target_os = "macos", feature = "testing"))]
-pub use mac::{set_prefilter, state};
+pub use mac::{main_searches, marked, state};
 
 #[cfg(target_os = "macos")]
 mod mac {
     use std::cell::{Cell, OnceCell, RefCell};
     use std::ptr::NonNull;
-    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use block2_06::RcBlock;
     use objc2_06::rc::{Retained, Weak};
     use objc2_06::runtime::{NSObjectProtocol, ProtocolObject, Sel};
-    use objc2_06::{MainThreadMarker, sel};
+    use objc2_06::{ClassType, MainThreadMarker, Message, sel};
     use objc2_app_kit_03::{
-        NSEvent, NSEventModifierFlags, NSMenu, NSMenuDidAddItemNotification,
-        NSMenuDidChangeItemNotification, NSMenuItem,
+        NSApplicationDidBecomeActiveNotification, NSEvent, NSEventModifierFlags, NSMenu,
+        NSMenuDidAddItemNotification, NSMenuDidChangeItemNotification, NSMenuItem,
     };
     use objc2_foundation_03::{
         NSNotification, NSNotificationCenter, NSNumber, NSString, ns_string,
     };
 
-    use super::{ChordMods, ChordTable, Gate, Holder, ItemTag, decide};
+    use super::{
+        ChordMods, ChordTable, Gate, Gated, Holder, ItemTag, Mode, decide, fixed_keys, mode,
+    };
     use crate::window::menu_actions::types_in_text;
 
     /// The table, for the menu it walked.
@@ -377,12 +636,22 @@ mod mac {
         /// The main menu the table walked, held weakly: one dropped since
         /// loads as none, so a later menu at its address is walked again.
         walked: RefCell<Option<Weak<NSMenu>>>,
-        /// A change could not be merged: walk again after the next search.
+        /// A change could not be merged, or the app became active: walk
+        /// again after the next search.
         dirty: Cell<bool>,
         /// A walk is running: a change meanwhile marks the table dirty.
         walking: Cell<bool>,
-        /// The menus' observers, for the process's life.
-        observers: OnceCell<[Retained<ProtocolObject<dyn NSObjectProtocol>>; 2]>,
+        /// The menus' and the application's observers, for the process's
+        /// life.
+        observers: OnceCell<[Retained<ProtocolObject<dyn NSObjectProtocol>>; 3]>,
+        /// The key-down the view in the key window last passed by on fixed
+        /// keys ([`pass`]), held until the main menu's search of it takes
+        /// it ([`skips`]) or the view's next entry drops it ([`clear`]):
+        /// retained, so no later key-down can reuse its address.
+        mark: Cell<Option<Retained<NSEvent>>>,
+        /// The main menu's searches skipped so far, for the whole-dispatch
+        /// line ([`skipped`]).
+        skips: Cell<u32>,
     }
 
     thread_local! {
@@ -394,53 +663,30 @@ mod mac {
                 dirty: Cell::new(false),
                 walking: Cell::new(false),
                 observers: OnceCell::new(),
+                mark: Cell::new(None),
+                skips: Cell::new(0),
             }
         };
+    }
+
+    #[cfg(feature = "testing")]
+    thread_local! {
+        /// The main menu's own searches so far ([`main_searches`]).
+        static MAIN_SEARCHES: Cell<u32> = const { Cell::new(0) };
     }
 
     /// A menu changed off the main thread (AppKit forbids it, but it is
     /// not the table's to trust): walk again.
     static CHANGED_OFF_MAIN: AtomicBool = AtomicBool::new(false);
 
-    /// The prefilter's switch ([`prefilter`]): not read yet, on, or off.
-    static PREFILTER: AtomicU8 = AtomicU8::new(UNREAD);
-    const UNREAD: u8 = 0;
-    const ON: u8 = 1;
-    const OFF: u8 = 2;
-
-    /// Whether the view asks the table before it searches the menu.
-    ///
-    /// On unless `KUI_MENU_PREFILTER=off` is set as the process starts
-    /// (read at the first Command key-down), so one build reads a chord's
-    /// whole dispatch with the prefilter and without it (F-564's window
-    /// A/B). Off, the view searches the menu for every chord it offers, as before
-    /// F-564, and nothing is walked. One relaxed load once read.
-    pub fn prefilter() -> bool {
-        match PREFILTER.load(Ordering::Relaxed) {
-            ON => true,
-            OFF => false,
-            _ => {
-                let on = std::env::var_os("KUI_MENU_PREFILTER").is_none_or(|value| value != "off");
-                PREFILTER.store(if on { ON } else { OFF }, Ordering::Relaxed);
-                tracing::debug!(on, "the menu prefilter's switch (KUI_MENU_PREFILTER)");
-                on
-            }
-        }
-    }
-
-    /// Turn the prefilter on or off, for tests ([`prefilter`]).
-    #[cfg(feature = "testing")]
-    pub fn set_prefilter(on: bool) {
-        PREFILTER.store(if on { ON } else { OFF }, Ordering::Relaxed);
-    }
-
     /// What the view does with `event`, a key-down with Command it offers
-    /// to `menu`, the main menu ([`Gate`]).
+    /// to `menu`, the main menu ([`Gate`]), and whether both its strings
+    /// are fixed keys ([`Gated::fixed`]).
     ///
     /// The chord is looked up by both its strings
     /// ([`ChordTable::find_typed`]). `on` validates an app item as the view
     /// would.
-    pub fn gate(menu: &NSMenu, event: &NSEvent, on: impl FnOnce(ItemTag, bool) -> bool) -> Gate {
+    pub fn gate(menu: &NSMenu, event: &NSEvent, on: impl FnOnce(ItemTag, bool) -> bool) -> Gated {
         let flags = event.modifierFlags();
         let mods = ChordMods::new(
             flags.contains(NSEventModifierFlags::Command),
@@ -471,10 +717,148 @@ mod mac {
                     .map(|table| table.find_typed(ignoring, typed, mods))
             })
         });
-        match found {
-            Some(Ok(found)) => decide(found, on),
-            _ => Gate::Prime,
+        Gated {
+            gate: match found {
+                Some(Ok(found)) => decide(found, on),
+                _ => Gate::Prime,
+            },
+            fixed: fixed_keys(ignoring, typed),
         }
+    }
+
+    /// Mark `event`, so the main menu skips its search of it ([`skips`]).
+    ///
+    /// The view calls it for a key-down it passed by in the key window with
+    /// no search ([`Gate::Pass`]) whose two strings are fixed keys
+    /// ([`Gated::fixed`]). Only in a mode that marks ([`Mode::marks`]). One
+    /// retain (and the release of an earlier mark), no allocation.
+    pub fn pass(event: &NSEvent) {
+        if mode().marks() {
+            let _ = LIVE.try_with(|live| live.mark.set(Some(event.retain())));
+        }
+    }
+
+    /// Whether `event` is the key-down the view last marked ([`pass`]).
+    ///
+    /// Compared by pointer: the main menu then skips its search of it. The
+    /// mark is taken on a match, so it answers once. A thread-local take, a
+    /// pointer compare and, on a match, a release.
+    pub fn skips(event: &NSEvent) -> bool {
+        LIVE.try_with(|live| {
+            let mark = live.mark.take();
+            let skips = mark
+                .as_deref()
+                .is_some_and(|marked| std::ptr::eq(marked, event));
+            if !skips {
+                live.mark.set(mark);
+            }
+            skips
+        })
+        .unwrap_or(false)
+    }
+
+    /// Drop the mark, if any.
+    ///
+    /// The view's `keyDown:` calls it as it is entered: the main menu has
+    /// had its turn, so a mark no main-menu search took (the main menu was
+    /// not asked) answers no later key-down and holds no event past its
+    /// own dispatch. A thread-local take; a release when a mark was left.
+    pub fn clear() {
+        let _ = LIVE.try_with(|live| drop(live.mark.take()));
+    }
+
+    /// Drop the mark unless it is `event`'s: a mark an earlier key-down
+    /// left.
+    ///
+    /// The view's `performKeyEquivalent:` calls it as it is entered, so a
+    /// mark another responder's taking left behind answers no later
+    /// key-down. The same key-down entering another window's view (AppKit
+    /// offers a key equivalent to its other windows after the key window)
+    /// keeps its mark: that view does not offer it, and the main menu
+    /// still skips it. A thread-local take, a pointer compare and, unless
+    /// it matches, a release.
+    pub fn clear_stale(event: &NSEvent) {
+        let _ = LIVE.try_with(|live| {
+            let mark = live.mark.take();
+            if mark
+                .as_deref()
+                .is_some_and(|marked| std::ptr::eq(marked, event))
+            {
+                live.mark.set(mark);
+            }
+        });
+    }
+
+    /// The main menu's `performKeyEquivalent:` (`KuiMainMenu`'s, in
+    /// [`crate::app::menu`]).
+    ///
+    /// `search` is `NSMenu`'s own, run unless the key-down is the one the
+    /// view passed by and marked ([`skips`]); then the answer is no, with
+    /// no search. In shadow mode ([`Mode::Shadow`], dev builds) the search
+    /// runs anyway, and a search that took a key-down it would have skipped
+    /// logs a warning: a chord the skip would have lost. In a release build
+    /// the mode is a constant and the shadow's branch is compiled out.
+    pub fn main_menu_search(event: &NSEvent, search: impl FnOnce() -> bool) -> bool {
+        let skip = skips(event);
+        if mode() == Mode::Shadow {
+            let taken = counted(search);
+            if skip && taken {
+                shadow_hit(event);
+            }
+            return taken;
+        }
+        if skip {
+            let _ = LIVE.try_with(|live| live.skips.set(live.skips.get().wrapping_add(1)));
+            return false;
+        }
+        counted(search)
+    }
+
+    /// Run the main menu's own search, counted for tests.
+    fn counted(search: impl FnOnce() -> bool) -> bool {
+        #[cfg(feature = "testing")]
+        MAIN_SEARCHES.with(|count| count.set(count.get().wrapping_add(1)));
+        search()
+    }
+
+    /// Warn, in shadow mode, that the main menu's search took `event`, a
+    /// key-down the skip would have lost.
+    #[cold]
+    fn shadow_hit(event: &NSEvent) {
+        let text = |chars: Option<Retained<NSString>>| {
+            chars.map(|chars| chars.to_string()).unwrap_or_default()
+        };
+        tracing::warn!(
+            chars = text(event.charactersIgnoringModifiers()).as_str(),
+            typed = text(event.characters()).as_str(),
+            flags = event.modifierFlags().0,
+            repeat = event.isARepeat(),
+            "menu prefilter shadow: the main menu took a chord the skip would have lost"
+        );
+    }
+
+    /// The main menu's searches skipped so far on this thread, for the
+    /// view's whole-dispatch debug line.
+    pub fn skipped() -> u32 {
+        LIVE.try_with(|live| live.skips.get()).unwrap_or(0)
+    }
+
+    /// Whether a mark is held ([`pass`]), for tests.
+    #[cfg(feature = "testing")]
+    pub fn marked() -> bool {
+        LIVE.with(|live| {
+            let mark = live.mark.take();
+            let marked = mark.is_some();
+            live.mark.set(mark);
+            marked
+        })
+    }
+
+    /// The main menu's own searches so far on this thread, the view's
+    /// through it included ([`main_menu_search`]), for tests.
+    #[cfg(feature = "testing")]
+    pub fn main_searches() -> u32 {
+        MAIN_SEARCHES.with(Cell::get)
     }
 
     /// Walk `menu`, the main menu, after a search ([`Gate::Prime`]).
@@ -519,9 +903,10 @@ mod mac {
     /// The deepest menu walked; a deeper one opens the table.
     const DEPTH: u8 = 16;
 
-    /// Hold every item of `menu` and of its submenus in `table`.
+    /// Hold every item of `menu` and of its submenus in `table`; `depth`:
+    /// 0 for the main menu.
     fn walk(menu: &NSMenu, table: &mut ChordTable, depth: u8) {
-        if depth > DEPTH || answers(menu) {
+        if depth > DEPTH || fills_itself(menu, depth) {
             table.open();
             return;
         }
@@ -532,19 +917,53 @@ mod mac {
         }
     }
 
-    /// Whether `menu`'s delegate answers for its items in a search.
-    fn answers(menu: &NSMenu) -> bool {
+    /// Whether `menu`, `depth` menus below the main menu, fills itself
+    /// inside a search, so its items as walked may not be all the search
+    /// sees (module doc): its delegate answers for its items, or its class
+    /// overrides one of `NSMenu`'s methods a search reads or fills its items
+    /// by, or, below the main menu, the search itself (the main menu's own
+    /// class overrides it to skip, [`main_menu_search`]). With debug events
+    /// on, one line names the menu's class and whether its delegate
+    /// answers.
+    fn fills_itself(menu: &NSMenu, depth: u8) -> bool {
         // The delegate methods that answer for a menu's items in a search.
         let answering: [Sel; 3] = [
             sel!(menuHasKeyEquivalent:forEvent:target:action:),
             sel!(numberOfItemsInMenu:),
             sel!(menuNeedsUpdate:),
         ];
-        menu.delegate().is_some_and(|delegate| {
+        let delegate = menu.delegate().is_some_and(|delegate| {
             answering
                 .into_iter()
                 .any(|sel| delegate.respondsToSelector(sel))
-        })
+        });
+        let class = menu.class();
+        let base = NSMenu::class();
+        let imp = |class: &objc2_06::runtime::AnyClass, sel: Sel| {
+            class
+                .instance_method(sel)
+                .map(|method| method.implementation() as *const ())
+        };
+        let overrides = |sel: Sel| imp(class, sel) != imp(base, sel);
+        let filling = !std::ptr::eq(class, base)
+            && ([
+                sel!(update),
+                sel!(numberOfItems),
+                sel!(itemArray),
+                sel!(itemAtIndex:),
+            ]
+            .into_iter()
+            .any(overrides)
+                || (depth > 0 && overrides(sel!(performKeyEquivalent:))));
+        if (delegate || filling) && tracing::enabled!(tracing::Level::DEBUG) {
+            tracing::debug!(
+                class = class.name().to_str().unwrap_or("?"),
+                delegate,
+                depth,
+                "a menu that fills itself in a search opens the menu prefilter's table"
+            );
+        }
+        delegate || filling
     }
 
     /// Hold `item`'s chord and its submenu's in `table`.
@@ -584,33 +1003,45 @@ mod mac {
         }
     }
 
-    /// Observe every menu's added and changed items, once.
+    /// Observe every menu's added and changed items, and the
+    /// application's activation, once.
     fn observe(live: &Live) {
         live.observers.get_or_init(|| {
-            let block = RcBlock::new(|note: NonNull<NSNotification>| {
+            let changes = RcBlock::new(|note: NonNull<NSNotification>| {
                 // SAFETY: the center passes a live notification for the
                 // block's call.
                 changed(unsafe { note.as_ref() });
             });
+            let active = RcBlock::new(|_: NonNull<NSNotification>| became_active());
             let center = NSNotificationCenter::defaultCenter();
             // SAFETY: AppKit's immutable notification names; with no queue
-            // the block runs where the menu posts, and captures nothing; the
-            // center copies it.
+            // each block runs where its notification posts, and captures
+            // nothing; the center copies it.
             unsafe {
                 [
-                    NSMenuDidAddItemNotification,
-                    NSMenuDidChangeItemNotification,
+                    (NSMenuDidAddItemNotification, &changes),
+                    (NSMenuDidChangeItemNotification, &changes),
+                    (NSApplicationDidBecomeActiveNotification, &active),
                 ]
-                .map(|name| {
-                    center.addObserverForName_object_queue_usingBlock(
-                        Some(name),
-                        None,
-                        None,
-                        &block,
-                    )
+                .map(|(name, block)| {
+                    center.addObserverForName_object_queue_usingBlock(Some(name), None, None, block)
                 })
             }
         });
+    }
+
+    /// The application became active: a Services shortcut or an App
+    /// Shortcut may have changed in the app the user left (System
+    /// Settings), so the next offered chord primes (a search, which
+    /// refreshes Services, then a walk). Off the main thread, as a change
+    /// there.
+    fn became_active() {
+        if MainThreadMarker::new().is_none() {
+            CHANGED_OFF_MAIN.store(true, Ordering::Relaxed);
+            return;
+        }
+        let _ = LIVE.try_with(|live| live.dirty.set(true));
+        tracing::debug!("the app became active: the menu prefilter walks the main menu again");
     }
 
     /// A menu added or changed the item its notification `note` names:
@@ -677,7 +1108,10 @@ mod mac {
 mod tests {
     use kui_types::CommandId;
 
-    use super::{ChordMods, ChordTable, Found, Gate, Holder, Pass, decide, fold};
+    use super::{
+        ChordMods, ChordTable, Class, Found, Gate, Holder, Mode, Pass, class, decide, fixed_keys,
+        fold, skippable,
+    };
     use crate::app::menu::ItemTag;
 
     const CMD: ChordMods = ChordMods::new(true, false, false);
@@ -917,5 +1351,69 @@ mod tests {
             Gate::Search
         );
         assert_eq!(decide(held, |_, _| false), Gate::Pass(Pass::Disabled));
+    }
+
+    /// The keys the main menu may skip are fixed keys (the same on every
+    /// layout), and only the ones the contract names: the arrows and the
+    /// other function keys, Delete, Backspace, Return, the keypad's Enter,
+    /// Tab, backtab and Escape. No letter, digit, symbol, Space, NUL or
+    /// other control character, and nothing outside ASCII.
+    #[test]
+    fn only_fixed_keys_are_skippable() {
+        for unit in 0..=u16::MAX {
+            if skippable(unit) {
+                assert_eq!(class(unit), Class::Fixed, "{unit:#06x}");
+            }
+        }
+        for unit in [
+            0x03, 0x08, 0x09, 0x0D, 0x19, 0x1B, 0x7F, 0xF700, 0xF702, 0xF703,
+        ] {
+            assert!(skippable(unit), "{unit:#06x}");
+        }
+        for unit in [0xF704, 0xF728, 0xF729, 0xF72B, 0xF72C, 0xF72D, 0xF8FF] {
+            assert!(skippable(unit), "a function key {unit:#06x}");
+        }
+        for c in [
+            'a', 'j', 'Z', '7', ',', '`', ' ', '\0', '\u{0A}', '\u{1C}', 'é', '∆',
+        ] {
+            assert!(!skippable(c as u16), "{c:?}");
+        }
+        assert!(!skippable(0xF900), "past AppKit's function keys");
+    }
+
+    /// A key-down is a fixed-key chord only when both its strings are one
+    /// skippable unit: Cmd-Left and Cmd-Delete are; a letter in either
+    /// string (Control's character with a letter ignoring modifiers), an
+    /// empty or long string (a dead key) and Control-Cmd-Space's NUL and
+    /// Space are not.
+    #[test]
+    fn a_fixed_chord_needs_both_strings_fixed() {
+        let left = Some(0xF702);
+        assert!(fixed_keys(left, left), "Cmd-Left");
+        assert!(fixed_keys(Some(0x7F), Some(0x7F)), "Cmd-Delete");
+        assert!(fixed_keys(Some(0xF728), Some(0xF728)), "Cmd-Forward Delete");
+        assert!(!fixed_keys(Some('h' as u16), Some(0x08)), "Control-Cmd-H");
+        assert!(!fixed_keys(Some('[' as u16), Some(0x1B)), "Control-Cmd-[");
+        assert!(!fixed_keys(None, left), "a dead key's empty string");
+        assert!(!fixed_keys(left, None), "a long string");
+        assert!(!fixed_keys(Some(0x20), Some(0x00)), "Control-Cmd-Space");
+        assert!(!fixed_keys(Some('j' as u16), Some('j' as u16)), "Cmd-J");
+    }
+
+    /// The dev switch's values name the four modes, and only they; the
+    /// table is asked in every mode but off, and the view marks only for a
+    /// mode that skips or shadows.
+    #[test]
+    fn the_switch_names_four_modes() {
+        for mode in [Mode::Off, Mode::Table, Mode::Skip, Mode::Shadow] {
+            assert_eq!(Mode::named(mode.name()), Some(mode));
+        }
+        for value in ["", "on", "OFF", "0", "Skip", "shadow "] {
+            assert_eq!(Mode::named(value), None, "{value:?}");
+        }
+        assert!(!Mode::Off.prefilters() && !Mode::Off.marks());
+        assert!(Mode::Table.prefilters() && !Mode::Table.marks());
+        assert!(Mode::Skip.prefilters() && Mode::Skip.marks());
+        assert!(Mode::Shadow.prefilters() && Mode::Shadow.marks());
     }
 }

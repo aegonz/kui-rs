@@ -45,8 +45,16 @@
 //! **Window tabbing** is off for the process: AppKit adds no tab items and
 //! merges no windows into tabs.
 //!
+//! **The main menu's own search** (F-564). The bar's root is a `NSMenu`
+//! subclass whose `performKeyEquivalent:` answers no, with no search, for
+//! the one key-down the key window's text view has just passed by on fixed
+//! keys (Cmd-Left in a field and its repeats: no live item holds the
+//! chord), and searches as `NSMenu` does for every other
+//! ([`crate::app::menu_chords`], "The contract").
+//!
 //! **Cost.** Building it allocates (about 30 items and their strings), once
-//! at start; dropping it releases them. Nothing per frame.
+//! at start; dropping it releases them. Nothing per frame. Per search of
+//! the main menu, a thread-local take and a pointer compare.
 
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -329,11 +337,44 @@ mod mac {
     use kui_types::{CommandIndex, Item, Menu, Modifiers, Shortcut};
     use objc2_06::rc::Retained;
     use objc2_06::runtime::{AnyObject, Sel};
-    use objc2_06::{MainThreadMarker, sel};
-    use objc2_app_kit_03::{NSApplication, NSEventModifierFlags, NSMenu, NSMenuItem, NSWindow};
-    use objc2_foundation_03::{NSBundle, NSProcessInfo, NSString};
+    use objc2_06::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+    use objc2_app_kit_03::{
+        NSApplication, NSEvent, NSEventModifierFlags, NSMenu, NSMenuItem, NSWindow,
+    };
+    use objc2_foundation_03::{NSBundle, NSObject, NSProcessInfo, NSString};
 
     use super::{ItemTag, QuitRequests, key_equivalent, shown_title};
+    use crate::app::menu_chords;
+
+    define_class!(
+        /// The main menu (F-564): an `NSMenu` whose key-equivalent search
+        /// answers no, with no search, for the one key-down the key
+        /// window's text view has just passed by on fixed keys (no live
+        /// item holds it, so AppKit's search would decline it too); every
+        /// other key-down, the view's own offer among them, goes to
+        /// `NSMenu`'s search ([`menu_chords::main_menu_search`]). AppKit
+        /// asks the main menu after the key window, before the symbolic
+        /// hot keys, so those still run.
+        //
+        // SAFETY:
+        // - `NSMenu` may be subclassed, and nothing here needs `Drop`.
+        // - `performKeyEquivalent:` keeps `NSMenu`'s signature (an event
+        //   in, a `BOOL` out) and calls `NSMenu`'s own with the same event.
+        #[unsafe(super(NSMenu, NSObject))]
+        #[thread_kind = MainThreadOnly]
+        #[name = "KuiMainMenu"]
+        struct KuiMainMenu;
+
+        impl KuiMainMenu {
+            #[unsafe(method(performKeyEquivalent:))]
+            fn perform_key_equivalent(&self, event: &NSEvent) -> bool {
+                menu_chords::main_menu_search(event, || {
+                    // SAFETY: NSMenu's method, with its signature.
+                    unsafe { msg_send![super(self), performKeyEquivalent: event] }
+                })
+            }
+        }
+    );
 
     /// AppKit's mask for `modifiers`: the primary modifier is Command, Alt
     /// is Option and Meta is Control.
@@ -368,7 +409,13 @@ mod mac {
             let (target, action) = quit.quit_item();
             let app = NSApplication::sharedApplication(mtm);
             let name = app_name();
-            let main = NSMenu::new(mtm);
+            // The dev builds' prefilter switch, read here rather than at the
+            // first key-down (`menu_chords::mode`).
+            menu_chords::read_switch();
+            // SAFETY: NSMenu's initializer (an empty title) on a fresh
+            // allocation of the subclass, which adds no ivars.
+            let main: Retained<KuiMainMenu> = unsafe { msg_send![KuiMainMenu::alloc(mtm), init] };
+            let main = Retained::into_super(main);
             let (mut quit, mut services) = (None, None);
             for menu in bar {
                 let (title, submenu) = match *menu {
