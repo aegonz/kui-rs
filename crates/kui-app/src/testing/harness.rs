@@ -14,6 +14,7 @@ use kui_frame::link_thread::LinkControl;
 use kui_frame::{Clock, LinkSink, LinkTick, ManualClock, SlotOutcome};
 use kui_host::app::headless::HeadlessLoop;
 use kui_host::app::host_calls::{HostCallCell, HostCalls};
+use kui_host::app::menu::CommandWords;
 use kui_host::app::wake::{WakeReason, WakeSlot};
 use kui_host::app::window_loop::{Iteration, Present, WindowLoop, WindowLoopParts};
 use kui_host::event::{
@@ -805,6 +806,15 @@ impl Harness {
     /// ([`Self::with_attached`]).
     pub fn take_host_calls(&self) -> HostCalls {
         self.host_calls.take()
+    }
+
+    /// The window's menu words as the host's menu reads them: the app's
+    /// items it enables and checks, published at the end of each step
+    /// that changed them ([`kui_core::phase::Lease::set_command_enabled`]).
+    /// The defaults when a test attached its own cell
+    /// ([`Self::with_attached`]).
+    pub fn menu_words(&self) -> &CommandWords {
+        self.host_calls.commands()
     }
 
     /// Resize the window to `(width_px, height_px)` device pixels at the

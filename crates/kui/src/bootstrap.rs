@@ -13,11 +13,11 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use kui_app::{
-    DEFAULT_MENU_BAR, RendererCapacity, RunError, SetupCx, SystemColorScheme, WindowOptions,
+    ProcessActivity, RendererCapacity, RunError, SetupCx, SystemColorScheme, WindowOptions,
 };
 use kui_core::phase::Config;
 use kui_text::{FontLibrary, FontLibraryBuilder, StyleId, SystemFonts, TextStyle};
-use kui_types::Size;
+use kui_types::{CheckedBar, Size};
 use kui_widgets::{AppRoot, ChromeBlock, Component, SchemeId, Theme, Themes, Token};
 
 /// The palette slot an [`App`]'s background follows by default (`F-350`).
@@ -71,12 +71,14 @@ pub struct App {
     styles: Vec<TextStyle>,
     config: Config,
     clear_slot: Option<u16>,
+    menu_bar: &'static CheckedBar,
+    process_activity: ProcessActivity,
 }
 
 impl App {
     /// A window on `theme`: its background, clear colour, palette and
-    /// text. Its title, size, size limits and resizability start as
-    /// [`WindowOptions::default`]'s.
+    /// text. Its title, size, size limits, resizability, menu bar and
+    /// process activity start as [`WindowOptions::default`]'s.
     pub fn new(theme: Theme) -> Self {
         let WindowOptions {
             title,
@@ -85,9 +87,12 @@ impl App {
             max_size,
             resizable,
             config,
+            process_activity,
             ..
         } = WindowOptions::default();
         Self {
+            menu_bar: config.menu_bar,
+            process_activity,
             theme,
             title,
             size,
@@ -157,6 +162,7 @@ impl App {
 
     /// The phases' settings (the node and row capacities among them). The
     /// window's text is the theme's and the app's styles, whatever text
+    /// `config` holds, and its menu bar [`Self::menu_bar`]'s, whatever bar
     /// `config` holds.
     pub fn config(mut self, config: Config) -> Self {
         self.config = config;
@@ -170,6 +176,31 @@ impl App {
     /// on) for its life, whatever scheme it holds.
     pub const fn clear_slot(mut self, slot: Option<u16>) -> Self {
         self.clear_slot = slot;
+        self
+    }
+
+    /// The app's menu bar, the process's, in place of the standard one
+    /// ([`CheckedBar::STANDARD`]: the app menu, Edit and Window). A bar is
+    /// checked when it is made: [`kui_types::assert_bar`] in a `const`
+    /// fails the build on one that breaks a rule. An app's item sends its
+    /// [`Command::App`](kui_types::Command::App) down the key window's key
+    /// route. Its gated items start enabled and its checkable items
+    /// unchecked; a window sets them with
+    /// [`Lease::set_command_enabled`](kui_core::phase::Lease::set_command_enabled)
+    /// and
+    /// [`Lease::set_command_checked`](kui_core::phase::Lease::set_command_checked).
+    /// The bits are per window: the menu shows the key window's.
+    pub const fn menu_bar(mut self, bar: &'static CheckedBar) -> Self {
+        self.menu_bar = bar;
+        self
+    }
+
+    /// Whether the process stays out of App Nap while it runs, and how
+    /// far: [`ProcessActivity::Off`] unless set. The value is the
+    /// process's; the newest write wins. Stored only: the host acts on it
+    /// from MT-26b.
+    pub const fn process_activity(mut self, activity: ProcessActivity) -> Self {
+        self.process_activity = activity;
         self
     }
 
@@ -195,11 +226,14 @@ impl App {
             min_size: self.min_size,
             max_size: self.max_size,
             resizable: self.resizable,
-            config: self.config.clone().with_text(text),
+            config: Config {
+                menu_bar: self.menu_bar,
+                ..self.config.clone().with_text(text)
+            },
             capacity: RendererCapacity::default(),
             background: self.theme.layer_background(),
             clear_slot: self.clear_slot,
-            menu_bar: DEFAULT_MENU_BAR,
+            process_activity: self.process_activity,
         }
     }
 
@@ -311,9 +345,10 @@ fn system_fonts() -> Arc<FontLibrary> {
 mod tests {
     use std::sync::Arc;
 
-    use kui_app::{RendererCapacity, WindowOptions};
+    use kui_app::{ProcessActivity, RendererCapacity, WindowOptions};
+    use kui_core::phase::Config;
     use kui_text::{FontLibraryBuilder, TextStyle};
-    use kui_types::Size;
+    use kui_types::{CheckedBar, CommandId, Item, Menu, Size, assert_bar};
     use kui_widgets::{ChromeBlock, Theme, Token};
 
     use super::{App, DEFAULT_CLEAR_SLOT};
@@ -365,6 +400,31 @@ mod tests {
             (window.min_size, window.max_size),
             "no size limits when the app sets none"
         );
+    }
+
+    /// The app's menu bar and its process activity reach the window's
+    /// options: the bar whatever bar a later `config` holds. The standard
+    /// bar and no activity when the app sets neither.
+    #[test]
+    fn the_menu_bar_and_the_activity_reach_the_options() {
+        const BAR: CheckedBar = assert_bar(&[
+            Menu::app(&[]),
+            Menu::new("Trade", &[Item::new("Buy", CommandId(1)).gated()]),
+            Menu::Edit,
+            Menu::Window,
+        ]);
+        assert_ne!(BAR, CheckedBar::STANDARD, "control: another bar");
+        let options = App::new(THEME)
+            .fonts(no_fonts())
+            .menu_bar(&BAR)
+            .process_activity(ProcessActivity::LatencyCritical)
+            .config(Config::default())
+            .options();
+        assert_eq!(*options.config.menu_bar, BAR, "the app's bar");
+        assert_eq!(options.process_activity, ProcessActivity::LatencyCritical);
+        let defaults = App::new(THEME).fonts(no_fonts()).options();
+        assert_eq!(*defaults.config.menu_bar, CheckedBar::STANDARD);
+        assert_eq!(defaults.process_activity, ProcessActivity::Off);
     }
 
     /// A1: the app's size limits reach the window's options as given (the

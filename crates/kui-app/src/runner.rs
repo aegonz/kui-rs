@@ -43,9 +43,22 @@
 //!   thread sends them on at each turn, waking again after [`OUTBOX_RETRY`]
 //!   until none is left.
 //! - **The menu bar** (macOS). winit's own menu is off: at the first
-//!   resume the main thread builds kui-host's [`MenuBar`] from
-//!   [`WindowOptions::menu_bar`], a bar checked when it was made, and
-//!   keeps it until the run ends.
+//!   resume the main thread builds kui-host's [`MenuBar`] from the
+//!   window's [`Config::menu_bar`], a bar checked when it was made, and
+//!   keeps it until the run ends. The key window's text view answers the
+//!   Edit menu's items and the app's own items: each sends its command
+//!   down the window's key route ([`kui_core::input::Event::Command`]), an
+//!   app's item once per press. An app's item whose chord a field types
+//!   (Command with Delete or an arrow) is greyed while a field has the
+//!   focus and leaves that chord to the field as a key (kui-host's
+//!   `window::text_view` and `tests/menu_view.rs`). Cut and Copy show
+//!   greyed in a password field and in a field with no selection, yet the
+//!   view still takes their typed chords (a password field's beep). The
+//!   window's enabled and checked bits for the app's items
+//!   ([`kui_core::phase::Lease::set_command_enabled`]) reach the view
+//!   through the window's host calls at the end of the UI-thread step that
+//!   wrote them, a covered window's too, and the menu reads them as it
+//!   opens and as it matches a chord.
 //! - **Close and quit.** The close button, the app menu's Quit (⌘Q) and
 //!   the OS's quit request (the Dock's Quit, the app switcher's ⌘Q, a
 //!   logout, a restart or a shutdown: kui-host's [`QuitRequests`]) each
@@ -89,10 +102,11 @@ use kui_frame::link_thread::LinkThread;
 use kui_host::app::clipboard::{ClipboardService, SystemClipboardService};
 use kui_host::app::event_clock::{EventClock, OsInputKind};
 use kui_host::app::host_calls::{
-    HostCallCell, HostCallSink, HostCallTarget, WindowCalls, make_owed_host_calls, read_clipboard,
+    HostCallCell, HostCallSink, HostCallTarget, ProcessActivity, WindowCalls, make_owed_host_calls,
+    read_clipboard,
 };
 use kui_host::app::ime_slot::{ImeWake, ime_slot};
-use kui_host::app::menu::MenuBar;
+use kui_host::app::menu::{CommandWords, MenuBar};
 use kui_host::app::quit::QuitRequests;
 use kui_host::app::translate::InputTranslator;
 use kui_host::app::ui_thread::{UI_THREAD_EXIT_TIMEOUT, UiThread, UiThreadExit, UiThreadHandle};
@@ -115,7 +129,7 @@ use kui_host::window::{
 use kui_render::{
     DeviceOptions, DeviceShared, NoAdapter, RetainedTarget, UploadRoute, WindowConfig,
 };
-use kui_types::{CheckedBar, Color, Command, ImeSnapshot, Size, assert_bar};
+use kui_types::{Color, Command, ImeSnapshot, Size};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalSize};
 use winit::event::{StartCause, WindowEvent};
@@ -151,7 +165,8 @@ pub struct WindowOptions {
     /// Whether the user can resize the window (off by default). A
     /// `CoreWindow`'s retained target follows each resize (F-170).
     pub resizable: bool,
-    /// The phases' settings.
+    /// The phases' settings, the menu bar among them
+    /// ([`Config::menu_bar`]), which is the process's.
     pub config: Config,
     /// The renderer's capacities, raised to hold `config`'s window: a
     /// segment a node, and a row each of its rows and origin rows
@@ -171,29 +186,12 @@ pub struct WindowOptions {
     /// layer's backgrounds to the entry, which must be opaque. A theme's
     /// background is its ambient `Bg` slot, which `kui::App` binds.
     pub clear_slot: Option<u16>,
-    /// The menu bar, the process's: [`DEFAULT_MENU_BAR`] by default. A
-    /// bar is checked when it is made: [`assert_bar`] in a `const` fails
-    /// the build on a bar that breaks a rule, and [`CheckedBar::new`]
-    /// returns the rule. The key window's text view answers the Edit
-    /// menu's items and the app's own items: each sends its command down
-    /// the window's key route ([`kui_core::input::Event::Command`]), an
-    /// app's item once per press. An app's item whose chord a field types
-    /// (Command with Delete or an arrow) is greyed while a field has the
-    /// focus and leaves that chord to the field as a key (kui-host's
-    /// `window::text_view` and `tests/menu_view.rs`).
-    pub menu_bar: CheckedBar,
+    /// Whether the process stays out of App Nap while it runs, and how
+    /// far: [`ProcessActivity::Off`] by default. The value is the
+    /// process's; the newest write wins. Stored only: the host acts on it
+    /// from MT-26b.
+    pub process_activity: ProcessActivity,
 }
-
-/// The menu bar a window opens with by default,
-/// [`kui_types::STANDARD_BAR`]: the app menu, Edit and Window.
-///
-/// The key window's text view answers Edit's items, so Cmd-A, Cmd-C,
-/// Cmd-V, Cmd-X, Cmd-Z and Shift-Cmd-Z send Select All, Copy, Paste, Cut,
-/// Undo and Redo to the window's focus. Cut and Copy show greyed in the
-/// menu in a password field and in a field with no selection, yet the
-/// view still takes their typed chords (a password field's beep), so none
-/// of these chords reaches a field as a key.
-pub const DEFAULT_MENU_BAR: CheckedBar = assert_bar(kui_types::STANDARD_BAR);
 
 impl Default for WindowOptions {
     fn default() -> Self {
@@ -207,7 +205,7 @@ impl Default for WindowOptions {
             capacity: RendererCapacity::default(),
             background: Color::rgb(0, 0, 0),
             clear_slot: None,
-            menu_bar: DEFAULT_MENU_BAR,
+            process_activity: ProcessActivity::Off,
         }
     }
 }
@@ -853,6 +851,10 @@ struct MainText {
 }
 
 impl TextHost for MainText {
+    fn commands(&self) -> &CommandWords {
+        self.calls.commands()
+    }
+
     fn make_calls(&self) -> u32 {
         if let Some(window) = self.window.upgrade() {
             let target = WindowCalls {
@@ -1495,7 +1497,7 @@ impl ApplicationHandler<Notice> for App {
             // An event loop that has exited ignores it.
             let _ = proxy.send_event(Notice::Quit);
         });
-        self.menu = quit.map(|quit| MenuBar::install(&self.options.menu_bar, quit));
+        self.menu = quit.map(|quit| MenuBar::install(self.options.config.menu_bar, quit));
         if self.menu.is_none() && cfg!(target_os = "macos") {
             tracing::warn!(
                 "quit requests not installed (another set is live): no menu bar, and a logout \
@@ -2377,12 +2379,10 @@ mod tests {
     /// a rule is never a `CheckedBar`, so `run` has none to check.
     #[test]
     fn the_options_hold_a_checked_bar() {
-        assert_eq!(WindowOptions::default().menu_bar, DEFAULT_MENU_BAR);
-        assert_eq!(
-            DEFAULT_MENU_BAR.menus(),
-            [Menu::app(&[]), Menu::Edit, Menu::Window]
-        );
-        assert!(CheckedBar::new(&[Menu::Edit]).is_err());
+        let bar = WindowOptions::default().config.menu_bar;
+        assert_eq!(*bar, kui_types::CheckedBar::STANDARD);
+        assert_eq!(bar.menus(), [Menu::app(&[]), Menu::Edit, Menu::Window]);
+        assert!(kui_types::CheckedBar::new(&[Menu::Edit]).is_err());
     }
 
     /// A1: limits that cannot hold fail the run with both limits, before

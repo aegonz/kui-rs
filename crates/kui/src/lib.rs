@@ -11,6 +11,8 @@
 //!   registers or switches them.
 //! - [`body`]: what a widget writer names to write a [`body::Body`], its
 //!   node's mount and its lane contexts, for `use kui::body::*`.
+//! - [`menu`]: what an app names to declare its menu bar
+//!   ([`App::menu_bar`]) and the commands its items send.
 //! - The crates it joins, whole: [`core`] (kui-core: the cells, the node
 //!   table and the phases), [`app`] (kui-app: the window on screen and
 //!   its options), [`types`] (kui-types: geometry and colour), [`records`]
@@ -75,7 +77,7 @@
 //!     _: (Divider, Elevation, FieldState, FieldValue, GridLayout, InlineText, Finish),
 //!     _: (Scroll, ScrollAxes, ScrollState, Spacer, Surface, Text, Toggle, Token, Tracks),
 //!     _: (Button, Label, TextField<Lens<Counter, FieldState>>),
-//!     _: (Remote<u64, String>, Failure<String>),
+//!     _: (Remote<u64, String>, Failure<String>, ProcessActivity),
 //! ) {
 //! }
 //! # #[derive(PartialEq)] struct Bar;
@@ -291,6 +293,9 @@ pub mod prelude {
     // appearance its handlers read (this crate, kui-app).
     pub use crate::bootstrap::{App, Setup};
     pub use kui_app::{AppearanceCx, RunError, SystemAppearance, SystemColorScheme, Viewport};
+    // Whether the process stays out of App Nap (kui-host's, through
+    // kui-app).
+    pub use kui_app::ProcessActivity;
     // The cells an app's state is made of (kui-core).
     pub use kui_core::cells::{ByPtr, Latest, LatestTx, Local, Shared, SharedTx, Words};
     // The window's state, its fields that are not cells, and its updates
@@ -338,6 +343,55 @@ pub mod theme {
     pub use kui_widgets::{
         AccentBlock, ChromeBlock, Feel, FeelId, Look, Palette, PaletteId, Scheme, SchemeId, Theme,
         Themes,
+    };
+}
+
+/// What an app names to declare its menu bar ([`App::menu_bar`]), for
+/// `use kui::menu::*` where it declares it (kui-types).
+///
+/// A bar is the whole bar in order: the app menu, the app's own menus and
+/// the built-in Edit and Window where it puts them. It is checked when it
+/// is made, so [`assert_bar`](menu::assert_bar) in a `const` fails the
+/// build on one that breaks a rule. An item sends
+/// [`Command::App`](menu::Command::App) with its id down the key window's
+/// key route; [`Item::hint`](menu::Item::hint) shows a key the app handles
+/// itself beside the title, with no key equivalent.
+///
+/// There is one [`NamedKey`](menu::NamedKey): a shortcut's and a key
+/// event's ([`body::NamedKey`]) are the same type. Its
+/// [`Modifiers`](menu::Modifiers) are a shortcut's, which a key event's
+/// ([`body::Modifiers`]) are not: a file that globs both modules names one
+/// of them by its path.
+///
+/// ```
+/// use kui::menu::*;
+///
+/// const BUY: CommandId = CommandId(1);
+/// const GRID: CommandId = CommandId(2);
+///
+/// const BAR: CheckedBar = assert_bar(&[
+///     Menu::app(&[]),
+///     Menu::new(
+///         "Trade",
+///         &[
+///             Item::new("Buy", BUY).hint("B").gated(),
+///             Item::new("Show Grid", GRID).key('g', Modifiers::PRIMARY).checkable(),
+///         ],
+///     ),
+///     Menu::Edit,
+///     Menu::Window,
+/// ]);
+///
+/// # #[cfg(feature = "default-theme")]
+/// let _app = kui::App::new(kui::theme_rubber::THEME).menu_bar(&BAR);
+/// let _: kui::body::NamedKey = NamedKey::F13;
+/// let _ = (STANDARD_BAR, RESERVED_CHORDS, check_bar(&[Menu::Edit]));
+/// fn _names(_: (Shortcut, ShortcutKey, MenuError, MenuRule, CommandIndex, Command)) {}
+/// ```
+pub mod menu {
+    pub use kui_types::{
+        CheckedBar, Command, CommandId, CommandIndex, Item, Menu, MenuError, MenuRule, Modifiers,
+        NamedKey, RESERVED_CHORDS, STANDARD_BAR, Shortcut, ShortcutKey, assert_bar, check_bar,
     };
 }
 

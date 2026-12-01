@@ -12,7 +12,7 @@ use kui_records::{
     PropId, QuadRadii, QuadRec, RowIndex, SNAP_PAD_PX, SlotRef, flags,
 };
 use kui_text::{GlyphPlace, StyleId, TextOverflow};
-use kui_types::{Align, Align2};
+use kui_types::{Align, Align2, CheckedBar};
 
 use super::edges::Fwd;
 use super::lane::{self, Lane};
@@ -34,9 +34,13 @@ use crate::paint::{Border, Scratch, Shadow};
 use crate::slots::At;
 use crate::visits::Visits;
 
+use super::commands::CommandBits;
+
 /// The sources written since the last propagation, on the UI thread: a
-/// local's edit pushes its id here ([`Local::edit`]).
-#[derive(Debug, Default)]
+/// local's edit pushes its id here ([`Local::edit`]). It also carries the
+/// window's menu words, so an ingest's apply can enable and check the app's
+/// items ([`Self::set_command_enabled`]).
+#[derive(Debug)]
 pub struct Marks {
     srcs: Vec<u32>,
     /// Where the current run began: a repeat is dropped only within it
@@ -47,15 +51,31 @@ pub struct Marks {
     props_pass: bool,
     /// The frame running now runs the asked pass ([`PropsCx::whole_pass`]).
     passing: bool,
+    /// The window's menu words ([`super::Lease::set_command_enabled`]).
+    pub(super) commands: CommandBits,
+}
+
+impl Default for Marks {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Marks {
+    /// No marks, with the standard bar's words.
     pub(crate) const fn new() -> Self {
+        Self::with_bar(&CheckedBar::STANDARD)
+    }
+
+    /// No marks, with `bar`'s words: every gated item enabled, none
+    /// checked.
+    pub(crate) const fn with_bar(bar: &'static CheckedBar) -> Self {
         Self {
             srcs: Vec::new(),
             run: 0,
             props_pass: false,
             passing: false,
+            commands: CommandBits::new(bar),
         }
     }
 
@@ -2367,6 +2387,8 @@ pub struct PropsCx<'a> {
     /// Set by [`Self::request_paint`]: the Props pass marks the node's Paint
     /// after the call, and the frame's post-Props Paint pass runs it.
     pub(crate) repaint: bool,
+    /// The window's menu words ([`Self::set_command_enabled`]).
+    pub(crate) commands: &'a mut CommandBits,
 }
 
 impl PropsCx<'_> {

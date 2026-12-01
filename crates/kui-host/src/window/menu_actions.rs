@@ -7,8 +7,9 @@
 //! window's first responder, the text view ([`MenuAction`]). The view:
 //! - **validates** an item from what it already holds, with no snapshot
 //!   taken ([`enabled`]): the Edit items by the mode and the field's
-//!   selection, an app's item unless its chord is one a text field types
-//!   while a field has the focus ([`types_in_text`]), and the window's
+//!   selection, an app's item unless the window disabled it or its chord is
+//!   one a text field types while a field has the focus ([`types_in_text`]),
+//!   and the window's
 //!   items by the window's own answer. While it offers a key-down to the
 //!   menu itself, the items it can check again as they run answer yes, so
 //!   the menu takes their chords;
@@ -111,6 +112,9 @@ pub struct ItemState {
     pub text_chord: bool,
     /// The window's own answer, for the window's actions.
     pub window: bool,
+    /// The window has not disabled the app's item: its enabled bit, true
+    /// for an item that is not gated.
+    pub app_enabled: bool,
 }
 
 /// Whether the item that sends `action` is enabled in `state`.
@@ -123,8 +127,9 @@ pub struct ItemState {
 ///   selection the view holds lags the UI thread's (a selection made with
 ///   Shift and an arrow reaches it only as the UI thread publishes), and
 ///   yes in a password field, whose action then beeps.
-/// - An app's item: unless its chord is one a text field types and a field
-///   has the focus, offered or not, so the chord reaches the field.
+/// - An app's item: unless the window disabled it, or its chord is one a
+///   text field types and a field has the focus, offered or not, so the
+///   chord reaches the window as a key (the field's, or a hotkey's).
 /// - The window's actions: by the window's answer; yes while offering, and
 ///   the action asks the window again.
 /// - Nothing while the view is shut.
@@ -140,7 +145,7 @@ pub const fn enabled(action: MenuAction, state: ItemState) -> bool {
             ImeMode::Password => state.offering,
             _ => state.offering || state.selection,
         },
-        MenuAction::App => !(text && state.text_chord),
+        MenuAction::App => state.app_enabled && !(text && state.text_chord),
         MenuAction::Minimize | MenuAction::Close | MenuAction::FullScreen => {
             state.offering || state.window
         }
@@ -286,6 +291,7 @@ mod tests {
             offering: false,
             text_chord: false,
             window: false,
+            app_enabled: true,
         }
     }
 
@@ -387,6 +393,31 @@ mod tests {
         assert!(!enabled(App, chord(Password)));
         for mode in [Disabled, Text, Password] {
             assert!(enabled(App, item(mode)), "the control: {mode:?}");
+        }
+    }
+
+    /// An app's item the window disabled is refused in every mode, offered
+    /// or not, so its typed chord goes on to the window as a key; the bit
+    /// is the app's alone, so no other item reads it.
+    #[test]
+    fn an_apps_disabled_item_is_refused() {
+        for mode in [Disabled, Text, Password] {
+            for offering in [false, true] {
+                let disabled = ItemState {
+                    app_enabled: false,
+                    offering,
+                    ..item(mode)
+                };
+                assert!(!enabled(App, disabled), "{mode:?} {offering}");
+                let enabled_again = ItemState {
+                    app_enabled: true,
+                    ..disabled
+                };
+                assert!(enabled(App, enabled_again), "{mode:?} {offering}");
+                for action in [Undo, Redo, Paste, SelectAll] {
+                    assert!(enabled(action, disabled), "{action:?} {mode:?}");
+                }
+            }
         }
     }
 

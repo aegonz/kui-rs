@@ -14,7 +14,7 @@ publish.workspace = true
 workspace = true
 
 [features]
-default = ["default-theme"]
+default = ["default-theme", "clock"]
 # Soft Rubber default theme bundle, as `kui::theme_rubber`.
 default-theme = ["dep:kui-theme-rubber"]
 # kui-app's headless harness, as `kui::testing`.
@@ -26,6 +26,15 @@ metrics = ["kui-widgets/metrics"]
 # scoped tasks, the async send, the outbox and calls). Off by default: an
 # app without async work builds no tokio.
 tokio = ["dep:kui-tokio"]
+# Reserved, empty until their crates land behind them (kui-core's
+# `tests/dependency_gate.rs` lists none yet): `table` (MT-12) and
+# `actions` (kui-actions, MT-27). Both off by default, as `tokio` is;
+# kui-reference turns them on.
+table = []
+actions = []
+# Reserved, empty until MT-8 puts the clock's crate behind it. On by
+# default.
+clock = []
 
 # Exactly these KUI crates (kui-core's `tests/dependency_gate.rs`).
 [dependencies]

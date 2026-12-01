@@ -3,7 +3,8 @@
 //! occluded rules, the hover re-test after the present, the long press's
 //! one frame, the cursor's host call, winit's wheel through the host's
 //! translator, a menu's commands with the pasteboard's text and the beep,
-//! and the allocation floors of steady move, gesture, typed-key, command
+//! the app's items' enabled and checked words, visible and covered, and
+//! the allocation floors of steady move, gesture, typed-key, command
 //! and copy frames.
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,8 +22,8 @@ use kui_core::layout::Size;
 use kui_core::node::{LaneBits, MountSpec, NodeFlags, NodeKind};
 use kui_core::phase::lane::{self, Paint};
 use kui_core::phase::{
-    Body, Config, CursorCx, EventCx, MeasureCx, PAINT, PLACE, PaintCx, PlaceCx, Rd, StateId,
-    TextInputCx,
+    Body, Config, CursorCx, EventCx, MeasureCx, PAINT, PLACE, PROPS, PaintCx, PlaceCx, PropsCx, Rd,
+    StateId, TextInputCx,
 };
 use kui_core::slots::At;
 use kui_counters::alloc::Counting;
@@ -31,6 +32,7 @@ use kui_frame::{ControlFlow, FrameInfo, FrameKind, LatchPoint, Produce, SlotInde
 use kui_host::app::event_clock::EventClock;
 use kui_host::app::host_calls::HostCallCell;
 use kui_host::app::ime_slot::{ImeSlotTx, ImeWake, ime_slot};
+use kui_host::app::menu::ItemTag;
 use kui_host::app::translate::InputTranslator;
 use kui_host::app::wake::WakeSlot;
 use kui_host::app::window_loop::{FrameContext, UiCore};
@@ -1395,6 +1397,120 @@ fn the_harness_sees_the_beep_and_the_copy() {
     );
     assert!(!calls.beep, "answered");
     assert!(harness.take_host_calls().is_empty(), "taken once");
+}
+
+/// The app's items a window enables and checks (PR 5): Buy is gated,
+/// Show Grid checkable, Live both.
+const BUY: kui_types::CommandId = kui_types::CommandId(1);
+const GRID: kui_types::CommandId = kui_types::CommandId(2);
+const LIVE: kui_types::CommandId = kui_types::CommandId(3);
+
+const TRADE_BAR: kui_types::CheckedBar = kui_types::assert_bar(&[
+    kui_types::Menu::app(&[]),
+    kui_types::Menu::new(
+        "Trade",
+        &[
+            kui_types::Item::new("Buy", BUY).gated(),
+            kui_types::Item::new("Show Grid", GRID).checkable(),
+            kui_types::Item::new("Live", LIVE).gated().checkable(),
+        ],
+    ),
+]);
+
+/// A root whose `Props` writes Buy's and Show Grid's bits from its
+/// fields, as a menu bridge does.
+struct MenuBridge {
+    buy: bool,
+    grid: bool,
+}
+
+impl Body for MenuBridge {
+    fn props(&mut self, _rd: &Rd<'_, lane::Props>, cx: &mut PropsCx<'_>) {
+        cx.set_command_enabled(BUY, self.buy);
+        cx.set_command_checked(GRID, self.grid);
+    }
+}
+
+/// Item `id` as the host's menu reads it: enabled, and its check mark.
+fn menu_item(harness: &Harness, id: kui_types::CommandId) -> (bool, Option<bool>) {
+    harness
+        .menu_words()
+        .item(ItemTag::of(id, TRADE_BAR.index()))
+}
+
+/// The words a window writes reach the host's menu with no further input
+/// (foundation audit A6): a `Props` body's at the end of its frame, an
+/// ingest's apply's at the end of the frame that drains it, and covered,
+/// where no frame runs, an ingest's and a lease's at the end of their
+/// step.
+#[test]
+fn the_menu_words_reach_the_host_visible_and_covered() {
+    let config = Config {
+        menu_bar: &TRADE_BAR,
+        ..Config::default()
+    };
+    let mut harness = Harness::with_config(
+        Env::PANEL,
+        config,
+        MenuBridge {
+            buy: false,
+            grid: true,
+        },
+    );
+    assert_eq!(menu_item(&harness, BUY), (false, None), "Props greyed Buy");
+    assert_eq!(
+        menu_item(&harness, GRID),
+        (true, Some(true)),
+        "and checked Grid"
+    );
+    assert_eq!(
+        menu_item(&harness, LIVE),
+        (true, Some(false)),
+        "as it starts"
+    );
+    let root = harness.root();
+    harness.edit_body::<MenuBridge, _>(root, LaneBits::from_bits(1 << PROPS), |bridge| {
+        bridge.buy = true;
+    });
+    harness.steps(1);
+    assert_eq!(menu_item(&harness, BUY), (true, None), "the next Props");
+    let (inbox, live) =
+        kui_core::inbox::Inbox::new(harness.core().changes(), 8, kui_core::inbox::Never);
+    harness.edit(|lease| {
+        let st = lease.insert_state(|_| 0_u8);
+        lease.own_inbox(inbox, st, |_: &mut u8, marks, on: &mut bool| {
+            marks.set_command_enabled(LIVE, *on);
+            marks.set_command_checked(LIVE, *on);
+        });
+    });
+    harness.steps(1);
+    live.try_push(false).expect("room");
+    harness.steps(1);
+    assert_eq!(
+        menu_item(&harness, LIVE),
+        (false, Some(false)),
+        "a frame's ingest"
+    );
+    live.try_push(true).expect("room");
+    harness.steps(1);
+    assert_eq!(menu_item(&harness, LIVE), (true, Some(true)));
+    harness.send(WindowEvent::Occluded { occluded: true });
+    let covered = harness.now();
+    harness.run_until(covered);
+    let presents = harness.presents();
+    let ingests = harness.core().ingests();
+    live.try_push(false).expect("room");
+    harness.run_until(covered + Duration::from_secs(1));
+    assert_eq!(harness.core().ingests(), ingests + 1, "one covered ingest");
+    assert_eq!(
+        menu_item(&harness, LIVE),
+        (false, Some(false)),
+        "the covered ingest's apply"
+    );
+    harness.edit(|lease| lease.set_command_enabled(BUY, false));
+    harness.run_until(covered + Duration::from_secs(2));
+    assert_eq!(menu_item(&harness, BUY), (false, None), "a covered lease's");
+    assert_eq!(harness.presents(), presents, "no frame while covered");
 }
 
 /// A background change reaches the host once, when the loop takes it

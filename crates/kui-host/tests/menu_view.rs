@@ -39,6 +39,8 @@
 //!   in both;
 //! - a password field greys Cut and Copy, even with a selection, and
 //!   leaves Paste on, which carries the owed calls' number too;
+//! - the window's menu words grey an app's gated item, whose typed chord
+//!   the menu then passes by, and set a checkable item's check mark;
 //! - the window's Minimize and Close are greyed in a view with no window;
 //! - a shut view greys every item it answers and sends nothing.
 
@@ -57,7 +59,7 @@ mod mac {
     use std::cell::{Cell, RefCell};
 
     use kui_host::app::ime_slot::{ImeSlotTx, ime_slot};
-    use kui_host::app::menu::MenuBar;
+    use kui_host::app::menu::{CommandWords, MenuBar};
     use kui_host::app::quit::QuitRequests;
     use kui_host::input::{KeyNotes, KeyTime, TextFrom, TextInputEvent};
     use kui_host::window::text_view::{TextHost, TextView, TextViewRef};
@@ -68,7 +70,10 @@ mod mac {
     use objc2_06::rc::{Retained, autoreleasepool};
     use objc2_06::runtime::AnyObject;
     use objc2_06::{MainThreadMarker, msg_send};
-    use objc2_app_kit_03::{NSApplication, NSEvent, NSMenu, NSView};
+    use objc2_app_kit_03::{
+        NSApplication, NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSMenu, NSMenuItem,
+        NSView,
+    };
     use objc2_core_graphics_03::{CGEvent, CGEventFlags};
 
     const PRIMARY: Modifiers = Modifiers::PRIMARY;
@@ -76,14 +81,18 @@ mod mac {
     const KEEP: CommandId = CommandId(2);
 
     /// An app's bar with Edit: Remove, whose chord a field types, and
-    /// Keep, the control, before Edit.
+    /// Keep, the control, gated and checkable (bit 0 of each word), before
+    /// Edit.
     const BAR: CheckedBar = assert_bar(&[
         Menu::app(&[]),
         Menu::new(
             "Back",
             &[
                 Item::new("Remove", REMOVE).named(NamedKey::Backspace, PRIMARY),
-                Item::new("Keep", KEEP).key('k', PRIMARY),
+                Item::new("Keep", KEEP)
+                    .key('k', PRIMARY)
+                    .gated()
+                    .checkable(),
             ],
         ),
         Menu::Edit,
@@ -104,6 +113,9 @@ mod mac {
         /// The presses the menu took, each by its key-down's time.
         static TOOK: RefCell<Vec<KeyTime>> = const { RefCell::new(Vec::new()) };
     }
+
+    /// The window's menu words, as its UI thread publishes them.
+    static WORDS: CommandWords = CommandWords::new();
 
     /// What the view sent since the last call.
     fn sent() -> Vec<(Command, bool)> {
@@ -183,6 +195,10 @@ mod mac {
         fn read_clipboard(&self) -> Option<String> {
             Some(PASTED.to_owned())
         }
+
+        fn commands(&self) -> &CommandWords {
+            &WORDS
+        }
     }
 
     /// What the host's pasteboard holds.
@@ -252,7 +268,7 @@ mod mac {
             keys: Keys::find(),
         };
         aim(&t.main, &t.view);
-        let checks: [Check; 8] = [
+        let checks: [Check; 9] = [
             (
                 "the_menu_passes_a_greyed_copys_typed_chord_by",
                 the_menu_passes_a_greyed_copys_typed_chord_by,
@@ -280,6 +296,10 @@ mod mac {
             (
                 "the_window_s_items_are_greyed_with_no_window",
                 the_window_s_items_are_greyed_with_no_window,
+            ),
+            (
+                "the_window_s_words_grey_and_check_an_item",
+                the_window_s_words_grey_and_check_an_item,
             ),
             // Last: it shuts the view.
             ("a_shut_view_greys_every_item", a_shut_view_greys_every_item),
@@ -412,6 +432,42 @@ mod mac {
         t.focus(ImeMode::Disabled, false);
         assert!(!t.cmd(t.keys.m), "Minimize greyed");
         assert!(!t.cmd(t.keys.w), "Close greyed");
+    }
+
+    /// The window's words reach AppKit through the view: with Keep's
+    /// enabled bit clear, the menu greys Keep and passes its typed Cmd-K by,
+    /// and with its checked bit set, Keep shows a check mark once the menu
+    /// validates it. Remove, not gated, keeps its answer. The words back as
+    /// they started, Keep sends again and shows no mark.
+    fn the_window_s_words_grey_and_check_an_item(t: &mut Fixture) {
+        let Keys { delete, k, .. } = t.keys;
+        t.focus(ImeMode::Disabled, false);
+        let (back, keep) = keep_item(&t.main);
+        assert_eq!(keep.state(), NSControlStateValueOff, "no mark at first");
+        WORDS.publish(!1, 1);
+        assert!(!t.cmd(k), "Keep greyed: Cmd-K passed by");
+        assert!(t.cmd(delete), "Remove on");
+        assert_eq!(sent(), [(Command::App(REMOVE), false)]);
+        back.update();
+        assert!(!keep.isEnabled(), "greyed as the menu shows it");
+        assert_eq!(keep.state(), NSControlStateValueOn, "checked");
+        WORDS.publish(u64::MAX, 0);
+        assert!(t.cmd(k), "Keep on again");
+        assert_eq!(sent(), [(Command::App(KEEP), false)]);
+        back.update();
+        assert!(keep.isEnabled());
+        assert_eq!(keep.state(), NSControlStateValueOff, "unchecked");
+    }
+
+    /// The bar's Back menu and its Keep item, the second.
+    fn keep_item(main: &NSMenu) -> (Retained<NSMenu>, Retained<NSMenuItem>) {
+        let back = main
+            .itemAtIndex(1)
+            .and_then(|item| item.submenu())
+            .expect("the Back menu");
+        let keep = back.itemAtIndex(1).expect("Back's second item");
+        assert_eq!(keep.title().to_string(), "Keep");
+        (back, keep)
     }
 
     /// A shut view greys every item it answers.

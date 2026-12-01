@@ -25,8 +25,12 @@
 //! items, the window's Minimize and Close, and the Enter Full Screen item
 //! AppKit adds (`toggleFullScreen:`) ([`crate::window::text_view`]); a
 //! key panel's field editor takes Cut,
-//! Copy and Paste. An app's item sends `kuiCommand:` with its [`tag`]. An
-//! item no responder answers, or whose responder refuses it
+//! Copy and Paste. An app's item sends `kuiCommand:` with its tag
+//! ([`ItemTag`]), and shows its hint after its title, "Buy (B)"
+//! ([`shown_title`]). The view greys an item the window disabled and checks
+//! one the window checked, by the words the window publishes for it
+//! ([`CommandWords`]). An item no responder answers, or whose responder
+//! refuses it
 //! (`validateMenuItem:`), is greyed and sends nothing, and the menu does
 //! not take its typed chord, which goes on to the window as a key (as a
 //! window run showed, 2026-11-28). Headless, the menu passes by a key AppKit makes
@@ -44,7 +48,12 @@
 //! **Cost.** Building it allocates (about 30 items and their strings), once
 //! at start; dropping it releases them. Nothing per frame.
 
-use kui_types::{CheckedBar, CommandId, Modifiers, NamedKey, Shortcut, ShortcutKey};
+use std::borrow::Cow;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use kui_types::{
+    CheckedBar, CommandId, CommandIndex, Item, Modifiers, NamedKey, Shortcut, ShortcutKey,
+};
 
 use super::quit::QuitRequests;
 
@@ -83,23 +92,146 @@ impl MenuBar {
     pub fn install(bar: &CheckedBar, quit: QuitRequests) -> Self {
         Self {
             #[cfg(target_os = "macos")]
-            _menus: mac::Built::new(bar.menus(), &quit),
+            _menus: mac::Built::new(bar.menus(), bar.index(), &quit),
             quit,
         }
     }
 }
 
-/// The tag an app's item `id` carries: `id` plus one, since an item's tag
-/// defaults to 0.
-pub const fn tag(id: CommandId) -> isize {
-    id.0 as isize + 1
+/// An app's item as its native item's tag names it: the command it sends,
+/// and its places among the bar's gated and checkable items, the bits the
+/// window keeps for it ([`CommandWords`]). The bar puts them in the tag
+/// as it builds the item, so the view reads an item's bits with no lookup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ItemTag {
+    /// The command the item sends.
+    pub id: CommandId,
+    /// Its bit among the gated items; `None` when it is not gated.
+    pub gated: Option<u32>,
+    /// Its bit among the checkable items; `None` when it is not checkable.
+    pub checkable: Option<u32>,
 }
 
-/// The app's item a [`tag`] names, if it names one.
-pub const fn command(tag: isize) -> Option<CommandId> {
-    match tag {
-        1..=0x1_0000 => Some(CommandId((tag - 1) as u16)),
-        _ => None,
+/// Bits 0 to 16 of a tag: the id plus one, since an item's tag defaults to
+/// 0. Bits 17 to 23, then 24 to 30: the gated and the checkable place, each
+/// plus one (0: none), at most [`CommandIndex::MAX`].
+const ID_BITS: u32 = 17;
+const PLACE_BITS: u32 = 7;
+const PLACE_MASK: isize = (1 << PLACE_BITS) - 1;
+
+impl ItemTag {
+    /// `id`'s, placed by the bar's `index`.
+    pub const fn of(id: CommandId, index: &CommandIndex) -> Self {
+        Self {
+            id,
+            gated: index.gated_bit(id),
+            checkable: index.checkable_bit(id),
+        }
+    }
+
+    /// The tag the native item carries.
+    pub const fn tag(self) -> isize {
+        const fn place(bit: Option<u32>) -> isize {
+            match bit {
+                Some(bit) => bit as isize + 1,
+                None => 0,
+            }
+        }
+        (self.id.0 as isize + 1)
+            | place(self.gated) << ID_BITS
+            | place(self.checkable) << (ID_BITS + PLACE_BITS)
+    }
+
+    /// The app's item `tag` names, if it names one.
+    pub const fn from_tag(tag: isize) -> Option<Self> {
+        const fn place(field: isize) -> Option<Option<u32>> {
+            match field {
+                0 => Some(None),
+                // At most `MAX`, 64: the place fits.
+                1..=64 => Some(Some(field as u32 - 1)),
+                _ => None,
+            }
+        }
+        if tag >> (ID_BITS + 2 * PLACE_BITS) != 0 {
+            return None;
+        }
+        let id = tag & ((1 << ID_BITS) - 1);
+        let (Some(gated), Some(checkable)) = (
+            place(tag >> ID_BITS & PLACE_MASK),
+            place(tag >> (ID_BITS + PLACE_BITS) & PLACE_MASK),
+        ) else {
+            return None;
+        };
+        match id {
+            1..=0x1_0000 => Some(Self {
+                id: CommandId((id - 1) as u16),
+                gated,
+                checkable,
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// The title the bar shows for the app's `item`: its own, then its hint in
+/// parentheses ("Buy (B)", [`Item::hint`]). The hint is never the item's
+/// key equivalent.
+pub fn shown_title(item: &Item) -> Cow<'static, str> {
+    match item.hint_text() {
+        Some(hint) => Cow::Owned(format!("{} ({hint})", item.title())),
+        None => Cow::Borrowed(item.title()),
+    }
+}
+
+/// A window's enabled and checked words for the app's items, which the
+/// window publishes when they change (kui-core's
+/// `Phases::take_command_words`) and its text view reads as AppKit
+/// validates an item: one load of each word the item needs, never a lock
+/// or a wait. Bit `i` of the enabled word is the bar's gated item `i`,
+/// bit `i` of the checked word its checkable item `i` ([`ItemTag`]). A
+/// window has its own (in its [`super::host_calls::HostCallCell`]), and
+/// the menu shows the key window's.
+///
+/// The two words are stored and loaded `Relaxed`: each is the whole of
+/// what it says, and nothing else is published through it, so a load sees
+/// one store's word whole, and a validation that runs after a newer one
+/// sees it no later than the next turn.
+#[derive(Debug)]
+pub struct CommandWords {
+    enabled: AtomicU64,
+    checked: AtomicU64,
+}
+
+impl CommandWords {
+    /// Every gated item enabled, none checked: a window's words before it
+    /// publishes any.
+    pub const fn new() -> Self {
+        Self {
+            enabled: AtomicU64::new(u64::MAX),
+            checked: AtomicU64::new(0),
+        }
+    }
+
+    /// Store the window's words: two stores.
+    pub fn publish(&self, enabled: u64, checked: u64) {
+        self.enabled.store(enabled, Ordering::Relaxed);
+        self.checked.store(checked, Ordering::Relaxed);
+    }
+
+    /// Whether the item `tag` names is enabled (an item that is not gated
+    /// always is), and whether it shows a check mark (`None` when it is not
+    /// checkable): one load of each word it needs.
+    pub fn item(&self, tag: ItemTag) -> (bool, Option<bool>) {
+        let bit = |word: &AtomicU64, bit: u32| word.load(Ordering::Relaxed) >> bit & 1 == 1;
+        let enabled = tag.gated.is_none_or(|place| bit(&self.enabled, place));
+        let checked = tag.checkable.map(|place| bit(&self.checked, place));
+        (enabled, checked)
+    }
+}
+
+impl Default for CommandWords {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -166,14 +298,14 @@ fn key_char(key: ShortcutKey) -> Option<char> {
 
 #[cfg(target_os = "macos")]
 mod mac {
-    use kui_types::{Item, Menu, Modifiers, Shortcut};
+    use kui_types::{CommandIndex, Item, Menu, Modifiers, Shortcut};
     use objc2_06::rc::Retained;
     use objc2_06::runtime::{AnyObject, Sel};
     use objc2_06::{MainThreadMarker, sel};
     use objc2_app_kit_03::{NSApplication, NSEventModifierFlags, NSMenu, NSMenuItem, NSWindow};
     use objc2_foundation_03::{NSBundle, NSProcessInfo, NSString};
 
-    use super::{QuitRequests, key_equivalent, tag};
+    use super::{ItemTag, QuitRequests, key_equivalent, shown_title};
 
     /// AppKit's mask for `modifiers`: the primary modifier is Command, Alt
     /// is Option and Meta is Control.
@@ -203,7 +335,7 @@ mod mac {
     }
 
     impl Built {
-        pub(super) fn new(bar: &[Menu], quit: &QuitRequests) -> Self {
+        pub(super) fn new(bar: &[Menu], index: &CommandIndex, quit: &QuitRequests) -> Self {
             let mtm = quit.main_thread();
             let (target, action) = quit.quit_item();
             let app = NSApplication::sharedApplication(mtm);
@@ -215,7 +347,7 @@ mod mac {
                     // Only the first: `check_bar` allows one, and a second
                     // would find the Services menu in the first.
                     Menu::App(items) if quit.is_none() => {
-                        let built = app_menu(mtm, &app, &name, items, (target, action));
+                        let built = app_menu(mtm, &app, &name, (items, index), (target, action));
                         quit = Some(built.quit);
                         services = Some(built.services);
                         (name.as_str(), built.menu)
@@ -226,7 +358,7 @@ mod mac {
                         app.setWindowsMenu(Some(&submenu));
                         ("Window", submenu)
                     }
-                    Menu::Own { title, items } => (title, own_menu(mtm, title, items)),
+                    Menu::Own { title, items } => (title, own_menu(mtm, title, items, index)),
                     _ => continue,
                 };
                 let opener = NSMenuItem::new(mtm);
@@ -346,15 +478,16 @@ mod mac {
     }
 
     /// Add the app's `items` to `menu`, each sending `kuiCommand:` with its
-    /// tag.
-    fn add_own(mtm: MainThreadMarker, menu: &NSMenu, items: &[Item]) {
+    /// tag, placed by the bar's `index`, under its title and hint.
+    fn add_own(mtm: MainThreadMarker, menu: &NSMenu, items: &[Item], index: &CommandIndex) {
         for own in items {
             let Some(id) = own.id() else {
                 menu.addItem(&NSMenuItem::separatorItem(mtm));
                 continue;
             };
-            let added = item(mtm, own.title(), Some(sel!(kuiCommand:)), own.shortcut());
-            added.setTag(tag(id));
+            let title = shown_title(own);
+            let added = item(mtm, &title, Some(sel!(kuiCommand:)), own.shortcut());
+            added.setTag(ItemTag::of(id, index).tag());
             menu.addItem(&added);
         }
     }
@@ -368,13 +501,14 @@ mod mac {
         services: Retained<NSMenuItem>,
     }
 
-    /// The app menu, with the app's `items` after About, and its Quit item,
-    /// which sends `quit`'s action to its target.
+    /// The app menu, with the app's `items` after About (placed by the
+    /// bar's index), and its Quit item, which sends `quit`'s action to its
+    /// target.
     fn app_menu(
         mtm: MainThreadMarker,
         app: &NSApplication,
         name: &str,
-        items: &[Item],
+        (items, index): (&[Item], &CommandIndex),
         quit: (&AnyObject, Sel),
     ) -> AppMenu {
         let [hide, hide_others, quit_chord] = Menu::APP_CHORDS;
@@ -388,7 +522,7 @@ mod mac {
         ));
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         if !items.is_empty() {
-            add_own(mtm, &menu, items);
+            add_own(mtm, &menu, items, index);
             menu.addItem(&NSMenuItem::separatorItem(mtm));
         }
         // AppKit keeps the Services menu it was first given. A menu that is
@@ -475,29 +609,126 @@ mod mac {
     }
 
     /// One of the app's menus.
-    fn own_menu(mtm: MainThreadMarker, title: &str, items: &[Item]) -> Retained<NSMenu> {
+    fn own_menu(
+        mtm: MainThreadMarker,
+        title: &str,
+        items: &[Item],
+        index: &CommandIndex,
+    ) -> Retained<NSMenu> {
         let menu = titled(mtm, title);
-        add_own(mtm, &menu, items);
+        add_own(mtm, &menu, items, index);
         menu
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use kui_types::{CommandId, Item, Menu, Modifiers, NamedKey, Shortcut, ShortcutKey, check_bar};
+    use kui_types::{
+        CommandId, CommandIndex, Item, Menu, Modifiers, NamedKey, Shortcut, ShortcutKey,
+        assert_bar, check_bar,
+    };
 
-    use super::{command, key_equivalent, tag};
+    use super::{CommandWords, ItemTag, key_equivalent, shown_title};
 
-    /// A tag names its id and back; 0, an item's default, names none.
+    /// A tag names its item and back, its id and its places among the
+    /// bar's gated and checkable items; 0, an item's default, names none,
+    /// nor does a tag with a place past 64 or a bit past the three fields.
     #[test]
     fn a_tag_names_its_item() {
+        const fn items<const N: usize>() -> [Item; N] {
+            let mut items = [Item::SEPARATOR; N];
+            let mut i = 0;
+            while i < N {
+                let item = Item::new("Item", CommandId(i as u16 + 100));
+                items[i] = match i % 3 {
+                    0 => item.gated(),
+                    1 => item.checkable(),
+                    _ => item.gated().checkable(),
+                };
+                i += 1;
+            }
+            items
+        }
+        const ITEMS: [Item; 96] = items();
+        let index = check_bar(&[Menu::app(&[]), Menu::new("Many", &ITEMS)]).expect("a bar");
+        for item in ITEMS {
+            let id = item.id().expect("an item");
+            let tag = ItemTag::of(id, &index);
+            assert_eq!(tag.gated, index.gated_bit(id), "{id:?}");
+            assert_eq!(tag.checkable, index.checkable_bit(id), "{id:?}");
+            assert_eq!(ItemTag::from_tag(tag.tag()), Some(tag), "{id:?}");
+        }
+        let last = ItemTag::of(CommandId(195), &index);
+        assert_eq!(
+            (last.gated, last.checkable),
+            (Some(63), Some(63)),
+            "the 64th"
+        );
+        let none = &CommandIndex::EMPTY;
         for id in [0, 1, 41, u16::MAX] {
-            assert_eq!(command(tag(CommandId(id))), Some(CommandId(id)));
+            let tag = ItemTag::of(CommandId(id), none);
+            assert_eq!((tag.gated, tag.checkable), (None, None));
+            assert_eq!(ItemTag::from_tag(tag.tag()), Some(tag));
         }
-        assert_eq!(tag(CommandId(0)), 1, "tags start at 1");
-        for bad in [0, -1, 0x1_0001, isize::MAX, isize::MIN] {
-            assert_eq!(command(bad), None, "{bad}");
+        assert_eq!(ItemTag::of(CommandId(0), none).tag(), 1, "tags start at 1");
+        let past = |shift: u32| 1 | 65 << shift;
+        for bad in [
+            0,
+            -1,
+            0x1_0001,
+            past(17),
+            past(24),
+            1 << 31,
+            isize::MAX,
+            isize::MIN,
+        ] {
+            assert_eq!(ItemTag::from_tag(bad), None, "{bad:#x}");
         }
+    }
+
+    /// The window's words answer for each item by its places: an item that
+    /// is not gated is always enabled, one that is not checkable shows no
+    /// check mark either way.
+    #[test]
+    fn the_words_answer_by_the_item_s_places() {
+        let words = CommandWords::new();
+        let tag = |gated, checkable| ItemTag {
+            id: CommandId(1),
+            gated,
+            checkable,
+        };
+        assert_eq!(
+            words.item(tag(Some(5), Some(9))),
+            (true, Some(false)),
+            "at first"
+        );
+        words.publish(!(1 << 5), 1 << 9);
+        assert_eq!(words.item(tag(Some(5), Some(9))), (false, Some(true)));
+        assert_eq!(
+            words.item(tag(Some(4), Some(8))),
+            (true, Some(false)),
+            "its neighbours"
+        );
+        assert_eq!(words.item(tag(None, None)), (true, None), "neither");
+        words.publish(0, u64::MAX);
+        assert_eq!(
+            words.item(tag(None, Some(0))),
+            (true, Some(true)),
+            "never gated"
+        );
+    }
+
+    /// A hint follows the title in parentheses; an item with none shows its
+    /// title alone.
+    #[test]
+    fn a_hint_follows_the_title() {
+        let buy = Item::new("Buy", CommandId(1));
+        assert_eq!(shown_title(&buy.hint("B")), "Buy (B)");
+        assert_eq!(shown_title(&buy.hint("⇧B")), "Buy (⇧B)");
+        assert_eq!(shown_title(&buy), "Buy", "the control");
+        const BAR: kui_types::CheckedBar =
+            assert_bar(&[Menu::app(&[Item::new("Buy", CommandId(1)).hint("B")])]);
+        assert_eq!(BAR.menus()[0].items()[0].hint_text(), Some("B"));
     }
 
     /// Function keys are AppKit's `NSF1FunctionKey` onwards, and the named

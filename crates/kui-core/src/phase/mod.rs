@@ -110,6 +110,7 @@
 //! into the delta: see [`crate::paint`].
 
 mod action;
+mod commands;
 mod cx;
 mod dispatch;
 mod edges;
@@ -126,7 +127,7 @@ use std::collections::BinaryHeap;
 use std::time::{Duration, Instant};
 
 use kui_records::{EmitterRec, FrameDelta, PaletteEntry, PaletteRangeError, SegmentId};
-use kui_types::ImeSnapshotLocal;
+use kui_types::{CheckedBar, ImeSnapshotLocal};
 
 #[cfg(feature = "mutants")]
 pub use crate::paint::PaintMutant;
@@ -267,6 +268,14 @@ pub struct Config {
     /// and prewarmed in [`Phases::new`] ([`Phases::text`]); `None`, no
     /// engine.
     pub text: Option<TextConfig>,
+    /// The app's menu bar, the process's: [`CheckedBar::STANDARD`] by
+    /// default. kui-app's runner installs it as the host's menus, and its
+    /// gated and checkable items place the bits the window keeps for them
+    /// ([`Lease::set_command_enabled`]), so a headless window keeps the
+    /// same bits with no menu built. A bar is checked when it is made:
+    /// [`kui_types::assert_bar`] in a `const` fails the build on a bar that
+    /// breaks a rule.
+    pub menu_bar: &'static CheckedBar,
 }
 
 impl Default for Config {
@@ -280,6 +289,7 @@ impl Default for Config {
             hit_index: HitIndex::DEFAULT,
             recheck_memos: false,
             text: None,
+            menu_bar: &CheckedBar::STANDARD,
         }
     }
 }
@@ -1600,7 +1610,7 @@ impl Phases {
                 ..Inboxes::default()
             }),
             queue: Queue::default(),
-            marks: Marks::new(),
+            marks: Marks::with_bar(config.menu_bar),
             levels: vec![Log::new()],
             // Painting moves, like the walk they start, are bounded by the
             // nodes: reserved, so the first frames that move them do not
@@ -3358,6 +3368,7 @@ impl Phases {
                     edges,
                     levels,
                     tree,
+                    marks,
                     ..
                 } = self;
                 let (own, origin) = tree
@@ -3385,6 +3396,7 @@ impl Phases {
                     table,
                     anim,
                     repaint: false,
+                    commands: &mut marks.commands,
                 };
                 body.props(
                     &Rd::new(
@@ -4491,6 +4503,8 @@ impl Lease<'_> {
 
 #[cfg(all(test, not(loom)))]
 mod command_tests;
+#[cfg(all(test, not(loom)))]
+mod commands_tests;
 #[cfg(all(test, not(loom)))]
 mod cursor_tests;
 #[cfg(all(test, not(loom)))]
