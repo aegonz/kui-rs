@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use kui_core::cells::{Latest, LatestTx, Shared, SharedTx, Words};
-use kui_core::input::{Modifiers as CoreModifiers, NamedKey as CoreNamedKey};
+use kui_core::input::{Modifiers as CoreModifiers, NamedKey};
 use kui_core::node::{LaneBits, NodeId};
 use kui_core::phase::{Body, Config, Lease};
 use kui_core::visits::Visits;
@@ -23,8 +23,8 @@ use kui_host::event::{
 use kui_host::graphics::surface::{DrawablePresented, Presentation, SurfaceFrame};
 use kui_host::graphics::{FrameGpuCost, GpuCostSample};
 use kui_host::input::{
-    EventTimestamp, InputEvent, Key, KeyText, KeyboardEvent, Modifiers, MouseButton, NamedKey,
-    PhysicalKey, PointerGestureEvent, PointerSignalEvent, ScrollDelta,
+    EventTimestamp, InputEvent, Key, KeyText, KeyboardEvent, Modifiers, MouseButton, PhysicalKey,
+    PointerGestureEvent, PointerSignalEvent, ScrollDelta,
 };
 use kui_host::window::{SystemAppearance, SystemColorScheme};
 use kui_records::FrameDelta;
@@ -728,10 +728,10 @@ impl Harness {
 
     /// Send a named key press and release with `modifiers` (Tab, Enter, arrows,
     /// Backspace, Delete, Home, End, Escape, etc.).
-    pub fn key_named(&self, key: CoreNamedKey, modifiers: CoreModifiers) {
+    pub fn key_named(&self, key: NamedKey, modifiers: CoreModifiers) {
         let now = self.now();
         let timestamp = EventTimestamp::new(now, now, 0);
-        let host_key = Key::Named(host_named_key(key));
+        let host_key = Key::Named(key);
         let host_mods = host_modifiers(modifiers);
         self.send(WindowEvent::Input(InputEvent::Keyboard {
             event: KeyboardEvent::Pressed {
@@ -1012,48 +1012,6 @@ fn host_modifiers(mods: CoreModifiers) -> Modifiers {
         control: mods.contains(CoreModifiers::CONTROL),
         alt: mods.contains(CoreModifiers::ALT),
         super_key: mods.contains(CoreModifiers::SUPER),
-    }
-}
-
-const fn host_named_key(key: CoreNamedKey) -> NamedKey {
-    match key {
-        CoreNamedKey::Alt => NamedKey::Alt,
-        CoreNamedKey::CapsLock => NamedKey::CapsLock,
-        CoreNamedKey::Control => NamedKey::Control,
-        CoreNamedKey::Shift => NamedKey::Shift,
-        CoreNamedKey::Super => NamedKey::Super,
-        CoreNamedKey::Enter => NamedKey::Enter,
-        CoreNamedKey::Tab => NamedKey::Tab,
-        CoreNamedKey::Space => NamedKey::Space,
-        CoreNamedKey::ArrowUp => NamedKey::ArrowUp,
-        CoreNamedKey::ArrowDown => NamedKey::ArrowDown,
-        CoreNamedKey::ArrowLeft => NamedKey::ArrowLeft,
-        CoreNamedKey::ArrowRight => NamedKey::ArrowRight,
-        CoreNamedKey::Home => NamedKey::Home,
-        CoreNamedKey::End => NamedKey::End,
-        CoreNamedKey::PageUp => NamedKey::PageUp,
-        CoreNamedKey::PageDown => NamedKey::PageDown,
-        CoreNamedKey::Backspace => NamedKey::Backspace,
-        CoreNamedKey::Delete => NamedKey::Delete,
-        CoreNamedKey::Insert => NamedKey::Insert,
-        CoreNamedKey::Escape => NamedKey::Escape,
-        CoreNamedKey::F1 => NamedKey::F1,
-        CoreNamedKey::F2 => NamedKey::F2,
-        CoreNamedKey::F3 => NamedKey::F3,
-        CoreNamedKey::F4 => NamedKey::F4,
-        CoreNamedKey::F5 => NamedKey::F5,
-        CoreNamedKey::F6 => NamedKey::F6,
-        CoreNamedKey::F7 => NamedKey::F7,
-        CoreNamedKey::F8 => NamedKey::F8,
-        CoreNamedKey::F9 => NamedKey::F9,
-        CoreNamedKey::F10 => NamedKey::F10,
-        CoreNamedKey::F11 => NamedKey::F11,
-        CoreNamedKey::F12 => NamedKey::F12,
-        CoreNamedKey::NumLock => NamedKey::NumLock,
-        CoreNamedKey::ScrollLock => NamedKey::ScrollLock,
-        CoreNamedKey::PrintScreen => NamedKey::PrintScreen,
-        CoreNamedKey::Pause => NamedKey::Pause,
-        CoreNamedKey::ContextMenu => NamedKey::ContextMenu,
     }
 }
 

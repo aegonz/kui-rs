@@ -152,104 +152,74 @@ fn key_from_winit_dead() {
     assert_eq!(key, Key::Unidentified);
 }
 
-// Tests for From<winit::keyboard::NamedKey>
+// Tests for named_key
+/// Every key winit names that kui names keeps its name, F13 to F20 (what a
+/// macro pad sends) among them, as a key event's key too.
 #[test]
-fn named_key_from_winit_modifiers() {
-    use winit::keyboard::NamedKey as WinitNamed;
+fn named_key_from_winit_keeps_the_name() {
+    use winit::keyboard::NamedKey as W;
 
-    assert_eq!(NamedKey::from(WinitNamed::Alt), NamedKey::Alt);
-    assert_eq!(NamedKey::from(WinitNamed::CapsLock), NamedKey::CapsLock);
-    assert_eq!(NamedKey::from(WinitNamed::Control), NamedKey::Control);
-    assert_eq!(NamedKey::from(WinitNamed::Shift), NamedKey::Shift);
-    assert_eq!(NamedKey::from(WinitNamed::Super), NamedKey::Super);
-}
-
-#[test]
-fn named_key_from_winit_whitespace() {
-    use winit::keyboard::NamedKey as WinitNamed;
-
-    assert_eq!(NamedKey::from(WinitNamed::Enter), NamedKey::Enter);
-    assert_eq!(NamedKey::from(WinitNamed::Tab), NamedKey::Tab);
-    assert_eq!(NamedKey::from(WinitNamed::Space), NamedKey::Space);
-}
-
-#[test]
-fn named_key_from_winit_navigation() {
-    use winit::keyboard::NamedKey as WinitNamed;
-
-    assert_eq!(NamedKey::from(WinitNamed::ArrowUp), NamedKey::ArrowUp);
-    assert_eq!(NamedKey::from(WinitNamed::ArrowDown), NamedKey::ArrowDown);
-    assert_eq!(NamedKey::from(WinitNamed::ArrowLeft), NamedKey::ArrowLeft);
-    assert_eq!(NamedKey::from(WinitNamed::ArrowRight), NamedKey::ArrowRight);
-    assert_eq!(NamedKey::from(WinitNamed::Home), NamedKey::Home);
-    assert_eq!(NamedKey::from(WinitNamed::End), NamedKey::End);
-    assert_eq!(NamedKey::from(WinitNamed::PageUp), NamedKey::PageUp);
-    assert_eq!(NamedKey::from(WinitNamed::PageDown), NamedKey::PageDown);
-}
-
-#[test]
-fn named_key_from_winit_editing() {
-    use winit::keyboard::NamedKey as WinitNamed;
-
-    assert_eq!(NamedKey::from(WinitNamed::Backspace), NamedKey::Backspace);
-    assert_eq!(NamedKey::from(WinitNamed::Delete), NamedKey::Delete);
-    assert_eq!(NamedKey::from(WinitNamed::Insert), NamedKey::Insert);
-}
-
-#[test]
-fn named_key_from_winit_function_keys() {
-    use winit::keyboard::NamedKey as WinitNamed;
-
-    assert_eq!(NamedKey::from(WinitNamed::Escape), NamedKey::Escape);
-    assert_eq!(NamedKey::from(WinitNamed::F1), NamedKey::F1);
-    assert_eq!(NamedKey::from(WinitNamed::F2), NamedKey::F2);
-    assert_eq!(NamedKey::from(WinitNamed::F3), NamedKey::F3);
-    assert_eq!(NamedKey::from(WinitNamed::F4), NamedKey::F4);
-    assert_eq!(NamedKey::from(WinitNamed::F5), NamedKey::F5);
-    assert_eq!(NamedKey::from(WinitNamed::F6), NamedKey::F6);
-    assert_eq!(NamedKey::from(WinitNamed::F7), NamedKey::F7);
-    assert_eq!(NamedKey::from(WinitNamed::F8), NamedKey::F8);
-    assert_eq!(NamedKey::from(WinitNamed::F9), NamedKey::F9);
-    assert_eq!(NamedKey::from(WinitNamed::F10), NamedKey::F10);
-    assert_eq!(NamedKey::from(WinitNamed::F11), NamedKey::F11);
-    assert_eq!(NamedKey::from(WinitNamed::F12), NamedKey::F12);
-}
-
-#[test]
-fn named_key_from_winit_lock_keys() {
-    use winit::keyboard::NamedKey as WinitNamed;
-
-    assert_eq!(NamedKey::from(WinitNamed::NumLock), NamedKey::NumLock);
-    assert_eq!(NamedKey::from(WinitNamed::ScrollLock), NamedKey::ScrollLock);
-}
-
-#[test]
-fn named_key_from_winit_misc() {
-    use winit::keyboard::NamedKey as WinitNamed;
-
-    assert_eq!(
-        NamedKey::from(WinitNamed::PrintScreen),
-        NamedKey::PrintScreen
-    );
-    assert_eq!(NamedKey::from(WinitNamed::Pause), NamedKey::Pause);
-    assert_eq!(
-        NamedKey::from(WinitNamed::ContextMenu),
-        NamedKey::ContextMenu
-    );
+    let named = [
+        (W::Alt, NamedKey::Alt),
+        (W::CapsLock, NamedKey::CapsLock),
+        (W::Control, NamedKey::Control),
+        (W::Shift, NamedKey::Shift),
+        (W::Super, NamedKey::Super),
+        (W::Enter, NamedKey::Enter),
+        (W::Tab, NamedKey::Tab),
+        (W::Space, NamedKey::Space),
+        (W::ArrowUp, NamedKey::ArrowUp),
+        (W::ArrowDown, NamedKey::ArrowDown),
+        (W::ArrowLeft, NamedKey::ArrowLeft),
+        (W::ArrowRight, NamedKey::ArrowRight),
+        (W::Home, NamedKey::Home),
+        (W::End, NamedKey::End),
+        (W::PageUp, NamedKey::PageUp),
+        (W::PageDown, NamedKey::PageDown),
+        (W::Backspace, NamedKey::Backspace),
+        (W::Delete, NamedKey::Delete),
+        (W::Insert, NamedKey::Insert),
+        (W::Escape, NamedKey::Escape),
+        (W::F1, NamedKey::F1),
+        (W::F2, NamedKey::F2),
+        (W::F3, NamedKey::F3),
+        (W::F4, NamedKey::F4),
+        (W::F5, NamedKey::F5),
+        (W::F6, NamedKey::F6),
+        (W::F7, NamedKey::F7),
+        (W::F8, NamedKey::F8),
+        (W::F9, NamedKey::F9),
+        (W::F10, NamedKey::F10),
+        (W::F11, NamedKey::F11),
+        (W::F12, NamedKey::F12),
+        (W::F13, NamedKey::F13),
+        (W::F14, NamedKey::F14),
+        (W::F15, NamedKey::F15),
+        (W::F16, NamedKey::F16),
+        (W::F17, NamedKey::F17),
+        (W::F18, NamedKey::F18),
+        (W::F19, NamedKey::F19),
+        (W::F20, NamedKey::F20),
+        (W::NumLock, NamedKey::NumLock),
+        (W::ScrollLock, NamedKey::ScrollLock),
+        (W::PrintScreen, NamedKey::PrintScreen),
+        (W::Pause, NamedKey::Pause),
+        (W::ContextMenu, NamedKey::ContextMenu),
+    ];
+    for (winit, key) in named {
+        assert_eq!(named_key(winit), Some(key), "{winit:?}");
+        let event_key = Key::from(winit::keyboard::Key::Named(winit));
+        assert_eq!(event_key, Key::Named(key), "{winit:?}");
+    }
 }
 
 #[test]
 fn named_key_from_winit_unknown_stays_unidentified() {
     use winit::keyboard::NamedKey as WinitNamed;
 
-    assert_eq!(
-        NamedKey::from(WinitNamed::BrowserBack),
-        NamedKey::Unidentified
-    );
-    assert_eq!(
-        NamedKey::from(WinitNamed::MediaPlay),
-        NamedKey::Unidentified
-    );
+    assert_eq!(named_key(WinitNamed::BrowserBack), None);
+    assert_eq!(named_key(WinitNamed::MediaPlay), None);
+    assert_eq!(named_key(WinitNamed::F21), None, "past F20");
     assert_eq!(
         Key::from(winit::keyboard::Key::Named(WinitNamed::BrowserBack)),
         Key::Unidentified

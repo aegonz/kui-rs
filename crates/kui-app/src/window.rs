@@ -21,7 +21,7 @@ use kui_host::app::wake::{WakeReason, WakeSlot};
 use kui_host::app::window_loop::{BuildOutcome, FrameContext, UiCore};
 use kui_host::event::{PointerMomentumPhase, WheelSequenceId, WheelSequenceKind, WindowEvent};
 use kui_host::input::{
-    EventTimestamp, InputEvent, KeyboardEvent, MouseButton, NamedKey, PointerGestureEvent,
+    EventTimestamp, InputEvent, KeyboardEvent, MouseButton, PointerGestureEvent,
     PointerSignalEvent, ScrollDelta, TextInputEvent,
 };
 use kui_host::window::{SystemAppearance, SystemColorScheme};
@@ -363,22 +363,12 @@ fn modifiers(held: kui_host::input::Modifiers) -> input::Modifiers {
     out
 }
 
-/// A host key in kui-core's vocabulary: the named keys share their names.
+/// A host key in kui-core's vocabulary: a named key is kui-types' one in
+/// both.
 const fn key(key: &kui_host::input::Key) -> input::Key {
-    macro_rules! named {
-        ($named:expr; $($name:ident)*) => {
-            match $named {
-                NamedKey::Unidentified => input::Key::Unidentified,
-                $(NamedKey::$name => input::Key::Named(input::NamedKey::$name),)*
-            }
-        };
-    }
     match *key {
         kui_host::input::Key::Character(c) => input::Key::Character(c),
-        kui_host::input::Key::Named(named) => named!(named;
-            Alt CapsLock Control Shift Super Enter Tab Space ArrowUp ArrowDown ArrowLeft
-            ArrowRight Home End PageUp PageDown Backspace Delete Insert Escape F1 F2 F3 F4 F5 F6
-            F7 F8 F9 F10 F11 F12 NumLock ScrollLock PrintScreen Pause ContextMenu),
+        kui_host::input::Key::Named(named) => input::Key::Named(named),
         kui_host::input::Key::Unidentified => input::Key::Unidentified,
     }
 }
@@ -2069,6 +2059,44 @@ mod tests {
         let stamp = Stamp { os, received };
         assert!(matches!(got[0], Input::Command { stamp: at, .. } if at == stamp));
         assert_eq!(got[1..], [Input::MenuTook { stamp }]);
+    }
+
+    /// A function key's press, F13 to F20 as a macro pad sends them,
+    /// reaches the core named as the menu's shortcut with its number names
+    /// it: winit's key, the host's key event and the core's name one key,
+    /// kui-types' `NamedKey`, which the shortcut names too. The control:
+    /// F1 to F12, which were named before.
+    #[test]
+    fn a_function_key_event_names_its_menu_shortcut_key() {
+        use winit::keyboard::{Key as WinitKey, NamedKey as W};
+
+        let winit = [
+            W::F1,
+            W::F2,
+            W::F3,
+            W::F4,
+            W::F5,
+            W::F6,
+            W::F7,
+            W::F8,
+            W::F9,
+            W::F10,
+            W::F11,
+            W::F12,
+            W::F13,
+            W::F14,
+            W::F15,
+            W::F16,
+            W::F17,
+            W::F18,
+            W::F19,
+            W::F20,
+        ];
+        for (n, winit) in (1..=20).zip(winit) {
+            let event = kui_host::input::Key::from(WinitKey::Named(winit));
+            let shortcut = kui_types::ShortcutKey::Function(n).named_key();
+            assert_eq!(Some(key(&event)), shortcut.map(input::Key::Named), "F{n}");
+        }
     }
 
     #[test]

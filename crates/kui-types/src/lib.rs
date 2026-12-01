@@ -8,16 +8,18 @@
 //! that the cold-path counters read, the subpixel rule a glyph's raster
 //! key and its draw share ([`subpixel_split`]), text editing's
 //! vocabulary: an editing key's command and the UTF-16 ranges the host's
-//! text system counts in, and the menu bar's: the commands a menu sends
-//! and the bar an app declares ([`Menu`], [`check_bar`]). Layout policy is
-//! the core's (`kui-core`), not this crate's. It never depends on another
-//! KUI crate, winit or wgpu; kui-core's `tests/dependency_gate.rs` checks
-//! that and holds its direct dependencies to a reviewed list.
+//! text system counts in, the keys with a name ([`NamedKey`]), which key
+//! events and shortcuts share, and the menu bar's: the commands a menu
+//! sends and the bar an app declares ([`Menu`], [`check_bar`]). Layout
+//! policy is the core's (`kui-core`), not this crate's. It never depends on
+//! another KUI crate, winit or wgpu; kui-core's `tests/dependency_gate.rs`
+//! checks that and holds its direct dependencies to a reviewed list.
 
 mod color;
 mod frame_path;
 mod geometry;
 mod ime;
+mod key;
 mod menu;
 mod srgb8;
 mod subpixel;
@@ -29,10 +31,10 @@ pub use geometry::{Align, Align2, CornerRadii, EdgeInsets, Point, Rect, Size};
 pub use ime::{
     ImeEdit, ImeMode, ImePrediction, ImeReplace, ImeSnapshot, ImeSnapshotLocal, TextEntry,
 };
+pub use key::NamedKey;
 pub use menu::{
     CheckedBar, Command, CommandId, CommandIndex, Item, Menu, MenuError, MenuRule, Modifiers,
-    NamedKey, PASTE_CEILING, RESERVED_CHORDS, STANDARD_BAR, Shortcut, ShortcutKey, assert_bar,
-    check_bar,
+    PASTE_CEILING, RESERVED_CHORDS, STANDARD_BAR, Shortcut, ShortcutKey, assert_bar, check_bar,
 };
 pub use srgb8::srgb8_to_linear;
 pub use subpixel::{SUBPIXEL_BINS, subpixel_split};
