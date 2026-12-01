@@ -774,12 +774,8 @@ impl<C, W: CueTrigger> ButtonBody<C, W> {
                     });
                 }
             } else if ink != Token::Clear {
-                let label_row = if pair.is_some() {
-                    fade_row
-                } else {
-                    chassis_row
-                };
-                if let Some(row) = label_row {
+                // The live ink alone: on the chassis row, with the press scale.
+                if let Some(row) = chassis_row {
                     cx.group(row, |cx| {
                         paint_button_label(cx, look, recipe, size, state, ink, label);
                     });
