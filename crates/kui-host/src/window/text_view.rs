@@ -920,10 +920,11 @@ define_class!(
         }
 
         /// One of the app's own items: only from an item of the bar, which
-        /// sends this action with a tag naming the item ([`bar_item`]).
+        /// sends this action with a tag naming the item ([`bar_item`]), and
+        /// only while the window keeps it enabled ([`MenuView::sendable`]).
         #[unsafe(method(kuiCommand:))]
         fn app_action(&self, sender: Option<&AnyObject>) {
-            self.act(MenuAction::App, bar_item(sender), false);
+            self.act(MenuAction::App, self.sendable(bar_item(sender)), false);
         }
 
         #[unsafe(method(performMiniaturize:))]
@@ -1914,6 +1915,17 @@ trait MenuView: ModeView {
         self.commands()?.item(app?).1
     }
 
+    /// The command the app's item `app` sends as its action runs: `None`
+    /// for no item of the bar, and for an item the window disabled after
+    /// the menu validated it (a menu left open across the change), so a
+    /// click obeys the enabled bit as a typed chord does. One load.
+    fn sendable(&self, app: Option<ItemTag>) -> Option<CommandId> {
+        let tag = app?;
+        self.commands()
+            .is_none_or(|words| words.item(tag).0)
+            .then_some(tag.id)
+    }
+
     /// Run `action` ([`menu_actions::act`]), `app` the app's item its
     /// sender names and `window` whether the window can do it: the offer
     /// ends first, so a loop the action runs never validates as one, then
@@ -2277,13 +2289,14 @@ impl MenuView for TextView {
 }
 
 /// The app's item `sender` is, when it is one of the bar's: a menu item
-/// that sends `kuiCommand:` with a tag naming its command ([`ItemTag`]).
-fn bar_item(sender: Option<&AnyObject>) -> Option<CommandId> {
+/// that sends `kuiCommand:` with a tag naming its command and its places
+/// ([`ItemTag`]).
+fn bar_item(sender: Option<&AnyObject>) -> Option<ItemTag> {
     let item = sender?.downcast_ref::<NSMenuItem>()?;
     if item.action() != Some(sel!(kuiCommand:)) {
         return None;
     }
-    ItemTag::from_tag(item.tag()).map(|tag| tag.id)
+    ItemTag::from_tag(item.tag())
 }
 
 /// Whether `item`'s chord is one a text field types
@@ -4361,6 +4374,7 @@ mod tests {
         let (gated, checkable, plain) = (tag(Some(3), None), tag(None, Some(5)), tag(None, None));
         let view = menu_view(ImeMode::Disabled);
         assert!(view.validate(App, gated, false, false), "enabled at first");
+        assert_eq!(view.sendable(gated), Some(CommandId(1)), "sends");
         assert_eq!(
             view.check_mark(checkable),
             Some(false),
@@ -4368,6 +4382,13 @@ mod tests {
         );
         view.words.publish(!(1 << 3), 1 << 5);
         assert!(!view.validate(App, gated, false, false), "disabled");
+        assert_eq!(
+            view.sendable(gated),
+            None,
+            "a click on a menu open across the change sends nothing"
+        );
+        assert_eq!(view.sendable(checkable), Some(CommandId(1)), "not gated");
+        assert_eq!(view.sendable(None), None, "no item of the bar");
         view.offered.set(Some(offered(false)));
         assert!(
             !view.validate(App, gated, false, false),
@@ -4386,6 +4407,7 @@ mod tests {
         assert_eq!(view.check_mark(None), None, "no item of the bar");
         view.words.publish(u64::MAX, 0);
         assert!(view.validate(App, gated, false, false), "enabled again");
+        assert_eq!(view.sendable(gated), Some(CommandId(1)), "sends again");
         assert_eq!(view.check_mark(checkable), Some(false), "unchecked again");
         let view = menu_view(ImeMode::Text);
         assert!(!view.validate(App, gated, true, false), "a field's chord");

@@ -1399,8 +1399,8 @@ fn the_harness_sees_the_beep_and_the_copy() {
     assert!(harness.take_host_calls().is_empty(), "taken once");
 }
 
-/// The app's items a window enables and checks (PR 5): Buy is gated,
-/// Show Grid checkable, Live both.
+/// The app's items a window enables and checks: Buy is gated, Show Grid
+/// checkable, Live both.
 const BUY: kui_types::CommandId = kui_types::CommandId(1);
 const GRID: kui_types::CommandId = kui_types::CommandId(2);
 const LIVE: kui_types::CommandId = kui_types::CommandId(3);
