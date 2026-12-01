@@ -462,9 +462,9 @@ const PRIMARY: Modifiers = Modifiers::PRIMARY;
 /// window drawer; reserved defensively, not yet confirmed on a Mac), Cmd-F5
 /// and Option-Cmd-F5 (VoiceOver and the accessibility shortcuts),
 /// Option-Cmd-D (hide the Dock), and the screenshots' Shift-Cmd-3, 4 and 5
-/// and Control-Shift-Cmd-3 and 4. A bar writes a digit held with Shift as the character Shift
-/// types, so on a US layout those are Cmd-#, Cmd-$ and Cmd-%, and
-/// Control-Cmd-# and Control-Cmd-$. macOS keeps Cmd-? (Shift-Cmd-/ on a US
+/// and Control-Shift-Cmd-3 and 4. A bar writes a digit held with Shift as
+/// the character Shift types, so on a US layout those are Cmd-#, Cmd-$ and
+/// Cmd-%, and Control-Cmd-# and Control-Cmd-$. macOS keeps Cmd-? (Shift-Cmd-/ on a US
 /// layout) to show the Help menu: after the first one the window server
 /// sends, a menu holding it no longer takes it.
 #[cfg(target_os = "macos")]
