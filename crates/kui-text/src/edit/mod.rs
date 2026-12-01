@@ -966,8 +966,8 @@ fn ceil_char(text: &str, at: usize) -> usize {
 /// Where each of `text`'s extended grapheme clusters starts, as a byte
 /// offset, in order.
 ///
-/// These are the boundaries an [`EditBuffer`]'s selection sits on, all but
-/// `text.len()`. A letter and its combining accents, a flag and an emoji
+/// These are the boundaries an [`EditBuffer`]'s selection sits on outside
+/// marked text, all but `text.len()`. A letter and its combining accents, a flag and an emoji
 /// sequence are one cluster each. One pass with no shaping and no
 /// allocation: a password field draws one bullet per cluster from it.
 pub fn grapheme_starts(text: &str) -> impl Iterator<Item = usize> + '_ {

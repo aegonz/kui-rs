@@ -816,10 +816,12 @@ impl<Src, OnChg, OnSub> TextField<Src, OnChg, OnSub> {
     ///   text's edge, as if the password were one word, so the caret never
     ///   shows where its words end;
     /// - takes text from the host's text system ([`NodeFlags::TEXT_INPUT`])
-    ///   and answers it secure, with bullets for its text, so on macOS the
-    ///   window holds secure event input while the field has the focus, the
-    ///   input sources are limited to the Roman ones, and the host answers
-    ///   the input method no text;
+    ///   and answers it secure, with bullets for its text (the answer's
+    ///   window holds one bullet per UTF-16 unit, as the host's text system
+    ///   counts, not one per grapheme), so on macOS the window holds secure
+    ///   event input while the field has the focus, the input sources are
+    ///   limited to the Roman ones, and the host answers the input method no
+    ///   text;
     /// - marks its value secure ([`FieldValue::is_secure`]): the value hands
     ///   out no selected text, so Cut and Copy have nothing to take, and its
     ///   `Debug` hides the text. [`FieldValue::text`] still reads the real
@@ -1202,9 +1204,10 @@ fn to_u32(n: usize) -> u32 {
 /// A password field's drawn text: one [`BULLET`] per grapheme of `text`
 /// ([`grapheme_starts`]) into `bullets`, and the byte offset in `text` of
 /// each bullet edge into `bounds` (`graphemes + 1` of them, `0` to
-/// `text.len()`): the grapheme boundaries the caret sits on. `O(n)`; both are
-/// reused, and grow (to at least [`MASK_RESERVE`] bullets) only when the
-/// text outgrows them, so a steady frame allocates nothing.
+/// `text.len()`): the grapheme boundaries the caret sits on. A head inside
+/// marked text, between two of them, draws at its grapheme's start edge.
+/// `O(n)`; both are reused, and grow (to at least [`MASK_RESERVE`] bullets)
+/// only when the text outgrows them, so a steady frame allocates nothing.
 fn mask(text: &str, bullets: &mut String, bounds: &mut Vec<u32>) {
     bounds.clear();
     // `text.len() + 1` bounds the edges whatever the characters' widths.
@@ -1312,7 +1315,8 @@ struct AnswerGeometry {
 /// window around the marked text's start, else the selection's start, with
 /// a bullet for each of its UTF-16 units (the host's text system counts
 /// units, not graphemes) and the x of each unit boundary, the drawn
-/// bullets' edges: a unit inside a grapheme takes its grapheme's start. `stops` holds the bullets' stops with the text's byte offsets
+/// bullets' edges: a unit inside a grapheme takes its grapheme's start.
+/// `stops` holds the bullets' stops with the text's byte offsets
 /// ([`CaretStopCache::remap`]).
 fn answer_geometry(
     answer: &mut ImeSnapshotLocal,
@@ -2650,10 +2654,10 @@ mod tests {
         assert_eq!(cache.bytes, [0, 1, 2, 3, 4]);
     }
 
-    /// A password's caret never lands inside a grapheme: a click on any
-    /// bullet edge gives a grapheme boundary of the text, and a byte inside
-    /// a grapheme (the accent after its letter, a flag's second indicator)
-    /// draws at its grapheme's start edge.
+    /// A password's caret never lands inside a grapheme: a click inside a
+    /// bullet gives one of its grapheme's two edges in the text, and a byte
+    /// inside a grapheme (the accent after its letter, a flag's second
+    /// indicator) draws at its grapheme's start edge.
     #[test]
     fn a_password_caret_never_lands_inside_a_grapheme() {
         let library = kui_text::testing::plex_sans();
@@ -2672,11 +2676,22 @@ mod tests {
         mask(text, &mut bullets, &mut bounds);
         let _ = cache.ensure(&mut engine, &bullets, style, 2.0, true);
         cache.remap(&bounds);
-        assert_eq!(cache.bytes, [0, 3, 11, 12]);
+        let edges: [u32; 4] = [0, 3, 11, 12];
+        assert_eq!(cache.bytes, edges);
         assert_eq!(cache.stops.len(), 4, "three bullets' edges");
-        for &stop in &cache.stops {
-            let byte = cache.byte_for_stop_px(stop);
-            assert!(bounds.contains(&to_u32(byte)), "{byte} from {stop}");
+        // A click a quarter into a bullet lands on its grapheme's start, and
+        // a quarter short of its end on the next one's: never inside it.
+        for (i, pair) in cache.stops.windows(2).enumerate() {
+            let quarter = (pair[1] - pair[0]) / 4.0;
+            assert!(quarter > 0.0, "bullet {i} has a width");
+            let start = cache.byte_for_stop_px(pair[0] + quarter);
+            assert_eq!(to_u32(start), edges[i], "a quarter into bullet {i}");
+            let end = cache.byte_for_stop_px(pair[1] - quarter);
+            assert_eq!(
+                to_u32(end),
+                edges[i + 1],
+                "a quarter short of bullet {i}'s end"
+            );
         }
         assert_eq!(cache.stop_px_for_byte(1), cache.stops[0], "the accent");
         assert_eq!(
