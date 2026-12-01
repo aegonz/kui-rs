@@ -265,8 +265,9 @@ fn ten_thousand_queue_sends_with_held_wakes_allocate_and_free_nothing() {
 /// (bar 3, A11): 33 sends inside one scope, each to its own parked
 /// consumer, so 32 are held and the 33rd wakes at once; the scope's end
 /// wakes the 32. The holds, the overflow's wake and the 32 wakes allocate
-/// and free nothing. Rounds whose consumers were all parked are counted, so
-/// the row cannot pass without filling the slots.
+/// and free nothing. Rounds whose consumers were all parked are counted and
+/// printed, and the row passes only when most of its frames filled the
+/// slots.
 #[test]
 fn a_scope_that_fills_every_hold_slot_and_overflows_allocates_and_frees_nothing() {
     const QUEUES: usize = kui_types::wake_defer::CAPACITY + 1;
@@ -315,17 +316,24 @@ fn a_scope_that_fills_every_hold_slot_and_overflows_allocates_and_frees_nothing(
         parked(sent);
         frame(&mut txs, &mut sent);
     }
+    const FRAMES: u64 = 50;
     let mut full = 0;
     let (allocs, frees) = counted(|| {
-        for _ in 0..50 {
+        for _ in 0..FRAMES {
             parked(sent);
             let (held, overflowed) = frame(&mut txs, &mut sent);
             full += u64::from(held == kui_types::wake_defer::CAPACITY && overflowed == 1);
         }
         parked(sent);
     });
+    println!("A11: {full} of {FRAMES} frames filled all 32 slots and overflowed");
     assert_eq!((allocs, frees), (0, 0), "50 frames that fill every slot");
-    assert!(full > 0, "no frame filled all 32 slots and overflowed");
+    // A majority, not one: the zero counts must speak for frames that
+    // filled the slots, not for a row that mostly found consumers awake.
+    assert!(
+        full * 2 > FRAMES,
+        "{full} of {FRAMES} frames filled all 32 slots and overflowed: not a majority"
+    );
     assert_eq!(kui_types::wake_defer::counts().held, 0);
     drop(txs);
 }
