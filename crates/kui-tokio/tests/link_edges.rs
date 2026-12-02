@@ -4,17 +4,21 @@
 //! entry another sink refuses on `retry` waits on that sink; a cancel
 //! taken during a read stops it at the next item (MT-D1 §3.2: the cancel
 //! checked per item); a protocol that panics and stays broken leaves the
-//! link Closed without aborting the process.
+//! link Closed without aborting the process; an open under a cancelled
+//! parent runs no protocol method; a sink that says ready and refuses
+//! cannot hold the worker past the drain's 32 turns a poll.
 
 mod common;
 
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use common::{Msg, Req, Turn, Wire, lock, paused_runtime, spec};
-use kui_core::cells::Changes;
+use kui_app::testing::{Env, Harness};
+use kui_core::cells::{Changes, Latest};
 use kui_core::inbox::{Budget, Inbox, Never, TryPushError};
 use kui_tokio::link::{
     Connect, Delivery, Gen, Gone, Link, Open, Opening, Phase, Protocol, Rx, SinkId, State, Why,
@@ -342,19 +346,29 @@ impl Protocol<Wire> for Poisoned {
     }
 }
 
+/// The `Latest`'s value, as the harness window's drain captured it.
+fn latest_now(harness: &mut Harness, latest: &Latest<State>) -> State {
+    harness.step();
+    harness.edit(|lease| latest.get(lease))
+}
+
 /// A panic in the protocol ends the task: tokio drops it while the panic
-/// unwinds. The link's drop then stores Closed(Cancelled) without calling
-/// the protocol again; a copy that closes the usual way calls `state()`,
-/// panics a second time and aborts the test process.
+/// unwinds. The link's drop then stores Closed(Cancelled) to the probe and
+/// the `Latest` without calling the protocol again; a copy that closes the
+/// usual way calls `state()`, panics a second time and aborts the test
+/// process.
 #[test]
 fn a_panicking_protocol_closes_the_link_without_an_abort() {
+    let mut harness = Harness::new(Env::PANEL, ());
+    let (latest, tx) = harness.latest(State::START);
     let rt = paused_runtime();
     let scope = Scope::new(rt.handle());
     let protocol = Poisoned {
         at: 5,
         lock: Mutex::new(()),
     };
-    let link = Link::open(&scope, Wire::endless(), protocol, 1, spec()).expect("an open scope");
+    let link = Link::open(&scope, Wire::endless(), protocol, 1, spec().publish(tx))
+        .expect("an open scope");
     settle(&rt);
     assert_eq!(link.probe().received(), 5);
     let state = link.state();
@@ -363,4 +377,136 @@ fn a_panicking_protocol_closes_the_link_without_an_abort() {
         (Phase::Closed, Why::Cancelled)
     );
     assert_eq!(state.generation(), Gen(1), "{state:?}");
+    assert_eq!(latest_now(&mut harness, &latest), state);
+}
+
+/// Counts the `state()` calls it gets.
+struct Counts(Arc<AtomicU32>);
+
+impl Protocol<Wire> for Counts {
+    type Want = u64;
+
+    fn request(&mut self, open: Open<'_, u64>) -> Req {
+        Req {
+            want: *open.want,
+            attempt: open.attempt,
+        }
+    }
+
+    fn received(&mut self, _rx: Rx, _item: &mut Msg) -> Delivery {
+        Delivery::Delivered
+    }
+
+    fn state(&mut self, _state: State) -> Delivery {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Delivery::Delivered
+    }
+
+    fn poll_space(&mut self, _sink: SinkId, _cx: &mut Context<'_>) -> Poll<Result<(), Gone>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn retry(&mut self, _sink: SinkId) -> Delivery {
+        Delivery::Delivered
+    }
+}
+
+/// `Link::open` under a cancelled parent fails, and the task it made is
+/// dropped unpolled on the caller's thread: no protocol method runs there
+/// (the protocol runs only on the task), and the `Latest` reads
+/// Closed(Cancelled).
+#[test]
+fn an_open_under_a_cancelled_parent_runs_no_protocol_method() {
+    let mut harness = Harness::new(Env::PANEL, ());
+    let (latest, tx) = harness.latest(State::START);
+    let rt = paused_runtime();
+    let mut parent = Scope::new(rt.handle());
+    parent.cancel();
+    let states = Arc::new(AtomicU32::new(0));
+    let protocol = Counts(Arc::clone(&states));
+    let opened = Link::open(&parent, Wire::new(), protocol, 1, spec().publish(tx));
+    assert!(opened.is_err(), "the parent is cancelled");
+    assert_eq!(states.load(Ordering::Relaxed), 0, "state() ran in open");
+    let closed = latest_now(&mut harness, &latest);
+    assert_eq!(
+        (closed.phase(), closed.why(), closed.generation()),
+        (Phase::Closed, Why::Cancelled, Gen(0))
+    );
+}
+
+/// Refuses every item; `poll_space` is always ready, and `retry` answers
+/// `Full` while `left` lasts.
+struct Stubborn {
+    left: Arc<AtomicU32>,
+    polls: Arc<AtomicU32>,
+}
+
+impl Protocol<Wire> for Stubborn {
+    type Want = u64;
+
+    fn request(&mut self, open: Open<'_, u64>) -> Req {
+        Req {
+            want: *open.want,
+            attempt: open.attempt,
+        }
+    }
+
+    fn received(&mut self, _rx: Rx, _item: &mut Msg) -> Delivery {
+        Delivery::Full(SinkId(0))
+    }
+
+    fn poll_space(&mut self, _sink: SinkId, _cx: &mut Context<'_>) -> Poll<Result<(), Gone>> {
+        self.polls.fetch_add(1, Ordering::Relaxed);
+        Poll::Ready(Ok(()))
+    }
+
+    fn retry(&mut self, _sink: SinkId) -> Delivery {
+        if self.left.load(Ordering::Relaxed) == 0 {
+            return Delivery::Delivered;
+        }
+        self.left.fetch_sub(1, Ordering::Relaxed);
+        Delivery::Full(SinkId(0))
+    }
+}
+
+/// A sink that says ready and refuses 100,000 times: another task on the
+/// worker still gets a turn at most 32 `poll_space` calls apart (the
+/// drain's bound holds for the whole poll, not per round), and the item is
+/// delivered in the end. Adapted from the Fable review's round-2 test.
+#[test]
+fn a_ready_sink_that_refuses_yields_the_worker() {
+    let rt = paused_runtime();
+    let scope = Scope::new(rt.handle());
+    let left = Arc::new(AtomicU32::new(100_000));
+    let polls = Arc::new(AtomicU32::new(0));
+    let protocol = Stubborn {
+        left: Arc::clone(&left),
+        polls: Arc::clone(&polls),
+    };
+    let wire = Wire::new();
+    let pipe = wire.open();
+    let link = Link::open(&scope, wire, protocol, 1, spec()).expect("an open scope");
+    settle(&rt);
+    pipe.data([1]);
+    let watcher = rt.spawn(async move {
+        // The first turn comes off the runtime's injection queue, which a
+        // current-thread runtime reads every 31 ticks: count from it.
+        Turn(false).await;
+        let (mut widest, mut turns) = (0, 0_u32);
+        let mut last = polls.load(Ordering::Relaxed);
+        while left.load(Ordering::Relaxed) > 0 && turns < 1_000_000 {
+            Turn(false).await;
+            turns += 1;
+            let now = polls.load(Ordering::Relaxed);
+            widest = widest.max(now - last);
+            last = now;
+        }
+        (widest, turns)
+    });
+    let (widest, turns) = rt.block_on(watcher).expect("the watcher");
+    settle(&rt);
+    assert!(turns > 1, "the watcher never ran before the sink gave in");
+    assert!(widest <= 32, "{widest} poll_space calls between two turns");
+    assert!(link.last_rx().is_some(), "delivered in the end");
+    assert_eq!(link.state().phase(), Phase::Live);
 }

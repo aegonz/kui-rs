@@ -22,13 +22,14 @@
 //! **Order.** One task delivers every item and every state. A state that
 //! leaves Live is published at once; a `Live` only once the ordered sink
 //! took it, so a reader of the probe never sees a generation the sink has
-//! not. A full sink stops the read (at most three entries wait); a sink
+//! not. A full sink stops the read (at most four entries wait); a sink
 //! that closed counts its entry as delivered.
 //!
 //! **Costs.** Nothing runs on a frame: the link has no frame hook. Per
-//! item on the worker: one clock read, tokio's budget check, up to three
-//! atomic stores and the protocol's calls, with no allocation and no lock
-//! in KUI. Per open: one box for the connect.
+//! item on the worker: one clock read, tokio's budget check, the cancel
+//! check (tokio-util's token, an uncontended mutex), up to three atomic
+//! stores and the protocol's calls, with no allocation and no lock in
+//! KUI. Per open: one box for the connect.
 //!
 //! This module holds the link's rules as plain values:
 //! - [`State`], the packed word, readable from any thread and storable in a
