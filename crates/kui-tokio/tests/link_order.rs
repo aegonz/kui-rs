@@ -1323,10 +1323,13 @@ fn remap_tape() -> Vec<Put> {
 /// to a want that remaps every key, its two sinks replayed in every
 /// interleaving, a value at a time and as latest-wins drains: after every
 /// single apply no value shows under a key map not its generation's (R0,
-/// R5, R6), and each row ends on its newest value. The controls: a switch
-/// that delivers an old value after the new generation's breaks R1 and,
-/// drained with it, leaves the row on the old value; R5 without the key
-/// map's generation shows a value under the wrong map.
+/// R5, R6), and each row ends on its newest value. On the sound desk the
+/// fence holds for any tape in any order; what holds the link to R1 is the
+/// tape's writer order, its shape by generation, and the old stream
+/// dropped at the switch with its later value unread. The controls check
+/// the checker: a tape with an old value after the new generation's breaks
+/// R1 and, drained with it, leaves the row on the old value; R5 without
+/// the key map's generation shows a value under the wrong map.
 #[test]
 fn the_fence_holds_across_a_remapping_switch() {
     let tape = remap_tape();

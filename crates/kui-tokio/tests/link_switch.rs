@@ -2,10 +2,11 @@
 //! the supervisor, on the scripted transport of `tests/link.rs`. A want on
 //! an open stream keeps the old stream read and delivered until the new
 //! one opens; the sink sees no gap and `Live{g+1}` between the last old
-//! value and the first new one. The old stream ending first, every
-//! mid-switch case, a new open that fails, one switch at a time (and an
-//! always-ready old stream never holding it back), and the side-read facts
-//! KUI promises (`Probe::received`).
+//! value and the first new one. The old stream ending first (and an end
+//! the protocol gives after that), every mid-switch case, a new open that
+//! fails, one switch at a time (neither stream holding the other back),
+//! the probe's word during a switch, and the side-read facts KUI promises
+//! (`Probe::received`).
 //!
 //! The broken copies each test catches are in the PR's evidence
 //! (`target/mt3/mutants.sh`).
@@ -556,8 +557,10 @@ fn a_switch_after_a_healthy_run_requests_attempt_0() {
 
 /// Test 6, the read order: the new stream is read before the old one, so
 /// an always-ready old stream, which spends every poll's 32 items, never
-/// holds the switch back: the new stream's open is read in the poll after
-/// the want, with at most a poll's worth of old items before it.
+/// holds the switch back: the new stream's open item is read in the poll
+/// after the want, with at most a poll's worth of old items before it.
+/// The open is an item (an open timeout is set): opened at the connect,
+/// the switch would not wait for a read at all.
 #[test]
 fn an_always_ready_old_stream_never_holds_the_switch_back() {
     let wire = Wire::new();
@@ -568,7 +571,8 @@ fn an_always_ready_old_stream_never_holds_the_switch_back() {
         push_data: false,
         ..Knobs::default()
     };
-    let mut rig = Rig::new(wire, switch_spec(), 64, knobs);
+    let spec = switch_spec().open_timeout(Some(secs(5)));
+    let mut rig = Rig::new(wire, spec, 64, knobs);
     let probe = rig.link().probe().clone();
     let mut polls = 0;
     let mut poll_until = |rig: &Rig, done: &dyn Fn() -> bool| {
@@ -590,6 +594,164 @@ fn an_always_ready_old_stream_never_holds_the_switch_back() {
     let read = probe.received() - before;
     assert!(read <= 2 * 32, "{read} items read before the switch");
     assert!(old.dropped());
+}
+
+/// Test 6, the share: while the old stream is held, the new one reads at
+/// most half of what is left of each poll's 32 items, so a new stream with
+/// many items before its open (3,200 heartbeats) never holds the old one
+/// back: the old stream's values are read within the first poll's items.
+/// Without the share they wait behind all 3,200.
+#[test]
+fn a_new_stream_with_items_before_its_open_never_holds_the_old_one_back() {
+    let (mut rig, old, new, _) = in_a_switch(Knobs::default());
+    for _ in 0..3_200 {
+        new.send(Msg::Beat);
+    }
+    old.data([2, 3, 4]);
+    let n0 = rig.received();
+    let mut settles = 0;
+    while new.unread() > 0 && settles < 1_000 {
+        rig.settle();
+        settles += 1;
+    }
+    assert_eq!(new.unread(), 0, "every heartbeat read");
+    new.data([10]);
+    rig.settle();
+    rig.drain_all();
+    let places: Vec<u64> = rig
+        .seen
+        .iter()
+        .filter_map(|ev| match ev {
+            Ev::Data { v: 2..=4, n, .. } => Some(n - n0),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(places.len(), 3, "{places:?}");
+    assert!(
+        places.iter().all(|&at| at <= 32),
+        "the old values' places among the items read after the want: {places:?}"
+    );
+    assert_eq!(rig.received() - n0, 3_204, "every item read");
+    assert_eq!(
+        rig.data(),
+        [
+            (1, Gen(1)),
+            (2, Gen(1)),
+            (3, Gen(1)),
+            (4, Gen(1)),
+            (10, Gen(2))
+        ]
+    );
+    assert!(old.dropped());
+    assert_ka5(&rig.seen);
+}
+
+/// The probe during a switch (`delivered()`'s match): a Live the sink
+/// refused, then a want whose connect hangs, then the drain. The sink
+/// takes Live{1} while the old stream is read; the probe reads it too.
+#[test]
+fn a_live_taken_during_a_switch_is_the_probes() {
+    let wire = Wire::new();
+    let old = wire.open();
+    wire.plan(Plan::Hang);
+    let mut rig = Rig::new(wire, switch_spec(), 4, Knobs::default());
+    rig.fill();
+    rig.settle();
+    assert_eq!(rig.state().phase(), Phase::Connecting, "Live{{1}} waits");
+    rig.link().set_want(2).expect("the link runs");
+    rig.settle();
+    assert_eq!(rig.wire.connects(), 2, "the switch's connect");
+    assert!(!old.dropped());
+    rig.drain_all();
+    assert_eq!(rig.states(), [st(Phase::Live, Why::None, 0, 1)]);
+    old.data([7]);
+    rig.settle();
+    rig.drain_all();
+    assert_eq!(rig.data(), [(7, Gen(1))]);
+    assert_eq!(
+        rig.state(),
+        st(Phase::Live, Why::None, 0, 1),
+        "the probe reads the Live the sink took"
+    );
+}
+
+/// An old `NewGen` whose Live the sink refused, then a want whose new
+/// stream opens at the connect (no open timeout) while that Live and the
+/// epoch's item wait: the sink takes Live{2}, the epoch's item, Live{3}
+/// and the new stream's item, nothing of the old stream after Live{3};
+/// the probe ends at Live{3}.
+#[test]
+fn a_switch_at_the_connect_waits_behind_an_old_new_generation() {
+    let wire = Wire::new();
+    let old = wire.open();
+    let new = wire.open();
+    let mut rig = Rig::new(wire, switch_spec(), 4, Knobs::default());
+    rig.settle();
+    old.data([1]);
+    rig.settle();
+    rig.fill();
+    old.send(Msg::Epoch(5));
+    rig.settle();
+    assert_eq!(rig.received(), 2);
+    rig.link().set_want(2).expect("the link runs");
+    rig.settle();
+    assert!(
+        old.dropped(),
+        "the switch at the connect drops the old stream"
+    );
+    new.data([10]);
+    old.data([6]);
+    rig.settle();
+    rig.drain_all();
+    assert_eq!(
+        rig.states(),
+        [1, 2, 3].map(|g| st(Phase::Live, Why::None, 0, g))
+    );
+    assert_eq!(rig.data(), [(1, Gen(1)), (5, Gen(2)), (10, Gen(3))]);
+    assert_ka5(&rig.seen);
+    assert_eq!(rig.state(), st(Phase::Live, Why::None, 0, 3));
+}
+
+/// Once the old stream retired, an end the protocol gives is the new
+/// open's: a Stale the sink answers with a stop closes the link and drops
+/// the new stream. Mapped to the old stream, the stop would be lost and
+/// the new stream kept.
+#[test]
+fn an_end_given_after_the_old_stream_retired_is_the_new_opens() {
+    let wire = Wire::new();
+    let old = wire.open();
+    let new = wire.open();
+    let knobs = Knobs {
+        stop_at_stale: true,
+        ..Knobs::default()
+    };
+    let spec = switch_spec()
+        .open_timeout(Some(secs(5)))
+        .stale_after(Some(secs(2)));
+    let mut rig = Rig::new(wire.clone(), spec, 64, knobs);
+    rig.settle();
+    old.data([1]);
+    rig.settle();
+    rig.link().set_want(2).expect("the link runs");
+    rig.settle();
+    old.finish();
+    rig.settle();
+    assert!(old.dropped(), "retired");
+    assert_eq!(rig.state(), st(Phase::Live, Why::None, 0, 1));
+    assert!(rig.until(secs(3), |rig| rig.state().phase() != Phase::Live));
+    assert_eq!(rig.state(), st(Phase::Closed, Why::Stopped(9), 0, 1));
+    assert!(new.dropped(), "the stop drops the new stream");
+    rig.run(secs(10));
+    assert_eq!(wire.connects(), 2, "nothing opens");
+    rig.drain_all();
+    assert_eq!(
+        rig.states(),
+        [
+            st(Phase::Live, Why::None, 0, 1),
+            st(Phase::Stale, Why::Silent, 0, 1),
+            st(Phase::Closed, Why::Stopped(9), 0, 1)
+        ]
+    );
 }
 
 /// Test 9 (G4, D6), KUI's part. `Probe::received` is monotone across a

@@ -31,7 +31,9 @@
 //! reopen is make-before-break (KA4): the new stream opens while the old
 //! one is still read and delivered, and at its open the old one drops,
 //! then the next generation's `Live` and the open's item are delivered, so
-//! the sinks see no gap. A new stream that fails takes the old one with it
+//! the sinks see no gap when the open is an item ([`Spec::open_timeout`]
+//! set; without one the new stream opens, and the old one drops, at the
+//! connect). A new stream that fails takes the old one with it
 //! and its end is classified; an old one that ends first retires
 //! unclassified, the state still Live until the stale clock, counted from
 //! its last item, says otherwise. One switch at a time: a want set during
@@ -43,7 +45,8 @@
 //! check (tokio-util's token, an uncontended mutex), up to three atomic
 //! stores and the protocol's calls, with no allocation and no lock in
 //! KUI. Per open, a switch's included: one box for the connect. During a
-//! switch both streams are read, the new one first.
+//! switch both streams are read, the new one first and, while the old one
+//! is held, with at most half of each poll's reads.
 //!
 //! This module holds the link's rules as plain values:
 //! - [`State`], the packed word, readable from any thread and storable in a

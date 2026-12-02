@@ -98,9 +98,9 @@ impl<W: Send + 'static> Link<W> {
 
     /// A new want: the stream reopens with it, even when it equals the
     /// last. By default the old stream is still read and delivered until
-    /// the new one opens, then drops, so the sink sees no gap
-    /// ([`Spec::make_before_break`]); off, it drops before the new one
-    /// opens. While an open or a switch is in flight the next open takes
+    /// the new one opens, then drops, so the sink sees no gap when the
+    /// open is an item ([`Spec::make_before_break`]); off, it drops before
+    /// the new one opens. While an open or a switch is in flight the next open takes
     /// the newest want. The task's wake waits until the frame is out of the
     /// way.
     pub fn set_want(&mut self, want: W) -> Result<(), Closed<W>> {
@@ -433,11 +433,21 @@ impl<C: Connect, P: Protocol<C>> Supervisor<C, P> {
             let mut busy = self.poll_control(cx);
             busy |= self.drain(cx, &mut turns);
             busy |= self.poll_connect(cx);
-            // A switch's new stream first: its open must not wait behind
-            // an old stream that is always ready.
-            let read = match self.read::<true>(cx, cancel, &mut reads) {
+            // A switch's new stream first, so an old stream that is always
+            // ready cannot hold its open back. While the old one is still
+            // held the new one reads at most half of what is left, so a new
+            // stream with items before its open cannot hold the old one
+            // back either.
+            let share = if self.stream.is_some() && self.machine.switching() {
+                reads.div_ceil(2)
+            } else {
+                reads
+            };
+            let read = match self.read::<true>(cx, cancel, &mut reads, share) {
                 Read::Yield => Read::Yield,
-                first => self.read::<false>(cx, cancel, &mut reads).or(first),
+                first => self
+                    .read::<false>(cx, cancel, &mut reads, usize::MAX)
+                    .or(first),
             };
             match read {
                 Read::Yield => {
@@ -704,19 +714,21 @@ impl<C: Connect, P: Protocol<C>> Supervisor<C, P> {
         }
     }
 
-    /// A read arm, only while nothing is pending: the poll's `reads` left
-    /// (at most [`READS`] items a poll, over both arms), each spending
-    /// tokio's budget, the cancel checked per item. `NEXT` reads a
-    /// switch's new stream, only until its open; else the link's stream
-    /// (during a switch, the old one).
+    /// A read arm, only while nothing is pending: at most `share` of the
+    /// poll's `reads` left (at most [`READS`] items a poll, over both
+    /// arms), each spending tokio's budget, the cancel checked per item.
+    /// `NEXT` reads a switch's new stream, only until its open; else the
+    /// link's stream (during a switch, the old one).
     fn read<const NEXT: bool>(
         &mut self,
         cx: &mut Context<'_>,
         cancel: &Cancel,
         reads: &mut usize,
+        share: usize,
     ) -> Read {
         let mut read = Read::Idle;
-        while *reads > 0 {
+        let stop = reads.saturating_sub(share);
+        while *reads > stop {
             if !self.fifo.is_empty() || (NEXT && !self.machine.opening(true)) {
                 return read;
             }
@@ -753,15 +765,20 @@ impl<C: Connect, P: Protocol<C>> Supervisor<C, P> {
                 }
             }
         }
+        if *reads > 0 {
+            // This arm's share is spent; the other arm reads the rest.
+            return read;
+        }
         cx.waker().wake_by_ref();
         Read::Yield
     }
 
     /// The link's stream ended (`Finished`, `Failed` or the protocol's
-    /// `Ended`). During a switch that is the old stream: a stop closes the
-    /// link, any other end retires it.
+    /// `Ended`). While a switch's old stream is held that is the old
+    /// stream: a stop closes the link, any other end retires it. Once it
+    /// retired, an end the protocol gives is the new open's.
     fn ended(&mut self, at: Instant, end: Input<'_, C::Error>) {
-        let input = if !self.machine.switching() {
+        let input = if self.stream.is_none() || !self.machine.switching() {
             end
         } else if let Input::Ended(retry) = end {
             Input::OldEnded(Some(retry))

@@ -331,6 +331,8 @@ pub struct Knobs {
     /// Log each pushed value with the runtime's clock at its push
     /// ([`Rig::times`]).
     pub times: bool,
+    /// Answer a Stale state with `End(Stop(9))` after pushing it.
+    pub stop_at_stale: bool,
 }
 
 impl Default for Knobs {
@@ -344,6 +346,7 @@ impl Default for Knobs {
             plant: None,
             plant_all: false,
             times: false,
+            stop_at_stale: false,
         }
     }
 }
@@ -458,6 +461,10 @@ impl Protocol<Wire> for Feed {
     }
 
     fn state(&mut self, state: State) -> Delivery {
+        if self.knobs.stop_at_stale && state.phase() == Phase::Stale {
+            let _ = self.push(Ev::State(state));
+            return Delivery::End(Retry::Stop(9));
+        }
         if self.knobs.push_states {
             self.push(Ev::State(state))
         } else {
