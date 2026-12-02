@@ -600,6 +600,12 @@ struct HeadlessSurface {
     /// only, so the host's timing workloads step the same surface as before.
     #[cfg(test)]
     fail: Fail,
+    /// The thread's held wakes at the last present call: after the encode
+    /// and the hold, just before the call (F-584: a frame's held wake goes
+    /// out after its call, not between its encode and its call). In this
+    /// crate's own tests only.
+    #[cfg(test)]
+    held_at_call: Option<usize>,
 }
 
 /// A failure the next acquire, or the next present call, returns (F-584:
@@ -729,6 +735,8 @@ impl HeadlessSurface {
             gpu,
             #[cfg(test)]
             fail: Fail::default(),
+            #[cfg(test)]
+            held_at_call: None,
         }
     }
 
@@ -795,6 +803,10 @@ impl Present for HeadlessSurface {
             None => (submitted, GpuCostSample::Unmeasured, None),
             Some(gpu) => gpu.present(&self.clock, frame_id, call_at, submitted),
         };
+        #[cfg(test)]
+        {
+            self.held_at_call = Some(kui_types::wake_defer::counts().held);
+        }
         let drawable_id = self.drawable(at);
         Ok(Presentation {
             encoded: submitted,
@@ -2012,9 +2024,10 @@ mod tests {
 
     /// A paced frame whose hold has no room for its held wake (its encode
     /// used up the lead: less than the spin and the room is left), or that
-    /// has no hold (the call's instant has passed), wakes it once its present
-    /// call returns, before the frame's bookkeeping, as an unpaced frame
-    /// does: it is not kept to the scope's end (F-584, Fable B1).
+    /// has no hold (the call's instant has passed), still holds it at the
+    /// call and wakes it once its present call returns, before the frame's
+    /// bookkeeping, as an unpaced frame does: it is not kept to the scope's
+    /// end, nor woken between its encode and its call (F-584, Fable B1).
     #[test]
     fn a_paced_frame_with_no_room_in_its_hold_makes_its_held_wake_when_its_present_call_returns() {
         let _ui = kui_types::FramePath::Ui.enter();
@@ -2046,6 +2059,11 @@ mod tests {
                 "{case}: the present call's instant"
             );
             assert_eq!(core.encoded, [(1, 0)], "{case}: still held at the encode");
+            assert_eq!(
+                headless.window_loop.presenter().held_at_call,
+                Some(1),
+                "{case}: still held at the call, after the encode and the hold"
+            );
             assert_eq!(
                 core.seen,
                 [("build", 1, 0), ("presented_call", 0, 1)],
@@ -2205,7 +2223,8 @@ mod tests {
     /// call returns, before the frame's bookkeeping (an unpaced frame has no
     /// hold); an event handler's send is held through the same iteration's
     /// frame, and woken by the same flush. Each is still held at the frame's
-    /// encode, inside its work: none goes out before the call (F-497). Two
+    /// encode and at its present call, after the encode: none goes out
+    /// inside the frame's work, before the call (F-497). Two
     /// held in one iteration go out in one drain, and (`metrics`) each is
     /// counted: the counts are wakers, not drains (F-584).
     #[test]
@@ -2229,6 +2248,11 @@ mod tests {
             headless.core().encoded,
             [(1, 0)],
             "still held at the encode, before the call"
+        );
+        assert_eq!(
+            headless.window_loop.presenter().held_at_call,
+            Some(1),
+            "still held at the call, after the encode"
         );
         let after = wake_defer::counts();
         assert_eq!(after.deferred - before.deferred, 1);
@@ -2255,6 +2279,11 @@ mod tests {
             [(1, 1)],
             "the handler's still held at the encode"
         );
+        assert_eq!(
+            headless.window_loop.presenter().held_at_call,
+            Some(1),
+            "the handler's still held at the call"
+        );
         assert_eq!(wake_defer::counts().held, 0);
 
         // Two held in one iteration, made by one drain: each counts.
@@ -2278,6 +2307,11 @@ mod tests {
             headless.core().encoded,
             [(2, 2)],
             "both still held at the encode"
+        );
+        assert_eq!(
+            headless.window_loop.presenter().held_at_call,
+            Some(2),
+            "both still held at the call"
         );
         readings.assert_made_at(wake_defer::Exit::Call, 4, "three frames, four wakes");
     }
