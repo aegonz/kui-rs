@@ -24,9 +24,9 @@ const READS: usize = 32;
 /// Rounds of the arms one poll runs before it yields its worker (a
 /// protocol that ends every open at once, with a zero backoff).
 const ROUNDS: usize = 8;
-/// Turns of the pending FIFO one poll's drain takes before it yields its
-/// worker (a protocol whose `poll_space` says ready and whose `retry` says
-/// full, over and over).
+/// Turns of the pending FIFO one poll takes, over all its rounds, before
+/// the task yields its worker (a protocol whose `poll_space` says ready
+/// and whose `retry` says full, over and over).
 const TURNS: usize = 32;
 
 /// The UI's controls, as counters: newest-wins loses none, as the
@@ -59,7 +59,8 @@ pub struct Link<W> {
 impl<W: Send + 'static> Link<W> {
     /// Opens a link under `parent`: a child scope with `spec.close_grace`
     /// and one task, which connects at once with `want`. Fails once
-    /// `parent` has been cancelled.
+    /// `parent` has been cancelled: then no `protocol` method runs, and a
+    /// `Latest` set with [`Spec::publish`] reads Closed(Cancelled).
     ///
     /// Allocates the task, the probe and the two slots; each open later
     /// boxes its connect.
@@ -303,13 +304,16 @@ struct Supervisor<C: Connect, P: Protocol<C>> {
 /// without another poll: the probe and the `Latest` still read
 /// Closed(Cancelled).
 ///
-/// A task that panicked is dropped while the panic unwinds (tokio drops
-/// the future inside its poll). Then only the word is stored: the FIFO,
-/// the stream and the protocol are left alone, so a second panic cannot
-/// abort the process, and the press guard still refuses.
+/// Two drops store only the word, leaving the FIFO, the stream and the
+/// protocol alone:
+/// - a task that panicked, dropped while the panic unwinds (tokio drops
+///   the future inside its poll), so a second panic cannot abort the
+///   process, and the press guard still refuses;
+/// - a task never polled (`Link::open` under a cancelled parent drops it
+///   on the caller's thread), so the protocol runs only on the task.
 impl<C: Connect, P: Protocol<C>> Drop for Supervisor<C, P> {
     fn drop(&mut self) {
-        if !std::thread::panicking() {
+        if self.started && !std::thread::panicking() {
             self.close();
             return;
         }
@@ -399,10 +403,10 @@ impl<C: Connect, P: Protocol<C>> Supervisor<C, P> {
             self.poll_control(cx);
             self.feed(now(), Input::Start);
         }
-        let mut reads = READS;
+        let (mut reads, mut turns) = (READS, TURNS);
         for _ in 0..ROUNDS {
             let mut busy = self.poll_control(cx);
-            busy |= self.drain(cx);
+            busy |= self.drain(cx, &mut turns);
             busy |= self.poll_connect(cx);
             match self.read(cx, cancel, &mut reads) {
                 Read::Yield => {
@@ -468,15 +472,17 @@ impl<C: Connect, P: Protocol<C>> Supervisor<C, P> {
         self.seen = control;
     }
 
-    /// The pending FIFO, through `poll_space` and `retry`, at most
-    /// [`TURNS`] turns.
-    fn drain(&mut self, cx: &mut Context<'_>) -> bool {
+    /// The pending FIFO, through `poll_space` and `retry`, while the
+    /// poll's `turns` last. Once they run out with the FIFO not empty, the
+    /// task is woken and the other arms still run this round.
+    fn drain(&mut self, cx: &mut Context<'_>, turns: &mut usize) -> bool {
         let mut busy = false;
-        for turn in 0.. {
-            if turn == TURNS && !self.fifo.is_empty() {
+        while !self.fifo.is_empty() {
+            if *turns == 0 {
                 cx.waker().wake_by_ref();
-                return true;
+                break;
             }
+            *turns -= 1;
             let sink = match self.fifo.slots[0] {
                 None => break,
                 Some(Entry::Held { sink, .. }) => sink,
