@@ -431,7 +431,7 @@ impl tracing::Subscriber for Stderr {
                 || metadata.target().ends_with("host_calls")
                 || metadata.target().ends_with("::alert")
                 || metadata.target().ends_with("text_view")
-                || metadata.target().ends_with("menu_chords"))
+                || metadata.target().starts_with("kui_host::app::menu_chords"))
     }
 
     fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
@@ -460,7 +460,10 @@ fn main() -> ExitCode {
     let on = |armed: bool| if armed { "on" } else { "off" };
     let beep = tracing::enabled!(target: "kui_host::app::host_calls", tracing::Level::DEBUG);
     let search = tracing::enabled!(target: "kui_host::window::text_view", tracing::Level::DEBUG);
-    let prefilter = tracing::enabled!(target: "kui_host::app::menu_chords", tracing::Level::DEBUG);
+    // The prefilter's lines come from submodules of `menu_chords`: the
+    // switch's from `switch`, the walks' and activations' from `mac`.
+    let prefilter = tracing::enabled!(target: "kui_host::app::menu_chords::switch", tracing::Level::DEBUG)
+        && tracing::enabled!(target: "kui_host::app::menu_chords::mac", tracing::Level::DEBUG);
     println!("beep timing: {}", on(beep));
     println!("menu search timing: {}", on(search));
     println!("menu prefilter lines: {}", on(prefilter));
