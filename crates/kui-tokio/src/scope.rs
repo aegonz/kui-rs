@@ -35,7 +35,7 @@ use std::future::Future;
 use std::pin::pin;
 use std::sync::Arc;
 use std::task::Poll;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::runtime::Handle;
 use tokio_util::sync::CancellationToken;
@@ -143,6 +143,12 @@ impl Cancel {
     pub fn is_cancelled(&self) -> bool {
         self.0.is_cancelled()
     }
+
+    /// The cancel as an owned future, for a task written as one poll
+    /// function (a link's supervisor).
+    pub(crate) fn owned(&self) -> tokio_util::sync::WaitForCancellationFutureOwned {
+        self.0.clone().cancelled_owned()
+    }
 }
 
 impl fmt::Debug for Cancel {
@@ -186,6 +192,13 @@ impl Scope {
             grace: Duration::ZERO,
             ended: false,
         }
+    }
+
+    /// The runtime's clock now, as a `std` instant: tokio's clock, read in
+    /// the runtime's context (its paused clock in tests).
+    pub(crate) fn now(&self) -> Instant {
+        let _context = self.handle.enter();
+        tokio::time::Instant::now().into_std()
     }
 
     /// A scope that ends with this one (a tile's in a window's, a link's in

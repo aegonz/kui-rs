@@ -182,6 +182,9 @@ criterion = "0.8"
 tokio = { version = "1.54.1", default-features = false }
 # Cancellation tokens and the task tracker (`rt`).
 tokio-util = { version = "0.7.20", default-features = false }
+# The `Stream` trait a link's transport implements (kui-tokio's `link`,
+# MT-D1 KA3); tokio-util already reaches it.
+futures-core = { version = "0.3.32", default-features = false }
 
 # Third-party packages patched for KUI. Each copy's KUI-PATCH.md says what
 # changed and when to delete its entry and the copy.

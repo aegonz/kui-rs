@@ -31,6 +31,9 @@ tokio = { workspace = true, features = ["rt", "sync", "time"] }
 tokio-util = { workspace = true, features = ["rt"] }
 # The one log line a panicking task writes, on its worker.
 tracing.workspace = true
+# The `Stream` a link's transport gives (`link::Connect`), and nothing else
+# of the futures crates.
+futures-core.workspace = true
 
 [features]
 # The readings' capture hook (F-497 bar 1): a thread-local flag at the top
@@ -58,12 +61,22 @@ tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
 kui-app = { workspace = true, features = ["testing"] }
 # The counting allocator, allocations and frees by thread.
 kui-counters.workspace = true
+# The link's perfcheck rows (`benches/link.rs`): Criterion's timing and the
+# `[alloc-totals]` record the gate reads.
+criterion.workspace = true
+kui-perf-schema.workspace = true
 
 # The loom models of the outbox (`tests/loom_outbox.rs`), which only a
 # `RUSTFLAGS="--cfg loom"` build compiles. The version kui-core's and
 # kui-frame's models use, so the lock file gains no package.
 [target.'cfg(loom)'.dev-dependencies]
 loom = { version = "=0.7.2", features = ["checkpoint"] }
+
+# The link's rows for `cargo perfcheck`: `link/item` and `link/state`
+# (MT-D1 §6 MT-2 test 16).
+[[bench]]
+name = "link"
+harness = false
 
 # The readings (k-design §6, F-497): built only with the capture hook, which
 # nothing else enables.

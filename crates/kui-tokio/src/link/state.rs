@@ -131,6 +131,11 @@ impl Why {
 pub struct State(u64);
 
 impl State {
+    /// A link's word before its first open: `Connecting(Start)`, attempt
+    /// 0, generation 0. A desk's ordered copy and a `Latest<State>` start
+    /// from it; the link delivers no state for it.
+    pub const START: Self = Self::new(Phase::Connecting, Why::Start, 0, Gen(0));
+
     const WHY: u32 = 3;
     const STOP: u32 = 8;
     const ATTEMPT: u32 = 16;
@@ -188,6 +193,13 @@ impl State {
     /// The same state at generation `generation`.
     pub(crate) const fn with_generation(self, generation: Gen) -> Self {
         Self((self.0 & !(u64::MAX << Self::GEN)) | (generation.0 as u64) << Self::GEN)
+    }
+}
+
+impl Default for State {
+    /// [`Self::START`].
+    fn default() -> Self {
+        Self::START
     }
 }
 

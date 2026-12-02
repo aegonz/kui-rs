@@ -1454,9 +1454,12 @@ dependencies = [
 name = "kui-tokio"
 version = "0.32.1"
 dependencies = [
+ "criterion",
+ "futures-core",
  "kui-app",
  "kui-core",
  "kui-counters",
+ "kui-perf-schema",
  "kui-types",
  "libc",
  "loom",
