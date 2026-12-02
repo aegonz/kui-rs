@@ -8,6 +8,7 @@
 //! each mid-switch case and for a want keeping the run are at the end.
 
 use std::collections::{HashSet, VecDeque};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::{Duration, Instant};
 
 use kui_core::cells::{Changes, Latest, Word, Words};
@@ -293,6 +294,15 @@ impl World {
             &mut |_, _| unreachable!(),
         );
         check(&before, &self.m, &step, label);
+        // switch: a Live the sink took while it is still the link's is the
+        // probe's word, with one stream or two.
+        if state.is_live() && state == self.m.state {
+            assert_eq!(
+                self.m.published, state,
+                "{label:?}: switch: the sink took the link's {state:?}; the probe reads {:?}",
+                self.m.published
+            );
+        }
     }
 
     /// The sink takes an item of generation `gen`: never one older than
@@ -399,7 +409,7 @@ impl World {
 
     /// The world with its times relative to now, in whole seconds (the
     /// walk's buckets); the jitter's state is left out.
-    fn key(&self) -> impl std::hash::Hash + Eq + use<> {
+    fn key(&self) -> impl Hash + Eq + use<> {
         let rel = |t: Instant| {
             let ms = if t >= self.now {
                 (t - self.now).as_millis() as i64
@@ -611,6 +621,18 @@ fn walks(switch: bool) {
     }
 }
 
+/// A world's key in 128 bits: two SipHash passes, the second salted. A
+/// collision would leave one world unexplored; among the walk's few
+/// million keys its odds are below 2^-80.
+fn fingerprint(key: &impl Hash) -> u128 {
+    let mut a = DefaultHasher::new();
+    key.hash(&mut a);
+    let mut b = DefaultHasher::new();
+    0x9e37_79b9_7f4a_7c15_u64.hash(&mut b);
+    key.hash(&mut b);
+    (u128::from(a.finish()) << 64) | u128::from(b.finish())
+}
+
 /// Walks every state `spec`'s machine reaches under the model supervisor.
 fn walk(spec: &Spec) {
     let mut start = World {
@@ -624,11 +646,12 @@ fn walk(spec: &Spec) {
     start = start
         .feed(Input::Start, Retry::Backoff, Move::Later)
         .remove(0);
-    // A world is queued once, when first seen. A switch walk expands
-    // generations and attempts up to 2, not 3: its second stream multiplies
-    // the states. Every edge into the bound is still checked.
+    // A world is queued once, when first seen, and kept as its key's
+    // fingerprint. A switch walk expands generations and attempts up to 2,
+    // not 3: its second stream multiplies the states. Every edge into the
+    // bound is still checked.
     let bound: u16 = if spec.make_before_break { 2 } else { 3 };
-    let mut seen = HashSet::from([start.key()]);
+    let mut seen = HashSet::from([fingerprint(&start.key())]);
     let (mut queue, mut edges) = (VecDeque::from([start]), 0_u64);
     let mut phases = HashSet::new();
     let (mut switches, mut retired) = (0_u64, 0_u64);
@@ -644,7 +667,7 @@ fn walk(spec: &Spec) {
                 let small = next.m.state.generation().0 <= u32::from(bound)
                     && next.m.state.attempt() <= bound
                     && next.fifo.len() <= 2;
-                if small && seen.insert(next.key()) {
+                if small && seen.insert(fingerprint(&next.key())) {
                     queue.push_back(next);
                 }
             }

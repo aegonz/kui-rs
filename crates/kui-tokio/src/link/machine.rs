@@ -188,14 +188,23 @@ pub struct Spec {
     pub close_grace: Duration,
     /// A want on an open stream switches make-before-break: the old
     /// stream is still read and delivered while the new one opens, and
-    /// drops at its open, so the sink sees no gap. Off, the old stream
-    /// drops at the want (break-before-make), for a server that refuses a
-    /// client's second stream. Default on.
+    /// drops at its open. Off, the old stream drops at the want
+    /// (break-before-make), for a server that refuses a client's second
+    /// stream. Default on.
     ///
-    /// If the old stream ends during the switch, the link keeps its Live
-    /// with no stream until the new one opens or fails: for at most the
-    /// connect and open timeouts, or `stale_after` when it is shorter.
-    /// With none of the three set that wait is unbounded.
+    /// The sink sees no gap when the open is an item
+    /// ([`Self::open_timeout`] set): the old stream is read until the new
+    /// one's first item. Without an open timeout the new stream opens at
+    /// its connect, the old one drops there, and the sink waits for the
+    /// new stream's first item as after a break.
+    ///
+    /// If the old stream ends during the switch, the link stays Live with
+    /// no stream until the new one opens or fails, and a press guard
+    /// reading the probe passes meanwhile. The connect timeout bounds
+    /// that, then the open timeout, which counts only while the new stream
+    /// is read (not while a full sink holds the read). `stale_after` ends
+    /// the Live sooner, though no stream is read until the open or its
+    /// failure. With none of them set the wait is unbounded.
     pub make_before_break: bool,
     /// The optional `Latest` the published word is stored to as well as
     /// the probe: for lights, never for a press guard (it carries no wake
