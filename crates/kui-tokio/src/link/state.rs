@@ -168,8 +168,9 @@ impl State {
     }
 
     /// The open attempt: 0 for the first open after a healthy run, and one
-    /// more for each retry since (saturating). The reset is applied at the
-    /// next end, so a Live word keeps the attempt that opened it.
+    /// more for each retry since (saturating). The reset is applied when the
+    /// stream is dropped (an end, a want, a close), so a Live word keeps the
+    /// attempt that opened it.
     pub const fn attempt(self) -> u16 {
         (self.0 >> Self::ATTEMPT) as u16
     }

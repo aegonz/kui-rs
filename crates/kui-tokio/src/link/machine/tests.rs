@@ -502,19 +502,28 @@ fn check(before: &Machine, after: &Machine, step: &Step, label: Move) {
 
 #[test]
 fn the_reachable_state_walk_holds_every_invariant() {
-    let spec = Spec::default()
-        .seed(42)
-        .backoff(Backoff {
-            base: secs(1),
-            cap: secs(4),
-            reset_after: secs(6),
-        })
-        .connect_timeout(Some(secs(2)))
-        .open_timeout(Some(secs(2)))
-        .stale_after(Some(secs(2)))
-        .dead_after(Some(secs(4)));
+    // With an open timeout, and without one: then a stream opens at
+    // connect, and a connect that overlaps a drain opens it during a pause.
+    for open_timeout in [Some(secs(2)), None] {
+        let spec = Spec::default()
+            .seed(42)
+            .backoff(Backoff {
+                base: secs(1),
+                cap: secs(4),
+                reset_after: secs(6),
+            })
+            .connect_timeout(Some(secs(2)))
+            .open_timeout(open_timeout)
+            .stale_after(Some(secs(2)))
+            .dead_after(Some(secs(4)));
+        walk(&spec);
+    }
+}
+
+/// Walks every state `spec`'s machine reaches under the model supervisor.
+fn walk(spec: &Spec) {
     let mut start = World {
-        m: Machine::new(&spec),
+        m: Machine::new(spec),
         now: Instant::now(),
         fifo: VecDeque::new(),
         stream: 0,
@@ -544,7 +553,8 @@ fn the_reachable_state_walk_holds_every_invariant() {
         }
     }
     eprintln!(
-        "the walk: {} states, {edges} edges, phases {phases:?}",
+        "the walk, open timeout {:?}: {} states, {edges} edges, phases {phases:?}",
+        spec.open_timeout,
         seen.len()
     );
     assert_eq!(phases.len(), 5, "every phase is reached: {phases:?}");
@@ -739,40 +749,14 @@ fn backoff_is_bounded_seeded_and_reset_by_a_healthy_run_and_a_kick() {
         let start = r.go(Input::Connected);
         assert_eq!(start.state.attempt(), 1);
         let t = r.now - r.t0;
+        // An item late in the run: the run counts from the open.
+        r.at(t + live - secs(1));
+        r.go(Input::Item(r.now));
         let step = r.at(t + live).go(Input::Finished);
         assert_eq!(
             step.action == Action::Reopen,
             reset,
             "live for {live:?}: {step:?}"
-        );
-    }
-
-    // So does a want after a healthy run; one a nanosecond short does not.
-    for (live, reset) in [
-        (backoff.reset_after, true),
-        (backoff.reset_after - Duration::from_nanos(1), false),
-    ] {
-        let mut r = Rig::new(&Spec::default().seed(3).connect_timeout(None));
-        r.go(Input::Start);
-        for _ in 0..3 {
-            r.go(Input::Refused(&Oops));
-            r.fire();
-        }
-        let open = r.go(Input::Connected);
-        assert_eq!((open.state.phase(), open.state.attempt()), (Phase::Live, 3));
-        let t = r.now - r.t0;
-        let want = r.at(t + live).go(Input::Want);
-        assert_eq!(
-            (want.state.attempt(), want.action),
-            (if reset { 0 } else { 3 }, Action::Reopen),
-            "live for {live:?}"
-        );
-        r.retry = Retry::Now;
-        let step = r.go(Input::Refused(&Oops));
-        assert_eq!(
-            step.action == Action::Reopen,
-            reset,
-            "a want after {live:?} of Live: {step:?}"
         );
     }
 
@@ -801,6 +785,70 @@ fn backoff_is_bounded_seeded_and_reset_by_a_healthy_run_and_a_kick() {
         r.at(t + backoff.base).go(Input::Kick).action,
         Action::Connect,
         "after base"
+    );
+}
+
+#[test]
+fn a_want_a_close_and_a_stale_run_count_a_healthy_run() {
+    let backoff = Backoff::default();
+    // A want and a close after a healthy run reset the count; ones a
+    // nanosecond short do not.
+    for (live, reset) in [
+        (backoff.reset_after, true),
+        (backoff.reset_after - Duration::from_nanos(1), false),
+    ] {
+        // Live at attempt 3 for `live`, an item read a second before its end.
+        let healthy = || {
+            let mut r = Rig::new(&Spec::default().seed(3).connect_timeout(None));
+            r.go(Input::Start);
+            for _ in 0..3 {
+                r.go(Input::Refused(&Oops));
+                r.fire();
+            }
+            let open = r.go(Input::Connected);
+            assert_eq!((open.state.phase(), open.state.attempt()), (Phase::Live, 3));
+            let t = r.now - r.t0;
+            r.at(t + live - secs(1));
+            r.go(Input::Item(r.now));
+            r.at(t + live);
+            r
+        };
+        let attempt = if reset { 0 } else { 3 };
+        let mut r = healthy();
+        let want = r.go(Input::Want);
+        assert_eq!(
+            (want.state.attempt(), want.action),
+            (attempt, Action::Reopen),
+            "live for {live:?}"
+        );
+        r.retry = Retry::Now;
+        let step = r.go(Input::Refused(&Oops));
+        assert_eq!(
+            step.action == Action::Reopen,
+            reset,
+            "a want after {live:?} of Live: {step:?}"
+        );
+        let close = healthy().go(Input::Close);
+        assert_eq!(
+            (close.state.why(), close.state.attempt()),
+            (Why::Cancelled, attempt),
+            "a close after {live:?} of Live"
+        );
+    }
+
+    // A run that went Stale counts too: the stream stayed open.
+    let mut r = Rig::new(&Spec::default().seed(3).stale_after(Some(secs(2))));
+    r.retry = Retry::Now;
+    r.go(Input::Start);
+    r.go(Input::Refused(&Oops));
+    assert_eq!(r.go(Input::Connected).state.attempt(), 1);
+    assert_eq!(r.fire().state.phase(), Phase::Stale);
+    let step = r.at(backoff.reset_after).go(Input::Finished);
+    assert_eq!(
+        step.action,
+        Action::Reopen,
+        "a Stale run of {:?}",
+        backoff.reset_after
     );
 }
 
@@ -937,6 +985,22 @@ fn silence_limits_are_per_link() {
         step.state,
         State::new(Phase::Live, Why::None, 0, Gen(1)),
         "Live on the first read"
+    );
+
+    // A stream that opens during a pause: the dead clock counts from the
+    // open, not from the pause, once the read goes on. Paused at 1 s, a wake
+    // at 2 s, open at connect at 10 s, the read on at 30 s: dead at 75 s.
+    let mut r = Rig::new(&Spec::default().seed(1).dead_after(Some(secs(45))));
+    r.live();
+    r.at(secs(1)).go(Input::Paused);
+    r.at(secs(2)).go(Input::Woke);
+    let open = r.at(secs(10)).go(Input::Connected);
+    assert_eq!((open.state.phase(), open.deadline), (Phase::Live, None));
+    let step = r.at(secs(30)).go(Input::Resumed);
+    assert_eq!(
+        step.deadline,
+        Some(r.t0 + secs(75)),
+        "dead counts reading only"
     );
 }
 
@@ -1210,40 +1274,36 @@ fn classify_sees_each_end_and_after_is_bounded() {
     let t0 = Instant::now();
     let start = |m: &mut Machine| m.step(t0, Input::<Oops>::Start, &mut |_, _| unreachable!());
 
-    // A refused connect, a short run and a healthy one.
+    // A refused connect, a short run and a healthy one, each run with an
+    // item read a second before its end: a run counts from its open. The
+    // healthy one ends in a stop, at attempt 0.
     let (mut m, mut seen) = (Machine::new(&spec()), Vec::new());
     start(&mut m);
-    judged(
+    let mut feed =
+        |m: &mut Machine, at: Instant, input, retry| judged(m, at, input, retry, &mut seen);
+    feed(&mut m, t0 + secs(1), Input::Refused(&Oops), Retry::Now);
+    feed(&mut m, t0 + secs(2), Input::Connected, Retry::Now);
+    feed(
         &mut m,
-        t0 + secs(1),
-        Input::Refused(&Oops),
+        t0 + secs(21),
+        Input::Item(t0 + secs(21)),
         Retry::Now,
-        &mut seen,
     );
-    judged(
-        &mut m,
-        t0 + secs(2),
-        Input::Connected,
-        Retry::Now,
-        &mut seen,
-    );
-    let step = judged(
-        &mut m,
-        t0 + secs(22),
-        Input::Finished,
-        Retry::Backoff,
-        &mut seen,
-    );
+    let step = feed(&mut m, t0 + secs(22), Input::Finished, Retry::Backoff);
     let until = step.deadline.expect("a wait");
-    judged(&mut m, until, Input::Fired, Retry::Backoff, &mut seen);
-    judged(&mut m, until, Input::Connected, Retry::Backoff, &mut seen);
+    feed(&mut m, until, Input::Fired, Retry::Backoff);
+    feed(&mut m, until, Input::Connected, Retry::Backoff);
     assert_eq!(m.state().attempt(), 2);
-    judged(
+    feed(
         &mut m,
-        until + secs(60),
-        Input::Finished,
+        until + secs(59),
+        Input::Item(until + secs(59)),
         Retry::Backoff,
-        &mut seen,
+    );
+    let closed = feed(&mut m, until + secs(60), Input::Finished, Retry::Stop(1));
+    assert_eq!(
+        closed.state,
+        State::new(Phase::Closed, Why::Stopped(1), 0, Gen(2))
     );
     assert_eq!(
         seen,
