@@ -6,6 +6,30 @@
 //! (connecting, live, stale, reconnecting, closed), [`Why`] it is there, the
 //! attempt it is on and the data generation ([`Gen`]) it last delivered.
 //!
+//! **The pieces.** The app gives a transport ([`Connect`]: one server
+//! stream per request) and a protocol ([`Protocol`]: it builds each open's
+//! request from the want, judges the items and delivers them and the
+//! link's [`State`] into its sinks). [`Link::open`] starts one task, the
+//! supervisor, in a child scope; the UI keeps the [`Link`] in the state
+//! that owns the sinks and changes the want with [`Link::set_want`].
+//!
+//! **The state, three ways** (MT-D1 D2): the [`Probe`] reads it now, on
+//! any thread, with no lock and no mark, and is what a press checks
+//! ([`fresh_at_press`]); an optional `Latest` ([`Spec::publish`]) marks
+//! the views that draw it; and [`Protocol::state`] delivers it in order
+//! with the data, which is what a desk applies.
+//!
+//! **Order.** One task delivers every item and every state. A state that
+//! leaves Live is published at once; a `Live` only once the ordered sink
+//! took it, so a reader of the probe never sees a generation the sink has
+//! not. A full sink stops the read (at most three entries wait); a sink
+//! that closed counts its entry as delivered.
+//!
+//! **Costs.** Nothing runs on a frame: the link has no frame hook. Per
+//! item on the worker: one clock read, tokio's budget check, up to three
+//! atomic stores and the protocol's calls, with no allocation and no lock
+//! in KUI. Per open: one box for the connect.
+//!
 //! This module holds the link's rules as plain values:
 //! - [`State`], the packed word, readable from any thread and storable in a
 //!   one-word `Latest`;
@@ -44,7 +68,13 @@
 //! 1 s to 30 s, connect 10 s, open 5 s, stale 20 s, dead 45 s.
 
 mod machine;
+mod probe;
+mod protocol;
 mod state;
+mod supervisor;
 
 pub use machine::{Backoff, ClassifyCx, End, Retry, Spec, Stage};
+pub use probe::{Probe, fresh_at_press};
+pub use protocol::{Connect, Delivery, Gone, Open, Opening, Protocol, Rx, SinkId};
 pub use state::{Gen, Phase, State, Why};
+pub use supervisor::Link;

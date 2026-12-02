@@ -17,6 +17,8 @@
 use std::hash::{BuildHasher, RandomState};
 use std::time::{Duration, Instant};
 
+use kui_core::cells::LatestTx;
+
 use super::state::{Gen, Phase, State, Why};
 
 /// The longest wait a [`Retry::After`] gives: one day.
@@ -140,8 +142,8 @@ impl Default for Backoff {
     }
 }
 
-/// A link's limits. Each timeout and silence limit is per link and off
-/// with `None`.
+/// A link's limits and options. Each timeout and silence limit is per link
+/// and off with `None`.
 #[non_exhaustive]
 #[derive(Debug)]
 pub struct Spec {
@@ -165,6 +167,13 @@ pub struct Spec {
     /// half-open connection is then found only by the transport's
     /// keepalive.
     pub dead_after: Option<Duration>,
+    /// How long the link's task has after its owner drops it before the
+    /// runtime ends it. Default 250 ms.
+    pub close_grace: Duration,
+    /// The optional `Latest` the published word is stored to as well as
+    /// the probe: for lights, never for a press guard (it carries no wake
+    /// mark). Set with [`Self::publish`].
+    publish: Option<LatestTx<State>>,
 }
 
 impl Default for Spec {
@@ -176,6 +185,8 @@ impl Default for Spec {
             open_timeout: None,
             stale_after: None,
             dead_after: None,
+            close_grace: Duration::from_millis(250),
+            publish: None,
         }
     }
 }
@@ -216,6 +227,24 @@ impl Spec {
         self.dead_after = limit;
         self
     }
+
+    /// Sets [`Self::close_grace`].
+    pub fn close_grace(mut self, grace: Duration) -> Self {
+        self.close_grace = grace;
+        self
+    }
+
+    /// Also stores the published word to `tx`. Create its `Latest` with
+    /// [`State::START`].
+    pub fn publish(mut self, tx: LatestTx<State>) -> Self {
+        self.publish = Some(tx);
+        self
+    }
+
+    /// The `Latest`'s end, for the link's task.
+    pub(crate) fn take_publish(&mut self) -> Option<LatestTx<State>> {
+        self.publish.take()
+    }
 }
 
 /// The link's jitter: SplitMix64 from the spec's seed.
@@ -239,7 +268,6 @@ impl Rng {
 }
 
 /// What the supervisor does now, besides waiting for its timer.
-#[allow(dead_code, reason = "the supervisor (MT-2) matches on it")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Action {
     /// Nothing.
@@ -253,7 +281,6 @@ pub(crate) enum Action {
 }
 
 /// What one input did.
-#[allow(dead_code, reason = "the supervisor (MT-2) reads it")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Step {
     /// The machine's state after the input.
@@ -270,7 +297,6 @@ pub(crate) struct Step {
 
 /// What happened. Each comes with the time it happened (the step's `now`);
 /// an input that does not apply where the machine is changes nothing.
-#[allow(dead_code, reason = "the supervisor (MT-2) feeds every input")]
 #[derive(Debug)]
 pub(crate) enum Input<'a, E> {
     /// The link starts: its first open.
@@ -363,7 +389,6 @@ struct Limits {
 }
 
 /// The link's state machine (MT-D1 §3.2): pure, one input at a time.
-#[allow(dead_code, reason = "the supervisor (MT-2) drives it")]
 #[derive(Clone, Debug)]
 pub(crate) struct Machine {
     limits: Limits,
@@ -381,7 +406,6 @@ pub(crate) struct Machine {
     last_kick: Option<Instant>,
 }
 
-#[allow(dead_code, reason = "the supervisor (MT-2) drives it")]
 impl Machine {
     /// A machine for `spec`, not started: `Connecting(Start)`, generation 0.
     pub(crate) fn new(spec: &Spec) -> Self {
@@ -409,8 +433,9 @@ impl Machine {
         self.state
     }
 
-    /// The word the probe holds.
-    pub(crate) fn published(&self) -> State {
+    /// The word the probe holds (the supervisor reads it off each step).
+    #[cfg(test)]
+    pub(crate) const fn published(&self) -> State {
         self.published
     }
 
@@ -561,8 +586,18 @@ impl Machine {
         )
     }
 
+    /// True while the stream is open (Live or Stale).
+    pub(crate) const fn streaming(&self) -> bool {
+        matches!(self.doing, Doing::Stream(_))
+    }
+
+    /// True while a connected stream waits for the item that opens it.
+    pub(crate) const fn opening(&self) -> bool {
+        matches!(self.doing, Doing::Open { .. })
+    }
+
     /// True while a connected stream is read (opening or open).
-    fn reading(&self) -> bool {
+    pub(crate) const fn reading(&self) -> bool {
         matches!(self.doing, Doing::Open { .. } | Doing::Stream(_))
     }
 
@@ -745,7 +780,7 @@ impl Machine {
     }
 
     /// When the timer should fire next.
-    fn deadline(&self) -> Option<Instant> {
+    pub(crate) fn deadline(&self) -> Option<Instant> {
         match self.doing {
             Doing::Wait { until } => Some(until),
             Doing::Connect { deadline } => deadline,
