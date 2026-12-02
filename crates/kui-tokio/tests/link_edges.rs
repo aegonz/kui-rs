@@ -280,12 +280,12 @@ impl Protocol<Wire> for CancelAt {
     }
 }
 
-/// The cancel is checked per item: a cancel taken while the read arm
-/// runs on an always-ready stream stops it before the next item, and the
-/// link closes. The copy that checks it only at the top of each poll reads
-/// on to the cap.
+/// A cancel taken while the read arm runs on an always-ready stream is
+/// taken within a poll's 32 items: the arm reads on to the poll's cap,
+/// then the task's next poll takes the cancel and the link closes. The
+/// copies that lift the cap or skip the cancel at the poll's top read on.
 #[test]
-fn a_cancel_during_a_read_stops_it_at_the_next_item() {
+fn a_cancel_during_a_read_is_taken_within_32_items() {
     let rt = paused_runtime();
     let parent = Arc::new(Mutex::new(Scope::new(rt.handle())));
     let protocol = CancelAt {
@@ -295,7 +295,12 @@ fn a_cancel_during_a_read_stops_it_at_the_next_item() {
     let link =
         Link::open(&lock(&parent), Wire::endless(), protocol, 1, spec()).expect("an open scope");
     settle(&rt);
-    assert_eq!(link.probe().received(), 5);
+    let read = link.probe().received();
+    eprintln!("a cancel at the 5th item: {read} items read");
+    assert!(
+        (5..=5 + 32).contains(&read),
+        "{read} items read: the cancel came at the 5th"
+    );
     assert_eq!(link.state().phase(), Phase::Closed);
 }
 

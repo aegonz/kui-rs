@@ -41,10 +41,10 @@
 //! old stream first, for a server that refuses a second one.
 //!
 //! **Costs.** Nothing runs on a frame: the link has no frame hook. Per
-//! item on the worker: one clock read, tokio's budget check, the cancel
-//! check (tokio-util's token, an uncontended mutex), up to three atomic
-//! stores and the protocol's calls, with no allocation and no lock in
-//! KUI. Per open, a switch's included: one box for the connect. During a
+//! item on the worker: one clock read, tokio's budget check, up to three
+//! atomic stores and the protocol's calls, with no allocation and no lock
+//! in KUI. A cancel is taken at the task's next poll, within a poll's 32
+//! items. Per open, a switch's included: one box for the connect. During a
 //! switch both streams are read, the new one first and, while the old one
 //! is held, with at most half of each poll's reads.
 //!
