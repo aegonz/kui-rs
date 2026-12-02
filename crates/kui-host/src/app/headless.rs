@@ -596,6 +596,20 @@ struct HeadlessSurface {
     /// returned none, it folded away (about 80 instructions of the unpaced
     /// pointer frame, F-339).
     gpu: Option<Box<GpuEnds>>,
+    /// Failures a test plants, each taken once: in this crate's own tests
+    /// only, so the host's timing workloads step the same surface as before.
+    #[cfg(test)]
+    fail: Fail,
+}
+
+/// A failure the next acquire, or the next present call, returns (F-584:
+/// the window loop's held-wake exits). The present call fails before it
+/// encodes or holds, as the window's surface does when it has no drawable.
+#[cfg(test)]
+#[derive(Debug, Default)]
+struct Fail {
+    acquire: Option<SlotOutcome>,
+    present: Option<SlotOutcome>,
 }
 
 /// A paced surface's frames on the GPU, each taking a fixed time.
@@ -713,6 +727,8 @@ impl HeadlessSurface {
             glass_depth: None,
             last_glass: None,
             gpu,
+            #[cfg(test)]
+            fail: Fail::default(),
         }
     }
 
@@ -756,6 +772,10 @@ impl Present for HeadlessSurface {
     type Target = ();
 
     fn acquire(&mut self) -> Result<(), SlotOutcome> {
+        #[cfg(test)]
+        if let Some(outcome) = self.fail.acquire.take() {
+            return Err(outcome);
+        }
         Ok(())
     }
 
@@ -765,6 +785,10 @@ impl Present for HeadlessSurface {
         call_at: Option<Instant>,
         encode: impl FnOnce(&mut ()),
     ) -> Result<Presentation, SlotOutcome> {
+        #[cfg(test)]
+        if let Some(outcome) = self.fail.present.take() {
+            return Err(outcome);
+        }
         encode(&mut ());
         let submitted = self.clock.now();
         let (at, gpu_cost, gpu_newest) = match self.gpu.as_deref_mut() {
@@ -1400,14 +1424,18 @@ mod tests {
         event: bool,
         build: bool,
         next_wake: bool,
+        /// The covered window's ingest.
+        ingest: bool,
+        /// The core's `presented_call`: after the present call's flush.
+        presented_call: bool,
         /// The build unwinds after its send.
         unwind: bool,
     }
 
     /// A stub whose app code sends where [`Sends`] says. `seen` holds each
-    /// send and each present call: where, the wakes held on the thread
-    /// after it, and the wakes made by then. `presents` holds what each
-    /// build returned: whether its frame presents.
+    /// send, each present call and each skipped frame: where, the wakes
+    /// held on the thread after it, and the wakes made by then. `presents`
+    /// holds what each build returned: whether its frame presents.
     struct WakingCore {
         inner: StubCore,
         count: Arc<Count>,
@@ -1470,13 +1498,28 @@ mod tests {
             built
         }
 
+        fn ingest(&mut self, now: Instant) {
+            if self.sends.ingest {
+                self.send("ingest");
+            }
+            UiCore::<()>::ingest(&mut self.inner, now);
+        }
+
         fn encode(&mut self, target: &mut ()) {
             UiCore::<()>::encode(&mut self.inner, target);
         }
 
         fn presented_call(&mut self, record: &FrameTimings) {
+            if self.sends.presented_call {
+                wake_defer::wake(self.waker.clone());
+            }
             self.note("presented_call");
             UiCore::<()>::presented_call(&mut self.inner, record);
+        }
+
+        fn skipped(&mut self, frame_id: u64, outcome: SlotOutcome) {
+            self.note("skipped");
+            UiCore::<()>::skipped(&mut self.inner, frame_id, outcome);
         }
     }
 
@@ -1550,6 +1593,75 @@ mod tests {
         }
     }
 
+    /// [`refresh_by_iteration`] on a [`WakingCore`]: what the thread read as
+    /// the iteration in which the core first sent or noted returned. The
+    /// wakes made by then, the wakes still held, and the drains in a hold
+    /// since `before`.
+    fn refresh_to_first_note(
+        headless: &mut HeadlessLoop<WakingCore>,
+        before: &wake_defer::Counts,
+    ) -> Option<(usize, usize, u64)> {
+        let mut at_return = None;
+        refresh_by_iteration(headless, |headless, _| {
+            if at_return.is_none() && !headless.core().seen.is_empty() {
+                let counts = wake_defer::counts();
+                at_return = Some((
+                    headless.core().woken(),
+                    counts.held,
+                    counts.flushed_in_hold - before.flushed_in_hold,
+                ));
+            }
+        });
+        at_return
+    }
+
+    /// This thread's deferral counts and (`metrics`) where its held wakes
+    /// went out, read before a step (F-584).
+    struct Readings {
+        counts: wake_defer::Counts,
+        #[cfg(feature = "metrics")]
+        exits: wake_defer::Exits,
+    }
+
+    impl Readings {
+        fn now() -> Self {
+            Self {
+                counts: wake_defer::counts(),
+                #[cfg(feature = "metrics")]
+                exits: wake_defer::exits(),
+            }
+        }
+
+        /// Since this reading: `n` wakes were held and are made, none is
+        /// held now, none overflowed, none was made at once on the UI
+        /// thread, and (`metrics`) all `n` went out at `exit`, so the exits
+        /// add up to the wakes held.
+        #[track_caller]
+        fn assert_made_at(&self, exit: wake_defer::Exit, n: u64, label: &str) {
+            let after = wake_defer::counts();
+            let deferred = after.deferred - self.counts.deferred;
+            assert_eq!(deferred, n, "{label}: wakes held");
+            assert_eq!(after.held, 0, "{label}: none left held");
+            assert_eq!(
+                (after.overflowed, after.direct_on_ui),
+                (self.counts.overflowed, self.counts.direct_on_ui),
+                "{label}: none overflowed or made at once on the UI thread"
+            );
+            #[cfg(feature = "metrics")]
+            {
+                let exits = wake_defer::exits().since(&self.exits);
+                assert_eq!(exits.get(exit), n, "{label}: made at {exit:?}: {exits:?}");
+                assert_eq!(
+                    exits.total(),
+                    deferred,
+                    "{label}: the exits add up to the wakes held: {exits:?}"
+                );
+            }
+            #[cfg(not(feature = "metrics"))]
+            let _ = exit;
+        }
+    }
+
     /// k-design Amendment G.6's product guard: a build that sends to a
     /// parked task and then has nothing to present (a clean frame, as the
     /// window probe's go 0 built) makes no present call, so neither the
@@ -1559,6 +1671,7 @@ mod tests {
     /// hold, on the scheduler's slots and paced alike.
     #[test]
     fn a_clean_builds_held_wake_is_made_by_the_time_its_iteration_returns() {
+        let _ui = kui_types::FramePath::Ui.enter();
         for paced in [false, true] {
             let mut headless = waking_loop_on(
                 paced,
@@ -1568,6 +1681,7 @@ mod tests {
                 },
             );
             headless.core_mut().inner.set_clean(true);
+            let readings = Readings::now();
             let before = wake_defer::counts();
             let calls = headless.core().inner.presented_calls();
             headless.next_refresh();
@@ -1606,6 +1720,380 @@ mod tests {
                 "paced {paced}"
             );
             assert_eq!(core.woken(), 1, "paced {paced}: made once");
+            readings.assert_made_at(wake_defer::Exit::Clean, 1, &format!("paced {paced}"));
+        }
+    }
+
+    // F-584: every way out of an iteration that holds a wake, one test
+    // each, on the scheduler's slots and paced. Each asserts the wake is
+    // made by the time the iteration that held it returns, and (`metrics`)
+    // that it was counted at that way out, so the exits add up to the wakes
+    // held. Each enters `FramePath::Ui`, so a wake made at once would be
+    // counted (`direct_on_ui`) and fail it.
+
+    /// A frame no event started (a demand on the wake slot, as a cell or a
+    /// feed makes) runs its build in the scope its own step opens: on the
+    /// slots `slot_step`'s Produce, paced `paced_step`'s Start. A clean
+    /// build's held wake is then made as that iteration returns.
+    #[test]
+    fn a_build_no_event_started_holds_its_wake_in_its_steps_own_scope() {
+        let _ui = kui_types::FramePath::Ui.enter();
+        for paced in [false, true] {
+            let mut headless = waking_loop_on(
+                paced,
+                Sends {
+                    build: true,
+                    ..Sends::default()
+                },
+            );
+            headless.core_mut().inner.set_clean(true);
+            let before = Readings::now();
+            headless.next_refresh();
+            headless.wake().signal(WakeReason::PAINT);
+            let at_return = refresh_to_first_note(&mut headless, &before.counts);
+            let core = headless.core();
+            assert_eq!(core.presents, [false], "paced {paced}: one clean build");
+            assert_eq!(
+                core.seen,
+                [("build", 1, 0)],
+                "paced {paced}: held in the build, with no event's scope open"
+            );
+            assert_eq!(at_return, Some((1, 0, 0)), "paced {paced}");
+            before.assert_made_at(wake_defer::Exit::Clean, 1, &format!("paced {paced}"));
+        }
+    }
+
+    /// A frame whose drawable acquire fails presents nothing: the build's
+    /// held wake is made as the iteration returns, after the core heard of
+    /// the skip.
+    #[test]
+    fn a_failed_acquires_held_wake_is_made_by_the_time_its_iteration_returns() {
+        let _ui = kui_types::FramePath::Ui.enter();
+        for paced in [false, true] {
+            let mut headless = waking_loop_on(
+                paced,
+                Sends {
+                    build: true,
+                    ..Sends::default()
+                },
+            );
+            // Not transient: the loop owes no re-produce, so one frame.
+            headless.window_loop.presenter_mut().fail.acquire = Some(SlotOutcome::NotVsynced);
+            let presents = headless.presents();
+            let before = Readings::now();
+            headless.next_refresh();
+            headless.pointer_move(1.0, 0.0);
+            let at_return = refresh_to_first_note(&mut headless, &before.counts);
+            let core = headless.core();
+            assert_eq!(core.presents, [true], "paced {paced}: one build");
+            assert_eq!(
+                core.seen,
+                [("build", 1, 0), ("skipped", 1, 0)],
+                "paced {paced}: held through the skip"
+            );
+            assert_eq!(headless.presents(), presents, "paced {paced}: no present");
+            assert_eq!(at_return, Some((1, 0, 0)), "paced {paced}");
+            before.assert_made_at(
+                wake_defer::Exit::AcquireFailed,
+                1,
+                &format!("paced {paced}"),
+            );
+        }
+    }
+
+    /// A frame whose present call fails (before its encode and its hold)
+    /// neither holds nor flushes after a call: the build's held wake is made
+    /// as the iteration returns.
+    #[test]
+    fn a_failed_present_calls_held_wake_is_made_by_the_time_its_iteration_returns() {
+        let _ui = kui_types::FramePath::Ui.enter();
+        for paced in [false, true] {
+            let mut headless = waking_loop_on(
+                paced,
+                Sends {
+                    build: true,
+                    ..Sends::default()
+                },
+            );
+            headless.window_loop.presenter_mut().fail.present = Some(SlotOutcome::NotVsynced);
+            let (presents, encoded) = (headless.presents(), headless.core().inner.encoded());
+            let before = Readings::now();
+            headless.next_refresh();
+            headless.pointer_move(1.0, 0.0);
+            let at_return = refresh_to_first_note(&mut headless, &before.counts);
+            let core = headless.core();
+            assert_eq!(core.presents, [true], "paced {paced}: one build");
+            assert_eq!(
+                core.seen,
+                [("build", 1, 0), ("skipped", 1, 0)],
+                "paced {paced}: held through the failed call"
+            );
+            assert_eq!(
+                (headless.presents(), core.inner.encoded()),
+                (presents, encoded),
+                "paced {paced}: nothing encoded or presented"
+            );
+            assert_eq!(at_return, Some((1, 0, 0)), "paced {paced}");
+            before.assert_made_at(
+                wake_defer::Exit::PresentFailed,
+                1,
+                &format!("paced {paced}"),
+            );
+        }
+    }
+
+    /// A covered window builds nothing: an inbox that fills wakes it to
+    /// ingest at once (no event), in the scope the slot step's Ingest opens.
+    /// The ingest's held wake is made as that iteration returns.
+    #[test]
+    fn a_covered_ingests_held_wake_is_made_by_the_time_its_iteration_returns() {
+        let _ui = kui_types::FramePath::Ui.enter();
+        for paced in [false, true] {
+            let mut headless = waking_loop_on(paced, Sends::default());
+            headless.next_refresh();
+            headless.send(WindowEvent::Occluded { occluded: true });
+            headless.refresh();
+            assert!(headless.activity().occluded, "paced {paced}: covered");
+            let core = headless.core_mut();
+            core.sends = Sends {
+                ingest: true,
+                ..Sends::default()
+            };
+            let (built, ingests) = (core.inner.built(), core.inner.ingests());
+            let before = Readings::now();
+            headless.next_refresh();
+            headless.wake().signal(WakeReason::FILLING);
+            let at_return = refresh_to_first_note(&mut headless, &before.counts);
+            let core = headless.core();
+            assert_eq!(
+                (core.inner.built(), core.inner.ingests()),
+                (built, ingests + 1),
+                "paced {paced}: one ingest and no build"
+            );
+            assert_eq!(core.seen, [("ingest", 1, 0)], "paced {paced}: held");
+            assert_eq!(at_return, Some((1, 0, 0)), "paced {paced}");
+            before.assert_made_at(wake_defer::Exit::Ingest, 1, &format!("paced {paced}"));
+        }
+    }
+
+    /// An event that asks for no frame (the window entering its own
+    /// presentation again) runs its handler in the event drain's scope; the
+    /// iteration builds nothing and parks, and the handler's held wake is
+    /// made as it returns, before the park.
+    #[test]
+    fn an_event_iteration_with_no_frame_makes_its_held_wake_before_it_parks() {
+        let _ui = kui_types::FramePath::Ui.enter();
+        for paced in [false, true] {
+            let mut headless = waking_loop_on(
+                paced,
+                Sends {
+                    event: true,
+                    ..Sends::default()
+                },
+            );
+            let built = headless.core().inner.built();
+            let before = Readings::now();
+            headless.next_refresh();
+            headless.send(WindowEvent::PresentationChanged {
+                presentation: crate::window::WindowPresentation::Windowed,
+            });
+            let mut at_return = None;
+            refresh_by_iteration(&mut headless, |headless, iteration| {
+                if at_return.is_none() && !headless.core().seen.is_empty() {
+                    let counts = wake_defer::counts();
+                    at_return = Some((iteration, headless.core().woken(), counts.held));
+                }
+            });
+            let core = headless.core();
+            assert_eq!(core.inner.built(), built, "paced {paced}: no build");
+            assert_eq!(core.seen, [("event", 1, 0)], "paced {paced}: held");
+            assert_eq!(
+                at_return,
+                Some((Iteration::Park, 1, 0)),
+                "paced {paced}: made as the iteration returns to park"
+            );
+            before.assert_made_at(wake_defer::Exit::NoFrame, 1, &format!("paced {paced}"));
+        }
+    }
+
+    /// A wake made after the present call's flush (in the core's
+    /// `presented_call`, as kui-app's rehover and probe hooks run) is held
+    /// to the iteration's end, and made as it returns.
+    #[test]
+    fn a_wake_after_the_present_calls_flush_is_made_by_the_time_its_iteration_returns() {
+        let _ui = kui_types::FramePath::Ui.enter();
+        for paced in [false, true] {
+            let mut headless = waking_loop_on(
+                paced,
+                Sends {
+                    presented_call: true,
+                    ..Sends::default()
+                },
+            );
+            let before = Readings::now();
+            headless.next_refresh();
+            headless.pointer_move(1.0, 0.0);
+            let at_return = refresh_to_first_note(&mut headless, &before.counts);
+            assert_eq!(
+                headless.core().seen,
+                [("presented_call", 1, 0)],
+                "paced {paced}: held after the call"
+            );
+            assert_eq!(at_return, Some((1, 0, 0)), "paced {paced}");
+            before.assert_made_at(wake_defer::Exit::Presented, 1, &format!("paced {paced}"));
+        }
+    }
+
+    /// A paced frame whose present call is held with room for it (the pacer
+    /// plans on its 2 ms seed until frames are measured, and the stub's
+    /// build takes no time) wakes the build's held wake inside the hold,
+    /// before the call.
+    #[test]
+    fn a_paced_frames_held_wake_is_made_in_its_present_calls_hold() {
+        let _ui = kui_types::FramePath::Ui.enter();
+        let mut headless = waking_loop_on(
+            true,
+            Sends {
+                build: true,
+                ..Sends::default()
+            },
+        );
+        let before = Readings::now();
+        headless.next_refresh();
+        headless.pointer_move(1.0, 0.0);
+        let at_return = refresh_to_first_note(&mut headless, &before.counts);
+        assert_eq!(
+            headless.core().seen,
+            [("build", 1, 0), ("presented_call", 0, 1)],
+            "held in the build, made before the call"
+        );
+        assert_eq!(at_return, Some((1, 0, 1)), "made in the hold");
+        before.assert_made_at(wake_defer::Exit::Hold, 1, "paced");
+    }
+
+    /// The exits add up at every iteration's return, over one loop that
+    /// takes every way out in turn (`metrics`: the wakes held so far equal
+    /// those counted at an exit plus those still held), and every wake held
+    /// is made once.
+    #[test]
+    fn every_held_wake_is_counted_at_one_exit_at_every_iterations_return() {
+        let _ui = kui_types::FramePath::Ui.enter();
+        for paced in [false, true] {
+            let mut headless = waking_loop_on(paced, Sends::default());
+            let before = Readings::now();
+            let mut iterations = 0;
+            // This refresh and two more with `sends`: a paced frame may
+            // start a refresh after its input.
+            let mut check = |headless: &mut HeadlessLoop<WakingCore>, sends: Sends| {
+                headless.core_mut().sends = sends;
+                for refresh in 0..3 {
+                    if refresh > 0 {
+                        headless.next_refresh();
+                    }
+                    refresh_by_iteration(headless, |_, _| {
+                        iterations += 1;
+                        let counts = wake_defer::counts();
+                        assert_eq!(counts.held, 0, "paced {paced}: held past a return");
+                        #[cfg(feature = "metrics")]
+                        assert_eq!(
+                            wake_defer::exits().since(&before.exits).total(),
+                            counts.deferred - before.counts.deferred,
+                            "paced {paced}: the exits add up"
+                        );
+                    });
+                }
+            };
+            let build = Sends {
+                build: true,
+                ..Sends::default()
+            };
+            let event = Sends {
+                event: true,
+                ..Sends::default()
+            };
+            for step in 0_u8..7 {
+                headless.next_refresh();
+                match step {
+                    0 => headless.core_mut().inner.set_clean(true),
+                    1 => {
+                        headless.core_mut().inner.set_clean(false);
+                        headless.window_loop.presenter_mut().fail.acquire =
+                            Some(SlotOutcome::NotVsynced);
+                    }
+                    2 => {
+                        headless.window_loop.presenter_mut().fail.present =
+                            Some(SlotOutcome::NotVsynced);
+                    }
+                    _ => {}
+                }
+                let sends = match step {
+                    3 => Sends {
+                        presented_call: true,
+                        ..event
+                    },
+                    5 => event,
+                    6 => Sends {
+                        ingest: true,
+                        ..Sends::default()
+                    },
+                    _ => build,
+                };
+                match step {
+                    5 => headless.send(WindowEvent::PresentationChanged {
+                        presentation: crate::window::WindowPresentation::Windowed,
+                    }),
+                    6 => {
+                        headless.send(WindowEvent::Occluded { occluded: true });
+                        check(&mut headless, Sends::default());
+                        headless.next_refresh();
+                        headless.wake().signal(WakeReason::FILLING);
+                    }
+                    _ => headless.pointer_move(f32::from(step), 0.0),
+                }
+                check(&mut headless, sends);
+            }
+            let after = wake_defer::counts();
+            let held = after.deferred - before.counts.deferred;
+            assert_eq!(held, 8, "paced {paced}: each send held");
+            assert_eq!(
+                u64::try_from(headless.core().woken()).ok(),
+                Some(held),
+                "paced {paced}: each made once"
+            );
+            assert!(iterations > 7, "paced {paced}: {iterations} iterations");
+            assert_eq!(
+                (after.held, after.direct_on_ui),
+                (0, before.counts.direct_on_ui),
+                "paced {paced}"
+            );
+            #[cfg(feature = "metrics")]
+            {
+                use wake_defer::Exit;
+                let exits = wake_defer::exits().since(&before.exits);
+                for exit in [
+                    Exit::Clean,
+                    Exit::AcquireFailed,
+                    Exit::PresentFailed,
+                    Exit::Presented,
+                    Exit::Ingest,
+                ] {
+                    assert_eq!(exits.get(exit), 1, "paced {paced}: {exit:?}: {exits:?}");
+                }
+                // Step 3's event send: on the slots its frame is built in
+                // the event's own iteration, so that frame's hold or call
+                // makes it; paced, the event's iteration parks first.
+                let (no_frame, in_frame) = if paced { (2, 1) } else { (1, 2) };
+                assert_eq!(
+                    (
+                        exits.get(Exit::NoFrame),
+                        exits.get(Exit::Hold) + exits.get(Exit::Call),
+                        exits.get(Exit::Unwind),
+                    ),
+                    (no_frame, in_frame, 0),
+                    "paced {paced}: {exits:?}"
+                );
+                assert_eq!(exits.total(), held, "paced {paced}: {exits:?}");
+            }
         }
     }
 
@@ -1634,10 +2122,12 @@ mod tests {
     /// frame, and woken by the same flush.
     #[test]
     fn a_frames_held_wake_goes_out_when_its_present_call_returns() {
+        let _ui = kui_types::FramePath::Ui.enter();
         let mut headless = waking_loop(Sends {
             build: true,
             ..Sends::default()
         });
+        let readings = Readings::now();
         let before = wake_defer::counts();
         headless.next_refresh();
         headless.pointer_move(1.0, 0.0);
@@ -1667,6 +2157,7 @@ mod tests {
             "held in the handler, woken by the frame's present call's return"
         );
         assert_eq!(wake_defer::counts().held, 0);
+        readings.assert_made_at(wake_defer::Exit::Call, 2, "both frames");
     }
 
     /// The paced surface's hold wakes what the thread holds when it has
@@ -1683,6 +2174,7 @@ mod tests {
             Some(Box::new(GpuEnds::new(GPU))),
         );
         let (count, waker) = counter();
+        let readings = Readings::now();
         let open = wake_defer::scope();
         wake_defer::wake(waker);
         let before = wake_defer::counts();
@@ -1705,17 +2197,20 @@ mod tests {
         assert_eq!(after.flushed_in_hold, before.flushed_in_hold + 1);
         drop(open);
         assert_eq!(count.0.load(Ordering::Relaxed), 1, "and only once");
+        readings.assert_made_at(wake_defer::Exit::Hold, 1, "the surface's hold");
     }
 
     /// An iteration that unwinds still wakes what it held (the scope's drop
     /// runs on the unwind) and leaves no scope open on the thread.
     #[test]
     fn an_iteration_that_unwinds_wakes_what_it_held_and_leaves_no_scope_open() {
+        let _ui = kui_types::FramePath::Ui.enter();
         let mut headless = waking_loop(Sends {
             build: true,
             unwind: true,
             ..Sends::default()
         });
+        let readings = Readings::now();
         headless.next_refresh();
         headless.pointer_move(1.0, 0.0);
         let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1725,6 +2220,7 @@ mod tests {
         assert_eq!(headless.core().seen, [("build", 1, 0)]);
         assert_eq!(headless.core().woken(), 1, "woken on the unwind");
         assert_eq!(wake_defer::counts().held, 0);
+        readings.assert_made_at(wake_defer::Exit::Unwind, 1, "the unwind");
         let (count, waker) = counter();
         wake_defer::wake(waker);
         assert_eq!(count.0.load(Ordering::Relaxed), 1, "no scope is open");
