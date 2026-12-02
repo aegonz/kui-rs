@@ -328,10 +328,13 @@ pub(crate) enum Action {
     Retire,
 }
 
-/// What one input did.
+/// What one input did. The supervisor reads `publish`, `deliver` and
+/// `action`, and the timer from [`Machine::deadline`]; `state` and
+/// `deadline` are the tests'.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Step {
     /// The machine's state after the input.
+    #[cfg(test)]
     pub(crate) state: State,
     /// The word the probe and the `Latest` hold now, when it changed.
     pub(crate) publish: Option<State>,
@@ -340,6 +343,7 @@ pub(crate) struct Step {
     /// What to do now.
     pub(crate) action: Action,
     /// When to feed [`Input::Fired`] next; `None`, never.
+    #[cfg(test)]
     pub(crate) deadline: Option<Instant>,
 }
 
@@ -577,10 +581,12 @@ impl Machine {
             self.published = self.state.with_generation(self.delivered);
         }
         Step {
+            #[cfg(test)]
             state: self.state,
             publish: (self.published != published).then_some(self.published),
             deliver,
             action,
+            #[cfg(test)]
             deadline: self.deadline(),
         }
     }
