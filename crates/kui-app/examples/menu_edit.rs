@@ -6,9 +6,9 @@
 //! `cargo build -p kui-app --example menu_edit`, a dev build, so the
 //! host's debug lines for each beep, each pasteboard read and write and
 //! each search of the menu, with their times, are not compiled out; run
-//! the binary from a bundle. It prints `beep timing: on` and `menu search
-//! timing: on` at start: with either `off`, its numbers below cannot be
-//! read.
+//! the binary from a bundle. It prints `beep timing: on`, `menu search
+//! timing: on` and `menu prefilter lines: on` at start: with any `off`,
+//! its numbers below cannot be read.
 //!
 //! The window is empty. Its root has the key focus from the start and
 //! takes text, as a field does, so the text view's mode is `Text`. It
@@ -32,8 +32,9 @@
 //! command), `command` (a menu's command, with a Paste's text: its bytes
 //! and first 24 characters). The modifiers' own key lines
 //! (`Named(Super)`, `Named(Shift)`) are not part of any reading. The
-//! host's warnings, and its debug lines for each beep and each search of
-//! the menu the view makes, go to stderr. A search's line also gives, in
+//! host's warnings, its debug lines for each beep and each search of the
+//! menu the view makes, and the menu prefilter's own debug lines (its
+//! switch, walks and activations, from `menu_chords`) go to stderr. A search's line also gives, in
 //! microseconds, the key-down's own time to the search's start
 //! (`key_to_search`), the view's validations of the menu's items during
 //! the search (`validations`, `validate_micros`) and, when the search ran
@@ -402,8 +403,9 @@ impl Body for Field {
 }
 
 /// The host's warnings and errors, and the debug lines of its beep (the
-/// main thread's part and the alert thread's play) and its text view (each
-/// search of the menu), on stderr.
+/// main thread's part and the alert thread's play), its text view (each
+/// search of the menu) and the menu prefilter (`menu_chords`: its switch,
+/// walks and activations), on stderr.
 struct Stderr;
 
 /// An event's fields as ` message key=value`.
@@ -428,7 +430,8 @@ impl tracing::Subscriber for Stderr {
             && (*metadata.level() <= tracing::Level::WARN
                 || metadata.target().ends_with("host_calls")
                 || metadata.target().ends_with("::alert")
-                || metadata.target().ends_with("text_view"))
+                || metadata.target().ends_with("text_view")
+                || metadata.target().ends_with("menu_chords"))
     }
 
     fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
@@ -457,8 +460,10 @@ fn main() -> ExitCode {
     let on = |armed: bool| if armed { "on" } else { "off" };
     let beep = tracing::enabled!(target: "kui_host::app::host_calls", tracing::Level::DEBUG);
     let search = tracing::enabled!(target: "kui_host::window::text_view", tracing::Level::DEBUG);
+    let prefilter = tracing::enabled!(target: "kui_host::app::menu_chords", tracing::Level::DEBUG);
     println!("beep timing: {}", on(beep));
     println!("menu search timing: {}", on(search));
+    println!("menu prefilter lines: {}", on(prefilter));
     let options = WindowOptions {
         title: "kui: menu edit".to_owned(),
         size: Size::new(480.0, 240.0),
