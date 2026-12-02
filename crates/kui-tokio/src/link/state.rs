@@ -60,7 +60,8 @@ pub enum Why {
     /// No item was read: for `stale_after` (Stale), or for `dead_after`
     /// of reading (Reconnecting).
     Silent,
-    /// A full sink holds the read past `stale_after` (Stale).
+    /// A full sink held the read past `stale_after` (Stale). It stays the
+    /// why once the read goes on, until the next item read or `dead_after`.
     Paused,
     /// The protocol's `classify` judged the host offline: the link retries
     /// as usual, and the app can say so.
@@ -122,7 +123,7 @@ impl Why {
 /// A link's state in one word: its phase (3 bits), why (5), stop code (8),
 /// attempt (16, saturating) and generation (32).
 ///
-/// `gen` is the newest generation the link delivered: Connecting and
+/// The generation is the newest one the link delivered: Connecting and
 /// Reconnecting keep it, so a reconnect does not reset what the app has
 /// seen. One word, so a [`Latest`](kui_core::cells::Latest) carries it with
 /// one store and one load, and any thread reads it whole.
@@ -167,7 +168,8 @@ impl State {
     }
 
     /// The open attempt: 0 for the first open after a healthy run, and one
-    /// more for each retry since (saturating).
+    /// more for each retry since (saturating). The reset is applied at the
+    /// next end, so a Live word keeps the attempt that opened it.
     pub const fn attempt(self) -> u16 {
         (self.0 >> Self::ATTEMPT) as u16
     }
@@ -182,7 +184,7 @@ impl State {
         matches!(self.phase(), Phase::Live)
     }
 
-    /// The same state at generation `gen`.
+    /// The same state at generation `generation`.
     pub(crate) const fn with_generation(self, generation: Gen) -> Self {
         Self((self.0 & !(u64::MAX << Self::GEN)) | (generation.0 as u64) << Self::GEN)
     }

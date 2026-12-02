@@ -13,9 +13,9 @@
 //!   (KA1) from a [`ClassifyCx`], and the link times it;
 //! - [`Backoff`], full jitter between a base and a cap, its count reset only
 //!   after a healthy run, a kick or a wake;
-//! - [`Spec`], a link's limits: the connect and open timeouts (KA2) and the
-//!   per-link silence limits `stale_after` and `dead_after`, all off unless
-//!   the link sets them.
+//! - [`Spec`], a link's limits: the connect and open timeouts (KA2), the
+//!   connect's 10 s by default, and the per-link silence limits
+//!   `stale_after` and `dead_after`, off unless the link sets them.
 //!
 //! The state machine behind them is pure: it takes one input at a time
 //! (a connect's result, an item, the timer, a kick) with the time it

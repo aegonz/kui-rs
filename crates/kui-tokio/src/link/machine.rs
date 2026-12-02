@@ -103,6 +103,10 @@ impl ClassifyCx<'_> {
 }
 
 /// The wait between opens: full jitter, `[0, min(cap, base·2^attempt)]`.
+///
+/// A zero `base` makes every retry immediate until `base·2^attempt`
+/// overflows, and a zero `reset_after` takes every end as the first after a
+/// healthy run, so `Retry::Now` is always honoured.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Backoff {
     /// The first attempt's ceiling, and the shortest time between two
@@ -290,7 +294,9 @@ pub(crate) enum Input<'a, E> {
     NewGen,
     /// The read stopped: something waits for a sink.
     Paused,
-    /// The read goes on: nothing waits.
+    /// The read goes on: nothing waits. A pending item's `Item` comes
+    /// before it: an `Item` with the read running makes a Stale link Live,
+    /// which a pending item's delivery must not.
     Resumed,
     /// The timer fired.
     Fired,
@@ -523,7 +529,8 @@ impl Machine {
                 self.connect(now)
             }
             (Input::Want, Doing::Stream(_)) => {
-                self.state = self.with(Phase::Reconnecting, Why::Want, generation);
+                let attempt = self.attempt_at(now);
+                self.state = State::new(Phase::Reconnecting, Why::Want, attempt, generation);
                 self.connect(now)
             }
             (Input::Close, doing) if doing != Doing::Closed => {
@@ -636,16 +643,11 @@ impl Machine {
         how: How<'_, E>,
         classify: &mut impl FnMut(End<'_, E>, &mut ClassifyCx<'_>) -> Retry,
     ) -> Action {
-        let stream = match self.doing {
-            Doing::Stream(stream) => Some(stream),
-            _ => None,
+        let live_for = match self.doing {
+            Doing::Stream(stream) => now.saturating_duration_since(stream.opened),
+            _ => Duration::ZERO,
         };
-        let live_for = stream.map_or(Duration::ZERO, |s| now.saturating_duration_since(s.opened));
-        let mut attempt = self.state.attempt();
-        // Only a healthy run counts the next end as the first.
-        if stream.is_some() && live_for >= self.limits.backoff.reset_after {
-            attempt = 0;
-        }
+        let attempt = self.attempt_at(now);
         let (retry, offline) = match how {
             How::Given(retry) => (retry, false),
             How::Classify(end) => {
@@ -684,6 +686,21 @@ impl Machine {
         let until = now.checked_add(wait.min(LONGEST_WAIT)).unwrap_or(now);
         self.doing = Doing::Wait { until };
         Action::Drop
+    }
+
+    /// The attempt an end or a reopen at `now` counts from: 0 when the
+    /// stream it drops has been open for `reset_after` (a healthy run),
+    /// else the state's. Lazy: a Live word keeps the last outage's attempt.
+    fn attempt_at(&self, now: Instant) -> u16 {
+        match self.doing {
+            Doing::Stream(stream)
+                if now.saturating_duration_since(stream.opened)
+                    >= self.limits.backoff.reset_after =>
+            {
+                0
+            }
+            _ => self.state.attempt(),
+        }
     }
 
     /// Attempt `attempt`'s backoff draw.
