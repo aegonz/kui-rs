@@ -8,6 +8,11 @@
 //! inbox did not take, nor a generation ahead of the newest state it took.
 //! Checked at the end: R4 (no value ahead of the states before it) and
 //! KA5 (every value under a `Live` of its generation).
+//!
+//! MT-3: half the scripts reopen a want make-before-break, and a send may
+//! go to the stream connected before the newest (a switch's old stream),
+//! a stop among them. The control: the scripts hold two streams at once
+//! in hundreds of steps.
 
 mod common;
 
@@ -46,6 +51,8 @@ struct Tally {
     probe_ahead: Vec<u64>,
     r4: Vec<u64>,
     ka5: Vec<u64>,
+    /// Steps that ended with two streams held: a switch.
+    two_streams: u64,
 }
 
 /// Queues the next connect's plan: refuse, hang, or a pipe (kept).
@@ -78,6 +85,7 @@ fn script(seed: u64, tally: &mut Tally) {
     if rng.below(2) == 0 {
         spec = spec.connect_timeout(Some(Duration::from_secs(3)));
     }
+    spec = spec.make_before_break(rng.below(2) == 0);
     let cap = rng.pick(&[2, 3, 4]);
     let knobs = Knobs {
         retry: |_, cx| {
@@ -98,23 +106,28 @@ fn script(seed: u64, tally: &mut Tally) {
             if plans.len() < wire.connects() + 3 {
                 plan(&mut rng, &wire, &mut plans);
             }
-            let current = wire
-                .connects()
-                .checked_sub(1)
-                .and_then(|i| plans[i].clone());
+            let connected = |back: usize| {
+                wire.connects()
+                    .checked_sub(back)
+                    .and_then(|i| plans.get(i).cloned().flatten())
+            };
+            // The newest stream, or the one before it (a switch's old).
+            let pipe = connected(if rng.below(3) == 0 { 2 } else { 1 });
             match rng.below(16) {
                 0..=4 => {
-                    if let Some(pipe) = &current {
+                    if let Some(pipe) = &pipe {
                         v += 1;
-                        pipe.send(match rng.below(8) {
-                            0 => Msg::Epoch(v),
-                            1 => Msg::Beat,
+                        pipe.send(match rng.below(16) {
+                            0 | 1 => Msg::Epoch(v),
+                            2 | 3 => Msg::Beat,
+                            4 => Msg::Bye(Retry::Stop(3)),
+                            5 => Msg::Bye(Retry::Now),
                             _ => Msg::Data(v),
                         });
                     }
                 }
                 5 => {
-                    if let Some(pipe) = &current {
+                    if let Some(pipe) = &pipe {
                         if rng.below(2) == 0 {
                             pipe.fail(Oops(1));
                         } else {
@@ -139,6 +152,12 @@ fn script(seed: u64, tally: &mut Tally) {
                 _ => rig.run(Duration::from_millis(rng.below(3_000))),
             }
             rig.settle();
+            if let (Some(old), Some(new)) = (connected(2), connected(1))
+                && !old.dropped()
+                && !new.dropped()
+            {
+                tally.two_streams += 1;
+            }
             let state = rig.state();
             let taken = rig.taken();
             if state.is_live() && !taken.contains(&state) {
@@ -179,6 +198,11 @@ fn three_thousand_random_scripts_keep_every_rule() {
         script(seed, &mut tally);
     }
     assert!(tally.steps >= 150_000);
+    println!(
+        "{} steps, {} with two streams",
+        tally.steps, tally.two_streams
+    );
+    assert!(tally.two_streams > 500, "switches: {}", tally.two_streams);
     assert!(
         tally.panics.is_empty()
             && tally.probe_live_untaken.is_empty()

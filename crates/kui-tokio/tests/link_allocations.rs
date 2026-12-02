@@ -7,6 +7,11 @@
 //!
 //! The control: one `Box::new(0_u8)` planted in the protocol's `received`
 //! for one item counts exactly one allocation and one free.
+//!
+//! MT-3 test 10: a switch allocates exactly one KUI box, the new open's
+//! connect, beside the app's request and transport; the path after it, 0
+//! per item. Its control: a box planted for every item counts one per item
+//! read, on top of the switch's one.
 
 mod common;
 
@@ -15,7 +20,7 @@ use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
-use common::{Ev, Feed, Knobs, Rig, Wire, spec};
+use common::{Ev, Feed, Knobs, Pipe, Plan, Rig, Wire, spec, switch_spec};
 use kui_app::testing::{Env, Harness};
 use kui_core::inbox::{Inbox, Never};
 use kui_core::phase::Config;
@@ -128,4 +133,66 @@ fn steady_frames_with_a_live_link_allocate_and_free_nothing() {
         "1,000 steady frames with a live link allocated or freed on the UI thread"
     );
     assert!(probe.state().is_live());
+}
+
+/// MT-3 test 10's count: a link reading an always-ready stream switches
+/// to another (the pipe and the request log made before the count, so the
+/// transport allocates nothing in it), then reads on. Returns the switch's
+/// counts with the items it read, and the counts of the 10,000 items after.
+fn a_switch(plant_all: bool) -> ((u64, u64), u64, (u64, u64)) {
+    let wire = Wire::new();
+    // The test keeps both pipes, so the old one's drop frees nothing.
+    let old = Pipe::endless();
+    let new = Pipe::endless();
+    wire.plan(Plan::Open(old.clone()));
+    wire.plan(Plan::Open(new.clone()));
+    wire.reserve(8);
+    let knobs = Knobs {
+        push_data: false,
+        plant_all,
+        ..Knobs::default()
+    };
+    let mut rig = Rig::new(wire, switch_spec(), 64, knobs);
+    let probe = rig.link.as_ref().expect("the link").probe().clone();
+    read_until(&rig, &probe, 1_000);
+    // The new pipe's lock, first taken here, not in the count.
+    let _ = new.unread();
+    let before = probe.received();
+    let switch = counted(|| {
+        rig.link().set_want(2).expect("the link runs");
+        rig.rt.block_on(poll_fn(|cx| {
+            if probe.state().generation().0 == 2 {
+                return Poll::Ready(());
+            }
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }));
+    });
+    let read = probe.received() - before;
+    let to = probe.received() + 10_000;
+    let after = counted(|| read_until(&rig, &probe, to));
+    assert!(old.dropped(), "the switch dropped the old stream");
+    (switch, read, after)
+}
+
+#[test]
+fn a_switch_allocates_one_box_and_nothing_per_item_after() {
+    let (switch, read, after) = a_switch(false);
+    assert_eq!(
+        switch,
+        (1, 1),
+        "the switch's one box, made and freed ({read} items read meanwhile)"
+    );
+    assert_eq!(after, (0, 0), "10,000 items after the switch");
+}
+
+#[test]
+fn control_a_box_planted_for_every_item_counts_one_per_item() {
+    let (switch, read, after) = a_switch(true);
+    assert_eq!(
+        switch,
+        (1 + read, 1 + read),
+        "the switch's box and one per item read"
+    );
+    assert!(after.0 >= 10_000, "{after:?}");
 }

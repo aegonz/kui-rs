@@ -1,6 +1,11 @@
 //! MT-D1 §6 "MT-1", tests 1 to 7, and value tests for the controls and
 //! the classifier's context. Test 8's broken copies are applied to
 //! `machine.rs` by a script; each fails one of these.
+//!
+//! The switch (MT-3, make-before-break): the walk takes over its part of
+//! MT-1's invariants by name (`switch:` in each message), with the old
+//! stream's moves and `OldEnded` beside the new open's; value tests for
+//! each mid-switch case and for a want keeping the run are at the end.
 
 use std::collections::{HashSet, VecDeque};
 use std::time::{Duration, Instant};
@@ -61,6 +66,12 @@ impl Rig {
     fn at(&mut self, t: Duration) -> &mut Self {
         self.now = self.t0 + t;
         self
+    }
+
+    /// An item read at `t` after `t0`.
+    fn item_at(&mut self, t: Duration) -> Step {
+        self.at(t);
+        self.go(Input::Item(self.now))
     }
 
     fn go(&mut self, input: Input<'_, Oops>) -> Step {
@@ -132,6 +143,8 @@ struct World {
 
 #[derive(Clone, Copy, Debug)]
 enum Move {
+    /// During a switch, the old stream ended: `Some` from the protocol.
+    OldEnded(Option<Retry>),
     Connected,
     Refused(Retry),
     Opened,
@@ -186,6 +199,15 @@ impl World {
             }
             _ => {}
         }
+        // A switch's old stream, still held: its items and its ends.
+        if reading && self.m.old.is_some_and(|old| old.held) {
+            moves.extend([Move::ItemNow, Move::ItemFull, Move::NewGen]);
+            moves.extend([
+                Move::OldEnded(None),
+                Move::OldEnded(Some(Retry::Now)),
+                Move::OldEnded(Some(Retry::Stop(7))),
+            ]);
+        }
         if self.m.deadline().is_some() {
             moves.extend(RETRIES.map(Move::Fire));
         }
@@ -207,7 +229,10 @@ impl World {
             "{label:?}: a Live published before the sink took it (§3.2)"
         );
         self.check_clocks(label);
-        if matches!(step.action, Action::Drop | Action::Reopen) {
+        if matches!(
+            step.action,
+            Action::Drop | Action::Reopen | Action::Switch | Action::Retire
+        ) {
             self.stream += 1;
         }
         let Some(state) = step.deliver else {
@@ -235,15 +260,21 @@ impl World {
 
     /// No clock base is past now: a pause moves a base to now at most.
     fn check_clocks(&self, label: Move) {
-        let bases = match self.m.doing {
-            Doing::Open { base } => [base; 3],
-            Doing::Stream(s) => [s.opened, s.read, s.dead_base],
-            _ => return,
+        let mut bases = match self.m.doing {
+            Doing::Open { base } => vec![base],
+            Doing::Stream(s) => vec![s.opened, s.read, s.dead_base],
+            _ => vec![],
         };
+        if let Some(old) = self.m.old {
+            bases.extend([old.stream.opened, old.stream.read, old.stream.dead_base]);
+        }
+        bases.extend(self.m.run);
         assert!(
             bases.iter().all(|base| *base <= self.now),
-            "{label:?}: a clock base past now: {:?}",
-            self.m.doing
+            "{label:?}: a clock base past now: {:?} {:?} {:?}",
+            self.m.doing,
+            self.m.old,
+            self.m.run
         );
     }
 
@@ -282,9 +313,13 @@ impl World {
         };
         match mv {
             Move::Connected => {
-                self.stream += 1;
+                // A switch's new stream becomes current only at its open.
+                if !self.m.switching() {
+                    self.stream += 1;
+                }
                 self.feed(Input::Connected, Retry::Backoff, mv)
             }
+            Move::OldEnded(given) => self.feed(Input::OldEnded(given), Retry::Backoff, mv),
             Move::Refused(r) => self.feed(Input::Refused(&Oops), r, mv),
             Move::Opened => {
                 let now = self.now;
@@ -378,9 +413,19 @@ impl World {
             Doing::Wait { until } => (1, [rel(until), 0, 0]),
             Doing::Connect { deadline } => (2, [deadline.map_or(99, rel), 0, 0]),
             Doing::Open { base } => (3, [rel(base), 0, 0]),
-            Doing::Stream(s) => (4, [rel(s.opened), rel(s.read), rel(s.dead_base)]),
+            // `opened` only gives `live_for`, which the walk's classifier
+            // does not read: the run gives the attempt.
+            Doing::Stream(s) => (4, [rel(s.read), rel(s.dead_base), 0]),
             Doing::Closed => (5, [0; 3]),
         };
+        // A retired old stream has no dead clock.
+        let old = self.m.old.map(|old| {
+            let s = old.stream;
+            let dead = if old.held { rel(s.dead_base) } else { 0 };
+            ([rel(s.read), dead], old.held, old.attempt)
+        });
+        // A run as old as `reset_after` (6 s) behaves the same at any age.
+        let run = self.m.run.map(|run| rel(run).max(-7));
         let fifo: Vec<_> = self
             .fifo
             .iter()
@@ -395,6 +440,7 @@ impl World {
             .collect();
         (
             (self.m.state, self.m.published, self.m.delivered, doing),
+            (old, run),
             (
                 self.m.paused.map(rel),
                 self.m.last_kick.map(rel),
@@ -441,12 +487,32 @@ fn check(before: &Machine, after: &Machine, step: &Step, label: Move) {
         }
     }
     let streaming = matches!(after.doing, Doing::Stream(_));
+    // Live or Stale exactly while a stream is open, or (switch:) while a
+    // switch's old stream is held or retired.
     assert_eq!(
         matches!(a.phase(), Phase::Live | Phase::Stale),
-        streaming,
+        streaming || after.old.is_some(),
         "a stream: {}",
         ctx()
     );
+    assert!(
+        after.old.is_none() || matches!(after.doing, Doing::Connect { .. } | Doing::Open { .. }),
+        "switch: a switch with no new open: {} {:?}",
+        ctx(),
+        after.doing
+    );
+    // switch: Live with a retired old stream (no stream at all) ends at the
+    // next deadline: the new open's timeout, or the stale clock. So it has
+    // one, and a timer that fires in it never leaves it Live.
+    let retired = |m: &Machine| m.old.is_some_and(|old| !old.held) && m.state.is_live();
+    if retired(after) {
+        let fired = retired(before) && matches!(label, Move::Fire(_));
+        assert!(
+            step.deadline.is_some() && !fired,
+            "switch: Live with no stream past the switch bound: {}",
+            ctx()
+        );
+    }
     if let Doing::Stream(s) = after.doing {
         assert!(
             s.read >= s.opened,
@@ -456,7 +522,7 @@ fn check(before: &Machine, after: &Machine, step: &Step, label: Move) {
     }
     if after.published.is_live() {
         assert!(
-            streaming && a.is_live(),
+            (streaming || after.old.is_some()) && a.is_live(),
             "the probe is Live with no live stream: {}",
             ctx()
         );
@@ -465,6 +531,7 @@ fn check(before: &Machine, after: &Machine, step: &Step, label: Move) {
         let closing = matches!(
             label,
             Move::Close
+                | Move::OldEnded(Some(Retry::Stop(_)))
                 | Move::Ended(Retry::Stop(_))
                 | Move::Refused(Retry::Stop(_))
                 | Move::Failed(Retry::Stop(_))
@@ -491,21 +558,45 @@ fn check(before: &Machine, after: &Machine, step: &Step, label: Move) {
     let (held, holds) = (before.holds(), after.holds());
     let fresh = matches!(after.doing, Doing::Connect { .. })
         && !matches!(before.doing, Doing::Connect { .. });
+    let connects = matches!(after.doing, Doing::Connect { .. });
+    let (was, now) = (
+        before.old.map(|old| old.held),
+        after.old.map(|old| old.held),
+    );
+    // switch: it starts only from an open stream, with the stream kept;
+    // it ends at the new open (Switch), with the old stream retired first
+    // or not, or with everything dropped.
+    let starts = matches!(before.doing, Doing::Stream(_)) && now == Some(true);
     let fine = match step.action {
-        Action::Connect => !held && matches!(after.doing, Doing::Connect { .. }),
-        Action::Reopen => held && matches!(after.doing, Doing::Connect { .. }),
-        Action::Drop => held && !holds,
-        Action::None => (!held || holds) && !fresh,
+        Action::Connect => connects && (!held || (starts && before.limits.make_before_break)),
+        Action::Reopen => held && connects && now.is_none(),
+        Action::Drop => held && !holds && now.is_none(),
+        Action::None => (!held || holds) && !fresh && was == now,
+        Action::Switch => was.is_some() && streaming && now.is_none(),
+        Action::Retire => was == Some(true) && now == Some(false),
     };
     assert!(fine, "the action {:?}: {}", step.action, ctx());
 }
 
 #[test]
 fn the_reachable_state_walk_holds_every_invariant() {
-    // With an open timeout, and without one: then a stream opens at
-    // connect, and a connect that overlaps a drain opens it during a pause.
+    walks(false);
+}
+
+/// MT-3's part of the walk (MT-1 review F6): a want reopens
+/// make-before-break, so every state with a switch's old stream, held or
+/// retired, is reached and checked.
+#[test]
+fn the_switch_walk_holds_every_invariant() {
+    walks(true);
+}
+
+/// The walk with an open timeout, and without one: then a stream opens at
+/// connect, and a connect that overlaps a drain opens it during a pause.
+fn walks(switch: bool) {
     for open_timeout in [Some(secs(2)), None] {
         let spec = Spec::default()
+            .make_before_break(switch)
             .seed(42)
             .backoff(Backoff {
                 base: secs(1),
@@ -533,30 +624,45 @@ fn walk(spec: &Spec) {
     start = start
         .feed(Input::Start, Retry::Backoff, Move::Later)
         .remove(0);
-    let (mut seen, mut queue, mut edges) = (HashSet::new(), VecDeque::from([start]), 0_u64);
+    // A world is queued once, when first seen. A switch walk expands
+    // generations and attempts up to 2, not 3: its second stream multiplies
+    // the states. Every edge into the bound is still checked.
+    let bound: u16 = if spec.make_before_break { 2 } else { 3 };
+    let mut seen = HashSet::from([start.key()]);
+    let (mut queue, mut edges) = (VecDeque::from([start]), 0_u64);
     let mut phases = HashSet::new();
+    let (mut switches, mut retired) = (0_u64, 0_u64);
     while let Some(world) = queue.pop_front() {
-        if !seen.insert(world.key()) {
-            continue;
-        }
         phases.insert(format!("{:?}", world.m.state.phase()));
+        if let Some(old) = world.m.old {
+            switches += 1;
+            retired += u64::from(!old.held);
+        }
         for mv in world.moves() {
             for next in world.clone().apply(mv) {
                 edges += 1;
-                let small = next.m.state.generation().0 <= 3
-                    && next.m.state.attempt() <= 3
+                let small = next.m.state.generation().0 <= u32::from(bound)
+                    && next.m.state.attempt() <= bound
                     && next.fifo.len() <= 2;
-                if small {
+                if small && seen.insert(next.key()) {
                     queue.push_back(next);
                 }
             }
         }
     }
     eprintln!(
-        "the walk, open timeout {:?}: {} states, {edges} edges, phases {phases:?}",
+        "the walk, open timeout {:?}, make-before-break {}: {} states, {edges} edges, \
+         {switches} in a switch, phases {phases:?}",
         spec.open_timeout,
+        spec.make_before_break,
         seen.len()
     );
+    if spec.make_before_break {
+        assert!(
+            switches > 1_000 && retired > 100,
+            "control: {switches} states in a switch, {retired} with the old stream retired"
+        );
+    }
     assert_eq!(phases.len(), 5, "every phase is reached: {phases:?}");
     assert!(
         seen.len() > 1_000,
@@ -799,7 +905,11 @@ fn a_want_a_close_and_a_stale_run_count_a_healthy_run() {
     ] {
         // Live at attempt 3 for `live`, an item read a second before its end.
         let healthy = || {
-            let mut r = Rig::new(&Spec::default().seed(3).connect_timeout(None));
+            let spec = Spec::default()
+                .seed(3)
+                .connect_timeout(None)
+                .make_before_break(false);
+            let mut r = Rig::new(&spec);
             r.go(Input::Start);
             for _ in 0..3 {
                 r.go(Input::Refused(&Oops));
@@ -1138,6 +1248,7 @@ fn want_close_kick_and_restart_act_only_where_they_should() {
             .seed(8)
             .open_timeout(Some(secs(5)))
             .stale_after(Some(secs(2)))
+            .make_before_break(false)
     };
     // Each phase, and whether the supervisor holds a connect, an open or a
     // stream there.
@@ -1451,4 +1562,310 @@ fn state_packs_every_field_into_one_word() {
         tx.store(State::new(Phase::Live, Why::None, 0, Gen(1))),
         "a Latest<State> stores"
     );
+}
+
+// ---- MT-3: the switch (make-before-break) ----
+
+/// A switch's spec: an open timeout of 5 s, stale at 3 s, dead at 4 s.
+fn switch_spec() -> Spec {
+    Spec::default()
+        .seed(11)
+        .open_timeout(Some(secs(5)))
+        .stale_after(Some(secs(3)))
+        .dead_after(Some(secs(4)))
+}
+
+/// Live at generation 1 at t = 0, then a want at 1 s: the new open
+/// connects while the old stream is held.
+fn switching(r: &mut Rig) -> State {
+    r.live();
+    let live = r.m.state();
+    r.at(secs(1)).go(Input::Want);
+    live
+}
+
+#[test]
+fn a_switch_keeps_the_old_stream_until_the_new_one_opens() {
+    let mut r = Rig::new(&switch_spec());
+    r.live();
+    let live = r.m.state();
+    let want = r.at(secs(1)).go(Input::Want);
+    assert_eq!(
+        (want.state, want.deliver, want.publish, want.action),
+        (live, None, None, Action::Connect),
+        "the want changes nothing the sink or the probe sees"
+    );
+    assert!(r.m.switching());
+    // The old stream's clocks run: stale at 3 s past its last item.
+    assert_eq!(want.deadline, Some(r.t0 + secs(3)));
+    let item = r.item_at(secs(2));
+    assert_eq!((item.state, item.deadline), (live, Some(r.t0 + secs(5))));
+    // The new stream connects, then its open item switches at once.
+    let connected = r.go(Input::Connected);
+    assert_eq!((connected.action, connected.deliver), (Action::None, None));
+    r.at(secs(3));
+    let open = r.go(Input::Opened(r.now));
+    let next = State::new(Phase::Live, Why::None, 0, Gen(2));
+    assert_eq!(
+        (open.action, open.deliver, r.m.published()),
+        (Action::Switch, Some(next), next),
+        "the old stream drops; Live{{2}} goes to the sink, then the probe"
+    );
+    assert!(!r.m.switching());
+    // The new stream's clocks count from its open.
+    assert_eq!(open.deadline, Some(r.t0 + secs(6)));
+
+    // Without an open timeout the switch is at the connect.
+    let mut r = Rig::new(&Spec::default().seed(11));
+    r.live();
+    assert_eq!(r.go(Input::Want).action, Action::Connect);
+    let step = r.go(Input::Connected);
+    assert_eq!(
+        (step.action, step.state.generation()),
+        (Action::Switch, Gen(2))
+    );
+
+    // Control: off, a want drops the stream at once.
+    let mut r = Rig::new(&switch_spec().make_before_break(false));
+    r.live();
+    let step = r.go(Input::Want);
+    assert_eq!(
+        (step.action, step.state.phase(), step.state.why()),
+        (Action::Reopen, Phase::Reconnecting, Why::Want)
+    );
+}
+
+#[test]
+fn every_mid_switch_case_lands_where_it_should() {
+    let fresh = || {
+        let mut r = Rig::new(&switch_spec());
+        let live = switching(&mut r);
+        (r, live)
+    };
+
+    // An old NewGen raises the generation; the new stream opens at the
+    // next one.
+    let (mut r, _) = fresh();
+    let step = r.go(Input::NewGen);
+    assert_eq!(step.state, State::new(Phase::Live, Why::None, 0, Gen(2)));
+    assert!(r.m.switching());
+    r.go(Input::Connected);
+    let open = r.go(Input::Opened(r.now));
+    assert_eq!(
+        (open.action, open.state.generation()),
+        (Action::Switch, Gen(3))
+    );
+
+    // An old stop closes the link and drops the new open.
+    let (mut r, _) = fresh();
+    let step = r.go(Input::OldEnded(Some(Retry::Stop(5))));
+    assert_eq!(
+        (step.state, step.action),
+        (
+            State::new(Phase::Closed, Why::Stopped(5), 0, Gen(1)),
+            Action::Drop
+        )
+    );
+    assert!(!r.m.switching());
+
+    // Any other old end retires the old stream, with no classify: Live
+    // stays, and the stale clock counts from its last item.
+    for given in [None, Some(Retry::Now), Some(Retry::Backoff)] {
+        let (mut r, live) = fresh();
+        r.item_at(secs(2));
+        let step = r.go(Input::OldEnded(given));
+        assert_eq!(
+            (step.state, step.action, step.deliver, r.seen),
+            (live, Action::Retire, None, None),
+            "{given:?}"
+        );
+        // Items of the retired stream no longer count.
+        r.item_at(secs(3));
+        assert_eq!(r.m.deadline(), Some(r.t0 + secs(5)), "{given:?}");
+        let stale = r.fire();
+        assert_eq!(
+            stale.state,
+            State::new(Phase::Stale, Why::Silent, 0, Gen(1)),
+            "{given:?}"
+        );
+        r.go(Input::Connected);
+        let open = r.go(Input::Opened(r.now));
+        assert_eq!(
+            (open.action, open.state.generation()),
+            (Action::Switch, Gen(2))
+        );
+    }
+
+    // The old stream's dead clock retires it the same way.
+    let (mut r, live) = fresh();
+    r.go(Input::Connected);
+    let stale = r.fire();
+    assert_eq!(stale.state.phase(), Phase::Stale);
+    let dead = r.fire();
+    assert_eq!(
+        (dead.action, dead.state.phase(), r.seen, r.now - r.t0),
+        (Action::Retire, Phase::Stale, None, secs(4))
+    );
+    let _ = live;
+
+    // A kick, a restart and a want do nothing.
+    for input in [Input::Kick, Input::Restart, Input::Want] {
+        let (mut r, live) = fresh();
+        let deadline = r.m.deadline();
+        let step = r.go(input);
+        assert_eq!(
+            (step.state, step.action, step.deadline),
+            (live, Action::None, deadline)
+        );
+        assert!(r.m.switching());
+    }
+
+    // A wake drops both streams and reconnects once, at attempt 0.
+    let (mut r, _) = fresh();
+    let step = r.go(Input::Woke);
+    assert_eq!(
+        (step.state, step.action, r.m.published().why()),
+        (
+            State::new(Phase::Reconnecting, Why::Woke, 0, Gen(1)),
+            Action::Reopen,
+            Why::Woke
+        )
+    );
+    assert!(!r.m.switching());
+
+    // A close drops both.
+    let (mut r, _) = fresh();
+    let step = r.go(Input::Close);
+    assert_eq!(
+        (step.state.why(), step.action),
+        (Why::Cancelled, Action::Drop)
+    );
+    assert!(!r.m.switching());
+}
+
+#[test]
+fn a_failed_new_open_drops_the_old_stream_and_is_classified() {
+    type Fail = fn(&mut Rig) -> Step;
+    let fails: [(&str, &str, Why, Fail); 6] = [
+        ("refused", "Refused", Why::Failed, |r| {
+            r.go(Input::Refused(&Oops))
+        }),
+        ("connect timeout", "TimedOut(Connect)", Why::TimedOut, |r| {
+            r.go(Input::Item(r.now));
+            r.item_at(secs(10));
+            r.at(secs(11)).go(Input::Fired)
+        }),
+        ("open timeout", "TimedOut(Open)", Why::TimedOut, |r| {
+            r.go(Input::Connected);
+            r.item_at(secs(2));
+            r.item_at(secs(5));
+            r.at(secs(6)).go(Input::Fired)
+        }),
+        ("failed", "Failed", Why::Failed, |r| {
+            r.go(Input::Connected);
+            r.go(Input::Failed(&Oops))
+        }),
+        ("finished", "Finished", Why::Ended, |r| {
+            r.go(Input::Connected);
+            r.go(Input::Finished)
+        }),
+        ("ended by its opening", "", Why::Ended, |r| {
+            r.go(Input::Connected);
+            r.go(Input::Ended(Retry::Backoff))
+        }),
+    ];
+    for (name, seen, why, fail) in fails {
+        let mut r = Rig::new(&switch_spec());
+        switching(&mut r);
+        let step = fail(&mut r);
+        assert_eq!(r.seen.unwrap_or(""), seen, "{name}");
+        assert_eq!(
+            (step.state.phase(), step.state.why(), step.state.attempt()),
+            (Phase::Reconnecting, why, 1),
+            "{name}"
+        );
+        assert_eq!(step.action, Action::Drop, "{name}: both dropped, a wait");
+        assert!(!r.m.switching(), "{name}");
+    }
+    // The failure's own retry applies: `Now` at attempt 0 reopens at once.
+    let mut r = Rig::new(&switch_spec());
+    r.retry = Retry::Now;
+    switching(&mut r);
+    let step = r.go(Input::Refused(&Oops));
+    assert_eq!(step.action, Action::Reopen);
+}
+
+/// R2-3 (MT-1 re-review), as ruled: the run counts from the first open
+/// after the last judged end, and a want's reopen keeps it, either way.
+/// Live at attempt 5, a want every 50 s (each reopen opening at once),
+/// then a failure: past `reset_after` from the first open it is the first
+/// end after a healthy run (attempt 0, `Now` honoured); a nanosecond short
+/// it is not.
+#[test]
+fn a_want_keeps_the_run() {
+    let reset_after = Backoff::default().reset_after;
+    for switch in [false, true] {
+        for (failed_at, reset) in [
+            (reset_after, true),
+            (reset_after - Duration::from_nanos(1), false),
+        ] {
+            let spec = Spec::default()
+                .seed(9)
+                .connect_timeout(None)
+                .make_before_break(switch);
+            let mut r = Rig::new(&spec);
+            r.go(Input::Start);
+            for _ in 0..5 {
+                r.go(Input::Refused(&Oops));
+                r.fire();
+            }
+            let open = r.go(Input::Connected);
+            assert_eq!(open.state.attempt(), 5);
+            let t = r.now - r.t0;
+            for want_at in [secs(25), secs(50)] {
+                r.at(t + want_at).go(Input::Want);
+                let reopened = r.go(Input::Connected);
+                assert!(reopened.state.is_live(), "switch {switch}");
+            }
+            r.retry = Retry::Now;
+            let step = r.at(t + failed_at).go(Input::Failed(&Oops));
+            let attempt = if reset { 1 } else { 6 };
+            assert_eq!(
+                (step.state.attempt(), step.action == Action::Reopen),
+                (attempt, reset),
+                "switch {switch}, failed {failed_at:?} after the first open"
+            );
+        }
+    }
+}
+
+/// A want after a healthy run opens at attempt 0, switch or break: the
+/// request and the new Live carry the run's reset; a nanosecond short,
+/// the outage's attempt.
+#[test]
+fn a_want_after_a_healthy_run_opens_at_attempt_0() {
+    let reset_after = Backoff::default().reset_after;
+    for switch in [false, true] {
+        for (want_at, attempt) in [(reset_after, 0), (reset_after - Duration::from_nanos(1), 5)] {
+            let spec = Spec::default()
+                .seed(9)
+                .connect_timeout(None)
+                .make_before_break(switch);
+            let mut r = Rig::new(&spec);
+            r.go(Input::Start);
+            for _ in 0..5 {
+                r.go(Input::Refused(&Oops));
+                r.fire();
+            }
+            let open = r.go(Input::Connected);
+            assert_eq!(open.state.attempt(), 5);
+            let t = r.now - r.t0;
+            r.at(t + want_at).go(Input::Want);
+            let ctx = format!("switch {switch}, want at {want_at:?}");
+            assert_eq!(r.m.attempt(), attempt, "the request's: {ctx}");
+            let reopened = r.go(Input::Connected);
+            assert!(reopened.state.is_live(), "{ctx}");
+            assert_eq!(reopened.state.attempt(), attempt, "the Live's: {ctx}");
+        }
+    }
 }

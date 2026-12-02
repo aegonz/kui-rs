@@ -13,6 +13,21 @@
 //! the machine's state, so a Live another state overtook while it waited
 //! reaches the sink alone. Every published word carries the newest
 //! generation the sink took, never one the sink has not seen.
+//!
+//! **The switch** (make-before-break, KA4, §3.2 "Want changes"): a want
+//! on an open stream keeps that stream, the old one, read and delivered
+//! while a new open connects; [`Doing`] is then the new open's connect or
+//! open, and [`Old`] holds the old stream's clocks. At the new stream's
+//! open the old one drops and the next generation is Live, all in one
+//! step. While the switch runs, [`Input::Item`] and [`Input::NewGen`] are
+//! the old stream's, and [`Input::OldEnded`] ends it: a stop closes the
+//! link, any other end retires it with no `classify`, and the state keeps
+//! its Live while the stale clock counts from the old stream's last item.
+//! [`Input::Connected`], [`Input::Opened`], [`Input::Refused`] and the
+//! stream ends are the new open's; any end of it drops both streams and is
+//! judged as an end of the link's stream. Within a switch a kick, a
+//! restart and a want do nothing (the supervisor holds the want until the
+//! switch ends); a wake drops both streams and reconnects once.
 
 use std::hash::{BuildHasher, RandomState};
 use std::time::{Duration, Instant};
@@ -116,8 +131,9 @@ pub struct Backoff {
     pub base: Duration,
     /// The largest ceiling.
     pub cap: Duration,
-    /// How long a stream must stay open for its end to count as the first
-    /// after a healthy run (attempt 0).
+    /// How long a run must last for its end to count as the first after
+    /// a healthy run (attempt 0). A run counts from its first open; a
+    /// want's reopen keeps it.
     pub reset_after: Duration,
 }
 
@@ -170,6 +186,17 @@ pub struct Spec {
     /// How long the link's task has after its owner drops it before the
     /// runtime ends it. Default 250 ms.
     pub close_grace: Duration,
+    /// A want on an open stream switches make-before-break: the old
+    /// stream is still read and delivered while the new one opens, and
+    /// drops at its open, so the sink sees no gap. Off, the old stream
+    /// drops at the want (break-before-make), for a server that refuses a
+    /// client's second stream. Default on.
+    ///
+    /// If the old stream ends during the switch, the link keeps its Live
+    /// with no stream until the new one opens or fails: for at most the
+    /// connect and open timeouts, or `stale_after` when it is shorter.
+    /// With none of the three set that wait is unbounded.
+    pub make_before_break: bool,
     /// The optional `Latest` the published word is stored to as well as
     /// the probe: for lights, never for a press guard (it carries no wake
     /// mark). Set with [`Self::publish`].
@@ -186,6 +213,7 @@ impl Default for Spec {
             stale_after: None,
             dead_after: None,
             close_grace: Duration::from_millis(250),
+            make_before_break: true,
             publish: None,
         }
     }
@@ -234,6 +262,12 @@ impl Spec {
         self
     }
 
+    /// Sets [`Self::make_before_break`].
+    pub fn make_before_break(mut self, on: bool) -> Self {
+        self.make_before_break = on;
+        self
+    }
+
     /// Also stores the published word to `tx`. Create its `Latest` with
     /// [`State::START`].
     pub fn publish(mut self, tx: LatestTx<State>) -> Self {
@@ -278,6 +312,11 @@ pub(crate) enum Action {
     Drop,
     /// Drop the stream, or the open in flight, and start an open at once.
     Reopen,
+    /// The switch's new stream opened: drop the old stream (if still
+    /// held); the new one is the link's stream now.
+    Switch,
+    /// The switch's old stream ended: drop it; the new open goes on.
+    Retire,
 }
 
 /// What one input did.
@@ -340,6 +379,11 @@ pub(crate) enum Input<'a, E> {
     Close,
     /// The ordered sink took this state (or is gone).
     Delivered(State),
+    /// During a switch, the old stream ended: `Some` with the protocol's
+    /// retry when the protocol ended it, `None` when it failed or
+    /// finished. A stop closes the link; any other end retires the old
+    /// stream with no `classify`.
+    OldEnded(Option<Retry>),
 }
 
 /// How the stream that ends was judged.
@@ -367,6 +411,17 @@ enum Doing {
     Closed,
 }
 
+/// A switch's old stream: its clocks, kept after it ends for the stale
+/// clock, and the attempt the new open requests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Old {
+    stream: Stream,
+    /// The old stream is still held and read; false once it ended.
+    held: bool,
+    /// The attempt the switch's open requests and its Live carries.
+    attempt: u16,
+}
+
 /// An open stream's clocks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Stream {
@@ -382,6 +437,7 @@ struct Stream {
 #[derive(Clone, Copy, Debug)]
 struct Limits {
     backoff: Backoff,
+    make_before_break: bool,
     connect_timeout: Option<Duration>,
     open_timeout: Option<Duration>,
     stale_after: Option<Duration>,
@@ -400,6 +456,13 @@ pub(crate) struct Machine {
     /// The newest generation the ordered sink took.
     delivered: Gen,
     doing: Doing,
+    /// During a switch, the old stream; `doing` is the new open's connect
+    /// or open.
+    old: Option<Old>,
+    /// When the current run began: the first open after the last end the
+    /// protocol or `classify` judged (or a wake or a close). A want's
+    /// reopen, either way, keeps it, so the new stream inherits the run.
+    run: Option<Instant>,
     /// Since when the read is paused.
     paused: Option<Instant>,
     /// The last kick that counted.
@@ -413,6 +476,7 @@ impl Machine {
         Self {
             limits: Limits {
                 backoff: spec.backoff,
+                make_before_break: spec.make_before_break,
                 connect_timeout: spec.connect_timeout,
                 open_timeout: spec.open_timeout,
                 stale_after: spec.stale_after,
@@ -423,6 +487,8 @@ impl Machine {
             published: start,
             delivered: Gen(0),
             doing: Doing::Idle,
+            old: None,
+            run: None,
             paused: None,
             last_kick: None,
         }
@@ -485,9 +551,17 @@ impl Machine {
                 self.delivered(state);
                 Action::None
             }
-            Input::Refused(_) | Input::Failed(_) | Input::Finished | Input::Ended(_) => {
-                Action::None
-            }
+            Input::OldEnded(given) if self.old.is_some_and(|old| old.held) => match given {
+                Some(retry @ Retry::Stop(_)) => {
+                    self.end(now, Why::Ended, How::Given(retry), classify)
+                }
+                _ => self.retire(),
+            },
+            Input::Refused(_)
+            | Input::Failed(_)
+            | Input::Finished
+            | Input::Ended(_)
+            | Input::OldEnded(_) => Action::None,
         };
         let deliver = (self.state != before).then_some(self.state);
         if deliver.is_some() && !self.state.is_live() {
@@ -508,25 +582,37 @@ impl Machine {
             (Input::Start, Doing::Idle) => return self.connect(now),
             (Input::Connected, Doing::Connect { .. }) => match self.limits.open_timeout {
                 Some(_) => self.doing = Doing::Open { base: now },
-                None => self.open(now),
+                None => return self.open(now),
             },
-            (Input::Opened(at), Doing::Open { .. }) => self.open(*at),
-            (Input::NewGen, Doing::Stream(_)) => {
+            (Input::Opened(at), Doing::Open { .. }) => return self.open(*at),
+            (Input::NewGen, _) if self.delivering() => {
                 self.state = self.with(Phase::Live, Why::None, self.state.generation().next());
             }
             (Input::Item(at), Doing::Stream(mut stream)) => {
-                stream.read = *at;
-                stream.dead_base = *at;
+                self.read(&mut stream, *at);
                 self.doing = Doing::Stream(stream);
-                // An item read with the read running makes a Stale link
-                // Live; a pending one delivered after a pause does not.
-                if self.paused.is_none() && self.state.phase() == Phase::Stale {
-                    self.state = self.with(Phase::Live, Why::None, self.state.generation());
+            }
+            (Input::Item(at), _) => {
+                if let Some(mut old) = self.old.filter(|old| old.held) {
+                    self.read(&mut old.stream, *at);
+                    self.old = Some(old);
                 }
             }
             _ => {}
         }
         Action::None
+    }
+
+    /// The stream that delivers (the link's, or a switch's old one) read
+    /// an item at `at`, now delivered.
+    fn read(&mut self, stream: &mut Stream, at: Instant) {
+        stream.read = at;
+        stream.dead_base = at;
+        // An item read with the read running makes a Stale link Live; a
+        // pending one delivered after a pause does not.
+        if self.paused.is_none() && self.state.phase() == Phase::Stale {
+            self.state = self.with(Phase::Live, Why::None, self.state.generation());
+        }
     }
 
     /// `Kick`, `Woke`, `Restart`, `Want` and `Close`.
@@ -547,11 +633,26 @@ impl Machine {
             }
             (Input::Woke, doing) if !matches!(doing, Doing::Idle | Doing::Closed) => {
                 self.state = State::new(Phase::Reconnecting, Why::Woke, 0, generation);
+                self.run = None;
                 self.connect(now)
             }
             (Input::Restart, Doing::Closed) => {
                 self.state = State::new(Phase::Connecting, Why::Asked, 0, generation);
                 self.connect(now)
+            }
+            (Input::Want, Doing::Stream(stream)) if self.limits.make_before_break => {
+                // The old stream stays held and read; the state keeps its
+                // Live (or Stale) until the new stream opens.
+                let attempt = self.attempt_at(now);
+                self.doing = Doing::Connect {
+                    deadline: after(now, self.limits.connect_timeout),
+                };
+                self.old = Some(Old {
+                    stream,
+                    held: true,
+                    attempt,
+                });
+                Action::Connect
             }
             (Input::Want, Doing::Stream(_)) => {
                 let attempt = self.attempt_at(now);
@@ -567,6 +668,8 @@ impl Machine {
                 let attempt = self.attempt_at(now);
                 self.state = State::new(Phase::Closed, Why::Cancelled, attempt, generation);
                 self.doing = Doing::Closed;
+                self.old = None;
+                self.run = None;
                 action
             }
             _ => Action::None,
@@ -586,26 +689,54 @@ impl Machine {
         )
     }
 
-    /// True while the stream is open (Live or Stale).
+    /// True while the stream is open (Live or Stale) and no switch runs.
     pub(crate) const fn streaming(&self) -> bool {
         matches!(self.doing, Doing::Stream(_))
     }
 
-    /// True while a connected stream waits for the item that opens it.
-    pub(crate) const fn opening(&self) -> bool {
-        matches!(self.doing, Doing::Open { .. })
+    /// True while a switch runs: an old stream (held or retired) waits for
+    /// the new one to open.
+    pub(crate) const fn switching(&self) -> bool {
+        self.old.is_some()
     }
 
-    /// True while a connected stream is read (opening or open).
+    /// True while a connected stream waits for the item that opens it:
+    /// the link's stream, or with `next` a switch's new stream.
+    pub(crate) const fn opening(&self, next: bool) -> bool {
+        matches!(self.doing, Doing::Open { .. }) && self.old.is_some() == next
+    }
+
+    /// True while a connected stream is read (opening or open); during a
+    /// switch, the new one.
     pub(crate) const fn reading(&self) -> bool {
         matches!(self.doing, Doing::Open { .. } | Doing::Stream(_))
     }
 
+    /// True while a stream delivers items: the open stream, or a switch's
+    /// old stream still held.
+    const fn delivering(&self) -> bool {
+        match self.old {
+            Some(old) => old.held,
+            None => matches!(self.doing, Doing::Stream(_)),
+        }
+    }
+
+    /// The attempt the next open requests: a switch's own, else the
+    /// state's.
+    pub(crate) const fn attempt(&self) -> u16 {
+        match self.old {
+            Some(old) => old.attempt,
+            None => self.state.attempt(),
+        }
+    }
+
     /// Starts a connect: `Reopen` when something was held, else `Connect`.
+    /// A switch's streams are dropped with the rest.
     fn connect(&mut self, now: Instant) -> Action {
         let held = self.holds();
         let deadline = after(now, self.limits.connect_timeout);
         self.doing = Doing::Connect { deadline };
+        self.old = None;
         if held {
             Action::Reopen
         } else {
@@ -613,14 +744,36 @@ impl Machine {
         }
     }
 
-    /// The stream opened at `at`: the next generation is Live.
-    fn open(&mut self, at: Instant) {
+    /// The stream opened at `at`: the next generation is Live, at the
+    /// attempt that opened it. A switch's old stream drops here.
+    fn open(&mut self, at: Instant) -> Action {
+        let attempt = self.attempt();
         self.doing = Doing::Stream(Stream {
             opened: at,
             read: at,
             dead_base: at,
         });
-        self.state = self.with(Phase::Live, Why::None, self.state.generation().next());
+        self.run = self.run.or(Some(at));
+        self.state = State::new(
+            Phase::Live,
+            Why::None,
+            attempt,
+            self.state.generation().next(),
+        );
+        if self.old.take().is_some() {
+            Action::Switch
+        } else {
+            Action::None
+        }
+    }
+
+    /// The switch's old stream ended: it drops with no `classify`, and its
+    /// last read keeps the stale clock until the new stream opens or fails.
+    fn retire(&mut self) -> Action {
+        if let Some(old) = &mut self.old {
+            old.held = false;
+        }
+        Action::Retire
     }
 
     /// The read goes on: the clocks that count only while it runs move
@@ -629,12 +782,15 @@ impl Machine {
         let Some(since) = self.paused.take() else {
             return;
         };
-        let base = match &mut self.doing {
-            Doing::Open { base } => base,
-            Doing::Stream(stream) => &mut stream.dead_base,
-            _ => return,
-        };
-        *base += now.saturating_duration_since(since.max(*base));
+        let shift = |base: &mut Instant| *base += now.saturating_duration_since(since.max(*base));
+        if let Some(old) = &mut self.old {
+            shift(&mut old.stream.dead_base);
+        }
+        match &mut self.doing {
+            Doing::Open { base } => shift(base),
+            Doing::Stream(stream) => shift(&mut stream.dead_base),
+            _ => {}
+        }
     }
 
     /// The timer fired at `now`: whatever is due.
@@ -645,29 +801,40 @@ impl Machine {
     ) -> Action {
         let due = |at: Option<Instant>| at.is_some_and(|at| now >= at);
         match self.doing {
-            Doing::Wait { until } if now >= until => self.connect(now),
+            Doing::Wait { until } if now >= until => return self.connect(now),
             Doing::Connect { deadline } if due(deadline) => {
                 let how = How::Classify(End::TimedOut(Stage::Connect));
-                self.end(now, Why::TimedOut, how, classify)
+                return self.end(now, Why::TimedOut, how, classify);
             }
-            Doing::Open { .. } if due(self.deadline()) => {
+            Doing::Open { .. } if due(self.own_deadline()) => {
                 let how = How::Classify(End::TimedOut(Stage::Open));
-                self.end(now, Why::TimedOut, how, classify)
+                return self.end(now, Why::TimedOut, how, classify);
             }
-            Doing::Stream(stream) if due(self.dead_at(stream)) => {
-                self.end(now, Why::Silent, How::Classify(End::Silent), classify)
-            }
-            Doing::Stream(stream) if due(self.stale_at(stream)) => {
-                let why = if self.paused.is_some() {
-                    Why::Paused
-                } else {
-                    Why::Silent
-                };
-                self.state = self.with(Phase::Stale, why, self.state.generation());
-                Action::None
-            }
-            _ => Action::None,
+            _ => {}
         }
+        // The stream that delivers: the open one, or a switch's old one,
+        // whose dead clock retires it with no `classify`.
+        let (stream, switch) = match (self.doing, self.old) {
+            (Doing::Stream(stream), _) => (stream, None),
+            (_, Some(old)) => (old.stream, Some(old)),
+            _ => return Action::None,
+        };
+        let held = switch.is_none_or(|old| old.held);
+        if held && due(self.dead_at(stream)) {
+            if switch.is_some() {
+                return self.retire();
+            }
+            return self.end(now, Why::Silent, How::Classify(End::Silent), classify);
+        }
+        if due(self.stale_at(stream)) {
+            let why = if self.paused.is_some() {
+                Why::Paused
+            } else {
+                Why::Silent
+            };
+            self.state = self.with(Phase::Stale, why, self.state.generation());
+        }
+        Action::None
     }
 
     /// The stream, or the open, ended at `now`; `why` unless `classify`
@@ -698,6 +865,9 @@ impl Machine {
             }
         };
         let generation = self.state.generation();
+        // A switch's streams drop with the end, and the run ends.
+        self.old = None;
+        self.run = None;
         let wait = match retry {
             Retry::Stop(code) => {
                 self.state = State::new(Phase::Closed, Why::Stopped(code), attempt, generation);
@@ -725,17 +895,13 @@ impl Machine {
     }
 
     /// The attempt an end, a want's reopen or a close at `now` counts from:
-    /// 0 when the stream it drops has been open (Live or Stale) for
-    /// `reset_after`, a healthy run; else the state's. Lazy: a Live word
-    /// keeps the last outage's attempt.
+    /// 0 when the run has lasted `reset_after` since its first open, a
+    /// healthy run; else the state's. A want's reopen keeps the run, so a
+    /// desk that changes its want often still gets the reset back. Lazy: a
+    /// Live word keeps the last outage's attempt.
     fn attempt_at(&self, now: Instant) -> u16 {
-        match self.doing {
-            Doing::Stream(stream)
-                if now.saturating_duration_since(stream.opened)
-                    >= self.limits.backoff.reset_after =>
-            {
-                0
-            }
+        match self.run {
+            Some(run) if now.saturating_duration_since(run) >= self.limits.backoff.reset_after => 0,
             _ => self.state.attempt(),
         }
     }
@@ -755,7 +921,10 @@ impl Machine {
         );
         let raised = state.generation() > self.delivered;
         self.delivered = self.delivered.max(state.generation());
-        if state.is_live() && state == self.state && matches!(self.doing, Doing::Stream(_)) {
+        // Live with a stream: the open one, or within a switch the old one
+        // (held, or retired within the switch's bound).
+        let streams = matches!(self.doing, Doing::Stream(_)) || self.old.is_some();
+        if state.is_live() && state == self.state && streams {
             self.published = state;
         } else if raised {
             self.published = self.published.with_generation(self.delivered);
@@ -781,6 +950,19 @@ impl Machine {
 
     /// When the timer should fire next.
     pub(crate) fn deadline(&self) -> Option<Instant> {
+        let own = self.own_deadline();
+        let Some(old) = self.old else {
+            return own;
+        };
+        let dead = old.held.then(|| self.dead_at(old.stream)).flatten();
+        [own, self.stale_at(old.stream), dead]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    /// The deadline of what `doing` does: during a switch, the new open's.
+    fn own_deadline(&self) -> Option<Instant> {
         match self.doing {
             Doing::Wait { until } => Some(until),
             Doing::Connect { deadline } => deadline,

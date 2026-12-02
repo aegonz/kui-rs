@@ -1,6 +1,11 @@
 //! [`Link`], the UI's end, and the supervisor: the one task that holds a
 //! link's stream, runs its machine and delivers its items and states in
 //! one order (MT-D1 §3.2, server-stream mode).
+//!
+//! During a switch (make-before-break, KA4) it holds two streams: the old
+//! one, still read and delivered, and the new one, read only until the
+//! protocol takes an item as its open. The new one is read first in each
+//! round, so an old stream that is always ready cannot starve the open.
 
 use std::fmt;
 use std::future::{Future, poll_fn};
@@ -92,9 +97,12 @@ impl<W: Send + 'static> Link<W> {
     }
 
     /// A new want: the stream reopens with it, even when it equals the
-    /// last; the old stream drops before the new one opens. While an open
-    /// is in flight the next open takes the newest want. The task's wake
-    /// waits until the frame is out of the way.
+    /// last. By default the old stream is still read and delivered until
+    /// the new one opens, then drops, so the sink sees no gap
+    /// ([`Spec::make_before_break`]); off, it drops before the new one
+    /// opens. While an open or a switch is in flight the next open takes
+    /// the newest want. The task's wake waits until the frame is out of the
+    /// way.
     pub fn set_want(&mut self, want: W) -> Result<(), Closed<W>> {
         self.want.set(want)
     }
@@ -262,6 +270,7 @@ impl<I> Fifo<I> {
 }
 
 /// What one read did.
+#[derive(Clone, Copy)]
 enum Read {
     /// Nothing to read, or nothing ready.
     Idle,
@@ -269,6 +278,16 @@ enum Read {
     Busy,
     /// The cap or tokio's budget was reached: yield.
     Yield,
+}
+
+impl Read {
+    /// This read, or `other` when this one read nothing.
+    const fn or(self, other: Self) -> Self {
+        match self {
+            Self::Idle => other,
+            read => read,
+        }
+    }
 }
 
 /// The link's task.
@@ -288,10 +307,14 @@ struct Supervisor<C: Connect, P: Protocol<C>> {
     control_gone: bool,
     /// The connect in flight.
     opening: Option<Pin<Box<C::Opening>>>,
-    /// The stream, opening or open.
+    /// The stream, opening or open; during a switch, the old one.
     stream: Option<C::Stream>,
-    /// The number of the open now held (its connect, then its stream).
+    /// The number of the open `stream` came from.
     stream_id: u32,
+    /// During a switch, the new stream, until its open.
+    next: Option<C::Stream>,
+    /// The number of the latest open: its connect, then its stream.
+    next_id: u32,
     /// Items read on this link.
     n: u64,
     fifo: Fifo<C::Item>,
@@ -362,6 +385,8 @@ impl<C: Connect, P: Protocol<C>> Supervisor<C, P> {
             opening: None,
             stream: None,
             stream_id: 0,
+            next: None,
+            next_id: 0,
             n: 0,
             fifo: Fifo::new(),
             armed: None,
@@ -408,7 +433,13 @@ impl<C: Connect, P: Protocol<C>> Supervisor<C, P> {
             let mut busy = self.poll_control(cx);
             busy |= self.drain(cx, &mut turns);
             busy |= self.poll_connect(cx);
-            match self.read(cx, cancel, &mut reads) {
+            // A switch's new stream first: its open must not wait behind
+            // an old stream that is always ready.
+            let read = match self.read::<true>(cx, cancel, &mut reads) {
+                Read::Yield => Read::Yield,
+                first => self.read::<false>(cx, cancel, &mut reads).or(first),
+            };
+            match read {
                 Read::Yield => {
                     // The task is woken already; a deadline still fires
                     // under a stream that is always ready.
@@ -522,13 +553,13 @@ impl<C: Connect, P: Protocol<C>> Supervisor<C, P> {
             Held::State(state) => {
                 self.feed(now(), Input::Delivered(state));
                 if let Some(Delivery::End(retry)) = answer {
-                    self.feed(now(), Input::Ended(retry));
+                    self.ended(now(), Input::Ended(retry));
                 }
             }
             Held::Item { at, stream } => {
                 if let Some(Delivery::End(retry)) = answer {
                     if self.current(stream) {
-                        self.feed(now(), Input::Ended(retry));
+                        self.ended(now(), Input::Ended(retry));
                     }
                     return;
                 }
@@ -567,7 +598,7 @@ impl<C: Connect, P: Protocol<C>> Supervisor<C, P> {
             Delivery::Full(sink) => self.hold(sink, Held::State(state)),
             Delivery::End(retry) => {
                 self.feed(now(), Input::Delivered(state));
-                self.feed(now(), Input::Ended(retry));
+                self.ended(now(), Input::Ended(retry));
             }
             _ => self.feed(now(), Input::Delivered(state)),
         }
@@ -598,7 +629,7 @@ impl<C: Connect, P: Protocol<C>> Supervisor<C, P> {
                 // Now, not when it was read: an item offered from the FIFO
                 // may have waited.
                 if current {
-                    self.feed(now(), Input::Ended(retry));
+                    self.ended(now(), Input::Ended(retry));
                 }
             }
             Delivery::NewGen if current => {
@@ -652,7 +683,12 @@ impl<C: Connect, P: Protocol<C>> Supervisor<C, P> {
         self.opening = None;
         match result {
             Ok(stream) => {
-                self.stream = Some(stream);
+                if self.machine.switching() {
+                    self.next = Some(stream);
+                } else {
+                    self.stream = Some(stream);
+                    self.stream_id = self.next_id;
+                }
                 self.feed(now(), Input::Connected);
                 self.take_want();
             }
@@ -668,16 +704,31 @@ impl<C: Connect, P: Protocol<C>> Supervisor<C, P> {
         }
     }
 
-    /// The read arm, only while nothing is pending: the poll's `reads`
-    /// left (at most [`READS`] items a poll), each spending tokio's budget,
-    /// the cancel checked per item.
-    fn read(&mut self, cx: &mut Context<'_>, cancel: &Cancel, reads: &mut usize) -> Read {
+    /// A read arm, only while nothing is pending: the poll's `reads` left
+    /// (at most [`READS`] items a poll, over both arms), each spending
+    /// tokio's budget, the cancel checked per item. `NEXT` reads a
+    /// switch's new stream, only until its open; else the link's stream
+    /// (during a switch, the old one).
+    fn read<const NEXT: bool>(
+        &mut self,
+        cx: &mut Context<'_>,
+        cancel: &Cancel,
+        reads: &mut usize,
+    ) -> Read {
         let mut read = Read::Idle;
         while *reads > 0 {
-            if !self.fifo.is_empty() || !self.machine.reading() || cancel.is_cancelled() {
+            if !self.fifo.is_empty() || (NEXT && !self.machine.opening(true)) {
                 return read;
             }
-            let Some(stream) = self.stream.as_mut() else {
+            if cancel.is_cancelled() {
+                return read;
+            }
+            let held = if NEXT {
+                self.next.as_mut()
+            } else {
+                self.stream.as_mut()
+            };
+            let Some(stream) = held else {
                 return read;
             };
             let Poll::Ready(coop) = tokio::task::coop::poll_proceed(cx) else {
@@ -691,17 +742,38 @@ impl<C: Connect, P: Protocol<C>> Supervisor<C, P> {
             }
             match polled {
                 Poll::Pending => return read,
-                Poll::Ready(None) => self.feed(now(), Input::Finished),
-                Poll::Ready(Some(Err(error))) => self.feed(now(), Input::Failed(&error)),
-                Poll::Ready(Some(Ok(item))) => self.on_item(item),
+                // The new stream's ends are the open's (no switch yet).
+                Poll::Ready(None) if NEXT => self.feed(now(), Input::Finished),
+                Poll::Ready(Some(Err(error))) if NEXT => self.feed(now(), Input::Failed(&error)),
+                Poll::Ready(None) => self.ended(now(), Input::Finished),
+                Poll::Ready(Some(Err(error))) => self.ended(now(), Input::Failed(&error)),
+                Poll::Ready(Some(Ok(item))) => {
+                    let opening = NEXT || self.machine.opening(false);
+                    self.on_item(item, opening);
+                }
             }
         }
         cx.waker().wake_by_ref();
         Read::Yield
     }
 
-    /// One item read: before the open, `opening()`; after it, delivered.
-    fn on_item(&mut self, mut item: C::Item) {
+    /// The link's stream ended (`Finished`, `Failed` or the protocol's
+    /// `Ended`). During a switch that is the old stream: a stop closes the
+    /// link, any other end retires it.
+    fn ended(&mut self, at: Instant, end: Input<'_, C::Error>) {
+        let input = if !self.machine.switching() {
+            end
+        } else if let Input::Ended(retry) = end {
+            Input::OldEnded(Some(retry))
+        } else {
+            Input::OldEnded(None)
+        };
+        self.feed(at, input);
+    }
+
+    /// One item read: before its stream's open (`opening`), to
+    /// `opening()`; after it, delivered.
+    fn on_item(&mut self, mut item: C::Item, opening: bool) {
         let at = now();
         self.n += 1;
         self.probe.store_received(self.n);
@@ -710,16 +782,16 @@ impl<C: Connect, P: Protocol<C>> Supervisor<C, P> {
             n: self.n,
             at,
         };
-        let stream = self.stream_id;
-        if !self.machine.opening() {
-            self.deliver_item(rx, item, stream, false);
+        if !opening {
+            self.deliver_item(rx, item, self.stream_id, false);
             return;
         }
         match self.protocol.opening(rx, &mut item) {
             Opening::Open => {
+                // A switch's new stream is the link's stream from here.
                 self.feed(at, Input::Opened(at));
                 let generation = self.machine.state().generation();
-                self.deliver_item(Rx { generation, ..rx }, item, stream, false);
+                self.deliver_item(Rx { generation, ..rx }, item, self.stream_id, false);
                 self.take_want();
             }
             Opening::Wait => {}
@@ -773,6 +845,11 @@ impl<C: Connect, P: Protocol<C>> Supervisor<C, P> {
                 self.drop_stream();
                 self.start_open();
             }
+            Action::Switch => {
+                self.stream = self.next.take();
+                self.stream_id = self.next_id;
+            }
+            Action::Retire => self.stream = None,
         }
         if let Some(state) = step.deliver {
             self.deliver_state(state);
@@ -780,20 +857,22 @@ impl<C: Connect, P: Protocol<C>> Supervisor<C, P> {
     }
 
     /// The request with the newest want and the attempt, then the
-    /// connect, boxed.
+    /// connect, boxed. A switch's stream stays held.
     fn start_open(&mut self) {
         self.want_new = false;
-        let attempt = self.machine.state().attempt();
+        let attempt = self.machine.attempt();
         let request = self.protocol.request(Open {
             attempt,
             want: self.want.take_latest(),
         });
         self.opening = Some(Box::pin(self.connect.connect(request)));
-        self.stream_id = self.stream_id.wrapping_add(1);
+        self.next_id = self.next_id.wrapping_add(1);
     }
 
+    /// Drops the stream, the connect in flight and a switch's new stream.
     fn drop_stream(&mut self) {
         self.opening = None;
         self.stream = None;
+        self.next = None;
     }
 }
