@@ -2119,7 +2119,9 @@ mod tests {
     /// A build's send is held through the frame and woken once its present
     /// call returns, before the frame's bookkeeping (an unpaced frame has no
     /// hold); an event handler's send is held through the same iteration's
-    /// frame, and woken by the same flush.
+    /// frame, and woken by the same flush. Two held in one iteration go out
+    /// in one drain, and (`metrics`) each is counted: the counts are wakers,
+    /// not drains (F-584).
     #[test]
     fn a_frames_held_wake_goes_out_when_its_present_call_returns() {
         let _ui = kui_types::FramePath::Ui.enter();
@@ -2157,7 +2159,24 @@ mod tests {
             "held in the handler, woken by the frame's present call's return"
         );
         assert_eq!(wake_defer::counts().held, 0);
-        readings.assert_made_at(wake_defer::Exit::Call, 2, "both frames");
+
+        // Two held in one iteration, made by one drain: each counts.
+        let core = headless.core_mut();
+        core.sends = Sends {
+            event: true,
+            build: true,
+            ..Sends::default()
+        };
+        core.seen.clear();
+        headless.next_refresh();
+        headless.pointer_move(3.0, 0.0);
+        headless.refresh();
+        assert_eq!(
+            headless.core().seen,
+            [("event", 1, 2), ("build", 2, 2), ("presented_call", 0, 4)],
+            "both held, both woken by the present call's return"
+        );
+        readings.assert_made_at(wake_defer::Exit::Call, 4, "three frames, four wakes");
     }
 
     /// The paced surface's hold wakes what the thread holds when it has
