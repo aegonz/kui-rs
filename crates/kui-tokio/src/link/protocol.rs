@@ -141,7 +141,7 @@ pub trait Protocol<C: Connect>: Send + 'static {
     fn retry(&mut self, sink: SinkId) -> Delivery;
 
     /// Decides what follows an end (KA1). The default waits a backoff draw.
-    fn classify(&mut self, end: End<'_, C::Error>, cx: &mut ClassifyCx<'_>) -> Retry {
+    fn classify(&mut self, end: End<'_, C::Error>, cx: &mut ClassifyCx) -> Retry {
         let _ = (end, cx);
         Retry::Backoff
     }

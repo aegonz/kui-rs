@@ -322,7 +322,7 @@ pub struct Knobs {
     /// Take every `Data` as an `Epoch`: a new generation per item.
     pub epochs: bool,
     /// The retry of every end `classify` judges.
-    pub retry: fn(&End<'_, Oops>, &mut ClassifyCx<'_>) -> Retry,
+    pub retry: fn(&End<'_, Oops>, &mut ClassifyCx) -> Retry,
     /// Box once in `received` for the item with this `n` (the
     /// allocation count's control).
     pub plant: Option<u64>,
@@ -493,7 +493,7 @@ impl Protocol<Wire> for Feed {
         }
     }
 
-    fn classify(&mut self, end: End<'_, Oops>, cx: &mut ClassifyCx<'_>) -> Retry {
+    fn classify(&mut self, end: End<'_, Oops>, cx: &mut ClassifyCx) -> Retry {
         lock(&self.ends).push(end_name(&end));
         (self.knobs.retry)(&end, cx)
     }
