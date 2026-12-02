@@ -402,7 +402,7 @@ impl<C: Connect, P: Protocol<C>> Supervisor<C, P> {
                 self.close();
                 return Poll::Ready(());
             }
-            self.poll(cx, timer.as_mut(), &cancel)
+            self.poll(cx, timer.as_mut())
         })
         .await;
     }
@@ -413,12 +413,9 @@ impl<C: Connect, P: Protocol<C>> Supervisor<C, P> {
         self.feed(now(), Input::Close);
     }
 
-    fn poll(
-        &mut self,
-        cx: &mut Context<'_>,
-        mut timer: Pin<&mut Sleep>,
-        cancel: &Cancel,
-    ) -> Poll<()> {
+    /// One poll of the task. A cancel is taken at the next poll's top:
+    /// within a poll's [`READS`] items and [`TURNS`] drain turns.
+    fn poll(&mut self, cx: &mut Context<'_>, mut timer: Pin<&mut Sleep>) -> Poll<()> {
         crate::off_frame_path();
         if !self.started {
             self.started = true;
@@ -443,11 +440,9 @@ impl<C: Connect, P: Protocol<C>> Supervisor<C, P> {
             } else {
                 reads
             };
-            let read = match self.read::<true>(cx, cancel, &mut reads, share) {
+            let read = match self.read::<true>(cx, &mut reads, share) {
                 Read::Yield => Read::Yield,
-                first => self
-                    .read::<false>(cx, cancel, &mut reads, usize::MAX)
-                    .or(first),
+                first => self.read::<false>(cx, &mut reads, usize::MAX).or(first),
             };
             match read {
                 Read::Yield => {
@@ -716,13 +711,12 @@ impl<C: Connect, P: Protocol<C>> Supervisor<C, P> {
 
     /// A read arm, only while nothing is pending: at most `share` of the
     /// poll's `reads` left (at most [`READS`] items a poll, over both
-    /// arms), each spending tokio's budget, the cancel checked per item.
-    /// `NEXT` reads a switch's new stream, only until its open; else the
-    /// link's stream (during a switch, the old one).
+    /// arms), each spending tokio's budget. `NEXT` reads a switch's new
+    /// stream, only until its open; else the link's stream (during a
+    /// switch, the old one).
     fn read<const NEXT: bool>(
         &mut self,
         cx: &mut Context<'_>,
-        cancel: &Cancel,
         reads: &mut usize,
         share: usize,
     ) -> Read {
@@ -730,9 +724,6 @@ impl<C: Connect, P: Protocol<C>> Supervisor<C, P> {
         let stop = reads.saturating_sub(share);
         while *reads > stop {
             if !self.fifo.is_empty() || (NEXT && !self.machine.opening(true)) {
-                return read;
-            }
-            if cancel.is_cancelled() {
                 return read;
             }
             let held = if NEXT {
