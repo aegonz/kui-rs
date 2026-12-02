@@ -14,6 +14,8 @@
 //!   newest-wins slot).
 //! - [`call`]: a request the UI starts and a task answers, its state a
 //!   [`Remote`] the view reads (K1r).
+//! - [`link`]: a server stream held open for a want and reopened when it
+//!   ends, its state one word (K2, MT-D1).
 //! - [`worker_start`]: the runtime's `on_thread_start`, which runs its
 //!   workers at user-initiated QoS on macOS.
 //!
@@ -28,6 +30,7 @@ mod scope;
 mod send;
 mod sync;
 
+pub mod link;
 pub mod outbox;
 
 /// The readings' capture hook (F-497 bar 1): only with feature `readings`,
