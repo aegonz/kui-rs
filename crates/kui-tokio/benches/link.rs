@@ -3,8 +3,9 @@
 //! - `link/item`: the supervisor's own cost per item read, with tokio's
 //!   budget check: an always-ready stream of plain values (no lock, no
 //!   allocation), a protocol that delivers each nowhere, on a
-//!   current-thread runtime on this thread. Review bar: 200 ns p50 on a
-//!   quiet machine.
+//!   current-thread runtime on this thread. The link has silence limits
+//!   (an hour), as an app's links do, so each item moves the deadlines and
+//!   each poll polls the timer. Review bar: 200 ns p50 on a quiet machine.
 //! - `link/state`: one state change per item: every item starts a new
 //!   generation, so each read also stores the probe's word and a `Latest`
 //!   and pushes the new `Live` into an inbox (drained between batches,
@@ -140,7 +141,10 @@ impl Row {
             .expect("a runtime");
         let scope = Scope::new(rt.handle());
         let changes = Changes::new(8, || {});
-        let mut spec = Spec::default().connect_timeout(None);
+        let mut spec = Spec::default()
+            .connect_timeout(None)
+            .stale_after(Some(Duration::from_hours(1)))
+            .dead_after(Some(Duration::from_hours(2)));
         let (protocol, sinks) = if states {
             let (inbox, tx) = Inbox::new(&changes, INBOX, Never);
             let (latest, latest_tx) = Latest::new(&changes, State::START);
