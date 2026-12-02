@@ -25,11 +25,25 @@
 //! not. A full sink stops the read (at most four entries wait); a sink
 //! that closed counts its entry as delivered.
 //!
+//! **Wants.** [`Link::set_want`] reopens the stream with the newest want,
+//! even an equal one: that is how an app renews a stream its server will
+//! end (a lease's end it read from the open's item). By default the
+//! reopen is make-before-break (KA4): the new stream opens while the old
+//! one is still read and delivered, and at its open the old one drops,
+//! then the next generation's `Live` and the open's item are delivered, so
+//! the sinks see no gap. A new stream that fails takes the old one with it
+//! and its end is classified; an old one that ends first retires
+//! unclassified, the state still Live until the stale clock, counted from
+//! its last item, says otherwise. One switch at a time: a want set during
+//! one is taken when it ends. [`Spec::make_before_break`] off drops the
+//! old stream first, for a server that refuses a second one.
+//!
 //! **Costs.** Nothing runs on a frame: the link has no frame hook. Per
 //! item on the worker: one clock read, tokio's budget check, the cancel
 //! check (tokio-util's token, an uncontended mutex), up to three atomic
 //! stores and the protocol's calls, with no allocation and no lock in
-//! KUI. Per open: one box for the connect.
+//! KUI. Per open, a switch's included: one box for the connect. During a
+//! switch both streams are read, the new one first.
 //!
 //! This module holds the link's rules as plain values:
 //! - [`State`], the packed word, readable from any thread and storable in a
@@ -51,8 +65,9 @@
 //! `[0, min(cap, base·2^attempt)]`. A [`Retry::Now`] or [`Retry::After`] is
 //! taken as given only at attempt 0, the first end after a healthy run; past
 //! it the link waits at least the attempt's draw, so a protocol that always
-//! answers `Now` cannot spin. The attempt returns to 0 when a stream that
-//! was open (Live or Stale) for `reset_after` is dropped, at a kick (at
+//! answers `Now` cannot spin. The attempt returns to 0 at the end of a
+//! healthy run, one open (Live or Stale) for `reset_after` since the first
+//! open after the last end (a want's reopen keeps the run), at a kick (at
 //! most once per `base`) and at a wake.
 //!
 //! **Silence.** `dead_after` counts from the last item read, and only while

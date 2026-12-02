@@ -244,6 +244,11 @@ impl Wire {
     pub fn connects(&self) -> usize {
         lock(&self.0).requests.len()
     }
+
+    /// Room for `n` more requests, so a connect's log allocates nothing.
+    pub fn reserve(&self, n: usize) {
+        lock(&self.0).requests.reserve(n);
+    }
 }
 
 /// A connect: its answer, or none (a hang).
@@ -321,6 +326,11 @@ pub struct Knobs {
     /// Box once in `received` for the item with this `n` (the
     /// allocation count's control).
     pub plant: Option<u64>,
+    /// Box once in `received` for every item (MT-3's allocation control).
+    pub plant_all: bool,
+    /// Log each pushed value with the runtime's clock at its push
+    /// ([`Rig::times`]).
+    pub times: bool,
 }
 
 impl Default for Knobs {
@@ -332,6 +342,8 @@ impl Default for Knobs {
             epochs: false,
             retry: |_, _| Retry::Backoff,
             plant: None,
+            plant_all: false,
+            times: false,
         }
     }
 }
@@ -348,6 +360,8 @@ pub struct Feed {
     taken: Arc<Mutex<Vec<State>>>,
     /// The state the inbox refused last, which a retry pushes.
     refused: Option<State>,
+    /// With `Knobs::times`: each pushed value and when it was pushed.
+    times: Arc<Mutex<Vec<(u64, Instant)>>>,
 }
 
 impl Feed {
@@ -369,6 +383,7 @@ impl Feed {
             ends,
             taken,
             refused: None,
+            times: Arc::default(),
         }
     }
 
@@ -390,8 +405,12 @@ impl Feed {
     }
 
     fn took(&self, ev: Ev) {
-        if let Ev::State(state) = ev {
-            lock(&self.taken).push(state);
+        match ev {
+            Ev::State(state) => lock(&self.taken).push(state),
+            Ev::Data { v, .. } if self.knobs.times => {
+                lock(&self.times).push((v, tokio::time::Instant::now().into_std()));
+            }
+            _ => {}
         }
     }
 }
@@ -415,7 +434,7 @@ impl Protocol<Wire> for Feed {
     }
 
     fn received(&mut self, rx: Rx, item: &mut Msg) -> Delivery {
-        if self.knobs.plant == Some(rx.n) {
+        if self.knobs.plant_all || self.knobs.plant == Some(rx.n) {
             drop(std::hint::black_box(Box::new(0_u8)));
         }
         let (v, epoch) = match *item {
@@ -483,7 +502,8 @@ pub fn paused_runtime() -> tokio::runtime::Runtime {
         .expect("a runtime")
 }
 
-/// A test's spec: a fixed seed, backoff 1 s to 4 s, no connect timeout.
+/// A test's spec: a fixed seed, backoff 1 s to 4 s, no connect timeout,
+/// and a want's reopen break-before-make (MT-2's tests are of that path).
 pub fn spec() -> Spec {
     Spec::default()
         .seed(7)
@@ -493,6 +513,12 @@ pub fn spec() -> Spec {
             reset_after: Duration::from_mins(1),
         })
         .connect_timeout(None)
+        .make_before_break(false)
+}
+
+/// [`spec`] with a want's reopen make-before-break (MT-3, the default).
+pub fn switch_spec() -> Spec {
+    spec().make_before_break(true)
 }
 
 /// A link on a [`Wire`] and a [`Feed`] into one inbox of the test's.
@@ -512,6 +538,8 @@ pub struct Rig {
     pub ends: Arc<Mutex<Vec<&'static str>>>,
     /// The states the inbox took, in order.
     pub taken: Arc<Mutex<Vec<State>>>,
+    /// With `Knobs::times`: each pushed value and when it was pushed.
+    pub times: Arc<Mutex<Vec<(u64, Instant)>>>,
     pub rt: tokio::runtime::Runtime,
 }
 
@@ -537,7 +565,13 @@ impl Rig {
         let scope = Scope::new(rt.handle());
         let ends = Arc::default();
         let taken = Arc::default();
-        let feed = Feed::logged(tx.clone(), knobs, Arc::clone(&ends), Arc::clone(&taken));
+        let mut feed = Feed::logged(tx.clone(), knobs, Arc::clone(&ends), Arc::clone(&taken));
+        let times = Arc::clone(&feed.times);
+        if knobs.times {
+            // Reserved, so the log allocates nothing on the link's task.
+            lock(&times).reserve(4_096);
+        }
+        feed.times = Arc::clone(&times);
         let link = Link::open(&scope, wire.clone(), feed, 1, spec).expect("an open scope");
         Self {
             link: Some(link),
@@ -549,6 +583,7 @@ impl Rig {
             seen: Vec::new(),
             ends,
             taken,
+            times,
             rt,
         }
     }
