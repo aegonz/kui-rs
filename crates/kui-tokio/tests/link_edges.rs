@@ -2,8 +2,8 @@
 //! their own. A stream that floods items before its open still meets the
 //! open timeout (the timer is polled when the read arm yields); a held
 //! entry another sink refuses on `retry` waits on that sink; a cancel
-//! taken during a read stops it at the next item (MT-D1 §3.2: the cancel
-//! checked per item); a protocol that panics and stays broken leaves the
+//! taken during a read is taken within a poll's 32 items (F-596: no check
+//! per item); a protocol that panics and stays broken leaves the
 //! link Closed without aborting the process; an open under a cancelled
 //! parent runs no protocol method; a sink that says ready and refuses
 //! cannot hold the worker past the drain's 32 turns a poll.
