@@ -27,6 +27,18 @@
 //! atomic, lock or clock read. A loop with nothing that defers opens no scope
 //! ([`enabled`], one relaxed load), and an iteration that runs no app code
 //! (an idle tick) opens none either.
+//!
+//! **Where each held wake went (`metrics`, F-584).** With this crate's
+//! `metrics` feature (kui-host's `metrics` turns it on), every drain adds the
+//! wakers it wakes to one count per way out ([`Exit`], `exits`): in the
+//! hold, right after the present call, or at the scope's end, under the end
+//! the loop named for its iteration (`Scope::end_as`). So on any thread
+//! `counts().deferred == exits().total() + counts().held`. Without the
+//! feature no counting code is compiled: the hold, the drains and the scope
+//! are the code above, token for token, and [`Exit`] is a bare enum nothing
+//! in such a build uses. With it, each drain first adds the number it is
+//! about to wake to one `Cell`: a load, an add and a store, an empty drain's
+//! too, with no atomic, lock, clock read or branch.
 
 use std::cell::Cell;
 use std::marker::PhantomData;
@@ -68,6 +80,9 @@ struct Held {
     direct_on_ui: Cell<u64>,
     flushed_in_hold: Cell<u64>,
     scopes: Cell<u64>,
+    /// Wakers woken, by the way they went out ([`Exit`], `metrics`).
+    #[cfg(feature = "metrics")]
+    woken: [Cell<u64>; Exit::ALL.len()],
 }
 
 impl Held {
@@ -82,7 +97,19 @@ impl Held {
             direct_on_ui: Cell::new(0),
             flushed_in_hold: Cell::new(0),
             scopes: Cell::new(0),
+            #[cfg(feature = "metrics")]
+            woken: [const { Cell::new(0) }; Exit::ALL.len()],
         }
+    }
+
+    /// Count every waker held now as woken at `exit` (`metrics`): the drain
+    /// that follows wakes each of them once, its unwind included ([`Rest`]).
+    /// Called just before each drain, so the counts add up to `deferred`
+    /// less what is held.
+    #[cfg(feature = "metrics")]
+    fn count(&self, exit: Exit) {
+        let woken = &self.woken[exit as usize];
+        woken.set(woken.get() + self.len.get() as u64);
     }
 
     /// Hold `waker` when a scope is open and a slot is free. Otherwise hand it
@@ -218,6 +245,8 @@ pub fn scope() -> Scope {
     Scope {
         held,
         _same_thread: PhantomData,
+        #[cfg(feature = "metrics")]
+        end: Cell::new(Exit::Unwind),
     }
 }
 
@@ -233,8 +262,92 @@ pub fn flush_if(room: impl FnOnce(usize) -> bool) -> bool {
             return false;
         }
         held.flushed_in_hold.set(held.flushed_in_hold.get() + 1);
+        #[cfg(feature = "metrics")]
+        held.count(Exit::Hold);
         held.drain()
     })
+}
+
+/// The ways a held waker goes out: where its drain ran (F-584).
+///
+/// The host's loop names the end of each iteration (`Scope::end_as`); with
+/// `metrics` each drain counts what it wakes under one of these (`exits`).
+/// Without `metrics` nothing uses it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Exit {
+    /// Inside the paced present's hold, which had room ([`flush_if`]).
+    Hold,
+    /// Right after the frame's present call returned ([`Scope::flush`]).
+    Call,
+    /// At the scope's end, in an iteration that built no frame and ingested
+    /// nothing: its event handlers ran, and it parked or stepped on.
+    NoFrame,
+    /// At the scope's end, after a frame that built clean: it had nothing
+    /// to present, so neither the hold nor the call ran.
+    Clean,
+    /// At the scope's end, after a frame whose drawable acquire failed.
+    AcquireFailed,
+    /// At the scope's end, after a frame whose present call failed.
+    PresentFailed,
+    /// At the scope's end, after a frame that presented: wakes made after
+    /// its present call's flush (the frame's bookkeeping, the core's
+    /// `presented_call`).
+    Presented,
+    /// At the scope's end, after a covered window's ingest.
+    Ingest,
+    /// At the scope's end, with no end named: on the host's loop, an
+    /// iteration that unwound (a test build; release builds abort). A scope
+    /// opened outside the loop (a test's own) ends here too.
+    Unwind,
+}
+
+impl Exit {
+    /// Every exit, in index order.
+    pub const ALL: [Self; 9] = [
+        Self::Hold,
+        Self::Call,
+        Self::NoFrame,
+        Self::Clean,
+        Self::AcquireFailed,
+        Self::PresentFailed,
+        Self::Presented,
+        Self::Ingest,
+        Self::Unwind,
+    ];
+}
+
+/// Wakers woken on this thread, by [`Exit`] (`metrics`).
+#[cfg(feature = "metrics")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Exits([u64; Exit::ALL.len()]);
+
+#[cfg(feature = "metrics")]
+impl Exits {
+    /// Wakers woken at `exit`.
+    #[must_use]
+    pub const fn get(&self, exit: Exit) -> u64 {
+        self.0[exit as usize]
+    }
+
+    /// Wakers woken, at every exit: [`Counts::deferred`] less
+    /// [`Counts::held`].
+    #[must_use]
+    pub fn total(&self) -> u64 {
+        self.0.iter().sum()
+    }
+
+    /// The wakers woken since `before`, a reading on the same thread.
+    #[must_use]
+    pub fn since(&self, before: &Self) -> Self {
+        Self(std::array::from_fn(|i| self.0[i] - before.0[i]))
+    }
+}
+
+/// This thread's [`Exits`] (`metrics`).
+#[cfg(feature = "metrics")]
+#[must_use]
+pub fn exits() -> Exits {
+    HELD.with(|held| Exits(std::array::from_fn(|i| held.woken[i].get())))
 }
 
 /// What this thread's deferral has done, for tests and readings.
@@ -302,15 +415,33 @@ pub struct Scope {
     /// lives as long as the thread, and the scope never leaves the thread.
     held: Option<*const Held>,
     _same_thread: PhantomData<*const ()>,
+    /// Where the wakers still held at the scope's end are counted
+    /// (`metrics`): [`Exit::Unwind`] until the owner names its end.
+    #[cfg(feature = "metrics")]
+    end: Cell<Exit>,
 }
 
 impl Scope {
     /// Wake what the scope holds now, and keep it open. One branch when it
     /// holds nothing; no thread-local access.
     pub fn flush(&self) -> bool {
-        // SAFETY: the pointer is this thread's thread-local (see the field),
-        // read on the thread that owns it.
-        self.held.is_some_and(|held| unsafe { (*held).drain() })
+        self.held.is_some_and(|held| {
+            // SAFETY: the pointer is this thread's thread-local (see the
+            // field), read on the thread that owns it.
+            let held = unsafe { &*held };
+            #[cfg(feature = "metrics")]
+            held.count(Exit::Call);
+            held.drain()
+        })
+    }
+
+    /// Count what the scope still holds when it ends under `exit`
+    /// (`metrics`). The host's loop names its iteration's end just before
+    /// it returns; a scope that drops with no end named (an unwind) counts
+    /// under [`Exit::Unwind`]. The last name wins.
+    #[cfg(feature = "metrics")]
+    pub fn end_as(&self, exit: Exit) {
+        self.end.set(exit);
     }
 }
 
@@ -320,6 +451,8 @@ impl Drop for Scope {
             // SAFETY: as in `flush`.
             let held = unsafe { &*held };
             held.active.set(false);
+            #[cfg(feature = "metrics")]
+            held.count(self.end.get());
             held.drain();
         }
     }
@@ -547,6 +680,61 @@ mod tests {
         wake(waker);
         drop(open);
         assert_eq!(counts().direct_on_ui, 1, "a held wake is not counted");
+    }
+
+    /// `metrics` (F-584): each drain counts what it wakes under one exit,
+    /// so the exits add up to the wakers held: in the hold, after the call,
+    /// at the end the owner named (the last name wins), at an unnamed end
+    /// and on an unwind. An empty drain and a nested scope's name add
+    /// nothing.
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn every_held_waker_is_counted_once_at_the_exit_it_went_out_by() {
+        let before = (counts(), exits());
+        let held_one = || {
+            let (count, waker) = counter();
+            wake(waker);
+            count
+        };
+        let open = scope();
+        let in_hold = held_one();
+        assert!(flush_if(|_| true));
+        let after_call = [held_one(), held_one()];
+        assert!(open.flush());
+        assert!(!open.flush(), "an empty drain");
+        let inner = scope();
+        inner.end_as(Exit::Ingest);
+        drop(inner);
+        let at_end = [held_one(), held_one(), held_one()];
+        open.end_as(Exit::Presented);
+        open.end_as(Exit::Clean);
+        drop(open);
+        let unnamed = {
+            let _open = scope();
+            held_one()
+        };
+        // The loop names its end only as it returns: an unwind leaves the
+        // scope unnamed.
+        let (unwound, waker) = counter();
+        let caught = std::panic::catch_unwind(|| {
+            let _open = scope();
+            wake(waker);
+            panic!("an iteration that unwinds");
+        });
+        assert!(caught.is_err());
+        let mut all = std::iter::once(&in_hold)
+            .chain(&after_call)
+            .chain(&at_end)
+            .chain([&unnamed, &unwound]);
+        assert!(all.all(|count| woken(count) == 1), "each woken once");
+        let exits = exits().since(&before.1);
+        let deferred = counts().deferred - before.0.deferred;
+        assert_eq!(
+            Exit::ALL.map(|exit| exits.get(exit)),
+            [1, 2, 0, 3, 0, 0, 0, 0, 2],
+            "{exits:?}"
+        );
+        assert_eq!((exits.total(), deferred, counts().held), (8, 8, 0));
     }
 
     #[test]

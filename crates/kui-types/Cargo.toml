@@ -13,5 +13,12 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Where each held wake was woken (`wake_defer::exits`, F-584): one count per
+# way out of a held wake, so the counts add up to the wakes held. Only
+# kui-host's `metrics` turns it on (kui-core's `tests/dependency_gate.rs`);
+# without it the held path compiles exactly as before.
+metrics = []
+
 [dependencies]
 smallvec.workspace = true

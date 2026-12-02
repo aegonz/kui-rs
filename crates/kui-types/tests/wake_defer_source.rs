@@ -8,9 +8,11 @@
 //!
 //! Scanned: in `src/wake_defer.rs`, the bodies of `Held::hold`,
 //! `Held::drain`, `wake`, `scope`, `flush_if`, `Scope::flush` and both
-//! `Drop` impls; in `src/frame_path.rs`, `FramePath::current`, which
-//! `hold` calls. Comments are not code. Each scan has a control: every
-//! body is found and non-empty, and a planted line in a body is caught.
+//! `Drop` impls, and the counting the `metrics` feature adds to them
+//! (`Held::count`, `Scope::end_as`, F-584); in `src/frame_path.rs`,
+//! `FramePath::current`, which `hold` calls. Comments are not code. Each
+//! scan has a control: every body is found and non-empty, and a planted
+//! line in a body is caught.
 
 use std::path::Path;
 
@@ -68,6 +70,8 @@ const BODIES: &[(&str, &str)] = &[
     ),
     ("wake_defer.rs", "    pub fn flush(&self) -> bool {"),
     ("wake_defer.rs", "impl Drop for Scope {"),
+    ("wake_defer.rs", "    fn count(&self, exit: Exit) {"),
+    ("wake_defer.rs", "    pub fn end_as(&self, exit: Exit) {"),
     ("frame_path.rs", "    pub fn current() -> Option<Self> {"),
 ];
 
