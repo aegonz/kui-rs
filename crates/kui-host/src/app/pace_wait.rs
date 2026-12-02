@@ -342,7 +342,8 @@ mod tests {
     /// read, so the frame's readiness (`Waited::from`) and its work estimate
     /// leave them out, and only when it has room for them; the time they
     /// take comes out of the sleep, and the call is still made at its
-    /// deadline.
+    /// deadline. A late frame's wait (its call's instant has passed) has no
+    /// room: it leaves them held for the present call's return.
     #[test]
     fn a_wait_with_room_wakes_what_is_held_after_its_first_clock_read() {
         wake_defer::enable();
@@ -354,6 +355,13 @@ mod tests {
         let mut wait = PaceWait::new();
         let open = wake_defer::scope();
         wake_defer::wake(std::task::Waker::from(std::sync::Arc::clone(&slow)));
+        // Past by 1 ms: a late frame, no hold.
+        let past = Instant::now()
+            .checked_sub(Duration::from_millis(1))
+            .expect("a clock past its first ms");
+        let waited = wait.until(past);
+        assert!(!waited.flushed, "late: not woken in the wait");
+        assert_eq!((woke(), wake_defer::counts().held), (None, 1));
         // 0.5 ms left: no room.
         let waited = wait.until(Instant::now() + Duration::from_micros(500));
         assert!(!waited.flushed);
