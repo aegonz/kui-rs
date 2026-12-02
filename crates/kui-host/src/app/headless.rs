@@ -841,8 +841,8 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::{Wake, Waker};
 
-    use kui_frame::timings::{FrameTimings, instant_from_stamp_ns};
-    use kui_frame::{ControlFlow, Landing};
+    use kui_frame::timings::{FrameStage, FrameTimings, instant_from_stamp_ns};
+    use kui_frame::{ControlFlow, Landing, PaceStart};
     use kui_types::wake_defer;
 
     use super::*;
@@ -1432,6 +1432,10 @@ mod tests {
         unwind: bool,
     }
 
+    /// Where a paced frame's encode moves the clock to, from the instant its
+    /// present call is planned for: a frame that used up its lead.
+    type MoveTo = fn(Instant) -> Instant;
+
     /// A stub whose app code sends where [`Sends`] says. `seen` holds each
     /// send, each present call and each skipped frame: where, the wakes
     /// held on the thread after it, and the wakes made by then. `encoded`
@@ -1446,6 +1450,12 @@ mod tests {
         seen: Vec<(&'static str, usize, usize)>,
         encoded: Vec<(usize, usize)>,
         presents: Vec<bool>,
+        /// The present call the frame being built is planned for (paced).
+        call_at: Option<Instant>,
+        /// Set: each paced frame's encode moves the clock this way.
+        encode_to: Option<(Arc<ManualClock>, MoveTo)>,
+        /// When the last present call was made.
+        called: Option<Instant>,
     }
 
     impl WakingCore {
@@ -1459,6 +1469,9 @@ mod tests {
                 seen: Vec::new(),
                 encoded: Vec::new(),
                 presents: Vec::new(),
+                call_at: None,
+                encode_to: None,
+                called: None,
             }
         }
 
@@ -1493,6 +1506,9 @@ mod tests {
         }
 
         fn build(&mut self, frame: &FrameContext) -> BuildOutcome {
+            self.call_at = frame
+                .pace
+                .and_then(|pace| instant_from_stamp_ns(pace.call_ns));
             if self.sends.build {
                 self.send("build");
             }
@@ -1512,10 +1528,21 @@ mod tests {
         fn encode(&mut self, target: &mut ()) {
             let held = wake_defer::counts().held;
             self.encoded.push((held, self.woken()));
+            if let (Some((clock, to)), Some(call)) = (&self.encode_to, self.call_at) {
+                clock.set(to(call).max(clock.now()));
+            }
             UiCore::<()>::encode(&mut self.inner, target);
         }
 
+        fn replanned(&mut self, frame_id: u64, pace: PaceStart) {
+            self.call_at = instant_from_stamp_ns(pace.call_ns);
+            UiCore::<()>::replanned(&mut self.inner, frame_id, pace);
+        }
+
         fn presented_call(&mut self, record: &FrameTimings) {
+            self.called = record
+                .stamp(FrameStage::PresentCalled)
+                .and_then(instant_from_stamp_ns);
             if self.sends.presented_call {
                 wake_defer::wake(self.waker.clone());
             }
@@ -1981,6 +2008,52 @@ mod tests {
         );
         assert_eq!(at_return, Some((1, 0, 1)), "made in the hold");
         before.assert_made_at(wake_defer::Exit::Hold, 1, "paced");
+    }
+
+    /// A paced frame whose hold has no room for its held wake (its encode
+    /// used up the lead: less than the spin and the room is left), or that
+    /// has no hold (the call's instant has passed), wakes it once its present
+    /// call returns, before the frame's bookkeeping, as an unpaced frame
+    /// does: it is not kept to the scope's end (F-584, Fable B1).
+    #[test]
+    fn a_paced_frame_with_no_room_in_its_hold_makes_its_held_wake_when_its_present_call_returns() {
+        let _ui = kui_types::FramePath::Ui.enter();
+        // Each: where the encode leaves the clock, and whether the hold
+        // then holds the call to its instant.
+        let cases: [(&str, MoveTo, bool); 2] = [
+            ("no room", |call| call - Duration::from_micros(300), true),
+            ("no hold", |call| call + Duration::from_micros(100), false),
+        ];
+        for (case, to, held_to_call) in cases {
+            let mut headless = waking_loop_on(
+                true,
+                Sends {
+                    build: true,
+                    ..Sends::default()
+                },
+            );
+            let clock = Arc::clone(&headless.clock);
+            headless.core_mut().encode_to = Some((clock, to));
+            let before = Readings::now();
+            headless.next_refresh();
+            headless.pointer_move(1.0, 0.0);
+            let at_return = refresh_to_first_note(&mut headless, &before.counts);
+            let core = headless.core();
+            let call = core.call_at.expect("a paced frame");
+            assert_eq!(
+                core.called,
+                Some(if held_to_call { call } else { to(call) }),
+                "{case}: the present call's instant"
+            );
+            assert_eq!(core.encoded, [(1, 0)], "{case}: still held at the encode");
+            assert_eq!(
+                core.seen,
+                [("build", 1, 0), ("presented_call", 0, 1)],
+                "{case}: made by the present call's return, before the frame's bookkeeping"
+            );
+            assert_eq!(at_return, Some((1, 0, 0)), "{case}: none in a hold");
+            before.assert_made_at(wake_defer::Exit::Call, 1, case);
+        }
     }
 
     /// The exits add up at every iteration's return, over one loop that
