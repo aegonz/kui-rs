@@ -1,4 +1,5 @@
-//! MT-D1 §6 "MT-1", tests 1 to 7. Test 8's broken copies are applied to
+//! MT-D1 §6 "MT-1", tests 1 to 7, and value tests for the controls and
+//! the classifier's context. Test 8's broken copies are applied to
 //! `machine.rs` by a script; each fails one of these.
 
 use std::collections::{HashSet, VecDeque};
@@ -201,6 +202,11 @@ impl World {
         let before = self.m.clone();
         let step = self.m.step(self.now, input, &mut |_, _| retry);
         check(&before, &self.m, &step, label);
+        assert!(
+            !step.publish.is_some_and(State::is_live),
+            "{label:?}: a Live published before the sink took it (§3.2)"
+        );
+        self.check_clocks(label);
         if matches!(step.action, Action::Drop | Action::Reopen) {
             self.stream += 1;
         }
@@ -225,6 +231,20 @@ impl World {
         }
         self.take(state, label);
         vec![self, refused]
+    }
+
+    /// No clock base is past now: a pause moves a base to now at most.
+    fn check_clocks(&self, label: Move) {
+        let bases = match self.m.doing {
+            Doing::Open { base } => [base; 3],
+            Doing::Stream(s) => [s.opened, s.read, s.dead_base],
+            _ => return,
+        };
+        assert!(
+            bases.iter().all(|base| *base <= self.now),
+            "{label:?}: a clock base past now: {:?}",
+            self.m.doing
+        );
     }
 
     /// The sink takes `state`.
@@ -283,11 +303,19 @@ impl World {
             Move::Finished(r) => self.feed(Input::Finished, r, mv),
             Move::Ended(r) => self.feed(Input::Ended(r), r, mv),
             Move::NewGen => {
+                let was = self.m.state;
+                let next = was.generation().next();
+                let live = State::new(Phase::Live, Why::None, was.attempt(), next);
                 let worlds = self.feed(Input::NewGen, Retry::Backoff, mv);
                 // The item that started the generation follows its Live.
                 worlds
                     .into_iter()
                     .flat_map(|mut w| {
+                        assert_eq!(
+                            (w.m.state, w.queued),
+                            (live, next),
+                            "NewGen queues the next generation's Live after {was:?}"
+                        );
                         if w.fifo.is_empty() {
                             w.sink_item(w.m.state.generation(), mv);
                             let now = w.now;
@@ -400,11 +428,7 @@ fn check(before: &Machine, after: &Machine, step: &Step, label: Move) {
     );
     if a.is_live() && (!b.is_live() || a.generation() != b.generation()) {
         if b.phase() == Phase::Stale && a.generation() == b.generation() {
-            assert!(
-                matches!(label, Move::ItemNow | Move::Drain | Move::NewGen),
-                "{}",
-                ctx()
-            );
+            assert!(matches!(label, Move::ItemNow), "{}", ctx());
         } else {
             assert_eq!(
                 a.generation().0,
@@ -536,33 +560,40 @@ fn the_reachable_state_walk_holds_every_invariant() {
 #[test]
 fn every_end_class_and_retry_lands_in_its_state() {
     type Drive = fn(&mut Rig) -> Step;
-    let ends: [(&str, Why, &str, Drive); 7] = [
-        ("refused", Why::Failed, "Refused", |r| {
+    // Each end, its why, the end `classify` sees, and the generation.
+    let ends: [(&str, Why, &str, u32, Drive); 7] = [
+        ("refused", Why::Failed, "Refused", 0, |r| {
             r.go(Input::Start);
             r.go(Input::Refused(&Oops))
         }),
-        ("connect timeout", Why::TimedOut, "TimedOut(Connect)", |r| {
-            r.go(Input::Start);
-            r.fire()
-        }),
-        ("open timeout", Why::TimedOut, "TimedOut(Open)", |r| {
+        (
+            "connect timeout",
+            Why::TimedOut,
+            "TimedOut(Connect)",
+            0,
+            |r| {
+                r.go(Input::Start);
+                r.fire()
+            },
+        ),
+        ("open timeout", Why::TimedOut, "TimedOut(Open)", 0, |r| {
             r.go(Input::Start);
             r.go(Input::Connected);
             r.fire()
         }),
-        ("failed", Why::Failed, "Failed", |r| {
+        ("failed", Why::Failed, "Failed", 1, |r| {
             r.live();
             r.go(Input::Failed(&Oops))
         }),
-        ("finished", Why::Ended, "Finished", |r| {
+        ("finished", Why::Ended, "Finished", 1, |r| {
             r.live();
             r.go(Input::Finished)
         }),
-        ("silent", Why::Silent, "Silent", |r| {
+        ("silent", Why::Silent, "Silent", 1, |r| {
             r.live();
             r.fire()
         }),
-        ("protocol", Why::Ended, "", |r| {
+        ("protocol", Why::Ended, "", 1, |r| {
             r.live();
             r.go(Input::Ended(r.retry))
         }),
@@ -573,7 +604,7 @@ fn every_end_class_and_retry_lands_in_its_state() {
         Retry::Now,
         Retry::Stop(9),
     ];
-    for (name, why, end, drive) in ends {
+    for (name, why, end, generation, drive) in ends {
         for retry in retries {
             for offline in [false, true] {
                 let spec = Spec::default()
@@ -585,7 +616,7 @@ fn every_end_class_and_retry_lands_in_its_state() {
                 let step = drive(&mut r);
                 let ctx = format!("{name}, {retry:?}, offline {offline}: {step:?}");
                 assert_eq!(r.seen.unwrap_or(""), end, "{ctx}");
-                let generation = step.state.generation();
+                let generation = Gen(generation);
                 let why = if offline && !end.is_empty() {
                     Why::Offline
                 } else {
@@ -713,6 +744,35 @@ fn backoff_is_bounded_seeded_and_reset_by_a_healthy_run_and_a_kick() {
             step.action == Action::Reopen,
             reset,
             "live for {live:?}: {step:?}"
+        );
+    }
+
+    // So does a want after a healthy run; one a nanosecond short does not.
+    for (live, reset) in [
+        (backoff.reset_after, true),
+        (backoff.reset_after - Duration::from_nanos(1), false),
+    ] {
+        let mut r = Rig::new(&Spec::default().seed(3).connect_timeout(None));
+        r.go(Input::Start);
+        for _ in 0..3 {
+            r.go(Input::Refused(&Oops));
+            r.fire();
+        }
+        let open = r.go(Input::Connected);
+        assert_eq!((open.state.phase(), open.state.attempt()), (Phase::Live, 3));
+        let t = r.now - r.t0;
+        let want = r.at(t + live).go(Input::Want);
+        assert_eq!(
+            (want.state.attempt(), want.action),
+            (if reset { 0 } else { 3 }, Action::Reopen),
+            "live for {live:?}"
+        );
+        r.retry = Retry::Now;
+        let step = r.go(Input::Refused(&Oops));
+        assert_eq!(
+            step.action == Action::Reopen,
+            reset,
+            "a want after {live:?} of Live: {step:?}"
         );
     }
 
@@ -995,6 +1055,270 @@ fn kick_woke_and_restart_act_where_they_should() {
     // Restart does nothing unless Closed.
     assert_eq!(r.go(Input::Restart).action, Action::None);
     assert_eq!(r.m.state(), live.state);
+}
+
+/// Live at attempt 1: one refusal, then an open.
+fn live_after_a_retry(r: &mut Rig) {
+    r.go(Input::Start);
+    r.go(Input::Refused(&Oops));
+    r.fire();
+    r.go(Input::Connected);
+    r.go(Input::Opened(r.now));
+}
+
+#[test]
+fn want_close_kick_and_restart_act_only_where_they_should() {
+    type Drive = fn(&mut Rig);
+    let spec = || {
+        Spec::default()
+            .seed(8)
+            .open_timeout(Some(secs(5)))
+            .stale_after(Some(secs(2)))
+    };
+    // Each phase, and whether the supervisor holds a connect, an open or a
+    // stream there.
+    let phases: [(&str, Drive, bool); 6] = [
+        ("idle", |_| {}, false),
+        (
+            "connecting",
+            |r| {
+                r.go(Input::Start);
+            },
+            true,
+        ),
+        (
+            "opening",
+            |r| {
+                r.go(Input::Start);
+                r.go(Input::Connected);
+            },
+            true,
+        ),
+        ("live", live_after_a_retry, true),
+        (
+            "stale",
+            |r| {
+                live_after_a_retry(r);
+                r.fire();
+            },
+            true,
+        ),
+        (
+            "waiting",
+            |r| {
+                r.go(Input::Start);
+                r.go(Input::Refused(&Oops));
+            },
+            false,
+        ),
+    ];
+    for (name, drive, held) in phases {
+        let fresh = || {
+            let mut r = Rig::new(&spec());
+            drive(&mut r);
+            r
+        };
+
+        // A want reopens an open stream at once, at its attempt; elsewhere
+        // the next open takes it.
+        let mut r = fresh();
+        let (before, deadline) = (r.m.state(), r.m.deadline());
+        let step = r.go(Input::Want);
+        if matches!(before.phase(), Phase::Live | Phase::Stale) {
+            let want = State::new(Phase::Reconnecting, Why::Want, 1, before.generation());
+            assert_eq!(
+                (step.state, step.action, step.deadline, r.m.published()),
+                (want, Action::Reopen, Some(r.now + secs(10)), want),
+                "{name}"
+            );
+        } else {
+            assert_eq!(
+                (step.state, step.deliver, step.action, step.deadline),
+                (before, None, Action::None, deadline),
+                "{name}"
+            );
+        }
+
+        // A kick acts only in a wait (test 3), a restart only when Closed
+        // (test 6).
+        for kick in [true, false] {
+            if kick && name == "waiting" {
+                continue;
+            }
+            let mut r = fresh();
+            let (state, deadline) = (r.m.state(), r.m.deadline());
+            let step = r.go(if kick { Input::Kick } else { Input::Restart });
+            assert_eq!(
+                (step.state, step.action, step.deadline),
+                (state, Action::None, deadline),
+                "{name}, kick {kick}"
+            );
+        }
+
+        // A close ends every phase, and drops what the supervisor holds.
+        let mut r = fresh();
+        let before = r.m.state();
+        let step = r.go(Input::Close);
+        let closed = State::new(
+            Phase::Closed,
+            Why::Cancelled,
+            before.attempt(),
+            before.generation(),
+        );
+        let action = if held { Action::Drop } else { Action::None };
+        assert_eq!(
+            (step.state, step.action, step.deadline, r.m.published()),
+            (closed, action, None, closed),
+            "{name}"
+        );
+    }
+}
+
+// ---- The classifier's context, and `After` ----
+
+/// What `classify` saw of one end: `now`, `attempt` and `live_for`.
+type Seen = (Instant, u16, Duration);
+
+/// Feeds `input` to `m` at `now`; `classify` records what it saw and
+/// answers `retry`.
+fn judged(
+    m: &mut Machine,
+    now: Instant,
+    input: Input<'_, Oops>,
+    retry: Retry,
+    seen: &mut Vec<Seen>,
+) -> Step {
+    m.step(now, input, &mut |_, cx: &mut ClassifyCx<'_>| {
+        seen.push((cx.now(), cx.attempt(), cx.live_for()));
+        retry
+    })
+}
+
+#[test]
+fn classify_sees_each_end_and_after_is_bounded() {
+    let backoff = Backoff {
+        base: secs(1),
+        cap: secs(30),
+        reset_after: secs(60),
+    };
+    let spec = || {
+        Spec::default()
+            .seed(21)
+            .backoff(backoff)
+            .connect_timeout(None)
+    };
+    let t0 = Instant::now();
+    let start = |m: &mut Machine| m.step(t0, Input::<Oops>::Start, &mut |_, _| unreachable!());
+
+    // A refused connect, a short run and a healthy one.
+    let (mut m, mut seen) = (Machine::new(&spec()), Vec::new());
+    start(&mut m);
+    judged(
+        &mut m,
+        t0 + secs(1),
+        Input::Refused(&Oops),
+        Retry::Now,
+        &mut seen,
+    );
+    judged(
+        &mut m,
+        t0 + secs(2),
+        Input::Connected,
+        Retry::Now,
+        &mut seen,
+    );
+    let step = judged(
+        &mut m,
+        t0 + secs(22),
+        Input::Finished,
+        Retry::Backoff,
+        &mut seen,
+    );
+    let until = step.deadline.expect("a wait");
+    judged(&mut m, until, Input::Fired, Retry::Backoff, &mut seen);
+    judged(&mut m, until, Input::Connected, Retry::Backoff, &mut seen);
+    assert_eq!(m.state().attempt(), 2);
+    judged(
+        &mut m,
+        until + secs(60),
+        Input::Finished,
+        Retry::Backoff,
+        &mut seen,
+    );
+    assert_eq!(
+        seen,
+        [
+            (t0 + secs(1), 0, Duration::ZERO),
+            (t0 + secs(22), 1, secs(20)),
+            (until + secs(60), 0, secs(60)),
+        ]
+    );
+
+    // The jitter spreads over `[lo, hi]` and reaches both ends; a range
+    // upside down gives its first bound.
+    let mut m = Machine::new(&spec());
+    start(&mut m);
+    let (lo, hi) = (secs(2), secs(3));
+    let (mut draws, mut upside_down) = (Vec::new(), None);
+    m.step(
+        t0,
+        Input::Refused(&Oops),
+        &mut |_, cx: &mut ClassifyCx<'_>| {
+            draws.extend((0..1_000).map(|_| cx.jitter(lo, hi)));
+            upside_down = Some(cx.jitter(hi, lo));
+            Retry::Backoff
+        },
+    );
+    let near = Duration::from_millis(10);
+    assert!(draws.iter().all(|d| (lo..=hi).contains(d)), "{draws:?}");
+    let (min, max) = (draws.iter().min(), draws.iter().max());
+    assert!(
+        min.is_some_and(|d| *d < lo + near) && max.is_some_and(|d| *d > hi - near),
+        "the draws span {min:?} to {max:?}"
+    );
+    assert_eq!(upside_down, Some(hi));
+
+    // Past attempt 0 `After` waits the longer of its wait and the draw.
+    let mut m = Machine::new(&spec());
+    start(&mut m);
+    let mut now = t0;
+    for _ in 0..5 {
+        let step = m.step(now, Input::Refused(&Oops), &mut |_, _| Retry::Backoff);
+        now = step.deadline.expect("a wait");
+        m.step(now, Input::<Oops>::Fired, &mut |_, _| unreachable!());
+    }
+    assert_eq!(m.state().attempt(), 5);
+    let mut rng = m.rng;
+    let draw = rng.up_to(backoff.ceiling(5));
+    let step = m.step(now, Input::Refused(&Oops), &mut |_, _| {
+        Retry::After(secs(3))
+    });
+    let wait = step.deadline.expect("a wait") - now;
+    assert_eq!(wait, draw.max(secs(3)), "After(3 s) at attempt 5");
+    now += wait;
+    m.step(now, Input::<Oops>::Fired, &mut |_, _| unreachable!());
+    let longer = backoff.cap + secs(10);
+    let step = m.step(now, Input::Refused(&Oops), &mut |_, _| Retry::After(longer));
+    assert_eq!(
+        step.deadline,
+        Some(now + longer),
+        "an After longer than any draw is waited out"
+    );
+
+    // `After` waits a day at most, at attempt 0 and past it.
+    let day = Duration::from_hours(24);
+    let mut m = Machine::new(&spec());
+    start(&mut m);
+    let mut now = t0;
+    for attempt in [0, 1] {
+        assert_eq!(m.state().attempt(), attempt);
+        let step = m.step(now, Input::Refused(&Oops), &mut |_, _| {
+            Retry::After(day * 2)
+        });
+        assert_eq!(step.deadline, Some(now + day), "attempt {attempt}");
+        now += day;
+        m.step(now, Input::<Oops>::Fired, &mut |_, _| unreachable!());
+    }
 }
 
 // ---- 7. The packed word ----
