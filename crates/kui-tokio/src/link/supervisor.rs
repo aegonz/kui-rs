@@ -413,8 +413,10 @@ impl<C: Connect, P: Protocol<C>> Supervisor<C, P> {
         self.feed(now(), Input::Close);
     }
 
-    /// One poll of the task. A cancel is taken at the next poll's top:
-    /// within a poll's [`READS`] items and [`TURNS`] drain turns.
+    /// One poll of the task: at most [`ROUNDS`] rounds, [`READS`] items
+    /// and [`TURNS`] drain turns. A cancel is taken at the task's next
+    /// poll: a soft one at [`Self::run`]'s top; a hard one drops the task
+    /// before it.
     fn poll(&mut self, cx: &mut Context<'_>, mut timer: Pin<&mut Sleep>) -> Poll<()> {
         crate::off_frame_path();
         if !self.started {
