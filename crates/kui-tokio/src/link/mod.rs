@@ -26,8 +26,9 @@
 //! `[0, min(cap, base·2^attempt)]`. A [`Retry::Now`] or [`Retry::After`] is
 //! taken as given only at attempt 0, the first end after a healthy run; past
 //! it the link waits at least the attempt's draw, so a protocol that always
-//! answers `Now` cannot spin. The attempt returns to 0 after `reset_after`
-//! of Live, at a kick (at most once per `base`) and at a wake.
+//! answers `Now` cannot spin. The attempt returns to 0 when a stream that
+//! was open (Live or Stale) for `reset_after` is dropped, at a kick (at
+//! most once per `base`) and at a wake.
 //!
 //! **Silence.** `dead_after` counts from the last item read, and only while
 //! the link reads: a full sink that pauses the read never reconnects a

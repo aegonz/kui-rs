@@ -104,9 +104,9 @@ impl ClassifyCx<'_> {
 
 /// The wait between opens: full jitter, `[0, min(cap, base·2^attempt)]`.
 ///
-/// A zero `base` makes every retry immediate until `base·2^attempt`
-/// overflows, and a zero `reset_after` takes every end as the first after a
-/// healthy run, so `Retry::Now` is always honoured.
+/// A zero `base` makes the first 32 retries immediate; past them the
+/// ceiling is `cap`. A zero `reset_after` takes every end of an open
+/// stream as the first after a healthy run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Backoff {
     /// The first attempt's ceiling, and the shortest time between two
@@ -539,7 +539,8 @@ impl Machine {
                 } else {
                     Action::None
                 };
-                self.state = self.with(Phase::Closed, Why::Cancelled, generation);
+                let attempt = self.attempt_at(now);
+                self.state = State::new(Phase::Closed, Why::Cancelled, attempt, generation);
                 self.doing = Doing::Closed;
                 action
             }
@@ -688,9 +689,10 @@ impl Machine {
         Action::Drop
     }
 
-    /// The attempt an end or a reopen at `now` counts from: 0 when the
-    /// stream it drops has been open for `reset_after` (a healthy run),
-    /// else the state's. Lazy: a Live word keeps the last outage's attempt.
+    /// The attempt an end, a want's reopen or a close at `now` counts from:
+    /// 0 when the stream it drops has been open (Live or Stale) for
+    /// `reset_after`, a healthy run; else the state's. Lazy: a Live word
+    /// keeps the last outage's attempt.
     fn attempt_at(&self, now: Instant) -> u16 {
         match self.doing {
             Doing::Stream(stream)
