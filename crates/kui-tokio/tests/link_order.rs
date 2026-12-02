@@ -517,7 +517,7 @@ impl Protocol<Wire> for Chain {
         Delivery::Delivered
     }
 
-    fn classify(&mut self, end: End<'_, Oops>, _cx: &mut ClassifyCx<'_>) -> Retry {
+    fn classify(&mut self, end: End<'_, Oops>, _cx: &mut ClassifyCx) -> Retry {
         match end {
             End::Failed(&EXPIRED) => Retry::Now,
             _ => Retry::Backoff,

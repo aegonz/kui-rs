@@ -80,17 +80,33 @@ pub enum End<'a, E> {
     Silent,
 }
 
-/// What `classify` knows of an end besides the end itself.
+/// What `classify` knows of an end besides the end itself. A link makes
+/// one per end it classifies; [`Self::at`] makes one for testing a
+/// protocol's `classify` without a link.
 #[derive(Debug)]
-pub struct ClassifyCx<'a> {
+pub struct ClassifyCx {
     now: Instant,
     attempt: u16,
     live_for: Duration,
-    rng: &'a mut Rng,
+    rng: Rng,
     offline: bool,
 }
 
-impl ClassifyCx<'_> {
+impl ClassifyCx {
+    /// A context for an end at `now` of attempt `attempt`, after
+    /// `live_for` open, its [`Self::jitter`] drawn from `seed` (as from
+    /// [`Spec::seed`], though a link's draws also advance with its
+    /// backoff), not marked offline.
+    pub fn at(now: Instant, attempt: u16, live_for: Duration, seed: u64) -> Self {
+        Self {
+            now,
+            attempt,
+            live_for,
+            rng: Rng(seed),
+            offline: false,
+        }
+    }
+
     /// When the end happened.
     pub fn now(&self) -> Instant {
         self.now
@@ -116,6 +132,11 @@ impl ClassifyCx<'_> {
     /// [`Why::Offline`]. The retry is timed as usual.
     pub fn offline(&mut self) {
         self.offline = true;
+    }
+
+    /// True once [`Self::offline`] marked the end.
+    pub fn is_offline(&self) -> bool {
+        self.offline
     }
 }
 
@@ -524,7 +545,7 @@ impl Machine {
         &mut self,
         now: Instant,
         input: Input<'_, E>,
-        classify: &mut impl FnMut(End<'_, E>, &mut ClassifyCx<'_>) -> Retry,
+        classify: &mut impl FnMut(End<'_, E>, &mut ClassifyCx) -> Retry,
     ) -> Step {
         let before = self.state;
         let published = self.published;
@@ -812,7 +833,7 @@ impl Machine {
     fn fire<E>(
         &mut self,
         now: Instant,
-        classify: &mut impl FnMut(End<'_, E>, &mut ClassifyCx<'_>) -> Retry,
+        classify: &mut impl FnMut(End<'_, E>, &mut ClassifyCx) -> Retry,
     ) -> Action {
         let due = |at: Option<Instant>| at.is_some_and(|at| now >= at);
         match self.doing {
@@ -859,7 +880,7 @@ impl Machine {
         now: Instant,
         why: Why,
         how: How<'_, E>,
-        classify: &mut impl FnMut(End<'_, E>, &mut ClassifyCx<'_>) -> Retry,
+        classify: &mut impl FnMut(End<'_, E>, &mut ClassifyCx) -> Retry,
     ) -> Action {
         let live_for = match self.doing {
             Doing::Stream(stream) => now.saturating_duration_since(stream.opened),
@@ -873,10 +894,12 @@ impl Machine {
                     now,
                     attempt,
                     live_for,
-                    rng: &mut self.rng,
+                    rng: self.rng,
                     offline: false,
                 };
-                (classify(end, &mut cx), cx.offline)
+                let retry = classify(end, &mut cx);
+                self.rng = cx.rng;
+                (retry, cx.offline)
             }
         };
         let generation = self.state.generation();

@@ -80,7 +80,7 @@ impl Rig {
         let mut seen = None;
         let step = self
             .m
-            .step(self.now, input, &mut |end, cx: &mut ClassifyCx<'_>| {
+            .step(self.now, input, &mut |end, cx: &mut ClassifyCx| {
                 seen = Some(kind(&end));
                 if offline {
                     cx.offline();
@@ -1386,7 +1386,7 @@ fn judged(
     retry: Retry,
     seen: &mut Vec<Seen>,
 ) -> Step {
-    m.step(now, input, &mut |_, cx: &mut ClassifyCx<'_>| {
+    m.step(now, input, &mut |_, cx: &mut ClassifyCx| {
         seen.push((cx.now(), cx.attempt(), cx.live_for()));
         retry
     })
@@ -1454,15 +1454,11 @@ fn classify_sees_each_end_and_after_is_bounded() {
     start(&mut m);
     let (lo, hi) = (secs(2), secs(3));
     let (mut draws, mut upside_down) = (Vec::new(), None);
-    m.step(
-        t0,
-        Input::Refused(&Oops),
-        &mut |_, cx: &mut ClassifyCx<'_>| {
-            draws.extend((0..1_000).map(|_| cx.jitter(lo, hi)));
-            upside_down = Some(cx.jitter(hi, lo));
-            Retry::Backoff
-        },
-    );
+    m.step(t0, Input::Refused(&Oops), &mut |_, cx: &mut ClassifyCx| {
+        draws.extend((0..1_000).map(|_| cx.jitter(lo, hi)));
+        upside_down = Some(cx.jitter(hi, lo));
+        Retry::Backoff
+    });
     let near = Duration::from_millis(10);
     assert!(draws.iter().all(|d| (lo..=hi).contains(d)), "{draws:?}");
     let (min, max) = (draws.iter().min(), draws.iter().max());
@@ -1513,6 +1509,30 @@ fn classify_sees_each_end_and_after_is_bounded() {
         now += day;
         m.step(now, Input::<Oops>::Fired, &mut |_, _| unreachable!());
     }
+}
+
+/// F-597: `classify`'s context holds a copy of the link's jitter, which
+/// the link takes back after it: two ends draw as one generator, the one
+/// [`ClassifyCx::at`] with the link's seed draws from.
+#[test]
+fn the_jitter_draws_on_across_ends() {
+    let t0 = Instant::now();
+    let mut m = Machine::new(&Spec::default().seed(5).connect_timeout(None));
+    m.step(t0, Input::<Oops>::Start, &mut |_, _| unreachable!());
+    let wide = |cx: &mut ClassifyCx| cx.jitter(Duration::ZERO, secs(1_000_000));
+    let mut draws = Vec::new();
+    // At attempt 0 `Now` reconnects with no draw of the link's own; the
+    // stop draws none either.
+    for retry in [Retry::Now, Retry::Stop(1)] {
+        m.step(t0, Input::Refused(&Oops), &mut |_, cx: &mut ClassifyCx| {
+            draws.push(wide(cx));
+            retry
+        });
+    }
+    assert_eq!(m.state().phase(), Phase::Closed);
+    let mut alone = ClassifyCx::at(t0, 0, Duration::ZERO, 5);
+    assert_eq!(draws, [wide(&mut alone), wide(&mut alone)]);
+    assert_ne!(draws[0], draws[1]);
 }
 
 // ---- 7. The packed word ----
