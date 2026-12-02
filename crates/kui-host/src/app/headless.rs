@@ -603,7 +603,8 @@ struct HeadlessSurface {
     /// The thread's held wakes at the last present call: after the encode
     /// and the hold, just before the call (F-584: a frame's held wake goes
     /// out after its call, not between its encode and its call). In this
-    /// crate's own tests only.
+    /// crate's own tests only; they read it with `take()`, so a frame that
+    /// made no call reads `None`, not an earlier frame's count.
     #[cfg(test)]
     held_at_call: Option<usize>,
 }
@@ -2051,6 +2052,7 @@ mod tests {
             headless.next_refresh();
             headless.pointer_move(1.0, 0.0);
             let at_return = refresh_to_first_note(&mut headless, &before.counts);
+            let held_at_call = headless.window_loop.presenter_mut().held_at_call.take();
             let core = headless.core();
             let call = core.call_at.expect("a paced frame");
             assert_eq!(
@@ -2060,7 +2062,7 @@ mod tests {
             );
             assert_eq!(core.encoded, [(1, 0)], "{case}: still held at the encode");
             assert_eq!(
-                headless.window_loop.presenter().held_at_call,
+                held_at_call,
                 Some(1),
                 "{case}: still held at the call, after the encode and the hold"
             );
@@ -2250,7 +2252,7 @@ mod tests {
             "still held at the encode, before the call"
         );
         assert_eq!(
-            headless.window_loop.presenter().held_at_call,
+            headless.window_loop.presenter_mut().held_at_call.take(),
             Some(1),
             "still held at the call, after the encode"
         );
@@ -2280,7 +2282,7 @@ mod tests {
             "the handler's still held at the encode"
         );
         assert_eq!(
-            headless.window_loop.presenter().held_at_call,
+            headless.window_loop.presenter_mut().held_at_call.take(),
             Some(1),
             "the handler's still held at the call"
         );
@@ -2309,7 +2311,7 @@ mod tests {
             "both still held at the encode"
         );
         assert_eq!(
-            headless.window_loop.presenter().held_at_call,
+            headless.window_loop.presenter_mut().held_at_call.take(),
             Some(2),
             "both still held at the call"
         );
