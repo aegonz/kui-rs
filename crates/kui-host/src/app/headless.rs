@@ -2026,9 +2026,11 @@ mod tests {
     /// A paced frame whose hold has no room for its held wake (its encode
     /// used up the lead: less than the spin and the room is left), or that
     /// has no hold (the call's instant has passed), still holds it at the
-    /// call and wakes it once its present call returns, before the frame's
-    /// bookkeeping, as an unpaced frame does: it is not kept to the scope's
-    /// end, nor woken between its encode and its call (F-584, Fable B1).
+    /// call and has woken it by the core's `presented_call`, as an unpaced
+    /// frame does: it is not kept to the scope's end, nor woken between its
+    /// encode and its call (F-584, Fable B1). It pins the drain after the
+    /// call and by `presented_call` (with `metrics`, counted as the call's
+    /// flush), not its place among the loop's own steps between the two.
     #[test]
     fn a_paced_frame_with_no_room_in_its_hold_makes_its_held_wake_when_its_present_call_returns() {
         let _ui = kui_types::FramePath::Ui.enter();
@@ -2069,7 +2071,7 @@ mod tests {
             assert_eq!(
                 core.seen,
                 [("build", 1, 0), ("presented_call", 0, 1)],
-                "{case}: made by the present call's return, before the frame's bookkeeping"
+                "{case}: made after the call, by `presented_call`"
             );
             assert_eq!(at_return, Some((1, 0, 0)), "{case}: none in a hold");
             before.assert_made_at(wake_defer::Exit::Call, 1, case);
@@ -2221,8 +2223,8 @@ mod tests {
         assert!(wake_defer::counts().scopes > before, "a frame opens one");
     }
 
-    /// A build's send is held through the frame and woken once its present
-    /// call returns, before the frame's bookkeeping (an unpaced frame has no
+    /// A build's send is held through the frame and woken after its present
+    /// call, by the core's `presented_call` (an unpaced frame has no
     /// hold); an event handler's send is held through the same iteration's
     /// frame, and woken by the same flush. Each is still held at the frame's
     /// encode and at its present call, after the encode: none goes out
