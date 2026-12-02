@@ -282,12 +282,16 @@ impl Protocol<Wire> for CancelAt {
 
 /// A cancel taken while the read arm runs on an always-ready stream is
 /// taken within a poll's 32 items: the arm reads on to the poll's cap,
-/// then the task's next poll takes the cancel and the link closes. The
-/// copies that lift the cap or skip the cancel at the poll's top read on.
+/// then the task's next poll takes the cancel at its top and the link
+/// closes. The parent has a grace, so the cancel is soft: the task must
+/// take it itself. The copies that lift the cap or skip the cancel at the
+/// poll's top read on.
 #[test]
 fn a_cancel_during_a_read_is_taken_within_32_items() {
     let rt = paused_runtime();
-    let parent = Arc::new(Mutex::new(Scope::new(rt.handle())));
+    let parent = Arc::new(Mutex::new(
+        Scope::new(rt.handle()).with_grace(Duration::from_millis(250)),
+    ));
     let protocol = CancelAt {
         at: 5,
         parent: Arc::clone(&parent),
@@ -298,10 +302,11 @@ fn a_cancel_during_a_read_is_taken_within_32_items() {
     let read = link.probe().received();
     eprintln!("a cancel at the 5th item: {read} items read");
     assert!(
-        (5..=5 + 32).contains(&read),
-        "{read} items read: the cancel came at the 5th"
+        (5..=32).contains(&read),
+        "{read} items read: the cancel came at the 5th, in the first poll"
     );
     assert_eq!(link.state().phase(), Phase::Closed);
+    assert_eq!(lock(&parent).live(), 0, "the task ended itself");
 }
 
 /// Panics at its `at`th item while it holds `lock`, so the lock is

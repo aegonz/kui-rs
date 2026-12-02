@@ -53,8 +53,10 @@ fn an_app_tests_its_classify_with_no_link() {
     let mut healthy = ClassifyCx::at(t0, 0, secs(61), 7);
     assert_eq!(policy(&End::Finished, &mut healthy), Retry::Now);
     assert!(!healthy.is_offline());
-    let mut short = ClassifyCx::at(t0, 3, secs(5), 7);
-    assert_eq!(policy(&End::Finished, &mut short), Retry::Backoff);
+    // Past attempt 0 the same healthy minute backs off.
+    let mut retried = ClassifyCx::at(t0, 3, secs(61), 7);
+    assert_eq!(retried.attempt(), 3);
+    assert_eq!(policy(&End::Finished, &mut retried), Retry::Backoff);
     let mut timed_out = ClassifyCx::at(t0, 0, Duration::ZERO, 7);
     assert_eq!(
         policy(&End::TimedOut(Stage::Open), &mut timed_out),
