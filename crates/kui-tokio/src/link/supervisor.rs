@@ -15,7 +15,7 @@ use tokio::time::Sleep;
 use super::machine::{Action, Input, Machine, Spec, Step};
 use super::probe::Probe;
 use super::protocol::{Connect, Delivery, Open, Opening, Protocol, Rx, SinkId};
-use super::state::State;
+use super::state::{Phase, State, Why};
 use crate::outbox::{self, Closed, Newest, NewestRx};
 use crate::{Cancel, Cancelled, Scope};
 
@@ -24,6 +24,10 @@ const READS: usize = 32;
 /// Rounds of the arms one poll runs before it yields its worker (a
 /// protocol that ends every open at once, with a zero backoff).
 const ROUNDS: usize = 8;
+/// Turns of the pending FIFO one poll's drain takes before it yields its
+/// worker (a protocol whose `poll_space` says ready and whose `retry` says
+/// full, over and over).
+const TURNS: usize = 32;
 
 /// The UI's controls, as counters: newest-wins loses none, as the
 /// supervisor compares them with the last it saw.
@@ -87,9 +91,9 @@ impl<W: Send + 'static> Link<W> {
     }
 
     /// A new want: the stream reopens with it, even when it equals the
-    /// last (MT-2 breaks before it makes). While an open is in flight the
-    /// next open takes the newest want. The wake is deferred off the frame
-    /// (F-497).
+    /// last; the old stream drops before the new one opens. While an open
+    /// is in flight the next open takes the newest want. The task's wake
+    /// waits until the frame is out of the way.
     pub fn set_want(&mut self, want: W) -> Result<(), Closed<W>> {
         self.want.set(want)
     }
@@ -155,7 +159,7 @@ impl<W> fmt::Debug for Link<W> {
     }
 }
 
-/// An entry of the pending FIFO (MT-D1 §3.2, at most three).
+/// An entry of the pending FIFO (MT-D1 §3.2, at most four).
 enum Entry<I> {
     /// Refused by `sink`; the protocol keeps it. Always the front.
     Held { sink: SinkId, what: Held },
@@ -178,15 +182,19 @@ enum Held {
     Item { at: Instant, stream: u32 },
 }
 
-/// The pending FIFO: three slots, packed to the front.
+/// The pending FIFO, packed to the front: the refused entry, an item
+/// behind its `Live`, then at most two states not offered yet. Four slots:
+/// `[held, item, Live{g}, later state of g]` is reachable (a reopen goes
+/// Live at once behind a held item and an opening item, then the stale
+/// clock fires before the sink drains).
 struct Fifo<I> {
-    slots: [Option<Entry<I>>; 3],
+    slots: [Option<Entry<I>>; 4],
 }
 
 impl<I> Fifo<I> {
     const fn new() -> Self {
         Self {
-            slots: [None, None, None],
+            slots: [None, None, None, None],
         }
     }
 
@@ -206,7 +214,7 @@ impl<I> Fifo<I> {
 
     fn push_front(&mut self, entry: Entry<I>) {
         assert!(
-            self.slots[2].is_none(),
+            self.slots[self.slots.len() - 1].is_none(),
             "the link's pending FIFO overflowed"
         );
         self.slots.rotate_right(1);
@@ -219,15 +227,36 @@ impl<I> Fifo<I> {
         entry
     }
 
-    /// A state at the tail: it replaces a state there not offered yet,
-    /// and never passes an item.
+    /// A state at the tail. The states not offered yet at the tail are at
+    /// most two, `[Live{g}, s]`: a state replaces the last of them, never
+    /// passes an item, and never replaces a `Live{g}` with a later state of
+    /// g (g's items come after its `Live`, KA5); a newer generation's
+    /// state replaces both.
     fn push_state(&mut self, state: State) {
         let len = self.len();
-        if let Some(Some(Entry::State(tail))) = len.checked_sub(1).map(|i| &mut self.slots[i]) {
-            *tail = state;
-            return;
+        let run = self.slots[..len]
+            .iter()
+            .rev()
+            .take_while(|slot| matches!(slot, Some(Entry::State(_))))
+            .count();
+        debug_assert!(run <= 2, "{run} states not offered at the tail");
+        let first = len - run;
+        let keeps_live = matches!(
+            self.slots.get(first),
+            Some(Some(Entry::State(live))) if live.is_live()
+                && !state.is_live()
+                && live.generation() == state.generation()
+        );
+        if run == 0 || (keeps_live && run == 1) {
+            self.push(Entry::State(state));
+        } else if keeps_live {
+            self.slots[first + 1] = Some(Entry::State(state));
+        } else {
+            self.slots[first] = Some(Entry::State(state));
+            if run == 2 {
+                self.slots[first + 1] = None;
+            }
         }
-        self.push(Entry::State(state));
     }
 }
 
@@ -268,6 +297,36 @@ struct Supervisor<C: Connect, P: Protocol<C>> {
     /// When the timer is set to fire.
     armed: Option<Instant>,
     started: bool,
+}
+
+/// A task ended by a hard cancel (no grace, or an ancestor's) is dropped
+/// without another poll: the probe and the `Latest` still read
+/// Closed(Cancelled).
+///
+/// A task that panicked is dropped while the panic unwinds (tokio drops
+/// the future inside its poll). Then only the word is stored: the FIFO,
+/// the stream and the protocol are left alone, so a second panic cannot
+/// abort the process, and the press guard still refuses.
+impl<C: Connect, P: Protocol<C>> Drop for Supervisor<C, P> {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            self.close();
+            return;
+        }
+        let word = self.probe.state();
+        if word.phase() != Phase::Closed {
+            let closed = State::new(
+                Phase::Closed,
+                Why::Cancelled,
+                word.attempt(),
+                word.generation(),
+            );
+            self.probe.store_word(closed);
+            if let Some(publish) = &mut self.publish {
+                publish.store(closed);
+            }
+        }
+    }
 }
 
 /// The runtime's clock, as a `std` instant (paused time moves it in tests).
@@ -320,6 +379,7 @@ impl<C: Connect, P: Protocol<C>> Supervisor<C, P> {
     }
 
     /// The link's owner is gone: Closed(Cancelled) for every probe clone.
+    /// Once Closed, it does nothing.
     fn close(&mut self) {
         self.feed(now(), Input::Close);
     }
@@ -333,14 +393,24 @@ impl<C: Connect, P: Protocol<C>> Supervisor<C, P> {
         crate::off_frame_path();
         if !self.started {
             self.started = true;
+            // A wake or a want set before this poll is taken first, so the
+            // first open is the only one (the machine ignores both while
+            // idle; the wake is still answered).
+            self.poll_control(cx);
             self.feed(now(), Input::Start);
         }
+        let mut reads = READS;
         for _ in 0..ROUNDS {
             let mut busy = self.poll_control(cx);
             busy |= self.drain(cx);
             busy |= self.poll_connect(cx);
-            match self.read(cx, cancel) {
-                Read::Yield => return Poll::Pending,
+            match self.read(cx, cancel, &mut reads) {
+                Read::Yield => {
+                    // The task is woken already; a deadline still fires
+                    // under a stream that is always ready.
+                    self.poll_timer(cx, timer.as_mut());
+                    return Poll::Pending;
+                }
                 Read::Busy => busy = true,
                 Read::Idle => {}
             }
@@ -398,10 +468,15 @@ impl<C: Connect, P: Protocol<C>> Supervisor<C, P> {
         self.seen = control;
     }
 
-    /// The pending FIFO, through `poll_space` and `retry`.
+    /// The pending FIFO, through `poll_space` and `retry`, at most
+    /// [`TURNS`] turns.
     fn drain(&mut self, cx: &mut Context<'_>) -> bool {
         let mut busy = false;
-        loop {
+        for turn in 0.. {
+            if turn == TURNS && !self.fifo.is_empty() {
+                cx.waker().wake_by_ref();
+                return true;
+            }
             let sink = match self.fifo.slots[0] {
                 None => break,
                 Some(Entry::Held { sink, .. }) => sink,
@@ -514,8 +589,10 @@ impl<C: Connect, P: Protocol<C>> Supervisor<C, P> {
                 self.hold(sink, Held::Item { at: rx.at, stream });
             }
             Delivery::End(retry) => {
+                // Now, not when it was read: an item offered from the FIFO
+                // may have waited.
                 if current {
-                    self.feed(rx.at, Input::Ended(retry));
+                    self.feed(now(), Input::Ended(retry));
                 }
             }
             Delivery::NewGen if current => {
@@ -528,7 +605,9 @@ impl<C: Connect, P: Protocol<C>> Supervisor<C, P> {
                 let generation = self.machine.state().generation();
                 self.deliver_item(Rx { generation, ..rx }, item, stream, true);
             }
-            // Delivered, or a dropped stream's NewGen: delivered as it is.
+            // Delivered; or `NewGen` for an item of a dropped stream, which
+            // is dropped: the protocol pushed nothing, and its generation
+            // can never be Live.
             _ => self.item_delivered(rx.at, stream),
         }
     }
@@ -583,11 +662,12 @@ impl<C: Connect, P: Protocol<C>> Supervisor<C, P> {
         }
     }
 
-    /// The read arm, only while nothing is pending: at most [`READS`]
-    /// items, each spending tokio's budget, the cancel checked per item.
-    fn read(&mut self, cx: &mut Context<'_>, cancel: &Cancel) -> Read {
+    /// The read arm, only while nothing is pending: the poll's `reads`
+    /// left (at most [`READS`] items a poll), each spending tokio's budget,
+    /// the cancel checked per item.
+    fn read(&mut self, cx: &mut Context<'_>, cancel: &Cancel, reads: &mut usize) -> Read {
         let mut read = Read::Idle;
-        for _ in 0..READS {
+        while *reads > 0 {
             if !self.fifo.is_empty() || !self.machine.reading() || cancel.is_cancelled() {
                 return read;
             }
@@ -601,6 +681,7 @@ impl<C: Connect, P: Protocol<C>> Supervisor<C, P> {
             if polled.is_ready() {
                 coop.made_progress();
                 read = Read::Busy;
+                *reads -= 1;
             }
             match polled {
                 Poll::Pending => return read,

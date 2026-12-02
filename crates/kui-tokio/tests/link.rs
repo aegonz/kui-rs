@@ -10,16 +10,13 @@
 
 mod common;
 
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::task::{Context, Poll};
 use std::time::Duration;
 
 use common::{
-    Ev, Knobs, Msg, Oops, Pipe, Plan, Req, Rig, Wire, assert_ka5, panics_in, paused_runtime, spec,
-    st,
+    Ev, Knobs, Msg, Oops, Pipe, Plan, Req, Rig, Turn, Wire, assert_ka5, panics_in, paused_runtime,
+    spec, st,
 };
 use kui_app::testing::{Env, Harness};
 use kui_core::cells::Changes;
@@ -858,34 +855,26 @@ fn a_woken_links_pending_item_moves_no_last_rx() {
     }
 }
 
-/// One turn: wake this task at the back of the run queue, at once (tokio's
-/// `yield_now` defers its wake past the driver).
-struct Turn(bool);
-
-impl Future for Turn {
-    type Output = ();
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        if self.0 {
-            return Poll::Ready(());
-        }
-        self.0 = true;
-        cx.waker().wake_by_ref();
-        Poll::Pending
-    }
-}
-
 /// Test 12: an always-ready stream with a protocol that pushes nothing:
 /// a second task on the same current-thread runtime runs between the
 /// link's polls, never more than 32 items apart, and a want, a wake and
-/// a cancel each take effect within 32 items.
+/// a cancel each take effect within 32 items. Also for a stream that is
+/// `Pending` for a moment every 16 items: the cap counts a whole poll,
+/// not one round of it.
 #[test]
 fn an_always_ready_stream_yields_every_32_items() {
+    for every in [None, Some(16)] {
+        let wire = every.map_or_else(Wire::endless, Wire::hiccups);
+        yields_every_32_items(wire);
+    }
+}
+
+fn yields_every_32_items(wire: Wire) {
     let knobs = Knobs {
         push_data: false,
         ..Knobs::default()
     };
-    let mut rig = Rig::new(Wire::endless(), spec(), 64, knobs);
+    let mut rig = Rig::new(wire, spec(), 64, knobs);
     let mut link = rig.link.take();
     let probe = link.as_ref().expect("the link").probe().clone();
     let wire = rig.wire.clone();
@@ -1077,6 +1066,8 @@ fn a_wake_never_steps_the_generation_back() {
 
 /// Test 15: polling the supervisor on a frame-path thread panics in
 /// debug, before it does anything; every other test polls it unmarked.
+/// The panic must come from the supervisor's own check: the control's
+/// `Newest` end, polled next, carries the same check.
 #[cfg(debug_assertions)]
 #[test]
 fn the_supervisor_refuses_a_frame_path_thread() {
@@ -1088,10 +1079,254 @@ fn the_supervisor_refuses_a_frame_path_thread() {
         rig.settle();
     });
     assert!(
-        panics
-            .iter()
-            .any(|m| m.contains("polled on a frame-path thread")),
+        panics.iter().any(
+            |m| m.contains("polled on a frame-path thread") && m.contains("link/supervisor.rs")
+        ),
         "{panics:?}"
     );
     assert_eq!(wire.connects(), 0, "nothing ran past the check");
+}
+
+/// Test 8 (KA5 under G7): a held item, then a wake or a want whose reopen
+/// is Live at once (no open timeout), then the stale clock before the sink
+/// drains. The queued `Live{2}` stays ahead of `Stale(Paused){2}`, so the
+/// new generation's first item still comes after its `Live`. With an
+/// opening item held too, the FIFO holds four entries:
+/// `[held Live{2}, item 5, Live{3}, Stale(Paused){3}]`.
+#[test]
+fn a_stale_clock_never_replaces_a_queued_live() {
+    for by_want in [false, true] {
+        let wire = Wire::new();
+        let old = wire.open();
+        let spec = spec().stale_after(Some(secs(2)));
+        let mut rig = Rig::new(wire.clone(), spec, 2, Knobs::default());
+        rig.settle();
+        old.data([1, 2]);
+        rig.settle();
+        let new = wire.open();
+        if by_want {
+            rig.link().set_want(2).expect("the link runs");
+        } else {
+            rig.link().woke();
+        }
+        rig.settle();
+        rig.run(secs(3));
+        rig.drain_all();
+        new.data([10]);
+        rig.settle();
+        rig.drain_all();
+        assert_eq!(
+            rig.states(),
+            [
+                st(Phase::Live, Why::None, 0, 1),
+                st(Phase::Live, Why::None, 0, 2),
+                st(Phase::Stale, Why::Paused, 0, 2),
+                st(Phase::Live, Why::None, 0, 2),
+            ],
+            "by want {by_want}"
+        );
+        assert_eq!(rig.data(), [(1, Gen(1)), (2, Gen(1)), (10, Gen(2))]);
+        assert_ka5(&rig.seen);
+    }
+
+    let wire = Wire::new();
+    let old = wire.open();
+    let spec = spec().stale_after(Some(secs(2)));
+    let mut rig = Rig::new(wire.clone(), spec, 2, Knobs::default());
+    rig.settle();
+    rig.drain_all();
+    rig.fill();
+    old.send(Msg::Epoch(5));
+    rig.settle();
+    assert_eq!(rig.received(), 1, "Live{{2}} refused, its item behind it");
+    let new = wire.open();
+    rig.link().set_want(2).expect("the link runs");
+    rig.settle();
+    rig.run(secs(3));
+    rig.drain_all();
+    new.data([10]);
+    rig.settle();
+    rig.drain_all();
+    assert_eq!(
+        rig.states(),
+        [
+            st(Phase::Live, Why::None, 0, 1),
+            st(Phase::Live, Why::None, 0, 2),
+            st(Phase::Live, Why::None, 0, 3),
+            st(Phase::Stale, Why::Paused, 0, 3),
+            st(Phase::Live, Why::None, 0, 3),
+        ]
+    );
+    assert_eq!(rig.data(), [(5, Gen(2)), (10, Gen(3))]);
+    assert_ka5(&rig.seen);
+}
+
+/// Test 13 (and divergence 2 of the first review): a wake before the
+/// supervisor's first poll is answered at that poll, and the link opens
+/// once.
+#[test]
+fn a_wake_before_the_first_poll_opens_once() {
+    let wire = Wire::new();
+    wire.plan(Plan::Hang);
+    let mut rig = Rig::new(wire.clone(), spec(), 8, Knobs::default());
+    rig.link().woke();
+    assert_eq!((rig.state().why(), rig.last_rx()), (Why::Woke, None));
+    rig.settle();
+    assert_eq!(wire.connects(), 1);
+    assert_eq!(
+        wire.requests(),
+        [Req {
+            want: 1,
+            attempt: 0
+        }]
+    );
+    assert_eq!(
+        rig.state(),
+        State::START,
+        "answered: the wake reads no more"
+    );
+}
+
+/// Test 8: an opening item that starts a new generation, held behind its
+/// refused `Live`, when a want drops its stream: the protocol answers
+/// `NewGen` and pushes nothing, and the item is dropped (its generation can
+/// never be Live), though `received` counted it.
+#[test]
+fn a_dropped_streams_new_generation_item_is_dropped() {
+    let wire = Wire::new();
+    let old = wire.open();
+    wire.plan(Plan::Hang);
+    let spec = spec().open_timeout(Some(secs(5)));
+    let mut rig = Rig::new(wire.clone(), spec, 2, Knobs::default());
+    rig.fill();
+    rig.settle();
+    old.send(Msg::Epoch(5));
+    rig.settle();
+    rig.link().set_want(2).expect("the link runs");
+    rig.settle();
+    rig.drain_all();
+    assert_eq!(rig.received(), 1);
+    assert_eq!(rig.data(), []);
+    assert_eq!(
+        rig.states(),
+        [
+            st(Phase::Live, Why::None, 0, 1),
+            st(Phase::Reconnecting, Why::Want, 0, 1),
+        ]
+    );
+    assert_eq!(rig.last_rx(), None);
+}
+
+/// `Link::kick` in a backoff wait connects at once with attempt 0.
+#[test]
+fn a_kick_ends_a_backoff_wait() {
+    let wire = Wire::new();
+    wire.plan(Plan::Refuse);
+    wire.plan(Plan::Hang);
+    let mut rig = Rig::new(wire.clone(), spec(), 8, Knobs::default());
+    rig.settle();
+    assert_eq!(rig.state(), st(Phase::Reconnecting, Why::Failed, 1, 0));
+    let at = rig.now();
+    rig.link().kick();
+    rig.settle();
+    assert_eq!(rig.now(), at, "no wait");
+    assert_eq!(wire.connects(), 2);
+    assert_eq!(rig.state(), st(Phase::Reconnecting, Why::Asked, 0, 0));
+}
+
+/// `Link::set_want_with` fills the want in place; the reopen requests it.
+#[test]
+fn a_want_filled_in_place_reopens_with_it() {
+    let wire = Wire::new();
+    let _old = wire.open();
+    wire.plan(Plan::Hang);
+    let mut rig = Rig::new(wire.clone(), spec(), 8, Knobs::default());
+    rig.settle();
+    rig.link()
+        .set_want_with(|want| *want = 7)
+        .expect("the link runs");
+    rig.settle();
+    assert_eq!(
+        wire.requests(),
+        [
+            Req {
+                want: 1,
+                attempt: 0
+            },
+            Req {
+                want: 7,
+                attempt: 0
+            }
+        ]
+    );
+}
+
+/// Test 1's shapes, one more: an item read before the open that ends the
+/// stream (`Opening::End`) closes it with its retry; it counts in
+/// `received`, never in `last_rx`.
+#[test]
+fn an_item_before_the_open_can_end_the_stream() {
+    let wire = Wire::new();
+    let pipe = wire.open();
+    let spec = spec().open_timeout(Some(secs(5)));
+    let rig = Rig::new(wire.clone(), spec, 8, Knobs::default());
+    rig.settle();
+    pipe.send(Msg::Bye(Retry::Stop(4)));
+    rig.settle();
+    assert_eq!(rig.state(), st(Phase::Closed, Why::Stopped(4), 0, 0));
+    assert!(pipe.dropped());
+    assert_eq!((rig.received(), rig.last_rx()), (1, None));
+}
+
+/// Test 13: the wake's answer is stored last. A UI end that wakes a Live
+/// link and reads its probe until the wake is answered, and a few times
+/// after, never reads a Live of the generation it woke, nor a `last_rx`
+/// with it. The control, the answer stored before the stream's drop, the
+/// word and `last_rx`'s clear, is caught (`target/mt2/mutants.sh`).
+#[test]
+fn a_woken_probe_never_reads_the_woken_generation() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("a runtime");
+    let scope = Scope::new(rt.handle());
+    let changes = Changes::new(8, || {});
+    let (_inbox, tx) = Inbox::new(&changes, 4, Never);
+    let knobs = Knobs {
+        push_data: false,
+        push_states: false,
+        ..Knobs::default()
+    };
+    let feed = common::Feed::new(tx, knobs, Arc::default());
+    let mut link = Link::open(&scope, Wire::endless(), feed, 1, spec()).expect("an open scope");
+    let probe = link.probe().clone();
+    let mut reads = 0_u64;
+    for _ in 0..20_000 {
+        while !probe.state().is_live() || probe.last_rx().is_none() {
+            std::hint::spin_loop();
+        }
+        let woken = probe.state().generation();
+        link.woke();
+        let mut after = 0;
+        while after < 8 {
+            let last_rx = probe.last_rx();
+            let state = probe.state();
+            assert!(
+                !(state.is_live() && state.generation() <= woken),
+                "{state:?} after a wake of generation {}",
+                woken.0
+            );
+            assert!(
+                last_rx.is_none() || state.generation() > woken,
+                "a last_rx from before the wake of generation {}: {state:?}",
+                woken.0
+            );
+            if (state.phase(), state.why()) != (Phase::Stale, Why::Woke) {
+                after += 1;
+            }
+            reads += 1;
+        }
+    }
+    assert!(reads > 160_000);
 }

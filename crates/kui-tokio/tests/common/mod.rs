@@ -60,6 +60,10 @@ struct PipeState {
     dropped: bool,
     /// Always ready: `Data(1)`, `Data(2)`, ... once `items` is empty.
     endless: Option<u64>,
+    /// An endless pipe's hiccup: after every this many items, `Pending`
+    /// once, with its waker woken at once.
+    hiccup: Option<u64>,
+    hiccuped: bool,
 }
 
 /// One stream's feed: the test sends, the link reads.
@@ -142,9 +146,18 @@ impl futures_core::Stream for PipeStream {
         if let Some(item) = state.items.pop_front() {
             return Poll::Ready(Some(item));
         }
-        if let Some(n) = &mut state.endless {
-            *n += 1;
-            return Poll::Ready(Some(Ok(Msg::Data(*n))));
+        if let Some(n) = state.endless {
+            if let Some(every) = state.hiccup
+                && n % every == 0
+                && !state.hiccuped
+            {
+                state.hiccuped = true;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            state.hiccuped = false;
+            state.endless = Some(n + 1);
+            return Poll::Ready(Some(Ok(Msg::Data(n + 1))));
         }
         if state.finished {
             return Poll::Ready(None);
@@ -182,6 +195,8 @@ struct WireState {
     requests: Vec<Req>,
     /// With no plan left: connect to a new endless pipe (else hang).
     endless: bool,
+    /// The endless pipes' hiccup.
+    hiccup: Option<u64>,
 }
 
 /// The fake transport: each connect takes the next [`Plan`].
@@ -197,6 +212,14 @@ impl Wire {
     pub fn endless() -> Self {
         let wire = Self::default();
         lock(&wire.0).endless = true;
+        wire
+    }
+
+    /// [`Self::endless`], each pipe `Pending` once after every `every`
+    /// items (its waker woken at once).
+    pub fn hiccups(every: u64) -> Self {
+        let wire = Self::endless();
+        lock(&wire.0).hiccup = Some(every);
         wire
     }
 
@@ -248,7 +271,11 @@ impl Connect for Wire {
             Some(Plan::Refuse) => Dial(Some(Err(Oops(1)))),
             Some(Plan::Open(pipe)) => Dial(Some(Ok(PipeStream(pipe)))),
             Some(Plan::Hang) => Dial(None),
-            None if wire.endless => Dial(Some(Ok(PipeStream(Pipe::endless())))),
+            None if wire.endless => {
+                let pipe = Pipe::endless();
+                lock(&pipe.0).hiccup = wire.hiccup;
+                Dial(Some(Ok(PipeStream(pipe))))
+            }
             None => Dial(None),
         }
     }
@@ -694,15 +721,17 @@ fn panic_log() -> &'static Seen {
                 .cloned()
                 .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()))
                 .unwrap_or_default();
-            lock(&SEEN).push((std::thread::current().id(), message));
+            let at = info.location().map_or("", |at| at.file());
+            lock(&SEEN).push((std::thread::current().id(), format!("{message} (at {at})")));
             previous(info);
         }));
     });
     &SEEN
 }
 
-/// The panics raised on this thread while `f` ran: a task the
-/// current-thread runtime polls here panics here, and tokio catches it.
+/// The panics raised on this thread while `f` ran, each with the file
+/// it was raised in: a task the current-thread runtime polls here panics
+/// here, and tokio catches it.
 pub fn panics_in(f: impl FnOnce()) -> Vec<String> {
     let log = panic_log();
     let me = std::thread::current().id();
@@ -716,4 +745,21 @@ pub fn panics_in(f: impl FnOnce()) -> Vec<String> {
         .collect();
     log.retain(|(thread, _)| *thread != me);
     mine
+}
+
+/// One turn: wake this task at the back of the run queue, at once (tokio's
+/// `yield_now` defers its wake past the driver).
+pub struct Turn(pub bool);
+
+impl Future for Turn {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        if self.0 {
+            return Poll::Ready(());
+        }
+        self.0 = true;
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    }
 }

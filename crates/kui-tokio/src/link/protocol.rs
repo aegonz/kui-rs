@@ -50,7 +50,10 @@ pub enum Delivery {
     /// From [`Protocol::received`] only: the item starts a new generation.
     /// The link queues `Live` at the next generation, then calls
     /// `received` again with the same item at that generation. Once per
-    /// item (a second panics in debug).
+    /// item (a second panics in debug). An item of a stream the link has
+    /// already dropped (a wake, a new want) is not offered again: its
+    /// generation can never be Live, so it is the one item read that no
+    /// sink gets outside a cancel or [`Gone`].
     NewGen,
 }
 
@@ -81,7 +84,7 @@ pub struct Open<'a, W> {
 }
 
 /// The transport: one server stream per request (KA3). A gRPC adapter
-/// (MT-4) implements it; tests implement it with a script.
+/// implements it; tests implement it with a script.
 pub trait Connect: Send + 'static {
     /// One open's request: the want and whatever the protocol adds.
     type Request: Send + 'static;

@@ -142,3 +142,58 @@ pub fn fresh_at_press(probe: &Probe, desk: (Phase, Gen), row_gen: Gen, keys_gen:
         && row_gen == generation
         && keys_gen == generation
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use super::{Probe, fresh_at_press};
+    use crate::link::state::{Gen, Phase, State, Why};
+
+    /// R7 refuses a press when any one of its facts is off: the probe not
+    /// Live, or at another generation than the desk; a wake not answered;
+    /// the desk's copy not Live; the row or the key map from another
+    /// generation.
+    #[test]
+    fn a_press_needs_every_fact_at_the_desks_generation() {
+        let probe = Probe::new(Instant::now());
+        let g = Gen(3);
+        let live = State::new(Phase::Live, Why::None, 0, g);
+        probe.store_word(live);
+        assert!(fresh_at_press(&probe, (Phase::Live, g), g, g));
+        assert!(
+            !fresh_at_press(&probe, (Phase::Stale, g), g, g),
+            "desk not Live"
+        );
+        assert!(
+            !fresh_at_press(&probe, (Phase::Live, Gen(2)), g, g),
+            "desk behind"
+        );
+        assert!(
+            !fresh_at_press(&probe, (Phase::Live, g), Gen(2), g),
+            "an old row"
+        );
+        assert!(
+            !fresh_at_press(&probe, (Phase::Live, g), g, Gen(2)),
+            "an old key map"
+        );
+        probe.store_word(State::new(Phase::Stale, Why::Silent, 0, g));
+        assert!(
+            !fresh_at_press(&probe, (Phase::Live, g), g, g),
+            "probe Stale"
+        );
+        probe.store_word(State::new(Phase::Live, Why::None, 0, Gen(4)));
+        assert!(
+            !fresh_at_press(&probe, (Phase::Live, g), g, g),
+            "probe ahead"
+        );
+        probe.store_word(live);
+        probe.woke(1);
+        assert!(
+            !fresh_at_press(&probe, (Phase::Live, g), g, g),
+            "a wake unanswered"
+        );
+        probe.ack(1);
+        assert!(fresh_at_press(&probe, (Phase::Live, g), g, g));
+    }
+}
