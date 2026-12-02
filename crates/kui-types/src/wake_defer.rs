@@ -737,6 +737,18 @@ mod tests {
         assert_eq!((exits.total(), deferred, counts().held), (8, 8, 0));
     }
 
+    /// `Exit::ALL` lists each exit at its own discriminant. The counters
+    /// are sized by `ALL.len()` and indexed by `exit as usize`; a reader
+    /// that walks `ALL` would read a swapped pair's counts under each
+    /// other's names (F-584).
+    #[test]
+    fn every_exit_is_listed_at_its_own_index() {
+        for (index, exit) in Exit::ALL.into_iter().enumerate() {
+            assert_eq!(exit as usize, index, "{exit:?} is listed at {index}");
+        }
+        assert_eq!(Exit::ALL.len(), Exit::Unwind as usize + 1, "Unwind is last");
+    }
+
     #[test]
     fn the_switch_turns_the_loops_scopes_off() {
         // The process-wide state: this test alone writes it.
