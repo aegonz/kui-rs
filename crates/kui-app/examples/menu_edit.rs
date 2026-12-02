@@ -84,10 +84,11 @@
 //!    with `why=Disabled` (Remove is greyed while the field has the
 //!    focus). Cmd-J passes by with `skipped=false`: a letter is never
 //!    skipped, AppKit's own search still runs.
-//! 9. Globe-F (Fn-F) enters full screen (Ctrl-Cmd-F on macOS versions
-//!    before it; the bar keeps that chord reserved); the Window menu's item
-//!    then reads "Exit Full Screen". Cmd-M there beeps, once even when
-//!    held, and minimizes nothing. The same key leaves full screen.
+//! 9. Globe-F (Fn-F; Ctrl-Cmd-F on macOS versions before it, a chord the
+//!    bar keeps reserved) does nothing: this window does not allow full
+//!    screen, and the Window menu's full-screen item is greyed (seen in
+//!    F-564's window sitting, F-594). Minimize in full screen is not
+//!    checked here.
 //! 10. Cmd-A, Cmd-C: `command Copy` and `copied "menu_edit copy #N"`,
 //!     and on stderr `the pasteboard write returned micros=... bytes=...`.
 //!     TextEdit's Cmd-V pastes that text. Then Cmd-V here: `command Paste
