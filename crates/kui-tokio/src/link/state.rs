@@ -1,0 +1,210 @@
+//! [`State`]: a link's phase, why, attempt and generation in one word
+//! (MT-D1 §3.1).
+
+use std::fmt;
+
+use kui_core::cells::Word;
+
+/// A link's data generation: 0 before anything is delivered, 1 at the first open.
+///
+/// It rises at every open and at every in-stream new generation, never
+/// otherwise, so a value stamped with a generation is never mistaken for a
+/// later one's.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Gen(pub u32);
+
+impl Gen {
+    /// The generation after this one. Overflow (four billion opens) is
+    /// checked in debug and wraps in release.
+    pub(crate) const fn next(self) -> Self {
+        debug_assert!(self.0 < u32::MAX, "a link's generation overflowed");
+        Self(self.0.wrapping_add(1))
+    }
+}
+
+/// Where a link is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Phase {
+    /// The first open, or the first after a restart, is in flight.
+    Connecting = 0,
+    /// A stream is open, and its items arrive within the link's stale
+    /// limit.
+    Live = 1,
+    /// A stream is open, but no item was read for `stale_after`: the
+    /// server is silent ([`Why::Silent`]) or a full sink holds the read
+    /// ([`Why::Paused`]). The stream is kept; its next item read makes the
+    /// link Live again, at the same generation.
+    Stale = 2,
+    /// The stream was lost: the link waits out a backoff, or a new open is
+    /// in flight. The why says how it was lost.
+    Reconnecting = 3,
+    /// The link stopped: its protocol said stop ([`Why::Stopped`]) or it
+    /// was closed ([`Why::Cancelled`]). Only a restart opens it again.
+    Closed = 4,
+}
+
+/// Why a link is in its phase.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Why {
+    /// Nothing to add: a Live link.
+    None,
+    /// The link's first open.
+    Start,
+    /// The stream finished, or the protocol ended it.
+    Ended,
+    /// The connect was refused, or the stream failed.
+    Failed,
+    /// A connect or an open took longer than its timeout.
+    TimedOut,
+    /// No item was read: for `stale_after` (Stale), or for `dead_after`
+    /// of reading (Reconnecting).
+    Silent,
+    /// A full sink holds the read past `stale_after` (Stale).
+    Paused,
+    /// The protocol's `classify` judged the host offline: the link retries
+    /// as usual, and the app can say so.
+    Offline,
+    /// The app asked: a kick ended a wait, or a restart reopened a closed
+    /// link.
+    Asked,
+    /// A new want reopens the stream.
+    Want,
+    /// The host woke from sleep: the stream from before it is not trusted.
+    Woke,
+    /// The protocol stopped the link with this code.
+    Stopped(u8),
+    /// The link was closed: its owner dropped it.
+    Cancelled,
+}
+
+impl Why {
+    /// The why's code (5 bits) and its stop code (8 bits).
+    const fn code(self) -> (u64, u64) {
+        match self {
+            Self::None => (0, 0),
+            Self::Start => (1, 0),
+            Self::Ended => (2, 0),
+            Self::Failed => (3, 0),
+            Self::TimedOut => (4, 0),
+            Self::Silent => (5, 0),
+            Self::Paused => (6, 0),
+            Self::Offline => (7, 0),
+            Self::Asked => (8, 0),
+            Self::Want => (9, 0),
+            Self::Woke => (10, 0),
+            Self::Stopped(code) => (11, code as u64),
+            Self::Cancelled => (12, 0),
+        }
+    }
+
+    /// The why [`Self::code`] made `code` and `stop` from; an unknown code
+    /// (a word no `State` made) reads `None`.
+    const fn from_code(code: u64, stop: u8) -> Self {
+        match code {
+            1 => Self::Start,
+            2 => Self::Ended,
+            3 => Self::Failed,
+            4 => Self::TimedOut,
+            5 => Self::Silent,
+            6 => Self::Paused,
+            7 => Self::Offline,
+            8 => Self::Asked,
+            9 => Self::Want,
+            10 => Self::Woke,
+            11 => Self::Stopped(stop),
+            12 => Self::Cancelled,
+            _ => Self::None,
+        }
+    }
+}
+
+/// A link's state in one word: its phase (3 bits), why (5), stop code (8),
+/// attempt (16, saturating) and generation (32).
+///
+/// `gen` is the newest generation the link delivered: Connecting and
+/// Reconnecting keep it, so a reconnect does not reset what the app has
+/// seen. One word, so a [`Latest`](kui_core::cells::Latest) carries it with
+/// one store and one load, and any thread reads it whole.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct State(u64);
+
+impl State {
+    const WHY: u32 = 3;
+    const STOP: u32 = 8;
+    const ATTEMPT: u32 = 16;
+    const GEN: u32 = 32;
+
+    /// The state with these fields.
+    pub const fn new(phase: Phase, why: Why, attempt: u16, generation: Gen) -> Self {
+        let (why, stop) = why.code();
+        Self(
+            phase as u64
+                | why << Self::WHY
+                | stop << Self::STOP
+                | (attempt as u64) << Self::ATTEMPT
+                | (generation.0 as u64) << Self::GEN,
+        )
+    }
+
+    /// Where the link is.
+    pub const fn phase(self) -> Phase {
+        match self.0 & 0b111 {
+            0 => Phase::Connecting,
+            1 => Phase::Live,
+            2 => Phase::Stale,
+            3 => Phase::Reconnecting,
+            _ => Phase::Closed,
+        }
+    }
+
+    /// Why it is there.
+    pub const fn why(self) -> Why {
+        Why::from_code(
+            (self.0 >> Self::WHY) & 0b1_1111,
+            (self.0 >> Self::STOP) as u8,
+        )
+    }
+
+    /// The open attempt: 0 for the first open after a healthy run, and one
+    /// more for each retry since (saturating).
+    pub const fn attempt(self) -> u16 {
+        (self.0 >> Self::ATTEMPT) as u16
+    }
+
+    /// The newest generation delivered.
+    pub const fn generation(self) -> Gen {
+        Gen((self.0 >> Self::GEN) as u32)
+    }
+
+    /// True when the phase is [`Phase::Live`].
+    pub const fn is_live(self) -> bool {
+        matches!(self.phase(), Phase::Live)
+    }
+
+    /// The same state at generation `gen`.
+    pub(crate) const fn with_generation(self, generation: Gen) -> Self {
+        Self((self.0 & !(u64::MAX << Self::GEN)) | (generation.0 as u64) << Self::GEN)
+    }
+}
+
+impl fmt::Debug for State {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("State")
+            .field("phase", &self.phase())
+            .field("why", &self.why())
+            .field("attempt", &self.attempt())
+            .field("generation", &self.generation().0)
+            .finish()
+    }
+}
+
+impl Word for State {
+    fn to_word(self) -> u64 {
+        self.0
+    }
+
+    fn from_word(word: u64) -> Self {
+        Self(word)
+    }
+}

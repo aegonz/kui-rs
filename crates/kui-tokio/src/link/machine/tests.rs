@@ -1,0 +1,1070 @@
+//! MT-D1 §6 "MT-1", tests 1 to 7. Test 8's broken copies are applied to
+//! `machine.rs` by a script; each fails one of these.
+
+use std::collections::{HashSet, VecDeque};
+use std::time::{Duration, Instant};
+
+use kui_core::cells::{Changes, Latest, Word, Words};
+
+use super::{
+    Action, Backoff, ClassifyCx, Doing, End, Input, Machine, Retry, Rng, Spec, Stage, Step,
+};
+use crate::link::{Gen, Phase, State, Why};
+
+/// The error a test's transport fails with.
+#[derive(Debug)]
+struct Oops;
+
+const fn secs(n: u64) -> Duration {
+    Duration::from_secs(n)
+}
+
+/// An end, as the classifier saw it.
+const fn kind(end: &End<'_, Oops>) -> &'static str {
+    match end {
+        End::Refused(_) => "Refused",
+        End::Failed(_) => "Failed",
+        End::Finished => "Finished",
+        End::TimedOut(Stage::Connect) => "TimedOut(Connect)",
+        End::TimedOut(Stage::Open) => "TimedOut(Open)",
+        End::Silent => "Silent",
+    }
+}
+
+/// A machine, its clock, and a classifier answering `retry`. The ordered
+/// sink takes every state at once.
+struct Rig {
+    m: Machine,
+    t0: Instant,
+    now: Instant,
+    retry: Retry,
+    offline: bool,
+    /// The last end `classify` judged.
+    seen: Option<&'static str>,
+}
+
+impl Rig {
+    fn new(spec: &Spec) -> Self {
+        let t0 = Instant::now();
+        Self {
+            m: Machine::new(spec),
+            t0,
+            now: t0,
+            retry: Retry::Backoff,
+            offline: false,
+            seen: None,
+        }
+    }
+
+    /// Moves the clock to `t` past the start.
+    fn at(&mut self, t: Duration) -> &mut Self {
+        self.now = self.t0 + t;
+        self
+    }
+
+    fn go(&mut self, input: Input<'_, Oops>) -> Step {
+        let (retry, offline) = (self.retry, self.offline);
+        let mut seen = None;
+        let step = self
+            .m
+            .step(self.now, input, &mut |end, cx: &mut ClassifyCx<'_>| {
+                seen = Some(kind(&end));
+                if offline {
+                    cx.offline();
+                }
+                retry
+            });
+        self.seen = seen.or(self.seen.take());
+        if let Some(state) = step.deliver {
+            self.m.step(
+                self.now,
+                Input::<Oops>::Delivered(state),
+                &mut |_, _| unreachable!(),
+            );
+        }
+        step
+    }
+
+    /// Fires the timer at its deadline.
+    fn fire(&mut self) -> Step {
+        self.now = self.m.deadline().expect("a deadline");
+        self.go(Input::Fired)
+    }
+
+    /// Starts, connects and opens: Live.
+    fn live(&mut self) -> Step {
+        self.go(Input::Start);
+        let step = self.go(Input::Connected);
+        if self.m.limits.open_timeout.is_some() {
+            return self.go(Input::Opened(self.now));
+        }
+        step
+    }
+}
+
+// ---- 1. The reachable-state walk ----
+
+/// A pending entry of the model supervisor's FIFO.
+#[derive(Clone, Copy, Debug)]
+enum Pending {
+    State(State),
+    /// An item read at `at` from stream `stream` while the link was at `gen`.
+    Item {
+        at: Instant,
+        stream: u32,
+        generation: Gen,
+    },
+}
+
+/// The machine with a model supervisor: a FIFO whose head the sink
+/// refused (the read is paused while it holds anything), the stream the
+/// supervisor holds, and the generation the sink took last.
+#[derive(Clone, Debug)]
+struct World {
+    m: Machine,
+    now: Instant,
+    fifo: VecDeque<Pending>,
+    stream: u32,
+    sink: Gen,
+    queued: Gen,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Move {
+    Connected,
+    Refused(Retry),
+    Opened,
+    ItemNow,
+    ItemFull,
+    Failed(Retry),
+    Finished(Retry),
+    Ended(Retry),
+    NewGen,
+    Fire(Retry),
+    Later,
+    Kick,
+    Woke,
+    Restart,
+    Want,
+    Close,
+    Drain,
+}
+
+const RETRIES: [Retry; 4] = [
+    Retry::Backoff,
+    Retry::Now,
+    Retry::After(Duration::from_secs(1)),
+    Retry::Stop(7),
+];
+
+impl World {
+    fn moves(&self) -> Vec<Move> {
+        let reading = self.fifo.is_empty();
+        let mut moves = vec![
+            Move::Later,
+            Move::Kick,
+            Move::Woke,
+            Move::Restart,
+            Move::Want,
+            Move::Close,
+        ];
+        match self.m.doing {
+            Doing::Connect { .. } => {
+                moves.extend(RETRIES.map(Move::Refused));
+                moves.push(Move::Connected);
+            }
+            Doing::Open { .. } | Doing::Stream(_) if reading => {
+                moves.extend(RETRIES.map(Move::Failed));
+                moves.extend(RETRIES.map(Move::Finished));
+                moves.extend(RETRIES.map(Move::Ended));
+                if matches!(self.m.doing, Doing::Open { .. }) {
+                    moves.push(Move::Opened);
+                } else {
+                    moves.extend([Move::ItemNow, Move::ItemFull, Move::NewGen]);
+                }
+            }
+            _ => {}
+        }
+        if self.m.deadline().is_some() {
+            moves.extend(RETRIES.map(Move::Fire));
+        }
+        if !reading {
+            moves.push(Move::Drain);
+        }
+        moves
+    }
+
+    /// Feeds `input`, checks the invariants on the edge, and returns the
+    /// worlds that follow (the sink takes a new state at once, or refuses
+    /// it).
+    fn feed(mut self, input: Input<'_, Oops>, retry: Retry, label: Move) -> Vec<Self> {
+        let before = self.m.clone();
+        let step = self.m.step(self.now, input, &mut |_, _| retry);
+        check(&before, &self.m, &step, label);
+        if matches!(step.action, Action::Drop | Action::Reopen) {
+            self.stream += 1;
+        }
+        let Some(state) = step.deliver else {
+            return vec![self];
+        };
+        assert!(
+            state.generation() >= self.queued,
+            "{label:?}: queued {state:?} after {:?}",
+            self.queued
+        );
+        self.queued = state.generation();
+        let mut refused = self.clone();
+        refused.fifo.push_back(Pending::State(state));
+        if refused.fifo.len() == 1 {
+            refused
+                .m
+                .step(refused.now, Input::<Oops>::Paused, &mut |_, _| retry);
+        }
+        if !self.fifo.is_empty() {
+            return vec![refused];
+        }
+        self.take(state, label);
+        vec![self, refused]
+    }
+
+    /// The sink takes `state`.
+    fn take(&mut self, state: State, label: Move) {
+        assert!(
+            state.generation() >= self.sink,
+            "{label:?}: the sink took {state:?} after {:?}",
+            self.sink
+        );
+        self.sink = state.generation();
+        let before = self.m.clone();
+        let step = self.m.step(
+            self.now,
+            Input::<Oops>::Delivered(state),
+            &mut |_, _| unreachable!(),
+        );
+        check(&before, &self.m, &step, label);
+    }
+
+    /// The sink takes an item of generation `gen`: never one older than
+    /// a state it already took.
+    fn sink_item(&self, generation: Gen, label: Move) {
+        assert_eq!(
+            generation, self.sink,
+            "{label:?}: an item of {generation:?} after the sink took {:?}",
+            self.sink
+        );
+    }
+
+    fn apply(mut self, mv: Move) -> Vec<Self> {
+        let item = |w: &Self| Pending::Item {
+            at: w.now,
+            stream: w.stream,
+            generation: w.m.state.generation(),
+        };
+        match mv {
+            Move::Connected => {
+                self.stream += 1;
+                self.feed(Input::Connected, Retry::Backoff, mv)
+            }
+            Move::Refused(r) => self.feed(Input::Refused(&Oops), r, mv),
+            Move::Opened => {
+                let now = self.now;
+                self.feed(Input::Opened(now), Retry::Backoff, mv)
+            }
+            Move::ItemNow => {
+                self.sink_item(self.m.state.generation(), mv);
+                let now = self.now;
+                self.feed(Input::Item(now), Retry::Backoff, mv)
+            }
+            Move::ItemFull => {
+                self.fifo.push_back(item(&self));
+                self.feed(Input::Paused, Retry::Backoff, mv)
+            }
+            Move::Failed(r) => self.feed(Input::Failed(&Oops), r, mv),
+            Move::Finished(r) => self.feed(Input::Finished, r, mv),
+            Move::Ended(r) => self.feed(Input::Ended(r), r, mv),
+            Move::NewGen => {
+                let worlds = self.feed(Input::NewGen, Retry::Backoff, mv);
+                // The item that started the generation follows its Live.
+                worlds
+                    .into_iter()
+                    .flat_map(|mut w| {
+                        if w.fifo.is_empty() {
+                            w.sink_item(w.m.state.generation(), mv);
+                            let now = w.now;
+                            return w.feed(Input::Item(now), Retry::Backoff, mv);
+                        }
+                        w.fifo.push_back(item(&w));
+                        vec![w]
+                    })
+                    .collect()
+            }
+            Move::Fire(r) => {
+                self.now = self.now.max(self.m.deadline().expect("a deadline"));
+                self.feed(Input::Fired, r, mv)
+            }
+            Move::Later => {
+                self.now += secs(1);
+                vec![self]
+            }
+            Move::Kick => self.feed(Input::Kick, Retry::Backoff, mv),
+            Move::Woke => self.feed(Input::Woke, Retry::Backoff, mv),
+            Move::Restart => self.feed(Input::Restart, Retry::Backoff, mv),
+            Move::Want => self.feed(Input::Want, Retry::Backoff, mv),
+            Move::Close => self.feed(Input::Close, Retry::Backoff, mv),
+            Move::Drain => {
+                match self.fifo.pop_front().expect("a pending entry") {
+                    Pending::State(state) => self.take(state, mv),
+                    Pending::Item {
+                        at,
+                        stream,
+                        generation,
+                    } => {
+                        self.sink_item(generation, mv);
+                        // An item of a dropped stream moves nothing.
+                        if stream == self.stream {
+                            self = self.feed(Input::Item(at), Retry::Backoff, mv).remove(0);
+                        }
+                    }
+                }
+                if self.fifo.is_empty() {
+                    return self.feed(Input::Resumed, Retry::Backoff, mv);
+                }
+                vec![self]
+            }
+        }
+    }
+
+    /// The world with its times relative to now, in whole seconds (the
+    /// walk's buckets); the jitter's state is left out.
+    fn key(&self) -> impl std::hash::Hash + Eq + use<> {
+        let rel = |t: Instant| {
+            let ms = if t >= self.now {
+                (t - self.now).as_millis() as i64
+            } else {
+                -((self.now - t).as_millis() as i64)
+            };
+            ms.div_euclid(1000).clamp(-12, 12)
+        };
+        let doing = match self.m.doing {
+            Doing::Idle => (0, [0; 3]),
+            Doing::Wait { until } => (1, [rel(until), 0, 0]),
+            Doing::Connect { deadline } => (2, [deadline.map_or(99, rel), 0, 0]),
+            Doing::Open { base } => (3, [rel(base), 0, 0]),
+            Doing::Stream(s) => (4, [rel(s.opened), rel(s.read), rel(s.dead_base)]),
+            Doing::Closed => (5, [0; 3]),
+        };
+        let fifo: Vec<_> = self
+            .fifo
+            .iter()
+            .map(|p| match *p {
+                Pending::State(s) => (s.to_word(), 0, false),
+                Pending::Item {
+                    at,
+                    stream,
+                    generation,
+                } => (u64::from(generation.0), rel(at), stream == self.stream),
+            })
+            .collect();
+        (
+            (self.m.state, self.m.published, self.m.delivered, doing),
+            (
+                self.m.paused.map(rel),
+                self.m.last_kick.map(rel),
+                fifo,
+                self.sink,
+                self.queued,
+            ),
+        )
+    }
+}
+
+/// The walk's invariants on one edge.
+fn check(before: &Machine, after: &Machine, step: &Step, label: Move) {
+    let (b, a) = (before.state, after.state);
+    let ctx = || {
+        format!(
+            "{label:?}: {b:?} -> {a:?} (published {:?})",
+            after.published
+        )
+    };
+    assert!(
+        a.generation() >= b.generation() && after.delivered >= before.delivered,
+        "gen fell: {}",
+        ctx()
+    );
+    assert_eq!(
+        after.published.generation(),
+        after.delivered,
+        "published gen: {}",
+        ctx()
+    );
+    if a.is_live() && (!b.is_live() || a.generation() != b.generation()) {
+        if b.phase() == Phase::Stale && a.generation() == b.generation() {
+            assert!(
+                matches!(label, Move::ItemNow | Move::Drain | Move::NewGen),
+                "{}",
+                ctx()
+            );
+        } else {
+            assert_eq!(
+                a.generation().0,
+                b.generation().0 + 1,
+                "a Live after an open: {}",
+                ctx()
+            );
+            let open = matches!(label, Move::Connected | Move::Opened | Move::NewGen);
+            assert!(open, "Live only after an open: {}", ctx());
+        }
+    }
+    let streaming = matches!(after.doing, Doing::Stream(_));
+    assert_eq!(
+        matches!(a.phase(), Phase::Live | Phase::Stale),
+        streaming,
+        "a stream: {}",
+        ctx()
+    );
+    if let Doing::Stream(s) = after.doing {
+        assert!(
+            s.read >= s.opened,
+            "an item older than its stream: {}",
+            ctx()
+        );
+    }
+    if after.published.is_live() {
+        assert!(
+            streaming && a.is_live(),
+            "the probe is Live with no live stream: {}",
+            ctx()
+        );
+    }
+    if a.phase() == Phase::Closed && b.phase() != Phase::Closed {
+        let closing = matches!(
+            label,
+            Move::Close
+                | Move::Ended(Retry::Stop(_))
+                | Move::Refused(Retry::Stop(_))
+                | Move::Failed(Retry::Stop(_))
+                | Move::Finished(Retry::Stop(_))
+                | Move::Fire(Retry::Stop(_))
+        );
+        assert!(closing, "Closed only from a stop or a close: {}", ctx());
+    }
+    if b.phase() == Phase::Closed && !matches!(label, Move::Restart) {
+        assert!(
+            a == b && step.action == Action::None,
+            "Closed absorbs: {}",
+            ctx()
+        );
+    }
+    assert!(
+        !matches!(after.doing, Doing::Wait { .. }) || step.deadline.is_some(),
+        "a wait with no deadline: {}",
+        ctx()
+    );
+    // The action keeps the supervisor's hands in step: a stream or an open
+    // it holds is dropped when the machine leaves it, and a connect starts
+    // only when the action says so.
+    let (held, holds) = (before.holds(), after.holds());
+    let fresh = matches!(after.doing, Doing::Connect { .. })
+        && !matches!(before.doing, Doing::Connect { .. });
+    let fine = match step.action {
+        Action::Connect => !held && matches!(after.doing, Doing::Connect { .. }),
+        Action::Reopen => held && matches!(after.doing, Doing::Connect { .. }),
+        Action::Drop => held && !holds,
+        Action::None => (!held || holds) && !fresh,
+    };
+    assert!(fine, "the action {:?}: {}", step.action, ctx());
+}
+
+#[test]
+fn the_reachable_state_walk_holds_every_invariant() {
+    let spec = Spec::default()
+        .seed(42)
+        .backoff(Backoff {
+            base: secs(1),
+            cap: secs(4),
+            reset_after: secs(6),
+        })
+        .connect_timeout(Some(secs(2)))
+        .open_timeout(Some(secs(2)))
+        .stale_after(Some(secs(2)))
+        .dead_after(Some(secs(4)));
+    let mut start = World {
+        m: Machine::new(&spec),
+        now: Instant::now(),
+        fifo: VecDeque::new(),
+        stream: 0,
+        sink: Gen(0),
+        queued: Gen(0),
+    };
+    start = start
+        .feed(Input::Start, Retry::Backoff, Move::Later)
+        .remove(0);
+    let (mut seen, mut queue, mut edges) = (HashSet::new(), VecDeque::from([start]), 0_u64);
+    let mut phases = HashSet::new();
+    while let Some(world) = queue.pop_front() {
+        if !seen.insert(world.key()) {
+            continue;
+        }
+        phases.insert(format!("{:?}", world.m.state.phase()));
+        for mv in world.moves() {
+            for next in world.clone().apply(mv) {
+                edges += 1;
+                let small = next.m.state.generation().0 <= 3
+                    && next.m.state.attempt() <= 3
+                    && next.fifo.len() <= 2;
+                if small {
+                    queue.push_back(next);
+                }
+            }
+        }
+    }
+    eprintln!(
+        "the walk: {} states, {edges} edges, phases {phases:?}",
+        seen.len()
+    );
+    assert_eq!(phases.len(), 5, "every phase is reached: {phases:?}");
+    assert!(
+        seen.len() > 1_000,
+        "control: the walk explored {} states",
+        seen.len()
+    );
+}
+
+// ---- 2. Every end lands where it should ----
+
+#[test]
+fn every_end_class_and_retry_lands_in_its_state() {
+    type Drive = fn(&mut Rig) -> Step;
+    let ends: [(&str, Why, &str, Drive); 7] = [
+        ("refused", Why::Failed, "Refused", |r| {
+            r.go(Input::Start);
+            r.go(Input::Refused(&Oops))
+        }),
+        ("connect timeout", Why::TimedOut, "TimedOut(Connect)", |r| {
+            r.go(Input::Start);
+            r.fire()
+        }),
+        ("open timeout", Why::TimedOut, "TimedOut(Open)", |r| {
+            r.go(Input::Start);
+            r.go(Input::Connected);
+            r.fire()
+        }),
+        ("failed", Why::Failed, "Failed", |r| {
+            r.live();
+            r.go(Input::Failed(&Oops))
+        }),
+        ("finished", Why::Ended, "Finished", |r| {
+            r.live();
+            r.go(Input::Finished)
+        }),
+        ("silent", Why::Silent, "Silent", |r| {
+            r.live();
+            r.fire()
+        }),
+        ("protocol", Why::Ended, "", |r| {
+            r.live();
+            r.go(Input::Ended(r.retry))
+        }),
+    ];
+    let retries = [
+        Retry::Backoff,
+        Retry::After(secs(3)),
+        Retry::Now,
+        Retry::Stop(9),
+    ];
+    for (name, why, end, drive) in ends {
+        for retry in retries {
+            for offline in [false, true] {
+                let spec = Spec::default()
+                    .seed(5)
+                    .open_timeout(Some(secs(5)))
+                    .dead_after(Some(secs(45)));
+                let mut r = Rig::new(&spec);
+                (r.retry, r.offline) = (retry, offline);
+                let step = drive(&mut r);
+                let ctx = format!("{name}, {retry:?}, offline {offline}: {step:?}");
+                assert_eq!(r.seen.unwrap_or(""), end, "{ctx}");
+                let generation = step.state.generation();
+                let why = if offline && !end.is_empty() {
+                    Why::Offline
+                } else {
+                    why
+                };
+                let (state, action, deadline) = match retry {
+                    Retry::Stop(c) => (
+                        State::new(Phase::Closed, Why::Stopped(c), 0, generation),
+                        Action::Drop,
+                        None,
+                    ),
+                    Retry::Now => {
+                        let next = State::new(Phase::Reconnecting, why, 1, generation);
+                        (next, Action::Reopen, Some(r.now + secs(10)))
+                    }
+                    Retry::After(d) => (
+                        State::new(Phase::Reconnecting, why, 1, generation),
+                        Action::Drop,
+                        Some(r.now + d),
+                    ),
+                    _ => {
+                        let wait = step.deadline.expect("a wait") - r.now;
+                        assert!(wait <= Backoff::default().base, "{ctx}");
+                        (
+                            State::new(Phase::Reconnecting, why, 1, generation),
+                            Action::Drop,
+                            step.deadline,
+                        )
+                    }
+                };
+                assert_eq!(
+                    (step.state, step.action, step.deadline),
+                    (state, action, deadline),
+                    "{ctx}"
+                );
+                assert_eq!(r.m.published(), state, "published at once: {ctx}");
+            }
+        }
+    }
+}
+
+#[test]
+fn now_and_after_zero_are_honoured_only_at_attempt_zero() {
+    for protocol in [true, false] {
+        let mut r = Rig::new(&Spec::default().seed(11).open_timeout(Some(secs(5))));
+        r.retry = Retry::After(Duration::ZERO);
+        r.go(Input::Start);
+        let mut waited = Duration::ZERO;
+        for _ in 0..100 {
+            r.go(Input::Connected);
+            r.go(Input::Opened(r.now));
+            r.go(Input::Item(r.now));
+            let step = if protocol {
+                r.go(Input::Ended(Retry::Now))
+            } else {
+                r.go(Input::Finished)
+            };
+            if step.action == Action::Drop {
+                let until = step.deadline.expect("a wait");
+                waited += until - r.now;
+                r.now = until;
+                assert_eq!(r.go(Input::Fired).action, Action::Connect);
+            }
+        }
+        let (mut rng, backoff) = (Rng(11), Backoff::default());
+        let expected: Duration = (1..100)
+            .map(|attempt| rng.up_to(backoff.ceiling(attempt)))
+            .sum();
+        assert!(
+            expected > secs(100),
+            "control: the draws add up to {expected:?}"
+        );
+        assert!(
+            waited >= expected,
+            "protocol end {protocol}: waited {waited:?} of {expected:?}"
+        );
+    }
+}
+
+// ---- 3. Backoff ----
+
+#[test]
+fn backoff_is_bounded_seeded_and_reset_by_a_healthy_run_and_a_kick() {
+    let backoff = Backoff::default();
+    let draws = |seed| {
+        let mut r = Rig::new(&Spec::default().seed(seed).connect_timeout(None));
+        r.go(Input::Start);
+        (0..10_000_u16)
+            .map(|attempt| {
+                let step = r.go(Input::Refused(&Oops));
+                let wait = step.deadline.map_or(Duration::ZERO, |until| until - r.now);
+                let factor = 1_u32.checked_shl(u32::from(attempt)).unwrap_or(u32::MAX);
+                let bound = backoff.cap.min(backoff.base.saturating_mul(factor));
+                assert!(wait <= bound, "attempt {attempt}: {wait:?} past {bound:?}");
+                if let Some(until) = step.deadline {
+                    r.now = until;
+                    r.go(Input::Fired);
+                }
+                wait
+            })
+            .collect::<Vec<_>>()
+    };
+    let (first, again, other) = (draws(5), draws(5), draws(6));
+    assert_eq!(first, again, "one seed, one series");
+    assert_ne!(first, other, "control: another seed, another series");
+    assert!(
+        first.iter().any(|w| *w > secs(5)),
+        "control: the draws reach past half the cap"
+    );
+
+    // A healthy run resets the count; one shorter by a nanosecond does not.
+    for (live, reset) in [
+        (backoff.reset_after, true),
+        (backoff.reset_after - Duration::from_nanos(1), false),
+    ] {
+        let mut r = Rig::new(&Spec::default().seed(3));
+        r.retry = Retry::Now;
+        r.go(Input::Start);
+        r.go(Input::Refused(&Oops));
+        let start = r.go(Input::Connected);
+        assert_eq!(start.state.attempt(), 1);
+        let t = r.now - r.t0;
+        let step = r.at(t + live).go(Input::Finished);
+        assert_eq!(
+            step.action == Action::Reopen,
+            reset,
+            "live for {live:?}: {step:?}"
+        );
+    }
+
+    // A kick resets it; a second kick within `base` does nothing.
+    let mut r = Rig::new(&Spec::default().seed(4).connect_timeout(None));
+    r.go(Input::Start);
+    for _ in 0..3 {
+        r.go(Input::Refused(&Oops));
+        r.fire();
+    }
+    let step = r.go(Input::Refused(&Oops));
+    assert_eq!(step.state.attempt(), 4);
+    let kick = r.go(Input::Kick);
+    assert_eq!(
+        (kick.state.attempt(), kick.state.why(), kick.action),
+        (0, Why::Asked, Action::Connect)
+    );
+    r.go(Input::Refused(&Oops));
+    let t = r.now - r.t0;
+    assert_eq!(
+        r.at(t + backoff.base / 2).go(Input::Kick).action,
+        Action::None,
+        "within base"
+    );
+    assert_eq!(
+        r.at(t + backoff.base).go(Input::Kick).action,
+        Action::Connect,
+        "after base"
+    );
+}
+
+// ---- 4. Timeouts ----
+
+#[test]
+fn timeouts_fire_at_their_limits_and_the_open_one_only_while_reading() {
+    let nano = Duration::from_nanos(1);
+    let spec = || {
+        Spec::default()
+            .seed(1)
+            .connect_timeout(Some(secs(10)))
+            .open_timeout(Some(secs(5)))
+    };
+    let mut r = Rig::new(&spec());
+    assert_eq!(r.go(Input::Start).deadline, Some(r.t0 + secs(10)));
+    assert_eq!(r.at(secs(10) - nano).go(Input::Fired).action, Action::None);
+    let step = r.at(secs(10)).go(Input::Fired);
+    assert_eq!(
+        (step.state.why(), r.seen),
+        (Why::TimedOut, Some("TimedOut(Connect)"))
+    );
+
+    let mut r = Rig::new(&spec());
+    r.go(Input::Start);
+    assert_eq!(
+        r.at(secs(2)).go(Input::Connected).deadline,
+        Some(r.t0 + secs(7))
+    );
+    assert_eq!(r.at(secs(7) - nano).go(Input::Fired).action, Action::None);
+    r.at(secs(7)).go(Input::Fired);
+    assert_eq!(r.seen, Some("TimedOut(Open)"));
+
+    // Paused from 3 s to 13 s: the open's 5 s end at 15 s.
+    let mut r = Rig::new(&spec());
+    r.go(Input::Start);
+    r.go(Input::Connected);
+    assert_eq!(
+        r.at(secs(3)).go(Input::Paused).deadline,
+        None,
+        "no open clock while paused"
+    );
+    assert_eq!(
+        r.at(secs(13)).go(Input::Resumed).deadline,
+        Some(r.t0 + secs(15))
+    );
+    assert_eq!(r.at(secs(15) - nano).go(Input::Fired).action, Action::None);
+    assert_eq!(r.at(secs(15)).go(Input::Fired).state.why(), Why::TimedOut);
+
+    // `None` disables each: no connect deadline, and open at connect.
+    let mut r = Rig::new(&Spec::default().seed(1).connect_timeout(None));
+    assert_eq!(r.go(Input::Start).deadline, None);
+    let step = r.at(secs(600)).go(Input::Connected);
+    assert_eq!((step.state.phase(), step.deadline), (Phase::Live, None));
+}
+
+// ---- 5. Silence, per link ----
+
+#[test]
+fn silence_limits_are_per_link() {
+    let quick = Spec::default()
+        .seed(1)
+        .stale_after(Some(secs(2)))
+        .dead_after(Some(secs(5)));
+    let slow = Spec::default()
+        .seed(1)
+        .stale_after(Some(secs(20)))
+        .dead_after(Some(secs(45)));
+    let mut links = [(Rig::new(&quick), 2, 5), (Rig::new(&slow), 20, 45)];
+    for (r, stale, dead) in &mut links {
+        let (stale, dead) = (secs(*stale), secs(*dead));
+        r.live();
+        r.at(secs(1));
+        r.go(Input::Item(r.now));
+        let step = r.fire();
+        assert_eq!(
+            (step.state.phase(), step.state.why()),
+            (Phase::Stale, Why::Silent)
+        );
+        assert_eq!(r.now, r.t0 + secs(1) + stale, "stale at its limit");
+        let step = r.go(Input::Item(r.now));
+        assert_eq!(
+            (step.state.phase(), step.state.generation()),
+            (Phase::Live, Gen(1)),
+            "Live on the next item"
+        );
+        let read = r.now;
+        r.fire();
+        let step = r.fire();
+        assert_eq!(
+            (step.state.phase(), step.state.why()),
+            (Phase::Reconnecting, Why::Silent)
+        );
+        assert_eq!(r.now, read + dead, "dead at its limit");
+    }
+
+    // A 60 s pause, stale 20 s and dead 45 s: Stale(Paused) at 20 s, no end,
+    // Live at the first item read after the pause.
+    let mut r = Rig::new(&slow);
+    r.live();
+    r.go(Input::Paused);
+    assert_eq!(
+        r.m.deadline(),
+        Some(r.t0 + secs(20)),
+        "the stale clock counts through the pause"
+    );
+    while let Some(at) = r.m.deadline().filter(|at| *at <= r.t0 + secs(60)) {
+        r.now = at;
+        let step = r.go(Input::Fired);
+        assert_eq!(
+            step.state,
+            State::new(Phase::Stale, Why::Paused, 0, Gen(1)),
+            "at {:?}",
+            at - r.t0
+        );
+    }
+    // The item read at the pause, delivered as it ends.
+    let pending = r.t0;
+    let step = r.at(secs(60)).go(Input::Item(pending));
+    assert_eq!(
+        step.state.phase(),
+        Phase::Stale,
+        "the pending item does not make it Live"
+    );
+    r.go(Input::Resumed);
+    assert_eq!(
+        r.m.deadline(),
+        Some(r.t0 + secs(105)),
+        "dead counts reading only"
+    );
+    r.at(secs(61));
+    let step = r.go(Input::Item(r.now));
+    assert_eq!(
+        step.state,
+        State::new(Phase::Live, Why::None, 0, Gen(1)),
+        "Live on the first read"
+    );
+}
+
+// ---- 6. Controls ----
+
+#[test]
+fn kick_woke_and_restart_act_where_they_should() {
+    let spec = || {
+        Spec::default()
+            .seed(2)
+            .open_timeout(Some(secs(5)))
+            .stale_after(Some(secs(2)))
+    };
+    // Kick while Live: nothing.
+    let mut r = Rig::new(&spec());
+    r.live();
+    let live = r.m.state();
+    assert_eq!(
+        (r.go(Input::Kick).action, r.m.state()),
+        (Action::None, live)
+    );
+
+    // Woke in every phase but Closed: Reconnecting(Woke), attempt 0, at once.
+    type Drive = fn(&mut Rig);
+    let phases: [(&str, Drive, Action); 5] = [
+        (
+            "connecting",
+            |r| {
+                r.go(Input::Start);
+            },
+            Action::Reopen,
+        ),
+        (
+            "opening",
+            |r| {
+                r.go(Input::Start);
+                r.go(Input::Connected);
+            },
+            Action::Reopen,
+        ),
+        (
+            "live",
+            |r| {
+                r.live();
+            },
+            Action::Reopen,
+        ),
+        (
+            "stale",
+            |r| {
+                r.live();
+                r.fire();
+            },
+            Action::Reopen,
+        ),
+        (
+            "waiting",
+            |r| {
+                r.go(Input::Start);
+                r.go(Input::Refused(&Oops));
+            },
+            Action::Connect,
+        ),
+    ];
+    for (name, drive, action) in phases {
+        let mut r = Rig::new(&spec());
+        drive(&mut r);
+        let generation = r.m.state().generation();
+        let step = r.go(Input::Woke);
+        assert_eq!(
+            step.state,
+            State::new(Phase::Reconnecting, Why::Woke, 0, generation),
+            "{name}"
+        );
+        assert_eq!(
+            (step.action, r.m.published().phase()),
+            (action, Phase::Reconnecting),
+            "{name}"
+        );
+    }
+
+    // Closed: a woke and a kick change nothing; a restart reaches Live, and
+    // the probe reads Live once the sink took it.
+    let mut r = Rig::new(&spec());
+    r.retry = Retry::Stop(3);
+    r.live();
+    let closed = r.go(Input::Finished).state;
+    assert_eq!(
+        closed,
+        State::new(Phase::Closed, Why::Stopped(3), 0, Gen(1))
+    );
+    for input in [
+        Input::Woke,
+        Input::Kick,
+        Input::Want,
+        Input::Close,
+        Input::Fired,
+    ] {
+        let step = r.go(input);
+        assert_eq!(
+            (step.state, step.action, step.deadline),
+            (closed, Action::None, None)
+        );
+    }
+    let restart = r.go(Input::Restart);
+    assert_eq!(
+        (restart.state.phase(), restart.state.why(), restart.action),
+        (Phase::Connecting, Why::Asked, Action::Connect)
+    );
+    r.go(Input::Connected);
+    let live = r.go(Input::Opened(r.now));
+    assert_eq!(
+        (live.state, r.m.published()),
+        (State::new(Phase::Live, Why::None, 0, Gen(2)), live.state)
+    );
+    // Restart does nothing unless Closed.
+    assert_eq!(r.go(Input::Restart).action, Action::None);
+    assert_eq!(r.m.state(), live.state);
+}
+
+// ---- 7. The packed word ----
+
+#[test]
+fn state_packs_every_field_into_one_word() {
+    assert_eq!(size_of::<State>(), 8);
+    assert_eq!(
+        <State as Words>::WORDS,
+        1,
+        "a Latest<State> takes the one-word path"
+    );
+    let phases = [
+        Phase::Connecting,
+        Phase::Live,
+        Phase::Stale,
+        Phase::Reconnecting,
+        Phase::Closed,
+    ];
+    let whys = [
+        Why::None,
+        Why::Start,
+        Why::Ended,
+        Why::Failed,
+        Why::TimedOut,
+        Why::Silent,
+        Why::Paused,
+        Why::Offline,
+        Why::Asked,
+        Why::Want,
+        Why::Woke,
+        Why::Stopped(0),
+        Why::Stopped(1),
+        Why::Stopped(u8::MAX),
+        Why::Cancelled,
+    ];
+    let mut words = HashSet::new();
+    for phase in phases {
+        for why in whys {
+            for attempt in [0, 1, 0x8000, u16::MAX] {
+                for generation in [0, 1, 0x8000_0000, u32::MAX] {
+                    let state = State::new(phase, why, attempt, Gen(generation));
+                    let fields = (
+                        state.phase(),
+                        state.why(),
+                        state.attempt(),
+                        state.generation(),
+                    );
+                    assert_eq!(fields, (phase, why, attempt, Gen(generation)));
+                    assert_eq!(State::from_word(state.to_word()), state);
+                    assert_eq!(
+                        state
+                            .with_generation(Gen(7))
+                            .with_generation(Gen(generation)),
+                        state
+                    );
+                    assert_eq!(state.is_live(), phase == Phase::Live);
+                    words.insert(state.to_word());
+                }
+            }
+        }
+    }
+    assert_eq!(words.len(), 5 * 15 * 4 * 4, "every state its own word");
+    let changes = Changes::new(4, || {});
+    let (_cell, mut tx) = Latest::new(
+        &changes,
+        State::new(Phase::Connecting, Why::Start, 0, Gen(0)),
+    );
+    assert!(
+        tx.store(State::new(Phase::Live, Why::None, 0, Gen(1))),
+        "a Latest<State> stores"
+    );
+}
