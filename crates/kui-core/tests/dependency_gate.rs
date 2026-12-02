@@ -71,6 +71,11 @@
 //!   on the producer's wake) is asked for by nothing but its own readings
 //!   test's required-features: no dependency edge, no feature of any
 //!   package, and no other target (S2); `kui-proofs` does not enable it.
+//! - **The held-wake exits** (F-584): `kui-types`' `metrics` (the count of
+//!   each held task wake by the way it went out) enables nothing, and only
+//!   `kui-host`'s `metrics` asks for it: no dependency edge and no other
+//!   feature, so a build without the host's metrics compiles the held path
+//!   with no counting, through any feature unification.
 //!
 //! Each line has a control: a walk that found nothing would fail it rather
 //! than pass.
@@ -1225,6 +1230,61 @@ fn only_the_readings_test_asks_for_the_readings_hook() {
         asks,
         [("kui-tokio".to_owned(), "target readings".to_owned())],
         "only kui-tokio's readings test may ask for its `readings` feature"
+    );
+}
+
+/// Every ask for kui-types' `metrics` (F-584): `(package, how)`, where
+/// `how` names a dependency edge or a feature.
+fn held_wake_exit_asks(metadata: &Value) -> Vec<(String, String)> {
+    let mut asks = Vec::new();
+    for package in metadata["packages"].as_array().expect("packages") {
+        let name = package["name"].as_str().expect("name");
+        for dep in package["dependencies"].as_array().expect("dependencies") {
+            let features = dep["features"].as_array().expect("dependency features");
+            if dep["name"].as_str() == Some("kui-types")
+                && features.iter().any(|f| f.as_str() == Some("metrics"))
+            {
+                let kind = dep["kind"].as_str().unwrap_or("normal");
+                asks.push((name.to_owned(), format!("{kind} dependency")));
+            }
+        }
+        for (feature, enables) in package["features"].as_object().expect("features") {
+            let asks_for = enables.as_array().expect("feature list").iter().any(|f| {
+                f.as_str().is_some_and(|f| {
+                    f.ends_with("kui-types/metrics")
+                        || f.ends_with("kui-types?/metrics")
+                        || (name == "kui-types" && f == "metrics")
+                })
+            });
+            if asks_for {
+                asks.push((name.to_owned(), format!("feature {feature}")));
+            }
+        }
+    }
+    asks
+}
+
+/// kui-types' `metrics` (the held-wake exits, F-584) is asked for only by
+/// kui-host's `metrics`. The controls: kui-types declares the feature with
+/// nothing behind it, and kui-host's `metrics` does ask, so a reading that
+/// found neither fails here.
+#[test]
+fn only_the_hosts_metrics_counts_held_wakes_by_exit() {
+    let package = metadata()["packages"]
+        .as_array()
+        .expect("packages")
+        .iter()
+        .find(|p| p["name"].as_str() == Some("kui-types"))
+        .expect("kui-types in metadata");
+    assert_eq!(
+        package["features"]["metrics"].as_array().map(Vec::len),
+        Some(0),
+        "control: kui-types declares `metrics`, enabling nothing"
+    );
+    assert_eq!(
+        held_wake_exit_asks(metadata()),
+        [("kui-host".to_owned(), "feature metrics".to_owned())],
+        "only kui-host's `metrics` may ask for kui-types' `metrics`"
     );
 }
 

@@ -24,8 +24,11 @@ default = ["wgpu-frame-end"]
 # and a ring set to `FrameEnd` measures nothing (no sample, each frame
 # counted as a miss).
 wgpu-frame-end = []
-# Frame-timing records, input-latency histograms and input-stamp counts.
-metrics = []
+# Frame-timing records, input-latency histograms and input-stamp counts;
+# and where each held task wake went out, by the loop's exit
+# (`kui_types::wake_defer::exits`, F-584), with the check that each frame
+# the loop builds ends once.
+metrics = ["kui-types/metrics"]
 # The host's live devtools switch: the vsync-source override
 # (`KUI_FORCE_VSYNC`).
 devtools = []

@@ -58,6 +58,14 @@
 //! put a thread-local access on every idle tick. A handle made with
 //! `direct_wake` (kui-tokio) wakes at once wherever it sends.
 //!
+//! With `metrics`, each iteration names how it ended as it returns: its
+//! frame built clean, failed its acquire, failed its present call or
+//! presented; it ingested; or it did neither. The scope counts what it
+//! still held under that end, and the hold and the call count theirs, so
+//! every held wake is counted at one exit
+//! (`kui_types::wake_defer::exits`, F-584). Each frame ends once (debug
+//! builds assert it). Without `metrics` none of this is compiled.
+//!
 //! A frame: stamp `ProduceStart`; the core builds it; stamp `Published`;
 //! acquire the drawable (Fifo blocks here until the swapchain frees one)
 //! and stamp `Acquired`; the core encodes onto it; the surface finishes,
@@ -512,9 +520,42 @@ pub enum Iteration {
 
 /// One iteration's scope for held wakes (module doc): opened by the first
 /// step that runs app code, closed (waking what it held) when the iteration
-/// drops it.
+/// drops it. With `metrics`, also how the iteration's frame or ingest
+/// ended: set once, and named to the scope as the iteration returns.
 #[derive(Debug, Default)]
-struct HeldWakes(Option<wake_defer::Scope>);
+struct HeldWakes(
+    Option<wake_defer::Scope>,
+    #[cfg(feature = "metrics")] std::cell::Cell<Option<wake_defer::Exit>>,
+);
+
+#[cfg(feature = "metrics")]
+impl HeldWakes {
+    /// The iteration's frame or ingest ended as `end` (F-584). Each ends
+    /// once: debug builds assert that no end comes twice here, and
+    /// [`WindowLoop::produce`] that a frame has one.
+    fn ended(&self, end: wake_defer::Exit) {
+        let was = self.1.replace(Some(end));
+        debug_assert!(
+            was.is_none(),
+            "an iteration's frame or ingest ended twice: {was:?}, then {end:?}"
+        );
+    }
+
+    /// Whether the iteration's frame or ingest ended.
+    fn has_ended(&self) -> bool {
+        self.1.get().is_some()
+    }
+
+    /// The iteration returns: the scope counts what it still holds under
+    /// the frame's or the ingest's end, else under
+    /// [`wake_defer::Exit::NoFrame`]. An iteration that unwinds never calls
+    /// this, and its scope counts under [`wake_defer::Exit::Unwind`].
+    fn close(&self) {
+        if let Some(scope) = &self.0 {
+            scope.end_as(self.1.get().unwrap_or(wake_defer::Exit::NoFrame));
+        }
+    }
+}
 
 impl HeldWakes {
     /// Open the scope, unless it is open or nothing in the process defers
@@ -757,6 +798,8 @@ where
         if channels.contains(WakeReason::EVENT) {
             held.open();
             if !self.drain_events(now) {
+                #[cfg(feature = "metrics")]
+                held.close();
                 return Iteration::End;
             }
         }
@@ -774,6 +817,8 @@ where
             self.slot_step(now, &mut held)
         };
         self.sync_link(now);
+        #[cfg(feature = "metrics")]
+        held.close();
         next
     }
 
@@ -796,6 +841,8 @@ where
             Decision::Ingest => {
                 held.open();
                 self.core.ingest(now);
+                #[cfg(feature = "metrics")]
+                held.ended(wake_defer::Exit::Ingest);
                 Iteration::Again
             }
         }
@@ -1167,11 +1214,15 @@ where
         held: &HeldWakes,
     ) {
         self.produce_frame(produce, now, pace, held);
+        #[cfg(feature = "metrics")]
+        debug_assert!(held.has_ended(), "a frame returned with no end");
         self.sync_background();
     }
 
     /// The frame's encode and present call. Once the call is made, what the
     /// hold did not wake goes out (F-497), before the frame's bookkeeping.
+    /// With `metrics` it names the frame's end: presented, or its call
+    /// failed (F-584).
     fn present_call(
         &mut self,
         frame_id: u64,
@@ -1185,6 +1236,12 @@ where
         if presented.is_ok() {
             held.flush();
         }
+        #[cfg(feature = "metrics")]
+        held.ended(if presented.is_ok() {
+            wake_defer::Exit::Presented
+        } else {
+            wake_defer::Exit::PresentFailed
+        });
         presented
     }
 
@@ -1218,6 +1275,8 @@ where
         if !built.present {
             // The pacer's target goes unused, and is not planned again.
             self.pacer.abandon();
+            #[cfg(feature = "metrics")]
+            held.ended(wake_defer::Exit::Clean);
             // A clean frame reports no `Completed`: the scheduler counts it
             // as published, so it keeps its slot and cannot spin.
             return;
@@ -1230,6 +1289,8 @@ where
             published: Some(frame_id),
         });
         if let Err(outcome) = self.presenter.acquire() {
+            #[cfg(feature = "metrics")]
+            held.ended(wake_defer::Exit::AcquireFailed);
             self.skipped(frame_id, outcome, &mut record);
             return;
         }
