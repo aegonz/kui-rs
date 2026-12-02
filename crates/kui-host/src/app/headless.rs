@@ -1434,7 +1434,9 @@ mod tests {
 
     /// A stub whose app code sends where [`Sends`] says. `seen` holds each
     /// send, each present call and each skipped frame: where, the wakes
-    /// held on the thread after it, and the wakes made by then. `presents`
+    /// held on the thread after it, and the wakes made by then. `encoded`
+    /// holds the same two at each encode (inside the frame's work, before
+    /// its hold and its present call: F-497 wakes nothing there). `presents`
     /// holds what each build returned: whether its frame presents.
     struct WakingCore {
         inner: StubCore,
@@ -1442,6 +1444,7 @@ mod tests {
         waker: Waker,
         sends: Sends,
         seen: Vec<(&'static str, usize, usize)>,
+        encoded: Vec<(usize, usize)>,
         presents: Vec<bool>,
     }
 
@@ -1454,6 +1457,7 @@ mod tests {
                 waker,
                 sends: Sends::default(),
                 seen: Vec::new(),
+                encoded: Vec::new(),
                 presents: Vec::new(),
             }
         }
@@ -1506,6 +1510,8 @@ mod tests {
         }
 
         fn encode(&mut self, target: &mut ()) {
+            let held = wake_defer::counts().held;
+            self.encoded.push((held, self.woken()));
             UiCore::<()>::encode(&mut self.inner, target);
         }
 
@@ -1551,6 +1557,7 @@ mod tests {
         let core = headless.core_mut();
         core.sends = sends;
         core.seen.clear();
+        core.encoded.clear();
         core.presents.clear();
         headless
     }
@@ -1967,6 +1974,11 @@ mod tests {
             [("build", 1, 0), ("presented_call", 0, 1)],
             "held in the build, made before the call"
         );
+        assert_eq!(
+            headless.core().encoded,
+            [(1, 0)],
+            "still held at the encode, before the hold"
+        );
         assert_eq!(at_return, Some((1, 0, 1)), "made in the hold");
         before.assert_made_at(wake_defer::Exit::Hold, 1, "paced");
     }
@@ -2119,9 +2131,10 @@ mod tests {
     /// A build's send is held through the frame and woken once its present
     /// call returns, before the frame's bookkeeping (an unpaced frame has no
     /// hold); an event handler's send is held through the same iteration's
-    /// frame, and woken by the same flush. Two held in one iteration go out
-    /// in one drain, and (`metrics`) each is counted: the counts are wakers,
-    /// not drains (F-584).
+    /// frame, and woken by the same flush. Each is still held at the frame's
+    /// encode, inside its work: none goes out before the call (F-497). Two
+    /// held in one iteration go out in one drain, and (`metrics`) each is
+    /// counted: the counts are wakers, not drains (F-584).
     #[test]
     fn a_frames_held_wake_goes_out_when_its_present_call_returns() {
         let _ui = kui_types::FramePath::Ui.enter();
@@ -2139,6 +2152,11 @@ mod tests {
             [("build", 1, 0), ("presented_call", 0, 1)],
             "held in the build, woken by the present call's return"
         );
+        assert_eq!(
+            headless.core().encoded,
+            [(1, 0)],
+            "still held at the encode, before the call"
+        );
         let after = wake_defer::counts();
         assert_eq!(after.deferred - before.deferred, 1);
         assert_eq!(after.flushed_in_hold, before.flushed_in_hold, "no hold");
@@ -2150,6 +2168,7 @@ mod tests {
             ..Sends::default()
         };
         core.seen.clear();
+        core.encoded.clear();
         headless.next_refresh();
         headless.pointer_move(2.0, 0.0);
         headless.refresh();
@@ -2157,6 +2176,11 @@ mod tests {
             headless.core().seen,
             [("event", 1, 1), ("presented_call", 0, 2)],
             "held in the handler, woken by the frame's present call's return"
+        );
+        assert_eq!(
+            headless.core().encoded,
+            [(1, 1)],
+            "the handler's still held at the encode"
         );
         assert_eq!(wake_defer::counts().held, 0);
 
@@ -2168,6 +2192,7 @@ mod tests {
             ..Sends::default()
         };
         core.seen.clear();
+        core.encoded.clear();
         headless.next_refresh();
         headless.pointer_move(3.0, 0.0);
         headless.refresh();
@@ -2175,6 +2200,11 @@ mod tests {
             headless.core().seen,
             [("event", 1, 2), ("build", 2, 2), ("presented_call", 0, 4)],
             "both held, both woken by the present call's return"
+        );
+        assert_eq!(
+            headless.core().encoded,
+            [(2, 2)],
+            "both still held at the encode"
         );
         readings.assert_made_at(wake_defer::Exit::Call, 4, "three frames, four wakes");
     }
