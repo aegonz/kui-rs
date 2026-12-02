@@ -124,7 +124,9 @@
 //! set in System Settings while the app runs is read by the walk after the
 //! switch back, if AppKit has re-read it by then: when AppKit re-reads App
 //! Shortcuts, and whether it posts a menu notice for them, is not known.
-//! The F-564 window run's App Shortcut step reads both. The dev builds'
+//! F-591's window check reads the first (a shortcut set before launch); for
+//! the second the owner's ruling (2026-12-01) is to assume macOS applies a
+//! change made while the app runs only after a restart. The dev builds'
 //! shadow mode reads whether any of these happens.
 //!
 //! **Services.** The Services menu lists only the services the responder
