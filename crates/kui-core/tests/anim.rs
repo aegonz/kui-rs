@@ -1795,6 +1795,100 @@ fn out_of_view_and_scrolled_loop_requests_zero_frames_until_visible() {
     assert!(!phases.wants_frame_at(t3 + Duration::from_millis(50)));
 }
 
+/// A parent that measures its first child only while `show` is set: how
+/// KUI hides a child (unmeasured, size 0, its offset kept).
+struct GateBody {
+    show: bool,
+}
+
+impl Body for GateBody {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        if self.show
+            && let Some(child) = cx.first_child()
+        {
+            let _ = cx.measure(child, cx.constraints());
+        }
+        Size::new(200.0, 100.0)
+    }
+}
+
+fn show_gate(phases: &mut Phases, gate: NodeId, show: bool) {
+    let mut lease = phases.lease();
+    lease.body_mut::<GateBody>(gate).expect("a gate").show = show;
+    lease.dirty(gate, LaneBits::from_bits(1 << MEASURE));
+}
+
+/// A loop on a node its parent stops measuring (hidden: its kept origin
+/// still inside the viewport) is culled as one scrolled out is: zero
+/// frames, no deadline and no Props until it is measured again (F-607).
+#[test]
+fn a_loop_hidden_by_its_parents_measure_requests_zero_frames_until_shown() {
+    let mut phases = Phases::new(Config::default(), || {}, ());
+    phases.set_viewport(320, 240, 1.0);
+    let runs = Arc::new(AtomicUsize::new(0));
+    let (gate, child) = {
+        let mut lease = phases.lease();
+        let root = lease.root();
+        let gate = lease
+            .mount(
+                Some(root),
+                At::End,
+                MountSpec::new(NodeKind::new(78)),
+                GateBody { show: true },
+            )
+            .unwrap();
+        let child = lease
+            .mount(
+                Some(gate),
+                At::End,
+                anim_spec(1),
+                FixedBoxBody {
+                    inner: AnimRowBody::new(Arc::clone(&runs)),
+                    size: Size::new(80.0, 32.0),
+                },
+            )
+            .unwrap();
+        (gate, child)
+    };
+    let mut delta = FrameDelta::with_capacity(CAP);
+    phases.frame(true, &mut delta);
+
+    let t0 = Instant::now();
+    let spec = LoopSpec::new(
+        LoopWave::Cosine { from: 0.2, to: 1.0 },
+        Duration::from_millis(500),
+        PerceptualQuantum::Color8Bit,
+    );
+    phases.lease().register_loop(child, 2, t0, spec);
+    delta.reset();
+    phases.frame_sampled(false, t0, &mut delta);
+    let t1 = t0 + Duration::from_millis(16);
+    assert!(
+        phases.wants_frame_at(t1) || phases.next_anim_deadline(t1).is_some(),
+        "shown: the loop runs"
+    );
+
+    show_gate(&mut phases, gate, false);
+    delta.reset();
+    phases.frame_sampled(false, t1, &mut delta);
+    runs.store(0, Ordering::Relaxed);
+    let t2 = t1 + Duration::from_millis(50);
+    assert!(!phases.wants_frame_at(t2), "hidden: no frame");
+    assert_eq!(phases.next_anim_deadline(t2), None, "hidden: no deadline");
+    delta.reset();
+    phases.frame_sampled(false, t2, &mut delta);
+    assert_eq!(runs.load(Ordering::Relaxed), 0, "hidden: no Props");
+
+    show_gate(&mut phases, gate, true);
+    let t3 = t2 + Duration::from_millis(100);
+    delta.reset();
+    phases.frame_sampled(false, t3, &mut delta);
+    assert!(
+        phases.wants_frame_at(t3) || phases.next_anim_deadline(t3).is_some(),
+        "shown again: the loop resumes"
+    );
+}
+
 #[test]
 fn idle_timeout_deadline_surfaced_for_slow_or_static_loop() {
     let mut phases = Phases::new(Config::default(), || {}, ());

@@ -113,6 +113,29 @@ impl Body for Port {
     }
 }
 
+/// A parent that measures its first child only while `show` is set: how
+/// KUI hides a child (its parent's run skips it, so it is unmeasured, its
+/// offset kept). Every child stays at its origin.
+struct Gate {
+    show: bool,
+}
+
+impl Body for Gate {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        if self.show
+            && let Some(child) = cx.first_child()
+        {
+            let _ = cx.measure(child, cx.constraints());
+        }
+        Size::new(200.0, 100.0)
+    }
+}
+
+/// A plain container: it measures and places its children (the defaults).
+struct Plain;
+
+impl Body for Plain {}
+
 /// A `WAKES` segment root, or, without `root`, a segment drawn in its
 /// parent's (its Paint climbs its base, then keeps it).
 fn waking_as(root: bool) -> MountSpec {
@@ -179,6 +202,40 @@ impl W {
         lease
             .mount(Some(root), At::End, spec, Port { y: 0.0, child_y })
             .expect("the port mounts")
+    }
+
+    /// A shown gate under the root.
+    fn gate(&mut self) -> NodeId {
+        let mut lease = self.phases.lease();
+        let root = lease.root();
+        lease
+            .mount(
+                Some(root),
+                At::End,
+                MountSpec::new(NodeKind::new(4)),
+                Gate { show: true },
+            )
+            .expect("the gate mounts")
+    }
+
+    /// A plain container under `parent`.
+    fn plain(&mut self, parent: NodeId) -> NodeId {
+        let mut lease = self.phases.lease();
+        lease
+            .mount(
+                Some(parent),
+                At::End,
+                MountSpec::new(NodeKind::new(5)),
+                Plain,
+            )
+            .expect("the container mounts")
+    }
+
+    /// Show or hide `gate`'s child.
+    fn show(&mut self, gate: NodeId, show: bool) {
+        let mut lease = self.phases.lease();
+        lease.body_mut::<Gate>(gate).expect("a gate").show = show;
+        lease.dirty(gate, LaneBits::from_bits(1 << MEASURE));
     }
 
     /// One frame sampling `at` after the start: whether it was shown.
@@ -511,6 +568,67 @@ fn a_wake_moved_out_of_view_waits_and_paints_when_moved_back() {
     w.frame(Duration::from_millis(1_600));
     assert_eq!(w.paints(node), 2, "moved back past its time: painted");
     assert_eq!(w.next(), None, "its Paint asked nothing");
+}
+
+/// A pending wake hidden by its parent's Measure (unmeasured: size 0, its
+/// kept origin still in view), directly or with its parent, is culled: no
+/// frame comes for it and no fire paints it, an every-frame waker's
+/// included (F-607). Measured again past its time, it paints in that
+/// frame, once.
+#[test]
+fn a_hidden_wake_asks_no_frame_and_paints_when_shown() {
+    for nested in [false, true] {
+        for ask in [Ask::At(Duration::from_secs(1)), Ask::NextFrame] {
+            let name = format!("{ask:?}, nested {nested}");
+            let mut w = W::new();
+            let gate = w.gate();
+            let parent = if nested { w.plain(gate) } else { gate };
+            let node = w.mount_under(Some(parent), ask);
+            w.frame(Duration::ZERO);
+            assert!(w.next().is_some(), "{name}: pending in view");
+            w.show(gate, false);
+            w.frame(100 * MS);
+            assert!(
+                w.phases.tree.entries[node.index() as usize]
+                    .committed
+                    .is_none(),
+                "{name}: unmeasured"
+            );
+            assert_eq!(w.next(), None, "{name}: hidden, culled");
+            let paints = w.paints(node);
+            for frame in 0..4_u64 {
+                w.frame(Duration::from_millis(1_000 + 100 * frame));
+            }
+            assert_eq!(w.paints(node), paints, "{name}: no Paint past its time");
+            assert_eq!(w.next(), None, "{name}: still culled");
+            w.set_ask(node, Ask::Nothing, false);
+            w.show(gate, true);
+            w.frame(Duration::from_secs(2));
+            assert_eq!(w.paints(node), paints + 1, "{name}: painted when shown");
+            assert_eq!(w.next(), None, "{name}: its Paint asked nothing");
+            w.frame(Duration::from_secs(2) + 8 * MS);
+            assert_eq!(w.paints(node), paints + 1, "{name}: once");
+        }
+    }
+}
+
+/// A wake first asked while its node is hidden (its Paint ran in the
+/// hiding frame) turns pending culled: it asks for no frame.
+#[test]
+fn a_wake_first_asked_while_hidden_is_culled() {
+    let mut w = W::new();
+    let gate = w.gate();
+    let node = w.mount_under(Some(gate), Ask::Nothing);
+    w.frame(Duration::ZERO);
+    let climbs = w.phases.wake_stats().climbs;
+    w.set_ask(node, Ask::NextFrame, false);
+    w.show(gate, false);
+    w.frame(8 * MS);
+    assert_eq!(w.paints(node), 2, "the hiding frame paints it");
+    assert_eq!(w.phases.wake_stats().climbs - climbs, 1, "tested once");
+    assert_eq!(w.next(), None, "pending, culled");
+    w.frame(16 * MS);
+    assert_eq!(w.paints(node), 2);
 }
 
 /// No entry pending, a scroll tests no view: the cull sync runs only for

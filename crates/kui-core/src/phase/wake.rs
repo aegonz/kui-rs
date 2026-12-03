@@ -11,9 +11,10 @@
 //! boundary of a sampled frame, when the earliest pending wake is due, one
 //! scan marks every due entry's Paint ([`Wakes::fire`]); the values stay
 //! (restate, not clear) and each marked Paint stores its next one. An
-//! entry whose node is out of view is culled (its wake asks for no frame)
-//! while it is pending; a node scrolled back paints in that frame when its
-//! wake is due.
+//! entry whose node is out of view (scrolled, moved or clipped out, or
+//! hidden: its parent's run did not measure it) is culled (its wake asks
+//! for no frame) while it is pending; a node back in view paints in that
+//! frame when its wake is due.
 //!
 //! Times are nanoseconds from the window's base instant
 //! ([`crate::time::PaintTime`]), signed (a test clock may sample before
