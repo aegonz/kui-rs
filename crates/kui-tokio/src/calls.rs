@@ -21,9 +21,9 @@
 //!   ([`Failure::Lost`], [`Failure::TimedOut`], [`Failure::Disconnected`])
 //!   or that learnt a second key ([`Row::is_kept`]): the app frees such a
 //!   row with [`Rows::forget`] once it has reconciled it. With no row to
-//!   take the start is refused ([`Refused::Full`]). Calls that must never wait for a
-//!   row (an order's cancel while its creates are held, say) take a table
-//!   of their own.
+//!   take the start is refused ([`Refused::Full`]). Calls that must never
+//!   wait for a row (an order's cancel while its creates are held, say)
+//!   take a table of their own.
 //! - **A second key.** A row can learn a second key after its start
 //!   ([`Rows::learn`]), and [`Rows::get`] finds it by either. An order's
 //!   press knows its idempotency key, its stream knows only the id the
@@ -674,7 +674,16 @@ pub struct Server<K, Req, T: Send, E: Send> {
     /// cancelled request's answer that was waiting for a full inbox (stale,
     /// for [`Ack::late`]), and the `Lost` of a start the server refused to
     /// run. Empty, and unallocated, unless a full inbox meets a cancel or
-    /// the table's rule breaks; it grows on the worker only.
+    /// the table's rule breaks; it grows on the worker only, and keeps its
+    /// largest capacity for the server's life.
+    ///
+    /// Not capped (a cap would drop a 201): it holds one entry for each
+    /// answer cancelled while the inbox refused it, so between two drains
+    /// of the ack inbox at most one a start and cancel the UI made, and
+    /// none while the inbox takes answers; the guard's `Lost`s come before
+    /// a close, so at most a queue's worth follow the first. A pending
+    /// row's answer waits behind every owed one, the inbox taking `rows`
+    /// acks a frame.
     owed: VecDeque<Owed<T, E>>,
 }
 
@@ -908,9 +917,10 @@ where
         }
     }
 
-    /// Push the answers: the one a full inbox refused first, then each
-    /// row's in turn. True when nothing is left to push; false while the
-    /// inbox is full (the next drain wakes this).
+    /// Push the answers: the one a full inbox refused first, then the owed
+    /// ones, oldest first, then each row's in turn. True when nothing is
+    /// left to push; false while the inbox is full (the next drain wakes
+    /// this).
     fn flush(&mut self, cx: &mut Context<'_>) -> bool {
         loop {
             match self.acks.retry() {
@@ -1001,11 +1011,12 @@ impl<K, Req, T: Send, E: Send> Drop for Server<K, Req, T, E> {
     /// Close the queue (a later start is refused `Closed`), push the
     /// answers in hand (an answer a full inbox refused first, then the owed
     /// ones, then each row's, until the inbox refuses one; those left
-    /// drop), take the commands never taken
-    /// (a cancel frees its row's slot; a start's body drops here, unrun, and
-    /// while the inbox takes answers it is answered `Closed` through its
-    /// row's free slot), then send the last ack, which fails every pending
-    /// row `Lost`: a start answered nothing here among them.
+    /// drop), take the commands never taken (a cancel frees its row's
+    /// slot, dropping an answer still held, which no push would reach; a
+    /// start's body drops here, unrun, and while the inbox takes answers it
+    /// is answered `Closed` through its row's free slot), then send the
+    /// last ack, which fails every pending row `Lost`: a start answered
+    /// nothing here among them.
     fn drop(&mut self) {
         self.commands.close();
         let mut taking = self.acks.retry().is_ok();
@@ -1022,9 +1033,12 @@ impl<K, Req, T: Send, E: Send> Drop for Server<K, Req, T, E> {
                 continue;
             };
             if command.body.is_none() {
-                // The call's future has dropped, or drops with the serve.
+                // The call's future has dropped, or drops with the serve. An
+                // answer still held here is one the inbox refused: nothing
+                // pushes after this loop, so it drops, never queued.
                 if slot.req == command.req {
-                    slot.free(at, &mut self.owed);
+                    slot.done = None;
+                    slot.req = ReqId::NONE;
                 }
                 continue;
             }
@@ -1180,6 +1194,15 @@ mod tests {
             Some(Err(Failure::Closed)),
             "the start behind it, unrun, answered Closed"
         );
+        // The flush pushes the owed `Lost` first, then the row's answer.
+        assert!(parts.server.flush(&mut cx), "all pushed");
+        assert_eq!(
+            seen(&mut parts.acks),
+            [
+                (0, 2, Some(Err(Failure::Lost)), false),
+                (1, 3, Some(Err(Failure::Closed)), false)
+            ]
+        );
     }
 
     #[test]
@@ -1209,5 +1232,73 @@ mod tests {
         } = parts;
         drop(server);
         assert_eq!(seen(&mut acks), [(0, 2, Some(Err(Failure::Closed)), true)]);
+    }
+
+    /// The drop pushes what is owed before a row's answer: a late answer
+    /// waiting in `owed`, then the `Closed` of a start it never took, the
+    /// last ack folded into it.
+    #[test]
+    fn the_drop_pushes_what_is_owed_first() {
+        let mut parts = busy(2);
+        parts.server.owed.push_back((0, ReqId::new(5), Ok(7)));
+        send(&mut parts, 1, 3, Some(30));
+        let Parts {
+            mut acks, server, ..
+        } = parts;
+        drop(server);
+        assert_eq!(
+            seen(&mut acks),
+            [
+                (0, 5, Some(Ok(7)), false),
+                (1, 3, Some(Err(Failure::Closed)), true)
+            ]
+        );
+    }
+
+    /// Which settled rows the table keeps from another key: those with a
+    /// second key, and those whose outcome is not known final. `Closed`,
+    /// `Full` and `Offline` were never sent; `App` is the handler's answer.
+    #[test]
+    fn a_row_is_kept_for_a_second_key_or_an_outcome_not_known_final() {
+        let req = ReqId::new(1);
+        let failed = |error| Remote::Failed {
+            req,
+            error,
+            last: None,
+        };
+        let cases: [(Remote<u32, ()>, bool); 9] = [
+            (Remote::Idle, false),
+            (Remote::Ready { req, value: 7 }, false),
+            (failed(Failure::Closed), false),
+            (failed(Failure::Full), false),
+            (failed(Failure::Offline), false),
+            (failed(Failure::App(())), false),
+            (failed(Failure::Lost), true),
+            (failed(Failure::TimedOut), true),
+            (failed(Failure::Disconnected), true),
+        ];
+        for (remote, kept) in cases {
+            for second in [None, Some(9_u32)] {
+                let row = Row {
+                    key: 1_u32,
+                    second,
+                    started: req,
+                    remote: remote.clone(),
+                };
+                assert_eq!(
+                    row.is_kept(),
+                    kept || second.is_some(),
+                    "{remote:?}, second {second:?}"
+                );
+                assert_eq!(row.takeable(), !row.is_kept(), "settled: {remote:?}");
+            }
+        }
+        let pending = Row {
+            key: 1_u32,
+            second: None,
+            started: req,
+            remote: Remote::<u32, ()>::Pending { req, last: None },
+        };
+        assert!(!pending.takeable(), "a pending row is never taken");
     }
 }
