@@ -1626,9 +1626,9 @@ impl PaintCx<'_> {
     }
 
     /// Keep the earliest ask, `ns` from the base, for this node's store
-    /// after its Paint: only a `WAKES` node's (its painter entry holds a
-    /// slot), and none from a recheck. One table read per ask; a Paint
-    /// that asks nothing pays nothing.
+    /// after its Paint: only a `WAKES` node's (it holds a wake entry), and
+    /// none from a recheck. One table read per ask; a Paint that asks
+    /// nothing pays nothing.
     fn ask(&mut self, ns: i64) {
         if self.recheck {
             return;

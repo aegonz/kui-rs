@@ -739,8 +739,8 @@ pub(crate) struct Tree {
     /// flag, `MotionMode` and pending Paint wakes, so non-animating frames
     /// and dispatches never dereference `Box<AnimTable>`.
     anim_state: u16,
-    /// The Paint wake table ([`wake`]); each entry's slot is in its node's
-    /// painter entry, and the frame's time in the painter's scratch.
+    /// The Paint wake table ([`wake`]), each `WAKES` node's slot in it;
+    /// the frame's time is in the painter's scratch.
     wakes: Box<wake::Wakes>,
     work: Work,
     /// Per-window closed-form animation, looping, and overlay-band state
@@ -1267,7 +1267,7 @@ impl Tree {
     /// Paint of a `WAKES` node, out of line. A wake turning pending tests
     /// the node's view once (its rect is final in Paint).
     #[inline(never)]
-    fn store_wake(&mut self, node: NodeId, slot: u16) {
+    fn store_wake(&mut self, node: NodeId, slot: u32) {
         let Self {
             table,
             rects,
@@ -1280,7 +1280,7 @@ impl Tree {
         } = self;
         let ask = std::mem::replace(&mut paint.scratch.ask, wake::NONE);
         wakes.stats.stores += 1;
-        debug_assert_eq!(wakes.nodes[usize::from(slot)], node);
+        debug_assert_eq!(wakes.nodes[slot as usize], node);
         let viewport = wakes.viewport;
         let turn = wakes.store(slot, ask, || {
             Phases::node_in_view(table, rects, child_offsets, viewport, node)
