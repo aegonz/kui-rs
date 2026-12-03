@@ -4,8 +4,10 @@
 //!
 //! One wake per node: each Paint restates it (the earliest ask of the
 //! node's latest Paint; a Paint that asks nothing clears it). A mounted
-//! `WAKES` node holds an entry, reserved at mount; its painter entry,
-//! read for the Paint anyway, holds the slot. At the Place→Paint
+//! `WAKES` node holds an entry, reserved at mount, and its Paint, kept
+//! apart from the plain nodes' ([`crate::paint::Painter::paint_kept`]),
+//! stores its ask there: a node without `WAKES` pays nothing at its Paint.
+//! At the Place→Paint
 //! boundary of a sampled frame, when the earliest pending wake is due, one
 //! scan marks every due entry's Paint ([`Wakes::fire`]); the values stay
 //! (restate, not clear) and each marked Paint stores its next one. An
@@ -26,8 +28,8 @@ use crate::node::NodeId;
 /// No wake.
 pub(crate) const NONE: i64 = crate::time::NO_WAKE;
 
-/// A node with no wake entry (its painter entry's slot).
-pub(crate) const NO_SLOT: u16 = crate::paint::NO_WAKE_SLOT;
+/// A node with no wake entry ([`Wakes::slot`]).
+pub(crate) const NO_SLOT: u16 = u16::MAX;
 
 /// Entries reserved at a window's creation: its first `WAKES` mounts
 /// allocate nothing (a mount past them grows the lists).
@@ -55,6 +57,10 @@ pub struct WakeStats {
 /// `Tree`).
 #[derive(Debug)]
 pub(crate) struct Wakes {
+    /// Each node's entry, by node index, or [`NO_SLOT`]: read only for a
+    /// `WAKES` node's Paint and unmount. Reserved for the window's nodes;
+    /// it grows only at a `WAKES` mount past its length.
+    slot_of: Vec<u16>,
     /// Each entry's node.
     pub(crate) nodes: Vec<NodeId>,
     /// Each entry's wake, or [`NONE`].
@@ -82,8 +88,10 @@ pub(crate) struct Wakes {
 }
 
 impl Wakes {
-    pub(crate) fn new() -> Self {
+    /// An empty table for a window of `nodes` nodes.
+    pub(crate) fn new(nodes: usize) -> Self {
         Self {
+            slot_of: Vec::with_capacity(nodes),
             nodes: Vec::with_capacity(RESERVED),
             at: Vec::with_capacity(RESERVED),
             culled: Vec::with_capacity(RESERVED),
@@ -138,39 +146,56 @@ impl Wakes {
         self.stats.scans += 1;
     }
 
-    /// A new entry for `node`: its slot, or none when the table is full (a
+    /// `node`'s entry, or [`NO_SLOT`].
+    #[inline]
+    pub(crate) fn slot(&self, node: NodeId) -> u16 {
+        self.slot_of
+            .get(node.index() as usize)
+            .copied()
+            .unwrap_or(NO_SLOT)
+    }
+
+    /// A new entry for mounted `node`, or none when the table is full (a
     /// debug build stops).
-    pub(crate) fn add(&mut self, node: NodeId) -> u16 {
-        let Ok(slot) = u16::try_from(self.nodes.len()) else {
-            debug_assert!(false, "over {NO_SLOT} WAKES nodes in one window");
-            return NO_SLOT;
+    pub(crate) fn add(&mut self, node: NodeId) {
+        let slot = match u16::try_from(self.nodes.len()) {
+            Ok(slot) if slot != NO_SLOT => slot,
+            _ => {
+                debug_assert!(false, "over {NO_SLOT} WAKES nodes in one window");
+                return;
+            }
         };
-        if slot == NO_SLOT {
-            debug_assert!(false, "over {NO_SLOT} WAKES nodes in one window");
-            return NO_SLOT;
+        let index = node.index() as usize;
+        if self.slot_of.len() <= index {
+            self.slot_of.resize(index + 1, NO_SLOT);
         }
+        self.slot_of[index] = slot;
         self.nodes.push(node);
         self.at.push(NONE);
         self.culled.push(false);
-        slot
     }
 
-    /// Remove `slot`'s entry (its node unmounted): the last entry moves
-    /// into it, and its node is returned for `slot_of`. Returns whether the
-    /// entry had a wake.
-    pub(crate) fn remove(&mut self, slot: u16) -> (Option<NodeId>, bool) {
+    /// Remove unmounted `node`'s entry, if it holds one: the last entry
+    /// moves into its slot.
+    pub(crate) fn remove(&mut self, node: NodeId) {
+        let slot = self.slot(node);
+        if slot == NO_SLOT {
+            return;
+        }
+        self.slot_of[node.index() as usize] = NO_SLOT;
         let index = usize::from(slot);
         let at = self.at.swap_remove(index);
         let culled = self.culled.swap_remove(index);
         self.nodes.swap_remove(index);
-        let pending = at != NONE;
-        if pending {
+        if let Some(&moved) = self.nodes.get(index) {
+            self.slot_of[moved.index() as usize] = slot;
+        }
+        if at != NONE {
             self.pending -= 1;
             if !culled && at == self.earliest {
                 self.stale = true;
             }
         }
-        (self.nodes.get(index).copied(), pending)
     }
 
     /// Store `slot`'s wake `ask` (its node's Paint returned it; [`NONE`]
@@ -291,11 +316,19 @@ mod tests {
         NodeId::for_test(index)
     }
 
+    /// A table with `count` entries, for nodes 1 to `count`.
+    fn table(count: u32) -> Wakes {
+        let mut wakes = Wakes::new(8);
+        for k in 1..=count {
+            wakes.add(node(k));
+        }
+        wakes
+    }
+
     #[test]
     fn stores_keep_the_earliest_exact() {
-        let mut wakes = Wakes::new();
-        let a = wakes.add(node(1));
-        let b = wakes.add(node(2));
+        let mut wakes = table(2);
+        let (a, b) = (wakes.slot(node(1)), wakes.slot(node(2)));
         assert_eq!(wakes.store(a, 50, || true), 1);
         assert_eq!(wakes.store(b, 30, || true), 1);
         assert_eq!((wakes.earliest(), wakes.pending), (30, 2));
@@ -314,10 +347,9 @@ mod tests {
 
     #[test]
     fn fire_marks_the_due_and_keeps_the_rest() {
-        let mut wakes = Wakes::new();
+        let mut wakes = table(3);
         for k in 0..3 {
-            let slot = wakes.add(node(k + 1));
-            wakes.store(slot, i64::from(k) * 10, || true);
+            wakes.store(k, i64::from(k) * 10, || true);
         }
         assert!(wakes.due(10));
         let mut marked = Vec::new();
@@ -329,11 +361,13 @@ mod tests {
 
     #[test]
     fn remove_moves_the_last_entry_in() {
-        let mut wakes = Wakes::new();
-        let a = wakes.add(node(1));
-        let _ = wakes.add(node(2));
-        wakes.store(a, 5, || true);
-        assert_eq!(wakes.remove(a), (Some(node(2)), true));
+        let mut wakes = table(2);
+        wakes.store(wakes.slot(node(1)), 5, || true);
+        wakes.remove(node(1));
+        assert_eq!((wakes.slot(node(1)), wakes.slot(node(2))), (NO_SLOT, 0));
         assert_eq!((wakes.pending, wakes.earliest()), (0, NONE));
+        // A node that holds no entry: nothing moves.
+        wakes.remove(node(5));
+        assert_eq!(wakes.nodes, [node(2)]);
     }
 }
