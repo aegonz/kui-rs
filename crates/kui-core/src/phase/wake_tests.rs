@@ -1,0 +1,421 @@
+//! Paint wakes on the phases (MT-D4 §5.1): one wake per node, the
+//! earliest ask of its latest Paint, stored on the kept path and the
+//! climbed one; the earliest kept exact through raises, clears and
+//! unmounts; a recheck's asks dropped; pending entries out of view culled
+//! and taken back in the frame that scrolls them in.
+
+use std::time::{Duration, Instant};
+
+use kui_records::{DeltaCapacity, RowKind, RowLocal};
+
+use super::*;
+use crate::time::FrameInstant;
+
+const DELTA: DeltaCapacity = DeltaCapacity {
+    arena_bytes: 64 << 10,
+    segments: 64,
+    runs: 128,
+    edits: 512,
+    ids: 512,
+};
+
+const MS: Duration = Duration::from_millis(1);
+
+/// What a waker asks in each Paint, as offsets from the test's start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ask {
+    Nothing,
+    NextFrame,
+    At(Duration),
+    /// Two asks in one Paint, in this order.
+    Two(Duration, Duration),
+    /// The next whole second after the sample (a seconds clock).
+    NextSecond,
+}
+
+/// A node that draws the whole seconds of its sample time and asks
+/// `ask`, counting its Paints.
+struct Waker {
+    start: Instant,
+    ask: Ask,
+    paints: u32,
+}
+
+impl Waker {
+    const fn new(start: Instant, ask: Ask) -> Self {
+        Self {
+            start,
+            ask,
+            paints: 0,
+        }
+    }
+}
+
+impl Body for Waker {
+    fn paint(&mut self, _rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+        self.paints += 1;
+        let start = FrameInstant::from_input(self.start);
+        let seconds = (cx.sample_time() - start).as_secs();
+        let at = |offset| FrameInstant::from_input(self.start + offset);
+        match self.ask {
+            Ask::Nothing => {}
+            Ask::NextFrame => cx.repaint_next_frame(),
+            Ask::At(offset) => cx.repaint_at(at(offset)),
+            Ask::Two(first, second) => {
+                cx.repaint_at(at(first));
+                cx.repaint_at(at(second));
+            }
+            Ask::NextSecond => cx.repaint_at(at(Duration::from_secs(seconds + 1))),
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let width = 1.0 + seconds as f32;
+        cx.fill_rect([0.0, 0.0, width, 4.0], kui_records::Paint::slot(1));
+    }
+}
+
+/// A 200 × 100 port at the top left whose Props scrolls its child by
+/// `y` and which places its child at `child_y`.
+struct Port {
+    y: f32,
+    child_y: f32,
+}
+
+impl Body for Port {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        if let Some(child) = cx.first_child() {
+            let _ = cx.measure(child, cx.constraints());
+        }
+        Size::new(200.0, 100.0)
+    }
+
+    fn place(&mut self, _rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
+        if let Some(child) = cx.first_child() {
+            cx.place(child, 10.0, self.child_y);
+        }
+    }
+
+    fn props(&mut self, _rd: &Rd<'_, lane::Props>, cx: &mut PropsCx<'_>) {
+        cx.set_child_offset(0.0, -self.y);
+        if let Some(row0) = cx.row(0) {
+            let mut row = RowLocal::new(None, RowKind::Scroll).with_translation(0.0, -self.y);
+            row.params = [0.0, 0.0, 200.0, 100.0];
+            cx.delta().write_row(row0, row);
+        }
+    }
+}
+
+/// A `WAKES` segment root.
+fn waking() -> MountSpec {
+    MountSpec {
+        flags: NodeFlags::WAKES,
+        ..MountSpec::new(NodeKind::new(1)).segment(SegmentSpec {
+            overlay: false,
+            root: true,
+        })
+    }
+}
+
+/// A window of phases on a test clock started at `start`.
+struct W {
+    phases: Phases,
+    delta: FrameDelta,
+    start: Instant,
+}
+
+impl W {
+    fn new() -> Self {
+        let mut phases = Phases::new(Config::default(), || {}, ());
+        phases.set_viewport(320, 240, 1.0);
+        Self {
+            phases,
+            delta: FrameDelta::with_capacity(DELTA),
+            start: Instant::now(),
+        }
+    }
+
+    fn mount_under(&mut self, parent: Option<NodeId>, ask: Ask) -> NodeId {
+        let mut lease = self.phases.lease();
+        let parent = parent.unwrap_or_else(|| lease.root());
+        lease
+            .mount(Some(parent), At::End, waking(), Waker::new(self.start, ask))
+            .expect("the waker mounts")
+    }
+
+    fn mount(&mut self, ask: Ask) -> NodeId {
+        self.mount_under(None, ask)
+    }
+
+    /// A port under the root with its child placed at `child_y`.
+    fn port(&mut self, child_y: f32) -> NodeId {
+        let spec = MountSpec {
+            rows: 1,
+            ..MountSpec::new(NodeKind::new(2))
+                .segment(SegmentSpec {
+                    overlay: false,
+                    root: true,
+                })
+                .child_row(0)
+        };
+        let mut lease = self.phases.lease();
+        let root = lease.root();
+        lease
+            .mount(Some(root), At::End, spec, Port { y: 0.0, child_y })
+            .expect("the port mounts")
+    }
+
+    /// One frame sampling `at` after the start: whether it was shown.
+    fn frame(&mut self, at: Duration) -> bool {
+        self.delta.reset();
+        self.phases
+            .frame_sampled(false, self.start + at, &mut self.delta)
+            .shown
+    }
+
+    /// The next Paint wake, after the start.
+    fn next(&self) -> Option<Duration> {
+        self.phases
+            .next_paint_wake()
+            .map(|at| at.saturating_duration_since(self.start))
+    }
+
+    fn paints(&self, node: NodeId) -> u32 {
+        self.phases.body::<Waker>(node).expect("a waker").paints
+    }
+
+    fn set_ask(&mut self, node: NodeId, ask: Ask, repaint: bool) {
+        let mut lease = self.phases.lease();
+        lease.body_mut::<Waker>(node).expect("a waker").ask = ask;
+        if repaint {
+            lease.dirty(node, LaneBits::from_bits(1 << PAINT));
+        }
+    }
+
+    fn scroll(&mut self, port: NodeId, y: f32) {
+        let mut lease = self.phases.lease();
+        lease.body_mut::<Port>(port).expect("a port").y = y;
+        lease.dirty(port, LaneBits::from_bits(1 << PROPS));
+    }
+}
+
+/// The earliest ask of a Paint, in either order, is its wake: the frame
+/// that samples it paints the node, none before.
+#[test]
+fn a_paints_earliest_ask_is_its_wake() {
+    for ask in [Ask::Two(10 * MS, 20 * MS), Ask::Two(20 * MS, 10 * MS)] {
+        let mut w = W::new();
+        let node = w.mount(ask);
+        w.frame(Duration::ZERO);
+        assert_eq!(w.next(), Some(10 * MS), "{ask:?}");
+        w.frame(9 * MS);
+        assert_eq!(w.paints(node), 1, "{ask:?}: not due at 9 ms");
+        w.set_ask(node, Ask::Nothing, false);
+        w.frame(10 * MS);
+        assert_eq!(w.paints(node), 2, "{ask:?}: due at 10 ms");
+        assert_eq!(w.next(), None, "{ask:?}: its Paint asked nothing");
+        w.frame(20 * MS);
+        assert_eq!(w.paints(node), 2, "{ask:?}: the later ask is gone");
+    }
+}
+
+/// One wake per node: a later Paint's ask replaces the wake, raised or
+/// lowered; a Paint with no ask clears it; a node that is not the minimum
+/// lowers its wake below it and fires at its new time.
+#[test]
+fn a_later_paint_replaces_or_clears_the_wake() {
+    let mut w = W::new();
+    let node = w.mount(Ask::At(Duration::from_secs(5)));
+    let other = w.mount(Ask::At(Duration::from_secs(7)));
+    w.frame(Duration::ZERO);
+    assert_eq!(w.next(), Some(Duration::from_secs(5)));
+    // Raised from 5 s to 10 s: the minimum is owed, and exact after the
+    // frame.
+    w.set_ask(node, Ask::At(Duration::from_secs(10)), true);
+    w.frame(MS);
+    assert_eq!(w.next(), Some(Duration::from_secs(7)), "the other's now");
+    w.frame(Duration::from_secs(5));
+    assert_eq!((w.paints(node), w.paints(other)), (2, 1), "none at 5 s");
+    // The other, not the minimum, lowers its wake below the node's.
+    w.set_ask(other, Ask::At(Duration::from_secs(6)), true);
+    w.frame(Duration::from_secs(5) + MS);
+    assert_eq!(w.next(), Some(Duration::from_secs(6)));
+    w.set_ask(other, Ask::Nothing, false);
+    w.frame(Duration::from_secs(6));
+    assert_eq!(w.paints(other), 3, "fired at its new time");
+    assert_eq!(w.next(), Some(Duration::from_secs(10)));
+    // A Paint that asks nothing clears the wake: no wake at 10 s.
+    w.set_ask(node, Ask::Nothing, true);
+    w.frame(Duration::from_secs(6) + MS);
+    assert_eq!(w.next(), None);
+    let paints = w.paints(node);
+    w.frame(Duration::from_secs(10));
+    assert_eq!(w.paints(node), paints, "cleared: nothing at 10 s");
+}
+
+/// A stored raise of the earliest leaves it owed outside a frame too: the
+/// window reads the exact one before the next frame.
+#[test]
+fn the_earliest_is_exact_between_frames() {
+    let mut w = W::new();
+    let a = w.mount(Ask::At(Duration::from_secs(1)));
+    w.mount(Ask::At(Duration::from_secs(2)));
+    w.frame(Duration::ZERO);
+    w.phases.lease().unmount(a).expect("unmounts");
+    assert_eq!(w.next(), Some(Duration::from_secs(2)), "owed, read exact");
+}
+
+/// Unmount takes the node's wake with it; the entry swapped into its slot
+/// keeps its own time.
+#[test]
+fn unmount_removes_the_wake_and_the_swapped_entry_keeps_its_time() {
+    let mut w = W::new();
+    let a = w.mount(Ask::At(Duration::from_secs(1)));
+    let b = w.mount(Ask::At(Duration::from_secs(2)));
+    let c = w.mount(Ask::At(Duration::from_secs(3)));
+    w.frame(Duration::ZERO);
+    w.phases.lease().unmount(a).expect("unmounts");
+    w.frame(MS);
+    assert_eq!(w.next(), Some(Duration::from_secs(2)));
+    w.set_ask(b, Ask::Nothing, false);
+    w.frame(Duration::from_secs(2));
+    assert_eq!((w.paints(b), w.paints(c)), (2, 1));
+    // `c` moved into `a`'s slot: its time is its own.
+    assert_eq!(w.next(), Some(Duration::from_secs(3)));
+    w.phases.lease().unmount(b).expect("unmounts");
+    w.frame(Duration::from_secs(2) + MS);
+    w.set_ask(c, Ask::Nothing, false);
+    w.frame(Duration::from_secs(3));
+    assert_eq!(w.paints(c), 2, "fires at its own time");
+    w.phases.lease().unmount(c).expect("unmounts");
+    w.frame(Duration::from_secs(3) + MS);
+    assert_eq!(w.next(), None);
+    assert_eq!(w.phases.tree.wakes.pending, 0);
+    assert!(w.phases.tree.wakes.nodes.is_empty());
+}
+
+/// Each Paint stores once, through one lookup, on the kept path as on the
+/// climbed one; a node with no entry and no ask stores nothing.
+#[test]
+fn stores_run_on_the_kept_path_with_one_lookup_each() {
+    let mut w = W::new();
+    let node = w.mount(Ask::NextFrame);
+    let plain = {
+        let mut lease = w.phases.lease();
+        let root = lease.root();
+        let spec = MountSpec::new(NodeKind::new(3)).segment(SegmentSpec {
+            overlay: false,
+            root: true,
+        });
+        lease
+            .mount(Some(root), At::End, spec, Waker::new(w.start, Ask::Nothing))
+            .expect("mounts")
+    };
+    w.frame(Duration::ZERO);
+    let (stats, kept) = (w.phases.wake_stats(), w.phases.paint_stats().kept);
+    for frame in 1..=10 {
+        w.frame(frame * 8 * MS);
+    }
+    let after = w.phases.wake_stats();
+    assert_eq!(w.paints(node), 11);
+    assert_eq!(w.paints(plain), 1, "the plain node is not woken");
+    assert_eq!(after.stores - stats.stores, 10, "one store a Paint");
+    assert_eq!(after.lookup_steps - stats.lookup_steps, 10);
+    assert_eq!(after.fired - stats.fired, 10);
+    assert_eq!(after.climbs, 1, "only the first turned it pending");
+    assert_eq!(
+        w.phases.paint_stats().kept - kept,
+        10,
+        "every Paint on the kept path"
+    );
+    assert_eq!(w.phases.every_frame_wakers(), [node]);
+}
+
+/// A recheck's ask changes nothing; `recheck_paint_at` gives Paint its
+/// sample. A seconds clock is not reported before its wake; one that asks
+/// too late is.
+#[test]
+fn a_recheck_asks_nothing_and_reads_its_sample() {
+    let mut w = W::new();
+    let clock = w.mount(Ask::NextSecond);
+    w.frame(200 * MS);
+    assert_eq!(w.next(), Some(Duration::from_secs(1)));
+    let stats = w.phases.wake_stats();
+    let start = w.start;
+    let at = move |offset: Duration| FrameInstant::from_input(start + offset);
+    assert!(w.phases.recheck_paint_at(at(999 * MS)).is_empty());
+    assert_eq!(
+        w.phases.recheck_paint_at(at(Duration::from_millis(1_200))),
+        [clock],
+        "its records differ past its wake"
+    );
+    assert_eq!(w.phases.wake_stats(), stats, "a recheck stores nothing");
+    assert_eq!(w.next(), Some(Duration::from_secs(1)));
+    // Asked too late: the next second's records differ before its wake.
+    w.set_ask(clock, Ask::At(Duration::from_secs(2)), true);
+    w.frame(300 * MS);
+    assert_eq!(
+        w.phases.recheck_paint_at(at(Duration::from_millis(1_200))),
+        [clock]
+    );
+}
+
+/// Out of view, a pending wake asks for no frame and no fire marks it; a
+/// write paints it once and its restated wake stays culled; scrolled back
+/// after its time, it paints in that frame.
+#[test]
+fn a_wake_out_of_view_waits_and_paints_when_scrolled_back() {
+    let mut w = W::new();
+    let port = w.port(20.0);
+    let node = w.mount_under(Some(port), Ask::At(Duration::from_secs(1)));
+    w.frame(Duration::ZERO);
+    assert_eq!(w.next(), Some(Duration::from_secs(1)));
+    w.scroll(port, 200.0);
+    w.frame(100 * MS);
+    assert_eq!(w.next(), None, "culled");
+    w.frame(Duration::from_millis(1_500));
+    assert_eq!(w.paints(node), 1, "a frame past its time does not fire it");
+    // A write paints it once; its restated wake stays culled.
+    let climbs = w.phases.wake_stats().climbs;
+    w.set_ask(node, Ask::At(Duration::from_secs(1)), true);
+    w.frame(Duration::from_millis(1_600));
+    assert_eq!(w.paints(node), 2);
+    assert_eq!(w.next(), None);
+    assert_eq!(w.phases.wake_stats().climbs, climbs, "a restate climbs not");
+    // Back in view after its time: painted in the frame that scrolls it.
+    w.set_ask(node, Ask::Nothing, false);
+    w.scroll(port, 0.0);
+    w.frame(Duration::from_secs(2));
+    assert_eq!(w.paints(node), 3, "painted in the scrolling frame");
+    assert_eq!(w.next(), None);
+}
+
+/// No entry pending, a scroll tests no view: the cull sync runs only for
+/// pending entries.
+#[test]
+fn a_scroll_with_nothing_pending_climbs_nothing() {
+    let mut w = W::new();
+    let port = w.port(20.0);
+    w.mount_under(Some(port), Ask::Nothing);
+    w.frame(Duration::ZERO);
+    for frame in 1..=8u16 {
+        w.scroll(port, 10.0 * f32::from(frame));
+        w.frame(u32::from(frame) * 8 * MS);
+    }
+    assert_eq!(w.phases.wake_stats().climbs, 0);
+}
+
+/// An unsampled frame's time stands still at the window's base: nothing
+/// fires there, and a sampled frame then takes the wake.
+#[test]
+fn an_unsampled_frame_fires_nothing() {
+    let mut w = W::new();
+    let node = w.mount(Ask::At(Duration::ZERO));
+    w.delta.reset();
+    w.phases.frame(false, &mut w.delta);
+    let fired = w.phases.wake_stats().fired;
+    w.delta.reset();
+    w.phases.frame(false, &mut w.delta);
+    assert_eq!((w.paints(node), w.phases.wake_stats().fired), (1, fired));
+    w.set_ask(node, Ask::Nothing, false);
+    w.frame(MS);
+    assert_eq!(w.paints(node), 2);
+}

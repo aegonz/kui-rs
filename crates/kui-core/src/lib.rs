@@ -50,6 +50,7 @@ pub mod paint;
 pub mod phase;
 pub mod remote;
 pub mod slots;
+pub mod time;
 pub mod visits;
 
 #[cfg(not(all(test, loom)))]

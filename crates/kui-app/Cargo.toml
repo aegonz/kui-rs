@@ -75,6 +75,9 @@ kui-render = { workspace = true, features = ["testing"] }
 kui-theme-rubber.workspace = true
 kui-widgets.workspace = true
 image.workspace = true
+# The idle window's wake row (`benches/wake_alloc.rs`).
+criterion.workspace = true
+kui-perf-schema.workspace = true
 
 # The covered-window proof minimizes and restores its own window through
 # AppKit on the main thread, and the cursor wake's allocation test turns
@@ -86,6 +89,12 @@ objc2-06.workspace = true
 objc2-app-kit-03.workspace = true
 objc2-core-foundation-03.workspace = true
 objc2-foundation-03.workspace = true
+
+# The idle window's wake row for `cargo perfcheck`
+# (`app/next_wake_paint_pending`).
+[[bench]]
+name = "wake_alloc"
+harness = false
 
 # A self-driving window proof: it reads the window's counts.
 [[example]]

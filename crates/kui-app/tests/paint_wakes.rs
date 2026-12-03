@@ -1,0 +1,657 @@
+//! Paint wakes in a window (MT-D4 §5.1): a node's Paint asks to paint
+//! again at a frame time, and the window builds the first frame sampling
+//! at or after it, and none for it before; one asking every frame gets
+//! every refresh on the paced displays with one Paint and no layout; no
+//! frame comes for a wake while the window is covered, the device is lost
+//! or the node is out of view, and none of the motion settings stops one.
+
+use std::time::Duration;
+
+use kui_app::Viewport;
+use kui_app::testing::{Env, Harness, Step};
+use kui_core::anim::{Activity, Curve, MotionMode, Track};
+use kui_core::node::{LaneBits, MountSpec, NodeFlags, NodeId, NodeKind, SegmentSpec};
+use kui_core::phase::{
+    BUILD, Body, Config, MEASURE, MeasureCx, PAINT, PLACE, PROPS, PaintCx, PlaceCx, PropsCx, Rd,
+    lane,
+};
+use kui_core::slots::At;
+use kui_core::time::FrameInstant;
+use kui_frame::RefreshKind;
+use kui_host::event::WindowEvent;
+use kui_records::{RowKind, RowLocal};
+use kui_types::Size;
+
+const MS: Duration = Duration::from_millis(1);
+const S: Duration = Duration::from_secs(1);
+/// Each paced frame's GPU time.
+const GPU: Duration = Duration::from_millis(1);
+const HZ_120: Duration = Duration::from_nanos(8_333_333);
+const HZ_165: Duration = Duration::from_nanos(6_057_669);
+const HZ_75: Duration = Duration::from_nanos(13_333_333);
+
+/// What a waker asks in each Paint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ask {
+    Nothing,
+    NextFrame,
+    /// `at`, past or not.
+    At(FrameInstant),
+    /// `at`, until a frame samples it; then nothing.
+    Once(FrameInstant),
+    /// `by` after the sample of the next Paint, then as [`Ask::Once`].
+    After(Duration),
+}
+
+/// A node that asks `ask` and draws its sample time (each frame's records
+/// differ), keeping each Paint's sample.
+struct Waker {
+    ask: Ask,
+    samples: Vec<FrameInstant>,
+}
+
+impl Waker {
+    const fn new(ask: Ask) -> Self {
+        Self {
+            ask,
+            samples: Vec::new(),
+        }
+    }
+}
+
+impl Body for Waker {
+    fn paint(&mut self, _rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+        let sample = cx.sample_time();
+        let first = *self.samples.first().unwrap_or(&sample);
+        self.samples.push(sample);
+        match self.ask {
+            Ask::Nothing => {}
+            Ask::NextFrame => cx.repaint_next_frame(),
+            Ask::At(at) => cx.repaint_at(at),
+            Ask::After(by) => {
+                self.ask = Ask::Once(sample + by);
+                cx.repaint_at(sample + by);
+            }
+            Ask::Once(at) if at > sample => cx.repaint_at(at),
+            Ask::Once(_) => self.ask = Ask::Nothing,
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let width = 1.0 + ((sample - first).as_micros() % 100_000) as f32 / 1_000.0;
+        cx.fill_rect([0.0, 0.0, width, 4.0], kui_records::Paint::slot(1));
+    }
+}
+
+/// A 200 × 100 port at the top left that scrolls its child by `y`; the
+/// child sits 20 points down.
+struct Port {
+    y: f32,
+}
+
+impl Body for Port {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        if let Some(child) = cx.first_child() {
+            let _ = cx.measure(child, cx.constraints());
+        }
+        Size::new(200.0, 100.0)
+    }
+
+    fn place(&mut self, _rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
+        if let Some(child) = cx.first_child() {
+            cx.place(child, 10.0, 20.0);
+        }
+    }
+
+    fn props(&mut self, _rd: &Rd<'_, lane::Props>, cx: &mut PropsCx<'_>) {
+        cx.set_child_offset(0.0, -self.y);
+        if let Some(row0) = cx.row(0) {
+            let mut row = RowLocal::new(None, RowKind::Scroll).with_translation(0.0, -self.y);
+            row.params = [0.0, 0.0, 200.0, 100.0];
+            cx.delta().write_row(row0, row);
+        }
+    }
+}
+
+struct Root;
+
+impl Body for Root {}
+
+/// The control for a covered window: a node whose ease on channel 0 moves
+/// its row every frame, the frame path wakes did not change.
+struct Eased;
+
+impl Body for Eased {
+    fn props(&mut self, _rd: &Rd<'_, lane::Props>, cx: &mut PropsCx<'_>) {
+        if let (Some(value), Some(row)) = (cx.anim_value(0), cx.row(0)) {
+            let local = RowLocal::new(None, RowKind::Affine).with_translation(value * 100.0, 0.0);
+            cx.delta().write_row(row, local);
+        }
+    }
+}
+
+fn waking() -> MountSpec {
+    MountSpec {
+        flags: NodeFlags::WAKES,
+        ..MountSpec::new(NodeKind::new(1)).segment(SegmentSpec {
+            overlay: false,
+            root: true,
+        })
+    }
+}
+
+/// A window of `env` holding a waker for each of `asks` under its root.
+fn wakers(env: Env, asks: &[Ask]) -> (Harness, Vec<NodeId>) {
+    let mut nodes = Vec::new();
+    let harness = Harness::with_root(env, Config::default(), |cx| {
+        let root = cx.root();
+        for &ask in asks {
+            let node = cx
+                .mount(Some(root), At::End, waking(), Waker::new(ask))
+                .expect("the waker mounts");
+            nodes.push(node);
+        }
+        Root
+    });
+    (harness, nodes)
+}
+
+fn samples(harness: &Harness, node: NodeId) -> &[FrameInstant] {
+    &harness.body::<Waker>(node).expect("a waker").samples
+}
+
+fn paints(harness: &Harness, node: NodeId) -> usize {
+    samples(harness, node).len()
+}
+
+/// Set `node`'s ask; with `repaint`, mark its Paint (a write it reads).
+fn set_ask(harness: &mut Harness, node: NodeId, ask: Ask, repaint: bool) {
+    if repaint {
+        harness.edit_body::<Waker, _>(node, LaneBits::from_bits(1 << PAINT), |waker| {
+            waker.ask = ask;
+        });
+    } else {
+        harness.edit(|lease| lease.body_mut::<Waker>(node).expect("a waker").ask = ask);
+    }
+}
+
+/// The frame sampled last.
+fn sampled(harness: &Harness) -> FrameInstant {
+    FrameInstant::from_input(harness.core().planned_target())
+}
+
+/// A wake 0.1 ms before one frame's sample and one 0.1 ms after
+/// another's: one build each, the first frame sampling at or after it.
+#[test]
+fn a_wake_builds_the_first_frame_sampling_at_or_after_it() {
+    for (name, offset, frames) in [("before", -1, 10), ("after", 1, 11)] {
+        let (mut harness, nodes) = wakers(Env::PANEL, &[Ask::Nothing]);
+        let node = nodes[0];
+        // The Paint that asks samples on the window's grid: the wake is
+        // 0.1 ms off its tenth refresh.
+        let tenth = 10 * HZ_120;
+        let by = if offset < 0 {
+            tenth - MS / 10
+        } else {
+            tenth + MS / 10
+        };
+        set_ask(&mut harness, node, Ask::After(by), true);
+        let asked = harness.step();
+        assert_eq!(asked.builds, 1, "{name}: the asking frame");
+        let from = sampled(&harness);
+        let run = harness.steps(20);
+        assert_eq!(run.builds, 1, "{name}: one build for the wake: {run:?}");
+        let fired = *samples(&harness, node).last().expect("a Paint");
+        assert_eq!(fired - from, frames * HZ_120, "{name}: on the grid");
+        assert!(fired >= from + by, "{name}: at or after its wake");
+        assert!(fired - (from + by) < HZ_120, "{name}: the first such frame");
+    }
+}
+
+/// The display drops from 120 to 75 Hz while the window is parked on a
+/// wake a second out: the wake fires once, on the first frame at or after
+/// it.
+#[test]
+fn a_wake_across_a_refresh_change_fires_once_at_or_after_it() {
+    let (mut harness, nodes) = wakers(Env::PANEL, &[Ask::Nothing]);
+    let node = nodes[0];
+    set_ask(&mut harness, node, Ask::After(S), true);
+    harness.step();
+    let at = sampled(&harness) + S;
+    harness.steps(12);
+    harness.send(WindowEvent::FrameIntervalChanged { interval: HZ_75 });
+    let before = paints(&harness, node);
+    let run = harness.steps(140);
+    assert_eq!(paints(&harness, node), before + 1, "fired once: {run:?}");
+    let fired = *samples(&harness, node).last().expect("a Paint");
+    assert!(fired >= at, "at or after its wake");
+    assert!(fired - at < HZ_75, "the first 75 Hz frame after it");
+    assert!(
+        run.builds <= 2,
+        "the wake's frame, and a clean one at most: {run:?}"
+    );
+}
+
+/// Refreshes a paced window takes to settle: its pacer skips a refresh
+/// or two as it learns the display, for any every-frame source (an ease's
+/// too, measured identical).
+const PACER_SETTLES: u32 = 64;
+
+/// A change a motion test makes to a window.
+type Change = fn(&mut Harness);
+
+/// A node asking every frame on `env`'s paced display: the counts of
+/// `refreshes` refreshes once the pacer settles, with `setup` run before
+/// it asks and `mid` halfway through. Then its Paint asks nothing and the
+/// window goes idle.
+fn every_frame(env: Env, refreshes: u32, setup: Change, mid: Change) -> Step {
+    let (mut harness, nodes) = wakers(env, &[Ask::Nothing]);
+    let node = nodes[0];
+    setup(&mut harness);
+    set_ask(&mut harness, node, Ask::NextFrame, true);
+    harness.steps(PACER_SETTLES);
+    let climbs = harness.core().phases().wake_stats().climbs;
+    let mut run = Step::default();
+    let mut missed = Vec::new();
+    for refresh in 0..refreshes {
+        if refresh == refreshes / 2 {
+            mid(&mut harness);
+        }
+        let step = harness.step();
+        if step.frames != 1 || step.builds != 1 {
+            missed.push((refresh, step.builds, step.frames));
+        }
+        run.add(step);
+    }
+    assert!(
+        missed.is_empty(),
+        "refreshes with other than one build and one present: {missed:?}"
+    );
+    assert_eq!(
+        harness.core().phases().wake_stats().climbs,
+        climbs,
+        "no view test after the first: {run:?}"
+    );
+    assert_eq!(harness.core().phases().every_frame_wakers(), [node]);
+    // Its Paint asks nothing: the window goes idle.
+    set_ask(&mut harness, node, Ask::Nothing, true);
+    harness.assert_idle(16);
+    run
+}
+
+/// The counts a run of `refreshes` every-frame refreshes must show: every
+/// refresh presents, each build one Paint and no layout. Returns the
+/// builds past the presents (k).
+fn assert_every_refresh(name: &str, run: &Step, refreshes: u32) -> u64 {
+    let n = u64::from(refreshes);
+    assert_eq!(run.frames, n, "{name}: a present each refresh: {run:?}");
+    assert!(run.builds >= n, "{name}: {run:?}");
+    assert_eq!(
+        run.visits.lane(PAINT),
+        run.builds,
+        "{name}: one Paint a build: {run:?}"
+    );
+    for (lane, which) in [(BUILD, "Build"), (MEASURE, "Measure"), (PLACE, "Place")] {
+        assert_eq!(run.visits.lane(lane), 0, "{name}: no {which}: {run:?}");
+    }
+    run.builds - n
+}
+
+/// `repaint_next_frame` on the paced displays (the panel's 120 Hz
+/// adaptive, the DELL's 165.08 Hz and the LG's 75 Hz fixed) over 2 s:
+/// every refresh builds and presents, each with one Paint and no layout.
+#[test]
+fn every_frame_wakes_take_every_refresh_on_the_paced_displays() {
+    for (name, period, kind, depth, refreshes) in [
+        ("120 Hz adaptive", HZ_120, RefreshKind::Adaptive, 2, 240),
+        ("165.08 Hz fixed", HZ_165, RefreshKind::Fixed, 1, 330),
+        ("75 Hz fixed", HZ_75, RefreshKind::Fixed, 1, 150),
+    ] {
+        let env = Env::PANEL.with_period(period).paced(kind, GPU, depth);
+        let run = every_frame(env, refreshes, |_| {}, |_| {});
+        let k = assert_every_refresh(name, &run, refreshes);
+        println!(
+            "{name}: {refreshes} refreshes, builds {} (k = {k})",
+            run.builds
+        );
+        assert_eq!(k, 0, "{name}: builds past the presents: {run:?}");
+    }
+}
+
+/// No motion setting stops a Paint wake: Reduce Motion at open and
+/// mid-run, `MotionMode::Off` and `Calm` mid-run, and an ambient idle
+/// timeout long past leave the every-frame counts as they are.
+#[test]
+fn motion_settings_never_stop_a_wake() {
+    let env = Env::PANEL.paced(RefreshKind::Adaptive, GPU, 2);
+    let refreshes = 120;
+    let none: Change = |_| {};
+    let control = every_frame(env, refreshes, none, none);
+    assert_every_refresh("control", &control, refreshes);
+    let runs: [(&str, Env, Change, Change); 5] = [
+        (
+            "reduce motion at open",
+            env.with_reduce_motion(true),
+            none,
+            none,
+        ),
+        ("reduce motion mid-run", env, none, |harness| {
+            harness.system_preferences(true, false);
+        }),
+        ("motion off", env, none, |harness| {
+            harness.edit(|lease| lease.set_motion_mode(MotionMode::Off));
+        }),
+        ("motion calm", env, none, |harness| {
+            harness.edit(|lease| lease.set_motion_mode(MotionMode::Calm));
+        }),
+        (
+            "ambient idle timeout",
+            env,
+            |harness| harness.edit(|lease| lease.set_ambient_idle_timeout(Some(MS))),
+            none,
+        ),
+    ];
+    for (name, env, setup, mid) in runs {
+        let run = every_frame(env, refreshes, setup, mid);
+        assert_every_refresh(name, &run, refreshes);
+        assert_eq!(run, control, "{name}: the control's counts");
+    }
+}
+
+/// Cover the window and run its clock 10 s: the wakes of its parked
+/// thread and the frames built.
+fn cover_for_10_s(harness: &mut Harness) -> (u32, u64) {
+    let builds = harness.core().builds();
+    harness.send(WindowEvent::Occluded { occluded: true });
+    let covered = harness.now();
+    harness.run_until(covered);
+    let wakes = harness.run_until(covered + 10 * S);
+    (wakes, harness.core().builds() - builds)
+}
+
+/// Covered, no frame comes for an every-frame wake or a 1 s one over
+/// 10 s, and the thread wakes no more than for an every-frame ease;
+/// exposure builds one frame, in which both fire once.
+#[test]
+fn a_covered_window_builds_nothing_for_wakes_and_fires_them_on_exposure() {
+    let mut node = None;
+    let mut eased = Harness::with_root(Env::PANEL, Config::default(), |cx| {
+        let root = cx.root();
+        let spec = MountSpec {
+            rows: 1,
+            ..waking()
+        };
+        node = Some(cx.mount(Some(root), At::End, spec, Eased).expect("mounts"));
+        Root
+    });
+    let (node, t0) = (node.expect("the eased node"), eased.now());
+    eased.edit(|lease| {
+        let track = Track::new(0.0, 1.0, t0, 20 * S, Curve::Linear);
+        assert!(lease.register_track(node, 0, Activity::Essential, track));
+    });
+    assert_eq!(eased.steps(4).frames, 4, "the control presents every frame");
+    let control = cover_for_10_s(&mut eased);
+    assert_eq!(control.1, 0, "the control builds nothing covered");
+    let (mut harness, nodes) = wakers(Env::PANEL, &[Ask::Nothing, Ask::Nothing]);
+    let (every, second) = (nodes[0], nodes[1]);
+    set_ask(&mut harness, every, Ask::NextFrame, true);
+    set_ask(&mut harness, second, Ask::After(S), true);
+    harness.steps(4);
+    let before = (paints(&harness, every), paints(&harness, second));
+    let (wakes, builds) = cover_for_10_s(&mut harness);
+    assert_eq!(builds, 0, "built while covered");
+    assert_eq!(wakes, control.0, "woke more than the every-frame ease");
+    set_ask(&mut harness, every, Ask::Nothing, false);
+    harness.send(WindowEvent::Occluded { occluded: false });
+    let shown = harness.steps(16);
+    assert_eq!(shown.builds, 1, "one frame on exposure: {shown:?}");
+    assert_eq!(
+        (paints(&harness, every), paints(&harness, second)),
+        (before.0 + 1, before.1 + 1),
+        "both fired once"
+    );
+}
+
+/// With the device lost no frame comes for a wake; the next frame (a
+/// write's) fires every overdue wake once.
+#[test]
+fn a_lost_device_builds_nothing_for_wakes() {
+    let (mut harness, nodes) = wakers(Env::PANEL, &[Ask::Nothing, Ask::Nothing]);
+    let (every, second) = (nodes[0], nodes[1]);
+    set_ask(&mut harness, every, Ask::NextFrame, true);
+    set_ask(&mut harness, second, Ask::After(S), true);
+    harness.steps(2);
+    harness.core_mut().plant_device_lost();
+    let before = (paints(&harness, every), paints(&harness, second));
+    let lost = harness.steps(240);
+    assert_eq!(
+        (lost.builds, lost.frames),
+        (0, 0),
+        "a lost device: {lost:?}"
+    );
+    set_ask(&mut harness, every, Ask::Nothing, false);
+    harness.edit(|_| {});
+    let next = harness.steps(16);
+    assert_eq!(next.builds, 1, "the write's frame alone: {next:?}");
+    assert_eq!(
+        (paints(&harness, every), paints(&harness, second)),
+        (before.0 + 1, before.1 + 1),
+        "each overdue wake once"
+    );
+}
+
+/// After a content loss answered by a FULL delta, an overdue wake fires
+/// once, and the window then rests.
+#[test]
+fn a_content_loss_fires_an_overdue_wake_once() {
+    let env = Env::PANEL
+        .with_viewport(Viewport {
+            width: 64,
+            height: 64,
+            scale: 1.0,
+        })
+        .with_max_drawable_px(Some((64, 64)))
+        .with_pixels();
+    let (mut harness, nodes) = wakers(env, &[Ask::Nothing]);
+    let node = nodes[0];
+    set_ask(&mut harness, node, Ask::After(100 * MS), true);
+    harness.steps(2);
+    let before = paints(&harness, node);
+    harness.core_mut().lose_content();
+    let presents = harness.presents();
+    let run = harness.steps(36);
+    assert_eq!(paints(&harness, node), before + 1, "fired once: {run:?}");
+    assert!(harness.presents() > presents, "the FULL frame presents");
+    harness.assert_idle(16);
+}
+
+/// Out of view, a pending wake builds nothing over 2 s; a write paints it
+/// once, then nothing; scrolled back after its time, it paints in the
+/// frame that scrolls it.
+#[test]
+fn a_wake_out_of_view_builds_nothing() {
+    let mut nodes = Vec::new();
+    let mut harness = Harness::with_root(Env::PANEL, Config::default(), |cx| {
+        let root = cx.root();
+        let spec = MountSpec {
+            rows: 1,
+            ..MountSpec::new(NodeKind::new(2))
+                .segment(SegmentSpec {
+                    overlay: false,
+                    root: true,
+                })
+                .child_row(0)
+        };
+        let port = cx
+            .mount(Some(root), At::End, spec, Port { y: 0.0 })
+            .expect("the port mounts");
+        let node = cx
+            .mount(Some(port), At::End, waking(), Waker::new(Ask::Nothing))
+            .expect("the waker mounts");
+        nodes.extend([port, node]);
+        Root
+    });
+    let (port, node) = (nodes[0], nodes[1]);
+    let scroll = |harness: &mut Harness, y: f32| {
+        harness.edit_body::<Port, _>(port, LaneBits::from_bits(1 << PROPS), |port| port.y = y);
+    };
+    set_ask(&mut harness, node, Ask::After(S), true);
+    harness.step();
+    let at = sampled(&harness) + S;
+    scroll(&mut harness, 200.0);
+    let out = harness.step();
+    assert_eq!(out.builds, 1, "the scroll's frame");
+    let away = harness.steps(240);
+    assert_eq!(away.builds, 0, "out of view over 2 s: {away:?}");
+    assert_eq!(
+        paints(&harness, node),
+        2,
+        "its first Paint and the asking one"
+    );
+    // A write paints it once, and it restates its wake, past by now: it
+    // stays out of view.
+    set_ask(&mut harness, node, Ask::At(at), true);
+    let written = harness.steps(120);
+    assert_eq!(written.builds, 1, "the write's frame alone: {written:?}");
+    assert_eq!(paints(&harness, node), 3);
+    // Back in view past its time: painted in the scrolling frame.
+    set_ask(&mut harness, node, Ask::Nothing, false);
+    scroll(&mut harness, 0.0);
+    let back = harness.step();
+    assert_eq!(back.builds, 1);
+    assert_eq!(paints(&harness, node), 4, "painted in the scrolling frame");
+    assert!(*samples(&harness, node).last().expect("a Paint") >= at);
+    harness.assert_idle(16);
+}
+
+/// Unmounting a node with a pending wake leaves nothing to build for; the
+/// entry swapped into its slot fires at its own time.
+#[test]
+fn an_unmounted_wake_builds_nothing() {
+    let (mut harness, nodes) = wakers(Env::PANEL, &[Ask::Nothing, Ask::Nothing, Ask::Nothing]);
+    let (first, second, third) = (nodes[0], nodes[1], nodes[2]);
+    set_ask(&mut harness, first, Ask::After(500 * MS), true);
+    set_ask(&mut harness, second, Ask::After(S), true);
+    set_ask(&mut harness, third, Ask::After(2 * S), true);
+    harness.step();
+    let from = sampled(&harness);
+    harness.edit(|lease| lease.unmount(first).expect("unmounts"));
+    assert_eq!(harness.step().builds, 1, "the unmount's frame");
+    let quiet = harness.steps(100);
+    assert_eq!(quiet.builds, 0, "nothing for the unmounted wake: {quiet:?}");
+    harness.edit(|lease| lease.unmount(second).expect("unmounts"));
+    harness.step();
+    let before = paints(&harness, third);
+    let run = harness.steps(160);
+    assert_eq!(run.builds, 1, "the third's wake alone: {run:?}");
+    assert_eq!(paints(&harness, third), before + 1);
+    let fired = *samples(&harness, third).last().expect("a Paint");
+    assert!(fired >= from + 2 * S && fired - (from + 2 * S) < HZ_120);
+}
+
+/// The refreshes from now until `at`, and two more.
+fn refreshes_until(harness: &Harness, at: FrameInstant) -> u32 {
+    let now = FrameInstant::from_input(harness.now());
+    u32::try_from((at - now).as_nanos() / HZ_120.as_nanos() + 2).expect("a few refreshes")
+}
+
+/// A Paint wake and an armed long press: the wake's frame comes first, and
+/// the long press still fires at its deadline.
+#[test]
+fn a_wake_merges_with_a_long_press() {
+    let (mut harness, nodes) = wakers(Env::PANEL, &[Ask::Nothing]);
+    let (root, node) = (harness.root(), nodes[0]);
+    harness.edit(|lease| {
+        lease
+            .set_flags(root, NodeFlags::POINTER | NodeFlags::GESTURES)
+            .expect("the root's flags");
+    });
+    harness.steps(2);
+    set_ask(&mut harness, node, Ask::After(200 * MS), true);
+    harness.step();
+    let wake = sampled(&harness) + 200 * MS;
+    harness.pointer_button(true, 10.0, 10.0);
+    harness.steps(2);
+    let press = harness
+        .core()
+        .phases()
+        .next_deadline()
+        .expect("the long press's timer");
+    assert!(
+        FrameInstant::from_input(press) > wake,
+        "the wake comes first"
+    );
+    let before = paints(&harness, node);
+    let run = harness.steps(refreshes_until(&harness, wake));
+    assert_eq!(run.builds, 1, "the wake's frame alone: {run:?}");
+    assert_eq!(paints(&harness, node), before + 1, "the wake fired");
+    assert_eq!(
+        harness.armed(),
+        Some(press),
+        "the long press's deadline stays armed"
+    );
+    let _ = harness.run_until(press + 20 * MS);
+    assert_eq!(
+        harness.core().phases().next_deadline(),
+        None,
+        "the long press fired"
+    );
+}
+
+/// A Paint wake and a delayed animation start: each gets its frame at its
+/// own time, the earlier first.
+#[test]
+fn a_wake_merges_with_an_animation_deadline() {
+    for (name, anim_ms, wake_ms) in [("animation first", 50, 200), ("wake first", 200, 50)] {
+        let (mut harness, nodes) = wakers(Env::PANEL, &[Ask::Nothing]);
+        let node = nodes[0];
+        set_ask(&mut harness, node, Ask::After(wake_ms * MS), true);
+        harness.step();
+        let from = sampled(&harness);
+        let start = from + anim_ms * MS;
+        let start_at = harness.core().planned_target() + anim_ms * MS;
+        harness.edit(|lease| {
+            let track = Track::new(0.0, 1.0, start_at, 20 * MS, Curve::Linear);
+            assert!(lease.register_track(node, 0, Activity::Essential, track));
+        });
+        harness.step();
+        let mut built = Vec::new();
+        for _ in 0..40 {
+            if harness.step().builds > 0 {
+                built.push(sampled(&harness));
+            }
+        }
+        let first = *built.first().expect("a frame");
+        let earliest = from + anim_ms.min(wake_ms) * MS;
+        assert!(
+            first >= earliest && first - earliest < HZ_120,
+            "{name}: the first frame at the earlier deadline: {built:?}"
+        );
+        let wake = from + wake_ms * MS;
+        let fired = *samples(&harness, node).last().expect("a Paint");
+        assert!(
+            fired >= wake && fired - wake < HZ_120,
+            "{name}: the wake at its time"
+        );
+        assert!(
+            built.iter().any(|&at| at >= start && at - start < HZ_120),
+            "{name}: the animation at its time: {built:?}"
+        );
+    }
+}
+
+/// The idle floor names a node that asks for every frame.
+#[test]
+fn the_idle_floor_names_every_frame_wakers() {
+    let (mut harness, nodes) = wakers(Env::PANEL, &[Ask::Nothing]);
+    let node = nodes[0];
+    set_ask(&mut harness, node, Ask::NextFrame, true);
+    harness.steps(2);
+    assert_eq!(harness.core().phases().every_frame_wakers(), [node]);
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        harness.assert_idle(4);
+    }))
+    .expect_err("an every-frame waker is not idle");
+    let message = failed
+        .downcast_ref::<String>()
+        .expect("a formatted message");
+    assert!(message.contains(&format!("{node:?}")), "{message}");
+}

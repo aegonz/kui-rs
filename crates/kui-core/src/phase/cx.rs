@@ -20,6 +20,7 @@ use super::measure::{self, Charge, Entry, Nest};
 use super::memo::{Env, Memo, Memos};
 use super::state::{Lens, LensAt, State, States};
 use super::text::{self, TextSize, WindowText};
+use super::wake::PaintTime;
 use super::{Body, MEASURE, PAINT, PROPS, StateId, Tree};
 use crate::anim::{AnimState, AnimTable, MotionMode};
 use crate::band::{BandPlay, BandStats};
@@ -32,6 +33,7 @@ use crate::node::{
 use crate::numeric::{MAX_NUM_BYTES, Num};
 use crate::paint::{Border, Scratch, Shadow};
 use crate::slots::At;
+use crate::time::FrameInstant;
 use crate::visits::Visits;
 
 use super::commands::CommandBits;
@@ -1586,10 +1588,49 @@ pub struct PaintCx<'a> {
     /// The window's text engine, glyph slot cache and format scratch, bundled
     /// behind one pointer so non-text Paints pay nothing for it.
     pub(crate) text: Option<&'a mut WindowText>,
+    /// The frame's time: the window's base and this frame's sample.
+    pub(crate) time: &'a PaintTime,
+    /// This Paint's earliest wake ask, nanoseconds from the base, or none
+    /// (`i64::MAX`): stored after the call.
+    pub(crate) ask: i64,
 }
 
 impl PaintCx<'_> {
     update!();
+
+    /// The frame's sample time: when it is expected on the glass. In a
+    /// frame run with no sample time (`Phases::frame`: tests and benches),
+    /// the window's base, so time stands still there and no wake fires.
+    #[must_use]
+    pub fn sample_time(&self) -> FrameInstant {
+        FrameInstant::from_input(self.time.at(self.time.sample_ns))
+    }
+
+    /// Paint this node again in the first frame that samples at or after
+    /// `at` (a past `at`: the next frame). The node declared
+    /// [`NodeFlags::WAKES`] at mount; an ask from any other stops a debug
+    /// build, and a release build drops it.
+    ///
+    /// One wake per node: the earliest ask of its latest Paint. A Paint
+    /// that asks nothing clears it, so each Paint restates what it still
+    /// waits for. A recheck's ask is dropped. The wake fires whatever the
+    /// motion settings; a covered window, a lost device or the node out of
+    /// view asks for no frame for it.
+    #[inline]
+    pub fn repaint_at(&mut self, at: FrameInstant) {
+        if !self.recheck {
+            self.ask = self.ask.min(self.time.ns(at.instant()));
+        }
+    }
+
+    /// Paint this node again next frame: [`Self::repaint_at`] this frame's
+    /// sample time.
+    #[inline]
+    pub fn repaint_next_frame(&mut self) {
+        if !self.recheck {
+            self.ask = self.ask.min(self.time.sample_ns);
+        }
+    }
 
     /// The node's committed size, in points: its local box is from the
     /// origin to this size.

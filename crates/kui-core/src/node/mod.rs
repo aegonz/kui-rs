@@ -230,7 +230,8 @@ impl NodeFlags {
     /// of any other is dropped.
     pub const PAINTS: Self = Self(1 << 9);
     /// The flags fixed at mount: [`NodeTable::set_flags`] keeps them.
-    pub const AT_MOUNT: Self = Self(Self::OVERLAY.0 | Self::ORIGIN.0 | Self::PAINTS.0);
+    pub const AT_MOUNT: Self =
+        Self(Self::OVERLAY.0 | Self::ORIGIN.0 | Self::PAINTS.0 | Self::WAKES.0);
     /// The node edits text. While it has the focus, the host routes keys
     /// through its text system, and the text and editing commands the
     /// system produces come to it as [`crate::input::Event::Text`]. A
@@ -239,6 +240,15 @@ impl NodeFlags {
     /// publish of the text client's snapshot, whose owner it changes
     /// ([`kui_types::ImeSnapshot::mode`]).
     pub const TEXT_INPUT: Self = Self(1 << 10);
+    /// The node may ask, from its Paint, to paint again at a later frame
+    /// time ([`crate::phase::PaintCx::repaint_at`]): its wake entry is
+    /// reserved at mount, so an ask never allocates. Fixed at mount. Paint
+    /// runs only on a segment node, so it needs a segment
+    /// ([`MountSpec::segment`]): a debug build stops without one, and an
+    /// ask from a node mounted without it stops a debug build (a release
+    /// build drops and counts it). Bits 11 to 13 are reserved for the input
+    /// flags; 15 for wall time.
+    pub const WAKES: Self = Self(1 << 14);
 
     /// The bits `bits`.
     #[must_use]

@@ -24,18 +24,22 @@ impl Harness {
     /// # Panics
     ///
     /// On the first refresh that builds, presents, runs the link or arms
-    /// a deadline.
+    /// a deadline. The message names the nodes whose Paint wake asks for
+    /// every frame ([`kui_core::phase::Phases::every_frame_wakers`]).
     pub fn assert_idle(&mut self, refreshes: u32) {
         assert!(
             self.settled(),
             "idle floor: the window still builds, runs its link or arms a deadline after 16 \
-             refreshes: {self:?}"
+             refreshes (every-frame Paint wakers: {:?}): {self:?}",
+            self.core().phases().every_frame_wakers()
         );
         for refresh in 0..refreshes {
             let step = self.step();
             assert!(
                 step.builds == 0 && step.frames == 0,
-                "idle floor: refresh {refresh} of {refreshes} built or presented: {step:?}"
+                "idle floor: refresh {refresh} of {refreshes} built or presented (every-frame \
+                 Paint wakers: {:?}): {step:?}",
+                self.core().phases().every_frame_wakers()
             );
             assert!(
                 !self.link_running() && self.armed().is_none(),

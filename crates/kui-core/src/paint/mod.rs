@@ -945,31 +945,30 @@ impl Painter {
     /// segment root, or a node whose base is kept at `scale`. `paint`
     /// records into the scratch at that spot, and the records are cut off
     /// against the store ([`Self::finish`]'s work) with the entry read
-    /// once, before the call, its place kept across it. Returns `false`,
-    /// with nothing called, when `id` has no painting entry or keeps no
-    /// base at `scale`: the caller climbs ([`Self::spot`]) and finishes.
+    /// once, before the call, its place kept across it. Returns what
+    /// `paint` returned, or `None`, with nothing called, when `id` has no
+    /// painting entry or keeps no base at `scale`: the caller climbs
+    /// ([`Self::spot`]) and finishes.
     #[allow(clippy::inline_always)]
     #[inline(always)]
-    pub(crate) fn paint_kept(
+    pub(crate) fn paint_kept<R>(
         &mut self,
         id: NodeId,
         scale: f32,
-        paint: impl FnOnce(Spot, &mut Scratch),
-    ) -> bool {
-        let Some(dir) = self.dir.get(id.index() as usize).filter(|dir| {
+        paint: impl FnOnce(Spot, &mut Scratch) -> R,
+    ) -> Option<R> {
+        let dir = self.dir.get(id.index() as usize).filter(|dir| {
             dir.generation == id.generation()
                 && dir.generation != 0
                 && dir.paints
                 && (dir.origin.is_some() || dir.base_scale == scale)
-        }) else {
-            return false;
-        };
+        })?;
         #[cfg(test)]
         {
             self.stats.kept += 1;
         }
         let root = dir.origin.is_some();
-        paint(
+        let painted = paint(
             Spot {
                 base: if root { [0.0; 2] } else { dir.base },
                 row: dir.root_row,
@@ -979,7 +978,7 @@ impl Painter {
         );
         let (stored, stored_len, reserve) = (dir.chunk, dir.len, dir.reserve_blocks);
         self.cut_off(id, stored, stored_len, reserve);
-        true
+        Some(painted)
     }
 
     /// `id`'s Paint returned: cut its records off against the store, and

@@ -309,12 +309,13 @@ fn keys_bubble_along_the_ancestors_to_key_handlers() {
 /// The flags fixed at mount. A table root, a segment root and an overlay
 /// segment get ORIGIN and an origin row; a segment gives PAINTS; overlay
 /// is inherited and ORIGIN is not; ORIGIN or PAINTS named in the spec's
-/// flags are dropped; `set_flags` keeps all three and sets none of them.
+/// flags are dropped; WAKES comes from the spec alone; `set_flags` keeps
+/// all four and sets none of them.
 #[test]
 fn fixed_flags_come_from_the_mount_and_set_flags_keeps_them() {
     let mut t = NodeTable::new();
     let fixed = NodeFlags::OVERLAY | NodeFlags::ORIGIN | NodeFlags::PAINTS;
-    assert_eq!(fixed, NodeFlags::AT_MOUNT);
+    assert_eq!(fixed | NodeFlags::WAKES, NodeFlags::AT_MOUNT);
     let flags = |t: &NodeTable, id| t.node(id).unwrap().flags();
     let segment = |overlay, root| spec().segment(SegmentSpec { overlay, root });
     let root = t.mount(None, At::End, spec()).unwrap();
@@ -358,12 +359,27 @@ fn fixed_flags_come_from_the_mount_and_set_flags_keeps_them() {
     assert_eq!(t.set_flags(overlay, NodeFlags::FOCUSABLE), Ok(fixed));
     assert_eq!(flags(&t, overlay), fixed | NodeFlags::FOCUSABLE);
     assert_eq!(
-        t.set_flags(plain, fixed | NodeFlags::KEYS),
+        t.set_flags(plain, NodeFlags::AT_MOUNT | NodeFlags::KEYS),
         Ok(NodeFlags::NONE)
     );
     assert_eq!(flags(&t, plain), NodeFlags::KEYS, "nor set by it");
+    let waking = MountSpec {
+        flags: NodeFlags::WAKES,
+        ..segment(false, false)
+    };
+    let waker = t.mount(Some(root), At::End, waking).unwrap();
+    assert_eq!(flags(&t, waker), NodeFlags::WAKES | NodeFlags::PAINTS);
+    assert_eq!(
+        t.set_flags(waker, NodeFlags::KEYS),
+        Ok(NodeFlags::WAKES | NodeFlags::PAINTS)
+    );
+    assert_eq!(
+        flags(&t, waker),
+        NodeFlags::WAKES | NodeFlags::PAINTS | NodeFlags::KEYS,
+        "kept: its wake entry is reserved at mount"
+    );
     for id in [
-        root, plain, asked, leaf, scroll, overlay, inside, deeper, by_flag, below,
+        root, plain, asked, leaf, scroll, overlay, inside, deeper, by_flag, below, waker,
     ] {
         let node = t.node(id).unwrap();
         assert_eq!(
