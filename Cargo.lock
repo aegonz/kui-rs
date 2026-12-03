@@ -1392,6 +1392,7 @@ version = "0.32.1"
 dependencies = [
  "block2 0.6.2",
  "bytemuck",
+ "criterion",
  "image",
  "kui-app",
  "kui-core",
@@ -1399,6 +1400,7 @@ dependencies = [
  "kui-frame",
  "kui-host",
  "kui-oracle",
+ "kui-perf-schema",
  "kui-records",
  "kui-render",
  "kui-text",

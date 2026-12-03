@@ -69,6 +69,15 @@
 //!   crosshair moves by its origin row), `equal` re-paints every chunk to
 //!   the records it holds (the cutoff writes nothing), and `full` replays
 //!   every segment, origin row and the palette.
+//! - `core/paint_wake_{frame,128}`: a window's phases whose frames are
+//!   sampled a refresh apart, with one node, or 128, whose Paint asks for
+//!   the next frame and draws the same rect. Per frame each wake fires,
+//!   its Paint runs (the cutoff writes nothing) and stores the next: what
+//!   a Paint wake costs a frame, per node.
+//! - `core/paint_wake_scroll{,_pending}` and `core/paint_scroll`: a port
+//!   scrolled a point a frame over 64 tiles that declare Paint wakes with
+//!   none pending, with every one pending an hour out (each scroll tests
+//!   their view), or that declare none (the control).
 //! - `core/chain_tick_{pct10,pct100,sub}`: an option chain of 1,000
 //!   fixed-column numeric cells painted through `PaintCx::numeric`, each
 //!   price a `Memo<NumBuf>` of its `f64`. Per frame 10 % or all of the
@@ -98,8 +107,8 @@ use std::sync::Arc;
 
 use kui_core::ab::{
     CaretLoad, CellStore, CellStoreEqual, ChainTickArm, ChainTickLoad, GridLoad, HitLoad,
-    LayoutLoad, LayoutStep, NumFormatLoad, PaintKind, PaintLoad, PaletteLoad, ReconcileLoad,
-    RowsLoad, TextLoad, TextStep,
+    LayoutLoad, LayoutStep, NumFormatLoad, PaintKind, PaintLoad, PaintWakeKind, PaintWakeLoad,
+    PaletteLoad, ReconcileLoad, RowsLoad, TextLoad, TextStep,
 };
 use kui_text::FontLibrary;
 
@@ -175,6 +184,18 @@ const PAINTS: [(&str, PaintKind); 3] = [
     ("core/paint_full", PaintKind::Full),
 ];
 
+/// The Paint wake workloads: name and what the window holds.
+const WAKES: [(&str, PaintWakeKind); 5] = [
+    ("core/paint_wake_frame", PaintWakeKind::Frame),
+    ("core/paint_wake_128", PaintWakeKind::Many),
+    ("core/paint_wake_scroll", PaintWakeKind::Scroll),
+    (
+        "core/paint_wake_scroll_pending",
+        PaintWakeKind::ScrollPending,
+    ),
+    ("core/paint_scroll", PaintWakeKind::ScrollPlain),
+];
+
 /// The option-chain workloads: name and arm.
 const CHAINS: [(&str, ChainTickArm); 3] = [
     ("core/chain_tick_pct10", ChainTickArm::Pct10),
@@ -189,7 +210,7 @@ const PALETTE_EQUAL: &str = "core/palette_equal";
 const CARET_STOPS: &str = "core/caret_stops";
 
 /// The workloads, in report order.
-pub const NAMES: [&str; 33] = [
+pub const NAMES: [&str; 38] = [
     "core/cell_store",
     "core/cell_store_equal",
     ROWS[0].0,
@@ -217,6 +238,11 @@ pub const NAMES: [&str; 33] = [
     PAINTS[0].0,
     PAINTS[1].0,
     PAINTS[2].0,
+    WAKES[0].0,
+    WAKES[1].0,
+    WAKES[2].0,
+    WAKES[3].0,
+    WAKES[4].0,
     CHAINS[0].0,
     CHAINS[1].0,
     CHAINS[2].0,
@@ -278,6 +304,12 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
     }
     if let Some(&(_, kind)) = PAINTS.iter().find(|workload| workload.0 == name) {
         return paint(name, advisory, kind);
+    }
+    if let Some(&(_, kind)) = WAKES.iter().find(|workload| workload.0 == name) {
+        let mut load = PaintWakeLoad::new(kind);
+        return measure(name, advisory, |k| {
+            black_box(load.frame(k));
+        });
     }
     if let Some(&(_, arm)) = CHAINS.iter().find(|workload| workload.0 == name) {
         let mut load = ChainTickLoad::new(arm, Arc::new(kui_text::testing::plex_sans()));

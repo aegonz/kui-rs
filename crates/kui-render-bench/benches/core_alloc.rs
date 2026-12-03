@@ -16,6 +16,13 @@
 //!   pixels a frame (`kui_core::ab::TextLoad::resize_cut_jump`), to a width
 //!   far from the last and not seen before, so every frame cuts every
 //!   note: what a cut allocates when it misses.
+//! - `core/paint_wake_frame`, `core/paint_wake_128` and
+//!   `core/paint_wake_scroll`, the timing check's rows of those names
+//!   (`kui_core::ab::PaintWakeLoad`): one node, or 128, whose Paint asks
+//!   for the next frame, each frame firing its wake and storing the next;
+//!   and a port scrolled over 64 tiles that declare Paint wakes, none
+//!   pending. A wake's entry is reserved at mount, so each allocates
+//!   nothing.
 //!
 //! Each row prints one `[alloc-totals]` record over a fixed sample of
 //! frames after a warm-up (past the desk's growth; past the text window's
@@ -28,7 +35,7 @@ use std::time::Duration;
 
 use criterion::measurement::WallTime;
 use criterion::{BenchmarkGroup, Criterion, criterion_group, criterion_main};
-use kui_core::ab::{PaintKind, PaintLoad, TextLoad};
+use kui_core::ab::{PaintKind, PaintLoad, PaintWakeKind, PaintWakeLoad, TextLoad};
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_perf_schema::AllocTotals;
 use kui_text::FontLibrary;
@@ -41,6 +48,8 @@ static ALLOC: Counting = Counting::untagged();
 const PAINT_WARMUP: u64 = 600;
 /// The text window's frames before its sample, as the timing check's.
 const TEXT_WARMUP: u64 = 60;
+/// The wake windows' frames before their sample, as the timing check's.
+const WAKE_WARMUP: u64 = 60;
 /// Frames in each allocation sample.
 const SAMPLE_FRAMES: u64 = 240;
 
@@ -92,6 +101,13 @@ fn core_alloc(c: &mut Criterion) {
         "layout_text_resize_cut_1k",
         TextLoad::resize_cut,
     );
+    for (id, kind) in [
+        ("paint_wake_frame", PaintWakeKind::Frame),
+        ("paint_wake_128", PaintWakeKind::Many),
+        ("paint_wake_scroll", PaintWakeKind::Scroll),
+    ] {
+        wake_row(&mut group, id, kind);
+    }
     text_row(
         &mut group,
         "layout_text_resize_cut_jump_1k",
@@ -123,6 +139,34 @@ fn text_row(
                     kui_perf_schema::format_alloc_totals_line(&row, &totals)
                 );
                 empty.insert((load, TEXT_WARMUP + SAMPLE_FRAMES))
+            }
+        };
+        b.iter(|| {
+            *k += 1;
+            black_box(load.frame(*k))
+        });
+    });
+}
+
+/// The Paint wake row `core/<id>`, a `kind` window: its counts over
+/// [`SAMPLE_FRAMES`] frames after [`WAKE_WARMUP`], then one frame timed.
+fn wake_row(group: &mut BenchmarkGroup<'_, WallTime>, id: &str, kind: PaintWakeKind) {
+    let row = format!("core/{id}");
+    // Made on the first call: listing the row builds nothing.
+    let mut wake: Option<(PaintWakeLoad, u64)> = None;
+    group.bench_function(id, move |b| {
+        let (load, k) = match &mut wake {
+            Some(load) => load,
+            empty => {
+                let mut load = PaintWakeLoad::new(kind);
+                let totals = sample(WAKE_WARMUP, |k| {
+                    black_box(load.frame(k));
+                });
+                eprintln!(
+                    "{}",
+                    kui_perf_schema::format_alloc_totals_line(&row, &totals)
+                );
+                empty.insert((load, WAKE_WARMUP + SAMPLE_FRAMES))
             }
         };
         b.iter(|| {

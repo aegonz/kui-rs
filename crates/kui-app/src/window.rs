@@ -1308,6 +1308,26 @@ impl CoreWindow {
         self.full = true;
     }
 
+    /// Take the device as lost until the next build reads it again, as a
+    /// frame that found it lost keeps it for the loop's wakes (a test's
+    /// lost device: the device is the process's, so a test cannot lose
+    /// it).
+    #[cfg(feature = "testing")]
+    pub const fn plant_device_lost(&mut self) {
+        self.device_lost = true;
+    }
+
+    /// Lose the renderer's slab contents
+    /// ([`kui_render::WindowRenderer::simulate_content_loss`]): its next
+    /// frame asks for a FULL delta and draws nothing until one comes.
+    /// Waits for the GPU. Nothing when the window does not draw.
+    #[cfg(feature = "testing")]
+    pub fn lose_content(&mut self) {
+        if let Some(drawing) = &mut self.drawing {
+            drawing.renderer.simulate_content_loss();
+        }
+    }
+
     /// The window's change set: its off-thread cells are made against it
     /// (`Latest::new(window.changes(), ..)`).
     pub fn changes(&self) -> &Changes {
@@ -1863,8 +1883,9 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
     /// Otherwise one at every refresh while the phases have work at the last
     /// frame's planned time: a write deferred to the next frame, a lease's
     /// marks, a hover handler's, a live ease or palette fade, a band
-    /// one-shot. Else the first frame that presents at or after the next
-    /// animation deadline (a loop's next perceptible step, a delayed start):
+    /// one-shot, a Paint wake due by then. Else the first frame that
+    /// presents at or after the next animation deadline or Paint wake (a
+    /// loop's next perceptible step, a delayed start, a clock's next tick):
     /// it is built a lead before the first present on the refresh grid at or
     /// after the deadline, so no frame between two refreshes presents a
     /// refresh early and shows nothing. Else the first frame at the input's
@@ -1899,7 +1920,18 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
         if self.phases.wants_frame_at(probe) {
             return ControlFlow::Continue;
         }
-        let anim = match self.phases.next_anim_deadline(probe) {
+        // A Paint wake due by the probe: the next frame (how a node that
+        // repaints every frame gets every refresh). A later one takes the
+        // animations' path, the earlier of the two.
+        let paint = self.phases.next_paint_wake();
+        if paint.is_some_and(|at| at <= probe) {
+            return ControlFlow::Continue;
+        }
+        let next = match (paint, self.phases.next_anim_deadline(probe)) {
+            (Some(paint), Some(anim)) => Some(paint.min(anim)),
+            (paint, anim) => paint.or(anim),
+        };
+        let anim = match next {
             Some(at) => match self.present_at_or_after(at).checked_sub(self.lead) {
                 Some(wake) if wake > now => ControlFlow::WaitUntil(wake),
                 _ => ControlFlow::Continue,

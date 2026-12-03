@@ -14,7 +14,9 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use kui_records::{DeltaCapacity, FrameDelta, KindId, Paint as Fill, PaletteEntry};
+use kui_records::{
+    DeltaCapacity, FrameDelta, KindId, Paint as Fill, PaletteEntry, RowKind, RowLocal,
+};
 use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextStyle};
 use kui_types::Color;
 
@@ -22,12 +24,14 @@ use crate::cells::{Changes, Latest, LatestTx, Local, Rows, Shared, SharedTx};
 use crate::inbox::{Budget, Inbox, InboxTx, Never};
 use crate::input::{Input, Pending, Point, Stamp};
 use crate::layout::{Align2, Constraints, Flex, Grid, ParentData, Size, Track};
-use crate::node::{MountSpec, NodeError, NodeFlags, NodeId, NodeKind, RecordReserve, SegmentSpec};
+use crate::node::{
+    LaneBits, MountSpec, NodeError, NodeFlags, NodeId, NodeKind, RecordReserve, SegmentSpec,
+};
 use crate::numeric::{Num, NumBuf};
 use crate::paint::{PaintStats, SlotStats};
 use crate::phase::{
-    Body, BuildCx, Config, Lease, Marks, MeasureCx, Memo, PaintCx, Phases, PlaceCx, Rd, StateId,
-    TextConfig, lane,
+    Body, BuildCx, Config, Lease, Marks, MeasureCx, Memo, PROPS, PaintCx, Phases, PlaceCx, PropsCx,
+    Rd, StateId, TextConfig, WakeStats, lane,
 };
 use crate::slots::At;
 use crate::visits::Visits;
@@ -1651,6 +1655,199 @@ impl PaintLoad {
     }
 }
 
+/// What a [`PaintWakeLoad`] window holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaintWakeKind {
+    /// `core/paint_wake_frame`: one node whose Paint asks for the next
+    /// frame, drawing the same rect: each frame fires its wake, runs its
+    /// Paint (the cutoff writes nothing) and stores the next.
+    Frame,
+    /// `core/paint_wake_128`: 128 such nodes, painted in one frame.
+    Many,
+    /// `core/paint_wake_scroll`: a port scrolled a point a frame over 64
+    /// `WAKES` children, none with a wake pending.
+    Scroll,
+    /// `core/paint_wake_scroll_pending`: the same, every child's wake
+    /// pending an hour out: each scroll tests the 64 children's view.
+    ScrollPending,
+    /// `core/paint_scroll`: the same scroll over 64 children without
+    /// `WAKES` (the scroll rows' control).
+    ScrollPlain,
+}
+
+/// The nodes of [`PaintWakeKind::Many`].
+const WAKE_NODES: usize = 128;
+/// The children of the scroll rows' port.
+const WAKE_SCROLLED: usize = 64;
+/// The scroll rows' sample period: the panel's refresh.
+const WAKE_PERIOD_NS: u64 = 8_333_333;
+
+/// A tile of a [`PaintWakeLoad`]: a fixed rect, and its ask.
+struct WakeTile {
+    kind: PaintWakeKind,
+}
+
+impl Body for WakeTile {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, _cx: &mut MeasureCx<'_>) -> Size {
+        Size::new(40.0, 12.0)
+    }
+
+    fn paint(&mut self, _rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+        match self.kind {
+            PaintWakeKind::Frame | PaintWakeKind::Many => cx.repaint_next_frame(),
+            PaintWakeKind::ScrollPending => {
+                cx.repaint_at(cx.sample_time() + std::time::Duration::from_hours(1));
+            }
+            PaintWakeKind::Scroll | PaintWakeKind::ScrollPlain => {}
+        }
+        cx.fill_rect([0.0, 0.0, 40.0, 12.0], Fill::slot(2));
+    }
+}
+
+/// The scroll rows' port: 400 × 300 points, its children in a column 16
+/// points apart, scrolled by `y` in Props.
+struct WakePort {
+    y: f32,
+}
+
+impl Body for WakePort {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        let mut child = cx.first_child();
+        while let Some(at) = child {
+            let _ = cx.measure(at, cx.constraints());
+            child = cx.next_sibling(at);
+        }
+        Size::new(400.0, 300.0)
+    }
+
+    fn place(&mut self, _rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
+        let mut child = cx.first_child();
+        let mut y = 0.0;
+        while let Some(at) = child {
+            cx.place(at, 0.0, y);
+            y += 16.0;
+            child = cx.next_sibling(at);
+        }
+    }
+
+    fn props(&mut self, _rd: &Rd<'_, lane::Props>, cx: &mut PropsCx<'_>) {
+        cx.set_child_offset(0.0, -self.y);
+        if let Some(row) = cx.row(0) {
+            let mut local = RowLocal::new(None, RowKind::Scroll).with_translation(0.0, -self.y);
+            local.params = [0.0, 0.0, 400.0, 300.0];
+            cx.delta().write_row(row, local);
+        }
+    }
+}
+
+/// `core/paint_wake_*`'s and `core/paint_scroll`'s window and frame.
+///
+/// A window of the default config at the owner's panel's size and scale,
+/// after its first (FULL) frame, whose frames are sampled a refresh apart,
+/// as a window's are: Paint wakes fire only in a sampled frame. The frame
+/// is the phases' alone, with no renderer.
+pub struct PaintWakeLoad {
+    phases: Phases,
+    delta: FrameDelta,
+    start: Instant,
+    /// The scroll rows' port.
+    port: Option<NodeId>,
+}
+
+impl PaintWakeLoad {
+    /// The window and its first frame.
+    ///
+    /// # Panics
+    ///
+    /// Never: the nodes fit the default window.
+    #[must_use]
+    pub fn new(kind: PaintWakeKind) -> Self {
+        let mut phases = Phases::new(Config::default(), || {}, ());
+        phases.set_viewport(3024, 1964, 2.0);
+        let mut lease = phases.lease();
+        let root = lease.root();
+        let flags = if kind == PaintWakeKind::ScrollPlain {
+            NodeFlags::NONE
+        } else {
+            NodeFlags::WAKES
+        };
+        let tile = MountSpec {
+            flags,
+            ..MountSpec::new(NodeKind::new(1)).segment(SegmentSpec {
+                overlay: false,
+                root: true,
+            })
+        };
+        let (parent, tiles, port) = match kind {
+            PaintWakeKind::Frame => (root, 1, None),
+            PaintWakeKind::Many => (root, WAKE_NODES, None),
+            PaintWakeKind::Scroll | PaintWakeKind::ScrollPending | PaintWakeKind::ScrollPlain => {
+                let spec = MountSpec {
+                    rows: 1,
+                    ..MountSpec::new(NodeKind::new(2))
+                        .segment(SegmentSpec {
+                            overlay: false,
+                            root: true,
+                        })
+                        .child_row(0)
+                };
+                let port = lease
+                    .mount(Some(root), At::End, spec, WakePort { y: 0.0 })
+                    .expect("the port fits the window");
+                (port, WAKE_SCROLLED, Some(port))
+            }
+        };
+        for _ in 0..tiles {
+            lease
+                .mount(Some(parent), At::End, tile, WakeTile { kind })
+                .expect("the tiles fit the window");
+        }
+        let start = Instant::now();
+        let mut delta = FrameDelta::new();
+        phases.frame_sampled(true, start, &mut delta);
+        delta.reset();
+        Self {
+            phases,
+            delta,
+            start,
+            port,
+        }
+    }
+
+    /// Frame `k`, sampled `k + 1` refreshes after the first; returns the
+    /// segments it wrote, plus one when it showed something. A scroll
+    /// row's port moves a point, back and forth over 64.
+    #[inline]
+    pub fn frame(&mut self, k: u64) -> u64 {
+        if let Some(port) = self.port {
+            let mut lease = self.phases.lease();
+            #[allow(clippy::cast_precision_loss)]
+            let y = (k % 128).abs_diff(64) as f32;
+            if let Some(body) = lease.body_mut::<WakePort>(port) {
+                body.y = y;
+            }
+            lease.dirty(port, LaneBits::from_bits(1 << PROPS));
+        }
+        let at = self.start + std::time::Duration::from_nanos((k + 1) * WAKE_PERIOD_NS);
+        let frame = self.phases.frame_sampled(false, at, &mut self.delta);
+        let written = self.delta.segments().len() as u64 + u64::from(frame.shown);
+        self.delta.reset();
+        written
+    }
+
+    /// The window's lane visits so far.
+    #[must_use]
+    pub const fn visits(&self) -> Visits {
+        self.phases.visits()
+    }
+
+    /// The window's wake counts so far.
+    #[must_use]
+    pub fn wake_stats(&self) -> WakeStats {
+        self.phases.wake_stats()
+    }
+}
+
 /// `core/paint_text`'s labels (300 labels, 10% changing each frame).
 const PAINT_TEXT_LABELS: usize = 300;
 /// Every tenth label cycles through [`PRICES`] warm strings.
@@ -2202,8 +2399,9 @@ mod tests {
         BURST, CHAIN_CELLS, CHARTS, CHUNKS, CellStore, CellStoreEqual, ChainTickArm, ChainTickLoad,
         EQUAL, GRID_COLUMNS, GRID_ROWS, GridLoad, HitLoad, LABELS, LayoutLoad, LayoutStep,
         NOTE_EVERY, PAINT_TEXT_CHANGE_EVERY, PAINT_TEXT_LABELS, PRICES, PaintKind, PaintLoad,
-        PaintTextLoad, RESIZE_JUMP, ReconcileLoad, RowsLoad, TICK_EVERY, TextLoad, TextStep,
-        grid_lines, resize_width, strip_quads,
+        PaintTextLoad, PaintWakeKind, PaintWakeLoad, RESIZE_JUMP, ReconcileLoad, RowsLoad,
+        TICK_EVERY, TextLoad, TextStep, WAKE_NODES, WAKE_SCROLLED, grid_lines, resize_width,
+        strip_quads,
     };
     use crate::phase::{MEASURE, PAINT, PLACE};
 
@@ -2436,6 +2634,48 @@ mod tests {
         let mut full = PaintLoad::new(PaintKind::Full);
         let segments = CHARTS * (1 + CHUNKS) + 3;
         assert_eq!(full.frame(0), u64::from(segments) + 1);
+    }
+
+    /// The wake rows' counts per frame, warm: every asking node's wake
+    /// fires and its Paint alone runs, on one lookup per store; a scroll
+    /// with nothing pending tests no view, and with all 64 pending tests
+    /// each once. No row's frame writes a segment (the cutoff); a scroll's
+    /// shows its row.
+    #[test]
+    fn paint_wake_loads_count_what_they_claim() {
+        let frames = 60;
+        for (kind, nodes, climbs, shown) in [
+            (PaintWakeKind::Frame, 1, 0, 0),
+            (PaintWakeKind::Many, WAKE_NODES as u64, 0, 0),
+            (PaintWakeKind::Scroll, 0, 0, 1),
+            (PaintWakeKind::ScrollPending, 0, WAKE_SCROLLED as u64, 1),
+            (PaintWakeKind::ScrollPlain, 0, 0, 1),
+        ] {
+            let mut load = PaintWakeLoad::new(kind);
+            load.frame(0);
+            let (visits, before) = (load.visits(), load.wake_stats());
+            let mut written = 0;
+            for k in 1..=frames {
+                written += load.frame(k);
+            }
+            let (visits, after) = (load.visits().since(visits), load.wake_stats());
+            let stores = after.stores - before.stores;
+            assert_eq!(visits.lane(PAINT), nodes * frames, "{kind:?}");
+            assert_eq!(visits.lane(MEASURE) + visits.lane(PLACE), 0, "{kind:?}");
+            assert_eq!(after.fired - before.fired, nodes * frames, "{kind:?}");
+            assert_eq!(stores, nodes * frames, "{kind:?}: one store a Paint");
+            assert_eq!(
+                after.lookup_steps - before.lookup_steps,
+                stores,
+                "{kind:?}: one lookup step a store"
+            );
+            assert_eq!(
+                after.climbs - before.climbs,
+                climbs * frames,
+                "{kind:?}: view tests"
+            );
+            assert_eq!(written, shown * frames, "{kind:?}: no segment written");
+        }
     }
 
     /// Warm `PaintTextLoad` frames repaint and publish the 30 cycling labels

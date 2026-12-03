@@ -78,6 +78,12 @@ impl<T> Handle<T> {
         self.generation.get()
     }
 
+    /// Slot `index` at generation 1, from no space (a unit test's id).
+    #[cfg(test)]
+    pub(crate) const fn for_test(index: u32) -> Self {
+        Self::new(index, NonZeroU32::MIN, 0)
+    }
+
     /// The same slot and generation (and debug tag), named as a `U`: the
     /// read edges keep a memo's handle where a node's goes.
     pub(crate) const fn cast<U>(self) -> Handle<U> {

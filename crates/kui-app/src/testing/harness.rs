@@ -11,7 +11,7 @@ use kui_core::phase::{Body, Config, Lease};
 use kui_core::visits::Visits;
 use kui_counters::alloc::Snapshot;
 use kui_frame::link_thread::LinkControl;
-use kui_frame::{Clock, LinkSink, LinkTick, ManualClock, SlotOutcome};
+use kui_frame::{Clock, LinkSink, LinkTick, ManualClock, RefreshKind, SlotOutcome};
 use kui_host::app::headless::HeadlessLoop;
 use kui_host::app::host_calls::{HostCallCell, HostCalls};
 use kui_host::app::menu::CommandWords;
@@ -68,6 +68,23 @@ pub struct Env {
     pub appearance: SystemAppearance,
     /// Whether the window draws with kui-render ([`Harness::pixels`]).
     pub pixels: bool,
+    /// The display the pacer paces the window on ([`Self::paced`]); `None`
+    /// steps the scheduler's slots.
+    pub paced: Option<PacedSurface>,
+}
+
+/// A paced harness's display and its fake surface ([`Env::paced`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PacedSurface {
+    /// How the display refreshes: the built-in panel's rate is adaptive,
+    /// the DELL's and the LG's fixed.
+    pub kind: RefreshKind,
+    /// Each frame's GPU time.
+    pub gpu: Duration,
+    /// The refreshes after the first vsync after its present call a frame
+    /// reaches the glass ([`HeadlessLoop::with_glass_depth`]): the
+    /// display's floor (the panel's 2, the DELL's and the LG's 1).
+    pub depth: u32,
 }
 
 impl Env {
@@ -89,6 +106,7 @@ impl Env {
             low_power: false,
         },
         pixels: false,
+        paced: None,
     };
 
     /// This window, drawing with kui-render on the process's device.
@@ -98,6 +116,27 @@ impl Env {
             pixels: true,
             ..self
         }
+    }
+
+    /// This window paced by the window loop's pacer on a display of `kind`
+    /// refreshing every [`Self::period`], each frame taking `gpu` on the
+    /// GPU and reaching the glass `depth` refreshes after the first vsync
+    /// after its present call (at most
+    /// [`kui_host::app::headless::MAX_GLASS_DEPTH`]), as the real displays'
+    /// frames do. [`Harness`] only: a [`CompositeHarness`] steps the
+    /// scheduler's slots, and refuses a paced `Env`.
+    #[must_use]
+    pub const fn paced(self, kind: RefreshKind, gpu: Duration, depth: u32) -> Self {
+        Self {
+            paced: Some(PacedSurface { kind, gpu, depth }),
+            ..self
+        }
+    }
+
+    /// This window on a display refreshing every `period`.
+    #[must_use]
+    pub const fn with_period(self, period: Duration) -> Self {
+        Self { period, ..self }
     }
 
     /// This window at another size.
@@ -383,7 +422,7 @@ impl Harness {
         let mut attached_timings = None;
         let mut opened_on = env.background;
         let (host_calls, _wakes) = HostCallCell::counting(kui_host::window::WindowId::next());
-        let driver = HeadlessLoop::with_core(env.period, |wake| {
+        let make_core = |wake: &Arc<WakeSlot>| {
             let mut drawing = drawing;
             if let Some(drawing) = &mut drawing {
                 glyphs::wire(drawing, wake);
@@ -416,9 +455,17 @@ impl Harness {
                 attached_timings = core.take_timings();
             }
             attach(core)
-        })
-        .with_max_drawable_px(env.max_drawable_px)
-        .with_activity_flags(env.appearance.reduce_motion, env.appearance.low_power);
+        };
+        let driver = match env.paced {
+            Some(paced) => {
+                HeadlessLoop::paced_display_with_core(env.period, paced.kind, paced.gpu, make_core)
+                    .with_glass_depth(paced.depth)
+            }
+            None => HeadlessLoop::with_core(env.period, make_core),
+        };
+        let driver = driver
+            .with_max_drawable_px(env.max_drawable_px)
+            .with_activity_flags(env.appearance.reduce_motion, env.appearance.low_power);
         // The harness's own hub (or one attached in `root`), never registered:
         // no report reads it.
         #[cfg(feature = "metrics")]
@@ -871,6 +918,13 @@ impl Harness {
         self.driver.send(event);
     }
 
+    /// A paced window's display reaches the glass `depth` refreshes after
+    /// the first vsync after a present call from the next frame on
+    /// ([`HeadlessLoop::set_glass_depth`]).
+    pub fn set_glass_depth(&mut self, depth: u32) {
+        self.driver.set_glass_depth(depth);
+    }
+
     /// The OS colour scheme changes to `scheme`, as the main thread
     /// reports it (`F-219`); the next step delivers it.
     pub fn color_scheme(&self, scheme: SystemColorScheme) {
@@ -1287,12 +1341,17 @@ impl CompositeHarness {
     ///
     /// # Panics
     ///
-    /// When the window does not settle in 16 refreshes.
+    /// When the window does not settle in 16 refreshes, or when `env` is
+    /// paced ([`Env::paced`]): this harness steps the scheduler's slots.
     pub fn with_root<B: Body>(
         env: Env,
         config: Config,
         root: impl FnOnce(&mut SetupCx<'_>) -> B,
     ) -> Self {
+        assert!(
+            env.paced.is_none(),
+            "a CompositeHarness steps the slots: a paced Env is Harness's"
+        );
         // The frames' stamps count from the timing epoch: take it before
         // the clock's origin.
         kui_frame::timings::timing_epoch();
