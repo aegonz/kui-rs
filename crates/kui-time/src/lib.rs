@@ -49,7 +49,8 @@ pub enum Zone {
     NewYork,
     /// The system's zone, as [`prewarm`] or the last [`refresh_local`]
     /// resolved it (or as [`OffsetCache::new`] resolves it, when neither
-    /// has run).
+    /// has run). A `TZ` that Jiff cannot resolve gives a zone with no name
+    /// that reads as UTC.
     Local,
 }
 
@@ -108,9 +109,10 @@ pub fn prewarm() {
 ///
 /// Each window that hears the zone change calls it, then bumps its own zone
 /// epoch, off Paint. It reads files and the environment; calling it twice
-/// stores the same zone twice.
+/// stores the same zone twice. It holds the slot's lock from the reset to
+/// the store, so of two racing calls the later reader stores last.
 pub fn refresh_local() {
+    let mut slot = lock_local();
     jiff::tz::reset_system_time_zone_cache();
-    let local = TimeZone::system();
-    *lock_local() = Some(local);
+    *slot = Some(TimeZone::system());
 }

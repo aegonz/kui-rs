@@ -107,6 +107,16 @@ fn local_follows_tz() {
     );
 }
 
+/// Jiff names the system zone through its global database, which is the
+/// bundle only while Jiff's `tzdb-zoneinfo` feature is off (the workspace
+/// entry): with it, `Zone::Local` would read the machine's files while
+/// `Zone::NewYork` reads the bundle.
+#[test]
+fn the_system_zone_is_named_through_the_bundle() {
+    let db = format!("{:?}", jiff::tz::db());
+    assert!(db.contains("Bundled"), "{db}");
+}
+
 /// After the zone changes, `refresh_local` gives the next cache the new
 /// zone at once; a later `prewarm` leaves it.
 #[test]

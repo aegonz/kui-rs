@@ -51,7 +51,10 @@ unicode-segmentation = "1"
 # without which `TimeZone::system()` is `Etc/Unknown`, shown as UTC. The
 # other features are main's: `std`, the fat zone data and inlining. At least
 # 0.2.43, the first with `tz::reset_system_time_zone_cache` (kui-time's
-# `refresh_local`); 0.2.46 is what the plan read.
+# `refresh_local`). `tzdb-zoneinfo` must stay off (no crate may turn Jiff's
+# default features on): with it the system zone is named through the
+# machine's files while named zones come from the bundle (kui-time's
+# `tests/local_zone.rs` checks).
 jiff = { version = "0.2.46", default-features = false, features = [
     "std",
     "tz-fat",
