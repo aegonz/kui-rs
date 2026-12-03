@@ -13,9 +13,9 @@ const NS_PER_MS: i64 = 1_000_000;
 /// a 24-hour clock. A clock draws it beside the time, as its own label.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Meridiem {
-    /// Midnight to one millisecond before noon.
+    /// From midnight up to noon.
     Am,
-    /// Noon to one millisecond before midnight.
+    /// From noon up to midnight.
     Pm,
     /// A 24-hour clock.
     None,

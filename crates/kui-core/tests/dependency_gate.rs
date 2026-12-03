@@ -125,7 +125,7 @@ const CORE_FORBIDDEN: &[&str] = &[
 const CORE_ALLOWED: &[&str] = &["kui-records", "kui-text", "kui-types"];
 
 /// Crates the host must never reach: the core, the crates above it, and the
-/// clock's crate (MT-8).
+/// clock's crate and its Jiff (MT-8).
 const HOST_FORBIDDEN: &[&str] = &[
     "kui-core",
     "kui-app",
@@ -138,6 +138,7 @@ const HOST_FORBIDDEN: &[&str] = &[
     "kui-time",
     "kui-tokio",
     "kui-widgets",
+    "jiff",
 ];
 
 /// The async runtime and KUI's edge onto it: only `kui-tokio`, and the

@@ -17,6 +17,12 @@ const FALL: i64 = 1_793_512_800 * NS;
 
 #[test]
 fn a_clock_read_allocates_nothing() {
+    // The control: the counter counts this thread's allocations.
+    let start = Snapshot::now();
+    drop(std::hint::black_box(Box::new(7_u64)));
+    let boxed = Snapshot::now().since(start);
+    assert_eq!((boxed.allocs(), boxed.deallocs()), (1, 1), "control");
+
     prewarm();
     for zone in [Zone::NewYork, Zone::Local] {
         let mut cache = OffsetCache::new(zone);

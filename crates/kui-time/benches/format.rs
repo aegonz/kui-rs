@@ -53,7 +53,10 @@ impl Clock {
     fn read(&mut self) -> usize {
         self.at += 1_000_000;
         let local = self.zone.local_ns(black_box(self.at));
-        TimeFmt::COLUMN.write(local, &mut self.out).0
+        let len = TimeFmt::COLUMN.write(local, &mut self.out).0;
+        // The bytes are read: the write cannot be dropped.
+        black_box(&self.out);
+        len
     }
 
     /// The counts of [`SAMPLE`] reads after [`WARMUP`]; every read stays in
