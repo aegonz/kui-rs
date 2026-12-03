@@ -495,11 +495,10 @@ impl<C: Connect, P: Protocol<C>> Supervisor<C, P> {
 
     fn on_control(&mut self, control: Control) {
         if control.woke != self.seen.woke {
-            // The stream drops, `last_rx` clears and the state is stored
-            // and queued; only then the ack (§3.2).
+            // The stream drops and the state is stored and queued; only
+            // then `last_rx` clears and the ack (§3.2).
             self.feed(now(), Input::Woke);
-            self.probe.clear_last_rx();
-            self.probe.ack(control.woke);
+            self.probe.answer(control.woke);
         }
         if control.restart != self.seen.restart {
             self.feed(now(), Input::Restart);

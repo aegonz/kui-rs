@@ -1,14 +1,28 @@
 //! [`Probe`]: a link's facts, read from any thread with no lock and no
 //! mark, and the press guard [`fresh_at_press`] (MT-D1 §3.1, §3.4 R7).
+//!
+//! The wake's handling between the threads (the UI end's [`Probe::woke`],
+//! the supervisor's [`Probe::answer`] and the reads) is modelled under loom
+//! in `tests/loom_probe.rs` (F-599), which includes this file and
+//! `state.rs` by path, with loom's atomics through `crate::sync`. Under
+//! `cfg(loom_mutant = "...")` this file carries one deliberate bug, which
+//! those models must catch; no other build sets it.
 
 use std::fmt;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use kui_core::cells::Word;
 
 use super::state::{Gen, Phase, State, Why};
+use crate::sync::{Arc, AtomicU32, AtomicU64, Ordering};
+
+/// The ack's store: `Relaxed` in the `probe_relaxed_ack` mutant, so a
+/// reader that loads the ack need not see the stores before it.
+const ACK: Ordering = if cfg!(loom_mutant = "probe_relaxed_ack") {
+    Ordering::Relaxed
+} else {
+    Ordering::Release
+};
 
 /// The words a probe reads and the supervisor writes.
 struct Facts {
@@ -55,8 +69,15 @@ impl Probe {
     /// (unless Closed), else the published word.
     pub fn state(&self) -> State {
         let facts = &*self.0;
-        let acked = facts.acked.load(Ordering::Acquire);
-        let word = State::from_word(facts.word.load(Ordering::Acquire));
+        // The ack first: an ack seen makes every store before it seen.
+        let (acked, word) = if cfg!(loom_mutant = "probe_word_before_ack") {
+            let word = facts.word.load(Ordering::Acquire);
+            (facts.acked.load(Ordering::Acquire), word)
+        } else {
+            let acked = facts.acked.load(Ordering::Acquire);
+            (acked, facts.word.load(Ordering::Acquire))
+        };
+        let word = State::from_word(word);
         if facts.woke.load(Ordering::Acquire) != acked && word.phase() != Phase::Closed {
             return State::new(Phase::Stale, Why::Woke, word.attempt(), word.generation());
         }
@@ -67,8 +88,13 @@ impl Probe {
     /// after a wake, and while a wake is not yet handled.
     pub fn last_rx(&self) -> Option<Instant> {
         let facts = &*self.0;
-        let acked = facts.acked.load(Ordering::Acquire);
-        let raw = facts.last_rx.load(Ordering::Acquire);
+        let (acked, raw) = if cfg!(loom_mutant = "probe_rx_before_ack") {
+            let raw = facts.last_rx.load(Ordering::Acquire);
+            (facts.acked.load(Ordering::Acquire), raw)
+        } else {
+            let acked = facts.acked.load(Ordering::Acquire);
+            (acked, facts.last_rx.load(Ordering::Acquire))
+        };
         if raw == 0 || facts.woke.load(Ordering::Acquire) != acked {
             return None;
         }
@@ -93,26 +119,46 @@ impl Probe {
         self.0.last_rx.store(since + 1, Ordering::Release);
     }
 
-    /// No delivered item counts any more (a wake).
-    pub(crate) fn clear_last_rx(&self) {
-        self.0.last_rx.store(0, Ordering::Release);
-    }
-
     /// The newest item read is the `n`th.
     pub(crate) fn store_received(&self, n: u64) {
         self.0.received.store(n, Ordering::Release);
     }
 
     /// The UI's end saw its `woke`th wake: from here on, until the
-    /// supervisor acks it, the reads claim nothing fresh.
+    /// supervisor answers it, the reads claim nothing fresh. The UI end
+    /// writes only this counter: the word and `last_rx` have one writer,
+    /// the supervisor.
     pub(crate) fn woke(&self, woke: u32) {
+        if cfg!(loom_mutant = "probe_word_from_ui") {
+            // The UI end stores `Stale(Woke)` over the word and clears
+            // `last_rx` itself, racing the supervisor's own stores.
+            let word = State::from_word(self.0.word.load(Ordering::Acquire));
+            let stale = State::new(Phase::Stale, Why::Woke, word.attempt(), word.generation());
+            self.0.word.store(stale.to_word(), Ordering::Release);
+            self.0.last_rx.store(0, Ordering::Release);
+            return;
+        }
         self.0.woke.store(woke, Ordering::Release);
     }
 
-    /// The supervisor handled every wake up to the `woke`th: last, after
-    /// the stream's drop, `last_rx`'s clear and the word's store.
-    pub(crate) fn ack(&self, woke: u32) {
-        self.0.acked.store(woke, Ordering::Release);
+    /// The supervisor handled every wake up to the `woke`th, after the
+    /// stream's drop and the word's store: no delivered item counts any
+    /// more (`last_rx` clears), then the ack, last. Also while Closed: the
+    /// reads ignore a wake there, but a restart would read `Stale(Woke)`
+    /// until the next wake.
+    pub(crate) fn answer(&self, woke: u32) {
+        if cfg!(loom_mutant = "probe_ack_before_clear") {
+            self.0.acked.store(woke, ACK);
+            self.0.last_rx.store(0, Ordering::Release);
+            return;
+        }
+        self.0.last_rx.store(0, Ordering::Release);
+        if cfg!(loom_mutant = "probe_ack_skips_closed")
+            && State::from_word(self.0.word.load(Ordering::Relaxed)).phase() == Phase::Closed
+        {
+            return;
+        }
+        self.0.acked.store(woke, ACK);
     }
 }
 
@@ -143,7 +189,7 @@ pub fn fresh_at_press(probe: &Probe, desk: (Phase, Gen), row_gen: Gen, keys_gen:
         && keys_gen == generation
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 mod tests {
     use std::time::Instant;
 
@@ -193,7 +239,7 @@ mod tests {
             !fresh_at_press(&probe, (Phase::Live, g), g, g),
             "a wake unanswered"
         );
-        probe.ack(1);
+        probe.answer(1);
         assert!(fresh_at_press(&probe, (Phase::Live, g), g, g));
     }
 }
