@@ -39,7 +39,12 @@
 //!   running call's stale `Lost` keeps it until `forget`; a final late
 //!   answer frees the row; calls made `release_cancelled` free the row at
 //!   the cancel; `Rows::keep` holds an app's row from another key until
-//!   `forget`.
+//!   `forget`; a key's re-arm keeps its row's wait for a cancelled answer;
+//!   a stale apply marks the rows only when it ends a wait.
+//! - F-603's independent review: a timed-out create retried into the hard
+//!   cancel, the soft cancel or an `App` error stays unsure and kept (F);
+//!   the race accounts for every request sent (G); an answer the last ack
+//!   folds into is settled, not late (J).
 
 use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -338,6 +343,26 @@ impl Rig {
     /// Whether `key`'s row is kept from another key's start.
     fn kept(&mut self, key: Key) -> Option<bool> {
         self.read(|s, lease| s.rows.get(lease).row(key).map(Row::is_kept))
+    }
+
+    /// Whether `key`'s row is unsure.
+    fn unsure(&mut self, key: Key) -> Option<bool> {
+        self.read(|s, lease| s.rows.get(lease).row(key).map(Row::is_unsure))
+    }
+
+    /// The rows' revision.
+    fn revision(&mut self) -> u32 {
+        self.read(|s, lease| s.rows.revision(lease))
+    }
+
+    /// Waits until the desk's scope has no task left: the server has
+    /// dropped, its acks pushed but not applied.
+    fn ended(&mut self) {
+        let until = Instant::now() + SOON;
+        while self.read(|s, lease| s.tasks.get(lease).live()) > 0 {
+            assert!(Instant::now() < until, "the server's task lived on");
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     /// The late answers the desk took.
@@ -793,7 +818,7 @@ fn learn_refuses_a_key_another_row_holds_and_a_second_second_key() {
     let runtime = workers(2);
     let gates = Arc::new(Gates::default());
     let started = Arc::new(Mutex::new(Vec::new()));
-    let (dropped, _gone) = mpsc::channel();
+    let (dropped, gone) = mpsc::channel();
     let mut rig = Rig::new(
         &runtime,
         3,
@@ -837,6 +862,15 @@ fn learn_refuses_a_key_another_row_holds_and_a_second_second_key() {
     );
     assert_eq!(rig.found(Press(1)), Some(Remote::Idle));
     assert_eq!(rig.cancel(Order(7)), Ok(None), "nothing pending");
+    // The server takes the cancel and drops `a`'s call before the gate
+    // opens: a call woken before its cancel is taken answers on its own
+    // (the round polls the calls in flight first), and would take the
+    // permit meant for `again`.
+    assert_eq!(
+        gone.recv_timeout(SOON).as_deref(),
+        Ok("a"),
+        "a's call dropped"
+    );
     // A start by the second key runs the handler with the row's first key.
     gates.open(Press(1), 1);
     assert_eq!(rig.start(Order(7), "again"), Ok(ReqId::new(3)));
@@ -1770,6 +1804,186 @@ fn a_cancelled_rows_final_late_answer_frees_it() {
     assert_eq!(rig.settled(Press(2)), ready(2, "b"));
 }
 
+/// A handler that answers each body at once, except `slow`, which runs
+/// until it is dropped, and `app`, which fails with the handler's own
+/// error.
+fn slow_or_app(
+    _: Key,
+    body: String,
+) -> std::pin::Pin<Box<dyn Future<Output = Result<String, String>> + Send>> {
+    Box::pin(async move {
+        match body.as_str() {
+            "slow" => std::future::pending().await,
+            "app" => Err("refused".to_owned()),
+            _ => Ok(body),
+        }
+    })
+}
+
+/// F-603's independent review, point F: a create that timed out may have
+/// gone out. Its key's retry, untaken when the scope's hard cancel ends the
+/// server, is answered `Closed`; the row reads `Closed` but stays unsure
+/// and kept, so another key's start is refused `Full`, until the desk
+/// forgets it.
+#[test]
+fn a_timed_out_row_retried_into_the_hard_cancel_stays_unsure() {
+    let runtime = workers(1);
+    let opts = Serve::default().timeout(Duration::from_millis(50));
+    let mut rig = Rig::new(&runtime, 1, opts, false, slow_or_app);
+    assert_eq!(rig.start(Press(1), "slow"), Ok(ReqId::new(1)));
+    assert_eq!(rig.failed(Press(1)), Failure::TimedOut);
+    assert_eq!(rig.unsure(Press(1)), Some(true));
+    let release = hold(&runtime);
+    assert_eq!(
+        rig.start(Press(1), "retry"),
+        Ok(ReqId::new(2)),
+        "its own row"
+    );
+    rig.update(|s| s.tasks.get_mut().cancel());
+    drop(release);
+    assert_eq!(rig.failed(Press(1)), Failure::Closed, "the retry never ran");
+    assert_eq!(
+        (rig.unsure(Press(1)), rig.kept(Press(1))),
+        (Some(true), Some(true)),
+        "the first may have gone out"
+    );
+    let before = rig.table();
+    assert_eq!(rig.start(Press(2), "b"), Err(Refused::Closed));
+    assert_eq!(rig.table(), before, "nothing changed");
+}
+
+/// Point F with the soft cancel: the retry of a timed-out create is
+/// drained `Closed` within the scope's grace; the row stays unsure.
+#[test]
+fn a_timed_out_row_retried_into_the_soft_cancel_stays_unsure() {
+    let runtime = workers(1);
+    let opts = Serve::default().timeout(Duration::from_millis(50));
+    let grace = Duration::from_millis(500);
+    let mut rig = Rig::with_grace(&runtime, 1, opts, false, grace, slow_or_app);
+    assert_eq!(rig.start(Press(1), "slow"), Ok(ReqId::new(1)));
+    assert_eq!(rig.failed(Press(1)), Failure::TimedOut);
+    let release = hold(&runtime);
+    assert_eq!(rig.start(Press(1), "retry"), Ok(ReqId::new(2)));
+    rig.update(|s| s.tasks.get_mut().cancel());
+    drop(release);
+    assert_eq!(rig.failed(Press(1)), Failure::Closed, "drained, never run");
+    assert_eq!(
+        (rig.unsure(Press(1)), rig.kept(Press(1))),
+        (Some(true), Some(true))
+    );
+}
+
+/// Point F with the handler's own error: a timed-out create retried into
+/// an `App` failure stays unsure, so on a full table another key's start
+/// is refused `Full`, changing nothing; once forgotten, the row is taken.
+#[test]
+fn a_timed_out_row_retried_into_an_app_error_stays_unsure_and_the_table_full() {
+    let runtime = workers(2);
+    let opts = Serve::default().timeout(Duration::from_millis(50));
+    let mut rig = Rig::new(&runtime, 1, opts, false, slow_or_app);
+    assert_eq!(rig.start(Press(1), "slow"), Ok(ReqId::new(1)));
+    assert_eq!(rig.failed(Press(1)), Failure::TimedOut);
+    assert_eq!(rig.start(Press(1), "app"), Ok(ReqId::new(2)));
+    assert_eq!(rig.failed(Press(1)), Failure::App("refused".to_owned()));
+    assert_eq!(rig.unsure(Press(1)), Some(true));
+    let before = rig.table();
+    assert_eq!(rig.start(Press(2), "b"), Err(Refused::Full));
+    assert_eq!(rig.table(), before, "nothing changed");
+    assert!(rig.edit_rows(|rows| rows.forget(Press(1))), "reconciled");
+    assert_eq!(rig.start(Press(2), "b"), Ok(ReqId::new(3)));
+    assert_eq!(rig.settled(Press(2)), ready(3, "b"));
+}
+
+/// F-603's independent review, point J: an answer the server's last ack
+/// folds into settles its row, so it is not late. A value settles, the
+/// key's re-arm answers while the window applies nothing, and the scope's
+/// hard cancel ends the server: the last ack folds into that answer.
+#[test]
+fn a_settled_answer_the_last_ack_folds_into_is_not_late() {
+    let runtime = workers(2);
+    let started = Arc::new(Mutex::new(Vec::new()));
+    let mut rig = Rig::new(&runtime, 1, Serve::default(), false, echo(&started));
+    assert_eq!(rig.start(Press(1), "a"), Ok(ReqId::new(1)));
+    assert_eq!(rig.settled(Press(1)), ready(1, "a"));
+    assert_eq!(rig.start(Press(1), "b"), Ok(ReqId::new(2)));
+    logged(&started, 2);
+    std::thread::sleep(Duration::from_millis(20));
+    rig.update(|s| s.tasks.get_mut().cancel());
+    rig.ended();
+    rig.gone();
+    assert_eq!(
+        rig.applied(),
+        [Applied::Settled(Press(1)), Applied::Gone(Some(Press(1)))]
+    );
+    assert_eq!(rig.found(Press(1)), Some(ready(2, "b")));
+    assert!(rig.late().is_empty(), "late: {:?}", rig.late());
+}
+
+/// A key's re-arm of its row while it waits for a cancelled request's
+/// answer keeps the wait: that answer, applied after the re-arm, still
+/// ends it. A `Lost` (the call cancelled while it ran) makes the row
+/// unsure, and the retry's value does not clear that; a value (the call
+/// had answered) leaves the row free once the retry settles. The stale
+/// apply that ends a wait marks the rows.
+#[test]
+fn a_re_armed_row_keeps_the_wait_for_its_cancelled_answer() {
+    let runtime = workers(2);
+    let started = Arc::new(Mutex::new(Vec::new()));
+    let mut rig = Rig::new(&runtime, 2, Serve::default(), false, echo_or_slow(&started));
+    assert_eq!(rig.start(Press(1), "slow"), Ok(ReqId::new(1)));
+    logged(&started, 1);
+    assert_eq!(rig.cancel(Press(1)), Ok(Some(ReqId::new(1))));
+    assert_eq!(rig.start(Press(1), "b"), Ok(ReqId::new(2)), "re-armed");
+    assert_eq!(rig.settled(Press(1)), ready(2, "b"));
+    assert!(
+        rig.applied()
+            .contains(&Applied::Stale { req: ReqId::new(1) }),
+        "{:?}",
+        rig.applied()
+    );
+    assert_eq!(rig.late(), [(ReqId::new(1), Err(Failure::Lost))]);
+    assert_eq!(
+        (rig.unsure(Press(1)), rig.kept(Press(1))),
+        (Some(true), Some(true)),
+        "its first may have gone out"
+    );
+    assert_eq!(rig.start(Press(2), "c"), Ok(ReqId::new(3)));
+    logged(&started, 3);
+    std::thread::sleep(Duration::from_millis(20));
+    assert_eq!(rig.cancel(Press(2)), Ok(Some(ReqId::new(3))));
+    assert_eq!(rig.start(Press(2), "d"), Ok(ReqId::new(4)), "re-armed");
+    assert_eq!(rig.kept(Press(2)), Some(true), "waits for 3's answer");
+    let before = rig.revision();
+    rig.stale(3);
+    assert_ne!(rig.revision(), before, "the wait's end marked the rows");
+    assert_eq!(rig.settled(Press(2)), ready(4, "d"));
+    assert_eq!(
+        (rig.unsure(Press(2)), rig.kept(Press(2))),
+        (Some(false), Some(false)),
+        "3 answered: free"
+    );
+}
+
+/// A stale apply on a row that waits for nothing (calls made
+/// `release_cancelled`) changes no row and marks nothing.
+#[test]
+fn a_stale_apply_on_a_row_that_waits_for_nothing_marks_nothing() {
+    let runtime = workers(2);
+    let started = Arc::new(Mutex::new(Vec::new()));
+    let mut rig = Rig::new(&runtime, 1, Serve::default(), false, echo(&started));
+    rig.update(|s| {
+        let calls = s.calls.get_mut().take().expect("the calls");
+        *s.calls.get_mut() = Some(calls.release_cancelled());
+    });
+    assert_eq!(rig.start(Press(1), "a"), Ok(ReqId::new(1)));
+    logged(&started, 1);
+    std::thread::sleep(Duration::from_millis(20));
+    assert_eq!(rig.cancel(Press(1)), Ok(Some(ReqId::new(1))));
+    let before = rig.revision();
+    rig.stale(1);
+    assert_eq!(rig.revision(), before, "nothing marked");
+}
+
 /// F-609: calls made `release_cancelled` (a search, a quote) free a row at
 /// its cancel: another key's start takes it before its late answer comes,
 /// and that answer settles nothing.
@@ -1863,16 +2077,21 @@ kui_core::state! {
     struct Racer {
         rows: Local<Rows<u32, u64, ()>>,
         calls: Untracked<Calls<u32, u64, u64, ()>>,
-        /// Each ack's apply, with the row it settled, if any.
-        acks: Untracked<Vec<(Applied<u32>, Option<Remote<u64, ()>>)>>,
+        /// Each ack's apply, with the row it settled, if any, and its late
+        /// answer.
+        acks: Untracked<RaceAcks>,
     }
 }
 
 /// One snapshot of a row: its start's stamp and its state.
 type Snap = Option<(ReqId, Remote<u64, ()>)>;
 
-/// Each ack the race's desk applied, with the row it settled, if any.
-type RaceAcks = Vec<(Applied<u32>, Option<Remote<u64, ()>>)>;
+/// Each ack the race's desk applied, with the row it settled, if any, and
+/// its late answer ([`Ack::late`]).
+type RaceAcks = Vec<(Applied<u32>, Option<Remote<u64, ()>>, Option<Late>)>;
+
+/// A late answer: its request and result.
+type Late = (ReqId, Result<u64, Failure<()>>);
 
 /// A window with one `Racer` of four rows, served in `scope` by a handler
 /// that logs each body it gets and answers it after one yield.
@@ -1905,7 +2124,8 @@ fn racer(scope: &mut Scope, ran: &Arc<Mutex<Vec<u64>>>) -> (Harness, StateId<Rac
                     .edit_if(marks, |rows| (rows.get(key).cloned(), false)),
                 _ => None,
             };
-            s.acks.get_mut().push((applied, row));
+            let late = ack.late().map(|(req, result)| (req, result.clone()));
+            s.acks.get_mut().push((applied, row, late));
         });
         st
     });
@@ -1931,7 +2151,7 @@ fn race_settled(harness: &mut Harness, st: StateId<Racer>, round: u64) -> RaceAc
             let acks = s.acks.get(&lease);
             let gone = acks
                 .iter()
-                .any(|(applied, _)| matches!(applied, Applied::Gone(_)));
+                .any(|(applied, ..)| matches!(applied, Applied::Gone(_)));
             if gone && s.rows.get(&lease).pending() == 0 {
                 return acks.clone();
             }
@@ -2006,10 +2226,25 @@ fn race_round(runtime: &tokio::runtime::Runtime, round: u64) -> [usize; 3] {
     }
     let mut answered_closed = 0;
     let mut answered = Vec::new();
-    for (applied, row) in &acks {
-        let req = match (applied, row) {
-            (Applied::Stale { req }, _) => *req,
-            (_, Some(Remote::Ready { req, .. } | Remote::Failed { req, .. })) => *req,
+    for (applied, row, late) in &acks {
+        assert!(
+            !matches!(
+                row,
+                Some(Remote::Failed {
+                    error: Failure::Lost,
+                    ..
+                })
+            ),
+            "round {round}: a row failed Lost within the grace: {applied:?} {row:?}"
+        );
+        let req = match (applied, row, late) {
+            (Applied::Stale { req }, _, Some((answered, _))) => {
+                assert_eq!(answered, req, "round {round}: its own late answer");
+                *req
+            }
+            (Applied::Stale { req }, ..) => panic!("round {round}: stale {req:?}, no late answer"),
+            (_, Some(Remote::Ready { req, .. } | Remote::Failed { req, .. }), _) => *req,
+            (Applied::Gone(None), _, Some((req, _))) => *req,
             _ => continue,
         };
         answered.push(req.get());
@@ -2033,6 +2268,13 @@ fn race_round(runtime: &tokio::runtime::Runtime, round: u64) -> [usize; 3] {
     answered.sort_unstable();
     let twice: Vec<_> = answered.windows(2).filter(|w| w[0] == w[1]).collect();
     assert!(twice.is_empty(), "round {round}: answered twice: {twice:?}");
+    // F-609: one final answer each, settled or stale.
+    let mut sent_reqs: Vec<u64> = sent.iter().map(|(req, _)| req.get()).collect();
+    sent_reqs.sort_unstable();
+    assert_eq!(
+        answered, sent_reqs,
+        "round {round}: a sent request unanswered"
+    );
     assert!(harness.edit(|lease| lease.remove_state(st)));
     [ran.len(), refused.len(), answered_closed]
 }
@@ -2047,12 +2289,17 @@ fn race_round(runtime: &tokio::runtime::Runtime, round: u64) -> [usize; 3] {
 /// - every row that settled `Closed` was a start the handler never got;
 /// - every ack names a request a start returned (a refused stamp never
 ///   reaches the server), no request is answered twice, and no row is left
-///   pending.
+///   pending;
+/// - every request sent is answered exactly once (F-609): its row settled,
+///   or stale with its late answer (a cancelled call's own, or `Lost`);
+///   no row settles `Lost`, since the grace lets every call answer.
 ///
 /// The drained-`Closed` path is reached in some rounds only (a count is
 /// printed, not asserted). The server's drop is not raced here (the 5 s
 /// grace lets every call answer first): its paths are pinned by the
-/// deterministic tests below and the queue's loom model.
+/// deterministic tests below and the calls' loom model
+/// (`tests/loom_calls.rs`), whose window drains the inbox while the server
+/// drops.
 #[test]
 fn starts_and_cancels_racing_the_close_on_real_threads_change_nothing_when_refused() {
     let runtime = workers(2);

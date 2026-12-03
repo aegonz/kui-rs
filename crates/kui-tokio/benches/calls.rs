@@ -12,12 +12,14 @@
 //!   a ready handler run and its ack pushed. The frame that applies the ack
 //!   is untimed. One thread: it times the current-thread runtime's entry
 //!   and exit, not a wake across threads.
-//! - `calls/cancel_late` (F-609): the late path whole. Key 0's start, the
-//!   server's answer pushed, a cancel in a frame before that answer is
-//!   applied (the row kept for it), and the frame that applies it stale
-//!   (the stamp cleared, the row free again) and reads it through
-//!   `Ack::late`, as an order desk reads a late 201's id. Timed from the
-//!   start to the end of that frame.
+//! - `calls/cancel_late` (F-609): the late path of an answer pushed before
+//!   its cancel. Key 0's start, the server's answer pushed, a cancel in a
+//!   frame before that answer is applied (the row kept for it), and the
+//!   frame that applies it stale (the stamp cleared, the row free again)
+//!   and reads it through `Ack::late`, as an order desk reads a late 201's
+//!   id. Timed from the start to the end of that frame. A call cancelled
+//!   while it runs (its `Lost` through the server's owed answers) is not
+//!   timed here.
 //!
 //! Each row prints one `[alloc-totals]` record over a fixed sample after a
 //! warm-up, the frames that apply the acks included, so its counts are

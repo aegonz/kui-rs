@@ -81,8 +81,8 @@ bytes.workspace = true
 # The loom models of the outbox (`tests/loom_outbox.rs`), of the link
 # probe's wake handling (`tests/loom_probe.rs`) and of the keyed calls
 # (`tests/loom_calls.rs`), which only a `RUSTFLAGS="--cfg loom"` build
-# compiles. The version kui-core's and
-# kui-frame's models use, so the lock file gains no package.
+# compiles. The version kui-core's and kui-frame's models use, so the lock
+# file gains no package.
 [target.'cfg(loom)'.dev-dependencies]
 loom = { version = "=0.7.2", features = ["checkpoint"] }
 
