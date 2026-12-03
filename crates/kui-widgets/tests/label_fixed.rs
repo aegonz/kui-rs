@@ -543,9 +543,9 @@ fn mixed_window(width: u32) -> MixedWindow {
 }
 
 impl MixedWindow {
-    fn write(&mut self, write: impl FnOnce(&mut Mixed, &mut Marks)) {
+    fn write(&mut self, write: impl FnOnce(&mut Mixed, &mut Marks)) -> Visits {
         self.phases.lease().update(self.st, write);
-        let _ = step(&mut self.phases, &mut self.delta);
+        step(&mut self.phases, &mut self.delta)
     }
 
     /// Every slotted label's glyphs by key, in the view's order.
@@ -583,7 +583,7 @@ fn every_checked_value_draws_the_mark_when_too_long() {
     fits(&w, w.three, 1, "7 in 3");
     fits(&w, w.long, 48, "48 ones in 48");
 
-    w.write(|m, marks| {
+    let _ = w.write(|m, marks| {
         m.count.set(marks, 12_345);
         m.ratio.set(marks, 1_234.567_8);
         m.name.set(marks, Text::from("ABCD"));
@@ -597,7 +597,7 @@ fn every_checked_value_draws_the_mark_when_too_long() {
     assert_eq!(glyphs(&w.phases, w.three), reference[..3], "12.5 in 3");
     assert_eq!(glyphs(&w.phases, w.long), reference, "49 ones in 48");
 
-    w.write(|m, marks| {
+    let _ = w.write(|m, marks| {
         m.count.set(marks, 9_999);
         m.price.set(marks, fx(15, 1));
     });
@@ -610,7 +610,9 @@ fn every_checked_value_draws_the_mark_when_too_long() {
 /// In a parent narrower than any of them, every value that fits its slot
 /// draws whole, glyph for glyph as in a wide window: an integer and a
 /// `Fixed` through the numeric path, an `f64` and a text through the text
-/// path. The control: the reference `####`, drawn as bounded text, is cut.
+/// path. Ticks of an integer and an `f64` (figures, in the table) run Paint
+/// alone and shape nothing. The control: the reference `####`, drawn as
+/// bounded text, is cut.
 #[test]
 fn every_checked_value_that_fits_draws_whole_in_a_squeezed_parent() {
     let wide = mixed_window(800);
@@ -621,7 +623,23 @@ fn every_checked_value_that_fits_draws_whole_in_a_squeezed_parent() {
         keyed_glyphs(&wide.phases, wide.mark),
         "the control: `####` drawn as bounded text is cut"
     );
-    narrow.write(|m, marks| {
+    let shapes = narrow.phases.text().expect("text").shape_invocations();
+    // 3.5 to 8.5: each a new value of three characters.
+    for k in 1..=6_u32 {
+        let v = narrow.write(|m, marks| {
+            m.count.set(marks, 4_321 + k);
+            m.ratio.set(marks, f64::from(k) + 2.5);
+        });
+        assert_eq!(lanes(v), [0, 0, 0, 2], "tick {k}");
+        let drawn = narrow.slotted();
+        assert_eq!((drawn[0].len(), drawn[1].len()), (4, 3), "tick {k}");
+    }
+    assert_eq!(
+        narrow.phases.text().expect("text").shape_invocations(),
+        shapes,
+        "no tick shapes"
+    );
+    let _ = narrow.write(|m, marks| {
         m.count.set(marks, 4_321);
         m.ratio.set(marks, -0.25);
         m.name.set(marks, Text::from("XYZ"));

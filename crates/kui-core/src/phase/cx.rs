@@ -2133,7 +2133,10 @@ impl PaintCx<'_> {
     /// holds (the value in a `Label::fixed_chars` slot), where an ellipsizing
     /// style must never cut a figure; an eligible single-line numeric style
     /// places it from the [`NumericFace`](kui_text::NumericFace) table with
-    /// zero shapes, however narrow the box.
+    /// zero shapes, however narrow the box. Its Measure counterpart is
+    /// [`MeasureCx::numeric`] (unbounded too, so a text it shapes is the
+    /// shape this draws); a text measured with [`MeasureCx::text`] under a
+    /// width bound is another shape-cache entry, shaped again on first draw.
     ///
     /// # Panics
     ///

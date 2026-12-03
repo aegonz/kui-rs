@@ -10,10 +10,12 @@
 //! unit that takes its address, which is what the lens `fn`s'
 //! `#[inline(never)]` stops; the bench profile is the one that splits the
 //! two modules into two units, and fails without it. Its control, a small
-//! `fn` with no `#[inline(never)]` taken in both modules, says whether an
-//! optimised build did: one address prints an `INCONCLUSIVE: ` line. A debug
-//! build (one address, always) proves nothing of it and says nothing, so the
-//! floor's debug test steps count no inconclusive run for it.
+//! `fn` with no `#[inline(never)]` reached in both modules as a lens `fn`
+//! is (through a small lens-making helper), says whether an optimised build
+//! did: one lens prints an `INCONCLUSIVE: ` line. A debug build (one
+//! address in the floor's debug build, measured) proves nothing of it and
+//! says nothing, so the floor's debug test steps count no inconclusive run
+//! for it.
 
 use std::io::Write as _;
 
@@ -61,8 +63,12 @@ fn plain_row(desk: &Desk, at: u32) -> &Local<u32> {
     &desk.rows[at as usize]
 }
 
-/// An element `fn`, as a lens holds it.
-type RowFn = fn(&Desk, u32) -> &Local<u32>;
+/// The control's lens, made by a small helper as `state!`'s `rows_at` makes
+/// the subject's, so the control's `fn` reaches each module the way the
+/// subject's does.
+fn plain_at(st: StateId<Desk>, at: u32) -> LensAt<Desk, Local<u32>> {
+    LensAt::new(st, plain_row, at)
+}
 
 fn desk(phases: &mut Phases) -> StateId<Desk> {
     phases.lease().insert_state(|cx| Desk {
@@ -132,22 +138,22 @@ fn lens_at_mut_reads_as_the_plain_lens_and_writes_its_element() {
 /// The two lenses one `state!` makes per marked field, and a hand-written
 /// element `fn`, each taken in two modules: equal. In a build that copies
 /// small `fn`s into each codegen unit, a lens `fn` without
-/// `#[inline(never)]` gives two addresses here. The control, `plain_row`
-/// taken in both modules, gives two addresses only in such a build; one
-/// address in an optimised build means this run proved nothing of it, and
-/// says so.
+/// `#[inline(never)]` gives two addresses here. The control, a lens of
+/// `plain_row` made in both modules, gives two addresses only in such a
+/// build; equal control lenses in an optimised build mean this run proved
+/// nothing of it, and say so.
 #[test]
 fn macro_lenses_equal_themselves_across_two_modules() {
-    if cfg!(not(debug_assertions)) && std::ptr::fn_addr_eq(left::plain(), right::plain()) {
+    let mut phases = Phases::new(Config::default(), || {}, ());
+    let st = desk(&mut phases);
+    if cfg!(not(debug_assertions)) && left::plain(st, 1) == right::plain(st, 1) {
         let _ = writeln!(
             std::io::stderr().lock(),
             "INCONCLUSIVE: lens_at's two modules share one codegen unit, or this build copies no \
-             small fn into each (the control `plain_row` has one address): the lens fns' \
+             small fn into each (the control's `plain_row` lenses are equal): the lens fns' \
              identity across codegen units is not tested by this run"
         );
     }
-    let mut phases = Phases::new(Config::default(), || {}, ());
-    let st = desk(&mut phases);
     assert_eq!(left::index(st, 1), right::index(st, 1));
     assert_eq!(left::rows(st, 3), right::rows(st, 3));
     assert_eq!(left::count(st), right::count(st));
@@ -160,12 +166,12 @@ fn macro_lenses_equal_themselves_across_two_modules() {
 }
 
 mod left {
-    use super::{Desk, LensAt, Local, RowFn, StateId, plain_row, row};
+    use super::{Desk, LensAt, Local, StateId, plain_at, row};
     use kui_core::phase::Lens;
 
     #[inline(never)]
-    pub fn plain() -> RowFn {
-        plain_row
+    pub fn plain(st: StateId<Desk>, at: u32) -> LensAt<Desk, Local<u32>> {
+        plain_at(st, at)
     }
 
     #[inline(never)]
@@ -190,12 +196,12 @@ mod left {
 }
 
 mod right {
-    use super::{Desk, LensAt, Local, RowFn, StateId, plain_row, row};
+    use super::{Desk, LensAt, Local, StateId, plain_at, row};
     use kui_core::phase::Lens;
 
     #[inline(never)]
-    pub fn plain() -> RowFn {
-        plain_row
+    pub fn plain(st: StateId<Desk>, at: u32) -> LensAt<Desk, Local<u32>> {
+        plain_at(st, at)
     }
 
     #[inline(never)]
