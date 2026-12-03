@@ -3,9 +3,13 @@
 //! parent narrower than it, and a value too long for its slot, of any type
 //! KUI checks, draws the overflow mark, whole, in a slot that holds it), a
 //! label bound to one element of an array of cells (`LensAt`), and a text
-//! field written through a `LensAtMut`.
+//! field written through a `LensAtMut`. A value the numeric table places
+//! fits its slot by width too, and slotted ticks allocate nothing (counted
+//! by `kui-counters`' allocator for this thread).
 
 use std::sync::{Arc, OnceLock};
+
+use kui_counters::alloc::{Counting, Snapshot};
 
 use kui_core::cells::Local;
 use kui_core::layout::Flex;
@@ -21,6 +25,9 @@ use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextOverflow, TextStyle};
 use kui_widgets::{
     Component, FieldSource, FieldState, Label, LabelBody, Text, TextField, Theme, Token, Ui,
 };
+
+#[global_allocator]
+static ALLOC: Counting = Counting::untagged();
 
 const THEME: Theme = kui_widgets::probe::THEME;
 
@@ -457,6 +464,8 @@ kui_core::state! {
         price: Local<Fixed>,
         /// In a slot of 49, which holds 48.
         long: Local<Text>,
+        /// In a slot of 5: a figure with `%`, wider than a figure.
+        pct: Local<Text>,
     }
 }
 
@@ -476,6 +485,7 @@ impl Component for MixedView {
             ui.add(Label::of(Mixed::price(st), n).fixed_chars(1));
             ui.add(Label::of(Mixed::price(st), n).fixed_chars(3));
             ui.add(Label::of(Mixed::long(st), n).fixed_chars(49));
+            ui.add(Label::of(Mixed::pct(st), n).fixed_chars(5));
             ui.add(Label::text(Text::from("####"), n).ink(Token::Warning));
         });
     }
@@ -499,6 +509,7 @@ struct MixedWindow {
     one: NodeId,
     three: NodeId,
     long: NodeId,
+    pct: NodeId,
     /// The reference `####`, drawn as text.
     mark: NodeId,
 }
@@ -518,6 +529,7 @@ fn mixed_window(width: u32) -> MixedWindow {
             name: cx.local(Text::from("AB")),
             price: cx.local(fx(7, 0)),
             long: cx.local(ones(48)),
+            pct: cx.local(Text::from("+1234")),
         });
         (themes, st)
     };
@@ -533,6 +545,7 @@ fn mixed_window(width: u32) -> MixedWindow {
         ratio: nodes_of::<LabelBody<Lens<Mixed, Local<f64>>>>(&phases)[0],
         name: texts[0],
         long: texts[1],
+        pct: texts[2],
         one: prices[0],
         three: prices[1],
         mark: nodes_of::<LabelBody<Text>>(&phases)[0],
@@ -648,6 +661,118 @@ fn every_checked_value_that_fits_draws_whole_in_a_squeezed_parent() {
     let drawn = narrow.slotted();
     let lens: Vec<usize> = drawn.iter().map(Vec::len).collect();
     assert_eq!(lens, [4, 5, 3, 1, 1, 48]);
+}
+
+/// A value the numeric table places fits its slot by width as well as by
+/// count (MT-6 review M-5): `+123%` has the five characters a slot of five
+/// holds, but `%` is wider than a figure, so it passes the slot and draws
+/// the mark, glyph for glyph the reference `####`, in a wide parent and in
+/// a squeezed one. `+1234`, as wide as the slot, draws, and so does `+12%`.
+/// The control: a shaped text fits by count alone (`XYZ` in a slot of 3,
+/// though `X` is wider than a figure).
+#[test]
+fn a_table_figure_wider_than_its_slot_draws_the_mark() {
+    let reference = {
+        let w = mixed_window(800);
+        keyed_glyphs(&w.phases, w.mark)
+    };
+    assert_eq!(reference.len(), 4);
+    for width in [800, 6] {
+        let mut w = mixed_window(width);
+        assert_eq!(
+            keyed_glyphs(&w.phases, w.pct).len(),
+            5,
+            "+1234 in 5, {width} pt"
+        );
+        let _ = w.write(|m, marks| {
+            m.pct.set(marks, Text::from("+123%"));
+        });
+        assert_eq!(
+            keyed_glyphs(&w.phases, w.pct),
+            reference,
+            "+123% in 5, {width} pt"
+        );
+        let _ = w.write(|m, marks| {
+            m.pct.set(marks, Text::from("+12%"));
+            m.name.set(marks, Text::from("XYZ"));
+        });
+        let drawn = keyed_glyphs(&w.phases, w.pct);
+        assert_eq!(drawn.len(), 4, "+12% in 5, {width} pt");
+        assert!(
+            drawn.iter().all(|g| g.1 != reference[0].1),
+            "in its own ink"
+        );
+        assert_eq!(
+            keyed_glyphs(&w.phases, w.name).len(),
+            3,
+            "XYZ in 3, {width} pt"
+        );
+        assert_eq!(w.phases.recheck_paint(), []);
+    }
+}
+
+/// Slotted ticks in a parent narrower than every slot allocate nothing and
+/// shape nothing: an integer, an `f64` (written through its `Display`) and
+/// a `Fixed` in slots of one and three, drawing their figures whole or, on
+/// every fourth tick, the overflow mark whole, both unbounded. Each tick
+/// runs the four labels' Paint alone; the frames are counted by this
+/// thread's allocator, the glyphs checked after each.
+#[test]
+fn slotted_ticks_in_a_squeezed_parent_allocate_and_shape_nothing() {
+    let warning = {
+        let w = mixed_window(800);
+        glyphs(&w.phases, w.mark)[0].1
+    };
+    let mut w = mixed_window(6);
+    let values = |k: u32| {
+        if k % 4 == 3 {
+            (10_000 + k, 1_234.567_8, fx(125, 1))
+        } else {
+            (1_000 + k, f64::from(k) + 0.25, fx(i64::from(k % 10), 0))
+        }
+    };
+    let tick = |w: &mut MixedWindow, k: u32| {
+        let (count, ratio, price) = values(k);
+        let before = Snapshot::now();
+        let v = w.write(|m, marks| {
+            m.count.set(marks, count);
+            m.ratio.set(marks, ratio);
+            m.price.set(marks, price);
+        });
+        (Snapshot::now().since(before).allocs(), v)
+    };
+    for k in 0..8 {
+        let _ = tick(&mut w, k);
+    }
+    let shapes = w.phases.text().expect("text").shape_invocations();
+    let mut allocs = 0;
+    for k in 8..72 {
+        let (made, v) = tick(&mut w, k);
+        allocs += made;
+        assert_eq!(lanes(v), [0, 0, 0, 4], "tick {k}");
+        let drawn = |node| glyphs(&w.phases, node);
+        let marked = |node, n: usize| {
+            let g = drawn(node);
+            g.len() == n && g.iter().all(|g| g.1 == warning)
+        };
+        if k % 4 == 3 {
+            assert!(marked(w.count, 4), "the mark in 4, tick {k}");
+            assert!(marked(w.ratio, 4), "the mark in 6, tick {k}");
+            assert!(marked(w.one, 1), "the mark in 1, tick {k}");
+            assert!(marked(w.three, 3), "the mark in 3, tick {k}");
+        } else {
+            let ratio = (f64::from(k) + 0.25).to_string().len();
+            assert_eq!(drawn(w.count).len(), 4, "tick {k}");
+            assert_eq!(drawn(w.ratio).len(), ratio, "tick {k}");
+            assert_eq!((drawn(w.one).len(), drawn(w.three).len()), (1, 1));
+        }
+    }
+    assert_eq!(allocs, 0, "64 slotted ticks allocate nothing");
+    assert_eq!(
+        w.phases.text().expect("text").shape_invocations(),
+        shapes,
+        "no tick shapes"
+    );
 }
 
 /// A slot change is a props change: the slotted labels measure again (to

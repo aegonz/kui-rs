@@ -774,7 +774,10 @@ fn empty_blank_clipped_and_italic_text_paint_cleanly() {
 
 /// `text_str_unbounded` draws a text whole past a box narrower than it,
 /// every glyph of its unbounded shape, where `text_str` in the same
-/// ellipsizing style cuts it (the control). An empty text draws nothing.
+/// ellipsizing style cuts it (the control). A wrapping style (`max_lines(0)`)
+/// draws on one line, where `text_str` wraps it (the control); a
+/// right-aligned anchor at the box's right edge draws it whole to the left,
+/// past the box's left edge. An empty text draws nothing.
 #[test]
 fn text_str_unbounded_draws_whole_past_a_narrow_box() {
     let (cfg, styles) = text_config();
@@ -797,6 +800,18 @@ fn text_str_unbounded_draws_whole_past_a_narrow_box() {
         unbounded: true,
         ..TextLeaf::new("", styles[ELLIPSIS])
     });
+    let words = "Order book depth";
+    let n_line = mount(TextLeaf {
+        unbounded: true,
+        ..TextLeaf::new(words, styles[WRAP])
+    });
+    let n_wrapped = mount(TextLeaf::new(words, styles[WRAP]));
+    let n_right = mount(TextLeaf {
+        unbounded: true,
+        at: [40.0, 0.0],
+        align: Align2::RIGHT_TOP,
+        ..TextLeaf::new(text, styles[ELLIPSIS])
+    });
     let mut delta = FrameDelta::with_capacity(CAP);
     phases.frame(true, &mut delta);
     let all: usize = phases
@@ -814,6 +829,30 @@ fn text_str_unbounded_draws_whole_past_a_narrow_box() {
     assert_eq!(whole.len(), all, "every glyph, past the 40 pt box");
     assert!(cut.len() < all, "the control: text_str cuts it");
     assert!(segment_glyphs(&delta, n_empty).is_none());
+
+    let baselines = |node| {
+        let (_, glyphs) = segment_glyphs(&delta, node).unwrap();
+        let mut ys: Vec<u32> = glyphs.iter().map(|g| g.origin[1].to_bits()).collect();
+        ys.dedup();
+        (glyphs.len(), ys.len())
+    };
+    let letters = words.chars().filter(|c| !c.is_whitespace()).count();
+    let (line_glyphs, line_ys) = baselines(n_line);
+    assert!(line_glyphs >= letters, "every letter of {words:?}");
+    assert_eq!(line_ys, 1, "a wrapping style draws on one line, unbounded");
+    assert!(
+        baselines(n_wrapped).1 > 1,
+        "the control: text_str wraps it in the 40 pt box"
+    );
+
+    let (runs, right) = segment_glyphs(&delta, n_right).unwrap();
+    assert_eq!(right.len(), all, "every glyph, right-aligned");
+    let [left, _, ink_right, _] = runs[0].bounds;
+    assert!(left < 0.0, "drawn past the box's left edge: {left}");
+    assert!(
+        ink_right <= 40.0 && ink_right > 30.0,
+        "ends at the right anchor: {ink_right}"
+    );
     assert_eq!(phases.recheck_paint(), []);
 }
 

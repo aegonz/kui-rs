@@ -3,6 +3,7 @@
 //! `F-398` scale transitions, and `Memo<NumBuf>` sub-precision backdating.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use kui_core::layout::{Align2, Constraints, Size};
@@ -125,6 +126,47 @@ impl Body for TextLeaf {
     fn paint(&mut self, _rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
         cx.text_str(self.at, &self.text, self.style, self.align, self.paint);
     }
+}
+
+/// A value in a slot of `figures` figures, drawn through
+/// `PaintCx::text_str_in_slot` in a box `width` points wide; `fit` keeps
+/// what the verb returned.
+struct SlotLeaf {
+    text: String,
+    figures: u8,
+    style: StyleId,
+    width: f32,
+    fit: Arc<AtomicBool>,
+}
+
+impl Body for SlotLeaf {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        cx.constraints().constrain(Size::new(self.width, 20.0))
+    }
+
+    fn paint(&mut self, _rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+        let fit = cx.text_str_in_slot(
+            [0.0, 0.0],
+            &self.text,
+            self.style,
+            self.figures,
+            Align2::LEFT_TOP,
+            Paint::slot(1),
+        );
+        self.fit.store(fit, Ordering::Relaxed);
+    }
+}
+
+/// Every glyph `node` drew this frame, over all its runs.
+fn glyph_count(delta: &FrameDelta, node: NodeId) -> usize {
+    delta
+        .segments()
+        .iter()
+        .filter(|seg| seg.id.index() == node.index())
+        .flat_map(|seg| delta.runs_of(seg))
+        .filter_map(|run| delta.run_records::<GlyphRec>(run))
+        .map(<[GlyphRec]>::len)
+        .sum()
 }
 
 /// Container that measures children under tight/loose constraints and places
@@ -866,6 +908,66 @@ fn numeric_fallbacks_shape_unbounded_for_non_numeric_and_morx_faces() {
 /// Wrapping numeric styles and rejected bytes (`"USD 100"`) fall back cleanly
 /// to unbounded shaping, while blank space-only buffers and unmeasured nodes
 /// draw nothing.
+/// `text_str_in_slot` fits a figure the table places by its width, in an
+/// ellipsizing style, at 1x (whole-pixel pitch) and 2x: `n` zeros fit a
+/// slot of `n` in a box narrower than them (drawn whole, past the box), so
+/// the slot's width is the one its zeros place at; a `.` more passes the
+/// slot and draws nothing (`false`), and draws in a box wide enough for it.
+/// A text the table does not place draws, whatever its width (`true`): its
+/// caller's count of characters decides.
+#[test]
+fn a_slot_fits_a_table_figure_by_its_width() {
+    let mut styles = DeclaredStyles::new();
+    let numeric = styles.declare(&TextStyle::default().font_size(14.0).numeric().single_line());
+    for scale in [1.0, 2.0] {
+        let mut phases = Phases::new(
+            Config {
+                nodes: 64,
+                ..Config::default()
+            }
+            .with_text(TextConfig::new(plex_library(), styles.clone())),
+            || {},
+            (),
+        );
+        phases.set_viewport(800, 200, scale);
+        wait_for_numeric_table(&plex_library(), &mut phases, numeric);
+        let root = phases.root();
+        let mut leaves = Vec::new();
+        for n in [1_u8, 4, 8, 47] {
+            let zeros = "0".repeat(n.into());
+            let figures = usize::from(n);
+            for (text, width, drawn) in [
+                (zeros.clone(), 1.0, Some(figures)),
+                (format!("{zeros}."), 1.0, None),
+                (format!("{zeros}."), 600.0, Some(figures + 1)),
+                ("WWWW".to_owned(), 1.0, Some(4)),
+            ] {
+                let fit = Arc::new(AtomicBool::new(false));
+                let leaf = SlotLeaf {
+                    text: text.clone(),
+                    figures: n,
+                    style: numeric,
+                    width,
+                    fit: Arc::clone(&fit),
+                };
+                let node = phases
+                    .lease()
+                    .mount(Some(root), At::End, seg_spec(false), leaf)
+                    .unwrap();
+                leaves.push((node, fit, text, width, drawn));
+            }
+        }
+        let mut delta = FrameDelta::new();
+        phases.frame(true, &mut delta);
+        for (node, fit, text, width, drawn) in &leaves {
+            let what = format!("{text:?} in a {width} pt box at {scale}x");
+            assert_eq!(fit.load(Ordering::Relaxed), drawn.is_some(), "{what}");
+            assert_eq!(glyph_count(&delta, *node), drawn.unwrap_or(0), "{what}");
+        }
+        assert_eq!(phases.recheck_paint(), []);
+    }
+}
+
 #[test]
 fn numeric_wrapping_rejected_byte_blank_and_unmeasured_behave_cleanly() {
     let mut styles = DeclaredStyles::new();
