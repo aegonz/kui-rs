@@ -40,16 +40,17 @@ pub(crate) const NO_WAKE: i64 = i64::MAX;
 
 /// What Paint reads of the frame's time (held in the painter's scratch,
 /// which every `PaintCx` already points at): the window's base instant,
-/// the frame's sample, and the sample in nanoseconds from the base, signed
-/// (a test clock may sample before it). A frame with no sample time keeps
-/// the last sampled frame's (the base before any). The nanoseconds are
-/// made at the Place→Paint boundary, and only while the window has a
-/// `WAKES` node: only a wake reads them.
+/// which Paint wakes count from in nanoseconds, signed (a test clock may
+/// sample before it), and the frame's sample. A frame with no sample time
+/// keeps the last sampled frame's (the base before any). Only a wake makes
+/// nanoseconds of it, once per sample: a frame with no wake pending
+/// converts nothing.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PaintTime {
     pub(crate) base: Instant,
     pub(crate) sample: Instant,
-    pub(crate) sample_ns: i64,
+    /// The last sample made into nanoseconds, and its nanoseconds.
+    made: (Instant, i64),
 }
 
 impl PaintTime {
@@ -58,8 +59,25 @@ impl PaintTime {
         Self {
             base,
             sample: base,
-            sample_ns: 0,
+            made: (base, 0),
         }
+    }
+
+    /// The sample in nanoseconds from the base, made once per sample (a
+    /// conversion costs some tens of instructions; a frame's asks and its
+    /// boundary share one).
+    pub(crate) fn sample_ns(&mut self) -> i64 {
+        if self.made.0 != self.sample {
+            self.make();
+        }
+        self.made.1
+    }
+
+    /// Make the sample into nanoseconds: out of line, so a Paint that asks
+    /// carries one compare.
+    #[inline(never)]
+    fn make(&mut self) {
+        self.made = (self.sample, self.ns(self.sample));
     }
 
     /// `at` in nanoseconds from the base, signed, short of [`NO_WAKE`].
@@ -125,11 +143,13 @@ mod tests {
     #[test]
     fn paint_time_is_signed_about_the_base() {
         let base = Instant::now() + Duration::from_secs(10);
-        let time = PaintTime::new(base);
+        let mut time = PaintTime::new(base);
         let before = base - Duration::from_millis(3);
         assert_eq!(time.ns(before), -3_000_000);
         assert_eq!(time.at(-3_000_000), before);
         assert_eq!(time.ns(base + Duration::from_nanos(7)), 7);
-        assert_eq!((time.sample, time.sample_ns), (base, 0));
+        assert_eq!((time.sample, time.sample_ns()), (base, 0));
+        time.sample = before;
+        assert_eq!(time.sample_ns(), -3_000_000, "made again for a new sample");
     }
 }

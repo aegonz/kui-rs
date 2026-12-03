@@ -689,10 +689,8 @@ impl Built {
 /// - bit 5: `anim.band.has_entries_or_published()` (`ANIM_HAS_BAND`)
 /// - bit 6: window occluded (`ANIM_OCCLUDED`)
 /// - bit 7: `anim.needs_frame_pass()` (`ANIM_NEEDS_FRAME`)
-/// - bit 8: some Paint wake is pending (`WAKES_PENDING`): the view tests
-///   the culling of its entries ([`wake`])
-/// - bit 9: some node holds a Paint wake entry (`WAKES_ANY`): the frame
-///   keeps the sample in nanoseconds and the boundary looks at the table
+/// - bit 8: some Paint wake is pending (`WAKES_PENDING`): only then does a
+///   frame do wake work (the view tests, the boundary's fire, [`wake`])
 const ANIM_HAS_ANY: u16 = 1 << 0;
 const ANIM_HAS_AMBIENT: u16 = 1 << 1;
 const ANIM_SAMPLED_BIT: u16 = 1 << 2;
@@ -702,7 +700,6 @@ const ANIM_HAS_BAND: u16 = 1 << 5;
 const ANIM_OCCLUDED: u16 = 1 << 6;
 const ANIM_NEEDS_FRAME: u16 = 1 << 7;
 const WAKES_PENDING: u16 = 1 << 8;
-const WAKES_ANY: u16 = 1 << 9;
 
 /// The node table, each node's body, rect and layout state (its Build
 /// stamp in it), the work lists, and the painter.
@@ -972,13 +969,16 @@ impl Tree {
         }
         let flags = self.table.node(node).map(NodeRef::flags);
         if flags.is_some_and(|flags| flags.contains(NodeFlags::WAKES)) {
+            let paints = flags.is_some_and(|flags| flags.contains(NodeFlags::PAINTS));
             debug_assert!(
-                flags.is_some_and(|flags| flags.contains(NodeFlags::PAINTS)),
+                paints,
                 "{node:?} declared WAKES without a segment: it never paints"
             );
-            // Reserved here, so an ask never allocates.
-            self.wakes.add(node);
-            self.anim_state = wake_bits(self.anim_state, &self.wakes);
+            // Reserved here, so an ask never allocates. A node without a
+            // segment never paints, so it holds no entry.
+            if paints {
+                self.wakes.add(node);
+            }
         }
         let depth = self.table.node(node).map_or(0, NodeRef::depth);
         self.deepest = self.deepest.max(depth);
@@ -1253,12 +1253,6 @@ impl Tree {
     #[inline]
     const fn wakes_pending(&self) -> bool {
         self.anim_state & WAKES_PENDING != 0
-    }
-
-    /// Some node holds a Paint wake entry.
-    #[inline]
-    const fn wakes_any(&self) -> bool {
-        self.anim_state & WAKES_ANY != 0
     }
 
     /// Store the Paint wake that `node`'s Paint just asked (the earliest,
@@ -2271,7 +2265,9 @@ impl Phases {
     /// them when it fails).
     #[must_use]
     pub fn every_frame_wakers(&self) -> Vec<NodeId> {
-        self.tree.wakes.due_nodes()
+        // An unsampled frame keeps the last sampled frame's sample.
+        let time = &self.tree.paint.scratch.time;
+        self.tree.wakes.due_nodes(time.ns(time.sample))
     }
 
     /// [`Self::recheck_paint`] with Paint's sample time at `sample`: a node
@@ -2280,11 +2276,10 @@ impl Phases {
     /// must not change at any sample before the wake it asked for.
     pub fn recheck_paint_at(&mut self, sample: FrameInstant) -> Vec<NodeId> {
         let time = &mut self.tree.paint.scratch.time;
-        let kept = *time;
+        let kept = time.sample;
         time.sample = sample.instant();
-        time.sample_ns = time.ns(time.sample);
         let differ = self.recheck_paint();
-        self.tree.paint.scratch.time = kept;
+        self.tree.paint.scratch.time.sample = kept;
         differ
     }
 
@@ -2530,8 +2525,8 @@ impl Phases {
             self.sync_loop_visibility();
         }
         // Pending Paint wakes' culling, and a sampled frame takes every
-        // wake due by its sample. One bit in a window with no wake entry.
-        if self.tree.wakes_any() {
+        // wake due by its sample. One bit in a window with no wake pending.
+        if self.tree.wakes_pending() {
             self.wakes_at_boundary();
         }
         // The Place→Paint boundary: every placement is made, so `moved()`
@@ -2548,7 +2543,7 @@ impl Phases {
         }
         // A scroll in Props: a pending wake back in view and due paints in
         // this frame. Every Paint so far has stored its wake.
-        if self.tree.wakes_any() {
+        if self.tree.wakes_pending() {
             ran |= self.wakes_after_props();
         }
         // WM1's post-Props Paint pass: nodes whose Props asked for a repaint
@@ -2558,8 +2553,10 @@ impl Phases {
         if ran && !self.tree.work.is_empty(PAINT) {
             self.pass(PAINT, false, delta);
             self.boundary(PAINT);
-            // Its stores too: the earliest is exact again.
-            if self.tree.wakes_any() {
+            // Its stores too: the earliest is exact again. With none
+            // pending it is not read, and the next `due` honours a stale
+            // one.
+            if self.tree.wakes_pending() {
                 self.tree.wakes.settle();
             }
         }
@@ -2632,61 +2629,51 @@ impl Phases {
     }
 
     /// The Place→Paint boundary's wake work, in a window with a wake
-    /// entry: the sample in nanoseconds, the pending wakes' culling on the
-    /// loops' triggers (a move, a resize, a new scroll epoch), then, in a
-    /// sampled frame, the Paint of every wake due by its sample marked.
+    /// pending: the pending wakes' culling on the loops' triggers (a move,
+    /// a resize, a new scroll epoch), then, in a sampled frame, the Paint
+    /// of every wake due by its sample marked.
     #[inline(never)]
     fn wakes_at_boundary(&mut self) {
-        let time = &mut self.tree.paint.scratch.time;
-        time.sample_ns = time.ns(time.sample);
-        if self.tree.wakes_pending()
-            && (!self.layout.moved.is_empty()
-                || !self.layout.resized.is_empty()
-                || self.tree.wakes.seen_epoch != self.tree.offset_epoch)
+        let sample = self.tree.paint.scratch.time.sample_ns();
+        if !self.layout.moved.is_empty()
+            || !self.layout.resized.is_empty()
+            || self.tree.wakes.seen_epoch != self.tree.offset_epoch
         {
-            self.recull_wakes(false);
+            self.recull_wakes(false, sample);
         }
-        if self.tree.is_sampled_frame()
-            && self.tree.wakes.due(self.tree.paint.scratch.time.sample_ns)
-        {
-            self.fire_wakes();
+        if self.tree.is_sampled_frame() && self.tree.wakes.due(sample) {
+            self.fire_wakes(sample);
         }
     }
 
-    /// The wake work after Props, in a window with a wake entry: a scroll
-    /// in Props re-tests the pending wakes' culling, and marks the Paint
-    /// of each one back in view and due; the earliest is made exact, and a
-    /// sampled frame's sample kept. Returns whether one was marked.
+    /// The wake work after Props, in a window with a wake pending: a
+    /// scroll in Props re-tests the pending wakes' culling, and marks the
+    /// Paint of each one back in view and due; the earliest is made exact.
+    /// Returns whether one was marked.
     #[inline(never)]
     fn wakes_after_props(&mut self) -> bool {
-        let marked = self.tree.wakes_pending()
-            && self.tree.wakes.seen_epoch != self.tree.offset_epoch
-            && self.recull_wakes(true);
+        let marked = self.tree.wakes.seen_epoch != self.tree.offset_epoch && {
+            let sample = self.tree.paint.scratch.time.sample_ns();
+            self.recull_wakes(true, sample)
+        };
         self.tree.wakes.settle();
-        if self.tree.is_sampled_frame() {
-            self.tree.wakes.last_sample_ns = self.tree.paint.scratch.time.sample_ns;
-        }
         marked
     }
 
-    /// Mark the Paint of every wake due by this frame's sample.
-    fn fire_wakes(&mut self) {
+    /// Mark the Paint of every wake due by this frame's sample, `sample`.
+    fn fire_wakes(&mut self, sample: i64) {
         let Tree {
-            table,
-            work,
-            paint,
-            wakes,
-            ..
+            table, work, wakes, ..
         } = &mut self.tree;
-        wakes.fire(paint.scratch.time.sample_ns, |node| {
+        wakes.fire(sample, |node| {
             dirty(table, work, node, PAINT);
         });
     }
 
     /// Test the pending wakes' culling again; with `due`, mark the Paint
     /// of each one back in view whose wake is due at this sampled frame's
-    /// sample. Returns whether one was marked.
-    fn recull_wakes(&mut self, due: bool) -> bool {
+    /// sample, `sample`. Returns whether one was marked.
+    fn recull_wakes(&mut self, due: bool, sample: i64) -> bool {
         let due = due && self.tree.is_sampled_frame();
         let Tree {
             table,
@@ -2694,12 +2681,10 @@ impl Phases {
             child_offsets,
             offset_epoch,
             work,
-            paint,
             wakes,
             ..
         } = &mut self.tree;
         let viewport = wakes.viewport;
-        let sample = paint.scratch.time.sample_ns;
         wakes.recull(*offset_epoch, due, sample, |node, mark| {
             if mark {
                 dirty(table, work, node, PAINT);
@@ -4175,16 +4160,13 @@ fn paint_unkept(
     tree.store_wake(node, slot);
 }
 
-/// The `anim_state` bits with the wake bits read again from `wakes`.
-fn wake_bits(anim_state: u16, wakes: &wake::Wakes) -> u16 {
-    let mut bits = anim_state & !(WAKES_ANY | WAKES_PENDING);
-    if !wakes.nodes.is_empty() {
-        bits |= WAKES_ANY;
-    }
+/// The `anim_state` bits with `WAKES_PENDING` read again from `wakes`.
+const fn wake_bits(anim_state: u16, wakes: &wake::Wakes) -> u16 {
     if wakes.pending > 0 {
-        bits |= WAKES_PENDING;
+        anim_state | WAKES_PENDING
+    } else {
+        anim_state & !WAKES_PENDING
     }
-    bits
 }
 
 /// Unmounted `node`'s wake entry leaves the table; the entry moved into
