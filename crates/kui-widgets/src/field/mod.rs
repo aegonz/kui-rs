@@ -617,9 +617,35 @@ mod sealed {
         fn claim_mount(&self, cx: &mut PlaceCx<'_>, live: Arc<AtomicBool>) {
             let lens = *self;
             cx.update(lens.state(), move |state, _marks| {
-                record_live_mount(lens.get_mut(state), live);
+                let read = std::ptr::from_ref(lens.get(state));
+                claim_one(
+                    read,
+                    lens.get_mut(state),
+                    live,
+                    format_args!("a Lens's get and get_mut reach two fields ({lens:?})"),
+                );
             });
         }
+    }
+
+    /// Record the mount on the field a lens reaches, once its `get` (whose
+    /// result is `read`) and its `get_mut` (`write`) are found to reach one
+    /// field: the field reads through `get` and writes through `get_mut`,
+    /// so a pair that disagrees would show one field and edit the other
+    /// (the rule of `Lens::new` and `LensAtMut::new`). `which` names the
+    /// lens in the panic.
+    #[cfg(debug_assertions)]
+    fn claim_one(
+        read: *const FieldState,
+        write: &mut FieldState,
+        live: Arc<AtomicBool>,
+        which: std::fmt::Arguments<'_>,
+    ) {
+        debug_assert!(
+            std::ptr::eq(read, &raw const *write),
+            "{which}: a TextField would show one and edit the other"
+        );
+        record_live_mount(write, live);
     }
 
     impl<S: CoreState> FieldSourceSealed for LensAtMut<S, FieldState> {
@@ -644,18 +670,16 @@ mod sealed {
         fn claim_mount(&self, cx: &mut PlaceCx<'_>, live: Arc<AtomicBool>) {
             let lens = *self;
             cx.update(lens.state(), move |state, _marks| {
-                // The field reads through `get` and writes through
-                // `get_mut`: both must reach one element
-                // (`LensAtMut::new`'s rule).
                 let read = std::ptr::from_ref(lens.get(state));
-                let write = lens.get_mut(state);
-                debug_assert!(
-                    std::ptr::eq(read, &raw const *write),
-                    "a LensAtMut's get and get_mut reach two elements at {}: \
-                     a TextField would show one and edit the other",
-                    lens.at()
+                claim_one(
+                    read,
+                    lens.get_mut(state),
+                    live,
+                    format_args!(
+                        "a LensAtMut's get and get_mut reach two elements at {}",
+                        lens.at()
+                    ),
                 );
-                record_live_mount(write, live);
             });
         }
     }
