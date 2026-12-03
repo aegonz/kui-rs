@@ -296,7 +296,9 @@ impl Wakes {
     }
 
     /// The pending entries in view whose wake was due at the last sampled
-    /// frame's sample: the nodes that ask for every frame.
+    /// frame's sample: the nodes that ask for every frame. A wake asked a
+    /// little after each sample (under a refresh) also takes every frame
+    /// but is not named.
     pub(crate) fn due_nodes(&self) -> Vec<NodeId> {
         let sample = self.last_sample_ns;
         (self.at.iter().zip(&self.culled).zip(&self.nodes))
