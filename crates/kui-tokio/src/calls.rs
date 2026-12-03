@@ -38,9 +38,11 @@
 //!   server drops that call's future on its worker, and the row goes back
 //!   to the value it showed. The call's effect may still have happened.
 //! - **The calls in flight finish.** The scope's soft cancel closes the
-//!   queue (a later start fails `Closed`, and a start the server has not
-//!   taken never runs) and lets the calls in flight answer within the
-//!   scope's grace, as [`crate::Call`]'s server lets its run finish.
+//!   queue and lets the calls in flight answer within the scope's grace,
+//!   as [`crate::Call`]'s server lets its run finish. A start the server
+//!   has not taken never runs (its row fails `Closed` at once), and a
+//!   cancel it has not taken drops its call; a later start or cancel is
+//!   refused `Closed`.
 //! - **No call hangs.** The server's drop (its scope's hard cancel, a panic
 //!   in a handler, the runtime's shutdown) closes the queue, pushes the
 //!   answers it holds while the inbox takes them, and sends one last ack
@@ -157,7 +159,7 @@ impl<K: Copy + Eq, T, E> Rows<K, T, E> {
 
     /// The key of the row a start of `key` would take from another key now
     /// (the settled row started longest ago, when no row is unused), so an
-    /// app can move that row's value to its own state first.
+    /// app can copy that row's value to its own state first.
     pub fn evicts(&self, key: K) -> Option<K> {
         self.place(key).ok().and_then(|place| place.evicts)
     }
@@ -507,13 +509,16 @@ impl<K: Copy + Eq, Req, T, E> Calls<K, Req, T, E> {
     /// `key`: the server drops its call, and the row goes back to the value
     /// it showed (`Ready`), or `Idle`. Its effect may still have happened.
     /// Returns the request dropped, or `None` (nothing changed) when no
-    /// such row is pending. Once the server has gone its call has gone
-    /// too, so the cancel succeeds.
+    /// such row is pending.
     ///
     /// # Errors
     ///
-    /// [`Refused::Backlog`] while the queue is full: nothing changed, and
-    /// the cancel is still owed (try again in a later frame).
+    /// Nothing changed: [`Refused::Backlog`] while the queue is full (the
+    /// cancel is still owed: try again in a later frame), and
+    /// [`Refused::Closed`] once the server has closed its queue (its
+    /// scope's soft cancel, or its end): the call may still answer within
+    /// the scope's grace, and the server's end fails the row `Lost` if it
+    /// does not.
     pub fn cancel(
         &mut self,
         rows: &mut Local<Rows<K, T, E>>,
@@ -530,8 +535,8 @@ impl<K: Copy + Eq, Req, T, E> Calls<K, Req, T, E> {
             key: first,
             body: None,
         }) {
-            // Closed: the server has gone, and its call with it.
-            Ok(()) | Err(Rejected::Closed(_)) => {}
+            Ok(()) => {}
+            Err(Rejected::Closed(_)) => return Err(Refused::Closed),
             Err(_) => return Err(Refused::Backlog),
         }
         rows.edit(marks, |rows| {
@@ -612,8 +617,9 @@ where
     /// Returns once every call in flight has answered after `cancel` fires
     /// (the scope's hard cancel ends the rest at its grace) or after the
     /// [`Calls`] has dropped; then the server's drop fails the rows left
-    /// with [`Failure::Lost`]. From `cancel` on the queue is closed: a later
-    /// start fails `Closed`, and a start not yet taken never runs.
+    /// with [`Failure::Lost`]. From `cancel` on the queue is closed: a start
+    /// not yet taken never runs and fails `Closed` at once, a cancel not
+    /// yet taken drops its call, and a later start or cancel is refused.
     pub async fn serve<F, Fut>(mut self, cancel: Cancel, opts: Serve, mut handler: F)
     where
         F: FnMut(K, Req) -> Fut + Send,
@@ -712,17 +718,21 @@ where
     }
 
     /// After the soft cancel: apply the cancels the closed queue still
-    /// holds, and drop its starts unrun (their rows fail `Lost` with the
-    /// last ack).
+    /// holds, and answer its starts `Closed` unrun (their bodies drop
+    /// here); the flush pushes those answers.
     fn drain<Fut>(&mut self, mut works: Pin<&mut [Option<Fut>]>) {
         while let Some(command) = self.commands.try_recv() {
+            let at = command.row as usize;
             if command.body.is_none() {
-                stop(
-                    works.as_mut(),
-                    &mut self.slots,
-                    command.row as usize,
-                    command.req,
+                stop(works.as_mut(), &mut self.slots, at, command.req);
+            } else if let Some(slot) = self.slots.get_mut(at) {
+                debug_assert_eq!(
+                    slot.req,
+                    ReqId::NONE,
+                    "row {at} restarted while its call runs"
                 );
+                slot.req = command.req;
+                slot.done = Some(Err(Failure::Closed));
             }
         }
     }
