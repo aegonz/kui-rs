@@ -178,8 +178,8 @@ pub struct PaintStats {
 struct Dir {
     /// The node's generation; 0 when no node holds the slot.
     generation: u32,
-    /// It declared a segment.
-    paints: bool,
+    /// What it paints, by what it declared at mount.
+    paints: Paints,
     /// Its chunk, when it paints and has records or a reserve.
     chunk: Chunk,
     /// Blocks recorded in the chunk.
@@ -225,14 +225,20 @@ struct Dir {
     /// The scale `base` was climbed at; 0, never a scale, when there is
     /// none.
     base_scale: f32,
-    /// Its Paint wake entry, when it declared `NodeFlags::WAKES`, else
-    /// [`NO_WAKE_SLOT`]: read after its Paint beside `chunk` and `len`, so
-    /// a node without one pays a compare.
-    wake_slot: u16,
 }
 
-/// A node with no Paint wake entry ([`Dir::wake_slot`]).
-pub(crate) const NO_WAKE_SLOT: u16 = u16::MAX;
+/// What a node paints, by what it declared at mount.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Paints {
+    /// No segment: it never paints.
+    No,
+    /// A segment.
+    Plain,
+    /// A segment and `NodeFlags::WAKES`: its Paint may ask for a Paint
+    /// wake, which is stored after it. Its Paint takes the kept path apart
+    /// ([`Painter::paint_kept`]), so a plain one pays nothing for wakes.
+    Wakes,
+}
 
 /// How a published segment's new key goes out at publish.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -248,7 +254,7 @@ enum KeyEdit {
 impl Dir {
     const EMPTY: Self = Self {
         generation: 0,
-        paints: false,
+        paints: Paints::No,
         chunk: Chunk::NONE,
         len: 0,
         reserve_blocks: 0,
@@ -266,7 +272,6 @@ impl Dir {
         base: [0.0; 2],
         has_glyphs: false,
         base_scale: 0.0,
-        wake_slot: NO_WAKE_SLOT,
     };
 }
 
@@ -768,7 +773,11 @@ impl Painter {
         };
         self.dir[index] = Dir {
             generation: id.generation(),
-            paints,
+            paints: match (paints, flags.contains(NodeFlags::WAKES)) {
+                (false, _) => Paints::No,
+                (true, false) => Paints::Plain,
+                (true, true) => Paints::Wakes,
+            },
             chunk,
             reserve_blocks: reserve_blocks(reserve),
             layer: if flags.contains(NodeFlags::OVERLAY) {
@@ -789,14 +798,14 @@ impl Painter {
     }
 
     /// `gone` was unmounted: its published segment and freed rows are
-    /// removed at publish, and its chunk is free. Returns its wake slot
-    /// ([`NO_WAKE_SLOT`] for none), for the wake table to drop.
-    pub(crate) fn unmount(&mut self, gone: &Unmounted) -> u16 {
+    /// removed at publish, and its chunk is free. Returns whether it
+    /// painted with `NodeFlags::WAKES` (it held a Paint wake entry).
+    pub(crate) fn unmount(&mut self, gone: &Unmounted) -> bool {
         let Some(dir) = self.entry_mut(gone.id) else {
-            return NO_WAKE_SLOT;
+            return false;
         };
         let (published, origin_written, chunk) = (dir.published, dir.origin_written, dir.chunk);
-        let wake_slot = dir.wake_slot;
+        let wakes = dir.paints == Paints::Wakes;
         *dir = Dir::EMPTY;
         if published && !planted!(self, UnmountKeepsSegment) {
             self.removed.push(segment(gone.id));
@@ -808,15 +817,7 @@ impl Painter {
             self.removed_rows.push(row);
         }
         self.store.free(chunk);
-        wake_slot
-    }
-
-    /// `id`'s Paint wake entry is now `slot` (mounted with
-    /// `NodeFlags::WAKES`, or moved into an unmounted node's slot).
-    pub(crate) fn set_wake_slot(&mut self, id: NodeId, slot: u16) {
-        if let Some(dir) = self.entry_mut(id) {
-            dir.wake_slot = slot;
-        }
+        wakes
     }
 
     /// `id`'s reserve is now `reserve`: its chunk takes the class the
@@ -829,7 +830,7 @@ impl Painter {
         self.dir[index].reserve_blocks = reserve_blocks(reserve);
         let blocks = reserve_blocks(reserve).max(dir.len);
         let class = store::class_for(blocks);
-        if dir.paints
+        if dir.paints != Paints::No
             && blocks > 0
             && (!dir.chunk.is_some() || class != store::class_for(dir.chunk.blocks()))
         {
@@ -981,24 +982,28 @@ impl Painter {
     /// segment root, or a node whose base is kept at `scale`. `paint`
     /// records into the scratch at that spot, and the records are cut off
     /// against the store ([`Self::finish`]'s work) with the entry read
-    /// once, before the call, its place kept across it. Returns the
-    /// node's wake slot ([`NO_WAKE_SLOT`] for none), or `None`, with
-    /// nothing called, when `id` has no painting entry or keeps no base at
-    /// `scale`: the caller climbs ([`Self::spot`]) and finishes.
+    /// once, before the call, its place kept across it. `WAKES` picks the
+    /// entries it takes: those painting with `NodeFlags::WAKES`, or the
+    /// plain ones. Returns `false`, with nothing called, when `id` has no
+    /// such entry or keeps no base at `scale`: the caller climbs
+    /// ([`Self::spot`]) and finishes.
     #[allow(clippy::inline_always)]
     #[inline(always)]
-    pub(crate) fn paint_kept(
+    pub(crate) fn paint_kept<const WAKES: bool>(
         &mut self,
         id: NodeId,
         scale: f32,
         paint: impl FnOnce(Spot, &mut Scratch),
-    ) -> Option<u16> {
-        let dir = self.dir.get(id.index() as usize).filter(|dir| {
+    ) -> bool {
+        let takes = if WAKES { Paints::Wakes } else { Paints::Plain };
+        let Some(dir) = self.dir.get(id.index() as usize).filter(|dir| {
             dir.generation == id.generation()
                 && dir.generation != 0
-                && dir.paints
+                && dir.paints == takes
                 && (dir.origin.is_some() || dir.base_scale == scale)
-        })?;
+        }) else {
+            return false;
+        };
         #[cfg(test)]
         {
             self.stats.kept += 1;
@@ -1013,9 +1018,8 @@ impl Painter {
             &mut self.scratch,
         );
         let (stored, stored_len, reserve) = (dir.chunk, dir.len, dir.reserve_blocks);
-        let wake_slot = dir.wake_slot;
         self.cut_off(id, stored, stored_len, reserve);
-        Some(wake_slot)
+        true
     }
 
     /// `id`'s Paint returned: cut its records off against the store, and
@@ -1024,11 +1028,11 @@ impl Painter {
     /// up in the table), so its entry is read by index, with no second
     /// generation check: a debug build checks. A build without debug
     /// assertions drops the records if the entry ever does not paint.
-    /// Returns the node's wake slot ([`NO_WAKE_SLOT`] for none).
-    pub(crate) fn finish(&mut self, id: NodeId) -> u16 {
-        let Some(dir) = self.dir.get(id.index() as usize).filter(|dir| dir.paints) else {
+    pub(crate) fn finish(&mut self, id: NodeId) {
+        let Some(dir) = (self.dir.get(id.index() as usize)).filter(|dir| dir.paints != Paints::No)
+        else {
             self.scratch.clear();
-            return NO_WAKE_SLOT;
+            return;
         };
         debug_assert_eq!(
             dir.generation,
@@ -1036,9 +1040,7 @@ impl Painter {
             "{id:?} is finished on another node's entry"
         );
         let (stored, stored_len, reserve) = (dir.chunk, dir.len, dir.reserve_blocks);
-        let wake_slot = dir.wake_slot;
         self.cut_off(id, stored, stored_len, reserve);
-        wake_slot
     }
 
     /// The scratch's records for `id`, whose entry stores `stored_len`
@@ -1387,7 +1389,7 @@ impl Painter {
             dir.queued = false;
             dir.origin_queued = false;
             dir.key_edit = KeyEdit::None;
-            dir.published = dir.paints && dir.len > 0;
+            dir.published = dir.paints != Paints::No && dir.len > 0;
             if dir.published && id.is_some() {
                 self.stats.writes += 1;
             }
@@ -1421,7 +1423,7 @@ impl Painter {
             let Some(id) = table.id_at(index as u32) else {
                 continue;
             };
-            if dir.paints && dir.len > 0 {
+            if dir.paints != Paints::No && dir.len > 0 {
                 self.write(delta, id, dir);
             }
             if let Some((origin, row, _)) = self.origin_local(id, table, rects, scale) {
@@ -1518,7 +1520,7 @@ impl Painter {
 
     /// `id`'s segment as the painter holds it, when it declared one.
     pub(crate) fn stored(&self, id: NodeId) -> Option<StoredSegment> {
-        let dir = self.entry(id).filter(|dir| dir.paints)?;
+        let dir = self.entry(id).filter(|dir| dir.paints != Paints::No)?;
         let (mut records, mut bounds) = (Vec::new(), Vec::new());
         for run in runs(self.store.get(dir.chunk, dir.len)) {
             records.extend(
@@ -1543,7 +1545,7 @@ impl Painter {
     /// cleared.
     pub(crate) fn recheck(&mut self, id: NodeId) -> bool {
         let equal = match self.entry(id) {
-            Some(dir) if dir.paints => {
+            Some(dir) if dir.paints != Paints::No => {
                 let stored = self.store.get(dir.chunk, dir.len);
                 let scratch = self.scratch.blocks.as_slice();
                 stored.len() == scratch.len() && blocks_equal(stored, scratch)
