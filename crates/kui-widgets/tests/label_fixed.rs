@@ -935,6 +935,7 @@ fn field_mut(form: &mut Form, at: u32) -> &mut FieldState {
 }
 
 /// The other element: a `get_mut` that breaks `LensAtMut::new`'s rule.
+#[cfg(debug_assertions)]
 #[inline(never)]
 fn other_field_mut(form: &mut Form, at: u32) -> &mut FieldState {
     &mut form.fields[1 - at as usize]
@@ -1060,9 +1061,9 @@ impl Component for LensView {
 }
 
 /// A `Lens` whose `get` and `get_mut` reach two fields stops a debug build
-/// when its text field mounts, as a `LensAtMut`'s does (F-612): the field
-/// would show one and edit the other. (The two fields are each claimed
-/// once, so the two-mounts check alone does not stop it.)
+/// when its text field mounts, as a `LensAtMut`'s does: the field would
+/// show one and edit the other. (Only one text field mounts, so the
+/// two-mounts check cannot be what stops it.)
 #[cfg(debug_assertions)]
 #[test]
 #[should_panic(expected = "a Lens's get and get_mut reach two fields")]
