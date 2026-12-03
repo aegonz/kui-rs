@@ -16,12 +16,12 @@
 //! - **The facade** (F-212): `kui` depends on exactly the KUI crates it
 //!   joins and on nothing else ([`FACADE_DIRECT`] under every feature,
 //!   [`FACADE_DIRECT_DEFAULT`] by default, with `kui-tokio` only behind its
-//!   `tokio` feature (and its `tonic`, which adds no crate of its own) and
-//!   `kui-time` behind its default `clock`, which also
-//!   turns on `kui-app`'s optional `kui-time` edge); `kui-reference`'s one
-//!   KUI dependency, normal and dev alike, is `kui`, and no other crate
-//!   depends on `kui` (M1 exit 1). Neither the core nor the host reaches
-//!   either.
+//!   `tokio` feature, which `tonic` implies (`tonic` adds no direct
+//!   dependency: its gRPC crates come through kui-tokio's own `tonic`), and
+//!   `kui-time` behind its default `clock`, which also turns on `kui-app`'s
+//!   optional `kui-time` edge); `kui-reference`'s one KUI dependency,
+//!   normal and dev alike, is `kui`, and no other crate depends on `kui`
+//!   (M1 exit 1). Neither the core nor the host reaches either.
 //! - **The widgets** (w-design §2): `kui-widgets`' closure reaches no
 //!   crate the core must not, and among KUI crates only the core and what
 //!   the core may reach ([`WIDGETS_ALLOWED`]). Neither the core nor the
@@ -698,10 +698,11 @@ fn only_kui_time_names_jiff() {
 /// `kui-theme-rubber` cleanly so an app that brings its own theme does not
 /// pull in the default look. Its default build reaches no `kui-tokio`, and
 /// `--features tokio` adds exactly that one; so does `--features tonic`
-/// (F-606: it forwards to kui-tokio's `tonic` and names no crate of its
-/// own). With `clock` off its whole
-/// build reaches no `kui-time` and no Jiff: kui-app's edge is optional, and
-/// only the facade's `clock` turns it on (MT-8).
+/// (F-606: it implies `tokio` and forwards to kui-tokio's `tonic`, adding
+/// no direct dependency of its own; the whole tree then reaches tonic,
+/// which `tokio` alone does not). With `clock` off its whole build reaches
+/// no `kui-time` and no Jiff: kui-app's edge is optional, and only the
+/// facade's `clock` turns it on (MT-8).
 #[test]
 fn the_facade_depends_on_exactly_the_crates_it_joins() {
     let graph = graph();
@@ -1413,7 +1414,9 @@ fn kui_tokio_depends_on_exactly_its_list() {
 /// The line above reads every feature on; this one reads kui-tokio's own
 /// manifest and its default build: `tonic` (with hyper, h2 and tower) is
 /// optional, and no default feature reaches it, so an app that enables
-/// kui's `tokio` gets no gRPC stack it did not ask for.
+/// kui's `tokio` gets no gRPC stack it did not ask for. The default build
+/// unifies every member's normal and dev edges, so this also fails when a
+/// member's dependency on kui turns on the facade's `tonic` (F-606).
 #[test]
 fn kui_tokio_takes_tonic_only_under_its_feature() {
     let package = (metadata()["packages"].as_array().expect("packages").iter())
@@ -1431,7 +1434,8 @@ fn kui_tokio_takes_tonic_only_under_its_feature() {
     let defaults = build_graph(&read_metadata(&[]));
     assert!(
         !direct(&defaults, "kui-tokio").contains("tonic"),
-        "kui-tokio's default features reach tonic"
+        "kui-tokio's default build reaches tonic: its own default features, or a \
+         member's dependency on kui that turns on the facade's `tonic`"
     );
 }
 

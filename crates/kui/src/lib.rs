@@ -32,7 +32,10 @@
 //!   calls, whose [`Remote`](prelude::Remote) state and
 //!   [`Failure`](prelude::Failure) the prelude holds with no feature.
 //! - With the `tonic` feature (implies `tokio`), `kui::tokio::adapt::tonic`:
-//!   a link's transport over gRPC server streams.
+//!   a link's transport over gRPC server streams. Its functions take
+//!   tonic's own types (an `Endpoint`, a `Codec`, a `Request`), so the app
+//!   names them from its own `tonic` dependency, at kui-tokio's version
+//!   (0.14).
 //! - With the `clock` feature (on by default), `kui::time` (kui-time): a
 //!   zone's UTC offset cached between its transitions and a time of day
 //!   written as ASCII into a fixed buffer, for a clock or a time column;
