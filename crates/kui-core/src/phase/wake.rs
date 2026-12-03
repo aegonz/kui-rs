@@ -216,6 +216,11 @@ impl Wakes {
         let old = self.at[index];
         self.at[index] = ask;
         if old == ask {
+            // A fired value restated sits below the earliest fire set (the
+            // rest's): it is due again next frame.
+            if ask < self.earliest && !self.culled[index] {
+                self.earliest = ask;
+            }
             return 0;
         }
         let old_culled = self.culled[index];

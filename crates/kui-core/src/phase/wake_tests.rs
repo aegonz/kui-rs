@@ -251,6 +251,31 @@ fn a_later_paint_replaces_or_clears_the_wake() {
     assert_eq!(w.paints(node), paints, "cleared: nothing at 10 s");
 }
 
+/// A Paint that restates a past wake asks for the next frame (MT-D4 D4):
+/// the fired value, kept, lowers the earliest again, so the node paints in
+/// every frame until it asks something else.
+#[test]
+fn a_restated_past_wake_paints_every_frame() {
+    let mut w = W::new();
+    let node = w.mount(Ask::At(5 * MS));
+    w.frame(Duration::ZERO);
+    for frame in 1..=4 {
+        w.frame(frame * 8 * MS);
+        assert_eq!(w.paints(node), 1 + u32::try_from(frame).expect("small"));
+        assert_eq!(w.next(), Some(5 * MS), "still due, frame {frame}");
+    }
+    assert_eq!(w.phases.every_frame_wakers(), [node]);
+    w.set_ask(node, Ask::Nothing, false);
+    w.frame(40 * MS);
+    assert_eq!(
+        (w.paints(node), w.next()),
+        (6, None),
+        "cleared by its Paint"
+    );
+    w.frame(48 * MS);
+    assert_eq!(w.paints(node), 6);
+}
+
 /// A stored raise of the earliest leaves it owed outside a frame too: the
 /// window reads the exact one before the next frame.
 #[test]
