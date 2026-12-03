@@ -129,18 +129,24 @@ impl<T, E> Merge<Reply<T, E>> for Newer {
     }
 }
 
-/// Why a start did not send ([`Call`]'s or [`crate::Calls`]').
+/// Why a start or a cancel did not send ([`Call`]'s, or
+/// [`crate::calls::Calls`]').
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refused {
     /// A request is pending ([`Call::try_start`], or its key's row for
-    /// [`crate::Calls::try_start`]): nothing changed.
+    /// [`crate::calls::Calls::try_start`]): nothing changed.
     Busy,
-    /// The server has gone: the remote is failed with [`Failure::Closed`].
+    /// The server has gone: the remote is failed with [`Failure::Closed`]
+    /// (for [`crate::calls::Calls`], as its start says).
     Closed,
-    /// Every row is pending, or the queue is full ([`crate::Calls`] only):
-    /// nothing changed.
+    /// Every row is pending ([`crate::calls::Calls`] only): nothing
+    /// changed, until an answer settles a row.
     Full,
+    /// The queue is full ([`crate::calls::Calls`] only): nothing changed;
+    /// the server has not taken the last commands yet, so try again in a
+    /// later frame.
+    Backlog,
 }
 
 impl fmt::Display for Refused {
@@ -148,7 +154,8 @@ impl fmt::Display for Refused {
         f.write_str(match self {
             Self::Busy => "a request is pending",
             Self::Closed => "the server has gone",
-            Self::Full => "every row is pending, or the queue is full",
+            Self::Full => "every row is pending",
+            Self::Backlog => "the queue is full",
         })
     }
 }

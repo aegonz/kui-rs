@@ -29,7 +29,6 @@
 //! frame-path thread.
 
 mod call;
-mod calls;
 mod qos;
 mod scope;
 mod send;
@@ -37,6 +36,7 @@ mod sync;
 
 #[cfg(feature = "tonic")]
 pub mod adapt;
+pub mod calls;
 pub mod link;
 pub mod outbox;
 
@@ -47,7 +47,6 @@ pub mod outbox;
 pub mod readings;
 
 pub use call::{Call, Refused, Reply, Serve, Server, call};
-pub use calls::{Ack, Applied, Calls, CallsServer, Row, Rows, calls};
 pub use kui_core::remote::{Failure, Remote, ReqId};
 pub use scope::{Cancel, Cancelled, Scope};
 pub use send::{Ready, Sender};

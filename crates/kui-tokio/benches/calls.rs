@@ -10,11 +10,15 @@
 //! - `calls/round_trip`: one key's start in a frame's scope, the scope's
 //!   end waking the parked server, and the server's poll: the start taken,
 //!   a ready handler run and its ack pushed. The frame that applies the ack
-//!   is untimed.
+//!   is untimed. One thread: it times the current-thread runtime's entry
+//!   and exit, not a wake across threads.
 //!
 //! Each row prints one `[alloc-totals]` record over a fixed sample after a
 //! warm-up, the frames that apply the acks included, so its counts are
-//! exact; the gate holds them (MT-5's exit: none). Wall time is advisory
+//! exact; the gate holds them (MT-5's exit: none). The server runs on the
+//! same thread, so the counts hold its work too: stricter than the exit's
+//! UI-thread zero. `calls/start` re-arms each key's own settled row; a scan
+//! for an unused or settled row is not timed. Wall time is advisory
 //! (ADR-001), reviewed against an A/A band.
 
 use std::future::{Ready, poll_fn, ready};
@@ -29,7 +33,8 @@ use kui_core::cells::Local;
 use kui_core::phase::{Config, StateId, Untracked};
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_perf_schema::AllocTotals;
-use kui_tokio::{Calls, Rows, Scope, Serve};
+use kui_tokio::calls::{Calls, Rows};
+use kui_tokio::{Scope, Serve};
 use tokio::runtime::Runtime;
 
 #[global_allocator]
@@ -78,7 +83,8 @@ impl Row {
         };
         let mut harness = Harness::with_config(Env::PANEL, Config::default(), ());
         let st = harness.edit(|lease| {
-            let (calls, rows, acks, server) = kui_tokio::calls(lease.changes(), ROWS as usize);
+            let (calls, rows, acks, server) =
+                kui_tokio::calls::table(lease.changes(), ROWS as usize);
             let mut scope = Scope::new(rt.handle());
             scope
                 .spawn(move |cancel| server.serve(cancel, Serve::default(), handler))
