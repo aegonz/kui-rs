@@ -111,7 +111,7 @@ const fn off_frame_path() {}
 mod reached {
     use super::{Branch, Cell};
 
-    const BRANCHES: usize = 11;
+    const BRANCHES: usize = 12;
 
     thread_local! {
         static COUNTS: Cell<[u64; BRANCHES]> = const { Cell::new([0; BRANCHES]) };

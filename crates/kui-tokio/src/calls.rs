@@ -448,9 +448,14 @@ pub enum Applied<K> {
     Gone(Option<K>),
 }
 
-/// An answer in the ack inbox. Pooled: the inbox keeps it for the next, and
-/// the value an apply displaces stays in it until the server's next answer
-/// frees it, on the worker.
+/// An answer in the ack inbox. Pooled: the inbox keeps it for the next.
+///
+/// The value an apply displaces (or a late answer read in place) stays in
+/// it until a later answer's fill frees it, on the worker. Not always: one
+/// no later answer reaches (the server has gone, or no answer has come
+/// since) is still in the pool when the inbox drops, and drops there, on
+/// the UI thread. A value whose drop costs (a large buffer, a lock) is
+/// taken out ([`Self::take_late`]) and dropped where the app chooses.
 #[derive(Debug)]
 pub struct Ack<T, E> {
     row: u32,
@@ -510,11 +515,14 @@ impl<T, E> Ack<T, E> {
     ///
     /// A cancelled request's answer gets here: the call's own answer when
     /// it answered before the cancel was taken, `Lost` when the cancel
-    /// stopped it running, `Closed` when it never ran. An order desk reads the id a late 201 names, learns it on the order's row
+    /// stopped it running, `Closed` when it never ran. An order desk reads
+    /// the id a late 201 names, learns it on the order's row
     /// ([`Rows::learn`], by the key it started that request with, from its
     /// own record of what [`Calls::try_start`] or [`Calls::cancel`]
     /// returned), and matches the order's stream events to it. Read in
-    /// place, the answer drops with the next answer's fill, on the worker.
+    /// place, the answer stays in the pooled ack: it usually drops with a
+    /// later answer's fill, on the worker, but may linger in the pool and
+    /// drop on the UI thread (see [`Ack`]); [`Self::take_late`] takes it.
     ///
     /// Every request sent gets one final answer: its row's, or this. So
     /// the desk drops its record of a cancelled request when that request's
@@ -627,6 +635,11 @@ pub struct Calls<K, Req, T, E> {
 /// normal use an answer never waits on the worker, a cancelled call's
 /// included.
 ///
+/// A row whose request's outcome is unknown turns unsure and stays kept
+/// until [`Rows::forget`], in every table: one whose calls have no effect
+/// to reconcile ([`Calls::release_cancelled`]) forgets it once it turns
+/// unsure.
+///
 /// # Panics
 ///
 /// If `rows` is 0 or past `u32::MAX`.
@@ -694,7 +707,9 @@ where
                 fresh: false,
             })
             .collect(),
-        owed: VecDeque::new(),
+        // Room for a cancel's answer on every row: the worker allocates
+        // none for it later.
+        owed: VecDeque::with_capacity(rows),
     };
     (calls, table, inbox, server)
 }
@@ -716,6 +731,12 @@ impl<K: Copy + Eq, Req, T, E> Calls<K, Req, T, E> {
     /// until the cancelled request's answer comes ([`Self::cancel`]): for a
     /// table whose calls have no effect to reconcile (a search, a quote).
     /// An order table keeps the default.
+    ///
+    /// Only cancels: a row still turns unsure on a `TimedOut`, `Lost` or
+    /// `Disconnected` answer and stays kept through its re-arms, as in any
+    /// table, until [`Rows::forget`]. A table with nothing to reconcile
+    /// forgets a row once it turns unsure ([`Row::is_unsure`]), or it fills
+    /// and refuses [`Refused::Full`].
     #[must_use]
     pub fn release_cancelled(self) -> Self {
         Self {
@@ -745,9 +766,11 @@ impl<K: Copy + Eq, Req, T, E> Calls<K, Req, T, E> {
     ///
     /// A re-arm of `key`'s own row while it waits for a cancelled request's
     /// answer sends a second request on the row: both may have had their
-    /// effect. A late answer whose id the row cannot learn (it learnt the
-    /// other's) names a second effect: keep the row ([`Rows::keep`]) and
-    /// reconcile it.
+    /// effect. One row's answers come in request order, so the cancelled
+    /// request's answer lands first (stale, read through [`Ack::late`]) and
+    /// its id is learnt. A `false` from [`Rows::learn`] on any later answer,
+    /// the re-arm's `Settled` one included, names a second effect: keep the
+    /// row ([`Rows::keep`]) and reconcile it.
     ///
     /// A queue that closed while full may refuse `Backlog` once before it
     /// refuses `Closed` (a stale read of its state): nothing was sent either
@@ -780,8 +803,8 @@ impl<K: Copy + Eq, Req, T, E> Calls<K, Req, T, E> {
             Err(Refused::Full) if self.queue.is_closed() => return Err(Refused::Closed),
             Err(refused) => return Err(refused),
         };
-        self.stamped += 1;
-        let req = ReqId::new(self.stamped);
+        // Stamped only once sent: a refusal uses up no request id.
+        let req = ReqId::new(self.stamped + 1);
         match self.queue.try_send(Command {
             row: place.at as u32,
             req,
@@ -789,6 +812,7 @@ impl<K: Copy + Eq, Req, T, E> Calls<K, Req, T, E> {
             body: Some(body),
         }) {
             Ok(()) => {
+                self.stamped += 1;
                 rows.begin(&place, req);
                 Ok(req)
             }
@@ -879,10 +903,12 @@ pub struct Server<K, Req, T: Send, E: Send> {
     slots: Box<[Slot<T, E>]>,
     /// Answers no slot holds, pushed in order before any slot's: a
     /// cancelled request's answer (stale, for [`Ack::late`]): the one that
-    /// was waiting for a full inbox, or `Lost` for a call dropped while it
-    /// ran; and the `Lost` of a start the server refused to run. Empty, and
-    /// unallocated, until the first cancel meets a call; it grows on the
-    /// worker only, and keeps its largest capacity for the server's life.
+    /// was waiting for a full inbox, `Lost` for a call dropped while it
+    /// ran, or `Closed` for a start the closing drain or the drop took
+    /// together with its cancel (answered through its slot, then moved here
+    /// by the cancel); and the `Lost` of a start the server refused to run.
+    /// Made with room for one answer a row; past that it grows on the worker
+    /// only, and keeps its largest capacity for the server's life.
     ///
     /// Not capped (a cap would drop a 201): it holds one entry for each
     /// call cancelled since the last flush, so between two drains of the
@@ -957,6 +983,13 @@ fn work<Fut>(works: Pin<&mut [Option<Fut>]>, at: usize) -> Pin<&mut Option<Fut>>
     unsafe { works.map_unchecked_mut(|works| &mut works[at]) }
 }
 
+/// Whether a slot holds a call's own answer: one a handler gave (or its
+/// timeout), not the `Closed` of a start no handler saw. Read only by the
+/// loom models' count.
+const fn ran<T, E>(done: Option<&Result<T, Failure<E>>>) -> bool {
+    !matches!(done, None | Some(Err(Failure::Closed)))
+}
+
 /// A cancel of `req` for row `at`: drop its call, unless its answer has
 /// been pushed already or another start replaced it. Its one answer moves
 /// to `owed`, to be pushed stale: the one still waiting for the inbox, or
@@ -972,6 +1005,9 @@ fn stop<Fut, T, E>(
         && slot.req == req
     {
         work(works, at).set(None);
+        if ran(slot.done.as_ref()) {
+            crate::sync::reach(crate::sync::Branch::CancelMetHeld);
+        }
         slot.done.get_or_insert(Err(Failure::Lost));
         slot.free(at, owed);
     }
@@ -1209,19 +1245,26 @@ impl<K, Req, T: Send, E: Send> Server<K, Req, T, E> {
         Some(self.send(at as u32, req, result))
     }
 
+    /// Push `result` for row `row`'s request `req`. The value the pooled
+    /// ack still held (one an apply left in it) drops after the push, so a
+    /// drop that panics never stops this answer, as in K1's
+    /// `Server::answer`.
     fn send(
         &mut self,
         row: u32,
         req: ReqId,
         result: Result<T, Failure<E>>,
     ) -> Result<(), TryPushError<()>> {
-        self.acks.0.try_send_with(|ack| {
+        let mut old = None;
+        let pushed = self.acks.0.try_send_with(|ack| {
             ack.row = row;
             ack.req = req;
-            ack.result = Some(result);
+            old = ack.result.replace(result);
             ack.gone = false;
             ack.late = false;
-        })
+        });
+        drop(old);
+        pushed
     }
 }
 
@@ -1245,9 +1288,11 @@ fn poll_works<Fut, T, E>(
             continue;
         };
         if let Poll::Ready(result) = future.poll(cx) {
-            running.set(None);
+            // Kept before the finished future drops: a drop that panics
+            // leaves the answer in the slot, for the server's drop to push.
             slot.deadline = None;
             slot.done = Some(result.map_err(Failure::App));
+            running.set(None);
         }
     }
 }
@@ -1325,6 +1370,9 @@ impl<K, Req, T: Send, E: Send> Drop for Server<K, Req, T, E> {
             };
             if command.body.is_none() {
                 if slot.req == command.req {
+                    if ran(slot.done.as_ref()) {
+                        crate::sync::reach(crate::sync::Branch::CancelMetHeld);
+                    }
                     slot.done.get_or_insert(Err(Failure::Lost));
                     slot.free(at, &mut self.owed);
                 }
@@ -1697,6 +1745,87 @@ mod tests {
         assert_eq!(seen(&mut acks), [(0, 0, None, true)], "the last ack only");
     }
 
+    /// An answer value whose drop panics once armed.
+    struct Armed(bool);
+
+    impl Drop for Armed {
+        fn drop(&mut self) {
+            assert!(!self.0, "an answer value's drop panics, as asked");
+        }
+    }
+
+    /// A pooled ack may still hold a value an apply left in it (armed here
+    /// by the window's drain), and the next fill replaces it. A drop that
+    /// panics there still lets that push's answer go: the old value drops
+    /// after the push (F-617).
+    #[test]
+    fn a_pooled_ack_value_that_panics_in_the_drop_still_lets_the_answer_go() {
+        let changes = Changes::new(64, || {});
+        let (_calls, _rows, mut acks, mut server) = table::<u32, u32, Armed, ()>(&changes, 1);
+        assert!(server.send(0, ReqId::new(1), Ok(Armed(false))).is_ok());
+        acks.drain(Budget::UNLIMITED, |ack| {
+            if let Some(Ok(value)) = &mut ack.result {
+                value.0 = true;
+            }
+        });
+        assert!(server.send(0, ReqId::new(2), Ok(Armed(false))).is_ok());
+        acks.drain(Budget::UNLIMITED, |_| {});
+        assert!(server.send(0, ReqId::new(3), Ok(Armed(false))).is_ok());
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            server.send(0, ReqId::new(4), Ok(Armed(false)))
+        }));
+        assert!(panicked.is_err(), "the pooled value's drop panicked");
+        let mut seen = Vec::new();
+        acks.drain(Budget::UNLIMITED, |ack| seen.push(ack.req.get()));
+        assert_eq!(
+            seen,
+            [3, 4],
+            "the answer pushed before the old value dropped"
+        );
+    }
+
+    /// A call ready at its first poll whose future's drop panics.
+    struct Finished(u32);
+
+    impl Future for Finished {
+        type Output = Result<u32, ()>;
+
+        fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Self::Output> {
+            Poll::Ready(Ok(self.0))
+        }
+    }
+
+    impl Drop for Finished {
+        fn drop(&mut self) {
+            panic!("a finished call's drop panics, as asked");
+        }
+    }
+
+    /// A call's answer is kept in its slot before its finished future drops
+    /// (F-617): a drop that panics there still leaves the answer for the
+    /// server's drop to push, and the last ack folds into it.
+    #[test]
+    fn a_call_whose_future_panics_in_the_drop_still_answers() {
+        let changes = Changes::new(64, || {});
+        let (mut calls, _rows, mut acks, mut server) = table::<u32, u32, u32, ()>(&changes, 1);
+        let mut works: Pin<Box<[Option<Finished>]>> = Box::into_pin(Box::new([None]));
+        let sent = calls.queue.try_send(Command {
+            row: 0,
+            req: ReqId::new(1),
+            key: 0,
+            body: Some(5),
+        });
+        assert!(sent.is_ok(), "room in the queue");
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut handler = |_: u32, body: u32| Finished(body);
+            let mut cx = Context::from_waker(Waker::noop());
+            server.turn(&mut cx, works.as_mut(), &mut handler, Serve::default());
+        }));
+        assert!(panicked.is_err(), "the finished call's drop panicked");
+        drop(server);
+        assert_eq!(seen(&mut acks), [(0, 1, Some(Ok(5)), true)]);
+    }
+
     /// The drop with the inbox full: a cancelled running call's `Lost`
     /// cannot go, so its row, still waiting for it, turns unsure at the
     /// last ack (which folds into the full inbox).
@@ -1806,6 +1935,55 @@ mod tests {
         );
     }
 
+    /// The drop's cancel of a call whose answer waits in its slot (the
+    /// inbox full at the first push) keeps that answer, never `Lost`
+    /// (F-617); the second push sends it once a drain made room.
+    #[test]
+    fn the_drops_cancel_of_a_held_answer_keeps_it() {
+        let changes = Changes::new(64, || {});
+        let (mut calls, _rows, acks, mut server) =
+            table_sized::<u32, Drains, u32, ()>(&changes, 2, 2);
+        assert!(server.send(1, ReqId::new(8), Ok(0)).is_ok());
+        assert!(
+            server.send(1, ReqId::new(9), Ok(0)).is_ok(),
+            "the inbox is full"
+        );
+        server.slots[0].req = ReqId::new(5);
+        server.slots[0].done = Some(Ok(7));
+        for (row, req, body) in [(0, 5, None), (1, 3, Some(Drains))] {
+            let sent = calls.queue.try_send(Command {
+                row,
+                req: ReqId::new(req),
+                key: row,
+                body,
+            });
+            assert!(sent.is_ok(), "room in the queue");
+        }
+        WINDOW.with(|window| window.borrow_mut().0 = Some(acks));
+        drop(server);
+        let (acks, mut all) = WINDOW.with(|window| std::mem::take(&mut *window.borrow_mut()));
+        all.extend(seen(&mut acks.expect("the inbox")));
+        assert_eq!(
+            all,
+            [
+                (1, 8, Some(Ok(0)), false),
+                (1, 9, Some(Ok(0)), false),
+                (0, 5, Some(Ok(7)), false),
+                (1, 3, Some(Err(Failure::Closed)), true)
+            ],
+            "the held answer kept by the drop's cancel"
+        );
+    }
+
+    /// The owed answers have room for a cancel's answer on every row from
+    /// the start, so the worker's first cancels allocate nothing (F-617).
+    #[test]
+    fn the_owed_answers_have_room_for_one_a_row() {
+        let changes = Changes::new(64, || {});
+        let (_calls, _rows, _acks, server) = table::<u32, u32, u32, ()>(&changes, 4);
+        assert!(server.owed.capacity() >= 4, "{}", server.owed.capacity());
+    }
+
     /// The ack inbox takes an answer for every command the queue holds and
     /// every call in flight (`3 * rows`) before it refuses one (F-609).
     #[test]
@@ -1880,6 +2058,96 @@ mod tests {
             unsure: false,
         };
         assert!(!pending.takeable(), "a pending row is never taken");
+    }
+
+    /// A stale ack that ends its row's wait for a cancelled request's
+    /// answer (the stamp cleared) reports the rows changed, so the apply
+    /// marks them; an earlier request's final answer changes nothing
+    /// (F-617).
+    #[test]
+    fn a_stale_apply_that_ends_a_wait_reports_the_rows_changed() {
+        let mut rows = Rows {
+            rows: vec![Some(Row {
+                key: 1_u32,
+                second: None,
+                started: ReqId::new(6),
+                remote: Remote::<u32, ()>::Pending {
+                    req: ReqId::new(6),
+                    last: None,
+                },
+                cancelled: ReqId::new(5),
+                unsure: false,
+            })]
+            .into_boxed_slice(),
+        };
+        assert_eq!(
+            answer(4, Ok(1)).apply_in(&mut rows),
+            (Applied::Stale { req: ReqId::new(4) }, false),
+            "an earlier one, final"
+        );
+        assert_eq!(
+            answer(5, Ok(1)).apply_in(&mut rows),
+            (Applied::Stale { req: ReqId::new(5) }, true),
+            "its own: the wait ends"
+        );
+        let row = rows.rows[0].as_ref().expect("its row");
+        assert_eq!((row.cancelled, row.is_kept()), (ReqId::NONE, false));
+    }
+
+    /// A `release_cancelled` table frees a row at its cancel only: a row
+    /// that timed out stays unsure and kept through an `Ok` re-arm, so
+    /// another key's start is refused `Full` until the app forgets it
+    /// (F-617).
+    #[test]
+    fn a_release_table_keeps_a_row_that_turned_unsure_until_forgotten() {
+        let changes = Changes::new(64, || {});
+        let (calls, mut rows, _acks, mut server) = table::<u32, u32, u32, ()>(&changes, 1);
+        let mut calls = calls.release_cancelled();
+        assert_eq!(calls.start_in(&mut rows, 1, 10), Ok(ReqId::new(1)));
+        let (settled, _) = answer(1, Err(Failure::TimedOut)).apply_in(&mut rows);
+        assert_eq!(settled, Applied::Settled(1));
+        assert_eq!(
+            calls.start_in(&mut rows, 1, 11),
+            Ok(ReqId::new(2)),
+            "re-armed"
+        );
+        let (settled, _) = answer(2, Ok(7)).apply_in(&mut rows);
+        assert_eq!(settled, Applied::Settled(1));
+        while server.commands.try_recv().is_some() {}
+        assert_eq!(
+            calls.start_in(&mut rows, 2, 20),
+            Err(Refused::Full),
+            "the unsure row is kept"
+        );
+        assert!(rows.forget(1));
+        assert_eq!(
+            calls.start_in(&mut rows, 2, 20),
+            Ok(ReqId::new(3)),
+            "forgotten: free"
+        );
+    }
+
+    /// A refused start uses up no request id (F-615): after `Backlog` and
+    /// `Closed`, the request id stays the last one sent.
+    #[test]
+    fn a_refused_start_uses_up_no_request_id() {
+        let changes = Changes::new(64, || {});
+        let (mut calls, mut rows, _acks, mut server) = table::<u32, u32, u32, ()>(&changes, 2);
+        for req in 1..=4 {
+            let sent = calls.queue.try_send(Command {
+                row: 0,
+                req: ReqId::new(req),
+                key: 0,
+                body: None,
+            });
+            assert!(sent.is_ok(), "room in the queue");
+        }
+        assert_eq!(calls.start_in(&mut rows, 1, 10), Err(Refused::Backlog));
+        while server.commands.try_recv().is_some() {}
+        assert_eq!(calls.start_in(&mut rows, 1, 10), Ok(ReqId::new(1)));
+        server.commands.close();
+        assert_eq!(calls.start_in(&mut rows, 2, 20), Err(Refused::Closed));
+        assert_eq!(calls.stamped, 1, "the refusals stamped nothing");
     }
 
     /// One row, pending with `req`.

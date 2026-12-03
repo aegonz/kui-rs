@@ -17,9 +17,13 @@
 //!   frame before that answer is applied (the row kept for it), and the
 //!   frame that applies it stale (the stamp cleared, the row free again)
 //!   and reads it through `Ack::late`, as an order desk reads a late 201's
-//!   id. Timed from the start to the end of that frame. A call cancelled
-//!   while it runs (its `Lost` through the server's owed answers) is not
-//!   timed here.
+//!   id. Timed from the start to the end of that frame.
+//! - `calls/cancel_running` (F-617): a cancel that meets a running call.
+//!   Key 0's start, taken by the server and left running (its handler's
+//!   future never answers), a cancel in a frame (the server drops the call
+//!   and owes its `Lost`), the frame that applies that `Lost` stale and
+//!   reads it late, and the edit that forgets the row it made unsure. Timed
+//!   from the start to the end of that edit.
 //!
 //! Each row prints one `[alloc-totals]` record over a fixed sample after a
 //! warm-up, the frames that apply the acks included, so its counts are
@@ -29,10 +33,11 @@
 //! for an unused or settled row is not timed. Wall time is advisory
 //! (ADR-001), reviewed against an A/A band.
 
-use std::future::{Ready, poll_fn, ready};
+use std::future::{Future, poll_fn};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::task::Poll;
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use criterion::{Criterion, criterion_group, criterion_main};
@@ -69,27 +74,62 @@ kui_core::state! {
 /// A row's timed run: `iters` of it, and the time they took.
 type Run = fn(&mut Row, u64) -> Duration;
 
+/// A call's future: its answer at its first poll, or never (a cancel drops
+/// it, and its drop is counted).
+enum Answer {
+    Now(u64),
+    Never(Arc<AtomicU64>),
+}
+
+impl Future for Answer {
+    type Output = Result<u64, ()>;
+
+    fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Self::Output> {
+        match *self {
+            Self::Now(value) => Poll::Ready(Ok(value)),
+            Self::Never(_) => Poll::Pending,
+        }
+    }
+}
+
+impl Drop for Answer {
+    fn drop(&mut self) {
+        if let Self::Never(dropped) = self {
+            dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 /// The window, its table and the runtime that serves it.
 struct Row {
     harness: Harness,
     st: StateId<Desk>,
-    /// Calls the server has taken; each answers in the poll that takes it.
+    /// Calls the server has taken; each answers in the poll that takes it,
+    /// unless the row's calls never answer.
     answered: Arc<AtomicU64>,
+    /// Calls that never answer, dropped (by their cancels).
+    dropped: Arc<AtomicU64>,
     asked: u64,
     rt: Runtime,
 }
 
 impl Row {
-    fn new() -> Self {
+    /// A row whose calls answer at once, or never when `running`.
+    fn new(running: bool) -> Self {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()
             .expect("a runtime");
         let answered = Arc::new(AtomicU64::new(0));
-        let count = Arc::clone(&answered);
-        let handler = move |key: u32, n: u64| -> Ready<Result<u64, ()>> {
+        let dropped = Arc::new(AtomicU64::new(0));
+        let (count, drops) = (Arc::clone(&answered), Arc::clone(&dropped));
+        let handler = move |key: u32, n: u64| -> Answer {
             count.fetch_add(1, Ordering::Relaxed);
-            ready(Ok(n + u64::from(key)))
+            if running {
+                Answer::Never(Arc::clone(&drops))
+            } else {
+                Answer::Now(n + u64::from(key))
+            }
         };
         let mut harness = Harness::with_config(Env::PANEL, Config::default(), ());
         let st = harness.edit(|lease| {
@@ -106,12 +146,12 @@ impl Row {
                 late: Untracked::new(0),
             });
             lease.own_inbox(acks, st, |s: &mut Desk, marks, ack| {
-                // A stale answer's value is read in place, as a desk reads
-                // a late 201's id.
-                if let Applied::Stale { .. } = ack.apply(&mut s.rows, marks)
-                    && let Some((_, Ok(value))) = ack.late()
+                // A late answer is read in place, as a desk reads a late
+                // 201's id (or learns its create's outcome is unknown).
+                if let Applied::Stale { .. } | Applied::Gone(None) = ack.apply(&mut s.rows, marks)
+                    && let Some((_, answer)) = ack.late()
                 {
-                    std::hint::black_box(value);
+                    std::hint::black_box(answer);
                     *s.late.get_mut() += 1;
                 }
             });
@@ -121,20 +161,20 @@ impl Row {
             harness,
             st,
             answered,
+            dropped,
             asked: 0,
             rt,
         };
         // The server's first poll makes its table; let it park.
-        row.run_until(0);
+        row.run_until(&row.answered, 0);
         row
     }
 
-    /// Runs the runtime on this thread until the server has answered
-    /// `goal` calls.
-    fn run_until(&self, goal: u64) {
-        let answered = &self.answered;
+    /// Runs the runtime on this thread until `count` (calls the server has
+    /// taken, or dropped) reaches `goal`.
+    fn run_until(&self, count: &AtomicU64, goal: u64) {
         self.rt.block_on(poll_fn(|cx| {
-            if answered.load(Ordering::Relaxed) >= goal {
+            if count.load(Ordering::Relaxed) >= goal {
                 return Poll::Ready(());
             }
             cx.waker().wake_by_ref();
@@ -168,7 +208,7 @@ impl Row {
             .expect("the state");
         drop(frame);
         self.asked += u64::from(n);
-        self.run_until(self.asked);
+        self.run_until(&self.answered, self.asked);
         self.harness.step();
         spent
     }
@@ -205,7 +245,7 @@ impl Row {
                 .expect("the state");
             drop(frame);
             self.asked += 1;
-            self.run_until(self.asked);
+            self.run_until(&self.answered, self.asked);
             spent += start.elapsed();
             assert!(started.is_ok(), "{started:?}");
             self.harness.step();
@@ -233,7 +273,7 @@ impl Row {
                 .expect("the state");
             drop(frame);
             self.asked += 1;
-            self.run_until(self.asked);
+            self.run_until(&self.answered, self.asked);
             let frame = kui_types::wake_defer::scope();
             let cancelled = self
                 .harness
@@ -252,9 +292,62 @@ impl Row {
         spent
     }
 
+    /// `calls/cancel_running`: `iters` cycles of key 0: its start, taken by
+    /// the server and left running, a cancel that drops it (the server owes
+    /// its `Lost`), the frame that applies that `Lost` stale and reads it
+    /// late, and the edit that forgets the row it made unsure.
+    fn cancel_runnings(&mut self, iters: u64) -> Duration {
+        let st = self.st;
+        let mut spent = Duration::ZERO;
+        for _ in 0..iters {
+            let n = self.asked;
+            let start = Instant::now();
+            let frame = kui_types::wake_defer::scope();
+            let started = self
+                .harness
+                .edit(|lease| {
+                    lease.update(st, |s: &mut Desk, marks| {
+                        s.calls.get_mut().try_start(&mut s.rows, marks, 0, n)
+                    })
+                })
+                .expect("the state");
+            drop(frame);
+            self.asked += 1;
+            self.run_until(&self.answered, self.asked);
+            let frame = kui_types::wake_defer::scope();
+            let cancelled = self
+                .harness
+                .edit(|lease| {
+                    lease.update(st, |s: &mut Desk, marks| {
+                        s.calls.get_mut().cancel(&mut s.rows, marks, 0)
+                    })
+                })
+                .expect("the state");
+            drop(frame);
+            self.run_until(&self.dropped, self.asked);
+            self.harness.step();
+            let forgot = self
+                .harness
+                .edit(|lease| {
+                    lease.update(st, |s: &mut Desk, marks| {
+                        s.rows.edit_if(marks, |rows| {
+                            let forgot = rows.forget(0);
+                            (forgot, forgot)
+                        })
+                    })
+                })
+                .expect("the state");
+            spent += start.elapsed();
+            assert!(started.is_ok(), "{started:?}");
+            assert_eq!(cancelled, started.map(Some), "cancelled while it ran");
+            assert!(forgot, "the row its Lost made unsure, forgotten");
+        }
+        spent
+    }
+
     /// The counts of [`SAMPLE`] starts after [`WARMUP`], with the frames
     /// that apply their acks; checks every row settled, and that the late
-    /// row read a late answer each cycle and no other row read one.
+    /// rows read a late answer each cycle and no other row read one.
     fn sample(&mut self, run: Run, late: bool) -> AllocTotals {
         run(self, WARMUP);
         let start = Snapshot::now();
@@ -279,18 +372,19 @@ impl Row {
 
 fn calls(c: &mut Criterion) {
     let mut group = c.benchmark_group("calls");
-    let rows: [(&str, Run); 3] = [
+    let rows: [(&str, Run); 4] = [
         ("start", Row::starts),
         ("round_trip", Row::round_trips),
         ("cancel_late", Row::cancel_lates),
+        ("cancel_running", Row::cancel_runnings),
     ];
     for (id, run) in rows {
         // Made on the first call: listing the row builds nothing.
         let mut row: Option<Row> = None;
         group.bench_function(id, move |b| {
             let row = row.get_or_insert_with(|| {
-                let mut row = Row::new();
-                let totals = row.sample(run, id == "cancel_late");
+                let mut row = Row::new(id == "cancel_running");
+                let totals = row.sample(run, matches!(id, "cancel_late" | "cancel_running"));
                 eprintln!(
                     "{}",
                     kui_perf_schema::format_alloc_totals_line(&format!("calls/{id}"), &totals)

@@ -428,6 +428,15 @@ fn a_panicking_handler_answers_lost_and_the_next_start_is_refused_closed() {
     assert_eq!(found(&mut harness, st), lost);
     assert_eq!(start(&mut harness, st, "c"), Err(Refused::Closed));
     assert_eq!(found(&mut harness, st), lost);
+    // F-615: a refused start uses up no request id.
+    let call = harness.edit(|lease| {
+        let s = lease.state(st).expect("the state");
+        format!("{:?}", s.call.get(lease))
+    });
+    assert_eq!(
+        call, "Call { stamped: 1, .. }",
+        "only the sent start stamped"
+    );
 }
 
 /// Panics when dropped, unless already unwinding.

@@ -61,7 +61,10 @@
 //!
 //! Beside the properties, each model asserts that the outcomes it exists
 //! for were each reached in some interleaving ([`outcomes`]): a model whose
-//! threads never meet the close would pass a broken copy of it.
+//! threads never meet the close would pass a broken copy of it. One is
+//! counted on the server's side: a cancel that found its call's answer
+//! held in the slot (`Branch::CancelMetHeld`, through `crate::reached`).
+//! Every value answered is the handler's for that request's body.
 
 #![cfg(loom)]
 
@@ -98,10 +101,18 @@ use loom::thread;
 /// The library's frame-path check: no thread here is a frame-path thread.
 const fn off_frame_path() {}
 
-/// `src/sync.rs` counts the queue's race branches through
-/// `crate::reached`; these models count their own outcomes instead.
+/// `src/sync.rs` counts the race branches through `crate::reached`: these
+/// models count the calls' own (a cancel meeting a held answer) as an
+/// outcome, and ignore the queue's.
 mod reached {
-    pub(crate) const fn count(_: crate::sync::Branch) {}
+    use crate::sync::Branch;
+    use crate::{Seen, outcomes};
+
+    pub(crate) fn count(branch: Branch) {
+        if branch == Branch::CancelMetHeld {
+            outcomes::count(Seen::CancelMetHeld);
+        }
+    }
 }
 
 /// What a model reached, counted per test.
@@ -115,8 +126,12 @@ enum Seen {
     StartClosed,
     /// A cancelled call's answer, stale `Lost`: dropped while it ran.
     CancelLost,
-    /// A cancelled call's own answer (its value, or `Closed`), stale.
-    CancelLate,
+    /// A cancelled call's own value, stale.
+    CancelValue,
+    /// A cancelled start's `Closed`, stale: no handler saw it.
+    CancelClosed,
+    /// The server's cancel found the call's answer held in its slot.
+    CancelMetHeld,
     /// A row the last ack failed `Lost`, pending at the server's end.
     Swept,
     /// The window's drain applied an answer while the threads raced.
@@ -131,7 +146,7 @@ enum Seen {
 mod outcomes {
     use super::{Cell, Seen};
 
-    const OUTCOMES: usize = 8;
+    const OUTCOMES: usize = 10;
 
     thread_local! {
         static COUNTS: Cell<[u64; OUTCOMES]> = const { Cell::new([0; OUTCOMES]) };
@@ -406,6 +421,9 @@ fn check(setup: &Setup, log: &[Op], seen: &[u32], answers: &Answers, rows: &Tabl
         if *answer == Err(Failure::Closed) {
             outcomes::count(Seen::StartClosed);
         }
+        if let Ok(value) = answer {
+            assert_eq!(*value, 10 + body, "{req:?}'s value: {answers:?}");
+        }
         // A request no handler saw is answered `Closed`, a cancelled one
         // too, never `Lost`; with one body a key (two keys), `Closed`
         // names exactly the requests no handler saw.
@@ -474,10 +492,11 @@ fn check(setup: &Setup, log: &[Op], seen: &[u32], answers: &Answers, rows: &Tabl
         if cancelled.contains(req)
             && let Some((_, Some(late), _)) = answers.iter().find(|(r, ..)| r == req)
         {
-            outcomes::count(if *late == Err(Failure::Lost) {
-                Seen::CancelLost
-            } else {
-                Seen::CancelLate
+            outcomes::count(match late {
+                Ok(_) => Seen::CancelValue,
+                Err(Failure::Closed) => Seen::CancelClosed,
+                Err(Failure::Lost) => Seen::CancelLost,
+                Err(other) => panic!("{req:?} cancelled, answered {other:?}"),
             });
         }
     }
@@ -534,7 +553,8 @@ fn starts_and_cancels_racing_the_soft_close() {
         Seen::CancelRefused,
         Seen::StartClosed,
         Seen::CancelLost,
-        Seen::CancelLate,
+        Seen::CancelValue,
+        Seen::CancelClosed,
         Seen::Swept,
         Seen::Drained,
     ]);
@@ -560,7 +580,8 @@ fn starts_and_cancels_racing_the_drop() {
         Seen::CancelRefused,
         Seen::StartClosed,
         Seen::CancelLost,
-        Seen::CancelLate,
+        Seen::CancelValue,
+        Seen::CancelClosed,
         Seen::Swept,
         Seen::Drained,
     ]);
@@ -586,7 +607,8 @@ fn one_rows_two_requests_answer_in_order() {
         Seen::StartRefused,
         Seen::StartClosed,
         Seen::CancelLost,
-        Seen::CancelLate,
+        Seen::CancelValue,
+        Seen::CancelClosed,
         Seen::Drained,
     ]);
 }
@@ -606,13 +628,19 @@ fn a_full_inbox_at_the_drop_loses_answers_only_to_an_unsure_row() {
     };
     outcomes::reset();
     loom::model(|| model(&SETUP));
-    outcomes::assert_all(&[Seen::CancelLate, Seen::Drained, Seen::LostAtDrop]);
+    outcomes::assert_all(&[
+        Seen::CancelValue,
+        Seen::CancelClosed,
+        Seen::Drained,
+        Seen::LostAtDrop,
+    ]);
 }
 
 /// One row, the table's inbox, the first call answering at its second
 /// poll: a cancel can meet its held answer while the re-arm's answer waits
 /// in the slot, so one push carries both, and they still come in request
-/// order.
+/// order. The model requires that meeting (counted by the server) and the
+/// held value read late.
 #[test]
 fn one_rows_held_answer_and_its_re_arms_answer_come_in_order() {
     static SETUP: Setup = Setup {
@@ -625,5 +653,5 @@ fn one_rows_held_answer_and_its_re_arms_answer_come_in_order() {
     };
     outcomes::reset();
     loom::model(|| model(&SETUP));
-    outcomes::assert_all(&[Seen::CancelLate, Seen::Drained]);
+    outcomes::assert_all(&[Seen::CancelMetHeld, Seen::CancelValue, Seen::Drained]);
 }

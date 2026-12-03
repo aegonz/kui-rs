@@ -68,6 +68,9 @@ pub(crate) enum Branch {
     /// The consumer, polled with a new waker while armed with another, took
     /// the cell back with a notice of its own.
     ArmStole,
+    /// A keyed call's cancel found that call's own answer (a handler ran)
+    /// held in its slot, not yet pushed, and kept it, to be pushed stale.
+    CancelMetHeld,
 }
 
 /// Wake a parked consumer: at once when `direct`, else through this
