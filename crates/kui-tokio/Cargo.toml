@@ -34,8 +34,13 @@ tracing.workspace = true
 # The `Stream` a link's transport gives (`link::Connect`), and nothing else
 # of the futures crates.
 futures-core.workspace = true
+# A link's gRPC transport (`adapt::tonic`, feature `tonic`, MT-4 K3a):
+# tonic's client channel, no TLS (an app's endpoint brings its own).
+tonic = { workspace = true, features = ["channel"], optional = true }
 
 [features]
+# `adapt::tonic`: a link's transport over gRPC server streams (MT-4).
+tonic = ["dep:tonic"]
 # The readings' capture hook (F-497 bar 1): a thread-local flag at the top
 # of a producer's wake that takes the waker in place of the hold, and the
 # queue's line addresses (`kui_tokio::readings`). Only the readings test
@@ -49,8 +54,9 @@ readings = []
 libc = "0.2.186"
 
 [dev-dependencies]
-# Multi-thread runtimes and paused time for the tests.
-tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
+# Multi-thread runtimes and paused time for the tests; sockets for the
+# tonic tests' proxy.
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util", "net", "io-util"] }
 
 # Only the tests that run outside loom use these. The loom models
 # (`tests/loom_outbox.rs`) include the outbox's source by path and name
@@ -65,6 +71,10 @@ kui-counters.workspace = true
 # `[alloc-totals]` record the gate reads.
 criterion.workspace = true
 kui-perf-schema.workspace = true
+# The tonic adapter's tests (`tests/link_tonic.rs`): a fake gRPC server
+# (tonic's server and its codegen helpers) and its messages' bytes.
+tonic = { workspace = true, features = ["channel", "server", "codegen"] }
+bytes.workspace = true
 
 # The loom models of the outbox (`tests/loom_outbox.rs`), which only a
 # `RUSTFLAGS="--cfg loom"` build compiles. The version kui-core's and
@@ -77,6 +87,12 @@ loom = { version = "=0.7.2", features = ["checkpoint"] }
 [[bench]]
 name = "link"
 harness = false
+
+# The tonic adapter's tests: a fake gRPC server streams through a link.
+[[test]]
+name = "link_tonic"
+path = "tests/link_tonic.rs"
+required-features = ["tonic"]
 
 # The readings (k-design §6, F-497): built only with the capture hook, which
 # nothing else enables.

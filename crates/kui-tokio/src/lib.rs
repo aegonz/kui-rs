@@ -16,6 +16,8 @@
 //!   [`Remote`] the view reads (K1r).
 //! - [`link`]: a server stream held open for a want and reopened when it
 //!   ends, its state one word (K2, MT-D1).
+//! - `adapt`: a link's transports, each behind its feature: `adapt::tonic`
+//!   (feature `tonic`) for gRPC server streams (K3a).
 //! - [`worker_start`]: the runtime's `on_thread_start`, which runs its
 //!   workers at user-initiated QoS on macOS.
 //!
@@ -30,6 +32,8 @@ mod scope;
 mod send;
 mod sync;
 
+#[cfg(feature = "tonic")]
+pub mod adapt;
 pub mod link;
 pub mod outbox;
 
