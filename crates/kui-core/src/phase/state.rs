@@ -466,6 +466,12 @@ pub struct Lens<S, T> {
 
 impl<S: State, T> Lens<S, T> {
     /// The field of `state` that `get` and `get_mut` reach.
+    ///
+    /// `get` and `get_mut` must reach the same field: a widget reads its
+    /// field through one and writes it through the other, so a pair that
+    /// disagrees shows one field and edits another. Nothing checks it here
+    /// (both are plain `fn`s; [`crate::state!`]'s are right by
+    /// construction); a text field's debug build checks it when it mounts.
     pub const fn new(state: StateId<S>, get: fn(&S) -> &T, get_mut: fn(&mut S) -> &mut T) -> Self {
         Self {
             state,

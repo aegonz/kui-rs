@@ -3,9 +3,10 @@
 //! parent narrower than it, and a value too long for its slot, of any type
 //! KUI checks, draws the overflow mark, whole, in a slot that holds it), a
 //! label bound to one element of an array of cells (`LensAt`), and a text
-//! field written through a `LensAtMut`. A value the numeric table places
-//! fits its slot by width too, and slotted ticks allocate nothing (counted
-//! by `kui-counters`' allocator for this thread).
+//! field written through a `LensAtMut` (and a debug mount that stops when a
+//! `Lens` or `LensAtMut` reads and writes two different fields). A value the
+//! numeric table places fits its slot by width too, and slotted ticks
+//! allocate nothing (counted by `kui-counters`' allocator for this thread).
 
 use std::sync::{Arc, Barrier, OnceLock};
 
@@ -1026,4 +1027,60 @@ fn form_window(
 #[should_panic(expected = "a LensAtMut's get and get_mut reach two elements at 0")]
 fn a_lens_at_mut_whose_halves_disagree_stops_a_debug_mount() {
     let _ = form_window(other_field_mut);
+}
+
+/// The form's first field, read.
+#[cfg(debug_assertions)]
+#[inline(never)]
+fn first(form: &Form) -> &FieldState {
+    &form.fields[0]
+}
+
+/// The form's second field, written: beside [`first`], a `get_mut` that
+/// breaks `Lens::new`'s rule.
+#[cfg(debug_assertions)]
+#[inline(never)]
+fn second_mut(form: &mut Form) -> &mut FieldState {
+    &mut form.fields[1]
+}
+
+/// A text field bound to a field of a `Form` through a `Lens`.
+#[cfg(debug_assertions)]
+#[derive(PartialEq)]
+struct LensView {
+    lens: Lens<Form, FieldState>,
+    line: StyleId,
+}
+
+#[cfg(debug_assertions)]
+impl Component for LensView {
+    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        ui.add(TextField::of(self.lens, self.line));
+    }
+}
+
+/// A `Lens` whose `get` and `get_mut` reach two fields stops a debug build
+/// when its text field mounts, as a `LensAtMut`'s does (F-612): the field
+/// would show one and edit the other. (The two fields are each claimed
+/// once, so the two-mounts check alone does not stop it.)
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "a Lens's get and get_mut reach two fields")]
+fn a_lens_whose_halves_disagree_stops_a_debug_mount() {
+    let (cfg, _, line) = config();
+    let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
+    unrooted.set_viewport(400, 300, 1.0);
+    let (themes, st) = {
+        let mut lease = unrooted.lease();
+        let themes = THEME.install(&mut lease);
+        let st = lease.insert_state(|cx| Form {
+            fields: [FieldState::new(cx), FieldState::new(cx)],
+        });
+        (themes, st)
+    };
+    let lens = Lens::new(st, first, second_mut);
+    let mut phases = unrooted.root(themes.root(LensView { lens, line }));
+    let mut delta = FrameDelta::with_capacity(CAP);
+    delta.reset();
+    phases.frame(true, &mut delta);
 }
