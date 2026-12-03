@@ -41,8 +41,9 @@ pub(crate) const NO_WAKE: i64 = i64::MAX;
 /// What Paint reads of the frame's time (held in the painter's scratch,
 /// which every `PaintCx` already points at): the window's base instant,
 /// the frame's sample, and the sample in nanoseconds from the base, signed
-/// (a test clock may sample before it). A frame with no sample time
-/// samples the base. The nanoseconds are kept only while the window has a
+/// (a test clock may sample before it). A frame with no sample time keeps
+/// the last sampled frame's (the base before any). The nanoseconds are
+/// made at the Place→Paint boundary, and only while the window has a
 /// `WAKES` node: only a wake reads them.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PaintTime {

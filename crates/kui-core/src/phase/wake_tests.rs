@@ -204,6 +204,11 @@ impl W {
     }
 }
 
+/// The frame instant `offset` after `w`'s start.
+fn at(w: &W, offset: Duration) -> FrameInstant {
+    FrameInstant::from_input(w.start + offset)
+}
+
 /// The earliest ask of a Paint, in either order, is its wake: the frame
 /// that samples it paints the node, none before.
 #[test]
@@ -456,8 +461,43 @@ fn a_scroll_with_nothing_pending_climbs_nothing() {
     assert_eq!(w.phases.wake_stats().climbs, 0);
 }
 
-/// An unsampled frame's time stands still at the window's base: nothing
-/// fires there, and a sampled frame then takes the wake.
+/// A plain recheck (the incremental oracle's) reads the last sampled
+/// frame's time: a time-drawing node's records match it.
+#[test]
+fn a_plain_recheck_reads_the_last_sample() {
+    let mut w = W::new();
+    let clock = w.mount(Ask::NextSecond);
+    w.frame(Duration::from_millis(1_200));
+    assert!(w.phases.recheck_paint().is_empty(), "drawn at 1.2 s");
+    assert_eq!(w.phases.recheck_paint_at(at(&w, Duration::ZERO)), [clock]);
+    assert!(w.phases.recheck_paint().is_empty(), "the sample is kept");
+}
+
+/// An ask from a node mounted without `WAKES` stops a debug build (a
+/// release build drops and counts it).
+#[test]
+#[cfg(debug_assertions)]
+#[should_panic(expected = "mounted without NodeFlags::WAKES")]
+fn an_ask_from_a_node_without_wakes_stops_a_debug_build() {
+    let mut w = W::new();
+    {
+        let mut lease = w.phases.lease();
+        let root = lease.root();
+        let spec = MountSpec::new(NodeKind::new(3)).segment(SegmentSpec {
+            overlay: false,
+            root: true,
+        });
+        let body = Waker::new(w.start, Ask::At(Duration::from_secs(1)));
+        lease
+            .mount(Some(root), At::End, spec, body)
+            .expect("mounts");
+    }
+    w.frame(Duration::ZERO);
+}
+
+/// An unsampled frame's time stands still (at the window's base before
+/// any sampled frame): nothing fires there, and a sampled frame then takes
+/// the wake.
 #[test]
 fn an_unsampled_frame_fires_nothing() {
     let mut w = W::new();
