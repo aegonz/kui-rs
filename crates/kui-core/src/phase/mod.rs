@@ -167,7 +167,7 @@ use crate::node::{
     LaneBits, MountSpec, NodeError, NodeFlags, NodeId, NodeKind, NodeRef, NodeTable, RecordReserve,
     SegmentSpec, Unmounted,
 };
-use crate::paint::{Kept, PaintStats, Painter, StoredSegment};
+use crate::paint::{PaintStats, Painter, StoredSegment};
 use crate::slots::At;
 use crate::time::FrameInstant;
 use crate::visits::Visits;
@@ -4090,16 +4090,14 @@ fn paint_node(
         node_paints(tree, node),
         "{node:?} is listed for Paint but declared no segment"
     );
-    match paint_kept::<false>(tree, rd, queue, node, body, scale, text.as_deref_mut()) {
-        Kept::Ran => {}
-        Kept::Climb => paint_climbed(tree, rd, queue, node, body, scale, text),
-        Kept::Wakes => paint_waking(tree, rd, queue, node, body, scale, text),
+    if !paint_kept::<false>(tree, rd, queue, node, body, scale, text.as_deref_mut()) {
+        paint_unkept(tree, rd, queue, node, body, scale, text);
     }
 }
 
 /// `node`'s Paint at the spot its entry keeps, when it keeps one and its
 /// entry paints with `NodeFlags::WAKES` or not, as `WAKES` asks
-/// ([`Painter::paint_kept`]).
+/// ([`Painter::paint_kept`]): whether it ran.
 #[allow(clippy::inline_always)]
 #[inline(always)]
 fn paint_kept<const WAKES: bool>(
@@ -4110,7 +4108,7 @@ fn paint_kept<const WAKES: bool>(
     body: &mut dyn Body,
     scale: f32,
     text: Option<&mut text::WindowText>,
-) -> Kept {
+) -> bool {
     let Tree {
         table,
         rects,
@@ -4142,6 +4140,27 @@ fn paint_kept<const WAKES: bool>(
     })
 }
 
+/// A frame's Paint of `node` off the plain kept path: its entry paints
+/// with `NodeFlags::WAKES` (asked of the painter's entry, a line the kept
+/// test just read), or its spot is climbed. Small and out of line, so the
+/// kept Paint carries none of it, and both calls are tail calls.
+#[inline(never)]
+fn paint_unkept(
+    tree: &mut Tree,
+    rd: &Rd<'_, lane::Paint>,
+    queue: &mut Queue,
+    node: NodeId,
+    body: &mut dyn Body,
+    scale: f32,
+    text: Option<&mut text::WindowText>,
+) {
+    if tree.paint.paints_wakes(node) {
+        paint_waking(tree, rd, queue, node, body, scale, text);
+    } else {
+        paint_climbed(tree, rd, queue, node, body, scale, text);
+    }
+}
+
 /// A frame's Paint of `node`, which paints with `NodeFlags::WAKES`: at its
 /// kept spot or climbed, then its ask stored. Out of line, so a plain
 /// Paint pays nothing for wakes.
@@ -4155,7 +4174,7 @@ fn paint_waking(
     scale: f32,
     mut text: Option<&mut text::WindowText>,
 ) {
-    if paint_kept::<true>(tree, rd, queue, node, body, scale, text.as_deref_mut()) == Kept::Climb {
+    if !paint_kept::<true>(tree, rd, queue, node, body, scale, text.as_deref_mut()) {
         paint_climbed(tree, rd, queue, node, body, scale, text);
     }
     let slot = tree.wakes.slot(node);
