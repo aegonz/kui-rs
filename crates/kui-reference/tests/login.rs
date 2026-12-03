@@ -10,7 +10,9 @@
 //! selected text. The click's start finds the server parked: its wake is
 //! held by the frame and made off it (F-497), and no outbox wake on the
 //! window's thread is made directly (the count sees kui-tokio's outboxes and
-//! calls only, not a scope's spawn or cancel).
+//! calls only, not a scope's spawn or cancel). Once the server has gone, a
+//! click sends nothing: the view shows the refusal and the field keeps the
+//! password.
 
 mod common;
 
@@ -23,7 +25,7 @@ use kui::core::input::Modifiers;
 use kui::core::node::NodeFlags;
 use kui::prelude::*;
 use kui::testing::{Env, Harness, shared_font_library};
-use kui::tokio::{Call, Scope, Serve};
+use kui::tokio::{Call, Refused, Scope, Serve};
 use kui::widgets::AppRoot;
 use kui_reference::{AppStyles, app};
 
@@ -44,31 +46,41 @@ struct Credentials {
 
 state! {
     /// The login screen's state: the session a view reads, the password
-    /// field's state, the call that signs in and the tasks that serve it.
+    /// field's state, the last press's refusal, the call that signs in and
+    /// the tasks that serve it.
     struct Login {
         session: Local<Remote<Session, AuthError>>,
         password: FieldState,
+        refused: Local<Option<Refused>>,
         auth: Untracked<Call<Credentials, Session, AuthError>>,
         tasks: Untracked<Scope>,
     }
 }
 
 /// The Sign In button's reducer, on the UI thread at the produce point: it
-/// takes the password's real text from the field's value and clears it.
+/// takes the password's real text from the field's value and clears the
+/// field once the request has gone. A refusal sent nothing: the view shows
+/// it, and the field keeps the password for a retry (`Closed`: the server
+/// has gone).
 fn sign_in(login: &mut Login, marks: &mut Marks) {
-    let password = login.password.edit(marks, |value| {
-        let password = value.text().to_owned();
-        let _ = value.clear();
-        password
-    });
+    let password = (login.password.value).edit_if(marks, |value| (value.text().to_owned(), false));
     let credentials = Credentials {
         user: "trader".to_owned(),
         password,
     };
-    let _ = login
+    let started = login
         .auth
         .get_mut()
         .try_start(&mut login.session, marks, credentials);
+    if started.is_ok() {
+        let _ = login.password.clear(marks);
+    }
+    let refused = started.err();
+    login.refused.edit_if(marks, |shown| {
+        let changed = *shown != refused;
+        *shown = refused;
+        ((), changed)
+    });
 }
 
 /// What each build of the view saw.
@@ -85,11 +97,13 @@ struct LoginView {
 
 impl Component for LoginView {
     fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
-        let shown = match rd.local(&rd.state(self.st).session) {
-            Remote::Idle => "idle",
-            Remote::Pending { .. } => "pending",
-            Remote::Ready { .. } => "ready",
-            Remote::Failed { .. } => "failed",
+        let refused = *rd.local(&rd.state(self.st).refused);
+        let shown = match (refused, rd.local(&rd.state(self.st).session)) {
+            (Some(_), _) => "refused",
+            (None, Remote::Idle) => "idle",
+            (None, Remote::Pending { .. }) => "pending",
+            (None, Remote::Ready { .. }) => "ready",
+            (None, Remote::Failed { .. }) => "failed",
         };
         SEEN.lock().expect("the log").push(shown);
         let sign_in = Action::on(self.st, sign_in);
@@ -101,6 +115,11 @@ impl Component for LoginView {
                         .secure(true),
                 );
                 ui.add(Button::labeled("Sign In", AppStyles::IDS.body, sign_in));
+                if refused == Some(Refused::Closed) {
+                    ui.add(Label::text("Sign-in is unavailable", AppStyles::IDS.body));
+                } else if refused.is_some() {
+                    ui.add(Label::text("Try again", AppStyles::IDS.body));
+                }
             });
         });
     }
@@ -128,9 +147,9 @@ fn type_password(harness: &mut Harness, st: StateId<Login>, password: &str) {
     assert_eq!(value.selected_text(), "", "a password is never handed out");
 }
 
-/// Click Sign In: the step that delivers the click builds a frame that
-/// sees the request pending.
-fn click_sign_in(harness: &mut Harness) {
+/// Click Sign In: the step that delivers the click builds one frame, which
+/// shows `shown` (the request pending, or its refusal).
+fn click_sign_in(harness: &mut Harness, shown: &str) {
     let (_, _, _, button) = collect_window_rects(harness)
         .into_iter()
         .find(|(_, _, flags, _)| {
@@ -142,11 +161,7 @@ fn click_sign_in(harness: &mut Harness) {
     harness.pointer_click(x, y);
     let step = harness.step();
     assert!(step.builds >= 1, "the click's frame built: {step:?}");
-    assert_eq!(
-        seen()[before..],
-        ["pending"],
-        "the click's own frame shows the request pending"
-    );
+    assert_eq!(seen()[before..], [shown], "the click's own frame shows it");
 }
 
 /// Step until the view has seen something other than pending.
@@ -198,6 +213,7 @@ fn a_click_shows_pending_in_its_frame_and_the_reply_on_a_later_one() {
             let st = cx.insert_state(|c| Login {
                 session: c.local(Remote::Idle),
                 password: FieldState::new(c),
+                refused: c.local(None),
                 auth: Untracked::new(auth),
                 tasks: Untracked::new(tasks),
             });
@@ -218,7 +234,7 @@ fn a_click_shows_pending_in_its_frame_and_the_reply_on_a_later_one() {
     // A wrong password: pending in the click's frame, then failed; the
     // field was cleared when it was sent.
     type_password(&mut harness, st, "guess");
-    click_sign_in(&mut harness);
+    click_sign_in(&mut harness, "pending");
     assert_eq!(reply(&mut harness), "failed");
     {
         let lease = harness.core_mut().lease();
@@ -235,16 +251,16 @@ fn a_click_shows_pending_in_its_frame_and_the_reply_on_a_later_one() {
 
     // The right one: pending, then ready with the session.
     type_password(&mut harness, st, "secret");
-    click_sign_in(&mut harness);
+    click_sign_in(&mut harness, "pending");
     assert_eq!(reply(&mut harness), "ready");
-    let lease = harness.core_mut().lease();
-    let session = lease.state(st).expect("the state").session.get(&lease);
-    assert_eq!(
-        session.value(),
-        Some(&Session {
-            user: "trader".to_owned()
-        })
-    );
+    let signed_in = Some(Session {
+        user: "trader".to_owned(),
+    });
+    {
+        let lease = harness.core_mut().lease();
+        let session = lease.state(st).expect("the state").session.get(&lease);
+        assert_eq!(session.value(), signed_in.as_ref());
+    }
 
     // The starts' wakes were held by their frames and made off them, and no
     // outbox or call wake was made directly on the UI thread.
@@ -255,4 +271,33 @@ fn a_click_shows_pending_in_its_frame_and_the_reply_on_a_later_one() {
         (0, 0, 0),
         "{wakes:?}"
     );
+
+    // The server gone (its scope's hard cancel ended its task): a click
+    // sends nothing. Its frame shows the refusal, the session keeps what it
+    // showed, and the field keeps the password for a retry.
+    harness
+        .edit(|lease| lease.update(st, |s: &mut Login, _| s.tasks.get_mut().cancel()))
+        .expect("the state");
+    let until = Instant::now() + Duration::from_secs(2);
+    loop {
+        let lease = harness.core_mut().lease();
+        let live = lease.state(st).expect("the state").tasks.get(&lease).live();
+        if live == 0 {
+            break;
+        }
+        assert!(Instant::now() < until, "the server's task lived on");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    harness.step();
+    type_password(&mut harness, st, "again");
+    click_sign_in(&mut harness, "refused");
+    let lease = harness.core_mut().lease();
+    let login = lease.state(st).expect("the state");
+    assert_eq!(*login.refused.get(&lease), Some(Refused::Closed));
+    assert_eq!(
+        login.password.text(&lease),
+        "again",
+        "the field keeps the password"
+    );
+    assert_eq!(login.session.get(&lease).value(), signed_in.as_ref());
 }

@@ -14,7 +14,9 @@
 //!   row keeps its `Lost`), and an answer in hand at the panic still lands;
 //!   a stale ack settles nothing, and the server's last ack folds into a
 //!   full inbox; an answer a full inbox refused is pushed once it drains; a
-//!   timeout fails its own row `TimedOut` and no other.
+//!   timeout fails its own row `TimedOut` and no other. Each full inbox is
+//!   filled first with answered start and cancel pairs (the inbox holds
+//!   `3 * rows` acks).
 //! - The end: with the calls dropped, or the scope's soft cancel, the call
 //!   in flight still answers; after the soft cancel a start is refused
 //!   `Closed`.
@@ -965,11 +967,12 @@ fn a_timeout_fails_its_own_row_and_no_other() {
 }
 
 /// A stale ack settles nothing, and the server's last ack folds into a full
-/// inbox. Two rows (an inbox of two acks): A answers at once and its ack
-/// waits unapplied; A is cancelled and started again, and that answer fills
-/// the inbox; then B's handler panics, so the server's drop pushes its last
-/// ack into the full inbox. The frame applies A's first ack as stale, the
-/// second as A's answer with the server gone, which fails B `Lost`.
+/// inbox. Two rows, an inbox of six acks: four answered start and cancel
+/// pairs on A fill four; A answers at once and its ack waits unapplied; A
+/// is cancelled and started again, and that answer fills the inbox; then
+/// B's handler panics, so the server's drop pushes its last ack into the
+/// full inbox. The frames apply A's first five acks as stale, the sixth as
+/// A's answer with the server gone, which fails B `Lost`.
 #[test]
 fn a_stale_ack_settles_nothing_and_the_last_ack_folds_into_a_full_inbox() {
     let runtime = workers(2);
@@ -998,38 +1001,42 @@ fn a_stale_ack_settles_nothing_and_the_last_ack_folds_into_a_full_inbox() {
         }
         std::thread::sleep(Duration::from_millis(20));
     };
-    assert_eq!(rig.start(Press(1), "first"), Ok(ReqId::new(1)));
-    taken(1);
-    assert_eq!(
-        rig.cancel(Press(1)),
-        Ok(Some(ReqId::new(1))),
-        "pending until its ack is applied"
-    );
-    assert_eq!(rig.start(Press(1), "second"), Ok(ReqId::new(2)));
-    taken(2);
-    assert_eq!(rig.start(Press(2), "panic"), Ok(ReqId::new(3)));
-    taken(3);
+    for n in 1..=5 {
+        assert_eq!(rig.start(Press(1), "first"), Ok(ReqId::new(n)));
+        taken(n as usize);
+        assert_eq!(
+            rig.cancel(Press(1)),
+            Ok(Some(ReqId::new(n))),
+            "pending until its ack is applied"
+        );
+    }
+    assert_eq!(rig.start(Press(1), "second"), Ok(ReqId::new(6)));
+    taken(6);
+    assert_eq!(rig.start(Press(2), "panic"), Ok(ReqId::new(7)));
+    taken(7);
     rig.harness.steps(2);
-    assert_eq!(rig.found(Press(1)), Some(ready(2, "second")));
+    assert_eq!(rig.found(Press(1)), Some(ready(6, "second")));
     assert_eq!(
         rig.found(Press(2)).and_then(|b| b.error().cloned()),
         Some(Failure::Lost)
     );
+    let mut want: Vec<Applied<Key>> = (1..=5)
+        .map(|n| Applied::Stale { req: ReqId::new(n) })
+        .collect();
+    want.push(Applied::Gone(Some(Press(1))));
     assert_eq!(
         rig.applied(),
-        [
-            Applied::Stale { req: ReqId::new(1) },
-            Applied::Gone(Some(Press(1)))
-        ],
-        "the first ack stale, the last folded into the second"
+        want,
+        "the first five acks stale, the last folded into the sixth"
     );
 }
 
-/// An answer a full inbox refused lands once a frame drains it. One row (an
-/// inbox of one ack): the first answer fills the inbox; the row is
-/// cancelled and started again, and the second answer is refused and kept
-/// as the sender's spare. The frame that applies the first ack (stale)
-/// wakes the server, which pushes the second, and the row settles with it.
+/// An answer a full inbox refused lands once a frame drains it. One row, an
+/// inbox of three acks: two answered start and cancel pairs fill two; the
+/// first answer fills the inbox; the row is cancelled and started again,
+/// and the second answer is refused and kept as the sender's spare. The
+/// frame that applies the first three acks (stale) wakes the server, which
+/// pushes the second answer, and the row settles with it.
 #[test]
 fn an_answer_a_full_inbox_refused_lands_once_a_frame_drains_it() {
     let runtime = workers(2);
@@ -1045,21 +1052,25 @@ fn an_answer_a_full_inbox_refused_lands_once_a_frame_drains_it() {
             async move { Ok(body) }
         },
     );
-    assert_eq!(rig.start(Press(1), "first"), Ok(ReqId::new(1)));
-    logged(&started, 1);
+    for n in 1..=3 {
+        assert_eq!(rig.start(Press(1), "first"), Ok(ReqId::new(n)));
+        logged(&started, n as usize);
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(rig.cancel(Press(1)), Ok(Some(ReqId::new(n))));
+    }
+    assert_eq!(rig.start(Press(1), "second"), Ok(ReqId::new(4)));
+    logged(&started, 4);
     std::thread::sleep(Duration::from_millis(20));
-    assert_eq!(rig.cancel(Press(1)), Ok(Some(ReqId::new(1))));
-    assert_eq!(rig.start(Press(1), "second"), Ok(ReqId::new(2)));
-    logged(&started, 2);
-    std::thread::sleep(Duration::from_millis(20));
-    assert_eq!(rig.settled(Press(1)), ready(2, "second"));
+    assert_eq!(rig.settled(Press(1)), ready(4, "second"));
     assert_eq!(
         rig.applied(),
         [
             Applied::Stale { req: ReqId::new(1) },
+            Applied::Stale { req: ReqId::new(2) },
+            Applied::Stale { req: ReqId::new(3) },
             Applied::Settled(Press(1))
         ],
-        "the first ack stale, the refused second pushed again"
+        "the first three acks stale, the refused fourth pushed again"
     );
 }
 
@@ -1510,51 +1521,38 @@ fn a_create_cancelled_after_its_call_answered_still_names_its_order() {
     );
 }
 
-/// F-603: the answers still in the server's hand. One row, so an inbox
-/// of one ack: A1's answer fills the inbox and A2's is refused (the sender
-/// keeps it); A3 then answers into its slot, and the desk cancels A3 while
-/// that answer waits, then A4 the same, with A3's still unpushed. The server
-/// keeps both, in order, so A5 runs at once; the frames apply A1 to A4 as
-/// stale, each read late, and A5 settles the row.
+/// F-603: the answers still in the server's hand. One row, an inbox of
+/// three acks: A1 to A3's answers fill it and A4's is refused (the sender
+/// keeps it); A5 then answers into its slot, and the desk cancels A5 while
+/// that answer waits, then A6 the same, with A5's still unpushed. The
+/// server keeps both, in order, so A7 runs at once; the frames apply A1 to
+/// A6 as stale, each read late, and A7 settles the row.
 #[test]
 fn an_answer_waiting_for_a_full_inbox_when_its_cancel_is_taken_is_read_late() {
     let runtime = workers(2);
     let started = Arc::new(Mutex::new(Vec::new()));
     let mut rig = Rig::new(&runtime, 1, Serve::default(), false, echo(&started));
-    for n in 1..=4_u64 {
+    for n in 1..=6_u64 {
         let body = format!("tsm-{n}");
         assert_eq!(rig.start(Press(1), &body), Ok(ReqId::new(n)));
         logged(&started, n as usize);
         std::thread::sleep(Duration::from_millis(20));
         assert_eq!(rig.cancel(Press(1)), Ok(Some(ReqId::new(n))));
     }
-    assert_eq!(rig.start(Press(1), "tsm-5"), Ok(ReqId::new(5)));
-    assert_eq!(rig.settled(Press(1)), ready(5, "tsm-5"));
-    assert_eq!(
-        rig.applied(),
-        [
-            Applied::Stale { req: ReqId::new(1) },
-            Applied::Stale { req: ReqId::new(2) },
-            Applied::Stale { req: ReqId::new(3) },
-            Applied::Stale { req: ReqId::new(4) },
-            Applied::Settled(Press(1))
-        ]
-    );
+    assert_eq!(rig.start(Press(1), "tsm-7"), Ok(ReqId::new(7)));
+    assert_eq!(rig.settled(Press(1)), ready(7, "tsm-7"));
+    let mut want: Vec<Applied<Key>> = (1..=6)
+        .map(|n| Applied::Stale { req: ReqId::new(n) })
+        .collect();
+    want.push(Applied::Settled(Press(1)));
+    assert_eq!(rig.applied(), want);
     let late: Vec<(u64, String)> = rig
         .late()
         .into_iter()
         .map(|(req, late)| (req.get(), late.expect("an answer")))
         .collect();
-    assert_eq!(
-        late,
-        [
-            (1, "tsm-1".to_owned()),
-            (2, "tsm-2".to_owned()),
-            (3, "tsm-3".to_owned()),
-            (4, "tsm-4".to_owned())
-        ],
-        "every cancelled create's answer read late"
-    );
+    let want: Vec<(u64, String)> = (1..=6).map(|n| (n, format!("tsm-{n}"))).collect();
+    assert_eq!(late, want, "every cancelled create's answer read late");
 }
 
 /// F-603: a late answer the server's last ack folded into. The desk cancels
@@ -1953,6 +1951,9 @@ fn a_re_armed_row_keeps_the_wait_for_its_cancelled_answer() {
     assert_eq!(rig.cancel(Press(2)), Ok(Some(ReqId::new(3))));
     assert_eq!(rig.start(Press(2), "d"), Ok(ReqId::new(4)), "re-armed");
     assert_eq!(rig.kept(Press(2)), Some(true), "waits for 3's answer");
+    // "d" may answer before this step, and its settle marks the rows too:
+    // the unit test `a_stale_apply_that_ends_a_wait_reports_the_rows_changed`
+    // pins the stale apply's own mark.
     let before = rig.revision();
     rig.stale(3);
     assert_ne!(rig.revision(), before, "the wait's end marked the rows");

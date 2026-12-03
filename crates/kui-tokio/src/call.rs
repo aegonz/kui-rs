@@ -281,7 +281,7 @@ impl<Req, T, E> Call<Req, T, E> {
         marks: &mut Marks,
         body: Req,
     ) -> Result<ReqId, Refused> {
-        let req = self.stamp();
+        let req = self.next_req();
         let sent = self
             .slot
             .set(Request {
@@ -289,6 +289,7 @@ impl<Req, T, E> Call<Req, T, E> {
                 body: Some(body),
             })
             .is_ok();
+        self.stamped += u64::from(sent);
         begun(remote, marks, req, sent)
     }
 
@@ -308,7 +309,7 @@ impl<Req, T, E> Call<Req, T, E> {
     where
         Req: Default,
     {
-        let req = self.stamp();
+        let req = self.next_req();
         let sent = self
             .slot
             .set_with(|request| {
@@ -321,6 +322,7 @@ impl<Req, T, E> Call<Req, T, E> {
             // may be a secret) now, not at the call's drop.
             let _ = self.slot.set_with(|request| request.body = None);
         }
+        self.stamped += u64::from(sent);
         begun(remote, marks, req, sent)
     }
 
@@ -354,9 +356,10 @@ impl<Req, T, E> Call<Req, T, E> {
         Ok(Some(req))
     }
 
-    const fn stamp(&mut self) -> ReqId {
-        self.stamped += 1;
-        ReqId::new(self.stamped)
+    /// The id a request sent now takes. The start commits it only once
+    /// the request is sent: a refusal uses up no id.
+    const fn next_req(&self) -> ReqId {
+        ReqId::new(self.stamped + 1)
     }
 }
 
