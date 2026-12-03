@@ -138,6 +138,11 @@ impl Probe {
             self.0.last_rx.store(0, Ordering::Release);
             return;
         }
+        let woke = if cfg!(loom_mutant = "probe_wake_as_flag") {
+            woke.min(1)
+        } else {
+            woke
+        };
         self.0.woke.store(woke, Ordering::Release);
     }
 
@@ -152,6 +157,11 @@ impl Probe {
             self.0.last_rx.store(0, Ordering::Release);
             return;
         }
+        let woke = if cfg!(loom_mutant = "probe_wake_as_flag") {
+            woke.min(1)
+        } else {
+            woke
+        };
         self.0.last_rx.store(0, Ordering::Release);
         if cfg!(loom_mutant = "probe_ack_skips_closed")
             && State::from_word(self.0.word.load(Ordering::Relaxed)).phase() == Phase::Closed
