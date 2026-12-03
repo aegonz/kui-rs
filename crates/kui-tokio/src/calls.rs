@@ -20,18 +20,19 @@
 //!   Another key's start never takes a row that learnt a second key, that
 //!   is unsure, or whose cancelled request has not answered yet
 //!   ([`Row::is_kept`]): the app frees such a row with [`Rows::forget`]
-//!   once it has reconciled it.
+//!   once it has reconciled it. With no row to take the start is refused
+//!   ([`Refused::Full`]). Calls that must never wait for a row (an order's
+//!   cancel while its creates are held, say) take a table of their own.
 //! - **Unsure is sticky.** A row turns unsure ([`Row::is_unsure`]) when
 //!   some request of it may have had its effect with its outcome unknown:
 //!   one settled [`Failure::Lost`], [`Failure::TimedOut`] or
 //!   [`Failure::Disconnected`], a cancelled request answered so or never
-//!   answered, or the app's own [`Rows::keep`]. A re-arm of the same key
-//!   keeps the mark, so a retry that fails `Closed` or with the handler's
-//!   own error never makes a row that may have sent an order read "never
-//!   sent", or free for another key; only [`Rows::forget`] clears it.
-//!   With no row to take the start is refused ([`Refused::Full`]). Calls
-//!   that must never wait for a row (an order's cancel while its creates
-//!   are held, say) take a table of their own.
+//!   answered (not in a [`Calls::release_cancelled`] table, which keeps no
+//!   record of its cancels), or the app's own [`Rows::keep`]. A re-arm of
+//!   the same key keeps the mark, so a retry that fails `Closed` or with
+//!   the handler's own error never makes a row that may have sent an order
+//!   read "never sent", or free for another key; only [`Rows::forget`]
+//!   clears it.
 //! - **A second key.** A row can learn a second key after its start
 //!   ([`Rows::learn`]), and [`Rows::get`] finds it by either. An order's
 //!   press knows its idempotency key, its stream knows only the id the
@@ -180,7 +181,9 @@ impl<K: Copy, T, E> Row<K, T, E> {
     /// (any failure but `Closed`, `Full`, `Offline` and the handler's own
     /// `App` error), a cancelled request answered so, a cancelled request
     /// whose answer the server's end lost ([`Applied::Gone`]), or the app's
-    /// own [`Rows::keep`]. Sticky: a re-arm of the same key keeps it, so a
+    /// own [`Rows::keep`]. A [`Calls::release_cancelled`] table keeps no
+    /// record of its cancels, so there a cancelled request's answer marks
+    /// nothing. Sticky: a re-arm of the same key keeps it, so a
     /// row that timed out never reads "never sent" after its retry fails
     /// `Closed`, and only [`Rows::forget`] clears it, once the app has
     /// reconciled the row. An order desk shows such a row as "unsure".
@@ -438,7 +441,10 @@ pub enum Applied<K> {
     /// so does every row still waiting for a cancelled request's answer:
     /// the server's drop pushes each answer it holds while the inbox takes
     /// them, but an inbox still full at its end loses the rest, which never
-    /// come. A later start is refused `Closed`.
+    /// come. A start the server's drop answered `Closed` can be among
+    /// those losses when the inbox is nearly full (the owed answers push
+    /// first), and then reads `Lost` and unsure like the rest, though it
+    /// never ran. A later start is refused `Closed`.
     Gone(Option<K>),
 }
 
@@ -502,8 +508,9 @@ impl<T, E> Ack<T, E> {
     /// the server's last ack folded into it): its request and its result.
     /// `None` otherwise, and after [`Self::take_late`].
     ///
-    /// A request cancelled after its call answered gets here: an order
-    /// desk reads the id a late 201 names, learns it on the order's row
+    /// A cancelled request's answer gets here: the call's own answer when
+    /// it answered before the cancel was taken, `Lost` when the cancel
+    /// stopped it running, `Closed` when it never ran. An order desk reads the id a late 201 names, learns it on the order's row
     /// ([`Rows::learn`], by the key it started that request with, from its
     /// own record of what [`Calls::try_start`] or [`Calls::cancel`]
     /// returned), and matches the order's stream events to it. Read in
@@ -881,9 +888,10 @@ pub struct Server<K, Req, T: Send, E: Send> {
     /// call cancelled since the last flush, so between two drains of the
     /// ack inbox at most one for each start and cancel pair the UI made;
     /// the inbox takes the queue's worth and the calls in flight, so in
-    /// normal use each flush empties it. The guard's `Lost`s come before a close, so
-    /// at most a queue's worth follow the first. A pending row's answer
-    /// waits behind every owed one.
+    /// normal use each flush empties it. The `Lost`s of starts that broke
+    /// the table's rule (see `take`) come just before a close, so at most a
+    /// queue's worth follow the first. A pending row's answer waits behind
+    /// every owed one.
     owed: VecDeque<Owed<T, E>>,
 }
 
@@ -1602,11 +1610,11 @@ mod tests {
         }
     }
 
-    /// A round polls the calls in flight before it takes their cancels
-    /// (F-603's independent review, point H): row 0's call, ready by the
-    /// round that takes its cancel, answers its own value; row 1's call,
-    /// started and cancelled in that round's take, is never polled and
-    /// owes `Lost`.
+    /// A round polls the calls in flight before it takes their cancels, so
+    /// a call ready before its cancel is taken answers itself (F-609): row
+    /// 0's call, ready by the round that takes its cancel, answers its own
+    /// value; row 1's call, started and cancelled in that round's take, is
+    /// never polled and owes `Lost`.
     #[test]
     fn a_round_polls_the_calls_in_flight_before_it_takes_their_cancels() {
         let changes = Changes::new(64, || {});
@@ -1669,9 +1677,9 @@ mod tests {
         }
     }
 
-    /// The server's last ack goes from its sender's drop (F-603's
-    /// independent review, point I): a start's body that panics as the
-    /// server's drop drops it still leaves the last ack sent, so the
+    /// The server's last ack goes from its sender's drop, which runs even
+    /// when the server's drop unwinds (F-609): a start's body that panics
+    /// as the server's drop drops it still leaves the last ack sent, so the
     /// window fails the row `Lost` and no row stays pending.
     #[test]
     fn a_body_that_panics_in_the_drop_still_lets_the_last_ack_go() {
@@ -1732,6 +1740,70 @@ mod tests {
         );
         let row = rows.row(0).expect("its row");
         assert_eq!((row.cancelled, row.is_unsure()), (ReqId::NONE, true));
+    }
+
+    /// The window's ack inbox, for a body whose drop drains it, and what
+    /// those drains saw.
+    type Window = (Option<Inbox<Ack<u32, ()>>>, Vec<Seen>);
+
+    thread_local! {
+        /// The [`Window`] a [`Drains`] body reads. A thread's own cell, not
+        /// a lock: the server's drop runs on the test's thread.
+        static WINDOW: std::cell::RefCell<Window> =
+            const { std::cell::RefCell::new((None, Vec::new())) };
+    }
+
+    /// A body whose drop drains the ack inbox, as the window's frame may
+    /// while the server's drop takes the commands, between its two pushes.
+    struct Drains;
+
+    impl Drop for Drains {
+        fn drop(&mut self) {
+            WINDOW.with(|window| {
+                let (acks, drained) = &mut *window.borrow_mut();
+                if let Some(acks) = acks {
+                    drained.extend(seen(acks));
+                }
+            });
+        }
+    }
+
+    /// The drop pushes again after it takes the commands: an owed answer
+    /// the first push found the inbox full for goes once the window has
+    /// drained, and so does an untaken start's `Closed`. Here the drain
+    /// comes from that start's body, dropped between the two pushes.
+    #[test]
+    fn the_drops_second_push_sends_what_a_drain_between_made_room_for() {
+        let changes = Changes::new(64, || {});
+        let (mut calls, _rows, acks, mut server) =
+            table_sized::<u32, Drains, u32, ()>(&changes, 2, 2);
+        assert!(server.send(1, ReqId::new(8), Ok(0)).is_ok());
+        assert!(
+            server.send(1, ReqId::new(9), Ok(0)).is_ok(),
+            "the inbox is full"
+        );
+        server.owed.push_back((0, ReqId::new(5), Ok(7)));
+        let sent = calls.queue.try_send(Command {
+            row: 1,
+            req: ReqId::new(3),
+            key: 1,
+            body: Some(Drains),
+        });
+        assert!(sent.is_ok(), "room in the queue");
+        WINDOW.with(|window| window.borrow_mut().0 = Some(acks));
+        drop(server);
+        let (acks, mut all) = WINDOW.with(|window| std::mem::take(&mut *window.borrow_mut()));
+        all.extend(seen(&mut acks.expect("the inbox")));
+        assert_eq!(
+            all,
+            [
+                (1, 8, Some(Ok(0)), false),
+                (1, 9, Some(Ok(0)), false),
+                (0, 5, Some(Ok(7)), false),
+                (1, 3, Some(Err(Failure::Closed)), true)
+            ],
+            "the owed answer and the untaken start's `Closed`, pushed by the second push"
+        );
     }
 
     /// The ack inbox takes an answer for every command the queue holds and
@@ -1838,8 +1910,8 @@ mod tests {
     /// A settle marks its row unsure exactly when the outcome is not known
     /// final: `Closed`, `Full` and `Offline` were never sent, and `App` is
     /// the handler's answer. The mark stays through a re-arm of the same
-    /// key and the retry's `App` or `Closed` (F-603's independent review,
-    /// point F: a timed-out create must never read "never sent").
+    /// key and the retry's `App` or `Closed`, so a timed-out create never
+    /// reads "never sent" (F-609).
     #[test]
     fn a_settle_with_an_unknown_outcome_marks_the_row_unsure_for_good() {
         for (failure, unsure) in [

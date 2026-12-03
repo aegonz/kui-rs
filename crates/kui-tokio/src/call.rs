@@ -531,30 +531,38 @@ impl<Req: Send, T: Send, E: Send> Server<Req, T, E> {
 
 impl<Req, T: Send, E: Send> Server<Req, T, E> {
     /// Push `result` for `req`. A folding push is never `Full`; `Closed`
-    /// means the window's end has gone, and nobody waits.
+    /// means the window's end has gone, and nobody waits. The value the
+    /// pooled reply still held (one an apply displaced) drops after the
+    /// push, so a drop that panics never stops this answer.
     fn answer(&mut self, req: ReqId, result: Result<T, Failure<E>>) {
+        let mut old = None;
         let _ = self.replies.try_send_with(|reply| {
             reply.req = req;
-            reply.result = Some(result);
+            old = reply.result.replace(result);
         });
+        drop(old);
     }
 }
 
 impl<Req, T: Send, E: Send> Drop for Server<Req, T, E> {
     /// Close the slot (a later start fails `Closed`), then answer `Lost`
-    /// for the request in flight and for one unread, whose body drops here,
-    /// last: should its drop panic, both answers have gone.
+    /// for one unread request, whose body drops here after its answer, and
+    /// for the request in flight. The unread one goes first: it is the
+    /// newest, the one the remote waits for (the inbox keeps the newer
+    /// reply anyway), so a drop that panics after its push leaves the
+    /// remote settled.
     fn drop(&mut self) {
         let unread = self
             .requests
             .close()
             .and_then(|request| request.body.take().map(|body| (request.req, body)));
-        if let Some(req) = self.in_flight.take() {
-            self.answer(req, Err(Failure::Lost));
-        }
+        let in_flight = self.in_flight.take();
         if let Some((req, body)) = unread {
             self.answer(req, Err(Failure::Lost));
             drop(body);
+        }
+        if let Some(req) = in_flight {
+            self.answer(req, Err(Failure::Lost));
         }
     }
 }
@@ -584,8 +592,8 @@ mod tests {
     }
 
     /// The server's drop answers an unread request `Lost` before its body
-    /// drops (F-603's independent review, point I): a body whose drop
-    /// panics leaves the answer sent, so the remote is never left pending.
+    /// drops (F-609): a body whose drop panics leaves the answer sent, so
+    /// the remote is never left pending.
     #[test]
     fn an_unread_body_that_panics_in_the_drop_still_lets_its_lost_go() {
         let changes = Changes::new(64, || {});
@@ -602,5 +610,54 @@ mod tests {
             seen.push((reply.req, reply.result.take()));
         });
         assert_eq!(seen, [(ReqId::new(1), Some(Err(Failure::Lost)))]);
+    }
+
+    /// A reply value whose drop panics once armed.
+    struct Armed(bool);
+
+    impl Drop for Armed {
+        fn drop(&mut self) {
+            assert!(!self.0, "a reply value's drop panics, as asked");
+        }
+    }
+
+    /// The server's drop fills a pooled reply that may still hold a value
+    /// an apply displaced (armed here by the window's drain), and that
+    /// value drops in the fill's push. A drop that panics there still lets
+    /// the unread request's `Lost` go (pushed first, and before the value
+    /// drops), so the remote is never left pending (F-609).
+    #[test]
+    fn a_pooled_reply_value_that_panics_in_the_drop_still_lets_the_lost_go() {
+        let changes = Changes::new(64, || {});
+        let (mut call, mut replies, mut server) = call::<u32, Armed, ()>(&changes);
+        server.answer(ReqId::new(1), Ok(Armed(false)));
+        replies.drain(Budget::UNLIMITED, |reply| {
+            reply.result = Some(Ok(Armed(true)));
+        });
+        server.answer(ReqId::new(2), Ok(Armed(false)));
+        replies.drain(Budget::UNLIMITED, |_| {});
+        server.answer(ReqId::new(3), Ok(Armed(false)));
+        // Its record of a call in flight still names 3, as when a panic
+        // cut the call's own answer short: the drop answers it too, and
+        // that answer must not go first and meet the armed value.
+        server.in_flight = Some(ReqId::new(3));
+        let sent = call.slot.set_with(|request| {
+            request.req = ReqId::new(4);
+            request.body = Some(4);
+        });
+        assert!(sent.is_ok(), "the server is there");
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(server)));
+        let mut seen = Vec::new();
+        replies.drain(Budget::UNLIMITED, |reply| {
+            seen.push((
+                reply.req,
+                reply.result.as_ref().map(|r| r.as_ref().err().cloned()),
+            ));
+            if let Some(Ok(value)) = &mut reply.result {
+                value.0 = false;
+            }
+        });
+        assert!(panicked.is_err(), "the pooled value's drop panicked");
+        assert_eq!(seen, [(ReqId::new(4), Some(Some(Failure::Lost)))]);
     }
 }

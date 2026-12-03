@@ -25,12 +25,15 @@
 //! race; neither holds the lock across a loom operation, so the lock never
 //! blocks a loom thread, and loom explores the drain before or after each
 //! of the server's queue operations. The handler's calls are futures that
-//! answer at their first poll (key 1) or never (key 2). The server runs
+//! answer at their first poll (key 1) or never (key 2); in one model the
+//! first call answers at its second poll instead. The server runs
 //! `serve`'s rounds (`Server::turn`, then `Server::flush`), with or
 //! without the soft cancel's close between two, then drops as the serve's
 //! end does, its calls first. The UI makes its starts and cancels, drains
-//! the inbox once, and keeps its `Calls` until the threads join; the model
-//! drains the rest after.
+//! the inbox (in the one-row models also once between its second and third
+//! call, so a re-arm can meet a row a late answer already marked), and
+//! keeps its `Calls` until the threads join; the model drains the rest
+//! after.
 //!
 //! - Two rows (the queue holds all four commands): key 1's start and
 //!   cancel, then key 2's. Key 1's cancel meets its answer or its start;
@@ -39,7 +42,10 @@
 //! - One row: key 1's start, cancel, start and cancel, so one row carries
 //!   two requests and their answers' order shows. With the table's inbox
 //!   (three answers), and with an inbox of one, which fills, so the drop's
-//!   retry and its losses are reached.
+//!   retry and its losses are reached. A third one-row model has the first
+//!   call answer at its second poll, so a cancel can meet its held answer
+//!   while the re-arm's answer waits in the slot, and one push carries
+//!   both, in request order.
 //!
 //! The crate compiles only under `cfg(loom)`; the normal test build sees an
 //! empty file. It includes `src/sync.rs`, `src/outbox/` and `src/calls.rs`
@@ -163,18 +169,30 @@ mod outcomes {
     }
 }
 
-/// A call's future: its body's answer at its first poll, or never.
+/// A call's future: its body's answer at its first poll, at its second,
+/// or never.
 enum Answer {
     Now(u32),
+    /// Pending at its first poll (the flag records it), its value at the
+    /// next.
+    Second(bool, u32),
     Never,
 }
 
 impl Future for Answer {
     type Output = Result<u32, ()>;
 
-    fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Self::Output> {
+    fn poll(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Self::Output> {
         match *self {
             Self::Now(value) => Poll::Ready(Ok(value)),
+            Self::Second(ref mut polled, value) => {
+                if *polled {
+                    Poll::Ready(Ok(value))
+                } else {
+                    *polled = true;
+                    Poll::Pending
+                }
+            }
             Self::Never => Poll::Pending,
         }
     }
@@ -194,12 +212,16 @@ enum Op {
 }
 
 /// One model: the table, the UI's calls (a key, and whether it starts or
-/// cancels it), and whether the server closes between its rounds.
+/// cancels it), after how many of them the UI drains the inbox once more
+/// (`ops.len()`: only at the end), whether the server closes between its
+/// rounds, and whether the handler's first call answers at its second poll.
 struct Setup {
     rows: usize,
     inbox: usize,
     ops: &'static [(u32, bool)],
+    drain_at: usize,
     close: bool,
+    first_later: bool,
 }
 
 /// Two rows: key 1's start and cancel, then key 2's.
@@ -240,12 +262,15 @@ fn ui(calls: &mut Calls<u32, u32, u32, ()>, rows: &mut Table, ops: &[(u32, bool)
 /// The server's thread: a round, the close when `close`, a round, then
 /// its calls drop and the server drops. Returns the bodies its handler
 /// was given.
-fn serve(mut server: Server<u32, u32, u32, ()>, rows: usize, close: bool) -> Vec<u32> {
+fn serve(mut server: Server<u32, u32, u32, ()>, setup: &Setup) -> Vec<u32> {
+    let (rows, close) = (setup.rows, setup.close);
     let mut seen = Vec::new();
     {
         let mut handler = |_: u32, body: u32| {
             seen.push(body);
-            if body == 1 {
+            if setup.first_later && seen.len() == 1 {
+                Answer::Second(false, 10 + body)
+            } else if body == 1 {
                 Answer::Now(10 + body)
             } else {
                 Answer::Never
@@ -312,11 +337,17 @@ fn model(setup: &'static Setup) {
         table_sized::<u32, u32, u32, ()>(&changes, setup.rows, setup.inbox);
     let ui = thread::spawn(move || {
         let (mut calls, mut rows, mut acks) = (calls, rows, acks);
-        let log = ui(&mut calls, &mut rows, setup.ops);
-        let drained = apply_all(&mut acks, &mut rows);
+        let (first, rest) = setup.ops.split_at(setup.drain_at);
+        let mut log = ui(&mut calls, &mut rows, first);
+        let mut drained = Vec::new();
+        if !rest.is_empty() {
+            drained = apply_all(&mut acks, &mut rows);
+            log.extend(ui(&mut calls, &mut rows, rest));
+        }
+        drained.extend(apply_all(&mut acks, &mut rows));
         (calls, rows, acks, log, drained)
     });
-    let srv = thread::spawn(move || serve(server, setup.rows, setup.close));
+    let srv = thread::spawn(move || serve(server, setup));
     let (calls, mut rows, mut acks, log, mut answers) = ui.join().expect("the UI's thread");
     let seen = srv.join().expect("the server's thread");
     if !answers.is_empty() {
@@ -492,7 +523,9 @@ fn starts_and_cancels_racing_the_soft_close() {
         rows: 2,
         inbox: 6,
         ops: TWO_KEYS,
+        drain_at: 4,
         close: true,
+        first_later: false,
     };
     outcomes::reset();
     loom::model(|| model(&SETUP));
@@ -516,7 +549,9 @@ fn starts_and_cancels_racing_the_drop() {
         rows: 2,
         inbox: 6,
         ops: TWO_KEYS,
+        drain_at: 4,
         close: false,
+        first_later: false,
     };
     outcomes::reset();
     loom::model(|| model(&SETUP));
@@ -531,16 +566,19 @@ fn starts_and_cancels_racing_the_drop() {
     ]);
 }
 
-/// One row carrying two requests, the table's inbox: one row's answers
-/// come in request order, each once, and the row ends unsure exactly when
-/// one of them is unknown.
+/// One row carrying two requests, the table's inbox, the UI draining
+/// between them: one row's answers come in request order, each once, and
+/// the row ends unsure exactly when one of them is unknown, a re-arm
+/// keeping a mark the first request's late answer made.
 #[test]
 fn one_rows_two_requests_answer_in_order() {
     static SETUP: Setup = Setup {
         rows: 1,
         inbox: 3,
         ops: ONE_KEY,
+        drain_at: 2,
         close: false,
+        first_later: false,
     };
     outcomes::reset();
     loom::model(|| model(&SETUP));
@@ -562,9 +600,30 @@ fn a_full_inbox_at_the_drop_loses_answers_only_to_an_unsure_row() {
         rows: 1,
         inbox: 1,
         ops: ONE_KEY,
+        drain_at: 2,
         close: false,
+        first_later: false,
     };
     outcomes::reset();
     loom::model(|| model(&SETUP));
     outcomes::assert_all(&[Seen::CancelLate, Seen::Drained, Seen::LostAtDrop]);
+}
+
+/// One row, the table's inbox, the first call answering at its second
+/// poll: a cancel can meet its held answer while the re-arm's answer waits
+/// in the slot, so one push carries both, and they still come in request
+/// order.
+#[test]
+fn one_rows_held_answer_and_its_re_arms_answer_come_in_order() {
+    static SETUP: Setup = Setup {
+        rows: 1,
+        inbox: 3,
+        ops: ONE_KEY,
+        drain_at: 4,
+        close: false,
+        first_later: true,
+    };
+    outcomes::reset();
+    loom::model(|| model(&SETUP));
+    outcomes::assert_all(&[Seen::CancelLate, Seen::Drained]);
 }
