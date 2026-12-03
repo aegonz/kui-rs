@@ -1,5 +1,6 @@
-//! MT-6 in the widgets: `Label::fixed_chars` (a live figure reads in Paint
-//! only, and a value too long for its slot draws the overflow mark), a label
+//! Fixed slots and element lenses in the widgets: `Label::fixed_chars` (a
+//! live figure reads in Paint only, and a value too long for its slot draws
+//! the overflow mark, whole, in a slot that holds it), a label
 //! bound to one element of an array of cells (`LensAt`), and a text field
 //! written through a `LensAtMut`.
 
@@ -125,6 +126,8 @@ kui_core::state! {
         rows: [Local<Fixed>; 3],
         /// Which row the bound label shows.
         pick: Local<u32>,
+        /// The slotted labels' `fixed_chars`.
+        slot: Local<u8>,
         /// Read by the view only to run its Build again.
         epoch: Local<u32>,
     }
@@ -134,22 +137,22 @@ kui_core::state! {
 struct QuoteView {
     st: StateId<Quote>,
     numeric: StyleId,
-    chars: u8,
 }
 
 impl Component for QuoteView {
     fn view(&self, rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
         let st = self.st;
         let pick = *rd.local(&rd.state(st).pick);
+        let chars = *rd.local(&rd.state(st).slot);
         let _ = rd.local(&rd.state(st).epoch);
         ui.column(Flex::column().gap(4.0), |ui| {
-            ui.add(Label::of(Quote::slotted(st), self.numeric).fixed_chars(self.chars));
+            ui.add(Label::of(Quote::slotted(st), self.numeric).fixed_chars(chars));
             ui.add(Label::of(Quote::measured(st), self.numeric));
             for i in 0..3 {
                 ui.key(u64::from(i))
-                    .add(Label::of(Quote::rows_at(st, i), self.numeric).fixed_chars(self.chars));
+                    .add(Label::of(Quote::rows_at(st, i), self.numeric).fixed_chars(chars));
             }
-            ui.add(Label::of(Quote::rows_at(st, pick), self.numeric).fixed_chars(self.chars));
+            ui.add(Label::of(Quote::rows_at(st, pick), self.numeric).fixed_chars(chars));
             // The mark as a plain label draws it: the reference.
             ui.add(Label::text(Text::from("####"), self.numeric).ink(Token::Warning));
         });
@@ -178,9 +181,14 @@ fn window(chars: u8) -> Window {
 
 /// [`window`] with the slotted label's first value and the rows'.
 fn window_from(chars: u8, slotted: Fixed, rows: [Fixed; 3]) -> Window {
+    window_in(400, chars, slotted, rows)
+}
+
+/// [`window_from`] in a window `width` points wide: every label's parent.
+fn window_in(width: u32, chars: u8, slotted: Fixed, rows: [Fixed; 3]) -> Window {
     let (cfg, numeric, _) = config();
     let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
-    unrooted.set_viewport(400, 300, 1.0);
+    unrooted.set_viewport(width, 300, 1.0);
     let (themes, st) = {
         let mut lease = unrooted.lease();
         let themes = THEME.install(&mut lease);
@@ -189,11 +197,12 @@ fn window_from(chars: u8, slotted: Fixed, rows: [Fixed; 3]) -> Window {
             measured: cx.local(fx(12_345, 2)),
             rows: rows.map(|row| cx.local(row)),
             pick: cx.local(1),
+            slot: cx.local(chars),
             epoch: cx.local(0),
         });
         (themes, st)
     };
-    let mut phases = unrooted.root(themes.root(QuoteView { st, numeric, chars }));
+    let mut phases = unrooted.root(themes.root(QuoteView { st, numeric }));
     wait_for_numeric(&mut phases, numeric);
     let mut delta = FrameDelta::with_capacity(CAP);
     delta.reset();
@@ -254,7 +263,9 @@ fn a_live_figure_in_a_slot_ticks_in_paint_only() {
 /// A value of more characters than its slot draws the overflow mark, glyph
 /// for glyph the reference `####` in Warning ink, and goes back to its
 /// figures when it fits again. The mark was shaped at Measure: the frame
-/// that first draws it shapes nothing.
+/// that first draws it shapes nothing. (The reference label shapes its
+/// `####` bounded by its parent, another cache entry than the slot's
+/// unbounded mark, so it does not warm the slot's.)
 #[test]
 fn overflow_draws_the_mark_in_warning_ink() {
     let mut w = window(6);
@@ -313,6 +324,84 @@ fn a_narrow_slot_cuts_the_mark() {
     assert_eq!(w.phases.text().expect("text").shape_invocations(), shapes);
     let mark = glyphs(&w.phases, w.mark);
     assert_eq!(glyphs(&w.phases, w.slotted), mark[..2]);
+}
+
+/// The slot is as wide as its figures or the mark, whichever is wider: `#`
+/// is wider than `0` in the test face, so a slot of four is the mark's width
+/// and a slot of eight its zeros'.
+#[test]
+fn the_slot_holds_the_mark() {
+    let w = window(4);
+    let width = |node| w.phases.rect(node).expect("mounted")[2];
+    let mark = width(w.mark);
+    assert!(mark > 0.0);
+    assert_eq!(width(w.slotted), mark, "a slot of four holds `####`");
+    let w8 = window(8);
+    let width8 = |node| w8.phases.rect(node).expect("mounted")[2];
+    assert!(
+        width8(w8.slotted) > width8(w8.mark),
+        "eight zeros are wider than the mark"
+    );
+}
+
+/// In a parent narrower than the mark, the mark still draws whole: four `#`
+/// in Warning ink, never ellipsized. The control: the reference `####`,
+/// drawn as text bounded by the same parent, is cut.
+#[test]
+fn a_squeezed_slot_draws_the_mark_whole() {
+    let mut wide = window(4);
+    let hash = glyphs(&wide.phases, wide.mark);
+    assert_eq!(hash.len(), 4);
+    let _ = wide.write(|q, marks| {
+        q.slotted.set(marks, fx(123_456, 2));
+    });
+    assert_eq!(glyphs(&wide.phases, wide.slotted), hash);
+
+    let mark_w = wide.phases.rect(wide.mark).expect("mounted")[2];
+    let w8 = window(8);
+    let zeros_w = w8.phases.rect(w8.slotted).expect("mounted")[2] / 2.0;
+    assert!(zeros_w < mark_w, "the face's `####` is wider than `0000`");
+    // A parent between four zeros and the mark.
+    let parent = (1..400_u16)
+        .find(|&p| f32::from(p) > zeros_w && f32::from(p) < mark_w)
+        .expect("a whole point between the two");
+    let parent = u32::from(parent);
+    let mut w = window_in(parent, 4, fx(12, 0), [fx(1, 0), fx(2, 0), fx(3, 0)]);
+    let _ = w.write(|q, marks| {
+        q.slotted.set(marks, fx(123_456, 2));
+    });
+    let drawn = glyphs(&w.phases, w.slotted);
+    assert_eq!(drawn.len(), 4, "the mark whole, in a {parent} pt parent");
+    assert!(drawn.iter().all(|g| *g == drawn[0]), "four of one glyph");
+    assert_eq!(drawn[0].1, hash[0].1, "in Warning ink");
+    assert_ne!(
+        glyphs(&w.phases, w.mark),
+        drawn,
+        "the control: `####` drawn as bounded text is cut"
+    );
+}
+
+/// A slot change is a props change: the slotted labels measure again (to
+/// the new slot's width), and their ticks then run Paint alone again.
+#[test]
+fn a_slot_change_measures_again() {
+    let mut w = window(8);
+    let before = w.phases.rect(w.slotted).expect("mounted")[2];
+    let v = w.write(|q, marks| {
+        q.slot.set(marks, 6);
+    });
+    assert_eq!(v.lane(BUILD), 1);
+    assert!(
+        v.lane(MEASURE) >= 5,
+        "the five slotted labels: {:?}",
+        lanes(v)
+    );
+    let after = w.phases.rect(w.slotted).expect("mounted")[2];
+    assert!(after < before, "six figures are narrower than eight");
+    let v = w.write(|q, marks| {
+        q.slotted.set(marks, fx(12_346, 2));
+    });
+    assert_eq!(lanes(v), [0, 0, 0, 1]);
 }
 
 /// Each row label reads its own element: a row's tick repaints that

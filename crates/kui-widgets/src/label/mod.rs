@@ -19,8 +19,9 @@
 //! slot of `n` figures at mount, so Measure reads nothing of the source and a
 //! tick re-runs Paint alone (`0` Build, `0` Measure, `0` Place). A number
 //! never ellipsizes: a value too long for its slot draws the overflow mark
-//! `####` in [`Token::Warning`] ink, shaped at Measure so the frame that first
-//! shows it shapes nothing.
+//! `####` in [`Token::Warning`] ink, unbounded (the mark never ellipsizes
+//! either), in a slot at least as wide as the mark, which Measure shapes so
+//! the frame that first shows it finds the shape cached.
 //!
 //! `Label` requires an installed theme (`Look::scope()`), subscribes to no
 //! feel cells (feel switches skip it), and resolves ink through the palette
@@ -95,9 +96,12 @@ impl LabelSlot {
     }
 
     /// Draw the overflow mark anchored at `at` in `style`, aligned by
-    /// `align`.
+    /// `align`: through the numeric path, unbounded, so a parent narrower
+    /// than the mark never ellipsizes it, and every label of a style shares
+    /// one shape (`#` is outside the numeric face's table, so it is shaped,
+    /// never placed from the table).
     pub fn paint_mark(self, cx: &mut PaintCx<'_>, at: [f32; 2], style: StyleId, align: Align2) {
-        cx.text_str(at, self.mark_text(), style, align, self.mark);
+        cx.numeric(at, mark_num(self.chars), style, align, self.mark);
     }
 
     /// Draw `text` when it fits, else the mark.
@@ -149,6 +153,13 @@ const fn mark_text(chars: u8) -> &'static str {
         3 => "###",
         _ => MARK,
     }
+}
+
+/// [`mark_text`] as a [`Num`], for the numeric path's unbounded draw and
+/// measure.
+fn mark_num(chars: u8) -> Num {
+    let mark = NumBuf::from_ascii(mark_text(chars).as_bytes()).expect("ASCII within MAX_NUM_BYTES");
+    Num::from_buf(mark)
 }
 
 /// Bytes enough for any value a slot of [`MAX_NUM_BYTES`] characters holds,
@@ -954,12 +965,15 @@ impl<Source> Label<Source> {
 
     /// Hold `chars` figures (at most [`MAX_NUM_BYTES`]) whatever the value:
     /// for a live figure in a numeric style. Measure reserves the width of
-    /// `chars` zeros (a tabular face's figure width) and reads nothing of
-    /// the source, so a tick re-runs Paint alone. A value of more than
-    /// `chars` characters draws the overflow mark `####` (cut to a narrower
-    /// slot) in [`Token::Warning`] ink instead: a number never ellipsizes.
-    /// Sets the glyph reserve to `chars`; a later [`Self::reserve`] changes
-    /// it. `0` measures the value again.
+    /// `chars` zeros (a tabular face's figure width), or of the overflow
+    /// mark when that is wider, and reads nothing of the source, so a tick
+    /// re-runs Paint alone. A value of more than `chars` characters draws
+    /// the mark `####` (cut to a narrower slot) in [`Token::Warning`] ink
+    /// instead: a number never ellipsizes. KUI's text and number values
+    /// check their length; a foreign [`LabelValue`] that keeps the default
+    /// [`LabelValue::paint_in_slot`] draws whole and never the mark. Sets the
+    /// glyph reserve to `chars`; a later [`Self::reserve`] changes it. `0`
+    /// measures the value again and leaves the glyph reserve as it is.
     #[must_use]
     pub const fn fixed_chars(mut self, chars: u8) -> Self {
         #[expect(clippy::cast_possible_truncation, reason = "MAX_NUM_BYTES is 48")]
@@ -1017,13 +1031,18 @@ impl<Source: LabelSource> Body for LabelBody<Source> {
             label.source.measure_source(rd, cx, label.style)
         } else {
             // The slot, not the value: Measure reads nothing of the source.
-            let measured = cx.numeric(slot_zeros(label.fixed_chars), label.style);
-            if label.ink != Token::Clear {
-                // Shape the overflow mark now, so the frame that first draws
-                // it hits the cache.
-                let _ = cx.text(mark_text(label.fixed_chars), label.style);
+            let zeros = cx.numeric(slot_zeros(label.fixed_chars), label.style);
+            // `#` is wider than a figure in most faces: the slot holds the
+            // mark too, and measuring it shapes it now (unbounded, as Paint
+            // draws it), so the frame that first draws it finds it cached.
+            let mark = cx.numeric(mark_num(label.fixed_chars), label.style);
+            TextSize {
+                size: Size {
+                    width: zeros.size.width.max(mark.size.width),
+                    ..zeros.size
+                },
+                ..zeros
             }
-            measured
         };
         let size = cx.constraints().constrain(measured.size);
         if let Some(baseline) = measured.first_baseline {
