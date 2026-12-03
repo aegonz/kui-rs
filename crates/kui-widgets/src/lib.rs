@@ -171,9 +171,9 @@ pub use fx::{
 #[doc(hidden)]
 pub use key::key_at;
 pub use kui_core::anim::MotionMode;
-pub use label::{DEFAULT_DYNAMIC_RESERVE, Label, LabelBody, LabelValue};
+pub use label::{DEFAULT_DYNAMIC_RESERVE, Label, LabelBody, LabelSlot, LabelValue};
 #[doc(hidden)]
-pub use label::{LabelCell, LabelSource};
+pub use label::{LabelCell, LabelLens, LabelSource};
 pub use look::{LayoutRef, Look, Mute, RecipeRef, Scope, Theme, Themed, WidgetInput, WidgetProps};
 pub use scroll::{
     Scroll, ScrollAxes, ScrollBarBody, ScrollExtent, ScrollFrameBody, ScrollPortBody, ScrollState,
