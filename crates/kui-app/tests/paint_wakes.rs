@@ -206,6 +206,37 @@ fn a_wake_builds_the_first_frame_sampling_at_or_after_it() {
     }
 }
 
+/// Beside a node that paints every frame (every refresh built), a wake
+/// still paints first in the frame sampling at or after it, never in the
+/// one before.
+#[test]
+fn a_wake_beside_every_frame_paints_first_at_or_after_it() {
+    for (name, offset, frames) in [("before", -1, 10), ("after", 1, 11)] {
+        let (mut harness, nodes) = wakers(Env::PANEL, &[Ask::Nothing, Ask::Nothing]);
+        let (node, every) = (nodes[0], nodes[1]);
+        set_ask(&mut harness, every, Ask::NextFrame, true);
+        harness.step();
+        let tenth = 10 * HZ_120;
+        let by = if offset < 0 {
+            tenth - MS / 10
+        } else {
+            tenth + MS / 10
+        };
+        set_ask(&mut harness, node, Ask::After(by), true);
+        harness.step();
+        let from = sampled(&harness);
+        let run = harness.steps(20);
+        assert_eq!(run.builds, 20, "{name}: every refresh built: {run:?}");
+        assert_eq!(paints(&harness, node), 3, "{name}: mount, ask, wake");
+        let fired = *samples(&harness, node).last().expect("a Paint");
+        assert_eq!(
+            fired - from,
+            frames * HZ_120,
+            "{name}: its frame, none before"
+        );
+    }
+}
+
 /// The display drops from 120 to 75 Hz while the window is parked on a
 /// wake a second out: the wake fires once, on the first frame at or after
 /// it.
