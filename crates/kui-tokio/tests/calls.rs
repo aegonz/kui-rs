@@ -358,9 +358,11 @@ fn entry_cancel_and_re_arm_on_three_contracts_in_flight_none_waits() {
 }
 
 /// Per-key order: 30 rounds over three keys, each round starting every key
-/// that is not pending, and on every fifth round cancelling key 1's start
-/// and starting it again. The server starts each key's calls in the order
-/// the UI made them, and each row shows its last start's answer.
+/// that is not pending. On every fifth round key 1's start is answered at
+/// once and then cancelled before that answer is applied, and key 1 starts
+/// again: the stale answer must not settle the restart. The server starts
+/// each key's calls in the order the UI made them, and each row shows its
+/// last start's answer.
 #[test]
 fn each_keys_calls_reach_the_server_in_order_and_its_row_shows_the_last() {
     let runtime = workers(2);
@@ -373,9 +375,16 @@ fn each_keys_calls_reach_the_server_in_order_and_its_row_shows_the_last() {
         false,
         move |key, body: String| {
             log.lock().expect("the log").push((key, body.clone()));
-            let wait = u64::from(body.len() as u32 % 3);
+            // Rounds 0, 5, 10, ... answer at once; the rest after 0-2 ms.
+            let wait = if body.ends_with('0') || body.ends_with('5') {
+                0
+            } else {
+                u64::from(body.len() as u32 % 3)
+            };
             async move {
-                tokio::time::sleep(Duration::from_millis(wait)).await;
+                if wait > 0 {
+                    tokio::time::sleep(Duration::from_millis(wait)).await;
+                }
                 Ok(body)
             }
         },
@@ -383,19 +392,42 @@ fn each_keys_calls_reach_the_server_in_order_and_its_row_shows_the_last() {
     let mut last = [String::new(), String::new(), String::new()];
     for round in 0..30_u32 {
         for k in 1..=3_u32 {
+            if k == 1 && round % 5 == 0 {
+                if rig.found(Press(1)).is_some() {
+                    rig.settled(Press(1));
+                }
+                let body = format!("1-{round:02}");
+                rig.start(Press(1), &body).expect("a free row");
+                // The server takes it and answers at once; its ack waits.
+                let until = Instant::now() + SOON;
+                while !started
+                    .lock()
+                    .expect("the log")
+                    .iter()
+                    .any(|(_, b)| *b == body)
+                {
+                    assert!(Instant::now() < until, "{body} never started");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                std::thread::sleep(Duration::from_millis(5));
+                assert!(rig.cancel(Press(1)), "pending until its ack is applied");
+                let again = format!("1-{round:02}b");
+                rig.start(Press(1), &again).expect("a free row");
+                let row = rig.settled(Press(1));
+                assert_eq!(
+                    row.value(),
+                    Some(&again),
+                    "round {round}: a stale answer settled"
+                );
+                last[0] = again;
+                continue;
+            }
             if rig.found(Press(k)).is_some_and(|row| row.is_pending()) {
                 continue;
             }
             let body = format!("{k}-{round:02}");
             rig.start(Press(k), &body).expect("a free row");
-            if k == 1 && round % 5 == 0 {
-                assert!(rig.cancel(Press(1)));
-                let again = format!("{k}-{round:02}b");
-                rig.start(Press(1), &again).expect("a free row");
-                last[0] = again;
-            } else {
-                last[k as usize - 1] = body;
-            }
+            last[k as usize - 1] = body;
         }
         rig.harness.step();
         std::thread::sleep(Duration::from_millis(1));
