@@ -1,9 +1,13 @@
 //! [`Zone::Local`] is the system's zone, read from `TZ` in a child process
-//! (this binary run again on one test, with `TZ` set): a build whose Jiff
-//! lacks `tz-system` reads `Etc/Unknown`, shown as UTC, and fails here.
-//! [`refresh_local`] reads a changed zone at once, where Jiff alone keeps
-//! the old one for five minutes, and [`prewarm`] never overwrites it.
+//! (this binary run again on one test, with `TZ` set or removed: only the
+//! child's environment changes): a build whose Jiff lacks `tz-system` reads
+//! `Etc/Unknown`, shown as UTC, and fails here. With `TZ` unset it is the
+//! zone `/etc/localtime` names. A cache made before [`prewarm`] resolves
+//! the zone itself and keeps it for later caches. [`refresh_local`] reads a
+//! changed zone at once, where Jiff alone keeps the old one for five
+//! minutes, and [`prewarm`] never overwrites it.
 
+use std::io::Write as _;
 use std::process::Command;
 
 use kui_time::{OffsetCache, TIME_BYTES, TimeFmt, Zone, prewarm, refresh_local};
@@ -14,16 +18,19 @@ const NS: i64 = 1_000_000_000;
 /// 2026-07-15T20:24:59.250Z.
 const JULY: i64 = 1_784_147_099 * NS + 250_000_000;
 
-/// Run this binary's test `name` alone in a child with `TZ=tz`, and return
-/// what it printed from each `zone ` on (the harness writes the test's name
-/// at the start of the first such line).
-fn child(name: &str, tz: &str) -> Vec<String> {
-    let out = Command::new(std::env::current_exe().expect("the test binary"))
+/// Run this binary's test `name` alone in a child with `TZ=tz` (or with no
+/// `TZ` for `None`), and return what it printed from each `zone ` on (the
+/// harness writes the test's name at the start of the first such line).
+fn child(name: &str, tz: Option<&str>) -> Vec<String> {
+    let mut command = Command::new(std::env::current_exe().expect("the test binary"));
+    command
         .args(["--exact", name, "--nocapture", "--test-threads=1"])
-        .env(CHILD, "1")
-        .env("TZ", tz)
-        .output()
-        .expect("run the child");
+        .env(CHILD, "1");
+    match tz {
+        Some(tz) => command.env("TZ", tz),
+        None => command.env_remove("TZ"),
+    };
+    let out = command.output().expect("run the child");
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
         out.status.success(),
@@ -39,16 +46,31 @@ fn child(name: &str, tz: &str) -> Vec<String> {
 }
 
 /// One line: the zone's name, its offset at [`JULY`] and that instant's
-/// local time.
+/// local time, and ` (unknown)` for Jiff's unknown zone.
 fn describe(cache: &mut OffsetCache) -> String {
-    let mut out = [0; TIME_BYTES];
-    let (len, _) = TimeFmt::COLUMN.write(cache.local_ns(JULY), &mut out);
     let offset = cache.offset_at(JULY);
+    let unknown = if cache.is_unknown() { " (unknown)" } else { "" };
     format!(
-        "zone {} {offset} {}",
+        "zone {} {offset} {}{unknown}",
         cache.iana_name().unwrap_or("-"),
-        std::str::from_utf8(&out[..len]).expect("ASCII")
+        july_at(offset)
     )
+}
+
+/// [`JULY`]'s local time at `offset` seconds east of UTC.
+fn july_at(offset: i32) -> String {
+    let mut out = [0; TIME_BYTES];
+    let (len, _) = TimeFmt::COLUMN.write(JULY + i64::from(offset) * NS, &mut out);
+    std::str::from_utf8(&out[..len]).expect("ASCII").to_owned()
+}
+
+/// The zone `/etc/localtime` names, when it is a link into a `zoneinfo`
+/// folder: the link's target after `zoneinfo/`.
+fn linked_zone() -> Option<String> {
+    let target = std::fs::read_link("/etc/localtime").ok()?;
+    let target = target.to_str()?;
+    let at = target.rfind("zoneinfo/")? + "zoneinfo/".len();
+    Some(target[at..].to_owned())
 }
 
 /// Run the child's half only in a child.
@@ -61,6 +83,22 @@ fn child_local() {
     if !in_child() {
         return;
     }
+    prewarm();
+    println!("{}", describe(&mut OffsetCache::new(Zone::Local)));
+}
+
+/// A cache made before any prewarm: it resolves the zone and stores it, so
+/// a prewarm after the zone changed keeps the first.
+#[test]
+fn child_early() {
+    if !in_child() {
+        return;
+    }
+    println!("{}", describe(&mut OffsetCache::new(Zone::Local)));
+    // SAFETY: this child runs this one test on one thread, and nothing
+    // else reads the environment meanwhile.
+    unsafe { std::env::set_var("TZ", "Asia/Kolkata") };
+    jiff::tz::reset_system_time_zone_cache();
     prewarm();
     println!("{}", describe(&mut OffsetCache::new(Zone::Local)));
 }
@@ -94,11 +132,11 @@ fn local_follows_tz() {
         return;
     }
     assert_eq!(
-        child("child_local", "America/Los_Angeles"),
+        child("child_local", Some("America/Los_Angeles")),
         ["zone America/Los_Angeles -25200 13:24:59.250"]
     );
     assert_eq!(
-        child("child_local", "Asia/Kolkata"),
+        child("child_local", Some("Asia/Kolkata")),
         ["zone Asia/Kolkata 19800 01:54:59.250"]
     );
     assert_eq!(
@@ -125,11 +163,69 @@ fn refresh_reads_a_changed_zone() {
         return;
     }
     assert_eq!(
-        child("child_refresh", "America/Los_Angeles"),
+        child("child_refresh", Some("America/Los_Angeles")),
         [
             "zone America/Los_Angeles -25200 13:24:59.250",
             "zone Asia/Kolkata 19800 01:54:59.250",
             "zone Asia/Kolkata 19800 01:54:59.250",
         ]
+    );
+}
+
+/// With `TZ` unset (an app launched from the Finder), the zone is the one
+/// `/etc/localtime` names, read through the bundle: the name, its offset
+/// at [`JULY`] and the local time all match. A machine whose
+/// `/etc/localtime` is no link into a `zoneinfo` folder cannot say which
+/// zone is right: the run passes with an `INCONCLUSIVE: ` line.
+#[test]
+fn an_unset_tz_reads_the_zone_etc_localtime_names() {
+    if in_child() {
+        return;
+    }
+    let Some(name) = linked_zone() else {
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "INCONCLUSIVE: an_unset_tz_reads_the_zone_etc_localtime_names: /etc/localtime is \
+             no link into a zoneinfo folder, so the zone it names is not known"
+        );
+        return;
+    };
+    let tz = (jiff::tz::TimeZoneDatabase::bundled().get(&name))
+        .unwrap_or_else(|e| panic!("the bundle holds {name}: {e}"));
+    let july = jiff::Timestamp::from_nanosecond(i128::from(JULY)).expect("in range");
+    let offset = tz.to_offset(july).seconds();
+    assert_eq!(
+        child("child_local", None),
+        [format!("zone {name} {offset} {}", july_at(offset))]
+    );
+}
+
+/// A cache made before the prewarm reads the zone itself: Los Angeles, not
+/// UTC. It stores what it read: after `TZ` changes (and Jiff's own cache is
+/// dropped), a prewarm leaves it, and the next cache reads it too.
+#[test]
+fn a_cache_before_the_prewarm_resolves_and_keeps_the_zone() {
+    if in_child() {
+        return;
+    }
+    assert_eq!(
+        child("child_early", Some("America/Los_Angeles")),
+        [
+            "zone America/Los_Angeles -25200 13:24:59.250",
+            "zone America/Los_Angeles -25200 13:24:59.250",
+        ]
+    );
+}
+
+/// A `TZ` that Jiff cannot resolve gives the unknown zone, read as UTC,
+/// and the cache says so.
+#[test]
+fn an_unresolvable_tz_reads_as_utc_and_says_so() {
+    if in_child() {
+        return;
+    }
+    assert_eq!(
+        child("child_local", Some("Not/A_Zone")),
+        ["zone - 0 20:24:59.250 (unknown)"]
     );
 }

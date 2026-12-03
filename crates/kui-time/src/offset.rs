@@ -13,7 +13,14 @@ use crate::{NS_PER_S, Zone};
 /// Instants are Unix-epoch nanoseconds (UTC, leap seconds not counted). An
 /// instant is floored (Euclidean) to the second before Jiff is asked, so one
 /// nanosecond before a transition reads the offset before it, also before
-/// 1970.
+/// 1970. A transition between two whole seconds (a `TZ` rule whose date
+/// runs past the year's end, which Jiff clamps to the year's last
+/// nanosecond) takes effect at the next whole second, as the floor reads it.
+///
+/// Hold one cache per source whose instants move one way: a clock, or a
+/// column sorted by time. Reads that alternate across a transition (rows
+/// from both sides of a DST change in one unsorted column) leave the span
+/// at each alternation and run Jiff each time; the cache is `Clone`.
 #[derive(Clone, Debug)]
 pub struct OffsetCache {
     tz: TimeZone,
@@ -34,8 +41,13 @@ impl OffsetCache {
     /// first [`Self::offset_at`] looks one up.
     #[must_use]
     pub fn new(zone: Zone) -> Self {
+        Self::of(zone.resolve())
+    }
+
+    /// A cache of `tz`'s offsets, with no span yet.
+    fn of(tz: TimeZone) -> Self {
         Self {
-            tz: zone.resolve(),
+            tz,
             offset_s: 0,
             first_ns: 0,
             last_ns: -1,
@@ -55,7 +67,10 @@ impl OffsetCache {
     }
 
     /// `utc_ns` as the zone's local time: `utc_ns` plus its offset,
-    /// saturating at the `i64` range.
+    /// saturating at the `i64` range. Within an offset of either end (the
+    /// years 1677 and 2262) the sum is the end itself, so a time of day
+    /// written from it there is fixed and wrong; no clock or fill comes
+    /// near, and the format path stays on `i64`.
     #[inline]
     pub fn local_ns(&mut self, utc_ns: i64) -> i64 {
         let offset = i64::from(self.offset_at(utc_ns));
@@ -78,6 +93,15 @@ impl OffsetCache {
         self.tz.iana_name()
     }
 
+    /// Whether the zone is Jiff's unknown zone (`Etc/Unknown`), which reads
+    /// as UTC: what [`Zone::Local`] resolves to when Jiff cannot read the
+    /// system's zone (a `TZ` it cannot resolve, say). An app can flag such
+    /// a clock; [`Self::iana_name`] alone cannot tell it from a `TZ` rule.
+    #[must_use]
+    pub fn is_unknown(&self) -> bool {
+        self.tz.is_unknown()
+    }
+
     /// How many times this cache ran Jiff: once per span entered.
     #[must_use]
     pub const fn lookups(&self) -> u32 {
@@ -90,33 +114,40 @@ impl OffsetCache {
     fn look_up(&mut self, utc_ns: i64) -> i32 {
         self.lookups = self.lookups.wrapping_add(1);
         let second = utc_ns.div_euclid(NS_PER_S);
-        let at = timestamp(second);
+        let at = timestamp(second, 0);
         self.offset_s = self.tz.to_offset(at).seconds();
-        // The last transition at or before `second` (`preceding` gives those
-        // strictly before its argument; transitions fall on whole seconds),
-        // or the `i64` range's start when it lies before it.
-        self.first_ns = self
-            .tz
-            .preceding(timestamp(second + 1))
-            .next()
-            .and_then(|t| t.timestamp().as_second().checked_mul(NS_PER_S))
+        // Every whole second in the span reads `offset_s`: it runs from the
+        // first whole second at or after the last transition at or before
+        // `second` (`preceding` gives those strictly before its argument,
+        // here one nanosecond past `second`), or from the `i64` range's
+        // start when there is none inside it...
+        self.first_ns = (self.tz.preceding(timestamp(second, 1)).next())
+            .and_then(|t| ceil_second(t.timestamp()).checked_mul(NS_PER_S))
             .unwrap_or(i64::MIN);
-        // One before the first transition after `second`, or the range's
-        // end when it lies past it.
-        self.last_ns = self
-            .tz
-            .following(at)
-            .next()
-            .and_then(|t| t.timestamp().as_second().checked_mul(NS_PER_S))
+        // ...to one before the first whole second at or after the first
+        // transition after `second`, or to the range's end. A file with no
+        // `TZ` footer breaks `following`'s contract past its last
+        // transition: it gives that transition again, forever (so no
+        // `find`), and the zone keeps that transition's offset for good.
+        self.last_ns = (self.tz.following(at).next())
+            .filter(|t| t.timestamp() > at)
+            .and_then(|t| ceil_second(t.timestamp()).checked_mul(NS_PER_S))
             .map_or(i64::MAX, |ns| ns - 1);
         self.offset_s
     }
 }
 
-/// `second` as a Jiff timestamp: every second an `i64` of nanoseconds
-/// reaches, plus one, is inside Jiff's range (years -9999 to 9999).
-fn timestamp(second: i64) -> Timestamp {
-    Timestamp::from_second(second).expect("an i64 of nanoseconds is inside Jiff's range")
+/// `second` and `nanos` as a Jiff timestamp: every second an `i64` of
+/// nanoseconds reaches, plus one, is inside Jiff's range (years -9999 to
+/// 9999).
+fn timestamp(second: i64, nanos: i32) -> Timestamp {
+    Timestamp::new(second, nanos).expect("an i64 of nanoseconds is inside Jiff's range")
+}
+
+/// The first whole second at or after `t`: when a transition at `t` shows,
+/// since an instant is floored to its second before its offset is read.
+fn ceil_second(t: Timestamp) -> i64 {
+    t.as_second() + i64::from(t.subsec_nanosecond() > 0)
 }
 
 #[cfg(test)]
@@ -132,6 +163,8 @@ mod tests {
     /// 1883-11-18T17:00:00Z: New York leaves local mean time (-4:56:02) for
     /// EST.
     const LMT_END: i64 = -2_717_650_800;
+    /// 2027-01-01T00:00:00Z.
+    const NEW_YEAR_2027: i64 = 1_798_761_600;
     const EST: i32 = -5 * 3600;
     const EDT: i32 = -4 * 3600;
     const LMT: i32 = -(4 * 3600 + 56 * 60 + 2);
@@ -193,9 +226,104 @@ mod tests {
         assert_eq!(ny.next_change(), LMT_END * NS);
         let late = ny.offset_at(i64::MAX);
         assert!(late == EST || late == EDT, "{late}");
+        assert_eq!(ny.next_change(), i64::MAX, "no transition follows");
         let lookups = ny.lookups();
         assert_eq!(ny.offset_at(i64::MAX), late);
         assert_eq!(ny.lookups(), lookups, "i64::MAX sits inside its span");
         assert_eq!(ny.local_ns(i64::MIN), i64::MIN, "saturates");
+    }
+
+    /// A `TZ` rule whose date runs past the year's end (here daylight time
+    /// all year, a common idiom) ends at the year's last nanosecond, as
+    /// Jiff clamps it. The cache shows the change from the next whole
+    /// second, as the floor reads it, whichever side it reads first, and
+    /// holds the second before it inside the year's span. The control:
+    /// Jiff's transition does fall between two seconds.
+    #[test]
+    fn a_transition_between_two_seconds_shows_from_the_next() {
+        let tz = TimeZone::posix("EST5EDT,0/0,J365/25").expect("a valid TZ rule");
+        let end = (tz.preceding(timestamp(NEW_YEAR_2027, 0)).next())
+            .expect("the year's end")
+            .timestamp();
+        assert_eq!(
+            (end.as_second(), end.subsec_nanosecond()),
+            (NEW_YEAR_2027 - 1, 999_999_999),
+            "control"
+        );
+        // 2026-12-31T23:59:59.400Z, in the year's last second.
+        let last = (NEW_YEAR_2027 - 1) * NS + 400_000_000;
+
+        let mut new_year_first = OffsetCache::of(tz.clone());
+        assert_eq!(new_year_first.offset_at(NEW_YEAR_2027 * NS), EST);
+        assert_eq!(
+            new_year_first.offset_at(last),
+            EDT,
+            "outside the new year's span"
+        );
+        assert_eq!(new_year_first.next_change(), NEW_YEAR_2027 * NS);
+        assert_eq!(new_year_first.offset_at(NEW_YEAR_2027 * NS), EST);
+        assert_eq!(new_year_first.first_ns, NEW_YEAR_2027 * NS);
+
+        let mut last_second_first = OffsetCache::of(tz);
+        assert_eq!(last_second_first.offset_at(last), EDT);
+        assert_eq!(last_second_first.next_change(), NEW_YEAR_2027 * NS);
+        let lookups = last_second_first.lookups();
+        assert_eq!(last_second_first.offset_at(last + 500_000_000), EDT);
+        assert_eq!(last_second_first.lookups(), lookups, "inside its span");
+        assert_eq!(last_second_first.offset_at(NEW_YEAR_2027 * NS), EST);
+    }
+
+    /// A minimal version-1 TZif file: one transition, at the epoch, from
+    /// +01:00 (`AAA`) to +02:00 (`BBB`), and no `TZ` footer after it.
+    fn v1_tzif() -> Vec<u8> {
+        let mut file = b"TZif\0".to_vec();
+        file.extend_from_slice(&[0; 15]);
+        // isutcnt, isstdcnt, leapcnt, timecnt, typecnt, charcnt.
+        for count in [0_u32, 0, 0, 1, 2, 8] {
+            file.extend_from_slice(&count.to_be_bytes());
+        }
+        file.extend_from_slice(&0_i32.to_be_bytes());
+        file.push(1);
+        for (utoff, designation) in [(3600_i32, 0_u8), (7200, 4)] {
+            file.extend_from_slice(&utoff.to_be_bytes());
+            file.extend_from_slice(&[0, designation]);
+        }
+        file.extend_from_slice(b"AAA\0BBB\0");
+        file
+    }
+
+    /// Past the last transition of a file with no `TZ` footer, the span
+    /// runs to the range's end: Jiff runs once for it, and `next_change`
+    /// says nothing follows (not the past transition). The control: Jiff's
+    /// `following` gives that past transition there, again at each step
+    /// (so a `find` past it would never end).
+    #[test]
+    fn a_file_with_no_footer_keeps_its_last_offset() {
+        let tz = TimeZone::tzif("Test/NoFooter", &v1_tzif()).expect("a valid TZif file");
+        let past = timestamp(1_000, 0);
+        let given: Vec<Timestamp> = (tz.following(past).take(3))
+            .map(|t| t.timestamp())
+            .collect();
+        assert_eq!(given, [timestamp(0, 0); 3], "control");
+
+        let mut cache = OffsetCache::of(tz);
+        assert_eq!(cache.offset_at(-NS), 3600);
+        assert_eq!(cache.next_change(), 0);
+        assert_eq!(cache.offset_at(1_000 * NS), 7200);
+        assert_eq!(cache.next_change(), i64::MAX);
+        assert_eq!(cache.offset_at(SPRING_2026 * NS), 7200);
+        assert_eq!(cache.offset_at(i64::MAX), 7200);
+        assert_eq!(cache.lookups(), 2, "one lookup a span");
+    }
+
+    /// Jiff's unknown zone says so; a `TZ` rule, which has no name either,
+    /// does not.
+    #[test]
+    fn the_unknown_zone_says_so() {
+        let unknown = OffsetCache::of(TimeZone::unknown());
+        assert!(unknown.is_unknown());
+        let rule = OffsetCache::of(TimeZone::posix("EST5EDT,M3.2.0,M11.1.0").expect("a rule"));
+        assert_eq!((rule.iana_name(), rule.is_unknown()), (None, false));
+        assert!(!OffsetCache::new(Zone::NewYork).is_unknown());
     }
 }
