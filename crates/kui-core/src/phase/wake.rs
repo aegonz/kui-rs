@@ -163,6 +163,7 @@ impl Wakes {
         if self.slot_of.len() <= index {
             self.slot_of.resize(index + 1, NO_SLOT);
         }
+        debug_assert_eq!(self.slot_of[index], NO_SLOT, "{node:?} holds an entry");
         self.slot_of[index] = slot;
         self.nodes.push(node);
         self.at.push(NONE);
