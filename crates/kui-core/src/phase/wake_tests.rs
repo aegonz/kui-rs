@@ -1,4 +1,4 @@
-//! Paint wakes on the phases (MT-D4 §5.1): one wake per node, the
+//! Paint wakes on the phases: one wake per node, the
 //! earliest ask of its latest Paint, stored on the kept path and the
 //! climbed one; the earliest kept exact through raises, clears and
 //! unmounts; a recheck's asks dropped; pending entries out of view culled
@@ -190,6 +190,13 @@ impl W {
         }
     }
 
+    /// Place `port`'s child at `child_y`.
+    fn place_child(&mut self, port: NodeId, child_y: f32) {
+        let mut lease = self.phases.lease();
+        lease.body_mut::<Port>(port).expect("a port").child_y = child_y;
+        lease.dirty(port, LaneBits::from_bits(1 << PLACE));
+    }
+
     fn scroll(&mut self, port: NodeId, y: f32) {
         let mut lease = self.phases.lease();
         lease.body_mut::<Port>(port).expect("a port").y = y;
@@ -251,9 +258,9 @@ fn a_later_paint_replaces_or_clears_the_wake() {
     assert_eq!(w.paints(node), paints, "cleared: nothing at 10 s");
 }
 
-/// A Paint that restates a past wake asks for the next frame (MT-D4 D4):
-/// the fired value, kept, lowers the earliest again, so the node paints in
-/// every frame until it asks something else.
+/// A Paint that restates a past wake asks for the next frame: the fired
+/// value, kept, lowers the earliest again, so the node paints in every
+/// frame until it asks something else.
 #[test]
 fn a_restated_past_wake_paints_every_frame() {
     let mut w = W::new();
@@ -261,7 +268,7 @@ fn a_restated_past_wake_paints_every_frame() {
     w.frame(Duration::ZERO);
     for frame in 1..=4 {
         w.frame(frame * 8 * MS);
-        assert_eq!(w.paints(node), 1 + u32::try_from(frame).expect("small"));
+        assert_eq!(w.paints(node), 1 + frame);
         assert_eq!(w.next(), Some(5 * MS), "still due, frame {frame}");
     }
     assert_eq!(w.phases.every_frame_wakers(), [node]);
@@ -317,10 +324,10 @@ fn unmount_removes_the_wake_and_the_swapped_entry_keeps_its_time() {
     assert!(w.phases.tree.wakes.nodes.is_empty());
 }
 
-/// Each Paint stores once, through one lookup, on the kept path as on the
-/// climbed one; a node with no entry and no ask stores nothing.
+/// Each Paint of a `WAKES` node stores once, on the kept path as on the
+/// climbed one; a node with no entry stores nothing.
 #[test]
-fn stores_run_on_the_kept_path_with_one_lookup_each() {
+fn stores_run_on_the_kept_path_once_a_paint() {
     let mut w = W::new();
     let node = w.mount(Ask::NextFrame);
     let plain = {
@@ -343,7 +350,6 @@ fn stores_run_on_the_kept_path_with_one_lookup_each() {
     assert_eq!(w.paints(node), 11);
     assert_eq!(w.paints(plain), 1, "the plain node is not woken");
     assert_eq!(after.stores - stats.stores, 10, "one store a Paint");
-    assert_eq!(after.lookup_steps - stats.lookup_steps, 10);
     assert_eq!(after.fired - stats.fired, 10);
     assert_eq!(after.climbs, 1, "only the first turned it pending");
     assert_eq!(
@@ -411,6 +417,28 @@ fn a_wake_out_of_view_waits_and_paints_when_scrolled_back() {
     w.frame(Duration::from_secs(2));
     assert_eq!(w.paints(node), 3, "painted in the scrolling frame");
     assert_eq!(w.next(), None);
+}
+
+/// A pending wake moved out of view by its parent's Place is culled in
+/// that frame (no scroll); moved back after its time, it paints in that
+/// frame.
+#[test]
+fn a_wake_moved_out_of_view_waits_and_paints_when_moved_back() {
+    let mut w = W::new();
+    let port = w.port(20.0);
+    let node = w.mount_under(Some(port), Ask::At(Duration::from_secs(1)));
+    w.frame(Duration::ZERO);
+    assert_eq!(w.next(), Some(Duration::from_secs(1)));
+    w.place_child(port, 200.0);
+    w.frame(100 * MS);
+    assert_eq!(w.next(), None, "culled by the move");
+    w.frame(Duration::from_millis(1_500));
+    assert_eq!(w.paints(node), 1, "out of view past its time");
+    w.set_ask(node, Ask::Nothing, false);
+    w.place_child(port, 20.0);
+    w.frame(Duration::from_millis(1_600));
+    assert_eq!(w.paints(node), 2, "moved back past its time: painted");
+    assert_eq!(w.next(), None, "its Paint asked nothing");
 }
 
 /// No entry pending, a scroll tests no view: the cull sync runs only for

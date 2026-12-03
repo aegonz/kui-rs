@@ -74,6 +74,9 @@
 //!   the next frame and draws the same rect. Per frame each wake fires,
 //!   its Paint runs (the cutoff writes nothing) and stores the next: what
 //!   a Paint wake costs a frame, per node.
+//! - `core/paint_wake_sparse`: 128 such nodes, one asking for the next
+//!   frame and the rest pending an hour out: each frame's fire scans
+//!   every entry for the one due.
 //! - `core/paint_wake_scroll{,_pending}` and `core/paint_scroll`: a port
 //!   scrolled a point a frame over 64 tiles that declare Paint wakes with
 //!   none pending, with every one pending an hour out (each scroll tests
@@ -185,9 +188,10 @@ const PAINTS: [(&str, PaintKind); 3] = [
 ];
 
 /// The Paint wake workloads: name and what the window holds.
-const WAKES: [(&str, PaintWakeKind); 5] = [
+const WAKES: [(&str, PaintWakeKind); 6] = [
     ("core/paint_wake_frame", PaintWakeKind::Frame),
     ("core/paint_wake_128", PaintWakeKind::Many),
+    ("core/paint_wake_sparse", PaintWakeKind::Sparse),
     ("core/paint_wake_scroll", PaintWakeKind::Scroll),
     (
         "core/paint_wake_scroll_pending",
@@ -210,7 +214,7 @@ const PALETTE_EQUAL: &str = "core/palette_equal";
 const CARET_STOPS: &str = "core/caret_stops";
 
 /// The workloads, in report order.
-pub const NAMES: [&str; 38] = [
+pub const NAMES: [&str; 39] = [
     "core/cell_store",
     "core/cell_store_equal",
     ROWS[0].0,
@@ -243,6 +247,7 @@ pub const NAMES: [&str; 38] = [
     WAKES[2].0,
     WAKES[3].0,
     WAKES[4].0,
+    WAKES[5].0,
     CHAINS[0].0,
     CHAINS[1].0,
     CHAINS[2].0,

@@ -1,4 +1,4 @@
-//! Paint wakes in a window (MT-D4 §5.1): a node's Paint asks to paint
+//! Paint wakes in a window: a node's Paint asks to paint
 //! again at a frame time, and the window builds the first frame sampling
 //! at or after it, and none for it before; one asking every frame gets
 //! every refresh on the paced displays with one Paint and no layout; no
@@ -17,7 +17,8 @@ use kui_core::phase::{
 };
 use kui_core::slots::At;
 use kui_core::time::FrameInstant;
-use kui_frame::RefreshKind;
+use kui_frame::{ControlFlow, RefreshKind};
+use kui_host::app::window_loop::UiCore;
 use kui_host::event::WindowEvent;
 use kui_records::{RowKind, RowLocal};
 use kui_types::Size;
@@ -263,8 +264,64 @@ fn a_wake_across_a_refresh_change_fires_once_at_or_after_it() {
 
 /// Refreshes a paced window takes to settle: its pacer skips a refresh
 /// or two as it learns the display, for any every-frame source (an ease's
-/// too, measured identical).
+/// too: `a_paced_window_settles_alike_for_a_wake_and_an_ease`).
 const PACER_SETTLES: u32 = 64;
+
+/// A window of `env` with one node eased on channel 0 over 20 s from now:
+/// a frame every refresh, the frame path wakes did not change.
+fn eased(env: Env) -> Harness {
+    let mut node = None;
+    let mut harness = Harness::with_root(env, Config::default(), |cx| {
+        let root = cx.root();
+        let spec = MountSpec {
+            rows: 1,
+            ..waking()
+        };
+        node = Some(cx.mount(Some(root), At::End, spec, Eased).expect("mounts"));
+        Root
+    });
+    let (node, t0) = (node.expect("the eased node"), harness.now());
+    harness.edit(|lease| {
+        let track = Track::new(0.0, 1.0, t0, 20 * S, Curve::Linear);
+        assert!(lease.register_track(node, 0, Activity::Essential, track));
+    });
+    harness
+}
+
+/// The refreshes of `refreshes` without one build and one present, as
+/// (refresh, builds, presents).
+fn misses(harness: &mut Harness, refreshes: u32) -> Vec<(u32, u64, u64)> {
+    (0..refreshes)
+        .filter_map(|refresh| {
+            let step = harness.step();
+            (step.frames != 1 || step.builds != 1).then_some((refresh, step.builds, step.frames))
+        })
+        .collect()
+}
+
+/// The paced displays' pacer skips the same refreshes as it settles for a
+/// node asking every frame as for an every-frame ease, all of them within
+/// [`PACER_SETTLES`]: the warm-up hides nothing of the wakes'.
+#[test]
+fn a_paced_window_settles_alike_for_a_wake_and_an_ease() {
+    for (name, period, kind, depth, refreshes) in [
+        ("120 Hz adaptive", HZ_120, RefreshKind::Adaptive, 2, 240),
+        ("165.08 Hz fixed", HZ_165, RefreshKind::Fixed, 1, 330),
+        ("75 Hz fixed", HZ_75, RefreshKind::Fixed, 1, 150),
+    ] {
+        let env = Env::PANEL.with_period(period).paced(kind, GPU, depth);
+        let (mut harness, nodes) = wakers(env, &[Ask::Nothing]);
+        set_ask(&mut harness, nodes[0], Ask::NextFrame, true);
+        let wake = misses(&mut harness, refreshes);
+        let ease = misses(&mut eased(env), refreshes);
+        println!("{name}: skipped settling {wake:?}");
+        assert_eq!(wake, ease, "{name}: the ease's skips");
+        assert!(
+            wake.iter().all(|&(refresh, ..)| refresh < PACER_SETTLES),
+            "{name}: a skip after the pacer settled: {wake:?}"
+        );
+    }
+}
 
 /// A change a motion test makes to a window.
 type Change = fn(&mut Harness);
@@ -403,21 +460,7 @@ fn cover_for_10_s(harness: &mut Harness) -> (u32, u64) {
 /// exposure builds one frame, in which both fire once.
 #[test]
 fn a_covered_window_builds_nothing_for_wakes_and_fires_them_on_exposure() {
-    let mut node = None;
-    let mut eased = Harness::with_root(Env::PANEL, Config::default(), |cx| {
-        let root = cx.root();
-        let spec = MountSpec {
-            rows: 1,
-            ..waking()
-        };
-        node = Some(cx.mount(Some(root), At::End, spec, Eased).expect("mounts"));
-        Root
-    });
-    let (node, t0) = (node.expect("the eased node"), eased.now());
-    eased.edit(|lease| {
-        let track = Track::new(0.0, 1.0, t0, 20 * S, Curve::Linear);
-        assert!(lease.register_track(node, 0, Activity::Essential, track));
-    });
+    let mut eased = eased(Env::PANEL);
     assert_eq!(eased.steps(4).frames, 4, "the control presents every frame");
     let control = cover_for_10_s(&mut eased);
     assert_eq!(control.1, 0, "the control builds nothing covered");
@@ -430,6 +473,15 @@ fn a_covered_window_builds_nothing_for_wakes_and_fires_them_on_exposure() {
     let (wakes, builds) = cover_for_10_s(&mut harness);
     assert_eq!(builds, 0, "built while covered");
     assert_eq!(wakes, control.0, "woke more than the every-frame ease");
+    // The window itself asks for nothing while covered, a wake due or not
+    // (the scheduler parks a covered window too).
+    assert!(harness.core().phases().next_paint_wake().is_some(), "due");
+    let now = harness.now();
+    assert_eq!(
+        UiCore::<()>::next_wake(harness.core_mut(), now),
+        ControlFlow::Break,
+        "a covered window's wake"
+    );
     set_ask(&mut harness, every, Ask::Nothing, false);
     harness.send(WindowEvent::Occluded { occluded: false });
     let shown = harness.steps(16);

@@ -1664,6 +1664,10 @@ pub enum PaintWakeKind {
     Frame,
     /// `core/paint_wake_128`: 128 such nodes, painted in one frame.
     Many,
+    /// `core/paint_wake_sparse`: 128 `WAKES` nodes, one asking for the
+    /// next frame and the rest pending an hour out: each frame's fire
+    /// scans every entry for the one due.
+    Sparse,
     /// `core/paint_wake_scroll`: a port scrolled a point a frame over 64
     /// `WAKES` children, none with a wake pending.
     Scroll,
@@ -1685,6 +1689,8 @@ const WAKE_PERIOD_NS: u64 = 8_333_333;
 /// A tile of a [`PaintWakeLoad`]: a fixed rect, and its ask.
 struct WakeTile {
     kind: PaintWakeKind,
+    /// A [`PaintWakeKind::Sparse`] tile that asks for every frame.
+    every: bool,
 }
 
 impl Body for WakeTile {
@@ -1695,7 +1701,8 @@ impl Body for WakeTile {
     fn paint(&mut self, _rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
         match self.kind {
             PaintWakeKind::Frame | PaintWakeKind::Many => cx.repaint_next_frame(),
-            PaintWakeKind::ScrollPending => {
+            PaintWakeKind::Sparse if self.every => cx.repaint_next_frame(),
+            PaintWakeKind::Sparse | PaintWakeKind::ScrollPending => {
                 cx.repaint_at(cx.sample_time() + std::time::Duration::from_hours(1));
             }
             PaintWakeKind::Scroll | PaintWakeKind::ScrollPlain => {}
@@ -1780,7 +1787,7 @@ impl PaintWakeLoad {
         };
         let (parent, tiles, port) = match kind {
             PaintWakeKind::Frame => (root, 1, None),
-            PaintWakeKind::Many => (root, WAKE_NODES, None),
+            PaintWakeKind::Many | PaintWakeKind::Sparse => (root, WAKE_NODES, None),
             PaintWakeKind::Scroll | PaintWakeKind::ScrollPending | PaintWakeKind::ScrollPlain => {
                 let spec = MountSpec {
                     rows: 1,
@@ -1797,9 +1804,10 @@ impl PaintWakeLoad {
                 (port, WAKE_SCROLLED, Some(port))
             }
         };
-        for _ in 0..tiles {
+        for index in 0..tiles {
+            let every = index == 0;
             lease
-                .mount(Some(parent), At::End, tile, WakeTile { kind })
+                .mount(Some(parent), At::End, tile, WakeTile { kind, every })
                 .expect("the tiles fit the window");
         }
         let start = Instant::now();
@@ -2636,17 +2644,18 @@ mod tests {
         assert_eq!(full.frame(0), u64::from(segments) + 1);
     }
 
-    /// The wake rows' counts per frame, warm: every asking node's wake
-    /// fires and its Paint alone runs, on one lookup per store; a scroll
-    /// with nothing pending tests no view, and with all 64 pending tests
-    /// each once. No row's frame writes a segment (the cutoff); a scroll's
-    /// shows its row.
+    /// The wake rows' counts per frame, warm: every due node's wake fires
+    /// and its Paint alone runs, one store each; a scroll with nothing
+    /// pending tests no view, and with all 64 pending tests each once. No
+    /// row's frame writes a segment (the cutoff); a scroll's shows its
+    /// row.
     #[test]
     fn paint_wake_loads_count_what_they_claim() {
         let frames = 60;
         for (kind, nodes, climbs, shown) in [
             (PaintWakeKind::Frame, 1, 0, 0),
             (PaintWakeKind::Many, WAKE_NODES as u64, 0, 0),
+            (PaintWakeKind::Sparse, 1, 0, 0),
             (PaintWakeKind::Scroll, 0, 0, 1),
             (PaintWakeKind::ScrollPending, 0, WAKE_SCROLLED as u64, 1),
             (PaintWakeKind::ScrollPlain, 0, 0, 1),
@@ -2664,11 +2673,6 @@ mod tests {
             assert_eq!(visits.lane(MEASURE) + visits.lane(PLACE), 0, "{kind:?}");
             assert_eq!(after.fired - before.fired, nodes * frames, "{kind:?}");
             assert_eq!(stores, nodes * frames, "{kind:?}: one store a Paint");
-            assert_eq!(
-                after.lookup_steps - before.lookup_steps,
-                stores,
-                "{kind:?}: one lookup step a store"
-            );
             assert_eq!(
                 after.climbs - before.climbs,
                 climbs * frames,

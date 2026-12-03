@@ -4,8 +4,8 @@
 //!
 //! One wake per node: each Paint restates it (the earliest ask of the
 //! node's latest Paint; a Paint that asks nothing clears it). A mounted
-//! `WAKES` node holds an entry, reserved at mount; `slot_of` (a `Tree`
-//! field, per node index) finds it in one load. At the Place→Paint
+//! `WAKES` node holds an entry, reserved at mount; its painter entry,
+//! read for the Paint anyway, holds the slot. At the Place→Paint
 //! boundary of a sampled frame, when the earliest pending wake is due, one
 //! scan marks every due entry's Paint ([`Wakes::fire`]); the values stay
 //! (restate, not clear) and each marked Paint stores its next one. An
@@ -13,62 +13,31 @@
 //! while it is pending; a node scrolled back paints in that frame when its
 //! wake is due.
 //!
-//! Times are nanoseconds from the window's base instant, signed (a test
-//! clock may sample before it); [`NONE`] is no wake. All on the window's
-//! UI thread: no lock and no atomic.
+//! Times are nanoseconds from the window's base instant
+//! ([`crate::time::PaintTime`]), signed (a test clock may sample before
+//! it); [`NONE`] is no wake. All on the window's UI thread: no lock and no
+//! atomic.
 //!
 //! [`NodeFlags::WAKES`]: crate::node::NodeFlags::WAKES
-
-use std::time::{Duration, Instant};
 
 use crate::layout::Size;
 use crate::node::NodeId;
 
 /// No wake.
-pub(crate) const NONE: i64 = i64::MAX;
+pub(crate) const NONE: i64 = crate::time::NO_WAKE;
 
-/// A node index with no wake entry (`Tree::slot_of`).
-pub(crate) const NO_SLOT: u16 = u16::MAX;
+/// A node with no wake entry (its painter entry's slot).
+pub(crate) const NO_SLOT: u16 = crate::paint::NO_WAKE_SLOT;
 
-/// What Paint reads of the frame's time: the window's base instant and
-/// the frame's sample in nanoseconds from it (0, the base, in a frame
-/// with no sample time).
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct PaintTime {
-    pub(crate) base: Instant,
-    pub(crate) sample_ns: i64,
-}
-
-impl PaintTime {
-    /// `at` in nanoseconds from the base, signed, short of [`NONE`].
-    pub(crate) fn ns(&self, at: Instant) -> i64 {
-        match at.checked_duration_since(self.base) {
-            Some(after) => i64::try_from(after.as_nanos()).map_or(NONE - 1, |ns| ns.min(NONE - 1)),
-            None => {
-                i64::try_from(self.base.duration_since(at).as_nanos()).map_or(i64::MIN, |ns| -ns)
-            }
-        }
-    }
-
-    /// The instant `ns` nanoseconds from the base.
-    pub(crate) fn at(&self, ns: i64) -> Instant {
-        if ns >= 0 {
-            self.base + Duration::from_nanos(ns.unsigned_abs())
-        } else {
-            self.base
-                .checked_sub(Duration::from_nanos(ns.unsigned_abs()))
-                .unwrap_or(self.base)
-        }
-    }
-}
+/// Entries reserved at a window's creation: its first `WAKES` mounts
+/// allocate nothing (a mount past them grows the lists).
+const RESERVED: usize = 256;
 
 /// The wake table's counts so far (tests and the timing tool read them).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct WakeStats {
-    /// Stores: Paints of a `WAKES` node, and asks of any node.
+    /// Stores: Paints of a `WAKES` node.
     pub stores: u64,
-    /// Steps taken to find a store's entry: one per store.
-    pub lookup_steps: u64,
     /// View tests (`node_in_view` climbs): one when a wake turns pending,
     /// one per pending entry when the view or a scroll moves.
     pub climbs: u64,
@@ -82,8 +51,8 @@ pub struct WakeStats {
     pub dropped: u64,
 }
 
-/// The window's wake entries, their earliest pending time and the frame's
-/// time (boxed in `Tree`; `slot_of` sits in `Tree` itself).
+/// The window's wake entries and their earliest pending time (boxed in
+/// `Tree`).
 #[derive(Debug)]
 pub(crate) struct Wakes {
     /// Each entry's node.
@@ -104,8 +73,6 @@ pub(crate) struct Wakes {
     /// The scroll epoch (`Tree::offset_epoch`) the cull bits were last
     /// tested at.
     pub(crate) seen_epoch: u64,
-    /// The frame's time, as Paint reads it.
-    pub(crate) time: PaintTime,
     /// The last sampled frame's sample: what a wake due by the next frame
     /// is due at.
     pub(crate) last_sample_ns: i64,
@@ -115,16 +82,15 @@ pub(crate) struct Wakes {
 }
 
 impl Wakes {
-    pub(crate) fn new(base: Instant) -> Self {
+    pub(crate) fn new() -> Self {
         Self {
-            nodes: Vec::new(),
-            at: Vec::new(),
-            culled: Vec::new(),
+            nodes: Vec::with_capacity(RESERVED),
+            at: Vec::with_capacity(RESERVED),
+            culled: Vec::with_capacity(RESERVED),
             earliest: NONE,
             stale: false,
             pending: 0,
             seen_epoch: 0,
-            time: PaintTime { base, sample_ns: 0 },
             last_sample_ns: 0,
             viewport: Size::new(0.0, 0.0),
             stats: WakeStats::default(),
@@ -132,10 +98,10 @@ impl Wakes {
     }
 
     /// Whether the boundary owes a scan: a wake is due at this frame's
-    /// sample, or the earliest is owed.
+    /// sample, `sample`, or the earliest is owed.
     #[inline]
-    pub(crate) const fn due(&self) -> bool {
-        self.earliest <= self.time.sample_ns || self.stale
+    pub(crate) const fn due(&self, sample: i64) -> bool {
+        self.earliest <= sample || self.stale
     }
 
     /// The earliest pending wake in view, recomputed (a scan) when owed.
@@ -247,11 +213,10 @@ impl Wakes {
         turn
     }
 
-    /// Mark the due entries at this frame's sample with `mark`, and set the
-    /// earliest to that of the rest. The values stay: each marked Paint
-    /// stores its next.
-    pub(crate) fn fire(&mut self, mut mark: impl FnMut(NodeId)) {
-        let sample = self.time.sample_ns;
+    /// Mark the due entries at this frame's sample, `sample`, with `mark`,
+    /// and set the earliest to that of the rest. The values stay: each
+    /// marked Paint stores its next.
+    pub(crate) fn fire(&mut self, sample: i64, mut mark: impl FnMut(NodeId)) {
         let mut rest = NONE;
         for ((&at, &culled), &node) in self.at.iter().zip(&self.culled).zip(&self.nodes) {
             if at == NONE || culled {
@@ -271,16 +236,16 @@ impl Wakes {
 
     /// Test every pending entry's view again (`visit(node, false)`: in
     /// view); with `due`, mark (`visit(node, true)`) each one that comes
-    /// back into view with its wake due at this frame's sample. Returns
-    /// whether one was marked.
+    /// back into view with its wake due at this frame's sample, `sample`.
+    /// Returns whether one was marked.
     pub(crate) fn recull(
         &mut self,
         epoch: u64,
         due: bool,
+        sample: i64,
         mut visit: impl FnMut(NodeId, bool) -> bool,
     ) -> bool {
         self.seen_epoch = epoch;
-        let sample = self.time.sample_ns;
         let mut marked = false;
         for ((&at, culled), &node) in self.at.iter().zip(&mut self.culled).zip(&self.nodes) {
             if at == NONE {
@@ -328,7 +293,7 @@ mod tests {
 
     #[test]
     fn stores_keep_the_earliest_exact() {
-        let mut wakes = Wakes::new(Instant::now());
+        let mut wakes = Wakes::new();
         let a = wakes.add(node(1));
         let b = wakes.add(node(2));
         assert_eq!(wakes.store(a, 50, || true), 1);
@@ -349,15 +314,14 @@ mod tests {
 
     #[test]
     fn fire_marks_the_due_and_keeps_the_rest() {
-        let mut wakes = Wakes::new(Instant::now());
+        let mut wakes = Wakes::new();
         for k in 0..3 {
             let slot = wakes.add(node(k + 1));
             wakes.store(slot, i64::from(k) * 10, || true);
         }
-        wakes.time.sample_ns = 10;
-        assert!(wakes.due());
+        assert!(wakes.due(10));
         let mut marked = Vec::new();
-        wakes.fire(|node| marked.push(node));
+        wakes.fire(10, |node| marked.push(node));
         assert_eq!(marked, [node(1), node(2)]);
         assert_eq!(wakes.earliest, 20);
         assert_eq!(wakes.at, [0, 10, 20], "fire restates, never clears");
@@ -365,21 +329,11 @@ mod tests {
 
     #[test]
     fn remove_moves_the_last_entry_in() {
-        let mut wakes = Wakes::new(Instant::now());
+        let mut wakes = Wakes::new();
         let a = wakes.add(node(1));
         let _ = wakes.add(node(2));
         wakes.store(a, 5, || true);
         assert_eq!(wakes.remove(a), (Some(node(2)), true));
         assert_eq!((wakes.pending, wakes.earliest()), (0, NONE));
-    }
-
-    #[test]
-    fn time_is_signed_about_the_base() {
-        let base = Instant::now() + Duration::from_secs(10);
-        let time = PaintTime { base, sample_ns: 0 };
-        let before = base - Duration::from_millis(3);
-        assert_eq!(time.ns(before), -3_000_000);
-        assert_eq!(time.at(-3_000_000), before);
-        assert_eq!(time.ns(base + Duration::from_nanos(7)), 7);
     }
 }

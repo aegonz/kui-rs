@@ -8,7 +8,10 @@
 //! sees it counted, so a zero is a reading, not a counter that never moves.
 //! The mount churn floor has its own control, a body whose box allocates.
 
-use kui_core::ab::{CellStore, CellStoreEqual, LayoutLoad, LayoutStep, PaintKind, PaintLoad};
+use kui_core::ab::{
+    CellStore, CellStoreEqual, LayoutLoad, LayoutStep, PaintKind, PaintLoad, PaintWakeKind,
+    PaintWakeLoad,
+};
 use kui_core::cells::{Changes, Latest, Rows, Shared, writer_waits};
 use kui_core::inbox::{Budget, Inbox, Never, Tail, TryPushError};
 use kui_core::latest_map::LatestMap;
@@ -183,6 +186,68 @@ fn the_paint_frames_allocate_nothing() {
         });
         assert_eq!(measured, 0, "{kind:?}");
     }
+}
+
+/// Warm Paint wake frames (`core/paint_wake_*`, `core/paint_scroll`): a
+/// wake fired, its Paint run and its next stored, one or 128 at a time,
+/// one due among 128 pending, and a scroll's view tests, allocate
+/// nothing.
+#[test]
+fn the_paint_wake_frames_allocate_nothing() {
+    for kind in [
+        PaintWakeKind::Frame,
+        PaintWakeKind::Many,
+        PaintWakeKind::Sparse,
+        PaintWakeKind::Scroll,
+        PaintWakeKind::ScrollPending,
+        PaintWakeKind::ScrollPlain,
+    ] {
+        let mut load = PaintWakeLoad::new(kind);
+        for k in 0..16 {
+            load.frame(k);
+        }
+        let measured = allocations(|| {
+            for k in 16..200 {
+                load.frame(k);
+            }
+        });
+        assert_eq!(measured, 0, "{kind:?}");
+    }
+}
+
+/// The allocations of mounting 100 segment roots with `flags` under a
+/// fresh window's root after its first frame, and of their frame.
+fn hundred_roots(flags: NodeFlags) -> u64 {
+    let mut phases = Phases::new(Config::default(), || {}, ());
+    phases.set_viewport(800, 600, 1.0);
+    let mut delta = FrameDelta::new();
+    phases.frame(false, &mut delta);
+    delta.reset();
+    let spec = MountSpec {
+        flags,
+        ..MountSpec::new(NodeKind::new(1)).segment(SegmentSpec {
+            overlay: false,
+            root: true,
+        })
+    };
+    allocations(|| {
+        {
+            let mut lease = phases.lease();
+            let root = lease.root();
+            for _ in 0..100 {
+                lease.mount(Some(root), At::End, spec, ()).expect("a mount");
+            }
+        }
+        phases.frame(false, &mut delta);
+    })
+}
+
+/// A window's first 100 `WAKES` mounts allocate what 100 plain segment
+/// roots do: the wake table is reserved with the window.
+#[test]
+fn wakes_mounts_allocate_as_plain_roots_do() {
+    let plain = hundred_roots(NodeFlags::NONE);
+    assert_eq!(hundred_roots(NodeFlags::WAKES), plain);
 }
 
 /// Segment roots mounted and unmounted between two frames, many more

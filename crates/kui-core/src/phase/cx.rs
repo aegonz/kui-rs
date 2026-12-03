@@ -20,7 +20,6 @@ use super::measure::{self, Charge, Entry, Nest};
 use super::memo::{Env, Memo, Memos};
 use super::state::{Lens, LensAt, State, States};
 use super::text::{self, TextSize, WindowText};
-use super::wake::PaintTime;
 use super::{Body, MEASURE, PAINT, PROPS, StateId, Tree};
 use crate::anim::{AnimState, AnimTable, MotionMode};
 use crate::band::{BandPlay, BandStats};
@@ -1588,11 +1587,6 @@ pub struct PaintCx<'a> {
     /// The window's text engine, glyph slot cache and format scratch, bundled
     /// behind one pointer so non-text Paints pay nothing for it.
     pub(crate) text: Option<&'a mut WindowText>,
-    /// The frame's time: the window's base and this frame's sample.
-    pub(crate) time: &'a PaintTime,
-    /// This Paint's earliest wake ask, nanoseconds from the base, or none
-    /// (`i64::MAX`): stored after the call.
-    pub(crate) ask: i64,
 }
 
 impl PaintCx<'_> {
@@ -1603,7 +1597,7 @@ impl PaintCx<'_> {
     /// the window's base, so time stands still there and no wake fires.
     #[must_use]
     pub fn sample_time(&self) -> FrameInstant {
-        FrameInstant::from_input(self.time.at(self.time.sample_ns))
+        FrameInstant::from_input(self.scratch.time.sample)
     }
 
     /// Paint this node again in the first frame that samples at or after
@@ -1618,18 +1612,46 @@ impl PaintCx<'_> {
     /// view asks for no frame for it.
     #[inline]
     pub fn repaint_at(&mut self, at: FrameInstant) {
-        if !self.recheck {
-            self.ask = self.ask.min(self.time.ns(at.instant()));
-        }
+        let ns = self.scratch.time.ns(at.instant());
+        self.ask(ns);
     }
 
     /// Paint this node again next frame: [`Self::repaint_at`] this frame's
     /// sample time.
     #[inline]
     pub fn repaint_next_frame(&mut self) {
-        if !self.recheck {
-            self.ask = self.ask.min(self.time.sample_ns);
+        let ns = self.scratch.time.sample_ns;
+        self.ask(ns);
+    }
+
+    /// Keep the earliest ask, `ns` from the base, for this node's store
+    /// after its Paint: only a `WAKES` node's (its painter entry holds a
+    /// slot), and none from a recheck. One table read per ask; a Paint
+    /// that asks nothing pays nothing.
+    fn ask(&mut self, ns: i64) {
+        if self.recheck {
+            return;
         }
+        let wakes = self
+            .table
+            .node(self.node)
+            .is_some_and(|node| node.flags().contains(NodeFlags::WAKES));
+        if wakes {
+            self.scratch.ask = self.scratch.ask.min(ns);
+        } else {
+            self.drop_ask();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn drop_ask(&mut self) {
+        debug_assert!(
+            false,
+            "{:?} asked for a Paint wake but was mounted without NodeFlags::WAKES",
+            self.node
+        );
+        self.scratch.dropped_asks += 1;
     }
 
     /// The node's committed size, in points: its local box is from the

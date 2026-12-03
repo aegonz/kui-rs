@@ -169,7 +169,7 @@ use crate::node::{
 };
 use crate::paint::{PaintStats, Painter, StoredSegment};
 use crate::slots::At;
-use crate::time::FrameInstant;
+use crate::time::{FrameInstant, PaintTime};
 use crate::visits::Visits;
 use cx::{Log, Queue};
 use edges::{Edges, Fwd, LANES, OVERLAY_PAINT, OVERLAY_PROPS, Reader};
@@ -691,6 +691,8 @@ impl Built {
 /// - bit 7: `anim.needs_frame_pass()` (`ANIM_NEEDS_FRAME`)
 /// - bit 8: some Paint wake is pending (`WAKES_PENDING`): the view tests
 ///   the culling of its entries ([`wake`])
+/// - bit 9: some node holds a Paint wake entry (`WAKES_ANY`): the frame
+///   keeps the sample in nanoseconds and the boundary looks at the table
 const ANIM_HAS_ANY: u16 = 1 << 0;
 const ANIM_HAS_AMBIENT: u16 = 1 << 1;
 const ANIM_SAMPLED_BIT: u16 = 1 << 2;
@@ -700,6 +702,7 @@ const ANIM_HAS_BAND: u16 = 1 << 5;
 const ANIM_OCCLUDED: u16 = 1 << 6;
 const ANIM_NEEDS_FRAME: u16 = 1 << 7;
 const WAKES_PENDING: u16 = 1 << 8;
+const WAKES_ANY: u16 = 1 << 9;
 
 /// The node table, each node's body, rect and layout state (its Build
 /// stamp in it), the work lists, and the painter.
@@ -736,10 +739,8 @@ pub(crate) struct Tree {
     /// flag, `MotionMode` and pending Paint wakes, so non-animating frames
     /// and dispatches never dereference `Box<AnimTable>`.
     anim_state: u16,
-    /// Each node's Paint wake entry, or [`wake::NO_SLOT`]: one load finds
-    /// it at a Paint. Grows with `rects`, in Build.
-    slot_of: Vec<u16>,
-    /// The Paint wake table and the frame's time Paint reads ([`wake`]).
+    /// The Paint wake table ([`wake`]); each entry's slot is in its node's
+    /// painter entry, and the frame's time in the painter's scratch.
     wakes: Box<wake::Wakes>,
     work: Work,
     /// Per-window closed-form animation, looping, and overlay-band state
@@ -944,7 +945,6 @@ impl Tree {
             self.entries.resize(index + 1, Entry::NONE);
             self.dry.resize(index + 1, Dry::default());
             self.work.dry_used.resize(index + 1, false);
-            self.slot_of.resize(index + 1, wake::NO_SLOT);
         }
         self.bodies[index] = Some(body);
         self.rects[index] = [0.0; 4];
@@ -976,8 +976,16 @@ impl Tree {
                 flags.is_some_and(|flags| flags.contains(NodeFlags::PAINTS)),
                 "{node:?} declared WAKES without a segment: it never paints"
             );
+            if !self.wakes_any() {
+                // The first entry: the frame's sample in nanoseconds,
+                // kept from now on.
+                let time = &mut self.paint.scratch.time;
+                time.sample_ns = time.ns(time.sample);
+            }
             // Reserved here, so an ask never allocates.
-            self.slot_of[index] = self.wakes.add(node);
+            let slot = self.wakes.add(node);
+            self.paint.set_wake_slot(node, slot);
+            self.anim_state = wake_bits(self.anim_state, &self.wakes);
         }
         let depth = self.table.node(node).map_or(0, NodeRef::depth);
         self.deepest = self.deepest.max(depth);
@@ -1131,10 +1139,19 @@ impl Tree {
     ) -> Result<u32, NodeError> {
         gone.clear();
         let parent = self.table.node(node).and_then(NodeRef::parent);
-        let Self { table, paint, .. } = self;
+        let Self {
+            table,
+            paint,
+            wakes,
+            anim_state,
+            ..
+        } = self;
         let count = table.unmount(node, |node| {
             gone.push(node.id);
-            paint.unmount(&node);
+            let slot = paint.unmount(&node);
+            if slot != wake::NO_SLOT {
+                unmount_wake(paint, wakes, anim_state, slot);
+            }
             removed(node);
         })?;
         for &node in gone.iter() {
@@ -1142,9 +1159,6 @@ impl Tree {
             self.bodies[node.index() as usize] = None;
             self.child_offsets[node.index() as usize] = [0.0; 2];
             self.hits.gone(node);
-            if self.slot_of[node.index() as usize] != wake::NO_SLOT {
-                self.unmount_wake(node);
-            }
         }
         if let Some(text) = text {
             text.on_unmount(gone);
@@ -1249,70 +1263,45 @@ impl Tree {
         self.anim_state & WAKES_PENDING != 0
     }
 
-    /// Count `turn` (a store's or a removal's change) into the pending
-    /// bit.
-    fn turn_wakes(&mut self, turn: i8) {
-        if turn != 0 {
-            if self.wakes.pending == 0 {
-                self.anim_state &= !WAKES_PENDING;
-            } else {
-                self.anim_state |= WAKES_PENDING;
-            }
-        }
+    /// Some node holds a Paint wake entry.
+    #[inline]
+    const fn wakes_any(&self) -> bool {
+        self.anim_state & WAKES_ANY != 0
     }
 
-    /// Store `node`'s Paint wake `ask` (its Paint's earliest, or
-    /// [`wake::NONE`]): called after a Paint of a node with an entry
-    /// (`slot`) or with an ask. Out of line, behind one test at both Paint
-    /// sites. A wake turning pending tests the node's view once (its rect
-    /// is final in Paint).
+    /// Store the Paint wake that `node`'s Paint just asked (the earliest,
+    /// held in the painter's scratch, or [`wake::NONE`]) into its entry,
+    /// `slot`, and take the scratch's ask back to none. Called after each
+    /// Paint of a `WAKES` node, out of line. A wake turning pending tests
+    /// the node's view once (its rect is final in Paint).
     #[inline(never)]
-    fn store_wake(&mut self, node: NodeId, slot: u16, ask: i64) {
+    fn store_wake(&mut self, node: NodeId, slot: u16) {
         let Self {
             table,
             rects,
             child_offsets,
             offset_epoch,
+            paint,
             wakes,
+            anim_state,
             ..
         } = self;
+        let ask = std::mem::replace(&mut paint.scratch.ask, wake::NONE);
         wakes.stats.stores += 1;
-        wakes.stats.lookup_steps += 1;
-        if slot == wake::NO_SLOT {
-            debug_assert!(
-                false,
-                "{node:?} asked for a Paint wake but was mounted without NodeFlags::WAKES"
-            );
-            wakes.stats.dropped += 1;
-            return;
-        }
         debug_assert_eq!(wakes.nodes[usize::from(slot)], node);
         let viewport = wakes.viewport;
         let turn = wakes.store(slot, ask, || {
             Phases::node_in_view(table, rects, child_offsets, viewport, node)
         });
-        // The first pending entry was tested at this scroll: the next
-        // frame's sync owes it nothing (while one is pending, every sync
-        // keeps the epoch).
-        if turn > 0 && wakes.pending == 1 {
-            wakes.seen_epoch = *offset_epoch;
+        if turn != 0 {
+            // The first pending entry was tested at this scroll: the next
+            // frame's sync owes it nothing (while one is pending, every
+            // sync keeps the epoch).
+            if turn > 0 && wakes.pending == 1 {
+                wakes.seen_epoch = *offset_epoch;
+            }
+            *anim_state = wake_bits(*anim_state, wakes);
         }
-        self.turn_wakes(turn);
-    }
-
-    /// `node`, unmounted, leaves its wake entry; the entry moved into its
-    /// place keeps its wake.
-    #[cold]
-    #[inline(never)]
-    fn unmount_wake(&mut self, node: NodeId) {
-        let index = node.index() as usize;
-        let slot = self.slot_of[index];
-        self.slot_of[index] = wake::NO_SLOT;
-        let (moved, pending) = self.wakes.remove(slot);
-        if let Some(moved) = moved {
-            self.slot_of[moved.index() as usize] = slot;
-        }
-        self.turn_wakes(if pending { -1 } else { 0 });
     }
 
     /// Cold slow path: drop animation, looping, and overlay-band emitter
@@ -1664,10 +1653,7 @@ impl Phases {
             restructures: 0,
             cursor_rebound: false,
             anim_state: 0,
-            slot_of: Vec::with_capacity(config.nodes),
-            // The base the wakes count from: any instant serves (they are
-            // signed), read once per window.
-            wakes: Box::new(wake::Wakes::new(Instant::now())),
+            wakes: Box::new(wake::Wakes::new()),
             work: Work {
                 dry_used: Vec::with_capacity(config.nodes),
                 ..Work::default()
@@ -2267,19 +2253,25 @@ impl Phases {
     /// ([`PaintCx::repaint_at`]): the first frame sampling at or after it
     /// paints that node again. A host folds it into its next wake with
     /// [`Self::next_anim_deadline`]: at or before the next frame's sample,
-    /// every frame. `None` with no wake pending in view. One load, unless
-    /// a store since the last frame left the earliest owed.
+    /// every frame. `None` with no wake pending in view: with none pending
+    /// at all, one bit. One load, unless a store since the last frame left
+    /// the earliest owed.
     #[inline]
     pub fn next_paint_wake(&self) -> Option<Instant> {
-        let wakes = &self.tree.wakes;
-        let earliest = wakes.earliest();
-        (earliest != wake::NONE).then(|| wakes.time.at(earliest))
+        if !self.tree.wakes_pending() {
+            return None;
+        }
+        let earliest = self.tree.wakes.earliest();
+        (earliest != wake::NONE).then(|| self.tree.paint.scratch.time.at(earliest))
     }
 
     /// The Paint wake table's counts so far.
     #[must_use]
     pub fn wake_stats(&self) -> WakeStats {
-        self.tree.wakes.stats
+        WakeStats {
+            dropped: self.tree.paint.scratch.dropped_asks,
+            ..self.tree.wakes.stats
+        }
     }
 
     /// The nodes in view whose Paint wake was due at the last sampled
@@ -2295,11 +2287,12 @@ impl Phases {
     /// Paint and its wake, a time-reading node must not be: its records
     /// must not change at any sample before the wake it asked for.
     pub fn recheck_paint_at(&mut self, sample: FrameInstant) -> Vec<NodeId> {
-        let time = &mut self.tree.wakes.time;
-        let kept = time.sample_ns;
-        time.sample_ns = time.ns(sample.instant());
+        let time = &mut self.tree.paint.scratch.time;
+        let kept = *time;
+        time.sample = sample.instant();
+        time.sample_ns = time.ns(time.sample);
         let differ = self.recheck_paint();
-        self.tree.wakes.time.sample_ns = kept;
+        self.tree.paint.scratch.time = kept;
         differ
     }
 
@@ -2533,6 +2526,10 @@ impl Phases {
         // The last frame's hit upkeep, if its present never came: its lists
         // clear next.
         self.keep_hits();
+        if !self.tree.is_sampled_frame() {
+            // No sample time: Paint reads the base, and no wake fires.
+            self.tree.paint.scratch.time = PaintTime::new(self.tree.paint.scratch.time.base);
+        }
         self.begin(full);
         self.lay_out(full, delta);
         if self.tree.has_ambient()
@@ -2542,7 +2539,7 @@ impl Phases {
         {
             self.sync_loop_visibility();
         }
-        // Pending Paint wakes' culling, on the same triggers (MT-D4 §2.2).
+        // Pending Paint wakes' culling, on the same triggers.
         if self.tree.wakes_pending()
             && (!self.layout.moved.is_empty()
                 || !self.layout.resized.is_empty()
@@ -2551,7 +2548,10 @@ impl Phases {
             self.recull_wakes(false);
         }
         // A sampled frame takes every Paint wake due by its sample.
-        if self.tree.is_sampled_frame() && self.tree.wakes.due() {
+        if self.tree.wakes_any()
+            && self.tree.is_sampled_frame()
+            && self.tree.wakes.due(self.tree.paint.scratch.time.sample_ns)
+        {
             self.fire_wakes();
         }
         // The Place→Paint boundary: every placement is made, so `moved()`
@@ -2580,7 +2580,9 @@ impl Phases {
             self.boundary(PAINT);
         }
         // Every Paint has stored its wake: the earliest is exact again.
-        self.tree.wakes.settle();
+        if self.tree.wakes_any() {
+            self.tree.wakes.settle();
+        }
         let Tree {
             table,
             rects,
@@ -2640,25 +2642,37 @@ impl Phases {
             .table
             .set_current_sample_time(Some(sample_time));
         self.tree.set_sampled_frame(true);
-        let wakes = &mut self.tree.wakes;
-        wakes.time.sample_ns = wakes.time.ns(sample_time);
+        // Paint's sample time; in nanoseconds only for the wakes.
+        let any = self.tree.wakes_any();
+        let time = &mut self.tree.paint.scratch.time;
+        time.sample = sample_time;
+        if any {
+            time.sample_ns = time.ns(sample_time);
+        }
         let frame = self.frame(full, delta);
-        let wakes = &mut self.tree.wakes;
-        wakes.last_sample_ns = wakes.time.sample_ns;
-        wakes.time.sample_ns = 0;
+        if self.tree.wakes_any() {
+            self.tree.wakes.last_sample_ns = self.tree.paint.scratch.time.sample_ns;
+        }
         self.tree.set_sampled_frame(false);
         self.tree.anim.table.set_current_sample_time(None);
         frame
     }
 
-    /// Mark the Paint of every wake due by this frame's sample.
-    #[cold]
+    /// Mark the Paint of every wake due by this frame's sample. Out of
+    /// line: an every-frame wake runs it each frame, a window with none
+    /// never.
     #[inline(never)]
     fn fire_wakes(&mut self) {
         let Tree {
-            table, work, wakes, ..
+            table,
+            work,
+            paint,
+            wakes,
+            ..
         } = &mut self.tree;
-        wakes.fire(|node| dirty(table, work, node, PAINT));
+        wakes.fire(paint.scratch.time.sample_ns, |node| {
+            dirty(table, work, node, PAINT);
+        });
     }
 
     /// Test the pending wakes' culling again; with `due`, mark the Paint
@@ -2674,11 +2688,13 @@ impl Phases {
             child_offsets,
             offset_epoch,
             work,
+            paint,
             wakes,
             ..
         } = &mut self.tree;
         let viewport = wakes.viewport;
-        wakes.recull(*offset_epoch, due, |node, mark| {
+        let sample = paint.scratch.time.sample_ns;
+        wakes.recull(*offset_epoch, due, sample, |node, mark| {
             if mark {
                 dirty(table, work, node, PAINT);
                 true
@@ -4083,47 +4099,59 @@ fn paint_node(
         rects,
         paint,
         entries,
-        wakes,
         ..
     } = &mut *tree;
     let index = node.index() as usize;
-    let time = &wakes.time;
     let kept = paint.paint_kept(node, scale, |spot, scratch| {
         let rect = rects[index];
-        let mut cx = PaintCx {
-            node,
-            queue,
-            scratch,
-            size: Size::new(rect[2], rect[3]),
-            base: spot.base,
-            row: spot.row,
-            root: spot.root,
-            table,
-            recheck: false,
-            text_call: 0,
-            entries,
-            scale,
-            text: text.as_deref_mut(),
-            time,
-            ask: wake::NONE,
-        };
-        body.paint(rd, &mut cx);
-        cx.ask
+        body.paint(
+            rd,
+            &mut PaintCx {
+                node,
+                queue,
+                scratch,
+                size: Size::new(rect[2], rect[3]),
+                base: spot.base,
+                row: spot.row,
+                root: spot.root,
+                table,
+                recheck: false,
+                text_call: 0,
+                entries,
+                scale,
+                text: text.as_deref_mut(),
+            },
+        );
     });
     match kept {
-        Some(ask) => keep_wake(tree, node, ask),
+        Some(wake::NO_SLOT) => {}
+        Some(slot) => tree.store_wake(node, slot),
         None => paint_climbed(tree, rd, queue, node, body, scale, text),
     }
 }
 
-/// Store `node`'s Paint wake `ask` when it has an entry or asked: one
-/// load is both the test and the entry ([`Tree::store_wake`]).
-#[inline]
-fn keep_wake(tree: &mut Tree, node: NodeId, ask: i64) {
-    let slot = tree.slot_of[node.index() as usize];
-    if slot != wake::NO_SLOT || ask != wake::NONE {
-        tree.store_wake(node, slot, ask);
+/// The `anim_state` bits with the wake bits read again from `wakes`.
+fn wake_bits(anim_state: u16, wakes: &wake::Wakes) -> u16 {
+    let mut bits = anim_state & !(WAKES_ANY | WAKES_PENDING);
+    if !wakes.nodes.is_empty() {
+        bits |= WAKES_ANY;
     }
+    if wakes.pending > 0 {
+        bits |= WAKES_PENDING;
+    }
+    bits
+}
+
+/// An unmounted node's wake entry, `slot`, leaves the table; the entry
+/// moved into its place keeps its wake, and its painter entry the slot.
+#[cold]
+#[inline(never)]
+fn unmount_wake(paint: &mut Painter, wakes: &mut wake::Wakes, anim_state: &mut u16, slot: u16) {
+    let (moved, _) = wakes.remove(slot);
+    if let Some(moved) = moved {
+        paint.set_wake_slot(moved, slot);
+    }
+    *anim_state = wake_bits(*anim_state, wakes);
 }
 
 /// Whether `node` is mounted and declared a segment.
@@ -4146,14 +4174,15 @@ fn paint_climbed(
     scale: f32,
     text: Option<&mut text::WindowText>,
 ) {
-    let ask = paint_call(tree, rd, queue, node, body, scale, text, false);
-    tree.paint.finish(node);
-    keep_wake(tree, node, ask);
+    paint_call(tree, rd, queue, node, body, scale, text, false);
+    let slot = tree.paint.finish(node);
+    if slot != wake::NO_SLOT {
+        tree.store_wake(node, slot);
+    }
 }
 
 /// One Paint call of `node`'s `body`, recorded into the painter's
-/// scratch at the node's spot; `recheck`: a test's re-check. Returns the
-/// call's wake ask (none from a recheck).
+/// scratch at the node's spot; `recheck`: a test's re-check.
 #[allow(clippy::inline_always)]
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
@@ -4166,37 +4195,35 @@ fn paint_call(
     scale: f32,
     text: Option<&mut text::WindowText>,
     recheck: bool,
-) -> i64 {
+) {
     let Tree {
         table,
         rects,
         paint,
         entries,
-        wakes,
         ..
     } = tree;
     let spot = paint.spot(node, table, rects, scale, recheck);
     let index = node.index() as usize;
     let rect = rects[index];
-    let mut cx = PaintCx {
-        node,
-        queue,
-        scratch: &mut paint.scratch,
-        size: Size::new(rect[2], rect[3]),
-        base: spot.base,
-        row: spot.row,
-        root: spot.root,
-        table,
-        recheck,
-        text_call: 0,
-        entries,
-        scale,
-        text,
-        time: &wakes.time,
-        ask: wake::NONE,
-    };
-    body.paint(rd, &mut cx);
-    cx.ask
+    body.paint(
+        rd,
+        &mut PaintCx {
+            node,
+            queue,
+            scratch: &mut paint.scratch,
+            size: Size::new(rect[2], rect[3]),
+            base: spot.base,
+            row: spot.row,
+            root: spot.root,
+            table,
+            recheck,
+            text_call: 0,
+            entries,
+            scale,
+            text,
+        },
+    );
 }
 
 impl std::fmt::Debug for Phases {
