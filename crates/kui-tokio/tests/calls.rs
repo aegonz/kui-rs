@@ -9,21 +9,32 @@
 //! - A duplicate key is refused `Busy`, a full table `Full` (nothing
 //!   changed); a start takes the settled row started longest ago; `forget`
 //!   and `learn`'s refusals.
-//! - A panicking handler fails every pending row `Lost` and the next start
-//!   `Closed` (taking no other key's row), and an answer in hand at the
-//!   panic still lands; a stale ack settles nothing, and the server's last
-//!   ack folds into a full inbox; an answer a full inbox refused is pushed
-//!   once it drains; a timeout fails its own row `TimedOut` and no other.
+//! - A panicking handler fails every pending row `Lost`, and the next
+//!   start is refused `Closed` changing nothing (no row made, and a `Lost`
+//!   row keeps its `Lost`), and an answer in hand at the panic still lands;
+//!   a stale ack settles nothing, and the server's last ack folds into a
+//!   full inbox; an answer a full inbox refused is pushed once it drains; a
+//!   timeout fails its own row `TimedOut` and no other.
 //! - The end: with the calls dropped, or the scope's soft cancel, the call
-//!   in flight still answers; after the soft cancel a start fails `Closed`.
+//!   in flight still answers; after the soft cancel a start is refused
+//!   `Closed`.
 //! - B1: with the runtime's one worker held, every refusal (`Backlog`) comes
 //!   back in its own frame, and removing the state returns at once.
 //! - F-497: a start inside a frame holds its parked server's wake, unless
 //!   the calls are made with `direct_wake`.
+//! - F-603: a create cancelled after its call answered still names its
+//!   order (its late answer read, its id learnt, its stream event matched),
+//!   also when that answer waited in the server for a full inbox; a row
+//!   whose outcome is unknown or that learnt an id is never taken by
+//!   another key; starts and cancels racing the close on real threads; a
+//!   start untaken at the hard cancel, or behind a handler that panics in
+//!   its synchronous call, is answered `Closed` and never runs, and that
+//!   handler's row fails `Lost`; a drained `Closed` behind a full inbox cut
+//!   by the hard cancel ends `Lost`; a start refused `Backlog` never runs.
 
 use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Barrier, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use kui_app::testing::{Env, Harness};
@@ -61,27 +72,54 @@ kui_core::state! {
         held: Untracked<Vec<(u32, String)>>,
         /// Stream events joined to their row: (press key, event).
         fills: Untracked<Vec<(Key, String)>>,
+        /// The desk's own record of its starts: (request, key, body).
+        sent: Untracked<Vec<(ReqId, Key, String)>>,
+        /// Each row a settling ack left, in order.
+        outcomes: Untracked<Vec<Found>>,
+        /// The late answers taken, in order.
+        late: Untracked<Vec<(ReqId, Result<String, Failure<String>>)>>,
     }
 }
 
+/// The order id an answer names (`tsm-<id>`).
+fn order_id(value: &str) -> Option<u32> {
+    value.strip_prefix("tsm-")?.parse().ok()
+}
+
 /// The ack inbox's apply: settle, then learn the order id an answer names
-/// (`tsm-<id>`) and adopt the events held for it.
+/// (`tsm-<id>`), a settled row's or a late one's (a create cancelled after
+/// its call answered, found by the desk's record of its request), and adopt
+/// the events held for it.
 fn on_ack(s: &mut Desk, marks: &mut kui_core::phase::Marks, ack: &mut Ack<String, String>) {
     let applied = ack.apply(&mut s.rows, marks);
     s.applied.get_mut().push(applied);
-    let Applied::Settled(key) = applied else {
+    let named = match applied {
+        Applied::Settled(key) | Applied::Gone(Some(key)) => {
+            let found = s
+                .rows
+                .edit_if(marks, |rows| (rows.get(key).cloned(), false));
+            let id = found
+                .as_ref()
+                .and_then(Remote::value)
+                .and_then(|v| order_id(v));
+            s.outcomes.get_mut().extend(found);
+            id.map(|id| (key, id))
+        }
+        Applied::Stale { .. } | Applied::Gone(None) => ack.take_late().and_then(|(req, late)| {
+            let id = late.as_ref().ok().and_then(|v| order_id(v));
+            s.late.get_mut().push((req, late));
+            let key = s.sent.get_mut().iter().find(|(r, ..)| *r == req)?.1;
+            id.map(|id| (key, id))
+        }),
+    };
+    let Some((key, id)) = named else {
         return;
     };
-    let named = s.rows.edit_if(marks, |rows| {
-        let id = rows
-            .get(key)
-            .and_then(Remote::value)
-            .and_then(|value| value.strip_prefix("tsm-"))
-            .and_then(|id| id.parse::<u32>().ok());
-        let learnt = id.is_some_and(|id| rows.learn(key, Order(id)));
-        (id.filter(|_| learnt), learnt)
+    let learnt = s.rows.edit_if(marks, |rows| {
+        let learnt = rows.learn(key, Order(id));
+        (learnt, learnt)
     });
-    if let Some(id) = named {
+    if learnt {
         let held = s.held.get_mut();
         let fills = s.fills.get_mut();
         held.retain(|(order, event)| {
@@ -151,12 +189,22 @@ impl Rig {
         F: FnMut(Key, String) -> Fut + Send + 'static,
         Fut: Future<Output = Result<String, String>> + Send + 'static,
     {
+        let tasks = Scope::new(runtime.handle()).with_grace(grace);
+        Self::build(rows, opts, direct, tasks, handler)
+    }
+
+    /// A window whose desk's `tasks` serves the table.
+    fn build<F, Fut>(rows: usize, opts: Serve, direct: bool, tasks: Scope, handler: F) -> Self
+    where
+        F: FnMut(Key, String) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<String, String>> + Send + 'static,
+    {
+        let mut tasks = tasks;
         let mut harness = Harness::with_config(Env::PANEL, Config::default(), ());
         let (st, events) = harness.edit(|lease| {
             let (calls, table, acks, server) = kui_tokio::calls::table(lease.changes(), rows);
             let calls = if direct { calls.direct_wake() } else { calls };
             let (stream, events) = Inbox::new(lease.changes(), 16, Never);
-            let mut tasks = Scope::new(runtime.handle()).with_grace(grace);
             tasks
                 .spawn(move |cancel| server.serve(cancel, opts, handler))
                 .expect("an open scope");
@@ -167,6 +215,9 @@ impl Rig {
                 applied: Untracked::new(Vec::new()),
                 held: Untracked::new(Vec::new()),
                 fills: Untracked::new(Vec::new()),
+                sent: Untracked::new(Vec::new()),
+                outcomes: Untracked::new(Vec::new()),
+                late: Untracked::new(Vec::new()),
             });
             lease.own_inbox(acks, st, on_ack);
             lease.own_inbox(stream, st, on_event);
@@ -185,12 +236,16 @@ impl Rig {
         self.harness
             .edit(|lease| {
                 lease.update(st, |s, marks| {
-                    s.calls.get_mut().as_mut().expect("the calls").try_start(
+                    let started = s.calls.get_mut().as_mut().expect("the calls").try_start(
                         &mut s.rows,
                         marks,
                         key,
                         body.to_owned(),
-                    )
+                    );
+                    if let Ok(req) = started {
+                        s.sent.get_mut().push((req, key, body.to_owned()));
+                    }
+                    started
                 })
             })
             .expect("the state")
@@ -227,6 +282,30 @@ impl Rig {
 
     fn found(&mut self, key: Key) -> Option<Found> {
         self.read(|s, lease| s.rows.get(lease).get(key).cloned())
+    }
+
+    /// Every row in use, whole: its keys, its start's stamp and its state.
+    fn table(&mut self) -> Vec<(Key, Option<Key>, ReqId, Found)> {
+        self.read(|s, lease| {
+            s.rows
+                .get(lease)
+                .iter()
+                .map(|row| (row.key(), row.second(), row.started(), row.remote().clone()))
+                .collect()
+        })
+    }
+
+    /// The late answers the desk took.
+    fn late(&mut self) -> Vec<(ReqId, Result<String, Failure<String>>)> {
+        self.read(|s, lease| s.late.get(lease).clone())
+    }
+
+    /// Steps the window until `key`'s row settles with `error`.
+    fn failed(&mut self, key: Key) -> Failure<String> {
+        let row = self.settled(key);
+        row.error()
+            .cloned()
+            .unwrap_or_else(|| panic!("{key:?} did not fail: {row:?}"))
     }
 
     /// Steps the window until `key`'s row is not pending.
@@ -716,9 +795,12 @@ fn learn_refuses_a_key_another_row_holds_and_a_second_second_key() {
 }
 
 /// A panicking handler ends the server: every pending row fails `Lost`
-/// (the held one too), and the next start fails `Closed`.
+/// (the held one too), and the next start is refused `Closed`, changing
+/// nothing (F-603's ruling): no row is made, and a `Lost` row re-armed by
+/// its own key keeps its `Lost`, so it never reads "never sent" for a
+/// request that reached its handler.
 #[test]
-fn a_panicking_handler_fails_every_pending_row_lost_and_the_next_start_closed() {
+fn a_panicking_handler_fails_every_pending_row_lost_and_the_next_start_is_refused_closed() {
     let runtime = workers(2);
     let gate = Arc::new(tokio::sync::Semaphore::new(0));
     let mut rig = Rig::new(
@@ -748,23 +830,17 @@ fn a_panicking_handler_fails_every_pending_row_lost_and_the_next_start_closed() 
         "{:?}",
         rig.applied()
     );
+    let before = rig.table();
     assert_eq!(rig.start(Press(3), "after"), Err(Refused::Closed));
-    assert_eq!(
-        rig.found(Press(3)).and_then(|c| c.error().cloned()),
-        Some(Failure::Closed),
-        "an unused row shows the failure"
-    );
-    // The table is full of settled rows: a new key would take 1's, so its
-    // start changes nothing; 1's own start fails its row `Closed`.
-    let lost = rig.found(Press(1));
-    assert_eq!(rig.start(Press(4), "never sent"), Err(Refused::Closed));
-    assert_eq!(rig.found(Press(4)), None);
-    assert_eq!(rig.found(Press(1)), lost, "no other key's row taken");
+    assert_eq!(rig.found(Press(3)), None, "no row made");
     assert_eq!(rig.start(Press(1), "again"), Err(Refused::Closed));
     assert_eq!(
         rig.found(Press(1)).and_then(|a| a.error().cloned()),
-        Some(Failure::Closed)
+        Some(Failure::Lost),
+        "1's row keeps its Lost"
     );
+    assert_eq!(rig.start(Press(2), "again"), Err(Refused::Closed));
+    assert_eq!(rig.table(), before, "the refusals changed nothing");
 }
 
 /// A call not answered within the timeout fails `TimedOut`; another key's
@@ -846,7 +922,10 @@ fn a_stale_ack_settles_nothing_and_the_last_ack_folds_into_a_full_inbox() {
     );
     assert_eq!(
         rig.applied(),
-        [Applied::Stale, Applied::Gone(Some(Press(1)))],
+        [
+            Applied::Stale { req: ReqId::new(1) },
+            Applied::Gone(Some(Press(1)))
+        ],
         "the first ack stale, the last folded into the second"
     );
 }
@@ -881,7 +960,10 @@ fn an_answer_a_full_inbox_refused_lands_once_a_frame_drains_it() {
     assert_eq!(rig.settled(Press(1)), ready(2, "second"));
     assert_eq!(
         rig.applied(),
-        [Applied::Stale, Applied::Settled(Press(1))],
+        [
+            Applied::Stale { req: ReqId::new(1) },
+            Applied::Settled(Press(1))
+        ],
         "the first ack stale, the refused second pushed again"
     );
 }
@@ -1004,10 +1086,7 @@ fn a_soft_cancel_lets_the_call_in_flight_answer_and_a_later_start_fails_closed()
         std::thread::sleep(Duration::from_millis(1));
     }
     assert_eq!(rig.start(Press(2), "late"), Err(Refused::Closed));
-    assert_eq!(
-        rig.found(Press(2)).and_then(|b| b.error().cloned()),
-        Some(Failure::Closed)
-    );
+    assert_eq!(rig.found(Press(2)), None, "a refused start makes no row");
     assert_eq!(
         rig.cancel(Press(1)),
         Err(Refused::Closed),
@@ -1257,4 +1336,546 @@ fn a_start_in_a_frame_holds_the_servers_wake_unless_the_calls_are_direct() {
             break;
         }
     }
+}
+
+/// A handler that logs each body it is given and answers it at once.
+fn echo(
+    log: &Arc<Mutex<Vec<String>>>,
+) -> impl FnMut(Key, String) -> std::future::Ready<Result<String, String>> + Send + 'static {
+    let log = Arc::clone(log);
+    move |_, body: String| {
+        log.lock().expect("the log").push(body.clone());
+        std::future::ready(Ok(body))
+    }
+}
+
+/// Holds the runtime's one worker until the returned sender sends or drops.
+fn hold(runtime: &tokio::runtime::Runtime) -> mpsc::Sender<()> {
+    let (release, wait) = mpsc::channel::<()>();
+    let (worker_held, held) = mpsc::channel();
+    runtime.spawn(async move {
+        let _ = worker_held.send(());
+        let _ = wait.recv();
+    });
+    held.recv_timeout(SOON).expect("the worker is held");
+    release
+}
+
+/// F-603 (2): a create cancelled after its call answered still names its
+/// order. Its 201 (`tsm-9`) waits in the ack inbox when the desk cancels the
+/// press, and a fill for order 9 comes on the stream meanwhile. The frame
+/// applies the ack as stale with its request; the desk takes the late
+/// answer, learns order 9 on the press's row by its record of that request,
+/// and adopts the held fill; the next fill finds the row at once.
+#[test]
+fn a_create_cancelled_after_its_call_answered_still_names_its_order() {
+    let runtime = workers(2);
+    let started = Arc::new(Mutex::new(Vec::new()));
+    let mut rig = Rig::new(&runtime, 2, Serve::default(), false, echo(&started));
+    assert_eq!(rig.start(Press(1), "tsm-9"), Ok(ReqId::new(1)));
+    logged(&started, 1);
+    std::thread::sleep(Duration::from_millis(20));
+    assert_eq!(
+        rig.cancel(Press(1)),
+        Ok(Some(ReqId::new(1))),
+        "pending until its ack is applied"
+    );
+    assert_eq!(rig.found(Press(1)), Some(Remote::Idle));
+    rig.events
+        .try_push((9, "fill 1 @ 2.15".to_owned()))
+        .expect("room in the stream inbox");
+    rig.harness.step();
+    let (applied, late, held, fills, key) = rig.read(|s, lease| {
+        (
+            s.applied.get(lease).clone(),
+            s.late.get(lease).clone(),
+            s.held.get(lease).clone(),
+            s.fills.get(lease).clone(),
+            s.rows.get(lease).row(Order(9)).map(Row::key),
+        )
+    });
+    assert_eq!(applied, [Applied::Stale { req: ReqId::new(1) }]);
+    assert_eq!(late, [(ReqId::new(1), Ok("tsm-9".to_owned()))]);
+    assert!(held.is_empty(), "held: {held:?}");
+    assert_eq!(fills, [(Press(1), "fill 1 @ 2.15".to_owned())], "matched");
+    assert_eq!(key, Some(Press(1)), "the row is found by its order id");
+    assert_eq!(
+        rig.found(Press(1)),
+        Some(Remote::Idle),
+        "and stays cancelled"
+    );
+    rig.event(9, "fill 2 @ 2.16");
+    assert_eq!(
+        rig.read(|s, lease| s.fills.get(lease).clone()),
+        [
+            (Press(1), "fill 1 @ 2.15".to_owned()),
+            (Press(1), "fill 2 @ 2.16".to_owned())
+        ]
+    );
+}
+
+/// F-603 (2), the answer still in the server's hand. One row, so an inbox
+/// of one ack: A1's answer fills the inbox and A2's is refused (the sender
+/// keeps it); A3 then answers into its slot, and the desk cancels A3 while
+/// that answer waits. The server keeps it as the slot's late answer, so A4
+/// runs at once; the frames apply A1, A2 and A3 as stale, each read late,
+/// and A4 settles the row.
+#[test]
+fn an_answer_waiting_for_a_full_inbox_when_its_cancel_is_taken_is_read_late() {
+    let runtime = workers(2);
+    let started = Arc::new(Mutex::new(Vec::new()));
+    let mut rig = Rig::new(&runtime, 1, Serve::default(), false, echo(&started));
+    for n in 1..=3_u64 {
+        let body = format!("tsm-{n}");
+        assert_eq!(rig.start(Press(1), &body), Ok(ReqId::new(n)));
+        logged(&started, n as usize);
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(rig.cancel(Press(1)), Ok(Some(ReqId::new(n))));
+    }
+    assert_eq!(rig.start(Press(1), "tsm-4"), Ok(ReqId::new(4)));
+    assert_eq!(rig.settled(Press(1)), ready(4, "tsm-4"));
+    assert_eq!(
+        rig.applied(),
+        [
+            Applied::Stale { req: ReqId::new(1) },
+            Applied::Stale { req: ReqId::new(2) },
+            Applied::Stale { req: ReqId::new(3) },
+            Applied::Settled(Press(1))
+        ]
+    );
+    let late: Vec<(u64, String)> = rig
+        .late()
+        .into_iter()
+        .map(|(req, late)| (req.get(), late.expect("an answer")))
+        .collect();
+    assert_eq!(
+        late,
+        [
+            (1, "tsm-1".to_owned()),
+            (2, "tsm-2".to_owned()),
+            (3, "tsm-3".to_owned())
+        ],
+        "every cancelled create's answer read late"
+    );
+}
+
+/// F-603 (4): another key's start never takes a row whose outcome is
+/// unknown (`TimedOut` here) or that learnt the server's id: the table
+/// refuses `Full` and changes nothing. Once the desk forgets the timed-out
+/// row, the start takes it; a key's own row is still re-armed.
+#[test]
+fn a_row_whose_outcome_is_unknown_or_that_learnt_an_id_is_never_taken() {
+    let runtime = workers(2);
+    let opts = Serve::default().timeout(Duration::from_millis(100));
+    let mut rig = Rig::new(&runtime, 2, opts, false, |_, body: String| async move {
+        if body == "slow" {
+            std::future::pending::<()>().await;
+        }
+        Ok(body)
+    });
+    assert_eq!(rig.start(Press(1), "slow"), Ok(ReqId::new(1)));
+    assert_eq!(rig.start(Press(2), "tsm-5"), Ok(ReqId::new(2)));
+    assert_eq!(rig.settled(Press(2)), ready(2, "tsm-5"));
+    assert_eq!(rig.failed(Press(1)), Failure::TimedOut);
+    let before = rig.table();
+    assert_eq!(before[1].1, Some(Order(5)), "2's row learnt order 5");
+    assert_eq!(
+        rig.read(|s, lease| s.rows.get(lease).evicts(Press(3))),
+        None
+    );
+    assert_eq!(rig.start(Press(3), "c"), Err(Refused::Full));
+    assert_eq!(rig.table(), before, "nothing changed");
+    let st = rig.st;
+    let forgot = rig
+        .harness
+        .edit(|lease| {
+            lease.update(st, |s: &mut Desk, marks| {
+                s.rows.edit_if(marks, |rows| {
+                    let forgot = rows.forget(Press(1));
+                    (forgot, forgot)
+                })
+            })
+        })
+        .expect("the state");
+    assert!(forgot, "a settled row is forgotten");
+    // `Full` stamped nothing: the next start is request 3.
+    assert_eq!(rig.start(Press(3), "c"), Ok(ReqId::new(3)), "takes 1's row");
+    assert_eq!(rig.settled(Press(3)), ready(3, "c"));
+    assert_eq!(rig.start(Order(5), "again"), Ok(ReqId::new(4)), "its own");
+    assert_eq!(rig.settled(Press(2)), ready(4, "again"));
+}
+
+kui_core::state! {
+    /// A plain-data desk for the race: its rows and calls only.
+    struct Racer {
+        rows: Local<Rows<u32, u64, ()>>,
+        calls: Untracked<Calls<u32, u64, u64, ()>>,
+        /// Each ack's apply, with the row it settled, if any.
+        acks: Untracked<Vec<(Applied<u32>, Option<Remote<u64, ()>>)>>,
+    }
+}
+
+/// One snapshot of a row: its start's stamp and its state.
+type Snap = Option<(ReqId, Remote<u64, ()>)>;
+
+/// Each ack the race's desk applied, with the row it settled, if any.
+type RaceAcks = Vec<(Applied<u32>, Option<Remote<u64, ()>>)>;
+
+/// A window with one `Racer` of four rows, served in `scope` by a handler
+/// that logs each body it gets and answers it after one yield.
+fn racer(scope: &mut Scope, ran: &Arc<Mutex<Vec<u64>>>) -> (Harness, StateId<Racer>) {
+    let log = Arc::clone(ran);
+    let mut harness = Harness::with_config(Env::PANEL, Config::default(), ());
+    let st = harness.edit(|lease| {
+        let (calls, table, acks, server) = kui_tokio::calls::table(lease.changes(), 4);
+        scope
+            .spawn(move |cancel| {
+                server.serve(cancel, Serve::default(), move |_, body: u64| {
+                    log.lock().expect("the log").push(body);
+                    async move {
+                        tokio::task::yield_now().await;
+                        Ok(body)
+                    }
+                })
+            })
+            .expect("an open scope");
+        let st = lease.insert_state(|cx| Racer {
+            rows: cx.local(table),
+            calls: Untracked::new(calls),
+            acks: Untracked::new(Vec::new()),
+        });
+        lease.own_inbox(acks, st, |s: &mut Racer, marks, ack| {
+            let applied = ack.apply(&mut s.rows, marks);
+            let row = match applied {
+                Applied::Settled(key) | Applied::Gone(Some(key)) => s
+                    .rows
+                    .edit_if(marks, |rows| (rows.get(key).cloned(), false)),
+                _ => None,
+            };
+            s.acks.get_mut().push((applied, row));
+        });
+        st
+    });
+    (harness, st)
+}
+
+fn snap(harness: &mut Harness, st: StateId<Racer>, key: u32) -> Snap {
+    let lease = harness.core_mut().lease();
+    let rows = lease.state(st).expect("the state").rows.get(&lease);
+    rows.row(key)
+        .map(|row| (row.started(), row.remote().clone()))
+}
+
+/// Steps the window until the server's last ack is applied and no row is
+/// pending; returns every ack applied.
+fn race_settled(harness: &mut Harness, st: StateId<Racer>, round: u64) -> RaceAcks {
+    let until = Instant::now() + SOON;
+    loop {
+        harness.step();
+        {
+            let lease = harness.core_mut().lease();
+            let s = lease.state(st).expect("the state");
+            let acks = s.acks.get(&lease);
+            let gone = acks
+                .iter()
+                .any(|(applied, _)| matches!(applied, Applied::Gone(_)));
+            if gone && s.rows.get(&lease).pending() == 0 {
+                return acks.clone();
+            }
+        }
+        assert!(Instant::now() < until, "round {round}: a row never settled");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// One round of the race (see the test); returns how many starts ran, were
+/// refused, and were answered `Closed`.
+fn race_round(runtime: &tokio::runtime::Runtime, round: u64) -> [usize; 3] {
+    let ran = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let mut scope = Scope::new(runtime.handle()).with_grace(Duration::from_secs(5));
+    let (mut harness, st) = racer(&mut scope, &ran);
+    let go = Arc::new(Barrier::new(2));
+    let closer = {
+        let go = Arc::clone(&go);
+        std::thread::spawn(move || {
+            go.wait();
+            std::thread::sleep(Duration::from_micros(round % 12 * 400));
+            scope.cancel();
+            scope
+        })
+    };
+    let (mut sent, mut refused) = (Vec::new(), Vec::new());
+    go.wait();
+    for pass in 0..150_u64 {
+        for key in 0..4_u32 {
+            let before = snap(&mut harness, st, key);
+            let pending = before.as_ref().is_some_and(|(_, r)| r.is_pending());
+            if pending && (pass + u64::from(key)) % 3 != 0 {
+                continue;
+            }
+            let body = round * 10_000 + pass * 10 + u64::from(key);
+            let outcome = harness
+                .edit(|lease| {
+                    lease.update(st, |s: &mut Racer, marks| {
+                        let calls = s.calls.get_mut();
+                        if pending {
+                            calls.cancel(&mut s.rows, marks, key).map(|_| None)
+                        } else {
+                            calls.try_start(&mut s.rows, marks, key, body).map(Some)
+                        }
+                    })
+                })
+                .expect("the state");
+            match outcome {
+                Ok(Some(req)) => sent.push((req, body)),
+                Ok(None) => {}
+                Err(Refused::Closed | Refused::Backlog) => {
+                    let what = if pending { "cancel" } else { "start" };
+                    assert_eq!(
+                        snap(&mut harness, st, key),
+                        before,
+                        "round {round}: a refused {what} changed key {key}'s row"
+                    );
+                    if !pending {
+                        refused.push(body);
+                    }
+                }
+                Err(other) => panic!("round {round}: refused {other:?}"),
+            }
+        }
+        harness.step();
+    }
+    let _scope = closer.join().expect("the closer");
+    let acks = race_settled(&mut harness, st, round);
+    let ran = ran.lock().expect("the log").clone();
+    for body in &refused {
+        assert!(!ran.contains(body), "round {round}: refused {body} ran");
+    }
+    let mut answered_closed = 0;
+    for (applied, row) in &acks {
+        let req = match (applied, row) {
+            (Applied::Stale { req }, _) => *req,
+            (_, Some(Remote::Ready { req, .. } | Remote::Failed { req, .. })) => *req,
+            _ => continue,
+        };
+        let body = sent
+            .iter()
+            .find(|(r, _)| *r == req)
+            .map(|(_, b)| *b)
+            .unwrap_or_else(|| panic!("round {round}: an ack for unsent {req:?}"));
+        if let Some(Remote::Failed {
+            error: Failure::Closed,
+            ..
+        }) = row
+        {
+            assert!(
+                !ran.contains(&body),
+                "round {round}: {body} ran, answered Closed"
+            );
+            answered_closed += 1;
+        }
+    }
+    assert!(harness.edit(|lease| lease.remove_state(st)));
+    [ran.len(), refused.len(), answered_closed]
+}
+
+/// F-603 (5): starts and cancels race the soft cancel's close on real
+/// threads. Each of 60 rounds runs a table of four rows on two workers; a
+/// third thread cancels the server's scope at a different point of the
+/// round, while the UI thread starts every settled key and cancels some
+/// pending ones, a frame between passes. In every round:
+/// - a start or cancel refused `Closed` (or `Backlog`) left its row exactly
+///   as it was, and a refused start never ran;
+/// - every row that settled `Closed` was a start the handler never got;
+/// - every ack names a request a start returned (a refused stamp never
+///   reaches the server), and no row is left pending.
+#[test]
+fn starts_and_cancels_racing_the_close_on_real_threads_change_nothing_when_refused() {
+    let runtime = workers(2);
+    let mut totals = [0; 3];
+    for round in 0..60 {
+        for (total, n) in totals.iter_mut().zip(race_round(&runtime, round)) {
+            *total += n;
+        }
+    }
+    let [ran, refused, closed] = totals;
+    assert!(
+        refused > 0 && ran > 0,
+        "the close never landed mid-round: {refused} refused, {ran} ran"
+    );
+    eprintln!("race: {ran} ran, {refused} refused, {closed} answered Closed");
+}
+
+/// F-603 (5): the scope's hard cancel (no grace) ends the server with A's
+/// call in flight and B's start still in the queue. The server's drop
+/// answers B `Closed` (its handler never got it) and fails A `Lost`.
+#[test]
+fn a_start_untaken_at_the_hard_cancel_fails_closed_and_the_call_in_flight_lost() {
+    let runtime = workers(1);
+    let gates = Arc::new(Gates::default());
+    let started = Arc::new(Mutex::new(Vec::new()));
+    let (dropped, gone) = mpsc::channel();
+    let mut rig = Rig::new(
+        &runtime,
+        3,
+        Serve::default(),
+        false,
+        gated(&gates, &started, &dropped),
+    );
+    assert_eq!(rig.start(Press(1), "a"), Ok(ReqId::new(1)));
+    logged(&started, 1);
+    let release = hold(&runtime);
+    assert_eq!(rig.start(Press(2), "b"), Ok(ReqId::new(2)));
+    rig.update(|s| s.tasks.get_mut().cancel());
+    drop(release);
+    assert_eq!(
+        rig.settled(Press(2)),
+        Remote::Failed {
+            req: ReqId::new(2),
+            error: Failure::Closed,
+            last: None
+        },
+        "b never ran"
+    );
+    assert_eq!(rig.failed(Press(1)), Failure::Lost);
+    assert_eq!(
+        gone.recv_timeout(SOON).as_deref(),
+        Ok("a"),
+        "a's call dropped"
+    );
+    let bodies: Vec<String> = started
+        .lock()
+        .expect("the log")
+        .iter()
+        .map(|(_, body)| body.clone())
+        .collect();
+    assert_eq!(bodies, ["a"], "b never ran");
+}
+
+/// F-603 (5): a handler that panics in its synchronous call, before its
+/// future exists, fails its own row `Lost` (its call may have begun); the
+/// start queued behind it, which the server never took, is answered
+/// `Closed` by the server's drop and never runs. Both starts are sent while
+/// the runtime's one worker is held, so one take finds them both.
+#[test]
+fn a_handler_panicking_in_its_synchronous_call_fails_lost_and_the_start_behind_it_closed() {
+    let runtime = workers(1);
+    let started = Arc::new(Mutex::new(Vec::<String>::new()));
+    let log = Arc::clone(&started);
+    let mut rig = Rig::new(
+        &runtime,
+        3,
+        Serve::default(),
+        false,
+        move |_, body: String| {
+            log.lock().expect("the log").push(body.clone());
+            assert!(body != "panic", "the handler panics, as asked");
+            std::future::ready(Ok(body))
+        },
+    );
+    let release = hold(&runtime);
+    assert_eq!(rig.start(Press(1), "panic"), Ok(ReqId::new(1)));
+    assert_eq!(rig.start(Press(2), "behind"), Ok(ReqId::new(2)));
+    drop(release);
+    assert_eq!(rig.failed(Press(1)), Failure::Lost);
+    assert_eq!(
+        rig.settled(Press(2)),
+        Remote::Failed {
+            req: ReqId::new(2),
+            error: Failure::Closed,
+            last: None
+        }
+    );
+    assert_eq!(
+        *started.lock().expect("the log"),
+        ["panic"],
+        "behind never ran"
+    );
+}
+
+/// F-603 (5): the soft cancel's drain answers a queued start `Closed`, but
+/// the ack inbox is full (two rows: A's stale answer and A's second), so
+/// that answer waits in the server; the hard cancel at the grace ends the
+/// server with it in hand. The server's last ack folds into the full inbox,
+/// so B's row ends `Lost`, and nothing hangs.
+#[test]
+fn a_drained_closed_behind_a_full_inbox_cut_by_the_hard_cancel_ends_lost() {
+    let runtime = workers(1);
+    let started = Arc::new(Mutex::new(Vec::new()));
+    let mut rig = Rig::with_grace(
+        &runtime,
+        2,
+        Serve::default(),
+        false,
+        Duration::from_millis(200),
+        echo(&started),
+    );
+    assert_eq!(rig.start(Press(1), "first"), Ok(ReqId::new(1)));
+    logged(&started, 1);
+    std::thread::sleep(Duration::from_millis(20));
+    assert_eq!(rig.cancel(Press(1)), Ok(Some(ReqId::new(1))));
+    assert_eq!(rig.start(Press(1), "second"), Ok(ReqId::new(2)));
+    logged(&started, 2);
+    std::thread::sleep(Duration::from_millis(20));
+    let release = hold(&runtime);
+    assert_eq!(rig.start(Press(2), "never"), Ok(ReqId::new(3)));
+    rig.update(|s| s.tasks.get_mut().cancel());
+    drop(release);
+    // The server's task ends at the hard cancel, the frames untouched.
+    let until = Instant::now() + SOON;
+    while rig.read(|s, lease| s.tasks.get(lease).live()) > 0 {
+        assert!(Instant::now() < until, "the server's task lived on");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        rig.failed(Press(2)),
+        Failure::Lost,
+        "never Closed, never hung"
+    );
+    assert_eq!(rig.found(Press(1)), Some(ready(2, "second")));
+    assert_eq!(
+        rig.applied(),
+        [
+            Applied::Stale { req: ReqId::new(1) },
+            Applied::Gone(Some(Press(1)))
+        ]
+    );
+    assert_eq!(*started.lock().expect("the log"), ["first", "second"]);
+}
+
+/// F-603 (5): a start refused `Backlog` never runs. The runtime's one
+/// worker is held while the desk fills the queue (a table of three rows,
+/// a queue of eight: two starts, then three start-and-cancel pairs) and one
+/// more start is refused `Backlog`, its row unchanged. Released, the server
+/// runs exactly the starts the queue took, and a later start (the positive
+/// control) runs too.
+#[test]
+fn a_start_refused_backlog_never_runs_once_the_worker_is_released() {
+    let runtime = workers(1);
+    let started = Arc::new(Mutex::new(Vec::new()));
+    let mut rig = Rig::new(&runtime, 3, Serve::default(), false, echo(&started));
+    let release = hold(&runtime);
+    assert!(rig.start(Press(0), "a").is_ok());
+    assert!(rig.start(Press(1), "b").is_ok());
+    for n in 0..3 {
+        assert!(rig.start(Press(2), &format!("c{n}")).is_ok());
+        assert!(matches!(rig.cancel(Press(2)), Ok(Some(_))));
+    }
+    let before = rig.table();
+    assert_eq!(rig.start(Press(2), "refused"), Err(Refused::Backlog));
+    assert_eq!(rig.table(), before, "the refusal changed nothing");
+    drop(release);
+    assert_eq!(rig.settled(Press(0)), ready(1, "a"));
+    assert_eq!(rig.settled(Press(1)), ready(2, "b"));
+    assert!(rig.start(Press(2), "after").is_ok());
+    assert_eq!(
+        rig.settled(Press(2)).value().map(String::as_str),
+        Some("after")
+    );
+    rig.harness.steps(3);
+    assert_eq!(
+        *started.lock().expect("the log"),
+        ["a", "b", "c0", "c1", "c2", "after"],
+        "the refused start never ran"
+    );
 }

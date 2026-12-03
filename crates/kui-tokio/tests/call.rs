@@ -14,9 +14,9 @@
 //!   displaced in the pooled reply.
 //! - A panicking handler answers `Lost`, and so does a server that ends
 //!   with a request unread, or whose superseded run panics as it drops; a
-//!   timeout `TimedOut`; a server that has gone
-//!   makes the next start fail `Closed`; a server with no timeout needs no
-//!   time driver.
+//!   timeout `TimedOut`; a server that has gone refuses the next start
+//!   `Closed`, changing nothing (F-603: the remote keeps its `Lost` or its
+//!   value); a server with no timeout needs no time driver.
 //! - B6: removing the state drops every reply payload (no task holds one).
 //! - B1, the wedged runtime: with the runtime's one worker held, 300 frames
 //!   each send and start, every refusal comes back in its own frame, and the
@@ -412,7 +412,7 @@ fn a_stale_reply_marks_nothing_and_an_applied_one_keeps_what_it_displaced() {
 }
 
 #[test]
-fn a_panicking_handler_answers_lost_and_the_next_start_fails_closed() {
+fn a_panicking_handler_answers_lost_and_the_next_start_is_refused_closed() {
     let runtime = workers(2);
     let (mut harness, st) = window(&runtime, Serve::default(), |body: String| async move {
         assert!(body != "panic", "the handler panics, as asked");
@@ -421,8 +421,12 @@ fn a_panicking_handler_answers_lost_and_the_next_start_fails_closed() {
     assert_eq!(try_start(&mut harness, st, "panic"), Ok(ReqId::new(1)));
     let lost = settled(&mut harness, st);
     assert_eq!(lost.error(), Some(&Failure::Lost), "{lost:?}");
+    // F-603: the refusal changes nothing: the remote keeps its `Lost`, so
+    // it never reads "never sent" for a request that may have gone out.
     assert_eq!(try_start(&mut harness, st, "b"), Err(Refused::Closed));
-    assert_eq!(found(&mut harness, st).error(), Some(&Failure::Closed));
+    assert_eq!(found(&mut harness, st), lost);
+    assert_eq!(start(&mut harness, st, "c"), Err(Refused::Closed));
+    assert_eq!(found(&mut harness, st), lost);
 }
 
 /// Panics when dropped, unless already unwinding.
@@ -529,7 +533,7 @@ fn a_server_with_no_timeout_needs_no_time_driver() {
 }
 
 #[test]
-fn a_server_that_has_gone_fails_the_next_start_closed() {
+fn a_server_that_has_gone_refuses_the_next_start_closed_changing_nothing() {
     let runtime = workers(2);
     let (mut harness, st) = window(&runtime, Serve::default(), echo);
     assert_eq!(try_start(&mut harness, st, "a"), Ok(ReqId::new(1)));
@@ -549,11 +553,8 @@ fn a_server_that_has_gone_fails_the_next_start_closed() {
     assert_eq!(try_start(&mut harness, st, "b"), Err(Refused::Closed));
     assert_eq!(
         found(&mut harness, st),
-        Remote::Failed {
-            req: ReqId::new(2),
-            error: Failure::Closed,
-            last: Some("a!".to_owned())
-        }
+        ready(1, "a!"),
+        "a refused start changes nothing"
     );
 }
 
