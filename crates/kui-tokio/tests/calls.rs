@@ -1820,8 +1820,8 @@ fn slow_or_app(
     })
 }
 
-/// F-603's independent review, point F: a create that timed out may have
-/// gone out. Its key's retry, untaken when the scope's hard cancel ends the
+/// A create that timed out may have gone out (F-609, the sticky unsure
+/// mark). Its key's retry, untaken when the scope's hard cancel ends the
 /// server, is answered `Closed`; the row reads `Closed` but stays unsure
 /// and kept, so another key's start is refused `Full`, until the desk
 /// forgets it.
@@ -1894,8 +1894,8 @@ fn a_timed_out_row_retried_into_an_app_error_stays_unsure_and_the_table_full() {
     assert_eq!(rig.settled(Press(2)), ready(3, "b"));
 }
 
-/// F-603's independent review, point J: an answer the server's last ack
-/// folds into settles its row, so it is not late. A value settles, the
+/// An answer the server's last ack folds into settles its row, so it is
+/// not late (F-609). A value settles, the
 /// key's re-arm answers while the window applies nothing, and the scope's
 /// hard cancel ends the server: the last ack folds into that answer.
 #[test]
