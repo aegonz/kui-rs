@@ -119,6 +119,23 @@ struct Root;
 
 impl Body for Root {}
 
+/// A parent that measures its first child only while `show` is set: how
+/// KUI hides a child (unmeasured, size 0, its offset kept).
+struct Gate {
+    show: bool,
+}
+
+impl Body for Gate {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        if self.show
+            && let Some(child) = cx.first_child()
+        {
+            let _ = cx.measure(child, cx.constraints());
+        }
+        Size::new(200.0, 100.0)
+    }
+}
+
 /// The control for a covered window: a node whose ease on channel 0 moves
 /// its row every frame, the frame path wakes did not change.
 struct Eased;
@@ -256,8 +273,7 @@ fn a_wake_across_a_refresh_change_fires_once_at_or_after_it() {
     harness.step();
     let at = sampled(&harness) + S;
     harness.steps(12);
-    let grid = FrameInstant::from_input(harness.now());
-    harness.change_period(HZ_75);
+    let grid = FrameInstant::from_input(harness.change_period(HZ_75));
     assert_eq!(harness.period(), HZ_75);
     let before = paints(&harness, node);
     let run = harness.steps(90);
@@ -751,6 +767,51 @@ fn a_wake_merges_with_an_animation_deadline() {
             "{name}: the animation at its time: {built:?}"
         );
     }
+}
+
+/// An every-frame waker hidden by its parent's Measure (its kept origin
+/// in the window) lets the window idle: no build, present, link or
+/// deadline for it. Shown again, it paints every refresh.
+#[test]
+fn a_hidden_every_frame_wake_lets_the_window_idle() {
+    let mut ids = None;
+    let mut harness = Harness::with_root(Env::PANEL, Config::default(), |cx| {
+        let root = cx.root();
+        let gate = cx
+            .mount(
+                Some(root),
+                At::End,
+                MountSpec::new(NodeKind::new(2)),
+                Gate { show: true },
+            )
+            .expect("the gate mounts");
+        let node = cx
+            .mount(Some(gate), At::End, waking(), Waker::new(Ask::Nothing))
+            .expect("the waker mounts");
+        ids = Some((gate, node));
+        Root
+    });
+    let (gate, node) = ids.expect("mounted");
+    set_ask(&mut harness, node, Ask::NextFrame, true);
+    let before = paints(&harness, node);
+    harness.steps(8);
+    assert!(paints(&harness, node) >= before + 6, "shown: it paints");
+    let show = |harness: &mut Harness, show: bool| {
+        harness.edit_body::<Gate, _>(gate, LaneBits::from_bits(1 << MEASURE), |gate| {
+            gate.show = show;
+        });
+    };
+    show(&mut harness, false);
+    harness.step();
+    let hidden = paints(&harness, node);
+    harness.assert_idle(16);
+    assert_eq!(paints(&harness, node), hidden, "hidden: no Paint");
+    show(&mut harness, true);
+    harness.steps(8);
+    assert!(
+        paints(&harness, node) >= hidden + 6,
+        "shown again: it paints"
+    );
 }
 
 /// The idle floor names a node that asks for every frame, and one that

@@ -401,20 +401,21 @@ where
 
     /// The display's refresh period changes to `period` (the window moved
     /// to another display, or this one changed mode): the window gets
-    /// [`WindowEvent::FrameIntervalChanged`], and from the vsync the clock
-    /// stands at, the ticks, the vsyncs and the surface's readings are a
-    /// `period` apart. Out of the refresh path: a run with no change pays
-    /// nothing for it.
+    /// [`WindowEvent::FrameIntervalChanged`], and from the last vsync the
+    /// clock moved to, the ticks, the vsyncs and the surface's readings are
+    /// a `period` apart. Returns that vsync, the new grid's origin. Out of
+    /// the refresh path: a run with no change pays nothing for it.
     ///
     /// # Panics
     ///
     /// As [`Self::send`].
-    pub fn change_period(&mut self, period: Duration) {
+    pub fn change_period(&mut self, period: Duration) -> Instant {
         self.period = period;
         let surface = self.window_loop.presenter_mut();
         surface.origin = self.vsync;
         surface.period = period;
         self.send(WindowEvent::FrameIntervalChanged { interval: period });
+        self.vsync
     }
 
     /// Deliver the link's tick for the current vsync, iterate until the
@@ -592,7 +593,8 @@ impl Clock for SharedClock {
 /// glass depth behind the one before ([`HeadlessLoop::with_glass_depth`]).
 struct HeadlessSurface {
     clock: Arc<ManualClock>,
-    /// The vsync grid's origin: the clock's.
+    /// The vsync grid's origin: the clock's, or the vsync of the last
+    /// period change ([`HeadlessLoop::change_period`]).
     origin: Instant,
     period: Duration,
     next_drawable: u64,

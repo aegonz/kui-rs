@@ -495,9 +495,8 @@ impl Harness {
     /// engine's prewarm keys behind every first use, as a window with text
     /// does as it opens: glyph rasters its slots wait for land from then
     /// on, each wait past a frame with a `WakeReason::PAINT` signal. Until
-    /// then the window
-    /// waits for no raster and its slots stay pending, so a test sees a
-    /// frame before the landing and one after. False when another holds
+    /// then the window waits for no raster and its slots stay pending, so
+    /// a test sees a frame before the landing and one after. False when another holds
     /// the device's worker (the device is the process's; a harness's
     /// worker is stopped and joined as the harness drops).
     pub fn start_glyphs(&mut self, fonts: &Arc<FontLibrary>) -> bool {
@@ -927,10 +926,10 @@ impl Harness {
 
     /// The display's refresh period changes to `period`: the window gets
     /// `FrameIntervalChanged` at the next step, and the steps from the
-    /// clock's vsync on are `period` apart
-    /// ([`HeadlessLoop::change_period`]).
-    pub fn change_period(&mut self, period: Duration) {
-        self.driver.change_period(period);
+    /// last vsync on are `period` apart. Returns that vsync, the new grid's
+    /// origin ([`HeadlessLoop::change_period`]).
+    pub fn change_period(&mut self, period: Duration) -> Instant {
+        self.driver.change_period(period)
     }
 
     /// A paced window's display reaches the glass `depth` refreshes after

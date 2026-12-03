@@ -15,9 +15,10 @@
 //!   to the worker's low queue as the window opens, before its UI thread
 //!   starts ([`prewarm`]).
 //! - **The window** ([`wire`]): the renderer's glyph waker, a
-//!   `WakeReason::PAINT` signal to the UI thread, whose frame lands the rasters that came after their frame stopped
-//!   waiting (the landing branch of `CoreWindow`'s frame). The renderer
-//!   draws at the window's scale ([`Drawing::new`], `CoreWindow::resize`).
+//!   `WakeReason::PAINT` signal to the UI thread, whose frame lands the
+//!   rasters that came after their frame stopped waiting (the landing
+//!   branch of `CoreWindow`'s frame). The renderer draws at the window's
+//!   scale ([`Drawing::new`], `CoreWindow::resize`).
 
 use std::sync::Arc;
 use std::thread::JoinHandle;

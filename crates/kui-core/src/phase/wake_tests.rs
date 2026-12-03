@@ -583,7 +583,7 @@ fn a_wake_moved_out_of_view_waits_and_paints_when_moved_back() {
 /// A pending wake hidden by its parent's Measure (unmeasured: size 0, its
 /// kept origin still in view), directly or with its parent, is culled: no
 /// frame comes for it and no fire paints it, an every-frame waker's
-/// included (F-607). Measured again past its time, it paints in that
+/// included. Measured again past its time, it paints in that
 /// frame, once.
 #[test]
 fn a_hidden_wake_asks_no_frame_and_paints_when_shown() {
@@ -620,6 +620,45 @@ fn a_hidden_wake_asks_no_frame_and_paints_when_shown() {
             assert_eq!(w.paints(node), paints + 1, "{name}: once");
         }
     }
+}
+
+/// A hidden wake that is asked again comes back when shown: a seconds
+/// clock hidden past its tick ticks again from the showing frame, and an
+/// every-frame waker takes every frame again.
+#[test]
+fn a_hidden_wake_asked_again_resumes_when_shown() {
+    let mut w = W::new();
+    let gate = w.gate();
+    let clock = w.mount_under(Some(gate), Ask::NextSecond);
+    w.frame(Duration::ZERO);
+    assert_eq!(w.next(), Some(Duration::from_secs(1)));
+    w.show(gate, false);
+    w.frame(500 * MS);
+    assert_eq!(w.next(), None, "hidden");
+    w.frame(Duration::from_millis(1_500));
+    let paints = w.paints(clock);
+    w.show(gate, true);
+    w.frame(Duration::from_millis(2_500));
+    assert_eq!(w.paints(clock), paints + 1, "painted when shown");
+    assert_eq!(w.next(), Some(Duration::from_secs(3)), "back in view");
+    w.frame(Duration::from_secs(3));
+    assert_eq!(w.paints(clock), paints + 2, "it ticks");
+    assert_eq!(w.next(), Some(Duration::from_secs(4)));
+
+    let mut w = W::new();
+    let gate = w.gate();
+    let every = w.mount_under(Some(gate), Ask::NextFrame);
+    w.frame(Duration::ZERO);
+    w.show(gate, false);
+    w.frame(8 * MS);
+    w.frame(16 * MS);
+    let paints = w.paints(every);
+    w.show(gate, true);
+    for frame in 3..=5 {
+        w.frame(frame * 8 * MS);
+    }
+    assert_eq!(w.paints(every), paints + 3, "every frame again");
+    assert_eq!(w.next(), Some(40 * MS));
 }
 
 /// A wake first asked while its node is hidden (its Paint ran in the

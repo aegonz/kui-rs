@@ -1819,19 +1819,41 @@ fn show_gate(phases: &mut Phases, gate: NodeId, show: bool) {
 }
 
 /// A loop on a node its parent stops measuring (hidden: its kept origin
-/// still inside the viewport) is culled as one scrolled out is: zero
-/// frames, no deadline and no Props until it is measured again (F-607).
+/// still inside its scroll port and the viewport) is culled as one
+/// scrolled out is: zero frames, no deadline and no Props, through a
+/// scroll in Props too, until it is measured again.
 #[test]
 fn a_loop_hidden_by_its_parents_measure_requests_zero_frames_until_shown() {
     let mut phases = Phases::new(Config::default(), || {}, ());
     phases.set_viewport(320, 240, 1.0);
     let runs = Arc::new(AtomicUsize::new(0));
-    let (gate, child) = {
+    let (offset_st, gate, child) = {
         let mut lease = phases.lease();
         let root = lease.root();
-        let gate = lease
+        let offset_st = lease.insert_state(|cx| ScrollOffsetState { y: cx.local(0.0) });
+        let port_spec = MountSpec {
+            rows: 1,
+            ..MountSpec::new(NodeKind::new(77))
+                .segment(SegmentSpec {
+                    overlay: false,
+                    root: true,
+                })
+                .child_row(0)
+        };
+        let port = lease
             .mount(
                 Some(root),
+                At::End,
+                port_spec,
+                ClipPortBody {
+                    offset_y: offset_st,
+                    child_y: 0.0,
+                },
+            )
+            .unwrap();
+        let gate = lease
+            .mount(
+                Some(port),
                 At::End,
                 MountSpec::new(NodeKind::new(78)),
                 GateBody { show: true },
@@ -1848,7 +1870,7 @@ fn a_loop_hidden_by_its_parents_measure_requests_zero_frames_until_shown() {
                 },
             )
             .unwrap();
-        (gate, child)
+        (offset_st, gate, child)
     };
     let mut delta = FrameDelta::with_capacity(CAP);
     phases.frame(true, &mut delta);
@@ -1879,12 +1901,27 @@ fn a_loop_hidden_by_its_parents_measure_requests_zero_frames_until_shown() {
     phases.frame_sampled(false, t2, &mut delta);
     assert_eq!(runs.load(Ordering::Relaxed), 0, "hidden: no Props");
 
-    show_gate(&mut phases, gate, true);
-    let t3 = t2 + Duration::from_millis(100);
+    // A scroll in Props, still inside the port: the loop stays culled.
+    phases
+        .lease()
+        .update(offset_st, |st, marks| st.y.set(marks, 10.0));
+    let t3 = t2 + Duration::from_millis(50);
     delta.reset();
     phases.frame_sampled(false, t3, &mut delta);
+    let t4 = t3 + Duration::from_millis(50);
+    assert!(!phases.wants_frame_at(t4), "hidden, scrolled: no frame");
+    assert_eq!(phases.next_anim_deadline(t4), None, "hidden, scrolled");
+    assert_eq!(
+        runs.load(Ordering::Relaxed),
+        0,
+        "hidden, scrolled: no Props"
+    );
+
+    show_gate(&mut phases, gate, true);
+    delta.reset();
+    phases.frame_sampled(false, t4, &mut delta);
     assert!(
-        phases.wants_frame_at(t3) || phases.next_anim_deadline(t3).is_some(),
+        phases.wants_frame_at(t4) || phases.next_anim_deadline(t4).is_some(),
         "shown again: the loop resumes"
     );
 }
