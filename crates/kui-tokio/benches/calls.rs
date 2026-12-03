@@ -95,7 +95,8 @@ impl Row {
                 scope: Untracked::new(scope),
             });
             lease.own_inbox(acks, st, |s: &mut Desk, marks, ack| {
-                ack.apply(&mut s.rows, marks);
+                // This desk reads no late answer.
+                let _ = ack.apply(&mut s.rows, marks);
             });
             st
         });

@@ -672,7 +672,8 @@ fn keyed_rounds(plant: Option<u64>) -> (u64, u64, u64) {
             scope: Untracked::new(scope),
         });
         lease.own_inbox(acks, st, |s: &mut Keyed, marks, ack| {
-            ack.apply(&mut s.rows, marks);
+            // This desk reads no late answer.
+            let _ = ack.apply(&mut s.rows, marks);
         });
         st
     });

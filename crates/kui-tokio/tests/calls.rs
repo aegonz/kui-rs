@@ -24,13 +24,16 @@
 //!   the calls are made with `direct_wake`.
 //! - F-603: a create cancelled after its call answered still names its
 //!   order (its late answer read, its id learnt, its stream event matched),
-//!   also when that answer waited in the server for a full inbox; a row
-//!   whose outcome is unknown or that learnt an id is never taken by
-//!   another key; starts and cancels racing the close on real threads; a
-//!   start untaken at the hard cancel, or behind a handler that panics in
-//!   its synchronous call, is answered `Closed` and never runs, and that
-//!   handler's row fails `Lost`; a drained `Closed` behind a full inbox cut
-//!   by the hard cancel ends `Lost`; a start refused `Backlog` never runs.
+//!   also when that answer waited in the server for a full inbox (two such
+//!   on one row, both kept) or the server's last ack folded into it; a
+//!   settled ack hands out no late answer; a row whose outcome is unknown
+//!   or that learnt an id is never taken by another key, and after the
+//!   server's death a full table refuses `Closed`; starts and cancels
+//!   racing the close on real threads; a start untaken at the hard cancel,
+//!   or behind a handler that panics in its synchronous call, is answered
+//!   `Closed` and never runs, and that handler's row fails `Lost`; a
+//!   drained `Closed` behind a full inbox cut by the hard cancel ends
+//!   `Lost`; a start refused `Backlog` never runs.
 
 use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -89,10 +92,17 @@ fn order_id(value: &str) -> Option<u32> {
 /// The ack inbox's apply: settle, then learn the order id an answer names
 /// (`tsm-<id>`), a settled row's or a late one's (a create cancelled after
 /// its call answered, found by the desk's record of its request), and adopt
-/// the events held for it.
+/// the events held for it. It asks every ack for a late answer, so one
+/// handed out with a settle would show in `late`.
 fn on_ack(s: &mut Desk, marks: &mut kui_core::phase::Marks, ack: &mut Ack<String, String>) {
     let applied = ack.apply(&mut s.rows, marks);
     s.applied.get_mut().push(applied);
+    let late = ack.late().map(|(req, late)| (req, late.clone()));
+    assert_eq!(ack.take_late(), late, "take_late takes what late reads");
+    assert_eq!(ack.take_late(), None, "once");
+    if let Some(late) = &late {
+        s.late.get_mut().push(late.clone());
+    }
     let named = match applied {
         Applied::Settled(key) | Applied::Gone(Some(key)) => {
             let found = s
@@ -105,11 +115,10 @@ fn on_ack(s: &mut Desk, marks: &mut kui_core::phase::Marks, ack: &mut Ack<String
             s.outcomes.get_mut().extend(found);
             id.map(|id| (key, id))
         }
-        Applied::Stale { .. } | Applied::Gone(None) => ack.take_late().and_then(|(req, late)| {
-            let id = late.as_ref().ok().and_then(|v| order_id(v));
-            s.late.get_mut().push((req, late));
+        Applied::Stale { .. } | Applied::Gone(None) => late.and_then(|(req, late)| {
+            let id = late.as_ref().ok().and_then(|v| order_id(v))?;
             let key = s.sent.get_mut().iter().find(|(r, ..)| *r == req)?.1;
-            id.map(|id| (key, id))
+            Some((key, id))
         }),
     };
     let Some((key, id)) = named else {
@@ -796,7 +805,7 @@ fn learn_refuses_a_key_another_row_holds_and_a_second_second_key() {
 
 /// A panicking handler ends the server: every pending row fails `Lost`
 /// (the held one too), and the next start is refused `Closed`, changing
-/// nothing (F-603's ruling): no row is made, and a `Lost` row re-armed by
+/// nothing (F-603): no row is made, and a `Lost` row re-armed by
 /// its own key keeps its `Lost`, so it never reads "never sent" for a
 /// request that reached its handler.
 #[test]
@@ -1207,7 +1216,8 @@ fn a_wedged_runtime_never_stalls_the_ui() {
             tasks: Untracked::new(tasks),
         });
         lease.own_inbox(acks, st, |s: &mut Wedged, marks, ack| {
-            ack.apply(&mut s.rows, marks);
+            // This desk reads no late answer.
+            let _ = ack.apply(&mut s.rows, marks);
         });
         st
     });
@@ -1361,7 +1371,7 @@ fn hold(runtime: &tokio::runtime::Runtime) -> mpsc::Sender<()> {
     release
 }
 
-/// F-603 (2): a create cancelled after its call answered still names its
+/// F-603: a create cancelled after its call answered still names its
 /// order. Its 201 (`tsm-9`) waits in the ack inbox when the desk cancels the
 /// press, and a fill for order 9 comes on the stream meanwhile. The frame
 /// applies the ack as stale with its request; the desk takes the late
@@ -1414,32 +1424,33 @@ fn a_create_cancelled_after_its_call_answered_still_names_its_order() {
     );
 }
 
-/// F-603 (2), the answer still in the server's hand. One row, so an inbox
+/// F-603: the answers still in the server's hand. One row, so an inbox
 /// of one ack: A1's answer fills the inbox and A2's is refused (the sender
 /// keeps it); A3 then answers into its slot, and the desk cancels A3 while
-/// that answer waits. The server keeps it as the slot's late answer, so A4
-/// runs at once; the frames apply A1, A2 and A3 as stale, each read late,
-/// and A4 settles the row.
+/// that answer waits, then A4 the same, with A3's still unpushed. The server
+/// keeps both, in order, so A5 runs at once; the frames apply A1 to A4 as
+/// stale, each read late, and A5 settles the row.
 #[test]
 fn an_answer_waiting_for_a_full_inbox_when_its_cancel_is_taken_is_read_late() {
     let runtime = workers(2);
     let started = Arc::new(Mutex::new(Vec::new()));
     let mut rig = Rig::new(&runtime, 1, Serve::default(), false, echo(&started));
-    for n in 1..=3_u64 {
+    for n in 1..=4_u64 {
         let body = format!("tsm-{n}");
         assert_eq!(rig.start(Press(1), &body), Ok(ReqId::new(n)));
         logged(&started, n as usize);
         std::thread::sleep(Duration::from_millis(20));
         assert_eq!(rig.cancel(Press(1)), Ok(Some(ReqId::new(n))));
     }
-    assert_eq!(rig.start(Press(1), "tsm-4"), Ok(ReqId::new(4)));
-    assert_eq!(rig.settled(Press(1)), ready(4, "tsm-4"));
+    assert_eq!(rig.start(Press(1), "tsm-5"), Ok(ReqId::new(5)));
+    assert_eq!(rig.settled(Press(1)), ready(5, "tsm-5"));
     assert_eq!(
         rig.applied(),
         [
             Applied::Stale { req: ReqId::new(1) },
             Applied::Stale { req: ReqId::new(2) },
             Applied::Stale { req: ReqId::new(3) },
+            Applied::Stale { req: ReqId::new(4) },
             Applied::Settled(Press(1))
         ]
     );
@@ -1453,13 +1464,98 @@ fn an_answer_waiting_for_a_full_inbox_when_its_cancel_is_taken_is_read_late() {
         [
             (1, "tsm-1".to_owned()),
             (2, "tsm-2".to_owned()),
-            (3, "tsm-3".to_owned())
+            (3, "tsm-3".to_owned()),
+            (4, "tsm-4".to_owned())
         ],
         "every cancelled create's answer read late"
     );
 }
 
-/// F-603 (4): another key's start never takes a row whose outcome is
+/// F-603: a late answer the server's last ack folded into. The desk cancels
+/// a create whose 201 waits in the inbox, and the scope's hard cancel ends
+/// the server before a frame runs: its last ack folds into that 201. The
+/// frame applies it as `Gone(None)`; the desk reads the 201 late and
+/// learns order 9 on the press's row.
+#[test]
+fn a_late_answer_the_last_ack_folded_into_is_read_late() {
+    let runtime = workers(2);
+    let started = Arc::new(Mutex::new(Vec::new()));
+    let mut rig = Rig::new(&runtime, 1, Serve::default(), false, echo(&started));
+    assert_eq!(rig.start(Press(1), "tsm-9"), Ok(ReqId::new(1)));
+    logged(&started, 1);
+    std::thread::sleep(Duration::from_millis(20));
+    assert_eq!(rig.cancel(Press(1)), Ok(Some(ReqId::new(1))));
+    rig.update(|s| s.tasks.get_mut().cancel());
+    let until = Instant::now() + SOON;
+    while rig.read(|s, lease| s.tasks.get(lease).live()) > 0 {
+        assert!(Instant::now() < until, "the server's task lived on");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    rig.gone();
+    assert_eq!(rig.applied(), [Applied::Gone(None)]);
+    assert_eq!(rig.late(), [(ReqId::new(1), Ok("tsm-9".to_owned()))]);
+    assert_eq!(
+        rig.table(),
+        [(Press(1), Some(Order(9)), ReqId::new(1), Remote::Idle)],
+        "order 9 learnt on the cancelled press's row"
+    );
+}
+
+/// A settled ack never hands out a late answer: a re-arm that replaces a
+/// shown value settles with that value left in its ack, and the desk, which
+/// asks every ack, reads none.
+#[test]
+fn a_settled_ack_hands_out_no_late_answer() {
+    let runtime = workers(2);
+    let started = Arc::new(Mutex::new(Vec::new()));
+    let mut rig = Rig::new(&runtime, 1, Serve::default(), false, echo(&started));
+    assert_eq!(rig.start(Press(1), "a"), Ok(ReqId::new(1)));
+    assert_eq!(rig.settled(Press(1)), ready(1, "a"));
+    assert_eq!(rig.start(Press(1), "b"), Ok(ReqId::new(2)));
+    assert_eq!(rig.settled(Press(1)), ready(2, "b"));
+    assert_eq!(
+        rig.applied(),
+        [Applied::Settled(Press(1)), Applied::Settled(Press(1))]
+    );
+    assert_eq!(rig.late(), [], "no late answer");
+}
+
+/// After the server has gone, a table full of the rows it failed `Lost`
+/// (kept for their unknown outcome) refuses a new key `Closed`, not
+/// `Full`: the service has stopped. Nothing changes.
+#[test]
+fn a_full_table_after_the_server_has_gone_refuses_a_new_key_closed() {
+    let runtime = workers(2);
+    let started = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&started);
+    let mut rig = Rig::new(
+        &runtime,
+        2,
+        Serve::default(),
+        false,
+        move |_, body: String| {
+            log.lock().expect("the log").push(body.clone());
+            async move {
+                std::future::pending::<()>().await;
+                Ok(body)
+            }
+        },
+    );
+    assert_eq!(rig.start(Press(1), "a"), Ok(ReqId::new(1)));
+    assert_eq!(rig.start(Press(2), "b"), Ok(ReqId::new(2)));
+    // Both calls run before the end, so their outcome is unknown.
+    rig.harness.step();
+    logged(&started, 2);
+    rig.update(|s| s.tasks.get_mut().cancel());
+    rig.gone();
+    assert_eq!(rig.failed(Press(1)), Failure::Lost);
+    assert_eq!(rig.failed(Press(2)), Failure::Lost);
+    let before = rig.table();
+    assert_eq!(rig.start(Press(3), "c"), Err(Refused::Closed));
+    assert_eq!(rig.table(), before, "nothing changed");
+}
+
+/// F-603: another key's start never takes a row whose outcome is
 /// unknown (`TimedOut` here) or that learnt the server's id: the table
 /// refuses `Full` and changes nothing. Once the desk forgets the timed-out
 /// row, the start takes it; a key's own row is still re-armed.
@@ -1652,12 +1748,14 @@ fn race_round(runtime: &tokio::runtime::Runtime, round: u64) -> [usize; 3] {
         assert!(!ran.contains(body), "round {round}: refused {body} ran");
     }
     let mut answered_closed = 0;
+    let mut answered = Vec::new();
     for (applied, row) in &acks {
         let req = match (applied, row) {
             (Applied::Stale { req }, _) => *req,
             (_, Some(Remote::Ready { req, .. } | Remote::Failed { req, .. })) => *req,
             _ => continue,
         };
+        answered.push(req.get());
         let body = sent
             .iter()
             .find(|(r, _)| *r == req)
@@ -1675,11 +1773,14 @@ fn race_round(runtime: &tokio::runtime::Runtime, round: u64) -> [usize; 3] {
             answered_closed += 1;
         }
     }
+    answered.sort_unstable();
+    let twice: Vec<_> = answered.windows(2).filter(|w| w[0] == w[1]).collect();
+    assert!(twice.is_empty(), "round {round}: answered twice: {twice:?}");
     assert!(harness.edit(|lease| lease.remove_state(st)));
     [ran.len(), refused.len(), answered_closed]
 }
 
-/// F-603 (5): starts and cancels race the soft cancel's close on real
+/// F-603: starts and cancels race the soft cancel's close on real
 /// threads. Each of 60 rounds runs a table of four rows on two workers; a
 /// third thread cancels the server's scope at a different point of the
 /// round, while the UI thread starts every settled key and cancels some
@@ -1688,7 +1789,13 @@ fn race_round(runtime: &tokio::runtime::Runtime, round: u64) -> [usize; 3] {
 ///   as it was, and a refused start never ran;
 /// - every row that settled `Closed` was a start the handler never got;
 /// - every ack names a request a start returned (a refused stamp never
-///   reaches the server), and no row is left pending.
+///   reaches the server), no request is answered twice, and no row is left
+///   pending.
+///
+/// The drained-`Closed` path is reached in some rounds only (a count is
+/// printed, not asserted). The server's drop is not raced here (the 5 s
+/// grace lets every call answer first): its paths are pinned by the
+/// deterministic tests below and the queue's loom model.
 #[test]
 fn starts_and_cancels_racing_the_close_on_real_threads_change_nothing_when_refused() {
     let runtime = workers(2);
@@ -1706,7 +1813,7 @@ fn starts_and_cancels_racing_the_close_on_real_threads_change_nothing_when_refus
     eprintln!("race: {ran} ran, {refused} refused, {closed} answered Closed");
 }
 
-/// F-603 (5): the scope's hard cancel (no grace) ends the server with A's
+/// F-603: the scope's hard cancel (no grace) ends the server with A's
 /// call in flight and B's start still in the queue. The server's drop
 /// answers B `Closed` (its handler never got it) and fails A `Lost`.
 #[test]
@@ -1752,7 +1859,7 @@ fn a_start_untaken_at_the_hard_cancel_fails_closed_and_the_call_in_flight_lost()
     assert_eq!(bodies, ["a"], "b never ran");
 }
 
-/// F-603 (5): a handler that panics in its synchronous call, before its
+/// F-603: a handler that panics in its synchronous call, before its
 /// future exists, fails its own row `Lost` (its call may have begun); the
 /// start queued behind it, which the server never took, is answered
 /// `Closed` by the server's drop and never runs. Both starts are sent while
@@ -1793,7 +1900,7 @@ fn a_handler_panicking_in_its_synchronous_call_fails_lost_and_the_start_behind_i
     );
 }
 
-/// F-603 (5): the soft cancel's drain answers a queued start `Closed`, but
+/// F-603: the soft cancel's drain answers a queued start `Closed`, but
 /// the ack inbox is full (two rows: A's stale answer and A's second), so
 /// that answer waits in the server; the hard cancel at the grace ends the
 /// server with it in hand. The server's last ack folds into the full inbox,
@@ -1843,7 +1950,7 @@ fn a_drained_closed_behind_a_full_inbox_cut_by_the_hard_cancel_ends_lost() {
     assert_eq!(*started.lock().expect("the log"), ["first", "second"]);
 }
 
-/// F-603 (5): a start refused `Backlog` never runs. The runtime's one
+/// F-603: a start refused `Backlog` never runs. The runtime's one
 /// worker is held while the desk fills the queue (a table of three rows,
 /// a queue of eight: two starts, then three start-and-cancel pairs) and one
 /// more start is refused `Backlog`, its row unchanged. Released, the server
