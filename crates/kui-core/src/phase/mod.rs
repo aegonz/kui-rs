@@ -2711,13 +2711,13 @@ impl Phases {
     ///
     /// A node its parent's run did not measure is hidden (unmeasured: no
     /// committed entry, size 0, its offset kept) and out of view wherever
-    /// its kept origin lies (F-607): a hidden clock, every-frame waker or
-    /// loop asks for no frame. Hiding and showing it again both list it as
-    /// resized, which re-tests the culling.
+    /// its kept origin lies: a hidden clock, every-frame waker or loop asks
+    /// for no frame. Hiding and showing it again both list it as resized,
+    /// which re-tests the culling.
     ///
     /// Unconfigured headless viewports (`viewport == 0x0` with no clipping
-    /// ancestor) treat mounted nodes as visible so layout-free unit tests keep
-    /// running.
+    /// ancestor) treat mounted, measured nodes as visible so layout-free unit
+    /// tests keep running.
     fn node_in_view(
         table: &NodeTable,
         entries: &[Entry],
@@ -2732,8 +2732,14 @@ impl Phases {
         let index = node.index() as usize;
         let self_rect = rects[index];
         let zero_area = self_rect[2] <= 0.0 || self_rect[3] <= 0.0;
-        // An unmeasured node's size is 0: a sized one (a scroll's pending
-        // wakes, each view test) pays one branch on a flag it computed.
+        // An unmeasured node's size is 0 (unmeasure zeroes it with its
+        // entry; Place writes offsets only): a sized one, such as a
+        // scroll's pending wakes at each view test, pays one branch on a
+        // flag it computed.
+        debug_assert!(
+            zero_area || entries[index].committed.is_some(),
+            "{node:?} is unmeasured with a size"
+        );
         if zero_area && entries[index].committed.is_none() {
             return false;
         }

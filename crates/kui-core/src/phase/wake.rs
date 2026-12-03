@@ -196,7 +196,9 @@ impl Wakes {
     /// Store `slot`'s wake `ask` (its node's Paint returned it; [`NONE`]
     /// clears). `in_view` tests the node when the wake turns pending.
     /// Returns the change in pending entries' count: `1` (from none), `-1`
-    /// (to none) or `0`.
+    /// (to none) or `0`. Inlined into its one caller, so a store that does
+    /// not turn pending builds no closure for the view test it skips.
+    #[inline]
     pub(crate) fn store(&mut self, slot: u32, ask: i64, in_view: impl FnOnce() -> bool) -> i8 {
         let index = slot as usize;
         let old = self.at[index];

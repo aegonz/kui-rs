@@ -1604,10 +1604,10 @@ impl CoreWindow {
     /// ([`FrameDelta::target`]), so the overlay band's emitters draw at the
     /// time the animations sampled. A frame that shows nothing still applies
     /// and renders its empty delta when glyph rasters its slots wait for have
-    /// landed (the glyph waker's `WakeReason::PAINT` asks for it), and when a band
-    /// emitter is due at its time or an owed repaint presents it: an emitter
-    /// moves with no delta, so the empty one carries the frame's time to the
-    /// renderer, which redraws the band alone. A clean build between a slow
+    /// landed (the glyph waker's `WakeReason::PAINT` asks for it), and when a
+    /// band emitter is due at its time or an owed repaint presents it: an
+    /// emitter moves with no delta, so the empty one carries the frame's time
+    /// to the renderer, which redraws the band alone. A clean build between a slow
     /// loop's steps draws no band and presents nothing.
     /// Returns whether the loop acquires and presents it
     /// ([`Present::decide`]) together with the classified render outcome

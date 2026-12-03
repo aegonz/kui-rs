@@ -6,9 +6,10 @@
 //!   time the window's thread wakes, so a wake costs the idle window this
 //!   much each time: the wake's part is one load (the earliest is kept
 //!   exact). A linear scan of the entries planted in `Wakes::earliest`
-//!   (MT-7a's p1) read +305 % against an A/A pair within ±0.69 %, by hand
-//!   (the KUI orchestrator's `claude-review/mt7a-ultra/evidence/`,
-//!   2026-12-03); the timing tool does not run this row.
+//!   read 83.4 ns a call against 20.6 ns, +305 %, where A/A runs across
+//!   rebuilds stayed within 5 %, by hand (the KUI orchestrator's
+//!   `claude-review/mt7a-ultra/evidence/`, 2026-12-03); the timing tool
+//!   does not run this row.
 //!
 //! The row prints one `[alloc-totals]` record over a fixed sample of calls
 //! after a warm-up, so its counts are exact: perfcheck gates its

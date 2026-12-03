@@ -117,10 +117,15 @@ impl Add<Duration> for FrameInstant {
 
     /// `by` later, at most 292 years: a longer `by` (a good-till-cancelled
     /// ticket's `Duration::MAX`) gives an instant whose wake never comes
-    /// due, never a panic (an abort in release). A clock 292 years from
-    /// its own end, which no platform's has, would keep `self`.
+    /// due, never a panic (an abort in release). Only a clock within 292
+    /// years of its own end could fail the add (std's `Instant` holds 2^63
+    /// seconds on every platform): a debug build stops there, and a release
+    /// build keeps `self`, a wake due now (the next frame), the busy side.
     fn add(self, by: Duration) -> Self {
-        Self(self.0.checked_add(by.min(FAR)).unwrap_or(self.0))
+        Self(self.0.checked_add(by.min(FAR)).unwrap_or_else(|| {
+            debug_assert!(false, "{self:?} + {by:?}: the clock's range ends");
+            self.0
+        }))
     }
 }
 

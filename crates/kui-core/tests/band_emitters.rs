@@ -15,7 +15,7 @@ use kui_core::band::{MAX_ONESHOT_LIFE_MS, MAX_WINDOW_EMITTERS, MAX_WINDOW_PARTIC
 use kui_core::cells::Local;
 use kui_core::input::{Input, Pending, Point, Stamp};
 use kui_core::layout::Size;
-use kui_core::node::{MountSpec, NodeId, NodeKind, SegmentSpec};
+use kui_core::node::{LaneBits, MountSpec, NodeId, NodeKind, SegmentSpec};
 use kui_core::phase::{
     Action, ActionCx, BUILD, Body, BuildCx, Config, DemandClass, MEASURE, MeasureCx, PAINT, PLACE,
     PROPS, Phases, PlaceCx, PropsCx, Rd, StateId, lane,
@@ -1382,6 +1382,95 @@ fn culled_band_loop_outside_scroll_port_requests_zero_frames_and_resumes_on_scro
         None
     );
     assert!(!phases.wants_frame_at(t2 + Duration::from_millis(20)));
+}
+
+/// A parent that measures its first child only while `show` is set: how
+/// KUI hides a child (unmeasured, size 0, its offset kept).
+struct BandGate {
+    show: bool,
+}
+
+impl Body for BandGate {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        if self.show
+            && let Some(child) = cx.first_child()
+        {
+            let _ = cx.measure(child, cx.constraints());
+        }
+        Size::new(200.0, 100.0)
+    }
+}
+
+/// A band loop whose owner its parent stops measuring (hidden, its kept
+/// origin still in the viewport) leaves the band in the hiding frame and
+/// asks for no frame; measured again, it is published in the showing frame.
+#[test]
+fn a_band_loop_hidden_by_its_parents_measure_leaves_the_band_until_shown() {
+    let mut phases = Phases::new(Config::default(), || {}, ());
+    phases.set_viewport(320, 240, 1.0);
+    let (gate, child) = {
+        let mut lease = phases.lease();
+        let root = lease.root();
+        let gate = lease
+            .mount(
+                Some(root),
+                At::End,
+                MountSpec::new(NodeKind::new(90)),
+                BandGate { show: true },
+            )
+            .unwrap();
+        let child = lease
+            .mount(
+                Some(gate),
+                At::End,
+                MountSpec::new(NodeKind::new(91)),
+                SizedLeaf(Size::new(80.0, 32.0)),
+            )
+            .unwrap();
+        (gate, child)
+    };
+    let show = |phases: &mut Phases, show: bool| {
+        let mut lease = phases.lease();
+        lease.body_mut::<BandGate>(gate).expect("a gate").show = show;
+        lease.dirty(gate, LaneBits::from_bits(1 << MEASURE));
+    };
+    let mut delta = FrameDelta::with_capacity(CAP);
+    phases.frame(true, &mut delta);
+
+    let t0 = Instant::now();
+    let ns0 = 1_000_000_000_u64;
+    assert!(phases.lease().band().play(child, 0, ring_rec(0, 33)));
+    let seg_id = phases.band_segment_id().unwrap();
+    step_frame(&mut phases, false, t0, ns0, &mut delta);
+    let recs = band_records_in(&delta, seg_id).expect("shown: the loop is published");
+    assert_eq!(recs.len(), 1);
+    assert!(phases.next_anim_deadline(t0).is_some());
+
+    show(&mut phases, false);
+    let t1 = t0 + Duration::from_millis(100);
+    let ns1 = ns0 + 100_000_000;
+    step_frame(&mut phases, false, t1, ns1, &mut delta);
+    assert_eq!(
+        delta.removed(),
+        &[seg_id],
+        "hidden: removed in the hiding frame"
+    );
+    let later = t1 + Duration::from_millis(20);
+    assert_eq!(
+        phases.next_anim_deadline(later),
+        None,
+        "hidden: no deadline"
+    );
+    assert!(!phases.wants_frame_at(later), "hidden: no frame");
+
+    show(&mut phases, true);
+    let t2 = t1 + Duration::from_millis(100);
+    let ns2 = ns1 + 100_000_000;
+    step_frame(&mut phases, false, t2, ns2, &mut delta);
+    let recs =
+        band_records_in(&delta, seg_id).expect("shown again: published in the showing frame");
+    assert_eq!(recs.len(), 1);
+    assert!(phases.next_anim_deadline(t2).is_some());
 }
 
 #[test]
