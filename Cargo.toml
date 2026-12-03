@@ -26,6 +26,7 @@ kui-oracle = { path = "crates/kui-oracle" }
 kui-records = { path = "crates/kui-records" }
 kui-render = { path = "crates/kui-render" }
 kui-text = { path = "crates/kui-text" }
+kui-time = { path = "crates/kui-time" }
 kui-tokio = { path = "crates/kui-tokio" }
 kui-theme-rubber = { path = "crates/kui-theme-rubber" }
 kui-theme-trough = { path = "crates/kui-theme-trough" }
@@ -45,6 +46,19 @@ tracing = { version = "0.1", features = ["release_max_level_warn"] }
 bytemuck = { version = "1", features = ["derive"] }
 cosmic-text = "0.19"
 unicode-segmentation = "1"
+# The clock's time zones (kui-time, MT-8): Jiff's bundled tzdb, always, so
+# every machine reads the same rules, and the system zone (`tz-system`),
+# without which `TimeZone::system()` is `Etc/Unknown`, shown as UTC. The
+# other features are main's: `std`, the fat zone data and inlining. At least
+# 0.2.43, the first with `tz::reset_system_time_zone_cache` (kui-time's
+# `refresh_local`); 0.2.46 is what the plan read.
+jiff = { version = "0.2.46", default-features = false, features = [
+    "std",
+    "tz-fat",
+    "tz-system",
+    "tzdb-bundle-always",
+    "perf-inline",
+] }
 rustc-hash = "2"
 smallvec = "1"
 uuid = { version = "1", features = ["v7"] }

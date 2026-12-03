@@ -1,0 +1,34 @@
+[package]
+name = "kui-time"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "KUI's clock time: a zone's UTC offset cached between its transitions (Jiff's bundled tzdb and the system zone), and a time of day written as ASCII into a fixed buffer"
+license.workspace = true
+repository.workspace = true
+keywords = ["gui", "time", "timezone", "kui"]
+categories = ["gui", "date-and-time"]
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# std and Jiff only: kui-core's `tests/dependency_gate.rs` holds this crate
+# to the leaf rule (`LEAVES`: no KUI crate) and its direct dependencies to an
+# exact list (`LEAF_DIRECT`).
+[dependencies]
+# Zone rules and transitions, the bundled tzdb and the system zone.
+jiff.workspace = true
+
+[dev-dependencies]
+# The allocation tests' and the bench row's counting allocator.
+kui-counters.workspace = true
+# The bench row's `[alloc-totals]` line.
+kui-perf-schema.workspace = true
+criterion.workspace = true
+
+# `time/format` for `cargo perfcheck`: an offset read and a time of day
+# written, per call.
+[[bench]]
+name = "format"
+harness = false

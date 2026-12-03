@@ -23,6 +23,11 @@ testing = ["kui-host/testing", "dep:kui-counters", "kui-text/testing", "kui-rend
 # loop's wakes, builds, frames, ingests and replans), and on-screen
 # measurement hooks (`CoreWindow::attach_timings`, `CoreWindow::set_frame_probe`).
 metrics = ["kui-host/metrics"]
+# The clock's zone data (kui-time): `run` loads Jiff's bundled tzdb and
+# resolves the system zone on a worker at start (`kui_time::prewarm`), so a
+# clock's first frame parses nothing. Off by default; the facade's `clock`
+# turns it on.
+clock = ["dep:kui-time"]
 
 [dependencies]
 kui-core.workspace = true
@@ -47,6 +52,8 @@ kui-counters = { workspace = true, optional = true }
 kui-text.workspace = true
 # The oracle's drawing side compares records as bytes (`testing`).
 bytemuck = { workspace = true, optional = true }
+# The clock's zone data, prewarmed at start (`clock`).
+kui-time = { workspace = true, optional = true }
 
 [dev-dependencies]
 # The tests run the harness.

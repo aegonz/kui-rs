@@ -31,6 +31,10 @@
 //!   inboxes, the outbox the UI sends to them through without waiting, and
 //!   calls, whose [`Remote`](prelude::Remote) state and
 //!   [`Failure`](prelude::Failure) the prelude holds with no feature.
+//! - With the `clock` feature (on by default), `kui::time` (kui-time): a
+//!   zone's UTC offset cached between its transitions and a time of day
+//!   written as ASCII into a fixed buffer, for a clock or a time column;
+//!   [`App`]'s run loads the zone data on a worker at start.
 //!
 //! Glob the modules, never `kui::*`: that would bring [`core`] into scope,
 //! and a path that starts `core::` would then mean kui-core rather than
@@ -273,6 +277,8 @@ pub use kui_records as records;
 pub use kui_text as text;
 #[cfg(feature = "default-theme")]
 pub use kui_theme_rubber as theme_rubber;
+#[cfg(feature = "clock")]
+pub use kui_time as time;
 #[cfg(feature = "tokio")]
 pub use kui_tokio as tokio;
 pub use kui_types as types;

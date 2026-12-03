@@ -32,9 +32,10 @@ tokio = ["dep:kui-tokio"]
 # kui-reference turns them on.
 table = []
 actions = []
-# Reserved, empty until MT-8 puts the clock's crate behind it. On by
-# default.
-clock = []
+# KUI's clock time, as `kui::time` (kui-time: a zone's offset cached between
+# its transitions and a time of day written as ASCII), with its zone data
+# prewarmed at start (kui-app's `clock`). On by default.
+clock = ["dep:kui-time", "kui-app/clock"]
 
 # Exactly these KUI crates (kui-core's `tests/dependency_gate.rs`).
 [dependencies]
@@ -44,6 +45,7 @@ kui-dashboard.workspace = true
 kui-records.workspace = true
 kui-text.workspace = true
 kui-theme-rubber = { workspace = true, optional = true }
+kui-time = { workspace = true, optional = true }
 kui-tokio = { workspace = true, optional = true }
 kui-types.workspace = true
 kui-widgets.workspace = true
