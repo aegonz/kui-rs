@@ -43,8 +43,10 @@
 //!   reaches only the KUI crates below it ([`LEAVES`]): `kui-types` none,
 //!   `kui-records` and `kui-text` only `kui-types`. `kui-time` (the clock's
 //!   zones and formats, MT-8) is std and Jiff: no KUI crate. Neither the
-//!   core nor the host reaches it or Jiff; the widgets may (MT-18's clock).
-//!   The ban names crates, so
+//!   core nor the host reaches it or Jiff ([`CLOCK_CRATES`]); the widgets
+//!   may (the clock widget's edge), and so may every crate above them. A
+//!   planted widgets-to-clock edge proves that row live. The ban names
+//!   crates, so
 //!   each leaf's direct dependencies are also held to an exact list
 //!   ([`LEAF_DIRECT`]): a new one fails until it is reviewed against this
 //!   rule and listed.
@@ -93,8 +95,10 @@ use std::sync::OnceLock;
 
 use serde_json::Value;
 
-/// Crates the core must never reach: the window, the GPU, AppKit, the host,
-/// the crates above the core, and the clock's crate and its Jiff (MT-8).
+/// Crates the core must never reach: the window, the GPU, AppKit, the host
+/// and the crates above the core. The widgets, the dashboard and the looks
+/// are held to it too, so it names no crate the widgets may reach: the
+/// clock's crates are [`CLOCK_CRATES`].
 const CORE_FORBIDDEN: &[&str] = &[
     "kui-host",
     "kui-render",
@@ -113,19 +117,24 @@ const CORE_FORBIDDEN: &[&str] = &[
     "kui-reference",
     "kui-theme-rubber",
     "kui-theme-trough",
-    "kui-time",
     "kui-tokio",
     "kui-widgets",
-    "jiff",
 ];
+
+/// The clock's crate and its Jiff (MT-8): neither the core nor the host
+/// reaches them. The widgets may (the clock widget's edge), and so may every
+/// crate above the widgets, so this list is asserted for the core and the
+/// host alone and is not part of [`CORE_FORBIDDEN`], which the widgets'
+/// line also asserts.
+const CLOCK_CRATES: &[&str] = &["jiff", "kui-time"];
 
 /// The KUI crates `kui-core`'s closure may reach: the plain data and the
 /// text engine, each window's (`Config::text`), itself a leaf. A new one
 /// is a review of the core line.
 const CORE_ALLOWED: &[&str] = &["kui-records", "kui-text", "kui-types"];
 
-/// Crates the host must never reach: the core, the crates above it, and the
-/// clock's crate and its Jiff (MT-8).
+/// Crates the host must never reach: the core and the crates above it (and
+/// [`CLOCK_CRATES`], asserted beside this list).
 const HOST_FORBIDDEN: &[&str] = &[
     "kui-core",
     "kui-app",
@@ -135,10 +144,8 @@ const HOST_FORBIDDEN: &[&str] = &[
     "kui-reference",
     "kui-theme-rubber",
     "kui-theme-trough",
-    "kui-time",
     "kui-tokio",
     "kui-widgets",
-    "jiff",
 ];
 
 /// The async runtime and KUI's edge onto it: only `kui-tokio`, and the
@@ -251,22 +258,26 @@ const WIDGETS_ALLOWED: &[&str] = &[
     "kui-types",
 ];
 
-/// The KUI crates `kui-dashboard`'s closure may reach: the widgets and the
-/// core's closure. It names no look, so no theme crate.
+/// The KUI crates `kui-dashboard`'s closure may reach: the widgets and
+/// what they may reach (the clock's crate with it, once the widgets have
+/// their clock). It names no look, so no theme crate.
 const DASHBOARD_ALLOWED: &[&str] = &[
     "kui-core",
     "kui-records",
     "kui-text",
+    "kui-time",
     "kui-types",
     "kui-widgets",
 ];
 
-/// The KUI crates `kui-theme-rubber`'s closure may reach: widgets and the core
-/// closure (never GPU, host, app, or facade).
+/// The KUI crates `kui-theme-rubber`'s closure may reach: widgets and what
+/// they may reach, the clock's crate with it (never GPU, host, app, or
+/// facade).
 const THEME_RUBBER_ALLOWED: &[&str] = &[
     "kui-core",
     "kui-records",
     "kui-text",
+    "kui-time",
     "kui-types",
     "kui-widgets",
 ];
@@ -340,6 +351,7 @@ const RENDERERS: &[(&str, &[&str])] = &[
 /// The KUI crates `kui-oracle`'s closure may reach.
 const ORACLE_ALLOWED: &[&str] = &["kui-records", "kui-types"];
 
+#[derive(Clone)]
 struct Graph {
     names: HashMap<String, String>,
     edges: HashMap<String, Vec<String>>,
@@ -463,19 +475,85 @@ fn reached(graph: &Graph, root: &str) -> BTreeSet<String> {
         .collect()
 }
 
-fn assert_reaches_none(graph: &Graph, root: &str, forbidden: &[&str]) {
+/// The crates of `forbidden` that `root` reaches.
+fn hits(graph: &Graph, root: &str, forbidden: &[&str]) -> Vec<String> {
     let names = reached(graph, root);
-    let hits: Vec<&str> = forbidden
+    forbidden
         .iter()
         .copied()
         .filter(|f| names.contains(*f))
-        .collect();
+        .map(str::to_owned)
+        .collect()
+}
+
+fn assert_reaches_none(graph: &Graph, root: &str, forbidden: &[&str]) {
+    let hits = hits(graph, root, forbidden);
     assert!(hits.is_empty(), "{root} reaches {hits:?}");
+}
+
+/// `graph` with one more normal edge, `from` to `to` (both workspace
+/// members): a planted dependency the lines are run against.
+fn with_edge(graph: &Graph, from: &str, to: &str) -> Graph {
+    let mut planted = graph.clone();
+    let to = id_of(graph, to).to_owned();
+    (planted.edges.get_mut(id_of(graph, from)))
+        .unwrap_or_else(|| panic!("{from} has no node in the resolve graph"))
+        .push(to);
+    planted
+}
+
+/// What the core's line finds in `graph`: each crate of [`CORE_FORBIDDEN`]
+/// or [`CLOCK_CRATES`] that `kui-core` reaches.
+fn core_offences(graph: &Graph) -> Vec<String> {
+    let mut found = hits(graph, "kui-core", CORE_FORBIDDEN);
+    found.extend(hits(graph, "kui-core", CLOCK_CRATES));
+    found
+}
+
+/// What the host's line finds in `graph`: each crate of [`HOST_FORBIDDEN`]
+/// or [`CLOCK_CRATES`] that `kui-host` reaches.
+fn host_offences(graph: &Graph) -> Vec<String> {
+    let mut found = hits(graph, "kui-host", HOST_FORBIDDEN);
+    found.extend(hits(graph, "kui-host", CLOCK_CRATES));
+    found
+}
+
+/// What the widgets' line finds in `graph`: each crate the core may not
+/// reach (the clock's aside) and each KUI crate outside
+/// [`WIDGETS_ALLOWED`] that `kui-widgets` reaches.
+fn widgets_offences(graph: &Graph) -> Vec<String> {
+    let mut found = hits(graph, "kui-widgets", CORE_FORBIDDEN);
+    found.extend(kui_outside(
+        graph,
+        &reached(graph, "kui-widgets"),
+        WIDGETS_ALLOWED,
+    ));
+    found
+}
+
+/// What the dashboard's line finds in `graph`: each GPU or window crate,
+/// each crate the core may not reach but the widgets and the dashboard,
+/// and each KUI crate outside [`DASHBOARD_ALLOWED`] that `kui-dashboard`
+/// reaches, and the dashboard itself if the widgets reach it.
+fn dashboard_offences(graph: &Graph) -> Vec<String> {
+    let names = reached(graph, "kui-dashboard");
+    let mut found: Vec<String> = names.iter().filter(|n| gpu_or_window(n)).cloned().collect();
+    found.extend(
+        (CORE_FORBIDDEN.iter().copied())
+            .filter(|&c| c != "kui-widgets" && c != "kui-dashboard" && names.contains(c))
+            .map(str::to_owned),
+    );
+    found.extend(kui_outside(graph, &names, DASHBOARD_ALLOWED));
+    if reached(graph, "kui-widgets").contains("kui-dashboard") {
+        found.push("kui-dashboard (from kui-widgets)".to_owned());
+    }
+    found
 }
 
 #[test]
 fn the_core_reaches_no_window_gpu_or_host_crate() {
-    assert_reaches_none(graph(), "kui-core", CORE_FORBIDDEN);
+    let found = core_offences(graph());
+    assert!(found.is_empty(), "kui-core reaches {found:?}");
 }
 
 /// The control: the core does reach kui-types, so a walk that found
@@ -495,11 +573,10 @@ fn the_core_reaches_only_its_listed_kui_crates() {
 #[test]
 fn the_widgets_reach_the_core_and_nothing_the_core_may_not() {
     let graph = graph();
-    assert_reaches_none(graph, "kui-widgets", CORE_FORBIDDEN);
     let names = reached(graph, "kui-widgets");
     assert!(names.contains("kui-core"), "{names:?}");
-    let offenders = kui_outside(graph, &names, WIDGETS_ALLOWED);
-    assert!(offenders.is_empty(), "kui-widgets reaches {offenders:?}");
+    let found = widgets_offences(graph);
+    assert!(found.is_empty(), "kui-widgets reaches {found:?}");
 }
 
 /// The dashboard reaches no window, GPU or host crate, no theme crate and
@@ -514,23 +591,53 @@ fn the_dashboard_reaches_the_widgets_and_nothing_above_them() {
         names.contains("kui-widgets") && names.contains("kui-core"),
         "control: {names:?}"
     );
-    let gpu: Vec<&String> = names.iter().filter(|n| gpu_or_window(n)).collect();
-    let above: Vec<&str> = CORE_FORBIDDEN
-        .iter()
-        .copied()
-        .filter(|&c| c != "kui-widgets" && c != "kui-dashboard" && names.contains(c))
-        .collect();
-    let outside = kui_outside(graph, &names, DASHBOARD_ALLOWED);
-    assert!(
-        gpu.is_empty() && above.is_empty() && outside.is_empty(),
-        "kui-dashboard reaches gpu={gpu:?} above={above:?} outside={outside:?}"
-    );
-    assert!(!reached(graph, "kui-widgets").contains("kui-dashboard"));
+    let found = dashboard_offences(graph);
+    assert!(found.is_empty(), "kui-dashboard reaches {found:?}");
 }
 
 #[test]
 fn the_host_reaches_no_core_crate() {
-    assert_reaches_none(graph(), "kui-host", HOST_FORBIDDEN);
+    let found = host_offences(graph());
+    assert!(found.is_empty(), "kui-host reaches {found:?}");
+}
+
+/// The clock's row is live: a planted `kui-widgets` to `kui-time` edge (the
+/// clock widget's, with Jiff behind it) passes the widgets', the
+/// dashboard's and both looks' lines, while the same edge planted on the
+/// core or the host fails theirs on exactly the clock's crates. The
+/// controls: the plant's closure holds both crates, and a planted
+/// widgets-to-host edge still fails the widgets' line.
+#[test]
+fn a_planted_clock_edge_passes_the_widgets_line_and_fails_the_core_and_host() {
+    let graph = graph();
+    let clock: Vec<String> = CLOCK_CRATES.iter().map(|&c| c.to_owned()).collect();
+
+    let widgets = with_edge(graph, "kui-widgets", "kui-time");
+    let names = reached(&widgets, "kui-widgets");
+    assert!(
+        names.contains("kui-time") && names.contains("jiff"),
+        "control: the plant reaches the clock's crates: {names:?}"
+    );
+    assert_eq!(widgets_offences(&widgets), Vec::<String>::new());
+    assert_eq!(dashboard_offences(&widgets), Vec::<String>::new());
+    for (theme, extra) in THEMES {
+        assert_eq!(
+            theme_offences(&widgets, theme, extra),
+            Vec::<String>::new(),
+            "{theme}"
+        );
+    }
+
+    let core = with_edge(graph, "kui-core", "kui-time");
+    assert_eq!(core_offences(&core), clock);
+    let host = with_edge(graph, "kui-host", "kui-time");
+    assert_eq!(host_offences(&host), clock);
+
+    let wrong = with_edge(graph, "kui-widgets", "kui-host");
+    assert!(
+        widgets_offences(&wrong).contains(&"kui-host".to_owned()),
+        "control: the widgets' line still fails a host edge"
+    );
 }
 
 /// The control: the facade reaches the host and the renderer through
@@ -650,23 +757,10 @@ fn assert_theme_crate_boundary(theme_crate: &str, disallowed_extra: &[&str]) {
         names.contains("kui-widgets") && names.contains("kui-core"),
         "control: {theme_crate} must reach kui-widgets and kui-core: {names:?}"
     );
-    for &extra in disallowed_extra {
-        assert!(
-            !names.contains(extra),
-            "{theme_crate} must stay independent of {extra} in normal deps: {names:?}"
-        );
-    }
-    let gpu: Vec<String> = names.iter().filter(|n| gpu_or_window(n)).cloned().collect();
-    let forbidden: Vec<String> = CORE_FORBIDDEN
-        .iter()
-        .copied()
-        .filter(|&c| c != "kui-widgets" && c != theme_crate && names.contains(c))
-        .map(str::to_owned)
-        .collect();
-    let outside = kui_outside(graph, &names, THEME_RUBBER_ALLOWED);
+    let found = theme_offences(graph, theme_crate, disallowed_extra);
     assert!(
-        gpu.is_empty() && forbidden.is_empty() && outside.is_empty(),
-        "{theme_crate} reached forbidden crates: gpu={gpu:?} forbidden={forbidden:?} outside={outside:?}"
+        found.is_empty(),
+        "{theme_crate} reached forbidden crates: {found:?}"
     );
 
     let theme_id = id_of(graph, theme_crate);
@@ -700,14 +794,39 @@ fn assert_theme_crate_boundary(theme_crate: &str, disallowed_extra: &[&str]) {
     }
 }
 
+/// What a look's line finds in `graph`: each crate of `disallowed_extra`,
+/// each GPU or window crate, each crate the core may not reach but the
+/// widgets and the look itself, and each KUI crate outside
+/// [`THEME_RUBBER_ALLOWED`] that `theme_crate` reaches.
+fn theme_offences(graph: &Graph, theme_crate: &str, disallowed_extra: &[&str]) -> Vec<String> {
+    let names = reached(graph, theme_crate);
+    let mut found = hits(graph, theme_crate, disallowed_extra);
+    found.extend(names.iter().filter(|n| gpu_or_window(n)).cloned());
+    found.extend(
+        (CORE_FORBIDDEN.iter().copied())
+            .filter(|&c| c != "kui-widgets" && c != theme_crate && names.contains(c))
+            .map(str::to_owned),
+    );
+    found.extend(kui_outside(graph, &names, THEME_RUBBER_ALLOWED));
+    found
+}
+
+/// Each look and the crates its line also bars.
+const THEMES: [(&str, &[&str]); 2] = [
+    ("kui-theme-rubber", &[]),
+    ("kui-theme-trough", &["kui-theme-rubber"]),
+];
+
 #[test]
 fn kui_theme_rubber_reaches_only_widgets_and_core_closure() {
-    assert_theme_crate_boundary("kui-theme-rubber", &[]);
+    let (theme, extra) = THEMES[0];
+    assert_theme_crate_boundary(theme, extra);
 }
 
 #[test]
 fn kui_theme_trough_reaches_only_widgets_and_core_closure() {
-    assert_theme_crate_boundary("kui-theme-trough", &["kui-theme-rubber"]);
+    let (theme, extra) = THEMES[1];
+    assert_theme_crate_boundary(theme, extra);
 }
 
 /// kui-reference's KUI dependencies by kind, read from the manifests (the

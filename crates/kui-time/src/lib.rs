@@ -11,8 +11,10 @@
 //!   `[u8; 16]`, every byte inside KUI's numeric alphabet, so a numeric
 //!   style draws it from its figure table.
 //! - [`prewarm`] loads the zone data and resolves [`Zone::Local`] off the UI
-//!   thread at start; [`refresh_local`] resolves it again when the system's
-//!   zone changes.
+//!   thread at start. The process then keeps that zone: it changes only
+//!   when [`refresh_local`] runs. KUI's windows do not call it yet, so until
+//!   they do, a change of the system's zone shows after a restart or the
+//!   app's own call.
 //!
 //! **Floors.** An instant is floored (Euclidean, towards the past) to the
 //! second before its offset is looked up, and to the finest unit shown
@@ -50,7 +52,7 @@ pub enum Zone {
     /// The system's zone, as [`prewarm`] or the last [`refresh_local`]
     /// resolved it (or as [`OffsetCache::new`] resolves it, when neither
     /// has run). A `TZ` that Jiff cannot resolve gives a zone with no name
-    /// that reads as UTC.
+    /// that reads as UTC; [`OffsetCache::is_unknown`] tells it.
     Local,
 }
 
@@ -107,10 +109,15 @@ pub fn prewarm() {
 /// [`OffsetCache::new`]. A cache made before keeps its zone until it is
 /// made again.
 ///
-/// Each window that hears the zone change calls it, then bumps its own zone
-/// epoch, off Paint. It reads files and the environment; calling it twice
-/// stores the same zone twice. It holds the slot's lock from the reset to
-/// the store, so of two racing calls the later reader stores last.
+/// Nothing else reads the system's zone again: until this runs, every new
+/// cache gets the zone resolved first. KUI's windows do not call it yet;
+/// one that hears the zone change is to call it, then bump its own zone
+/// epoch, off Paint. Until then a zone change shows after a restart, or
+/// after the app's own call.
+///
+/// It reads files and the environment; calling it twice stores the same
+/// zone twice. It holds the slot's lock from the reset to the store, so of
+/// two racing calls the later reader stores last.
 pub fn refresh_local() {
     let mut slot = lock_local();
     jiff::tz::reset_system_time_zone_cache();
