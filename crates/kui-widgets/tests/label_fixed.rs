@@ -1,8 +1,9 @@
 //! Fixed slots and element lenses in the widgets: `Label::fixed_chars` (a
-//! live figure reads in Paint only, and a value too long for its slot draws
-//! the overflow mark, whole, in a slot that holds it), a label
-//! bound to one element of an array of cells (`LensAt`), and a text field
-//! written through a `LensAtMut`.
+//! live figure reads in Paint only, a value that fits draws whole even in a
+//! parent narrower than it, and a value too long for its slot, of any type
+//! KUI checks, draws the overflow mark, whole, in a slot that holds it), a
+//! label bound to one element of an array of cells (`LensAt`), and a text
+//! field written through a `LensAtMut`.
 
 use std::sync::{Arc, OnceLock};
 
@@ -15,7 +16,7 @@ use kui_core::phase::{
     StateId, TextConfig, lane,
 };
 use kui_core::visits::Visits;
-use kui_records::{DeltaCapacity, FrameDelta, GlyphRec, Paint32, SlotRef};
+use kui_records::{DeltaCapacity, FrameDelta, GlyphKeyBits, GlyphRec, Paint32, SlotRef};
 use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextOverflow, TextStyle};
 use kui_widgets::{
     Component, FieldSource, FieldState, Label, LabelBody, Text, TextField, Theme, Token, Ui,
@@ -109,6 +110,25 @@ fn glyphs(phases: &Phases, node: NodeId) -> Vec<(SlotRef, Paint32)> {
         }
     }
     out
+}
+
+/// `node`'s glyphs as their keys and inks: a slot is an index into one
+/// window's table, so two windows' glyphs compare by key.
+fn keyed_glyphs(phases: &Phases, node: NodeId) -> Vec<(GlyphKeyBits, Paint32)> {
+    let mut delta = FrameDelta::with_capacity(CAP);
+    phases.replay(&mut delta);
+    let key = |slot: SlotRef| {
+        delta
+            .slot_assignments()
+            .iter()
+            .find(|a| a.slot == slot)
+            .map(|a| a.key)
+            .expect("a live glyph's slot is assigned")
+    };
+    glyphs(phases, node)
+        .into_iter()
+        .map(|(slot, ink)| (key(slot), ink))
+        .collect()
 }
 
 const fn fx(raw: i64, scale: u8) -> Fixed {
@@ -375,6 +395,243 @@ fn a_squeezed_slot_draws_the_mark_whole() {
     );
 }
 
+/// A value that fits its slot draws whole in a parent narrower than it:
+/// its four figures from the numeric table, never cut by the ellipsizing
+/// style, and no tick shapes. The control: the same value drawn as measured
+/// text, bounded by the same parent, is cut.
+#[test]
+fn a_fitting_value_draws_whole_in_a_squeezed_parent() {
+    let rows = [fx(1, 0), fx(2, 0), fx(3, 0)];
+    let wide = window_from(4, fx(1_234, 0), rows);
+    let whole = keyed_glyphs(&wide.phases, wide.slotted);
+    assert_eq!(whole.len(), 4, "1234 in a wide parent");
+    let w8 = window(8);
+    let four_figures = w8.phases.rect(w8.slotted).expect("mounted")[2] / 2.0;
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "half of four figures: a few dozen points"
+    )]
+    let parent = (four_figures / 2.0) as u32;
+    let mut w = window_in(parent, 4, fx(1_234, 0), rows);
+    assert!(w.phases.rect(w.slotted).expect("mounted")[2] < four_figures);
+    assert_eq!(
+        keyed_glyphs(&w.phases, w.slotted),
+        whole,
+        "1234 whole in a {parent} pt parent"
+    );
+    let shapes = w.phases.text().expect("text").shape_invocations();
+    for k in 1..=20 {
+        let v = w.write(|q, marks| {
+            q.slotted.set(marks, fx(1_234 + k, 0));
+        });
+        assert_eq!(lanes(v), [0, 0, 0, 1], "tick {k}");
+        assert_eq!(glyphs(&w.phases, w.slotted).len(), 4, "tick {k}");
+    }
+    assert_eq!(
+        w.phases.text().expect("text").shape_invocations(),
+        shapes,
+        "no tick shapes"
+    );
+    let _ = w.write(|q, marks| {
+        q.slotted.set(marks, fx(1_234, 0));
+        q.measured.set(marks, fx(1_234, 0));
+    });
+    assert_eq!(keyed_glyphs(&w.phases, w.slotted), whole);
+    assert_ne!(
+        keyed_glyphs(&w.phases, w.measured),
+        whole,
+        "the control: measured text bounded by the parent is cut"
+    );
+}
+
+kui_core::state! {
+    struct Mixed {
+        /// In a slot of 4.
+        count: Local<u32>,
+        /// In a slot of 6.
+        ratio: Local<f64>,
+        /// In a slot of 3.
+        name: Local<Text>,
+        /// In a slot of 1 and one of 3.
+        price: Local<Fixed>,
+        /// In a slot of 49, which holds 48.
+        long: Local<Text>,
+    }
+}
+
+#[derive(PartialEq)]
+struct MixedView {
+    st: StateId<Mixed>,
+    numeric: StyleId,
+}
+
+impl Component for MixedView {
+    fn view(&self, _rd: &Rd<'_, lane::Build>, ui: &mut Ui<'_>) {
+        let (st, n) = (self.st, self.numeric);
+        ui.column(Flex::column().gap(4.0), |ui| {
+            ui.add(Label::of(Mixed::count(st), n).fixed_chars(4));
+            ui.add(Label::of(Mixed::ratio(st), n).fixed_chars(6));
+            ui.add(Label::of(Mixed::name(st), n).fixed_chars(3));
+            ui.add(Label::of(Mixed::price(st), n).fixed_chars(1));
+            ui.add(Label::of(Mixed::price(st), n).fixed_chars(3));
+            ui.add(Label::of(Mixed::long(st), n).fixed_chars(49));
+            ui.add(Label::text(Text::from("####"), n).ink(Token::Warning));
+        });
+    }
+}
+
+/// `n` ones, at most 49.
+fn ones(n: usize) -> Text {
+    const ONES: &str = "1111111111111111111111111111111111111111111111111";
+    Text::from(&ONES[..n])
+}
+
+/// The [`MixedView`] window: its state and each label's node.
+struct MixedWindow {
+    phases: Phases,
+    st: StateId<Mixed>,
+    delta: FrameDelta,
+    count: NodeId,
+    ratio: NodeId,
+    name: NodeId,
+    /// The price in a slot of 1, then in a slot of 3.
+    one: NodeId,
+    three: NodeId,
+    long: NodeId,
+    /// The reference `####`, drawn as text.
+    mark: NodeId,
+}
+
+/// [`MixedView`] in a window `width` points wide (every label's parent),
+/// each value fitting its slot, after its first frame.
+fn mixed_window(width: u32) -> MixedWindow {
+    let (cfg, numeric, _) = config();
+    let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
+    unrooted.set_viewport(width, 400, 1.0);
+    let (themes, st) = {
+        let mut lease = unrooted.lease();
+        let themes = THEME.install(&mut lease);
+        let st = lease.insert_state(|cx| Mixed {
+            count: cx.local(1_234),
+            ratio: cx.local(1.5),
+            name: cx.local(Text::from("AB")),
+            price: cx.local(fx(7, 0)),
+            long: cx.local(ones(48)),
+        });
+        (themes, st)
+    };
+    let mut phases = unrooted.root(themes.root(MixedView { st, numeric }));
+    wait_for_numeric(&mut phases, numeric);
+    let mut delta = FrameDelta::with_capacity(CAP);
+    delta.reset();
+    phases.frame(true, &mut delta);
+    let texts = nodes_of::<LabelBody<Lens<Mixed, Local<Text>>>>(&phases);
+    let prices = nodes_of::<LabelBody<Lens<Mixed, Local<Fixed>>>>(&phases);
+    MixedWindow {
+        count: nodes_of::<LabelBody<Lens<Mixed, Local<u32>>>>(&phases)[0],
+        ratio: nodes_of::<LabelBody<Lens<Mixed, Local<f64>>>>(&phases)[0],
+        name: texts[0],
+        long: texts[1],
+        one: prices[0],
+        three: prices[1],
+        mark: nodes_of::<LabelBody<Text>>(&phases)[0],
+        st,
+        phases,
+        delta,
+    }
+}
+
+impl MixedWindow {
+    fn write(&mut self, write: impl FnOnce(&mut Mixed, &mut Marks)) {
+        self.phases.lease().update(self.st, write);
+        let _ = step(&mut self.phases, &mut self.delta);
+    }
+
+    /// Every slotted label's glyphs by key, in the view's order.
+    fn slotted(&self) -> [Vec<(GlyphKeyBits, Paint32)>; 6] {
+        [
+            self.count, self.ratio, self.name, self.one, self.three, self.long,
+        ]
+        .map(|node| keyed_glyphs(&self.phases, node))
+    }
+}
+
+/// Each value type KUI checks draws the overflow mark, glyph for glyph the
+/// reference `####` in Warning ink (cut to a slot of fewer than four), when
+/// it is too long for its slot, and its own glyphs when it fits: an
+/// integer, an `f64` (through its `Display`), a text, a `Fixed` in slots of
+/// one and three, and a text in a slot of 49, which holds 48.
+#[test]
+fn every_checked_value_draws_the_mark_when_too_long() {
+    let mut w = mixed_window(800);
+    let reference = glyphs(&w.phases, w.mark);
+    assert_eq!(reference.len(), 4);
+    let warning = reference[0].1;
+    let fits = |w: &MixedWindow, node, n: usize, what: &str| {
+        let drawn = glyphs(&w.phases, node);
+        assert_eq!(drawn.len(), n, "{what} fits");
+        assert!(
+            drawn.iter().all(|g| g.1 != warning),
+            "{what} in its own ink"
+        );
+    };
+    fits(&w, w.count, 4, "1234 in 4");
+    fits(&w, w.ratio, 3, "1.5 in 6");
+    fits(&w, w.name, 2, "AB in 3");
+    fits(&w, w.one, 1, "7 in 1");
+    fits(&w, w.three, 1, "7 in 3");
+    fits(&w, w.long, 48, "48 ones in 48");
+
+    w.write(|m, marks| {
+        m.count.set(marks, 12_345);
+        m.ratio.set(marks, 1_234.567_8);
+        m.name.set(marks, Text::from("ABCD"));
+        m.price.set(marks, fx(125, 1));
+        m.long.set(marks, ones(49));
+    });
+    assert_eq!(glyphs(&w.phases, w.count), reference, "12345 in 4");
+    assert_eq!(glyphs(&w.phases, w.ratio), reference, "1234.5678 in 6");
+    assert_eq!(glyphs(&w.phases, w.name), reference[..3], "ABCD in 3");
+    assert_eq!(glyphs(&w.phases, w.one), reference[..1], "12.5 in 1");
+    assert_eq!(glyphs(&w.phases, w.three), reference[..3], "12.5 in 3");
+    assert_eq!(glyphs(&w.phases, w.long), reference, "49 ones in 48");
+
+    w.write(|m, marks| {
+        m.count.set(marks, 9_999);
+        m.price.set(marks, fx(15, 1));
+    });
+    fits(&w, w.count, 4, "9999 in 4, again");
+    assert_eq!(glyphs(&w.phases, w.one), reference[..1], "1.5 in 1");
+    fits(&w, w.three, 3, "1.5 in 3");
+    assert_eq!(w.phases.recheck_paint(), []);
+}
+
+/// In a parent narrower than any of them, every value that fits its slot
+/// draws whole, glyph for glyph as in a wide window: an integer and a
+/// `Fixed` through the numeric path, an `f64` and a text through the text
+/// path. The control: the reference `####`, drawn as bounded text, is cut.
+#[test]
+fn every_checked_value_that_fits_draws_whole_in_a_squeezed_parent() {
+    let wide = mixed_window(800);
+    let mut narrow = mixed_window(6);
+    assert_eq!(narrow.slotted(), wide.slotted());
+    assert_ne!(
+        keyed_glyphs(&narrow.phases, narrow.mark),
+        keyed_glyphs(&wide.phases, wide.mark),
+        "the control: `####` drawn as bounded text is cut"
+    );
+    narrow.write(|m, marks| {
+        m.count.set(marks, 4_321);
+        m.ratio.set(marks, -0.25);
+        m.name.set(marks, Text::from("XYZ"));
+        m.price.set(marks, fx(9, 0));
+    });
+    let drawn = narrow.slotted();
+    let lens: Vec<usize> = drawn.iter().map(Vec::len).collect();
+    assert_eq!(lens, [4, 5, 3, 1, 1, 48]);
+}
+
 /// A slot change is a props change: the slotted labels measure again (to
 /// the new slot's width), and their ticks then run Paint alone again.
 #[test]
@@ -463,6 +720,12 @@ fn field_mut(form: &mut Form, at: u32) -> &mut FieldState {
     &mut form.fields[at as usize]
 }
 
+/// The other element: a `get_mut` that breaks `LensAtMut::new`'s rule.
+#[inline(never)]
+fn other_field_mut(form: &mut Form, at: u32) -> &mut FieldState {
+    &mut form.fields[1 - at as usize]
+}
+
 #[derive(PartialEq)]
 struct FormView {
     lens: LensAtMut<Form, FieldState>,
@@ -485,22 +748,7 @@ impl Component for FormView {
 /// the field showing it.
 #[test]
 fn a_text_field_writes_through_a_lens_at_mut() {
-    let (cfg, _, line) = config();
-    let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
-    unrooted.set_viewport(400, 300, 1.0);
-    let (themes, st) = {
-        let mut lease = unrooted.lease();
-        let themes = THEME.install(&mut lease);
-        let st = lease.insert_state(|cx| Form {
-            fields: [FieldState::new(cx), FieldState::new(cx)],
-        });
-        (themes, st)
-    };
-    let lens = LensAtMut::new(st, field, field_mut, 0);
-    let mut phases = unrooted.root(themes.root(FormView { lens, line }));
-    let mut delta = FrameDelta::with_capacity(CAP);
-    delta.reset();
-    phases.frame(true, &mut delta);
+    let (mut phases, st, lens, mut delta) = form_window(field_mut);
 
     let second = lens.with_at(1);
     let applied = second
@@ -525,4 +773,44 @@ fn a_text_field_writes_through_a_lens_at_mut() {
     let form = lease.state(st).expect("inserted");
     assert_eq!(form.fields[1].text(&lease), "AAPL");
     assert_eq!(form.fields[0].text(&lease), "");
+}
+
+/// [`FormView`] mounted on a `Form` through `field` and `get_mut`, after its
+/// first frame.
+fn form_window(
+    get_mut: fn(&mut Form, u32) -> &mut FieldState,
+) -> (
+    Phases,
+    StateId<Form>,
+    LensAtMut<Form, FieldState>,
+    FrameDelta,
+) {
+    let (cfg, _, line) = config();
+    let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
+    unrooted.set_viewport(400, 300, 1.0);
+    let (themes, st) = {
+        let mut lease = unrooted.lease();
+        let themes = THEME.install(&mut lease);
+        let st = lease.insert_state(|cx| Form {
+            fields: [FieldState::new(cx), FieldState::new(cx)],
+        });
+        (themes, st)
+    };
+    let lens = LensAtMut::new(st, field, get_mut, 0);
+    let mut phases = unrooted.root(themes.root(FormView { lens, line }));
+    let mut delta = FrameDelta::with_capacity(CAP);
+    delta.reset();
+    phases.frame(true, &mut delta);
+    (phases, st, lens, delta)
+}
+
+/// A `LensAtMut` whose `get` and `get_mut` reach two elements stops a debug
+/// build when its text field mounts: the field would show one element and
+/// edit the other. (Each element is still claimed once, so the two-fields
+/// check alone does not stop it.)
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "a LensAtMut's get and get_mut reach two elements at 0")]
+fn a_lens_at_mut_whose_halves_disagree_stops_a_debug_mount() {
+    let _ = form_window(other_field_mut);
 }

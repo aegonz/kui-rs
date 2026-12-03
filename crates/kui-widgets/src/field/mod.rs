@@ -644,7 +644,18 @@ mod sealed {
         fn claim_mount(&self, cx: &mut PlaceCx<'_>, live: Arc<AtomicBool>) {
             let lens = *self;
             cx.update(lens.state(), move |state, _marks| {
-                record_live_mount(lens.get_mut(state), live);
+                // The field reads through `get` and writes through
+                // `get_mut`: both must reach one element
+                // (`LensAtMut::new`'s rule).
+                let read = std::ptr::from_ref(lens.get(state));
+                let write = lens.get_mut(state);
+                debug_assert!(
+                    std::ptr::eq(read, &raw const *write),
+                    "a LensAtMut's get and get_mut reach two elements at {}: \
+                     a TextField would show one and edit the other",
+                    lens.at()
+                );
+                record_live_mount(write, live);
             });
         }
     }

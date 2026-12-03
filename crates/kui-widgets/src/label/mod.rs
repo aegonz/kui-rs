@@ -18,10 +18,12 @@
 //! **A live figure reads in Paint only.** [`Label::fixed_chars`] reserves a
 //! slot of `n` figures at mount, so Measure reads nothing of the source and a
 //! tick re-runs Paint alone (`0` Build, `0` Measure, `0` Place). A number
-//! never ellipsizes: a value too long for its slot draws the overflow mark
-//! `####` in [`Token::Warning`] ink, unbounded (the mark never ellipsizes
-//! either), in a slot at least as wide as the mark, which Measure shapes so
-//! the frame that first shows it finds the shape cached.
+//! never ellipsizes: a value that fits draws unbounded, whole even in a
+//! parent narrower than the slot, and one too long for its slot draws the
+//! overflow mark `####` in [`Token::Warning`] ink, unbounded too, in a slot
+//! at least as wide as the mark. Measure shapes the mark at mount, so the
+//! frame that first shows it finds the shape cached unless the shape cache
+//! has evicted it since (that draw then shapes it once).
 //!
 //! `Label` requires an installed theme (`Look::scope()`), subscribes to no
 //! feel cells (feel switches skip it), and resolves ink through the palette
@@ -84,6 +86,13 @@ impl LabelSlot {
     };
 
     /// Whether a value of `chars` characters fits: always with no slot.
+    ///
+    /// A character is a Unicode scalar value (a `char`), not what a reader
+    /// sees as one: a text with a combining mark counts the mark, so it may
+    /// draw the overflow mark though its letters would fit. Fit counts
+    /// characters, not width: the slot reserves `n` figures' width, so a
+    /// fitting value with a character wider than a figure (`%`, `—`, a wide
+    /// letter) draws past the slot by the difference, whole.
     #[must_use]
     pub const fn fits(self, chars: usize) -> bool {
         self.chars == 0 || chars <= self.chars as usize
@@ -98,13 +107,14 @@ impl LabelSlot {
     /// Draw the overflow mark anchored at `at` in `style`, aligned by
     /// `align`: through the numeric path, unbounded, so a parent narrower
     /// than the mark never ellipsizes it, and every label of a style shares
-    /// one shape (`#` is outside the numeric face's table, so it is shaped,
-    /// never placed from the table).
+    /// one shape in the shape cache (`#` is outside the numeric face's table,
+    /// so it is shaped, never placed from the table).
     pub fn paint_mark(self, cx: &mut PaintCx<'_>, at: [f32; 2], style: StyleId, align: Align2) {
         cx.numeric(at, mark_num(self.chars), style, align, self.mark);
     }
 
-    /// Draw `text` when it fits, else the mark.
+    /// Draw `text` when it fits, unbounded (a number never ellipsizes, and
+    /// the slot holds its room), else the mark.
     fn paint_str(
         self,
         cx: &mut PaintCx<'_>,
@@ -115,7 +125,7 @@ impl LabelSlot {
         paint: Paint,
     ) {
         if self.fits(text.chars().count()) {
-            cx.text_str(at, text, style, align, paint);
+            cx.text_str_unbounded(at, text, style, align, paint);
         } else {
             self.paint_mark(cx, at, style, align);
         }
@@ -217,10 +227,11 @@ pub trait LabelValue: 'static {
         paint: Paint,
     );
 
-    /// Paint `self` into a [`Label::fixed_chars`] slot: as
-    /// [`Self::paint_value`] when its text fits, else the slot's overflow
-    /// mark ([`LabelSlot::paint_mark`]). KUI's values check; the default
-    /// draws the value whole, for a type that cannot tell its length.
+    /// Paint `self` into a [`Label::fixed_chars`] slot: unbounded when its
+    /// text fits ([`PaintCx::text_str_unbounded`] or [`PaintCx::numeric`], so
+    /// an ellipsizing style never cuts it), else the slot's overflow mark
+    /// ([`LabelSlot::paint_mark`]). KUI's values check; the default draws as
+    /// [`Self::paint_value`] does, for a type that cannot tell its length.
     fn paint_in_slot(
         &self,
         cx: &mut PaintCx<'_>,
@@ -405,9 +416,10 @@ impl LabelValue for NumBuf {
         paint: Paint,
         slot: LabelSlot,
     ) {
-        // ASCII: one byte a character.
+        // ASCII: one byte a character. A fitting value draws unbounded, as
+        // the mark does: an ellipsizing style never cuts its figures.
         if slot.fits(self.len()) {
-            cx.text_str(at, self.as_str(), style, align, paint);
+            cx.numeric(at, Num::from_buf(*self), style, align, paint);
         } else {
             slot.paint_mark(cx, at, style, align);
         }
@@ -967,13 +979,16 @@ impl<Source> Label<Source> {
     /// for a live figure in a numeric style. Measure reserves the width of
     /// `chars` zeros (a tabular face's figure width), or of the overflow
     /// mark when that is wider, and reads nothing of the source, so a tick
-    /// re-runs Paint alone. A value of more than `chars` characters draws
-    /// the mark `####` (cut to a narrower slot) in [`Token::Warning`] ink
-    /// instead: a number never ellipsizes. KUI's text and number values
-    /// check their length; a foreign [`LabelValue`] that keeps the default
-    /// [`LabelValue::paint_in_slot`] draws whole and never the mark. Sets the
-    /// glyph reserve to `chars`; a later [`Self::reserve`] changes it. `0`
-    /// measures the value again and leaves the glyph reserve as it is.
+    /// re-runs Paint alone. A value of at most `chars` characters draws
+    /// unbounded, whole even in a parent narrower than the slot; one of more
+    /// draws the mark `####` (cut to a narrower slot) in [`Token::Warning`]
+    /// ink instead: a number never ellipsizes. Characters are counted as
+    /// [`LabelSlot::fits`] counts them (Unicode scalar values, not widths).
+    /// KUI's text and number values check their length; a foreign
+    /// [`LabelValue`] that keeps the default [`LabelValue::paint_in_slot`]
+    /// draws as its [`LabelValue::paint_value`] does, never the mark. Sets
+    /// the glyph reserve to `chars`; a later [`Self::reserve`] changes it.
+    /// `0` measures the value again and leaves the glyph reserve as it is.
     #[must_use]
     pub const fn fixed_chars(mut self, chars: u8) -> Self {
         #[expect(clippy::cast_possible_truncation, reason = "MAX_NUM_BYTES is 48")]
@@ -1034,7 +1049,8 @@ impl<Source: LabelSource> Body for LabelBody<Source> {
             let zeros = cx.numeric(slot_zeros(label.fixed_chars), label.style);
             // `#` is wider than a figure in most faces: the slot holds the
             // mark too, and measuring it shapes it now (unbounded, as Paint
-            // draws it), so the frame that first draws it finds it cached.
+            // draws it), so the frame that first draws it finds it in the
+            // shape cache, unless the cache has evicted it since.
             let mark = cx.numeric(mark_num(label.fixed_chars), label.style);
             TextSize {
                 size: Size {

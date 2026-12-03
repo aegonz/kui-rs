@@ -208,6 +208,11 @@ enum Sign {
 impl Num {
     /// Fixed-point decimal (`value` rounded to `decimals` places, clamped at
     /// `9`; negative zero normalizes to positive zero).
+    ///
+    /// For an `f64` only. An exact decimal ([`Fixed`], every price) formats
+    /// through [`Self::scaled`] (or `Num::from(fixed)`): its own digits, no
+    /// `f64`. `Num::fixed(raw as f64, scale)` is not that: it prints `raw`
+    /// with `scale` zero decimals, `10^scale` times the price.
     #[inline]
     #[must_use]
     pub const fn fixed(value: f64, decimals: u8) -> Self {
@@ -417,12 +422,76 @@ impl From<NumBuf> for Num {
     }
 }
 
-/// The digits [`Num::scaled`] writes, padded and aligned as the format asks
-/// (`{:>8}`).
+/// [`Num::scaled`]: the exact decimal's own digits.
+impl From<Fixed> for Num {
+    #[inline]
+    fn from(value: Fixed) -> Self {
+        Self::scaled(value)
+    }
+}
+
+/// The digits [`Num::scaled`] writes, exact, formatted as a number.
+///
+/// A precision adds trailing zeros up to that many decimals and never takes
+/// a digit away: `{:.2}` of 3.1 is `"3.10"` and of 2.955 still `"2.955"`,
+/// for a format string never rounds a price. `{:+}` signs a positive value as
+/// [`Num::with_sign`] does, and leaves zero unsigned. A width pads as a
+/// number's does: right-aligned unless the format aligns it (`{:<8}`,
+/// `{:^8}`), in the format's fill, and `{:08}` puts the zeros after the
+/// sign. A value that is no number (a scale past [`MAX_SCALE`]) writes
+/// `"--"`, padded with the fill, never zeros.
 impl fmt::Display for Fixed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.pad(Num::scaled(*self).format().as_str())
+        let num = if f.sign_plus() {
+            Num::scaled(*self).with_sign()
+        } else {
+            Num::scaled(*self)
+        };
+        let buf = num.format();
+        let text = buf.as_str();
+        let number = self.scale <= MAX_SCALE;
+        let zeros = match f.precision() {
+            Some(decimals) if number => decimals.saturating_sub(usize::from(self.scale)),
+            _ => 0,
+        };
+        let point = zeros > 0 && self.scale == 0;
+        // ASCII: one byte a character.
+        let len = text.len() + usize::from(point) + zeros;
+        let pad = f.width().map_or(0, |width| width.saturating_sub(len));
+        let (sign, digits) = match text.as_bytes().first() {
+            Some(b'-' | b'+') if number => text.split_at(1),
+            _ => ("", text),
+        };
+        let zero_pad = if number && f.sign_aware_zero_pad() {
+            pad
+        } else {
+            0
+        };
+        let side = pad - zero_pad;
+        let (before, after) = match f.align() {
+            Some(fmt::Alignment::Left) => (0, side),
+            Some(fmt::Alignment::Center) => (side / 2, side - side / 2),
+            Some(fmt::Alignment::Right) | None => (side, 0),
+        };
+        let fill = f.fill();
+        write_n(f, fill, before)?;
+        f.write_str(sign)?;
+        write_n(f, '0', zero_pad)?;
+        f.write_str(digits)?;
+        if point {
+            f.write_str(".")?;
+        }
+        write_n(f, '0', zeros)?;
+        write_n(f, fill, after)
     }
+}
+
+/// `c`, `n` times.
+fn write_n(f: &mut fmt::Formatter<'_>, c: char, n: usize) -> fmt::Result {
+    for _ in 0..n {
+        fmt::Write::write_char(f, c)?;
+    }
+    Ok(())
 }
 
 /// An exact decimal, `raw × 10^-scale`: the one exact type for every price in
@@ -540,12 +609,18 @@ impl std::error::Error for StepsError {}
 /// 3.00, 3.00 down is 2.95, 3.00 up is 3.10 and 3.10 down is 3.00.
 ///
 /// A result carries the larger of the value's scale and the schedule's (3
-/// snapped to a 0.05 grid is 3.00). One that an `i64` does not hold at that
-/// scale drops its trailing zeros (the same number in fewer decimals, the
-/// value's own scale first), and only one that still does not fit saturates
-/// at the `i64` range, off the grid. A value whose scale passes [`MAX_SCALE`] is returned as it is, and
-/// is never on a step. Two schedules of the same grid compare equal, whatever scales they
-/// were written in.
+/// snapped to a 0.05 grid is 3.00). The schedule's scale is the fewest
+/// decimals that write its values, not the scale they were given in: on
+/// `Steps::uniform(Fixed::new(10, 2))`, a 0.10 grid, the schedule's scale is
+/// 1, so 3 snaps to 3.0 (`Fixed { raw: 30, scale: 1 }`), not 3.00. A display
+/// that shows a fixed number of decimals rescales the result
+/// ([`Fixed::rescale`]). A result that an `i64` does not hold at its scale
+/// drops its trailing zeros (the same number in fewer decimals, the value's
+/// own scale first); a snap or move whose result no `i64` holds at any scale
+/// returns the value as it is, never another number. A value whose scale
+/// passes [`MAX_SCALE`] is returned as it is, and is never on a step. Two
+/// schedules of the same grid compare equal, whatever scales they were
+/// written in.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct Steps {
     /// Each range's first value, at `scale`, ascending.
@@ -663,12 +738,13 @@ impl Steps {
                 if x - down < up - x { down } else { up }
             }
         };
-        narrow(snapped, scale, v.scale)
+        narrow(snapped, scale, v.scale).unwrap_or(v)
     }
 
     /// `n` grid values up from `v` (`n > 0`) or down (`n < 0`); `v` as it
-    /// is for `n == 0`. A value off the grid takes its first move to the
-    /// grid value beside it, so a tick up from 2.97 on a 0.05 grid is 3.00.
+    /// is for `n == 0`, and for a move whose result no `i64` holds. A value
+    /// off the grid takes its first move to the grid value beside it, so a
+    /// tick up from 2.97 on a 0.05 grid is 3.00.
     #[must_use]
     pub fn next(&self, v: Fixed, n: i32) -> Fixed {
         let Some((grid, x, scale)) = self.grid(v) else {
@@ -679,7 +755,7 @@ impl Steps {
             Ordering::Greater => grid.up_n(x, n.unsigned_abs()),
             Ordering::Less => grid.down_n(x, n.unsigned_abs()),
         };
-        narrow(moved, scale, v.scale)
+        narrow(moved, scale, v.scale).unwrap_or(v)
     }
 
     /// Whether `v` is a grid value.
@@ -832,11 +908,12 @@ fn ceil_div(a: i128, b: i128) -> i128 {
 /// `scale` drops its trailing zeros: down to `keep` (the value's own scale)
 /// first, so a value on the grid comes back as itself (`1e17` snapped to a
 /// 0.05 grid is `1e17`, not 9.2e16 at two decimals), then further while it
-/// still does not fit; only one that never fits saturates at the `i64`
-/// range.
-fn narrow(mut raw: i128, mut scale: u8, keep: u8) -> Fixed {
+/// still does not fit; `None` for one that never fits. (Saturating it at
+/// the `i64` range would give another number, smaller than the value at a
+/// scale above the value's own: a tick up that lands below.)
+fn narrow(mut raw: i128, mut scale: u8, keep: u8) -> Option<Fixed> {
     if let Ok(raw) = i64::try_from(raw) {
-        return Fixed { raw, scale };
+        return Some(Fixed { raw, scale });
     }
     while scale > keep && raw % 10 == 0 {
         raw /= 10;
@@ -844,11 +921,10 @@ fn narrow(mut raw: i128, mut scale: u8, keep: u8) -> Fixed {
     }
     loop {
         if let Ok(raw) = i64::try_from(raw) {
-            return Fixed { raw, scale };
+            return Some(Fixed { raw, scale });
         }
         if scale == 0 || raw % 10 != 0 {
-            let raw = if raw < 0 { i64::MIN } else { i64::MAX };
-            return Fixed { raw, scale };
+            return None;
         }
         raw /= 10;
         scale -= 1;
@@ -1522,8 +1598,8 @@ mod tests {
         );
     }
 
-    /// `Display` writes `Num::scaled`'s digits and honours width and
-    /// alignment.
+    /// `Display` writes `Num::scaled`'s digits and pads as a number:
+    /// right-aligned by default, or as the format aligns it.
     #[test]
     fn fixed_display_pads() {
         assert_eq!(format!("{}", fx(295, 2)), "2.95");
@@ -1531,20 +1607,85 @@ mod tests {
             format!("{:>6}|{:<6}|", fx(295, 2), fx(-5, 1)),
             "  2.95|-0.5  |"
         );
+        assert_eq!(format!("{:6}|", fx(295, 2)), "  2.95|", "right by default");
+        assert_eq!(format!("{:^8}|", fx(31, 1)), "  3.1   |");
+        assert_eq!(format!("{:*>8}", fx(31, 1)), "*****3.1");
+        assert_eq!(
+            format!("{:08}", fx(-31, 1)),
+            "-00003.1",
+            "zeros after the sign"
+        );
+        assert_eq!(format!("{:2}", fx(12_345, 2)), "123.45", "never cut");
+        // No number: `--`, padded with the fill, never with zeros.
+        assert_eq!(
+            format!("{:06.2}|{:<4}|", fx(1, 19), fx(1, 19)),
+            "    --|--  |"
+        );
     }
 
-    /// Moves saturate at the `i64` range, and a value that is no number is
-    /// left as it is.
+    /// A precision adds zeros and never takes a digit away; `{:+}` signs a
+    /// positive value as `with_sign` does.
     #[test]
-    fn steps_saturate_and_leave_non_numbers() {
+    fn fixed_display_precision_and_sign() {
+        assert_eq!(format!("{:.2}", fx(12_345, 2)), "123.45");
+        assert_eq!(format!("{:.2}", fx(31, 1)), "3.10");
+        assert_eq!(format!("{:.3}", fx(-1_005, 2)), "-10.050");
+        assert_eq!(format!("{:.2}", fx(7, 0)), "7.00");
+        assert_eq!(format!("{:.0}", fx(7, 0)), "7");
+        assert_eq!(format!("{:.1}", fx(295, 2)), "2.95", "never rounded");
+        assert_eq!(format!("{:.0}", fx(2_955, 3)), "2.955");
+        assert_eq!(format!("{:.20}", fx(5, 18)), "0.00000000000000000500");
+        assert_eq!(format!("{:+}", fx(5, 2)), "+0.05");
+        assert_eq!(format!("{:+}", fx(-5, 2)), "-0.05");
+        assert_eq!(format!("{:+}", fx(0, 2)), "0.00", "zero stays unsigned");
+        assert_eq!(format!("{:+.3}", fx(5, 2)), "+0.050");
+        assert_eq!(format!("{:+08.2}", fx(31, 1)), "+0003.10");
+        assert_eq!(
+            format!("{:>8.2}|{:<8.2}|", fx(31, 1), fx(-31, 1)),
+            "    3.10|-3.10   |"
+        );
+        // The same digits `Num::scaled` and `Num::from` write.
+        for v in [fx(295, 2), fx(-1_005, 2), fx(i64::MIN, 18), fx(1, 19)] {
+            assert_eq!(format!("{v}"), Num::from(v).format().as_str());
+            assert_eq!(Num::from(v), Num::scaled(v));
+        }
+    }
+
+    /// A move or snap whose result no `i64` holds leaves the value as it is,
+    /// never another number; one that fits in fewer decimals moves; a value
+    /// that is no number is left as it is.
+    #[test]
+    fn steps_leave_a_value_no_i64_holds_and_non_numbers() {
         let s = Steps::uniform(fx(1, 0));
         assert_eq!(s.next(fx(i64::MAX, 0), 1), fx(i64::MAX, 0));
         assert_eq!(s.next(fx(i64::MIN, 0), -1), fx(i64::MIN, 0));
+        assert_eq!(s.next(fx(i64::MAX - 1, 0), 5), fx(i64::MAX - 1, 0));
+        assert_eq!(s.next(fx(i64::MAX - 1, 0), 1), fx(i64::MAX, 0));
         assert_eq!(s.next(fx(0, 0), i32::MAX), fx(i64::from(i32::MAX), 0));
         assert_eq!(s.next(fx(0, 0), i32::MIN), fx(i64::from(i32::MIN), 0));
         // 3 × i64::MAX: no `i64` holds it at any scale.
         let big = Steps::uniform(fx(i64::MAX, 0));
-        assert_eq!(big.next(fx(0, 18), 3), fx(i64::MAX, 0));
+        assert_eq!(big.next(fx(0, 18), 3), fx(0, 18));
+        assert_eq!(big.next(fx(0, 18), 1), fx(i64::MAX, 0), "one step fits");
+        // The largest whole value on a nickel grid: a tick either way needs
+        // two decimals, which no `i64` holds at its size. Saturating would
+        // give 92,233,720,368,547,758.07, a hundredth of it, both ways.
+        let nickel = Steps::uniform(fx(5, 2));
+        let top = fx(i64::MAX, 0);
+        assert_eq!(nickel.next(top, 1), top);
+        assert_eq!(nickel.next(top, -1), top);
+        assert_eq!(nickel.next(fx(i64::MIN, 0), 1), fx(i64::MIN, 0));
+        // A snap the same way: on a 0.03 grid, 922,337,203,685,477,580.7
+        // lies between ...580.69 and ...580.72, neither held by an `i64`.
+        let three = Steps::uniform(fx(3, 2));
+        for dir in [Snap::Down, Snap::Up, Snap::Nearest] {
+            assert_eq!(three.snap(fx(i64::MAX, 1), dir), fx(i64::MAX, 1), "{dir:?}");
+        }
+        // A tick that fits once its trailing zero drops still moves.
+        assert_eq!(
+            nickel.next(fx(i64::MAX, 2), 1),
+            fx(922_337_203_685_477_581, 1)
+        );
         // A number past the `i64` range at the working scale drops its
         // trailing zeros: on the grid it snaps to itself, and a snap up off
         // it lands on the grid.
@@ -1582,15 +1723,19 @@ mod tests {
             },
         ])
         .expect("valid");
-        for start in -120..=150 {
+        agrees_with_single_steps(&s, -120..=150, 12);
+    }
+
+    /// From each value of `starts` (in hundredths), a move of up to `most`
+    /// grid values either way equals that many single steps, and a single
+    /// step lands on the next grid value, with none between.
+    fn agrees_with_single_steps(s: &Steps, starts: std::ops::RangeInclusive<i64>, most: i32) {
+        for start in starts {
             let v = fx(start, 2);
-            for n in 1..=12 {
-                let mut up = v;
-                let mut down = v;
-                for _ in 0..n {
-                    up = s.next(up, 1);
-                    down = s.next(down, -1);
-                }
+            let (mut up, mut down) = (v, v);
+            for n in 1..=most {
+                up = s.next(up, 1);
+                down = s.next(down, -1);
                 assert_eq!(s.next(v, n), up, "{v} up {n}");
                 assert_eq!(s.next(v, -n), down, "{v} down {n}");
             }
@@ -1602,5 +1747,59 @@ mod tests {
                 assert!(!s.on_step(fx(w, 2)), "{w} lies between {v} and {up}");
             }
         }
+    }
+
+    /// As many ranges as a schedule holds ([`MAX_STEPS`]): 0.01 from 0,
+    /// 0.05 from 1, 0.10 from 5 and 0.25 from 10.
+    fn four() -> Steps {
+        let step = |from, step| Step {
+            from: fx(from, 0),
+            step: fx(step, 2),
+        };
+        Steps::try_new(&[step(0, 1), step(1, 5), step(5, 10), step(10, 25)])
+            .expect("four steps: as many as a schedule holds")
+    }
+
+    /// The fourth range moves, snaps and meets the third like any other; a
+    /// move crosses two boundaries, or three, in one call; and every move
+    /// agrees with single steps across all four ranges.
+    #[test]
+    fn a_four_range_schedule_reaches_its_last_range() {
+        let s = four();
+        assert_eq!(s.next(fx(1_000, 2), 1), fx(1_025, 2), "10.00 up");
+        assert_eq!(s.next(fx(1_000, 2), -1), fx(990, 2), "10.00 down");
+        assert_eq!(s.next(fx(990, 2), 1), fx(1_000, 2), "9.90 up");
+        assert_eq!(s.snap(fx(1_010, 2), Snap::Down), fx(1_000, 2));
+        assert_eq!(s.snap(fx(1_010, 2), Snap::Up), fx(1_025, 2));
+        assert_eq!(s.snap(fx(1_010, 2), Snap::Nearest), fx(1_000, 2));
+        assert!(s.on_step(fx(1_050, 2)) && !s.on_step(fx(1_010, 2)));
+        // Two boundaries: 4.95 + 0.05 is 5.00, fifty dimes to 10.00, one
+        // quarter to 10.25; and back.
+        assert_eq!(s.next(fx(495, 2), 52), fx(1_025, 2));
+        assert_eq!(s.next(fx(1_025, 2), -52), fx(495, 2));
+        // Three: 0.99 + 0.01 is 1.00, eighty nickels to 5.00, fifty dimes to
+        // 10.00; and back.
+        assert_eq!(s.next(fx(99, 2), 131), fx(1_000, 2));
+        assert_eq!(s.next(fx(1_000, 2), -131), fx(99, 2));
+        agrees_with_single_steps(&s, -20..=1_120, 60);
+    }
+
+    /// A result carries the schedule's fewest decimals, as `Steps`' doc
+    /// says: 3 on a 0.10 grid is 3.0, and on a 0.05 grid 3.00.
+    #[test]
+    fn a_result_carries_the_schedules_fewest_decimals() {
+        let dime = Steps::uniform(fx(10, 2));
+        assert_eq!(dime.snap(fx(3, 0), Snap::Down), fx(30, 1));
+        assert_eq!(dime.next(fx(3, 0), 1), fx(31, 1));
+        assert_eq!(dime.snap(fx(3, 0), Snap::Down).rescale(2), Some(fx(300, 2)));
+        assert_eq!(
+            dime.next(fx(300, 2), 1),
+            fx(310, 2),
+            "the value's own scale when larger"
+        );
+        assert_eq!(
+            Steps::uniform(fx(5, 2)).snap(fx(3, 0), Snap::Down),
+            fx(300, 2)
+        );
     }
 }
