@@ -23,8 +23,9 @@
 //!   normal and dev alike, is `kui`, and no other crate depends on `kui`
 //!   (M1 exit 1). Neither the core nor the host reaches either.
 //! - **The widgets** (w-design §2): `kui-widgets`' closure reaches no
-//!   crate the core must not, and among KUI crates only the core and what
-//!   the core may reach ([`WIDGETS_ALLOWED`]). Neither the core nor the
+//!   crate the core must not, and among KUI crates only the core, what the
+//!   core may reach and the clock's crate, `kui-time` (the clock widget's
+//!   edge, MT-18) ([`WIDGETS_ALLOWED`]). Neither the core nor the
 //!   host reaches it; `kui-app` names it only as a dev-dependency (for
 //!   end-to-end M1 widget tests and the headless `theme_switch` proof),
 //!   never as a normal or build dependency.
@@ -44,9 +45,11 @@
 //!   reaches only the KUI crates below it ([`LEAVES`]): `kui-types` none,
 //!   `kui-records` and `kui-text` only `kui-types`. `kui-time` (the clock's
 //!   zones and formats, MT-8) is std and Jiff: no KUI crate. Neither the
-//!   core nor the host reaches it or Jiff ([`CLOCK_CRATES`]); the widgets
+//!   core nor the host reaches it or any crate of Jiff's family
+//!   ([`is_clock`]); the widgets
 //!   may (the clock widget's edge), and so may every crate above them once
-//!   the widgets do. No other crate names Jiff itself. A planted
+//!   the widgets do. No other crate, in the workspace or not, names a crate
+//!   of Jiff's but kui-time and Jiff's own ([`jiff_namers`]). A planted
 //!   widgets-to-clock edge proves that row live. The ban names crates, so
 //!   each leaf's direct dependencies are also held to an exact list
 //!   ([`LEAF_DIRECT`]): a new one fails until it is reviewed against this
@@ -99,7 +102,7 @@ use serde_json::Value;
 /// Crates the core must never reach: the window, the GPU, AppKit, the host
 /// and the crates above the core. The widgets, the dashboard and the looks
 /// are held to it too, so it names no crate the widgets may reach: the
-/// clock's crates are [`CLOCK_CRATES`].
+/// clock's crates are [`is_clock`]'s.
 const CORE_FORBIDDEN: &[&str] = &[
     "kui-host",
     "kui-render",
@@ -122,12 +125,21 @@ const CORE_FORBIDDEN: &[&str] = &[
     "kui-widgets",
 ];
 
-/// The clock's crate and its Jiff: neither the core nor the host reaches
-/// them. The widgets may (the clock widget's edge), and so may every
-/// crate above the widgets, so this list is asserted for the core and the
-/// host alone and is not part of [`CORE_FORBIDDEN`], which the widgets'
-/// line also asserts.
-const CLOCK_CRATES: &[&str] = &["jiff", "kui-time"];
+/// The clock's crate and Jiff's family (`jiff`, and every `jiff-*` crate:
+/// its core, its bundled zone data, its macros): neither the core nor the
+/// host reaches them. The widgets may (the clock widget's edge), and so may
+/// every crate above the widgets, so this rule is asserted for the core and
+/// the host alone and is not part of [`CORE_FORBIDDEN`], which the widgets'
+/// line also asserts. It matches the family by name, as [`gpu_or_window`]
+/// does, so a direct edge to one of Jiff's own crates is caught too.
+fn is_clock(name: &str) -> bool {
+    name == "kui-time" || is_jiff(name)
+}
+
+/// A crate of Jiff's family: `jiff` or a `jiff-*` crate.
+fn is_jiff(name: &str) -> bool {
+    name == "jiff" || name.starts_with("jiff-")
+}
 
 /// The KUI crates `kui-core`'s closure may reach: the plain data and the
 /// text engine, each window's (`Config::text`), itself a leaf. A new one
@@ -135,7 +147,7 @@ const CLOCK_CRATES: &[&str] = &["jiff", "kui-time"];
 const CORE_ALLOWED: &[&str] = &["kui-records", "kui-text", "kui-types"];
 
 /// Crates the host must never reach: the core and the crates above it (and
-/// [`CLOCK_CRATES`], asserted beside this list).
+/// [`is_clock`]'s, asserted beside this list).
 const HOST_FORBIDDEN: &[&str] = &[
     "kui-core",
     "kui-app",
@@ -155,13 +167,14 @@ const RUNTIME_CRATES: &[&str] = &["kui-tokio", "tokio", "tokio-util", "mio"];
 
 /// The crates that reach no tokio, `kui-tokio` or `mio`, through any
 /// feature: the core, the host, the frame clock, the app, the widgets, the
-/// looks, the leaves (the clock's crate among them) and the renderer. The
-/// app owns its runtime; KUI's frame path never sees one.
+/// dashboard, the looks, the leaves (the clock's crate among them) and the
+/// renderer. The app owns its runtime; KUI's frame path never sees one.
 const NO_RUNTIME: &[&str] = &[
     "kui-core",
     "kui-host",
     "kui-app",
     "kui-widgets",
+    "kui-dashboard",
     "kui-text",
     "kui-time",
     "kui-types",
@@ -179,6 +192,7 @@ const NO_RUNTIME: &[&str] = &[
 const NO_FUTURES: &[&str] = &[
     "kui-core",
     "kui-widgets",
+    "kui-dashboard",
     "kui-text",
     "kui-time",
     "kui-types",
@@ -490,38 +504,63 @@ fn assert_reaches_none(graph: &Graph, root: &str, forbidden: &[&str]) {
     assert!(hits.is_empty(), "{root} reaches {hits:?}");
 }
 
-/// `graph` with one more normal edge, `from` (a workspace member) to the
+/// The package id of `name`: the workspace member of that name, or else
+/// the one package so named.
+fn package_id(graph: &Graph, name: &str) -> String {
+    (graph.members.get(name).cloned())
+        .or_else(|| {
+            let mut ids = graph.names.iter().filter(|(_, n)| *n == name);
+            let (id, _) = ids.next()?;
+            assert!(ids.next().is_none(), "two packages are named {name}");
+            Some(id.clone())
+        })
+        .unwrap_or_else(|| panic!("no package is named {name}"))
+}
+
+/// `graph` with one more normal edge, from the package `from` to the
 /// package `to`: a planted dependency the lines are run against.
 fn with_edge(graph: &Graph, from: &str, to: &str) -> Graph {
     let mut planted = graph.clone();
-    let to = (graph.members.get(to).cloned())
-        .or_else(|| {
-            let mut ids = graph.names.iter().filter(|(_, name)| *name == to);
-            let (id, _) = ids.next()?;
-            assert!(ids.next().is_none(), "two packages are named {to}");
-            Some(id.clone())
-        })
-        .unwrap_or_else(|| panic!("no package is named {to}"));
-    (planted.edges.get_mut(id_of(graph, from)))
+    let to = package_id(graph, to);
+    (planted.edges.get_mut(&package_id(graph, from)))
         .unwrap_or_else(|| panic!("{from} has no node in the resolve graph"))
         .push(to);
     planted
 }
 
+/// `graph` without the normal edges from the package `from` to the package
+/// `to`, if it has any: the graph a plant is run against when a real edge
+/// would hide what the plant proves.
+fn without_edge(graph: &Graph, from: &str, to: &str) -> Graph {
+    let mut bare = graph.clone();
+    let to = package_id(graph, to);
+    (bare.edges.get_mut(&package_id(graph, from)))
+        .unwrap_or_else(|| panic!("{from} has no node in the resolve graph"))
+        .retain(|id| *id != to);
+    bare
+}
+
 /// What the core's line finds in `graph`: each crate of [`CORE_FORBIDDEN`]
-/// or [`CLOCK_CRATES`] that `kui-core` reaches.
+/// and each of [`is_clock`]'s that `kui-core` reaches.
 fn core_offences(graph: &Graph) -> Vec<String> {
     let mut found = hits(graph, "kui-core", CORE_FORBIDDEN);
-    found.extend(hits(graph, "kui-core", CLOCK_CRATES));
+    found.extend(clock_hits(graph, "kui-core"));
     found
 }
 
 /// What the host's line finds in `graph`: each crate of [`HOST_FORBIDDEN`]
-/// or [`CLOCK_CRATES`] that `kui-host` reaches.
+/// and each of [`is_clock`]'s that `kui-host` reaches.
 fn host_offences(graph: &Graph) -> Vec<String> {
     let mut found = hits(graph, "kui-host", HOST_FORBIDDEN);
-    found.extend(hits(graph, "kui-host", CLOCK_CRATES));
+    found.extend(clock_hits(graph, "kui-host"));
     found
+}
+
+/// The crates of [`is_clock`]'s that `root` reaches, by name, sorted.
+fn clock_hits(graph: &Graph, root: &str) -> Vec<String> {
+    (reached(graph, root).into_iter())
+        .filter(|name| is_clock(name))
+        .collect()
 }
 
 /// What the widgets' line finds in `graph`: each crate the core may not
@@ -548,14 +587,18 @@ fn kui_above_widgets(graph: &Graph, names: &BTreeSet<String>, allowed: &[&str]) 
         .collect()
 }
 
-/// The workspace crates other than `kui-time` that name Jiff as a direct
-/// normal dependency: every other crate reaches the zone data through
-/// kui-time alone.
+/// The crates, in the workspace or not, that name a crate of Jiff's family
+/// ([`is_jiff`]) as a direct normal dependency, other than the clock's own
+/// ([`is_clock`]: kui-time and Jiff's crates), by name, sorted: every
+/// other crate reaches the zone data through kui-time alone.
 fn jiff_namers(graph: &Graph) -> Vec<String> {
-    (graph.members.keys())
-        .filter(|&member| member != "kui-time" && direct(graph, member).contains("jiff"))
-        .cloned()
-        .collect()
+    let namers: BTreeSet<String> = (graph.edges.iter())
+        .filter(|(id, deps)| {
+            !is_clock(&graph.names[*id]) && deps.iter().any(|dep| is_jiff(&graph.names[dep]))
+        })
+        .map(|(id, _)| graph.names[id].clone())
+        .collect();
+    namers.into_iter().collect()
 }
 
 /// What the dashboard's line finds in `graph`: each GPU or window crate,
@@ -597,9 +640,10 @@ fn the_core_reaches_only_its_listed_kui_crates() {
 
 /// The widgets reach no window, GPU or host crate (the core's forbidden
 /// list, which names `kui-widgets` itself: the walk leaves the root out),
-/// and no KUI crate the core may not. The control: they do reach the core.
+/// and no KUI crate the core may not, but the clock's crate, `kui-time`
+/// (the clock widget's edge, MT-18). The control: they do reach the core.
 #[test]
-fn the_widgets_reach_the_core_and_nothing_the_core_may_not() {
+fn the_widgets_reach_the_core_and_only_the_clock_beyond_what_it_may() {
     let graph = graph();
     let names = reached(graph, "kui-widgets");
     assert!(names.contains("kui-core"), "{names:?}");
@@ -632,16 +676,24 @@ fn the_host_reaches_no_core_crate() {
 /// The clock's row is live: a planted `kui-widgets` to `kui-time` edge (the
 /// clock widget's, with Jiff behind it) passes the widgets', the
 /// dashboard's and both looks' lines, while the same edge planted on the
-/// core or the host fails theirs on exactly the clock's crates. Above the
-/// widgets the clock's crate is allowed only through them: the same edge
-/// planted on the dashboard or a look fails its line on the real graph,
-/// and a crate other than kui-time that names Jiff fails
-/// [`jiff_namers`]. The controls: the plant's closure holds both crates,
-/// and a planted widgets-to-host edge still fails the widgets' line.
+/// core or the host fails theirs on exactly the clock's crates, named here
+/// (kui-time and Jiff's family as kui-time reaches it), and a plant of one
+/// of Jiff's own crates fails them too. Above the widgets the clock's crate
+/// is allowed only through them: the same edge planted on the dashboard or
+/// a look fails its line on a graph where the widgets do not reach the
+/// clock, and these arms run on today's graph and on one with MT-18's real
+/// widgets-to-clock edge planted, which [`without_edge`] takes out first. A
+/// crate other than kui-time and Jiff's own that names one of Jiff's,
+/// a workspace member or not, fails [`jiff_namers`]. The controls: the
+/// plant's closure holds both crates, the bare graph's widgets reach no
+/// clock crate, and a planted widgets-to-host edge still fails the widgets'
+/// line.
 #[test]
 fn a_planted_clock_edge_passes_the_widgets_line_and_fails_the_core_and_host() {
     let graph = graph();
-    let clock: Vec<String> = CLOCK_CRATES.iter().map(|&c| c.to_owned()).collect();
+    // Jiff and the family crates kui-time reaches through it, every feature on
+    // (jiff-static: its macros, a proc-macro edge).
+    let clock = ["jiff", "jiff-core", "jiff-static", "jiff-tzdb", "kui-time"];
 
     let widgets = with_edge(graph, "kui-widgets", "kui-time");
     let names = reached(&widgets, "kui-widgets");
@@ -663,19 +715,35 @@ fn a_planted_clock_edge_passes_the_widgets_line_and_fails_the_core_and_host() {
     assert_eq!(core_offences(&core), clock);
     let host = with_edge(graph, "kui-host", "kui-time");
     assert_eq!(host_offences(&host), clock);
+    let core = with_edge(graph, "kui-core", "jiff-tzdb");
+    assert_eq!(core_offences(&core), ["jiff-tzdb"]);
+    let host = with_edge(graph, "kui-host", "jiff-core");
+    assert_eq!(host_offences(&host), ["jiff-core"]);
 
-    let early = with_edge(graph, "kui-dashboard", "kui-time");
-    assert_eq!(dashboard_offences(&early), ["kui-time"]);
-    for (theme, extra) in THEMES {
-        let early = with_edge(graph, theme, "kui-time");
-        assert_eq!(
-            theme_offences(&early, theme, extra),
-            ["kui-time"],
-            "{theme}"
+    for base in [graph, &widgets] {
+        let bare = without_edge(base, "kui-widgets", "kui-time");
+        let reach = reached(&bare, "kui-widgets");
+        assert!(
+            !reach.iter().any(|name| is_clock(name)),
+            "control: the bare graph's widgets reach no clock crate: {reach:?}"
         );
+        let early = with_edge(&bare, "kui-dashboard", "kui-time");
+        assert_eq!(dashboard_offences(&early), ["kui-time"]);
+        for (theme, extra) in THEMES {
+            let early = with_edge(&bare, theme, "kui-time");
+            assert_eq!(
+                theme_offences(&early, theme, extra),
+                ["kui-time"],
+                "{theme}"
+            );
+        }
     }
     let jiff_edge = with_edge(graph, "kui-widgets", "jiff");
     assert_eq!(jiff_namers(&jiff_edge), ["kui-widgets"]);
+    let tzdb_edge = with_edge(graph, "kui-dashboard", "jiff-tzdb");
+    assert_eq!(jiff_namers(&tzdb_edge), ["kui-dashboard"]);
+    let outside = with_edge(graph, "serde_json", "jiff");
+    assert_eq!(jiff_namers(&outside), ["serde_json"]);
 
     let wrong = with_edge(graph, "kui-widgets", "kui-host");
     assert!(
@@ -684,11 +752,18 @@ fn a_planted_clock_edge_passes_the_widgets_line_and_fails_the_core_and_host() {
     );
 }
 
-/// Jiff is named by kui-time alone. The control: kui-time does name it.
+/// Jiff's family is named by kui-time and Jiff's own crates alone, in the
+/// workspace or not. The controls: kui-time does name jiff, and jiff names
+/// another of its family (kui-time's bundled zone data comes through it).
 #[test]
 fn only_kui_time_names_jiff() {
     let graph = graph();
     assert!(direct(graph, "kui-time").contains("jiff"), "control");
+    let jiff = &graph.edges[&package_id(graph, "jiff")];
+    assert!(
+        jiff.iter().any(|dep| is_jiff(&graph.names[dep])),
+        "control: jiff names one of its own family"
+    );
     assert_eq!(jiff_namers(graph), Vec::<String>::new());
 }
 
