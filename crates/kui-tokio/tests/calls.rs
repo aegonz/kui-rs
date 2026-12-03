@@ -34,6 +34,12 @@
 //!   `Closed` and never runs, and that handler's row fails `Lost`; a
 //!   drained `Closed` behind a full inbox cut by the hard cancel ends
 //!   `Lost`; a start refused `Backlog` never runs.
+//! - F-609: a cancelled create keeps its row until its late answer is
+//!   applied, so its id lands on the row that sent it, and a cancelled
+//!   running call's stale `Lost` keeps it until `forget`; a final late
+//!   answer frees the row; calls made `release_cancelled` free the row at
+//!   the cancel; `Rows::keep` holds an app's row from another key until
+//!   `forget`.
 
 use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -304,6 +310,36 @@ impl Rig {
         })
     }
 
+    /// Runs `f` on the rows in an edit, marked.
+    fn edit_rows<R>(&mut self, f: impl FnOnce(&mut Rows<Key, String, String>) -> R) -> R {
+        let st = self.st;
+        self.harness
+            .edit(|lease| lease.update(st, |s: &mut Desk, marks| s.rows.edit(marks, f)))
+            .expect("the state")
+    }
+
+    /// Steps the window until the desk has applied a stale ack of `req`.
+    fn stale(&mut self, req: u64) {
+        let until = Instant::now() + SOON;
+        let want = Applied::Stale {
+            req: ReqId::new(req),
+        };
+        while !self.applied().contains(&want) {
+            assert!(
+                Instant::now() < until,
+                "no stale {req}: {:?}",
+                self.applied()
+            );
+            self.harness.step();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Whether `key`'s row is kept from another key's start.
+    fn kept(&mut self, key: Key) -> Option<bool> {
+        self.read(|s, lease| s.rows.get(lease).row(key).map(Row::is_kept))
+    }
+
     /// The late answers the desk took.
     fn late(&mut self) -> Vec<(ReqId, Result<String, Failure<String>>)> {
         self.read(|s, lease| s.late.get(lease).clone())
@@ -493,6 +529,8 @@ fn entry_cancel_and_re_arm_on_three_contracts_in_flight_none_waits() {
     gates.open(Press(1), 1);
     assert_eq!(rig.settled(Press(1)), ready(1, "entry A!"));
     // B's gate opens too late: its call is gone, and its row stays idle.
+    // Its one answer came stale, `Lost` (dropped while it ran, F-609), so
+    // the row is kept for that unknown outcome.
     gates.open(Press(2), 1);
     rig.harness.steps(5);
     assert_eq!(rig.found(Press(2)), Some(Remote::Idle));
@@ -500,9 +538,16 @@ fn entry_cancel_and_re_arm_on_three_contracts_in_flight_none_waits() {
         rig.applied(),
         [
             Applied::Settled(Press(3)),
+            Applied::Stale { req: ReqId::new(2) },
             Applied::Settled(Press(3)),
             Applied::Settled(Press(1))
         ]
+    );
+    assert_eq!(rig.late(), [(ReqId::new(2), Err(Failure::Lost))]);
+    assert_eq!(
+        rig.kept(Press(2)),
+        Some(true),
+        "B kept: it may have gone out"
     );
 }
 
@@ -800,7 +845,14 @@ fn learn_refuses_a_key_another_row_holds_and_a_second_second_key() {
         started.lock().expect("the log").last(),
         Some(&(Press(1), "again".to_owned()))
     );
-    assert_eq!(rig.applied(), [Applied::Settled(Press(1))]);
+    // The cancelled call's one answer, `Lost`, came stale first (F-609).
+    assert_eq!(
+        rig.applied(),
+        [
+            Applied::Stale { req: ReqId::new(1) },
+            Applied::Settled(Press(1))
+        ]
+    );
 }
 
 /// A panicking handler ends the server: every pending row fails `Lost`
@@ -1601,6 +1653,211 @@ fn a_row_whose_outcome_is_unknown_or_that_learnt_an_id_is_never_taken() {
     assert_eq!(rig.settled(Press(2)), ready(4, "again"));
 }
 
+/// A handler that logs each body it is given and answers it at once,
+/// except `slow`, which runs until it is dropped.
+fn echo_or_slow(
+    log: &Arc<Mutex<Vec<String>>>,
+) -> impl FnMut(Key, String) -> std::pin::Pin<Box<dyn Future<Output = Result<String, String>> + Send>>
++ Send
++ 'static {
+    let log = Arc::clone(log);
+    move |_, body: String| {
+        log.lock().expect("the log").push(body.clone());
+        Box::pin(async move {
+            if body == "slow" {
+                std::future::pending::<()>().await;
+            }
+            Ok(body)
+        })
+    }
+}
+
+/// F-609: a create cancelled after it went out keeps its row until its
+/// answer comes. Its 201 (`tsm-9`) waits in the ack inbox when the desk
+/// cancels the press; another key's start takes the free row, never the
+/// kept one, and a third key is refused `Full`, changing nothing. The
+/// frame applies the 201 stale: the desk learns order 9 on the press's
+/// row, still there, and the fill for order 9 is matched. A call still
+/// running at its cancel answers `Lost`, stale: that row stays kept until
+/// the desk forgets it, and then a start takes it.
+#[test]
+fn a_cancelled_create_keeps_its_row_for_its_late_answer_and_a_lost_one_until_forgotten() {
+    let runtime = workers(2);
+    let started = Arc::new(Mutex::new(Vec::new()));
+    let mut rig = Rig::new(&runtime, 2, Serve::default(), false, echo_or_slow(&started));
+    assert_eq!(rig.start(Press(1), "tsm-9"), Ok(ReqId::new(1)));
+    logged(&started, 1);
+    std::thread::sleep(Duration::from_millis(20));
+    assert_eq!(rig.cancel(Press(1)), Ok(Some(ReqId::new(1))));
+    assert_eq!(rig.found(Press(1)), Some(Remote::Idle));
+    assert_eq!(
+        rig.kept(Press(1)),
+        Some(true),
+        "kept until its answer comes"
+    );
+    assert_eq!(rig.start(Press(2), "slow"), Ok(ReqId::new(2)), "a free row");
+    assert_eq!(
+        rig.found(Press(1)),
+        Some(Remote::Idle),
+        "never the kept one"
+    );
+    let before = rig.table();
+    assert_eq!(
+        rig.read(|s, lease| s.rows.get(lease).evicts(Press(3))),
+        None
+    );
+    assert_eq!(rig.start(Press(3), "c"), Err(Refused::Full));
+    assert_eq!(rig.table(), before, "nothing changed");
+    rig.events
+        .try_push((9, "fill 1 @ 2.15".to_owned()))
+        .expect("room in the stream inbox");
+    rig.stale(1);
+    let (late, held, fills) = rig.read(|s, lease| {
+        (
+            s.late.get(lease).clone(),
+            s.held.get(lease).clone(),
+            s.fills.get(lease).clone(),
+        )
+    });
+    assert_eq!(late, [(ReqId::new(1), Ok("tsm-9".to_owned()))]);
+    assert!(held.is_empty(), "held: {held:?}");
+    assert_eq!(fills, [(Press(1), "fill 1 @ 2.15".to_owned())], "matched");
+    assert_eq!(
+        rig.read(|s, lease| s.rows.get(lease).row(Order(9)).map(Row::key)),
+        Some(Press(1)),
+        "order 9 learnt on the press's row"
+    );
+    // The slow call, cancelled while it runs: its one answer is `Lost`.
+    logged(&started, 2);
+    assert_eq!(rig.cancel(Press(2)), Ok(Some(ReqId::new(2))));
+    rig.stale(2);
+    assert_eq!(
+        rig.late().last(),
+        Some(&(ReqId::new(2), Err(Failure::Lost)))
+    );
+    assert_eq!(rig.kept(Press(2)), Some(true), "it may have gone out");
+    assert_eq!(rig.start(Press(3), "c"), Err(Refused::Full));
+    assert!(rig.edit_rows(|rows| rows.forget(Press(2))), "reconciled");
+    assert_eq!(rig.start(Press(3), "c"), Ok(ReqId::new(3)), "takes 2's row");
+    assert_eq!(rig.settled(Press(3)), ready(3, "c"));
+}
+
+/// F-609: a cancelled call whose late answer is final (a value that names
+/// no order) frees its row once that answer is applied: until then another
+/// key's start is refused `Full`, changing nothing; after it, that start
+/// takes the row.
+#[test]
+fn a_cancelled_rows_final_late_answer_frees_it() {
+    let runtime = workers(2);
+    let started = Arc::new(Mutex::new(Vec::new()));
+    let mut rig = Rig::new(&runtime, 1, Serve::default(), false, echo(&started));
+    assert_eq!(rig.start(Press(1), "quote"), Ok(ReqId::new(1)));
+    logged(&started, 1);
+    std::thread::sleep(Duration::from_millis(20));
+    assert_eq!(rig.cancel(Press(1)), Ok(Some(ReqId::new(1))));
+    assert_eq!(
+        rig.kept(Press(1)),
+        Some(true),
+        "kept until its answer comes"
+    );
+    let before = rig.table();
+    assert_eq!(rig.start(Press(2), "b"), Err(Refused::Full));
+    assert_eq!(rig.table(), before, "nothing changed");
+    rig.stale(1);
+    assert_eq!(rig.late(), [(ReqId::new(1), Ok("quote".to_owned()))]);
+    assert_eq!(rig.kept(Press(1)), Some(false), "its answer came: free");
+    assert_eq!(rig.start(Press(2), "b"), Ok(ReqId::new(2)), "takes 1's row");
+    assert_eq!(rig.settled(Press(2)), ready(2, "b"));
+}
+
+/// F-609: calls made `release_cancelled` (a search, a quote) free a row at
+/// its cancel: another key's start takes it before its late answer comes,
+/// and that answer settles nothing.
+#[test]
+fn calls_made_release_cancelled_free_a_row_at_its_cancel() {
+    let runtime = workers(2);
+    let started = Arc::new(Mutex::new(Vec::new()));
+    let mut rig = Rig::new(&runtime, 2, Serve::default(), false, echo(&started));
+    rig.update(|s| {
+        let calls = s.calls.get_mut().take().expect("the calls");
+        *s.calls.get_mut() = Some(calls.release_cancelled());
+    });
+    assert_eq!(rig.start(Press(1), "a"), Ok(ReqId::new(1)));
+    logged(&started, 1);
+    std::thread::sleep(Duration::from_millis(20));
+    assert_eq!(rig.cancel(Press(1)), Ok(Some(ReqId::new(1))));
+    assert_eq!(rig.kept(Press(1)), Some(false), "free at its cancel");
+    assert_eq!(rig.start(Press(2), "b"), Ok(ReqId::new(2)));
+    assert_eq!(
+        rig.read(|s, lease| s.rows.get(lease).evicts(Press(3))),
+        Some(Press(1))
+    );
+    assert_eq!(rig.start(Press(3), "c"), Ok(ReqId::new(3)), "takes 1's row");
+    assert_eq!(rig.settled(Press(3)), ready(3, "c"));
+    assert_eq!(rig.found(Press(1)), None, "taken");
+    assert!(
+        rig.applied()
+            .contains(&Applied::Stale { req: ReqId::new(1) }),
+        "its answer came stale: {:?}",
+        rig.applied()
+    );
+}
+
+/// F-609: `Rows::keep` holds a row whose handler's own error means "sent,
+/// outcome unknown" until the desk forgets it: another key's start takes
+/// a row with an `App` error the desk did not keep, never the kept one,
+/// and once forgotten the kept row is free.
+#[test]
+fn rows_keep_holds_an_app_row_until_forgotten() {
+    let runtime = workers(2);
+    let mut rig = Rig::new(&runtime, 2, Serve::default(), false, |_, body: String| {
+        std::future::ready(if body == "reset" {
+            Err("connection reset".to_owned())
+        } else {
+            Ok(body)
+        })
+    });
+    assert_eq!(rig.start(Press(1), "reset"), Ok(ReqId::new(1)));
+    assert_eq!(
+        rig.failed(Press(1)),
+        Failure::App("connection reset".into())
+    );
+    assert_eq!(rig.kept(Press(1)), Some(false), "an App error is final");
+    assert!(rig.edit_rows(|rows| rows.keep(Press(1))));
+    assert!(!rig.edit_rows(|rows| rows.keep(Press(9))), "no such row");
+    assert_eq!(rig.kept(Press(1)), Some(true));
+    assert_eq!(rig.start(Press(2), "reset"), Ok(ReqId::new(2)));
+    assert_eq!(
+        rig.failed(Press(2)),
+        Failure::App("connection reset".into())
+    );
+    assert_eq!(
+        rig.read(|s, lease| s.rows.get(lease).evicts(Press(3))),
+        Some(Press(2)),
+        "the row not kept, though 1's is older"
+    );
+    assert_eq!(rig.start(Press(3), "c"), Ok(ReqId::new(3)));
+    assert_eq!(rig.settled(Press(3)), ready(3, "c"));
+    assert_eq!(
+        rig.read(|s, lease| s.rows.get(lease).evicts(Press(4))),
+        Some(Press(3)),
+        "still never the kept one"
+    );
+    assert!(rig.edit_rows(|rows| rows.forget(Press(1))));
+    assert_eq!(
+        rig.read(|s, lease| s.rows.get(lease).evicts(Press(4))),
+        None,
+        "1's row is free"
+    );
+    assert_eq!(rig.start(Press(4), "d"), Ok(ReqId::new(4)));
+    assert_eq!(rig.settled(Press(4)), ready(4, "d"));
+    assert_eq!(
+        rig.found(Press(3)),
+        Some(ready(3, "c")),
+        "3's row untouched"
+    );
+}
+
 kui_core::state! {
     /// A plain-data desk for the race: its rows and calls only.
     struct Racer {
@@ -1901,10 +2158,10 @@ fn a_handler_panicking_in_its_synchronous_call_fails_lost_and_the_start_behind_i
 }
 
 /// F-603: the soft cancel's drain answers a queued start `Closed`, but
-/// the ack inbox is full (two rows: A's stale answer and A's second), so
-/// that answer waits in the server; the hard cancel at the grace ends the
-/// server with it in hand. The server's last ack folds into the full inbox,
-/// so B's row ends `Lost`, and nothing hangs.
+/// the ack inbox is full (two rows, six answers: A's five stale answers
+/// and A's sixth), so that answer waits in the server; the hard cancel at
+/// the grace ends the server with it in hand. The server's last ack folds
+/// into the full inbox, so B's row ends `Lost`, and nothing hangs.
 #[test]
 fn a_drained_closed_behind_a_full_inbox_cut_by_the_hard_cancel_ends_lost() {
     let runtime = workers(1);
@@ -1917,15 +2174,18 @@ fn a_drained_closed_behind_a_full_inbox_cut_by_the_hard_cancel_ends_lost() {
         Duration::from_millis(200),
         echo(&started),
     );
-    assert_eq!(rig.start(Press(1), "first"), Ok(ReqId::new(1)));
-    logged(&started, 1);
-    std::thread::sleep(Duration::from_millis(20));
-    assert_eq!(rig.cancel(Press(1)), Ok(Some(ReqId::new(1))));
-    assert_eq!(rig.start(Press(1), "second"), Ok(ReqId::new(2)));
-    logged(&started, 2);
+    // Each answered (pushed, not applied) before its cancel: stale.
+    for n in 1..=5 {
+        assert_eq!(rig.start(Press(1), "first"), Ok(ReqId::new(n)));
+        logged(&started, n as usize);
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(rig.cancel(Press(1)), Ok(Some(ReqId::new(n))));
+    }
+    assert_eq!(rig.start(Press(1), "second"), Ok(ReqId::new(6)));
+    logged(&started, 6);
     std::thread::sleep(Duration::from_millis(20));
     let release = hold(&runtime);
-    assert_eq!(rig.start(Press(2), "never"), Ok(ReqId::new(3)));
+    assert_eq!(rig.start(Press(2), "never"), Ok(ReqId::new(7)));
     rig.update(|s| s.tasks.get_mut().cancel());
     drop(release);
     // The server's task ends at the hard cancel, the frames untouched.
@@ -1939,15 +2199,22 @@ fn a_drained_closed_behind_a_full_inbox_cut_by_the_hard_cancel_ends_lost() {
         Failure::Lost,
         "never Closed, never hung"
     );
-    assert_eq!(rig.found(Press(1)), Some(ready(2, "second")));
+    assert_eq!(rig.found(Press(1)), Some(ready(6, "second")));
     assert_eq!(
         rig.applied(),
         [
             Applied::Stale { req: ReqId::new(1) },
+            Applied::Stale { req: ReqId::new(2) },
+            Applied::Stale { req: ReqId::new(3) },
+            Applied::Stale { req: ReqId::new(4) },
+            Applied::Stale { req: ReqId::new(5) },
             Applied::Gone(Some(Press(1)))
         ]
     );
-    assert_eq!(*started.lock().expect("the log"), ["first", "second"]);
+    assert_eq!(
+        *started.lock().expect("the log"),
+        ["first", "first", "first", "first", "first", "second"]
+    );
 }
 
 /// F-603: a start refused `Backlog` never runs. The runtime's one

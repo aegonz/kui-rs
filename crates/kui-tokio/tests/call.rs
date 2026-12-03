@@ -16,7 +16,8 @@
 //!   with a request unread, or whose superseded run panics as it drops; a
 //!   timeout `TimedOut`; a server that has gone refuses the next start
 //!   `Closed`, changing nothing (F-603: the remote keeps its `Lost` or its
-//!   value); a server with no timeout needs no time driver.
+//!   value; F-609: so does a cancel, its run's `Lost` still landing); a
+//!   server with no timeout needs no time driver.
 //! - B6: removing the state drops every reply payload (no task holds one).
 //! - B1, the wedged runtime: with the runtime's one worker held, 300 frames
 //!   each send and start, every refusal comes back in its own frame, and the
@@ -321,9 +322,9 @@ fn cancel_drops_the_run_in_flight_and_restores_the_value_shown() {
     // One in flight, and a second set beside it: unread at the cancel, or
     // taken (it then supersedes the first, and runs until the cancel).
     assert_eq!(start(&mut harness, st, "slow"), Ok(ReqId::new(3)));
-    harness.edit(|lease| {
-        lease.update(st, |s, marks| s.call.get_mut().cancel(&mut s.found, marks));
-    });
+    let cancelled = harness
+        .edit(|lease| lease.update(st, |s, marks| s.call.get_mut().cancel(&mut s.found, marks)));
+    assert_eq!(cancelled, Some(Ok(Some(ReqId::new(3)))));
     assert_eq!(
         found(&mut harness, st),
         ready(3, "x!"),
@@ -494,6 +495,59 @@ fn a_request_unread_when_the_server_ends_is_answered_lost() {
         lease.update(st, |s, _| s.tasks.get_mut().cancel());
     });
     let _ = release.send(());
+    assert_eq!(
+        settled(&mut harness, st),
+        Remote::Failed {
+            req: ReqId::new(1),
+            error: Failure::Lost,
+            last: None
+        }
+    );
+}
+
+/// F-609: a cancel after the server has gone is refused `Closed` and
+/// changes nothing. The server ends with the request unread (the worker
+/// held until the scope is cancelled), and its drop answers `Lost`; the
+/// remote stays pending through the refused cancel, so that `Lost` settles
+/// it, never stale.
+#[test]
+fn a_cancel_after_the_server_has_gone_is_refused_closed_and_its_lost_lands() {
+    let runtime = workers(1);
+    let (release, gate) = mpsc::channel::<()>();
+    let (started, worker_started) = mpsc::channel();
+    runtime.spawn(async move {
+        let _ = started.send(());
+        let _ = gate.recv();
+    });
+    worker_started
+        .recv_timeout(SOON)
+        .expect("the worker is held");
+    let (mut harness, st) = window(&runtime, Serve::default(), echo);
+    assert_eq!(try_start(&mut harness, st, "a"), Ok(ReqId::new(1)));
+    harness.edit(|lease| {
+        lease.update(st, |s, _| s.tasks.get_mut().cancel());
+    });
+    let _ = release.send(());
+    let until = Instant::now() + SOON;
+    while harness.edit(|lease| {
+        let s = lease.state(st).expect("the state");
+        s.tasks.get(lease).live()
+    }) > 0
+    {
+        assert!(Instant::now() < until, "the server's task lived on");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let cancelled = harness
+        .edit(|lease| lease.update(st, |s, marks| s.call.get_mut().cancel(&mut s.found, marks)));
+    assert_eq!(cancelled, Some(Err(Refused::Closed)));
+    assert_eq!(
+        found(&mut harness, st),
+        Remote::Pending {
+            req: ReqId::new(1),
+            last: None
+        },
+        "nothing changed"
+    );
     assert_eq!(
         settled(&mut harness, st),
         Remote::Failed {

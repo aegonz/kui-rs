@@ -12,6 +12,12 @@
 //!   a ready handler run and its ack pushed. The frame that applies the ack
 //!   is untimed. One thread: it times the current-thread runtime's entry
 //!   and exit, not a wake across threads.
+//! - `calls/cancel_late` (F-609): the late path whole. Key 0's start, the
+//!   server's answer pushed, a cancel in a frame before that answer is
+//!   applied (the row kept for it), and the frame that applies it stale
+//!   (the stamp cleared, the row free again) and reads it through
+//!   `Ack::late`, as an order desk reads a late 201's id. Timed from the
+//!   start to the end of that frame.
 //!
 //! Each row prints one `[alloc-totals]` record over a fixed sample after a
 //! warm-up, the frames that apply the acks included, so its counts are
@@ -33,7 +39,7 @@ use kui_core::cells::Local;
 use kui_core::phase::{Config, StateId, Untracked};
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_perf_schema::AllocTotals;
-use kui_tokio::calls::{Calls, Rows};
+use kui_tokio::calls::{Applied, Calls, Rows};
 use kui_tokio::{Scope, Serve};
 use tokio::runtime::Runtime;
 
@@ -53,6 +59,8 @@ kui_core::state! {
         rows: Local<Rows<u32, u64, ()>>,
         calls: Untracked<Calls<u32, u64, u64, ()>>,
         scope: Untracked<Scope>,
+        /// Late answers read.
+        late: Untracked<u64>,
     }
 }
 
@@ -93,10 +101,17 @@ impl Row {
                 rows: cx.local(rows),
                 calls: Untracked::new(calls),
                 scope: Untracked::new(scope),
+                late: Untracked::new(0),
             });
             lease.own_inbox(acks, st, |s: &mut Desk, marks, ack| {
-                // This desk reads no late answer.
-                let _ = ack.apply(&mut s.rows, marks);
+                // A stale answer's value is read in place, as a desk reads
+                // a late 201's id.
+                if let Applied::Stale { .. } = ack.apply(&mut s.rows, marks)
+                    && let Some((_, Ok(value))) = ack.late()
+                {
+                    std::hint::black_box(value);
+                    *s.late.get_mut() += 1;
+                }
             });
             st
         });
@@ -196,16 +211,60 @@ impl Row {
         spent
     }
 
+    /// `calls/cancel_late`: `iters` cycles of key 0: its start, the
+    /// server's answer pushed, a cancel before the apply, and the frame
+    /// that applies the answer stale and reads it late.
+    fn cancel_lates(&mut self, iters: u64) -> Duration {
+        let st = self.st;
+        let mut spent = Duration::ZERO;
+        for _ in 0..iters {
+            let n = self.asked;
+            let start = Instant::now();
+            let frame = kui_types::wake_defer::scope();
+            let started = self
+                .harness
+                .edit(|lease| {
+                    lease.update(st, |s: &mut Desk, marks| {
+                        s.calls.get_mut().try_start(&mut s.rows, marks, 0, n)
+                    })
+                })
+                .expect("the state");
+            drop(frame);
+            self.asked += 1;
+            self.run_until(self.asked);
+            let frame = kui_types::wake_defer::scope();
+            let cancelled = self
+                .harness
+                .edit(|lease| {
+                    lease.update(st, |s: &mut Desk, marks| {
+                        s.calls.get_mut().cancel(&mut s.rows, marks, 0)
+                    })
+                })
+                .expect("the state");
+            drop(frame);
+            self.harness.step();
+            spent += start.elapsed();
+            assert!(started.is_ok(), "{started:?}");
+            assert_eq!(cancelled, started.map(Some), "cancelled before the apply");
+        }
+        spent
+    }
+
     /// The counts of [`SAMPLE`] starts after [`WARMUP`], with the frames
-    /// that apply their acks; checks every row settled.
-    fn sample(&mut self, run: Run) -> AllocTotals {
+    /// that apply their acks; checks every row settled, and that the late
+    /// row read a late answer each cycle and no other row read one.
+    fn sample(&mut self, run: Run, late: bool) -> AllocTotals {
         run(self, WARMUP);
         let start = Snapshot::now();
         run(self, SAMPLE);
         let counts = Snapshot::now().since(start).region(0);
         let lease = self.harness.core_mut().lease();
-        let rows = lease.state(self.st).expect("the state").rows.get(&lease);
+        let desk = lease.state(self.st).expect("the state");
+        let rows = desk.rows.get(&lease);
         assert_eq!(rows.pending(), 0, "every call settled");
+        assert!(rows.iter().all(|row| !row.is_kept()), "no row kept");
+        let want = if late { WARMUP + SAMPLE } else { 0 };
+        assert_eq!(*desk.late.get(&lease), want, "late answers read");
         AllocTotals {
             iters: SAMPLE,
             allocs: counts.allocs,
@@ -218,14 +277,18 @@ impl Row {
 
 fn calls(c: &mut Criterion) {
     let mut group = c.benchmark_group("calls");
-    let rows: [(&str, Run); 2] = [("start", Row::starts), ("round_trip", Row::round_trips)];
+    let rows: [(&str, Run); 3] = [
+        ("start", Row::starts),
+        ("round_trip", Row::round_trips),
+        ("cancel_late", Row::cancel_lates),
+    ];
     for (id, run) in rows {
         // Made on the first call: listing the row builds nothing.
         let mut row: Option<Row> = None;
         group.bench_function(id, move |b| {
             let row = row.get_or_insert_with(|| {
                 let mut row = Row::new();
-                let totals = row.sample(run);
+                let totals = row.sample(run, id == "cancel_late");
                 eprintln!(
                     "{}",
                     kui_perf_schema::format_alloc_totals_line(&format!("calls/{id}"), &totals)

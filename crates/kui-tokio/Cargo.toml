@@ -59,10 +59,11 @@ libc = "0.2.186"
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util", "net", "io-util"] }
 
 # Only the tests that run outside loom use these. The loom models
-# (`tests/loom_outbox.rs`, `tests/loom_probe.rs`) include the outbox's or
-# the link probe's source by path and name neither, so a `--cfg loom` build
-# (the floor's loom step) does not compile the window, GPU and host crates
-# the harness brings.
+# (`tests/loom_outbox.rs`, `tests/loom_probe.rs`, `tests/loom_calls.rs`)
+# include the outbox's, the link probe's or the keyed calls' source by
+# path and name none of them, so a `--cfg loom` build (the floor's loom
+# step) does not compile the window, GPU and host crates the harness
+# brings.
 [target.'cfg(not(loom))'.dev-dependencies]
 # The headless window (`Harness`) for the steady-frame and lifetime proofs.
 kui-app = { workspace = true, features = ["testing"] }
@@ -77,9 +78,10 @@ kui-perf-schema.workspace = true
 tonic = { workspace = true, features = ["channel", "server", "codegen"] }
 bytes.workspace = true
 
-# The loom models of the outbox (`tests/loom_outbox.rs`) and of the link
-# probe's wake handling (`tests/loom_probe.rs`), which only a
-# `RUSTFLAGS="--cfg loom"` build compiles. The version kui-core's and
+# The loom models of the outbox (`tests/loom_outbox.rs`), of the link
+# probe's wake handling (`tests/loom_probe.rs`) and of the keyed calls
+# (`tests/loom_calls.rs`), which only a `RUSTFLAGS="--cfg loom"` build
+# compiles. The version kui-core's and
 # kui-frame's models use, so the lock file gains no package.
 [target.'cfg(loom)'.dev-dependencies]
 loom = { version = "=0.7.2", features = ["checkpoint"] }
@@ -91,7 +93,7 @@ name = "link"
 harness = false
 
 # The keyed calls' rows for `cargo perfcheck`: `calls/start` and
-# `calls/round_trip` (MT-5).
+# `calls/round_trip` (MT-5), and `calls/cancel_late` (F-609).
 [[bench]]
 name = "calls"
 harness = false

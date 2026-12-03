@@ -18,12 +18,13 @@
 //!   unused row, else the settled row started longest ago (that row's
 //!   value drops on the UI thread; [`Rows::evicts`] names it beforehand).
 //!   Another key's start never takes a row whose outcome is unknown
-//!   ([`Failure::Lost`], [`Failure::TimedOut`], [`Failure::Disconnected`])
-//!   or that learnt a second key ([`Row::is_kept`]): the app frees such a
-//!   row with [`Rows::forget`] once it has reconciled it. With no row to
-//!   take the start is refused ([`Refused::Full`]). Calls that must never
-//!   wait for a row (an order's cancel while its creates are held, say)
-//!   take a table of their own.
+//!   ([`Failure::Lost`], [`Failure::TimedOut`], [`Failure::Disconnected`]),
+//!   that learnt a second key, that the app kept ([`Rows::keep`]), or whose
+//!   cancelled request has not answered yet ([`Row::is_kept`]): the app
+//!   frees such a row with [`Rows::forget`] once it has reconciled it.
+//!   With no row to take the start is refused ([`Refused::Full`]). Calls
+//!   that must never wait for a row (an order's cancel while its creates
+//!   are held, say) take a table of their own.
 //! - **A second key.** A row can learn a second key after its start
 //!   ([`Rows::learn`]), and [`Rows::get`] finds it by either. An order's
 //!   press knows its idempotency key, its stream knows only the id the
@@ -36,17 +37,22 @@
 //!   ([`Refused::Backlog`]) until the server's next poll. On the UI thread
 //!   the server's wake is held off the frame (F-497), or made at once by a
 //!   [`Calls::direct_wake`] handle. Answers come back through one inbox,
-//!   applied by [`Ack::apply`]: one answer a start (a handler that reports
-//!   progress pushes it into an inbox of the app's own).
+//!   applied by [`Ack::apply`]: one final answer for every request sent (a
+//!   handler that reports progress pushes it into an inbox of the app's
+//!   own). The inbox holds the queue's worth of answers and the calls in
+//!   flight, so in normal use an answer never waits on the worker.
 //! - **A cancel** ([`Calls::cancel`]) drops the row's pending request: the
 //!   server drops that call's future on its worker, and the row goes back
-//!   to the value it showed. The call's effect may still have happened. An
-//!   answer that comes anyway (the call had answered before the server took
-//!   the cancel) settles nothing, and stays readable: [`Ack::apply`]
-//!   returns [`Applied::Stale`] with its request, and [`Ack::late`] reads
-//!   it, so an order cancelled too late still names its id. Until that
-//!   answer comes the cancelled row is settled, so another key's start may
-//!   take it ([`Rows::evicts`] names it beforehand).
+//!   to the value it showed. The call's effect may still have happened, so
+//!   the request still gets its one answer, stale: the call's own when it
+//!   had answered before the server took the cancel, else [`Failure::Lost`].
+//!   It settles nothing, and stays readable: [`Ack::apply`] returns
+//!   [`Applied::Stale`] with its request, and [`Ack::late`] reads it, so an
+//!   order cancelled too late still names its id. Until that answer is
+//!   applied the row is kept, so the id lands on the row that sent it; an
+//!   answer whose outcome is unknown (`Lost`) keeps it until
+//!   [`Rows::forget`]. A table whose calls have nothing to reconcile frees
+//!   the row at the cancel instead ([`Calls::release_cancelled`]).
 //! - **A refusal changes nothing.** A start or cancel refused for any
 //!   reason leaves every row as it was; only its return value reports it.
 //! - **The calls in flight finish.** The scope's soft cancel closes the
@@ -64,8 +70,8 @@
 //!   the inbox full.
 //! - **`Closed` means never run.** A row fails [`Failure::Closed`] only for
 //!   a start its handler never got; any doubt (a server that ended with
-//!   the call taken, or a slot that broke the table's own rule) answers
-//!   [`Failure::Lost`].
+//!   the call taken, a call cancelled while it ran, or a slot that broke
+//!   the table's own rule) answers [`Failure::Lost`].
 //! - **No answer drops while the inbox can take it.** An answer the inbox
 //!   refuses waits on the worker; one whose request is cancelled meanwhile
 //!   waits too, in order, and is pushed stale. Only the server's drop
@@ -114,6 +120,23 @@ pub struct Row<K, T, E> {
     second: Option<K>,
     started: ReqId,
     remote: Remote<T, E>,
+    /// The newest request cancelled after it went out whose answer has not
+    /// been applied yet (`NONE` when none): its answer, stale, clears it.
+    cancelled: ReqId,
+    /// Kept until forgotten: by [`Rows::keep`], or by a cancelled
+    /// request's answer whose outcome is unknown.
+    pinned: bool,
+}
+
+/// Whether a request that failed so, or answered (`None`), is known to be
+/// final: answered, never sent (`Closed`, `Full`, `Offline`), or the
+/// handler's own error. Any other failure (`Lost`, `TimedOut`,
+/// `Disconnected`, or one a link adds later) may hide an effect.
+const fn known_final<E>(failure: Option<&Failure<E>>) -> bool {
+    matches!(
+        failure,
+        None | Some(Failure::Closed | Failure::Full | Failure::Offline | Failure::App(_))
+    )
 }
 
 impl<K: Copy, T, E> Row<K, T, E> {
@@ -140,19 +163,22 @@ impl<K: Copy, T, E> Row<K, T, E> {
 }
 
 impl<K, T, E> Row<K, T, E> {
-    /// Whether the table keeps it from another key's start until the app
-    /// forgets it ([`Rows::forget`]): it learnt a second key (the server
-    /// named it), or its last request failed with an outcome not known to
-    /// be final (`Lost`, `TimedOut`, `Disconnected`, or any failure other
-    /// than `Closed`, `Full`, `Offline` and the handler's own `App` error).
-    /// A pending row is never taken either; whether it is kept shows once
-    /// it settles.
+    /// Whether the table keeps it from another key's start: it learnt a
+    /// second key (the server named it); its last request failed with an
+    /// outcome not known to be final (`Lost`, `TimedOut`, `Disconnected`,
+    /// or any failure other than `Closed`, `Full`, `Offline` and the
+    /// handler's own `App` error); a request cancelled after it went out
+    /// has not answered yet ([`Calls::cancel`]); or it is pinned (by
+    /// [`Rows::keep`], or by a cancelled request whose late answer failed
+    /// with such an outcome). A cancelled request's answer, once applied,
+    /// ends its own reason; the app ends the others with [`Rows::forget`]
+    /// once it has reconciled the row. A pending row is never taken
+    /// either; whether it is kept shows once it settles.
     pub fn is_kept(&self) -> bool {
         self.second.is_some()
-            || !matches!(
-                self.remote.error(),
-                None | Some(Failure::Closed | Failure::Full | Failure::Offline | Failure::App(_))
-            )
+            || self.pinned
+            || self.cancelled != ReqId::NONE
+            || !known_final(self.remote.error())
     }
 
     /// Whether another key's start may take it: settled and not kept.
@@ -235,11 +261,29 @@ impl<K: Copy + Eq, T, E> Rows<K, T, E> {
         }
     }
 
+    /// Keep the row whose key or second key is `key` from another key's
+    /// start until the app forgets it ([`Row::is_kept`]): for a handler's
+    /// own error that means "sent, outcome unknown" (a create whose
+    /// connection reset after it went out, say), which the table cannot
+    /// tell from a refusal. Returns whether a row has `key`. Edit through
+    /// the `Local` from the ack's apply: `s.rows.edit(marks, |rows|
+    /// rows.keep(key))`.
+    pub fn keep(&mut self, key: K) -> bool {
+        let Some(at) = self.find(key) else {
+            return false;
+        };
+        if let Some(row) = &mut self.rows[at] {
+            row.pinned = true;
+        }
+        true
+    }
+
     /// Clear the row whose key or second key is `key`, unless it is
     /// pending (cancel it first). Its value drops here. Returns whether a
     /// row was cleared. The only way to free a row another key's start may
-    /// not take (its outcome unknown, or a second key learnt), once the app
-    /// has reconciled it.
+    /// not take (its outcome unknown, a second key learnt, pinned, or a
+    /// cancelled request's answer still to come), once the app has
+    /// reconciled it.
     pub fn forget(&mut self, key: K) -> bool {
         let Some(at) = self.find(key) else {
             return false;
@@ -312,6 +356,8 @@ impl<K: Copy + Eq, T, E> Rows<K, T, E> {
                     second: None,
                     started: req,
                     remote: Remote::Pending { req, last: None },
+                    cancelled: ReqId::NONE,
+                    pinned: false,
                 });
             }
         }
@@ -322,6 +368,28 @@ impl<K: Copy + Eq, T, E> Rows<K, T, E> {
         let at = self.find(key)?;
         let row = self.rows[at].as_ref()?;
         Some((at, row.key, row.remote.pending()?))
+    }
+}
+
+impl<K, T, E> Rows<K, T, E> {
+    /// A stale answer `result` to `req` reached row `at`: when it answers a
+    /// request cancelled since the row's stamp was set, pin the row if the
+    /// outcome is unknown, and clear the stamp when it answers the newest
+    /// such request (the answers of one row come in request order). True
+    /// when the row's keep changed.
+    fn answered_late(&mut self, at: usize, req: ReqId, result: &Result<T, Failure<E>>) -> bool {
+        let Some(Some(row)) = self.rows.get_mut(at) else {
+            return false;
+        };
+        if row.cancelled == ReqId::NONE || req > row.cancelled {
+            return false;
+        }
+        let was = (row.cancelled, row.pinned);
+        row.pinned |= !known_final(result.as_ref().err());
+        if req == row.cancelled {
+            row.cancelled = ReqId::NONE;
+        }
+        (row.cancelled, row.pinned) != was
     }
 }
 
@@ -386,10 +454,16 @@ impl<T, E> Ack<T, E> {
         rows: &mut Local<Rows<K, T, E>>,
         marks: &mut Marks,
     ) -> Applied<K> {
-        let applied = self.settle(rows, marks);
+        rows.edit_if(marks, |rows| self.apply_in(rows))
+    }
+
+    /// [`Self::apply`] on the rows themselves: what it did, and whether a
+    /// row changed.
+    pub(crate) fn apply_in<K: Copy>(&mut self, rows: &mut Rows<K, T, E>) -> (Applied<K>, bool) {
+        let (applied, changed) = self.settle_in(rows);
         self.late =
             matches!(applied, Applied::Stale { .. } | Applied::Gone(None)) && self.result.is_some();
-        applied
+        (applied, changed)
     }
 
     /// The answer of a request no row waits for, once [`Self::apply`] has
@@ -419,36 +493,39 @@ impl<T, E> Ack<T, E> {
         self.result.take().map(|result| (self.req, result))
     }
 
-    fn settle<K: Copy>(
-        &mut self,
-        rows: &mut Local<Rows<K, T, E>>,
-        marks: &mut Marks,
-    ) -> Applied<K> {
+    /// Settle the row this answers, or end a cancelled request's wait;
+    /// on the last ack, fail every pending row `Lost`.
+    fn settle_in<K: Copy>(&mut self, rows: &mut Rows<K, T, E>) -> (Applied<K>, bool) {
         let (at, req, gone) = (self.row as usize, self.req, self.gone);
-        let result = &mut self.result;
-        rows.edit_if(marks, |rows| {
-            let mut settled = None;
-            if let Some(Some(row)) = rows.rows.get_mut(at)
-                && row.remote.finish_in(req, result)
-            {
-                settled = Some(row.key);
-            }
-            let mut lost = false;
-            if gone {
-                for row in rows.rows.iter_mut().flatten() {
-                    if let Some(pending) = row.remote.pending() {
-                        row.remote.finish(pending, Err(Failure::Lost));
-                        lost = true;
-                    }
+        let mut settled = None;
+        if let Some(Some(row)) = rows.rows.get_mut(at)
+            && row.remote.finish_in(req, &mut self.result)
+        {
+            settled = Some(row.key);
+        }
+        // A cancelled request's answer, stale: it ends the row's wait for
+        // it, and an unknown outcome keeps the row.
+        let kept = settled.is_none()
+            && req != ReqId::NONE
+            && self
+                .result
+                .as_ref()
+                .is_some_and(|result| rows.answered_late(at, req, result));
+        let mut lost = false;
+        if gone {
+            for row in rows.rows.iter_mut().flatten() {
+                if let Some(pending) = row.remote.pending() {
+                    row.remote.finish(pending, Err(Failure::Lost));
+                    lost = true;
                 }
             }
-            let applied = match (gone, settled) {
-                (true, settled) => Applied::Gone(settled),
-                (false, Some(key)) => Applied::Settled(key),
-                (false, None) => Applied::Stale { req },
-            };
-            (applied, settled.is_some() || lost)
-        })
+        }
+        let applied = match (gone, settled) {
+            (true, settled) => Applied::Gone(settled),
+            (false, Some(key)) => Applied::Settled(key),
+            (false, None) => Applied::Stale { req },
+        };
+        (applied, settled.is_some() || kept || lost)
     }
 }
 
@@ -481,6 +558,8 @@ impl<T, E> Merge<Ack<T, E>> for GoneFolds {
 pub struct Calls<K, Req, T, E> {
     queue: Queue<Command<K, Req>>,
     stamped: u64,
+    /// A cancel frees its row at once ([`Self::release_cancelled`]).
+    release: bool,
     _reply: PhantomData<fn() -> (T, E)>,
 }
 
@@ -489,8 +568,10 @@ pub struct Calls<K, Req, T, E> {
 /// The UI's [`Calls`], the [`Rows`] the state keeps in a `Local`, the ack
 /// inbox (owned by the state, `Lease::own_inbox`, applied with
 /// [`Ack::apply`]), and the [`Server`] a task serves with. The queue holds
-/// at least a start and a cancel for every row; the inbox, an answer for
-/// every row.
+/// a start and a cancel for every row; the inbox, an answer for every
+/// command the queue holds and every call in flight (`3 * rows`), so in
+/// normal use an answer never waits on the worker, a cancelled call's
+/// included.
 ///
 /// # Panics
 ///
@@ -516,10 +597,11 @@ where
         "a table of {rows} rows"
     );
     let (queue, commands) = outbox::queue(rows * 2);
-    let (inbox, acks) = Inbox::new(changes, rows, GoneFolds);
+    let (inbox, acks) = Inbox::new(changes, rows * 3, GoneFolds);
     let calls = Calls {
         queue,
         stamped: 0,
+        release: false,
         _reply: PhantomData,
     };
     let table = Rows {
@@ -553,6 +635,18 @@ impl<K: Copy + Eq, Req, T, E> Calls<K, Req, T, E> {
         }
     }
 
+    /// These calls' cancels free their row at once, instead of keeping it
+    /// until the cancelled request's answer comes ([`Self::cancel`]): for a
+    /// table whose calls have no effect to reconcile (a search, a quote).
+    /// An order table keeps the default.
+    #[must_use]
+    pub fn release_cancelled(self) -> Self {
+        Self {
+            release: true,
+            ..self
+        }
+    }
+
     /// Start `body` for `key`: its row is pending from this frame. The
     /// handler gets the row's first key, whichever key found the row.
     ///
@@ -582,7 +676,21 @@ impl<K: Copy + Eq, Req, T, E> Calls<K, Req, T, E> {
         key: K,
         body: Req,
     ) -> Result<ReqId, Refused> {
-        let place = match rows.edit_if(marks, |rows| (rows.place(key), false)) {
+        rows.edit_if(marks, |rows| {
+            let started = self.start_in(rows, key, body);
+            let marked = started.is_ok();
+            (started, marked)
+        })
+    }
+
+    /// [`Self::try_start`] on the rows themselves.
+    pub(crate) fn start_in(
+        &mut self,
+        rows: &mut Rows<K, T, E>,
+        key: K,
+        body: Req,
+    ) -> Result<ReqId, Refused> {
+        let place = match rows.place(key) {
             Ok(place) => place,
             // A table full of rows its dead server failed `Lost` (kept) says
             // the service has stopped, not "forget a row".
@@ -598,9 +706,7 @@ impl<K: Copy + Eq, Req, T, E> Calls<K, Req, T, E> {
             body: Some(body),
         }) {
             Ok(()) => {
-                rows.edit(marks, |rows| {
-                    rows.begin(&place, req);
-                });
+                rows.begin(&place, req);
                 Ok(req)
             }
             Err(Rejected::Closed(_)) => Err(Refused::Closed),
@@ -610,11 +716,14 @@ impl<K: Copy + Eq, Req, T, E> Calls<K, Req, T, E> {
 
     /// Drop the pending request of the row whose key or second key is
     /// `key`: the server drops its call, and the row goes back to the value
-    /// it showed (`Ready`), or `Idle`. Its effect may still have happened:
-    /// an answer that comes anyway is [`Ack::late`]'s. Until it comes the
-    /// row is settled, so another key's start may take it: a desk that must
-    /// learn a late order id on that row checks [`Rows::evicts`] before
-    /// starting a new key. Returns the request dropped, or `None` (nothing
+    /// it showed (`Ready`), or `Idle`. Its effect may still have happened,
+    /// so its one answer still comes, stale ([`Ack::late`]): the call's own
+    /// when it had answered, else `Lost` (dropped while it ran). Until that
+    /// answer is applied the row is kept ([`Row::is_kept`]): another key's
+    /// start does not take it, so an order desk learns a late order id on
+    /// it. A `Lost`, or any answer whose outcome is unknown, keeps it until
+    /// [`Rows::forget`]. Calls made [`Self::release_cancelled`] free the
+    /// row at once instead. Returns the request dropped, or `None` (nothing
     /// changed) when no such row is pending.
     ///
     /// # Errors
@@ -632,8 +741,20 @@ impl<K: Copy + Eq, Req, T, E> Calls<K, Req, T, E> {
         marks: &mut Marks,
         key: K,
     ) -> Result<Option<ReqId>, Refused> {
-        let Some((at, first, req)) = rows.edit_if(marks, |rows| (rows.pending_of(key), false))
-        else {
+        rows.edit_if(marks, |rows| {
+            let cancelled = self.cancel_in(rows, key);
+            let marked = matches!(cancelled, Ok(Some(_)));
+            (cancelled, marked)
+        })
+    }
+
+    /// [`Self::cancel`] on the rows themselves.
+    pub(crate) fn cancel_in(
+        &mut self,
+        rows: &mut Rows<K, T, E>,
+        key: K,
+    ) -> Result<Option<ReqId>, Refused> {
+        let Some((at, first, req)) = rows.pending_of(key) else {
             return Ok(None);
         };
         match self.queue.try_send(Command {
@@ -646,11 +767,12 @@ impl<K: Copy + Eq, Req, T, E> Calls<K, Req, T, E> {
             Err(Rejected::Closed(_)) => return Err(Refused::Closed),
             Err(_) => return Err(Refused::Backlog),
         }
-        rows.edit(marks, |rows| {
-            if let Some(row) = &mut rows.rows[at] {
-                row.remote.cancel();
+        if let Some(row) = &mut rows.rows[at] {
+            row.remote.cancel();
+            if !self.release {
+                row.cancelled = req;
             }
-        });
+        }
         Ok(Some(req))
     }
 }
@@ -671,19 +793,19 @@ pub struct Server<K, Req, T: Send, E: Send> {
     /// Each row's call: kept here, so the drop pushes the answers in hand.
     slots: Box<[Slot<T, E>]>,
     /// Answers no slot holds, pushed in order before any slot's: a
-    /// cancelled request's answer that was waiting for a full inbox (stale,
-    /// for [`Ack::late`]), and the `Lost` of a start the server refused to
-    /// run. Empty, and unallocated, unless a full inbox meets a cancel or
-    /// the table's rule breaks; it grows on the worker only, and keeps its
-    /// largest capacity for the server's life.
+    /// cancelled request's answer (stale, for [`Ack::late`]): the one that
+    /// was waiting for a full inbox, or `Lost` for a call dropped while it
+    /// ran; and the `Lost` of a start the server refused to run. Empty, and
+    /// unallocated, until the first cancel meets a call; it grows on the
+    /// worker only, and keeps its largest capacity for the server's life.
     ///
     /// Not capped (a cap would drop a 201): it holds one entry for each
-    /// answer cancelled while the inbox refused it, so between two drains
-    /// of the ack inbox at most one a start and cancel the UI made, and
-    /// none while the inbox takes answers; the guard's `Lost`s come before
-    /// a close, so at most a queue's worth follow the first. A pending
-    /// row's answer waits behind every owed one, the inbox taking `rows`
-    /// acks a frame.
+    /// call cancelled since the last flush, so between two drains of the
+    /// ack inbox at most one a start and cancel the UI made; the inbox
+    /// takes the queue's worth and the calls in flight, so in normal use
+    /// each flush empties it. The guard's `Lost`s come before a close, so
+    /// at most a queue's worth follow the first. A pending row's answer
+    /// waits behind every owed one.
     owed: VecDeque<Owed<T, E>>,
 }
 
@@ -732,8 +854,9 @@ fn work<Fut>(works: Pin<&mut [Option<Fut>]>, at: usize) -> Pin<&mut Option<Fut>>
 }
 
 /// A cancel of `req` for row `at`: drop its call, unless its answer has
-/// been pushed already or another start replaced it. An answer still
-/// waiting for the inbox moves to `owed`.
+/// been pushed already or another start replaced it. Its one answer moves
+/// to `owed`, to be pushed stale: the one still waiting for the inbox, or
+/// `Lost` for a call dropped while it ran (it may have had its effect).
 fn stop<Fut, T, E>(
     works: Pin<&mut [Option<Fut>]>,
     slots: &mut [Slot<T, E>],
@@ -745,6 +868,7 @@ fn stop<Fut, T, E>(
         && slot.req == req
     {
         work(works, at).set(None);
+        slot.done.get_or_insert(Err(Failure::Lost));
         slot.free(at, owed);
     }
 }
@@ -793,26 +917,9 @@ where
             crate::off_frame_path();
             if !closing && stopped.as_mut().poll(cx).is_ready() {
                 closing = true;
-                self.commands.close();
+                self.close();
             }
-            // Closed by the cancel, or by a take that found the rule broken.
-            let open = if closing || self.commands.is_closed() {
-                self.drain(works.as_mut());
-                false
-            } else {
-                self.take(cx, works.as_mut(), &mut handler, opts)
-            };
-            for (at, slot) in self.slots.iter_mut().enumerate() {
-                let mut running = work(works.as_mut(), at);
-                let Some(future) = running.as_mut().as_pin_mut() else {
-                    continue;
-                };
-                if let Poll::Ready(result) = future.poll(cx) {
-                    running.set(None);
-                    slot.deadline = None;
-                    slot.done = Some(result.map_err(Failure::App));
-                }
-            }
+            let open = self.turn(cx, works.as_mut(), &mut handler, opts);
             if let Some(timer) = timer.as_mut().as_pin_mut() {
                 expire(cx, timer, &mut armed, works.as_mut(), &mut self.slots);
             }
@@ -825,6 +932,47 @@ where
         .await;
         // The calls left drop here, on this worker, before the server's
         // drop fails their rows.
+    }
+
+    /// Close the queue, as the scope's soft cancel does: a later start or
+    /// cancel is refused, and the next [`Self::turn`] drains it.
+    pub(crate) fn close(&mut self) {
+        self.commands.close();
+    }
+
+    /// One round of the serve: take the waiting commands (or, once the
+    /// queue is closed, drain it), then poll every call in flight. False
+    /// once nothing more will be taken.
+    pub(crate) fn turn<F, Fut>(
+        &mut self,
+        cx: &mut Context<'_>,
+        mut works: Pin<&mut [Option<Fut>]>,
+        handler: &mut F,
+        opts: Serve,
+    ) -> bool
+    where
+        F: FnMut(K, Req) -> Fut,
+        Fut: Future<Output = Result<T, E>>,
+    {
+        // Closed by the cancel, or by a take that found the rule broken.
+        let open = if self.commands.is_closed() {
+            self.drain(works.as_mut());
+            false
+        } else {
+            self.take(cx, works.as_mut(), handler, opts)
+        };
+        for (at, slot) in self.slots.iter_mut().enumerate() {
+            let mut running = work(works.as_mut(), at);
+            let Some(future) = running.as_mut().as_pin_mut() else {
+                continue;
+            };
+            if let Poll::Ready(result) = future.poll(cx) {
+                running.set(None);
+                slot.deadline = None;
+                slot.done = Some(result.map_err(Failure::App));
+            }
+        }
+        open
     }
 
     /// Take the waiting commands, at most a queue's worth a poll (then
@@ -921,7 +1069,7 @@ where
     /// ones, oldest first, then each row's in turn. True when nothing is
     /// left to push; false while the inbox is full (the next drain wakes
     /// this).
-    fn flush(&mut self, cx: &mut Context<'_>) -> bool {
+    pub(crate) fn flush(&mut self, cx: &mut Context<'_>) -> bool {
         loop {
             match self.acks.retry() {
                 // Closed: nobody waits; the answers drop.
@@ -1033,12 +1181,20 @@ impl<K, Req, T: Send, E: Send> Drop for Server<K, Req, T, E> {
                 continue;
             };
             if command.body.is_none() {
-                // The call's future has dropped, or drops with the serve. An
-                // answer still held here is one the inbox refused: nothing
-                // pushes after this loop, so it drops, never queued.
+                // The call's future has dropped, or drops with the serve.
+                // While taking, nothing is held (the pushes above emptied
+                // the slots), so the call was still running: its one answer
+                // is `Lost`, stale. An answer still held is one the inbox
+                // refused: nothing pushes after this loop, so it drops, and
+                // its row stays kept for its cancelled request.
                 if slot.req == command.req {
                     slot.done = None;
                     slot.req = ReqId::NONE;
+                    if taking {
+                        taking = self
+                            .send(command.row, command.req, Err(Failure::Lost))
+                            .is_ok();
+                    }
                 }
                 continue;
             }
@@ -1070,7 +1226,7 @@ impl<K, Req, T: Send, E: Send> fmt::Debug for Server<K, Req, T, E> {
 /// by the closing drain, a take or the server's drop: the drain and the take
 /// answer it `Lost` at once; a slot its queued cancel frees answers the
 /// start behind it `Closed` exactly.
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 mod tests {
     use std::task::{Context, Waker};
 
@@ -1223,7 +1379,8 @@ mod tests {
         assert_eq!(seen(&mut acks), [(1, 3, Some(Err(Failure::Closed)), true)]);
         drop(calls);
         // Row 0 freed by its queued cancel first: its start is answered
-        // `Closed`, exactly (the positive control).
+        // `Closed`, exactly (the positive control), after the cancelled
+        // call's own answer, `Lost` (F-609).
         let mut parts = busy(2);
         send(&mut parts, 0, 1, None);
         send(&mut parts, 0, 2, Some(20));
@@ -1231,7 +1388,72 @@ mod tests {
             mut acks, server, ..
         } = parts;
         drop(server);
-        assert_eq!(seen(&mut acks), [(0, 2, Some(Err(Failure::Closed)), true)]);
+        assert_eq!(
+            seen(&mut acks),
+            [
+                (0, 1, Some(Err(Failure::Lost)), false),
+                (0, 2, Some(Err(Failure::Closed)), true)
+            ]
+        );
+    }
+
+    /// A cancel of a call still running owes it its one answer, `Lost`
+    /// (F-609): taken by a take, or by the closing drain, the call's future
+    /// dropped and its slot freed.
+    #[test]
+    fn a_cancel_of_a_running_call_owes_it_lost() {
+        for closing in [false, true] {
+            let mut parts = busy(2);
+            send(&mut parts, 0, 1, None);
+            if closing {
+                parts.server.close();
+            }
+            let mut cx = Context::from_waker(Waker::noop());
+            let mut handler = |_: u32, _: u32| std::future::pending();
+            parts.server.turn(
+                &mut cx,
+                parts.works.as_mut(),
+                &mut handler,
+                Serve::default(),
+            );
+            assert!(parts.works[0].is_none(), "its call dropped");
+            assert_eq!(parts.server.slots[0].req, ReqId::NONE, "its slot free");
+            assert_eq!(
+                owed(&parts.server),
+                [(0, 1, Err(Failure::Lost))],
+                "closing {closing}"
+            );
+        }
+    }
+
+    /// The drop answers a cancel it takes of a call still running `Lost`,
+    /// while the inbox takes answers (F-609); the last ack folds into it.
+    #[test]
+    fn the_drop_answers_a_cancelled_running_call_lost() {
+        let mut parts = busy(2);
+        send(&mut parts, 0, 1, None);
+        let Parts {
+            mut acks, server, ..
+        } = parts;
+        drop(server);
+        assert_eq!(seen(&mut acks), [(0, 1, Some(Err(Failure::Lost)), true)]);
+    }
+
+    /// The ack inbox takes an answer for every command the queue holds and
+    /// every call in flight (`3 * rows`) before it refuses one (F-609).
+    #[test]
+    fn the_ack_inbox_holds_the_queues_and_the_calls_answers() {
+        let changes = Changes::new(64, || {});
+        let (calls, _rows, acks, mut server) = table::<u32, u32, u32, ()>(&changes, 2);
+        assert_eq!(calls.queue.capacity(), 4, "a start and a cancel a row");
+        for n in 1..=6 {
+            assert!(server.send(0, ReqId::new(n), Ok(0)).is_ok(), "answer {n}");
+        }
+        assert!(
+            server.send(0, ReqId::new(7), Ok(0)).is_err(),
+            "the seventh is refused"
+        );
+        drop((server, acks));
     }
 
     /// The drop pushes what is owed before a row's answer: a late answer
@@ -1256,10 +1478,11 @@ mod tests {
     }
 
     /// Which settled rows the table keeps from another key: those with a
-    /// second key, and those whose outcome is not known final. `Closed`,
-    /// `Full` and `Offline` were never sent; `App` is the handler's answer.
+    /// second key, a cancelled request still to answer, or a pin, and
+    /// those whose outcome is not known final. `Closed`, `Full` and
+    /// `Offline` were never sent; `App` is the handler's answer.
     #[test]
-    fn a_row_is_kept_for_a_second_key_or_an_outcome_not_known_final() {
+    fn a_row_is_kept_for_a_second_key_a_cancel_a_pin_or_an_outcome_not_known_final() {
         let req = ReqId::new(1);
         let failed = |error| Remote::Failed {
             req,
@@ -1279,18 +1502,25 @@ mod tests {
         ];
         for (remote, kept) in cases {
             for second in [None, Some(9_u32)] {
-                let row = Row {
-                    key: 1_u32,
-                    second,
-                    started: req,
-                    remote: remote.clone(),
-                };
-                assert_eq!(
-                    row.is_kept(),
-                    kept || second.is_some(),
-                    "{remote:?}, second {second:?}"
-                );
-                assert_eq!(row.takeable(), !row.is_kept(), "settled: {remote:?}");
+                for cancelled in [ReqId::NONE, req] {
+                    for pinned in [false, true] {
+                        let row = Row {
+                            key: 1_u32,
+                            second,
+                            started: req,
+                            remote: remote.clone(),
+                            cancelled,
+                            pinned,
+                        };
+                        let want = kept || second.is_some() || cancelled != ReqId::NONE || pinned;
+                        assert_eq!(
+                            row.is_kept(),
+                            want,
+                            "{remote:?}, second {second:?}, cancelled {cancelled:?}, pinned {pinned}"
+                        );
+                        assert_eq!(row.takeable(), !want, "settled: {remote:?}");
+                    }
+                }
             }
         }
         let pending = Row {
@@ -1298,7 +1528,67 @@ mod tests {
             second: None,
             started: req,
             remote: Remote::<u32, ()>::Pending { req, last: None },
+            cancelled: ReqId::NONE,
+            pinned: false,
         };
         assert!(!pending.takeable(), "a pending row is never taken");
+    }
+
+    /// A row's stale answers in request order: an earlier cancelled
+    /// request's answer leaves the stamp; the stamped request's clears it;
+    /// an unknown outcome among them pins the row; an answer past the stamp
+    /// (no cancel of this row's) or on a row with no stamp changes nothing.
+    #[test]
+    fn a_late_answer_clears_its_own_stamp_and_an_unknown_one_pins() {
+        let row = |cancelled: u64| Row {
+            key: 1_u32,
+            second: None,
+            started: ReqId::new(9),
+            remote: Remote::<u32, ()>::Idle,
+            cancelled: ReqId::new(cancelled),
+            pinned: false,
+        };
+        let state = |rows: &Rows<u32, u32, ()>| {
+            let row = rows.rows[0].as_ref().expect("a row");
+            (row.cancelled.get(), row.pinned)
+        };
+        let mut rows = Rows {
+            rows: vec![Some(row(5))].into_boxed_slice(),
+        };
+        assert!(
+            !rows.answered_late(0, ReqId::new(6), &Ok(1)),
+            "past the stamp"
+        );
+        assert!(!rows.answered_late(1, ReqId::new(5), &Ok(1)), "no such row");
+        assert!(
+            !rows.answered_late(0, ReqId::new(3), &Ok(1)),
+            "an earlier one, final"
+        );
+        assert_eq!(state(&rows), (5, false));
+        assert!(rows.answered_late(0, ReqId::new(4), &Err(Failure::Lost)));
+        assert_eq!(state(&rows), (5, true), "an earlier one, unknown: pinned");
+        assert!(rows.answered_late(0, ReqId::new(5), &Ok(1)));
+        assert_eq!(
+            state(&rows),
+            (0, true),
+            "its own: the stamp clears, the pin stays"
+        );
+        assert!(
+            !rows.answered_late(0, ReqId::new(5), &Err(Failure::Lost)),
+            "no stamp"
+        );
+        let mut rows = Rows {
+            rows: vec![Some(row(5))].into_boxed_slice(),
+        };
+        for (failure, pinned) in [
+            (Failure::Closed, false),
+            (Failure::App(()), false),
+            (Failure::TimedOut, true),
+            (Failure::Disconnected, true),
+        ] {
+            rows.rows[0] = Some(row(5));
+            assert!(rows.answered_late(0, ReqId::new(5), &Err(failure.clone())));
+            assert_eq!(state(&rows), (0, pinned), "{failure:?}");
+        }
     }
 }
