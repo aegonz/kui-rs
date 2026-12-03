@@ -1207,6 +1207,55 @@ mod tests {
         }
     }
 
+    /// `zeros_width_px` is the width `place_numeric` gives `n` zeros, for
+    /// every `n` up to `MAX_NUM_BYTES`, at sizes and scales on both sides of
+    /// the whole-pixel pitch's edges (below 1.5x, up to 24 device px).
+    #[test]
+    fn zeros_width_is_the_zeros_placement() {
+        const ZEROS: [u8; MAX_NUM_BYTES] = [b'0'; MAX_NUM_BYTES];
+        let fonts = Arc::new(kui_text::testing::plex_sans());
+        let mut declared = DeclaredStyles::new();
+        let ids: Vec<StyleId> = [11.0, 14.0, 24.0, 25.0]
+            .into_iter()
+            .map(|size| {
+                declared.declare(&TextStyle::default().font_size(size).numeric().single_line())
+            })
+            .collect();
+        let cfg = Config::default().with_text(TextConfig::new(Arc::clone(&fonts), declared));
+        let mut phases = Phases::new(cfg, || {}, ());
+        let engine = phases.text_mut().expect("text engine");
+        for &id in &ids {
+            kui_text::testing::wait_for_numeric_worker(
+                &fonts,
+                || {
+                    engine.drain_numeric();
+                    engine.numeric(id).map(|_| ())
+                },
+                "numeric table did not land",
+            );
+        }
+        for &id in &ids {
+            let NumericStyle::Ready(style, table) = resolve_numeric(engine, id) else {
+                panic!("{id:?}: the table landed");
+            };
+            for scale in [1.0, 1.25, 1.5, 2.0] {
+                let at = format!("{} px at {scale}x", style.font_size);
+                assert_eq!(zeros_width_px(table, 0, style, scale), Some(0.0), "{at}");
+                for n in 1..=MAX_NUM_BYTES {
+                    let mut out = [GlyphPlace::default(); MAX_NUM_BYTES];
+                    let placed = place_numeric(table, &ZEROS[..n], style, scale, &mut out)
+                        .map(|placed| placed.width_px);
+                    let figures = u8::try_from(n).expect("MAX_NUM_BYTES fits u8");
+                    assert_eq!(
+                        zeros_width_px(table, figures, style, scale),
+                        placed,
+                        "{n} zeros, {at}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn lease_and_paint_cx_expose_scale_and_text_engine() {
         let fonts = Arc::new(kui_text::testing::plex_sans());
