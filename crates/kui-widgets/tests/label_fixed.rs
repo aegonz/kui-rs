@@ -262,10 +262,9 @@ fn a_live_figure_in_a_slot_ticks_in_paint_only() {
 
 /// A value of more characters than its slot draws the overflow mark, glyph
 /// for glyph the reference `####` in Warning ink, and goes back to its
-/// figures when it fits again. The mark was shaped at Measure: the frame
-/// that first draws it shapes nothing. (The reference label shapes its
-/// `####` bounded by its parent, another cache entry than the slot's
-/// unbounded mark, so it does not warm the slot's.)
+/// figures when it fits again. (That the slot's Measure shapes the mark is
+/// `a_narrow_slot_cuts_the_mark`'s: here the reference label's own Measure
+/// shapes `####` too.)
 #[test]
 fn overflow_draws_the_mark_in_warning_ink() {
     let mut w = window(6);
@@ -275,17 +274,11 @@ fn overflow_draws_the_mark_in_warning_ink() {
     assert_eq!(figures.len(), 6, "123.45 fits six");
     assert_ne!(figures[0].1, reference[0].1, "figures in Text ink");
 
-    let shapes = w.phases.text().expect("text").shape_invocations();
     let v = w.write(|q, marks| {
         q.slotted.set(marks, fx(123_456, 2));
     });
     assert_eq!(lanes(v), [0, 0, 0, 1]);
     assert_eq!(glyphs(&w.phases, w.slotted), reference, "1234.56 overflows");
-    assert_eq!(
-        w.phases.text().expect("text").shape_invocations(),
-        shapes,
-        "the mark was shaped at Measure"
-    );
 
     // The control: the measured label draws the same value whole.
     w.write(|q, marks| {
@@ -311,8 +304,9 @@ fn overflow_draws_the_mark_in_warning_ink() {
 }
 
 /// A slot narrower than the mark draws the mark cut to it, shaped at
-/// Measure too: every value fits until the write, so no Paint drew `##`
-/// before it, and the cache holds it only because Measure put it there.
+/// Measure: every value fits until the write and no other label shows
+/// `##`, so no Paint drew it before, and the cache holds it only because
+/// the slot's Measure put it there.
 #[test]
 fn a_narrow_slot_cuts_the_mark() {
     let mut w = window_from(2, fx(7, 0), [fx(1, 0), fx(2, 0), fx(3, 0)]);
