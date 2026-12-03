@@ -138,7 +138,8 @@ pub enum Refused {
     /// [`crate::calls::Calls::try_start`]): nothing changed.
     Busy,
     /// The server has gone: the remote is failed with [`Failure::Closed`]
-    /// (for [`crate::calls::Calls`], as its start says).
+    /// (for [`crate::calls::Calls`], as its start says; its cancel changes
+    /// nothing).
     Closed,
     /// Every row is pending ([`crate::calls::Calls`] only): nothing
     /// changed, until an answer settles a row.

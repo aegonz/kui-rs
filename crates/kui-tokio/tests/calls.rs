@@ -886,15 +886,16 @@ fn an_answer_a_full_inbox_refused_lands_once_a_frame_drains_it() {
     );
 }
 
-/// An answer the server holds when a handler panics still lands. One gate
-/// opens two calls at once, so the server's next poll takes row 0's answer
-/// and then row 1's handler panics in the same poll; the server's drop
-/// pushes row 0's answer before its last ack.
+/// An answer the server holds when a handler panics still lands. Row 0's
+/// call, as it answers, opens row 1's gate; the server polls row 1 after
+/// row 0 in the same pass, so row 1's handler panics with row 0's answer in
+/// hand, and the server's drop pushes that answer before its last ack.
 #[test]
 fn an_answer_in_hand_when_a_handler_panics_still_lands() {
     let runtime = workers(2);
-    let gate = Arc::new(tokio::sync::Semaphore::new(0));
-    let open = Arc::clone(&gate);
+    let first = Arc::new(tokio::sync::Semaphore::new(0));
+    let second = Arc::new(tokio::sync::Semaphore::new(0));
+    let open = Arc::clone(&first);
     let started = Arc::new(Mutex::new(Vec::<String>::new()));
     let log = Arc::clone(&started);
     let mut rig = Rig::new(
@@ -904,10 +905,14 @@ fn an_answer_in_hand_when_a_handler_panics_still_lands() {
         false,
         move |_, body: String| {
             log.lock().expect("the log").push(body.clone());
-            let gate = Arc::clone(&gate);
+            let (first, second) = (Arc::clone(&first), Arc::clone(&second));
             async move {
-                gate.acquire().await.expect("an open gate").forget();
-                assert!(body != "panic", "the handler panics, as asked");
+                if body == "panic" {
+                    second.acquire().await.expect("an open gate").forget();
+                    panic!("the handler panics, as asked");
+                }
+                first.acquire().await.expect("an open gate").forget();
+                second.add_permits(1);
                 Ok(body)
             }
         },
@@ -915,8 +920,7 @@ fn an_answer_in_hand_when_a_handler_panics_still_lands() {
     assert_eq!(rig.start(Press(1), "answer"), Ok(ReqId::new(1)));
     assert_eq!(rig.start(Press(2), "panic"), Ok(ReqId::new(2)));
     logged(&started, 2);
-    std::thread::sleep(Duration::from_millis(20));
-    open.add_permits(2);
+    open.add_permits(1);
     assert_eq!(rig.settled(Press(1)), ready(1, "answer"));
     let lost = rig.settled(Press(2));
     assert_eq!(lost.error(), Some(&Failure::Lost), "{lost:?}");
@@ -985,8 +989,12 @@ fn a_soft_cancel_lets_the_call_in_flight_answer_and_a_later_start_fails_closed()
         },
     );
     assert_eq!(rig.start(Press(1), "order"), Ok(ReqId::new(1)));
-    logged(&started, 1);
-    std::thread::sleep(Duration::from_millis(20));
+    // After the call's first poll nothing wakes the server but the cancel.
+    let until = Instant::now() + SOON;
+    while polls.load(Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < until, "the call was never polled");
+        std::thread::sleep(Duration::from_millis(1));
+    }
     let before = polls.load(Ordering::SeqCst);
     rig.update(|s| s.tasks.get_mut().cancel());
     // The cancel's wake: the server closes its queue, then polls the call.
@@ -1000,6 +1008,16 @@ fn a_soft_cancel_lets_the_call_in_flight_answer_and_a_later_start_fails_closed()
         rig.found(Press(2)).and_then(|b| b.error().cloned()),
         Some(Failure::Closed)
     );
+    assert_eq!(
+        rig.cancel(Press(1)),
+        Err(Refused::Closed),
+        "the cancel cannot reach the server"
+    );
+    assert_eq!(
+        rig.found(Press(1)).and_then(|a| a.pending()),
+        Some(ReqId::new(1)),
+        "nothing changed"
+    );
     open.add_permits(1);
     assert_eq!(rig.settled(Press(1)), ready(1, "order!"));
     rig.gone();
@@ -1009,6 +1027,63 @@ fn a_soft_cancel_lets_the_call_in_flight_answer_and_a_later_start_fails_closed()
         ["order"],
         "the late start never ran"
     );
+}
+
+/// The soft cancel finds commands queued: a cancel of a call in flight and
+/// a start. The runtime's one worker is held while they are sent and the
+/// scope is cancelled, so the server's next poll closes first: it drops the
+/// cancelled call, answers the start `Closed` without running it, and lets
+/// the other call in flight answer.
+#[test]
+fn a_soft_cancel_applies_a_queued_cancel_and_never_runs_a_queued_start() {
+    let runtime = workers(1);
+    let gates = Arc::new(Gates::default());
+    let started = Arc::new(Mutex::new(Vec::new()));
+    let (dropped, gone) = mpsc::channel();
+    let mut rig = Rig::with_grace(
+        &runtime,
+        3,
+        Serve::default(),
+        false,
+        Duration::from_secs(5),
+        gated(&gates, &started, &dropped),
+    );
+    assert_eq!(rig.start(Press(1), "a"), Ok(ReqId::new(1)));
+    assert_eq!(rig.start(Press(3), "c"), Ok(ReqId::new(2)));
+    logged(&started, 2);
+    let (release, wait) = mpsc::channel::<()>();
+    let (worker_held, held) = mpsc::channel();
+    runtime.spawn(async move {
+        let _ = worker_held.send(());
+        let _ = wait.recv();
+    });
+    held.recv_timeout(SOON).expect("the worker is held");
+    assert_eq!(rig.cancel(Press(1)), Ok(Some(ReqId::new(1))));
+    assert_eq!(rig.start(Press(2), "b"), Ok(ReqId::new(3)));
+    rig.update(|s| s.tasks.get_mut().cancel());
+    let _ = release.send(());
+    assert_eq!(
+        gone.recv_timeout(SOON).as_deref(),
+        Ok("a"),
+        "the queued cancel dropped a's call"
+    );
+    let b = rig.settled(Press(2));
+    assert_eq!(b.error(), Some(&Failure::Closed), "{b:?}");
+    assert!(
+        rig.found(Press(3)).is_some_and(|c| c.is_pending()),
+        "b failed while c still runs"
+    );
+    gates.open(Press(3), 1);
+    assert_eq!(rig.settled(Press(3)), ready(2, "c!"));
+    rig.gone();
+    assert_eq!(rig.found(Press(1)), Some(Remote::Idle));
+    let bodies: Vec<String> = started
+        .lock()
+        .expect("the log")
+        .iter()
+        .map(|(_, body)| body.clone())
+        .collect();
+    assert_eq!(bodies, ["a", "c"], "b never ran");
 }
 
 kui_core::state! {
