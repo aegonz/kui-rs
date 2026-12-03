@@ -417,9 +417,11 @@ impl From<NumBuf> for Num {
     }
 }
 
+/// The digits [`Num::scaled`] writes, padded and aligned as the format asks
+/// (`{:>8}`).
 impl fmt::Display for Fixed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(Num::scaled(*self).format().as_str())
+        f.pad(Num::scaled(*self).format().as_str())
     }
 }
 
@@ -538,9 +540,11 @@ impl std::error::Error for StepsError {}
 /// 3.00, 3.00 down is 2.95, 3.00 up is 3.10 and 3.10 down is 3.00.
 ///
 /// A result carries the larger of the value's scale and the schedule's (3
-/// snapped to a 0.05 grid is 3.00) and saturates at the `i64` range. A value
-/// whose scale passes [`MAX_SCALE`] is returned as it is, and is never on a
-/// step. Two schedules of the same grid compare equal, whatever scales they
+/// snapped to a 0.05 grid is 3.00). One that an `i64` does not hold at that
+/// scale drops its trailing zeros (the same number in fewer decimals, the
+/// value's own scale first), and only one that still does not fit saturates
+/// at the `i64` range, off the grid. A value whose scale passes [`MAX_SCALE`] is returned as it is, and
+/// is never on a step. Two schedules of the same grid compare equal, whatever scales they
 /// were written in.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct Steps {
@@ -659,7 +663,7 @@ impl Steps {
                 if x - down < up - x { down } else { up }
             }
         };
-        narrow(snapped, scale)
+        narrow(snapped, scale, v.scale)
     }
 
     /// `n` grid values up from `v` (`n > 0`) or down (`n < 0`); `v` as it
@@ -675,7 +679,7 @@ impl Steps {
             Ordering::Greater => grid.up_n(x, n.unsigned_abs()),
             Ordering::Less => grid.down_n(x, n.unsigned_abs()),
         };
-        narrow(moved, scale)
+        narrow(moved, scale, v.scale)
     }
 
     /// Whether `v` is a grid value.
@@ -824,11 +828,30 @@ fn ceil_div(a: i128, b: i128) -> i128 {
     -(-a).div_euclid(b)
 }
 
-/// `raw` at `scale` as a [`Fixed`], saturating at the `i64` range.
-fn narrow(raw: i128, scale: u8) -> Fixed {
-    Fixed {
-        raw: i64::try_from(raw).unwrap_or(if raw < 0 { i64::MIN } else { i64::MAX }),
-        scale,
+/// `raw` at `scale` as a [`Fixed`]. A number an `i64` does not hold at
+/// `scale` drops its trailing zeros: down to `keep` (the value's own scale)
+/// first, so a value on the grid comes back as itself (`1e17` snapped to a
+/// 0.05 grid is `1e17`, not 9.2e16 at two decimals), then further while it
+/// still does not fit; only one that never fits saturates at the `i64`
+/// range.
+fn narrow(mut raw: i128, mut scale: u8, keep: u8) -> Fixed {
+    if let Ok(raw) = i64::try_from(raw) {
+        return Fixed { raw, scale };
+    }
+    while scale > keep && raw % 10 == 0 {
+        raw /= 10;
+        scale -= 1;
+    }
+    loop {
+        if let Ok(raw) = i64::try_from(raw) {
+            return Fixed { raw, scale };
+        }
+        if scale == 0 || raw % 10 != 0 {
+            let raw = if raw < 0 { i64::MIN } else { i64::MAX };
+            return Fixed { raw, scale };
+        }
+        raw /= 10;
+        scale -= 1;
     }
 }
 
@@ -1321,7 +1344,7 @@ mod tests {
         assert_ne!(fx(29, 1), fx(290, 2), "equality is by representation");
     }
 
-    /// The options schedule of §1.3: 0.05 below 3.00 and 0.10 from 3.00.
+    /// The options schedule: 0.05 below 3.00 and 0.10 from 3.00.
     fn options() -> Steps {
         Steps::try_new(&[
             Step {
@@ -1499,6 +1522,17 @@ mod tests {
         );
     }
 
+    /// `Display` writes `Num::scaled`'s digits and honours width and
+    /// alignment.
+    #[test]
+    fn fixed_display_pads() {
+        assert_eq!(format!("{}", fx(295, 2)), "2.95");
+        assert_eq!(
+            format!("{:>6}|{:<6}|", fx(295, 2), fx(-5, 1)),
+            "  2.95|-0.5  |"
+        );
+    }
+
     /// Moves saturate at the `i64` range, and a value that is no number is
     /// left as it is.
     #[test]
@@ -1508,8 +1542,21 @@ mod tests {
         assert_eq!(s.next(fx(i64::MIN, 0), -1), fx(i64::MIN, 0));
         assert_eq!(s.next(fx(0, 0), i32::MAX), fx(i64::from(i32::MAX), 0));
         assert_eq!(s.next(fx(0, 0), i32::MIN), fx(i64::from(i32::MIN), 0));
+        // 3 × i64::MAX: no `i64` holds it at any scale.
         let big = Steps::uniform(fx(i64::MAX, 0));
-        assert_eq!(big.next(fx(0, 18), 3), fx(i64::MAX, 18));
+        assert_eq!(big.next(fx(0, 18), 3), fx(i64::MAX, 0));
+        // A number past the `i64` range at the working scale drops its
+        // trailing zeros: on the grid it snaps to itself, and a snap up off
+        // it lands on the grid.
+        let nickel = Steps::uniform(fx(5, 2));
+        let huge = fx(100_000_000_000_000_000, 0);
+        assert!(nickel.on_step(huge));
+        for dir in [Snap::Down, Snap::Up, Snap::Nearest] {
+            assert_eq!(nickel.snap(huge, dir), huge, "{dir:?}");
+        }
+        let up = nickel.snap(fx(i64::MAX, 2), Snap::Up);
+        assert_eq!(up, fx(922_337_203_685_477_581, 1));
+        assert!(nickel.on_step(up));
         let bad = fx(5, 40);
         assert_eq!(options().snap(bad, Snap::Up), bad);
         assert_eq!(options().next(bad, 1), bad);

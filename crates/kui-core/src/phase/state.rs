@@ -238,7 +238,13 @@ tracked! {
 /// field's docs and before its other attributes. It is spelled with the
 /// name because a declarative macro cannot form `index_at` from `index`;
 /// `<field>_at` is the convention. The lens's `fn` follows the field lens's
-/// rule, so two calls compare equal from any module.
+/// rule, so two calls compare equal from any module. The mark makes the
+/// read lens only: a [`LensAtMut`](crate::phase::LensAtMut) (a text field's
+/// source) takes hand-written `fn`s, each `#[inline(never)]`.
+///
+/// The macro reads one field per step of its recursion, so a state of more
+/// than about 120 fields passes the compiler's default recursion limit;
+/// such a crate raises it (`#![recursion_limit = "256"]`).
 ///
 /// ```
 /// use kui_core::cells::Local;

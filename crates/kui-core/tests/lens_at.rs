@@ -1,4 +1,4 @@
-//! MT-6's cells: [`LensAt`] and [`LensAtMut`] (one element of an array of
+//! Element lenses: [`LensAt`] and [`LensAtMut`] (one element of an array of
 //! cells), `state!`'s `#[cells(name)]` lens, [`Rd::field_at`],
 //! [`Local::current`] and [`Lens::whole`].
 //!
