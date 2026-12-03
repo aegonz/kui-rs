@@ -1,7 +1,7 @@
 //! A clock's per-frame read allocates nothing: after [`prewarm`], the first
 //! [`OffsetCache::offset_at`] (which runs Jiff for its span), and an hour
-//! of reads and writes at four a second. A transition's lookup is printed,
-//! not held: Jiff's, twice a year.
+//! of reads and writes at four a second, which runs Jiff no more. A
+//! transition's lookup is printed, not held: Jiff's, twice a year.
 
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_time::{OffsetCache, TIME_BYTES, TimeFmt, Zone, prewarm};
@@ -39,6 +39,11 @@ fn a_clock_read_allocates_nothing() {
         }
         let hour = Snapshot::now().since(start);
         assert_eq!(written, 4 * 3600 * 12, "every write ran");
+        assert_eq!(
+            cache.lookups(),
+            1,
+            "{zone:?}: an hour in one span ran Jiff again"
+        );
         assert_eq!(
             (hour.allocs(), hour.deallocs()),
             (0, 0),

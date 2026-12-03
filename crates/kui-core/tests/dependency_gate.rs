@@ -537,7 +537,9 @@ fn the_host_reaches_no_core_crate() {
 /// Turning off default features (`--no-default-features`) drops
 /// `kui-theme-rubber` cleanly so an app that brings its own theme does not
 /// pull in the default look. Its default build reaches no `kui-tokio`, and
-/// `--features tokio` adds exactly that one.
+/// `--features tokio` adds exactly that one. With `clock` off its whole
+/// build reaches no `kui-time` and no Jiff: kui-app's edge is optional, and
+/// only the facade's `clock` turns it on (MT-8).
 #[test]
 fn the_facade_depends_on_exactly_the_crates_it_joins() {
     let graph = graph();
@@ -555,7 +557,10 @@ fn the_facade_depends_on_exactly_the_crates_it_joins() {
 
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.toml");
-    let tree_for = |extra: &[&str]| -> BTreeSet<String> {
+    // The facade's normal dependencies under `extra`: its direct ones, or
+    // with `whole` every one.
+    let tree = |whole: bool, extra: &[&str]| -> BTreeSet<String> {
+        let depth: &[&str] = if whole { &[] } else { &["--depth", "1"] };
         let output = Command::new(&cargo)
             .args([
                 "tree",
@@ -566,11 +571,10 @@ fn the_facade_depends_on_exactly_the_crates_it_joins() {
                 "kui",
                 "-e",
                 "normal",
-                "--depth",
-                "1",
                 "--prefix",
                 "none",
             ])
+            .args(depth)
             .args(extra)
             .output()
             .expect("run cargo tree on kui");
@@ -586,6 +590,7 @@ fn the_facade_depends_on_exactly_the_crates_it_joins() {
             .map(str::to_owned)
             .collect()
     };
+    let tree_for = |extra: &[&str]| tree(false, extra);
     let default_listed: BTreeSet<String> = FACADE_DIRECT_DEFAULT
         .iter()
         .map(|&n| n.to_owned())
@@ -612,6 +617,23 @@ fn the_facade_depends_on_exactly_the_crates_it_joins() {
     assert!(
         !no_default.contains("kui-theme-rubber"),
         "kui --no-default-features must not reach kui-theme-rubber"
+    );
+    let no_clock = tree(true, &["--no-default-features"]);
+    assert!(
+        no_clock.contains("kui-app") && no_clock.contains("winit"),
+        "control: the whole tree reaches kui-app and winit: {no_clock:?}"
+    );
+    let clock: Vec<&String> = (no_clock.iter())
+        .filter(|&n| n == "kui-time" || n == "jiff")
+        .collect();
+    assert!(
+        clock.is_empty(),
+        "kui --no-default-features reaches the clock's crates {clock:?}: kui-app's kui-time \
+         edge must stay optional, behind its `clock`"
+    );
+    assert!(
+        tree(true, &[]).contains("jiff"),
+        "control: kui's default build (with `clock`) reaches jiff"
     );
 }
 
