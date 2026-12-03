@@ -17,7 +17,9 @@
 //!   never fails with `Full`.
 //! - **The server** runs one request at a time. A newer request, or a
 //!   [`Call::cancel`], drops the one in flight on the worker; it gets no
-//!   reply, and its effect may still have happened.
+//!   reply, and its effect may still have happened. Once the server has
+//!   gone, a cancel is refused `Closed` and changes nothing, so the `Lost`
+//!   the server's end answered still settles the remote.
 //! - **The reply inbox** holds one reply, and a push folds into it, keeping
 //!   the newer request's: it is never full, so the server never waits on
 //!   the UI, and its first push asks a covered window to apply it at once.
@@ -323,20 +325,32 @@ impl<Req, T, E> Call<Req, T, E> {
 
     /// Drop the pending request: the server drops its work, and the remote
     /// goes back to the value it showed (`Ready`), or `Idle`. Its effect
-    /// may still have happened. Does nothing when nothing is pending.
-    pub fn cancel(&mut self, remote: &mut Local<Remote<T, E>>, marks: &mut Marks) {
-        let cancelled = remote.edit_if(marks, |remote| {
-            let req = remote.cancel();
-            (req, req.is_some())
-        });
-        if let Some(req) = cancelled {
-            // The marker: a request with no body. Refused only once the
-            // server has gone, when there is nothing left to drop.
-            let _ = self.slot.set_with(|request| {
+    /// may still have happened. Returns the request dropped, or `None`
+    /// (nothing changed) when nothing is pending.
+    ///
+    /// # Errors
+    ///
+    /// [`Refused::Closed`] once the server has gone, and nothing changed:
+    /// the remote stays pending, so the `Lost` the server's end answered
+    /// still settles it, as [`crate::calls::Calls::cancel`] does.
+    pub fn cancel(
+        &mut self,
+        remote: &mut Local<Remote<T, E>>,
+        marks: &mut Marks,
+    ) -> Result<Option<ReqId>, Refused> {
+        let Some(req) = remote.edit_if(marks, |remote| (remote.pending(), false)) else {
+            return Ok(None);
+        };
+        // The marker: a request with no body, sent before the edit.
+        // Refused only once the server has gone.
+        self.slot
+            .set_with(|request| {
                 request.req = req;
                 request.body = None;
-            });
-        }
+            })
+            .map_err(|_| Refused::Closed)?;
+        remote.edit(marks, |remote| remote.cancel());
+        Ok(Some(req))
     }
 
     const fn stamp(&mut self) -> ReqId {
