@@ -1594,7 +1594,8 @@ impl PaintCx<'_> {
 
     /// The frame's sample time: when it is expected on the glass. In a
     /// frame run with no sample time (`Phases::frame`: tests and benches),
-    /// the window's base, so time stands still there and no wake fires.
+    /// the last sampled frame's (the window's base before any), and no
+    /// wake fires there.
     #[must_use]
     pub fn sample_time(&self) -> FrameInstant {
         FrameInstant::from_input(self.scratch.time.sample)

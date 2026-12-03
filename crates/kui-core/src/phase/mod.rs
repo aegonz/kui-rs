@@ -169,7 +169,7 @@ use crate::node::{
 };
 use crate::paint::{PaintStats, Painter, StoredSegment};
 use crate::slots::At;
-use crate::time::{FrameInstant, PaintTime};
+use crate::time::FrameInstant;
 use crate::visits::Visits;
 use cx::{Log, Queue};
 use edges::{Edges, Fwd, LANES, OVERLAY_PAINT, OVERLAY_PROPS, Reader};
@@ -976,12 +976,6 @@ impl Tree {
                 flags.is_some_and(|flags| flags.contains(NodeFlags::PAINTS)),
                 "{node:?} declared WAKES without a segment: it never paints"
             );
-            if !self.wakes_any() {
-                // The first entry: the frame's sample in nanoseconds,
-                // kept from now on.
-                let time = &mut self.paint.scratch.time;
-                time.sample_ns = time.ns(time.sample);
-            }
             // Reserved here, so an ask never allocates.
             let slot = self.wakes.add(node);
             self.paint.set_wake_slot(node, slot);
@@ -2520,16 +2514,14 @@ impl Phases {
     /// no animation sample time: every live one-shot animation is sampled at
     /// its exact target end value and retired in this same pass, and every
     /// finite overlay-band one-shot is retired when `delta.target.host_ns == 0`,
-    /// so [`Self::wants_frame`] never wedges.
+    /// so [`Self::wants_frame`] never wedges. No Paint wake fires, and
+    /// Paint's sample time is the last sampled frame's (the window's base
+    /// before any).
     pub fn frame(&mut self, full: bool, delta: &mut FrameDelta) -> Frame {
         debug_assert!(delta.is_empty(), "frame: the delta must come in empty");
         // The last frame's hit upkeep, if its present never came: its lists
         // clear next.
         self.keep_hits();
-        if !self.tree.is_sampled_frame() {
-            // No sample time: Paint reads the base, and no wake fires.
-            self.tree.paint.scratch.time = PaintTime::new(self.tree.paint.scratch.time.base);
-        }
         self.begin(full);
         self.lay_out(full, delta);
         if self.tree.has_ambient()
@@ -2539,20 +2531,10 @@ impl Phases {
         {
             self.sync_loop_visibility();
         }
-        // Pending Paint wakes' culling, on the same triggers.
-        if self.tree.wakes_pending()
-            && (!self.layout.moved.is_empty()
-                || !self.layout.resized.is_empty()
-                || self.tree.wakes.seen_epoch != self.tree.offset_epoch)
-        {
-            self.recull_wakes(false);
-        }
-        // A sampled frame takes every Paint wake due by its sample.
-        if self.tree.wakes_any()
-            && self.tree.is_sampled_frame()
-            && self.tree.wakes.due(self.tree.paint.scratch.time.sample_ns)
-        {
-            self.fire_wakes();
+        // Pending Paint wakes' culling, and a sampled frame takes every
+        // wake due by its sample. One bit in a window with no wake entry.
+        if self.tree.wakes_any() {
+            self.wakes_at_boundary();
         }
         // The Place→Paint boundary: every placement is made, so `moved()`
         // names this frame's moves, each once, for Paint's records.
@@ -2567,9 +2549,9 @@ impl Phases {
             ran |= self.sync_loop_visibility_after_props(delta);
         }
         // A scroll in Props: a pending wake back in view and due paints in
-        // this frame.
-        if self.tree.wakes_pending() && self.tree.wakes.seen_epoch != self.tree.offset_epoch {
-            ran |= self.recull_wakes(true);
+        // this frame. Every Paint so far has stored its wake.
+        if self.tree.wakes_any() {
+            ran |= self.wakes_after_props();
         }
         // WM1's post-Props Paint pass: nodes whose Props asked for a repaint
         // (`PropsCx::request_paint`) paint before publish, after the loop
@@ -2578,10 +2560,10 @@ impl Phases {
         if ran && !self.tree.work.is_empty(PAINT) {
             self.pass(PAINT, false, delta);
             self.boundary(PAINT);
-        }
-        // Every Paint has stored its wake: the earliest is exact again.
-        if self.tree.wakes_any() {
-            self.tree.wakes.settle();
+            // Its stores too: the earliest is exact again.
+            if self.tree.wakes_any() {
+                self.tree.wakes.settle();
+            }
         }
         let Tree {
             table,
@@ -2642,26 +2624,54 @@ impl Phases {
             .table
             .set_current_sample_time(Some(sample_time));
         self.tree.set_sampled_frame(true);
-        // Paint's sample time; in nanoseconds only for the wakes.
-        let any = self.tree.wakes_any();
-        let time = &mut self.tree.paint.scratch.time;
-        time.sample = sample_time;
-        if any {
-            time.sample_ns = time.ns(sample_time);
-        }
+        // Paint's sample time (in nanoseconds at the boundary, for the
+        // wakes).
+        self.tree.paint.scratch.time.sample = sample_time;
         let frame = self.frame(full, delta);
-        if self.tree.wakes_any() {
-            self.tree.wakes.last_sample_ns = self.tree.paint.scratch.time.sample_ns;
-        }
         self.tree.set_sampled_frame(false);
         self.tree.anim.table.set_current_sample_time(None);
         frame
     }
 
-    /// Mark the Paint of every wake due by this frame's sample. Out of
-    /// line: an every-frame wake runs it each frame, a window with none
-    /// never.
+    /// The Place→Paint boundary's wake work, in a window with a wake
+    /// entry: the sample in nanoseconds, the pending wakes' culling on the
+    /// loops' triggers (a move, a resize, a new scroll epoch), then, in a
+    /// sampled frame, the Paint of every wake due by its sample marked.
     #[inline(never)]
+    fn wakes_at_boundary(&mut self) {
+        let time = &mut self.tree.paint.scratch.time;
+        time.sample_ns = time.ns(time.sample);
+        if self.tree.wakes_pending()
+            && (!self.layout.moved.is_empty()
+                || !self.layout.resized.is_empty()
+                || self.tree.wakes.seen_epoch != self.tree.offset_epoch)
+        {
+            self.recull_wakes(false);
+        }
+        if self.tree.is_sampled_frame()
+            && self.tree.wakes.due(self.tree.paint.scratch.time.sample_ns)
+        {
+            self.fire_wakes();
+        }
+    }
+
+    /// The wake work after Props, in a window with a wake entry: a scroll
+    /// in Props re-tests the pending wakes' culling, and marks the Paint
+    /// of each one back in view and due; the earliest is made exact, and a
+    /// sampled frame's sample kept. Returns whether one was marked.
+    #[inline(never)]
+    fn wakes_after_props(&mut self) -> bool {
+        let marked = self.tree.wakes_pending()
+            && self.tree.wakes.seen_epoch != self.tree.offset_epoch
+            && self.recull_wakes(true);
+        self.tree.wakes.settle();
+        if self.tree.is_sampled_frame() {
+            self.tree.wakes.last_sample_ns = self.tree.paint.scratch.time.sample_ns;
+        }
+        marked
+    }
+
+    /// Mark the Paint of every wake due by this frame's sample.
     fn fire_wakes(&mut self) {
         let Tree {
             table,
@@ -2678,8 +2688,6 @@ impl Phases {
     /// Test the pending wakes' culling again; with `due`, mark the Paint
     /// of each one back in view whose wake is due at this sampled frame's
     /// sample. Returns whether one was marked.
-    #[cold]
-    #[inline(never)]
     fn recull_wakes(&mut self, due: bool) -> bool {
         let due = due && self.tree.is_sampled_frame();
         let Tree {
