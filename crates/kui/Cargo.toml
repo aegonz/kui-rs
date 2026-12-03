@@ -26,6 +26,11 @@ metrics = ["kui-widgets/metrics"]
 # scoped tasks, the async send, the outbox and calls). Off by default: an
 # app without async work builds no tokio.
 tokio = ["dep:kui-tokio"]
+# A link's transport over gRPC server streams, as `kui::tokio::adapt::tonic`
+# (kui-tokio's `tonic`: tonic's client channel, hyper, h2 and tower). Off by
+# default, and implies `tokio`; no workspace member's normal dependency on
+# kui turns it on (kui-core's `tests/dependency_gate.rs`).
+tonic = ["tokio", "kui-tokio/tonic"]
 # Reserved, empty until their crates land behind them (kui-core's
 # `tests/dependency_gate.rs` lists none yet): `table` (MT-12) and
 # `actions` (kui-actions, MT-27). Both off by default, as `tokio` is;
@@ -49,3 +54,9 @@ kui-time = { workspace = true, optional = true }
 kui-tokio = { workspace = true, optional = true }
 kui-types.workspace = true
 kui-widgets.workspace = true
+
+# Names the facade's gRPC adapter (F-606); only `--features tonic` (or
+# `--all-features`) builds it.
+[[test]]
+name = "tonic"
+required-features = ["tonic"]

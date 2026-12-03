@@ -16,7 +16,8 @@
 //! - **The facade** (F-212): `kui` depends on exactly the KUI crates it
 //!   joins and on nothing else ([`FACADE_DIRECT`] under every feature,
 //!   [`FACADE_DIRECT_DEFAULT`] by default, with `kui-tokio` only behind its
-//!   `tokio` feature and `kui-time` behind its default `clock`, which also
+//!   `tokio` feature (and its `tonic`, which adds no crate of its own) and
+//!   `kui-time` behind its default `clock`, which also
 //!   turns on `kui-app`'s optional `kui-time` edge); `kui-reference`'s one
 //!   KUI dependency, normal and dev alike, is `kui`, and no other crate
 //!   depends on `kui` (M1 exit 1). Neither the core nor the host reaches
@@ -696,7 +697,9 @@ fn only_kui_time_names_jiff() {
 /// Turning off default features (`--no-default-features`) drops
 /// `kui-theme-rubber` cleanly so an app that brings its own theme does not
 /// pull in the default look. Its default build reaches no `kui-tokio`, and
-/// `--features tokio` adds exactly that one. With `clock` off its whole
+/// `--features tokio` adds exactly that one; so does `--features tonic`
+/// (F-606: it forwards to kui-tokio's `tonic` and names no crate of its
+/// own). With `clock` off its whole
 /// build reaches no `kui-time` and no Jiff: kui-app's edge is optional, and
 /// only the facade's `clock` turns it on (MT-8).
 #[test]
@@ -763,6 +766,17 @@ fn the_facade_depends_on_exactly_the_crates_it_joins() {
     assert_eq!(
         with_tokio, listed,
         "kui --features tokio must add kui-tokio, and nothing else, to its default build"
+    );
+    let with_tonic = tree_for(&["--features", "tonic"]);
+    assert_eq!(
+        with_tonic, listed,
+        "kui --features tonic must add kui-tokio, and nothing else, to its default build: \
+         the gRPC stack comes through kui-tokio's own `tonic`"
+    );
+    assert!(
+        tree(true, &["--features", "tonic"]).contains("tonic")
+            && !tree(true, &["--features", "tokio"]).contains("tonic"),
+        "control: kui --features tonic reaches the tonic crate, and --features tokio does not"
     );
     let no_default = tree_for(&["--no-default-features"]);
     let no_default_listed: BTreeSet<String> = FACADE_DIRECT_NO_DEFAULT
