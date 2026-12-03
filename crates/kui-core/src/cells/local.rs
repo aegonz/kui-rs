@@ -43,6 +43,14 @@ impl<T> Local<T> {
         &self.value
     }
 
+    /// The value, read untracked through exclusive access: how a writer
+    /// (`fn(&mut self, &mut Marks, ..)`) reads its own cells. It pushes no
+    /// mark. Phase code holds `&S`, so it cannot call this and miss its
+    /// edge; it reads through its `Rd`.
+    pub const fn current(&mut self) -> &T {
+        &self.value
+    }
+
     /// Edits so far, wrapping, read untracked outside the phases.
     pub const fn revision(&self, _lease: &Lease<'_>) -> u32 {
         self.revision

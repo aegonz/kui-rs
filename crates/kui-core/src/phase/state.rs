@@ -74,6 +74,42 @@ pub mod __state {
         /// The token.
         pub const NEW: Self = Self(());
     }
+
+    /// A field whose elements a `#[cells(name)]` lens reaches: a fixed array
+    /// or a boxed slice.
+    #[diagnostic::on_unimplemented(
+        message = "`#[cells(..)]` marks a fixed array or a boxed slice of cells, and `{Self}` is neither",
+        label = "a field marked `#[cells(..)]`"
+    )]
+    pub trait Cells {
+        /// What one element is.
+        type Cell;
+
+        /// Element `at`.
+        ///
+        /// # Panics
+        ///
+        /// When `at` is past the length, as indexing does.
+        fn cell(&self, at: u32) -> &Self::Cell;
+    }
+
+    impl<T, const N: usize> Cells for [T; N] {
+        type Cell = T;
+
+        #[inline]
+        fn cell(&self, at: u32) -> &T {
+            &self[at as usize]
+        }
+    }
+
+    impl<T> Cells for Box<[T]> {
+        type Cell = T;
+
+        #[inline]
+        fn cell(&self, at: u32) -> &T {
+            &self[at as usize]
+        }
+    }
 }
 
 macro_rules! tracked {
@@ -194,6 +230,46 @@ tracked! {
 ///     let _ = book::Book::note(st);
 /// }
 /// ```
+///
+/// A fixed array or boxed slice of cells marked `#[cells(name)]` also gets a
+/// [`LensAt`](crate::phase::LensAt) of one element, an associated `const fn`
+/// called `name` that takes the handle and the index, so a view binds toggle
+/// *i* or row *k* with no hand-written `fn`. Write the mark after the
+/// field's docs and before its other attributes. It is spelled with the
+/// name because a declarative macro cannot form `index_at` from `index`;
+/// `<field>_at` is the convention. The lens's `fn` follows the field lens's
+/// rule, so two calls compare equal from any module.
+///
+/// ```
+/// use kui_core::cells::Local;
+/// use kui_core::phase::{Config, Phases};
+///
+/// kui_core::state! {
+///     pub struct Toggles {
+///         /// Each toggle's chosen index.
+///         #[cells(index_at)]
+///         pub index: Box<[Local<u8>]>,
+///     }
+/// }
+///
+/// let mut phases = Phases::new(Config::default(), || {}, ());
+/// let mut lease = phases.lease();
+/// let st = lease.insert_state(|cx| Toggles {
+///     index: (0..3).map(|i| cx.local(i)).collect(),
+/// });
+/// let second = Toggles::index_at(st, 1);
+/// assert_eq!(second, Toggles::index_at(st, 1));
+/// assert_ne!(second, Toggles::index_at(st, 2));
+/// assert_eq!(*second.get(lease.state(st).expect("inserted")).get(&lease), 1);
+/// ```
+///
+/// A field that is not an array or boxed slice does not take the mark:
+///
+/// ```compile_fail,E0277
+/// kui_core::state! {
+///     struct Book { #[cells(rows_at)] rows: kui_core::cells::Local<u32> }
+/// }
+/// ```
 #[macro_export]
 macro_rules! state {
     (
@@ -210,11 +286,31 @@ macro_rules! state {
     (
         $(#[$meta:meta])*
         $vis:vis struct $name:ident {
-            $(
-                $(#[$field_meta:meta])*
-                $field_vis:vis $field:ident : $ty:ty
-            ),* $(,)?
+            $($fields:tt)*
         }
+    ) => {
+        $crate::__state_fields! {
+            [$(#[$meta])* $vis struct $name]
+            []
+            $($fields)*
+        }
+    };
+}
+
+/// [`state!`]'s fields, one at a time, so a field marked `#[cells(..)]` is
+/// told from the rest: a mark among a field's attributes cannot be matched
+/// beside them in one pattern. Not API.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __state_fields {
+    // Every field taken: write the state.
+    (
+        [$(#[$meta:meta])* $vis:vis struct $name:ident]
+        [$({
+            [$(#[$field_meta:meta])*]
+            $field_vis:vis $field:ident : $ty:ty
+            [$($at:ident)?]
+        })*]
     ) => {
         $(#[$meta])*
         $vis struct $name {
@@ -269,7 +365,79 @@ macro_rules! state {
                     }
                     $crate::phase::Lens::new(id, get, get_mut)
                 }
+
+                $crate::__state_at! {
+                    $name [$(#[$field_meta])*] $field_vis $field : $ty [$($at)?]
+                }
             )*
+        }
+    };
+    // A field marked `#[cells(name)]`, after its docs.
+    (
+        [$($head:tt)*]
+        [$($done:tt)*]
+        $(#[doc = $doc:expr])*
+        #[cells($at:ident)]
+        $(#[$field_meta:meta])*
+        $field_vis:vis $field:ident : $ty:ty
+        $(, $($rest:tt)*)?
+    ) => {
+        $crate::__state_fields! {
+            [$($head)*]
+            [$($done)* {
+                [$(#[doc = $doc])* $(#[$field_meta])*]
+                $field_vis $field : $ty
+                [$at]
+            }]
+            $($($rest)*)?
+        }
+    };
+    // Any other field.
+    (
+        [$($head:tt)*]
+        [$($done:tt)*]
+        $(#[$field_meta:meta])*
+        $field_vis:vis $field:ident : $ty:ty
+        $(, $($rest:tt)*)?
+    ) => {
+        $crate::__state_fields! {
+            [$($head)*]
+            [$($done)* {
+                [$(#[$field_meta])*]
+                $field_vis $field : $ty
+                []
+            }]
+            $($($rest)*)?
+        }
+    };
+}
+
+/// [`state!`]'s element lens for a field marked `#[cells(name)]`, and
+/// nothing for any other. Its `fn` is an item never inlined, as a field
+/// lens's are. Not API.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __state_at {
+    ($name:ident [$($attrs:tt)*] $field_vis:vis $field:ident : $ty:ty []) => {};
+    (
+        $name:ident [$(#[$field_meta:meta])*] $field_vis:vis $field:ident : $ty:ty [$at:ident]
+    ) => {
+        #[doc = ::core::concat!(
+            "The lens of element `at` of `", ::core::stringify!($field),
+            "`: this state's handle, the way into an element, and `at`.",
+        )]
+        #[doc = ""]
+        $(#[$field_meta])*
+        #[must_use]
+        $field_vis const fn $at(
+            id: $crate::phase::StateId<Self>,
+            at: u32,
+        ) -> $crate::phase::LensAt<Self, <$ty as $crate::phase::__state::Cells>::Cell> {
+            #[inline(never)]
+            fn get(state: &$name, at: u32) -> &<$ty as $crate::phase::__state::Cells>::Cell {
+                $crate::phase::__state::Cells::cell(&state.$field, at)
+            }
+            $crate::phase::LensAt::new(id, get, at)
         }
     };
 }
@@ -343,6 +511,204 @@ impl<S, T> fmt::Debug for Lens<S, T> {
         f.debug_struct("Lens")
             .field("state", &self.state)
             .field("get", &(self.get as *const ()))
+            .field("get_mut", &(self.get_mut as *const ()))
+            .finish()
+    }
+}
+
+impl<W: State> Lens<W, W> {
+    /// The identity lens: the whole state. A writer on a top-level state
+    /// takes it where a nested one takes its field's lens.
+    ///
+    /// Two calls in one crate compare equal. Its `fn`s are generic, so a
+    /// release build makes them once per crate that calls this, and two
+    /// lenses made in two crates may compare unequal: a view that rebinds on
+    /// that pays one rebind, never a wrong read.
+    #[must_use]
+    pub const fn whole(state: StateId<W>) -> Self {
+        Self::new(state, whole::<W>, whole_mut::<W>)
+    }
+}
+
+#[inline(never)]
+const fn whole<S>(state: &S) -> &S {
+    state
+}
+
+#[inline(never)]
+const fn whole_mut<S>(state: &mut S) -> &mut S {
+    state
+}
+
+/// An element of a state's array field, as data: the state's handle, the
+/// way into element `at`, and `at`.
+///
+/// Where a [`Lens`] names one field, a `LensAt` names toggle *i* or row *k*,
+/// so any `of(..)` that takes a lens can bind one element. It is `Copy`, at
+/// most 24 bytes in a release build, and equal when the handle, the `fn`'s
+/// address and `at` are, so a view's props that hold one rebind only when
+/// it names another element.
+///
+/// [`crate::state!`] makes one for a field marked `#[cells(name)]`. A
+/// hand-written `get` (a key mapped to a row, say) must be an item marked
+/// `#[inline(never)]`, never a closure: an optimised build copies a `fn`
+/// this small into each codegen unit and crate that takes its address, and
+/// two equal lenses would then compare unequal and rebind every Build. What
+/// an `at` past the field's length does is `get`'s choice (the macro's
+/// panics, as indexing does); KUI's widgets never build one.
+///
+/// A phase reads the element through [`super::Rd::field_at`], which records
+/// no edge of its own: the reads of the element's cells do.
+pub struct LensAt<S, C> {
+    state: StateId<S>,
+    get: fn(&S, u32) -> &C,
+    at: u32,
+}
+
+impl<S: State, C> LensAt<S, C> {
+    /// Element `at` of `state`, reached by `get`.
+    pub const fn new(state: StateId<S>, get: fn(&S, u32) -> &C, at: u32) -> Self {
+        Self { state, get, at }
+    }
+
+    /// The state it names an element of.
+    #[must_use]
+    pub const fn state(self) -> StateId<S> {
+        self.state
+    }
+
+    /// The element's index.
+    #[must_use]
+    pub const fn at(self) -> u32 {
+        self.at
+    }
+
+    /// The same field's element `at`.
+    #[must_use]
+    pub const fn with_at(self, at: u32) -> Self {
+        Self { at, ..self }
+    }
+
+    /// Its element of `state`: no edge, as [`super::Rd::state`] records
+    /// none.
+    pub fn get(self, state: &S) -> &C {
+        (self.get)(state, self.at)
+    }
+}
+
+impl<S, C> Clone for LensAt<S, C> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<S, C> Copy for LensAt<S, C> {}
+
+impl<S, C> PartialEq for LensAt<S, C> {
+    /// The same handle, the same `fn` by address, and the same `at`.
+    fn eq(&self, other: &Self) -> bool {
+        self.state == other.state
+            && std::ptr::fn_addr_eq(self.get, other.get)
+            && self.at == other.at
+    }
+}
+
+impl<S, C> Eq for LensAt<S, C> {}
+
+impl<S, C> fmt::Debug for LensAt<S, C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LensAt")
+            .field("state", &self.state)
+            .field("get", &(self.get as *const ()))
+            .field("at", &self.at)
+            .finish()
+    }
+}
+
+/// A [`LensAt`] that also writes: for a source a widget writes through (a
+/// text field nested in a row), never for one it only reads.
+///
+/// `get_mut` follows `get`'s rule: an item marked `#[inline(never)]`. Two
+/// are equal when their reads and their `get_mut`s are.
+pub struct LensAtMut<S, C> {
+    read: LensAt<S, C>,
+    get_mut: fn(&mut S, u32) -> &mut C,
+}
+
+impl<S: State, C> LensAtMut<S, C> {
+    /// Element `at` of `state`, read through `get` and written through
+    /// `get_mut`.
+    pub const fn new(
+        state: StateId<S>,
+        get: fn(&S, u32) -> &C,
+        get_mut: fn(&mut S, u32) -> &mut C,
+        at: u32,
+    ) -> Self {
+        Self {
+            read: LensAt::new(state, get, at),
+            get_mut,
+        }
+    }
+
+    /// The read half.
+    #[must_use]
+    pub const fn read(self) -> LensAt<S, C> {
+        self.read
+    }
+
+    /// The state it names an element of.
+    #[must_use]
+    pub const fn state(self) -> StateId<S> {
+        self.read.state
+    }
+
+    /// The element's index.
+    #[must_use]
+    pub const fn at(self) -> u32 {
+        self.read.at
+    }
+
+    /// The same field's element `at`.
+    #[must_use]
+    pub const fn with_at(self, at: u32) -> Self {
+        Self {
+            read: self.read.with_at(at),
+            ..self
+        }
+    }
+
+    /// Its element of `state`.
+    pub fn get(self, state: &S) -> &C {
+        self.read.get(state)
+    }
+
+    /// Its element of `state`, to write.
+    pub fn get_mut(self, state: &mut S) -> &mut C {
+        (self.get_mut)(state, self.read.at)
+    }
+}
+
+impl<S, C> Clone for LensAtMut<S, C> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<S, C> Copy for LensAtMut<S, C> {}
+
+impl<S, C> PartialEq for LensAtMut<S, C> {
+    /// Equal reads and the same `get_mut`, by address.
+    fn eq(&self, other: &Self) -> bool {
+        self.read == other.read && std::ptr::fn_addr_eq(self.get_mut, other.get_mut)
+    }
+}
+
+impl<S, C> Eq for LensAtMut<S, C> {}
+
+impl<S, C> fmt::Debug for LensAtMut<S, C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LensAtMut")
+            .field("read", &self.read)
             .field("get_mut", &(self.get_mut as *const ()))
             .finish()
     }

@@ -7,7 +7,13 @@
 //! inline [`NumBuf`]: `Copy`, `PartialEq`, `Eq`, and `Hash`, so apps can store
 //! it directly inside a [`Memo`](crate::phase::Memo) to backdate sub-precision
 //! ticks before Measure or Paint ever run.
+//!
+//! [`Fixed`] is the one exact decimal for every price in KUI: an `i64` and a
+//! count of decimals, formatted by [`Num::scaled`] with no `f64` on the way.
+//! [`Steps`] is a tick schedule over it (a price moves by 0.05 below 3.00 and
+//! by 0.10 from 3.00), snapped and stepped in integer arithmetic.
 
+use std::cmp::Ordering;
 use std::fmt;
 
 /// Maximum byte length of a formatted [`NumBuf`]: comfortably holds any `i64`
@@ -18,31 +24,33 @@ pub const MAX_NUM_BYTES: usize = 48;
 /// Maximum decimal places formatted by [`Num::fixed`] and its siblings.
 const MAX_DECIMALS: u8 = 9;
 
-/// Powers of ten up to `10^MAX_DECIMALS`, as `u64`, `u128` and `f64`.
-const POW10_U64: [u64; 10] = [
-    1,
-    10,
-    100,
-    1_000,
-    10_000,
-    100_000,
-    1_000_000,
-    10_000_000,
-    100_000_000,
-    1_000_000_000,
-];
-const POW10_U128: [u128; 10] = [
-    1,
-    10,
-    100,
-    1_000,
-    10_000,
-    100_000,
-    1_000_000,
-    10_000_000,
-    100_000_000,
-    1_000_000_000,
-];
+/// The most decimals a [`Fixed`] holds: `10^18` is the largest power of ten
+/// an `i64` holds.
+pub const MAX_SCALE: u8 = 18;
+
+/// Powers of ten up to `10^MAX_SCALE`, as `u64` and `u128` (the float path
+/// reads only the first `MAX_DECIMALS + 1`), and up to `10^MAX_DECIMALS` as
+/// `f64`.
+const POW10_U64: [u64; MAX_SCALE as usize + 1] = pow10_u64();
+const POW10_U128: [u128; MAX_SCALE as usize + 1] = {
+    let mut out = [0_u128; MAX_SCALE as usize + 1];
+    let mut i = 0;
+    while i < out.len() {
+        out[i] = POW10_U64[i] as u128;
+        i += 1;
+    }
+    out
+};
+
+const fn pow10_u64() -> [u64; MAX_SCALE as usize + 1] {
+    let mut out = [1_u64; MAX_SCALE as usize + 1];
+    let mut i = 1;
+    while i < out.len() {
+        out[i] = out[i - 1] * 10;
+        i += 1;
+    }
+    out
+}
 /// Two-digit ASCII lookup table (`"00"`..`"99"`) for emitting pairs of decimal
 /// digits per division on the `u64` fast path.
 const TWO_DIGITS: &[u8; 200] = b"\
@@ -169,6 +177,7 @@ impl fmt::Display for NumBuf {
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Kind {
     Float { value: f64, decimals: u8 },
+    Scaled(Fixed),
     Int(i64),
     Uint(u64),
     Preformatted(NumBuf),
@@ -244,6 +253,21 @@ impl Num {
             plus: true,
             grouped: false,
             percent: true,
+        }
+    }
+
+    /// An exact decimal: `value`'s digits with exactly `value.scale`
+    /// decimals, no `f64` on the way (`Fixed { raw: 31_005, scale: 3 }` is
+    /// `"31.005"`). Composes with [`Self::grouped`], [`Self::with_sign`] and
+    /// [`Self::with_percent`]. A scale past [`MAX_SCALE`] formats as `"--"`.
+    #[inline]
+    #[must_use]
+    pub const fn scaled(value: Fixed) -> Self {
+        Self {
+            kind: Kind::Scaled(value),
+            plus: false,
+            grouped: false,
+            percent: false,
         }
     }
 
@@ -323,6 +347,19 @@ impl Num {
                 };
                 format_scaled_u64(v.unsigned_abs(), 0, sign, self.grouped, self.percent)
             }
+            Kind::Scaled(Fixed { raw, scale }) => {
+                if scale > MAX_SCALE {
+                    return placeholder();
+                }
+                let sign = if raw < 0 {
+                    Sign::Minus
+                } else if self.plus && raw != 0 {
+                    Sign::Plus
+                } else {
+                    Sign::None
+                };
+                format_scaled_u64(raw.unsigned_abs(), scale, sign, self.grouped, self.percent)
+            }
             Kind::Uint(v) => {
                 let sign = if self.plus && v != 0 {
                     Sign::Plus
@@ -377,6 +414,421 @@ impl From<NumBuf> for Num {
     #[inline]
     fn from(buf: NumBuf) -> Self {
         Self::from_buf(buf)
+    }
+}
+
+impl fmt::Display for Fixed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(Num::scaled(*self).format().as_str())
+    }
+}
+
+/// An exact decimal, `raw × 10^-scale`: the one exact type for every price in
+/// KUI (`Fixed { raw: 295, scale: 2 }` is 2.95). [`Num::scaled`] formats it
+/// and [`Steps`] snaps and steps it, both in integers.
+///
+/// Equality and hashing are by representation: 2.9 (`raw: 29, scale: 1`)
+/// and 2.90 (`raw: 290, scale: 2`) show differently, so a cell holding one
+/// marks its readers when it becomes the other. A scale past [`MAX_SCALE`]
+/// is no number: it formats as `"--"`, and [`Steps`] leaves it as it is.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub struct Fixed {
+    /// The digits.
+    pub raw: i64,
+    /// How many of the digits are decimals.
+    pub scale: u8,
+}
+
+impl Fixed {
+    /// Zero, with no decimals.
+    pub const ZERO: Self = Self { raw: 0, scale: 0 };
+
+    /// `raw × 10^-scale`.
+    #[inline]
+    #[must_use]
+    pub const fn new(raw: i64, scale: u8) -> Self {
+        Self { raw, scale }
+    }
+
+    /// The same number with `scale` decimals: `None` when that is fewer than
+    /// it has, more than [`MAX_SCALE`], or its digits pass the `i64` range.
+    #[must_use]
+    pub const fn rescale(self, scale: u8) -> Option<Self> {
+        if scale < self.scale || scale > MAX_SCALE {
+            return None;
+        }
+        #[expect(
+            clippy::cast_possible_wrap,
+            reason = "10^18, the largest entry, is below i64::MAX"
+        )]
+        let factor = POW10_U64[(scale - self.scale) as usize] as i64;
+        match self.raw.checked_mul(factor) {
+            Some(raw) => Some(Self { raw, scale }),
+            None => None,
+        }
+    }
+}
+
+/// The most ranges a [`Steps`] schedule holds.
+pub const MAX_STEPS: usize = 4;
+
+/// One range of a [`Steps`] schedule: at and above `from`, values move by
+/// `step`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Step {
+    /// Where the range starts: its first value.
+    pub from: Fixed,
+    /// The distance between its values.
+    pub step: Fixed,
+}
+
+/// Which way [`Steps::snap`] moves a value that is off its grid.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Snap {
+    /// To the largest grid value at or below it.
+    Down,
+    /// To the smallest grid value at or above it.
+    Up,
+    /// To the closer of the two; a value halfway goes up.
+    Nearest,
+}
+
+/// Why [`Steps::try_new`] refused a schedule.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum StepsError {
+    /// No step.
+    Empty,
+    /// More than [`MAX_STEPS`] steps.
+    TooMany,
+    /// The steps' `from`s do not strictly ascend.
+    Unsorted,
+    /// A step is zero or negative.
+    NotPositive,
+    /// A scale passes [`MAX_SCALE`], or a value's digits pass the `i64`
+    /// range at the schedule's largest scale.
+    Scale,
+}
+
+impl fmt::Display for StepsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Empty => "a tick schedule needs a step",
+            Self::TooMany => "a tick schedule holds at most 4 steps",
+            Self::Unsorted => "a tick schedule's steps must start at ascending values",
+            Self::NotPositive => "a tick schedule's steps must be positive",
+            Self::Scale => "a tick schedule's values must fit 18 decimals and an i64",
+        })
+    }
+}
+
+impl std::error::Error for StepsError {}
+
+/// A tick schedule: the values a price may take, as up to [`MAX_STEPS`]
+/// ranges of [`Step`]s. `Copy`, inline, and exact: every operation is
+/// integer arithmetic, never `f64`.
+///
+/// **The grid.** Range `i` holds `from + k × step` for every whole `k` from
+/// 0, below the next range's `from`. The first range also runs down, below
+/// its `from`, on the same grid, so every value lies in a range.
+/// [`Self::uniform`] is one range from zero: every multiple of its step.
+///
+/// **Across a boundary** a move goes to the next grid value, so stepping up
+/// uses the step at the current value and stepping down the step of the
+/// range it lands in: with 0.05 below 3.00 and 0.10 from 3.00, 2.95 up is
+/// 3.00, 3.00 down is 2.95, 3.00 up is 3.10 and 3.10 down is 3.00.
+///
+/// A result carries the larger of the value's scale and the schedule's (3
+/// snapped to a 0.05 grid is 3.00) and saturates at the `i64` range. A value
+/// whose scale passes [`MAX_SCALE`] is returned as it is, and is never on a
+/// step. Two schedules of the same grid compare equal, whatever scales they
+/// were written in.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Steps {
+    /// Each range's first value, at `scale`, ascending.
+    from: [i64; MAX_STEPS],
+    /// Each range's step, at `scale`, positive.
+    step: [i64; MAX_STEPS],
+    len: u8,
+    /// The fewest decimals that write every `from` and `step` exactly.
+    scale: u8,
+}
+
+impl Steps {
+    /// One range from zero: every multiple of `step`.
+    ///
+    /// # Panics
+    ///
+    /// When `step` is zero or negative, or its scale passes [`MAX_SCALE`]
+    /// (at compile time in a `const`). A schedule from data goes through
+    /// [`Self::try_new`].
+    #[must_use]
+    pub const fn uniform(step: Fixed) -> Self {
+        assert!(step.raw > 0, "a uniform step must be positive");
+        assert!(
+            step.scale <= MAX_SCALE,
+            "a uniform step has at most 18 decimals"
+        );
+        let mut steps = Self {
+            from: [0; MAX_STEPS],
+            step: [0; MAX_STEPS],
+            len: 1,
+            scale: step.scale,
+        };
+        steps.step[0] = step.raw;
+        steps.canonical()
+    }
+
+    /// A schedule of `steps`, at ascending `from`s.
+    ///
+    /// # Errors
+    ///
+    /// When `steps` is empty or holds more than [`MAX_STEPS`], when its
+    /// `from`s do not strictly ascend, when a step is zero or negative, or
+    /// when a value does not fit [`MAX_SCALE`] decimals and an `i64` at the
+    /// schedule's largest scale.
+    pub fn try_new(steps: &[Step]) -> Result<Self, StepsError> {
+        if steps.is_empty() {
+            return Err(StepsError::Empty);
+        }
+        if steps.len() > MAX_STEPS {
+            return Err(StepsError::TooMany);
+        }
+        if steps.iter().any(|s| s.step.raw <= 0) {
+            return Err(StepsError::NotPositive);
+        }
+        let scale = steps
+            .iter()
+            .map(|s| s.from.scale.max(s.step.scale))
+            .max()
+            .unwrap_or(0);
+        if scale > MAX_SCALE {
+            return Err(StepsError::Scale);
+        }
+        let mut out = Self {
+            from: [0; MAX_STEPS],
+            step: [0; MAX_STEPS],
+            len: 0,
+            scale,
+        };
+        for (i, s) in steps.iter().enumerate() {
+            let from = s.from.rescale(scale).ok_or(StepsError::Scale)?.raw;
+            let step = s.step.rescale(scale).ok_or(StepsError::Scale)?.raw;
+            if i > 0 && from <= out.from[i - 1] {
+                return Err(StepsError::Unsorted);
+            }
+            out.from[i] = from;
+            out.step[i] = step;
+            out.len += 1;
+        }
+        Ok(out.canonical())
+    }
+
+    /// The same grid at the fewest decimals that write it, so equal grids
+    /// compare equal.
+    const fn canonical(mut self) -> Self {
+        while self.scale > 0 {
+            let mut i = 0;
+            while i < self.len as usize {
+                if self.from[i] % 10 != 0 || self.step[i] % 10 != 0 {
+                    return self;
+                }
+                i += 1;
+            }
+            let mut i = 0;
+            while i < self.len as usize {
+                self.from[i] /= 10;
+                self.step[i] /= 10;
+                i += 1;
+            }
+            self.scale -= 1;
+        }
+        self
+    }
+
+    /// `v` moved onto the grid, `dir` deciding a value that is off it.
+    #[must_use]
+    pub fn snap(&self, v: Fixed, dir: Snap) -> Fixed {
+        let Some((grid, x, scale)) = self.grid(v) else {
+            return v;
+        };
+        let snapped = match dir {
+            Snap::Down => grid.down(x),
+            Snap::Up => grid.up(x),
+            Snap::Nearest => {
+                let (down, up) = (grid.down(x), grid.up(x));
+                if x - down < up - x { down } else { up }
+            }
+        };
+        narrow(snapped, scale)
+    }
+
+    /// `n` grid values up from `v` (`n > 0`) or down (`n < 0`); `v` as it
+    /// is for `n == 0`. A value off the grid takes its first move to the
+    /// grid value beside it, so a tick up from 2.97 on a 0.05 grid is 3.00.
+    #[must_use]
+    pub fn next(&self, v: Fixed, n: i32) -> Fixed {
+        let Some((grid, x, scale)) = self.grid(v) else {
+            return v;
+        };
+        let moved = match n.cmp(&0) {
+            Ordering::Equal => return v,
+            Ordering::Greater => grid.up_n(x, n.unsigned_abs()),
+            Ordering::Less => grid.down_n(x, n.unsigned_abs()),
+        };
+        narrow(moved, scale)
+    }
+
+    /// Whether `v` is a grid value.
+    #[must_use]
+    pub fn on_step(&self, v: Fixed) -> bool {
+        self.grid(v).is_some_and(|(grid, x, _)| grid.down(x) == x)
+    }
+
+    /// The grid and `v` at their common scale, and that scale; `None` when
+    /// `v` is no number.
+    fn grid(&self, v: Fixed) -> Option<(Grid, i128, u8)> {
+        if v.scale > MAX_SCALE {
+            return None;
+        }
+        let scale = v.scale.max(self.scale);
+        let x = i128::from(v.raw) * POW10_U128[usize::from(scale - v.scale)].cast_signed();
+        let k = POW10_U128[usize::from(scale - self.scale)].cast_signed();
+        let len = usize::from(self.len);
+        let mut grid = Grid {
+            from: [0; MAX_STEPS],
+            step: [0; MAX_STEPS],
+            len,
+        };
+        for i in 0..len {
+            // At most 9.3e18 × 1e18: inside i128 by an order of magnitude.
+            grid.from[i] = i128::from(self.from[i]) * k;
+            grid.step[i] = i128::from(self.step[i]) * k;
+        }
+        Some((grid, x, scale))
+    }
+}
+
+/// A [`Steps`] schedule at one working scale, in `i128`, so a value and its
+/// grid never overflow on the way.
+struct Grid {
+    from: [i128; MAX_STEPS],
+    step: [i128; MAX_STEPS],
+    len: usize,
+}
+
+impl Grid {
+    /// The range `x` lies in: the last whose `from` is at or below it, or the
+    /// first.
+    fn range(&self, x: i128) -> usize {
+        let mut i = 0;
+        while i + 1 < self.len && self.from[i + 1] <= x {
+            i += 1;
+        }
+        i
+    }
+
+    /// Where range `i` ends: the next range's `from`.
+    fn end(&self, i: usize) -> Option<i128> {
+        (i + 1 < self.len).then(|| self.from[i + 1])
+    }
+
+    /// The largest grid value at or below `x`.
+    fn down(&self, x: i128) -> i128 {
+        let i = self.range(x);
+        let (from, step) = (self.from[i], self.step[i]);
+        from + (x - from).div_euclid(step) * step
+    }
+
+    /// The smallest grid value at or above `x`: in its range, or the next
+    /// range's first.
+    fn up(&self, x: i128) -> i128 {
+        let i = self.range(x);
+        let (from, step) = (self.from[i], self.step[i]);
+        let up = from + ceil_div(x - from, step) * step;
+        match self.end(i) {
+            Some(end) if up >= end => end,
+            _ => up,
+        }
+    }
+
+    /// The smallest grid value above `x`.
+    fn succ(&self, x: i128) -> i128 {
+        let i = self.range(x);
+        let (from, step) = (self.from[i], self.step[i]);
+        let next = from + ((x - from).div_euclid(step) + 1) * step;
+        match self.end(i) {
+            Some(end) if next >= end => end,
+            _ => next,
+        }
+    }
+
+    /// The largest grid value below `x`: in its range, or, from a range's
+    /// first value, the previous range's last.
+    fn pred(&self, x: i128) -> i128 {
+        let i = self.range(x);
+        let (from, step) = (self.from[i], self.step[i]);
+        if i > 0 && x == from {
+            let (from, step) = (self.from[i - 1], self.step[i - 1]);
+            return from + (ceil_div(x - from, step) - 1) * step;
+        }
+        from + (ceil_div(x - from, step) - 1) * step
+    }
+
+    /// `n` grid values up from `x` (`n >= 1`), a range at a time.
+    fn up_n(&self, x: i128, n: u32) -> i128 {
+        let mut x = self.succ(x);
+        let mut n = i128::from(n) - 1;
+        while n > 0 {
+            // `x` is a grid value of its range.
+            let i = self.range(x);
+            let step = self.step[i];
+            let Some(end) = self.end(i) else {
+                return x.saturating_add(n.saturating_mul(step));
+            };
+            // The grid values above `x` in its range.
+            let left = ceil_div(end - x, step) - 1;
+            if n <= left {
+                return x + n * step;
+            }
+            n -= left + 1;
+            x = end;
+        }
+        x
+    }
+
+    /// `n` grid values down from `x` (`n >= 1`), a range at a time.
+    fn down_n(&self, x: i128, n: u32) -> i128 {
+        let mut x = self.pred(x);
+        let mut n = i128::from(n) - 1;
+        while n > 0 {
+            // `x` is a grid value of its range.
+            let i = self.range(x);
+            let (from, step) = (self.from[i], self.step[i]);
+            if i == 0 {
+                return x.saturating_sub(n.saturating_mul(step));
+            }
+            // The grid values below `x` in its range, its `from` the last.
+            let left = (x - from) / step;
+            if n <= left {
+                return x - n * step;
+            }
+            n -= left + 1;
+            x = self.pred(from);
+        }
+        x
+    }
+}
+
+/// `a / b` rounded up, for `b > 0`.
+fn ceil_div(a: i128, b: i128) -> i128 {
+    -(-a).div_euclid(b)
+}
+
+/// `raw` at `scale` as a [`Fixed`], saturating at the `i64` range.
+fn narrow(raw: i128, scale: u8) -> Fixed {
+    Fixed {
+        raw: i64::try_from(raw).unwrap_or(if raw < 0 { i64::MIN } else { i64::MAX }),
+        scale,
     }
 }
 
@@ -689,7 +1141,7 @@ mod tests {
             u64::MAX,
         ];
         for &v in u64_samples {
-            for decimals in 0..=MAX_DECIMALS {
+            for decimals in 0..=MAX_SCALE {
                 for sign in [Sign::None, Sign::Minus, Sign::Plus] {
                     for grouped in [false, true] {
                         for percent in [false, true] {
@@ -789,7 +1241,7 @@ mod tests {
         for i in 0..100_000_u64 {
             let v = next() >> (i % 64);
             let opts = next() >> 32;
-            let decimals = (opts % u64::from(MAX_DECIMALS + 1)) as u8;
+            let decimals = (opts % u64::from(MAX_SCALE + 1)) as u8;
             let sign = [Sign::None, Sign::Minus, Sign::Plus][((opts >> 8) % 3) as usize];
             let (grouped, percent) = (opts >> 12 & 1 == 1, opts >> 13 & 1 == 1);
             let fast = format_scaled_u64(v, decimals, sign, grouped, percent);
@@ -799,6 +1251,309 @@ mod tests {
                 reference.as_bytes(),
                 "v={v} decimals={decimals} grouped={grouped} percent={percent}"
             );
+        }
+    }
+
+    const fn fx(raw: i64, scale: u8) -> Fixed {
+        Fixed::new(raw, scale)
+    }
+
+    /// `Num::scaled` writes a `Fixed`'s own digits, byte for byte, with the
+    /// options `Num`'s other forms take.
+    #[test]
+    fn scaled_formats_exact_digits() {
+        let cases: &[(Num, &str)] = &[
+            (Num::scaled(fx(295, 2)), "2.95"),
+            (Num::scaled(fx(-295, 2)), "-2.95"),
+            (Num::scaled(fx(-5, 2)), "-0.05"),
+            (Num::scaled(fx(0, 2)), "0.00"),
+            (Num::scaled(fx(0, 2)).with_sign(), "0.00"),
+            (Num::scaled(fx(5, 2)).with_sign(), "+0.05"),
+            (Num::scaled(fx(31_005, 3)), "31.005"),
+            (Num::scaled(fx(42, 0)), "42"),
+            (Num::scaled(fx(123_456_789, 2)).grouped(), "1,234,567.89"),
+            (Num::scaled(fx(-123_456_789, 2)).grouped(), "-1,234,567.89"),
+            (Num::scaled(fx(1_250, 3)).with_percent(), "1.250%"),
+            (Num::scaled(fx(i64::MAX, 18)), "9.223372036854775807"),
+            (Num::scaled(fx(i64::MIN, 18)), "-9.223372036854775808"),
+            (Num::scaled(fx(1, 18)), "0.000000000000000001"),
+            (
+                Num::scaled(fx(i64::MIN, 0)).grouped(),
+                "-9,223,372,036,854,775,808",
+            ),
+            (Num::scaled(fx(1, 19)), "--"),
+            (Num::scaled(fx(1, u8::MAX)), "--"),
+        ];
+        for &(num, want) in cases {
+            assert_eq!(num.format().as_str(), want, "{num:?}");
+        }
+        assert_eq!(fx(-1_005, 2).to_string(), "-10.05");
+    }
+
+    /// Digits an `f64` cannot hold come out as written: the broken copy that
+    /// formats through `f64` loses them (`9007199254740993` is `2^53 + 1`).
+    #[test]
+    fn scaled_keeps_digits_an_f64_drops() {
+        assert_eq!(
+            Num::scaled(fx(9_007_199_254_740_993, 2)).format().as_str(),
+            "90071992547409.93"
+        );
+        assert_eq!(
+            Num::scaled(fx(123_456_789_012_345_678, 9))
+                .format()
+                .as_str(),
+            "123456789.012345678"
+        );
+        assert_eq!(Num::scaled(fx(29, 2)).format().as_str(), "0.29");
+    }
+
+    #[test]
+    fn rescale_keeps_the_number_or_refuses() {
+        assert_eq!(fx(295, 2).rescale(4), Some(fx(29_500, 4)));
+        assert_eq!(fx(295, 2).rescale(2), Some(fx(295, 2)));
+        assert_eq!(fx(295, 2).rescale(1), None, "fewer decimals");
+        assert_eq!(fx(1, 0).rescale(19), None, "past MAX_SCALE");
+        assert_eq!(fx(10, 0).rescale(18), None, "past the i64 range");
+        assert_eq!(
+            fx(9, 0).rescale(18),
+            Some(fx(9_000_000_000_000_000_000, 18))
+        );
+        assert_ne!(fx(29, 1), fx(290, 2), "equality is by representation");
+    }
+
+    /// The options schedule of §1.3: 0.05 below 3.00 and 0.10 from 3.00.
+    fn options() -> Steps {
+        Steps::try_new(&[
+            Step {
+                from: fx(0, 2),
+                step: fx(5, 2),
+            },
+            Step {
+                from: fx(300, 2),
+                step: fx(10, 2),
+            },
+        ])
+        .expect("valid")
+    }
+
+    #[test]
+    fn steps_cross_a_boundary_both_ways() {
+        let s = options();
+        assert_eq!(s.next(fx(295, 2), 1), fx(300, 2), "2.95 up");
+        assert_eq!(s.next(fx(300, 2), -1), fx(295, 2), "3.00 down");
+        assert_eq!(s.next(fx(300, 2), 1), fx(310, 2), "3.00 up");
+        assert_eq!(s.next(fx(310, 2), -1), fx(300, 2), "3.10 down");
+        // Shift x5 across the boundary, both ways.
+        assert_eq!(s.next(fx(285, 2), 5), fx(320, 2));
+        assert_eq!(s.next(fx(320, 2), -5), fx(285, 2));
+        assert_eq!(s.next(fx(300, 2), 0), fx(300, 2));
+        // A value with fewer decimals moves at the schedule's scale.
+        assert_eq!(s.next(fx(3, 0), 1), fx(310, 2));
+        assert_eq!(s.next(fx(3, 0), -1), fx(295, 2));
+        // A value with more decimals keeps them.
+        assert_eq!(s.next(fx(2_950, 3), 1), fx(3_000, 3));
+    }
+
+    #[test]
+    fn snap_in_each_direction() {
+        let s = options();
+        assert_eq!(s.snap(fx(297, 2), Snap::Down), fx(295, 2));
+        assert_eq!(s.snap(fx(297, 2), Snap::Up), fx(300, 2));
+        assert_eq!(s.snap(fx(297, 2), Snap::Nearest), fx(295, 2));
+        assert_eq!(s.snap(fx(298, 2), Snap::Nearest), fx(300, 2));
+        assert_eq!(
+            s.snap(fx(2_975, 3), Snap::Nearest),
+            fx(3_000, 3),
+            "a tie goes up"
+        );
+        assert_eq!(s.snap(fx(304, 2), Snap::Down), fx(300, 2));
+        assert_eq!(s.snap(fx(304, 2), Snap::Up), fx(310, 2));
+        assert_eq!(s.snap(fx(304, 2), Snap::Nearest), fx(300, 2));
+        assert_eq!(
+            s.snap(fx(305, 2), Snap::Nearest),
+            fx(310, 2),
+            "a tie goes up"
+        );
+        // Grid values stay where they are, whichever way: 3.30 is where an
+        // f64 copy floors to 3.20 ((3.3 - 3.0) / 0.1 = 2.9999999999999982).
+        for v in [fx(295, 2), fx(300, 2), fx(330, 2), fx(1_000, 2)] {
+            for dir in [Snap::Down, Snap::Up, Snap::Nearest] {
+                assert_eq!(s.snap(v, dir), v, "{v} {dir:?}");
+            }
+            assert!(s.on_step(v), "{v}");
+        }
+        assert!(!s.on_step(fx(297, 2)));
+        assert!(!s.on_step(fx(305, 2)));
+        // A tick up from off the grid goes to the grid value above.
+        assert_eq!(s.next(fx(297, 2), 1), fx(300, 2));
+        assert_eq!(s.next(fx(297, 2), -1), fx(295, 2));
+    }
+
+    /// One step, then three, with a range start that is off the range
+    /// below's grid: the next value up from the last of a range is the next
+    /// range's start.
+    #[test]
+    fn one_and_three_step_schedules() {
+        let cent = Steps::uniform(fx(1, 2));
+        assert_eq!(cent.next(fx(-1, 2), 1), fx(0, 2));
+        assert_eq!(
+            cent.next(fx(0, 2), -3),
+            fx(-3, 2),
+            "the first range runs down"
+        );
+        assert_eq!(cent.snap(fx(-15, 3), Snap::Down), fx(-20, 3));
+        assert_eq!(cent.snap(fx(-15, 3), Snap::Up), fx(-10, 3));
+        assert_eq!(
+            Steps::uniform(fx(5, 2)),
+            Steps::uniform(fx(50, 3)),
+            "one grid"
+        );
+        let three = Steps::try_new(&[
+            Step {
+                from: fx(0, 0),
+                step: fx(3, 2),
+            },
+            Step {
+                from: fx(1, 0),
+                step: fx(5, 2),
+            },
+            Step {
+                from: fx(2, 0),
+                step: fx(25, 2),
+            },
+        ])
+        .expect("valid");
+        assert_eq!(
+            three.next(fx(99, 2), 1),
+            fx(100, 2),
+            "0.99 + 0.03 passes 1.00"
+        );
+        assert_eq!(three.next(fx(100, 2), -1), fx(99, 2));
+        assert_eq!(three.snap(fx(995, 3), Snap::Up), fx(1_000, 3));
+        assert_eq!(three.snap(fx(995, 3), Snap::Nearest), fx(1_000, 3));
+        assert_eq!(three.next(fx(195, 2), 1), fx(200, 2));
+        assert_eq!(three.next(fx(200, 2), 1), fx(225, 2));
+        assert_eq!(three.next(fx(225, 2), -2), fx(195, 2));
+        // Across all three ranges in one call, and back.
+        assert_eq!(three.next(fx(96, 2), 24), fx(250, 2));
+        assert_eq!(three.next(fx(250, 2), -24), fx(96, 2));
+        assert!(!three.on_step(fx(101, 2)));
+        assert!(three.on_step(fx(105, 2)));
+    }
+
+    #[test]
+    fn try_new_refuses_bad_schedules() {
+        let step = |from, step| Step {
+            from: fx(from, 2),
+            step: fx(step, 2),
+        };
+        assert_eq!(Steps::try_new(&[]), Err(StepsError::Empty));
+        assert_eq!(
+            Steps::try_new(&[step(0, 1), step(1, 1), step(2, 1), step(3, 1), step(4, 1)]),
+            Err(StepsError::TooMany)
+        );
+        assert_eq!(
+            Steps::try_new(&[step(300, 10), step(0, 5)]),
+            Err(StepsError::Unsorted)
+        );
+        assert_eq!(
+            Steps::try_new(&[step(0, 5), step(0, 10)]),
+            Err(StepsError::Unsorted)
+        );
+        assert_eq!(Steps::try_new(&[step(0, 0)]), Err(StepsError::NotPositive));
+        assert_eq!(Steps::try_new(&[step(0, -5)]), Err(StepsError::NotPositive));
+        assert_eq!(
+            Steps::try_new(&[Step {
+                from: fx(0, 19),
+                step: fx(1, 19)
+            }]),
+            Err(StepsError::Scale)
+        );
+        assert_eq!(
+            Steps::try_new(&[
+                Step {
+                    from: fx(i64::MAX, 0),
+                    step: fx(1, 0)
+                },
+                Step {
+                    from: fx(i64::MAX, 0),
+                    step: fx(1, 18)
+                },
+            ]),
+            Err(StepsError::Scale)
+        );
+        assert_eq!(
+            Steps::try_new(&[step(0, 5), step(300, 10)]),
+            Ok(Steps::try_new(&[
+                Step {
+                    from: fx(0, 0),
+                    step: fx(5, 2)
+                },
+                Step {
+                    from: fx(3, 0),
+                    step: fx(1, 1)
+                },
+            ])
+            .expect("valid")),
+            "one grid, written at two scales"
+        );
+    }
+
+    /// Moves saturate at the `i64` range, and a value that is no number is
+    /// left as it is.
+    #[test]
+    fn steps_saturate_and_leave_non_numbers() {
+        let s = Steps::uniform(fx(1, 0));
+        assert_eq!(s.next(fx(i64::MAX, 0), 1), fx(i64::MAX, 0));
+        assert_eq!(s.next(fx(i64::MIN, 0), -1), fx(i64::MIN, 0));
+        assert_eq!(s.next(fx(0, 0), i32::MAX), fx(i64::from(i32::MAX), 0));
+        assert_eq!(s.next(fx(0, 0), i32::MIN), fx(i64::from(i32::MIN), 0));
+        let big = Steps::uniform(fx(i64::MAX, 0));
+        assert_eq!(big.next(fx(0, 18), 3), fx(i64::MAX, 18));
+        let bad = fx(5, 40);
+        assert_eq!(options().snap(bad, Snap::Up), bad);
+        assert_eq!(options().next(bad, 1), bad);
+        assert!(!options().on_step(bad));
+    }
+
+    /// Every move agrees with a walk of single steps over a grid listed by
+    /// hand, from on and off the grid, up and down.
+    #[test]
+    fn multi_step_moves_match_single_steps() {
+        let s = Steps::try_new(&[
+            Step {
+                from: fx(-50, 2),
+                step: fx(10, 2),
+            },
+            Step {
+                from: fx(5, 2),
+                step: fx(3, 2),
+            },
+            Step {
+                from: fx(30, 2),
+                step: fx(25, 2),
+            },
+        ])
+        .expect("valid");
+        for start in -120..=150 {
+            let v = fx(start, 2);
+            for n in 1..=12 {
+                let mut up = v;
+                let mut down = v;
+                for _ in 0..n {
+                    up = s.next(up, 1);
+                    down = s.next(down, -1);
+                }
+                assert_eq!(s.next(v, n), up, "{v} up {n}");
+                assert_eq!(s.next(v, -n), down, "{v} down {n}");
+            }
+            let up = s.next(v, 1);
+            let down = s.next(v, -1);
+            assert!(up.raw > v.raw && s.on_step(up), "{v} -> {up}");
+            assert!(down.raw < v.raw && s.on_step(down), "{v} -> {down}");
+            for w in (v.raw + 1)..up.raw {
+                assert!(!s.on_step(fx(w, 2)), "{w} lies between {v} and {up}");
+            }
         }
     }
 }

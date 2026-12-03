@@ -18,7 +18,7 @@ use super::edges::Fwd;
 use super::lane::{self, Lane};
 use super::measure::{self, Charge, Entry, Nest};
 use super::memo::{Env, Memo, Memos};
-use super::state::{Lens, State, States};
+use super::state::{Lens, LensAt, State, States};
 use super::text::{self, TextSize, WindowText};
 use super::{Body, MEASURE, PAINT, PROPS, StateId, Tree};
 use crate::anim::{AnimState, AnimTable, MotionMode};
@@ -460,6 +460,18 @@ impl<'f, L: Lane> Rd<'f, L> {
     /// When the lens's state was removed.
     #[must_use]
     pub fn field<S: State, T>(&self, lens: Lens<S, T>) -> &'f T {
+        lens.get(self.state(lens.state()))
+    }
+
+    /// `lens`'s element of its state, to read its cells through: no edge
+    /// of its own, as [`Self::field`] records none.
+    ///
+    /// # Panics
+    ///
+    /// When the lens's state was removed, or as the lens's `fn` does for an
+    /// index past the field's length.
+    #[must_use]
+    pub fn field_at<S: State, C>(&self, lens: LensAt<S, C>) -> &'f C {
         lens.get(self.state(lens.state()))
     }
 

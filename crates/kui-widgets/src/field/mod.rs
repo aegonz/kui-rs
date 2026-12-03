@@ -65,8 +65,8 @@ use kui_core::node::{LaneBits, MountSpec, NodeFlags, NodeKind, SegmentSpec};
 #[cfg(debug_assertions)]
 use kui_core::phase::Untracked;
 use kui_core::phase::{
-    Action, Body, CursorCx, EventCx, Lease, Lens, Marks, MeasureCx, PAINT, PaintCx, PlaceCx,
-    PropsCx, Rd, State as CoreState, StateCx, StateId, TextInputCx, lane,
+    Action, Body, CursorCx, EventCx, Lease, Lens, LensAtMut, Marks, MeasureCx, PAINT, PaintCx,
+    PlaceCx, PropsCx, Rd, State as CoreState, StateCx, StateId, TextInputCx, lane,
 };
 use kui_records::{KindId, RowIndex, RowKind, RowLocal};
 use kui_text::edit::{Applied, Edit, EditBuffer, PlainLine, Selection, grapheme_starts};
@@ -547,7 +547,8 @@ mod sealed {
     #[cfg(debug_assertions)]
     use super::{Arc, AtomicBool, record_live_mount};
     use super::{
-        CoreState, FieldPlacement, FieldState, Lens, Marks, PaintCx, PlaceCx, Size, StateId,
+        CoreState, FieldPlacement, FieldState, Lens, LensAtMut, Marks, PaintCx, PlaceCx, Size,
+        StateId,
     };
 
     pub trait FieldSourceSealed {
@@ -620,11 +621,40 @@ mod sealed {
             });
         }
     }
+
+    impl<S: CoreState> FieldSourceSealed for LensAtMut<S, FieldState> {
+        fn set_placement(&self, cx: &mut PlaceCx<'_>, size: Size, scale: f32, secure: bool) {
+            let next = FieldPlacement { size, scale };
+            let lens = *self;
+            cx.update(lens.state(), move |state, marks| {
+                let field = lens.get_mut(state);
+                field.placement.set(marks, next);
+                set_secure(field, marks, secure);
+            });
+        }
+
+        fn set_shown_scroll(&self, cx: &mut PaintCx<'_>, scroll_x: f32) {
+            let lens = *self;
+            cx.update(lens.state(), move |state, marks| {
+                lens.get_mut(state).shown_scroll_x.set(marks, scroll_x);
+            });
+        }
+
+        #[cfg(debug_assertions)]
+        fn claim_mount(&self, cx: &mut PlaceCx<'_>, live: Arc<AtomicBool>) {
+            let lens = *self;
+            cx.update(lens.state(), move |state, _marks| {
+                record_live_mount(lens.get_mut(state), live);
+            });
+        }
+    }
 }
 
-/// How a [`TextField`] reaches its window-scoped [`FieldState`]: either a
-/// standalone [`StateId<FieldState>`] or the [`Lens`] of a [`FieldState`]
-/// field inside a shared form state.
+/// How a [`TextField`] reaches its window-scoped [`FieldState`].
+///
+/// A standalone [`StateId<FieldState>`], the [`Lens`] of a [`FieldState`]
+/// field inside a shared form state, or the [`LensAtMut`] of one element of
+/// an array of them (a field in each row).
 pub trait FieldSource: sealed::FieldSourceSealed + Copy + PartialEq + Send + 'static {
     /// Tracked read of the field's [`FieldState`] in lane `L`.
     fn read<'f, L: lane::Lane>(&self, rd: &Rd<'f, L>) -> &'f FieldState;
@@ -661,6 +691,28 @@ impl FieldSource for StateId<FieldState> {
 impl<S: CoreState> FieldSource for Lens<S, FieldState> {
     fn read<'f, L: lane::Lane>(&self, rd: &Rd<'f, L>) -> &'f FieldState {
         rd.field(*self)
+    }
+
+    fn get<'a>(&self, lease: &'a Lease<'_>) -> Option<&'a FieldState> {
+        let lens = *self;
+        lease.state(lens.state()).map(|state| lens.get(state))
+    }
+
+    fn update<R>(
+        &self,
+        lease: &mut Lease<'_>,
+        write: impl FnOnce(&mut FieldState, &mut Marks) -> R,
+    ) -> Option<R> {
+        let lens = *self;
+        lease.update(lens.state(), |state, marks| {
+            write(lens.get_mut(state), marks)
+        })
+    }
+}
+
+impl<S: CoreState> FieldSource for LensAtMut<S, FieldState> {
+    fn read<'f, L: lane::Lane>(&self, rd: &Rd<'f, L>) -> &'f FieldState {
+        rd.field_at(LensAtMut::read(*self))
     }
 
     fn get<'a>(&self, lease: &'a Lease<'_>) -> Option<&'a FieldState> {
@@ -754,12 +806,10 @@ impl TextField<StateId<FieldState>, (), ()> {
 
     /// A single-line text field bound to a [`FieldState`] field inside an
     /// enclosing `state!` struct `S`, through the field's [`Lens`]
-    /// (`Form::symbol(st)`, which `state!` makes).
+    /// (`Form::symbol(st)`, which `state!` makes), or to one element of an
+    /// array of them through its [`LensAtMut`].
     #[must_use]
-    pub const fn of<S: CoreState>(
-        field: Lens<S, FieldState>,
-        style: StyleId,
-    ) -> TextField<Lens<S, FieldState>, (), ()> {
+    pub const fn of<Src: FieldSource>(field: Src, style: StyleId) -> TextField<Src, (), ()> {
         TextField {
             source: field,
             style,
