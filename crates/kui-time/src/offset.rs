@@ -15,12 +15,13 @@ use crate::{NS_PER_S, Zone};
 /// nanosecond before a transition reads the offset before it, also before
 /// 1970. A transition between two whole seconds takes effect at the next
 /// whole second, as the floor reads it. Jiff makes one from a `TZ` rule
-/// whose date runs past the year's end: it clamps the end to the year's
-/// last nanosecond. That is Jiff's reading, not the standard's: tzcode and
-/// RFC 8536 (section 3.3.1) read such a rule (`EST5EDT,0/0,J365/25`) as
-/// daylight time all year, with no transition, where Jiff gives each new
-/// year a standard-time window (00:00 to 05:00Z for that rule). The cache
-/// follows Jiff.
+/// whose date runs past the year's end: it clamps the end to the UTC
+/// year's last nanosecond. For the rule that starts daylight time on
+/// January 1 at 00:00 and ends it on December 31 at 24:00 plus the saving
+/// (`EST5EDT,0/0,J365/25`), that is Jiff's reading, not the standard's:
+/// tzcode and RFC 8536 (section 3.3.1) read it as daylight time all year,
+/// with no transition, where Jiff gives each new year a standard-time
+/// window (00:00 to 05:00Z for that rule). The cache follows Jiff.
 ///
 /// Hold one cache per source whose instants move one way: a clock, or a
 /// column sorted by time. Reads that alternate across a transition (rows
