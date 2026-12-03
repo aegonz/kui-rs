@@ -652,11 +652,7 @@ pub(super) fn place_numeric(
         let mut x = 0.0_f32;
         let mut max_right = 0.0_f32;
         for glyph in &mut out[..len] {
-            let w = if glyph.w > 0.0 {
-                glyph.w.round().max(1.0)
-            } else {
-                0.0
-            };
+            let w = snapped_pitch(glyph.w);
             glyph.x = x;
             glyph.w = w;
             max_right = max_right.max(x + w);
@@ -675,6 +671,41 @@ pub(super) fn place_numeric(
         line_y,
         device_size,
     })
+}
+
+/// A glyph's advance on the 1x integer digit pitch ([`snaps_digit_pitch`]):
+/// a whole pixel or more, and `0` for no advance.
+#[inline]
+fn snapped_pitch(w: f32) -> f32 {
+    if w > 0.0 { w.round().max(1.0) } else { 0.0 }
+}
+
+/// The width [`place_numeric`] gives `figures` zeros (`0`), in device
+/// pixels, without placing them: a `Label::fixed_chars` slot's figures, the
+/// width its Measure reserved from the table. `None` when the face did not
+/// accept `0`.
+pub(super) fn zeros_width_px(
+    table: &NumericFace,
+    figures: u8,
+    style: &TextStyle,
+    scale: f32,
+) -> Option<f32> {
+    let device_size = style.font_size * scale;
+    let mut zero = [GlyphPlace::default(); 1];
+    table.place(b"0", device_size, &mut zero)?;
+    let w = if snaps_digit_pitch(scale, device_size) {
+        snapped_pitch(zero[0].w)
+    } else {
+        zero[0].w
+    };
+    // `place_numeric`'s sums, in its order: equal to placing the zeros.
+    let mut x = 0.0_f32;
+    let mut right = 0.0_f32;
+    for _ in 0..figures {
+        right = right.max(x + w);
+        x += w;
+    }
+    Some(right.ceil())
 }
 
 /// Style resolution result for TL4's [`NumericFace`] path without draining
@@ -723,7 +754,8 @@ pub(super) enum NumericOutcome<T> {
     Handled(T),
     /// Fall back to the general shaper (non-numeric/wrapping style, unlanded
     /// table, rejected face/byte, length past `MAX_NUM_BYTES`, or an
-    /// ellipsizing style wider than `max_px`: a `Visible` one draws past it).
+    /// ellipsizing style wider than its width bound: a `Visible` one draws
+    /// past it).
     Fallback,
     /// `style` is past the engine's style table (already counted in
     /// `TextEngine::unknown_styles`); callers must not invoke the shaper again.

@@ -17,13 +17,16 @@
 //!
 //! **A live figure reads in Paint only.** [`Label::fixed_chars`] reserves a
 //! slot of `n` figures at mount, so Measure reads nothing of the source and a
-//! tick re-runs Paint alone (`0` Build, `0` Measure, `0` Place). A number
-//! never ellipsizes: a value that fits draws unbounded, whole even in a
-//! parent narrower than the slot, and one too long for its slot draws the
-//! overflow mark `####` in [`Token::Warning`] ink, unbounded too, in a slot
-//! at least as wide as the mark. Measure shapes the mark at mount, so the
-//! frame that first shows it finds the shape cached unless the shape cache
-//! has evicted it since (that draw then shapes it once).
+//! tick re-runs Paint alone (`0` Build, `0` Measure, `0` Place). KUI's own
+//! values (its integers, floats, [`Fixed`], [`Num`], [`NumBuf`] and texts)
+//! never ellipsize in a slot: one that fits draws unbounded, whole even in a
+//! parent narrower than the slot, and one too long for its slot (or, placed
+//! from the numeric table, too wide) draws the overflow mark `####` in
+//! [`Token::Warning`] ink, unbounded too, in a slot at least as wide as the
+//! mark. Measure shapes the mark at mount, so the frame that first shows it
+//! finds the shape cached unless the shape cache has evicted it since (that
+//! draw then shapes it once). An app's own [`LabelValue`] draws in a slot as
+//! its [`LabelValue::paint_in_slot`] says.
 //!
 //! `Label` requires an installed theme (`Look::scope()`), subscribes to no
 //! feel cells (feel switches skip it), and resolves ink through the palette
@@ -89,10 +92,12 @@ impl LabelSlot {
     ///
     /// A character is a Unicode scalar value (a `char`), not what a reader
     /// sees as one: a text with a combining mark counts the mark, so it may
-    /// draw the overflow mark though its letters would fit. Fit counts
-    /// characters, not width: the slot reserves `n` figures' width, so a
-    /// fitting value with a character wider than a figure (`%`, `—`, a wide
-    /// letter) draws past the slot by the difference, whole.
+    /// draw the overflow mark though its letters would fit. A value that
+    /// fits by count must also fit by width when the numeric table places it
+    /// ([`PaintCx::text_str_in_slot`]: a `%` is wider than a figure); a
+    /// shaped one fits by count alone, so a fitting text with a character
+    /// wider than a figure (`—`, a wide letter) draws past the slot by the
+    /// difference, whole.
     #[must_use]
     pub const fn fits(self, chars: usize) -> bool {
         self.chars == 0 || chars <= self.chars as usize
@@ -105,12 +110,13 @@ impl LabelSlot {
     }
 
     /// Draw the overflow mark anchored at `at` in `style`, aligned by
-    /// `align`: through the numeric path, unbounded, so a parent narrower
-    /// than the mark never ellipsizes it, and every label of a style shares
-    /// one shape in the shape cache (`#` is outside the numeric face's table,
-    /// so it is shaped, never placed from the table).
+    /// `align`: unbounded ([`PaintCx::text_str_unbounded`]), so a parent
+    /// narrower than the mark never ellipsizes it, and every label of a
+    /// style shares one shape in the shape cache, the one its Measure made
+    /// (`#` is outside the numeric face's table, so it is shaped, never
+    /// placed from the table).
     pub fn paint_mark(self, cx: &mut PaintCx<'_>, at: [f32; 2], style: StyleId, align: Align2) {
-        cx.numeric(at, mark_num(self.chars), style, align, self.mark);
+        cx.text_str_unbounded(at, self.mark_text(), style, align, self.mark);
     }
 
     /// Draw `text` when it fits, unbounded (a number never ellipsizes, and
@@ -124,9 +130,31 @@ impl LabelSlot {
         align: Align2,
         paint: Paint,
     ) {
-        if self.fits(text.chars().count()) {
+        self.paint_counted(cx, at, text, text.chars().count(), style, align, paint);
+    }
+
+    /// Draw `text`, of `chars` characters, when it fits by count and, placed
+    /// from the numeric table, by width ([`PaintCx::text_str_in_slot`]),
+    /// else the mark. With no slot it draws unbounded, whatever its length.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a paint verb's arguments, and the count"
+    )]
+    fn paint_counted(
+        self,
+        cx: &mut PaintCx<'_>,
+        at: [f32; 2],
+        text: &str,
+        chars: usize,
+        style: StyleId,
+        align: Align2,
+        paint: Paint,
+    ) {
+        if self.chars == 0 {
             cx.text_str_unbounded(at, text, style, align, paint);
-        } else {
+        } else if !(self.fits(chars)
+            && cx.text_str_in_slot(at, text, style, self.chars, align, paint))
+        {
             self.paint_mark(cx, at, style, align);
         }
     }
@@ -165,8 +193,9 @@ const fn mark_text(chars: u8) -> &'static str {
     }
 }
 
-/// [`mark_text`] as a [`Num`], for the numeric path's unbounded draw and
-/// measure.
+/// [`mark_text`] as a [`Num`], for Measure's unbounded verb
+/// ([`MeasureCx::numeric`]), which shapes the shape Paint's
+/// [`LabelSlot::paint_mark`] draws.
 fn mark_num(chars: u8) -> Num {
     let mark = NumBuf::from_ascii(mark_text(chars).as_bytes()).expect("ASCII within MAX_NUM_BYTES");
     Num::from_buf(mark)
@@ -228,10 +257,15 @@ pub trait LabelValue: 'static {
     );
 
     /// Paint `self` into a [`Label::fixed_chars`] slot: unbounded when its
-    /// text fits ([`PaintCx::text_str_unbounded`] or [`PaintCx::numeric`], so
-    /// an ellipsizing style never cuts it), else the slot's overflow mark
+    /// text fits ([`PaintCx::text_str_in_slot`], so an ellipsizing style
+    /// never cuts it), else the slot's overflow mark
     /// ([`LabelSlot::paint_mark`]). KUI's values check; the default draws as
     /// [`Self::paint_value`] does, for a type that cannot tell its length.
+    ///
+    /// A newtype that wraps a KUI value must delegate this method as well
+    /// as the other two: with the default, it draws bounded, as its
+    /// `paint_value` does, so an ellipsizing style can cut its figures and
+    /// it never draws the mark.
     fn paint_in_slot(
         &self,
         cx: &mut PaintCx<'_>,
@@ -418,11 +452,7 @@ impl LabelValue for NumBuf {
     ) {
         // ASCII: one byte a character. A fitting value draws unbounded, as
         // the mark does: an ellipsizing style never cuts its figures.
-        if slot.fits(self.len()) {
-            cx.numeric(at, Num::from_buf(*self), style, align, paint);
-        } else {
-            slot.paint_mark(cx, at, style, align);
-        }
+        slot.paint_counted(cx, at, self.as_str(), self.len(), style, align, paint);
     }
 }
 
@@ -983,10 +1013,12 @@ impl<Source> Label<Source> {
     /// unbounded, whole even in a parent narrower than the slot; one of more
     /// draws the mark `####` (cut to a narrower slot) in [`Token::Warning`]
     /// ink instead: a number never ellipsizes. Characters are counted as
-    /// [`LabelSlot::fits`] counts them (Unicode scalar values, not widths).
-    /// KUI's text and number values check their length; a foreign
-    /// [`LabelValue`] that keeps the default [`LabelValue::paint_in_slot`]
-    /// draws as its [`LabelValue::paint_value`] does, never the mark. Sets
+    /// [`LabelSlot::fits`] counts them (Unicode scalar values), and a value
+    /// the numeric table places must also fit by width: the wider of the
+    /// slot's figures and the label's box. KUI's text and number values
+    /// check their length; a foreign [`LabelValue`] that keeps the default
+    /// [`LabelValue::paint_in_slot`] draws as its
+    /// [`LabelValue::paint_value`] does, never the mark. Sets
     /// the glyph reserve to `chars`; a later [`Self::reserve`] changes it.
     /// `0` measures the value again and leaves the glyph reserve as it is.
     #[must_use]

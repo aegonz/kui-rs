@@ -1551,6 +1551,17 @@ impl PlaceCx<'_> {
     }
 }
 
+/// How a paint text verb bounds its text.
+#[derive(Clone, Copy)]
+enum Bound {
+    /// A width in device pixels it is shaped at (`None`: unbounded); a
+    /// table figure in a `Visible` style draws past it whole.
+    Width(Option<u32>),
+    /// Unbounded, in a slot of this many figures
+    /// ([`PaintCx::text_str_in_slot`]).
+    Slot(u8),
+}
+
 /// Paint's writer: the frame's records, and queued writes (cells only
 /// Props reads).
 ///
@@ -2125,19 +2136,22 @@ impl PaintCx<'_> {
         );
         let bound = self.committed_max_width().min(max_width.max(0.0));
         let max_px = text_px(bound, self.scale);
-        self.text_str_with_width(at, text, style, max_px, align, paint);
+        self.text_str_with_width(at, text, style, Bound::Width(max_px), align, paint);
     }
 
     /// [`Self::text_str`] with no width bound, as [`Self::numeric`] draws:
-    /// never ellipsized, whatever the parent's width, so a text wider than
-    /// its box draws past it whole. For a text whose room the layout already
-    /// holds (the value in a `Label::fixed_chars` slot), where an ellipsizing
-    /// style must never cut a figure; an eligible single-line numeric style
-    /// places it from the [`NumericFace`](kui_text::NumericFace) table with
-    /// zero shapes, however narrow the box. Its Measure counterpart is
-    /// [`MeasureCx::numeric`] (unbounded too, so a text it shapes is the
-    /// shape this draws); a text measured with [`MeasureCx::text`] under a
-    /// width bound is another shape-cache entry, shaped again on first draw.
+    /// never cut or wrapped for width (an ellipsizing style does not cut
+    /// it, a wrapping one keeps it on its lines), whatever the parent's
+    /// width, so a text wider than its box draws past it whole. For a text
+    /// whose room the layout already holds (a `Label::fixed_chars` slot's
+    /// overflow mark; its values draw through [`Self::text_str_in_slot`]);
+    /// an eligible single-line numeric style places it from the
+    /// [`NumericFace`](kui_text::NumericFace) table with zero shapes,
+    /// however narrow the box. Its Measure counterpart is
+    /// [`MeasureCx::numeric`], unbounded too, for an ASCII text of up to
+    /// [`MAX_NUM_BYTES`] bytes (a [`Num`]): a text it shapes is the shape
+    /// this draws. A text measured with [`MeasureCx::text`] under a width
+    /// bound is another shape-cache entry, shaped again on first draw.
     ///
     /// # Panics
     ///
@@ -2159,7 +2173,44 @@ impl PaintCx<'_> {
             "{:?} drew text at {at:?}: coordinates must be finite",
             self.node
         );
-        self.text_str_with_width(at, text, style, None, align, paint);
+        self.text_str_with_width(at, text, style, Bound::Width(None), align, paint);
+    }
+
+    /// [`Self::text_str_unbounded`] for a value in a slot of `figures`
+    /// figures (a `Label::fixed_chars` slot), fitted by its width when the
+    /// [`NumericFace`](kui_text::NumericFace) table places it: a value
+    /// placed wider than both `figures` zeros (the width the slot's Measure
+    /// reserved from the table) and the node's box draws nothing and
+    /// returns `false`, so its caller draws its overflow mark instead of a
+    /// figure that spills past the slot. Every other text draws, unbounded,
+    /// and returns `true`: a value within its box, one within its figures in
+    /// a parent narrower than the slot (it draws whole past the box), and a
+    /// text the table does not place (a letter, a wrapping style, a table
+    /// not landed yet), whose width needs a shape, so its caller's count of
+    /// characters decides its fit.
+    ///
+    /// # Panics
+    ///
+    /// In a debug build when `at` is non-finite, the window has no text engine,
+    /// or `style` is unknown.
+    pub fn text_str_in_slot(
+        &mut self,
+        at: [f32; 2],
+        text: &str,
+        style: StyleId,
+        figures: u8,
+        align: Align2,
+        paint: Paint,
+    ) -> bool {
+        if !self.measured() || text.is_empty() {
+            return true;
+        }
+        debug_assert!(
+            at[0].is_finite() && at[1].is_finite(),
+            "{:?} drew text at {at:?}: coordinates must be finite",
+            self.node
+        );
+        self.text_str_with_width(at, text, style, Bound::Slot(figures), align, paint)
     }
 
     /// Draw `v` formatted in `style`, anchored at `at` (local points) by
@@ -2198,24 +2249,31 @@ impl PaintCx<'_> {
         if buf.is_empty() {
             return;
         }
-        self.text_str_with_width(at, buf.as_str(), style, None, align, paint);
+        self.text_str_with_width(at, buf.as_str(), style, Bound::Width(None), align, paint);
     }
 
     /// Emit `bytes` directly from `style`'s landed numeric table when eligible
-    /// and within `limit_px` (if `Some`; a `Visible` style draws past it from
-    /// the table, and only an ellipsizing one falls back). Records
-    /// `(self.node, style)` in `WindowText::numeric_waiters` (when not
-    /// rechecking) if an eligible style's table has not yet landed.
+    /// and within `bound` (a width: a `Visible` style draws past it from the
+    /// table, and only an ellipsizing one falls back; a slot: a figure wider
+    /// than it and the node's box is `Handled(false)`, drawn nothing).
+    /// Records `(self.node, style)` in `WindowText::numeric_waiters` (when
+    /// not rechecking) if an eligible style's table has not yet landed.
     #[inline(never)]
     fn try_emit_numeric(
         &mut self,
         at: [f32; 2],
         bytes: &[u8],
         style: StyleId,
-        limit_px: Option<u32>,
+        bound: Bound,
         align: Align2,
         paint: Paint,
-    ) -> text::NumericOutcome<()> {
+    ) -> text::NumericOutcome<bool> {
+        let box_px = match bound {
+            Bound::Width(_) => 0.0,
+            // Whole pixels, as the table's widths are: the box came back
+            // from points, where a pixel width can pick up a rounding error.
+            Bound::Slot(_) => (self.size.width * self.scale).round(),
+        };
         let scale = self.scale;
         let base = self.base;
         let row = self.row;
@@ -2223,7 +2281,7 @@ impl PaintCx<'_> {
         let node = self.node;
         let Some(wt) = self.text.as_deref_mut() else {
             self.note_textless();
-            return text::NumericOutcome::Handled(());
+            return text::NumericOutcome::Handled(true);
         };
         let (text_style, table) = match text::resolve_numeric(&wt.engine, style) {
             text::NumericStyle::Unknown => return text::NumericOutcome::UnknownStyle,
@@ -2240,21 +2298,36 @@ impl PaintCx<'_> {
             return text::NumericOutcome::Fallback;
         }
         if bytes.is_empty() {
-            return text::NumericOutcome::Handled(());
+            return text::NumericOutcome::Handled(true);
         }
         let mut placed = [GlyphPlace::default(); MAX_NUM_BYTES];
         let Some(info) = text::place_numeric(table, bytes, text_style, scale, &mut placed) else {
             return text::NumericOutcome::Fallback;
         };
-        // A `Visible` figure draws whole past its box, from the table; only
-        // an ellipsizing one too wide for it falls back to be cut.
-        if text_style.shape.overflow == TextOverflow::Ellipsis
-            && limit_px.is_some_and(|limit| info.width_px > limit as f32)
-        {
-            return text::NumericOutcome::Fallback;
+        match bound {
+            // A `Visible` figure draws whole past its box, from the table;
+            // only an ellipsizing one too wide for it falls back to be cut.
+            Bound::Width(limit_px) => {
+                if text_style.shape.overflow == TextOverflow::Ellipsis
+                    && limit_px.is_some_and(|limit| info.width_px > limit as f32)
+                {
+                    return text::NumericOutcome::Fallback;
+                }
+            }
+            // Past its box, a figure must still fit the slot's figures:
+            // wider, it would spill into its neighbour, so its slot's mark
+            // draws instead.
+            Bound::Slot(figures) => {
+                if info.width_px > box_px
+                    && text::zeros_width_px(table, figures, text_style, scale)
+                        .is_some_and(|zeros| info.width_px > zeros)
+                {
+                    return text::NumericOutcome::Handled(false);
+                }
+            }
         }
         if bytes.iter().all(|&b| b == b' ') {
-            return text::NumericOutcome::Handled(());
+            return text::NumericOutcome::Handled(true);
         }
         let Some(envelope) = WindowText::numeric_ink_envelope_in(
             &wt.fonts,
@@ -2264,7 +2337,7 @@ impl PaintCx<'_> {
             info.device_size,
             scale,
         ) else {
-            return text::NumericOutcome::Handled(());
+            return text::NumericOutcome::Handled(true);
         };
         let origin_px = anchor_origin_px(base, at, [info.width_px, info.height_px], align, scale);
         let mut positions = [[0_i32; 2]; MAX_NUM_BYTES];
@@ -2307,36 +2380,42 @@ impl PaintCx<'_> {
                 });
         self.scratch
             .push_glyph_run(row, bounds, AA_PAD_PX + SNAP_PAD_PX, info.len, glyphs);
-        text::NumericOutcome::Handled(())
+        text::NumericOutcome::Handled(true)
     }
 
+    /// Draw `text` within `bound`: `false` only for a table figure too wide
+    /// for its slot, which draws nothing.
     fn text_str_with_width(
         &mut self,
         at: [f32; 2],
         text: &str,
         style: StyleId,
-        max_px: Option<u32>,
+        bound: Bound,
         align: Align2,
         paint: Paint,
-    ) {
+    ) -> bool {
         if self
             .text
             .as_deref()
             .is_some_and(|wt| wt.maybe_numeric(style))
         {
-            match self.try_emit_numeric(at, text.as_bytes(), style, max_px, align, paint) {
-                text::NumericOutcome::Handled(()) => return,
+            match self.try_emit_numeric(at, text.as_bytes(), style, bound, align, paint) {
+                text::NumericOutcome::Handled(drawn) => return drawn,
                 text::NumericOutcome::UnknownStyle => {
                     debug_assert!(
                         false,
                         "{:?} drew text in {style:?}, which the window's engine does not know",
                         self.node
                     );
-                    return;
+                    return true;
                 }
                 text::NumericOutcome::Fallback => {}
             }
         }
+        let max_px = match bound {
+            Bound::Width(max_px) => max_px,
+            Bound::Slot(_) => None,
+        };
         let scale = self.scale;
         let base = self.base;
         let row = self.row;
@@ -2344,7 +2423,7 @@ impl PaintCx<'_> {
         let node = self.node;
         let Some(wt) = self.text.as_deref_mut() else {
             self.note_textless();
-            return;
+            return true;
         };
         let WindowText {
             engine,
@@ -2372,10 +2451,10 @@ impl PaintCx<'_> {
                 false,
                 "{node:?} drew text in {style:?}, which the window's engine does not know"
             );
-            return;
+            return true;
         };
         let Some([left, top, right, bottom]) = shaped.ink() else {
-            return;
+            return true;
         };
         let size = shaped.size();
         let origin_px = anchor_origin_px(base, at, [size.width, size.height], align, scale);
@@ -2404,6 +2483,7 @@ impl PaintCx<'_> {
             });
         self.scratch
             .push_glyph_run(row, bounds, AA_PAD_PX + SNAP_PAD_PX, count, glyphs);
+        true
     }
 
     #[cold]
