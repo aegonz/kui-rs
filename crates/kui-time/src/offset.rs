@@ -13,9 +13,14 @@ use crate::{NS_PER_S, Zone};
 /// Instants are Unix-epoch nanoseconds (UTC, leap seconds not counted). An
 /// instant is floored (Euclidean) to the second before Jiff is asked, so one
 /// nanosecond before a transition reads the offset before it, also before
-/// 1970. A transition between two whole seconds (a `TZ` rule whose date
-/// runs past the year's end, which Jiff clamps to the year's last
-/// nanosecond) takes effect at the next whole second, as the floor reads it.
+/// 1970. A transition between two whole seconds takes effect at the next
+/// whole second, as the floor reads it. Jiff makes one from a `TZ` rule
+/// whose date runs past the year's end: it clamps the end to the year's
+/// last nanosecond. That is Jiff's reading, not the standard's: tzcode and
+/// RFC 8536 (section 3.3.1) read such a rule (`EST5EDT,0/0,J365/25`) as
+/// daylight time all year, with no transition, where Jiff gives each new
+/// year a standard-time window (00:00 to 05:00Z for that rule). The cache
+/// follows Jiff.
 ///
 /// Hold one cache per source whose instants move one way: a clock, or a
 /// column sorted by time. Reads that alternate across a transition (rows
@@ -245,6 +250,16 @@ mod tests {
     /// after, where Jiff keeps the instant as a second rounded towards zero
     /// and a negative fraction. The control: Jiff's transition does fall
     /// one nanosecond before the new year.
+    ///
+    /// The `EST` it reads from the new year on is Jiff's divergence, not
+    /// the right offset: tzcode and RFC 8536 (section 3.3.1) read this rule
+    /// as daylight time all year, with no transition, where Jiff gives the
+    /// new year's first five hours (00:00 to 05:00Z) standard time. The
+    /// test pins where the cache puts a transition that falls between two
+    /// seconds (from the next whole second on, both sides), through this
+    /// rule because Jiff's clamp makes such a transition; if Jiff takes the
+    /// standard's reading, the `EST` reads and the control change, and the
+    /// rounding asserts need another way to make that transition.
     #[test]
     fn a_transition_between_two_seconds_shows_from_the_next() {
         let tz = TimeZone::posix("EST5EDT,0/0,J365/25").expect("a valid TZ rule");

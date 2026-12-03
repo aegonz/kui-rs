@@ -177,7 +177,9 @@ fn refresh_reads_a_changed_zone() {
 /// read from the file itself, with no name. On macOS `/etc/localtime` is
 /// always such a link, so a missing one fails; elsewhere a machine whose
 /// `/etc/localtime` is no link into a `zoneinfo` folder cannot say which
-/// zone is right, and the run passes with an `INCONCLUSIVE: ` line.
+/// zone is right, and the run passes with an `INCONCLUSIVE: ` line. So does
+/// a machine linked to UTC ([`reads_as_utc`]): its zone reads as a fallback
+/// to UTC does, so the run cannot tell the two apart.
 #[test]
 fn an_unset_tz_reads_the_zone_etc_localtime_names() {
     if in_child() {
@@ -187,6 +189,15 @@ fn an_unset_tz_reads_the_zone_etc_localtime_names() {
         no_link();
         return;
     };
+    if reads_as_utc(&name) {
+        use std::io::Write as _;
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "INCONCLUSIVE: an_unset_tz_reads_the_zone_etc_localtime_names: /etc/localtime \
+             names {name}, which reads as UTC, as a fallback to UTC does, so the run cannot \
+             tell the machine's zone from a fallback"
+        );
+    }
     let july = jiff::Timestamp::from_nanosecond(i128::from(JULY)).expect("in range");
     let expected = match jiff::tz::TimeZoneDatabase::bundled().get(&name) {
         Ok(tz) => {
@@ -201,6 +212,29 @@ fn an_unset_tz_reads_the_zone_etc_localtime_names() {
         }
     };
     assert_eq!(child("child_local", None), [expected]);
+}
+
+/// Whether the zone `name` reads as UTC: its name is UTC in any case, or
+/// the bundle gives `TimeZone::UTC` for it. A fallback to UTC (`TZ` set
+/// empty) reads the same, name and offset.
+fn reads_as_utc(name: &str) -> bool {
+    name.eq_ignore_ascii_case("UTC")
+        || (jiff::tz::TimeZoneDatabase::bundled().get(name))
+            .is_ok_and(|tz| tz == jiff::tz::TimeZone::UTC)
+}
+
+/// A link to UTC, in any case, reads as UTC, so the test above is
+/// inconclusive on it. Any other name does not: a zone with an offset of
+/// its own, and `Etc/UTC`, whose line names it where a fallback's names
+/// `UTC`.
+#[test]
+fn a_utc_link_reads_as_utc() {
+    for name in ["UTC", "utc", "Utc"] {
+        assert!(reads_as_utc(name), "{name}");
+    }
+    for name in ["America/New_York", "Asia/Kolkata", "Etc/GMT+5", "Etc/UTC"] {
+        assert!(!reads_as_utc(name), "{name}");
+    }
 }
 
 /// `/etc/localtime` is no link into a `zoneinfo` folder: a failure on
