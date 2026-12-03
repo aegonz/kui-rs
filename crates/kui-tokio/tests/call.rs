@@ -537,6 +537,7 @@ fn a_cancel_after_the_server_has_gone_is_refused_closed_and_its_lost_lands() {
         assert!(Instant::now() < until, "the server's task lived on");
         std::thread::sleep(Duration::from_millis(1));
     }
+    let before = revision(&mut harness, st);
     let cancelled = harness
         .edit(|lease| lease.update(st, |s, marks| s.call.get_mut().cancel(&mut s.found, marks)));
     assert_eq!(cancelled, Some(Err(Refused::Closed)));
@@ -548,6 +549,7 @@ fn a_cancel_after_the_server_has_gone_is_refused_closed_and_its_lost_lands() {
         },
         "nothing changed"
     );
+    assert_eq!(revision(&mut harness, st), before, "nothing marked");
     assert_eq!(
         settled(&mut harness, st),
         Remote::Failed {
@@ -556,6 +558,35 @@ fn a_cancel_after_the_server_has_gone_is_refused_closed_and_its_lost_lands() {
             last: None
         }
     );
+}
+
+/// The remote's revision.
+fn revision(harness: &mut Harness, st: StateId<Search>) -> u32 {
+    let lease = harness.core_mut().lease();
+    lease.state(st).expect("the state").found.revision(&lease)
+}
+
+/// A cancel marks the remote only when it cancels: `Ok(Some)` once, then
+/// `Ok(None)` (nothing pending) marks nothing.
+#[test]
+fn a_cancel_marks_the_remote_only_when_it_cancels() {
+    let runtime = workers(1);
+    let (mut harness, st) = window(&runtime, Serve::default(), |_: String| async {
+        std::future::pending::<Result<String, String>>().await
+    });
+    assert_eq!(try_start(&mut harness, st, "a"), Ok(ReqId::new(1)));
+    for (want, marked) in [(Some(Ok(Some(ReqId::new(1)))), 1), (Some(Ok(None)), 0)] {
+        let before = revision(&mut harness, st);
+        let cancelled = harness.edit(|lease| {
+            lease.update(st, |s, marks| s.call.get_mut().cancel(&mut s.found, marks))
+        });
+        assert_eq!(cancelled, want);
+        assert_eq!(
+            revision(&mut harness, st),
+            before.wrapping_add(marked),
+            "{want:?}"
+        );
+    }
 }
 
 #[test]

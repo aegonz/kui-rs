@@ -146,8 +146,9 @@ pub enum Refused {
     /// remote or row included.
     Closed,
     /// No row may be taken ([`crate::calls::Calls`] only): each is pending,
-    /// or kept for its unknown outcome or its second key. Nothing changed,
-    /// until an answer settles a row or the app forgets a kept one.
+    /// or kept (unsure, a second key learnt, or a cancelled request's
+    /// answer still to come). Nothing changed, until an answer settles or
+    /// frees a row or the app forgets a kept one.
     Full,
     /// The queue is full ([`crate::calls::Calls`] only): nothing changed;
     /// the server has not taken the last commands yet, so try again in a
@@ -541,17 +542,19 @@ impl<Req, T: Send, E: Send> Server<Req, T, E> {
 
 impl<Req, T: Send, E: Send> Drop for Server<Req, T, E> {
     /// Close the slot (a later start fails `Closed`), then answer `Lost`
-    /// for the request in flight and for one unread, whose body drops here.
+    /// for the request in flight and for one unread, whose body drops here,
+    /// last: should its drop panic, both answers have gone.
     fn drop(&mut self) {
         let unread = self
             .requests
             .close()
-            .and_then(|request| request.body.take().map(|_| request.req));
+            .and_then(|request| request.body.take().map(|body| (request.req, body)));
         if let Some(req) = self.in_flight.take() {
             self.answer(req, Err(Failure::Lost));
         }
-        if let Some(req) = unread {
+        if let Some((req, body)) = unread {
             self.answer(req, Err(Failure::Lost));
+            drop(body);
         }
     }
 }
@@ -561,5 +564,43 @@ impl<Req, T: Send, E: Send> fmt::Debug for Server<Req, T, E> {
         f.debug_struct("Server")
             .field("in_flight", &self.in_flight)
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(all(test, not(loom)))]
+mod tests {
+    use kui_core::cells::Changes;
+    use kui_core::inbox::Budget;
+
+    use super::*;
+
+    /// A body whose drop panics.
+    struct Bomb;
+
+    impl Drop for Bomb {
+        fn drop(&mut self) {
+            panic!("a body's drop panics, as asked");
+        }
+    }
+
+    /// The server's drop answers an unread request `Lost` before its body
+    /// drops (F-603's independent review, point I): a body whose drop
+    /// panics leaves the answer sent, so the remote is never left pending.
+    #[test]
+    fn an_unread_body_that_panics_in_the_drop_still_lets_its_lost_go() {
+        let changes = Changes::new(64, || {});
+        let (mut call, mut replies, server) = call::<Bomb, u32, ()>(&changes);
+        let sent = call.slot.set_with(|request| {
+            request.req = ReqId::new(1);
+            request.body = Some(Bomb);
+        });
+        assert!(sent.is_ok(), "the server is there");
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(server)));
+        assert!(panicked.is_err(), "the body's drop panicked");
+        let mut seen = Vec::new();
+        replies.drain(Budget::UNLIMITED, |reply| {
+            seen.push((reply.req, reply.result.take()));
+        });
+        assert_eq!(seen, [(ReqId::new(1), Some(Err(Failure::Lost)))]);
     }
 }

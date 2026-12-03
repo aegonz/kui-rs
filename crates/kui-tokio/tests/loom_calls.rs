@@ -1,31 +1,45 @@
 //! loom models of the keyed calls (F-609; MT-5, F-603): the UI's
 //! `Calls::try_start` and `Calls::cancel` racing the server's take, its
 //! closing drain and its drop, over the outbox's queue, under every
-//! interleaving up to the preemption bound. What they hold:
+//! interleaving up to the preemption bound, with the window draining the
+//! ack inbox while the server runs and drops. What they hold:
 //! - a refusal changes nothing: a start or cancel refused for any reason
 //!   leaves every row as it was;
 //! - every request sent gets exactly one final answer: its own ack
 //!   (settling its row, or stale once cancelled), or, for a row still
 //!   pending at the server's end, the last ack's `Lost`; no ack names a
-//!   request twice, or one never sent;
-//! - `Closed` only for a request no handler saw, and no handler sees a
-//!   refused start;
-//! - after the last ack no row waits for a cancelled request's answer: a
-//!   cancelled row is kept exactly when that answer's outcome is unknown.
+//!   request twice, or one never sent; one row's answers come in request
+//!   order. The one exception is the server's drop with the inbox still
+//!   full after its retry: the answers it holds are lost, and each row
+//!   that waited for one turns unsure at the last ack (the small-inbox
+//!   model);
+//! - `Closed` only for a request no handler saw (a cancelled one included),
+//!   and no handler sees a refused start;
+//! - after the last ack no row waits for a cancelled request's answer, and
+//!   a row is unsure (and kept) exactly when one of its requests' outcomes
+//!   is unknown.
 //!
 //! The ack inbox is kui-core's (its own models are kui-core's
-//! `tests/loom_cells.rs`). Here only the server's thread pushes it while
-//! the threads race, and the model drains it after they join, so its lock
-//! is never contended and loom need not see it. The handler's calls are
-//! futures that answer at their first poll (key 1) or never (key 2). The
-//! server runs `serve`'s rounds (`Server::turn`, then `Server::flush`):
-//! one model closes the queue between two rounds, as the scope's soft
-//! cancel does, the other does not; then each drops as the serve's end
-//! does, its calls first. The UI starts key 1, cancels it, starts key 2
-//! and cancels it, on a table of two rows (the queue holds all four), and
-//! keeps its `Calls` until the threads join: key 1's cancel meets its
-//! answer or its start, key 2's its running call, which a round, the
-//! close's drain or the drop drops.
+//! `tests/loom_cells.rs`), built on std's lock, which loom does not see.
+//! The server's thread pushes it and the UI's thread drains it while they
+//! race; neither holds the lock across a loom operation, so the lock never
+//! blocks a loom thread, and loom explores the drain before or after each
+//! of the server's queue operations. The handler's calls are futures that
+//! answer at their first poll (key 1) or never (key 2). The server runs
+//! `serve`'s rounds (`Server::turn`, then `Server::flush`), with or
+//! without the soft cancel's close between two, then drops as the serve's
+//! end does, its calls first. The UI makes its starts and cancels, drains
+//! the inbox once, and keeps its `Calls` until the threads join; the model
+//! drains the rest after.
+//!
+//! - Two rows (the queue holds all four commands): key 1's start and
+//!   cancel, then key 2's. Key 1's cancel meets its answer or its start;
+//!   key 2's meets its running call, which a round, the close's drain or
+//!   the drop drops.
+//! - One row: key 1's start, cancel, start and cancel, so one row carries
+//!   two requests and their answers' order shows. With the table's inbox
+//!   (three answers), and with an inbox of one, which fills, so the drop's
+//!   retry and its losses are reached.
 //!
 //! The crate compiles only under `cfg(loom)`; the normal test build sees an
 //! empty file. It includes `src/sync.rs`, `src/outbox/` and `src/calls.rs`
@@ -69,7 +83,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll, Waker};
 
-use calls::{Applied, Calls, Rows, Server, table};
+use calls::{Applied, Calls, Rows, Server, table_sized};
 use kui_core::cells::Changes;
 use kui_core::inbox::{Budget, Inbox};
 use kui_tokio::{Cancel, Failure, Refused, Remote, ReqId, Sender, Serve};
@@ -99,6 +113,10 @@ enum Seen {
     CancelLate,
     /// A row the last ack failed `Lost`, pending at the server's end.
     Swept,
+    /// The window's drain applied an answer while the threads raced.
+    Drained,
+    /// A cancelled request's answer the drop lost to a full inbox.
+    LostAtDrop,
 }
 
 /// The outcomes reached, per test: loom runs a model's threads as
@@ -107,7 +125,7 @@ enum Seen {
 mod outcomes {
     use super::{Cell, Seen};
 
-    const OUTCOMES: usize = 6;
+    const OUTCOMES: usize = 8;
 
     thread_local! {
         static COUNTS: Cell<[u64; OUTCOMES]> = const { Cell::new([0; OUTCOMES]) };
@@ -163,6 +181,7 @@ impl Future for Answer {
 }
 
 type Table = Rows<u32, u32, ()>;
+type Acks = Inbox<calls::Ack<u32, ()>>;
 
 /// One UI call and what it returned (the key is the body, so a start
 /// names its body and a cancel only its answer).
@@ -174,11 +193,25 @@ enum Op {
     Cancel(Result<Option<ReqId>, Refused>),
 }
 
-/// The UI's thread: key 1's start and cancel, then key 2's (the body names
-/// the key), each refusal checked to change nothing.
-fn ui(calls: &mut Calls<u32, u32, u32, ()>, rows: &mut Table) -> Vec<Op> {
+/// One model: the table, the UI's calls (a key, and whether it starts or
+/// cancels it), and whether the server closes between its rounds.
+struct Setup {
+    rows: usize,
+    inbox: usize,
+    ops: &'static [(u32, bool)],
+    close: bool,
+}
+
+/// Two rows: key 1's start and cancel, then key 2's.
+const TWO_KEYS: &[(u32, bool)] = &[(1, true), (1, false), (2, true), (2, false)];
+/// One row: key 1's start, cancel, start and cancel.
+const ONE_KEY: &[(u32, bool)] = &[(1, true), (1, false), (1, true), (1, false)];
+
+/// The UI's thread: `ops` in order, each refusal checked to change
+/// nothing.
+fn ui(calls: &mut Calls<u32, u32, u32, ()>, rows: &mut Table, ops: &[(u32, bool)]) -> Vec<Op> {
     let mut log = Vec::new();
-    for (key, start) in [(1, true), (1, false), (2, true), (2, false)] {
+    for &(key, start) in ops {
         let before = format!("{rows:?}");
         let op = if start {
             Op::Start(key, calls.start_in(rows, key, key))
@@ -207,7 +240,7 @@ fn ui(calls: &mut Calls<u32, u32, u32, ()>, rows: &mut Table) -> Vec<Op> {
 /// The server's thread: a round, the close when `close`, a round, then
 /// its calls drop and the server drops. Returns the bodies its handler
 /// was given.
-fn serve(mut server: Server<u32, u32, u32, ()>, close: bool) -> Vec<u32> {
+fn serve(mut server: Server<u32, u32, u32, ()>, rows: usize, close: bool) -> Vec<u32> {
     let mut seen = Vec::new();
     {
         let mut handler = |_: u32, body: u32| {
@@ -218,7 +251,8 @@ fn serve(mut server: Server<u32, u32, u32, ()>, close: bool) -> Vec<u32> {
                 Answer::Never
             }
         };
-        let mut works: Pin<Box<[Option<Answer>]>> = Box::into_pin((0..2).map(|_| None).collect());
+        let mut works: Pin<Box<[Option<Answer>]>> =
+            Box::into_pin((0..rows).map(|_| None).collect());
         let mut cx = Context::from_waker(Waker::noop());
         let opts = Serve::default();
         server.turn(&mut cx, works.as_mut(), &mut handler, opts);
@@ -238,7 +272,7 @@ fn serve(mut server: Server<u32, u32, u32, ()>, close: bool) -> Vec<u32> {
 /// for the last ack's own, which names none), and whether it was the last.
 type Answers = Vec<(ReqId, Option<Result<u32, Failure<()>>>, bool)>;
 
-fn apply_all(acks: &mut Inbox<calls::Ack<u32, ()>>, rows: &mut Table) -> Answers {
+fn apply_all(acks: &mut Acks, rows: &mut Table) -> Answers {
     let mut answers = Vec::new();
     acks.drain(Budget::UNLIMITED, |ack| {
         let (applied, _) = ack.apply_in(rows);
@@ -263,22 +297,38 @@ fn apply_all(acks: &mut Inbox<calls::Ack<u32, ()>>, rows: &mut Table) -> Answers
     answers
 }
 
-/// One model: the UI's three calls against the server's rounds, with the
-/// soft cancel's close between them when `close`.
-fn model(close: bool) {
-    let changes = Changes::new(64, || {});
-    let (calls, rows, mut acks, server) = table::<u32, u32, u32, ()>(&changes, 2);
-    let ui = thread::spawn(move || {
-        let (mut calls, mut rows) = (calls, rows);
-        let log = ui(&mut calls, &mut rows);
-        (calls, rows, log)
-    });
-    let srv = thread::spawn(move || serve(server, close));
-    let (calls, mut rows, log) = ui.join().expect("the UI's thread");
-    let seen = srv.join().expect("the server's thread");
-    let answers = apply_all(&mut acks, &mut rows);
-    drop(calls);
+/// Whether an outcome is unknown: the call may have had its effect.
+fn unknown(answer: &Result<u32, Failure<()>>) -> bool {
+    !matches!(
+        answer,
+        Ok(_) | Err(Failure::Closed | Failure::Full | Failure::Offline | Failure::App(()))
+    )
+}
 
+/// One model run: the UI's calls against the server's rounds.
+fn model(setup: &'static Setup) {
+    let changes = Changes::new(64, || {});
+    let (calls, rows, acks, server) =
+        table_sized::<u32, u32, u32, ()>(&changes, setup.rows, setup.inbox);
+    let ui = thread::spawn(move || {
+        let (mut calls, mut rows, mut acks) = (calls, rows, acks);
+        let log = ui(&mut calls, &mut rows, setup.ops);
+        let drained = apply_all(&mut acks, &mut rows);
+        (calls, rows, acks, log, drained)
+    });
+    let srv = thread::spawn(move || serve(server, setup.rows, setup.close));
+    let (calls, mut rows, mut acks, log, mut answers) = ui.join().expect("the UI's thread");
+    let seen = srv.join().expect("the server's thread");
+    if !answers.is_empty() {
+        outcomes::count(Seen::Drained);
+    }
+    answers.extend(apply_all(&mut acks, &mut rows));
+    drop(calls);
+    check(setup, &log, &seen, &answers, &rows);
+}
+
+/// The properties, after the threads joined and every ack was applied.
+fn check(setup: &Setup, log: &[Op], seen: &[u32], answers: &Answers, rows: &Table) {
     let sent: Vec<(ReqId, u32)> = log
         .iter()
         .filter_map(|op| match op {
@@ -286,14 +336,22 @@ fn model(close: bool) {
             _ => None,
         })
         .collect();
+    let cancelled: Vec<ReqId> = log
+        .iter()
+        .filter_map(|op| match op {
+            Op::Cancel(Ok(Some(req))) => Some(*req),
+            _ => None,
+        })
+        .collect();
     let body_of = |req: ReqId| sent.iter().find(|(r, _)| *r == req).map(|(_, b)| *b);
-    for body in &seen {
+    for body in seen {
         assert!(
             sent.iter().any(|(_, b)| b == body),
             "the handler ran body {body}, never sent: {log:?}"
         );
     }
-    // Each answer names a request sent, once.
+    // Each answer names a request sent, once; one key's in request order.
+    let mut last_of_key: Vec<(u32, ReqId)> = Vec::new();
     for (at, (req, answer, _)) in answers.iter().enumerate() {
         let Some(answer) = answer else { continue };
         let body = body_of(*req)
@@ -304,26 +362,54 @@ fn model(close: bool) {
                 .any(|(r, a, _)| r == req && a.is_some()),
             "{req:?} answered twice: {answers:?}"
         );
+        match last_of_key.iter_mut().find(|(key, _)| *key == body) {
+            Some((_, last)) => {
+                assert!(
+                    *last < *req,
+                    "key {body}'s answers out of order: {answers:?}"
+                );
+                *last = *req;
+            }
+            None => last_of_key.push((body, *req)),
+        }
         if *answer == Err(Failure::Closed) {
-            assert!(
-                !seen.contains(&body),
-                "Closed for {req:?}, which ran: {seen:?}"
-            );
             outcomes::count(Seen::StartClosed);
         }
+        // A request no handler saw is answered `Closed`, a cancelled one
+        // too, never `Lost`; with one body a key (two keys), `Closed`
+        // names exactly the requests no handler saw.
+        if !seen.contains(&body) {
+            assert_eq!(
+                *answer,
+                Err(Failure::Closed),
+                "{req:?} never ran: {answers:?}"
+            );
+        } else if *answer == Err(Failure::Closed) {
+            assert!(
+                setup.ops != TWO_KEYS,
+                "Closed for {req:?}, which ran: {seen:?}"
+            );
+        }
     }
+    // By count, for one key's repeated body: each `Closed` a request no
+    // handler saw, each `Lost` one it saw.
+    let count = |want: &Failure<()>| {
+        answers
+            .iter()
+            .filter(|(_, a, _)| a.as_ref().is_some_and(|a| a.as_ref().err() == Some(want)))
+            .count()
+    };
+    assert!(
+        count(&Failure::Closed) <= sent.len() - seen.len() && count(&Failure::Lost) <= seen.len(),
+        "sent {sent:?}, seen {seen:?}, answers {answers:?}"
+    );
     assert!(
         answers.last().is_some_and(|(_, _, gone)| *gone),
         "the last ack came last: {answers:?}"
     );
-    // Each request sent: one answer, or the last ack's `Lost` on its row.
-    let cancelled: Vec<ReqId> = log
-        .iter()
-        .filter_map(|op| match op {
-            Op::Cancel(Ok(Some(req))) => Some(*req),
-            _ => None,
-        })
-        .collect();
+    // Each request sent: one answer, the last ack's `Lost` on its pending
+    // row, or (only with an inbox that fills) none, its row then unsure.
+    let strict = setup.inbox >= setup.rows * 3;
     for (req, body) in &sent {
         let acked = answers
             .iter()
@@ -337,45 +423,79 @@ fn model(close: bool) {
         if swept {
             outcomes::count(Seen::Swept);
         }
-        assert_eq!(
-            acked + usize::from(swept),
-            1,
-            "{req:?}: {answers:?}, rows {rows:?}, log {log:?}"
-        );
-        if cancelled.contains(req) {
-            let late = answers
-                .iter()
-                .find(|(r, ..)| r == req)
-                .and_then(|(_, a, _)| a.clone())
-                .expect("a cancelled request's answer");
-            let lost = late == Err(Failure::Lost);
-            outcomes::count(if lost {
+        let answered = acked + usize::from(swept);
+        if answered == 0 && !strict {
+            assert!(
+                cancelled.contains(req),
+                "{req:?} lost, never cancelled: {answers:?}"
+            );
+            assert!(
+                row.is_unsure(),
+                "{req:?}'s answer lost, its row sure: {row:?}"
+            );
+            outcomes::count(Seen::LostAtDrop);
+        } else {
+            assert_eq!(
+                answered, 1,
+                "{req:?}: {answers:?}, rows {rows:?}, log {log:?}"
+            );
+        }
+        if cancelled.contains(req)
+            && let Some((_, Some(late), _)) = answers.iter().find(|(r, ..)| r == req)
+        {
+            outcomes::count(if *late == Err(Failure::Lost) {
                 Seen::CancelLost
             } else {
                 Seen::CancelLate
             });
-            assert_eq!(
-                row.is_kept(),
-                lost,
-                "a cancelled row kept exactly while its outcome is unknown: {late:?} {row:?}"
-            );
-        } else {
-            let unknown = !matches!(
-                row.remote().error(),
-                None | Some(Failure::Closed | Failure::Full | Failure::Offline | Failure::App(()))
-            );
-            assert_eq!(row.is_kept(), unknown, "{row:?}");
         }
+    }
+    check_rows(rows, answers, &sent, log);
+}
+
+/// After the last ack no row waits, and a row is unsure exactly when one
+/// of its requests' outcomes is unknown (or its answer was lost).
+fn check_rows(rows: &Table, answers: &Answers, sent: &[(ReqId, u32)], log: &[Op]) {
+    let body_of = |req: ReqId| sent.iter().find(|(r, _)| *r == req).map(|(_, b)| *b);
+    for row in rows.iter() {
+        let key = row.key();
+        let mine = |req: &ReqId| body_of(*req) == Some(key);
+        let unknown_answer = answers
+            .iter()
+            .any(|(r, a, _)| mine(r) && a.as_ref().is_some_and(unknown));
+        let swept = matches!(
+            row.remote(),
+            Remote::Failed {
+                error: Failure::Lost,
+                ..
+            }
+        );
+        let lost = sent
+            .iter()
+            .any(|(r, _)| mine(r) && !answers.iter().any(|(a, x, _)| a == r && x.is_some()));
+        let want = unknown_answer || swept || lost;
+        assert_eq!(row.is_unsure(), want, "{row:?}: {answers:?} {log:?}");
+        assert_eq!(
+            row.is_kept(),
+            want,
+            "no row waits after the last ack: {row:?}"
+        );
     }
 }
 
-/// The soft cancel's close between the server's two rounds: a start or
-/// cancel after it is refused, one the close's drain takes is answered
-/// `Closed` (a start) or drops its call (a cancel).
+/// Two rows, the soft cancel's close between the server's two rounds: a
+/// start or cancel after it is refused, one the close's drain takes is
+/// answered `Closed` (a start) or drops its call (a cancel).
 #[test]
 fn starts_and_cancels_racing_the_soft_close() {
+    static SETUP: Setup = Setup {
+        rows: 2,
+        inbox: 6,
+        ops: TWO_KEYS,
+        close: true,
+    };
     outcomes::reset();
-    loom::model(|| model(true));
+    loom::model(|| model(&SETUP));
     outcomes::assert_all(&[
         Seen::StartRefused,
         Seen::CancelRefused,
@@ -383,16 +503,23 @@ fn starts_and_cancels_racing_the_soft_close() {
         Seen::CancelLost,
         Seen::CancelLate,
         Seen::Swept,
+        Seen::Drained,
     ]);
 }
 
-/// No close before the server's drop (its scope's hard cancel): the drop
-/// takes the commands no round took, answering a start `Closed` and a
-/// cancelled call `Lost`.
+/// Two rows, no close before the server's drop (its scope's hard cancel):
+/// the drop takes the commands no round took, answering a start `Closed`
+/// and a cancelled call `Lost`.
 #[test]
 fn starts_and_cancels_racing_the_drop() {
+    static SETUP: Setup = Setup {
+        rows: 2,
+        inbox: 6,
+        ops: TWO_KEYS,
+        close: false,
+    };
     outcomes::reset();
-    loom::model(|| model(false));
+    loom::model(|| model(&SETUP));
     outcomes::assert_all(&[
         Seen::StartRefused,
         Seen::CancelRefused,
@@ -400,5 +527,44 @@ fn starts_and_cancels_racing_the_drop() {
         Seen::CancelLost,
         Seen::CancelLate,
         Seen::Swept,
+        Seen::Drained,
     ]);
+}
+
+/// One row carrying two requests, the table's inbox: one row's answers
+/// come in request order, each once, and the row ends unsure exactly when
+/// one of them is unknown.
+#[test]
+fn one_rows_two_requests_answer_in_order() {
+    static SETUP: Setup = Setup {
+        rows: 1,
+        inbox: 3,
+        ops: ONE_KEY,
+        close: false,
+    };
+    outcomes::reset();
+    loom::model(|| model(&SETUP));
+    outcomes::assert_all(&[
+        Seen::StartRefused,
+        Seen::StartClosed,
+        Seen::CancelLost,
+        Seen::CancelLate,
+        Seen::Drained,
+    ]);
+}
+
+/// One row, an inbox of one: it fills, so the drop's pushes are refused,
+/// its retry meets the window's drain, and what it still cannot push is
+/// lost; each row that waited for a lost answer ends unsure.
+#[test]
+fn a_full_inbox_at_the_drop_loses_answers_only_to_an_unsure_row() {
+    static SETUP: Setup = Setup {
+        rows: 1,
+        inbox: 1,
+        ops: ONE_KEY,
+        close: false,
+    };
+    outcomes::reset();
+    loom::model(|| model(&SETUP));
+    outcomes::assert_all(&[Seen::CancelLate, Seen::Drained, Seen::LostAtDrop]);
 }
