@@ -35,6 +35,56 @@ impl FrameInstant {
     }
 }
 
+/// No Paint wake: the largest time.
+pub(crate) const NO_WAKE: i64 = i64::MAX;
+
+/// What Paint reads of the frame's time (held in the painter's scratch,
+/// which every `PaintCx` already points at): the window's base instant,
+/// the frame's sample, and the sample in nanoseconds from the base, signed
+/// (a test clock may sample before it). A frame with no sample time
+/// samples the base. The nanoseconds are kept only while the window has a
+/// `WAKES` node: only a wake reads them.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PaintTime {
+    pub(crate) base: Instant,
+    pub(crate) sample: Instant,
+    pub(crate) sample_ns: i64,
+}
+
+impl PaintTime {
+    /// The base is `base`, and the sample too.
+    pub(crate) const fn new(base: Instant) -> Self {
+        Self {
+            base,
+            sample: base,
+            sample_ns: 0,
+        }
+    }
+
+    /// `at` in nanoseconds from the base, signed, short of [`NO_WAKE`].
+    pub(crate) fn ns(&self, at: Instant) -> i64 {
+        match at.checked_duration_since(self.base) {
+            Some(after) => {
+                i64::try_from(after.as_nanos()).map_or(NO_WAKE - 1, |ns| ns.min(NO_WAKE - 1))
+            }
+            None => {
+                i64::try_from(self.base.duration_since(at).as_nanos()).map_or(i64::MIN, |ns| -ns)
+            }
+        }
+    }
+
+    /// The instant `ns` nanoseconds from the base.
+    pub(crate) fn at(&self, ns: i64) -> Instant {
+        if ns >= 0 {
+            self.base + Duration::from_nanos(ns.unsigned_abs())
+        } else {
+            self.base
+                .checked_sub(Duration::from_nanos(ns.unsigned_abs()))
+                .unwrap_or(self.base)
+        }
+    }
+}
+
 impl Add<Duration> for FrameInstant {
     type Output = Self;
 
@@ -69,5 +119,16 @@ mod tests {
         assert_eq!(later - t, Duration::from_millis(5));
         assert_eq!(t - later, Duration::ZERO, "saturating");
         assert_eq!(later.instant() - t.instant(), Duration::from_millis(5));
+    }
+
+    #[test]
+    fn paint_time_is_signed_about_the_base() {
+        let base = Instant::now() + Duration::from_secs(10);
+        let time = PaintTime::new(base);
+        let before = base - Duration::from_millis(3);
+        assert_eq!(time.ns(before), -3_000_000);
+        assert_eq!(time.at(-3_000_000), before);
+        assert_eq!(time.ns(base + Duration::from_nanos(7)), 7);
+        assert_eq!((time.sample, time.sample_ns), (base, 0));
     }
 }

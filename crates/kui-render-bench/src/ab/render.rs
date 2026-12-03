@@ -587,6 +587,7 @@ mod tests {
                 "core/paint_full",
                 "core/paint_wake_frame",
                 "core/paint_wake_128",
+                "core/paint_wake_sparse",
                 "core/paint_wake_scroll",
                 "core/paint_wake_scroll_pending",
                 "core/paint_scroll",
