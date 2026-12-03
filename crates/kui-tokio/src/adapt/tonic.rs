@@ -12,8 +12,9 @@
 //!
 //! Every connection gets the [`Profile`]: `TCP_NODELAY`, HTTP/2 keepalive
 //! pings (a half-open connection fails its stream within the keepalive's
-//! interval and timeout, and the link reconnects) and a 4 MiB limit on a
-//! decoded message (a larger one fails the stream with `OutOfRange`).
+//! interval plus its timeout of the last byte read, and the link
+//! reconnects) and a 4 MiB limit on a decoded message (a larger one fails
+//! the stream with `OutOfRange`).
 //! Messages decode on the worker that polls the link's task, as it reads.
 //!
 //! A want's make-before-break switch leaves the sink no gap only when the
@@ -42,9 +43,16 @@ use crate::link::Connect;
 /// What every connection of the adapter gets (MT-D1 §7).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Profile {
-    /// How often an HTTP/2 keepalive ping goes out, also while no stream
-    /// is open. Default 10 s. A server that polices pings (grpc-go's
-    /// default allows one per 5 minutes) must allow this rate.
+    /// How long a connection may read nothing before an HTTP/2 keepalive
+    /// ping goes out: a busy stream sends none. A dead path is found
+    /// within `keepalive + keepalive_timeout` of the last byte read (20 s
+    /// at the defaults), the bound an app sizes [`Spec::stale_after`]
+    /// against. Default 10 s. A server that polices pings must allow this
+    /// rate (grpc-go's default allows one per 5 minutes), and the unary
+    /// connection's pings while no call is open (grpc-go:
+    /// `PermitWithoutStream`).
+    ///
+    /// [`Spec::stale_after`]: crate::link::Spec::stale_after
     pub keepalive: Duration,
     /// How long a ping may go unanswered before the connection closes and
     /// its stream fails. Default 10 s.
@@ -66,8 +74,13 @@ impl Default for Profile {
 impl Profile {
     /// `endpoint` with this profile: `TCP_NODELAY` and HTTP/2 keepalive,
     /// also while no stream is open. The endpoint's own settings (TLS, a
-    /// user agent) stay. A stream's endpoint must have no request timeout
-    /// (`Endpoint::timeout`): it would end the stream.
+    /// user agent) stay. `Endpoint::timeout` bounds only the wait for a
+    /// response's headers (a stream's open, which the link's
+    /// [`Spec::connect_timeout`] bounds already). A deadline on the
+    /// request itself (`Request::set_timeout`) goes to the server, which
+    /// ends the stream at it: a stream's request closure sets none.
+    ///
+    /// [`Spec::connect_timeout`]: crate::link::Spec::connect_timeout
     #[must_use]
     pub fn endpoint(&self, endpoint: Endpoint) -> Endpoint {
         endpoint
@@ -90,10 +103,11 @@ impl Profile {
 
 /// One open in flight: a fresh connection, then the call. Boxed, as an
 /// `async` block cannot be named in an associated type on stable Rust.
-pub type Opening<T> = Pin<Box<dyn Future<Output = Result<Streaming<T>, Status>> + Send>>;
+pub type Dial<T> = Pin<Box<dyn Future<Output = Result<Streaming<T>, Status>> + Send>>;
 
 /// A [`Connect`] over tonic (see the module): made by [`server_stream`].
 pub struct ServerStream<R, M, T, C, F> {
+    /// The endpoint with the profile applied.
     endpoint: Endpoint,
     /// The method's path, `/package.Service/Method`.
     method: Uri,
@@ -113,7 +127,7 @@ pub struct ServerStream<R, M, T, C, F> {
 ///
 /// # Panics
 ///
-/// If `method` is not a path.
+/// If `method` is not a path with no query, or not a valid URI.
 pub fn server_stream<R, M, T, C, F>(
     endpoint: Endpoint,
     method: &'static str,
@@ -121,11 +135,12 @@ pub fn server_stream<R, M, T, C, F>(
     request: F,
 ) -> ServerStream<R, M, T, C, F>
 where
+    C: Codec<Encode = M, Decode = T>,
     F: FnMut(R) -> Request<M>,
 {
     let method = Uri::from_static(method);
     assert!(
-        method.authority().is_none() && method.path().starts_with('/'),
+        method.authority().is_none() && method.path().starts_with('/') && method.query().is_none(),
         "a method is a path: /package.Service/Method"
     );
     ServerStream {
@@ -136,12 +151,15 @@ where
         profile: Profile::default(),
         types: PhantomData,
     }
+    .profile(Profile::default())
 }
 
 impl<R, M, T, C, F> ServerStream<R, M, T, C, F> {
     /// This transport with `profile` in place of the default.
     #[must_use]
-    pub const fn profile(mut self, profile: Profile) -> Self {
+    pub fn profile(mut self, profile: Profile) -> Self {
+        // Each setter replaces the value an earlier profile set.
+        self.endpoint = profile.endpoint(self.endpoint);
         self.profile = profile;
         self
     }
@@ -159,11 +177,13 @@ where
     type Item = T;
     type Error = Status;
     type Stream = Streaming<T>;
-    type Opening = Opening<T>;
+    type Opening = Dial<T>;
 
-    fn connect(&mut self, request: R) -> Opening<T> {
+    fn connect(&mut self, request: R) -> Dial<T> {
         let request = (self.request)(request);
-        let endpoint = self.profile.endpoint(self.endpoint.clone());
+        let endpoint = self.endpoint.clone();
+        // Always a path: `server_stream` checked it. Kept as a `Uri`, as
+        // kui-tokio names no `http` crate to store its `PathAndQuery`.
         let method = self.method.path_and_query().cloned();
         let codec = self.codec.clone();
         let limit = self.profile.decode_limit;

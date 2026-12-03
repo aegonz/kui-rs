@@ -67,7 +67,8 @@
 //!   `futures-*` crate today keep it so ([`NO_FUTURES`]). `kui-tokio`
 //!   reaches no GPU, window, host, app or widget crate, among KUI crates
 //!   only the core's closure ([`TOKIO_ALLOWED`]), and depends on exactly
-//!   [`TOKIO_DIRECT`]. Its `readings` feature (F-497 bar 1's capture hook
+//!   [`TOKIO_DIRECT`], `tonic` only as an optional dependency that no
+//!   default feature turns on (MT-4). Its `readings` feature (F-497 bar 1's capture hook
 //!   on the producer's wake) is asked for by nothing but its own readings
 //!   test's required-features: no dependency edge, no feature of any
 //!   package, and no other target (S2); `kui-proofs` does not enable it.
@@ -1172,6 +1173,31 @@ fn kui_tokio_depends_on_exactly_its_list() {
         "kui-tokio's normal dependencies changed. Check each added crate against the \
          async edge's line (no GPU, window, host or app crate, and nothing that runs on \
          the frame path), then update TOKIO_DIRECT in this file"
+    );
+}
+
+/// The line above reads every feature on; this one reads kui-tokio's own
+/// manifest and its default build: `tonic` (with hyper, h2 and tower) is
+/// optional, and no default feature reaches it, so an app that enables
+/// kui's `tokio` gets no gRPC stack it did not ask for.
+#[test]
+fn kui_tokio_takes_tonic_only_under_its_feature() {
+    let package = (metadata()["packages"].as_array().expect("packages").iter())
+        .find(|p| p["name"] == "kui-tokio" && p["source"].is_null())
+        .expect("kui-tokio");
+    let normal: Vec<&Value> = (package["dependencies"].as_array())
+        .expect("dependencies")
+        .iter()
+        .filter(|d| d["name"] == "tonic" && d["kind"].is_null())
+        .collect();
+    assert!(
+        !normal.is_empty() && normal.iter().all(|d| d["optional"] == true),
+        "kui-tokio's tonic must be an optional normal dependency: {normal:?}"
+    );
+    let defaults = build_graph(&read_metadata(&[]));
+    assert!(
+        !direct(&defaults, "kui-tokio").contains("tonic"),
+        "kui-tokio's default features reach tonic"
     );
 }
 

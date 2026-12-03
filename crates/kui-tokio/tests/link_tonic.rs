@@ -710,18 +710,27 @@ fn a_refused_connect_is_unavailable() {
 
 /// A TCP proxy in front of the server. Frozen, it drops every byte both
 /// ways and keeps both sockets open: a path that died with no reset.
+/// `closed` counts the connections the client closed.
 struct Proxy {
     addr: SocketAddr,
     frozen: Arc<AtomicBool>,
+    closed: Arc<AtomicUsize>,
 }
 
-async fn pump(mut from: OwnedReadHalf, mut to: OwnedWriteHalf, frozen: Arc<AtomicBool>) {
+/// Copies `from` to `to` until `from` ends, counting that end in `ends`.
+async fn pump(
+    mut from: OwnedReadHalf,
+    mut to: OwnedWriteHalf,
+    frozen: Arc<AtomicBool>,
+    ends: Option<Arc<AtomicUsize>>,
+) {
     let mut buf = vec![0; 64 << 10];
     loop {
-        let Ok(n) = from.read(&mut buf).await else {
-            return;
-        };
+        let n = from.read(&mut buf).await.unwrap_or(0);
         if n == 0 {
+            if let Some(ends) = ends {
+                ends.fetch_add(1, Ordering::Relaxed);
+            }
             return;
         }
         if frozen.load(Ordering::Relaxed) {
@@ -739,7 +748,8 @@ fn proxy(rt: &Runtime, to: SocketAddr) -> Proxy {
         .expect("a port");
     let addr = listener.local_addr().expect("its address");
     let frozen = Arc::new(AtomicBool::new(false));
-    let shared = Arc::clone(&frozen);
+    let closed = Arc::new(AtomicUsize::new(0));
+    let (shared, ends) = (Arc::clone(&frozen), Arc::clone(&closed));
     rt.spawn(async move {
         while let Ok((inbound, _)) = listener.accept().await {
             let Ok(outbound) = tokio::net::TcpStream::connect(to).await else {
@@ -747,11 +757,16 @@ fn proxy(rt: &Runtime, to: SocketAddr) -> Proxy {
             };
             let (in_read, in_write) = inbound.into_split();
             let (out_read, out_write) = outbound.into_split();
-            tokio::spawn(pump(in_read, out_write, Arc::clone(&shared)));
-            tokio::spawn(pump(out_read, in_write, Arc::clone(&shared)));
+            let client_end = Some(Arc::clone(&ends));
+            tokio::spawn(pump(in_read, out_write, Arc::clone(&shared), client_end));
+            tokio::spawn(pump(out_read, in_write, Arc::clone(&shared), None));
         }
     });
-    Proxy { addr, frozen }
+    Proxy {
+        addr,
+        frozen,
+        closed,
+    }
 }
 
 /// How long a frozen path takes to fail the stream under `profile`, or
@@ -790,6 +805,64 @@ fn keepalive_finds_a_half_open_connection() {
         ..quick
     };
     assert_eq!(half_open(slow), None, "control: no ping, no end");
+}
+
+/// A switch closes the old stream's connection, not only its call, and
+/// the link's close closes the last one: a stream's connection lives
+/// exactly as long as its stream.
+#[test]
+fn a_streams_connection_closes_with_its_stream() {
+    let rt = runtime();
+    let server = serve(&rt);
+    let path = proxy(&rt, server.addr);
+    let mut app = App::open(&rt, path.addr, Profile::default());
+    assert!(wait(&rt, || server.fake.calls() == 1));
+    let first = server.fake.call(0).expect("the first call");
+    send(&first, &[Item::Open(1)]);
+    assert!(app.until(&rt, |app| app.states() == [live(1)]));
+    app.link.set_want(2).expect("the link runs");
+    assert!(wait(&rt, || server.fake.calls() == 2));
+    let second = server.fake.call(1).expect("the second call");
+    send(&second, &[Item::Open(2)]);
+    assert!(app.until(&rt, |app| app.states() == [live(1), live(2)]));
+    assert!(
+        wait(&rt, || path.closed.load(Ordering::Relaxed) == 1),
+        "the old stream's connection closes at the switch"
+    );
+    drop(app);
+    assert!(
+        wait(&rt, || path.closed.load(Ordering::Relaxed) == 2),
+        "the last connection closes with the link"
+    );
+    assert!(wait(&rt, || second.is_closed()), "and its call ends");
+}
+
+/// The profile turns `TCP_NODELAY` on, also for an endpoint that turned
+/// it off; and a transport's types follow from its codec alone.
+#[test]
+fn the_profile_sets_tcp_nodelay_and_the_codec_names_the_types() {
+    let off = Endpoint::from_static("http://127.0.0.1:1").tcp_nodelay(false);
+    assert!(Profile::default().endpoint(off.clone()).get_tcp_nodelay());
+    // No annotation: the codec gives M and T, the closure then R.
+    let _transport = server_stream(
+        off,
+        STREAM,
+        Fixed::<Ask, Item>::default(),
+        tonic::Request::new,
+    );
+}
+
+/// A method path with a query is refused where the transport is made.
+#[test]
+#[should_panic(expected = "a method is a path")]
+fn a_method_with_a_query_panics() {
+    let endpoint = Endpoint::from_static("http://127.0.0.1:1");
+    let _transport = server_stream(
+        endpoint,
+        "/kui.test.Feed/Stream?x=1",
+        Fixed::<Ask, Item>::default(),
+        tonic::Request::new,
+    );
 }
 
 // ---- F-598's reading ----
