@@ -7,7 +7,6 @@
 //! changed zone at once, where Jiff alone keeps the old one for five
 //! minutes, and [`prewarm`] never overwrites it.
 
-use std::io::Write as _;
 use std::process::Command;
 
 use kui_time::{OffsetCache, TIME_BYTES, TimeFmt, Zone, prewarm, refresh_local};
@@ -174,30 +173,50 @@ fn refresh_reads_a_changed_zone() {
 
 /// With `TZ` unset (an app launched from the Finder), the zone is the one
 /// `/etc/localtime` names, read through the bundle: the name, its offset
-/// at [`JULY`] and the local time all match. A machine whose
+/// at [`JULY`] and the local time all match. A name the bundle lacks is
+/// read from the file itself, with no name. On macOS `/etc/localtime` is
+/// always such a link, so a missing one fails; elsewhere a machine whose
 /// `/etc/localtime` is no link into a `zoneinfo` folder cannot say which
-/// zone is right: the run passes with an `INCONCLUSIVE: ` line.
+/// zone is right, and the run passes with an `INCONCLUSIVE: ` line.
 #[test]
 fn an_unset_tz_reads_the_zone_etc_localtime_names() {
     if in_child() {
         return;
     }
     let Some(name) = linked_zone() else {
+        no_link();
+        return;
+    };
+    let july = jiff::Timestamp::from_nanosecond(i128::from(JULY)).expect("in range");
+    let expected = match jiff::tz::TimeZoneDatabase::bundled().get(&name) {
+        Ok(tz) => {
+            let offset = tz.to_offset(july).seconds();
+            format!("zone {name} {offset} {}", july_at(offset))
+        }
+        Err(_) => {
+            let file = std::fs::read("/etc/localtime").expect("read /etc/localtime");
+            let tz = jiff::tz::TimeZone::tzif(&name, &file).expect("a TZif file");
+            let offset = tz.to_offset(july).seconds();
+            format!("zone - {offset} {}", july_at(offset))
+        }
+    };
+    assert_eq!(child("child_local", None), [expected]);
+}
+
+/// `/etc/localtime` is no link into a `zoneinfo` folder: a failure on
+/// macOS, where it always is one; elsewhere an `INCONCLUSIVE: ` line.
+fn no_link() {
+    #[cfg(target_os = "macos")]
+    panic!("/etc/localtime is no link into a zoneinfo folder");
+    #[cfg(not(target_os = "macos"))]
+    {
+        use std::io::Write as _;
         let _ = writeln!(
             std::io::stderr().lock(),
             "INCONCLUSIVE: an_unset_tz_reads_the_zone_etc_localtime_names: /etc/localtime is \
              no link into a zoneinfo folder, so the zone it names is not known"
         );
-        return;
-    };
-    let tz = (jiff::tz::TimeZoneDatabase::bundled().get(&name))
-        .unwrap_or_else(|e| panic!("the bundle holds {name}: {e}"));
-    let july = jiff::Timestamp::from_nanosecond(i128::from(JULY)).expect("in range");
-    let offset = tz.to_offset(july).seconds();
-    assert_eq!(
-        child("child_local", None),
-        [format!("zone {name} {offset} {}", july_at(offset))]
-    );
+    }
 }
 
 /// A cache made before the prewarm reads the zone itself: Los Angeles, not

@@ -18,9 +18,10 @@
 //!
 //! **Floors.** An instant is floored (Euclidean, towards the past) to the
 //! second before its offset is looked up, and to the finest unit shown
-//! before it is written: Jiff's own zone lookup truncates sub-second
-//! instants towards zero, which for an instant before 1970 is the next
-//! second, and one nanosecond before a transition read the offset after it.
+//! before it is written, so what is shown never depends on how a Jiff
+//! release rounds a sub-second instant: a lookup truncating towards zero
+//! would read, one nanosecond before a transition before 1970, the offset
+//! after it.
 //!
 //! **Zone data.** Named zones come from Jiff's bundled tzdb, whatever the
 //! machine holds, so every machine shows the same rules. [`Zone::Local`] is
