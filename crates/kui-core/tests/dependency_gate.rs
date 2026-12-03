@@ -1496,7 +1496,10 @@ fn kui_tokio_depends_on_exactly_its_list() {
 /// optional, and no default feature reaches it, so an app that enables
 /// kui's `tokio` gets no gRPC stack it did not ask for. The default build
 /// unifies every member's normal and dev edges, so this also fails when a
-/// member's dependency on kui turns on the facade's `tonic` (F-606).
+/// member's dependency on kui turns on the facade's `tonic` (F-606), and
+/// its message names that member and its edge (F-616). The control: the
+/// facade's own `tonic` asks for kui-tokio's, so a reading of the asks that
+/// found nothing fails here.
 #[test]
 fn kui_tokio_takes_tonic_only_under_its_feature() {
     let package = (metadata()["packages"].as_array().expect("packages").iter())
@@ -1511,44 +1514,55 @@ fn kui_tokio_takes_tonic_only_under_its_feature() {
         !normal.is_empty() && normal.iter().all(|d| d["optional"] == true),
         "kui-tokio's tonic must be an optional normal dependency: {normal:?}"
     );
+    assert!(
+        feature_asks(metadata(), "kui-tokio", "tonic")
+            .contains(&("kui".to_owned(), "feature tonic".to_owned())),
+        "control: the facade's `tonic` asks for kui-tokio's"
+    );
     let defaults = build_graph(&read_metadata(&[]));
     assert!(
         !direct(&defaults, "kui-tokio").contains("tonic"),
         "kui-tokio's default build reaches tonic: its own default features, or a \
-         member's dependency on kui that turns on the facade's `tonic`"
+         member that turns on the facade's `tonic`; the asks for it: {:?}",
+        feature_asks(metadata(), "kui", "tonic")
     );
 }
 
-/// Every ask for kui-tokio's `readings` (S2): `(package, how)`, where `how`
-/// names a dependency edge, a feature, or a target's required-features.
-fn readings_asks(metadata: &Value) -> Vec<(String, String)> {
+/// Every ask for `krate`'s `feature`: `(package, how)`, where `how` names
+/// a dependency edge on `krate` that lists it, a feature that enables it
+/// (`krate/feature`, `krate?/feature`, or one of `krate`'s own features
+/// naming it), or one of `krate`'s targets whose required-features name it.
+/// kui-tokio's `readings` (S2), kui-types' `metrics` (F-584) and the
+/// facade's `tonic` (F-616) are read with it.
+fn feature_asks(metadata: &Value, krate: &str, feature: &str) -> Vec<(String, String)> {
+    let (strong, weak) = (format!("{krate}/{feature}"), format!("{krate}?/{feature}"));
     let mut asks = Vec::new();
     for package in metadata["packages"].as_array().expect("packages") {
         let name = package["name"].as_str().expect("name");
         for dep in package["dependencies"].as_array().expect("dependencies") {
             let features = dep["features"].as_array().expect("dependency features");
-            if dep["name"].as_str() == Some("kui-tokio")
-                && features.iter().any(|f| f.as_str() == Some("readings"))
+            if dep["name"].as_str() == Some(krate)
+                && features.iter().any(|f| f.as_str() == Some(feature))
             {
                 let kind = dep["kind"].as_str().unwrap_or("normal");
                 asks.push((name.to_owned(), format!("{kind} dependency")));
             }
         }
-        for (feature, enables) in package["features"].as_object().expect("features") {
+        for (own, enables) in package["features"].as_object().expect("features") {
             let asks_for = enables.as_array().expect("feature list").iter().any(|f| {
-                f.as_str().is_some_and(|f| {
-                    f.ends_with("kui-tokio/readings")
-                        || f.ends_with("kui-tokio?/readings")
-                        || (name == "kui-tokio" && f == "readings")
-                })
+                f.as_str()
+                    .is_some_and(|f| f == strong || f == weak || (name == krate && f == feature))
             });
             if asks_for {
-                asks.push((name.to_owned(), format!("feature {feature}")));
+                asks.push((name.to_owned(), format!("feature {own}")));
             }
+        }
+        if name != krate {
+            continue;
         }
         for target in package["targets"].as_array().expect("targets") {
             let required = target["required-features"].as_array();
-            if required.is_some_and(|r| r.iter().any(|f| f.as_str() == Some("readings"))) {
+            if required.is_some_and(|r| r.iter().any(|f| f.as_str() == Some(feature))) {
                 let target = target["name"].as_str().expect("target name");
                 asks.push((name.to_owned(), format!("target {target}")));
             }
@@ -1573,43 +1587,12 @@ fn only_the_readings_test_asks_for_the_readings_hook() {
         Some(0),
         "control: kui-tokio declares `readings`, enabling nothing"
     );
-    let asks = readings_asks(metadata());
+    let asks = feature_asks(metadata(), "kui-tokio", "readings");
     assert_eq!(
         asks,
         [("kui-tokio".to_owned(), "target readings".to_owned())],
         "only kui-tokio's readings test may ask for its `readings` feature"
     );
-}
-
-/// Every ask for kui-types' `metrics` (F-584): `(package, how)`, where
-/// `how` names a dependency edge or a feature.
-fn held_wake_exit_asks(metadata: &Value) -> Vec<(String, String)> {
-    let mut asks = Vec::new();
-    for package in metadata["packages"].as_array().expect("packages") {
-        let name = package["name"].as_str().expect("name");
-        for dep in package["dependencies"].as_array().expect("dependencies") {
-            let features = dep["features"].as_array().expect("dependency features");
-            if dep["name"].as_str() == Some("kui-types")
-                && features.iter().any(|f| f.as_str() == Some("metrics"))
-            {
-                let kind = dep["kind"].as_str().unwrap_or("normal");
-                asks.push((name.to_owned(), format!("{kind} dependency")));
-            }
-        }
-        for (feature, enables) in package["features"].as_object().expect("features") {
-            let asks_for = enables.as_array().expect("feature list").iter().any(|f| {
-                f.as_str().is_some_and(|f| {
-                    f.ends_with("kui-types/metrics")
-                        || f.ends_with("kui-types?/metrics")
-                        || (name == "kui-types" && f == "metrics")
-                })
-            });
-            if asks_for {
-                asks.push((name.to_owned(), format!("feature {feature}")));
-            }
-        }
-    }
-    asks
 }
 
 /// kui-types' `metrics` (the held-wake exits, F-584) is asked for only by
@@ -1630,7 +1613,7 @@ fn only_the_hosts_metrics_counts_held_wakes_by_exit() {
         "control: kui-types declares `metrics`, enabling nothing"
     );
     assert_eq!(
-        held_wake_exit_asks(metadata()),
+        feature_asks(metadata(), "kui-types", "metrics"),
         [("kui-host".to_owned(), "feature metrics".to_owned())],
         "only kui-host's `metrics` may ask for kui-types' `metrics`"
     );
