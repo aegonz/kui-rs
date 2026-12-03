@@ -19,9 +19,9 @@
 //!   value drops on the UI thread; [`Rows::evicts`] names it beforehand).
 //!   Another key's start never takes a row whose outcome is unknown
 //!   ([`Failure::Lost`], [`Failure::TimedOut`], [`Failure::Disconnected`])
-//!   or that learnt a second key: the app frees such a row with
-//!   [`Rows::forget`] once it has reconciled it. With no row to take the
-//!   start is refused ([`Refused::Full`]). Calls that must never wait for a
+//!   or that learnt a second key ([`Row::is_kept`]): the app frees such a
+//!   row with [`Rows::forget`] once it has reconciled it. With no row to
+//!   take the start is refused ([`Refused::Full`]). Calls that must never wait for a
 //!   row (an order's cancel while its creates are held, say) take a table
 //!   of their own.
 //! - **A second key.** A row can learn a second key after its start
@@ -43,15 +43,18 @@
 //!   to the value it showed. The call's effect may still have happened. An
 //!   answer that comes anyway (the call had answered before the server took
 //!   the cancel) settles nothing, and stays readable: [`Ack::apply`]
-//!   returns [`Applied::Stale`] with its request, and [`Ack::take_late`]
-//!   takes it, so an order cancelled too late still names its id.
+//!   returns [`Applied::Stale`] with its request, and [`Ack::late`] reads
+//!   it, so an order cancelled too late still names its id. Until that
+//!   answer comes the cancelled row is settled, so another key's start may
+//!   take it ([`Rows::evicts`] names it beforehand).
 //! - **A refusal changes nothing.** A start or cancel refused for any
 //!   reason leaves every row as it was; only its return value reports it.
 //! - **The calls in flight finish.** The scope's soft cancel closes the
 //!   queue and lets the calls in flight answer within the scope's grace,
 //!   as [`crate::Call`]'s server lets its run finish. A start the server
 //!   has not taken never runs (its row fails `Closed`), and a cancel it has
-//!   not taken drops its call; a later start or cancel is refused `Closed`.
+//!   not taken drops its call; a later start or cancel is refused `Closed`
+//!   (also when no row is free).
 //! - **No call hangs.** The server's drop (its scope's hard cancel, a panic
 //!   in a handler, the runtime's shutdown) closes the queue, pushes the
 //!   answers it holds while the inbox takes them, answers the starts it
@@ -63,6 +66,11 @@
 //!   a start its handler never got; any doubt (a server that ended with
 //!   the call taken, or a slot that broke the table's own rule) answers
 //!   [`Failure::Lost`].
+//! - **No answer drops while the inbox can take it.** An answer the inbox
+//!   refuses waits on the worker; one whose request is cancelled meanwhile
+//!   waits too, in order, and is pushed stale. Only the server's drop
+//!   loses answers: those still waiting when the inbox refuses its last
+//!   pushes.
 //!
 //! **Secrets.** A body moves into its call's future on the worker, and
 //! drops there with it; no copy stays in the queue. A refused start's body
@@ -72,6 +80,7 @@
 //! **One window.** The calls are bound to one window's [`Changes`] and its
 //! ack inbox.
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::future::{Future, poll_fn};
 use std::marker::PhantomData;
@@ -131,18 +140,24 @@ impl<K: Copy, T, E> Row<K, T, E> {
 }
 
 impl<K, T, E> Row<K, T, E> {
-    /// Whether another key's start may take it: settled, its last request's
-    /// outcome known, and no second key learnt. A row whose request may
-    /// have gone out unanswered (`Lost`, `TimedOut`, `Disconnected`), or
-    /// that the server named (its second key), stays until the app forgets
-    /// it.
-    fn takeable(&self) -> bool {
-        self.second.is_none()
-            && !self.remote.is_pending()
-            && !matches!(
+    /// Whether the table keeps it from another key's start until the app
+    /// forgets it ([`Rows::forget`]): it learnt a second key (the server
+    /// named it), or its last request failed with an outcome not known to
+    /// be final (`Lost`, `TimedOut`, `Disconnected`, or any failure other
+    /// than `Closed`, `Full`, `Offline` and the handler's own `App` error).
+    /// A pending row is never taken either; whether it is kept shows once
+    /// it settles.
+    pub fn is_kept(&self) -> bool {
+        self.second.is_some()
+            || !matches!(
                 self.remote.error(),
-                Some(Failure::Lost | Failure::TimedOut | Failure::Disconnected)
+                None | Some(Failure::Closed | Failure::Full | Failure::Offline | Failure::App(_))
             )
+    }
+
+    /// Whether another key's start may take it: settled and not kept.
+    fn takeable(&self) -> bool {
+        !self.remote.is_pending() && !self.is_kept()
     }
 }
 
@@ -315,7 +330,7 @@ impl<K: Copy + Eq, T, E> Rows<K, T, E> {
 pub enum Applied<K> {
     /// It answered request `req`, which no row waits for now (cancelled
     /// after its call answered, or its row since taken by another start):
-    /// no row changed. Its answer is [`Ack::take_late`]'s.
+    /// no row changed. Its answer is [`Ack::late`]'s.
     Stale {
         /// The request it answered, as its start returned it.
         req: ReqId,
@@ -325,7 +340,7 @@ pub enum Applied<K> {
     /// The server has gone: every row still pending is failed
     /// [`Failure::Lost`], after the row this ack settled, if any (with
     /// `None`, an answer it carried for a request no row waits for is
-    /// [`Ack::take_late`]'s). A later start is refused `Closed`.
+    /// [`Ack::late`]'s). A later start is refused `Closed`.
     Gone(Option<K>),
 }
 
@@ -359,9 +374,13 @@ impl<T, E> Ack<T, E> {
     /// The ack inbox's apply: settle the row this answers when it is still
     /// pending with this request, marking the rows, and on the server's
     /// last ack fail every pending row `Lost`. A stale ack marks nothing,
-    /// and keeps its answer for [`Self::take_late`]. Own the inbox with
-    /// `lease.own_inbox(acks, st, |s, marks, ack| { ack.apply(&mut s.rows,
-    /// marks); })`.
+    /// and keeps its answer for [`Self::late`]. Apply an ack once (the
+    /// inbox does). Own the inbox with `lease.own_inbox(acks, st, |s, marks,
+    /// ack| { if let Applied::Stale { .. } | Applied::Gone(None) =
+    /// ack.apply(&mut s.rows, marks) && let Some((req, answer)) = ack.late()
+    /// { /* learn the id it names */ } })`: a desk that ignores the result
+    /// drops late answers, an order's 201 among them.
+    #[must_use = "a stale apply may carry a late answer (`Ack::late`), such as the 201 of an order cancelled after it went out"]
     pub fn apply<K: Copy>(
         &mut self,
         rows: &mut Local<Rows<K, T, E>>,
@@ -375,14 +394,24 @@ impl<T, E> Ack<T, E> {
 
     /// The answer of a request no row waits for, once [`Self::apply`] has
     /// found it so ([`Applied::Stale`], or [`Applied::Gone`] with `None` when
-    /// the server's last ack folded into it): its request and its result,
-    /// taken. `None` otherwise, and after the first take.
+    /// the server's last ack folded into it): its request and its result.
+    /// `None` otherwise, and after [`Self::take_late`].
     ///
     /// A request cancelled after its call answered gets here: an order
     /// desk reads the id a late 201 names, learns it on the order's row
-    /// ([`Rows::learn`], by the key it started that request with), and
-    /// matches the order's stream events to it. Left untaken, the answer
-    /// drops with the next answer's fill, on the worker.
+    /// ([`Rows::learn`], by the key it started that request with, from its
+    /// own record of what [`Calls::try_start`] or [`Calls::cancel`]
+    /// returned), and matches the order's stream events to it. Read in
+    /// place, the answer drops with the next answer's fill, on the worker.
+    pub fn late(&self) -> Option<(ReqId, &Result<T, Failure<E>>)> {
+        if !self.late {
+            return None;
+        }
+        self.result.as_ref().map(|result| (self.req, result))
+    }
+
+    /// [`Self::late`], taken: for an app that keeps the answer. Its value
+    /// then drops wherever the app drops it.
     pub fn take_late(&mut self) -> Option<(ReqId, Result<T, Failure<E>>)> {
         if !std::mem::take(&mut self.late) {
             return None;
@@ -504,9 +533,9 @@ where
                 req: ReqId::NONE,
                 deadline: None,
                 done: None,
-                late: None,
             })
             .collect(),
+        owed: VecDeque::new(),
     };
     (calls, table, inbox, server)
 }
@@ -532,14 +561,16 @@ impl<K: Copy + Eq, Req, T, E> Calls<K, Req, T, E> {
     /// Nothing changed, rows included, and the body drops here, never sent:
     /// - [`Refused::Busy`] while `key`'s row is pending;
     /// - [`Refused::Full`] while no row may be taken (each pending, or kept
-    ///   for its unknown outcome or its second key: see [`Rows::forget`]);
+    ///   for its unknown outcome or its second key: see [`Row::is_kept`] and
+    ///   [`Rows::forget`]);
     /// - [`Refused::Backlog`] while the queue is full (the server has not
     ///   taken the last commands yet: try again in a later frame);
     /// - [`Refused::Closed`] once the server has closed its queue: from its
     ///   scope's soft cancel on (while the calls in flight may still
-    ///   answer), and after its end. `key`'s row keeps what it showed: an
-    ///   earlier request's `Lost` or `TimedOut` stays, so the row never
-    ///   reads "never sent" for a request that may have gone out.
+    ///   answer), and after its end, also when no row is free. `key`'s row
+    ///   keeps what it showed: an earlier request's `Lost` or `TimedOut`
+    ///   stays, so the row never reads "never sent" for a request that may
+    ///   have gone out.
     ///
     /// A queue that closed while full may refuse `Backlog` once before it
     /// refuses `Closed` (a stale read of its state): nothing was sent either
@@ -551,7 +582,13 @@ impl<K: Copy + Eq, Req, T, E> Calls<K, Req, T, E> {
         key: K,
         body: Req,
     ) -> Result<ReqId, Refused> {
-        let place = rows.edit_if(marks, |rows| (rows.place(key), false))?;
+        let place = match rows.edit_if(marks, |rows| (rows.place(key), false)) {
+            Ok(place) => place,
+            // A table full of rows its dead server failed `Lost` (kept) says
+            // the service has stopped, not "forget a row".
+            Err(Refused::Full) if self.queue.is_closed() => return Err(Refused::Closed),
+            Err(refused) => return Err(refused),
+        };
         self.stamped += 1;
         let req = ReqId::new(self.stamped);
         match self.queue.try_send(Command {
@@ -574,9 +611,11 @@ impl<K: Copy + Eq, Req, T, E> Calls<K, Req, T, E> {
     /// Drop the pending request of the row whose key or second key is
     /// `key`: the server drops its call, and the row goes back to the value
     /// it showed (`Ready`), or `Idle`. Its effect may still have happened:
-    /// an answer that comes anyway is [`Ack::take_late`]'s. Returns the
-    /// request dropped, or `None` (nothing changed) when no such row is
-    /// pending.
+    /// an answer that comes anyway is [`Ack::late`]'s. Until it comes the
+    /// row is settled, so another key's start may take it: a desk that must
+    /// learn a late order id on that row checks [`Rows::evicts`] before
+    /// starting a new key. Returns the request dropped, or `None` (nothing
+    /// changed) when no such row is pending.
     ///
     /// # Errors
     ///
@@ -631,7 +670,16 @@ pub struct Server<K, Req, T: Send, E: Send> {
     acks: Sender<Ack<T, E>, GoneFolds>,
     /// Each row's call: kept here, so the drop pushes the answers in hand.
     slots: Box<[Slot<T, E>]>,
+    /// Answers no slot holds, pushed in order before any slot's: a
+    /// cancelled request's answer that was waiting for a full inbox (stale,
+    /// for [`Ack::late`]), and the `Lost` of a start the server refused to
+    /// run. Empty, and unallocated, unless a full inbox meets a cancel or
+    /// the table's rule breaks; it grows on the worker only.
+    owed: VecDeque<Owed<T, E>>,
 }
+
+/// An answer owed outside the slots: its row, request and result.
+type Owed<T, E> = (u32, ReqId, Result<T, Failure<E>>);
 
 /// A row's call on the worker: its request, deadline and answer. The
 /// row's future is kept apart, pinned.
@@ -640,21 +688,14 @@ struct Slot<T, E> {
     req: ReqId,
     deadline: Option<Instant>,
     done: Option<Result<T, Failure<E>>>,
-    /// The answer of a request cancelled while that answer waited for a
-    /// full inbox: pushed (stale, for [`Ack::take_late`]) before the row's
-    /// next. One a row: a second such answer before the first is pushed
-    /// drops.
-    late: Option<(ReqId, Result<T, Failure<E>>)>,
 }
 
 impl<T, E> Slot<T, E> {
-    /// Free the slot for its row's next start, keeping an answer it holds
-    /// as the late one.
-    fn free(&mut self) {
-        if let Some(done) = self.done.take()
-            && self.late.is_none()
-        {
-            self.late = Some((self.req, done));
+    /// Free row `at`'s slot for its next start; an answer it still holds
+    /// (waiting for a full inbox) moves to `owed`, to be pushed stale.
+    fn free(&mut self, at: usize, owed: &mut VecDeque<Owed<T, E>>) {
+        if let Some(done) = self.done.take() {
+            owed.push_back((at as u32, self.req, done));
         }
         self.req = ReqId::NONE;
         self.deadline = None;
@@ -665,8 +706,8 @@ impl<T, E> Slot<T, E> {
 /// is not breaks the table's rule (a row starts again only once its last
 /// call answered or was cancelled): debug builds panic (the server's end
 /// then fails every pending row `Lost`), except this module's tests, which
-/// break the rule on purpose; every build then answers that start `Lost`,
-/// never `Closed`.
+/// break the rule on purpose; every build then answers that start `Lost`
+/// at once, never `Closed`.
 fn slot_free(req: ReqId, at: usize) -> bool {
     let free = req == ReqId::NONE;
     debug_assert!(free || cfg!(test), "row {at} restarted while its call runs");
@@ -683,10 +724,11 @@ fn work<Fut>(works: Pin<&mut [Option<Fut>]>, at: usize) -> Pin<&mut Option<Fut>>
 
 /// A cancel of `req` for row `at`: drop its call, unless its answer has
 /// been pushed already or another start replaced it. An answer still
-/// waiting for the inbox stays, as the slot's late answer.
+/// waiting for the inbox moves to `owed`.
 fn stop<Fut, T, E>(
     works: Pin<&mut [Option<Fut>]>,
     slots: &mut [Slot<T, E>],
+    owed: &mut VecDeque<Owed<T, E>>,
     at: usize,
     req: ReqId,
 ) {
@@ -694,7 +736,7 @@ fn stop<Fut, T, E>(
         && slot.req == req
     {
         work(works, at).set(None);
-        slot.free();
+        slot.free(at, owed);
     }
 }
 
@@ -716,11 +758,11 @@ where
     /// (the scope's hard cancel ends the rest at its grace) or after the
     /// [`Calls`] has dropped; then the server's drop fails the rows left
     /// with [`Failure::Lost`]. From `cancel` on the queue is closed: a start
-    /// not yet taken never runs and fails `Closed` at once, a cancel not
-    /// yet taken drops its call, and a later start or cancel is refused,
+    /// not yet taken never runs and is answered `Closed`, a cancel not yet
+    /// taken drops its call, and a later start or cancel is refused,
     /// changing nothing. A start that finds its row's call still running
-    /// (which the table's rule forbids) is never run: the server closes as
-    /// at `cancel`, and that start's row fails `Lost` at its end.
+    /// (which the table's rule forbids) is never run: it is answered `Lost`
+    /// at once, an error is logged, and the server closes as at `cancel`.
     pub async fn serve<F, Fut>(mut self, cancel: Cancel, opts: Serve, mut handler: F)
     where
         F: FnMut(K, Req) -> Fut + Send,
@@ -798,7 +840,13 @@ where
             };
             let at = command.row as usize;
             let Some(body) = command.body else {
-                stop(works.as_mut(), &mut self.slots, at, command.req);
+                stop(
+                    works.as_mut(),
+                    &mut self.slots,
+                    &mut self.owed,
+                    at,
+                    command.req,
+                );
                 continue;
             };
             let Some(slot) = self.slots.get_mut(at) else {
@@ -808,11 +856,17 @@ where
             // slot freed as the answer moved into an ack) or was cancelled
             // (the cancel ahead of this start in the queue). Should that
             // ever break, run neither over the other: the body drops
-            // unrun, the queue closes as at the cancel (the starts behind
-            // it fail `Closed`, unrun), and this start's row fails `Lost` at
-            // the server's end.
+            // unrun, this start is answered `Lost` at once, and the queue
+            // closes as at the cancel (the starts behind it are answered
+            // `Closed`, unrun).
             if !slot_free(slot.req, at) {
+                tracing::error!(
+                    target: "kui_tokio",
+                    "keyed calls: row {at} restarted while its call runs; the server closes"
+                );
                 drop(body);
+                self.owed
+                    .push_back((command.row, command.req, Err(Failure::Lost)));
                 self.commands.close();
                 self.drain(works);
                 return false;
@@ -829,18 +883,27 @@ where
     /// After the soft cancel: apply the cancels the closed queue still
     /// holds, and answer its starts `Closed` unrun (their bodies drop
     /// here); the flush pushes those answers. A start whose row's slot is
-    /// not free gets no answer here: its row fails `Lost` at the server's
-    /// end, never `Closed` through another call's slot.
+    /// not free is answered `Lost` (owed), never `Closed` through another
+    /// call's slot.
     fn drain<Fut>(&mut self, mut works: Pin<&mut [Option<Fut>]>) {
         while let Some(command) = self.commands.try_recv() {
             let at = command.row as usize;
             if command.body.is_none() {
-                stop(works.as_mut(), &mut self.slots, at, command.req);
-            } else if let Some(slot) = self.slots.get_mut(at)
-                && slot_free(slot.req, at)
-            {
-                slot.req = command.req;
-                slot.done = Some(Err(Failure::Closed));
+                stop(
+                    works.as_mut(),
+                    &mut self.slots,
+                    &mut self.owed,
+                    at,
+                    command.req,
+                );
+            } else if let Some(slot) = self.slots.get_mut(at) {
+                if slot_free(slot.req, at) {
+                    slot.req = command.req;
+                    slot.done = Some(Err(Failure::Closed));
+                } else {
+                    self.owed
+                        .push_back((command.row, command.req, Err(Failure::Lost)));
+                }
             }
         }
     }
@@ -867,34 +930,38 @@ where
 }
 
 impl<K, Req, T: Send, E: Send> Server<K, Req, T, E> {
-    /// Push one row's answer, its late one first, and free its slot; `None`
-    /// when no answer is waiting. A refusal keeps the ack as the sender's
-    /// spare, for its retry.
+    /// Push one answer, the oldest owed one first, else a row's (freeing its
+    /// slot); `None` when no answer is waiting. A refusal keeps the ack as
+    /// the sender's spare, for its retry.
     fn push(&mut self) -> Option<Result<(), TryPushError<()>>> {
-        let at = self
-            .slots
-            .iter()
-            .position(|slot| slot.late.is_some() || slot.done.is_some())?;
+        if let Some((row, req, result)) = self.owed.pop_front() {
+            return Some(self.send(row, req, result));
+        }
+        let at = self.slots.iter().position(|slot| slot.done.is_some())?;
         self.push_at(at)
     }
 
-    /// Push row `at`'s late answer, else its answer (freeing its slot).
+    /// Push row `at`'s answer, freeing its slot.
     fn push_at(&mut self, at: usize) -> Option<Result<(), TryPushError<()>>> {
         let slot = &mut self.slots[at];
-        let (req, result) = match slot.late.take() {
-            Some((req, result)) => (req, result),
-            None => {
-                let result = slot.done.take()?;
-                (std::mem::replace(&mut slot.req, ReqId::NONE), result)
-            }
-        };
-        Some(self.acks.try_send_with(|ack| {
-            ack.row = at as u32;
+        let result = slot.done.take()?;
+        let req = std::mem::replace(&mut slot.req, ReqId::NONE);
+        Some(self.send(at as u32, req, result))
+    }
+
+    fn send(
+        &mut self,
+        row: u32,
+        req: ReqId,
+        result: Result<T, Failure<E>>,
+    ) -> Result<(), TryPushError<()>> {
+        self.acks.try_send_with(|ack| {
+            ack.row = row;
             ack.req = req;
             ack.result = Some(result);
             ack.gone = false;
             ack.late = false;
-        }))
+        })
     }
 }
 
@@ -932,8 +999,9 @@ fn expire<Fut, T, E>(
 
 impl<K, Req, T: Send, E: Send> Drop for Server<K, Req, T, E> {
     /// Close the queue (a later start is refused `Closed`), push the
-    /// answers in hand (an answer a full inbox refused first, then each
-    /// row's, until the inbox refuses one), take the commands never taken
+    /// answers in hand (an answer a full inbox refused first, then the owed
+    /// ones, then each row's, until the inbox refuses one; those left
+    /// drop), take the commands never taken
     /// (a cancel frees its row's slot; a start's body drops here, unrun, and
     /// while the inbox takes answers it is answered `Closed` through its
     /// row's free slot), then send the last ack, which fails every pending
@@ -956,11 +1024,13 @@ impl<K, Req, T: Send, E: Send> Drop for Server<K, Req, T, E> {
             if command.body.is_none() {
                 // The call's future has dropped, or drops with the serve.
                 if slot.req == command.req {
-                    slot.free();
+                    slot.free(at, &mut self.owed);
                 }
                 continue;
             }
-            if taking && slot.req == ReqId::NONE && slot.late.is_none() {
+            // While taking, nothing older is owed or held: the pushes above
+            // emptied both, so this `Closed` is the row's next answer.
+            if taking && slot.req == ReqId::NONE {
                 slot.req = command.req;
                 slot.done = Some(Err(Failure::Closed));
                 taking = self.push_at(at) == Some(Ok(()));
@@ -981,10 +1051,11 @@ impl<K, Req, T: Send, E: Send> fmt::Debug for Server<K, Req, T, E> {
     }
 }
 
-/// F-603 (3): the table's rule broken on purpose. A start that finds its
-/// row's slot still holding a call is never answered `Closed` through that
-/// slot, by the closing drain, a take or the server's drop; a slot its
-/// queued cancel frees answers the start behind it `Closed` exactly.
+/// The table's rule broken on purpose (F-603). A start that finds its row's
+/// slot still holding a call is never answered `Closed` through that slot,
+/// by the closing drain, a take or the server's drop: the drain and the take
+/// answer it `Lost` at once; a slot its queued cancel frees answers the
+/// start behind it `Closed` exactly.
 #[cfg(test)]
 mod tests {
     use std::task::{Context, Waker};
@@ -1033,6 +1104,15 @@ mod tests {
         assert!(sent.is_ok(), "room in the queue");
     }
 
+    /// The answers owed: (row, request, result).
+    fn owed(server: &Server<u32, u32, u32, ()>) -> Vec<(u32, u64, Result<u32, Failure<()>>)> {
+        server
+            .owed
+            .iter()
+            .map(|(row, req, result)| (*row, req.get(), result.clone()))
+            .collect()
+    }
+
     fn seen(acks: &mut Inbox<Ack<u32, ()>>) -> Vec<Seen> {
         let mut seen = Vec::new();
         acks.drain(Budget::UNLIMITED, |ack| {
@@ -1055,6 +1135,11 @@ mod tests {
             "row 0's call untouched, its start unanswered"
         );
         assert!(parts.works[0].is_some(), "row 0's call still runs");
+        assert_eq!(
+            owed(&parts.server),
+            [(0, 2, Err(Failure::Lost))],
+            "row 0's start answered Lost at once"
+        );
         let free = &parts.server.slots[1];
         assert_eq!(
             (free.req, free.done.clone()),
@@ -1085,6 +1170,11 @@ mod tests {
         assert!(parts.server.commands.is_closed());
         assert_eq!(parts.server.slots[0].req, ReqId::new(1));
         assert!(parts.works[0].is_some(), "row 0's call still runs");
+        assert_eq!(
+            owed(&parts.server),
+            [(0, 2, Err(Failure::Lost))],
+            "the start it refused answered Lost at once"
+        );
         assert_eq!(
             parts.server.slots[1].done.clone(),
             Some(Err(Failure::Closed)),
