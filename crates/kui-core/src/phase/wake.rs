@@ -32,10 +32,6 @@ pub(crate) const NONE: i64 = crate::time::NO_WAKE;
 /// A node with no wake entry ([`Wakes::slot`]).
 pub(crate) const NO_SLOT: u32 = u32::MAX;
 
-/// Entries reserved at a window's creation: its first `WAKES` mounts
-/// allocate nothing (a mount past them grows the lists).
-const RESERVED: usize = 256;
-
 /// The wake table's counts so far (tests and the timing tool read them).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct WakeStats {
@@ -86,13 +82,16 @@ pub(crate) struct Wakes {
 }
 
 impl Wakes {
-    /// An empty table for a window of `nodes` nodes.
+    /// An empty table for a window of `nodes` nodes, an entry reserved
+    /// for each, as the per-node lists are: no `WAKES` mount within the
+    /// window's nodes allocates (17 bytes a node; 68 KiB at the default
+    /// 4,096).
     pub(crate) fn new(nodes: usize) -> Self {
         Self {
             slot_of: Vec::with_capacity(nodes),
-            nodes: Vec::with_capacity(RESERVED),
-            at: Vec::with_capacity(RESERVED),
-            culled: Vec::with_capacity(RESERVED),
+            nodes: Vec::with_capacity(nodes),
+            at: Vec::with_capacity(nodes),
+            culled: Vec::with_capacity(nodes),
             earliest: NONE,
             stale: false,
             pending: 0,
@@ -293,13 +292,14 @@ impl Wakes {
         marked
     }
 
-    /// The pending entries in view whose wake was due at the last sampled
-    /// frame's sample, `sample`: the nodes that ask for every frame. A wake
-    /// asked a little after each sample (under a refresh) also takes every
-    /// frame but is not named.
-    pub(crate) fn due_nodes(&self, sample: i64) -> Vec<NodeId> {
+    /// The pending entries in view whose wake is due within `within`
+    /// nanoseconds of the last sampled frame's sample, `sample` (a refresh
+    /// period): the nodes that ask for every frame, one that asks a little
+    /// after each sample included (its wake rounds up to the next present).
+    pub(crate) fn due_nodes(&self, sample: i64, within: i64) -> Vec<NodeId> {
+        let by = sample.saturating_add(within);
         (self.at.iter().zip(&self.culled).zip(&self.nodes))
-            .filter(|&((&at, &culled), _)| at != NONE && !culled && at <= sample)
+            .filter(|&((&at, &culled), _)| at != NONE && !culled && at <= by)
             .map(|(_, &node)| node)
             .collect()
     }
@@ -354,6 +354,20 @@ mod tests {
         assert_eq!(marked, [node(1), node(2)]);
         assert_eq!(wakes.earliest, 20);
         assert_eq!(wakes.at, [0, 10, 20], "fire restates, never clears");
+    }
+
+    /// Every node of the window may hold an entry without a grow: the
+    /// lists are reserved for the window's nodes, past 256 too.
+    #[test]
+    fn a_window_reserves_an_entry_for_each_node() {
+        let mut wakes = Wakes::new(300);
+        let caps = |w: &Wakes| (w.nodes.capacity(), w.at.capacity(), w.culled.capacity());
+        let reserved = caps(&wakes);
+        assert!(reserved.0 >= 300 && reserved.1 >= 300 && reserved.2 >= 300);
+        for k in 1..=300 {
+            wakes.add(node(k));
+        }
+        assert_eq!(caps(&wakes), reserved, "no list grew");
     }
 
     #[test]

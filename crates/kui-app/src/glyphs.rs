@@ -14,8 +14,8 @@
 //! - **Prewarm**: the engine's prewarm keys at the window's first scale go
 //!   to the worker's low queue as the window opens, before its UI thread
 //!   starts ([`prewarm`]).
-//! - **The window** ([`wire`]): the renderer's glyph waker, a Paint wake,
-//!   whose frame lands the rasters that came after their frame stopped
+//! - **The window** ([`wire`]): the renderer's glyph waker, a
+//!   `WakeReason::PAINT` signal to the UI thread, whose frame lands the rasters that came after their frame stopped
 //!   waiting (the landing branch of `CoreWindow`'s frame). The renderer
 //!   draws at the window's scale ([`Drawing::new`], `CoreWindow::resize`).
 
@@ -165,8 +165,8 @@ pub(crate) fn prewarm(shared: &DeviceShared, phases: &mut Phases, scale: f32) ->
     )
 }
 
-/// Wake the window's UI thread with a Paint wake when rasters land after
-/// their frame stopped waiting.
+/// Wake the window's UI thread with `WakeReason::PAINT` when rasters land
+/// after their frame stopped waiting.
 pub(crate) fn wire(drawing: &mut Drawing, wake: &Arc<WakeSlot>) {
     let wake = Arc::clone(wake);
     drawing

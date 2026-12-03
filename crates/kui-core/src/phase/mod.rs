@@ -2261,14 +2261,16 @@ impl Phases {
         }
     }
 
-    /// The nodes in view whose Paint wake was due at the last sampled
-    /// frame: those that ask for every frame (an idle window's gate names
-    /// them when it fails).
+    /// The nodes in view whose Paint wake is due within `period` (the
+    /// display's refresh period) of the last sampled frame: those that ask
+    /// for every frame, one asking a little after each sample included (an
+    /// idle window's gate names them when it fails).
     #[must_use]
-    pub fn every_frame_wakers(&self) -> Vec<NodeId> {
+    pub fn every_frame_wakers(&self, period: Duration) -> Vec<NodeId> {
         // An unsampled frame keeps the last sampled frame's sample.
         let time = &self.tree.paint.scratch.time;
-        self.tree.wakes.due_nodes(time.ns(time.sample))
+        let within = i64::try_from(period.as_nanos()).unwrap_or(i64::MAX);
+        self.tree.wakes.due_nodes(time.ns(time.sample), within)
     }
 
     /// [`Self::recheck_paint`] with Paint's sample time at `sample`: a node
@@ -2724,11 +2726,17 @@ impl Phases {
         viewport: Size,
         node: NodeId,
     ) -> bool {
-        if !table.contains(node) || entries[node.index() as usize].committed.is_none() {
+        if !table.contains(node) {
             return false;
         }
-        let self_rect = rects[node.index() as usize];
+        let index = node.index() as usize;
+        let self_rect = rects[index];
         let zero_area = self_rect[2] <= 0.0 || self_rect[3] <= 0.0;
+        // An unmeasured node's size is 0: a sized one (a scroll's pending
+        // wakes, each view test) pays one branch on a flag it computed.
+        if zero_area && entries[index].committed.is_none() {
+            return false;
+        }
         let mut x0 = 0.0_f32;
         let mut y0 = 0.0_f32;
         let mut x1 = self_rect[2];

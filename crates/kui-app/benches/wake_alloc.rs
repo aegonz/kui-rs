@@ -5,12 +5,19 @@
 //!   Paint wakes and one wake pending an hour out. The loop calls it each
 //!   time the window's thread wakes, so a wake costs the idle window this
 //!   much each time: the wake's part is one load (the earliest is kept
-//!   exact); a linear scan of the entries here is the row's planted
-//!   control, recorded against its A/A band.
+//!   exact). A linear scan of the entries planted in `Wakes::earliest`
+//!   (MT-7a's p1) read +305 % against an A/A pair within ±0.69 %, by hand
+//!   (the KUI orchestrator's `claude-review/mt7a-ultra/evidence/`,
+//!   2026-12-03); the timing tool does not run this row.
 //!
 //! The row prints one `[alloc-totals]` record over a fixed sample of calls
-//! after a warm-up, so its counts are exact. Criterion then times one
-//! call. Wall time is advisory (ADR-001).
+//! after a warm-up, so its counts are exact: perfcheck gates its
+//! allocations only. Criterion then times one call; wall time is advisory
+//! (ADR-001). Before the warm-up one call must park until the wake
+//! (`WaitUntil`), checked in every profile: an early return would time a
+//! cheaper path. The row builds kui-core with `mutants` (this crate's
+//! dev-dependency turns it on for the oracle's tests); no mutant hook is
+//! on `next_wake`'s path.
 
 use std::hint::black_box;
 use std::time::{Duration, Instant};
@@ -90,9 +97,7 @@ fn window() -> Harness {
 
 /// One `next_wake` of the idle window: it parks until its wake.
 fn next_wake(harness: &mut Harness, now: Instant) -> ControlFlow {
-    let flow = UiCore::<()>::next_wake(harness.core_mut(), now);
-    debug_assert!(matches!(flow, ControlFlow::WaitUntil(_)), "{flow:?}");
-    flow
+    UiCore::<()>::next_wake(harness.core_mut(), now)
 }
 
 fn wake_alloc(c: &mut Criterion) {
@@ -105,6 +110,11 @@ fn wake_alloc(c: &mut Criterion) {
             empty => {
                 let mut harness = window();
                 let now = harness.now();
+                let flow = next_wake(&mut harness, now);
+                assert!(
+                    matches!(flow, ControlFlow::WaitUntil(_)),
+                    "the idle window parks until its wake: {flow:?}"
+                );
                 for _ in 0..WARMUP {
                     black_box(next_wake(&mut harness, now));
                 }

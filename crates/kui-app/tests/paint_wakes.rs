@@ -42,6 +42,8 @@ enum Ask {
     Once(FrameInstant),
     /// `by` after the sample of the next Paint, then as [`Ask::Once`].
     After(Duration),
+    /// `by` after each Paint's sample, every Paint.
+    Every(Duration),
 }
 
 /// A node that asks `ask` and draws its sample time (each frame's records
@@ -75,6 +77,7 @@ impl Body for Waker {
             }
             Ask::Once(at) if at > sample => cx.repaint_at(at),
             Ask::Once(_) => self.ask = Ask::Nothing,
+            Ask::Every(by) => cx.repaint_at(sample + by),
         }
         #[allow(clippy::cast_precision_loss)]
         let width = 1.0 + ((sample - first).as_micros() % 100_000) as f32 / 1_000.0;
@@ -239,8 +242,12 @@ fn a_wake_beside_every_frame_paints_first_at_or_after_it() {
 }
 
 /// The display drops from 120 to 75 Hz while the window is parked on a
-/// wake a second out: the wake fires once, on the first frame at or after
-/// it.
+/// wake a second out (the headless display's ticks, vsyncs and readings
+/// move to the 75 Hz grid from the vsync of the change): the wake fires
+/// once, in one build, on the first frame sampling at or after it, under
+/// one 75 Hz refresh late. That frame samples the pacer's estimate: the
+/// change resets its grid (`Pacer::follow`), and a reading teaches it the
+/// new phase, after which an every-frame waker samples on the 75 Hz grid.
 #[test]
 fn a_wake_across_a_refresh_change_fires_once_at_or_after_it() {
     let (mut harness, nodes) = wakers(Env::PANEL, &[Ask::Nothing]);
@@ -249,16 +256,35 @@ fn a_wake_across_a_refresh_change_fires_once_at_or_after_it() {
     harness.step();
     let at = sampled(&harness) + S;
     harness.steps(12);
-    harness.send(WindowEvent::FrameIntervalChanged { interval: HZ_75 });
+    let grid = FrameInstant::from_input(harness.now());
+    harness.change_period(HZ_75);
+    assert_eq!(harness.period(), HZ_75);
     let before = paints(&harness, node);
-    let run = harness.steps(140);
+    let run = harness.steps(90);
     assert_eq!(paints(&harness, node), before + 1, "fired once: {run:?}");
+    assert_eq!(run.builds, 1, "the wake's frame alone: {run:?}");
     let fired = *samples(&harness, node).last().expect("a Paint");
     assert!(fired >= at, "at or after its wake");
-    assert!(fired - at < HZ_75, "the first 75 Hz frame after it");
     assert!(
-        run.builds <= 2,
-        "the wake's frame, and a clean one at most: {run:?}"
+        fired - at < HZ_75,
+        "the first frame at or after it: {:?} late",
+        fired - at
+    );
+    // The display runs at 75 Hz: once the pacer has read a present, an
+    // every-frame waker samples every 75 Hz refresh, on its grid.
+    set_ask(&mut harness, node, Ask::NextFrame, true);
+    harness.steps(PACER_SETTLES);
+    let from = paints(&harness, node);
+    let run = harness.steps(8);
+    let after = &samples(&harness, node)[from..];
+    assert_eq!((run.builds, after.len()), (8, 8), "every refresh: {run:?}");
+    for pair in after.windows(2) {
+        assert_eq!(pair[1] - pair[0], HZ_75, "75 Hz apart: {after:?}");
+    }
+    assert_eq!(
+        (after[0] - grid).as_nanos() % HZ_75.as_nanos(),
+        0,
+        "on the 75 Hz grid of the change"
     );
 }
 
@@ -361,7 +387,10 @@ fn every_frame(env: Env, refreshes: u32, setup: Change, mid: Change) -> Step {
         climbs,
         "no view test after the first: {run:?}"
     );
-    assert_eq!(harness.core().phases().every_frame_wakers(), [node]);
+    assert_eq!(
+        harness.core().phases().every_frame_wakers(harness.period()),
+        [node]
+    );
     // Its Paint asks nothing: the window goes idle.
     set_ask(&mut harness, node, Ask::Nothing, true);
     harness.assert_idle(16);
@@ -724,14 +753,29 @@ fn a_wake_merges_with_an_animation_deadline() {
     }
 }
 
-/// The idle floor names a node that asks for every frame.
+/// The idle floor names a node that asks for every frame, and one that
+/// asks a little after each sample: its wake rounds up to the next
+/// present, so it takes every refresh too.
 #[test]
 fn the_idle_floor_names_every_frame_wakers() {
-    let (mut harness, nodes) = wakers(Env::PANEL, &[Ask::Nothing]);
-    let node = nodes[0];
+    let (mut harness, nodes) = wakers(Env::PANEL, &[Ask::Nothing, Ask::Nothing]);
+    let (node, near) = (nodes[0], nodes[1]);
     set_ask(&mut harness, node, Ask::NextFrame, true);
+    set_ask(&mut harness, near, Ask::Every(MS), true);
     harness.steps(2);
-    assert_eq!(harness.core().phases().every_frame_wakers(), [node]);
+    let before = paints(&harness, near);
+    harness.steps(8);
+    assert!(
+        paints(&harness, near) >= before + 6,
+        "near: about every refresh"
+    );
+    let phases = harness.core().phases();
+    assert_eq!(phases.every_frame_wakers(harness.period()), [node, near]);
+    assert_eq!(
+        phases.every_frame_wakers(Duration::ZERO),
+        [node],
+        "the sample alone misses the near one"
+    );
     let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         harness.assert_idle(4);
     }))
@@ -740,4 +784,5 @@ fn the_idle_floor_names_every_frame_wakers() {
         .downcast_ref::<String>()
         .expect("a formatted message");
     assert!(message.contains(&format!("{node:?}")), "{message}");
+    assert!(message.contains(&format!("{near:?}")), "{message}");
 }
