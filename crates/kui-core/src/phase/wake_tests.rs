@@ -34,11 +34,13 @@ enum Ask {
 }
 
 /// A node that draws the whole seconds of its sample time and asks
-/// `ask`, counting its Paints.
+/// `ask`, counting its Paints. With `props_paint`, its next Props asks
+/// for a Paint after Props.
 struct Waker {
     start: Instant,
     ask: Ask,
     paints: u32,
+    props_paint: bool,
 }
 
 impl Waker {
@@ -47,11 +49,18 @@ impl Waker {
             start,
             ask,
             paints: 0,
+            props_paint: false,
         }
     }
 }
 
 impl Body for Waker {
+    fn props(&mut self, _rd: &Rd<'_, lane::Props>, cx: &mut PropsCx<'_>) {
+        if std::mem::take(&mut self.props_paint) {
+            cx.request_paint();
+        }
+    }
+
     fn paint(&mut self, _rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
         self.paints += 1;
         let start = FrameInstant::from_input(self.start);
@@ -104,15 +113,20 @@ impl Body for Port {
     }
 }
 
-/// A `WAKES` segment root.
-fn waking() -> MountSpec {
+/// A `WAKES` segment root, or, without `root`, a segment drawn in its
+/// parent's (its Paint climbs its base, then keeps it).
+fn waking_as(root: bool) -> MountSpec {
     MountSpec {
         flags: NodeFlags::WAKES,
         ..MountSpec::new(NodeKind::new(1)).segment(SegmentSpec {
             overlay: false,
-            root: true,
+            root,
         })
     }
+}
+
+fn waking() -> MountSpec {
+    waking_as(true)
 }
 
 /// A window of phases on a test clock started at `start`.
@@ -134,10 +148,14 @@ impl W {
     }
 
     fn mount_under(&mut self, parent: Option<NodeId>, ask: Ask) -> NodeId {
+        self.mount_spec(parent, waking(), ask)
+    }
+
+    fn mount_spec(&mut self, parent: Option<NodeId>, spec: MountSpec, ask: Ask) -> NodeId {
         let mut lease = self.phases.lease();
         let parent = parent.unwrap_or_else(|| lease.root());
         lease
-            .mount(Some(parent), At::End, waking(), Waker::new(self.start, ask))
+            .mount(Some(parent), At::End, spec, Waker::new(self.start, ask))
             .expect("the waker mounts")
     }
 
@@ -180,6 +198,22 @@ impl W {
 
     fn paints(&self, node: NodeId) -> u32 {
         self.phases.body::<Waker>(node).expect("a waker").paints
+    }
+
+    /// `node`'s stored wake, after the start.
+    fn wake(&self, node: NodeId) -> Option<Duration> {
+        let wakes = &self.phases.tree.wakes;
+        let at = wakes.at[wakes.slot(node) as usize];
+        (at != wake::NONE).then(|| {
+            (self.phases.tree.paint.scratch.time.at(at)).saturating_duration_since(self.start)
+        })
+    }
+
+    /// Run `node`'s Props, which asks for its Paint after Props.
+    fn props(&mut self, node: NodeId) {
+        let mut lease = self.phases.lease();
+        lease.body_mut::<Waker>(node).expect("a waker").props_paint = true;
+        lease.dirty(node, LaneBits::from_bits(1 << PROPS));
     }
 
     fn set_ask(&mut self, node: NodeId, ask: Ask, repaint: bool) {
@@ -365,6 +399,39 @@ fn stores_run_on_the_kept_path_once_a_paint() {
     assert_eq!(w.phases.every_frame_wakers(), [node]);
 }
 
+/// A `WAKES` node that is not a segment root paints climbed at its mount,
+/// kept after, and climbed again after a move: each Paint stores its ask,
+/// and none is left for the next `WAKES` node's store.
+#[test]
+fn a_non_root_wake_stores_on_the_climbed_and_kept_paths() {
+    let mut w = W::new();
+    let port = w.port(20.0);
+    let node = w.mount_spec(
+        Some(port),
+        waking_as(false),
+        Ask::At(Duration::from_secs(1)),
+    );
+    let other = w.mount(Ask::At(Duration::from_secs(5)));
+    w.frame(Duration::ZERO);
+    let wakes = |w: &W| (w.wake(node), w.wake(other));
+    let (one, five) = (Duration::from_secs(1), Duration::from_secs(5));
+    assert_eq!(wakes(&w), (Some(one), Some(five)), "climbed at its mount");
+    let kept = w.phases.paint_stats().kept;
+    w.set_ask(node, Ask::At(2 * one), true);
+    w.set_ask(other, Ask::At(five), true);
+    w.frame(MS);
+    assert_eq!(w.phases.paint_stats().kept - kept, 2, "both kept");
+    assert_eq!(wakes(&w), (Some(2 * one), Some(five)));
+    let kept = w.phases.paint_stats().kept;
+    w.place_child(port, 30.0);
+    w.set_ask(node, Ask::At(3 * one), true);
+    w.set_ask(other, Ask::At(five), true);
+    w.frame(2 * MS);
+    assert_eq!(w.phases.paint_stats().kept - kept, 1, "moved: it climbs");
+    assert_eq!(wakes(&w), (Some(3 * one), Some(five)));
+    assert_eq!(w.phases.tree.paint.scratch.ask, wake::NONE);
+}
+
 /// A recheck's ask changes nothing; `recheck_paint_at` gives Paint its
 /// sample. A seconds clock is not reported before its wake; one that asks
 /// too late is.
@@ -493,6 +560,52 @@ fn an_ask_from_a_node_without_wakes_stops_a_debug_build() {
             .expect("mounts");
     }
     w.frame(Duration::ZERO);
+}
+
+/// A Paint after Props that raises the earliest wake leaves it exact by
+/// the frame's end (a debug build checks every frame).
+#[test]
+fn a_paint_after_props_leaves_the_earliest_exact() {
+    let mut w = W::new();
+    let node = w.mount(Ask::At(Duration::from_secs(1)));
+    w.mount(Ask::At(Duration::from_secs(2)));
+    w.frame(Duration::ZERO);
+    let paints = w.paints(node);
+    w.set_ask(node, Ask::At(Duration::from_secs(3)), false);
+    w.props(node);
+    w.frame(MS);
+    assert_eq!(w.paints(node), paints + 1, "painted after its Props");
+    assert!(!w.phases.tree.wakes.stale, "settled in the frame");
+    assert_eq!(w.next(), Some(Duration::from_secs(2)));
+}
+
+/// An unsampled frame fires no wake, due or not, and its Props scroll
+/// takes back no due wake: its time is the last sampled frame's, and
+/// only a sampled frame fires.
+#[test]
+fn an_unsampled_frame_fires_no_due_wake() {
+    let mut w = W::new();
+    let port = w.port(20.0);
+    let node = w.mount(Ask::At(5 * MS));
+    let hidden = w.mount_under(Some(port), Ask::At(5 * MS));
+    w.frame(Duration::ZERO);
+    w.scroll(port, 200.0);
+    w.frame(MS);
+    // At 10 ms the node's wake fires and its Paint restates it (due every
+    // frame); the hidden one's waits.
+    w.frame(10 * MS);
+    assert_eq!((w.paints(node), w.paints(hidden)), (2, 1), "hidden: culled");
+    let (paints, fired) = (w.paints(node), w.phases.wake_stats().fired);
+    // Unsampled: neither the due wake nor the one scrolled back fires.
+    w.scroll(port, 0.0);
+    for _ in 0..2 {
+        w.delta.reset();
+        w.phases.frame(false, &mut w.delta);
+    }
+    assert_eq!((w.paints(node), w.paints(hidden)), (paints, 1));
+    assert_eq!(w.phases.wake_stats().fired, fired);
+    w.frame(20 * MS);
+    assert_eq!((w.paints(node), w.paints(hidden)), (paints + 1, 2));
 }
 
 /// An unsampled frame's time stands still (at the window's base before

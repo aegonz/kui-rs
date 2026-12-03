@@ -275,7 +275,10 @@ fn eased(env: Env) -> Harness {
         let root = cx.root();
         let spec = MountSpec {
             rows: 1,
-            ..waking()
+            ..MountSpec::new(NodeKind::new(1)).segment(SegmentSpec {
+                overlay: false,
+                root: true,
+            })
         };
         node = Some(cx.mount(Some(root), At::End, spec, Eased).expect("mounts"));
         Root
