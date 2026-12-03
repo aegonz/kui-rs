@@ -46,10 +46,10 @@
 //!   `kui-records` and `kui-text` only `kui-types`. `kui-time` (the clock's
 //!   zones and formats, MT-8) is std and Jiff: no KUI crate. Neither the
 //!   core nor the host reaches it or any crate of Jiff's family
-//!   ([`is_clock`]); the widgets
-//!   may (the clock widget's edge), and so may every crate above them once
-//!   the widgets do. No other crate, in the workspace or not, names a crate
-//!   of Jiff's but kui-time and Jiff's own ([`jiff_namers`]). A planted
+//!   ([`is_clock`]); the widgets may (the clock widget's edge), and so may
+//!   every crate above them once the widgets do. No other crate, in the
+//!   workspace or not, names a crate of Jiff's but kui-time and Jiff's own
+//!   ([`jiff_namers`]). A planted
 //!   widgets-to-clock edge proves that row live. The ban names crates, so
 //!   each leaf's direct dependencies are also held to an exact list
 //!   ([`LEAF_DIRECT`]): a new one fails until it is reviewed against this
@@ -72,8 +72,9 @@
 //!   tests read, has no normal dependency: whatever measures may depend on
 //!   it.
 //! - **The async edge** (k-design §6, R8, R10; ADR-049 lane K): `kui-tokio`
-//!   is the one crate that reaches tokio. The core, the host, the app, the
-//!   widgets, the leaves and the renderer reach no `kui-tokio`, `tokio`,
+//!   is the one crate that reaches tokio. The core, the host, the frame
+//!   clock, the app, the widgets, the dashboard, the looks, the leaves and
+//!   the renderer reach no `kui-tokio`, `tokio`,
 //!   `tokio-util` or `mio` ([`RUNTIME_CRATES`]), and those that reach no
 //!   `futures-*` crate today keep it so ([`NO_FUTURES`]). `kui-tokio`
 //!   reaches no GPU, window, host, app or widget crate, among KUI crates
@@ -681,8 +682,10 @@ fn the_host_reaches_no_core_crate() {
 /// of Jiff's own crates fails them too. Above the widgets the clock's crate
 /// is allowed only through them: the same edge planted on the dashboard or
 /// a look fails its line on a graph where the widgets do not reach the
-/// clock, and these arms run on today's graph and on one with MT-18's real
-/// widgets-to-clock edge planted, which [`without_edge`] takes out first. A
+/// clock: these arms run on the real graph and on one with a
+/// widgets-to-clock edge planted (MT-18's), each with that edge taken out
+/// by [`without_edge`] first, so they hold whether or not the real graph
+/// has it. A
 /// crate other than kui-time and Jiff's own that names one of Jiff's,
 /// a workspace member or not, fails [`jiff_namers`]. The controls: the
 /// plant's closure holds both crates, the bare graph's widgets reach no
@@ -691,8 +694,10 @@ fn the_host_reaches_no_core_crate() {
 #[test]
 fn a_planted_clock_edge_passes_the_widgets_line_and_fails_the_core_and_host() {
     let graph = graph();
-    // Jiff and the family crates kui-time reaches through it, every feature on
-    // (jiff-static: its macros, a proc-macro edge).
+    // Jiff and the family crates kui-time reaches through it. jiff-static is
+    // here because Jiff 0.2.46 pins it under a never-true
+    // `[target."cfg(any())".dependencies]` table, which this every-platform
+    // graph follows; a Jiff bump in Cargo.lock may change the list.
     let clock = ["jiff", "jiff-core", "jiff-static", "jiff-tzdb", "kui-time"];
 
     let widgets = with_edge(graph, "kui-widgets", "kui-time");
@@ -759,12 +764,14 @@ fn a_planted_clock_edge_passes_the_widgets_line_and_fails_the_core_and_host() {
 fn only_kui_time_names_jiff() {
     let graph = graph();
     assert!(direct(graph, "kui-time").contains("jiff"), "control");
+    // Before the control below, whose lookup refuses two versions of jiff:
+    // this names whoever brought a second one.
+    assert_eq!(jiff_namers(graph), Vec::<String>::new());
     let jiff = &graph.edges[&package_id(graph, "jiff")];
     assert!(
         jiff.iter().any(|dep| is_jiff(&graph.names[dep])),
         "control: jiff names one of its own family"
     );
-    assert_eq!(jiff_namers(graph), Vec::<String>::new());
 }
 
 /// The control: the facade reaches the host and the renderer through
@@ -872,13 +879,11 @@ fn the_facade_depends_on_exactly_the_crates_it_joins() {
         no_clock.contains("kui-app") && no_clock.contains("winit"),
         "control: the whole tree reaches kui-app and winit: {no_clock:?}"
     );
-    let clock: Vec<&String> = (no_clock.iter())
-        .filter(|&n| n == "kui-time" || n == "jiff")
-        .collect();
+    let clock: Vec<&String> = (no_clock.iter()).filter(|n| is_clock(n)).collect();
     assert!(
         clock.is_empty(),
-        "kui --no-default-features reaches the clock's crates {clock:?}: kui-app's kui-time \
-         edge must stay optional, behind its `clock`"
+        "kui --no-default-features reaches the clock's crates {clock:?}: every edge to \
+         kui-time must stay optional, behind the facade's `clock` (kui-app's is)"
     );
     assert!(
         tree(true, &[]).contains("jiff"),
