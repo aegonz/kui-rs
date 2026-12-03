@@ -2127,6 +2127,37 @@ impl PaintCx<'_> {
         self.text_str_with_width(at, text, style, max_px, align, paint);
     }
 
+    /// [`Self::text_str`] with no width bound, as [`Self::numeric`] draws:
+    /// never ellipsized, whatever the parent's width, so a text wider than
+    /// its box draws past it whole. For a text whose room the layout already
+    /// holds (the value in a `Label::fixed_chars` slot), where an ellipsizing
+    /// style must never cut a figure; an eligible single-line numeric style
+    /// places it from the [`NumericFace`](kui_text::NumericFace) table with
+    /// zero shapes, however narrow the box.
+    ///
+    /// # Panics
+    ///
+    /// In a debug build when `at` is non-finite, the window has no text engine,
+    /// or `style` is unknown.
+    pub fn text_str_unbounded(
+        &mut self,
+        at: [f32; 2],
+        text: &str,
+        style: StyleId,
+        align: Align2,
+        paint: Paint,
+    ) {
+        if !self.measured() || text.is_empty() {
+            return;
+        }
+        debug_assert!(
+            at[0].is_finite() && at[1].is_finite(),
+            "{:?} drew text at {at:?}: coordinates must be finite",
+            self.node
+        );
+        self.text_str_with_width(at, text, style, None, align, paint);
+    }
+
     /// Draw `v` formatted in `style`, anchored at `at` (local points) by
     /// `align` and tinted with `paint`.
     ///

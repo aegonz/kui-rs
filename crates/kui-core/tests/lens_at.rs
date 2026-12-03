@@ -4,11 +4,18 @@
 //!
 //! `macro_lenses_equal_themselves_across_two_modules` also runs in optimised
 //! builds: the bench profile's (`cargo test --profile bench -p kui-core
-//! --test lens_at`: opt-level 3, 16 codegen units, thin LTO) and the release
-//! profile's (`--release`). An optimised build copies a small `fn` into each
-//! codegen unit that takes its address, which is what the lens `fn`s'
+//! --test lens_at`: opt-level 3, 16 codegen units, thin LTO), which the merge
+//! floor runs as its `lens-at-bench` step, and the release profile's
+//! (`--release`). An optimised build copies a small `fn` into each codegen
+//! unit that takes its address, which is what the lens `fn`s'
 //! `#[inline(never)]` stops; the bench profile is the one that splits the
-//! two modules into two units, and fails without it.
+//! two modules into two units, and fails without it. Its control, a small
+//! `fn` with no `#[inline(never)]` taken in both modules, says whether an
+//! optimised build did: one address prints an `INCONCLUSIVE: ` line. A debug
+//! build (one address, always) proves nothing of it and says nothing, so the
+//! floor's debug test steps count no inconclusive run for it.
+
+use std::io::Write as _;
 
 use kui_core::cells::Local;
 use kui_core::layout::Size;
@@ -46,6 +53,16 @@ fn row_mut(desk: &mut Desk, at: u32) -> &mut Local<u32> {
 fn first_row(desk: &Desk, _at: u32) -> &Local<u32> {
     &desk.rows[0]
 }
+
+/// The cross-module test's control: a small element `fn` with no
+/// `#[inline(never)]`, which a build that splits `left` and `right` into
+/// two codegen units copies into each.
+fn plain_row(desk: &Desk, at: u32) -> &Local<u32> {
+    &desk.rows[at as usize]
+}
+
+/// An element `fn`, as a lens holds it.
+type RowFn = fn(&Desk, u32) -> &Local<u32>;
 
 fn desk(phases: &mut Phases) -> StateId<Desk> {
     phases.lease().insert_state(|cx| Desk {
@@ -115,9 +132,20 @@ fn lens_at_mut_reads_as_the_plain_lens_and_writes_its_element() {
 /// The two lenses one `state!` makes per marked field, and a hand-written
 /// element `fn`, each taken in two modules: equal. In a build that copies
 /// small `fn`s into each codegen unit, a lens `fn` without
-/// `#[inline(never)]` gives two addresses here.
+/// `#[inline(never)]` gives two addresses here. The control, `plain_row`
+/// taken in both modules, gives two addresses only in such a build; one
+/// address in an optimised build means this run proved nothing of it, and
+/// says so.
 #[test]
 fn macro_lenses_equal_themselves_across_two_modules() {
+    if cfg!(not(debug_assertions)) && std::ptr::fn_addr_eq(left::plain(), right::plain()) {
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "INCONCLUSIVE: lens_at's two modules share one codegen unit, or this build copies no \
+             small fn into each (the control `plain_row` has one address): the lens fns' \
+             identity across codegen units is not tested by this run"
+        );
+    }
     let mut phases = Phases::new(Config::default(), || {}, ());
     let st = desk(&mut phases);
     assert_eq!(left::index(st, 1), right::index(st, 1));
@@ -132,8 +160,13 @@ fn macro_lenses_equal_themselves_across_two_modules() {
 }
 
 mod left {
-    use super::{Desk, LensAt, Local, StateId, row};
+    use super::{Desk, LensAt, Local, RowFn, StateId, plain_row, row};
     use kui_core::phase::Lens;
+
+    #[inline(never)]
+    pub fn plain() -> RowFn {
+        plain_row
+    }
 
     #[inline(never)]
     pub fn index(st: StateId<Desk>, at: u32) -> LensAt<Desk, Local<u8>> {
@@ -157,8 +190,13 @@ mod left {
 }
 
 mod right {
-    use super::{Desk, LensAt, Local, StateId, row};
+    use super::{Desk, LensAt, Local, RowFn, StateId, plain_row, row};
     use kui_core::phase::Lens;
+
+    #[inline(never)]
+    pub fn plain() -> RowFn {
+        plain_row
+    }
 
     #[inline(never)]
     pub fn index(st: StateId<Desk>, at: u32) -> LensAt<Desk, Local<u8>> {

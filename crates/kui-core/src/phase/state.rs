@@ -644,6 +644,12 @@ pub struct LensAtMut<S, C> {
 impl<S: State, C> LensAtMut<S, C> {
     /// Element `at` of `state`, read through `get` and written through
     /// `get_mut`.
+    ///
+    /// `get` and `get_mut` must reach the same element for every `at`: a
+    /// widget reads its element through one and writes it through the other,
+    /// so a pair that disagrees shows one element and edits another. Nothing
+    /// checks it here (both are plain `fn`s); a text field's debug build
+    /// checks it when it mounts.
     pub const fn new(
         state: StateId<S>,
         get: fn(&S, u32) -> &C,
