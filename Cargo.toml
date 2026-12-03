@@ -185,6 +185,13 @@ tokio-util = { version = "0.7.20", default-features = false }
 # The `Stream` trait a link's transport implements (kui-tokio's `link`,
 # MT-D1 KA3); tokio-util already reaches it.
 futures-core = { version = "0.3.32", default-features = false }
+# kui-tokio's gRPC transport for a link (feature `tonic`, MT-4 K3a). Default
+# features off: each user names the parts it needs (kui-tokio the client
+# channel; its tests the server too). No TLS here: an app's endpoint brings
+# its own, through tonic's TLS features.
+tonic = { version = "0.14.9", default-features = false }
+# kui-tokio's tonic tests: the fake server's message bytes.
+bytes = "1.10"
 
 # Third-party packages patched for KUI. Each copy's KUI-PATCH.md says what
 # changed and when to delete its entry and the copy.

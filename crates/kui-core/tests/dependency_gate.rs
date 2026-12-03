@@ -170,8 +170,9 @@ const TOKIO_ALLOWED: &[&str] = &["kui-core", "kui-records", "kui-text", "kui-typ
 
 /// `kui-tokio`'s direct normal dependencies: exactly these (libc on macOS,
 /// for the workers' QoS; tracing for the panic log; futures-core for the
-/// `Stream` a link's transport gives, MT-D1 KA3). A change here is a
-/// review of the async edge's line.
+/// `Stream` a link's transport gives, MT-D1 KA3; tonic, only under the
+/// feature of that name, for the gRPC transport, MT-4 K3a). A change here
+/// is a review of the async edge's line.
 const TOKIO_DIRECT: &[&str] = &[
     "futures-core",
     "kui-core",
@@ -179,6 +180,7 @@ const TOKIO_DIRECT: &[&str] = &[
     "libc",
     "tokio",
     "tokio-util",
+    "tonic",
     "tracing",
 ];
 
