@@ -11,8 +11,10 @@
 //!   (a login, an order: anything with a side effect); [`Call::start`]
 //!   supersedes it (a search as you type). Either stamps the next [`ReqId`]
 //!   and sets the remote pending in the caller's own frame, or, once the
-//!   server has gone, failed with [`Failure::Closed`]. A slot is never full,
-//!   so a call never fails with `Full`.
+//!   server has gone, is refused [`Refused::Closed`] and changes nothing:
+//!   the remote keeps what it showed (an earlier request's `Lost` stays,
+//!   never turned into "never sent"). A slot is never full, so a call
+//!   never fails with `Full`.
 //! - **The server** runs one request at a time. A newer request, or a
 //!   [`Call::cancel`], drops the one in flight on the worker; it gets no
 //!   reply, and its effect may still have happened.
@@ -25,8 +27,8 @@
 //! - **No request hangs.** The server's drop (its scope's hard cancel, a
 //!   panic in the handler, the runtime's shutdown) closes the slot and
 //!   answers [`Failure::Lost`] for the request in flight and for one unread.
-//!   A start racing that close either fails with `Closed` or is answered
-//!   `Lost`.
+//!   A start racing that close is either refused `Closed` (nothing changed)
+//!   or answered `Lost`.
 //!
 //! **Secrets.** The server moves each body it reads out of the slot, so no
 //! copy stays in it. A body it never read (superseded, or cancelled while
@@ -137,16 +139,18 @@ pub enum Refused {
     /// A request is pending ([`Call::try_start`], or its key's row for
     /// [`crate::calls::Calls::try_start`]): nothing changed.
     Busy,
-    /// The server has gone: the remote is failed with [`Failure::Closed`]
-    /// (for [`crate::calls::Calls`], as its start says; its cancel changes
-    /// nothing).
+    /// The server has closed (gone, or for [`crate::calls::Calls`] from its
+    /// scope's soft cancel on): nothing was sent and nothing changed, the
+    /// remote or row included.
     Closed,
-    /// Every row is pending ([`crate::calls::Calls`] only): nothing
-    /// changed, until an answer settles a row.
+    /// No row may be taken ([`crate::calls::Calls`] only): each is pending,
+    /// or kept for its unknown outcome or its second key. Nothing changed,
+    /// until an answer settles a row or the app forgets a kept one.
     Full,
     /// The queue is full ([`crate::calls::Calls`] only): nothing changed;
     /// the server has not taken the last commands yet, so try again in a
-    /// later frame.
+    /// later frame. A queue that closed while full may give this once
+    /// before `Closed`: nothing was sent either way.
     Backlog,
 }
 
@@ -154,8 +158,8 @@ impl fmt::Display for Refused {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Busy => "a request is pending",
-            Self::Closed => "the server has gone",
-            Self::Full => "every row is pending",
+            Self::Closed => "the server has closed",
+            Self::Full => "no row is free",
             Self::Backlog => "the queue is full",
         })
     }
@@ -225,7 +229,8 @@ impl<Req, T, E> Call<Req, T, E> {
     /// # Errors
     ///
     /// [`Refused::Busy`] while `remote` is pending; [`Refused::Closed`] once
-    /// the server has gone, with `remote` failed with [`Failure::Closed`].
+    /// the server has gone. Either way nothing changed, `remote` included,
+    /// and the body drops here.
     pub fn try_start(
         &mut self,
         remote: &mut Local<Remote<T, E>>,
@@ -264,8 +269,9 @@ impl<Req, T, E> Call<Req, T, E> {
     ///
     /// # Errors
     ///
-    /// [`Refused::Closed`] once the server has gone, with `remote` failed
-    /// with [`Failure::Closed`]; the body drops here.
+    /// [`Refused::Closed`] once the server has gone: nothing changed,
+    /// `remote` included (a pending request stays pending, for the server's
+    /// last answer), and the body drops here.
     pub fn start(
         &mut self,
         remote: &mut Local<Remote<T, E>>,
@@ -345,20 +351,19 @@ fn is_pending<T, E>(remote: &mut Local<Remote<T, E>>, marks: &mut Marks) -> bool
     remote.edit_if(marks, |remote| (remote.is_pending(), false))
 }
 
-/// The remote's edit after a start: pending, or failed `Closed` at once.
+/// The remote's edit after a start: pending when it was sent; refused, and
+/// the remote untouched, when not.
 fn begun<T, E>(
     remote: &mut Local<Remote<T, E>>,
     marks: &mut Marks,
     req: ReqId,
     sent: bool,
 ) -> Result<ReqId, Refused> {
-    remote.edit(marks, |remote| {
-        remote.begin(req);
-        if !sent {
-            remote.finish(req, Err(Failure::Closed));
-        }
-    });
-    if sent { Ok(req) } else { Err(Refused::Closed) }
+    if !sent {
+        return Err(Refused::Closed);
+    }
+    remote.edit(marks, |remote| remote.begin(req));
+    Ok(req)
 }
 
 impl<Req, T, E> fmt::Debug for Call<Req, T, E> {
