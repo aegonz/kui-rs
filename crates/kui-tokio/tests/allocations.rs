@@ -10,6 +10,9 @@
 //! sends and starts inside a frame's scope (F-497), holding the wake and
 //! making it at the scope's end allocate and free nothing either, nor does
 //! a scope that fills all 32 hold slots and overflows (bar 3, A11).
+//! MT-5: 1,000 rounds of three keyed calls in flight at once, their heap
+//! values re-armed per key, allocate and free nothing on the UI thread
+//! either, with their wakes held.
 //! Counted by `kui-counters`' allocator for the measuring thread (other
 //! threads do not reach its counts), allocations and frees both.
 //!
@@ -27,7 +30,7 @@ use kui_core::inbox::{Inbox, Never};
 use kui_core::phase::{Config, Untracked};
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_tokio::outbox::{self, Rejected};
-use kui_tokio::{Call, Failure, Remote, Scope, Sender, Serve};
+use kui_tokio::{Call, Calls, Failure, Remote, Rows, Scope, Sender, Serve};
 
 #[global_allocator]
 static ALLOC: Counting = Counting::untagged();
@@ -607,4 +610,120 @@ fn a_start_after_a_heap_failure_frees_it_once() {
         "{last:?}"
     );
     assert_eq!(counts, (0, 1_000), "one free per start after a failure");
+}
+
+kui_core::state! {
+    /// An order table of three keys, its values heap strings.
+    struct Keyed {
+        rows: Local<Rows<u32, String, ()>>,
+        calls: Untracked<Calls<u32, u64, String, ()>>,
+        scope: Untracked<Scope>,
+    }
+}
+
+/// MT-5's 0 allocations: after 64 warm-up rounds, 1,000 rounds of three
+/// keyed calls in flight at once, each round's starts inside a frame's
+/// scope (F-497, the server's wake held), each key re-armed with a heap
+/// value its answer replaces: the starts and every frame until the three
+/// acks are applied allocate and free nothing on the UI thread.
+#[test]
+fn a_thousand_rounds_of_three_keyed_calls_allocate_and_free_nothing() {
+    let (allocs, frees, held) = keyed_rounds(None);
+    assert_eq!(
+        (allocs, frees),
+        (0, 0),
+        "1,000 rounds of keyed calls allocated or freed on the UI thread"
+    );
+    assert!(held > 0, "no start's wake was held");
+}
+
+/// The control: a box planted in one round's starts counts once, its free
+/// too.
+#[test]
+fn control_a_box_planted_in_one_round_of_keyed_calls_counts_once() {
+    let (allocs, frees, _) = keyed_rounds(Some(500));
+    assert_eq!((allocs, frees), (1, 1));
+}
+
+/// Rounds 1 to 64 (warm-up), then 1,000 counted, with `plant` boxing once
+/// in that round's starts: the UI thread's allocations and frees, and the
+/// wakes held.
+fn keyed_rounds(plant: Option<u64>) -> (u64, u64, u64) {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("a runtime");
+    let mut harness = Harness::with_config(Env::PANEL, Config::default(), ());
+    let st = harness.edit(|lease| {
+        let (calls, rows, acks, server) = kui_tokio::calls(lease.changes(), 4);
+        let mut scope = Scope::new(runtime.handle());
+        scope
+            .spawn(move |cancel| {
+                server.serve(cancel, Serve::default(), |key: u32, n: u64| async move {
+                    Ok(format!("{key}: {n}, a payload well past any inline size"))
+                })
+            })
+            .expect("an open scope");
+        let st = lease.insert_state(|cx| Keyed {
+            rows: cx.local(rows),
+            calls: Untracked::new(calls),
+            scope: Untracked::new(scope),
+        });
+        lease.own_inbox(acks, st, |s: &mut Keyed, marks, ack| {
+            ack.apply(&mut s.rows, marks);
+        });
+        st
+    });
+    let pending = |harness: &mut Harness| {
+        let lease = harness.core_mut().lease();
+        lease
+            .state(st)
+            .expect("the state")
+            .rows
+            .get(&lease)
+            .pending()
+    };
+    let round = |harness: &mut Harness, n: u64| {
+        let before = Snapshot::now();
+        let frame = kui_types::wake_defer::scope();
+        harness.edit(|lease| {
+            lease.update(st, |s, marks| {
+                for key in 0..3 {
+                    s.calls
+                        .get_mut()
+                        .try_start(&mut s.rows, marks, key, n)
+                        .expect("a free row");
+                }
+                if plant == Some(n) {
+                    drop(std::hint::black_box(Box::new(0_u8)));
+                }
+            });
+        });
+        drop(frame);
+        let mut counts = Snapshot::now().since(before);
+        let until = std::time::Instant::now() + Duration::from_secs(2);
+        while pending(harness) > 0 {
+            assert!(std::time::Instant::now() < until, "round {n} never settled");
+            counts.add(harness.step().allocs);
+            std::thread::yield_now();
+        }
+        counts
+    };
+    for n in 1..=64 {
+        round(&mut harness, n);
+    }
+    let deferred = kui_types::wake_defer::counts().deferred;
+    let mut total = Snapshot::default();
+    for n in 65..65 + 1_000 {
+        total.add(round(&mut harness, n));
+    }
+    let deferred = kui_types::wake_defer::counts().deferred - deferred;
+    let lease = harness.core_mut().lease();
+    let rows = lease.state(st).expect("the state").rows.get(&lease);
+    assert_eq!(
+        rows.get(2).and_then(Remote::value).map(String::as_str),
+        Some("2: 1064, a payload well past any inline size")
+    );
+    (total.allocs(), total.deallocs(), deferred)
 }

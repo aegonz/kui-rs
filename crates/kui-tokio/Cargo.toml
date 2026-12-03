@@ -90,6 +90,12 @@ loom = { version = "=0.7.2", features = ["checkpoint"] }
 name = "link"
 harness = false
 
+# The keyed calls' rows for `cargo perfcheck`: `calls/start` and
+# `calls/round_trip` (MT-5).
+[[bench]]
+name = "calls"
+harness = false
+
 # The tonic adapter's tests: a fake gRPC server streams through a link.
 [[test]]
 name = "link_tonic"
